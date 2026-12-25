@@ -38,6 +38,7 @@ from ._linop import (
     Scattered,
     _product,
     _real_parts,
+    adjoint_pair,
     as_given,
 )
 from ._rewrite import _plain, planes
@@ -262,7 +263,7 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     if found.order[0] != lead + 2 or found.corner is not None:
         return None
     C, w = normal._factors()[-1], found.between
-    if not _cost.columned(C.oshape[0], C.ishape, card):
+    if not _cost.columned(C.oshape[0], C.ishape):
         return None
     if card and (lead or not all(_runtime.transforms(n) for n in C.ishape[:2])):
         return None
@@ -283,6 +284,31 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     if not _runtime.line_kernel(made, device):
         return None
     made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
+    return made
+
+
+def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
+    """A product between maps kept as k-space kernels, with the maps made in its
+    kernel, a piece at a time (runtime/cuda/lines/made.cuh); None where a processor
+    has no such kernel."""
+    factors = op._factors()
+    C = factors[-1]
+    if device.type != "cpu" or type(C) is not _coils.CoilKernels or len(factors) < 3:
+        return None
+    if not adjoint_pair(factors[0], C) or len(C.ishape) != 3:
+        return None
+    if not _cost.made_inside(C.oshape[0], C.ishape):
+        return None  # small enough for all maps to be made once and kept
+    M = _coils.Made(C)
+    made = [M.H, *factors[1:-1], M]
+    if C.scale is not None:
+        S = Diagonal(C.scale)
+        made = [S, *made, S]
+    made = _product(made)
+    if _runtime.cpu_lines() is None or not _runtime.line_kernel(made, device):
+        return None
+    made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
+    made._short_why = getattr(op, "_short_why", None)
     return made
 
 
@@ -407,7 +433,11 @@ class Flat:
             shape = (self.coils, places, *middle, *self.image[-2:])
             return torch.empty(shape, dtype=torch.complex64, device=device)
         shape = (self.coils, places, *self.maps.shape[2:])
-        return torch.empty(shape, dtype=self.maps.dtype, device=device)
+        # As the kernels read them: they would make a copy of maps in double, and not
+        # see the ones of the next places.
+        single = {torch.complex128: torch.complex64, torch.float64: torch.float32}
+        dtype = single.get(self.maps.dtype, self.maps.dtype)
+        return torch.empty(shape, dtype=dtype, device=device)
 
     def fill(self, room: torch.Tensor, first: int, phase=None) -> None:
         """The maps of the places from ``first`` on, into what ``room`` made,

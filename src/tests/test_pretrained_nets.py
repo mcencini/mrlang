@@ -1,6 +1,7 @@
 """DRUNet, WCRR and the solver for smooth regularizers."""
 
 import ctypes
+import gc
 
 import card_on_host
 import mrlang as mr
@@ -240,7 +241,24 @@ def test_the_second_derivative_of_wcrr(device, sigma, together, compiled, monkey
     x, way = x if len(torch.as_tensor(sigma).shape) else x[:1], torch.randn_like(x)
     way = way[: len(x)]
     want = second(net, x, sigma, way, exactly)
-    assert rel(second(net, x, sigma, way), want) < ROUNDING
+    found = []
+    # As a solver inside a gradient, which for a card is in a thread of PyTorch's own.
+    here = _Inside.apply(torch.ones(1, device=device, requires_grad=True), lambda: found.append(second(net, x, sigma, way)))  # fmt: skip # noqa: E501
+    here.sum().backward()
+    assert rel(found[0], want) < ROUNDING
+
+
+class _Inside(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, run):
+        ctx.run = run
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, g):
+        with torch.enable_grad():
+            ctx.run()
+        return g, None
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -405,6 +423,28 @@ def test_memory_of_training_does_not_grow_with_the_volume():
     assert peaks[2] <= 1.02 * peaks[1] and peaks[2] < 400 << 20
 
 
+@pytest.mark.parametrize("compiled", [True, False])
+def test_a_gradient_of_wcrr_leaves_nothing_behind(compiled, monkeypatch):
+    """Arrays in a cycle of references stay until Python looks for one."""
+    net = mr.nets.WCRR.pretrained().requires_grad_()
+    if not compiled:
+        monkeypatch.setattr(net, "_compiled", lambda x: False)
+    x = torch.randn(1, 9, 11, 10, dtype=torch.complex64)
+    kinds = tuple(k for k in vars(_wcrr).values() if isinstance(k, type) and k.__module__ == _wcrr.__name__ and not issubclass(k, torch.nn.Module))  # fmt: skip # noqa: E501
+    gc.collect()
+    gc.disable()
+    try:
+        net.along(x, 0.05, x).backward()
+        y = x.clone().requires_grad_()
+        energy, slope = net.by_planes(y, 0.05)
+        (energy.sum() + slope.abs().square().sum()).backward()
+        del y, energy, slope
+        left = [type(o).__name__ for o in gc.get_objects() if type(o) in kinds]
+    finally:
+        gc.enable()
+    assert not left
+
+
 def test_few_planes_even_with_much_memory():
     """Low memory comes first: free memory is a limit, not a target."""
     net = mr.nets.WCRR.pretrained()
@@ -412,6 +452,12 @@ def test_few_planes_even_with_much_memory():
     assert net.planes(192 * 192, 50 << 20) < 8
     assert net.planes(512 * 512, 1 << 40) == 2
     assert net.planes(192 * 192, 0) == 1
+    # A card takes what needs no asking.
+    area = 256 * 256
+    assert net.planes(area) == 4 and net.planes(area, None, 1, True) == 23
+    assert net.planes(area, None, 2, True) == 10
+    assert net.planes(area, 100 << 20, 1, True) < 4
+    assert net.planes(432 * 496, None, 1, True) == net.planes(432 * 496) == 2
 
 
 @CUDA

@@ -5,7 +5,7 @@ encodings' solves and the denoiser take forward and backward, and what is held t
         [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
         [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
         [how=unrolled|deq|pnp] [anderson=0] [net=unet|drunet|wcrr] [held=1]
-        [rule=each|all]
+        [rule=each|all] [profile=1]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
@@ -16,6 +16,9 @@ maps.  The network is ``mr.nets.UNet`` on all coefficients together, in bfloat16
 ``held=1`` lists the arrays at the card's peak and the lines that made them.
 ``rule=each``: a headroom that every plan takes of what it finds free, as it was;
 ``all``: of the whole, as in ``runtime/common/budget.h``.
+
+``profile=1``: one more step at the end, and where its time goes: convolutions, norms,
+copies, our kernels, and the card idle.
 
 ``how=deq``: ``mr.FixedPoint``, ``iters`` steps forward and as many backward, whatever
 they still move; ``how=pnp``: ``mr.admm`` with the network as its prior, no gradient.
@@ -50,6 +53,7 @@ from mrlang import (  # noqa: E402
     _wcrr,
 )
 from mrlang._stream import _bytes  # noqa: E402
+from where_time_goes import Where  # noqa: E402
 
 device = "cuda" if CARD else "cpu"
 coils, rank, size, iters, cg, patch = (
@@ -262,22 +266,31 @@ def main() -> None:
         normal(N, x, meter)
     way = [""]
     repeats = int(given.get("repeats", 2))
+
+    def step() -> None:
+        net.zero_grad(set_to_none=True)
+        way[0] = "forward"
+        loss = (model(N, b) - x).abs().square().sum()
+        way[0] = "backward"
+        if loss.requires_grad:
+            loss.backward()
+
     for k in range(repeats):
         # Of the first step too: it is the one that a small card may stop.
         held = "held" in given and k in (0, repeats - 1)
         stages.rows.clear()
-        net.zero_grad(set_to_none=True)
         _native.solves(b)
         start = time.perf_counter()
         with showing(held):
-            way[0] = "forward"
-            loss = (model(N, b) - x).abs().square().sum()
-            way[0] = "backward"
-            if loss.requires_grad:
-                loss.backward()
+            step()
         took, solves = time.perf_counter() - start, _native.solves(b)
-        del loss
+    stage_rows, stages.rows = stages.rows, {}
     meter.stop()
+    if "profile" in given:
+        stages.inside = True  # no more stops between stages
+        with Where() as where:
+            step()
+        print(where, flush=True)
     del rest
     print(f"{given}: an image {image:.0f} MiB; before the step {ready:.0f} MiB; a step {took:.1f} s")  # fmt: skip # noqa: E501
     for what, some in zip(("linear", "smooth"), solves, strict=True):
@@ -285,7 +298,7 @@ def main() -> None:
     print("passes of the denoiser:", *(pace.now for pace in paces(prior)))
     print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
     print("|---|---|---|---|---|")
-    for stage, rows in stages.rows.items():
+    for stage, rows in stage_rows.items():
         held, high = (max(r[k] for r in rows) - ready for k in (1, 2))
         print(f"| {stage} | {len(rows)} | {sum(r[0] for r in rows):.2f} | {held:.0f} ({held / image:.1f}) | {high:.0f} ({high / image:.1f}) |")  # fmt: skip # noqa: E501
 

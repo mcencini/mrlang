@@ -250,7 +250,9 @@ class LinearOperator:
                 made = make() if make is not None else None
                 if made is None:
                     made = self._normal()
-                if make is not None or not live(made):
+                # One that has its derivatives itself (coils that move) keeps them.
+                own = "_live" in made.__dict__ and hasattr(made, "_apply_live")
+                if not live(made) or (make is not None and not own):
                     made = remember(made, "product", [bare(self.H), bare(self)])
                 kept["N"] = made
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)

@@ -62,21 +62,26 @@ class _Alive(TorchDispatchMode):
         self.now -= size
 
 
-def read(run, given, weights) -> Reading | None:
+def read(run, given, weights, gradient: bool = True) -> Reading | None:
     """``run(*given)`` and the gradient by those of ``given`` and of ``weights`` that
-    ask for one, None where it cannot be told."""
+    ask for one, None where it cannot be told.  ``gradient=False``: the pass alone."""
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.utils.flop_counter import flop_registry
 
     weights = list(weights)
     try:
-        with FakeTensorMode(allow_non_fake_inputs=True) as mode, torch.enable_grad():
+        with (
+            FakeTensorMode(allow_non_fake_inputs=True) as mode,
+            torch.set_grad_enabled(gradient),
+        ):
             given = [mode.from_tensor(t.detach()).requires_grad_(t.requires_grad) for t in given]  # fmt: skip # noqa: E501
             own = [mode.from_tensor(w).untyped_storage() for w in weights]
             with _Alive(flop_registry) as alive:
                 alive.known.update((held, None) for held in own)  # there already
                 with lean() as saved:
                     out = run(*given)
+                if not gradient:
+                    return Reading(float(alive.work), 0, alive.peak)
                 work, kept = alive.work, saved.kept([*weights, *given])
                 wanted = [t for t in (*given, *weights) if t.requires_grad]
                 learned = [w for w in weights if w.requires_grad]

@@ -359,35 +359,6 @@ template <bool Centre> struct Pull {
 /// Where a backend keeps a scalar.
 enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, SLOTS };
 
-/// Adam (BART's adam_update_apply, src/iter/iter6_ops.c) with the bias of the
-/// moments corrected as PyTorch does, for real numbers in either precision; a
-/// complex array is one of twice as many.
-///
-/// m += (1 - b1) (g - m);  v = b2 v + (1 - b2) w^2;  x -= step m / (scale sqrt(v) + eps)
-///
-/// w is g, or for entries that a constraint ties together their common size.
-template <class T> struct Adam {
-  static constexpr int In = 0, Out = 0;
-  T *x, *m, *v;
-  const T *g, *w;
-  T b1, b2, step, scale, eps;
-  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
-    const T a = g[i], b = w[i];
-    m[i] += b1 * (a - m[i]);
-    v[i] = b2 * v[i] + (T(1) - b2) * b * b;
-    x[i] -= step * m[i] / (std::sqrt(v[i]) * scale + eps);
-  }
-};
-
-template <class T>
-Adam<T> adam(void *x, void *m, void *v, const void *g, const void *w, double beta1, double beta2,
-             double step, double eps, int64_t t) {
-  const double first = 1 - std::pow(beta1, t), second = 1 - std::pow(beta2, t);
-  return {static_cast<T *>(x), static_cast<T *>(m), static_cast<T *>(v),
-          static_cast<const T *>(g), static_cast<const T *>(w), T(1 - beta1), T(beta2), T(step / first),
-          T(1 / std::sqrt(second)), T(eps)};
-}
-
 /// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
 /// count, out), zero(array, n) and clear(slot, count), beside the passes that
 /// are not a plain walk over the entries (shrink, tangent, roll, low_rank).

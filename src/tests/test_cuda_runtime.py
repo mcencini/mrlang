@@ -194,6 +194,8 @@ CARDS = r"""
 #include <cstdlib>
 #include <cstring>
 #pragma once
+#define MRLANG_LOCAL
+#define MRLANG_SHARED
 namespace mrlang_lines {
 struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
