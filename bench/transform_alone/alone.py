@@ -1,3 +1,4 @@
+# ruff: noqa: B023
 """How fast a card transforms lines in shared memory, and what holds it up.
 
     python bench/transform_alone/alone.py alone.so nowaits.so > alone.jsonl
@@ -76,9 +77,9 @@ def in_shared_memory(lib, bare):
                     if name in ("registers", "waits") and not waits:
                         continue
 
-                    def run(blocks, n, library=library, way=way):  # noqa: PLR0913
-                        shape = way, P, T, threads, each, blocks, n  # noqa: B023
-                        return library.alone_rounds(*shape, at(t), at(wrong), stream)  # noqa: B023
+                    def run(blocks, n, library=library, way=way):
+                        shape = way, P, T, threads, each, blocks, n
+                        return library.alone_rounds(*shape, at(t), at(wrong), stream)
 
                     got, off = rate(run, P, T, each)
                     if got is None:
@@ -91,7 +92,7 @@ def in_shared_memory(lib, bare):
             for each in (1, 2, 4, 8):
 
                 def run(blocks, n):
-                    return lib.alone_dx(P, T, each, blocks, n, at(wrong), stream)  # noqa: B023
+                    return lib.alone_dx(P, T, each, blocks, n, at(wrong), stream)
 
                 got, off = rate(run, P, T, each)
                 if got is not None:
@@ -118,7 +119,7 @@ def through_the_cache(lib):
         assert fft.cufftSetStream(plan, stream) == 0
 
         def theirs():
-            return max(fft.cufftExecC2C(plan, at(x), at(y), -1) for _ in range(times))  # noqa: B023
+            return max(fft.cufftExecC2C(plan, at(x), at(y), -1) for _ in range(times))
 
         want = torch.fft.fft(x)
         points = rows * P * math.log2(P) / 1e3
@@ -129,8 +130,8 @@ def through_the_cache(lib):
             for bare in (0, 1):
 
                 def ours():
-                    shape = P, T, threads, rows, bare, times  # noqa: B023
-                    return lib.alone_row(*shape, at(t), at(x), at(y), stream)  # noqa: B023
+                    shape = P, T, threads, rows, bare, times
+                    return lib.alone_row(*shape, at(t), at(x), at(y), stream)
 
                 y.zero_()
                 us = 1e6 * least(ours) / times
@@ -157,7 +158,7 @@ def meetings(lib):
 
                 def run(n):
                     counters.zero_()
-                    shape = K, slices, threads, each, n, how, pause, apart  # noqa: B023
+                    shape = K, slices, threads, each, n, how, pause, apart
                     return lib.alone_meet(*shape, at(counters), stream)
 
                 few, many = (least(lambda n=n: run(n)) for n in (200, 1200))
