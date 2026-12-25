@@ -15,6 +15,7 @@ import pathlib
 import torch
 from mrlang import _choices, _lattice
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
+from mrlang._rewrite import folded
 from mrlang._schedules import convolution
 from patterns import lattice
 
@@ -94,8 +95,9 @@ def made(r: dict):
         first = [Coils(_of(shape), n)]
         if r["variant"].endswith("whole"):
             return _around([*first, transform(shape, axes)], [S, S.H])
-        short = _lattice.short_of([S.H, S], transform(shape, axes))
-        return _Compose([first[0].H, *short.normal(), first[0]])
+        C, F = first[0], transform(shape, axes)
+        short = [C.H, F.H, _lattice.regular([S.H, S]), F, C]
+        return _Compose(_lattice._made(folded(short)))
     if case == "cine":
         shape = (c, frames, *n)
         S = Sampling(_of((frames, *n), real), shape)

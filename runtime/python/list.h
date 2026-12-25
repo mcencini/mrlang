@@ -1,0 +1,436 @@
+// The list of a step (runtime/common/list.h) as Python writes it, one operation
+// at a time, and what comes of it: src/mrlang/_tape.py.
+
+#ifndef MRLANG_PYTHON_LIST_H
+#define MRLANG_PYTHON_LIST_H
+
+#include "../common/list.h"
+#include "arguments.h"
+
+namespace {
+
+using mrlang::list::Compiled;
+using mrlang::list::Flags;
+using mrlang::list::Node;
+using mrlang::list::Step;
+constexpr int NONE = mrlang::list::NONE;
+
+// --- to Python ----------------------------------------------------------------------
+
+PyObject *object(double v) { return PyFloat_FromDouble(v); }
+PyObject *object(int v) { return PyLong_FromLong(v); }
+PyObject *object(int64_t v) { return PyLong_FromLongLong(v); }
+PyObject *object(bool v) { return PyBool_FromLong(v); }
+PyObject *object(void *v) { return PyLong_FromVoidPtr(v); }
+PyObject *object(Ref v) { return v.release(); }
+template <class A, class B> PyObject *object(const std::pair<A, B> &v);
+template <class T> PyObject *object(const std::vector<T> &v);
+
+/// A tuple of these; null, with an exception, if one failed.
+template <class... T> Ref tuple(T &&...v) {
+  Ref all(PyTuple_New(sizeof...(T)));
+  Py_ssize_t i = 0;
+  auto put = [&](PyObject *item) {
+    if (!item || !all || PyTuple_SetItem(all.get(), i++, item))
+      all = Ref();
+  };
+  (put(object(std::forward<T>(v))), ...);
+  return all;
+}
+template <class A, class B> PyObject *object(const std::pair<A, B> &v) {
+  return tuple(v.first, v.second).release();
+}
+template <class T, class F> Ref mapped(const std::vector<T> &v, F f) {
+  Ref all(PyTuple_New(Py_ssize_t(v.size())));
+  for (std::size_t i = 0; all && i < v.size(); ++i) {
+    PyObject *item = object(f(v[i]));
+    if (!item || PyTuple_SetItem(all.get(), Py_ssize_t(i), item))
+      return Ref();
+  }
+  return all;
+}
+template <class T> PyObject *object(const std::vector<T> &v) {
+  return mapped(v, [](const T &item) -> const T & { return item; }).release();
+}
+
+// --- from Python --------------------------------------------------------------------
+
+/// A coefficient: (factor, scalar or -1)
+template <> struct From<mrlang::list::Coefficient> {
+  static mrlang::list::Coefficient get(PyObject *o) {
+    const Tuple given = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    mrlang::list::Coefficient c{given.at<double>(0), {}};
+    if (const int k = given.at<int>(1); k >= 0)
+      c.scalars.push_back(k);
+    return c;
+  }
+};
+/// A term: (factor, scalar or -1, array)
+template <> struct From<mrlang::list::Term> {
+  static mrlang::list::Term get(PyObject *o) {
+    return {From<mrlang::list::Coefficient>::get(o), PyErr_Occurred() ? 0 : Tuple{o}.at<int>(2)};
+  }
+};
+
+/// Whether these are arrays of the step.
+bool known(const Step &step, const std::vector<int> &arrays) {
+  for (int v : arrays)
+    if (!PyErr_Occurred() && (v < 0 || v >= int(step.shapes.size())))
+      PyErr_Format(PyExc_ValueError, "no array %d", v);
+  return !PyErr_Occurred();
+}
+bool sized(const char *what, std::size_t given, std::size_t wanted) {
+  if (!PyErr_Occurred() && given != wanted)
+    PyErr_Format(PyExc_ValueError, "%zu flags for %zu %s", given, wanted, what);
+  return !PyErr_Occurred();
+}
+
+// --- a step -------------------------------------------------------------------------
+
+PyTypeObject *compiled_type; // set when the module is made
+
+PyObject *step_new(PyTypeObject *type, PyObject *, PyObject *) {
+  return holder(type, new Step).release();
+}
+
+PyObject *step_array(Step &step, mrlang::list::Shape shape) {
+  return PyErr_Occurred() ? nullptr : object(step.array(std::move(shape)));
+}
+
+PyObject *step_add(Step &step, int kind, mrlang::list::Terms source, int what,
+                   mrlang::list::Coefficient t, int part, mrlang::list::Shape shape, bool dual) {
+  std::vector<int> reads;
+  for (const auto &term : source)
+    reads.push_back(term.v);
+  if (!known(step, reads))
+    return nullptr;
+  Node n;
+  n.kind = kind;
+  n.source = std::move(source);
+  n.what = what;
+  n.t = std::move(t);
+  n.part = part;
+  n.out = step.array(shape);
+  if (dual)
+    n.dual = step.array(std::move(shape));
+  if (kind == mrlang_solvers::SUM || kind == mrlang_solvers::SHRINK ||
+      kind == mrlang_solvers::CLAMP)
+    n.across = 0;
+  step.nodes.push_back(std::move(n));
+  return object(step.nodes.back().out);
+}
+
+/// The solve that was added last begins at x0.
+PyObject *step_start(Step &step, int x0) {
+  if (!known(step, {x0}))
+    return nullptr;
+  step.nodes.back().start = x0;
+  return none();
+}
+/// And knows e = b - K x0.  The number of the residual it ends with.
+PyObject *step_resume(Step &step, int e, int b) {
+  if (!known(step, {e, b}))
+    return nullptr;
+  Node &n = step.nodes.back();
+  n.known = mrlang::list::Known::Both;
+  n.e = e;
+  n.b = b;
+  n.dual = step.array(mrlang::list::Shape(step.shapes[n.out]));
+  return object(n.dual);
+}
+
+PyObject *step_measure(Step &step, int v, int k) {
+  if (!known(step, {v}))
+    return nullptr;
+  step.measure(v, k);
+  return none();
+}
+
+/// Everything that was said about the operations and arrays, as bytes: equal for
+/// lists that are, if what their operators' numbers stand for is.
+PyObject *step_key(const Step &step) {
+  std::vector<int64_t> w;
+  auto number = [&](double v) {
+    static_assert(sizeof(double) == sizeof(int64_t));
+    w.push_back(0);
+    std::copy_n(reinterpret_cast<const char *>(&v), sizeof v, reinterpret_cast<char *>(&w.back()));
+  };
+  auto coefficient = [&](const mrlang::list::Coefficient &c) {
+    number(c.factor);
+    w.push_back(int64_t(c.scalars.size()));
+    w.insert(w.end(), c.scalars.begin(), c.scalars.end());
+  };
+  w.push_back(int64_t(step.shapes.size()));
+  for (const auto &shape : step.shapes) {
+    w.push_back(int64_t(shape.size()));
+    w.insert(w.end(), shape.begin(), shape.end());
+  }
+  for (const Node &n : step.nodes) {
+    w.insert(w.end(), {n.kind, n.out, n.dual, n.what, n.part, n.start, n.e, n.b, n.learned});
+    coefficient(n.t);
+    w.push_back(int64_t(n.source.size()));
+    for (const auto &term : n.source) {
+      coefficient(term.c);
+      w.push_back(term.v);
+    }
+  }
+  return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(w.data()),
+                                   Py_ssize_t(w.size() * sizeof(int64_t)));
+}
+
+mrlang::list::What &described(Step &step, int what) {
+  if (what >= int(step.whats.size()))
+    step.whats.resize(what + 1);
+  return step.whats[what];
+}
+
+PyObject *step_near(Step &step, int what, mrlang::list::Shape image, mrlang::list::Shape result,
+                    int axes, bool plain, Address grid) {
+  if (PyErr_Occurred())
+    return nullptr;
+  auto &w = described(step, what);
+  w.image = std::move(image);
+  w.result = std::move(result);
+  w.axes = axes;
+  w.plain = plain;
+  w.grid = static_cast<const mrlang_solvers::Grid *>(grid.at);
+  return none();
+}
+PyObject *step_shrinkage(Step &step, int what, Address first, Address second, int64_t split,
+                         double ratio) {
+  if (PyErr_Occurred())
+    return nullptr;
+  auto &w = described(step, what);
+  w.first = static_cast<const mrlang_solvers::Layout *>(first.at);
+  w.second = static_cast<const mrlang_solvers::Layout *>(second.at);
+  w.split = split;
+  w.ratio = ratio;
+  return none();
+}
+PyObject *step_system(Step &step, int what, int identities, std::vector<int> terms, double tol,
+                      int64_t iters, bool apart) {
+  if (PyErr_Occurred())
+    return nullptr;
+  auto &w = described(step, what);
+  w.identities = identities;
+  w.terms = std::move(terms);
+  w.tol = tol;
+  w.iters = iters;
+  w.apart = apart;
+  return none();
+}
+
+/// The inputs' numbers.
+PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant) {
+  if (!known(step, outputs))
+    return nullptr;
+  int whats = 0;
+  for (const Node &n : step.nodes)
+    whats = std::max(whats, n.what + 1);
+  if (whats)
+    described(step, whats - 1);
+  step.finish(std::move(outputs), learned, constant);
+  return object(step.inputs);
+}
+
+/// What the step keeps for its gradient: arrays, or ((factor, array), ...)
+PyObject *step_saved(Step &step, Flags needs) {
+  if (!sized("inputs", needs.size(), step.inputs.size()))
+    return nullptr;
+  return mapped(step.saved(needs),
+                [](const mrlang::list::Kept &k) {
+                  return Ref(k.v == NONE ? object(k.terms) : object(k.v));
+                })
+      .release();
+}
+
+PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
+  const bool any = needs != Py_None;
+  const Flags wants = any ? From<Flags>::get(needs) : Flags(step.inputs.size());
+  if (!sized("inputs", wants.size(), step.inputs.size()) ||
+      !sized("inputs", lent.size(), step.inputs.size()))
+    return nullptr;
+  return holder(compiled_type,
+                step.forward(any ? step.saved(wants) : std::vector<mrlang::list::Kept>{}, lent))
+      .release();
+}
+
+/// The step repeated: output i is input `state[i]` of the next one.
+PyObject *step_repeated(Step &step, std::vector<int> state, bool tested) {
+  if (!known(step, state) || !sized("outputs", state.size(), step.outputs.size()))
+    return nullptr;
+  return holder(compiled_type, step.repeated(state, tested)).release();
+}
+
+/// (the list, which of `saved(needs)` it reads, by input that needs a gradient
+/// which output that is or -1)
+PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool fresh) {
+  if (!sized("inputs", needs.size(), step.inputs.size()) ||
+      !sized("outputs", given.size(), step.outputs.size()))
+    return nullptr;
+  auto made = step.backward(needs, given, lent, fresh);
+  Ref list = holder(compiled_type, made.list);
+  return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
+}
+
+/// (the list that iterates the transpose, which of `saved(needs)` it reads)
+PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after) {
+  if (!sized("inputs", needs.size(), step.inputs.size()) ||
+      !sized("inputs", some.size(), step.inputs.size()))
+    return nullptr;
+  auto made = step.adjoint(needs, some, after);
+  Ref list = holder(compiled_type, made.list);
+  return list ? tuple(std::move(list), made.wants).release() : nullptr;
+}
+
+/// The passes, to look at: (kind, what, the arrays read, the coefficients, the
+/// arrays written and their shapes) of each
+PyObject *step_passes(const Step &step, std::vector<int> keep, std::vector<double> values) {
+  if (!known(step, keep))
+    return nullptr;
+  const auto nodes = mrlang::list::simplified(step.nodes, keep, step.shapes.size());
+  return mapped(nodes,
+                [&](const Node &n) {
+                  std::vector<int> reads, writes;
+                  std::vector<mrlang::list::Shape> shapes;
+                  std::vector<double> c;
+                  n.reads([&](int v) { reads.push_back(v); });
+                  n.writes([&](int v) {
+                    writes.push_back(v);
+                    shapes.push_back(step.shapes[v]);
+                  });
+                  for (const auto &term : n.source)
+                    c.push_back(term.c.value(values));
+                  return tuple(int(n.kind), n.what, reads, c, writes, shapes);
+                })
+      .release();
+}
+
+PyMethodDef step_methods[] = {
+    python<step_array>("array", "array(shape): the number of a new array"),
+    python<step_add>("add", "add(kind, terms, what, t, part, shape, dual): the number of the "
+                            "array it makes; a dual has the next one"),
+    python<step_start>("start", "start(x0): of the solve that was added last"),
+    python<step_resume>("resume", "resume(e, b): the same solve's; its last residual's number"),
+    python<step_measure>("measure", "measure(v, k): adds the square of an array's norm to number k"),
+    python<step_key>("key", "key(): what was added, as bytes"),
+    python<step_near>("near", "near(what, image, result, axes, plain, grid): a pass over "
+                              "neighbours"),
+    python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
+                                        "layouts"),
+    python<step_system>("system", "system(what, identities, terms, tol, iters, apart): of a solve"),
+    python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
+    python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
+    python<step_forward>("forward", "forward(needs, lent): the step's list"),
+    python<step_repeated>("repeated", "repeated(state, tested): the step again and again, whose "
+                                      "outputs are these inputs of the next"),
+    python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
+                                      "that reads, and where the gradients are"),
+    python<step_adjoint>("adjoint",
+                         "adjoint(needs, some, after): the transpose again and again, "
+                         "and what that reads"),
+    python<step_passes>("passes", "passes(keep, values): the operations, to look at"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyType_Slot step_slots[] = {{Py_tp_doc, const_cast<char *>("The operations of a step.")},
+                            {Py_tp_new, reinterpret_cast<void *>(step_new)},
+                            {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<Step>)},
+                            {Py_tp_methods, step_methods},
+                            {0, nullptr}};
+
+PyType_Spec step_spec = {"mrlang_call.Step", sizeof(Holder<Step>), 0, Py_TPFLAGS_DEFAULT,
+                         step_slots};
+
+// --- a list that runs ---------------------------------------------------------------
+
+/// The arrays' places: their shapes; where the inputs are; where the outputs are,
+/// and which input each is, or -1; the inputs that may wait, and those whose
+/// memory it uses, by place among them.
+PyObject *compiled_places(const Compiled &list) {
+  std::vector<int> at(list.shapes.size(), NONE);
+  std::vector<int> cells, spent;
+  for (int i = 0; i < int(list.inputs.size()); ++i) {
+    at[list.inputs[i]] = i;
+    cells.push_back(list.cell[list.inputs[i]]);
+    if (list.spent[list.inputs[i]])
+      spent.push_back(i);
+  }
+  return tuple(list.cells, cells,
+               mapped(list.outputs, [&](int v) { return std::pair(list.cell[v], at[v]); }),
+               mapped(list.idle, [&](int v) { return at[v]; }), spent)
+      .release();
+}
+/// The operators of its RUN operations, one after another: (what, adjoint)
+PyObject *compiled_programs(const Compiled &list) {
+  std::vector<std::pair<int, bool>> all;
+  for (const Node &n : list.steps)
+    if (n.kind == mrlang_solvers::RUN)
+      all.push_back({n.what, n.adjoint});
+  return object(all);
+}
+/// The linear system it solves, or -1
+PyObject *compiled_system(const Compiled &list) {
+  return object(list.solve == NONE ? NONE : list.steps[list.solve].what);
+}
+PyObject *compiled_shape(const Compiled &list) { return object(list.shapes[0]); }
+PyObject *compiled_vectors(const Compiled &list) { return object(list.vectors()); }
+
+PyObject *compiled_bind(Compiled &list, std::vector<Address> programs, Address system,
+                        Address buffers) {
+  std::size_t i = 0;
+  for (std::size_t k = 0; !PyErr_Occurred() && k < list.steps.size(); ++k) {
+    if (list.steps[k].kind == mrlang_solvers::SOLVE)
+      list.ops[k].system = static_cast<mrlang_solvers::System *>(system.at);
+    if (list.steps[k].kind != mrlang_solvers::RUN)
+      continue;
+    if (i == programs.size())
+      PyErr_SetString(PyExc_ValueError, "fewer programs than operators");
+    else
+      list.ops[k].program = static_cast<const mrlang_solvers::Program *>(programs[i++].at);
+  }
+  list.layer.buffers = static_cast<void **>(buffers.at);
+  return PyErr_Occurred() ? nullptr : object(static_cast<void *>(&list.layer));
+}
+
+PyObject *compiled_set(Compiled &list, std::vector<double> values, double loose) {
+  return PyErr_Occurred() ? nullptr : object(list.set(values, loose));
+}
+PyObject *compiled_turns(Compiled &list, std::vector<std::vector<double>> values, int64_t count,
+                         double still, double loose, double beside) {
+  if (PyErr_Occurred())
+    return nullptr;
+  list.turns(std::move(values), count, still, loose, beside);
+  return none();
+}
+PyObject *compiled_done(const Compiled &list) { return object(list.layer.done); }
+PyObject *compiled_gradients(Compiled &list) { return object(list.gradients()); }
+
+PyMethodDef compiled_methods[] = {
+    python<compiled_places>("places", "places(): the arrays' shapes, and which is what"),
+    python<compiled_programs>("programs", "programs(): the operators it applies"),
+    python<compiled_system>("system", "system(): the linear system it solves, or -1"),
+    python<compiled_shape>("shape", "shape(): of an image"),
+    python<compiled_vectors>("vectors", "vectors(): the memory it needs, in images"),
+    python<compiled_bind>("bind", "bind(programs, system, buffers): what it runs with, by address; "
+                                  "the address of the list (runtime/layers.h)"),
+    python<compiled_set>("set", "set(values, loose): the scalars, and a tolerance that is enough; the solve's rho"),
+    python<compiled_turns>("turns", "turns(values, count, still, loose, beside): how often it runs, and with "
+                                    "which scalars, the last of them again and again"),
+    python<compiled_done>("done", "done(): how often it ran"),
+    python<compiled_gradients>("gradients", "gradients(): the learned scalars', after a run"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyType_Slot compiled_slots[] = {
+    {Py_tp_doc, const_cast<char *>("A list of operations with a place for every array.")},
+    {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<Compiled>)},
+    {Py_tp_methods, compiled_methods},
+    {0, nullptr}};
+
+PyType_Spec compiled_spec = {"mrlang_call.Compiled", sizeof(Holder<Compiled>), 0,
+                             Py_TPFLAGS_DEFAULT, compiled_slots};
+
+} // namespace
+
+#endif

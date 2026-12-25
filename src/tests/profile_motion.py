@@ -1,6 +1,6 @@
 """Time of every kernel in the normal, encoding and adjoint of bench_motion.py's case.
 
-    python -W ignore profile_motion.py bartorch|mrlang [coils] [kernels, or 0] [oblique]
+python -W ignore profile_motion.py bartorch|mrlang [coils] [kernels, or 0] [oblique]
 """
 
 import collections

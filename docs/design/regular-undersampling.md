@@ -92,7 +92,47 @@ cost formula counts it so (`_counts.FOLD_FILLS`), and `_lattice._quicker` keeps 
 bartorch 0.0.55 on the A40 takes 21.6 / 1370, 14.2 / 906 and 4.0 / 664 for these three (ours above), and
 0.68 ms at 5 x 136 x 156.
 
-On the CPU the passes over the maps are most of what is left. They read a line of the image at a time; the
+### One trip on the CPU
+
+Where the CPU's line library has the form, the plain kernels of the table's last column are not used but
+the other half of `fold.cuh`:
+
+- **A volume** (`folded_piece`): a thread takes the places that fall on some short lines over a piece of the
+  readout that its cache holds, and goes through all coils with them. The image is read and written once
+  and every map read once. The rows of a map that a piece needs lie pages apart, where a processor does
+  not read ahead by itself, so they are asked for eight rows early.
+- **Planes** (`folded_plane`): in a solve that goes through a few places along the readout at a time
+  (`_places.py`), the readout is in front and a thread takes a place: its plane, the maps of a coil there
+  and the short lines all fit the cache of a core.
+
+4 cores, 12 coils. `A.N`, ms and MiB at the peak with the answer in it (two of them alive at the peak):
+
+| matrix | plain kernels, short | one trip |
+|---|---|---|
+| 32 x 432 x 496 | 133 / 157 | 99 / 104 |
+| 40 x 270 x 310 | 56 / 102 | 51 / 51 |
+| 90 x 128 x 128 | 34 / 45 | 14 / 22 |
+| 5 x 136 x 156 | 3.4 / 2 | 3.3 / 1 |
+| 4 x 240 x 240 | 1.8 / 4 | 2.1 / 3 |
+
+An iteration of conjugate gradients (30 of them for the last column, whose first step copies the maps in the
+solve's order; 10 for the others), ms and MiB at the peak:
+
+| matrix | before | one trip, whole volume | one trip, 16 places at a time |
+|---|---|---|---|
+| 32 x 432 x 496 | 139 / 314 | 115 / 261 | **72 / 104** |
+| 40 x 270 x 310 | 59 / 153 | 55 / 153 | **30 / 32** |
+
+With a known phase and real images (partial Fourier) the phase goes into the maps of the places at hand:
+40 x 270 x 310, 10 iterations, 94 / 181 to 53 / 31.
+
+So such a solve goes through a few places at a time (`_places.plan`), where it held the whole volume before.
+With 4 iterations it takes 63 ms for 59, or 164 for 116, and the same small memory. Timings on this machine
+vary by a fifth between runs.
+
+### The plain kernels
+
+The passes over the maps are most of what is left there. They read a line of the image at a time; the
 tables are read once a line (`mri-parallelize-outer-loops` moves those reads in front of it), without
 which LLVM does not vectorize them and the way back takes 336 ms and not 72. In the same pass a parallel
 loop inside another became a plain one. That helps matrices along an axis too: a subspace normal,

@@ -129,14 +129,14 @@ class _Points:
         self, adjoint: bool, batch: int, image: torch.Tensor, samples: torch.Tensor
     ) -> None:
         if self.kind == "cuda":
-            return self.run_on_card(adjoint, batch, image, samples)
+            return self.transform(adjoint, batch, image, samples)
         failed = self._apply(
             self.handle, int(adjoint), batch, image.data_ptr(), samples.data_ptr()
         )
         if failed:
             raise RuntimeError(self._error().decode())
 
-    def run_on_card(
+    def transform(
         self,
         adjoint: bool,
         batch: int,
@@ -147,9 +147,9 @@ class _Points:
         scale: float = 1.0,
         add: bool = False,
     ) -> None:
-        """CUDA only: ``batch`` transforms times ``scale`` and the ``weights``
-        of the samples; with ``maps``, one a transform, of one image times
-        each.  ``add``: to what the output holds."""
+        """``batch`` transforms times ``scale`` and the ``weights`` of the
+        samples; with ``maps``, one a transform, of one image times each (on the
+        CPU always with maps).  ``add``: to what the output holds."""
         how = _Transform(
             int(adjoint),
             int(add),
@@ -160,6 +160,10 @@ class _Points:
             None if weights is None else weights.data_ptr(),
             scale,
         )
+        if self.kind == "cpu":
+            if self.lib.mrlang_cpu_nufft_sense(self.handle, ctypes.byref(how)):
+                raise RuntimeError(self._error().decode())
+            return
         with torch.cuda.device(self.device):
             how.stream = torch.cuda.current_stream().cuda_stream
             size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
@@ -1565,7 +1569,7 @@ class NUFFT(LinearOperator):
                 rank == 4
                 and narrow
                 and len(n) == 3
-                and splits in (0, 2)
+                and splits in (0, 1, 2)
                 and _runtime.fast_lines() is not None
                 and {*n[:splits], *long[splits:]} <= _runtime.FAST_LENGTHS
             )
@@ -2060,7 +2064,7 @@ class NUFFT(LinearOperator):
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
         given = (adjoint, batch, *((out, x) if adjoint else (x, out)))
         if self._points.kind == "cuda":
-            self._points.run_on_card(*given, scale=scale)
+            self._points.transform(*given, scale=scale)
             return out
         self._points.run(*given)
         return out.mul_(scale)
@@ -2117,7 +2121,7 @@ class NUFFT(LinearOperator):
         out = torch.empty(shape, dtype=torch.complex64, device=x.device)
         if self._points.kind == "cuda":
             x = x.contiguous()
-            self._points.run_on_card(
+            self._points.transform(
                 self.adjoint,
                 batch,
                 *((out, x) if self.adjoint else (x, out)),
@@ -2143,19 +2147,24 @@ class NUFFT(LinearOperator):
 
 
 class _SenseNUFFT(LinearOperator):
-    """``NUFFT @ Multiply(maps)`` (or its adjoint) on an NVIDIA card as one
-    step: the coil maps are applied where cuFFT reads or writes the
+    """``NUFFT @ Multiply(maps)`` (or its adjoint) as one step.  On an NVIDIA
+    card the coil maps are applied where cuFFT reads or writes the
     oversampled grid, and the weights where a sample is read or written, so the
     stack of coil images is never stored.  With a basis, a coefficient at a
     time (bartorch ``nufft_fi_adjoint``, src/csrc/substitute/nufft_finufft.c),
     its row of the basis multiplied into the weights, each added to the samples
     of those before: neither the coil images of the other coefficients nor
-    its own are stored."""
+    its own are stored.  On the CPU FINUFFT is given the coils' images and
+    samples of one coefficient, which runtime/cpu/nufft.cpp holds for a call."""
 
     _native = True
     _into = True  # writes where it is told to
     _adds = True  # or adds to what is there
-    _label = "cuFINUFFT, coil maps and weights fused"
+
+    @property
+    def _label(self) -> str:
+        library = "FINUFFT" if self.maps.device.type == "cpu" else "cuFINUFFT"
+        return library + ", coil maps and weights fused"
 
     def __init__(self, nufft: NUFFT, maps: torch.Tensor) -> None:
         self.nufft, self.maps = nufft, maps
@@ -2173,7 +2182,7 @@ class _SenseNUFFT(LinearOperator):
     ) -> _SenseNUFFT | None:
         """The fused step for two consecutive factors (in order of
         application), where one exists."""
-        if device.type != "cuda":
+        if device.type not in ("cuda", "cpu"):
             return None
         if isinstance(second, NUFFT) and not second.adjoint:
             nufft, mult = second, first
@@ -2189,7 +2198,11 @@ class _SenseNUFFT(LinearOperator):
         if nufft.basis is not None:  # the maps are shared by the coefficients
             image = (nufft.basis.shape[0], *image)
             maps = (*nufft.batch, 1, *nufft.spatial)
-            if nufft.batch == (1,) and w.dim() == len(maps) and 1 in mult._constant:
+            if (
+                nufft.batch == (1,)
+                and w.dim() == len(maps)
+                and 1 in getattr(mult, "_constant", ())
+            ):
                 w = w[:, :1]  # one coil: ``Multiply`` repeated it for each
         if (
             mult.pairs
@@ -2197,6 +2210,8 @@ class _SenseNUFFT(LinearOperator):
             or tuple(w.shape) != maps
             or tuple(mult.ishape) != tuple(image)
         ):
+            return None
+        if device.type == "cpu" and not nufft_library("cpu").mrlang_fused:
             return None
         return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
 
@@ -2221,7 +2236,7 @@ class _SenseNUFFT(LinearOperator):
         coils = self.maps.shape[0]
 
         def run(image, weights, add):
-            n._points.run_on_card(
+            n._points.transform(
                 self.adjoint,
                 coils,
                 image,

@@ -190,3 +190,13 @@ def test_what_is_no_lattice_is_refused():
     assert G.matches(lattice((1, 24, 20), 2, 1, first=6))
     assert not G.matches(lattice((1, 24, 20), 3, 1))
     assert "k-space" in G.plan()
+
+
+def test_the_adjoint_runs_first_or_second():
+    """The operator and its adjoint share the tables, whoever makes them."""
+    k, mask = torch.randn(2, 12, 10, dtype=torch.complex64), torch.zeros(12, 10)
+    mask[::2] = 1
+    G = mr.Grappa(k, mask, kernel_size=(3, 3))
+    there = torch.vdot(G(k).flatten(), k.flatten())
+    back = torch.vdot(k.flatten(), G.H(k).flatten())
+    assert abs(there - back) < 1e-3 * abs(back)

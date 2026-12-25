@@ -6,7 +6,7 @@ import copy
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _linop, _places
+from mrlang import _coils, _cost, _linop, _places
 
 P = mr.priors
 
@@ -254,3 +254,172 @@ def test_a_stack_with_a_basis_takes_one_function_for_all_slices(both, storage, r
     given["traj"] = traj.clone()
     given["traj"][2, 20, :, 0] += 0.3
     assert "a stack" not in mr.Sense(maps, **given).N.plan()
+
+
+KINDS = ["readout z", "readout x", "half", "kernels", "stack", "phase"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("tol", [0.0, 1e-5])
+def test_admm_solves_apart_beside_a_prior_that_looks_along_the_readout(both, kind, tol):
+    """The priors see the whole image, the linear solves a few places of it
+    (runtime/parts.h): converged ones agree with those of the whole."""
+    g = torch.Generator().manual_seed(4)
+    shape = (14, 20, 18)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(20, 18, generator=g) < 0.5).float()[None]
+    if kind == "readout x":
+        mask = (torch.rand(14, 20, generator=g) < 0.5).float()[..., None]
+    if kind == "kernels":
+        small = torch.randn(4, 5, 5, 5, dtype=torch.complex64, generator=g)
+        E = mr.Sense(small, shape, mask=mask, kernels=True)
+    elif kind == "stack":
+        traj = _turning_stack(6, 11, 20, 15)
+        basis = torch.linalg.qr(torch.randn(6, 3, generator=g))[0].T
+        maps = torch.randn(3, 11, 20, 20, dtype=torch.complex64, generator=g)
+        E = mr.Sense(maps, traj=traj, basis=basis)
+    else:
+        storage = torch.bfloat16 if kind == "half" else None
+        phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+        phase = phase if kind == "phase" else None
+        E = mr.Sense(maps, mask=mask, storage=storage, phase=phase)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    size = mr.max_eig(E.N, x)
+    b = E.N(x) / size
+    seen = []
+
+    def shrunk(v, sigma):
+        seen.append(tuple(v.shape))
+        return v * 0.8 + 0.1 * v.roll(1, 1 if kind == "readout z" else -1)
+
+    axes = (-3, -2, -1)
+    for made in (lambda: P.Wavelet(axes, 0.02), lambda: P.ImplicitPrior(shrunk, 0.1)):
+
+        def run(made=made):
+            how = {"rho": 0.3 * size, "iters": 13, "cg_iters": 40, "cg_tol": tol}
+            with torch.no_grad():
+                return mr.admm(E.N, b * size, made(), **how)
+
+        whole, apart = both(run, 4)
+        _close(apart, whole, 2e-4 if tol else 3e-5)
+    assert set(seen) == {tuple(b.shape)}
+
+
+def test_admm_apart_starts_where_it_is_told(both):
+    g = torch.Generator().manual_seed(5)
+    maps = torch.randn(4, 14, 20, 18, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(1, 20, 18, generator=g) < 0.5).float()
+    E = mr.Sense(maps, mask=mask)
+    b = E.N(torch.randn(E.ishape, dtype=torch.complex64, generator=g))
+    x0 = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+
+    def run():
+        prior = [P.Wavelet((-3, -2, -1), 0.5), P.NonNegative()]
+        with torch.no_grad():
+            return mr.admm(E.N, b, prior, x0=x0, rho=[4, 2, 1], iters=4, cg_iters=60)
+
+    _close(*both(run, 5), 1e-3)
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("pattern", ["random", "regular", "basis"])
+def test_a_known_phase_goes_into_the_maps_of_the_places(both, storage, pattern):
+    """Real images: partial Fourier's constraint, around the kernel."""
+    shape, g = (12, 16, 20), torch.Generator().manual_seed(5)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask, basis = (torch.rand(12, 16, 1, generator=g) < 0.6).float(), None
+    if pattern == "regular":
+        mask = torch.zeros(12, 16, 1)
+        mask[::2, 6::2] = 1
+    if pattern == "basis":
+        mask = (torch.rand(5, 12, 16, 1, generator=g) < 0.6).float()
+        basis = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T.contiguous()
+    phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+    E = mr.Sense(maps, mask=mask, basis=basis, phase=phase, storage=storage)
+    b = E.H(E(torch.randn(E.ishape, generator=g) + 0j))
+    limit = 2e-6 if storage is None else 5e-3  # maps rounded once more
+    lead = len(E.ishape) - 3
+
+    def run():
+        prior = P.Wavelet((lead, lead + 1), 0.05, joint_axes=(0,) * lead, seed=4)
+        return mr.fista(E.N, b, prior, step=0.02, iters=6)
+
+    whole, parts = both(run, 5)
+    _close(whole, parts, limit)
+    assert not parts.imag.any()
+
+
+@pytest.mark.parametrize("kind", ["plain", "half", "phase", "tv in plane"])
+@pytest.mark.parametrize("tol", [0.0, 1e-6])
+def test_an_unrolled_step_has_its_solve_taken_apart(both, kind, tol):
+    """Forward, and backward with one more solve of the same kind; the network
+    sees the whole image, whose readout it couples."""
+    g = torch.Generator().manual_seed(6)
+    shape = (14, 20, 18)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(1, 20, 18, generator=g) < 0.5).float()
+    phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+    how = {"half": {"storage": torch.bfloat16}, "phase": {"phase": phase}}
+    E = mr.Sense(maps, mask=mask, **how.get(kind, {}))
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    size = mr.max_eig(E.N, x)
+    b, w = E.N(x) / size, torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+
+    def run():
+        gain = torch.tensor(0.7, requires_grad=True)
+        given = (b * size).requires_grad_()
+
+        def net(v, sigma):
+            return gain * v + 0.1 * v.roll(1, 0)
+
+        prior = [P.ImplicitPrior(net, 0.1)]
+        if kind == "tv in plane":
+            prior.append(P.TotalVariation((1, 2), 0.05))
+        block = mr.ADMMBlock(prior, rho=0.3 * size, cg_iters=50, cg_tol=tol)
+        block.rho.requires_grad_()
+        out = mr.Unrolled(block, 3)(E.N, given)
+        (out.conj() * w).sum().real.backward()
+        learned = torch.stack([block.rho.grad * size, gain.grad])
+        return out.detach(), given.grad * size, learned
+
+    whole, apart = both(run, 4)
+    for one, other in zip(whole, apart, strict=True):
+        _close(one, other, 2e-4)
+
+
+@pytest.mark.parametrize("terms", ["network", "tv", "both"])
+def test_a_solve_in_a_step_has_its_own_order_of_the_axes(monkeypatch, terms):
+    """All places at once, where a term of the solve couples them."""
+    g = torch.Generator().manual_seed(7)
+    maps = torch.randn(4, 24, 20, 18, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(1, 20, 18, generator=g) < 0.5).float()
+    E = mr.Sense(maps, mask=mask)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    size, w = mr.max_eig(E.N, x), torch.randn(E.ishape, generator=g)
+    b = E.N(x) / size
+    seen, turned = [], _places.Turned
+
+    def noted(*args):
+        seen.append(turned(*args))
+        return seen[-1]
+
+    def run():
+        priors = [P.ImplicitPrior(lambda v, sigma: 0.7 * v, 0.1)] * (terms != "tv")
+        if terms != "network":
+            priors.append(P.TotalVariation((0, 2), 0.05))
+        block = mr.ADMMBlock(priors, rho=0.3 * size, cg_iters=50, cg_tol=0.0)
+        given = (b * size).requires_grad_()
+        out = mr.Unrolled(block, 3)(E.N, given)
+        (out * w).sum().real.backward()
+        return out.detach(), given.grad * size
+
+    monkeypatch.setattr(_places, "Turned", noted)
+    monkeypatch.setattr(_cost, "turned", lambda *_: True)
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    whole = run()
+    assert not seen
+    monkeypatch.setenv("MRLANG_PLACES", "")
+    other = run()
+    assert seen and bool(seen[0].terms) == (terms != "network")
+    for one, two in zip(whole, other, strict=True):
+        _close(one, two, 2e-4)

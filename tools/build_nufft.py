@@ -166,8 +166,8 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
         ]
         ducc = next(cpm.glob("ducc0/*/src"))
         obj = build / "mrlang_nufft.o"
-        compile_flags = ["-O2", "-std=c++17", "-fvisibility=hidden", *arch.split()]
-        compile_flags.append("-DMRLANG_FOREIGN_OPENMP")
+        compile_flags = ["-O3", "-std=c++17", "-fvisibility=hidden", *arch.split()]
+        compile_flags += ["-DMRLANG_FOREIGN_OPENMP", *omp.split()]
         run(
             [tools["c++"], *compile_flags, f"-I{src / 'include'}", f"-I{ducc}"]
             + ["-c", ROOT / "runtime" / "cpu" / "nufft.cpp", "-o", obj]
@@ -183,7 +183,21 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
 
 def share_fft(src: pathlib.Path) -> None:
     """Send FINUFFT's transforms to the runtime: its ducc0::c2c calls become
-    those of runtime/cpu/finufft_fft.h.  The only change to its CPU code."""
+    those of runtime/cpu/finufft_fft.h.  runtime/cpu/nufft.cpp takes a plan's
+    steps one by one, so it is named a friend there.  These are the only changes
+    to its CPU code."""
+    header = src / "include" / "finufft" / "plan.hpp"
+    text = header.read_text()
+    anchor = "template<typename TF> struct FINUFFT_PLAN_T { // the main plan class"
+    start = text.find("\nprivate:\n", text.find(anchor))
+    if anchor not in text or start < 0:
+        sys.exit("finufft/plan.hpp is not as expected: cannot add the friend")
+    friend = "\n  friend struct ::mrlang_steps;\n"
+    header.write_text(
+        text[:start].replace(anchor, "struct mrlang_steps;\n" + anchor)
+        + friend
+        + text[start:]
+    )
     path = src / "src" / "fft.cpp"
     text = path.read_text()
     include = '#include "ducc0/fft/fftnd_impl.h"\n'
@@ -241,18 +255,18 @@ def main() -> None:
         ducc = ducc or next((work / "cpm").glob("ducc0/*/src"))
         dst = out / f"nufft_cpu_{level}.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+        obj = build / "mrlang_nufft.o"
+        # Apart from linking, which must not bring an OpenMP runtime in.
+        run(
+            [cxx, "-O3", "-std=c++17", "-fPIC", "-fopenmp", "-fvisibility=hidden"]
+            + [*_level_flags(level), f"-I{src / 'include'}", f"-I{ducc}"]
+            + ["-c", ROOT / "runtime" / "cpu" / "nufft.cpp", "-o", obj]
+        )
         run(
             [
                 cxx,
-                "-O2",
-                "-std=c++17",
-                "-fPIC",
                 "-shared",
-                "-fvisibility=hidden",
-                *_level_flags(level),
-                f"-I{src / 'include'}",
-                f"-I{ducc}",
-                ROOT / "runtime" / "cpu" / "nufft.cpp",
+                obj,
                 build / "src" / "libfinufft.a",
                 build / "src" / "common" / "libfinufft_common.a",
                 build / "src" / "libducc0.a",

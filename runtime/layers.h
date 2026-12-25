@@ -5,7 +5,7 @@
 // applications of operators, combinations of vectors, proximal steps and maybe a
 // linear solve.  Its gradient is the transposed list: an operator becomes its
 // adjoint, a combination hands its result to every vector in it, a proximal step
-// becomes its derivative, a solve one more solve.  _tape.py writes both lists;
+// becomes its derivative, a solve one more solve.  common/list.h makes both lists;
 // this runs them.  Combinations that belong together arrive as one operation,
 // which is one pass over the arrays, and one that ends in a soft threshold is
 // one pass with it.
@@ -15,59 +15,10 @@
 
 #include <type_traits>
 
+#include "common/ops.h"
 #include "solvers.h"
 
 namespace mrlang_solvers {
-
-constexpr int TERMS = 4;
-
-enum OpKind : int32_t {
-  RUN = 0,     // out = A in
-  SUM = 1,     // out = sum_i c_i in_i
-  SHRINK = 2,  // w = sum_i c_i in_i;  out = w shrunk by t;  dual = w - out
-  CLAMP = 3,   // out = the parts of in that are above zero
-  TANGENT = 4, // out = the derivative of a shrinkage by t applied to out
-  MASK = 5,    // out = out where a clamped array is above zero
-  DOT = 6,     // Re <in_0, in_1>
-  SOLVE = 7,   // (N + rho K + lam) x = r, in the buffers of `cg`
-  // Of total generalized variation, see common/differences.h.  size: an image
-  LIFT = 8,   // out = c_0 (G in_0, 0) + c_1 (in_1, E in_1) + the other terms
-  DROP = 9,   // out = G^H in, or with `part` the field in + E^H in
-  SWEEP = 10, // out = a sweep from zero for out, from the last with `part`
-  NORM = 11,  // |sum_i c_i in_i|, for the tolerance of the solve that follows
-};
-
-/// Mirrors _tape.Op.
-struct Op {
-  int32_t kind, terms; // SOLVE: how it starts, as for `cg`.  LIFT: past two
-  // TANGENT and MASK: in[0] is what the step returned.  SOLVE from READY: the
-  // right-hand side is the residual less in[0] plus in[1], or NORM has seen it: -1.
-  int32_t in[TERMS];
-  int32_t out, dual; // dual: or -1
-  double c[TERMS];
-  double t;
-  double lift;            // TANGENT: see `tangent`
-  int64_t size;           // complex entries
-  const Program *program; // RUN
-  const Layout *layout;   // SHRINK, TANGENT
-  System *system;         // SOLVE, with rho = c[0] and lam = c[1]
-  double *result;         // DOT, and TANGENT for its derivative in t, or null
-  const Grid *grid;       // LIFT, DROP, SWEEP
-  // SHRINK in two parts, or null: from entry `split` on by ratio t.  TANGENT: of
-  // the entries from `split` on.
-  const Layout *second;
-  int64_t split;
-  double ratio;
-  int32_t part, padding;
-};
-
-struct Layer {
-  Op *ops;
-  void **buffers;
-  int64_t count;
-  double tol; // of the linear solves, as are:
-  int64_t iters, check;
-};
 
 /// sum_i c_i in_i
 template <int N> struct Sum {
@@ -214,6 +165,28 @@ template <class V> int64_t layer(V &v, Layer &f) {
     }
   }
   flush();
+  return 0;
+}
+
+/// Runs the list as often as it says.
+template <class V> int64_t layers(V &v, Layer &f) {
+  if (!f.turns)
+    return layer(v, f);
+  bool still = false;
+  for (f.done = 0; f.done < f.turns && !still; ++f.done) {
+    if (layer(v, f))
+      return -1;
+    if (f.moved_count) {
+      v.clear(S0, 3);
+      for (int64_t k = 0; k < f.moved_count; ++k)
+        v.measure(f.buffers[f.moved[k].now], f.buffers[f.moved[k].before], f.moved[k].size);
+      double s[3]; // |new - old|^2, |new|^2, |old|^2
+      v.read(S0, 3, s);
+      still = s[0] <= f.still * f.still * s[1];
+    }
+    v.flush(); // what waits has the arrays' addresses, but not `next` their places
+    still = f.next(f.context, f.done) || still;
+  }
   return 0;
 }
 
