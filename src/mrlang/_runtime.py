@@ -12,6 +12,7 @@ import pathlib
 import platform
 import sys
 import time
+from collections.abc import MutableMapping
 
 from . import _fft, _packed
 from ._compile import (
@@ -455,6 +456,10 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
                 lib.mrlang_cpu_shrink.restype = None
                 lib.mrlang_cpu_shrink.argtypes = [ptr, ptr, f64, *where]
+            if kind == "cpu" and hasattr(lib, "mrlang_lines_run"):  # common/lines.h
+                call = [ptr, ptr, ctypes.c_int]
+                lib.mrlang_lines_run.argtypes = [*call, ptr, ptr, ctypes.c_int]
+                lib.mrlang_lines_able.argtypes = call
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64
@@ -979,13 +984,10 @@ def _callback_kernel(text: str, otherwise, inside):
     alone = inside()
     if alone is None:
         return None
-    made = _line_kernel(text, otherwise, [lib])
-
-    def run(*args, instead: bool = True) -> bool:
-        lib.mrlang_callbacks_last_alone(alone)
-        return made(*args, instead=instead)
-
-    run.fused = run.inside = True
+    run = _line_kernel(text, otherwise, [lib], (lib.mrlang_callbacks_last_alone, alone))
+    if run is None:
+        return None
+    run.inside, run.in_place = True, None
     run.form = symbol(text, True), "callbacks"
     return run
 
@@ -1176,7 +1178,32 @@ def line_length(need: int) -> int:
 
 #: How often a line kernel ran, and how often it handed over to the plain
 #: kernel instead (a length it does not take, a launch the card refused).
-LINE_CALLS = {"fused": 0, "plain": 0}
+class _Counts(MutableMapping):
+    """Numbers by name, in an array that C++ counts in too."""
+
+    def __init__(self, *names: str) -> None:
+        self.names, self.ran = names, (ctypes.c_int64 * len(names))()
+
+    def __getitem__(self, name: str) -> int:
+        return self.ran[self.names.index(name)]
+
+    def __setitem__(self, name: str, n: int) -> None:
+        self.ran[self.names.index(name)] = n
+
+    def __delitem__(self, name: str) -> None:
+        raise TypeError("the counts are fixed")
+
+    def __iter__(self):
+        return iter(self.names)
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def __repr__(self) -> str:
+        return repr(dict(self))
+
+
+LINE_CALLS = _Counts("fused", "plain")
 
 
 def tune_lines(**settings: int) -> dict[str, int]:
@@ -1233,10 +1260,64 @@ def lines_ends(ends):
         raise RuntimeError("more than one kernel ran where a solver's sum was taken")
 
 
-def _line_kernel(text: str, plain, libraries=None):
+class _Way(ctypes.Structure):
+    """A form in one library.  Mirrors ``Way`` in runtime/common/lines.h."""
+
+    _fields_ = [(n, ctypes.c_void_p) for n in ("fn", "stream", "ends", "tune", "news")]
+
+
+_GIVE = ctypes.CFUNCTYPE(ctypes.c_int)
+_HEARD = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_double),
+)
+
+
+class _Lines(ctypes.Structure):
+    """A form in all of them.  Mirrors ``Lines`` in runtime/common/lines.h."""
+
+    _fields_ = [
+        ("ways", ctypes.POINTER(_Way)),
+        ("count", ctypes.c_int64),
+        ("forget", ctypes.POINTER(ctypes.c_void_p)),
+        ("libraries", ctypes.c_int64),
+        ("plain", ctypes.c_void_p),
+        ("other", ctypes.c_void_p),
+        ("prepare", ctypes.c_void_p),
+        ("prepared", ctypes.c_int64),
+        ("give_back", _GIVE),
+        ("heard", _HEARD),
+        ("ran", ctypes.POINTER(ctypes.c_int64)),
+    ]
+
+
+@_GIVE
+def _give_back() -> int:
+    """What is held idle goes back to the card (``_GIVE_BACK``)."""
+    import torch
+
+    release_scratch()
+    torch.cuda.empty_cache()
+    return 0
+
+
+def _address(fn) -> int | None:
+    return None if fn is None else ctypes.cast(fn, ctypes.c_void_p).value
+
+
+def _line_kernel(text: str, plain, libraries=None, prepare=None):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
-    length is not one it was compiled for, and the plain kernel runs."""
+    length is not one it was compiled for, and ``plain`` runs: a compiled kernel or
+    another of these.  ``prepare``: a function and a number that it is called with
+    before each product.
+
+    How it is started is C++ (runtime/common/lines.h), which the solvers' loops call
+    themselves, given ``run.lines``."""
     name = symbol(text, True)
     if libraries is None:
         libraries = _passes_libraries()
@@ -1244,65 +1325,70 @@ def _line_kernel(text: str, plain, libraries=None):
     found = [(lib, fused) for lib, fused in found if fused is not None]
     if not found:
         return None
-    for _, fused in found:
-        fused.restype = ctypes.c_int
     import torch
 
-    def run(*args, instead: bool = True) -> bool:
-        # 1: a length (or, with cuFFTDx, a number of coefficients) the
-        # kernel does not take; 4: a launch the card refused.  Nothing but
-        # scratch was written: the next library's kernel runs, then the
-        # plain one.
-        for lib, fused in found:
-            lib.mrlang_lines_stream(torch.cuda.current_stream().cuda_stream)
-            if _ENDS_ASKED is not None:
-                lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
-            code = fused(*args)
-            if code == 2:
-                # No room for the scratch volumes, and nothing written yet:
-                # again with what is held idle given back (``_GIVE_BACK``).
-                release_scratch()
-                torch.cuda.empty_cache()
-                if _ENDS_ASKED is not None:
-                    lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
-                code = fused(*args)
-            if code not in (1, 4):
-                break
-        # Every library was told which event to wait for (``lines_wait``), and
-        # one ran.  The others must not wait for it in a later kernel, when
-        # the event may be gone.
-        for each in line_libraries():
-            each.mrlang_lines_forget()
-        if code in (1, 4) and plain is not None:
-            if instead:
-                LINE_CALLS["plain"] += 1
-                plain(*args)
-            return instead
-        LINE_CALLS["fused"] += 1
-        if code:
-            raise RuntimeError(f"mrlang line kernel failed with code {code}")
-        # Launches it met for the first time on this card, and blocks it found
-        # to suit them (``_choices.blocks``).
-        if lib.chooses:
-            from . import _choices
+    start = solver_library("cpu")
+    if not hasattr(start, "mrlang_lines_run"):
+        return None  # solvers built before they started these
 
-            _choices.blocks(lib, torch.device("cuda", torch.cuda.current_device()))
-        return True
+    @_HEARD
+    def heard(way: int, said: int, launch: int, what, us) -> None:
+        from . import _choices
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        _choices.hear(found[way][0], device, said, launch, what[:8], us[:2])
+
+    ways = (_Way * len(found))()
+    for way, (lib, fused) in zip(ways, found, strict=True):
+        way.fn = _address(fused)
+        for entry in ("stream", "ends", "tune"):
+            setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
+        way.news = _address(lib.mrlang_lines_news) if lib.chooses else None
+    others = line_libraries()
+    forget = (ctypes.c_void_p * len(others))(
+        *(_address(lib.mrlang_lines_forget) for lib in others)
+    )
+    other = getattr(plain, "lines", None)
+    lines = _Lines(
+        ways,
+        len(ways),
+        forget,
+        len(others),
+        _address(plain) if other is None else None,
+        None if other is None else ctypes.addressof(other),
+        prepare and _address(prepare[0]),
+        prepare[1] if prepare else 0,
+        _give_back,
+        heard,
+        LINE_CALLS.ran,
+    )
+    at = ctypes.byref(lines)
+
+    def words(args):
+        made = (ctypes.c_int64 * len(args))()
+        for i, a in enumerate(args):
+            made[i] = a if isinstance(a, int) else a.value or 0
+        return made, len(args)
+
+    def run(*args, instead: bool = True) -> bool:
+        """Whether the product was taken, by this one or ``instead``."""
+        stream = torch.cuda.current_stream().cuda_stream
+        ends = None if _ENDS_ASKED is None else ctypes.byref(_ENDS_ASKED)
+        code = start.mrlang_lines_run(at, *words(args), stream, ends, instead)
+        if code > 0:
+            raise RuntimeError(f"mrlang line kernel failed with code {code}")
+        return code == 0
 
     def in_place(*args) -> bool:
         """Whether the kernel that would run may write over its input."""
-        for lib, fused in found:
-            lib.mrlang_lines_tune(9, 1)
-            try:
-                said = fused(*args)
-            finally:
-                lib.mrlang_lines_tune(9, 0)
-            if said not in (1, 4):
-                return said & 17 == 17  # ``Able``, lines.cuh
-        return False
+        return bool(
+            start.mrlang_lines_able(at, *words(args)) & 1
+        )  # ``Able``, lines.cuh
 
     run.fused = True
-    run.form = symbol(text, True)
+    run.form = name
+    run.lines = lines
+    run.keeps = plain  # what `lines` points at
     # The others do not know the question, and would run.
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
     run.in_place = in_place if "mri.ramp" in text and knows else None

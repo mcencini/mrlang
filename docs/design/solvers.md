@@ -868,8 +868,10 @@ exactly a proximal step; `edges="periodic"` is.
 - `Pool`: every array of the solve, by number. All programs share one, and with
   it the intermediate arrays.
 - `Program`: an operator as a list of steps between arrays. Compiled kernels are
-  called directly. The NUFFT, PyTorch functions and operators that run in slabs
-  are callbacks.
+  called directly, on a card also the generated line kernels: which library is tried
+  first, what its answers mean, and which kernel stands in, is written once, in
+  `runtime/common/lines.h`, for the loops and for Python. The NUFFT, PyTorch functions
+  and operators that run in slabs are callbacks.
 - `ProxStep`: a proximal step. The library's own priors run in C++ (soft
   thresholding with joint axes, L2, non-negativity, low rank, wavelets with
   random shifts). Subclasses and functions are callbacks.

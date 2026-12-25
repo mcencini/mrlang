@@ -628,9 +628,10 @@ def together(coils, items, rank, spatial, traj, device: torch.device) -> bool:
 FIND_BLOCKS = os.environ.get("MRLANG_FIND_BLOCKS", "0") == "1"
 
 
-def blocks(lib, device: torch.device) -> None:
-    """Hear what a library of line kernels has to say of the blocks of its launches
-    (``mrlang_lines_news``, runtime/cuda/lines/support.cu).
+def hear(lib, device: torch.device, said: int, launch: int, what, us) -> None:
+    """Something that a library of line kernels has to say of the blocks of a launch
+    (``mrlang_lines_news``, runtime/cuda/lines/support.cu; asked for behind every
+    product, runtime/common/lines.h).
 
     The best threads and lines of a block depend on the card -- its registers, its
     shared memory, how many blocks it has at work at once -- and on the launch.  The
@@ -641,33 +642,30 @@ def blocks(lib, device: torch.device) -> None:
     it meets the launch in another process."""
     from ._compile import PIPELINE_VERSION
 
-    launch = ctypes.c_ulonglong()
-    what, us = (ctypes.c_int * 8)(), (ctypes.c_double * 2)()
-    while said := lib.mrlang_lines_news(ctypes.byref(launch), what, us):
-        kind, length, count, lines, *found = what
-        machine_name = name(device)
-        version = f"{PIPELINE_VERSION}.{KERNELS}"
-        key = _wisdom.key(machine_name, version, "blocks", launch.value)
-        if said == 2:
-            pick, rule = ("{}x{}".format(*w) for w in (found[:2], found[2:]))
-            pick = pick if found[0] else rule
-            axis = ("an outer axis", "the inner axis", "the inner axis, coupled")[kind]
-            entry = {
-                "what": f"blocks, {length} along {axis}, {lines} lines",
-                "machine": machine_name,
-                "pick": pick,
-                "blocks": found[:2],
-                "ms": {rule: round(1e-3 * us[0], 4), pick: round(1e-3 * us[1], 4)},
-            }
-            _wisdom.put("winners", key, entry)
-            continue
-        known = _wisdom.get("winners", key) if FIND_BLOCKS else None
-        given = known.get("blocks") if known else None
-        if not (isinstance(given, list) and len(given) == 2):
-            # Processes of a group would each take their own time.
-            if FIND_BLOCKS and _wisdom.on() and not _several():
-                lib.mrlang_lines_watch(launch)
-                continue
-            given = 0, 0
-        if lib.mrlang_lines_blocks(launch, *given):
-            lib.mrlang_lines_blocks(launch, 0, 0)
+    kind, length, count, lines, *found = what
+    machine_name = name(device)
+    version = f"{PIPELINE_VERSION}.{KERNELS}"
+    key = _wisdom.key(machine_name, version, "blocks", launch)
+    if said == 2:
+        pick, rule = ("{}x{}".format(*w) for w in (found[:2], found[2:]))
+        pick = pick if found[0] else rule
+        axis = ("an outer axis", "the inner axis", "the inner axis, coupled")[kind]
+        entry = {
+            "what": f"blocks, {length} along {axis}, {lines} lines",
+            "machine": machine_name,
+            "pick": pick,
+            "blocks": found[:2],
+            "ms": {rule: round(1e-3 * us[0], 4), pick: round(1e-3 * us[1], 4)},
+        }
+        _wisdom.put("winners", key, entry)
+        return
+    known = _wisdom.get("winners", key) if FIND_BLOCKS else None
+    given = known.get("blocks") if known else None
+    if not (isinstance(given, list) and len(given) == 2):
+        # Processes of a group would each take their own time.
+        if FIND_BLOCKS and _wisdom.on() and not _several():
+            lib.mrlang_lines_watch(launch)
+            return
+        given = 0, 0
+    if lib.mrlang_lines_blocks(launch, *given):
+        lib.mrlang_lines_blocks(launch, 0, 0)
