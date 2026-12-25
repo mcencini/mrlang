@@ -496,7 +496,7 @@ struct steps {
 /* The forward transform's last pass, `op.mid(g, v)` at every frequency and the
  * inverse's first, in a thread's registers: a trip there and back through shared
  * memory less for each of the three.  Frequency k of line c, of the first `live`,
- * is at g = start(c) + k, or half a period on (`centred`, as in `period`). */
+ * is at g = start(c) + k, a number or what stands for one, or half a period on (`centred`, as in `period`). */
 template <unsigned S, class L, class Start, class Op>
 MRLANG_DEVICE void turned_round(cplx* tile, Row Q, unsigned T, L l, unsigned centred, unsigned live, unsigned tid, unsigned nthreads,
 		const Start& start, const Op& op)
@@ -526,7 +526,7 @@ MRLANG_DEVICE void turned_round(cplx* tile, Row Q, unsigned T, L l, unsigned cen
 		butterfly<S>::forward(r);
 
 		/* the odd places hold the upper half of the frequencies */
-		const size_t row = start(c);
+		const auto row = start(c);
 		const unsigned low = order(l, base) + half, high = low - 2 * half;
 
 		MRLANG_UNROLL

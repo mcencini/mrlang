@@ -410,6 +410,27 @@ struct Leg {
 	}
 };
 
+/* What a pass does at a frequency of a line that moves `by` places: `there_and_back`
+ * asks for it at `line + frequency`, with the line's move found once for a run. */
+struct Turned {
+
+	struct At {
+
+		float by;
+		unsigned f;
+		MRLANG_DEVICE At operator+(unsigned k) const { return At{ by, f + k }; }
+	};
+
+	unsigned P;
+
+	MRLANG_DEVICE cplx mid(At at, cplx v) const
+	{
+		const int f = (at.f < (P + 1) / 2) ? (int)at.f : (int)at.f - (int)P;
+
+		return cmul(v, turn_of(-2.f * ((float)f / (float)P) * at.by));
+	}
+};
+
 /* A pass of one leg: a block has T lines side by side, transforms them, turns
  * every frequency, transforms them back and puts them down (`k_shear` in
  * runtime/cuda/rigid.cu).  The first pass takes what the kernel loads, summed over
@@ -476,7 +497,6 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, turns, P, tid, nthreads);
 
 	float lo = 0.f, hi = 0.f, moved = 0.f;
 
@@ -492,20 +512,17 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 		moved += leg.signs[i] * (float)leg.rows[i][2];
 	}
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
+	const int mid_lo = (int)((inner ? ny : nx) / 2), mid_hi = (int)(((0 == leg.axis) ? ny : nz) / 2);
+	const unsigned live = (from >= lines) ? 0 : ((lines - from < T) ? (unsigned)(lines - from) : T);
 
-		const unsigned e = k / T, c = k - e * T;
+	there_and_back(tile, Q, T, l, turns, P, 0, live, tid, nthreads, [&](unsigned c) {
+
 		const unsigned row = inner ? b * T + c : 0;
 		const int at_lo = inner ? (int)(row % ny) : (int)(across + c), at_hi = inner ? (int)(row / ny) : (int)other;
-		const int mid_lo = (int)((inner ? ny : nx) / 2), mid_hi = (int)(((0 == leg.axis) ? ny : nz) / 2);
-		const float by = moved + lo * (float)(at_lo - mid_lo) + hi * (float)(at_hi - mid_hi);
-		const int f = (int)order(l, e);
 
-		tile[(size_t)e * Q + c] = cmul(tile[(size_t)e * Q + c], turn_of(-2.f * ((float)((f < (int)(P + 1) / 2) ? f : f - (int)P) / (float)P) * by));
-	}
+		return Turned::At{ moved + lo * (float)(at_lo - mid_lo) + hi * (float)(at_hi - mid_hi), 0 };
 
-	MRLANG_SYNC();
-	inverse(tile, Q, T, l, turns, P, tid, nthreads);
+	}, Turned{ P });
 
 	const float scale = 1.f / (float)P;
 
