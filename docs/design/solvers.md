@@ -564,6 +564,29 @@ random 40 % of the samples, four CPU cores, distance to the solution):
 
 Other ratios of its two step sizes (0.003 to 0.3) left 3.6 to 12 % after 200 steps.
 
+What `mr.pridu` holds (`_pridu.py`). BART's step begins with the operator and ends with
+the image; here a step begins with the priors, one turn of the same circle. Then the
+extrapolated image is read by the transform as soon as it is there, and its memory is
+free after `A.N`. And what a prior is applied to next, `w = G ahead + u`, stands for the
+dual `u = w - prox(w)`: as in ADMM, the shrinkage of finite differences is a factor an
+entry, formed where it is read, and with only passes reading `w` it is in half precision
+where the image alone is wanted and the steps are up to 200. The step sizes come from
+the largest eigenvalue, whose estimate held more than the steps did with a field:
+`Strained.gram` forms the product a component at a time, and Lanczos' method no longer
+keeps the solution that nobody reads (for every solver: 3 arrays, not 4). In images,
+beside `b`, 4 coils on the CPU at 96^3 and 160^3, times at 96^3:
+
+| | before | now |
+|---|---|---|
+| total variation | 10.0, 30 ms a step | 6.0, 24 to 27 ms |
+| total generalized variation | 37.0, 51 ms | 20.0, 49 to 60 ms |
+| training 6 steps, total variation | 337 MiB, 479 ms | 317 MiB, 443 to 475 ms |
+| the same, generalized | 702 MiB, 963 ms | 628 MiB, 864 to 899 ms |
+
+The images differ by 5e-6, those of whole precision by rounding. Before a prior that
+PyTorch runs, a step by itself forms the dual in an array of its own. Not run on a card
+yet; the passes were checked by running a card's version on the CPU.
+
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory
 while it runs, and in ADMM that of the linear solve.
@@ -1059,6 +1082,17 @@ beside the data; a gradient by the images is as large as they are (200 and 32 Mi
 
 What is left is the model: a PyTorch model's own arrays are most of its memory.
 
+## Steps after the solution
+
+Where nothing regularizes a system, as in `mr.cg(A.N, b)` for undersampled data, it is
+singular, and what rounding leaves of the residual lies in part where the operator is
+zero. A step along that is as long as the operator is small there. Cartesian data of one
+coil are solved in one step; a third, fourth and fifth made the image 2e5, 1e7 and 3e7
+times too large, since the tolerance is only read every `check` steps. So with `lam=0` the
+passes themselves make no step once the residual is below four units in the last place of
+`b` (`stride` in `runtime/common/passes.h`), on a card without a word to the host. With
+`lam` or ADMM's `rho` the longest step is bounded, and the last digits still help.
+
 ## Preconditioners
 
 `M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:
@@ -1127,8 +1161,16 @@ singular the solution it finds would be another one.
 In 3-D `A^H A` can be a NUFFT and its adjoint instead of a convolution, on an A40 for
 six coils at 192³ without a basis. The circulant is made from its answers to a few voxels
 all the same (64³, 4 coils, 20 iterations on four CPU cores: 6.9 to 2.7 s). On the A40
-(6f0edcd, `bench/preconditioned.py 192`, before that was so) such data had none: 9.9 s for
-30 iterations. With three coefficients, 192³ and 6 coils:
+without a basis (97d039ed, `bench/preconditioned.py`):
+
+| A40 | 10 iterations | 30 iterations | Peak |
+|---|---|---|---|
+| 192³, with the circulant | 1.4 s, 2.40 % off | 3.3 s, 0.86 % | 434 MiB |
+| without | 1.8 s, 4.01 % | 5.4 s, 1.24 % | 352 MiB |
+| 256³, with the circulant | 2.9 s, 2.38 % | 6.9 s, 0.88 % | 1024 MiB |
+| without | 4.1 s, 3.81 % | 13.3 s, 1.13 % | 832 MiB |
+
+With three coefficients, 192³ and 6 coils (6f0edcd):
 
 | A40 | 10 iterations | 30 iterations | Peak |
 |---|---|---|---|
@@ -1147,7 +1189,9 @@ anew wherever `rho` changes, on the way back too. That is twice the memory of `m
 `src/mrlang/_precond.py` tells the size beforehand. Such a solve ends at a residual of
 3e-4 of `b`, or after ten steps. At that the distance to layers with exact solves is that
 of ten plain steps where these do well (`rho` 0.05) and 2 to 50 times smaller where they
-do not (0.5 and 2). There is none in a network whose memory is planned
+do not (0.5 and 2). Layers with a fixed number of steps (`cg_iters` with `cg_tol=0`) get
+none: it would bring them nearer to the solution, but save no time, and cost its memory.
+There is none in a network whose memory is planned
 (`mr.Unrolled(memory=)` with a denoiser), nor in `mr.FixedPoint`, whose gradient solves
 to the end. Four CPU cores, 4 coils (6 in 2-D), radial, total variation, `rho` 0.5, a run
 and a training step with `rho` learned (`bench/preconditioned.py --layers`); off: from
@@ -1162,6 +1206,17 @@ exact solves:
 
 The 3-D runs include making it. With four coefficients the gain is
 in the error; `cg_tol=1e-3` trades it for time.
+
+The same on the A40 at 192³ (97d039ed):
+
+| Layers | run, plain | circulant | training, plain | circulant | off, plain | circulant |
+|---|---|---|---|---|---|---|
+| 8 | 2.2 s, 434 MiB | 0.8 s, 543 MiB | 4.5 s, 1325 MiB | 2.9 s, 1433 MiB | 1.93 % | 0.10 % |
+| 4, 4 coefficients | 4.6 s, 1728 MiB | 2.8 s, 2309 MiB | 9.3 s, 5296 MiB | 7.7 s, 5809 MiB | 4.82 % | 0.20 % |
+
+With 8 GB free the second case makes none: it would take more than an eighth of that. Where
+`rho` is so small that the solves end at their ten steps with it too (0.012 of the largest
+eigenvalue, 256³, 4 coefficients) it saves no time, only error.
 
 Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
 more applications of `A.N` than FISTA without, and changed the weighting of the data;
@@ -1335,9 +1390,8 @@ geometric mean:
 | iterations / best | 4.1 | 2.1 | 1.36 | 1.16 | 1.41 | 2.3 |
 
 So `rho=None`, the default of `mr.admm`, makes it a fifth (`_fitting_rho`). The image's
-size is that after a few steps of conjugate gradients, there where the image is not
-empty: one on Cartesian data, for one product with `A.N`, and up to five while the
-residual is more than half of the right-hand side. For data off the grid with a basis the
+size is that after five steps of conjugate gradients, there where the image is not
+empty. For data off the grid with a basis the
 first step alone gave an image five to ten times too small, and so a `rho` as much too
 large. Distance to the solution after 20 iterations, 16 x 24 x 24, 6 coils, 4
 coefficients, with that and with now: spiral, total variation 12.8 to 3.3 % (23 and 37

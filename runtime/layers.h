@@ -285,9 +285,10 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
       Differences<V>{v, *o.grid, o.size}.curve(buffers[o.in[0]], o.c[0], out);
       break;
     case DIVERGE:
-      shared(o, o.c, buffers[o.in[1]], [&](auto z, auto) {
+      shared(o, o.c, buffers[o.in[1]], [&](auto z, auto z2) {
         void *field = o.in[0] < 0 ? nullptr : buffers[o.in[0]];
-        Differences<V>{v, *o.grid, o.size}.diverge(z, field, out);
+        const Differences<V> of{v, *o.grid, o.size};
+        o.part ? of.pull(z, z2, out) : of.diverge(z, field, out);
       });
       break;
     case LIFT: {

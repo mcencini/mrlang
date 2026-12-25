@@ -99,6 +99,7 @@ class Circulant:
 
     #: Whether it serves one linear system and may spend its spectrum on it.
     once = False
+    taken = False  # its spectrum has become an inverse
 
     def __init__(self, A: LinearOperator, *, floor: float = 1e-4) -> None:
         if not 0.0 < floor < 1.0:
@@ -247,6 +248,9 @@ class _Bound:
                 s = _symbol(g, c.ishape, c.ndim, device)
                 self.symbol = s if self.symbol is None else self.symbol.add_(s)
         # Where only this system needs the spectrum, its inverse takes its place.
+        if c.once and c.taken:
+            raise RuntimeError("this preconditioner is for one linear system")
+        c.taken = c.once
         self.weights = self.spectrum if c.once else torch.empty_like(self.spectrum)
         if c.coupled:
             F = _centred(c.shape, c.ndim)

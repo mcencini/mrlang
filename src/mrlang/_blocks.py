@@ -409,8 +409,9 @@ class ADMMBlock(ProximalBlock):
     preconditioner, as for ``mr.admm``.  By default this is made from ``A.N`` for
     data off the grid and for a basis, where the memory allows, kept with ``A.N``,
     and adapted to ``rho`` wherever that changes; such a solve ends at a residual
-    of 3e-4, the others at 1e-5 or after ten steps.  The start gets no gradient
-    of its own.
+    of 3e-4, the others at 1e-5 or after ten steps.  Layers with a fixed number
+    of steps, ``cg_iters`` with ``cg_tol=0``, get none, as it would save no time.
+    The start gets no gradient of its own.
     """
 
     @dataclasses.dataclass(frozen=True)
@@ -463,8 +464,10 @@ class ADMMBlock(ProximalBlock):
             raise ValueError("rho is a positive value, or a sequence of them")
         if isinstance(precond, str) and precond != "auto":
             raise ValueError('precond is an operator, None or "auto"')
-        self._auto = isinstance(precond, str)
-        self.precond = None if self._auto else precond
+        # So many steps whatever they reach: a preconditioner would save none.
+        counted = cg_iters is not None and cg_tol == 0
+        self._auto = isinstance(precond, str) and not counted
+        self.precond = None if isinstance(precond, str) else precond
         solve = _inner(cg_iters, cg_tol, 0.0, self.precond)
         self.cg_iters, self.cg_tol = solve["iters"], solve["tol"]
         #: Where a solve with a preconditioner of our own ends: about as near as ten

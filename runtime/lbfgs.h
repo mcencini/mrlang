@@ -418,6 +418,7 @@ template <class V> int64_t lbfgs(V &v, Lbfgs &f) {
         return -1;
       if (f.lam != 0)
         v.combine(true, f.lam, buffers[2], buffers[1], n);
+      v.clear(S0, 2); // other sums here are over twice the entries, in more parts
       v.overlap(buffers[2], buffers[1], S0, n);
       v.overlap(buffers[2], f.b, S1, n);
       v.read(S0, 2, s);

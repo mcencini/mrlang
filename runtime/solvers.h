@@ -287,6 +287,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   }
   const bool plain = K.inverse == nullptr;
   void *z = plain ? r : buffers[K.z];
+  v.solving(plain);
   if (plain) {
     v.start(r, p, started, n); // p = r;  rs = |r|^2;  size = rs unless started
   } else {
@@ -324,6 +325,10 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     }
     // x waits for the pass that reads p anyway.
     v.turn(x, z, p, last, n); // x += a p;  unless last: p = z + (rs' / rs) p
+    // Only a system that nothing regularizes can be singular.  As READY without a
+    // tolerance nobody has written SIZE.
+    if (i == 0 && K.rho == 0 && K.lam == 0 && (started != READY || tol > 0))
+      v.guarded();
     if (done)
       return linear.add(i + 1, true);
   }
@@ -356,11 +361,11 @@ inline double largest(const std::vector<double> &d, const std::vector<double> &e
 /// gradients from a random right-hand side, whose scalars are the tridiagonal
 /// matrix.  12 products come closer to it than 30 of BART's `power`, which
 /// looks at the last vector alone (at most 1.4 % below against 3.7 over six
-/// encodings).  The buffers are those of `cg`: x is zero and r the start.
+/// encodings).  The buffers are those of `cg`, but x is not used; r is the start.
 /// Negative: a host step failed.
 template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t iters) {
   void **buffers = A.buffers;
-  void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
+  void *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   const auto trips = v.trips(A);
   std::vector<double> d, e;
   double kept = 0, first = 0; // beta / alpha of the step before; |r|^2 at the start
@@ -370,13 +375,14 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
   if (apply(v, A, CG_R, CG_Q))
     return -1;
   v.combine(false, 1, q, r, n);
+  v.solving(true);
   v.start(r, p, false, n);
   for (int64_t i = 1; i < std::max<int64_t>(iters, 2); ++i) {
     if (apply(v, A, CG_P, CG_Q))
       return -1;
     v.curvature(p, q, nullptr, 0, 0, n);
     v.reduce(r, q, n);
-    v.turn(x, r, p, false, n);
+    v.turn(nullptr, r, p, false, n);
     double s[3];
     v.moved(s);
     const double pq = s[0], old = s[1], fresh = s[2];

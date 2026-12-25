@@ -47,6 +47,18 @@ MRLANG_HD real ratio(double a, double b) {
   return a > least && b > least ? static_cast<real>(a / b) : real(0);
 }
 
+/// A residual below this part of the right-hand side is the rounding of the products.
+/// Of a singular system some of it lies where the operator is zero, and a step along
+/// that is as long as the operator is small there: 3e8 times the image after five
+/// steps on Cartesian data, which the first one had solved.
+constexpr double ROUNDING = 4.0 * std::numeric_limits<real>::epsilon();
+
+/// The step rs / pq, and none where the squared residual `left` is `noise` times the
+/// size of the right-hand side, or less.
+MRLANG_HD real stride(double rs, double pq, double left, double size, double noise) {
+  return left > noise * size ? ratio(rs, pq) : real(0);
+}
+
 struct Copy {
   static constexpr int In = 0, Out = 0;
   real f;
@@ -114,13 +126,14 @@ template <bool Rest, bool Shift> struct Curvature {
   }
 };
 
-/// In: rs, pq.  r -= (rs / pq) q;  |r|^2
+/// In: rs, pq, |r|^2 before, |b|^2.  r -= (rs / pq) q;  |r|^2
 struct Reduce {
-  static constexpr int In = 2, Out = 1;
+  static constexpr int In = 4, Out = 1;
   cx *r;
   const cx *q;
+  double noise; // see `stride`; below zero for none
   real a = 0;
-  MRLANG_HD void prepare(const double *in) { a = -ratio(in[0], in[1]); }
+  MRLANG_HD void prepare(const double *in) { a = -stride(in[0], in[1], in[2], in[3], noise); }
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
     const cx v = r[i] + a * q[i];
     r[i] = v;
@@ -128,16 +141,18 @@ struct Reduce {
   }
 };
 
-/// In: rs, pq, the new rs.  x += (rs / pq) p;  p = r + (new / rs) p
+/// In: rs, pq, |r|^2 before the step, |b|^2, the new rs.  x += (rs / pq) p;
+/// p = r + (new / rs) p
 template <bool Last> struct Turn {
-  static constexpr int In = 3, Out = 0;
+  static constexpr int In = 5, Out = 0;
   cx *x;
   const cx *r;
   cx *p;
+  double noise;
   real a = 0, b = 0;
   MRLANG_HD void prepare(const double *in) {
-    a = ratio(in[0], in[1]);
-    b = ratio(in[2], in[0]);
+    a = stride(in[0], in[1], in[2], in[3], noise);
+    b = ratio(in[4], in[0]);
   }
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     const cx d = p[i];
@@ -145,6 +160,16 @@ template <bool Last> struct Turn {
     if (!Last)
       p[i] = r[i] + b * d;
   }
+};
+
+/// In: rs, the new rs.  The same for who wants no x.
+struct Follow {
+  static constexpr int In = 2, Out = 0;
+  const cx *r;
+  cx *p;
+  real b = 0;
+  MRLANG_HD void prepare(const double *in) { b = ratio(in[1], in[0]); }
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { p[i] = r[i] + b * p[i]; }
 };
 
 /// p = z;  <r, z>
@@ -383,13 +408,16 @@ template <bool Centre> struct Pull {
 };
 
 /// Where a backend keeps a scalar.
-enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, SLOTS };
+enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, LEFT, FRESH, SLOTS };
 
 /// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
 /// count, out), zero(array, n) and clear(slot, count), beside the passes that
 /// are not a plain walk over the entries (shrink, tangent, roll, low_rank).
 template <class Backend> class Passes {
   int rs = RS, next = NEXT; // they trade places
+  // |r|^2 before a step and after it: with a preconditioner the scalars above are others.
+  int left = RS, fresh = NEXT;
+  double noise = -1;
 
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in = {}, std::array<int, P::Out> out = {},
@@ -419,6 +447,14 @@ public:
   void join(void *a, void *b, void *r, int64_t n) {
     run(Join{c(a), c(b), c(r)}, n, {}, {SIZE});
   }
+  /// How the scalars of a solve are kept, before its first pass.
+  void solving(bool plain) {
+    left = plain ? rs : int(LEFT), fresh = plain ? next : int(FRESH);
+    noise = -1;
+  }
+  /// From the next step on a residual that is the rounding of |b|^2 makes no step.  Not
+  /// in the first one: a warm start moves at least once.
+  void guarded() { noise = ROUNDING * ROUNDING; }
   void start(void *r, void *p, bool started, int64_t n) {
     run(Start{c(r), c(p)}, n, {}, {rs});
     if (!started)
@@ -445,13 +481,18 @@ public:
     run(Lead{c(r), c(z), c(p)}, n, {}, {rs});
   }
   void inner(void *r, void *z, int64_t n) { run(Inner{c(r), c(z)}, n, {}, {next}); }
-  void reduce(void *r, void *q, int64_t n) { run(Reduce{c(r), c(q)}, n, {rs, PQ}, {next}); }
+  void reduce(void *r, void *q, int64_t n) {
+    run(Reduce{c(r), c(q), noise}, n, {rs, PQ, left, SIZE}, {fresh});
+  }
   void turn(void *x, void *r, void *p, bool last, int64_t n) {
-    if (last)
-      run(Turn<true>{c(x), c(r), c(p)}, n, {rs, PQ, next});
+    if (!x)
+      run(Follow{c(r), c(p)}, n, {rs, next});
+    else if (last)
+      run(Turn<true>{c(x), c(r), c(p), noise}, n, {rs, PQ, left, SIZE, next});
     else
-      run(Turn<false>{c(x), c(r), c(p)}, n, {rs, PQ, next});
+      run(Turn<false>{c(x), c(r), c(p), noise}, n, {rs, PQ, left, SIZE, next});
     std::swap(rs, next);
+    std::swap(left, fresh);
   }
   /// After `turn`: <p, N p>, |r|^2 before the step and after it.
   void moved(double *out) {
@@ -463,7 +504,7 @@ public:
   bool converged(double tol) {
     double s[SLOTS - SIZE];
     static_cast<Backend *>(this)->read(SIZE, SLOTS - SIZE, s);
-    return s[next - SIZE] <= tol * tol * s[0];
+    return s[fresh - SIZE] <= tol * tol * s[0];
   }
   /// Or, after the first step or a later one, to `drop` times what it was before the
   /// first: `first` is |r|^2 then, negative as long as it is not known.  It is the
@@ -474,7 +515,7 @@ public:
     if (first < 0)
       first = s[plain ? rs - S4 : 0];
     const double size = tol > 0 ? tol * tol * s[SIZE - S4] : 0;
-    return s[next - S4] <= std::max(size, drop * drop * first);
+    return s[fresh - S4] <= std::max(size, drop * drop * first);
   }
 
   // Sums.
