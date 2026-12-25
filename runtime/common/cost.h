@@ -85,12 +85,17 @@ inline bool accepted(int64_t held, int64_t reference, int64_t budget) {
 
 // --- the function of a normal operator ----------------------------------------------
 
+/// Whether a function, a normal's weights, is large: it is then kept as bfloat16 and may
+/// stay in host memory.  One of a few MiB (a stack's plane: 0.1 MiB) gains nothing
+/// from either.
+inline bool large(int64_t bytes) { return bytes > 16 << 20; }
+
 /// Whether a real function across `rank` coefficients at so many places is worth
 /// keeping as bfloat16 on a card, as bartorch keeps its sets (`to_bf16` in
 /// src/csrc/substitute/nufft_finufft.c).  The x pass reads the function once for every
 /// coil, so it is half of that traffic too.
 inline bool narrow(int64_t places, int64_t rank) {
-  return REAL * places * triangle(rank) > 16 << 20;
+  return large(REAL * places * triangle(rank));
 }
 
 /// How many units of a function kept on the host, `unit` bytes each, a card holds at a

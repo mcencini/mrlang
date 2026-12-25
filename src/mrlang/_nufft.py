@@ -1142,15 +1142,15 @@ class NUFFT(LinearOperator):
         streamed = self._stream_sets
         if streamed is None:
             # A single set is the Cartesian normal: nothing to take turns.
-            # Nor has a function of a few MiB (a stack's plane: 0.1 MiB)
-            # anything to gain from living on the host.
             entries = 1
             if self.basis is not None:
                 count = self.basis.shape[0]
                 entries = count * (count + 1) // 2
                 entries *= 1 if _basis_is_real(self.basis) else 2
             held = 4 * len(every) * entries * math.prod(self.spatial)
-            streamed = device.type == "cuda" and len(every) > 1 and held > (16 << 20)
+            streamed = (
+                device.type == "cuda" and len(every) > 1 and extension().large(held)
+            )
         # bartorch's pair kernels, where asked for and where they exist: a
         # real function on a cubic grid they were compiled for.
         paired = pairs_on_host = False
@@ -1178,7 +1178,7 @@ class NUFFT(LinearOperator):
                 entries = count * (count + 1) // 2
                 function_bytes = 4 * 8 * entries * math.prod(self.spatial)
                 pairs_on_host = (
-                    function_bytes > (16 << 20)
+                    extension().large(function_bytes)
                     if self._stream_pairs is None
                     else bool(self._stream_pairs)
                 )

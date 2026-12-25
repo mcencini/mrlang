@@ -57,8 +57,6 @@ def found(
     fast=lambda splits: False,
     slots: tuple[int, ...] = (2, 1),
     octet_grid=None,
-    on_host_from: int = 16 << 20,
-    together: int = 16 << 20,
 ) -> list[Schedule]:
     """The schedules in ``has`` with their time and memory on a machine ``m``.
 
@@ -80,8 +78,6 @@ def found(
         tuple(int(fast(k)) for k in range(d + 1)) if lines else (),
         tuple(slots),
         tuple(octet_grid or ()),
-        on_host_from,
-        together,
     )
     return [Schedule(_NAMES[way], *of) for way, *of in made]
 
