@@ -66,8 +66,7 @@ def by_rule(lib, device):
 def use(way):
     _choices.blocks = way
     for lib in _runtime.line_libraries():
-        if lib.chooses:
-            lib.mrlang_lines_blocks_forget()
+        lib.mrlang_lines_blocks_forget()
     N(x)  # notes the launches
 
 

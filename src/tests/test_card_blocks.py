@@ -4,6 +4,7 @@ code, a thread for a thread, on the CPU."""
 
 import ctypes
 import json
+import types
 
 import card_on_host
 import pytest
@@ -279,8 +280,6 @@ def test_the_library_that_ran_is_the_one_heard(takes, monkeypatch):
     """Not the last of all the libraries that are told to forget an event."""
 
     class Library:
-        chooses = True
-
         def __init__(self, code):
             self.form = lambda *_: code
 
@@ -289,7 +288,6 @@ def test_the_library_that_ran_is_the_one_heard(takes, monkeypatch):
 
     first, second = Library(0 if takes == "first" else 1), Library(0)
     callbacks = Library(0)
-    callbacks.chooses = False
     monkeypatch.setattr(_runtime, "symbol", lambda *_: "form")
     monkeypatch.setattr(_runtime, "line_libraries", lambda: [first, second, callbacks])
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: Stream)
@@ -307,7 +305,7 @@ def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
     here = {}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: here["is"])
-    lib = type("Library", (), {})()
+    lib = types.SimpleNamespace(mrlang_lines_archs=lambda: b"86_89")
     monkeypatch.setattr(_runtime, "_fast_lines", lambda: lib)
     cards = {
         (7, 5): False,  # T4

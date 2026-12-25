@@ -873,13 +873,10 @@ def _lines_entries(lib):
     lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_marked_wait.restype = ctypes.c_int
     # Blocks are found for the passes with our own transform (climb.h).
-    lib.chooses = hasattr(lib, "mrlang_lines_news")
-    if lib.chooses:
-        lib.mrlang_lines_watch.argtypes = [ctypes.c_ulonglong]
-        lib.mrlang_lines_watch.restype = None
-        both = [ctypes.c_int, ctypes.c_int]
-        lib.mrlang_lines_blocks.argtypes = [ctypes.c_ulonglong, *both]
-        lib.mrlang_lines_blocks_forget.restype = None
+    lib.mrlang_lines_watch.argtypes = [ctypes.c_ulonglong]
+    lib.mrlang_lines_watch.restype = None
+    lib.mrlang_lines_blocks.argtypes = [ctypes.c_ulonglong, ctypes.c_int, ctypes.c_int]
+    lib.mrlang_lines_blocks_forget.restype = None
     return lib
 
 
@@ -904,12 +901,9 @@ def runs_on_card(archs: str, device=None) -> bool:
     return any(int(a) // 10 == major and int(a) % 10 <= minor for a in archs.split())
 
 
-def compiled_for(lib, name: str) -> str:
-    """The architectures a library says it was compiled for.  One from before
-    it said so has these two."""
-    entry = getattr(lib, name, None)
-    if entry is None:
-        return "86 89"
+def compiled_for(lib) -> str:
+    """The architectures a line library says it was compiled for."""
+    entry = lib.mrlang_lines_archs
     entry.restype = ctypes.c_char_p
     return entry().decode().replace("_", " ")
 
@@ -918,7 +912,7 @@ def fast_lines():
     """The line kernels compiled with cuFFTDx (``_fast_lines``), or None where
     they are not for the current card."""
     lib = _fast_lines()
-    if lib is None or not runs_on_card(compiled_for(lib, "mrlang_lines_archs")):
+    if lib is None or not runs_on_card(compiled_for(lib)):
         return None
     return lib
 
@@ -1279,10 +1273,9 @@ def _line_kernel(text: str, plain, libraries=None):
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
         # Launches it met for the first time on this card, and blocks it found
         # to suit them (``_choices.blocks``).
-        if lib.chooses:
-            from . import _choices
+        from . import _choices
 
-            _choices.blocks(lib, torch.device("cuda", torch.cuda.current_device()))
+        _choices.blocks(lib, torch.device("cuda", torch.cuda.current_device()))
         return True
 
     def in_place(*args) -> bool:
