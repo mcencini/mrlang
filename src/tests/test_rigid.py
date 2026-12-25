@@ -450,6 +450,28 @@ def test_solves_learn_the_poses(solve, device):
         assert rel(one, other) < 1e-4
 
 
+def by_sums(E, x, turns, shifts):
+    """The normal operator of shots with any positions, summed over all voxels."""
+    S = torch.stack([E._map(c) for c in range(COILS)])
+    n = [torch.arange(m, device=x.device).double() - m // 2 for m in SHAPE]
+    basis = torch.ones(1, SHOTS) if E._basis is None else E._basis
+    y = torch.zeros_like(x)
+    for s, k in enumerate(E.traj.to(x.device).double()):
+        T = mr.RigidTransform(SHAPE, VOXEL, turns[s], shifts[s])
+        turned = torch.stack([T(v) for v in x.reshape(-1, *SHAPE)])
+        b = basis[:, s].to(turned)
+        e = [
+            torch.exp(-2j * torch.pi * k[:, 2 - a, None] * n[a] / SHAPE[a])
+            for a in range(3)
+        ]
+        image = S * torch.einsum("r,rzyx->zyx", b, turned)
+        there = torch.einsum("sz,sy,sx,czyx->cs", *e, image.to(torch.complex128))
+        back = torch.einsum("sz,sy,sx,cs->czyx", *(f.conj() for f in e), there)
+        back = (S.conj() * back).sum(0).to(turned) / math.prod(SHAPE)
+        y = y + torch.stack([T.H(v.conj() * back) for v in b]).reshape(x.shape)
+    return y
+
+
 @pytest.mark.parametrize("coil_frame", ["scanner", "object"])
 @pytest.mark.parametrize("more", ["lines", "traj", "basis", "kernels"])
 def test_the_normal_operator_has_the_derivative_of_its_parts(more, coil_frame, device):
@@ -471,7 +493,14 @@ def test_the_normal_operator_has_the_derivative_of_its_parts(more, coil_frame, d
     for whole in (True, False):
         turns, shifts = (t.clone().requires_grad_() for t in poses())
         at, A = x.clone().requires_grad_(), E.posed(turns, shifts)
-        y = A.N(at) if whole else A.H(A(at))
+        if whole:
+            y = A.N(at)
+        elif more != "lines" and coil_frame == "scanner":
+            # There and back by a NUFFT is no judge: on an A40 its gradient by the
+            # poses is up to 7e-3 off, that of the normal operator 5e-4.
+            y = by_sums(E, at, turns, shifts)
+        else:
+            y = A.H(A(at))
         got.append((y.detach(), *torch.autograd.grad(y, (at, turns, shifts), g)))
     for one, other in zip(got[0][:3], got[1][:3], strict=True):
         assert rel(one, other) < 3e-3  # the accuracy of a NUFFT

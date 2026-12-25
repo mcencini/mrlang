@@ -236,6 +236,30 @@ Motion costs its passes in every normal operator and next to no memory. What it 
 away: with poses, no axis is alike for all lines, so that a solve cannot be taken apart into
 places along the readout as in `_places.py`.
 
+On an A40, `bench_motion_solves.py --device cuda`: 12 coils, 32 x 432 x 496 (an image is 52
+MiB), three fifths of the lines at random, 8 iterations:
+
+| | at rest | known poses | poses learned too |
+|---|---|---|---|
+| conjugate gradients | 0.54 s, 419 MiB | 0.62 s, 419 MiB | |
+| FISTA, l1 | 0.53 s, 366 MiB | 0.62 s, 366 MiB | |
+| FISTA, wavelets | 0.54 s, 378 MiB | 0.63 s, 378 MiB | |
+| FISTA, low rank | 0.57 s, 366 MiB | 0.65 s, 366 MiB | |
+| ADMM, total variation | 2.71 s, 497 MiB | 3.11 s, 497 MiB | |
+| ADMM, low rank | 1.80 s, 523 MiB | 2.15 s, 523 MiB | |
+| unrolled proximal gradient and its gradient | 1.01 s, 575 MiB | 1.17 s, 575 MiB | 2.32 s, 1046 MiB |
+| unrolled ADMM, total variation | 5.97 s, 1360 MiB | 6.83 s, 1360 MiB | 10.01 s, 1517 MiB |
+| unrolled ADMM, a small network | 6.62 s, 666 MiB | 7.33 s, 666 MiB | 10.83 s, 1107 MiB |
+
+The same volume from 8 shots of spokes (`--radial 8`), 8192 spokes in all:
+
+| | at rest | known poses | poses learned too |
+|---|---|---|---|
+| FISTA, wavelets, coils stay | 2.79 s, 426 MiB | 3.00 s, 426 MiB | |
+| unrolled proximal gradient, coils stay | 5.44 s, 623 MiB | 5.83 s, 623 MiB | 10.59 s, 1094 MiB |
+| FISTA, wavelets, coils move | 0.65 s, 169 MiB | 0.64 s, 169 MiB | |
+| unrolled proximal gradient, coils move | 1.16 s, 366 MiB | 1.16 s, 366 MiB | 3.94 s, 3776 MiB |
+
 The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M T` with only
 `T` posed, so `Re <dN x, g> = Re <dT x, M T g> + Re <dT g, M T x>`, each with two volumes.
 Before, a normal operator with poses to learn went through all lines and kept them for the
@@ -245,7 +269,10 @@ With coils that move, the poses are in the positions of a NUFFT. There `Re <N x,
 `sum_c conj((A x)_c) (A g)_c` over the samples, one smooth function of k: the spectrum of the
 correlation of the coils' images, on a grid of twice the size. Its derivative by the positions
 is three transforms onto the samples, however many coils there are; where that grid does not fit
-an eighth of the free memory or there is a basis, it goes a coil at a time. Three unrolled steps
+an eighth of the free memory or there is a basis, it goes a coil at a time. The 3776 MiB above
+were this grid. The function is real, so half of the grid says it all, and its spectrum is now made
+in eight shifted grids of the image's size: 16 x 216 x 248 with 6 coils on four cores went from
+0.70 s and 268 MiB to 0.55 and 112. Three unrolled steps
 and their gradient, 10 x 144 x 165, 8 coils, 8 shots of 1024 spokes: 7.5 to 1.1 s.
 
 In FISTA, ADMM and unrolled steps with spokes, motion adds no memory in either frame
