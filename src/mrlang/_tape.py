@@ -403,8 +403,8 @@ class Native:
     def solve(self, b, rho, linear: LinearSolve, start=None):
         ops = self._normal, *linear.operators
         if any(self._apart(op, b.shape) for op in ops):
-            b = self.materialize(b)
-            start = None if start is None else self.materialize(start)
+            b = self._early(b)
+            start = None if start is None else self._early(start)
             return Plain(self._normal).solve(b, rho, linear, start)
         source, what = [(*ONE, self._in(b))], self._what(linear, linear.key())
         out = self._add(SOLVE, source, b.shape, what=what, t=self._scalar(rho))
@@ -415,8 +415,8 @@ class Native:
     def resume(self, b, terms, rho, linear: LinearSolve, start, e):
         ops = self._normal, *linear.operators
         if any(self._apart(op, b.shape) for op in ops):
-            terms = [(c, self.materialize(v)) for c, v in terms]
-            start = self.materialize(start)
+            terms = [(c, self._early(v)) for c, v in terms]
+            start = self._early(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
         if isinstance(e, torch.Tensor) and e.requires_grad:
             e = e.detach()
@@ -440,6 +440,15 @@ class Native:
         if v.tensor is None:
             self._run([w for r in self.pending if (w := r()) is not None])
         return v.tensor
+
+    def _early(self, v) -> torch.Tensor:
+        """``materialize`` in the middle of a step that goes on to read its arrays: the
+        list so far may not write into those of the step before."""
+        spent, self.spent = self.spent, set()
+        try:
+            return self.materialize(v)
+        finally:
+            self.spent = spent
 
     def _plan(self, outputs, learned) -> Plan:
         """The plan of what was described: one there is, or a new one."""
