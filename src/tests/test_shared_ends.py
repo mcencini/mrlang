@@ -114,3 +114,18 @@ def test_weights_that_are_learned_keep_their_gradient():
     N = F.H @ mr.Diagonal(w) @ F + F.H @ mr.Diagonal(torch.rand(24, 32)) @ F
     N(x).abs().square().sum().backward()
     assert w.grad is not None and bool((w.grad != 0).any())
+
+
+def test_a_copy_of_maps_that_are_learned_is_not_the_same_operator():
+    """Coil maps with the same values are one operator in a sum, unless a gradient
+    goes to one of them: it was lost, or came out as that of ``2 A - A``."""
+    g = torch.Generator().manual_seed(3)
+    maps = torch.randn(3, 12, 10, dtype=torch.complex64, generator=g)
+    y = torch.randn(3, 12, 10, dtype=torch.complex64, generator=g)
+    for copy in (lambda t: t.clone(), lambda t: t.detach()):
+        leaf = maps.clone().requires_grad_()
+        A = 2.0 * mr.Coils(leaf, (12, 10)) - mr.Coils(copy(leaf).detach(), (12, 10))
+        x = A.H(y)
+        (got,) = torch.autograd.grad(x.real.sum(), leaf)
+        assert (x.detach() - (maps.conj() * y).sum(0)).abs().max() < 1e-5
+        assert (got - 2 * y).abs().max() < 1e-5

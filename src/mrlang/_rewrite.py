@@ -137,8 +137,10 @@ class _Held(_Names):
             return super().__call__(f)
         w = as_given(g)
         like = w.shape, w.dtype, w.device, g.ishape, g.oshape, g.pairs
-        key = Multiply, w.data_ptr(), w.stride(), *like
-        if g.ishape != g.oshape and key not in self.known:
+        # Of two copies one may be learned, or written into later.
+        apart = live(g) or getattr(g, "_rewritten", False)
+        key = Multiply, w.data_ptr(), w.stride(), *like, apart
+        if g.ishape != g.oshape and key not in self.known and not apart:
             for other, have in self.maps:
                 if other[3:] == key[3:] and _equal(have, w):
                     key = other
