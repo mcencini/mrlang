@@ -27,7 +27,13 @@ extern "C" int mrlang_test_transform(unsigned P, unsigned lines, unsigned part, 
 		return 1;
 
 	const unsigned T = lines, Q = T + 1;
-	const cplx* tw = twiddles(P);
+	const cplx* table = twiddles(P);
+	std::vector<cplx> laid(Roots::place(P - 1) + 1);
+	const Roots tw{ laid.data() };
+
+	for (unsigned k = 0; k < P; k++)
+		laid[Roots::place(k)] = table[k];
+
 	std::vector<cplx> tile((size_t)P * Q);
 	cplx* d = reinterpret_cast<cplx*>(data);
 
