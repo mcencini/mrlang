@@ -72,7 +72,8 @@ def _room(device: torch.device) -> int:
     if device.type != "cuda":
         return extension().room(*_stream.resident())
     highest = max(_HIGHEST.get(device, 0), torch.cuda.max_memory_allocated(device))
-    return extension().room(torch.cuda.memory_allocated(device), highest)
+    room = extension().room(torch.cuda.memory_allocated(device), highest)
+    return min(room, _stream.spare(device))
 
 
 class _Grid:
@@ -1101,9 +1102,9 @@ class _Job:
         if not units:
             return
         kept, inside, more = self._kept(units[0])
-        self.together = self._recorded_at_once(inside + kept, more)
+        size = sum(w.numel() * w.element_size() for w in weights)
+        self.together = self._recorded_at_once(inside + kept + size, more)
         if plan is not None:
-            size = sum(w.numel() * w.element_size() for w in weights)
             image = self.flat.numel() * self.flat.element_size()
             inside += (self.together - 1) * max(more - kept, 0)
             most = plan.grant(len(units), kept, inside, image, size)
@@ -1196,20 +1197,27 @@ class _Job:
         own = self.weights[
             : len(weights)
         ]  # not as unpacked, which may be other objects
+        if owner.device.type == "cuda":
+            # Side by side, before any activation.  Where the first pass made them
+            # they could each hold on to a large block of PyTorch's, long after the
+            # rest of it is free.
+            homes = [torch.empty_like(w) if t is None else None for w, t in zip(own, totals, strict=True)]  # fmt: skip # noqa: E501
+        else:
+            homes = [None] * len(own)
         # What is kept goes first, and its memory with it.
         there = {id(unit) for units, _ in self.graphs for unit in units}
         todo = [unit for unit in self._full() if id(unit) not in there]
         passes = [(units, made, set()) for units, made in self.graphs]
         self.graphs = []
-        if self.together > 1:  # what there is now, not when the image was made
-            kept, inside, more = self._kept(self._full()[0])
+        if self.together > 1 and todo:  # what there is now, not when the image was made
+            kept, inside, more = self._kept(todo[0])
             again = self._recorded_at_once(inside + kept, more)
             self.together = min(self.together, again)
         passes += [(units, None, set()) for units in _groups(todo, self.together)]
         while passes:
             units, kept, summed = passes.pop(0)
             try:
-                with _networks.adding(own, totals, summed):
+                with _networks.adding(own, totals, summed, homes):
                     parts = self._back(net, units, kept, g, sigma, weights, needs)
             except torch.OutOfMemoryError as error:
                 if len(units) == 1:
@@ -1499,7 +1507,11 @@ class _Patched(Once):
             needs[1] &= learns
             behind, ctx.behind, ctx.done = ctx.behind, None, True
             with contextlib.nullcontext() if cuda else _runtime.heap_returned():
+                if cuda:  # what a solve left has other sizes than activations
+                    _stream.tidy(device)
                 made = ctx.job.pull(g, flat, sigma, wanted, needs, behind)
+                if cuda:
+                    _stream.tidy(device)
         ctx.job.flat = None
         dx, dsigma, totals = made
         # The iterations of a network share its weights: one sum for all of them goes

@@ -705,12 +705,16 @@ def test_what_the_denoiser_may_take_grows_with_the_program(monkeypatch):
     card, held, highest = torch.device("cuda"), 0, 0
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _: held)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _: highest)
+    left = 40 << 30
+    monkeypatch.setattr(_denoiser._stream, "spare", lambda _: left)
     found = []
     for held in (0, 1 << 30, 6 << 30):  # noqa: B007
         found.append(_denoiser._room(card) >> 20)
     assert found == [256, 256, 614]
     highest = 8 << 30  # which the encoding needed: nobody sees it taken again
     assert _denoiser._room(card) >> 20 == 2048
+    left = 100 << 20  # beside the headroom, on a smaller card
+    assert _denoiser._room(card) >> 20 == 100
     assert _denoiser._room(torch.device("cpu")) >> 20 == 256
 
 
@@ -1143,3 +1147,58 @@ def test_a_gradient_takes_what_there_is_by_then(monkeypatch):
         grads.append(torch.autograd.grad(y.abs().square().sum(), x)[0])
     assert seen == [4, 1, 1, 1, 1]
     assert (grads[0] - grads[1]).norm() < 1e-5 * grads[0].norm()
+
+
+def test_what_is_for_speed_alone_leaves_the_headroom(monkeypatch):
+    from mrlang import _stream
+
+    card, mib = torch.device("cuda", 0), 1 << 20
+    free, own = [3000 * mib], [5000 * mib]
+    monkeypatch.setattr(_stream, "free_memory", lambda device: free[0])
+    monkeypatch.setattr(_stream, "_own", lambda device: own[0])
+    with mr.memory(headroom=0.2):
+        assert _stream.spare(card) == 1400 * mib
+        free[0], own[0] = 1500 * mib, 6500 * mib
+        assert _stream.spare(card) == 0 < _stream.budget(card)
+    with mr.memory(100 * mib, headroom=0.2):
+        free[0], own[0] = 3000 * mib, 5000 * mib
+        assert _stream.spare(card) == 100 * mib
+
+
+def test_blocks_go_back_where_they_take_the_headroom(monkeypatch):
+    from mrlang import _stream
+
+    now, emptied = {}, []
+    cuda, mib = torch.cuda, 1 << 20
+    monkeypatch.setattr(cuda, "mem_get_info", lambda d: (now["free"] * mib, 0))
+    monkeypatch.setattr(cuda, "memory_reserved", lambda d: now["pool"] * mib)
+    monkeypatch.setattr(cuda, "memory_allocated", lambda d: now["held"] * mib)
+    monkeypatch.setattr(cuda, "empty_cache", lambda: emptied.append(dict(now)))
+    with mr.memory(headroom=0.2):
+        for free, pool, held, back in (
+            (4000, 4000, 1000, 0),  # half of the card is free
+            (1000, 7000, 6500, 1),
+            (1000, 7000, 6990, 0),  # nothing to speak of
+            (2000, 6000, 3000, 1),  # more than what is free
+        ):
+            now.update(free=free, pool=pool, held=held)
+            before = len(emptied)
+            _stream.tidy(torch.device("cuda", 0))
+            assert len(emptied) - before == back
+
+
+def test_sums_of_gradients_go_where_they_are_told():
+    from mrlang import _networks
+
+    net, x = nn.Linear(3, 2), torch.randn(4, 3)
+    weights = list(net.parameters())
+    want = torch.autograd.grad(net(x).square().sum(), weights)
+    homes, totals = [torch.empty_like(w) for w in weights], [None, None]
+    given = list(homes)
+    for _ in range(2):
+        with _networks.adding(weights, totals, set(), homes):
+            torch.autograd.grad(net(x).square().sum(), weights)
+    assert homes == [None, None]
+    for total, home, w in zip(totals, given, want, strict=True):
+        assert total is home
+        torch.testing.assert_close(total, 2 * w)
