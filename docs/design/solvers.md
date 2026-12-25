@@ -56,6 +56,13 @@ planning of a whole solve needs. In short:
 - A combination that only one other operation reads becomes part of that one, so
   `(-tau, N z) + (tau, b) + z` is one pass over the arrays. In ADMM the
   relaxation, the dual, the shrinkage and the new dual are one pass too.
+- A shrinkage of finite differences that nobody else needs is no array (`Thin` in
+  `runtime/common/list.h`). Its readers form it from `w = z + u` and one real number an
+  entry of the image, as in `mr.admm`: the differences' adjoint of `2 z - w`, the sweep of
+  a field and the new `w` are the passes of `runtime/common/differences.h`. Forward only,
+  since a gradient reads `z`. Eight steps of 5 linear ones at 128^3, 4 coils, four CPU
+  cores: total variation 2026 to 1882 ms and 259 to 172 MiB, the generalized one 2811 to
+  2355 ms and 643 to 324 MiB.
 - The gradient is the transposed list, made once from the same description: an
   operator becomes its adjoint, a combination hands its gradient to every array in
   it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
@@ -733,7 +740,11 @@ converged image, a step is one of conjugate gradients, and the memory beside the
 | infimal convolution, total variation | 3.1 s, 200 MiB, 0.26 % | 26.4 s, 393 MiB, 1.3 % |
 | infimal convolution, generalized | 4.5 s, 457 MiB, 0.72 % | 64.1 s, 987 MiB, 3.0 % |
 
-On an A40 at d35af46, one solve in a new process, so with what happens only once:
+Since then neither shrinkage is an array, nor the sums made of it (`Thin`, above). On a
+day when the machine was slower: total variation 6.5 to 5.8 s and 192 to 138 MiB, the
+generalized one 8.1 to 6.8 s and 455 to 267 MiB, of which 122 MiB are the two `w`.
+
+On an A40 at d35af46, before that, one solve in a new process, so with what happens only once:
 
 | | 24 x 192^2 | 40 x 320^2 |
 |---|---|---|

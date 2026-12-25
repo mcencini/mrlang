@@ -9,11 +9,33 @@
 
 namespace mrlang_solvers {
 
-struct Grid;   // common/differences.h
-struct Layout; // solvers.h, as are:
-struct Program;
+struct Program; // solvers.h, as are:
 struct Prox;
 struct System;
+
+constexpr int MAX_DIFFERENCES = 4;
+
+/// The axes of the differences, the one with the largest stride first, in an
+/// array without gaps.
+struct Grid {
+  int64_t rank;
+  int64_t size[MAX_DIFFERENCES], stride[MAX_DIFFERENCES];
+  double times[MAX_DIFFERENCES]; // of G^H G: the sum of its transforms' scales squared
+  double scale[MAX_DIFFERENCES]; // of the differences along each axis (BART's --tvscales)
+
+  bool operator==(const Grid &o) const {
+    bool same = rank == o.rank;
+    for (int64_t k = 0; same && k < rank; ++k)
+      same = size[k] == o.size[k] && stride[k] == o.stride[k] && scale[k] == o.scale[k];
+    return same;
+  }
+};
+
+/// Entries that share a magnitude: every kept index has joint[0] x joint[1]
+/// of them.  Strides are in complex entries.
+struct Layout {
+  int64_t kept[2], kept_stride[2], joint[2], joint_stride[2];
+};
 
 constexpr int TERMS = 4;
 
@@ -31,7 +53,12 @@ enum OpKind : int32_t {
   DROP = 9,   // out = G^H in, or with `part` the field in + E^H in
   SWEEP = 10, // out = a sweep from zero for out, from the last with `part`
   NORM = 11,  // |sum_i c_i in_i|, for the tolerance of the solve that follows
-  STEP = 12,  // out = the proximal step `prox` with the length t, applied to out
+  // A shrinkage z of w that no array holds.  size: an image, of `terms` directions
+  FACTORS = 12, // out = what is taken off each entry of w = in_0, as a factor
+  SETTLE = 13,  // out, a field, takes the sweep for LIFT(-in_0, -out, c_0 z + c_1 w)
+  DIVERGE = 14, // out = G^H (c_0 z + c_1 w - the field in_0, if any)
+  CURVE = 15,   // out = c_0 G^H G in_0
+  STEP = 16,  // out = the proximal step `prox` with the length t, applied to out
 };
 
 struct Op {
@@ -54,7 +81,10 @@ struct Op {
   const Layout *second;
   int64_t split;
   double ratio;
-  int32_t part;         // RUN: 1 if the next operation, a sum, alone reads the result
+  int32_t part; // RUN: 1 if the next operation, a sum, alone reads the result
+  // LIFT, SETTLE, DIVERGE: the array of FACTORS, and those of the directions are
+  // `split` numbers apart.  LIFT then has z and w for its other terms.
+  int32_t factors;
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP, which has the array `dual` to work in, or -1

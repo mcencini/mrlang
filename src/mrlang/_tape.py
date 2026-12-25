@@ -36,11 +36,12 @@ from . import _call, _native, _places, _stream
 from ._autograd import live, recorded
 from ._field import Strained
 from ._infimal import Pair, _Symbol
-from ._linop import Gradient, LinearOperator, bare
+from ._linop import Gradient, LinearOperator, _Adjoint, _Divergence, bare
 from ._solvers import _penalised
 
 RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
-LIFT, DROP, SWEEP, NORM, STEP = range(8, 13)
+LIFT, DROP, SWEEP, NORM = range(8, 12)
+STEP = 16
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 IMAGE, FIELD = 1, 2  # what a LIFT starts from
 SMALL = 1 << 18  # entries of an image whose plans its operator keeps
@@ -367,7 +368,13 @@ class Native:
         zero = [isinstance(c, float) and c == 0.0 for c, _ in terms]
         if not all(zero):
             terms = [term for term, none in zip(terms, zero, strict=True) if not none]
-        source = [(*self._scalar(c), self._in(v)) for c, v in terms]
+        # A one and minus one belong to the list, which may have a pass for them
+        # (``Thin`` in runtime/common/list.h).
+        unit = [isinstance(c, float) and abs(c) == 1.0 for c, _ in terms]
+        source = [
+            (*((c, -1) if one else self._scalar(c)), self._in(v))
+            for (c, v), one in zip(terms, unit, strict=True)
+        ]
         shape = terms[0][1].shape
         return self._made(self._add(SUM, source, shape), shape)
 
@@ -1001,12 +1008,18 @@ class Plan:
             self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0)
         elif isinstance(what, Stepped):
             self.step.proximal(at, what.room)
-        elif type(what) in (Gradient, Strained):
+        elif (
+            type(what) in (Gradient, Strained)
+            or type(what) is _Divergence
+            or (type(what) is _Adjoint and type(what.op) is Gradient)
+        ):
+            back = type(what) in (_Divergence, _Adjoint)
+            what = what.H if back else what
             grid = _native.grid(what.ishape, what)
             if grid is not None:
                 shapes = tuple(what.ishape), tuple(what.oshape), len(what.axes)
-                plain = type(what) is Gradient
-                self.step.near(at, *shapes, plain, ctypes.addressof(grid))
+                how = type(what) is Gradient, back
+                self.step.near(at, *shapes, *how, ctypes.addressof(grid))
             return grid
         return None
 

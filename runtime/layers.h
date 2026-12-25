@@ -110,9 +110,10 @@ public:
   bool meets(const Op &o, void *const *buffers) {
     const bool step = o.kind == STEP;
     auto at = [&](int32_t k) { return k < 0 ? nullptr : buffers[k]; };
-    const void *own[] = {at(o.out), step ? nullptr : at(o.dual), at(o.in[0]), at(o.in[1]),
-                         at(o.in[2]), at(o.in[3])};
-    const int count = step ? 1 : o.kind == LIFT ? 6 : 2 + std::clamp(o.terms, o.kind == DOT ? 2 : 1, TERMS);
+    const void *own[] = {at(o.out),   at(o.factors), step ? nullptr : at(o.dual), at(o.in[0]),
+                         at(o.in[1]), at(o.in[2]),   at(o.in[3])};
+    const bool sums = o.kind == RUN || o.kind == SUM || o.kind == SHRINK;
+    const int count = step ? 1 : 3 + (sums ? std::max(o.terms, 1) : TERMS);
     const void *room = step ? at(o.dual) : nullptr;
     bool meet = room && (others || has(touched, room));
     for (int k = 0; k < count; ++k)
@@ -156,6 +157,15 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
     v.clear(S0 + waiting, 1);
     wanted[waiting] = result;
     return int(S0) + waiting++;
+  };
+  // act(the directions, the strains) of c_0 z + c_1 w
+  auto shared = [&](const Op &o, const double *by, void *w, auto act) {
+    const auto *c = static_cast<const real *>(buffers[o.factors]);
+    const Whole all{static_cast<cx *>(w)};
+    const real both = real(by[0] + by[1]), less = real(by[0]);
+    act(Shared<Whole>{all, c, o.size, o.split, both, less},
+        Shared<Whole>{all + o.grid->rank * o.size, c + (o.size + 1) / 2 * 2, o.size, o.split, both,
+                      less});
   };
   for (int64_t i = 0; i < f.count; ++i) {
     Op &o = f.ops[i];
@@ -239,9 +249,47 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
       if (cg(v, *o.system, o.size, o.terms, f.tol, f.iters, f.check) < 0 || v.failed)
         return -1;
       break;
+    case FACTORS: {
+      auto *c = static_cast<real *>(out);
+      const cx *w = static_cast<const cx *>(buffers[o.in[0]]);
+      const int64_t each = (o.size + 1) / 2 * 2, all = o.part     ? o.terms * o.size
+                                                       : o.second ? 2 * each
+                                                                  : o.size;
+      if (o.t <= 0) {
+        v.zero(c, (all + 1) / 2);
+        break;
+      }
+      const Keep<real> keep{c, o.part ? 0 : o.size};
+      v.shrunk(Whole{const_cast<cx *>(w)}, o.t, *o.layout, keep);
+      if (o.second)
+        v.shrunk(Whole{const_cast<cx *>(w) + o.split}, o.ratio * o.t, *o.second,
+                 Keep<real>{c + each, o.size});
+      break;
+    }
+    case SETTLE:
+      shared(o, o.c, buffers[o.in[1]], [&](auto z1, auto z2) {
+        Differences<V>{v, *o.grid, o.size}.settle(z1, z2, buffers[o.in[0]], out, dual, o.part);
+      });
+      break;
+    case CURVE:
+      Differences<V>{v, *o.grid, o.size}.curve(buffers[o.in[0]], o.c[0], out);
+      break;
+    case DIVERGE:
+      shared(o, o.c, buffers[o.in[1]], [&](auto z, auto) {
+        void *field = o.in[0] < 0 ? nullptr : buffers[o.in[0]];
+        Differences<V>{v, *o.grid, o.size}.diverge(z, field, out);
+      });
+      break;
     case LIFT: {
       auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
       void *in[] = {at(2), at(3)};
+      if (o.factors >= 0) {
+        shared(o, o.c + 2, in[0], [&](auto z1, auto z2) {
+          Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], z1, z2, out,
+                                                  o.part);
+        });
+        break;
+      }
       Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
                                               out, o.part);
       break;

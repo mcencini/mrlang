@@ -188,7 +188,7 @@ mrlang::list::What &described(Step &step, int what) {
 }
 
 PyObject *step_near(Step &step, int what, mrlang::list::Shape image, mrlang::list::Shape result,
-                    int axes, bool plain, Address grid) {
+                    int axes, bool plain, bool back, Address grid) {
   if (PyErr_Occurred())
     return nullptr;
   auto &w = described(step, what);
@@ -196,6 +196,7 @@ PyObject *step_near(Step &step, int what, mrlang::list::Shape image, mrlang::lis
   w.result = std::move(result);
   w.axes = axes;
   w.plain = plain;
+  w.back = back;
   w.grid = static_cast<const mrlang_solvers::Grid *>(grid.at);
   return none();
 }
@@ -326,7 +327,7 @@ PyMethodDef step_methods[] = {
     python<step_resume>("resume", "resume(e, b): the same solve's; its last residual's number"),
     python<step_measure>("measure", "measure(v, k): adds the square of an array's norm to number k"),
     python<step_key>("key", "key(): what was added, as bytes"),
-    python<step_near>("near", "near(what, image, result, axes, plain, grid): a pass over "
+    python<step_near>("near", "near(what, image, result, axes, plain, back, grid): a pass over "
                               "neighbours"),
     python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
                                         "layouts"),

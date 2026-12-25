@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/differences.h"
+#include "common/ops.h"
 #include "common/passes.h"
 #include "parts.h"
 
@@ -353,12 +354,6 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
 }
 
 // --- proximal steps -------------------------------------------------------------
-
-/// Entries that share a magnitude: every kept index has joint[0] x joint[1]
-/// of them.  Strides are in complex entries.
-struct Layout {
-  int64_t kept[2], kept_stride[2], joint[2], joint_stride[2];
-};
 
 enum ProxKind : int32_t {
   PROX_HOST = 0,  // a function of the host
@@ -1124,7 +1119,8 @@ template <class V> int64_t each(V &v, Each &f) {
   }
   int64_t most = 0;
   // An image in one piece of memory is read where it is.
-  const bool there = f.kind == EACH_PARTS && parts.size == 1 && parts.shape[1] * parts.shape[2] == 1;
+  const bool there =
+      f.kind == EACH_PARTS && parts.size == 1 && parts.shape[1] * parts.shape[2] == 1;
   for (int64_t at = 0; at < parts.count; at += parts.size) {
     Cut<V> cut(v, parts, at);
     if (cut.open())

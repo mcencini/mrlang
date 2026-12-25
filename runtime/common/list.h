@@ -113,12 +113,18 @@ struct Node {
   // A bit for each axis of the image, the first the lowest: whether an entry of
   // the result depends on others along it.  The transpose has the same.
   uint32_t across = EVERY;
-  std::array<int, 3> room{NONE, NONE, NONE}; // SOLVE: r, p, q.  STEP: what it works in
+  std::array<int, 3> room{NONE, NONE, NONE}; // SOLVE: r, p, q.  SETTLE: an image.  STEP: what
+                                             // it works in
+  // A shrinkage that is formed where it is read (`Thin`): its FACTORS, for a sum
+  // of it and its w, which then is every term beyond a LIFT's own.
+  int factors = NONE;
+  int64_t each = 0;  // ... which are so far apart from one direction to the next
+  int beside = NONE; // SETTLE: the image.  DIVERGE: the field
 
   template <class F> void reads(F f) const {
     for (const Term &t : source)
       f(t.v);
-    for (int v : {point, start, e, b})
+    for (int v : {point, start, e, b, factors, beside})
       if (v != NONE)
         f(v);
   }
@@ -138,6 +144,7 @@ struct What {
   Shape image, result;            // LIFT, DROP, SWEEP: what goes in and comes out
   int axes = 0;                   // and a field's directions
   bool plain = false;             // LIFT of a gradient alone
+  bool back = false;              // its adjoint is the operator
   const Grid *grid = nullptr;     //
   const Layout *first = nullptr;  // SHRINK, and
   const Layout *second = nullptr; // of the entries from `split` on, with
@@ -253,6 +260,236 @@ inline Nodes simplified(Nodes nodes, const std::vector<int> &keep, std::size_t a
   return Simplified(std::move(nodes), keep, arrays).result();
 }
 
+/// The same list with shrinkages that are formed where they are read, of the w that
+/// they are made of and a factor an entry, as those of `Split` in solvers.h: their
+/// arrays and those of the sums with w, before the adjoint of the differences, are
+/// most of what a step of ADMM would hold.
+class Thin {
+  Nodes nodes;
+  std::vector<Shape> &shapes;
+  const std::vector<char> &keep;
+  const std::vector<What> &whats;
+  std::vector<int> uses;
+
+  /// How far apart the factors of the directions are, or NONE if this is not a
+  /// shrinkage of finite differences: `n` entries each, of `d` directions, and then
+  /// of the strains.
+  static int64_t apart(const What &w, int64_t n, int64_t whole) {
+    if (!w.first)
+      return NONE;
+    const int64_t own = w.second ? w.split : whole, d = own / n;
+    auto one = [](const int64_t *size, const int64_t *stride, int64_t count, int64_t step) {
+      return size[0] == 1 && size[1] == count && (count == 1 || stride[1] == step);
+    };
+    auto joint = [&](const Layout &l, int64_t count) {
+      return one(l.kept, l.kept_stride, n, 1) && one(l.joint, l.joint_stride, count, n);
+    };
+    if (d * n != own)
+      return NONE;
+    if (joint(*w.first, d) && (!w.second || joint(*w.second, (whole - own) / n)))
+      return 0;
+    const Layout &l = *w.first;
+    return !w.second && one(l.kept, l.kept_stride, whole, 1) && l.joint[0] * l.joint[1] == 1 ? n
+                                                                                             : NONE;
+  }
+  const What *facts(const Node &n) const {
+    return n.what != NONE && whats[n.what].grid ? &whats[n.what] : nullptr;
+  }
+  void count() {
+    uses.assign(shapes.size(), 0);
+    for (const Node &n : nodes)
+      n.reads([&](int v) { ++uses[v]; });
+  }
+  /// The only reader of `v`, or NONE
+  int reader(int v) const {
+    if (keep[v] || uses[v] != 1)
+      return NONE;
+    for (int i = 0; i < int(nodes.size()); ++i) {
+      bool here = false;
+      nodes[i].reads([&](int u) { here |= u == v; });
+      if (here)
+        return i;
+    }
+    return NONE;
+  }
+  bool alone(int i, int kind, int v) const {
+    const Node &n = nodes[i];
+    return n.kind == kind && n.source.size() == 1 && n.source[0].v == v && n.source[0].c.one();
+  }
+  static bool minus(const Term &t) { return t.c.scalars.empty() && t.c.factor == -1; }
+
+  /// Node i, which reads z and w after its `own` first terms, by the factors f.
+  bool rewrite(int i, int z, int w, int f, int64_t each) {
+    Node &n = nodes[i];
+    const int own = n.kind == LIFT ? bool(n.part & IMAGE) + bool(n.part & FIELD) : 0;
+    if ((n.kind != LIFT && n.kind != SUM) || int(n.source.size()) != own + 2)
+      return false;
+    if (n.source[own].v == w)
+      std::swap(n.source[own], n.source[own + 1]);
+    if (n.source[own].v != z || n.source[own + 1].v != w)
+      return false;
+    for (int k = 0; k < own; ++k)
+      if (n.source[k].v == z || n.source[k].v == w)
+        return false;
+    Terms two{{n.source[own].c, w}, {n.source[own + 1].c, w}};
+    const int next = reader(n.out);
+    const What *what = next == NONE ? nullptr : facts(nodes[next]);
+    // G^H of it: no array for the sum
+    const bool field = n.kind == LIFT && n.part == FIELD && minus(n.source[0]);
+    if (what && alone(next, DROP, n.out) && !nodes[next].part &&
+        (n.kind == SUM || (field && facts(n) && *facts(n)->grid == *what->grid))) {
+      Node &to = nodes[next];
+      to.kind = DIVERGE;
+      to.source = std::move(two);
+      to.factors = f, to.each = each;
+      to.beside = field ? n.source[0].v : NONE;
+      nodes.erase(nodes.begin() + i);
+      return true;
+    }
+    if (n.kind != LIFT || !facts(n))
+      return false;
+    // The sweep of a field, which then moves in its own memory
+    if (what && own == 2 && minus(n.source[0]) && minus(n.source[1]) && alone(next, DROP, n.out) &&
+        nodes[next].part) {
+      const int sweep = reader(nodes[next].out);
+      const int last =
+          sweep != NONE && alone(sweep, SWEEP, nodes[next].out) ? reader(nodes[sweep].out) : NONE;
+      const int v = n.source[1].v;
+      if (last != NONE && nodes[last].kind == SUM && nodes[last].source.size() == 2) {
+        const Terms &s = nodes[last].source;
+        const bool first = s[0].v == v;
+        if (s[0].c.one() && s[1].c.one() && s[first ? 0 : 1].v == v) {
+          Node to = nodes[sweep];
+          to.kind = SETTLE;
+          to.out = nodes[last].out;
+          to.beside = n.source[0].v;
+          to.point = v;
+          to.source = std::move(two);
+          to.factors = f, to.each = each;
+          nodes[last] = std::move(to);
+          for (int k : {sweep, next, i}) // each is behind the one after it here
+            nodes.erase(nodes.begin() + k);
+          return true;
+        }
+      }
+    }
+    n.source.resize(own);
+    append(n.source, two);
+    n.factors = f, n.each = each;
+    return true;
+  }
+
+  /// Differences of an image and at once their adjoint: one pass over it
+  bool curve(int i) {
+    const Node &n = nodes[i];
+    const What *what = facts(n);
+    if (n.kind != LIFT || n.part != IMAGE || n.source.size() != 1 || !what)
+      return false;
+    const int next = reader(n.out);
+    const What *back = next == NONE ? nullptr : facts(nodes[next]);
+    if (!back || !alone(next, DROP, n.out) || nodes[next].part || !(*back->grid == *what->grid))
+      return false;
+    nodes[next].kind = CURVE;
+    nodes[next].source = n.source;
+    nodes.erase(nodes.begin() + i);
+    return true;
+  }
+
+  bool thin(int i) {
+    const Node s = nodes[i];
+    const int z = s.out, w = s.source.empty() ? NONE : s.source[0].v;
+    if (s.dual != NONE || keep[z] || !alone(i, SHRINK, w) || !uses[z])
+      return false;
+    // The differences are those of its readers.
+    int64_t n = 0;
+    for (const Node &r : nodes)
+      if (const What *what = facts(r); what && what->result == shapes[z])
+        n = entries(what->image);
+    if (!n)
+      return false;
+    const int64_t whole = entries(shapes[z]), each = apart(whats[s.what], n, whole);
+    if (each == NONE || shapes[z][0] * n != whole)
+      return false;
+    const Nodes before = nodes;
+    const int64_t own = whats[s.what].second ? 2 * ((n + 1) / 2)
+                        : each               ? (whole + 1) / 2
+                                             : (n + 1) / 2;
+    const int f = int(shapes.size());
+    nodes[i].kind = FACTORS;
+    nodes[i].out = f;
+    nodes[i].each = each;
+    shapes.push_back({own});
+    for (;;) {
+      count();
+      if (!uses[z])
+        return true;
+      int k = 0;
+      bool here = false;
+      for (; k < int(nodes.size()) && !here; ++k)
+        nodes[k].reads([&](int v) { here |= v == z; });
+      if (!rewrite(k - 1, z, w, f, each))
+        break;
+    }
+    nodes = before;
+    shapes.pop_back();
+    count();
+    return false;
+  }
+
+public:
+  bool some = false;
+  Thin(Nodes given, std::vector<Shape> &sizes, const std::vector<char> &kept,
+       const std::vector<What> &facts)
+      : nodes(std::move(given)), shapes(sizes), keep(kept), whats(facts) {
+    count();
+    for (int i = 0; i < int(nodes.size()); ++i)
+      if (nodes[i].kind == SHRINK)
+        some |= thin(i);
+    count();
+    for (int i = 0; i < int(nodes.size()); ++i)
+      if (curve(i)) {
+        some = true;
+        count();
+      }
+  }
+  Nodes &&result() { return std::move(nodes); }
+
+  /// Kernels of finite differences as passes, which take other terms.
+  static bool passes(Nodes &nodes, const std::vector<What> &whats) {
+    bool any = false, some = false;
+    for (const Node &n : nodes)
+      some |= n.kind == SHRINK;
+    for (Node &n : nodes) {
+      if (!some || n.kind != RUN || !whats[n.what].grid)
+        continue;
+      const bool back = whats[n.what].back != n.adjoint;
+      n.kind = back ? DROP : LIFT;
+      n.part = back ? 0 : IMAGE;
+      any = true;
+    }
+    return any;
+  }
+};
+
+/// The list with as few passes and arrays as there can be.
+inline Nodes thinned(Nodes nodes, const std::vector<int> &kept, std::vector<Shape> &shapes,
+                     const std::vector<What> &whats) {
+  auto lean = [&](Nodes from) {
+    // More arrays may come, none of which is kept.
+    std::vector<char> keep(shapes.size() + from.size());
+    for (int v : kept)
+      keep[v] = 1;
+    return Thin(simplified(std::move(from), kept, shapes.size()), shapes, keep, whats);
+  };
+  Nodes other = nodes;
+  if (Thin::passes(other, whats)) {
+    Thin made = lean(std::move(other));
+    if (made.some)
+      return made.result();
+  }
+  return lean(std::move(nodes)).result();
+}
+
 // --- a list that runs ---------------------------------------------------------------
 
 /// A list of operations as the loops have them, in which every array it makes
@@ -276,7 +513,7 @@ public:
            const std::vector<char> &lent, const std::vector<What> &whats, int learned)
       : shapes(std::move(sizes)), inputs(std::move(given)), outputs(std::move(made)),
         gradient(learned) {
-    nodes = simplified(std::move(nodes), outputs, shapes.size());
+    nodes = thinned(std::move(nodes), outputs, shapes, whats);
     std::vector<char> back(shapes.size());
     for (std::size_t i = 0; i < std::min(lent.size(), inputs.size()); ++i)
       back[inputs[i]] = lent[i];
@@ -319,7 +556,7 @@ public:
       Op &o = ops[i];
       for (std::size_t k = 0; k < s.source.size(); ++k)
         o.c[slot(s, int(k))] = s.source[k].c.value(values);
-      if (s.kind == SHRINK || s.kind == TANGENT || s.kind == STEP) {
+      if (s.kind == SHRINK || s.kind == TANGENT || s.kind == FACTORS || s.kind == STEP) {
         o.t = s.t.value(values);
         o.lift = s.lifted ? o.t : 0;
       } else if (s.kind == SOLVE) {
@@ -371,7 +608,9 @@ public:
     values = std::move(each);
     set(values[0], loose);
     layer.turns = count;
-    layer.next = [](void *list, int64_t turn) { return static_cast<Compiled *>(list)->next(turn + 1); };
+    layer.next = [](void *list, int64_t turn) {
+      return static_cast<Compiled *>(list)->next(turn + 1);
+    };
     layer.context = this;
     layer.still = still;
     layer.mixing = mixing;
@@ -407,7 +646,8 @@ private:
     if (layer.mixing && series) {
       // The solves of a turn need a tenth of what the last one was off by.
       const Mixing &m = *layer.mixing;
-      layer.tol = std::max(tolerance, m.whole > 0 ? std::min(0.1 * std::sqrt(m.far / m.whole), 0.01) : 0);
+      layer.tol =
+          std::max(tolerance, m.whole > 0 ? std::min(0.1 * std::sqrt(m.far / m.whole), 0.01) : 0);
     } else if (gradient.size() == 2 && layer.still > 0) {
       const double far = gradients()[0], whole = gradient[1] + fixed;
       still = far <= layer.still * layer.still * whole;
@@ -461,6 +701,10 @@ private:
         n.room[0] = int(shapes.size());
         shapes.push_back(whats[n.what].room);
       }
+    } else if (n.kind == SETTLE) {
+      steps.push_back(sum(n.out, {{{}, n.point}}));
+      n.point = NONE;
+      n.room[0] = extra(n.beside);
     } else if (n.kind == SOLVE) {
       for (int k = 0; k < (whats[n.what].apart ? 1 : 3); ++k)
         n.room[k] = extra(n.out);
@@ -634,6 +878,12 @@ private:
       o.size = entries(shapes[s.out != NONE ? s.out : s.source[0].v]);
       if (s.learned != NONE)
         o.result = &numbers[i];
+      o.factors = at(s.factors);
+      if (s.kind == SETTLE || s.kind == DIVERGE) {
+        o.in[0] = at(s.beside);
+        o.in[1] = cell[s.source[0].v];
+        o.dual = at(s.room[0]);
+      }
       if (s.kind == SHRINK || s.kind == TANGENT) {
         const What &w = whats[s.what];
         const bool second = s.kind == TANGENT && s.part;
@@ -650,8 +900,20 @@ private:
         o.part = passing(i);
       } else if (s.kind == STEP) {
         o.dual = at(s.room[0]);
-      } else if (s.kind == LIFT || s.kind == DROP || s.kind == SWEEP) {
+      } else if (s.kind == FACTORS) {
         const What &w = whats[s.what];
+        const Shape &whole = shapes[s.source[0].v];
+        o.layout = w.first;
+        o.second = w.second;
+        o.split = w.split;
+        o.ratio = w.ratio;
+        o.terms = int32_t(whole[0]);
+        o.size = entries(whole) / whole[0];
+        o.part = s.each != 0;
+      } else if (s.kind == LIFT || s.kind == DROP || s.kind == SWEEP || s.kind == SETTLE ||
+                 s.kind == CURVE || s.kind == DIVERGE) {
+        const What &w = whats[s.what];
+        o.split = s.each;
         o.grid = w.grid;
         o.size = entries(w.image);
         o.part = s.kind == LIFT ? w.plain : s.part;
@@ -760,7 +1022,8 @@ public:
       }
       made.push_back(v);
     }
-    return new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats, measured);
+    return new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats,
+                        measured);
   }
 
   /// The step again and again: output i is the input `state[i]` of the next one.
@@ -773,8 +1036,8 @@ public:
                     measured);
   }
   static Compiled *repeated(Nodes all, std::vector<Shape> sizes, std::vector<int> inputs,
-                            std::vector<int> made, const std::vector<int> &state, const Flags &compared,
-                            const std::vector<What> &whats, int measured) {
+                            std::vector<int> made, const std::vector<int> &state,
+                            const Flags &compared, const std::vector<What> &whats, int measured) {
     Flags lent(inputs.size());
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto at = std::find(state.begin(), state.end(), inputs[i]);
