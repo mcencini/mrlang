@@ -20,8 +20,13 @@ def test_everything_learns(how, net):
 
 @pytest.mark.parametrize("how, net, steps", AGAINST)
 def test_as_plain_pytorch(how, net, steps):
-    """In half precision and with implicit gradients: the same losses and images."""
-    (ours, errors, *_), (plain, wanted, *_) = both(how, net, steps)
-    assert ours == pytest.approx(plain, rel=0.03)
-    assert errors == pytest.approx(wanted, rel=0.03)
+    """With implicit gradients: the same losses and images.  In half precision
+    only nearly: plain PyTorch's own losses move by up to 2.5 % when its first
+    weights are rounded as bfloat16 rounds them."""
+    (ours, errors, *_), (plain, wanted, *_) = both(how, net, steps, dtype=torch.float32)
+    assert ours == pytest.approx(plain, rel=1e-3)
+    assert errors == pytest.approx(wanted, rel=1e-3)
+    ours, errors, *_ = train_ours(how, net, steps)
+    assert ours == pytest.approx(plain, rel=0.05)
+    assert errors == pytest.approx(wanted, rel=0.05)
     assert torch.tensor(ours).isfinite().all()
