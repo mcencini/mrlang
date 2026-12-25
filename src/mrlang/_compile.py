@@ -368,16 +368,23 @@ def _deflate_images(code: str) -> str:
 
 
 #: Reals in a register of each level.
-_LANES = {"x86-64": 4, "x86-64-v3": 8, "x86-64-v4": 16, "armv8-a": 4}
+_LANES = {
+    "x86-64": 4,
+    "x86-64-v3": 8,
+    "x86-64-v4": 16,
+    "armv8-a": 4,
+    "apple-m1": 4,
+}
 
 
 def _per_level(text: str) -> bool:
-    """Whether a form's loops are written for the registers of a level."""
+    """Whether a form's loops are written for the registers of a level: a matrix along
+    an axis, and a signal model, whose code grows with the voxels in a step."""
     return "mri.mix" in text or "mri.epg" in text
 
 
 #: Levels whose processors read or write a part of a register number by number.
-_WITHOUT_MASKS = ("x86-64", "armv8-a")
+_WITHOUT_MASKS = ("x86-64", "armv8-a", "apple-m1")
 _PART = re.compile(r"declare ([^@]+) @llvm\.masked\.(load|store)\.(\w+)\.p0\(([^)]*)\)")
 _LIST = re.compile(r", (?![^<]*>)")
 

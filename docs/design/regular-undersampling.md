@@ -230,7 +230,7 @@ with the matrices, as it makes them once for all its iterations.
 | col32, 32 x 432 x 496 | total variation, 5 of ADMM | 18275 / 578 | 13408 / 576 | 18654 / 576 | 12678 / 556 |
 
 (`bench/epi_solves.py`, 4 cores, 12 coils, known phase; the machine varies by up to 1.7,
-so the ways took turns.) ADMM keeps some ten images of its own and does not fit four:
+so the ways took turns.) ADMM keeps more than ten images of its own and does not fit four:
 the budget holds for the products, not for the solver's vectors.
 
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,

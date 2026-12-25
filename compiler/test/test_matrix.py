@@ -113,6 +113,11 @@ def test_registers_are_as_wide_as_the_processor_has_them(lanes):
     assert found == {lanes}
 
 
+def test_every_level_says_how_wide_its_registers_are():
+    levels = {n for t in _compile.TARGETS.values() for n in t.levels}
+    assert levels == set(_compile._LANES)
+
+
 def test_parts_of_registers_are_read_by_one_function_where_there_are_no_masks():
     load = "<4 x float> @llvm.masked.load.v4f32.p0(ptr"
     code = f"""define void @f(ptr %p, <4 x i1> %m) {{

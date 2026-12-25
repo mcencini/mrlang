@@ -7,9 +7,9 @@ known phase and a prior in one solve, and what of its time and memory is the enc
 ``--images``: the budget of ``mr.memory``, in images of the solve beside the caller's
 arrays; without it as much as there is.  ``normal`` is what the products with ``A^H A``
 of a solve take one by one, ``rest`` everything else (the prior, the vectors, the sums).
-A second row for every solve has no field map.  Without a prior a solve takes a few places
-along the readout through all its iterations, so there the products one by one are more
-than the solve.  ``--matrices``: with the matrices of the field map written out.
+A second row for every solve has no field map.  Without a prior a solve takes a few
+places along the readout through all its iterations: the products one by one are then
+more than the solve.  ``--matrices``: with the field map's matrices written out.
 """
 
 import argparse
