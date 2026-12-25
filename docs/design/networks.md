@@ -774,6 +774,9 @@ iterations, one run each; the share of the time, by the kernels PyTorch's profil
 | plug-and-play, UNet, 256^3, 8 GB | 4.8 | 73 % | 12 % | 10 % | 5 % |
 
 8 GB cost no time that can be told from one run to the next. Two things came out of it:
+(At 98a9dd54, one run each, a step in s and the process's peak in MiB: UNet, 32x432x496,
+5.7 / 3148; UNet, 256^3 with 8 GB, 11.7 / 6096; DRUNet, 32x432x496, 38.8 / 4340; deep
+equilibrium, 256^3 with 8 GB and nothing timed before, 13.0 / 5986.)
 
 - **DRUNet changed the order of the axes back and forth**, 8.9 of 44 s (`nchwToNhwc` and
   back, inside cuDNN). Its first layer joins the image and a map of the noise level,
