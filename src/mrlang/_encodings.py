@@ -1084,16 +1084,22 @@ def _asks_gradient(mask) -> bool:
     return isinstance(mask, torch.Tensor) and mask.requires_grad
 
 
-def _slices(by_coil, image, mask, phase, storage=None) -> LinearOperator:
+def _slices(by_coil, image, mask, phase, storage=None, row=None) -> LinearOperator:
     """``Sampling @ Mix(phases) @ FFT @ Coils``: ``(sets, *spatial)`` to
-    ``(coils, 1, *spatial)``."""
+    ``(coils, 1, *spatial)``.  ``row``: the matrix instead of the phases, as
+    ``Segmented`` keeps it for one line (``_row``)."""
     spatial = tuple(image[1:])
     C = _coils.coils_of(by_coil, image, storage)
     each = C.oshape  # (coils, sets, *spatial)
-    row = _row(torch.as_tensor(phase).to(by_coil.device), image)
-    if mask is not None and not (row.requires_grad or _asks_gradient(mask)):
-        # The samples left out have no phase: one factor less, and equidistant
-        # lines are seen for what they are (``_lattice._bands``).
-        mask, row = None, row * torch.as_tensor(mask).to(row.device).expand(spatial)
+    if row is None:
+        # For the whole grid, also where every line has the same: the kernels of masks
+        # read them so.
+        phase = torch.as_tensor(phase).to(by_coil.device, torch.complex64)
+        row = torch.broadcast_to(phase, tuple(image)).unsqueeze(0).contiguous()
+        if mask is not None and not (row.requires_grad or _asks_gradient(mask)):
+            # The samples left out have no phase: one factor less, and equidistant
+            # lines are seen for what they are (``_lattice._bands``).
+            given = torch.as_tensor(mask).to(row.device).expand(spatial)
+            mask, row = None, row * given
     A = Mix(row, each, axis=1) @ FFT(each, axes=range(2, 2 + len(spatial))) @ C
     return A if mask is None else Sampling(mask, A.oshape) @ A
