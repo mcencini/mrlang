@@ -4,6 +4,7 @@ against finite differences and a dense solve."""
 import copy
 import ctypes
 import gc
+import math
 
 import mrlang as mr
 import pytest
@@ -1154,7 +1155,8 @@ def test_gradients_of_weights_inside_priors(solver, made):
         }[made]()
 
     def loss(w):
-        how = {"cg_iters": 20} if solver == "admm" else {}
+        # FISTA's momentum in the differences as well, as the gradient has it.
+        how = {"cg_iters": 20} if solver == "admm" else {"pqr": (1, 1, 4)}
         x = getattr(mr, solver)(N, b, prior(w), iters=100, **how)
         return (c.conj() * x).sum().real
 
@@ -1164,3 +1166,28 @@ def test_gradients_of_weights_inside_priors(solver, made):
         want = (loss(w + 1e-3) - loss(w - 1e-3)) / 2e-3
     # Entries that pass a threshold in between make the difference rough.
     assert abs(float(w.grad - want)) < 8e-2 * abs(float(want)) + 5e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_optimized_momentum_takes_fewer_steps_to_the_same_image(device):
+    """Kim and Fessler's, against FISTA's; and it bears a step that is 8 % too long."""
+    shape = (24, 20)
+    g = torch.Generator().manual_seed(0)
+    values = torch.logspace(-3, 0, math.prod(shape))[torch.randperm(480, generator=g)]
+    d = values.reshape(shape).to(device)
+    b = d * cplx(*shape, seed=1).to(device)
+    prior = P.L1(1e-3)
+
+    def solve(iters, step=0.95, pqr="optimized"):
+        return mr.fista(lambda v: d * v, b, prior, step=step, iters=iters, pqr=pqr)
+
+    end = solve(6000, pqr=(1, 1, 4))
+    assert rel(solve(400), end) < 1e-4
+    assert rel(solve(400, 1.08), end) < 1e-4
+    for iters in (20, 40, 80):
+        assert rel(solve(iters), end) < 0.9 * rel(solve(iters, pqr=(1, 1, 4)), end)
+    with torch.no_grad():  # nobody can tell what a function depends on
+        found = mr.fista(lambda v: d * v, b, prior, iters=400)
+    assert rel(found, end) < 1e-4
+    with pytest.raises(ValueError, match="optimized"):
+        solve(2, pqr="fastest")

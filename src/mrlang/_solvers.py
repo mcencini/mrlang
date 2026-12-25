@@ -466,7 +466,7 @@ def fista(
     tol: float = 0.0,
     check: int = 5,
     continuation: float = 1.0,
-    pqr: tuple[float, float, float] = (1.0, 1.0, 4.0),
+    pqr: tuple[float, float, float] | str | None = None,
     hogwild: bool = False,
     monitor: Callable[[int, torch.Tensor], None] | None = None,
 ) -> torch.Tensor:
@@ -485,8 +485,18 @@ def fista(
       every ``check`` iterations.
     - ``continuation``: the prior's weight falls geometrically to about this
       fraction of itself over the iterations (1 keeps it).
-    - ``pqr``: the momentum, ``t <- (p + sqrt(q + r t^2)) / 2``.
-      ``(1/20, 1/2, 4)`` is BART's ``ravine_mod``.
+    - ``pqr``: the momentum.  Three numbers are FISTA's, ``t <- (p + sqrt(q + r
+      t^2)) / 2``: ``(1, 1, 4)`` as published and in BART, ``(1/20, 1/2, 4)``
+      BART's ``ravine_mod``.  "optimized" is that of the proximal optimized
+      gradient method (Kim and Fessler 2018), with a limit: the same solution,
+      products and memory, in fewer steps.  It diverges from a ``step`` 10 % above
+      one over the largest eigenvalue on, FISTA from 33 %, and its proximal steps
+      are up to 2.6 times as long.  So it is the default where ``step`` is found
+      here and the prior is one whose proximal step is exact for every length:
+      not a function, a network or ``Normalized``.  (That of ``Wavelet`` with
+      BART's edges is not quite: there the image changes by 0.3 to 0.8 %, as it
+      does with FISTA for a step 0.4 times as long.)  FISTA's is the default there,
+      with ``hogwild``, and where a derivative is asked for.
     - ``hogwild``: halve the step after 10 iterations, 20 more, 40 more, ...
     - ``monitor(i, x)`` is called after every iteration; it must not change
       ``x``.
@@ -505,6 +515,12 @@ def fista(
     _check_untransformed(prior, tuple(b.shape))
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
+    if pqr is None:
+        fast = step is None and not hogwild and _proximal(prior)
+        fast = fast and not (torch.is_grad_enabled() and _reaches(normal, b, [prior]))
+        pqr = "optimized" if fast else (1.0, 1.0, 4.0)
+    elif isinstance(pqr, str) and pqr != "optimized":
+        raise ValueError('pqr is three numbers or "optimized"')
     recording = torch.is_grad_enabled()
     stack = None if monitor else _places.images(normal, [prior], b)
     one, start, count = b, x0, 1
@@ -591,6 +607,19 @@ def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=
     return _fista(normal, b, prox, x, steps, stop, check, pqr, monitor)
 
 
+def _proximal(prior) -> bool:
+    """Whether the proximal steps of any length belong to one function: not those
+    of a function or a network, which may not look at the length."""
+    from . import priors as P
+
+    if type(prior) is P.Parts:
+        return all(p is None or _proximal(p) for _, p in prior.parts)
+    if type(prior) is P.LocallyLowRank:
+        return prior.window is None
+    known = (P.L1, P.L2, P.Wavelet, P.NonNegative, P.RealAbove, P.Box, P.Ball)
+    return type(prior) in known
+
+
 def _library_prior(prior) -> bool:
     """Whether everything a derivative can reach is a tensor the prior has, or one
     of the priors it is made of."""
@@ -648,6 +677,10 @@ def _parameters(prior, prox, point):
 
 def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     """``x`` with the derivatives of FISTA's fixed point (``_autograd``)."""
+    if pqr == "optimized":
+        # Its proximal steps are of another length each, and the derivative of one
+        # is known for one length.
+        pqr = (1.0, 1.0, 4.0)
     if hasattr(prior, "_steady"):
         prior = prior._steady()
     prox = getattr(prior, "prox", prior)
@@ -706,7 +739,44 @@ def _steps(step, iters, continuation, hogwild) -> list[tuple[float, float]]:
     return out
 
 
+def _leaps(steps):
+    """``Leaps`` in runtime/solvers.h, for every step and one more."""
+    t = gamma = 1.0
+    for i, (step, _) in enumerate([*steps, steps[-1]]):
+        longer = (1 + math.sqrt(1 + 4 * t * t)) / 2
+        of_new, of_x = (t - 1) / longer, 0.65 * t / longer
+        of_old = of_new * step / gamma
+        gamma = step * (1 + of_new + of_x)
+        t = min(longer, max(10.0, 10 + (i - 19) / 8))
+        yield of_new, of_x, of_old, gamma / step
+
+
+def _pogm(normal, b, prox, x, steps, stop, check, monitor):
+    """``pogm`` in runtime/solvers.h, and its reference."""
+    if not steps:
+        return x
+    leaps, u = list(_leaps(steps)), torch.zeros_like(x)
+    for i, (step, _) in enumerate(steps):
+        w = normal(x)
+        w.sub_(b)
+        if stop is not None and i % check == 0:
+            if float(torch.linalg.vector_norm(w)) < stop:
+                return x
+        w.mul_(-step).add_(x)
+        of_new, of_x, of_old, stretch = leaps[i]
+        x.mul_(-of_x - of_old).add_(u).add_(w, alpha=1 + of_new + of_x)
+        of_new, _, of_old, _ = leaps[i + 1]
+        torch.add(w.mul_(-of_new), x, alpha=of_old, out=u)
+        del w
+        x = prox(x, stretch * steps[min(i + 1, len(steps) - 1)][1])
+        if monitor is not None:
+            monitor(i, x)
+    return x
+
+
 def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
+    if pqr == "optimized":
+        return _pogm(normal, b, prox, x, steps, stop, check, monitor)
     p, q, r = pqr
 
     def longer(t: float) -> float:
