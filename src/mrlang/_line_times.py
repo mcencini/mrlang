@@ -12,10 +12,10 @@ error.  In ``A^H A`` the transforms along the readout cancel, so a solve does al
 iterations for a few places along it, and then for the next (``_places``): the
 matrices are made once and never held for the whole volume.
 
-Conjugate gradients, 12 coils, 4 cores, ms an iteration and MiB: 5 x 136 x 156 with 59
-lines 14 and 76, 40 x 270 x 310 with 68 lines 243 and 136.  Time segments of whole
-transforms took 746 ms for a product at 5 x 136 x 156, 15 of them folded as in
-``_lattice._Bands`` some 65.
+``A^H A``, 12 coils, 4 cores, ms and MiB: 5 x 136 x 156 with 59 lines 17 and 14, 40 x
+270 x 310 with 68 lines 494 and 116; an iteration of conjugate gradients 7 and 202 ms.
+Time segments of whole transforms took 746 ms at 5 x 136 x 156, 15 of them folded as
+in ``_lattice._Bands`` some 65.
 """
 
 from __future__ import annotations
@@ -55,6 +55,20 @@ def _matrices(field: torch.Tensor, times: torch.Tensor, lines: torch.Tensor):
     return torch.polar(size.expand(angle.shape), angle.mul_(2 * math.pi))
 
 
+def _period(times: torch.Tensor, lines: torch.Tensor) -> int | None:
+    """After how many lines, 8 or a few more, the lines and their times go on as they
+    began, but for one shift: with one shot always, with ``s`` after a multiple."""
+    times, lines = times.to("cpu", torch.float64), lines.cpu()
+    near = 1e-7 * float(times.abs().max())
+    for p in range(8, 17):
+        if len(lines) < 2 * p:
+            return None
+        moved, later = lines[p:] - lines[:-p], times[p:] - times[:-p]
+        if bool((moved == moved[0]).all() and ((later - later[0]).abs() <= near).all()):
+            return p
+    return None
+
+
 class Lines:
     """What every direction needs: the maps ``(coils, z, y, x)``, the field ``(z, y,
     x)``, the lines that were sampled and their times, and ``weights`` ``(z, lines)``:
@@ -67,6 +81,7 @@ class Lines:
         self.coils, self.nz, self.ny, self.nx = maps.shape
         self.device = maps.device
         self.folded = None if added else self._regular()
+        self.period = _period(times, lines)
         one = 8 * self.nz * self.ny * (len(lines) + 2 * self.coils)
         some = TOGETHER.get(self.device.type, 1 << 28) // one
         self.at_once = min(self.nx, max(LEAST, some))
@@ -93,10 +108,35 @@ class Lines:
         for at in range(0, self.nx, self.at_once):
             yield at, min(self.at_once, self.nx - at)
 
-    def matrices(self, at: int, count: int) -> torch.Tensor:
+    def room(self, places: int, device) -> tuple:
+        """Arrays for the maps and the matrices of so many places."""
+        shapes = (self.coils, self.ny), (self.ny, len(self.lines))
+        return tuple(
+            torch.empty((places, self.nz, *s), dtype=torch.complex64, device=device)
+            for s in shapes
+        )
+
+    def matrices(self, at: int, count: int, out=None) -> torch.Tensor:
         """Of a few places: ``(places, z, y, lines)``."""
         field = self.field.narrow(-1, at, count).permute(2, 0, 1).contiguous()
-        return _matrices(field, self.times, self.lines)
+        many = len(self.lines)
+        if out is None:
+            out = torch.empty((*field.shape, many), dtype=torch.complex64)
+            out = out.to(self.device)
+        if self.period is None:
+            return out.copy_(_matrices(field, self.times, self.lines))
+        # Those of a period, and then as many again by one factor a row, a
+        # multiplication for a sine and a cosine.
+        done = self.period
+        out[..., :done] = _matrices(field, self.times[:done], self.lines[:done])
+        while done < many:
+            more = min(done, many - done)
+            time = self.times[done] - self.times[0]
+            line = self.lines[done] - self.lines[0] + self.ny // 2
+            by = _matrices(field, time[None], line[None]).mul_(self.ny**0.5)
+            torch.mul(out[..., :more], by, out=out[..., done : done + more])
+            done += more
+        return out
 
     def bring(self, at: int, room: torch.Tensor) -> torch.Tensor:
         """The maps of the places from ``at`` on, ``(places, z, coils, y)``."""
@@ -173,9 +213,10 @@ class LineTimes(LinearOperator):
         else:
             image = x.view(own.nz, own.ny, own.nx)
         phases = own.weights[:, None] if own.added else None
+        room = own.room(own.at_once, own.device)
         for at, count in own.places():
-            maps = own.bring(at, x.new_empty((count, own.nz, own.coils, own.ny)))
-            G = own.matrices(at, count)
+            maps, G = own.bring(at, room[0][:count]), room[1][:count]
+            own.matrices(at, count, G)
             here = bank.narrow(-1, at, count).permute(3, 1, 0, 2)
             some = image.narrow(-1, at, count).permute(2, 0, 1)
             if self.adjoint:
@@ -217,11 +258,10 @@ class LineTimesNormal(LinearOperator):
         own = self.own
         image = x.to(own.device).view(own.nz, own.ny, own.nx)
         got = torch.empty_like(image)
+        room = own.room(own.at_once, own.device)
         for at, count in own.places():
-            maps = own.bring(
-                at, x.new_empty((count, own.nz, own.coils, own.ny), device=own.device)
-            )
-            G = own.matrices(at, count)
+            maps, G = own.bring(at, room[0][:count]), room[1][:count]
+            own.matrices(at, count, G)
             v = _to_lines(
                 maps, G, image.narrow(-1, at, count).permute(2, 0, 1).contiguous()
             )
@@ -276,17 +316,12 @@ class Apart:
         self.between, self.at_once = own.times, own.at_once
 
     def room(self, places: int, device) -> tuple:
-        own = self.own
-        shapes = (own.coils, own.ny), (own.ny, len(own.lines))
-        return tuple(
-            torch.empty((places, own.nz, *s), dtype=torch.complex64, device=device)
-            for s in shapes
-        )
+        return self.own.room(places, device)
 
     def fill(self, room: tuple, first: int, phase=None) -> None:
         maps, G = room
         self.own.bring(first, maps)
-        G.copy_(self.own.matrices(first, len(maps)))
+        self.own.matrices(first, len(maps), G)
         if phase is not None:
             some = phase.reshape(self.shape).narrow(-1, first, len(maps))
             maps.mul_(some.permute(2, 0, 1)[:, :, None].to(maps.device))
