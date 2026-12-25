@@ -271,7 +271,7 @@ the normal operator was written out as `A^H A`. Repaired, the three take 4.63 s 
 11.84 and 3105, 13.83 and 2746; on four cores the first at a quarter of the size went from
 7.1 s and 1173 MiB to 0.7 s and 244. Then a card began to take the correlation through its
 NUFFT in four pieces of the image's size (`_TurnedNormal.HALVES`): 1852 MiB instead of 2695
-for the first, in the same time.
+for the first, 2246 instead of 3105 for the second, in the same time.
 
 The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M T` with only
 `T` posed, so `Re <dN x, g> = Re <dT x, M T g> + Re <dT g, M T x>`, each with two volumes.
