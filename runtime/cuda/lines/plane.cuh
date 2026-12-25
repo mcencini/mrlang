@@ -32,11 +32,14 @@ struct Planes {
 
 	unsigned n0, n1;	/* the image */
 	unsigned items, coils;
+	unsigned count;		/* coefficients, with a matrix across them in the middle */
 	unsigned K, T0, T1;	/* blocks to a slice; columns, and rows of k-space, to a block */
+	unsigned turns;		/* its rows one part after the other */
 	unsigned centred;
-	cplx* work;		/* P0 x n1 for each slice under way */
+	cplx* work;		/* P0 x n1 for each coefficient of a slice under way */
 	unsigned* met;		/* a counter for each, 32 apart */
 	const cplx *t0, *t1;	/* the tables */
+	unsigned room;		/* values of shared memory for the lines of either axis */
 
 	/* Shared memory: the tables, a tile for either axis, the sum. */
 	MRLANG_BOTH_MEMBER static size_t table(unsigned P) { return Roots::place(P - 1) + 1; }
@@ -118,13 +121,14 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 	cplx* const all = MRLANG_OWN(smem);
 	const unsigned tid = threadIdx.x, n = blockDim.x;
 	const unsigned slice = blockIdx.x / a.K, b = blockIdx.x % a.K, slices = gridDim.x / a.K;
-	const unsigned x0 = b * a.T0, T0 = a.T0, T1 = a.T1;
+	/* The blocks of the first coefficient's columns, those of the second, ... */
+	const unsigned across = a.K / a.count, own = b / across, bx = b % across;
+	const unsigned x0 = bx * a.T0, T0 = a.T0, T1 = a.T1;
 
 	/* One table where the axes are as long as each other. */
 	cplx* const second = (a.t0 == a.t1) ? all : all + Planes::table(l0.P);
 	cplx* const tile = second + Planes::table(l1.P);
-	const size_t here = lines_of(l0.P, T0), there = lines_of(l1.P, T1);
-	cplx* const sum = tile + ((here > there) ? here : there);
+	cplx* const sum = tile + a.room;
 	const Roots r0{ all }, r1{ second };
 
 	for (unsigned k = tid; k < l0.P; k += n)
@@ -134,7 +138,9 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 		for (unsigned k = tid; k < l1.P; k += n)
 			second[Roots::place(k)] = a.t1[k];
 
-	cplx* const W = a.work + (size_t)slice * l0.P * a.n1;
+	const size_t apart = (size_t)l0.P * a.n1;
+	cplx* const W = a.work + slice * apart * a.count;
+	cplx* const mine = W + own * apart;
 	unsigned* const met = a.met + 32 * slice;
 	const Geom fwd = { a.n1, a.n1, a.n1, a.n1, a.n1, a.n0, l0.P };
 	const Geom back = { a.n1, a.n1, a.n1, a.n1, a.n1, l0.P, a.n0 };
@@ -148,25 +154,33 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 
 		for (unsigned c = 0; c < a.coils; c++) {
 
-			const auto r = m.at((size_t)c * a.items + f);
+			const size_t image = ((size_t)c * a.items + f) * a.count;
+			const auto r = m.at(image + own);
 
 			MRLANG_SYNC();
 
 			if (x0 < a.n1)
-				strided_tile(fwd, l0, ToPlane<decltype(m.in(r))>{ m.in(r), W }, true, T0, tile, r0, b, 0, tid, n);
+				strided_tile(fwd, l0, ToPlane<decltype(m.in(r))>{ m.in(r), mine }, true, T0, tile, r0, bx, 0, tid, n);
 
 			meet(met, a.K);
 
-			if (b * T1 < l0.P)
-				inner_tile(W, l0.P, a.n1, l1, outer, m.mid(r), T1, tile, r1, b, tid, n);
+			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
+
+				if constexpr (Many::rows)
+					mixed_tile(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(image)), T1, tile, r1, t, tid, n);
+				else
+					inner_tile(W, l0.P, a.n1, l1, outer, m.mid(r), T1, tile, r1, t, tid, n);
+
+				MRLANG_SYNC();
+			}
 
 			meet(met, a.K);
 
 			if (x0 < a.n1)
-				strided_tile(back, l0, FromPlane<decltype(m.out(r))>{ m.out(r), W, sum, x0, T0 }, false, T0, tile, r0, b, 0, tid, n);
+				strided_tile(back, l0, FromPlane<decltype(m.out(r))>{ m.out(r), mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
 		}
 
-		const auto out = m.out(ends.at(f));
+		const auto out = m.out(ends.at((size_t)f * a.count + own));
 
 		MRLANG_SYNC();
 
@@ -184,11 +198,11 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
  * done.  `m`: the runs from the first coil on, `ends` those of the last alone. */
 template <class Many>
 bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, Length l0, Length l1, unsigned centred,
-		size_t items, size_t coils, cudaStream_t stream)
+		size_t count, size_t items, size_t coils, cudaStream_t stream)
 {
 	int device = 0, able = 0;
 
-	if (!planes_wanted() || (0 != tune().upto) || (n0 * n1 > ((size_t)1 << 19)) || (items * coils < 2))
+	if (!planes_wanted() || (0 != tune().upto) || (count * n0 * n1 > ((size_t)1 << 19)) || (items * coils < 2))
 		return false;
 
 	if ((cudaSuccess != cudaGetDevice(&device)) || (cudaSuccess != cudaDeviceGetAttribute(&able, cudaDevAttrCooperativeLaunch, device)) || (0 == able)) {
@@ -203,6 +217,7 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 	a.n1 = (unsigned)n1;
 	a.items = (unsigned)items;
 	a.coils = (unsigned)coils;
+	a.count = (unsigned)count;
 	a.centred = centred;
 	a.t0 = twiddles(l0.P);
 	a.t1 = twiddles(l1.P);
@@ -217,17 +232,28 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 		using L = decltype(one);
 		const auto kernel = plane_kernel<Many, L>;
 
-		for (unsigned T = 8; T >= 4; T /= 2) {
+		for (unsigned T = 8; T >= 4; T--) {
 
 			a.T0 = T;
-			a.K = (a.n1 + T - 1) / T;
+			a.K = (a.n1 + T - 1) / T * a.count;
 			a.T1 = (l0.P + a.K - 1) / a.K;
+			a.turns = 1;
 
-			if ((a.T1 > 16) || (a.T1 > l1.P))
+			/* As many lines at a time as of the other axis, or one row's. */
+			while ((a.T1 > 1) && (a.T1 * a.count > 8)) {
+
+				a.T1 = (a.T1 + 1) / 2;
+				a.turns *= 2;
+			}
+
+			if (a.T1 > l1.P)
 				continue;
 
-			const size_t here = lines_of(l0.P, a.T0), there = lines_of(l1.P, a.T1);
-			const size_t room = sizeof(cplx) * (Planes::table(l0.P) + Planes::table(l1.P) + ((here > there) ? here : there) + n0 * T);
+			const size_t here = lines_of(l0.P, a.T0), there = lines_of(l1.P, a.T1 * a.count);
+
+			a.room = (unsigned)((here > there) ? here : there);
+
+			const size_t room = sizeof(cplx) * (Planes::table(l0.P) + Planes::table(l1.P) + a.room + n0 * T);
 			int each = 0;
 
 			/* More than 48 KiB a block has to be asked for. */
@@ -238,14 +264,18 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 				continue;
 			}
 
-			size_t slices = (size_t)each * processors() / a.K;
-
-			slices = (slices < items) ? slices : items;
+			const size_t most = (size_t)each * processors() / a.K;
+			const size_t slices = (most < items) ? most : items;
 
 			if (0 == slices)
 				continue;
 
-			const size_t held = sizeof(cplx) * l0.P * n1 * slices;
+			/* Processors without a slice wait: with more than half of the time
+			 * lost so, passes over all of the card are the faster way. */
+			if (2 * items < most * ((items + slices - 1) / slices))
+				return false;
+
+			const size_t held = sizeof(cplx) * l0.P * n1 * count * slices;
 			unsigned char* work = (unsigned char*)scratch(0, held + 128 * slices);
 
 			if (nullptr == work)

@@ -1,0 +1,88 @@
+"""The compiler's kernels that keep a plane in the card's cache (plane.cuh) beside
+the other ways to run the same normal operator: ms, MiB beside the operands, and how
+far from plain torch.fft.
+
+    python bench/plane_in_cache/generated.py KIND ITEMS P COILS
+
+KIND: slices (Cartesian lines, maps for every slice) or filled (slices of a Toeplitz
+normal, transforms of twice the size).
+One case and one way per process, chosen from outside:
+
+    MRLANG_WISDOM=0                                    as mrlang chooses
+    MRLANG_WISDOM=0 MRLANG_LINES=1 MRLANG_PLANES=0     line kernels, pass after pass
+    MRLANG_WISDOM=0 MRLANG_LINES=1                     a plane in the cache
+"""
+
+import os
+import sys
+import time
+
+import mrlang as mr
+import torch
+from mrlang._linop import Pad
+
+
+def problem(kind, items, P, coils):
+    torch.manual_seed(0)
+    new = dict(dtype=torch.complex64, device="cuda")
+    image, N = (items, P, P), 2 * P if kind == "filled" else P
+    wide = (coils, items, N, N)
+    maps = torch.randn(coils, *image, **new)
+    weight = (torch.rand(N, N, device="cuda") < 0.3).float()
+    C = mr.Coils(maps, image)
+    F = mr.FFT(wide, axes=(2, 3), centred=kind != "filled")
+    K = mr.Diagonal(weight, wide)
+    if kind == "filled":
+        Z = Pad((coils, *image), wide, corner=True)
+        op = C.H @ Z.H @ F.H @ K @ F @ Z @ C
+    else:
+        op = C.H @ F.H @ K @ F @ C
+
+    # The signs of a centred transform cancel but for the pattern's order.
+    order = weight if kind == "filled" else torch.fft.ifftshift(weight, (-2, -1))
+
+    def plain(x):
+        y = torch.zeros_like(x)
+        for m in maps:
+            k = torch.fft.fft2(m * x, s=(N, N), norm="ortho").mul_(order)
+            y += m.conj() * torch.fft.ifft2(k, norm="ortho")[..., :P, :P]
+        return y
+
+    return op, torch.randn(image, **new), plain
+
+
+def used():
+    free, total = torch.cuda.mem_get_info()
+    return (total - free) / 2**20
+
+
+def main():
+    kind, (items, P, coils) = sys.argv[1], map(int, sys.argv[2:5])
+    op, x, plain = problem(kind, items, P, coils)
+    want = plain(x)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    held, card = torch.cuda.memory_allocated(), used()
+    y = op(x)
+    off = float((y - want).norm() / want.norm())
+    best, turns = float("inf"), 1
+    for _ in range(10):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        for _ in range(turns):
+            op(x)
+        torch.cuda.synchronize()
+        spent = time.perf_counter() - start
+        best, turns = min(best, spent / turns), max(3, min(100, int(0.05 / spent) + 1))
+    peak = (torch.cuda.max_memory_allocated() - held) / 2**20 - x.numel() * 8 / 2**20
+    way = "chosen" if "MRLANG_LINES" not in os.environ else "planes"
+    way = "lines" if os.environ.get("MRLANG_PLANES") == "0" else way
+    print(
+        f"{kind:7} {items:4} x {P}^2 {coils:3} coils {way:7} {1e3 * best:8.2f} ms"
+        f" {peak:6.0f} MiB ({used() - card:5.0f} on the card), off by {off:.1e}",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

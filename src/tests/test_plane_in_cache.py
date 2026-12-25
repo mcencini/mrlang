@@ -56,6 +56,16 @@ def test_zero_filled_slices(kind, storage, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_a_matrix_across_coefficients(storage, tmp_path):
+    """Subspace images of some slices: the coefficients' lines meet in one block."""
+    op, x = made_of("slices, basis", storage)
+    y, together = ran(op, x, tmp_path)
+    assert together == 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
 @pytest.mark.parametrize("plane", [(16, 16), (32, 16), (24, 40)])
 def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     op, x = at_its_own_size(5, 3, *plane)
