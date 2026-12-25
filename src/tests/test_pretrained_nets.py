@@ -458,20 +458,22 @@ def test_few_planes_even_with_much_memory():
     assert net.planes(area, None, 2, True) == 10
     assert net.planes(area, 100 << 20, 1, True) < 4
     assert net.planes(432 * 496, None, 1, True) == net.planes(432 * 496) == 2
+    # One orientation at a time leaves room for more than all of them do.
+    assert net.planes(area, None, 4, True, 3) > net.planes(area, None, 4, True)
 
 
 @CUDA
 def test_memory_does_not_grow_with_the_volume():
     prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.5, 0.04, device="cuda")
     peaks = []
-    for depth in (64, 128):
+    for depth in (128, 256):  # 32 planes go together: more than a first and a last part
         x = torch.randn(depth, 192, 192, dtype=torch.complex64)
         prior._both(x)
         before = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         prior._both(x)
         peaks.append(torch.cuda.max_memory_allocated() - before)
-    assert peaks[1] <= 1.02 * peaks[0] and peaks[1] < 200 << 20
+    assert peaks[1] <= 1.02 * peaks[0] and peaks[1] < 256 << 20
 
 
 class Quadratic(torch.nn.Module):
