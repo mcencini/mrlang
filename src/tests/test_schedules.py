@@ -97,6 +97,7 @@ def test_most_of_the_budget_goes_only_to_what_can_shrink(a40):
         return _schedules.best(list(each), 100, 0, ())
 
     assert best(whole, two, one, least) == two
+    assert best(whole, two, one, least).lent and not best(whole, one, least).lent
     assert best(whole, one, least) == one
     assert best(whole, least) == least
     assert best(two, dataclasses.replace(one, held=66), least) == least

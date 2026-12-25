@@ -137,10 +137,16 @@ class _Solve:
     free: int  # as found when the outermost solver started
     state: int  # bytes the solvers in progress hold or will hold there
     choices: dict
+    lent: list = dataclasses.field(default_factory=list)  # to be called at the end
 
 
 _SOLVE: contextvars.ContextVar[_Solve | None] = contextvars.ContextVar(
     "mrlang_solve", default=None
+)
+
+
+_SHARED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "mrlang_shared", default=False
 )
 
 
@@ -170,7 +176,7 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     state = int(vectors * like.numel() * like.element_size())
     outer = _SOLVE.get()
     if outer is not None and outer.device == device:
-        new = _Solve(device, outer.free, outer.state + state, {})
+        new = _Solve(device, outer.free, outer.state + state, {}, outer.lent)
     else:
         new = _Solve(device, free_memory(device), state, {})
     token = _SOLVE.set(new)
@@ -178,11 +184,35 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
         yield
     finally:
         _SOLVE.reset(token)
+        if outer is None:
+            for back in new.lent:
+                back()
         if outer is None and device.type == "cuda" and state >= KEPT_FROM:
             idle = torch.cuda.memory_reserved(device)
             idle -= torch.cuda.memory_allocated(device)
             if idle > torch.cuda.mem_get_info(device)[0]:
                 torch.cuda.empty_cache()
+
+
+def alone(device: torch.device) -> _Solve | None:
+    """The solver in progress, if it has the card for itself and its operators."""
+    solve = _SOLVE.get()
+    if solve is None or _SHARED.get() or solve.device != _device(device):
+        return None
+    return solve
+
+
+@contextlib.contextmanager
+def sharing(on: bool = True):
+    """Around a solver whose operators take turns on the card with something of which
+    nobody here knows what it needs: a network, a prior in Python, what a gradient
+    keeps.  A function in host memory then has one part on the card, not two, where two
+    take more than half of the memory."""
+    token = _SHARED.set(on or _SHARED.get())
+    try:
+        yield
+    finally:
+        _SHARED.reset(token)
 
 
 def to_come(like: torch.Tensor, *ops) -> float:
@@ -193,7 +223,7 @@ def to_come(like: torch.Tensor, *ops) -> float:
     def of(op) -> int:
         own = getattr(op, "_to_come", None)
         if own is not None:
-            return own()
+            return own(not _SHARED.get())
         inside = [term for _, term in getattr(op, "terms", ())]
         if not inside and hasattr(op, "_factors"):
             inside = op._factors()

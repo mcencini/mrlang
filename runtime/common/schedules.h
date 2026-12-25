@@ -247,6 +247,13 @@ constexpr double WHOLE = 0.5;
 /// It can do with fewer later.
 constexpr double ONE_SLOT = 0.65, TWO_SLOTS = 0.8;
 
+/// Whether two units are more than others can spare: a network ran out of memory beside
+/// them (256^3, rank 4, 8 GB, docs/design/networks.md).  A solver that has the card for
+/// itself then gets them, and gives them back when it ends.
+inline bool lent(const Schedule &s, double budget) {
+  return s.slots > 1 && s.held > WHOLE * budget;
+}
+
 /// What a solve needs on the card beside a schedule: two of its vectors (the operator's
 /// input and output; the others can wait in host memory at a crossing an iteration, see
 /// `movable` in _native.py) and two coil maps, one in use and one on its way.

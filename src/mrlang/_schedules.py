@@ -23,6 +23,8 @@ class Schedule:
     held: int  # bytes on the card for one coil
     splits: int = 0  # axes taken by parity: 2^splits units
     slots: int = 0  # units on the card at a time; 0: the whole function is
+    #: More than one of them only while a solver has the card alone.
+    lent: bool = dataclasses.field(default=False, compare=False)
 
     @property
     def label(self) -> str:
@@ -87,7 +89,7 @@ def found(
 def best(schedules: list[Schedule], budget: int, rank: int, spatial) -> Schedule:
     """The one the rule takes with so many bytes to plan with, for images of ``rank``
     coefficients."""
-    taken = extension().best_schedule(
+    taken, lent = extension().best_schedule(
         tuple(_WAYS[s.name] for s in schedules),
         tuple(s.seconds for s in schedules),
         tuple(s.held for s in schedules),
@@ -97,7 +99,7 @@ def best(schedules: list[Schedule], budget: int, rank: int, spatial) -> Schedule
         rank,
         tuple(spatial),
     )
-    return schedules[taken]
+    return dataclasses.replace(schedules[taken], lent=lent)
 
 
 def table(schedules: list[Schedule], taken: Schedule) -> list[str]:

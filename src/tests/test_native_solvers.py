@@ -110,10 +110,59 @@ def test_a_function_that_waits_on_the_host_is_counted_until_it_is_there(monkeypa
     takes = 2 * host[0].numel() * 4 / (b.numel() * 8)
     assert _stream.to_come(b, walk) == takes
     assert _stream.to_come(b, walk, mr.Identity(shape)) == takes
-    walk.state["slots"] = []
+    # Two parts beyond half of the memory are for a solver that has the card alone.
+    walk.state["lent"] = True
+    assert _stream.to_come(b, walk) == takes
+    with _stream.sharing():
+        assert _stream.to_come(b, walk) == takes / 2
+    walk.state["slots"] = [None]
+    assert _stream.to_come(b, walk) == takes / 2
+    walk.state["slots"] = [None, None]
     assert _stream.to_come(b, walk) == 0
     here = _SetWalk(shape, host, [None] * 4, torch.device("cpu"), state={})
     assert _stream.to_come(b, here) == 0
+
+
+def test_who_has_the_card_alone_and_what_was_lent_goes_back(monkeypatch):
+    b, card = torch.zeros(4, 8, dtype=torch.complex64), torch.device("cuda", 0)
+    monkeypatch.setattr(_stream, "_device", lambda d: d)
+    monkeypatch.setattr(_stream, "free_memory", lambda _: 1 << 30)
+    assert _stream.alone(card) is None  # no solver
+    back = []
+    with _stream.reserve(b, 1, card):
+        with _stream.reserve(b, 1, card):
+            _stream.alone(card).lent.append(lambda: back.append(1))
+            with _stream.sharing():
+                assert _stream.alone(card) is None
+        assert not back and _stream.alone(card) is not None
+    assert back == [1]
+
+
+@pytest.mark.parametrize("kind", ["cg", "gradient", "network", "library"])
+def test_a_solver_knows_whether_it_takes_turns(kind, monkeypatch):
+    seen = []
+    run = _stream.reserve
+    monkeypatch.setattr(
+        _stream,
+        "reserve",
+        lambda *a, **k: (seen.append(_stream._SHARED.get()), run(*a, **k))[1],
+    )
+    N = 2.0 * mr.Identity((8, 8))
+    b = torch.randn(8, 8, dtype=torch.complex64, requires_grad=kind == "gradient")
+    if kind in ("cg", "gradient"):
+        x = mr.cg(N, b, lam=0.1, iters=2)
+        if kind == "gradient":
+            x.abs().sum().backward()
+    else:
+
+        class Outside(mr.priors.L1):
+            def prox(self, v, t):
+                return 0.9 * v
+
+        prior = mr.priors.L1(0.1) if kind == "library" else Outside(0.1)
+        mr.fista(N, b, prior, iters=2)
+        mr.admm(N, b, [prior], iters=2)
+    assert seen and set(seen) == {kind in ("gradient", "network")}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")

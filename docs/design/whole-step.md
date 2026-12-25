@@ -85,8 +85,10 @@ A40, 1872 cases of 160^3 to 384 x 384 x 192, 1 to 8 coefficients, 6 to 32 coils,
 So a rule with the right number in it does what the search would, and there is no
 search (`schedules::best`). The third row is for networks and priors, which nobody knows
 of when the function is made: only a function in host memory, which can do with one unit
-on the card, gets more than half, and must leave a third even so. Two units are taken up
-to four fifths. Where the connection is half as fast the averages are 1.053, 1.012 and
+on the card, gets more than half, and must leave a third even so. A second unit beyond
+the half is lent: to a solver that has the card for itself, until it ends. Beside a
+network or a gradient there is one (`_stream.sharing`), since a network did run out of
+memory beside two. Where the connection is half as fast the averages are 1.053, 1.012 and
 1.014. A card has not confirmed them yet.
 
 Since the units come to the card in the first product, a solver counts them as taken

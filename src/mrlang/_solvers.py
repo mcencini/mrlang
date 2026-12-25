@@ -20,6 +20,7 @@ src/tests/test_against_bartorch.py compares the iterates.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable, Sequence
 
@@ -54,7 +55,25 @@ def _ratio(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.where((a > least) & (b > least), a / b, torch.zeros_like(a))
 
 
+def _in_turns(solver):
+    """``solver``, sharing the card (``_stream.sharing``) where it takes turns with a
+    prior from outside, or where a gradient will be asked for."""
+
+    @functools.wraps(solver)
+    def run(normal, b, *args, **how):
+        priors = args[0] if args else how.get("priors", how.get("prior", ()))
+        priors = priors if isinstance(priors, list | tuple) else [priors]
+        recorded = torch.is_grad_enabled() and (
+            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        )
+        with _stream.sharing(recorded or not all(map(_library_prior, priors))):
+            return solver(normal, b, *args, **how)
+
+    return run
+
+
 @apart
+@_in_turns
 def cg(
     normal: Operator,
     b: torch.Tensor,
@@ -156,7 +175,7 @@ def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
             return sum((value * term(v) for term in terms), start=normal(v))
 
     def solve(g, start=None):
-        with torch.no_grad():
+        with torch.no_grad(), _stream.sharing():
             at = None if precond is None else _At(precond, value)
             return _cg(system, g, value * identities, start, **settings, precond=at)
 
@@ -410,6 +429,7 @@ def _check_untransformed(prior, shape) -> None:
 
 
 @apart
+@_in_turns
 def fista(
     normal: Operator,
     b: torch.Tensor,
@@ -667,6 +687,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
 
 
 @apart
+@_in_turns
 def admm(
     normal: Operator,
     b: torch.Tensor,

@@ -337,15 +337,17 @@ PyObject *schedules_found(card::Machine m, int64_t coils, int64_t rank,
          }).release();
 }
 
-/// The place of the one the rule takes, from each one's columns.
-int64_t schedules_best(std::vector<int> way, std::vector<double> seconds,
+/// The place of the one the rule takes, from each one's columns, and whether it has more
+/// than one unit on the card only while a solver has that for itself.
+std::pair<int64_t, bool> schedules_best(std::vector<int> way, std::vector<double> seconds,
                        std::vector<int64_t> held, std::vector<int> splits,
                        std::vector<int> slots, double budget, int64_t rank,
                        mrlang::cost::Shape image) {
   std::vector<schedules::Schedule> of;
   for (std::size_t i = 0; i < way.size(); ++i)
     of.push_back({schedules::Way(way[i]), seconds.at(i), held.at(i), splits.at(i), slots.at(i)});
-  return schedules::best(of, budget, schedules::beside(rank, image));
+  const int64_t taken = schedules::best(of, budget, schedules::beside(rank, image));
+  return {taken, schedules::lent(of[taken], budget)};
 }
 
 } // namespace
