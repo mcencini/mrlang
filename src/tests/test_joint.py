@@ -386,14 +386,19 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
         assert rel(*solved) < 1e-2
 
 
-def balanced(spatial):
-    """T1, T2 and an amplitude behind an inversion and 12 balanced pulses."""
+def balanced(spatial, smooth=False):
+    """T1, T2 and an amplitude behind an inversion and 12 balanced pulses, or a
+    smooth map of their flip angle, T1 and an amplitude."""
     train = mr.Train().pulse(3.1).spoil()
     for i in range(12):
         train.pulse(0.6, math.pi * (i % 2)).wait(3e-3)
         train.sample(math.pi * (i % 2)).wait(3e-3)
     made = mr.EPGSequence(train, states=1)
     made.receiver = -1j
+    if smooth:
+        how = dict(known={"T2": 300.0}, scale={"B1": 0.1}, around={"B1": 1.0})
+        M = made.operator(spatial, "B1", "T1", rates=("T1",), **how)
+        return M @ mr.SmoothUnknown(M.ishape, 0, 44.0, 22.0)
     return made.operator(spatial, "T1", "T2", rates=("T1", "T2"), scale={"T2": 3.0})
 
 
@@ -437,7 +442,9 @@ def test_within_voxels_is_the_inverse(reals):
     whole += 0.5 * torch.eye(P)[..., None, None]
     B = torch.stack([whole[i, j] for i in range(P) for j in range(i + 1)])
     phase = torch.sgn(cplx(*spatial, seed=2))
-    M = WithinVoxels((P + 2, *spatial), B, reals, phase, 4.0)
+    M = WithinVoxels(
+        (P + 2, *spatial), B, [*range(reals, P), *range(reals)], reals, phase, 4.0
+    )
     x = cplx(P + 2, *spatial, seed=3)
     C = P - reals  # complex maps, last in x and first in the matrix
     x[:reals] = x[:reals].real
@@ -454,17 +461,19 @@ def test_within_voxels_is_the_inverse(reals):
     assert rel(got[P:], x[P:] / 4) < 1e-6
 
 
-def test_irgnm_preconditioned_within_voxels(monkeypatch):
+@pytest.mark.parametrize("smooth", [False, True])
+def test_irgnm_preconditioned_within_voxels(smooth, monkeypatch):
     """The minimum of fista, and its gradient by the prior's weight."""
     from mrlang._model import _Problem
 
     spatial = (6, 8, 10)
-    G = mr.JointCoils(balanced(spatial), 2)
+    G = mr.JointCoils(balanced(spatial, smooth), 2)
     k = torch.rand(12, 900, 3, generator=torch.manual_seed(1)) - 0.5
     k = k * torch.tensor(spatial[::-1])
     F = mr.DynamicNUFFT(k, G.oshape, toeplitz=False, tolerance=1e-5) @ G
     x0 = torch.zeros(G.ishape, dtype=torch.complex64)
-    x0[:3] = torch.tensor([1.0, 3.0, 1.0])[:, None, None, None]
+    start = [0.0, 1.0, 1.0] if smooth else [1.0, 3.0, 1.0]
+    x0[:3] = torch.tensor(start)[:, None, None, None]
     G.coefficients(x0)[:, 1, 1, 1] = 20.0  # the centre: about as large as the maps
     true = x0 + 0.02 * cplx(*G.ishape, seed=5)
     true[:3] = x0[:3] * (1 + 0.1 * cplx(3, *spatial, seed=6).real)
@@ -495,6 +504,33 @@ def test_irgnm_preconditioned_within_voxels(monkeypatch):
     assert g == pytest.approx(h, rel=0.01)
     with pytest.raises(ValueError, match="prior"):
         mr.irgnm(F, y, x0, precond=mr.Voxelwise())
+
+
+def test_a_damped_step_goes_less_far_and_leaves_the_solution():
+    G = mr.JointCoils(balanced((12, 14), smooth=True), 2)
+    k = torch.rand(12, 60, 2, generator=torch.manual_seed(0)) - 0.5
+    F = mr.DynamicNUFFT(k * torch.tensor([14.0, 12.0]), G.oshape) @ G
+    x0 = torch.zeros(G.ishape, dtype=torch.complex64)
+    x0[1:3] = 1.0
+    G.coefficients(x0)[:, 1, 1] = 10.0
+    away = cplx(*G.ishape, seed=5)
+    away[0] = 0
+    y = F(x0 + 0.05 * away)
+    P = mr.priors
+    prior = P.Parts((1, None), (1, P.RealAbove(0.2)), (1 + G.pages, None))
+    ridge = torch.tensor([1.0, 0.0, 0.0] + [1.0] * G.pages).reshape(-1, 1, 1)
+    how = dict(alpha=0.01, alpha_min=0.01, ridge=ridge, prior=prior)
+
+    def fit(x, damping, iters=1):
+        precond = mr.Voxelwise(0.02, 20, 10, damping)
+        return mr.irgnm(F, y, x, iters=iters, precond=precond, **how)
+
+    free, held = fit(x0, 0.0), fit(x0, 0.1)
+    assert (held - x0).norm() < 0.5 * (free - x0).norm()
+    assert rel(fit(x0, None), held) < 1e-3  # a smooth map: damped by itself
+    end = fit(x0, 0.0, 60)
+    assert rel(end, x0) > 0.5
+    assert rel(fit(end, 0.1), end) < 5e-3
 
 
 @pytest.mark.parametrize("samples", [40, 600])  # sums along the rows, a grid

@@ -26,7 +26,7 @@ import torch
 from ._algebra import _Block, hstack
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
-from ._precond import WithinVoxels
+from ._precond import Voxelwise, WithinVoxels
 from ._runtime import series_library
 from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
@@ -343,7 +343,9 @@ def SmoothUnknown(
         out[at].view(-1)[:size] = W.H(y[at][None].contiguous()).reshape(-1)
         return out
 
-    return TorchOp(forward, shape, shape, adjoint=adjoint, name="SmoothUnknown")
+    made = TorchOp(forward, shape, shape, adjoint=adjoint, name="SmoothUnknown")
+    made.smooth = at
+    return made
 
 
 class JointCoils(NonlinearOperator):
@@ -677,19 +679,27 @@ def _series_at(s, w, t: int) -> tuple[tuple, int]:
     return (s.data_ptr(), w[t:].data_ptr()), not w.is_complex()
 
 
-def _within(normal, rss, rho: float, ridge: float) -> tuple[WithinVoxels, float]:
-    """The preconditioner `Voxelwise` for a normal operator of :class:`FrameByFrame`
-    and ``rho`` times the images' energy per voxel, which it returns too; ``ridge``
-    more for the coils.  ``rss``: the squares of the coil maps together."""
-    real, P = normal.real, normal.maps
-    if type(real) is not RealPart or real.scale is None:
+def _within(
+    normal, rss: torch.Tensor, precond: Voxelwise, ridge: float, recorded: bool
+) -> tuple[WithinVoxels, float, float]:
+    """``precond`` for a normal operator of :class:`FrameByFrame`, with ``ridge``
+    more for the coils, and its ``rho`` and ``damping`` times the images' energy per
+    voxel.  ``rss``: the squares of the coil maps together.  A step whose
+    derivative is asked for is not damped, as that is the solution's."""
+    (real, *rest), maps = normal.real._factors(), normal.maps
+    # A smooth map's unknowns are no voxels of it: a number for them all.
+    smooth = getattr(rest[0], "smooth", None) if len(rest) == 1 else None
+    fits = type(real) is RealPart and real.scale is not None
+    if not fits or (rest and smooth is None):
         raise NotImplementedError(
             "mr.Voxelwise is for signals that are an amplitude times a real "
             "function of the tissue"
         )
-    order = [*range(real.count, P), *range(real.count)]  # that of `WithinVoxels`
+    # In the order of `WithinVoxels`.
+    order = [m for m in (*range(real.count, maps), *range(real.count)) if m != smooth]
+    P, reals = len(order), sum(m < real.count for m in order)
     one = torch.ones_like(real.scale)
-    z = one.new_zeros((P + 1, *one.shape))
+    z = one.new_zeros((maps + 1, *one.shape))
     u = z.new_empty((P, *one.shape))
     B = u.real.new_zeros((P * (P + 1) // 2, *one.shape))
     run, stream = _series_pass(one.device)
@@ -699,33 +709,44 @@ def _within(normal, rss, rho: float, ridge: float) -> tuple[WithinVoxels, float]
         """Image ``t`` for a change of one in ``p``, behind a coil of ones."""
         s = None if normal.s is None else normal.s[t]
         at, kind = _series_at(s, normal.w, t)
-        problem = Seen(one.data_ptr(), *at, 1.0, P, 1, 1, one.numel(), kind, 0)
+        problem = Seen(one.data_ptr(), *at, 1.0, maps, 1, 1, one.numel(), kind, 0)
         z[p] = 1
         if run(z.data_ptr(), None, to.data_ptr(), None, ctypes.byref(problem), *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
         z[p] = 0
 
-    energy = 0.0
+    size = real.scale.abs()
+    energy = bend = 0.0
     for t, density in enumerate(normal.density()):
-        seen(t, P, u[0])  # the coil: the image itself
+        seen(t, maps, u[0])  # the coil: the image itself
         energy += density * float(u[0].abs().square().mean())
+        if smooth is not None:
+            seen(t, smooth, u[0])
+            bent = u[0].abs() * size if smooth < real.count else u[0].abs()
+            bend += density * float((bent.square() * rss).mean())
         for c, p in zip(u, order, strict=True):
             seen(t, p, c)
         for at, (i, j) in enumerate(pairs):
             B[at].addcmul_(u[i].real, u[j].real, value=density)
     z = u = None  # their memory
-    size, phase = real.scale.abs(), torch.sgn(real.scale)
+    phase = torch.sgn(real.scale)
     phase[phase == 0] = 1
+    damping = precond.damping
+    if damping is None:
+        damping = 0.0 if smooth is None else 0.1
+    rho, hold = precond.rho * energy, 0.0 if recorded else damping * energy
+    shift = rho + hold
     for b, (i, j) in zip(B, pairs, strict=True):
         b.mul_(rss)
         for k in (i, j):
-            if k >= P - real.count:
+            if k >= P - reals:
                 b.mul_(size)
         if i == j:
-            b += rho * energy
-    shift = rho * energy
+            b += shift
+    apart = {} if smooth is None else {smooth: bend + shift + ridge}
     other = energy + shift + ridge
-    return WithinVoxels(normal.ishape, B, real.count, phase, other), shift
+    M = WithinVoxels(normal.ishape, B, order, reals, phase, other, apart)
+    return M, rho, hold
 
 
 class _FramedNormal(LinearOperator):
@@ -798,9 +819,10 @@ class _FramedNormal(LinearOperator):
         out[self.maps :].view(-1)[: c.numel()] = c.reshape(-1)
         return out
 
-    def within(self, rho: float, ridge: float) -> tuple[WithinVoxels, float]:
+    def within(self, precond: Voxelwise, ridge: float, recorded: bool):
         """See ``_within``."""
-        return _within(self, self.S.abs().square().sum(0), rho, ridge)
+        rss = self.S.abs().square().sum(0)
+        return _within(self, rss, precond, ridge, recorded)
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         z = self.before(x, None)
@@ -927,12 +949,12 @@ class _CoilByCoil(LinearOperator):
         done[self.maps :] = 0
         return done, blocks
 
-    def within(self, rho: float, ridge: float) -> tuple[WithinVoxels, float]:
+    def within(self, precond: Voxelwise, ridge: float, recorded: bool):
         """See ``_within``."""
         rss = torch.zeros(self.ishape[1:], device=self.at.device)
         for c in range(len(self.at)):
             rss += self.there(self.at[c : c + 1])[0].abs().square()
-        return _within(self, rss, rho, ridge)
+        return _within(self, rss, precond, ridge, recorded)
 
     def _wide(self, x: torch.Tensor | None) -> torch.Tensor:
         z = self.at.new_zeros((self.maps + 1, *self.ishape[1:]))
