@@ -393,7 +393,7 @@ template <> struct From<patches::Load> { // the fields of _denoiser._Load, in or
     if (PyErr_Occurred())
       return {};
     return {t.at<int64_t>(0), t.at<int64_t>(1), t.at<int64_t>(2), t.at<bool>(3),
-            t.at<int64_t>(4), t.at<int64_t>(5), t.at<int64_t>(6)};
+            t.at<int64_t>(4), t.at<int64_t>(5), t.at<int64_t>(6), t.at<double>(7)};
   }
 };
 

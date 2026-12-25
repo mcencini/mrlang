@@ -138,6 +138,7 @@ struct Load {
   int64_t limit = MOST;        // patches a pass, after one that did not fit
   int64_t budget = 0,
           room = 0; // bytes there are, and those that need no asking
+  double recording_took = 0; // seconds, of the way that was timed
 
   int64_t each(const Way &w) const { return w.last ? last : flat; }
   int64_t takes(const Way &w) const {
@@ -154,6 +155,20 @@ struct Load {
     if (w.batch > 1 && patches < w.batch * (timed_together ? LONG : 1))
       return false;
     return takes(w) <= budget;
+  }
+  /// Patches a second over a whole call, of passes that ran at `rate`: a graph
+  /// that does not stay is recorded again in every one.
+  double over_a_call(const Way &w, double rate) const {
+    if (rate <= 0 || !w.graph || small(each(w), w.batch))
+      return rate;
+    return double(patches) / (double(patches) / rate + recording_took);
+  }
+  /// The most patches in a pass without a graph that take no more than `most`.
+  Way plain(Way w, int64_t most) const {
+    w.graph = false;
+    for (Way more = w; more.batch *= 2, takes(more) <= most && possible(more);)
+      w = more;
+    return w;
   }
 };
 
@@ -172,6 +187,8 @@ struct Search {
 /// After a way ran at `rate`, 0 if it cannot be run at all: it is kept or not,
 /// and the next is chosen.
 inline Search judged(Search s, double rate, const Load &load) {
+  const double running = rate;
+  rate = load.over_a_call(s.now, rate);
   auto next = [&] { s.left.erase(s.left.begin()); };
   auto needed = [&] {
     const double now = double(load.takes(s.now)),
@@ -185,6 +202,16 @@ inline Search judged(Search s, double rate, const Load &load) {
     if (!s.left.empty() && s.left[0] != Change::Batch)
       next();
   } else if (!s.left.empty()) {
+    if (s.left[0] == Change::Batch && running > needed() * s.rate) {
+      // Only recording it was too much.  Launches one by one cost less the
+      // more patches each is for: not step by step, since two may be slower
+      // where eight are faster.
+      const Way w = load.plain(s.now, std::max(load.room, load.takes(s.best)));
+      if (load.takes(w) <= load.budget) {
+        s.now = w;
+        return s;
+      }
+    }
     next();
   }
   for (; !s.left.empty(); next()) {
