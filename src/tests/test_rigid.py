@@ -422,7 +422,9 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     monkeypatch.setattr(_cost, "columned", lambda *a: True)  # small as it is
     monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     g = torch.Generator().manual_seed(5)
-    lines, given = masks(kind), {}
+    # A card's kernels transform no line of odd length.
+    shape = SHAPE if device == "cpu" else (12, 24, 36)
+    lines, given = masks(kind, shape), {}
     if more == "weights":
         at = [m.nonzero() for m in lines]
         n = min(len(p) for p in at)
@@ -433,11 +435,11 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     if more == "basis":
         given["basis"] = torch.linalg.qr(cplx(SHOTS, 2, seed=8))[0].T
     elif more == "phase":
-        given["moving_phase"] = torch.polar(torch.ones(SHAPE), torch.rand(SHAPE))
-    coils = maps(device)
+        given["moving_phase"] = torch.polar(torch.ones(shape), torch.rand(shape))
+    coils = maps(device, shape)
     if more == "kernels":
         coils = cplx(COILS, 4, 5, 6, seed=1).to(device)
-        given.update(kernels=True, image_shape=SHAPE)
+        given.update(kernels=True, image_shape=shape)
     given = {k: v.to(device) if torch.is_tensor(v) else v for k, v in given.items()}
     E = mr.ShotSense(coils, voxel_size=VOXEL, **given)
     A = E.posed(*poses())
