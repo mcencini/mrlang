@@ -437,6 +437,24 @@ def _transposed(basis: torch.Tensor) -> torch.Tensor:
     return basis.__dict__["_mrlang_transposed"]
 
 
+class Halves:
+    """Images ``amplitude * signal`` whose real signal is the last column of the
+    derivative ``w (images, parameters, *spatial)`` in bfloat16, and beside it
+    ``rest``, what that rounding left out.  2^-17 of the signal is lost, and two
+    bytes a voxel and image are held beside ``w`` in the place of eight."""
+
+    def __init__(self, w: torch.Tensor, rest: torch.Tensor, amplitude) -> None:
+        self.w, self.rest, self.amplitude = w, rest, amplitude
+
+    def __getitem__(self, t: int) -> torch.Tensor:
+        v = self.w[t, -1].float()
+        return (v if self.rest is None else v.add_(self.rest[t])) * self.amplitude
+
+    def round(self) -> None:
+        """From here on as exact as the derivative is."""
+        self.rest = None
+
+
 class SequenceModel(NonlinearOperator):
     """``x (parameters, *shape) -> images (samples, *shape)``.
 
@@ -812,30 +830,19 @@ class SequenceModel(NonlinearOperator):
     storage: torch.dtype | None = torch.bfloat16
     _turns = False  # whether a signal turned out not to be real
 
-    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
-        self._check(x)
-        x = x.detach().to(torch.complex64)
-        plain = self._phase is None
-        if not 1 <= len(self.shape) <= 3:  # the ranks that have kernels
-            plain = False
-        if not plain or self._turns or self.storage is None:
-            return self._relinearize(x, J)
-        voxels = math.prod(self.shape)
-        need = 2 * self.rows * self.ishape[0] * voxels
-        if need > jacobian_room(x.device):
-            return self._relinearize(x, J)
-        kept = None if J is None or isinstance(J, TorchOp) else J._factors()
-        if kept is not None and kept[1].scale is None:
-            return self._relinearize(x, J)
+    def _stored(self, device: torch.device) -> bool:
+        """Whether the derivative can be kept in ``storage``."""
+        if self._phase is not None or self._turns or self.storage is None:
+            return False
+        need = 2 * self.rows * math.prod(self.ishape)
+        # The ranks that have kernels.
+        return 1 <= len(self.shape) <= 3 and need <= jacobian_room(device)
+
+    def _fill(self, x: torch.Tensor, w: torch.Tensor, keep) -> bool:
+        """The derivative for amplitudes of one into ``w``, some voxels at a
+        time; ``keep(voxels, signal)`` takes the signal.  False where they are not
+        real."""
         flat = x.reshape(self.ishape[0], -1)
-        amplitude = flat[-1].clone()
-        if kept is None:
-            w = torch.empty(
-                (self.rows, *self.ishape), dtype=self.storage, device=x.device
-            )
-        else:
-            w = kept[0].weights
-        y = torch.empty((self.rows, voxels), dtype=x.dtype, device=x.device)
         for part in self._slabs(x.device):
             at = flat[:, part].clone()
             at[-1] = 1.0
@@ -844,9 +851,53 @@ class SequenceModel(NonlinearOperator):
             size = columns.real.abs().amax((0, 2))
             if bool((columns.imag.abs().amax((0, 2)) > 2**-20 * size).any()):
                 self._turns = True
-                return self._relinearize(x, None)
-            torch.mul(columns[:, -1], amplitude[part], out=y[:, part])
+                return False
+            keep(part, columns[:, -1])
             w.view(self.rows, self.ishape[0], -1)[:, :, part] = columns.real
+        return True
+
+    def _halves(self, x: torch.Tensor) -> tuple[Halves, LinearOperator] | None:
+        """The images as `Halves`, which hold the derivative too, and what
+        follows its matrices; None where it cannot be kept so."""
+        self._check(x)
+        x = x.detach().to(torch.complex64)
+        if not self._stored(x.device):
+            return None
+        w = x.new_empty((self.rows, *self.ishape), dtype=self.storage)
+        rest = w.new_empty((self.rows, math.prod(self.shape)))
+
+        def keep(part: slice, signal: torch.Tensor) -> None:
+            rest[:, part] = (signal.real - signal.real.to(w.dtype)).to(w.dtype)
+
+        if not self._fill(x, w, keep):
+            return None
+        amplitude = x[-1].clone()
+        real = RealPart(self.ishape, len(self.unknown), amplitude)
+        return Halves(w, rest.view(self.oshape), amplitude), real
+
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        self._check(x)
+        x = x.detach().to(torch.complex64)
+        if not self._stored(x.device):
+            return self._relinearize(x, J)
+        voxels = math.prod(self.shape)
+        kept = None if J is None or isinstance(J, TorchOp) else J._factors()
+        if kept is not None and kept[1].scale is None:
+            return self._relinearize(x, J)
+        amplitude = x[-1].reshape(-1).clone()
+        if kept is None:
+            w = torch.empty(
+                (self.rows, *self.ishape), dtype=self.storage, device=x.device
+            )
+        else:
+            w = kept[0].weights
+        y = torch.empty((self.rows, voxels), dtype=x.dtype, device=x.device)
+
+        def keep(part: slice, signal: torch.Tensor) -> None:
+            torch.mul(signal, amplitude[part], out=y[:, part])
+
+        if not self._fill(x, w, keep):
+            return self._relinearize(x, None)
         y, amplitude = y.reshape(self.oshape), amplitude.reshape(self.shape)
         if kept is not None:
             kept[1].scale.copy_(amplitude)

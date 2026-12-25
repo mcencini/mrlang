@@ -90,11 +90,9 @@ def scaled(y: torch.Tensor, traj: torch.Tensor, spatial) -> tuple[float, float]:
     return psf * MEAN * math.prod(spatial) ** 0.5 / float(centre), psf
 
 
-def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
+def begun(y: torch.Tensor, traj: torch.Tensor, G, unit: float):
     """Coils and image of the last images together, by ``nlinv`` on their centre of
-    k-space: where a fit that begins without coils only gets after many steps.
-    Maps and coils share the ``unit`` of the images, and are as large as each
-    other."""
+    k-space: where a fit that begins without coils only gets after many steps."""
     spatial, late = G.ishape[1:], 10
     found = nlinv(
         y[:, -late:].flatten(1), spatial, traj[-late:].flatten(0, 1), iters=14
@@ -116,7 +114,13 @@ def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
         seen = A(G.smooth.each[0](c[None]) * image)[0]
         there += float(seen.abs().square().sum())
         back = back + torch.vdot(seen, d)
-    image *= unit * back / there
+    return image.mul_(unit * back / there), coils
+
+
+def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
+    """Maps and coils share the ``unit`` of the images, and are as large as each
+    other."""
+    image, coils = begun(y, traj, G, unit)
     size = float(image.abs().square().sum() / image.abs().sum()) ** 0.5
     x = torch.zeros(G.ishape, dtype=torch.complex64, device=y.device)
     x[0], x[1], x[2] = 1.5, image / size, 1.5 * image / size

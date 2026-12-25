@@ -576,10 +576,14 @@ class FrameByFrame:
         model, s, made = self.G.model, None, None
         if self.by_formula():
             made = model._made_of(x[: self.G.maps])
-        if made is not None and self.each_coil():
-            normal = _CoilByCoil(self, x, *made)
-            return normal.gradient(self.y), normal
-        p, S = self.G.split(x)
+        p = x[: self.G.maps]
+        if made is None and self.each_coil() and hasattr(model, "_halves"):
+            images = model._halves(p)
+            if images is not None:
+                normal = _CoilByCoil(self, x, images[0], images[0].w, images[1])
+                gradient = normal.gradient(self.y)
+                images[0].round()
+                return gradient, normal
         if made is not None:
             w, real = made
         else:
@@ -592,6 +596,10 @@ class FrameByFrame:
             real = functools.reduce(operator.matmul, factors[1:])
             if w.shape != (*s.shape[:1], *p.shape):
                 return None
+        if self.each_coil():
+            normal = _CoilByCoil(self, x, s, w, real)
+            return normal.gradient(self.y), normal
+        S = self.G.smooth(self.G.coefficients(x))
         normal = _FramedNormal(self, S, s, w, real)
         out = torch.zeros(self.wide, dtype=p.dtype, device=p.device)
         if self.few is not None:
@@ -640,6 +648,14 @@ def _series_pass(device: torch.device) -> tuple:
     return getattr(series_library(kind), f"mrlang_{kind}_series"), stream
 
 
+def _series_at(s, w, t: int) -> tuple[tuple, int]:
+    """Where the images ``s``, from ``t`` on, and their derivative are, and of
+    what kind."""
+    if s is None:
+        return (None, ctypes.addressof(w.of(t))), Factors.REAL
+    return (s.data_ptr(), w[t:].data_ptr()), not w.is_complex()
+
+
 class _FramedNormal(LinearOperator):
     """``J^H E^H E J`` of :class:`FrameByFrame`."""
 
@@ -667,15 +683,11 @@ class _FramedNormal(LinearOperator):
         self, t: int, count: int, factor: float, gather: bool, apart: bool = False
     ) -> Seen:
         coils, voxels = self.S.shape[0], self.S[0].numel()
-        if self.s is None:
-            product = self.w.of(t)
-            at = [self.S.data_ptr(), None, ctypes.addressof(product)]
-            real = Factors.REAL
-        else:
-            at = [self.S.data_ptr(), self.s[t:].data_ptr(), self.w[t:].data_ptr()]
-            real = not self.w.is_complex()
+        s = None if self.s is None else self.s[t:]
+        at, real = _series_at(s, self.w, t)
         way = gather | apart << 1  # GATHER, APART in runtime/series.h
-        return Seen(*at, factor, self.maps, coils, count, voxels, real, way)
+        numbers = factor, self.maps, coils, count, voxels, real, way
+        return Seen(self.S.data_ptr(), *at, *numbers)
 
     def seen_all(self) -> Seen:
         return self._seen(0, self.images, 1.0, False)
@@ -784,14 +796,19 @@ class _FramedNormal(LinearOperator):
 class _CoilByCoil(LinearOperator):
     """``J^H E^H E J`` of :class:`FrameByFrame` one coil and one image at a time,
     for volumes: beside the unknowns it holds a coil's map, its change, an image
-    there and back and the sums, whatever the numbers of coils and images."""
+    there and back and the sums, whatever the number of coils; and the series ``s``
+    with its derivative ``w`` where the kernels cannot make them (`Factors`)."""
 
     _native = True
     _label = "a coil and an image at a time"
 
-    def __init__(self, step: FrameByFrame, x, w: Factors, real) -> None:
+    def __init__(self, step: FrameByFrame, x, s, w, real: LinearOperator) -> None:
         G = step.G
-        self.w, self.real, self.maps = w, real, G.maps
+        self.s, self.w, self.real, self.maps = s, w, real, G.maps
+        if s is not None:
+            # An image at a time where the series is made of the derivative.
+            self.s = s.resolve_conj().contiguous() if torch.is_tensor(s) else s
+            self.w = w.contiguous()
         self.at, self.coefficients = G.coefficients(x).detach().clone(), G.coefficients
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
@@ -801,11 +818,11 @@ class _CoilByCoil(LinearOperator):
     def H(self) -> LinearOperator:
         return self
 
-    def _pass(self, t: int, S, gather: bool, x, y) -> None:
+    def _pass(self, t: int, s, S, gather: bool, x, y) -> None:
         run, stream = _series_pass(S.device)
-        product, voxels = self.w.of(t), S.numel()
-        at = S.data_ptr(), None, ctypes.addressof(product)
-        seen = Seen(*at, 1.0, self.maps, 1, 1, voxels, Factors.REAL, gather)
+        at, real = _series_at(s, self.w, t)
+        numbers = 1.0, self.maps, 1, 1, S.numel(), real, gather
+        seen = Seen(S.data_ptr(), *at, *numbers)
         if run(x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen), *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
 
@@ -821,11 +838,12 @@ class _CoilByCoil(LinearOperator):
             z[self.maps :] = self.there(change[c : c + 1]) if y is None else S
             out[self.maps :] = 0
             for t, (a, A) in enumerate(self.terms):
-                self._pass(t, S, False, z, u)
+                s = None if self.s is None else self.s[t]
+                self._pass(t, s, S, False, z, u)
                 r = A.N(u).mul_(abs(a) ** 2)
                 if y is not None:
                     r.add_(A.H(y[c : c + 1, t].contiguous()), alpha=-a)
-                self._pass(t, S, True, r, out)
+                self._pass(t, s, S, True, r, out)
             blocks[c : c + 1] = self.back(out[self.maps :])
         done = z  # its memory
         done[: self.maps] = self.real.H(out[: self.maps].contiguous())

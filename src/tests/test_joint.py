@@ -344,12 +344,13 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("flipped", [False, True])
+@pytest.mark.parametrize("kind", ["Look-Locker", "in T1", "held"])
 @pytest.mark.parametrize("toeplitz", [False, True])
 @pytest.mark.parametrize("spatial", [(20, 18, 16), (24, 28)])
-def test_the_series_made_in_every_pass(spatial, toeplitz, flipped, device, monkeypatch):
+def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypatch):
     """Signal and derivative from the maps where they are used, all coils
-    together and a coil at a time, are those held as matrices."""
+    together and a coil at a time, are those held as matrices; these a coil at a
+    time as well."""
     from mrlang import _joint
     from mrlang._model import _Problem
     from mrlang._samples import Factors, FewSamples
@@ -358,9 +359,11 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, flipped, device, monke
         pytest.skip("the module is not built here")
     monkeypatch.setattr(FewSamples, "MOST", {device: 0})
     monkeypatch.setattr(_joint.FrameByFrame, "FUSED", ())
+    if kind == "held":
+        monkeypatch.setattr(_joint.FrameByFrame, "by_formula", lambda _: False)
     t = TIMES[::3].to(device)
     M = mr.LookLocker(t, spatial)
-    if flipped:
+    if kind == "in T1":
         M = mr.LookLockerT1(t, spatial, tr=0.004, flip=0.1, scale=0.7)
     G = mr.JointCoils(M, COILS)
     size = torch.tensor(spatial[::-1])
@@ -371,11 +374,11 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, flipped, device, monke
     x[:2] = x[:2].real
     y, d = (cplx(*s, seed=5, device=device) for s in (F.oshape, G.ishape))
     whole = _Problem(F, y).step(x, whole=True)
-    for room, kind in ((0, _joint._CoilByCoil), (1 << 40, _joint._FramedNormal)):
+    for room, normals in ((0, _joint._CoilByCoil), (1 << 40, _joint._FramedNormal)):
         monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: room})
         gradient, normal, _ = _Problem(F, y).step(x)
-        assert type(normal) is (kind if len(spatial) == 3 else _joint._FramedNormal)
-        assert normal is not None and getattr(normal, "s", None) is None
+        assert type(normal) is (normals if len(spatial) == 3 else _joint._FramedNormal)
+        assert (normal.s is None) == (kind != "held")
         # The matrices are in bfloat16.
         assert rel(gradient, whole[0]) < 2e-3
         assert rel(normal(d), whole[1](d)) < 2e-3
