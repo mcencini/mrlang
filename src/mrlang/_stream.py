@@ -47,10 +47,12 @@ from ._linop import (
     Mix,
     Multiply,
     Pad,
+    Spread,
     _Adjoint,
     _Compose,
     as_given,
     bare,
+    fleeting,
 )
 
 RECHECK = 0.25  # seconds a plan stands before free memory is read again
@@ -521,6 +523,11 @@ def _unsliced(f: LinearOperator, take) -> LinearOperator:
     """A factor that goes into every slab whole, where the arithmetic runs."""
     if isinstance(f, _Adjoint):
         return _unsliced(f.op, take).H
+    spread = fleeting(f)
+    if spread is not None:
+        w = _here(take, spread.compact)
+        same = w is spread.compact
+        return f if same else _clone(f, _spread=Spread(w, spread.shape))
     if isinstance(f, Multiply):
         w = _here(take, f.weights)
         return f if w is f.weights else _clone(f, weights=w)
@@ -565,6 +572,19 @@ def _restrict(f: LinearOperator, present: bool):
             return None
 
         def build(n, take, f=f):
+            spread = fleeting(f)
+            if spread is not None and hasattr(take, "rows"):
+                # Written out for the slab, not to slice what is written out.
+                if covers:
+                    spread = spread.part(n, take)
+                else:
+                    spread = Spread(take.whole(spread.compact), spread.shape)
+                return _clone(
+                    f,
+                    _spread=spread,
+                    ishape=f.ishape if fan_out else (n, *f.ishape[1:]),
+                    oshape=(n, *f.oshape[1:]),
+                )
             return _clone(
                 f,
                 weights=take(f.weights) if covers else _here(take, f.weights),
@@ -650,6 +670,7 @@ class Split:
             return w[:1]
 
         take.probe = True  # only asking which weights: nothing need be made
+        take.rows, take.whole = lambda w: w[:1], lambda w: w
         for build in self.builders:
             build(1, take)
         return seen
@@ -782,6 +803,17 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     # Maps a slab inflates from k-space kernels (CoilKernels).
     bases = list(_plain(split.core))
     made = {id(f.__dict__): getattr(f, "_inflated_bytes", 0) for f in bases}
+    # Masks that are written out for a slab, and those every slab reads whole.
+    masks = {}
+    for f in bases:
+        spread = fleeting(f)
+        if spread is None:
+            continue
+        if len(spread.shape) - int(f.pairs) == len(f.oshape):
+            made[id(spread)] = spread.bytes // spread.shape[0]
+        else:
+            masks[id(spread)] = spread.bytes
+    budget = max(budget - sum(masks.values()), 0)
     walks = s.slab is None and _walks(split, device, host, input_on_host)
 
     def planned():
@@ -828,7 +860,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             freed += _runtime.release_scratch(device)
         if freed:
             free, own = free_memory(device), _own(device)
-            budget = _allowed(free, own, s)
+            budget = max(_allowed(free, own, s) - sum(masks.values()), 0)
             slab, slabs, streams, working, wanted, why = planned()
     c = Choice(
         device, slab, slabs, streams, host, input_on_host, working, budget, free,
@@ -1170,6 +1202,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
                 return taken[id(w)]
 
             take.whole = whole
+            take.rows = lambda w: whole(w)[a:b]
 
             split.cache[key] = _product(
                 [build(b - a, take) for build in split.builders]

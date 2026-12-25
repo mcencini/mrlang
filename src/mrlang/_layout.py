@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
@@ -397,6 +398,7 @@ class Flat:
         self.lead = len(shape) - 3
         self.coils, self.count = coils, self.image[1] if self.lead else 1
         self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
+        self._crossing: _Crossing | None = None
 
     def room(self, places: int, device) -> torch.Tensor:
         """An array for the maps of so many places."""
@@ -414,10 +416,15 @@ class Flat:
             axis = self.order[0] - self.lead
             _coils.maps_at(self.kernels, axis, first, room)
         else:
-            maps, into = self.maps.narrow(1, first, room.shape[1]), room
+            maps, into = self.maps, room
             if self.pairs:  # both parts of an entry in one step
                 maps, into = maps.view(torch.int32), room.view(torch.int32)
-            _bring(maps, into)
+            if into.is_cuda and maps.device.type == "cpu":
+                if self._crossing is None:
+                    self._crossing = _Crossing(maps, into)
+                self._crossing.fill(into, first)
+            else:
+                _bring(maps.narrow(1, first, into.shape[1]), into)
         if phase is not None:
             some = self._turned(phase).narrow(0, first, room.shape[1])
             _times(room, some.contiguous(), self.pairs, room)
@@ -471,6 +478,54 @@ def _bring(maps: torch.Tensor, into: torch.Tensor) -> None:
     for one, to in zip(maps, into, strict=True):
         packed.copy_(one.permute(*rest, 0))
         to.copy_(turned)
+
+
+class _Crossing:
+    """Coil maps in host memory, brought to a card a few places at a time.  Along the
+    readout those are read across memory, which takes longer than the way to the card,
+    so the next ones are gathered into page-locked memory while the card works on
+    those at hand (the overlap of bartorch's ``Patchwise``, here for the maps)."""
+
+    def __init__(self, maps: torch.Tensor, like: torch.Tensor) -> None:
+        self.maps, self.size = maps, like.shape[1]
+        shape, dtype, pinned = like.shape, like.dtype, like.is_cuda
+        self.slots = [_locked(shape, dtype, pinned) for _ in range(2)]
+        self.left: list = [None, None]  # when each has been read by the card
+        self.turn, self.coming = 0, None
+        self.worker = ThreadPoolExecutor(1, "mrlang-maps")
+
+    def _gather(self, first: int, turn: int) -> torch.Tensor:
+        if self.left[turn] is not None:
+            self.left[turn].synchronize()
+        _bring(self.maps.narrow(1, first, self.size), self.slots[turn])
+        return self.slots[turn]
+
+    def fill(self, into: torch.Tensor, first: int) -> None:
+        ready = None
+        if self.coming is not None:
+            at, turn, gathered = self.coming
+            ready = gathered.result()  # also where it is not wanted: it has the slot
+            self.coming = None
+        if ready is None or at != first:
+            turn = self.turn
+            ready = self._gather(first, turn)
+        into.copy_(ready, non_blocking=True)
+        if into.is_cuda:
+            self.left[turn] = torch.cuda.current_stream(into.device).record_event()
+        self.turn = 1 - turn
+        # After the last places a solver begins again.
+        last = self.maps.shape[1] - self.size
+        after = 0 if first >= last else min(first + self.size, last)
+        if last:
+            gathered = self.worker.submit(self._gather, after, self.turn)
+            self.coming = after, self.turn, gathered
+
+
+def _locked(shape, dtype, pinned: bool) -> torch.Tensor:
+    try:
+        return torch.empty(shape, dtype=dtype, pin_memory=pinned)
+    except RuntimeError:  # no more memory may be page-locked
+        return torch.empty(shape, dtype=dtype)
 
 
 def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):

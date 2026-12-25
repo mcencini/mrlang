@@ -21,6 +21,7 @@ from ._linop import (
     Diagonal,
     LinearOperator,
     Sampling,
+    Spread,
     _Adjoint,
     as_given,
     bare,
@@ -43,15 +44,22 @@ class Step:
     weights: list
     packed: tuple | None = None
 
-    def words(self, device: torch.device) -> tuple[list[int], int]:
+    @property
+    def fleeting(self) -> bool:
+        """Whether a weight is written out for each run (``_linop.Spread``)."""
+        return any(isinstance(w, Spread) and w.fleeting for w in self.weights)
+
+    def words(self, device: torch.device, held: list) -> tuple[list[int], int]:
         """The arguments of the kernel, and where the output's begin: as they
         are in every call but for the addresses of the input and the output,
-        which are zero here."""
+        which are zero here.  ``held`` gets the arrays that nothing else keeps:
+        they are to live until the kernel has run."""
         if self.packed is None:
             words = _call.blank(self.op.ishape)
             if device.type == "cuda" and device.index is None:
                 device = torch.device("cuda", torch.cuda.current_device())
-            for w in map(resolved, self.weights):
+            made = list(map(resolved, self.weights))
+            for w in made:
                 if not isinstance(w, torch.Tensor):
                     words.append(int(w))
                 elif w.device != device:
@@ -60,7 +68,11 @@ class Step:
                     )
                 else:
                     words += _call.memref(w)
-            self.packed = words + _call.blank(self.op.oshape), len(words)
+            packed = words + _call.blank(self.op.oshape), len(words)
+            if self.fleeting:
+                held += made
+                return packed
+            self.packed = packed
         return self.packed
 
 
@@ -83,8 +95,10 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
             x = torch.ones(op.ishape, dtype=dtype, device=device)
 
             def applied(fn, op=op, weights=weights):
-                launch = _launch(Plan([Step(op, fn, weights)], True), device, dtype)
-                return lambda: launch.run(x, None, False, False)
+                held: list = []
+                plan = Plan([Step(op, fn, weights)], True)
+                launch = _launch(plan, device, dtype, held)
+                return lambda held=held: launch.run(x, None, False, False)
 
             found = {name: applied(fn) for name, fn in ways.items()}
             calls = _choices.calls(op) if device.type == "cpu" else []
@@ -104,7 +118,7 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
             return found
 
         # Maps still to be made (``CoilKernels``) are none for a trial.
-        later = any(hasattr(w, "make") for w in weights)
+        later = any(hasattr(w, "make") and not isinstance(w, Spread) for w in weights)
         tried = None if later else runs
         return _choices.kernel_of(op, text, tried, device, tuple(ways))
 
@@ -560,11 +574,14 @@ def _run(
         return x
     if out is not None and (out.dtype != dtype or out.device != x.device):
         out = None
-    if plan.launch is None:
-        plan.launch = _launch(plan, x.device, dtype)
+    launch, held = plan.launch, []
+    if launch is None:
+        launch = _launch(plan, x.device, dtype, held)
+        if not held:
+            plan.launch = launch
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
-        return plan.launch.run(x, out, spend, add and out is not None)
+        return launch.run(x, out, spend, add and out is not None)
 
 
 def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
@@ -605,10 +622,10 @@ def add_last(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor) -> None:
     plan.steps[-1].op._apply_native(x, acc, add=True)
 
 
-def _launch(plan: Plan, device: torch.device, dtype: torch.dtype):
+def _launch(plan: Plan, device: torch.device, dtype: torch.dtype, held: list):
     """The kernels of a plan with their arguments: the weights of a step do not
-    change."""
-    steps = [(s.fn, *s.words(device), s.op.oshape) for s in plan.steps]
+    change.  ``held``: what must live as long as this (``Step.words``)."""
+    steps = [(s.fn, *s.words(device, held), s.op.oshape) for s in plan.steps]
     return _call.launch(steps, plan.steps[0].op.ishape, dtype, device)
 
 

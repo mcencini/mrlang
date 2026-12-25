@@ -32,6 +32,7 @@ from ._linop import (
     Multiply,
     Scattered,
     _Adjoint,
+    fleeting,
     resolved,
     same,
 )
@@ -220,7 +221,7 @@ class Pool:
 PLACES = -1
 
 
-def _scattered(step) -> tuple[list[int], int] | None:
+def _scattered(step, held: list) -> tuple[list[int], int] | None:
     """``step.words``, with a weight that lies in memory in another order of
     its axes (``_linop.Scattered``) as it is; None where there is none."""
     if not any(isinstance(w, Scattered) for w in step.weights):
@@ -228,6 +229,7 @@ def _scattered(step) -> tuple[list[int], int] | None:
     words = _call.blank(step.op.ishape)
     for w in step.weights:
         w = w.view if isinstance(w, Scattered) else resolved(w)
+        held.append(w)
         words += _call.memref(w) if isinstance(w, torch.Tensor) else [int(w)]
     return words + _call.blank(step.op.oshape), len(words)
 
@@ -270,10 +272,10 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
                 return None
             along[g.weights.data_ptr()] = -1
         elif isinstance(g, Multiply):
-            dims = g.weights.dim() - bool(g.pairs)
-            at = dims - rank
-            alike = at < 0 or g.weights.shape[at] == 1
-            along[g.weights.data_ptr()] = -1 if alike else at
+            w = resolved(fleeting(g) or g.weights)
+            at = w.dim() - bool(g.pairs) - rank
+            alike = at < 0 or w.shape[at] == 1
+            along[w.data_ptr()] = -1 if alike else at
         else:
             return None
     moves = [0] * len(words)
@@ -462,11 +464,11 @@ class Program:
 
     def _kernel(self, step, x: int, y: int) -> None:
         op = step.op
-        scattered = _scattered(step)
+        scattered = _scattered(step, self._kept)
         moves = scattered and _moves(step, *scattered)
         if moves is None:  # not a place at a time: a scattered weight is copied
             scattered = None
-        words, slot = scattered or step.words(self.device)
+        words, slot = scattered or step.words(self.device, self._kept)
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
             return
