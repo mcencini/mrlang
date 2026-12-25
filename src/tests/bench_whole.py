@@ -41,7 +41,7 @@ import torch  # noqa: E402
 from bench_iteration import CARD, MIB, Meter  # noqa: E402
 from bench_tolerance import problem  # noqa: E402
 from card_memory import Held, Taken  # noqa: E402
-from mrlang import (
+from mrlang import (  # noqa: E402
     _denoiser,
     _native,
     _runtime,
@@ -49,8 +49,6 @@ from mrlang import (
     _stream,
     _wcrr,
 )
-
-# noqa: E402
 from mrlang._stream import _bytes  # noqa: E402
 
 device = "cuda" if CARD else "cpu"
