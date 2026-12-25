@@ -288,11 +288,12 @@ def test_an_encoding_per_image(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("together", [1, 5])
+@pytest.mark.parametrize("together", [1, 5, 6])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("fused", [False, True])
 def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     """The step that never holds the series of every coil is the same step."""
+    from mrlang import _encodings
     from mrlang._joint import FrameByFrame
     from mrlang._model import _Problem
     from mrlang._runtime import series_library
@@ -308,6 +309,12 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
+    apart = [1] * 16
+    if together == 6:  # the encodings an image each, the passes together
+        if not hasattr(series_library(device), f"mrlang_{device}_series_apart"):
+            pytest.skip("the module is not built here")
+        monkeypatch.setattr(_encodings, "items_normal", lambda *_: None)
+        apart = [6, 6, 4]
     if fused and together == 1:
         k[0] = k[0, :1]  # along an axis alone: on the grid across it
     F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, storage=storage) @ G)
@@ -321,9 +328,8 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     # Images whose own normal operators are of a form that joins go together.  On
     # a card those of this size may be pair kernels, and go one by one.
     counts = [n for _, n, _, _ in problem.framed.groups()]
-    alone = [1] * 16
-    assert counts == (alone if together == 1 else [5, 5, 5, 1]) or (
-        device == "cuda" and counts == alone
+    assert counts == (apart if together != 5 else [5, 5, 5, 1]) or (
+        device == "cuda" and counts == [1] * 16  # an older library
     )
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
@@ -406,10 +412,22 @@ def test_the_pass_of_a_card_on_the_host(real, tmp_path):
     back = z + 0.5 * torch.cat([back, (s.conj() * v).sum(1)])
     for run, stream in runs:
         run.argtypes = [ctypes.c_void_p] * (5 + len(stream))
-        for gather, given, want in ((0, z, images), (1, v, back)):
-            out = z.clone() if gather else torch.empty(images.shape) + 0j
+        for way, given, want in (
+            (0, z, images),
+            (1, v, back),
+            (2, z, images),
+            (3, v, back),
+        ):
+            gather, apart = way & 1, way & 2  # apart: the coils of an image together
+            if apart and stream == () and not hasattr(host, "mrlang_cpu_series_apart"):
+                continue  # a library of before
+            if apart and gather:
+                given = given.transpose(0, 1).contiguous()
+            elif apart:
+                want = want.transpose(0, 1)
+            out = z.clone() if gather else torch.empty(want.shape) + 0j
             at = [t.data_ptr() for t in (S, s, w)]
-            p = Seen(*at, 0.5, maps, COILS, frames, voxels, real, gather)
+            p = Seen(*at, 0.5, maps, COILS, frames, voxels, real, way)
             arrays = (given.data_ptr(), None, out.data_ptr(), None)
             assert run(*arrays, ctypes.byref(p), *stream) == 0
             assert rel(out, want) < 1e-5

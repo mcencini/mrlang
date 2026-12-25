@@ -24,7 +24,7 @@ template <class W> void run(const Problem &p, const cx *in, cx *out) {
   for (int64_t b = 0; b < (p.voxels + N - 1) / N; ++b) {
     const int n = int(std::min<int64_t>(N, p.voxels - b * N));
     for (int64_t t = 0; t < p.frames; ++t)
-      p.gather ? gather<N, W>(p, in, out, t, b * N, n) : images<N, W>(p, in, out, t, b * N, n);
+      p.gather & GATHER ? gather<N, W>(p, in, out, t, b * N, n) : images<N, W>(p, in, out, t, b * N, n);
   }
 }
 
@@ -107,9 +107,9 @@ void run_product(const Problem &p, const cx *in, cx *out) {
     for (int64_t t = 0; t < p.frames; ++t) {
       int64_t v = b * N;
       for (; v + LANES <= end; v += LANES)
-        p.gather ? gather(f, p, in, out, t, v, Side{}, more) : images(f, p, in, out, t, v, Side{}, store);
+        p.gather & GATHER ? gather(f, p, in, out, t, v, Side{}, more) : images(f, p, in, out, t, v, Side{}, store);
       for (; v < end; ++v)
-        p.gather ? gather(f, p, in, out, t, v, One{}, one_more) : images(f, p, in, out, t, v, One{}, one);
+        p.gather & GATHER ? gather(f, p, in, out, t, v, One{}, one_more) : images(f, p, in, out, t, v, One{}, one);
     }
   }
 }
@@ -385,3 +385,6 @@ mrlang_cpu_series(const cx *in, const cx *, cx *out, cx *, const Problem *p) {
 
 /// Tells Python that `Product` is served, with decays that are not held.
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_decays() { return 1; }
+
+/// And that `APART` is.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_apart() { return 1; }

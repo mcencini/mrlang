@@ -517,7 +517,8 @@ class FrameByFrame:
         )
 
     def groups(self) -> list[tuple[int, int, float, LinearOperator]]:
-        """The first image of each, how many, and ``a E^H E`` of theirs."""
+        """The first image of each, how many, and ``a E^H E`` of theirs: one
+        operator for ``(coils, images, *spatial)``, or a list of one an image."""
         if self._groups is None:
             _, *spatial = self.G.model.ishape
             coils, room = self.G.coils, self.TOGETHER.get(self.y.device.type, 0)
@@ -533,6 +534,14 @@ class FrameByFrame:
                     # Made for this alone, as the group keeps a copy of them.
                     alone = [A._normal() for _, A in terms]
                     N = items_normal(alone, coils, spatial)
+                    if N is None and hasattr(
+                        series_library(self.y.device.type),
+                        f"mrlang_{self.y.device.type}_series_apart",
+                    ):
+                        # The passes over the voxels together, not the encodings:
+                        # at 6 coils of 160 x 160 on an A40 they are a third of
+                        # the time, most of it launches of small kernels.
+                        N = alone
                 if N is not None:
                     self._groups.append((t, len(terms), abs(a) ** 2, N))
                     continue
@@ -606,17 +615,20 @@ class FrameByFrame:
                 normal.pass_(t, 1, 1.0, True, r, out)
             return normal.after(out, None), normal
         for t, count, scale, N in self.groups():
-            if s is not None:
+            apart = isinstance(N, list)
+            if s is not None and not apart:
                 images = S[:, None] * s[t : t + count]
             else:  # a step from no maps to the maps themselves is the images
                 z = torch.zeros_like(out)
                 z[normal.maps :] = S
-                images = p.new_empty((len(S), count, *S.shape[1:]))
-                normal.pass_(t, count, 1.0, False, z, images)
-            r = N(images.reshape(N.ishape)).reshape(images.shape).mul_(-scale)
+                shape = (count, len(S)) if apart else (len(S), count)
+                images = p.new_empty((*shape, *S.shape[1:]))
+                normal.pass_(t, count, 1.0, False, z, images, apart)
+            r = normal.encoded(N, images).mul_(-scale)
+            each = r if apart else r.unbind(1)
             for i, (a, A) in enumerate(self.terms[t : t + count]):
-                r[:, i].add_(A.H(self.y[:, t + i].contiguous()), alpha=a)
-            normal.pass_(t, count, 1.0, True, r, out)
+                each[i].add_(A.H(self.y[:, t + i].contiguous()), alpha=a)
+            normal.pass_(t, count, 1.0, True, r, out, apart)
         return normal.after(out, None), normal
 
 
@@ -651,7 +663,9 @@ class _FramedNormal(LinearOperator):
     def H(self) -> LinearOperator:
         return self
 
-    def _seen(self, t: int, count: int, factor: float, gather: bool) -> Seen:
+    def _seen(
+        self, t: int, count: int, factor: float, gather: bool, apart: bool = False
+    ) -> Seen:
         coils, voxels = self.S.shape[0], self.S[0].numel()
         if self.s is None:
             product = self.w.of(t)
@@ -660,17 +674,29 @@ class _FramedNormal(LinearOperator):
         else:
             at = [self.S.data_ptr(), self.s[t:].data_ptr(), self.w[t:].data_ptr()]
             real = not self.w.is_complex()
-        return Seen(*at, factor, self.maps, coils, count, voxels, real, gather)
+        way = gather | apart << 1  # GATHER, APART in runtime/series.h
+        return Seen(*at, factor, self.maps, coils, count, voxels, real, way)
 
     def seen_all(self) -> Seen:
         return self._seen(0, self.images, 1.0, False)
 
-    def pass_(self, t: int, count: int, factor: float, gather: bool, x, y) -> None:
+    def pass_(self, t, count, factor: float, gather: bool, x, y, apart=False) -> None:
+        """Between the unknowns and the images of all coils, ``(coils, images,
+        *spatial)`` or, ``apart``, ``(images, coils, *spatial)``."""
         run, stream = _series_pass(self.S.device)
-        seen = self._seen(t, count, factor, gather)
+        seen = self._seen(t, count, factor, gather, apart)
         at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen))
         if run(*at, *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
+
+    @staticmethod
+    def encoded(N, u: torch.Tensor) -> torch.Tensor:
+        if isinstance(N, list):
+            out = torch.empty_like(u)
+            for one, a, b in zip(N, u, out, strict=True):
+                b.copy_(one(a))
+            return out
+        return N(u.reshape(N.ishape)).reshape(u.shape)
 
     def before(self, x: torch.Tensor, z: torch.Tensor | None) -> torch.Tensor:
         """The real parts and the smooth maps, which are the same for every
@@ -699,8 +725,10 @@ class _FramedNormal(LinearOperator):
         coils, spatial, out = self.S.shape[0], self.S.shape[1:], torch.zeros_like(z)
         for t, count, scale, N in self.groups:
             u = torch.empty((coils, count, *spatial), dtype=x.dtype, device=x.device)
-            self.pass_(t, count, 1.0, False, z, u)
-            self.pass_(t, count, scale, True, N(u.reshape(N.ishape)), out)
+            apart = isinstance(N, list)
+            u = u.view(count, coils, *spatial) if apart else u
+            self.pass_(t, count, 1.0, False, z, u, apart)
+            self.pass_(t, count, scale, True, self.encoded(N, u), out, apart)
         return self.after(out, None)
 
     def _as_steps(self, program, x: int, y: int) -> None:
@@ -725,7 +753,21 @@ class _FramedNormal(LinearOperator):
             program.clear(z, g, self.wide)
         if self.few is not None:
             self.few.add_normal(program, self.seen_all(), z, g)
+        apart = [len(N) for *_, N in self.groups if isinstance(N, list)]
+        if apart:  # the images of a group, and each of them
+            wide = (max(apart), coils, *spatial)
+            u, r = pool.temporary(wide), pool.temporary(wide)
+            each = [[pool.add(one) for one in pool.at(k)] for k in (u, r)]
+            for t, count, scale, N in self.groups:
+                if isinstance(N, list):
+                    seen(z, u, t, count, 1.0, False, True)
+                    for one, a, b in zip(N, *each, strict=False):
+                        program._add(one, a, b)
+                    seen(r, g, t, count, scale, True, True)
+            pool.free += [u, r]
         for t, count, scale, N in self.groups:
+            if isinstance(N, list):
+                continue
             u = pool.temporary((coils, count, *spatial))
             seen(z, u, t, count, 1.0, False)
             r = pool.temporary((coils, count, *spatial))
