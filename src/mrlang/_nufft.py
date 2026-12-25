@@ -1569,7 +1569,7 @@ class NUFFT(LinearOperator):
                 rank == 4
                 and narrow
                 and len(n) == 3
-                and splits in (0, 2)
+                and splits in (0, 1, 2)
                 and _runtime.fast_lines() is not None
                 and {*n[:splits], *long[splits:]} <= _runtime.FAST_LENGTHS
             )

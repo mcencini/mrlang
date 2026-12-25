@@ -489,14 +489,62 @@ network and step.
   to the peak the program had had already, and with that peak gone they stayed at 8
   patches. With a tenth of what the program holds as the limit (`_room`) they take 16.
   Fixed batches of 1, 2, 4, 8 and 16 patches: 42.7, 28.7, 19.2, 15.2 and 14.1 s.
-- 32x432x496 took 7.2 s in its one run, 0.6 s more than before. Not explained yet.
-- **256^3 radial on 8 GB** trains, at 43 s a step in place of 26: the Toeplitz function
+- 32x432x496 takes 7.2 s and 3086 MiB where it took 6.6 s and 3390 (three pairs of
+  runs, the same each time). The difference is the denoiser's forward pass, 0.65 to
+  1.05 s. The likely cause is that `_room` lets the denoiser take less now that the
+  program holds less, so it runs 8 patches at a time in place of 16. We kept the
+  memory.
+- **256^3 radial on 8 GB** trains, at 33 s a step in place of 26: the Toeplitz function
   then waits on the host. With a free card 5866 MiB are held before the step: 2560 the
   function, 1024 `b` and the image, about 1020 the scratch of the line kernels, 513 free
   in PyTorch's pool, the rest small arrays and the CUDA context. The step adds 3686,
   seven images of the solve. Two units at a time in place of all would save about 1 GiB
   and cost about 17 % (estimated), and still need 8.5 GB: no schedule keeps the function
   on such a card with any headroom.
+- It was 43 s: 17 s of transforms done twice, not of transfers. The schedules in such a
+  step, 08000c4, one run each, 8 coils (the memory is what the normal adds):
+
+  | schedule | a normal, ms | adds, MiB | a step, s |
+  |---|---|---|---|
+  | the function on the card (free card) | 283 | 2315 | 26.2 |
+  | pairs, one slot (chosen then) | 520 | 1152 | 43.0 |
+  | pairs, two slots | 474 | | 39.8 |
+  | four units by parity, two slots | 467 | | 39.6 |
+  | four units by parity, one slot | 547 | | 45.0 |
+  | two units by parity, one slot | 558 | 2059 | 46.2 |
+  | two units by parity, two slots | 503 | | out of memory |
+  | eight units by parity | 1187 | | 89.6 |
+
+  A unit is 640 MiB and crosses in about 27 ms, behind the work where there are two
+  slots. Splitting y by parity takes the passes along z once more for each half.
+
+  Two units by parity had our own transform where the pairs have cuFFTDx. With cuFFTDx
+  too (`FAST` in `tools/build_lines.py`; d02bb86, one run each) they are what the cost
+  model chooses:
+
+  | schedule | a normal, ms | adds, MiB | a step, s | the card's peak, MiB |
+  |---|---|---|---|---|
+  | pairs, one slot, before | 520 | 1152 | 43.0 | 6463 |
+  | two units by parity, one slot | 372 | 2059 | 33.0 | 7309 |
+
+  The other volumes of that run: 192^3 keeps the function on the card, 13.2 s and 4392
+  MiB with 8 GB.
+- **416^3 Cartesian in 8 GB** trains (a123ff4, `bench_unrolled.py`, 4 coils, 8
+  iterations, coil maps as kernels of 24): 76.3 s a step, 5807 MiB beside the image, the
+  data and the mask, which are about 1.4 GB. With whole maps, 2197 MiB, it does not fit.
+
+Whole runs of the other two kinds, 256^3, rank 4, 6 or 8 coils, 4 iterations, a123ff4
+(`bench_whole.py how=deq`, `how=pnp`; the memory is the whole card's peak):
+
+| | Cartesian, s | MiB | radial, s | MiB | radial with 8 GB, s | MiB |
+|---|---|---|---|---|---|---|
+| plug-and-play, `mr.admm` | 6.3 | 6201 | 13.1 | 9295 | 22.8 | 5943 |
+| deep equilibrium, a training step | 14.6 | 8152 | 58.2 | 11353 | 100.9 | 7799 |
+
+Cartesian plug-and-play is the same with 8 GB. The deep equilibrium step did not fit
+there: its gradient held 13 images while it solved. It holds 10 since ADMM's state there
+is `z + u` alone (solvers.md, "Deep equilibrium"); not run on a card yet. The radial
+times are from before the two units by parity had cuFFTDx.
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.

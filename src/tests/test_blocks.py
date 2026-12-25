@@ -729,3 +729,71 @@ def test_a_network_is_planned_once(name, monkeypatch):
     run(0.1)
     run(0.1)
     assert len(made) >= planned + 2
+
+
+class Damped(torch.nn.Module):
+    """A network that does not expand."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.tensor(0.7))
+
+    def forward(self, v, *_):
+        return self.w * v * torch.sigmoid(v.abs())
+
+
+@pytest.mark.parametrize("name", ["network", "L1", "TV", "two"])
+def test_a_fixed_point_in_the_arrays_of_the_last_step(name):
+    """The list that says how far a step went, against states that are compared."""
+    A, b = well_posed("cpu")
+    given = b.clone()
+    x0 = 0.5 * b
+    start = x0.clone()
+    made = []
+    for native in (True, False):
+        net = Damped()
+        priors = {
+            "network": [P.ImplicitPrior(net)],
+            "L1": [P.L1(0.05)],
+            "TV": [P.TotalVariation((-2, -1), 0.05)],
+            "two": [P.ImplicitPrior(net), P.TotalVariation((-2, -1), 0.05)],
+        }[name]
+        block = mr.ADMMBlock(priors, rho=0.5, cg_iters=50, cg_tol=1e-7)
+        block.rho.requires_grad_()
+        block.native = native
+        model = mr.FixedPoint(block, 2000, 1e-6)
+        y = b.requires_grad_()
+        x = model(A.N, y, x0)
+        x.abs().square().sum().backward()
+        made.append((x.detach(), y.grad.clone(), net.w.grad))
+        y.grad = None
+        assert 1 < model.iterations < 1000 and 1 < model.backward_iterations < 1000
+    b.requires_grad_(False)
+    assert torch.equal(b, given) and torch.equal(x0, start)
+    for a, c in zip(*made, strict=True):
+        assert (a is None and c is None) or rel(a, c) < 2e-4
+
+
+def test_only_the_last_pass_makes_the_gradients_of_weights(monkeypatch):
+    from mrlang import _denoiser
+
+    asked = []
+    pull = _denoiser._Job.pull
+
+    def counted(self, g, flat, sigma, weights, needs):
+        asked.append(len(weights))
+        return pull(self, g, flat, sigma, weights, needs)
+
+    monkeypatch.setattr(_denoiser._Job, "pull", counted)
+    A, b = well_posed("cpu")
+    net = torch.nn.Conv2d(2, 2, 3, padding=1)
+    with torch.no_grad():
+        for p in net.parameters():
+            p.mul_(0.2)
+    how = {"spatial": 2, "randshift": False, "scale": None, "dtype": None}
+    D = mr.Denoiser(net, 8, **how)
+    prior = P.ImplicitPrior(D)
+    model = mr.FixedPoint(mr.ADMMBlock(prior, rho=0.5), 200, 1e-5)
+    model(A.N, b).abs().square().sum().backward()
+    assert len(asked) > 2 and asked[-1] == 2 and not any(asked[:-1])
+    assert all(p.grad is not None for p in net.parameters())
