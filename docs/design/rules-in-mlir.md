@@ -134,7 +134,7 @@ gap marked "?" has never been measured.
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
-| `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
+| `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |

@@ -905,7 +905,7 @@ class Apart:
         self.pool = Pool(own)
         self.pool.guard = pool.guard  # who runs the loop hears of an error
         self._each = None
-        if hasattr(places, "at"):  # every part has an operator of its own
+        if hasattr(places, "turn"):  # every part has an operator of its own
             from ._items import Turns  # which makes them of ``Program``
 
             self._each = Turns(places, self.pool)

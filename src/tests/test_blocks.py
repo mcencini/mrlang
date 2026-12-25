@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _stream, _tape
+from mrlang import _native, _stream, _tape, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -1130,6 +1130,69 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
         assert mr.Unrolled(block(True), 6)._whole(A.N, b, None) is not None
         got = mr.Unrolled(block(True), 6)(A.N, b)
         assert rel(got, mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
+
+
+@pytest.mark.parametrize("memory", [0, "8G"])
+@pytest.mark.parametrize("kind", ["wavelet", "tv", "network", "mixed", "a rho each"])
+def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeypatch):
+    """The gradients are those of the whole image; the last part shares places with
+    the one before.  With memory to spare the parts do not run twice."""
+    monkeypatch.setenv("MRLANG_PLACES", "7")
+    A, b = large()
+    net = torch.nn.Conv2d(2, 2, 3, padding=1)
+    torch.nn.init.normal_(net.weight, std=0.1)
+
+    def denoiser():
+        how = {"patch": 16, "spatial": 2, "dtype": None, "device": "cpu", "seed": 4}
+        return P.ImplicitPrior(mr.Denoiser(net, **how))
+
+    def block():
+        exact = {"rho": 0.5, "cg_iters": 60, "cg_tol": 1e-7}
+        weight = torch.nn.Parameter(torch.tensor(0.02))
+        made = {
+            "wavelet": lambda: mr.FISTABlock(P.Wavelet((1, 2), weight), step=0.5),
+            "tv": lambda: mr.ADMMBlock(P.TotalVariation((1, 2), weight), **exact),
+            "network": lambda: mr.ISTBlock(denoiser(), step=0.5),
+            "mixed": lambda: mr.ADMMBlock([denoiser(), P.L1(weight)], **exact),
+            "a rho each": lambda: mr.ADMMBlock(
+                denoiser(), **exact | {"rho": [0.5, 0.6, 0.8]}
+            ),
+        }[kind]()
+        return made.requires_grad_()
+
+    taken = []
+    make = _unrolled._InParts.apply
+    monkeypatch.setattr(
+        _unrolled._InParts, "apply", lambda *how: taken.append(1) or make(*how)
+    )
+
+    def run(whole):
+        one = mr.Unrolled(block(), 4 if "rho" not in kind else 3, memory=memory)
+        if whole:
+            one._whole = lambda *_: None
+        given, start = b.clone().requires_grad_(), (0.5 * b).requires_grad_()
+        x = one(A.N, given, start)
+        weights = [given, start, *one.parameters()]
+        value = (x * x.conj().roll(3, 1)).real.sum()
+        found = torch.autograd.grad(value, weights, None, True, allow_unused=True)
+        same = torch.autograd.grad(value, weights, allow_unused=True)
+        assert all(
+            g is None or rel(g, w) < 1e-6 for g, w in zip(found, same, strict=True)
+        )
+        return x.detach(), found, one.block(0)
+
+    (x, found, one), (y, wanted, other) = run(False), run(True)
+    assert len(taken) == 1
+    assert rel(x, y) < 1e-4
+    for g, w in zip(found, wanted, strict=True):  # of ``start`` ADMM has none
+        assert (g is None) == (w is None)
+        assert g is None or rel(g, w) < 3e-3
+    states = [
+        [getattr(getattr(p, "denoiser", p), "_generator", None) for p in made.priors]
+        for made in (one, other)
+    ]
+    for g, w in zip(*states, strict=True):  # the next random shift is the same
+        assert g is None or torch.equal(g.get_state(), w.get_state())
 
 
 @pytest.mark.parametrize("places", ["0", "8"])

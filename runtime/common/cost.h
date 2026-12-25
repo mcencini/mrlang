@@ -248,6 +248,12 @@ constexpr int64_t AT_ONCE = 4;
 /// 96^3 holds 24 MiB in place of 42 and takes 50 ms an iteration for 41.
 constexpr int64_t SMALL = 64 << 20;
 
+/// The solver's vectors of so many small frames go together on a card.  A40, 200 planes
+/// of 192^2, 16 coils, 57 at a time against all, ms and MiB for a solve: conjugate
+/// gradients 227, 128 and 191, 225; FISTA 242, 116 and 207, 175; ADMM 230, 283 and
+/// 195, 281.  Volumes stay one by one: 16 of 192^3, 2040, 1161 for 2375, 3456.
+constexpr int64_t MODEST = 256 << 20;
+
 /// `size` of `count` made larger until parts of one size cover it: 57 of 64 places
 /// would be solved for twice, nearly all of them (A40, 64 x 192^2: 87.6 ms an
 /// iteration for 49.6).
@@ -289,6 +295,8 @@ inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole,
     return 1;
   const int64_t full = card ? FULL : threads << 18;
   int64_t size = asked > 0 ? asked : (full + each - 1) / each;
+  if (card && asked <= 0)
+    size = std::max(size, int64_t(MODEST / (vectors * COMPLEX * each)));
   if (!beside) {
     if (size > 1 && asked <= 0)
       return 0;

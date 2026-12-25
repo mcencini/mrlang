@@ -150,7 +150,21 @@ another (`sweep.h`), and wavelets and low rank are operations of it (`STEP`). Fo
 
 So `fista` and `admm` of `solvers.h` can become lists without losing anything on a processor.
 With a gradient the order alone gained nothing (1034 against 846 ms and 143 against 207 MiB
-for eight steps with L1), so training keeps the image as it is.
+for eight steps with L1), so it keeps the image as it is.
+
+Where the readout is left apart (2-D networks, wavelets or differences in planes, one
+frame after another), training goes by parts too (`_InParts` in `_unrolled.py`): all
+iterations of a few places run for the image without a record, and again, recorded, when
+their gradient is asked for, so that nothing waits in between. Where the records of all
+parts fit into an eighth of the budget, or into `memory=`, they stay and nothing runs
+twice; a network goes patch by patch and runs again in any case. 128^3, 8 coils, 5
+iterations, two cores beside other work, forward and backward, all memory added:
+
+| | whole image | parts, run again | parts, kept |
+|---|---|---|---|
+| FISTA, L1 | 1.22 s, 248 MiB | 1.29 to 1.89 s, 80 MiB | 1.44 s, 256 MiB |
+| FISTA, wavelets in planes | 1.86 s, 444 MiB | 2.01 to 2.66 s, 72 to 80 MiB | 2.37 s, 204 MiB |
+| ADMM, total variation in planes | 4.01 s, 456 MiB | 3.94 to 5.81 s, 80 MiB | 2.52 s, 529 MiB |
 
 ## Order
 

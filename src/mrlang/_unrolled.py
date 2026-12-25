@@ -17,11 +17,12 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from . import _items, _layout, _places, _stream, _turns
-from ._autograd import apart
+from ._autograd import Once, apart, constant, live
 from ._batch import Batch, together
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, ProximalBlock, _silent
 from ._denoiser import Denoiser
 from ._keeping import Keeping, current
+from ._linop import LinearOperator
 from ._solvers import max_eig
 from ._stream import _bytes
 
@@ -243,21 +244,25 @@ class Unrolled(nn.Module):
     def _whole(self, normal, b, x0) -> torch.Tensor | None:
         """The image, from all iterations as the solvers run theirs: on a few places
         of the readout, or a few frames, after others (``_places.py``), or with the
-        axes in the order that suits the products (``_layout.py``).  None for a
-        gradient, and where an iteration, or a prior, has to see the image as it is."""
+        axes in the order that suits the products (``_layout.py``).  None where an
+        iteration, or a prior, has to see the image as it is, and for a gradient that
+        no axis leaves apart: the order alone gains nothing there."""
         blocks = list(self.blocks)
         if not all(type(p) in (ISTBlock, FISTABlock, ADMMBlock) for p in blocks):
             return None
         plain = all(p.native and p._separate() and p._spends() for p in blocks)
         if self.checkpoint or self.detach or not plain:
             return None
-        if _turns.learns(self, normal, b, x0):
-            return None  # the order alone gains nothing there: the copies cost as much
+        learns = _turns.learns(self, normal, b, x0)
+        if learns and (not isinstance(normal, LinearOperator) or live(normal)):
+            return None
         priors = [q for p in blocks for q in p.priors]
         times = self.iterations * max(getattr(p, "cg_iters", 1) for p in blocks)
         vectors = 4 + len(blocks[0].priors)
         parts = _places.plan(normal, priors, b, b.device, times, vectors)
         laid = None
+        if parts is None and learns:
+            return None
         if parts is None:
             laid = _layout.plan(normal, priors, b, None, times, True)
             if laid is None:
@@ -276,8 +281,13 @@ class Unrolled(nn.Module):
                 apart = type(parts) is _items.Items  # maybe further
                 return (few.forward if apart else few._run)(N, c, start)
 
-            with _stream.reserve(parts.like, vectors):
-                return parts.solve(run, x0)
+            if not learns:
+                with _stream.reserve(parts.like, vectors):
+                    return parts.solve(run, x0)
+        inputs = b, x0, *self.parameters()
+        needs = [x is not None and x.requires_grad for x in inputs]
+        given = _Parts(self, parts, divisor, run, vectors, needs)
+        return _InParts.apply(given, *inputs)
 
     def _run(self, normal, b, x0) -> torch.Tensor:
         with self._keeping():
@@ -340,3 +350,118 @@ class Unrolled(nn.Module):
         # What the closure keeps must not hold the step's graph.
         made["state"] = None
         return _with(new, names, out)
+
+
+class _Parts:
+    """An unrolled network taken apart, for ``_InParts``: iterations on a few places,
+    or frames, recorded for a gradient."""
+
+    #: Images an iteration keeps for its gradient, with a linear solve or without, and
+    #: the part of the budget they may take where nobody says how much.
+    HELD, MODEST = {True: 7, False: 4}, 8
+
+    def __init__(self, network, parts, divisor, run, vectors, needs) -> None:
+        self.parts, self.run, self.vectors = parts, run, vectors
+        self.given = list(network.parameters())
+        self.needs = needs
+        self.few = few = network._with(parts.priors, divisor)
+        image = parts.b.numel() * parts.b.element_size()
+        blocks = list(network.blocks)
+        learned = any(hasattr(p, "denoiser") for p in parts.priors)
+        solves = any(isinstance(block, ADMMBlock) for block in blocks)
+        room = few.memory
+        if room is None:
+            room = _stream.budget(parts.like.device) // self.MODEST
+        #: Whether the graphs of all parts wait for the gradient.  A second run costs
+        #: a third more time, and nothing with a network, which runs again anyway.
+        held = self.HELD[solves] * few.iterations * image
+        self.keeps = not learned and held <= room
+        if few.memory is None:  # what all iterations would keep of the whole image
+            few.memory = few.iterations * image
+        self.graphs: dict = {}
+
+    def recorded(self, at: int, b, x0):
+        """The image of the part from ``at`` on, and what it is a function of."""
+        self.parts._replay()
+        leaves = [self.parts._bring(x, at) for x in (b, x0)]
+        for x, need in zip(leaves, self.needs, strict=False):
+            if need:
+                x.requires_grad_()
+        normal = self.parts.at(at)
+        with torch.enable_grad():
+            return self.few._run(normal, *leaves), leaves + self.given
+
+    def solve(self, b, x0) -> torch.Tensor:
+        parts = self.parts
+        with _stream.reserve(parts.like, self.vectors):
+            if not self.keeps:
+                return parts.solve(self.run, x0)
+            out = torch.empty_like(b, memory_format=torch.contiguous_format)
+            for at in parts.starts():
+                x, leaves = self.recorded(at, b, x0)
+                place = parts.of(out, at)
+                place.copy_(x.detach().reshape(place.shape))
+                self.graphs[at] = torch.autograd.graph.get_gradient_edge(x), leaves
+            return out
+
+    def pull(self, g, b, x0) -> list:
+        """The gradients by ``b``, ``x0`` and the parameters for ``g`` of the image,
+        from one part after another."""
+        parts, found = self.parts, [None] * len(self.needs)
+        wanted = [i for i, need in enumerate(self.needs) if need]
+        starts = parts.starts()
+        now = [(p, p.get_state()) for p in _own_generators(parts.priors)]
+        for at, after in zip(starts, [*starts[1:], None], strict=True):
+            back = parts._bring(g, at)
+            if after is not None and after < at + parts.size:  # the next one's
+                back = back.clone()
+                back.narrow(0, after - at, at + parts.size - after).zero_()
+            again = torch._C._autograd._get_current_graph_task_keep_graph()
+            kept = self.graphs.get(at) if again else self.graphs.pop(at, None)
+            if kept is None:
+                kept = self.recorded(at, b, x0)
+            else:
+                parts.at(at)  # its graph has the operator, not what fills it
+            (x, leaves), kept = kept, None
+            some = [leaves[i] for i in wanted]
+            how = {"allow_unused": True, "retain_graph": at in self.graphs}
+            back = back.reshape(parts.like.shape)
+            made = torch.autograd.grad([x], some, [back], **how)
+            del x, leaves, some
+            for i, d in zip(wanted, made, strict=True):
+                if d is None:
+                    continue
+                if i >= 2:
+                    found[i] = d if found[i] is None else found[i] + d
+                    continue
+                if found[i] is None:
+                    how = {"memory_format": torch.contiguous_format}
+                    found[i] = torch.zeros_like(b, **how)
+                place = parts.of(found[i], at)
+                place += d.reshape(place.shape).to(place.device)
+        for generator, state in now:
+            generator.set_state(state)
+        return found
+
+
+def _own_generators(priors) -> list[torch.Generator]:
+    found = (getattr(getattr(p, "denoiser", p), "_generator", None) for p in priors)
+    return list({id(g): g for g in found if g is not None}.values())
+
+
+class _InParts(Once):
+    """All iterations on a few places after others, and their gradient alike: a part
+    runs once for the image and again for its gradient, unless its graph was kept.
+    Then nothing of the iterations waits in between, neither their images nor what a
+    network computes."""
+
+    @staticmethod
+    def forward(ctx, given, b, x0, *parameters):
+        ctx.given = given
+        ctx.save_for_backward(b, x0, *parameters)
+        return given.solve(constant(b), x0 if x0 is None else constant(x0))
+
+    @staticmethod
+    def backward(ctx, g):
+        b, x0, *_ = ctx.saved_tensors
+        return None, *ctx.given.pull(g, b, x0)

@@ -361,10 +361,14 @@ class Items:
         last = self.count - self.size
         return [*range(0, last, self.size), last]
 
+    def of(self, x: torch.Tensor, first: int) -> torch.Tensor:
+        """The items of ``x`` from ``first`` on, as they lie there."""
+        return self.found.view(x).narrow(0, first, self.size)
+
     def _bring(self, x: torch.Tensor | None, first: int) -> torch.Tensor | None:
         if x is None:
             return None
-        part = self.found.view(x.contiguous()).narrow(0, first, self.size)
+        part = self.of(x.contiguous(), first)
         return part.reshape(self.part).to(self.device)
 
     def largest(self, value: Callable) -> float:
@@ -388,7 +392,7 @@ class Items:
                     limit = tol * share * size / own if own > 0 else tol
                 start = None if x0 is None else self._bring(x0[i], first)
                 x = run(self.at(first), b, self.priors, start, limit)
-                into = self.found.view(out[i]).narrow(0, first, self.size)
+                into = self.of(out[i], first)
                 into.copy_(x.reshape(into.shape))
         return out[0] if stack is None else out
 

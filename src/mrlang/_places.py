@@ -261,7 +261,7 @@ class Places(_Solve):
         self._replay = replay(priors)
         self.lock = threading.Lock()  # one solve at a time has the maps
 
-    def _starts(self) -> list[int]:
+    def starts(self) -> list[int]:
         """The last part begins earlier and not all of it is new, so that one
         operator, with its plans, serves them all."""
         last = self.count - self.size
@@ -270,8 +270,7 @@ class Places(_Solve):
     def _bring(self, x: torch.Tensor | None, at: int) -> torch.Tensor | None:
         if x is None:
             return None
-        part = x.permute(self.flat.order).narrow(0, at, self.size)
-        return part.contiguous().to(self.device)
+        return self.of(x, at).contiguous().to(self.device)
 
     def _open(self, at: int) -> None:
         if at != self._at:
@@ -284,10 +283,19 @@ class Places(_Solve):
     def largest(self, value: Callable) -> float:
         """The largest of ``value(normal, b)`` over the parts."""
         found = 0.0
-        for at in self._starts():
+        for at in self.starts():
             self._open(at)
             found = max(found, value(self.normal, self._bring(self.b, at)))
         return found
+
+    def at(self, at: int) -> LinearOperator:
+        """The operator for the places from ``at`` on, until the next is asked for."""
+        self._open(at)
+        return self.normal
+
+    def of(self, x: torch.Tensor, at: int) -> torch.Tensor:
+        """The places of ``x`` from ``at`` on, as they lie there."""
+        return x.permute(self.flat.order).narrow(0, at, self.size)
 
     def solve(self, run: Callable, x0=None, tol: float = 0.0, stack=None):
         """The image, from ``run(normal, b, priors, x0, tol)`` of every part.
@@ -299,7 +307,7 @@ class Places(_Solve):
         out = torch.empty_like(given, memory_format=torch.contiguous_format)
         sizes = [float(torch.linalg.vector_norm(b)) if tol > 0 else 0.0 for b in given]
         share = math.sqrt(self.size / self.count)
-        for at in self._starts():
+        for at in self.starts():
             self._open(at)
             for i, whole in enumerate(given):
                 self._replay()
@@ -311,5 +319,5 @@ class Places(_Solve):
                     limit = tol * share * sizes[i] / own
                 start = None if x0 is None else self._bring(x0[i], at)
                 x = run(self.normal, b, self.priors, start, limit)
-                out[i].permute(self.flat.order).narrow(0, at, self.size).copy_(x)
+                self.of(out[i], at).copy_(x)
         return out[0] if stack is None else out
