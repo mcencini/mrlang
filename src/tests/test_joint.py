@@ -497,6 +497,24 @@ def test_irgnm_preconditioned_within_voxels(monkeypatch):
         mr.irgnm(F, y, x0, precond=mr.Voxelwise())
 
 
+@pytest.mark.parametrize("samples", [40, 600])  # sums along the rows, a grid
+def test_maps_stay_within_their_bounds_between_steps(samples):
+    """In 2-D: what admm returns has not been through the prior."""
+    G = mr.JointCoils(balanced((12, 14)), 2)
+    k = (torch.rand(12, samples, 2) - 0.5) * torch.tensor([14.0, 12.0])
+    F = mr.DynamicNUFFT(k, G.oshape) @ G
+    x0 = torch.zeros(G.ishape, dtype=torch.complex64)
+    x0[:3] = 1.0
+    G.coefficients(x0)[:, 1, 1] = 10.0
+    P = mr.priors
+    prior = P.Parts((2, P.RealAbove(0.9)), (1 + G.pages, None))
+    how = dict(iters=2, alpha=0.01, prior=prior, precond=mr.Voxelwise())
+    y = F(x0) + 0.05 * cplx(*F.oshape, seed=3)
+    x = mr.irgnm(F, y, x0, **how)
+    assert float(x[:2].real.min()) >= 0.9 - 1e-6
+    assert rel(F(x), y) < rel(F(x0), y)
+
+
 @pytest.mark.parametrize("real", [True, False])
 def test_the_pass_of_a_card_on_the_host(real, tmp_path):
     """runtime/cuda/series.cu against PyTorch, and the host's module with it."""
