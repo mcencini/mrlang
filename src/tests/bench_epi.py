@@ -20,6 +20,7 @@ import sys
 import time
 
 import torch
+from card_memory import Taken
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
 from patterns import lattice  # noqa: E402
@@ -70,7 +71,7 @@ def leave_free(gib):
     """Takes all of the card but ``gib`` GiB."""
     free, _ = torch.cuda.mem_get_info()
     BALLAST[1] = max(0, round(free / 2**20 - 1024 * gib))
-    BALLAST[0] = torch.empty(BALLAST[1] * 2**20, dtype=torch.uint8, device="cuda")
+    BALLAST[0] = Taken(BALLAST[1] * 2**20)
 
 
 def rss_reset():

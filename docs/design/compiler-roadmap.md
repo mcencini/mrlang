@@ -735,7 +735,7 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    iterations run on one of them (small planes: on a few), whose places along the
    readout are taken apart in turn.  Beside a prior along time, the linear solves in
    ADMM and in unrolled steps do the same (`runtime/parts.h`, a list inside a list).
-   Four cores, 4 coils, 10 iterations (ADMM: 2 steps of 5), not on a card yet:
+   Four cores, 4 coils, 10 iterations (ADMM: 2 steps of 5):
 
    | | all frames at once | one after another |
    |---|---|---|
@@ -745,6 +745,21 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    | FISTA, 3-D wavelets, radial, 12 x 96^3 | 5.0 to 5.7 s, 343 MiB | 4.8 to 5.9 s, 116 MiB |
    | ADMM, L1 joint over time, Cartesian, 10 x 128^3 | 3.05 s, 800 MiB | 1.45 s, 640 MiB |
    | ADMM, L1 joint over time, radial, 12 x 96^3 | 4.29 s, 486 MiB | 4.00 s, 351 MiB |
+
+   The same on an A40 (8 coils, planes 16), ms of a solve and MiB beside the data:
+
+   | | all at once | one after another |
+   |---|---|---|
+   | CG, Cartesian, 16 x 192^3 | 2375, 3456 | 2040, 1161 |
+   | CG, radial, 8 x 192^3 | 3560, 2484 | 3534, 1026 |
+   | FISTA, 3-D wavelets, Cartesian | 2540, 2720 | 2839, 1095 |
+   | FISTA, 3-D wavelets, radial | 3572, 2116 | 3606, 980 |
+   | ADMM, L1 joint over time, Cartesian | 2463, 4320 | 2160, 3733 |
+   | ADMM, L1 joint over time, radial | 2859, 2916 | 2778, 2268 |
+   | CG, 200 planes of 192^2 | 191, 225 | 57 at a time: 227, 128 |
+
+   Small planes lost 17 to 19 % with all three solvers for 100 MiB and less, so a card
+   takes them together until the solver's vectors are 256 MiB (`MODEST` in `cost.h`).
 
 30 products, 4 cores, two runs each; a wavelet or differences in the plane:
 

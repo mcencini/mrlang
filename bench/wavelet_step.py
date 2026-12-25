@@ -6,13 +6,18 @@ the transform along one axis, a level in one pass, and the whole step both ways.
 
 import argparse
 import ctypes
+import pathlib
+import sys
 import time
 
-import mrlang as mr
-import torch
-from mrlang import _native, _stream
-from mrlang._runtime import wavelet_library
-from mrlang._wavelet import AnyWavelet
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "src" / "tests"))
+
+import mrlang as mr  # noqa: E402
+import torch  # noqa: E402
+from card_memory import Taken  # noqa: E402
+from mrlang import _native, _stream  # noqa: E402
+from mrlang._runtime import wavelet_library  # noqa: E402
+from mrlang._wavelet import AnyWavelet  # noqa: E402
 
 
 def passes(shape, axes, family, timed):
@@ -75,7 +80,7 @@ def main():
     torch.zeros(1, device="cuda")
     if a.card:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(a.card)
-        ballast = torch.empty(left, dtype=torch.uint8, device="cuda")  # noqa: F841
+        ballast = Taken(left)  # noqa: F841
 
     def timed(f, times=7):
         f()

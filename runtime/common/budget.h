@@ -22,9 +22,16 @@ constexpr int64_t STEP = 16;
 
 /// Of `free` bytes, those that may be planned with: less the headroom, or as set by hand
 /// (`asked`, negative if not) where that is less.
-inline int64_t allowed(int64_t free, double headroom, int64_t asked) {
-  const int64_t most = int64_t(double(free) * (1.0 - headroom));
-  return asked < 0 ? most : std::min(most, asked);
+///
+/// The headroom is a share of all that the program can have, so of what is free and what
+/// is its `own` already.  Were it one of what is free, plans that follow one another (a
+/// Toeplitz function, a solver's arrays, the operator, a denoiser) would each leave less
+/// of the card.  Where the arrays there leave little, half of that is still planned with.
+inline int64_t allowed(int64_t free, int64_t own, double headroom, int64_t asked) {
+  const double left = double(free), all = left + double(own);
+  const double most =
+      std::min(std::max(left - headroom * all, left / 2), left * (1.0 - headroom));
+  return asked < 0 ? int64_t(most) : std::min(int64_t(most), asked);
 }
 
 /// How many of the arrays that a solver can do without on the card wait on the host: the
@@ -49,11 +56,11 @@ inline int64_t waiting(double vectors, const std::vector<double> &parts, int64_t
 /// same to keep and to run again, so only their number matters.
 ///
 /// `calls` in all; in bytes `cost` of a patch kept, `inside` what the gradient of one
-/// takes besides, `image` what a call keeps anyway, `weights` of the network, twice there
-/// as their gradients of a call and of all calls.
+/// takes besides, `image` what a call keeps anyway, `weights` of the network, there
+/// again as the sum of their gradients.
 inline int64_t kept(int64_t memory, int64_t calls, int64_t later, int64_t patches, int64_t cost,
                     int64_t inside, int64_t image, int64_t weights) {
-  const int64_t fixed = (calls + STEP) * image + 2 * weights + inside;
+  const int64_t fixed = (calls + STEP) * image + weights + inside;
   cost += cost / 64; // what the allocator adds, 1 % on the CPU
   const int64_t most = std::max<int64_t>(memory - fixed, 0) / std::max<int64_t>(cost, 1);
   return std::clamp<int64_t>(most - later, 0, patches);

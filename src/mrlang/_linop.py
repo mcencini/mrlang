@@ -1416,7 +1416,8 @@ def _over_grid(flat: list[LinearOperator]) -> list[LinearOperator]:
         near = (m for m in mixes[max(i - 1, 0) : i + 2] if type(m) is Mix)
         beside = [m for m in near if as_given(m).dim() == 2]
         far = max((len(m.ishape) - m.axis for m in beside), default=0)
-        out.append(_wide(f, max(reach, far)))
+        # Samples in a list have fewer axes than the volume they came from.
+        out.append(_wide(f, min(max(reach, far), len(f.oshape))))
     return out
 
 

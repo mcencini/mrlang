@@ -30,6 +30,47 @@ class Seen(ctypes.Structure):
     ]
 
 
+class _Product(ctypes.Structure):
+    """``Product`` in runtime/series.h."""
+
+    _fields_ = [
+        *[(n, ctypes.c_void_p) for n in "L D x a b at slot".split()],
+        *[(n, ctypes.c_int64) for n in ("slots", "signals", "linear")],
+    ]
+
+
+class Factors:
+    """A model's signal and derivative as the few arrays that they are made of
+    (``Product`` in runtime/series.h, where the names are explained), in the
+    place of a matrix for each voxel.  ``L`` is ``(echoes, *spatial)``, ``D``
+    ``(times, slots, *spatial)``, ``x`` ``(maps, *spatial)``, ``a`` and ``b``
+    ``(images, maps)``."""
+
+    REAL = 2  # what `Seen.real` says of it
+
+    def __init__(self, L, D, x, a, b, at, slot, signals: int, linear: int) -> None:
+        device, dtype = L.device, torch.complex64
+        a, b = (torch.as_tensor(v, dtype=dtype, device=device) for v in (a, b))
+        at, slot = (
+            torch.as_tensor(v, dtype=torch.int32, device=device) for v in (at, slot)
+        )
+        self.arrays = [v.resolve_conj().contiguous() for v in (L, D, x, a, b, at, slot)]
+        self.sizes = D.shape[1], signals, linear
+        self._from: dict[int, _Product] = {}
+
+    def of(self, t: int) -> _Product:
+        """The images from ``t`` on; kept, as kernels are given its address."""
+        if t not in self._from:
+            L, D, x, a, b, at, slot = self.arrays
+            each = L, D, x, a[t:], b[t:], at[t:], slot
+            self._from[t] = _Product(*(v.data_ptr() for v in each), *self.sizes)
+        return self._from[t]
+
+    @staticmethod
+    def serves(kind: str) -> bool:
+        return hasattr(series_library(kind), f"mrlang_{kind}_series_products")
+
+
 class _Problem(ctypes.Structure):
     """``Samples`` in runtime/series.h."""
 
