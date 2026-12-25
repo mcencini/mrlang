@@ -140,6 +140,22 @@ gap marked "?" has never been measured.
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | on a processor none, and up to twice as fast for random lines. A40: ahead everywhere since 2026-12-25; the rotations of `ShotSense` and its derivatives by the pose are still by hand | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
+### What still runs by hand
+
+State of 2026-12-25, by how often a reconstruction runs it. "Where the compiler has one too"
+means that a rule can be broken; the others have no counterpart to be compared with.
+
+| Kernel | Runs | The compiler's | Time and memory, by hand / compiler |
+| --- | --- | --- | --- |
+| short matrices along an axis on a card (PyTorch's product: ramps, field maps in EPI) | every iteration of EPI with ramps or field maps | `LowerMatrix.cpp`, `card=true` | 310 points 0.71 ms, 46 MiB / 0.76, 0 on an A40; 496 points 1.5, 88 / 3.5, 0, repaired since and not timed (PR 123) |
+| rotations inside `ShotSense` (`k_shear`) | every iteration with motion | `turns.cuh` | three shots 16.9 ms / 14.6, the same memory. The compiler's does all five shears, also those that move nothing: a turn about one axis needs three |
+| `sampled.*`: samples in and out of the grid | `A` and `A.H`, once a solve | the normal's mask, inside the transform | not compared: one pass over the grid beside a transform's four to six |
+| steps of the solvers (`solvers.h`) | every iteration | sums inside a kernel's last store | level where both exist |
+| low rank, networks, iGROG, sweeps of Bloch and extended phase graphs, gridding (cuFINUFFT, FINUFFT) | as asked | none | eigenvalues of small matrices, convolutions by cuDNN, table look-ups and recursions in time: building blocks, not products of operators |
+
+Next, then: the matrices on a card (with PR 123), rotations that leave out still shears, and
+gather and scatter in the transform's last and first pass.
+
 ### Large EPI, GRAPPA and slice GRAPPA
 
 A matrix along an axis (`mri.mix`) is written by `mri-lower-matrix`
