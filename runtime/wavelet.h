@@ -51,6 +51,10 @@ struct Bank { // low-pass, then high-pass filter, `taps` each
   float f[2 * MAX_TAPS];
 };
 
+/// Entry k or k + 1.  A filter read at a place that is only known at run time is
+/// copied to the thread's stack first, and that is memory of the card.
+MRLANG_HD float tap(const Bank &bank, int k, int odd) { return odd ? bank.f[k + 1] : bank.f[k]; }
+
 MRLANG_HD int band(int n, int taps, int mode) {
   return mode & PERIODIC ? n / 2 : (n + taps - 1) / 2;
 }
@@ -82,9 +86,10 @@ MRLANG_TEAM void synthesis(const Team &team, const T *low, const T *high, int n,
   const int m = band(n, TAPS, mode);
   auto outside = [&](int i) {
     T sum{};
-    for (int j = i < 0 ? 0 : i / 2; j < m && 2 * j + 1 - i < TAPS; ++j) {
-      const int r = 2 * j + 1 - i;
-      sum = sum + bank.f[r] * low[j] + bank.f[TAPS + r] * high[j];
+    for (int r = 0; r < TAPS; ++r) { // r = 2 j + 1 - i
+      const int j = (i + r - 1) / 2;
+      if ((i + r) % 2 && i + r > 0 && j < m)
+        sum = sum + bank.f[r] * low[j] + bank.f[TAPS + r] * high[j];
     }
     return sum;
   };
@@ -93,7 +98,7 @@ MRLANG_TEAM void synthesis(const Team &team, const T *low, const T *high, int n,
     const int first = i / 2, odd = 1 - i % 2;
     for (int q = 0; q < TAPS / 2; ++q) {
       const int j = first + q < m ? first + q : first + q - m; // m: periodic
-      sum = sum + bank.f[2 * q + odd] * low[j] + bank.f[TAPS + 2 * q + odd] * high[j];
+      sum = sum + tap(bank, 2 * q, odd) * low[j] + tap(bank, TAPS + 2 * q, odd) * high[j];
     }
     if (mode & MIRROR) {
       if (i < TAPS)

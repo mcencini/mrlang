@@ -722,6 +722,9 @@ def kernel(
             raise
     if fn is not None:
         fn.restype = None
+    if not double and kind == "cuda" and "mri.dwt" in text and "mri.fft" not in text:
+        # Whole levels at once (runtime/cuda/lines/wavelet.cuh), always the faster way.
+        return _line_kernel(text, fn) or fn
     if double or not ("mri.fft" in text or "mri.fold" in text):
         return fn
     # A form with a centred transform has a line kernel in its even

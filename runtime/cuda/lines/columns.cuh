@@ -277,10 +277,13 @@ struct ColumnsOut {
 
 /* T lines along the second axis side by side: block b of row `by` of the first,
  * which its transform has left in its own order (`first`). */
-MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, Length l, const cplx* table, unsigned T, cplx* smem,
+template <class L>
+MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L l, const cplx* table, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
-	const unsigned P = l.P, Q = T + 1;
+	const unsigned P = l.P;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const size_t nx = f.n[2], x0 = bx * T;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 	cplx* lines = work + by * P * nx + x0;
@@ -293,7 +296,7 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, P, tid, nthreads);
+	forward(tile, Q, T, l, turns, P, tid, nthreads);
 
 	const float* row = f.weights + order(first, (unsigned)by) * f.apart[0] + x0 * f.apart[2];
 	const float scale = 1.f / ((float)P * (float)first.P);
@@ -308,7 +311,7 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 	}
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, P, tid, nthreads);
+	inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
 	for (unsigned k = tid; k < P * T; k += nthreads) {
 
@@ -322,7 +325,8 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 
 #ifdef __CUDACC__
 
-static __global__ void columned_kernel(Columned f, cplx* work, Length first, Length l, const cplx* table, unsigned T)
+template <class L>
+static __global__ MRLANG_REGISTERS(L) void columned_kernel(Columned f, cplx* work, Length first, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	columned_block(f, work, first, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -330,15 +334,16 @@ static __global__ void columned_kernel(Columned f, cplx* work, Length first, Len
 
 inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
 {
-	static const Room room = room_of(columned_kernel);
-	const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room);
+	return by_length(l, [&] (auto l) {
 
-	if (0 != b.lines)
-		T = b.lines;
+		static const Room room = room_of(columned_kernel<decltype(l)>);
+		const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room);
+		const unsigned lines = (0 != b.lines) ? b.lines : T;
 
-	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0]);
-	columned_kernel<<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
-	return cudaSuccess == cudaGetLastError();
+		dim3 grid((unsigned)((f.n[2] + lines - 1) / lines), (unsigned)f.n[0]);
+		columned_kernel<decltype(l)><<<grid, b.threads, shared_of(l.P, lines), stream()>>>(f, work, first, l, twiddles(l.P), lines);
+		return cudaSuccess == cudaGetLastError();
+	});
 }
 
 template <class Op>

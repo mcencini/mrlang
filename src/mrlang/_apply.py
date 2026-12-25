@@ -239,37 +239,6 @@ def _parts(
     return found
 
 
-def _wavelets(factors: list) -> list:
-    """``factors`` with the steps of each ``mr.Wavelet`` as one, where the card's
-    module does all axes of a level in one pass."""
-    from ._linop import Dwt, _Adjoint
-    from ._priors import Wavelet
-
-    out, i = [], 0
-    while i < len(factors):
-        f = factors[i]
-        back = isinstance(f, _Adjoint)
-        step = f.op if back else f
-        whole = Wavelet.at_once(step) if isinstance(step, Dwt) else None
-        if whole is None:
-            out.append(f)
-            i += 1
-            continue
-        run = factors[i : i + len(whole.steps)]
-        plain = [g.op if isinstance(g, _Adjoint) else g for g in run]
-        alike = all(isinstance(g, _Adjoint) == back for g in run)
-        order = [getattr(g, "place", -1) for g in plain]
-        want = list(range(len(whole.steps)))
-        same = all(getattr(g, "_on", None) is step._on for g in plain)
-        if not (alike and same and order == (want if back else want[::-1])):
-            out.append(f)
-            i += 1
-            continue
-        out.append(whole.H if back else whole)
-        i += len(run)
-    return out
-
-
 def _plan(
     op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
@@ -289,8 +258,6 @@ def _plan(
             "after the other, cut where the least lies between them",
         )
         return cache[device]
-    if kind == "cuda" and dtype == torch.complex64:
-        factors = _wavelets(factors)
     if any(_native(f) for f in factors):
         # Library transforms (the NUFFT) are steps of their own; the compiled
         # factors between them are planned, and fused, as usual.

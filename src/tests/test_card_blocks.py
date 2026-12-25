@@ -116,7 +116,9 @@ def test_blocks_do_not_change_the_answer(kind, length, card):
         assert 0 == card.mrlang_lines_blocks(*launch, threads, given)
         assert torch.equal(drive(card, kind, rows, length, x, w), by_rule)
         side = 3 if kind == MIXED else lines
-        assert ran(card)[:2] == (threads, 8 * length * (side + 2))
+        # The table's free places have room beside sixteen lines only where it is added.
+        free = length // 16 if side == 16 else 0
+        assert ran(card)[:2] == (threads, 8 * (length * (side + 2) + free))
     assert wants(card) == []
 
 

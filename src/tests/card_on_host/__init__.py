@@ -18,10 +18,7 @@ def build(name: str, out: pathlib.Path):
     return getattr(library(name, out), f"mrlang_cuda_{name}")
 
 
-def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
-    """``runtime/cuda/{name}.cu``, or a header there, with everything it exports."""
-    file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
-    text = file.read_text()
+def _launched(text: str) -> str:
     text, launches = re.subn(
         r"(k_\w+(?:<[^;]*?>)?)\s*<<<(.*?)>>>\((.*?)\);",
         r"launch(\2, [&] { \1(\3); });",
@@ -30,7 +27,17 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     )
     assert launches
     # Shared memory of a size that the launch says: one block runs at a time.
-    text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[8192]", text)
+    text = re.sub(r"extern (__shared__ .*?char.*?)\[\]", r"\1[1 << 18]", text)
+    return re.sub(r"extern (__shared__ .*?)\[\]", r"\1[8192]", text)
+
+
+def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
+    """``runtime/cuda/{name}.cu``, or a header there, with everything it exports."""
+    file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
+    text = file.read_text()
+    shared = RUNTIME / "cuda" / "levels.cuh"  # it launches too
+    text = text.replace('#include "levels.cuh"', shared.read_text())
+    text = _launched(text)
     text = text.replace('#include "../', f'#include "{RUNTIME}/')
     text = text.replace('#include "fitted.h"', f'#include "{RUNTIME}/cuda/fitted.h"')
     source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
@@ -60,10 +67,14 @@ def lines(out: pathlib.Path, *units: pathlib.Path) -> ctypes.CDLL:
         # One block runs at a time; 48 KiB is what one may hold (lines.cuh).
         text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[49152]", text)
         (folder / file.name).write_text(text)
+    levels = (RUNTIME / "cuda" / "levels.cuh").read_text()
+    levels = _launched(levels.replace('"../', f'"{RUNTIME}/'))
+    (out / "levels.cuh").write_text(levels)
     built = out / "lines_on_host.so"
     sources = [
         folder / "support.cu",
         folder / "trial.cu",
+        folder / "wavelet.cu",
         *(folder / u.name for u in units),
     ]
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
