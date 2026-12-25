@@ -1,5 +1,6 @@
 # After tuning.sh: the changes made on top of PR 90 (this branch), on the A40.
 # ~/mrlang-a40/tuning/     as tuning.sh left it (PR 90's merge commit and its libraries)
+#   src/tests/conftest.py  that of this branch (it reads MRLANG_TEST_WISDOM)
 #   next/                  copy of src/mrlang/_kernels/ with the kernels, models, runtime, lines and rigid
 #                          _cuda.so of the pull request (its CI artifacts) in their place
 # One variant a process; every line gives time and whole-card peak together.
@@ -20,6 +21,9 @@ bench() { # way, output, command.  The card's memory is watched while the lock i
 
 # 1. Right answers first; stop and report if one fails.
 way next; ( cd src; run python -m pytest -q -p no:cacheprovider tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py tests/test_joint.py ) > $O/tests.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
+# The same with the blocks found on this card.
+( cd src; MRLANG_TEST_WISDOM=$O/wisdom-tests.json run python -m pytest -q -p no:cacheprovider tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py ) > $O/tests-found.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
+head -c 4000 $O/wisdom-tests.json >> $O/tests-found.txt
 
 # 2. The line transform: flat images at ten lengths, then volumes.
 export MRLANG_LINES=1

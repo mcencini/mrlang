@@ -12,7 +12,7 @@ run() { flock ~/a40.lock timeout 900 "$@"; }
 
 # 1. Right answers first. If this fails, stop and report.
 ( cd src; MRLANG_WISDOM=0 run python -m pytest -q -p no:cacheprovider tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py tests/test_joint.py ) > $O/tests-rule.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
-( cd src; MRLANG_WISDOM=$O/wisdom-tests.json run python -m pytest -q -p no:cacheprovider tests/test_frontend.py -k "line or cartesian or shared" ) > $O/tests-found.txt 2>&1
+( cd src; MRLANG_TEST_WISDOM=$O/wisdom-tests.json run python -m pytest -q -p no:cacheprovider tests/test_frontend.py -k "line or cartesian or shared" ) > $O/tests-found.txt 2>&1
 
 way() { # name: old libraries, new ones by the rule, new ones with blocks found here
   unset MRLANG_KERNELS; export MRLANG_WISDOM=0
