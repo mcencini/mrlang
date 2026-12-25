@@ -340,6 +340,18 @@ class Voxelwise:
     ``cg_iters`` products each. ``rho`` is the weight that couples its two halves, in
     units of the images' energy per voxel; any gives the same solution. Holds the
     matrices' factors in bfloat16, 12 bytes a voxel for three parameters.
+
+    Its maps are not those of BART's ``moba``.  That, as ``irgnm`` without this,
+    stops ``fista`` while T2, and T1 where it is short, still move; this gets
+    closer to the solution of the same problem.  Where the model fits the data
+    that is closer to the truth.  Where it does not, stopping early hides it: in
+    BART's scan of the NIST phantom the tube with a T1 of 196 ms reads 220 ms by
+    ``fista`` and 159 ms by this.  3000 more steps of ``fista`` make the objective
+    0.5 % smaller and lead it to 156 ms, too; on data simulated from known maps
+    of the same phantom this finds them.  Leave it out to compare with BART.
+
+    More ``iters`` are not always better: from a start far away they can follow
+    the first, wrong linear steps too far and end at a T1 without bounds.
     """
 
     def __init__(self, rho: float = 0.02, iters: int = 5, cg_iters: int = 3) -> None:

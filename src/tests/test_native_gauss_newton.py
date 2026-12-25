@@ -284,15 +284,17 @@ def test_irgnm_of_a_series_with_an_encoding_per_image(device, sparse, monkeypatc
     y = F(x0 + torch.cat([0.1 * away[:3].real, 30 * away[3:].roll(1, -1)]))
     # Pulled to where it starts: towards zero the steps leave the solution, and what
     # is rounded differs by 1e-4 to 1e-1 at the end, more so with many threads.
+    # Here data off by 1e-7, or another number of threads, move the maps by 1e-4
+    # to 6e-4 and the coils by 2e-6.
     how = {"iters": 4, "cg_iters": 15, "alpha": 0.01, "alpha_min": 1e-3, "xref": x0}
-    close = 1e-4 if device == "cpu" else 5e-4  # 2e-7 on a processor, 1.02e-4 on an A40
+    limits = 1e-3, 2e-5 if device == "cpu" else 5e-4
     if sparse:
-        how["alpha"], close = 1.0, 2e-3
+        how["alpha"], limits = 1.0, (2e-3, 2e-3)
         del how["xref"]
         P = mr.priors
         how["prior"] = P.Parts((3, P.L1(0.05, joint_axes=0)), (G.pages, None))
     x, want = both(lambda: mr.irgnm(F, y, x0, **how), monkeypatch)
-    for part in (slice(3), slice(3, None)):
+    for part, close in zip((slice(3), slice(3, None)), limits, strict=True):
         assert rel(x[part], want[part]) < close
         assert rel(want[part], x0[part]) > 3e-3
 
