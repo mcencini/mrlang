@@ -349,7 +349,9 @@ class Voxelwise:
     After so few iterations the prior has not yet taken the noise out of the maps,
     which is what products alone do soon.  So ``mr.irgnm`` makes its last step with
     ``fista``, of at most ``last`` iterations (0: like the others): in BART's
-    IR-FLASH example T1 is then 0.8 % from where long runs end, and 1.9 % without.
+    IR-FLASH example T1 is then 0.8 % from where long runs end, and 1.9 % without;
+    in its scan of the NIST phantom 150 leave half the noise in T1 that 40 do.  In
+    volumes of a few hundred spokes an image it gained nothing for 40 % more time.
     A fit that is differentiated ends like it began.
 
     Its maps are not those of BART's ``moba``.  That, as ``irgnm`` without this,
@@ -357,9 +359,8 @@ class Voxelwise:
     closer to the solution of the same problem.  Where the model fits the data
     that is closer to the truth.  Where it does not, stopping early hides it: in
     BART's scan of the NIST phantom the tube whose T1 is 310 +- 6 ms reads 293 ms
-    by ``fista`` and 274 ms by this, that of 139 +- 21 ms 211 and 142 ms.  3000
-    more steps of ``fista`` make the objective 0.5 % smaller and lead it to 288
-    and 133 ms.  From data simulated from known maps of the same phantom this finds
+    by ``fista`` and 270 ms by this, that of 139 +- 21 ms 211 and 141 ms.  3000
+    more steps of ``fista`` lead it to 288 and 133 ms.  From data simulated from known maps of the same phantom this finds
     such T1 within 9 %.  Leave it out to compare with BART.
 
     More ``iters`` are not always better: from a start far away they can follow
