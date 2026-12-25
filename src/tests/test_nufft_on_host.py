@@ -28,7 +28,8 @@ class Points(ctypes.Structure):
         *((n, ctypes.c_int) for n in ("per", "blocks")),
         *((n, ctypes.c_int64) for n in ("count", "grid")),
         *((n, ctypes.c_float) for n in ("sigma", "beta")),
-        ("at", Arrays),
+        ("places", ctypes.c_void_p),
+        ("turn", ctypes.c_float * 3),
         *((n, ctypes.c_void_p) for n in "order first held bin_of block_of".split()),
     ]
 
@@ -65,7 +66,7 @@ def filled(kind, **values):
             v = v.ctypes.data
         elif isinstance(v, list | tuple):
             v = [pointer(u) if isinstance(u, np.ndarray) else u for u in v]
-            v = (Arrays if name in ("at", "kernel") else Three)(*v)
+            v = (Arrays if name == "kernel" else Three)(*v)
         setattr(s, name, v)
     return s
 
@@ -128,7 +129,11 @@ class Plan:
             grid=self.grid,
             sigma=sigma,
             beta=beta,
-            at=[*(x.astype(np.float32) for x in k), None, None][:3],
+            # In units of the grid, side by side, and what makes radians of them.
+            places=np.stack(
+                [x * n / (2 * np.pi) for x, n in zip(k, modes, strict=True)], -1
+            ).astype(np.float32),
+            turn=(ctypes.c_float * 3)(*(2 * np.pi / n for n in modes)),
             **{n: v.astype(np.int32) for n, v in integers.items()},
         )
         # The kernel's transform, by a fine sum over its width.
@@ -339,6 +344,18 @@ class Library:
         self.exact = plan.exact()
         self.calls = []
 
+    plans, there = 0, False
+
+    def mrlang_cuda_nufft_planned(self, handle):
+        return self.there
+
+    def mrlang_cuda_nufft_plan(self, handle, room, stream):
+        self.plans, self.there = self.plans + 1, True
+        return 0
+
+    def mrlang_cuda_nufft_release(self, handle):
+        self.there = False
+
     def mrlang_cuda_nufft_room(self, handle, how):
         return 64
 
@@ -397,6 +414,8 @@ def test_what_the_card_is_asked_for(rank, weighted, monkeypatch):
     lib = Library(Plan(spatial[::-1], k))
     monkeypatch.setattr(A._points, "kind", "cuda")
     monkeypatch.setattr(A._points, "lib", lib)
+    monkeypatch.setattr(A._points, "places", traj.clone(), raising=False)
+    monkeypatch.setattr(A._points, "version", A._points.places._version, raising=False)
     monkeypatch.setattr(A._points, "_apply", lib.mrlang_cuda_nufft_apply)
     monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
     stream = types.SimpleNamespace(cuda_stream=0)
@@ -410,3 +429,8 @@ def test_what_the_card_is_asked_for(rank, weighted, monkeypatch):
     assert off(back.numpy(), adjoint.numpy()) < 1e-5
     assert off(A.H._apply_native(y).numpy(), alone.numpy()) < 1e-5
     assert off(A._apply_native(C(x)).numpy(), forward.numpy()) < 1e-5
+    # One plan so far, and another once the trajectory has been written to.
+    assert lib.plans == 1 and A._points.radians is None
+    A._points.places.mul_(1.0)
+    A._apply_native(C(x))
+    assert lib.plans == 2

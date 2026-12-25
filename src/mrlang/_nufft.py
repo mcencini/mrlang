@@ -87,13 +87,19 @@ class _Points:
         self.lib = lib = nufft_library(kind)
         ndim = len(spatial)
         k = traj.detach().reshape(-1, ndim).to(torch.float32)
-        # Grid units (kx, ky[, kz]) to radians per pixel; x is the last image axis.
-        sizes = tuple(reversed(spatial))
-        self.comps = [
-            (k[:, i] * (2 * math.pi / sizes[i])).contiguous() for i in range(ndim)
-        ]  # kept alive
+        sizes = tuple(reversed(spatial))  # x is the last image axis
         modes = (ctypes.c_int64 * 3)(*sizes, *([1] * (3 - ndim)))
-        ptrs = [ctypes.c_void_p(c.data_ptr()) for c in self.comps] + [None] * (3 - ndim)
+        if kind == "cuda":
+            #: Read where it is, in grid units (kx, ky[, kz]); and what cuFINUFFT
+            #: goes on reading in a form of its own, if its kernels are used.
+            self.places, self.radians = k.contiguous(), None
+            self.version = self.places._version
+            ptrs = [ctypes.c_void_p(self.places.data_ptr())]
+        else:  # copied by the library, in radians per pixel
+            comps = [
+                (k[:, i] * (2 * math.pi / sizes[i])).contiguous() for i in range(ndim)
+            ]
+            ptrs = [ctypes.c_void_p(c.data_ptr()) for c in comps] + [None] * (3 - ndim)
         self.count = k.shape[0]
         self._apply = getattr(lib, f"mrlang_{kind}_nufft_apply")
         self._error = getattr(lib, f"mrlang_{kind}_nufft_last_error")
@@ -166,6 +172,7 @@ class _Points:
             return
         with torch.cuda.device(self.device):
             how.stream = torch.cuda.current_stream().cuda_stream
+            self._plan(how.stream)
             size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
             if size < 0:
                 raise RuntimeError(self._error().decode())
@@ -176,9 +183,27 @@ class _Points:
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
 
+    def _plan(self, stream) -> None:
+        """The samples in order, if they are not or have moved since."""
+        if self.version != self.places._version:
+            self.release()
+            self.version = self.places._version
+        if self.lib.mrlang_cuda_nufft_planned(self.handle):
+            return
+        room = self._room()
+        kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room.data_ptr(), stream)
+        if kept < 0:
+            raise RuntimeError(self._error().decode())
+        self.radians = room if kept else None
+
+    def _room(self) -> torch.Tensor:
+        """For the coordinates as cuFINUFFT sorts them, an axis after the other."""
+        return torch.empty_like(self.places)
+
     def release(self) -> None:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
+            self.radians = None
 
     def take(self, other: _Points) -> int:
         """Take the plans of ``other``, pointed at these samples: the number
@@ -189,7 +214,14 @@ class _Points:
             return 0
         if self.kind == "cuda":
             with torch.cuda.device(self.device):
-                return int(take(self.handle, other.handle))
+                stream = torch.cuda.current_stream().cuda_stream
+                room = self._room()
+                taken = take(self.handle, other.handle, room.data_ptr(), stream)
+                if taken:
+                    # Kept where cuFINUFFT goes on reading it.
+                    kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, stream)
+                    self.radians, other.radians = room if kept else None, None
+                return int(taken)
         return int(take(self.handle, other.handle))
 
 

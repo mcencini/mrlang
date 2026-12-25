@@ -51,7 +51,8 @@ struct Points {
   int blocks;           // of them
   int64_t count, grid;  // samples; points of the fine grid
   float sigma, beta;    // upsampling; the kernel's shape
-  const float *at[3];   // coordinates, radians per pixel
+  const float *places;  // the trajectory as the user has it: count x dim, kx first
+  float turn[3];        // to radians per pixel
   const int *order;     // samples sorted by bin
   const int *first, *held; // a bin's first place in `order`, and how many it has
   const int *bin_of, *block_of; // a block's bin; a bin's first block
@@ -74,6 +75,13 @@ template <class T> __device__ inline T read(const T *p) { return *p; }
 
 __device__ __forceinline__ cx times(cx a, cx b) {
   return {a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
+}
+
+// A coordinate in radians per pixel, rounded alike where the samples are sorted
+// (`k_radians`, nufft_sense.cu) and where they are used.  The three lie side by
+// side: cuFINUFFT's arrays, one an axis, would be a copy, read in three places.
+__device__ __forceinline__ float radians(const Points &p, int64_t j, int d) {
+  return read(p.places + p.dim * j + d) * p.turn[d];
 }
 
 // A coordinate on the fine grid, in [0, n) (`fold_rescale`).
@@ -115,7 +123,7 @@ __device__ __forceinline__ void around(const Points &p, int j, float (&ker)[3][w
     ker[d][0] = 1.f;
     if (d >= dim)
       continue;
-    const float at = placed(read(p.at[d] + j), p.fine[d]);
+    const float at = placed(radians(p, j, d), p.fine[d]);
     start[d] = (int)ceilf(at - w * 0.5f);
     kernel<w>(ker[d], (float)start[d] - at, p.sigma, p.beta);
   }
