@@ -64,6 +64,7 @@ class Way(ctypes.Structure):
 
 def main():
     cuda, rtc = ctypes.CDLL("libcuda.so.1"), fold_reads.library("nvrtc")
+    torch.zeros(1, device="cuda")  # PyTorch opens the card, which the kernels need
     run = fold_reads.Kernels(cuda, fold_reads.compiled(rtc))
     processors = torch.cuda.get_device_properties(0).multi_processor_count
     for mib in (0.75, 1.5, 3, 4.5, 6, 12, 48, 768):  # of all arrays of a way together
