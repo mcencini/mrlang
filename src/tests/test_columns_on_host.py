@@ -1,0 +1,140 @@
+"""A normal operator whose pattern is alike along the readout, a few places of it
+at a time through all coils (runtime/cuda/lines/columns.cuh)."""
+
+import pathlib
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _cost, _layout, _runtime
+from mrlang._apply import MissingKernel, _memref
+from mrlang._coils import CoilKernels, Made, kernels_to_maps
+from mrlang._linop import FFT, resolved
+from test_frontend import _host_line_kernel
+
+KEEP = 6  # mrlang_lines_tune
+SHAPES = [(6, 10, 40), (5, 9, 21), (2, 12, 7)]
+LANES = pathlib.Path(__file__).with_name("lanes_on_host.h")
+#: What it is compiled for: a processor, or a card, whose blocks are run by one
+#: thread, or by as many as a card has, which meet where a card's do.
+WAYS = {
+    "processor": (["MRLANG_LINES_LIBRARY"], ()),
+    "card": ([], ()),
+    "a thread a place": ([], ("-include", str(LANES), "-pthread")),
+}
+
+
+def cplx(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+
+def lines(shape, seed=3):
+    g = torch.Generator().manual_seed(seed)
+    return (torch.rand(*shape[:2], 1, generator=g) < 0.4).float()
+
+
+def _rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("storage", [None, torch.bfloat16], ids=["full", "pairs"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_kernel_is_the_product(shape, storage, way, tmp_path):
+    maps, w = cplx(3, *shape), 0.2 + lines(shape)
+    C = mr.Coils(maps, shape, storage=storage)
+    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    A = C.H @ F.H @ _layout._Lines(w, C.oshape) @ F @ C
+    made = _host_line_kernel(A, tmp_path, *WAYS[way])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = [a for v in weights for a in _memref(resolved(v))]
+    x = cplx(*shape, seed=1)
+    if storage is not None:  # as the maps are in half precision
+        half = torch.view_as_real(maps).to(storage).to(torch.float32)
+        maps = torch.view_as_complex(half)
+    k = torch.fft.fft2((maps * x).to(torch.complex128), dim=(1, 2)) * w
+    want = (maps.conj() * torch.fft.ifft2(k, dim=(1, 2))).sum(0)
+
+    y = torch.full(shape, 7 + 0j)
+    if way != "processor" and shape[0] % 2:  # a length that a card leaves alone
+        assert fn(*_memref(x), *given, *_memref(y)) == 1
+        assert torch.equal(y, torch.full(shape, 7 + 0j))
+        return
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6
+    # Added to what is there, and over its own input.
+    there, tune = cplx(*shape, seed=6), fn.library.mrlang_lines_tune
+    y = there.clone()
+    assert tune(KEEP, 1) == 0
+    try:
+        assert fn(*_memref(x), *given, *_memref(y)) == 0
+    finally:
+        assert tune(KEEP, 0) == 1
+    assert _rel(y, there + want) < 1e-6
+    # Which a card's kernel cannot: it says so and writes nothing.
+    kept = x.clone()
+    if way != "processor":
+        assert fn(*_memref(x), *given, *_memref(x)) == 1 and torch.equal(x, kept)
+        return
+    assert fn(*_memref(x), *given, *_memref(x)) == 0
+    assert _rel(x, want) < 1e-6
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["alone", "scaled"])
+@pytest.mark.parametrize("shape", [(6, 10, 40), (5, 9, 21), (6, 6, 6)])
+def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
+    """Of k-space kernels, a piece at a time: against the maps they stand for."""
+    kernels, w = cplx(3, 4, 5, 6), 0.2 + lines(shape)
+    scale = lines((*shape[:2], 1), seed=5) + 0.5 * torch.ones(shape) if scaled else None
+    C = Made(CoilKernels(kernels, shape, 2.0, scale))
+    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    A = C.H @ F.H @ _layout._Lines(w, C.oshape) @ F @ C
+    if scaled:
+        S = mr.Diagonal(scale)
+        A = S @ A @ S
+    made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    maps, x = kernels_to_maps(kernels, shape, None, 2.0, scale), cplx(*shape, seed=1)
+    k = torch.fft.fft2((maps * x).to(torch.complex128), dim=(1, 2)) * w
+    want = (maps.conj() * torch.fft.ifft2(k, dim=(1, 2))).sum(0)
+    given = [a for v in weights for a in _memref(resolved(v))]
+    y = torch.full(shape, 7 + 0j)
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6
+
+
+@pytest.mark.parametrize("shape", SHAPES[:2])
+def test_a_large_volume_takes_it_and_agrees(shape, monkeypatch):
+    A = mr.Sense(cplx(3, *shape), mask=lines(shape))
+    x, cpu = cplx(*shape, seed=1), torch.device("cpu")
+    want = A.H(A(x))
+    # A library built before this kernel leaves the operator as it is.
+    monkeypatch.setattr(_runtime, "line_kernel", lambda *a, **k: True)
+    monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
+    assert _layout.columns(A.N, cpu) is None  # small: whole transforms
+    monkeypatch.setattr(_cost, "columned", lambda *a: True)
+    made = _layout.columns(A.N, cpu)
+    assert (
+        made is not None and [type(f).__name__ for f in made._factors()][2] == "_Lines"
+    )
+    # Not where the pattern changes along the readout, nor on a card that has no
+    # such kernel.
+    whole = (torch.rand(shape) < 0.5).float()
+    assert _layout.columns(mr.Sense(cplx(3, *shape), mask=whole).N, cpu) is None
+    assert _layout.columns(A.N, torch.device("cuda")) is None
+    try:
+        got = made(x)
+    except MissingKernel:
+        pytest.skip("lines_cpu without this form (tools/build_lines.py)")
+    assert _rel(got, want) < 1e-6
+
+
+def test_what_is_worth_it():
+    assert _cost.columned(12, (32, 432, 496)) and _cost.columned(8, (192, 192, 192))
+    assert not _cost.columned(12, (32, 432, 496), card=True)
+    assert not _cost.columned(8, (40, 64, 64)) and not _cost.columned(1, (64, 64, 64))

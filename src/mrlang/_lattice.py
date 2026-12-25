@@ -461,6 +461,8 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
         return op
     if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
         return op
+    if getattr(op, "_refilled", False):
+        return op  # the pattern of the next frame need not be this regular one
     key = "short", device
     if key not in op._kept:
         from . import _layout  # made on top of this module
@@ -470,6 +472,7 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
                 _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
                 or _shortened(op, device)
+                or _layout.columns(op, device)
             )
             some = _on_lines(made or op)
             if some is not None and made is not None:

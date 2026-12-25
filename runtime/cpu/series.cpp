@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <omp.h>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -14,6 +15,8 @@ using namespace mrlang_series;
 namespace {
 
 constexpr int N = 256; // voxels at a time
+
+const Product &product(const Problem &p) { return *static_cast<const Product *>(p.w); }
 
 template <class W> void run(const Problem &p, const cx *in, cx *out) {
   // By voxels and not by images, as what is gathered is a sum over those.
@@ -54,6 +57,13 @@ Wide load(const Half *from) {
   return load(x);
 }
 
+struct Side { // LANES voxels side by side
+  using Many = Lane;
+  Lane operator()(const cx *from) const { return load(from); }
+  Wide operator()(const float *from) const { return load(from); }
+  Lane all(cx a) const { return {Wide{} + a.x, Wide{} + a.y}; }
+};
+
 void onto(cx *to, Lane a, int skip) {
   if (skip) { // columns of another thread's
     for (int i = skip; i < LANES; ++i)
@@ -62,6 +72,29 @@ void onto(cx *to, Lane a, int skip) {
   }
   for (int i = 0; i < LANES; ++i)
     to[i].x += a.x[i], to[i].y += a.y[i];
+}
+
+/// The pass of a Product, by voxels as `run`.
+void run_product(const Problem &p, const cx *in, cx *out) {
+  const Product &f = product(p);
+  const auto store = [](cx *to, Lane a) {
+    for (int i = 0; i < LANES; ++i)
+      to[i] = {a.x[i], a.y[i]};
+  };
+  const auto more = [](cx *to, Lane a) { onto(to, a, 0); };
+  const auto one = [](cx *to, cx a) { *to = a; };
+  const auto one_more = [](cx *to, cx a) { add(*to, a); };
+#pragma omp parallel for schedule(static)
+  for (int64_t b = 0; b < (p.voxels + N - 1) / N; ++b) {
+    const int64_t end = std::min<int64_t>((b + 1) * N, p.voxels);
+    for (int64_t t = 0; t < p.frames; ++t) {
+      int64_t v = b * N;
+      for (; v + LANES <= end; v += LANES)
+        p.gather ? gather(f, p, in, out, t, v, Side{}, more) : images(f, p, in, out, t, v, Side{}, store);
+      for (; v < end; ++v)
+        p.gather ? gather(f, p, in, out, t, v, One{}, one_more) : images(f, p, in, out, t, v, One{}, one);
+    }
+  }
 }
 
 /// The sum over the lanes, by halves.
@@ -145,15 +178,16 @@ constexpr int64_t TOGETHER = 16; // images whose samples are held at a time
 /// LANES columns of an image, those from `done` on: the last ones of an image
 /// overlap others where the columns are no multiple.
 template <class W, int WIDTH> struct Columns {
+  static constexpr bool PRODUCTS = std::is_same_v<W, Product>;
   const Samples &q;
   const Problem &p = q.p;
   Lane *mem, *phase = mem, *image = phase + q.samples, *a = image + q.rows, *b = a + q.grid;
-  Lane *grid = b + q.grid;
+  Lane *grid = b + q.grid, *signal = grid + q.grid + q.width;
   int64_t t, x;
   int skip; // the lanes that another batch has
   Wide on;
 
-  static size_t size(const Samples &q) { return q.samples + q.rows + 3 * q.grid + q.width; }
+  static size_t size(const Samples &q) { return q.samples + (1 + PRODUCTS) * q.rows + 3 * q.grid + q.width; }
 
   void at(int64_t frame, int64_t b) {
     t = frame, x = std::min(b * LANES, q.columns - LANES);
@@ -168,24 +202,35 @@ template <class W, int WIDTH> struct Columns {
   int64_t place(int64_t y) const { return y -= q.rows / 2, y < 0 ? y + q.grid : y; }
   const W *w(int64_t m) const { return static_cast<const W *>(p.w) + (t * p.maps + m) * p.voxels + x; }
 
+  /// The signal in row y; that of a Product is made once for all coils.
+  bool known() const { return !PRODUCTS && !p.s; }
+  Lane seen(int64_t y) const { return PRODUCTS ? signal[y] : load(p.s + t * p.voxels + y * q.columns + x); }
+  void signals() {
+    if constexpr (PRODUCTS)
+      for (int64_t y = 0; y < q.rows; ++y)
+        signal[y] = Factors(product(p), p, t).signal(y * q.columns + x, Side{});
+  }
+
   void there(const cx *z, cx *d) {
     const int64_t nx = q.columns, L = q.grid;
     for (int64_t y = 0; y < q.rows; ++y) {
       Lane sum{};
-      for (int64_t m = 0; m < p.maps; ++m)
-        sum = sum + load(w(m) + y * nx) * load(z + m * p.voxels + y * nx + x);
-      if (!p.s)
+      if constexpr (PRODUCTS)
+        Factors(product(p), p, t).both(z, y * nx + x, Side{}, signal[y], sum);
+      else
+        for (int64_t m = 0; m < p.maps; ++m)
+          sum = sum + load(w(m) + y * nx) * load(z + m * p.voxels + y * nx + x);
+      if (known())
         sum = load(z + t * p.voxels + y * nx + x);
       image[y] = (q.roll[y] * on) * sum;
     }
     for (int64_t c = 0; c < p.coils; ++c, d += q.samples) {
       const cx *S = p.S + c * p.voxels + x, *k = z + (p.maps + c) * p.voxels + x;
-      const cx *s = p.s + t * p.voxels + x;
       std::fill(a + q.rows / 2, a + L - q.rows / 2, Lane{});
       for (int64_t y = 0; y < q.rows; ++y)
         a[place(y)] = load(S + y * nx) * image[y];
-      for (int64_t y = 0; p.s && y < q.rows; ++y)
-        a[place(y)] = a[place(y)] + (q.roll[y] * on) * (load(s + y * nx) * load(k + y * nx));
+      for (int64_t y = 0; !known() && y < q.rows; ++y)
+        a[place(y)] = a[place(y)] + (q.roll[y] * on) * (seen(y) * load(k + y * nx));
       const Lane *done = transform(a, b, L, q.turns);
       std::copy(done, done + L, grid);
       std::copy(done, done + q.width, grid + L);
@@ -202,6 +247,7 @@ template <class W, int WIDTH> struct Columns {
 
   void back(const cx *d, cx *z) {
     const int64_t nx = q.columns, L = q.grid;
+    signals();
     const float *energy = q.energy ? q.energy + t * q.samples : nullptr;
     std::fill(image, image + q.rows, Lane{});
     for (int64_t c = 0; c < p.coils; ++c, d += q.samples) {
@@ -219,20 +265,27 @@ template <class W, int WIDTH> struct Columns {
       for (int64_t i = 0; i < L; ++i) // the other sign: the parts swapped
         a[i] = {grid[i].y, grid[i].x};
       const Lane *done = transform(a, b, L, q.turns);
-      const cx *S = p.S + c * p.voxels + x, *s = p.s + t * p.voxels + x;
+      const cx *S = p.S + c * p.voxels + x;
       cx *k = z + (p.maps + c) * p.voxels + x;
       for (int64_t y = 0; y < q.rows; ++y) {
         const Lane v = done[place(y)], u = (q.roll[y] * on) * Lane{v.y, v.x};
         image[y] = image[y] + conj(load(S + y * nx)) * u;
-        if (p.s)
-          onto(k + y * nx, conj(load(s + y * nx)) * u, skip);
+        if (!known())
+          onto(k + y * nx, conj(seen(y)) * u, skip);
       }
     }
-    for (int64_t y = 0; !p.s && y < q.rows; ++y)
+    for (int64_t y = 0; known() && y < q.rows; ++y)
       onto(z + t * p.voxels + y * nx + x, image[y], skip);
-    for (int64_t m = 0; m < p.maps; ++m)
+    if constexpr (PRODUCTS) {
+      const Factors w(product(p), p, t);
       for (int64_t y = 0; y < q.rows; ++y)
-        onto(z + m * p.voxels + y * nx + x, conj(load(w(m) + y * nx)) * image[y], skip);
+        w.gather(image[y], signal[y], y * nx + x, Side{},
+                 [&](int64_t m, Lane a) { onto(z + m * p.voxels + y * nx + x, a, skip); });
+    } else {
+      for (int64_t m = 0; m < p.maps; ++m)
+        for (int64_t y = 0; y < q.rows; ++y)
+          onto(z + m * p.voxels + y * nx + x, conj(load(w(m) + y * nx)) * image[y], skip);
+    }
   }
 };
 
@@ -299,12 +352,19 @@ template <class W, int WIDTH = 5> int run(const Samples &q, const cx *in, cx *ou
 // Few samples an image, there, back or both, which then hold no samples outside.
 extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cpu_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q) {
+  if (q->p.real == PRODUCT)
+    return run<Product>(*q, in, out);
   return q->p.real ? run<Half>(*q, in, out) : run<cx>(*q, in, out);
 }
 
 // The arrays twice, as a compiled kernel takes them: a step of a solver.
 extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cpu_series(const cx *in, const cx *, cx *out, cx *, const Problem *p) {
+  if (p->real == PRODUCT)
+    return run_product(*p, in, out), 0;
   p->real ? run<Half>(*p, in, out) : run<cx>(*p, in, out);
   return 0;
 }
+
+/// Tells Python that `Product` is served.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_products() { return 1; }

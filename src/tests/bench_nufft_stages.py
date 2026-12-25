@@ -2,7 +2,7 @@
 """Where a non-uniform FFT on a card spends its time, stage by stage, and what
 other ways of making it take, each with its peak memory.
 
-    python src/tests/bench_nufft_stages.py [case=spirals|radial] [n=256|192]
+    python src/tests/bench_nufft_stages.py [case=spirals|radial|plane] [n=256|192|320]
         [ways=default,passes,...] [card=8G] [reps=10] [exact=0]
         [tolerance=1e-3,5e-4,1e-4]
 
@@ -10,6 +10,8 @@ other ways of making it take, each with its peak memory.
 kernels of 24, rank 4, 500 frames of 6 spirals of 1678 samples.
 ``case=radial`` is a kooshball of ``n^2 / 4`` spokes of ``2 n`` samples, 6 coils and no
 basis.  A forward or adjoint is then 24 or 6 transforms, a coil at a time.
+``case=plane`` is one slice: 32 coils, rank 4, 500 frames of 2 golden-angle spokes
+of ``2 n`` samples.
 
 Ways, all at the same tolerance:
     default    spreading in fixed point, the image's side as cuFFT's callbacks
@@ -34,13 +36,13 @@ import time
 
 given = dict(a.split("=", 1) for a in sys.argv[1:])
 case = given.get("case", "spirals")
-n = int(given.get("n", 256 if case == "spirals" else 192))
+n = int(given.get("n", {"spirals": 256, "radial": 192, "plane": 320}[case]))
 sys.argv = ["x", "cuda", "case=delics", f"turns={2.7 / 256 * n}"]
 
 import bench_tolerance as B
 import mrlang as mr
 import torch
-from card_memory import peak
+from card_memory import Taken, peak
 from mrlang import _stream
 from mrlang._runtime import nufft_library
 
@@ -58,7 +60,33 @@ WAYS = {
 }
 
 
+def plane(**how):
+    frames, coils = 500, 32
+    g = torch.stack(torch.meshgrid(*[torch.linspace(-1, 1, n)] * 2, indexing="ij"))
+    turn = torch.arange(coils) * 2 * math.pi / coils
+    at = 0.9 * torch.stack([turn.cos(), turn.sin()], -1)
+    far = ((g[None] - at[:, :, None, None]) ** 2).sum(1)
+    maps = torch.polar((-far / 1.5).exp(), g[0] * turn.cos()[:, None, None] + g[1])
+    maps /= maps.abs().square().sum(0).sqrt()
+    a = torch.arange(2 * frames) * math.pi * (math.sqrt(5) - 1) / 2
+    k = (torch.arange(2 * n) - n) / 2
+    traj = torch.stack([a.cos(), a.sin()], -1)[:, None] * k[:, None]
+    traj = traj.reshape(frames, 4 * n, 2)
+    t = torch.arange(1, frames + 1) / frames * 1.5
+    signals = torch.stack([(-t / s).exp() for s in torch.linspace(0.05, 1.5, 32)])
+    basis = torch.linalg.svd(signals, full_matrices=False)[2][:4].contiguous()
+    inside = [(g.square().sum(0) < s**2) for s in (0.8, 0.5, 0.3, 0.15)]
+    x = torch.stack(inside).to(torch.complex64)
+    A = mr.NUFFT(
+        traj.to("cuda"), (coils, *x.shape), basis=basis.to("cuda"), toeplitz=False,
+        weights=(traj.norm(dim=-1) / (n / 2)).clamp(1 / n, 1.0).to("cuda"), **how,
+    )  # fmt: skip
+    return A, A @ mr.Coils(maps.to("cuda"), x.shape), x
+
+
 def encoding(**how):
+    if case == "plane":
+        return plane(**how)
     B.n = n
     maps, traj, basis, weights, x = B.problem()
     if case == "radial":
@@ -124,7 +152,7 @@ def table(tolerance, exact, first):
     torch.cuda.empty_cache()
     if "card" in given:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
-        ballast = torch.empty(left, dtype=torch.uint8, device="cuda")  # noqa: F841
+        ballast = Taken(left)  # noqa: F841
     if first:
         print(f"{torch.cuda.get_device_name()}, {case} {n}^3, {A.samples} samples")
         print(E.plan("cuda"))

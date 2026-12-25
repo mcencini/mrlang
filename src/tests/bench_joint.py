@@ -23,6 +23,7 @@ import time
 
 import torch
 from bench_motion import SHAPE, VOXEL, measured, memory, poses, scene, shots
+from card_memory import Taken
 
 
 def once(f, device):
@@ -75,7 +76,7 @@ def one(args):
     device = args.device
     if args.free:  # the card is as full as one with so much memory
         free = torch.cuda.mem_get_info()[0] - args.free * 2**20
-        ballast = torch.empty(free, dtype=torch.uint8, device=device)  # noqa: F841
+        ballast = Taken(free)  # noqa: F841
     maps, image, masks, voxel, turns, shifts = problem(args)
     maps, image = maps.to(device), image.to(device)
     E = mr.ShotSense(maps, masks, voxel)

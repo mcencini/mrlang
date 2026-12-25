@@ -246,6 +246,13 @@ extern "C" const char* mrlang_lines_archs(void) { return MRLANG_TEXT(MRLANG_LINE
 
 #endif
 
+/* Whether a card's kernels transform lines of this length themselves. */
+extern "C" int mrlang_lines_takes(int64_t P)
+{
+	mrlang_lines::Length l;
+	return (0 < P) && (P <= 1024) && mrlang_lines::length_of((unsigned)P, &l) && (0 != mrlang_lines::tile_of((unsigned)P));
+}
+
 extern "C" void mrlang_lines_stream(void* s) { mrlang_lines::current = (cudaStream_t)s; }
 
 /* The next kernel's first middle pass waits for this event (a cudaEvent_t). */

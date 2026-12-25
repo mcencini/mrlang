@@ -6,16 +6,18 @@ al., Magn Reson Med 2023), model ``Bloch``: a digital phantom behind an
 inversion-recovery FLASH train of 1000 pulses with a slice profile, one
 golden-angle spoke after each, 5 virtual coils; 15 spokes make an image, whose
 signal is the mean of theirs.  R1, M0, a smooth map of the flip angle and the
-coil maps together, wavelets on R1 and M0, 10 Newton steps.  The data are
+coil maps together, wavelets on R1 and M0, 10 Newton steps.  The other model of
+the example, ``looklocker`` (``moba -P``), has the relaxation that the readout
+adds in the place of the flip angle, and a formula for the signal.  The data are
 simulated by BART's own commands with a real inversion and 41 slice positions;
 both programs reconstruct with one position and a perfect inversion.
 
 One program per run::
 
     python bench_bart_flash.py FOLDER prepare
-    python bench_bart_flash.py FOLDER bart [cpu|cuda]
-    python bench_bart_flash.py FOLDER mrlang [cpu|cuda]
-    python bench_bart_flash.py FOLDER compare
+    python bench_bart_flash.py FOLDER bart cpu|cuda [bloch|looklocker]
+    python bench_bart_flash.py FOLDER mrlang cpu|cuda [bloch|looklocker]
+    python bench_bart_flash.py FOLDER compare [bloch|looklocker]
 """
 
 import math
@@ -36,6 +38,7 @@ T1 = [3, 0.311, 0.458, 0.633, 0.805, 1.1158, 1.441, 3]
 T2 = [1, 0.046, 0.081, 0.101, 0.132, 0.138, 0.166, 1]
 DELAY = 0.015  # of the inversion, which the model does not know
 B1_SCALE, SMOOTH = 0.1, (44.0, 22.0)
+ADDED_SCALE = 0.2  # of the relaxation that the readout adds
 #: ``moba -i10 -C250 -s0.95 -R3 -j0.0025``
 SETTINGS = {"iters": 10, "alpha": 1.0, "alpha_min": 0.0025, "redu": 3.0}
 SETTINGS |= {"cg_iters": 250, "step": 0.95}
@@ -65,27 +68,33 @@ def prepare() -> None:
     bart("morphop", "-e", 3, "tubes", "rois")
     bart("index", 5, IMAGES, "a")
     bart("scale", TR * SPOKES, "a", "TI")
+    # The middle of each image's spokes, which only the formula reads.
+    write("TI", read("TI") + TR * (SPOKES // 2))
     for name in ("a", "b"):
         for end in (".hdr", ".cfl"):
             os.remove(name + end)
 
 
-def run_bart(device: str) -> None:
+def run_bart(device: str, model: str = "bloch") -> None:
     train = f"IR-FLASH,TR={TR},TE={TE},FA={FLIP},Trf={RF},BWTP=4,pinv,ipl=0,"
     train += f"ppl=0,isp=0,av-spokes={SPOKES}"
     smooth = f"b1-sobolev-a={SMOOTH[0]:g},b1-sobolev-b={SMOOTH[1]:g}"
-    options = ["--bloch", "--sim", "STM", "--img_dims", f"{SIDE}:{SIDE}:1"]
-    options += ["--seq", train]
-    options += ["--other", f"pinit=1:1:1:0,pscale=1:1:1:{B1_SCALE:g},{smooth}"]
+    if model == "bloch":
+        options = ["--bloch", "--sim", "STM", "--seq", train]
+        other = f"pinit=1:1:1:0,pscale=1:1:1:{B1_SCALE:g}"
+    else:
+        options = ["-P", "--seq", f"TR={TR},FA={FLIP}"]
+        other = f"pinit=1:1:0:1,pscale=1:1:{ADDED_SCALE:g}:1"
+    options += ["--other", f"{other},{smooth}", "--img_dims", f"{SIDE}:{SIDE}:1"]
     options += "--scale_data=5000. --scale_psf=1000. --normalize_scaling".split()
     options += "-i10 -C250 -s0.95 -B0.001 -d4 -o1 -R3 -j0.0025 -N".split()
     options += ["-g"] * (device == "cuda")
     start = time.time()
     with card(device) as held:
-        bart("moba", *options, "-t", "traj", "data", "TI", "bart_maps", "bart_sens")
+        bart("moba", *options, "-t", "traj", "data", "TI", f"bart_{model}", "bart_sens")
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
     print(
-        f"BART, {device}: {time.time() - start:.1f} s, "
+        f"BART, {model}, {device}: {time.time() - start:.1f} s, "
         f"peak {peak:.0f} MiB of RAM{said(held)}"
     )
 
@@ -108,9 +117,14 @@ def sequence():
     return made, means
 
 
-def model():
+def model(name: str):
     import mrlang as mr
 
+    if name == "looklocker":
+        times = read("TI").real.flatten()
+        given = {"tr": TR, "flip": math.radians(FLIP), "scale": ADDED_SCALE}
+        M = mr.LookLockerT1(times, (SIDE, SIDE), **given)
+        return M, mr.SmoothUnknown(M.ishape, 0, *SMOOTH)
     train, means = sequence()
     M = train.operator(
         (SIDE, SIDE),
@@ -124,7 +138,7 @@ def model():
     return M, mr.SmoothUnknown(M.ishape, 0, *SMOOTH)
 
 
-def run_mrlang(device: str) -> None:
+def run_mrlang(device: str, name: str = "bloch") -> None:
     import mrlang as mr
 
     P = mr.priors
@@ -132,7 +146,7 @@ def run_mrlang(device: str) -> None:
     k = read("traj").real.reshape(IMAGES, -1, 3)[..., :2].contiguous()
     y, k = y.to(device), k.to(device)
     data, psf = scales(y, k, (SIDE, SIDE))
-    M, S = model()
+    M, S = model(name)
     G = mr.JointCoils(M @ S, COILS)
     F = psf**0.5 * (mr.DynamicNUFFT(k, G.oshape) @ G)
     y = data / psf**0.5 * y
@@ -152,20 +166,26 @@ def run_mrlang(device: str) -> None:
         if device == "cuda":
             torch.cuda.synchronize()
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    line = f"mrlang, {device}: {time.time() - start:.1f} s, peak {peak:.0f} MiB of RAM"
+    line = f"mrlang, {name}, {device}: {time.time() - start:.1f} s, "
+    line += f"peak {peak:.0f} MiB of RAM"
     if device == "cuda":
         line += f", {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB by PyTorch"
     print(line + said(held))
-    torch.save(M.split(S(x[:3])), "mrlang.pt")
+    x = S(x[:3])
+    flip = M.flip(x) / math.radians(FLIP) if name != "bloch" else M.split(x)["B1"]
+    torch.save((1e3 / x[1].real.cpu(), flip.cpu()), f"mrlang_{name}.pt")
 
 
-def compare() -> None:
+def compare(name: str = "bloch") -> None:
     rois = read("rois").real.reshape(len(T1), SIDE, SIDE) > 0
-    ours = torch.load("mrlang.pt")
-    found = {"mrlang": (ours["T1"].cpu(), FLIP * ours["B1"].cpu())}
-    if os.path.exists("bart_maps.cfl"):
-        maps = read("bart_maps").squeeze()
-        found["BART"] = (1e3 / maps[0].real, FLIP * maps[3].real)
+    t1, flip = torch.load(f"mrlang_{name}.pt")
+    found = {"mrlang": (t1, FLIP * flip)}
+    if os.path.exists(f"bart_{name}.cfl"):
+        maps = read(f"bart_{name}").squeeze().real
+        if name == "bloch":  # R1, M0, R2, B1; the other M0, R1, degrees
+            found["BART"] = 1e3 / maps[0], FLIP * maps[3]
+        else:
+            found["BART"] = 1e3 / maps[1], maps[2]
     print("tube  T1 [ms] | T1 off, in % (quarter to three quarters), flip angle")
     for i in range(len(T1)):
         line = f"{i:4d}  {1e3 * T1[i]:7.0f}"

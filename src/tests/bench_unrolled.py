@@ -31,6 +31,7 @@ import time
 import mrlang as mr
 import torch
 from bench_iteration import CARD, MIB, Meter
+from card_memory import Taken
 from mrlang import _coils
 from mrlang._stream import _bytes
 from torch.utils.checkpoint import checkpoint
@@ -144,9 +145,7 @@ def smaller_card() -> list:
     if "card" not in given:
         return []
     whole = torch.cuda.mem_get_info()[1]
-    return [
-        torch.empty(whole - _bytes(given["card"]), dtype=torch.uint8, device=device)
-    ]
+    return [Taken(whole - _bytes(given["card"]))]
 
 
 def blame(*_, least: float = 64.0) -> None:

@@ -1815,6 +1815,10 @@ bool pass_each(size_t count, Op op, cudaStream_t)
 #define MRLANG_APART
 #endif
 
+/* Lanes of a register: GCC does not take loops this short for them unasked
+ * (2.1 against 0.4 ns a value).  Needs -fopenmp-simd, no OpenMP. */
+#define MRLANG_LANES _Pragma("omp simd")
+
 /* `n` neighbours from place g on, loaded or stored in one loop.  By value:
  * a copy whose address goes nowhere keeps its pointers in registers, so the
  * choices that depend on them alone are made once, before the loop. */

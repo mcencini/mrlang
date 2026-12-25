@@ -40,13 +40,13 @@ from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
 from ._distributed import distribute
-from ._echoes import MultiEcho, fat_signal
+from ._echoes import InversionMultiEcho, MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._files import series
 from ._fixed_point import FixedPoint
 from ._grappa import Grappa, SliceGrappa
-from ._joint import JointCoils, LookLocker, SmoothMaps, SmoothUnknown
+from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._linop import (
     FFT,
     Coils,
@@ -188,7 +188,9 @@ __all__ = [
     "MRF",
     "SignalModel",
     "LookLocker",
+    "LookLockerT1",
     "MultiEcho",
+    "InversionMultiEcho",
     "fat_signal",
     "JointCoils",
     "SmoothMaps",

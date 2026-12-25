@@ -121,3 +121,80 @@ def test_the_step_of_a_series_is_the_whole_one(smooth, device):
     assert J is not None
     d = cplx(*x.shape, seed=6, device=device)
     assert rel(gradient, expected) < 5e-3 and rel(normal(d), whole(d)) < 5e-3
+
+
+INVERSIONS = 0.03 + 0.4 * torch.arange(5)
+
+
+def after_inversion(fat: bool, field: bool, device="cpu", **more):
+    names = [*["field"] * field, "R2"]
+    scale = dict.fromkeys(names, 40.0) | {"M0": 2.0}
+    fat = mr.fat_signal(TIMES, 3.0).to(device) if fat else None
+    how = {"fat": fat, "field": field, "scale": scale} | more
+    return mr.InversionMultiEcho(INVERSIONS, TIMES, SPATIAL, **how)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("field", [False, True])
+@pytest.mark.parametrize("fat", [False, True])
+def test_echoes_after_an_inversion(fat, field, device):
+    """BART's ``nlop_ir_meco_create``: a recovery in the place of each amplitude."""
+    M = after_inversion(fat, field, device)
+    x = some(M, device)
+    p, t = M.split(x), TIMES.to(device)[:, None, None]
+    TI = INVERSIONS.to(device)[:, None, None, None]
+
+    def recovery(a: str) -> torch.Tensor:
+        return p["Mss" + a] - (p["Mss" + a] + p["M0" + a]) * torch.exp(
+            -TI * p["R1s" + a]
+        )
+
+    want = recovery("") + 0j
+    if fat:
+        want = want + mr.fat_signal(TIMES, 3.0).to(device)[:, None, None] * recovery(
+            "_fat"
+        )
+    want = want * torch.exp((2j * math.pi * p.get("field", 0 * t) - p["R2"]) * t)
+    y, J = M._evaluate_and_linearize(x)
+    want = want.expand(len(INVERSIONS), *([len(TIMES)]), *SPATIAL).flatten(0, 1)
+    assert rel(M(x), want) < 1e-6 and rel(y, want) < 1e-6
+    d, h = cplx(*M.ishape, seed=1, device=device), 1e-2
+    assert rel(J(d), (M(x + h * d) - M(x - h * d)) / (2 * h)) < 1e-3
+    v = cplx(*y.shape, seed=2, device=device)
+    a, b = (J(d).conj() * v).sum().real, (d.conj() * J.H(v)).sum().real
+    assert abs(float(a - b)) < 1e-4 * float(J(d).norm() * v.norm())
+    T1 = M.T1(x, delay=0.01)
+    assert list(T1) == ["T1", "T1_fat"][: 1 + fat]
+    assert rel(T1["T1"], p["M0"].abs() / (p["Mss"].abs() * p["R1s"]) + 0.02) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spokes", [5, 40])
+@pytest.mark.parametrize("fat, smooth", [(True, (222.0, 32.0)), (False, None)])
+def test_a_step_from_what_the_derivative_is_made_of(fat, smooth, spokes, device):
+    """Without the images and their derivative, the step that has them."""
+    from mrlang._model import _Problem
+    from mrlang._samples import Factors
+
+    if not Factors.serves(device):
+        pytest.skip("the module is not built here")
+    M = after_inversion(fat, True, device, smooth=smooth)
+    G = mr.JointCoils(M, 3)
+    images = len(INVERSIONS) * len(TIMES)
+    angle = 2.399963 * torch.arange(images * spokes).reshape(images, spokes, 1)
+    r = torch.linspace(-0.5, 0.5, 2 * SPATIAL[0]) * SPATIAL[0]
+    k = torch.stack([r * angle.cos(), r * angle.sin()], -1).to(device)
+    F = mr.DynamicNUFFT(k, G.oshape) @ G
+    x = torch.cat([some(M, device), 30 * cplx(G.pages, *SPATIAL, device=device)])
+    problem = _Problem(F, cplx(*F.oshape, seed=5, device=device))
+    assert (problem.framed.few is None) == (spokes == 40)
+    gradient, normal, J = problem.step(x)
+    assert J is None and normal.s is None
+    expected, whole, _ = problem.step(x, whole=True)
+    d = cplx(*x.shape, seed=6, device=device)
+    assert rel(gradient, expected) < 5e-3 and rel(normal(d), whole(d)) < 5e-3
+    y = y0 = F(x)
+    fit = mr.irgnm(
+        F, y, 0.9 * x, alpha=1e-6 * float(y0.norm()) ** 2, iters=1, cg_iters=3
+    )
+    assert fit.isfinite().all()
