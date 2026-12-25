@@ -119,26 +119,29 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
-Small images, where the host sets the time: `bench/layers.py cuda 96` on an A40
-(8aeb527e), training eight steps, ms and MiB:
+Small images, where the host sets the time: `bench/layers.py cuda 96` and `cuda 192` on
+an A40 (23f5f443), training eight steps, ms and MiB:
 
 | | PyTorch | | C++ | |
 |---|---|---|---|---|
-| 96^3, 4 coils: IST, L1 | 19.4 | 167 | 15.2 | 85 |
-| FISTA, L1 | 20.1 | 173 | 15.9 | 85 |
-| ADMM, total variation | 138 | 318 | 88 | 224 |
-| ADMM, generalized | 811 | 932 | 128 | 416 |
-| 192^2, 8 coils: IST, L1 | 5.9 | 6.9 | 6.9 | 3.5 |
-| FISTA, L1 | 6.4 | 7.2 | 7.0 | 3.5 |
-| ADMM, total variation | 27.8 | 10.3 | 10.1 | 6.8 |
+| 96^3, 4 coils: IST, L1 | 19.2 | 167 | 15.0 | 85 |
+| FISTA, L1 | 19.9 | 173 | 15.7 | 85 |
+| ADMM, total variation | 137 | 318 | 88 | 224 |
+| ADMM, generalized | 812 | 932 | 128 | 416 |
+| 384^2, 8 coils: IST, L1 | 7.4 | 28 | 6.9 | 15 |
+| FISTA, L1 | 8.0 | 30 | 7.2 | 15 |
+| ADMM, total variation | 43.8 | 43 | 26.3 | 28 |
+| 192^2, 8 coils: IST, L1 | 5.4 | 6.9 | 5.9 | 3.5 |
+| FISTA, L1 | 6.0 | 7.2 | 6.8 | 3.5 |
+| ADMM, total variation | 24.0 | 10.3 | 9.9 | 6.8 |
 
 IST and FISTA took 23.5 and 27.6 ms at 96^3 before, for three things the host did at
 every layer: PyTorch's table of all memory statistics, for two of its numbers; a wait
 for the card to read a step size (`read_once` in `_blocks.py`); a new plan of slabs and
-of lists. At 384^2 a training step of IST takes 8.6 ms, 7.9 in PyTorch, with half the
-memory; it took 5.4 (the table below) when the product was a kernel that the list calls
-itself. The line kernels that run it since are faster on the card (0.22 ms instead of
-0.27) but are started through Python, 17 times a step at about 0.2 ms each.
+of lists. At 384^2 a fourth took IST from 8.6 to 6.9 ms: the line kernels were
+started through Python, 17 times a step, and now by the lists themselves
+(`runtime/common/lines.h`). At 192^2 the card works for 0.7 of the 5.9 ms; the rest is
+the layers' Python, once a layer in each direction.
 
 On an A40, `bench/layers.py cuda 192`, eight steps; the two ADMM rows with
 differences at 192^3 at 99ad8ee, the rest at be7d988 and the same since; training is milliseconds
