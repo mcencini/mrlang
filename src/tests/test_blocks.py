@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _parts, _stream, _tape
+from mrlang import _native, _parts, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -468,11 +468,13 @@ def test_the_steps_to_a_fixed_point_use_the_last_ones_arrays(monkeypatch):
     D = mr.Denoiser(net, 8, channels=0, randshift=False, scale=None)
     made, run = [], _tape.Compiled._run
 
-    def noted(self, values, inputs):
+    def noted(self, values, inputs, drawn):
         made.append(self.vectors)
-        return run(self, values, inputs)
+        return run(self, values, inputs, drawn)
 
     monkeypatch.setattr(_tape.Compiled, "_run", noted)
+    # One after another, as where a loop of them has no room.
+    monkeypatch.setattr(_turns, "run", lambda _, state, *args, **how: (state, 0, False))
     block = mr.ADMMBlock(P.ImplicitPrior(D), rho=0.5)
     for anderson in (0, 3):
         made.clear()
@@ -1218,6 +1220,40 @@ def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeyp
     ]
     for g, w in zip(*states, strict=True):  # the next random shift is the same
         assert g is None or torch.equal(g.get_state(), w.get_state())
+
+
+def test_a_network_is_on_its_device_before_its_weights_are_recorded(monkeypatch):
+    """It moves there in place at its first run, and for weights recorded as a
+    processor's no card's gradients are taken: on a card backward() stopped."""
+    monkeypatch.setenv("MRLANG_PLACES", "7")
+    A, b = large()
+    how = {"patch": None, "spatial": 2, "dtype": None, "device": "cpu"}
+    learned = mr.Denoiser(torch.nn.Conv2d(2, 2, 3, padding=1), **how)
+    seen, make, move = [], _parts.InParts.apply, learned._on_device
+    monkeypatch.setattr(
+        _parts.InParts, "apply", lambda *how: seen.append("recorded") or make(*how)
+    )
+    monkeypatch.setattr(
+        learned, "_on_device", lambda training: seen.append(training) or move(training)
+    )
+    mr.Unrolled(mr.ISTBlock(P.ImplicitPrior(learned), step=0.5), 4)(A.N, b)
+    assert seen[:2] == [True, "recorded"]
+
+
+def test_when_a_card_takes_a_gradient_of_the_whole_image(monkeypatch):
+    """Where nothing is saved by parts whose graphs all wait."""
+    from types import SimpleNamespace as Some
+
+    image = torch.empty(64, 64, 64, dtype=torch.complex64, device="meta")
+    monkeypatch.setattr(_unrolled._stream, "budget", lambda _: free)
+    fista = mr.Unrolled(mr.FISTABlock(P.L1(0.1), step=0.5), 4)
+    admm = mr.Unrolled(mr.ADMMBlock(P.L1(0.1), rho=0.5), 4)
+    found = []
+    for free in (8 << 30, 64 << 20):  # noqa: B007
+        for device in ("cuda", "cpu"):
+            parts = Some(b=image, like=Some(device=torch.device(device)))
+            found += [m._rather_whole(parts) for m in (fista, admm)]
+    assert found == [True] + 7 * [False]
 
 
 @pytest.mark.parametrize("anderson", [0, 4])

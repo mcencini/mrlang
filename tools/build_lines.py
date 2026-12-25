@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import build_kernels
 import build_modules
-from mrlang import _runtime
+from mrlang import _packed, _runtime
 from mrlang._compile import symbol, tool
 from objects import compiled
 
@@ -54,7 +54,7 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
         # transform is taken in its even spelling (the lengths the kernels
         # transform are even); one without is the same for either parity.
         # Every kernel goes under the even form's symbol.
-        lines = "mri.fft" in text or "mri.fold" in text
+        lines = any(f"mri.{op}" in text for op in ("fft", "fold", "dwt"))
         if not even or text in seen or not lines or only not in text:
             continue
         seen.add(text)
@@ -318,7 +318,7 @@ def main() -> None:
         theirs = "fold_planes(", "Made maps"
         units = [u for u in units if not any(t in u.read_text() for t in theirs)]
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"turns.cuh"', '"columns.cuh"'
+            own = '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)
@@ -327,7 +327,7 @@ def main() -> None:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
-            units += [lines / "fold.cu", lines / "trial.cu"]
+            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "trial")]
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-I", str(lines)]
         if args.dx:
@@ -371,8 +371,9 @@ def main() -> None:
         )
         subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
         os.replace(tmp, dst)
+        _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
-        shared = 1 if args.dx else 3  # support.cu, fold.cu, trial.cu
+        shared = 1 if args.dx else 4  # support, fold, wavelet, trial
         print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
 
 

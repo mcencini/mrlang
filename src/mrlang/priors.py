@@ -33,6 +33,7 @@ from ._field import Strained
 from ._infimal import Pair
 from ._linop import Gradient, LinearOperator
 from ._priors import (
+    _low_rank_room,
     _low_rank_table,
     _LowRankStep,
     _shrink_in_place,
@@ -157,6 +158,11 @@ class Prior:
         """The value ``g(G x)``, as a real scalar tensor."""
         raise NotImplementedError
 
+    def _cost(self, x: torch.Tensor) -> torch.Tensor | float:
+        """The value without the constraints, for a search between points that keep
+        them, where rounding may cross one."""
+        return self(x)
+
     def __repr__(self) -> str:
         shown = {k: v for k, v in vars(self).items() if not k.startswith("_")}
         inside = ", ".join(f"{k}={v}" for k, v in shown.items() if v != ())
@@ -277,6 +283,10 @@ class Wavelet(Prior):
         if shifts is not None:
             out = torch.roll(out, [-s for s in shifts], self.axes)
         return out
+
+    def _strengths(self, shape):
+        """The threshold of ``prox(v, 1)``."""
+        return self.weight
 
     def _strength(self, shape):
         return self._thresholds(shape, self.joint_axes)
@@ -541,6 +551,22 @@ class LocallyLowRank(Prior):
         width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
         return block, sizes, self.weight * width
 
+    def _strengths(self, shape):
+        """The threshold of ``prox(v, 1)``."""
+        return self._grid(shape)[2]
+
+    def _derived(self, shape, device) -> tuple[int, ...] | None:
+        """The shape of the array that the compiled derivative works in, or None
+        where there is none."""
+        block = self._grid(shape)[0]
+        how = shape, device.type, block, self.axes, self.joint_axes
+        table = _low_rank_table(*how, window=self._window())
+        if not _LowRankStep.covers(device.type, table, self._window()):
+            return None
+        if self._window() is None:
+            return ()
+        return (_low_rank_room(device.type, table, True),)
+
     def _strength(self, shape):
         block, _, weight = self._grid(shape)
         if self.joint_axes is None:
@@ -755,6 +781,9 @@ class NonNegative(Prior):
         inside = (parts >= 0).all()
         return torch.where(inside, 0.0, torch.inf)
 
+    def _cost(self, x):
+        return 0.0
+
 
 class RealAbove(Prior):
     """Real numbers, none below ``minimum``: a rate, in a complex unknown."""
@@ -774,6 +803,9 @@ class RealAbove(Prior):
         part, rest = (x.real, x.imag) if x.is_complex() else (x, x.new_zeros(()))
         inside = (part >= self.minimum).all() & (rest == 0).all()
         return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
 
 
 class Successive(Prior):
@@ -800,6 +832,9 @@ class Successive(Prior):
 
     def __call__(self, x):
         return sum(p(x) for p in self.priors)
+
+    def _cost(self, x):
+        return sum(p._cost(x) for p in self.priors)
 
 
 class Normalized(Prior):
@@ -837,6 +872,9 @@ class Normalized(Prior):
     def __call__(self, x):
         return self.prior(x / self._norm(x))
 
+    def _cost(self, x):
+        return self.prior._cost(x / self._norm(x))
+
 
 class Parts(Prior):
     """A prior for each part of an unknown whose leading axis holds several
@@ -870,6 +908,9 @@ class Parts(Prior):
     def __call__(self, x):
         return sum(p(a) for a, p in self._each(x) if p is not None)
 
+    def _cost(self, x):
+        return sum(p._cost(a) for a, p in self._each(x) if p is not None)
+
 
 class Box(Prior):
     """Real and imaginary part each between ``low`` and ``high`` (numbers, or
@@ -887,6 +928,9 @@ class Box(Prior):
         parts = torch.view_as_real(x) if x.is_complex() else x
         inside = ((parts >= self.low) & (parts <= self.high)).all()
         return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
 
 
 class Ball(Prior):
@@ -917,6 +961,9 @@ class Ball(Prior):
     def __call__(self, x):
         inside = (self._size(x) <= self.radius * (1 + 1e-6)).all()
         return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
 
 
 class ImplicitPrior(Prior):

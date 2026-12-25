@@ -62,12 +62,12 @@ from ._linop import (
     Sampling,
 )
 from ._misfit import Misfit
-from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm, varpro
+from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
-from ._precond import Circulant
+from ._precond import Circulant, Voxelwise
 from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
 from ._pulse import play_pulse, spinors
@@ -90,6 +90,7 @@ from ._torchop import TorchOp
 from ._transition import PulseShape
 from ._unfold import SenseUnfolding
 from ._unrolled import Unrolled
+from ._varpro import varpro
 from ._wave import Wave, wave_psf
 
 __all__ = [
@@ -103,6 +104,7 @@ __all__ = [
     "ShotSense",
     "JointPoses",
     "RigidTransform",
+    "Voxelwise",
     "Wave",
     "wave_psf",
     "wisdom",

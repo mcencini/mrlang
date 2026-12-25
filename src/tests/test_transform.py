@@ -96,9 +96,14 @@ int check(unsigned fewest)
 			for (unsigned c = 0; c < 3; c++)
 				tile[k * row + c] = x[(k + c) % P];
 
-		there_and_back(tile.data(), row, 3, l, turns, filled, 0, 1, [&](unsigned c) {
-			return [=](unsigned k, cplx v) { return cscale(v, weight(c, k)); };
-		});
+		struct {
+			decltype(weight)& of;
+			unsigned P;
+			cplx mid(size_t g, cplx v) const { return cscale(v, of(g / P, g % P)); }
+		} op{ weight, P };
+
+		there_and_back(tile.data(), row, 3, l, turns, filled, P & 2, 3, 0, 1,
+				[=](unsigned c) { return (size_t)c * P; }, op);
 
 		for (unsigned c = 0; c < 3; c++) {
 
@@ -108,7 +113,7 @@ int check(unsigned fewest)
 			forward(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 
 			for (unsigned j = 0; j < P; j++)
-				want[j] = cscale(want[j], weight(c, order(l, j)));
+				want[j] = cscale(want[j], weight(c, (order(l, j) + ((P & 2) ? P / 2 : 0)) % P));
 
 			inverse(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 			off = all = 0;

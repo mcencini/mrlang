@@ -3,11 +3,15 @@ read off the pattern, and what is not regular left alone."""
 
 import math
 import pathlib
+import sys
 
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _coils, _cost, _lattice, _linop, _runtime, _stream
+from mrlang import _choices, _coils, _cost, _lattice, _linop, _runtime, _stream, _wisdom
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "tools"))
+import patterns  # noqa: E402
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -45,6 +49,9 @@ CASES = {
         (8, 24, 10),
         lines((8, 24), 2, 1, first=(0, 1), below=(3, 0)),
     ),
+    # Three interleaved shots of acceleration 8, and a number between the usual.
+    "many places": ((8, 48, 6), lines((8, 48), 12, 2, 1, below=(0, 20))),
+    "seven places": ((4, 28, 6), lines((4, 28), 7, first=(0, 2))),
     "odd": ((5, 15, 7), lines((5, 15), 3, first=(0, 2), below=(0, 4))),
 }
 
@@ -464,3 +471,31 @@ def test_slices_excited_together_a_coil_at_a_time_and_in_a_solve():
         assert "3 slab(s) of 1 " in A.N.plan()
         assert (A.N(x) - b).norm() < 1e-6 * b.norm()
         assert (A.H(y) - b).norm() < 1e-6 * b.norm()
+
+
+@pytest.mark.parametrize(
+    "shape, ry, rz, part, coils",
+    [((32, 432, 496), 4, 2, 0.75, 4), ((90, 128, 128), 2, 3, 1.0, 0)],
+)
+def test_a_cards_fold_kernel_is_given_all_coils(
+    shape, ry, rz, part, coils, monkeypatch
+):
+    """It walks them itself, a few to a read of the image.  Given one by one the
+    image was read for each, and the plain kernel, slower by half, was taken."""
+    known = next(iter(_choices._known()["MACHINES"].values()))
+    monkeypatch.setattr(_choices, "raw", lambda device: known)
+    monkeypatch.setattr(_choices, "name", lambda device: "a card")
+    monkeypatch.setattr(_stream, "free_memory", lambda device: 40 << 30)
+    monkeypatch.setattr(_stream, "_own", lambda device: 0)
+    monkeypatch.setattr(_wisdom, "_ON", False)
+    card = torch.device("cuda")
+    maps = torch.ones((), dtype=torch.complex64).expand(12, *shape)
+    A = mr.Sense(maps, mask=patterns.lattice(shape, ry, rz, part)[:, :, None].float())
+    N = _lattice.stand_in(A.N, card, torch.complex64)
+    if not _runtime.has_kernel(N, card)[1]:
+        pytest.skip("lines_cuda without this form (tools/build_lines.py)")
+    split = _stream.find_split(N)
+    assert _stream._walks(split, card, [], False)
+    # The sums over the places that fall together, of the coils taken at once.
+    sums = 8 * math.prod(shape) // (ry * rz)
+    assert _stream._line_volumes(split, card) == coils * sums

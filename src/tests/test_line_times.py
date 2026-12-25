@@ -187,3 +187,85 @@ def test_the_matrix_of_a_period_gives_all_of_them(shots):
     # Either is off by 3e-6 at most from the matrix in double precision, relative to
     # the size of an entry, as the angles are single.
     assert (A.own.matrices(0, nx) - want).abs().max() < 1e-5 * ny**-0.5
+
+
+def echo_train(kind, nz, ny, nx):
+    """An encoding of whole lines with a time each, in the ways ``_Tables`` knows: a
+    lattice, every line, partitions sampled at random, slices together."""
+    maps, y = cplx(COILS, nz, ny, nx), torch.arange(ny)
+    z = torch.arange(nz)[:, None]
+    times = (y - ny // 2) * 0.7e-3
+    if kind == "together":
+        phase = torch.polar(torch.ones(nz, ny, 1), torch.rand(nz, ny, 1))
+        E = mr.Sense(
+            maps.transpose(0, 1),
+            sets=True,
+            mask=((y % 2 == 0) & (y > 3)).float()[:, None],
+            slice_phase=phase,
+        )
+    else:
+        some = (y % 2 == 1).expand(nz, ny)
+        if kind == "lattice":
+            some = ((z - y) % 2 == 0) & (y > 4)
+        if kind == "random":
+            g = torch.Generator().manual_seed(7)
+            some = (torch.rand(nz, ny, generator=g) < 0.5) | (z == 0)
+        E = mr.Sense(maps, mask=some.float()[:, :, None])
+    return mr.FieldCorrected(E, field(nz, ny, nx), times[:, None])
+
+
+@pytest.mark.parametrize("few", [16, 1 << 12])  # partitions of a fold at a time
+@pytest.mark.parametrize("nx", [1, 37])
+@pytest.mark.parametrize(
+    ("kind", "nz"),
+    [("lattice", 6), ("lines", 1), ("lines", 4), ("random", 5), ("together", 4)],
+)
+def test_two_tables_are_the_matrices(kind, nz, nx, few, monkeypatch):
+    """Of all places together, though a few are worked on at a time."""
+    monkeypatch.setattr(_line_times, "FEW", few)
+    monkeypatch.setattr(_line_times, "PLACES", 8)
+    N = echo_train(kind, nz, 36, nx).N
+    own = N.own
+    assert own.blocks is not None
+    if not own.compiled():
+        pytest.skip("the kernels of the two tables are not built")
+    x = cplx(*N.ishape, seed=1)
+    got = N(x)
+    monkeypatch.setattr(own, "blocks", None)
+    assert off(got, N(x)) < 1e-6
+
+
+@pytest.mark.parametrize("tables", [True, False])
+@pytest.mark.parametrize("nz", [1, 4])  # of slices, and of volumes
+def test_a_series_is_its_frames_with_one_field_map(nz, tables, monkeypatch):
+    ny, nx, frames = 36, 20, 3
+    shape = (nz, ny, nx)[nz == 1 :]
+    maps, f, times = cplx(COILS, *shape), field(*shape), (torch.arange(ny) - 18) * 7e-4
+    z, y = torch.arange(nz)[:, None], torch.arange(ny)
+    some = (((z - y) % 2 == 0) & (y > 3)).float()[:, :, None]
+    some = some[0] if nz == 1 else some
+    one = mr.FieldCorrected(mr.Sense(maps, mask=some), f, times[:, None])
+    E = mr.Sense(maps, (frames, *shape), mask=some)
+    all_of_them = mr.FieldCorrected(E, f, times[:, None])
+    assert type(all_of_them) is type(one) is _line_times.LineTimes
+    if not tables:
+        monkeypatch.setattr(_line_times.Lines, "compiled", lambda self: False)
+    x, v = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
+    each = torch.stack([one(t) for t in x], 1)
+    assert off(all_of_them(x), each) < 1e-6
+    assert off(all_of_them.H(v), torch.stack([one.H(t) for t in v.unbind(1)])) < 1e-6
+    assert off(all_of_them.N(x), torch.stack([one.N(t) for t in x])) < 1e-6
+    b = all_of_them.H(each)
+    got = mr.cg(all_of_them.N, b, lam=1.0, iters=60)
+    want = torch.stack([mr.cg(one.N, t, lam=1.0, iters=60) for t in b])
+    assert off(got, want) < 1e-4  # one step length for all, or one each
+
+
+def test_frames_with_fields_of_their_own_are_not_a_series_of_one():
+    ny, nx = 20, 12
+    E = mr.Sense(cplx(COILS, ny, nx), (2, ny, nx), mask=mask("lines", 1, ny)[0])
+    f = torch.stack([field(ny, nx), 2 * field(ny, nx)])
+    times = (torch.arange(ny) - 9) * 1.1e-3
+    A = mr.FieldCorrected(E, f, times[:, None])
+    x = cplx(*E.ishape, seed=1)
+    assert off(A(x), written_out(E, f, times, x)) < 1e-3

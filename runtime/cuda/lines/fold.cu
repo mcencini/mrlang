@@ -4,7 +4,7 @@
 
 namespace mrlang_lines MRLANG_LOCAL {
 
-/* What there is a kernel for.  Places that fall at once: */
+/* What there is a kernel of its own for.  Places that fall at once: */
 #define MRLANG_FOLDS_AT_ONCE(X) X(2) X(3) X(4) X(5) X(6) X(8) X(9) X(10) X(12) X(16)
 
 /* and one axis after the other: the lines (M), then the sets of them (B). */
@@ -23,13 +23,8 @@ static bool taken(unsigned B, unsigned M, unsigned P, bool transformed)
 	if (transformed && (!length_of(P, &l) || (0 == tile_of(P))))
 		return false;
 
-	if (1 == B) {
-
-#define X(m) if (m == M) return true;
-		MRLANG_FOLDS_AT_ONCE(X)
-#undef X
-		return false;
-	}
+	if (1 == B)	/* more than the last of them, or a number between: `in_three_any` */
+		return (M >= 2) && (M <= 4096);
 
 	if (!transformed || (P > longest))
 		return false;
@@ -49,14 +44,16 @@ static int among(const Folded& f, const Map& map)
 	if (!taken(B, M, f.P, f.transformed))
 		return 1;
 
+	Length l = {};
+
 	if (!f.transformed)
 		switch (M) {
 #define X(m) case m: return directly<m>(f, map, stream());
 		MRLANG_FOLDS_AT_ONCE(X)
 #undef X
+		default: return in_three_any(f, l, nullptr, map, stream());
 		}
 
-	Length l = {};
 	const cplx* const table = twiddles(f.P);
 
 	if (nullptr == table)
@@ -70,6 +67,7 @@ static int among(const Folded& f, const Map& map)
 #define X(m) case m: return in_three<m>(f, l, table, map, stream());
 		MRLANG_FOLDS_AT_ONCE(X)
 #undef X
+		default: return in_three_any(f, l, table, map, stream());
 		}
 
 #define X(b, m) \

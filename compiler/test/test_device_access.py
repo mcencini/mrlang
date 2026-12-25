@@ -92,14 +92,6 @@ def test_products_join_their_sums(ptx):
     assert not re.search(r"\b(mul|add|sub)\.rn\.f32", ptx)
 
 
-def test_a_block_may_have_any_number_of_threads(ptx):
-    """The place of a thread is its block times the block's own size."""
-    kernels = ptx.count(".visible .entry")
-    assert kernels
-    assert len(re.findall(r"%ctaid\.x", ptx)) == kernels
-    assert len(re.findall(r"%ntid\.x", ptx)) == kernels
-
-
 def test_a_card_reads_the_numbers_of_a_shift_itself():
     """They lie in its memory: read by the caller, the process ended there."""
     sys.path[:0] = [str(ROOT / "src")]
@@ -120,3 +112,11 @@ def test_a_card_reads_the_numbers_of_a_shift_itself():
     assert done.returncode == 0, done.stderr
     host, card = done.stdout.split("gpu.module", 1)
     assert "memref.load" in card and "memref.load" not in host
+
+
+def test_a_block_may_have_any_number_of_threads(ptx):
+    """The place of a thread is its block times the block's own size."""
+    kernels = ptx.count(".visible .entry")
+    assert kernels
+    assert len(re.findall(r"%ctaid\.x", ptx)) == kernels
+    assert len(re.findall(r"%ntid\.x", ptx)) == kernels

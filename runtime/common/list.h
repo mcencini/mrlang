@@ -99,11 +99,11 @@ struct Node {
   int what = NONE; // the operator, the layout, or the linear system
   bool adjoint = false;
   Coefficient t = {};   // the threshold, or a solve's rho
-  int point = NONE;     // TANGENT, MASK: the array where, and
+  int point = NONE;     // TANGENT, MASK, BACK: the array where, and
   bool lifted = false;  // whether that is the shrinkage's result
-  int learned = NONE;   // DOT, TANGENT: the scalar whose gradient has
+  int learned = NONE;   // DOT, TANGENT, BACK: the scalar whose gradient has
   double by = 0;        // the operation's number times this
-  int start = NONE;     // SOLVE
+  int start = NONE;     // SOLVE.  STEP: an array near the result, for who can use one
   bool started = false; // the same once its start is copied
   Known known = Known::Nothing;
   int e = NONE, b = NONE;
@@ -113,8 +113,8 @@ struct Node {
   // A bit for each axis of the image, the first the lowest: whether an entry of
   // the result depends on others along it.  The transpose has the same.
   uint32_t across = EVERY;
-  std::array<int, 3> room{NONE, NONE, NONE}; // SOLVE: r, p, q.  SETTLE: an image.  STEP: what
-                                             // it works in
+  std::array<int, 3> room{NONE, NONE, NONE}; // SOLVE: r, p, q.  SETTLE: an image.  STEP and
+                                             // BACK: what they work in
   // A shrinkage that is formed where it is read (`Thin`): its FACTORS, for a sum
   // of it and its w, which then is every term beyond a LIFT's own.
   int factors = NONE;
@@ -137,6 +137,8 @@ struct Node {
 };
 using Nodes = std::vector<Node>;
 
+/// A proximal step that is a function of C++, or its derivative
+inline bool proximal(const Node &n) { return n.kind == STEP || n.kind == BACK; }
 inline Node sum(int out, Terms source) { return {SUM, out, std::move(source)}; }
 
 /// The facts about a `Node::what`.
@@ -156,7 +158,7 @@ struct What {
   int64_t iters = 0;              //
   bool apart = false;             // ... a few places at a time (parts.h), with p, q of their own
   int real = NONE;                // ... and drops what its solutions never have, see `solve`
-  Shape room;                     // STEP: of the array it works in, or empty
+  Shape room, behind;             // STEP and BACK: of the array they work in, or empty
 };
 
 // --- fewer passes -------------------------------------------------------------------
@@ -230,7 +232,7 @@ class Simplified {
     for (int i = 0; i < int(nodes.size()); ++i) {
       const int kind = nodes[i].kind;
       if (kind != SUM && kind != SHRINK && kind != TANGENT && kind != MASK && kind != SOLVE &&
-          kind != PROX && kind != SWEEP && kind != STEP)
+          kind != PROX && kind != SWEEP && kind != STEP && kind != BACK)
         continue;
       const Terms &source = nodes[i].source;
       for (int k = 0; k < int(source.size()); ++k)
@@ -562,7 +564,7 @@ public:
       Op &o = ops[i];
       for (std::size_t k = 0; k < s.source.size(); ++k)
         o.c[slot(s, int(k))] = s.source[k].c.value(values);
-      if (s.kind == SHRINK || s.kind == TANGENT || s.kind == FACTORS || s.kind == STEP) {
+      if (s.kind == SHRINK || s.kind == TANGENT || s.kind == FACTORS || proximal(s)) {
         o.t = s.t.value(values);
         o.lift = s.lifted ? o.t : 0;
       } else if (s.kind == SOLVE) {
@@ -625,6 +627,16 @@ public:
     layer.moved_count = int64_t(moved.size());
   }
 
+  /// The places that hold nothing while operation `i` runs.
+  std::vector<int> unused(int i) const {
+    std::vector<int> found;
+    for (int k = 0; k < int(cells.size()); ++k)
+      if (std::all_of(busy[k].begin(), busy[k].end(),
+                      [&](const Span &s) { return i < s.from || s.to < i; }))
+        found.push_back(k);
+    return found;
+  }
+
   /// The gradients of the learned scalars, after a run.
   const std::vector<double> &gradients() {
     std::fill(gradient.begin(), gradient.end(), 0.0);
@@ -643,6 +655,10 @@ private:
   std::vector<int> from; // of a repeated list, by place: whose memory it has next
   std::vector<Moved> moved;
   std::vector<std::vector<double>> values;
+  struct Span {
+    int from, to;
+  };
+  std::vector<std::vector<Span>> busy; // by place: from which operation to which
 
   /// Whether the turns are over: where the list says itself how far one went, by
   /// the squares of two norms, of what moved and of the whole.
@@ -721,19 +737,22 @@ private:
     if (n.kind == SUM) {
       shorten(n, n.out);
     } else if ((n.kind == TANGENT || n.kind == MASK || n.kind == SHRINK || n.kind == SOLVE ||
-                n.kind == SWEEP || n.kind == STEP) &&
+                n.kind == SWEEP || proximal(n)) &&
                n.source.size() > std::size_t(TERMS)) {
       Node whole = sum(extra(n.out), std::move(n.source));
       n.source = {{{}, whole.out}};
       shorten(whole, n.out);
       steps.push_back(std::move(whole));
     }
-    if (n.kind == TANGENT || n.kind == MASK || n.kind == SWEEP || n.kind == STEP) {
+    if (n.kind == TANGENT || n.kind == MASK || n.kind == SWEEP || proximal(n)) {
       steps.push_back(sum(n.out, std::move(n.source)));
       n.source.clear();
-      if (n.kind == STEP && !whats[n.what].room.empty()) {
-        n.room[0] = int(shapes.size());
-        shapes.push_back(whats[n.what].room);
+      if (proximal(n)) {
+        const What &w = whats[n.what];
+        if (const Shape &room = n.kind == STEP ? w.room : w.behind; !room.empty()) {
+          n.room[0] = int(shapes.size());
+          shapes.push_back(room);
+        }
       }
     } else if (n.kind == SETTLE) {
       steps.push_back(sum(n.out, {{{}, n.point}}));
@@ -800,10 +819,6 @@ private:
         if (!spent[v])
           last[v] = end;
 
-    struct Span {
-      int from, to;
-    };
-    std::vector<std::vector<Span>> busy;
     cell.assign(count, NONE);
     auto occupy = [&](int v, int k, Span span) {
       if (k == int(cells.size())) {
@@ -933,8 +948,10 @@ private:
         }
       } else if (s.kind == RUN) {
         o.part = passing(i);
-      } else if (s.kind == STEP) {
+      } else if (proximal(s)) {
         o.dual = at(s.room[0]);
+        if (s.kind == STEP)
+          o.in[0] = at(s.start);
       } else if (s.kind == FACTORS) {
         const What &w = whats[s.what];
         const Shape &all = whole[s.source[0].v];
@@ -1370,6 +1387,20 @@ inline void Transpose::operation(const Node &n, Terms terms, const Terms &duals)
   case CLAMP:
     shrinkage(n, std::move(terms), duals);
     break;
+  case STEP: {
+    const int w = n.source[0].v, from = formed(terms, shape);
+    Node &back = apply(n, BACK, n.out, {{{}, from}});
+    const int out = back.out;
+    back.t = n.t;
+    if (moves(n.t)) {
+      back.by = n.t.factor;
+      back.learned = step.learned[n.t.scalars[0]];
+    }
+    const int point = old({w});
+    nodes.back().point = point;
+    add(w, {{{}, out}});
+    break;
+  }
   case DROP: {
     const int v = n.source[0].v;
     if (!moving[v])

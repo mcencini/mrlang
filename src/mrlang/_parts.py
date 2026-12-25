@@ -8,6 +8,7 @@ The module (``mr.Unrolled``, ``mr.FixedPoint``) has
 - ``_with(priors, divisor, tol)``: itself for a part of the image;
 - ``_run(normal, b, x0)``: the image, recorded where a gradient is wanted;
 - ``_keeps(parts, few)``: whether what all parts record waits for the gradient;
+- ``_rather_whole(parts)``: whether a gradient is better taken of the whole image;
 - ``_seen(few)``, called when ``_with``'s has run, for what it counted.
 """
 
@@ -19,7 +20,7 @@ import torch
 
 from . import _items, _layout, _places, _stream, _turns
 from ._autograd import Once, constant, live
-from ._blocks import ADMMBlock, FISTABlock, ISTBlock
+from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
 from ._linop import LinearOperator
 from ._solvers import max_eig
 
@@ -50,6 +51,8 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     times = iterations * max(getattr(p, "cg_iters", 1) for p in blocks)
     vectors = 4 + len(blocks[0].priors)
     parts, laid = _places.plan(normal, priors, b, b.device, times, vectors), None
+    if learns and parts is not None and module._rather_whole(parts):
+        return None
     if parts is None:
         laid = None if learns else _layout.plan(normal, priors, b, None, times, True)
         if laid is None:
@@ -67,6 +70,15 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     inputs = b, x0, *module.parameters()
     needs = [x is not None and x.requires_grad for x in inputs]
     run = Parts(module, parts, divisor, vectors, needs, tol)
+    if learns:
+        # A network moves to its device at its first run: before its parameters are
+        # recorded, so that the gradients fit them.
+        for net in map(_inside, priors):
+            trained = isinstance(net, torch.nn.Module) and any(
+                p.requires_grad for p in net.parameters()
+            )
+            if trained and hasattr(net, "_on_device"):
+                net._on_device(training=True)
     return InParts.apply(run, *inputs) if learns else run.once(x0)
 
 

@@ -58,7 +58,8 @@ enum OpKind : int32_t {
   SETTLE = 13,  // out, a field, takes the sweep for LIFT(-in_0, -out, c_0 z + c_1 w)
   DIVERGE = 14, // out = G^H (c_0 z + c_1 w - the field in_0, if any)
   CURVE = 15,   // out = c_0 G^H G in_0
-  STEP = 16,  // out = the proximal step `prox` with the length t, applied to out
+  STEP = 16,    // out = the proximal step `prox` with the length t, applied to out
+  BACK = 17,    // out = the transpose of its derivative at in_0, applied to out
 };
 
 struct Op {
@@ -74,7 +75,7 @@ struct Op {
   const Program *program; // RUN
   const Layout *layout;   // SHRINK, TANGENT
   System *system;         // SOLVE, with rho = c[0] and lam = c[1]
-  double *result;         // DOT, and TANGENT for its derivative in t, or null
+  double *result;         // DOT, and TANGENT and BACK for the derivative in t, or null
   const Grid *grid;       // LIFT, DROP, SWEEP
   // SHRINK in two parts, or null: from entry `split` on by ratio t.  TANGENT: of
   // the entries from `split` on.
@@ -88,7 +89,8 @@ struct Op {
   int32_t half;         // with FACTORS: w, and what LIFT makes of it, are in halves
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
-  Prox *prox;           // STEP, which has the array `dual` to work in, or -1
+  Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1
+                        // STEP by a function of the caller's: in[0], or -1, is near its result
 };
 
 /// An array of a turn, and the same one of the turn before.
@@ -109,6 +111,11 @@ struct Mixing {
   double gram[MOST * MOST];   // of the residuals
 };
 
+/// A proximal step that is not C++: that of operation `op` in turn `turn`, of length t,
+/// applied to buffer z.  `near`: a buffer that the result is close to, or -1.  The other
+/// buffers may have moved when it returns.  Non-zero: it failed.
+using Called = int (*)(int64_t turn, int64_t op, int32_t near, int32_t z, double t);
+
 struct Layer {
   Op *ops;
   void **buffers;
@@ -128,6 +135,7 @@ struct Layer {
   double unit;  // of the arrays in halves, or 0 as long as they are zero
   // Or null: then it is the arrays `moved` of the last turns that are mixed.
   Mixing *mixing;
+  Called called; // or null: every step is C++
 };
 
 } // namespace mrlang_solvers

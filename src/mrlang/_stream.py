@@ -30,6 +30,7 @@ import ctypes
 import dataclasses
 import functools
 import gc
+import math
 import os
 import subprocess
 import sys
@@ -166,11 +167,10 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     package do this themselves; a hand-written loop can.  Nested uses add up.
     ``device``: where they are, if not where ``like`` is.
 
-    When the outermost one ends, blocks that PyTorch keeps free on a card go
-    back to it if they are more than what is free for everybody else: what
-    follows a solve (FFT plans, another library, a denoiser's process) cannot
-    use them.  mri2qmap-bartorch does so after each solve (``_release`` in its
-    recon.py): 2.5 GB, and not slower.
+    When the outermost one ends, blocks that PyTorch keeps free on a card may
+    go back to it (``tidy``): what follows a solve (FFT plans, another library,
+    a denoiser's process) cannot use them.  mri2qmap-bartorch does so after each
+    solve (``_release`` in its recon.py): 2.5 GB, and not slower.
     """
     device = _device(like.device if device is None else device)
     state = int(vectors * like.numel() * like.element_size())
@@ -188,10 +188,18 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
             for back in new.lent:
                 back()
         if outer is None and device.type == "cuda" and state >= KEPT_FROM:
-            idle = torch.cuda.memory_reserved(device)
-            idle -= torch.cuda.memory_allocated(device)
-            if idle > torch.cuda.mem_get_info(device)[0]:
-                torch.cuda.empty_cache()
+            tidy(device)
+
+
+def tidy(device: torch.device) -> None:
+    """Blocks that PyTorch keeps free go back to a card on which they are more than
+    what is free for everybody else, or on which less than the headroom is: those of
+    one stage may have sizes that the next cannot use."""
+    free, pool = torch.cuda.mem_get_info(device)[0], torch.cuda.memory_reserved(device)
+    idle = pool - torch.cuda.memory_allocated(device)
+    least = _SETTINGS.get().headroom * (free + pool)
+    if idle > free or (idle >= KEPT_FROM and free < least):
+        torch.cuda.empty_cache()
 
 
 def alone(device: torch.device) -> _Solve | None:
@@ -486,6 +494,18 @@ def budget(device: torch.device) -> int:
     if solve is not None and solve.device == device:
         left = min(left, _allowed(solve.free, solve.own, settings) - solve.state)
     return max(left, 0)
+
+
+def spare(device: torch.device) -> int:
+    """Bytes that may be taken for speed alone: they leave the whole headroom, of which
+    ``budget`` gives up to half where little is left."""
+    s, solve = _SETTINGS.get(), _SOLVE.get()
+    free, own = free_memory(device), _own(device)
+    left = free - s.headroom * (free + own)
+    if solve is not None and solve.device == device:
+        most = solve.free - s.headroom * (solve.free + solve.own)
+        left = min(left, most - solve.state)
+    return max(int(left if s.budget is None else min(left, s.budget)), 0)
 
 
 def _free_windows() -> int:
@@ -917,6 +937,12 @@ def _line_volumes(split: Split, device: torch.device) -> int:
             planes = tuple(shape[a:b] for shape, a, b in spans)
             inside = any(b == len(shape) for shape, _, b in spans)
             return extension().fold_volumes(planes, inside, torch.get_num_threads())
+        if folds:  # ``in_three`` of fold.cuh: the sums of a few coils, else nothing
+            first = folds[0]  # and its adjoint, or two and theirs
+            if len(folds) > 2 or not any(isinstance(f, FFT) for f in plain):
+                return 0
+            some = first.many // 2 if first.many >= 4 else 1
+            return 8 * math.prod(first.oshape) // split.count * min(some, split.count)
         from ._counts import callback_volumes
 
         one = callback_volumes(_product(split.core))
@@ -934,7 +960,7 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
     from . import _runtime
 
     if device.type == "cuda" and not split.zero_filled:
-        return _inside(split, device)
+        return _inside(split, device) or _folds(split, device)
     if not split.zero_filled:
         return device.type == "cpu" and _in_lines(split, device)
     if device.type == "cuda":
@@ -1011,6 +1037,27 @@ def _inside(split: Split, device: torch.device) -> bool:
         step = _step(op, device, torch.complex64)
         split.cache["inside", device] = getattr(step and step.fn, "inside", False)
     return split.cache["inside", device]
+
+
+def _folds(split: Split, device: torch.device) -> bool:
+    """Whether the core is a regular pattern that a card's own kernel takes
+    (runtime/cuda/lines/fold.cuh).  It walks the coils itself and reads the image
+    once for a few of them; given them one by one it reads and writes the image for
+    each, and the formula, asked about one coil, takes the plain kernel instead:
+    32 x 432 x 496, 12 coils, A40, 12.3 ms for 8.1."""
+    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    if not any(type(f).__name__ == "Fold" for f in plain):
+        return False
+    if any(_is_native(f) or hasattr(f, "_inflated_bytes") for f in plain):
+        return False
+    if ("folds", device) not in split.cache:
+        from ._apply import _step
+
+        op = _product(split.core)
+        split.cache["folds", device] = False  # what is asked while a trial runs
+        step = _step(op, device, torch.complex64)
+        split.cache["folds", device] = getattr(step and step.fn, "fused", False)
+    return split.cache["folds", device]
 
 
 def _mib(n: int) -> str:

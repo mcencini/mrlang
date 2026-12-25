@@ -148,6 +148,15 @@ def _view(op: LinearOperator) -> bool:
     return getattr(op, "_view", False)
 
 
+def _in_double(op: LinearOperator) -> bool:
+    """Whether a factor keeps its weights in double precision."""
+    from ._linop import _Adjoint
+
+    w = getattr(op.op if isinstance(op, _Adjoint) else op, "weights", None)
+    kinds = torch.complex128, torch.float64
+    return isinstance(w, torch.Tensor) and w.dtype in kinds
+
+
 def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
     if (
         dtype != torch.complex64
@@ -230,37 +239,6 @@ def _parts(
     return found
 
 
-def _wavelets(factors: list) -> list:
-    """``factors`` with the steps of each ``mr.Wavelet`` as one, where the card's
-    module does all axes of a level in one pass."""
-    from ._linop import Dwt, _Adjoint
-    from ._priors import Wavelet
-
-    out, i = [], 0
-    while i < len(factors):
-        f = factors[i]
-        back = isinstance(f, _Adjoint)
-        step = f.op if back else f
-        whole = Wavelet.at_once(step) if isinstance(step, Dwt) else None
-        if whole is None:
-            out.append(f)
-            i += 1
-            continue
-        run = factors[i : i + len(whole.steps)]
-        plain = [g.op if isinstance(g, _Adjoint) else g for g in run]
-        alike = all(isinstance(g, _Adjoint) == back for g in run)
-        order = [getattr(g, "place", -1) for g in plain]
-        want = list(range(len(whole.steps)))
-        same = all(getattr(g, "_on", None) is step._on for g in plain)
-        if not (alike and same and order == (want if back else want[::-1])):
-            out.append(f)
-            i += 1
-            continue
-        out.append(whole.H if back else whole)
-        i += len(run)
-    return out
-
-
 def _plan(
     op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
@@ -280,8 +258,6 @@ def _plan(
             "after the other, cut where the least lies between them",
         )
         return cache[device]
-    if kind == "cuda" and dtype == torch.complex64:
-        factors = _wavelets(factors)
     if any(_native(f) for f in factors):
         # Library transforms (the NUFFT) are steps of their own; the compiled
         # factors between them are planned, and fused, as usual.
@@ -365,6 +341,12 @@ def _plan(
                         f"no double-precision {kind} kernel for {missing!r}. mrlang computes in single precision "  # noqa: E501
                         "by default and ships no double kernels: build them with `tools/build_kernels.py "  # noqa: E501
                         "--double`, set MRLANG_JIT=1, or pass complex64 data."
+                    )
+                if _in_double(missing):
+                    raise MissingKernel(
+                        f"{missing!r} has arrays in double precision, and the image is in single. "  # noqa: E501
+                        "Make the operator of single ones, such as maps.to(torch.complex64); an "  # noqa: E501
+                        "image in complex128 asks for a computation in double."
                     )
                 raise MissingKernel(
                     f"no precompiled {kind} kernel for {missing!r}. Add its form to tools/build_kernels.py, "  # noqa: E501

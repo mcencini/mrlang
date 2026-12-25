@@ -176,24 +176,7 @@ class Wavelet(_Compose):
                 n >> level if d in self.axes else n for d, n in enumerate(shape)
             )
             steps += [Dwt(shape, a, extents, bank, shared) for a in self.axes]
-        for i, step in enumerate(steps):
-            step.place, step.of = i, (shape, self.axes, levels, wavelet)
         super().__init__(list(reversed(steps)))  # the last factor acts first
-
-    @staticmethod
-    def at_once(step: Dwt):
-        """The transform that ``step`` is part of as the card's module does it, or
-        None where that does not."""
-        from ._wavelet import Levels
-
-        if not hasattr(step, "of") or not Levels.serves(step.of[1], step.of[0]):
-            return None
-        if "whole" not in step._on:
-            try:
-                step._on["whole"] = Levels(*step.of)
-            except ValueError:  # a line shorter than the filter
-                step._on["whole"] = None
-        return step._on["whole"]
 
 
 def _blocks(
@@ -448,10 +431,15 @@ class _LowRankStep(Once):
 
     @staticmethod
     def applies(x: torch.Tensor, table: ctypes.Array | None, window: int | None):
-        """Whether it does for a table of ``_low_rank_table``.  A window is not taken
-        from a block by a map that is its own adjoint."""
-        kind = x.device.type
-        if table is None or window or x.dtype != torch.complex64:
+        """Whether it does for a table of ``_low_rank_table``."""
+        covers = _LowRankStep.covers(x.device.type, table, window)
+        return covers and x.dtype == torch.complex64
+
+    @staticmethod
+    def covers(kind: str, table: ctypes.Array | None, window: int | None) -> bool:
+        """The same for arrays of complex64.  A window is not taken from a block by a
+        map that is its own adjoint."""
+        if table is None or window:
             return False
         rows = [table[i : i + 6] for i in range(0, len(table), 6)]
         joint = math.prod(r[1] for r in rows if r[0] == 1)

@@ -30,6 +30,7 @@
 #include "common/differences.h"
 #include "common/ops.h"
 #include "common/passes.h"
+#include "common/search.h"
 #include "parts.h"
 
 namespace mrlang_solvers {
@@ -434,6 +435,7 @@ struct Prox {
   Prox *each;            // PROX_LIST: none of them PROX_HOST
   int64_t from;          // in such a list, the first entry of its part
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
+  void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -539,6 +541,68 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   return 1;
 }
 
+/// z <- the transpose of the derivative of prox(point), applied to z; `point` is kept.
+/// For PROX_WAVELET, whose buffer has room for two arrays of coefficients, and
+/// PROX_LOW_RANK.  To `slot`, unless negative, the derivative by the threshold of
+/// Re <z, prox(point)>.
+template <class V>
+int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, int64_t turn,
+              int slot) {
+  const double t = g.weight * step;
+  int64_t none[MAX_RANK] = {};
+  const int64_t *shift =
+      g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : none;
+  void *const room = g.coefficients < 0 ? nullptr : buffers[g.coefficients];
+  if (t <= 0)
+    return 0;
+  if (g.kind == PROX_LOW_RANK && g.derivative) {
+    if (g.shifts)
+      for (int k = 0; k < g.rank; ++k)
+        g.table[6 * k + 3] = shift[k];
+    return v.low_rank_back(g.derivative, point, g.rank, g.table, t, z, room, slot);
+  }
+  if (g.kind != PROX_WAVELET)
+    return 1;
+  int64_t dense[MAX_RANK], inside[MAX_RANK], whole = 1;
+  for (int64_t k = g.rank - 1, a = 1; k >= 0; --k) {
+    dense[k] = a;
+    inside[k] = whole;
+    a *= g.shape[k];
+    whole *= g.whole[k];
+  }
+  cx *const p = static_cast<cx *>(room), *const q = p + whole;
+  // The step is S T W, with the synthesis S.  Its transpose is W^H T S^H, where S^H is an
+  // analysis with the second pair of filters, and W^H a synthesis with the first.
+  auto analysis = [&](void *image, cx *c, const float *filters, int mode) {
+    if (g.levels) { // what lies between the bands stays as it is
+      v.zero(c, whole);
+      Prox h = g;
+      h.filters = filters;
+      h.modes[0] = h.modes[1] = mode;
+      if (int done = v.levels(h, image, c, shift, 0.0, true, false); done != 2)
+        return done;
+    }
+    v.roll(image, dense, c, inside, g.rank, g.shape, shift, 1);
+    return v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, filters, g.taps, mode);
+  };
+  if (analysis(point, p, g.filters, g.modes[0]) ||
+      analysis(z, q, g.filters + 2 * g.taps, g.modes[0] & g.modes[1]))
+    return 1;
+  v.tangent(q, p, t, 0, g.layout, slot);
+  const int mode = g.modes[0] | g.modes[1];
+  if (g.levels && g.modes[0] == (g.modes[0] & g.modes[1])) { // no mirror
+    Prox h = g;
+    h.filters = g.filters - 2 * g.taps; // those of the way back come second there
+    h.modes[1] = mode;
+    if (int done = v.levels(h, z, q, shift, 0.0, false, true); done != 2)
+      return done;
+  }
+  if (v.wavelet(g.function, q, g.rank, inside, g.back, g.count, g.filters, g.taps, mode))
+    return 1;
+  v.roll(q, inside, z, dense, g.rank, g.shape, shift, -1);
+  return 0;
+}
+
 // --- FISTA ------------------------------------------------------------------------
 
 enum : int32_t { FISTA_X = 0, FISTA_Z = 1, FISTA_G = 2, FISTA_B = 3 };
@@ -550,16 +614,117 @@ struct Fista {
   int64_t n, iters, check;
   const double *steps;   // of every iteration
   const double *shrinks; // the prox's, which continuation makes smaller
-  double p, q, r;        // the momentum: t <- (p + sqrt(q + r t^2)) / 2
+  double p, q, r;        // FISTA's momentum: t <- (p + sqrt(q + r t^2)) / 2
   double tol;
   int32_t started; // x is not zero: it gets the first prox
   int32_t result;  // on return, the buffer that holds the image
+  int32_t optimized; // see `pogm`; p, q and r are not used then
+  int32_t padding;
 };
+
+/// The momentum of the proximal optimized gradient method: D. Kim, J. A. Fessler,
+/// "Adaptive restart of the optimized gradient method for convex optimization", J.
+/// Optim. Theory Appl. 178 (2018), algorithm 3.  Its t grows without end, and on a
+/// problem that is better conditioned than the worst the image then swings around
+/// the solution.  The paper starts again where that shows; a limit that grows slowly
+/// takes as many steps or fewer (docs/design/solvers.md), and as it does not look at the
+/// image, places and frames solved apart take the steps of the whole.
+///
+/// The method goes `OVER` = 1 times t / t_next further along the gradient than FISTA,
+/// which is 0 here, and grows without bound from a step of 1 over the largest eigenvalue
+/// on, where FISTA forgives 4/3: in the limit of large t the bound is 1 + (1 - OVER) /
+/// (3 + OVER).  As the eigenvalue is an estimate from below, a little less: 1.096.
+struct Leaps {
+  static constexpr double OVER = 0.65;
+  double t = 1, gamma = 0; // of the step before
+  double of_new = 0, of_old = 0, of_x = 0;
+
+  /// For step `i` of size `step`: t, and what w - w_before, w - x and the prox's
+  /// argument before weigh in the prox's new argument.
+  void next(int64_t i, double step) {
+    const double longer = (1 + std::sqrt(1 + 4 * t * t)) / 2;
+    of_new = (t - 1) / longer;
+    of_x = OVER * t / longer;
+    of_old = i ? of_new * step / gamma : 0;
+    gamma = step * (1 + of_new + of_x); // so that a solution stays where it is
+    t = std::min(longer, std::max(10.0, 10.0 + double(i - 19) / 8));
+  }
+};
+
+/// FISTA's problem, a product and a prox a step, and FISTA's memory, in fewer steps.
+/// The two arrays the method keeps beside the image, the gradient step w and the
+/// prox's argument, are only read as one sum whose weights are known a step ahead: u.
+template <class V> int64_t pogm(V &v, Fista &f) {
+  void **buffers = f.normal->buffers;
+  constexpr int32_t x = FISTA_X, u = FISTA_Z;
+  void *b = buffers[FISTA_B];
+  f.result = x;
+  if (f.iters <= 0)
+    return 0;
+  if (f.started && prox(v, buffers, *f.prior, 0, x, f.shrinks[0], 0, f.hooks))
+    return -1;
+  v.combine(false, 0.0, buffers[x], buffers[u], f.n);
+  if (f.tol > 0)
+    v.norm(b, S1, f.n);
+  v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
+  const bool shares =
+      f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
+  Leaps now;
+  now.next(0, f.steps[0]);
+  for (int64_t i = 0; i < f.iters; ++i) {
+    Leaps then = now;
+    then.next(i + 1, f.steps[i + 1 < f.iters ? i + 1 : i]);
+    const Leap leap{static_cast<cx *>(buffers[x]),
+                    static_cast<cx *>(buffers[u]),
+                    nullptr,
+                    static_cast<cx *>(b),
+                    real(f.steps[i]),
+                    real(1 + now.of_new + now.of_x),
+                    real(-now.of_x - now.of_old),
+                    real(-then.of_new),
+                    real(then.of_old)};
+    const bool look = f.tol > 0 && i % f.check == 0;
+    if (look || !v.through(*f.normal, x, leap, &Leap::g, f.n)) {
+      if (shares)
+        v.flush();
+      if (apply(v, *f.normal, x, FISTA_G))
+        return -1;
+      if (look) {
+        v.distance(buffers[FISTA_G], b, S0, f.n);
+        double s[2];
+        v.read(S0, 2, s);
+        if (s[0] < f.tol * f.tol * s[1]) {
+          v.together(false);
+          return v.failed ? -1 : i;
+        }
+      }
+      Leap whole = leap;
+      whole.g = static_cast<const cx *>(buffers[FISTA_G]);
+      v.leap(whole, f.n);
+      if (shares)
+        v.flush();
+    }
+    // The weight is the next iteration's, as in `fista`.
+    const double shrink = f.shrinks[i + 1 < f.iters ? i + 1 : i] * now.gamma / f.steps[i];
+    if (prox(v, buffers, *f.prior, 0, x, shrink, i + 1, f.hooks))
+      return -1;
+    if (f.hooks.monitor) {
+      v.flush();
+      if (f.hooks.monitor(f.hooks.context, i, x))
+        return -1;
+    }
+    now = then;
+  }
+  v.together(false);
+  return v.failed ? -1 : f.iters;
+}
 
 /// BART's loop is prox, momentum, gradient, and one more prox at the end.
 /// This is the same sequence, cut before the gradient: the first prox acts on
 /// the start, and the first momentum has the weight zero.
 template <class V> int64_t fista(V &v, Fista &f) {
+  if (f.optimized)
+    return pogm(v, f);
   void **buffers = f.normal->buffers;
   // The gradient's memory is free from the step on, for the prox.
   void *b = buffers[FISTA_B];
@@ -1241,6 +1406,8 @@ using Evaluate = int (*)(void *context, int32_t point, int32_t x, int32_t deriva
 /// points[point].inverse for a damping of lam.  With a prior: points[point].damped,
 /// and in CG_R the vector that `lanczos` starts from.
 using Prepare = int (*)(void *context, int32_t point, double lam);
+/// Twice what comes with lam at the unknowns in buffer x: 2 g(x) + <x, ridge x>.
+using Penalty = int (*)(void *context, int32_t x, double *value);
 
 struct Newton {
   const Program *encoding; // E^H E on the images, or null for none
@@ -1255,8 +1422,7 @@ struct Newton {
   int32_t x, centre;                       // centre: x0 of lam |x - x0|^2, or -1 for zero
   int32_t held;                            // damped: the right-hand side while a step is tried
   // The same buffer without an encoding.  Or -1, undamped: `evaluate` holds no
-  // images of its own and leaves J^H (y - F(x)) in `held`, which without a prior
-  // is CG_R.
+  // images of its own and leaves J^H (y - F(x)) in `held`, without a prior in CG_R.
   int32_t images, normal_images;
   int32_t data;  // E^H y
   int32_t z;     // see System
@@ -1274,6 +1440,12 @@ struct Newton {
   double step;
   int64_t relaxed; // the first steps, which go `ratio` of the way
   double ratio;
+  // A step that does not lower the cost enough is tried again, shorter, before the next
+  // linear problem (common/search.h).  Undamped, `held` is then the right-hand side.
+  // With a prior, `penalty` is there too.
+  int32_t search;
+  Penalty penalty;
+  double misfit; // |y - F(x)|^2 by `evaluate`, for a search that has no images
 };
 
 /// The shifts of the first `turns` applications are used up.
@@ -1285,29 +1457,51 @@ inline void drawn(Prox &g, int64_t turns) {
 }
 
 /// The steps with a prior g: BART's moba (src/moba/iter_l1.c), u minimizes
-/// 1/2 |J u - r|^2 + lam (g(u) + 1/2 <u, ridge u>) for r = y - F(x) + J x.
+/// 1/2 |J u - r|^2 + lam (g(u) + 1/2 <u, ridge u>) for r = y - F(x) + J x.  With `search`
+/// a step goes only as far towards u as lowers the cost of x, by the share that this
+/// problem foretells.
 template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
   auto at = [&](int32_t k) { return f.points[0].normal.buffers[k]; };
   const Point &here = f.points[0];
   Fista &g = *f.inner;
   std::vector<double> steps, shrinks;
+  double misfit = 0, penalty = 0; // |y - F(x)|^2, and what comes with lam
+  // The misfit at the images that wait, and what `adjoint` takes to the gradient.
+  auto compare = [&] {
+    if (f.images < 0) {
+      misfit = f.misfit;
+      return 0;
+    }
+    if (f.search)
+      v.clear(S0, 2); // sums over the unknowns
+    if (f.encoding && apply(v, *f.encoding, f.images, f.normal_images))
+      return 1;
+    v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
+    if (f.search) {
+      v.read(S0, 1, &misfit);
+      misfit += f.energy;
+    }
+    return 0;
+  };
+  if (f.search && f.penalty(f.context, f.x, &penalty))
+    return -1;
+  bool seen = false; // the search was at x last
   for (int64_t i = 0; i < f.iters; ++i) {
     const double lam = f.weights[i];
-    if (f.evaluate(f.context, 0, f.x, true) || f.prepare(f.context, 0, lam))
+    if ((!seen && f.evaluate(f.context, 0, f.x, true)) || f.prepare(f.context, 0, lam))
       return -1;
     // First, while the images wait: no vector has to.
     v.combine(false, 0, at(CG_X), at(CG_X), f.n);
     const double largest = lanczos(v, here.normal, f.n, f.products);
     if (largest < 0 || v.failed)
       return -1;
-    if (f.encoding && apply(v, *f.encoding, f.images, f.normal_images))
+    if (!seen && compare())
       return -1;
     const int32_t gradient = f.images >= 0 ? int32_t(CG_R) : f.held;
-    if (f.images >= 0) {
-      v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
-      if (apply(v, here.adjoint, f.normal_images, CG_R))
-        return -1;
-    }
+    if (f.images >= 0 && apply(v, here.adjoint, f.normal_images, CG_R))
+      return -1;
+    if (f.search && f.images >= 0)
+      v.combine(false, 1, at(CG_R), at(f.held), f.n);
     if (apply(v, here.normal, f.x, FISTA_B))
       return -1;
     v.combine(true, 1, at(gradient), at(FISTA_B), f.n);
@@ -1320,6 +1514,46 @@ template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
     if (fista(v, g) < 0)
       return -1;
     drawn(*g.prior, g.iters + 1);
+    if (f.search) {
+      const bool last = i + 1 == f.iters;
+      // Free by now, and no operator of the model works in it.
+      const int32_t trial = g.result == FISTA_B ? int32_t(FISTA_X) : int32_t(FISTA_B);
+      double there = 0, now = 0, along[2];
+      if (f.penalty(f.context, g.result, &there))
+        return -1;
+      v.clear(S0, 2);
+      v.overlap(at(f.held), at(g.result), S0, f.n);
+      v.overlap(at(f.held), at(f.x), S1, f.n);
+      v.read(S0, 2, along);
+      mrlang::Backtrack way{misfit + lam * penalty, 0, 1e-6 * f.energy};
+      way.slope = 2 * (along[0] - along[1]) - lam * (there - penalty);
+      way.length = i < f.relaxed ? f.ratio : 1.0;
+      for (bool more = true; more;) {
+        const bool whole = way.length == 1;
+        const int32_t next = whole ? g.result : trial;
+        now = there;
+        if (!whole) {
+          v.combine(false, 1, at(f.x), at(trial), f.n);
+          v.mix(at(trial), at(g.result), 1.0 - way.length, way.length, f.n);
+          if (f.penalty(f.context, trial, &now))
+            return -1;
+        }
+        if (f.evaluate(f.context, 0, next, !last) || compare())
+          return -1;
+        const double value = misfit + lam * now;
+        seen = way.enough(value);
+        if (seen) { // where the next step begins
+          v.combine(false, 1, at(next), at(f.x), f.n);
+          penalty = now;
+          ++f.taken;
+          break;
+        }
+        more = way.shorter(value);
+      }
+      if (f.monitor && f.monitor(f.context, i, f.x))
+        return -1;
+      continue;
+    }
     if (i < f.relaxed)
       v.mix(at(f.x), at(g.result), 1.0 - f.ratio, f.ratio, f.n);
     else
@@ -1334,11 +1568,13 @@ template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
 /// min_x |E M(x) - y|^2 + lam |x - x0|^2 in the image domain.  With no damping
 /// every step is taken: BART's irgnm (src/iter/italgos.c), whose lam falls from
 /// step to step.  With it (Levenberg and Marquardt) a step that would raise
-/// the cost is not taken, and the next is shorter.  Returns the steps tried, or
-/// -1 when a host step failed.
+/// the cost is not taken, and the next is shorter.  With `search` a step is shortened
+/// first, along the same direction, and undamped ones have to lower their cost too, the
+/// one with their own lam.  Returns the steps tried, or -1 when a host step failed.
 template <class V> int64_t gauss_newton(V &v, Newton &f) {
   auto at = [&](int32_t k) { return k < 0 ? nullptr : f.points[0].normal.buffers[k]; };
-  const bool damped = f.damping > 0;
+  const bool damped = f.damping > 0, search = f.search;
+  double off[2] = {}; // where `look` was last: the misfit, and |x - x0|^2
   // The cost at buffer x, and with `derivative` the right-hand side in CG_R.
   auto look = [&](int32_t point, int32_t x, double lam, bool derivative, double &cost) {
     if (f.evaluate(f.context, point, x, derivative))
@@ -1349,12 +1585,14 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
       v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
     if (derivative && f.images >= 0 && apply(v, f.points[point].adjoint, f.normal_images, CG_R))
       return 1;
-    if (lam != 0) // without a derivative CG_R is of no more use
+    const bool pulled = lam != 0 || (search && !damped);
+    if (pulled) // without a derivative CG_R is of no more use
       v.pull(at(x), at(f.centre), at(CG_R), lam, S1, f.n);
-    if (damped) {
-      double s[2] = {};
-      v.read(S0, lam != 0 ? 2 : 1, s);
-      cost = s[0] + f.energy + lam * s[1];
+    if (damped || search) {
+      off[1] = 0;
+      v.read(S0, pulled ? 2 : 1, off);
+      off[0] = f.images < 0 ? f.misfit : off[0] + f.energy;
+      cost = off[0] + lam * off[1];
     }
     return 0;
   };
@@ -1379,7 +1617,7 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool last = i + 1 == f.iters;
     const double lam = f.weights[i] + mu;
-    if (damped)
+    if (damped || search)
       v.combine(false, 1, at(CG_R), at(f.held), f.n);
     if (f.prepare && f.prepare(f.context, point, lam))
       return -1;
@@ -1388,7 +1626,35 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
     v.combine(false, 0, at(CG_X), at(CG_X), f.n);
     if (cg(v, K, f.n, false, f.cg_tol, f.cg_iters, f.cg_check) < 0 || v.failed)
       return -1;
-    if (!damped) {
+    // The misfit is a difference of large numbers: allow for rounding.
+    mrlang::Backtrack way{cost, 0, 1e-6 * f.energy};
+    if (search) { // the derivative of |r|^2 is twice that of its half
+      v.overlap(at(f.held), at(CG_X), S2, f.n);
+      v.read(S2, 1, &way.slope);
+      way.slope *= 2;
+    }
+    if (!damped && search) {
+      way.before = off[0] + f.weights[i] * off[1];
+      way.length = i < f.relaxed ? f.ratio : 1.0;
+      double gone = 0, other = 0;
+      for (bool more = true; more;) {
+        v.combine(true, way.length - gone, at(CG_X), at(f.x), f.n);
+        gone = way.length;
+        if (look(point, f.x, f.weights[last ? i : i + 1], !last, other))
+          return -1;
+        const double value = off[0] + f.weights[i] * off[1];
+        if (way.enough(value)) {
+          ++f.taken;
+          break;
+        }
+        more = way.shorter(value);
+        if (!more) { // back to where it was
+          v.combine(true, -gone, at(CG_X), at(f.x), f.n);
+          if (!last && look(point, f.x, f.weights[i + 1], true, other))
+            return -1;
+        }
+      }
+    } else if (!damped) {
       v.combine(true, i < f.relaxed ? f.ratio : 1.0, at(CG_X), at(f.x), f.n);
       ++f.taken;
       if (!last && look(point, f.x, f.weights[i + 1], true, cost))
@@ -1396,14 +1662,18 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
     } else {
       const int32_t trial = CG_P; // free between two solves
       double other = 0;
-      v.gap(at(f.x), at(CG_X), nullptr, 1, at(trial), f.n);
       const int32_t next = f.single ? point : 1 - point;
-      if (look(next, trial, f.weights[i], !last, other))
-        return -1;
-      // The misfit is a difference of large numbers: allow for rounding.
-      if (other <= cost + 1e-6 * f.energy) {
+      bool taken = false;
+      do {
+        v.gap(at(f.x), at(CG_X), nullptr, way.length, at(trial), f.n);
+        if (look(next, trial, f.weights[i], !last, other))
+          return -1;
+        taken = way.enough(other);
+      } while (!taken && search && way.shorter(other));
+      if (taken) {
         v.combine(false, 1, at(trial), at(f.x), f.n);
-        point = next, cost = other, mu *= 0.2;
+        point = next, cost = other;
+        mu *= way.length == 1 ? 0.2 : 1.0;
         ++f.taken;
       } else {
         if (f.single && !last && f.evaluate(f.context, point, f.x, true))

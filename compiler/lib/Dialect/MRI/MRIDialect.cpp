@@ -206,7 +206,10 @@ LogicalResult MixOp::verify() {
     return emitOpError("domain and codomain must agree in rank and element type");
   if (axis < 0 || axis >= rank)
     return emitOpError("axis ") << axis << " is out of range";
-  int64_t matrix = getPacked() ? 1 : 2;
+  const int64_t over = getOver();
+  if (over < 0 || over > axis || (over && getPacked()))
+    return emitOpError("a dense matrix varies over at most the axes before its own");
+  int64_t matrix = (getPacked() ? 1 : 2) + over;
   if (getPlaces()) {
     auto places = cast<RankedTensorType>(getPlaces().getType());
     if (!getPacked() || weights.getRank() != 2)
@@ -215,7 +218,8 @@ LogicalResult MixOp::verify() {
         places.getRank() > rank - axis - 1)
       return emitOpError("places are 32-bit integers over at most the "
                          "dimensions after the axis");
-  } else if (weights.getRank() < matrix || weights.getRank() - matrix > rank - axis - 1)
+  } else if (weights.getRank() < matrix ||
+             weights.getRank() - matrix > rank - axis - 1)
     return emitOpError("weights need the matrix dimensions first and at "
                        "most the dimensions after the axis");
   if (getPacked() && !domain.isDynamicDim(axis) && !codomain.isDynamicDim(axis) &&

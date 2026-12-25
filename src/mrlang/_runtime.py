@@ -13,7 +13,7 @@ import platform
 import sys
 import time
 
-from . import _fft
+from . import _fft, _packed
 from ._compile import (
     CPU_LEVELS,
     WAVELET_NAMES,
@@ -102,7 +102,7 @@ def _cuda_packages() -> tuple[pathlib.Path, ...]:
 def kernel_path(name: str) -> pathlib.Path:
     """Where the library ``name`` is: beside the package or, for a card's, in
     one of the mrlang-cuda packages.  A path that is no file where there is none."""
-    path = _KERNEL_DIR / name
+    path = _packed.unpacked(_KERNEL_DIR / name)
     # A folder named by MRLANG_KERNELS is used alone.
     if path.is_file() or "MRLANG_KERNELS" in os.environ or "_cuda." not in name:
         return path
@@ -115,7 +115,12 @@ def card_libraries() -> list[pathlib.Path]:
     folders = [_KERNEL_DIR]
     if "MRLANG_KERNELS" not in os.environ:
         folders += _cuda_packages()
-    return sorted(p for folder in folders for p in folder.glob("*_cuda.so"))
+    found = {p for folder in folders for p in folder.glob("*_cuda.so")}
+    for packed in _KERNEL_DIR.glob("*_cuda.so.xz"):
+        library = packed.with_suffix("")
+        found.discard(library)  # an old one, where a new one cannot be written
+        found |= {p for p in [_packed.unpacked(library)] if p.is_file()}
+    return sorted(found)
 
 
 def card_hint(kind: str) -> str:
@@ -436,8 +441,12 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("halve", None, [ptr, ptr, i64]),
                 ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
+                ("varpro", i64, [ptr]),
+                ("varpro_along", i64, [ptr, ctypes.c_int]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
+                if wide and name.startswith("varpro"):
+                    continue
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where
             if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
@@ -710,6 +719,9 @@ def kernel(
             raise
     if fn is not None:
         fn.restype = None
+    if not double and kind == "cuda" and "mri.dwt" in text and "mri.fft" not in text:
+        # Whole levels at once (runtime/cuda/lines/wavelet.cuh), always the faster way.
+        return _line_kernel(text, fn) or fn
     if double or not ("mri.fft" in text or "mri.fold" in text):
         return fn
     # A form with a centred transform has a line kernel in its even

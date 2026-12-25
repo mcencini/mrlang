@@ -53,15 +53,15 @@ static Product product(const Problem &p) {
 
 template <class W> static void run(const Problem &p, const cx *in, cx *out, cudaStream_t stream) {
   const int threads = 256;
-  const int64_t count = p.gather ? p.voxels : p.frames * p.voxels;
+  const int64_t count = p.gather & GATHER ? p.voxels : p.frames * p.voxels;
   const int64_t want = (count + threads - 1) / threads;
   const unsigned blocks = unsigned(want < 65535 * 16 ? want : 65535 * 16);
   if constexpr (PRODUCTS<W>) {
-    if (p.gather)
+    if (p.gather & GATHER)
       k_gather_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
     else
       k_images_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
-  } else if (p.gather) {
+  } else if (p.gather & GATHER) {
     k_gather<W><<<blocks, threads, 0, stream>>>(p, in, out);
   } else {
     k_images<W><<<blocks, threads, 0, stream>>>(p, in, out);
@@ -132,12 +132,22 @@ template <class W, int T> struct Block {
   }
 };
 
+/// Two blocks of 256 threads fit a processor at 128 registers a thread, one above.
+/// Unlimited the kernels took 149 to 194; at 128 nothing goes to the stack, at 96 some does.
+/// A40, a spoke of 2 n samples an image, 100 images, 8 coils, there and back, ms: n = 128 3.85 to
+/// 3.25, 192 8.43 to 6.95, 256 15.07 to 12.57, 384 38.7 to 29.6; the same memory (14 to 117 MiB).
+#ifdef __maxnreg__
+#define TWO_BLOCKS __maxnreg__(128)
+#else
+#define TWO_BLOCKS
+#endif
+
 template <class T> __device__ __forceinline__ void add_atomic(cx *to, T a) {
   atomicAdd(&to->x, a.x);
   atomicAdd(&to->y, a.y);
 }
 
-template <class W, int T> __global__ void k_there(Samples q, Product f, const cx *in, cx *out) {
+template <class W, int T> __global__ TWO_BLOCKS void k_there(Samples q, Product f, const cx *in, cx *out) {
   const Block<W, T> b(q);
   const Problem &p = q.p;
   for (int k = b.tid; k < b.items; k += b.threads) {
@@ -189,7 +199,7 @@ template <class W, int T> __global__ void k_there(Samples q, Product f, const cx
 
 /// The samples are spread in whole numbers, which shared memory adds in one
 /// instruction (nufft_points.cuh), on a scale that no sum of them exceeds.
-template <class W, int T> __global__ void k_back(Samples q, Product f, const cx *in, cx *out) {
+template <class W, int T> __global__ TWO_BLOCKS void k_back(Samples q, Product f, const cx *in, cx *out) {
   __shared__ int peak;
   const Block<W, T> b(q);
   const Problem &p = q.p;
@@ -322,3 +332,6 @@ mrlang_cuda_series(const cx *in, const cx *, cx *out, cx *, const Problem *p, vo
 
 /// Tells Python that `Product` is served, with decays that are not held.
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_decays() { return 1; }
+
+/// And that `APART` is.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_apart() { return 1; }

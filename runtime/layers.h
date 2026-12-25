@@ -108,12 +108,12 @@ class Rooms {
 public:
   /// Whether what was put off has to run before `o`.
   bool meets(const Op &o, void *const *buffers) {
-    const bool step = o.kind == STEP;
+    const bool back = o.kind == BACK, step = o.kind == STEP || back;
     auto at = [&](int32_t k) { return k < 0 ? nullptr : buffers[k]; };
     const void *own[] = {at(o.out),   at(o.factors), step ? nullptr : at(o.dual), at(o.in[0]),
                          at(o.in[1]), at(o.in[2]),   at(o.in[3])};
     const bool sums = o.kind == RUN || o.kind == SUM || o.kind == SHRINK;
-    const int count = step ? 1 : 3 + (sums ? std::max(o.terms, 1) : TERMS);
+    const int count = back ? 4 : step ? 1 : 3 + (sums ? std::max(o.terms, 1) : TERMS);
     const void *room = step ? at(o.dual) : nullptr;
     bool meet = room && (others || has(touched, room));
     for (int k = 0; k < count; ++k)
@@ -318,15 +318,30 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
                                               out, o.part);
       break;
     }
-    case STEP: {
+    case STEP:
+    case BACK: {
       Prox &g = *o.prox;
+      if (g.kind == PROX_HOST) {
+        v.flush();
+        if (o.kind != STEP || !f.called || f.called(f.turns ? f.done : 0, i, o.in[0], o.out, o.t))
+          return -1;
+        break;
+      }
       if (g.coefficients >= 0)
         g.coefficients = o.dual;
       for (int64_t k = 0; g.kind == PROX_LIST && k < g.count; ++k)
         if (g.each[k].coefficients >= 0)
           g.each[k].coefficients = o.dual;
-      if (prox(v, buffers, g, 0, o.out, o.t, f.turns ? f.done : 0, Hooks{}))
-        return -1;
+      const int64_t turn = f.turns ? f.done : 0;
+      if (o.kind == STEP) {
+        if (prox(v, buffers, g, 0, o.out, o.t, turn, Hooks{}))
+          return -1;
+      } else if (o.t > 0) {
+        if (prox_back(v, buffers, g, out, buffers[o.in[0]], o.t, turn, slot(o.result)))
+          return -1;
+      } else if (o.result) {
+        *o.result = 0;
+      }
       break;
     }
     case DROP:
