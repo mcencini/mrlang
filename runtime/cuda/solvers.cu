@@ -413,6 +413,17 @@ EXPORT int64_t mrlang_cuda_downhill(Smooth *f, void **buffers, void *scalars, vo
   return checked(downhill(v, *f, buffers));
 }
 
+EXPORT double mrlang_cuda_halve(const void *x, void *out, int64_t n, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(halve(v, static_cast<const cx *>(x), static_cast<Half *>(out), n));
+}
+
+EXPORT int64_t mrlang_cuda_unhalve(void *in, void *x, int64_t n, double unit, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  v.run(Load{{static_cast<Half *>(in), float(unit), 0}, static_cast<cx *>(x)}, n, {}, {}, false);
+  return checked(int64_t(0));
+}
+
 EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(layers(v, *f));

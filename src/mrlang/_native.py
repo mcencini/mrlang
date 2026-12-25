@@ -1335,6 +1335,11 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
 ROUGH = 200
 
 
+def halves() -> bool:
+    """MRLANG_HALVES=0: nothing in half precision, to compare."""
+    return os.environ.get("MRLANG_HALVES", "") != "0"
+
+
 def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
     """Whether that one array is in half precision (runtime/common/halves.h): that of
     total variation, plain or generalized, with one or more images a direction, for a
@@ -1343,8 +1348,7 @@ def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
     is one image, whose errors are the result's: there it stays as it is."""
     if g is None or not rough or like.dtype != torch.complex64:
         return False
-    wanted = os.environ.get("MRLANG_HALVES", "") != "0"
-    return wanted and one_array(prior, g, balance, like)
+    return halves() and one_array(prior, g, balance, like)
 
 
 def movable(
@@ -1667,6 +1671,20 @@ def smooth(
     name = "nmapg" if bounds is None else "downhill"
     _launch(name, pool, ctypes.byref(run), pool.pointers())
     return pool.buffers[run.result]
+
+
+def halve(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """``x`` in half precision, and the unit of that (runtime/common/halves.h)."""
+    x = x.contiguous()
+    out = torch.empty((*x.shape, 2), dtype=torch.float16, device=x.device)
+    given = x.data_ptr(), out.data_ptr(), x.numel()
+    return out, _launch("halve", Pool([x]), *given)
+
+
+def unhalve(half: torch.Tensor, unit: float) -> torch.Tensor:
+    x = torch.empty(half.shape[:-1], dtype=torch.complex64, device=half.device)
+    _launch("unhalve", Pool([x]), half.data_ptr(), x.data_ptr(), x.numel(), unit)
+    return x
 
 
 def describe(normal, priors, like: torch.Tensor) -> str:

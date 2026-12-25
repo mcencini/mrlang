@@ -77,6 +77,25 @@ template <class W> struct Store {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out.put(i, x[i]); }
 };
 
+/// x = in
+struct Load {
+  static constexpr int In = 0, Out = 0;
+  Halved in;
+  cx *x;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { x[i] = in[i]; }
+};
+
+/// The n entries of x in halves, in units of a quarter of their mean size: the
+/// largest of 2^27 still fits if all others are zero.  Returns the unit.
+template <class V> double halve(V &v, const cx *x, Half *out, int64_t n) {
+  double size = 0;
+  v.norm(const_cast<cx *>(x), S0, n);
+  v.read(S0, 1, &size);
+  const double unit = size > 0 ? std::sqrt(size / double(n)) / 4 : 1.0;
+  v.run(Store<Halved>{x, {out, float(unit), float(1 / unit)}}, n, {}, {}, false);
+  return unit;
+}
+
 } // namespace mrlang_solvers
 
 #endif

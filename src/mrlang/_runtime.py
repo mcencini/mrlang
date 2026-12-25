@@ -417,6 +417,8 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("nmapg", i64, [ptr, ptr]),
                 ("downhill", i64, [ptr, ptr]),
                 ("layer", i64, [ptr]),
+                ("halve", f64, [ptr, ptr, i64]),
+                ("unhalve", i64, [ptr, ptr, i64, f64]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
                 fn = getattr(lib, f"mrlang_{kind}_{name}")

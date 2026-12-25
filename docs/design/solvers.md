@@ -319,6 +319,23 @@ GCC did not unroll in time (`entries` in `runtime/cpu/solvers.cpp`, `MRLANG_UNRO
 4 cores: the last step of a generalized split 9.9 to 5.2 ms, a sweep over its field 10.4 to
 7.8 ms.
 
+What a step of an unrolled network keeps for its gradient is in halves too, from 32 MiB on
+and where nobody else holds the array (`_lighter` in `_tape.py`): it is the point that the
+proximal step was applied to, or a direction, and a gradient there is no more exact than the
+image. On a card such an array waits in host memory, and half as much crosses. Eight steps
+with 5 cg iterations, 4 coils, 4 cores, one gradient; "learned" with the weights and steps
+learned, "data" with the gradient of the data alone:
+
+| | single | half |
+|---|---|---|
+| total variation, 128^3, learned | 4079 ms, 1236 MiB | 4387 ms, 916 MiB |
+| the same, data | 3963 ms, 580 MiB | 3906 ms, 460 MiB |
+| generalized, 96^3, learned | 2410 ms, 1292 MiB | 2618 ms, 928 MiB |
+| the same, data | 1990 ms, 705 MiB | 2278 ms, 553 MiB |
+
+The gradients by the learned numbers change by 1e-5 to 2e-4, those by the data by 8e-4: at
+an entry whose magnitude is just at the threshold the derivative jumps.
+
 ### A stack of images
 
 The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior

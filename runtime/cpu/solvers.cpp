@@ -944,6 +944,17 @@ EXPORT int64_t mrlang_cpu_downhill(Smooth *f, void **buffers, int threads) {
   return downhill(v, *f, buffers);
 }
 
+EXPORT double mrlang_cpu_halve(const void *x, void *out, int64_t n, int threads) {
+  Cpu v{threads};
+  return halve(v, static_cast<const cx *>(x), static_cast<Half *>(out), n);
+}
+
+EXPORT int64_t mrlang_cpu_unhalve(void *in, void *x, int64_t n, double unit, int threads) {
+  Cpu v{threads};
+  v.run(Load{{static_cast<Half *>(in), float(unit), 0}, static_cast<cx *>(x)}, n, {}, {}, false);
+  return int64_t(0);
+}
+
 EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   Cpu v{threads};
   return layers(v, *f);
