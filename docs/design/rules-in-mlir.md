@@ -264,7 +264,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 
    The answers agree to 8e-7. So what is left on a card is the encoding of regular lines:
    without the rotations a shot takes about 4.5 ms by hand and 10.6 by `fold_normal` with
-   12 coils, 11 and 28.6 with 32. (The plain kernel, which the first call tries beside the
+   12 coils, 11 and 28.6 with 32: a card had short transforms for at most 16 places that
+   fall on one another, and three shots of acceleration 8 have 24. `in_three_any`
+   (`fold.cuh`) takes any number now, right on a processor, not timed on a card yet. (The plain kernel, which the first call tries beside the
    other, read the three numbers of a shear on the host and ended the process; corrected,
    `emitRamp` in `LowerToLinalg.cpp`.) The kernel of rotations leaves
    lengths its transform does not take, odd ones among them, to the plain kernel, and

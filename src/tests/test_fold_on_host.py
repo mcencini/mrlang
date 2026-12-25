@@ -63,6 +63,22 @@ def test_one_pass_is_the_same_normal(name, storage, passes, tmp_path):
     _against_the_plain_way(A.N, made, x, None, ends=True)
 
 
+@pytest.mark.parametrize("name", ["many places", "seven places"])
+def test_more_coils_than_registers(name, passes, tmp_path):
+    """Any number of places: the coils go in groups, which add up in the image."""
+    shape, mask = CASES[name]
+    torch.manual_seed(0)
+    maps = torch.randn(37, *shape, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=mask)
+    short = _lattice.stand_in(A.N, torch.device("cpu"))
+    assert short._factors()[-2].many == (24 if name == "many places" else 7)
+    made = _host_line_kernel(short, tmp_path, more=(passes,))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    x = torch.randn(shape, dtype=torch.complex64)
+    _against_the_plain_way(A.N, made, x, None, ends=True)
+
+
 def _as_a_processor(op, x, want, tmp_path):
     """The kernel of ``op`` that a processor's library has, which puts its
     answer down, or adds it to what a solver keeps."""
@@ -138,7 +154,8 @@ def test_the_choice_asks_the_kernels_what_they_take(passes, tmp_path, monkeypatc
     monkeypatch.setattr(_runtime, "lines", lambda: card)
     assert _runtime.folds(1, 8, 62, True)
     assert _runtime.folds(3, 2, 64, True)
-    assert not _runtime.folds(1, 7, 62, True)  # no kernel for seven places
+    assert _runtime.folds(1, 24, 36, True)  # any number of places
+    assert not _runtime.folds(3, 5, 62, True)  # two folds of these have no kernel
     assert not _runtime.folds(3, 2, 512, True)  # more places than threads
     monkeypatch.setattr(_runtime, "lines", lambda: None)
     assert not _runtime.folds(1, 8, 62, True)
@@ -148,7 +165,7 @@ def test_the_cost_counts_the_passes():
     """Nothing transformed: the image in and out and every map once.  With short
     lines left: the image read twice and written once for a few coils, every map
     twice, the sums four times.  Never a bank of coil images."""
-    for name, passes in (("shifted", 1), ("partial", 3)):
+    for name, passes in (("shifted", 1), ("partial", 3), ("many places", 3)):
         shape, mask = CASES[name]
         maps, _ = problem(shape, None)
         A = mr.Sense(maps, mask=mask)
