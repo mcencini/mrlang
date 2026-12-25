@@ -1046,3 +1046,38 @@ def test_the_largest_eigenvalue_of_a_singular_operator(device, start, monkeypatc
         assert abs(mr.max_eig(A.N, like, iters=iters) - 1) < 1e-4
         python = in_python(lambda n=iters: mr.max_eig(A.N, like, n), monkeypatch)
         assert abs(python - 1) < 1e-4
+
+
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+@pytest.mark.parametrize("made", ["parts", "successive", "normalized", "box", "own"])
+def test_gradients_of_weights_inside_priors(solver, made):
+    """Of a prior in a prior, of a bound, and of a function in one."""
+    P = mr.priors
+    b, c = torch.randn(
+        2, 3, 8, 8, dtype=torch.complex64, generator=torch.Generator().manual_seed(0)
+    )
+    D = torch.rand(3, 8, 8, generator=torch.Generator().manual_seed(1)) + 0.5
+    N = mr.Diagonal(D).N
+
+    def prior(w):
+        waves = P.Wavelet((-2, -1), w, randshift=False)
+        shrinks = P.ImplicitPrior(lambda v: v / (1 + w))
+        return {
+            "parts": lambda: P.Parts((1, None), (2, waves)),
+            "successive": lambda: P.Successive(waves, P.L1(0.1)),
+            "normalized": lambda: P.Normalized(P.L1(w)),
+            "box": lambda: P.Box(-w, w),
+            "own": lambda: P.Parts((2, shrinks), (1, None)),
+        }[made]()
+
+    def loss(w):
+        how = {"cg_iters": 20} if solver == "admm" else {}
+        x = getattr(mr, solver)(N, b, prior(w), iters=100, **how)
+        return (c.conj() * x).sum().real
+
+    w = torch.tensor(0.05 if made == "normalized" else 0.2, requires_grad=True)
+    loss(w).backward()
+    with torch.no_grad():
+        want = (loss(w + 1e-3) - loss(w - 1e-3)) / 2e-3
+    # Entries that pass a threshold in between make the difference rough.
+    assert abs(float(w.grad - want)) < 8e-2 * abs(float(want)) + 5e-3

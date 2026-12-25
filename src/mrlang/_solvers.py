@@ -193,10 +193,7 @@ def _moves(normal) -> bool:
 
 def _reaches(normal, b, priors) -> bool:
     """Whether a derivative may be asked for of a solve with these."""
-    fixed = (
-        _library_prior(p) and not tracked(getattr(p, "weight", None)) for p in priors
-    )
-    return tracked(b) or _moves(normal) or not all(fixed)
+    return tracked(b) or _moves(normal) or not all(map(_fixed, priors))
 
 
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:
@@ -574,11 +571,24 @@ def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=
 
 
 def _library_prior(prior) -> bool:
-    """Whether everything a derivative can reach is in the prior's weight."""
+    """Whether everything a derivative can reach is a tensor the prior has, or one
+    of the priors it is made of."""
     from .priors import Prior
 
     known = type(prior).__module__ == Prior.__module__
     return known and not hasattr(prior, "denoiser")
+
+
+def _fixed(prior) -> bool:
+    """Whether no derivative is asked for by what the prior is made of, and that is
+    known: a function or a network may hold anything."""
+
+    def still(v) -> bool:
+        if isinstance(v, tuple | list):
+            return all(map(still, v))
+        return _fixed(v) if hasattr(v, "prox") else not tracked(v)
+
+    return _library_prior(prior) and all(map(still, vars(prior).values()))
 
 
 def _linear_prox(prior, prox, point, joint_axes=None):
@@ -609,7 +619,7 @@ def _linear_prox(prior, prox, point, joint_axes=None):
 def _parameters(prior, prox, point):
     """The proximal step at a fixed ``point``, where it depends on something
     that is differentiated; None otherwise."""
-    if _library_prior(prior) and not tracked(getattr(prior, "weight", None)):
+    if _fixed(prior):
         return None
     p = prox(point().clone())
     return p if tracked(p) else None

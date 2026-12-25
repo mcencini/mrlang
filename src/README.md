@@ -403,8 +403,9 @@ A model is differentiable also by what it was given: known maps, transmit
 fields, the basis and the numbers of the sequence, as `M(x)` with any of them
 requiring a gradient.
 
-Solutions of `gauss_newton` and `varpro` are differentiable by the data and the starting point, in
-PyTorch's backward and forward modes. The iterations are not recorded: the
+Solutions of `gauss_newton`, `irgnm` and `varpro` are differentiable by the data and
+the starting point, in PyTorch's backward and forward modes; those of `irgnm`
+with a `prior` also by the prior's weight, or by the network it is. The iterations are not recorded: the
 equation that the solution satisfies is differentiated, which takes one more
 linear solve. This assumes a converged fit with a small remaining misfit.
 

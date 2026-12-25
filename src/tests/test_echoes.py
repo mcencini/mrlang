@@ -169,7 +169,7 @@ def test_echoes_after_an_inversion(fat, field, device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("spokes", [5, 40])
+@pytest.mark.parametrize("spokes", [3, 40])
 @pytest.mark.parametrize("fat, smooth", [(True, (222.0, 32.0)), (False, None)])
 def test_a_step_from_what_the_derivative_is_made_of(fat, smooth, spokes, device):
     """Without the images and their derivative, the step that has them."""
