@@ -95,6 +95,17 @@ cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaS
 
 #endif
 
+/* The same number, though the compiler does not know: what follows from it is worked
+ * out again for each step of a coil, where a thread would otherwise hold all the
+ * pointers of an image through the transforms, and run out of registers. */
+__device__ __forceinline__ size_t anew(unsigned i)
+{
+#if defined(__NVCC__) && defined(__CUDA_ARCH__)
+	asm volatile("mov.u32 %0, %1;" : "=r"(i) : "r"(i));
+#endif
+	return i;
+}
+
 /* All blocks of a slice have written what the others read next. */
 __device__ __forceinline__ void meet(unsigned* met, unsigned K)
 {
@@ -126,7 +137,10 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 	const unsigned x0 = bx * a.T0, T0 = a.T0, T1 = a.T1;
 
 	/* One table where the axes are as long as each other. */
-	cplx* const second = (a.t0 == a.t1) ? all : all + Planes::table(l0.P);
+	/* An offset and not one of two pointers: ptxas would no longer know that they are
+	 * in shared memory, and load through the slower generic way. */
+	const unsigned further = (a.t0 == a.t1) ? 0 : (unsigned)Planes::table(l0.P);
+	cplx* const second = all + further;
 	cplx* const tile = second + Planes::table(l1.P);
 	cplx* const sum = tile + a.room;
 	const Roots r0{ all }, r1{ second };
@@ -134,7 +148,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 	for (unsigned k = tid; k < l0.P; k += n)
 		all[Roots::place(k)] = a.t0[k];
 
-	if (second != all)
+	if (0 != further)
 		for (unsigned k = tid; k < l1.P; k += n)
 			second[Roots::place(k)] = a.t1[k];
 
@@ -154,33 +168,38 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 
 		for (unsigned c = 0; c < a.coils; c++) {
 
-			const size_t image = ((size_t)c * a.items + f) * a.count;
-			const auto r = m.at(image + own);
+			const unsigned image = (c * a.items + f) * a.count;
 
 			MRLANG_SYNC();
 
-			if (x0 < a.n1)
-				strided_tile(fwd, l0, ToPlane<decltype(m.in(r))>{ m.in(r), mine }, true, T0, tile, r0, bx, 0, tid, n);
+			if (x0 < a.n1) {
+
+				const auto in = m.in(m.at(anew(image + own)));
+				strided_tile(fwd, l0, ToPlane<decltype(in)>{ in, mine }, true, T0, tile, r0, bx, 0, tid, n);
+			}
 
 			meet(met, a.K);
 
 			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
 
 				if constexpr (Many::rows)
-					mixed_tile(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(image)), T1, tile, r1, t, tid, n);
+					mixed_tile(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 				else
-					inner_tile(W, l0.P, a.n1, l1, outer, m.mid(r), T1, tile, r1, t, tid, n);
+					inner_tile(W, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 
 				MRLANG_SYNC();
 			}
 
 			meet(met, a.K);
 
-			if (x0 < a.n1)
-				strided_tile(back, l0, FromPlane<decltype(m.out(r))>{ m.out(r), mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
+			if (x0 < a.n1) {
+
+				const auto out = m.out(m.at(anew(image + own)));
+				strided_tile(back, l0, FromPlane<decltype(out)>{ out, mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
+			}
 		}
 
-		const auto out = m.out(ends.at((size_t)f * a.count + own));
+		const auto out = m.out(ends.at(anew(f * a.count + own)));
 
 		MRLANG_SYNC();
 

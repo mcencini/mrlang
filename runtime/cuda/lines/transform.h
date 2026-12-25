@@ -299,7 +299,17 @@ struct Roots {
 	const cplx* at;
 
 	MRLANG_BOTH_MEMBER static size_t place(size_t k) { return k + (k >> 4); }
-	MRLANG_BOTH_MEMBER cplx operator[](size_t k) const { return at[place(k)]; }
+	MRLANG_BOTH_MEMBER cplx operator[](size_t k) const
+	{
+		const cplx* const w = at + place(k);
+
+#if defined(__NVCC__) && defined(__CUDA_ARCH__)
+		/* A unit that holds plane_kernel (plane.cuh) loses the table's address space
+		   in all its kernels without this: 82 generic loads in each. */
+		__builtin_assume(__isShared(w));
+#endif
+		return *w;
+	}
 };
 
 /* v exp(SIGN 2 pi i k / 16), k < 8: the turns inside a butterfly of up to
