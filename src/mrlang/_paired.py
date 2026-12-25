@@ -197,6 +197,14 @@ class Pairs(LinearOperator):
             return None
         return Pairs(right.ishape, self.sets, maps, self.state, self.device)
 
+    def _to_come(self, alone: bool) -> int:
+        from ._nufft import _to_come
+
+        if self.sets.device.type != "cpu":
+            return 0
+        units = self.sets.view(4, 2, *self.sets.shape[1:])
+        return _to_come(units, self.device, self.state.get("slots_", {}), alone)
+
     def _name(self) -> str:
         return "Coils.H @ Pairs @ Coils" if self.maps is not None else "Pairs"
 

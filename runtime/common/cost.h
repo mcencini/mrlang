@@ -223,6 +223,84 @@ inline bool scattered(int64_t count, int64_t copy, int64_t budget, bool inside) 
   return inside || 2.0 <= 0.1 * 5.0 * count || 2 * copy > budget;
 }
 
+// --- solves taken apart (parts.h) ----------------------------------------------------
+
+/// Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
+/// volume against 2^22 points, ms an iteration and MiB beside the data:
+/// conjugate gradients 35.3, 528 to 28.4, 544; with rank 4 157.7, 2208 to 124.7,
+/// 1538; FISTA with wavelets in the plane 38.8, 412 to 32.4, 515, and with maps
+/// and data in host memory 149.3, 512 to 43.5, 419.  ADMM with total variation:
+/// 360.8, 784 whole; 2^20, 2^21, 2^22 and 2^23 points: 302.6, 248; 288.9, 368;
+/// 275.9, 608; 274.9, 1088.  The least memory within 5 % of the fastest.  Of all
+/// coefficients together: a stack of rank 4, 128 x 256^2, 6 coils, 32, 16 and 4 slices
+/// 69.6, 736; 69.8, 496; 72.6, 316.
+constexpr int64_t FULL = 1 << 21;
+
+/// Places for each thread of a processor.  With 4 threads, whole volume against
+/// 16 places, seconds for 30 products and MiB added at the peak:
+/// conjugate gradients 256^3, 4 coils: 3.4, 516 to 2.6, 196; 128^3, 8 coils,
+/// rank 4: 3.8 to 5.1, 407 to 3.8 to 4.0, 215; FISTA with wavelets in the plane,
+/// 256^3: 5.1, 404 to 5.0 to 5.3, 184; 128^3, rank 4: 5.4, 369 to 5.0, 205.
+/// 4 places are slower by a fifth in some, 32 hold more and gain nothing.  With
+/// a regular pattern and short transforms (fold.cuh), 12 coils, ms and MiB an
+/// iteration of 30: 40 x 270 x 310 54 and 153 to 30 and 32, 32 x 432 x 496 115
+/// and 261 to 72 and 104.
+constexpr int64_t AT_ONCE = 4;
+
+/// A solver's vectors that are left whole on a processor: total variation at
+/// 96^3 holds 24 MiB in place of 42 and takes 50 ms an iteration for 41.
+constexpr int64_t SMALL = 64 << 20;
+
+/// `size` of `count` made larger until parts of one size cover it: 57 of 64 places
+/// would be solved for twice, nearly all of them (A40, 64 x 192^2: 87.6 ms an
+/// iteration for 49.6).
+inline int64_t even(int64_t count, int64_t size) {
+  size = std::clamp<int64_t>(size, 1, count);
+  const int64_t parts = (count + size - 1) / size;
+  return (count + parts - 1) / parts;
+}
+
+/// How many places along the readout, planes of so many coils and coefficients, a
+/// solve that holds `vectors` arrays like the image has at a time; 0: all of them.
+/// `asked`: 0, or so many.
+inline int64_t places_at_once(bool card, int64_t places, const Shape &plane, int64_t coils,
+                              int64_t count, double vectors, int64_t applications,
+                              int64_t threads, int64_t budget, int64_t asked) {
+  if (asked > 0)
+    return std::min(asked, places);
+  const int64_t flat = entries(plane);
+  if (card) {
+    const double one = COMPLEX * double(flat) * (coils + count * (vectors + 2));
+    const int64_t full = std::max<int64_t>(1, (FULL / count + flat - 1) / flat);
+    return even(places, std::min(full, int64_t(budget / one)));
+  }
+  const int64_t size = AT_ONCE * threads;
+  const bool small = vectors * COMPLEX * places * count * flat < SMALL;
+  return size >= places || small || !turned(places, plane, coils, count, applications, threads)
+             ? 0
+             : size;
+}
+
+/// How many frames, phases or contrasts of so many entries (_items.py); 0: all of them.
+/// `whole`: several are one product too; small ones fill a kernel, or a processor's
+/// threads, together.  `beside`: they lie in front of the coefficients there.
+inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole, bool beside,
+                             double vectors, int64_t threads, int64_t asked) {
+  if (!card && asked <= 0 && vectors * COMPLEX * items * each < SMALL)
+    return 0;
+  if (!whole)
+    return 1;
+  const int64_t full = card ? FULL : threads << 18;
+  int64_t size = asked > 0 ? asked : (full + each - 1) / each;
+  if (!beside) {
+    if (size > 1 && asked <= 0)
+      return 0;
+    size = 1;
+  }
+  size = even(items, size);
+  return size < items ? size : 0;
+}
+
 // --- transforms on the CPU ----------------------------------------------------------
 
 /// The transform library: oneMKL (PyTorch's or its own), DUCC0, or another.

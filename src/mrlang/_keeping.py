@@ -2,7 +2,8 @@
 
 A denoiser keeps the image it was given and runs again, patch after patch, for the
 gradient.  Where memory is to spare, the results inside the network can stay instead,
-which saves a whole run of it.  ``Keeping`` decides that for all iterations at once:
+which saves a whole run of it.  ``Keeping`` decides that for all iterations at once
+(``kept`` in runtime/common/budget.h):
 
 - Patches cost the same to keep and to run again, so only their number matters, and
   the last ones are kept.  The backward pass begins with those and gives their memory
@@ -21,10 +22,9 @@ from __future__ import annotations
 import contextlib
 from contextvars import ContextVar
 
-_NOW: ContextVar[Keeping | None] = ContextVar("mrlang_keeping", default=None)
+from ._call import extension
 
-#: Images a solver's step and its gradient work in, ADMM with one prior; measured.
-_WORKING = 16
+_NOW: ContextVar[Keeping | None] = ContextVar("mrlang_keeping", default=None)
 
 
 def current() -> Keeping | None:
@@ -51,10 +51,6 @@ class Keeping:
         """How many of the ``patches`` of this call are kept.  In bytes: ``cost`` of
         a patch kept, ``inside`` what the gradient of one takes besides, ``image`` what
         a call keeps anyway, and ``weights`` those of the network."""
-        # Beside them, in the backward pass: the images, and those a solver works in;
-        # the weights' gradients of a call and of all calls; those inside a patch.
-        fixed = (self.calls + _WORKING) * image + 2 * weights + inside
-        cost += cost // 64  # what the allocator adds, 1 % on the CPU
-        most = max(self.memory - fixed, 0) // max(cost, 1)
         later = (self.calls - self.done) * patches
-        return min(max(most - later, 0), patches)
+        of_a_call = patches, cost, inside, image, weights
+        return extension().kept(self.memory, self.calls, later, *map(int, of_a_call))

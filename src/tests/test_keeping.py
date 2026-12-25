@@ -34,8 +34,10 @@ class Net(nn.Module):
 
 @pytest.fixture(autouse=True)
 def _exact_convolutions(monkeypatch):
-    """cuDNN rounds float32 convolutions to TF32 (three digits) by default."""
+    """cuDNN rounds float32 convolutions to TF32 (three digits) by default; and what
+    waits for a gradient is in half precision (``test_halves.py``)."""
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
 
 
 def encoding(device):
@@ -302,7 +304,7 @@ def test_what_a_step_keeps_for_the_gradient_may_wait_elsewhere(block, monkeypatc
 
     want, moved = steps(learned), []
 
-    def aside(t):
+    def aside(t, size=None):
         moved.append(t.clone())
         return moved[-1]
 
@@ -344,7 +346,7 @@ def test_what_waits_elsewhere_comes_back_early(name, monkeypatch):
             taken.append(self)
             return self.t
 
-    monkeypatch.setattr(_stream, "aside", lambda t: t.clone())
+    monkeypatch.setattr(_stream, "aside", lambda t, size=None: t.clone())
     monkeypatch.setattr(_stream.Early, "start", Early)
     for a, b in zip(unrolled(name, "cpu"), want, strict=True):
         assert rel(a, b) < 1e-5

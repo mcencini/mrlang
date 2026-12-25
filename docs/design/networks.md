@@ -320,6 +320,16 @@ takes the gradient of the energy there once more in the backward pass. Before, i
 the residual of its equation with all that went into it: in a training step of six
 iterations (48^3, rank 4, CPU) 25 images are held now where 38 were, in the same time.
 
+The linear solve of that gradient asks for the energy's second derivative at the result,
+times an image, three times or more. PyTorch tells a function what its inputs need in
+general, not what is asked for, so each time the gradients of all weights were made too.
+Now none are (`images_only`), both images go through the filters side by side with no
+plane filtered twice (`_wcrr._Bent`), and what is between the filters and their adjoints
+is a pass of its own (`turn_on` in runtime/potential.h). One such product for 4 x 48^3
+takes 217 ms where a gradient of the energy takes 130 (four cores, AVX-512); the three
+solves of a training step 2.0 s in place of 5.3, its whole backward pass 5.0 in place of
+8.1.
+
 ## Training an unrolled network in a given memory
 
 `mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
@@ -554,11 +564,22 @@ alone (solvers.md, "Deep equilibrium"), all with 8 GB:
 | unrolled, a training step | 13.1 | 6815 | 32.9 | 7540 |
 | plug-and-play, `mr.admm` | 6.3 | 6201 | 17.5 | 7276 |
 | deep equilibrium, a training step | 14.3 | 7817 | out of memory | |
+| the same at a111cdd | | | 75.2 | 7542 |
 
 The radial deep equilibrium step was 90 MiB short in the step that is recorded: the
 function's schedule holds 2 GB more than the slow one did (3846 MiB against 1890 before
 the step). Since then that step works in the arrays of the one before, as the others do,
-and the gradient's sum waits in host memory; not run on a card yet.
+and the gradient's sum waits in host memory, so it fits (last row).  A gradient step
+takes 8.7 s against 4.7 s forward, because its linear solve starts from zero and has to
+converge.  `mr.Circulant` does not shorten that solve (this case at 48^3 on the CPU, `rho`
+0.5, largest eigenvalue 44: 1.3e-3 off after 25 steps without it, 1.9e-3 with it).
+
+On the CPU, what a network frees stays with the C library, which cannot return a piece
+while others above it are in use, and large arrays never come from there: 0.8 GB after
+the gradient of a DRUNet. `_runtime.heap_returned` hands it back after a long run (20 ms),
+as `empty_cache` does on a card. MiB held between the network's runs in a gradient, 48^3,
+patches of 32, before and after: DRUNet unrolled 1599 and 413, of which its weights and
+their gradients are most, UNet unrolled 174 and 108, UNet as deep equilibrium 99 and 53.
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.

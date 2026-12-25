@@ -1030,7 +1030,7 @@ def test_a_small_budget_makes_slabs_by_itself():
     assert "runs whole" in A.N.plan()
     x = torch.randn(n, n, dtype=torch.complex64)
     want = A.N(x)
-    with mr.memory(budget=3 * 2 * 8 * n * n):  # room for three coils
+    with mr.memory(budget=3 * 8 * n * n):  # room for three coils
         B = P @ F @ C
         assert "3 slab(s) of 3" in B.N.plan()
         assert "headroom" in B.N.plan()
@@ -1174,10 +1174,10 @@ def test_solver_vectors_come_out_of_the_operator_budget():
     A = mr.Sense(maps, mask=mask)  # fully sampled, A.N would need no slabs
     b = A.H(A(x))
     want = mr.cg(A.N, b, iters=8)
-    kib = 1024  # an image is 8 KiB, a slab entry needs 16 KiB
-    with mr.memory(budget=100 * kib):
+    kib = 1024  # an image is 8 KiB, which is what a kernel holds for a coil
+    with mr.memory(budget=60 * kib):
         N = A.N
-        assert "slab(s) of 6 " in N.plan()
+        assert "slab(s) of 7 " in N.plan()
         seen = []
 
         def normal(v):
@@ -1190,7 +1190,7 @@ def test_solver_vectors_come_out_of_the_operator_budget():
         with mr.reserve(b, 100):  # more than the budget: one entry at a time
             assert "slab(s) of 1 " in N.plan()
             assert rel(N(x), A.N(x)) < 1e-5
-    assert all("slab(s) of 4 " in line for line in seen), seen[0]
+    assert all("slab(s) of 3 " in line for line in seen), seen[0]
     assert "set aside for the solver" in seen[0]
     assert rel(got, want) < 1e-5
 
@@ -1685,7 +1685,7 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
 
         def free(device):
             seen.append(held() is None)
-            return 64 << 10  # too little for the operator below, whole
+            return 32 << 10  # too little for the operator below, whole
 
         monkeypatch.setattr(_stream, "free_memory", free)
         A = mr.Sense(maps, mask=torch.ones(32, 32))

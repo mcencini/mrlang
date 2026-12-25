@@ -745,7 +745,11 @@ class _Step(torch.autograd.Function):
         ctx.plan, ctx.needs, ctx.values = plan, needs, values
         ctx.device = None if given is None else given.device
         made, saved, _ = plan.forward(needs, values, inputs, spent)
-        ctx.aside, ctx.early = [_stream.aside(t) for t in saved], None
+        others = [t for t, gone in zip(inputs, spent, strict=True) if not gone]
+        sizes = [t.numel() * t.element_size() for t in saved]
+        saved, ctx.shapes = _lighter(saved, [*made, *others])
+        ctx.aside = list(map(_stream.aside, saved, sizes))
+        ctx.early = None
         stay = zip(saved, ctx.aside, strict=True)
         ctx.save_for_backward(*(t if away is None else None for t, away in stay))
         return tuple(made)
@@ -762,10 +766,14 @@ class _Step(torch.autograd.Function):
             spent = ()
         grads = [g.resolve_conj().contiguous() for g in grads if g is not None]
         saved = _back(ctx)
+        fresh = [
+            away is not None or shape is not None
+            for away, shape in zip(ctx.aside, ctx.shapes, strict=True)
+        ]
         for f, _ in ctx.next_functions:
             _ahead(f)
         numbers, made = ctx.plan.backward(
-            ctx.needs, given, ctx.values, saved, grads, spent, None not in ctx.aside
+            ctx.needs, given, ctx.values, saved, grads, spent, all(fresh)
         )
         if ctx.device is not None:
             numbers = torch.tensor(numbers, dtype=torch.float64, device=ctx.device)
@@ -779,7 +787,7 @@ class _Step(torch.autograd.Function):
 def _back(node) -> list[torch.Tensor]:
     """What a step kept, where it runs."""
     early, node.early = node.early or {}, None
-    return [
+    saved = [
         (
             t
             if away is None
@@ -791,6 +799,26 @@ def _back(node) -> list[torch.Tensor]:
         )
         for i, (t, away) in enumerate(zip(node.saved_tensors, node.aside, strict=True))
     ]
+    if any(shape is not None for shape in node.shapes):
+        node.maybe_clear_saved_tensors()  # unless the graph is used once more
+    for i, shape in enumerate(node.shapes):
+        if shape is not None:
+            saved[i] = _native.unhalve(saved[i], shape)
+    return saved
+
+
+def _lighter(saved, others):
+    """What a step keeps for its gradient, and the shape of what is in half precision
+    of that, or None: large arrays that nobody else holds, as ``others`` are held.
+    A gradient is no more exact than the image it is taken at."""
+    held = {t.untyped_storage().data_ptr() for t in others}
+    out, shapes = [], []
+    for t in saved:
+        light = t.dtype == torch.complex64 and _stream.large(t) and _native.halves()
+        light = light and t.untyped_storage().data_ptr() not in held
+        out.append(_native.halve(t) if light else t)
+        shapes.append(t.shape if light else None)
+    return out, shapes
 
 
 def _ahead(node) -> None:
@@ -1005,7 +1033,7 @@ class Compiled:
         #: the input that is one; the inputs that a solve does not need, and those
         #: whose memory is this list's.
         self.cells, self.inputs, self.outputs, self.idle, self.spent = made.places()
-        self.vectors = made.vectors()
+        self._vectors = made.vectors()
         self._programs, self._views = {}, {}
         #: The places that its solve has at a time, if not all.
         self.few = plan.few if made.system() >= 0 else None
@@ -1019,8 +1047,9 @@ class Compiled:
             plan.whats[at].H if adjoint else plan.whats[at]
             for at, adjoint in made.programs()
         ]
+        self._takes = [*ops, *([] if self.linear is None else [plan.normal])]
         self.pool = _Cells(self.cells, plan.dtype, plan.device)
-        with _stream.reserve(self.like, self.vectors):
+        with _stream.reserve(self.like, self.vectors), _stream.sharing():
             for op in ops:
                 self._program(op)
             if self.few is not None:
@@ -1034,6 +1063,12 @@ class Compiled:
         solve = None if self._solve is None else ctypes.addressof(self._solve)
         buffers = ctypes.addressof(self.pool.pointers())
         self.layer = ctypes.c_void_p(made.bind(views, solve, buffers))
+
+    @property
+    def vectors(self) -> float:
+        """The arrays like ``like`` that a run takes, with what its operators will."""
+        with _stream.sharing():
+            return self._vectors + _stream.to_come(self.like, *self._takes)
 
     def _program(self, op) -> _native.Program:
         if id(op) not in self._programs:
@@ -1100,7 +1135,7 @@ class Compiled:
             room = contextlib.nullcontext()
         else:
             room = _stream.reserve(self.like, self.vectors)
-        with room:
+        with room, _stream.sharing():
             pool.buffers = [
                 (
                     _plain(given[i])
