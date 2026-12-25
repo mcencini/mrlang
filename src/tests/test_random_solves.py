@@ -2,8 +2,8 @@
 
 An encoding of ``test_random_encodings.py`` with one or two priors that look along
 any axes, in FISTA, in ADMM and as an unrolled network with its gradient, whole or
-taken apart as the planner likes or is told to.  The test draws a fixed few; a long run, and one
-case again::
+taken apart as the planner likes or is told to.  The test draws a
+fixed few; a long run, and one case again::
 
     python test_random_solves.py 0 20000
     python test_random_solves.py 1234
