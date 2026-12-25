@@ -18,6 +18,9 @@ column of its own: the transform's table, a mask of one plane, planes that a few
 hand to each other.  Where the product runs inside cuFFT, whose
 kernels cannot be read, the passes are the planner's count (runtime/common/counts.h).
 
+Where slices stay in the cache (planes.h), an image or map that is read again for the
+next coil or on the way back is counted as slow each time, though it may still be there.
+
 Not seen here: loads through the stack and arithmetic that ptxas added or deleted
 (tools/machine_code.py reads those, from what ``--units DIR`` keeps), cache lines of
 which only a part is used, time.
@@ -51,6 +54,7 @@ from mrlang._linop import resolved  # noqa: E402
 
 RECORD = pathlib.Path(__file__).with_suffix(".jsonl")
 OPT = ROOT / "build" / "compiler" / "mrlang-opt"
+PROCESSORS = 84  # of an A40
 #: More than this over the record, or over all coils in one call, is a fault.
 MORE = 1.02
 
@@ -148,11 +152,12 @@ class _Slice:
         return w
 
 
-def kernel_counts(op, larger: float, keep=None) -> list[dict]:
+def kernel_counts(op, larger: float, keep=None, planes=False) -> list[dict]:
     """Bytes a voxel of the image that the generated line kernel of ``op`` reads and
     writes, launch by launch: ``{array: (read, written)}``.  ``larger``: how many times
     more points a transform has at the size that is meant.  ``keep``: a file for the
-    kernel's source."""
+    kernel's source.  ``planes``: slices stay in the cache, as they would at that size
+    (runtime/cuda/lines/plane.cuh)."""
     text, weights = _apply.form(op, device=torch.device("cuda"), dtype=torch.complex64)
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
@@ -170,7 +175,7 @@ def kernel_counts(op, larger: float, keep=None) -> list[dict]:
         )
         lib = card_on_host.lines(work, unit, define=[together], counted=True)
         lib.count_of.restype = ctypes.c_uint64
-        lib.card_is(84)
+        lib.card_is(2 if planes else PROCESSORS)  # so few that a small image fills them
         g = torch.Generator().manual_seed(1)
         x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
         y = torch.empty(op.oshape, dtype=torch.complex64)
@@ -198,6 +203,8 @@ def kernel_counts(op, larger: float, keep=None) -> list[dict]:
         code = lib.k(*_apply._memref(x), *args, *_apply._memref(y))
         if code:
             raise ValueError(f"the line kernel does not take this product ({code})")
+        if bool(lib.card_ran_together()) != planes:
+            raise RuntimeError("the small product does not run as the large one")
         off = (op(x) - y).norm() / y.norm()
         if off > 1e-5:
             raise ArithmeticError(f"the kernel's answer is {off:.1e} off")
@@ -272,6 +279,8 @@ def looked_at(p: Product, passes=False, units=None) -> dict:
     voxels = math.prod(op.ishape)
     plan = plan_of(op)
     least = limits.least(op)[0] / voxels
+    # One pass over both axes, where the planner has slices stay in the cache.
+    planes = p.flat and len(_counts.lines(op, PROCESSORS)) == 1
     row = {"case": p.name, "way": plan.way, "calls": plan.calls, "coils": plan.coils}
 
     def kernel(coils, calls=1):
@@ -280,7 +289,7 @@ def looked_at(p: Product, passes=False, units=None) -> dict:
         flat = p.flat * (len(p.shape) - 2)
         larger = math.prod(p.shape[flat:]) / math.prod(p.small[flat:])
         keep = units and units / f"{p.name}.cu"
-        launches = kernel_counts(small, larger, keep)
+        launches = kernel_counts(small, larger, keep, planes)
         if passes:
             print(f"{p.name}, one call with {coils} coils")
             alike: dict = {}  # launches that do the same, in the order they come

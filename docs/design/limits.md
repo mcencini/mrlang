@@ -86,8 +86,8 @@ Two cases can only be estimated:
    there too: a plane with 8 maps and 4 vectors is 6 MiB, just the cache, and 2 MiB
    with coil kernels. The CPU already works this way (`_places.py`). It covers 2-D
    multislice, cine, 3-D Cartesian, stacks and the solves inside ADMM. It takes a kernel
-   of its own, see below. The first ones (bench/plane_in_cache, not yet in the libraries) took
-   10.9 ms for 256 slices of 256^2 with 8 coils, where the shipped kernels take 19.2.
+   of its own, see below. The generated ones (`planes-in-cache.md`) took
+   10.9 ms for 256 slices of 256^2 with 8 coils, where the passes take 19.2. The table's rows were timed before them.
 2. **Volumes, radial and iGROG: 2 to 3 times**, nearly all of it trips. The kernels reach 77 to 87 % of
    the memory's speed, so tuning them further brings a quarter at most. Taking y and x in
    one trip through the cache (three trips in all) would bring about twice the speed.
@@ -118,6 +118,10 @@ kernel on this processor with every load and store counted. In 7 minutes for 9 p
 | radial, 256^3, 4 coils | 1000 | 160 | 352 | 31.2 | 33.4 |
 | radial, rank 4, 192^3, 4 coils | 1096 | 160 | 328 | 57.5 | 67.6 |
 | EPI 32 x 432 x 496, 12 coils | 304 | 103 | 113 | 4.0 | 4.26 |
+| Cartesian lines, 256^3, 8 coils, planes in the cache | 200 | 296 | 80 | 7.6 | 10.9 |
+| the same, 192^3 | 200 | 291 | 80 | 3.2 | 4.6 |
+
+With planes in the cache, every reading of an image or map counts as slow, though some may still be in the cache.
 
 `--passes` shows each launch, `--check` fails where a product moves more than
 `bench/traffic.jsonl` has, or where one call with all coils would move less than the calls that
