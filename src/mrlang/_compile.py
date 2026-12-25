@@ -144,6 +144,12 @@ _EPG_CPU = [
     "--mri-lower-epg=lanes=16",
     *_insert(_CPU, "--convert-scf-to-cf", "--convert-vector-to-llvm"),
 ]
+# Wavelet steps are loops over registers of their own, in place.
+_DWT_CPU = _insert(
+    _insert(_CPU, "--mri-parallelize-outer-loops", "--mri-lower-wavelet"),
+    "--convert-scf-to-cf",
+    "--convert-vector-to-llvm",
+)
 _EPG_CUDA = [
     [
         "--mri-lower-epg=lanes=1 unroll-orders=true",
@@ -259,9 +265,13 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     name = symbol(text, even)
     src = work / f"{name}.mlir"
     src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
-    lower = "--mri-lower-to-linalg" + ("=assume-even-fft-sizes" if even else "")
     model = "mri.epg" in text
     cpu, cuda = (_EPG_CPU, _EPG_CUDA) if model else (_CPU, _CUDA)
+    how = ["assume-even-fft-sizes"] if even else []
+    if kind == "cpu" and "mri.dwt" in text:
+        cpu = _DWT_CPU
+        how.append("wavelets-in-place")
+    lower = "--mri-lower-to-linalg" + ("=" + " ".join(how) if how else "")
     stages = [["--canonicalize", lower] + _FRONT + (cpu if kind == "cpu" else cuda[0])]
     if kind == "cuda":
         stages.append(cuda[1])

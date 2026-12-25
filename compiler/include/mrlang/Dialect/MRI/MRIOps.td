@@ -770,4 +770,27 @@ def MRI_FFTKernelBufferOp : MRI_Op<"fft_kernel_buffer"> {
   let assemblyFormat = "$buffer attr-dict `:` type($buffer)";
 }
 
+def MRI_DwtKernelOp : MRI_Op<"dwt_kernel", [
+    AllTypesMatch<["input", "result"]>,
+    DeclareOpInterfaceMethods<BufferizableOpInterface, [
+        "bufferizesToMemoryRead", "bufferizesToMemoryWrite",
+        "getAliasingValues", "bufferize"]>]> {
+  let summary = "One wavelet step on a tensor (mri.dwt), in place when possible.";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$filters,
+                       Variadic<Index>:$extents, I64Attr:$axis,
+                       UnitAttr:$transpose);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $filters `,` $extents attr-dict `:` type($input) `,` type($filters)";
+}
+
+def MRI_DwtKernelBufferOp : MRI_Op<"dwt_kernel_buffer"> {
+  let summary = "In-place wavelet step on a buffer (dwt_kernel after bufferization).";
+  let arguments = (ins Arg<AnyStridedMemRef, "the data, transformed in place",
+                           [MemRead, MemWrite]>:$buffer,
+                       Arg<AnyStridedMemRef, "the filter bank", [MemRead]>:$filters,
+                       Variadic<Index>:$extents, I64Attr:$axis,
+                       UnitAttr:$transpose);
+  let assemblyFormat = "$buffer `,` $filters `,` $extents attr-dict `:` type($buffer) `,` type($filters)";
+}
+
 #endif // MRLANG_MRI_OPS
