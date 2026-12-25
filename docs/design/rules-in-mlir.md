@@ -354,7 +354,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 
    `ShotSense` takes the generated normal of a shot at rest on a card for all lines with maps in
    full: with random lines 53.0 ms and 157 MiB for 74.8 and 262 by hand, turned about one axis,
-   12 coils. Its rotations are still the handmade ones, which leave out the shears that move
+   12 coils; with regular ones 25.9 and 157 for 30.7 and 131, 32 coils 40.4 for 51.3. The 26 MiB
+   more are a second volume: a normal of many coils reads the image again for each batch of
+   them, so cannot write over it. Its rotations are still the handmade ones, which leave out the shears that move
    nothing and know the derivatives by the pose. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a
    shear on the host and ended the process; corrected, `emitRamp` in `LowerToLinalg.cpp`.)

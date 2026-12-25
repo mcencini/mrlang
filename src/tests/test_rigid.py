@@ -415,11 +415,10 @@ def test_image_and_poses_fitted_together(device):
 @pytest.mark.parametrize("more", ["masks", "basis", "weights", "phase", "kernels"])
 @pytest.mark.parametrize("kind", ["lattice", "random"])
 def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
-    """What a processor runs for a shot at rest is the kernel the compiler makes."""
-    if device != "cpu":
-        pytest.skip("a card has its kernels by hand")
+    """What runs for a shot at rest is the kernel the compiler makes."""
     from mrlang import _cost
 
+    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "0")  # a card asks with kernels
     monkeypatch.setattr(_cost, "columned", lambda *a: True)  # small as it is
     monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     g = torch.Generator().manual_seed(5)
@@ -437,14 +436,15 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
         given["moving_phase"] = torch.polar(torch.ones(SHAPE), torch.rand(SHAPE))
     coils = maps(device)
     if more == "kernels":
-        coils = cplx(COILS, 4, 5, 6, seed=1)
+        coils = cplx(COILS, 4, 5, 6, seed=1).to(device)
         given.update(kernels=True, image_shape=SHAPE)
+    given = {k: v.to(device) if torch.is_tensor(v) else v for k, v in given.items()}
     E = mr.ShotSense(coils, voxel_size=VOXEL, **given)
     A = E.posed(*poses())
-    x = cplx(*A.ishape, seed=6)
+    x = cplx(*A.ishape, seed=6).to(device)
     got = A.N(x)
     if not any(t["normal"] for t in E._still.shots):
-        pytest.skip("lines_cpu without these forms (tools/build_lines.py)")
+        pytest.skip("a library without these forms (tools/build_lines.py)")
     assert rel(got, A.H(A(x))) < 1e-5
     monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
     assert rel(got, A.N(x)) < 1e-5
