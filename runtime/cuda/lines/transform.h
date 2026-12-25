@@ -736,15 +736,257 @@ MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw
 	}
 }
 
+/* exp(-2 pi i k / (m 2^S)) for m of 3 and 5, as numbers in the code. */
+template <int M, unsigned S>
+MRLANG_DEVICE cplx inner_turn(unsigned k)
+{
+	const float c24[24] = { 1.f, 0.96592582628906828675f, 0.86602540378443864676f, 0.70710678118654752440f, 0.5f, 0.25881904510252076235f, 0.f, -0.25881904510252076235f, -0.5f, -0.70710678118654752440f, -0.86602540378443864676f, -0.96592582628906828675f, -1.f, -0.96592582628906828675f, -0.86602540378443864676f, -0.70710678118654752440f, -0.5f, -0.25881904510252076235f, 0.f, 0.25881904510252076235f, 0.5f, 0.70710678118654752440f, 0.86602540378443864676f, 0.96592582628906828675f };
+	const float c20[20] = { 1.f, 0.95105651629515357212f, 0.80901699437494742410f, 0.58778525229247312917f, 0.30901699437494742410f, 0.f, -0.30901699437494742410f, -0.58778525229247312917f, -0.80901699437494742410f, -0.95105651629515357212f, -1.f, -0.95105651629515357212f, -0.80901699437494742410f, -0.58778525229247312917f, -0.30901699437494742410f, 0.f, 0.30901699437494742410f, 0.58778525229247312917f, 0.80901699437494742410f, 0.95105651629515357212f };
+	const unsigned n = (3 == M) ? 24 : 20;
+	const float* c = (3 == M) ? c24 : c20;
+	const unsigned at = (k % (M << S)) * (n / (M << S));
+	cplx w;
+
+	w.x = c[at];
+	w.y = c[(at + n / 4) % n];	/* -sin a = cos(a + pi / 2) */
+	return w;
+}
+
+/* The stage of an odd factor and the first S steps of the power of two in one
+ * pass: m 2^S values to a thread, 192 = 12 16, 384 = 24 16, 320 = 20 16.  Value
+ * (t, u) lies at (t 2^S + u) q, and the frequency r + m i goes to part r, place
+ * i bit-reversed: where the two passes one after the other would leave it. */
+template <int M, unsigned S>
+struct joined {
+
+	static constexpr unsigned R = 1u << S;
+	static constexpr unsigned run = M * R;
+
+	MRLANG_DEVICE static unsigned frequency(unsigned at)
+	{
+		unsigned r = 0;
+
+		MRLANG_UNROLL
+		for (unsigned b = 0; b < S; b++)
+			r |= ((at >> b) & 1u) << (S - 1 - b);
+
+		return at / R + M * r;
+	}
+
+	/* w^f for the frequencies at their places. */
+	MRLANG_DEVICE static void powers(cplx (&w)[run], const cplx* tw, unsigned step)
+	{
+		cplx v[run];
+
+		v[0].x = 1.f;
+		v[0].y = 0.f;
+
+		MRLANG_UNROLL
+		for (unsigned f = 1; f < run; f++) {
+
+			const unsigned high = (f >= 16) ? 16 : (f >= 8) ? 8 : (f >= 4) ? 4 : (f >= 2) ? 2 : 1;
+
+			v[f] = (f == high) ? tw[(size_t)f * step] : cmul(v[high], v[f - high]);
+		}
+
+		MRLANG_UNROLL
+		for (unsigned at = 0; at < run; at++)
+			w[at] = v[frequency(at)];
+	}
+
+	/* The matrix of the odd factor on the values a, stride 1. */
+	template <int SIGN>
+	MRLANG_DEVICE static void small(cplx (&a)[M])
+	{
+		cplx sum = a[0], even[M / 2 + 1], uneven[M / 2 + 1];
+
+		MRLANG_UNROLL
+		for (unsigned t = 1; t <= M / 2; t++) {
+
+			even[t] = cadd(a[t], a[M - t]);
+			uneven[t] = csub(a[t], a[M - t]);
+			sum = cadd(sum, even[t]);
+		}
+
+		const cplx first = a[0];
+
+		a[0] = sum;
+
+		MRLANG_UNROLL
+		for (unsigned r = 1; r <= M / 2; r++) {
+
+			cplx e = first, o = czero();
+
+			MRLANG_UNROLL
+			for (unsigned t = 1; t <= M / 2; t++) {
+
+				const cplx w = inner_turn<M, 0>(r * t);
+
+				e.x += even[t].x * w.x;
+				e.y += even[t].y * w.x;
+				o.x += uneven[t].x * w.y;
+				o.y += uneven[t].y * w.y;
+			}
+
+			cplx one, two;
+			one.x = e.x - o.y;
+			one.y = e.y + o.x;
+			two.x = e.x + o.y;
+			two.y = e.y - o.x;
+
+			a[r] = (SIGN < 0) ? one : two;
+			a[M - r] = (SIGN < 0) ? two : one;
+		}
+	}
+
+	template <class From, class To>
+	MRLANG_DEVICE static void forward_through(const From& from, const To& to, unsigned T, unsigned P, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+	{
+		const unsigned q = P / run;
+
+		for (unsigned k = tid; k < q * T; k += nthreads) {
+
+			unsigned c, pos;
+			From::rows_first ? split_rows(k, q, &c, &pos) : split(k, T, &c, &pos);
+
+			cplx v[run];
+
+			MRLANG_UNROLL
+			for (unsigned u = 0; u < R; u++) {
+
+				cplx a[M];
+
+				MRLANG_UNROLL
+				for (unsigned t = 0; t < M; t++) {
+
+					const unsigned at = pos + (t * R + u) * q;
+					a[t] = (at < filled) ? from.get(c, at) : czero();
+				}
+
+				small<-1>(a);
+
+				MRLANG_UNROLL
+				for (unsigned r = 0; r < M; r++)
+					v[r * R + u] = (0 == r * u) ? a[r] : cmul(a[r], inner_turn<M, S>(r * u));
+			}
+
+			MRLANG_UNROLL
+			for (unsigned r = 0; r < M; r++) {
+
+				cplx b[R];
+
+				MRLANG_UNROLL
+				for (unsigned u = 0; u < R; u++)
+					b[u] = v[r * R + u];
+
+				butterfly<S>::forward(b);
+
+				MRLANG_UNROLL
+				for (unsigned u = 0; u < R; u++)
+					v[r * R + u] = b[u];
+			}
+
+			if (0 != pos) {
+
+				cplx w[run];
+				powers(w, tw, pos);
+
+				MRLANG_UNROLL
+				for (unsigned at = 1; at < run; at++)
+					v[at] = cmul(v[at], w[at]);
+			}
+
+			MRLANG_UNROLL
+			for (unsigned at = 0; at < run; at++)
+				to.set(c, pos + at * q, v[at]);
+		}
+	}
+
+	template <class From, class To>
+	MRLANG_DEVICE static void inverse_through(const From& from, const To& to, unsigned T, unsigned P, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+	{
+		const unsigned q = P / run;
+
+		for (unsigned k = tid; k < q * T; k += nthreads) {
+
+			unsigned c, pos;
+			To::rows_first ? split_rows(k, q, &c, &pos) : split(k, T, &c, &pos);
+
+			if (pos >= wanted)
+				continue;
+
+			cplx v[run];
+
+			MRLANG_UNROLL
+			for (unsigned at = 0; at < run; at++)
+				v[at] = from.get(c, pos + at * q);
+
+			if (0 != pos) {
+
+				cplx w[run];
+				powers(w, tw, pos);
+
+				MRLANG_UNROLL
+				for (unsigned at = 1; at < run; at++)
+					v[at] = cmulc(v[at], w[at]);
+			}
+
+			MRLANG_UNROLL
+			for (unsigned r = 0; r < M; r++) {
+
+				cplx b[R];
+
+				MRLANG_UNROLL
+				for (unsigned u = 0; u < R; u++)
+					b[u] = v[r * R + u];
+
+				butterfly<S>::inverse(b);
+
+				MRLANG_UNROLL
+				for (unsigned u = 0; u < R; u++)
+					v[r * R + u] = b[u];
+			}
+
+			MRLANG_UNROLL
+			for (unsigned u = 0; u < R; u++) {
+
+				cplx a[M];
+
+				MRLANG_UNROLL
+				for (unsigned r = 0; r < M; r++)
+					a[r] = (0 == r * u) ? v[r * R + u] : cmulc(v[r * R + u], inner_turn<M, S>(r * u));
+
+				small<1>(a);
+
+				MRLANG_UNROLL
+				for (unsigned t = 0; t < M; t++) {
+
+					const unsigned at = pos + (t * R + u) * q;
+
+					if (at < wanted)
+						to.set(c, at, a[t]);
+				}
+			}
+		}
+	}
+};
+
 /* The transform from one place to another through the tile: the first stage
  * takes its values from `from`, the last leaves them at `to`, and the tile
  * holds them in between.  Two accesses of shared memory a value fewer for each
  * end that is not the tile, and a synchronisation less, as cuFFTDx loads
  * (cufftdx.hpp).  For the lengths that `straight` says; `from` and `to` are not
  * the same memory unless each line is a block's alone. */
+/* Whether the odd factor takes a step of two with it: 384 = 6 8 8, not 3 8 16,
+ * as cuFFTDx splits it. */
+MRLANG_DEVICE bool joins(const Length& l)
+{
+	return (1 != l.odd) && (1 == l.log2 % 3) && (l.log2 > 1);
+}
+
 MRLANG_DEVICE bool straight(const Length& l)
 {
-	const Passes p = passes_of(l.log2);
+	const Passes p = passes_of(l.log2 - (joins(l) ? 1 : 0));
 	const unsigned last = p.steps(p.count - 1), first = p.steps(0);
 
 	if ((0 != l.bare) || (3 != last))
@@ -777,11 +1019,20 @@ template <class From, class To>
 MRLANG_DEVICE void forward_across(const From& from, const To& to, cplx* tile, unsigned Q, unsigned T, const Length& l, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
 	const Tile t = { tile, Q };
-	const Passes p = passes_of(l.log2);
+	const bool join = joins(l);
+	const Passes p = passes_of(l.log2 - (join ? 1 : 0));
 	const unsigned P = l.P;
-	unsigned left = l.log2, i = 0;
+	unsigned left = l.log2 - (join ? 1 : 0), i = 0;
 
-	if (3 == l.odd) {
+	if (join && (3 == l.odd)) {
+
+		joined<3, 1>::forward_through(from, t, T, P, tw, filled, tid, nthreads);
+
+	} else if (join) {
+
+		joined<5, 1>::forward_through(from, t, T, P, tw, filled, tid, nthreads);
+
+	} else if (3 == l.odd) {
 
 		odd_forward_through<3>(from, t, T, P, P, 3, tw, filled, tid, nthreads);
 
@@ -810,7 +1061,8 @@ template <class From, class To>
 MRLANG_DEVICE void inverse_across(const From& from, const To& to, cplx* tile, unsigned Q, unsigned T, const Length& l, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
 {
 	const Tile t = { tile, Q };
-	const Passes p = passes_of(l.log2);
+	const bool join = joins(l);
+	const Passes p = passes_of(l.log2 - (join ? 1 : 0));
 	const unsigned P = l.P, stop = (1 == l.odd) ? 1 : 0;
 	unsigned i = p.count - 1, done = p.steps(i);
 
@@ -824,7 +1076,11 @@ MRLANG_DEVICE void inverse_across(const From& from, const To& to, cplx* tile, un
 		done += p.steps(i);
 	}
 
-	if (3 == l.odd)
+	if (join && (3 == l.odd))
+		joined<3, 1>::inverse_through(t, to, T, P, tw, wanted, tid, nthreads);
+	else if (join)
+		joined<5, 1>::inverse_through(t, to, T, P, tw, wanted, tid, nthreads);
+	else if (3 == l.odd)
 		odd_inverse_through<3>(t, to, T, P, P, 3, tw, wanted, tid, nthreads);
 	else if (5 == l.odd)
 		odd_inverse_through<5>(t, to, T, P, P, 5, tw, wanted, tid, nthreads);
