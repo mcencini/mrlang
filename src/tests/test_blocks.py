@@ -520,6 +520,30 @@ def test_what_is_mixed(room, dtype=torch.complex64):
     assert mixed([t.clone() for t in x], x, 1e-3)
 
 
+@pytest.mark.parametrize("deep", [True, False])
+def test_an_energy_of_a_network_learns(deep):
+    """``mr.priors.SmoothPrior`` in a block: its weights are the model's, and the fixed
+    point's gradient is that of many steps."""
+    A, b = well_posed("cpu", (6, 8, 9))
+    net = mr.nets.WCRR.pretrained().requires_grad_(True)
+    prior = P.SmoothPrior(net, 0.1, sigma=0.05)
+    block = mr.ADMMBlock(prior, rho=0.5, cg_tol=1e-7)
+    model = mr.FixedPoint(block, 200, 1e-5) if deep else mr.Unrolled(block, 4)
+    ours = {id(p) for p in net.parameters()}
+    assert ours <= {id(p) for p in model.parameters()}
+    x = model(A.N, b)
+    x.abs().square().sum().backward()
+    got = [p.grad.clone() for p in net.parameters()]
+    assert all(g.norm() > 0 for g in got)
+    if deep:
+        net.zero_grad()
+        y = mr.Unrolled(block, 60)(A.N, b)
+        y.abs().square().sum().backward()
+        assert rel(x.detach(), y.detach()) < 1e-3
+        want = [p.grad.flatten() for p in net.parameters()]
+        assert rel(torch.cat([g.flatten() for g in got]), torch.cat(want)) < 1e-2
+
+
 @pytest.mark.parametrize("kind", ["ist", "admm", "pridu", "own"])
 def test_a_network_learns_at_its_fixed_point(kind):
     A, b = well_posed("cpu")
