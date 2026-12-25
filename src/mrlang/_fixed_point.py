@@ -19,7 +19,7 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
-from . import _turns
+from . import _tape, _turns
 from ._autograd import apart, live, tracked
 from ._blocks import ProximalBlock
 from ._linop import LinearOperator
@@ -132,7 +132,7 @@ class FixedPoint(nn.Module):
         begin = _Begin.apply(torch.zeros((), requires_grad=True), *point)
         made = _tensors(block(_with(state, names, begin), normal), names)
         if any(t.requires_grad for t in made):
-            made = _Implicit.apply(self, begin, made, *made)
+            made = _Implicit.apply(self, begin, made, b.grad_fn, *made)
         return block.output(_with(state, names, made))
 
 
@@ -155,9 +155,10 @@ class _Implicit(torch.autograd.Function):
     before it would have added."""
 
     @staticmethod
-    def forward(ctx, owner, begin, recorded, *made):
+    def forward(ctx, owner, begin, recorded, source, *made):
         ctx.set_materialize_grads(False)
         ctx.owner, ctx.begin, ctx.recorded = owner, begin, recorded
+        ctx.source = source
         return tuple(t.view_as(t) for t in made)
 
     @staticmethod
@@ -203,11 +204,18 @@ class _Implicit(torch.autograd.Function):
                 new = pull(with_grads(spread(some)))
                 return [new[i] for i in moving]
 
-            how = owner.backward_iters, owner.backward_tol, owner.anderson
-            some, count = _iterate(step, [v[i] for i in moving], *how)
+            how = owner.backward_iters, owner.backward_tol
+            found = None
+            if owner.anderson < 2 and how[0]:
+                found = _tape.iterated(ctx.recorded, begin, ctx.source, grads, v, *how)
+            if found is None:
+                some, count = _iterate(
+                    step, [v[i] for i in moving], *how, owner.anderson
+                )
+                found = spread(some), count
+            v, count = found
             owner.backward_iterations = max(owner.backward_iterations, count)
-            v = spread(some)
-        return (None, None, None, *with_grads(v))
+        return (None, None, None, None, *with_grads(v))
 
 
 def _norm(values) -> float:

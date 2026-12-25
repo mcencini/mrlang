@@ -7,6 +7,7 @@ blocks, one thread) against the plain CPU kernels.
 Needs build/compiler/mrlang-opt and c++.  Result of 2026-12-23 (4-core
 cloud machine): docs/design/compiler-roadmap.md, the CPU schedule.
 """
+
 import ctypes
 import pathlib
 import subprocess
