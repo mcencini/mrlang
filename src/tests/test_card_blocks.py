@@ -189,6 +189,32 @@ def test_the_fastest_blocks_are_found_and_remembered(card, monkeypatch, tmp_path
     assert again == [] and threads == 192
 
 
+@pytest.mark.parametrize("takes", ["first", "second"])
+def test_the_library_that_ran_is_the_one_tried(takes, monkeypatch):
+    """Not the last of all the libraries that are told to forget an event."""
+
+    class Library:
+        chooses = True
+
+        def __init__(self, code):
+            self.form = lambda *_: code
+
+        def __getattr__(self, name):
+            return lambda *_: 0
+
+    first, second = Library(0 if takes == "first" else 1), Library(0)
+    callbacks = Library(0)
+    callbacks.chooses = False
+    monkeypatch.setattr(_runtime, "symbol", lambda *_: "form")
+    monkeypatch.setattr(_runtime, "line_libraries", lambda: [first, second, callbacks])
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: Stream)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    asked = []
+    monkeypatch.setattr(_choices, "blocks", lambda lib, _: asked.append(lib))
+    _runtime._line_kernel("", None, [first, second])()
+    assert asked == [first if takes == "first" else second]
+
+
 def test_the_rule_stays_where_nothing_is_clearly_faster(card, monkeypatch):
     monkeypatch.setattr(_choices, "_best", lambda run, *_, **__: run() or 1.0)
     x, w = torch.zeros(40 * 32, dtype=torch.complex64), torch.ones(40 * 32)
