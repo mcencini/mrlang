@@ -21,14 +21,36 @@ __device__ __forceinline__ float over_the_warp(float a) {
   return a;
 }
 
-template <int D, int SAMPLES> __global__ void k_repeats(Problem p, int64_t from) {
+struct Lane {
+  /// The knots beside a place, which becomes the way from one to the other, and
+  /// whether it was in the table.
+  __device__ static float gather(const float *table, int64_t knots, float &place, float *near,
+                                 float *slope0, float *far, float *slope1) {
+    const float last = float(knots - 1), at = fminf(fmaxf(place, 0.0f), last);
+    const float inside = place <= last ? 1.0f : 0.0f;
+    const int knot = min(int(at), int(knots) - 2);
+    place = at - float(knot);
+    const float *from = table + 8 * knot;
+    MRLANG_UNROLL
+    for (int c = 0; c < 4; ++c)
+      near[c] = from[c], slope0[c] = from[4 + c], far[c] = from[8 + c], slope1[c] = from[12 + c];
+    return inside;
+  }
+};
+
+template <int D, int SAMPLES, bool MAPPED> __global__ void k_repeats(Problem p, int64_t from) {
   const int lane = threadIdx.x % WARP;
   const int64_t position = from + lane;
   const bool here = position < p.positions;
   const float share = here ? 1.0f / float(p.positions) : 0.0f;
   for (int64_t v = int64_t(blockIdx.x) * (blockDim.x / WARP) + threadIdx.x / WARP; v < p.voxels;
        v += int64_t(gridDim.x) * (blockDim.x / WARP)) {
-    const Voxel<float, D> voxel(p, p.T1[v], p.T2[v]);
+    Voxel<float, D, MAPPED, Lane> voxel(p);
+    float tissue[TISSUES];
+    MRLANG_UNROLL
+    for (int k = 0; k < TISSUES; ++k)
+      tissue[k] = p.tissue[k] ? p.tissue[k][v] : k == B0 ? 0.0f : 1.0f;
+    voxel.set(tissue);
     const cx a = p.amplitude ? p.amplitude[v] : cx{1.0f, 0.0f};
     const auto write = [&](int64_t o, int d, float re, float im) {
       re = over_the_warp(re), im = over_the_warp(im);
@@ -48,7 +70,7 @@ template <int D, int SAMPLES> __global__ void k_repeats(Problem p, int64_t from)
       re = share * (f[0] * s[0] - f[1] * s[1]), im = share * (f[0] * s[1] + f[1] * s[0]);
     };
     voxel.template run<SAMPLES>(
-        p.rotations + (here ? position : 0) * p.rows * 9, [&](int64_t j, const float(&s)[1 + D][2]) {
+        of_position(p, here ? position : 0), [&](int64_t j, const float(&s)[1 + D][2]) {
           const float *f = p.factors + 2 * j * p.columns;
           float re, im;
           for (int d = 0; d <= D; ++d)
@@ -73,12 +95,12 @@ struct Card {
   const Problem &p;
   cudaStream_t stream;
 
-  template <int D, int SAMPLES> void run() const {
+  template <int D, int SAMPLES, bool MAPPED> void run() const {
     const int threads = 4 * WARP;
     const int64_t want = (p.voxels + 3) / 4;
     const unsigned blocks = unsigned(want < (1 << 20) ? want : (1 << 20));
     for (int64_t from = 0; from < p.positions; from += WARP)
-      k_repeats<D, SAMPLES><<<blocks, threads, 0, stream>>>(p, from);
+      k_repeats<D, SAMPLES, MAPPED><<<blocks, threads, 0, stream>>>(p, from);
   }
 };
 
