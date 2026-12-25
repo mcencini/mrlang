@@ -657,6 +657,13 @@ def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the one line kernel of a split keeps between its passes, whatever
     the number of entries."""
     if not split.zero_filled:
+        plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+        folds = [f for f in plain if type(f).__name__ == "Fold"]
+        if folds and device.type == "cpu":
+            spans = [(f.ishape, f.axis, f.axis + f.onto.shape[-1]) for f in folds]
+            planes = tuple(shape[a:b] for shape, a, b in spans)
+            inside = any(b == len(shape) for shape, _, b in spans)
+            return extension().fold_volumes(planes, inside, torch.get_num_threads())
         from ._counts import callback_volumes
 
         return callback_volumes(_product(split.core))
@@ -689,12 +696,13 @@ def _in_lines(split: Split, device: torch.device) -> bool:
     """Whether a volume at its own size goes through the CPU's line kernel,
     which puts all threads to work on one coil (160^3, rank 4, 6 coils as
     kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s and 431 MiB a
-    coil at a time)."""
+    coil at a time), or a regular pattern, whose kernel holds a few lines of it."""
     if ("lines", device) not in split.cache:
         from ._apply import _step
 
         plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
         volume = any(len(getattr(f, "axes", ())) > 2 for f in plain)
+        volume = volume or any(type(f).__name__ == "Fold" for f in plain)
         step = None
         if split.summed and volume and not any(map(_is_native, plain)):
             step = _step(_product(split.core), device, torch.complex64)

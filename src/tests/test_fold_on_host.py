@@ -11,8 +11,9 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _counts, _lattice, _runtime
+from mrlang import _counts, _lattice, _layout, _runtime
 from mrlang._apply import _memref
+from mrlang._linop import resolved
 from test_frontend import _against_the_plain_way, _host_line_kernel
 from test_lattice import CASES, problem
 
@@ -60,6 +61,56 @@ def made_for(name, storage, passes, tmp_path):
 def test_one_pass_is_the_same_normal(name, storage, passes, tmp_path):
     A, x, made = made_for(name, storage, passes, tmp_path)
     _against_the_plain_way(A.N, made, x, None, ends=True)
+
+
+def _as_a_processor(op, x, want, tmp_path):
+    """The kernel of ``op`` that a processor's library has, which puts its
+    answer down, or adds it to what a solver keeps."""
+    made = _host_line_kernel(op, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x = x.contiguous()
+    given = [a for w in weights for a in _memref(resolved(w))]
+    y = torch.full_like(x, 7)
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert (y - want).norm() / want.norm() < 1e-6
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
+def test_a_processor_takes_a_few_places_through_all_coils(name, storage, tmp_path):
+    """Any length, as its transform is the library's."""
+    shape, mask = CASES[name]
+    maps, x = problem(shape, storage)
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    short = _lattice.stand_in(A.N, torch.device("cpu"))
+    assert short is not A.N
+    _as_a_processor(short, x, _whole(A.N, x), tmp_path)
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
+def test_a_plane_for_every_place_along_the_readout(name, storage, tmp_path):
+    """The order in which a solve goes through a few places at a time."""
+    shape, mask = CASES[name]
+    maps, x = problem(shape, storage)
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    flat = _layout._flat(A.N)
+    assert flat.order[0] == 2
+    some = flat.room(4, "cpu")
+    flat.fill(some, 1)
+    op = flat.around(some, flat.between)
+    short = _lattice.stand_in(op, torch.device("cpu"))
+    assert short is not op
+    x = x.permute(flat.order)[1:5]
+    _as_a_processor(short, x, _whole(op, x.contiguous()), tmp_path)
+
+
+def _whole(op, x):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("MRLANG_SHORT", "0")
+        return op(x)
 
 
 def test_a_length_it_cannot_transform_is_left_to_the_plain_kernel(passes, tmp_path):

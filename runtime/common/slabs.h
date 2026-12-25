@@ -59,6 +59,22 @@ inline int64_t each(const Shape &shape) {
   return n;
 }
 
+/// `MRLANG_FOLD_CACHE` of fold.cuh.
+constexpr int64_t FOLD_CACHE = 512 * 1024;
+
+/// Bytes the CPU's kernels of a regular pattern hold (fold.cuh): for each thread the
+/// places of the image that fall on some short lines, before and after, and those
+/// lines.  A plane at a time where the plane is innermost, else as many places along
+/// the readout as a core's cache holds, 16 at least.  `planes`: what each of the
+/// folds goes over.
+inline int64_t fold_volumes(const std::vector<Shape> &planes, bool innermost, int64_t threads) {
+  int64_t plane = 1;
+  for (const Shape &n : planes)
+    plane = std::max(plane, entries(n));
+  return threads * (innermost ? 4 * COMPLEX * plane
+                              : std::max(FOLD_CACHE, 3 * COMPLEX * 16 * plane));
+}
+
 /// What a plan in slabs depends on beside the factors.
 struct Case {
   bool card = false;

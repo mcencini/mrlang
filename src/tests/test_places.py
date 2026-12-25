@@ -254,3 +254,31 @@ def test_a_stack_with_a_basis_takes_one_function_for_all_slices(both, storage, r
     given["traj"] = traj.clone()
     given["traj"][2, 20, :, 0] += 0.3
     assert "a stack" not in mr.Sense(maps, **given).N.plan()
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("pattern", ["random", "regular", "basis"])
+def test_a_known_phase_goes_into_the_maps_of_the_places(both, storage, pattern):
+    """Real images: partial Fourier's constraint, around the kernel."""
+    shape, g = (12, 16, 20), torch.Generator().manual_seed(5)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask, basis = (torch.rand(12, 16, 1, generator=g) < 0.6).float(), None
+    if pattern == "regular":
+        mask = torch.zeros(12, 16, 1)
+        mask[::2, 6::2] = 1
+    if pattern == "basis":
+        mask = (torch.rand(5, 12, 16, 1, generator=g) < 0.6).float()
+        basis = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T.contiguous()
+    phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+    E = mr.Sense(maps, mask=mask, basis=basis, phase=phase, storage=storage)
+    b = E.H(E(torch.randn(E.ishape, generator=g) + 0j))
+    limit = 2e-6 if storage is None else 5e-3  # maps rounded once more
+    lead = len(E.ishape) - 3
+
+    def run():
+        prior = P.Wavelet((lead, lead + 1), 0.05, joint_axes=(0,) * lead, seed=4)
+        return mr.fista(E.N, b, prior, step=0.02, iters=6)
+
+    whole, parts = both(run, 5)
+    _close(whole, parts, limit)
+    assert not parts.imag.any()

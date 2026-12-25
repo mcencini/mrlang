@@ -464,6 +464,8 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
                                                 "nanoseconds"),
+    answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
+                                                         "threads): bytes"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
     python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "
