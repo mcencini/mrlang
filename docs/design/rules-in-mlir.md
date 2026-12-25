@@ -129,7 +129,7 @@ gap marked "?" has never been measured.
 
 | Handmade | Generated counterpart | Gap | What closes it |
 | --- | --- | --- | --- |
-| `paired.cu`, `paired_rank.cu` (function streamed) | convolution in four units, cuFFTDx inside | several coefficients: none, [below](#pairs-of-frequency-sets-on-a-card), so they are neither built nor chosen there any more. One: 1.4 to 1.8 times slower in the runs so far, which took the kernels of a matrix for one number | one coefficient is a weight now (`_of_one_coefficient`), to be timed |
+| `paired.cu`, `paired_rank.cu` (function streamed) | convolution in units, cuFFTDx inside | [below](#pairs-of-frequency-sets-on-a-card): several coefficients none, so they are neither built nor chosen there any more. One coefficient with the function in host memory: 29 against 37 ms at 192^3, 59 against 81 at 256^3. Elsewhere octet or the whole convolution is faster | what surrounds the transforms, as for `octet.cu`. Stays for one coefficient and little memory |
 | `octet.cu` (one coefficient) | whole convolution | A40, 4 coils, by hand / generated, ms and MiB: 0.71 / 1.13 and 14 / 8 at 64^3, 4.44 / 9.32 and 112 / 64 at 128^3, 21.6 / 22.8 and 378 / 216 at 192^3; the same with 8 GB. The generated one is leaner everywhere and slower below 192^3. With its transforms left out it still takes 0.97, 8.10 and 19.4: the loss is in the loads and stores around them | fewer threads under way for each register the kernel takes (docs/design/fitting-the-processor.md). Stays until then |
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
@@ -154,9 +154,17 @@ memory with a unit of it on the card (the four pairs, or the generated convoluti
 
 The same with a budget of 8 GB, and the same errors against gridding (3e-3). With four
 coefficients the generated ones match the pairs lean and beat them where memory is free.
-With one the comparison was not fair: a basis of one row went through the kernels of a
-matrix, whose innermost pass takes a line a block, and a second library held a set of
-scratch volumes for nothing. The transform without a basis takes 22.8 ms and 1120 MiB at 192^3.
+With one row a basis went through the kernels of a matrix, whose innermost pass takes a line
+a block; it is a weight now. Refusing it cost the library with cuFFTDx 162 MiB of scratch
+volumes, and hardly any time.
+
+One coefficient without a basis, ms / peak MiB (192^3: three rounds within 3 %):
+
+| | octet | pairs | pairs, lean | generated | in two units | in four |
+| --- | --- | --- | --- | --- | --- | --- |
+| 192^3 | 21.2 / 1280 | 27.7 / 1012 | 29.3 / 872 | 22.9 / 1118 | 26.6 / 1060 | 37.0 / 924 |
+| 256^3 | 33.7 / 2560 | 58.5 / 1922 | 58.7 / 1826 | 52.3 / 2176 | 59.6 / 2006 | 81.5 / 1686 |
+| 192x192x256 | 21.5 / 1586 | not cubic | | 29.5 / 1370 | 34.3 / 1284 | 47.2 / 1104 |
 
 ### Motion by shots
 
