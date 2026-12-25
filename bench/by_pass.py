@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Every kernel of a Toeplitz normal on a card, with its time, threads and shape of block.
 
     python by_pass.py 192 octet            # or pairs, lines, lines/2, lines/4 (~: function in host memory)
