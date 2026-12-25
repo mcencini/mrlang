@@ -1472,9 +1472,9 @@ void after_middle(cudaStream_t s);
  * The card's blocks run as one thread are 6 to 10 times slower than the
  * plain kernels; these panels are what a CPU wants. */
 
-extern "C" void mrlang_cpu_fft_strided_f32(void* data, int64_t rank, const int64_t* shape, const int64_t* strides,
+extern "C" MRLANG_SHARED void mrlang_cpu_fft_strided_f32(void* data, int64_t rank, const int64_t* shape, const int64_t* strides,
 		int64_t axes_mask, int64_t forward, double scale, int64_t threads);
-extern "C" void mrlang_parallel_for(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
+extern "C" MRLANG_SHARED void mrlang_parallel_for(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
 
 /* What a panel may take of the cache. */
 #ifndef MRLANG_LINES_PANEL
@@ -1510,7 +1510,7 @@ void over_threads(size_t count, F f)
 	}, &f, (int64_t)count);
 }
 
-extern "C" int mrlang_max_threads(void);
+extern "C" MRLANG_SHARED int mrlang_max_threads(void);
 
 /* The neighbours a panel holds of `most`, in each of `rows` rows: the panels
  * come out alike, and where they are few there is the same number for every

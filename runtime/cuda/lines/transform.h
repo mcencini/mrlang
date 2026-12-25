@@ -27,10 +27,12 @@
 
 /* Each library keeps what its kernels share to itself: gcc makes a variable that is
  * static in an inline function one for all libraries of a process otherwise. */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(MRLANG_LINES_LTO)
 #define MRLANG_LOCAL
+#define MRLANG_SHARED
 #else
 #define MRLANG_LOCAL __attribute__((visibility("hidden")))
+#define MRLANG_SHARED __attribute__((visibility("default")))	/* found in the runtime */
 #endif
 
 #ifdef __CUDACC__
