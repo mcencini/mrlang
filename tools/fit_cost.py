@@ -45,6 +45,9 @@ SCHEDULES = ("sets", "grid", "units")
 #: On record, and no choice of the formula: cuFFTDx has a transform rate of its own,
 #: and bartorch's pair and octet kernels went on 2026-12-25.
 GONE = ("lines-dx", "pairs", "octet", "default")
+#: The ways that are predicted.  Matrices, short transforms and whole solves are on
+#: record in the same file, with names of their own.
+TOLD = (*SCHEDULES, "plain", "plain-each", "lines", "callbacks")
 
 
 def schedules(r: dict, m) -> list:
@@ -384,6 +387,7 @@ def main() -> None:
     rows = [r for file in files for r in cost_cases.records(file)]
     rows = [r for r in rows if "failed" not in r]
     rows = [r for r in rows if r.get("variant") not in GONE]
+    rows = [r for r in rows if "threads" in r or r.get("variant") in TOLD]
     turns = [r for r in rows if "threads" in r]
     if turns and args.only != "cards":
         processors(turns, args.rows, args.held, args.write)
