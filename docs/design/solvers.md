@@ -400,6 +400,32 @@ a frame (calibration apart) and MiB at the peak, against reading all frames firs
 
 The memory is the same for 20 frames and for 300. Calibration takes 1.1 to 1.9 s, once.
 
+### Priors across the frames of such a series
+
+`mr.joint_series` (`_across.py`) is `mr.fista` or `mr.admm` on all frames together, where the images do not fit.
+The encoding has to leave the places along the readout apart. If the prior does too (total variation or
+sparsity in time), all frames of a few places are solved to the end, then the next. Blocks of locally low rank join
+places, and with a random grid others in every iteration; but a block needs only its own places of the iteration
+before. So one sweep along the readout does every iteration on every block as soon as that is there, which is
+temporal blocking of stencils: what is held are the places between the first unfinished and the last brought. In less
+memory the iterations are shared out over several sweeps, with FISTA's two vectors in a file between them.
+
+`bench/joint_series.py`, 12 coils, 4 cores, 20 iterations (ADMM: with 3 of CG each), seconds from file to file and
+MiB at the peak:
+
+| | frames | images, MiB | all in memory | 1024 allowed | 256 | 64 |
+|---|---|---|---|---|---|---|
+| 4 x 240 x 240, low rank | 200 | 352 | 71.7, 2822 | 81.5, 739 | 80.8, 351 | 93.3, 210 |
+| 4 x 240 x 240, total variation | 200 | 352 | 36.6, 2287 | 68.3, 156 | 66.6, 156 | 71.3, 77 |
+| 5 x 136 x 156, low rank | 300 | 243 | 76.1, 2116 | | 79.8, 360 | 87.1, 237 |
+| 40 x 270 x 310, low rank | 20 | 511 | | 27.0, 730 | | |
+
+`memory` counts the images in work; the frame being read, the maps and one block's own arrays come on top, and one
+block is the least it can hold. Low rank gives the same images to 1.3e-5. Total variation differs by 1 % there, as
+the 3 steps of conjugate gradients in each iteration are chosen for the places at hand (`_places.py`); converged, the
+two agree (`test_joint_series.py`). It takes nearly twice the time at 4 x 240 x 240 because the normal
+operator is 3 times slower there a few places at a time, 3.4 ms for 1.1; at the other two sizes it is not slower.
+
 ### Total generalized variation
 
 `priors.TotalGeneralizedVariation` is BART's `tgv_reg` (`src/iter/tgv.c`):

@@ -1,0 +1,171 @@
+"""Off-resonance: the exact operator of echo-planar imaging (mrlang._line_times), time
+segments as few as the tolerance allows, and an image of known phase under both."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _line_times
+
+COILS = 3
+DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
+
+
+def cplx(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, dtype=torch.complex64, generator=g)
+
+
+def off(got, want):
+    return float((got.cpu() - want.cpu()).norm() / want.norm())
+
+
+def field(*shape):
+    axes = torch.meshgrid(*[torch.linspace(-1, 1, n) for n in shape], indexing="ij")
+    return 60 * axes[-1] + 40 * axes[-2] ** 2 + 25 * axes[0]
+
+
+def mask(kind, nz, ny):
+    z, y = torch.arange(nz)[:, None], torch.arange(ny)
+    if kind == "lattice":
+        m = ((z - (y // 2)) % 2 == 0) & (y % 2 == 0) & (y >= 4)
+    elif kind == "lines":
+        m = (y % 2 == 1).expand(nz, ny)
+    else:
+        g = torch.Generator().manual_seed(5)
+        m = torch.rand(nz, ny, generator=g) < 0.4
+    return m.float()[:, :, None]
+
+
+def case(kind):
+    """An encoding, its field map and the time of every line."""
+    ny, nx = 20, 12
+    times = (torch.arange(ny) - 9) * 1.1e-3
+    if kind == "one slice":
+        E = mr.Sense(cplx(COILS, ny, nx), mask=mask("lines", 1, ny)[0])
+        return E, field(ny, nx), times
+    if kind == "together":
+        maps = cplx(4, COILS, ny, nx)
+        phase = torch.polar(torch.ones(4, ny, 1), torch.rand(4, ny, 1))
+        lines = mask("lines", 1, ny)[0]
+        E = mr.Sense(maps, sets=True, mask=lines, slice_phase=phase)
+        return E, field(4, ny, nx), times
+    E = mr.Sense(cplx(COILS, 6, ny, nx), mask=mask(kind, 6, ny))
+    return E, field(6, ny, nx), times
+
+
+def written_out(E, f, times, x):
+    """Every line from a transform of its own."""
+    out = torch.zeros(E.oshape, dtype=torch.complex64)
+    for j, t in enumerate(times):
+        turned = x * torch.polar(torch.ones_like(f), 2 * math.pi * f * t)
+        out[..., j, :] = E(turned)[..., j, :]
+    return out
+
+
+KINDS = ["lattice", "lines", "random", "one slice", "together"]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_line_has_its_own_time(kind, device, monkeypatch):
+    monkeypatch.setitem(_line_times.TOGETHER, device, 1)  # some places at a time
+    E, f, times = case(kind)
+    A = mr.FieldCorrected(E.to(device), f, times[:, None])
+    assert type(A) is _line_times.LineTimes and A.own.at_once == 4
+    x, y = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
+    want = written_out(E, f, times, x)
+    assert off(A(x.to(device)), want) < 2e-6
+    a = torch.vdot(want.flatten(), y.flatten())
+    b = torch.vdot(x.flatten(), A.H(y.to(device)).cpu().flatten())
+    assert abs(a - b) < 1e-5 * want.norm() * y.norm()
+    normal = A.H(A(x.to(device)))
+    assert off(A.N(x.to(device)), normal) < 1e-6
+    assert "lines by phase encodes" in A.N.plan(device)
+
+
+def test_a_gradient_reaches_the_image():
+    E, f, times = case("lattice")
+    A = mr.FieldCorrected(E, f, times[:, None])
+    x = cplx(*E.ishape, seed=1)
+    x.requires_grad_()
+    y = cplx(*E.oshape, seed=2)
+    (A(x) * y.conj()).sum().real.backward()
+    assert off(x.grad, A.H(y)) < 1e-6
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("kind", ["lattice", "together"])
+def test_a_solve_goes_a_few_places_at_a_time(kind, known, monkeypatch):
+    E, f, times = case(kind)
+    monkeypatch.setitem(_line_times.TOGETHER, "cpu", 1)
+    P = mr.Identity(E.ishape)
+    if known:
+        P = mr.RealImage(torch.polar(torch.ones(E.ishape), torch.randn(E.ishape)))
+    A = mr.FieldCorrected(E, f, times[:, None]) @ P
+    b = A.H(A(cplx(*E.ishape, seed=1)))
+    brought = []
+    fill = _line_times.Apart.fill
+    monkeypatch.setattr(
+        _line_times.Apart, "fill", lambda *a, **k: brought.append(1) or fill(*a, **k)
+    )
+    got = mr.cg(A.N, b, lam=5.0, iters=60)
+    assert brought  # by places, each brought once for all iterations
+    want = mr.cg(lambda v: A.H(A(v)), b, lam=5.0, iters=120)
+    assert off(got, want) < 1e-4
+    prior = mr.priors.L1(0.5)
+    step = 0.5 / float(mr.max_eig(A.N, b))
+    got = mr.fista(A.N, b, prior, step=step, iters=10)
+    want = mr.fista(lambda v: A.H(A(v)), b, prior, step=step, iters=10)
+    assert off(got, want) < 1e-5
+
+
+@pytest.mark.parametrize("along", ["lines", "samples"])
+def test_off_resonance_comes_before_the_imaginary_part_is_dropped(along):
+    """An encoding with a known phase takes the real image times the phase of the
+    field too; the segments went between the two."""
+    E, f, times = case("lattice")
+    phase = torch.polar(torch.ones(E.ishape), torch.randn(E.ishape))
+    P = mr.RealImage(phase)
+    if along == "lines":
+        t = times[:, None]
+    else:
+        t = times[:, None] + 1e-4 * torch.arange(12)
+    x = torch.randn(E.ishape) + 0j
+    with_phase = mr.FieldCorrected(E @ P, f, t)
+    assert off(with_phase(x), mr.FieldCorrected(E, f, t)(phase * x)) < 1e-6
+    b, c = cplx(2, 20, 12), cplx(2, *E.ishape)
+    want = mr.Segmented(E, b[:, None, None], c)(phase * x)
+    assert off(mr.Segmented(E @ P, b[:, None, None], c)(x), want) < 1e-6
+
+
+@pytest.mark.parametrize("tolerance", [1e-2, 1e-4])
+@pytest.mark.parametrize("count", [40, 5000])  # every time by itself, or by bins
+def test_as_few_segments_as_the_tolerance_allows(tolerance, count):
+    f = field(30, 40)
+    times = torch.linspace(-4e-3, 20e-3, count).reshape(2, -1)
+    b, c = _line_times.fitted(f, times, f, tolerance)
+    exact = torch.polar(
+        torch.ones(2, count // 2, 1200), 2 * math.pi * times[..., None] * f.flatten()
+    )
+    made = torch.einsum("lst,lv->stv", b, c.flatten(1))
+    assert (made - exact).abs().max() < 1.5 * tolerance + 3e-5
+    cycles = float(f.max() - f.min()) * 24e-3
+    assert len(b) < 3 * cycles + 8  # mri-nufft takes 10 a cycle
+
+
+def test_segments_are_chosen_for_other_trajectories():
+    g = torch.Generator().manual_seed(1)
+    traj = (torch.rand(6, 60, 2, generator=g) - 0.5) * 20
+    f, times = field(20, 20), torch.linspace(0, 8e-3, 60)
+    E = mr.Sense(cplx(COILS, 20, 20), traj=traj)
+    A = mr.FieldCorrected(E, f, times)
+    x = cplx(20, 20, seed=1)
+    want = torch.zeros(A.oshape, dtype=torch.complex64)
+    for j, t in enumerate(times):
+        turned = x * torch.polar(torch.ones_like(f), 2 * math.pi * f * t)
+        want[..., j] = E(turned)[..., j]
+    assert off(A(x), want) < 1e-3
+    with pytest.raises(ValueError, match="one value"):
+        mr.FieldCorrected(E, torch.full((20, 20), 5.0), times)

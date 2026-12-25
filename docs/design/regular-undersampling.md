@@ -177,6 +177,44 @@ only `A.N` may change, where the cost formula says so; it is not timed there yet
 What still makes a full array: the resampled lines (coils x lines x readout, 5 MiB), and the image between
 unfolding and homodyne.
 
+## Every EPI protocol, one by one
+
+The protocols of pulserver-experiments (`epi/cheap3d`, `epi/cheap2d`) with 12 virtual
+coils, and `mb1mm`, a multiband case at 1 mm.  4 cores, ms / MiB beside the input;
+`bench/protocols.py` and `.jsonl`, which has the plan of each too.  Iterations: 10 of
+CG and FISTA, 5 of ADMM with 2 of CG in each.
+
+| | matrix | acceleration | partial Fourier | `A.N` | CG | wavelet | TV | GRAPPA | exact SENSE | `A.N`, field map | CG, field map |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| hcp | 5 x 136 x 156 | 2, five slices together | 7/8 | 3.9 / 5 | 49.4 / 8 | 68.6 / 8 | 43.6 / 9 | 1.9 / 2 | refused | 21.2 / 24 | 80.3 / 21 |
+| mb1mm | 4 x 240 x 240 | 3, four slices together | 7/8 | 2.5 / 8 | 21.4 / 14 | 42.5 / 15 | 26 / 18 | 1.7 / 4 | 0.9 / 4 | 54.6 / 32 | 179 / 24 |
+| caipi2mm | 90 x 128 x 128 | 2 x 3 | full | 13.5 / 35 | 274 / 69 | 389 / 49 | 362 / 86 | 16.3 / 34 | refused | 326 / 106 | 986 / 107 |
+| lam3d | 40 x 270 x 310 | 3 x 2 | 6/8 | 38.9 / 129 | 314 / 97 | 620 / 186 | 589 / 244 | 49.5 / 77 | 40.8 / 77 | 706 / 174 | 2280 / 139 |
+| col32 | 32 x 432 x 496 | 4 x 2, 3 shots | 6/8 | 96.1 / 158 | 535 / 141 | 1290 / 327 | 1190 / 446 | 96.6 / 157 | 94.2 / 157 | 2200 / 259 | 5690 / 207 |
+
+Without a field map every encoding is one kernel with the short transforms; nothing
+falls back.  Exact SENSE refuses the two patterns that are not regular on their grid.
+
+### Off-resonance
+
+In echo-planar imaging the time of a sample is, but for the short readout, that of its
+phase-encode line.  `mr.FieldCorrected` with such times is exact, without segments
+(`_line_times.py`): for a coil and a place along the readout the encoding with the
+field is one matrix, lines by phase encodes, the same for all coils, times what the
+partitions or the slices excited together do.  The matrices are made for a few places
+along the readout, a solve does all its iterations there (`_places`), and goes on to
+the next.
+
+Before, time segments ran as whole transforms, one after the other: 91 of them at hcp,
+as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an error of
+3e-4; folded with the short transforms they were estimated at 40 to 65 ms (hcp), 230
+(caipi2mm) and 900 (lam3d) in a prototype, against 21, 326 and 706 of the matrices.
+So at caipi2mm segments may win for one application, and not in a solve, which makes
+the matrices once.
+
+Times that change along the readout, or a trajectory, still go by segments:
+`segments=-1` takes as few as stay within `tolerance` (1e-4) of the exact phase.
+
 ## GRAPPA and exact SENSE
 
 Both are one more product of the same kind, `Coils.H @ FFT.H @ Sampling.H` with other maps, so they

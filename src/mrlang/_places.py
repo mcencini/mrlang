@@ -148,11 +148,14 @@ def plan(
     if any(0 in g.axes for g in terms):
         return None
     card = device.type == "cuda"
-    size = extension().places_at_once(
-        *(card, flat.image[0], tuple(flat.image[-2:]), flat.coils, flat.count),
-        *(float(vectors), applications, torch.get_num_threads()),
-        *(_stream.budget(device) if card else 0, _many(asked)),
-    )
+    if getattr(flat, "always", False) and (asked or 0) < 2:
+        size = min(flat.at_once, flat.image[0])
+    else:
+        size = extension().places_at_once(
+            *(card, flat.image[0], tuple(flat.image[-2:]), flat.coils, flat.count),
+            *(float(vectors), applications, torch.get_num_threads()),
+            *(_stream.budget(device) if card else 0, _many(asked)),
+        )
     if not size:
         return None
     few = Places(flat, priors, b, device, size, real)
