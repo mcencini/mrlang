@@ -124,6 +124,40 @@ class SignalModel(NonlinearOperator):
         return f"SignalModel({name})"
 
 
+def _series(F: NonlinearOperator, y: torch.Tensor, x0: torch.Tensor):
+    """The axes that ``y`` and ``x0`` have in front of what ``F`` takes and gives
+    (slices, repetitions), or None for a fit of its own.  Data and unknowns that
+    do not belong together are refused: what runs inside reads arrays by their
+    size, and would fit the wrong voxels."""
+    given, wanted = (tuple(y.shape), tuple(x0.shape)), (F.oshape, F.ishape)
+    leads = []
+    for shape, own in zip(given, wanted, strict=True):
+        if own is None:  # a model that takes voxels of any shape
+            leads.append(())
+            continue
+        extra = len(shape) - len(own)
+        if extra < 0 or shape[extra:] != tuple(own):
+            leads.append(None)
+        else:
+            leads.append(shape[:extra])
+    free = isinstance(F, SignalModel) and given[0][1:] != given[1][:-1]
+    if None in leads or leads[0] != leads[1] or free:
+        raise ValueError(
+            f"{F!r}: data of {given[0]} and unknowns of {given[1]} do not belong "
+            "together; a series of fits has the same axes in front of both"
+        )
+    return leads[0] or None
+
+
+def _each_fit(solve: Callable, lead, y, *starts) -> torch.Tensor:
+    """``solve(y, *starts)`` of every fit of a series, one after another."""
+    n = len(lead)
+    flat = [None if v is None else v.flatten(0, n - 1) for v in (y, *starts)]
+    items = range(flat[0].shape[0])
+    out = [solve(*(None if v is None else v[i] for v in flat)) for i in items]
+    return torch.stack(out).unflatten(0, lead)
+
+
 def gauss_newton(
     F: NonlinearOperator,
     *data: torch.Tensor,
@@ -154,6 +188,9 @@ def gauss_newton(
     fewer steps for the same accuracy on radial fingerprinting data.  A model
     that gives products but no matrices is solved without it.
 
+    ``y`` and ``x0`` may both have the same axes in front of what ``F`` gives and
+    takes (slices, repetitions): every one is a fit of its own.
+
     ``gauss_newton(M, E, y, x0)`` is the same as ``gauss_newton(E @ M, y, x0)``.
 
     The solution is differentiable by ``y``, ``x0`` and a tensor ``lam``, in
@@ -169,6 +206,15 @@ def gauss_newton(
     else:
         y, x0 = data
     settings = (iters, cg_iters, damping, callback, precond)
+    lead = _series(F, y, x0)
+    if lead is not None:
+        if callback is not None:
+            raise ValueError("callback follows one fit: call it for each of the series")
+
+        def solve(y, x0):
+            return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
+
+        return _each_fit(solve, lead, y, x0)
     return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
 
 
@@ -540,6 +586,8 @@ class IRGNMBlock(torch.nn.Module):
         """``xref``, the centre of the regularization, is zero by default."""
         if xref is not None and self.prior is not None:
             raise ValueError("with a prior the regularization is centred on zero")
+        if _series(as_nonlinear(F), y, x0) is not None:
+            raise ValueError("a step is of one fit: start each of the series")
         xref = torch.zeros_like(x0) if xref is None else xref
         return self.State(x0, xref, _Problem(as_nonlinear(F), y))
 
@@ -625,6 +673,8 @@ def irgnm(
     ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
     ``gauss_newton``.
 
+    A series, the same axes in front of ``y`` and ``x0``, is one fit after another.
+
     ``gauss_newton`` instead has a fixed weight and refuses steps that make
     the misfit larger, and suits models that start far from the solution.
 
@@ -644,6 +694,18 @@ def irgnm(
         relax=relax,
         precond=precond,
     )
+    F = as_nonlinear(F)
+    lead = _series(F, y, x0)
+    if lead is not None:
+        settings = dict(iters=iters, alpha=alpha, alpha_min=alpha_min, redu=redu)
+        settings |= dict(cg_iters=cg_iters, cg_tol=cg_tol, inner=inner, prior=prior)
+        settings |= dict(ridge=ridge, step=step, relax=relax, precond=precond)
+
+        def solve(y, x0, xref):
+            return irgnm(F, y, x0, xref, **settings)
+
+        xref = None if xref is None else xref.expand(x0.shape)
+        return _each_fit(solve, lead, y, x0, xref)
     state = block.start(F, y, x0, xref)
     recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref))
     # A series taken some images at a time has its steps made here.
@@ -696,6 +758,11 @@ def varpro(
     """
     compiled = isinstance(model, SequenceModel)
     spatial = images.shape[1:]
+    if (x0.shape[1:] if compiled else x0.shape[:-1]) != spatial:
+        raise ValueError(
+            f"images of {tuple(images.shape)}, contrasts first, and unknowns of "
+            f"{tuple(x0.shape)} do not have the same voxels"
+        )
     if compiled:
         p0 = x0[:-1].real.reshape(x0.shape[0] - 1, -1)
     else:

@@ -87,10 +87,14 @@ def test_the_largest_eigenvalue_is_that_of_one():
 
 
 def test_images_of_another_size_are_refused():
+    """The same number of voxels in another order of the axes is another size."""
     A, _, b = _problem()
-    for solve in (mr.cg, lambda N, b: mr.fista(N, b, P.L1(0.1), step=0.5)):
-        with pytest.raises(ValueError, match="takes images of"):
-            solve(A.N, b[..., :-1])
+    solvers = (mr.cg, lambda N, b: mr.fista(N, b, P.L1(0.1), step=0.5), mr.max_eig)
+    solvers = (*solvers, lambda N, b: mr.admm(N, b, P.L1(0.1)))
+    for solve in solvers:
+        for image in (b[..., :-1], b[0].permute(2, 1, 0), b[0].flatten()):
+            with pytest.raises(ValueError, match="takes images of"):
+                solve(A.N, image)
 
 
 @pytest.mark.parametrize("name", ["fista", "admm"])

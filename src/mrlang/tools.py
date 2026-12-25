@@ -159,6 +159,12 @@ def nlinv(
     """
     spatial, coils = tuple(spatial), y.shape[0]
     y = y.to(torch.complex64)
+    wanted = spatial if traj is None else tuple(traj.shape[:-1])
+    if tuple(y.shape[1:]) != wanted:
+        raise ValueError(
+            f"k-space of one image is (coils, {', '.join(map(str, wanted))}), not "
+            f"{tuple(y.shape)}: call nlinv for each slice or frame"
+        )
     if traj is None:
         grid = tuple(n if size is None else min(size, n) for n in spatial)
         if mask is None:
