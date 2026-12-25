@@ -1246,7 +1246,7 @@ def _rhos(normal, b, priors, device) -> list[float | None]:
     if not any(found):
         return made
     b = b.detach()
-    v = cg(normal, b, iters=5, tol=0.5, device=device)
+    v = cg(normal, b, iters=5, tol=0.5, check=1, device=device)
     most = v.abs().max()
     if not most > 0:
         return made
