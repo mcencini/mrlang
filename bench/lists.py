@@ -89,7 +89,8 @@ def main():
             del x
     case = f"{args.solver} {args.prior} {args.n} {args.how}"
     print(
-        f"{case}: {best * 1e3 / iters:.1f} ms an iteration, {most:.0f} MiB, |x| {size:.5e}"
+        f"{case}: {best * 1e3 / iters:.1f} ms an iteration, {most:.0f} MiB, "
+        f"|x| {size:.5e}"
     )
 
 
