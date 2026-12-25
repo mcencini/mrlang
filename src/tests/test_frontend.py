@@ -1817,6 +1817,7 @@ def test_items_take_turns_on_the_card_when_their_plans_do_not_fit(monkeypatch):
         released = []
         for t in items:
             monkeypatch.setattr(t._points, "kind", "cuda")
+            monkeypatch.setattr(t._points, "take", lambda _: 0)
             monkeypatch.setattr(
                 t._points,
                 "release",

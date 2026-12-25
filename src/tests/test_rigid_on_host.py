@@ -107,8 +107,6 @@ def test_lines_of_shots(kind, room, kernels, both, monkeypatch):
     maps = cplx(COILS, *SHAPE, seed=1)
     phase = maps[1]
     if kernels:
-        if not _rigid._takes_kernels("cpu"):
-            pytest.skip("a rigid module from before kernels")
         scale = torch.rand(SHAPE)
         maps = mr.CoilKernels(cplx(COILS, 4, 5, 4, seed=4), SHAPE, 2.0, scale)
     E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=phase, **lines(kind))
