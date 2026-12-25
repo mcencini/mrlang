@@ -2,8 +2,9 @@
 
     MRLANG_WISDOM=0 python bench/cpu_nufft.py [n=160] [rank=4] [coils=4] [threads=4,16]
 
-Samples in 500 frames, denser towards the centre, five million at 256^3; rank 0 is
-no basis.  Peaks are taken with nothing kept from earlier calls, times are the best of 3.
+Samples in 500 frames, denser towards the centre, 5 million at 256^3; rank 0 is
+no basis.  Peaks are taken with nothing kept from earlier calls, times are the best
+of 3.
 """
 
 import ctypes
