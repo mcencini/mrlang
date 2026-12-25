@@ -306,8 +306,11 @@ struct Roots {
 };
 
 /* Where a table starts, laid out as above or one value after the other. */
-MRLANG_BOTH const cplx* start_of(Roots t) { return t.at; }
+MRLANG_BOTH const cplx* start_of(const Roots& t) { return t.at; }
 MRLANG_BOTH const cplx* start_of(const cplx* t) { return t; }
+
+template <class W>
+using Laid = std::conditional_t<std::is_same<W, Roots>::value, Roots, const cplx*>;
 
 /* v exp(SIGN 2 pi i k / 16), k < 8: the turns inside a butterfly of up to
  * sixteen.  They are numbers in the code; k is known once the loops around
@@ -650,7 +653,7 @@ struct odd {
 template <int M, class W>
 MRLANG_ONCE void odd_forward_once(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, const cplx* table, unsigned filled, unsigned tid, unsigned nthreads)
 {
-	const W tw{ table };
+	const Laid<W> tw{ table };
 	const unsigned m = M ? M : factor, N = L / m, step = P / L;
 
 	for (unsigned k = tid; k < (P / m) * T; k += nthreads) {
@@ -680,7 +683,7 @@ MRLANG_DEVICE void odd_forward(cplx* tile, Row Q, unsigned T, unsigned P, unsign
 template <int M, class W>
 MRLANG_ONCE void odd_inverse_once(cplx* tile, Row Q, unsigned T, unsigned P, unsigned L, unsigned factor, const cplx* table, unsigned wanted, unsigned tid, unsigned nthreads)
 {
-	const W tw{ table };
+	const Laid<W> tw{ table };
 	const unsigned m = M ? M : factor, N = L / m, step = P / L;
 
 	for (unsigned k = tid; k < (P / m) * T; k += nthreads) {
@@ -1004,7 +1007,7 @@ struct twelve {
 template <class W>
 MRLANG_ONCE void twelve_forward_once(cplx* tile, Row Q, unsigned T, unsigned P, const cplx* table, unsigned filled, unsigned tid, unsigned nthreads)
 {
-	const W tw{ table };
+	const Laid<W> tw{ table };
 	twelve::forward(tile, Q, T, P, tw, filled, tid, nthreads);
 }
 
@@ -1017,7 +1020,7 @@ MRLANG_DEVICE void twelve_forward(cplx* tile, Row Q, unsigned T, unsigned P, W t
 template <class W>
 MRLANG_ONCE void twelve_inverse_once(cplx* tile, Row Q, unsigned T, unsigned P, const cplx* table, unsigned wanted, unsigned tid, unsigned nthreads)
 {
-	const W tw{ table };
+	const Laid<W> tw{ table };
 	twelve::inverse(tile, Q, T, P, tw, wanted, tid, nthreads);
 }
 
@@ -1047,7 +1050,7 @@ MRLANG_DEVICE unsigned before(L l, unsigned filled)
 template <class L, class W>
 MRLANG_ONCE void forward_once(cplx* tile, Row Q, unsigned T, L l, const cplx* table, unsigned filled, unsigned tid, unsigned nthreads, unsigned but)
 {
-	const W tw{ table };
+	const Laid<W> tw{ table };
 	const unsigned P = l.P;
 
 	if (l.bare) {	/* timing only: the traffic of a pass without its transform */
@@ -1096,7 +1099,7 @@ MRLANG_DEVICE void forward(cplx* tile, Row Q, unsigned T, L l, W tw, unsigned fi
 template <class L, class W>
 MRLANG_ONCE void inverse_once(cplx* tile, Row Q, unsigned T, L l, const cplx* table, unsigned wanted, unsigned tid, unsigned nthreads, unsigned but)
 {
-	const W tw{ table };
+	const Laid<W> tw{ table };
 	const unsigned P = l.P;
 
 	if (l.bare)
