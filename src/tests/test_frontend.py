@@ -2457,6 +2457,37 @@ def test_frames_of_their_own_pass_gradients_through_the_normal(of):
     assert rel(*found) < 1e-3
 
 
+@pytest.mark.parametrize("rank", [0, 3])
+def test_a_volume_with_few_samples_is_gridded(rank):
+    """By the predicted time, unless asked; and about as exact."""
+    from mrlang._call import extension
+
+    if not hasattr(extension(), "gridded_on_host"):
+        pytest.skip("the library is older")
+    g = torch.Generator().manual_seed(6)
+    n, coils, frames = 32, 2, 8
+    maps = torch.randn(coils, n, n, n, dtype=torch.complex64, generator=g)
+    basis = torch.randn(rank, frames, generator=g) if rank else None
+    x = torch.randn(*((rank,) if rank else ()), n, n, n, dtype=torch.complex64)
+
+    def normal(samples, **how):
+        g.manual_seed(7)
+        traj = (torch.rand(frames, samples // frames, 3, generator=g) - 0.5) * n
+        return mr.Sense(maps, traj=traj, basis=basis, **how).N
+
+    def gridded(N):
+        return any(isinstance(f, mr.NUFFT) for f in N._factors())
+
+    few, many = n**3 // 50, 8 * n**3
+    assert gridded(normal(few)) and not gridded(normal(many))
+    assert gridded(normal(many, toeplitz=False))
+    assert not gridded(normal(few, toeplitz=True))
+    exact = normal(few, toeplitz=False, tolerance=1e-6, upsampling=2.0)(x)
+    # At the default tolerance a convolution comes to 6e-4 (its function is made
+    # tighter in these tests).
+    assert rel(normal(few)(x), exact) < 1.2e-3
+
+
 @pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (36, 40), (24,)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("centred", [True, False])
@@ -2893,7 +2924,7 @@ def test_segments_along_the_readout(device, spatial):
     c = torch.randn(count, *spatial, dtype=torch.complex64, generator=g)
     w = torch.rand(shots, read, generator=g) + 0.5
     traj, maps, b, c, w = (t.to(device) for t in (traj, maps, b, c, w))
-    E = mr.Sense(maps, traj=traj, weights=w)
+    E = mr.Sense(maps, traj=traj, weights=w, toeplitz=True)
     A = mr.Segmented(E, b, c, form="basis")
     assert A.ishape == spatial and A.oshape == (coils, shots, read)
     # Few samples for the voxels: by itself it stays the chains.

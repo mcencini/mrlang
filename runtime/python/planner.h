@@ -323,6 +323,24 @@ PyType_Spec counted_spec = {"mrlang_call.Counted", sizeof(Holder<counts::Operato
 
 namespace schedules = mrlang::schedules;
 
+PyObject *gridded_on_card(card::Machine m, int64_t coils, int64_t rank,
+                          mrlang::cost::Shape spatial, int64_t samples, double tolerance,
+                          double upsampling) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const schedules::Samples of{coils, rank, spatial, samples, tolerance, upsampling};
+  return tuple(schedules::gridded(of, m), of.held()).release();
+}
+PyObject *gridded_on_host(host::Processor m, host::Reached reached, int64_t coils, int64_t rank,
+                          mrlang::cost::Shape spatial, mrlang::cost::Shape longer,
+                          int64_t samples, double tolerance, double upsampling) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const schedules::Samples of{coils, rank, spatial, samples, tolerance, upsampling};
+  return object(schedules::gridded(of, m, reached) <=
+                schedules::SLOWER * schedules::convolved(of, longer, m, reached));
+}
+
 PyObject *schedules_found(card::Machine m, int64_t coils, int64_t rank,
                           mrlang::cost::Shape spatial, mrlang::cost::Shape longer,
                           std::vector<bool> whole, int64_t storage, bool real, int has,

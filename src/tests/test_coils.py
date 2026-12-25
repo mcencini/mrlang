@@ -289,6 +289,7 @@ def test_a_kernel_says_whether_it_can_add(case, n):
         given["mask"] = (torch.rand(4, *n, generator=g) < 0.5).float()
     if "traj" in case:
         given["traj"] = (torch.rand(4, 60, d, generator=g) - 0.5) * 9
+        given["toeplitz"] = True
     if "basis" in case:
         given["basis"] = torch.randn(2, 4, generator=g)
     if case == "wave":
