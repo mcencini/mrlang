@@ -346,7 +346,14 @@ at 256^3, rank 4):
 - `u` itself, which a step of conjugate gradients only adds to, waits on the host where
   the card is short of memory (`_stream.apart`, as in the solvers).
 
-A fourth is gone from the forward pass: the minimizer in C++ adds the energy's gradient
+In ADMM the step starts from the image `x` of that iteration, not from `v = x + u`: the
+two come together, so ever fewer gradients are needed, and `x` is there anyway
+(`_native.starting`). 16 x 24 x 20, weight 0.05: 60 iterations take 267 gradients in place
+of 510, 4 iterations 21 in place of 22, both as far from an exact solution as before
+(2.3e-4 and 2.6e-4). Where the sum is not convex `nmapg` still starts from `v`: it ends
+when its steps are short, and from nearby that was too early (6.5e-3 off for 2.1e-3).
+
+A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
 ## Training an unrolled network in a given memory
@@ -488,6 +495,9 @@ another, so the times are rough:
 | Plug-and-play, WCRR | 80 | 44 / 577 | 0.0208 / 0.0208 | 0.177 / 0.178 | 0.194 / 0.195 |
 | Deep equilibrium, UNet | 150 | 461 / 797 | 0.0545 / 0.0521 | 0.232 / 0.226 | 0.242 / 0.243 |
 | Deep equilibrium, DRUNet | 300 | 376 / 652 | 0.1040 / 0.1014 | 0.314 / 0.310 | 0.324 / 0.323 |
+| Deep equilibrium, WCRR | 10 | 101 / 2387 | 0.0064 / 0.0062 | 0.140 / 0.140 | 0.154 / 0.155 |
+
+The last row has three threads to itself, and the loss of its last two steps.
 
 The deep equilibrium UNet starts as the identity, close to where there is no fixed point
 any more: its loss jumps from 0.07 to 0.4 and back within the first steps both ways, and
@@ -553,6 +563,10 @@ network and step.
   forward solves. `PRIDUBlock` takes over arrays too.
 - At 256^3 Cartesian the subspace normal was made from the mask written out for every
   sample, 3 GiB with 48 frames; now from one sample a readout, so it fits in 8 GB.
+  A mask of 32 MiB or more that a kernel does want in full is written out for one call,
+  one slab or one solve and dropped after it (`_linop.Spread`). CPU, 160^3, 6 frames, 2
+  coils, two threads: 94 MiB less held between the calls, 0.47 s in place of 0.44 for a
+  normal operator of 6 frames, the peak inside a call the same.
 - That step took 15.4 s for a while in place of 14.0. "auto" batches used memory only up
   to the peak the program had had already, and with that peak gone they stayed at 8
   patches. With a tenth of what the program holds as the limit (`_room`) they take 16.
@@ -600,6 +614,12 @@ network and step.
 - **416^3 Cartesian in 8 GB** trains (a123ff4, `bench_unrolled.py`, 4 coils, 8
   iterations, coil maps as kernels of 24): 76.3 s a step, 5807 MiB beside the image, the
   data and the mask, which are about 1.4 GB. With whole maps, 2197 MiB, it does not fit.
+  Of the 8192 MiB, 5807 and 1400 leave 985, so whole maps can only be there a part at a
+  time. They may be given in host memory (`mr.Sense(maps, mask=mask.cuda())`): a solve
+  that is taken apart along the readout needs those of a few places, 88 MiB for 16
+  places with 4 coils, and each crosses once in a solve. The next places are gathered
+  into page-locked memory while the card computes (`_layout._Crossing`). By this count
+  the step takes the memory of the one with kernels; not run on a card yet.
 
 Whole runs of the other two kinds, 256^3, rank 4, 6 or 8 coils, 4 iterations, a123ff4
 (`bench_whole.py how=deq`, `how=pnp`; the memory is the whole card's peak):

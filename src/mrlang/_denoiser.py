@@ -20,11 +20,11 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import dataclasses
 import itertools
 import math
 import time
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 import torch.autograd.forward_ad as fwAD
@@ -32,29 +32,16 @@ from torch import nn
 
 from . import _autograd, _keeping, _networks, _reading, _runtime, _stream
 from ._autograd import Once, apart
+from ._call import extension
 
 __all__ = ["Denoiser"]
 
 _TINY = 1e-12  # so that an image of zeros is not divided by zero
 _SCALES = ("peak", "whiten", None)
-#: "auto" goes no further: docs/design/denoisers.md has what was measured.
-_MOST_AT_ONCE = 16
-#: A CUDA graph with no more memory than this is kept between calls.
-_KEPT = 64 << 20
-#: What "auto" may take for speed, about what is there on any card: beyond it, only
-#: what one plain pass needs.
-_COMFORTABLE = 256 << 20
-#: Or this part of what the program holds on the card at that time: a program of 6 GB
-#: is not the one for which 0.6 are many, and the denoiser is a third faster for it.
-_BESIDE = 0.1
-_POOL = 20 << 20
-#: The network's copy leaves the card after a call if moving it back takes less than
-#: this part of the call, at so many bytes a second (half of what PCIe 3 gives).
-_MOVING, _LANE = 0.02, 6e9
+#: Patches a pass before one did not fit.
+_UNLIMITED = 1 << 30
 #: The most that was allocated on a card before a pass's own peak was read.
 _HIGHEST: dict = {}
-#: Passes that pay for recording one that is not.
-_WORTH_RECORDING = 8
 
 
 def _matrix_units() -> bool:
@@ -80,21 +67,12 @@ def _count_afresh(device: torch.device) -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
 
-def _unnoticed(device: torch.device) -> int:
-    """Bytes that can be taken on a card without a higher peak than the program has
-    already had there, in the encoding for one."""
-    if device.type != "cuda":
-        return 0
-    highest = max(_HIGHEST.get(device, 0), torch.cuda.max_memory_allocated(device))
-    return highest - torch.cuda.memory_allocated(device)
-
-
 def _room(device: torch.device) -> int:
-    """Bytes that a pass may take for speed alone."""
+    """Bytes that a pass may take for speed alone (``room`` in patches.h)."""
     if device.type != "cuda":
-        return _COMFORTABLE
-    beside = int(_BESIDE * torch.cuda.memory_allocated(device))
-    return max(_COMFORTABLE, beside, _unnoticed(device))
+        return extension().room(0, 0)
+    highest = max(_HIGHEST.get(device, 0), torch.cuda.max_memory_allocated(device))
+    return extension().room(torch.cuda.memory_allocated(device), highest)
 
 
 class _Grid:
@@ -335,7 +313,7 @@ class Denoiser(nn.Module):
         if not half or isinstance(self.net, torch.jit.ScriptModule):
             return self.net
         convolutions = [m for m in self.net.modules() if isinstance(m, nn.modules.conv._ConvNd)]  # fmt: skip # noqa: E501
-        if 2 * sum(m.weight.numel() for m in convolutions) > _COMFORTABLE:
+        if 2 * sum(m.weight.numel() for m in convolutions) > extension().room(0, 0):
             return self.net
         last, weights = self._lays_last(self.net), {}
         for name, m in self.net.named_modules():
@@ -352,6 +330,10 @@ class Denoiser(nn.Module):
         """The tensors of the copy."""
         return [*self._copy[0].parameters(), *self._copy[0].buffers()]
 
+    @staticmethod
+    def _leaves(size: int, took: float) -> bool:
+        return extension().parked(size, took)
+
     def _park(self, took: float) -> bool:
         """After a call of ``took`` seconds: the network's copy moves to page-locked
         memory, where the encoding that runs next has the card to itself, if it is
@@ -359,7 +341,7 @@ class Denoiser(nn.Module):
         if self._copy is None or self._recorded is not None:
             return False
         size = sum(t.numel() * t.element_size() for t in self._parts())
-        if size <= _KEPT or size > _MOVING * _LANE * took:
+        if not self._leaves(size, took):
             return False
         last = self._copy[2]
         kept = self._copy[3]
@@ -458,8 +440,8 @@ class Denoiser(nn.Module):
         self._arranged(net.net if isinstance(net, _Graphed) else net, False)
         for pace in self._pace.values():
             pace.kinds = [kind for kind in pace.kinds if kind != "last"]
-            pace.now = dataclasses.replace(pace.now, last=False)
-            pace.best = dataclasses.replace(pace.best, last=False)
+            pace.now = pace.now._replace(last=False)
+            pace.best = pace.best._replace(last=False)
 
     # --- one call --------------------------------------------------------------------
 
@@ -621,17 +603,14 @@ class Denoiser(nn.Module):
 
     def _at_once(self, shape: tuple) -> int:
         """Patches of ``shape`` in one pass: 1 until the first has been measured."""
-        most = self._limit.get(shape, _MOST_AT_ONCE)
-        pace = self._pace.get(shape)
-        most = min(most, 1 if pace is None else pace.now.batch)
+        limit = self._limit.get(shape, _UNLIMITED)
         if self.batch != "auto":
-            return min(self.batch, self._limit.get(shape, self.batch))
-        if self.device.type != "cuda":
+            return extension().together(self.batch, 1, limit, 0, 0)
+        pace, each = self._pace.get(shape), self._each(shape)
+        if self.device.type != "cuda" or pace is None or not each:
             return 1
-        cost = self._each(shape)
-        if not cost:
-            return 1
-        return max(1, min(most, _stream.budget(self.device) // max(cost, 1)))
+        budget = _stream.budget(self.device)
+        return extension().together(0, pace.now.batch, limit, each, budget)
 
     def _each(self, shape: tuple, last: bool | None = None) -> int:
         """Bytes a patch takes in a pass, 0 before one was measured."""
@@ -668,10 +647,10 @@ class Denoiser(nn.Module):
 
     def _small(self, shape: tuple, batch: int) -> bool:
         """Whether a graph may stay on the card between calls."""
-        return (self._each(shape) or _KEPT + 1) * batch <= _KEPT
+        return extension().small(self._each(shape), batch)
 
     def _worth_recording(self, shape: tuple, batch: int, patches: int) -> bool:
-        return self._small(shape, batch) or patches >= _WORTH_RECORDING * batch
+        return extension().recording(self._each(shape), batch, patches)
 
     def _open(self, shape: tuple, patches: int) -> _Pace:
         """The pace of passes of ``shape``, in a call with this many patches."""
@@ -688,24 +667,14 @@ class Denoiser(nn.Module):
                 kinds.append("plain")
             pace = self._pace[shape] = _Pace(kinds, self.channels_last is True)
 
-        def possible(way: _Way) -> bool:
-            if way.graph and not self._worth_recording(shape, way.batch, patches):
-                return False
-            if way.batch > min(_MOST_AT_ONCE, self._limit.get(shape, _MOST_AT_ONCE)):
-                return False
-            # Enough passes to time them.
-            if way.batch > 1 and patches < way.batch * (_Pace.LONG if pace.long else 1):
-                return False
-            return takes(way) <= _stream.budget(self.device)
+        def load() -> _Load:
+            limit = self._limit.get(shape, _UNLIMITED)
+            budget, room = _stream.budget(self.device), _room(self.device)
+            each = self._each(shape, False), self._each(shape, True)
+            return _Load(*each, patches, pace.long, limit, budget, room)
 
-        def takes(way: _Way) -> int:
-            each = self._each(shape, way.last) or self._each(shape, False)
-            # A graph has a pool of its own, in whole blocks (measured on an A40).
-            return int(each * way.batch * (1.25 if way.graph else 1)) + way.graph * _POOL  # fmt: skip # noqa: E501
-
-        pace.possible, pace.takes = possible, takes
         # What a pass takes now is there already, in this count.
-        pace.comfortable = lambda: _room(self.device)
+        pace.load = load
         long = patches >= _Pace.LONG
         if long or long != pace.long:  # short calls are counted, and timed, together
             pace.passes, pace._times = 0, []
@@ -1126,12 +1095,11 @@ class _Job:
         """Patches in one pass and its gradient on a card, which small ones do not
         fill: one takes ``first`` bytes, and each of the others ``more``."""
         owner = self.owner
-        most = owner._limit.get(("recorded", self.shape), _MOST_AT_ONCE)
-        if owner.batch != "auto":
-            return min(owner.batch, most)
-        room = _room(owner.device)
-        room = min(room, _stream.budget(owner.device))
-        return max(1, min(most, 1 + (room - first) // max(more, 1)))
+        limit = owner._limit.get(("recorded", self.shape), _UNLIMITED)
+        asked = 0 if owner.batch == "auto" else owner.batch
+        room = 0 if asked else _room(owner.device)
+        budget = 0 if asked else _stream.budget(owner.device)
+        return extension().recorded(asked, limit, first, more, room, budget)
 
     def _kept(self, unit, several: bool) -> tuple[int, int, int]:
         """The bytes a recorded patch keeps, those its gradient takes besides, and
@@ -1278,8 +1246,7 @@ class _Cast:
         return torch.func.functional_call(self.net, self.weights, inputs, keywords)
 
 
-@dataclasses.dataclass(frozen=True)
-class _Way:
+class _Way(NamedTuple):
     """How passes are run: patches in one, from a CUDA graph, channels last."""
 
     batch: int = 1
@@ -1287,26 +1254,35 @@ class _Way:
     last: bool = False
 
 
+class _Load(NamedTuple):
+    """What a patch takes in a pass and what there is (``Load`` in patches.h)."""
+
+    flat: int = 0  # bytes of a patch, 0 before one was measured
+    last: int = 0  # with the channels last
+    patches: int = 1  # of this call
+    long: bool = False  # whether passes are timed together
+    limit: int = _UNLIMITED  # patches a pass, after one that did not fit
+    budget: int = 1 << 62  # bytes that may be planned with
+    room: int = 256 << 20  # bytes that need no asking
+
+
+#: Changes of a way by their numbers in patches.h (``Change``).
+_CHANGES = "last", "graph", "batch", "plain"
+
+
 class _Pace:
     """Finds how to run passes over patches of one shape, by timing the passes that
-    are needed anyway: one change at a time, kept if it was worth its memory.
-
-    Low memory comes first: what takes more must be clearly faster and stay below
-    _COMFORTABLE, or below the peak the program has had already (the encoding of a
-    reconstruction, usually), and what takes less may be a little slower."""
+    are needed anyway: one change at a time, kept if it was worth its memory.  Here
+    is the clock; what is worth it and what comes next: runtime/common/patches.h."""
 
     LONG = 6  # passes in a call from which they are timed together, as they overlap
     SETTLE = 2  # passes before a clock starts: kernels load, libraries set up
-    #: How many times as fast a change must be that takes less memory, the same or more.
-    LESS, SAME, MORE = 0.95, 1.02, 1.1
 
     def __init__(self, kinds: Sequence[str], last: bool = False) -> None:
         self.kinds = list(kinds)
         self.now = self.best = _Way(last=last)
         self.rate = None  # patches per second, the best way
-        self.long, self.possible = False, lambda way: True
-        self.takes = lambda way: 0  # bytes on the card
-        self.comfortable = lambda: _COMFORTABLE  # bytes that need no asking
+        self.long, self.load = False, _Load
         self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
 
     # Only the clock touches the card, and only until the best way is known.
@@ -1343,44 +1319,15 @@ class _Pace:
             return False
         return self._judge(patches / min(self._times))
 
-    def _needed(self) -> float:
-        """How many times as fast as the best the way that was tried must be."""
-        now, best = self.takes(self.now), self.takes(self.best)
-        if now < 0.95 * best:
-            return self.LESS
-        return self.SAME if now <= 1.05 * best else self.MORE
-
     def _judge(self, rate: float) -> bool:
         """What was tried ran at ``rate``: keep it or not, and try the next."""
         was = self.now
-        if self.rate is None:
-            self.best, self.rate = self.now, rate
-        elif rate > self._needed() * self.rate:
-            self.best, self.rate = self.now, rate
-            if self.kinds[0] != "batch":
-                self.kinds.pop(0)
-        else:
-            self.kinds.pop(0)
-        while self.kinds:
-            twice = {"batch": 2 * self.best.batch}
-            changes = {
-                "last": [{"last": True}],
-                "graph": [{"graph": True}],
-                # Without a graph, which takes a quarter more, where that is too much.
-                "batch": [twice, {**twice, "graph": False}],
-                "plain": [{"graph": False}],
-            }[self.kinds[0]]
-            most = max(self.comfortable(), self.takes(self.best))
-            for change in changes:
-                self.now = dataclasses.replace(self.best, **change)
-                fits = self.takes(self.now) <= most and self.possible(self.now)
-                if fits:
-                    break
-            if fits and self.now != self.best:
-                break
-            self.kinds.pop(0)
-        else:
-            self.now = self.best
+        left = tuple(map(_CHANGES.index, self.kinds))
+        known = -1.0 if self.rate is None else self.rate
+        found = extension().judged(left, was, self.best, known, rate, self.load())
+        left, now, best, self.rate = found
+        self.kinds = [_CHANGES[i] for i in left]
+        self.now, self.best = _Way(*now), _Way(*best)
         self.passes, self._times = 0, []
         return self.now != was
 

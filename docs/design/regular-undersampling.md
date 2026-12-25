@@ -155,6 +155,10 @@ line has one sample, so the tables and the kernels are those above, with nothing
   (a quarter of the field of view at 80 lines) makes slices and lines fold at once. Any other phase, also one
   that is not even from line to line, is a weight between two folds.
 
+`mr.Sense(maps, mask=mask, slice_phase=phase)` puts the mask into the phases, so that it is seen as well (4 cores,
+8 coils, 3 slices of 324 x 320, every third line: `A.N` 10.1 to 2.8 ms and 19 to 2 MiB). A mask that wants a
+gradient stays a factor of its own.
+
 A phase counts as such a move up to 3e-5, the rounding of single precision after some hundred turns. On a card
 only `A.N` may change, where the cost formula says so; it is not timed there yet.
 

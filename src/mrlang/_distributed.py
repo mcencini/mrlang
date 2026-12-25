@@ -174,7 +174,7 @@ def _cut(op: LinearOperator, part: Part) -> LinearOperator:
         return once(w, lambda: part(w))
 
     take.whole = lambda w: once(w, lambda: part.whole(w))
-    take.device = part.device
+    take.rows, take.device = take, part.device
     n = mine.stop - mine.start
     front = order[:first]
     if part.device is not None:

@@ -343,17 +343,22 @@ class Made(LinearOperator):
 
     def __init__(self, C: CoilKernels) -> None:
         self.ishape, self.oshape = C.ishape, C.oshape
-        self.kernels = C.kernels
+        # With coefficients in front of the volume, which see the same maps.
+        self.kernels = C.kernels.view(
+            C.kernels.shape[0], *C._tail[:-3], *C.kernels.shape[1:]
+        )
         # Views, so that axes of one length do not share an argument, which would be
         # a kernel of its own.
         given = self.kernels.dtype, self.kernels.device, C.oversampling
         self.by = [
             _synthesis(m, n, *given).view(n, m)
-            for m, n in zip(self.kernels.shape[1:], C.spatial, strict=True)
+            for m, n in zip(self.kernels.shape[-3:], C.spatial, strict=True)
         ]
 
     def _emit(self, e) -> str:
-        core, maps = _tensor_type(4, torch.complex64), _tensor_type(4, torch.complex64)
+        core = maps = _tensor_type(4, torch.complex64)
+        if self.kernels.dim() == 5:
+            core = maps = core.replace("<?x", "<?x1x")
         matrix = _tensor_type(2, torch.complex64)
         by = [e.weight(m, matrix) for m in self.by]
         w = e.emit(

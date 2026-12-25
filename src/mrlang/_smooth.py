@@ -354,28 +354,33 @@ def _norm(x) -> float:
     return math.sqrt(_dot(x, x))
 
 
-def _descend(prior, v, c, bounds, iters, tol):
+def _descend(prior, v, c, bounds, iters, tol, start=None):
     """The minimizer of ``g(z) + c/2 |z - v|^2`` where the second derivative of ``g`` is
     known to lie within ``bounds`` and the sum is convex, to ``tol`` of its norm: steps
     along the gradient of Barzilai and Borwein's lengths, one gradient each and no
     energy.  Arrays the size of ``v``: 3, and one for a moment.
 
     ``v`` is a good start, since ``z`` is ``v`` less a small multiple of a gradient, and
-    so is the first step, ``1 / c``.  The gradient of the sum, over the least second
-    derivative, is no less than the distance to the minimizer: that ends it, or that the
-    last five steps were all that short, as ``nmapg`` ends.  In C++ too, as above."""
+    so is the first step, ``1 / c``.  ADMM's image is a better ``start``.  The gradient
+    of the sum, over the least second derivative, is no less than the distance to the
+    minimizer: that ends it, or that the last five steps were all that short, as
+    ``nmapg`` ends.  In C++ too, as above."""
     low, high = c + bounds[0], c + bounds[1]
     if is_real(v) and solver_library(v.device.type, v.dtype == torch.float64):
         pairs = Pairs(v)
         given = c, pairs.join(v), Smooth(prior, pairs)
-        return pairs.split(_native.smooth(*given, None, iters, tol, bounds=(low, high)))
+        start = None if start is None else pairs.join(start)
+        return pairs.split(
+            _native.smooth(*given, start, iters, tol, bounds=(low, high))
+        )
     if _native.library(v) is not None:
-        return _native.smooth(c, v, prior, None, iters, tol, bounds=(low, high))
-    z, short = v.clone(), 0  # how many short steps in a row
+        return _native.smooth(c, v, prior, start, iters, tol, bounds=(low, high))
+    z = (v if start is None else start).clone()
+    short = 0  # how many short steps in a row
     step, r, size = 1.0 / c, None, math.inf
     for _ in range(iters):
         new = prior._both(z)[1]
-        if r is not None:
+        if r is not None or start is not None:  # else z is v
             new.add_(z, alpha=c).sub_(v, alpha=c)
         last, size = size, _norm(new)
         enough = tol * _norm(z)
@@ -412,8 +417,9 @@ def proximal(prior, v, step, iters: int = 100, tol: float = 1e-4) -> torch.Tenso
     bounds = None if bounds is None else [weight * b for b in bounds()]
     with torch.no_grad():
         if bounds is not None and c + bounds[0] > 0:
-            z = _descend(prior, v, c, bounds, iters, tol)
-        else:
+            start = _native.nearby(prior, v)
+            z = _descend(prior, v, c, bounds, iters, tol, start)
+        else:  # which ends where its steps are short: from nearby, too early
             z = _nmapg(c, v, prior, None, iters, tol, None, None)
     if not torch.is_grad_enabled():
         return z

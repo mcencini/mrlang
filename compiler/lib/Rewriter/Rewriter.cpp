@@ -53,7 +53,10 @@
 // Of a sum: 12, the number of terms and whether they are blocks laid out along
 // an axis, then for each term 1 with its number and 0 with the place of the
 // product it is among all that were given, which without a number of its own is
-// what the number belongs to.
+// what the number belongs to.  Or, for terms that share both ends, 1 and the number
+// one, 19 and how many they are, and for each 1 with its number, 0 with the place
+// of its product and 20 with where its weights begin among that one's factors and how
+// many they are: in the first product the sum of the weights takes their place.
 // 13: the coil maps and the kernels at these places as new maps; the
 // next line has the place of the transform between them.
 // Of a regular pattern: 14, its place, and which fold (0 both axes, 1 the lines,
@@ -132,6 +135,7 @@ enum Flag : int64_t {
   Normed = 32768,   // Opaque: A^H A has a form of its own
   Conormed = 65536, // Opaque: A A^H has
   AlongAxes = 131072, // Opaque: works along the axes it names alone
+  Summable = 262144,  // Opaque: real weights of the form `axis` that may be added up
   Shifted = 1,      // Regular: as in the dialect
   Together = 2,
   OtherVaries = 4,
@@ -159,6 +163,8 @@ enum Made : int64_t {
   Own = 16,
   Flat = 17,
   Separate = 18,
+  Joined = 19,
+  Run = 20,
 };
 
 struct Rewriter {
@@ -250,7 +256,23 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     for (auto [term, re, im] :
          llvm::zip_equal(sum.getTerms(), sum.getRe(), sum.getIm())) {
       say(Number, bits(llvm::APFloat(re)), bits(llvm::APFloat(im)));
-      say(Given, placeOf(term.getLoc()), 0);
+      SumOp joined;
+      if (auto product = term.getDefiningOp<ComposeOp>())
+        for (Value f : product.getFactors())
+          if (auto inner = f.getDefiningOp<SumOp>())
+            joined = inner;
+      if (!joined) {
+        say(Given, placeOf(term.getLoc()), 0);
+        continue;
+      }
+      say(Joined, joined.getTerms().size(), 0);
+      for (auto [one, a, b] : llvm::zip_equal(
+               joined.getTerms(), joined.getRe(), joined.getIm())) {
+        auto run = one.getDefiningOp()->getAttrOfType<DenseI64ArrayAttr>("run");
+        say(Number, bits(llvm::APFloat(a)), bits(llvm::APFloat(b)));
+        say(Given, placeOf(one.getLoc()), 0);
+        say(Run, run[0], run[1]);
+      }
     }
     return;
   }
@@ -504,6 +526,8 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                              (flags & AlongAxes)
                                  ? b.getDenseI64ArrayAttr(bitsOf(in[7]))
                                  : DenseI64ArrayAttr());
+      if (flags & Summable)
+        f.getDefiningOp()->setAttr("weights", b.getI64IntegerAttr(in[7]));
     }
     factors.push_back(in[1] ? b.create<AdjointOp>(loc, f).getResult() : f);
   }

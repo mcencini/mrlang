@@ -32,13 +32,12 @@ from torch import nn
 from . import _autograd
 from . import _stream as _memory
 from ._autograd import Once, recorded
+from ._call import extension
 from ._networks import _check, _stream
 from ._runtime import network_library
 
 __all__ = ["WCRR"]
 
-#: Voxels that go through together: enough for launches not to matter on a card.
-_TOGETHER = 1 << 18
 #: Rows of partial sums for the gradients of the weights, and for those of the levels.
 #: On a card the first are blocks and the second threads, 128 to a block.
 _ROWS = {"cpu": (64, 64), "cuda": (512, 1 << 15)}
@@ -274,18 +273,11 @@ class WCRR(nn.Module):
         """How many planes of ``area`` voxels go through together, by default or in
         ``budget`` bytes where that is less; ``images`` side by side up to the middle.
         """
-        count = min(max(-(-_TOGETHER // area), 2), 32)
-        if budget is not None:
-            widths = [f.in_channels for f in self.filters]
-            widths += [f.out_channels for f in reversed(self.filters)]
-            turns = len(self._turns)
-            forth = sum(widths[: len(self.filters)])
-            kept = turns * 2 * self._pad * (sum(widths) + (images - 1) * forth)
-            a_plane = max(a + b for a, b in zip(widths, widths[1:], strict=False))
-            a_plane = images * a_plane + (images + 1) * widths[0] + 1  # and the images,
-            # the gradient, the energy
-            count = min(count, int(budget / (4 * area) - kept) // a_plane)
-        return max(count, 1)
+        widths = [f.in_channels for f in self.filters]
+        widths += [f.out_channels for f in reversed(self.filters)]
+        waiting = 2 * self._pad * len(self._turns)
+        budget = -1 if budget is None else max(budget, 0)
+        return extension().planes(area, budget, images, waiting, tuple(widths))
 
     def _compiled(self, x) -> bool:
         """Whether the kernels of runtime/potential.h do it."""

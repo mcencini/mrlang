@@ -20,6 +20,7 @@
 #define MRLANG_SOLVERS_H
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -50,9 +51,15 @@ struct Gather {
 struct Step {
   void *fn;      // KERNEL: the function
   int64_t *args; // KERNEL: its arguments; the buffers' slots are filled in
-  double factor; // SCALE: out = factor in;  ADD: out += factor in
+  union {
+    double factor; // SCALE: out = factor in;  ADD: out += factor in
+    // KERNEL: null, or the settings of a line kernel's library (mrlang_lines_tune),
+    // which `how` needs.  The kernel has said that it can (_native.Program._spare).
+    int (*tune)(int, int);
+  };
   int64_t size;  // SCALE, ADD: complex entries
-  int32_t kind, count, output_slot, in, out, padding;
+  int32_t kind, count, output_slot, in, out;
+  int32_t how; // KERNEL: SPENDS, KEEPS
   void *plain; // KERNEL: null, or fn is a line kernel, which answers 1 or
                // 4 to what it does not take, and this one runs instead
   // KERNEL: null, or every place along the first axis of the image, `shape`,
@@ -64,6 +71,10 @@ struct Step {
   // order of its axes, and is brought into this one a few places at a time.
   const Gather *gather;
 };
+
+/// The input may be written over, and may be the output; the answer is added to what
+/// the output holds.
+enum How : int32_t { SPENDS = 1, KEEPS = 2 };
 
 constexpr int64_t PLACES = -1;
 
@@ -116,8 +127,16 @@ template <std::size_t... N> Caller caller(int count, std::index_sequence<N...>) 
 /// arguments.  Non-zero: it failed.
 inline int launch(const Step &s, const int64_t *args) {
   const Caller go = caller(s.count, std::make_index_sequence<MAX_ARGS + 1>{});
-  const int code = go(s.fn, args, s.plain != nullptr);
-  if (code != 1 && code != 4)
+  const auto told = [&s](int on) {
+    if (s.how & SPENDS)
+      s.tune(8, on);
+    if (s.how & KEEPS)
+      s.tune(6, on);
+  };
+  told(1);
+  const int code = go(s.fn, args, s.plain || s.tune);
+  told(0);
+  if (!s.plain || s.how & KEEPS || (code != 1 && code != 4))
     return code;
   go(s.plain, args, false);
   return 0;
@@ -200,6 +219,25 @@ template <class V> int add_terms(V &v, const System &K, int32_t x, int32_t y, do
   }
   return 0;
 }
+
+/// What solves inside others took since somebody asked: a solve that never meets its
+/// tolerance gives the right image, only late, so no comparison of images finds it.
+struct Solves {
+  std::atomic<int64_t> count{0}, steps{0}, most{0}, open{0};
+
+  /// One more, of `did` steps; `ended`: it met its tolerance, or had none.
+  int64_t add(int64_t did, bool ended) {
+    ++count, steps += did, open += !ended;
+    for (int64_t m = most; m < did && !most.compare_exchange_weak(m, did);)
+      ;
+    return did;
+  }
+  void take(int64_t *out) {
+    out[0] = count.exchange(0), out[1] = steps.exchange(0);
+    out[2] = most.exchange(0), out[3] = open.exchange(0);
+  }
+};
+inline Solves linear, smooth; // `cg`; `nmapg` and `downhill`
 
 /// The buffers of conjugate gradients, by number.
 enum : int32_t { CG_X = 0, CG_R = 1, CG_P = 2, CG_Q = 3 };
@@ -286,9 +324,9 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     // x waits for the pass that reads p anyway.
     v.turn(x, z, p, last, n); // x += a p;  unless last: p = z + (rs' / rs) p
     if (done)
-      return i + 1;
+      return linear.add(i + 1, true);
   }
-  return iters;
+  return linear.add(iters, !(tol > 0));
 }
 
 /// The largest eigenvalue of the symmetric tridiagonal matrix with `d` on its

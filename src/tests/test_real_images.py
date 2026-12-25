@@ -61,6 +61,9 @@ SOLVES = {
     "descend": lambda N, b: _smooth._descend(
         Wells(0.01), b, 3.0, (-0.4, 0.5), 20, 1e-6
     ),
+    "descend from nearby": lambda N, b: _smooth._descend(
+        Wells(0.01), b, 3.0, (-0.4, 0.5), 2, 0.0, 0.9 * b
+    ),
     "inverse": lambda N, b: _smooth._inverse(
         lambda p, out: out.add_(p, alpha=0.3), N, b, 20
     ),

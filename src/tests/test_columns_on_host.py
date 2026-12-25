@@ -108,17 +108,109 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     assert _rel(y, want) < 1e-6
 
 
+def _taken(N, monkeypatch):
+    """What runs in place of ``N``, also beside a library built before its kernel,
+    which leaves the operator as it is."""
+    cpu = torch.device("cpu")
+    made = _layout.columns(N, cpu)
+    if made is None:
+        monkeypatch.setattr(_runtime, "line_kernel", lambda *a, **k: True)
+        monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
+        made = _layout.columns(N, cpu)
+    return made
+
+
+def _matrix(shape, rank, real, seed=5):
+    """The upper triangle of a Hermitian matrix across ``rank`` coefficients at
+    every frequency of the plane, as ``B^H M B`` gives it."""
+    g = torch.Generator().manual_seed(seed)
+    kind = torch.float32 if real else torch.complex64
+    B = torch.randn(7, rank, dtype=kind, generator=g)
+    M = (torch.rand(7, *shape[:2], generator=g) < 0.5).to(kind)
+    pairs = [(i, j) for j in range(rank) for i in range(j + 1)]
+    return torch.stack(
+        [torch.einsum("t,t,tzy->zy", B[:, i].conj(), B[:, j], M) for i, j in pairs]
+    )
+
+
+@pytest.mark.parametrize("real", [True, False], ids=["real", "complex"])
+@pytest.mark.parametrize(
+    "storage", [None, torch.bfloat16, "kernels"], ids=["full", "pairs", "kernels"]
+)
+@pytest.mark.parametrize("shape", SHAPES[:2])
+def test_with_a_basis(shape, storage, real, tmp_path):
+    rank, maps = 3, cplx(3, 1, *shape)
+    w = _matrix(shape, rank, real)
+    if storage == "kernels":
+        kernels, storage = cplx(3, 4, 5, 6), None
+        C = Made(CoilKernels(kernels, (rank, *shape), 2.0))
+        maps = kernels_to_maps(kernels, shape, None, 2.0, None)[:, None]
+    else:
+        C = mr.Coils(maps, (rank, *shape), storage=storage)
+    F = FFT(C.oshape, axes=(2, 3), centred=False)
+    A = C.H @ F.H @ _layout._LineMix(w[..., None], C.oshape) @ F @ C
+    made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = [a for v in weights for a in _memref(resolved(v))]
+    x = cplx(rank, *shape, seed=1)
+    if storage is not None:
+        half = torch.view_as_real(maps).to(storage).to(torch.float32)
+        maps = torch.view_as_complex(half)
+    K = torch.empty(rank, rank, *shape[:2], dtype=torch.complex128)
+    for j in range(rank):
+        for i in range(j + 1):
+            K[i, j] = w[i + j * (j + 1) // 2]
+            K[j, i] = K[i, j].conj()
+    k = torch.fft.fft2((maps * x).to(torch.complex128), dim=(2, 3))
+    k = torch.einsum("ijzy,cjzyx->cizyx", K, k)
+    want = (maps.conj() * torch.fft.ifft2(k, dim=(2, 3))).sum(0)
+
+    y = torch.full(x.shape, 7 + 0j)
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6
+    there, tune = cplx(rank, *shape, seed=6), fn.library.mrlang_lines_tune
+    y = there.clone()
+    assert tune(KEEP, 1) == 0
+    try:
+        assert fn(*_memref(x), *given, *_memref(y)) == 0
+    finally:
+        assert tune(KEEP, 0) == 1
+    assert _rel(y, there + want) < 1e-6
+    assert fn(*_memref(x), *given, *_memref(x)) == 0
+    assert _rel(x, want) < 1e-6
+
+
+@pytest.mark.parametrize("real", [True, False], ids=["real", "complex"])
+def test_a_series_on_a_basis_takes_it_and_agrees(real, monkeypatch):
+    shape, rank, frames = (6, 10, 40), 3, 7
+    g = torch.Generator().manual_seed(2)
+    kind = torch.float32 if real else torch.complex64
+    mask = (torch.rand(frames, *shape[:2], 1, generator=g) < 0.4).float()
+    mask = mask.expand(frames, *shape).contiguous()
+    basis = torch.randn(rank, frames, dtype=kind, generator=g)
+    A = mr.Sense(cplx(3, *shape), mask=mask, basis=basis)
+    x = cplx(rank, *shape, seed=1)
+    want = A.H(A(x))
+    monkeypatch.setattr(_cost, "columned", lambda *a: True)
+    made = _taken(A.N, monkeypatch)
+    assert type(made._factors()[2]) is _layout._LineMix
+    try:
+        got = made(x)
+    except MissingKernel:
+        pytest.skip("lines_cpu without this form (tools/build_lines.py)")
+    assert _rel(got, want) < 1e-6
+
+
 @pytest.mark.parametrize("shape", SHAPES[:2])
 def test_a_large_volume_takes_it_and_agrees(shape, monkeypatch):
     A = mr.Sense(cplx(3, *shape), mask=lines(shape))
     x, cpu = cplx(*shape, seed=1), torch.device("cpu")
     want = A.H(A(x))
-    # A library built before this kernel leaves the operator as it is.
-    monkeypatch.setattr(_runtime, "line_kernel", lambda *a, **k: True)
-    monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
     assert _layout.columns(A.N, cpu) is None  # small: whole transforms
     monkeypatch.setattr(_cost, "columned", lambda *a: True)
-    made = _layout.columns(A.N, cpu)
+    made = _taken(A.N, monkeypatch)
     assert (
         made is not None and [type(f).__name__ for f in made._factors()][2] == "_Lines"
     )

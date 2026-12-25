@@ -10,11 +10,13 @@ function, an operator the memory planner runs in slabs) is a callback here.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import dataclasses
 import math
 import os
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -30,11 +32,13 @@ from ._linop import (
     Multiply,
     Scattered,
     _Adjoint,
+    fleeting,
     resolved,
     same,
 )
 from ._precond import around, bind
 from ._runtime import (
+    host_settings,
     lines_ends,
     low_rank_library,
     runtime,
@@ -47,6 +51,7 @@ from ._runtime import (
 _ENDS = os.environ.get("MRLANG_ENDS") == "1"
 
 KERNEL, HOST, SCALE, ADD = range(4)
+SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
 CG_P = 2
@@ -61,20 +66,25 @@ class Gather(ctypes.Structure):
     _fields_ = [(n, ctypes.c_int64) for n in ("at", "rank", "bytes", "unit", "dims")]
 
 
+class _Number(ctypes.Union):
+    _fields_ = [("factor", ctypes.c_double), ("tune", ctypes.c_void_p)]
+
+
 class Step(ctypes.Structure):
     """One step.  Mirrors ``Step`` in runtime/solvers.h."""
 
+    _anonymous_ = ("number",)
     _fields_ = [
         ("fn", ctypes.c_void_p),
         ("args", ctypes.POINTER(ctypes.c_int64)),
-        ("factor", ctypes.c_double),
+        ("number", _Number),
         ("size", ctypes.c_int64),
         ("kind", ctypes.c_int32),
         ("count", ctypes.c_int32),
         ("output_slot", ctypes.c_int32),
         ("input", ctypes.c_int32),
         ("output", ctypes.c_int32),
-        ("padding", ctypes.c_int32),
+        ("how", ctypes.c_int32),
         ("plain", ctypes.c_void_p),
         ("moves", ctypes.POINTER(ctypes.c_int64)),
         ("shape", ctypes.POINTER(ctypes.c_int64)),
@@ -124,6 +134,7 @@ class Pool:
         #: Where the loop runs; an array may be in page-locked memory instead.
         self.device = self.buffers[0].device if device is None else device
         self.free: list[int] = []
+        self.between: set[int] = set()  # what holds nothing once a program has run
         self.error: BaseException | None = None
         self._pointers = None
         #: Memory nobody needs while a prior runs, lent to it (``lend``).
@@ -168,7 +179,14 @@ class Pool:
                 del self.free[i]
                 self.buffers[b] = self.buffers[b].view(tuple(shape))
                 return b
-        return self.new(shape)
+        found = self.new(shape)
+        self.between.add(found)
+        return found
+
+    def drop(self, i: int) -> None:
+        """No step uses the array that is number ``i``."""
+        self.buffers[i] = self.buffers[i].new_empty(0)
+        self.free = [b for b in self.free if b != i]
 
     def pointers(self):
         """The addresses, once every array has been added."""
@@ -205,7 +223,7 @@ class Pool:
 PLACES = -1
 
 
-def _scattered(step) -> tuple[list[int], int] | None:
+def _scattered(step, held: list) -> tuple[list[int], int] | None:
     """``step.words``, with a weight that lies in memory in another order of
     its axes (``_linop.Scattered``) as it is; None where there is none."""
     if not any(isinstance(w, Scattered) for w in step.weights):
@@ -213,6 +231,7 @@ def _scattered(step) -> tuple[list[int], int] | None:
     words = _call.blank(step.op.ishape)
     for w in step.weights:
         w = w.view if isinstance(w, Scattered) else resolved(w)
+        held.append(w)
         words += _call.memref(w) if isinstance(w, torch.Tensor) else [int(w)]
     return words + _call.blank(step.op.oshape), len(words)
 
@@ -255,10 +274,10 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
                 return None
             along[g.weights.data_ptr()] = -1
         elif isinstance(g, Multiply):
-            dims = g.weights.dim() - bool(g.pairs)
-            at = dims - rank
-            alike = at < 0 or g.weights.shape[at] == 1
-            along[g.weights.data_ptr()] = -1 if alike else at
+            w = resolved(fleeting(g) or g.weights)
+            at = w.dim() - bool(g.pairs) - rank
+            alike = at < 0 or w.shape[at] == 1
+            along[w.data_ptr()] = -1 if alike else at
         else:
             return None
     moves = [0] * len(words)
@@ -300,8 +319,14 @@ class Program:
         #: the operator is one.  Not measured on a card yet: opt-in.
         self.ends: Ends | None = None
         self._kept: list = [op]  # what the steps point into
+        single = pool.dtype == torch.complex64 and self.device.type == "cpu"
+        tells = single and hasattr(solver_library("cpu"), "mrlang_cpu_tells")
+        self._tune = host_settings() if tells else None  # of the line kernels
+        self._closed = False  # whether steps read arrays that only they know of
+        first = len(pool.buffers)
         if isinstance(op, LinearOperator):
             self._add(op, INPUT, OUTPUT)
+            self._spare(first)
         else:
             self._host(op, INPUT, OUTPUT, "a Python function")
 
@@ -312,10 +337,12 @@ class Program:
             self._sum(op, x, y)
             return
         if hasattr(op, "_as_steps") and self.pool.dtype == torch.complex64:
+            self._closed = True
             op._as_steps(self, x, y)  # it knows its own
             return
         op = _lattice.stand_in(op, self.device, self.pool.dtype)
-        split = _stream.find_split(op)
+        apart = _apply._parts(op, self.device, self.pool.dtype) is not None
+        split = None if apart else _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:
             self._through(op, x, y, "runs in slabs")
             return
@@ -327,7 +354,9 @@ class Program:
         last, at = len(steps) - 1, x
         for i, step in enumerate(steps):
             to = y if i == last else self.pool.temporary(step.op.oshape)
-            if same(step.op, op) or not isinstance(step.op, _Block):
+            if same(step.op, op) or not (
+                _apply._is_part(step) or isinstance(step.op, _Block)
+            ):
                 self._one(step, at, to)
             else:
                 self._add(step.op, at, to)
@@ -380,24 +409,79 @@ class Program:
         if first:
             self._combine(SCALE, 0.0, x, y, op.oshape)
 
+    def _spare(self, first: int) -> None:
+        """Arrays between two kernels that need not be there: a kernel writes over an
+        array that no later step reads, or adds its answer to the sum itself, if
+        it says that it can (``_call.able``).  Buffers from ``first`` on that are
+        in no step afterwards are given up."""
+        if self._closed:
+            return
+        steps, between = self.steps, self.pool.between
+
+        def dead(buffer: int, i: int) -> bool:
+            """Whether no step reads what lies in ``buffer`` after step i."""
+            for s in steps[i + 1 :]:
+                adds = s.kind == ADD or s.how & KEEPS
+                if s.input == buffer or (adds and s.output == buffer):
+                    return False
+                if s.output == buffer:
+                    return True
+            return True
+
+        for i, s in enumerate(steps):
+            if s.kind != KERNEL or not s.tune:
+                continue
+            can = _call.able(s.fn, s.args, s.count, s.tune)
+            to = steps[i + 1] if i + 1 < len(steps) else None
+            if (
+                can & _call.ADDS
+                and to is not None
+                and (to.kind, to.factor, to.input) == (ADD, 1.0, s.output)
+                and s.output in between
+                and dead(s.output, i + 1)
+            ):
+                s.output, s.how = to.output, s.how | KEEPS
+                # Done.  It stays, with nothing to do: steps go by their numbers.
+                to.input, to.size = to.output, 0
+            if s.input in between and s.input != s.output and dead(s.input, i):
+                s.how |= SPENDS
+                size = self.pool.at(s.input).numel()
+                alike = s.output in between and self.pool.at(s.output).numel() == size
+                if can & _call.IN_PLACE and alike:
+                    old, new = s.output, s.input
+                    s.output = new
+                    for later in steps[i + 1 :]:
+                        if later.input == old:
+                            later.input = new
+                        if later.output == old:
+                            later.output = new
+        used = {b for s in steps for b in (s.input, s.output)}
+        for b in range(first, len(self.pool.buffers)):
+            if b not in used:
+                self.pool.drop(b)
+
     def _combine(self, kind: int, factor: float, x: int, y: int, shape) -> None:
         size = torch.Size(shape).numel()
-        self.steps.append(Step(None, None, factor, size, kind, 0, 0, x, y, 0))
+        self.steps.append(Step(None, None, (factor,), size, kind, 0, 0, x, y, 0))
 
     def _kernel(self, step, x: int, y: int) -> None:
         op = step.op
-        scattered = _scattered(step)
+        scattered = _scattered(step, self._kept)
         moves = scattered and _moves(step, *scattered)
         if moves is None:  # not a place at a time: a scattered weight is copied
             scattered = None
-        words, slot = scattered or step.words(self.device)
+        words, slot = scattered or step.words(self.device, self._kept)
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
             return
-        plain = getattr(step.fn, "plain", None)
-        if plain is not None:  # a line kernel of the CPU, and what stands in
-            fn, plain = (ctypes.cast(f, ctypes.c_void_p) for f in (step.fn.line, plain))
+        plain, tune = getattr(step.fn, "plain", None), self._tune
+        if hasattr(step.fn, "line") and (plain or tune):
+            # A line kernel of the CPU, and what stands in, if anything does.
+            fn, plain = (
+                f and ctypes.cast(f, ctypes.c_void_p) for f in (step.fn.line, plain)
+            )
             self.call(fn, words, slot, x, y, keep=step, plain=plain)
+            self.steps[-1].tune = tune and ctypes.cast(tune, ctypes.c_void_p)
             self._apart(step, moves or _moves(step, words, slot), bool(scattered))
             return
         if not isinstance(step.fn, ctypes._CFuncPtr):
@@ -434,7 +518,7 @@ class Program:
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, fn, keep]
         self.steps.append(
-            Step(fn, packed, 0.0, 0, KERNEL, len(words), slot, x, y, 0, plain)
+            Step(fn, packed, (0.0,), 0, KERNEL, len(words), slot, x, y, 0, plain)
         )
 
     def clear(self, x: int, y: int, shape) -> None:
@@ -457,7 +541,7 @@ class Program:
         # The arrays are the loop's or the last kernel's, with their axes.
         shapes = None if op is None else (op.ishape, op.oshape)
         self.calls[len(self.steps)] = (call, shapes)
-        self.steps.append(Step(None, None, 0.0, 0, HOST, 0, 0, x, y, 0))
+        self.steps.append(Step(None, None, (0.0,), 0, HOST, 0, 0, x, y, 0))
 
     # --- running ----------------------------------------------------------------
 
@@ -785,9 +869,37 @@ class Hooks(ctypes.Structure):
     ]
 
 
+#: A prior, and an image near the result of its next proximal step.
+_NEAR: contextvars.ContextVar = contextvars.ContextVar("near", default=(None, None))
+
+
+@contextlib.contextmanager
+def starting(prior, near: torch.Tensor | None):
+    """Around the proximal step of ``prior``: ADMM's image, which the result comes ever
+    closer to, for those that iterate themselves."""
+    token = _NEAR.set((prior, near))
+    try:
+        yield
+    finally:
+        _NEAR.reset(token)
+
+
+def nearby(prior, v: torch.Tensor) -> torch.Tensor | None:
+    """Where the proximal step of ``prior`` at ``v`` may start, if not there."""
+    of, near = _NEAR.get()
+    same = of is prior and near is not None and near.shape == v.shape
+    return near if same and near.device == v.device and near.dtype == v.dtype else None
+
+
 def _hooks(
-    pool: Pool, steps: Sequence[ProxStep], monitor: Callable | None, precond=None
+    pool: Pool,
+    steps: Sequence[ProxStep],
+    monitor: Callable | None,
+    precond=None,
+    near: Sequence[bool] = (),
 ) -> Hooks:
+    """``near``: by the step, whether its result is near the image, in buffer 0."""
+
     def prox(_context, index: int, buffer: int, step: float) -> int:
         def call() -> None:
             z, prior = pool.buffers[buffer], steps[index]
@@ -798,7 +910,9 @@ def _hooks(
                         _settle(pool.device)
                     else:
                         at = z.to(pool.device)
-                out = prior.call(at, step)
+                x = pool.at(0) if near and near[index] else None
+                with starting(prior.prior, x):
+                    out = prior.call(at, step)
                 if out is not z:
                     z.copy_(out)
                 del at, out
@@ -1059,6 +1173,24 @@ def _launch(name: str, pool: Pool, *args):
         stream = torch.cuda.current_stream().cuda_stream
         fn = getattr(lib, f"mrlang_cuda_{name}")
         return pool.finish(fn(*args, scalars.data_ptr(), stream))
+
+
+class Solves(NamedTuple):
+    """Solves inside others: how many, their steps together, the most of one, and how
+    many ended at the limit of their steps before they met their tolerance."""
+
+    count: int
+    steps: int
+    most: int
+    open: int
+
+
+def solves(like: torch.Tensor) -> tuple[Solves, Solves]:
+    """Of linear systems and of smooth energies, on the device and in the precision of
+    ``like``, since the last time this was asked.  Taken apart, each part counts."""
+    lib, kind, out = library(like), like.device.type, (ctypes.c_int64 * 8)()
+    getattr(lib, f"mrlang_{kind}_solves")(out)
+    return Solves(*out[:4]), Solves(*out[4:])
 
 
 class _Mixing(ctypes.Structure):
@@ -1398,7 +1530,7 @@ def admm(
     terms = [Program(t, pool) for t in terms]
     inverse = None if precond is None else Program(precond.op, pool)
     # Every array is known now: the C views can be made.
-    kept = []
+    kept, plainly = [], [g is None for g in G]
     for s, own, pair in zip(splits, steps, pairs, strict=True):
         s.prox = ctypes.pointer(own[0].struct())
         if len(own) > 1:
@@ -1421,7 +1553,7 @@ def admm(
     run = Admm(
         system,
         (Split * len(splits))(*splits),
-        _hooks(pool, [own[0] for own in steps], monitor, precond),
+        _hooks(pool, [own[0] for own in steps], monitor, precond, plainly),
         *(len(splits), n, iters),
         *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner.get("drop", 0.0)),
         inner["iters"],
