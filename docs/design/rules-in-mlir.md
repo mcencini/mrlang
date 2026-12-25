@@ -241,10 +241,10 @@ A40, 4 coils, the kernels one by one, ms, before these three / with the first tw
 
 | | innermost pass | whole normal | MiB | octet or pairs |
 | --- | --- | --- | --- | --- |
-| 128^3 | | 4.35 / 4.23 / 4.23 | 151 | 4.46 / 199 |
+| 128^3 | 1.50 / 1.36 / the same | 4.35 / 4.23 / the same | 151 | 4.46 / 199 |
 | 192^3 | 5.95 / 4.80 / 4.80 | 17.3 / 16.0 / 16.0 | 502 | 21.6 / 664 |
 | 256^3 | 12.4 / 11.9 / 10.6 | 35.3 / 34.7 / **33.4** | **1182** | 33.7 / 1566 |
-| 192^3, function on the host | 5.0 / 4.8 / 4.8 | 29.6 to 30.2 / 29.2 / | 450 | 28.2 / 450 |
+| 192^3, function on the host | 5.0 / 4.8 / the same | 29.6 to 30.2 / 29.2 / the same | 450 | 28.2 / 450 |
 | 256^3, function on the host | 12.4 / 11.9 / 10.6 | 57.5 / 57.2 / **55.8** | 1054 | 59.0 / 1054 |
 
 (The peaks hold one answer more than those of the table above.) So octet is behind
