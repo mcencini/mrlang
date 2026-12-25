@@ -5,6 +5,8 @@ their fixed points against the converged solvers."""
 import copy
 import dataclasses
 import gc
+import itertools
+import math
 import pickle
 import sys
 import types
@@ -713,6 +715,56 @@ def test_a_step_leaves_nothing_to_the_garbage_collector(name):
         gc.enable()
 
 
+AXES = (-2, -1)
+SPLITS = {
+    "tv": ("TotalVariation", {}),
+    "tv, each": ("TotalVariation", {"isotropic": False}),
+    "tv, scaled": ("TotalVariation", {"scales": (1.0, 0.3)}),
+    "tgv": ("TotalGeneralizedVariation", {}),
+    "tgv, scaled": ("TotalGeneralizedVariation", {"scales": (1.0, 0.3)}),
+}
+
+
+def two_steps(kind, second, A, b, native):
+    """Two steps with another rho, and three that nobody looks into."""
+    name, how = SPLITS[kind]
+    prior = getattr(mr.priors, name)(AXES, 0.03, **how)
+    if second:
+        other = getattr(mr.priors, name)(AXES, 0.05)
+        prior = mr.priors.InfimalConvolution(prior, other)
+    solve = {"cg_iters": 5, "cg_tol": 0.0}
+    block = mr.ADMMBlock(prior, rho=[0.5, 0.8, 0.8], **solve)
+    block.native = native
+    with torch.no_grad():
+        state = block.start(A.N, b)
+        for _ in range(2):
+            state = block(state, A.N)
+        whole = mr.Unrolled(block, 3)(A.N, b)
+    return [state.x, *state.w, *getattr(state, "fields", ()), whole]
+
+
+@pytest.mark.parametrize("second", [False, True])
+@pytest.mark.parametrize("kind", SPLITS)
+def test_a_shrinkage_formed_where_it_is_read(kind, second, monkeypatch):
+    A, b = problem("cpu", (15, 12))
+    want = two_steps(kind, second, A, b, False)
+    made, init = [], _tape.Compiled.__init__
+
+    def counted(self, *args):
+        init(self, *args)
+        made.append(self)
+
+    monkeypatch.setattr(_tape.Compiled, "__init__", counted)
+    for a, c in zip(two_steps(kind, second, A, b, True), want, strict=True):
+        assert rel(a, c) < 1e-5
+    # Beside its inputs the loop holds no array of a split's size, but for what
+    # a last step may leave.
+    sizes = [math.prod(c) for c in made[-1].cells]
+    split = want[1].numel()
+    assert sum(s == split for s in sizes) <= 1 + second
+    assert made[-1].vectors < 7
+
+
 # --- a card's version -----------------------------------------------------------------
 
 
@@ -766,6 +818,13 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
         for a, c in zip(got, want, strict=True):
             assert rel(a, c) < (1e-11 if wide else 2e-5), name
     assert len(calls) > 5 * len(names)
+    for kind, second in [] if wide else itertools.product(SPLITS, (False, True)):
+        want = two_steps(kind, second, A, b, False)
+        with monkeypatch.context() as m:
+            m.setattr(_native, "solver_library", lambda kind, wide=False: card)
+            got = two_steps(kind, second, A, b, True)
+        for a, c in zip(got, want, strict=True):
+            assert rel(a, c) < 1e-5, kind
     with monkeypatch.context() as m:
         m.setattr(_native, "solver_library", lambda kind, wide=False: card)
         test_what_is_mixed(3, torch.complex128 if wide else torch.complex64)
@@ -968,3 +1027,130 @@ def test_only_the_last_pass_makes_the_gradients_of_weights(monkeypatch):
     model(A.N, b).abs().square().sum().backward()
     assert len(asked) > 2 and asked[-1] == 2 and not any(asked[:-1])
     assert all(p.grad is not None for p in net.parameters())
+
+
+def shifted(kind):
+    """A prior with random shifts, from their start."""
+    wavelet = P.Wavelet((0, 1, 2), 0.02)
+    return {
+        "wavelet": lambda: wavelet,
+        "in planes": lambda: P.Wavelet((1, 2), 0.02),
+        "low rank": lambda: P.LocallyLowRank((1, 2), 0.05, block=4),
+        "low rank, windows": lambda: P.LocallyLowRank((1, 2), 0.05, block=4, window=2),
+        "one after the other": lambda: P.Successive(wavelet, P.L1(0.01)),
+    }[kind]()
+
+
+def places_apart(device, shape=(32, 24, 20)):
+    """Samples that are alike along the first axis: a thread takes a few places of
+    it through the operator and the passes around it."""
+    maps = cplx(3, *shape, seed=1).to(device)
+    mask = (cplx(*shape[1:], seed=2).real > -0.3).expand(shape).to(device)
+    A = mr.Sense(maps, mask=mask)
+    return A, A.H(A(cplx(*shape, seed=3).to(device)))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["ist", "fista", "admm"])
+@pytest.mark.parametrize(
+    "kind",
+    ["wavelet", "in planes", "low rank", "low rank, windows", "one after the other"],
+)
+def test_priors_with_memory_of_their_own_are_steps_of_the_list(
+    kind, name, device, monkeypatch
+):
+    """Many iterations with a transform on a shifted grid, whose memory is that of
+    other arrays in turn."""
+    A, b = places_apart(device)
+    launches = []
+    launch = _native._launch
+    monkeypatch.setattr(
+        _native, "_launch", lambda *a: (launches.append(a[0]), launch(*a))[1]
+    )
+
+    def solve(native):
+        prior = shifted(kind)
+        block = {
+            "ist": lambda: mr.ISTBlock(prior, step=0.2),
+            "fista": lambda: mr.FISTABlock(prior, step=0.2),
+            "admm": lambda: mr.ADMMBlock(prior, rho=0.5, cg_iters=3),
+        }[name]()
+        block.native = native
+        with torch.no_grad():
+            return mr.Unrolled(block, 7)(A.N, b)
+
+    got = solve(True)
+    assert launches.count("layer") <= 3  # all iterations are one, but for the last
+    assert rel(got, solve(False)) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["wavelet", "in planes"])
+def test_fista_that_looks_at_its_residual_does_the_same(kind, device):
+    """The gradient, then an array, lies where the coefficients do."""
+    A, b = places_apart(device)
+    how = {"step": 0.2, "iters": 12}
+    want = mr.fista(A.N, b, shifted(kind), **how)
+    for check in (1, 5):
+        got = mr.fista(A.N, b, shifted(kind), tol=1e-9, check=check, **how)
+        assert rel(got, want) < 1e-6
+
+
+def large(shape=(48, 40, 36)):
+    """Large enough for the solvers to turn the image or to take it apart."""
+    return places_apart("cpu", shape)
+
+
+@pytest.mark.parametrize("places", ["0", "8"])
+@pytest.mark.parametrize("name", ["ist", "fista", "admm", "admm, two", "a rho each"])
+def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
+    """A few places of the readout after others, or in the order of the axes that
+    suits the products."""
+    monkeypatch.setenv("MRLANG_PLACES", places)
+    A, b = large()
+
+    def block(native):
+        w = 0.02
+        prior = P.Wavelet((1, 2), w)
+        rho = {"rho": 0.5, "cg_iters": 12}
+        made = {
+            "ist": lambda: mr.ISTBlock(prior, step=0.9, eigen=True),
+            "fista": lambda: mr.FISTABlock(prior, step=0.9, eigen=True),
+            "admm": lambda: mr.ADMMBlock(prior, **rho),
+            "admm, two": lambda: mr.ADMMBlock(
+                [P.TotalVariation((1, 2), w), P.L1(0.01)], **rho
+            ),
+            "a rho each": lambda: mr.ADMMBlock(prior, rho=[0.5, 0.6, 0.8], cg_iters=12),
+        }[name]()
+        made.native = native
+        return made
+
+    with torch.no_grad():
+        # On a network of its own: it moves the prior's random shifts on.
+        assert mr.Unrolled(block(True), 6)._whole(A.N, b, None) is not None
+        got = mr.Unrolled(block(True), 6)(A.N, b)
+        assert rel(got, mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
+
+
+@pytest.mark.parametrize("places", ["0", "8"])
+@pytest.mark.parametrize("kind", ["admm", "fista", "unrolled"])
+def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch):
+    """Along the readout, which is an axis of a stack for it: a few planes go
+    through all iterations before the next ones."""
+    A, b = large()
+    monkeypatch.setenv("MRLANG_PLACES", places)
+    net = torch.nn.Conv2d(2, 2, 3, padding=1)
+    torch.nn.init.normal_(net.weight, std=0.1)
+    denoiser = mr.Denoiser(net, patch=16, spatial=2, dtype=None, device="cpu", seed=4)
+    prior = P.ImplicitPrior(denoiser)
+    how = {"rho": 0.5, "cg_iters": 25}
+    solve = {
+        "admm": lambda: mr.admm(A.N, b, prior, iters=3, **how),
+        "fista": lambda: mr.fista(A.N, b, prior, step=0.5, iters=4),
+        "unrolled": lambda: mr.Unrolled(mr.ADMMBlock(prior, **how), 3)(A.N, b),
+    }[kind]
+    with torch.no_grad():
+        got = solve()
+        monkeypatch.setattr(mr.Denoiser, "_stacks", lambda *_: False)
+        denoiser._generator.manual_seed(4)
+        assert rel(got, solve()) < 3e-4

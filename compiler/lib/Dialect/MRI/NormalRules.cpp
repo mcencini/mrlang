@@ -722,6 +722,31 @@ struct KernelsIntoMaps : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// The fold a lattice, or bands on one, with these weights leads to, over
+/// `grid` axes from `axis` on.
+Value makeFold(OpBuilder &b, Location loc, Type type, Value weights,
+               StringRef of, bool weighted, int64_t grid, int64_t axis) {
+  auto table = [&](int64_t rank, Type element) {
+    return RankedTensorType::get(
+        SmallVector<int64_t>(rank, ShapedType::kDynamic), element);
+  };
+  Type index = b.getI32Type();
+  auto places = b.create<PlacesOp>(
+      loc, table(grid + 2, index), table(grid + 1, index),
+      table(grid, ComplexType::get(b.getF32Type())), weights, of, weighted);
+  return b.create<FoldOp>(loc, type, places.getTo(), places.getFrom(),
+                          places.getPhases(), axis);
+}
+
+/// Turns a product into its adjoint.
+void turn(OpBuilder &b, Location loc, SmallVectorImpl<Value> &all) {
+  std::reverse(all.begin(), all.end());
+  for (Value &f : all) {
+    auto adjoint = f.getDefiningOp<AdjointOp>();
+    f = adjoint ? adjoint.getInput() : b.create<AdjointOp>(loc, f).getResult();
+  }
+}
+
 /// Regular undersampling: places of the image fall on each other and nothing
 /// else, so the transform needs only as many points as there are samples.  With
 /// `B` a fold with phases and short transforms,
@@ -748,17 +773,8 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
       const int64_t lines = regular.getLines(), other = regular.getOther();
       const bool one = other < 0 || of == "lines";
       const int64_t grid = one ? 1 : 2, axis = one ? lines : std::min(lines, other);
-      auto table = [&](int64_t rank, Type element) {
-        return RankedTensorType::get(
-            SmallVector<int64_t>(rank, ShapedType::kDynamic), element);
-      };
-      Type index = rewriter.getI32Type();
-      auto places = rewriter.create<PlacesOp>(
-          loc, table(grid + 2, index), table(grid + 1, index),
-          table(grid, ComplexType::get(rewriter.getF32Type())),
-          regular.getWeights(), of, weighted);
-      return rewriter.create<FoldOp>(loc, type, places.getTo(),
-                                     places.getFrom(), places.getPhases(), axis);
+      return makeFold(rewriter, loc, type, regular.getWeights(), of, weighted,
+                      grid, axis);
     }
     Value transform(ArrayRef<int64_t> axes, bool centered = false) {
       return rewriter.create<FFTOp>(loc, type, axes, centered, false);
@@ -869,14 +885,8 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
           made.normal();
         } else {
           made.forward((right ? right : left).getAxes());
-          if (!right) {
-            std::reverse(made.all.begin(), made.all.end());
-            for (Value &f : made.all) {
-              auto adjoint = f.getDefiningOp<AdjointOp>();
-              f = adjoint ? adjoint.getInput()
-                          : rewriter.create<AdjointOp>(regular.getLoc(), f);
-            }
-          }
+          if (!right)
+            turn(rewriter, regular.getLoc(), made.all);
         }
         const size_t from = i - (both || !right), to = i + 1 + bool(right);
         all.erase(all.begin() + from, all.begin() + to);
@@ -884,6 +894,102 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
         rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
         return success();
       }
+    return failure();
+  }
+};
+
+/// Slices excited together, each with a phase for every line, seen on equidistant
+/// lines.  With `L` the fold of the lines, `B` the sum over the slices on each
+/// line, and `S` the lines out of the whole k-space,
+///
+///   M F -> S^H F' B G L,    F^H M^H M F -> L^H G^H B^H B G L
+///
+/// `G` transforms the lines, short, and `F'` the other axes, once for all slices;
+/// in the normal operator it meets its adjoint.  Where the phases move the slices
+/// by whole places, slices and lines fold at once, into `D`: `D^H D`, or
+/// `D^H G^H w G D` where the lines have weights `w`.
+struct SlicesTogether : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  /// The transform `f` is, where that takes the lines and nothing before them.
+  static FFTOp around(Value f, BandsOp bands) {
+    auto fft = f.getDefiningOp<FFTOp>();
+    if (!fft || !fft.getCentered() || fft.getInverse())
+      return FFTOp();
+    const int64_t axis = bands.getAxis();
+    return llvm::is_contained(fft.getAxes(), axis + 1) &&
+                   llvm::all_of(fft.getAxes(),
+                                [&](int64_t a) { return a > axis; })
+               ? fft
+               : FFTOp();
+  }
+  static Value inside(Value f) {
+    auto adjoint = f.getDefiningOp<AdjointOp>();
+    return adjoint ? adjoint.getInput() : Value();
+  }
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> all(op.getFactors());
+    for (size_t i = 0; i + 1 < all.size(); ++i) {
+      // The product from i on: M F, or F^H M^H.
+      auto bands = all[i].getDefiningOp<BandsOp>();
+      FFTOp fft = bands ? around(all[i + 1], bands) : FFTOp();
+      const bool turned = !fft;
+      if (turned) {
+        Value left = inside(all[i]), right = inside(all[i + 1]);
+        if (!left || !right || !(bands = right.getDefiningOp<BandsOp>()) ||
+            !(fft = around(left, bands)))
+          continue;
+      }
+      const bool square = turned && i + 3 < all.size() &&
+                          sameOperator(all[i + 2], bands) &&
+                          sameOperator(all[i + 3], fft);
+
+      Location loc = bands.getLoc();
+      Type type = bands.getType();
+      const int64_t axis = bands.getAxis();
+      auto fold = [&](StringRef of, int64_t grid, bool weighted = false) {
+        return makeFold(rewriter, loc, type, bands.getWeights(), of, weighted,
+                        grid, grid == 1 ? axis + 1 : axis);
+      };
+      auto transform = [&](int64_t along, bool centered = false) -> Value {
+        return rewriter.create<FFTOp>(loc, type, along, centered, false);
+      };
+      SmallVector<Value> made;
+      if (!square) {
+        made.push_back(rewriter.create<AdjointOp>(loc, fold("samples", 2)));
+        for (int64_t a : llvm::reverse(fft.getAxes()))
+          if (a != axis + 1)
+            made.push_back(transform(a, true));
+        // The transform over the one sample there is along the slices: nothing,
+        // but the kernels of volumes have it.
+        made.append({transform(axis), fold("bands", 2), transform(axis + 1),
+                     fold("lines", 1)});
+        if (turned)
+          turn(rewriter, loc, made);
+      } else {
+        SmallVector<Value> half;
+        if (!bands.getMoved())
+          half = {fold("bands", 2), transform(axis + 1), fold("lines", 1)};
+        else if (bands.getEven())
+          half = {fold("both", 2, true)};
+        else
+          half = {transform(axis + 1), fold("both", 2)};
+        made = half;
+        turn(rewriter, loc, made);
+        if (bands.getMoved() && !bands.getEven()) {
+          auto w = cast<RankedTensorType>(bands.getWeights().getType());
+          auto held = rewriter.create<HeldOp>(loc, w, bands.getWeights(), false);
+          made.push_back(rewriter.create<MultiplyOp>(loc, type, held, false));
+        }
+        made.append(half);
+      }
+      all.erase(all.begin() + i, all.begin() + i + (square ? 4 : 2));
+      all.insert(all.begin() + i, made.begin(), made.end());
+      rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
+      return success();
+    }
     return failure();
   }
 };
@@ -1004,7 +1110,7 @@ void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   ComposeOp::getCanonicalizationPatterns(patterns, context);
   AdjointOp::getCanonicalizationPatterns(patterns, context);
   patterns.add<AlikeAlongAxes, CancelInverses, CoilEnergy, GatherNumbers, IntoUnits,
-               KernelsIntoMaps, OwnNormal, ShortTransforms, SideBySide,
+               KernelsIntoMaps, OwnNormal, ShortTransforms, SlicesTogether, SideBySide,
                SumIntoSamples, ZeroProduct>(context);
   populateSumRules(patterns);
 }

@@ -94,8 +94,12 @@ def solve(
     """The images for the right-hand sides ``b`` (images, ...), from ``run(normal, b,
     priors, x0, launch)``, which makes the arrays of a part and calls ``launch``
     with them; None where only Python can."""
+    from .priors import ImplicitPrior  # made on top of the solvers
+
     if b.device != parts.device or b.dim() - 1 > 4 or not _fits(parts, solver):
         return None
+    if any(type(p) is ImplicitPrior for p in parts.priors):
+        return None  # its random shifts are those of the first part in all others
     if _native.library(b) is None:
         return None
     b = b.contiguous()

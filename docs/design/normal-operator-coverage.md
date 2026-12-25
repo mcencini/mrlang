@@ -41,7 +41,9 @@ Segments: `sum_l diag(b_l) E diag(c_l)`.  Over a NUFFT they are a basis along
 the samples and the normal is a Toeplitz function per pair of segments
 (bartorch `_SegmentedSense`); on a grid the normal is the applications.
 `mr.Segmented(E, b, c)` and `mr.FieldCorrected(E, field_map, readout_time)`
-(fit by mri-nufft, as bartorch): over `Sense(maps, traj=...)` the one-operator
+(as few segments as an accuracy needs, or a given number
+fitted by mri-nufft, as bartorch; exact and without segments for echo-planar
+imaging, `regular-undersampling.md`): over `Sense(maps, traj=...)` the one-operator
 form, each frequency set one kernel with the segment weights inside;
 elsewhere the sum of the chains.  Over a Cartesian `Sense(maps, mask=...)` the segments go through one coil
 loop and one transform (`b` adds them at every sample, a matrix of one row),

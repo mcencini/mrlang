@@ -247,7 +247,11 @@ class LinearOperator:
             # Kept, so nothing of a torch.func transform around it may be in it.
             with contextlib.nullcontext() if live(self) else outside_transforms():
                 made = make() if make is not None else None
-                kept["N"] = self._normal() if made is None else made
+                if made is None:
+                    made = self._normal()
+                if make is not None or not live(made):
+                    made = remember(made, "product", [bare(self.H), bare(self)])
+                kept["N"] = made
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
             # run the kernels it has.
             kept["N"].__dict__["_hermitian"] = True
@@ -573,8 +577,12 @@ class Multiply(_Weighted):
     #: has kernels for.
     _shared: tuple[int, ...] = ()
 
+    def _live_weights(self) -> torch.Tensor:
+        """The weights as they were recorded."""
+        return self._live
+
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        w = self._live
+        w = self._live_weights()
         if not adjoint:
             return w * x
         lead = tuple(range(len(self.oshape) - len(self.ishape)))
@@ -1084,6 +1092,16 @@ class RealPart(LinearOperator):
             if not trail or trail != self.ishape[1:][-len(trail) :]:
                 raise ValueError(f"a scale over {trail} for entries of {self.ishape}")
             self.scale = scale.resolve_conj().to(torch.complex64).contiguous()
+            if recorded(self.scale):
+                self._live, self.scale = self.scale, constant(self.scale)
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        first, rest = x[: self.count], x[self.count :]
+        if adjoint:
+            first = (self._live.conj() * first).real
+        else:
+            first = self._live * first.real
+        return torch.cat([first.to(torch.complex64), rest])
 
     @property
     def H(self) -> LinearOperator:
@@ -1132,8 +1150,23 @@ class Joint(LinearOperator):
             t.resolve_conj().resolve_neg().to(torch.complex64).contiguous()
             for t in (images, maps)
         )
+        if any(map(recorded, (jac, images, maps))):
+            self._live = jac, images, maps
+            self.jac, self.images, self.maps = map(
+                constant, (self.jac, self.images, self.maps)
+            )
         self.ishape = (jac.shape[1] + maps.shape[0], *grid)
         self.oshape = (maps.shape[0], images.shape[0], *grid)
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        jac, images, maps = (t.to(torch.complex64) for t in self._live)
+        if adjoint:
+            back = (maps.conj()[:, None] * x).sum(0)
+            coils = (images.conj() * x).sum(1)
+            return torch.cat([(jac.conj() * back[:, None]).sum(0), coils])
+        parameters = jac.shape[1]
+        series = (jac * x[:parameters]).sum(1)
+        return maps[:, None] * series + images * x[parameters:, None]
 
     def _emit(self, e: Emitter) -> str:
         given = (self.jac, self.images, self.maps)

@@ -69,10 +69,23 @@ template <int D, int SAMPLES, bool MAPPED> __global__ void k_repeats(Problem p, 
     const auto weighted = [&](const float *f, const float(&s)[2], float &re, float &im) {
       re = share * (f[0] * s[0] - f[1] * s[1]), im = share * (f[0] * s[1] + f[1] * s[0]);
     };
+    // Samples of one output come one after the other, and leave together.
+    float held[1 + D][2] = {};
+    int64_t output = 0;
+    const auto leave = [&] {
+      MRLANG_UNROLL
+      for (int d = 0; d <= D; ++d)
+        write(output, d, held[d][0], held[d][1]), held[d][0] = held[d][1] = 0.0f;
+    };
     voxel.template run<SAMPLES>(
         of_position(p, here ? position : 0), [&](int64_t j, const float(&s)[1 + D][2]) {
           const float *f = p.factors + 2 * j * p.columns;
           float re, im;
+          if (!p.projected && p.sample_ints[3 * j + 2] != output) {
+            leave();
+            output = p.sample_ints[3 * j + 2];
+          }
+          MRLANG_UNROLL
           for (int d = 0; d <= D; ++d)
             if (p.projected) {
               for (int c = 0; c < p.columns; ++c) {
@@ -81,10 +94,12 @@ template <int D, int SAMPLES, bool MAPPED> __global__ void k_repeats(Problem p, 
               }
             } else {
               weighted(f, s[d], re, im);
-              write(p.sample_ints[3 * j + 2], d, re, im);
+              held[d][0] += re, held[d][1] += im;
             }
         });
-    if (p.projected)
+    if (!p.projected)
+      leave();
+    else
       for (int c = 0; c < p.columns; ++c)
         for (int d = 0; d <= D; ++d)
           write(c, d, mean[c][d][0], mean[c][d][1]);

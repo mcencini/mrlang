@@ -30,6 +30,7 @@ the whole transform as before.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -233,6 +234,7 @@ class _Regular:
 
     def __init__(self, found: Lattice, shape, axes: tuple[int | None, int]) -> None:
         self.found, self.shape, self.axes = found, tuple(shape), axes
+        self.together = found.together
         self._made: dict = {}
         n1, n2 = found.grid
         r1, r2 = (torch.arange(n, dtype=torch.float64) - n // 2 for n in found.grid)
@@ -465,7 +467,7 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
 
         with torch.device("cpu"):  # patterns are read there, whatever the default
             made = (
-                _with_bands(op, device)
+                _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
                 or _shortened(op, device)
                 or _layout.columns(op, device)
@@ -488,12 +490,18 @@ class _Bands:
     The readout is then transformed once a coil, not once a band, and the lines
     of a band by ``p`` times fewer points."""
 
+    together = False  # a line further on is no whole number of places aside
+
     def __init__(self, w: torch.Tensor, found: Lattice, shape, axis: int) -> None:
         self.w, self.found, self.shape, self.axis = w, found, tuple(shape), axis
         self.regular = _Regular(found, shape, (None, axis + 1))
         self.at = found.held()[1][0]  # the lines of the lattice
         self.m = len(self.at)
+        self._made: dict = {}
         self.shift, self.size = self._shifts()
+        #: What the rules ask (``SlicesTogether`` in NormalRules.cpp).
+        self.moved = self.shift is not None
+        self.even = self.moved and bool((self.size[0] == self.size[0][0]).all())
 
     def _shifts(self):
         """By how many places of the short grid each band is moved, where its
@@ -549,33 +557,19 @@ class _Bands:
         phases = _turn(phases, self.found.p**-0.5) * self.size[1][:, None]
         return Fold(onto, phases, (1, self.m), self.shape, self.axis)
 
-    def forward(self, F: FFT) -> list[LinearOperator]:
-        """``Mix @ F``."""
-        last, bands, first = self.samples(), self.bands(), self.lines()
-        a, short = self.axis, bands.oshape
-        out = [_Adjoint(last)]
-        out += [FFT(short, axes=(k,)) for k in reversed(F.axes) if k != a + 1]
-        # The transform over the one sample there is along the bands: nothing, but
-        # the kernels of volumes have it.
-        out += [FFT(short, axes=(a,), centered=False), bands]
-        return [*out, FFT(first.oshape, axes=(a + 1,), centered=False), first]
+    def part(self, of: str, weighted: bool) -> Fold:
+        """A fold by the name the rules have for it, made once."""
+        if (of, weighted) not in self._made:
+            fold = self._made[of, weighted] = getattr(self, of)()
+            if weighted and (scale := float(self.size[0][0])) != 1:
+                fold.phases = (fold.phases * scale).contiguous()
+        return self._made[of, weighted]
 
-    def normal(self) -> list[LinearOperator]:
-        """``F.H @ Mix.H @ Mix @ F``: the readout's transforms cancel."""
-        a = self.axis
-        if self.shift is None:
-            half = [self.bands(), None, self.lines()]
-            half[1] = FFT(half[2].oshape, axes=(a + 1,), centered=False)
-            return [*(f.H for f in reversed(half)), *half]
-        fold, size = self.both(), self.size[0].square().float()
-        if bool((size == size[0]).all()):
-            scale = float(size[0])
-            if scale != 1:
-                fold.phases = (fold.phases * scale**0.5).contiguous()
-            return [fold.H, fold]
-        F = FFT(fold.oshape, axes=(a + 1,), centered=False)
-        size = size.reshape(1, -1, *(1,) * (len(fold.oshape) - a - 2))
-        return [fold.H, F.H, Diagonal(size, fold.oshape), F, fold]
+    def held(self, shape) -> Diagonal:
+        """The squared weight of each line, over the lines and what is after."""
+        size = self.size[0].square().float()
+        behind = len(shape) - self.axis - 2
+        return Diagonal(size.reshape(1, -1, *(1,) * behind), shape)
 
     def why(self) -> str:
         return (
@@ -610,65 +604,15 @@ def _bands(M: LinearOperator, F: LinearOperator) -> _Bands | None:
     return None if found is None else _Bands(row, found, M.ishape, a)
 
 
-def _alike(f: LinearOperator, g: LinearOperator) -> bool:
-    """Whether two transforms, or two matrices, are the same."""
+def _alike(f: Mix, g: Mix) -> bool:
+    """Whether two matrices are the same."""
     if f is g:
         return True
-    if type(f) is not type(g) or f.ishape != g.ishape:
+    if f.ishape != g.ishape:
         return False
-    if isinstance(f, FFT):
-        return f.axes == g.axes and _whole(g)
     v, w = f.weights, g.weights
     same = v.data_ptr() == w.data_ptr() and v.shape == w.shape
     return same and v.stride() == w.stride() and v.dtype == w.dtype and f.axis == g.axis
-
-
-def _with_bands(op: _Compose, device: torch.device) -> LinearOperator | None:
-    """``op`` with short transforms for slices excited together, and the readout
-    transformed once for all of them."""
-    factors = op._factors()
-    if any(getattr(f, "_native", False) for f in factors):
-        return None
-    plain = [_plainly(f) for f in factors]
-    for i, f in enumerate(plain):
-        if not isinstance(f, Mix):
-            continue
-        adjoint = isinstance(factors[i], _Adjoint)
-        k = i - 1 if adjoint else i + 1
-        if not 0 <= k < len(factors) or isinstance(factors[k], _Adjoint) != adjoint:
-            continue
-        found = _bands(f, plain[k])
-        if found is None:
-            return None
-        if adjoint and i + 2 < len(factors) and isinstance(plain[i + 1], Mix):
-            if not _alike(f, plain[i + 1]) or not _alike(plain[k], plain[i + 2]):
-                return None
-            if (
-                isinstance(factors[i + 1], _Adjoint)
-                or factors[i + 2] is not plain[i + 2]
-            ):
-                return None
-            made, first, last = found.normal(), i - 1, i + 3
-        elif adjoint:
-            made = [g.H for g in reversed(found.forward(plain[k]))]
-            first, last = i - 1, i + 1
-        else:
-            made, first, last = found.forward(plain[k]), i, i + 2
-        there = f.weights.device
-        if there.type != "cpu":
-            made = _together(made, there)
-        short = _Compose([*factors[:first], *made, *factors[last:]])
-        plainly, lines = _runtime.has_kernel(short, device)
-        if not (_runtime.jit_enabled() or plainly):
-            return None
-        take = _cost.shortened(device, False)
-        if take is None:
-            take = lines and _in_one_pass(made) and _quicker(short, op, device)
-        if not take:
-            return None
-        short._short_why = found.why()
-        return short
-    return None
 
 
 def _used(f: LinearOperator, behind: bool) -> torch.Tensor | None:
@@ -747,22 +691,25 @@ def _in_one_pass(normal: list) -> bool:
     return _runtime.folds(sets, folds[0].many, folds[0].oshape[along], bool(ffts))
 
 
-def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
-    """The rule is ShortTransforms in NormalRules.cpp.  Here: which factors are
-    regular patterns, and whether it pays."""
+def _shortened(
+    op: _Compose, device: torch.device, known: Callable | None = None
+) -> LinearOperator | None:
+    """The rules are ShortTransforms and SlicesTogether in NormalRules.cpp.  Here:
+    which factors are regular patterns (``known``: ``_runs``) or slices excited
+    together (``_with_bands``), and whether it pays."""
     factors = op._factors()
     if any(getattr(f, "_native", False) for f in factors):
         return None  # runs in steps: each kernel among them is asked again
-    if all(map(_dense, factors)):
-        return None
-    runs = _runs(factors)
-    while any(isinstance(f, _Regular) for f, _ in runs):
+    runs = (known or _runs)(factors)
+    while not all(isinstance(f, LinearOperator) for f, _ in runs):
+        given = {id(f): of for f, of in runs}  # what a factor stands for
         found = folded([f for f, _ in runs])
         if found is None:
             return None
-        sites = [f for f in found if type(f) is tuple and isinstance(f[0], _Regular)]
+        found = [g for f in found for g in given.get(id(f), [f])]
+        sites = [f for f in found if type(f) is tuple and type(f[0]) is not tuple]
         used = list({id(f[0]): f[0] for f in sites}.values())
-        where = {id(f): of[0] for f, of in runs if isinstance(f, _Regular)}
+        where = {id(f[0] if type(f) is tuple else f): of[0] for f, of in runs}
         some = _made(found)
         # The tables where the pattern is.
         there = as_given(_plainly(where[id(used[0])])).device
@@ -779,7 +726,7 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
         one_pass = lines and _in_one_pass([f for f in some if id(f) not in kept])
         dear = []
         for r in used:
-            take = _cost.shortened(device, r.found.together)
+            take = _cost.shortened(device, r.together)
             if take is None:
                 take = one_pass and _quicker(made, op, device)
             if not take:
@@ -789,7 +736,7 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
             return made
         again: list = []
         for f, of in runs:
-            stays = any(f is r for r in dear)
+            stays = any((f[0] if type(f) is tuple else f) is r for r in dear)
             again += [(g, [g]) for g in of] if stays else [(f, of)]
         runs = again
     return None
@@ -812,6 +759,8 @@ def _plainly(f: LinearOperator) -> LinearOperator:
 def _runs(factors: list) -> list[tuple]:
     """The factors with each run of patterns that together lie on a lattice as
     one, beside the factors it is."""
+    if all(map(_dense, factors)):
+        return [(f, [f]) for f in factors]
     out: list[tuple] = []
     beside = {_whole(_plainly(f)) for f in factors}
     i = 0
@@ -826,6 +775,32 @@ def _runs(factors: list) -> list[tuple]:
         else:
             out.append((found, factors[i:j]))
         i = j
+    return out
+
+
+def _with_bands(factors: list) -> list[tuple]:
+    """The factors with each matrix that is slices excited together, and stands
+    behind their transform, as what is known of it, beside the factor it is."""
+    out: list[tuple] = []
+    seen: list[tuple[LinearOperator, _Bands]] = []
+    plain = [_plainly(f) for f in factors]
+    for i, f in enumerate(factors):
+        adjoint = isinstance(f, _Adjoint)
+        k = i - 1 if adjoint else i + 1
+        found = None
+        if (
+            isinstance(plain[i], Mix)
+            and 0 <= k < len(factors)
+            and isinstance(factors[k], _Adjoint) == adjoint
+        ):
+            # An operator and its adjoint may have been made apart.
+            same = (b for g, b in seen if _alike(g, plain[i]))
+            found = next(same, None) or _bands(plain[i], plain[k])
+        if found is None:
+            out.append((f, [f]))
+        else:
+            seen.append((plain[i], found))
+            out.append(((found, adjoint), [f]))
     return out
 
 

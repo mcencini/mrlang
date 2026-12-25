@@ -13,6 +13,7 @@ import math
 
 import torch
 
+from ._autograd import Once
 from ._runtime import card_hint, pulse_library
 from .design import GAMMA
 
@@ -70,7 +71,7 @@ def _room(kind, points, slots, numbers, like) -> tuple[int, int, int]:
     return step, 4 * blocks, slots * 128 * blocks
 
 
-class _Play(torch.autograd.Function):
+class _Play(Once):
     """``start (states, points)`` after the pulse.  All tensors are real, in
     the units of runtime/pulse.h, and all but ``drive`` and ``start`` may be
     None."""
@@ -103,7 +104,6 @@ class _Play(torch.autograd.Function):
         )
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, by_out):
         tensors = ctx.saved_tensors
         drive, start = tensors[0], tensors[-1]

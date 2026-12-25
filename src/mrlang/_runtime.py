@@ -16,6 +16,7 @@ import time
 from . import _fft
 from ._compile import (
     CPU_LEVELS,
+    WAVELET_NAMES,
     CompileError,
     build_library,
     host_target,
@@ -354,6 +355,16 @@ def wavelet_library(kind: str) -> ctypes.CDLL | None:
                 ctypes.c_int,
                 ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
             ]
+            # Its lines are compiled with the kernels; a module built before that
+            # has its own.
+            if kind == "cpu" and hasattr(lib, "mrlang_cpu_wavelet_lines"):
+                kernels = next(iter(_libraries("cpu", False)), None)
+                if not hasattr(kernels, WAVELET_NAMES[0]):
+                    lib = None
+                else:
+                    held = [getattr(kernels, name) for name in WAVELET_NAMES]
+                    lines = [ctypes.cast(f, ctypes.c_void_p) for f in held]
+                    lib.mrlang_cpu_wavelet_lines((ctypes.c_void_p * len(lines))(*lines))
         _WAVELET[kind] = lib
     return _WAVELET[kind]
 
@@ -660,6 +671,17 @@ def _jit(text: str, even: bool, kind: str):
     return getattr(_JIT[key], name)
 
 
+def _libraries(kind: str, double: bool) -> list[ctypes.CDLL]:
+    """The compiled kernels: of the linear operators, then of the signal models."""
+    key = (kind, double)
+    if key not in _CATALOGS:
+        runtime(kind)  # what they call
+        stems = ("kernels64",) if double else ("kernels", "models")
+        paths = [_file(stem, kind) for stem in stems]
+        _CATALOGS[key] = [ctypes.CDLL(str(p)) for p in paths if p.is_file()]
+    return _CATALOGS[key]
+
+
 def kernel(
     text: str, even: bool, kind: str, double: bool = False, better=None, inside=None
 ):
@@ -672,14 +694,9 @@ def kernel(
     transform (``_choices.py``).  ``inside()`` says how those treat the last axis
     (``_choices.inside``), or None where the operator does not run so."""
     runtime(kind)
-    key = (kind, double)
-    if key not in _CATALOGS:
-        # The linear operators' kernels, and those of the signal models.
-        stems = ("kernels64",) if double else ("kernels", "models")
-        paths = [_file(stem, kind) for stem in stems]
-        _CATALOGS[key] = [ctypes.CDLL(str(p)) for p in paths if p.is_file()]
     name = symbol(text, even)
-    fn = next((f for c in _CATALOGS[key] if (f := getattr(c, name, None))), None)
+    known = _libraries(kind, double)
+    fn = next((f for c in known if (f := getattr(c, name, None))), None)
     if fn is None and jit_enabled():
         try:
             fn = _jit(text, even, kind)
