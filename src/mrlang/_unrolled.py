@@ -16,7 +16,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from . import _parts, _stream, _turns
+from . import _items, _parts, _stream, _turns
 from ._autograd import apart
 from ._batch import Batch, together
 from ._blocks import ADMMBlock, ProximalBlock, _silent
@@ -107,6 +107,7 @@ def _describe(block: nn.Module, b: torch.Tensor) -> list[str]:
     """What one iteration of a block runs besides the normal operator."""
     if hasattr(block, "cg_iters"):
         how = ", preconditioned" if block.precond is not None else ""
+        how = ", preconditioned off the grid" if block._auto else how
         lines = [f"  linear solve: at most {block.cg_iters} steps of CG{how}"]
     else:
         lines = ["  gradient step: one product with the normal operator"]
@@ -250,19 +251,35 @@ class Unrolled(nn.Module):
         """Whether the graphs of all ``parts`` wait for the gradient, and are not made
         by a second run, which costs up to a half more time.  ``few`` is this network
         for one part."""
-        image = parts.b.numel() * parts.b.element_size()
-        room = self.memory
-        if room is None:
-            room = _stream.budget(parts.like.device) // self._MODEST
-        solves = any(isinstance(block, ADMMBlock) for block in self.blocks)
-        held = self._HELD[solves] * self.iterations * image
-        keeps = held <= room
+        held, keeps = self._waiting(parts)
         # What a network may keep inside, of which there is one part at a time or all.
         if keeps and self.memory is not None:
             few.memory = (self.memory - held) // len(parts.starts())
         elif not keeps and self.memory is None:
-            few.memory = self.iterations * image
+            few.memory = self.iterations * parts.b.numel() * parts.b.element_size()
         return keeps
+
+    def _waiting(self, parts) -> tuple[int, bool]:
+        """Bytes that the graphs of all ``parts`` hold, and whether they may."""
+        room = self.memory
+        if room is None:
+            room = _stream.budget(parts.like.device) // self._MODEST
+        solves = any(isinstance(block, ADMMBlock) for block in self.blocks)
+        image = parts.b.numel() * parts.b.element_size()
+        held = self._HELD[solves] * self.iterations * image
+        return held, held <= room
+
+    def _rather_whole(self, parts) -> bool:
+        """Whether a gradient is better taken of the whole image: on a card, where
+        there is no linear solve whose arrays the parts would save and all graphs may
+        wait.  A40, 256^3, 8 coils, 6 steps of FISTA with wavelets in plane, an
+        iteration: whole 123 ms and 3155 MiB, parts whose graphs wait 142 and 3755,
+        parts run twice 177 and 874.  ADMM with total variation: 336 and 2499, 331
+        and 2145, 480 and 816."""
+        solves = any(isinstance(block, ADMMBlock) for block in self.blocks)
+        card = parts.like.device.type == "cuda"
+        frames = type(parts) is _items.Items  # whose products need more for all
+        return card and not solves and not frames and self._waiting(parts)[1]
 
     def _seen(self, few: Unrolled) -> None:
         """``few`` has run."""

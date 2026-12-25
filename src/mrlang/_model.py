@@ -19,13 +19,13 @@ import torch
 
 from . import _native, _stream
 from ._algebra import Identity
-from ._autograd import Once, tracked
+from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
-from ._precond import around
+from ._precond import Voxelwise, around
 from ._sequences import SequenceModel, jacobian_room
-from ._solvers import _dot, _fista_solution, _reaches, _run_fista, cg, max_eig
+from ._solvers import _dot, _fista_solution, _reaches, _run_fista, admm, cg, max_eig
 from ._torchop import TorchOp
 
 
@@ -167,6 +167,7 @@ def gauss_newton(
     damping: float = 1e-2,
     callback: Callable | None = None,
     precond=None,
+    search: bool = False,
 ) -> torch.Tensor:
     """``gauss_newton(F, y, x0)``: solve ``min_x ||F(x) - y||^2 + lam ||x - x0||^2``
     by regularised Gauss-Newton.
@@ -181,6 +182,9 @@ def gauss_newton(
     Steps are damped (Levenberg-Marquardt): a step that would raise the misfit
     is not taken, and the next one is shorter.  ``damping`` is the first
     damping relative to the size of the operator; 0 takes every step in full.
+    ``search=True`` tries up to five shorter ones along the same direction first,
+    which cost an evaluation of the model each and no linear solve.  From a start far
+    off that saves steps more often than not.
 
     ``precond=mr.Circulant(E)`` preconditions these solves.  It is joined
     anew to every ``J``, a small matrix per voxel, and saves most where it
@@ -206,7 +210,7 @@ def gauss_newton(
         F = E @ F
     else:
         y, x0 = data
-    settings = (iters, cg_iters, damping, callback, precond)
+    settings = (iters, cg_iters, damping, callback, precond, search)
     lead = _series(F, y, x0)
     if lead is not None:
         if callback is not None:
@@ -489,7 +493,7 @@ def _native_solver(problem: _Problem, y: torch.Tensor, x0: torch.Tensor) -> bool
     return same and _native.library(b) is not None
 
 
-def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
+def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond, search):
     problem = _Problem(F, y)
     b, energy = problem.b, float(_dot(y.detach(), y.detach()))
     if _native_solver(problem, y, x0):
@@ -498,6 +502,7 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
             return _native.gauss_newton(
                 *(problem, x0, x0 if lam else None, energy, [lam] * iters),
                 *(damping, inner, precond, callback),
+                search=search,
             )
 
     def at(x):
@@ -521,13 +526,20 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
             size = float(_dot(rhs, normal(rhs)) / _dot(rhs, rhs).clamp_(min=1e-38))
             mu = damping * size
         M = around(precond, J, lam + mu)
-        d = cg(normal, rhs, lam=lam + mu, iters=cg_iters, precond=M)
-        new = x + d.to(x.dtype)
-        tried = at(new)
-        # The misfit is a difference of large numbers: allow for rounding.
-        if damping == 0 or tried[0] <= cost + 1e-6 * energy:
+        d = cg(normal, rhs, lam=lam + mu, iters=cg_iters, precond=M).to(x.dtype)
+        length, slope = 1.0, 2 * float(_dot(rhs, d)) if search else 0.0
+        for _ in range(6 if search else 1):  # as runtime/common/search.h
+            new = x + length * d
+            tried = at(new)
+            # The misfit is a difference of large numbers: allow for rounding.
+            better = tried[0] <= cost + 1e-6 * energy - 1e-4 * length * slope
+            if better:
+                break
+            bent = max(tried[0] - cost + length * slope, 1e-300)
+            length *= min(max(length * slope / (2 * bent), 0.25), 0.5)
+        if better or (damping == 0 and not search):
             x, (cost, rhs, J) = new, tried
-            mu *= 0.2
+            mu *= 0.2 if length == 1 else 1.0
         else:
             mu *= 10.0
         if callback is not None:
@@ -573,7 +585,16 @@ class IRGNMBlock(torch.nn.Module):
     ``steps`` steps, for a model far from linear at the start.  (BART's
     ``--pusteps`` and ``--ratio``.)
 
-    ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.
+    ``search=True`` shortens a step that does not lower ``||F(x) - y||^2 + alpha
+    ||x - xref||^2`` enough, for its own ``alpha``: up to five shorter ones along the
+    same direction, an evaluation of the model each.  With a ``prior`` its value counts
+    too, so it is one of ``mr.priors``.  Without ``inner``.  A step that is
+    differentiated is taken in full.
+
+    ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.  With
+    a ``prior``, ``mr.Voxelwise()``: the steps are then solved by ``admm`` as it
+    says, in the place of ``fista``, and ``cg_iters``,
+    ``cg_tol`` and ``step`` have no part in them.
 
     ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
     A step is differentiable by the data, ``xref`` and the parameters, forward
@@ -604,6 +625,7 @@ class IRGNMBlock(torch.nn.Module):
         step: float = 0.9,
         relax: tuple[int, float] = (0, 1.0),
         precond=None,
+        search: bool = False,
     ) -> None:
         super().__init__()
         self.alpha = torch.nn.Parameter(torch.tensor(float(alpha)), False)
@@ -612,11 +634,20 @@ class IRGNMBlock(torch.nn.Module):
         self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
         if inner is not None and precond is not None:
             raise ValueError("a preconditioner goes to the solver in inner")
-        if prior is not None and (inner is not None or precond is not None):
-            raise ValueError("a prior is solved for by fista: no inner, no precond")
+        voxelwise = isinstance(precond, Voxelwise)
+        if voxelwise and prior is None:
+            raise ValueError("mr.Voxelwise goes with a prior")
+        if prior is not None and (inner is not None or precond and not voxelwise):
+            raise ValueError("with a prior: no inner, and mr.Voxelwise as precond")
         if ridge is not None and prior is None:
             raise ValueError("ridge goes with a prior")
-        self.inner, self.precond = inner, precond
+        if search and inner is not None:
+            raise ValueError("search= is for steps without inner")
+        if search and voxelwise:
+            raise ValueError("search= is for steps without mr.Voxelwise")
+        if search and prior is not None and not hasattr(prior, "_cost"):
+            raise ValueError("search= takes a prior with a value, of mr.priors")
+        self.inner, self.precond, self.search = inner, precond, search
         self.prior, self.ridge, self.step = prior, ridge, float(step)
         self.relax = relax
 
@@ -649,13 +680,23 @@ class IRGNMBlock(torch.nn.Module):
         recorded = self._recorded(problem.y)
         if self.prior is not None and not recorded and self._in_one(state):
             return self._run(state, 1)
+        full = recorded if self.prior is not None else self._differentiated(state)
+        if self.search and not full:
+            if not self._in_one(state):
+                raise ValueError("search= takes complex data in one precision")
+            return self._run(state, 1)
         alpha = self.weight(state.k)
-        gradient, normal, J = problem.step(x, self.precond is not None)
+        voxelwise = isinstance(self.precond, Voxelwise)
+        whole = self.precond is not None and not voxelwise
+        gradient, normal, J = problem.step(x, whole)
         # On the device only for a derivative: a number costs no transfer.
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
         if self.prior is not None:
             b = gradient.add_(normal(x))
-            new = self._with_prior(b, normal, x, state.k, recorded)
+            if voxelwise:
+                new = self._split(b, normal, x, state.k, recorded)
+            else:
+                new = self._with_prior(b, normal, x, state.k, recorded)
         elif self.inner is None:
             rhs = gradient - scale * (x - xref)
             M = around(self.precond, J, float(alpha.detach()))
@@ -685,11 +726,17 @@ class IRGNMBlock(torch.nn.Module):
         fixed = Identity((1,))
         return _reaches(fixed, y, [self.prior])
 
+    def _differentiated(self, state: IRGNMBlock.State) -> bool:
+        given = state.problem.given, state.xref, self.alpha, self.redu
+        return recorded(*given) or _asks(state.problem.F)
+
     def _in_one(self, state: IRGNMBlock.State) -> bool:
         """Whether C++ runs the steps.  Those with a solver of one's own are made
         here."""
         problem = state.problem
-        return self.inner is None and _native_solver(problem, problem.y, state.x)
+        if self.inner is not None or isinstance(self.precond, Voxelwise):
+            return False
+        return _native_solver(problem, problem.y, state.x)
 
     def _run(self, state: IRGNMBlock.State, steps: int) -> IRGNMBlock.State:
         """The next ``steps`` in C++, without a derivative."""
@@ -703,11 +750,13 @@ class IRGNMBlock(torch.nn.Module):
             shrinks = _native.Shrinks(self.prior, turns, ridge, self.step, PRODUCTS)
         images = x if problem.framed is not None else problem.b
         with torch.no_grad(), _room(images, x, vectors):
+            y = problem.given.detach()
+            energy = float(_dot(y, y)) if self.search else 0.0
             x = _native.gauss_newton(
-                *(problem, x, None if shrinks else xref, 0.0),
+                *(problem, x, None if shrinks else xref, energy),
                 [float(self.weight(i)) for i in range(k, k + steps)],
                 *(0.0, settings, self.precond, None),
-                *((max(self.relax[0] - k, 0), self.relax[1]), shrinks),
+                *((max(self.relax[0] - k, 0), self.relax[1]), shrinks, self.search),
             )
         return dataclasses.replace(state, x=x, k=k + steps)
 
@@ -720,6 +769,25 @@ class IRGNMBlock(torch.nn.Module):
             return Identity(x.shape)
         weights = self.ridge.to(x.device, torch.float32).expand(x.shape)
         return Diagonal(weights.contiguous())
+
+    def _split(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
+        """The step with a prior by ``admm``, each of whose linear solves is
+        preconditioned within the voxels.  The system over ``alpha``, as
+        solvers take the prior with a weight of one."""
+        if not hasattr(normal, "within"):
+            raise NotImplementedError(
+                "mr.Voxelwise is for unknown coils under an encoding per image"
+            )
+        alpha = float(self.weight(k))
+        with torch.set_grad_enabled(recorded):
+            M, rho = normal.within(self.precond.rho, alpha)
+            how = dict(rho=rho / alpha, precond=M, x0=x, alpha=1.0)
+            turns = dict(iters=self.precond.iters, cg_iters=self.precond.cg_iters)
+            how |= turns | {"cg_tol": 1e-7}
+            system = (1 / alpha) * normal + self._ridge(x)
+            new = admm(system, b.div_(alpha), self.prior, **how)
+            # Its image has not been through the prior: within the bounds here.
+            return self.prior.prox(new, 0.0)
 
     def _with_prior(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
         alpha, momentum = float(self.weight(k)), (1.0, 1.0, 4.0)
@@ -763,6 +831,7 @@ def irgnm(
     step: float = 0.9,
     relax: tuple[int, float] = (0, 1.0),
     precond=None,
+    search: bool = False,
 ) -> torch.Tensor:
     """Solve ``F(x) = y`` by iteratively regularized Gauss-Newton: full steps
     under a Tikhonov weight that starts at ``alpha`` and falls by ``redu`` per
@@ -771,7 +840,9 @@ def irgnm(
     ``prior``, ``ridge`` and ``step`` (sparse maps, as BART's ``moba``),
     ``relax``, and ``inner``, a solver of one's own.
     ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
-    ``gauss_newton``.
+    ``gauss_newton``; ``mr.Voxelwise()`` those with a ``prior``.  ``search=True``
+    shortens steps that go too far, for starts or settings that make the full ones
+    diverge.
 
     A series, the same axes in front of ``y`` and ``x0``, is one fit after another.
 
@@ -796,6 +867,7 @@ def irgnm(
         step=step,
         relax=relax,
         precond=precond,
+        search=search,
     )
     F = as_nonlinear(F)
     lead = _series(F, y, x0)
@@ -803,6 +875,7 @@ def irgnm(
         settings = dict(iters=iters, alpha=alpha, alpha_min=alpha_min, redu=redu)
         settings |= dict(cg_iters=cg_iters, cg_tol=cg_tol, inner=inner, prior=prior)
         settings |= dict(ridge=ridge, step=step, relax=relax, precond=precond)
+        settings |= dict(search=search)
 
         def solve(y, x0, xref):
             return irgnm(F, y, x0, xref, **settings)

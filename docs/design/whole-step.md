@@ -194,6 +194,21 @@ on three:
 | ADMM, total variation in planes | 1.63 s, 468 MiB | 1.64 s, 546 MiB | 2.30 s, 99 MiB |
 | FISTA, wavelets in planes | 1.16 s, 444 MiB | 1.00 s, 374 MiB | 1.51 s, 107 MiB |
 
+On an A40 (6f0edcd), 256^3, 8 coils, 6 iterations, ADMM with 5 CG steps, an iteration in ms
+and the peak in MiB:
+
+| | solver | iterations as modules | one list | trained: whole image | parts, kept | parts, run again |
+|---|---|---|---|---|---|---|
+| FISTA, L1 | 29.0 / 320 | 35.2 / 384 | 29.1 / 320 | | | |
+| FISTA, wavelets in planes | 33.5 / 322 | 39.9 / 523 | 34.2 / 338 | 123 / 3155 | 142 / 3755 | 177 / 874 |
+| FISTA, wavelets in 3-D | 37.2 / 401 | 37.9 / 529 | 38.0 / 529 | | | |
+| ADMM, L1 | 130 / 352 | 136 / 897 | 133 / 368 | | | |
+| ADMM, total variation in planes | 144 / 352 | 151 / 768 | 145 / 376 | 336 / 2499 | 331 / 2145 | 480 / 816 |
+| ADMM, a network over planes | 204 / 368 | 188 / 897 | 256 / 368 | 474 / 1527 | | |
+
+So a card trains FISTA on the whole image where the records may stay
+(`Unrolled._rather_whole`). Why the network's list is slower than the solver is open.
+
 `mr.FixedPoint` does the same, each part to a fixed point of its own, with a tolerance that
 makes all of them together as far off as one. Only one step is recorded, so the parts are
 always kept, and the states that Anderson acceleration mixes are those of one part. ADMM with
