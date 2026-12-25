@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from collections.abc import Callable, Sequence
 
 import torch
@@ -135,10 +136,18 @@ class Places:
             self.normal = _layout.real_around(self.normal, device)
         #: Stands for one array of the solver.
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
-        self._at = -1
+        self._at, self._own = -1, None
+        self.lock = threading.Lock()  # one solve at a time has the maps
         # The random shifts of a prior are those of one run, for every part.
         made = [getattr(p, "_generator", None) for p in priors]
         self._drawn = [(g, g.get_state()) for g in made if g is not None]
+
+    def vectors(self) -> list[torch.Tensor]:
+        """The vectors x, r, p and q of a linear solve, the same for all of them."""
+        if self._own is None:
+            how = {"memory_format": torch.contiguous_format}
+            self._own = [torch.empty_like(self.like, **how) for _ in range(4)]
+        return self._own
 
     def _starts(self) -> list[int]:
         """The last part begins earlier and not all of it is new, so that one

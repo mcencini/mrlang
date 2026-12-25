@@ -31,7 +31,7 @@ import torch
 from torch.autograd import forward_ad as fwAD
 from torch.autograd.function import once_differentiable
 
-from . import _call, _native, _stream
+from . import _call, _native, _places, _stream
 from ._autograd import live, recorded
 from ._field import Strained
 from ._infimal import Pair, _Symbol
@@ -449,6 +449,7 @@ class Native:
             normal, plans = self.shared
         key = (
             (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
+            _places._asked(),
             constant,
             self.step.key(),
             tuple(self.marks),
@@ -747,6 +748,8 @@ class Plan:
     def __init__(self, normal, step, whats, outputs, learned, constant, like) -> None:
         self.normal, self.step, self.whats = normal, step, list(whats)
         self.dtype, self.device = like.dtype, like.device
+        self.like = like.new_empty(()).expand(like.shape)
+        self.few = None
         self.outputs = len(outputs)
         self._grids = [self._describe(i, w) for i, w in enumerate(whats)]
         self.none = (False,) * len(step.finish(outputs, learned, constant))
@@ -760,7 +763,14 @@ class Plan:
         if isinstance(what, LinearSolve):
             terms = tuple(range(len(self.whats), len(self.whats) + len(what.terms)))
             self.whats += what.terms
-            self.step.system(at, what.identities, terms, what.tol, what.iters)
+            if not what.terms and what.precond is None:
+                # Every place along the readout is a problem of its own there
+                # (runtime/parts.h), whatever comes before and after.
+                self.few = _places.plan(
+                    self.normal, [], self.like, self.device, what.iters, 4
+                )
+            how = what.tol, what.iters, self.few is not None
+            self.step.system(at, what.identities, terms, *how)
         elif isinstance(what, Halves):
             first, second = map(ctypes.addressof, (what.first, what.second))
             self.step.shrinkage(at, first, second, what.split, what.ratio)
@@ -843,7 +853,10 @@ class Compiled:
         self.cells, self.inputs, self.outputs, self.idle, self.spent = made.places()
         self.vectors = made.vectors()
         self._programs, self._views = {}, {}
-        self._one = threading.Lock()  # a run at a time: the arrays' places are its own
+        #: The places that its solve has at a time, if not all.
+        self.few = plan.few if made.system() >= 0 else None
+        # A run at a time: the arrays' places are its own.
+        self._one = threading.Lock() if self.few is None else self.few.lock
         self.like = torch.empty((), dtype=plan.dtype, device=plan.device)
         self.like = self.like.expand(made.shape())
         linear = made.system()
@@ -856,7 +869,9 @@ class Compiled:
         with _stream.reserve(self.like, self.vectors):
             for op in ops:
                 self._program(op)
-            if self.linear is not None:
+            if self.few is not None:
+                self._solves = _native.Apart(self.few, self.pool)
+            elif self.linear is not None:
                 self._prepare(plan.normal)
         views = tuple(ctypes.addressof(self._view(op)) for op in ops)
         self._ops, self._solve = ops, None
@@ -889,6 +904,12 @@ class Compiled:
 
     def _system(self, normal) -> _native.System:
         linear = self.linear
+        if self.few is not None:
+            self._where = _native._Program(None, self.pool.pointers())
+            system = _native.System(ctypes.pointer(self._where))
+            system.t = system.z = -1
+            system.parts = ctypes.pointer(self._solves.parts)
+            return system
         terms = (_native._Program * max(len(self._terms), 1))(
             *[self._view(t) for t in self._terms]
         )
@@ -918,7 +939,10 @@ class Compiled:
         """Within, every array has its memory: that ``given`` for some places."""
         pool, empty = self.pool, self.pool.buffers
         # Only an operator that Python starts asks what memory there is.
-        if all(p.native for p in self._programs.values()):
+        programs = list(self._programs.values())
+        if self.few is not None:
+            programs.append(self._solves.program)
+        if all(p.native for p in programs):
             room = contextlib.nullcontext()
         else:
             room = _stream.reserve(self.like, self.vectors)

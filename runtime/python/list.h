@@ -203,7 +203,7 @@ PyObject *step_shrinkage(Step &step, int what, Address first, Address second, in
   return none();
 }
 PyObject *step_system(Step &step, int what, int identities, std::vector<int> terms, double tol,
-                      int64_t iters) {
+                      int64_t iters, bool apart) {
   if (PyErr_Occurred())
     return nullptr;
   auto &w = described(step, what);
@@ -211,6 +211,7 @@ PyObject *step_system(Step &step, int what, int identities, std::vector<int> ter
   w.terms = std::move(terms);
   w.tol = tol;
   w.iters = iters;
+  w.apart = apart;
   return none();
 }
 
@@ -301,7 +302,7 @@ PyMethodDef step_methods[] = {
                               "neighbours"),
     python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
                                         "layouts"),
-    python<step_system>("system", "system(what, identities, terms, tol, iters): of a solve"),
+    python<step_system>("system", "system(what, identities, terms, tol, iters, apart): of a solve"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),

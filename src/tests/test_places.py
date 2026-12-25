@@ -347,3 +347,39 @@ def test_a_known_phase_goes_into_the_maps_of_the_places(both, storage, pattern):
     whole, parts = both(run, 5)
     _close(whole, parts, limit)
     assert not parts.imag.any()
+
+
+@pytest.mark.parametrize("kind", ["plain", "half", "phase"])
+@pytest.mark.parametrize("tol", [0.0, 1e-6])
+def test_an_unrolled_step_has_its_solve_taken_apart(both, kind, tol):
+    """Forward, and backward with one more solve of the same kind; the network
+    sees the whole image, whose readout it couples."""
+    g = torch.Generator().manual_seed(6)
+    shape = (14, 20, 18)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(1, 20, 18, generator=g) < 0.5).float()
+    phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+    how = {"half": {"storage": torch.bfloat16}, "phase": {"phase": phase}}
+    E = mr.Sense(maps, mask=mask, **how.get(kind, {}))
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    size = mr.max_eig(E.N, x)
+    b, w = E.N(x) / size, torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+
+    def run():
+        gain = torch.tensor(0.7, requires_grad=True)
+        given = (b * size).requires_grad_()
+
+        def net(v, sigma):
+            return gain * v + 0.1 * v.roll(1, 0)
+
+        prior = P.ImplicitPrior(net, 0.1)
+        block = mr.ADMMBlock(prior, rho=0.3 * size, cg_iters=50, cg_tol=tol)
+        block.rho.requires_grad_()
+        out = mr.Unrolled(block, 3)(E.N, given)
+        (out.conj() * w).sum().real.backward()
+        learned = torch.stack([block.rho.grad * size, gain.grad])
+        return out.detach(), given.grad * size, learned
+
+    whole, apart = both(run, 4)
+    for one, other in zip(whole, apart, strict=True):
+        _close(one, other, 2e-4)

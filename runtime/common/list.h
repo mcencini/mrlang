@@ -146,6 +146,7 @@ struct What {
   std::vector<int> terms;         // the other G^H G, as `what`
   double tol = 0;                 //
   int64_t iters = 0;              //
+  bool apart = false;             // ... a few places at a time (parts.h), with p, q of their own
 };
 
 // --- fewer passes -------------------------------------------------------------------
@@ -421,8 +422,8 @@ private:
       steps.push_back(sum(n.out, std::move(n.source)));
       n.source.clear();
     } else if (n.kind == SOLVE) {
-      for (int &v : n.room)
-        v = extra(n.out);
+      for (int k = 0; k < (whats[n.what].apart ? 1 : 3); ++k)
+        n.room[k] = extra(n.out);
       if (n.dual != NONE)
         n.room[0] = n.dual;
       // The right side by itself, as its norm is what the tolerance is of: then
@@ -454,7 +455,7 @@ private:
 
   /// The place of every array: those that are read for the last time leave
   /// theirs to the next of the same shape, a sum's already to its result.
-  /// Conjugate gradients have the first four.
+  /// Conjugate gradients have the first four, or two if taken apart.
   void place() {
     const int count = int(shapes.size()), end = int(steps.size());
     first.assign(count, NONE);
@@ -511,7 +512,8 @@ private:
     if (solve != NONE) {
       const Node &s = steps[solve];
       for (int v : {s.out, s.room[0], s.room[1], s.room[2]})
-        occupy(v, int(cells.size()), {first[v], last[v]});
+        if (v != NONE)
+          occupy(v, int(cells.size()), {first[v], last[v]});
     }
     for (int v : inputs) {
       // One that nobody reads has a place too, not that of another input.  One

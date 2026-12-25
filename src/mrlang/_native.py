@@ -886,11 +886,10 @@ class Apart:
 
     def __init__(self, places, pool: Pool) -> None:
         flat, room = places.flat, places.maps
-        like = places.like
         self.places = places
-        own = [torch.empty_like(like, memory_format=torch.contiguous_format)]
-        own += [torch.empty_like(own[0]) for _ in range(3)]  # x, r, p and q
+        own = places.vectors()
         self.pool = Pool(own)
+        self.pool.guard = pool.guard  # who runs the loop hears of an error
         self.program = Program(places.normal, self.pool)
         self._normal = self.program.struct()
         self._system = System(ctypes.pointer(self._normal))
