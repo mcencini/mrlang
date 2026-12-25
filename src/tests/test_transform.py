@@ -18,16 +18,21 @@ PROGRAM = r"""
 #include "transform.h"
 using namespace mrlang_lines;
 
-int main(void)
+/* Every length there is a kernel of this kind for, forward and back. */
+template <class L>
+int check(unsigned fewest)
 {
 	unsigned seen = 0;
 
 	for (unsigned P = 2; P <= 1280; P += 2) {
 
-		Length l;
+		Length any;
 
-		if (!length_of(P, &l))
+		if (!length_of(P, &any) || (std::is_same<L, Light>::value && !is_light(any))
+		    || (std::is_same<L, Heavy>::value && is_light(any)))
 			continue;
+
+		const L l{ any };
 
 		std::vector<cplx> tw(P), x(P);
 
@@ -77,8 +82,10 @@ int main(void)
 		seen++;
 	}
 
-	return (seen > 300) ? 0 : (printf("%u lengths\n", seen), 1);
+	return (seen > fewest) ? 0 : (printf("%u lengths\n", seen), 1);
 }
+
+int main(void) { return check<Length>(300) || check<Light>(40) || check<Heavy>(200); }
 """
 
 

@@ -263,6 +263,9 @@ CARDS = r"""
 #include <cstdlib>
 #include <cstring>
 #pragma once
+#undef __CUDACC__  /* the limits alone, without NVIDIA's header */
+#include "fitted.h"
+#define __CUDACC__
 namespace mrlang_lines {
 struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
@@ -279,7 +282,8 @@ void* scratch(int, size_t); const cplx* twiddles(unsigned);
 using cudaStream_t = int*;  /* a stream or an event is the card it is of */
 using cudaEvent_t = int*;
 enum cudaError_t { cudaSuccess = 0, wrong = 1 };
-enum { cudaMemcpyHostToDevice, cudaEventDisableTiming, cudaDevAttrMultiProcessorCount };
+enum { cudaMemcpyHostToDevice, cudaEventDisableTiming, cudaDevAttrMultiProcessorCount,
+  cudaDevAttrComputeCapabilityMajor, cudaDevAttrComputeCapabilityMinor };
 extern "C" { inline int device = 0; inline int strays = 0; }
 inline std::map<void*, int> where;
 inline cudaError_t cudaGetDevice(int* d) { *d = device; return cudaSuccess; }
@@ -352,6 +356,7 @@ def test_line_kernels_keep_their_volumes_by_card(tmp_path):
         pytest.skip("no C++ sources")
     (tmp_path / "support.cpp").write_text((lines / "support.cu").read_text())
     (tmp_path / "twiddles.h").write_text((lines / "twiddles.h").read_text())
+    (tmp_path / "fitted.h").write_text((lines.parent / "fitted.h").read_text())
     (tmp_path / "lines.cuh").write_text(CARDS)
     (tmp_path / "transform.h").write_text('#include "lines.cuh"')
     (tmp_path / "drive.cpp").write_text(DRIVE)

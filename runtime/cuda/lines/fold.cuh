@@ -125,7 +125,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 {
 	const unsigned Q = T + 1, L = f.along;
 	const size_t x0 = bx * T;
-	cplx* tile = staged(smem, table, f.P, tid, nthreads);
+	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	/* A card's block has a thread for every place, the host's one thread
 	 * has them all. */
@@ -437,7 +437,7 @@ MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cpl
 	const size_t S = L ? f.nx : f.rows * f.nx, x0 = bx * T;
 	const size_t coil = by / f.rows, row = by % f.rows;
 	cplx* const line = sums + coil * f.rows * f.P * f.nx + row * (L ? f.P * f.nx : f.nx) + x0;
-	cplx* tile = staged(smem, table, f.P, tid, nthreads);
+	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	for (unsigned k = tid; k < f.P * T; k += nthreads) {
 

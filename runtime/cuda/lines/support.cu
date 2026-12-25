@@ -19,6 +19,7 @@ struct Card {
 	std::map<unsigned, cplx*> tables;
 	cudaEvent_t marked = nullptr;
 	unsigned processors = 0;
+	mrlang_limits limits = {};
 	std::map<unsigned long long, Blocks> best;	/* by `launch_of`; zeros: the rule, for now or for good */
 };
 
@@ -52,6 +53,21 @@ unsigned processors(void)
 	}
 
 	return c.processors = (unsigned)n;
+}
+
+mrlang_limits limits(void)
+{
+	Card& c = card();
+	int device = 0, major = 0, minor = 0;
+
+	if (0 != c.limits.warps)
+		return c.limits;
+
+	if ((cudaSuccess != cudaGetDevice(&device)) || (cudaSuccess != cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device))
+	    || (cudaSuccess != cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device)))
+		cudaGetLastError();	/* 0.0: as the oldest */
+
+	return c.limits = mrlang_limits_of(major, minor);
 }
 
 /* Launches alike: a kind of pass, a length, a number of coefficients, and

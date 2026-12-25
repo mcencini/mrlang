@@ -1033,7 +1033,8 @@ def tune_lines(**settings: int) -> dict[str, int]:
     of 32), ``strided`` and ``inner``, the lines to a block along outer axes
     and along the innermost one (0 for the default, else 1 to 16), and
     ``bare``, the passes without their transforms (wrong answers; for timing
-    the loads and stores alone), and ``upto``, the pass after which a
+    the loads and stores alone; 2: without the table of the transforms
+    too), and ``upto``, the pass after which a
     kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass),
     and ``slabs``, how many slabs of the first axis the passes along the
     inner axes are taken in (0: the default of 4; 1: the whole volume), and

@@ -49,6 +49,7 @@ def lines(out: pathlib.Path, *units: pathlib.Path) -> ctypes.CDLL:
     the ``units`` of ``mri-emit-lines``, a block's threads as threads."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
+    shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
     for file in (*(RUNTIME / "cuda" / "lines").glob("*.*"), *units):
         text = re.sub(
             r"(\w+_kernel<[^;<>]*>)<<<(.*?)>>>\((.*?)\);",

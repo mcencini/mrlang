@@ -25,6 +25,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <type_traits>
+
 #ifdef __CUDACC__
 #define MRLANG_DEVICE __device__ inline
 #define MRLANG_BOTH __host__ __device__ inline
@@ -125,6 +127,21 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	l->outer = outer;
 	l->bare = 0;
 	return true;
+}
+
+/* A card gives every thread of a kernel the registers of its hungriest stage,
+ * and holds fewer threads the more they are.  So the lengths that come up most,
+ * powers of two times 3, 5, 7 or two of these, have kernels of their own
+ * (`Light`), without the stage for any factor up to 31, which `Heavy` has for
+ * all the others.  `Length` alone is every length in one kernel. */
+struct Light : Length {};
+struct Heavy : Length {};
+
+MRLANG_BOTH bool is_light(const Length& l)
+{
+	const unsigned second = l.odd / l.outer;
+
+	return (l.outer <= 7) && (second <= 7);
 }
 
 MRLANG_DEVICE unsigned reversed(unsigned v, unsigned bits)
@@ -527,26 +544,39 @@ MRLANG_ONCE void odd_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, uns
 
 /* The factors that come up most have code of their own; more of them would
  * make every kernel larger. */
+template <class L>
 struct direct {
 
+	static constexpr bool light = std::is_same<L, Light>::value, heavy = std::is_same<L, Heavy>::value;
+
 	template <class... Args>
-	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned L, unsigned m, Args... args)
+	MRLANG_DEVICE static void forward(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned len, unsigned m, Args... args)
 	{
-		switch (m) {
-		case 3: odd_forward<3>(tile, Q, T, P, L, m, args...); break;
-		case 5: odd_forward<5>(tile, Q, T, P, L, m, args...); break;
-		default: odd_forward<0>(tile, Q, T, P, L, m, args...);
+		if constexpr (!heavy) {
+
+			if (3 == m)
+				return odd_forward<3>(tile, Q, T, P, len, m, args...);
+
+			if (5 == m)
+				return odd_forward<5>(tile, Q, T, P, len, m, args...);
 		}
+
+		odd_forward<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
 	}
 
 	template <class... Args>
-	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned L, unsigned m, Args... args)
+	MRLANG_DEVICE static void inverse(cplx* tile, unsigned Q, unsigned T, unsigned P, unsigned len, unsigned m, Args... args)
 	{
-		switch (m) {
-		case 3: odd_inverse<3>(tile, Q, T, P, L, m, args...); break;
-		case 5: odd_inverse<5>(tile, Q, T, P, L, m, args...); break;
-		default: odd_inverse<0>(tile, Q, T, P, L, m, args...);
+		if constexpr (!heavy) {
+
+			if (3 == m)
+				return odd_inverse<3>(tile, Q, T, P, len, m, args...);
+
+			if (5 == m)
+				return odd_inverse<5>(tile, Q, T, P, len, m, args...);
 		}
+
+		odd_inverse<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
 	}
 };
 
@@ -606,7 +636,8 @@ MRLANG_DEVICE void power_inverse(cplx* tile, unsigned Q, unsigned T, unsigned P,
  * Forward: only the first `filled` elements of a line need be in the tile,
  * the rest count as zero.  Inverse: only the first `wanted` are sure to be
  * right afterwards. */
-MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
+template <class L>
+MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
 
@@ -621,12 +652,12 @@ MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 
 	if (l.odd > 1) {
 
-		direct::forward(tile, Q, T, P, P, l.outer, tw, filled, tid, nthreads);
+		direct<L>::forward(tile, Q, T, P, P, l.outer, tw, filled, tid, nthreads);
 
 		if (l.outer != l.odd) {
 
 			MRLANG_SYNC();
-			direct::forward(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
+			direct<L>::forward(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
 		}
 
 		MRLANG_SYNC();
@@ -636,7 +667,8 @@ MRLANG_ONCE void forward(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 	power_forward(tile, Q, T, P, l.log2, tw, filled, tid, nthreads);
 }
 
-MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
+template <class L>
+MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, L l, const cplx* tw, unsigned wanted, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
 
@@ -650,11 +682,11 @@ MRLANG_ONCE void inverse(cplx* tile, unsigned Q, unsigned T, Length l, const cpl
 
 		if (l.outer != l.odd) {
 
-			direct::inverse(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
+			direct<L>::inverse(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
 			MRLANG_SYNC();
 		}
 
-		direct::inverse(tile, Q, T, P, P, l.outer, tw, wanted, tid, nthreads);
+		direct<L>::inverse(tile, Q, T, P, P, l.outer, tw, wanted, tid, nthreads);
 		MRLANG_SYNC();
 	}
 }
