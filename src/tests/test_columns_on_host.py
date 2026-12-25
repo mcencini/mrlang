@@ -93,7 +93,8 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     F = FFT(C.oshape, axes=(1, 2), centred=False)
     A = C.H @ F.H @ _layout._Lines(w, C.oshape) @ F @ C
     if scaled:
-        A = mr.Diagonal(scale) @ A @ mr.Diagonal(scale)
+        S = mr.Diagonal(scale)
+        A = S @ A @ S
     made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
