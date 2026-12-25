@@ -823,9 +823,12 @@ class _Job:
     def pull(self, x, given, d_total, d_slope, needs):
         """The derivatives of ``x`` and of what else was given, for the cotangents of
         energies and gradients."""
-        beta, scales, *weights = given
         if d_total is None and needs[0] and not any(needs[1:]):
             return self.bent(x, given, d_slope), *(None for _ in given)
+        return self._weights(x, given, d_total, d_slope, needs)
+
+    def _weights(self, x, given, d_total, d_slope, needs):
+        beta, scales, *weights = given
         dx = torch.zeros_like(x) if needs[0] else None
         d_scales = torch.zeros_like(scales) if needs[2] else None
         d_beta, d_weights = 0.0, None

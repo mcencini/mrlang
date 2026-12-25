@@ -446,6 +446,34 @@ steps kept. BART keeps the input of a part and evaluates it again
 
 Not done yet: several different denoisers in one network, where time per byte decides.
 
+### Whole small trainings
+
+`src/tests/bench_training.py` trains small networks on synthetic volumes (16 x 24 x 20,
+four coils, a third of the phase encodes, 8 volumes in turn, Adam with its rate falling
+to zero), twice from the same weights: with `mr.Unrolled`, `mr.FixedPoint` or `mr.admm`,
+the network in bfloat16 and implicit gradients, and written out in plain PyTorch in
+float32 with everything recorded. Loss at the end (mean of the last 8 steps) and errors
+of two volumes not trained on, ours / plain; CPU, one thread each and several beside one
+another, so the times are rough:
+
+| | steps | s | loss | error 1 | error 2 |
+|---|---|---|---|---|---|
+| Unrolled, UNet | 300 | 74 / 205 | 0.0345 / 0.0344 | 0.192 / 0.191 | 0.217 / 0.217 |
+| Unrolled, DRUNet | 300 | 61 / 180 | 0.0877 / 0.0917 | 0.282 / 0.292 | 0.307 / 0.311 |
+| Unrolled, WCRR | 80 | 369 / 1522 | 0.0458 / 0.0461 | 0.198 / 0.199 | 0.209 / 0.210 |
+| Plug-and-play, UNet | 300 | 11 / 38 | 0.0205 / 0.0206 | 0.239 / 0.241 | 0.272 / 0.272 |
+| Plug-and-play, DRUNet | 300 | 7 / 30 | 0.0718 / 0.0711 | 0.284 / 0.283 | 0.328 / 0.326 |
+| Plug-and-play, WCRR | 80 | 44 / 577 | 0.0208 / 0.0208 | 0.177 / 0.178 | 0.194 / 0.195 |
+| Deep equilibrium, UNet | 150 | 461 / 797 | 0.0545 / 0.0521 | 0.232 / 0.226 | 0.242 / 0.243 |
+| Deep equilibrium, DRUNet | 300 | 376 / 652 | 0.1040 / 0.1014 | 0.314 / 0.310 | 0.324 / 0.323 |
+
+The deep equilibrium UNet starts as the identity, close to where there is no fixed point
+any more: its loss jumps from 0.07 to 0.4 and back within the first steps both ways, and
+the runs part there. Their first gradients are 1.4 % apart, 0.3 % in float32 (DRUNet:
+0.2 %, 5e-6). Every parameter gets a gradient and moves in all nine cases, `rho`, `alpha`,
+WCRR's weight and noise level included; `test_training.py` checks that, and the first
+steps of three of the comparisons.
+
 ## Encoding and denoiser in one memory plan
 
 At rank 4 the image is what counts: 512 MiB at 256^3. `python src/tests/bench_whole.py cpu`

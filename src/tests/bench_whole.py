@@ -41,7 +41,16 @@ import torch  # noqa: E402
 from bench_iteration import CARD, MIB, Meter  # noqa: E402
 from bench_tolerance import problem  # noqa: E402
 from card_memory import Held, Taken  # noqa: E402
-from mrlang import _denoiser, _native, _runtime, _schedules, _stream  # noqa: E402
+from mrlang import (
+    _denoiser,
+    _native,
+    _runtime,
+    _schedules,
+    _stream,
+    _wcrr,
+)
+
+# noqa: E402
 from mrlang._stream import _bytes  # noqa: E402
 
 device = "cuda" if CARD else "cpu"
@@ -240,6 +249,15 @@ def main() -> None:
         run = getattr(_denoiser._Patched, name)
         run = stages.around(run, lambda *_: f"denoiser {way[0]}")
         setattr(_denoiser._Patched, name, staticmethod(run))
+    # Of WCRR's proximal step: gradients, second derivatives, those of the weights.
+    for name, what in (
+        ("run", "gradient"),
+        ("bent", "curvature"),
+        ("_weights", "weights"),
+    ):
+        run = getattr(_wcrr._Job, name)
+        run = stages.around(run, lambda *_, what=what: f"energy's {what} {way[0]}")
+        setattr(_wcrr._Job, name, run)
     _, ready = meter.cut()
     if "summary" in given:
         summary(N, meter)
