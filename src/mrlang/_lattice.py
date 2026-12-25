@@ -472,6 +472,8 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
                 or _shortened(op, device)
                 or _layout.columns(op, device)
             )
+            if made is not None:
+                made = _layout.maps_inside(made, device) or made
             some = _on_lines(made or op)
             if some is not None and made is not None:
                 some._short_why = getattr(made, "_short_why", None)

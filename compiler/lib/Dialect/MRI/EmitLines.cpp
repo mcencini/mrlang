@@ -887,6 +887,36 @@ bool madeOf(const Factor &f, unsigned d, SmallVectorImpl<int> &args) {
   return !llvm::is_contained(args, -1);
 }
 
+/// The real image that a product starts and ends with, as an argument, or -1.
+int scaledBy(ArrayRef<Factor> factors, unsigned d) {
+  Pointwise before, after;
+  if (!pointwiseOf(factors.front(), d, d, before) || !pointwiseOf(factors.back(), d, d, after) ||
+      before.arg != after.arg || before.rank != d || before.complex || before.bf16 || before.partial)
+    return -1;
+  return static_cast<int>(before.arg);
+}
+
+/// What `madeOf` found as `maps` (runtime/cuda/lines/made.cuh), each array
+/// without gaps, as the operator hands them over.
+void emitMade(raw_ostream &os, ArrayRef<int> made, int scale) {
+  auto start = [&](int arg, const char *type) {
+    os << "(" << type << ")a" << arg << " + o" << arg << ";\n";
+  };
+  os << "\tMade maps = {};\n\n\tmaps.core = ";
+  start(made[0], "const cplx*");
+  if (scale >= 0) {
+    os << "\tmaps.scale = ";
+    start(scale, "const float*");
+  }
+  for (unsigned a = 0; a + 1 < made.size(); ++a) {
+    os << "\tmaps.by[" << a << "] = ";
+    start(made[a + 1], "const cplx*");
+    os << "\tmaps.m[" << a << "] = (size_t)z" << made[a + 1] << "_1;\n"
+       << "\tif (z" << made[0] << "_" << a + 1 << " != z" << made[a + 1] << "_1)\n\t\treturn 1;\n";
+  }
+  os << "\n";
+}
+
 /// Maps, a plain transform along the two outer axes of a volume, real weights of
 /// the frequencies, and the way back: nothing mixes the places along the
 /// innermost axis, so a processor takes a few of them through all coils
@@ -899,12 +929,10 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
       argumentOf(apply.getInput()) != 0)
     return false;
   // A real image that the maps are multiplied by, at either end.
-  Pointwise scale;
-  const bool scaled = factors.size() == 7;
-  if (scaled) {
-    Pointwise after;
-    if (!pointwiseOf(factors.front(), d, d, scale) || !pointwiseOf(factors.back(), d, d, after) ||
-        scale.arg != after.arg || scale.rank != d || scale.complex || scale.bf16 || scale.partial)
+  int scale = -1;
+  if (factors.size() == 7) {
+    scale = scaledBy(factors, d);
+    if (scale < 0)
       return false;
     factors = factors.drop_front().drop_back();
   }
@@ -917,7 +945,7 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
       !pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16)
     return false;
   if (!madeOf(factors[0], d, made) &&
-      (scaled || !pointwiseOf(factors[0], d, d + 1, maps) || maps.rank != d + 1 || maps.partial || !maps.complex))
+      (scale >= 0 || !pointwiseOf(factors[0], d, d + 1, maps) || maps.rank != d + 1 || maps.partial || !maps.complex))
     return false;
 
   std::error_code error;
@@ -944,8 +972,8 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
       os << "\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << a << ";\n";
       same(weights.arg, a, a);
     }
-    if (scaled)
-      same(scale.arg, a, a);
+    if (scale >= 0)
+      same(scale, a, a);
   }
   auto start = [&](int arg, const char *type = "const cplx*") {
     os << "(" << type << ")a" << arg << " + o" << arg;
@@ -956,10 +984,6 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   start(out, "cplx*");
   os << ";\n\tf.weights = ";
   start(weights.arg, "const float*");
-  if (scaled) {
-    os << ";\n\tf.scale = ";
-    start(scale.arg, "const float*");
-  }
   os << ";\n\tf.adds = keeps();\n\n";
   if (made.empty()) {
     os << "\treturn columned(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
@@ -967,17 +991,8 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
     os << ", (size_t)t" << maps.arg << "_0 });\n}\n";
     return true;
   }
-  // Each array without gaps, as the operator hands them over.
-  os << "\tMade maps = {};\n\n\tmaps.core = ";
-  start(made[0]);
-  os << ";\n";
-  for (unsigned a = 0; a < d; ++a) {
-    os << "\tmaps.by[" << a << "] = ";
-    start(made[a + 1]);
-    os << ";\n\tmaps.m[" << a << "] = (size_t)z" << made[a + 1] << "_1;\n"
-       << "\tif (z" << made[0] << "_" << a + 1 << " != z" << made[a + 1] << "_1)\n\t\treturn 1;\n";
-  }
-  os << "\n\treturn columned(f, maps);\n}\n";
+  emitMade(os, made, scale);
+  os << "\treturn columned(f, maps);\n}\n";
   return true;
 }
 
@@ -989,6 +1004,19 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
 /// must not fold: a block takes neighbours along it.
 /// Returns false, having written nothing, for a product that is not that.
 bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  // Maps made where they are used, and a real image they are multiplied by.
+  int scale = -1;
+  SmallVector<int> made;
+  if (factors.size() > 2 && madeOf(factors[1], 3, made)) {
+    scale = scaledBy(factors, 3);
+    if (scale < 0)
+      return false;
+    factors = factors.drop_front().drop_back();
+  } else if (!factors.empty()) {
+    made.clear();
+    if (!madeOf(factors[0], 3, made))
+      made.clear();
+  }
   const size_t count = factors.size();
   if (count < 4)
     return false;
@@ -1001,8 +1029,9 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   auto mirrored = [&](size_t i) { return undone(factors, i); };
 
   Pointwise maps;
-  if (!mirrored(0) || !pointwiseOf(factors[0], d, rank, maps) || maps.rank != rank || maps.partial ||
-      !maps.complex || !isa<FoldOp>(factors[1].op) || !mirrored(1))
+  if (!mirrored(0) || !isa<FoldOp>(factors[1].op) || !mirrored(1) || (!made.empty() && d != 3))
+    return false;
+  if (made.empty() && (!pointwiseOf(factors[0], d, rank, maps) || maps.rank != rank || maps.partial || !maps.complex))
     return false;
   auto spanOf = [&](FoldOp f, unsigned &axis, unsigned &k) {
     k = cast<RankedTensorType>(f.getPhases().getType()).getRank();
@@ -1016,7 +1045,7 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   // Where the innermost axis folds, the places along the readout are in front
   // of the plane and not behind it (_layout.py, Flat): the kernel of a plane.
   const unsigned lead = axis + k == d ? 1 : 0;
-  if (lead && (d != 3 || axis < 1))
+  if (lead && (d != 3 || axis < 1 || !made.empty()))
     return false;
 
   size_t i = 2;
@@ -1072,7 +1101,8 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   };
   const unsigned to = argumentOf(first.getTo()), phases = argumentOf(first.getPhases());
 
-  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"fold.cuh\"\n\n"
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \""
+     << (made.empty() ? "fold.cuh" : "made.cuh") << "\"\n\n"
      << "using namespace mrlang_lines;\n\n";
   emitSignature(os, fn);
   os << "{\n\tFolded f = {};\n\n";
@@ -1101,8 +1131,12 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
      << (k == 2 ? "f.N[0] * f.N[1]" : "f.N[" + std::to_string(along + shift) + "]") << ")\n\t\treturn 1;\n";
   for (unsigned a = 0; a < k; ++a)
     os << "\tif (" << size(phases, a) << " != " << size(0, axis + a) << ")\n\t\treturn 1;\n";
-  for (unsigned a = 0; a < d; ++a)
-    os << "\tif (" << size(maps.arg, a + 1) << " != " << size(0, a) << ")\n\t\treturn 1;\n";
+  for (unsigned a = 0; a < d; ++a) {
+    os << "\tif (" << (made.empty() ? size(maps.arg, a + 1) : size(made[a + 1], 0)) << " != " << size(0, a)
+       << ")\n\t\treturn 1;\n";
+    if (scale >= 0)
+      os << "\tif (" << size(scale, a) << " != " << size(0, a) << ")\n\t\treturn 1;\n";
+  }
   if (weights >= 0) {
     os << "\n\tf.weights = (const float*)a" << weights << " + o" << weights << ";\n";
     for (unsigned a = 0; a < W.rank; ++a) {
@@ -1115,12 +1149,17 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   }
   os << "\n\tf.transformed = " << (fft ? "true" : "false") << ";\n"
      << "\tf.scale = " << (fft ? "1.f / (float)f.P" : "1.f") << ";\n"
-     << "\tf.coils = (size_t)" << size(maps.arg, 0) << ";\n"
+     << "\tf.coils = (size_t)" << size(made.empty() ? maps.arg : made[0], 0) << ";\n"
      << "\tf.src = (const cplx*)a0 + o0;\n\tf.dst = (cplx*)a" << out << " + o" << out << ";\n"
      << "\tf.adds = keeps();\n\n"
      << "\tEnds* const ends = ends_for(f.N[0] * f.N[1] * f.nx);\n\n"
-     << "\tf.last = last_of(ends, true, 0);\n\n"
-     << "\tconst int code = " << (lead ? "fold_planes(f, (size_t)" + size(0, 0) + ", " : "fold_normal(f, ")
+     << "\tf.last = last_of(ends, true, 0);\n\n";
+  if (!made.empty()) {
+    emitMade(os, made, scale);
+    os << "\treturn fold_normal(f, maps);\n}\n";
+    return true;
+  }
+  os << "\tconst int code = " << (lead ? "fold_planes(f, (size_t)" + size(0, 0) + ", " : "fold_normal(f, ")
      << (maps.pairs ? "PairMaps{ (const __nv_bfloat16*)a" : "Maps{ (const cplx*)a") << maps.arg << " + o" << maps.arg
      << ", (size_t)t" << maps.arg << "_0 });\n\n"
      << "\tif ((0 == code) && (nullptr != ends))\n\t\tends->done = 1;\n\n"

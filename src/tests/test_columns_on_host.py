@@ -9,6 +9,7 @@ import torch
 from mrlang import _cost, _layout, _runtime
 from mrlang._apply import MissingKernel, _memref
 from mrlang._coils import CoilKernels, Made, kernels_to_maps
+from mrlang._lattice import Fold
 from mrlang._linop import FFT, resolved
 from test_frontend import _host_line_kernel
 
@@ -106,6 +107,62 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     y = torch.full(shape, 7 + 0j)
     assert fn(*_memref(x), *given, *_memref(y)) == 0
     assert _rel(y, want) < 1e-6
+
+
+PATTERNS = {
+    "every 2nd line": lambda z, y: y % 2 == 0,
+    "shifted lines": lambda z, y: (y % 2 == 0) & ((z - y // 2) % 2 == 0),
+    "partial Fourier": lambda z, y: (y % 4 == 1) & (y >= 6),
+    "partitions": lambda z, y: z % 2 == 0,
+    "shifted, half the partitions": lambda z, y: (
+        (y % 2 == 0) & ((z - y // 2) % 2 == 0) & (z >= 4)
+    ),
+}
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["alone", "scaled"])
+@pytest.mark.parametrize("name", PATTERNS)
+def test_maps_made_for_short_transforms(name, scaled, tmp_path, monkeypatch):
+    shape = (8, 24, 21)
+    z, y = torch.meshgrid(*(torch.arange(n) for n in shape[:2]), indexing="ij")
+    mask = PATTERNS[name](z, y).float()[:, :, None]
+    kernels, x = cplx(3, 4, 5, 6), cplx(*shape, seed=1)
+    scale = 0.5 + lines((*shape[:2], 1), seed=5).expand(shape) if scaled else None
+    C = CoilKernels(kernels, shape, 1.0, scale)
+    F = FFT(C.oshape, axes=(1, 2, 3))
+    N = (mr.Sampling(mask, C.oshape) @ F @ C).N
+    taken = []
+
+    def line_kernel(op, device):
+        taken.append(op)
+        return False
+
+    monkeypatch.setattr(_cost, "columned", lambda *a: True)
+    monkeypatch.setattr(_runtime, "line_kernel", line_kernel)
+    monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
+    want = N(x)
+    short = [op for op in taken if any(type(f) is Fold for f in op._factors())]
+    if not short:
+        pytest.skip("no short transforms for this")
+    monkeypatch.undo()
+    made = _host_line_kernel(short[-1], tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = [a for v in weights for a in _memref(resolved(v))]
+    y = torch.full(shape, 7 + 0j)
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6
+    # Added to what is there, and over its own input.
+    there, tune = cplx(*shape, seed=6), fn.library.mrlang_lines_tune
+    out = there.clone()
+    assert tune(KEEP, 1) == 0
+    try:
+        assert fn(*_memref(x), *given, *_memref(out)) == 0
+    finally:
+        assert tune(KEEP, 0) == 1
+    assert _rel(out, there + want) < 1e-6
+    assert fn(*_memref(x), *given, *_memref(x)) == 0 and _rel(x, want) < 1e-6
 
 
 @pytest.mark.parametrize("shape", SHAPES[:2])

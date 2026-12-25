@@ -699,6 +699,34 @@ def catalog() -> list[mr.LinearOperator]:
     ops.append(_turned((2, 2, 2)))
     ops += [_columned((2, 2, 2), storage) for storage in (None, torch.bfloat16)]
     ops += [_columned((2, 2, 2), kernels=True, scaled=s) for s in (False, True)]
+    ops += _folded_kernels()
+    return ops
+
+
+def _folded_kernels() -> list[mr.LinearOperator]:
+    """Short transforms along the two outer axes of a volume between maps that the
+    kernel makes of k-space kernels (runtime/cuda/lines/made.cuh)."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._linop import _product
+
+    ops: list[mr.LinearOperator] = []
+    for n in (8, 6):
+        C = mr.Coils(c(2, n, n, n), (n, n, n))
+        M = Made(CoilKernels(c(2, 2, 2, 2), (n, n, n)))
+        S = mr.Diagonal(r(n, n, n))
+        for op in _lattice.forms(C, 3):
+            inner = op._factors()[1:-1]
+            if len(op.ishape) != 3 or len(op.oshape) != 3:
+                continue
+            ffts = [f.axes for f in inner if type(f) is mr.FFT]
+            folds = [f for f in inner if type(f) is _lattice.Fold]
+            # One pass over the image, and nothing along the readout.
+            if any(f.axis + f.phases.dim() > 3 for f in folds):
+                continue
+            if ffts not in ([], [(1,)], [(2,)]):
+                continue
+            N = _product([M.H, *inner, M])
+            ops += [N, S @ N @ S]
     return ops
 
 

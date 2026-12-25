@@ -189,14 +189,15 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    passes over one coil's volume where a transform along all axes is five. Right on a
    processor and compiled by nvcc; off (`MRLANG_COLUMNS=1` turns it on) until it is timed
    on a card (`src/tests/bench_motion_generated.py`).
-4. **Maps kept as kernels.** Done on a processor for irregular lines. `mri.expand` says that
-   an array is made of a small one by a matrix along each axis, and `emitColumns` makes a
-   coil's maps for the places of its piece where it uses them
-   (`runtime/cuda/lines/made.cuh`): 12 coils as kernels of 24 with random lines take 260 ms
-   and 67 MiB, as with full maps, instead of 691 and 55. Short transforms of regular lines
-   still make a coil's maps in full, and so does a card. By hand (`ShotSense(kernels=)`)
-   the image's spectrum is made once and moved for each coil, which pays where a shot has
-   few rows.
+4. **Maps kept as kernels.** Done on a processor. `mri.expand` says that an array is made of
+   a small one by a matrix along each axis, and `emitColumns` and `emitFolded` make a
+   coil's maps for the places of their piece where they use them
+   (`runtime/cuda/lines/made.cuh`). 12 coils as kernels of 24, 32 x 432 x 496, four cores:
+   random lines 691 ms and 55 MiB to 260 and 67, regular lines with short transforms 210
+   to 250 and 56 to 115 to 125 and 68. A card still makes a coil's maps in full. By hand
+   (`ShotSense(kernels=)`) the image's spectrum is made once and moved for each coil, which
+   still wins where a shot has few rows: three shots take 600 to 680 ms, and about 800 this
+   way.
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
 6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right

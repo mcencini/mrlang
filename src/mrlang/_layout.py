@@ -37,6 +37,7 @@ from ._linop import (
     Scattered,
     _product,
     _real_parts,
+    adjoint_pair,
     as_given,
 )
 from ._rewrite import _plain, planes
@@ -248,16 +249,37 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         return None
     w = torch.fft.ifftshift(w) if found.centred else w
     F = FFT(C.oshape, axes=(1, 2), centred=False)
-    scale = None
-    if found.kernels is not None:
-        C, scale = _coils.Made(C), C.scale
     made = C.H @ F.H @ _Lines(w[..., None].contiguous(), C.oshape) @ F @ C
-    if scale is not None:
-        S = Diagonal(scale)
-        made = S @ made @ S
+    if found.kernels is not None:
+        return maps_inside(made, device)
     if not _runtime.line_kernel(made, device):
         return None
     made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
+    return made
+
+
+def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
+    """A product between maps kept as k-space kernels, with the maps made in its
+    kernel, a piece at a time (runtime/cuda/lines/made.cuh); None where a processor
+    has no such kernel."""
+    factors = op._factors()
+    C = factors[-1]
+    if device.type != "cpu" or type(C) is not _coils.CoilKernels or len(factors) < 3:
+        return None
+    if not adjoint_pair(factors[0], C) or len(C.ishape) != 3:
+        return None
+    if not _cost.columned(C.oshape[0], C.ishape):
+        return None  # small enough for all maps to be made once and kept
+    M = _coils.Made(C)
+    made = [M.H, *factors[1:-1], M]
+    if C.scale is not None:
+        S = Diagonal(C.scale)
+        made = [S, *made, S]
+    made = _product(made)
+    if _runtime.cpu_lines() is None or not _runtime.line_kernel(made, device):
+        return None
+    made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
+    made._short_why = getattr(op, "_short_why", None)
     return made
 
 
