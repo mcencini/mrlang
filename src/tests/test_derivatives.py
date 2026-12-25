@@ -16,6 +16,7 @@ from collections.abc import Callable
 import mrlang as mr
 import pytest
 import torch
+from mrlang._rigid import _turning
 
 PARTS = "forward", "adjoint", "normal"
 CASES: dict[str, "Case"] = {}
@@ -559,6 +560,70 @@ own(
     "RigidTransform",
     lambda: mr.RigidTransform(V, (1.0, 1.0, 1.0), TURN, torch.tensor([0.3, 0.1, -0.4])),
     V,
+)
+
+
+# Poses of a scan whose coils move with the object: positions of k-space.
+POSES = {"w": 0.2 * real(2, 3), "d": 0.3 * real(2, 3)}
+VOXEL, EXTENT = (1.5, 1.0, 0.8), torch.tensor([8 * 0.8, 6 * 1.0, 4 * 1.5]).double()
+PTRAJ = VTRAJ.reshape(2, 30, 3)
+PBASIS = cplx(K, 2)
+
+
+def turned(x, w, d, traj):
+    """``exp(-2 pi i k . d) F[S x](R^T k)`` of every shot."""
+    out = []
+    for s in range(2):
+        k = traj[s] / EXTENT
+        R = _turning(w[s])
+        seen = VMAPS * (
+            x if x.dim() == 3 else torch.einsum("k,kzyx->zyx", PBASIS[:, s], x)
+        )
+        y = nufft(seen, k @ R * EXTENT)
+        out.append(torch.exp(-2j * math.pi * (k @ d[s])) * y)
+    return torch.stack(out, 1)
+
+
+def posed(**given):
+    def make(w, d):
+        E = mr.ShotSense(single(VMAPS), voxel_size=VOXEL, coil_frame="object", **given)
+        return E.posed(_turning(w.double()), d.double())
+
+    return make
+
+
+case(
+    "ShotSense, coils that move",
+    POSES,
+    posed(traj=PTRAJ.float()),
+    lambda x, w, d: turned(x, w, d, PTRAJ),
+    close=OFF,
+)
+case(
+    "ShotSense, coils that move, basis",
+    POSES,
+    posed(traj=PTRAJ.float(), basis=single(PBASIS)),
+    lambda x, w, d: turned(x, w, d, PTRAJ),
+    close=OFF,
+)
+PMASKS = torch.rand(V[:2], generator=G) < 0.5
+PMASKS = torch.stack([PMASKS, ~PMASKS & (torch.rand(V[:2], generator=G) < 0.7)])
+
+
+def turned_lines(x, w, d):
+    """The same at the lines of two shots, on the grid."""
+    z, y, r = (torch.arange(n) - n // 2 for n in V)
+    k = torch.stack(torch.meshgrid(r, y, z, indexing="ij"), -1).permute(2, 1, 0, 3)
+    all_ = turned(x, w, d, k.double().expand(2, *V, 3))
+    return (all_ * PMASKS[None, ..., None]).sum(1)
+
+
+case(
+    "ShotSense, coils that move, lines",
+    POSES,
+    posed(masks=PMASKS),
+    turned_lines,
+    close=OFF,
 )
 
 
