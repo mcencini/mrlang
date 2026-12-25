@@ -928,6 +928,11 @@ EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
   return v.done(admm(v, *f));
 }
 
+EXPORT int64_t mrlang_cpu_each(Each *f, int threads) {
+  Cpu v{threads};
+  return v.done(each(v, *f));
+}
+
 EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
   Cpu v{threads};
   return gauss_newton(v, *f);

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import functools
 import math
 from collections.abc import Sequence
 
@@ -159,6 +160,12 @@ def nlinv(
     """
     spatial, coils = tuple(spatial), y.shape[0]
     y = y.to(torch.complex64)
+    wanted = spatial if traj is None else tuple(traj.shape[:-1])
+    if tuple(y.shape[1:]) != wanted:
+        raise ValueError(
+            f"k-space of one image is (coils, {', '.join(map(str, wanted))}), not "
+            f"{tuple(y.shape)}: call nlinv for each slice or frame"
+        )
     if traj is None:
         grid = tuple(n if size is None else min(size, n) for n in spatial)
         if mask is None:
@@ -239,13 +246,20 @@ def _left_out(image: torch.Tensor, mask: torch.Tensor):
     return [(a, r) for a, r in found if r is not None]
 
 
+@functools.lru_cache(maxsize=8)
+def _filter(shape: tuple, axis: int, weights: tuple, device: torch.device):
+    """The product that multiplies the k-space lines along ``axis`` of ``shape`` by
+    ``weights``.  Kept, as slices and frames ask for the same one."""
+    lines = torch.tensor(weights, dtype=torch.float32, device=device)
+    F = FFT(shape, axes=(axis,))
+    return F.H @ Diagonal(lines.reshape(-1, *(1,) * (-axis - 1)), shape) @ F
+
+
 def _filtered(image: torch.Tensor, axis: int, weights: torch.Tensor):
     """``image`` with its k-space lines along ``axis`` multiplied by ``weights``:
     transforms along that axis alone, as they cancel along the others."""
     shape = image.shape[axis:] if image.dim() + axis < 2 else image.shape[axis - 1 :]
-    lines = weights.to(image.device, torch.float32).reshape(-1, *(1,) * (-axis - 1))
-    F = FFT(shape, axes=(axis,))
-    return (F.H @ Diagonal(lines, shape) @ F)(image)
+    return _filter(tuple(shape), axis, tuple(weights.tolist()), image.device)(image)
 
 
 def partial_fourier_phase(image: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -274,6 +288,40 @@ def _mirrored(lines: torch.Tensor) -> torch.Tensor:
 def _unit(x: torch.Tensor) -> torch.Tensor:
     size = x.abs()
     return torch.where(size > 0, x / size.clamp(min=1e-38), 1.0)
+
+
+#: Voxels homodyne takes at a time, in whole slices or frames.  Four slices of 240 x
+#: 240, 4 cores: 3.3 ms and 6 MiB one at a time, 2.8 and 6 two at a time, 2.7 and 9
+#: together.
+AT_ONCE = 1 << 17
+
+
+def _few_at_once(f, image: torch.Tensor, own: int) -> torch.Tensor:
+    """``f`` of the entries of the axes in front of the last ``own``, a few after
+    the other, which bounds what it holds on the way; all together where a
+    derivative is asked for."""
+    size = max(1, AT_ONCE // max(1, math.prod(image.shape[-own:])))
+    if math.prod(image.shape[:-own]) <= size or (
+        torch.is_grad_enabled() and image.requires_grad
+    ):
+        return f(image)
+    out = torch.empty_like(image, memory_format=torch.contiguous_format)
+    into, given = (t.flatten(0, -own - 1).split(size) for t in (out, image))
+    for y, x in zip(into, given, strict=True):
+        y.copy_(f(x))
+    return out
+
+
+def _seen_real(whole: torch.Tensor, seen: torch.Tensor) -> torch.Tensor:
+    """The real part of ``whole`` without the phase of ``seen``, in a complex
+    tensor: ``RealImage(_unit(seen)).H(whole)`` with neither phase nor product
+    written out in full."""
+    size = seen.abs()
+    parts = torch.view_as_real(whole), torch.view_as_real(seen)
+    real = parts[0][..., 0] * parts[1][..., 0]
+    real = real.addcmul(parts[0][..., 1], parts[1][..., 1])
+    real = torch.where(size > 0, real / size.clamp(min=1e-38), parts[0][..., 0])
+    return torch.complex(real, torch.zeros_like(real))
 
 
 def _homodyne_lines(n: int, fraction: float, ramp: float):
@@ -333,9 +381,14 @@ def homodyne(
         if phase is None:
             if not bool(centre.any()):
                 raise ValueError(f"no lines around the centre of axis {axis}")
-            seen = _unit(_filtered(image, axis, centre))
+            image = _few_at_once(
+                lambda x, a=axis, w=weights, c=centre: _seen_real(
+                    _filtered(x, a, w), _filtered(x, a, c)
+                ),
+                image,
+                mask.dim(),
+            )
         else:
-            seen = phase
-        whole = _filtered(image, axis, weights)
-        image = RealImage(seen, whole.shape).H(whole)
+            whole = _filtered(image, axis, weights)
+            image = RealImage(phase, whole.shape).H(whole)
     return image

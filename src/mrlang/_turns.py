@@ -41,9 +41,8 @@ class Arrays:
             out += [v] if size is None else v
         return out
 
-    def leading(self, block) -> tuple:
-        """Which of them the others follow from: these are that step's own."""
-        follow = getattr(block, "_follow", ())
+    def leading(self, follow) -> tuple:
+        """Which of them are not of the fields ``follow``."""
         return tuple(
             name not in follow
             for name, size in self.sizes.items()
@@ -172,7 +171,7 @@ def run(
         state = arrays.put(state, own)
         mixed = None
         if mixing is not None:
-            which = arrays.leading(block(0))
+            which = arrays.leading(block(0)._follow(state))
             some = [t for t, lead in zip(own, which, strict=True) if lead]
             mixed = mixing(some), which
         while steps:

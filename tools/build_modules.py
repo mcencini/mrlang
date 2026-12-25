@@ -5,6 +5,7 @@
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
 pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), rigid
 motion (runtime/rigid.h), series seen by unknown coils (runtime/series.h),
+trains that repeat (runtime/repeats.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
 NVIDIA's compiler, one for CUDA; gradient design and the calls run on the host
@@ -53,6 +54,7 @@ MODULES = (
     "rigid",
     "sampled",
     "series",
+    "repeats",
     "trains",
     "rules",
 )

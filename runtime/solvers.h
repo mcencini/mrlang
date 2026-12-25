@@ -801,6 +801,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
     Split &s = f.splits[j];
     identities += s.forward == nullptr && s.grid == nullptr;
     splits += s.size;
+    s.behind = false;
     if (s.u < 0) { // w = G x
       if (f.started)
         measure();
@@ -1081,6 +1082,86 @@ template <class V> int64_t admm(V &v, Admm &f) {
         within(f.splits[j], nullptr, 0, -1, 1);
   f.rho = rho;
   return i;
+}
+
+// --- solvers taken apart ----------------------------------------------------------
+
+/// All iterations on a few places before the next ones: see parts.h.
+template <class V> int64_t each(V &v, Each &f) {
+  const Parts &parts = f.parts;
+  auto *const system = static_cast<System *>(f.run);
+  auto *const fast = static_cast<Fista *>(f.run);
+  auto *const split = static_cast<Admm *>(f.run);
+  auto *const inner = static_cast<Each *>(f.run);
+  v.flush();
+  std::vector<double> all(f.images, 0.0);
+  for (int64_t k = 0; f.tol > 0 && k < f.images; ++k) {
+    v.clear(0, SLOTS);
+    v.norm(static_cast<cx *>(f.b) + k * f.n, SIZE, f.n);
+    v.read(SIZE, 1, &all[k]);
+  }
+  int64_t most = 0;
+  // An image in one piece of memory is read where it is.
+  const bool there = f.kind == EACH_PARTS && parts.size == 1 && parts.shape[1] * parts.shape[2] == 1;
+  for (int64_t at = 0; at < parts.count; at += parts.size) {
+    Cut<V> cut(v, parts, at);
+    if (cut.open())
+      return -1;
+    for (int64_t k = 0; k < f.images; ++k) {
+      if (there) {
+        const int64_t first = k * f.n + at * parts.stride[0];
+        inner->b = static_cast<cx *>(f.b) + first;
+        inner->x = static_cast<cx *>(f.x) + first;
+        inner->tol = cut.limit(f.tol, all[k], static_cast<const cx *>(inner->b));
+        const int64_t did = each(v, *inner);
+        if (did < 0 || v.failed)
+          return -1;
+        most = std::max(most, did);
+        continue;
+      }
+      // Another part may have programs, and with them buffers, of its own.
+      void **const own = f.kind == EACH_CG      ? system->normal->buffers
+                         : f.kind == EACH_FISTA ? fast->normal->buffers
+                         : f.kind == EACH_ADMM  ? split->system.normal->buffers
+                                                : nullptr;
+      cx *x = static_cast<cx *>(own ? own[0] : inner->x);
+      cx *const b = static_cast<cx *>(f.kind == EACH_CG      ? own[CG_R]
+                                      : f.kind == EACH_FISTA ? own[FISTA_B]
+                                      : f.kind == EACH_ADMM  ? own[split->b]
+                                                             : inner->b);
+      cx *const out = static_cast<cx *>(f.x) + k * f.n;
+      if (f.started)
+        cut.bring(out, x);
+      else
+        v.zero(x, cut.few());
+      cut.bring(static_cast<const cx *>(f.b) + k * f.n, b);
+      const double limit = cut.limit(f.tol, all[k], b);
+      v.clear(0, SLOTS);
+      int64_t did = 0;
+      switch (f.kind) {
+      case EACH_CG:
+        did = cg(v, *system, cut.few(), f.started, limit, f.iters, f.check);
+        break;
+      case EACH_FISTA:
+        fast->tol = limit;
+        did = fista(v, *fast);
+        x = static_cast<cx *>(own[fast->result]);
+        break;
+      case EACH_ADMM:
+        did = admm(v, *split);
+        break;
+      default:
+        inner->tol = limit;
+        did = each(v, *inner);
+      }
+      if (did < 0 || v.failed)
+        return -1;
+      most = std::max(most, did);
+      v.flush();
+      cut.back(x, out);
+    }
+  }
+  return most;
 }
 
 // --- Gauss-Newton ------------------------------------------------------------------

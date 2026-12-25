@@ -494,3 +494,22 @@ def test_the_range_that_was_acquired():
         tools.homodyne(image, less)
     with pytest.raises(ValueError, match="a mask over"):
         tools.homodyne(image, torch.ones(20, 24))
+
+
+def test_homodyne_is_the_real_part_without_the_phase_of_the_centre(monkeypatch):
+    """As written out with the operator of a known phase, and its gradient."""
+    x = cplx(3, 20, 12)
+    mask = torch.ones(20, 12)
+    mask[:6] = 0
+    weights, centre = tools._homodyne_lines(20, 14 / 20, 0.0)
+    weights, centre = tools._mirrored(weights), tools._mirrored(centre)
+    phase = tools._unit(tools._filtered(x, -2, centre))
+    want = mr.RealImage(phase, x.shape).H(tools._filtered(x, -2, weights))
+    assert (tools.homodyne(x, mask) - want).norm() < 1e-6 * want.norm()
+    assert not tools.homodyne(x * 0, mask).any()  # no phase to divide by
+    monkeypatch.setattr(tools, "AT_ONCE", 1)
+    assert torch.equal(tools.homodyne(x, mask), tools.homodyne(x[None], mask)[0])
+    assert (tools.homodyne(x, mask) - want).norm() < 1e-6 * want.norm()
+    v = x.clone().requires_grad_()
+    tools.homodyne(v, mask).abs().square().sum().backward()
+    assert v.grad.isfinite().all()

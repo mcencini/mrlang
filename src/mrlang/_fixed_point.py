@@ -121,16 +121,22 @@ class FixedPoint(nn.Module):
             del first  # nobody else has its arrays
             left = 0 if done and stopped else self.iters - done
             if left and self._measured(block, state, normal):
-                state, count = self._measuring(block, state, normal, (b, x0), left)
+                given, state = [state], None  # the arrays are the steps' own
+                state, count = self._measuring(block, given, normal, (b, x0), left)
                 left = 0
 
+            mixing = self._mixing()
+
             def step(values):
-                new = block(_with(state, names, values), normal)
-                return _tensors(new, names)
+                old = _with(state, names, values)
+                if mixing is None or not isinstance(block, ProximalBlock):
+                    return _tensors(block(old, normal), names)
+                # What is mixed is compared with, the rest is the step's to use.
+                return _tensors(block._advance(old, normal, False, (b, x0)), names)
 
             point = _tensors(state, names)
             if left:
-                how = left, self.tol, self._mixing(), _leading(block, state, names)
+                how = left, self.tol, mixing, _leading(block, state, names)
                 state = _with(state, names, [t.new_empty(0) for t in point])
                 point, count = _iterate(step, point, *how)
         self.iterations = max(self.iterations, done + count)
@@ -145,6 +151,9 @@ class FixedPoint(nn.Module):
         if hasattr(block, "recorded"):
             state = block.recorded(state, self.backward_tol)
         begin = _Begin.apply(torch.zeros((), requires_grad=True), *point)
+        # Of those that all others follow from: the rest are the step's to use.
+        lead = _leading(block, state, names)
+        begin = [t if i in lead else point[i] for i, t in enumerate(begin)]
         state = _with(state, names, begin)
         del point
         if done + count and isinstance(block, ProximalBlock):  # nobody else has these
@@ -167,11 +176,11 @@ class FixedPoint(nn.Module):
         measures = getattr(block, "measures", False) and self.anderson < 2
         return measures and block._measured(state, normal)
 
-    def _measuring(self, block, state, normal, theirs, iters: int):
+    def _measuring(self, block, given, normal, theirs, iters: int):
         """The state at the fixed point and the steps, where they say how far they
         went: nobody needs the state before one, and each works in the arrays of the
-        last."""
-        count = 0
+        last.  ``given``: a list with the first state, which is empty then."""
+        count, state = 0, given.pop()
         for count in range(1, iters + 1):  # noqa: B007
             far = [0.0, 0.0]
             state = block._advance(state, normal, False, theirs, far)
@@ -242,7 +251,7 @@ class _Implicit(torch.autograd.Function):
         ctx.owner, ctx.source = owner, source
         # Where a gradient enters and leaves the step, without the arrays there.
         edge = torch.autograd.graph.get_gradient_edge
-        ctx.begin = [edge(t) for t in begin]
+        ctx.begin = [edge(t) if t.requires_grad else None for t in begin]
         ctx.recorded = [edge(t) if t.requires_grad else None for t in recorded]
         ctx.given = []
         with torch.enable_grad():
@@ -269,7 +278,9 @@ class _Implicit(torch.autograd.Function):
             del some
             one = torch.ones(())
             how = {"retain_graph": True, "allow_unused": True}
-            return list(torch.autograd.grad([ctx.root], begin, [one], **how))
+            into = [at for at in begin if at is not None]
+            made = iter(torch.autograd.grad([ctx.root], into, [one], **how))
+            return [None if at is None else next(made) for at in begin]
 
         mixing = owner._mixing()
 
@@ -385,9 +396,9 @@ class _Waiting:
         return _stream.fetched(self.host, self.device)
 
 
-def _leading(block, state, names) -> list[int] | None:
+def _leading(block, state, names) -> list[int]:
     """Of the arrays ``_tensors(state, names)`` those that all others follow from."""
-    follow = getattr(block, "_follow", ())
+    follow = block._follow(state) if isinstance(block, ProximalBlock) else ()
     at, out = 0, []
     for name in names:
         count = len(_tensors(state, [name]))
