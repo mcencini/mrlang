@@ -2417,6 +2417,42 @@ def test_frames_of_their_own_pass_gradients_through_the_normal(of):
 
 
 @pytest.mark.parametrize("rank", [0, 3])
+def test_a_processor_convolves_at_once_within_half_of_the_budget(rank):
+    """Frequency sets one after another hold as much on a processor and take four
+    times as long; beyond half of the budget the samples are gridded."""
+    from mrlang import _runtime
+    from mrlang._call import extension
+
+    if _runtime.cpu_lines() is None or not hasattr(extension(), "gridded_on_host"):
+        pytest.skip("the libraries are not there")
+    g = torch.Generator().manual_seed(8)
+    n, frames = 64, 8
+    maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g)
+    basis = torch.randn(rank, frames, generator=g) if rank else None
+    x = torch.randn(*((rank,) if rank else ()), n, n, n, dtype=torch.complex64)
+    traj = (torch.rand(frames, n**3 // 2, 3, generator=g) - 0.5) * n
+    entries = rank * (rank + 1) // 2 or 1
+    stored = entries * 8 * n**3 * (2 if rank else 4)  # bfloat16 across coefficients
+
+    def normal(budget, **how):
+        with mr.memory(budget=budget):
+            return mr.Sense(maps, traj=traj, basis=basis, **how).N
+
+    def held(N):
+        kept = [getattr(f, "weights", None) for f in N._factors()]
+        return [k.numel() * k.element_size() for k in kept if k is not None]
+
+    N = normal(4 * stored)
+    assert stored in held(N)
+    assert stored in held(normal(stored, toeplitz=True))
+    if rank:  # an accuracy that bfloat16 does not have
+        assert 2 * stored in held(normal(None, toeplitz=True, psf_tolerance=1e-4))
+    tight = normal(stored)
+    assert any(isinstance(f, mr.NUFFT) for f in tight._factors())
+    assert rel(N(x), tight(x)) < 3e-3
+
+
+@pytest.mark.parametrize("rank", [0, 3])
 def test_a_volume_with_few_samples_is_gridded(rank):
     """By the predicted time, unless asked; and about as exact."""
     from mrlang._call import extension
