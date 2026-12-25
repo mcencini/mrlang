@@ -70,13 +70,15 @@ mrlang_limits limits(void)
 	return c.limits = mrlang_limits_of(major, minor);
 }
 
-/* Launches alike: a kind of pass, a length, a number of coefficients, and
- * the lines there are for each processor as a power of two.  From 64 on (four
- * blocks of sixteen, MRLANG_LINES_FULL) there is work for all and they count
- * as the same. */
-static unsigned long long launch_of(unsigned kind, unsigned P, unsigned count, unsigned fill)
+/* Launches alike: a kind of pass, a length, a number of coefficients, and the
+ * lines there are, or 0 where every processor has work for longer
+ * (MRLANG_LINES_FULL).  Of a small launch the number itself counts: 100 blocks
+ * on the 84 processors of an A40 leave some with two at once, which 512 threads
+ * have no registers for, where 84 blocks run fastest with 512.  Taken for the
+ * same they made flat images of 352 to 640 up to 18 % slower. */
+static unsigned long long launch_of(unsigned kind, unsigned P, unsigned count, unsigned few)
 {
-	return ((unsigned long long)kind << 48) | ((unsigned long long)count << 40) | ((unsigned long long)fill << 32) | P;
+	return ((unsigned long long)kind << 56) | ((unsigned long long)count << 48) | ((unsigned long long)few << 16) | P;
 }
 
 /* Those nobody has asked about, the oldest first. */
@@ -86,9 +88,9 @@ static std::vector<unsigned long long> wanted;
 static unsigned long long trying = 0;
 static bool tries = false;
 
-void trial(unsigned kind, unsigned P, unsigned count, unsigned fill, bool on)
+void trial(unsigned kind, unsigned P, unsigned count, unsigned few, bool on)
 {
-	trying = launch_of(kind, P, count, fill);
+	trying = launch_of(kind, P, count, few);
 	tries = on;
 }
 
@@ -103,13 +105,8 @@ Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines)
 	if ((0 != t.threads) || (0 != t.strided) || (0 != t.inner) || (0 != t.bare) || (0 != t.upto))
 		return Blocks{ 0, 0 };
 
-	const size_t each = lines / processors();
-	unsigned fill = 0;
-
-	while ((fill < MRLANG_LINES_FULL) && ((each >> (fill + 1)) > 0))
-		fill++;
-
-	const unsigned long long launch = launch_of(kind, P, count, fill);
+	const bool full = lines >= (size_t)MRLANG_LINES_FULL * processors();
+	const unsigned long long launch = launch_of(kind, P, count, full ? 0 : (unsigned)lines);
 	Card& c = card();
 	const auto known = c.best.find(launch);
 
@@ -336,7 +333,7 @@ extern "C" int mrlang_lines_tune(int what, int value)
 }
 
 /* A launch that ran by the rule and could be tried other ways: its kind, the
- * length, the coefficients and the filling, into `what`.  0: none. */
+ * length, the coefficients and the lines (0: more than enough), into `what`.  0: none. */
 extern "C" int mrlang_lines_wants(int* what)
 {
 	using mrlang_lines::wanted;
@@ -347,16 +344,16 @@ extern "C" int mrlang_lines_wants(int* what)
 	const unsigned long long launch = wanted.front();
 
 	wanted.erase(wanted.begin());
-	what[0] = (int)(launch >> 48);
-	what[1] = (int)(launch & 0xffffffffull);
-	what[2] = (int)((launch >> 40) & 0xff);
-	what[3] = (int)((launch >> 32) & 0xff);
+	what[0] = (int)(launch >> 56);
+	what[1] = (int)(launch & 0xffff);
+	what[2] = (int)((launch >> 48) & 0xff);
+	what[3] = (int)((launch >> 16) & 0xffffffffull);
 	return 1;
 }
 
 /* From now on such launches on the current card have these blocks (threads 0,
  * lines 0: the rule).  Returns 0, or 1 for blocks no card takes. */
-extern "C" int mrlang_lines_blocks(int kind, int P, int count, int fill, int threads, int lines)
+extern "C" int mrlang_lines_blocks(int kind, int P, int count, int few, int threads, int lines)
 {
 	using namespace mrlang_lines;
 
@@ -366,7 +363,7 @@ extern "C" int mrlang_lines_blocks(int kind, int P, int count, int fill, int thr
 	if ((PASS_MIXED != kind) && (0 != lines) && (shared_of((unsigned)P, (unsigned)lines) > MRLANG_LINES_SHARED))
 		return 1;
 
-	card().best[launch_of((unsigned)kind, (unsigned)P, (unsigned)count, (unsigned)fill)] = Blocks{ (unsigned)threads, (unsigned)lines };
+	card().best[launch_of((unsigned)kind, (unsigned)P, (unsigned)count, (unsigned)few)] = Blocks{ (unsigned)threads, (unsigned)lines };
 	return 0;
 }
 

@@ -133,9 +133,11 @@ there are for each processor. The rule in `lines.cuh` (`threads_for`, `tile_of`,
 `spread`) was read off an RTX 4060 and an A40. Now it is where the search starts:
 
 1. A pass asks `found()` (`support.cu`) for the blocks of its launch: its kind,
-   length, coefficients and the lines a processor has as a power of two. From 64
-   lines on they count as the same. An unknown launch runs by the rule and is
-   noted.
+   length, coefficients and lines. From 64 lines a processor on they count as the
+   same; below that the number itself counts. Taken by powers of two, as at first,
+   the trials ran 84 blocks where the image had 100 and found 512 threads best, of
+   which a processor of the A40 cannot hold two blocks: flat images of 352 to 640
+   lost up to 18 %. An unknown launch runs by the rule and is noted.
 2. After the kernel, `_choices.blocks` takes the notes. `mrlang_lines_try`
    (`trial.cu`) runs one such pass on zeros in the scratch memory the kernel has
    just used, so nothing is added to the peak. First the lines are chosen, then

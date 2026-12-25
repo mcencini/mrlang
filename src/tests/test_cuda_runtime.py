@@ -271,7 +271,7 @@ struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
 struct Blocks { unsigned threads, lines; };
 enum { PASS_STRIDED, PASS_INNER, PASS_MIXED };
-#define MRLANG_LINES_FULL 6
+#define MRLANG_LINES_FULL 64
 #define MRLANG_LINES_SHARED 49152
 Tune& tune(void);
 inline size_t shared_of(unsigned P, unsigned T) { return 8 * P * (T + 2); }
@@ -337,7 +337,7 @@ int main() {
       /* What suits one card is not taken for the other. */
       if (processors() != 10u * (device + 1)) return 8;
       if (found(0, 64, 1, 1000).threads != (round ? 64u * (device + 1) : 0u)) return 9;
-      mrlang_lines_blocks(0, 64, 1, device ? 5 : 6, 64 * (device + 1), 4);
+      mrlang_lines_blocks(0, 64, 1, device ? 1000 : 0, 64 * (device + 1), 4);
     }
   if (mrlang_lines_held_bytes() != 300) return 5;
   device = 0;

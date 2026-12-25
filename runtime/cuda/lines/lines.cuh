@@ -271,9 +271,9 @@ struct Blocks {
  * block to a row (its lines are the coefficients: only threads to choose). */
 enum { PASS_STRIDED = 0, PASS_INNER = 1, PASS_MIXED = 2 };
 
-/* The filling (log2 of the lines a processor has) from which on launches
- * count as the same. */
-#define MRLANG_LINES_FULL 6
+/* The lines for each processor from which on launches count as the same: four
+ * blocks of sixteen. */
+#define MRLANG_LINES_FULL 64
 
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
  * nx; a line's elements are S apart and a block's row (by) is O from the
@@ -934,7 +934,7 @@ inline unsigned spread(unsigned T, size_t lines, unsigned asked)
 Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines);
 
 /* While `on`, every launch is taken for this one (trial.cu). */
-void trial(unsigned kind, unsigned P, unsigned count, unsigned fill, bool on);
+void trial(unsigned kind, unsigned P, unsigned count, unsigned few, bool on);
 
 /* What the driver's compiler made of a kernel: the most threads a block may
  * have (a large kernel may take more registers than a full block has), and

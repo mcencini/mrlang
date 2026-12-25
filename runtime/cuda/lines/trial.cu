@@ -27,18 +27,21 @@ struct Tried {
  * data are the first scratch volume, which holds nothing between kernels
  * and has the room, as a launch as large has run.  1: no room, 4: the card
  * refused.  Needs nothing of the caller but the stream. */
-extern "C" int mrlang_lines_try(int kind, int P, int count, int fill)
+extern "C" int mrlang_lines_try(int kind, int P, int count, int few)
 {
 	using namespace mrlang_lines;
 
 	Length l;
 
-	if (!length_of((unsigned)P, &l) || (count < 1) || (fill < 0) || (fill > MRLANG_LINES_FULL))
+	if (!length_of((unsigned)P, &l) || (count < 1) || (few < 0))
 		return 1;
 
-	/* As many lines as the smallest launch that counts as this one. */
-	size_t rows = ((size_t)processors() << fill) / (size_t)count;
-	rows = (rows + 15) / 16 * 16;
+	/* As many lines as the launch, or as the smallest that is full. */
+	const size_t lines = (0 != few) ? (size_t)few : (size_t)MRLANG_LINES_FULL * processors();
+	const size_t rows = (0 != few) ? (lines / count) : ((lines / count + 15) / 16 * 16);
+
+	if (0 == rows)
+		return 1;
 
 	const size_t size = rows * count * P;
 	cplx* const v = (cplx*)scratch(0, sizeof(cplx) * size);
@@ -52,12 +55,12 @@ extern "C" int mrlang_lines_try(int kind, int P, int count, int fill)
 
 	bool ok = false;
 
-	trial((unsigned)kind, (unsigned)P, (unsigned)count, (unsigned)fill, true);
+	trial((unsigned)kind, (unsigned)P, (unsigned)count, (unsigned)few, true);
 
 	if (PASS_STRIDED == kind) {
 
 		/* Lines across a volume's first axis, as the first pass has them. */
-		const size_t by = (rows < 256) ? 1 : (rows / 256), nx = rows / by;
+		const size_t by = (0 != few) ? 1 : (rows / 256 + (rows < 256)), nx = rows / by;
 		Geom m = { nx, nx * by, nx, nx * by, nx, (unsigned)P, (unsigned)P, 0, 0, 0 };
 
 		ok = pass(m, l, Plain{ v, v }, s, by, true);
