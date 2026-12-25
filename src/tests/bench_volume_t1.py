@@ -99,16 +99,17 @@ def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
     found = nlinv(
         y[:, -late:].flatten(1), spatial, traj[-late:].flatten(0, 1), iters=14
     )
-    # The unknowns behind these coils, from maps on the small grid.
-    small = tuple(found.image.shape)
-    maps = mr.kernels_to_maps(found.kernels, small, oversampling=found.oversampling)
+    # The unknowns behind these coils, from maps on a grid that holds their block.
+    block = [n + n % 2 for n in G.smooth.ishape[1:]]
+    grid = [max(m, n) for m, n in zip(found.image.shape, block, strict=True)]
+    maps = mr.kernels_to_maps(found.kernels, grid, oversampling=found.oversampling)
     maps /= maps.abs().square().sum(0).sqrt()
-    a = [880 * (m / n) ** 2 for m, n in zip(small, spatial, strict=True)]
-    W = mr.SmoothMaps(COILS, small, a, device=y.device)
-    grown = math.prod(spatial) / math.prod(small)
+    a = [880 * (m / n) ** 2 for m, n in zip(grid, spatial, strict=True)]
+    W = mr.SmoothMaps(COILS, grid, a, device=y.device)
+    grown = math.prod(spatial) / math.prod(grid)
     coils = mr.cg(W.N, W.H(maps), iters=100, lam=1e-6) * grown**0.5
     # The image between the points of the small grid.
-    small, wide = (mr.FFT(n, axes=(0, 1, 2)) for n in (small, spatial))
+    small, wide = (mr.FFT(n, axes=(0, 1, 2)) for n in (found.image.shape, spatial))
     image = wide.H(mr.Resize(spatial, small.oshape)(small(found.image)))
     A, there, back = mr.NUFFT(traj[-1], (1, *spatial)), 0.0, 0.0
     for c, d in zip(coils, y[:, -1], strict=True):
