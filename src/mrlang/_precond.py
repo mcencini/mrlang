@@ -30,6 +30,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Pad,
+    Ramp,
     RealPart,
     _product,
 )
@@ -155,10 +156,12 @@ class Circulant:
         maps = last if isinstance(last, Coils | CoilKernels) else None
         inside = N if maps is None else _between(maps, N)
         rest = [] if inside is None else _terms(inside)[0][1]._factors()
-        plain = Pad, FFT, Diagonal, Mix  # and nothing laid out anew
+        from ._nufft import _Ramp
+
+        plain = Pad, FFT, Diagonal, Mix, Ramp  # and nothing laid out anew
         if not rest or not all(issubclass(_type(f), plain) for f in rest):
             return None
-        if len(_terms(N)) == 1 and _type(rest[-1]) not in (Pad, FFT):
+        if _type(rest[-1]) not in (Pad, FFT, Ramp, _Ramp):
             return None  # a phase in the image, such as off-resonance
         shape = tuple(N.ishape)
         ndim = _spatial_axes(rest)

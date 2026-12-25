@@ -118,7 +118,8 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
-On an A40 at be7d988, `bench/layers.py cuda 192`, eight steps; training is milliseconds
+On an A40, `bench/layers.py cuda 192`, eight steps; the two ADMM rows with
+differences at 192^3 at 99ad8ee, the rest at be7d988 and the same since; training is milliseconds
 and the peak on the card beside what was held before:
 
 | | PyTorch: forward | training | peak | C++: forward | training | peak |
@@ -133,8 +134,8 @@ and the peak on the card beside what was held before:
 | 192^3, 4 coils: IST, L1 | 75.5 | 152 | 1325 | 62.6 | 129 | 298 |
 | FISTA, L1 | 81.4 | 162 | 1379 | 65.4 | 134 | 352 |
 | ADMM, L1 | 482 | 848 | 1433 | 343 | 684 | 460 |
-| ADMM, total variation | 596 | 1076 | 2540 | 369 | 753 | 1053 |
-| ADMM, total generalized variation | 1660 | 6494 | 7454 | 536 | 1183 | 3322 |
+| ADMM, total variation | 596 | 1076 | 2540 | 347 | 737 | 1054 |
+| ADMM, total generalized variation | 1660 | 6493 | 7455 | 429 | 1079 | 3322 |
 | PRIDU, total variation | 121 | 267 | 2783 | 86.8 | 206 | 1161 |
 | PRIDU, total generalized variation | 443 | 1878 | 7292 | 152 | 408 | 2836 |
 
@@ -785,16 +786,17 @@ day when the machine was slower: total variation 6.5 to 5.8 s and 192 to 138 MiB
 generalized one 8.1 to 6.8 s and 455 to 267 MiB. With both `w` in half precision they
 take 118 and 206 MiB in the same time, and the image changes by 1e-5.
 
-On an A40 at d35af46, before that, one solve in a new process. The first of them, total
-variation at 24 x 192^2, paid about 0.65 s for waking the card: right after another
-process it takes 0.41 s:
+On an A40, 200 steps, one solve, before that (d35af46) and with it (99ad8ee):
 
-| | 24 x 192^2 | 40 x 320^2 |
-|---|---|---|
-| total variation | 1.08 s, 49 MiB | 2.27 s, 224 MiB |
-| total generalized variation | 0.44 s, 110 MiB | 1.57 s, 505 MiB |
-| infimal convolution, total variation | 0.69 s, 184 MiB | 2.06 s, 786 MiB |
-| infimal convolution, generalized | 0.79 s, 447 MiB | 2.54 s, 2006 MiB |
+| | 24 x 192^2, before | after | 40 x 320^2, before | after |
+|---|---|---|---|---|
+| total variation | 0.41 s, 49 MiB | 0.42 s, 39 MiB | 2.27 s, 224 MiB | |
+| total generalized variation | 0.44 s, 110 MiB | 0.44 s, 79 MiB | 1.57 s, 505 MiB | |
+| infimal convolution, total variation | 0.69 s, 184 MiB | 0.66 s, 109 MiB | 2.06 s, 786 MiB | 1.94 s, 532 MiB (438 with halves) |
+| infimal convolution, generalized | 0.79 s, 447 MiB | 0.72 s, 197 MiB | 2.54 s, 2006 MiB | 2.22 s, 845 MiB |
+
+The one with halves at 40 x 320^2 took 2.50 s, the first run after a pause of the card,
+and was not repeated.
 
 ## Gauss-Newton
 
@@ -902,9 +904,10 @@ largest eigenvalue:
 | 16 spiral arms, the same | 424 (8) | 94 (7) |
 
 `mr.ADMMBlock` takes 2 inner steps by default with a preconditioner instead of 10, for
-the same image in every iteration; `mr.admm` ends them by the rule below. Making the preconditioner took 25 ms (285 with 4
-coefficients). It holds 4 bytes per voxel (`4 K (K + 1) / 2` with `K` coefficients and
-a real basis, 8 for a complex one), as much again during a solve, and one more image.
+the same image in every iteration; `mr.admm` ends them by the rule below. It holds 4 bytes
+per voxel (`4 K (K + 1) / 2` with `K` coefficients and a real basis, 8 for a complex
+one), and as much again during a solve where `rho` may change. The preconditioned
+residual takes the place of the product `K p`, which nobody reads by then.
 
 Cartesian data, 128 x 128, 25 to 30 % sampled: no gain for `cg`, up to twice the error
 after the same number of steps; `admm` with 2 inner steps about twice as fast for `rho`
@@ -997,6 +1000,59 @@ entries shrunk together by the square root of their number, blocks by their weig
 the square root of their entries. Several priors take the geometric mean. A denoiser or a
 constraint has no threshold, and gets 0.5. `mr.ADMMBlock` keeps 0.5, since `rho` is a
 parameter of a network there.
+
+## Time to the same accuracy
+
+`bench/accuracy.py`: the same problem in mrlang and in bartorch (BART's solvers), 128 x
+128, 8 coils, four CPU cores. The distance is to mrlang's converged image, from which
+bartorch's is 1e-6 to 3e-4 away (but for low rank). Milliseconds to 1, 0.3 and 0.1 %, and the peak of memory
+beside the data. A `>` is the last run that was tried, not there yet after about 1.5 s. The
+radial data have 32 spokes, and with a basis 4 for each of 48 frames, of which 4
+coefficients are solved for.
+
+| | bartorch | mrlang |
+|---|---|---|
+| CG, Cartesian | 79, 105, 137, 1 MiB | 12, 16, 21, 1 MiB |
+| 4 coefficients | 239, 472, 891, 8 MiB | 47, 102, 153, 4 MiB; circulant 32, 49, 55, 6 MiB |
+| radial | 295, 574, 527, 1 MiB | 67, 98, 116, 2 MiB; circulant 30, 34, 43, 2 MiB |
+| radial, 4 coefficients | > 1664, 7 MiB | 460, 642, 635, 8 MiB; circulant 180, 162, 213, 10 MiB |
+| FISTA, wavelet, Cartesian | 233, 368, 608, 1 MiB | 29, 48, 68, 2 MiB |
+| 4 coefficients | 581, 725, 809, 8 MiB | 67, 93, 139, 5 MiB |
+| radial | 684, 1234, > 1615, 2 MiB | 125, 237, 364, 2 MiB |
+| radial, 4 coefficients | > 2513, 7 MiB | 1377, > 1583, 8 MiB |
+| FISTA, low rank, 4 coefficients | > 2315, 8 MiB | 54, 72, 95, 5 MiB |
+| radial, 4 coefficients | > 2697, 8 MiB | 516, 858, 1322, 7 MiB |
+
+ADMM, bartorch with BART's `rho` of 0.5 and with the one that mrlang finds:
+
+| | bartorch, 0.5 | bartorch, our `rho` | mrlang |
+|---|---|---|---|
+| total variation, Cartesian | 1090, > 1618 | 230, 291, 525, 5 MiB | 21, 38, 67, 1 MiB |
+| 4 coefficients | > 1812 | 451, 840, 1225, 19 MiB | 51, 113, 191, 9 MiB |
+| radial | > 1549 | 837, > 1528, 6 MiB | 88, 117, 427, 4 MiB |
+| radial, 4 coefficients | > 1859 | > 1574, 17 MiB | 482, 614, 870, 13 MiB |
+| generalized variation, Cartesian | > 1714 | 453, > 3346, 13 MiB | 40, 87, 216, 2 MiB |
+| 4 coefficients | > 1615 | 1265, 2216, 36 MiB | 58, 155, 364, 10 MiB |
+| radial | > 1962 | 1287, > 1521, 13 MiB | 153, 513, 1265, 4 MiB |
+| radial, 4 coefficients | > 1918 | > 1766, 35 MiB | 661, 1194, > 1506, 15 MiB |
+| wavelet, Cartesian | 1660, > 1660 | 341, 1040, > 1656, 4 MiB | 28, 57, 110, 2 MiB |
+| 4 coefficients | 633, 1331, > 1642 | 598, 989, > 1684, 14 MiB | 80, 140, 335, 9 MiB |
+| radial | > 1528 | 1256, > 1706, 3 MiB | 106, 69, 104, 4 MiB |
+| radial, 4 coefficients | > 2432 | > 1819, 13 MiB | 397, 1241, > 1509, 13 MiB |
+| low rank, 4 coefficients | > 2481 | > 2266, 15 MiB | 57, 152, 284, 9 MiB |
+| radial, 4 coefficients | > 1537 | > 1945, 16 MiB | 286, 400, 569, 13 MiB |
+
+What makes the difference:
+
+- FISTA takes the same number of iterations in both (45, 80, 140 on Cartesian wavelets):
+  all of it is time per iteration.
+- CG takes the same number without a preconditioner; the circulant cuts them to a half or
+  a third off the grid and with a basis.
+- For ADMM it is `rho` first, then the end of the linear solves, then the
+  preconditioner.
+- The low-rank rows of bartorch say little about its speed: BART skips blocks by a
+  product without a conjugate, which zeroes some complex ones, and so ends elsewhere.
+- The times differ by up to a third from run to run on this machine.
 
 ## References
 

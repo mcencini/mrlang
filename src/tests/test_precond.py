@@ -459,10 +459,12 @@ def test_admm_makes_it_from_the_normal_operator(name, sets, monkeypatch):
     assert _precond.chosen(N, like, "cpu", 3) is None  # too few iterations
 
 
-@pytest.mark.parametrize("name", ["frames", "items", "two bases"])
+@pytest.mark.parametrize("name", ["frames", "items", "two bases", "segments"])
 def test_admm_makes_none_where_it_does_not_help_or_fit(name, monkeypatch):
     monkeypatch.setattr(_precond, "_SMALL", 0)
-    A = ENCODINGS[name]()
+    A = ENCODINGS.get(name, ENCODINGS["radial"])()
+    if name == "segments":  # phases in the image: no shift leaves it as it is
+        A = mr.Segmented(A, random(2, 1, 20), random(2, 6, 5))
     like = torch.zeros(A.ishape, dtype=torch.complex64)
     assert _precond.chosen(A.N, like, "cpu", 30) is None
 
