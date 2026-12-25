@@ -849,9 +849,9 @@ __device__ void odd_any(cx *tile, int Q, int P, int L, int M, const cx *tw, int 
   cplx *const lines = reinterpret_cast<cplx *>(tile);
   const cplx *const table = reinterpret_cast<const cplx *>(tw);
   if (SIGN < 0)
-    mrlang_lines::odd_forward<0>(lines, Q, Q, P, L, M, table, P, 0, tid, threads);
+    mrlang_lines::odd_forward<0>(lines, Q, Q, P, L, M, table, P, tid, threads);
   else
-    mrlang_lines::odd_inverse<0>(lines, Q, Q, P, L, M, table, P, 0, tid, threads);
+    mrlang_lines::odd_inverse<0>(lines, Q, Q, P, L, M, table, P, tid, threads);
 }
 
 /// `forward` and `inverse` of lines/transform.h, with these stages.
@@ -867,13 +867,13 @@ ONCE void forward(cx *tile, int Q, Length l, const cx *tw, int tid, int threads)
       MRLANG_SYNC();
     }
   }
-  mrlang_lines::power_forward(lines, Q, Q, P, l.log2, table, P, 0, tid, threads);
+  mrlang_lines::power_forward(lines, Q, Q, P, l.log2, table, P, tid, threads);
 }
 ONCE void inverse(cx *tile, int Q, Length l, const cx *tw, int tid, int threads) {
   const int P = int(l.P), outer = int(l.outer), odd = int(l.odd);
   cplx *const lines = reinterpret_cast<cplx *>(tile);
   const cplx *const table = reinterpret_cast<const cplx *>(tw);
-  mrlang_lines::power_inverse(lines, Q, Q, P, l.log2, table, P, 0, tid, threads);
+  mrlang_lines::power_inverse(lines, Q, Q, P, l.log2, table, P, tid, threads);
   if (odd > 1) {
     if (outer != odd) {
       odd_any<1>(tile, Q, P, P / outer, odd / outer, tw, tid, threads);

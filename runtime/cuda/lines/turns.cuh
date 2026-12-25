@@ -418,7 +418,9 @@ template <bool In, bool Out, class Op>
 MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool first, bool last, Length l, const cplx* table,
 		unsigned T, cplx* smem, size_t block, unsigned tid, unsigned nthreads)
 {
-	const unsigned P = l.P, Q = T + 1;
+	const unsigned P = l.P;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const unsigned nx = (unsigned)op.n[2], ny = (unsigned)op.n[1], nz = (unsigned)op.n[0];
 	const bool inner = (2 == leg.axis);
 	cplx* tile = staged(smem, table, l, tid, nthreads);
@@ -474,7 +476,7 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, P, tid, nthreads);
+	forward(tile, Q, T, l, turns, P, tid, nthreads);
 
 	float lo = 0.f, hi = 0.f, moved = 0.f;
 
@@ -503,7 +505,7 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 	}
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, P, tid, nthreads);
+	inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
 	const float scale = 1.f / (float)P;
 

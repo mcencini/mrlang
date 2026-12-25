@@ -123,7 +123,9 @@ template <unsigned B, unsigned M, class Map>
 MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, const Map& map, unsigned T, cplx* smem,
 		size_t bx, unsigned row, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1, L = f.along;
+	const unsigned L = f.along;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const size_t x0 = bx * T;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
@@ -199,7 +201,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 			}
 
 			MRLANG_SYNC();
-			forward(tile, Q, T, l, smem, f.P, tid, nthreads);
+			forward(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 			MRLANG_FOLD_EACH {
 
@@ -233,7 +235,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 			}
 
 			MRLANG_SYNC();
-			inverse(tile, Q, T, l, smem, f.P, tid, nthreads);
+			inverse(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 			MRLANG_FOLD_EACH {
 
@@ -433,7 +435,9 @@ MRLANG_DEVICE double scatter_at(const Folded& f, const Map& map, const cplx* sum
 MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cplx* sums, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1, L = f.along;
+	const unsigned L = f.along;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const size_t S = L ? f.nx : f.rows * f.nx, x0 = bx * T;
 	const size_t coil = by / f.rows, row = by % f.rows;
 	cplx* const line = sums + coil * f.rows * f.P * f.nx + row * (L ? f.P * f.nx : f.nx) + x0;
@@ -447,7 +451,7 @@ MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cpl
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, f.P, tid, nthreads);
+	forward(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 	if (nullptr != f.weights) {
 
@@ -466,7 +470,7 @@ MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cpl
 		MRLANG_SYNC();
 	}
 
-	inverse(tile, Q, T, l, smem, f.P, tid, nthreads);
+	inverse(tile, Q, T, l, turns, f.P, tid, nthreads);
 
 	for (unsigned k = tid; k < f.P * T; k += nthreads) {
 
