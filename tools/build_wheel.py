@@ -10,7 +10,9 @@ lands in dist/.  Needs ``pip install build wheel``.
 Where LIBDIR hold libraries for NVIDIA cards (``*_cuda.so``), they go into a
 second wheel, mrlang-cuda (src/cuda/), which ``mrlang[cuda]`` installs, and the
 generated line kernels into a third, mrlang-cuda-lines (src/cuda_lines/), which
-that brings: one wheel with everything is larger than PyPI takes.
+that brings: one wheel with everything is larger than PyPI takes.  A library of more
+than half that goes in packed (mrlang/_packed.py): its kernels repeat each other over
+longer distances than a wheel's own compression sees.
 """
 
 from __future__ import annotations
@@ -139,15 +141,16 @@ def main() -> None:
                 # Import libraries (.lib) only serve to link; they stay out.
                 packed = path.with_name(path.name + ".xz").is_file()
                 if path.name.endswith("_cuda.so") and not packed:
-                    lines = path.name.startswith(LINES)
-                    shutil.copy(path, cards[lines] / path.name)
+                    folder = cards[path.name.startswith(LINES)]
+                    if path.stat().st_size > LIMIT // 2:
+                        with path.open("rb") as source:
+                            with lzma.open(folder / f"{path.name}.xz", "wb") as target:
+                                shutil.copyfileobj(source, target)
+                    else:
+                        shutil.copy(path, folder / path.name)
                 elif path.name.endswith("_cuda.so.xz"):  # of a checkout
-                    lines = path.name.startswith(LINES)
-                    # Always from the packed one: a library beside it may be older.
-                    with lzma.open(path) as source:
-                        library = cards[lines] / path.with_suffix("").name
-                        with library.open("wb") as target:
-                            shutil.copyfileobj(source, target)
+                    # Always the packed one: a library beside it may be older.
+                    shutil.copy(path, cards[path.name.startswith(LINES)] / path.name)
                 elif path.suffix == suffix and not packed:
                     shutil.copy(path, kernels / path.name)
                 elif path.name.startswith("LICENSE"):

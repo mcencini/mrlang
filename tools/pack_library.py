@@ -2,8 +2,8 @@
 
     python tools/pack_library.py src/mrlang/_kernels/lines_cuda.so
 
-writes lines_cuda.so.xz beside it.  A checkout unpacks it at first use
-(``mrlang._packed``); wheels hold the library itself."""
+writes lines_cuda.so.xz beside it.  A checkout, or an installed wheel, unpacks it at
+first use (``mrlang._packed``)."""
 
 import lzma
 import pathlib

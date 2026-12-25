@@ -1,5 +1,5 @@
-"""Libraries that the repository keeps packed, as ``<library>.xz``: over GitHub's
-100 MB a file (tools/pack_library.py).  Wheels hold the libraries themselves.
+"""Libraries that the repository and the wheels keep packed, as ``<library>.xz``: over
+the 100 MB a file of GitHub and PyPI (tools/pack_library.py).
 
 Which packed file a library belongs to is written beside it, in ``<library>.from``:
 times say nothing, as a copied folder gives an old library a new one.  Without
