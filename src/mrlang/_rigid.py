@@ -1759,21 +1759,27 @@ class _TurnedNormal(LinearOperator):
             torch.polar(torch.ones(n, device=device), -math.pi / n * _count(n, device))
             for n in grid
         ]
+        moved = torch.empty((2, *grid), dtype=torch.complex64, device=device)
         one, other = torch.empty((2, *grid), dtype=torch.complex64, device=device)
-        for c in range(scan.maps.shape[0]):
-            sens = scan._map(c)
-            for shift in itertools.product((0, 1), repeat=3):
-                for v, into in ((x, one), (g, other)):
+        part = torch.empty(grid, device=device)
+        for shift in itertools.product((0, 1), repeat=3):
+            # On the image and not on every coil's.
+            for v, into in zip((x, g), moved, strict=True):
+                into.copy_(v)
+                for d, by in enumerate(shift):
+                    if by:
+                        into *= half[d].reshape(-1, *[1] * (2 - d))
+            part.zero_()
+            for c in range(scan.maps.shape[0]):
+                sens = scan._map(c)
+                for v, into in zip(moved, (one, other), strict=True):
                     torch.mul(sens, v, out=into)
-                    for d, moved in enumerate(shift):
-                        if moved:
-                            into *= half[d].reshape(-1, *[1] * (2 - d))
                     torch.fft.fftn(into, out=into)
-                at = tuple(slice(moved, None, 2) for moved in shift)
                 # Re conj(a) b, as real products.
                 a, b = torch.view_as_real(one), torch.view_as_real(other)
-                total[at] += a.mul_(b).sum(-1)
-        del one, other, a, b
+                part.addcmul_(a[..., 0], b[..., 0]).addcmul_(a[..., 1], b[..., 1])
+            total[tuple(slice(by, None, 2) for by in shift)] = part
+        del one, other, a, b, moved, part
         # Lag n is empty: the images are n wide.
         lags = torch.fft.rfftn(total)
         del total
