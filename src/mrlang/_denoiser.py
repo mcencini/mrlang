@@ -512,6 +512,18 @@ class Denoiser(nn.Module):
         other._order = None if order == tuple(range(len(order))) else order
         return other
 
+    def _stacks(self, rank: int) -> bool:
+        """Whether the first axis of images of ``rank`` axes is one of a stack, whose
+        images it takes one by one."""
+        inside = self.spatial + int(self.frames) + self.channels
+        first = 0 if self._order is None else self._order[0]
+        return first < rank - inside and self._images_apart()
+
+    def _images_apart(self) -> bool:
+        """Whether what one image of a stack becomes does not depend on others."""
+        norms = nn.modules.batchnorm._BatchNorm
+        return not any(isinstance(m, norms) and m.training for m in self.net.modules())
+
     def _back(self, x: torch.Tensor) -> torch.Tensor:
         """An image in the order of ``moved`` seen in the network's own."""
         if x.dim() != len(self._order):

@@ -1129,3 +1129,27 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
         net = mr.Unrolled(block(True), 6)
         assert net._whole(A.N, b, None) is not None
         assert rel(net(A.N, b), mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
+
+
+@pytest.mark.parametrize("places", ["0", "8"])
+@pytest.mark.parametrize("kind", ["admm", "fista", "unrolled"])
+def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch):
+    """Along the readout, which is an axis of a stack for it: a few planes go
+    through all iterations before the next ones."""
+    A, b = large()
+    monkeypatch.setenv("MRLANG_PLACES", places)
+    net = torch.nn.Conv2d(2, 2, 3, padding=1)
+    torch.nn.init.normal_(net.weight, std=0.1)
+    denoiser = mr.Denoiser(net, patch=16, spatial=2, dtype=None, device="cpu", seed=4)
+    prior = P.ImplicitPrior(denoiser)
+    how = {"rho": 0.5, "cg_iters": 25}
+    solve = {
+        "admm": lambda: mr.admm(A.N, b, prior, iters=3, **how),
+        "fista": lambda: mr.fista(A.N, b, prior, step=0.5, iters=4),
+        "unrolled": lambda: mr.Unrolled(mr.ADMMBlock(prior, **how), 3)(A.N, b),
+    }[kind]
+    with torch.no_grad():
+        got = solve()
+        monkeypatch.setattr(mr.Denoiser, "_stacks", lambda *_: False)
+        denoiser._generator.manual_seed(4)
+        assert rel(got, solve()) < 3e-4

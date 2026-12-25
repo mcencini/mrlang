@@ -33,6 +33,7 @@ import torch
 from . import _items, _layout, _native, _stream
 from ._apply import _leading
 from ._call import extension
+from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
 
 #: Applications from which one more pass over the maps is nothing.
@@ -68,8 +69,14 @@ def _axes(prior) -> tuple[int, ...] | None:
 def _apart(prior, rank: int) -> bool:
     """Whether a prior, moved, leaves the places along the first axis of an
     image of ``rank`` axes apart."""
+    from . import priors
+
     if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
         return True
+    if type(prior) is priors.ImplicitPrior:  # a network over flat images
+        denoiser = prior.denoiser
+        known = isinstance(denoiser, Denoiser) and not denoiser._forward_hooks
+        return known and prior._transform is None and denoiser._stacks(rank)
     axes = _axes(prior)
     return axes is not None and all(a % rank for a in axes)
 
@@ -94,7 +101,9 @@ def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
 def replay(priors: Sequence) -> Callable[[], None]:
     """Sets the random shifts of the priors back to where they are now: they are
     those of one run, for every part and image."""
-    made = [getattr(p, "_generator", None) for p in priors]
+    made = [
+        getattr(getattr(p, "denoiser", p), "_generator", None) for p in priors
+    ]  # fmt: skip
     drawn = [(g, g.get_state()) for g in made if g is not None]
 
     def back() -> None:
