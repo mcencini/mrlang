@@ -170,7 +170,8 @@ struct Cut {
                             })->axes;
       const Shape images(longer.begin(), longer.end() - d);
       return entries(images) *
-             cost::between({n.end() - d, n.end()}, {longer.end() - d, longer.end()}, false);
+             cost::between({n.end() - d, n.end()}, {longer.end() - d, longer.end()}, false,
+                           entries(images));
     }
     std::size_t filled = 0;
     for (std::size_t a = 0; a < n.size(); ++a)

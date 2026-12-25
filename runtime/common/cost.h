@@ -38,16 +38,24 @@ inline void alike(std::size_t a, std::size_t b) {
 
 // --- memory -------------------------------------------------------------------------
 
-/// Bytes a line kernel keeps between its passes for one volume: the volume after the
-/// pass along the first axis and, of three where the second one gets longer, a quarter
-/// of the one after that (the inner passes go a slab of the first axis at a time:
-/// lines.cuh, `slabs()`, four).  On the host only the first of them is a volume; the
-/// inner axes go a plane at a time.
-inline int64_t between(const Shape &spatial, const Shape &lengths, bool host) {
+/// Slabs of the first axis in which a card takes the inner passes of a volume of
+/// `bytes` (lines.cuh, `slabs`): four, but one where the whole is no more than 64 MiB,
+/// as launches cost more than they save there (A40, 128^3, one coefficient, 4 coils:
+/// 5.3 ms with four, 4.7 with one).
+constexpr int64_t inner_slabs(int64_t bytes) { return bytes <= (int64_t(64) << 20) ? 1 : 4; }
+
+/// Bytes a line kernel keeps between its passes for each of `images` volumes: the
+/// volume after the pass along the first axis and, of three where the second one gets
+/// longer, a slab of the one after that.  On the host only the first of them is a
+/// volume; the inner axes go a plane at a time.
+inline int64_t between(const Shape &spatial, const Shape &lengths, bool host,
+                       int64_t images = 1) {
   alike(spatial.size(), lengths.size());
   int64_t held = lengths.at(0) * (entries(spatial) / spatial[0]);
-  if (spatial.size() == 3 && lengths[1] != spatial[1] && !host)
-    held += held / spatial[1] * lengths[1] / 4;
+  if (spatial.size() == 3 && lengths[1] != spatial[1] && !host) {
+    const int64_t inner = held / spatial[1] * lengths[1];
+    held += inner / inner_slabs(COMPLEX * images * inner);
+  }
   return COMPLEX * held;
 }
 
@@ -60,7 +68,7 @@ inline int64_t triangle(int64_t rank) { return rank * (rank + 1) / 2; }
 inline int64_t shared(const Shape &spatial, int64_t rank, bool real, int64_t storage, bool host,
                       const Shape &lengths) {
   const int64_t function = triangle(rank) * entries(lengths) * (real ? storage : COMPLEX);
-  return function + rank * between(spatial, lengths, host);
+  return function + rank * between(spatial, lengths, host, rank);
 }
 
 /// Bytes bartorch's schedule holds on the device for one coil (nufft_finufft.c,

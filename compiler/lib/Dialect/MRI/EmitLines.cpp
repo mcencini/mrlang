@@ -2212,7 +2212,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // kernel held (A40, 192^3, rank 4: 864 MiB of 3.1 GiB).
     if (d == 3)
       os << "#ifdef MRLANG_LINES_LIBRARY\n\tconst unsigned zs = r.P[0];\n#else\n"
-         << "\tconst unsigned zs = (B == A) ? r.P[0] : (r.P[0] + slabs() - 1) / slabs();\n#endif\n"
+         << "\tconst unsigned zs = (B == A) ? r.P[0] : (r.P[0] + slabs(B * count) - 1) / slabs(B * count);\n#endif\n"
          << "\tconst size_t Bs = (size_t)zs * r.P[1] * r.n[2];\n";
     else
       os << "\tconst unsigned zs = r.P[0];\n\tconst size_t Bs = B;\n";

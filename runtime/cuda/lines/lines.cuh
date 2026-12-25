@@ -121,9 +121,16 @@ inline bool queried(void) { return 0 != query(); }
  * 4: along y back, 5: along z back) is left out. */
 inline bool until(unsigned k) { return (0 != tune().upto) && (tune().upto < k); }
 
-/* Slabs of the first axis the inner passes are taken in: the volume between
- * them is one slab's. */
-inline unsigned slabs(void) { return (0 != tune().slabs) ? tune().slabs : 4; }
+/* Slabs of the first axis the inner passes are taken in, for `held` values in the
+ * volume between them, which is then one slab's.  The planner counts with the same
+ * rule (cost.h, `inner_slabs`). */
+inline unsigned slabs(size_t held)
+{
+	if (0 != tune().slabs)
+		return tune().slabs;
+
+	return (sizeof(cplx) * held <= ((size_t)64 << 20)) ? 1 : 4;
+}
 
 /* Whether a kernel adds its answer to what the output holds. */
 inline bool keeps(void)
@@ -242,7 +249,7 @@ inline unsigned tile_for(unsigned P, unsigned asked)
 
 inline unsigned row_tile_for(unsigned P, unsigned asked)
 {
-	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : row_tile_of(P);
+	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : ((row_tile_of(P) < 4) ? row_tile_of(P) : 4);
 }
 
 /* What the blocks of a pass hold: threads, and lines side by side. */
@@ -319,6 +326,25 @@ MRLANG_DEVICE unsigned place(Length l, unsigned e, unsigned centred)
 MRLANG_DEVICE unsigned spot_of(Length l, unsigned f, unsigned centred)
 {
 	return spot(l, centred ? (f + l.P / 2) % l.P : f);
+}
+
+/* The k-th frequency that is visited by threads k = 0, 1, ...  Neighbours in the
+ * function lie P / 32 or more apart in the tile where P is a power of two (`spot`),
+ * for all 32 threads of a warp in one bank of the shared memory, which serves them
+ * one after the other.  So they take frequencies far apart, whose places are
+ * neighbours; the function's neighbours are read by other warps of the block, from
+ * the cache.  A40, one coefficient, the innermost pass, ms: 128^3 2.11 to 1.61,
+ * 256^3 15.6 to 13.6; rank 4, 192^3 29.3 to 23.4, 256^3 34.3 to 27.1.  Eight, four
+ * or two neighbours to a warp lie between the two. */
+MRLANG_DEVICE unsigned visited(unsigned k, unsigned P)
+{
+#if defined(MRLANG_LINES_DX) || defined(MRLANG_LINES_LIBRARY)
+	return k;	/* the frequencies lie in their natural order */
+#else
+	const unsigned even = P & (0u - P), warp = (even < 32) ? even : 32;
+
+	return (k % warp) * (P / warp) + k / warp;
+#endif
 }
 
 MRLANG_DEVICE size_t natural(const Outer& o, size_t row)
@@ -434,6 +460,64 @@ struct Stored {
 	MRLANG_DEVICE void set(unsigned c, unsigned e, cplx v) const { function(c, e, v); }
 };
 
+/* The places a thread has of a tile whose rows are `width` wide, k = row * width
+ * + col for k = tid, tid + nthreads, ...: a step to the next without a division,
+ * which a width that is no power of two (the length of a line) takes at every
+ * value. */
+struct Walk {
+
+	unsigned row, col, width, down, over;
+
+	MRLANG_DEVICE Walk(unsigned w, unsigned tid, unsigned nthreads)
+		: row(tid / w), col(tid % w), width(w), down(nthreads / w), over(nthreads % w) {}
+
+	MRLANG_DEVICE void next(void)
+	{
+		row += down;
+		col += over;
+
+		if (col >= width) {
+
+			col -= width;
+			row++;
+		}
+	}
+};
+
+/* How many values a thread asks the card's memory for before it needs the first
+ * (A40, 256^3, the innermost pass: 16.5 ms with 1, 15.9 with 2, 15.8 with 4 and 8). */
+#define MRLANG_AHEAD 4
+
+/* get(row, col) of the first `rows` rows of a tile, then put(row, col, value), some
+ * ahead. */
+template <class Get, class Put>
+MRLANG_DEVICE void ahead(unsigned rows, unsigned width, unsigned tid, unsigned nthreads, Get get, Put put)
+{
+	for (Walk w(width, tid, nthreads); w.row < rows; ) {
+
+		cplx v[MRLANG_AHEAD];
+		Walk back = w;
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < MRLANG_AHEAD; i++) {
+
+			if (w.row < rows)
+				v[i] = get(w.row, w.col);
+
+			w.next();
+		}
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < MRLANG_AHEAD; i++) {
+
+			if (back.row < rows)
+				put(back.row, back.col, v[i]);
+
+			back.next();
+		}
+	}
+}
+
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
  * transform, write the first `n_out` -- `op.store(g, v)`. */
 template <class Op, class L>
@@ -488,15 +572,13 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 	}
 #endif
 
-	for (unsigned k = tid; k < filled * T; k += nthreads) {
-
-		unsigned c, j;
-		split(k, T, &c, &j);
+	ahead(filled, T, tid, nthreads, [&](unsigned j, unsigned c) {
 
 		const unsigned from = m.gather ? order(l, j) : j;
 
-		tile[(size_t)j * Q + c] = (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
-	}
+		return (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
+
+	}, [&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
 
@@ -517,12 +599,9 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
 	}
 
-	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
+	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
 
-		unsigned c, j;
-		split(k, T, &c, &j);
-
-		const unsigned to = m.scatter ? order(l, j) : j;
+		const unsigned c = w.col, j = w.row, to = m.scatter ? order(l, j) : j;
 
 		if (x0 + c < m.nx)
 			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
@@ -542,18 +621,15 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
-	for (unsigned c = 0; c < T; c++) {
+	/* The side of the image is read or written as it lies in memory, that of the
+	 * frequencies as `visited` has them. */
+	for (unsigned k = tid; k < P; k += nthreads) {
 
-		const size_t row = bx * T + c;
-		const bool live = row < rows;
+		const unsigned j = fwd ? k : visited(k, P);
+		cplx* at = tile + (size_t)(fwd ? j : spot(l, j)) * Q;
 
-		for (unsigned j = tid; j < P; j += nthreads) {
-
-			/* j runs through the data as it lies in memory. */
-			const unsigned at = fwd ? j : spot(l, j);
-
-			tile[(size_t)at * Q + c] = live ? signed_at(op.load(row * P + j), j, centred) : czero();
-		}
+		for (unsigned c = 0; c < T; c++)
+			at[c] = (bx * T + c < rows) ? signed_at(op.load((bx * T + c) * P + j), j, centred) : czero();
 	}
 
 	MRLANG_SYNC();
@@ -563,19 +639,13 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
 	else
 		inverse(tile, Q, T, l, smem, P, tid, nthreads);
 
-	for (unsigned c = 0; c < T; c++) {
+	for (unsigned k = tid; k < P; k += nthreads) {
 
-		const size_t row = bx * T + c;
+		const unsigned j = fwd ? visited(k, P) : k;
+		const cplx* at = tile + (size_t)(fwd ? spot(l, j) : j) * Q;
 
-		if (row >= rows)
-			break;
-
-		for (unsigned j = tid; j < P; j += nthreads) {
-
-			const unsigned at = fwd ? spot(l, j) : j;
-
-			op.store(row * P + j, signed_at(tile[(size_t)at * Q + c], j, centred));
-		}
+		for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++)
+			op.store((bx * T + c) * P + j, signed_at(at[c], j, centred));
 	}
 }
 
@@ -593,48 +663,38 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
-	/* A line at a time, its neighbours in memory to neighbouring threads,
-	 * and no division by a length that is not a power of two. */
-	for (unsigned k = tid; k < filled * T; k += nthreads) {
+	/* Where each line's row of the function starts, in the column that pads the
+	 * tile: found once a line, and not once a value. */
+	size_t* const starts = reinterpret_cast<size_t*>(tile + T);
 
-		const unsigned c = k / filled, j = k - c * filled;
-		const size_t row = bx * T + c;
+	for (unsigned c = tid; c < T; c += nthreads)
+		if (bx * T + c < rows)
+			starts[(size_t)c * Q] = natural(outer, bx * T + c) * P;
 
-		tile[(size_t)j * Q + c] = (row < rows) ? B[row * nx + j] : czero();
-	}
+	/* A line at a time, its neighbours in memory to neighbouring threads. */
+	ahead(T, filled, tid, nthreads,
+		[&](unsigned c, unsigned j) { return (bx * T + c < rows) ? B[(bx * T + c) * nx + j] : czero(); },
+		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
 	forward(tile, Q, T, l, smem, filled, tid, nthreads);
 
-	for (unsigned c = 0; c < T; c++) {
+	/* Where the transform leaves a frequency is the same in every line. */
+	for (unsigned k = tid; k < P; k += nthreads) {
 
-		const size_t row = bx * T + c;
+		const unsigned f = visited(k, P);
+		cplx* at = tile + (size_t)spot_of(l, f, outer.centred) * Q;
 
-		if (row >= rows)
-			break;
-
-		const size_t g0 = natural(outer, row) * P;
-
-		/* f runs through the function as it lies in memory. */
-		for (unsigned f = tid; f < P; f += nthreads) {
-
-			const unsigned e = spot_of(l, f, outer.centred);
-
-			tile[(size_t)e * Q + c] = op.mid(g0 + f, tile[(size_t)e * Q + c]);
-		}
+		for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++)
+			at[c] = op.mid(starts[(size_t)c * Q] + f, at[c]);
 	}
 
 	MRLANG_SYNC();
 	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
 
-	for (unsigned k = tid; k < filled * T; k += nthreads) {
-
-		const unsigned c = k / filled, j = k - c * filled;
-		const size_t row = bx * T + c;
-
-		if (row < rows)
-			B[row * nx + j] = tile[(size_t)j * Q + c];
-	}
+	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
+		if (bx * T + w.row < rows)
+			B[(bx * T + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
 }
 
 /* One line that is the whole of the data (a transform along one axis):
@@ -680,8 +740,9 @@ MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, unsigned Q, unsigned ma
 {
 	const unsigned count = (0 != R) ? R : many;
 
-	for (unsigned f = tid; f < l.P; f += nthreads) {
+	for (unsigned k = tid; k < l.P; k += nthreads) {
 
+		const unsigned f = visited(k, l.P);
 		cplx* at = tile + (size_t)spot_of(l, f, centred) * Q;
 		cplx v[(0 != R) ? R : MRLANG_LINES_MOST];
 
