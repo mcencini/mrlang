@@ -34,9 +34,8 @@ WAYS = {
     "along2": "along=2 tiles=0",
     "along4": "along=4 tiles=0",
     "tiles": "",
-    "deep": "deep=8",
-    "broad": "broad=32",
-    "deep-broad": "deep=8 broad=32",
+    "tiles4": "deep=0",
+    "tiles8": "deep=1",
 }
 #: Name: lines or coils, sums, terms, places.
 CASES = {

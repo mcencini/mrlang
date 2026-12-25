@@ -28,13 +28,13 @@ def at_its_own_size(slices, coils, *plane):
     return C.H @ F.H @ K @ F @ C, complexes(slices, *plane, generator=g)
 
 
-def ran(op, x, tmp_path, ends=None, processors=2):
+def ran(op, x, tmp_path, ends=None, processors=2, define=()):
     """The product by the generated kernel, and how many launches of all blocks, on a
     card with so many ``processors``."""
     if _host_line_kernel(op, tmp_path) is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     (unit,) = tmp_path.glob("*.cu")
-    lib = card_on_host.lines(tmp_path, unit)
+    lib = card_on_host.lines(tmp_path, unit, define=define)
     made = _host_line_kernel(op, tmp_path)
     args = []
     for w in map(resolved, made[1]):
@@ -110,6 +110,17 @@ def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
     dot = (p.conj().to(torch.complex128) * want).real.sum()
     assert abs(parts.sum() / dot - 1) < 1e-5
+
+
+@pytest.mark.parametrize("columns", [4, 6])
+def test_narrow_columns(columns, tmp_path):
+    """As large images have them: the rest of an image's columns in the last block."""
+    op, x = at_its_own_size(4, 2, 24, 16)
+    narrow = [f"MRLANG_PLANE_COLUMNS={columns}"]
+    y, together = ran(op, x, tmp_path, define=narrow)
+    assert together >= 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
 
 
 def test_left_alone(tmp_path, monkeypatch):

@@ -44,7 +44,7 @@ from ._call import extension
 TRIALS = 5
 #: Counts with every change that makes kernels of the same form faster or
 #: slower: what was timed before it is not looked at again.
-KERNELS = 11
+KERNELS = 12
 
 
 @dataclass(frozen=True)

@@ -31,6 +31,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
 from mrlang import _encodings, _lattice, _layout  # noqa: E402
+from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
     WAVELET_LINES,
@@ -990,7 +991,8 @@ def main() -> None:
     if not args.kernels:
         linear = both_parities(model_catalog())
         for kind in kinds:
-            build("models", kind, linear + epg_forms(kind), out, target)
+            forms = linear + between_catalog(kind) + epg_forms(kind)
+            build("models", kind, forms, out, target)
     if args.models:
         return
     forms = both_parities(catalog())
