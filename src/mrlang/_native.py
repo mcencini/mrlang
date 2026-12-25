@@ -1116,8 +1116,7 @@ class Fista(ctypes.Structure):
         ("steps", ctypes.POINTER(ctypes.c_double)),
         ("shrinks", ctypes.POINTER(ctypes.c_double)),
         *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
-        ("started", ctypes.c_int32),
-        ("result", ctypes.c_int32),
+        *[(n, ctypes.c_int32) for n in ("started", "result", "optimized", "padding")],
     ]
 
 
@@ -1390,7 +1389,7 @@ def fista(
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
     in turn, the coefficients of a wavelet prior.  A prior that is called back
-    has that block's memory meanwhile."""
+    has that block's memory meanwhile.  With "optimized" as ``pqr`` it is ``pogm``."""
     x = _start(b, x0)
     b = b.contiguous()
     pool = Pool([x, torch.empty_like(x), x, b])
@@ -1406,10 +1405,9 @@ def fista(
         hooks,
         *(x.numel(), len(steps), max(check, 1)),
         *(_doubles([s[k] for s in steps]) for k in (0, 1)),
-        *pqr,
+        *((0.0, 0.0, 0.0) if pqr == "optimized" else pqr),
         tol,
-        int(started),
-        0,
+        *(int(started), 0, int(pqr == "optimized")),
     )
     done = launch("fista", pool, run)
     return pool.buffers[run.result], done

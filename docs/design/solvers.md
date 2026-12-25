@@ -1113,6 +1113,48 @@ the square root of their entries. Several priors take the geometric mean. A deno
 constraint has no threshold, and gets 0.5. `mr.ADMMBlock` keeps 0.5, since `rho` is a
 parameter of a network there.
 
+## FISTA's momentum
+
+In a reconstruction of radial or spiral data in 3-D the normal operator is 85 to 95 % of
+an iteration (`bench/noncartesian.py`), so that fewer iterations are what is left to gain.
+`mr.fista` takes the proximal optimized gradient method of Kim and Fessler: the same
+problem, one product and one proximal step an iteration.  Iterations to 3, 1, 0.3 and
+0.1 % of the converged image, six coils, 5 % noise (`bench/momentum.py`); these cases were
+not used to choose anything below:
+
+| data | prior | FISTA | optimized |
+|---|---|---|---|
+| radial 36x28x32, rank 4 | low rank | 63, 107, >150, >150 | 36, 53, 72, 91 |
+| spiral 32x28x36, rank 4 | low rank | 61, 102, >150, >150 | 34, 52, 71, 93 |
+| spiral 32x32x32 | wavelets | 31, 66, 116, >150 | 25, 58, 120, >150 |
+| spiral 28x36x32, rank 4 | wavelets, strong | 102, >150 | 93, >150 |
+| Cartesian 24x32x40, rank 4 | low rank | 14, 24, 48, 83 | 11, 18, 32, 45 |
+| Cartesian 24x40x32, rank 4 | wavelets | 9, 15, 27, 40 | 7, 12, 22, 31 |
+| Cartesian 96x80 | wavelets | 22, 39, 63, 110 | 17, 30, 49, 68 |
+| Cartesian 96x96, rank 4 | low rank | 10, 22, 37, 74 | 8, 18, 29, 40 |
+
+Three things differ from the paper.
+
+- **A limit instead of a restart.**  Its momentum grows until the image swings around the
+  solution, and the paper then starts again.  A limit on `t` of 10, growing by 1 every 8
+  iterations after the 20th, took as many iterations as the restart, a quarter more or fewer.
+  It is the same for every image, so that places and frames solved apart take the steps
+  of the whole, and it needs no scalar from the card.
+- **FISTA's memory.**  The method keeps the gradient step and the proximal step's argument
+  of the iteration before.  With weights known ahead, both are only read as one sum, which
+  takes the place of FISTA's `z`.  128^3, 6 coils, rank 4, wavelets on a processor: 215 MiB
+  either way, at the same time an iteration.
+- **A longer step does not end in infinity.**  The method diverges once the step is above
+  one over the largest eigenvalue, which is estimated from below.  0.65 of the way it goes
+  beyond FISTA moves that bound to 1.096, for up to 13 % more iterations.  FISTA bears 4/3,
+  and keeps the cases where the step is given by hand.
+
+Its proximal steps are up to 2.6 times as long as FISTA's.  A denoiser that does not look
+at the step would have another solution, so FISTA stays there too, and for gradients, whose
+linear problem knows the proximal step at one length.  A problem with next to no
+regularisation has no single solution, and neither method reaches one.  Greedy FISTA (Liang
+2022) needed more iterations to 0.3 % in nine of eleven other cases.
+
 ## Time to the same accuracy
 
 `bench/accuracy.py`: the same problem in mrlang and in bartorch (BART's solvers), 128 x
@@ -1173,6 +1215,7 @@ What makes the difference:
 | `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
 | `admm` | BART `src/iter/admm.c`; inner solves that end by the residual of their warm start: none of the references (BART's `cg_eps` and riesling's `aTol` are relative to the right-hand side) |
 | `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
+| `pogm` | Kim and Fessler, J. Optim. Theory Appl. 178 (2018), algorithm 3; the limit, one array for two and the damping: none |
 | `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch; moments in half precision and the joined gradient: none |
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
