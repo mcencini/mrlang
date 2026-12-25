@@ -75,6 +75,14 @@ jobs:
         run: |
           python tools/build_lines.py --emit build/lines
           python tools/build_lines.py --emit build/lines-host --host
+          # For bench/card_matrices.py on a machine without the compiler.
+          python bench/card_matrices.py --build build/matrix-kernels
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'linux-x86_64'
+        with:
+          name: matrix-kernels
+          path: build/matrix-kernels
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: matrix.target == 'linux-x86_64'
         with:

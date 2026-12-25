@@ -341,6 +341,17 @@ void emitSignature(raw_ostream &os, func::FuncOp fn) {
   os << ")\n";
 }
 
+/// Where a kernel for a processor has seen that it takes the product, and before it
+/// does anything: what it can do beside writing its answer into an array nobody reads,
+/// for a caller that asks (`Tune::ask`, lines.cuh).  `place`: the input and the output may
+/// be one array, as every place of the image is read before it is written and not
+/// after; `adds`: the answer can be added to what the output holds (`keeps`).  `later`:
+/// the passes for a card say so themselves, once they know that they take the lengths.
+void emitAble(raw_ostream &os, bool place, bool adds, bool later = false) {
+  os << (later ? "#ifdef MRLANG_LINES_LIBRARY" : "#ifndef __CUDACC__") << "\n\tif (queried())\n\t\treturn ABLE" << (place ? " | IN_PLACE" : "")
+     << (adds ? " | ADDS" : "") << ";\n\n#endif\n";
+}
+
 /// Transforms that stand alone, forward or adjoint, each a stage: one pass
 /// along each of its axes.  What comes before the first is in what the
 /// first pass loads (through a centred zero-fill, if there is one); what
@@ -872,15 +883,16 @@ bool undone(ArrayRef<Factor> factors, size_t i) {
 }
 
 /// Coil maps made of a small array by a matrix along each axis of the volume:
-/// the arguments, the array's first.
-bool madeOf(const Factor &f, unsigned d, SmallVectorImpl<int> &args) {
+/// the arguments, the array's first.  `lead` axes of one entry follow the coils.
+bool madeOf(const Factor &f, unsigned d, unsigned lead, SmallVectorImpl<int> &args) {
   auto m = dyn_cast<MultiplyOp>(f.op);
   auto made = m ? m.getWeights().getDefiningOp<ExpandOp>() : ExpandOp();
   if (!made || m.getPairs() || made.getBy().size() != d)
     return false;
   auto type = cast<RankedTensorType>(made.getType());
   auto elem = dyn_cast<ComplexType>(type.getElementType());
-  if (!elem || !elem.getElementType().isF32() || type.getRank() != d + 1)
+  if (!elem || !elem.getElementType().isF32() || type.getRank() != d + 1 + lead ||
+      (lead && type.getDimSize(1) != 1))
     return false;
   for (Value v : made->getOperands())
     args.push_back(argumentOf(v));
@@ -890,20 +902,24 @@ bool madeOf(const Factor &f, unsigned d, SmallVectorImpl<int> &args) {
 /// Maps, a plain transform along the two outer axes of a volume, real weights of
 /// the frequencies, and the way back: nothing mixes the places along the
 /// innermost axis, so a processor takes a few of them through all coils
-/// (runtime/cuda/lines/columns.cuh).
+/// (runtime/cuda/lines/columns.cuh).  With a temporal basis the image has its
+/// coefficients in front, which share the maps, and a packed matrix across them,
+/// one for all places of the readout, stands where the weights do.
 ///
 /// Returns false, having written nothing, for a product that is not that.
 bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
   const unsigned d = 3;
-  if (cast<RankedTensorType>(apply.getInput().getType()).getRank() != d ||
-      argumentOf(apply.getInput()) != 0)
+  if (argumentOf(apply.getInput()) != 0)
+    return false;
+  const unsigned rank = cast<RankedTensorType>(apply.getInput().getType()).getRank(), lead = rank - d;
+  if (rank < d || lead > 1)
     return false;
   // A real image that the maps are multiplied by, at either end.
   Pointwise scale;
   const bool scaled = factors.size() == 7;
   if (scaled) {
     Pointwise after;
-    if (!pointwiseOf(factors.front(), d, d, scale) || !pointwiseOf(factors.back(), d, d, after) ||
+    if (!pointwiseOf(factors.front(), d, rank, scale) || !pointwiseOf(factors.back(), d, rank, after) ||
         scale.arg != after.arg || scale.rank != d || scale.complex || scale.bf16 || scale.partial)
       return false;
     factors = factors.drop_front().drop_back();
@@ -913,12 +929,29 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   Pointwise maps, weights;
   SmallVector<int> made; // the maps' arrays, where they are not arrays themselves
   auto fft = dyn_cast<FFTOp>(factors[1].op);
-  if (!fft || fft.getCentered() || fft.getInverse() || fft.getAxes() != ArrayRef<int64_t>{1, 2} ||
-      !pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16)
+  const int64_t first = lead + 1;
+  if (!fft || fft.getCentered() || fft.getInverse() || fft.getAxes() != ArrayRef<int64_t>{first, first + 1})
     return false;
-  if (!madeOf(factors[0], d, made) &&
-      (scaled || !pointwiseOf(factors[0], d, d + 1, maps) || maps.rank != d + 1 || maps.partial || !maps.complex))
+  if (!madeOf(factors[0], d, lead, made) &&
+      (scaled || !pointwiseOf(factors[0], d, rank + 1, maps) || maps.rank != rank + 1 || maps.partial ||
+       !maps.complex))
     return false;
+  if (lead) {
+    auto held = cast<RankedTensorType>(cast<MultiplyOp>(factors[0].op).getWeights().getType());
+    auto mix = dyn_cast<MixOp>(factors[2].op);
+    if (held.getDimSize(1) != 1 || !mix || !mix.getPacked() || mix.getPlaces() || mix.getAxis() != 1)
+      return false;
+    auto type = cast<RankedTensorType>(mix.getWeights().getType());
+    weights.arg = argumentOf(mix.getWeights());
+    weights.complex = isa<ComplexType>(type.getElementType());
+    if (weights.arg < 0 || type.getRank() != d + 1 || type.getDimSize(d) != 1 || !type.isDynamicDim(1) ||
+        !type.isDynamicDim(2) || !(type.getElementType().isF32() || weights.complex))
+      return false;
+    weights.along[0] = 1;
+    weights.along[1] = 2;
+  } else if (!pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16) {
+    return false;
+  }
 
   std::error_code error;
   llvm::raw_fd_ostream os(output, error);
@@ -932,17 +965,17 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   emitSignature(os, fn);
   os << "{\n\tColumned f = {};\n\n";
   auto same = [&](int arg, unsigned axis, unsigned a) {
-    os << "\tif (z" << arg << "_" << axis << " != z0_" << a << ")\n\t\treturn 1;\n";
+    os << "\tif (z" << arg << "_" << axis << " != z0_" << lead + a << ")\n\t\treturn 1;\n";
   };
   for (unsigned a = 0; a < d; ++a) {
-    os << "\tf.n[" << a << "] = (size_t)z0_" << a << ";\n";
+    os << "\tf.n[" << a << "] = (size_t)z0_" << lead + a << ";\n";
     if (made.empty())
-      same(maps.arg, a + 1, a);
+      same(maps.arg, first + a, a);
     else
       same(made[a + 1], 0, a);
     if (weights.along[a] >= 0) {
-      os << "\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << a << ";\n";
-      same(weights.arg, a, a);
+      os << "\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << weights.along[a] << ";\n";
+      same(weights.arg, weights.along[a], a);
     }
     if (scaled)
       same(scale.arg, a, a);
@@ -954,13 +987,18 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   start(0);
   os << ";\n\tf.dst = ";
   start(out, "cplx*");
-  os << ";\n\tf.weights = ";
-  start(weights.arg, "const float*");
+  os << ";\n\tf." << (!lead ? "weights" : weights.complex ? "turned" : "matrix") << " = ";
+  start(weights.arg, weights.complex ? "const cplx*" : "const float*");
+  if (lead)
+    os << ";\n\tf.rank = (size_t)z0_0;\n\tf.entry = (size_t)t" << weights.arg << "_0;\n"
+       << "\tf.between[0] = (size_t)t0_0;\n\tf.between[1] = (size_t)t" << out << "_0;\n"
+       << "\tif ((size_t)z" << weights.arg << "_0 != f.rank * (f.rank + 1) / 2)\n\t\treturn 1";
   if (scaled) {
     os << ";\n\tf.scale = ";
     start(scale.arg, "const float*");
   }
   os << ";\n\tf.adds = keeps();\n\n";
+  emitAble(os, true, true);
   if (made.empty()) {
     os << "\treturn columned(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
     start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
@@ -975,7 +1013,7 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
     os << "\tmaps.by[" << a << "] = ";
     start(made[a + 1]);
     os << ";\n\tmaps.m[" << a << "] = (size_t)z" << made[a + 1] << "_1;\n"
-       << "\tif (z" << made[0] << "_" << a + 1 << " != z" << made[a + 1] << "_1)\n\t\treturn 1;\n";
+       << "\tif (z" << made[0] << "_" << first + a << " != z" << made[a + 1] << "_1)\n\t\treturn 1;\n";
   }
   os << "\n\treturn columned(f, maps);\n}\n";
   return true;
@@ -1117,8 +1155,9 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
      << "\tf.scale = " << (fft ? "1.f / (float)f.P" : "1.f") << ";\n"
      << "\tf.coils = (size_t)" << size(maps.arg, 0) << ";\n"
      << "\tf.src = (const cplx*)a0 + o0;\n\tf.dst = (cplx*)a" << out << " + o" << out << ";\n"
-     << "\tf.adds = keeps();\n\n"
-     << "\tEnds* const ends = ends_for(f.N[0] * f.N[1] * f.nx);\n\n"
+     << "\tf.adds = keeps();\n\n";
+  emitAble(os, true, true);
+  os << "\tEnds* const ends = ends_for(f.N[0] * f.N[1] * f.nx);\n\n"
      << "\tf.last = last_of(ends, true, 0);\n\n"
      << "\tconst int code = " << (lead ? "fold_planes(f, (size_t)" + size(0, 0) + ", " : "fold_normal(f, ")
      << (maps.pairs ? "PairMaps{ (const __nv_bfloat16*)a" : "Maps{ (const cplx*)a") << maps.arg << " + o" << maps.arg
@@ -1247,6 +1286,8 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
       if (p.rank > d)
         many = "(size_t)z" + std::to_string(p.arg) + "_0";
   }
+  // Not several volumes made of one, or made into one.
+  emitAble(os, !items || (itemsIn && itemsOut), true, true);
   if (items)
     os << "\n\tconst Run whole = r;\n\n\tfor (size_t i = 0; i < " << many << "; i++) {\n\n"
        // One volume that all of them read is free with the last.
@@ -1859,6 +1900,32 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\tv[c] = czero();\n\t}\n\n";
     }
     if (rows) {
+      // The host takes neighbours together (lines.cuh, `middle_run`), an
+      // entry of the matrix at a time, so that the loops over them vectorize.
+      if (!pair && at < 0) {
+        const std::string w = "r.w" + std::to_string(K.arg);
+        const char *times = K.complex ? "cmul" : "cscale", *back = K.complex ? "cmulc" : "cscale";
+        os << "#ifdef MRLANG_LINES_LIBRARY\n"
+           << "\tvoid mix_run(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
+           << "\t\tcplx o[MRLANG_LINES_MOST][MRLANG_LINES_RUN];\n\n"
+           << "\t\tfor (unsigned hi = 0; hi < r.count; hi++) {\n\n"
+           << "\t\t\tconst cplx* __restrict high = row + hi * S;\n"
+           << "\t\t\tcplx* __restrict to = o[hi];\n"
+           << "\t\t\tconst " << ctype(K) << "* __restrict m = " << w
+           << " + (size_t)(hi + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\tMRLANG_APART\n\t\t\tfor (size_t e = 0; e < n; e++)\n"
+           << "\t\t\t\tto[e] = " << times << "(high[e], " << (K.complex ? "m[e]" : "widen(m[e])") << ");\n\n"
+           << "\t\t\tfor (unsigned lo = 0; lo < hi; lo++) {\n\n"
+           << "\t\t\t\tconst cplx* __restrict low = row + lo * S;\n"
+           << "\t\t\t\tcplx* __restrict up = o[lo];\n\n"
+           << "\t\t\t\tm = " << w << " + (size_t)(lo + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\t\tMRLANG_APART\n\t\t\t\tfor (size_t e = 0; e < n; e++) {\n\n"
+           << "\t\t\t\t\tconst " << (K.complex ? "cplx one = m[e]" : "float one = widen(m[e])") << ";\n\n"
+           << "\t\t\t\t\tup[e] = cadd(up[e], " << times << "(high[e], one));\n"
+           << "\t\t\t\t\tto[e] = cadd(to[e], " << back << "(low[e], one));\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n"
+           << "\t\tfor (unsigned c = 0; c < r.count; c++)\n"
+           << "\t\t\tmemcpy(row + c * S, o[c], sizeof(cplx) * n);\n\t}\n#endif\n\n";
+      }
       os << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
          << "\t\tswitch (r.count) {\n";
       for (unsigned k = 2; k <= 8; k++)
@@ -2036,23 +2103,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
 
     // The kernel, with the arguments of the function it stands for: a
     // memref is two pointers, an offset, its sizes and its strides.
-    os << "extern \"C\" int " << name << "(";
-    FunctionType type = fn.getFunctionType();
-    for (unsigned a = 0; a < type.getNumInputs(); ++a) {
-      if (a)
-        os << ", ";
-      if (auto mt = dyn_cast<MemRefType>(type.getInput(a))) {
-        os << "void* b" << a << ", void* a" << a << ", int64_t o" << a;
-        for (int64_t k = 0; k < mt.getRank(); ++k)
-          os << ", int64_t z" << a << "_" << k;
-        for (int64_t k = 0; k < mt.getRank(); ++k)
-          os << ", int64_t t" << a << "_" << k;
-      } else {
-        os << "int64_t a" << a;
-      }
-    }
-    unsigned out = type.getNumInputs() - 1;
-    os << ")\n{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+    emitSignature(os, fn);
+    unsigned out = fn.getFunctionType().getNumInputs() - 1;
+    os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
     for (unsigned i = 0; i < d; ++i)
       os << "\tr.n[" << i << "] = (size_t)" << small[lead + i] << ";\n"
          << "\tr.P[" << i << "] = (unsigned)" << large[lead + i] << ";\n";
@@ -2201,10 +2254,23 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
           os << "\tif ((size_t)z" << w << "_" << i << " != (size_t)r.n[" << i
              << "])\n\t\treturn 1;\n";
       }
-      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n"
-         << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * "
+      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n";
+    }
+    if (joint) {
+      const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
+      for (unsigned k = 0; k < d; ++k)
+        os << "\tif (((size_t)z" << i << "_" << k + 1 << " != r.n[" << k << "]) || ((size_t)z" << m << "_"
+           << k + 1 << " != r.n[" << k << "]))\n\t\treturn 1;\n";
+      os << "\tif (((size_t)z" << i << "_0 != items * count) || ((size_t)z" << J.arg
+         << "_0 != items * count) || ((size_t)z" << m << "_0 != coils) || ((size_t)z" << in
+         << "_0 != r.maps + coils))\n\t\treturn 1;\n\n";
+    }
+    // A flat image too large for a core's cache is refused further down.
+    emitAble(os, false, model || d == 3);
+    if (model)
+      os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * "
          << (joint ? "(r.maps + coils)" : "r.maps") << ", s)))\n\t\treturn 3;\n\n";
-    } else if (coils)
+    else if (coils)
       os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * " << (spread ? "1" : "count * items") << ", s)))\n\t\treturn 3;\n\n";
 
     const std::string a = std::to_string(J.arg);
@@ -2214,12 +2280,6 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     std::string jointAt;
     if (joint) {
       const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
-      for (unsigned k = 0; k < d; ++k)
-        os << "\tif (((size_t)z" << i << "_" << k + 1 << " != r.n[" << k << "]) || ((size_t)z" << m << "_"
-           << k + 1 << " != r.n[" << k << "]))\n\t\treturn 1;\n";
-      os << "\tif (((size_t)z" << i << "_0 != items * count) || ((size_t)z" << a
-         << "_0 != items * count) || ((size_t)z" << m << "_0 != coils) || ((size_t)z" << in
-         << "_0 != r.maps + coils))\n\t\treturn 1;\n\n";
       jointAt = "\t\t\tr.frame = (const cplx*)a" + i + " + o" + i + " + (f * count + b) * t" + i +
                 "_0;\n\t\t\tr.coil = (const cplx*)a" + m + " + o" + m + " + c * t" + m +
                 "_0;\n\t\t\tr.own = (r.maps + c) * V;\n";

@@ -37,11 +37,12 @@ import torch
 from torch import nn
 
 from . import _tape
-from ._autograd import apart
+from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
+from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
 __all__ = ["LinearSolve", "ProximalBlock", "ISTBlock", "FISTABlock", "ADMMBlock"]
@@ -256,6 +257,21 @@ def _inside(prior):
     return getattr(prior, "denoiser", getattr(prior, "net", prior))
 
 
+def _learns(block) -> bool:
+    """Whether a derivative may reach what the block is made of, its priors'
+    tensors, functions and the priors in them included."""
+
+    def asks(prior) -> bool:
+        if isinstance(prior, LinearOperator):  # a projection (POCSBlock)
+            return live(prior)
+        if isinstance(_inside(prior), nn.Module):  # its parameters are the block's
+            return any(tracked(v) for v in vars(prior).values())
+        return not _fixed_prior(prior)
+
+    own = any(p.requires_grad for p in block.parameters())
+    return own or any(map(asks, getattr(block, "priors", ())))
+
+
 def _silent(module) -> bool:
     """A part of mrlang's without a hook, which keeps no array it was given."""
     if not type(module).__module__.startswith("mrlang."):
@@ -415,7 +431,8 @@ class ADMMBlock(ProximalBlock):
         self.rho, self.alpha = self.setting(rho), self.setting(alpha)
         if self.rho.dim() > 1 or not self.rho.numel() or bool((self.rho <= 0).any()):
             raise ValueError("rho is a positive value, or a sequence of them")
-        self.cg_iters, self.cg_tol = _inner(cg_iters, precond), float(cg_tol)
+        solve = _inner(cg_iters, cg_tol, 0.0, precond)
+        self.cg_iters, self.cg_tol = solve["iters"], solve["tol"]
         self.precond = precond
 
     @property
@@ -523,7 +540,9 @@ class ADMMBlock(ProximalBlock):
                 w.append(new)
                 after.append((j, prior, rho))
             else:
-                for to, v in zip((z, u), t.split(prior, new, 1.0 / rho), strict=True):
+                near = images[j] if s.linear.transforms[j] is None else None
+                two = t.split(prior, new, 1.0 / rho, near)
+                for to, v in zip((z, u), two, strict=True):
                     to.append(v)
             del new
         made |= {"w": tuple(w), "z": tuple(z), "u": tuple(u), "after": tuple(after)}
@@ -539,7 +558,8 @@ class ADMMBlock(ProximalBlock):
         for j in range(len(s.linear.transforms)):
             if j in one:  # by the state: the step may have been another block's
                 w, prior, rho = one[j]
-                z = t.prox(prior, w, 1.0 / rho)
+                near = s.x if s.linear.transforms[j] is None else None
+                z = t.prox(prior, w, 1.0 / rho, near)
                 less = -scale if isinstance(scale, float) else (-1.0, scale)
                 found.append((z, [(scale, w), (less, z)]))
             else:

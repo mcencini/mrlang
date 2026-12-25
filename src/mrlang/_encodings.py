@@ -443,7 +443,7 @@ def series_normal(terms, coils: int):
         weights, F = one
         if functions is None:
             size = 4 * count * weights.numel()
-            kept = storage or (torch.bfloat16 if size > (16 << 20) else None)
+            kept = storage or (torch.bfloat16 if extension().large(size) else None)
             functions = torch.empty(
                 (count, *weights.shape),
                 dtype=kept or torch.float32,
@@ -665,7 +665,7 @@ def _stacked(traj, weights, basis, C, nufft):
     from . import _layout, _runtime
 
     def normal():
-        whole = nufft.get("toeplitz", True) is True and len(C.ishape) == 4
+        whole = nufft.get("toeplitz", "auto") in (True, "auto") and len(C.ishape) == 4
         if not whole or type(C) is not Coils or basis.dim() != 2 or traj.dim() != 4:
             return None
         given = None if weights is None else weights.expand(traj.shape[:-1])
@@ -1013,6 +1013,10 @@ def _with_sets(
     """
     from ._shape import Reshape
 
+    if traj is not None:
+        # Gridding holds the coil images here, as no step takes maps of several
+        # sets into the transform: only where it is asked for.
+        nufft.setdefault("toeplitz", True)
     if maps.dim() not in (4, 5):
         raise ValueError(
             f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"
@@ -1088,6 +1092,10 @@ def _row(phase: torch.Tensor, image) -> torch.Tensor:
     return phase.to(torch.complex64).unsqueeze(0).contiguous()
 
 
+def _asks_gradient(mask) -> bool:
+    return isinstance(mask, torch.Tensor) and mask.requires_grad
+
+
 def _slices(by_coil, image, mask, phase, storage=None, row=None) -> LinearOperator:
     """``Sampling @ Mix(phases) @ FFT @ Coils``: ``(sets, *spatial)`` to
     ``(coils, 1, *spatial)``.  ``row``: the matrix instead of the phases, as
@@ -1095,10 +1103,16 @@ def _slices(by_coil, image, mask, phase, storage=None, row=None) -> LinearOperat
     spatial = tuple(image[1:])
     C = _coils.coils_of(by_coil, image, storage)
     each = C.oshape  # (coils, sets, *spatial)
-    # For the whole grid, also where every line has the same: the kernels of masks
-    # read them so.
     if row is None:
         phase = torch.as_tensor(phase).to(by_coil.device, torch.complex64)
-        row = torch.broadcast_to(phase, tuple(image)).unsqueeze(0).contiguous()
+        row = torch.broadcast_to(phase, tuple(image)).unsqueeze(0)
+        if mask is not None and not (row.requires_grad or _asks_gradient(mask)):
+            # The samples left out have no phase: one factor less, and equidistant
+            # lines are seen for what they are (``_lattice._bands``).
+            some = torch.as_tensor(mask).to(row.device).expand(spatial)
+            mask, row = None, row * some
+        # For the whole grid, also where every line has the same: the kernels of
+        # masks read them so.
+        row = row.contiguous()
     A = Mix(row, each, axis=1) @ FFT(each, axes=range(2, 2 + len(spatial))) @ C
     return A if mask is None else Sampling(mask, A.oshape) @ A

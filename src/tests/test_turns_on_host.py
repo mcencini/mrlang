@@ -2,19 +2,21 @@
 (runtime/cuda/lines/turns.cuh, which the compiler writes the loads and stores
 of): against the same steps one by one in torch."""
 
+import ctypes
 import math
 import pathlib
 
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _call
 from mrlang._apply import _memref
 from mrlang._linop import FFT, Ramp, resolved
 from test_frontend import _host_line_kernel
 
 SHAPE, ITEMS, COILS = (6, 10, 22), 3, 2
 ODD = (6, 10, 21)  # a length that a card leaves to the plain kernel
-KEEP, SPEND = 6, 8  # mrlang_lines_tune
+KEEP, SPEND, ASK = 6, 8, 9  # mrlang_lines_tune
 LEGS = {
     "one, innermost": [2],
     "one, outermost": [0],
@@ -129,6 +131,22 @@ def test_legs_are_one_kernel(name, beside, adjoint, way, tmp_path):
             assert tune(SPEND, 0) == spend and tune(KEEP, 0) == 1
         assert _rel(y, there + want) < 1e-6
         assert spend or torch.equal(x, kept)
+    # What it says of itself, having done nothing; and one array for both.
+    y = torch.full(A.oshape, 7 + 0j)
+    assert tune(ASK, 1) == 0
+    try:
+        said = fn(*_memref(x), *given, *_memref(y))
+    finally:
+        tune(ASK, 0)
+    assert (y == 7).all()
+    if items and way != "processor":  # a card launches them one by one
+        assert not said & 16
+    else:
+        assert said & 16 and said & _call.ADDS
+        assert bool(said & _call.IN_PLACE) == (not items)
+    if A.ishape == A.oshape:
+        y = kept.clone()
+        assert _rel(run(y, y), want) < 1e-6
 
 
 def _rel(a, b):
@@ -144,6 +162,34 @@ def test_a_card_leaves_an_odd_length_alone(tmp_path):
     x, y = cplx(*ODD), torch.full(ODD, 7 + 0j)
     given = [a for w in weights for a in _memref(resolved(w))]
     assert fn(*_memref(x), *given, *_memref(y)) == 1 and bool((y == 7).all())
+    fn.library.mrlang_lines_tune(ASK, 1)
+    assert fn(*_memref(x), *given, *_memref(y)) == 1  # nor says it can do it
+
+
+@pytest.mark.parametrize("spend", [False, True])
+def test_a_kernel_behind_python_writes_over_what_nobody_reads(spend):
+    """As the card's line kernels are called (``_call.Launch``): two kernels one after
+    the other need one array, or none beside an input that nobody needs."""
+    wrote = []
+
+    def kernel(*args):
+        x, y = args[0].value, args[2].value
+        wrote.append((x, y))
+        n = math.prod(SHAPE) * 2
+        a, b = ((ctypes.c_float * n).from_address(p) for p in (x, y))
+        for i in range(n):
+            b[i] = 2 * a[i]
+
+    kernel.in_place = lambda *args: True
+    steps = [(kernel, [0, 0, 0, 0], 2, SHAPE)] * 2
+    run = _call.Launch(steps, torch.complex64, torch.device("cpu")).run
+    for _ in range(2):  # it is asked once
+        x = cplx(*SHAPE)
+        kept = x.clone()
+        y = run(x, None, spend=spend)
+        assert torch.equal(y, 4 * kept) and torch.equal(x, kept) == (not spend)
+        assert wrote[-1][0] == wrote[-1][1] == y.data_ptr()
+        assert (wrote[-2][0] == wrote[-2][1]) == spend
 
 
 def test_what_is_no_leg_is_refused():

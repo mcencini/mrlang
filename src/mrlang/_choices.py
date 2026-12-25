@@ -259,6 +259,14 @@ def predicted(op, way: str, device: torch.device) -> float:
     return _host.predicted(op, way, processor(), _known()["REACHED"]["cpu"])
 
 
+def gridded(*of) -> bool:
+    """Whether a normal operator of samples off the grid takes less time on this
+    processor without a convolution.  ``of``: coils, rank, the image's shape and the
+    one it is zero-filled to, samples of a coil, tolerance, upsampling."""
+    reached = _host._numbers(_known()["REACHED"]["cpu"])
+    return extension().gridded_on_host(processor(), reached, *of)
+
+
 @functools.lru_cache(maxsize=32)
 def _reached(m: Machine, kind: str) -> Machine:
     part = _known()["REACHED"][kind]
@@ -434,6 +442,7 @@ def calls(op) -> list[tuple[int, object]]:
         def take(w):  # one slice for a map and its adjoint: one operand
             return taken.setdefault(id(w), w[:coils])
 
+        take.rows, take.whole = take, lambda w: w
         return _stream._product([build(coils, take) for build in split.builders])
 
     if some == split.count:

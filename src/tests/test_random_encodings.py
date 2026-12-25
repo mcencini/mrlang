@@ -24,7 +24,7 @@ import traceback
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _layout
+from mrlang import _encodings, _layout, priors
 
 #: Off the grid the default tolerance leaves up to so much on grids of a few points.
 DEFAULT, FINE, EXACT = 4e-2, 2e-3, 1e-4
@@ -210,15 +210,32 @@ def draw(seed):
         shape = [v if r.random() < 0.6 else 1 for v in long]
         if kind == "wave":
             shape[-1] = 1
-        keep = r.choice([0.3, 0.7, 1.0])
-        a["mask"] = patterns(lambda: (torch.rand(shape, generator=g) < keep).double())
+        keep = r.choice([0.3, 0.7, 1.0, 1.0])
+        every = [r.choice([1, 2, 3, 4]) for _ in shape] if keep == 1 else [1] * d
+
+        def pattern():
+            p = (torch.rand(shape, generator=g) < keep).double()
+            for i, (v, step) in enumerate(zip(shape, every, strict=True)):
+                along = [v if j == i else 1 for j in range(d)]
+                on = torch.arange(v) % step == r.randrange(step)  # each its own shift
+                p = p * (on if v > 1 else torch.ones(1)).reshape(along)
+            return p
+
+        a["mask"] = patterns(pattern)
         samples = long
     elif kind == "positions":
         p = r.randint(1, d)
         many = math.prod(n[:p])
         shots = r.randint(1, many)
 
+        lattice = r.random() < 0.4
+        step = r.randint(1, 4)
+        shots = len(range(0, many // step)) or 1 if lattice else shots
+
         def places():
+            if lattice:  # every so many places, from one of its own
+                flat = (torch.arange(shots) * step + r.randrange(step)) % many
+                return torch.stack(torch.unravel_index(flat, n[:p]), -1)
             flat = torch.randperm(many, generator=g)[:shots]
             return torch.stack(torch.unravel_index(flat, n[:p]), -1)
 
@@ -259,6 +276,10 @@ def draw(seed):
     at["lines"] = r.choice(["", "", "0", "1"])
     at["places"] = r.choice(["", "", "0", "1", "2"])
     at["threads"] = r.choice([1, 2, 4])
+    # What the cost formulas would choose, chosen here.
+    at["short"] = r.choice(["", "", "0", "1"])
+    at["scattered"] = r.choice([None, None, True, False])
+    at["together"] = r.choice([None, None, True, False])
     return at, a
 
 
@@ -306,20 +327,28 @@ def made(at, one):
 
 
 @contextlib.contextmanager
-def planned(at, numbers):
-    """The ways a case asks for, and its memory: for so many ``numbers``."""
+def chosen(at, entries: int):
+    """The memory, the threads and the ways that a case asks for."""
     threads = torch.get_num_threads()
-    env = {"MRLANG_LINES": at["lines"], "MRLANG_PLACES": at["places"]}
+    names = {
+        "MRLANG_LINES": "lines",
+        "MRLANG_PLACES": "places",
+        "MRLANG_SHORT": "short",
+    }
+    env = {k: at[name] for k, name in names.items()}
     old = {k: os.environ.get(k) for k in env}
     memory = contextlib.nullcontext()
     if at["budget"] is not None:
-        memory = mr.memory(budget=int(8 * at["budget"] * numbers))
+        memory = mr.memory(budget=int(8 * at["budget"] * entries))
+    ways = _layout.SCATTERED, _encodings._ITEMS_TOGETHER
     try:
+        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = at["scattered"], at["together"]
         os.environ.update({k: v for k, v in env.items() if v})
         torch.set_num_threads(at["threads"])
         with memory:
             yield
     finally:
+        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = ways
         torch.set_num_threads(threads)
         for k, v in old.items():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -351,7 +380,7 @@ def differences(seed):
     back, twice = exact.adjoint(e, x.shape), normal(x)
     lam = float(twice.norm() / x.norm()) + 1e-3
     close = allowed(at)
-    with planned(at, max(x.numel(), y.numel())):
+    with chosen(at, max(x.numel(), y.numel())):
         A = made(at, in_single(a))
         single = [t.to(torch.complex64) for t in (x, e, back)]
         got = {
@@ -436,7 +465,7 @@ def gradients(seed):
     w1 = w.to(torch.complex64)
     off, says = {}, {}
     names = [*want_of, "given"]
-    with planned(at, max(x.numel(), y.numel())):
+    with chosen(at, max(x.numel(), y.numel())):
         for what, exactly in want.items():
             for name, right in zip(names, exactly, strict=True):
                 # One array learned at a time: each is reported by itself.
@@ -490,6 +519,12 @@ def said(seed):
     return f"case {seed}: {at} {shapes}"
 
 
+@pytest.mark.parametrize("seed", [210491])  # frames of a line, kernels, slabs of coils
+def test_encodings_that_were_wrong_once(seed):
+    off, close = differences(seed)
+    assert max(off.values()) < close, (off, said(seed))
+
+
 @pytest.mark.parametrize("some", range(8))
 def test_random_encodings_are_the_written_out_sum(some):
     for seed in range(40 * some, 40 * (some + 1)):
@@ -508,6 +543,82 @@ def test_gradients_of_random_encodings_are_the_written_out_sums(some):
         assert max(off.values()) < close, (off, said(seed))
         for (_, name), why in says.items():
             assert why.startswith("NotImplementedError"), (name, why, said(seed))
+
+
+# --- with priors ----------------------------------------------------------------------
+
+
+def _priors(seed, image, d):
+    """One or two priors for an image over ``d`` axes, the same ones in every call."""
+    r = random.Random(-seed - 1)
+    space, lead = tuple(range(-d, 0)), tuple(range(-len(image), -d))
+
+    def one():
+        weight, joint = r.choice([0.01, 0.1]), r.choice([(), lead])
+        some = r.choice([space, space[-2:], space[:1], space[-1:]])
+        kind = r.choice(["l1", "l2", "wavelet", "tv", "tv", "tgv", "llr", "positive"])
+        if kind == "wavelet" and min(image[a] for a in some) >= 4:
+            return priors.Wavelet(some, weight, joint)
+        if kind == "tv":
+            return priors.TotalVariation(some, weight, joint)
+        if kind == "tgv":
+            return priors.TotalGeneralizedVariation(space, weight)
+        if kind == "llr" and lead:  # its scale counts the blocks of a whole stack
+            block = r.choice([2, 3, 4])
+            return priors.LocallyLowRank(space, weight, lead, block=block, scaled=False)
+        if kind == "positive":
+            return priors.NonNegative()
+        return priors.L2(weight) if kind == "l2" else priors.L1(weight, joint)
+
+    return [one() for _ in range(r.choice([1, 1, 2]))]
+
+
+def with_priors(seed):
+    """How far a solve with priors is from the same steps with the written-out
+    product, which nothing takes apart, and what is allowed; None: not drawn."""
+    at, a = draw(seed)
+    if at["kind"] == "traj" or at["half"]:
+        return None
+    exact, image, g = Written(at, a), at["image"], torch.Generator().manual_seed(seed)
+
+    def normal(x):
+        with torch.enable_grad():
+            y = exact.adjoint(exact(x.detach().to(torch.complex128)), x.shape)
+        return y.detach().to(torch.complex64)
+
+    b = normal(torch.randn(image, dtype=torch.complex64, generator=g))
+    b = b / float(b.abs().max().clamp_min(1e-3))
+    v = b
+    for _ in range(12):
+        v = normal(v / v.norm().clamp_min(1e-20))
+    top = 1.1 * float(v.norm()) + 1e-3
+    r = random.Random(seed)
+    stack, iters = r.random() < 0.15, r.choice([5, 12])
+    # Data that the encoding can give: else nothing holds a singular solve.
+    b = torch.stack([b, normal(b.flip(-1)) / top]) if stack else b
+    make = lambda: _priors(seed, image, len(at["spatial"]))  # noqa: E731
+    splits = len(make()) > 1 or type(make()[0]).__name__.startswith("Total")
+
+    def solve(N, b):
+        if splits:
+            how = {"rho": 0.5 * top, "cg_iters": 40, "cg_tol": 1e-6}
+            return mr.admm(N, b, make(), iters=iters, **how)
+        return mr.fista(N, b, make()[0], step=1 / top, iters=iters)
+
+    want = torch.stack([solve(normal, one) for one in b]) if stack else solve(normal, b)
+    with chosen(at, b.numel()):
+        got = solve(made(at, in_single(a)).N, b)
+    # A linear solve taken apart takes its steps for each part.
+    close = 1e-1 if splits else 3e-4
+    off = float((got - want).norm() / want.norm().clamp_min(1e-4))
+    return {"with priors": off}, close
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_priors_with_random_encodings_are_the_written_out_steps(some):
+    for seed in range(30 * some, 30 * (some + 1)):
+        found = with_priors(seed)
+        assert found is None or found[0]["with priors"] < found[1], (found, said(seed))
 
 
 def _frames(patterns, shape, coils=3):
@@ -554,7 +665,10 @@ def test_maps_read_as_they_lie_are_each_slabs_own(
 
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("which", ["regular", "axes"])
-def test_a_few_places_of_every_frame_go_by_its_own_pattern(which, threads, monkeypatch):
+@pytest.mark.parametrize("volumes", [None, 0.5, 2])
+def test_a_few_places_of_every_frame_go_by_its_own_pattern(
+    volumes, which, threads, monkeypatch
+):
     """Frames undersampled regularly, each shifted against the last; and frames whose
     patterns are alike along other axes."""
     monkeypatch.setenv("MRLANG_PLACES", "2")
@@ -574,7 +688,12 @@ def test_a_few_places_of_every_frame_go_by_its_own_pattern(which, threads, monke
     before = torch.get_num_threads()
     try:
         torch.set_num_threads(threads)
-        assert _off(*_frames(patterns, (n, n, n))) < 1e-5
+        budget = None if volumes is None else int(8 * volumes * n**3)
+        memory = (
+            contextlib.nullcontext() if budget is None else mr.memory(budget=budget)
+        )
+        with memory:
+            assert _off(*_frames(patterns, (n, n, n), coils=5)) < 1e-5
     finally:
         torch.set_num_threads(before)
 
@@ -610,14 +729,20 @@ def main():
     for seed in range(*given):
         try:
             off, close = differences(seed)
+            some = with_priors(seed)
+            if some is not None and not some[0]["with priors"] < some[1]:
+                off |= some[0]
         except Exception as e:  # noqa: BLE001
             at = traceback.extract_tb(e.__traceback__)[-1]
             where = f"{os.path.basename(at.filename)}:{at.lineno}"
             if isinstance(e, KeyboardInterrupt):
                 raise
-            errors[f"{type(e).__name__} {where} {str(e)[:110]}"].append(seed)
+            what = f"{type(e).__name__} {where} {str(e)[:110]}"
+            if what not in errors:
+                print(what, seed, flush=True)
+            errors[what].append(seed)
             continue
-        if not max(off.values()) < close:
+        if "with priors" in off or not max(off.values()) < close:
             wrong.append(seed)
             print({k: f"{v:.1e}" for k, v in off.items()}, said(seed), flush=True)
     print(f"{len(wrong)} wrong: {wrong}")

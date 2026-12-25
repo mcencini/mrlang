@@ -2457,6 +2457,37 @@ def test_frames_of_their_own_pass_gradients_through_the_normal(of):
     assert rel(*found) < 1e-3
 
 
+@pytest.mark.parametrize("rank", [0, 3])
+def test_a_volume_with_few_samples_is_gridded(rank):
+    """By the predicted time, unless asked; and about as exact."""
+    from mrlang._call import extension
+
+    if not hasattr(extension(), "gridded_on_host"):
+        pytest.skip("the library is older")
+    g = torch.Generator().manual_seed(6)
+    n, coils, frames = 32, 2, 8
+    maps = torch.randn(coils, n, n, n, dtype=torch.complex64, generator=g)
+    basis = torch.randn(rank, frames, generator=g) if rank else None
+    x = torch.randn(*((rank,) if rank else ()), n, n, n, dtype=torch.complex64)
+
+    def normal(samples, **how):
+        g.manual_seed(7)
+        traj = (torch.rand(frames, samples // frames, 3, generator=g) - 0.5) * n
+        return mr.Sense(maps, traj=traj, basis=basis, **how).N
+
+    def gridded(N):
+        return any(isinstance(f, mr.NUFFT) for f in N._factors())
+
+    few, many = n**3 // 50, 8 * n**3
+    assert gridded(normal(few)) and not gridded(normal(many))
+    assert gridded(normal(many, toeplitz=False))
+    assert not gridded(normal(few, toeplitz=True))
+    exact = normal(few, toeplitz=False, tolerance=1e-6, upsampling=2.0)(x)
+    # At the default tolerance a convolution comes to 6e-4 (its function is made
+    # tighter in these tests).
+    assert rel(normal(few)(x), exact) < 1.2e-3
+
+
 @pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (36, 40), (24,)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("centred", [True, False])
@@ -2893,7 +2924,7 @@ def test_segments_along_the_readout(device, spatial):
     c = torch.randn(count, *spatial, dtype=torch.complex64, generator=g)
     w = torch.rand(shots, read, generator=g) + 0.5
     traj, maps, b, c, w = (t.to(device) for t in (traj, maps, b, c, w))
-    E = mr.Sense(maps, traj=traj, weights=w)
+    E = mr.Sense(maps, traj=traj, weights=w, toeplitz=True)
     A = mr.Segmented(E, b, c, form="basis")
     assert A.ishape == spatial and A.oshape == (coils, shots, read)
     # Few samples for the voxels: by itself it stays the chains.
@@ -3094,7 +3125,8 @@ def test_a_packed_matrix_kept_at_some_places(kind):
     x = torch.randn(shape, dtype=torch.complex64)
     F = mr.FFT(shape, axes=(1, 2))
     N = F.H @ K @ F  # as the normal of samples on the grid has it
-    assert torch.equal(N(x), (F.H @ whole @ F)(x)) and K.H is K
+    # Not to the last bit: a processor takes the whole matrix neighbours at a time.
+    assert rel(N(x), (F.H @ whole @ F)(x)) < 1e-6 and K.H is K
     assert "1 fused kernel" in N.plan()
     if kind != "bfloat16":  # alone, the catalog has it in single precision
         assert torch.equal(K(x), whole(x))
@@ -3975,6 +4007,44 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("shape", [(6, 5, 75), (9, 75)])
+@pytest.mark.parametrize("coils, count", [(0, 5), (2, 3), (2, 9)])
+@pytest.mark.parametrize("basis", ["real", "bfloat16", "complex"])
+def test_a_matrix_in_cpu_panels_takes_neighbours_together(
+    shape, coils, count, basis, tmp_path
+):
+    """The matrix across coefficients on the host, some neighbours of a row at a
+    time (lines.cuh, `mix_places`): rows longer than such a run, and what is left
+    at their end.  Against the plain kernels."""
+    from mrlang import _runtime
+    from mrlang._linop import Pad
+
+    _runtime.runtime("cpu")
+    g = torch.Generator().manual_seed(32)
+    big, lead = tuple(2 * n for n in shape), (coils,) if coils else ()
+    full = (*lead, count, *big)
+    Z = Pad((*lead, count, *shape), full, corner=True)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=False)
+    entries = count * (count + 1) // 2
+    dtype = torch.complex64 if basis == "complex" else torch.float32
+    T = torch.randn(entries, *big, dtype=dtype, generator=g)
+    if basis == "complex":  # a Hermitian matrix has a real diagonal
+        for j in range(count):
+            T[j + j * (j + 1) // 2].imag = 0
+    kept = torch.bfloat16 if basis == "bfloat16" else None
+    K = mr.Mix(T, full, axis=len(lead), packed=True, storage=kept)
+    op, image = Z.H @ F.H @ K @ F @ Z, (count, *shape)
+    if coils:
+        maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path, define=("MRLANG_LINES_LIBRARY",))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
 def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
     """In 3-D on the CPU the Toeplitz normal is the zero-filled convolution,
     run by the generated line kernels as panels (lines_cpu_*.so): the same
@@ -4014,6 +4084,32 @@ def test_compiled_solver_over_the_cpu_line_kernels():
         for how in (True, "sets")
     )
     assert rel(got, want) < 1e-4
+
+
+def test_a_mask_beside_the_phases_of_slices_is_seen_as_regular_lines():
+    """Slices excited together under a mask of every third line: the mask goes
+    into the phases, so that slices and lines fold; one that wants a gradient
+    stays, and gets it."""
+    from mrlang import _encodings, _lattice
+
+    g = torch.Generator().manual_seed(5)
+    y = torch.arange(24)
+    maps = torch.randn(3, 4, 24, 20, dtype=torch.complex64, generator=g)
+    mask = (y % 3 == 1).float()[:, None].expand(24, 20).contiguous()
+    phase = torch.exp(2j * torch.pi * torch.arange(3)[:, None, None] * y[:, None] / 3)
+    x = torch.randn(3, 24, 20, dtype=torch.complex64, generator=g)
+    A = mr.Sense(maps, mask=mask, slice_phase=phase)
+    live = mask.clone().requires_grad_()
+    B = mr.Sense(maps, mask=live, slice_phase=phase)
+    runs = _lattice._with_bands(A.N._factors())
+    assert sum(isinstance(f, tuple) for f, _ in runs) == 2
+    assert _encodings._asks_gradient(live) and not _encodings._asks_gradient(mask)
+    want = B(x)
+    assert rel(A(x), want.detach()) < 1e-6
+    assert rel(A.N(x), B.H(want).detach()) < 1e-5
+    want.abs().square().sum().backward()
+    assert live.grad is not None and live.grad[0].abs().max() == 0
+    assert live.grad[1].abs().max() > 0
 
 
 @pytest.mark.parametrize("splits", [1, 2, 3])

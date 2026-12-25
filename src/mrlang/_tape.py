@@ -237,16 +237,18 @@ class Plain:
         """See ``Strained.sweep``."""
         return op.sweep(r, back)
 
-    def prox(self, prior, v, step):
-        """The proximal step of ``prior``."""
+    def prox(self, prior, v, step, near=None):
+        """The proximal step of ``prior``, whose result is ``near`` an image."""
         prox = getattr(prior, "prox", prior)
         # A state is never changed, and a proximal step may work in place, also where
         # its size is learned and the network does not depend on it.
-        return prox(v if recorded(v) else v.clone(), step)
+        near = None if near is None else near.detach()
+        with _native.starting(prior, near):
+            return prox(v if recorded(v) else v.clone(), step)
 
-    def split(self, prior, v, step):
+    def split(self, prior, v, step, near=None):
         """The proximal step, and ``v`` less its result."""
-        z = self.prox(prior, v, step)
+        z = self.prox(prior, v, step, near)
         return z, v - z
 
     def solve(self, b, rho, linear: LinearSolve, start=None):
@@ -437,13 +439,13 @@ class Native:
         made = self._near(SWEEP, op, r.shape, [r], back)
         return op.sweep(self.materialize(r), back) if made is None else made
 
-    def prox(self, prior, v, step):
-        return self._prox(prior, v, step, False)[0]
+    def prox(self, prior, v, step, near=None):
+        return self._prox(prior, v, step, False, near)[0]
 
-    def split(self, prior, v, step):
-        return self._prox(prior, v, step, True)
+    def split(self, prior, v, step, near=None):
+        return self._prox(prior, v, step, True, near)
 
-    def _prox(self, prior, v, step, dual: bool):
+    def _prox(self, prior, v, step, dual: bool, near=None):
         shape = v.shape
         known = compiled(prior, shape)
         if known is None and (what := self._stepped(prior, shape)) is not None:
@@ -452,7 +454,8 @@ class Native:
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
         if known is None:
             w = self.materialize(v)
-            z = Plain.prox(self, prior, w, step)
+            near = None if near is None else self.materialize(near)
+            z = Plain.prox(self, prior, w, step, near)
             return z, self.sum((1.0, w), (-1.0, z)) if dual else None
         kind, layout = known
         if kind == SUM:  # z = v / (1 + t)
@@ -743,9 +746,9 @@ class Listing(Native):
     def _what(self, what, mark, prior=None) -> int:
         return super()._what(prior or what, id(prior or what))
 
-    def _prox(self, prior, v, step, dual: bool):
+    def _prox(self, prior, v, step, dual: bool, near=None):
         if compiled(prior, v.shape) is not None:
-            return super()._prox(prior, v, step, dual)
+            return super()._prox(prior, v, step, dual, near)
         what = self._what(prior, id(prior))
         z = self._add(PROX, [(*ONE, self._in(v))], v.shape, what=what)
         z = self._made(z, v.shape)

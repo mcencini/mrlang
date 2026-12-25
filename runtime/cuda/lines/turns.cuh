@@ -597,6 +597,9 @@ int turn_volume(const Op& op, const Leg* legs, unsigned count)
 	if (0 == many)
 		return 1;
 
+	if (queried())	/* every pass reads its lines before it writes them */
+		return ABLE | IN_PLACE | ADDS;
+
 	cplx* work = op.dst;
 
 	if (op.adds && (1 < many)) {

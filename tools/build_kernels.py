@@ -458,14 +458,12 @@ def catalog() -> list[mr.LinearOperator]:
         for mask, storage in itertools.product(
             (None, r(*small)), (None, torch.bfloat16)
         ):
-            A = _encodings._slices(
-                c(2, 1, *small), (2, *small), mask, c(2, *small), storage
-            )
+            image, row = (2, *small), c(1, 2, *small)
+            A = _encodings._slices(c(2, 1, *small), image, mask, None, storage, row)
             ops.extend([A @ X, X.H @ A.H, X.H @ A.N @ X])
             # The same with weights along the readout alone, also for one coil.
             line = c(2, *(1,) * (ndim - 1), 2)
             for count in (2, 1) if storage is None else (2,):
-                image = (2, *small)
                 row = _encodings._row(line, image)
                 A = _encodings._slices(
                     c(count, 1, *small), image, mask, None, storage, row
@@ -710,23 +708,36 @@ def catalog() -> list[mr.LinearOperator]:
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
     ops.append(_turned((2, 2, 2)))
-    ops += [_columned((2, 2, 2), storage) for storage in (None, torch.bfloat16)]
-    ops += [_columned((2, 2, 2), kernels=True, scaled=s) for s in (False, True)]
+    for matrix in (None, r, c):
+        for storage in (None, torch.bfloat16):
+            ops.append(_columned((2, 2, 2), storage, matrix))
+        for s in (False, True):
+            ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     return ops
 
 
-def _columned(shape, storage=None, kernels=False, scaled=False) -> mr.LinearOperator:
+def _columned(
+    shape, storage=None, matrix=None, kernels=False, scaled=False
+) -> mr.LinearOperator:
     """A normal operator whose pattern is alike along the readout, without its
-    transform there (runtime/cuda/lines/columns.cuh)."""
+    transform there (runtime/cuda/lines/columns.cuh).  ``matrix``, what makes it:
+    with a temporal basis, the coefficients in front."""
     from mrlang._coils import CoilKernels, Made
-    from mrlang._layout import _Lines
+    from mrlang._layout import _LineMix, _Lines
 
-    C = mr.Coils(c(2, *shape), shape, storage=storage)
+    lead = () if matrix is None else (2,)
+    ones = () if matrix is None else (1,)
     if kernels:
-        C = Made(CoilKernels(c(2, *shape), shape))
-    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
-    N = C.H @ F.H @ _Lines(r(*shape[:2], 1), C.oshape) @ F @ C
-    S = mr.Diagonal(r(*shape))
+        C = Made(CoilKernels(c(2, *shape), (*lead, *shape)))
+    else:
+        C = mr.Coils(c(2, *ones, *shape), (*lead, *shape), storage=storage)
+    F = mr.FFT(C.oshape, axes=(len(lead) + 1, len(lead) + 2), centred=False)
+    if matrix is None:
+        K = _Lines(r(*shape[:2], 1), C.oshape)
+    else:
+        K = _LineMix(matrix(3, *shape[:2], 1), C.oshape)
+    N = C.H @ F.H @ K @ F @ C
+    S = mr.Diagonal(r(*shape), C.ishape)
     return S @ N @ S if scaled else N
 
 

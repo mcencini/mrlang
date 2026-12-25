@@ -170,10 +170,11 @@ def test_admm_iterates(options):
         A.N,
         A.H(y),
         [mr.priors.TotalVariation(axes, 0.05), mr.priors.L1(0.02)],
+        cg_drop=0,
         iters=limit,
         cg_tol=1e-3,  # BART's; mrlang's default is lower
         monitor=lambda i, x: seen.append(i),
-        **options,
+        **({"rho": 0.5} | options),
     )
     assert len(seen) == steps
     if "abstol" in options:
