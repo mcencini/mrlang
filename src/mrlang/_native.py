@@ -1605,6 +1605,70 @@ def gauss_newton(
     return x.real.to(x0.dtype).contiguous() if real else x
 
 
+_ENERGY = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    *(ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_double),
+)
+
+
+class Smooth(ctypes.Structure):
+    _fields_ = [
+        ("normal", ctypes.POINTER(_Program)),
+        ("energy", _ENERGY),
+        ("monitor", _MONITOR),
+        ("context", ctypes.c_void_p),
+        *[(n, ctypes.c_int64) for n in ("n", "iters")],
+        *[(n, ctypes.c_double) for n in ("c", "tol", "step", "low", "high")],
+        *[(n, ctypes.c_int32) for n in ("b", "result", "rooms")],
+    ]
+
+
+def smooth(
+    normal, b, prior, x0, iters, tol, step=None, monitor=None, bounds=None
+) -> torch.Tensor:
+    """The minimizer of an energy with a gradient beside the data's term, by the
+    loops of runtime/smooth.h: ``nmapg``, or ``downhill`` within ``bounds`` of the
+    sum's curvature.  ``normal`` may be a number c: the data's term is then
+    ``c/2 |x - b|^2``, and no products are held.  Arrays: 10, 7 or 3, and b."""
+    b = b.contiguous()
+    alone = isinstance(normal, float)
+    rooms = 3 if bounds is not None else 7 if alone else 10
+    pool = Pool([torch.empty_like(b) for _ in range(rooms)])
+    pool.buffers[0].copy_(b if x0 is None else x0)
+    at_b, program = pool.add(b), None if alone else Program(normal, pool)
+
+    def energy(_context, at: int, into: int, out) -> int:
+        def call() -> None:
+            x = pool.buffers[at]
+            if into < 0:
+                out[0] = float(prior(x))
+                return
+            value, g = prior._both(x)
+            pool.buffers[into].add_(g)
+            out[0] = float(value) if bounds is None else 0.0
+
+        return pool.guard(call)
+
+    def watch(_context, i: int, at: int) -> int:
+        return pool.guard(lambda: monitor(i, pool.buffers[at]))
+
+    c = None if alone else program.struct()
+    run = Smooth(
+        None if alone else ctypes.pointer(c),
+        _ENERGY(energy),
+        _MONITOR(watch) if monitor else _MONITOR(),
+        None,
+        *(b.numel(), iters),
+        *(normal if alone else 0.0, tol, step or 0.0),
+        *((0.0, 0.0) if bounds is None else bounds),
+        *(at_b, 0, rooms),
+    )
+    name = "nmapg" if bounds is None else "downhill"
+    _launch(name, pool, ctypes.byref(run), pool.pointers())
+    return pool.buffers[run.result]
+
+
 def describe(normal, priors, like: torch.Tensor) -> str:
     """See ``_solvers.solver_plan``."""
     if library(like) is None:

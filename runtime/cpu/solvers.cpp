@@ -5,6 +5,7 @@
 // does not depend on the number of threads.
 
 #include "../layers.h"
+#include "../smooth.h"
 #include "../wavelet.h"
 #include "sweep.h"
 
@@ -931,6 +932,16 @@ EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
 EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
   Cpu v{threads};
   return gauss_newton(v, *f);
+}
+
+EXPORT int64_t mrlang_cpu_nmapg(Smooth *f, void **buffers, int threads) {
+  Cpu v{threads};
+  return nmapg(v, *f, buffers);
+}
+
+EXPORT int64_t mrlang_cpu_downhill(Smooth *f, void **buffers, int threads) {
+  Cpu v{threads};
+  return downhill(v, *f, buffers);
 }
 
 EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {

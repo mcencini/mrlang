@@ -12,6 +12,7 @@
 #include <numeric>
 
 #include "../layers.h"
+#include "../smooth.h"
 
 using namespace mrlang_solvers;
 
@@ -400,6 +401,16 @@ EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
 EXPORT int64_t mrlang_cuda_gauss_newton(Newton *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(gauss_newton(v, *f));
+}
+
+EXPORT int64_t mrlang_cuda_nmapg(Smooth *f, void **buffers, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(nmapg(v, *f, buffers));
+}
+
+EXPORT int64_t mrlang_cuda_downhill(Smooth *f, void **buffers, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(downhill(v, *f, buffers));
 }
 
 EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
