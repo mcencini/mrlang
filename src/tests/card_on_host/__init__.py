@@ -41,3 +41,30 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
         [COMPILER, *how, *flags, f"-I{HERE}", source, "-o", built], check=True
     )
     return ctypes.CDLL(str(built))
+
+
+def lines(out: pathlib.Path, *units: pathlib.Path) -> ctypes.CDLL:
+    """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
+    the ``units`` of ``mri-emit-lines``, a block's threads as threads."""
+    folder = out / "lines"
+    folder.mkdir(exist_ok=True)
+    for file in (*(RUNTIME / "cuda" / "lines").glob("*.*"), *units):
+        text = re.sub(
+            r"(\w+_kernel<[^;<>]*>)<<<(.*?)>>>\((.*?)\);",
+            r"launch_grid(\2, [&] { \1(\3); });",
+            file.read_text(),
+            flags=re.S,
+        )
+        # One block runs at a time; 48 KiB is what one may hold (lines.cuh).
+        text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[49152]", text)
+        (folder / file.name).write_text(text)
+    built = out / "lines_on_host.so"
+    sources = [
+        folder / "support.cu",
+        folder / "trial.cu",
+        *(folder / u.name for u in units),
+    ]
+    how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
+    how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
+    subprocess.run([COMPILER, *how, "-x", "c++", *sources, "-o", built], check=True)
+    return ctypes.CDLL(str(built))

@@ -224,6 +224,7 @@ def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
         for a in archs:
             flags += ["-gencode", f"arch=compute_{a},code=sm_{a}"]
         flags += [f"-DBARTORCH_PAIRED_SM={archs[-1]}0"]
+        flags += [f"-DMRLANG_PAIRED_ARCHS=_{'_'.join(archs)}"]
         cutlass = mathdx / "external" / "cutlass" / "include"
         for d in (src, src / "shim", work, mathdx / "include", cutlass):
             flags += ["-I", d]
