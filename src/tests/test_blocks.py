@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _parts, _stream, _tape, _turns, _unrolled
+from mrlang import _blocks, _native, _parts, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -895,6 +895,38 @@ def test_blocks_with_a_rho_each(kind, native):
         for g in G:
             left = left - rho * (state.x if g is None else g.N(state.x))
         assert (state.e - left).norm() < 1e-5 * b.norm()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("learned", [False, True, None])
+@pytest.mark.parametrize(
+    "name", ["ist", "fista", "ist, network", "admm, several", "pridu, several"]
+)
+def test_the_settings_are_read_once(name, learned, device, monkeypatch):
+    """What a network does with its settings read before the first step, with all of
+    them learned, none, or every second one."""
+    A, b = problem(device, (16, 12))
+    net = mr.Unrolled([blocks(A, True, device)[name]() for _ in range(4)]).to(device)
+    settings = [p for m in net.blocks for p in m.parameters()]
+    for k, p in enumerate(settings):
+        p.requires_grad_(k % 2 == 0 if learned is None else learned)
+    found = []
+    for away in (False, True):
+        monkeypatch.setattr(_blocks, "_away", lambda p, away=away: away)
+        read = _blocks.read_once(net.blocks)
+        assert all((x is not y) == away for x, y in zip(read, net.blocks, strict=True))
+        image = b.clone().requires_grad_()
+        out = net(A.N, image)
+        given = [image, *(p for p in settings if p.requires_grad)]
+        loss = out.abs().square().sum()
+        grads = torch.autograd.grad(loss, given, allow_unused=True)
+        found.append((out.detach(), *grads))
+    assert all(p.device.type == device for p in settings)
+    for got, want in zip(*found, strict=True):
+        assert (got is None) == (want is None)
+        if want is not None:
+            assert got.device == want.device and got.dtype == want.dtype
+            assert (got - want).abs().max() <= 1e-5 * want.abs().max()
 
 
 def test_what_a_step_of_total_generalized_variation_holds():

@@ -195,8 +195,8 @@ def tidy(device: torch.device) -> None:
     """Blocks that PyTorch keeps free go back to a card on which they are more than
     what is free for everybody else, or on which less than the headroom is: those of
     one stage may have sizes that the next cannot use."""
-    free, pool = torch.cuda.mem_get_info(device)[0], torch.cuda.memory_reserved(device)
-    idle = pool - torch.cuda.memory_allocated(device)
+    free, (pool, used) = torch.cuda.mem_get_info(device)[0], _pool(device)
+    idle = pool - used
     least = _SETTINGS.get().headroom * (free + pool)
     if idle > free or (idle >= KEPT_FROM and free < least):
         torch.cuda.empty_cache()
@@ -433,12 +433,23 @@ def available(device: torch.device) -> int:
     return _allowed(free_memory(device), _own(device), _SETTINGS.get())
 
 
+def _pool(device: torch.device) -> tuple[int, int]:
+    """``torch.cuda.memory_reserved`` and ``memory_allocated``.  Each of those writes a
+    table of all statistics by name to read one, and we ask several times a product."""
+    found = torch.cuda.memory_stats_as_nested_dict(device)
+    if not found:  # nothing has run on the card yet
+        return 0, 0
+    kinds = ("reserved_bytes", "allocated_bytes")
+    pool, used = (found[kind]["all"]["current"] for kind in kinds)
+    return pool, used
+
+
 def free_memory(device: torch.device) -> int:
     """Bytes an operator could take on ``device`` now."""
     if device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(device)
-        idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-        return int(free + idle)
+        pool, used = _pool(device)
+        return int(free + pool - used)
     if sys.platform == "win32":
         return _free_windows()
     if sys.platform == "darwin":
@@ -469,7 +480,7 @@ def resident() -> tuple[int, int]:
 
 def _own(device: torch.device) -> int:
     """Bytes of a card in PyTorch's arrays, the caller's and ours."""
-    return torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
+    return _pool(device)[1] if device.type == "cuda" else 0
 
 
 def _allowed(free: int, own: int, settings) -> int:
