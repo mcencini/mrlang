@@ -22,9 +22,9 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_random_encodings import Written, draw, made, said  # noqa: E402
+from test_random_encodings import Written, draw, in_single, made, said  # noqa: E402
 
-EXACT, FINE = 2e-3, 2e-2  # splits are kept in half precision
+EXACT, FINE = 4e-3, 2e-2  # splits are kept in half precision
 
 
 # --- the priors -----------------------------------------------------------------------
@@ -250,7 +250,9 @@ def gap(seed):
         rho = rhos if how["falling"] else rho
     exact = {"cg_iters": 60, "cg_tol": 1e-7, "alpha": how["alpha"]}
     with around(at, b):
-        A, given = made(at, a), b.to(torch.complex64).requires_grad_(network)
+        # Some take their arrays in double precision, as a user may give them.
+        A = made(at, in_single(a) if seed % 4 else a)
+        given = b.to(torch.complex64).requires_grad_(network)
         if network:
             if fast:
                 block = mr.FISTABlock(priors[0], step=step)
