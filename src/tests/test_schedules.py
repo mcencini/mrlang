@@ -7,7 +7,7 @@ import dataclasses
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _schedules
+from mrlang import _choices, _schedules, _stream
 
 GiB = 1 << 30
 
@@ -91,7 +91,7 @@ def test_a_function_on_the_host_crosses_behind_the_work(a40):
 @pytest.fixture
 def card(monkeypatch, a40):
     """What a NUFFT finds where its samples are on a card."""
-    from mrlang import _nufft, _paired, _stream
+    from mrlang import _nufft, _paired
 
     monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 40)
     monkeypatch.setattr(_choices, "machine", lambda device: a40)
@@ -149,3 +149,24 @@ def test_the_default_follows_the_budget(card):
     A._count_costs(out)
     text = "\n".join(_schedules.table(out._costs["found"], out._costs["chosen"]))
     assert "* lines " in text and "MiB" in text
+
+
+def test_plans_that_follow_one_another_leave_the_same_headroom(monkeypatch):
+    """Each takes all it may: together no more than 80 % of a card, not of what the
+    last one left; where the user's arrays fill it, there is still something."""
+    whole, settings = 8000, _stream.Settings()
+    own = 0
+    for part in (0.5, 1.0, 1.0, 1.0):
+        left = whole - own
+        more = int(part * _stream._allowed(left, own, settings))
+        assert own + more <= 0.8 * whole or more <= left / 2
+        own += more
+    assert _stream._allowed(whole, 0, settings) == 0.8 * whole
+    assert _stream._allowed(1000, 7000, settings) == 500
+    by_hand = _stream.Settings(budget=100)
+    assert _stream._allowed(1000, 7000, by_hand) == 100
+    # What a solver keeps in host memory is decided on it too.
+    free, held = 4000, 4000
+    monkeypatch.setattr(_stream, "free_memory", lambda device: free)
+    monkeypatch.setattr(_stream, "_own", lambda device: held)
+    assert _stream.available(torch.device("cpu")) == 2400

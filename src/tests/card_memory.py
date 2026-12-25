@@ -1,10 +1,32 @@
 """Peak memory of a call, of a card and of the host, for the benchmarks."""
 
+import ctypes
 import pathlib
 import threading
 
 import torch
 from mrlang import _runtime
+
+
+class Taken:
+    """Memory of the card that is somebody else's, as on a smaller card, until this
+    object goes.  Not PyTorch's: that would be the program's own, of which a share is
+    left free too (``_stream._allowed``)."""
+
+    def __init__(self, size: int) -> None:
+        self.size, self.at = max(int(size), 0), None
+        if not self.size:
+            return
+        torch.zeros(1, device="cuda")  # so that there is a context, and current
+        at, self.driver = ctypes.c_uint64(), ctypes.CDLL("libcuda.so.1")
+        failed = self.driver.cuMemAlloc_v2(ctypes.byref(at), ctypes.c_size_t(self.size))
+        if failed:
+            raise MemoryError(f"{self.size} bytes of the card: driver's error {failed}")
+        self.at = at
+
+    def __del__(self) -> None:
+        if self.at is not None:
+            self.driver.cuMemFree_v2(self.at)
 
 
 def peak(f) -> tuple[float, float]:

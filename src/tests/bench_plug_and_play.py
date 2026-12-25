@@ -40,6 +40,7 @@ import types
 import mrlang as mr
 import torch
 from bench_tolerance import LEVELS, delics, device, given, prepared, problem
+from card_memory import Taken
 from mrlang import _denoiser, _stream
 
 CARD = device == "cuda"
@@ -81,7 +82,7 @@ class Stages:
         yield
         if CARD:
             torch.cuda.synchronize()
-            peak = (torch.cuda.max_memory_allocated() - TAKEN) / 2**20
+            peak = torch.cuda.max_memory_allocated() / 2**20
             self.counted[name] = max(self.counted.get(name, 0.0), peak)
             self.highest[name] = max(self.highest.get(name, 0.0), self.used())
         self.now = None
@@ -344,7 +345,7 @@ if __name__ == "__main__":
         # What other processes hold is not ours; the context of this one is.
         if "card" in given:  # as on a smaller card: the rest of this one is taken
             TAKEN = whole - _stream._bytes(given["card"])
-            fill = torch.empty(TAKEN, dtype=torch.uint8, device=device)
+            fill = Taken(TAKEN)
             REST = TAKEN / 2**20
         print(torch.__version__, torch.cuda.get_device_name(), " ".join(sys.argv[1:]))
     assert delics or not CARD or "n" in given, "case=delics, or a size"

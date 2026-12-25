@@ -40,7 +40,7 @@ sys.argv = ["x", "cuda", "case=delics", f"turns={2.7 / 256 * n}"]
 import bench_tolerance as B
 import mrlang as mr
 import torch
-from card_memory import peak
+from card_memory import Taken, peak
 from mrlang import _stream
 from mrlang._runtime import nufft_library
 
@@ -124,7 +124,7 @@ def table(tolerance, exact, first):
     torch.cuda.empty_cache()
     if "card" in given:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
-        ballast = torch.empty(left, dtype=torch.uint8, device="cuda")  # noqa: F841
+        ballast = Taken(left)  # noqa: F841
     if first:
         print(f"{torch.cuda.get_device_name()}, {case} {n}^3, {A.samples} samples")
         print(E.plan("cuda"))

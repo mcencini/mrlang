@@ -34,6 +34,7 @@ import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_iteration import CARD, MIB, Meter  # noqa: E402
 from bench_tolerance import problem  # noqa: E402
+from card_memory import Taken  # noqa: E402
 from mrlang import _denoiser, _native, _runtime, _schedules  # noqa: E402
 from mrlang._stream import _bytes  # noqa: E402
 
@@ -177,12 +178,12 @@ def main() -> None:
     if "card" in given:
         whole = torch.cuda.mem_get_info()[1]
         room = whole - _bytes(given["card"])
-        rest = torch.empty(room, dtype=torch.uint8, device=device)
+        rest = Taken(room)
     if "schedule" in given:
         asked_for(given["schedule"])
     meter = Meter()
     if CARD:  # not in any other number here
-        ours = meter.base - (0 if rest is None else rest.numel() / MIB)
+        ours = meter.base - (0 if rest is None else rest.size / MIB)
         print(f"CUDA's own memory: {ours:.0f} MiB")
     N, b, x = encoding()
     net, prior = network()
