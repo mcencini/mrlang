@@ -49,7 +49,7 @@ inline double steps(int64_t n) {
   if (odd == 1)
     return std::max(twos, 1.0);
   int64_t outer = odd;
-  if (odd > 25) // MRLANG_LINES_ONCE
+  if (odd > 7) // MRLANG_LINES_ONCE
     for (int64_t a = 3; a < 32; a += 2)
       if (odd % a == 0 && odd <= a * a) {
         outer = a;

@@ -87,11 +87,13 @@ MRLANG_DEVICE cplx czero(void) { cplx z; z.x = 0.f; z.y = 0.f; return z; }
  * directly, m values at a time, so it costs m multiply-adds a value.  An
  * odd part above MRLANG_LINES_ONCE is taken as two such stages where it is
  * a product (45 = 5 9: 14 multiplications, not 45).  Matrices that are not
- * cubes come at such lengths: 180, 216, 230. */
+ * cubes come at such lengths: 180, 216, 230.  At once 9, 15, 21 and 25 would need the
+ * kernel for all factors (`Heavy`), which has too few registers: A40, 256 x 240^2, 8
+ * coils, 33.8 ms with 15 and 11.8 with 3 5. */
 #ifndef MRLANG_LINES_ODD
 #define MRLANG_LINES_ODD 31
 #endif
-#define MRLANG_LINES_ONCE 25
+#define MRLANG_LINES_ONCE 7
 
 /* A length: P = odd << log2. */
 struct Length {
