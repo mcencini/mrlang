@@ -758,7 +758,30 @@ Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
                               : nb.create<linalg::IndexOp>(l, rank - trail + t).getResult());
         }
         Value absent;
-        if (places) {
+        if (places && op.getRuns()) {
+          // A run a line: where it lies, and its start and length.
+          auto constant = [&](int64_t v) -> Value {
+            return nb.create<arith::ConstantIndexOp>(l, v);
+          };
+          auto number = [&](int64_t which) -> Value {
+            where.back() = constant(which);
+            return nb.create<arith::IndexCastUIOp>(
+                l, nb.getIndexType(), nb.create<tensor::ExtractOp>(l, places, where));
+          };
+          Value entry = where.back();
+          Value first = number(0), both = number(1);
+          Value start = nb.create<arith::RemUIOp>(l, both, constant(1 << 16));
+          Value length = nb.create<arith::DivUIOp>(l, both, constant(1 << 16));
+          Value on = nb.create<arith::SubIOp>(l, entry, start);
+          Value turned = nb.create<arith::AddIOp>(
+              l, on, nb.create<tensor::DimOp>(l, x.value, rank - 1));
+          on = nb.create<arith::SelectOp>(
+              l, nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult, entry, start),
+              turned, on);
+          absent = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::uge, on, length);
+          on = nb.create<arith::AddIOp>(l, first, on);
+          idx.push_back(nb.create<arith::SelectOp>(l, absent, constant(0), on));
+        } else if (places) {
           Value place = nb.create<tensor::ExtractOp>(l, places, where);
           Value zero32 = nb.create<arith::ConstantIntOp>(l, 0, 32);
           absent = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, place, zero32);

@@ -348,11 +348,11 @@ PyObject *gridded_on_host(host::Processor m, host::Reached reached, int64_t coil
 PyObject *schedules_found(card::Machine m, int64_t coils, int64_t rank,
                           mrlang::cost::Shape spatial, mrlang::cost::Shape longer,
                           std::vector<bool> whole, int64_t storage, bool real, int has,
-                          std::vector<int> fast, std::vector<int> slots) {
+                          std::vector<int> fast, std::vector<int> slots, double kept) {
   if (PyErr_Occurred())
     return nullptr;
   const auto all = schedules::found({coils, rank, spatial, longer, whole, storage, real, has, fast,
-                                     slots},
+                                     slots, kept},
                                     m);
   return mapped(all, [](const schedules::Schedule &s) {
            return tuple(int(s.way), s.seconds, s.held, s.splits, s.slots);

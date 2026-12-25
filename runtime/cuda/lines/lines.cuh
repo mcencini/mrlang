@@ -768,6 +768,32 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	mixed_tile(B, row + 1, nx, count, apart, l, outer, op, 1, tile, Roots{ smem }, row, tid, nthreads);
 }
 
+/* The same with the middle of that row: where the matrix is kept as a run a line
+ * (`Row` in EmitLines.cpp) it is that line's, and a line with nothing gives zeros. */
+template <class Op, class L>
+MRLANG_DEVICE auto mixed_row(cplx* B, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const cplx* table,
+		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads, int) -> decltype(op.of_row(row), void())
+{
+	const auto line = op.of_row(natural(outer, row));
+
+	if (!line.empty()) {
+
+		mixed_block(B, nx, count, apart, l, outer, table, line, smem, row, tid, nthreads);
+		return;
+	}
+
+	for (unsigned c = 0; c < count; c++)
+		for (size_t j = tid; j < nx; j += nthreads)
+			B[c * apart + row * nx + j] = czero();
+}
+
+template <class Op, class L>
+MRLANG_DEVICE void mixed_row(cplx* B, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const cplx* table,
+		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads, long)
+{
+	mixed_block(B, nx, count, apart, l, outer, table, op, smem, row, tid, nthreads);
+}
+
 /* A pointer of image k where those of image 0 and 1 are `a` and `b`. */
 template <class T>
 MRLANG_DEVICE void stepped(T*& to, const T* a, const T* b, size_t k)
@@ -882,7 +908,7 @@ template <class Op, class L>
 __global__ MRLANG_REGISTERS(L) void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	mixed_block(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	mixed_row(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x, 0);
 }
 
 template <class Op>
@@ -1320,12 +1346,11 @@ struct Mixed {
 };
 
 template <unsigned P, class Op>
-__global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+__device__ __forceinline__ void mixed_block(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem)
 {
 	using XF = typename Mixed<P>::XF;
 	using XI = typename Mixed<P>::XI;
 
-	extern __shared__ __align__(16) unsigned char smem[];
 	value* exch = reinterpret_cast<value*>(smem);
 
 	const unsigned f = threadIdx.y;
@@ -1414,6 +1439,39 @@ __global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cpl
 			line[e] = v;
 		}
 	}
+}
+
+/* With the middle of the row, as outside (`mixed_row`). */
+template <unsigned P, class Op>
+__device__ __forceinline__ auto mixed_row(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem, int)
+		-> decltype(op.of_row(nx), void())
+{
+	using XF = typename Mixed<P>::XF;
+
+	const auto line = op.of_row(natural(outer, blockIdx.x));
+
+	if (!line.empty()) {
+
+		mixed_block<P>(B, nx, apart, l, outer, line, smem);
+		return;
+	}
+
+	for (size_t j = threadIdx.x; j < nx; j += XF::block_dim.x)
+		B[threadIdx.y * apart + blockIdx.x * nx + j] = czero();
+}
+
+template <unsigned P, class Op>
+__device__ __forceinline__ void mixed_row(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem, long)
+{
+	mixed_block<P>(B, nx, apart, l, outer, op, smem);
+}
+
+template <unsigned P, class Op>
+__global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	mixed_row<P>(B, nx, apart, l, outer, op, smem, 0);
 }
 
 } // namespace dx
@@ -2378,7 +2436,7 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	std::vector<cplx> smem(shared_of(l.P, count) / sizeof(cplx));
 
 	for (size_t row = 0; row < rows; row++)
-		mixed_block(B, nx, count, apart, l, outer, table, op, smem.data(), row, 0, 1);
+		mixed_row(B, nx, count, apart, l, outer, table, op, smem.data(), row, 0, 1, 0);
 
 	return true;
 }

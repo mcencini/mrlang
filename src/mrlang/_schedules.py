@@ -56,12 +56,14 @@ def found(
     has=("sets", "grid", "lines"),
     fast=lambda splits: False,
     slots: tuple[int, ...] = (2, 1),
+    kept: float = 1.0,
 ) -> list[Schedule]:
     """The schedules in ``has`` with their time and memory on a machine ``m``.
 
     ``long``: the lengths the axes are zero-filled to.  ``fast(splits)``: whether
     the kernels with the vendor's transform inside take that form.  ``slots``: of
-    how many units of a function in host memory the card may hold at a time."""
+    how many units of a function in host memory the card may hold at a time.  ``kept``:
+    the part of a line kernel's function that is kept."""
     d = len(spatial)
     lines = "lines" in has
     made = extension().schedules(
@@ -76,6 +78,7 @@ def found(
         sum(_WAYS[name] for name in {*has}),
         tuple(int(fast(k)) for k in range(d + 1)) if lines else (),
         tuple(slots),
+        float(kept),
     )
     return [Schedule(_NAMES[way], *of) for way, *of in made]
 
