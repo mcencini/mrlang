@@ -1101,8 +1101,8 @@ def _line_kernel(text: str, plain, libraries=None):
         # Every library was told which event to wait for (``lines_wait``), and
         # one ran.  The others must not wait for it in a later kernel, when
         # the event may be gone.
-        for lib in line_libraries():
-            lib.mrlang_lines_forget()
+        for each in line_libraries():
+            each.mrlang_lines_forget()
         if code in (1, 4) and plain is not None:
             LINE_CALLS["plain"] += 1
             return plain(*args)

@@ -1,17 +1,17 @@
-# After tuning.sh: the changes made on top of PR 90 (this branch), on the A40.
-# ~/mrlang-a40/tuning/     as tuning.sh left it (PR 90's merge commit and its libraries)
-#   src/tests/conftest.py  that of this branch (it reads MRLANG_TEST_WISDOM)
-#   next/                  copy of src/mrlang/_kernels/ with the kernels, models, runtime, lines,
-#                          rigid, low_rank and epg_adjoint _cuda.so of the pull request (its CI artifacts) in their place
+# After card_tuning.sh: the changes made on top of PR 90's first part, on the A40.
+# ~/mrlang-a40/tuning/       as card_tuning.sh left it: the libraries of 1c740b0 ("new")
+# ~/mrlang-a40/tuning-next/  the code of this branch, and in src/mrlang/_kernels/ the
+#                            _cuda.so of its CI artifacts ("next")
+# "newfound", "nextfound": with the blocks found on this card.
 # One variant a process; every line gives time and whole-card peak together.
 prlimit --core=1:1 --pid $$; export PYTHONFAULTHANDLER=1
-. ~/mrlang-a40/env.sh; R=$HOME/mrlang-a40/tuning; export PYTHONPATH=$R/src; cd $R
+. ~/mrlang-a40/env.sh; R=$HOME/mrlang-a40/tuning-next; export PYTHONPATH=$R/src; cd $R
 O=$HOME/mrlang-a40/runs/tuning-next; mkdir -p $O
 run() { flock ~/a40.lock timeout 900 "$@"; }
 way() { unset MRLANG_KERNELS MRLANG_BLOCK; export MRLANG_WISDOM=0
-  case $1 in next*) export MRLANG_KERNELS=$R/next;; esac
+  case $1 in new*) export MRLANG_KERNELS=$HOME/mrlang-a40/tuning/src/mrlang/_kernels;; esac
   case $1 in next[0-9]*) export MRLANG_BLOCK=${1#next};; esac
-  case $1 in nextfound) unset MRLANG_BLOCK; export MRLANG_WISDOM=$O/wisdom.json;; esac; }
+  case $1 in newfound) export MRLANG_WISDOM=$O/wisdom-new.json;; nextfound) export MRLANG_WISDOM=$O/wisdom.json;; esac; }
 bench() { # way, output, command.  The card's memory is watched while the lock is ours.
   way $1; W=$1; T=$2; shift 2
   flock ~/a40.lock bash -c 'smi=$1; shift
@@ -29,21 +29,21 @@ OLD="--deselect $B::test_the_steps_as_layers[admm-False] --deselect $B::test_the
 
 # 1. Right answers first; stop and report if one fails.
 way next; ( cd src; run python -m pytest -q -p no:cacheprovider $OLD tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py tests/test_joint.py tests/test_models.py tests/test_native_gauss_newton.py ) > $O/tests.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
-# The same with the blocks found on this card.
-( cd src; MRLANG_TEST_WISDOM=$O/wisdom-tests.json run python -m pytest -q -p no:cacheprovider $OLD tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py ) > $O/tests-found.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
+# The same with the blocks found on this card: line kernels, our own transform.
+( cd src; MRLANG_LINES=1 MRLANG_LINES_FAST=0 MRLANG_TEST_WISDOM=$O/wisdom-tests.json run python -m pytest -q -p no:cacheprovider $OLD --deselect src/tests/test_frontend.py::test_the_line_libraries_are_here tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py ) > $O/tests-found.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
 head -c 4000 $O/wisdom-tests.json >> $O/tests-found.txt
 
 # 2. The line transform: flat images at ten lengths, then volumes.
 export MRLANG_LINES=1
-for W in new next nextfound; do bench $W flat python bench/line_lengths.py cuda; bench $W flat python bench/line_lengths.py cuda volumes; done
-for B in "" "--budget 8G"; do for W in new next nextfound; do
-  for C in cartesian subspace wave; do bench $W volumes python src/tests/bench_encodings.py --case $C --only 192 $B; done
+for W in new newfound next nextfound; do bench $W flat python bench/line_lengths.py cuda; bench $W flat python bench/line_lengths.py cuda volumes; done
+for B in "" "--budget 8G"; do for W in new newfound next nextfound; do
+  for C in cartesian subspace wave; do MRLANG_LINES_FAST=0 bench $W volumes python src/tests/bench_encodings.py --case $C --only 192 $B; done
   bench $W volumes python src/tests/bench_encodings.py --case cartesian --shape 32 432 496 $B
 done; done; unset MRLANG_LINES
 
 # 3. The gap to cuFFTDx, rank 4 (its time is in tuning.sh's gap.txt: way "new", fast on).
 for S in "192 192 192 --coils 4" "256 256 256 --coils 2"; do for B in "" "--budget 8G"; do for V in lines lines/4; do
-  for W in new next nextfound; do MRLANG_LINES_FAST=0 bench $W gap python src/tests/bench_lines.py --only $S --rank 4 --variants $V $B; done
+  for W in new newfound next nextfound; do MRLANG_LINES_FAST=0 bench $W gap python src/tests/bench_lines.py --only $S --rank 4 --variants $V $B; done
 done; done; done
 
 # 4. Threads to a block of the signal models: chosen by the runtime, then by hand.
