@@ -443,7 +443,7 @@ def series_normal(terms, coils: int):
         weights, F = one
         if functions is None:
             size = 4 * count * weights.numel()
-            kept = storage or (torch.bfloat16 if size > (16 << 20) else None)
+            kept = storage or (torch.bfloat16 if extension().large(size) else None)
             functions = torch.empty(
                 (count, *weights.shape),
                 dtype=kept or torch.float32,

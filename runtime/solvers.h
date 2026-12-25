@@ -50,9 +50,15 @@ struct Gather {
 struct Step {
   void *fn;      // KERNEL: the function
   int64_t *args; // KERNEL: its arguments; the buffers' slots are filled in
-  double factor; // SCALE: out = factor in;  ADD: out += factor in
+  union {
+    double factor; // SCALE: out = factor in;  ADD: out += factor in
+    // KERNEL: null, or the settings of a line kernel's library (mrlang_lines_tune),
+    // which `how` needs.  The kernel has said that it can (_native.Program._spare).
+    int (*tune)(int, int);
+  };
   int64_t size;  // SCALE, ADD: complex entries
-  int32_t kind, count, output_slot, in, out, padding;
+  int32_t kind, count, output_slot, in, out;
+  int32_t how; // KERNEL: SPENDS, KEEPS
   void *plain; // KERNEL: null, or fn is a line kernel, which answers 1 or
                // 4 to what it does not take, and this one runs instead
   // KERNEL: null, or every place along the first axis of the image, `shape`,
@@ -64,6 +70,10 @@ struct Step {
   // order of its axes, and is brought into this one a few places at a time.
   const Gather *gather;
 };
+
+/// The input may be written over, and may be the output; the answer is added to what
+/// the output holds.
+enum How : int32_t { SPENDS = 1, KEEPS = 2 };
 
 constexpr int64_t PLACES = -1;
 
@@ -116,8 +126,16 @@ template <std::size_t... N> Caller caller(int count, std::index_sequence<N...>) 
 /// arguments.  Non-zero: it failed.
 inline int launch(const Step &s, const int64_t *args) {
   const Caller go = caller(s.count, std::make_index_sequence<MAX_ARGS + 1>{});
-  const int code = go(s.fn, args, s.plain != nullptr);
-  if (code != 1 && code != 4)
+  const auto told = [&s](int on) {
+    if (s.how & SPENDS)
+      s.tune(8, on);
+    if (s.how & KEEPS)
+      s.tune(6, on);
+  };
+  told(1);
+  const int code = go(s.fn, args, s.plain || s.tune);
+  told(0);
+  if (!s.plain || s.how & KEEPS || (code != 1 && code != 4))
     return code;
   go(s.plain, args, false);
   return 0;

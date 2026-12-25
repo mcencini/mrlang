@@ -8,13 +8,14 @@ import pathlib
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _call
 from mrlang._apply import _memref
 from mrlang._linop import FFT, Ramp, resolved
 from test_frontend import _host_line_kernel
 
 SHAPE, ITEMS, COILS = (6, 10, 22), 3, 2
 ODD = (6, 10, 21)  # a length that a card leaves to the plain kernel
-KEEP, SPEND = 6, 8  # mrlang_lines_tune
+KEEP, SPEND, ASK = 6, 8, 9  # mrlang_lines_tune
 LEGS = {
     "one, innermost": [2],
     "one, outermost": [0],
@@ -129,6 +130,19 @@ def test_legs_are_one_kernel(name, beside, adjoint, way, tmp_path):
             assert tune(SPEND, 0) == spend and tune(KEEP, 0) == 1
         assert _rel(y, there + want) < 1e-6
         assert spend or torch.equal(x, kept)
+    # What it says of itself, having done nothing; and one array for both.
+    y = torch.full(A.oshape, 7 + 0j)
+    assert tune(ASK, 1) == 0
+    try:
+        said = fn(*_memref(x), *given, *_memref(y))
+    finally:
+        tune(ASK, 0)
+    assert (y == 7).all()
+    assert said & 16 and said & _call.ADDS
+    assert bool(said & _call.IN_PLACE) == (not items)
+    if A.ishape == A.oshape:
+        y = kept.clone()
+        assert _rel(run(y, y), want) < 1e-6
 
 
 def _rel(a, b):

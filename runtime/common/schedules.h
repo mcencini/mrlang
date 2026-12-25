@@ -44,6 +44,9 @@ constexpr double SLOWER = 1.05;
 /// with one slot, 357 with two, 12 ms a crossing of 27.
 constexpr double WAITS = 0.17;
 
+/// Bytes of the coil images that are taken at once.
+constexpr int64_t TOGETHER = 16 << 20;
+
 /// The ways, by the names `NUFFT(toeplitz=)` calls them.
 enum Way { SETS = 1, GRID = 2, PAIRS = 4, OCTET = 8, LINES = 16 };
 
@@ -68,8 +71,6 @@ struct Case {
   std::vector<int> slots{2, 1}; // units of a function in host memory that the card may
                                 // hold at a time
   Shape octet;              // the grid of that kernel, or none
-  int64_t on_host_from = 16 << 20; // bytes of a function from which it stays there
-  int64_t together = 16 << 20;     // of the coil images that are taken at once
 };
 
 /// The product a convolution is, in order of application: maps, a ramp for the axes
@@ -173,7 +174,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
            card::seconds(counts::plain(convolution(some, c.rank, n, shape, ramp, number)), m);
   };
   auto at_once = [&](int64_t points) {
-    return std::min(c.coils, std::max<int64_t>(1, c.together / (COMPLEX * c.rank * points)));
+    return std::min(c.coils, std::max<int64_t>(1, TOGETHER / (COMPLEX * c.rank * points)));
   };
   auto volumes = [&](const Shape &shape) { return c.rank * cost::between(n, shape, false); };
   auto streamed = [&](Schedule s, double each, int64_t unit, int64_t units, int64_t beside) {
@@ -196,7 +197,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
       }
     const double each = plain(n, ramp, some);
     const int64_t unit = number * triangle * v, beside = 2 * COMPLEX * c.rank * v * some;
-    if (count > 1 && count * unit > c.on_host_from)
+    if (count > 1 && cost::large(count * unit))
       streamed({SETS}, each, unit, count, beside);
     else
       out.push_back({SETS, count * each, count * unit + beside});
@@ -214,7 +215,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
     shape.back() *= 2;
     const int64_t unit = 2 * c.storage * triangle * v;
     const double each = lines(shape, true, quick, c.storage);
-    if (4 * COMPLEX * triangle * v > c.on_host_from)
+    if (cost::large(4 * COMPLEX * triangle * v))
       streamed({PAIRS}, each, unit, 4, volumes(shape));
     else
       out.push_back({PAIRS, 4 * each, 4 * unit + volumes(shape)});

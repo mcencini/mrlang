@@ -144,6 +144,12 @@ struct Tune {
 
 Tune& tune(void);
 
+/* The answers to that, beside those of a kernel that does not take the product. */
+enum Able { ABLE = 16, IN_PLACE = 1, ADDS = 2 };
+
+unsigned& query(void);	/* on its own for the same reason as `spending` */
+inline bool queried(void) { return 0 != query(); }
+
 /* Whether pass `k` (1: along z in, 2: along y in, 3: the innermost,
  * 4: along y back, 5: along z back) is left out. */
 inline bool until(unsigned k) { return (0 != tune().upto) && (tune().upto < k); }
@@ -2172,6 +2178,11 @@ inline unsigned& spending(void)
 	return on;
 }
 
+inline unsigned& query(void)
+{
+	static thread_local unsigned on = 0;
+	return on;
+}
 
 #endif
 
