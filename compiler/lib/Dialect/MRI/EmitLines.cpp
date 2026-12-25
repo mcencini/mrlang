@@ -345,9 +345,10 @@ void emitSignature(raw_ostream &os, func::FuncOp fn) {
 /// does anything: what it can do beside writing its answer into an array nobody reads,
 /// for a caller that asks (`Tune::ask`, lines.cuh).  `place`: the input and the output may
 /// be one array, as every place of the image is read before it is written and not
-/// after; `adds`: the answer can be added to what the output holds (`keeps`).
-void emitAble(raw_ostream &os, bool place, bool adds) {
-  os << "#ifndef __CUDACC__\n\tif (queried())\n\t\treturn ABLE" << (place ? " | IN_PLACE" : "")
+/// after; `adds`: the answer can be added to what the output holds (`keeps`).  `later`:
+/// the passes for a card say so themselves, once they know that they take the lengths.
+void emitAble(raw_ostream &os, bool place, bool adds, bool later = false) {
+  os << (later ? "#ifdef MRLANG_LINES_LIBRARY" : "#ifndef __CUDACC__") << "\n\tif (queried())\n\t\treturn ABLE" << (place ? " | IN_PLACE" : "")
      << (adds ? " | ADDS" : "") << ";\n\n#endif\n";
 }
 
@@ -1286,7 +1287,7 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
         many = "(size_t)z" + std::to_string(p.arg) + "_0";
   }
   // Not several volumes made of one, or made into one.
-  emitAble(os, !items || (itemsIn && itemsOut), true);
+  emitAble(os, !items || (itemsIn && itemsOut), true, true);
   if (items)
     os << "\n\tconst Run whole = r;\n\n\tfor (size_t i = 0; i < " << many << "; i++) {\n\n"
        // One volume that all of them read is free with the last.

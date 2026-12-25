@@ -1254,8 +1254,23 @@ def _line_kernel(text: str, plain, libraries=None):
             _choices.blocks(lib, torch.device("cuda", torch.cuda.current_device()))
         return True
 
+    def in_place(*args) -> bool:
+        """Whether the kernel that would run may write over its input."""
+        for lib, fused in found:
+            lib.mrlang_lines_tune(9, 1)
+            try:
+                said = fused(*args)
+            finally:
+                lib.mrlang_lines_tune(9, 0)
+            if said not in (1, 4):
+                return said & 17 == 17  # ``Able``, lines.cuh
+        return False
+
     run.fused = True
     run.form = symbol(text, True)
+    # The others do not know the question, and would run.
+    knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
+    run.in_place = in_place if "mri.ramp" in text and knows else None
     return run
 
 

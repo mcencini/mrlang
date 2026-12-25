@@ -313,9 +313,9 @@ extern "C" unsigned long long mrlang_lines_held_bytes(void)
 extern "C" int mrlang_lines_tune(int what, int value)
 {
 	mrlang_lines::Tune& t = mrlang_lines::tune();
-	unsigned* field[9] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep, &t.heard, &mrlang_lines::spending() };
+	unsigned* field[10] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep, &t.heard, &mrlang_lines::spending(), &mrlang_lines::query() };
 
-	if ((what < 0) || (what > 8) || (value < 0))
+	if ((what < 0) || (what > 9) || (value < 0))
 		return -1;
 
 	if ((0 == what) && (0 != value) && ((value < 32) || (value > 1024) || (0 != value % 32)))

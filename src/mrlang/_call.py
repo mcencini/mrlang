@@ -199,6 +199,16 @@ class Launch:
             for fn, words, at, oshape in steps
         ]
         self.dtype, self.device = dtype, device
+        self.over = [None] * len(self.stages)  # may each write over its input
+
+    def _over(self, i: int, args, shape) -> bool:
+        """Whether kernel ``i`` can have its input's array for its output."""
+        if self.over[i] is None:
+            fn, _, _, oshape = self.stages[i]
+            ask = getattr(fn, "in_place", None)
+            same = ask is not None and tuple(shape) == oshape
+            self.over[i] = same and ask(*args)
+        return self.over[i]
 
     def attempt(self, x: torch.Tensor) -> None:
         return None
@@ -231,6 +241,8 @@ class Launch:
                     x = y
                     continue
                 y = None
+            if y is None and (i > 0 or spend) and self._over(i, args, x.shape):
+                y = x
             if y is None:
                 y = torch.empty(oshape, dtype=self.dtype, device=self.device)
             args[at] = args[at + 1] = ctypes.c_void_p(y.data_ptr())

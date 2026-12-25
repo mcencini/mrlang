@@ -118,7 +118,8 @@ Four cores, 32 x 432 x 496, the same answers to the last bit, before / now:
 | CG, 4 iterations, on the shots | 3360 / 3090 | 366 / 261 |
 | CG, 4 iterations, on the sum | 784 / 740 | 261 / 209 |
 
-On a card the kernels do not answer yet, so nothing changes there.
+On a card the rotations answer (`turn_volume`), and sums already added into one array; the kernels with
+coils read their input once a coil, so it cannot be their output. Not run on a card yet.
 
 ### What a training step holds
 
