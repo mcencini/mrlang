@@ -24,7 +24,7 @@ import torch
 sys.path.insert(0, os.path.dirname(__file__))
 from test_random_encodings import Written, draw, made, said  # noqa: E402
 
-EXACT, FINE = 1e-3, 2e-2
+EXACT, FINE = 2e-3, 2e-2  # splits are kept in half precision
 
 
 # --- the priors -----------------------------------------------------------------------
