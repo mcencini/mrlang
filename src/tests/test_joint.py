@@ -386,6 +386,17 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
         assert rel(*solved) < 1e-2
 
 
+def balanced(spatial):
+    """T1, T2 and an amplitude behind an inversion and 12 balanced pulses."""
+    train = mr.Train().pulse(3.1).spoil()
+    for i in range(12):
+        train.pulse(0.6, math.pi * (i % 2)).wait(3e-3)
+        train.sample(math.pi * (i % 2)).wait(3e-3)
+    made = mr.EPGSequence(train, states=1)
+    made.receiver = -1j
+    return made.operator(spatial, "T1", "T2", rates=("T1", "T2"), scale={"T2": 3.0})
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     """The images made of the derivative's last column, for the gradient with
@@ -394,13 +405,8 @@ def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     from mrlang._model import _Problem
     from mrlang._sequences import Halves
 
-    spatial, train = (6, 8, 10), mr.Train().pulse(3.1).spoil()
-    for i in range(12):
-        train.pulse(0.6, math.pi * (i % 2)).wait(3e-3)
-        train.sample(math.pi * (i % 2)).wait(3e-3)
-    made = mr.EPGSequence(train, states=1)
-    made.receiver = -1j
-    M = made.operator(spatial, "T1", "T2", rates=("T1", "T2"), scale={"T2": 3.0})
+    spatial = (6, 8, 10)
+    M = balanced(spatial)
     G = mr.JointCoils(M, COILS)
     k = torch.rand(12, 200, 3, generator=torch.manual_seed(1)) - 0.5
     k = (k * torch.tensor(spatial[::-1])).to(device)
@@ -419,6 +425,77 @@ def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     assert N.s.rest is None  # not needed once the gradient is there
     assert rel(g, gradient) < 1e-4
     assert rel(N(d), normal(d)) < 2e-3
+
+
+@pytest.mark.parametrize("reals", [0, 1, 2, 3])
+def test_within_voxels_is_the_inverse(reals):
+    from mrlang._precond import WithinVoxels
+
+    P, spatial = 3, (4, 5)
+    a = torch.randn(P, 5, *spatial, generator=torch.manual_seed(1))
+    whole = torch.einsum("ik...,jk...->ij...", a, a)
+    whole += 0.5 * torch.eye(P)[..., None, None]
+    B = torch.stack([whole[i, j] for i in range(P) for j in range(i + 1)])
+    phase = torch.sgn(cplx(*spatial, seed=2))
+    M = WithinVoxels((P + 2, *spatial), B, reals, phase, 4.0)
+    x = cplx(P + 2, *spatial, seed=3)
+    C = P - reals  # complex maps, last in x and first in the matrix
+    x[:reals] = x[:reals].real
+    seen = torch.cat([x[reals:P] * phase.conj(), x[:reals]])
+    want = torch.linalg.solve(whole.movedim((0, 1), (-2, -1)), seen.real.movedim(0, -1))
+    got = M(x)
+    turned = torch.cat([got[reals:P] * phase.conj(), got[:reals]])
+    assert rel(turned.real, want.movedim(-1, 0)) < 2e-2  # in bfloat16
+    assert not reals or float(got[:reals].imag.abs().max()) == 0
+    if C:
+        block = whole[:C, :C].movedim((0, 1), (-2, -1))
+        want = torch.linalg.solve(block, seen[:C].imag.movedim(0, -1))
+        assert rel(turned[:C].imag, want.movedim(-1, 0)) < 2e-2
+    assert rel(got[P:], x[P:] / 4) < 1e-6
+
+
+def test_irgnm_preconditioned_within_voxels(monkeypatch):
+    """The minimum of fista, and its gradient by the prior's weight."""
+    from mrlang._model import _Problem
+
+    spatial = (6, 8, 10)
+    G = mr.JointCoils(balanced(spatial), 2)
+    k = torch.rand(12, 900, 3, generator=torch.manual_seed(1)) - 0.5
+    k = k * torch.tensor(spatial[::-1])
+    F = mr.DynamicNUFFT(k, G.oshape, toeplitz=False, tolerance=1e-5) @ G
+    x0 = torch.zeros(G.ishape, dtype=torch.complex64)
+    x0[:3] = torch.tensor([1.0, 3.0, 1.0])[:, None, None, None]
+    G.coefficients(x0)[:, 1, 1, 1] = 20.0  # the centre: about as large as the maps
+    true = x0 + 0.02 * cplx(*G.ishape, seed=5)
+    true[:3] = x0[:3] * (1 + 0.1 * cplx(3, *spatial, seed=6).real)
+    y = F(true)
+    # A ridge everywhere: without, some directions are flat, and no solver ends.
+    P, a = mr.priors, 1e-2
+    ridge = torch.ones(1)
+    gradient, normal, _ = _Problem(F, y).step(x0)
+    b = gradient + normal(x0)
+
+    def energy(x):
+        data = (x.conj() * (0.5 * normal(x) - b)).real.sum(dtype=torch.float64)
+        rest = x[:3].abs().sum() + 0.5 * (ridge * x.abs().square()).sum()
+        return float(data + a * rest)
+
+    monkeypatch.setattr(mr.IRGNMBlock, "_turns", lambda self, k: self.cg_iters)
+    monkeypatch.setattr(mr.IRGNMBlock, "ADMM", (30, 10))
+    found = []
+    for more in (dict(precond=mr.Voxelwise(0.01)), dict(cg_iters=300)):
+        weight = torch.tensor(1.0, requires_grad=True)
+        prior = P.Parts((3, P.L1(weight)), (G.pages, None))
+        how = dict(iters=1, alpha=a, alpha_min=a, ridge=ridge, prior=prior)
+        x = mr.irgnm(F, y, x0, **how, **more)
+        x[:3].abs().square().sum().backward()
+        found.append((x.detach(), energy(x.detach()), float(weight.grad)))
+    (x, e, g), (want, least, h) = found
+    assert abs(e - least) < 1e-4 * (energy(x0) - least)
+    assert rel(x[:3], want[:3]) < 1e-2
+    assert g == pytest.approx(h, rel=0.01)
+    with pytest.raises(ValueError, match="prior"):
+        mr.irgnm(F, y, x0, precond=mr.Voxelwise())
 
 
 @pytest.mark.parametrize("real", [True, False])

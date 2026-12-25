@@ -26,6 +26,7 @@ import torch
 from ._algebra import _Block, hstack
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._precond import WithinVoxels
 from ._runtime import series_library
 from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
@@ -478,6 +479,8 @@ class FrameByFrame:
         self.wide = (G.maps + G.coils, *G.ishape[1:])
         self._groups: list | None = None
         self._series: tuple | None = None
+        self._density: list[float] | None = None
+        self.voxelwise = False  # whether `_CoilByCoil.within` is needed
         #: The encodings as tables, where every image has few samples.
         self.few: FewSamples | None = None
         if FewSamples.serves(E.terms, G.ishape[1:], y.device):
@@ -560,14 +563,30 @@ class FrameByFrame:
             return True
         return not isinstance(model, LookLocker) or self.series() is None
 
+    def density(self) -> list[float]:
+        """The mean of the diagonal of every image's ``E^H E``, by one product with
+        phases at random."""
+        if self._density is None:
+            like = self.y.new_empty((1, *self.shape[1:]))
+            g = torch.Generator(like.device).manual_seed(1)
+            turns = torch.rand(like.shape, generator=g, device=like.device)
+            v = torch.polar(torch.ones_like(turns), turns.mul_(2 * math.pi))
+            self._density = [
+                abs(a) ** 2 * float(torch.vdot(v.flatten(), A.N(v).flatten()).real)
+                for a, A in ((a, A._slab(1, None)) for a, A in self.terms)
+            ]
+            self._density = [d / v.numel() for d in self._density]
+        return self._density
+
     def each_coil(self) -> bool:
         """Whether the coils go one by one."""
         room = 8 * self.G.coils * math.prod(self.shape[1:])
+        large = room >= self.COILS.get(self.y.device.type, math.inf)
         return (
             self.few is None
             and len(self.shape) == 4
             and hasattr(self.G.smooth, "each")
-            and room >= self.COILS.get(self.y.device.type, math.inf)
+            and (large or self.voxelwise)
         )
 
     def step(self, x: torch.Tensor):
@@ -812,6 +831,7 @@ class _CoilByCoil(LinearOperator):
         self.at, self.coefficients = G.coefficients(x).detach().clone(), G.coefficients
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
+        self.density = step.density
         self.ishape = self.oshape = step.shape
 
     @property
@@ -849,6 +869,50 @@ class _CoilByCoil(LinearOperator):
         done[: self.maps] = self.real.H(out[: self.maps].contiguous())
         done[self.maps :] = 0
         return done, blocks
+
+    def within(self, rho: float, ridge: float) -> tuple[WithinVoxels, float]:
+        """The preconditioner `Voxelwise` for this and ``rho`` times the images'
+        energy per voxel, which it returns too; ``ridge`` more for the coils."""
+        if type(self.real) is not RealPart or self.real.scale is None:
+            raise NotImplementedError(
+                "mr.Voxelwise is for signals that are an amplitude times a real "
+                "function of the tissue"
+            )
+        spatial, P, reals = self.ishape[1:], self.maps, self.real.count
+        order = [*range(reals, P), *range(reals)]  # as `WithinVoxels` has them
+        z = self.at.new_zeros((P + 1, *spatial))
+        u = z.new_empty((P, 1, *spatial))
+        B = u.real.new_zeros((P * (P + 1) // 2, *spatial))
+        one, other = torch.ones_like(z[0]), 0.0
+        for t, density in enumerate(self.density()):
+            s = None if self.s is None else self.s[t]
+            z[P] = 1
+            self._pass(t, s, one, False, z, u[0])
+            other += density * float(u[0].abs().square().mean())
+            z[P] = 0
+            for c, p in zip(u, order, strict=True):
+                z[p] = 1
+                self._pass(t, s, one, False, z, c)
+                z[p] = 0
+            for i in range(P):
+                for j in range(i + 1):
+                    at = WithinVoxels._at(i, j)
+                    B[at].addcmul_(u[i, 0].real, u[j, 0].real, value=density)
+        rss = torch.zeros_like(B[0])
+        for c in range(len(self.at)):
+            rss += self.there(self.at[c : c + 1])[0].abs().square()
+        size = self.real.scale.abs()
+        for i in range(P):
+            for j in range(i + 1):
+                b = B[WithinVoxels._at(i, j)].mul_(rss)
+                for k in (i, j):
+                    if k >= P - reals:
+                        b.mul_(size)
+            B[WithinVoxels._at(i, i)] += rho * other
+        phase = torch.sgn(self.real.scale)
+        phase[phase == 0] = 1
+        shift = rho * other
+        return WithinVoxels(self.ishape, B, reals, phase, other + shift + ridge), shift
 
     def _wide(self, x: torch.Tensor | None) -> torch.Tensor:
         z = self.at.new_zeros((self.maps + 1, *self.ishape[1:]))

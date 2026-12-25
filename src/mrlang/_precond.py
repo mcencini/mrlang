@@ -323,6 +323,101 @@ class _Fixed:
         pass
 
 
+class Voxelwise:
+    """What a Gauss-Newton system couples within a voxel, as its preconditioner::
+
+        x = mr.irgnm(F, y, x0, prior=prior, precond=mr.Voxelwise())
+
+    The images say much about one parameter of a voxel and little about another:
+    of a balanced train 25 times less about T2 than about T1.  Solvers by
+    products alone find the second long after the first.  Here the matrix of
+    each voxel's parameters, ``J^H J`` times the squares of the coil maps and the
+    samples per voxel, is made in every Newton step and solved exactly.
+
+    For volumes with coils unknown (``mr.JointCoils``) under an encoding per
+    image, whose signal is an amplitude times a real function of the tissue; the
+    normal operator then takes a coil at a time.
+    ``rho`` is the weight that couples the two halves of ``mr.admm``, by which
+    the steps with a prior are then solved, in units of the images' energy per
+    voxel; any gives the same solution.  Holds the matrices' factors in bfloat16, 12
+    bytes a voxel for three parameters.
+    """
+
+    def __init__(self, rho: float = 0.1) -> None:
+        self.rho = float(rho)
+
+
+class WithinVoxels(LinearOperator):
+    """``(B + shift)^-1`` for the ``maps`` in front, with ``B`` real, symmetric
+    and of every voxel, and ``1 / other`` behind them.
+
+    ``B`` comes as the volumes of its lower triangle, row by row, which become the
+    factor's: ``M^T M`` stays positive whatever bfloat16 rounds.  The complex maps
+    are first in it, seen from the ``phase`` of the amplitude, then the ``reals``,
+    of which there are no imaginary parts: so the factor's first block is that of
+    the imaginary parts alone."""
+
+    _native = True
+    _label = "within voxels"
+
+    def __init__(self, shape, B: torch.Tensor, reals: int, phase, other: float) -> None:
+        self.ishape = self.oshape = tuple(shape)
+        self.reals, self.phase, self.other = reals, phase, other
+        self.maps = P = round((2 * len(B) + 0.25) ** 0.5 - 0.5)
+        at = self._at
+        for j in range(P):  # Cholesky, in place
+            for k in range(j):
+                B[at(j, j)].addcmul_(B[at(j, k)], B[at(j, k)], value=-1)
+            B[at(j, j)].clamp_(min=1e-12).sqrt_()
+            for i in range(j + 1, P):
+                for k in range(j):
+                    B[at(i, j)].addcmul_(B[at(i, k)], B[at(j, k)], value=-1)
+                B[at(i, j)].div_(B[at(j, j)])
+        for j in range(P):  # and its inverse
+            B[at(j, j)].reciprocal_()
+            for i in range(j + 1, P):
+                total = B[at(i, j)].mul_(B[at(j, j)])
+                for k in range(j + 1, i):
+                    total.addcmul_(B[at(i, k)], B[at(k, j)])
+                total.div_(B[at(i, i)]).neg_()
+        self.factor = B.to(torch.bfloat16)
+
+    @staticmethod
+    def _at(i: int, j: int) -> int:
+        return i * (i + 1) // 2 + j
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        P, C = self.maps, self.maps - self.reals
+        out = torch.empty_like(x)
+        torch.div(x[P:], self.other, out=out[P:])
+        order = [*range(self.reals, P), *range(self.reals)]
+        for at in range(0, self.factor[0].numel(), 1 << 22):
+            v = slice(at, at + (1 << 22))
+            M = self.factor.flatten(1)[:, v].float()
+            turn = self.phase.reshape(-1)[v]
+            r = [x[i].reshape(-1)[v] for i in order]
+            r = [u * turn.conj() if i < C else u.real for i, u in enumerate(r)]
+            for i in reversed(range(P)):  # M r, from below in its own memory
+                u = M[self._at(i, i)] * r[i]
+                for k in range(i):
+                    w = r[k] if i < C else r[k].real if k < C else r[k]
+                    u += M[self._at(i, k)] * w
+                r[i] = u
+            for i in range(P):  # M^T
+                u = M[self._at(i, i)] * r[i]
+                for k in range(i + 1, P):
+                    u += M[self._at(k, i)] * r[k]
+                out[order[i]].reshape(-1)[v] = u * turn if i < C else u.to(x.dtype)
+        return out
+
+    def _name(self) -> str:
+        return "Voxelwise"
+
+
 def around(precond, J: LinearOperator, lam: float):
     """``precond`` for a Gauss-Newton step with derivative ``J``, or None."""
     if isinstance(precond, Circulant):
