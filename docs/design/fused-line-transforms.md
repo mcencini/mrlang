@@ -161,6 +161,43 @@ cases. Not taken yet, by number of catalog forms: transforms that are not
 over the last axes (stacks, 28), a matrix that is not packed (14), a matrix
 per item.
 
+## A matrix kept as a run of every line
+
+Radial and spiral samples leave the corners of k-space empty, and the function of
+A^H A is small there.  bartorch leaves those places out (`compress_psf`,
+src/csrc/substitute/nufft_finufft.c) through a table with a number for every
+voxel.  On its frequency sets that is a small part of the function; on the
+zero-filled grid of a 256^3 image it is 512 MiB.  A line through a ball or a
+cylinder meets it in one run, so here the table has two numbers a line, where the
+run lies in what is kept, and its start and length: 2 MiB (`runs` on `mri.mix`).
+
+The innermost pass asks for its line's run once (`Row` in EmitLines.cpp,
+`mixed_row` in lines.cuh); a line with nothing (18 % of them) is not
+transformed at all.  The form exists for 3-D zero-filled volumes with a real
+matrix in bfloat16, whole and in two or four units; kernels of other forms are
+what they were, byte for byte.
+
+It is for the user to ask for (`NUFFT(compress=True)`, `mr.Sense(compress=True)`),
+since it changes A^H A.  The plan says how much is kept and the norm of what is
+not, which bounded the error on noise in every case tried.  Kept are the places
+within four cells of the image's grid of a sample, 57 % at 256^3.  Fifteen steps of
+conjugate gradients against those with the whole function, `|x - x0| / |x0|`:
+
+| samples | one cell | two | four |
+| --- | --- | --- | --- |
+| radial, 64^3, rank 1 | 2.3e-4 | 2.4e-5 | 1.8e-5 |
+| the same, weighted for their density | 3.0e-2 | 3.8e-3 | 1.7e-3 |
+| radial, 64^3, rank 4, weighted | 5.6e-2 | 1.4e-3 | 6.3e-4 |
+| spirals, 32^3, rank 4, weighted | 4.9e-2 | 5.2e-3 | 7.5e-4 |
+| spirals, 32^3, few samples | 1.4e-2 | 1.3e-2 | 6.5e-3 |
+| half a sphere, 32^3 | 0.2 | 1.0 | 3.6 |
+
+**The last row is not to be used.**  Where samples leave part of k-space empty and
+neither a prior nor `lam` settles the image there, A^H A has eigenvalues near
+zero; what is left out makes some of them negative, and conjugate gradients
+diverge.  mrlang warns when far less is kept than samples in all directions need.
+With one coefficient the function is a tenth of rank 4's and is kept whole.
+
 ## A matrix per item
 
 With the items between the coefficients and the grid (the normal of a mask
