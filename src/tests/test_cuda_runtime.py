@@ -198,6 +198,9 @@ namespace mrlang_lines {
 struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
 struct Blocks { unsigned threads, lines; };
+struct Length { unsigned P; };
+inline bool length_of(unsigned, Length*) { return true; }
+inline unsigned tile_of(unsigned) { return 8; }
 enum { PASS_STRIDED, PASS_INNER, PASS_MIXED };
 #define MRLANG_LINES_FULL 6
 #define MRLANG_LINES_SHARED 49152
