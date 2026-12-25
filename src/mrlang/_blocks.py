@@ -41,7 +41,7 @@ from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind, chosen
-from ._solvers import _check_untransformed, _inner, _steps, max_eig
+from ._solvers import _check_untransformed, _inner, _one_prior, _steps, max_eig
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
@@ -302,6 +302,7 @@ class ISTBlock(ProximalBlock):
         plans: dict = _plans()
 
     def __init__(self, prior, *, step: float = 0.95, eigen: bool = False) -> None:
+        _one_prior(prior, type(self).__name__, "ADMMBlock or PRIDUBlock")
         super().__init__([prior])
         self.step = self.setting(step)
         self.eigen = bool(eigen)

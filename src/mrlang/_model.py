@@ -25,7 +25,15 @@ from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
 from ._precond import around
 from ._sequences import SequenceModel, jacobian_room
-from ._solvers import _dot, _fista_solution, _reaches, _run_fista, cg, max_eig
+from ._solvers import (
+    _dot,
+    _fista_solution,
+    _one_prior,
+    _reaches,
+    _run_fista,
+    cg,
+    max_eig,
+)
 from ._torchop import TorchOp
 
 
@@ -629,6 +637,7 @@ class IRGNMBlock(torch.nn.Module):
         self.redu = torch.nn.Parameter(torch.tensor(float(redu)), False)
         self.alpha_min = float(alpha_min)
         self.cg_iters, self.cg_tol = int(cg_iters), float(cg_tol)
+        _one_prior(prior, "irgnm", "inner= with mr.admm")
         if inner is not None and precond is not None:
             raise ValueError("a preconditioner goes to the solver in inner")
         if prior is not None and (inner is not None or precond is not None):

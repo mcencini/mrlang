@@ -1214,14 +1214,30 @@ geometric mean:
 | iterations / best | 4.1 | 2.1 | 1.36 | 1.16 | 1.41 | 2.3 |
 
 So `rho=None`, the default of `mr.admm`, makes it a fifth (`_fitting_rho`). The image's
-size is that of the first steepest-descent step, for one product with `A.N`, there where
-the image is not empty. Images that a prior looks at one by one, such as the coefficients
+size is that after a few steps of conjugate gradients, there where the image is not
+empty: one on Cartesian data, for one product with `A.N`, and up to five while the
+residual is more than half of the right-hand side. For data off the grid with a basis the
+first step alone gave an image five to ten times too small, and so a `rho` as much too
+large. Distance to the solution after 20 iterations, 16 x 24 x 24, 6 coils, 4
+coefficients, with that and with now: spiral, total variation 12.8 to 3.3 % (23 and 37
+products); radial, total variation 9.1 to 2.9 (28, 46), wavelets 78 to 21 (22, 38), low
+rank 50 to 1.4 (23, 65). Images that a prior looks at one by one, such as the coefficients
 of a basis, count by their mean size: the largest one alone made `rho` three to ten times
 too small for 0.2 % on Cartesian data, their geometric mean three times too large on radial
 data. (With the mean, the threshold of 0.2 takes 1.3 and 1.6 times the best value's
 iterations to 1 % with a basis; the table above has the largest one.) Every prior says how its threshold compares with such an image:
 entries shrunk together by the square root of their number, blocks by their weight over
-the square root of their entries. Several priors take the geometric mean. A denoiser or a
+the square root of their entries.
+
+Of several priors each has the `rho` that fits it, where its transform can take it:
+finite differences `s` times as large with a weight `s` times smaller are the same prior
+with a `rho` `s^2` times larger (`_fit`), so the loops know one `rho` only. Those on the
+image itself share the geometric mean of theirs. Wavelets and total variation, weights a
+factor of 10 to 30 apart, distance after 15 and 30 iterations with the mean for both and
+with one each: Cartesian 1.24, 0.48 and 0.29, 0.11 %, with a basis 0.60, 0.12 and 0.05,
+0.02 %; radial 1.40, 0.37 and 0.28, 0.11 %. In two of eight cases, both off the grid with
+a basis, the mean was closer, by up to a third.
+ A denoiser or a
 constraint has no threshold, and gets 0.5. `mr.ADMMBlock` keeps 0.5, since `rho` is a
 parameter of a network there.
 
@@ -1390,7 +1406,7 @@ was four to eight times faster.
 
 What the warm start makes useless is a tolerance relative to the right-hand side. One
 relative to the residual that the warm start leaves has neither fault: a solve ends once
-the residual is a tenth of it (`cg_drop=0.1`), after ten steps at the latest, and always
+the residual has fallen to a part of it (`cg_drop`, now 0.3), after ten steps at the latest, and always
 does something. `mr.admm` does this unless `cg_iters` or `cg_tol` is given. Neither the
 problem nor what the iterations converge to depends on it. The scalar it compares is
 the one the tolerance needs anyway. Distance to the solution and products with `A.N`,
@@ -1423,3 +1439,18 @@ rows, 0.05 for the others), two threads, plain and with `mr.Circulant`:
 
 Three fixed steps are as fast here, but stalled above; the rule finds its number of steps
 itself. The preconditioner is worth its memory (an image and half of one) on radial data.
+
+The tables above are of a tenth. With 0.3, the default since, more iterations of fewer
+steps get there with fewer products. Products with `A.N` until 1 % and 0.3 %, 16 to 20 x
+24 x 24, 6 coils, 5 % noise, `rho` by itself, for a tenth and for 0.3:
+
+| | circulant | without |
+|---|---|---|
+| Cartesian, total variation | 30, 53 and 19, 34 | 51, 85 and 33, 55 |
+| Cartesian, 4 coefficients, wavelets | 10, 25 and 10, 19 | 25, 53 and 25, 46 |
+| radial, total variation | 53, 90 and 37, 62 | 99, 155 and 57, 90 |
+| radial, wavelets | 88, 149 and 61, 102 | 123, 199 and 94, 151 |
+
+After 30 iterations the image is as close, or a little less (0.49 and 0.63 % for the
+wavelets), for two thirds of the products. A solve then takes one or two steps, and the
+limit of ten is hardly ever met.
