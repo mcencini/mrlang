@@ -3,13 +3,19 @@ the steps along one axis after the other."""
 
 import contextlib
 import ctypes
+import os
+import pathlib
+import subprocess
 import types
 
 import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply, _wavelet
+from mrlang import _wavelet
+from mrlang._apply import _memref
+from mrlang._compile import symbol
+from mrlang._linop import form, resolved
 from mrlang._solvers import soft_threshold
 from mrlang._wavelet import AnyWavelet
 
@@ -144,30 +150,72 @@ def test_single_transforms(step, shape, axes, edges, monkeypatch):
     assert torch.equal(x, kept[0]) and torch.equal(c, kept[1])
 
 
-@pytest.mark.parametrize("wavelet", ["haar", "db2", "db4"])
-@pytest.mark.parametrize(
-    "shape, axes, levels",
-    [((3, 64, 48), (1, 2), 3), ((40, 32, 48), (0, 1, 2), 2), ((48, 2, 64), (0, 2), 1)],
+OPT = pathlib.Path(
+    os.environ.get(
+        "MRLANG_OPT", card_on_host.RUNTIME.parent / "build" / "compiler" / "mrlang-opt"
+    )
 )
-def test_the_compilers_transform(library, shape, axes, levels, wavelet, monkeypatch):
-    """``mr.Wavelet`` in the passes of the card's module, there and back."""
+FORMS = [
+    ((3, 64, 48), (1, 2), 3),
+    ((40, 32, 48), (0, 1, 2), 2),
+    ((48, 2, 64), (0, 2), 1),
+    ((2, 16, 24, 32), (1, 2, 3), 1),
+]
+
+
+def written(op, folder):
+    """What the compiler writes for a card, or None."""
+    text, weights = form(op, device=torch.device("cpu"), dtype=torch.complex64)
+    name = symbol(text, True)
+    source, unit = folder / f"{name}.mlir", folder / f"{name}.cu"
+    source.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
+    pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
+    run = [str(OPT), str(source), f"--pass-pipeline={pipeline}", "-o", os.devnull]
+    subprocess.run(run, check=True)
+    return (unit if unit.exists() else None), weights
+
+
+@pytest.fixture(scope="module")
+def generated(tmp_path_factory):
+    if not OPT.exists():
+        pytest.skip("needs mrlang-opt")
+    folder = tmp_path_factory.mktemp("units")
+    units = set()
+    for given in FORMS:
+        W = mr.Wavelet(*given, "haar")
+        units |= {written(op, folder)[0] for op in (W, W.H)}
+    assert None not in units
+    return card_on_host.lines(tmp_path_factory.mktemp("lines"), *units), folder
+
+
+def run(generated, op, x):
+    lib, folder = generated
+    unit, weights = written(op, folder)
+    out = torch.full_like(x, float("nan"))
+    args = []
+    for w in map(resolved, (x, *weights, out)):
+        args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes.c_int64(w)]
+    code = getattr(lib, unit.stem)(*args)
+    return code, out
+
+
+@pytest.mark.parametrize("wavelet", ["haar", "db2", "db4"])
+@pytest.mark.parametrize("shape, axes, levels", FORMS)
+def test_the_compilers_transform(generated, shape, axes, levels, wavelet):
+    """``mr.Wavelet`` as the compiler writes it, against its steps one by one."""
     W = mr.Wavelet(shape, axes, levels, wavelet)
     g = torch.Generator().manual_seed(4)
     x, c = (torch.randn(shape, dtype=torch.complex64, generator=g) for _ in range(2))
-    want, back, kept = W(x), W.H(c), c.clone()
-    entry = library.mrlang_cuda_wavelet_aligned
-    calls = {"mrlang_cuda_wavelet_aligned": lambda *given: entry(*given[:-1], None)}
-    on_a_card(monkeypatch, **calls)
-    D = mr.Diagonal(torch.rand(shape), shape)
-    for op, count in ((W, 1), (W.H, 1), (W.H @ D @ W, 2)):
-        steps = _apply._wavelets(op._factors())
-        assert sum(isinstance(f, _wavelet.Levels) for f in steps) == count
-        assert len(steps) == 2 * count - 1
-    (there,), (home,) = (_apply._wavelets(op._factors()) for op in (W, W.H))
-    assert rel(there._apply_native(x), want) < 1e-6
-    assert rel(home._apply_native(c), back) < 1e-6 and torch.equal(c, kept)
+    for op, given in ((W, x), (W.H, c)):
+        kept = given.clone()
+        code, out = run(generated, op, given)
+        assert code == 0 and rel(out, op(given)) < 1e-6
+        assert torch.equal(given, kept)
 
 
-def test_an_older_module_leaves_the_compilers_transform_alone(monkeypatch):
-    on_a_card(monkeypatch, mrlang_cuda_wavelet_levels=None)
-    assert mr.Wavelet.at_once(mr.Wavelet((64, 64))._factors()[0]) is None
+def test_what_the_plain_kernel_does(generated):
+    """Lines shorter than the filter, and transforms along one axis."""
+    x = torch.randn(3, 16, 48, dtype=torch.complex64)
+    assert run(generated, mr.Wavelet(x.shape, (1, 2), 3, "db4"), x)[0] == 1
+    assert run(generated, mr.Wavelet(x.shape, (1, 2), 3, "haar"), x)[0] == 0
+    assert written(mr.Wavelet(x.shape, (2,), 3), generated[1])[0] is None

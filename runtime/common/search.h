@@ -39,6 +39,47 @@ struct Backtrack {
   }
 };
 
+/// The same where every trial also gives the derivative at no further cost, as a loss
+/// that is differentiated does.  A length is taken once the value has fallen enough and
+/// the slope has flattened (Wolfe's conditions, those of BART's search), so that the
+/// change of the gradient has a positive product with the step.  A length that is too
+/// short grows to where the slope would be zero if it changed evenly, twice to ten times
+/// as long; between two known lengths the search halves.
+struct Wolfe {
+  double before, slope, noise; // see Backtrack
+  double length;
+  double reach = 10; // the most a length grows or shrinks in one go
+  int tries = 25;
+  double low = 0, high = HUGE_VAL;
+
+  enum Say { TAKE, AGAIN, STOP };
+
+  /// `left` is minus the derivative at `length`, for a unit of it.
+  Say said(double value, double left) {
+    const double most = before + noise - 1e-4 * length * slope;
+    const bool fell = value <= most && std::isfinite(left);
+    if (fell && left <= 0.9 * slope)
+      return TAKE;
+    if (--tries < 1)
+      return fell ? TAKE : STOP;
+    if (fell) {
+      low = length;
+      const double bends = slope - left;
+      const double next = bends > 0 ? slope / bends : HUGE_VAL;
+      length = high < HUGE_VAL ? 0.5 * (low + high) : length * std::min(std::max(next, 2.0), reach);
+    } else {
+      high = length;
+      const double bent = value - before + slope * length;
+      double part = 0.25;
+      if (std::isfinite(value) && bent > 0)
+        part = std::min(std::max(0.5 * slope * length / bent, std::min(0.25, 1 / reach)), 0.5);
+      length = low > 0 ? 0.5 * (low + high) : part * length;
+    }
+    // A step that short changes the value by less than its rounding.
+    return length * slope > 0.1 * noise ? AGAIN : STOP;
+  }
+};
+
 } // namespace mrlang
 
 #endif

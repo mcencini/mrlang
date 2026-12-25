@@ -37,6 +37,8 @@ takes one that acts on the image; `mr.admm` takes one or several of any kind.
 | `Wavelet(axes, weight, ...)` | L1 of the wavelet coefficients |
 | `TotalVariation(axes, weight, ...)` | L1 of the gradient magnitude |
 | `LocallyLowRank(axes, weight, ...)` | singular values of image blocks, weight scaled by block size as in BART; shifted, overlapping, or with a window as in riesling |
+| `LocallySparse(axes, weight, joint_axes, ...)` | cosine transform of image blocks, coefficients shrunk together along coils or echoes: CLEAR's second penalty |
+| `Average(prior, prior, ...)` | several priors as one, for solvers that take one: the mean of their proximal steps, as in CLEAR; close to their sum, which `mr.admm` takes as a list |
 | `NonNegative()` | real and imaginary parts at least zero |
 | `ImplicitPrior(denoiser, sigma)` | a denoiser as the proximal step |
 
@@ -457,7 +459,7 @@ transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
 of the locally-low-rank prior for an image series; `mr.Gradient` (total
 variation) is compiled too.
 
-`tools/build_modules.py` builds the module behind `LocallyLowRank` and
+`tools/build_modules.py` builds the modules behind `LocallyLowRank`, `LocallySparse` and
 `low_rank_threshold` (same toolchain as the NUFFT). It shrinks every block in
 the image's own storage, so the prior needs no extra memory: matrices with a
 shorter side up to 48 on CUDA and up to 8 on the CPU. Larger ones, gradients

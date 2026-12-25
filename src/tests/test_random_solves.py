@@ -46,6 +46,7 @@ def priors_of(r, shape, solver, scale):
 
     out = []
     kinds = ["L1", "L2", "NonNegative", "Wavelet", "LocallyLowRank"]
+    kinds += ["LocallySparse"]
     if solver != "fista":
         kinds += ["TotalVariation"] * 3
     for _ in range(1 if solver == "fista" else r.choice([1, 1, 2])):
@@ -75,11 +76,20 @@ def priors_of(r, shape, solver, scale):
             if r.random() < 0.3:
                 how["scales"] = scales
             p = mr.priors.TotalVariation(axes, weight, rest(axes), **how)
+        elif kind == "LocallySparse":
+            axes = some(1)
+            how = {"randshift": r.random() < 0.5, "seed": r.randint(0, 9)}
+            how |= {"block": r.choice([2, 3, 4]), "overlapping": r.random() < 0.3}
+            p = mr.priors.LocallySparse(axes, weight, rest(axes), **how)
+            if r.random() < 0.5:
+                p = mr.priors.Average(p, mr.priors.L1(weight))
         else:
             axes = some(1)
             how = {"randshift": r.random() < 0.5, "seed": r.randint(0, 9)}
             how |= {"block": r.choice([2, 3, 4]), "overlapping": r.random() < 0.3}
-            p = mr.priors.LocallyLowRank(axes, weight, **how)
+            left = [a for a in range(rank) if a not in {b % rank for b in axes}]
+            joint = some(1, left) if left and r.random() < 0.5 else None
+            p = mr.priors.LocallyLowRank(axes, weight, joint, **how)
         out.append(p)
     if all(isinstance(p, mr.priors.TotalVariation) for p in out):
         out.append(mr.priors.L2(0.1))  # what no difference and no sample sees
@@ -257,13 +267,20 @@ def around(at, b):
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
 
 
+def shifted(prior):
+    """Whether its blocks move from one step to the next, and so from run to run."""
+    if isinstance(prior, mr.priors.Average):
+        return any(shifted(p) for p in prior.priors)
+    return bool(getattr(prior, "randshift", False))
+
+
 def gap(seed):
     """How far the image is off, and what is allowed."""
     at, a, N, b, priors, how = case(seed)
     own, iters, most = copy.deepcopy(priors), how["iters"], how["most"]
     fast = how["solver"] == "fista"
     step, rho = 0.9 / (1.1 * most), 0.5 * most
-    network = how["network"] and not any(getattr(p, "randshift", False) for p in own)
+    network = how["network"] and not any(shifted(p) for p in own)
     y, c = b.clone().requires_grad_(network), torch.sin(b * 5 / b.abs().max())
     x0 = b / most * torch.exp(1j * b.abs()) if how["start"] else None
     first = None if x0 is None else x0.to(torch.complex64)

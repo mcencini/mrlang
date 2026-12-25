@@ -133,10 +133,10 @@ gap marked "?" has never been measured.
 | `paired.cu`, `paired_rank.cu`, `octet.cu` (convolution off the grid, from bartorch) | the whole convolution, or in units with their function in host memory | gone since 2026-12-25: [below](#pairs-and-octet) | |
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
-| `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
+| `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal, inside the transform; none for forward and adjoint | never timed against a generated one. Iterations use the normal, which does not call them; `A` and `A.H` run once a solve, one pass each beside the transform's | `mri.gather` inside the transform's last or first pass: one pass less, no grid of all places |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
-| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default and 1.2 to 3.4 times faster, [below](#wavelets-on-a-card) | on a card all axes of a level in one pass |
+| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | on a processor none, and up to twice as fast for random lines. A40: a rotation 0.4 ms behind, random lines ahead in time and memory, regular lines 1.3 to 1.5 times slower | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
@@ -214,15 +214,44 @@ memory:
 
 | | octet | pairs, function on the host | generated, before | generated | in four units, before | in four units |
 | --- | --- | --- | --- | --- | --- | --- |
+| 64^3 | 0.73 / 25 | | | **0.73 / 21** | | 2.25 / 17 |
+| 96^3 | 2.41 / 86 | | | **2.16 / 59** | | |
 | 128^3 | 4.46 / 199 | | 8.2 | **4.37 / 167** | | 8.6 / 135 |
-| 192^3 | 21.6 / 664 | 29.3 | 23.1 | **17.2 / 448** | 34.8 | |
+| 192^3 | 21.6 / 664 | **28.2** / 450 | 23.1 | **17.2 / 448** | 34.8 | 30.3 / **396** |
 | 256^3 | **33.7** / 1566 | 59.0 / 1054 | 50.4 | 35.2 / **1054** | 71.0 | **57.4 / 926** |
 
-At 256^3 octet keeps 4 % in time for half as much memory again: its pass along x takes
-11.3 ms and the generated one 12.5; the others are level. That is within what a leaner
-schedule may cost (`SLOWER`, 5 %), so octet went as well. A basis gains by the same
-repair: 192^3 with four coefficients 73.0 to 67.7 ms (70.9 with cuFFTDx inside), 256^3 with
-2 coils 79.7 to 72.5 (70.3).
+Octet still led at 256^3 there, and the pairs at 192^3 with the function on the host. Three
+causes more, all in how often and how the values of a block go through its shared memory:
+
+- **Few lines a block, few banks.** A transform's last pass starts its runs 8 or 16 places
+  apart, and the table of turns is read in steps of P / 2, P / 4, ..: with four lines at
+  512 a warp asked 4 of 32 banks. A few values are left free every eight places of a line
+  and one every sixteen of the table (`Row`, `Roots` in transform.h). Places mixed by an
+  exclusive or instead were 13 to 55 % slower.
+- **A trip too many between the transforms.** With one coefficient the last forward pass,
+  the function and the first pass back stay in a thread's registers (`there_and_back`), as
+  in octet.
+- **Three passes for a line that is half empty.** 512 is 8 x 8 x 8, but the step of two of a
+  half-filled line adds nothing: taken by itself (`half_forward`, `half_inverse`) it leaves
+  16 x 16. The turns need the table, which is there only after the block's first wait: a
+  version that turned the values as they were loaded read it too early and was wrong by
+  5 % on the card, never on a processor.
+
+A40, 4 coils, the kernels one by one, ms, before these three / with the first two / all:
+
+| | innermost pass | whole normal | MiB | octet or pairs |
+| --- | --- | --- | --- | --- |
+| 128^3 | 1.50 / 1.36 / the same | 4.35 / 4.23 / the same | 151 | 4.46 / 199 |
+| 192^3 | 5.95 / 4.80 / 4.80 | 17.3 / 16.0 / 16.0 | 502 | 21.6 / 664 |
+| 256^3 | 12.4 / 11.9 / 10.6 | 35.3 / 34.7 / **33.4** | **1182** | 33.7 / 1566 |
+| 192^3, function on the host | 5.0 / 4.8 / the same | 29.6 to 30.2 / 29.2 / the same | 450 | 28.2 / 450 |
+| 256^3, function on the host | 12.4 / 11.9 / 10.6 | 57.5 / 57.2 / **55.8** | 1054 | 59.0 / 1054 |
+
+(The peaks hold one answer more than those of the table above.) So octet is behind
+everywhere. The pairs keep some 3 % at 192^3 with the function on the host, where the
+passes along z vary by a tenth from run to run. A basis gains from the queues' repair:
+192^3 with four coefficients 73.0 to 67.6 ms (70.9 with cuFFTDx inside), 256^3 with 2 coils
+79.7 to 72.5 (70.3).
 
 With several coefficients the pairs had lost before that: 111.5 ms / 2044 MiB against
 110.4 / 2042 at 192^3, 233.5 / 4354 against 225.6 / 4352 at 256^3 (whole card).
@@ -315,9 +344,11 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    without the rotations a shot takes about 4.5 ms by hand and 7.2 by `fold_normal` with
    12 coils, 11 and 19 with 32. (It was 10.6 and 28.6, with twice the memory, while a card
    had short transforms for at most 16 places that fall on one another: three shots of
-   acceleration 8 have 24, and `in_three_any` in `fold.cuh` takes any number.) Both read
-   every coil map twice, 1.3 GB with 12 coils, which the A40 reads in 2.7 ms by the cost
-   model's bandwidth; `bench/fold_reads.py` times the ways to read them. (The
+   acceleration 8 have 24, and `in_three_any` in `fold.cuh` takes any number.) The passes
+   that read the maps are not why: alone, in the form they have, they take 2.5 of the 7.2 ms
+   and 6.6 of the 19, 90 % of what the A40's memory gives, and 16 other forms are no better
+   (`bench/fold_reads.py`). The rest is between or around them, not found yet;
+   `bench/fold_reads.py --whole` lists every kernel of the real operator with its time. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a
    shear on the host and ended the process; corrected, `emitRamp` in `LowerToLinalg.cpp`.)
    The kernel of rotations leaves
@@ -389,19 +420,61 @@ levels; the coefficients and a line a thread are all the memory, as before):
 
 ### Wavelets on a card
 
-A40, 3 levels, forward / there and back in ms, and the MiB the card holds afterwards; by hand
-all axes of a level are one pass (`k_split`, `k_join`), generated each axis is one:
+What the generated kernels did, a step along one axis after the other, each with a copy
+of the whole volume and all steps over a grid of the finest size, against the priors'
+handmade passes, which do all axes of a level at once (`k_split`, `k_join`). A40, db4, 3 levels,
+there / back in ms, and MiB above the input:
 
-| | filter | handmade | generated |
-|---|---|---|---|
-| 8 x 256 x 256, in plane | db4 | 0.15 / 0.41, 0 | 0.21 / 0.58, 20 |
-| 1024 x 1024 | db4 | 0.18 / 0.60, 20 | 0.41 / 1.11, 40 |
-| 128 x 128 x 128 | db4 | 0.43 / 0.99, 46 | 1.13 / 3.35, 144 |
+| | handmade | generated, step by step |
+|---|---|---|
+| 128 x 128 x 128 | 0.40, 18 / 0.57, 32 | 1.13, 16 / 2.10, 16 |
+| 192 x 192 x 192 | 0.71, 61 / 1.20, 108 | 3.65, 54 / 7.34, 54 |
+| 256 x 256 x 256 | 1.46, 144 / 2.57, 256 | 8.99, 128 / 17.7, 128 |
+| 32 x 432 x 496 | 0.66, 59 / 1.13, 105 | 4.17, 52 / 7.46, 52 |
+| 1024 x 1024 | 0.19, 10 / 0.48, 16 | 1.57, 8 / 1.87, 8 |
 
-The two transforms are the same but for a shift of each level's bands, so on a card
-`mr.Wavelet` runs the handmade passes too (`mrlang_cuda_wavelet_aligned`,
-`_apply._wavelets`): right with their blocks on a processor, not timed yet. The generated
-steps stay for lines shorter than the filter, one axis, and forms that hold other factors.
+Now `emitLevels` (EmitLines.cpp) finds the steps that make whole levels along two or three axes and
+calls that pass, which is a template (`runtime/cuda/levels.cuh`) for the priors too:
+`mr.Wavelet` is one kernel again and has no code of its own in Python or by hand. The steps
+stay for one axis and for lines shorter than the filter.
+
+The kernels one by one showed what the handmade code wasted, at 256^3:
+
+- Back took 1602 us where there took 763, and in the plane 893 for 112 (32 x 320 x 320): the
+  filter was read at a place known only at run time, so the compiler put it on every
+  thread's stack, which is memory of the card. Now one of two known places is chosen.
+- 232 us there cleared the coefficients, though periodic bands are written in full, and 477 back
+  copied them, as each level's result went among them. 196 and 70 carried the low band out
+  and back in at every level. Now the low bands between levels have an array of their own, a
+  seventh of a volume (a third in the plane), and nothing is carried or copied. In a prior's step,
+  there, threshold and back in one call, the image's own memory is that array: the bands of the
+  coarser levels lie in it too, as nobody else reads them.
+- A filter takes every other entry of a row, and the threads of a warp then asked half of the banks
+  of shared memory. Even and odd entries lie apart now.
+
+The same runs with 4f2d67aa, there / back in ms and MiB above the input:
+
+| | the priors' transform | `mr.Wavelet` |
+|---|---|---|
+| 128 x 128 x 128 | 0.33, 18 / 0.39, 18 | 0.34, 16 / 0.40, 16 |
+| 192 x 192 x 192 | 0.53, 62 / 0.63, 62 | 0.52, 54 / 0.63, 54 |
+| 256 x 256 x 256 | 1.01, 146 / 1.19, 146 | 1.00, 128 / 1.22, 128 |
+| 32 x 432 x 496 | 0.47, 60 / 0.56, 60 | 0.47, 52 / 0.57, 52 |
+| 1024 x 1024 | 0.15, 10 / 0.16, 10 | 0.15, 8 / 0.16, 8 |
+
+Card against processor differs by 1.4e-7 at most. The two columns agree because both run the same
+passes: the compiler finds the levels and calls the template, whose loops are written by hand,
+as those of the line kernels are. In the plane 0.06 of the 0.15 ms are kernels, the rest is
+launches and Python.
+
+The prior's whole step inside FISTA, without an encoding, dau2, ms an iteration (two runs agree
+within 3 %); its peak is unchanged, whether the card is free or has 8 GB left:
+
+| | before (31c2ca0) | one template (4f2d67aa) | coarser bands in the image's memory (ed06cd5b) | MiB |
+|---|---|---|---|---|
+| 256 x 256 x 256, rank 4 | 17.9 | 17.3 | 16.0 | 1604 |
+| 32 x 432 x 496, rank 4 | 7.1 to 7.3 | 6.9 | 6.3 | 676 |
+| 192 x 192 x 192 | 2.2 | 2.1 | 2.0 | 170 |
 
 ## Order
 

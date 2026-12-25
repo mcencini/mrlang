@@ -16,6 +16,8 @@ def folder(tmp_path, monkeypatch):
     folder = tmp_path / "kernels"
     folder.mkdir()
     monkeypatch.setattr(_runtime, "_KERNEL_DIR", folder)
+    # Nor those of an installed mrlang-cuda.
+    monkeypatch.setattr(_runtime, "_cuda_packages", list)
     monkeypatch.setattr(_packed, "_FOUND", {})
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     return folder

@@ -184,7 +184,12 @@ def _cut(op: LinearOperator, part: Part) -> LinearOperator:
                     f"{f!r} in front of the coils cannot be moved to a card: "
                     "distribute the encoding, then multiply"
                 )
-    return _product([*[b(n, take) for b in reversed(builders)], *reversed(front)])
+    try:
+        return _product([*[b(n, take) for b in reversed(builders)], *reversed(front)])
+    finally:
+        # It knows itself: the arrays, and the group with its threads, would stay
+        # until Python looks for such circles, after the group was ended.
+        del take.rows
 
 
 # --- the function of a normal operator, divided --------------------------------------

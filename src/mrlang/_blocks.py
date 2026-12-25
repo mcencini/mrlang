@@ -40,8 +40,8 @@ from . import _keeping, _places, _tape
 from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
-from ._precond import bind, chosen
-from ._solvers import _check_untransformed, _inner, _steps, max_eig
+from ._precond import bind, chosen, held
+from ._solvers import _check_untransformed, _inner, _one_prior, _steps, max_eig
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
@@ -105,14 +105,15 @@ class ProximalBlock(nn.Module):
         # What the priors learn is part of this module: weights and noise
         # levels that are parameters, and denoisers that are modules.
         found = [
-            (j, n, getattr(p, n, None))
-            for j, p in enumerate(self.priors)
+            (j, m, n, getattr(p, n, None))
+            for j, prior in enumerate(self.priors)
+            for m, p in enumerate(each_of(prior))
             for n in ("weight", "sigma")
         ]
-        found = [f for f in found if isinstance(f[2], nn.Parameter)]
-        self.weights = nn.ParameterList([f[2] for f in found])
-        self._learned = [f[:2] for f in found]
-        inside = [_inside(p) for p in self.priors]
+        found = [f for f in found if isinstance(f[3], nn.Parameter)]
+        self.weights = nn.ParameterList([f[3] for f in found])
+        self._learned = [f[:3] for f in found]
+        inside = [_inside(p) for prior in self.priors for p in each_of(prior)]
         self.modules_inside = nn.ModuleList(
             [m for m in inside if isinstance(m, nn.Module)]
         )
@@ -131,18 +132,20 @@ class ProximalBlock(nn.Module):
 
     def prior_at(self, j: int, k: int):
         """Prior ``j`` as it is in iteration ``k``."""
-        prior = self.priors[j]
-        for (i, name), value in zip(self._learned, self.weights, strict=True):
+        each = each_of(self.priors[j])
+        for (i, m, name), value in zip(self._learned, self.weights, strict=True):
             # Not the same where ``torch.func.functional_call`` gave another.
-            if i == j and getattr(prior, name) is not value:
-                prior = copy.copy(prior)
-                setattr(prior, name, value)
-        return prior._at(k) if hasattr(prior, "_at") else prior
+            if i == j and getattr(each[m], name) is not value:
+                each[m] = copy.copy(each[m])
+                setattr(each[m], name, value)
+        each = iter([p._at(k) if hasattr(p, "_at") else p for p in each])
+        return _made_of(self.priors[j], each)
 
     @property
     def stationary(self) -> bool:
         """Whether every step is the same map, which has a fixed point then."""
-        return not any(getattr(p, "step", False) is True for p in self.priors)
+        each = [p for prior in self.priors for p in each_of(prior)]
+        return not any(getattr(p, "step", False) is True for p in each)
 
     def settled(self) -> ProximalBlock:
         """This block with the step it settles at: no random shifts, and the last
@@ -215,7 +218,8 @@ class ProximalBlock(nn.Module):
         """Whether nobody sees the arrays between two steps: only mrlang's own code
         runs there, and no hook."""
         own = "mrlang._blocks", "mrlang._pridu"
-        seen = [self, *self.priors, *map(_inside, self.priors)]
+        each = [p for prior in self.priors for p in each_of(prior)]
+        seen = [self, *each, *map(_inside, each)]
         hooks = nn.modules.module
         return (
             type(self).__module__ in own
@@ -252,6 +256,24 @@ class ProximalBlock(nn.Module):
         return dataclasses.replace(state, **made)
 
 
+def each_of(prior) -> list:
+    """The priors of an average, or the one prior there is."""
+    from .priors import Average  # made on top of the solvers
+
+    if type(prior) is not Average:
+        return [prior]
+    return [q for p in prior.priors for q in each_of(p)]
+
+
+def _made_of(prior, each):
+    """``prior`` with the next ones of ``each`` in the place of ``each_of(prior)``."""
+    from .priors import Average
+
+    if type(prior) is not Average:
+        return next(each)
+    return Average(*(_made_of(p, each) for p in prior.priors))
+
+
 def _inside(prior):
     """The network of a prior, or the prior itself, which may be one."""
     return getattr(prior, "denoiser", getattr(prior, "net", prior))
@@ -269,7 +291,8 @@ def _learns(block) -> bool:
         return not _fixed_prior(prior)
 
     own = any(p.requires_grad for p in block.parameters())
-    return own or any(map(asks, getattr(block, "priors", ())))
+    given = getattr(block, "priors", ())
+    return own or any(asks(p) for prior in given for p in each_of(prior))
 
 
 def _silent(module) -> bool:
@@ -302,6 +325,7 @@ class ISTBlock(ProximalBlock):
         plans: dict = _plans()
 
     def __init__(self, prior, *, step: float = 0.95, eigen: bool = False) -> None:
+        _one_prior(prior, type(self).__name__, "ADMMBlock or PRIDUBlock")
         super().__init__([prior])
         self.step = self.setting(step)
         self.eigen = bool(eigen)
@@ -385,8 +409,9 @@ class ADMMBlock(ProximalBlock):
     preconditioner, as for ``mr.admm``.  By default this is made from ``A.N`` for
     data off the grid and for a basis, where the memory allows, kept with ``A.N``,
     and adapted to ``rho`` wherever that changes; such a solve ends at a residual
-    of 3e-4, the others at 1e-5 or after ten steps.  The start gets no gradient
-    of its own.
+    of 3e-4, the others at 1e-5 or after ten steps.  Layers with a fixed number
+    of steps, ``cg_iters`` with ``cg_tol=0``, get none, as it would save no time.
+    The start gets no gradient of its own.
     """
 
     @dataclasses.dataclass(frozen=True)
@@ -439,8 +464,10 @@ class ADMMBlock(ProximalBlock):
             raise ValueError("rho is a positive value, or a sequence of them")
         if isinstance(precond, str) and precond != "auto":
             raise ValueError('precond is an operator, None or "auto"')
-        self._auto = isinstance(precond, str)
-        self.precond = None if self._auto else precond
+        # So many steps whatever they reach: a preconditioner would save none.
+        counted = cg_iters is not None and cg_tol == 0
+        self._auto = isinstance(precond, str) and not counted
+        self.precond = None if isinstance(precond, str) else precond
         solve = _inner(cg_iters, cg_tol, 0.0, self.precond)
         self.cg_iters, self.cg_tol = solve["iters"], solve["tol"]
         #: Where a solve with a preconditioner of our own ends: about as near as ten
@@ -475,7 +502,10 @@ class ADMMBlock(ProximalBlock):
         precond, tol = self.precond, self.cg_tol
         if self._auto and self._tuned(normal, b, G):
             precond = chosen(normal, b, b.device, once=False)
-            tol = tol if precond is None else self._enough
+            if precond is not None:
+                tol, plan = self._enough, _keeping.current()
+                if plan is not None:  # the rest is for the network
+                    plan.memory -= held(normal, b, once=False)
         precond = bind(precond, LinearSolve(given).G, b)
         linear = LinearSolve(given, self.cg_iters, tol, precond)
         second = tuple(torch.zeros_like(b) for g in linear.pairs.values() if _field(g))
@@ -487,9 +517,13 @@ class ADMMBlock(ProximalBlock):
         return self.State(x, b, w, z, u, linear, e, after, fields=v, second=second)
 
     def _tuned(self, normal, b, G) -> bool:
-        """Whether a preconditioner may help: not where the memory is given away, nor
-        where the solve is one of its own for every place along an axis."""
-        if _keeping.current() is not None or not isinstance(normal, LinearOperator):
+        """Whether a preconditioner may help: not where the solve is one of its own
+        for every place along an axis, nor where it would take much of the memory a
+        training step is given."""
+        if not isinstance(normal, LinearOperator):
+            return False
+        plan = _keeping.current()
+        if plan is not None and held(normal, b, once=False) > plan.memory // 8:
             return False
         return _places.within(normal, G, b, b.device, self.cg_iters) is None
 

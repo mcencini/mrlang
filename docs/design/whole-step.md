@@ -204,10 +204,20 @@ and the peak in MiB:
 | FISTA, wavelets in 3-D | 37.2 / 401 | 37.9 / 529 | 38.0 / 529 | | | |
 | ADMM, L1 | 130 / 352 | 136 / 897 | 133 / 368 | | | |
 | ADMM, total variation in planes | 144 / 352 | 151 / 768 | 145 / 376 | 336 / 2499 | 331 / 2145 | 480 / 816 |
-| ADMM, a network over planes | 204 / 368 | 188 / 897 | 256 / 368 | 474 / 1527 | | |
+| ADMM, a network over planes (ca4b9fe) | 203 / 368 | 189 / 897 | 206 / 372 | 472 / 1578 | 540 / 5276 | 733 / 1145 |
 
-So a card trains FISTA on the whole image where the records may stay
-(`Unrolled._rather_whole`). Why the network's list is slower than the solver is open.
+So a card trains FISTA, and ADMM with a network, on the whole image where the records may
+stay (`Unrolled._rather_whole`).
+
+Locally low rank with blocks within the slices across the readout and `joint_axes` given,
+block sparsity (`LocallySparse`) and averages of such priors leave the readout apart as well.
+The weight of low rank follows the number of blocks, so the parts have that of the whole
+image. 128 x 160 x 160, 4 coefficients, 6 coils, four cores, an iteration:
+
+| | whole image | parts |
+|---|---|---|
+| FISTA | 352 ms, 402 MiB | 364 ms, 158 MiB |
+| ADMM, 5 CG steps | 1650 ms, 702 MiB | 1620 ms, 151 MiB |
 
 `mr.FixedPoint` does the same, each part to a fixed point of its own, with a tolerance that
 makes all of them together as far off as one. Only one step is recorded, so the parts are

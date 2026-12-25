@@ -487,3 +487,55 @@
 {"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "units", "splits": 1, "slots": 1, "ms": 182.8, "peak_MiB": 1302, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}
 {"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "pairs", "slots": 2, "ms": 220.0, "peak_MiB": 1281, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}
 {"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "pairs", "slots": 1, "ms": 238.0, "peak_MiB": 1011, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "regular", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "variant": "whole", "ms": 18.2, "peak_MiB": 726, "added_MiB": 39, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "variant": "short", "ms": 4.38, "peak_MiB": 704, "added_MiB": 29, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "variant": "whole", "ms": 4.3, "peak_MiB": 506, "added_MiB": 17, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "variant": "short", "ms": 3.12, "peak_MiB": 486, "added_MiB": 11, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "variant": "whole", "ms": 0.4, "peak_MiB": 358, "added_MiB": 3, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "variant": "short", "ms": 0.48, "peak_MiB": 358, "added_MiB": 1, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [4, 240, 240], "coils": 12, "every": [3, 4], "pf": 0.875, "variant": "whole", "ms": 0.75, "peak_MiB": 368, "added_MiB": 3, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [4, 240, 240], "coils": 12, "every": [3, 4], "pf": 0.875, "variant": "short", "ms": 0.22, "peak_MiB": 368, "added_MiB": 2, "commit": "d3f3d56b"}
+{"device": "A40", "case": "slices-together", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "variant": "whole", "ms": 0.36, "peak_MiB": 368, "added_MiB": 2, "commit": "d3f3d56b"}
+{"device": "A40", "case": "slices-together", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "variant": "short", "ms": 0.47, "peak_MiB": 360, "added_MiB": 2, "commit": "d3f3d56b"}
+{"device": "A40", "case": "slices-together", "shape": [4, 240, 240], "coils": 12, "every": [3, 4], "pf": 0.875, "variant": "whole", "ms": 0.76, "peak_MiB": 438, "added_MiB": 4, "commit": "d3f3d56b"}
+{"device": "A40", "case": "slices-together", "shape": [4, 240, 240], "coils": 12, "every": [3, 4], "pf": 0.875, "variant": "short", "ms": 0.22, "peak_MiB": 390, "added_MiB": 4, "commit": "d3f3d56b"}
+{"device": "A40", "case": "field-map", "shape": [4, 240, 240], "coils": 12, "every": [3, 4], "pf": 0.875, "variant": "exact, 10 cg", "ms": 14.54, "peak_MiB": 606, "added_MiB": 192, "commit": "d3f3d56b"}
+{"device": "A40", "case": "field-map", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "variant": "exact, 10 cg", "ms": 77.52, "peak_MiB": 1054, "added_MiB": 314, "commit": "d3f3d56b"}
+{"device": "A40", "case": "field-map", "shape": [32, 432, 496], "coils": 12, "every": [4, 2], "pf": 0.75, "variant": "exact, 10 cg", "ms": 374.5, "peak_MiB": 2308, "added_MiB": 340, "commit": "d3f3d56b"}
+{"device": "A40", "case": "field-map", "shape": [32, 432, 496], "coils": 12, "every": [4, 2], "pf": 0.75, "variant": "exact, 10 cg", "ms": 375.67, "peak_MiB": 2308, "added_MiB": 340, "free_GiB": 8, "commit": "d3f3d56b"}
+{"device": "A40", "case": "field-map", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "variant": "15 segments, one A.N", "ms": 158.1, "peak_MiB": 906, "added_MiB": 425, "error": 0.0022, "commit": "d3f3d56b"}
+{"device": "A40", "case": "frames", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "variant": "10 cg", "ms": 265.34, "peak_MiB": 1212, "added_MiB": 321, "frames": 4, "commit": "d3f3d56b"}
+{"device": "A40", "case": "frames", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "variant": "total variation", "ms": 430.76, "peak_MiB": 1174, "added_MiB": 266, "frames": 4, "commit": "d3f3d56b"}
+{"device": "A40", "case": "frames", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "variant": "total variation", "ms": 430.3, "peak_MiB": 1174, "added_MiB": 266, "frames": 4, "free_GiB": 8, "commit": "d3f3d56b"}
+{"device": "A40", "case": "joint-series", "shape": [4, 240, 240], "coils": 12, "every": [3, 4], "pf": 0.875, "variant": "locally low rank, file to file", "ms": 4510, "peak_MiB": 460, "added_MiB": 95, "frames": 100, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "loops", "ms": 73.08, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "4 sums x 2 coils", "ms": 1.44, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "PyTorch", "ms": 0.71, "added_MiB": 46.3, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-field-270", "variant": "loops", "ms": 7.49, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-field-270", "variant": "4 sums x 2 coils", "ms": 0.66, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-field-270", "variant": "PyTorch", "ms": 0.35, "added_MiB": 16.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-basis-in", "variant": "loops", "ms": 1.8, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-basis-in", "variant": "4 sums x 2 coils", "ms": 0.5, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-basis-in", "variant": "PyTorch", "ms": 0.51, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-compress", "variant": "loops", "ms": 3.28, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-compress", "variant": "4 sums x 2 coils", "ms": 0.5, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "matrix-compress", "variant": "PyTorch", "ms": 0.5, "added_MiB": 0.0, "commit": "d3f3d56b"}
+{"device": "A40", "case": "regular", "shape": [32, 432, 496], "coils": 12, "every": [4, 2], "pf": 0.75, "variant": "short", "ms": 4.26, "peak_MiB": 1102, "added_MiB": 56, "commit": "3307da73"}
+{"device": "A40", "case": "regular", "shape": [40, 270, 310], "coils": 12, "every": [3, 2], "pf": 0.75, "variant": "short", "ms": 2.73, "peak_MiB": 712, "added_MiB": 28, "commit": "3307da73"}
+{"device": "A40", "case": "regular", "shape": [90, 128, 128], "coils": 12, "every": [2, 3], "pf": 1.0, "variant": "short", "ms": 0.74, "peak_MiB": 486, "added_MiB": 11, "commit": "3307da73"}
+{"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "variant": "short", "ms": 0.88, "peak_MiB": 338, "added_MiB": 1, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "loops", "ms": 5.7, "ms_adjoint": 5.78, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "loops", "ms": 57.24, "ms_adjoint": 87.79, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "loops", "ms": 459.27, "ms_adjoint": 741.66, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "along=1", "ms": 0.099, "ms_adjoint": 0.074, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "along=1", "ms": 1.43, "ms_adjoint": 1.47, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "along=1", "ms": 4.82, "ms_adjoint": 4.57, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "along=2", "ms": 0.099, "ms_adjoint": 0.066, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "along=2", "ms": 0.99, "ms_adjoint": 1.05, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "along=2", "ms": 3.36, "ms_adjoint": 3.21, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "along=4", "ms": 0.11, "ms_adjoint": 0.07, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "along=4", "ms": 0.76, "ms_adjoint": 0.84, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "along=4", "ms": 3.55, "ms_adjoint": 3.08, "added_MiB": 0, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "PyTorch", "ms": 0.089, "added_MiB": 2.5, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "PyTorch", "ms": 0.71, "added_MiB": 46.3, "commit": "3307da73"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "PyTorch", "ms": 1.53, "added_MiB": 88.3, "commit": "3307da73"}

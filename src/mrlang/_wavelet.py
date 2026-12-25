@@ -150,7 +150,6 @@ class AnyWavelet(TorchOp):
     """
 
     _label = "compiled wavelet, any size"
-    _entry = "mrlang_cuda_wavelet_levels"  # all axes of a level at once, on a card
 
     def __init__(
         self,
@@ -284,7 +283,8 @@ class AnyWavelet(TorchOp):
 
     def _levels(self, image, c, back: bool, room=None) -> bool:
         """Between an image and its coefficients with all axes of a level in one
-        pass, where a card has that.  Going back changes ``c``."""
+        pass, where a card has that.  Going back changes ``c`` where levels along one
+        axis are among them."""
         periodic = self.modes[0] & _PERIODIC
         edges = periodic or (0 if self._dual else _MIRROR)
         if not _card(image) or len(self.axes) < 2 or back and edges & _MIRROR:
@@ -299,7 +299,7 @@ class AnyWavelet(TorchOp):
         modes = (ctypes.c_int32 * 2)(edges, edges | _SYNTHESIS)
         with torch.cuda.device(image.device):
             stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-            code = getattr(lib, self._entry)(
+            code = lib.mrlang_cuda_wavelet_levels(
                 *(ctypes.c_void_p(t.data_ptr()) for t in (image, c)),
                 *(image.dim(), *sizes, None, self.steps),
                 *(ctypes.c_int64(len(self.steps)), filters, self.taps, modes),
@@ -310,14 +310,32 @@ class AnyWavelet(TorchOp):
             raise RuntimeError("wavelet transform failed on the card")
         return code == 0
 
+    def _between(self) -> tuple[int, bool]:
+        """Entries of the low bands that lie between levels of two axes or more
+        (``Levels`` in runtime/cuda/levels.cuh), and whether all levels are such."""
+        extent, size, last = list(self.ishape), 0, 0
+        at, steps = 0, list(self.steps)
+        while at < len(steps):
+            end = at + 1
+            while end < len(steps) and steps[end].axis < steps[end - 1].axis:
+                end += 1
+            if end - at < 2:
+                break
+            size += last
+            for s in steps[at:end]:
+                periodic = self.modes[0] & _PERIODIC
+                extent[s.axis] = (s.n if periodic else s.n + self.taps - 1) // 2
+            at, last = end, math.prod(extent)
+        return size, at == len(steps)
+
     def _split_up(self, x: torch.Tensor) -> torch.Tensor:
         whole = self.ishape if self.adjoint else self.oshape
         if _card(x) and len(self.axes) > 1:
             x = x.to(torch.complex64).resolve_conj().contiguous()
-            c = x.new_zeros(whole)  # what lies between the bands stays so
-            low = {s.axis: s.high for s in self.steps[: len(self.axes)]}
-            room = math.prod(low.get(a, n) for a, n in enumerate(x.shape))
-            if self._levels(x, c, False, x.new_empty(room)):
+            # Periodic bands are written in full; others have gaps, which stay zero.
+            full = self.modes[0] & _PERIODIC
+            c = x.new_empty(whole) if full else x.new_zeros(whole)
+            if self._levels(x, c, False, x.new_empty(max(1, self._between()[0]))):
                 return c
             del c
         c = torch.empty(whole, dtype=torch.complex64, device=x.device)
@@ -325,43 +343,13 @@ class AnyWavelet(TorchOp):
         return self._run(c, self.steps, 0)
 
     def _put_together(self, c: torch.Tensor) -> torch.Tensor:
-        c = c.to(torch.complex64, copy=True, memory_format=torch.contiguous_format)
         if _card(c) and len(self.axes) > 1:
-            c = c.resolve_conj()
+            size, alone = self._between()
+            # Only steps along a single axis are taken in place.
+            c = c.to(torch.complex64, copy=not alone).resolve_conj().contiguous()
             image = c.new_empty([s.stop for s in self._corner])
-            if self._levels(image, c, True):
+            if self._levels(image, c, True, c.new_empty(max(1, size))):
                 return image
             del image
+        c = c.to(torch.complex64, copy=True, memory_format=torch.contiguous_format)
         return self._run(c, self.back, _SYNTHESIS)[self._corner].contiguous()
-
-
-class Levels(AnyWavelet):
-    """``mr.Wavelet`` on a card: all axes of a level in one pass, where the generated
-    steps take one along each axis.  A40, 128^3, db4, 3 levels: 0.43 against 1.13 ms."""
-
-    _label = "all axes of a level in one pass"
-    _entry = "mrlang_cuda_wavelet_aligned"
-
-    def __init__(self, shape, axes, levels: int, family: str) -> None:
-        super().__init__(shape, axes, levels, family, edges="periodic")
-
-    @staticmethod
-    def serves(axes: Sequence[int], shape: Sequence[int]) -> bool:
-        """Whether the module on this machine has it."""
-        lib = wavelet_library("cuda")
-        known = 2 <= len(axes) <= 3 and len(shape) <= _MAX_RANK
-        return known and lib is not None and hasattr(lib, Levels._entry)
-
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
-        there = not self.adjoint
-        # Going back changes the coefficients.
-        x = x.to(torch.complex64, copy=not there).resolve_conj().contiguous()
-        out = torch.empty_like(x)
-        room = None
-        if there:
-            half = [n // 2 if a in self.axes else n for a, n in enumerate(x.shape)]
-            room = x.new_empty(math.prod(half))
-        pair = (x, out) if there else (out, x)
-        if not self._levels(*pair, self.adjoint, room):
-            raise RuntimeError("the wavelet module does not take this transform")
-        return out

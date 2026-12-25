@@ -1248,12 +1248,14 @@ def test_when_a_card_takes_a_gradient_of_the_whole_image(monkeypatch):
     monkeypatch.setattr(_unrolled._stream, "budget", lambda _: free)
     fista = mr.Unrolled(mr.FISTABlock(P.L1(0.1), step=0.5), 4)
     admm = mr.Unrolled(mr.ADMMBlock(P.L1(0.1), rho=0.5), 4)
+    net = P.ImplicitPrior(torch.nn.Conv2d(2, 2, 3, padding=1))
+    network = mr.Unrolled(mr.ADMMBlock(net, rho=0.5), 4)
     found = []
     for free in (8 << 30, 64 << 20):  # noqa: B007
         for device in ("cuda", "cpu"):
             parts = Some(b=image, like=Some(device=torch.device(device)))
-            found += [m._rather_whole(parts) for m in (fista, admm)]
-    assert found == [True] + 7 * [False]
+            found += [m._rather_whole(parts) for m in (fista, network, admm)]
+    assert found == [True, True] + 10 * [False]
 
 
 @pytest.mark.parametrize("anderson", [0, 4])
