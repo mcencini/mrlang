@@ -58,7 +58,8 @@ void mrlang_cuda_launch_tiled(void *f, int64_t gx, int64_t gy, int64_t gz, int64
         int32_t id[12] = {int32_t(t % bx), int32_t(t / bx % by),
                           int32_t(t / bx / by),
                           int32_t(block % gx), int32_t(block / gx % gy),
-                          int32_t(block / gx / gy), int32_t(bx), int32_t(by), int32_t(bz),
+                          int32_t(block / gx / gy),
+                          int32_t(bx), int32_t(by), int32_t(bz),
                           int32_t(gx), int32_t(gy), int32_t(gz)};
         memcpy(host_id, id, sizeof id);
         runs[which](params);
