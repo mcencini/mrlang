@@ -248,17 +248,21 @@ class Unrolled(nn.Module):
 
     def _keeps(self, parts, few: Unrolled) -> bool:
         """Whether the graphs of all ``parts`` wait for the gradient, and are not made
-        by a second run.  That costs a third more time, and nothing with a network,
-        which runs again anyway.  ``few`` is this network for one part."""
+        by a second run, which costs up to a half more time.  ``few`` is this network
+        for one part."""
         image = parts.b.numel() * parts.b.element_size()
         room = self.memory
         if room is None:
             room = _stream.budget(parts.like.device) // self._MODEST
-            # What a network may keep of a part: all iterations of the whole image.
-            few.memory = self.iterations * image
         solves = any(isinstance(block, ADMMBlock) for block in self.blocks)
         held = self._HELD[solves] * self.iterations * image
-        return held <= room and not any(hasattr(p, "denoiser") for p in parts.priors)
+        keeps = held <= room
+        # What a network may keep inside, of which there is one part at a time or all.
+        if keeps and self.memory is not None:
+            few.memory = (self.memory - held) // len(parts.starts())
+        elif not keeps and self.memory is None:
+            few.memory = self.iterations * image
+        return keeps
 
     def _seen(self, few: Unrolled) -> None:
         """``few`` has run."""
