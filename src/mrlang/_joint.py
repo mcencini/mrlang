@@ -27,6 +27,7 @@ from ._algebra import _Block, hstack
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._runtime import series_library
+from ._samples import FewSamples, Seen
 from ._torchop import TorchOp
 
 
@@ -292,17 +293,6 @@ class JointCoils(NonlinearOperator):
         return f"JointCoils({self.model!r}, {self.coils} coils)"
 
 
-class _Seen(ctypes.Structure):
-    """``Problem`` in runtime/series.h."""
-
-    _fields_ = [
-        *[(n, ctypes.c_void_p) for n in ("S", "s", "w")],
-        ("factor", ctypes.c_double),
-        *[(n, ctypes.c_int64) for n in ("maps", "coils", "frames", "voxels")],
-        *[(n, ctypes.c_int32) for n in ("real", "gather")],
-    ]
-
-
 class FrameByFrame:
     """A Gauss-Newton step of ``E @ JointCoils(model)`` where every image has
     an encoding of its own (``DynamicNUFFT``), some images at a time.
@@ -331,6 +321,15 @@ class FrameByFrame:
         self.wide = (G.maps + G.coils, *G.ishape[1:])
         self._groups: list | None = None
         self._series: tuple | None = None
+        #: The encodings as tables, where every image has few samples.
+        self.few: FewSamples | None = None
+        run = getattr(series_library(y.device.type), self._entry(y.device), None)
+        if run and FewSamples.serves(E.terms, G.ishape[1:], y.device):
+            self.few = FewSamples(E.terms)
+
+    @staticmethod
+    def _entry(device: torch.device) -> str:
+        return f"mrlang_{device.type}_samples"
 
     def series(self) -> LinearOperator | None:
         """``E^H E`` for all images, as one convolution, where it is used."""
@@ -403,6 +402,17 @@ class FrameByFrame:
             return None
         normal = _FramedNormal(self, S, s, w, real)
         out = torch.zeros(self.wide, dtype=s.dtype, device=s.device)
+        if self.few is not None:
+            z = torch.zeros_like(out)
+            z[normal.maps :] = S
+            d = z.new_empty((len(self.terms), self.G.coils, self.few.samples))
+            normal.encode(z, d, True, False)
+            y = self.y.transpose(0, 1).reshape(d.shape)
+            # A step from no maps to the maps themselves is the images.
+            d.mul_(-self.few.tables["energy"][:, None])
+            d.addcmul_(self.few.weights[:, None].conj(), y)
+            normal.encode(d, out, False, True)
+            return normal.after(out, None), normal
         if normal.fused is not None:
             # A step from no maps to the maps themselves is the images.
             z = torch.zeros_like(out)
@@ -431,19 +441,20 @@ class _FramedNormal(LinearOperator):
         self.S, self.s, self.w = (v.resolve_conj().contiguous() for v in (S, s, w))
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
-        self.fused = step.fused(self.w, self.s, self.S)
-        self.groups = step.groups() if self.fused is None else []
+        self.few, self.frames = step.few, len(step.terms)
+        self.fused = None if self.few else step.fused(self.w, self.s, self.S)
+        self.groups = [] if self.few or self.fused else step.groups()
         self.ishape = self.oshape = step.shape
 
     @property
     def H(self) -> LinearOperator:
         return self
 
-    def _seen(self, t: int, count: int, factor: float, gather: bool) -> _Seen:
+    def _seen(self, t: int, count: int, factor: float, gather: bool) -> Seen:
         coils, voxels = self.S.shape[0], self.S[0].numel()
         at = [self.S.data_ptr(), self.s[t:].data_ptr(), self.w[t:].data_ptr()]
         real = not self.w.is_complex()
-        return _Seen(*at, factor, self.maps, coils, count, voxels, real, gather)
+        return Seen(*at, factor, self.maps, coils, count, voxels, real, gather)
 
     def _library(self) -> tuple:
         """The pass over the voxels, and what follows its arguments."""
@@ -459,6 +470,27 @@ class _FramedNormal(LinearOperator):
         at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen))
         if run(*at, *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
+
+    def _samples(self, there: bool, back: bool, energy: bool):
+        """The encodings of few samples, and what follows their arguments."""
+        seen = self._seen(0, self.frames, 1.0, False)
+        kind, (_, stream) = self.S.device.type, self._library()
+        run = getattr(series_library(kind), f"mrlang_{kind}_samples")
+        return run, self.few.problem(seen, there, back, energy), stream
+
+    def encode(self, x, y, there: bool, back: bool, energy: bool = False) -> None:
+        """From maps to samples, which it sets, or from either to maps, to
+        which it adds."""
+        run, problem, stream = self._samples(there, back, energy)
+        at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(problem))
+        if run(*at, *stream):
+            raise RuntimeError("the samples of a series could not be computed")
+
+    def _halves(self) -> list[tuple[bool, bool]]:
+        """There and back: at once on the host, where a few images at a time
+        stay in the cache."""
+        at_once = self.S.device.type == "cpu"
+        return [(True, True)] if at_once else [(True, False), (False, True)]
 
     def before(self, x: torch.Tensor, z: torch.Tensor | None) -> torch.Tensor:
         """The real parts and the smooth maps, which are the same for every
@@ -478,6 +510,14 @@ class _FramedNormal(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         z = self.before(x, None)
+        if self.few is not None:
+            out, d = torch.zeros_like(z), None
+            for there, back in self._halves():
+                if not back:
+                    d = z.new_empty((self.frames, len(self.S), self.few.samples))
+                given = z if there else d
+                self.encode(given, out if back else d, there, back, True)
+            return self.after(out, None)
         if self.fused is not None:
             return self.after(self.fused(z), None)
         coils, spatial, out = self.S.shape[0], self.S.shape[1:], torch.zeros_like(z)
@@ -498,7 +538,9 @@ class _FramedNormal(LinearOperator):
         back = types.SimpleNamespace(ishape=self.wide, oshape=self.ishape)
 
         def seen(at: int, to: int, *what) -> None:
-            problem = self._seen(*what)
+            called(fn, at, to, self._seen(*what))
+
+        def called(fn, at: int, to: int, problem) -> None:
             words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
             program.call(fn, words, 2, at, to, keep=problem)
 
@@ -507,6 +549,15 @@ class _FramedNormal(LinearOperator):
             program._add(self.fused, z, g)
         else:
             program.clear(z, g, self.wide)
+        if self.few is not None:
+            d, halves = None, self._halves()
+            if len(halves) > 1:
+                d = pool.temporary((self.frames, coils, self.few.samples))
+                pool.free.append(d)
+            for half in halves:
+                run, problem, _ = self._samples(*half, True)
+                at, to = z if half[0] else d, g if half[1] else d
+                called(ctypes.cast(run, ctypes.c_void_p), at, to, problem)
         for t, count, scale, N in self.groups:
             u = pool.temporary((coils, count, *spatial))
             seen(z, u, t, count, 1.0, False)
