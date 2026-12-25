@@ -521,4 +521,7 @@ def test_few_samples_seen_by_known_coils(device, monkeypatch):
     fine = {"tolerance": 1e-6, "upsampling": 2.0, "toeplitz": False}
     exact = mr.Sense(maps, traj=k, weights=w, basis=(None,), **fine)
     assert rel(normal(x), exact.H(exact(x))) < 1e-3
-    assert rel(solved, mr.cg(exact.N, x, iters=4, lam=0.1)) < 1e-3
+    # A function is solved as a whole; of an operator on the images one by one, each
+    # image may be, in steps of its own.
+    whole = mr.cg(lambda v: exact.H(exact(v)), x, iters=4, lam=0.1)
+    assert rel(solved, whole) < 1e-3
