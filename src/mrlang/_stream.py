@@ -437,8 +437,8 @@ def free_memory(device: torch.device) -> int:
     """Bytes an operator could take on ``device`` now."""
     if device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(device)
-        idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-        return int(free + idle)
+        reserved, allocated = _in_pytorch(device)
+        return int(free + reserved - allocated)
     if sys.platform == "win32":
         return _free_windows()
     if sys.platform == "darwin":
@@ -469,7 +469,18 @@ def resident() -> tuple[int, int]:
 
 def _own(device: torch.device) -> int:
     """Bytes of a card in PyTorch's arrays, the caller's and ours."""
-    return torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
+    return _in_pytorch(device)[1] if device.type == "cuda" else 0
+
+
+def _in_pytorch(device: torch.device) -> tuple[int, int]:
+    """Bytes of a card that PyTorch has reserved, and those of its arrays.  Each of its
+    own functions for one of them writes out, by name, all it counts."""
+    said = torch.cuda.memory_stats_as_nested_dict(device)
+    if not said:  # nothing was allocated yet
+        return 0, 0
+    return tuple(
+        said[of]["all"]["current"] for of in ("reserved_bytes", "allocated_bytes")
+    )
 
 
 def _allowed(free: int, own: int, settings) -> int:
