@@ -19,8 +19,9 @@
 // Unlike BART's, a step works in place.  The coefficients of all levels are
 // one array of the image's rank, coarsest band first along each axis, and a
 // line is copied before its bands are written over it.  On a card the copy is
-// in shared memory, one thread block per line; on the CPU a vector register
-// takes one number of each of several lines.  Both run the templates below.
+// in shared memory, one thread block per line, which runs the templates below.
+// On the CPU the compiler writes the lines (LowerWavelet.cpp), and
+// cpu/wavelet.cpp says in which order.
 
 #pragma once
 

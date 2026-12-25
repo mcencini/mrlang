@@ -27,6 +27,13 @@ def random(*shape):
     return torch.randn(shape, dtype=torch.complex64)
 
 
+def run(A, x):
+    try:
+        return A(x)
+    except mr.MissingKernel:
+        pytest.skip("no shipped kernel for this product (runs with MRLANG_JIT=1)")
+
+
 @pytest.mark.parametrize("real", [False, True])
 @pytest.mark.parametrize("shape, axis, sums, varies", CASES)
 def test_a_matrix_along_an_axis_is_the_sum_it_stands_for(
@@ -42,16 +49,16 @@ def test_a_matrix_along_an_axis_is_the_sum_it_stands_for(
     A = mr.Mix(W, shape, axis=axis) @ mr.Diagonal(before)
     W = W.to(torch.complex64)
     want = torch.einsum(f"{entry},{letters}->{out}", W, before * x)
-    assert (A(x) - want).norm() < 2e-6 * want.norm()
+    assert (run(A, x) - want).norm() < 2e-6 * want.norm()
     y = random(*want.shape)
     want = before.conj() * torch.einsum(f"{entry},{out}->{letters}", W.conj(), y)
-    assert (A.H(y) - want).norm() < 2e-6 * want.norm()
+    assert (run(A.H, y) - want).norm() < 2e-6 * want.norm()
 
 
 def test_coil_maps_and_a_matrix_for_every_place_are_one_kernel():
     maps, G, x = random(6, 21, 3, 20), random(9, 21, 3, 20), random(21, 3, 20)
     A = mr.Mix(G, maps.shape, axis=1) @ mr.Coils(maps, x.shape)
     want = torch.einsum("lyzx,cyzx,yzx->clzx", G, maps, x)
-    assert (A(x) - want).norm() < 2e-6 * want.norm()
+    assert (run(A, x) - want).norm() < 2e-6 * want.norm()
     back = torch.einsum("lyzx,cyzx,clzx->yzx", G.conj(), maps.conj(), want)
-    assert (A.N(x) - back).norm() < 2e-6 * back.norm()
+    assert (run(A.N, x) - back).norm() < 2e-6 * back.norm()

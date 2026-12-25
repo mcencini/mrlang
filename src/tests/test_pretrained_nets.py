@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
 from mrlang import _smooth, _wcrr
+from mrlang._autograd import images_only
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 DEVICES = [
@@ -169,6 +170,7 @@ class Card:
             ("filter3", [ptr] * 6 + [f32, num]),
             ("weights3", [ptr] * 5 + [num]),
             ("bend", [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num]),
+            ("turn_on", [ptr, ptr, ctypes.c_int64, ptr]),
         ):
             fn = getattr(lib, f"mrlang_cuda_{name}")
             fn.restype, fn.argtypes = ctypes.c_char_p, [*given, ptr]
@@ -206,6 +208,39 @@ def test_the_kernel_of_a_card(tmp_path, monkeypatch):
         return torch.autograd.grad(energy.sum() + g.square().sum(), given)
 
     same_derivatives(grads(type(net).both), grads(exactly))
+    way = torch.randn_like(x)
+    want = second(net, x, sigma, way, exactly)
+    assert rel(second(net, x, sigma, way), want) < ROUNDING
+
+
+def second(net, x, sigma, way, made=None):
+    """The second derivative at ``x`` times ``way``, as a linear solve asks for it."""
+    x = x.detach().requires_grad_()
+    made = type(net).both if made is None else made
+    with images_only():
+        slope = made(net, x, sigma)[1]
+        return torch.autograd.grad(slope, x, way.to(slope.dtype))[0]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("sigma", SIGMAS)
+@pytest.mark.parametrize("together", [1, 2, 5, 17, 40])
+@pytest.mark.parametrize("compiled", [True, False])
+def test_the_second_derivative_of_wcrr(device, sigma, together, compiled, monkeypatch):
+    net = mr.nets.WCRR.pretrained().to(device).requires_grad_()
+    x = torch.cat([noise(net, (1, 2, 17, 7, 6), s) for s in (0.03, 0.07)])
+    if not compiled:
+        monkeypatch.setattr(net, "_compiled", lambda x: False)
+    monkeypatch.setattr(net, "planes", lambda *_: together)
+
+    def never(*_):
+        raise AssertionError("the weights' gradients are not asked for")
+
+    monkeypatch.setattr(_wcrr, "_Pull", never)
+    x, way = x if len(torch.as_tensor(sigma).shape) else x[:1], torch.randn_like(x)
+    way = way[: len(x)]
+    want = second(net, x, sigma, way, exactly)
+    assert rel(second(net, x, sigma, way), want) < ROUNDING
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -605,7 +640,10 @@ def test_a_proximal_step_keeps_its_result_alone(monkeypatch):
         z.abs().square().sum().backward()
         return [z.detach(), *(t.grad for t in (v, *given, *net.parameters()))]
 
+    pulls, pull = [], _wcrr._Pull
+    monkeypatch.setattr(_wcrr, "_Pull", lambda *a: pulls.append(a) or pull(*a))
     got = solve()
+    assert len(pulls) == 1  # for what is learned, once after the linear solve
     assert kept.count(v0.shape) == 1
 
     def recorded(prior, iters, z, v, step, *_):

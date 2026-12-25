@@ -19,6 +19,7 @@ import math
 
 import torch
 
+from ._autograd import Once
 from ._epg import (
     DRIVEN,
     POOLED,
@@ -272,7 +273,7 @@ def _reordered(y, order, names):
     return y
 
 
-class _Signal(torch.autograd.Function):
+class _Signal(Once):
     """The signal and, for the properties in ``names``, its derivatives, of
     unit amplitude, as a function of the train's numbers and the tissue."""
 
@@ -292,7 +293,6 @@ class _Signal(torch.autograd.Function):
         return _reordered(y, order, names)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         maps = ctx.saved_tensors
         tissue = dict(zip(ctx.properties, maps, strict=True))
@@ -317,7 +317,7 @@ class _Signal(torch.autograd.Function):
         return numbers, None, None, None, *out
 
 
-class _Settled(torch.autograd.Function):
+class _Settled(Once):
     """``_Signal`` of the last of infinitely many playings (``_settling``)."""
 
     @staticmethod
@@ -348,7 +348,6 @@ class _Settled(torch.autograd.Function):
         return _reordered(y, order, names) if names else y[:, 0]
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         # Simulated again, some voxels at a time: every playing is held.
         numbers, *maps = ctx.saved_tensors

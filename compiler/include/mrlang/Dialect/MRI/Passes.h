@@ -32,6 +32,8 @@ void registerEPGPasses();
 
 /// Products with a matrix along one axis -> loops over registers (LowerMatrix.cpp).
 void registerMatrixPasses();
+/// Wavelet steps on a buffer -> loops for a processor (LowerWavelet.cpp).
+void registerWaveletPasses();
 
 /// Register the passes of this dialect with the global pass registry.
 void registerPasses();

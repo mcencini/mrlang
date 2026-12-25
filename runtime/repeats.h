@@ -40,7 +40,7 @@ enum { T1, T2, B1, B0, EFFICIENCY, TISSUES };
 struct Problem {
   const int32_t *row_ints;       // (rows, row_width): flags, shifts, end, keep, first, shape
   const float *row_values;       // (rows, value_width): dt, flip, c, ...
-  const int32_t *sample_ints;    // (samples, 3): flags, shifts, output
+  const int32_t *sample_ints;    // (samples, 3): flags, shifts, output, which never goes back
   const float *sample_times;     // (samples, time_width)
   const float *factors;          // (samples, columns, 2)
   const float *rotations;        // (positions, rows, 9): of M; read without a map of B1

@@ -50,6 +50,7 @@ from typing import NamedTuple
 
 import torch
 
+from ._autograd import Once
 from ._diffusion import DiffusionEncoding, b_value, diffusion_encoding
 from ._ptx import Spokes, large_tip, rf_shim, small_tip, spokes
 from ._runtime import design_library
@@ -311,7 +312,7 @@ def _nerve(kind, coefficients, g, weight, dt) -> torch.Tensor:
     return out
 
 
-class _Pns(torch.autograd.Function):
+class _Pns(Once):
     @staticmethod
     def forward(ctx, g, kind, coefficients, dt):
         host = _host(g).reshape(-1, g.shape[-2], 3)
@@ -320,7 +321,6 @@ class _Pns(torch.autograd.Function):
         return _nerve(kind, coefficients, host, None, dt).reshape(g.shape).to(g)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, weight):
         (g,) = ctx.saved_tensors
         kind, coefficients, dt = ctx.model

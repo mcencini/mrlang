@@ -8,10 +8,9 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-from ._joint import SmoothMaps
+from ._joint import SmoothUnknown
 from ._linop import LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
-from ._torchop import TorchOp
 
 #: The proton gyromagnetic ratio over 2 pi, in Hz/T.
 GAMMA_BAR_HZ_PER_T = 42.57747892e6
@@ -81,7 +80,7 @@ class MultiEcho(NonlinearOperator):
     ``scale`` divides unknowns, by name: ``{"R2": 100.0, "field": 100.0}``
     brings them to the size of the amplitudes (``moba --other pscale``).
     ``smooth = (a, b)``: the unknown of the field is a block of k-space under
-    the weights of :func:`SmoothMaps`, as BART has it by default (222, 32);
+    the weights of :func:`SmoothUnknown`, as BART has it by default (222, 32);
     None for the field itself.  :meth:`split` gives every map by its name.
 
     ``basis`` ``(K, times)`` projects the echoes: another problem, and yours to
@@ -127,30 +126,7 @@ class MultiEcho(NonlinearOperator):
         if smooth is not None:
             if not field:
                 raise ValueError("only the field is smooth, and there is none")
-            self._smooth = self._smoothing(*smooth)
-
-    def _smoothing(self, a: float, b: float) -> LinearOperator:
-        """The unknowns with the field made from its block of k-space, which
-        fills the first places of its image."""
-        spatial, at = self.ishape[1:], self._field
-        W = SmoothMaps(1, spatial, a, b)
-        block = tuple(W.ishape)
-        size = math.prod(block)
-
-        def forward(x: torch.Tensor) -> torch.Tensor:
-            out = x.clone()
-            out[at] = W(x[at].reshape(-1)[:size].reshape(block))[0]
-            return out
-
-        def adjoint(y: torch.Tensor) -> torch.Tensor:
-            out = y.clone()
-            out[at] = 0
-            out[at].view(-1)[:size] = W.H(y[at][None].contiguous()).reshape(-1)
-            return out
-
-        return TorchOp(
-            forward, self.ishape, self.ishape, adjoint=adjoint, name="SmoothField"
-        )
+            self._smooth = SmoothUnknown(self.ishape, self._field, *smooth)
 
     def initial(self, *, device=None, **maps: complex) -> torch.Tensor:
         """The unknowns for numbers (or images) by name, zero where not given.

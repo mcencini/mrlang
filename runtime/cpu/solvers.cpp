@@ -5,6 +5,7 @@
 // does not depend on the number of threads.
 
 #include "../layers.h"
+#include "../smooth.h"
 #include "../wavelet.h"
 #include "sweep.h"
 
@@ -498,7 +499,7 @@ struct Cpu : Passes<Cpu> {
 
   /// The grid of the arrays that `shaped` told of as that of a piece in which
   /// only the axes that `l` joins are tied.  False: it is not known, or every
-  /// axis is tied.
+  /// axis but the last is tied.
   bool placed(const Layout &l, mrlang_sweep::Piece &q) {
     q.rank = rank, q.shape = shape;
     rank = 0; // told anew for the next
@@ -512,7 +513,8 @@ struct Cpu : Passes<Cpu> {
       entries *= q.shape[k];
     }
     q.bytes = entries * int64_t(sizeof(cx)) * 2;
-    return q.apart != 0;
+    // Along the last axis alone a trip is none (`Sweep::run`).
+    return (q.apart & ((1u << std::max(1, q.rank - 1)) - 1)) != 0;
   }
 
   /// f(first entry, count, stride, layout) on all runs of kept indices: put
@@ -936,6 +938,49 @@ EXPORT int64_t mrlang_cpu_each(Each *f, int threads) {
 EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
   Cpu v{threads};
   return gauss_newton(v, *f);
+}
+
+EXPORT int64_t mrlang_cpu_nmapg(Smooth *f, void **buffers, int threads) {
+  Cpu v{threads};
+  return nmapg(v, *f, buffers);
+}
+
+EXPORT int64_t mrlang_cpu_downhill(Smooth *f, void **buffers, int threads) {
+  Cpu v{threads};
+  return downhill(v, *f, buffers);
+}
+
+/// See Stored; arrays of single precision, in either library.
+EXPORT void mrlang_cpu_halve(const void *in, void *out, int64_t n, int threads) {
+  using Entry = Complex<float>;
+  const Stored to(out, n);
+  const Entry *x = static_cast<const Entry *>(in);
+#pragma omp parallel for num_threads(threads) schedule(static)
+  for (int64_t k = 0; k < Stored::runs(n); ++k) {
+    const int64_t first = k * Stored::RUN, last = std::min(n, first + Stored::RUN);
+    int32_t most = 0;
+#pragma omp simd reduction(max : most)
+    for (int64_t i = first; i < last; ++i)
+      most = std::max(most, size_of(x[i]));
+    const float unit = to.units[k] = unit_of(most), per = 1 / unit;
+#pragma omp simd
+    for (int64_t i = first; i < last; ++i)
+      to.p[i] = {narrow(per * x[i].x), narrow(per * x[i].y)};
+  }
+}
+
+EXPORT void mrlang_cpu_unhalve(void *in, void *out, int64_t n, int threads) {
+  using Entry = Complex<float>;
+  const Stored from(in, n);
+  Entry *x = static_cast<Entry *>(out);
+#pragma omp parallel for num_threads(threads) schedule(static)
+  for (int64_t k = 0; k < Stored::runs(n); ++k) {
+    const int64_t first = k * Stored::RUN, last = std::min(n, first + Stored::RUN);
+    const float unit = from.units[k];
+#pragma omp simd
+    for (int64_t i = first; i < last; ++i)
+      x[i] = {unit * widen(from.p[i].x), unit * widen(from.p[i].y)};
+  }
 }
 
 EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {

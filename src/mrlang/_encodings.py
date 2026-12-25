@@ -13,6 +13,7 @@ from collections.abc import Sequence
 import torch
 
 from . import _coils, _line_times
+from ._autograd import constant, live, recorded, remember
 from ._call import extension
 from ._linop import (
     FFT,
@@ -756,6 +757,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     from ._shape import Reshape
 
     count, ndim, chain = int(b.shape[0]), len(encoding.ishape), encoding._factors()
+    if count == 1:  # nothing to put together: every factor counts as shared
+        return None
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
@@ -768,6 +771,16 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
                 return None
     device = (samples.traj if samples is not None else as_given(chain[-1])).device
     b, c = b.to(device), c.to(device)
+    if samples is not None and b.dim() - 1 <= len(samples.samples):
+        # Against the last axes, as ``Diagonal`` has it: a basis is read from the
+        # first, and where there are as many shots as samples in one both fit.
+        try:
+            b = b.reshape(
+                count, *(1,) * (len(samples.samples) + 1 - b.dim()), *b.shape[1:]
+            )
+            b = b.expand(count, *samples.samples)
+        except RuntimeError:
+            return None  # the chains say what does not fit
     try:
         ends = Diagonal(b[0], encoding.oshape), Diagonal(c[0], encoding.ishape)
     except ValueError:
@@ -849,19 +862,20 @@ def Segmented(  # noqa: N802
     if real is not None:  # the segments are phases: before the imaginary part goes
         return Segmented(encoding, b, c, form) @ real
     count = int(b.shape[0])
+    together = None
     if form != "chains":
-        together = _segments_together(encoding, b, c, form)
-        if together is not None:
-            return together
-    total = None
-    for part in range(count):
-        term = (
-            Diagonal(b[part], encoding.oshape)
-            @ encoding
-            @ Diagonal(c[part], encoding.ishape)
-        )
-        total = term if total is None else total + term
-    return total
+        together = _segments_together(encoding, constant(b), constant(c), form)
+    if together is not None and not recorded(b, c) and not live(encoding):
+        return together
+    terms = [
+        Diagonal(b[part], encoding.oshape)
+        @ encoding
+        @ Diagonal(c[part], encoding.ishape)
+        for part in range(count)
+    ]
+    if together is not None:  # derivatives go by the chains
+        return remember(together, "sum", [(1.0, term) for term in terms])
+    return sum(terms[1:], start=terms[0])
 
 
 def FieldCorrected(  # noqa: N802
@@ -899,6 +913,11 @@ def FieldCorrected(  # noqa: N802
         return Segmented(encoding, b, c)
     if field_map is None or readout_time is None:
         raise ValueError("give a field map and readout times, or coefficients")
+    if recorded(*map(torch.as_tensor, (field_map, readout_time))):
+        raise NotImplementedError(
+            "the segments are fitted outside PyTorch, so the field map and the readout "
+            "times get no gradient: detach them, or give coefficients=(b, c)"
+        )
     encoding, real = _without_real_part(encoding)
     if real is not None:  # off resonance has a phase: before the imaginary part goes
         given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)

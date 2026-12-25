@@ -15,6 +15,7 @@ from collections.abc import Sequence
 
 import torch
 
+from ._autograd import constant, recorded
 from ._linop import _DERIVED, Diagonal, LinearOperator, Mix
 
 
@@ -178,6 +179,11 @@ class Sampled(LinearOperator):
                 f"for positions of {tuple(positions.shape)}"
             )
         self.weights, self.basis, self.storage = weights, basis, storage
+        if recorded(*(t for t in (weights, basis) if t is not None)):
+            self._live = weights, basis
+            self.weights, self.basis = (
+                None if t is None else constant(t) for t in (weights, basis)
+            )
         self.batch, self.d = shape[:lead], d
         self.rest = self.spatial[d:]
         self.ishape = shape
@@ -330,6 +336,36 @@ class Sampled(LinearOperator):
             part = (y * B[a].conj().reshape(lift)).reshape(*self.batch, -1, *self.rest)
             grid.select(nb, a).index_add_(nb, flat, part)
         return grid.reshape(self.oshape)
+
+    def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
+        """The same with every operation recorded, a coefficient at a time."""
+        weights, B = self._live
+        place = self._table[0].to(x.device)
+        flat, valid = place.clamp(min=0).long(), (place >= 0).to(torch.complex64)
+        nb, table, ones = len(self.batch), self._entries, (1,) * len(self.rest)
+        w = valid if weights is None else valid * weights.to(x.device).reshape(-1)
+        w = w.reshape(*table, *ones)
+        rows = [None]
+        if B is not None:
+            lift = (-1, *(1,) * (len(table) - 1), *ones)
+            rows = [row.to(x.device).reshape(lift) for row in B]
+        places = math.prod(self.spatial[: self.d])
+        grid = (*self.batch, places, *self.rest)
+        out = []
+        for a, row in enumerate(rows):
+            if self.adjoint:
+                y = x * (w if row is None else w * row).conj()
+                zero = torch.zeros(grid, dtype=x.dtype, device=x.device)
+                part = y.reshape(*self.batch, -1, *self.rest)
+                out.append(zero.index_add(nb, flat, part))
+            else:
+                one = x if row is None else x.select(nb, a)
+                read = one.reshape(grid).index_select(nb, flat)
+                read = read.reshape(self.oshape)
+                out.append(read if row is None else read * row)
+        if not self.adjoint:
+            return sum(out[1:], start=out[0]) * w
+        return (out[0] if B is None else torch.stack(out, nb)).reshape(self.oshape)
 
     def _energy_at_places(self, device: torch.device, real: bool) -> torch.Tensor:
         """``sum conj(B[i]) B[j] |w|^2`` over the entries of every place the
