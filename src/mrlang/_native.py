@@ -1944,7 +1944,10 @@ def gauss_newton(
         *(*relax, search),
         _PENALTY(penalty) if search and shrinks is not None else _PENALTY(),
     )
-    _launch("gauss_newton", pool, ctypes.byref(run))
+    try:
+        _launch("gauss_newton", pool, ctypes.byref(run))
+    finally:
+        run = None  # it holds ``evaluate``, which holds it
     return x.real.to(x0.dtype).contiguous() if real else x
 
 
