@@ -262,7 +262,7 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     if found.order[0] != lead + 2 or found.corner is not None:
         return None
     C, w = normal._factors()[-1], found.between
-    if not _cost.columned(C.oshape[0], C.ishape, card):
+    if not _cost.columned(C.oshape[0], C.ishape):
         return None
     if card and (lead or not all(_runtime.transforms(n) for n in C.ishape[:2])):
         return None

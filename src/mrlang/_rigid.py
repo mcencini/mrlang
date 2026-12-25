@@ -806,7 +806,10 @@ class _ShotLines(LinearOperator):
         kernels where it makes them itself.  It makes no coil's image either and writes
         over the volume it reads (docs/design/rules-in-mlir.md, "Motion by shots")."""
         t, device = self.shots[s], self.maps.device
-        if device.type != "cpu" or os.environ.get("MRLANG_SHOTS_BY_HAND") == "1":
+        # On a card its own kernels are the default until these are timed there in
+        # their place: MRLANG_SHOTS_BY_HAND=0 asks for them, for irregular lines.
+        asked, card = os.environ.get("MRLANG_SHOTS_BY_HAND"), device.type == "cuda"
+        if asked == "1" or (card and asked != "0"):
             return None
         if "normal" not in t:
             t["normal"] = None
@@ -817,7 +820,10 @@ class _ShotLines(LinearOperator):
                 maps = coils_of(self.maps, self.grid) if kept else self.maps
                 N = Sense(maps, mask=t["pattern"].to(device)).N
                 found = _lattice.stand_in(N, device)
-                inside = not kept or any(type(f) is Made for f in found._factors())
+                parts = found._factors()
+                inside = not kept or any(type(f) is Made for f in parts)
+                if card:
+                    inside = any(type(f) is _layout._Lines for f in parts)
                 if found is not N and inside and _runtime.line_kernel(found, device):
                     t["normal"] = N
         return t["normal"]

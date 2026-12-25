@@ -12,6 +12,11 @@ Everything else, and Intel without oneMKL
     was faster than oneMKL, on Arm (Neoverse N2) than FFTW and ``torch.fft``,
     and on an Apple M1 level with Accelerate (``tests/bench_fft.py``).
 
+Lengths with a prime factor from 17 to 127 (248, 310, 496, 620, 708 of EPI) have
+passes of the runtime's own (``PrimePlan`` in ``runtime/cpu/fft.cpp``) wherever
+several lines go side by side: 5 to 8 ns an entry there and back on one core with
+AVX-512, where oneMKL takes 9 to 23 (``tests/bench_fft.py`` has the others).
+
 ``MRLANG_FFT_LIBRARY`` or ``mr.fft_library`` choose another: ``torch``,
 ``mkl``, ``accelerate`` (macOS 12), ``pyfftw`` (the FFTW in that wheel),
 ``built-in``, or the path of a library with DFTI's or FFTW3's interface, such

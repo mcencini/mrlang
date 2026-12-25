@@ -217,9 +217,10 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    temporal basis (T2 shuffling, 4 coefficients) 1643 ms and 246 MiB, the answer's 209
    among them, instead of 3356 and 445. Small
    volumes keep whole transforms (`_cost.columned`). On a card the same product is three
-   passes over one coil's volume where a transform along all axes is five. Right on a
-   processor and compiled by nvcc; off (`MRLANG_COLUMNS=1` turns it on) until it is timed
-   on a card (`src/tests/bench_motion_generated.py`).
+   passes over one coil's volume where a transform along all axes is five: on an A40
+   the normal operator of a shot with random lines takes 14.9 ms and 52 MiB instead of
+   29.1 and 105 with 12 coils, 39.7 and 52 instead of 78.1 and 105 with 32
+   (`src/tests/bench_motion_generated.py`; the answers agree to 3e-7). On there too now.
 4. **Maps kept as kernels.** Done on a processor. `mri.expand` says that an array is made of
    a small one by a matrix along each axis, and `emitColumns` and `emitFolded` make a
    coil's maps for the places of their piece where they use them
@@ -242,7 +243,12 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
 6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
-   when its blocks run on a processor, compiled by nvcc, not run on a card yet. It leaves
+   when its blocks run on a processor, compiled by nvcc, not timed on a card yet: the
+   plain kernel, which the first call tries beside it, read the three numbers of a shear
+   on the host and ended the process there. Corrected (`emitRamp` in `LowerToLinalg.cpp`).
+   By hand an A40 takes 2.8 ms and 52 MiB for a rotation, 30.4 and 131 for the normal of three
+   shots with 12 coils (67.6 and 243 with random lines), 51.0 and 131 with 32 (152.1 and
+   243). It leaves
    lengths its transform does not take, odd ones among them, to the plain kernel, and
    launches a batch volume by volume, where many small ones should go together
    (`MRLANG_LINES_MANY`).

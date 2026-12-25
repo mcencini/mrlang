@@ -458,10 +458,6 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
         for level in target.levels:
             dst = leveled(out, level)
             tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-            # The FFT compiled in (DUCC0) works on eight floats at most, so
-            # AVX-512 gains it nothing over AVX2 (measured level, 4 cores);
-            # oneMKL, used where present, picks its own instructions.
-            level = "x86-64-v3" if level == "x86-64-v4" else level
             flags = ["-O3", "-std=c++17", "-shared", *inc, *src]
             if target.suffix == ".dll":
                 # The DLL is named here, not renamed afterwards: its import

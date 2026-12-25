@@ -347,8 +347,12 @@ struct Prime {
 /// Nanoseconds a point of a line transform takes on one core inside a kernel's
 /// panel, beside the passes' own work: a base and a price for each prime factor.
 /// Fitted to oneMKL at 250 even lengths up to 2304 (Xeon, AVX-512), 9 % off on
-/// average.  A prime above 13 makes it several times as long.
+/// average.  A prime above 13 makes it several times as long.  Up to 127 the runtime
+/// has passes of its own for those (runtime/cpu/fft.cpp, `PrimePlan`), priced by the size
+/// of the factor: 136, 248, 496, 620 and 708 on such a Xeon, 5 to 25 % off.
 constexpr double LINE_BASE = 0.78, LINE_FEW_TWOS = 0.06, LINE_LARGE = 6.0;
+constexpr double PRIME_BASE = 2.0, PRIME_MORE = 0.04;
+constexpr int64_t PRIME_MOST = 127;
 constexpr Prime LINE[] = {{3, 0.07}, {5, 0.10}, {7, 0.07}, {11, 0.16}, {13, 0.17}};
 /// The passes' own work for a point.
 constexpr double LINE_OTHER = 0.8;
@@ -387,7 +391,13 @@ inline double line(int64_t n, Library library) {
   for (; n % 2 == 0; n /= 2)
     ++twos;
   const double cost = factored(LINE_BASE + LINE_FEW_TWOS * std::max(0, 4 - twos), LINE);
-  return n == 1 ? cost : LINE_LARGE;
+  if (n == 1)
+    return cost;
+  int64_t largest = 1;
+  for (int64_t p = 17; n > 1 && p <= PRIME_MOST; p += 2)
+    for (; n % p == 0; n /= p)
+      largest = p;
+  return n == 1 ? std::min(LINE_LARGE, PRIME_BASE + PRIME_MORE * largest) : LINE_LARGE;
 }
 
 /// The length an axis of `n` is zero-filled to on the CPU for a convolution, at
