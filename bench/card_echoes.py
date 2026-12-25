@@ -3,8 +3,8 @@
     python bench/card_echoes.py --build DIR           # needs the compiler, not a card
     MRLANG_KERNELS=... python bench/card_echoes.py --one 4x8 [--case col32]
 
-``--one`` times ``A^H A`` of a protocol (src/tests/bench_epi.py) with the library that
-``--build`` made for this shape, and compares it with the exact matrices.
+``--one`` times ``A^H A``, ``A`` and ``A^H`` of a protocol (src/tests/bench_epi.py) with
+the library that ``--build`` made for this shape, and compares with the exact matrices.
 """
 
 import argparse
@@ -45,7 +45,7 @@ def build(out):
         _compile._CUDA[0][at] = f"--mri-lower-echoes={how}"
         folder = out / f"echoes-{name}"
         folder.mkdir(parents=True, exist_ok=True)
-        forms = build_kernels.both_parities([build_kernels.echoes(half)])
+        forms = build_kernels.both_parities(build_kernels.echoes(half))
         build_kernels.build("kernels", "cuda", forms, folder, _compile.host_target())
     _compile._CUDA[0][:] = first
 
@@ -62,11 +62,16 @@ def run(way, case, device, repeats):
     row = {"case": case, "way": way}
     if N is None:
         return row | {"failed": "no kernel"}
-    row |= timed(lambda: N(x), device, repeats)
-    got = N(x)
-    A.own._normal = ()  # by matrices
-    want = A.N._apply_native(x)
-    return row | {"error": float(f"{float((got - want).norm() / want.norm()):.1e}")}
+    y = A(x)
+    for name, op, v in ("normal", A.N, x), ("there", A, x), ("back", A.H, y):
+        got = op(v)
+        A.own._normal = ()  # by matrices
+        off = op(v).sub_(got).norm() / got.norm()
+        A.own._normal = (N,)
+        del got
+        row[name] = timed(lambda op=op, v=v: op(v), device, repeats)
+        row[name]["error"] = float(f"{float(off):.1e}")
+    return row
 
 
 def main():

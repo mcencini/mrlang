@@ -1,6 +1,7 @@
 //===- LowerEchoes.cpp - echo trains with a field map, on a card ----------===//
 //
-// `C^H E^H E C` for coil maps `C` and `mri.echoes` `E` in one launch.  As matrices,
+// `C^H E^H E C` for coil maps `C` and `mri.echoes` `E` in one launch, and in the same
+// way `E C` and `C^H E^H`, which start or end at the samples.  As matrices,
 // one for every place along the readout, `E` is larger than the image by the number of
 // lines, and reading it takes longer than all there is to compute.  Here it is never
 // written down:
@@ -133,9 +134,13 @@ struct Echoes {
 
   void run() {
     const Value image = op.getInput(), maps = op.getMaps(), out = op.getInto();
+    // Samples are (coil, partition that is left, run, line of the run, place).
+    const bool there_ = cast<MemRefType>(image.getType()).getRank() == 3;
+    const bool back = cast<MemRefType>(out.getType()).getRank() == 3;
     const Value folds = op.getFolds(), zero = index(0), one = index(1);
     auto size = [&](Value v, int64_t d) -> Value { return b.create<memref::DimOp>(v, d); };
-    const Value nz = size(out, 0), ny = size(out, 1), nx = size(out, 2);
+    const Value whole = op.getField();
+    const Value nz = size(whole, 0), ny = size(whole, 1), nx = size(whole, 2);
     const Value coils = size(maps, 0), many = size(op.getRuns(), 0);
     const Value alike = div(nz, folds);
     auto number = [&](Value table, ValueRange at) -> Value {
@@ -223,7 +228,8 @@ struct Echoes {
 
       // To the lines.
       SmallVector<Value> sums(4 * kept * half, m.cst(0));
-      sums = loop(zero, folds, one, sums, [&](Value q, ValueRange so) {
+      if (there_)
+        sums = loop(zero, folds, one, sums, [&](Value q, ValueRange so) {
         Value z = add(mul(q, alike), r);
         return loop(zero, ny, index(TILE), so, [&](Value top, ValueRange so) {
           tile(z, top, true);
@@ -253,22 +259,53 @@ struct Echoes {
       });
       // A line after the middle and the one before it, weighted; their sum and their
       // difference are what the way back needs.
+      const Value at = add(left, x);
       for (int64_t d = 0; d < half; ++d) {
         auto weight = [&](int64_t i) {
           Value w = number(op.getWeights(), {which, index(i)});
-          return m.mul(w, w);
+          return there_ && back ? m.mul(w, w) : w;
         };
         Value after = weight(half + d), before = weight(half - 1 - d);
+        auto times = [&](Value w, Value re, Value im) {
+          return Pair{m.mul(w, re), m.mul(w, im)};
+        };
         for (int64_t k = 0; k < kept; ++k) {
           Value *v = &sums[s(k, d, 0)];
-          Pair x{m.mul(after, m.sub(v[0], v[1])), m.mul(after, m.add(v[2], v[3]))};
-          Pair y{m.mul(before, m.add(v[0], v[1])), m.mul(before, m.sub(v[3], v[2]))};
-          v[0] = m.add(x.re, y.re), v[1] = m.add(x.im, y.im);
-          v[2] = m.sub(x.im, y.im), v[3] = m.sub(x.re, y.re);
+          Value c = add(add(first, mine), index(k));
+          Value good = both(below(c, coils), below(at, nx));
+          auto place = [&](Value c, int64_t line, Value at) {
+            return SmallVector<Value>{c, r, which, index(line), at};
+          };
+          auto read = [&](int64_t line) {
+            Pair v = parts(number(image, place(inside(c, coils), line, inside(at, nx))));
+            return Pair{m.select(good, v.re, m.cst(0)), m.select(good, v.im, m.cst(0))};
+          };
+          Pair p, q;
+          if (there_) {
+            p = {m.sub(v[0], v[1]), m.add(v[2], v[3])};
+            q = {m.add(v[0], v[1]), m.sub(v[3], v[2])};
+          } else {
+            p = read(half + d), q = read(half - 1 - d);
+          }
+          p = times(after, p.re, p.im), q = times(before, q.re, q.im);
+          if (!back) {
+            auto only = b.create<scf::IfOp>(good, false);
+            OpBuilder::InsertionGuard guard(b);
+            b.setInsertionPointToStart(only.thenBlock());
+            Type elem = cast<MemRefType>(out.getType()).getElementType();
+            auto write = [&](Pair v, int64_t line) {
+              Value both = b.create<complex::CreateOp>(elem, v.re, v.im);
+              b.create<memref::StoreOp>(both, out, place(c, line, at));
+            };
+            write(p, half + d), write(q, half - 1 - d);
+          }
+          v[0] = m.add(p.re, q.re), v[1] = m.add(p.im, q.im);
+          v[2] = m.sub(p.im, q.im), v[3] = m.sub(p.re, q.re);
         }
       }
       // And back.
-      loop(zero, folds, one, [&](Value q) {
+      if (back)
+        loop(zero, folds, one, [&](Value q) {
         Value z = add(mul(q, alike), r);
         loop(zero, ny, index(TILE), [&](Value top) {
           tile(z, top, false);

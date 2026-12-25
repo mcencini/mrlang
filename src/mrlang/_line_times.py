@@ -105,9 +105,10 @@ HALF, RUNS = 4, 64
 
 
 def _train(times, lines, kz, size, around: int, ny: int):
-    """``(runs, weights, steps)`` for ``Echoes``, of lines ``lines`` at ``times`` and
-    ``kz``, known but for multiples of ``around``, with weights ``size``: None where
-    the echoes of a shot do not follow each other evenly."""
+    """``(runs, weights, steps, slots)`` for ``Echoes``, of lines ``lines`` at ``times``
+    and ``kz``, known but for multiples of ``around``, with weights ``size``, and where
+    every line is among those of all runs: None where the echoes of a shot do not follow
+    each other evenly."""
     near = 1e-7 * float(times.abs().max())
     for shots in range(1, min(16, len(lines) - 1) + 1):
         a, b, c = (v[shots:] - v[:-shots] for v in (lines, times, kz))
@@ -120,16 +121,19 @@ def _train(times, lines, kz, size, around: int, ny: int):
         return None
     line, time, part = float(a[0]), float(b[0]), float(c[0])
     runs, weights, odd = [], [], 2 * HALF - 1
+    slots = torch.empty(len(lines), dtype=torch.long)
     for shot in range(shots):
         for i in range(shot, len(lines), 2 * HALF * shots):
             some = size[i::shots][: 2 * HALF]
+            first = 2 * HALF * len(runs)
+            slots[i::shots][: 2 * HALF] = first + torch.arange(len(some))
             weights.append(torch.nn.functional.pad(some, (0, 2 * HALF - len(some))))
             ky, z = 2 * (float(lines[i]) - ny // 2) + odd * line, 2 * float(kz[i])
             runs.append((float(times[i]) + odd / 2 * time, ky, z + odd * part))
     if len(runs) > RUNS:
         return None
     steps = torch.tensor([time / 2, line, part])
-    return torch.tensor(runs), torch.stack(weights).float(), steps
+    return torch.tensor(runs), torch.stack(weights).float(), steps, slots
 
 
 class Lines:
@@ -188,14 +192,14 @@ class Lines:
         phases = torch.polar(size, -2 * math.pi * turns.double())
         return count, phases.to(self.device, torch.complex64)
 
-    def in_one(self) -> LinearOperator | None:
-        """``A^H A`` as one launch on a card, where the lines are an echo train and the
-        kernel is installed."""
+    def in_one(self) -> _Train | None:
+        """``A``, ``A^H`` and ``A^H A`` as one launch each on a card, where the lines
+        are an echo train and the kernels are installed."""
         if self._normal is None:
             self._normal = (self._as_train(),) if self.device.type == "cuda" else ()
         return self._normal[0] if self._normal else None
 
-    def _as_train(self) -> LinearOperator | None:
+    def _as_train(self) -> _Train | None:
         w = self.weights.cpu().to(torch.complex128)
         size, folds = w.abs().amax(0), self.nz
         if self.added:
@@ -224,17 +228,25 @@ class Lines:
             return None
         else:
             folds = self.folds
-            kz = (w != 0).int().argmax(0).double() - self.nz // 2
+            first = (w != 0).int().argmax(0)
+            kz = first.double() - self.nz // 2
             size = size * folds**-0.5
         times, lines = self.times.cpu().double(), self.lines.cpu().double()
         made = _train(times, lines, kz, size * self.ny**-0.5, folds, self.ny)
         if made is None:
             return None
-        runs, weights, steps = (v.to(self.device) for v in made)
-        N = echoes_normal(self.maps, self.field, runs, weights, steps, folds)
-        N._whole = True  # its kernel walks the coils itself, with none of their volumes
-        if _runtime.jit_enabled() or _runtime.has_kernel(N, self.device)[0]:
-            return N
+        *made, slots = (v.to(self.device) for v in made)
+        made = _Train(self, made, folds, slots)
+        if self.added:
+            turn = w[self.nz // 2]
+            made.turn = (turn / size).to(torch.complex64)[None, :, None].to(self.device)
+        else:
+            made.partitions = first.to(self.device)
+        ways = made.normal, made.there, made.back
+        if _runtime.jit_enabled() or all(
+            _runtime.has_kernel(A, self.device)[0] for A in ways
+        ):
+            return made
         return None
 
     def compiled(self) -> bool:
@@ -368,6 +380,72 @@ def echoes_normal(maps, field, runs, weights, steps, folds: int) -> LinearOperat
     E = Echoes(field, runs, weights, steps, folds, len(maps))
     C = Coils(maps, field.shape)
     return C.H @ E.H @ E @ C
+
+
+class _Train:
+    """An encoding whose lines are an echo train, by ``Echoes``.  Its kernels leave the
+    transform along the readout and the partitions that do not fall on each other."""
+
+    turn = partitions = None
+
+    def __init__(self, own: Lines, given, folds: int, slots: torch.Tensor) -> None:
+        self.folds, self.slots, self.count = folds, slots, own.nz // folds
+        self.normal = echoes_normal(own.maps, own.field, *given, folds)
+        back, turned, E, C = self.normal._factors()
+        self.there, self.back = E @ C, back @ turned
+        for A in (self.normal, self.there, self.back):
+            A._whole = (
+                True  # a kernel walks the coils itself, with none of their volumes
+            )
+        self.lines = own.lines
+        shape = self.count, len(slots), own.nx
+        self.F = FFT(shape, axes=(2,))
+        if self.count > 1:
+            self.F = FFT(shape, axes=(0,)) @ self.F
+            # The transform is centred, and the partitions are counted from the middle
+            # of all: a phase for each.
+            k = torch.arange(self.count, dtype=torch.float64) - self.count // 2
+            off = own.nz // 2 - self.count // 2
+            turns = 2 * math.pi * k * off / self.count
+            phase = torch.polar(torch.ones_like(k), turns).to(torch.complex64)
+            self.phase = phase[:, None, None].to(own.device)
+            self.k = k.long().to(own.device) % self.count
+
+    def _at(self) -> tuple:
+        """Partition and line, in the samples of a coil, of what the transform gives."""
+        if self.partitions is None:
+            return slice(None), self.lines
+        if self.count == 1:
+            return self.partitions[None], self.lines
+        return self.partitions + self.folds * self.k[:, None], self.lines
+
+    def to_samples(self, x: torch.Tensor, got: torch.Tensor) -> None:
+        """The samples of an image, into those of all lines."""
+        from ._apply import _run
+
+        at = self._at()
+        for coil, into in zip(_run(self.there, x.contiguous()), got, strict=True):
+            some = coil.flatten(1, 2)[:, self.slots]
+            some = self.F(some)
+            if self.count > 1:
+                some.mul_(self.phase)
+            into[at] = some if self.turn is None else some * self.turn
+
+    def to_image(self, x: torch.Tensor, got: torch.Tensor) -> None:
+        """What the adjoint makes of samples, to an image."""
+        from ._apply import _run
+
+        at = self._at()
+        v = x.new_zeros(self.back.ishape)
+        for coil, into in zip(x, v, strict=True):
+            some = coil[at]
+            if self.turn is not None:
+                some = some * self.turn.conj()
+            if self.count > 1:
+                some = some * self.phase.conj()
+            some = self.F.H(some)
+            into.view(self.count, -1, x.shape[-1])[:, self.slots] = some
+        got.copy_(_run(self.back, v))
 
 
 class _Tables:
@@ -602,6 +680,9 @@ class LineTimes(LinearOperator):
     def _frame(self, x: torch.Tensor, got: torch.Tensor, maps_of) -> None:
         """One image of a series, to ``got``, which holds zeros."""
         own = self.own
+        train = own.in_one() if maps_of is None else None
+        if train is not None:
+            return train.to_image(x, got) if self.adjoint else train.to_samples(x, got)
         parts = 1 if own.added else own.nz
         # The samples of the lines, at every place along the readout.
         bank = x.new_empty((own.coils, parts, len(own.lines), own.nx))
@@ -690,7 +771,9 @@ class LineTimesNormal(LinearOperator):
 
             into = torch.empty_like(frames) if out is None else out.view(frames.shape)
             for image, to in zip(frames, into, strict=True):
-                done = _run(N, image, to if to.data_ptr() != image.data_ptr() else None)
+                done = _run(
+                    N.normal, image, to if to.data_ptr() != image.data_ptr() else None
+                )
                 if done.data_ptr() != to.data_ptr():
                     to.copy_(done)
             return into.view(self.oshape).to(x.device) if out is None else out
