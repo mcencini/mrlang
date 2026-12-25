@@ -53,13 +53,12 @@ struct Block {
   const Problem &p;
   cx *C;
   float *norm, *cross, *matrices;
-  const int64_t *start;
-  int64_t at;
+  const Corner &from;
 
   __device__ __forceinline__ void take(const Threads &team, int field, int j, cx *to) const {
-    const cx *const from = (field ? p.along : p.data) + at + place(p.joints, j);
+    const cx *const entries = (field ? p.along : p.data) + from.at + place(p.joints, j);
     team.each(int(p.voxels), [&](int v) {
-      to[v] = field && !inside(p, start, v) ? cx{0.f, 0.f} : from[voxel(p, start, v)];
+      to[v] = field && !inside(p, from, v) ? cx{0.f, 0.f} : entries[voxel(p, from, v)];
     });
     team.sync();
   }
@@ -89,22 +88,22 @@ struct Block {
     }
   }
 
-  __device__ __forceinline__ void give(const Threads &team, int j, const cx *from) const {
-    const int64_t apart = at + place(p.joints, j);
+  __device__ __forceinline__ void give(const Threads &team, int j, const cx *A) const {
+    const int64_t apart = from.at + place(p.joints, j);
     team.each(int(p.voxels), [&](int v) {
-      if (inside(p, start, v))
-        deliver(p, p.data + apart + voxel(p, start, v), from[v]);
+      if (inside(p, from, v))
+        deliver(p, p.data + apart + voxel(p, from, v), A[v]);
     });
     team.sync();
-    if (!p.along || !p.extended || !start)
+    if (!p.along || !p.extended || !from.around)
       return;
     // What the derivative adds to entries that other blocks give, which ran before.
     team.each(int(p.voxels), [&](int v) {
-      if (inside(p, start, v))
+      if (inside(p, from, v))
         return;
-      cx &to = p.along[apart + voxel(p, start, v)];
-      atomicAdd(&to.x, from[v].x);
-      atomicAdd(&to.y, from[v].y);
+      cx &to = p.along[apart + voxel(p, from, v)];
+      atomicAdd(&to.x, A[v].x);
+      atomicAdd(&to.y, A[v].y);
     });
     team.sync();
   }
@@ -121,9 +120,8 @@ __global__ void k_block_transform(Problem p, Bases bases, int count, int held, d
   team.sync();
   double slope = 0.;
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
-    int64_t corner_[MAX_AXES], at;
-    const int64_t *start = corner(p, b, at, corner_) ? corner_ : nullptr;
-    Block block{p, C, norm, cross, matrices, start, at};
+    const Corner from = corner(p, b);
+    Block block{p, C, norm, cross, matrices, from};
     shrink(team, p, block, held, [&](float part) { slope += part; });
   }
   if (total) { // null where the weight is not learned

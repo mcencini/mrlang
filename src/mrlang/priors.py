@@ -172,6 +172,12 @@ class Prior:
         other.randshift = False
         return other
 
+    def _near(self, x: torch.Tensor) -> Prior:
+        """This prior near ``x``: with what it takes from its argument, such as a
+        norm, taken from ``x``, for solvers that give ``prox`` other things than
+        images."""
+        return self
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         """The value ``g(G x)``, as a real scalar tensor."""
         raise NotImplementedError
@@ -1011,6 +1017,9 @@ class Successive(Prior):
     def _steady(self) -> Prior:
         return Successive(*(p._steady() for p in self.priors))
 
+    def _near(self, x):
+        return Successive(*(p._near(x) for p in self.priors))
+
     def moved(self, order):
         other = [p.moved(order) for p in self.priors]
         return None if any(p is None for p in other) else Successive(*other)
@@ -1072,6 +1081,9 @@ class Average(Prior):
     def _steady(self) -> Prior:
         return Average(*(p._steady() for p in self.priors))
 
+    def _near(self, x):
+        return Average(*(p._near(x) for p in self.priors))
+
     def _counted(self) -> Prior:
         each = (getattr(p, "_counted", lambda p=p: p)() for p in self.priors)
         return Average(*each)
@@ -1123,9 +1135,17 @@ class Normalized(Prior):
     def __init__(self, prior: Prior, axes: Sequence[int] = (-2, -1)) -> None:
         self.prior, self.axes = prior, _axes(axes)
         self._symmetric = False
+        self._held: torch.Tensor | None = None
 
     def _steady(self) -> Prior:
         return Normalized(self.prior._steady(), self.axes)
+
+    def _near(self, x):
+        other = Normalized(self.prior, self.axes)
+        # Of a map that is zero yet, it is that of what comes in as before.
+        norm = self._norm(x.detach())
+        other._held = norm if bool((x != 0).any(self.axes).all()) else None
+        return other
 
     def moved(self, order):
         inside = self.prior.moved(order)
@@ -1133,6 +1153,8 @@ class Normalized(Prior):
         return None if inside is None else Normalized(inside, axes)
 
     def _norm(self, v):
+        if self._held is not None:
+            return self._held
         # Not vector_norm, which adds up one by one on the CPU: 2 % off for the
         # 2e7 voxels of a volume in single precision.
         parts = (v.real, v.imag) if v.is_complex() else (v,)
@@ -1163,6 +1185,9 @@ class Parts(Prior):
 
     def _steady(self) -> Prior:
         return Parts(*((n, p and p._steady()) for n, p in self.parts))
+
+    def _near(self, x):
+        return Parts(*((len(a), p and p._near(a)) for a, p in self._each(x)))
 
     def _self_adjoint(self, shape):
         return all(p is None or p._self_adjoint((n, *shape[1:])) for n, p in self.parts)

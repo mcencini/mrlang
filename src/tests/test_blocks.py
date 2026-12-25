@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _parts, _stream, _tape, _turns, _unrolled
+from mrlang import _blocks, _native, _parts, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -897,6 +897,38 @@ def test_blocks_with_a_rho_each(kind, native):
         assert (state.e - left).norm() < 1e-5 * b.norm()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("learned", [False, True, None])
+@pytest.mark.parametrize(
+    "name", ["ist", "fista", "ist, network", "admm, several", "pridu, several"]
+)
+def test_the_settings_are_read_once(name, learned, device, monkeypatch):
+    """What a network does with its settings read before the first step, with all of
+    them learned, none, or every second one."""
+    A, b = problem(device, (16, 12))
+    net = mr.Unrolled([blocks(A, True, device)[name]() for _ in range(4)]).to(device)
+    settings = [p for m in net.blocks for p in m.parameters()]
+    for k, p in enumerate(settings):
+        p.requires_grad_(k % 2 == 0 if learned is None else learned)
+    found = []
+    for away in (False, True):
+        monkeypatch.setattr(_blocks, "_away", lambda p, away=away: away)
+        read = _blocks.read_once(net.blocks)
+        assert all((x is not y) == away for x, y in zip(read, net.blocks, strict=True))
+        image = b.clone().requires_grad_()
+        out = net(A.N, image)
+        given = [image, *(p for p in settings if p.requires_grad)]
+        loss = out.abs().square().sum()
+        grads = torch.autograd.grad(loss, given, allow_unused=True)
+        found.append((out.detach(), *grads))
+    assert all(p.device.type == device for p in settings)
+    for got, want in zip(*found, strict=True):
+        assert (got is None) == (want is None)
+        if want is not None:
+            assert got.device == want.device and got.dtype == want.dtype
+            assert (got - want).abs().max() <= 1e-5 * want.abs().max()
+
+
 def test_what_a_step_of_total_generalized_variation_holds():
     """In images: one array of the split between steps, and in a step two more."""
     A, b = problem("cpu", (16, 12, 10))
@@ -986,6 +1018,42 @@ def test_a_network_is_planned_once(name, monkeypatch):
     run(0.1)
     run(0.1)
     assert len(made) >= planned + 2
+
+
+def test_a_small_solve_takes_the_plan_there_is(monkeypatch):
+    """The steps of a network are solves of one product: the slabs of the operator are
+    not planned again for each, but for other settings, and for a large solve."""
+    A, b = problem("cpu", (16, 12))
+    split = _stream.find_split(A.N)
+
+    def chosen(vectors=3, **how):
+        with mr.memory(**how), _stream.reserve(b, vectors):
+            return _stream.choose(split, b.device)
+
+    monkeypatch.setattr(_stream, "RECHECK", 60.0)
+    first = chosen()
+    assert chosen() is first
+    assert chosen(vectors=4) is not first
+    assert chosen(budget="1G") is not first
+    many = 2 * _stream.KEPT_FROM / (b.numel() * b.element_size())
+    assert chosen(many) is not chosen(many)
+    monkeypatch.setattr(_stream, "RECHECK", 0.0)
+    assert chosen() is not first
+
+
+def test_small_solves_read_the_memory_of_a_card_once_in_a_while(monkeypatch):
+    card, asked = torch.device("cuda", 0), []
+    monkeypatch.setattr(_stream, "_FOUND", {})
+    monkeypatch.setattr(_stream, "free_memory", lambda d: asked.append(d) or 5)
+    monkeypatch.setattr(_stream, "_own", lambda d: 3)
+    monkeypatch.setattr(_stream, "RECHECK", 60.0)
+    assert [_stream._found(card, 100) for _ in range(3)] == 3 * [(5, 3)]
+    assert len(asked) == 1
+    _stream._found(card, _stream.KEPT_FROM)  # a large one always reads
+    assert len(asked) == 2
+    monkeypatch.setattr(_stream, "RECHECK", 0.0)
+    _stream._found(card, 100)
+    assert len(asked) == 3
 
 
 class Damped(torch.nn.Module):

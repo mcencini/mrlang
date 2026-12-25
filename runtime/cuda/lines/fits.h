@@ -4,6 +4,7 @@
 
 #include <cstddef>
 
+#include "planes.h"
 #include "transform.h"
 
 namespace mrlang_lines MRLANG_LOCAL {
@@ -41,8 +42,7 @@ inline bool compiled_for(unsigned P)
 /* What a block of T lines takes of the shared memory. */
 inline size_t shared_of(unsigned P, unsigned T)
 {
-	/* the table, spread, and the tile, which leaves room for that but with sixteen lines */
-	return sizeof(cplx) * (P * (T + 2) + ((T < 16) ? 0 : P / 16));
+	return sizeof(cplx) * mrlang::planes::shared_values(P, T);
 }
 
 /* Lines of P side by side in a block: as many of 16, 8 or 4 as fit beside

@@ -157,6 +157,23 @@ def _device(device: torch.device) -> torch.device:
     return device
 
 
+#: By device: when its memory was read for a small solve, what was free, and PyTorch's.
+_FOUND: dict[torch.device, tuple[float, int, int]] = {}
+
+
+def _found(device: torch.device, state: int) -> tuple[int, int]:
+    """What is free on ``device`` and what PyTorch has handed out there, for a solve
+    that holds ``state`` bytes.  A small one takes what was found a moment ago, as
+    ``choose`` does: a network may be 17 of them in 5 ms, each with one product."""
+    now, small = time.monotonic(), state < KEPT_FROM and device.type == "cuda"
+    if small and device in _FOUND and now - _FOUND[device][0] < RECHECK:
+        return _FOUND[device][1:]
+    found = free_memory(device), _own(device)
+    if small:
+        _FOUND[device] = (now, *found)
+    return found
+
+
 @contextlib.contextmanager
 def reserve(like: torch.Tensor, vectors: float, device=None):
     """Around an iteration: the memory of ``vectors`` arrays like ``like``
@@ -178,7 +195,7 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     if outer is not None and outer.device == device:
         new = _Solve(device, outer.free, outer.own, outer.state + state, {}, outer.lent)
     else:
-        new = _Solve(device, free_memory(device), _own(device), state, {})
+        new = _Solve(device, *_found(device, state), state, {})
     token = _SOLVE.set(new)
     try:
         yield
@@ -195,8 +212,8 @@ def tidy(device: torch.device) -> None:
     """Blocks that PyTorch keeps free go back to a card on which they are more than
     what is free for everybody else, or on which less than the headroom is: those of
     one stage may have sizes that the next cannot use."""
-    free, pool = torch.cuda.mem_get_info(device)[0], torch.cuda.memory_reserved(device)
-    idle = pool - torch.cuda.memory_allocated(device)
+    free, (pool, used) = torch.cuda.mem_get_info(device)[0], _pool(device)
+    idle = pool - used
     least = _SETTINGS.get().headroom * (free + pool)
     if idle > free or (idle >= KEPT_FROM and free < least):
         torch.cuda.empty_cache()
@@ -433,12 +450,23 @@ def available(device: torch.device) -> int:
     return _allowed(free_memory(device), _own(device), _SETTINGS.get())
 
 
+def _pool(device: torch.device) -> tuple[int, int]:
+    """``torch.cuda.memory_reserved`` and ``memory_allocated``.  Each of those writes a
+    table of all statistics by name to read one, and we ask several times a product."""
+    found = torch.cuda.memory_stats_as_nested_dict(device)
+    if not found:  # nothing has run on the card yet
+        return 0, 0
+    kinds = ("reserved_bytes", "allocated_bytes")
+    pool, used = (found[kind]["all"]["current"] for kind in kinds)
+    return pool, used
+
+
 def free_memory(device: torch.device) -> int:
     """Bytes an operator could take on ``device`` now."""
     if device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(device)
-        idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-        return int(free + idle)
+        pool, used = _pool(device)
+        return int(free + pool - used)
     if sys.platform == "win32":
         return _free_windows()
     if sys.platform == "darwin":
@@ -469,7 +497,7 @@ def resident() -> tuple[int, int]:
 
 def _own(device: torch.device) -> int:
     """Bytes of a card in PyTorch's arrays, the caller's and ours."""
-    return torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
+    return _pool(device)[1] if device.type == "cuda" else 0
 
 
 def _allowed(free: int, own: int, settings) -> int:
@@ -813,13 +841,16 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         key = (id(split), input_device, s, lock)
         if key in solve.choices:
             return solve.choices[key]
-    else:
-        # Outside a solve the plan of an operator is kept for a moment:
+    lasting = solve is None or solve.state < KEPT_FROM
+    if lasting:
+        # Outside a solve, and in a small one (the steps of a network are solves
+        # of one application each), the plan of an operator is kept for a moment:
         # asking the driver for free memory and working the plan out on
         # every application cost a 2-D SENSE normal on an RTX 4060 four to
         # seven times its own 0.3 ms.  A loop of applications reuses it; a
         # card that fills up meanwhile is seen at the next look.
-        kept_key = ("choice", input_device, s, lock)
+        state = 0 if solve is None else solve.state
+        kept_key = ("choice", input_device, s, lock, state)
         kept = split.cache.get(kept_key)
         now = time.monotonic()
         if kept is not None and now - kept[0] < RECHECK:
@@ -912,7 +943,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     )  # fmt: skip
     if solve is not None:
         solve.choices[key] = c
-    else:
+    if lasting:
         split.cache[kept_key] = (now, c)
     return c
 
@@ -960,7 +991,7 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
     from . import _runtime
 
     if device.type == "cuda" and not split.zero_filled:
-        return _inside(split, device) or _folds(split, device)
+        return _in_one(split, device)
     if not split.zero_filled:
         return device.type == "cpu" and _in_lines(split, device)
     if device.type == "cuda":
@@ -1015,49 +1046,39 @@ def _is_native(f: LinearOperator) -> bool:
     return getattr(f, "_native", False)
 
 
-def _inside(split: Split, device: torch.device) -> bool:
-    """Whether the core runs inside the library's transform
-    (runtime/cuda/lines/callbacks.cuh), one coil and coefficient at a time
-    in one volume."""
+def _in_one(split: Split, device: torch.device) -> bool:
+    """Whether a card's kernel walks the coils of the core itself: inside the
+    library's transform (runtime/cuda/lines/callbacks.cuh), one coil and coefficient
+    at a time in one volume, by lines (lines.cuh), a few images at a time, or for a
+    regular pattern (fold.cuh).
+
+    The last two read the image once for a few coils and add these up before they
+    write it.  Given the coils one by one they read and write the image for each: 256
+    slices of 256^2, 8 coils, with a plane in the card's cache, 16.3 ms on an A40 where
+    the same by hand, all coils in one call, took 9.7.  And the formula, asked about
+    one coil of a regular pattern, takes the plain kernel instead: 32 x 432 x 496, 12
+    coils, 12.3 ms for 8.1."""
     from . import _runtime
 
-    if _runtime.callback_lines() is None or not any(map(_transforms, split.core)):
-        return False
     # Maps kept as k-space kernels are made a coil at a time: slabs of one.
     plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
-    if any(
-        getattr(f, "_native", False) or hasattr(f, "_inflated_bytes") for f in plain
-    ):
-        return False
-    if ("inside", device) not in split.cache:
-        from ._apply import _step
-
-        op = _product(split.core)
-        split.cache["inside", device] = False  # what is asked while a trial runs
-        step = _step(op, device, torch.complex64)
-        split.cache["inside", device] = getattr(step and step.fn, "inside", False)
-    return split.cache["inside", device]
-
-
-def _folds(split: Split, device: torch.device) -> bool:
-    """Whether the core is a regular pattern that a card's own kernel takes
-    (runtime/cuda/lines/fold.cuh).  It walks the coils itself and reads the image
-    once for a few of them; given them one by one it reads and writes the image for
-    each, and the formula, asked about one coil, takes the plain kernel instead:
-    32 x 432 x 496, 12 coils, A40, 12.3 ms for 8.1."""
-    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
-    if not any(type(f).__name__ == "Fold" for f in plain):
-        return False
     if any(_is_native(f) or hasattr(f, "_inflated_bytes") for f in plain):
         return False
-    if ("folds", device) not in split.cache:
+    folds = any(type(f).__name__ == "Fold" for f in plain)
+    if not folds and not any(map(_transforms, split.core)):
+        return False
+    if _runtime.lines() is None and _runtime.callback_lines() is None:
+        return False
+    if ("one", device) not in split.cache:
         from ._apply import _step
 
         op = _product(split.core)
-        split.cache["folds", device] = False  # what is asked while a trial runs
-        step = _step(op, device, torch.complex64)
-        split.cache["folds", device] = getattr(step and step.fn, "fused", False)
-    return split.cache["folds", device]
+        split.cache["one", device] = False  # what is asked while a trial runs
+        fn = getattr(_step(op, device, torch.complex64), "fn", None)
+        split.cache["one", device] = any(
+            getattr(fn, name, False) for name in ("inside", "fused")
+        )
+    return split.cache["one", device]
 
 
 def _mib(n: int) -> str:

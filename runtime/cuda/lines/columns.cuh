@@ -325,8 +325,9 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 
 #ifdef __CUDACC__
 
-template <class L>
-static __global__ MRLANG_REGISTERS(L) void columned_kernel(Columned f, cplx* work, Length first, L l, const cplx* table, unsigned T)
+/* Without the other kernels' limit of registers: with 64 and 96 for 124 the normal of
+ * a shot of random lines took 14.2 ms for 13.1 on an A40. */
+static __global__ void columned_kernel(Columned f, cplx* work, Length first, Length l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	columned_block(f, work, first, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -334,16 +335,15 @@ static __global__ MRLANG_REGISTERS(L) void columned_kernel(Columned f, cplx* wor
 
 inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
 {
-	return by_length(l, [&] (auto l) {
+	static const Room room = room_of(columned_kernel);
+	const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room, stream());
 
-		static const Room room = room_of(columned_kernel<decltype(l)>);
-		const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room, stream());
-		const unsigned lines = (0 != b.lines) ? b.lines : T;
+	if (0 != b.lines)
+		T = b.lines;
 
-		dim3 grid((unsigned)((f.n[2] + lines - 1) / lines), (unsigned)f.n[0]);
-		columned_kernel<decltype(l)><<<grid, b.threads, shared_of(l.P, lines), stream()>>>(f, work, first, l, twiddles(l.P), lines);
-		return cudaSuccess == cudaGetLastError();
-	});
+	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0]);
+	columned_kernel<<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
+	return cudaSuccess == cudaGetLastError();
 }
 
 template <class Op>

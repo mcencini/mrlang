@@ -351,6 +351,7 @@ template <class V> int64_t lbfgs(V &v, Lbfgs &f) {
   void **buffers = f.normal ? f.normal->buffers : nullptr;
   const int64_t n = first.n / 2; // of a program: complex numbers
   double flat = 0;               // the value of the parabola
+  double rounding = 0;           // a gradient of this size is that of the products
   auto c = [](void *p) { return static_cast<cx *>(p); };
 
   // With g, its gradient is added to that of the parabola, in the product's place.
@@ -370,6 +371,11 @@ template <class V> int64_t lbfgs(V &v, Lbfgs &f) {
     v.run(Worth{c(buffers[0]), c(buffers[1]), c(f.b)}, n, {}, {S0, S1, S2}, false);
     v.read(S0, 3, s);
     flat = f.base + 0.5 * s[0] - s[1] + 0.5 * f.lam * s[2];
+    if (f.lam == 0 && !f.energy) { // a system that may be singular, as in `cg`
+      v.norm(f.b, S0, n);
+      v.read(S0, 1, s);
+      rounding = 4 * eps * std::sqrt(s[0]);
+    }
     v.mix(f.b, buffers[1], -1, 1, n);
     if (f.lam != 0)
       v.combine(true, f.lam, buffers[0], f.b, n);
@@ -476,7 +482,8 @@ template <class V> int64_t lbfgs(V &v, Lbfgs &f) {
       return -1;
     alone = at;
     size = std::sqrt(s[1]);
-    if (before - f.value <= f.ftol * std::fabs(f.value) || size <= f.gtol * begun) {
+    if (before - f.value <= f.ftol * std::fabs(f.value) ||
+        size <= std::max(f.gtol * begun, rounding)) {
       ++f.taken;
       break;
     }

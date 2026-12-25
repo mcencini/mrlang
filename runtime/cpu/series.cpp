@@ -388,3 +388,6 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_deca
 
 /// And that `APART` is.
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_apart() { return 1; }
+
+/// And that `AMPLITUDE` is, for several images of one coil.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_together() { return 1; }

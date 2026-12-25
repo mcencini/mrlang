@@ -107,3 +107,37 @@ template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaS
       kernel();
     });
 }
+
+// A cooperative launch: all blocks at once, each with shared memory of its own.  Few
+// threads to a block, since there is one of this machine for each.
+#define MRLANG_PLANE_THREADS 8
+enum { cudaDevAttrCooperativeLaunch = 1000, cudaFuncAttributeMaxDynamicSharedMemorySize };
+inline thread_local char *card_own;
+#define MRLANG_OWN(smem) reinterpret_cast<cplx *>(card_own)
+#define MRLANG_WAITED() std::this_thread::yield()
+inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+template <class F> cudaError_t cudaFuncSetAttribute(F, int, int) { return cudaSuccess; }
+template <class F> cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *each, F, int, size_t) {
+  return *each = 4, cudaSuccess;
+}
+extern "C" {
+inline int card_together = 0; // launches of this kind
+__attribute__((used, visibility("default"))) inline int card_ran_together() { return card_together; }
+}
+template <class Kernel, class... Args>
+cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaStream_t, Args... given) {
+  std::vector<std::thread> at_once;
+  ++card_together;
+  for (unsigned block = 0; block < blocks; ++block)
+    at_once.emplace_back([=] {
+      std::vector<char> own(room + 16);
+      launch(dim3(1), MRLANG_PLANE_THREADS, 0, nullptr, [&] {
+        blockIdx.x = block, gridDim.x = blocks;
+        card_own = own.data() + (16 - reinterpret_cast<uintptr_t>(own.data()) % 16) % 16;
+        kernel(given...);
+      });
+    });
+  for (auto &t : at_once)
+    t.join();
+  return cudaSuccess;
+}
