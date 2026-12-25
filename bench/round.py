@@ -9,7 +9,7 @@ memory and error, and what got worse since an earlier round.
 ``run`` writes bench/rounds/<commit>.jsonl, a line a case; ``--src`` measures
 another copy of the code with these cases.  Every case runs in ``--turns``
 processes, all cases once and then all again, so that what the card does otherwise
-at some moment does not hit both.  The lock is taken for one process at a time.
+at some moment does not hit both.  The lock is given back every minute.
 
 ms           the best call of all processes, an iteration for solves
 runs         the best call of each process
@@ -137,7 +137,8 @@ def measure(name: str, device: str, small: bool, seconds: float) -> dict:
         x = run.apply()
     if card:
         row["card_mib"] = round(watch.stop())
-        row["clock_mhz"] = torch.cuda.clock_rate()
+        clock = asked("--query-gpu=clocks.sm", "--id=0")
+        row |= {"clock_mhz": int(clock)} if clock.isdigit() else {}
     times = sorted(1e3 * t / case.iters for t in times)
     middle = times[len(times) // 2]
     row |= {"ms": times[0], "calls": len(times), "within": middle / times[0] - 1}
@@ -150,6 +151,15 @@ def measure(name: str, device: str, small: bool, seconds: float) -> dict:
 # --- all of them ---
 
 
+def asked(*what: str) -> str:
+    """What nvidia-smi says, nothing where there is none."""
+    ask = ["nvidia-smi", *what, "--format=csv,noheader,nounits"]
+    try:
+        return subprocess.run(ask, capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
 def commit_of(src: pathlib.Path) -> str:
     """The commit a copy was made of (its COMMIT file), or that of the repository."""
     file = src.parent / "COMMIT"
@@ -160,16 +170,20 @@ def commit_of(src: pathlib.Path) -> str:
     return subprocess.run(ask, capture_output=True, text=True).stdout.strip()
 
 
-def one(name: str, a, src: pathlib.Path) -> dict:
+def one(name: str, a, src: pathlib.Path, lock) -> dict:
     """``measure`` in a process that has the card for itself."""
     command = [sys.executable, "-u", __file__, "one", name, "--device", a.device]
     command += ["--seconds", str(a.seconds)] + ["--small"] * a.small
-    if a.limit:
-        command = ["timeout", str(a.limit), *command]
-    if a.lock:
-        command = ["flock", str(a.lock.expanduser()), *command]
     env = os.environ | {"PYTHONPATH": str(src), "MRLANG_WISDOM": "0"}
-    done = subprocess.run(command, capture_output=True, text=True, env=env)
+    lock.take()
+    try:
+        done = subprocess.run(
+            command, capture_output=True, text=True, env=env, timeout=a.limit
+        )
+    except subprocess.TimeoutExpired:
+        return {"case": name, "failed": f"took more than {a.limit} s"}
+    finally:
+        lock.give()
     for line in reversed(done.stdout.splitlines()):
         if line.startswith("{"):
             return json.loads(line)
@@ -203,13 +217,34 @@ def joined(rows: list[dict], commit: str, small: bool) -> dict:
     return out | ({"small": True} if small else {})
 
 
+class Lock:
+    """The lock file of the card, as flock(1) takes it.  Processes follow each other
+    under it for up to ``HOLD`` seconds; then it is free for a moment for others."""
+
+    HOLD = 60
+
+    def __init__(self, path) -> None:
+        self.file, self.since = path and open(path.expanduser(), "a"), None
+
+    def take(self) -> None:
+        if self.file and self.since is None:
+            import fcntl  # not on Windows
+
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+            self.since = time.monotonic()
+
+    def give(self, now: bool = False) -> None:
+        if self.since and (now or time.monotonic() - self.since > self.HOLD):
+            import fcntl
+
+            fcntl.flock(self.file, fcntl.LOCK_UN)
+            self.since = None
+            time.sleep(0 if now else 2)
+
+
 def others(lock) -> None:
     """Says who else is on the card: the times are then not to be trusted."""
-    ask = ["nvidia-smi", "--query-compute-apps=pid,name", "--format=csv,noheader"]
-    try:
-        said = subprocess.run(ask, capture_output=True, text=True).stdout.strip()
-    except FileNotFoundError:
-        return
+    said = asked("--query-compute-apps=pid,name")
     if said:
         print(f"# on the card before the start: {said.replace(chr(10), '; ')}")
         if not lock:
@@ -225,15 +260,17 @@ def run(a) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     if a.device == "cuda":
         others(a.lock)
+    lock = Lock(a.lock)
     begun, rows = time.time(), {n: [] for n in names}
     for turn in range(a.turns):
         for name in names:
-            row = one(name, a, a.src)
+            row = one(name, a, a.src, lock)
             rows[name].append(row)
             said = row.get("failed") or f"{row['ms']:.2f} ms, {row['peak_mib']:.0f} MiB"
             print(f"# {turn + 1}/{a.turns} {name}: {said}", flush=True)
             found = [joined(r, commit, a.small) for r in rows.values() if r]
             out.write_text("".join(json.dumps(r) + "\n" for r in found))
+    lock.give(now=True)
     print(f"# {time.time() - begun:.0f} s, {out}")
     if not a.against:
         return any("failed" in r for r in found)
@@ -242,7 +279,10 @@ def run(a) -> int:
         old = {n: r for n, r in old.items() if n in new}
     if a.before:
         for name in slower(old, new):
-            pairs = [(one(name, a, a.before), one(name, a, a.src)) for _ in range(3)]
+            pairs = [
+                (one(name, a, a.before, lock), one(name, a, a.src, lock))
+                for _ in range(3)
+            ]
             ms = [
                 [r["ms"] for r in side if "ms" in r]
                 for side in zip(*pairs, strict=True)
@@ -253,6 +293,7 @@ def run(a) -> int:
                     max(max(m) / min(m) - 1 for m in ms), 4
                 )
         out.write_text("".join(json.dumps(r) + "\n" for r in new.values()))
+    lock.give(now=True)
     return report(old, new)
 
 
@@ -387,7 +428,11 @@ def main() -> int:
     o.add_argument("name")
     r.add_argument("--only", nargs="+", help="cases whose name has one of these in it")
     r.add_argument("--turns", type=int, default=2, help="processes a case")
-    r.add_argument("--lock", type=pathlib.Path, help="taken by flock for every process")
+    r.add_argument(
+        "--lock",
+        type=pathlib.Path,
+        help="taken as by flock(1), given back every minute",
+    )
     r.add_argument("--limit", type=int, default=180, help="seconds a process may take")
     r.add_argument("--src", type=pathlib.Path, default=HERE.parent / "src")
     r.add_argument("--out", type=pathlib.Path)

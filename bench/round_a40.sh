@@ -7,7 +7,7 @@
 # NEW, EARLIER: folders with a copy of the code and its COMMIT file, below ~/mrlang-a40;
 # they are only read.  The cases are those beside this script, so ~/mrlang-a40/round needs
 # bench/, src/tests/ and tools/ only (1 MB).  Results: ~/mrlang-a40/round/results/.  The
-# lock is taken for a process at a time, 36 of them, some 10 minutes in all.
+# lock is given back every minute: 36 processes, longer where others use the card too.
 A=$HOME/mrlang-a40 OWN=$(cd "$(dirname "$0")" && pwd)
 name() { head -c 8 "$A/$1/COMMIT" | tr -d '[:space:]'; }
 NEW=$(name "$1") || exit 1

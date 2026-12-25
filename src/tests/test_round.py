@@ -88,6 +88,7 @@ def test_cases_against_their_references(name):
         assert run.error(x) < most
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="memory is read from /proc")
 def test_a_round_by_the_command_line(tmp_path):
     command = [sys.executable, str(ROOT / "bench" / "round.py"), "run", "--small"]
     command += ["--device", "cpu", "--only", "normal-cine", "--seconds", "0.1"]
