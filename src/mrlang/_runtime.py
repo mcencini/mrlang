@@ -11,6 +11,7 @@ import os
 import pathlib
 import platform
 import sys
+import time
 
 from . import _fft
 from ._compile import (
@@ -976,6 +977,53 @@ def _release_volumes(device=None) -> int:
                 lib.mrlang_lines_release()
             freed += held
     return freed
+
+
+class _Heap(ctypes.Structure):
+    """glibc's ``struct mallinfo2``; ``fordblks`` is what is free but kept."""
+
+    _fields_ = [
+        (name, ctypes.c_size_t)
+        for name in (
+            "arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks "
+            "keepcost"
+        ).split()
+    ]
+
+
+@functools.cache
+def _heap():
+    """glibc's report on its heap and its way to give back; None elsewhere."""
+    if sys.platform != "linux":
+        return None
+    libc = ctypes.CDLL(None)
+    try:
+        report, trim = libc.mallinfo2, libc.malloc_trim
+    except AttributeError:  # musl, or a glibc before 2.33
+        return None
+    report.restype, report.argtypes = _Heap, []
+    trim.restype, trim.argtypes = ctypes.c_int, [ctypes.c_size_t]
+    return report, trim
+
+
+@contextlib.contextmanager
+def heap_returned():
+    """Give the system what the C library keeps of the memory freed in here.
+
+    A network's activations come from the C library's heap, which holds on to a
+    freed piece while others above it are in use.  Large arrays never go there, so
+    what follows a network cannot use it: 0.8 GB after the gradient of a DRUNet.
+    Taking a page again costs time (about 4 GB a second), so this waits for a run
+    that took fifty times as long."""
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        heap = _heap()
+        if heap is not None:
+            report, trim = heap
+            if report().fordblks / 4e9 < (time.perf_counter() - start) / 50:
+                trim(0)
 
 
 def release_scratch(device=None) -> int:
