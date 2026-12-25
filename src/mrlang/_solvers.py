@@ -770,7 +770,12 @@ def admm(
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None
     if native and precond is None and all(g is None for g in G):
-        few = _places.plan(normal, [], b, device, iters * _inner(cg_iters, None), 4)
+        inner = iters * _inner(cg_iters, None)
+        few = _places.plan(normal, [], b, device, inner, 4)
+        if few is None and any(
+            _layout.moved(p, range(b.dim())) is None for p in priors
+        ):
+            few = _places.within(normal, [], b, device or b.device, inner)
     if few is not None:
         vectors += 4 * few.size / few.count - 1
     like = b.new_empty(1, device=device).expand(b.shape)

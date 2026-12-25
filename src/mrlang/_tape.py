@@ -763,12 +763,11 @@ class Plan:
         if isinstance(what, LinearSolve):
             terms = tuple(range(len(self.whats), len(self.whats) + len(what.terms)))
             self.whats += what.terms
-            if not what.terms and what.precond is None:
+            if what.precond is None:
                 # Every place along the readout is a problem of its own there
                 # (runtime/parts.h), whatever comes before and after.
-                self.few = _places.plan(
-                    self.normal, [], self.like, self.device, what.iters, 4
-                )
+                like, iters = self.like, what.iters
+                self.few = _places.within(self.normal, what.G, like, self.device, iters)
             how = what.tol, what.iters, self.few is not None
             self.step.system(at, what.identities, terms, *how)
         elif isinstance(what, Halves):

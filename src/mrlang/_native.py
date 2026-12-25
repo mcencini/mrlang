@@ -894,6 +894,9 @@ class Apart:
         self._normal = self.program.struct()
         self._system = System(ctypes.pointer(self._normal))
         self._system.t = self._system.z = -1
+        if places.terms:
+            self._grid = grid(places.like.shape, *places.terms)
+            self._system.grid = ctypes.pointer(self._grid)
         stride = torch.empty(flat.shape, device="meta").stride()
         c = self.parts = Parts(ctypes.pointer(self._system), places.count, places.size)
         ones = 4 - len(flat.order)
@@ -906,9 +909,9 @@ class Apart:
         def fill(_context, first: int) -> int:
             return pool.guard(lambda: flat.fill(room, first, places.phase))
 
-        maps = flat.maps
-        plain = flat.kernels is None and places.phase is None and not flat.pairs
-        if plain and maps.device == room.device:
+        plain = room is not None and places.phase is None and flat.kernels is None
+        if plain and not flat.pairs and flat.maps.device == room.device:
+            maps = flat.maps
             maps = maps if maps.dim() == 4 else maps.select(2, 0)
             c.maps, c.room = maps.data_ptr(), room.data_ptr()
             c.maps_shape[:] = (maps.shape[0], places.size, *maps.shape[2:])

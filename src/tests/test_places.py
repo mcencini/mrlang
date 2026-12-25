@@ -6,7 +6,7 @@ import copy
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _linop, _places
+from mrlang import _coils, _cost, _linop, _places
 
 P = mr.priors
 
@@ -349,7 +349,7 @@ def test_a_known_phase_goes_into_the_maps_of_the_places(both, storage, pattern):
     assert not parts.imag.any()
 
 
-@pytest.mark.parametrize("kind", ["plain", "half", "phase"])
+@pytest.mark.parametrize("kind", ["plain", "half", "phase", "tv in plane"])
 @pytest.mark.parametrize("tol", [0.0, 1e-6])
 def test_an_unrolled_step_has_its_solve_taken_apart(both, kind, tol):
     """Forward, and backward with one more solve of the same kind; the network
@@ -372,7 +372,9 @@ def test_an_unrolled_step_has_its_solve_taken_apart(both, kind, tol):
         def net(v, sigma):
             return gain * v + 0.1 * v.roll(1, 0)
 
-        prior = P.ImplicitPrior(net, 0.1)
+        prior = [P.ImplicitPrior(net, 0.1)]
+        if kind == "tv in plane":
+            prior.append(P.TotalVariation((1, 2), 0.05))
         block = mr.ADMMBlock(prior, rho=0.3 * size, cg_iters=50, cg_tol=tol)
         block.rho.requires_grad_()
         out = mr.Unrolled(block, 3)(E.N, given)
@@ -383,3 +385,41 @@ def test_an_unrolled_step_has_its_solve_taken_apart(both, kind, tol):
     whole, apart = both(run, 4)
     for one, other in zip(whole, apart, strict=True):
         _close(one, other, 2e-4)
+
+
+@pytest.mark.parametrize("terms", ["network", "tv", "both"])
+def test_a_solve_in_a_step_has_its_own_order_of_the_axes(monkeypatch, terms):
+    """All places at once, where a term of the solve couples them."""
+    g = torch.Generator().manual_seed(7)
+    maps = torch.randn(4, 24, 20, 18, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(1, 20, 18, generator=g) < 0.5).float()
+    E = mr.Sense(maps, mask=mask)
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    size, w = mr.max_eig(E.N, x), torch.randn(E.ishape, generator=g)
+    b = E.N(x) / size
+    seen, turned = [], _places.Turned
+
+    def noted(*args):
+        seen.append(turned(*args))
+        return seen[-1]
+
+    def run():
+        priors = [P.ImplicitPrior(lambda v, sigma: 0.7 * v, 0.1)] * (terms != "tv")
+        if terms != "network":
+            priors.append(P.TotalVariation((0, 2), 0.05))
+        block = mr.ADMMBlock(priors, rho=0.3 * size, cg_iters=50, cg_tol=0.0)
+        given = (b * size).requires_grad_()
+        out = mr.Unrolled(block, 3)(E.N, given)
+        (out * w).sum().real.backward()
+        return out.detach(), given.grad * size
+
+    monkeypatch.setattr(_places, "Turned", noted)
+    monkeypatch.setattr(_cost, "turned", lambda *_: True)
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    whole = run()
+    assert not seen
+    monkeypatch.setenv("MRLANG_PLACES", "")
+    other = run()
+    assert seen and bool(seen[0].terms) == (terms != "network")
+    for one, two in zip(whole, other, strict=True):
+        _close(one, two, 2e-4)
