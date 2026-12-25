@@ -993,3 +993,9 @@ EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, 
   Cpu v{threads};
   return mix(v, *m, now, before, tol);
 }
+
+/// See `Solves`: of linear systems, then of smooth energies.  Asking clears them.
+EXPORT void mrlang_cpu_solves(int64_t *out) {
+  linear.take(out);
+  smooth.take(out + 4);
+}

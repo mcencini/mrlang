@@ -15,6 +15,7 @@ import dataclasses
 import math
 import os
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -1048,6 +1049,24 @@ def _launch(name: str, pool: Pool, *args):
         stream = torch.cuda.current_stream().cuda_stream
         fn = getattr(lib, f"mrlang_cuda_{name}")
         return pool.finish(fn(*args, scalars.data_ptr(), stream))
+
+
+class Solves(NamedTuple):
+    """Solves inside others: how many, their steps together, the most of one, and how
+    many ended at the limit of their steps before they met their tolerance."""
+
+    count: int
+    steps: int
+    most: int
+    open: int
+
+
+def solves(like: torch.Tensor) -> tuple[Solves, Solves]:
+    """Of linear systems and of smooth energies, on the device and in the precision of
+    ``like``, since the last time this was asked.  Taken apart, each part counts."""
+    lib, kind, out = library(like), like.device.type, (ctypes.c_int64 * 8)()
+    getattr(lib, f"mrlang_{kind}_solves")(out)
+    return Solves(*out[:4]), Solves(*out[4:])
 
 
 class _Mixing(ctypes.Structure):

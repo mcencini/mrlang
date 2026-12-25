@@ -458,6 +458,12 @@ EXPORT void mrlang_cuda_unhalve(void *in, void *out, int64_t n, void *, void *st
       Stored(in, n), static_cast<Complex<float> *>(out), n);
 }
 
+/// See mrlang_cpu_solves.
+EXPORT void mrlang_cuda_solves(int64_t *out) {
+  linear.take(out);
+  smooth.take(out + 4);
+}
+
 EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(layers(v, *f));

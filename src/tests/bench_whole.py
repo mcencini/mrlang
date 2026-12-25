@@ -267,6 +267,7 @@ def main() -> None:
         held = "held" in given and k in (0, repeats - 1)
         stages.rows.clear()
         net.zero_grad(set_to_none=True)
+        _native.solves(b)
         start = time.perf_counter()
         with showing(held):
             way[0] = "forward"
@@ -274,11 +275,13 @@ def main() -> None:
             way[0] = "backward"
             if loss.requires_grad:
                 loss.backward()
-        took = time.perf_counter() - start
+        took, solves = time.perf_counter() - start, _native.solves(b)
         del loss
     meter.stop()
     del rest
     print(f"{given}: an image {image:.0f} MiB; before the step {ready:.0f} MiB; a step {took:.1f} s")  # fmt: skip # noqa: E501
+    for what, some in zip(("linear", "smooth"), solves, strict=True):
+        print(f"inner solves, {what}: {some}")
     print("passes of the denoiser:", *(pace.now for pace in paces(prior)))
     print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
     print("|---|---|---|---|---|")
