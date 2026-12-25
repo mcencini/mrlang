@@ -687,6 +687,14 @@ taken, with a `lam` that falls from step to step (BART). The model and its deriv
 are a callback, once per step. The products with the derivative are programs of compiled
 kernels, as for cg.
 
+With a prior (`irgnm(..., prior=)`, BART's `moba`) the loop is the same one, with fista
+for the linear problems: the largest eigenvalue from ten products, then up to 10, 20,
+40, ... iterations from where the last step ended. It holds no more than fista does
+beside the model. The model with its derivative and the damped operator are made in two
+callbacks a step. T1 maps and four coils from radial data at 192 x 192 in eight steps, on
+four CPU cores: 9.8 s, as with the outer loop in Python, of which the C++ loops were
+97 % already.
+
 The trial point uses the search direction's array, which is free between two linear
 solves, and a derivative is written over the one before it. Against the loop in Python
 (only the outer one; its cg was C++ already), on four CPU cores, a fingerprinting fit

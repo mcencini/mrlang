@@ -44,6 +44,16 @@ def fit(device="cpu", n=24):
     return E, M, E(M(true)), x0
 
 
+def recovery(device="cpu", n=24):
+    """The same encoding around five times of an inversion recovery, whose three
+    unknowns are about one."""
+    E = fit(device, n)[0]
+    M = mr.LookLocker(torch.linspace(0.1, 3, 5, device=device), (n, n))
+    size = torch.tensor([0.2, 1.0, 1.4], device=device)[:, None, None]
+    true = size * (1 + 0.3 * torch.rand(3, n, n, generator=gen(5)).to(device))
+    return E, M, E(M(true + 0j)), size.expand(3, n, n) + 0j
+
+
 def near(x):
     """Tissue some way off, so that the misfit is no rounding error."""
     return x * torch.tensor([1.3, 0.8, 1.1], device=x.device)[:, None, None]
@@ -218,6 +228,66 @@ def test_irgnm(device, precond, pulled, monkeypatch):
     assert rel(x, want) < 1e-4
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["wavelet", "low rank", "python", "real"])
+def test_irgnm_with_a_prior(device, kind, monkeypatch):
+    """BART's moba: shifts are drawn as by the loop in Python, a step after the
+    other, and every step stops where that one stops."""
+    E, M, y, x0 = recovery(device)
+    P = mr.priors
+    kinds = {
+        "wavelet": lambda: P.Parts(
+            (1, P.Wavelet((-2, -1), 0.05)), (2, P.RealAbove(1e-3))
+        ),
+        "low rank": lambda: P.LocallyLowRank((-2, -1), 0.05, 0, block=5),
+        "python": lambda: lambda z, step: mr.soft_threshold(z, 0.1 * step),
+        "real": lambda: P.L1(0.1),
+    }
+    if kind == "real":
+        x0 = x0.real.contiguous()
+    iters, how = 5, {"cg_iters": 30, "cg_tol": 1e-2, "alpha_min": 1e-3}
+    how["relax"] = 2, 0.5
+    how["ridge"] = torch.tensor([0.0, 1.0, 1.0], device=device)[:, None, None]
+
+    def solve():  # a prior draws other shifts the next time
+        return mr.irgnm(E @ M, y, x0, iters=iters, prior=kinds[kind](), **how)
+
+    x, want = both(solve, monkeypatch)
+    assert x.dtype == x0.dtype
+    for got, w, start in zip(x, want, x0, strict=True):
+        assert rel(got, w) < 2e-4 < rel(w, start)
+
+    block = mr.IRGNMBlock(prior=kinds[kind](), **how)
+    state = block.start(E @ M, y, x0)
+    for _ in range(iters):
+        state = block(state)
+    assert rel(state.x, x) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("sparse", [True, False])
+def test_irgnm_of_a_series_with_an_encoding_per_image(device, sparse, monkeypatch):
+    """The images of all coils are held nowhere (``_joint.FrameByFrame``)."""
+    n, times = 16, torch.linspace(0.05, 3, 12, device=device)
+    G = mr.JointCoils(mr.LookLocker(times, (n, n)), 3)
+    angles = torch.arange(12 * 6).reshape(12, 6) * 1.9416
+    ways = torch.stack([angles.cos(), angles.sin()], -1)[..., None, :]
+    k = (torch.arange(2 * n) - n)[:, None] / 2 * ways
+    F = mr.DynamicNUFFT(k.contiguous().to(device), G.oshape) @ G
+    x0 = G.initial(1.0, device=device)
+    away = torch.randn(x0.shape, dtype=C64, generator=gen(6)).to(device)
+    x0[3:] = 100 * away[3:]  # without coils there is no signal
+    y = F(x0 + torch.cat([0.1 * away[:3].real, 30 * away[3:].roll(1, -1)]))
+    how = {"iters": 4, "cg_iters": 15, "alpha": 0.01, "alpha_min": 1e-3}
+    if sparse:
+        how["alpha"] = 1.0
+        P = mr.priors
+        how["prior"] = P.Parts((3, P.L1(0.05, joint_axes=0)), (G.pages, None))
+    x, want = both(lambda: mr.irgnm(F, y, x0, **how), monkeypatch)
+    for part in (slice(3), slice(3, None)):
+        assert rel(x[part], want[part]) < 2e-3 < rel(want[part], x0[part])
+
+
 @pytest.mark.parametrize("solver", [mr.gauss_newton, mr.irgnm])
 def test_gradients(solver, monkeypatch):
     E, M, y, x0 = fit()
@@ -279,10 +349,12 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
         mrlang_cpu_gauss_newton=call, mrlang_cpu_cg=same.mrlang_cpu_cg
     )
     E, M, y, x0 = fit(n=12)
+    prior = mr.priors.L1(1e-3)
     solves = [
         lambda: mr.gauss_newton(E @ M, y, x0, iters=4, cg_iters=5, lam=0.05),
         lambda: mr.gauss_newton(M, M(near(x0)), x0, iters=4, cg_iters=5),
         lambda: mr.irgnm(E @ M, y, x0, x0, iters=4, cg_iters=5),
+        lambda: mr.irgnm(E @ M, y, near(x0), iters=4, cg_tol=1e-2, prior=prior),
     ]
     wanted = [solve() for solve in solves]
     monkeypatch.setattr(_native, "solver_library", lambda kind, wide=False: card)
