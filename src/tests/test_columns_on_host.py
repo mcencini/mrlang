@@ -108,6 +108,18 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     assert _rel(y, want) < 1e-6
 
 
+def _taken(N, monkeypatch):
+    """What runs in place of ``N``, also beside a library built before its kernel,
+    which leaves the operator as it is."""
+    cpu = torch.device("cpu")
+    made = _layout.columns(N, cpu)
+    if made is None:
+        monkeypatch.setattr(_runtime, "line_kernel", lambda *a, **k: True)
+        monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
+        made = _layout.columns(N, cpu)
+    return made
+
+
 def _matrix(shape, rank, real, seed=5):
     """The upper triangle of a Hermitian matrix across ``rank`` coefficients at
     every frequency of the plane, as ``B^H M B`` gives it."""
@@ -179,12 +191,10 @@ def test_a_series_on_a_basis_takes_it_and_agrees(real, monkeypatch):
     mask = mask.expand(frames, *shape).contiguous()
     basis = torch.randn(rank, frames, dtype=kind, generator=g)
     A = mr.Sense(cplx(3, *shape), mask=mask, basis=basis)
-    x, cpu = cplx(rank, *shape, seed=1), torch.device("cpu")
+    x = cplx(rank, *shape, seed=1)
     want = A.H(A(x))
-    monkeypatch.setattr(_runtime, "line_kernel", lambda *a, **k: True)
-    monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
     monkeypatch.setattr(_cost, "columned", lambda *a: True)
-    made = _layout.columns(A.N, cpu)
+    made = _taken(A.N, monkeypatch)
     assert type(made._factors()[2]) is _layout._LineMix
     try:
         got = made(x)
@@ -198,12 +208,9 @@ def test_a_large_volume_takes_it_and_agrees(shape, monkeypatch):
     A = mr.Sense(cplx(3, *shape), mask=lines(shape))
     x, cpu = cplx(*shape, seed=1), torch.device("cpu")
     want = A.H(A(x))
-    # A library built before this kernel leaves the operator as it is.
-    monkeypatch.setattr(_runtime, "line_kernel", lambda *a, **k: True)
-    monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
     assert _layout.columns(A.N, cpu) is None  # small: whole transforms
     monkeypatch.setattr(_cost, "columned", lambda *a: True)
-    made = _layout.columns(A.N, cpu)
+    made = _taken(A.N, monkeypatch)
     assert (
         made is not None and [type(f).__name__ for f in made._factors()][2] == "_Lines"
     )
