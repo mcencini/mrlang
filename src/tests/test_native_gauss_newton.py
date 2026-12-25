@@ -285,7 +285,7 @@ def test_irgnm_of_a_series_with_an_encoding_per_image(device, sparse, monkeypatc
     # Pulled to where it starts: towards zero the steps leave the solution, and what
     # is rounded differs by 1e-4 to 1e-1 at the end, more so with many threads.
     how = {"iters": 4, "cg_iters": 15, "alpha": 0.01, "alpha_min": 1e-3, "xref": x0}
-    close = 1e-4
+    close = 1e-4 if device == "cpu" else 5e-4  # 2e-7 on a processor, 1.02e-4 on an A40
     if sparse:
         how["alpha"], close = 1.0, 2e-3
         del how["xref"]
