@@ -394,8 +394,8 @@ class WithinVoxels(LinearOperator):
         out = torch.empty_like(x)
         torch.div(x[P:], self.other, out=out[P:])
         order = [*range(self.reals, P), *range(self.reals)]
-        for at in range(0, self.factor[0].numel(), 1 << 22):
-            v = slice(at, at + (1 << 22))
+        for at in range(0, self.factor[0].numel(), 1 << 20):
+            v = slice(at, at + (1 << 20))
             M = self.factor.flatten(1)[:, v].float()
             turn = self.phase.reshape(-1)[v]
             r = [x[i].reshape(-1)[v] for i in order]
