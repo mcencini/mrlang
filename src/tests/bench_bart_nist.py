@@ -36,6 +36,8 @@ INVERSION, SPOILER = 10e-3, 5e-3
 GRADIENT, THICKNESS, NOMINAL, SPINS = 0.019, 0.02, 0.005, 21  # T/m, m, m
 T2_SCALE = 30.0
 SETTINGS = {"iters": 12, "alpha": 1.0, "alpha_min": 0.0005, "redu": 3.0}
+#: ``VOXELWISE=0.02,5,3``: solve the steps by `mr.Voxelwise` with these.
+VOXELWISE = [float(v) for v in os.environ.get("VOXELWISE", "").split(",") if v]
 SETTINGS |= {"cg_iters": 250, "step": 0.95, "relax": (4, 0.5)}
 
 
@@ -168,6 +170,7 @@ def run_mrlang(device: str) -> None:
             cg_tol=1e-3,
             prior=P.Parts((3, maps), (G.pages, None)),
             ridge=torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1),
+            precond=mr.Voxelwise(*VOXELWISE) if VOXELWISE else None,
             **SETTINGS,
         )
         if device == "cuda":

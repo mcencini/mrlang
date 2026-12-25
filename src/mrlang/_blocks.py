@@ -36,11 +36,11 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 
-from . import _tape
+from . import _keeping, _places, _tape
 from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
-from ._precond import bind
+from ._precond import bind, chosen
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
@@ -395,6 +395,9 @@ class FISTABlock(ISTBlock):
         return {"x": x, "previous": z, "t": longer}
 
 
+_ENOUGH = 3e-4
+
+
 class ADMMBlock(ProximalBlock):
     """One step of ADMM, BART's ``admm``: a linear solve for the image, then
     the proximal step and the dual update of every prior.
@@ -402,8 +405,11 @@ class ADMMBlock(ProximalBlock):
     ``rho`` is one value or one per iteration (the last is repeated);
     ``alpha`` the over-relaxation; ``cg_iters`` and ``cg_tol`` those of the
     linear solve, which starts from the previous image; ``precond`` its
-    preconditioner, as for ``mr.admm``.  The start gets no gradient of its
-    own.
+    preconditioner, as for ``mr.admm``.  By default this is made from ``A.N`` for
+    data off the grid and for a basis, where the memory allows, kept with ``A.N``,
+    and adapted to ``rho`` wherever that changes; such a solve ends at a residual
+    of 3e-4, the others at 1e-5 or after ten steps.  The start gets no gradient
+    of its own.
     """
 
     @dataclasses.dataclass(frozen=True)
@@ -440,8 +446,8 @@ class ADMMBlock(ProximalBlock):
         rho: float | Sequence[float] = 0.5,
         alpha: float = 1.6,
         cg_iters: int | None = None,
-        cg_tol: float = 1e-5,
-        precond=None,
+        cg_tol: float | None = None,
+        precond="auto",
     ) -> None:
         given = [priors] if hasattr(priors, "prox") else list(priors)
         inside = [getattr(p, "convolved", (p,)) for p in given]
@@ -454,9 +460,15 @@ class ADMMBlock(ProximalBlock):
         self.rho, self.alpha = self.setting(rho), self.setting(alpha)
         if self.rho.dim() > 1 or not self.rho.numel() or bool((self.rho <= 0).any()):
             raise ValueError("rho is a positive value, or a sequence of them")
-        solve = _inner(cg_iters, cg_tol, 0.0, precond)
+        if isinstance(precond, str) and precond != "auto":
+            raise ValueError('precond is an operator, None or "auto"')
+        self._auto = isinstance(precond, str)
+        self.precond = None if self._auto else precond
+        solve = _inner(cg_iters, cg_tol, 0.0, self.precond)
         self.cg_iters, self.cg_tol = solve["iters"], solve["tol"]
-        self.precond = precond
+        #: Where a solve with a preconditioner of our own ends: about as near as ten
+        #: plain steps come (docs/design/solvers.md).
+        self._enough = _ENOUGH if cg_tol is None else self.cg_tol
 
     @property
     def stationary(self) -> bool:
@@ -483,8 +495,12 @@ class ADMMBlock(ProximalBlock):
             b.new_zeros((len(g.axes), *b.shape)) for g in G if type(g) is Strained
         )
         x = torch.zeros_like(b) if x0 is None else x0
-        precond = bind(self.precond, LinearSolve(given).G, b)
-        linear = LinearSolve(given, self.cg_iters, self.cg_tol, precond)
+        precond, tol = self.precond, self.cg_tol
+        if self._auto and self._tuned(normal, b, G):
+            precond = chosen(normal, b, b.device, once=False)
+            tol = tol if precond is None else self._enough
+        precond = bind(precond, LinearSolve(given).G, b)
+        linear = LinearSolve(given, self.cg_iters, tol, precond)
         second = tuple(torch.zeros_like(b) for g in linear.pairs.values() if _field(g))
         with torch.no_grad():
             e = b.detach()
@@ -492,6 +508,13 @@ class ADMMBlock(ProximalBlock):
                 rho = float(self.rho.reshape(-1)[0])
                 e = _tape.Plain(normal).left(e, x0.detach(), rho, linear)
         return self.State(x, b, w, z, u, linear, e, after, fields=v, second=second)
+
+    def _tuned(self, normal, b, G) -> bool:
+        """Whether a preconditioner may help: not where the memory is given away, nor
+        where the solve is one of its own for every place along an axis."""
+        if _keeping.current() is not None or not isinstance(normal, LinearOperator):
+            return False
+        return _places.within(normal, G, b, b.device, self.cg_iters) is None
 
     def recorded(self, state: State, tol: float) -> State:
         # A step of the gradient starts its solve from zero, and has to finish it: as
@@ -517,6 +540,8 @@ class ADMMBlock(ProximalBlock):
         # z + u alone is enough, and one array less in every place of a gradient.
         other = super().settled()
         other._alone = True
+        # Its gradient solves to the end, which no preconditioner of ours shortens.
+        other._auto = False
         return other
 
     def _follow(self, state: State) -> tuple[str, ...]:
@@ -600,7 +625,7 @@ class ADMMBlock(ProximalBlock):
         same = s.rho is None or s.rho is rho or _fixed(s.rho, rho) and s.rho == rho
         scale, e = 1.0 if same else s.rho / rho, s.e
         if e is not None and not same:
-            if _fixed(s.rho, rho) and not torch.is_grad_enabled():
+            if not torch.is_grad_enabled():
                 images = [s.x if g is None else t.apply(g.N, s.x) for g in s.linear.G]
                 e = t.sum((1.0, e), *((s.rho - rho, v) for v in images))
                 del images

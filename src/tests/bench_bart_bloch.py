@@ -42,6 +42,8 @@ T2 = "1 1.450 0.388 0.271 0.183 0.175 0.098 0.071 0.049 0.033 0.023 0.018 0.018"
 T2 = [float(t) for t in (T2 + " 0.026 0.006").split()]
 #: ``moba -i15 -C250 -s0.95 -R3 -j0.0005 --pusteps 4 --ratio 0.5``
 SETTINGS = {"iters": 15, "alpha": 1.0, "alpha_min": 0.0005, "redu": 3.0}
+#: ``VOXELWISE=0.02,5,3``: solve the steps by `mr.Voxelwise` with these.
+VOXELWISE = [float(v) for v in os.environ.get("VOXELWISE", "").split(",") if v]
 SETTINGS |= {"cg_iters": 250, "step": 0.95, "relax": (4, 0.5)}
 
 
@@ -160,6 +162,7 @@ def run_mrlang(device: str, size: int | None, budget: str | None) -> None:
             cg_tol=1e-3,
             prior=P.Parts((3, maps), (G.pages, None)),
             ridge=torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1),
+            precond=mr.Voxelwise(*VOXELWISE) if VOXELWISE else None,
             **SETTINGS,
         )
         if device == "cuda":

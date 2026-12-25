@@ -309,6 +309,12 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
     case STEP:
     case BACK: {
       Prox &g = *o.prox;
+      if (g.kind == PROX_HOST) {
+        v.flush();
+        if (o.kind != STEP || !f.called || f.called(f.turns ? f.done : 0, i, o.in[0], o.out, o.t))
+          return -1;
+        break;
+      }
       works_in(g, o.dual);
       const int64_t turn = f.turns ? f.done : 0;
       if (o.kind == STEP) {

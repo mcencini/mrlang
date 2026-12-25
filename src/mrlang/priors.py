@@ -167,6 +167,11 @@ class Prior:
         """The value ``g(G x)``, as a real scalar tensor."""
         raise NotImplementedError
 
+    def _cost(self, x: torch.Tensor) -> torch.Tensor | float:
+        """The value without the constraints, for a search between points that keep
+        them, where rounding may cross one."""
+        return self(x)
+
     def __repr__(self) -> str:
         shown = {k: v for k, v in vars(self).items() if not k.startswith("_")}
         inside = ", ".join(f"{k}={v}" for k, v in shown.items() if v != ())
@@ -953,6 +958,9 @@ class NonNegative(Prior):
         inside = (parts >= 0).all()
         return torch.where(inside, 0.0, torch.inf)
 
+    def _cost(self, x):
+        return 0.0
+
 
 class RealAbove(Prior):
     """Real numbers, none below ``minimum``: a rate, in a complex unknown."""
@@ -972,6 +980,9 @@ class RealAbove(Prior):
         part, rest = (x.real, x.imag) if x.is_complex() else (x, x.new_zeros(()))
         inside = (part >= self.minimum).all() & (rest == 0).all()
         return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
 
 
 class Successive(Prior):
@@ -999,6 +1010,9 @@ class Successive(Prior):
     def __call__(self, x):
         return sum(p(x) for p in self.priors)
 
+    def _cost(self, x):
+        return sum(p._cost(x) for p in self.priors)
+
 
 class Average(Prior):
     """Several priors as one, for solvers that take one: the mean of their proximal
@@ -1016,9 +1030,9 @@ class Average(Prior):
     That one minimizes the sum itself.  The average is the step of a function a little
     below the sum, and closer to it the shorter the step: for low rank and joint
     wavelets on a brain slice, at weights that suit it, the image is 1 % from ADMM's
-    with ``fista``'s step of 1, and 0.2 % with 0.1 (docs/design/solvers.md).  ``admm`` or
-    ``pridu`` are for who needs the sum, or has a prior with a transform, such as total
-    variation.
+    with ``fista``'s step of 1, and 0.2 % with 0.1 (docs/design/solvers.md).  ``admm``
+    or ``pridu`` are for who needs the sum, or has a prior with a transform, such as
+    total variation.
 
     The solvers hold one more image for two priors, which in ``fista`` is the memory of
     its gradient, and two more from three priors on.  Any prior without a transform can
@@ -1083,6 +1097,9 @@ class Average(Prior):
     def __call__(self, x):
         return sum(p(x) for p in self.priors)
 
+    def _cost(self, x):
+        return sum(p._cost(x) for p in self.priors)
+
 
 class Normalized(Prior):
     """``prior`` on what is divided by its 2-norm over ``axes``, and scaled back
@@ -1119,6 +1136,9 @@ class Normalized(Prior):
     def __call__(self, x):
         return self.prior(x / self._norm(x))
 
+    def _cost(self, x):
+        return self.prior._cost(x / self._norm(x))
+
 
 class Parts(Prior):
     """A prior for each part of an unknown whose leading axis holds several
@@ -1152,6 +1172,9 @@ class Parts(Prior):
     def __call__(self, x):
         return sum(p(a) for a, p in self._each(x) if p is not None)
 
+    def _cost(self, x):
+        return sum(p._cost(a) for a, p in self._each(x) if p is not None)
+
 
 class Box(Prior):
     """Real and imaginary part each between ``low`` and ``high`` (numbers, or
@@ -1169,6 +1192,9 @@ class Box(Prior):
         parts = torch.view_as_real(x) if x.is_complex() else x
         inside = ((parts >= self.low) & (parts <= self.high)).all()
         return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
 
 
 class Ball(Prior):
@@ -1199,6 +1225,9 @@ class Ball(Prior):
     def __call__(self, x):
         inside = (self._size(x) <= self.radius * (1 + 1e-6)).all()
         return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
 
 
 class ImplicitPrior(Prior):

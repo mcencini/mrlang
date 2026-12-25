@@ -30,6 +30,7 @@
 #include "common/differences.h"
 #include "common/ops.h"
 #include "common/passes.h"
+#include "common/search.h"
 #include "parts.h"
 
 namespace mrlang_solvers {
@@ -1462,6 +1463,8 @@ using Evaluate = int (*)(void *context, int32_t point, int32_t x, int32_t deriva
 /// points[point].inverse for a damping of lam.  With a prior: points[point].damped,
 /// and in CG_R the vector that `lanczos` starts from.
 using Prepare = int (*)(void *context, int32_t point, double lam);
+/// Twice what comes with lam at the unknowns in buffer x: 2 g(x) + <x, ridge x>.
+using Penalty = int (*)(void *context, int32_t x, double *value);
 
 struct Newton {
   const Program *encoding; // E^H E on the images, or null for none
@@ -1476,8 +1479,7 @@ struct Newton {
   int32_t x, centre;                       // centre: x0 of lam |x - x0|^2, or -1 for zero
   int32_t held;                            // damped: the right-hand side while a step is tried
   // The same buffer without an encoding.  Or -1, undamped: `evaluate` holds no
-  // images of its own and leaves J^H (y - F(x)) in `held`, which without a prior
-  // is CG_R.
+  // images of its own and leaves J^H (y - F(x)) in `held`, without a prior in CG_R.
   int32_t images, normal_images;
   int32_t data;  // E^H y
   int32_t z;     // see System
@@ -1495,6 +1497,12 @@ struct Newton {
   double step;
   int64_t relaxed; // the first steps, which go `ratio` of the way
   double ratio;
+  // A step that does not lower the cost enough is tried again, shorter, before the next
+  // linear problem (common/search.h).  Undamped, `held` is then the right-hand side.
+  // With a prior, `penalty` is there too.
+  int32_t search;
+  Penalty penalty;
+  double misfit; // |y - F(x)|^2 by `evaluate`, for a search that has no images
 };
 
 /// The shifts of the first `turns` applications are used up.
@@ -1506,29 +1514,51 @@ inline void drawn(Prox &g, int64_t turns) {
 }
 
 /// The steps with a prior g: BART's moba (src/moba/iter_l1.c), u minimizes
-/// 1/2 |J u - r|^2 + lam (g(u) + 1/2 <u, ridge u>) for r = y - F(x) + J x.
+/// 1/2 |J u - r|^2 + lam (g(u) + 1/2 <u, ridge u>) for r = y - F(x) + J x.  With `search`
+/// a step goes only as far towards u as lowers the cost of x, by the share that this
+/// problem foretells.
 template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
   auto at = [&](int32_t k) { return f.points[0].normal.buffers[k]; };
   const Point &here = f.points[0];
   Fista &g = *f.inner;
   std::vector<double> steps, shrinks;
+  double misfit = 0, penalty = 0; // |y - F(x)|^2, and what comes with lam
+  // The misfit at the images that wait, and what `adjoint` takes to the gradient.
+  auto compare = [&] {
+    if (f.images < 0) {
+      misfit = f.misfit;
+      return 0;
+    }
+    if (f.search)
+      v.clear(S0, 2); // sums over the unknowns
+    if (f.encoding && apply(v, *f.encoding, f.images, f.normal_images))
+      return 1;
+    v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
+    if (f.search) {
+      v.read(S0, 1, &misfit);
+      misfit += f.energy;
+    }
+    return 0;
+  };
+  if (f.search && f.penalty(f.context, f.x, &penalty))
+    return -1;
+  bool seen = false; // the search was at x last
   for (int64_t i = 0; i < f.iters; ++i) {
     const double lam = f.weights[i];
-    if (f.evaluate(f.context, 0, f.x, true) || f.prepare(f.context, 0, lam))
+    if ((!seen && f.evaluate(f.context, 0, f.x, true)) || f.prepare(f.context, 0, lam))
       return -1;
     // First, while the images wait: no vector has to.
     v.combine(false, 0, at(CG_X), at(CG_X), f.n);
     const double largest = lanczos(v, here.normal, f.n, f.products);
     if (largest < 0 || v.failed)
       return -1;
-    if (f.encoding && apply(v, *f.encoding, f.images, f.normal_images))
+    if (!seen && compare())
       return -1;
     const int32_t gradient = f.images >= 0 ? int32_t(CG_R) : f.held;
-    if (f.images >= 0) {
-      v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
-      if (apply(v, here.adjoint, f.normal_images, CG_R))
-        return -1;
-    }
+    if (f.images >= 0 && apply(v, here.adjoint, f.normal_images, CG_R))
+      return -1;
+    if (f.search && f.images >= 0)
+      v.combine(false, 1, at(CG_R), at(f.held), f.n);
     if (apply(v, here.normal, f.x, FISTA_B))
       return -1;
     v.combine(true, 1, at(gradient), at(FISTA_B), f.n);
@@ -1541,6 +1571,46 @@ template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
     if (fista(v, g) < 0)
       return -1;
     drawn(*g.prior, g.iters + 1);
+    if (f.search) {
+      const bool last = i + 1 == f.iters;
+      // Free by now, and no operator of the model works in it.
+      const int32_t trial = g.result == FISTA_B ? int32_t(FISTA_X) : int32_t(FISTA_B);
+      double there = 0, now = 0, along[2];
+      if (f.penalty(f.context, g.result, &there))
+        return -1;
+      v.clear(S0, 2);
+      v.overlap(at(f.held), at(g.result), S0, f.n);
+      v.overlap(at(f.held), at(f.x), S1, f.n);
+      v.read(S0, 2, along);
+      mrlang::Backtrack way{misfit + lam * penalty, 0, 1e-6 * f.energy};
+      way.slope = 2 * (along[0] - along[1]) - lam * (there - penalty);
+      way.length = i < f.relaxed ? f.ratio : 1.0;
+      for (bool more = true; more;) {
+        const bool whole = way.length == 1;
+        const int32_t next = whole ? g.result : trial;
+        now = there;
+        if (!whole) {
+          v.combine(false, 1, at(f.x), at(trial), f.n);
+          v.mix(at(trial), at(g.result), 1.0 - way.length, way.length, f.n);
+          if (f.penalty(f.context, trial, &now))
+            return -1;
+        }
+        if (f.evaluate(f.context, 0, next, !last) || compare())
+          return -1;
+        const double value = misfit + lam * now;
+        seen = way.enough(value);
+        if (seen) { // where the next step begins
+          v.combine(false, 1, at(next), at(f.x), f.n);
+          penalty = now;
+          ++f.taken;
+          break;
+        }
+        more = way.shorter(value);
+      }
+      if (f.monitor && f.monitor(f.context, i, f.x))
+        return -1;
+      continue;
+    }
     if (i < f.relaxed)
       v.mix(at(f.x), at(g.result), 1.0 - f.ratio, f.ratio, f.n);
     else
@@ -1555,11 +1625,13 @@ template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
 /// min_x |E M(x) - y|^2 + lam |x - x0|^2 in the image domain.  With no damping
 /// every step is taken: BART's irgnm (src/iter/italgos.c), whose lam falls from
 /// step to step.  With it (Levenberg and Marquardt) a step that would raise
-/// the cost is not taken, and the next is shorter.  Returns the steps tried, or
-/// -1 when a host step failed.
+/// the cost is not taken, and the next is shorter.  With `search` a step is shortened
+/// first, along the same direction, and undamped ones have to lower their cost too, the
+/// one with their own lam.  Returns the steps tried, or -1 when a host step failed.
 template <class V> int64_t gauss_newton(V &v, Newton &f) {
   auto at = [&](int32_t k) { return k < 0 ? nullptr : f.points[0].normal.buffers[k]; };
-  const bool damped = f.damping > 0;
+  const bool damped = f.damping > 0, search = f.search;
+  double off[2] = {}; // where `look` was last: the misfit, and |x - x0|^2
   // The cost at buffer x, and with `derivative` the right-hand side in CG_R.
   auto look = [&](int32_t point, int32_t x, double lam, bool derivative, double &cost) {
     if (f.evaluate(f.context, point, x, derivative))
@@ -1570,12 +1642,14 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
       v.misfit(at(f.images), at(f.normal_images), at(f.data), at(f.normal_images), S0, f.m);
     if (derivative && f.images >= 0 && apply(v, f.points[point].adjoint, f.normal_images, CG_R))
       return 1;
-    if (lam != 0) // without a derivative CG_R is of no more use
+    const bool pulled = lam != 0 || (search && !damped);
+    if (pulled) // without a derivative CG_R is of no more use
       v.pull(at(x), at(f.centre), at(CG_R), lam, S1, f.n);
-    if (damped) {
-      double s[2] = {};
-      v.read(S0, lam != 0 ? 2 : 1, s);
-      cost = s[0] + f.energy + lam * s[1];
+    if (damped || search) {
+      off[1] = 0;
+      v.read(S0, pulled ? 2 : 1, off);
+      off[0] = f.images < 0 ? f.misfit : off[0] + f.energy;
+      cost = off[0] + lam * off[1];
     }
     return 0;
   };
@@ -1600,7 +1674,7 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool last = i + 1 == f.iters;
     const double lam = f.weights[i] + mu;
-    if (damped)
+    if (damped || search)
       v.combine(false, 1, at(CG_R), at(f.held), f.n);
     if (f.prepare && f.prepare(f.context, point, lam))
       return -1;
@@ -1609,7 +1683,35 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
     v.combine(false, 0, at(CG_X), at(CG_X), f.n);
     if (cg(v, K, f.n, false, f.cg_tol, f.cg_iters, f.cg_check) < 0 || v.failed)
       return -1;
-    if (!damped) {
+    // The misfit is a difference of large numbers: allow for rounding.
+    mrlang::Backtrack way{cost, 0, 1e-6 * f.energy};
+    if (search) { // the derivative of |r|^2 is twice that of its half
+      v.overlap(at(f.held), at(CG_X), S2, f.n);
+      v.read(S2, 1, &way.slope);
+      way.slope *= 2;
+    }
+    if (!damped && search) {
+      way.before = off[0] + f.weights[i] * off[1];
+      way.length = i < f.relaxed ? f.ratio : 1.0;
+      double gone = 0, other = 0;
+      for (bool more = true; more;) {
+        v.combine(true, way.length - gone, at(CG_X), at(f.x), f.n);
+        gone = way.length;
+        if (look(point, f.x, f.weights[last ? i : i + 1], !last, other))
+          return -1;
+        const double value = off[0] + f.weights[i] * off[1];
+        if (way.enough(value)) {
+          ++f.taken;
+          break;
+        }
+        more = way.shorter(value);
+        if (!more) { // back to where it was
+          v.combine(true, -gone, at(CG_X), at(f.x), f.n);
+          if (!last && look(point, f.x, f.weights[i + 1], true, other))
+            return -1;
+        }
+      }
+    } else if (!damped) {
       v.combine(true, i < f.relaxed ? f.ratio : 1.0, at(CG_X), at(f.x), f.n);
       ++f.taken;
       if (!last && look(point, f.x, f.weights[i + 1], true, cost))
@@ -1617,14 +1719,18 @@ template <class V> int64_t gauss_newton(V &v, Newton &f) {
     } else {
       const int32_t trial = CG_P; // free between two solves
       double other = 0;
-      v.gap(at(f.x), at(CG_X), nullptr, 1, at(trial), f.n);
       const int32_t next = f.single ? point : 1 - point;
-      if (look(next, trial, f.weights[i], !last, other))
-        return -1;
-      // The misfit is a difference of large numbers: allow for rounding.
-      if (other <= cost + 1e-6 * f.energy) {
+      bool taken = false;
+      do {
+        v.gap(at(f.x), at(CG_X), nullptr, way.length, at(trial), f.n);
+        if (look(next, trial, f.weights[i], !last, other))
+          return -1;
+        taken = way.enough(other);
+      } while (!taken && search && way.shorter(other));
+      if (taken) {
         v.combine(false, 1, at(trial), at(f.x), f.n);
-        point = next, cost = other, mu *= 0.2;
+        point = next, cost = other;
+        mu *= way.length == 1 ? 0.2 : 1.0;
         ++f.taken;
       } else {
         if (f.single && !last && f.evaluate(f.context, point, f.x, true))

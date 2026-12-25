@@ -4,8 +4,8 @@ A block says what one step does (``_blocks.py``), with settings that may change
 from step to step: a momentum, a penalty.  Here the steps are described ahead,
 without arrays, until they repeat themselves; those that are the same list of
 operations run as one, with a row of scalars for each (``Layer::turns`` in
-runtime/common/ops.h).  Python sees none of them, unless a prior or an operator is
-Python code itself.
+runtime/common/ops.h).  Python sees none of them, but for the networks
+among the priors, which the loop calls.
 """
 
 from __future__ import annotations
@@ -89,6 +89,7 @@ class _Same:
     constants: list  # the arrays that no step changes
     values: list  # the scalars of each; the last ones for all that follow
     count: int
+    priors: list  # those of each that Python runs, as ``values``
     ends: list  # the state behind each, but for the arrays, as ``values``
 
     def after(self, turns: int):
@@ -122,8 +123,9 @@ def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list
             or not _same(last.constants, t.inputs)
             or (tuned and last.values[-1] != values)
         ):
-            found.append(last := _Same(plan, t.inputs, [], 0, []))
+            found.append(last := _Same(plan, t.inputs, [], 0, [], []))
         last.values.append(values)
+        last.priors.append(t.priors)
         last.count += 1
         last.ends.append(after)
         if settled and _same(arrays.rest(before), arrays.rest(after)):
@@ -203,7 +205,8 @@ def run(
         while steps:
             some = steps.pop(0)
             made = some.plan.repeat(
-                own, some.constants, some.values, some.count, still, mixed, rough
+                *(own, some.constants, some.values, some.count, still, mixed, rough),
+                priors=some.priors,
             )
             if made is None:
                 break
