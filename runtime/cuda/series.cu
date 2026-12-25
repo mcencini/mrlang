@@ -132,12 +132,20 @@ template <class W, int T> struct Block {
   }
 };
 
+/// Two blocks of 256 threads fit a processor at 128 registers a thread, one above.
+/// Unlimited the kernels took 149 to 194; at 128 nothing goes to the stack, at 96 some does.
+#ifdef __maxnreg__
+#define TWO_BLOCKS __maxnreg__(128)
+#else
+#define TWO_BLOCKS
+#endif
+
 template <class T> __device__ __forceinline__ void add_atomic(cx *to, T a) {
   atomicAdd(&to->x, a.x);
   atomicAdd(&to->y, a.y);
 }
 
-template <class W, int T> __global__ void k_there(Samples q, Product f, const cx *in, cx *out) {
+template <class W, int T> __global__ TWO_BLOCKS void k_there(Samples q, Product f, const cx *in, cx *out) {
   const Block<W, T> b(q);
   const Problem &p = q.p;
   for (int k = b.tid; k < b.items; k += b.threads) {
@@ -189,7 +197,7 @@ template <class W, int T> __global__ void k_there(Samples q, Product f, const cx
 
 /// The samples are spread in whole numbers, which shared memory adds in one
 /// instruction (nufft_points.cuh), on a scale that no sum of them exceeds.
-template <class W, int T> __global__ void k_back(Samples q, Product f, const cx *in, cx *out) {
+template <class W, int T> __global__ TWO_BLOCKS void k_back(Samples q, Product f, const cx *in, cx *out) {
   __shared__ int peak;
   const Block<W, T> b(q);
   const Problem &p = q.p;
