@@ -1282,6 +1282,38 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), x.sizes);
 }
 
+/// `C^H E^H E C` for coil maps `C` and an echo train `E` (mri.echoes) as one kernel, or
+/// an empty Data where the factors are something else.
+Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x) {
+  if (factors.size() != 4)
+    return {};
+  auto turned = [&](Value v) -> Operation * {
+    auto adjoint = v.getDefiningOp<AdjointOp>();
+    return adjoint ? adjoint.getInput().getDefiningOp() : nullptr;
+  };
+  auto maps = factors[3].getDefiningOp<MultiplyOp>();
+  auto train = factors[2].getDefiningOp<EchoesOp>();
+  auto back = dyn_cast_or_null<EchoesOp>(turned(factors[1]));
+  auto sum = dyn_cast_or_null<MultiplyOp>(turned(factors[0]));
+  if (!maps || !train || !back || !sum || maps.getPairs() || sum.getPairs() ||
+      maps.getWeights() != sum.getWeights() ||
+      // A size comes to every operator by an argument of its own; with one table of
+      // runs it is one size.
+      !llvm::equal(train->getOperands().drop_back(), back->getOperands().drop_back()))
+    return {};
+  auto coils = cast<RankedTensorType>(maps.getWeights().getType());
+  auto image = cast<LinopType>(maps.getType()).getDomain();
+  if (coils.getRank() != 4 || image.getRank() != 3 ||
+      coils.getElementType() != image.getElementType())
+    return {};
+  x = settle(b, loc, x);
+  Value into = b.create<tensor::EmptyOp>(loc, x.sizes, image.getElementType());
+  return Data(b.create<EchoesKernelOp>(loc, x.value, maps.getWeights(), train.getField(),
+                                       train.getRuns(), train.getWeights(),
+                                       train.getSteps(), into, train.getFolds()),
+              x.sizes);
+}
+
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
 /// empty Data, after reporting an error, for an operator it cannot lower.
 Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
@@ -1293,6 +1325,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
   if (auto op = dyn_cast_or_null<ComposeOp>(def)) {
     // Forward: the last factor acts first.  Adjoint: the first one does.
     SmallVector<Value> order(op.getFactors().begin(), op.getFactors().end());
+    if (Data whole = emitEchoes(b, loc, order, x))
+      return whole;
     if (!adjoint)
       std::reverse(order.begin(), order.end());
     for (Value factor : order) {

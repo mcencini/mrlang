@@ -48,7 +48,7 @@ from mrlang._epg import (
 )
 
 # noqa: E402
-from mrlang._line_times import by_tables  # noqa: E402
+from mrlang._line_times import HALF, by_tables, echoes_normal  # noqa: E402
 from mrlang._linop import form  # noqa: E402
 
 
@@ -58,6 +58,12 @@ def c(*shape):
 
 def r(*shape):
     return torch.zeros(shape, dtype=torch.float32)
+
+
+def echoes(half: int = HALF) -> mr.LinearOperator:
+    """``A^H A`` of an echo train with a field map, one launch: for a card alone."""
+    given = r(2, 2, 2), r(2, 3), r(2, 2 * half), r(3)
+    return echoes_normal(c(2, 2, 2, 2), *given, 2)
 
 
 def phased(middle, shape, ndim):

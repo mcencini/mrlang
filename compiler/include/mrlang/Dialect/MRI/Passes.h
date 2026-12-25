@@ -34,6 +34,8 @@ void registerEPGPasses();
 void registerMatrixPasses();
 /// Kernels that take a place of the grid at a time (SharePlaces.cpp).
 void registerPlacesPasses();
+/// Echo trains with a field map -> one launch on a card (LowerEchoes.cpp).
+void registerEchoesPasses();
 /// Wavelet steps on a buffer -> loops for a processor (LowerWavelet.cpp).
 void registerWaveletPasses();
 

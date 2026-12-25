@@ -234,6 +234,30 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_EchoesOp : MRI_Op<"echoes", [Pure]> {
+  let summary = "The lines of an echo train from a place along the readout, field map and all.";
+  let description = [{
+    `out[.., r, k, l, x] = w[k, l] sum_{q, y} x[.., z, y, x] exp(2 pi i (field[z, y, x] t -
+    (y - ny / 2) ky / ny - (z - nz / 2) kz / nz))` with `z = q nz / folds + r`: the sum of
+    the partitions that fall on each other, before a transform along the others.
+
+    In echo-planar imaging every line has a time of its own, and off-resonance is exact
+    so.  From an echo of a shot to its next the time, `ky` and `kz` grow by the same
+    steps.  So the lines come in runs of a few, `runs[k]` has the time, twice `ky` and
+    twice `kz` in the middle of one, and `steps` half the time, `ky` and `kz` from line
+    to line.  The numbers of lines in a run is static and even: the kernel is written
+    for it.
+  }];
+  let arguments = (ins AnyRankedTensor:$field, AnyRankedTensor:$runs,
+                       AnyRankedTensor:$weights, AnyRankedTensor:$steps, Index:$folds);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $field `,` $runs `,` $weights `,` $steps `,` $folds attr-dict `:` type($field) `,`
+    type($runs) `,` type($weights) `,` type($steps) `as` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 def MRI_RealPartOp : MRI_Op<"real_part", [Pure]> {
   let summary = "Drop the imaginary part of the first entries of the leading axis.";
   let description = [{
@@ -879,6 +903,41 @@ def MRI_DwtKernelBufferOp : MRI_Op<"dwt_kernel_buffer"> {
                        Variadic<Index>:$extents, I64Attr:$axis,
                        UnitAttr:$transpose);
   let assemblyFormat = "$buffer `,` $filters `,` $extents attr-dict `:` type($buffer) `,` type($filters)";
+}
+
+def MRI_EchoesKernelOp : MRI_Op<"echoes_kernel", [
+    AllTypesMatch<["into", "result"]>,
+    DeclareOpInterfaceMethods<BufferizableOpInterface, [
+        "bufferizesToMemoryRead", "bufferizesToMemoryWrite",
+        "getAliasingValues", "bufferize"]>]> {
+  let summary = "`C^H E^H E C` for coil maps `C` and `mri.echoes` `E`, in one pass.";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$maps,
+                       AnyRankedTensor:$field, AnyRankedTensor:$runs,
+                       AnyRankedTensor:$weights, AnyRankedTensor:$steps,
+                       AnyRankedTensor:$into, Index:$folds);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = [{
+    $input `,` $maps `,` $field `,` $runs `,` $weights `,` $steps `into` $into `,`
+    $folds attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
+    `,` type($weights) `,` type($steps) `,` type($into)
+  }];
+}
+
+def MRI_EchoesKernelBufferOp : MRI_Op<"echoes_kernel_buffer"> {
+  let summary = "echoes_kernel after bufferization.";
+  let arguments = (ins Arg<AnyStridedMemRef, "the image", [MemRead]>:$input,
+                       Arg<AnyStridedMemRef, "the coil maps", [MemRead]>:$maps,
+                       Arg<AnyStridedMemRef, "Hz", [MemRead]>:$field,
+                       Arg<AnyStridedMemRef, "the runs", [MemRead]>:$runs,
+                       Arg<AnyStridedMemRef, "of the lines", [MemRead]>:$weights,
+                       Arg<AnyStridedMemRef, "from line to line", [MemRead]>:$steps,
+                       Arg<AnyStridedMemRef, "the result", [MemWrite]>:$into,
+                       Index:$folds);
+  let assemblyFormat = [{
+    $input `,` $maps `,` $field `,` $runs `,` $weights `,` $steps `into` $into `,`
+    $folds attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
+    `,` type($weights) `,` type($steps) `,` type($into)
+  }];
 }
 
 #endif // MRLANG_MRI_OPS
