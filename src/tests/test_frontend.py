@@ -2220,7 +2220,7 @@ def test_generated_line_kernels_on_the_host(shape, coils, storage, tmp_path):
     _against_the_plain_way(op, made, shape, g, ends=True)
 
 
-def _against_the_plain_way(op, made, shape, g, ends=False):
+def _against_the_plain_way(op, made, shape, g, ends=False, blocks=500):
     import ctypes
 
     from mrlang._apply import _memref
@@ -2253,7 +2253,7 @@ def _against_the_plain_way(op, made, shape, g, ends=False):
     assert (y - want).norm() / want.norm() < 1e-5
     dot = torch.vdot(x.flatten(), want.flatten()).real.double()
     assert abs(parts.sum() - dot) < 1e-5 * abs(dot)
-    assert x.numel() < 500 or (parts != 0).sum() > 1  # more than one block
+    assert x.numel() < blocks or (parts != 0).sum() > 1  # more than one block
     # Once: the next call is the plain product.
     parts.zero_()
     assert fn(*_memref(x), *args, *_memref(y)) == 0 and not parts.any()
