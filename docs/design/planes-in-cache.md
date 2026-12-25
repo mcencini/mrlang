@@ -64,9 +64,10 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
 - **`__builtin_assume(__isShared(p))`** made the compiler delete half of the arithmetic, and the
   kernel never ended. Tables go to functions as plain pointers instead.
 
-- **Wider columns**: at 128^2 16 values are better than 8 (2.7 ms for 3.1, 256 slices);
-  at 192^2 and 256^2 8 stay best (4.6, 5.3 and 6.4 ms
-  with 8, 12 and 16).
+- **The width of the columns** decides whether a processor holds two blocks, and a processor
+  with one idles while it waits. 16 are better at 64^2 and 128^2 (2.0 ms for 2.4, 2.7 for 3.1),
+  8 from 96^2 to 320^2, 6 at 384^2 (64 slices 9.9 ms, by passes 12.4) and 4 at 512^2 (20 frames
+  5.6, by passes 6.5). `planes.h` takes the widest that lets two blocks in.
 
-Open: the width chosen by size (16 at 128^2, 6 at 384^2); maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
+Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.
