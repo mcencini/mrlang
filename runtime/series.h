@@ -105,15 +105,21 @@ struct Factors {
       sum = sum + weight(m, v, load) * load(f.x + m * voxels + v);
     return load(L + v) * sum;
   }
-  /// The image of the maps, given the signal.
+  /// The signal, and the image of the maps.
   template <class Load>
-  MRLANG_HD typename Load::Many image(const cx *z, typename Load::Many s, int64_t v, Load load) const {
-    typename Load::Many sum{}, turn{};
+  MRLANG_HD void both(const cx *z, int64_t v, Load load, typename Load::Many &s, typename Load::Many &image) const {
+    typename Load::Many still{}, sum{}, turn{};
+    for (int64_t m = f.signals; m < maps; ++m) {
+      const typename Load::Many w = weight(m, v, load);
+      sum = sum + w * load(z + m * voxels + v);
+      if (m >= f.linear)
+        still = still + w * load(f.x + m * voxels + v);
+    }
     for (int64_t m = 0; m < f.signals; ++m)
       turn = turn + load.all(a[m]) * load(z + m * voxels + v);
-    for (int64_t m = f.signals; m < maps; ++m)
-      sum = sum + weight(m, v, load) * load(z + m * voxels + v);
-    return load(L + v) * sum + s * turn;
+    const typename Load::Many echo = load(L + v);
+    s = echo * still;
+    image = echo * sum + s * turn;
   }
   /// add(map, value) for what each map receives of an image.
   template <class Load, class Add>
@@ -186,39 +192,29 @@ MRLANG_HD void gather(const Problem &p, const cx *u, cx *z, int64_t t, int64_t v
       add(z[m * p.voxels + v + i], conj(value(w[i])) * image[i]);
 }
 
-/// The same two for a Product.
-template <int N> MRLANG_HD void images(const Product &f, const Problem &p, const cx *z, cx *u, int64_t t, int64_t v, int n) {
-  const Factors w(f, p, t);
-  cx image[N], s[N];
-  for (int i = 0; i < n; ++i) {
-    s[i] = w.signal(v + i, One{});
-    image[i] = w.image(z, s[i], v + i, One{});
-  }
-  for (int64_t c = 0; c < p.coils; ++c) {
-    const cx *S = p.S + c * p.voxels + v, *k = z + (p.maps + c) * p.voxels + v;
-    cx *to = u + (c * p.frames + t) * p.voxels + v;
-    for (int i = 0; i < n; ++i)
-      to[i] = S[i] * image[i] + s[i] * k[i];
-  }
+/// The same two for a Product, at the voxels from v on that `load` reads at once;
+/// store(to, value) sets them and add(to, value) adds.
+template <class Load, class Store>
+MRLANG_HD void images(const Product &f, const Problem &p, const cx *z, cx *u, int64_t t, int64_t v, Load load, Store store) {
+  typename Load::Many image, s;
+  Factors(f, p, t).both(z, v, load, s, image);
+  for (int64_t c = 0; c < p.coils; ++c)
+    store(u + (c * p.frames + t) * p.voxels + v,
+          load(p.S + c * p.voxels + v) * image + s * load(z + (p.maps + c) * p.voxels + v));
 }
 
-template <int N> MRLANG_HD void gather(const Product &f, const Problem &p, const cx *u, cx *z, int64_t t, int64_t v, int n) {
+template <class Load, class Add>
+MRLANG_HD void gather(const Product &f, const Problem &p, const cx *u, cx *z, int64_t t, int64_t v, Load load, Add add) {
   const Factors w(f, p, t);
   const float factor = float(p.factor);
-  cx image[N] = {}, s[N];
-  for (int i = 0; i < n; ++i)
-    s[i] = w.signal(v + i, One{});
+  const typename Load::Many s = w.signal(v, load);
+  typename Load::Many image{};
   for (int64_t c = 0; c < p.coils; ++c) {
-    const cx *S = p.S + c * p.voxels + v, *from = u + (c * p.frames + t) * p.voxels + v;
-    cx *k = z + (p.maps + c) * p.voxels + v;
-    for (int i = 0; i < n; ++i) {
-      const cx r = factor * from[i];
-      add(image[i], conj(S[i]) * r);
-      add(k[i], conj(s[i]) * r);
-    }
+    const typename Load::Many r = load.all({factor, 0.f}) * load(u + (c * p.frames + t) * p.voxels + v);
+    image = image + conj(load(p.S + c * p.voxels + v)) * r;
+    add(z + (p.maps + c) * p.voxels + v, conj(s) * r);
   }
-  for (int i = 0; i < n; ++i)
-    w.gather(image[i], s[i], v + i, One{}, [&](int64_t m, cx a) { add(z[m * p.voxels + v + i], a); });
+  w.gather(image, s, v, load, [&](int64_t m, typename Load::Many a) { add(z + m * p.voxels + v, a); });
 }
 
 } // namespace mrlang_series

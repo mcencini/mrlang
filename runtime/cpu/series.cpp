@@ -24,10 +24,7 @@ template <class W> void run(const Problem &p, const cx *in, cx *out) {
   for (int64_t b = 0; b < (p.voxels + N - 1) / N; ++b) {
     const int n = int(std::min<int64_t>(N, p.voxels - b * N));
     for (int64_t t = 0; t < p.frames; ++t)
-      if constexpr (std::is_same_v<W, Product>)
-        p.gather ? gather<N>(product(p), p, in, out, t, b * N, n) : images<N>(product(p), p, in, out, t, b * N, n);
-      else
-        p.gather ? gather<N, W>(p, in, out, t, b * N, n) : images<N, W>(p, in, out, t, b * N, n);
+      p.gather ? gather<N, W>(p, in, out, t, b * N, n) : images<N, W>(p, in, out, t, b * N, n);
   }
 }
 
@@ -75,6 +72,29 @@ void onto(cx *to, Lane a, int skip) {
   }
   for (int i = 0; i < LANES; ++i)
     to[i].x += a.x[i], to[i].y += a.y[i];
+}
+
+/// The pass of a Product, by voxels as `run`.
+void run_product(const Problem &p, const cx *in, cx *out) {
+  const Product &f = product(p);
+  const auto store = [](cx *to, Lane a) {
+    for (int i = 0; i < LANES; ++i)
+      to[i] = {a.x[i], a.y[i]};
+  };
+  const auto more = [](cx *to, Lane a) { onto(to, a, 0); };
+  const auto one = [](cx *to, cx a) { *to = a; };
+  const auto one_more = [](cx *to, cx a) { add(*to, a); };
+#pragma omp parallel for schedule(static)
+  for (int64_t b = 0; b < (p.voxels + N - 1) / N; ++b) {
+    const int64_t end = std::min<int64_t>((b + 1) * N, p.voxels);
+    for (int64_t t = 0; t < p.frames; ++t) {
+      int64_t v = b * N;
+      for (; v + LANES <= end; v += LANES)
+        p.gather ? gather(f, p, in, out, t, v, Side{}, more) : images(f, p, in, out, t, v, Side{}, store);
+      for (; v < end; ++v)
+        p.gather ? gather(f, p, in, out, t, v, One{}, one_more) : images(f, p, in, out, t, v, One{}, one);
+    }
+  }
 }
 
 /// The sum over the lanes, by halves.
@@ -193,11 +213,10 @@ template <class W, int WIDTH> struct Columns {
 
   void there(const cx *z, cx *d) {
     const int64_t nx = q.columns, L = q.grid;
-    signals();
     for (int64_t y = 0; y < q.rows; ++y) {
       Lane sum{};
       if constexpr (PRODUCTS)
-        sum = Factors(product(p), p, t).image(z, signal[y], y * nx + x, Side{});
+        Factors(product(p), p, t).both(z, y * nx + x, Side{}, signal[y], sum);
       else
         for (int64_t m = 0; m < p.maps; ++m)
           sum = sum + load(w(m) + y * nx) * load(z + m * p.voxels + y * nx + x);
@@ -342,7 +361,7 @@ mrlang_cpu_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q
 extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cpu_series(const cx *in, const cx *, cx *out, cx *, const Problem *p) {
   if (p->real == PRODUCT)
-    return run<Product>(*p, in, out), 0;
+    return run_product(*p, in, out), 0;
   p->real ? run<Half>(*p, in, out) : run<cx>(*p, in, out);
   return 0;
 }

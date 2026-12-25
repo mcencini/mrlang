@@ -33,14 +33,14 @@ __global__ void k_images_product(Product f, Problem p, const cx *in, cx *out) {
   const int64_t count = p.frames * p.voxels;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
        i += int64_t(gridDim.x) * blockDim.x)
-    images<1>(f, p, in, out, i / p.voxels, i % p.voxels, 1);
+    images(f, p, in, out, i / p.voxels, i % p.voxels, One{}, [](cx *to, cx a) { *to = a; });
 }
 
 __global__ void k_gather_product(Product f, Problem p, const cx *in, cx *out) {
   for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < p.voxels;
        v += int64_t(gridDim.x) * blockDim.x)
     for (int64_t t = 0; t < p.frames; ++t)
-      gather<1>(f, p, in, out, t, v, 1);
+      gather(f, p, in, out, t, v, One{}, [](cx *to, cx a) { add(*to, a); });
 }
 
 /// What a kernel is given of the derivative, by value: the host's `w` of a
@@ -144,11 +144,8 @@ template <class W, int T> __global__ void k_there(Samples q, Product f, const cx
     cx sum = {};
     if constexpr (PRODUCTS<W>) {
       cx s = {};
-      if (b.inside(k % T)) {
-        const Factors w(f, p, b.t);
-        s = w.signal(b.voxel(k), One{});
-        sum = w.image(in, s, b.voxel(k), One{});
-      }
+      if (b.inside(k % T))
+        Factors(f, p, b.t).both(in, b.voxel(k), One{}, s, sum);
       b.signal[k] = {s.x, s.y};
     } else if (b.inside(k % T)) {
       const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
