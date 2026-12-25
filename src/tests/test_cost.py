@@ -56,7 +56,7 @@ def test_what_the_plan_says_a_line_kernel_holds():
     assert split is not None and split.zero_filled and split.count == coils
     card = torch.device("cuda", 0)
     held = _stream._line_volumes(split, card)
-    assert held == 8 * rank * (2 * n * n * n + 2 * n * 2 * n * n // 4)
+    assert held == 8 * rank * (2 * n * n * n + 2 * n * 2 * n * n)  # so small in one slab
     # Taken by parity along some axes or all: fewer are zero-filled.
     for splits in (1, 2, 3):
         A = mr.Sense(maps, traj=traj.clone(), basis=basis, toeplitz="lines")

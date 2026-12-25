@@ -59,9 +59,11 @@ def test_the_passes_of_a_line_kernel():
     # The middle one: lines of the image's length in and out, the function.
     assert found[2].moved == 2 * 8 * 4 * v + 4 * 8 * v
     assert found[2].work == 2 * (8 * v) * 3
-    # Volumes one after the other, the inner passes in slabs.
-    assert [p.calls for p in found] == [1, 4, 4, 4, 1]
-    assert sum(p.calls for p in _counts.lines(zero_filled(3, *n))) == 3 * 14
+    # Volumes one after the other, the inner passes of a large one in slabs.
+    assert [p.calls for p in found] == [1] * 5
+    assert sum(p.calls for p in _counts.lines(zero_filled(3, *n))) == 3 * 5
+    large = _counts.lines(zero_filled(1, 128, 128, 160))
+    assert [p.calls for p in large] == [1, 4, 4, 4, 1]
 
 
 def test_a_wave_leaves_lines_out_between_its_transforms():
