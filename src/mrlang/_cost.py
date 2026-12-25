@@ -17,15 +17,12 @@ REAL = 4
 
 def between(spatial: tuple[int, ...], lengths: tuple[int, ...], host=False) -> int:
     """Bytes a line kernel keeps between its passes for one volume: the volume
-    after the pass along the first axis that is zero-filled and, with three of
-    them, a quarter of the one after the second (the inner passes go a slab of
-    the first axis at a time: lines.cuh, ``slabs()``, four)."""
-    longer = [a for a, (n, p) in enumerate(zip(spatial, lengths, strict=True)) if p > n]
-    held = math.prod(spatial)
-    if longer:
-        held = held // spatial[longer[0]] * lengths[longer[0]]
-    if len(longer) == 3 and not host:
-        held += held // spatial[longer[1]] * lengths[longer[1]] // 4
+    after the pass along the first axis and, of three where the second one gets
+    longer, a quarter of the one after that (the inner passes go a slab of the
+    first axis at a time: lines.cuh, ``slabs()``, four)."""
+    held = lengths[0] * math.prod(spatial[1:])
+    if len(spatial) == 3 and lengths[1] != spatial[1] and not host:
+        held += held // spatial[1] * lengths[1] // 4
     return COMPLEX * held
 
 

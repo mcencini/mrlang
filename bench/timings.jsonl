@@ -477,3 +477,13 @@
 {"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "slab": 12, "variant": "plain-whole", "ms": 0.4, "peak_MiB": 358, "commit": "d1fcce0"}
 {"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "slab": 12, "variant": "plain-short", "ms": 0.48, "peak_MiB": 360, "commit": "d1fcce0"}
 {"device": "A40", "case": "regular", "shape": [5, 136, 156], "coils": 12, "every": [2, 5], "pf": 0.875, "slab": 12, "variant": "lines-short", "ms": 0.53, "peak_MiB": 340, "commit": "d1fcce0"}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 8, "rank": 4, "variant": "units", "splits": 0, "ms": 281.1, "peak_MiB": 3763, "draw": "d20.256", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 8, "rank": 4, "variant": "units", "splits": 1, "slots": 2, "ms": 317.4, "peak_MiB": 4303, "draw": "d20.256", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 8, "rank": 4, "variant": "units", "splits": 1, "slots": 1, "ms": 371.9, "peak_MiB": 3023, "draw": "d20.256", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 8, "rank": 4, "variant": "pairs", "slots": 2, "ms": 474.1, "peak_MiB": 2995, "draw": "d20.256", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [256, 256, 256], "coils": 8, "rank": 4, "variant": "pairs", "slots": 1, "ms": 521.0, "peak_MiB": 2355, "draw": "d20.256", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "units", "splits": 0, "ms": 147.3, "peak_MiB": 1605, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "units", "splits": 1, "slots": 2, "ms": 159.3, "peak_MiB": 1842, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "units", "splits": 1, "slots": 1, "ms": 182.8, "peak_MiB": 1302, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "pairs", "slots": 2, "ms": 220.0, "peak_MiB": 1281, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}
+{"device": "A40", "case": "radial-subspace", "shape": [192, 192, 192], "coils": 8, "rank": 4, "variant": "pairs", "slots": 1, "ms": 238.0, "peak_MiB": 1011, "draw": "d20.192", "split": "fit", "commit": "d02bb86"}

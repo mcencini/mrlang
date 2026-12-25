@@ -184,8 +184,33 @@ half as many with ADMM and total variation, for ten more states of memory.
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
 gives them up to 200 CG steps and a tolerance ten times below its own, but not below
-what the numbers can hold. Where the step is one list, `v` is iterated in C++ too, as
-the transposed list again and again (`Step::adjoint` in `runtime/common/list.h`).
+what the numbers can hold.
+
+What makes a whole run lean and fast:
+
+- **The gradient is a sum of ever smaller parts** (`_summed`). The transposed step is
+  linear, so it is applied to what the last step added, not to all of `v`. A linear
+  solve then needs fewer digits each time, relative to its right side, and no older
+  `v` is kept to compare with. Where the step is one list, without a network, the sum
+  is made in C++, by the transposed list again and again (`Step::adjoint` in
+  `runtime/common/list.h`): each turn sets the tolerance of the next one's solve.
+- **Only the last pass makes the gradients of weights.** The others ask for those of
+  the state alone. PyTorch does not tell a function written in Python which gradients
+  are asked for this time, so `_autograd.images_only` does.
+- **ADMM says itself how far a step went** (`moved` on the tape). All its state follows
+  from `z + u`, which moves by `alpha (image - z)`, and both are at hand within the
+  step. So no state is kept to compare with, and a step works in the arrays of the
+  last one, as in `mr.Unrolled`. It stops when `z + u` moves by less than `tol` of its
+  norm; other blocks and `anderson` compare all arrays of two states. In C++ the two
+  norms are numbers of the list (`Step::measure`).
+- **ADMM's state is `w = z + u` alone, also of a network** (`ADMMBlock.settled`). A step
+  then begins with the network, `z = D(w)` and `u = w - z`, and ends with the new `w`:
+  the same fixed point with the same work. The sum `v` and its last part are one image
+  each then, not two, and the gradient's list runs half as often.
+- **The recorded step is held by its place in PyTorch's graph**, not by its arrays.
+
+With a UNet at 96^3, rank 4, on the CPU the peak above operator and data went from 12.7
+to 9.7 images in the forward run and from 19.8 to 11.8 in the backward one.
 
 A prior's random shifts are left out, as there is no fixed point with them.
 
