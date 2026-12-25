@@ -91,7 +91,9 @@ MRLANG_DEVICE cplx czero(void) { cplx z; z.x = 0.f; z.y = 0.f; return z; }
 #ifndef MRLANG_LINES_ODD
 #define MRLANG_LINES_ODD 31
 #endif
+#ifndef MRLANG_LINES_ONCE
 #define MRLANG_LINES_ONCE 25
+#endif
 
 /* A length: P = odd << log2. */
 struct Length {
