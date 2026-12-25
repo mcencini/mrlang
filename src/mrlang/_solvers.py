@@ -346,12 +346,7 @@ def max_eig(
     ``estimate_maxeigenval``) it stays below, but 12 products come closer
     than 30 of that (at most 1.4 % below against 3.7 % over Cartesian, radial
     and subspace encodings)."""
-    g = torch.Generator().manual_seed(seed)
-    r = (
-        torch.randn(like.shape, dtype=torch.float32, generator=g)
-        .to(like.device)
-        .to(like.dtype)
-    )
+    r = _native.noise(like, seed)
     normal = _fitted(normal, like)
     with _stream.reserve(like, 4), torch.no_grad():
         if _native.library(like) is not None:

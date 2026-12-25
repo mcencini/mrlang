@@ -4,12 +4,13 @@ encodings' solves and the denoiser take forward and backward, and what is held t
     python src/tests/bench_whole.py [cpu|cuda] [shape=96x96x96] [enc=cartesian|radial]
         [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
         [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
-        [how=unrolled|deq|pnp] [anderson=0]
+        [how=unrolled|deq|pnp] [anderson=0] [net=unet|drunet|wcrr]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
 cube.  ``maps=24`` gives the coils as k-space kernels of that size, ``maps=0`` whole
-maps.  The network is ``mr.nets.UNet`` on all coefficients together, in bfloat16.
+maps.  The network is ``mr.nets.UNet`` on all coefficients together, in bfloat16, or
+``DRUNet`` or the published ``WCRR`` on each by itself.
 
 ``how=deq``: ``mr.FixedPoint``, ``iters`` steps forward and as many backward, whatever
 they still move; ``how=pnp``: ``mr.admm`` with the network as its prior, no gradient.
@@ -151,6 +152,27 @@ def summary(N, meter) -> None:
     print(N.plan(torch.device("cuda", 0)))
 
 
+def network():
+    """The network to train and its prior.  WCRR sees a coefficient at a time, whole."""
+    torch.manual_seed(0)
+    kind = given.get("net", "unet")
+    if kind == "wcrr":
+        net = mr.nets.WCRR.pretrained().to(device).requires_grad_(True)
+        return net, mr.priors.SmoothPrior(net, 1e-3, sigma=0.05)
+    how = {"batch": int(given["batch"])} if "batch" in given else {}
+    how |= {"device": device, "dtype": torch.bfloat16, "randshift": False}
+    if kind == "drunet":  # each coefficient by itself
+        net, how["channels"], level = mr.nets.DRUNet(2).to(device), 0, 0.05
+    else:
+        net, how["channels"], level = mr.nets.UNet(2 * rank).to(device), 1, None
+    D = mr.Denoiser(net, patch, scale=None, **how)
+    return net, mr.priors.ImplicitPrior(D, sigma=level)
+
+
+def paces(prior):
+    return getattr(getattr(prior, "denoiser", None), "_pace", {}).values()
+
+
 def main() -> None:
     rest = None
     if "card" in given:
@@ -164,11 +186,7 @@ def main() -> None:
         ours = meter.base - (0 if rest is None else rest.numel() / MIB)
         print(f"CUDA's own memory: {ours:.0f} MiB")
     N, b, x = encoding()
-    torch.manual_seed(0)
-    net = mr.nets.UNet(2 * rank).to(device)
-    how = {"batch": int(given["batch"])} if "batch" in given else {}
-    D = mr.Denoiser(net, patch, channels=1, device=device, dtype=torch.bfloat16, randshift=False, scale=None, **how)  # fmt: skip # noqa: E501
-    prior = mr.priors.ImplicitPrior(D)
+    net, prior = network()
     kind = given.get("how", "unrolled")
     tol = 1e-5 if kind == "deq" else 0.0
     block = mr.ADMMBlock(prior, rho=0.5, alpha=1.0, cg_iters=cg, cg_tol=tol)
@@ -210,7 +228,7 @@ def main() -> None:
     meter.stop()
     del rest
     print(f"{given}: an image {image:.0f} MiB; before the step {ready:.0f} MiB; a step {took:.1f} s")  # fmt: skip # noqa: E501
-    print("passes of the denoiser:", *(pace.now for pace in D._pace.values()))
+    print("passes of the denoiser:", *(pace.now for pace in paces(prior)))
     print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
     print("|---|---|---|---|---|")
     for stage, rows in stages.rows.items():
