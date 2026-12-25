@@ -652,8 +652,10 @@ each (`bench_whole.py rule=each`, `rule=all`):
 | deep equilibrium, Cartesian | 29.4 / 6450 | 29.3 / 6450 |
 | deep equilibrium, radial | 76.3 / 7354 | 76.7 / 7354 |
 
-It costs no time to speak of. Where less than 20 % stay free, it is what one operator
-holds at the least for its schedule (radial), not a choice.
+It costs no time to speak of. The Cartesian cases leave 21 to 29 % of the card free. The
+radial ones leave 10 to 18 %, and that is a choice: half of what a plan finds free may be
+used in any case (`budget::allowed`), so the function goes in two units by parity, 2059
+MiB. As pairs, 1152 MiB, the unrolled step left 21 % free and took 43 s in place of 33.
 
 Deep equilibrium took 14.7 s in the Cartesian case before. The recorded step goes on from
 the residual that the last one left, to a tolerance. Since 1b5b1ae its solve, which takes
