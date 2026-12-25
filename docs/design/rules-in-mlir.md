@@ -194,10 +194,20 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    coil's maps for the places of their piece where they use them
    (`runtime/cuda/lines/made.cuh`). 12 coils as kernels of 24, 32 x 432 x 496, four cores:
    random lines 691 ms and 55 MiB to 260 and 67, regular lines with short transforms 210
-   to 250 and 56 to 115 to 125 and 68. A card still makes a coil's maps in full. By hand
-   (`ShotSense(kernels=)`) the image's spectrum is made once and moved for each coil, which
-   still wins where a shot has few rows: three shots of regular lines take 460 to 540 ms, and
-   720 to 745 this way.
+   to 250 and 56 to 40 and 66. A card still makes a coil's maps in full. Two rules, for any
+   regular pattern (`fold_normal` counts the products and takes the cheapest):
+   - *Folding before the coils.* A map is a sum over k of `by(y, k) half_c(z, k, x)`, and
+     `by` is alike for all coils. What falls from one line of the image on one short place is
+     added up once for all coils with each k, and a coil sums the few k (`Gathered`).
+   - *The coils at the samples.* Where `by` is a transform, which is read off its values, and
+     the fold has short transforms, a coil's sample q is a sum over k of
+     `half_c(z, k, x) S(q - k)`, with `S` the transform of the image's line, made once for all
+     coils. Places of the short lines without a sample cost nothing: three quarters of them
+     for a shot of 160^3 (`Meeting`; by hand `meet` and `part` in `rigid.cpp`).
+
+   One normal operator with kernels of 24 under plain `mr.Sense`, acceleration 4 with partial
+   Fourier, 32 coils of 16 x 216 x 248: 48 ms to 15, without the maps in full (219 MiB);
+   below 32 MiB of coil images these are made once and kept (`_cost.made_inside`).
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
 6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
@@ -214,8 +224,17 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 | 16 x 216 x 248 | 73 ms, 15 MiB to 60, 15 | 179 ms, 16 MiB, stays by hand |
 | 12 x 96 x 96 | 7.5 ms, 2 MiB to 7.3, 2 | 16 ms, 3 MiB, stays by hand |
 
+The same with maps as k-space kernels of 24; the machine's times vary by 15 %:
+
+| | lattice | random lines |
+| --- | --- | --- |
+| 32 x 432 x 496, 12 coils | 530 to 610 ms, 106 MiB to 570 to 620, 110 | 1718 ms, 118 MiB to 1374, 119 |
+| 32 x 432 x 496, 32 coils | 620 to 730 ms, 106 MiB to 680 to 700, 110 | 4016 ms, 118 MiB to 2542, 119 |
+| 160 x 160 x 160, 16 coils | 258 to 266 ms, 66 MiB to 263 to 296, 71 | 5305 ms, 88 MiB to 966, 79 |
+| 16 x 216 x 248, 32 coils | 69 to 86 ms, 14 MiB to 85 to 108, 16 | 307 ms, 15 MiB, stays by hand |
+
 By hand remain on a processor: the shears (as fast as the generated ones), small volumes
-with irregular lines, maps as kernels, slice phases, the lines themselves (encoding and
+with irregular lines or with maps as kernels, slice phases, the lines themselves (encoding and
 adjoint) and the derivatives by the pose; on a card everything, until 3 and 6 are measured.
 
 ### Wavelets on a processor

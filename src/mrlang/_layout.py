@@ -296,7 +296,7 @@ def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
         return None
     if not adjoint_pair(factors[0], C) or len(C.ishape) != 3:
         return None
-    if not _cost.columned(C.oshape[0], C.ishape):
+    if not _cost.made_inside(C.oshape[0], C.ishape):
         return None  # small enough for all maps to be made once and kept
     M = _coils.Made(C)
     made = [M.H, *factors[1:-1], M]

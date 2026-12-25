@@ -99,6 +99,12 @@ def columned(coils: int, image, card: bool = False) -> bool:
     return not card and extension().columned(coils, tuple(image))
 
 
+def made_inside(coils: int, image) -> bool:
+    """Whether a processor makes maps kept as k-space kernels inside the kernel of a
+    regular pattern (``_layout.maps_inside``), and not once, in full, beside it."""
+    return extension().made_inside(coils, tuple(image))
+
+
 def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:
     """Whether coil maps that such a solve wants in another order are gathered
     a few places at a time from where they lie, and not copied."""

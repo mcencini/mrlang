@@ -717,6 +717,7 @@ struct FoldedPiece {
 	size_t x0, n;
 	size_t* place;
 	cplx *phases, *in, *out;
+	size_t given = n;	/* places that there are, the others being zero */
 
 	size_t places(void) const { return (size_t)f.second.many * f.first.many * f.P; }
 
@@ -735,35 +736,31 @@ struct FoldedPiece {
 		memset((void*)out, 0, sizeof(cplx) * places() * n);
 	}
 
-	/* A coil there and back; `room` for its short lines. */
-	template <class Map>
-	void coil(const Map& map, size_t coil, cplx* room) const
+	/* The short lines of `coils` coils at the head of `room`, B P of them n wide for
+	 * each, through what is between the folds; one more line of room behind them. */
+	void short_lines(cplx* room, size_t coils = 1) const
 	{
-		const size_t B = f.second.many, M = f.first.many, P = f.P, L = f.along;
-		cplx *const tile = room, *const joined = tile + B * P * n;
+		const size_t B = f.second.many, P = f.P;
+
+		if (f.transformed)
+			along_lines(room, coils * B, P, n, true);
+
+		for (size_t c = 0; c < coils; c++)
+			between(room + c * B * P * n, room + coils * B * P * n);
+
+		if (f.transformed)
+			along_lines(room, coils * B, P, n, false);
+	}
+
+	void between(cplx* tile, cplx* joined) const
+	{
+		const size_t B = f.second.many, P = f.P, L = f.along;
 
 		const auto turn = [&](size_t b, size_t e) {
 
 			const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * P + (L ? (size_t)row * P : (size_t)row)) + (1 - L)];
 			return f.second.phases[L ? other * P + e : e * f.N[1] + other];
 		};
-
-		memset((void*)tile, 0, sizeof(cplx) * B * P * n);
-
-		for (size_t b = 0, k = 0; b < B; b++)
-			for (size_t m = 0; m < M; m++)
-				for (size_t j = 0; j < P; j++, k++) {
-
-					const size_t next = k + MRLANG_FOLD_AHEAD, all = B * M * P;
-
-					if (MRLANG_FOLD_AHEAD && ((next < all) || (coil + 1 < f.coils)))
-						ask_for(line_of(map, coil + next / all, place[next % all]), n * map.bytes);
-
-					onto(tile + (b * P + j) * n, in + k * n, map, coil, place[k], n);
-				}
-
-		if (f.transformed)
-			along_lines(tile, B, P, n, true);
 
 		for (size_t e = 0; e < P; e++) {
 
@@ -790,7 +787,7 @@ struct FoldedPiece {
 
 				const float* const w = f.weights + (L ? row : e) * f.apart[0] + (L ? e : row) * f.apart[1] + x0 * f.apart[2];
 
-				weighted(line, w, f.apart[2], n);
+				weighted(line, w, f.apart[2], given);
 			}
 
 			for (size_t b = 0; (B > 1) && (b < B); b++) {
@@ -800,9 +797,30 @@ struct FoldedPiece {
 				turned(tile + (b * P + e) * n, joined, by, n);
 			}
 		}
+	}
 
-		if (f.transformed)
-			along_lines(tile, B, P, n, false);
+	/* A coil there and back; `room` for its short lines. */
+	template <class Map>
+	void coil(const Map& map, size_t coil, cplx* room) const
+	{
+		const size_t B = f.second.many, M = f.first.many, P = f.P;
+		cplx* const tile = room;
+
+		memset((void*)tile, 0, sizeof(cplx) * B * P * n);
+
+		for (size_t b = 0, k = 0; b < B; b++)
+			for (size_t m = 0; m < M; m++)
+				for (size_t j = 0; j < P; j++, k++) {
+
+					const size_t next = k + MRLANG_FOLD_AHEAD, all = B * M * P;
+
+					if (MRLANG_FOLD_AHEAD && ((next < all) || (coil + 1 < f.coils)))
+						ask_for(line_of(map, coil + next / all, place[next % all]), n * map.bytes);
+
+					onto(tile + (b * P + j) * n, in + k * n, map, coil, place[k], n);
+				}
+
+		short_lines(room);
 
 		for (size_t b = 0, k = 0; b < B; b++)
 			for (size_t m = 0; m < M; m++)

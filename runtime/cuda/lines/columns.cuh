@@ -63,7 +63,7 @@ struct PieceMaps<MadeOf> {
 
 	static size_t room(size_t piece) { return piece; }
 	PieceMaps(const Columned&, const MadeOf& m, size_t T, cplx* out) : maker(m.from, m.by, T), made(out) {}
-	void take(size_t coil, size_t x0, size_t n) { maker.make(coil, x0, n, made); }
+	void take(size_t coil, size_t x0, size_t) { maker.make(coil, x0, made); }
 	Maps maps(void) const { return Maps{ made, 0 }; }
 	size_t row(size_t r) const { return r * maker.T; }
 };

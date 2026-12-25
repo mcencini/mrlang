@@ -24,6 +24,7 @@ from ._autograd import constant, recorded, tracked
 from ._coils import (
     CoilKernels,
     KernelMaps,
+    Made,
     _resize_centre,
     _synthesis,
     coils_of,
@@ -801,24 +802,23 @@ class _ShotLines(LinearOperator):
 
     def _by_compiler(self, s: int) -> LinearOperator | None:
         """The normal operator of shot ``s`` at rest as the kernel that the compiler
-        writes for it, where there is one: on a processor, with full coil maps.  It
-        makes no coil's image either and writes over the volume it reads
+        writes for it, where there is one: on a processor, and with maps as k-space
+        kernels where it makes them itself.  It makes no coil's image either and writes over the volume it reads
         (docs/design/rules-in-mlir.md, "Motion by shots")."""
         t, device = self.shots[s], self.maps.device
-        if (
-            device.type != "cpu"
-            or self.kernels[0] is not None
-            or os.environ.get("MRLANG_SHOTS_BY_HAND") == "1"
-        ):
+        if device.type != "cpu" or os.environ.get("MRLANG_SHOTS_BY_HAND") == "1":
             return None
         if "normal" not in t:
             t["normal"] = None
             if t["pattern"] is not None:
                 from ._encodings import Sense
 
-                N = Sense(self.maps, mask=t["pattern"].to(device)).N
+                kept = isinstance(self.maps, KernelMaps)
+                maps = coils_of(self.maps, self.grid) if kept else self.maps
+                N = Sense(maps, mask=t["pattern"].to(device)).N
                 found = _lattice.stand_in(N, device)
-                if found is not N and _runtime.line_kernel(found, device):
+                inside = not kept or any(type(f) is Made for f in found._factors())
+                if found is not N and inside and _runtime.line_kernel(found, device):
                     t["normal"] = N
         return t["normal"]
 

@@ -114,21 +114,29 @@ PATTERNS = {
     "shifted lines": lambda z, y: (y % 2 == 0) & ((z - y // 2) % 2 == 0),
     "partial Fourier": lambda z, y: (y % 4 == 1) & (y >= 6),
     "partitions": lambda z, y: z % 2 == 0,
+    "a shot's few lines": lambda z, y: (y % 8 == 1) & (y != 9),
     "shifted, half the partitions": lambda z, y: (
         (y % 2 == 0) & ((z - y // 2) % 2 == 0) & (z >= 4)
     ),
 }
 
 
+#: What the kernel chooses, or one way of made.cuh where it can go it, whether
+#: that pays for so small an image or not.
+MADE = ["chosen", "maps in full", "folded before the coils", "at the samples"]
+
+
+@pytest.mark.parametrize("over", [1.0, 2.0], ids=["", "oversampled"])
 @pytest.mark.parametrize("scaled", [False, True], ids=["alone", "scaled"])
+@pytest.mark.parametrize("way", range(4), ids=MADE)
 @pytest.mark.parametrize("name", PATTERNS)
-def test_maps_made_for_short_transforms(name, scaled, tmp_path, monkeypatch):
+def test_maps_made_for_short_transforms(name, way, scaled, over, tmp_path, monkeypatch):
     shape = (8, 24, 21)
     z, y = torch.meshgrid(*(torch.arange(n) for n in shape[:2]), indexing="ij")
     mask = PATTERNS[name](z, y).float()[:, :, None]
     kernels, x = cplx(3, 4, 5, 6), cplx(*shape, seed=1)
     scale = 0.5 + lines((*shape[:2], 1), seed=5).expand(shape) if scaled else None
-    C = CoilKernels(kernels, shape, 1.0, scale)
+    C = CoilKernels(kernels, shape, over, scale)
     F = FFT(C.oshape, axes=(1, 2, 3))
     N = (mr.Sampling(mask, C.oshape) @ F @ C).N
     taken = []
@@ -138,6 +146,7 @@ def test_maps_made_for_short_transforms(name, scaled, tmp_path, monkeypatch):
         return False
 
     monkeypatch.setattr(_cost, "columned", lambda *a: True)
+    monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     monkeypatch.setattr(_runtime, "line_kernel", line_kernel)
     monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
     want = N(x)
@@ -145,7 +154,8 @@ def test_maps_made_for_short_transforms(name, scaled, tmp_path, monkeypatch):
     if not short:
         pytest.skip("no short transforms for this")
     monkeypatch.undo()
-    made = _host_line_kernel(short[-1], tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    define = ["MRLANG_LINES_LIBRARY", f"MRLANG_MADE_WAY={way}"]
+    made = _host_line_kernel(short[-1], tmp_path, define=define)
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
@@ -287,3 +297,5 @@ def test_what_is_worth_it():
     assert _cost.columned(12, (32, 432, 496)) and _cost.columned(8, (192, 192, 192))
     assert not _cost.columned(12, (32, 432, 496), card=True)
     assert not _cost.columned(8, (40, 64, 64)) and not _cost.columned(1, (64, 64, 64))
+    assert _cost.made_inside(8, (16, 216, 248))
+    assert not _cost.made_inside(8, (32, 96, 96))

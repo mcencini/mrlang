@@ -95,6 +95,15 @@ inline bool columned(int64_t coils, const Shape &image) {
   return COMPLEX * coils * entries(image) >= 256 << 20;
 }
 
+/// Whether maps kept as k-space kernels are made inside the kernel of a regular pattern on
+/// a processor (cuda/lines/made.cuh) and not once, in full, beside it.  4 cores, kernels of
+/// 24, ms of one normal, in full to inside: 8 coils of 16 x 216 x 248 12.5 to 7.0 at an
+/// acceleration of 4 and 9.8 to 14.9 at 2, 32 of them 48 to 15 and 47 to 54, 12 of 96^3
+/// 25.4 to 9.8 and 19.8 to 22.0; and the maps in full are as large as the coil images.
+inline bool made_inside(int64_t coils, const Shape &image) {
+  return COMPLEX * coils * entries(image) >= 32 << 20;
+}
+
 /// Whether a function, a normal's weights, is large: it is then kept as bfloat16 and may
 /// stay in host memory.  One of a few MiB (a stack's plane: 0.1 MiB) gains nothing
 /// from either.

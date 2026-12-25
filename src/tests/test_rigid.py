@@ -412,7 +412,7 @@ def test_image_and_poses_fitted_together(device):
     assert rel(image, truth) < 0.1 * before
 
 
-@pytest.mark.parametrize("more", ["masks", "basis", "weights", "phase"])
+@pytest.mark.parametrize("more", ["masks", "basis", "weights", "phase", "kernels"])
 @pytest.mark.parametrize("kind", ["lattice", "random"])
 def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     """What a processor runs for a shot at rest is the kernel the compiler makes."""
@@ -421,6 +421,7 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     from mrlang import _cost
 
     monkeypatch.setattr(_cost, "columned", lambda *a: True)  # small as it is
+    monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     g = torch.Generator().manual_seed(5)
     lines, given = masks(kind), {}
     if more == "weights":
@@ -434,7 +435,11 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
         given["basis"] = torch.linalg.qr(cplx(SHOTS, 2, seed=8))[0].T
     elif more == "phase":
         given["moving_phase"] = torch.polar(torch.ones(SHAPE), torch.rand(SHAPE))
-    E = mr.ShotSense(maps(device), voxel_size=VOXEL, **given)
+    coils = maps(device)
+    if more == "kernels":
+        coils = cplx(COILS, 4, 5, 6, seed=1)
+        given.update(kernels=True, image_shape=SHAPE)
+    E = mr.ShotSense(coils, voxel_size=VOXEL, **given)
     A = E.posed(*poses())
     x = cplx(*A.ishape, seed=6)
     got = A.N(x)
