@@ -80,6 +80,30 @@ def MRI_FFTOp : MRI_Op<"fft", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_RampOp : MRI_Op<"ramp", [Pure]> {
+  let summary = "Multiplication by the phase that moves the lines along an axis.";
+  let description = [{
+    On an array that a plain transform along `axis` made, `n` long there:
+
+    `out[i] = exp(-2 pi i f (moved + lo c_lo + hi c_hi)) x[i]`
+
+    with `f` the frequency of `i[axis]` in cycles a place, negative from
+    `n / 2` on, and `c` the places along the two others of the last three
+    axes, counted from `size / 2`, `lo` along the inner one of them.  Between
+    the transform and its adjoint that is a shift of every line by its own
+    number of places: a shear, or a move of all of them.
+
+    `(lo, hi, moved)` are `numbers`, in double precision, or `numbers[s]` for
+    the `s`-th array along the axis in front of the last three: a pose for
+    every shot, say.  The weights follow from them and are an array nowhere.  The operator is
+    unitary; its adjoint is the ramp of the negative numbers.
+  }];
+  let arguments = (ins AnyRankedTensor:$numbers, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$numbers attr-dict `:` type($numbers) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_PadOp : MRI_Op<"pad", [Pure]> {
   let summary = "Centered zero-padding; the adjoint is centered cropping.";
   let description = [{

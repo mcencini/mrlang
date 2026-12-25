@@ -159,6 +159,13 @@ inline bool keeps(void)
 	return 0 != tune().keep;
 }
 
+/* Whether a kernel's passes may lie where its input does, which nobody needs
+ * again (mrlang_lines_tune, 8).  Not a field of `Tune`: on a processor all
+ * libraries that a process loads have one of these between them, and those of
+ * another version have another `Tune`. */
+unsigned& spending(void);
+inline bool spends(void) { return 0 != spending(); }
+
 /* What a solver has the next kernel do as it writes its answer for the last
  * time: q = answer + lam p and the parts of <p, q>, conjugate gradients'
  * pass over p and q (runtime/common/passes.h, `Curvature`; the same struct
@@ -2153,6 +2160,12 @@ inline Tune& tune(void)
 {
 	static thread_local Tune t = { 1, 0, 0, 0, 0, 0, 0, 0 };
 	return t;
+}
+
+inline unsigned& spending(void)
+{
+	static thread_local unsigned on = 0;
+	return on;
 }
 
 

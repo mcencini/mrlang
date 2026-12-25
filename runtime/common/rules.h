@@ -22,7 +22,7 @@
 namespace mrlang {
 namespace rules {
 
-enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4, RealPart = 5, Joint = 6 };
+enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4, RealPart = 5, Joint = 6, Ramp = 7 };
 
 /* What a factor does along one axis of its output.  The three first are
  * the terms of Liberman and Poser (Sci Rep 2019), who describe every
@@ -350,6 +350,7 @@ struct Lines {
 
 			return false;
 
+		case Kind::Ramp: /* see `Legs` */
 		case Kind::Other:
 			break;
 		}
@@ -392,6 +393,94 @@ struct Lines {
 				return false;
 
 		return finish();
+	}
+};
+
+/* A transform along one axis, phases that follow from the place (`Ramp`),
+ * and the same transform back is one pass over the lines along that axis: a
+ * leg.  Legs follow each other along any axes, each on what the one before
+ * left (a rotation is five shears), and one volume takes them all.  What
+ * comes before the first is part of what it loads, what follows the last
+ * part of what it stores.
+ *
+ * Consecutive legs along the outer axes have the places along the innermost
+ * one in common, so a few of these are taken through all of them at once: a
+ * trip.  A leg along the innermost axis is a trip of its own. */
+struct Legs {
+	struct Leg {
+		int fft = -1, back = -1;
+		int64_t axis = 0;
+		std::vector<int> ramps;
+	};
+
+	std::vector<int> load, store;
+	std::vector<Leg> legs;
+
+	bool take(const std::vector<Factor>& all)
+	{
+		bool open = false;
+
+		for (int i = 0; i < (int)all.size(); i++) {
+
+			const Factor& f = all[i];
+
+			switch (f.kind) {
+
+			case Kind::Multiply:
+				if (open)
+					return false;
+
+				(legs.empty() ? load : store).push_back(i);
+				break;
+
+			case Kind::Ramp:
+				if (!open || (f.axes != std::vector<int64_t>{ legs.back().axis }))
+					return false;
+
+				legs.back().ramps.push_back(i);
+				break;
+
+			case Kind::FFT:
+				if ((1 != f.axes.size()) || f.inverse || f.centred || !store.empty())
+					return false;
+
+				if (f.adjoint != open)
+					return false;
+
+				if (open) {
+
+					if (legs.back().ramps.empty() || (legs.back().axis != f.axes[0]))
+						return false;
+
+					legs.back().back = i;
+
+				} else {
+
+					legs.push_back({ i, -1, f.axes[0], {} });
+				}
+
+				open = !open;
+				break;
+
+			default:
+				return false;
+			}
+		}
+
+		return !open && !legs.empty();
+	}
+
+	/* The first leg of every trip, and the number of legs behind them. */
+	std::vector<int> trips(int64_t innermost) const
+	{
+		std::vector<int> out;
+
+		for (int i = 0; i < (int)legs.size(); i++)
+			if ((0 == i) || (innermost == legs[i].axis) || (innermost == legs[i - 1].axis))
+				out.push_back(i);
+
+		out.push_back((int)legs.size());
+		return out;
 	}
 };
 

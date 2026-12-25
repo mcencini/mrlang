@@ -136,7 +136,61 @@ gap marked "?" has never been measured.
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
-| `low_rank.*`, `networks.*`, `rigid.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
+| `low_rank.*`, `networks.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+
+### Motion by shots
+
+A rotation is five shears, a shear is a transform along one axis, phases that follow
+from the place, and the transform back (docs/design/motion.md). `mri.ramp` is
+those phases: three numbers a pass, worked out where they are used, an array nowhere. The
+rule `Legs` (`runtime/common/rules.h`) takes any number of such passes one after
+another as one kernel, with maps and phases before the first and after the last; the
+loops are `runtime/cuda/lines/turns.cuh`. A shift is a ramp too and joins its passes, and
+a batch has its own numbers for every volume.
+
+Four cores (AVX-512), 32 x 432 x 496, ms / MiB in use at the peak, answer included; times
+vary by 15 % from run to run:
+
+| | By hand (`rigid.cpp`) | Generated |
+| --- | --- | --- |
+| rotation | 115 / 59 | 114 / 59 |
+| rotation and 8 coil maps | 164 / 477 | 168 / 425 |
+| its adjoint | 158 / 163 | 146 / 111 |
+| normal of 3 shots, 12 coils, regular pattern | 670 to 910 / 106 | 650 to 815 / 107 |
+| the same, random lines | 1800 to 1980 / 116 | 1780 to 2190 / 211 |
+
+The answers agree to 4e-7. Before, the compiler made 20 kernels of a rotation, 3.5 to
+5 times slower. With maps the generated one needs a volume less, because the
+coils are part of its last pass. What the generated way still lacks, in the order to close it:
+
+1. **Memory nobody needs again.** Three shots are rotation, encoding and rotation
+   back, three kernels. They fit in the answer and one volume only if each may write over
+   what it reads. The kernels can now be told so (`spend`, beside `keep` in `lines.cuh`),
+   and the short-transform normal can work in place; the 107 MiB above were reached by
+   saying so by hand. The planner has to: which array is dead after which step, and which
+   kernel may work in place (`_apply._run`, then the list of a whole step,
+   docs/design/whole-step.md).
+2. **Someone who asks for it.** The sum over shots of `T.H @ E.N @ T`, written as plain algebra
+   with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
+   run one after another and add into one answer, in the time of the handmade kernel, at
+   160 MiB until 1 is done. One form in the catalog serves every pose, there and back,
+   because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
+   for it yet.
+3. **Irregular lines.** By hand a shot's few rows are read by a small matrix along y,
+   a tile at a time, and no coil image exists. The compiler transforms whole
+   lines and holds a coil's volume: the 95 MiB above.
+4. **Maps as kernels along y** (`ShotSense(kernels=)`): the spectrum made once and moved for
+   each coil. No operator of the dialect says that.
+5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
+   answer with them are sums over the same loops; `mri.ramp` has no such form.
+6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
+   when its blocks run on a processor, compiled by nvcc, not run on a card yet. It leaves
+   lengths its transform does not take, odd ones among them, to the plain kernel, and
+   launches a batch volume by volume, where many small ones should go together
+   (`MRLANG_LINES_MANY`).
+
+Until 1 and 3 are done and 6 is measured, `ShotSense` keeps its handmade kernels.
 
 ### Wavelets on a processor
 
