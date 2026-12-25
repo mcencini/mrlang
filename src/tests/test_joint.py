@@ -551,12 +551,12 @@ def test_admm_with_a_prior_on_maps_over_their_norms():
     want = mr.fista(N, b, prior, step=0.05, iters=1000)
     x = b
     for _ in range(12):  # each with the norms of the one before, as Newton steps
-        x = mr.admm(N, b, prior._at(x), rho=0.05, iters=200, cg_iters=10)
+        x = mr.admm(N, b, prior._near(x), rho=0.05, iters=200, cg_iters=10)
     # fista's own norm is of maps that a step has moved: closer the shorter it is.
     assert rel(x, want) < 0.1
     without = mr.admm(N, b, prior, rho=0.05, iters=200, cg_iters=10)
     assert rel(without, want) > 0.5
-    zero = P.Normalized(P.L1(0.05))._at(torch.zeros(2, 4, 4))
+    zero = P.Normalized(P.L1(0.05))._near(torch.zeros(2, 4, 4))
     v = cplx(2, 4, 4, seed=3)  # nothing to take a norm of
     assert torch.equal(
         zero.prox(v.clone(), 1.0), P.Normalized(P.L1(0.05)).prox(v.clone(), 1.0)
