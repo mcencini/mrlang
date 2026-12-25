@@ -665,7 +665,7 @@ def _stacked(traj, weights, basis, C, nufft):
     from . import _layout, _runtime
 
     def normal():
-        whole = nufft.get("toeplitz", True) is True and len(C.ishape) == 4
+        whole = nufft.get("toeplitz", "auto") in (True, "auto") and len(C.ishape) == 4
         if not whole or type(C) is not Coils or basis.dim() != 2 or traj.dim() != 4:
             return None
         given = None if weights is None else weights.expand(traj.shape[:-1])
@@ -1013,6 +1013,10 @@ def _with_sets(
     """
     from ._shape import Reshape
 
+    if traj is not None:
+        # Gridding holds the coil images here, as no step takes maps of several
+        # sets into the transform: only where it is asked for.
+        nufft.setdefault("toeplitz", True)
     if maps.dim() not in (4, 5):
         raise ValueError(
             f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"

@@ -788,7 +788,8 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array(direct):
     g = torch.Generator().manual_seed(5)
     shape = (16, 16, 16)
     traj = torch.rand(400, 3, generator=g) * 16 - 8
-    A = mr.Sense(torch.randn(3, *shape, dtype=torch.complex64, generator=g), traj=traj)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    A = mr.Sense(maps, traj=traj, toeplitz=True)
     b = A.H(torch.randn(A.oshape, dtype=torch.complex64, generator=g))
     seen, run = [], _apply._run
 

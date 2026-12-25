@@ -576,6 +576,12 @@ PyMethodDef functions[] = {
                                          "storage, real, has, fast, parts, slots, octet, "
                                          "on_host_from, together): (way, seconds, bytes, "
                                          "splits, slots, parts) of each"),
+    python<gridded_on_card>("gridded_on_card", "gridded_on_card(machine, coils, rank, spatial, "
+                                               "samples, tolerance, upsampling): (seconds, "
+                                               "bytes)"),
+    python<gridded_on_host>("gridded_on_host", "gridded_on_host(processor, reached, coils, rank, "
+                                               "spatial, long, samples, tolerance, upsampling): "
+                                               "whether that is faster than the convolution"),
     answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
     answers<schedules_best>("best_schedule", "best_schedule(ways, seconds, bytes, splits, slots, "
                                              "budget, rank, image): which"),
