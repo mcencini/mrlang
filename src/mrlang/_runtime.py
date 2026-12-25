@@ -102,7 +102,7 @@ def _cuda_packages() -> tuple[pathlib.Path, ...]:
 def kernel_path(name: str) -> pathlib.Path:
     """Where the library ``name`` is: beside the package or, for a card's, in
     one of the mrlang-cuda packages.  A path that is no file where there is none."""
-    path = _KERNEL_DIR / name
+    path = _unpacked(_KERNEL_DIR / name)
     # A folder named by MRLANG_KERNELS is used alone.
     if path.is_file() or "MRLANG_KERNELS" in os.environ or "_cuda." not in name:
         return path
@@ -110,11 +110,43 @@ def kernel_path(name: str) -> pathlib.Path:
     return next((p for p in theirs if p.is_file()), path)
 
 
+def _unpacked(path: pathlib.Path) -> pathlib.Path:
+    """``path``, made from ``path``.xz where that is newer: the repository holds a
+    library over GitHub's 100 MB a file so (tools/pack_library.py), wheels as it is.
+    In a folder that cannot be written the user's cache folder takes it."""
+    packed = path.with_name(path.name + ".xz")
+    if not packed.is_file():
+        return path
+    made = packed.stat().st_mtime_ns
+    cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser()
+    places = path, cache / "mrlang" / f"{made}-{path.name}"
+    for place in places:
+        if place.is_file() and place.stat().st_mtime_ns >= made:
+            return place
+    import lzma
+    import shutil
+
+    for place in places:
+        part = place.with_name(f"{place.name}.{os.getpid()}.tmp")
+        try:
+            place.parent.mkdir(parents=True, exist_ok=True)
+            with lzma.open(packed) as source, part.open("wb") as target:
+                shutil.copyfileobj(source, target, 1 << 20)
+            os.replace(part, place)  # whole, or not there: others may start now too
+        except OSError:
+            part.unlink(missing_ok=True)
+        else:
+            return place
+    return path
+
+
 def card_libraries() -> list[pathlib.Path]:
     """Every card library here."""
     folders = [_KERNEL_DIR]
     if "MRLANG_KERNELS" not in os.environ:
         folders += _cuda_packages()
+    for packed in _KERNEL_DIR.glob("*_cuda.so.xz"):
+        _unpacked(packed.with_suffix(""))
     return sorted(p for folder in folders for p in folder.glob("*_cuda.so"))
 
 
