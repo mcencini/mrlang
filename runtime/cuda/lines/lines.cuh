@@ -871,6 +871,21 @@ __global__ void each_kernel(size_t count, Op op)
 		op.store(g, op.load(g));
 }
 
+/* What is asked of the card's memory of launches (support.cu). */
+struct Asked {
+
+	unsigned long long launch;
+	int what[4];	/* kind, length, coefficients, lines: for people */
+	cudaStream_t stream;
+};
+
+/* The blocks of a launch where they were found on this card; `b`, by the rule, is left
+ * as it is otherwise.  A launch nobody has asked about yet is noted for the caller
+ * (mrlang_lines_news).  One that is being watched gets the blocks to try, from the
+ * climb that `start` makes; true: `timed` is to follow behind the launch. */
+bool found(const Asked& a, Blocks* b, const std::function<Climb(void)>& start);
+void timed(const Asked& a);
+
 /* No transform: every place loaded and stored, as a transform along one
  * axis has its line brought in and taken out. */
 #ifndef MRLANG_LINES_DX
@@ -989,21 +1004,6 @@ inline unsigned long long launch_of(const char* who, std::initializer_list<unsig
 #else
 #define MRLANG_WHO __PRETTY_FUNCTION__
 #endif
-
-/* What is asked of the card's memory of launches (support.cu). */
-struct Asked {
-
-	unsigned long long launch;
-	int what[4];	/* kind, length, coefficients, lines: for people */
-	cudaStream_t stream;
-};
-
-/* The blocks of a launch where they were found on this card; `b`, by the rule, is left
- * as it is otherwise.  A launch nobody has asked about yet is noted for the caller
- * (mrlang_lines_news).  One that is being watched gets the blocks to try, from the
- * climb that `start` makes; true: `timed` is to follow behind the launch. */
-bool found(const Asked& a, Blocks* b, const std::function<Climb(void)>& start);
-void timed(const Asked& a);
 
 /* The most lines side by side: a power of two that fits, and for rows no more than
  * places, as a row keeps where it starts beside the place of its number. */
