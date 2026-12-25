@@ -6,7 +6,7 @@
 
 #include "transform.h"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* The most coefficients a matrix in the innermost pass couples. */
 #define MRLANG_LINES_MOST 16

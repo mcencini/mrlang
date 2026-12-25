@@ -55,7 +55,7 @@ inline int cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { memset(p, v
 #define MRLANG_UNROLL
 #endif
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 MRLANG_DEVICE float widen(float w) { return w; }
 
@@ -933,7 +933,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t stream
 
 #include <cufftdx.hpp>
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 #ifndef MRLANG_LINES_SM
 #define MRLANG_LINES_SM 890

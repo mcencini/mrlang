@@ -15,7 +15,7 @@
 #include <cmath>
 #include <vector>
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* Bytes of a piece of the image, which a thread holds four times. */
 #ifndef MRLANG_MADE_CACHE

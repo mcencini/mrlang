@@ -15,7 +15,7 @@
 #include "fold.cuh"
 #include "made.cuh"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 struct Columned {
 

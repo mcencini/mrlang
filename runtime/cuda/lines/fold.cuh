@@ -31,7 +31,7 @@
 #include <vector>
 #endif
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* One mri.fold's tables: `to` of (places, short grid.., k), phases of the long
  * grid. */
