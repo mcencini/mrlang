@@ -662,3 +662,40 @@ def test_a_matrix_across_the_coils_goes_a_coil_at_a_time(what):
             with mr.memory(slab=slab):
                 parts = op(x)
             assert (parts - whole).norm() < 2e-6 * whole.norm()
+
+
+@pytest.mark.parametrize("what", ["mask", "trajectory", "kernels", "sum"])
+def test_a_sum_over_the_coils_goes_a_coil_at_a_time(what):
+    """Segments one by one are a sum whose terms all make the coils' axis: a
+    slab of it is the sum of the terms' slabs, so that the samples of all
+    coils are never there between ``A`` and ``A.H``."""
+    from mrlang import _stream
+
+    torch.manual_seed(0)
+    coils, n = 6, (8, 10)
+    maps, mask = cplx(coils, *n), torch.rand(*n).round()
+    readout = n[-1]
+    if what == "trajectory":
+        readout = 200
+        E = mr.Sense(maps, traj=8 * torch.rand(readout, 2) - 4)
+    elif what == "kernels":
+        E = mr.Sense(cplx(coils, 4, 4), n, mask=mask, kernels=True)
+    else:
+        E = mr.Sense(maps, mask=mask)
+    if what == "sum":
+        A = 2j * E + 0.5 * E @ mr.Diagonal(cplx(*n)) + E
+    else:
+        A = mr.Segmented(E, cplx(3, readout), cplx(3, *n), form="chains")
+    for op in (A, A.H, A.N):
+        split = _stream.find_split(op)
+        assert split.count == coils and not split.pre and not split.post
+        x = cplx(*op.ishape)
+        with mr.memory(slab=coils):
+            whole = op(x)
+        for slab in (1, 4):
+            with mr.memory(slab=slab):
+                parts = op(x)
+            assert (parts - whole).norm() < 2e-6 * whole.norm()
+    # Sums that keep the axis, or make it, sum it and make it again, do not.
+    assert _stream.find_split(A.N + 0.1 * mr.Identity(n)) is None
+    assert _stream.find_split(E @ E.H @ E + E) is None

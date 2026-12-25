@@ -72,12 +72,12 @@ PyObject *cut_volumes(const Cut &c, bool card, int64_t threads) {
 }
 PyObject *cut_plan(const Cut &c, bool card, int64_t threads, bool gridding, bool divides,
                    bool walks, int64_t volumes, int64_t made, int64_t weights, bool given,
-                   bool locked, int64_t slab, int64_t streams, int64_t whole, int64_t target,
-                   int64_t budget) {
+                   bool locked, bool fused, int64_t slab, int64_t streams, int64_t whole,
+                   int64_t target, int64_t budget) {
   if (PyErr_Occurred())
     return nullptr;
   const auto s = c.plan({card, threads, gridding, divides, walks, volumes, made, weights, given,
-                         locked, slab, streams, whole, target},
+                         locked, fused, slab, streams, whole, target},
                         budget);
   return tuple(s.slab, s.count, s.streams, s.working, s.wanted, s.why).release();
 }
@@ -91,7 +91,7 @@ PyMethodDef cut_methods[] = {
     python<cut_zero_filled>("zero_filled", "zero_filled(): whether it is such a convolution"),
     python<cut_volumes>("volumes", "volumes(card, threads): bytes its line kernel holds"),
     python<cut_plan>("plan", "plan(card, threads, gridding, divides, walks, volumes, made, "
-                             "weights, given, locked, slab, streams, whole, target, budget): "
+                             "weights, given, locked, fused, slab, streams, whole, target, budget): "
                              "entries of a slab, slabs, streams, bytes, bytes wanted, why"),
     {nullptr, nullptr, 0, nullptr}};
 
