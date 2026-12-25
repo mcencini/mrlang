@@ -79,6 +79,50 @@ int check(unsigned fewest)
 		if (off > 2e-13 * all)
 			return printf("inverse %u: %g\n", P, sqrt(off / all)), 1;
 
+		/* Three lines filled to about a half, weighted at every frequency on the way,
+		 * against the two transforms and a weighting apart. */
+		const Row row(3, 3);
+		const unsigned filled = P / 2 + 1;
+		const auto weight = [=](unsigned c, unsigned k) { return 1.f + .5f * cosf(c + k * .37f); };
+		std::vector<cplx> table(P + P / 16 + 1), tile((P - 1) * row + 3), want(P);
+		const Roots turns{ table.data() };
+
+		for (unsigned k = 0; k < P; k++)
+			table[turns.place(k)] = tw[k];
+
+		for (unsigned k = 0; k < filled; k++)
+			for (unsigned c = 0; c < 3; c++)
+				tile[k * row + c] = x[(k + c) % P];
+
+		there_and_back(tile.data(), row, 3, l, turns, filled, 0, 1, [&](unsigned c) {
+			return [=](unsigned k, cplx v) { return cscale(v, weight(c, k)); };
+		});
+
+		for (unsigned c = 0; c < 3; c++) {
+
+			for (unsigned k = 0; k < P; k++)
+				want[k] = (k < filled) ? x[(k + c) % P] : czero();
+
+			forward(want.data(), 1, 1, l, tw.data(), P, 0, 1);
+
+			for (unsigned j = 0; j < P; j++)
+				want[j] = cscale(want[j], weight(c, order(l, j)));
+
+			inverse(want.data(), 1, 1, l, tw.data(), P, 0, 1);
+			off = all = 0;
+
+			for (unsigned k = 0; k < filled; k++) {
+
+				const cplx v = tile[k * row + c];
+
+				off += pow(v.x - want[k].x, 2) + pow(v.y - want[k].y, 2);
+				all += pow(want[k].x, 2) + pow(want[k].y, 2);
+			}
+
+			if (off > 2e-13 * all)
+				return printf("there and back %u: %g\n", P, sqrt(off / all)), 1;
+		}
+
 		seen++;
 	}
 

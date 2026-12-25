@@ -38,6 +38,13 @@ inline bool compiled_for(unsigned P)
 #endif
 }
 
+/* What a block of T lines takes of the shared memory. */
+inline size_t shared_of(unsigned P, unsigned T)
+{
+	/* the table, spread, and the tile, which leaves room for that but with sixteen lines */
+	return sizeof(cplx) * (P * (T + 2) + ((T < 16) ? 0 : P / 16));
+}
+
 /* Lines of P side by side in a block: as many of 16, 8 or 4 as fit beside
  * the table (octet.cu's rule), or 0 where not even four do. */
 inline unsigned tile_of(unsigned P)
@@ -50,13 +57,11 @@ inline unsigned tile_of(unsigned P)
 		return 0;
 
 	for (unsigned T = 16; T >= 4; T /= 2)
-		if (sizeof(cplx) * P * (T + 2) <= MRLANG_LINES_SHARED)
+		if (shared_of(P, T) <= MRLANG_LINES_SHARED)
 			return T;
 
 	return 0;
 }
-
-inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T + 2); }
 
 /* The same for the innermost axis, whose lines are contiguous: a block may
  * hold one or two of them and still read whole lines of memory.  A readout is

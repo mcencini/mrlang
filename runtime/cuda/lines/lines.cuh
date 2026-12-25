@@ -312,16 +312,21 @@ struct Outer {
 	size_t first;	/* the row the pass starts at, of all the rows */
 };
 
-/* The place, in the function the middle reads, of the frequency the
- * transform leaves at `e`.  Between a centred transform and its adjoint the
+/* The place, in the function the middle reads, of the frequency `k` (`period`), and
+ * of the one the transform leaves at `e`.  Between a centred transform and its adjoint the
  * modulations of the two cancel, for the even lengths taken here, and what
  * is left is the function read half a period on: F_c^H D F_c = F^H D' F
  * with D'[k] = D[(k + P / 2) mod P]. */
+MRLANG_DEVICE unsigned period(unsigned P, unsigned k, unsigned centred)
+{
+	const unsigned up = P - P / 2;
+
+	return !centred ? k : (k < up) ? k + P / 2 : k - up;
+}
+
 MRLANG_DEVICE unsigned place(Length l, unsigned e, unsigned centred)
 {
-	const unsigned k = order(l, e);
-
-	return centred ? (k + l.P / 2) % l.P : k;
+	return period(l.P, order(l, e), centred);
 }
 
 /* The other way about: where the transform leaves the frequency that the
@@ -370,9 +375,27 @@ MRLANG_DEVICE cplx* staged(cplx* smem, const cplx* table, Length l, unsigned tid
 	const unsigned P = l.P;
 
 	for (unsigned k = tid; (k < P) && (2 != l.bare); k += nthreads)
-		smem[k] = table[k];
+		smem[Roots::place(k)] = table[k];
 
-	return smem + P;
+	return smem + Roots::place(P - 1) + 1;
+}
+
+/* How a tile of T lines lies in the shared memory of `shared_of` (`Row`).  Lines
+ * along an outer axis are visited across, all T at one place and then the next;
+ * sixteen of them are spread as they are. */
+MRLANG_DEVICE Row row_across(unsigned T)
+{
+	return Row(T, (T < 16) ? ((T > 1) ? T / 2 : 1) : 0);
+}
+
+/* Those along the innermost axis are visited along, by all threads of a warp in one
+ * line.  Behind them T values more have room (`inner_block`). */
+MRLANG_DEVICE Row row_along(unsigned P, unsigned T)
+{
+	if (T >= 16)
+		return Row(T + 1);
+
+	return Row(T, ((P - 1) / 16 + (P - 1) / 8 * 3 + T <= P) ? 3 : 0);
 }
 
 /* A load or a store that is handed where the pass is -- the place along
@@ -494,7 +517,8 @@ template <class Op, class L>
 MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op& op, bool fwd, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads, size_t before = 0)
 {
-	const unsigned Q = T + 1;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const size_t x0 = bx * T;
@@ -520,7 +544,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 
 	if (fwd) {
 
-		forward(tile, Q, T, l, smem, filled, tid, nthreads);
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	} else {
 
@@ -532,7 +556,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 		}
 
 		MRLANG_SYNC();
-		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
+		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
 	}
 
 	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
@@ -553,7 +577,8 @@ template <class Op, class L>
 MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, bool fwd, unsigned centred, unsigned T, cplx* smem,
 		size_t bx, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1;
+	const Row Q = row_along(l.P, T);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
@@ -571,9 +596,9 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
 	MRLANG_SYNC();
 
 	if (fwd)
-		forward(tile, Q, T, l, smem, P, tid, nthreads);
+		forward(tile, Q, T, l, turns, P, tid, nthreads);
 	else
-		inverse(tile, Q, T, l, smem, P, tid, nthreads);
+		inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
 	for (unsigned k = tid; k < P; k += nthreads) {
 
@@ -593,19 +618,22 @@ template <class Op, class L>
 MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, const cplx* table, const Op& op,
 		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = T + 1;
+	const Row Q = row_along(l.P, T);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
-	/* Where each line's row of the function starts, in the column that pads the
-	 * tile (T <= P: row_tile_of): found once a line, and not once a value. */
-	size_t* const starts = reinterpret_cast<size_t*>(tile + T);
+	/* Where each line's row of the function starts, behind the tile or in the column
+	 * that pads it (T <= P: row_tile_of): found once a line, and not once a value. */
+	const bool padded = Q.pitch > T;
+	size_t* const starts = reinterpret_cast<size_t*>(tile + (padded ? 0 : (size_t)(P - 1) * Q) + T);
+	const unsigned apart = padded ? Q.pitch : 1;
 
 	for (unsigned c = tid; c < T; c += nthreads)
 		if (bx * T + c < rows)
-			starts[(size_t)c * Q] = natural(outer, bx * T + c) * P;
+			starts[c * apart] = natural(outer, bx * T + c) * P;
 
 	/* A line at a time, its neighbours in memory to neighbouring threads. */
 	ahead(T, filled, tid, nthreads,
@@ -613,20 +641,13 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, filled, tid, nthreads);
+	there_and_back(tile, Q, T, l, turns, filled, tid, nthreads, [&](unsigned c) {
 
-	/* Where the transform leaves a frequency is the same in every line. */
-	for (unsigned k = tid; k < P; k += nthreads) {
+		const bool there = bx * T + c < rows;
+		const size_t start = there ? starts[c * apart] : 0;
 
-		const unsigned f = visited(k, P);
-		cplx* at = tile + (size_t)spot_of(l, f, outer.centred) * Q;
-
-		for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++)
-			at[c] = op.mid(starts[(size_t)c * Q] + f, at[c]);
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
+		return [=, &op](unsigned k, cplx v) { return there ? op.mid(start + period(P, k, outer.centred), v) : v; };
+	});
 
 	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
 		if (bx * T + w.row < rows)
@@ -640,7 +661,8 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 template <class Op, class L>
 MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* table, const Op& op, cplx* smem, unsigned tid, unsigned nthreads)
 {
-	const unsigned Q = 2;
+	const Row Q = row_along(l.P, 1);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 	const unsigned filled = (n < P) ? (unsigned)n : P;
@@ -649,17 +671,10 @@ MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* tabl
 		tile[(size_t)j * Q] = op.load(j);
 
 	MRLANG_SYNC();
-	forward(tile, Q, 1, l, smem, filled, tid, nthreads);
+	there_and_back(tile, Q, 1, l, turns, filled, tid, nthreads, [&](unsigned) {
 
-	for (unsigned f = tid; f < P; f += nthreads) {
-
-		const unsigned e = spot_of(l, f, centred);
-
-		tile[(size_t)e * Q] = op.mid(f, tile[(size_t)e * Q]);
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, 1, l, smem, filled, tid, nthreads);
+		return [=, &op](unsigned k, cplx v) { return op.mid(period(P, k, centred), v); };
+	});
 
 	for (unsigned j = tid; j < filled; j += nthreads)
 		op.store(j, tile[(size_t)j * Q]);
@@ -672,7 +687,7 @@ MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* tabl
  * they are an array indexed by a variable, which a card keeps in its
  * memory (268 loads and stores of it in the compiled pass). */
 template <unsigned R, class Op>
-MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, unsigned Q, unsigned many, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
+MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, Row Q, unsigned many, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
 {
 	const unsigned count = (0 != R) ? R : many;
 
@@ -695,7 +710,7 @@ MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, unsigned Q, unsigned ma
 }
 
 template <class Op>
-MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, unsigned Q, unsigned count, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
+MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, Row Q, unsigned count, Length l, size_t g0, unsigned centred, unsigned tid, unsigned nthreads)
 {
 	switch (count) {
 	case 2: middle_tile<2>(op, tile, Q, count, l, g0, centred, tid, nthreads); return;
@@ -720,7 +735,8 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads)
 {
 	const unsigned T = count;
-	const unsigned Q = T + 1;
+	const Row Q = row_along(l.P, T);
+	const Roots turns{ smem };
 	const unsigned P = l.P;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
@@ -731,12 +747,12 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 			tile[(size_t)j * Q + c] = B[c * apart + row * nx + j];
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, filled, tid, nthreads);
+	forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, filled, tid, nthreads);
+	inverse(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)

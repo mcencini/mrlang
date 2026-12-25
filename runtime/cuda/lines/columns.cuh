@@ -280,7 +280,9 @@ struct ColumnsOut {
 MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, Length l, const cplx* table, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
-	const unsigned P = l.P, Q = T + 1;
+	const unsigned P = l.P;
+	const Row Q = row_across(T);
+	const Roots turns{ smem };
 	const size_t nx = f.n[2], x0 = bx * T;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 	cplx* lines = work + by * P * nx + x0;
@@ -293,7 +295,7 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, T, l, smem, P, tid, nthreads);
+	forward(tile, Q, T, l, turns, P, tid, nthreads);
 
 	const float* row = f.weights + order(first, (unsigned)by) * f.apart[0] + x0 * f.apart[2];
 	const float scale = 1.f / ((float)P * (float)first.P);
@@ -308,7 +310,7 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 	}
 
 	MRLANG_SYNC();
-	inverse(tile, Q, T, l, smem, P, tid, nthreads);
+	inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
 	for (unsigned k = tid; k < P * T; k += nthreads) {
 
