@@ -16,7 +16,6 @@ import torch
 from mrlang import _choices, _lattice
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
 from mrlang._rewrite import folded
-from mrlang._schedules import convolution
 from patterns import lattice
 
 #: Of the grid, the part with samples in ``bench_encodings.py``'s igrog case:
@@ -34,6 +33,38 @@ def records(path=FILE) -> list[dict]:
         text = gzip.decompress(text)
     lines = text.decode().splitlines()
     return [json.loads(line) for line in lines if line.strip()]
+
+
+def convolution(
+    coils: int, rank: int, small, long, splits=0, storage=torch.float32, array=None
+):
+    """The product a convolution is (``schedules::convolution`` of
+    runtime/common/schedules.h): maps, a ramp for the axes taken by parity,
+    zero-filling from ``small`` to ``long``, transform, function, and back.  Its
+    arrays are one number spread over their shapes, as it is counted and not run,
+    unless ``array(shape, dtype, device)`` gives others."""
+
+    def spread(shape, dtype):
+        if array is not None:
+            return array(shape, dtype, torch.device("cpu"))
+        return torch.ones((), dtype=dtype).expand(tuple(shape))
+
+    lead = (coils, rank) if rank > 1 else (coils,)
+    image, big = (*lead, *small), (*lead, *long)
+    maps = (coils, *(1 for _ in lead[1:]), *small)
+    first = [Coils(spread(maps, torch.complex64), image[1:])]
+    if splits:  # half a frequency further along those axes
+        ramp = small[-2:] if len(small) > 2 else small[-1:]
+        first.append(Diagonal(spread(ramp, torch.complex64), image))
+    if big != image:
+        first.append(Pad(image, big, corner=True))
+    first.append(FFT(big, axes=tuple(range(len(lead), len(big))), centred=False))
+    if rank > 1:
+        entries = rank * (rank + 1) // 2
+        middle = Mix(spread((entries, *long), storage), big, axis=1, packed=True)
+    else:
+        middle = Diagonal(spread(long, storage), big)
+    return _Compose([*(f.H for f in first), middle, *reversed(first)])
 
 
 #: Whether the arrays of an encoding are there, to run it, and not only counted.

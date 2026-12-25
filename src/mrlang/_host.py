@@ -206,63 +206,26 @@ def measured(threads: int, library: str) -> Processor:
     )
 
 
-#: An AMD EPYC 7763 as GitHub lends it, two cores of two threads each, by the
-#: threads in use (medians of three machines, bench/timings-cpu.jsonl.gz).
-_ALONE = (76e9, 51e9, 40e9, 34e9, 31e9)
-
-
-def _by_size(rates: tuple[float, ...]) -> tuple[tuple[float, float], ...]:
-    return tuple((2.0 ** (24 + i), rate) for i, rate in enumerate(rates))
-
-
-SHIPPED = {
-    n: Processor(
-        moving=_by_size(rates),
-        moving_alone=_by_size(_ALONE),
-        along=along,
-        across=1.04 * along,
-        within=along,
-        along_alone=0.99,
-        fresh=fresh,
-        region=region,
-        threads=n,
-    )
-    for n, rates, along, fresh, region in (
-        (1, _ALONE, 0.99, 2.4e9, 2.9e-6),
-        (2, (146e9, 93e9, 54e9, 43e9, 39e9), 0.54, 4.0e9, 2.9e-6),
-        (4, (145e9, 76e9, 48e9, 44e9, 39e9), 0.51, 4.8e9, 5.0e-6),
-    )
-}
-
-
 def shipped(threads: int, library: str) -> Processor:
     """The processor taken where nothing may be measured, with as many threads."""
-    near = SHIPPED[min(SHIPPED, key=lambda n: abs(math.log(n / threads)))]
-    more = near.threads / threads
-    return near._replace(
-        along=near.along * more,
-        across=near.across * more,
-        within=near.within * more,
-        threads=threads,
-        library=library,
-        wide=platform.machine().lower() not in ("arm64", "aarch64"),
-    )
+    wide = platform.machine().lower() not in ("arm64", "aarch64")
+    return Processor(*extension().shipped(threads, library, wide))
 
 
 def seconds(trips: list[Trip], m: Processor, reached: dict[str, float]) -> float:
     """The time the trips take.  ``reached``: how many times what a probe takes the
     same takes in real operators, what a product takes, and a number turned over in
-    units of a transform's work (``_choices.REACHED``)."""
+    units of a transform's work (``REACHED``)."""
     return extension().host_seconds(tuple(trips), m, _numbers(reached))
 
 
 #: The order of ``Reached`` in host.h.
-_NAMES = ("moving", "along", "across", "within", "mixed", "paired")
-_NAMES += ("turned", "region", "fresh", "huge")
+REACHED = ("moving", "along", "across", "within", "mixed", "paired")
+REACHED += ("turned", "region", "fresh", "huge")
 
 
 def _numbers(reached: dict[str, float]) -> tuple[float, ...]:
-    return tuple(reached[name] for name in _NAMES)
+    return tuple(reached[name] for name in REACHED)
 
 
 def predicted(op, way: str, m: Processor, reached: dict[str, float]) -> float:

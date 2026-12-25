@@ -1,6 +1,6 @@
 // What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
 // _stream.py (slabs.h), _counts.py, _choices.py and _host.py (counts.h, card.h and
-// host.h), and _schedules.py (schedules.h).
+// host.h, both with machines.h), and _schedules.py (schedules.h).
 
 #ifndef MRLANG_PYTHON_PLANNER_H
 #define MRLANG_PYTHON_PLANNER_H
@@ -8,6 +8,7 @@
 #include "../common/card.h"
 #include "../common/cost.h"
 #include "../common/host.h"
+#include "../common/machines.h"
 #include "../common/schedules.h"
 #include "../common/slabs.h"
 #include "arguments.h"
@@ -222,6 +223,36 @@ template <> struct From<host::Reached> {
             k.at<double>(5), k.at<double>(6), k.at<double>(7), k.at<double>(8), k.at<double>(9)};
   }
 };
+
+Ref made(const card::Machine &m) {
+  return tuple(m.memory, m.cache, m.holds, m.library, m.apart, m.lines, m.launch, m.products,
+               m.fast, m.folds, m.crossing);
+}
+Ref made(const host::Processor &m, PyObject *library) {
+  return tuple(m.moving, m.along, m.across, m.within, m.moving_alone, m.along_alone, m.fresh,
+               m.region, m.threads, Ref::borrowed(library), m.wide);
+}
+
+namespace machines = mrlang::machines;
+
+PyObject *machines_known() {
+  const auto &k = machines::HOST_REACHED;
+  auto card = [](const machines::Card &c) { return tuple(c.name, made(c.raw.complete())); };
+  return tuple(mapped(machines::CARDS, card),
+               made(machines::CARD_REACHED),
+               tuple(k.moving, k.along, k.across, k.within, k.mixed, k.paired, k.turned, k.region,
+                     k.fresh, k.huge))
+      .release();
+}
+PyObject *machines_scaled(card::Machine raw, card::Machine reached) {
+  return PyErr_Occurred() ? nullptr : made(machines::scaled(raw, reached)).release();
+}
+PyObject *machines_shipped(int64_t threads, PyObject *library, bool wide) {
+  const auto known = From<mrlang::cost::Library>::get(library);
+  if (PyErr_Occurred())
+    return nullptr;
+  return made(machines::shipped(threads, known, wide), library).release();
+}
 
 PyTypeObject *counted_type; // set when the module is made
 

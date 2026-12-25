@@ -462,6 +462,12 @@ PyMethodDef functions[] = {
                                          "splits, slots, parts) of each"),
     answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
     answers<schedules::best>("best_schedule", "best_schedule([(seconds, bytes)], room): which"),
+    python<machines_known>("machines", "machines(): cards by name with their raw speeds, what "
+                                       "operators reach of a card's, and of a processor's"),
+    python<machines_scaled>("scaled", "scaled(machine, reached): what operators do in a second"),
+    python<machines_shipped>("shipped", "shipped(threads, library, wide): the processor taken "
+                                        "where none may be measured"),
+    answers<machines::near>("near", "near(seconds, runs): the ways worth a trial"),
     python<card_seconds>("card_seconds", "card_seconds(passes, machine)"),
     python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
     python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),

@@ -14,8 +14,8 @@ as calculated.
 | solver operations of a block and their transposes | `_tape.py` | Python, runs in C++ |
 | cg, fista, admm | `_native.py`, `solvers.h` | Python and C++ |
 | axis order, solves taken apart | `_layout.py`, `_places.py` | Python |
-| slabs, what waits in host memory | `_stream.py` | Python |
-| the Toeplitz function's schedule | `_schedules.py` | Python |
+| slabs, what waits in host memory | `_stream.py`, `slabs.h` | C++, asked by Python |
+| the Toeplitz function's schedule | `_schedules.py`, `schedules.h` | C++, asked by Python |
 | which patches of a network stay recorded | `_keeping.py` | Python |
 
 Each decides by itself, with a share of the memory it assumes for the others. Two losses

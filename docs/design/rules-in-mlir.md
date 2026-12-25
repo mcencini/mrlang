@@ -88,18 +88,25 @@ What it still takes, not measured here:
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
 they pick among what the rules offer.
 
-| Choice | Where today |
-| --- | --- |
-| schedule of the convolution, slots, units | `_schedules.py`, `NUFFT._scheduled`, `_panels`, `_divides` |
-| plain kernel, line kernel, callbacks | `_choices.py`, `_counts.py`, `_wisdom.py` |
-| slabs, streams, what stays on the host | `_stream.choose` |
-| items or segments together | `_choices.together`, `SEGMENTS_FROM`, `SEGMENTS_TOGETHER` |
-| axis order, copied or scattered maps, transform lengths | `_cost.py` |
-| signal model inside the kernel or apart | `_apply._model_apart` |
-| folds of the function's own gridding | `_nufft._folds`, `_slots`, `_narrow` |
+The planner is plain C++17 on sizes, in `runtime/common/`, without Python, MLIR or
+arrays. The `call` library holds it for Python (`runtime/python/planner.h`), and a
+planner of a whole step (`whole-step.md`) can call it directly. The Python modules
+named here describe an operator to it, ask, and keep what needs torch: timing the
+machine, trials, wisdom.
 
-These work, are fitted and tested; moving them gains nothing until the rules they
-serve are out of Python. They come second.
+| Choice | Header | Asked by |
+| --- | --- | --- |
+| bytes a schedule holds, axis order, copied or scattered maps, transform lengths | `cost.h` | `_cost.py` |
+| slabs, streams, what stays on the host | `slabs.h` | `_stream.py` |
+| passes of an operator over memory | `counts.h` | `_counts.py` |
+| their seconds on a card, on a processor | `card.h`, `host.h` | `_choices.py`, `_host.py` |
+| machines known by name, fitted numbers, which ways a trial compares | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
+| schedule of the convolution, slots, units | `schedules.h` | `_schedules.py` |
+| items or segments together, signal model inside the kernel or apart, folds of the function's own gridding | not yet | `_choices.together`, `SEGMENTS_FROM`, `_apply._model_apart`, `_nufft._folds`, `_slots`, `_narrow` |
+
+Every header was compared with the Python it replaces before that was deleted: random
+operators, the recorded timings of both machines, random budgets and patterns. Choices
+are the same everywhere; seconds agree to 15 digits.
 
 **Stays in Python.** The classes a user writes; `TorchOp`, autograd and
 `torch.func`; facts read off tensors (`_basis_is_real`, `_whole_axes`, `_stack`'s
