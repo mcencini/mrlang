@@ -698,3 +698,12 @@ MRLANG_API int mrlang_cpu_bend(float *u, float *v, int64_t count, const float *s
   }
   return 1;
 }
+
+/// As mrlang_cuda_turn_on.
+MRLANG_API int mrlang_cpu_turn_on(float *u, const float *v, int64_t count, const float *settings,
+                                  int threads) {
+#pragma omp parallel for simd num_threads(threads) schedule(static)
+  for (int64_t i = 0; i < count; ++i)
+    turn_on<16>(u + i * 16, v + i * 16, settings);
+  return 1;
+}
