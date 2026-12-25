@@ -2219,17 +2219,17 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\tMRLANG_DEVICE static Out out(const Run& r) { return Out{ r, nullptr }; }\n"
            << "\tstatic constexpr bool rows = " << (rows ? "true" : "false") << ";\n";
       os << "};\n\n"
-         << "struct Ins {\n\tMany m;\n\tMRLANG_DEVICE In item(size_t i, bool = true) const { const Run q = m.at(i); return In{ q, q.buf[0] }; }\n};\n\n"
-         << "/* `ends`: the last that adds to its image. */\nstruct Outs {\n\tMany m;\n\tMRLANG_DEVICE Out item(size_t i, bool ends) const\n\t{\n\t\tRun q = m.at(i);\n\n\t\tif (!ends)\n\t\t\tq.last.p = nullptr;\n\n\t\treturn Out{ q, q.buf[0] };\n\t}\n};\n\n"
+         << "struct Ins {\n\tMany m;\n\tMRLANG_DEVICE In item(size_t i) const { const Run q = m.at(i); return In{ q, q.buf[0] }; }\n};\n\n"
+         << "struct Outs {\n\tMany m;\n\tMRLANG_DEVICE Out item(size_t i) const { const Run q = m.at(i); return Out{ q, q.buf[0] }; }\n};\n\n"
          << "struct Mids {\n\tMany m;\n\tMRLANG_DEVICE Mid item(size_t i) const { const Run r = m.at(i * m.count); return Mid{ r"
          << matrix
          << " }; }\n};\n\n"
-         << "bool ins(const Many& m, cudaStream_t s, size_t coils)\n{\n\tconst Run& r = m.a;\n"
+         << "bool ins(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
          << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", (unsigned)r.n[0], r.P[0] };\n"
-         << "\treturn pass_many(g, r.len[0], Ins{ m }, s, Images{ m.count, m.items, (unsigned)coils });\n}\n\n"
-         << "bool outs(const Many& m, cudaStream_t s, size_t coils)\n{\n\tconst Run& r = m.a;\n"
+         << "\treturn pass_many(g, r.len[0], Ins{ m }, s, n * m.count, true);\n}\n\n"
+         << "bool outs(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
          << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", r.P[0], (unsigned)r.n[0] };\n"
-         << "\treturn pass_added(g, r.len[0], Outs{ m }, s, Images{ m.count, m.items, (unsigned)coils });\n}\n\n"
+         << "\treturn pass_many(g, r.len[0], Outs{ m }, s, n * m.count, false);\n}\n\n"
          << "bool mids(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
          << "\tOuter outer = { { r.len[0], r.len[1] }, 1, " << (centred ? 1 : 0) << ", 0 };\n"
          << "\treturn pass_" << (rows ? "mixed" : "inner") << "_many((size_t)r.P[0], " << nx
@@ -2478,17 +2478,19 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string()) << ";\n";
       if (inside || pair)
         os << "\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
-      os << "\t\tq.last = last_of(ends, c0 + C >= coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
+      os << "\t\tq.last = last_of(ends, c + 1 == coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
          << "\tbool well = true;\n\n"
          << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += G)\n"
          << "\t\tfor (size_t c0 = 0; well && (c0 < coils); c0 += C) {\n\n"
          << "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
-         << "\t\t\tconst Many from{ image(f0, c0, 0, 0, 0), image(f0, c0, 0, 0, 1), image(f0, c0, 1, 0, 0), "
-            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g };\n\n"
-         << "\t\t\twell = ins(from, s, k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
-         << "\t\t\twell = well && mids(from, s, g * k);\n\n"
+         << "\t\t\tauto from = [&](size_t c) {\n\n"
+         << "\t\t\t\treturn Many{ image(f0, c0, 0, c, 0), image(f0, c0, 0, c, 1), image(f0, c0, 1, c, 0), "
+            "image(f0, c0, 0, c + 1, 0), (unsigned)count, (unsigned)g };\n\t\t\t};\n\n"
+         << "\t\t\twell = ins(from(0), s, g * k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
+         << "\t\t\twell = well && mids(from(0), s, g * k);\n\n"
          << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"
-         << "\t\t\twell = well && outs(from, s, k);\n\t\t}\n\n"
+         << "\t\t\t/* The coils of an image add up in one place, one after the other. */\n"
+         << "\t\t\tfor (size_t c = 0; well && (c < k); c++)\n\t\t\t\twell = outs(from(c), s, g);\n\t\t}\n\n"
          << "\tif (well && (nullptr != ends))\n\t\tends->done = 1;\n\n\treturn well ? 0 : 4;\n#else\n\n";
     }
     if (flats)

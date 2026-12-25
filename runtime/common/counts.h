@@ -78,7 +78,7 @@ struct Link {
   std::vector<int> axes;
   double beside = 0; // bytes of maps and functions
   double held = 0;   // those there are, each once
-  bool all = false;  // alike for all coils
+  bool all = false;  // alike for all coils: not maps
   bool item = false; // alike for all slices or frames, if there are some
   bool pads = false; // it only fills or crops
   double products = 0;
@@ -164,8 +164,8 @@ inline Operator::Operator(std::vector<Factor> of) : factors(std::move(of)) {
       s.beside = f.weights && f.weights == before ? 0.0 : read_beside(f, points);
       s.held = std::min(s.beside, double(entries(f.held) * f.item + f.places * f.index));
       s.all = f.kind != Kind::Maps;
-      // Maps lie behind an axis of coils, a matrix behind one or two of entries.
-      const int64_t lead = s.all && f.kind != Kind::Matrix ? 0 : 1;
+      // A matrix lies behind one or two axes of entries.
+      const int64_t lead = f.kind == Kind::Matrix ? 1 : 0;
       s.item = true;
       for (int64_t a = lead; a + 2 < int64_t(f.held.size()); ++a)
         s.item = s.item && f.held[a] == 1;
@@ -326,8 +326,8 @@ inline Launches launches(const Operator &op, int64_t places) {
 inline std::vector<Pass> lines(const Operator &op) {
   if (const auto one = folded(op))
     return {*one};
-  // Flat images: neighbouring blocks read the same image, maps and function, which a
-  // launch then takes from the card's memory once, and so with the sum over the coils.
+  // Flat images: in the middle neighbouring blocks read the same function, which a
+  // launch then takes from the card's memory once.
   const Launches flat =
       op.spatial == 2 ? launches(op, op.long_shape().end()[-2]) : Launches{};
   struct Row {
@@ -348,9 +348,9 @@ inline std::vector<Pass> lines(const Operator &op) {
           if (s.out[rank + a] > s.in[rank + a])
             filled[a] = s.in[rank + a];
       Row &where = found.empty() ? waiting : found.back();
-      where.beside += op.spatial == 2 ? std::min(s.beside, s.held * (s.all ? flat.coils : 1) *
-                                                               (s.item ? flat.items : 1))
-                                      : s.beside;
+      where.beside += op.spatial == 2 && s.all
+                          ? std::min(s.beside, s.held * flat.coils * (s.item ? flat.items : 1))
+                          : s.beside;
       where.products += s.products;
       continue;
     }
@@ -400,13 +400,6 @@ inline std::vector<Pass> lines(const Operator &op) {
     }
   }
   const int64_t all = volumes(op);
-  if (op.spatial == 2) {
-    const double image = double(entries(op.image()) * flat.coils);
-    if (op.factors.front().kind == Kind::Maps)
-      found.front().in = std::min(found.front().in, image);
-    if (op.factors.back().kind == Kind::Maps)
-      found.back().out = std::min(found.back().out, 2 * image);
-  }
   const std::size_t outer = op.spatial > 2 ? found.size() - 1 : 0;
   std::vector<Pass> passes;
   for (std::size_t i = 0; i < found.size(); ++i) {

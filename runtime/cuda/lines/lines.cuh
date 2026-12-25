@@ -786,16 +786,11 @@ MRLANG_DEVICE void stepped(const T*& to, const T* a, const T* b, size_t k)
  * a stack of 64 slices of 192^2, 6 coils, rank 4, took 3456 a product: 50 ms on
  * the A40, against 29 as one volume.
  *
- * Blocks that follow one another are at the same place of images that read the same
- * arrays -- of all coils, which share the image, and of all coefficients, which
- * share the map; in the middle, of every image, as all share the function -- so
- * that these come from the card's memory once and then from its cache.  On the way
- * back a block goes through the coils itself: what it adds to is still in the cache. */
-struct Images {
-
-	unsigned count, items, coils;	/* image (c * items + f) * count + b */
-};
-
+ * In the middle, blocks that follow one another are at the same rows of every image:
+ * all share the function, which comes from the card's memory once and then from its
+ * cache.  The first and the last pass go through the tiles of an image first; there
+ * the other order was slower on the A40, and so was a block that adds up all coils:
+ * its loop spills registers. */
 #if !defined(MRLANG_LINES_LIBRARY) && !defined(MRLANG_LINES_DX)
 #define MRLANG_LINES_MANY
 
@@ -852,29 +847,11 @@ __global__ MRLANG_REGISTERS(L) void inner_kernel(cplx* B, size_t rows, size_t nx
 }
 
 template <class Ops, class L>
-__global__ MRLANG_REGISTERS(L) void strided_many_kernel(Geom m, L l, const cplx* table, Ops ops, Images all, unsigned T)
+__global__ MRLANG_REGISTERS(L) void strided_many_kernel(Geom m, L l, const cplx* table, Ops ops, int fwd, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const unsigned c = blockIdx.x / all.count, b = blockIdx.x - c * all.count;
-	const size_t i = (size_t)(c * all.items + blockIdx.z) * all.count + b;
-	strided_block(m, l, table, ops.item(i), true, T, reinterpret_cast<cplx*>(smem), blockIdx.y, 0, threadIdx.x, blockDim.x);
-}
-
-/* Back, the coils of an image one after the other. */
-template <class Ops, class L>
-__global__ MRLANG_REGISTERS(L) void strided_added_kernel(Geom m, L l, const cplx* table, Ops ops, Images all, unsigned T)
-{
-	extern __shared__ __align__(16) unsigned char smem[];
-	const size_t i = (size_t)blockIdx.z * all.count + blockIdx.x;
-
-	for (unsigned c = 0; c < all.coils; c++) {
-
-		if (c > 0)
-			MRLANG_SYNC();
-
-		strided_block(m, l, table, ops.item(i + (size_t)c * all.items * all.count, c + 1 == all.coils), false, T,
-				reinterpret_cast<cplx*>(smem), blockIdx.y, 0, threadIdx.x, blockDim.x, i * gridDim.y);
-	}
+	strided_block(m, l, table, ops.item(blockIdx.y), 0 != fwd, T, reinterpret_cast<cplx*>(smem), blockIdx.x, 0,
+			threadIdx.x, blockDim.x, (size_t)blockIdx.y * gridDim.x);
 }
 
 template <class Ops, class L>
@@ -1595,14 +1572,13 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 }
 
 template <class Ops>
-bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t stream, Images all)
+bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t stream, size_t many, bool fwd)
 {
 	return by_length(l, [&] (auto l) {
 
 		using L = decltype(l);
 		static const Room room = room_of(strided_many_kernel<Ops, L>);
-		const size_t many = (size_t)all.count * all.items * all.coils;
-		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, 1 }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
+		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1611,31 +1587,8 @@ bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t stream, Images all
 
 		l.bare = tune().bare;
 
-		dim3 grid(all.count * all.coils, (unsigned)((m.nx + T - 1) / T), all.items);
-		strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
-		return true;
-	});
-}
-
-template <class Ops>
-bool pass_added(const Geom& m, Length l, Ops ops, cudaStream_t stream, Images all)
-{
-	return by_length(l, [&] (auto l) {
-
-		using L = decltype(l);
-		static const Room room = room_of(strided_added_kernel<Ops, L>);
-		const size_t many = (size_t)all.count * all.items;
-		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, all.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
-
-		if ((0 == T) || (nullptr == table))
-			return false;
-
-		l.bare = tune().bare;
-
-		dim3 grid(all.count, (unsigned)((m.nx + T - 1) / T), all.items);
-		strided_added_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
+		dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)many);
+		strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, fwd ? 1 : 0, T);
 		return true;
 	});
 }
@@ -2436,37 +2389,25 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	return true;
 }
 
-/* Coil after coil of every image, there (`fwd`) and back. */
 template <class Ops>
-bool many_blocks(const Geom& m, Length l, Ops ops, Images all, bool fwd)
+bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t s, size_t many, bool fwd)
 {
 	const unsigned T = tile_of(l.P);
 	const cplx* table = twiddles(l.P);
+
+	(void)s;
 
 	if (0 == T)
 		return false;
 
 	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
-	const size_t blocks = (m.nx + T - 1) / T, each = (size_t)all.items * all.count;
+	const size_t blocks = (m.nx + T - 1) / T;
 
-	for (size_t i = 0; i < each; i++)
+	for (size_t i = 0; i < many; i++)
 		for (size_t bx = 0; bx < blocks; bx++)
-			for (size_t c = 0; c < all.coils; c++)
-				strided_block(m, l, table, ops.item(i + c * each, c + 1 == all.coils), fwd, T, smem.data(), bx, 0, 0, 1, i * blocks);
+			strided_block(m, l, table, ops.item(i), fwd, T, smem.data(), bx, 0, 0, 1, i * blocks);
 
 	return true;
-}
-
-template <class Ops>
-bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t, Images all)
-{
-	return many_blocks(m, l, ops, all, true);
-}
-
-template <class Ops>
-bool pass_added(const Geom& m, Length l, Ops ops, cudaStream_t, Images all)
-{
-	return many_blocks(m, l, ops, all, false);
 }
 
 template <class Ops>

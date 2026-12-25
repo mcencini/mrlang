@@ -96,16 +96,14 @@ template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *can, F)
   return can->maxThreadsPerBlock = 384, can->numRegs = 96, cudaSuccess;
 }
 
-// A grid of blocks in three dimensions, with shared memory of a size.
+// A grid of blocks in two dimensions, with shared memory of a size.
 template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaStream_t s, F kernel) {
-  card_launch[0] = width, card_launch[1] = int(shared);
-  card_launch[2] = int(blocks.x * blocks.y * blocks.z);
+  card_launch[0] = width, card_launch[1] = int(shared), card_launch[2] = int(blocks.x * blocks.y);
   ++card_launches;
   if (card_costs) card_time += card_costs(width, int(shared));
-  for (unsigned i = 0; i < blocks.y * blocks.z; ++i)
-    launch(dim3(blocks.x), width, 0, s, [&, i] {
-      blockIdx.y = i % blocks.y, blockIdx.z = i / blocks.y;
-      gridDim = blocks;
+  for (unsigned y = 0; y < blocks.y; ++y)
+    launch(dim3(blocks.x), width, 0, s, [&, y] {
+      blockIdx.y = y;
       kernel();
     });
 }
