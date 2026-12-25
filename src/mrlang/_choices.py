@@ -620,7 +620,6 @@ def together(coils, items, rank, spatial, traj, device: torch.device) -> bool:
 # --- the blocks of a line kernel --------------------------------------------
 
 
-
 def blocks(lib, device: torch.device) -> None:
     """Hear what a library of line kernels has to say of the blocks of its launches
     (``mrlang_lines_news``, runtime/cuda/lines/support.cu).
