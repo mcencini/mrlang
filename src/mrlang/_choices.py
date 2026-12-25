@@ -434,6 +434,7 @@ def calls(op) -> list[tuple[int, object]]:
         def take(w):  # one slice for a map and its adjoint: one operand
             return taken.setdefault(id(w), w[:coils])
 
+        take.rows, take.whole = take, lambda w: w
         return _stream._product([build(coils, take) for build in split.builders])
 
     if some == split.count:

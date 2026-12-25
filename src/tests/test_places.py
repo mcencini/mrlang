@@ -2,11 +2,13 @@
 (mrlang/_places.py): the answer of the whole volume at once."""
 
 import copy
+import gc
 
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _cost, _linop, _places
+from mrlang import _coils, _cost, _layout, _linop, _places
+from test_algebra import cplx, rel
 
 
 @pytest.fixture(autouse=True)
@@ -430,3 +432,55 @@ def test_a_solve_in_a_step_has_its_own_order_of_the_axes(monkeypatch, terms):
     assert seen and bool(seen[0].terms) == (terms != "network")
     for one, two in zip(whole, other, strict=True):
         _close(one, two, 2e-4)
+
+
+@pytest.mark.parametrize("slab", [None, 2])
+@pytest.mark.parametrize("frames", [(), (6,)])
+@pytest.mark.parametrize("along", [-3, -2, -1])
+def test_a_large_mask_is_written_out_for_a_while(monkeypatch, along, frames, slab):
+    """The same products and gradients, and nothing of it stays with the operator."""
+    size, shape = (8, 10, 12), [*frames, 8, 10, 12]
+    shape[along] = 1
+    g = torch.Generator().manual_seed(1)
+    mask = (torch.rand(shape, generator=g) < 0.5).float()
+    maps, x = cplx(3, *size, seed=2), cplx(*frames, *size, seed=3)
+
+    def made(mask):
+        C = mr.Coils(maps, x.shape)
+        F = mr.FFT(C.oshape, axes=(-3, -2, -1))
+        return mr.Sampling(mask, C.oshape) @ F @ C
+
+    whole = made(mask.expand(*frames, *size).contiguous())
+    monkeypatch.setattr(_linop.Spread, "LEAST", 1)
+    A = made(mask)
+    b = whole(x)
+    with mr.memory(slab=slab):
+        assert rel(A(x), b) < 1e-6
+        assert rel(A.H(b), whole.H(b)) < 1e-6
+        assert rel(A.N(x), whole.N(x)) < 1e-6
+        assert rel(mr.cg(A.N, x, iters=4), mr.cg(whole.N, x, iters=4)) < 1e-5
+        grads = []
+        for op in (A, whole):
+            v = x.clone().requires_grad_()
+            op(v).abs().pow(2).mul(0.5).sum().backward()
+            grads.append(v.grad)
+        assert rel(*grads) < 1e-6
+    del b, v, grads, op, whole
+    gc.collect()
+    held = [m for m in gc.get_objects() if type(m) is torch.Tensor]
+    full = (*frames, *size)
+    ours = [m for m in held if m.shape == full and m.dtype == torch.float32]
+    assert not ours
+
+
+@pytest.mark.parametrize("size", [3, 16])
+def test_maps_in_host_memory_cross_ahead(size):
+    """The next places are gathered while those at hand are worked on."""
+    maps = cplx(3, 16, 8, 12, seed=1).permute(0, 3, 1, 2)  # the readout last in memory
+    size = min(size, 12)
+    room = torch.empty(3, size, 16, 8, dtype=maps.dtype)
+    crossing = _layout._Crossing(maps, room)
+    last = 12 - size
+    for at in [0, 3, 6, last, 0, 3, 9, 1] if last else [0, 0]:  # and out of turn
+        crossing.fill(room, at)
+        assert torch.equal(room, maps[:, at : at + size])
