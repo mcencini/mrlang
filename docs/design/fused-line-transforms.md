@@ -198,6 +198,21 @@ zero; what is left out makes some of them negative, and conjugate gradients
 diverge.  mrlang warns when far less is kept than samples in all directions need.
 With one coefficient the function is a tenth of rank 4's and is kept whole.
 
+A40, 256^3, 6 coils, rank 4 (`bench_tolerance.py only=kept`), whole and kept, with the
+most the card held.  The image's error is against gridding at a tolerance of 1e-6:
+
+| | normal, ms | MiB | solve, s | MiB | image's error |
+| --- | --- | --- | --- | --- | --- |
+| 0.6 M samples, 20 steps | 208.5, 193.8 | 8491, 6765 | 4.40, 4.10 | 10806, 9592 | 1.8e-3, 1.8e-3 |
+| the same with 8 GB | 388.7, 334.6 | 5547, 5245 | 8.62, 8.21 | 7211, 6536 | 3.6e-3, 3.6e-3 |
+| Deli-CS, 5.0 M samples, 34 steps | 208.6, 194.8 | 8765, 7130 | 9.26, 8.67 | 12104, 10469 | 1.7e-3, 1.7e-3 |
+
+So it is worth 7 % of the time and 20 % of the memory of a normal operator on the whole
+card, 14 % and 5 % with 8 GB, and 5 to 7 % of a solve's time.  A radial training step
+(`bench_whole.py enc=radial`) takes 24.9 s for 26.2 on the whole card and 1.2 GiB less.
+With 8 GB it changes nothing (28.9 s): the plan takes gridding there, which holds no
+function.
+
 ## A matrix per item
 
 With the items between the coefficients and the grid (the normal of a mask

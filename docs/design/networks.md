@@ -780,7 +780,10 @@ iterations, one run each; the share of the time, by the kernels PyTorch's profil
 equilibrium, 256^3 with 8 GB and nothing timed before, 13.0 / 5986.  At e304bf58, after
 enough steps for the denoiser to have settled: UNet, 32x432x496, 5.0 / 3328 to 3538; with
 8 GB, 256^3, 11.6 / 5602, radial 33.5 / 7128, deep equilibrium 13.0 / 6560, DRUNet
-80.7 / 6946; radial on the whole card 26.2 / 9684.)
+80.7 / 6946; radial on the whole card 26.2 / 9684. After the seventh
+round radial with 8 GB takes 28.9 s: its solves run by gridding, and the function no
+longer crosses from the host.  Stage peaks add up to about 5.9 GiB with CUDA's own
+memory, 28 % free.)
 
 - **DRUNet changed the order of the axes back and forth**, 8.9 of 44 s (`nchwToNhwc` and
   back, inside cuDNN). Its first layer joins the image and a map of the noise level,
