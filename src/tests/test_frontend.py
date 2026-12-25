@@ -2329,9 +2329,13 @@ def test_gradients_of_maps_and_weights_keep_the_merged_step(
                     out, [t for t in v if t.requires_grad], some(*out.shape)
                 )
                 found.append([out.detach(), *back])
-            # The transform's own error in 2-D is 2.2e-3 here, by coil images too.
+            # The transform's own error, by coil images too: 2.2e-3 in 2-D, 3e-4 in
+            # 3-D on a processor.  A card's kernel is one point narrower than
+            # FINUFFT's in 3-D: A.N is 3.1e-3 off, and as much with the card's code
+            # run on a processor (test_nufft_on_host.py) for any other samples.
+            limit = 4e-3 if len(spatial) == 3 and device == "cuda" else 3e-3
             for a, b in zip(*found, strict=True):
-                assert a.dtype == b.dtype and rel(b, a) < 3e-3, (name, asked)
+                assert a.dtype == b.dtype and rel(b, a) < limit, (name, asked)
 
 
 @pytest.mark.parametrize("rank", [0, 2])
