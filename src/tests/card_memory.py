@@ -81,3 +81,61 @@ def host_peak(f) -> float:
     pathlib.Path("/proc/self/clear_refs").write_text("5")  # forget the high mark
     f()
     return now("VmHWM") - before
+
+
+class Held:
+    """What fills a card at its peak: PyTorch's arrays, by the lines that made them.
+
+        with Held() as held:
+            step()
+        print(held)
+
+    Where the card was too small, what it held when the last request failed."""
+
+    def __enter__(self):
+        self.before = torch.cuda.memory_allocated() / 2**20
+        torch.cuda.memory._record_memory_history(max_entries=2**20, stacks="python")
+        return self
+
+    def __exit__(self, *_) -> None:
+        events = torch.cuda.memory._snapshot()["device_traces"]
+        torch.cuda.memory._record_memory_history(None)
+        self.arrays = fullest(events[torch.cuda.current_device()])
+
+    def __str__(self) -> str:
+        lines = [f"held at the peak, MiB; {self.before:.0f} from before"]
+        for (where, size), count in self.arrays[:24]:
+            lines.append(f"{count} x {size / 2**20:.1f}  {where}")
+        return "\n".join(lines)
+
+
+def fullest(events) -> list:
+    """``((where, bytes), count)`` of the arrays at the highest point of the allocator's
+    ``events``, or at the last request that failed, the largest first."""
+    live, now, highest, best = {}, 0, 0, {}
+    failed = max(
+        (i for i, e in enumerate(events) if e["action"] == "oom"), default=None
+    )
+    for i, event in enumerate(events):
+        action, size = event["action"], event["size"]
+        if action == "alloc":
+            live[event["addr"]] = event
+            now += size
+        elif action == "free_completed" and live.pop(event["addr"], None):
+            now -= size
+        if i == failed or (failed is None and now > highest):
+            highest, best = now, dict(live)
+    counts: dict = {}
+    for event in best.values():
+        key = _line(event.get("frames", ())), event["size"]
+        counts[key] = counts.get(key, 0) + 1
+    return sorted(counts.items(), key=lambda item: -item[0][1] * item[1])
+
+
+def _line(frames) -> str:
+    """The innermost lines of mrlang, three of them, or whatever line there is."""
+    ours = [f for f in frames if "mrlang/" in f["filename"]] or list(frames)
+    names = (
+        f"{pathlib.Path(f['filename']).name}:{f['line']} {f['name']}" for f in ours
+    )
+    return " < ".join(list(names)[:3]) or "?"
