@@ -28,6 +28,9 @@ constexpr size_t together(size_t held, size_t count, size_t places = LAUNCH) {
 /// What two blocks of 256 threads leave of a processor's registers: no third one.
 constexpr int TOGETHER = 2;
 
+/// Bytes of shared memory a processor gives its blocks, a little less than there are.
+constexpr size_t ROOM = 100 << 10;
+
 /// Values of shared memory of a line kernel's block: its table, spread, and a tile of T
 /// lines, which leaves room for that but with sixteen lines.
 constexpr size_t shared_values(size_t P, size_t T) {

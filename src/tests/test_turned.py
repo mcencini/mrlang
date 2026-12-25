@@ -1,4 +1,4 @@
-"""Copies that turn the fastest axis (k_turned in runtime/cuda/solvers.cu), on the CPU."""
+"""Copies that turn the fastest axis (runtime/cuda/lines/turned.cuh), on the CPU."""
 
 import ctypes
 
@@ -46,4 +46,4 @@ def test_places_out_of_a_volume_and_back(turned, dtype):
 def test_what_it_leaves_alone(turned):
     x = torch.zeros(2, 3, 4, 5, dtype=torch.complex64)
     assert turned(x, x.clone()) == 1
-    assert turned(x.double().to(torch.complex128), x.permute(3, 1, 2, 0)) == 1
+    assert turned(x.to(torch.complex128), x.permute(3, 1, 2, 0)) == 1

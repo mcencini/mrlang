@@ -8,6 +8,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang._apply import _memref
+from mrlang._layout import _Lines
 from mrlang._linop import keep_places, resolved
 from mrlang._native import Ends
 from test_frontend import _host_line_kernel, ctypes_int
@@ -119,6 +120,24 @@ def test_narrow_columns(columns, tmp_path):
     narrow = [f"MRLANG_PLANE_COLUMNS={columns}"]
     y, together = ran(op, x, tmp_path, define=narrow)
     assert together >= 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("places", [5, 40])
+def test_places_along_the_readout(places, storage, tmp_path):
+    """A volume with a pattern alike along its last axis: a few places at a time are
+    brought in front of their planes."""
+    g = torch.Generator().manual_seed(7)
+    shape, coils = (24, 16, places), 3
+    maps, x = complexes(coils, *shape, generator=g), complexes(*shape, generator=g)
+    C = mr.Coils(maps, shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    K = _Lines((torch.rand(24, 16, 1, generator=g) < 0.4).float(), C.oshape)
+    op = C.H @ F.H @ K @ F @ C
+    y, together = ran(op, x, tmp_path)
+    assert together > 1  # rounds
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
 
