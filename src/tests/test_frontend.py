@@ -1174,10 +1174,10 @@ def test_solver_vectors_come_out_of_the_operator_budget():
     A = mr.Sense(maps, mask=mask)  # fully sampled, A.N would need no slabs
     b = A.H(A(x))
     want = mr.cg(A.N, b, iters=8)
-    kib = 1024  # an image is 8 KiB, a slab entry needs 16 KiB
-    with mr.memory(budget=100 * kib):
+    kib = 1024  # an image is 8 KiB, which is what a kernel holds for a coil
+    with mr.memory(budget=60 * kib):
         N = A.N
-        assert "slab(s) of 6 " in N.plan()
+        assert "slab(s) of 7 " in N.plan()
         seen = []
 
         def normal(v):
@@ -1190,7 +1190,7 @@ def test_solver_vectors_come_out_of_the_operator_budget():
         with mr.reserve(b, 100):  # more than the budget: one entry at a time
             assert "slab(s) of 1 " in N.plan()
             assert rel(N(x), A.N(x)) < 1e-5
-    assert all("slab(s) of 4 " in line for line in seen), seen[0]
+    assert all("slab(s) of 3 " in line for line in seen), seen[0]
     assert "set aside for the solver" in seen[0]
     assert rel(got, want) < 1e-5
 
