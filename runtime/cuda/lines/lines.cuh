@@ -25,10 +25,13 @@
  */
 #pragma once
 
+#include "climb.h"
 #include "fits.h"
 #include "transform.h"
 #include "../fitted.h"
 
+#include <functional>
+#include <initializer_list>
 #include <type_traits>
 
 #ifdef __CUDACC__
@@ -255,21 +258,10 @@ inline unsigned row_tile_for(unsigned P, unsigned asked)
 	return (row_tile_of(P) < 4) ? row_tile_of(P) : 4;
 }
 
-/* What the blocks of a pass hold: threads, and lines side by side. */
-struct Blocks {
-
-	unsigned threads;
-	unsigned lines;
-};
-
 /* The kinds of pass whose blocks are chosen: along an outer axis, along the
  * innermost, and along the innermost with a matrix across coefficients, a
  * block to a row (its lines are the coefficients: only threads to choose). */
 enum { PASS_STRIDED = 0, PASS_INNER = 1, PASS_MIXED = 2 };
-
-/* The lines for each processor from which on launches count as the same: four
- * blocks of sixteen. */
-#define MRLANG_LINES_FULL 64
 
 /* Where a pass's lines lie: the tile of a block starts at x = bx * T, of
  * nx; a line's elements are S apart and a block's row (by) is O from the
@@ -879,6 +871,21 @@ __global__ void each_kernel(size_t count, Op op)
 		op.store(g, op.load(g));
 }
 
+/* What is asked of the card's memory of launches (support.cu). */
+struct Asked {
+
+	unsigned long long launch;
+	int what[4];	/* kind, length, coefficients, lines: for people */
+	cudaStream_t stream;
+};
+
+/* The blocks of a launch where they were found on this card; `b`, by the rule, is left
+ * as it is otherwise.  A launch nobody has asked about yet is noted for the caller
+ * (mrlang_lines_news).  One that is being watched gets the blocks to try, from the
+ * climb that `start` makes; true: `timed` is to follow behind the launch. */
+bool found(const Asked& a, Blocks* b, const std::function<Climb(void)>& start);
+void timed(const Asked& a);
+
 /* No transform: every place loaded and stored, as a transform along one
  * axis has its line brought in and taken out. */
 #ifndef MRLANG_LINES_DX
@@ -900,15 +907,6 @@ inline unsigned spread(unsigned T, size_t lines, unsigned asked)
 
 	return T;
 }
-
-/* What was found best on this card for lines of length P in a launch of
- * `lines` of them, or zeros for the rule (support.cu).  A launch nobody has
- * asked about yet is noted, for the caller to try the ways there are
- * (mrlang_lines_wants, src/mrlang/_choices.py). */
-Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines);
-
-/* While `on`, every launch is taken for this one (trial.cu). */
-void trial(unsigned kind, unsigned P, unsigned count, unsigned few, bool on);
 
 /* What the driver's compiler made of a kernel: the most threads a block may
  * have (a large kernel may take more registers than a full block has), and
@@ -958,36 +956,31 @@ inline unsigned filling(int registers, size_t shared)
 	return MRLANG_WARP * (unsigned)((each < 4) ? 4 : ((each > 16) ? 16 : each));
 }
 
-/* The blocks of a launch: what mrlang_lines_tune asks for, else what was
- * found on this card, else the rule. */
-inline Blocks blocks_for(unsigned kind, unsigned P, unsigned count, size_t lines, Room room)
-{
-	const Tune& t = tune();
-	const unsigned asked = (PASS_STRIDED == kind) ? t.strided : t.inner;
-	const Blocks best = found(kind, P, count, lines);
-	Blocks b;
+#ifdef _MSC_VER
+#define MRLANG_WHO __FUNCSIG__
+#else
+#define MRLANG_WHO __PRETTY_FUNCTION__
+#endif
 
-	if (PASS_MIXED == kind)
-		b.lines = count;
-	else if ((0 == asked) && (0 != best.lines))
-		b.lines = (PASS_INNER == kind) ? row_tile_for(P, best.lines) : best.lines;
-	else if (PASS_INNER == kind)
-		b.lines = row_tile_for(P, asked);
-	else
-		b.lines = spread(tile_for(P, asked), lines, asked);
+/* The blocks of the launch that follows, by the rule or as found on this card.
+ * While they are being found the launch is timed, until this goes out of scope.
+ * `who` and the sizes tell it from others.  In one place for all kernels (blocks.cu):
+ * written into each of them it was 3 % of the library. */
+class Launch {
 
-	if ((0 != t.threads) || (0 != best.threads))
-		b.threads = (0 != t.threads) ? t.threads : best.threads;
-	else if ((0 == room.registers) || (0 == b.lines))
-		b.threads = threads_for(P);
-	else
-		b.threads = filling(room.registers, shared_of(P, b.lines));
+public:
 
-	if (b.threads > room.most)
-		b.threads = room.most / 32 * 32;
+	unsigned threads, lines;
 
-	return b;
-}
+	Launch(const char* who, std::initializer_list<unsigned long long> sizes, unsigned kind, unsigned P, unsigned count, size_t all, Room room, cudaStream_t s);
+	~Launch();
+	Launch(const Launch&) = delete;
+
+private:
+
+	Asked asked;
+	bool times = false;
+};
 
 /* `launch` with the length as the kind that has kernels of its own.  One kernel
  * for all lengths at 64 registers makes the library half as large, and was 6 to
@@ -1027,7 +1020,7 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsig
 
 		using L = decltype(l);
 		static const Room room = room_of(row_kernel<Op, L>);
-		const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows, room);
+		const Launch b(MRLANG_WHO, { l.P, rows, fwd }, PASS_INNER, l.P, 1, rows, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1493,7 +1486,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 
 		using L = decltype(l);
 		static const Room room = room_of(strided_kernel<Op, L>);
-		const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, m.nx * rows, room);
+		const Launch b(MRLANG_WHO, { l.P, m.nx, rows, m.S_in, m.n_in, m.n_out, fwd }, PASS_STRIDED, l.P, 1, m.nx * rows, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1515,7 +1508,7 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 
 		using L = decltype(l);
 		static const Room room = room_of(inner_kernel<Op, L>);
-		const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows, room);
+		const Launch b(MRLANG_WHO, { l.P, rows, nx }, PASS_INNER, l.P, 1, rows, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1541,8 +1534,10 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 		using L = decltype(l);
 		static const Room room = room_of(mixed_kernel<Op, L>);
 
+		const Launch b(MRLANG_WHO, { l.P, rows, nx, count }, PASS_MIXED, l.P, count, rows * count, room, stream);
+
 		l.bare = tune().bare;
-		mixed_kernel<Op, L><<<(unsigned)rows, blocks_for(PASS_MIXED, l.P, count, rows * count, room).threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+		mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
 		return true;
 	});
 }
@@ -1554,7 +1549,7 @@ bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t stream, size_t man
 
 		using L = decltype(l);
 		static const Room room = room_of(strided_many_kernel<Ops, L>);
-		const Blocks b = blocks_for(PASS_STRIDED, l.P, 1, m.nx * many, room);
+		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1576,7 +1571,7 @@ bool pass_inner_many(size_t rows, size_t nx, Length l, const Outer& outer, Ops o
 
 		using L = decltype(l);
 		static const Room room = room_of(inner_many_kernel<Ops, L>);
-		const Blocks b = blocks_for(PASS_INNER, l.P, 1, rows * many, room);
+		const Launch b(MRLANG_WHO, { l.P, rows, many, nx }, PASS_INNER, l.P, 1, rows * many, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
 
@@ -1607,8 +1602,8 @@ bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Lengt
 		l.bare = tune().bare;
 
 		dim3 grid((unsigned)rows, (unsigned)many);
-		const unsigned threads = blocks_for(PASS_MIXED, l.P, count, rows * many * count, room).threads;
-		mixed_many_kernel<Ops, L><<<grid, threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
+		const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
+		mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
 		return true;
 	});
 }
@@ -1618,7 +1613,6 @@ bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Lengt
 /* The scratch volumes of the kernels of this library, kept between calls
  * and grown as needed; mrlang_lines_release frees them. */
 void* scratch(int slot, size_t bytes);
-size_t scratch_held(int slot);
 
 /* The stream the kernels run on: PyTorch's current one, set by the caller. */
 cudaStream_t stream(void);
