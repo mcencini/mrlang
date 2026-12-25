@@ -169,7 +169,13 @@ on three:
 `mr.FixedPoint` does the same, each part to a fixed point of its own, with a tolerance that
 makes all of them together as far off as one. Only one step is recorded, so the parts are
 always kept, and the states that Anderson acceleration mixes are those of one part. ADMM with
-one layer, about 10 iterations either way, four cores: 5.6 s and 115 MiB.
+one layer of a network over planes, 128^3, 8 coils, one core beside other work, forward and
+backward:
+
+| | whole image | parts |
+|---|---|---|
+| as it is, 9 and 10 steps | 11.8 s, 134 MiB | 8.8 s, 116 MiB |
+| Anderson, 4 states, 6 and 8 steps | 8.2 s, 295 MiB | 6.5 to 7.9 s, 131 MiB |
 
 ## Order
 

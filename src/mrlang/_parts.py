@@ -128,7 +128,7 @@ class Parts:
         from one part after another."""
         parts, found = self.parts, [None] * len(self.needs)
         wanted = [i for i, need in enumerate(self.needs) if need]
-        starts = parts.starts()
+        starts, whole = parts.starts(), _items.size(g, 1.0)
         own = [
             getattr(getattr(p, "denoiser", p), "_generator", None) for p in parts.priors
         ]
@@ -148,6 +148,8 @@ class Parts:
             some = [leaves[i] for i in wanted]
             how = {"allow_unused": True, "retain_graph": at in self.graphs}
             back = back.reshape(parts.like.shape)
+            if (tol := getattr(self.module, "backward_tol", None)) is not None:
+                self.few.backward_tol = _items.limit(parts, tol, whole, back)
             made = torch.autograd.grad([x], some, [back], **how)
             self.module._seen(self.few)
             del x, leaves, some
