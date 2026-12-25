@@ -18,6 +18,11 @@ void populateSumRules(mlir::RewritePatternSet &patterns);
 /// a question of the product.
 void populatePlaceRules(mlir::RewritePatternSet &patterns);
 
+/// Frames, phases or contrasts that a product never joins, for a solver that
+/// goes through them one after another.  Apart from the others for the same
+/// reason.
+void populateItemRules(mlir::RewritePatternSet &patterns);
+
 /// What a normal operator may become beside: a mask and a basis along the
 /// frames as one matrix a sample.  For `A^H A` only, as it trades the frames
 /// for weights that have to be made.

@@ -113,6 +113,29 @@ def test_the_gradient_of_a_fixed_point_is_one_loop(name, learned, monkeypatch):
         )
 
 
+@pytest.mark.parametrize("name", ["tv", "l1", "both", "tgv"])
+def test_steps_around_an_operator_that_is_learned(name):
+    """PyTorch runs the solves: the arrays of the step before stay as they are for
+    what the step reads after that."""
+    g = torch.Generator().manual_seed(2)
+    maps = torch.randn(3, 9, 8, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(9, 8, generator=g) < 0.6).float()
+    b = torch.randn(9, 8, dtype=torch.complex64, generator=g)
+    tv, l1 = P.TotalVariation((0, 1), 0.02), P.L1(0.01)
+    tgv = P.TotalGeneralizedVariation((0, 1), 0.02)
+    prior = {"tv": tv, "l1": l1, "both": [tv, l1], "tgv": tgv}[name]
+    results = []
+    for native in (True, False):
+        block = mr.ADMMBlock(prior, cg_iters=30)
+        block.native = native
+        S = maps.clone().requires_grad_()
+        x = mr.Unrolled(block, 4)(mr.Sense(S, mask=mask).N, b)
+        x.abs().square().sum().backward()
+        results.append((x.detach(), S.grad))
+    for got, want in zip(*results, strict=True):
+        assert float((got - want).norm()) < 2e-5 * float(want.norm())
+
+
 def test_a_prior_in_python_keeps_its_steps_apart(monkeypatch):
     """And so does a block of one's own, which may look at its arrays."""
     A, b = problem("cpu", (16, 12))

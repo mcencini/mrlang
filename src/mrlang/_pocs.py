@@ -134,7 +134,7 @@ def _laid(normal, b, projections, iters: int, tol: float, x0) -> torch.Tensor | 
 
     device = _where(b)
     # x, the image the next one is made of, N x and b
-    parts = _places.plan(normal, projections, b, device, iters, 4)
+    parts = _places.plan(normal, projections, b, device, iters, 4, items=False)
     if parts is not None:
         return parts.solve(run, x0)
     laid = _layout.plan(normal, projections, b, device, iters)
