@@ -697,18 +697,26 @@ def catalog() -> list[mr.LinearOperator]:
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
     ops.append(_turned((2, 2, 2)))
-    ops += [_columned((2, 2, 2), storage) for storage in (None, torch.bfloat16)]
+    for storage in (None, torch.bfloat16):
+        ops += [_columned((2, 2, 2), storage, basis) for basis in (None, r, c)]
     return ops
 
 
-def _columned(shape, storage) -> mr.LinearOperator:
+def _columned(shape, storage, matrix=None) -> mr.LinearOperator:
     """A normal operator whose pattern is alike along the readout, as a processor
-    runs it (runtime/cuda/lines/columns.cuh)."""
-    from mrlang._layout import _Lines
+    runs it (runtime/cuda/lines/columns.cuh).  ``matrix``, what makes it: with a
+    temporal basis, the coefficients in front."""
+    from mrlang._layout import _LineMix, _Lines
 
-    C = mr.Coils(c(2, *shape), shape, storage=storage)
-    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
-    return C.H @ F.H @ _Lines(r(*shape[:2], 1), C.oshape) @ F @ C
+    lead = () if matrix is None else (2,)
+    ones = () if matrix is None else (1,)
+    C = mr.Coils(c(2, *ones, *shape), (*lead, *shape), storage=storage)
+    F = mr.FFT(C.oshape, axes=(len(lead) + 1, len(lead) + 2), centred=False)
+    if matrix is None:
+        K = _Lines(r(*shape[:2], 1), C.oshape)
+    else:
+        K = _LineMix(matrix(3, *shape[:2], 1), C.oshape)
+    return C.H @ F.H @ K @ F @ C
 
 
 def _turned(shape) -> mr.LinearOperator:
