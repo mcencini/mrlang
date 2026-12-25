@@ -631,9 +631,10 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 	size_t* const starts = reinterpret_cast<size_t*>(tile + (padded ? 0 : (size_t)(P - 1) * Q) + T);
 	const unsigned apart = padded ? Q.pitch : 1;
 
-	for (unsigned c = tid; c < T; c += nthreads)
-		if (bx * T + c < rows)
-			starts[c * apart] = natural(outer, bx * T + c) * P;
+	const unsigned live = (rows - bx * T < T) ? (unsigned)(rows - bx * T) : T;	/* lines */
+
+	for (unsigned c = tid; c < live; c += nthreads)
+		starts[c * apart] = natural(outer, bx * T + c) * P;
 
 	/* A line at a time, its neighbours in memory to neighbouring threads. */
 	ahead(T, filled, tid, nthreads,
@@ -641,13 +642,8 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
-	there_and_back(tile, Q, T, l, turns, filled, tid, nthreads, [&](unsigned c) {
-
-		const bool there = bx * T + c < rows;
-		const size_t start = there ? starts[c * apart] : 0;
-
-		return [=, &op](unsigned k, cplx v) { return there ? op.mid(start + period(P, k, outer.centred), v) : v; };
-	});
+	there_and_back(tile, Q, T, l, turns, filled, outer.centred, live, tid, nthreads,
+		[&](unsigned c) { return starts[c * apart]; }, op);
 
 	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
 		if (bx * T + w.row < rows)
@@ -671,10 +667,7 @@ MRLANG_DEVICE void whole_block(size_t n, L l, unsigned centred, const cplx* tabl
 		tile[(size_t)j * Q] = op.load(j);
 
 	MRLANG_SYNC();
-	there_and_back(tile, Q, 1, l, turns, filled, tid, nthreads, [&](unsigned) {
-
-		return [=, &op](unsigned k, cplx v) { return op.mid(period(P, k, centred), v); };
-	});
+	there_and_back(tile, Q, 1, l, turns, filled, centred, 1, tid, nthreads, [](unsigned) { return (size_t)0; }, op);
 
 	for (unsigned j = tid; j < filled; j += nthreads)
 		op.store(j, tile[(size_t)j * Q]);
