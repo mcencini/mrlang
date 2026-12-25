@@ -909,35 +909,39 @@ class Apart:
         if places.terms:
             self._grid = grid(places.like.shape, *places.terms)
             self._system.grid = ctypes.pointer(self._grid)
-        stride = torch.empty(flat.shape, device="meta").stride()
-        c = self.parts = Parts(ctypes.pointer(self._system), places.count, places.size)
-        ones = 4 - len(flat.order)
-        size = (places.size, *flat.image[1:])
-        # The places first, then ones, then what is left of the image.
-        c.shape[:] = (size[0], *(1,) * ones, *size[1:])
-        far = [stride[a] for a in flat.order]
-        c.stride[:] = (far[0], *(0,) * ones, *far[1:])
-
         # Neither refers to this object, which would be a cycle.
         each, system = self._each, self._system
-
         if each is not None:
             each.start(system)
+        turn = None if each is None else lambda first: each.turn(system, first)
+        self.parts = parts_of(places, pool, turn)
+        self.parts.system = ctypes.pointer(system)
 
-        def fill(_context, first: int) -> int:
-            if each is not None:
-                return pool.guard(lambda: each.turn(system, first))
-            return pool.guard(lambda: flat.fill(room, first, places.phase))
 
-        plain = room is not None and places.phase is None and flat.kernels is None
-        if plain and not flat.pairs and flat.maps.device == room.device:
-            maps = flat.maps
-            maps = maps if maps.dim() == 4 else maps.select(2, 0)
-            c.maps, c.room = maps.data_ptr(), room.data_ptr()
-            c.maps_shape[:] = (maps.shape[0], places.size, *maps.shape[2:])
-            c.maps_stride[:] = maps.stride()
-        else:
-            self._fill = c.fill = _FILL(fill)
+def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
+    """How the image, and the coil maps if there are any, lie apart; ``turn``: what
+    else to do when the places from ``first`` on have their turn."""
+    flat, room, c = places.flat, places.maps, Parts()
+    stride = torch.empty(flat.shape, device="meta").stride()
+    c.count, c.size = places.count, places.size
+    ones = 4 - len(flat.order)
+    size = (places.size, *flat.image[1:])
+    # The places first, then ones, then what is left of the image.
+    c.shape[:] = (size[0], *(1,) * ones, *size[1:])
+    far = [stride[a] for a in flat.order]
+    c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+    plain = room is not None and places.phase is None and flat.kernels is None
+    if plain and not flat.pairs and flat.maps.device == room.device:
+        maps = flat.maps
+        maps = maps if maps.dim() == 4 else maps.select(2, 0)
+        c.maps, c.room = maps.data_ptr(), room.data_ptr()
+        c.maps_shape[:] = (maps.shape[0], places.size, *maps.shape[2:])
+        c.maps_stride[:] = maps.stride()
+        return c
+    fill, phase = flat.fill, places.phase
+    go = turn or (lambda first: fill(room, first, phase))
+    c.fill = _FILL(lambda _context, first: pool.guard(lambda: go(first)))
+    return c
 
 
 class Fista(ctypes.Structure):
@@ -951,6 +955,23 @@ class Fista(ctypes.Structure):
         *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
         ("started", ctypes.c_int32),
         ("result", ctypes.c_int32),
+    ]
+
+
+EACH_CG, EACH_FISTA, EACH_ADMM, EACH_PARTS = range(4)
+
+
+class Each(ctypes.Structure):
+    """Mirrors ``Each`` in runtime/parts.h."""
+
+    _fields_ = [
+        ("parts", Parts),
+        ("run", ctypes.c_void_p),
+        *[(n, ctypes.c_int32) for n in ("kind", "started")],
+        *[(n, ctypes.c_void_p) for n in ("b", "x")],
+        *[(n, ctypes.c_int64) for n in ("images", "n")],
+        ("tol", ctypes.c_double),
+        *[(n, ctypes.c_int64) for n in ("iters", "check")],
     ]
 
 
@@ -996,6 +1017,11 @@ def library(like: torch.Tensor, device: torch.device | None = None):
         return None
     device = like.device if device is None else device
     return solver_library(device.type, like.dtype == torch.complex128)
+
+
+def _run(name: str, pool: Pool, struct, *args):
+    """A solver, whose arguments start with a structure."""
+    return _launch(name, pool, ctypes.byref(struct), *args)
 
 
 def _launch(name: str, pool: Pool, *args):
@@ -1075,6 +1101,12 @@ def _doubles(values: Sequence[float]):
     return (ctypes.c_double * len(values))(*values)
 
 
+def _program(normal, pool: Pool):
+    """The program of an operator, or of what ``_each`` runs in its place."""
+    make = getattr(normal, "program_in", None)
+    return Program(normal, pool) if make is None else make(pool)
+
+
 def _start(b: torch.Tensor, x0: torch.Tensor | None) -> torch.Tensor:
     x = torch.zeros(b.shape, dtype=b.dtype, device=b.device)
     return x if x0 is None else x.copy_(x0)
@@ -1106,7 +1138,17 @@ def _settle(device: torch.device) -> None:
 
 
 def cg(
-    normal, b, lam, x0, iters, tol, check, precond=None, device=None, apart=0
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    device=None,
+    apart=0,
+    launch=_run,
 ) -> torch.Tensor:
     """See ``_solvers.cg``.  Holds x, r, p and q, and with a preconditioner
     its image of r.
@@ -1123,7 +1165,7 @@ def cg(
     x = x.zero_() if x0 is None else x.copy_(x0)
     pool = Pool([x, r, p, q], device)
     started = 0 if x0 is None else APART if apart else 1
-    program = Program(normal, pool)
+    program = _program(normal, pool)
     z, inverse = -1, None
     if precond is not None:
         precond.set(0.0, lam)
@@ -1134,7 +1176,7 @@ def cg(
         system.inverse = ctypes.pointer(inverse.struct())
     args = (x.numel(), started, tol, iters, max(check, 1))
     try:
-        _launch("cg", pool, ctypes.byref(system), *args)
+        launch("cg", pool, system, *args)
     finally:
         if apart:
             _settle(device)
@@ -1157,7 +1199,7 @@ def lanczos(normal, r: torch.Tensor, iters: int) -> float:
 
 
 def fista(
-    normal, b, prior, x0, steps, tol, check, pqr, monitor
+    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=_run
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
     in turn, the coefficients of a wavelet prior.  A prior that is called back
@@ -1166,7 +1208,7 @@ def fista(
     b = b.contiguous()
     pool = Pool([x, torch.empty_like(x), x, b])
     room = _shares(prior, pool, x)
-    program = Program(normal, pool)
+    program = _program(normal, pool)
     started = x0 is not None
     turns = len(steps) + 1
     g = ProxStep(prior, b.shape, pool, turns, not started, room)
@@ -1182,7 +1224,7 @@ def fista(
         int(started),
         0,
     )
-    done = _launch("fista", pool, ctypes.byref(run))
+    done = launch("fista", pool, run)
     return pool.buffers[run.result], done
 
 
@@ -1231,6 +1273,7 @@ def admm(
     device=None,
     apart=0,
     places=None,
+    launch=_run,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
     With ``image_only`` the priors are not applied after the last solve.
@@ -1296,7 +1339,7 @@ def admm(
     hz = hu = fresh = -1
     if balance.wanted:
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
-    N = Program(normal, pool) if places is None else None
+    N = _program(normal, pool) if places is None else None
     splits, steps, pairs, duals = [], [], [], []
     if not (balance.wanted and linear):  # or G x waits there for its residual
         pool.spare = room
@@ -1362,7 +1405,7 @@ def admm(
         *(int(hogwild), int(image_only), int("x" in away), 0, 0.0, 0),
     )
     try:
-        _launch("admm", pool, ctypes.byref(run))
+        launch("admm", pool, run)
     finally:
         if away or b.device != device:
             _settle(device)

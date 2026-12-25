@@ -157,13 +157,16 @@ def test_the_frames_share_the_maps(solver, places, monkeypatch):
             return mr.fista(A.N, b, prior, x0=x0, step=0.9, iters=7, tol=1e-9)
         return mr.admm(A.N, b, prior, x0=x0, rho=0.5, iters=4, cg_iters=5)
 
-    filled = []
-    fill = mr._layout.Flat.fill
-    monkeypatch.setattr(
-        mr._layout.Flat, "fill", lambda *a: (filled.append(a[2]), fill(*a))[1]
-    )
+    seen = []
+    run = mr._each.solve
+
+    def watched(parts, solver, make, stack, *rest):
+        seen.append((parts.size, parts.count, len(stack)))
+        return run(parts, solver, make, stack, *rest)
+
+    monkeypatch.setattr(mr._each, "solve", watched)
     got = solve(b, 0.5 * x)
-    # 12 places, 3 at a time, once for all the frames; PyTorch records by default.
-    assert len(filled) == (4 if places == "3" else 0)
+    # 12 places, 3 at a time, once for all the frames.
+    assert seen == ([(3, 12, len(b))] if places == "3" else [])
     want = torch.stack([solve(one, 0.5 * at) for one, at in zip(b, x, strict=True)])
     assert _far(got, want) < 1e-5

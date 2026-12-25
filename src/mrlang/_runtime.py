@@ -413,6 +413,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("lanczos", f64, [ptr, i64, i64]),
                 ("fista", i64, [ptr]),
                 ("admm", i64, [ptr]),
+                ("each", i64, [ptr]),
                 ("gauss_newton", i64, [ptr]),
                 ("layer", i64, [ptr]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
