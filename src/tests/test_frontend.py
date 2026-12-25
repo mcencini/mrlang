@@ -2274,8 +2274,6 @@ def test_gradients_of_maps_and_weights_keep_the_merged_step(
     too short to keep what the first pass has made."""
     from mrlang import _nufft, _stream
 
-    if device == "cpu" and not _nufft.nufft_library("cpu").mrlang_fused:
-        pytest.skip("the library is older")
     if lean:
         monkeypatch.setattr(_stream, "available", lambda _: 0)
     monkeypatch.setattr(_nufft.NUFFT, "_plain", None)  # nothing goes by coil images
@@ -2430,10 +2428,9 @@ def test_a_processor_convolves_at_once_within_half_of_the_budget(rank):
     """Frequency sets one after another hold as much on a processor and take four
     times as long; beyond half of the budget the samples are gridded."""
     from mrlang import _runtime
-    from mrlang._call import extension
 
-    if _runtime.cpu_lines() is None or not hasattr(extension(), "gridded_on_host"):
-        pytest.skip("the libraries are not there")
+    if _runtime.cpu_lines() is None:
+        pytest.skip("the library is not there")
     g = torch.Generator().manual_seed(8)
     n, frames = 64, 8
     maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g)
@@ -2464,10 +2461,6 @@ def test_a_processor_convolves_at_once_within_half_of_the_budget(rank):
 @pytest.mark.parametrize("rank", [0, 3])
 def test_a_volume_with_few_samples_is_gridded(rank):
     """By the predicted time, unless asked; and about as exact."""
-    from mrlang._call import extension
-
-    if not hasattr(extension(), "gridded_on_host"):
-        pytest.skip("the library is older")
     g = torch.Generator().manual_seed(6)
     n, coils, frames = 32, 2, 8
     maps = torch.randn(coils, n, n, n, dtype=torch.complex64, generator=g)
@@ -3639,8 +3632,8 @@ def test_a_plan_pointed_at_another_trajectory():
     A, B = mr.NUFFT(first, (3, *spatial)), mr.NUFFT(second, (3, *spatial))
     fresh = mr.NUFFT(second, (3, *spatial))
     want, back = fresh(x), fresh.H(y)
-    A(x), A.H(y)  # makes the plan (older libraries: one a direction)
-    assert B._points.take(A._points) in (1, 2)
+    A(x), A.H(y)  # makes the plan
+    assert B._points.take(A._points) == 1
     assert rel(B(x), want) < 1e-6 and rel(B.H(y), back) < 1e-6
     # A makes its own again, and nothing is handed to one that has plans.
     assert rel(A(x), mr.NUFFT(first, (3, *spatial))(x)) < 1e-6
@@ -4372,12 +4365,9 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
     """Of the slabs of an adjoint or a normal only the first writes; the others
     are told to add, and only in their last step.  Without the ``library`` the
     transforms are plain ones, as for a card."""
-    from mrlang import _apply, _runtime
+    from mrlang import _apply
     from mrlang._nufft import _Points
 
-    lib = _runtime.nufft_library("cpu")
-    if library and not lib.mrlang_fused:
-        pytest.skip("a library from before it took coil maps")
     torch.manual_seed(0)
     traj = torch.rand(5, 60, 3) * 8 - 4
     maps = torch.randn(coils, 8, 8, 8, dtype=torch.complex64)
@@ -4393,7 +4383,6 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
         told.append((adjoint, given[-1]))
         (real if library else _as_on_card)(self, adjoint, *given)
 
-    monkeypatch.setattr(lib, "mrlang_fused", True)
     monkeypatch.setattr(_Points, "transform", transform)
     slabs, rank = coils // slab, 2 if ranked else 1
     for op, given, wanted in ((A.H, y, want[0]), (A.H @ A, x, want[1])):
@@ -4415,10 +4404,6 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
 def test_library_applies_maps_weights_and_scale(shape, weighted):
     """The CPU's transform with coil maps against its plain one, over more than
     one block of the products and written to or added."""
-    from mrlang import _runtime
-
-    if not _runtime.nufft_library("cpu").mrlang_fused:
-        pytest.skip("a library from before it took coil maps")
     torch.manual_seed(1)
     coils, count = 3, 9000
     traj = (torch.rand(count, len(shape)) - 0.5) * shape[0]

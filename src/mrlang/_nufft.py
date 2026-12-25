@@ -234,8 +234,8 @@ class _Points:
         """Take the plans of ``other``, pointed at these samples: the number
         handed over, 0 where the two are not made alike (bartorch's
         ``side_retarget``, src/csrc/substitute/nufft_finufft.c)."""
-        take = getattr(self.lib, f"mrlang_{self.kind}_nufft_take", None)
-        if take is None or other.lib is not self.lib:
+        take = getattr(self.lib, f"mrlang_{self.kind}_nufft_take")
+        if other.lib is not self.lib:
             return 0
         if self.kind == "cuda":
             with torch.cuda.device(self.device):
@@ -1029,7 +1029,6 @@ class NUFFT(LinearOperator):
         if (
             self.asked != "auto"
             or len(self.spatial) < 3
-            or not hasattr(extension(), "gridded_on_host")  # an older library
             or "_stack_plane" in self.__dict__
             or self._part is not None
             or self._stream_sets is not None
@@ -2349,8 +2348,6 @@ class _SenseNUFFT(LinearOperator):
             or tuple(w.shape) != maps
             or tuple(mult.ishape) != tuple(image)
         ):
-            return None
-        if device.type == "cpu" and not nufft_library("cpu").mrlang_fused:
             return None
         return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
 

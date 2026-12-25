@@ -241,15 +241,6 @@ def _at(t):
     return None if t is None else t.data_ptr()
 
 
-def _takes_kernels(kind: str) -> bool:
-    """Whether the module, if there is one, makes coil maps from kernels."""
-    from ._runtime import rigid_library
-
-    lib = rigid_library(kind)
-    version = None if lib is None else getattr(lib, f"mrlang_{kind}_rigid_version", int)
-    return version is None or version() >= 3
-
-
 def _entry(device: torch.device):
     """The module's entry for a device, the transform it calls, and whether it
     works as on a card: with room of its caller's."""
@@ -1343,13 +1334,6 @@ class ShotSense:
             raise ValueError(f"coils move with the scanner or object, not {coil_frame}")
         if kernels is not False or isinstance(maps, CoilKernels):
             maps = read_maps(maps, kernels, image_shape)
-        by_lines = coil_frame == "scanner" and traj is None
-        if isinstance(maps, KernelMaps) and by_lines:
-            if not _takes_kernels(maps.device.type):
-                raise RuntimeError(
-                    "the mrlang module for rigid motion is older than coil maps as "
-                    "kernels: run tools/build_modules.py --only rigid"
-                )
         if maps.dim() != 4:
             raise ValueError(f"maps are (coils, z, y, x), not {tuple(maps.shape)}")
         if sum(given is not None for given in (masks, positions, traj)) != 1:

@@ -244,15 +244,12 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
                 ctypes.cast(shared.mrlang_cpu_fft_strided_f32, ctypes.c_void_p),
                 ctypes.cast(shared.mrlang_cpu_fft_strided_f64, ctypes.c_void_p),
             )
-            # Transforms of an image times coil maps: absent from older builds.
-            lib.mrlang_fused = hasattr(lib, "mrlang_cpu_nufft_sense")
-            if lib.mrlang_fused:
-                sense = lib.mrlang_cpu_nufft_sense
-                sense.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-                lib.mrlang_cpu_nufft_set_memory(
-                    ctypes.cast(shared.mrlang_take, ctypes.c_void_p),
-                    ctypes.cast(shared.mrlang_give, ctypes.c_void_p),
-                )
+            sense = lib.mrlang_cpu_nufft_sense
+            sense.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.mrlang_cpu_nufft_set_memory(
+                ctypes.cast(shared.mrlang_take, ctypes.c_void_p),
+                ctypes.cast(shared.mrlang_give, ctypes.c_void_p),
+            )
         pre = f"mrlang_{kind}_nufft_"
         getattr(lib, pre + "last_error").restype = ctypes.c_char_p
         create = getattr(lib, pre + "create")
@@ -283,10 +280,9 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
         getattr(lib, pre + "destroy").restype = None
-        take = getattr(lib, pre + "take", None)  # absent from older builds
-        if take is not None:
-            take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
-            take.restype = ctypes.c_int
+        take = getattr(lib, pre + "take")
+        take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
+        take.restype = ctypes.c_int
         getattr(lib, pre + "apply").argtypes = (
             [ctypes.c_void_p, ctypes.c_void_p]
             if kind == "cuda"
@@ -362,9 +358,8 @@ def wavelet_library(kind: str) -> ctypes.CDLL | None:
                 ctypes.c_int,
                 ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
             ]
-            # Its lines are compiled with the kernels; a module built before that
-            # has its own.
-            if kind == "cpu" and hasattr(lib, "mrlang_cpu_wavelet_lines"):
+            # Its lines are compiled with the kernels.
+            if kind == "cpu":
                 kernels = next(iter(_libraries("cpu", False)), None)
                 if not hasattr(kernels, WAVELET_NAMES[0]):
                     lib = None
@@ -588,7 +583,8 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 def series_library(kind: str) -> ctypes.CDLL | None:
     """A model's derivative seen by unknown coils (runtime/series.h)."""
     lib = _module("series", kind, [ctypes.c_void_p] * 5)
-    if (run := getattr(lib, f"mrlang_{kind}_few_samples", None)) is not None:
+    if lib is not None:
+        run = getattr(lib, f"mrlang_{kind}_few_samples")
         run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
         run.restype = ctypes.c_int64
     return lib
