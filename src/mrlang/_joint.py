@@ -24,6 +24,7 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import _Block, hstack
+from ._apply import _run
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._precond import Voxelwise, WithinVoxels
@@ -892,13 +893,18 @@ class _FramedNormal(LinearOperator):
 
 
 class _CoilByCoil(LinearOperator):
-    """``J^H E^H E J`` of :class:`FrameByFrame` one coil and one image at a time,
-    for volumes: beside the unknowns it holds a coil's map, its change, an image
-    there and back and the sums, whatever the number of coils; and the series ``s``
+    """``J^H E^H E J`` of :class:`FrameByFrame` one coil and a few images at a time,
+    for volumes: beside the unknowns it holds a coil's map, its change, these images
+    and one more, and the sums, whatever the number of coils; and the series ``s``
     with its derivative ``w`` where the kernels cannot make them (`Factors`)."""
 
     _native = True
-    _label = "a coil and an image at a time"
+    _label = "a coil and some images at a time"
+
+    #: Images that a pass over the voxels takes together.  On a card it is as quick
+    #: as the memory, and most of what it reads is the same for all images; each
+    #: holds one more.
+    TOGETHER = {"cpu": 1, "cuda": 4}
 
     def __init__(self, step: FrameByFrame, x, s, w, real: LinearOperator) -> None:
         G = step.G
@@ -911,38 +917,68 @@ class _CoilByCoil(LinearOperator):
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
         self.density = step.density
+        kind = x.device.type
+        served = hasattr(series_library(kind), f"mrlang_{kind}_series_together")
+        self.together = self.TOGETHER.get(kind, 1) if served else 0
         self.ishape = self.oshape = step.shape
 
     @property
     def H(self) -> LinearOperator:
         return self
 
-    def _pass(self, t: int, s, S, gather: bool, x, y) -> None:
+    def _pass(self, t: int, s, S, gather: bool, x, u, scale=1.0) -> None:
+        """Between the maps ``x`` and the images ``u`` from ``t`` on.  ``s``: their
+        signals, or the amplitude of `Halves`."""
         run, stream = _series_pass(S.device)
         at, real = _series_at(s, self.w, t)
-        numbers = 1.0, self.maps, 1, 1, S.numel(), real, gather
+        way = gather | (4 if s is not None and s.dim() == len(S.shape) - 1 else 0)
+        numbers = scale, self.maps, 1, len(u), S.numel(), real, way
         seen = Seen(S.data_ptr(), *at, *numbers)
-        if run(x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen), *stream):
+        there = (u, x) if gather else (x, u)
+        ends = there[0].data_ptr(), None, there[1].data_ptr(), None
+        if run(*ends, ctypes.byref(seen), *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
+
+    def _signals(self, t: int, count: int):
+        """What the pass is told of ``count`` signals from ``t`` on."""
+        if self.s is None or torch.is_tensor(self.s):
+            return None if self.s is None else self.s[t : t + count]
+        if self.s.rest is None and self.together > 0:
+            return self.s.amplitude
+        return torch.stack([self.s[i] for i in range(t, t + count)])
 
     def _sum(self, z: torch.Tensor, change, y=None):
         """``J^H E^H (E J - y)`` for the maps' part of ``z`` and the coils'
         ``change``, their blocks of k-space."""
-        spatial = self.ishape[1:]
+        spatial, terms = self.ishape[1:], self.terms
         out = torch.zeros_like(z)
         blocks = torch.empty_like(change)
-        u = z.new_empty((1, *spatial))
+        # The gradient holds the data's part, too, and is made only once a step.
+        most = 1 if y is not None else max(self.together, 1)
+        # An image encoded is written where the one before it was.
+        room = z.new_empty((most + 1, *spatial))
+        groups = []
+        for t, (a, _) in enumerate(terms):
+            if groups and groups[-1][1] < most and abs(terms[t - 1][0]) == abs(a):
+                groups[-1][1] += 1
+            else:
+                groups.append([t, 1])
         for c in range(len(change)):
             S = self.there(self.at[c : c + 1]).resolve_conj().contiguous()
             z[self.maps :] = self.there(change[c : c + 1]) if y is None else S
             out[self.maps :] = 0
-            for t, (a, A) in enumerate(self.terms):
-                s = None if self.s is None else self.s[t]
-                self._pass(t, s, S, False, z, u)
-                r = A.N(u).mul_(abs(a) ** 2)
-                if y is not None:
-                    r.add_(A.H(y[c : c + 1, t].contiguous()), alpha=-a)
-                self._pass(t, s, S, True, r, out)
+            for t, count in groups:
+                s = self._signals(t, count)
+                self._pass(t, s, S, False, z, room[1 : count + 1])
+                for i, (a, A) in enumerate(terms[t : t + count]):
+                    to = room[i : i + 1]
+                    r = _run(A.N, room[i + 1 : i + 2], out=to)
+                    if y is not None:
+                        r = r - A.H(y[c : c + 1, t].contiguous()) / a.conjugate()
+                    if r.data_ptr() != to.data_ptr():
+                        to.copy_(r)
+                scale = abs(terms[t][0]) ** 2
+                self._pass(t, s, S, True, out, room[:count], scale)
             blocks[c : c + 1] = self.back(out[self.maps :])
         done = z  # its memory
         done[: self.maps] = self.real.H(out[: self.maps].contiguous())
