@@ -153,18 +153,18 @@ def test_a_thread_of_a_card_keeps_several_sums():
     assert "linalg.generic" not in out and "vector" not in out
 
 
-def test_a_matrix_along_the_last_axis_is_turned_once_for_a_card():
+def test_a_matrix_along_the_last_axis_is_packed_once_for_a_card():
     card = "--mri-lower-matrix=card=true"
     ahead = lowered(2, "tensor<?x?xf32>", factor=True, step=card)
     assert ahead.count("memref.alloc") == ahead.count("scf.parallel") - 1 == 1
-    back = lowered(2, "tensor<?x?xf32>", step=card)  # lies that way already
-    assert "memref.alloc" not in back and back.count("scf.parallel") == 1
+    back = lowered(2, "tensor<?x?xf32>", step=card)
+    assert back.count("memref.alloc(") == 1 and back.count("scf.parallel") == 2
 
 
 def test_a_thread_of_a_card_may_keep_several_sums_of_each_line():
     card = "--mri-lower-matrix=card=true sums=4 along=4"
     out = lowered(2, "tensor<?x?xf32>", step=card)
-    # Four lines' data and four real entries a term, for 32 products.
+    # Four lines' data and four real entries a term in one read, for 32 products.
     loop = out[out.index("scf.for") :]
     loop = loop[: loop.index("scf.yield")]
-    assert loop.count("memref.load") == 8 and loop.count("arith.mulf") == 32
+    assert loop.count("memref.load") == 5 and loop.count("arith.mulf") == 32
