@@ -2206,8 +2206,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "to, coils, count, items, s);\n#else\n";
     }
     if (rows)
-      os << "\tif ((count > MRLANG_LINES_MOST) || (shared_of(r.P[" << d - 1
-         << "], (unsigned)count) > MRLANG_LINES_SHARED))\n\t\treturn 1;\n\n";
+      os << "\tif (!rows_fit(r.P[" << d - 1 << "], count))\n\t\treturn 1;\n\n";
     // The passes along the inner axes go a slab of the first axis at a
     // time, so the volume between them is a slab's: the largest of what a
     // kernel held (A40, 192^3, rank 4: 864 MiB of 3.1 GiB).

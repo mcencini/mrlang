@@ -25,6 +25,7 @@
  */
 #pragma once
 
+#include "fits.h"
 #include "transform.h"
 
 #include <type_traits>
@@ -87,47 +88,11 @@ MRLANG_DEVICE cplx pair_of(const __nv_bfloat16* w, size_t i)
 	return v;
 }
 
-/* The most coefficients a matrix in the innermost pass couples. */
-#define MRLANG_LINES_MOST 16
-
 /* The neighbours a processor takes through that matrix together. */
 #define MRLANG_LINES_RUN 64
 
-/* What a block may hold in shared memory on every card. */
-#define MRLANG_LINES_SHARED (48 * 1024)
-
 /* The table of exp(-2 pi i k / P), k < P, where the kernels run. */
 const cplx* twiddles(unsigned P);
-
-/* Lines of P side by side in a block: as many of 16, 8 or 4 as fit beside
- * the table (octet.cu's rule), or 0 where not even four do. */
-inline unsigned tile_of(unsigned P)
-{
-#ifdef MRLANG_LINES_LIBRARY
-	(void)P;
-	return 16;	/* panels are sized by the cache, below */
-#endif
-	for (unsigned T = 16; T >= 4; T /= 2)
-		if (sizeof(cplx) * P * (T + 2) <= MRLANG_LINES_SHARED)
-			return T;
-
-	return 0;
-}
-
-inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T + 2); }
-
-/* The same for the innermost axis, whose lines are contiguous: a block may
- * hold one or two of them and still read whole lines of memory.  A readout is
- * often the long axis (wave encoding at three times 512), and it is here. */
-inline unsigned row_tile_of(unsigned P)
-{
-	const unsigned T = tile_of(P);
-
-	if (0 != T)
-		return T;
-
-	return (shared_of(P, 2) <= MRLANG_LINES_SHARED) ? 2 : (shared_of(P, 1) <= MRLANG_LINES_SHARED) ? 1 : 0;
-}
 
 /* What a card may want different, set without a rebuild
  * (mrlang_lines_tune): threads to a block, lines to a block in the passes
@@ -976,12 +941,6 @@ namespace mrlang_lines {
 
 namespace dx {
 
-/* The lengths compiled: MRLANG_LINES_DX_SIZES(X) names them, by default the
- * one of MRLANG_LINES_DX.  A kernel whose passes are all among them runs. */
-#ifndef MRLANG_LINES_DX_SIZES
-#define MRLANG_LINES_DX_SIZES(X) X(MRLANG_LINES_DX)
-#endif
-
 template <unsigned P, cufftdx::fft_direction D, unsigned F>
 using FFT1 = decltype(cufftdx::Size<P>() + cufftdx::Precision<float>() + cufftdx::Type<cufftdx::fft_type::c2c>()
 		+ cufftdx::Direction<D>() + cufftdx::FFTsPerBlock<F>() + cufftdx::SM<MRLANG_LINES_SM>() + cufftdx::Block());
@@ -1192,10 +1151,6 @@ __global__ void __launch_bounds__(Shape<P>::RF::max_threads_per_block) inner(cpl
  * shared memory only for the matrix, which runs through the function as it
  * lies in memory, transformed back in registers and stored once.  The rank
  * is compiled in (MRLANG_LINES_DX_RANK), as there. */
-#ifndef MRLANG_LINES_DX_RANK
-#define MRLANG_LINES_DX_RANK 4
-#endif
-
 constexpr unsigned R = MRLANG_LINES_DX_RANK;
 
 template <unsigned P>
