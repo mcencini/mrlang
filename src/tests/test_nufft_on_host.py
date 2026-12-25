@@ -350,7 +350,8 @@ class Library:
         return self.there
 
     def mrlang_cuda_nufft_plan(self, handle, room, stream):
-        self.plans, self.there = self.plans + 1, True
+        if room is not None:  # without, it only says how much a transform needs
+            self.plans, self.there = self.plans + 1, True
         return 0
 
     def mrlang_cuda_nufft_release(self, handle):

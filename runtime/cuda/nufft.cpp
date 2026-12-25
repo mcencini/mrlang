@@ -35,6 +35,7 @@ struct Handle {
   int max_batch;
   MrlangPlaces places;
   cufinufftf_plan plan = nullptr;
+  bool sorted = false;
   std::mutex lock;
 };
 
@@ -74,6 +75,7 @@ static void drop(Handle *h) {
   if (h->plan)
     cufinufftf_destroy(h->plan);
   h->plan = nullptr;
+  h->sorted = false;
 }
 
 // Sorts the samples; `room` is dim x count floats on the card.
@@ -121,15 +123,18 @@ int mrlang_cuda_nufft_take(void *to_handle, void *from_handle, float *room, void
               to->device == from->device && to->max_batch == from->max_batch;
   for (int i = 0; i < 3; ++i)
     same = same && to->modes[i] == from->modes[i];
-  if (!same || to->plan || !from->plan)
+  if (!same || to->sorted || !from->sorted)
     return 0;
+  drop(to);
   cufinufftf_plan plan = from->plan;
   from->plan = nullptr;
+  from->sorted = false;
   if (sort(plan, *to, room, stream)) {
     cufinufftf_destroy(plan);
     return 0;
   }
   to->plan = plan;
+  to->sorted = true;
   return 1;
 }
 
@@ -176,7 +181,7 @@ void mrlang_cuda_nufft_destroy(void *handle) {
 
 // The plan.  Of type 1: its samples are sorted into the
 // blocks they are spread in, an order that reading the grid takes as well.
-static int make(Handle *h, float *room, void *stream) {
+static int make(Handle *h) {
   cufinufft_opts opts;
   cufinufft_default_opts(&opts);
   opts.gpu_device_id = h->device;
@@ -202,34 +207,38 @@ static int make(Handle *h, float *room, void *stream) {
     last_error = "cuFINUFFT could not make a plan (error " + std::to_string(ret) + ")";
     return ret;
   }
-  ret = sort(plan, *h, room, stream);
-  if (ret) {
-    cufinufftf_destroy(plan);
-    return ret;
-  }
   h->plan = plan;
   return 0;
 }
 
 extern "C" {
 
-// Whether there is a plan.
+// Whether there is a plan, with its samples sorted.
 __attribute__((visibility("default")))
 int mrlang_cuda_nufft_planned(void *handle) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  return h->plan != nullptr;
+  return h->sorted;
 }
 
-// Makes the plan if there is none.  `room` is dim x count floats on the card; the
-// caller must keep it as long as the plan where this returns 1, and not where 0;
-// -1 for an error.
+// Makes the plan if there is none, and with `room` sorts the samples if they are not.
+// Without, the plan can say how much room a transform needs (`mrlang_cuda_nufft_room`),
+// so that the coordinates lie where the fine grid comes to lie.  `room` is dim x count
+// floats on the card; the caller must keep it as long as the plan where this returns 1,
+// and not where 0; -1 for an error.
 __attribute__((visibility("default")))
 int mrlang_cuda_nufft_plan(void *handle, float *room, void *stream) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  if (!h->plan && make(h, room, stream))
+  if (!h->plan && make(h))
     return -1;
+  if (room && !h->sorted) {
+    if (sort(h->plan, *h, room, stream)) {
+      drop(h);
+      return -1;
+    }
+    h->sorted = true;
+  }
   return mrlang_sense_keeps(h->plan);
 }
 
@@ -255,7 +264,7 @@ __attribute__((visibility("default")))
 int mrlang_cuda_nufft_apply(void *handle, const MrlangTransform *how) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  if (!h->plan) {
+  if (!h->sorted) {
     last_error = "no plan was made (mrlang_cuda_nufft_plan)";
     return 1;
   }

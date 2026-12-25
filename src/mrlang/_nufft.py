@@ -178,29 +178,48 @@ class _Points:
             return
         with torch.cuda.device(self.device):
             how.stream = torch.cuda.current_stream().cuda_stream
-            self._plan(how.stream)
-            size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
-            if size < 0:
-                raise RuntimeError(self._error().decode())
             # The fine grid, and what cuFFT works in: PyTorch's memory, so that
             # it serves other steps between two transforms and is in its counts.
-            room = torch.empty(size, dtype=torch.uint8, device=self.device)
+            room = self._plan(how)
+            size = self._size(how)  # more, now that the samples are counted
+            if room is None or room.numel() < size:
+                room = torch.empty(size, dtype=torch.uint8, device=self.device)
             how.room = room.data_ptr()
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
 
-    def _plan(self, stream) -> None:
-        """The samples in order, if they are not or have moved since."""
+    def _size(self, how: _Transform) -> int:
+        size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
+        if size < 0:
+            raise RuntimeError(self._error().decode())
+        return size
+
+    def _plan(self, how: _Transform) -> torch.Tensor | None:
+        """The samples in order, if they are not or have moved since: the room they
+        were sorted in, where the transform can go on with it."""
         if self.version != self.places._version:
             self.release()
             self.version = self.places._version
         if self.lib.mrlang_cuda_nufft_planned(self.handle):
-            return
-        room = self._room()
-        kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room.data_ptr(), stream)
-        if kept < 0:
-            raise RuntimeError(self._error().decode())
-        self.radians = room if kept else None
+            return None
+
+        def plan(room):
+            kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room, how.stream)
+            if kept < 0:
+                raise RuntimeError(self._error().decode())
+            return bool(kept)
+
+        if plan(None):
+            self.radians = self._room()
+            plan(self.radians.data_ptr())
+            return None
+        # The coordinates lie where the fine grid comes to lie: beside it they were
+        # the peak (12 bytes a sample).
+        self.radians = None
+        size = max(self._size(how), 4 * self.places.numel())
+        room = torch.empty(size, dtype=torch.uint8, device=self.device)
+        plan(room.data_ptr())
+        return room
 
     def _room(self) -> torch.Tensor:
         """For the coordinates as cuFINUFFT sorts them, an axis after the other."""
