@@ -423,7 +423,7 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
   auto wtype = cast<RankedTensorType>(op.getWeights().getType());
   Type elem = target.getElementType();
   unsigned rank = target.getRank(), axis = op.getAxis();
-  unsigned trail = wtype.getRank() - 2;
+  unsigned over = op.getOver(), trail = wtype.getRank() - 2 - over;
   AffineExpr extra = b.getAffineDimExpr(rank);
 
   SmallVector<AffineExpr> xexprs, wexprs, oexprs;
@@ -431,6 +431,8 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
     xexprs.push_back(d == axis ? extra : b.getAffineDimExpr(d));
     oexprs.push_back(b.getAffineDimExpr(d));
   }
+  for (unsigned h = 0; h < over; ++h)
+    wexprs.push_back(b.getAffineDimExpr(axis - over + h));
   // Forward: w[out, in, ..]; adjoint: conj(w[in, out, ..]).
   wexprs.push_back(adjoint ? extra : b.getAffineDimExpr(axis));
   wexprs.push_back(adjoint ? b.getAffineDimExpr(axis) : extra);
@@ -441,7 +443,8 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
   AffineMap omap = AffineMap::get(rank + 1, 0, oexprs, b.getContext());
 
   SmallVector<OpFoldResult> sizes(x.sizes.begin(), x.sizes.end());
-  sizes[axis] = tensor::getMixedSize(b, loc, op.getWeights(), adjoint ? 1 : 0);
+  sizes[axis] =
+      tensor::getMixedSize(b, loc, op.getWeights(), over + (adjoint ? 1 : 0));
   refine(b, sizes, target);
   Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
   // Not filled: the first term of each sum starts it (firstOrSum).
@@ -458,6 +461,8 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
         j->setAttr("mri.matrix", nb.getI64IntegerAttr(axis));
         if (adjoint)
           j->setAttr("mri.adjoint", nb.getUnitAttr());
+        if (over)
+          j->setAttr("mri.over", nb.getI64IntegerAttr(over));
         nb.create<linalg::YieldOp>(
             l, emitSum(nb, l, firstOrSum(nb, l, j, args[2], elem), term, elem));
       });
