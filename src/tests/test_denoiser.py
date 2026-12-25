@@ -1204,3 +1204,26 @@ def test_sums_of_gradients_go_where_they_are_told():
     for total, home, w in zip(totals, given, want, strict=True):
         assert total is home
         torch.testing.assert_close(total, 2 * w)
+
+
+@pytest.mark.parametrize(
+    "best, spare, count",
+    [(8, 1200, 8), (8, 420, 5), (1, 1200, 6), (8, 40, 1), (16, 5000, 11)],
+)
+def test_patches_together_in_a_gradient(monkeypatch, best, spare, count):
+    """A program that holds 5 GB, patches of 100 MiB each; without a timing they take
+    a tenth of what is held, with one a fifth, and never the headroom."""
+    from mrlang import _stream
+
+    mib = 1 << 20
+    D = mr.Denoiser(nn.Identity(), 4, spatial=2, device="cpu")
+    D.device = torch.device("cuda", 0)
+    job = object.__new__(_denoiser._Job)
+    job.owner, job.shape = D, (2, 4, 4)
+    D._pace[job.shape] = pace = _denoiser._Pace([])
+    pace.best = pace.best._replace(batch=best)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _: 5120 * mib)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _: 5120 * mib)
+    monkeypatch.setattr(_stream, "spare", lambda _: spare * mib)
+    monkeypatch.setattr(_stream, "budget", lambda _: 6000 * mib)
+    assert job._recorded_at_once(500 * mib, 100 * mib) == count
