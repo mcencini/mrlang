@@ -18,8 +18,10 @@ from collections.abc import Sequence
 import torch
 
 from . import _linop
+from ._autograd import live
 from ._linop import (
     FFT,
+    Diagonal,
     LinearOperator,
     Mix,
     Multiply,
@@ -28,6 +30,7 @@ from ._linop import (
     _Adjoint,
     _coil_energy,
     _gram,
+    _once,
     as_given,
 )
 from ._runtime import rewrite_library
@@ -44,8 +47,9 @@ ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
 BANDS, MOVED, EVEN = 16, 1, 2
-PLANES, ITEMS, ALONG_AXES = 32, 64, 131072
+PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
+JOINED = 19
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -110,6 +114,56 @@ class _Names:
             id(g.__dict__.get("_pair", g.__dict__)), (len(self.known), own)
         )
         return name, adjoint != (own != first), 0
+
+
+def _equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether they hold the same values, seen from a few where they do not."""
+    return torch.equal(a[..., :1], b[..., :1]) and torch.equal(a, b)
+
+
+class _Held(_Names):
+    """Names for the terms of a sum, where pointwise weights are one operator if they
+    are one array, or coil maps with the same values: two encodings may have copied
+    what they were given.  And the forms of weights that can be added up."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms = {("pointwise",): 0}
+        self.maps: list[tuple[tuple, torch.Tensor]] = []
+
+    def __call__(self, f: LinearOperator) -> tuple[int, bool, int]:
+        g, adjoint = _plain(f)
+        if not isinstance(g, Multiply) or f._unitary() is not None:
+            return super().__call__(f)
+        w = as_given(g)
+        like = w.shape, w.dtype, w.device, g.ishape, g.oshape, g.pairs
+        # Of two copies one may be learned, or written into later.
+        apart = live(g) or getattr(g, "_rewritten", False)
+        key = Multiply, w.data_ptr(), w.stride(), *like, apart
+        if g.ishape != g.oshape and key not in self.known and not apart:
+            for other, have in self.maps:
+                if other[3:] == key[3:] and _equal(have, w):
+                    key = other
+                    break
+            else:
+                self.maps.append((key, w))
+        return self.known.setdefault(key, (len(self.known),))[0], adjoint, 0
+
+    def form(self, f: LinearOperator) -> int | None:
+        """A number for the form of ``f``'s weights, 0 for pointwise ones, where they
+        are real, or packed Hermitian matrices, and stay as they are."""
+        g, _ = _plain(f)
+        if not isinstance(g, Multiply | Mix) or getattr(g, "_rewritten", False):
+            return None
+        if g.ishape != g.oshape or live(g):
+            return None
+        w = as_given(g)
+        if isinstance(g, Multiply):
+            return None if g.pairs or w.is_complex() else 0
+        if not g.packed or g.places is not None:
+            return None
+        key = g.axis, w.shape, w.is_complex()
+        return self.forms.setdefault(key, len(self.forms))
 
 
 def _described(
@@ -375,8 +429,15 @@ def added(
     front.  And the blocks they are, where one of blocks was all there was."""
     from ._algebra import Identity, _Block, _Scale
 
-    names, leaves, blocks = _Names(), [], None
+    names, leaves, blocks = _Held(), [], None
     words: list[int] = []
+
+    def opaque(f) -> list[int]:
+        row = _factor(f, names(f), known=False)
+        if row[0] == OPAQUE and (form := names.form(f)) is not None:
+            row[3] |= SUMMABLE
+            row[7] = form
+        return row
 
     def row(kind: int, value, op, flags: int = 0) -> None:
         z = complex(value)
@@ -399,7 +460,7 @@ def added(
             blocks = op
             for a, t in op.terms:
                 row(TERM, a, t)
-                words.extend(_factor(t, names(t), known=False))
+                words.extend(opaque(t))
                 leaves.append(t)
             row(CLOSE, 0, op)
         else:
@@ -411,15 +472,59 @@ def added(
                 elif isinstance(f, _Scale):
                     row(SCALE, f.value, f)
                 else:
-                    words.extend(_factor(f, names(f), known=False))
+                    words.extend(opaque(f))
     room = _answer((len(words) // 10, TOTAL, *words))
     if room[1] == NOTHING:
         return [], None
-    found = [
-        (complex(_number(room[i + 1]), _number(room[i + 2])), leaves[room[i + 4]])
-        for i in range(4, len(room), 2 * ANSWER)
-    ]
+    rows = iter([tuple(room[i : i + ANSWER]) for i in range(4, len(room), ANSWER)])
+    found = []
+    for _, re, im in rows:
+        value = complex(_number(re), _number(im))
+        what, k, _ = next(rows)
+        if what == JOINED:
+            runs = [(next(rows), next(rows)[1], next(rows)[1:]) for _ in range(k)]
+            of = [(_number(a[1]), leaves[leaf], run) for a, leaf, run in runs]
+            found.append((value, _joined(of)))
+        else:
+            found.append((value, leaves[k]))
     return found, blocks
+
+
+def _joined(
+    terms: Sequence[tuple[float, LinearOperator, Sequence[int]]],
+) -> LinearOperator:
+    """The first of ``terms`` with the sum of all their weights in place of its own:
+    each with its number and the run of its factors, which one and how many, that
+    are weights."""
+    from ._algebra import _unscaled
+
+    each = [
+        (a, _unscaled(op)[1]._factors()[at : at + count])
+        for a, op, (at, count) in terms
+    ]
+    like = next(_plain(run[0])[0] for _, run in each if run)
+    total, narrow = None, True
+    for a, run in each:
+        one = None
+        for f in run:
+            w = as_given(_plain(f)[0])
+            narrow = narrow and w.dtype == torch.bfloat16
+            w = _once(w if w.is_complex() else w.float())
+            one = w if one is None else one * w
+        if one is None:
+            one = torch.ones((), device=as_given(like).device)
+        total = a * one if total is None else total + a * one
+    storage = torch.bfloat16 if narrow else None
+    if isinstance(like, Mix):
+        shape = as_given(like).shape
+        middle = Mix(
+            total.expand(shape), like.ishape, like.axis, storage=storage, packed=True
+        )
+    else:
+        middle = Diagonal(total, like.ishape, storage=storage)
+    _, op, (at, count) = terms[0]
+    factors = _unscaled(op)[1]._factors()
+    return _linop._simplest([*factors[:at], middle, *factors[at + count :]])
 
 
 def folded(factors: Sequence) -> list | None:

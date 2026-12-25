@@ -108,8 +108,9 @@ def test_encodings_agree_with_pytorch(ndim, own, lead):
         y = _reference(maps, mask, x)
         torch.testing.assert_close(A(x), y, rtol=1e-4, atol=1e-5)
         z = _c(*y.shape)
-        left, right = torch.vdot(z.ravel(), y.ravel()), torch.vdot(
-            A.H(z).ravel(), x.ravel()
+        left, right = (
+            torch.vdot(z.ravel(), y.ravel()),
+            torch.vdot(A.H(z).ravel(), x.ravel()),
         )
         assert abs(left - right) < 1e-3 * math.prod(y.shape) ** 0.5
         torch.testing.assert_close(A.N(x), A.H(y), rtol=1e-4, atol=1e-5)

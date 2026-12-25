@@ -56,9 +56,9 @@ def test_the_same_bits_as_through_ctypes(name, device, monkeypatch):
     op = operators(device)[name]
     launch = launch_of(op, x)
     assert type(launch) is _call.extension().Launch
-    got = [op(x), launch.attempt(x), launch.run(x, None)]
+    got = [op(x), launch.attempt(x), launch.run(x, None, False, False)]
     out = torch.empty_like(got[0])
-    assert launch.run(x, out) is out
+    assert launch.run(x, out, False, False) is out
     monkeypatch.setattr(_call, "extension", lambda: None)
     other = operators(device)[name]
     want = other(x)
@@ -116,7 +116,7 @@ def test_streaming_is_still_asked_for():
     op = operators("cpu")["normal"]
     x = cplx(*op.ishape, seed=3)
     want = op(x)
-    assert op._kept["ready"][1] is not None  # it can be split
+    assert op._kept["ready"][1]  # it can be split
     with mr.memory(slab=1):
         calls = []
         kept = _apply._run
@@ -148,13 +148,13 @@ def test_no_reference_is_lost_or_kept():
     before = [sys.getrefcount(o) for o in watched]
     for _ in range(1000):
         launch.attempt(x)
-        launch.run(x, None)
+        launch.run(x, None, False, False)
         launch.attempt(x[:3])
     after = [sys.getrefcount(o) for o in watched]
     # None and True are counted before Python 3.12 only.
     change = [a - b for a, b in zip(after, before, strict=True)]
     assert max(map(abs, change)) < 50, change
-    y = launch.run(x, None)
+    y = launch.run(x, None, False, False)
     z = torch.empty(1)
     assert sys.getrefcount(y) == sys.getrefcount(z)
 
@@ -229,13 +229,13 @@ def test_a_launch_is_made_of_what_it_can_use():
     make = _call.extension().Launch
     words, dtype = (0, 0, 0, 4, 1) * 2, torch.complex64
     rest = ((4,), dtype, -1, {}, 0, 0, None)
-    make(((0, words, 5, (4,), 0),), *rest)
+    make(((0, words, 5, (4,), 0, False, 0),), *rest)
     for stages, error in (
         ((), ValueError),
-        (((0, words, 9, (4,), 0),), ValueError),
+        (((0, words, 9, (4,), 0, False, 0),), ValueError),
         (((0, words, 5),), IndexError),
-        (((0, list(words), 5, (4,), 0),), TypeError),
-        (((0, (*words[:-1], "1"), 5, (4,), 0),), TypeError),
+        (((0, list(words), 5, (4,), 0, False, 0),), TypeError),
+        (((0, (*words[:-1], "1"), 5, (4,), 0, False, 0),), TypeError),
         ([], TypeError),
     ):
         with pytest.raises(error):
@@ -276,6 +276,7 @@ def test_windows_knows_every_python_function_the_calls_use():
     if not (listed.is_file() and library.is_file()):
         pytest.skip("needs the sources and the library for Linux")
     names = {line.split()[0] for line in listed.read_text().splitlines() if line}
-    used = re.findall(rb"\0(_?Py[A-Z]?\w*)(?=\0)", library.read_bytes())
+    # Not the two letters alone, which stand in the machine's code by chance.
+    used = re.findall(rb"\0(_?Py[A-Z_]\w+)(?=\0)", library.read_bytes())
     used = {name.decode() for name in used} - {"PyInit_mrlang_call"}
     assert "PyObject_Call" in used and used <= names

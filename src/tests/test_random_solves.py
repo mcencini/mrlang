@@ -24,7 +24,7 @@ import torch
 sys.path.insert(0, os.path.dirname(__file__))
 from test_random_encodings import Written, draw, made, said  # noqa: E402
 
-EXACT, FINE = 1e-3, 2e-2
+EXACT, FINE = 2e-3, 2e-2  # splits are kept in half precision
 
 
 # --- the priors -----------------------------------------------------------------------
@@ -126,12 +126,14 @@ class Symmetric(torch.autograd.Function):
             return None, ctx.f(g.detach()).detach()
 
 
-def fista(N, b, prior, step, iters):
+def fista(N, b, prior, steps, x0=None):
     """The first momentum has the weight zero, as in BART: its loop begins with a
     proximal step, on an image that is zero."""
-    x = z = torch.zeros_like(b)
-    t = (1 + 5**0.5) / 2
-    for _ in range(iters):
+    x = torch.zeros_like(b)
+    if x0 is not None:
+        x = step_of(prior, x0, steps[0])
+    z, t = x, (1 + 5**0.5) / 2
+    for step in steps:
         new = step_of(prior, z - step * (Symmetric.apply(N, z) - b), step)
         after = (1 + (1 + 4 * t * t) ** 0.5) / 2
         z, x, t = new + (t - 1) / after * (new - x), new, after
@@ -154,18 +156,27 @@ def solved(M, b):
     return x
 
 
-def admm(N, b, priors, rho, iters, alpha):
-    x = torch.zeros_like(b)
+def admm(N, b, priors, rhos, alpha, x0=None):
+    """From an image ``x0`` the splits and the duals start too, as in BART."""
+    x = torch.zeros_like(b) if x0 is None else x0
     z = [differences_of(p, x) for p in priors]
     u = [torch.zeros_like(v) for v in z]
+    if x0 is not None:
+        v = z
+        z = [step_of(p, w, 1 / rhos[0]) for p, w in zip(priors, v, strict=True)]
+        u = [w - a for w, a in zip(v, z, strict=True)]
 
-    def M(v):
-        return N(v) + rho * sum(back_of(p, differences_of(p, v)) for p in priors)
+    before = rhos[0]
+    for rho in rhos:
+        u = [v * (before / rho) for v in u]  # they carry 1 / rho
+        before = rho
 
-    for _ in range(iters):
+        def M(v, rho=rho):
+            return N(v) + rho * sum(back_of(p, differences_of(p, v)) for p in priors)
+
         parts = zip(priors, z, u, strict=True)
         rhs = b + rho * sum(back_of(p, a - c) for p, a, c in parts)
-        x = Symmetric.apply(lambda v: solved(M, v), rhs)
+        x = Symmetric.apply(lambda v, M=M: solved(M, v), rhs)
         for i, p in enumerate(priors):
             w = alpha * differences_of(p, x) + (1 - alpha) * z[i] + u[i]
             z[i] = step_of(p, w, 1 / rho)
@@ -194,6 +205,8 @@ def case(seed):
     how["alpha"] = r.choice([1.0, 1.6])
     how["tol"] = r.random() < 0.3
     how["network"] = r.random() < 0.5
+    how["start"] = r.random() < 0.3
+    how["falling"] = r.random() < 0.3  # the step, or rho, from one to the next
     priors = priors_of(r, image, solver, most if solver == "admm" else 1.0)
     return at, a, normal, b, priors, how
 
@@ -226,10 +239,15 @@ def gap(seed):
     step, rho = 0.9 / (1.1 * most), 0.5 * most
     network = how["network"] and not any(getattr(p, "randshift", False) for p in own)
     y, c = b.clone().requires_grad_(network), torch.sin(b * 5 / b.abs().max())
+    x0 = b / most * torch.exp(1j * b.abs()) if how["start"] else None
+    first = None if x0 is None else x0.to(torch.complex64)
     if fast:
-        want = fista(N, y, own[0], step, iters)
+        want = fista(N, y, own[0], [step] * iters, x0)
     else:
-        want = admm(N, y, own, rho, iters, how["alpha"])
+        rhos = [rho * (0.8 if how["falling"] else 1.0) ** i for i in range(iters)]
+        # A block's start is where its first solve begins, and no more.
+        want = admm(N, y, own, rhos, how["alpha"], None if network else x0)
+        rho = rhos if how["falling"] else rho
     exact = {"cg_iters": 60, "cg_tol": 1e-7, "alpha": how["alpha"]}
     with around(at, b):
         A, given = made(at, a), b.to(torch.complex64).requires_grad_(network)
@@ -240,13 +258,15 @@ def gap(seed):
                 block = mr.ADMMBlock(priors, rho=rho, **exact)
             net = mr.Unrolled(block, iters)
             with torch.no_grad():
-                plain = net(A.N, given)
-            got = net(A.N, given)
+                plain = net(A.N, given, first)
+            got = net(A.N, given, first)
         elif fast:
             more = {"tol": 1e-9} if how["tol"] else {}
-            got = mr.fista(A.N, given, priors[0], step=step, iters=iters, **more)
+            more |= {"step": step, "iters": iters, "x0": first}
+            got = mr.fista(A.N, given, priors[0], **more)
         else:
-            got = mr.admm(A.N, given, priors, rho=rho, iters=iters, **exact)
+            exact |= {"rho": rho, "iters": iters, "x0": first}
+            got = mr.admm(A.N, given, priors, **exact)
         if network:
             (pull,) = torch.autograd.grad((got * c.conj()).real.sum(), given)
     # What an image has where nothing cancels: small ones end as rounding.

@@ -21,6 +21,7 @@
 #define MRLANG_COMMON_SCHEDULES_H
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -30,6 +31,7 @@
 #include "card.h"
 #include "cost.h"
 #include "counts.h"
+#include "host.h"
 
 namespace mrlang::schedules {
 
@@ -44,8 +46,11 @@ constexpr double SLOWER = 1.05;
 /// with one slot, 357 with two, 12 ms a crossing of 27.
 constexpr double WAITS = 0.17;
 
+/// Bytes of the coil images that are taken at once.
+constexpr int64_t TOGETHER = 16 << 20;
+
 /// The ways, by the names `NUFFT(toeplitz=)` calls them.
-enum Way { SETS = 1, GRID = 2, PAIRS = 4, OCTET = 8, LINES = 16 };
+enum Way { SETS = 1, GRID = 2, PAIRS = 4, OCTET = 8, LINES = 16, GRIDDED = 32 };
 
 struct Schedule {
   Way way = LINES;
@@ -68,8 +73,6 @@ struct Case {
   std::vector<int> slots{2, 1}; // units of a function in host memory that the card may
                                 // hold at a time
   Shape octet;              // the grid of that kernel, or none
-  int64_t on_host_from = 16 << 20; // bytes of a function from which it stays there
-  int64_t together = 16 << 20;     // of the coil images that are taken at once
 };
 
 /// The product a convolution is, in order of application: maps, a ramp for the axes
@@ -173,7 +176,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
            card::seconds(counts::plain(convolution(some, c.rank, n, shape, ramp, number)), m);
   };
   auto at_once = [&](int64_t points) {
-    return std::min(c.coils, std::max<int64_t>(1, c.together / (COMPLEX * c.rank * points)));
+    return std::min(c.coils, std::max<int64_t>(1, TOGETHER / (COMPLEX * c.rank * points)));
   };
   auto volumes = [&](const Shape &shape) { return c.rank * cost::between(n, shape, false); };
   auto streamed = [&](Schedule s, double each, int64_t unit, int64_t units, int64_t beside) {
@@ -196,7 +199,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
       }
     const double each = plain(n, ramp, some);
     const int64_t unit = number * triangle * v, beside = 2 * COMPLEX * c.rank * v * some;
-    if (count > 1 && count * unit > c.on_host_from)
+    if (count > 1 && cost::large(count * unit))
       streamed({SETS}, each, unit, count, beside);
     else
       out.push_back({SETS, count * each, count * unit + beside});
@@ -214,7 +217,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
     shape.back() *= 2;
     const int64_t unit = 2 * c.storage * triangle * v;
     const double each = lines(shape, true, quick, c.storage);
-    if (4 * COMPLEX * triangle * v > c.on_host_from)
+    if (cost::large(4 * COMPLEX * triangle * v))
       streamed({PAIRS}, each, unit, 4, volumes(shape));
     else
       out.push_back({PAIRS, 4 * each, 4 * unit + volumes(shape)});
@@ -238,6 +241,72 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
     }
   }
   return out;
+}
+
+// --- no convolution -----------------------------------------------------------------
+
+/// What gridding costs against speeds that are known: a point of the kernel, to grid
+/// and to read back, and the transform of the fine grid with what lies around it.
+struct Gridding {
+  double place, around;
+};
+/// Against the arithmetic of the line kernels.  A40, 256^3, 6 coils, rank 4 and none,
+/// 0.1 to 3 samples a voxel (77 to 2949 ms, bench/gridded_or_toeplitz.py): within 3 %.
+constexpr Gridding ON_CARD{1 / 0.265, 1.26};
+/// Against `host::at_hand`.  Four cores, 64^3 to 128^3: 0.24 ns a point; 1.4, 4.3 and
+/// 13.7 ms for the grids of 80, 120 and 160.
+constexpr Gridding ON_HOST{0.55, 1.4};
+
+/// `A^H A` as a transform to the samples and one back, for every coefficient of every
+/// coil, with one fine grid and one coil's samples at a time.
+struct Samples {
+  int64_t coils = 1, rank = 1;
+  Shape spatial;
+  int64_t count = 0;
+  double tolerance = 1e-3, upsampling = 1.25;
+
+  Shape fine() const {
+    Shape grid;
+    for (int64_t n : spatial)
+      grid.push_back(int64_t(std::ceil(upsampling * double(n))));
+    return grid;
+  }
+  int64_t held() const { return COMPLEX * entries(fine()) + 2 * COMPLEX * count; }
+  counts::Operator transform() const {
+    counts::Factor f;
+    f.kind = counts::Kind::Transform;
+    f.in = f.out = fine();
+    for (std::size_t a = 0; a < spatial.size(); ++a)
+      f.axes.push_back(int(a));
+    return counts::Operator({std::move(f)});
+  }
+  /// `transform`: seconds of that one, `place`: of the unit a point is counted in.
+  double seconds(double transform, double place, const Gridding &g) const {
+    // FINUFFT's width for a tolerance.
+    const double width = std::ceil(std::log(1 / tolerance) /
+                                   (3.14159265358979 * std::sqrt(1 - 1 / upsampling)));
+    const double points = double(count) * std::pow(width, double(spatial.size()));
+    return 2.0 * coils * rank * (g.around * transform + g.place * points * place);
+  }
+};
+
+inline double gridded(const Samples &s, const card::Machine &m) {
+  return s.seconds(card::seconds(counts::plain(s.transform()), m), 1 / m.lines, ON_CARD);
+}
+inline double gridded(const Samples &s, const host::Processor &m, const host::Reached &reached) {
+  return s.seconds(host::seconds(host::plain(s.transform(), m.threads), m, reached),
+                   1e-9 * host::at_hand(m, m.share(m.threads)), ON_HOST);
+}
+
+/// The convolution on a processor, a coil at a time: on the zero-filled grid by line
+/// kernels, or a frequency set after the other where `longer` is the image's own shape.
+inline double convolved(const Samples &s, const Shape &longer, const host::Processor &m,
+                        const host::Reached &reached) {
+  const auto one = convolution(1, s.rank, s.spatial, longer, false, cost::REAL);
+  const bool sets = longer == s.spatial;
+  const auto trips = sets ? host::plain(one, m.threads) : host::lines(one, m.threads);
+  const double units = sets ? double(int64_t(1) << s.spatial.size()) : 1.0;
+  return double(s.coils) * units * host::seconds(trips, m, reached);
 }
 
 /// Of the budget, what a function that is on the card whole may take with the volumes of

@@ -44,7 +44,7 @@ from ._call import extension
 TRIALS = 5
 #: Counts with every change that makes kernels of the same form faster or
 #: slower: what was timed before it is not looked at again.
-KERNELS = 2
+KERNELS = 3
 
 
 @dataclass(frozen=True)
@@ -257,6 +257,14 @@ def predicted(op, way: str, device: torch.device) -> float:
         m = _numbers(machine(device))
         return _counts.counted(op).on_card(_counts.way(op, way), m)
     return _host.predicted(op, way, processor(), _known()["REACHED"]["cpu"])
+
+
+def gridded(*of) -> bool:
+    """Whether a normal operator of samples off the grid takes less time on this
+    processor without a convolution.  ``of``: coils, rank, the image's shape and the
+    one it is zero-filled to, samples of a coil, tolerance, upsampling."""
+    reached = _host._numbers(_known()["REACHED"]["cpu"])
+    return extension().gridded_on_host(processor(), reached, *of)
 
 
 @functools.lru_cache(maxsize=32)

@@ -320,5 +320,5 @@ mrlang_cuda_series(const cx *in, const cx *, cx *out, cx *, const Problem *p, vo
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
 
-/// Tells Python that `Product` is served.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_products() { return 1; }
+/// Tells Python that `Product` is served, with decays that are not held.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_decays() { return 1; }

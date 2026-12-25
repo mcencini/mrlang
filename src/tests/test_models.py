@@ -2400,13 +2400,17 @@ def test_gradients_by_what_an_operator_was_given(name, device):
     assert float(abs(got - want / (2 * h))) < 2e-2 * float(grad.norm() * d.norm())
 
 
-def _close_to_differences(loss, value, h=1e-2, off=2e-2):
+def _close_to_differences(loss, value, h=1e-2, off=2e-2, along=False):
+    """In a random direction; ``along``: mostly in that of the gradient, where the
+    difference is not a small one of large numbers."""
     leaf = value.clone().requires_grad_()
     out = loss(leaf)
     (grad,) = torch.autograd.grad(out, leaf)
     d = torch.randn(
         value.shape, dtype=value.dtype, generator=gen(8), device=value.device
     ) * float(value.abs().mean())
+    if along:
+        d = 0.2 * d + grad * (d.norm() / grad.norm())
     with torch.no_grad():
         want = (loss(value + h * d) - loss(value - h * d)) / (2 * h)
     got = (grad.conj() * d).sum().real
@@ -2477,7 +2481,64 @@ def test_a_fit_is_differentiable_by_known_maps(solver):
         return (torch.arange(1.0, voxels + 1) * x[0].real).sum()
 
     _close_to_differences(loss, b1, off=5e-2)
-    if solver == "irgnm":
-        with pytest.raises(NotImplementedError, match="passes no gradient"):
-            prior = mr.priors.L1(1e-3)
-            mr.irgnm(model(b1.requires_grad_()), y, x0, prior=prior)
+
+
+@pytest.mark.parametrize("prior", [None, "L1", "parts", "own"])
+def test_a_regularized_fit_is_differentiable_by_all_it_is_made_of(prior):
+    """The data, the encoding's weights, counted once, a known field and the
+    weight of the prior."""
+    TE = torch.linspace(5e-3, 60e-3, 8)
+    fat = mr.fat_signal(TE, 3.0)
+    how = {"field": False, "fat": None, "scale": {"R2": 20.0}}
+    M = mr.MultiEcho(TE, (4, 4), **how)
+    true = M.initial(R2=25.0, water=1.0)
+    true[0, 1:3, 1:3], true[1, 1:3, 1:3] = 2.0, 0.7
+    y, x0 = M(true), M.initial(R2=20.0, water=0.9)
+    c = torch.randn(true.shape, dtype=torch.complex64, generator=gen(1))
+    P = mr.priors
+    made = {
+        "L1": lambda w: P.L1(w),
+        "parts": lambda w: P.Parts((1, None), (1, P.Successive(P.L1(w)))),
+        "own": lambda w: lambda v, step: v / (1 + step * w),
+    }
+
+    def loss(y=y, on=None, w=5.0, model=M):
+        F = model if on is None else mr.Diagonal(on) @ model
+        how = {"iters": 16, "alpha": 1.0, "alpha_min": 2e-4, "redu": 3.0}
+        how |= {"cg_iters": 60} if prior is None else {"prior": made[prior](w)}
+        how |= {"cg_iters": 300, "step": 0.95} if prior else {}
+        return (c.conj() * mr.irgnm(F, y, x0, **how)).sum().real
+
+    _close_to_differences(lambda y: loss(y=y), y, along=True)
+    ones = torch.ones(M.oshape)
+    _close_to_differences(lambda on: loss(on=on), ones, 5e-3, 5e-2, along=True)
+    if prior:
+        # Where the model is not linear, its curvature is left out.
+        J = M.linearize(true)
+        data = J(true)
+        weight = torch.tensor(100.0)
+        _close_to_differences(lambda w: loss(data, None, w, J), weight, 5e-2, 5e-2)
+
+    def with_fat(fat):
+        other = mr.MultiEcho(TE, (4, 4), **(how | {"fat": fat}))
+        start = other.initial(R2=20.0, water=0.9, fat=0.1)
+        data = other(other.initial(R2=25.0, water=1.0, fat=0.3)).detach()
+        x = mr.irgnm(
+            *(other, data, start),
+            prior=made[prior](1.0) if prior in ("L1", "own") else None,
+            **{"iters": 14, "alpha_min": 1e-4, "redu": 3.0, "cg_iters": 300},
+        )
+        return (c[0].conj() * x).sum().real
+
+    leaf = fat.clone().requires_grad_()
+    (grad,) = torch.autograd.grad(with_fat(leaf), leaf)
+    assert grad.isfinite().all() and grad.abs().sum() > 0
+
+
+def test_a_step_with_a_prior_says_what_it_does_not_learn():
+    M = mr.MultiEcho([5e-3, 10e-3], (4, 4), field=False)
+    x0 = M.initial(R2=20.0, water=1.0)
+    block = mr.IRGNMBlock(prior=mr.priors.L1(1e-3))
+    block.alpha.requires_grad_()
+    with pytest.raises(NotImplementedError, match="alpha and redu"):
+        block(block.start(M, M(x0), x0))

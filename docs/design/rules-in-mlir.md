@@ -80,12 +80,13 @@ What it still takes, not measured here:
 | stack of stars as a plane's function | `OwnNormal`: that a trajectory is a stack is a fact read off it (`_encodings._stack`), and the transform then brings the plane's function as its normal | done |
 | blocks that do not meet: normal of each | `_algebra._Block._normal` | nothing: it asks each block for its own normal |
 | sums: nested ones opened, equal terms gathered, numbers joined, zeros dropped; a product with a zero in it | `NormalRules.cpp` (`OpenSums`, `GatherTerms`, `ZeroProduct`, on `mri.sum`); equal products are found now, before only one and the same operator | done |
+| encodings of one image that differ in their samples alone, `a L W R + b L V R`, as one with the sum of their weights: masks, functions of a convolution, matrices of a subspace | `NormalRules.cpp` (`ShareEnds`, on `mri.sum`); `_rewrite._joined` adds the weights up, `_rewrite._equal` says that two arrays of maps are the same ones. Four cores, before / now: three samplings of 32 x 432 x 496 with 8 coils 1307 / 462 ms, 52 MiB both, functions 78 / 26 MiB; four radial segments of 256 x 256 with 16 coils 37 / 8 ms, 4 / 1 MiB; three with a basis of rank 4 276 / 83 ms, 30 / 10 MiB | done |
 | normal of ramp resampling as one matrix, of motion by shots as one pass | `OwnNormal`; inside an encoding with its samples on the ramps the two matrices are one now, 256 x 256 with 12 coils and 320 samples 26 to 12 ms on two cores, 325 and 319 MiB | done |
 | normal of an operator over several cards: a sum of the parts' normals | `OwnNormal`; `_distributed._normal` asks each part for its own | done |
 | a volume as planes, for the axis order of a solve and for places solved apart | `NormalRules.cpp` (`VolumeIntoPlanes`, on `mri.flat`); `_layout._alike` reads the pattern where nothing says it is alike, `_layout.Flat` holds the arrays; whether it pays stays with the planner | done |
 | frames, phases, contrasts solved one after another | `NormalRules.cpp` (`ProductIntoItems`, on `mri.items`); `_items._less` makes the factors of one of them | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
-| a run of factors a kernel exists for | `_apply._plan` | the longest from the first factor on, as now: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
+| a run of factors a kernel exists for | `_apply._plan`; `pieces.h` where an array between two pieces may be smaller than both ends | the longest from the first factor on otherwise: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
 | what may run in slabs | `slabs.h` cuts; `_stream._restrict` says what an operator is on a slab of it | nothing: how an operator acts on part of an axis is a fact about it, and no product is rewritten |
 
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
@@ -130,11 +131,11 @@ gap marked "?" has never been measured.
 | Handmade | Generated counterpart | Gap | What closes it |
 | --- | --- | --- | --- |
 | `paired.cu`, `paired_rank.cu` (function streamed, rank 1 to 8) | convolution in four units, cuFFTDx inside | A40, 192^3, 4 coils, rank 4: 110.7 against 108.8 ms, 2006 against 2010 MiB. In 2 GB: 136 / 1736 against 129 / 1740. Where memory is free the whole convolution wins, 73 ms / 2954 MiB | the first and last pass along z (31.5 against part of 45 ms on the way back); cuFFTDx builds for more sizes and ranks. **First to go** |
-| `octet.cu` (one coefficient) | whole convolution | RTX 4060, 4 coils: 53.6 against 63.1 ms at 192^3, 12.3 against 11.6 at 128^3, 1.40 against 0.97 at 64^3. A40 ? | cuFFTDx builds without a basis in the wheel; small sizes; its exact function |
+| `octet.cu` (one coefficient) | whole convolution | A40, 4 coils, by hand / generated, ms and MiB: 0.71 / 1.13 and 14 / 8 at 64^3, 4.44 / 9.32 and 112 / 64 at 128^3, 21.6 / 22.8 and 378 / 216 at 192^3; the same with 8 GB. The generated one is leaner everywhere and slower below 192^3. With its transforms left out it still takes 0.97, 8.10 and 19.4: the loss is in the loads and stores around them | fewer threads under way for each register the kernel takes (docs/design/fitting-the-processor.md). Stays until then |
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
-| `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
+| `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
@@ -155,6 +156,14 @@ Memory is what a call holds beside its result.
 | GRAPPA and slice GRAPPA (`_grappa.py`) | on a lattice the kernels become coil maps, and the normal operator is generated | equal | equal | kernels applied to k-space by themselves gather samples in PyTorch: a sum over neighbours at fixed steps, `mri.gather` or a convolution. Only a user who asks for unfolded k-space needs it |
 | `RampResampling` (`_ramp.py`, sgemm) | real `mri.mix` between two phases, used where it is installed | with the phases, 708 x 312 to 156: 0.51 / **0.37** ms (before 6.9). 6528 x 620 to 310: 12.8 / **10.2** (251). 7776 x 992 to 496: 32.8 / **31.4** (835). The matrix alone with AVX2 on both sides: 0.85 / 0.58, 32.8 / 33.4, 88 / 98 | 3e-7 to 5e-7; 64 kB a thread and a copy of the matrix | on the host nothing but AVX2's last 12 %; on a card the library stays |
 | field map in EPI, a matrix per place (`_line_times.py`, batched cgemm) | `mri.mix` with a matrix per place, coil maps fused, image in its own order | A at 5x136x16, 59 lines: **0.26** / 0.32 ms (before 3.2). 40x270x4, 68 lines: **0.96** / 1.22 (24). 32x432x2, 81 lines: **0.80** / 1.25. A.N: 0.50 / 0.61, 1.88 / 2.31, 1.56 / 2.30 | 2e-7 to 4e-7; 0.12 MB a thread, the library up to 1 MiB in all | 20 to 55 % of the time: the matrices lie with the readout last, so that a register reads a step of a whole plane from term to term. The library's order (place first) needs `mri.mix` with leading places. The matrices themselves (`exp` of a field times a time) are made in PyTorch: an operation for a phase that is a product of two small factors |
+
+A kernel with a matrix is lowered once for each level of the processor
+(`lanes=4`, 8 or 16, `_LANES` in `_compile.py`), as its sums have to fit the level's
+registers. One width for all, 16, was as fast on AVX2 and up to twice as slow without it,
+and its spills and its masks taken apart made that level's library 2.5 times as large. Without
+masks a part of a register is read and written by one function for the whole library.
+Beside the library without these loops: 18.5 to 23.3 MiB, 20.5 to 25.0 with AVX2 and 21.4 to 26.4
+with AVX-512.
 
 On a card (`card=true`) a thread keeps 4 sums in registers, for 2 coils where every
 place has a matrix of its own and for 4 lines where the axis is the last one, so that
@@ -196,17 +205,12 @@ The answers agree to 4e-7. Before, the compiler made 20 kernels of a rotation, 3
 5 times slower. With maps the generated one needs a volume less, because the
 coils are part of its last pass. What the generated way still lacks, in the order to close it:
 
-1. **Memory nobody needs again.** Three shots are rotation, encoding and rotation
-   back, three kernels. They fit in the answer and one volume only if each may write over
-   what it reads. The kernels can now be told so (`spend`, beside `keep` in `lines.cuh`),
-   and the short-transform normal can work in place; the 107 MiB above were reached by
-   saying so by hand. The planner has to: which array is dead after which step, and which
-   kernel may work in place (`_apply._run`, then the list of a whole step,
-   docs/design/whole-step.md).
+1. **Memory nobody needs again.** Done: a kernel writes over what nobody reads again and
+   the shots add into one answer ([whole-step.md](whole-step.md#arrays-between-kernels)).
 2. **Someone who asks for it.** The sum over shots of `T.H @ E.N @ T`, written as plain algebra
    with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
-   run one after another and add into one answer, in the time of the handmade kernel, at
-   160 MiB until 1 is done. One form in the catalog serves every pose, there and back,
+   run one after another and add into one answer, in the time and the memory of the
+   handmade kernel. One form in the catalog serves every pose, there and back,
    because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
    for it yet.
 3. **Irregular lines.** Done on a processor. By hand a shot's few rows are read by a small
@@ -216,7 +220,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    `emitColumns` takes 8 to 32 places of it through all coils before the next ones
    (`runtime/cuda/lines/columns.cuh`), with whole transforms along y and z in a core's
    cache. This is every Cartesian normal of that kind, not only motion: 12 coils at
-   32 x 432 x 496 with random lines take 249 ms and 62 MiB instead of 597 and 104. Small
+   32 x 432 x 496 with random lines take 249 ms and 62 MiB instead of 597 and 104. With a
+   temporal basis (T2 shuffling, 4 coefficients) 1643 ms and 246 MiB, the answer's 209
+   among them, instead of 3356 and 445. Small
    volumes keep whole transforms (`_cost.columned`). On a card the same product is three
    passes over one coil's volume where a transform along all axes is five. Right on a
    processor and compiled by nvcc; off (`MRLANG_COLUMNS=1` turns it on) until it is timed
@@ -280,8 +286,8 @@ levels; the coefficients and a line a thread are all the memory, as before):
 2. The convolution of a non-uniform transform, with the schedule as an attribute,
    and coil maps and Jacobian into its sets and units. Done, and the Python
    rules are deleted: without `rewrite_cpu.so` no product can be made.
-3. Sums and blocks that share both ends: items and segments. Done. A block a
-   user puts together by hand is not asked about yet (`_Block._normal`).
+3. Sums and blocks that share both ends: items, segments, and what a user adds up or
+   stacks by hand. Done.
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.  Done.
 5. The planner in C++: cost, schedules, passes, slabs, budgets.  Done.

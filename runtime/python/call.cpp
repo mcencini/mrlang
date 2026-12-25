@@ -82,20 +82,58 @@ struct Stage {
   std::vector<int64_t> args; // the first memref is the input's
   std::size_t output;        // where the output's memref starts
   Ref shape;                 // of the output
-  void *plain;               // null, or `fn` is a line kernel of the CPU and
-                             // this one runs what it answers 1 or 4 to
+  void *plain;               // null, or this one runs what `fn` answers 1 or 4 to
+  bool line;                 // `fn` is a line kernel of the CPU, which answers
+  int (*tune)(int, int);     // null, or the settings of a line kernel's library
+                             // (mrlang_lines_tune), whose kernels say what they can
+  bool in_place = false;     // the input's array can be the output's
+  bool adds = false;         // the answer can be added to what is there
 
-  /// 0, or the answer of a line kernel.
-  int operator()(int64_t in, int64_t out) const {
+  int call(void *with, int64_t in, int64_t out, bool answers) const {
     int64_t a[MAX_ARGS]; // a copy, as other threads may be in here
     std::copy(args.begin(), args.end(), a);
     a[0] = a[1] = in;
     a[output] = a[output + 1] = out;
-    const int answer = how(fn, a, plain != nullptr);
-    if (answer == 1 || answer == 4)
-      how(plain, a, false);
+    return how(with, a, answers);
+  }
+
+  /// 0, or the answer of a line kernel.  `spent`: nobody needs the input again.
+  int operator()(int64_t in, int64_t out, bool spent) const {
+    if (tune)
+      tune(SPEND, spent);
+    const int answer = call(fn, in, out, line);
+    if (tune)
+      tune(SPEND, 0);
+    if (plain && (answer == 1 || answer == 4))
+      call(plain, in, out, false);
     return answer;
   }
+
+  /// The line kernel alone, into the array it reads (`add` false) or added to
+  /// what `out` holds.
+  int alone(int64_t in, int64_t out, bool spent, bool add) const {
+    tune(SPEND, spent);
+    tune(KEEP, add);
+    const int answer = call(fn, in, out, true);
+    tune(KEEP, 0);
+    tune(SPEND, 0);
+    return answer;
+  }
+
+  /// What the kernel says of itself, given these sizes (`Able`, lines.cuh).
+  void ask(bool same) {
+    if (!tune)
+      return;
+    tune(ASK, 1);
+    const int said = call(fn, 0, 0, true);
+    tune(ASK, 0);
+    const auto can = [said](int what) { return (said & ABLE) && (said & what); };
+    in_place = same && can(IN_PLACE);
+    adds = can(ADDS);
+  }
+
+  enum { KEEP = 6, SPEND = 8, ASK = 9 };           // settings
+  enum { ABLE = 16, IN_PLACE = 1, ADDS = 2 }; // answers
 };
 
 struct Plan {
@@ -108,8 +146,8 @@ struct Plan {
 
   /// One more product of a line kernel, or of the kernel that stands in for it
   /// (_runtime.LINE_CALLS); an error for any other answer.
-  static bool count(int answer) {
-    const bool other = answer == 1 || answer == 4;
+  static bool count(int answer, bool instead) {
+    const bool other = instead && (answer == 1 || answer == 4);
     if (answer && !other) {
       PyErr_Format(PyExc_RuntimeError, "mrlang line kernel failed with code %d", answer);
       return false;
@@ -124,7 +162,12 @@ struct Plan {
   /// Every kernel in turn.  `out` is where the last one writes, or null.
   /// Kernels run on PyTorch's own stream, in order, so an intermediate array
   /// can go back to PyTorch as soon as the kernel that reads it is launched.
-  PyObject *run(PyObject *x, PyObject *out) const {
+  ///
+  /// An array nobody needs again is written over where a kernel can do that: what
+  /// a kernel before made, and `x` itself with `spend`.  With `add` the answer is
+  /// added to `out` if the last kernel can; what comes back is another array if
+  /// it cannot.
+  PyObject *run(PyObject *x, PyObject *out, bool spend, bool add) const {
     Ref at = Ref::borrowed(x);
     bool failed;
     int64_t from = address(x, failed);
@@ -133,9 +176,27 @@ struct Plan {
     if (clear)
       clear();
     for (const Stage &s : stages) {
+      const bool last = &s == &stages.back(), spent = spend || &s != &stages.front();
+      const bool adds = last && out && add && s.adds;
+      PyObject *there = last && !(add && !adds) ? out : nullptr; // where it is wanted
+      if (adds || (!there && spent && s.in_place)) {
+        const int64_t to = adds ? address(there, failed) : from;
+        if (failed)
+          return nullptr;
+        int answer;
+        Py_BEGIN_ALLOW_THREADS;
+        answer = s.alone(from, to, spent, adds);
+        Py_END_ALLOW_THREADS;
+        if (!count(answer, false)) // it has said that it takes the product
+          return nullptr;
+        if (adds)
+          at = Ref::borrowed(there);
+        from = to;
+        continue;
+      }
       Ref y;
-      if (out && &s == &stages.back()) {
-        y = Ref::borrowed(out);
+      if (there) {
+        y = Ref::borrowed(there);
       } else {
         Ref args(PyTuple_Pack(1, s.shape.get()));
         if (args)
@@ -146,9 +207,9 @@ struct Plan {
         return nullptr;
       int answer;
       Py_BEGIN_ALLOW_THREADS;
-      answer = s(from, to);
+      answer = s(from, to, spent);
       Py_END_ALLOW_THREADS;
-      if (s.plain && !count(answer))
+      if (s.line && !count(answer, s.plain != nullptr))
         return nullptr;
       at = std::move(y);
       from = to;
@@ -312,8 +373,10 @@ PyObject *kernel(PyObject *, PyObject *const *args, Py_ssize_t count) {
 
 // --- the type -----------------------------------------------------------------------
 
-PyObject *run(const Plan &plan, PyObject *x, PyObject *out) {
-  return plan.run(x, out == Py_None ? nullptr : out);
+PyObject *run(const Plan &plan, PyObject *x, PyObject *out, bool spend, bool add) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return plan.run(x, out == Py_None ? nullptr : out, spend, add);
 }
 
 PyObject *attempt(const Plan &plan, PyObject *x) {
@@ -322,11 +385,12 @@ PyObject *attempt(const Plan &plan, PyObject *x) {
     return nullptr;
   if (!yes)
     return none();
-  return plan.run(x, nullptr);
+  return plan.run(x, nullptr, false, false);
 }
 
 /// (function, arguments, where the output's begin, the output's shape, the
-/// function that stands in for a line kernel or 0)
+/// function that stands in for a line kernel or 0, whether it is one, the settings of
+/// the line kernel's library or 0)
 bool add_stage(Plan &plan, Tuple item) {
   void *fn = item.at<Address>(0).at;
   if (PyErr_Occurred())
@@ -343,6 +407,10 @@ bool add_stage(Plan &plan, Tuple item) {
   void *plain = item.at<Address>(4).at;
   if (PyErr_Occurred())
     return false;
+  const bool line = item.at<bool>(5);
+  void *tune = item.at<Address>(6).at;
+  if (PyErr_Occurred())
+    return false;
   const Py_ssize_t count = words.size();
   if (count > MAX_ARGS || output < 2 || output + 2 > count) {
     PyErr_Format(PyExc_ValueError, "a kernel of %zd arguments, the output's from %zd on", count,
@@ -354,12 +422,19 @@ bool add_stage(Plan &plan, Tuple item) {
           {},
           std::size_t(output),
           Ref::borrowed(shape.items),
-          plain};
+          plain,
+          line,
+          reinterpret_cast<int (*)(int, int)>(tune)};
   for (Py_ssize_t i = 0; i < count; ++i) {
     s.args.push_back(words.at<int64_t>(i));
     if (PyErr_Occurred())
       return false;
   }
+  PyObject *before = plan.stages.empty() ? plan.shape.get() : plan.stages.back().shape.get();
+  const int same = PyObject_RichCompareBool(before, s.shape.get(), Py_EQ);
+  if (same < 0)
+    return false;
+  s.ask(same > 0);
   plan.stages.push_back(std::move(s));
   return true;
 }
@@ -405,8 +480,9 @@ PyObject *launch_new(PyTypeObject *type, PyObject *args, PyObject *) {
 }
 
 PyMethodDef launch_methods[] = {
-    python<run>("run", "run(x, out): the kernels on x, contiguous and of the planned kind; into "
-                       "out unless None"),
+    python<run>("run", "run(x, out, spend, add): the kernels on x, contiguous and of the planned "
+                       "kind, which may be written over with spend; into out unless None, added "
+                       "to it with add, or another array comes back"),
     python<attempt>("attempt", "attempt(x): the same with every condition checked; None if one is "
                                "not met"),
     {nullptr, nullptr, 0, nullptr}};
@@ -445,7 +521,13 @@ PyMethodDef functions[] = {
                                             "bytes"),
     answers<mrlang::cost::streamed>("streamed", "streamed(spatial, rank, real, storage, unit, "
                                                 "slots): bytes"),
+    answers<mrlang::pieces::cuts>("cuts", "cuts(between, kernels): where a product is cut into "
+                                          "pieces that have a kernel"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
+    answers<mrlang::cost::columned>("columned", "columned(coils, image): whether a few places of the "
+                                                "readout go through all coils"),
+    answers<mrlang::cost::large>("large", "large(bytes): whether a function is kept as bfloat16 "
+                                          "and may stay on the host"),
     answers<mrlang::cost::narrow>("narrow", "narrow(places, rank)"),
     answers<mrlang::cost::slots>("slots", "slots(unit, budget)"),
     answers<mrlang::cost::folds>("folds", "folds(spatial, lengths, whole, up, samples, budget)"),
@@ -494,6 +576,12 @@ PyMethodDef functions[] = {
                                          "storage, real, has, fast, parts, slots, octet, "
                                          "on_host_from, together): (way, seconds, bytes, "
                                          "splits, slots, parts) of each"),
+    python<gridded_on_card>("gridded_on_card", "gridded_on_card(machine, coils, rank, spatial, "
+                                               "samples, tolerance, upsampling): (seconds, "
+                                               "bytes)"),
+    python<gridded_on_host>("gridded_on_host", "gridded_on_host(processor, reached, coils, rank, "
+                                               "spatial, long, samples, tolerance, upsampling): "
+                                               "whether that is faster than the convolution"),
     answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
     answers<schedules_best>("best_schedule", "best_schedule(ways, seconds, bytes, splits, slots, "
                                              "budget, rank, image): which"),

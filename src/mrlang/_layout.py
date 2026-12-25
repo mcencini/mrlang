@@ -226,35 +226,59 @@ class _Lines(Diagonal):
     _shared = (2,)
 
 
+class _LineMix(Mix):
+    """A packed matrix across the coefficients of ``(coils, coefficients, z, y,
+    x)``, one for every ``x``: ``weights`` is ``(entries, z, y, 1)``."""
+
+    def __init__(self, weights: torch.Tensor, shape) -> None:
+        self.ishape = self.oshape = tuple(shape)
+        self.axis, self.packed, self.places = 1, True, None
+        self.weights = weights
+        self._keep_live(weights)
+
+    def _emit(self, e) -> str:
+        elem = "complex<f32>" if self.weights.is_complex() else "f32"
+        w = f"tensor<?x?x?x1x{elem}>"
+        return e.emit(
+            f"mri.mix {e.weight(self.weights, w)} {{axis = 1, packed = true}} : {w} as {self.type}"  # noqa: E501
+        )
+
+
 def columns(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along the readout, without its
     transform there (runtime/cuda/lines/columns.cuh): a processor's kernel then
     takes a few places of the readout through all coils, and no coil's image is an
-    array; a card's holds one coil's volume.  None where it is not one, or that
-    kernel is missing.  Maps kept as k-space kernels are made in the kernel, a
-    piece at a time.  Whole transforms are a circulant whether they are centred or
-    not: the weights move, no sign."""
+    array; a card's holds one coil's volume.  With a temporal basis on a processor
+    alone.  None where it is not one, or that kernel is missing.  Maps kept as
+    k-space kernels are made in the kernel, a piece at a time.  Whole transforms are
+    a circulant whether they are centred or not: the weights move, no sign."""
     card = device.type == "cuda"
     if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
         return None
     found = _flat(normal)
-    if found is None or found.lead or (card and found.kernels is not None):
+    if found is None or found.lead > 1 or (card and found.kernels is not None):
         return None
-    if found.order[0] != 2 or found.corner is not None:
+    lead = found.lead
+    if found.order[0] != lead + 2 or found.corner is not None:
         return None
     C, w = normal._factors()[-1], found.between
     if not _cost.columned(C.oshape[0], C.ishape, card):
         return None
-    if card and not all(_runtime.transforms(n) for n in C.ishape[:2]):
+    if card and (lead or not all(_runtime.transforms(n) for n in C.ishape[:2])):
         return None
-    w = torch.fft.ifftshift(w) if found.centred else w
-    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    w = torch.fft.ifftshift(w, dim=(-2, -1)) if found.centred else w
+    w = w[..., None].contiguous()
+    F = FFT(C.oshape, axes=(lead + 1, lead + 2), centred=False)
+    if lead:
+        K = _LineMix(w.float() if w.dtype == torch.bfloat16 else w, C.oshape)
+    else:
+        K = _Lines(w, C.oshape)
     scale = None
     if found.kernels is not None:
         C, scale = _coils.Made(C), C.scale
-    made = C.H @ F.H @ _Lines(w[..., None].contiguous(), C.oshape) @ F @ C
+    made = C.H @ F.H @ K @ F @ C
     if scale is not None:
-        S = Diagonal(scale)
+        S = Diagonal(scale, C.ishape)
         made = S @ made @ S
     if not _runtime.line_kernel(made, device):
         return None

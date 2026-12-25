@@ -39,9 +39,15 @@ from ._autograd import (
     tracked,
 )
 from ._field import Strained
-from ._linop import LinearOperator
+from ._linop import LinearOperator, real_images
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
+
+
+def _above_rounding(tol: float, b: torch.Tensor) -> float:
+    """The tolerance of a linear solve, at least one unit in the last place of ``b``."""
+    kept = b.dtype if b.dtype.is_floating_point or b.dtype.is_complex else torch.float32
+    return max(float(tol), torch.finfo(kept).eps)
 
 
 def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -90,9 +96,10 @@ def cg(
     positive semi-definite, typically ``A.N`` and ``b = A.H(y)``.
 
     Stops after ``iters`` iterations or, tested every ``check`` iterations,
-    when the residual norm falls below ``tol`` times the norm of ``b``.  At
-    least one step is always taken.  Besides ``x`` it holds three vectors of
-    the size of ``b``.
+    when the residual norm falls below ``tol`` times the norm of ``b``, or below
+    what rounding leaves of it: steps after that one add nothing, and where the
+    system is singular they grow without bound.  At least one step is always taken.
+    Besides ``x`` it holds three vectors of the size of ``b``.
 
     ``b`` may have more axes in front than ``N`` takes, such as the frames of
     a time series: every entry is solved for by itself, in the working memory of
@@ -120,6 +127,7 @@ def cg(
     ``x0`` gets no gradient, and there are
     no second derivatives.
     """
+    tol = _above_rounding(tol, b)
     moves = torch.is_grad_enabled() and _moves(normal)
     given = plain(lam)
     # Bound for where it is applied: the shape alone, no copy of b.
@@ -140,7 +148,12 @@ def cg(
         source = source - lam * x
     if not tracked(source):
         return x
-    return Solution.apply(source, x, lambda g: cg(normal, g, lam=given, **settings))
+    real = None if given else real_images(normal)
+
+    def solve(g):
+        return cg(normal, g if real is None else real(g), lam=given, **settings)
+
+    return Solution.apply(source, x, solve)
 
 
 def _fitted(normal, b: torch.Tensor):
@@ -183,7 +196,12 @@ def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
     source = _source(normal, b, x, moves)
     if tracked(rho):
         source = source - rho * sum((t(x) for t in terms), start=identities * x)
-    return Solution.apply(source, x, solve) if tracked(source) else x
+    if not tracked(source):
+        return x
+    real = None if identities else real_images(normal)
+    return Solution.apply(
+        source, x, solve if real is None else lambda g: solve(real(g))
+    )
 
 
 def _moves(normal) -> bool:
@@ -193,10 +211,7 @@ def _moves(normal) -> bool:
 
 def _reaches(normal, b, priors) -> bool:
     """Whether a derivative may be asked for of a solve with these."""
-    fixed = (
-        _library_prior(p) and not tracked(getattr(p, "weight", None)) for p in priors
-    )
-    return tracked(b) or _moves(normal) or not all(fixed)
+    return tracked(b) or _moves(normal) or not all(map(_fixed, priors))
 
 
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:
@@ -264,7 +279,7 @@ def _cg(
 
         return _places.each(alone, [], stack, x0).view(b.shape)
     # x, r, p and q, and z.
-    vectors = (4 if precond is None else 5) + _stream.to_come(b, normal)
+    vectors = 4 + _stream.to_come(b, normal)
     args = (normal, b, lam, x0, iters, tol, check, precond)
     if _native.library(b, device) is None:
         with _stream.reserve(b, vectors, device):
@@ -289,7 +304,7 @@ def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
     return None if x is None else x.to(device)
 
 
-def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None):
+def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0):
     """The same loop in PyTorch: for devices without the native module."""
     if x0 is None:
         x = torch.zeros_like(b)
@@ -305,6 +320,9 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None):
     p = z.clone()
     rs = _dot(r, z)
     stop = (tol * torch.linalg.vector_norm(b)) ** 2 if tol > 0 else None
+    if drop:
+        left = drop**2 * _dot(r, r)
+        stop = left if stop is None else torch.maximum(stop, left)
     for i in range(iters):
         q = normal(p)
         if lam:
@@ -574,11 +592,24 @@ def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=
 
 
 def _library_prior(prior) -> bool:
-    """Whether everything a derivative can reach is in the prior's weight."""
+    """Whether everything a derivative can reach is a tensor the prior has, or one
+    of the priors it is made of."""
     from .priors import Prior
 
     known = type(prior).__module__ == Prior.__module__
     return known and not hasattr(prior, "denoiser")
+
+
+def _fixed(prior) -> bool:
+    """Whether no derivative is asked for by what the prior is made of, and that is
+    known: a function or a network may hold anything."""
+
+    def still(v) -> bool:
+        if isinstance(v, tuple | list):
+            return all(map(still, v))
+        return _fixed(v) if hasattr(v, "prox") else not tracked(v)
+
+    return _library_prior(prior) and all(map(still, vars(prior).values()))
 
 
 def _linear_prox(prior, prox, point, joint_axes=None):
@@ -609,7 +640,7 @@ def _linear_prox(prior, prox, point, joint_axes=None):
 def _parameters(prior, prox, point):
     """The proximal step at a fixed ``point``, where it depends on something
     that is differentiated; None otherwise."""
-    if _library_prior(prior) and not tracked(getattr(prior, "weight", None)):
+    if _fixed(prior):
         return None
     p = prox(point().clone())
     return p if tracked(p) else None
@@ -715,10 +746,11 @@ def admm(
     b: torch.Tensor,
     priors,
     *,
-    rho: float | Sequence[float] = 0.5,
+    rho: float | Sequence[float] | None = None,
     iters: int = 30,
     cg_iters: int | None = None,
-    cg_tol: float = 1e-5,
+    cg_tol: float | None = None,
+    cg_drop: float | None = None,
     x0: torch.Tensor | None = None,
     alpha: float = 1.6,
     abstol: float = 0.0,
@@ -730,7 +762,7 @@ def admm(
     tau_max: float = 20.0,
     hogwild: bool = False,
     monitor: Callable[[int, torch.Tensor], None] | None = None,
-    precond=None,
+    precond="auto",
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """ADMM for ``min_x 1/2 ||A x - y||^2 + sum_j g_j(G_j x)`` with
@@ -740,15 +772,20 @@ def admm(
     ``prox(v, step)`` and ``transform(shape)`` (None for the identity) works.
 
     Each iteration solves ``(A^H A + rho sum_j G_j^H G_j) x = b + rho sum_j
-    G_j^H (z_j - u_j)`` by at most ``cg_iters`` (10, or 2
-    with a preconditioner) warm-started
-    conjugate-gradient steps (fewer once the residual is below ``cg_tol``
-    times the right-hand side; a warm start is soon that close, and a looser
-    tolerance than this one then stalls: after 40 iterations a 48-spoke radial
-    image was 2 % from the solution with 1e-4, 0.06 % with 1e-5), then updates
-    each ``z_j`` by its prox and the scaled dual ``u_j``.  ``A.N`` and
-    ``G_j.N`` are compiled kernels; an identity costs none, and the finite
-    differences of total variation are taken inside the solver's own passes.
+    G_j^H (z_j - u_j)`` by at most ``cg_iters`` (10) warm-started
+    conjugate-gradient steps, which end once the residual has fallen to
+    ``cg_drop`` (0.1) times what the warm start left: a few iterations more than
+    with exact solves reach the same distance from the solution, for a third to
+    two thirds of the products with ``A.N``.  They also end once it is below ``cg_tol``
+    times the right-hand side.  That is 1e-7 here, for rounding alone: a warm
+    start is soon close, and a loose tolerance then stalls (after 40 iterations
+    a 48-spoke radial image was 2 % from the solution with 1e-4).  Whoever sets
+    ``cg_iters`` or ``cg_tol`` gets these alone, unless ``cg_drop`` is set too;
+    without it the defaults are 1e-5, and 2 steps with a preconditioner, as in
+    ``mr.ADMMBlock``.  Then ADMM updates each ``z_j`` by its prox and the scaled
+    dual ``u_j``.  ``A.N`` and ``G_j.N`` are compiled kernels; an identity costs
+    none, and the finite differences of total variation are taken inside the
+    solver's own passes.
     Per prior it holds two arrays of the size of ``G_j x``, and only one,
     ``z_j + u_j``, for ``L1``, ``L2``, ``NonNegative`` and ``TotalVariation``
     where no residuals are computed.  The field of
@@ -759,7 +796,13 @@ def admm(
     ``iters`` counts these outer iterations; ``maxiter`` of BART
     and bartorch is a budget of conjugate-gradient steps instead.
 
-    - ``rho``: one value, or one per iteration (the last is repeated).
+    - ``rho``: one value, or one per iteration (the last is repeated).  Any gives
+      the same solution, after very different numbers of iterations: often ten
+      times as many for one that is thirty times too large.  Without one the
+      thresholds of the priors are made a fifth of the image's size, for one more
+      product with ``A.N``: over total variation, wavelets and low rank, weights
+      a hundredfold apart and four encodings this took 16 to 60 % more iterations than
+      the best value.  It is 0.5, as in BART, for priors without a threshold.
     - ``alpha``: over-relaxation; 1 is plain ADMM.
     - ``abstol``, ``reltol``: stop when the primal and the dual residual are
       both below their tolerance.  Both zero: never.
@@ -768,11 +811,13 @@ def admm(
       case.  ``relative_norm`` compares each relative to its scale;
       ``dynamic_tau`` takes tau from the residuals, up to ``tau_max``.
     - ``hogwild``: double ``rho`` after iteration 1, 3, 7, 15, ...
-    - ``precond``: a preconditioner for the linear solves, ``mr.Circulant(A)``.
-      It follows ``rho`` and takes in the priors' transforms.  On radial and
-      spiral data the image is reached with two to four times fewer
-      applications of ``A.N``.  Any other positive definite operator is used
-      as it is, whatever ``rho``.
+    - ``precond``: a preconditioner for the linear solves, which leaves the
+      solution as it is.  By default it is ``mr.Circulant``, made here from ``A.N``
+      for one solve, where that saves time: for data off the grid and for the
+      coefficients of a basis, from ten iterations on, with one ``rho``, if it takes
+      less than an eighth of the memory that is free.  None: never.  ``mr.Circulant(A)``
+      made once serves many solves and any ``rho``.  Another positive definite
+      operator is used as it is, whatever ``rho``.
     - ``monitor(i, x)`` is called after every iteration; it must not change
       ``x``.
     - ``device``: where it runs, by default where ``b`` is, to where the image
@@ -803,7 +848,8 @@ def admm(
     priors = [priors] if hasattr(priors, "prox") else list(priors)
     if not priors:
         raise ValueError("admm needs at least one prior; without one, use cg")
-    rhos = [float(r) for r in rho] if isinstance(rho, Sequence) else [float(rho)]
+    rhos = [0.5] if rho is None else rho if isinstance(rho, Sequence) else [rho]
+    rhos = [float(r) for r in rhos]
     if not rhos or min(rhos) <= 0:
         raise ValueError("rho must be positive")
     if hogwild and dynamic_rho:
@@ -812,10 +858,23 @@ def admm(
         raise ValueError("rho follows its schedule or changes by itself, not both")
     if dynamic_tau and not dynamic_rho:
         raise ValueError("dynamic_tau sets the factor of dynamic_rho: ask for both")
+    if cg_drop is None:
+        cg_drop = 0.1 if cg_iters is None and cg_tol is None else 0.0
+    if not 0 <= cg_drop < 1:
+        raise ValueError("cg_drop is a fraction, or 0 for none")
+    # A given number of steps means those of plain conjugate gradients.
+    auto = isinstance(precond, str) and precond == "auto"
+    given_precond, precond = precond, None if auto else precond
+    auto = auto and cg_drop > 0
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
+    solve = _inner(cg_iters, cg_tol, cg_drop, precond)
+    solve["tol"] = _above_rounding(solve["tol"], b)
     recording = torch.is_grad_enabled() and _reaches(normal, b, priors)
     device = _stream._device(b.device if device is None else torch.device(device))
+    if rho is None:
+        rho = _fitting_rho(_fitted(normal, b), b, priors, device)
+        rhos = [rho]
     balance = _Balance(
         abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
     )
@@ -833,28 +892,30 @@ def admm(
         if hogwild:  # doubled after iteration 1, 3, 7, 15, ...
             rhos = [rhos[0] * 2.0 ** (i.bit_length() - 1) for i in range(1, iters + 1)]
         how = dict(rho=rhos if len(rhos) > 1 else rhos[0], alpha=alpha)
-        how |= dict(cg_iters=cg_iters, cg_tol=cg_tol, precond=precond)
+        fixed = _inner(cg_iters, cg_tol, 0.0, precond)
+        how |= dict(cg_iters=fixed["iters"], cg_tol=fixed["tol"], precond=precond)
         given = b.to(device), _to(x0, device)
         return _in_steps(normal, *given, priors, iters, monitor, how).to(b.device)
     if recording and device != b.device:
         # The derivative is taken there too: at the priors' arguments.
         given = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
+        given |= dict(cg_drop=cg_drop)
         given |= dict(alpha=alpha, abstol=abstol, reltol=reltol, mu=mu)
         given |= dict(dynamic_rho=dynamic_rho, dynamic_tau=dynamic_tau)
         given |= dict(relative_norm=relative_norm, tau_max=tau_max, hogwild=hogwild)
-        given |= dict(x0=_to(x0, device), monitor=monitor, precond=precond)
+        given |= dict(x0=_to(x0, device), monitor=monitor, precond=given_precond)
         return admm(normal, b.to(device), priors, **given).to(b.device)
 
     if not (recording or balance.wanted or monitor):
         how = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
-        how |= dict(alpha=alpha, hogwild=hogwild)
+        how |= dict(cg_drop=cg_drop, alpha=alpha, hogwild=hogwild)
         one, start, count = b, x0, 1
         if stack is not None:
             one, count = stack[0], len(stack)
             start = None if x0 is None else x0.expand(b.shape).reshape(stack.shape)
         parts = None
         if not precond:
-            times = count * iters * _inner(cg_iters, None)
+            times = count * iters * solve["iters"]
             at = _where(b) if device == b.device else device
             held = 4 + 2 * len(priors)
             parts = _places.plan(normal, priors, one, at, times, held)
@@ -862,8 +923,7 @@ def admm(
 
             def run(N, b, priors, x0, launch):
                 G = [p.transform(tuple(b.shape)) for p in priors]
-                inner = {"iters": _inner(cg_iters, None), "tol": cg_tol, "check": 1}
-                given = N, b, [_counted(p) for p in priors], G, rhos, iters, inner, x0
+                given = N, b, [_counted(p) for p in priors], G, rhos, iters, solve, x0
                 more = {"image_only": True, "launch": launch}
                 _native.admm(*given, alpha, balance, hogwild, None, **more)
 
@@ -875,7 +935,7 @@ def admm(
                 return x.view(b.shape)
 
             def part(N, b, priors, x0, _):
-                return admm(N, b, priors, x0=x0, **how)
+                return admm(N, b, priors, x0=x0, precond=None, **how)
 
             return parts.solve(part, start, stack=stack).view(b.shape)
         if stack is not None:
@@ -915,26 +975,25 @@ def admm(
     vectors += 3 if linear else 2
     if balance.wanted:  # G^H z and G^H u; and G x, in the shared memory
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
-    if precond is not None:
-        vectors += 1
     vectors += _stream.to_come(b, normal)
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None
     if native and precond is None and all(g is None for g in G):
-        inner = iters * _inner(cg_iters, None)
-        few = _places.plan(normal, [], b, device, inner, 4)
+        turns = iters * solve["iters"]
+        few = _places.plan(normal, [], b, device, turns, 4)
         if few is None and any(
             _layout.moved(p, range(b.dim())) is None for p in priors
         ):
-            few = _places.within(normal, [], b, device or b.device, inner)
+            few = _places.within(normal, [], b, device or b.device, turns)
     if few is not None:
         vectors += 4 * few.size / few.count - 1
+    elif auto and len(rhos) == 1 and not (hogwild or dynamic_rho):
+        precond = _precond.chosen(normal, b, device, iters)
     like = b.new_empty(1, device=device).expand(b.shape)
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)
-    inner = {"iters": _inner(cg_iters, precond), "tol": cg_tol, "check": 1}
-    how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
+    how = {"iters": iters, "inner": solve, "alpha": alpha, "precond": precond}
     _, parts = _native.movable(priors, G, balance, x0, precond, b, rough)
     if not native:
         parts = []
@@ -1037,11 +1096,48 @@ def _run_admm(
     return x, u if image_only else [v.to(device) for v in u], rho
 
 
-def _inner(cg_iters: int | None, precond) -> int:
-    """How many steps ADMM's linear solves take by default."""
-    if cg_iters is not None:
-        return int(cg_iters)
-    return 10 if precond is None else 2
+#: Of the image's size, the thresholds of the priors at the ``rho`` of ``_fitting_rho``.
+THRESHOLD = 0.2
+
+
+@torch.no_grad()
+def _fitting_rho(normal, b, priors, device) -> float:
+    """ADMM's ``rho`` where nobody gives one.  With twice the image and twice the
+    weight the iterations are the same ones, and so it follows their ratio.  The size
+    is that of the first steepest-descent step, ``b |b|^2 / <b, N b>``, there where
+    there is something: ``sqrt(sum |x|^4 / sum |x|^2)`` does not depend on how much of
+    the image is empty.  Images that the prior looks at one by one, such as the
+    coefficients of a basis, may be of very different sizes: their mean counts."""
+    shape = tuple(b.shape)
+    found = [getattr(p, "_strength", lambda _: None)(shape) for p in priors]
+    found = [(s, p) for s, p in zip(found, priors, strict=True) if s]
+    if not found:
+        return 0.5
+    b = b.detach()
+    with _stream.reserve(b, 2, device):
+        v = b.to(device)
+        step = _ratio(_dot(v, v), _dot(v, normal(v)))
+        most = v.abs().max()
+        square = (v / most).abs().square_()
+        logs = 0.0
+        for strength, prior in found:
+            seen = prior._looks_along(shape)
+            sizes = _ratio(square.square().sum(seen), square.sum(seen)).sqrt_()
+            image = float(most) * float(step) * float(sizes.mean())
+            if not image > 0:
+                return 0.5
+            logs += math.log(strength / (THRESHOLD * image)) / len(found)
+    return math.exp(logs)
+
+
+def _inner(cg_iters: int | None, cg_tol: float | None, cg_drop: float, precond):
+    """When ADMM's linear solves end."""
+    if cg_iters is None:
+        cg_iters = 10 if cg_drop or precond is None else 2
+    if cg_tol is None:
+        cg_tol = 1e-7 if cg_drop else 1e-5
+    settings = {"iters": int(cg_iters), "tol": float(cg_tol), "check": 1}
+    return settings | ({"drop": float(cg_drop)} if cg_drop else {})
 
 
 def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
@@ -1072,9 +1168,12 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     if not given and not tracked(source):
         return x
     linear = [_linear_prox(prior, at, point()) for prior, at, point in parts]
+    real = None if any(g is None for g in G) else real_images(normal)
 
     @torch.no_grad()
     def adjoint(g):
+        if real is not None:
+            g = real(g)
         with _stream.reserve(g, vectors):
             back = [pair[0] for pair in linear]
             w, duals, _ = _run_admm(normal, g, back, G, [rho], **how)
@@ -1213,7 +1312,8 @@ def _admm(
             rhs.add_(back(g, d), alpha=rho)
             zj.add_(uj)
         at = None if precond is None else _At(precond, rho)
-        x = _cg(system, rhs, rho * identities, x, **inner, precond=at)
+        steps = _cg_in_python if inner.get("drop") else _cg
+        x = steps(system, rhs, rho * identities, x, **inner, precond=at)
         del rhs
         if image_only and i + 1 == iters and not balance.wanted:
             if monitor is not None:
