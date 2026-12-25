@@ -1487,7 +1487,7 @@ class _Patched(torch.autograd.Function):
     def backward(ctx, g):
         flat, sigma, *weights = ctx.saved_tensors
         if flat is None:
-            flat = ctx.aside.to(g.device, non_blocking=True)
+            flat = _stream.fetched(ctx.aside, g.device)
         device = ctx.job.owner.device
         cuda = [device] if ctx.cuda is not None else []
         with torch.random.fork_rng(devices=cuda):

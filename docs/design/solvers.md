@@ -129,7 +129,10 @@ and the peak on the card beside what was held before:
 
 At 192^3 the images kept for the gradient wait in host memory (`_stream.aside`), which
 is most of the smaller peak and the reason why training IST and PRIDU is no faster there:
-the copies take turns with the kernels.
+the copies took turns with the kernels when this was measured. Where the card has 16
+times an image free they now have a stream of their own, and what a step kept comes back
+while the step after it is transposed (`_stream.Early`); with less room they still take
+turns, which holds one image less.
 
 On 2-D images IST and FISTA were slower in C++, by up to 0.2 ms a step in training:
 every call of a network made its lists again, which took longer than its steps. For

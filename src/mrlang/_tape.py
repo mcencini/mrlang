@@ -104,7 +104,7 @@ def _less_one(counts):
 def alone(t: torch.Tensor) -> bool:
     """Whether nothing but Python's one object refers to ``t`` or its memory: no
     view, no graph that saved it, no other place its gradient goes to."""
-    if _ALONE is None or t.is_conj() or not t.is_contiguous():
+    if _ALONE is None or t.is_conj() or not t.is_contiguous() or _stream.leaving(t):
         return False
     if t.numel() * t.element_size() != t.untyped_storage().nbytes():
         return False
@@ -704,7 +704,7 @@ class _Step(torch.autograd.Function):
         ctx.plan, ctx.needs, ctx.values = plan, needs, values
         ctx.device = None if given is None else given.device
         made, saved = plan.forward(needs, values, inputs, spent)
-        ctx.aside = [_stream.aside(t) for t in saved]
+        ctx.aside, ctx.early = [_stream.aside(t) for t in saved], None
         stay = zip(saved, ctx.aside, strict=True)
         ctx.save_for_backward(*(t if away is None else None for t, away in stay))
         return tuple(made)
@@ -721,6 +721,8 @@ class _Step(torch.autograd.Function):
             spent = ()
         grads = [g.resolve_conj().contiguous() for g in grads if g is not None]
         saved = _back(ctx)
+        for f, _ in ctx.next_functions:
+            _ahead(f)
         numbers, made = ctx.plan.backward(
             ctx.needs, given, ctx.values, saved, grads, spent, None not in ctx.aside
         )
@@ -735,11 +737,32 @@ class _Step(torch.autograd.Function):
 
 def _back(node) -> list[torch.Tensor]:
     """What a step kept, where it runs."""
-    device = node.plan.device
+    early, node.early = node.early or {}, None
     return [
-        t if away is None else away.to(device, non_blocking=True, copy=True)
-        for t, away in zip(node.saved_tensors, node.aside, strict=True)
+        (
+            t
+            if away is None
+            else (
+                early.pop(i).take()
+                if i in early
+                else _stream.fetched(away, node.plan.device)
+            )
+        )
+        for i, (t, away) in enumerate(zip(node.saved_tensors, node.aside, strict=True))
     ]
+
+
+def _ahead(node) -> None:
+    """Has what a step kept come back while the one after it is transposed."""
+    if not isinstance(getattr(node, "plan", None), Plan) or node.early is not None:
+        return
+    node.early = {}
+    for i, away in enumerate(node.aside):
+        if away is not None:
+            coming = _stream.Early.start(away, node.plan.device)
+            if coming is None:
+                return
+            node.early[i] = coming
 
 
 def iterated(made, begin, source, grads, start, iters: int, tol: float):
