@@ -130,13 +130,8 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
     maps = P.Successive(P.Wavelet((-3, -2, -1), 1.0, joint_axes=0), maps)
     prior = P.Parts((3, maps), (G.pages, None))
     ridge = torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1, 1)
-    short = dict(
-        zip(
-            ("iters", "cg_iters"),
-            map(int, filter(None, steps.split("x"))),
-            strict=False,
-        )
-    )
+    given = [int(v) for v in steps.split("x") if v]
+    short = dict(zip(("iters", "cg_iters"), given, strict=False))
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
         x0 = start(y, traj, G, data / psf)
@@ -144,12 +139,9 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
         x = mr.irgnm(
             F, y.mul_(data), x0, prior=prior, ridge=ridge, **(SETTINGS | short)
         )
-        (
-            print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
-            if spatial[0] <= 48
-            else None
-        )
-    p, _ = G.split(x)
+    if spatial[0] <= 48:  # holds the images of all coils
+        print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
+    p = x[: G.maps]
     torch.save(G.model.T1(p).cpu(), "T1.pt")
 
 

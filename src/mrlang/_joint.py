@@ -469,7 +469,7 @@ class FrameByFrame:
     #: Bytes of one image of all coils from which on volumes are taken a coil at
     #: a time: then no more than one coil's map is held, made from its block of
     #: k-space for every pass.
-    COILS = {"cpu": 8 << 20, "cuda": 64 << 20}
+    COILS = {"cpu": 4 << 20, "cuda": 64 << 20}
 
     def __init__(self, G: JointCoils, E: _Block, y: torch.Tensor) -> None:
         self.G, self.y = G, y
