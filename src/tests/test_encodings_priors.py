@@ -385,6 +385,8 @@ def test_all_blocks_of_a_voxel_together(device, shape, axes, joint, block):
         ((3, 16, 24), (1, 2), None, dict(block=4, overlapping=True)),
         ((2, 3, 12, 8, 6), (2, 3, 4), (1,), dict(block=(4, 2, 3), overlapping=True)),
         ((9, 12, 40), (1, 2), None, dict(block=(4, 5), overlapping=True)),
+        # rows long enough for the card's wider blocks
+        ((3, 6, 400), (1, 2), None, dict(block=(4, 5), overlapping=True)),
         ((20, 8, 8), (1, 2), None, dict(block=2, overlapping=True)),
     ],
 )
