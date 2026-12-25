@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 
+#define MRLANG_LINES_ON_HOST
 #include "cuda_runtime.h"
 
 #define __CUDACC__

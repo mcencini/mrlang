@@ -1055,6 +1055,39 @@ next: the cost model's choice of the number of units from memory and the
 transfer term, and the same schedule as the default where the acceptance
 rule allows.
 
+### Interleaved parts of one axis: tried, left out (2026-12-25)
+
+Four units by the parity of two axes transform along the first axis twice as often as
+they need to. The frequencies of the first axis alone can be dealt out to K units
+instead: unit r takes k = K q + r of the 2 n frequencies. Then
+
+    X[K q + r] = sum_j (x[j] exp(-2 pi i j r / 2n)) exp(-2 pi i j q / (2n / K)),
+
+a transform of 2n/K places of the image under a ramp, which wraps around where that is
+shorter than the image: the first step of a transform decimated in frequency. It was
+built (`mri.pad {corner, wrap}`, line kernels that add up as they load; commits 3703273
+and d02bb86) and gave the same numbers. On an A40, 256^3, rank 4, 8 coils, all with
+cuFFTDx, a normal alone:
+
+| units | slots | ms | held, MiB |
+|---|---|---|---|
+| all on the card | | 281 | 3749 |
+| two by parity | 2 | 317 | 3777 |
+| two by parity | 1 | 372 | 2497 |
+| four interleaved | 2 | 417 | 2497 |
+| pairs | 2 | 474 | 2341 |
+| four interleaved | 1 | 497 | 1857 |
+| pairs | 1 | 521 | 1701 |
+| eight interleaved, our own transform | 1 | 807 | 1537 |
+
+At equal memory two units by parity are faster, and against the pairs one slot is 5 %
+faster for 156 MiB more. That does not pay for seven more kernel forms, so what stayed
+is cuFFTDx for the two units by parity (558 to 372 ms).
+
+The function made a unit at a time differs by 1.6e-3 from the one made on the doubled
+grid, with every number of units: its NUFFT has another grid along the split axis, and
+the tolerance is about that.
+
 ### RTX 4060, 2026-12-23: our transform against cuFFTDx
 
 Same generated kernel, 4 coils, rank 1, idle card (commit 2a8bbcd):

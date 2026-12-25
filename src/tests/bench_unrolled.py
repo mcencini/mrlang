@@ -3,7 +3,7 @@ PyTorch, of PyTorch with checkpoints set by hand, and of mrlang.
 
     python src/tests/bench_unrolled.py [cpu|cuda] how=plain|steps|careful|mrlang|again
         [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G] [card=8G]
-        [batch=N] [last=0|1] [profile=1]
+        [batch=N] [last=0|1] [maps=24] [profile=1] [blame=1]
         [save=FILE] [like=FILE]
 
 The network is MoDL's: ``iters`` times a linear solve by ``cg`` steps of conjugate
@@ -19,8 +19,10 @@ samples, kept in single precision.
 
 The gradient of a linear solve is that of its steps in PyTorch, and that of the solution
 in mrlang: the two agree where ``cg`` is enough (``save=`` keeps the gradients, and
-``like=`` compares with a file).  ``card=8G`` leaves that much of a card.  One variant a
-process; memory as in ``bench_iteration.py``, above what is held before the step.
+``like=`` compares with a file).  ``card=8G`` leaves that much of a card;
+``blame=1`` prints what is on it where that is too little; ``maps=24`` keeps the coil
+maps as k-space kernels of that size (mrlang alone).  One variant a process;
+memory as in ``bench_iteration.py``, above what is held before the step.
 """
 
 import sys
@@ -29,6 +31,7 @@ import time
 import mrlang as mr
 import torch
 from bench_iteration import CARD, MIB, Meter
+from mrlang import _coils
 from mrlang._stream import _bytes
 from torch.utils.checkpoint import checkpoint
 
@@ -146,20 +149,46 @@ def smaller_card() -> list:
     ]
 
 
+def blame(*_, least: float = 64.0) -> None:
+    """The arrays on the card now, in MiB, and the lines of mrlang that made them."""
+    for part in torch.cuda.memory._snapshot()["segments"]:
+        for block in part["blocks"]:
+            size = block["size"] / MIB
+            if size < least:
+                continue
+            frames = [f for f in block.get("frames", ()) if "mrlang/" in f["filename"]]
+            at = " < ".join(
+                f"{f['filename'].rsplit('/', 1)[-1]}:{f['line']} {f['name']}"
+                for f in frames[:6]
+            )
+            print(f"{size:8.0f} {block['state']:<18} {at}")
+
+
 def main() -> None:
+    if "blame" in given:
+        torch.cuda.memory._record_memory_history(context="alloc", stacks="python")
+        # While it fails: once it has, the solver's vectors are given back.
+        torch._C._cuda_attach_out_of_memory_observer(blame)
     rest = smaller_card()
     before = (torch.cuda.mem_get_info() if CARD else (0, 0))[0] / MIB
     maps, mask, image = problem()
     torch.manual_seed(0)
     net = mr.nets.UNet(2).to(device)
     shape = (n, n, n)
-    C = mr.Coils(maps, shape)
+    if "maps" in given:  # as k-space kernels of that size: mrlang alone
+        size = min(int(given["maps"]), n)
+        maps = _coils.read_maps(maps, size, shape)
+        C = _coils.coils_of(maps, shape)
+    else:
+        C = mr.Coils(maps, shape)
     A = (
         mr.Sampling(mask, C.oshape)
         @ mr.FFT(C.oshape, axes=(-3, -2, -1), centred=False)
         @ C
     )
     N, b = A.N, A.N(image)
+    if "blame" in given:
+        print(N.plan(torch.device("cuda", 0)))
     if how in ("mrlang", "again"):
         dtype = {"dtype": torch.bfloat16} if "bf16" in given else {"dtype": None}
         if "batch" in given:

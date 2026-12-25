@@ -895,13 +895,15 @@ def _line_volumes(split: Split, device: torch.device) -> int:
         from ._counts import callback_volumes
 
         return callback_volumes(_product(split.core))
-    ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
+    ops = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
     fill = next(f for f in ops if getattr(f, "corner", False))
     small, big = fill.ishape, fill.oshape
     if device.type == "cuda":
         from ._cost import between
 
-        return between(small[1:], big[1:])
+        d = next(len(f.axes) for f in ops if hasattr(f, "axes"))
+        lead = math.prod(big[1 : len(big) - d])
+        return lead * between(small[-d:], big[-d:])
     ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
     lead = math.prod(big[1 : len(big) - ndim])
     n, long = small[len(small) - ndim :], big[len(big) - ndim :]
