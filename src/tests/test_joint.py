@@ -338,6 +338,8 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     assert rel(gradient, expected) < close
     d = cplx(*G.ishape, seed=6, device=device)
     assert rel(normal(d), whole(d)) < close
+    both = problem.step(x, about=True)[0]
+    assert rel(both, gradient + normal(x)) < close
     # And as steps of a loop in C++.
     solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole)]
     assert rel(*solved) < 10 * close
@@ -374,6 +376,7 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
     x[:2] = x[:2].real
     y, d = (cplx(*s, seed=5, device=device) for s in (F.oshape, G.ishape))
     whole = _Problem(F, y).step(x, whole=True)
+    monkeypatch.setattr(_joint._CoilByCoil, "TOGETHER", {device: 3})
     for room, normals in ((0, _joint._CoilByCoil), (1 << 40, _joint._FramedNormal)):
         monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: room})
         gradient, normal, _ = _Problem(F, y).step(x)
@@ -382,6 +385,9 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
         # The matrices are in bfloat16.
         assert rel(gradient, whole[0]) < 2e-3
         assert rel(normal(d), whole[1](d)) < 2e-3
+        # The right-hand side for the next x itself, without a product for it.
+        both, normal, _ = _Problem(F, y).step(x, about=True)
+        assert rel(both, gradient + normal(x)) < 1e-4
         solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole[1])]
         assert rel(*solved) < 1e-2
 
@@ -422,6 +428,8 @@ def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     y, d = (cplx(*s, seed=5, device=device) for s in (F.oshape, G.ishape))
     gradient, normal, _ = _Problem(F, y).step(x, whole=True)
     monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: 0})
+    # The last group is not full.
+    monkeypatch.setattr(_joint._CoilByCoil, "TOGETHER", {device: 5})
     g, N, _ = _Problem(F, y).step(x)
     assert type(N) is _joint._CoilByCoil and isinstance(N.s, Halves)
     images = M(x[:3])
@@ -430,6 +438,8 @@ def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     assert N.s.rest is None  # not needed once the gradient is there
     assert rel(g, gradient) < 1e-4
     assert rel(N(d), normal(d)) < 2e-3
+    both, N, _ = _Problem(F, y).step(x, about=True)
+    assert rel(both, g + N(x)) < 1e-5
 
 
 @pytest.mark.parametrize("reals", [0, 1, 2, 3])
@@ -522,7 +532,7 @@ def test_a_damped_step_goes_less_far_and_leaves_the_solution():
     how = dict(alpha=0.01, alpha_min=0.01, ridge=ridge, prior=prior)
 
     def fit(x, damping, iters=1):
-        precond = mr.Voxelwise(0.02, 20, 10, damping)
+        precond = mr.Voxelwise(0.02, 20, 10, damping, last=0)
         return mr.irgnm(F, y, x, iters=iters, precond=precond, **how)
 
     free, held = fit(x0, 0.0), fit(x0, 0.1)
@@ -533,8 +543,35 @@ def test_a_damped_step_goes_less_far_and_leaves_the_solution():
     assert rel(fit(end, 0.1), end) < 5e-3
 
 
+def test_admm_with_a_prior_on_maps_over_their_norms():
+    """What admm gives a prior is the image and the dual: with the norm of these,
+    and not of the maps, it ends elsewhere than fista."""
+    P = mr.priors
+    b = cplx(3, 16, 18, seed=1) + 2.0
+    N = mr.Diagonal(1.0 + torch.rand(b.shape, generator=torch.manual_seed(2)))
+    maps = P.Successive(
+        P.Normalized(P.L1(0.01)), P.Parts((2, P.RealAbove()), (1, None))
+    )
+    prior = P.Parts((2, None), (3, maps))
+    N = mr.Diagonal(torch.cat([N.weights[:2], N.weights]))
+    b = torch.cat([b[:2], b])
+    want = mr.fista(N, b, prior, step=0.05, iters=1000)
+    x = b
+    for _ in range(12):  # each with the norms of the one before, as Newton steps
+        x = mr.admm(N, b, prior._near(x), rho=0.05, iters=200, cg_iters=10)
+    # fista's own norm is of maps that a step has moved: closer the shorter it is.
+    assert rel(x, want) < 0.1
+    without = mr.admm(N, b, prior, rho=0.05, iters=200, cg_iters=10)
+    assert rel(without, want) > 0.5
+    zero = P.Normalized(P.L1(0.05))._near(torch.zeros(2, 4, 4))
+    v = cplx(2, 4, 4, seed=3)  # nothing to take a norm of
+    assert torch.equal(
+        zero.prox(v.clone(), 1.0), P.Normalized(P.L1(0.05)).prox(v.clone(), 1.0)
+    )
+
+
 @pytest.mark.parametrize("samples", [40, 600])  # sums along the rows, a grid
-def test_maps_stay_within_their_bounds_between_steps(samples):
+def test_maps_stay_within_their_bounds_between_steps(samples, monkeypatch):
     """In 2-D: what admm returns has not been through the prior."""
     G = mr.JointCoils(balanced((12, 14)), 2)
     k = (torch.rand(12, samples, 2) - 0.5) * torch.tensor([14.0, 12.0])
@@ -549,6 +586,13 @@ def test_maps_stay_within_their_bounds_between_steps(samples):
     x = mr.irgnm(F, y, x0, **how)
     assert float(x[:2].real.min()) >= 0.9 - 1e-6
     assert rel(F(x), y) < rel(F(x0), y)
+    # The last step is fista's.
+    how |= dict(iters=1, precond=mr.Voxelwise())
+    begun = mr.irgnm(F, y, x0, **how)
+    how |= dict(precond=None, cg_iters=40, alpha=0.005)
+    turns = mr.IRGNMBlock._turns
+    monkeypatch.setattr(mr.IRGNMBlock, "_turns", lambda self, k: turns(self, 1))
+    assert rel(mr.irgnm(F, y, begun, **how), x) < 1e-3
 
 
 @pytest.mark.parametrize("real", [True, False])
@@ -596,6 +640,61 @@ def test_the_pass_of_a_card_on_the_host(real, tmp_path):
             out = z.clone() if gather else torch.empty(want.shape) + 0j
             at = [t.data_ptr() for t in (S, s, w)]
             p = Seen(*at, 0.5, maps, COILS, frames, voxels, real, way)
+            arrays = (given.data_ptr(), None, out.data_ptr(), None)
+            assert run(*arrays, ctypes.byref(p), *stream) == 0
+            assert rel(out, want) < 1e-5
+
+
+@pytest.mark.parametrize("maps", [2, 3, 4])
+@pytest.mark.parametrize("kind", ["complex", "real", "amplitude", "product"])
+def test_images_of_a_coil_together_on_the_host(kind, maps, tmp_path):
+    """The same for several images of one coil, which a card's kernel for 3 or 4
+    maps takes in one thread: matrices, the signal as the last of them times an
+    amplitude, and both made of the maps."""
+    import ctypes
+
+    import card_on_host
+    from mrlang._joint import Seen, _series_at
+    from mrlang._runtime import series_library
+    from mrlang._samples import Factors
+
+    runs, host = [], series_library("cpu")
+    if hasattr(host, "mrlang_cpu_series_together"):
+        runs.append((host.mrlang_cpu_series, ()))
+    if card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
+        runs.append((card_on_host.build("series", tmp_path), (None,)))
+    if not runs:
+        pytest.skip("neither the module nor its sources and a compiler")
+    frames, voxels = 5, 700
+    S, s = cplx(1, voxels, seed=1), cplx(frames, voxels, seed=2)
+    w = cplx(frames, maps, voxels, seed=3)
+    if kind in ("real", "amplitude"):
+        w = w.real.to(torch.bfloat16).contiguous()
+    full, signals, of = w.to(torch.complex64), s, s
+    if kind == "amplitude":
+        of = s[0].contiguous()
+        signals = full[:, -1] * of
+    if kind == "product":
+        x, a, b = cplx(maps, voxels, seed=4), *cplx(2, frames, maps, seed=5)
+        rate, after = torch.rand(1, voxels), torch.rand(3)
+        times = [2, 0, 1, 1, 2]
+        at = torch.tensor([[0, t] for t in times])
+        w = Factors(None, None, x, a, b, at, [0] * maps, 0, 1, rate, after)
+        full = b[..., None] * torch.exp(-after[times][:, None, None] * rate)
+        full = a[..., None] + full
+        signals, of = (full * x)[:, 1:].sum(1), None
+    z = cplx(maps + 1, voxels, seed=6)
+    images = S * torch.einsum("tmv,mv->tv", full, z[:maps]) + signals * z[maps]
+    v = cplx(frames, voxels, seed=7)
+    back = torch.einsum("tmv,v,tv->mv", full.conj(), S[0].conj(), v)
+    back = z + 0.5 * torch.cat([back, (signals.conj() * v).sum(0, keepdim=True)])
+    at, real = _series_at(of, w, 0)
+    for run, stream in runs:
+        run.argtypes = [ctypes.c_void_p] * (5 + len(stream))
+        for gather, given, want in ((0, z, images), (1, v, back)):
+            way = gather | (4 if kind == "amplitude" else 0)
+            out = z.clone() if gather else torch.empty(want.shape) + 0j
+            p = Seen(S.data_ptr(), *at, 0.5, maps, 1, frames, voxels, real, way)
             arrays = (given.data_ptr(), None, out.data_ptr(), None)
             assert run(*arrays, ctypes.byref(p), *stream) == 0
             assert rel(out, want) < 1e-5

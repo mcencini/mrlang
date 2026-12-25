@@ -19,7 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from . import _items, _parts, _stream, _turns
 from ._autograd import apart
 from ._batch import Batch, together
-from ._blocks import ADMMBlock, ProximalBlock, _silent
+from ._blocks import ADMMBlock, ProximalBlock, _silent, read_once
 from ._denoiser import Denoiser
 from ._keeping import Keeping, current
 from ._stream import _bytes
@@ -230,9 +230,12 @@ class Unrolled(nn.Module):
     def _with(self, priors, divisor, tol=0.0) -> Unrolled:
         """This network with other ``priors``, those of its blocks one after
         another, and the largest eigenvalue that is known already."""
+        return self._made_of(_parts.others(self.blocks, priors, divisor))
+
+    def _made_of(self, blocks) -> Unrolled:
+        """This network of other blocks."""
         other = copy.copy(self)
         other._modules = dict(self._modules)
-        blocks = _parts.others(self.blocks, priors, divisor)
         other.blocks = nn.ModuleList(blocks)
         return other
 
@@ -288,6 +291,13 @@ class Unrolled(nn.Module):
         """``few`` has run."""
 
     def _run(self, normal, b, x0) -> torch.Tensor:
+        if not (self.checkpoint or self.detach):
+            near = read_once(self.blocks)
+            if any(one is not own for one, own in zip(near, self.blocks, strict=True)):
+                return self._made_of(near)._iterated(normal, b, x0)
+        return self._iterated(normal, b, x0)
+
+    def _iterated(self, normal, b, x0) -> torch.Tensor:
         with self._keeping():
             state = self.blocks[0].start(normal, b, x0)
             names = _fields(state)

@@ -287,6 +287,26 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     return made
 
 
+def outermost(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator whose pattern is alike along the image's first axis, without
+    its transform there: the places lie one behind the other already, so on a card
+    they are flat images of one launch (runtime/cuda/lines/plane.cuh).  With a basis
+    the coefficients lie in front of the places, not behind them, and the volume stays
+    whole.  None where it is not one, or that kernel is missing."""
+    if device.type != "cuda" or _runtime.lines() is None:
+        return None
+    found = _flat(normal, axes=(0,))
+    if found is None or found.lead or found.kernels is not None:
+        return None
+    if found.maps.device != device:  # they go over a slab at a time
+        return None
+    made = found.normal()
+    if not _runtime.line_kernel(made, device):
+        return None
+    made._in_lines = made._whole = True  # what it holds is a few planes
+    return made
+
+
 def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
     """A product between maps kept as k-space kernels, with the maps made in its
     kernel, a piece at a time (runtime/cuda/lines/made.cuh); None where a processor

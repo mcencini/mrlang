@@ -52,27 +52,26 @@ struct Group {
         C(room.data()), norm(sums.data()), cross(norm + n), within(n), edge(LANES * p.voxels),
         mine_(p.extended ? LANES * p.voxels : 0) {
     for (int v = 0; v < n; ++v)
-      within[v] = voxel(p, nullptr, v);
+      within[v] = voxel(p, Corner{}, v);
   }
 
   void blocks(int64_t from, int64_t to) {
     lanes = static_cast<int>(to - from);
     for (int w = 0; w < lanes; ++w) {
-      int64_t start[MAX_AXES], at;
-      const bool around = corner(p, from + w, at, start);
-      base[w] = p.data + at;
+      const Corner c = corner(p, from + w);
+      base[w] = p.data + c.at;
       offsets[w] = within.data();
       mine[w] = nullptr;
-      if (!around)
+      if (!c.around)
         continue;
       int64_t *const own = edge.data() + int64_t(w) * n;
       for (int v = 0; v < n; ++v)
-        own[v] = voxel(p, start, v);
+        own[v] = voxel(p, c, v);
       offsets[w] = own;
       if (p.extended) {
         char *const which = mine_.data() + int64_t(w) * n;
         for (int v = 0; v < n; ++v)
-          which[v] = inside(p, start, v);
+          which[v] = inside(p, c, v);
         mine[w] = which;
       }
     }

@@ -147,14 +147,17 @@ inline counts::Operator convolution(int64_t coils, int64_t rank, const Shape &sm
   return counts::Operator(std::move(chain));
 }
 
-/// The time of `units` turns, for each of which `unit` bytes come from host memory and
-/// `work` seconds go by: with two slots the next unit crosses meanwhile, with one it
-/// waits for the last reader of the one before.
+/// The time of `units` turns of `work` seconds, whose functions of `unit` bytes each are
+/// in host memory, with `slots` of them on the card at a time.  Every application goes
+/// through them the other way round (`_Crossing.turns` in _nufft.py), so it finds those
+/// on the card that the one before used last, and the others cross.  With two slots a
+/// unit crosses while the one before works, with one it waits for that one's last
+/// reader.  A40, 192^3 and 256^3 in two units, one slot, 4 and 8 coils: 1.8 and 4.5 ms
+/// of waiting an application, 1.7 and 4.0 to 4.4 by this.
 inline double crossed(double work, int64_t unit, int64_t units, int slots, double crossing) {
   const double way = double(unit) / crossing;
-  if (slots > 1)
-    return units * std::max(work, way);
-  return units * (work + std::max(0.0, way - WAITS * work));
+  const double waits = std::max(0.0, way - (slots > 1 ? 1.0 : WAITS) * work);
+  return units * work + std::max<int64_t>(units - slots, 0) * waits;
 }
 
 /// The schedules a case has, with their time and memory on a card.

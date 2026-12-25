@@ -44,7 +44,7 @@ from ._call import extension
 TRIALS = 5
 #: Counts with every change that makes kernels of the same form faster or
 #: slower: what was timed before it is not looked at again.
-KERNELS = 9
+KERNELS = 11
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,7 @@ class Machine:
     fast: float = 0.0  # as ``lines``, with cuFFTDx inside; 0: no better
     folds: float = 0.0  # products of a fold's kernel; 0: as the lines give them
     crossing: float = 6e9  # bytes from page-locked host memory, PCIe 3.0 x8
+    processors: float = 0.0  # that run blocks; 0: not known
 
 
 @functools.cache
@@ -197,6 +198,9 @@ def measured(device: torch.device) -> Machine:
 
     library, apart = transform((0, 1, 2)), transform((0, 1))
     m = Machine(memory, cache, holds, library, apart, library, launch)
+    if device.type == "cuda":
+        found = torch.cuda.get_device_properties(device).multi_processor_count
+        m = replace(m, processors=float(found))
     waiting = torch.ones(1 << 24).pin_memory()
     there = torch.empty_like(waiting, device=device)
     took = _best(lambda: there.copy_(waiting), device)

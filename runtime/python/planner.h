@@ -135,11 +135,12 @@ template <> struct From<counts::Pass> {
     if (PyErr_Occurred())
       return {};
     return {p.at<double>(0), p.at<double>(1), p.at<double>(2), p.at<int64_t>(3), p.at<bool>(4),
-            p.at<bool>(5),   p.at<double>(6), p.at<double>(7)};
+            p.at<bool>(5),   p.at<double>(6), p.at<double>(7), p.at<bool>(8)};
   }
 };
 Ref made(const counts::Pass &p) {
-  return tuple(p.moved, p.work, p.flight, p.calls, p.library, p.apart, p.points, p.folds);
+  return tuple(p.moved, p.work, p.flight, p.calls, p.library, p.apart, p.points, p.folds,
+               p.meanwhile);
 }
 
 /// The fields of _choices.Machine, in order.
@@ -150,7 +151,7 @@ template <> struct From<card::Machine> {
       return {};
     return card::Machine{m.at<double>(0), m.at<double>(1), m.at<double>(2),  m.at<double>(3),
                          m.at<double>(4), m.at<double>(5), m.at<double>(6),  m.at<double>(7),
-                         m.at<double>(8), m.at<double>(9), m.at<double>(10)}
+                         m.at<double>(8), m.at<double>(9), m.at<double>(10), m.at<double>(11)}
         .complete();
   }
 };
@@ -230,7 +231,7 @@ template <> struct From<host::Reached> {
 
 Ref made(const card::Machine &m) {
   return tuple(m.memory, m.cache, m.holds, m.library, m.apart, m.lines, m.launch, m.products,
-               m.fast, m.folds, m.crossing);
+               m.fast, m.folds, m.crossing, m.processors);
 }
 Ref made(const host::Processor &m, PyObject *library) {
   return tuple(m.moving, m.along, m.across, m.within, m.moving_alone, m.along_alone, m.fresh,
@@ -268,23 +269,23 @@ PyObject *counted_new(std::vector<counts::Factor> factors) {
 
 /// 0: plain kernels, 1: line kernels, 2: inside the library's transform, 3: the same
 /// where the transforms along the last axis cancel
-std::vector<counts::Pass> passes(const counts::Operator &op, int way) {
+std::vector<counts::Pass> passes(const counts::Operator &op, int way, int64_t processors = 0) {
   return way == 0   ? counts::plain(op)
-         : way == 1 ? counts::lines(op)
+         : way == 1 ? counts::lines(op, processors)
                     : counts::callbacks(op, way == 3);
 }
 std::vector<host::Trip> trips(const counts::Operator &op, int way, int64_t threads) {
   return way == 0 ? host::plain(op, threads) : host::lines(op, threads);
 }
 
-PyObject *counted_passes(const counts::Operator &op, int way) {
-  return mapped(passes(op, way), [](const counts::Pass &p) { return made(p); }).release();
+PyObject *counted_passes(const counts::Operator &op, int way, int64_t processors) {
+  return mapped(passes(op, way, processors), [](const counts::Pass &p) { return made(p); }).release();
 }
 PyObject *counted_trips(const counts::Operator &op, int way, int64_t threads) {
   return mapped(trips(op, way, threads), [](const host::Trip &t) { return made(t); }).release();
 }
 PyObject *counted_on_card(const counts::Operator &op, int way, card::Machine m) {
-  return PyErr_Occurred() ? nullptr : object(card::seconds(passes(op, way), m));
+  return PyErr_Occurred() ? nullptr : object(card::seconds(passes(op, way, int64_t(m.processors)), m));
 }
 PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m,
                           host::Reached reached) {
@@ -305,7 +306,7 @@ PyObject *host_rate(host::Processor m, double far, int64_t busy) {
 }
 
 PyMethodDef counted_methods[] = {
-    python<counted_passes>("passes", "passes(way): a card's"),
+    python<counted_passes>("passes", "passes(way, processors): a card's"),
     python<counted_trips>("trips", "trips(way, threads): a processor's"),
     python<counted_on_card>("on_card", "on_card(way, machine): seconds"),
     python<counted_on_host>("on_host", "on_host(way, processor, reached): seconds"),

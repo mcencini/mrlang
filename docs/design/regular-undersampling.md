@@ -211,9 +211,10 @@ A matrix along an axis (ramps, coil compression, a basis), ms / MiB added:
 
 | | loops, before | compiled | PyTorch's product |
 |---|---|---|---|
-| ramps, 156 | 5.70 / 0 | 0.11 / 0 | 0.09 / 3 |
-| ramps, 310 | 57.24 / 0 | 0.76 / 0 | 0.71 / 46 |
-| ramps, 496 | 459.27 / 0 | 3.55 / 0 | 1.53 / 88 |
+| ramps, 156 | 5.70 / 0 | 0.076 / 0 | 0.092 / 3 |
+| ramps, 310 | 57.24 / 0 | 0.61 / 0 | 0.71 / 46 |
+| ramps, 400 | 240.22 / 0 | 1.23 / 0 | 1.08 / 64 |
+| ramps, 496 | 459.27 / 0 | 2.08 / 0 | 1.53 / 88 |
 | field map, 136 | 3.43 / 0 | 0.18 / 0 | 0.18 / 10 |
 | field map, 270 | 7.47 / 0 | 0.31 / 0 | 0.35 / 16 |
 | field map, 432 | 13.71 / 0 | 0.28 / 0 | 0.25 / 10 |
@@ -222,17 +223,31 @@ A matrix along an axis (ramps, coil compression, a basis), ms / MiB added:
 
 A field map's matrices, one for every place, are larger than the card's cache, so each pass over them counts: a thread
 keeps 4 sums of 4 coils (`coils=4` of `mri-lower-matrix`, 121 registers). With 2 coils, 72 registers, it took 0.27,
-0.49 and 0.48. For ramps it keeps four sums of each of four lines (`along=4`), 9 reads for 32 products. With one sum of
-each, 6 for 8, they took 0.10, 1.43 and 4.82; with two 0.10, 0.99 and 3.36.
+0.49 and 0.48.
 
-At 496 a block of 256 threads is a strip along the sums and reads the whole matrix, 2 MB, for 8 lines, 2.0 GB in all.
-Two changes were meant to repair that: a block as a square of 64 sums and 64 lines (`squares`), 0.74 GB, and the four
-entries of a thread together in a packed matrix (`together`), one read for four. Both at once took 0.18, 4.07 and
-13.24. The kernel got the places of the entries in their vector as arguments, not as constants, so it wrote each vector
-to its stack four times a term to read one entry from it, 16 writes and 4 reads beside the 5 reads of data. The stack is
-gone now (`compiler/test/test_device_access.py` looks for one), which is not timed. With one sum a line, where nothing
-went through the stack, the two changes took 1.73 for 1.43 and 5.50 for 4.82: fewer bytes read by count did not make it
-faster. Both are off until they are timed; `bench/card_matrices.py` has them as `together` and `squares`.
+Ramps go by tiles, as in Goto's matrix product. A thread that reads its entries as it needs them waits for the card's
+memory once a term, 992 times at 496 sums. A block of 16 x 16 threads makes 64 sums of 64 lines instead, 4 of 4 a
+thread: it copies the data and the entries of 32 terms into shared memory, 25 KB, waits for them once, and multiplies
+there. No copy of the matrix is made, and a thread takes 79 registers. Forward and adjoint, ms, at 20018405:
+
+| ramps | strips: four sums of four lines a thread | the same, entries packed | tiles | PyTorch, forward |
+|---|---|---|---|---|
+| 156 | 0.112 / 0.070 | 0.139 / 0.085 | 0.076 / 0.056 | 0.092 |
+| 310 | 0.76 / 0.85 | 0.92 / 0.92 | 0.61 / 0.65 | 0.71 |
+| 400 | 2.09 / 1.92 | 1.53 / 1.66 | 1.23 / 1.27 | 1.08 |
+| 496 | 3.55 / 3.08 | 2.57 / 2.66 | 2.08 / 1.92 | 1.52 |
+
+Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, sizes that are not timed; they need the
+matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count. Packed entries
+are gone, and so are strips made into squares, which were slower still (0.141, 1.32 and 4.14).
+
+What is left at 400 and 496, by count and not timed: a thread reads 12 numbers from shared memory for 32 products. With
+8 sums of 4 lines (`deep=8`) it reads 16 for 64; `broad=32` gives a block 128 lines, so that it does not grow along the
+sums. `bench/card_matrices.py` has both.
+
+An early packed kernel took 13.24 ms at 496: it got the places of the entries in their vector as arguments, not as
+constants, and sent every entry through its stack. `compiler/test/test_device_access.py` looks for a stack, and
+`compiler/test/test_card_matrix_on_host.py` runs the card's code on the processor, a thread for a thread.
 
 ## Every EPI protocol, one by one
 
