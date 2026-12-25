@@ -19,8 +19,9 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
-from . import _tape
+from . import _tape, _turns
 from ._autograd import apart, images_only, live, tracked
+from ._blocks import ProximalBlock
 from ._linop import LinearOperator
 from ._unrolled import _each, _fields, _scans, _tensors, _with
 
@@ -98,19 +99,33 @@ class FixedPoint(nn.Module):
     def _one(self, normal, b, x0):
         block = self.block.settled() if hasattr(self.block, "settled") else self.block
         with torch.no_grad():
-            state = block.start(normal, b, x0)
+            state = first = block.start(normal, b, x0)
             names = [n for n in _fields(state) if n != "b"]
-            state, count = self._without(block, state, normal, (b, x0))
+            count = done = 0
+            stopped = False
+            if self.anderson < 2 and isinstance(block, ProximalBlock):
+                state, done, stopped = _turns.run(
+                    *(lambda k: block, state, normal, self.iters),
+                    theirs=(b, x0),
+                    still=self.tol,
+                )
+            if done:
+                # The settings are those of every step.
+                state = _with(first, names, _tensors(state, names))
+            del first  # nobody else has its arrays
+            left = 0 if done and stopped else self.iters - done
+            if left and self._measured(block, state, normal):
+                state, count = self._measuring(block, state, normal, (b, x0), left)
+                left = 0
 
             def step(values):
                 new = block(_with(state, names, values), normal)
                 return _tensors(new, names)
 
             point = _tensors(state, names)
-            if count is None:
-                how = self.iters, self.tol, self.anderson
-                point, count = _iterate(step, point, *how)
-        self.iterations = max(self.iterations, count)
+            if left:
+                point, count = _iterate(step, point, left, self.tol, self.anderson)
+        self.iterations = max(self.iterations, done + count)
         learns = any(p.requires_grad for p in block.parameters()) or tracked(b)
         moves = not isinstance(normal, LinearOperator) or live(normal)
         if not (torch.is_grad_enabled() and (learns or moves)):
@@ -124,18 +139,20 @@ class FixedPoint(nn.Module):
         begin = _Begin.apply(torch.zeros((), requires_grad=True), *point)
         made = _tensors(block(_with(state, names, begin), normal), names)
         if any(t.requires_grad for t in made):
-            made = _Implicit.apply(self, begin, made, *made)
+            made = _Implicit.apply(self, begin, made, b.grad_fn, *made)
         return block.output(_with(state, names, made))
 
-    def _without(self, block, state, normal, theirs):
-        """The state at the fixed point and the steps, where a step says how far it
-        went: then nobody needs the state before it, and each works in the arrays of
-        the last one.  Otherwise no steps, and None."""
-        measures = getattr(block, "measures", False) and self.anderson <= 1
-        if not measures or not block._measured(state, normal):
-            return state, None
+    def _measured(self, block, state, normal) -> bool:
+        """Whether a step says how far it went."""
+        measures = getattr(block, "measures", False) and self.anderson < 2
+        return measures and block._measured(state, normal)
+
+    def _measuring(self, block, state, normal, theirs, iters: int):
+        """The state at the fixed point and the steps, where they say how far they
+        went: nobody needs the state before one, and each works in the arrays of the
+        last."""
         count = 0
-        for count in range(1, self.iters + 1):  # noqa: B007
+        for count in range(1, iters + 1):  # noqa: B007
             far = [0.0, 0.0]
             state = block._advance(state, normal, False, theirs, far)
             if far[0] <= self.tol**2 * far[1]:
@@ -162,9 +179,9 @@ class _Implicit(torch.autograd.Function):
     before it would have added."""
 
     @staticmethod
-    def forward(ctx, owner, begin, recorded, *made):
+    def forward(ctx, owner, begin, recorded, source, *made):
         ctx.set_materialize_grads(False)
-        ctx.owner = owner
+        ctx.owner, ctx.source = owner, source
         # Where a gradient enters and leaves the step, without the arrays there.
         edge = torch.autograd.graph.get_gradient_edge
         ctx.begin = [edge(t) for t in begin]
@@ -197,10 +214,15 @@ class _Implicit(torch.autograd.Function):
             ]
 
         iters, tol = owner.backward_iters, owner.backward_tol
-        if owner.anderson <= 1:
-            total, count = _summed(pull, grads, iters, tol)
+        if owner.anderson < 2:
+
+            def rest(*how):
+                """The terms that are left, all in C++ where the step is one list."""
+                return _tape.iterated(ctx.recorded, begin, ctx.source, *how)
+
+            total, count = _summed(pull, grads, iters, tol, rest)
             owner.backward_iterations = max(owner.backward_iterations, count)
-            return (None, None, None, *total)
+            return (None, None, None, None, *total)
 
         # Which arrays take part shows after a few steps: ADMM's image depends
         # on the duals, and is itself only where the next solve starts.
@@ -208,39 +230,48 @@ class _Implicit(torch.autograd.Function):
         while taking != (now := [t is not None for t in v]):
             v, taking = pull(with_grads(v)), now
         moving = [i for i, t in enumerate(v) if t is not None]
-        if moving:
+        if not moving:
+            return (None, None, None, None, *with_grads(v))
 
-            def spread(some):
-                out = [None] * len(begin)
-                for i, t in zip(moving, some, strict=True):
-                    out[i] = t
-                return out
+        def spread(some):
+            out = [None] * len(begin)
+            for i, t in zip(moving, some, strict=True):
+                out[i] = t
+            return out
 
-            def step(some):
-                with images_only():
-                    new = pull(with_grads(spread(some)))
-                return [new[i] for i in moving]
+        def step(some):
+            with images_only():
+                new = pull(with_grads(spread(some)))
+            return [new[i] for i in moving]
 
-            start = [v[i] for i in moving]
-            some, count = _anderson(step, start, iters, tol, owner.anderson)
-            owner.backward_iterations = max(owner.backward_iterations, count)
-            v = spread(some)
-        return (None, None, None, *with_grads(v))
+        start = [v[i] for i in moving]
+        some, count = _anderson(step, start, iters, tol, owner.anderson)
+        v = spread(some)
+        owner.backward_iterations = max(owner.backward_iterations, count)
+        return (None, None, None, None, *with_grads(v))
 
 
-def _summed(pull, grads, iters: int, tol: float):
+def _summed(pull, grads, iters: int, tol: float, rest):
     """``v = g + J^T v`` for the gradients ``g`` and ``J^T = pull``, and the steps
     taken: ``J^T`` is linear, so a step is taken of what the last one added, and
     ``v`` is the sum of all.  That gets smaller, so a linear solve in the step needs
-    fewer digits of it each time, and there is no older ``v`` to compare with."""
-    total, new, count = list(grads), list(grads), 0
+    fewer digits of it each time, and there is no older ``v`` to compare with.
+    ``rest(d, v, steps, tol)`` may go on by itself, from the step where the same
+    arrays take part as before it: ADMM's image depends on the duals, and is itself
+    only where the next solve starts."""
+    total, new, count, taking = list(grads), list(grads), 0, None
     size = whole = _norm([g for g in grads if g is not None])
     for count in range(1, iters + 1):  # noqa: B007
         # A tenth of what is still allowed for ``v``, and no solve so loose that the
         # steps would not get smaller as they should.
         digits = min(0.1 * tol * whole / size, 0.01) if size > 0 else 0.0
         with _tape.within(digits), images_only():
-            new = pull(new)
+            now = [d is not None for d in new]
+            if rest is not None and now == taking:
+                found, rest = rest(new, total, iters - count + 1, tol), None
+                if found is not None:
+                    return found[0], count - 1 + found[1]
+            taking, new = now, pull(new)
         for i, d in enumerate(new):
             if d is None:
                 continue

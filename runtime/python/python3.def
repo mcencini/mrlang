@@ -2,6 +2,8 @@
 ; list lacks is a link error on Windows.
 LIBRARY python3.dll
 EXPORTS
+    PyBool_FromLong
+    PyBytes_FromStringAndSize
     PyCMethod_New
     PyErr_Format
     PyErr_NoMemory
@@ -16,10 +18,13 @@ EXPORTS
     PyExc_TypeError DATA
     PyExc_ValueError DATA
     PyFloat_AsDouble
+    PyFloat_FromDouble
     PyLong_AsLong
     PyLong_AsLongLong
     PyLong_AsVoidPtr
     PyLong_FromLong
+    PyLong_FromLongLong
+    PyLong_FromVoidPtr
     PyModule_AddObject
     PyModule_Create2
     PyObject_Call
@@ -31,7 +36,9 @@ EXPORTS
     PyObject_RichCompareBool
     PyObject_SetItem
     PyTuple_GetItem
+    PyTuple_New
     PyTuple_Pack
+    PyTuple_SetItem
     PyTuple_Size
     PyType_FromSpec
     PyType_GetFlags

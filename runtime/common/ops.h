@@ -1,0 +1,84 @@
+// The operations of a step as the loops of runtime/layers.h run them, on arrays
+// by number.  runtime/common/list.h fills them in.  Nothing here depends on the
+// precision, on a card, or on Python.
+
+#ifndef MRLANG_COMMON_OPS_H
+#define MRLANG_COMMON_OPS_H
+
+#include <cstdint>
+
+namespace mrlang_solvers {
+
+struct Grid;   // common/differences.h
+struct Layout; // solvers.h, as are:
+struct Program;
+struct System;
+
+constexpr int TERMS = 4;
+
+enum OpKind : int32_t {
+  RUN = 0,     // out = A in
+  SUM = 1,     // out = sum_i c_i in_i
+  SHRINK = 2,  // w = sum_i c_i in_i;  out = w shrunk by t;  dual = w - out
+  CLAMP = 3,   // out = the parts of in that are above zero
+  TANGENT = 4, // out = the derivative of a shrinkage by t applied to out
+  MASK = 5,    // out = out where a clamped array is above zero
+  DOT = 6,     // Re <in_0, in_1>
+  SOLVE = 7,   // (N + rho K + lam) x = r, in the buffers of `cg`
+  // Of total generalized variation, see common/differences.h.  size: an image
+  LIFT = 8,   // out = c_0 (G in_0, 0) + c_1 (in_1, E in_1) + the other terms
+  DROP = 9,   // out = G^H in, or with `part` the field in + E^H in
+  SWEEP = 10, // out = a sweep from zero for out, from the last with `part`
+  NORM = 11,  // |sum_i c_i in_i|, for the tolerance of the solve that follows
+};
+
+struct Op {
+  int32_t kind, terms; // SOLVE: how it starts, as for `cg`.  LIFT: past two
+  // TANGENT and MASK: in[0] is what the step returned.  SOLVE from READY: the
+  // right-hand side is the residual less in[0] plus in[1], or NORM has seen it: -1.
+  int32_t in[TERMS];
+  int32_t out, dual; // dual: or -1
+  double c[TERMS];
+  double t;
+  double lift;            // TANGENT: see `tangent`
+  int64_t size;           // complex entries
+  const Program *program; // RUN
+  const Layout *layout;   // SHRINK, TANGENT
+  System *system;         // SOLVE, with rho = c[0] and lam = c[1]
+  double *result;         // DOT, and TANGENT for its derivative in t, or null
+  const Grid *grid;       // LIFT, DROP, SWEEP
+  // SHRINK in two parts, or null: from entry `split` on by ratio t.  TANGENT: of
+  // the entries from `split` on.
+  const Layout *second;
+  int64_t split;
+  double ratio;
+  int32_t part, padding;
+};
+
+/// An array of a turn, and the same one of the turn before.
+struct Moved {
+  int32_t now, before;
+  int64_t size;
+};
+
+struct Layer {
+  Op *ops;
+  void **buffers;
+  int64_t count;
+  double tol; // of the linear solves, as are:
+  int64_t iters, check;
+  // The list again and again, `turns` times: `next` puts what a turn returns where
+  // the following one reads it, and sets that one's coefficients.  It ends when the
+  // arrays `moved` do so by less than `still` of their norm, or when `next` says so.
+  int64_t turns; // 0 is once, without `next`
+  bool (*next)(void *context, int64_t turn);
+  void *context;
+  double still;
+  const Moved *moved;
+  int64_t moved_count;
+  int64_t done; // on return, the turns
+};
+
+} // namespace mrlang_solvers
+
+#endif
