@@ -2413,6 +2413,53 @@ def test_generated_line_kernels_load_through_a_jacobian_on_the_host(
         _against_the_plain_way(lambda _: want, made, x, g)
 
 
+@pytest.mark.parametrize("real", [False, True])
+def test_joint_by_what_it_is_made_of(real):
+    """First and second derivatives by the Jacobian, the images and the maps,
+    of the operator, its adjoint and its normal operator."""
+    g = torch.Generator().manual_seed(3)
+
+    def random(*shape, dtype=torch.complex64):
+        return torch.randn(shape, dtype=dtype, generator=g)
+
+    W = random(5, 2, 6, 4, dtype=torch.float32 if real else torch.complex64)
+    given = [W, random(5, 6, 4), random(3, 6, 4)]
+    x, y = random(5, 6, 4), random(3, 5, 6, 4)
+
+    def plain(W, m, s, x):
+        series = torch.einsum("tpyx,pyx->tyx", W.to(x.dtype), x[:2])
+        return s[:, None] * series + m * x[2:, None]
+
+    def back(W, m, s, y):
+        return torch.cat(
+            [
+                torch.einsum("tpyx,cyx,ctyx->pyx", W.to(y.dtype).conj(), s.conj(), y),
+                torch.einsum("tyx,ctyx->cyx", m.conj(), y),
+            ]
+        )
+
+    def normal(W, m, s, x):
+        return back(W, m, s, plain(W, m, s, x))
+
+    pairs = [
+        (mr.Joint, plain, x),
+        (lambda *a: mr.Joint(*a).H, back, y),
+        (lambda *a: mr.Joint(*a).N, normal, x),
+    ]
+    for made, written, v in pairs:
+        found = []
+        for f in (made, written):
+            leaves = [t.clone().requires_grad_() for t in given]
+            out = f(*leaves)(v) if f is made else f(*leaves, v)
+            first = torch.autograd.grad(
+                out.abs().square().sum(), leaves, create_graph=True
+            )
+            total = sum(t.abs().square().sum() for t in first)
+            found.append([out, *first, *torch.autograd.grad(total, leaves)])
+        for a, b in zip(*found, strict=True):
+            assert (a - b).norm() < 1e-4 * b.norm()
+
+
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("jacobian", ["complex", "real"])
 @pytest.mark.parametrize("middle", ["own", "basis", "cartesian"])

@@ -235,6 +235,13 @@ class _Chain(NonlinearOperator):
             J = D if J is None else D @ J
         return x, J
 
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        J = None
+        for s in self.stages:
+            x, D = s._approximate(x, None)
+            J = D if J is None else D @ J
+        return x, J
+
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         J = None
         for i, s in enumerate(self.stages):

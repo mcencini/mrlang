@@ -2186,6 +2186,76 @@ def test_pulses_that_repeat_are_one_matrix(
         assert rel(slopes[:, i], wanted[:, i]) < 2e-5
 
 
+def _means(samples, of):
+    """The basis of the means of ``of`` samples in a row, the rest left out."""
+    images = samples // of
+    basis = torch.zeros(images, samples, dtype=torch.complex64)
+    for i in range(images):
+        basis[i, i * of : (i + 1) * of] = 1 / of
+    return basis
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_means_of_consecutive_samples(device):
+    # The spokes of 7 pulses make an image, as BART's av-spokes.
+    maps = {k: v.to(device) for k, v in _anywhere((5, 7)).items() if k in ("T1", "T2")}
+    sequence, basis = _balanced(61), _means(61, 7).to(device)
+    each = sequence.operator((5, 7), "T1", "T2")
+    mean = sequence.operator((5, 7), "T1", "T2", basis=basis)
+    x = each.initial(1.0 + 0.5j, **maps)
+    slopes = each._simulate(x, True)
+    want = torch.einsum("cs,skv->ckv", basis, slopes)
+    assert rel(mean._simulate(x, True), want) < 1e-5
+
+
+def test_a_smooth_flip_angle_in_front_of_a_model():
+    """``M @ SmoothUnknown``: the unknown around its value, the derivative
+    against differences, and the form that solvers keep."""
+    M = _balanced(31).operator(
+        *((12, 10), "B1", "T1"),
+        known={"T2": 80.0},
+        rates=("T1",),
+        scale={"B1": 0.1},
+        around={"B1": 1.0},
+    )
+    S = mr.SmoothUnknown(M.ishape, 0, 44.0, 22.0)
+    G = M @ S
+    x = M.initial(0.7 + 0.2j, B1=1.0, T1=900.0)
+    assert x[0].abs().max() == 0
+    assert rel(M.split(S(x))["B1"], torch.ones(12, 10)) == 0
+    x[0, 5:8, 4:7] = 3 * torch.randn(3, 3, generator=gen(0))  # about the centre
+    b1 = M.split(S(x))["B1"]
+    assert 1e-3 < (b1 - 1).abs().max() < 1
+    d = torch.randn(x.shape, dtype=x.dtype, generator=gen(1))
+    d[1].imag = 0
+    y, J = G._approximate(x, None)
+    assert rel(y, G(x)) < 1e-6
+    # Real but for the amplitude, in half precision, as without the smooth map.
+    assert any(getattr(f, "weights", None) is not None for f in J._factors())
+    exact = G.linearize(x)
+    step = 1e-2
+    want = (G(x + step * d) - G(x - step * d)) / (2 * step)
+    assert rel(exact(d), want) < 1e-3
+    assert rel(J(d), exact(d)) < 5e-3
+    v = torch.randn(y.shape, dtype=y.dtype, generator=gen(2))
+    left, right = torch.vdot(v.flatten(), J(d).flatten()), J.H(v) * d.conj()
+    assert abs(left.real - right.sum().real) < 1e-4 * abs(left)
+    with pytest.raises(ValueError, match="around"):
+        M.sequence.operator((3,), "T1", known={"T2": 80.0}, around={"B1": 1.0})
+
+
+def test_a_rate_at_its_bound_can_leave_it():
+    """A rate that a prior holds at BART's bound of 1e-3 has a derivative (it
+    had none, and such voxels stayed there for the rest of a fit)."""
+    M = _balanced(31).operator((1,), "T1", known={"T2": 80.0}, rates=("T1",))
+    x = torch.tensor([[1e-3], [1.0]], dtype=torch.complex64)
+    d = torch.tensor([[1.0], [0.0]], dtype=torch.complex64)
+    step = 0.05
+    want = (M(x + step * d) - M(x)) / step
+    assert rel(M.linearize(x)(d), want) < 0.05
+    assert M.linearize(-x)(d).abs().max() == 0
+
+
 def _anywhere(shape):
     """Maps of what a train that repeats can be asked for."""
     torch.manual_seed(2)
@@ -2237,7 +2307,12 @@ def test_fields_act_through_one_matrix(device, unknown, rf_spoiled, monkeypatch)
 
 @pytest.mark.parametrize(
     "coefficients, unknown",
-    [(None, ("T1", "T2")), (3, ("T1", "T2")), (None, ("T1", "B1", "B0"))],
+    [
+        (None, ("T1", "T2")),
+        (3, ("T1", "T2")),
+        ("means", ("T1", "T2")),
+        (None, ("T1", "B1", "B0")),
+    ],
 )
 def test_the_card_s_matrix_on_the_host(coefficients, unknown, monkeypatch, tmp_path):
     """runtime/cuda/repeats.cu, compiled for the CPU, against every part."""
@@ -2259,7 +2334,10 @@ def test_the_card_s_matrix_on_the_host(coefficients, unknown, monkeypatch, tmp_p
     host = types.SimpleNamespace(mrlang_cpu_repeats=card)
     monkeypatch.setattr(_repeats, "repeats_library", lambda kind: host)
     torch.manual_seed(0)
-    basis = coefficients and torch.randn(coefficients, 31, dtype=torch.complex64) / 6
+    if coefficients == "means":
+        basis = _means(31, 4)
+    else:
+        basis = coefficients and torch.randn(coefficients, 31, dtype=torch.complex64)
     maps = _anywhere((2, 5))
     known = {k: maps.pop(k) for k in list(maps) if k not in unknown}
     known = {k: v for k, v in known.items() if k in ("T1", "T2")}

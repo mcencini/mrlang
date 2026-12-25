@@ -1086,8 +1086,23 @@ class Joint(LinearOperator):
             t.resolve_conj().resolve_neg().to(torch.complex64).contiguous()
             for t in (images, maps)
         )
+        if any(map(recorded, (jac, images, maps))):
+            self._live = jac, images, maps
+            self.jac, self.images, self.maps = map(
+                constant, (self.jac, self.images, self.maps)
+            )
         self.ishape = (jac.shape[1] + maps.shape[0], *grid)
         self.oshape = (maps.shape[0], images.shape[0], *grid)
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        jac, images, maps = (t.to(torch.complex64) for t in self._live)
+        if adjoint:
+            back = (maps.conj()[:, None] * x).sum(0)
+            coils = (images.conj() * x).sum(1)
+            return torch.cat([(jac.conj() * back[:, None]).sum(0), coils])
+        parameters = jac.shape[1]
+        series = (jac * x[:parameters]).sum(1)
+        return maps[:, None] * series + images * x[parameters:, None]
 
     def _emit(self, e: Emitter) -> str:
         given = (self.jac, self.images, self.maps)
