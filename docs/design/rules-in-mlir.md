@@ -315,9 +315,11 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    without the rotations a shot takes about 4.5 ms by hand and 7.2 by `fold_normal` with
    12 coils, 11 and 19 with 32. (It was 10.6 and 28.6, with twice the memory, while a card
    had short transforms for at most 16 places that fall on one another: three shots of
-   acceleration 8 have 24, and `in_three_any` in `fold.cuh` takes any number.) Both read
-   every coil map twice, 1.3 GB with 12 coils, which the A40 reads in 2.7 ms by the cost
-   model's bandwidth; `bench/fold_reads.py` times the ways to read them. (The
+   acceleration 8 have 24, and `in_three_any` in `fold.cuh` takes any number.) The passes
+   that read the maps are not why: alone, in the form they have, they take 2.5 of the 7.2 ms
+   and 6.6 of the 19, 90 % of what the A40's memory gives, and 16 other forms are no better
+   (`bench/fold_reads.py`). The rest is between or around them, not found yet;
+   `bench/fold_reads.py --whole` lists every kernel of the real operator with its time. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a
    shear on the host and ended the process; corrected, `emitRamp` in `LowerToLinalg.cpp`.)
    The kernel of rotations leaves
