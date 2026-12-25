@@ -900,8 +900,9 @@ sums of the Python loop could refuse good steps.
 
 `search=True`, in `gauss_newton`, `irgnm` and `IRGNMBlock`, tries the full step first and
 shortens it along the same direction as long as the cost has not fallen enough (Armijo).
-The next length is the minimum of the parabola through what is known, between a tenth and
-half of the last, up to five times. The rule is `Backtrack` in `runtime/common/search.h`:
+The next length is the minimum of the parabola through what is known, between a quarter and
+half of the last, up to five times (a tenth, the textbook's bound, was far too short for
+signals that grow exponentially: 13 % misfit left where a quarter leaves 5 %). The rule is `Backtrack` in `runtime/common/search.h`:
 it sees numbers only, so the value can be a misfit or any loss. In `gauss_newton` it comes
 before the damping, which then grows only if no length is good. In `irgnm`, where every
 step has an `alpha` of its own, the cost is the one with that `alpha`; BART takes every
@@ -909,9 +910,29 @@ step in full.
 
 It is off by default. Full steps that are good enough cost nothing more, since the model is
 evaluated there for the next step anyway, except after the last step of `irgnm`. Memory:
-one more array of unknowns in `irgnm`. A series with a transform per image is held as
-images then, not one image at a time, because the misfit needs them. With `prior=` or
-`inner=` there is no search yet: the cost would need the value of the prior.
+one more array of unknowns in `irgnm`.
+
+A series with a transform per image never holds the images of all coils, with a search
+either: the model is linear in the coils, so with `c` the unknowns without their maps
+`|y - F(x)|^2 = |y|^2 - 2 <c, g> - <c, J^H E^H E J c>`, where `g` is the gradient that is
+made anyway. That is one product more a step.
+
+With `prior=` the cost has the prior's value in it (what `prior(x)` returns, constraints
+apart: a shorter step keeps them), and a step has to lower it by the share that its own
+linear problem foretells. Look-Locker with unknown coils, 48 x 48, 6 coils, 30 images of 3
+spokes, wavelets on the maps, 10 steps, from maps of 1, no coils and one rate (1/s) for all
+voxels, 3 s either way on four CPU cores:
+
+| `alpha`, `redu`, data, rate | Full steps: misfit, median error of R1* | With the search |
+|---|---|---|
+| 1, 2, 30, 1.5 | 91 %, 447 % | 9.8 %, 15 % |
+| 1, 3, 30, 6 | 5.6 %, 4.4 % | 5.6 %, 4.0 % |
+| 1, 2, 300, 6 | 5.5 %, 5.8 % | 5.2 %, 3.4 % |
+| 1, 3, 300, 6 | 5.4 %, 6.2 % | 4.7 %, 2.8 % |
+| 0.1, 3, 300, 6 | 6.1 %, 5.7 % | 5.0 %, 2.6 % |
+| 1, 3, 300, 1.5 | 4.4 %, 2.7 % | the same, no step was shorter |
+
+With `inner=`, a solver of one's own, there is no search.
 
 What it gains depends on the problem. Image and coils together (`nlinv`'s model, 48 x 48, 6
 coils, every second line and 12 at the centre, 1 % noise), error after 6, 8 and 10 steps:
@@ -928,8 +949,8 @@ to zero, because `alpha` pulls it there while the coils are still zero. A
 Look-Locker fit started five times off had its misfit jump up a hundredfold and come back;
 the search removes the jumps and ends at the same error. Fingerprinting without an
 encoding, 14 steps of `gauss_newton` with its default damping: from T1 and T2 far off
-4.7 to 3.6 % and 99 to 97 % off; with `damping=1e-4` 9.7 to 6.1 % and 101
-to 55 %, but 27 to 45 % from an amplitude twenty times too small. One length serves all
+4.7 to 5.6 % and 99 to 97 % off; with `damping=1e-4` 9.7 to 1.4 % and 101
+to 84 %, but 27 to 45 % from an amplitude twenty times too small. One length serves all
 voxels, so a few bad ones can hold up the rest: `mr.varpro`, where every voxel has a
 damping of its own, is the better start.
 

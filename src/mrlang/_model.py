@@ -536,7 +536,7 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond, se
             if better:
                 break
             bent = max(tried[0] - cost + length * slope, 1e-300)
-            length *= min(max(length * slope / (2 * bent), 0.1), 0.5)
+            length *= min(max(length * slope / (2 * bent), 0.25), 0.5)
         if better or (damping == 0 and not search):
             x, (cost, rhs, J) = new, tried
             mu *= 0.2 if length == 1 else 1.0
@@ -587,8 +587,9 @@ class IRGNMBlock(torch.nn.Module):
 
     ``search=True`` shortens a step that does not lower ``||F(x) - y||^2 + alpha
     ||x - xref||^2`` enough, for its own ``alpha``: up to five shorter ones along the
-    same direction, an evaluation of the model each.  Without ``inner`` or ``prior``.
-    A step that is differentiated is taken in full.
+    same direction, an evaluation of the model each.  With a ``prior`` its value counts
+    too, so it is one of ``mr.priors``.  Without ``inner``.  A step that is
+    differentiated is taken in full.
 
     ``precond``: as for ``gauss_newton``, without ``inner`` or ``prior``.  With
     a ``prior``, ``mr.Voxelwise()``: the steps are then solved by ``admm`` as it
@@ -640,8 +641,10 @@ class IRGNMBlock(torch.nn.Module):
             raise ValueError("with a prior: no inner, and mr.Voxelwise as precond")
         if ridge is not None and prior is None:
             raise ValueError("ridge goes with a prior")
-        if search and (inner is not None or prior is not None):
-            raise ValueError("search= is for steps without inner or prior")
+        if search and inner is not None:
+            raise ValueError("search= is for steps without inner")
+        if search and prior is not None and not hasattr(prior, "_cost"):
+            raise ValueError("search= takes a prior with a value, of mr.priors")
         self.inner, self.precond, self.search = inner, precond, search
         self.prior, self.ridge, self.step = prior, ridge, float(step)
         self.relax = relax
@@ -675,7 +678,8 @@ class IRGNMBlock(torch.nn.Module):
         recorded = self._recorded(problem.y)
         if self.prior is not None and not recorded and self._in_one(state):
             return self._run(state, 1)
-        if self.search and not self._differentiated(state):
+        full = recorded if self.prior is not None else self._differentiated(state)
+        if self.search and not full:
             if not self._in_one(state):
                 raise ValueError("search= takes complex data in one precision")
             return self._run(state, 1)

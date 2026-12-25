@@ -210,7 +210,58 @@ def test_a_search_in_irgnm(device):
     mr.irgnm(F, data, x0, x0, search=True, **how).real.sum().backward()
     assert rel(data.grad.real, 1 + (0.1 * x0.real) ** 2) < 1e-2
     with pytest.raises(ValueError, match="search"):
-        mr.irgnm(F, y, x0, search=True, prior=mr.priors.L1(0.1))
+        mr.irgnm(F, y, x0, search=True, inner=lambda N, b: b)
+    with pytest.raises(ValueError, match="search"):
+        mr.irgnm(F, y, x0, search=True, prior=lambda z, step: z)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("real", [False, True])
+def test_a_search_with_a_prior(device, real):
+    """Every step lowers its own cost, constraints are kept, and where full steps
+    are good nothing changes."""
+    P = mr.priors
+    F, y, x0 = far(device)
+    x0 = x0.real.contiguous() if real else x0
+    l1, bound = P.L1(0.1), P.RealAbove(0.2)
+    ridge = torch.tensor([0.0, 1.0], device=device)[:, None]
+    how = {"iters": 14, "alpha": 1e-2, "redu": 3.0, "prior": l1}
+    how |= {"cg_iters": 60, "ridge": ridge}
+    x = mr.irgnm(F, y, x0, search=True, **how)
+    assert x.dtype == x0.dtype
+    want = 0.1 * x0.real
+    assert (
+        rel(x.real, want) < 1e-2 and not rel(mr.irgnm(F, y, x0, **how).real, want) < 1
+    )
+    bounded = how | {"prior": P.Successive(l1, bound)}
+    x_in = mr.irgnm(F, y, x0, search=True, **bounded)
+    assert rel(x_in.real, want.clamp(min=0.2)) < 1e-2 and x_in.real.min() >= 0.2
+    assert real or not x_in.imag.any()
+
+    del how["iters"]
+    block = mr.IRGNMBlock(search=True, **how)
+
+    def cost(x, k):
+        pulled = l1(x) + 0.5 * (ridge * x.abs() ** 2).sum()
+        return float(0.5 * (F(x) - y).norm() ** 2 + block.weight(k) * pulled)
+
+    state, shorter = block.start(F, y, x0), 0
+    full = mr.IRGNMBlock(**how)
+    with torch.no_grad():
+        for k in range(14):
+            new = block(state)
+            assert cost(new.x, k) <= cost(state.x, k) + 1e-5 * float(y.norm() ** 2)
+            shorter += rel(full(state).x, new.x) > 1e-5
+            state = new
+    assert rel(state.x, x) < 1e-3 and 0 < shorter < 10
+
+    near = 0.2 * x0
+    y, asked, found = torch.atan(0.5 * x0.real).to(C64), [], []
+    for search in (False, True):
+        F.asked = 0
+        found.append(mr.irgnm(F, y, near, iters=4, search=search, **how))
+        asked.append(F.asked)
+    assert rel(*found) < 1e-5 and asked[1] == asked[0] + 1
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -352,6 +403,39 @@ def test_irgnm_with_a_prior(device, kind, monkeypatch):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("sparse", [True, False])
+def test_a_search_in_a_series_with_an_encoding_per_image(device, sparse, monkeypatch):
+    """The misfit without the images of all coils, against the one with them."""
+    from mrlang._joint import FrameByFrame
+
+    n, times = 16, torch.linspace(0.05, 3, 12, device=device)
+    G = mr.JointCoils(mr.LookLocker(times, (n, n)), 3)
+    angles = torch.arange(12 * 6).reshape(12, 6) * 1.9416
+    ways = torch.stack([angles.cos(), angles.sin()], -1)[..., None, :]
+    k = (torch.arange(2 * n) - n)[:, None] / 2 * ways
+    F = mr.DynamicNUFFT(k.contiguous().to(device), G.oshape) @ G
+    true = G.initial(1.0, device=device)
+    away = torch.randn(true.shape, dtype=C64, generator=gen(6)).to(device)
+    true[3:] = 100 * away[3:]
+    y, x0 = F(true), true.clone()
+    x0[0] = 8.0  # a rate this far off sends the first steps too far
+    x0[3:] *= 0.5
+    how = {"iters": 6, "cg_iters": 30, "alpha": 0.1, "alpha_min": 1e-3}
+    if sparse:
+        how["prior"] = mr.priors.Parts((3, mr.priors.L1(0.05)), (G.pages, None))
+    else:
+        how["xref"] = x0
+    x = mr.irgnm(F, y, x0, search=True, **how)
+    full = mr.irgnm(F, y, x0, **how)
+    assert x.isfinite().all() and not rel(full, x) < 1e-2  # some step was shorter
+    if sparse:
+        assert (F(x) - y).norm() < 0.1 * (F(full) - y).norm()
+    with monkeypatch.context() as m:
+        m.setattr(FrameByFrame, "serves", staticmethod(lambda *_: False))
+        assert rel(mr.irgnm(F, y, x0, search=True, **how), x) < 5e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("sparse", [True, False])
 def test_irgnm_of_a_series_with_an_encoding_per_image(device, sparse, monkeypatch):
     """The images of all coils are held nowhere (``_joint.FrameByFrame``)."""
     n, times = 16, torch.linspace(0.05, 3, 12, device=device)
@@ -368,7 +452,7 @@ def test_irgnm_of_a_series_with_an_encoding_per_image(device, sparse, monkeypatc
     # is rounded differs by 1e-4 to 1e-1 at the end, more so with many threads.
     # After 15 inner steps data off by 1e-7 move the maps by 2e-4, after 8 by 1e-5.
     how = {"iters": 4, "cg_iters": 8, "alpha": 0.01, "alpha_min": 1e-3, "xref": x0}
-    close = 1e-4 if device == "cpu" else 5e-4  # 1.02e-4 on an A40 after 15
+    close = 1e-4 if device == "cpu" else 5e-4
     if sparse:
         how["alpha"], how["cg_iters"], close = 1.0, 15, 2e-3
         del how["xref"]

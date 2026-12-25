@@ -1710,6 +1710,9 @@ _EVALUATE = ctypes.CFUNCTYPE(
 _PREPARE = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_void_p, ctypes.c_int32, ctypes.c_double
 )
+_PENALTY = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_double)
+)
 
 
 SINGLE = 64 << 20
@@ -1736,6 +1739,8 @@ class Newton(ctypes.Structure):
         ("relaxed", ctypes.c_int64),
         ("ratio", ctypes.c_double),
         ("search", ctypes.c_int32),
+        ("penalty", _PENALTY),
+        ("misfit", ctypes.c_double),
     ]
 
 
@@ -1775,17 +1780,17 @@ def gauss_newton(
     vector and, up to ``SINGLE`` bytes, a second derivative.  Beyond, a step
     that is refused costs another evaluation instead.
 
-    ``search`` shortens steps that do not lower the cost, without a prior.  It holds
-    what ``damping`` does but the second derivative.
+    ``search`` shortens steps that do not lower the cost.  It holds what ``damping``
+    does but the second derivative.
 
     With ``shrinks`` the linear problems have a prior and are solved by fista
     (BART's moba), in the arrays of cg and what the prior needs for coefficients.
     """
     # Where every image has an encoding of its own the images of all coils are
-    # held nowhere, and the gradient comes from the model's side.
-    # The cost needs them.
+    # held nowhere, and the gradient comes from the model's side, with the misfit.
+    # Not where there are two derivatives.
     real, valued = not x0.is_complex(), damping > 0 or search
-    framed = problem.framed is not None and not valued
+    framed = problem.framed is not None and damping == 0
     dtype = (problem.y if framed else problem.b).dtype
 
     def vector(v: torch.Tensor) -> torch.Tensor:
@@ -1802,10 +1807,11 @@ def gauss_newton(
         at_n = at_s if problem.E is None else pool.new(b.shape)
     at_c = -1 if centre is None else pool.add(vector(centre))
     held = pool.new(x.shape) if valued or (framed and shrinks) else -1
-    if framed and not shrinks:
-        held = 1  # where cg expects it
+    lands = held if shrinks else 1  # the gradient, where cg expects it
     at_z = -1 if precond is None else CG_Q
     points, kept = (Point * 2)(), [{}, {}]
+    if framed and not (shrinks or search):
+        held = lands
     encoding = None if at_s == at_n else Program(problem.E.N, pool)
     whole = (_Program * 1)()
 
@@ -1819,18 +1825,17 @@ def gauss_newton(
                 if name in k:
                     k[name][1].buffers = now
 
+    from ._smooth import _dot
+
     def evaluate(_context, i: int, at: int, derivative: int) -> int:
         def call() -> None:
             v, k = pool.buffers[at], kept[i]
             if real:  # what the products leave beside it is no unknown
                 v.imag.zero_()
-            # A derivative holds its point, which here is a buffer of the solver: one
-            # that stays as it is until the next derivative, where images are framed.
-            v = (
-                v.real.clone()
-                if real
-                else v.clone() if derivative and not framed else v
-            )
+            # A derivative holds its point, which here is a buffer of the solver.  It
+            # stays as it is until the next derivative, but not in a search.
+            holds = search if framed else derivative
+            v = v.real.clone() if real else v.clone() if holds else v
             if framed:
                 # The last derivative goes before there is another.  (A structure
                 # of ctypes holds on to what a pointer had before a None.)
@@ -1838,7 +1843,13 @@ def gauss_newton(
                 points[i].normal = _Program()
                 points[i].damped = ctypes.pointer(_Program())
                 gradient, normal, J = problem.step(v, precond is not None)
-                pool.buffers[held].copy_(gradient)
+                if search:
+                    # The coils are linear, so F(x) = J c with c = x without maps:
+                    # |y - F(x)|^2 = |y|^2 - 2 <c, gradient> - <c, J^H E^H E J c>.
+                    c = pool.buffers[2].copy_(v)  # free between two solves
+                    c[: problem.framed.G.maps] = 0
+                    run.misfit = energy - 2 * _dot(c, gradient) - _dot(c, normal(c))
+                pool.buffers[lands].copy_(gradient)
                 k["J"], k["normal"] = J, normal
                 k["programs"] = [Program(normal, pool)]
                 points[i].normal = k["programs"][0].struct()
@@ -1887,6 +1898,17 @@ def gauss_newton(
 
         return pool.guard(call)
 
+    def penalty(_context, at: int, value) -> int:
+        def call() -> None:
+            v = pool.buffers[at]
+            if real:
+                v.imag.zero_()
+            pulled = _dot(v, shrinks.ridge(v))
+            worth = shrinks.prior._cost(v.real.contiguous() if real else v)
+            value[0] = 2 * float(worth) + pulled
+
+        return pool.guard(call)
+
     def watch(_context, i: int, at: int) -> int:
         # The caller may keep what it is shown.
         v = pool.buffers[at]
@@ -1920,6 +1942,7 @@ def gauss_newton(
         (ctypes.c_int64 * len(turns))(*turns),
         *((shrinks.products, shrinks.step) if shrinks is not None else (0, 0.0)),
         *(*relax, search),
+        _PENALTY(penalty) if search and shrinks is not None else _PENALTY(),
     )
     _launch("gauss_newton", pool, ctypes.byref(run))
     return x.real.to(x0.dtype).contiguous() if real else x
