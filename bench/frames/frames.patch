@@ -568,3 +568,16 @@ index bbeca6b1..54d403c5 100644
 +
  	return true;
  }
+
+diff --git a/runtime/cuda/lines/trial.cu b/runtime/cuda/lines/trial.cu
+index 85ff3649..47c12d2f 100644
+--- a/runtime/cuda/lines/trial.cu
++++ b/runtime/cuda/lines/trial.cu
+@@ -17,6 +17,7 @@ struct Tried {
+ 	unsigned count;
+ 	size_t step;
+
++	MRLANG_DEVICE float fetch(size_t) const { return 1.f; }
+ 	MRLANG_DEVICE cplx mid(size_t g, cplx v) const { return cscale(v, w[g]); }
+
+ 	template <unsigned R>
