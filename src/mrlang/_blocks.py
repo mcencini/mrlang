@@ -602,7 +602,7 @@ class ADMMBlock(ProximalBlock):
         same = s.rho is None or s.rho is rho or _fixed(s.rho, rho) and s.rho == rho
         scale, e = 1.0 if same else s.rho / rho, s.e
         if e is not None and not same:
-            if _fixed(s.rho, rho) and not torch.is_grad_enabled():
+            if not torch.is_grad_enabled():
                 images = [s.x if g is None else t.apply(g.N, s.x) for g in s.linear.G]
                 e = t.sum((1.0, e), *((s.rho - rho, v) for v in images))
                 del images

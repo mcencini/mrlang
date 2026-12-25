@@ -888,6 +888,13 @@ _TUNE = ctypes.CFUNCTYPE(
 )
 
 
+#: ``Called`` in runtime/common/ops.h.
+CALLED = ctypes.CFUNCTYPE(
+    *(ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32),
+    ctypes.c_double,
+)
+
+
 class Hooks(ctypes.Structure):
     _fields_ = [
         ("prox", _PROX),
@@ -919,6 +926,15 @@ def nearby(prior, v: torch.Tensor) -> torch.Tensor | None:
     return near if same and near.device == v.device and near.dtype == v.dtype else None
 
 
+def called(prior, z: torch.Tensor, step: float, near=None, at=None) -> None:
+    """``z`` becomes the proximal step of ``prior`` at it, or at its copy ``at``.
+    ``near``: see ``starting``."""
+    with starting(prior, near):
+        out = getattr(prior, "prox", prior)(z if at is None else at, step)
+    if out is not z:
+        z.copy_(out)
+
+
 def _hooks(
     pool: Pool,
     steps: Sequence[ProxStep],
@@ -939,11 +955,7 @@ def _hooks(
                     else:
                         at = z.to(pool.device)
                 x = pool.at(0) if near and near[index] else None
-                with starting(prior.prior, x):
-                    out = prior.call(at, step)
-                if out is not z:
-                    z.copy_(out)
-                del at, out
+                called(prior.prior, z, step, x, at)
 
         return pool.guard(call)
 
@@ -1944,7 +1956,10 @@ def gauss_newton(
         *(*relax, search),
         _PENALTY(penalty) if search and shrinks is not None else _PENALTY(),
     )
-    _launch("gauss_newton", pool, ctypes.byref(run))
+    try:
+        _launch("gauss_newton", pool, ctypes.byref(run))
+    finally:
+        run = None  # it holds ``evaluate``, which holds it
     return x.real.to(x0.dtype).contiguous() if real else x
 
 
