@@ -153,6 +153,23 @@ def test_where_it_ends(device):
     assert got.isfinite().all()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_without_tolerances_the_solution_stays(device):
+    """What was not measured has no curvature but rounding, and steps along that are
+    long: 7e6 times the image after some."""
+    n = 32
+    at = torch.linspace(-1, 1, n)
+    maps = torch.stack([0.5 + 0.15 * torch.cos(at * c) for c in range(1, 5)])
+    maps = maps[..., None, None].expand(4, n, n, n).to(torch.complex64).contiguous()
+    mask = (random(n, n, seed=4).real > 0).float().expand(n, n, n).contiguous()
+    A = mr.Sense(maps.to(device), mask=mask.to(device))
+    y = A(random(n, n, n, seed=5).to(device))
+    b = A.H(y)
+    for iters in (12, 40):
+        x = mr.lbfgs(mr.Misfit(A, y), 0 * b, iters=iters, ftol=-1.0, gtol=0.0)
+        assert rel(A.N(x), b) < 5e-6 and float(x.norm()) < 3 * n**1.5
+
+
 @pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 @pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources")
 def test_the_kernels_of_a_card(tmp_path, monkeypatch):

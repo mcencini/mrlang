@@ -154,7 +154,8 @@ a search starts (off until a card has shown that it never loses):
 3. `climb.h` picks what to try: twice and half the lines, then 64 threads more and
    fewer, each way for as long as it gets faster. A way runs in turns with the best
    so far, four launches each, the least time counts, and it has to be 3 % faster.
-   Launches under 20 us keep the rule.
+   Launches under 20 us keep the rule. What is left at the end is timed against the
+   rule once more, and has to be 3 % faster there too.
 4. What was found goes into the wisdom, as every other choice does.
 
 The answer does not change with the blocks, to the last bit: the arithmetic is the
@@ -163,6 +164,20 @@ card's code with a CPU thread for each of its threads). So the solve is right wh
 it tries, and nothing is run or held besides it. With `MRLANG_WISDOM=0`, in a
 process group without wisdom, and while `tune_lines` has set something by hand,
 the rule holds.
+
+On an A40, before that last comparison, ms by the rule and as found, with the same memory and bits:
+
+| normal operator | rule | found | whole card, MiB |
+|---|---|---|---|
+| Cartesian 192^3, 8 coils, rank 4 | 57.88 | 54.90 | 1912 |
+| Toeplitz 192^3, 4 coils | 16.18 | 15.93 | 990 |
+| the same, rank 4, our transform | 66.84 | 66.17 | 2936 |
+| Toeplitz 128^3 and 256^3, rank 1 and 4; 32 x 432 x 496, rank 4; 512^2, 64 coils, rank 4 | | within 0.1 % | |
+| Cartesian 192^3, 8 coils | 8.96 | 8.97 | 966 |
+| Cartesian 32 x 432 x 496, 8 coils | 9.45 | 9.50 | 954 |
+
+The last two had left the rule for one lucky time. The search takes some 10 to 300
+applications, which are up to 9 % slower meanwhile.
 
 Trials on a likeness came first: one pass on zeros in the scratch memory. They
 chose worse than the rule on an A40: 256^3 went from 35.5 to 40.7 ms, 128^3 from 4.28 to

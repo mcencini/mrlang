@@ -111,6 +111,27 @@ def drawn_off_the_grid(rng: random.Random, device: str) -> dict:
     return out if rank == 1 else out | {"rank": rank}
 
 
+#: Volumes of non-Cartesian protocols, few of them at a length that suits a transform.
+VOLUMES = (
+    (176, 176, 176),
+    (216, 216, 248),
+    (208, 208, 144),
+    (220, 220, 220),
+    (112, 112, 96),
+    (240, 240, 176),
+    (144, 184, 200),
+)
+
+
+def volume(rng: random.Random, i: int) -> dict:
+    """The i-th of these, over and over, with coils and coefficients at random."""
+    out = {"case": "radial", "shape": list(VOLUMES[i % len(VOLUMES)])}
+    out["coils"] = rng.choice((1, 2, 4, 8, 16))
+    if (rank := rng.choice((1, 1, 2, 4, 5))) > 1:
+        out |= {"case": "radial-subspace", "rank": rank}
+    return out
+
+
 def schedules(spec: dict) -> list[dict]:
     d = len(spec["shape"])
     names = ("sets", "grid", "default")
@@ -567,7 +588,7 @@ def main() -> None:
         if args.slabs:
             spec = drawn_for_slabs(rng, args.device)
         elif args.protocols:
-            spec = protocol(rng, i)
+            spec = (volume if args.schedules else protocol)(rng, i)
         elif args.schedules:
             spec = drawn_off_the_grid(rng, args.device)
         else:

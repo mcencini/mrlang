@@ -119,6 +119,26 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
+Small images, where the host sets the time: `bench/layers.py cuda 96` on an A40
+(8aeb527e), training eight steps, ms and MiB:
+
+| | PyTorch | | C++ | |
+|---|---|---|---|---|
+| 96^3, 4 coils: IST, L1 | 19.4 | 167 | 15.2 | 85 |
+| FISTA, L1 | 20.1 | 173 | 15.9 | 85 |
+| ADMM, total variation | 138 | 318 | 88 | 224 |
+| ADMM, generalized | 811 | 932 | 128 | 416 |
+| 192^2, 8 coils: IST, L1 | 5.9 | 6.9 | 6.9 | 3.5 |
+| FISTA, L1 | 6.4 | 7.2 | 7.0 | 3.5 |
+| ADMM, total variation | 27.8 | 10.3 | 10.1 | 6.8 |
+
+IST and FISTA took 23.5 and 27.6 ms at 96^3 before, for three things the host did at
+every layer: PyTorch's table of all memory statistics, for two of its numbers; a wait
+for the card to read a step size (`read_once` in `_blocks.py`); a new plan of slabs and
+of lists. At 384^2 IST went from 16 to 10.7 ms, against 8.4 in PyTorch: on flat images a
+node of PyTorch's graph costs more in Python than the three or four operations it is
+made of, with half the memory.
+
 On an A40, `bench/layers.py cuda 192`, eight steps; the two ADMM rows with
 differences at 192^3 at 99ad8ee, the rest at be7d988 and the same since; training is milliseconds
 and the peak on the card beside what was held before:
@@ -584,8 +604,10 @@ beside `b`, 4 coils on the CPU at 96^3 and 160^3, times at 96^3:
 | the same, generalized | 702 MiB, 963 ms | 628 MiB, 864 to 899 ms |
 
 The images differ by 5e-6, those of whole precision by rounding. Before a prior that
-PyTorch runs, a step by itself forms the dual in an array of its own. Not run on a card
-yet; the passes were checked by running a card's version on the CPU.
+PyTorch runs, a step by itself forms the dual in an array of its own. On an A40 at 192^3
+(0b1e83ba, `bench/layers.py`), a training step of eight layers beside the same operations
+in PyTorch: total variation 194 and 290 ms, 1162 and 2648 MiB; generalized 351 and 1980
+ms, 2674 and 7348 MiB.
 
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory
@@ -1376,8 +1398,20 @@ iteration and MiB:
 
 With 1000 unknowns a value of the loss and all around it take 150 to 170 us, against 370
 to 430 in PyTorch.  At 128^3 the history costs about 18 ms of an iteration. No constraints: BART has none
-either, and a projection after the step would make the model wrong. Not run on a card
-yet; its kernels were checked by running them on the CPU.
+either, and a projection after the step would make the model wrong.
+
+The same on an A40 (0b1e83ba), ms an iteration and MiB:
+
+| | 128^3 | | 192^3 | | 256^3 | |
+|---|---|---|---|---|---|---|
+| `torch.optim.LBFGS` | 5.7 | 560 | 24.1 | 1890 | 57.2 | 4480 |
+| `mr.lbfgs`, the loss called back | 5.5 | 480 | 18.3 | 1296 | 39.4 | 3072 |
+| `mr.lbfgs(mr.Misfit(A, y))` | 4.1 | 256 | 13.9 | 540 | 26.6 | 1280 |
+
+For `mr.Misfit` without `lam` or an energy it ends, whatever the tolerances, once the
+gradient is the rounding of the products (four units in the last place of `A^H y`): see
+"Steps after the solution". This benchmark, which sets both to zero, ended at twice the
+objective at 128^3 before that.
 
 `runtime/common/admm.h` is ADMM for small real problems in C++ without PyTorch, a
 template that the caller gives its least-squares step and projections. Gradient lobes

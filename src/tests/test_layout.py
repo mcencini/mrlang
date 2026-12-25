@@ -329,3 +329,26 @@ def test_solves_under_a_small_budget(solver, rank, coils):
         free = run()
         with mr.memory(budget=int(coils * b.numel() * b.element_size())):
             _close(free, run())
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_places_that_lie_in_front_lose_their_transform_alone_too(storage):
+    """A plain product, without a solve around it, on a card (``outermost``)."""
+    if _runtime.lines() is None:
+        pytest.skip("needs lines_cuda.so")
+    g = torch.Generator().manual_seed(2)
+    maps = torch.randn(3, 6, 16, 12, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(16, 12, generator=g) < 0.4).float()
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    found = _layout._flat(A.N, axes=(0,))
+    x = torch.randn(6, 16, 12, dtype=torch.complex64, generator=g)
+    made = found.normal()
+    assert _runtime.line_kernel(made, torch.device("cuda"))
+    want = A.N(x)
+    assert (made(x) - want).norm() / want.norm() < 1e-5
+    # Maps in host memory go over a slab at a time, and a readout that lies
+    # innermost has a kernel of its own (``columns``).
+    assert _layout.outermost(A.N, torch.device("cuda")) is None
+    other = (torch.rand(6, 16, 1, generator=g) < 0.4).float()
+    B = mr.Sense(maps, mask=other.expand(6, 16, 12))
+    assert _layout._flat(B.N, axes=(0,)) is None

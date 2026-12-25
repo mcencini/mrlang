@@ -68,9 +68,10 @@ def test_the_answer_is_that_of_one_after_the_other(kind, storage, held, tmp_path
 
 @pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 @pytest.mark.parametrize("kind", KINDS)
-def test_a_product_is_a_few_launches(kind, tmp_path):
+def test_a_product_is_a_few_launches(kind, tmp_path, monkeypatch):
     """With a block's threads as threads: the coils' last passes add up one after
     the other, all else is one launch a pass."""
+    monkeypatch.setenv("MRLANG_PLANES", "0")  # those of test_plane_in_cache.py
     op, x = made_of(kind)
     if _host_line_kernel(op, tmp_path) is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")

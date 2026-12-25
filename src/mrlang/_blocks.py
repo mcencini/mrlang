@@ -132,14 +132,19 @@ class ProximalBlock(nn.Module):
 
     def prior_at(self, j: int, k: int):
         """Prior ``j`` as it is in iteration ``k``."""
+        each = self._with_weights(j)
+        each = iter([p._at(k) if hasattr(p, "_at") else p for p in each])
+        return _made_of(self.priors[j], each)
+
+    def _with_weights(self, j: int) -> list:
+        """``each_of`` prior ``j``, with the weights this module has now."""
         each = each_of(self.priors[j])
         for (i, m, name), value in zip(self._learned, self.weights, strict=True):
             # Not the same where ``torch.func.functional_call`` gave another.
             if i == j and getattr(each[m], name) is not value:
                 each[m] = copy.copy(each[m])
                 setattr(each[m], name, value)
-        each = iter([p._at(k) if hasattr(p, "_at") else p for p in each])
-        return _made_of(self.priors[j], each)
+        return each
 
     @property
     def stationary(self) -> bool:
@@ -293,6 +298,75 @@ def _learns(block) -> bool:
     own = any(p.requires_grad for p in block.parameters())
     given = getattr(block, "priors", ())
     return own or any(asks(p) for prior in given for p in each_of(prior))
+
+
+#: A parameter of a block with more entries is an array, not a setting.
+_FEW = 64
+
+
+def _away(p) -> bool:
+    return p.device.type != "cpu"
+
+
+class _Read(torch.autograd.Function):
+    """Parameters in host memory, by one copy, and their gradients back by one; None
+    for what had no part in the result, as without the copy."""
+
+    @staticmethod
+    def forward(ctx, *each):
+        ctx.set_materialize_grads(False)
+        ctx.device = each[0].device
+        return _moved(each, "cpu")
+
+    @staticmethod
+    def backward(ctx, *grads):
+        back = iter(_moved([g for g in grads if g is not None], ctx.device))
+        return tuple(None if g is None else next(back) for g in grads)
+
+
+def _moved(each, device) -> tuple[torch.Tensor, ...]:
+    if not each:
+        return ()
+    flat = torch.cat([p.detach().reshape(-1).double() for p in each]).to(device)
+    pieces = flat.split([p.numel() for p in each])
+    return tuple(
+        v.reshape(p.shape).to(p.dtype) for p, v in zip(each, pieces, strict=True)
+    )
+
+
+def read_once(blocks) -> list:
+    """The ``blocks`` for one run, with their settings and weights in host memory where
+    those are on a card: one copy for all, through which gradients go back.  Read one by
+    one, each step would wait for the one before it to end on the card."""
+
+    def settings(block):
+        own = [(block, n, p) for n, p in block._parameters.items() if p is not None]
+        weights = block.weights
+        own += [(weights, n, p) for n, p in weights._parameters.items() if not p.dim()]
+        return [(m, n, p) for m, n, p in own if p.numel() <= _FEW and _away(p)]
+
+    known = [isinstance(b, ProximalBlock) and b.native and _silent(b) for b in blocks]
+    found = [settings(b) if on else [] for b, on in zip(blocks, known, strict=True)]
+    each = {id(p): p for own in found for _, _, p in own if p.is_floating_point()}
+    if not each or len({p.device for p in each.values()}) > 1:
+        return list(blocks)
+    read = zip(each.items(), _Read.apply(*each.values()), strict=True)
+    here = {at: v if p.requires_grad else v.detach() for (at, p), v in read}
+    out = []
+    for block, own in zip(blocks, found, strict=True):
+        if own:
+            block, weights = copy.copy(block), copy.copy(block.weights)
+            for module in (block, weights):
+                module._parameters = {
+                    n: here.get(id(p), p) for n, p in module._parameters.items()
+                }
+            block._modules = {**block._modules, "weights": weights}
+            block.priors = [
+                _made_of(prior, iter(block._with_weights(j)))
+                for j, prior in enumerate(block.priors)
+            ]
+        out.append(block)
+    return out
 
 
 def _silent(module) -> bool:
