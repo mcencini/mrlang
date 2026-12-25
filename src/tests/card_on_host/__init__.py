@@ -2,11 +2,16 @@
 there is no card."""
 
 import ctypes
+import getpass
+import hashlib
+import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 
 HERE = pathlib.Path(__file__).parent
 RUNTIME = HERE.parents[2] / "runtime"
@@ -45,10 +50,41 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
     if sys.platform == "win32":
         how.append("-static")  # MinGW's runtime DLLs are not on ctypes' path
-    subprocess.run(
-        [COMPILER, *how, *flags, f"-I{HERE}", source, "-o", built], check=True
-    )
+    _compile([COMPILER, *how, *flags, f"-I{HERE}", source], built)
+    # Loaded from `out`, so that nobody shares its variables.
     return ctypes.CDLL(str(built))
+
+
+def _compile(command: list, built: pathlib.Path) -> None:
+    """The solvers take a minute and a dozen test files want them, so what was compiled
+    in the last day is kept, by all that the compiler reads after its preprocessor."""
+    read = subprocess.run([*command, "-E", "-P"], check=True, stdout=subprocess.PIPE)
+    how = repr([str(c) for c in command[:-1]]).encode()
+    key = hashlib.sha256(how + _version() + read.stdout).hexdigest()
+    kept = pathlib.Path(tempfile.gettempdir(), f"mrlang-card-on-host-{_user()}")
+    kept.mkdir(mode=0o700, exist_ok=True)
+    mine = not hasattr(os, "getuid") or kept.stat().st_uid == os.getuid()
+    found = kept / f"{key}.so"
+    if mine and found.exists():
+        shutil.copy(found, built)
+        return
+    subprocess.run([*command, "-o", built], check=True)
+    if not mine:
+        return
+    for old in kept.iterdir():
+        if time.time() - old.stat().st_mtime > 86400:
+            old.unlink(missing_ok=True)
+    part = kept / f"{key}.{os.getpid()}"
+    shutil.copy(built, part)
+    os.replace(part, found)  # whole or not at all, for who looks meanwhile
+
+
+def _version() -> bytes:
+    return subprocess.run([COMPILER, "--version"], stdout=subprocess.PIPE).stdout
+
+
+def _user() -> str:
+    return str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
 
 
 def lines(out: pathlib.Path, *units: pathlib.Path) -> ctypes.CDLL:

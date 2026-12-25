@@ -1111,6 +1111,10 @@ passes themselves make no step once the residual is below four units in the last
 `b` (`stride` in `runtime/common/passes.h`), on a card without a word to the host. With
 `lam` or ADMM's `rho` the longest step is bounded, and the last digits still help.
 
+Where planes are solved a few at a time, those outside the object hold nothing but the
+rounding of the others. Their own `b` is no measure then: each part has a tolerance made
+from the whole image's, and `System.noise` says which share of it is rounding.
+
 ## Preconditioners
 
 `M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:
