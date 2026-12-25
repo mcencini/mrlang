@@ -29,12 +29,39 @@ template <class W> __global__ void k_gather(Problem p, const cx *in, cx *out) {
       gather<1, W>(p, in, out, t, v, 1);
 }
 
+__global__ void k_images_product(Product f, Problem p, const cx *in, cx *out) {
+  const int64_t count = p.frames * p.voxels;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += int64_t(gridDim.x) * blockDim.x)
+    images(f, p, in, out, i / p.voxels, i % p.voxels, One{}, [](cx *to, cx a) { *to = a; });
+}
+
+__global__ void k_gather_product(Product f, Problem p, const cx *in, cx *out) {
+  for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < p.voxels;
+       v += int64_t(gridDim.x) * blockDim.x)
+    for (int64_t t = 0; t < p.frames; ++t)
+      gather(f, p, in, out, t, v, One{}, [](cx *to, cx a) { add(*to, a); });
+}
+
+/// What a kernel is given of the derivative, by value: the host's `w` of a
+/// Product is a pointer that a card cannot follow.
+template <class W> constexpr bool PRODUCTS = false;
+template <> constexpr bool PRODUCTS<Product> = true;
+static Product product(const Problem &p) {
+  return p.real == PRODUCT ? *static_cast<const Product *>(p.w) : Product{};
+}
+
 template <class W> static void run(const Problem &p, const cx *in, cx *out, cudaStream_t stream) {
   const int threads = 256;
   const int64_t count = p.gather ? p.voxels : p.frames * p.voxels;
   const int64_t want = (count + threads - 1) / threads;
   const unsigned blocks = unsigned(want < 65535 * 16 ? want : 65535 * 16);
-  if (p.gather) {
+  if constexpr (PRODUCTS<W>) {
+    if (p.gather)
+      k_gather_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
+    else
+      k_images_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
+  } else if (p.gather) {
     k_gather<W><<<blocks, threads, 0, stream>>>(p, in, out);
   } else {
     k_images<W><<<blocks, threads, 0, stream>>>(p, in, out);
@@ -46,16 +73,26 @@ template <class W> static void run(const Problem &p, const cx *in, cx *out, cuda
 using mrlang_lines::cplx;
 extern __shared__ cplx tile[];
 
-template <int T> struct Block {
+template <class W, int T> struct Block {
   const Samples &q;
   const int tid = threadIdx.x, threads = blockDim.x;
   const int64_t tiles = (q.columns + T - 1) / T, t = blockIdx.x / tiles;
   const int64_t x = blockIdx.x % tiles * T;
   const int L = int(q.grid), M = int(q.samples), items = int(q.rows) * T;
-  cplx *const image = tile, *const grid = tile + items;
+  cplx *const image = tile, *const grid = tile + (1 + PRODUCTS<W>)*items;
+  cplx *const signal = tile + items; // of a Product: made once for all coils
   mrlang_lines::Length length;
 
   __device__ Block(const Samples &q) : q(q) { mrlang_lines::length_of(L, &length); }
+
+  /// The signal at item k of the tile, voxel v of the image.
+  __device__ __forceinline__ cx seen(int k, int64_t v) const {
+    if constexpr (PRODUCTS<W>)
+      return {signal[k].x, signal[k].y};
+    else
+      return q.p.s[t * q.p.voxels + v];
+  }
+  __device__ bool known() const { return !PRODUCTS<W> && !q.p.s; } // coil maps
 
   __device__ bool inside(int c) const { return x + c < q.columns; }
   __device__ int64_t voxel(int k) const { return k / T * q.columns + x + k % T; }
@@ -100,16 +137,22 @@ template <class T> __device__ __forceinline__ void add_atomic(cx *to, T a) {
   atomicAdd(&to->y, a.y);
 }
 
-template <class W, int T> __global__ void k_there(Samples q, const cx *in, cx *out) {
-  const Block<T> b(q);
+template <class W, int T> __global__ void k_there(Samples q, Product f, const cx *in, cx *out) {
+  const Block<W, T> b(q);
   const Problem &p = q.p;
-  const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
   for (int k = b.tid; k < b.items; k += b.threads) {
     cx sum = {};
-    if (b.inside(k % T))
+    if constexpr (PRODUCTS<W>) {
+      cx s = {};
+      if (b.inside(k % T))
+        Factors(f, p, b.t).both(in, b.voxel(k), One{}, s, sum);
+      b.signal[k] = {s.x, s.y};
+    } else if (b.inside(k % T)) {
+      const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
       for (int64_t m = 0, v = b.voxel(k); m < p.maps; ++m, v += p.voxels)
         add(sum, value(w[v]) * in[v]);
-    if (!p.s && b.inside(k % T))
+    }
+    if (b.known() && b.inside(k % T))
       sum = in[b.t * p.voxels + b.voxel(k)];
     b.image[k] = {q.roll[k / T] * sum.x, q.roll[k / T] * sum.y};
   }
@@ -123,8 +166,8 @@ template <class W, int T> __global__ void k_there(Samples q, const cx *in, cx *o
         const int64_t v = b.voxel(k);
         const cx image = {b.image[k].x, b.image[k].y};
         a = p.S[c * p.voxels + v] * image;
-        if (p.s)
-          add(a, q.roll[y] * (p.s[b.t * p.voxels + v] * in[(p.maps + c) * p.voxels + v]));
+        if (!b.known())
+          add(a, q.roll[y] * (b.seen(k, v) * in[(p.maps + c) * p.voxels + v]));
       }
       b.grid[e] = {a.x, a.y};
     }
@@ -146,13 +189,17 @@ template <class W, int T> __global__ void k_there(Samples q, const cx *in, cx *o
 
 /// The samples are spread in whole numbers, which shared memory adds in one
 /// instruction (nufft_points.cuh), on a scale that no sum of them exceeds.
-template <class W, int T> __global__ void k_back(Samples q, const cx *in, cx *out) {
+template <class W, int T> __global__ void k_back(Samples q, Product f, const cx *in, cx *out) {
   __shared__ int peak;
-  const Block<T> b(q);
+  const Block<W, T> b(q);
   const Problem &p = q.p;
-  const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
-  for (int k = b.tid; k < b.items; k += b.threads)
+  for (int k = b.tid; k < b.items; k += b.threads) {
     b.image[k] = {0.f, 0.f};
+    if constexpr (PRODUCTS<W>) {
+      const cx s = b.inside(k % T) ? Factors(f, p, b.t).signal(b.voxel(k), One{}) : cx{};
+      b.signal[k] = {s.x, s.y};
+    }
+  }
   for (int64_t c = 0; c < p.coils; ++c) {
     const auto sample = [&](int j) {
       const cx d = in[(b.t * p.coils + c) * b.M + j];
@@ -207,15 +254,24 @@ template <class W, int T> __global__ void k_back(Samples q, const cx *in, cx *ou
       const cx u = {q.roll[k / T] * g.x, q.roll[k / T] * g.y};
       const cx a = conj(p.S[c * p.voxels + v]) * u;
       b.image[k].x += a.x, b.image[k].y += a.y;
-      if (p.s)
-        add_atomic(out + (p.maps + c) * p.voxels + v, conj(p.s[b.t * p.voxels + v]) * u);
+      if (!b.known())
+        add_atomic(out + (p.maps + c) * p.voxels + v, conj(b.seen(k, v)) * u);
     }
   }
   for (int k = b.tid; k < b.items; k += b.threads)
-    if (b.inside(k % T))
-      for (int64_t m = 0, v = b.voxel(k); m < p.maps; ++m, v += p.voxels)
-        add_atomic(out + v, conj(value(w[v])) * cx{b.image[k].x, b.image[k].y});
-  for (int k = b.tid; !p.s && k < b.items; k += b.threads) // no other block's
+    if (b.inside(k % T)) {
+      const cx u = {b.image[k].x, b.image[k].y};
+      if constexpr (PRODUCTS<W>) {
+        const int64_t v = b.voxel(k);
+        Factors(f, p, b.t).gather(u, b.seen(k, v), v, One{},
+                                  [&](int64_t m, cx a) { add_atomic(out + m * p.voxels + v, a); });
+      } else {
+        const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
+        for (int64_t m = 0, v = b.voxel(k); m < p.maps; ++m, v += p.voxels)
+          add_atomic(out + v, conj(value(w[v])) * u);
+      }
+    }
+  for (int k = b.tid; b.known() && k < b.items; k += b.threads) // no other block's
     if (b.inside(k % T))
       add(out[b.t * p.voxels + b.voxel(k)], cx{b.image[k].x, b.image[k].y});
 }
@@ -227,7 +283,7 @@ static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
   if constexpr (T == 0) {
     return 1;
   } else {
-    const size_t held = size_t(T) * size_t(q.rows + q.grid) * sizeof(cx);
+    const size_t held = size_t(T) * size_t((1 + PRODUCTS<W>)*q.rows + q.grid) * sizeof(cx);
     if (held > 47 * 1024 || (q.tile && T > q.tile))
       return run<W, T / 2>(q, in, out, stream);
     const int threads = q.threads ? q.threads : 256;
@@ -236,9 +292,9 @@ static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
       return 1;
     if (q.there) {
       cudaMemsetAsync(out, 0, size_t(q.p.frames * q.p.coils * q.samples) * sizeof(cx), stream);
-      k_there<W, T><<<blocks, threads, held, stream>>>(q, in, out);
+      k_there<W, T><<<blocks, threads, held, stream>>>(q, product(q.p), in, out);
     } else {
-      k_back<W, T><<<blocks, threads, held, stream>>>(q, in, out);
+      k_back<W, T><<<blocks, threads, held, stream>>>(q, product(q.p), in, out);
     }
     return 0;
   }
@@ -248,7 +304,8 @@ static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
 extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cuda_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q, void *queue) {
   const cudaStream_t stream = static_cast<cudaStream_t>(queue);
-  if (q->p.real ? run<Half>(*q, in, out, stream) : run<cx>(*q, in, out, stream))
+  if (q->p.real == PRODUCT ? run<Product>(*q, in, out, stream)
+      : q->p.real          ? run<Half>(*q, in, out, stream) : run<cx>(*q, in, out, stream))
     return 1;
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
@@ -257,6 +314,11 @@ mrlang_cuda_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *
 extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cuda_series(const cx *in, const cx *, cx *out, cx *, const Problem *p, void *queue) {
   const cudaStream_t stream = static_cast<cudaStream_t>(queue);
-  p->real ? run<Half>(*p, in, out, stream) : run<cx>(*p, in, out, stream);
+  p->real == PRODUCT ? run<Product>(*p, in, out, stream)
+  : p->real          ? run<Half>(*p, in, out, stream)
+                     : run<cx>(*p, in, out, stream);
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
+
+/// Tells Python that `Product` is served.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_products() { return 1; }

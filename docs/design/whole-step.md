@@ -151,7 +151,32 @@ another (`sweep.h`), and wavelets and low rank are operations of it (`STEP`). Fo
 
 So `fista` and `admm` of `solvers.h` can become lists without losing anything on a processor.
 With a gradient the order alone gained nothing (1034 against 846 ms and 143 against 207 MiB
-for eight steps with L1), so training keeps the image as it is.
+for eight steps with L1), so it keeps the image as it is.
+
+Where the readout is left apart (2-D networks, wavelets or differences in planes, one
+frame after another), training goes by parts too (`_parts.py`): all iterations of a few
+places run for the image without a record, and again, recorded, when their gradient is
+asked for, so that nothing waits in between. Where the records of all parts fit into an
+eighth of the budget, or into `memory=`, they stay and nothing runs twice. 128^3, 8 coils,
+5 iterations, forward and backward, all memory added; the network on four cores, the others
+on three:
+
+| | whole image | parts, kept | parts, run again |
+|---|---|---|---|
+| ADMM, a network of three layers over planes | 6.6 s, 328 MiB | 6.7 to 7.0 s, 296 MiB | 8.5 to 8.7 s, 88 MiB |
+| ADMM, total variation in planes | 1.63 s, 468 MiB | 1.64 s, 546 MiB | 2.30 s, 99 MiB |
+| FISTA, wavelets in planes | 1.16 s, 444 MiB | 1.00 s, 374 MiB | 1.51 s, 107 MiB |
+
+`mr.FixedPoint` does the same, each part to a fixed point of its own, with a tolerance that
+makes all of them together as far off as one. Only one step is recorded, so the parts are
+always kept, and the states that Anderson acceleration mixes are those of one part. ADMM with
+one layer of a network over planes, 128^3, 8 coils, one core beside other work, forward and
+backward:
+
+| | whole image | parts |
+|---|---|---|
+| as it is, 9 and 10 steps | 11.8 s, 134 MiB | 8.8 s, 116 MiB |
+| Anderson, 4 states, 6 and 8 steps | 8.2 s, 295 MiB | 6.5 to 7.9 s, 131 MiB |
 
 ## Order
 

@@ -289,6 +289,18 @@ def _beside(prior):
     return other
 
 
+def size(b: torch.Tensor, tol: float) -> float:
+    """The norm of the right-hand side, for ``limit``."""
+    return float(torch.linalg.vector_norm(b.detach())) if tol > 0 else 0.0
+
+
+def limit(parts, tol: float, whole: float, b: torch.Tensor) -> float:
+    """The tolerance of the part with the right-hand side ``b``, so that all of them
+    together are as far off as one solve to ``tol``; ``whole`` is ``size`` of all."""
+    own = size(b, tol)
+    return tol * math.sqrt(parts.size / parts.count) * whole / own if own > 0 else tol
+
+
 class Items:
     """The solve of ``size`` items after another; as ``_places.Places``."""
 
@@ -337,19 +349,32 @@ class Items:
         pattern, or the matrices) is copied in when an item's turn comes."""
         from . import _places
 
-        one = self.at(0)
-        if self.size > 1 or _layout._flat(one) is None:
+        if self.size > 1:
             return None
-        one = _product(one._factors())  # not the one that others may use
-        flat = one.__dict__["_apart"] = copy.copy(_layout._flat(one))
+        # Along an axis that every item is alike along: a frame without samples is
+        # alike along all, and the first frame's need not be the next one's.
+        for axis in (2, 1, 0):
+            flat = _layout._flat(self.at(0), (axis,))
+            rest = range(1, self.count)
+            if flat and all(_layout._flat(self.at(i), (axis,)) for i in rest):
+                break
+        else:
+            return None
+        self._axis = axis
+        one = _product(self.at(0)._factors())  # not the one that others may use
+        flat = one.__dict__["_apart"] = copy.copy(flat)
         flat.between = flat.between.clone()
         times = self.applications * self.count
         given = self.like, self.device, times, self.held, self.terms
-        return _places.plan(one, self.priors, *given, items=False)
+        few = _places.plan(one, self.priors, *given, items=False)
+        if few is not None:
+            own = (_layout._flat(self.at(i), (axis,)).between for i in rest)
+            few.normal._refilled = not all(torch.equal(w, flat.between) for w in own)
+        return few
 
     def turn(self, first: int) -> None:
         """``places`` for the item ``first``."""
-        between = _layout._flat(self.at(first)).between
+        between = _layout._flat(self.at(first), (self._axis,)).between
         self.places.between.copy_(between)
 
     def at(self, first: int) -> LinearOperator:
@@ -361,10 +386,14 @@ class Items:
         last = self.count - self.size
         return [*range(0, last, self.size), last]
 
+    def of(self, x: torch.Tensor, first: int) -> torch.Tensor:
+        """The items of ``x`` from ``first`` on, as they lie there."""
+        return self.found.view(x).narrow(0, first, self.size)
+
     def _bring(self, x: torch.Tensor | None, first: int) -> torch.Tensor | None:
         if x is None:
             return None
-        part = self.found.view(x.contiguous()).narrow(0, first, self.size)
+        part = self.of(x.contiguous(), first)
         return part.reshape(self.part).to(self.device)
 
     def largest(self, value: Callable) -> float:
@@ -377,18 +406,15 @@ class Items:
         if x0 is not None and stack is None:
             x0 = x0[None]
         out = torch.empty_like(given, memory_format=torch.contiguous_format)
-        share = math.sqrt(self.size / self.count)
         for i, whole in enumerate(given):
-            size = float(torch.linalg.vector_norm(whole)) if tol > 0 else 0.0
+            all_ = size(whole, tol)
             for first in self.starts():
                 self._replay()
-                b, own, limit = self._bring(whole, first), 1.0, tol
-                if tol > 0:
-                    own = float(torch.linalg.vector_norm(b))
-                    limit = tol * share * size / own if own > 0 else tol
+                b = self._bring(whole, first)
                 start = None if x0 is None else self._bring(x0[i], first)
-                x = run(self.at(first), b, self.priors, start, limit)
-                into = self.found.view(out[i]).narrow(0, first, self.size)
+                own = limit(self, tol, all_, b)
+                x = run(self.at(first), b, self.priors, start, own)
+                into = self.of(out[i], first)
                 into.copy_(x.reshape(into.shape))
         return out[0] if stack is None else out
 

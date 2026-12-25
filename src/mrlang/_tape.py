@@ -397,7 +397,7 @@ class Native:
     def _apply(self, op, v):
         if self._apart(op, v.shape):
             return op(self.materialize(v))
-        if type(op) is Gradient and op.scaled:  # in one pass, where it can
+        if type(op) is Gradient and op._native:  # in one pass, where it can
             made = self._near(LIFT, op, op.oshape, [v], IMAGE)
             if made is not None:
                 return made

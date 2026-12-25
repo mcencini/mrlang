@@ -7,6 +7,7 @@ seconds that ``_choices.py`` and ``_schedules.py`` predict.
 
 from __future__ import annotations
 
+import math
 import os
 
 import torch
@@ -83,6 +84,25 @@ def shortened(device, together: bool = True) -> bool | None:
     if asked in ("0", "1"):
         return asked == "1"
     return True if device.type == "cpu" or together else None
+
+
+def columned(coils: int, image, card: bool = False) -> bool:
+    """Whether a pattern alike along the readout goes without the transform there:
+    on a processor a few places at a time through all coils, on a card a coil at a
+    time in three passes for five (``_layout.columns``).
+
+    Measured on 4 cores with random lines, against whole transforms, ms and MiB
+    added: 12 coils of 32 x 432 x 496 597 and 104 to 249 and 62, 8 of 192 x 192 x 192
+    235 and 55 to 189 and 74, 6 of 24 x 250 x 1024 209 and 49 to 146 and 49; where
+    all coils' images take less than 256 MiB there is nothing to gain: 12 of
+    90 x 128 x 128 52 and 22 to 56 and 13, 8 of 40 x 64 x 64 2.7 and 1 to 3.9 and 2.
+    Not timed on a card yet, which keeps whole transforms so far.
+    ``MRLANG_COLUMNS`` = 0 or 1 decides for all.
+    """
+    asked = os.environ.get("MRLANG_COLUMNS")
+    if asked in ("0", "1"):
+        return asked == "1"
+    return not card and coils * math.prod(image) * 8 >= 256 << 20
 
 
 def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:

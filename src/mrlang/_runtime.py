@@ -263,8 +263,10 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             ctypes.c_double,
             ctypes.c_int,
         ]
-        if kind == "cuda":
-            create.argtypes = create.argtypes + [ctypes.c_int]
+        if kind == "cuda":  # the trajectory as it is, and a bound for a batch
+            create.argtypes = create.argtypes[:5] + create.argtypes[6:] + [ctypes.c_int]
+            lib.mrlang_cuda_nufft_plan.argtypes = [ctypes.c_void_p] * 3
+            lib.mrlang_cuda_nufft_planned.argtypes = [ctypes.c_void_p]
             room = lib.mrlang_cuda_nufft_room
             room.restype = ctypes.c_int64
             room.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -278,7 +280,7 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
         getattr(lib, pre + "destroy").restype = None
         take = getattr(lib, pre + "take", None)  # absent from older builds
         if take is not None:
-            take.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
             take.restype = ctypes.c_int
         getattr(lib, pre + "apply").argtypes = (
             [ctypes.c_void_p, ctypes.c_void_p]
@@ -746,8 +748,10 @@ def cpu_lines():
 def has_kernel(op, device) -> tuple[bool, bool]:
     """Whether the plain and the generated line kernel of ``op`` as a whole
     are installed."""
+    from ._algebra import _unscaled
     from ._linop import form
 
+    _, op = _unscaled(op)  # a step of its own
     text = form(op, device=device)[0]
     kernel(text, op._even(), device.type)  # opens the libraries
     name = symbol(text, op._even())
@@ -777,6 +781,15 @@ def folds(sets: int, places: int, length: int, transformed: bool) -> bool:
         return False
     ask.argtypes, ask.restype = [ctypes.c_int64] * 4, ctypes.c_int
     return bool(ask(sets, places, length, int(transformed)))
+
+
+def transforms(length: int) -> bool:
+    """Whether the card's line kernels transform lines of this length themselves."""
+    ask = getattr(lines(), "mrlang_lines_takes", None)
+    if ask is None:
+        return False
+    ask.argtypes, ask.restype = [ctypes.c_int64], ctypes.c_int
+    return bool(ask(length))
 
 
 def _panel_kernel(text: str, plain):

@@ -167,19 +167,21 @@ NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
 | coils | | normal | encoding | adjoint |
 |---|---|---|---|---|
 | 12 | bartorch | 32.8 ms, 249 MiB | 25.4 ms, 1495 MiB | 21.5 ms, 344 MiB |
-| 12 | mrlang | 24.0 ms, 131 MiB | 13.4 ms, 687 MiB | 18.2 ms, 210 MiB |
+| 12 | mrlang | 24.0 ms, 131 MiB | 13.4 ms, 687 MiB | 18.5 ms, 210 MiB |
 | 12 | bartorch, turned about all axes | 32.9 ms, 249 MiB | 25.4 ms, 1495 MiB | 21.6 ms, 344 MiB |
 | 12 | mrlang, turned about all axes | 30.4 ms, 131 MiB | 16.6 ms, 687 MiB | 21.5 ms, 210 MiB |
 | 32 | bartorch | 51.2 ms, 366 MiB | 49.7 ms, 3976 MiB | 38.1 ms, 732 MiB |
-| 32 | mrlang | 44.6 ms, 131 MiB | 26.7 ms, 1831 MiB | 37.8 ms, 340 MiB |
-| 12 | mrlang, kernels of 24 | 38.6 ms, 131 MiB | 31.3 ms, 687 MiB | 22.0 ms, 209 MiB |
-| 32 | mrlang, kernels of 24 | 85.6 ms, 131 MiB | 76.8 ms, 1831 MiB | 49.7 ms, 340 MiB |
+| 32 | mrlang | 44.6 ms, 131 MiB | 26.7 ms, 1831 MiB | 38.5 ms, 340 MiB |
+| 12 | mrlang, kernels of 24 | 20.5 ms, 131 MiB | 16.3 ms, 687 MiB | 24.0 ms, 209 MiB |
+| 32 | mrlang, kernels of 24 | 30.4 ms, 131 MiB | 35.1 ms, 1831 MiB | 53.9 ms, 340 MiB |
 | 12 | mrlang, coils move | 47.7 ms, 52 MiB | 41.8 ms, 685 MiB | 73.3 ms, 110 MiB |
 
 - A nod turns about one axis only, and mrlang leaves out the shears that do nothing.
   bartorch does not, which is why the rows turned about all axes are there.
 - Full maps, not counted above, are 628 MiB for 12 coils and 1674 MiB for 32. Kernels of 24
-  are 1.3 and 3.4 MiB, but take longer on a card, unlike on the CPU.
+  are 1.3 and 3.4 MiB. The normal is faster with them, because the image's spectrum along y
+  is made once for all coils; the adjoint is slower, and slower than bartorch's with
+  full maps.
 - With 8 GB free on the card times and memory are the same.
 - These times are for lines on a lattice, 27 rows a shot. Up to 32 rows come from one pass
   over the maps. Lines without order can need every row, and then the transform goes in two
@@ -189,17 +191,22 @@ NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
 - The answers differ from bartorch's by at most 7e-7.
 
 The joint fit as a whole solve on the A40, 3 Gauss-Newton steps of 40 iterations, 12 coils,
-turned about all axes (`src/tests/bench_joint.py`). Before the rewrite for many rows and with
-units that did not follow the data; to be measured again:
+turned about all axes (`src/tests/bench_joint.py`):
 
 | lines | | time | memory added | misfit |
 |---|---|---|---|---|
 | the scan's lattice | bartorch | 6.5 s | 2739 MiB | 0.0337 |
-| the scan's lattice | mrlang | 4.7 s | 1322 MiB | 0.0384 |
+| the scan's lattice | mrlang | 5.0 s | 1322 MiB | 0.0327 |
 | random | bartorch | 53.3 s | 10452 MiB | 0.0948 |
-| random | mrlang | 106.9 s | 1781 MiB | 0.0949 |
+| random | mrlang | 12.4 s | 2411 MiB | 0.0948 |
+| random | mrlang, `hold=False` | 13.8 s | 1783 MiB | |
 | random, 8 GB free | bartorch | out of memory | | |
-| random, 8 GB free | mrlang | 107.0 s | 1781 MiB | 0.0949 |
+| random, 8 GB free | mrlang | 13.8 s | 1783 MiB | |
+| random, 32 coils | bartorch | 140.2 s | 26977 MiB | 0.1002 |
+| random, 32 coils | mrlang | 27.3 s | 3881 MiB | 0.1002 |
+
+One normal of the joint fit on random lines takes 107 ms, 76 with known poses; before the
+rewrite for many rows it took 865 and 834, and the fit 107 s.
 
 What made the first version twice as slow as bartorch, for whoever writes such a kernel:
 divisions of 64-bit indices and shifts in double precision in the phase; values of an odd
