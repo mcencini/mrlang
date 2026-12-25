@@ -709,6 +709,33 @@ MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, Row Q, unsigned count, Le
 	}
 }
 
+/* What the middle is at one row of frequencies: itself, or where the matrix is kept
+ * as a run a line (`Row` in EmitLines.cpp) that line's run; and whether nothing is
+ * kept of the row, whose answer is then zero. */
+template <class Op>
+MRLANG_DEVICE auto line_of(const Op& op, size_t row, int) -> decltype(op.of_row(row))
+{
+	return op.of_row(row);
+}
+
+template <class Op>
+MRLANG_DEVICE const Op& line_of(const Op& op, size_t, long)
+{
+	return op;
+}
+
+template <class Op>
+MRLANG_DEVICE auto nothing(const Op& op, int) -> decltype(op.empty())
+{
+	return op.empty();
+}
+
+template <class Op>
+MRLANG_DEVICE constexpr bool nothing(const Op&, long)
+{
+	return false;
+}
+
 /* The innermost pass with a matrix across `count` coefficients, `apart`
  * from one another: a block holds the coefficients' lines of one row side
  * by side, transforms them, applies `op.mix(g, v)` to the `count` values at
@@ -723,9 +750,20 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	const Row Q = row_along(l.P, T);
 	const Roots turns{ smem };
 	const unsigned P = l.P;
-	cplx* tile = staged(smem, table, l, tid, nthreads);
-
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
+	const size_t of = natural(outer, row);
+	const auto& line = line_of(op, of, 0);
+
+	if (nothing(line, 0)) {
+
+		for (unsigned c = 0; c < T; c++)
+			for (unsigned j = tid; j < filled; j += nthreads)
+				B[c * apart + row * nx + j] = czero();
+
+		return;
+	}
+
+	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
@@ -734,7 +772,7 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	MRLANG_SYNC();
 	forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
-	middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
+	middle_of(line, tile, Q, count, l, of * P, outer.centred, tid, nthreads);
 
 	MRLANG_SYNC();
 	inverse(tile, Q, T, l, turns, filled, tid, nthreads);
@@ -1311,7 +1349,16 @@ __global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cpl
 	const unsigned nthreads = XF::block_dim.x * XF::block_dim.y;
 	const size_t row = blockIdx.x;
 	cplx* line = B + (size_t)f * apart + row * nx;
-	const size_t g0 = natural(outer, row) * P;
+	const size_t of = natural(outer, row), g0 = of * P;
+	const auto& kept = line_of(op, of, 0);
+
+	if (nothing(kept, 0)) {
+
+		for (unsigned e = threadIdx.x; e < nx; e += XF::block_dim.x)
+			line[e] = czero();
+
+		return;
+	}
 
 	value r[XF::storage_size];
 
@@ -1356,7 +1403,7 @@ __global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cpl
 			v[c].y = exch[c * P + e].y;
 		}
 
-		op.template mixed<R>(g0 + k, v);
+		kept.template mixed<R>(g0 + k, v);
 
 #pragma unroll
 		for (unsigned c = 0; c < R; c++) {

@@ -217,11 +217,18 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
     the weights' second dimension, or a negative number where the matrix is
     zero.  The weights are then `(n (n + 1) / 2, kept)`.  This is bartorch's
     function kept only where the samples reach (`compress_psf`, same file).
+
+    With `runs`, what is kept of every line along the last dimension is one
+    run, and `places` has two numbers a line, `(lines.., 2)`: where the run
+    lies in the weights' second dimension, and the entry it starts at with
+    its length 16 bits up.  It may go past the end of the line and on from
+    its beginning.
   }];
   let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$places,
                        I64Attr:$axis,
                        DefaultValuedAttr<BoolAttr, "false">:$packed,
-                       DefaultValuedAttr<I64Attr, "0">:$over);
+                       DefaultValuedAttr<I64Attr, "0">:$over,
+                       DefaultValuedAttr<BoolAttr, "false">:$runs);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights (`at` $places^)? attr-dict `:` type($weights) (`,` type($places)^)? `as` type($result)";
   let hasVerifier = 1;

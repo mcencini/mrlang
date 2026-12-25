@@ -424,6 +424,8 @@ def _inside(op) -> int | None:
     for f in factors[at[0] + 1 : at[1]]:
         weights = getattr(f, "places", None)
         table = weights is not None
+        if getattr(f, "runs", False):
+            return None
         if not table:
             weights = _counts._weights(f)
         if weights is None:

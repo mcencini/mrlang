@@ -233,7 +233,7 @@ class _LineMix(Mix):
 
     def __init__(self, weights: torch.Tensor, shape) -> None:
         self.ishape = self.oshape = tuple(shape)
-        self.axis, self.packed, self.places = 1, True, None
+        self.axis, self.packed, self.places, self.runs = 1, True, None, False
         self.weights = weights
         self._keep_live(weights)
 
