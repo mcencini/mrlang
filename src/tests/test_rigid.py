@@ -80,7 +80,8 @@ def inner(a, b):
 def test_the_shears_of_a_rotation_multiply_to_it(device):
     from mrlang._rigid import _matrices, _product
 
-    w = 0.6 * torch.randn(20, 3, dtype=torch.float64)
+    g = torch.Generator().manual_seed(0)  # a turn of nearly 180 degrees has none
+    w = 0.6 * torch.randn(20, 3, dtype=torch.float64, generator=g)
     R = _turning(w)
     assert (_product(_matrices(_split(R))) - R).abs().max() < 1e-12
     with pytest.raises(ValueError, match="half turn"):
@@ -406,6 +407,82 @@ def test_the_normal_operator_has_the_derivative_of_its_parts(more, coil_frame, d
         assert rel(got[0][3], got[1][3]) < 3e-3
     else:  # a shift is a phase of the samples then, which the normal has not
         assert float(got[0][3].norm()) < 1e-3 * float(got[0][2].norm())
+
+
+@pytest.mark.parametrize("more", ["lines", "traj", "basis", "kernels"])
+def test_the_joint_fit_with_coils_that_move(more, device):
+    """Its derivative, written out, against what PyTorch records."""
+    from mrlang._rigid import _jvp
+
+    g = torch.Generator().manual_seed(4)
+    traj = (torch.rand(SHOTS, 40, 3, generator=g) - 0.5) * torch.tensor(SHAPE[::-1])
+    given = {"traj": traj, "weights": torch.rand(SHOTS, 40, generator=g)}
+    if more == "basis":
+        given["basis"] = torch.linalg.qr(cplx(SHOTS, 2, seed=8))[0].T
+    elif more == "kernels":
+        given["kernels"] = 4
+    elif more == "lines":
+        given = {"masks": masks()}
+    maps = smooth_maps(device)
+    E = mr.ShotSense(maps, voxel_size=VOXEL, coil_frame="object", **given)
+    F = E.joint(*poses(), hold=False)
+    image, dimage = (cplx(*E.ishape, seed=n).to(device) for n in (6, 7))
+    at, change = (
+        0.05 * torch.randn(SHOTS - 1, 6, generator=g, dtype=torch.float64)
+        for _ in range(2)
+    )
+    J = F.linearize(F.join(image, at))
+    step = F.join(dimage, change)
+
+    def seen(image, steps):
+        return E.posed(*F._poses(steps))(image)
+
+    assert rel(J(step), _jvp(seen, (image, at), (dimage, change))) < 1e-5
+    y = cplx(*J.oshape, seed=9).to(device)
+    leaves = [t.clone().requires_grad_() for t in (image, at)]
+    back = torch.autograd.grad(seen(*leaves), leaves, y)
+    made, turned = J.H(y).split([F.size, at.numel()])
+    assert rel(made.reshape(back[0].shape), back[0]) < 1e-5
+    assert rel(turned.real.cpu().double(), back[1].reshape(-1)) < 1e-5
+    both = J.H(J(step))
+    assert rel(J.N(step), both) < 1e-5
+    held = E.joint(*poses(), hold=True)
+    assert rel(held.linearize(F.join(image, at)).N(step), both) < 3e-3
+
+
+@pytest.mark.parametrize("toeplitz", [True, False, None])
+def test_a_function_for_every_shot_or_none(toeplitz, device):
+    """What is chosen changes time and memory, not the answer."""
+    g = torch.Generator().manual_seed(4)
+    traj = (torch.rand(SHOTS, 40, 3, generator=g) - 0.5) * torch.tensor(SHAPE[::-1])
+    E = mr.ShotSense(
+        smooth_maps(device), traj=traj, voxel_size=VOXEL, toeplitz=toeplitz
+    )
+    A, x = E.posed(*poses()), cplx(*SHAPE, seed=6).to(device)
+    assert rel(A.N(x), A.H(A(x))) < 3e-3
+
+
+def test_shots_of_frames_read_their_own(device):
+    """A frame is a coefficient whose shots alone see it: as many encodings."""
+    turns, shifts = poses()
+    turns, shifts = turns[[0, 1, 2, 1]], shifts[[0, 1, 2, 0]]
+    M = torch.cat([masks()[:2], masks()[:2]])
+    lines = [m.nonzero() for m in M]
+    most = max(map(len, lines))
+    at = torch.full((4, most, 2), -1)
+    for row, given in zip(at, lines, strict=True):
+        row[: len(given)] = given
+    frames = torch.tensor([[1, 1, 0, 0], [0, 0, 1, 1]], dtype=torch.complex64)
+    maps, x = smooth_maps(device), cplx(2, *SHAPE, seed=6).to(device)
+    A = mr.ShotSense(maps, None, VOXEL, positions=at, basis=frames).posed(turns, shifts)
+    y, z = A(x), A.N(x)
+    for f in range(2):
+        s = slice(2 * f, 2 * f + 2)
+        one = mr.ShotSense(maps, None, VOXEL, positions=at[s]).posed(
+            turns[s], shifts[s]
+        )
+        assert rel(y[:, s], one(x[f])) < 1e-6
+        assert rel(z[f], one.N(x[f])) < 1e-6
 
 
 def test_what_does_not_fit_is_refused(device):

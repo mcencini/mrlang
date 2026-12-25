@@ -39,6 +39,16 @@ class Small(torch.nn.Module):
         return x - self.layers[-1](y)
 
 
+def radial(shape, shots, spokes=8192):
+    """Spokes through the centre in all directions, dealt out to the shots."""
+    g = torch.Generator().manual_seed(0)
+    towards = torch.randn(spokes // shots * shots, 3, generator=g)
+    towards /= towards.norm(dim=-1, keepdim=True)
+    along = torch.arange(shape[-1]) / shape[-1] - 0.5
+    k = towards[:, None] * along[:, None] * torch.tensor(shape[::-1])
+    return k.reshape(shots, spokes // shots, shape[-1], 3)
+
+
 def prior(name, scale):
     import mrlang as mr
 
@@ -60,7 +70,13 @@ def one(args):
     kind, _, name = args.only.removeprefix("unrolled-").partition("-")
     maps, image, masks, voxel, turns, shifts = problem(args)
     maps, image = maps.to(args.device), image.to(args.device)
-    E = mr.ShotSense(maps, masks, voxel)
+    lines = {"masks": masks}
+    if args.radial:
+        lines = {"traj": radial(image.shape, args.radial), "coil_frame": args.frame}
+        times = args.radial // 3 + 1
+        turns = turns.repeat(times, 1, 1)[: args.radial]
+        shifts = shifts.repeat(times, 1)[: args.radial]
+    E = mr.ShotSense(maps, voxel_size=voxel, **lines)
     A = E.posed() if args.way == "still" else E.posed(turns, shifts)
     b, N = A.H(A(image)), A.N
     of = prior(name, float(b.abs().max())) if name else None
@@ -99,6 +115,8 @@ def main():
     parser.add_argument("--coils", type=int, default=12)
     parser.add_argument("--part", type=int, default=1, help="divides every size")
     parser.add_argument("--iters", type=int, default=8)
+    parser.add_argument("--radial", type=int, help="so many shots of spokes instead")
+    parser.add_argument("--frame", default="scanner", choices=("scanner", "object"))
     args = parser.parse_args()
     args.random = True
     if args.way:

@@ -96,10 +96,28 @@ edges) off, and Gauss-Newton stopped at three times the misfit of the exact one.
   does not get slower with more shots, but it is an approximation for coils that stay.
 
 A basis over the shots works with both, a phase that moves with the object with coils that
-stay. For coils that move the derivative by the poses is PyTorch's, through the positions of
-the NUFFT, and slow; the joint fit then gains most from the columns: a normal operator took
-about 50 ms with them against 1100 without (5 coils, 64 x 96 x 96, 9000 spokes, cloud CPU), and two
-Gauss-Newton steps of 30 iterations 39 s against 81.
+stay. Frames are a basis of zeros and ones, `one_hot(frame_of_each_shot).T`: a shot then reads
+the frames it belongs to and no others, still one posed volume at a time.
+
+With coils that stay a normal operator of a shot is a convolution with a function on the grid of
+twice the size, or it goes by the samples. Every shot would hold such a function, and with few
+samples a shot it is no faster. So it is timed on one shot, and only where the functions fit an
+eighth of the free memory (`toeplitz=True/False` decides by hand). 48 x 128 x 128, 8 coils, 8192
+spokes, cloud CPU:
+
+| shots | | normal | first one, with what it makes |
+|---|---|---|---|
+| 8 | functions | 1.1 s | 2.4 s, 303 MiB |
+| 32 | functions | 4.1 s | 7.9 s, 879 MiB |
+| 32 | samples, as chosen | 3.9 s | 4.7 s, 95 MiB |
+| 32 | coils move, one function | 0.11 s | 0.4 s, 305 MiB |
+
+The joint fit with coils that move (`_SampledJacobian`): a sample changes with the image, with
+the image times each coordinate (the position turns) and with the image itself (its phase). The
+last four do not change during a linear solve and are held if they fit an eighth of the free
+memory. Then the normal operator is one transform there and one back, a coil at a time. The
+same grid, 8 shots, 3 Gauss-Newton steps of 20 iterations: 41 s and 486 MiB, against 153 s and
+1024 MiB with PyTorch's derivative before, and the same misfit.
 
 ## Measured
 
@@ -216,9 +234,15 @@ The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M 
 Before, a normal operator with poses to learn went through all lines and kept them for the
 gradient: 8 steps of proximal gradient with 8 coils took 7.1 s and 739 MiB, now 5.5 s and 144.
 
-With coils that move, the poses are in the positions of a NUFFT. There `Re <N x, g>` is the sum
-over the coils of `Re <A x, A g>`, and its gradient is taken a coil at a time: 473 to 202 MiB for
-one normal operator and its gradient by the poses with 8 coils, in 1.9 s for 1.7.
+With coils that move, the poses are in the positions of a NUFFT. There `Re <N x, g>` is
+`sum_c conj((A x)_c) (A g)_c` over the samples, one smooth function of k: the spectrum of the
+correlation of the coils' images, on a grid of twice the size. Its derivative by the positions
+is three transforms onto the samples, however many coils there are; where that grid does not fit
+an eighth of the free memory or there is a basis, it goes a coil at a time. Three unrolled steps
+and their gradient, 10 x 144 x 165, 8 coils, 8 shots of 1024 spokes: 7.5 to 1.1 s.
+
+In FISTA, ADMM and unrolled steps with spokes, motion adds no memory in either frame
+(`bench_motion_solves.py --radial 8 --frame object`).
 
 ## Not done
 
