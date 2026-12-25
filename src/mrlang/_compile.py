@@ -281,9 +281,14 @@ def _once(code: str, target: Target) -> str:
 
 
 def _ir(
-    text: str, even: bool, kind: str, work: pathlib.Path, target: Target
+    text: str,
+    even: bool,
+    kind: str,
+    work: pathlib.Path,
+    target: Target | None = None,
 ) -> pathlib.Path:
-    """Lower one form to LLVM IR (its function carries its symbol name)."""
+    """Lower one form to LLVM IR (its function carries its symbol name).
+    ``target`` is asked for on a processor alone."""
     opt = tool(
         "MRLANG_OPT", str(_ROOT / "build" / "compiler" / "mrlang-opt"), "mrlang-opt"
     )
