@@ -263,9 +263,12 @@ class InversionMultiEcho(MultiEcho):
 
     The derivative holds a complex number for every image and unknown.  With
     unknown coils and an encoding for every image, a fit holds none of it and
-    not the images either: only the decays between echoes and after the
-    inversion that both are products of (``_made_of``).
+    not the images either: only the decays between echoes, and those after the
+    inversion while they are small (``_made_of``).
     """
+
+    #: Bytes up to which the decays after the inversion are held.
+    HELD = 16 << 20
 
     def __init__(
         self,
@@ -341,7 +344,7 @@ class InversionMultiEcho(MultiEcho):
         p, r, scale = self._maps(x), self.reals, self.scale
         tissues = 1 if self.fat is None else 2
         first, times = r - tissues, self.times.tolist()
-        after = self.inversions.tolist()
+        after = self.inversions
         shape, field = p.shape[1:], self._field
         L = p.new_empty((len(times), *shape))
         for t, s in enumerate(times):
@@ -349,9 +352,6 @@ class InversionMultiEcho(MultiEcho):
             torch.polar(
                 torch.exp(-s * p[self._r2].real), 2 * math.pi * s * turn, out=L[t]
             )
-        D = p.real.new_empty((len(after), tissues, *shape))
-        for i, s in enumerate(after):
-            torch.exp(-s * p[first:r].real, out=D[i])
         # Of the unknowns for each image: a + b D, the first ones the signal's.
         a = torch.zeros((len(after), len(times), len(p)), dtype=torch.complex64)
         b = torch.zeros_like(a)
@@ -370,7 +370,11 @@ class InversionMultiEcho(MultiEcho):
         slot = [0] * first + list(range(tissues))
         slot += [j for j in range(tissues) for _ in range(2)]
         by = torch.tensor(scale, device=x.device).reshape(-1, *(1,) * len(shape))
-        w = Factors(L, D, p / by, a.flatten(0, 1), b.flatten(0, 1), at, slot, first, r)
+        rates, a, b = p[first:r].real, a.flatten(0, 1), b.flatten(0, 1)
+        D = None  # made in every pass; held, 10 % quicker on two threads
+        if 4 * len(after) * rates.numel() <= self.HELD:
+            D = torch.exp(-after.to(x.device)[(...,) + (None,) * rates.dim()] * rates)
+        w = Factors(L, D, p / by, a, b, at, slot, first, r, rates, after)
         # The derivatives by R1* have the amplitude of their tissue.
         amplitude = torch.ones_like(p)
         for j in range(tissues):

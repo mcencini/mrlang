@@ -57,11 +57,28 @@ Wide load(const Half *from) {
   return load(x);
 }
 
+/// exp(-a) (Cephes' expf), for what is not far below zero.
+Wide falling(Wide a) {
+  Wide n, two;
+  for (int i = 0; i < LANES; ++i) {
+    a[i] = std::min(std::max(-a[i], -87.f), 88.f);
+    n[i] = std::rint(a[i] * 1.44269504088896341f);
+  }
+  const Wide r = a - n * 0.693359375f + n * 2.12194440e-4f;
+  const Wide q = ((((1.9875691500e-4f * r + 1.3981999507e-3f) * r + 8.3334519073e-3f) * r + 4.1665795894e-2f) * r + 1.6666665459e-1f) * r + 5.0000001201e-1f;
+  for (int i = 0; i < LANES; ++i) {
+    const int32_t bits = (int32_t(n[i]) + 127) << 23;
+    std::memcpy(reinterpret_cast<char *>(&two) + 4 * i, &bits, 4);
+  }
+  return (q * r * r + r + 1.f) * two;
+}
+
 struct Side { // LANES voxels side by side
   using Many = Lane;
   Lane operator()(const cx *from) const { return load(from); }
   Wide operator()(const float *from) const { return load(from); }
   Lane all(cx a) const { return {Wide{} + a.x, Wide{} + a.y}; }
+  Wide decay(Wide a) const { return falling(a); }
 };
 
 void onto(cx *to, Lane a, int skip) {
@@ -366,5 +383,5 @@ mrlang_cpu_series(const cx *in, const cx *, cx *out, cx *, const Problem *p) {
   return 0;
 }
 
-/// Tells Python that `Product` is served.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_products() { return 1; }
+/// Tells Python that `Product` is served, with decays that are not held.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_decays() { return 1; }

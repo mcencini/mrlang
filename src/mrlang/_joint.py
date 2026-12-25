@@ -116,6 +116,22 @@ class LookLocker(NonlinearOperator):
         real = RealPart(self.ishape, 1, x[1] + x[2])
         return self._signal(x, one, decay), Mix(w, self.ishape) @ real
 
+    def _made_of(self, x: torch.Tensor) -> tuple[Factors, LinearOperator] | None:
+        """The signal and its derivative with nothing of the size of the series:
+        the decays are computed where they are used.  And what follows the
+        derivative, the same for every image (``FrameByFrame``)."""
+        if self.basis is not None:
+            return None
+        x = x.detach().resolve_conj()
+        # Of the unknowns for each image: a + b exp(-t R1*).
+        a = torch.tensor([0.0, 1.0, 0.0]).expand(len(self.times), 3)
+        b = torch.tensor([0.0, -1.0, -1.0]).repeat(len(self.times), 1)
+        b[:, 0] = self.times
+        t = torch.arange(len(self.times))
+        at, rates = torch.stack([0 * t, t], 1), x[:1].real.contiguous()
+        w = Factors(None, None, x, a, b, at, [0] * 3, 0, 1, rates, self.times)
+        return w, RealPart(self.ishape, 1, x[1] + x[2])
+
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         return self._evaluate_and_linearize(x)[1]
 
@@ -201,6 +217,23 @@ class LookLockerT1(LookLocker):
         # Real but for the amplitude, and in half precision.
         return self._derivative(x, 1 <= len(self.ishape) - 1 <= 3)
 
+    def _made_of(self, x: torch.Tensor) -> tuple[Factors, LinearOperator] | None:
+        # That of LookLocker at (R1*, q M0, M0), and what these change by.
+        x = x.detach().resolve_conj()
+        R1, over, R1s = self._rates(x)
+        q, M0 = R1 * over, x[2]
+        made = super()._made_of(torch.stack([R1s.to(x.dtype), q * M0, M0]))
+        if made is None:
+            return None
+        J = torch.zeros((3, 3, *x.shape[1:]), dtype=x.dtype, device=x.device)
+        J[0, 1] = (1 + q) * M0  # by R1, and by R1' in its units
+        J[0, 0] = self.scale * J[0, 1]
+        J[1, 0] = -self.scale * q * over * M0
+        J[1, 1] = (1 - q) * over * M0
+        J[1, 2] = q
+        J[2, 2] = 1.0
+        return made[0], Mix(J, self.ishape) @ RealPart(self.ishape, 2)
+
     def T1(self, x: torch.Tensor, delay: float = 0.0, threshold: float = 0.0):
         """``1 / R1 + delay`` where ``|M0|`` reaches ``threshold``, zero
         elsewhere."""
@@ -279,6 +312,7 @@ def SmoothMaps(  # noqa: N802
         return m * weights
 
     W = TorchOp(forward, small, (coils, *spatial), adjoint=adjoint, name="SmoothMaps")
+    W.each = forward, adjoint  # of any number of coils
     W.kernels = lambda c: c * on(c.device)[0]
     W.oversampling = oversampling
     return W
@@ -432,6 +466,11 @@ class FrameByFrame:
     #: 40.1 ms against 21.4 apart and 40.4 against 30.2, for 82 and 61 MiB less.
     FUSED = ("cpu",)
 
+    #: Bytes of one image of all coils from which on volumes are taken a coil at
+    #: a time: then no more than one coil's map is held, made from its block of
+    #: k-space for every pass.
+    COILS = {"cpu": 4 << 20, "cuda": 64 << 20}
+
     def __init__(self, G: JointCoils, E: _Block, y: torch.Tensor) -> None:
         self.G, self.y = G, y
         self.terms, self.shape = E.terms, tuple(G.ishape)
@@ -501,13 +540,39 @@ class FrameByFrame:
                     self._groups.append((t + i, 1, abs(b) ** 2, A.N))
         return self._groups
 
+    def by_formula(self) -> bool:
+        """Whether the kernels make the signal and its derivative from the maps
+        in every pass, where the model has a formula for it.  Not where a line
+        kernel for the whole reads them."""
+        model, kind = self.G.model, self.y.device.type
+        if not hasattr(model, "_made_of") or not Factors.serves(kind):
+            return False
+        if self.few is not None or len(self.shape) != 3 or kind not in self.FUSED:
+            return True
+        return not isinstance(model, LookLocker) or self.series() is None
+
+    def each_coil(self) -> bool:
+        """Whether the coils go one by one."""
+        room = 8 * self.G.coils * math.prod(self.shape[1:])
+        return (
+            self.few is None
+            and len(self.shape) == 4
+            and hasattr(self.G.smooth, "each")
+            and room >= self.COILS.get(self.y.device.type, math.inf)
+        )
+
     def step(self, x: torch.Tensor):
         """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the
         model's derivative is not a matrix per voxel."""
+        model, s, made = self.G.model, None, None
+        if self.by_formula():
+            made = model._made_of(x[: self.G.maps])
+        if made is not None and self.each_coil():
+            normal = _CoilByCoil(self, x, *made)
+            return normal.gradient(self.y), normal
         p, S = self.G.split(x)
-        model, s = self.G.model, None
-        if hasattr(model, "_made_of") and Factors.serves(p.device.type):
-            w, real = model._made_of(p)
+        if made is not None:
+            w, real = made
         else:
             s, J = model._approximate(p, None)
             factors = J._factors()
@@ -555,6 +620,14 @@ class FrameByFrame:
         return normal.after(out, None), normal
 
 
+def _series_pass(device: torch.device) -> tuple:
+    """The pass over the voxels (runtime/series.h), and what follows its arguments."""
+    kind, stream = device.type, ()
+    if kind == "cuda":
+        stream = (torch.cuda.current_stream(device).cuda_stream,)
+    return getattr(series_library(kind), f"mrlang_{kind}_series"), stream
+
+
 class _FramedNormal(LinearOperator):
     """``J^H E^H E J`` of :class:`FrameByFrame`."""
 
@@ -592,16 +665,8 @@ class _FramedNormal(LinearOperator):
     def seen_all(self) -> Seen:
         return self._seen(0, self.images, 1.0, False)
 
-    def _library(self) -> tuple:
-        """The pass over the voxels, and what follows its arguments."""
-        kind = self.S.device.type
-        stream = ()
-        if kind == "cuda":
-            stream = (torch.cuda.current_stream(self.S.device).cuda_stream,)
-        return getattr(series_library(kind), f"mrlang_{kind}_series"), stream
-
     def pass_(self, t: int, count: int, factor: float, gather: bool, x, y) -> None:
-        run, stream = self._library()
+        run, stream = _series_pass(self.S.device)
         seen = self._seen(t, count, factor, gather)
         at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen))
         if run(*at, *stream):
@@ -641,7 +706,7 @@ class _FramedNormal(LinearOperator):
     def _as_steps(self, program, x: int, y: int) -> None:
         """The same as steps of a solver, which then come back to Python only
         for the smooth maps."""
-        pool, (run, stream) = program.pool, self._library()
+        pool, (run, stream) = program.pool, _series_pass(self.S.device)
         fn = ctypes.cast(run, ctypes.c_void_p)
         coils, spatial = self.S.shape[0], self.S.shape[1:]
         z, g = pool.temporary(self.wide), pool.temporary(self.wide)
@@ -669,6 +734,83 @@ class _FramedNormal(LinearOperator):
             pool.free += [u, r]
         program.host(self.after, g, y, "the smooth coil maps", back)
         pool.free += [z, g]
+
+    def _name(self) -> str:
+        return "J.H @ N @ J"
+
+
+class _CoilByCoil(LinearOperator):
+    """``J^H E^H E J`` of :class:`FrameByFrame` one coil and one image at a time,
+    for volumes: beside the unknowns it holds a coil's map, its change, an image
+    there and back and the sums, whatever the numbers of coils and images."""
+
+    _native = True
+    _label = "a coil and an image at a time"
+
+    def __init__(self, step: FrameByFrame, x, w: Factors, real) -> None:
+        G = step.G
+        self.w, self.real, self.maps = w, real, G.maps
+        self.at, self.coefficients = G.coefficients(x).detach().clone(), G.coefficients
+        self.there, self.back = G.smooth.each
+        self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
+        self.ishape = self.oshape = step.shape
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _pass(self, t: int, S, gather: bool, x, y) -> None:
+        run, stream = _series_pass(S.device)
+        product, voxels = self.w.of(t), S.numel()
+        at = S.data_ptr(), None, ctypes.addressof(product)
+        seen = Seen(*at, 1.0, self.maps, 1, 1, voxels, Factors.REAL, gather)
+        if run(x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen), *stream):
+            raise RuntimeError("a pass over a series failed or could not be launched")
+
+    def _sum(self, z: torch.Tensor, change, y=None):
+        """``J^H E^H (E J - y)`` for the maps' part of ``z`` and the coils'
+        ``change``, their blocks of k-space."""
+        spatial = self.ishape[1:]
+        out = torch.zeros_like(z)
+        blocks = torch.empty_like(change)
+        u = z.new_empty((1, *spatial))
+        for c in range(len(change)):
+            S = self.there(self.at[c : c + 1]).resolve_conj().contiguous()
+            z[self.maps :] = self.there(change[c : c + 1]) if y is None else S
+            out[self.maps :] = 0
+            for t, (a, A) in enumerate(self.terms):
+                self._pass(t, S, False, z, u)
+                r = A.N(u).mul_(abs(a) ** 2)
+                if y is not None:
+                    r.add_(A.H(y[c : c + 1, t].contiguous()), alpha=-a)
+                self._pass(t, S, True, r, out)
+            blocks[c : c + 1] = self.back(out[self.maps :])
+        done = z  # its memory
+        done[: self.maps] = self.real.H(out[: self.maps].contiguous())
+        done[self.maps :] = 0
+        return done, blocks
+
+    def _wide(self, x: torch.Tensor | None) -> torch.Tensor:
+        z = self.at.new_zeros((self.maps + 1, *self.ishape[1:]))
+        if x is not None:
+            z[: self.maps] = self.real(x[: self.maps].contiguous())
+        return z
+
+    def _packed(self, z: torch.Tensor, blocks: torch.Tensor) -> torch.Tensor:
+        """The unknowns: the maps, and the coils in the places behind them."""
+        if z.shape != self.ishape:
+            wider = z.new_zeros(self.ishape)
+            wider[: self.maps], z = z[: self.maps], wider
+        self.coefficients(z).copy_(blocks)
+        return z
+
+    def gradient(self, y: torch.Tensor) -> torch.Tensor:
+        """``J^H E^H (y - E F(x))``."""
+        # A step from no maps to the maps themselves is the images.
+        return self._packed(*self._sum(self._wide(None), self.at, y)).neg_()
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        return self._packed(*self._sum(self._wide(x), self.coefficients(x)))
 
     def _name(self) -> str:
         return "J.H @ N @ J"

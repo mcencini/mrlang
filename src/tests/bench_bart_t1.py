@@ -177,7 +177,7 @@ def scales(y, k, spatial) -> tuple[float, float]:
         wide = (1, len(part), *(2 * n for n in spatial))
         A = mr.NUFFT(2 * k[part], wide, basis=each)
         pattern += energy(A.H(torch.ones_like(y[:1, part])))
-    return 5000 / images**0.5, 1000 / (4 * pattern**0.5)
+    return 5000 / images**0.5, 1000 / (2 ** len(spatial) * pattern**0.5)
 
 
 def fit(y, k, t, spatial, size: int | None, **changes) -> torch.Tensor:

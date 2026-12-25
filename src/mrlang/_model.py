@@ -25,7 +25,7 @@ from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
 from ._precond import around
 from ._sequences import SequenceModel, jacobian_room
-from ._solvers import _dot, _run_fista, cg, max_eig
+from ._solvers import _dot, _fista_solution, _reaches, _run_fista, cg, max_eig
 from ._torchop import TorchOp
 
 
@@ -235,6 +235,18 @@ def _data_for(F: NonlinearOperator, y: torch.Tensor, x: torch.Tensor):
     return y + (s.detach() - s)
 
 
+def _data_around(F: NonlinearOperator, y: torch.Tensor, x: torch.Tensor):
+    """``_data_for`` a step that records its products with a linear operator that is
+    last in ``F``: that one is given zeros here, whose image no change of the
+    operator moves, and only the model before it is left."""
+    if not (isinstance(F, _Chain) and isinstance(F.stages[-1], _Linear)):
+        return _data_for(F, y, x)
+    s = x.detach()
+    for stage in F.stages[:-1]:
+        s = stage(s)
+    return y - F.stages[-1].op(s - s.detach())
+
+
 def _asks(F: NonlinearOperator) -> bool:
     return torch.is_grad_enabled() and F._learned()
 
@@ -421,6 +433,7 @@ class _Problem:
     small matrices (``_Reduced``)."""
 
     def __init__(self, F: NonlinearOperator, y: torch.Tensor) -> None:
+        self.F, self.given = F, y
         if hasattr(F, "_within"):  # the data as the operator's own, if smaller
             F, y = F._within(y)
         self.E, self.inner, self.y, self._b = None, F, y, None
@@ -564,7 +577,8 @@ class IRGNMBlock(torch.nn.Module):
 
     ``alpha`` and ``redu`` are parameters, frozen until ``requires_grad_()``.
     A step is differentiable by the data, ``xref`` and the parameters, forward
-    and backward, by one more solve.  The curvature of ``F`` is left out, and
+    and backward, by one more solve; with ``prior`` by the data and the prior's
+    own parameters.  The curvature of ``F`` is left out, and
     without it a Gauss-Newton step does not depend on where it starts: no
     gradient reaches ``state.x``, and a learned prior belongs in ``xref``.
     """
@@ -629,14 +643,18 @@ class IRGNMBlock(torch.nn.Module):
 
     def forward(self, state: IRGNMBlock.State) -> IRGNMBlock.State:
         x, xref, problem = state.x.detach(), state.xref, state.problem
-        if self.prior is not None and self._in_one(state):
+        if _asks(problem.F):
+            problem = _Problem(problem.F, _data_around(problem.F, problem.given, x))
+        recorded = self._recorded(problem.y)
+        if self.prior is not None and not recorded and self._in_one(state):
             return self._run(state, 1)
         alpha = self.weight(state.k)
         gradient, normal, J = problem.step(x, self.precond is not None)
         # On the device only for a derivative: a number costs no transfer.
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
         if self.prior is not None:
-            new = self._with_prior(gradient.add_(normal(x)), normal, x, state.k)
+            b = gradient.add_(normal(x))
+            new = self._with_prior(b, normal, x, state.k, recorded)
         elif self.inner is None:
             rhs = gradient - scale * (x - xref)
             M = around(self.precond, J, float(alpha.detach()))
@@ -652,6 +670,19 @@ class IRGNMBlock(torch.nn.Module):
         if state.k < steps:
             new = x + ratio * (new - x)
         return dataclasses.replace(state, x=new, k=state.k + 1)
+
+    def _recorded(self, y: torch.Tensor) -> bool:
+        """Whether a step with a prior is differentiated: by the data, with what
+        the model is made of in them, or by what the prior is made of."""
+        if self.prior is None or not torch.is_grad_enabled():
+            return False
+        if self.alpha.requires_grad or self.redu.requires_grad:
+            raise NotImplementedError(
+                "with a prior no gradient reaches alpha and redu: learn the weight "
+                "of the prior"
+            )
+        fixed = Identity((1,))
+        return _reaches(fixed, y, [self.prior])
 
     def _in_one(self, state: IRGNMBlock.State) -> bool:
         """Whether C++ runs the steps.  Those with a solver of one's own are made
@@ -689,8 +720,8 @@ class IRGNMBlock(torch.nn.Module):
         weights = self.ridge.to(x.device, torch.float32).expand(x.shape)
         return Diagonal(weights.contiguous())
 
-    def _with_prior(self, b, normal, x, k: int) -> torch.Tensor:
-        alpha = float(self.weight(k))
+    def _with_prior(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
+        alpha, momentum = float(self.weight(k)), (1.0, 1.0, 4.0)
         with torch.no_grad():
             step = self.step / (alpha + max_eig(normal, b, iters=PRODUCTS))
             steps = [(step, step * alpha)] * self._turns(k)
@@ -704,8 +735,12 @@ class IRGNMBlock(torch.nn.Module):
                 steps,
                 self.cg_tol * alpha,
                 1,
-                (1.0, 1.0, 4.0),
+                momentum,
             )
+        if recorded:  # the gradient of what the step minimizes, solved to its end
+            turns = max(self._turns(k), self.cg_iters)
+            how = self.prior, step, step * alpha, turns, momentum
+            new = _fista_solution(new, damped, b, *how)
         return new if x.is_complex() else new.real.contiguous()
 
 
@@ -743,8 +778,10 @@ def irgnm(
     the misfit larger, and suits models that start far from the solution.
 
     Differentiable by ``y``, ``xref`` and what ``F`` is made of through the last
-    step alone, on which the solution depends once the steps have converged; not
-    with a ``prior``.
+    step alone, on which the solution depends once the steps have converged.  With
+    a ``prior`` also by what that is made of, its weight or a network; the gradient
+    is one more run of ``cg_iters`` steps of ``fista``, and that of the minimum
+    these steps go to.
     """
     block = IRGNMBlock(
         alpha=alpha,
@@ -774,27 +811,16 @@ def irgnm(
     state = block.start(F, y, x0, xref)
     learned = _asks(F) and iters > 0
     recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref)) or learned
-
-    if recorded and prior is not None:
-        raise NotImplementedError(
-            "irgnm with a prior passes no gradient: detach what it is given, or run "
-            "it under torch.no_grad()"
-        )
-
-    def last(state):
-        if learned:
-            now = block.start(F, _data_for(F, y, state.x), state.x, state.xref)
-            state = dataclasses.replace(now, k=state.k)
-        return block(state).x
+    recorded = recorded or block._recorded(y)
 
     if iters > 0 and block._in_one(state):
         # A derivative is that of the last step, which then runs apart.
         state = block._run(state, iters - recorded)
-        return last(state) if recorded else state.x
+        return block(state).x if recorded else state.x
     with torch.no_grad():
         for _ in range(iters - 1):
             state = block(state)
-    return last(state) if iters > 0 else x0.clone()
+    return block(state).x if iters > 0 else x0.clone()
 
 
 def varpro(
