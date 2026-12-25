@@ -7,6 +7,12 @@ extern "C" cudaStream_t mrlang_cuda_paired_current(void) { return current; }
 extern "C" void mrlang_cuda_paired_stream(void* stream) { current = (cudaStream_t)stream; }
 extern "C" int mrlang_cuda_paired_last_error(void) { return (int)cudaGetLastError(); }
 
+/* The architectures these kernels are compiled for, as in "_86_89"
+ * (tools/build_modules.py): their machine code runs on no other cards. */
+#define MRLANG_WORD(x) #x
+#define MRLANG_TEXT(x) MRLANG_WORD(x)
+extern "C" const char* mrlang_cuda_paired_archs(void) { return MRLANG_TEXT(MRLANG_PAIRED_ARCHS); }
+
 /* bartorch's octet kernels (ops/octet.cu) build their function with cuFFT.
  * PyTorch ships cuFFT under a soname that changes with its CUDA version, so
  * the five entry points are looked up at run time in whichever is present,

@@ -203,6 +203,13 @@ def unrolled(A, b, block, prior):
     return net(A.N, b) + net(A.N, b)  # the second with the plans of the first
 
 
+def convolved():
+    total = mr.priors.TotalGeneralizedVariation
+    return mr.priors.InfimalConvolution(
+        total((-2, -1), 0.01, scales=(3.0, 1.0)), total((-2, -1), 0.02)
+    )
+
+
 SOLVES = {
     "cg": cg,
     "preconditioned cg": lambda A, b: cg(A, b, True),
@@ -222,6 +229,10 @@ SOLVES = {
     ),
     "admm as layers, a field": lambda A, b: unrolled(
         A, b, mr.ADMMBlock, mr.priors.TotalGeneralizedVariation((-2, -1), 0.01)
+    ),
+    "infimal convolution": lambda A, b: mr.admm(A.N, b, convolved(), iters=3),
+    "infimal convolution as layers": lambda A, b: unrolled(
+        A, b, mr.ADMMBlock, convolved()
     ),
     "ist as layers": lambda A, b: unrolled(A, b, mr.ISTBlock, mr.priors.L1(0.01)),
     "largest eigenvalue": lambda A, b: b * mr.max_eig(A.N, b, iters=3),

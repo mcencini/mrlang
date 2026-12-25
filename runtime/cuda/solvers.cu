@@ -164,8 +164,7 @@ template <class P> __global__ void k_near(P pass, Grid grid, int64_t n, double *
   EACH(i, n) {
     Near<P::Rank> beside;
     for (int k = 0; k < P::Rank; ++k)
-      beside.set(k, uint32_t(i) / uint32_t(grid.stride[k]) % uint32_t(grid.size[k]), grid.size[k],
-                 grid.stride[k]);
+      beside.set(k, uint32_t(i) / uint32_t(grid.stride[k]) % uint32_t(grid.size[k]), grid);
     pass(i, beside, s);
   }
   if (P::Out)

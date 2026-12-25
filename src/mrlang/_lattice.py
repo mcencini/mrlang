@@ -187,6 +187,8 @@ def read(pattern: torch.Tensor) -> Lattice | None:
         at = sampled[:, y].nonzero().flatten()
         starts.append(int(at[0]))
         spacing = math.gcd(spacing, *(at - at[0]).tolist())
+        if p * spacing == 1:
+            return None
     while spacing > 1:
         for step in range(spacing):
             if all(
@@ -383,7 +385,7 @@ def _pattern(f: LinearOperator) -> tuple[torch.Tensor, tuple[int, ...]] | None:
         return None
     if getattr(f, "_rewritten", False):  # what is read now does not last
         return None
-    w = f.weights
+    w = as_given(f)
     if w.is_complex():
         return None
     lead = len(f.oshape) - w.dim()
@@ -397,6 +399,22 @@ def _pattern(f: LinearOperator) -> tuple[torch.Tensor, tuple[int, ...]] | None:
         return None
     at = tuple(slice(None) if a in axes else 0 for a in range(lead, len(f.oshape)))
     return w[at].detach().to("cpu", torch.float32), tuple(axes)
+
+
+def _dense(f: LinearOperator) -> bool:
+    """Whether a factor leaves no sample out: a pattern needs one that does.
+    Asked once, where the weights are; a series has dense ones per image."""
+    f = f.op if isinstance(f, _Adjoint) else f
+    if not isinstance(f, Multiply) or f.ishape != f.oshape:
+        return True  # coil maps too, which may not even be made yet
+    w = as_given(f)
+    return w.is_complex() or bool(w.all())
+
+
+def _whole(F: LinearOperator) -> bool:
+    """Whether short transforms could stand in for this one.  Asked before any
+    weights are read: a series has an encoding, and dense weights, per image."""
+    return type(F) is FFT and F.centered and F._forward is None
 
 
 def regular(patterns: list[LinearOperator]) -> _Regular | None:
@@ -435,13 +453,15 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     transforms where a regular pattern allows them, else ``op``."""
     if type(op) is not _Compose or dtype != torch.complex64:
         return op
-    if not _cost.shortened(device) or getattr(op, "_in_lines", False):
+    if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
         return op
     key = "short", device
     if key not in op._kept:
         from . import _layout  # made on top of this module
 
-        op._kept[key] = _layout.shortened(op, device) or _shortened(op, device)
+        with torch.device("cpu"):  # patterns are read there, whatever the default
+            made = _layout.shortened(op, device) or _shortened(op, device)
+        op._kept[key] = made
     return op._kept[key] or op
 
 
@@ -469,6 +489,8 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
     factors = op._factors()
     if any(getattr(f, "_native", False) for f in factors):
         return None  # runs in steps: each kernel among them is asked again
+    if all(map(_dense, factors)):
+        return None
     runs = _runs(factors)
     while any(isinstance(f, _Regular) for f, _ in runs):
         found = folded([f for f, _ in runs])
@@ -491,9 +513,13 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
         if not (_runtime.jit_enabled() or plain):
             return None
         one_pass = lines and _in_one_pass([f for f in some if id(f) not in kept])
-        dear = [
-            r for r in used if not _cost.shortened(device, r.found.together, one_pass)
-        ]
+        dear = []
+        for r in used:
+            take = _cost.shortened(device, r.found.together)
+            if take is None:
+                take = one_pass and _quicker(made, op, device)
+            if not take:
+                dear.append(r)
         if not dear:
             made._short_why = used[0].why()
             return made
@@ -505,6 +531,16 @@ def _shortened(op: _Compose, device: torch.device) -> LinearOperator | None:
     return None
 
 
+def _quicker(short: _Compose, whole: _Compose, device: torch.device) -> bool:
+    """Whether the kernel of a fold is faster than the whole transforms by
+    their best kernel, by the cost formula."""
+    from . import _choices  # it imports the planner, which imports this module
+
+    ways = ("plain", "lines")
+    least = min(_choices.predicted(whole, way, device) for way in ways)
+    return _choices.predicted(short, "lines", device) < least
+
+
 def _plainly(f: LinearOperator) -> LinearOperator:
     return f.op if isinstance(f, _Adjoint) else f
 
@@ -513,7 +549,7 @@ def _runs(factors: list) -> list[tuple]:
     """The factors with each run of patterns that together lie on a lattice as
     one, beside the factors it is."""
     out: list[tuple] = []
-    beside = {type(_plainly(f)) is FFT for f in factors}
+    beside = {_whole(_plainly(f)) for f in factors}
     i = 0
     while i < len(factors):
         j = i

@@ -13,9 +13,11 @@ import math
 import pathlib
 
 import torch
-from mrlang import _choices
+from mrlang import _choices, _lattice
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
+from mrlang._rewrite import folded
 from mrlang._schedules import convolution
+from patterns import lattice
 
 #: Of the grid, the part with samples in ``bench_encodings.py``'s igrog case:
 #: half as many as grid points, thrown at random.
@@ -87,6 +89,15 @@ def made(r: dict):
         shape = (c, *n)
         S = Sampling(_of(n, real), shape)
         return _around([Coils(_of(shape), n), transform(shape, axes)], [S, S.H])
+    if case == "regular":  # large EPI, by bench_epi.py: whole transforms or short
+        shape = (c, *n)
+        S = Sampling(lattice(n, *r["every"], r["pf"])[..., None].float(), shape)
+        first = [Coils(_of(shape), n)]
+        if r["variant"].endswith("whole"):
+            return _around([*first, transform(shape, axes)], [S, S.H])
+        C, F = first[0], transform(shape, axes)
+        short = [C.H, F.H, _lattice.regular([S.H, S]), F, C]
+        return _Compose(_lattice._made(folded(short)))
     if case == "cine":
         shape = (c, frames, *n)
         S = Sampling(_of((frames, *n), real), shape)
