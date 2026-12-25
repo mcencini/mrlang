@@ -145,6 +145,10 @@ class Pool:
                 if old <= at < old + size:
                     self._pointers[i] = b.data_ptr()
 
+    def at(self, i: int) -> torch.Tensor:
+        """The array that is number ``i`` now."""
+        return self.buffers[i]
+
     def add(self, t: torch.Tensor) -> int:
         self.buffers.append(t)
         return len(self.buffers) - 1
@@ -476,7 +480,7 @@ class Program:
         def host(_context, step: int, x: int, y: int) -> int:
             def call() -> None:
                 run, shapes = calls[step]
-                given, to = pool.buffers[x], pool.buffers[y]
+                given, to = pool.at(x), pool.at(y)
                 if shapes is not None:
                     given, to = given.view(shapes[0]), to.view(shapes[1])
                 give = (to,) if step in direct else ()

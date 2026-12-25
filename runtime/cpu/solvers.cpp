@@ -924,5 +924,5 @@ EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
 
 EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   Cpu v{threads};
-  return layer(v, *f);
+  return layers(v, *f);
 }

@@ -503,9 +503,14 @@ class ADMMBlock(ProximalBlock):
         same = s.rho is None or s.rho is rho or _fixed(s.rho, rho) and s.rho == rho
         scale, e = 1.0 if same else s.rho / rho, s.e
         if e is not None and not same:
-            with torch.no_grad():
-                for g in s.linear.G:
-                    e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
+            if _fixed(s.rho, rho) and not torch.is_grad_enabled():
+                images = [s.x if g is None else t.apply(g.N, s.x) for g in s.linear.G]
+                e = t.sum((1.0, e), *((s.rho - rho, v) for v in images))
+                del images
+            else:
+                with torch.no_grad():
+                    for g in s.linear.G:
+                        e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
         rhs, fields, duals = [], [], self._duals(t, s, scale)
         pairs, second, before = s.linear.pairs, iter(s.second), {}
         for j, g in pairs.items():

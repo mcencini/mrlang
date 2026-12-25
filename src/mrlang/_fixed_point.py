@@ -19,7 +19,9 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from . import _turns
 from ._autograd import apart, live, tracked
+from ._blocks import ProximalBlock
 from ._linop import LinearOperator
 from ._unrolled import _each, _fields, _scans, _tensors, _with
 
@@ -97,17 +99,26 @@ class FixedPoint(nn.Module):
     def _one(self, normal, b, x0):
         block = self.block.settled() if hasattr(self.block, "settled") else self.block
         with torch.no_grad():
-            state = block.start(normal, b, x0)
+            state = first = block.start(normal, b, x0)
             names = [n for n in _fields(state) if n != "b"]
+            count = done = 0
+            if self.anderson < 2 and isinstance(block, ProximalBlock):
+                state, done, stopped = _turns.run(
+                    *(lambda k: block, state, normal, self.iters),
+                    theirs=(b, x0),
+                    still=self.tol,
+                )
 
             def step(values):
                 new = block(_with(state, names, values), normal)
                 return _tensors(new, names)
 
-            point, count = _iterate(
-                step, _tensors(state, names), self.iters, self.tol, self.anderson
-            )
-        self.iterations = max(self.iterations, count)
+            point = _tensors(state, names)
+            state = first  # its settings are those of every step
+            if done < self.iters and not (done and stopped):
+                how = self.iters - done, self.tol, self.anderson
+                point, count = _iterate(step, point, *how)
+        self.iterations = max(self.iterations, done + count)
         learns = any(p.requires_grad for p in block.parameters()) or tracked(b)
         moves = not isinstance(normal, LinearOperator) or live(normal)
         if not (torch.is_grad_enabled() and (learns or moves)):

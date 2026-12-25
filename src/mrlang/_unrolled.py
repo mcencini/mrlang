@@ -15,6 +15,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from . import _turns
 from ._autograd import apart
 from ._batch import Batch, together
 from ._blocks import ProximalBlock, _silent
@@ -224,7 +225,15 @@ class Unrolled(nn.Module):
         with self._keeping():
             state = self.blocks[0].start(normal, b, x0)
             names = _fields(state)
-            for k in range(self.iterations):
+            done = 0
+            if not _turns.learns(self, normal, b, x0):
+                # The last step may be less than the others.
+                less = type(self.blocks[-1]).finish is not ProximalBlock.finish
+                state, done, _ = _turns.run(
+                    *(self.block, state, normal, self.iterations - less),
+                    theirs=(b, x0),
+                )
+            for k in range(done, self.iterations):
                 if self.detach:
                     state = _with(state, names, [t.detach() for t in _tensors(state, names)])  # fmt: skip # noqa: E501
                 block = self.block(k)
@@ -234,7 +243,7 @@ class Unrolled(nn.Module):
                     state = block._advance(state, normal, last, theirs=(b, x0))
                 else:
                     state = self._step(block, state, normal, names, last)
-            return block.output(state)
+            return self.block(self.iterations - 1).output(state)
 
     def _keeping(self, scans: int = 1):
         """Within, denoisers keep what the plan of all iterations gives them."""
