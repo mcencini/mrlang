@@ -229,8 +229,8 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
    run one after another and add into one answer, in the time and the memory of the
    handmade kernel. One form in the catalog serves every pose, there and back,
-   because the adjoint of a ramp is a ramp. On a processor and with
-   full maps `ShotSense` now runs the compiler's normal operator of a shot at rest
+   because the adjoint of a ramp is a ramp. On a processor, and on a
+   card for random lines with full maps, `ShotSense` now runs the compiler's normal operator of a shot at rest
    (`_ShotLines._by_compiler`; `MRLANG_SHOTS_BY_HAND=1` for the other), also in the
    gradient by the poses, and falls back where no such kernel is installed.
 3. **Irregular lines.** Done on a processor. By hand a shot's few rows are read by a small
@@ -280,7 +280,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    | three shots, random lines | 67.9 / 243, 152.1 / 243 | **61.4 / 157, 131.9 / 157** |
    | three shots, regular lines | **30.4 / 131, 51.0 / 131** | 40.6 / 157, 76.5 / 157 |
 
-   The answers agree to 8e-7. So what is left on a card is the encoding of regular lines:
+   The answers agree to 8e-7. `ShotSense` takes the generated kernels there for random lines
+   with maps in full: 53.0 ms and 157 MiB for 74.8 and 262 by hand, turned about one axis,
+   12 coils. So what is left on a card is the encoding of regular lines:
    without the rotations a shot takes about 4.5 ms by hand and 7.2 by `fold_normal` with
    12 coils, 11 and 19 with 32. (It was 10.6 and 28.6, with twice the memory, while a card
    had short transforms for at most 16 places that fall on one another: three shots of
