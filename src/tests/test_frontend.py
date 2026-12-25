@@ -3939,6 +3939,44 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("shape", [(6, 5, 75), (9, 75)])
+@pytest.mark.parametrize("coils, count", [(0, 5), (2, 3), (2, 9)])
+@pytest.mark.parametrize("basis", ["real", "bfloat16", "complex"])
+def test_a_matrix_in_cpu_panels_takes_neighbours_together(
+    shape, coils, count, basis, tmp_path
+):
+    """The matrix across coefficients on the host, some neighbours of a row at a
+    time (lines.cuh, `mix_places`): rows longer than such a run, and what is left
+    at their end.  Against the plain kernels."""
+    from mrlang import _runtime
+    from mrlang._linop import Pad
+
+    _runtime.runtime("cpu")
+    g = torch.Generator().manual_seed(32)
+    big, lead = tuple(2 * n for n in shape), (coils,) if coils else ()
+    full = (*lead, count, *big)
+    Z = Pad((*lead, count, *shape), full, corner=True)
+    axes = tuple(range(len(full) - len(shape), len(full)))
+    F = mr.FFT(full, axes=axes, centred=False)
+    entries = count * (count + 1) // 2
+    dtype = torch.complex64 if basis == "complex" else torch.float32
+    T = torch.randn(entries, *big, dtype=dtype, generator=g)
+    if basis == "complex":  # a Hermitian matrix has a real diagonal
+        for j in range(count):
+            T[j + j * (j + 1) // 2].imag = 0
+    kept = torch.bfloat16 if basis == "bfloat16" else None
+    K = mr.Mix(T, full, axis=len(lead), packed=True, storage=kept)
+    op, image = Z.H @ F.H @ K @ F @ Z, (count, *shape)
+    if coils:
+        maps = torch.randn(coils, 1, *shape, dtype=torch.complex64, generator=g)
+        C = mr.Coils(maps, image)
+        op = C.H @ op @ C
+    made = _host_line_kernel(op, tmp_path, define=("MRLANG_LINES_LIBRARY",))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    _against_the_plain_way(op, made, image, g)
+
+
 def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
     """In 3-D on the CPU the Toeplitz normal is the zero-filled convolution,
     run by the generated line kernels as panels (lines_cpu_*.so): the same

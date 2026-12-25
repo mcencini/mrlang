@@ -1899,6 +1899,32 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\tv[c] = czero();\n\t}\n\n";
     }
     if (rows) {
+      // The host takes neighbours together (lines.cuh, `middle_run`), an
+      // entry of the matrix at a time, so that the loops over them vectorize.
+      if (!pair && at < 0) {
+        const std::string w = "r.w" + std::to_string(K.arg);
+        const char *times = K.complex ? "cmul" : "cscale", *back = K.complex ? "cmulc" : "cscale";
+        os << "#ifdef MRLANG_LINES_LIBRARY\n"
+           << "\tvoid mix_run(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
+           << "\t\tcplx o[MRLANG_LINES_MOST][MRLANG_LINES_RUN];\n\n"
+           << "\t\tfor (unsigned hi = 0; hi < r.count; hi++) {\n\n"
+           << "\t\t\tconst cplx* __restrict high = row + hi * S;\n"
+           << "\t\t\tcplx* __restrict to = o[hi];\n"
+           << "\t\t\tconst " << ctype(K) << "* __restrict m = " << w
+           << " + (size_t)(hi + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\tMRLANG_APART\n\t\t\tfor (size_t e = 0; e < n; e++)\n"
+           << "\t\t\t\tto[e] = " << times << "(high[e], " << (K.complex ? "m[e]" : "widen(m[e])") << ");\n\n"
+           << "\t\t\tfor (unsigned lo = 0; lo < hi; lo++) {\n\n"
+           << "\t\t\t\tconst cplx* __restrict low = row + lo * S;\n"
+           << "\t\t\t\tcplx* __restrict up = o[lo];\n\n"
+           << "\t\t\t\tm = " << w << " + (size_t)(lo + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\t\tMRLANG_APART\n\t\t\t\tfor (size_t e = 0; e < n; e++) {\n\n"
+           << "\t\t\t\t\tconst " << (K.complex ? "cplx one = m[e]" : "float one = widen(m[e])") << ";\n\n"
+           << "\t\t\t\t\tup[e] = cadd(up[e], " << times << "(high[e], one));\n"
+           << "\t\t\t\t\tto[e] = cadd(to[e], " << back << "(low[e], one));\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n"
+           << "\t\tfor (unsigned c = 0; c < r.count; c++)\n"
+           << "\t\t\tmemcpy(row + c * S, o[c], sizeof(cplx) * n);\n\t}\n#endif\n\n";
+      }
       os << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
          << "\t\tswitch (r.count) {\n";
       for (unsigned k = 2; k <= 8; k++)
