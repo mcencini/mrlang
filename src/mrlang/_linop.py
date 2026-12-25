@@ -1369,6 +1369,34 @@ def _real_parts(left: LinearOperator, right: LinearOperator) -> bool:
     return adjoint_pair(left, right)
 
 
+def real_images(normal) -> LinearOperator | None:
+    """What drops the imaginary part that ``normal``, and every sum of such, does
+    not see of an image (``RealPart``); None where it sees all of one.
+
+    A system of ``normal`` and finite differences alone says nothing of an
+    imaginary constant.  Its solutions have none, as ``A.H(y)`` has none, but the
+    gradient of a loss by them may: the solve for that gradient never ends unless
+    it is dropped first, which changes no derivative of a solution."""
+    if not isinstance(normal, LinearOperator):
+        return None
+    factors, moves = normal._factors(), []
+    last = factors[-1]
+    if len(factors) == 1 and last.__dict__.get("terms") and last.ishape == last.oshape:
+        found = [real_images(term) for term in last.terms]
+        parts = {
+            f and tuple(g.__dict__.get("count") for g in f._factors()) for f in found
+        }
+        return found[0] if len(parts) == 1 else None
+    for f in reversed(factors):
+        if isinstance(f, RealPart) and f.count:
+            part = RealPart(f.ishape, f.count)
+            return _product([*(m.H for m in moves), part, *reversed(moves)])
+        if not getattr(f, "_view", False):
+            return None
+        moves.append(f)
+    return None
+
+
 def _through(left: LinearOperator, right: LinearOperator) -> bool:
     """Whether they are a matrix for every voxel and its adjoint."""
     return (

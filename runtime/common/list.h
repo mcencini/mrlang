@@ -155,6 +155,7 @@ struct What {
   double tol = 0;                 //
   int64_t iters = 0;              //
   bool apart = false;             // ... a few places at a time (parts.h), with p, q of their own
+  int real = NONE;                // ... and drops what its solutions never have, see `solve`
   Shape room;                     // STEP: of the array it works in, or empty
 };
 
@@ -1431,7 +1432,16 @@ inline void Transpose::shrinkage(const Node &n, Terms pull, const Terms &duals) 
 }
 
 inline void Transpose::solve(const Node &n, const Terms &terms) {
-  Node &back = apply(n, SOLVE, n.out, terms);
+  Terms given = terms;
+  // The solutions are real images, and nothing in the system acts on an imaginary
+  // part: what a gradient has of one is no part of theirs, and the solve would not end.
+  if (const int real = step.whats[n.what].real; real != NONE) {
+    const int from = formed(terms, step.shapes[n.out]);
+    Node &part = apply(n, RUN, n.out, {{{}, from}});
+    part.what = real;
+    given = {{{}, part.out}};
+  }
+  Node &back = apply(n, SOLVE, n.out, given);
   back.t = n.t;
   const int out = back.out;
   add(n.source[0].v, {{{}, out}});

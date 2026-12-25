@@ -39,7 +39,7 @@ from ._autograd import (
     tracked,
 )
 from ._field import Strained
-from ._linop import LinearOperator
+from ._linop import LinearOperator, real_images
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
 
@@ -140,7 +140,12 @@ def cg(
         source = source - lam * x
     if not tracked(source):
         return x
-    return Solution.apply(source, x, lambda g: cg(normal, g, lam=given, **settings))
+    real = None if given else real_images(normal)
+
+    def solve(g):
+        return cg(normal, g if real is None else real(g), lam=given, **settings)
+
+    return Solution.apply(source, x, solve)
 
 
 def _fitted(normal, b: torch.Tensor):
@@ -183,7 +188,12 @@ def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
     source = _source(normal, b, x, moves)
     if tracked(rho):
         source = source - rho * sum((t(x) for t in terms), start=identities * x)
-    return Solution.apply(source, x, solve) if tracked(source) else x
+    if not tracked(source):
+        return x
+    real = None if identities else real_images(normal)
+    return Solution.apply(
+        source, x, solve if real is None else lambda g: solve(real(g))
+    )
 
 
 def _moves(normal) -> bool:
@@ -1072,9 +1082,12 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     if not given and not tracked(source):
         return x
     linear = [_linear_prox(prior, at, point()) for prior, at, point in parts]
+    real = None if any(g is None for g in G) else real_images(normal)
 
     @torch.no_grad()
     def adjoint(g):
+        if real is not None:
+            g = real(g)
         with _stream.reserve(g, vectors):
             back = [pair[0] for pair in linear]
             w, duals, _ = _run_admm(normal, g, back, G, [rho], **how)
