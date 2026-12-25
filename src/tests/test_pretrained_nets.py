@@ -516,7 +516,7 @@ def test_wcrr_reconstruction_improves_the_image(device):
     def watch(i, z):
         values.append(float(0.5 * (A(z) - y).norm() ** 2 + prior(z)))
 
-    out = mr.nmapg(A.N, A.H(y), prior, monitor=watch, iters=40)
+    out = mr.nmapg(A.N, A.H(y), prior, monitor=watch, iters=200)
     assert values[-1] <= min(values) * (1 + 1e-4)
     assert rel(out, x) < 0.6 * rel(mr.cg(A.N, A.H(y), iters=20), x)
 

@@ -267,13 +267,20 @@ def around(at, b):
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
 
 
+def shifted(prior):
+    """Whether its blocks move from one step to the next, and so from run to run."""
+    if isinstance(prior, mr.priors.Average):
+        return any(shifted(p) for p in prior.priors)
+    return bool(getattr(prior, "randshift", False))
+
+
 def gap(seed):
     """How far the image is off, and what is allowed."""
     at, a, N, b, priors, how = case(seed)
     own, iters, most = copy.deepcopy(priors), how["iters"], how["most"]
     fast = how["solver"] == "fista"
     step, rho = 0.9 / (1.1 * most), 0.5 * most
-    network = how["network"] and not any(getattr(p, "randshift", False) for p in own)
+    network = how["network"] and not any(shifted(p) for p in own)
     y, c = b.clone().requires_grad_(network), torch.sin(b * 5 / b.abs().max())
     x0 = b / most * torch.exp(1j * b.abs()) if how["start"] else None
     first = None if x0 is None else x0.to(torch.complex64)
