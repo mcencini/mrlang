@@ -112,6 +112,10 @@ static unsigned spent = 0;
 
 unsigned& spending(void) { return spent; }
 
+static unsigned questioned = 0;
+
+unsigned& query(void) { return questioned; }
+
 /* A function that crosses from host memory while the kernels run (bartorch
  * slot_ready and slot_read, src/csrc/substitute/nufft_finufft.c): the first
  * middle pass of the next kernel waits for `awaited`, so that the passes
