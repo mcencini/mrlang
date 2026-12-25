@@ -26,6 +26,7 @@ import ctypes
 import dataclasses
 import math
 import threading
+import time
 import weakref
 from collections.abc import Sequence
 
@@ -1236,7 +1237,7 @@ class Compiled:
         #: whose memory is this list's.
         self.cells, self.inputs, self.outputs, self.idle, self.spent = made.places()
         self.halves = made.halves()
-        self._vectors = made.vectors()
+        self._vectors, self._to_come, self._asked = made.vectors(), 0.0, -math.inf
         self._programs, self._views = {}, {}
         #: The places that its solve has at a time, if not all.
         self.few = plan.few if made.system() >= 0 else None
@@ -1283,8 +1284,12 @@ class Compiled:
     @property
     def vectors(self) -> float:
         """The arrays like ``like`` that a run takes, with what its operators will."""
-        with _stream.sharing():
-            return self._vectors + _stream.to_come(self.like, *self._takes)
+        now = time.monotonic()
+        if now - self._asked >= _stream.RECHECK:
+            with _stream.sharing():
+                self._to_come = _stream.to_come(self.like, *self._takes)
+            self._asked = now
+        return self._vectors + self._to_come
 
     def _program(self, op) -> _native.Program:
         if id(op) not in self._programs:

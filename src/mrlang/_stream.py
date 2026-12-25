@@ -157,6 +157,23 @@ def _device(device: torch.device) -> torch.device:
     return device
 
 
+#: By device: when its memory was read for a small solve, what was free, and PyTorch's.
+_FOUND: dict[torch.device, tuple[float, int, int]] = {}
+
+
+def _found(device: torch.device, state: int) -> tuple[int, int]:
+    """What is free on ``device`` and what PyTorch has handed out there, for a solve
+    that holds ``state`` bytes.  A small one takes what was found a moment ago, as
+    ``choose`` does: a network may be 17 of them in 5 ms, each with one product."""
+    now, small = time.monotonic(), state < KEPT_FROM and device.type == "cuda"
+    if small and device in _FOUND and now - _FOUND[device][0] < RECHECK:
+        return _FOUND[device][1:]
+    found = free_memory(device), _own(device)
+    if small:
+        _FOUND[device] = (now, *found)
+    return found
+
+
 @contextlib.contextmanager
 def reserve(like: torch.Tensor, vectors: float, device=None):
     """Around an iteration: the memory of ``vectors`` arrays like ``like``
@@ -178,7 +195,7 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     if outer is not None and outer.device == device:
         new = _Solve(device, outer.free, outer.own, outer.state + state, {}, outer.lent)
     else:
-        new = _Solve(device, free_memory(device), _own(device), state, {})
+        new = _Solve(device, *_found(device, state), state, {})
     token = _SOLVE.set(new)
     try:
         yield
