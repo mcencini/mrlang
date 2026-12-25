@@ -589,10 +589,14 @@ def test_the_joint_fit_with_coils_that_move(more, device):
     assert rel(held.linearize(F.join(image, at)).N(step), both) < 3e-3
 
 
-def test_coils_that_move_learn_without_the_samples_of_all_coils(device):
+@pytest.mark.parametrize("halves", [("cpu", "cuda"), ()])
+def test_coils_that_move_learn_without_the_samples_of_all_coils(
+    device, halves, monkeypatch
+):
     """The gradient by the poses through the normal operator keeps the image alone,
     also in an unrolled network, and is that of the samples written out."""
     g = torch.Generator().manual_seed(4)
+    monkeypatch.setattr(mr._rigid._TurnedNormal, "HALVES", halves)
     many = 2000  # samples of a shot
     traj = (torch.rand(SHOTS, many, 3, generator=g) - 0.5) * torch.tensor(SHAPE[::-1])
     maps = smooth_maps(device)

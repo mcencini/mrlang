@@ -288,11 +288,12 @@ def test_an_encoding_per_image(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("together", [1, 5])
+@pytest.mark.parametrize("together", [1, 5, 6])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("fused", [False, True])
 def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     """The step that never holds the series of every coil is the same step."""
+    from mrlang import _encodings
     from mrlang._joint import FrameByFrame
     from mrlang._model import _Problem
     from mrlang._runtime import series_library
@@ -308,6 +309,12 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
+    apart = [1] * 16
+    if together == 6:  # the encodings an image each, the passes together
+        if not hasattr(series_library(device), f"mrlang_{device}_series_apart"):
+            pytest.skip("the module is not built here")
+        monkeypatch.setattr(_encodings, "items_normal", lambda *_: None)
+        apart = [6, 6, 4]
     if fused and together == 1:
         k[0] = k[0, :1]  # along an axis alone: on the grid across it
     F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, storage=storage) @ G)
@@ -321,9 +328,8 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     # Images whose own normal operators are of a form that joins go together.  On
     # a card those of this size may be pair kernels, and go one by one.
     counts = [n for _, n, _, _ in problem.framed.groups()]
-    alone = [1] * 16
-    assert counts == (alone if together == 1 else [5, 5, 5, 1]) or (
-        device == "cuda" and counts == alone
+    assert counts == (apart if together != 5 else [5, 5, 5, 1]) or (
+        device == "cuda" and counts == [1] * 16  # an older library
     )
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
@@ -338,12 +344,13 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("flipped", [False, True])
+@pytest.mark.parametrize("kind", ["Look-Locker", "in T1", "held"])
 @pytest.mark.parametrize("toeplitz", [False, True])
 @pytest.mark.parametrize("spatial", [(20, 18, 16), (24, 28)])
-def test_the_series_made_in_every_pass(spatial, toeplitz, flipped, device, monkeypatch):
+def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypatch):
     """Signal and derivative from the maps where they are used, all coils
-    together and a coil at a time, are those held as matrices."""
+    together and a coil at a time, are those held as matrices; these a coil at a
+    time as well."""
     from mrlang import _joint
     from mrlang._model import _Problem
     from mrlang._samples import Factors, FewSamples
@@ -352,9 +359,11 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, flipped, device, monke
         pytest.skip("the module is not built here")
     monkeypatch.setattr(FewSamples, "MOST", {device: 0})
     monkeypatch.setattr(_joint.FrameByFrame, "FUSED", ())
+    if kind == "held":
+        monkeypatch.setattr(_joint.FrameByFrame, "by_formula", lambda _: False)
     t = TIMES[::3].to(device)
     M = mr.LookLocker(t, spatial)
-    if flipped:
+    if kind == "in T1":
         M = mr.LookLockerT1(t, spatial, tr=0.004, flip=0.1, scale=0.7)
     G = mr.JointCoils(M, COILS)
     size = torch.tensor(spatial[::-1])
@@ -365,16 +374,51 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, flipped, device, monke
     x[:2] = x[:2].real
     y, d = (cplx(*s, seed=5, device=device) for s in (F.oshape, G.ishape))
     whole = _Problem(F, y).step(x, whole=True)
-    for room, kind in ((0, _joint._CoilByCoil), (1 << 40, _joint._FramedNormal)):
+    for room, normals in ((0, _joint._CoilByCoil), (1 << 40, _joint._FramedNormal)):
         monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: room})
         gradient, normal, _ = _Problem(F, y).step(x)
-        assert type(normal) is (kind if len(spatial) == 3 else _joint._FramedNormal)
-        assert normal is not None and getattr(normal, "s", None) is None
+        assert type(normal) is (normals if len(spatial) == 3 else _joint._FramedNormal)
+        assert (normal.s is None) == (kind != "held")
         # The matrices are in bfloat16.
         assert rel(gradient, whole[0]) < 2e-3
         assert rel(normal(d), whole[1](d)) < 2e-3
         solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole[1])]
         assert rel(*solved) < 1e-2
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
+    """The images made of the derivative's last column, for the gradient with
+    what bfloat16 left out."""
+    from mrlang import _joint
+    from mrlang._model import _Problem
+    from mrlang._sequences import Halves
+
+    spatial, train = (6, 8, 10), mr.Train().pulse(3.1).spoil()
+    for i in range(12):
+        train.pulse(0.6, math.pi * (i % 2)).wait(3e-3)
+        train.sample(math.pi * (i % 2)).wait(3e-3)
+    made = mr.EPGSequence(train, states=1)
+    made.receiver = -1j
+    M = made.operator(spatial, "T1", "T2", rates=("T1", "T2"), scale={"T2": 3.0})
+    G = mr.JointCoils(M, COILS)
+    k = torch.rand(12, 200, 3, generator=torch.manual_seed(1)) - 0.5
+    k = (k * torch.tensor(spatial[::-1])).to(device)
+    F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, toeplitz=False) @ G)
+    x = 0.2 * cplx(*G.ishape, seed=4, device=device)
+    x[:2] = 1.0 + x[:2].real.abs()
+    x[2] += 1.0
+    y, d = (cplx(*s, seed=5, device=device) for s in (F.oshape, G.ishape))
+    gradient, normal, _ = _Problem(F, y).step(x, whole=True)
+    monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: 0})
+    g, N, _ = _Problem(F, y).step(x)
+    assert type(N) is _joint._CoilByCoil and isinstance(N.s, Halves)
+    images = M(x[:3])
+    exact, _ = M._halves(x[:3])
+    assert rel(torch.stack([exact[t] for t in range(12)]), images) < 2e-5
+    assert N.s.rest is None  # not needed once the gradient is there
+    assert rel(g, gradient) < 1e-4
+    assert rel(N(d), normal(d)) < 2e-3
 
 
 @pytest.mark.parametrize("real", [True, False])
@@ -406,10 +450,22 @@ def test_the_pass_of_a_card_on_the_host(real, tmp_path):
     back = z + 0.5 * torch.cat([back, (s.conj() * v).sum(1)])
     for run, stream in runs:
         run.argtypes = [ctypes.c_void_p] * (5 + len(stream))
-        for gather, given, want in ((0, z, images), (1, v, back)):
-            out = z.clone() if gather else torch.empty(images.shape) + 0j
+        for way, given, want in (
+            (0, z, images),
+            (1, v, back),
+            (2, z, images),
+            (3, v, back),
+        ):
+            gather, apart = way & 1, way & 2  # apart: the coils of an image together
+            if apart and stream == () and not hasattr(host, "mrlang_cpu_series_apart"):
+                continue  # a library of before
+            if apart and gather:
+                given = given.transpose(0, 1).contiguous()
+            elif apart:
+                want = want.transpose(0, 1)
+            out = z.clone() if gather else torch.empty(want.shape) + 0j
             at = [t.data_ptr() for t in (S, s, w)]
-            p = Seen(*at, 0.5, maps, COILS, frames, voxels, real, gather)
+            p = Seen(*at, 0.5, maps, COILS, frames, voxels, real, way)
             arrays = (given.data_ptr(), None, out.data_ptr(), None)
             assert run(*arrays, ctypes.byref(p), *stream) == 0
             assert rel(out, want) < 1e-5

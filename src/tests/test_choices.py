@@ -9,7 +9,17 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _counts, _host, _lattice, _layout, _runtime, _wisdom
+from mrlang import (
+    _choices,
+    _cost,
+    _counts,
+    _host,
+    _lattice,
+    _layout,
+    _runtime,
+    _stream,
+    _wisdom,
+)
 from mrlang._linop import FFT, Coils, Diagonal, Pad, Sampling, _Compose
 
 HOST = torch.device("cpu")
@@ -59,9 +69,11 @@ def test_the_passes_of_a_line_kernel():
     # The middle one: lines of the image's length in and out, the function.
     assert found[2].moved == 2 * 8 * 4 * v + 4 * 8 * v
     assert found[2].work == 2 * (8 * v) * 3
-    # Volumes one after the other, the inner passes in slabs.
-    assert [p.calls for p in found] == [1, 4, 4, 4, 1]
-    assert sum(p.calls for p in _counts.lines(zero_filled(3, *n))) == 3 * 14
+    # Volumes one after the other, the inner passes of a large one in slabs.
+    assert [p.calls for p in found] == [1] * 5
+    assert sum(p.calls for p in _counts.lines(zero_filled(3, *n))) == 3 * 5
+    large = _counts.lines(zero_filled(1, 128, 128, 160))
+    assert [p.calls for p in large] == [1, 4, 4, 4, 1]
 
 
 def test_a_pattern_folded_whole_counts_the_same_in_a_solver(monkeypatch):
@@ -478,3 +490,23 @@ def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
         monkeypatch.setattr(_stream, "available", lambda _, r=room: r * volume)
         assert _choices.kernel_of(op, "form", runs, device, ways) == "callbacks"
     assert not trials or _wisdom.on()
+
+
+@pytest.mark.parametrize("places, one_pass", [(3, True), (7, False)])
+def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_pass):
+    """Where the library has one, without a trial and whatever the formula says."""
+    lines, n = 2 * places, 6
+    mask = torch.zeros(1, lines, 1)
+    mask[:, ::places] = 1
+    N = mr.Sense(torch.ones(4, 1, lines, n, dtype=torch.complex64), mask=mask).N
+    monkeypatch.setattr(_cost, "shortened", lambda *a: True)
+    op = _lattice.stand_in(N, HOST)
+    assert op is not N and _choices._folds(op)
+    monkeypatch.setattr(_runtime, "folds", lambda *of: one_pass)
+    monkeypatch.setattr(
+        _choices, "predicted", lambda op, way, _: {"plain": 1}.get(way, 2)
+    )
+    monkeypatch.setattr(_stream, "available", lambda _: 1 << 30)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    way = _choices.kernel_of(op, "form", None, torch.device("cuda"))
+    assert way == ("lines" if one_pass else "plain")

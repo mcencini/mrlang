@@ -144,21 +144,16 @@ def main() -> None:
                 obj.unlink()
                 finish(tmp, dst)
 
-    if nvcc and args.only == MODULES:
-        paired(out, nvcc, cxx, finish)
-
 
 def mathdx_notices(mathdx: pathlib.Path, out: pathlib.Path) -> None:
-    """What paired_cuda.so and lines_fast_cuda.so have compiled in asks to
-    travel with them: MathDx's cuFFTDx under NVIDIA's licence, which lets
-    its headers be distributed compiled into an application, and CUTLASS
-    under BSD-3-Clause.  Both are copied from the installed package, and
-    build_wheel.py ships them."""
+    """What lines_fast_cuda.so has compiled in asks to travel with it: MathDx's
+    cuFFTDx under NVIDIA's licence, which lets its headers be distributed compiled
+    into an application, and CUTLASS under BSD-3-Clause.  Both are copied from the
+    installed package, and build_wheel.py ships them."""
     licence = next(mathdx.parent.parent.glob("nvidia_mathdx-*/licenses/LICENSE.txt"))
     (out / "LICENSE.mathdx.txt").write_text(
-        "paired_cuda.so and lines_fast_cuda.so contain code from NVIDIA MathDx\n"
-        "(cuFFTDx).  That code is\n"
-        "not under mrlang's MIT licence: it stays under NVIDIA's terms, below, and\n"
+        "lines_fast_cuda.so contains code from NVIDIA MathDx (cuFFTDx).  That code\n"
+        "is not under mrlang's MIT licence: it stays under NVIDIA's terms, below, and\n"
         "is licensed only for use on systems with NVIDIA GPUs.\n\n"
         + licence.read_text()
     )
@@ -166,79 +161,6 @@ def mathdx_notices(mathdx: pathlib.Path, out: pathlib.Path) -> None:
     header = mathdx / "external" / "cutlass" / "include" / "cutlass" / "cutlass.h"
     text = header.read_text()
     (out / "LICENSE.cutlass.txt").write_text(text[: text.index("*/") + 2] + "\n")
-
-
-def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
-    """bartorch's pair kernels (runtime/cuda/paired/ops, unchanged copies of
-    its src/csrc/ops/paired*.cu) as paired_cuda.so.  They are cuFFTDx
-    kernels, compiled per cubic grid size and per number of coefficients, as
-    bartorch's CMakeLists.txt does (BARTORCH_PAIRED_SIZES and _RANKS); the
-    headers come with ``pip install nvidia-mathdx``.  Without them the
-    library is not built and mrlang runs its generated kernels."""
-    import importlib.util
-    import tempfile
-
-    spec = importlib.util.find_spec("nvidia")
-    roots = list(spec.submodule_search_locations) if spec else []
-    mathdx = next(
-        (
-            pathlib.Path(r) / "mathdx"
-            for r in roots
-            if (pathlib.Path(r) / "mathdx" / "include" / "cufftdx.hpp").exists()
-        ),  # noqa: E501
-        None,
-    )
-    if mathdx is None:
-        print("paired_cuda.so: skipped, no nvidia-mathdx headers")
-        return
-    mathdx_notices(mathdx, out)
-    sizes = os.environ.get("MRLANG_PAIRED_SIZES", "32 192 256").split()
-    ranks = os.environ.get("MRLANG_PAIRED_RANKS", "1").split()
-    archs = os.environ.get("MRLANG_PAIRED_ARCHS", "86 89").split()
-    src = ROOT / "runtime" / "cuda" / "paired"
-    toolkit = pathlib.Path(nvcc).resolve().parent.parent
-    cudart = next(toolkit.glob("**/libcudart_static.a"))
-    with tempfile.TemporaryDirectory() as work:
-        work = pathlib.Path(work)
-        (work / "paired_sizes.h").write_text(
-            "#define BARTORCH_PAIRED_SIZES(X) "
-            + " ".join(f"X({n})" for n in sizes)
-            + "\n#define BARTORCH_PAIRED_RANKS(X) "
-            + " ".join(f"X({r})" for r in ranks)
-            + "\n"
-        )
-        lengths = os.environ.get(
-            "MRLANG_OCTET_SIZES", "32 64 128 192 256 384 512"
-        ).split()
-        (work / "octet_sizes.h").write_text(
-            "#define BARTORCH_OCTET_SIZES(X) "
-            + " ".join(f"X({n})" for n in lengths)
-            + "\n"
-        )
-        units = [src / "ops" / "paired.cu", src / "ops" / "octet.cu", src / "glue.cu"]
-        for r in ranks:
-            unit = work / f"paired_rank_{r}.cu"
-            unit.write_text(
-                f'#define BARTORCH_PAIRED_RANK {r}\n#include "ops/paired_rank.cu"\n'
-            )
-            units.append(unit)
-        flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
-        for a in archs:
-            flags += ["-gencode", f"arch=compute_{a},code=sm_{a}"]
-        flags += [f"-DBARTORCH_PAIRED_SM={archs[-1]}0"]
-        flags += [f"-DMRLANG_PAIRED_ARCHS=_{'_'.join(archs)}"]
-        cutlass = mathdx / "external" / "cutlass" / "include"
-        for d in (src, src / "shim", work, mathdx / "include", cutlass):
-            flags += ["-I", d]
-        objs = []
-        for unit in units:
-            obj = work / (unit.stem + ".o")
-            run([nvcc, *flags, "-c", unit, "-o", obj])
-            objs.append(obj)
-        dst = out / "paired_cuda.so"
-        tmp = dst.with_suffix(f".{os.getpid()}.tmp")
-        run([cxx, *objs, cudart, *LINK, "-lpthread", "-ldl", "-lrt", "-o", tmp])
-        finish(tmp, dst)
 
 
 if __name__ == "__main__":

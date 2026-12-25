@@ -49,6 +49,9 @@ CASES = {
         (8, 24, 10),
         lines((8, 24), 2, 1, first=(0, 1), below=(3, 0)),
     ),
+    # Three interleaved shots of acceleration 8, and a number between the usual.
+    "many places": ((8, 48, 6), lines((8, 48), 12, 2, 1, below=(0, 20))),
+    "seven places": ((4, 28, 6), lines((4, 28), 7, first=(0, 2))),
     "odd": ((5, 15, 7), lines((5, 15), 3, first=(0, 2), below=(0, 4))),
 }
 

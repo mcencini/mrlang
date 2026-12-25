@@ -107,6 +107,8 @@ _CUDA = [
         "--gpu-map-parallel-loops",
         "--convert-parallel-loops-to-gpu",
         "--gpu-kernel-outlining",
+        # 256 is where the runtime starts from: it chooses a block's threads.
+        "--mri-blocks-at-launch",
         "--mri-narrow-index-divisions",
     ],
     [
@@ -166,8 +168,8 @@ _EPG_CUDA = [
         *_insert(
             _insert(
                 # The models keep MLIR's own index arithmetic.
-                # Blocks of 128 threads: a voxel's states take most of a card's
-                # registers, and smaller blocks fill what is left of them.
+                # Blocks start from 128 threads: a voxel's states take most of
+                # a card's registers.
                 [
                     p.replace("tile-sizes=256", "tile-sizes=128")
                     for p in _CUDA[0]
@@ -335,6 +337,8 @@ def _ir(
             f"{name}: a buffer copy was left to MLIR's runner library, which is not shipped"  # noqa: E501
         )
     if kind == "cuda":
+        # Launched with as many threads to a block as suit the card.
+        code = code.replace("@mgpuLaunchKernel(", "@mrlang_cuda_launch_tiled(")
         code = _deflate_images(code)
     ll.write_text(code)
     return ll

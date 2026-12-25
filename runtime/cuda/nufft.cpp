@@ -138,36 +138,6 @@ int mrlang_cuda_nufft_take(void *to_handle, void *from_handle, float *room, void
   return 1;
 }
 
-// A type 1 transform in double precision, with a plan made, run and let go
-// in one call: f(k) = sum_j c_j exp(+i (x_j k0 + y_j k1 + z_j k2)) over the
-// modes n_modes, centred and with k0 fastest; every array on the card.  It is
-// how the octet kernels make their function from the samples themselves
-// (bartorch_finufft_spread_double, src/csrc/substitute/finufft.c of bartorch,
-// copied): made in single precision a function a few hundred points along an
-// axis comes no closer than 1e-4 to the exact one.  Returns 0, or -1.
-__attribute__((visibility("default")))
-int mrlang_cuda_nufft_spread_double(const int64_t n_modes[3], int64_t M, double *x, double *y,
-                                    double *z, cuDoubleComplex *c, double eps,
-                                    double upsampling, cuDoubleComplex *f) {
-  cufinufft_opts opts;
-  cufinufft_default_opts(&opts);
-  int which = 0;
-  if (cudaGetDevice(&which) == cudaSuccess && which > 0)
-    opts.gpu_device_id = which;
-  if (upsampling != 0.)
-    opts.upsampfac = upsampling;
-  int64_t modes[3] = {n_modes[0], n_modes[1], n_modes[2]};
-  cufinufft_plan q = nullptr;
-  int ret = cufinufft_makeplan(1, 3, modes, +1, 1, eps, &q, &opts);
-  if (ret > 1 || !q)
-    return -1;
-  ret = cufinufft_setpts(q, M, x, y, z, 0, nullptr, nullptr, nullptr);
-  if (ret <= 1)
-    ret = cufinufft_execute(q, c, f);
-  cufinufft_destroy(q);
-  return ret <= 1 ? 0 : -1;
-}
-
 __attribute__((visibility("default")))
 void mrlang_cuda_nufft_destroy(void *handle) {
   auto *h = static_cast<Handle *>(handle);

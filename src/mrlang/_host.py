@@ -19,7 +19,7 @@ from ._call import extension
 from ._counts import COMPLEX
 
 ALONG, ACROSS, WITHIN = 0, 1, 2
-#: ``MRLANG_LINES_OWN`` of lines.cuh.
+#: What every core holds for itself (``own_volume`` in caches.h).
 OWN = 5 * 512 * 1024
 
 

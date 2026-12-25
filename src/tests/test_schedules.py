@@ -18,23 +18,19 @@ def a40():
 
 
 def every(m, n, coils, rank, storage=2, **more):
-    has = ("sets", "grid", "pairs", "lines", *(("octet",) if rank == 1 else ()))
     long = tuple(2 * k for k in n)
-    found = _schedules.found(
-        m, coils, rank, n, long, has=has, storage=storage, octet_grid=long, **more
-    )
+    found = _schedules.found(m, coils, rank, n, long, storage=storage, **more)
     return {s.label: s for s in found}
 
 
 def test_the_orders_that_were_measured(a40):
     """192^3 and 256^3 at rank 4 (roadmap, "On a card"): the convolution whole
-    before in four units and bartorch's pairs, before the doubled grid with
-    library transforms, before the sets one by one."""
+    before in four units, before the doubled grid with library transforms,
+    before the sets one by one."""
     for n, coils in ((192, 4), (192, 8), (256, 2)):
         s = every(a40, (n,) * 3, coils, 4, fast=lambda splits: splits in (0, 2))
-        times = [s[k].seconds for k in ("lines", "pairs", "grid", "sets")]
+        times = [s[k].seconds for k in ("lines", "lines/4", "grid", "sets")]
         assert times == sorted(times)
-        assert s["pairs"].seconds == s["lines/4"].seconds  # the same passes
 
 
 def test_units_hold_less_and_take_longer(a40):
@@ -58,7 +54,7 @@ def test_the_fastest_that_fits_and_the_leanest_of_equals():
     def best(each, budget):
         return _schedules.best(each, budget, 1, (8, 8, 8))
 
-    fast, equal = of("lines", 1.00, 4 * GiB), of("pairs", 1.04, 1 * GiB)
+    fast, equal = of("lines", 1.00, 4 * GiB), of("lines", 1.04, 1 * GiB, 1)
     lean = of("sets", 3.0, GiB // 4)
     assert best([fast, equal, lean], 40 * GiB) == equal
     slower = dataclasses.replace(equal, seconds=1.4)
@@ -68,20 +64,19 @@ def test_the_fastest_that_fits_and_the_leanest_of_equals():
 
 
 def test_with_little_memory_a_schedule_gives_up_a_slot_and_not_its_kernel(a40):
-    """A40, 256^3, 6 coils, rank 4, 6 GB free: eight units of lines took twice the
-    pairs' time (bartorch keeps those, with its one slot)."""
+    """A40, 256^3, 6 coils, rank 4, 6 GB free: four units with one slot, not eight
+    units, which take longer than those do."""
     n, long, entries = (256,) * 3, (512,) * 3, 10
-    has = ("sets", "grid", "pairs", "lines")
-    found = _schedules.found(a40, 6, 4, n, long, storage=2, has=has)
-    pairs = [s for s in found if s.name == "pairs"]
-    assert [s.slots for s in pairs] == [2, 1]
-    assert pairs[0].held - pairs[1].held == 2 * 2 * entries * 256**3
-    assert 1.05 < pairs[1].seconds / pairs[0].seconds < 1.3
+    found = _schedules.found(a40, 6, 4, n, long, storage=2, fast=lambda k: k == 2)
+    units = [s for s in found if s.label.startswith("lines/4")]
+    assert [s.slots for s in units] == [2, 1]
+    assert units[0].held - units[1].held == 2 * 2 * entries * 256**3
+    assert 1.05 < units[1].seconds / units[0].seconds < 1.3
     # A solve keeps two vectors on the card, and two coil maps.
-    needs = pairs[0].held + 2 * 8 * (4 + 1) * 256**3
-    assert _schedules.best(found, needs, 4, n) == pairs[0]
+    needs = units[0].held + 2 * 8 * (4 + 1) * 256**3
+    assert _schedules.best(found, needs, 4, n) == units[0]
     tight = _schedules.best(found, needs - 1, 4, n)
-    assert tight == pairs[1]
+    assert tight == units[1]
     assert "one slot" in "\n".join(_schedules.table(found, tight))
 
 
@@ -114,12 +109,10 @@ def test_a_function_on_the_host_crosses_behind_the_work(a40):
 @pytest.fixture
 def card(monkeypatch, a40):
     """What a NUFFT finds where its samples are on a card."""
-    from mrlang import _nufft, _paired
+    from mrlang import _nufft
 
     monkeypatch.setattr(_stream, "free_memory", lambda device: 1 << 40)
     monkeypatch.setattr(_choices, "machine", lambda device: a40)
-    monkeypatch.setattr(_paired, "takes", lambda n, rank: len({*n}) == 1)
-    monkeypatch.setattr(_paired, "octet_grid", lambda n: None)
     fake = type("D", (), {"type": "cuda", "index": 0})()
 
     def of(A):
@@ -147,8 +140,8 @@ def test_a_schedule_asked_for_by_name_is_held_to_the_budget(card):
         assert A._scheduled().splits == 1
     with mr.memory(budget=1 << 10):
         assert A._scheduled().splits == 3
-    A.toeplitz = "pairs"
-    assert A._scheduled().name == "pairs"
+    A.toeplitz = "grid"
+    assert A._scheduled().name == "grid"
 
 
 def test_slots_that_are_there_count_in_a_budget_set_by_hand(monkeypatch):
@@ -167,6 +160,16 @@ def test_slots_that_are_there_count_in_a_budget_set_by_hand(monkeypatch):
             assert _nufft._to_come(host, fake, state, True) == 2 * unit
         with mr.memory(budget=1 << 34):  # more than there is
             assert _nufft._to_come(host, fake, state, True) == more * unit
+
+
+def test_a_large_real_function_is_kept_in_half_precision(card):
+    n, some, many = (16, 16, 16), 32**3, 256**3
+    A = card(mr.NUFFT(_samples(n), n))
+    assert A._narrow(some) is None and A._narrow(many) is torch.bfloat16
+    A = card(mr.NUFFT(_samples(n), n, psf_tolerance=1e-5))  # as asked
+    assert A._narrow(many) is None
+    A = card(mr.NUFFT(_samples(n), n, storage=torch.float32))
+    assert A._narrow(many) is torch.float32
 
 
 def test_the_default_follows_the_budget(card):

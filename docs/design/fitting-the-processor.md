@@ -36,9 +36,90 @@ These are counts in the code, not times. No card has run it yet.
   chosen outside the loop over frequencies (`middle_of`), for 2 to 8 of them. As
   an index read inside it, it made the values an array in the card's memory.
 
-What is left of the arrays is the direct transform of an odd factor other than 3
-and 5 (`odd_forward<0>`). Code of its own for 7 and 9 would add a tenth to every
-kernel; whether it is worth it is a question to the card.
+### Fewer trips through shared memory
+
+cuFFTDx does a line of 256 in two steps of 16 values, all held in a thread's
+registers. Ours took 4, 4 and 16, and read even the fixed turns inside a step
+from the table. Now a power of two is split into as few steps of up to 16 values
+as there are (`passes_of` in `transform.h`), a step's own turns are numbers in
+the code, and of the turns between steps only the first, second, fourth and
+eighth power are read. Reads and writes of shared memory for each value, the
+transform alone:
+
+| length | before | after |
+| --- | --- | --- |
+| 128 | 7.6 | 4.4 |
+| 192 | 8.2 | 7.0 |
+| 256 | 8.1 | 4.3 |
+| 384 | 10.3 | 7.0 |
+| 512 | 10.1 | 6.8 |
+
+The frequencies come out in the same order, so nothing around the transform
+changes, and a kernel's code grows by 3 %. Taking the factor 3 together with two
+steps (192 = 12 x 16, two trips and not three) was written and works, but with
+its relatives for 384 and 320 it makes a kernel's code half as large again: not
+in.
+
+### Odd factors
+
+310, 432 and 496 have a factor of 31 or 27. Its stage kept the values in an
+array indexed at run time, which a card puts into its own slow memory. The
+thread that wrote `rigid.cu` found a pass at 496 took 0.96 ms that way and 0.6
+with the values in registers. There every factor is written out by itself, which
+in 700 kernels would be too much code. `odd<0>` writes out the loop over the
+values and leaves it at the factor's half: one piece of code for all, no array.
+
+The kernels are held to 96 registers a thread for it (`MRLANG_REGISTERS`).
+
+### Two kinds of kernel
+
+cuFFTDx was still ahead on the A40: a rank 4 Toeplitz normal took 79.5 ms against
+70.9 at 192^3 and 92.9 against 70.3 at 256^3, with the same peak memory (3.2 to
+3.5 GB, 7.2 to 7.4 GB). Its lines are 384 and 512 long. The machine code of both,
+compiled for the A40, side by side:
+
+| | ours | cuFFTDx |
+| --- | --- | --- |
+| registers a thread, passes along outer axes | 96 | 48 (384), 40 (512) |
+| registers a thread, the innermost pass | 96 | 59 to 72 |
+| threads a processor keeps under way, 384 | 512 | 768 |
+| threads a processor keeps under way, 512 | 512 | 1,024 |
+| the innermost pass loads into | shared memory, then registers | registers |
+| the transform's table | read into shared memory by every block | not in shared memory |
+
+A processor waits for the card's memory with as many threads as it can hold, so
+the first rows weigh most. At 256^3 our passes take as long with their transforms
+left out (71.1 ms) as cuFFTDx's do with them. The other two are smaller: two more
+accesses to shared memory a value, of about nine, and one read of the table for
+eight of the data (four in the innermost pass), nearly always from the card's cache.
+
+Our 96 registers come from the stage for factors up to 31, which every kernel
+carried whatever its length. Now a kernel exists twice: `Light`, for powers of
+two times 3, 5, 7 or two of these, has no such stage and needs 64 registers with
+nothing kept in the card's memory; `Heavy` takes the other lengths. The library
+doubles (56 to 108 MB, 8 packed with xz).
+
+Two other ways were timed on the A40 (ms, by the rule, the same peak within 20 MiB):
+
+| case | one kernel, 64 registers | two kinds | straight into registers | cuFFTDx |
+| --- | --- | --- | --- | --- |
+| rank 4 Toeplitz, 192^3, 4 coils (3.2 GB) | 79.5 | 73.4 | 68.4 | 71.1 |
+| rank 4 Toeplitz, 256^3, 2 coils (7.2 GB) | 84.5 | 79.5 | 77.3 | 70.3 |
+| Cartesian, 192^3, 8 coils (1.0 GB) | | 16.3 | 16.8 | |
+| subspace, 192^3, 8 coils (3.1 GB) | | 53.6 | 55.7 | |
+| Cartesian, 32 x 432 x 496, 8 coils (1.0 GB) | 19.0 | 16.3 | | |
+| subspace, 32 x 432 x 496, 8 coils (3.0 GB) | 70.6 | 61.0 | 61.0 | |
+
+One kernel held to 64 keeps values of the factors above 7 in the card's memory and
+is slower everywhere. Straight into registers, 384 as 6 8 8, saves two accesses to
+shared memory a value at each end of a pass, but the library is 85 MB packed. It is
+taken out again: the queue of a warp's threads at one bank of shared memory, which
+their order in the middle pass caused, was the larger loss, and without it the two
+kinds take 67.7 and 72.5 ms.
+
+Counted again over 24 kernels: reads and writes of arrays and spills 10,751
+before both changes, 1,825 after. What is left is the matrix of nine or more
+coefficients.
 
 ## Which machine
 
@@ -62,12 +143,17 @@ there are for each processor. The rule in `lines.cuh` (`threads_for`, `tile_of`,
 `spread`) was read off an RTX 4060 and an A40. Now it is where the search starts:
 
 1. A pass asks `found()` (`support.cu`) for the blocks of its launch: its kind,
-   length, coefficients and the lines a processor has as a power of two. From 64
-   lines on they count as the same. An unknown launch runs by the rule and is
-   noted.
+   length, coefficients and lines. From 64 lines a processor on they count as the
+   same; below that the number itself counts. Taken by powers of two, as at first,
+   the trials ran 84 blocks where the image had 100 and found 512 threads best, of
+   which a processor of the A40 cannot hold two blocks: flat images of 352 to 640
+   lost up to 18 %. An unknown launch runs by the rule and is noted.
 2. After the kernel, `_choices.blocks` takes the notes. `mrlang_lines_try`
    (`trial.cu`) runs one such pass on zeros in the scratch memory the kernel has
-   just used, so nothing is added to the peak. First the lines are chosen, then
+   just used, so nothing is added to the peak. It is as large as that memory
+   allows, up to 96 MiB, and has the matrix between coefficients behind the lines:
+   smaller trials ran in the card's cache and chose blocks that were 2 % slower in
+   the operator (192^3, rank 4). First the lines are chosen, then
    the threads, among 12 ways or fewer.
 3. `_choices.pick` times them and keeps the winner as wisdom, as it does for every
    other choice. The rule stays unless another is 3 % faster.
@@ -81,6 +167,95 @@ the rule holds.
 FFTW times its codelets for each length in the same way. Nothing is compiled on
 the user's machine.
 
-Not chosen this way: the plain kernels (256 threads, no shared memory, a loop
-over the data), cuFFTDx's (its own), cuFINUFFT's (compared by hand on the A40),
-and the hand-written ones.
+### The kernels without shared memory
+
+The plain kernels and the signal models are a loop over elements or voxels, a
+thread each. The size of a block changes neither the answer nor the work, only
+how many threads a processor can hold: it has 65,536 registers, takes whole
+blocks and keeps track of so many warps and blocks (48 and 16 on an A40, 64 and
+32 on an A100, 48 and 24 on an RTX 4090; `fitted.h`, after the CUDA programming
+guide). A model of 176 registers has room for 11 warps of 32 threads; blocks of
+128 threads use 8 of them, blocks of 64 use 10. How many registers a kernel takes
+is decided by the driver's compiler, for each card anew, so it is asked there:
+
+- `mri-blocks-at-launch` (`DevicePasses.cpp`) makes a kernel read the size of its
+  block instead of holding it as a number.
+- `mrlang_cuda_launch_tiled` (`driver.c`) asks the driver for the kernel's
+  registers and for the card's generation and processors, once a kernel, and picks the largest block
+  that fills at least nine tenths of what is possible. Blocks are halved while
+  there are fewer than two and a half to a processor, as in the line kernels.
+
+No timing is needed for that. `MRLANG_BLOCK=64` sets a size by hand, to compare.
+On sm_86 (from `ptxas -v`) the plain kernels take 40 registers or fewer, and
+blocks of 256 already fill it: they change for small images only. Of 1,020
+signal models 134 run with 12 to 25 % more threads at once. Whether they are as
+much faster is for a card to say.
+
+The hand-written kernels were read the same way (`Fitted` in `fitted.h` is the
+same rule for them). Most take 24 to 48 registers and fill the card as they are.
+Three kinds did not, and now ask:
+
+| on an A40 | registers | before | now |
+|---|---|---|---|
+| signal models backwards, one and two pools | 136 to 176 | 8 or 12 warps of 128-thread blocks | 10 or 14 |
+| overlapping low rank: products along a row, and writing | 40 to 48 | 32 warps: 16 blocks of 64 | 48 or 40: blocks of 128, where rows are long enough |
+| overlapping low rank: 3 and 4 contrasts, eigenvalues | 136 to 174 | 8 or 12 warps | 10 or 14 |
+
+These are counts too, not times. The first and the third sum over warps, so the
+answers stay; blocks of 128 along a row also read fewer entries twice. The
+solvers sum over blocks and stay at 256 threads, and cuFINUFFT's blocks were
+compared by hand on the A40. cuFFTDx has its own.
+
+## On a processor
+
+**The instruction set.** Every CPU library, generated or written by hand, is built
+three times on x86-64: for any processor, for AVX2 with FMA and F16C
+(`x86-64-v3`), and for AVX-512 (`x86-64-v4`). `_runtime.cpu_level` picks once for
+all of them, from what PyTorch reads of the processor (`MRLANG_CPU_LEVEL`
+overrides). The one exception is the runtime library with DUCC0's transform, whose
+AVX-512 file is the AVX2 one, as it is written for eight numbers at a time. ARM
+Linux (`armv8-a`) and Apple have one level each, which includes NEON. The hot loops
+were sampled while they ran (`perf`, Xeon with AVX-512). Signal models, exchanging
+pools and motion spend 57 to 95 % of their samples in 512-bit instructions, the rest
+in addresses and loops; locally low rank mostly waits for memory, as a block's
+voxels are far apart. Wider
+registers for the plain kernels, which LLVM keeps mostly at 256 bits, gave nothing.
+
+**What was not vector code**, 4 threads, before and after:
+
+| | ms | peak, MiB |
+| --- | --- | --- |
+| soft threshold by itself, 4 x 128 x 128 x 96 | 31 to 6 | 74 to 0 beside the image |
+| the same with the 4 contrasts shrunk together | 412 to 3 | 0, 0 |
+
+PyTorch takes a norm along an outer axis one number at a time; a prior called by
+itself now takes the solvers' own loop (`mrlang_cpu_shrink`). The wavelet
+also collected the lines of its last axis number by number; its lines are the
+compiler's by now. Pulses in double precision still run a point at a time.
+
+**Threads.** A loop of a generated kernel gave each thread one equal part, and every
+loop waited for the slowest core: an efficient core of a laptop, or one that another
+program uses. Each part is now taken in eighths, and a thread that is through takes
+from the others (`Shares` in `runtime/cpu/threads.cpp`). On a quiet machine the times
+are the same. With one of 4 cores kept busy, the normal at 96^3 with 4 coefficients
+took 161 ms instead of 314 (median), flat images with 4 coefficients 47 instead of
+102, other forms 0 to 25 % less. The memory is the same. The parts do not depend on
+each other, so the answers have the same bits.
+
+**Caches.** A tile of lines may hold 64 KiB to 1.5 MiB without a difference, so its
+256 KiB are fixed. What does depend on the machine is how large an image a thread
+may keep for itself, in place of all threads sharing each pass: with several
+coefficients that pays up to its share of the last cache, which is now asked of the
+system (`runtime/common/caches.h`; the planner asks the same function). It was
+2.5 MiB, which is still the least. 8 coils, 4 coefficients, 4 threads, 266 MiB of last
+cache, median ms and peak MiB of the process:
+
+| | before | after |
+| --- | --- | --- |
+| 320 x 320 | 25.8, 348 | 16.7, 323 |
+| 512 x 512 | 119, 424 | 65, 400 |
+| 1024 x 1024 | 554, 782 | 388, 719 |
+
+With one coefficient the shared passes are as fast or faster beyond 9 MiB, so nothing
+changes there. None of this was timed on ARM, AMD or a processor with fast and
+efficient cores.

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import lzma
 import pathlib
 import re
 import shutil
@@ -139,6 +140,13 @@ def main() -> None:
                 if path.name.endswith("_cuda.so"):
                     lines = path.name.startswith(LINES)
                     shutil.copy(path, cards[lines] / path.name)
+                elif path.name.endswith("_cuda.so.xz"):  # of a checkout
+                    lines = path.name.startswith(LINES)
+                    if not path.with_suffix("").is_file():
+                        with lzma.open(path) as source:
+                            library = cards[lines] / path.with_suffix("").name
+                            with library.open("wb") as target:
+                                shutil.copyfileobj(source, target)
                 elif path.suffix == suffix:
                     shutil.copy(path, kernels / path.name)
                 elif path.name.startswith("LICENSE"):

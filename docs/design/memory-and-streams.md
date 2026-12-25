@@ -89,10 +89,27 @@ after a two-stream ordering bug that bartorch's code already guarded against.
 | Coil maps inside each set | `fused_coset`, same file | Present (`_linop._product`). |
 | Upper triangle of a subspace function | `upper_triag` in the same file, `square_basis` in `psf.c`, BART's `upper_triag_idx` | Present: `mri.mix` with `packed`, one pass that fetches the entry. bartorch contracts with dedicated kernels; MLIR's affine maps cannot index a triangle, so the entry is fetched inside the pass. |
 | Real function for a real basis, also after one turn | `basis_is_real`, same file | Present, same test and threshold (`_basis_is_real`). |
-| bfloat16 function | `bf16_enabled`, `to_bf16`, same file | Present as `storage=torch.bfloat16`, default with `low_memory`. bartorch turns it on with its paired kernels; here it is an option until the error per use is checked. |
+| bfloat16 function | `bf16_enabled`, `to_bf16`, same file | Present as `storage=torch.bfloat16`, default with `low_memory`, and on a card and a processor where the function goes across coefficients and is larger than 16 MiB. bartorch turns it on with its paired kernels. |
 | Function in page-locked host memory, a set at a time into two slots | `psf_host`, `psf_slot`, `issue_coset`, `fetch_coset`, same file | Present (`_SetWalk`), default on a card. |
 | Only the places the samples reach | `compress_psf`, `spread_mask`, same file | Missing. |
 | Two and eight sets in one kernel | `ops/paired.cu`, `paired_rank.cu`, `octet.cu` | Missing. |
+
+On a processor nothing can wait outside the memory, so the frequency sets hold their
+whole function there, as the shared passes do, and take longer.  A subspace volume takes
+the shared passes with a bfloat16 function, or, where that is more than half of the
+budget, gridding.  `bench/noncartesian.py llr radial 96x128x160 --rank 4`, 6 coils, 0.5
+samples a voxel, 4 cores, `A.N` in ms and MiB with its plan:
+
+| budget | before | now |
+|---|---|---|
+| none | 773, 697 | 739, 397 |
+| 1 GiB, `toeplitz=True` | 3400 to 3600, 690 | 733, 429 |
+| 500 MiB | 1189, 75 (gridded) | 1144, 75 (gridded) |
+
+Against a transform with tolerance 1e-6 at 48 x 56 x 64, `A.N` of the image is 6 to 8e-4
+off (float32: 0.7 to 3e-4), and the image after 40 steps of FISTA with wavelets 2 to 4e-4
+(0.7 to 1.6e-4), where 1e-3 was asked for.  With `psf_tolerance` below that the function
+stays in float32.
 
 iGROG is the other route bartorch studied: gridded data make the operator
 Cartesian, which cuts the transforms by eight in 3-D.  Matteo's finding on real

@@ -131,12 +131,8 @@ jobs:
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install cmake ninja
-          # The pair kernels are cuFFTDx, whose headers come with MathDx (as in
-          # bartorch's publish workflow).  Without them they are skipped.
-          if [ "${{ matrix.target }}" = linux-x86_64 ]; then pip install nvidia-mathdx==25.6.0; fi
           python tools/build_nufft.py build/libs
           python tools/build_modules.py build/libs
-          if [ "${{ matrix.target }}" = linux-x86_64 ]; then test -f build/libs/paired_cuda.so; fi
       - uses: actions/upload-artifact@v4
         with:
           name: modules-${{ matrix.target }}
@@ -171,8 +167,8 @@ jobs:
           python tools/build_lines.py --units build/lines build/libs
           python tools/build_lines.py --callbacks --units build/lines build/libs
           test -f build/libs/callbacks_cuda.so
-          # The two rank kernels a second time with cuFFTDx (MathDx headers,
-          # as for the pair kernels).
+          # The two rank kernels a second time with cuFFTDx, whose headers come with
+          # MathDx.
           pip install nvidia-mathdx==25.6.0
           python tools/build_lines.py --fast --units build/lines build/libs
           test -f build/libs/lines_fast_cuda.so

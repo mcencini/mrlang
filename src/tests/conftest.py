@@ -6,8 +6,9 @@ import pytest
 
 # Choices by the formula alone, so that a test takes the same way each time and
 # leaves nothing behind, in the processes it starts as well.  Tests of wisdom
-# name a file of their own.
-os.environ["MRLANG_WISDOM"] = "0"
+# name a file of their own; MRLANG_TEST_WISDOM names one for a whole run, to
+# test the ways found by trials on this machine as well.
+os.environ["MRLANG_WISDOM"] = os.environ.get("MRLANG_TEST_WISDOM", "0")
 
 
 @pytest.fixture(autouse=True)

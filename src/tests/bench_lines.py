@@ -10,8 +10,6 @@ back, and against one another), then the time of one application (median
 of several, the card synchronised) and the peak memory.
 
     sets    frequency sets, cuFFT called between generated passes
-    pairs   bartorch's pair kernels (cuFFTDx inside)
-    octet   bartorch's octet kernels (cuFFTDx inside), the default
     lines   the compiler's line kernels, mrlang's own transform inside
     bare    the line kernels without their transforms: what their loads and
             stores alone cost (answers are wrong; timing only)
@@ -19,9 +17,8 @@ of several, the card synchronised) and the peak memory.
             the comparison builds in bench/lines_dx (128^3 and 192^3 only;
             each runs in a process of its own)
 
-The octet and line kernels run the same five passes at the same zero-filled
-length, so `lines - bare` against `octet - bare` is our transform against
-cuFFTDx under one schedule.  Results also go to bench_lines.json.
+bartorch's pair and octet kernels were here until 2026-12-25, when the line kernels
+had caught up with them (docs/design/rules-in-mlir.md).  Results also go to bench_lines.json.
 """
 
 from __future__ import annotations
@@ -60,6 +57,9 @@ parser.add_argument(
     default="",
     help="only these (commas); one a process gives a high-water mark that is its own",
 )
+parser.add_argument(
+    "--tune", default="", help="as _runtime.tune_lines: threads=256,bare=1"
+)
 parser.add_argument("--coils", type=int, default=None)
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
@@ -69,6 +69,9 @@ if args.budget:
     # Kept for the whole run: every plan is made as on a card of this size.
     _budget = mr.memory(budget=args.budget)
     _budget.__enter__()
+if args.tune:
+    asked = (way.split("=") for way in args.tune.split(","))
+    _runtime.tune_lines(**{name: int(value) for name, value in asked})
 if args.coils is None:
     args.coils = 2 if args.large else 4
 
@@ -212,12 +215,11 @@ for shape in sizes:
         print(f"\n{shape}, {args.coils} coils, {samples} samples")
     answers, rows = {}, {}
     # A name ending in "~" is the same kernels with the function kept in
-    # host memory and a unit at a time on the card (a set, or a pair of
-    # sets): the small footprint.  The target is its time over the
+    # host memory and a set at a time on the card: the small footprint.  The target is its time over the
     # resident one's = 1.
     # "lines/N": the generated kernels with the function in N units (the
     # leading axes split by parity), a unit at a time on the card.
-    variants = ("sets", "sets~", "pairs", "pairs~", "octet", "lines")
+    variants = ("sets", "sets~", "lines")
     variants += ("lines/2", "lines/4", "lines/8")
     if args.variants:
         variants = tuple(args.variants.split(","))
@@ -228,7 +230,6 @@ for shape in sizes:
             nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
             nufft._splits = {"": 0, "2": 1, "4": 2, "8": 3}[units]
             nufft._stream_sets = how == "sets~"
-            nufft._stream_pairs = how == "pairs~"
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             # Two marks: making the operator (the function from the
@@ -346,7 +347,6 @@ for shape in sizes:
                 print(f"    {k}: {best[k]:.2f} ms")
     for small, large in (
         ("sets~", "sets"),
-        ("pairs~", "pairs"),
         ("lines/2", "lines"),
         ("lines/4", "lines"),
         ("lines/8", "lines"),

@@ -26,7 +26,8 @@ def test_memory_first_rule_at_rank_four():
     assert _cost.streamed((256,) * 3, rank=4, storage=2) < 1.7 * GiB
 
 
-def test_the_cpu_default_gives_way_to_the_sets_under_a_small_budget():
+def test_a_small_budget_does_not_bring_the_sets_on_a_processor():
+    """There they hold their whole function too, and take four times as long."""
     import mrlang as mr
 
     g = torch.Generator().manual_seed(2)
@@ -35,8 +36,7 @@ def test_the_cpu_default_gives_way_to_the_sets_under_a_small_budget():
     traj = (torch.rand(3000, 3, generator=g) - 0.5) * n
     assert "zero-filled" in mr.Sense(maps, traj=traj, toeplitz=True).N.plan()
     with mr.memory(budget=64 * 1024):
-        plan = mr.Sense(maps, traj=traj, toeplitz=True).N.plan()
-    assert "zero-filled" not in plan and "sum of 8 terms" in plan
+        assert "zero-filled" in mr.Sense(maps, traj=traj, toeplitz=True).N.plan()
 
 
 def test_what_the_plan_says_a_line_kernel_holds():
@@ -56,7 +56,8 @@ def test_what_the_plan_says_a_line_kernel_holds():
     assert split is not None and split.zero_filled and split.count == coils
     card = torch.device("cuda", 0)
     held = _stream._line_volumes(split, card)
-    assert held == 8 * rank * (2 * n * n * n + 2 * n * 2 * n * n // 4)
+    # The first axis zero-filled, and the second: all of it at once, being small.
+    assert held == 8 * rank * (2 * n * n * n + 2 * n * 2 * n * n)
     # Taken by parity along some axes or all: fewer are zero-filled.
     for splits in (1, 2, 3):
         A = mr.Sense(maps, traj=traj.clone(), basis=basis, toeplitz="lines")

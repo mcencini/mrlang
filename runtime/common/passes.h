@@ -243,6 +243,20 @@ struct Descend {
   }
 };
 
+/// w = x - step (g - b), then x = of_w w + u + of_x x and u = keep_w w + keep_x x
+struct Leap {
+  static constexpr int In = 0, Out = 0;
+  cx *x, *u;
+  const cx *g, *b;
+  real step, of_w, of_x, keep_w, keep_x;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const cx old = x[i], w = old - step * (g[i] - b[i]);
+    const cx made = of_w * w + u[i] + of_x * old;
+    x[i] = made;
+    u[i] = keep_w * w + keep_x * made;
+  }
+};
+
 /// x = c x + d y
 struct Mix {
   static constexpr int In = 0, Out = 0;
@@ -483,6 +497,7 @@ public:
   void descend(void *z, void *g, void *b, double step, int64_t n) {
     run(Descend{c(z), c(g), c(b), real(step)}, n);
   }
+  void leap(const Leap &l, int64_t n) { run(l, n); }
   void mix(void *x, void *y, double a, double b, int64_t n) {
     run(Mix{c(x), c(y), real(a), real(b)}, n);
   }

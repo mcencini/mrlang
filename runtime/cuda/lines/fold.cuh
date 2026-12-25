@@ -10,6 +10,10 @@
  *   places are written down for a few coils, transformed there and back a tile
  *   at a time, and taken back to the image.  Every pass reads whole lines of
  *   memory, and the image is read once for a few coils and not once a coil.
+ * - The same for any number of places (`in_three_any`): a thread has not the
+ *   registers for them all, so it has those for some coils, and goes over the
+ *   places.  Interleaved shots of an undersampled scan are such: 24 places for
+ *   three shots of acceleration 8.
  * - The lines are shifted by a part of a place (`folded`): the lines fold first
  *   (`first`), each set of them is transformed (`second.many` of them), and they
  *   fold onto each other after that with a phase for each frequency
@@ -125,7 +129,7 @@ MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, co
 {
 	const unsigned Q = T + 1, L = f.along;
 	const size_t x0 = bx * T;
-	cplx* tile = staged(smem, table, f.P, tid, nthreads);
+	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	/* A card's block has a thread for every place, the host's one thread
 	 * has them all. */
@@ -344,13 +348,19 @@ struct Places {
 	}
 };
 
+/* Where nothing is transformed. */
+MRLANG_DEVICE float weight_at(const Folded& f, At a)
+{
+	return (nullptr == f.weights) ? 1.f :
+		f.weights[(f.along ? a.row : a.j) * f.apart[0] + (f.along ? a.j : a.row) * f.apart[1] + a.x * f.apart[2]];
+}
+
 /* Nothing transformed: all of it for one short place. */
 template <unsigned M, class Map>
 MRLANG_DEVICE double direct_at(const Folded& f, const Map& map, size_t at)
 {
 	const At a = short_place(f, at);
-	const float weight = (nullptr == f.weights) ? 1.f :
-		f.weights[(f.along ? a.row : a.j) * f.apart[0] + (f.along ? a.j : a.row) * f.apart[1] + a.x * f.apart[2]];
+	const float weight = weight_at(f, a);
 	Places<M> places;
 	cplx in[M], out[M];
 
@@ -429,6 +439,81 @@ MRLANG_DEVICE double scatter_at(const Folded& f, const Map& map, const cplx* sum
 	return places.store(f, out);
 }
 
+/* The same two for any number of places, one after the other, with at most MANY
+ * coils at a time in registers.  Without a transform between them the weights
+ * are in the first. */
+enum { MANY = 16 };
+
+template <class Map>
+MRLANG_DEVICE void gather_any(const Folded& f, const Map& map, cplx* sums, size_t from, unsigned some, size_t at)
+{
+	const At a = short_place(f, at);
+	const float weight = f.transformed ? 1.f : weight_at(f, a);
+	cplx sum[MANY];
+
+	MRLANG_UNROLL
+	for (unsigned c = 0; c < MANY; c++)
+		sum[c] = czero();
+
+	for (unsigned m = 0; m < f.first.many; m++) {
+
+		cplx phase, w[MANY];
+		const size_t g = fallen(f, 0, m, a.row, a.j, &phase) * f.nx + a.x;
+		const cplx in = cmul(f.src[g], phase);
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < MANY; c++)
+			w[c] = (c < some) ? map(from + c, g) : czero();
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < MANY; c++)
+			sum[c] = cadd(sum[c], cmul(in, w[c]));
+	}
+
+	MRLANG_UNROLL
+	for (unsigned c = 0; c < MANY; c++)
+		if (c < some)
+			sums[c * f.rows * f.P * f.nx + at] = cscale(sum[c], weight);
+}
+
+template <class Map>
+MRLANG_DEVICE double scatter_any(const Folded& f, const Map& map, const cplx* sums, size_t from, unsigned some, size_t at)
+{
+	const At a = short_place(f, at);
+	double total = 0.;
+	cplx back[MANY];
+
+	MRLANG_UNROLL
+	for (unsigned c = 0; c < MANY; c++)
+		back[c] = (c < some) ? sums[c * f.rows * f.P * f.nx + at] : czero();
+
+	for (unsigned m = 0; m < f.first.many; m++) {
+
+		cplx phase, w[MANY], v = czero();
+		const size_t g = fallen(f, 0, m, a.row, a.j, &phase) * f.nx + a.x;
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < MANY; c++)
+			w[c] = (c < some) ? map(from + c, g) : czero();
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < MANY; c++)
+			v = cadd(v, cmulc(back[c], w[c]));
+
+		v = cscale(cmulc(v, phase), f.scale);
+
+		if (f.adds)
+			v = cadd(v, f.dst[g]);
+
+		if (nullptr != f.last.p)
+			total += f.last(g, v);
+
+		f.dst[g] = v;
+	}
+
+	return total;
+}
+
 /* Short lines there, by the weights, and back. */
 MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cplx* sums, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
@@ -437,7 +522,7 @@ MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cpl
 	const size_t S = L ? f.nx : f.rows * f.nx, x0 = bx * T;
 	const size_t coil = by / f.rows, row = by % f.rows;
 	cplx* const line = sums + coil * f.rows * f.P * f.nx + row * (L ? f.P * f.nx : f.nx) + x0;
-	cplx* tile = staged(smem, table, f.P, tid, nthreads);
+	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	for (unsigned k = tid; k < f.P * T; k += nthreads) {
 
@@ -480,6 +565,8 @@ MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cpl
 
 /* The coils taken at a time: short arrays of half an image together. */
 inline size_t at_a_time(const Folded& f, unsigned M) { return (M >= 4) ? M / 2 : 1; }
+
+inline size_t at_a_time_any(const Folded& f) { return (f.first.many / 2 < MANY) ? f.first.many / 2 : (size_t)MANY; }
 
 #ifdef __CUDACC__
 
@@ -597,6 +684,65 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 		gather_kernel<M><<<blocks, threads, 0, s>>>(f, map, sums, from, some);
 		short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, l, table, sums, T);
 		scatter_kernel<M><<<blocks, threads, threads * sizeof(double), s>>>(f, map, sums, from, some);
+
+		if (cudaSuccess != cudaGetLastError())
+			return 4;
+
+		f.adds = true;
+	}
+
+	return 0;
+}
+
+template <class Map>
+__global__ void gather_any_kernel(Folded f, Map map, cplx* sums, size_t from, unsigned some)
+{
+	const size_t at = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+
+	if (at < f.rows * (size_t)f.P * f.nx)
+		gather_any(f, map, sums, from, some, at);
+}
+
+template <class Map>
+__global__ void scatter_any_kernel(Folded f, Map map, const cplx* sums, size_t from, unsigned some)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	const size_t at = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+	double total = 0.;
+
+	if (at < f.rows * (size_t)f.P * f.nx)
+		total = scatter_any(f, map, sums, from, some, at);
+
+	f.last.total(total, reinterpret_cast<double*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+}
+
+template <class Map>
+int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
+{
+	const size_t each = f.rows * (size_t)f.P * f.nx, most = at_a_time_any(f);
+	const size_t held = (most < f.coils) ? most : f.coils;
+	cplx* const sums = (cplx*)scratch(0, held * each * sizeof(cplx));
+	const unsigned T = f.transformed ? tile_for(f.P, tune().strided) : 1, threads = 128;
+
+	if ((nullptr == sums) || (0 == T))
+		return 1;
+
+	const Last last = f.last;
+	const unsigned blocks = (unsigned)((each + threads - 1) / threads);
+
+	for (size_t from = 0; from < f.coils; from += held) {
+
+		const unsigned some = (unsigned)((f.coils - from < held) ? f.coils - from : held);
+		dim3 grid((unsigned)((f.nx + T - 1) / T), some * f.rows);
+
+		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+
+		gather_any_kernel<<<blocks, threads, 0, s>>>(f, map, sums, from, some);
+
+		if (f.transformed)
+			short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, l, table, sums, T);
+
+		scatter_any_kernel<<<blocks, threads, threads * sizeof(double), s>>>(f, map, sums, from, some);
 
 		if (cudaSuccess != cudaGetLastError())
 			return 4;
@@ -1135,6 +1281,43 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 
 		for (size_t at = 0; at < each; at++)
 			counted(f.last, at, scatter_at<M>(f, map, sums.data(), from, some, at));
+
+		f.adds = true;
+	}
+
+	return 0;
+}
+
+template <class Map>
+int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
+{
+	const size_t each = f.rows * (size_t)f.P * f.nx, held = at_a_time_any(f);
+	const unsigned T = 4;
+	std::vector<cplx> sums(held * each), smem(f.P * (T + 2));
+	const Last last = f.last;
+
+	for (size_t from = 0; from < f.coils; from += held) {
+
+		const unsigned some = (unsigned)((f.coils - from < held) ? f.coils - from : held);
+
+		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+
+		for (size_t at = 0; at < each; at++)
+			gather_any(f, map, sums.data(), from, some, at);
+
+		for (size_t by = 0; f.transformed && (by < some * f.rows); by++)
+			for (size_t bx = 0; bx < (f.nx + T - 1) / T; bx++) {
+
+				const auto run = [&](unsigned tid, unsigned nthreads) {
+
+					short_block(f, l, table, sums.data(), T, smem.data(), bx, by, tid, nthreads);
+				};
+
+				MRLANG_FOLD_BLOCK(f.P * T, run);
+			}
+
+		for (size_t at = 0; at < each; at++)
+			counted(f.last, at, scatter_any(f, map, sums.data(), from, some, at));
 
 		f.adds = true;
 	}
