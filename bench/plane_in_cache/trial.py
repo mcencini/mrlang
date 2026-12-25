@@ -1,3 +1,4 @@
+# ruff: noqa: B023
 """The normal operator of Cartesian lines with a plane kept in the card's cache
 (plane.cu), beside mrlang's own: ms, MiB beside the operands, and how far apart.
 
