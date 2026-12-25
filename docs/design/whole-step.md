@@ -134,11 +134,29 @@ at 256^3), a prior that looks along all axes:
 Most of the large factors is the order of the axes, which a prior written by the user
 cannot be asked to change, but the solve beside it can.
 
+The same list for solvers and unrolled networks. `mr.Unrolled` without a gradient runs as
+`mr.fista` and `mr.admm` do: its list goes over all iterations, is taken apart
+along the readout or laid in the order that suits the products, its passes wait for one
+another (`sweep.h`), and wavelets and low rank are operations of it (`STEP`). Four cores,
+128^3, 8 coils, time and memory beside the arrays that are there:
+
+| | solver | list before | list now |
+|---|---|---|---|
+| FISTA, 24 iterations, L1 | 382 ms, 0 MiB | 1114 ms, 63 MiB | 315 ms, 16 MiB |
+| wavelets in planes | 603 ms, 32 MiB | 1895 ms, 117 MiB | 574 ms, 0 MiB |
+| wavelets in 3-D | 769 ms, 51 MiB | 1622 ms, 31 MiB | 808 ms, 32 MiB |
+| ADMM, 6 iterations of 5 CG steps, L1 | 441 ms, 0 MiB | 608 ms, 113 MiB | 442 ms, 48 MiB |
+| wavelets in planes | 515 ms, 0 MiB | - | 499 ms, 54 MiB |
+
+So `fista` and `admm` of `solvers.h` can become lists without losing anything on a processor.
+With a gradient the order alone gained nothing (1034 against 846 ms and 143 against 207 MiB
+for eight steps with L1), so training keeps the image as it is.
+
 ## Order
 
 1. Taking apart the solve inside ADMM and in the unrolled steps. Done.
-2. The list in C++ (solver thread), then passes 2 and 3 on it. `_layout.py` and
-   `_places.py` go.
+2. The list in C++, and passes 2 and 3 for unrolled networks. Done. Next `mr.fista` and
+   `mr.admm` as lists; then `_layout.py` and `_places.py` go.
 3. Passes 4 and 5. Done as rules in C++ (`schedules.h`, `budget.h`, `slabs.h`), since a
    search would gain a hundredth.
 4. The network's peak and its recorded patches among the choices of pass 5.
