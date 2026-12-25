@@ -4836,3 +4836,12 @@ def test_off_resonance_goes_along_the_readout(shots):
         4, shots, 32
     )
     assert (A(x) - y).norm() < 5e-3 * y.norm()
+
+
+def test_maps_in_double_and_an_image_in_single_are_told_apart(monkeypatch):
+    monkeypatch.setenv("MRLANG_JIT", "0")
+    maps = torch.randn(3, 8, 8, dtype=torch.complex128)
+    A = mr.Sense(maps, mask=torch.ones(8, 8))
+    for op in (A, A.H, A.N):
+        with pytest.raises(mr.MissingKernel, match="maps.to"):
+            op(torch.ones(op.ishape, dtype=torch.complex64))
