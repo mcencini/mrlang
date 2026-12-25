@@ -263,6 +263,7 @@ class Apart:
 
     lead, count, kernels = 0, 1, None
     corner = 0  # not one of the planes that ``_layout.plan`` turns
+    pairs = True  # no maps for C++ to copy: ``fill`` brings a part (``_native.py``)
     order = (2, 0, 1)
     #: As the whole volume makes the matrices anew every time.
     always = True

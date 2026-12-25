@@ -21,6 +21,7 @@ a sequence of the kernels of its factors, and its plan says so.
 
 from . import _wisdom as wisdom
 from . import design, nets, priors, trains
+from ._across import joint_series
 from ._adam import adam
 from ._algebra import (
     Identity,
@@ -94,6 +95,7 @@ __all__ = [
     "LinearOperator",
     "Batch",
     "series",
+    "joint_series",
     "Sampled",
     "DynamicNUFFT",
     "Segmented",
