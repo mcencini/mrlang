@@ -402,11 +402,9 @@ FRAMES = "tensor<?x?x?x?xcomplex<f32>>"
 def frames(weights, *, axes="2, 3, 4", maps="?x1x?x?x?", matrix=None):
     """The normal of an image (frames, z, y, x), or (coefficients, frames, y, x)
     with a ``matrix`` across the first axis, asked for its items."""
-    between = (
-        f"mri.multiply %m : tensor<{weights}xf32> as !coils"
-        if matrix is None
-        else f"mri.mix %m {{axis = {matrix}, packed = true}} : tensor<{weights}xf32> as !coils"
-    )
+    between = "multiply %m"
+    if matrix is not None:
+        between = f"mix %m {{axis = {matrix}, packed = true}}"
     text = f"""
 !image = !mri.linop<{FRAMES} -> {FRAMES}>
 !maps = !mri.linop<{FRAMES} -> tensor<?x?x?x?x?xcomplex<f32>>>
@@ -416,7 +414,7 @@ func.func @f(%x: {FRAMES}, %w: tensor<{maps}xcomplex<f32>>,
     %m: tensor<{weights}xf32>) -> {FRAMES} {{
   %c = mri.multiply %w : tensor<{maps}xcomplex<f32>> as !maps
   %f = mri.fft {{axes = array<i64: {axes}>, centered}} : !coils
-  %d = {between}
+  %d = mri.{between} : tensor<{weights}xf32> as !coils
   %ch = mri.adjoint %c : !maps
   %fh = mri.adjoint %f : !coils
   %a = mri.compose %ch, %fh, %d, %f, %c : !back, !coils, !coils, !coils, !maps
