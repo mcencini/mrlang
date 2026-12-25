@@ -212,17 +212,18 @@ class WCRR(nn.Module):
         return self.by_planes(x, sigma, energy, gradient)
 
     def by_planes(
-        self, x, sigma, energy=True, gradient=True, *, scale=1.0, device=None
+        self, x, sigma, energy=True, gradient=True, *, scale=1.0, device=None, into=None
     ):
         """Energies and gradients of images ``x`` (``(n, z, y, x)``, or real with
         channels behind ``n``) in units of ``scale``, a few planes at a time.  No more
         than those are on ``device``; the gradient is where the images are.  What is
-        not asked for is zero.
+        not asked for is zero.  With ``into``, an array and a factor, the gradient is
+        added there that many times instead, with nothing recorded.
 
         Their derivatives keep only ``x``, and go through it in the same way."""
         job = _Job(self, x, sigma, energy, gradient, float(scale), device)
-        if not recorded(x, sigma, *self.parameters()):
-            return job.run(x)
+        if into is not None or not recorded(x, sigma, *self.parameters()):
+            return job.run(x, into)
         beta, levels = self._levels(self.beta, sigma)
         given = beta, levels, *self._weights()
         if any(fwAD._current_level >= 0 and _moves(v) for v in (x, *given)):
@@ -788,13 +789,13 @@ class _Job:
         room = _memory.budget(self.device)
         return self.net.planes(math.prod(self.plane), room, images)
 
-    def run(self, x):
-        """Energies and gradients, with nothing recorded."""
+    def run(self, x, into=None):
+        """Energies and gradients, with nothing recorded; ``into`` as ``by_planes``."""
         net, step, depth = self.net, self._step(), self.depth
         total, slope = 0.0, 0.0
         if self.energy:
             total = torch.zeros(self.count, dtype=torch.float64, device=self.device)
-        if self.gradient:
+        if self.gradient and into is None:
             slope = torch.empty_like(x, memory_format=torch.contiguous_format)
         with torch.no_grad():
             for k in range(self.count):
@@ -808,8 +809,12 @@ class _Job:
                     if self.energy:
                         total[k] += value
                     if g is not None and g.shape[1]:
-                        into = self._of(slope[k], at, g.shape[1])
-                        into.copy_(self._leave(x, g, self.scale))
+                        part = self._leave(x, g, self.scale)
+                        if into is None:
+                            self._of(slope[k], at, g.shape[1]).copy_(part)
+                        else:
+                            there = self._of(into[0][k], at, g.shape[1])
+                            there.add_(part, alpha=into[1])
                         at += g.shape[1]
         return total, slope
 

@@ -1770,9 +1770,12 @@ def smooth(
             if into < 0:
                 out[0] = float(prior(x))
                 return
+            if hasattr(prior, "_climb"):
+                out[0] = prior._climb(x, pool.buffers[into], bounds is None)
+                return
             value, g = prior._both(x)
             pool.buffers[into].add_(g)
-            out[0] = float(value) if bounds is None else 0.0
+            out[0] = float(value)
 
         return pool.guard(call)
 

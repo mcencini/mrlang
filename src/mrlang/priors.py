@@ -1068,6 +1068,21 @@ class SmoothPrior(Prior):
                     into.copy_(self._leave(g, flat)[0])
         return weight * self.scale**2 * total, out.mul_(weight).view(x.shape)
 
+    def _climb(self, x, into, energy: bool) -> float:
+        """Adds the gradient at ``x`` to ``into``, with no other array for it where the
+        network goes through a few planes at a time.  The energy, where asked for."""
+        if not hasattr(self.net, "by_planes"):
+            value, g = self._both(x)
+            into.add_(g)
+            return float(value)
+        device, weight = self._on(x), plain(self.weight)
+        space = x.shape[-self.spatial :]
+        flat, more = x.reshape(-1, *space), into.view(-1, *space)
+        more = {"scale": self.scale, "device": device, "into": (more, weight)}
+        with torch.no_grad():
+            value = self.net.by_planes(flat, *self._given(), energy, True, **more)[0]
+        return weight * self.scale**2 * float(value.sum()) if energy else 0.0
+
     def _by_planes(self, flat, device, energy: bool, gradient: bool):
         return self.net.by_planes(flat, *self._given(), energy, gradient, scale=self.scale, device=device)  # fmt: skip # noqa: E501
 
