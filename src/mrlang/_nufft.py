@@ -1566,7 +1566,9 @@ class NUFFT(LinearOperator):
         lead = math.prod(self.ishape[: len(self.ishape) - len(n)])
         long = _line_lengths(n, device, whole)
         narrow = self._narrow(math.prod(long)) is torch.bfloat16
-        pairs = real and not any(whole) and _paired.takes(n, rank)
+        # Of several coefficients the generated kernels take the same units in the same
+        # time and memory (A40, 192^3 and 256^3: docs/design/rules-in-mlir.md).
+        pairs = real and rank == 1 and not any(whole) and _paired.takes(n, rank)
         by_hand = self._stream_sets is not None
         if self._stream_pairs is not None and pairs:
             has, by_hand = ["pairs"], True

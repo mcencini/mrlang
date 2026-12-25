@@ -129,7 +129,7 @@ gap marked "?" has never been measured.
 
 | Handmade | Generated counterpart | Gap | What closes it |
 | --- | --- | --- | --- |
-| `paired.cu`, `paired_rank.cu` (function streamed, rank 1 to 8) | convolution in four units, cuFFTDx inside | four coefficients: none, [below](#pairs-of-frequency-sets-on-a-card). One: 1.4 to 1.8 times slower in the runs so far, which took the kernels of a matrix for one number | one coefficient is a weight now (`_of_one_coefficient`), to be timed. **First to go** |
+| `paired.cu`, `paired_rank.cu` (function streamed) | convolution in four units, cuFFTDx inside | several coefficients: none, [below](#pairs-of-frequency-sets-on-a-card), so they are neither built nor chosen there any more. One: 1.4 to 1.8 times slower in the runs so far, which took the kernels of a matrix for one number | one coefficient is a weight now (`_of_one_coefficient`), to be timed |
 | `octet.cu` (one coefficient) | whole convolution | A40, 4 coils, by hand / generated, ms and MiB: 0.71 / 1.13 and 14 / 8 at 64^3, 4.44 / 9.32 and 112 / 64 at 128^3, 21.6 / 22.8 and 378 / 216 at 192^3; the same with 8 GB. The generated one is leaner everywhere and slower below 192^3. With its transforms left out it still takes 0.97, 8.10 and 19.4: the loss is in the loads and stores around them | fewer threads under way for each register the kernel takes (docs/design/fitting-the-processor.md). Stays until then |
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
