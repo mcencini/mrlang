@@ -247,7 +247,7 @@ class _Implicit(torch.autograd.Function):
                 new = pull(with_grads(spread(some)))
             return [new[i] for i in moving]
 
-        start = [v[i] for i in moving]
+        start, v = [v[i] for i in moving], None
         some, count = _anderson(step, start, iters, tol, owner.anderson, loose=True)
         v = spread(some)
         owner.backward_iterations = max(owner.backward_iterations, count)
