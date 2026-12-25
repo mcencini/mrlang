@@ -3360,8 +3360,8 @@ def test_a_plan_pointed_at_another_trajectory():
     A, B = mr.NUFFT(first, (3, *spatial)), mr.NUFFT(second, (3, *spatial))
     fresh = mr.NUFFT(second, (3, *spatial))
     want, back = fresh(x), fresh.H(y)
-    A(x), A.H(y)  # makes both of A's plans
-    assert B._points.take(A._points) == 2
+    A(x), A.H(y)  # makes the plan (older libraries: one a direction)
+    assert B._points.take(A._points) in (1, 2)
     assert rel(B(x), want) < 1e-6 and rel(B.H(y), back) < 1e-6
     # A makes its own again, and nothing is handed to one that has plans.
     assert rel(A(x), mr.NUFFT(first, (3, *spatial))(x)) < 1e-6

@@ -183,7 +183,21 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
 
 def share_fft(src: pathlib.Path) -> None:
     """Send FINUFFT's transforms to the runtime: its ducc0::c2c calls become
-    those of runtime/cpu/finufft_fft.h.  The only change to its CPU code."""
+    those of runtime/cpu/finufft_fft.h.  runtime/cpu/nufft.cpp takes a plan's
+    steps one by one, so it is named a friend there.  These are the only changes
+    to its CPU code."""
+    header = src / "include" / "finufft" / "plan.hpp"
+    text = header.read_text()
+    anchor = "template<typename TF> struct FINUFFT_PLAN_T { // the main plan class"
+    start = text.find("\nprivate:\n", text.find(anchor))
+    if anchor not in text or start < 0:
+        sys.exit("finufft/plan.hpp is not as expected: cannot add the friend")
+    friend = "\n  friend struct ::mrlang_steps;\n"
+    header.write_text(
+        text[:start].replace(anchor, "struct mrlang_steps;\n" + anchor)
+        + friend
+        + text[start:]
+    )
     path = src / "src" / "fft.cpp"
     text = path.read_text()
     include = '#include "ducc0/fft/fftnd_impl.h"\n'
