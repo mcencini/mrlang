@@ -1035,3 +1035,38 @@ def test_fista_that_looks_at_its_residual_does_the_same(kind, device):
     for check in (1, 5):
         got = mr.fista(A.N, b, shifted(kind), tol=1e-9, check=check, **how)
         assert rel(got, want) < 1e-6
+
+
+def large(shape=(48, 40, 36)):
+    """Large enough for the solvers to turn the image or to take it apart."""
+    return places_apart("cpu", shape)
+
+
+@pytest.mark.parametrize("places", ["0", "8"])
+@pytest.mark.parametrize("name", ["ist", "fista", "admm", "admm, two", "a rho each"])
+def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
+    """A few places of the readout after others, or in the order of the axes that
+    suits the products."""
+    monkeypatch.setenv("MRLANG_PLACES", places)
+    A, b = large()
+
+    def block(native):
+        w = 0.02
+        prior = P.Wavelet((1, 2), w)
+        rho = {"rho": 0.5, "cg_iters": 12}
+        made = {
+            "ist": lambda: mr.ISTBlock(prior, step=0.9, eigen=True),
+            "fista": lambda: mr.FISTABlock(prior, step=0.9, eigen=True),
+            "admm": lambda: mr.ADMMBlock(prior, **rho),
+            "admm, two": lambda: mr.ADMMBlock(
+                [P.TotalVariation((1, 2), w), P.L1(0.01)], **rho
+            ),
+            "a rho each": lambda: mr.ADMMBlock(prior, rho=[0.5, 0.6, 0.8], cg_iters=12),
+        }[name]()
+        made.native = native
+        return made
+
+    with torch.no_grad():
+        net = mr.Unrolled(block(True), 6)
+        assert net._whole(A.N, b, None) is not None
+        assert rel(net(A.N, b), mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
