@@ -240,12 +240,19 @@ class Lines:
         return v.sum(1, keepdim=True).expand_as(v).flatten(1, 2) * phases.conj()
 
 
+class _Maps(Coils):
+    """Maps that every block reads as they lie, one partition or place too: they are
+    written over between two calls."""
+
+    _shared = (1,)
+
+
 def by_tables(one, maps, block) -> LinearOperator:
     """``(coils, blocks, z, lines of a block, x)`` from an image ``(z, y, x)``, for the
     arrays of ``_Tables``: one kernel (tools/build_kernels.py)."""
     shape = (len(maps), *block.shape)
-    E = Matrices(one, shape, axis=3, over=1) @ Coils(maps, shape[1:])
-    return E @ Coils(block, shape[2:])
+    E = Matrices(one, shape, axis=3, over=1) @ _Maps(maps, shape[1:])
+    return E @ Multiply(block, shape[2:])
 
 
 class _Tables:
@@ -460,8 +467,20 @@ class LineTimes(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor, out=None, maps_of=None) -> torch.Tensor:
         own = self.own
-        there = x.device
-        x = x.to(own.device)
+        parts = 1 if own.added else own.nz
+        image = -1, own.nz, own.ny, own.nx
+        samples = own.coils, -1, parts, own.ny, own.nx
+        got = torch.zeros(self.oshape, dtype=x.dtype, device=own.device)
+        given = x.to(own.device).view(samples if self.adjoint else image)
+        into = got.view(image if self.adjoint else samples)
+        came, goes = (1, 0) if self.adjoint else (0, 1)  # the frames' axes
+        for some, y in zip(given.unbind(came), into.unbind(goes), strict=True):
+            self._frame(some, y, maps_of)
+        return got.to(x.device) if out is None else out.copy_(got)
+
+    def _frame(self, x: torch.Tensor, got: torch.Tensor, maps_of) -> None:
+        """One image of a series, to ``got``, which holds zeros."""
+        own = self.own
         parts = 1 if own.added else own.nz
         # The samples of the lines, at every place along the readout.
         bank = x.new_empty((own.coils, parts, len(own.lines), own.nx))
@@ -469,15 +488,11 @@ class LineTimes(LinearOperator):
         if not own.added and own.nz > 1:
             F = FFT(F.ishape, axes=(0,)) @ F
         w = None if own.added else own.weights[..., None]
-        got = x.new_zeros(self.oshape)
         if self.adjoint:
-            samples = x.view(own.coils, parts, own.ny, own.nx)
             for c in range(own.coils):
-                lines = samples[c][:, own.lines]
+                lines = x[c][:, own.lines]
                 bank[c] = F.H(lines if w is None else lines * w)
-            image = got.view(own.nz, own.ny, own.nx)
-        else:
-            image = x.view(own.nz, own.ny, own.nx)
+        image = got if self.adjoint else x
         phases = own.weights[:, None] if own.added else None
         room = own.room(own.at_once, own.device)
         for at, count in own.places():
@@ -499,11 +514,9 @@ class LineTimes(LinearOperator):
                 v = _to_lines(maps, G, some.contiguous())
                 here.copy_((v * phases).sum(1, keepdim=True) if own.added else v)
         if not self.adjoint:
-            samples = got.view(own.coils, parts, own.ny, own.nx)
             for c in range(own.coils):
                 lines = F(bank[c])
-                samples[c][:, own.lines] = lines if w is None else lines * w
-        return got.to(there) if out is None else out.copy_(got)
+                got[c][:, own.lines] = lines if w is None else lines * w
 
     @property
     def _label(self) -> str:
@@ -522,7 +535,7 @@ class LineTimesNormal(LinearOperator):
         self.own, self.ishape, self.oshape = own, tuple(ishape), tuple(ishape)
         if own.live is not None:
             self._live = own.live
-        if len(self.ishape) == 3:
+        if self.ishape == tuple(own.maps.shape[1:]):
             self._apart = Apart(own, self.ishape)
 
     def _reversed(self) -> LinearOperator:
@@ -549,27 +562,28 @@ class LineTimesNormal(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         own = self.own
-        image = x.to(own.device).view(own.nz, own.ny, own.nx)
-        got = torch.empty_like(image)
+        frames = x.to(own.device).view(-1, own.nz, own.ny, own.nx)
+        got = torch.empty_like(frames)
         if own.blocks is not None and own.compiled():
             for few, places, where in own.pieces():
                 tables = _Tables(own, places, few)
                 for first, at in where:
-                    tables.bring(first, at)
-                    some = tables.pick(image, first, at)
-                    done = tables(some.flatten(0, 1).contiguous(), first)
-                    tables.pick(got, first, at).copy_(done.view(some.shape))
+                    tables.bring(first, at)  # once for a whole series
+                    for image, into in zip(frames, got, strict=True):
+                        some = tables.pick(image, first, at)
+                        done = tables(some.flatten(0, 1).contiguous(), first)
+                        tables.pick(into, first, at).copy_(done.view(some.shape))
             got = got.view(self.oshape)
             return got.to(x.device) if out is None else out.copy_(got)
         room = own.room(own.at_once, own.device)
         for at, count in own.places():
             maps, G = own.bring(at, room[0][:count]), room[1][:count]
             own.matrices(at, count, G)
-            v = _to_lines(
-                maps, G, image.narrow(-1, at, count).permute(2, 0, 1).contiguous()
-            )
-            v = _from_lines(maps, G, own.there_and_back(v))
-            got.narrow(-1, at, count).permute(2, 0, 1).copy_(v)
+            for image, into in zip(frames, got, strict=True):
+                some = image.narrow(-1, at, count).permute(2, 0, 1).contiguous()
+                v = own.there_and_back(_to_lines(maps, G, some))
+                v = _from_lines(maps, G, v)
+                into.narrow(-1, at, count).permute(2, 0, 1).copy_(v)
         got = got.view(self.oshape)
         return got.to(x.device) if out is None else out.copy_(got)
 
@@ -647,18 +661,28 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
         return None
     if any(getattr(f, "_live", None) is not None for f in before):
         return None
-    shape, rank = C.ishape, len(C.ishape)
-    maps = C.weights
+    row = [f for f in before if isinstance(f, Mix)]
+    masks = [f for f in before if not isinstance(f, Mix)]
+    # A series of images has its frames in front, and all of them share the rest.
+    ahead = 0 if row else len(C.ishape) - len(F.axes)
+    frames, shape = C.ishape[:ahead], C.ishape[ahead:]
+    if len(frames) > 1 or (frames and getattr(C, "_live", None) is not None):
+        return None
+    maps, rank = C.weights, len(shape)
+    if frames and maps.shape[1:2] == (1,):
+        maps = maps[:, 0]
     if rank not in (2, 3) or maps.shape != (C.oshape[0], *shape):
         return None
     nz, (ny, nx) = shape[0] if rank == 3 else 1, shape[-2:]
-    row = [f for f in before if isinstance(f, Mix)]
-    masks = [f for f in before if not isinstance(f, Mix)]
     if len(row) > 1 or not all(isinstance(f, Multiply) for f in masks):
         return None
-    if tuple(F.axes) != tuple(range(2 if row else 1, rank + 1)):
+    if tuple(F.axes) != tuple(range(2 if row else 1 + ahead, 1 + ahead + rank)):
         return None
     times = torch.broadcast_to(torch.as_tensor(times), encoding.oshape[1:])
+    if frames:
+        if bool((times != times[:1]).any()):
+            return None
+        times = times[0]
     if bool((times != times[..., :1]).any()):
         return None
     times = times[..., 0]
@@ -676,7 +700,12 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
         )
         if bool((w != w[:1]).any()) or bool((w != w[..., :1]).any()):
             return None
-        weights = weights * w[0, ..., 0].reshape(weights.shape).to(weights)
+        w = w[0]
+        if frames:
+            if bool((w != w[:1]).any()):
+                return None
+            w = w[0]
+        weights = weights * w[..., 0].reshape(weights.shape).to(weights)
     if row:
         w = row[0].weights
         if row[0].packed or row[0].places is not None or w.shape[0] != 1:
@@ -688,7 +717,11 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
     lines = (weights != 0).any(0).nonzero().flatten()
     if not len(lines):
         return None
-    field = torch.broadcast_to(torch.as_tensor(field), shape)
+    field = torch.broadcast_to(torch.as_tensor(field), (*frames, *shape))
+    if frames:
+        if bool((field != field[:1]).any()):
+            return None  # another field for every frame
+        field = field[0]
     own = Lines(
         maps.reshape(-1, nz, ny, nx),
         field.to(maps.device, torch.float32).reshape(nz, ny, nx),
@@ -698,7 +731,7 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
         bool(row),
         getattr(C, "_live", None),
     )
-    return LineTimes(own, shape, encoding.oshape)
+    return LineTimes(own, C.ishape, encoding.oshape)
 
 
 #: Bins of the field map, and of the time where there are more samples than this, that

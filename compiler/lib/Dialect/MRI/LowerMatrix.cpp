@@ -1049,7 +1049,7 @@ struct LowerMatrixPass
     if (op.getNumLoops() != rank + 1 || int64_t(mark.getDim()) != rank ||
         !reads(op.getDpsInitOperand(0), places) ||
         !reads(op.getDpsInputOperand(op.getNumDpsInputs() - 1), entries) ||
-        (trail && (axis == rank - 1 || !weights)) || (over && (card || !trail)))
+        (trail && (axis == rank - 1 || !weights)) || (over && (card || axis == rank - 1)))
       return;
 
     if (card) {

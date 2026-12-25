@@ -25,9 +25,12 @@ STEPS = [
 DATA = "tensor<?x?x?xcomplex<f32>>"
 
 
-def lowered(axis, weights, factor=False, packed=False, step="--mri-lower-matrix"):
+def lowered(
+    axis, weights, factor=False, packed=False, step="--mri-lower-matrix", over=0
+):
     """The adjoint of the matrix, or the matrix behind a factor per sample."""
-    how = f"{{axis = {axis} : i64{', packed = true' if packed else ''}}}"
+    how = f"{{axis = {axis} : i64{', packed = true' if packed else ''}"
+    how += f", over = {over}}}" if over else "}"
     linop = f"!mri.linop<{DATA} -> {DATA}>"
     given = {"x": DATA, "w": weights, "c": DATA}
     heads = ", ".join(f"%{n}_m: {kept(t)}" for n, t in given.items())
@@ -54,6 +57,8 @@ def lowered(axis, weights, factor=False, packed=False, step="--mri-lower-matrix"
     done = subprocess.run(
         [str(OPT), *STEPS, step, "-"], input=text, capture_output=True, text=True
     )
+    if over and packed:
+        return done.stderr
     assert done.returncode == 0, done.stderr
     return done.stdout
 
@@ -75,6 +80,29 @@ def test_a_matrix_along_an_axis_keeps_its_sums_in_registers(axis, weights):
     out = lowered(axis, weights)
     assert "vector<16xf32>" in out and "scf.parallel" in out
     assert out.count("linalg.generic") == 1  # for axes shorter than a register
+
+
+@pytest.mark.parametrize("factor", [False, True])  # the adjoint, or behind a factor
+@pytest.mark.parametrize(
+    "axis, over, weights",
+    [
+        (1, 1, "tensor<?x?x?xcomplex<f32>>"),
+        (1, 1, "tensor<?x?x?x?xcomplex<f32>>"),
+    ],
+)
+def test_a_matrix_for_every_place_before_its_axis_too(axis, over, weights, factor):
+    out = lowered(axis, weights, factor=factor, over=over)
+    assert "vector<16xf32>" in out and out.count("linalg.generic") == 1
+
+
+def test_matrices_along_the_last_axis_with_others_before_keep_plain_loops():
+    out = lowered(2, "tensor<?x?x?xcomplex<f32>>", over=1)
+    assert "vector<16xf32>" not in out and "linalg.generic" in out
+
+
+def test_a_matrix_by_its_triangle_has_no_places_before_it():
+    said = lowered(1, "tensor<?x?x?xcomplex<f32>>", packed=True, over=1)
+    assert "error" in said and "over" in said
 
 
 @pytest.mark.parametrize("lanes", [4, 8, 16])

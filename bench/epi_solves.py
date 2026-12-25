@@ -7,7 +7,9 @@ known phase and a prior in one solve, and what of its time and memory is the enc
 ``--images``: the budget of ``mr.memory``, in images of the solve beside the caller's
 arrays; without it as much as there is.  ``normal`` is what the products with ``A^H A``
 of a solve take one by one, ``rest`` everything else (the prior, the vectors, the sums).
-A second row for every solve has no field map.
+A second row for every solve has no field map.  Without a prior a solve takes a few places
+along the readout through all its iterations, so there the products one by one are more
+than the solve.  ``--matrices``: with the matrices of the field map written out.
 """
 
 import argparse
@@ -24,6 +26,7 @@ sys.path[:0] = [
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_epi import CASES, lattice, scene  # noqa: E402
+from mrlang import _line_times  # noqa: E402
 from protocols import SPACING, field_map, measured  # noqa: E402
 
 PRIORS = "l2", "wavelet", "tv", "llr"
@@ -68,7 +71,6 @@ def run(case, prior, field, images, seconds):
     with memory:
         _, one, row["normal MiB"] = measured(lambda: N(b), seconds / 3)
         x, row["ms"], row["MiB"] = measured(solve, seconds)
-        row["order"] = str(mr.solver_plan(N, None, b))[:400] if prior == "l2" else ""
     encoding = round(one * products, 1)
     row |= {"normal ms": encoding, "rest ms": round(row["ms"] - encoding, 1)}
     row |= {"image MiB": round(size / 2**20, 1), "norm": round(float(x.norm()), 3)}
@@ -82,7 +84,10 @@ def main():
     parser.add_argument("--field", type=int, choices=(0, 1))
     parser.add_argument("--images", type=float)
     parser.add_argument("--seconds", type=float, default=8)
+    parser.add_argument("--matrices", action="store_true")
     a = parser.parse_args()
+    if a.matrices:
+        _line_times.Lines.compiled = lambda self: False
     if a.case and a.prior and a.field is not None:
         print(json.dumps(run(a.case, a.prior, a.field, a.images, a.seconds)))
         return
@@ -93,6 +98,7 @@ def main():
                     how = ["--case", case, "--prior", prior, "--field", str(field)]
                     how += ["--seconds", str(a.seconds)]
                     how += ["--images", str(images)] if images else []
+                    how += ["--matrices"] if a.matrices else []
                     done = subprocess.run(
                         [sys.executable, __file__, *how], capture_output=True, text=True
                     )

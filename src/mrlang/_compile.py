@@ -140,11 +140,11 @@ def _insert(passes: list[str], after: str, *new: str) -> list[str]:
     return passes[:i] + list(new) + passes[i:]
 
 
-# Signal models are loops from the start.  On a CPU they compute on vectors of
-# 16 voxels, which the older levels split; on a card their constants must
+# Signal models are loops from the start.  On a CPU they compute on a register of
+# voxels (``_LANES``); on a card their constants must
 # reach the kernel as constants, or its stack buffers never become registers.
 _EPG_CPU = [
-    "--mri-lower-epg=lanes=16",
+    "--mri-lower-epg",
     *_CPU,
 ]
 # Wavelet steps are loops over registers of their own, in place.
@@ -305,8 +305,8 @@ def _ir(
         cpu = _DWT_CPU
         how.append("wavelets-in-place")
     if level:
-        how_wide = f"--mri-lower-matrix=lanes={_LANES[level]}"
-        cpu = [how_wide if p == "--mri-lower-matrix" else p for p in cpu]
+        wide = "--mri-lower-matrix", "--mri-lower-epg"
+        cpu = [f"{p}=lanes={_LANES[level]}" if p in wide else p for p in cpu]
     lower = "--mri-lower-to-linalg" + ("=" + " ".join(how) if how else "")
     front = ["--canonicalize", lower, *_FRONT]
     if text == WAVELET_LINES:  # functions and nothing around them
@@ -373,7 +373,7 @@ _LANES = {"x86-64": 4, "x86-64-v3": 8, "x86-64-v4": 16, "armv8-a": 4}
 
 def _per_level(text: str) -> bool:
     """Whether a form's loops are written for the registers of a level."""
-    return "mri.mix" in text
+    return "mri.mix" in text or "mri.epg" in text
 
 
 #: Levels whose processors read or write a part of a register number by number.
