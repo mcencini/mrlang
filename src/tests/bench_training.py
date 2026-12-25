@@ -233,7 +233,9 @@ class Ours(nn.Module):
             self.model = mr.Unrolled(block, ITERS)
 
     def forward(self, op, b):
-        return self.prior.prox(b, 1.0) if self.how == "pnp" else self.model(op.N, b)
+        if self.how == "pnp":
+            return self.prior.prox(b.clone(), 1.0)  # which may write into it
+        return self.model(op.N, b)
 
     def reconstruct(self, op, b):
         if self.how != "pnp":

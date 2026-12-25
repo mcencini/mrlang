@@ -15,8 +15,10 @@ Written 2026-12-23 as a proposal; state on 2026-12-24:
   is equal or a little lower. On a card it is off until measured there.
 - Of the run-time ends (step 1) the store end of conjugate gradients is in:
   `q = A p + lam p` and `<p, q>` (`Ends` in runtime/solvers.h and lines.cuh).
-  It has not run on a card and is off unless `MRLANG_ENDS=1`.
-- The load end is not written; the numbers of the store end decide.
+  On an A40 it gains nothing (256^3, 8 coils, two runs each: 30.7 and 29.9 ms an
+  iteration without, 29.9 and 29.9 with, 336 MiB both), so it is off unless
+  `MRLANG_ENDS=1`.
+- The load end is not written and will not be: the store end was to decide.
 
 ## What it is
 

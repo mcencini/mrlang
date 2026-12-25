@@ -533,7 +533,7 @@ def _over_axes(
         # here the items are an axis of one function).
         rest = tuple(range(n, mask.dim()))
         table = mask.permute(*kept, *items, *rest)
-        table = table.reshape(frames, count, *spatial)
+        table = table.reshape(frames, count, *mask.shape[n:])  # sizes of one stay
         together = (B.shape[0], count, *spatial)
         inner = Sense(maps, together, mask=table, basis=B, storage=storage)
         order = (*kept, *items, *range(n, len(shape)))
@@ -607,7 +607,8 @@ def _over_axes(
 
         E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
         few = None
-        if B is None and maps.dim() == len(spatial) + 1:
+        whole = not isinstance(maps, _coils.KernelMaps)  # read by voxels there
+        if B is None and whole and maps.dim() == len(spatial) + 1:
             terms = [(1.0, b._factors()[0]) for b in blocks]
             few = FewSamples.serves(terms, spatial, traj.device, known=True)
         if few:
@@ -769,7 +770,14 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
             largest = max(math.prod(f.oshape) for f in chain)
             if not extension().segments_in_cache(count, largest):
                 return None
-    device = (samples.traj if samples is not None else as_given(chain[-1])).device
+    if samples is not None:
+        device = samples.traj.device
+    else:  # an image laid out anew, or its phase, may come before the maps
+        maps = (f for f in chain if isinstance(f, Coils | _coils.CoilKernels))
+        maps = next(maps, None)
+        if maps is None:
+            return None
+        device = (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
     b, c = b.to(device), c.to(device)
     if samples is not None and b.dim() - 1 <= len(samples.samples):
         # Against the last axes, as ``Diagonal`` has it: a basis is read from the
@@ -1080,12 +1088,17 @@ def _row(phase: torch.Tensor, image) -> torch.Tensor:
     return phase.to(torch.complex64).unsqueeze(0).contiguous()
 
 
-def _slices(by_coil, image, mask, phase, storage=None) -> LinearOperator:
+def _slices(by_coil, image, mask, phase, storage=None, row=None) -> LinearOperator:
     """``Sampling @ Mix(phases) @ FFT @ Coils``: ``(sets, *spatial)`` to
-    ``(coils, 1, *spatial)``."""
+    ``(coils, 1, *spatial)``.  ``row``: the matrix instead of the phases, as
+    ``Segmented`` keeps it for one line (``_row``)."""
     spatial = tuple(image[1:])
     C = _coils.coils_of(by_coil, image, storage)
     each = C.oshape  # (coils, sets, *spatial)
-    row = _row(torch.as_tensor(phase).to(by_coil.device), image)
+    # For the whole grid, also where every line has the same: the kernels of masks
+    # read them so.
+    if row is None:
+        phase = torch.as_tensor(phase).to(by_coil.device, torch.complex64)
+        row = torch.broadcast_to(phase, tuple(image)).unsqueeze(0).contiguous()
     A = Mix(row, each, axis=1) @ FFT(each, axes=range(2, 2 + len(spatial))) @ C
     return A if mask is None else Sampling(mask, A.oshape) @ A

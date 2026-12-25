@@ -154,3 +154,16 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
     for name, solve in solves.items():
         assert rel(solve(Wells(0.2)), wanted[name]) < 1e-4
     assert calls == ["nmapg"] * 4 + ["downhill"]
+
+
+@pytest.mark.parametrize("weight", [1e-3, 1.0, 50.0])  # the last one is not convex
+@pytest.mark.parametrize("normal", [0.5, lambda v: 0.5 * v])
+def test_the_system_of_the_gradient(weight, normal, monkeypatch):
+    prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), weight, sigma=0.05)
+    x, w = (torch.stack([random(k)] * 2) for k in (20, 21))
+    bend = prior._bending(0.1 * x, x.device)
+
+    def solve():
+        return _smooth._inverse(bend, normal, w, 20)
+
+    assert rel(solve(), in_python(solve, monkeypatch)) < 1e-5

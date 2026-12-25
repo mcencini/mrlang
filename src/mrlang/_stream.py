@@ -54,7 +54,7 @@ from ._linop import (
 )
 
 RECHECK = 0.25  # seconds a plan stands before free memory is read again
-HEADROOM = 0.2  # the share of free memory that is never planned for
+HEADROOM = 0.2  # the share of memory that is never planned for, see _allowed
 #: An operator whose largest intermediate is beyond WHOLE_UP_TO runs in slabs of
 #: about SLAB_TARGET even when it would fit whole, on a CPU where that saves
 #: memory (runtime/common/slabs.h, ``Cut::saves``).  Measured on an RTX 4060:
@@ -105,9 +105,10 @@ def memory(
 
     ``budget``: working memory an operator may use on the device it runs on
     (bytes, or text such as ``"512MiB"``); by default the memory free at the
-    time, less the headroom.  ``headroom``: the share of free memory left
-    unused (default 0.2).  ``slab``: entries of the split axis per slab.
-    ``streams``: 1 disables the overlap of transfers and arithmetic.
+    time, less the headroom.  ``headroom``: the share of memory left unused
+    (default 0.2), on a card of what is free and what the program holds.
+    ``slab``: entries of the split axis per slab.  ``streams``: 1 disables the
+    overlap of transfers and arithmetic.
     ``device``: run the arithmetic there while inputs stay where they are
     (``"cuda"`` with k-space in host memory); results return to where the
     input is.
@@ -131,6 +132,7 @@ def memory(
 class _Solve:
     device: torch.device
     free: int  # as found when the outermost solver started
+    own: int  # and what PyTorch had handed out there by then
     state: int  # bytes the solvers in progress hold or will hold there
     choices: dict
     lent: list = dataclasses.field(default_factory=list)  # to be called at the end
@@ -172,9 +174,9 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     state = int(vectors * like.numel() * like.element_size())
     outer = _SOLVE.get()
     if outer is not None and outer.device == device:
-        new = _Solve(device, outer.free, outer.state + state, {}, outer.lent)
+        new = _Solve(device, outer.free, outer.own, outer.state + state, {}, outer.lent)
     else:
-        new = _Solve(device, free_memory(device), state, {})
+        new = _Solve(device, free_memory(device), _own(device), state, {})
     token = _SOLVE.set(new)
     try:
         yield
@@ -238,8 +240,10 @@ def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> in
         return 0
     s, solve = _SETTINGS.get(), _SOLVE.get()
     inside = solve is not None and solve.device == device
-    free = solve.free if inside else free_memory(device)
-    budget = _allowed(free, s) - (solve.state if inside else 0)
+    free, own = (
+        (solve.free, solve.own) if inside else (free_memory(device), _own(device))
+    )
+    budget = _allowed(free, own, s) - (solve.state if inside else 0)
     one = max(like.numel() * like.element_size(), 1)
     return extension().waiting(vectors, tuple(parts), one, budget)
 
@@ -416,7 +420,7 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
 def available(device: torch.device) -> int:
     """Bytes a schedule may plan with: what is free less the headroom, or the
     budget set by hand where that is less."""
-    return _allowed(free_memory(device), _SETTINGS.get())
+    return _allowed(free_memory(device), _own(device), _SETTINGS.get())
 
 
 def free_memory(device: torch.device) -> int:
@@ -439,19 +443,25 @@ def free_memory(device: torch.device) -> int:
     return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
 
-def _allowed(free: int, settings) -> int:
-    """What of ``free`` bytes may be taken: less the headroom, or as set by hand."""
+def _own(device: torch.device) -> int:
+    """Bytes of a card in PyTorch's arrays, the caller's and ours."""
+    return torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
+
+
+def _allowed(free: int, own: int, settings) -> int:
+    """What of ``free`` bytes may be taken beside its ``own``: less the headroom, or as
+    set by hand (``mrlang::budget::allowed``)."""
     asked = -1 if settings.budget is None else settings.budget
-    return extension().allowed(free, settings.headroom, asked)
+    return extension().allowed(free, own, settings.headroom, asked)
 
 
 def budget(device: torch.device) -> int:
     """Bytes a step that is no operator (a denoiser, a learned prior) may take on
     ``device`` now, inside a solver less what its vectors will."""
     settings, solve = _SETTINGS.get(), _SOLVE.get()
-    left = _allowed(free_memory(device), settings)
+    left = _allowed(free_memory(device), _own(device), settings)
     if solve is not None and solve.device == device:
-        left = min(left, _allowed(solve.free, settings) - solve.state)
+        left = min(left, _allowed(solve.free, solve.own, settings) - solve.state)
     return max(left, 0)
 
 
@@ -755,8 +765,9 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     host = [w for w in split.weights if w.device != device]
     input_on_host = input_device != device and split.sliced
     free = solve.free if solve is not None else free_memory(device)
+    own = solve.own if solve is not None else _own(device)
     state = solve.state if solve is not None else 0
-    budget = _allowed(free, s)
+    budget = _allowed(free, own, s)
     budget = max(budget - state, 0)  # what the solver's vectors leave
     # What is streamed from the host is page-locked where it lies, so that
     # its crossings overlap the arithmetic without the user asking.
@@ -807,7 +818,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # 45 ms (A40, 192^3, rank 4, budget 8 GB: 109, 155, 109, 155 ms).
         # Nor where a coil at a time fits and more would not be taken (256^3,
         # rank 4, 6 coils as kernels, 8 GB free: 106 ms once, 150 mostly).
-        by_hand = s.budget is not None and s.budget <= int(free * (1.0 - s.headroom))
+        most = _allowed(free, own, dataclasses.replace(s, budget=None))
+        by_hand = s.budget is not None and s.budget <= most
         freed = 0 if by_hand else gc.collect()
         if device.type in ("cpu", "cuda") and not by_hand:
             # And the scratch volumes the kernels keep between calls.
@@ -815,8 +827,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
 
             freed += _runtime.release_scratch(device)
         if freed:
-            free = free_memory(device)
-            budget = _allowed(free, s)
+            free, own = free_memory(device), _own(device)
+            budget = _allowed(free, own, s)
             slab, slabs, streams, working, wanted, why = planned()
     c = Choice(
         device, slab, slabs, streams, host, input_on_host, working, budget, free,
@@ -937,7 +949,7 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
         c = choose(split, device, lock=False)
     except Exception as err:  # no such device here
         return [f"  memory: not planned ({err})"]
-    kept = f"{c.headroom:.0%} of {_mib(c.free)} free is kept as headroom"
+    kept = f"{_mib(c.free)} free, a headroom of {c.headroom:.0%} is left"
     if c.state:
         kept += f", {_mib(c.state)} is set aside for the solver's vectors"
     if c.whole:

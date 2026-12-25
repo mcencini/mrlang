@@ -618,8 +618,6 @@ struct Split {
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
 template <class V, class W, class O>
 void blend(V &v, const Prox &g, double t, const Blend<W, O> &b) {
-  if (g.rank <= MAX_RANK && g.shape[0] > 0)
-    v.shaped(g.rank, g.shape);
   if (g.kind == PROX_CLAMP)
     v.run(Blended<true, W, O>{b, 0}, g.size, {}, {}, false);
   else if (g.kind == PROX_SCALE || t <= 0)
@@ -628,8 +626,11 @@ void blend(V &v, const Prox &g, double t, const Blend<W, O> &b) {
   else if (g.kind == PROX_TANGENT)
     v.leaning(b.w, static_cast<cx *>(g.point), t, g.layout,
               Leaned<W, O>{b, static_cast<cx *>(g.point)});
-  else
+  else {
+    if (g.rank <= MAX_RANK && g.shape[0] > 0)
+      v.shaped(g.rank, g.shape); // for the very next one, which takes it
     v.shrunk(b.w, t, g.layout, Shrunk<W, O>{b});
+  }
 }
 
 struct Admm {

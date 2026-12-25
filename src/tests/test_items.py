@@ -1,9 +1,12 @@
 """Frames, phases and contrasts solved one after another (``_items.py``)."""
 
+import math
+
 import mrlang as mr
 import pytest
 import torch
 from mrlang import _items, priors
+from mrlang._call import extension
 
 FRAMES = 5
 DEVICES = ["cpu", *(["cuda"] if torch.cuda.is_available() else [])]
@@ -188,3 +191,17 @@ def test_the_largest_eigenvalue_over_the_items(kind, device):
     found = _each.largest(parts, 12, _native.noise)
     want = parts.largest(mr.max_eig)
     assert found is not None and abs(found - want) < 1e-2 * want
+
+
+def test_a_card_takes_small_frames_together():
+    """Until the solver's vectors are 256 MiB; volumes one by one (cost.h)."""
+
+    def at_once(items, *image, coils_in_front=True):
+        points = math.prod(image)
+        return extension().items_at_once(
+            *(True, items, points, True, coils_in_front, 4.0, 4, -1)
+        )
+
+    assert at_once(200, 192, 192) == 0  # all
+    assert at_once(2000, 192, 192) == 223
+    assert at_once(16, 192, 192, 192) == 1

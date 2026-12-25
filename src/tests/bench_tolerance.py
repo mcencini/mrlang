@@ -33,7 +33,7 @@ import time
 
 import mrlang as mr
 import torch
-from card_memory import peak
+from card_memory import Taken, peak
 from mrlang import _nufft, _stream
 
 given = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
@@ -126,10 +126,8 @@ def problem(frames=200):
 
 
 def held():
-    """MiB of PyTorch's on the card, less what stands in for a smaller one."""
-    return (
-        torch.cuda.memory_allocated() - (0 if taken is None else len(taken))
-    ) / 2**20
+    """MiB of PyTorch's on the card."""
+    return torch.cuda.memory_allocated() / 2**20
 
 
 taken = None
@@ -335,6 +333,6 @@ if __name__ == "__main__":
     budget = given.get("budget")
     if "card" in given:  # as on a smaller card: the rest of this one is taken
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
-        taken = torch.empty(left, dtype=torch.uint8, device="cuda")
+        taken = Taken(left)
     with mr.memory(budget=budget) if budget else contextlib.nullcontext():
         main()

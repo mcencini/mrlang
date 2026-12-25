@@ -112,8 +112,9 @@ int64_t solve_apart(V &v, const Parts &f, cx *x, cx *r, int64_t n, bool started,
     else
       v.zero(xs, cut.few());
     cut.bring(r, rs);
-    const double limit = cut.limit(tol, all, rs);
     v.clear(0, SLOTS);
+    // It leaves |r|^2 in SIZE, which `cg` reads where the residual is READY.
+    const double limit = cut.limit(tol, all, rs);
     const int64_t did = solve(*f.system, cut.few(), limit);
     if (did < 0 || v.failed)
       return -1;

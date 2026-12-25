@@ -684,17 +684,17 @@ MRLANG_API int mrlang_cpu_weights3(const float *in, const float *back, const int
   return shape[0] < shape[1] && filter_of(shape[0], shape[1], step);
 }
 
-/// As mrlang_cuda_bend, for any number of rows.
-MRLANG_API int mrlang_cpu_bend(float *u, float *v, int64_t count, const float *settings,
-                               float energy, float share, float *partial, int rows,
-                               int threads) {
+/// As mrlang_cuda_bend_and_sum, for any number of rows.
+MRLANG_API int mrlang_cpu_bend_and_sum(float *u, float *v, int64_t count,
+                                       const float *settings, float energy, float share,
+                                       float *partial, int rows, int threads) {
 #pragma omp parallel for num_threads(threads)
   for (int row = 0; row < rows; ++row) {
-    float sums[17] = {};
+    float sums[18] = {};
     for (int64_t i = count * row / rows; i < count * (row + 1) / rows; ++i)
       bend<16>(u + i * 16, v ? v + i * 16 : nullptr, settings, energy, share, sums);
-    for (int i = 0; i < 17; ++i)
-      partial[row * 17 + i] += sums[i];
+    for (int i = 0; i < 18; ++i)
+      partial[row * 18 + i] += sums[i];
   }
   return 1;
 }

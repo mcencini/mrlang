@@ -89,7 +89,10 @@ class _Same:
     constants: list  # the arrays that no step changes
     values: list  # the scalars of each; the last ones for all that follow
     count: int
-    end: object = None  # the state behind them, but for the arrays
+    ends: list  # the state behind each, but for the arrays, as ``values``
+
+    def after(self, turns: int):
+        return self.ends[min(turns, len(self.ends)) - 1]
 
 
 def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list[_Same]:
@@ -115,10 +118,10 @@ def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list
             or not _same(last.constants, t.inputs)
             or (tuned and last.values[-1] != values)
         ):
-            found.append(last := _Same(plan, t.inputs, [], 0))
+            found.append(last := _Same(plan, t.inputs, [], 0, []))
         last.values.append(values)
         last.count += 1
-        last.end = after
+        last.ends.append(after)
         if settled and _same(arrays.rest(before), arrays.rest(after)):
             last.count += count - k - 1
             break
@@ -202,7 +205,7 @@ def run(
                 break
             own, turns = made
             done += turns
-            state = arrays.put(dataclasses.replace(some.end, b=state.b), own)
+            state = arrays.put(dataclasses.replace(some.after(turns), b=state.b), own)
             if hasattr(state, "k"):
                 state = dataclasses.replace(state, k=done)
             if turns < some.count:
