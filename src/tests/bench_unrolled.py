@@ -3,7 +3,7 @@ PyTorch, of PyTorch with checkpoints set by hand, and of mrlang.
 
     python src/tests/bench_unrolled.py [cpu|cuda] how=plain|steps|careful|mrlang|again
         [n=64] [coils=4] [iters=8] [cg=10] [patch=32] [bf16=1] [memory=8G] [card=8G]
-        [batch=N] [last=0|1] [maps=24] [profile=1] [blame=1]
+        [batch=N] [last=0|1] [maps=24|host] [profile=1] [blame=1]
         [save=FILE] [like=FILE]
 
 The network is MoDL's: ``iters`` times a linear solve by ``cg`` steps of conjugate
@@ -21,7 +21,8 @@ The gradient of a linear solve is that of its steps in PyTorch, and that of the 
 in mrlang: the two agree where ``cg`` is enough (``save=`` keeps the gradients, and
 ``like=`` compares with a file).  ``card=8G`` leaves that much of a card;
 ``blame=1`` prints what is on it where that is too little; ``maps=24`` keeps the coil
-maps as k-space kernels of that size (mrlang alone).  One variant a process;
+maps as k-space kernels of that size, ``maps=host`` leaves them in host memory (mrlang
+alone).  One variant a process;
 memory as in ``bench_iteration.py``, above what is held before the step.
 """
 
@@ -64,7 +65,9 @@ def problem():
         inside = (z - at[0]) ** 2 + (y - at[1]) ** 2 + (x - at[2]) ** 2 < size**2
         image += inside * 0.3
     image = torch.polar(image, 0.5 * x)
-    return maps.to(device), keep.expand(n, n, n).float().to(device), image.to(device)
+    if given.get("maps") != "host":
+        maps = maps.to(device)
+    return maps, keep.float().to(device), image.to(device)
 
 
 class Plain(torch.nn.Module):
@@ -174,7 +177,9 @@ def main() -> None:
     torch.manual_seed(0)
     net = mr.nets.UNet(2).to(device)
     shape = (n, n, n)
-    if "maps" in given:  # as k-space kernels of that size: mrlang alone
+    if (
+        given.get("maps", "host") != "host"
+    ):  # as k-space kernels of that size: mrlang alone
         size = min(int(given["maps"]), n)
         maps = _coils.read_maps(maps, size, shape)
         C = _coils.coils_of(maps, shape)
