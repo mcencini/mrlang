@@ -146,7 +146,7 @@ a search starts (off until a card has shown that it never loses):
 1. A pass that is about to launch makes a `Launch` (`lines.cuh`), which asks
    `found()` (`support.cu`) for its blocks. The launch is known by its kernel, its
    direction and its sizes. A new one runs by the rule and is noted, and
-   `_choices.blocks` looks it up in the wisdom.
+   `_choices.hear` looks it up in the wisdom.
 2. If nothing is known, the next launches of the solve are the trials. Two marks
    (`cudaEvent`) around each give its time on the card. They are read when they
    have arrived; nothing waits for them, and while the card is behind the best

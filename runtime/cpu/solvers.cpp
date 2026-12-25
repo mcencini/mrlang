@@ -312,6 +312,8 @@ struct Cpu : Passes<Cpu> {
     return bad;
   }
 
+  static constexpr void *queue() { return nullptr; } // the card's
+
   /// A is one kernel that has the places along the image's first axis apart.
   static bool apart(const Program &A) {
     return A.count == 1 && A.steps[0].kind == KERNEL && A.steps[0].moves && !A.ends;
@@ -1057,6 +1059,18 @@ struct Cpu : Passes<Cpu> {
 
 /// Whether the loops tell a kernel what it may do with its arrays (`Step::how`).
 EXPORT int mrlang_cpu_tells() { return 1; }
+
+/// A card's generated kernel started from Python (common/lines.h): 0 done, -1 not
+/// taken, positive a failure.
+EXPORT int mrlang_lines_run(const mrlang_lines_call::Lines *l, const int64_t *args, int count,
+                            void *stream, void *ends, int instead) {
+  return mrlang_lines_call::run(*l, args, count, stream, ends, instead != 0);
+}
+
+/// What it can do beside filling an array nobody reads.
+EXPORT int mrlang_lines_able(const mrlang_lines_call::Lines *l, const int64_t *args, int count) {
+  return mrlang_lines_call::able(*l, args, count);
+}
 
 /// Whether they know PROX_AVERAGE.
 EXPORT int mrlang_cpu_averages() { return 1; }

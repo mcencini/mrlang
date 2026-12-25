@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/differences.h"
+#include "common/lines.h"
 #include "common/ops.h"
 #include "common/passes.h"
 #include "common/search.h"
@@ -35,7 +36,7 @@
 
 namespace mrlang_solvers {
 
-enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3 };
+enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3, LINES = 4 };
 
 /// Buffers a step names: the operator's own input and output, or a number.
 enum : int32_t { INPUT = -1, OUTPUT = -2 };
@@ -50,8 +51,8 @@ struct Gather {
 
 /// One step.  Mirrors _native.Step in Python.
 struct Step {
-  void *fn;      // KERNEL: the function
-  int64_t *args; // KERNEL: its arguments; the buffers' slots are filled in
+  void *fn;      // KERNEL: the function;  LINES: a card's generated kernel (Lines)
+  int64_t *args; // KERNEL, LINES: its arguments; the buffers' slots are filled in
   union {
     double factor; // SCALE: out = factor in;  ADD: out += factor in
     // KERNEL: null, or the settings of a line kernel's library (mrlang_lines_tune),
@@ -101,33 +102,13 @@ struct Program {
   Ends *ends; // null where its last kernel cannot
 };
 
-constexpr int MAX_ARGS = 160;
-
-template <std::size_t> using Word = int64_t;
-
-template <std::size_t... I>
-int call(void *fn, const int64_t *a, bool answers, std::index_sequence<I...>) {
-  if (answers)
-    return reinterpret_cast<int (*)(Word<I>...)>(fn)(a[I]...);
-  reinterpret_cast<void (*)(Word<I>...)>(fn)(a[I]...);
-  return 0;
-}
-
-template <std::size_t N> int callN(void *fn, const int64_t *a, bool answers) {
-  return call(fn, a, answers, std::make_index_sequence<N>{});
-}
-
-using Caller = int (*)(void *, const int64_t *, bool);
-
-template <std::size_t... N> Caller caller(int count, std::index_sequence<N...>) {
-  static const Caller table[] = {callN<N>...};
-  return table[count];
-}
+using mrlang_lines_call::Caller;
+using mrlang_lines_call::MAX_ARGS;
 
 /// The kernel of a step, or the one that stands in for it, with these
 /// arguments.  Non-zero: it failed.
 inline int launch(const Step &s, const int64_t *args) {
-  const Caller go = caller(s.count, std::make_index_sequence<MAX_ARGS + 1>{});
+  const Caller go = mrlang_lines_call::caller(s.count);
   const auto told = [&s](int on) {
     if (s.how & SPENDS)
       s.tune(8, on);
@@ -137,7 +118,7 @@ inline int launch(const Step &s, const int64_t *args) {
   told(1);
   const int code = go(s.fn, args, s.plain || s.tune);
   told(0);
-  if (!s.plain || s.how & KEEPS || (code != 1 && code != 4))
+  if (!s.plain || s.how & KEEPS || !mrlang_lines_call::passed_on(code))
     return code;
   go(s.plain, args, false);
   return 0;
@@ -153,11 +134,19 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
     Step &s = A.steps[i];
     const int32_t in = named(s.in), out = named(s.out);
     switch (s.kind) {
+    case LINES:
     case KERNEL: {
       // A memref starts with two pointers to its data.
       s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[in]);
       int64_t *o = s.args + s.output_slot;
       o[0] = o[1] = reinterpret_cast<int64_t>(A.buffers[out]);
+      if (s.kind == LINES) {
+        const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
+        Ends *const ends = A.ends && A.ends->parts ? A.ends : nullptr;
+        if (int bad = mrlang_lines_call::run(lines, s.args, s.count, v.queue(), ends))
+          return bad;
+        break;
+      }
       if (int bad = s.gather ? v.spread(s, A.buffers[in], A.buffers[out]) : launch(s, s.args))
         return bad;
       break;

@@ -328,6 +328,7 @@ struct Cuda : Passes<Cuda> {
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
+  void *queue() const { return stream; }
   template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
     return false;
   }
