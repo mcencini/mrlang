@@ -57,6 +57,7 @@ class Loops:
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("name", BLOCKS)
 def test_steps_in_one_loop(name, warm, monkeypatch):
+    monkeypatch.setenv("MRLANG_HALVES", "0")  # the same numbers, and all but the last
     A, b = problem("cpu", (8, 10, 6))
     x0 = 0.1 * b if warm else None
     given = b.clone()

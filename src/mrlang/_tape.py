@@ -986,21 +986,33 @@ class Plan:
         made = run.run(values, inputs)
         return made[: self.outputs], made[self.outputs :], run.list.gradients()
 
-    def repeat(self, state, constants, values, count: int, still=0.0, mixed=None):
+    def repeat(
+        self, state, constants, values, count: int, still=0.0, mixed=None, rough=False
+    ):
         """The arrays ``state`` after ``count`` steps, each from what the last one
         made, and how many it took until they moved by less than ``still`` of their
         norm.  Their memory is used.  ``values`` are the scalars of every step, the
         last ones for all that follow.  ``mixed``: a ``_native.Mixing``, and which of
-        the arrays it is for.  None where the memory is short."""
+        the arrays it is for.  None where the memory is short.  ``rough``: see
+        ``roughly``."""
         mixing, which = mixed or (None, ())
-        how = still > 0 if mixing is None else which
-        if how not in self._repeated:
-            made = self.step.repeated(tuple(range(len(state))), still > 0, which)
-            self._repeated[how] = Compiled(self, made)
+        run = self._again(len(state), still > 0, which, rough)
         inputs, some = (*state, *constants), range(len(state))
-        return self._repeated[how].repeat(
-            inputs, some, values, count, still, mixing=mixing
-        )
+        return run.repeat(inputs, some, values, count, still, mixing=mixing)
+
+    def _again(self, state: int, tested: bool, which=(), rough: bool = False):
+        how = which or tested, rough
+        if how not in self._repeated:
+            made = self.step.repeated(tuple(range(state)), tested, which, rough)
+            self._repeated[how] = Compiled(self, made)
+        return self._repeated[how]
+
+    def roughly(self, state: int, count: int) -> bool:
+        """Whether ``count`` steps from the start, of which only the image is wanted,
+        hold the arrays of finite differences in half precision, as ``mr.admm`` does."""
+        if count > _native.ROUGH or self.like.dtype != torch.complex64:
+            return False
+        return _native.halves() and bool(self._again(state, False, (), True).halves)
 
     def backward(self, needs, given, values, saved, grads, spent=(), fresh=False):
         """The gradients of the learned scalars and of the inputs.  ``fresh``:
@@ -1045,6 +1057,7 @@ class Compiled:
         #: the input that is one; the inputs that a solve does not need, and those
         #: whose memory is this list's.
         self.cells, self.inputs, self.outputs, self.idle, self.spent = made.places()
+        self.halves = made.halves()
         self._vectors = made.vectors()
         self._programs, self._views = {}, {}
         #: The places that its solve has at a time, if not all.
@@ -1178,12 +1191,23 @@ class Compiled:
             within, mix = _WITHIN.get(), None if mixing is None else mixing.address
             self.list.turns(tuple(values), count, still, within, beside, mix)
             given = dict(zip(self.inputs, inputs, strict=True))
+            for k in self.halves:  # all zero, see ``roughly``
+                at = self.inputs[k]
+                inputs[k].untyped_storage().resize_(0)
+                given[at] = inputs[k].new_zeros(self.cells[at])
             pool = self.pool
             with self._arrays(given):
                 pool.moves = len(self.cells)
                 try:
                     _native._launch("layer", pool, self.layer)
-                    made = [pool.at(self.inputs[k]) for k in state]
+                    made = [
+                        (
+                            torch.empty(inputs[k].shape, device="meta")
+                            if k in self.halves
+                            else pool.at(self.inputs[k])
+                        )
+                        for k in state
+                    ]
                 finally:
                     pool.moves = 0
             return made, self.list.done()

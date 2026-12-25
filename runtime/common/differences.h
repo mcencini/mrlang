@@ -312,12 +312,12 @@ template <class Z> struct Together {
 
 /// out = a (G x, 0) + b (v, E v) + the others; or, not `Second`, only the D
 /// directions of G x.
-template <int D, bool X, bool V, class More, bool Second = true> struct Lift {
+template <int D, bool X, bool V, class More, class W, bool Second = true> struct Lift {
   static constexpr int Rank = D, Out = 0;
   const cx *x, *v;
   real a, b;
   More more;
-  cx *out;
+  W out;
   int64_t n;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     MRLANG_UNROLL
@@ -327,7 +327,7 @@ template <int D, bool X, bool V, class More, bool Second = true> struct Lift {
         s = s + a * near.step(x, i, k);
       if constexpr (V)
         s = s + b * v[i + k * n];
-      out[i + k * n] = more.template add<0>(s, i, k, D);
+      out.put(i + k * n, more.template add<0>(s, i, k, D));
     }
     MRLANG_UNROLL
     for (int k = 0; Second && k < D; ++k)
@@ -337,7 +337,7 @@ template <int D, bool X, bool V, class More, bool Second = true> struct Lift {
       if constexpr (V)
         s = b * strain(v, n, i, near, k, l);
       const int at = pair_at(D, k, l);
-      out[i + (D + at) * n] = more.template add<1>(s, i, at, D);
+      out.put(i + (D + at) * n, more.template add<1>(s, i, at, D));
     }
   }
 };
@@ -549,29 +549,30 @@ template <class Backend> struct Differences {
     ranked([&](auto d) {
       constexpr int D = d;
       if (!terms)
-        return lift<D>(x, field, a, b, Others<0>{}, out, gradient);
+        return lift<D>(x, field, a, b, Others<0>{}, Whole{c(out)}, gradient);
       Others<2> more;
       for (int m = 0; m < 2; ++m) { // one alone counts twice, half of it each time
         more.in[m] = c(in[terms == 1 ? 0 : m]);
         more.c[m] = real(terms == 1 ? by[0] / 2 : by[m]);
       }
       more.n = n;
-      lift<D>(x, field, a, b, more, out, gradient);
+      lift<D>(x, field, a, b, more, Whole{c(out)}, gradient);
     });
   }
   /// ... with a z + b w of the directions and of the strains.
   template <class Z>
-  void lift(void *x, void *field, double a, double b, Z z1, Z z2, void *out, bool gradient) const {
+  void lift(void *x, void *field, double a, double b, Z z1, Z z2, typename Z::Array out,
+            bool gradient) const {
     ranked([&](auto d) {
       constexpr int D = d;
       lift<D>(x, field, a, b, Together<Z>{z1, z2}, out, gradient);
     });
   }
-  template <int D, class More>
-  void lift(void *x, void *field, double a, double b, More more, void *out, bool gradient) const {
+  template <int D, class More, class W>
+  void lift(void *x, void *field, double a, double b, More more, W out, bool gradient) const {
     auto run = [&](auto has_x, auto has_v, auto second) {
       constexpr bool X = has_x, V = has_v, E = second;
-      v.near(Lift<D, X, V, More, E>{c(x), c(field), real(a), real(b), more, c(out), n}, grid, n,
+      v.near(Lift<D, X, V, More, W, E>{c(x), c(field), real(a), real(b), more, out, n}, grid, n,
              -1);
     };
     const std::true_type yes;

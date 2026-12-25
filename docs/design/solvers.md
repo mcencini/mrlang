@@ -62,7 +62,9 @@ planning of a whole solve needs. In short:
   a field and the new `w` are the passes of `runtime/common/differences.h`. Forward only,
   since a gradient reads `z`. Eight steps of 5 linear ones at 128^3, 4 coils, four CPU
   cores: total variation 2026 to 1882 ms and 259 to 172 MiB, the generalized one 2811 to
-  2355 ms and 643 to 324 MiB.
+  2355 ms and 643 to 324 MiB. In loops of at most 200 turns (next section) of which only
+  the image is wanted, `w` itself is in half precision, as in `mr.admm`
+  (`Compiled::rough`): 131 and 243 MiB in the same time, the image as far off as there.
 - The gradient is the transposed list, made once from the same description: an
   operator becomes its adjoint, a combination hands its gradient to every array in
   it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
@@ -742,7 +744,8 @@ converged image, a step is one of conjugate gradients, and the memory beside the
 
 Since then neither shrinkage is an array, nor the sums made of it (`Thin`, above). On a
 day when the machine was slower: total variation 6.5 to 5.8 s and 192 to 138 MiB, the
-generalized one 8.1 to 6.8 s and 455 to 267 MiB, of which 122 MiB are the two `w`.
+generalized one 8.1 to 6.8 s and 455 to 267 MiB. With both `w` in half precision they
+take 118 and 206 MiB in the same time, and the image changes by 1e-5.
 
 On an A40 at d35af46, before that, one solve in a new process, so with what happens only once:
 

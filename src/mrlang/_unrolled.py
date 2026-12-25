@@ -230,8 +230,9 @@ class Unrolled(nn.Module):
                 # The last step may be less than the others.
                 less = type(self.blocks[-1]).finish is not ProximalBlock.finish
                 state, done, _ = _turns.run(
-                    *(self.block, state, normal, self.iterations - less),
+                    *(self.block, state, normal, self.iterations),
                     theirs=(b, x0),
+                    less=less,
                 )
             for k in range(done, self.iterations):
                 if self.detach:

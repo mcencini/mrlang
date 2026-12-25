@@ -83,6 +83,7 @@ struct Op {
   // LIFT, SETTLE, DIVERGE: the array of FACTORS, and those of the directions are
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
+  int32_t half, padding; // with FACTORS: w, and what LIFT makes of it, are in halves
 };
 
 /// An array of a turn, and the same one of the turn before.
@@ -119,6 +120,7 @@ struct Layer {
   const Moved *moved;
   int64_t moved_count;
   int64_t done; // on return, the turns
+  double unit;  // of the arrays in halves, or 0 as long as they are zero
   // Or null: then it is the arrays `moved` of the last turns that are mixed.
   Mixing *mixing;
 };
