@@ -12,7 +12,7 @@ run() { flock ~/a40.lock timeout 900 "$@"; }
 
 # The eight tests that call what the A40's bartorch (0.0.55) does not have yet
 # (cg_tol, step_ratio, data_scaling); they stop before any result.
-B=tests/test_against_bartorch.py
+B=src/tests/test_against_bartorch.py
 OLD="--deselect $B::test_the_steps_as_layers[admm-False] --deselect $B::test_the_steps_as_layers[admm-True]
   --deselect $B::test_the_steps_as_layers[pridu-False] --deselect $B::test_the_steps_as_layers[pridu-True]
   --deselect $B::test_the_fixed_point_of_a_step[admm] --deselect $B::test_the_fixed_point_of_a_step[pridu]
