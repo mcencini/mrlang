@@ -1099,8 +1099,16 @@ singular the solution it finds would be another one.
 In 3-D `A^H A` can be a NUFFT and its adjoint instead of a convolution, on an A40 for
 six coils at 192³ without a basis. The circulant is made from its answers to a few voxels
 all the same (64³, 4 coils, 20 iterations on four CPU cores: 6.9 to 2.7 s). On the A40
-(6f0edcd, `bench/preconditioned.py 192`, before that was so) such data had none: 9.9 s for
-30 iterations. With three coefficients, 192³ and 6 coils:
+without a basis (97d039ed, `bench/preconditioned.py`):
+
+| A40 | 10 iterations | 30 iterations | Peak |
+|---|---|---|---|
+| 192³, with the circulant | 1.4 s, 2.40 % off | 3.3 s, 0.86 % | 434 MiB |
+| without | 1.8 s, 4.01 % | 5.4 s, 1.24 % | 352 MiB |
+| 256³, with the circulant | 2.9 s, 2.38 % | 6.9 s, 0.88 % | 1024 MiB |
+| without | 4.1 s, 3.81 % | 13.3 s, 1.13 % | 832 MiB |
+
+With three coefficients, 192³ and 6 coils (6f0edcd):
 
 | A40 | 10 iterations | 30 iterations | Peak |
 |---|---|---|---|
@@ -1136,6 +1144,17 @@ exact solves:
 
 The 3-D runs include making it. With four coefficients the gain is
 in the error; `cg_tol=1e-3` trades it for time.
+
+The same on the A40 at 192³ (97d039ed):
+
+| Layers | run, plain | circulant | training, plain | circulant | off, plain | circulant |
+|---|---|---|---|---|---|---|
+| 8 | 2.2 s, 434 MiB | 0.8 s, 543 MiB | 4.5 s, 1325 MiB | 2.9 s, 1433 MiB | 1.93 % | 0.10 % |
+| 4, 4 coefficients | 4.6 s, 1728 MiB | 2.8 s, 2309 MiB | 9.3 s, 5296 MiB | 7.7 s, 5809 MiB | 4.82 % | 0.20 % |
+
+With 8 GB free the second case makes none: it would take more than an eighth of that. Where
+`rho` is so small that the solves end at their ten steps with it too (0.012 of the largest
+eigenvalue, 256³, 4 coefficients) it saves no time, only error.
 
 Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
 more applications of `A.N` than FISTA without, and changed the weighting of the data;
