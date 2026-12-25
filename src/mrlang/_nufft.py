@@ -1026,7 +1026,7 @@ class NUFFT(LinearOperator):
         (``_schedules.gridded``) is less, or close, as the function is the
         largest thing a reconstruction holds.  Not in 2-D, where the function is
         small and those of many frames go into one kernel."""
-        from . import _choices, _schedules, _stream
+        from . import _choices, _cost, _schedules, _stream
 
         device = self.traj.device
         if (
@@ -1055,6 +1055,12 @@ class NUFFT(LinearOperator):
             return _schedules.best(both, free, *of[1:]).name == "gridded"
         by_lines = taken.name == "lines"
         long = _line_lengths(self.spatial, device) if by_lines else self.spatial
+        # As on a card, a function may take half of the memory there is.
+        grid = long if by_lines else tuple(2 * n for n in self.spatial)
+        if not _cost.accepted(
+            self._held_whole(grid), 0, _stream.available(device) // 2
+        ):
+            return True
         return _choices.gridded(*of, tuple(long), *asked)
 
     def _count_costs(self, out: LinearOperator) -> None:
@@ -1068,12 +1074,17 @@ class NUFFT(LinearOperator):
             pass
 
     def _narrow(self, places: int):
-        """The type a real function across coefficients is kept in on a card:
-        bfloat16 unless asked, once it is large enough to matter."""
+        """The type a real function across coefficients is kept in:
+        bfloat16 unless asked, once it is large enough to matter, or where
+        ``psf_tolerance`` asks for more than its 1e-3.  4 cores, 6 coils
+        of 96 x 128 x 160, rank 4, A.N with its plan, float32 to bfloat16: 773 ms and
+        697 MiB to 739 and 397, and as fast without AVX2 and AVX-512."""
         if self.storage is not None or self.basis is None:
             return self.storage
+        if self.psf_tolerance is not None and self.psf_tolerance < TOLERANCE:
+            return None
         large = extension().narrow(places, self.basis.shape[0])
-        return torch.bfloat16 if large and self.traj.device.type == "cuda" else None
+        return torch.bfloat16 if large else None
 
     def _samples_key(self):
         """What the function is made from, or None where it is not shared
@@ -1654,8 +1665,21 @@ class NUFFT(LinearOperator):
         rank = 1 if self.basis is None else int(self.basis.shape[0])
         real = self.basis is None or _basis_is_real(self.basis)
         budget = _stream.available(device)
-        held = _cost.shared(self.spatial, rank, real, host=True, lengths=long)
-        return _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget)
+        held = self._held_whole(long)
+        # Nothing waits outside a processor's memory: the sets hold all of theirs.
+        slots = 2 ** (len(self.spatial) - sum(whole))
+        sets = _cost.streamed(self.spatial, rank, real, slots=slots)
+        return _cost.accepted(held, sets, budget)
+
+    def _held_whole(self, long) -> int:
+        """Bytes a convolution on the grid of lengths ``long`` holds on a processor."""
+        from . import _cost
+
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        real = self.basis is None or _basis_is_real(self.basis)
+        narrow = real and self._narrow(math.prod(long)) is torch.bfloat16
+        storage = 2 if narrow else _cost.REAL
+        return _cost.shared(self.spatial, rank, real, storage, host=True, lengths=long)
 
     def _scheduled(self):
         """The schedule A^H A takes (``_schedules.Schedule``): the one asked for by
