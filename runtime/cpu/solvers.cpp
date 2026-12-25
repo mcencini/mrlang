@@ -499,7 +499,7 @@ struct Cpu : Passes<Cpu> {
 
   /// The grid of the arrays that `shaped` told of as that of a piece in which
   /// only the axes that `l` joins are tied.  False: it is not known, or every
-  /// axis is tied.
+  /// axis but the last is tied.
   bool placed(const Layout &l, mrlang_sweep::Piece &q) {
     q.rank = rank, q.shape = shape;
     rank = 0; // told anew for the next
@@ -513,7 +513,8 @@ struct Cpu : Passes<Cpu> {
       entries *= q.shape[k];
     }
     q.bytes = entries * int64_t(sizeof(cx)) * 2;
-    return q.apart != 0;
+    // Along the last axis alone a trip is none (`Sweep::run`).
+    return (q.apart & ((1u << std::max(1, q.rank - 1)) - 1)) != 0;
   }
 
   /// f(first entry, count, stride, layout) on all runs of kept indices: put

@@ -1126,9 +1126,10 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
         return made
 
     with torch.no_grad():
-        net = mr.Unrolled(block(True), 6)
-        assert net._whole(A.N, b, None) is not None
-        assert rel(net(A.N, b), mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
+        # On a network of its own: it moves the prior's random shifts on.
+        assert mr.Unrolled(block(True), 6)._whole(A.N, b, None) is not None
+        got = mr.Unrolled(block(True), 6)(A.N, b)
+        assert rel(got, mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
 
 
 @pytest.mark.parametrize("places", ["0", "8"])
