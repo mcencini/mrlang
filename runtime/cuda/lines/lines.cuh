@@ -709,33 +709,6 @@ MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, Row Q, unsigned count, Le
 	}
 }
 
-/* What the middle is at one row of frequencies: itself, or where the matrix is kept
- * as a run a line (`Row` in EmitLines.cpp) that line's run; and whether nothing is
- * kept of the row, whose answer is then zero. */
-template <class Op>
-MRLANG_DEVICE auto line_of(const Op& op, size_t row, int) -> decltype(op.of_row(row))
-{
-	return op.of_row(row);
-}
-
-template <class Op>
-MRLANG_DEVICE const Op& line_of(const Op& op, size_t, long)
-{
-	return op;
-}
-
-template <class Op>
-MRLANG_DEVICE auto nothing(const Op& op, int) -> decltype(op.empty())
-{
-	return op.empty();
-}
-
-template <class Op>
-MRLANG_DEVICE constexpr bool nothing(const Op&, long)
-{
-	return false;
-}
-
 /* The innermost pass with a matrix across `count` coefficients, `apart`
  * from one another: a block holds the coefficients' lines of one row side
  * by side, transforms them, applies `op.mix(g, v)` to the `count` values at
@@ -750,20 +723,9 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	const Row Q = row_along(l.P, T);
 	const Roots turns{ smem };
 	const unsigned P = l.P;
-	const unsigned filled = (nx < P) ? (unsigned)nx : P;
-	const size_t of = natural(outer, row);
-	const auto& line = line_of(op, of, 0);
-
-	if (nothing(line, 0)) {
-
-		for (unsigned c = 0; c < T; c++)
-			for (unsigned j = tid; j < filled; j += nthreads)
-				B[c * apart + row * nx + j] = czero();
-
-		return;
-	}
-
 	cplx* tile = staged(smem, table, l, tid, nthreads);
+
+	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
@@ -772,7 +734,7 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	MRLANG_SYNC();
 	forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
-	middle_of(line, tile, Q, count, l, of * P, outer.centred, tid, nthreads);
+	middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
 
 	MRLANG_SYNC();
 	inverse(tile, Q, T, l, turns, filled, tid, nthreads);
@@ -780,6 +742,32 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
 			B[c * apart + row * nx + j] = tile[(size_t)j * Q + c];
+}
+
+/* The same with the middle of that row: where the matrix is kept as a run a line
+ * (`Row` in EmitLines.cpp) it is that line's, and a line with nothing gives zeros. */
+template <class Op, class L>
+MRLANG_DEVICE auto mixed_row(cplx* B, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const cplx* table,
+		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads, int) -> decltype(op.of_row(row), void())
+{
+	const auto line = op.of_row(natural(outer, row));
+
+	if (!line.empty()) {
+
+		mixed_block(B, nx, count, apart, l, outer, table, line, smem, row, tid, nthreads);
+		return;
+	}
+
+	for (unsigned c = 0; c < count; c++)
+		for (size_t j = tid; j < nx; j += nthreads)
+			B[c * apart + row * nx + j] = czero();
+}
+
+template <class Op, class L>
+MRLANG_DEVICE void mixed_row(cplx* B, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const cplx* table,
+		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads, long)
+{
+	mixed_block(B, nx, count, apart, l, outer, table, op, smem, row, tid, nthreads);
 }
 
 /* A pointer of image k where those of image 0 and 1 are `a` and `b`. */
@@ -898,7 +886,7 @@ template <class Op, class L>
 __global__ MRLANG_REGISTERS(L) void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	mixed_block(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	mixed_row(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x, 0);
 }
 
 template <class Op>
@@ -1336,12 +1324,11 @@ struct Mixed {
 };
 
 template <unsigned P, class Op>
-__global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+__device__ __forceinline__ void mixed_block(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem)
 {
 	using XF = typename Mixed<P>::XF;
 	using XI = typename Mixed<P>::XI;
 
-	extern __shared__ __align__(16) unsigned char smem[];
 	value* exch = reinterpret_cast<value*>(smem);
 
 	const unsigned f = threadIdx.y;
@@ -1349,16 +1336,7 @@ __global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cpl
 	const unsigned nthreads = XF::block_dim.x * XF::block_dim.y;
 	const size_t row = blockIdx.x;
 	cplx* line = B + (size_t)f * apart + row * nx;
-	const size_t of = natural(outer, row), g0 = of * P;
-	const auto& kept = line_of(op, of, 0);
-
-	if (nothing(kept, 0)) {
-
-		for (unsigned e = threadIdx.x; e < nx; e += XF::block_dim.x)
-			line[e] = czero();
-
-		return;
-	}
+	const size_t g0 = natural(outer, row) * P;
 
 	value r[XF::storage_size];
 
@@ -1403,7 +1381,7 @@ __global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cpl
 			v[c].y = exch[c * P + e].y;
 		}
 
-		kept.template mixed<R>(g0 + k, v);
+		op.template mixed<R>(g0 + k, v);
 
 #pragma unroll
 		for (unsigned c = 0; c < R; c++) {
@@ -1439,6 +1417,39 @@ __global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cpl
 			line[e] = v;
 		}
 	}
+}
+
+/* With the middle of the row, as outside (`mixed_row`). */
+template <unsigned P, class Op>
+__device__ __forceinline__ auto mixed_row(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem, int)
+		-> decltype(op.of_row(nx), void())
+{
+	using XF = typename Mixed<P>::XF;
+
+	const auto line = op.of_row(natural(outer, blockIdx.x));
+
+	if (!line.empty()) {
+
+		mixed_block<P>(B, nx, apart, l, outer, line, smem);
+		return;
+	}
+
+	for (size_t j = threadIdx.x; j < nx; j += XF::block_dim.x)
+		B[threadIdx.y * apart + blockIdx.x * nx + j] = czero();
+}
+
+template <unsigned P, class Op>
+__device__ __forceinline__ void mixed_row(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem, long)
+{
+	mixed_block<P>(B, nx, apart, l, outer, op, smem);
+}
+
+template <unsigned P, class Op>
+__global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	mixed_row<P>(B, nx, apart, l, outer, op, smem, 0);
 }
 
 } // namespace dx
@@ -2403,7 +2414,7 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	std::vector<cplx> smem(shared_of(l.P, count) / sizeof(cplx));
 
 	for (size_t row = 0; row < rows; row++)
-		mixed_block(B, nx, count, apart, l, outer, table, op, smem.data(), row, 0, 1);
+		mixed_row(B, nx, count, apart, l, outer, table, op, smem.data(), row, 0, 1, 0);
 
 	return true;
 }

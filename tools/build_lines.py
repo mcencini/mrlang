@@ -186,6 +186,10 @@ FAST = (
     "mrlang_k_7106e002d483dff470c4",
     "mrlang_k_9852e3ec380b41bbcc0b",
     "mrlang_k_e643141d6dcc8293c438",
+    # The same with a run of every line kept (compress=True).
+    "mrlang_k_f2f5af4647de9ed974ae",
+    "mrlang_k_7c93f973bdc4518ed2fc",
+    "mrlang_k_0a42b0a0b33b40a2f830",
 )
 FAST_LENGTHS = sorted(_runtime.FAST_LENGTHS)
 
