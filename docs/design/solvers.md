@@ -1165,7 +1165,6 @@ What makes the difference:
 | `admm` | BART `src/iter/admm.c`; inner solves that end by the residual of their warm start: none of the references (BART's `cg_eps` and riesling's `aTol` are relative to the right-hand side) |
 | `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
 | `pogm` | Kim and Fessler, J. Optim. Theory Appl. 178 (2018), algorithm 3; the limit, one array for two and the damping: none |
-| `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch |
 | `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch; moments in half precision and the joined gradient: none |
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
