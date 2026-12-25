@@ -13,6 +13,11 @@ void populateProductRules(mlir::RewritePatternSet &patterns);
 /// terms stay as they are.
 void populateSumRules(mlir::RewritePatternSet &patterns);
 
+/// Volumes as planes, one for each place along an axis, for a solver that keeps
+/// all its arrays in that order.  Not among the others: whether it pays is not
+/// a question of the product.
+void populatePlaceRules(mlir::RewritePatternSet &patterns);
+
 /// What a normal operator may become beside: a mask and a basis along the
 /// frames as one matrix a sample.  For `A^H A` only, as it trades the frames
 /// for weights that have to be made.

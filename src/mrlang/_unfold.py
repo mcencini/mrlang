@@ -45,7 +45,7 @@ def SenseUnfolding(  # noqa: N802
     F = FFT(maps.shape, range(1, len(grid) + 1))
     mask = torch.as_tensor(mask, device=maps.device)
     on = Sampling((mask != 0).float(), maps.shape)
-    short = _lattice.short_of([on], F)
+    short = _lattice.regular([on])
     if short is None or not short.found.together:
         raise ValueError(
             "the pattern is not regular on this grid, so its places do not come in "

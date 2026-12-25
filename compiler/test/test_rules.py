@@ -221,3 +221,176 @@ def test_a_product_with_zero_is_zero():
 {END}"""
     )
     assert "mri.zero" in out and "mri.compose" not in out
+
+
+MASK = "tensor<?x?xf32>"
+
+
+def grappa(factors, kernels="wrap", axes=2):
+    """A product of coil maps, a transform, GRAPPA and masks: ``C`` and ``Ch``,
+    ``F`` and ``Fh``, ``G`` and ``Gh``, its lattice ``M`` and another mask ``O``."""
+    types = {"C": "!maps", "Ch": f"!mri.linop<{COILS} -> {IMAGE}>"}
+    names = ", ".join(f"%{f}" for f in factors)
+    kinds = ", ".join(types.get(f, "!coils") for f in factors)
+    return simplified(
+        f"""  %C = mri.multiply %w : {COILS} as !maps
+  %F = mri.fft {{axes = array<i64: 1, 2>, centered}} : !coils
+  %G = mri.kernels 1, %m axes {axes} {{{kernels}}} : {MASK} as !coils
+  %M = mri.multiply %m : {MASK} as !coils
+  %O = mri.multiply %o : {MASK} as !coils
+  %Ch = mri.adjoint %C : !maps
+  %Fh = mri.adjoint %F : !coils
+  %Gh = mri.adjoint %G : !coils
+  %a = mri.compose {names} : {kinds}
+{END}""",
+        f", %w: {COILS}, %m: {MASK}, %o: {MASK}",
+    )
+
+
+@pytest.mark.parametrize("factors", [["Ch", "Fh", "G", "C"], ["Ch", "Gh", "F", "C"]])
+def test_grappa_goes_into_the_coil_maps_from_either_end(factors):
+    out = grappa(factors)
+    assert out.count("mri.merged") == 1
+    assert "mri.merged" not in grappa(factors, kernels="")  # zeros at the edges
+    assert "mri.merged" not in grappa(factors, axes=1)
+
+
+def test_only_kernels_that_take_slices_apart_pass_their_own_mask():
+    behind = "wrap, slices"
+    assert "mri.merged" in grappa(["Ch", "Fh", "M", "G", "C"], behind)
+    assert "mri.merged" in grappa(["Ch", "Gh", "M", "F", "C"], behind)
+    assert "mri.merged" not in grappa(["Ch", "Fh", "O", "G", "C"], behind)
+    assert "mri.merged" not in grappa(["Ch", "Fh", "M", "G", "C"])
+
+
+def short(factors, lattice, along="-1, 1"):
+    """``Fh``, ``R`` and ``F``: a pattern and the transform around it."""
+    types = ", ".join(["!image"] * len(factors))
+    return simplified(
+        f"""  %F = mri.fft {{axes = array<i64: 0, 1>, centered}} : !image
+  %R = mri.regular %m along {along} {{{lattice}}} : {MASK} as !image
+  %Fh = mri.adjoint %F : !image
+  %a = mri.compose {", ".join("%" + f for f in factors)} : {types}
+{END}""",
+        f", %m: {MASK}",
+    )
+
+
+@pytest.mark.parametrize(
+    "lattice, folds, transforms",
+    [
+        ("together", 1, 0),  # an acceleration alone: the unfolding of SENSE
+        ("together, lines_vary", 1, 1),  # and partial Fourier along the lines
+        ("shifted, lines_vary", 2, 1),  # lines apart by parts of a place
+        ("shifted, other_varies, lines_vary", 2, 2),
+    ],
+)
+def test_places_fold_before_the_transform(lattice, folds, transforms):
+    out = short(["Fh", "R", "F"], lattice, "0, 1")
+    assert out.count("= mri.fold") == folds and "mri.regular" not in out
+    assert out.count("= mri.fft") == transforms
+    assert out.count("= mri.held") == ("shifted, lines_vary" != lattice)
+
+
+@pytest.mark.parametrize("factors", [["R", "F"], ["Fh", "R"]])
+def test_an_encoding_alone_picks_its_samples(factors):
+    out = short(factors, "together, lines_vary")
+    assert out.count("= mri.fold") == 2 and '"samples"' in out
+    # The axis the pattern says nothing about keeps its centered transform.
+    assert out.count("= mri.fft") == 2 and out.count("centered") == 1
+
+
+def test_a_pattern_without_its_transform_stays():
+    assert "mri.regular" in short(["R", "R"], "together")
+
+
+@pytest.mark.parametrize("states, side", [("normal", 0), ("conormal", 1), ("", 0)])
+def test_an_operator_brings_a_normal_of_its_own(states, side):
+    """Samples on the grid: a matrix a place in the stead of gather and scatter."""
+    order = ["%h, %o", "%o, %h"][side]
+    out = simplified(
+        f"""  %o = mri.opaque 1 {{{states}}} as !image
+  %h = mri.adjoint %o : !image
+  %a = mri.compose {order} : !image, !image
+{END}"""
+    )
+    assert ("mri.normal" in out) == bool(states)
+
+
+@pytest.mark.parametrize(
+    "sizes, axes", [("?x1", "0"), ("1x?", "0, 1"), ("?x?", "0, 1"), ("1", "0")]
+)
+def test_no_transform_along_an_axis_the_pattern_is_alike_along(sizes, axes):
+    """The readout of a Cartesian scan; not where the first axis would go, which
+    no kernel does."""
+    mask = f"tensor<{sizes}xf32>"
+    more = sizes == "1"  # one that varies, beside one that does not
+    factors = ["%h", "%d", *["%e"] * more, "%f"]
+    types = ", ".join(["!image"] * len(factors))
+    out = simplified(
+        f"""  %f = mri.fft {{axes = array<i64: 0, 1>, centered}} : !image
+  %d = mri.multiply %m : {mask} as !image
+  %e = mri.multiply %v : {MASK.replace("?x?", "?x1")} as !image
+  %h = mri.adjoint %f : !image
+  %a = mri.compose {', '.join(factors)} : {types}
+{END}""",
+        f", %m: {mask}, %v: {MASK.replace('?x?', '?x1')}",
+    )
+    assert f"axes = array<i64: {axes}>" in out and out.count("= mri.fft") == 1
+
+
+VOLUME = "tensor<?x?x?xcomplex<f32>>"
+
+
+def volume(weights, *, axes="1, 2, 3", fill=None, between="%d"):
+    """The normal of a volume with a pattern of the given sizes, as MLIR has it
+    when it is asked for planes."""
+    factors = ["%ch", "%fh", *between.split(", "), "%f", "%c"]
+    if fill is not None:
+        factors = ["%ch", "%zh", *factors[1:-1], "%z", "%c"]
+    types = ", ".join(["!back", *["!coils"] * (len(factors) - 2), "!maps"])
+    text = f"""
+!image = !mri.linop<{VOLUME} -> {VOLUME}>
+!maps = !mri.linop<{VOLUME} -> tensor<?x?x?x?xcomplex<f32>>>
+!back = !mri.linop<tensor<?x?x?x?xcomplex<f32>> -> {VOLUME}>
+!coils = !mri.linop<tensor<?x?x?x?xcomplex<f32>> -> tensor<?x?x?x?xcomplex<f32>>>
+func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
+    %m: tensor<{weights}xf32>) -> {VOLUME} {{
+  %c = mri.multiply %w : tensor<?x?x?x?xcomplex<f32>> as !maps
+  %z = mri.opaque 1 {{along = array<i64: {fill or 1}>}} as !coils
+  %f = mri.fft {{axes = array<i64: {axes}>, centered}} : !coils
+  %d = mri.multiply %m : tensor<{weights}xf32> as !coils
+  %ch = mri.adjoint %c : !maps
+  %zh = mri.adjoint %z : !coils
+  %fh = mri.adjoint %f : !coils
+  %a = mri.compose {", ".join(factors)} : {types}
+  %y = mri.apply %a, %x : !image, {VOLUME}
+  return %y : {VOLUME}
+}}
+"""
+    how = "--mri-simplify-products=planes=true"
+    done = subprocess.run(
+        [str(OPT), how, "-"], input=text, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    return next((s for s in done.stdout.splitlines() if "mri.flat" in s), None)
+
+
+@pytest.mark.parametrize(
+    "weights, more, axis",
+    [
+        ("?x?x1", {}, 2),  # the readout
+        ("?x?", {}, 0),  # an axis the pattern does not have
+        ("1x1x?", {}, 1),
+        ("?x?x?", {}, None),
+        ("?x?x1", {"axes": "2, 3"}, None),  # planes, but not all alike
+        ("1x?x?", {"axes": "2, 3"}, 0),
+        ("1x?x1", {"fill": "3"}, 0),  # no longer than the grid along the readout
+        ("?x?x1", {"fill": "3"}, None),
+        ("?x?x1", {"between": "%d, %d"}, 2),
+        ("?x?x1", {"between": "%d, %f"}, None),
+    ],
+)
+def test_a_volume_is_planes_where_its_pattern_is_alike(weights, more, axis):
+    out = volume(weights, **more)
+    assert (out is None) if axis is None else f"along {axis}" in out

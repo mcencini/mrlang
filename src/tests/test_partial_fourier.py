@@ -133,6 +133,21 @@ def test_resampling_inside_an_encoding_and_a_solver():
     close(E.N(solved) + 0.1 * solved, E.H(E(x)), 1e-4)
 
 
+def test_the_normal_of_an_encoding_on_the_ramps_has_one_matrix():
+    """Back to the grid and onto the ramps again is one product a readout."""
+    n, ny, samples = 32, 6, 40
+    A = mr.Sense(cplx(2, ny, n), mask=(torch.arange(ny) % 3 > 0).float()[:, None])
+    grid = (torch.arange(n) - n // 2) / n
+    taken = 0.5 * torch.sin(torch.linspace(-1.5, 1.5, samples))
+    for few in (1, 4):  # over a few samples the two cost less
+        at = taken[::few]
+        E = mr.RampResampling(grid, at, n, A.oshape, regularization=0) @ A
+        ramps = [f for f in E.N._factors() if isinstance(f, mr.RampResampling)]
+        assert len(ramps) == (1 if few == 1 else 2)
+        x = cplx(ny, n)
+        close(E.N(x), E.H(E(x)))
+
+
 def test_the_gradient_through_resampling():
     taken, grid = ramps(20, 12)
     R = mr.RampResampling(taken, grid, 12, (2, 20))
