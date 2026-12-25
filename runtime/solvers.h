@@ -356,11 +356,11 @@ inline double largest(const std::vector<double> &d, const std::vector<double> &e
 /// gradients from a random right-hand side, whose scalars are the tridiagonal
 /// matrix.  12 products come closer to it than 30 of BART's `power`, which
 /// looks at the last vector alone (at most 1.4 % below against 3.7 over six
-/// encodings).  The buffers are those of `cg`: x is zero and r the start.
+/// encodings).  The buffers are those of `cg`, but x is not used; r is the start.
 /// Negative: a host step failed.
 template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t iters) {
   void **buffers = A.buffers;
-  void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
+  void *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   const auto trips = v.trips(A);
   std::vector<double> d, e;
   double kept = 0, first = 0; // beta / alpha of the step before; |r|^2 at the start
@@ -376,7 +376,7 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
       return -1;
     v.curvature(p, q, nullptr, 0, 0, n);
     v.reduce(r, q, n);
-    v.turn(x, r, p, false, n);
+    v.turn(nullptr, r, p, false, n);
     double s[3];
     v.moved(s);
     const double pq = s[0], old = s[1], fresh = s[2];

@@ -564,6 +564,29 @@ random 40 % of the samples, four CPU cores, distance to the solution):
 
 Other ratios of its two step sizes (0.003 to 0.3) left 3.6 to 12 % after 200 steps.
 
+What `mr.pridu` holds (`_pridu.py`). BART's step begins with the operator and ends with
+the image; here a step begins with the priors, one turn of the same circle. Then the
+extrapolated image is read by the transform as soon as it is there, and its memory is
+free after `A.N`. And what a prior is applied to next, `w = G ahead + u`, stands for the
+dual `u = w - prox(w)`: as in ADMM, the shrinkage of finite differences is a factor an
+entry, formed where it is read, and with only passes reading `w` it is in half precision
+where the image alone is wanted and the steps are up to 200. The step sizes come from
+the largest eigenvalue, whose estimate held more than the steps did with a field:
+`Strained.gram` forms the product a component at a time, and Lanczos' method no longer
+keeps the solution that nobody reads (for every solver: 3 arrays, not 4). In images,
+beside `b`, 4 coils on the CPU at 96^3 and 160^3, times at 96^3:
+
+| | before | now |
+|---|---|---|
+| total variation | 10.0, 30 ms a step | 6.0, 24 to 27 ms |
+| total generalized variation | 37.0, 51 ms | 20.0, 49 to 60 ms |
+| training 6 steps, total variation | 337 MiB, 479 ms | 317 MiB, 443 to 475 ms |
+| the same, generalized | 702 MiB, 963 ms | 628 MiB, 864 to 899 ms |
+
+The images differ by 5e-6, those of whole precision by rounding. Before a prior that
+PyTorch runs, a step by itself forms the dual in an array of its own. Not run on a card
+yet; the passes were checked by running a card's version on the CPU.
+
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory
 while it runs, and in ADMM that of the linear solve.

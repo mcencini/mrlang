@@ -108,7 +108,7 @@ struct Node {
   Known known = Known::Nothing;
   int e = NONE, b = NONE;
   // LIFT: IMAGE, FIELD or both.  DROP: whether it is the field's.  SWEEP:
-  // whether it goes back.  TANGENT: which of the layouts of `what`.
+  // whether it goes back.  DIVERGE: as DROP.  TANGENT: which of the layouts of `what`.
   int part = 0;
   // A bit for each axis of the image, the first the lowest: whether an entry of
   // the result depends on others along it.  The transpose has the same.
@@ -339,7 +339,8 @@ class Thin {
     const What *what = next == NONE ? nullptr : facts(nodes[next]);
     // G^H of it: no array for the sum
     const bool field = n.kind == LIFT && n.part == FIELD && minus(n.source[0]);
-    if (what && alone(next, DROP, n.out) && !nodes[next].part &&
+    // Or v + E^H of the strains, for a field that is not beside it
+    if (what && alone(next, DROP, n.out) && (!nodes[next].part || n.kind == SUM) &&
         (n.kind == SUM || (field && facts(n) && *facts(n)->grid == *what->grid))) {
       Node &to = nodes[next];
       to.kind = DIVERGE;

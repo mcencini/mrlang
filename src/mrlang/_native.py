@@ -1387,7 +1387,8 @@ def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
     """See ``_solvers.max_eig``.  Overwrites ``r``, but for a ``launch`` that runs
     other parts from it, whose result it is."""
     first = r if launch is None else torch.empty_like(r)
-    pool = Pool([torch.zeros_like(r), first, torch.empty_like(r), torch.empty_like(r)])
+    x = r.new_empty(0) if launch is None else torch.zeros_like(r)
+    pool = Pool([x, first, torch.empty_like(r), torch.empty_like(r)])
     c = _program(normal, pool)
     s = c.struct()
     if launch is not None:

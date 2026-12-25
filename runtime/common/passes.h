@@ -147,6 +147,16 @@ template <bool Last> struct Turn {
   }
 };
 
+/// In: rs, the new rs.  The same for who wants no x.
+struct Follow {
+  static constexpr int In = 2, Out = 0;
+  const cx *r;
+  cx *p;
+  real b = 0;
+  MRLANG_HD void prepare(const double *in) { b = ratio(in[1], in[0]); }
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { p[i] = r[i] + b * p[i]; }
+};
+
 /// p = z;  <r, z>
 struct Lead {
   static constexpr int In = 0, Out = 1;
@@ -435,7 +445,9 @@ public:
   void inner(void *r, void *z, int64_t n) { run(Inner{c(r), c(z)}, n, {}, {next}); }
   void reduce(void *r, void *q, int64_t n) { run(Reduce{c(r), c(q)}, n, {rs, PQ}, {next}); }
   void turn(void *x, void *r, void *p, bool last, int64_t n) {
-    if (last)
+    if (!x)
+      run(Follow{c(r), c(p)}, n, {rs, next});
+    else if (last)
       run(Turn<true>{c(x), c(r), c(p)}, n, {rs, PQ, next});
     else
       run(Turn<false>{c(x), c(r), c(p)}, n, {rs, PQ, next});

@@ -166,7 +166,9 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
         calls.append(1)
         return fn(run, room.data_ptr(), None)
 
-    A, y = problem()
+    shape = 2, 12, 10  # small: a thread of the card is one of this machine here
+    A = mr.Sense(random(2, *shape), mask=random(12, 10, seed=1).real > 0)
+    y = A(random(*shape, seed=2))
     x0, target = 0.1 * A.H(y), random(50, seed=3)
     fit = mr.Misfit(A, y, lam=0.3)
     more = mr.Misfit(A, y, lam=0.3, prior=Wells(0.05, size=1.0))
@@ -175,11 +177,11 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
         for large in (1 << 60, 0):
             monkeypatch.setattr(_native.Moving, "LARGE", large)
             for loss in (fit, more):
-                yield mr.lbfgs(loss, x0, iters=30, memory=5)
+                yield mr.lbfgs(loss, x0, iters=7, memory=5)
             yield from mr.lbfgs(
                 lambda x: (x[0] - target).abs().square().sum() + rosenbrock(x[1]),
                 [0 * target, target.real.clone()],
-                iters=12,
+                iters=5,
             )
 
     want = list(solves())

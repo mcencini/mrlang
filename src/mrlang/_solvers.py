@@ -386,7 +386,7 @@ def max_eig(
         like = like + 0j  # what it makes of a real image may be complex
     r = _native.noise(like, seed)
     normal = _fitted(normal, like)
-    with _stream.reserve(like, 4), torch.no_grad():
+    with _stream.reserve(like, 3), torch.no_grad():
         if is_real(like):
             pairs = Pairs(like)
             few = pairs.join(r)

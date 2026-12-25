@@ -79,6 +79,22 @@ class Strained:
             out.append(s)
         return torch.stack(out)
 
+    def gram(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """The adjoint of ``full`` after it, the image first and then the field, from
+        one component of what is between them at a time."""
+        D = len(self.axes)
+        out = x.new_zeros((1 + D, *self.ishape))
+        for k in range(D):
+            out[1 + k] = self._ahead(x, k).add_(v[k])
+            out[0] += self._behind(out[1 + k], k)
+        for k, m in self.pairs:
+            e = self._ahead(v[m], k)
+            if k != m:  # both by root 1/2, there and back
+                e = e.add_(self._ahead(v[k], m)).mul_(0.5)
+                out[1 + k] += self._behind(e, m)
+            out[1 + m] += self._behind(e, k)
+        return out
+
     def sweep(self, r: torch.Tensor, back: bool) -> torch.Tensor:
         """Each direction once towards ``p`` with ``(1 + E^H E) p = r``, from
         zero; ``back`` begins with the last.  Its adjoint is that the other way."""

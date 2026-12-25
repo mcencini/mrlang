@@ -129,6 +129,11 @@ class FixedPoint(nn.Module):
 
     def _run(self, normal, b, x0) -> torch.Tensor:
         block = self.block.settled() if hasattr(self.block, "settled") else self.block
+        learns = _learns(block) or tracked(b)
+        learns = learns or not isinstance(normal, LinearOperator) or live(normal)
+        learns = learns and torch.is_grad_enabled()
+        # All the steps, and only the image is wanted: from zero, as they are told.
+        image = not learns and self.tol == 0 and x0 is None and self.anderson < 2
         with torch.no_grad():
             state = first = block.start(normal, b, x0)
             names = [n for n in _fields(state) if n != "b"]
@@ -140,6 +145,7 @@ class FixedPoint(nn.Module):
                     theirs=(b, x0),
                     still=self.tol,
                     mixing=self._mixing(),
+                    less=False if image else None,
                 )
             if done:
                 # The settings are those of every step.
@@ -166,9 +172,7 @@ class FixedPoint(nn.Module):
                 state = _with(state, names, [t.new_empty(0) for t in point])
                 point, count = _iterate(step, point, *how)
         self.iterations = max(self.iterations, done + count)
-        learns = _learns(block) or tracked(b)
-        moves = not isinstance(normal, LinearOperator) or live(normal)
-        if not (torch.is_grad_enabled() and (learns or moves)):
+        if not learns:
             return block.output(_with(state, names, point))
 
         # One step more, recorded, from arrays that begin a graph of their own.

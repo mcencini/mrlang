@@ -372,6 +372,26 @@ template <int D, bool Field> struct Drop {
   }
 };
 
+/// The second of them for a split's z - u, of the directions and of the strains.
+template <int D, class Z> struct PullField {
+  static constexpr int Rank = D, Out = 0;
+  Z z1, z2;
+  cx *out;
+  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    MRLANG_UNROLL
+    for (int l = 0; l < D; ++l) {
+      cx s = apart(z1, i, l);
+      MRLANG_UNROLL
+      for (int k = 0; k < D; ++k) {
+        const int at = pair_at(D, k, l);
+        s = s + (k == l ? real(1) : HALF_ROOT) * near.scale[k] *
+                    (apart(z2, i + near.behind[k], at) - apart(z2, i, at));
+      }
+      out[i + l * z1.n] = s;
+    }
+  }
+};
+
 /// The direction L of a sweep p from zero with (1 + E^H E) p = r, where r was:
 /// that of `Slope`, after those before L or, with `Back`, behind it.
 template <int D, int L, bool Back> struct Sweep {
@@ -593,6 +613,12 @@ template <class Backend> struct Differences {
         v.near(Drop<D, true>{c(w), c(out), n}, grid, n, -1);
       else
         v.near(Drop<D, false>{c(w), c(out), n}, grid, n, -1);
+    });
+  }
+  template <class Z> void pull(Z z1, Z z2, void *out) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      v.near(PullField<D, Z>{z1, z2, c(out)}, grid, n, -1);
     });
   }
   void sweep(void *p, bool back) const {
