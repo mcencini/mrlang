@@ -1030,7 +1030,7 @@ def test_a_small_budget_makes_slabs_by_itself():
     assert "runs whole" in A.N.plan()
     x = torch.randn(n, n, dtype=torch.complex64)
     want = A.N(x)
-    with mr.memory(budget=3 * 2 * 8 * n * n):  # room for three coils
+    with mr.memory(budget=3 * 8 * n * n):  # room for three coils
         B = P @ F @ C
         assert "3 slab(s) of 3" in B.N.plan()
         assert "headroom" in B.N.plan()
@@ -1685,7 +1685,7 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
 
         def free(device):
             seen.append(held() is None)
-            return 64 << 10  # too little for the operator below, whole
+            return 32 << 10  # too little for the operator below, whole
 
         monkeypatch.setattr(_stream, "free_memory", free)
         A = mr.Sense(maps, mask=torch.ones(32, 32))
