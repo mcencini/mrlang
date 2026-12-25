@@ -303,7 +303,7 @@ def fitted(rows: list, raw) -> dict:
     def off(p):
         m = scaled(raw, dict(zip(NAMES, np.exp(p), strict=True)))
         predicted = np.array([told(r, m) for r in rows])
-        # A weak pull towards 1: a number no timing speaks about stays there.
+        # A weak pull towards 1, for numbers that few timings speak about.
         return np.concatenate([np.log(predicted / took), 0.1 * p])
 
     best = None
@@ -312,7 +312,14 @@ def fitted(rows: list, raw) -> dict:
         got = least_squares(off, start, loss="soft_l1", f_scale=0.1)
         if best is None or got.cost < best.cost:
             best = got
-    return dict(zip(NAMES, (float(v) for v in np.exp(best.x)), strict=True))
+    found = dict(zip(NAMES, (float(v) for v in np.exp(best.x)), strict=True))
+    # A number no timing speaks about, such as that of the folds, stays as it is.
+    said = [told(r, scaled(raw, found)) for r in rows]
+    for name in NAMES:
+        other = scaled(raw, {**found, name: 2 * found[name]})
+        if said == [told(r, other) for r in rows]:
+            found[name] = _choices.REACHED["cuda"][name]
+    return found
 
 
 def scaled(raw, reached: dict):
