@@ -54,7 +54,7 @@ def test_the_fastest_that_fits_and_the_leanest_of_equals():
     def best(each, budget):
         return _schedules.best(each, budget, 1, (8, 8, 8))
 
-    fast, equal = of("lines", 1.00, 4 * GiB), of("lines", 1.04, 1 * GiB, 1)
+    fast, equal = of("lines", 1.00, 4 * GiB), of("lines", 1.01, 1 * GiB, 1)
     lean = of("sets", 3.0, GiB // 4)
     assert best([fast, equal, lean], 40 * GiB) == equal
     slower = dataclasses.replace(equal, seconds=1.4)

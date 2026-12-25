@@ -104,7 +104,7 @@ machine, trials, wisdom.
 | slabs, streams, what stays on the host | `slabs.h` | `_stream.py` |
 | passes of an operator over memory | `counts.h` | `_counts.py` |
 | their seconds on a card, on a processor | `card.h`, `host.h` | `_choices.py`, `_host.py` |
-| machines known by name, fitted numbers, which ways a trial compares, and that a leaner one is worth a twentieth more time | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
+| machines known by name, fitted numbers, which ways a trial compares, and that a leaner one is worth a little more time | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
 | schedule of the convolution, slots, units | `schedules.h` | `_schedules.py` |
 | what may be planned with, a solver's arrays on the host, patches that stay recorded | `budget.h` | `_stream.py`, `_keeping.py` |
 | patches of a network in a pass, from a CUDA graph or not, planes of WCRR in a pass | `patches.h` | `_denoiser.py`, `_wcrr.py`, which time the passes |
