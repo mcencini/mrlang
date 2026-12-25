@@ -21,6 +21,7 @@ p.add_argument("n", type=int)
 p.add_argument("how")
 p.add_argument("--rank", type=int, default=0)
 p.add_argument("--coils", type=int, default=4)
+p.add_argument("--half", action="store_true", help="the function in bfloat16")
 p.add_argument("--sweep", action="store_true")
 p.add_argument("--threads", default="128,192,256,320,384,512", help="for the sweep")
 p.add_argument(
@@ -44,6 +45,8 @@ E = mr.Sense(maps, traj=traj, toeplitz=name, **more)
 f = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
 f._splits = {"": 0, "2": 1, "4": 2, "8": 3}[units]
 f._stream_pairs = a.how == "pairs~"
+if a.half:
+    f.storage = torch.bfloat16
 N = E.N
 for _ in range(3):
     N(x)
