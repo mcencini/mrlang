@@ -28,8 +28,8 @@ CASES = {
     "its adjoint": ("hand", "generated"),
     "one shot, normal": ("whole", "columns"),
     "one shot of random lines, normal": ("whole", "columns"),
-    "three shots, normal": ("hand", "whole", "columns"),
-    "three shots of random lines, normal": ("hand", "whole", "columns"),
+    "three shots, normal": ("hand", "shots", "whole", "columns"),
+    "three shots of random lines, normal": ("hand", "shots", "whole", "columns"),
 }
 
 
@@ -73,7 +73,7 @@ def one(case, way, device, coils, repeats):
         A = T if case == "rotation" else C @ T
         if "adjoint" in case:
             x, A = C(image), A.H
-    elif way == "hand":
+    elif way in ("hand", "shots"):  # "shots": what `ShotSense` chooses itself
         A = mr.ShotSense(maps, masks, VOXEL).posed(turns, shifts).N
     else:
         parts = [mr.Sense(maps, mask=m[:, :, None].float()).N for m in masks]
@@ -114,6 +114,8 @@ def main():
         for way in ways:
             columns = {"columns": "1", "whole": "0"}.get(way)
             env = {**os.environ, **({"MRLANG_COLUMNS": columns} if columns else {})}
+            if way in ("hand", "shots"):
+                env["MRLANG_SHOTS_BY_HAND"] = "1" if way == "hand" else ""
             again = [sys.executable, __file__, "--case", case, "--way", way]
             again += ["--device", args.device, "--coils", str(args.coils)]
             again += ["--repeats", str(args.repeats)]
