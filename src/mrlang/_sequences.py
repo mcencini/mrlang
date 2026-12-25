@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 import torch
 
 from ._adjoint import signal
+from ._autograd import recorded
 from ._epg import (
     DRIVEN,
     NOT_ANALYTIC,
@@ -541,6 +542,7 @@ class SequenceModel(NonlinearOperator):
                     f"a basis of shape {tuple(basis.shape)} for {samples} samples"
                 )
         self.basis = None if basis is None else _transposed(basis)
+        self._given_basis = basis  # may be learned
         self.rows = samples if basis is None else basis.shape[0]
         self.ishape = (len(self.unknown) + 1, *self.shape)
         self.oshape = (self.rows, *self.shape)
@@ -624,6 +626,23 @@ class SequenceModel(NonlinearOperator):
         return {**out, "amplitude": x[-1]}
 
     # -- simulation ---------------------------------------------------------------
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        """The signal.  PyTorch also differentiates it by what the operator was
+        given: known maps, transmit fields, the basis, the sequence's numbers."""
+        learned = *self.known.values(), *self._driven.values(), self._phase
+        learned = recorded(*learned, self._given_basis)
+        if not (learned or torch.is_grad_enabled() and self.sequence._designed):
+            return super().__call__(x)
+        self._check(x)
+        maps = {**self.known, **self._driven, **self.split(x)}
+        amplitude = maps.pop("amplitude")
+        y = signal(self.sequence, self.sequence._tissue(maps, self.shape, x.device))
+        if self._given_basis is not None:
+            y = self._given_basis.conj().to(x.device, y.dtype) @ y
+        if self._phase is not None:
+            amplitude = amplitude * self._phase
+        return y.reshape(self.oshape) * amplitude
 
     def _known(self, device: torch.device) -> dict[str, torch.Tensor]:
         if device not in self._on:

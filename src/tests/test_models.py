@@ -2359,3 +2359,42 @@ def test_what_repeats_in_a_train_is_found():
     assert half[1:] in ((6, 79, 2), (6, 80, 2)) and 120 <= half[0] <= 122
     assert _period(_balanced(60, flip=lambda i: 0.2 + 0.01 * i).tables) is None
     assert _period(_balanced(8).tables) is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["T2", "B1", "transmit", "basis", "flips"])
+def test_gradients_by_what_an_operator_was_given(name, device):
+    """Known maps, a transmit field, the basis and the sequence, against
+    differences; and the signal is the one without a gradient."""
+    voxels, g = 3, gen(4)
+    given = {
+        "T2": torch.tensor([60.0, 90.0, 120.0]),
+        "B1": torch.tensor([0.8, 1.0, 1.1]),
+        "transmit": 1
+        + 0.2 * torch.randn(1, voxels, dtype=torch.complex64, generator=g),
+        "basis": torch.randn(4, 20, dtype=torch.complex64, generator=g),
+        "flips": torch.linspace(10, 60, 20),
+    }
+    given = {k: v.to(device) for k, v in given.items()}
+    x = torch.tensor([[800.0] * voxels, [1.0 + 0.5j] * voxels], device=device)
+    v = torch.randn(4, voxels, dtype=torch.complex64, generator=gen(5)).to(device)
+
+    def loss(**changed):
+        now = given | changed
+        known = {"T2": now["T2"], "B1": now["B1"]}
+        if name == "transmit":
+            known["transmit"] = now["transmit"]
+        M = mr.MRF(now["flips"], 12.0, TI=20.0).operator(
+            (voxels,), "T1", known=known, basis=now["basis"]
+        )
+        return (v.conj() * M(x)).sum().real
+
+    leaf = given[name].clone().requires_grad_()
+    out = loss(**{name: leaf})
+    assert rel(out.detach(), loss()) < 1e-5
+    (grad,) = torch.autograd.grad(out, leaf)
+    d = torch.randn_like(leaf) * (given[name].abs().mean() if name != "basis" else 1)
+    h = 1e-2
+    want = loss(**{name: given[name] + h * d}) - loss(**{name: given[name] - h * d})
+    got = (grad.conj() * d).sum().real
+    assert float(abs(got - want / (2 * h))) < 2e-2 * float(grad.norm() * d.norm())

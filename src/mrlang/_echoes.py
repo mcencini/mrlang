@@ -9,8 +9,9 @@ from collections.abc import Mapping, Sequence
 import torch
 
 from ._joint import SmoothUnknown
-from ._linop import LinearOperator, Mix, RealPart
+from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._samples import Factors
 
 #: The proton gyromagnetic ratio over 2 pi, in Hz/T.
 GAMMA_BAR_HZ_PER_T = 42.57747892e6
@@ -114,17 +115,22 @@ class MultiEcho(NonlinearOperator):
         names = ["R2", "R2_fat"][: self._decays] + ["field"] * bool(field)
         #: How many unknowns are real.
         self.reals = len(names)
-        self.names = (*names, "water", *(["fat"] if fat is not None else []))
-        scale = dict(scale or {})
-        if unknown := set(scale) - set(self.names):
-            raise ValueError(f"no map is called {', '.join(sorted(unknown))}")
-        self.scale = tuple(float(scale.get(n, 1.0)) for n in self.names)
+        self._called((*names, "water", *(["fat"] if fat is not None else [])), scale)
         self.ishape = (len(self.names), *spatial)
         self.oshape = (count if basis is None else basis.shape[0], *spatial)
         self._field = names.index("field") if field else None
+        self._smoothed(smooth)
+
+    def _called(self, names: tuple, scale: Mapping[str, float] | None) -> None:
+        self.names, scale = names, dict(scale or {})
+        if unknown := set(scale) - set(self.names):
+            raise ValueError(f"no map is called {', '.join(sorted(unknown))}")
+        self.scale = tuple(float(scale.get(n, 1.0)) for n in self.names)
+
+    def _smoothed(self, smooth: tuple[float, float] | None) -> None:
         self._smooth = None
         if smooth is not None:
-            if not field:
+            if self._field is None:
                 raise ValueError("only the field is smooth, and there is none")
             self._smooth = SmoothUnknown(self.ishape, self._field, *smooth)
 
@@ -233,3 +239,141 @@ class MultiEcho(NonlinearOperator):
 
     def __repr__(self) -> str:
         return f"MultiEcho({len(self.times)} times, {', '.join(self.names)})"
+
+
+class InversionMultiEcho(MultiEcho):
+    """Echo trains at ``inversions`` seconds after an inversion, read by small
+    pulses: what :class:`LookLocker` gives for water, and for fat, in the place
+    of the amplitudes of :class:`MultiEcho`::
+
+        W(TI) = Mss - (Mss + M0) exp(-TI R1*)
+
+    To ``(inversions * times, *spatial)``, the echoes of one inversion time
+    after the other.  ``names``, the real ones first: ``field``, ``R2`` (R2*),
+    shared by water and fat, ``R1s``, ``R1s_fat``, then ``Mss``, ``M0``,
+    ``Mss_fat``, ``M0_fat``.  The other arguments are those of
+    :class:`MultiEcho`; :meth:`T1` gives the relaxation times.  (BART
+    ``src/moba/meco.c``, ``moba -D``.)
+
+    The derivative holds a complex number for every image and unknown.  With
+    unknown coils and an encoding for every image, a fit holds none of it and
+    not the images either: only the decays between echoes and after the
+    inversion that both are products of (``_made_of``).
+    """
+
+    def __init__(
+        self,
+        inversions: torch.Tensor | Sequence[float],
+        times: torch.Tensor | Sequence[float],
+        spatial: Sequence[int],
+        *,
+        fat: torch.Tensor | None = None,
+        field: bool = True,
+        scale: Mapping[str, float] | None = None,
+        smooth: tuple[float, float] | None = None,
+    ) -> None:
+        super().__init__(times, spatial, fat=fat, field=field)
+        self.inversions = torch.as_tensor(inversions, dtype=torch.float32).reshape(-1)
+        tissues = [""] if fat is None else ["", "_fat"]
+        reals = ["field"] * bool(field) + ["R2"] + [f"R1s{t}" for t in tissues]
+        amplitudes = [f"{name}{t}" for t in tissues for name in ("Mss", "M0")]
+        self.reals, self._r2 = len(reals), int(field)
+        self._field = 0 if field else None
+        self._called((*reals, *amplitudes), scale)
+        self.ishape = (len(self.names), *spatial)
+        self.oshape = (len(self.inversions) * len(self.times), *spatial)
+        self._smoothed(smooth)
+
+    def T1(self, x: torch.Tensor, delay: float = 0.0) -> dict[str, torch.Tensor]:
+        """T1 of water, ``"T1"``, and of fat, ``"T1_fat"``: ``M0 / (Mss R1*) +
+        2 delay``, zero where that is not finite."""
+        maps, out = self.split(x), {}
+        for t in ("",) if self.fat is None else ("", "_fat"):
+            T1 = maps[f"M0{t}"].abs() / (maps[f"Mss{t}"].abs() * maps[f"R1s{t}"].abs())
+            out[f"T1{t}"] = torch.where(T1.isfinite(), T1 + 2 * delay, 0.0)
+        return out
+
+    def _run(self, x: torch.Tensor, w: torch.Tensor | None, bare: bool):
+        p, r, scale = self._maps(x), self.reals, self.scale
+        y = torch.zeros(self.oshape, dtype=torch.complex64, device=x.device)
+        tissues = 1 if self.fat is None else 2
+        first = r - tissues  # of the R1*
+        fat = None if self.fat is None else self.fat.tolist()
+        count = len(self.times)
+        for t, s in enumerate(self.times.tolist()):
+            echo = torch.exp(-s * p[self._r2].real)
+            if self._field is not None:
+                echo = torch.polar(echo, p[self._field].real * (2 * math.pi * s))
+            for i, after in enumerate(self.inversions.tolist()):
+                at, image = i * count + t, y[i * count + t]
+                for j in range(tissues):
+                    by = echo if j == 0 else echo * fat[t]
+                    decay = torch.exp(-after * p[first + j].real)
+                    steady, start = p[r + 2 * j], p[r + 2 * j + 1]
+                    image += by * (steady - (steady + start) * decay)
+                    if w is None:
+                        continue
+                    k = r + 2 * j
+                    slope = after * scale[first + j] * decay * (steady + start)
+                    w[at, first + j] = by * slope
+                    w[at, k] = scale[k] * by * (1 - decay)
+                    w[at, k + 1] = -scale[k + 1] * by * decay
+                if w is not None:
+                    w[at, self._r2] = (-s * scale[self._r2]) * image
+                    if self._field is not None:
+                        f = self._field
+                        w[at, f] = (2j * math.pi * s * scale[f]) * image
+        return y, p
+
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        return self._derivative(x, False)
+
+    def _made_of(self, x: torch.Tensor) -> tuple[Factors, LinearOperator]:
+        """The signal and its derivative without an array over all images, and
+        what follows it, the same for every image (``FrameByFrame``)."""
+        x = x.detach()
+        p, r, scale = self._maps(x), self.reals, self.scale
+        tissues = 1 if self.fat is None else 2
+        first, times = r - tissues, self.times.tolist()
+        after = self.inversions.tolist()
+        shape, field = p.shape[1:], self._field
+        L = p.new_empty((len(times), *shape))
+        for t, s in enumerate(times):
+            turn = torch.zeros_like(p[0].real) if field is None else p[field].real
+            torch.polar(
+                torch.exp(-s * p[self._r2].real), 2 * math.pi * s * turn, out=L[t]
+            )
+        D = p.real.new_empty((len(after), tissues, *shape))
+        for i, s in enumerate(after):
+            torch.exp(-s * p[first:r].real, out=D[i])
+        # Of the unknowns for each image: a + b D, the first ones the signal's.
+        a = torch.zeros((len(after), len(times), len(p)), dtype=torch.complex64)
+        b = torch.zeros_like(a)
+        t, TI = self.times, self.inversions[:, None]
+        a[:, :, self._r2] = -t * scale[self._r2]
+        if field is not None:
+            a[:, :, field] = 2j * math.pi * t * scale[field]
+        for j in range(tissues):
+            by, k = 1.0 if j == 0 else self.fat.cpu(), r + 2 * j
+            b[:, :, first + j] = TI * scale[first + j] * by
+            a[:, :, k], b[:, :, k] = scale[k] * by, -scale[k] * by
+            b[:, :, k + 1] = -scale[k + 1] * by
+        at = torch.cartesian_prod(*(torch.arange(len(v)) for v in (after, times))).flip(
+            1
+        )
+        slot = [0] * first + list(range(tissues))
+        slot += [j for j in range(tissues) for _ in range(2)]
+        by = torch.tensor(scale, device=x.device).reshape(-1, *(1,) * len(shape))
+        w = Factors(L, D, p / by, a.flatten(0, 1), b.flatten(0, 1), at, slot, first, r)
+        # The derivatives by R1* have the amplitude of their tissue.
+        amplitude = torch.ones_like(p)
+        for j in range(tissues):
+            amplitude[first + j] = p[r + 2 * j] + p[r + 2 * j + 1]
+        real = Diagonal(amplitude) @ RealPart(self.ishape, r)
+        return w, real if self._smooth is None else real @ self._smooth
+
+    def __repr__(self) -> str:
+        return (
+            f"InversionMultiEcho({len(self.inversions)} x {len(self.times)} times, "
+            f"{', '.join(self.names)})"
+        )

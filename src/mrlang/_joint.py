@@ -27,7 +27,7 @@ from ._algebra import _Block, hstack
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._runtime import series_library
-from ._samples import FewSamples, Seen
+from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
 
 
@@ -128,6 +128,93 @@ class LookLocker(NonlinearOperator):
 
     def __repr__(self) -> str:
         return f"LookLocker({len(self.times)} times)"
+
+
+class LookLockerT1(LookLocker):
+    """:class:`LookLocker` in the relaxation rate itself and what the readout
+    adds to it: ``M0 (q - (1 + q) exp(-t R1*))`` with ``R1* = R1 + R1'`` and
+    ``q = R1 / R1*``.  (Roeloffs et al., Int J Imaging Syst Technol 2016;
+    BART ``src/moba/T1phyfun.c``, ``moba -P``.)
+
+    From ``(3, *spatial)``, the maps ``R1'``, ``R1`` (real, in 1/s) and ``M0``.
+    The first counts from its value ``-log(cos(flip)) / tr`` for the nominal
+    ``flip`` angle in radians, in units of ``scale``.  It follows the flip angle
+    and is smooth, ``M @ mr.SmoothUnknown(M.ishape, 0)``; :meth:`flip` gives
+    that angle.  ``basis`` as in :class:`LookLocker`."""
+
+    def __init__(
+        self,
+        times: torch.Tensor | Sequence[float],
+        spatial: Sequence[int],
+        *,
+        tr: float,
+        flip: float,
+        scale: float = 1.0,
+        basis: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__(times, spatial, basis)
+        self.tr, self.scale = float(tr), float(scale)
+        self.nominal = -math.log(math.cos(flip)) / self.tr
+
+    def _rates(self, x: torch.Tensor):
+        """``R1``, ``1 / R1*`` and ``R1*``."""
+        R1 = x[1].real
+        R1s = R1 + self.nominal + self.scale * x[0].real
+        # Never on the voxels of a sound fit; BART's division has it, too.
+        return R1, R1s / (R1s * R1s + 1e-8), R1s
+
+    def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
+        R1, over, R1s = self._rates(x)
+        one, decay, _ = self._curves(R1s, False)
+        q = R1 * over
+        flat = one.reshape(-1, *(1,) * (x.dim() - 1))
+        return x[2] * (q * flat - (1 + q) * decay)
+
+    def _derivative(self, x: torch.Tensor, real: bool):
+        x = x.detach()
+        R1, over, R1s = self._rates(x)
+        one, decay, slope = self._curves(R1s, True)
+        q = R1 * over
+        M0 = 1.0 if real else x[2]
+        w = torch.empty(
+            (self.oshape[0], *self.ishape),
+            dtype=torch.bfloat16 if real else x.dtype,
+            device=x.device,
+        )
+        # By R1' at a fixed R1, by R1, and by M0; an image at a time.
+        y = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        for t, of_one in enumerate(one.tolist()):
+            signal = q * of_one - (1 + q) * decay[t]
+            risen = (of_one - decay[t]) * over
+            slow = slope[t].mul_(1 + q).sub_(risen * q)
+            w[t, 0] = self.scale * M0 * slow
+            w[t, 1] = M0 * slow.add_(risen)
+            w[t, 2] = signal
+            y[t] = x[2] * signal
+        R = RealPart(self.ishape, 2, x[2] if real else None)
+        return y, Mix(w, self.ishape) @ R
+
+    def _evaluate_and_linearize(self, x: torch.Tensor):
+        return self._derivative(x, False)
+
+    def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
+        # Real but for the amplitude, and in half precision.
+        return self._derivative(x, 1 <= len(self.ishape) - 1 <= 3)
+
+    def T1(self, x: torch.Tensor, delay: float = 0.0, threshold: float = 0.0):
+        """``1 / R1 + delay`` where ``|M0|`` reaches ``threshold``, zero
+        elsewhere."""
+        T1 = 1 / x[1].real + delay
+        return torch.where((x[2].abs() < threshold) | ~T1.isfinite(), 0.0, T1)
+
+    def flip(self, x: torch.Tensor) -> torch.Tensor:
+        """The flip angle in radians, from the maps ``x`` themselves (after the
+        ``SmoothUnknown``).  (BART ``src/moba/recon.c``.)"""
+        added = (self.nominal + self.scale * x[0].real).clamp_min(0)
+        return torch.arccos(torch.exp(-self.tr * added))
+
+    def __repr__(self) -> str:
+        return f"LookLockerT1({len(self.times)} times)"
 
 
 def SmoothMaps(  # noqa: N802
@@ -414,16 +501,21 @@ class FrameByFrame:
         """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the
         model's derivative is not a matrix per voxel."""
         p, S = self.G.split(x)
-        s, J = self.G.model._approximate(p, None)
-        factors = J._factors()
-        if len(factors) < 2 or type(factors[0]) is not Mix:
-            return None
-        # What follows the matrices is the same for every image.
-        w, real = factors[0].weights, functools.reduce(operator.matmul, factors[1:])
-        if w.shape != (*s.shape[:1], *p.shape):
-            return None
+        model, s = self.G.model, None
+        if hasattr(model, "_made_of") and Factors.serves(p.device.type):
+            w, real = model._made_of(p)
+        else:
+            s, J = model._approximate(p, None)
+            factors = J._factors()
+            if len(factors) < 2 or type(factors[0]) is not Mix:
+                return None
+            # What follows the matrices is the same for every image.
+            w = factors[0].weights
+            real = functools.reduce(operator.matmul, factors[1:])
+            if w.shape != (*s.shape[:1], *p.shape):
+                return None
         normal = _FramedNormal(self, S, s, w, real)
-        out = torch.zeros(self.wide, dtype=s.dtype, device=s.device)
+        out = torch.zeros(self.wide, dtype=p.dtype, device=p.device)
         if self.few is not None:
             z = torch.zeros_like(out)
             z[normal.maps :] = S
@@ -445,7 +537,13 @@ class FrameByFrame:
                 normal.pass_(t, 1, 1.0, True, r, out)
             return normal.after(out, None), normal
         for t, count, scale, N in self.groups():
-            images = S[:, None] * s[t : t + count]
+            if s is not None:
+                images = S[:, None] * s[t : t + count]
+            else:  # a step from no maps to the maps themselves is the images
+                z = torch.zeros_like(out)
+                z[normal.maps :] = S
+                images = p.new_empty((len(S), count, *S.shape[1:]))
+                normal.pass_(t, count, 1.0, False, z, images)
             r = N(images.reshape(N.ishape)).reshape(images.shape).mul_(-scale)
             for i, (a, A) in enumerate(self.terms[t : t + count]):
                 r[:, i].add_(A.H(self.y[:, t + i].contiguous()), alpha=a)
@@ -460,11 +558,15 @@ class _FramedNormal(LinearOperator):
     _label = "some images at a time"
 
     def __init__(self, step: FrameByFrame, S, s, w, real: LinearOperator) -> None:
-        self.S, self.s, self.w = (v.resolve_conj().contiguous() for v in (S, s, w))
+        self.S, self.s, self.w = S.resolve_conj().contiguous(), s, w
+        self.images = step.G.oshape[1]
+        if s is not None:
+            self.s, self.w = (v.resolve_conj().contiguous() for v in (s, w))
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
         self.few = step.few
-        self.fused = None if self.few else step.fused(self.w, self.s, self.S)
+        known = s is None or self.few
+        self.fused = None if known else step.fused(self.w, self.s, self.S)
         self.groups = [] if self.few or self.fused else step.groups()
         self.ishape = self.oshape = step.shape
 
@@ -474,12 +576,17 @@ class _FramedNormal(LinearOperator):
 
     def _seen(self, t: int, count: int, factor: float, gather: bool) -> Seen:
         coils, voxels = self.S.shape[0], self.S[0].numel()
-        at = [self.S.data_ptr(), self.s[t:].data_ptr(), self.w[t:].data_ptr()]
-        real = not self.w.is_complex()
+        if self.s is None:
+            product = self.w.of(t)
+            at = [self.S.data_ptr(), None, ctypes.addressof(product)]
+            real = Factors.REAL
+        else:
+            at = [self.S.data_ptr(), self.s[t:].data_ptr(), self.w[t:].data_ptr()]
+            real = not self.w.is_complex()
         return Seen(*at, factor, self.maps, coils, count, voxels, real, gather)
 
     def seen_all(self) -> Seen:
-        return self._seen(0, len(self.s), 1.0, False)
+        return self._seen(0, self.images, 1.0, False)
 
     def _library(self) -> tuple:
         """The pass over the voxels, and what follows its arguments."""
