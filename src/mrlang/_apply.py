@@ -621,7 +621,7 @@ def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
         return None
     if out is not None and (out.dtype != x.dtype or out.device != device):
         out = None
-    if device.type != "cuda" or torch.cuda.current_device() == device.index:
+    if device.type != "cuda" or _call.current_card() == device.index:
         return launch.run(x, out, spend, add and out is not None)
     with torch.cuda.device(device):
         return launch.run(x, out, spend, add and out is not None)
