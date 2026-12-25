@@ -76,6 +76,22 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
 
   The memory is the same. So 128, 320 and 384 have kernels of their own. More lengths cost more than
   they gain: with 192 and with a matrix across coefficients the library grew by 5 MB, packed.
+- **Factors 9, 15, 21 and 25 as two stages** (`MRLANG_LINES_ONCE`). Done at once they need the
+  kernel for all factors, which keeps values in memory for want of registers. 8 coils, ms, the same
+  memory; the volumes are zero-filled, rank 4, 2 coils:
+
+  | slices | planes, at once | passes, at once | planes, two stages | passes, two stages |
+  |---|---|---|---|---|
+  | 256 x 144^2 | 12.2 | 7.3 | 4.6 | 6.7 |
+  | 256 x 200^2 | 30.2 | 18.7 | 8.9 | 12.5 |
+  | 256 x 240^2 | 33.8 | 20.0 | 11.8 | 18.6 |
+  | 128 x 288^2 | 21.5 | 14.2 | 9.5 | 13.0 |
+  | 96 x 336^2 | 25.9 | 16.0 | 8.4 | 14.3 |
+  | 64 x 400^2 | 33.3 | 18.0 | 10.4 | 14.1 |
+  | volume 120^3 | | 11.2 | | 9.4 |
+  | volume 144^3 | | 17.5 | | 15.8 |
+
+  27 and 45 (216, 360, 432) still have a stage of 9: 96 x 360^2 takes 19.4 either way.
 - **The y and x axes of a 3-D volume** in one trip, plane after plane between the passes along z:
   by hand, one coil, ms, for today's three passes: rank 4 192^3 16.0 for 11.4 and 256^3 39.8 for 25.4,
   rank 1 192^3 2.13 for 2.62 and 256^3 6.37 for 5.67. At rank 4 it is slower even without the
