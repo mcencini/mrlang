@@ -48,11 +48,11 @@ def encoding(device):
     return mr.Sampling(mask.float(), C.oshape) @ mr.FFT(C.oshape, axes=(-3, -2, -1)) @ C
 
 
-def trained(block, device, patch=6, drop=0.0, scans=1, **how):
+def trained(block, device, patch=6, drop=0.0, scans=1, batch="auto", **how):
     """The loss's gradients, how often the network ran, and the denoiser."""
     torch.manual_seed(0)
     net = Net(drop).to(device)
-    D = mr.Denoiser(net, patch, device=device, dtype=None, seed=3)
+    D = mr.Denoiser(net, patch, device=device, dtype=None, seed=3, batch=batch)
     A = encoding(device)
     model = mr.Unrolled(block(mr.priors.ImplicitPrior(D)), 3, **how)
     b = A.N(cplx(N, N, N, seed=4).to(device))
@@ -73,11 +73,12 @@ def test_what_is_kept_changes_no_gradient(device, block, patch):
     assert cost > 0 and inside > 0
     seen = []
     for memory in (None, 40 * N**3 * 8 + 5 * cost + inside, "2G"):
-        grads, ran, _ = trained(block, device, patch, memory=memory)
+        for batch in ("auto", 1):
+            grads, ran, _ = trained(block, device, patch, batch=batch, memory=memory)
+            for a, b in zip(grads, want, strict=True):
+                assert rel(a, b) < 1e-5
         seen.append(ran)
-        for a, b in zip(grads, want, strict=True):
-            assert rel(a, b) < 1e-5
-    if device == "cpu":  # one patch a pass there
+    if device == "cpu":  # one patch a pass
         # ADMM's network after the last solve is not run; FISTA's first image is zero.
         places = (N // patch + (N % patch > 0)) ** 3 if patch else 1
         calls = (2 if block is mr.ADMMBlock else 3) * places

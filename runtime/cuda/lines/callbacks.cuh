@@ -35,7 +35,7 @@
 #define MRLANG_LINES_IMAGE_BYTES 0
 #endif
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* What the callbacks read, on the card. */
 template <class Run>

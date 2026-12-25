@@ -16,7 +16,7 @@
 
 #include "lines.cuh"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 #ifndef MRLANG_LINES_LIBRARY
 

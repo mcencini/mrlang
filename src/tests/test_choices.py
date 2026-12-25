@@ -9,7 +9,7 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _counts, _host, _wisdom
+from mrlang import _choices, _counts, _host, _runtime, _wisdom
 from mrlang._linop import FFT, Coils, Diagonal, Pad, Sampling, _Compose
 
 HOST = torch.device("cpu")
@@ -220,6 +220,12 @@ def test_what_a_processor_goes_over(monkeypatch):
     # and there is nothing to choose or to time.
     one = _choices._items(1, 1, 1, (256, 256), False, HOST, _choices._spread)
     assert _host.lines(one, 4) == _host.plain(one, 4)
+    # Images beyond a core's cache go a coil a thread as well, into one sum, also
+    # where a thread or two have none; a single one is the plain kernel's.
+    for coils, apart in ((8, True), (5, True), (2, True), (1, False)):
+        large = _choices._items(coils, 1, 4, (512, 512), False, HOST, _choices._spread)
+        assert (_host.lines(large, 4) != _host.plain(large, 4)) == apart
+        assert not apart or len(_host.lines(large, 4)) == 1
     never = lambda: pytest.fail("not to be tried")  # noqa: E731
     monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
     assert _choices.kernel_of(one, "form", never, HOST, ("plain", "lines")) == "plain"
@@ -240,7 +246,10 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     # Far apart: the formula is enough.  Close: they run, and the formula's
     # favourite loses.
     assert pick({"a": 0.1, "b": 0.3}, never) == "a"
+    back = []
+    monkeypatch.setattr(_runtime, "release_scratch", back.append)
     assert pick({"a": 0.1, "b": 0.11}) == "b"
+    assert back == [HOST, HOST]  # what each one tried would have kept
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
     assert pick({"a": 0.1, "b": 0.11}, never) == "b"
     (entry,) = json.loads((tmp_path / "w.json").read_text())["winners"].values()

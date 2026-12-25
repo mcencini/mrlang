@@ -8,7 +8,7 @@
 
 #include "transform.h"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 inline std::vector<cplx> table_of(unsigned P)
 {

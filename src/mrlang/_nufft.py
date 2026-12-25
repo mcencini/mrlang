@@ -386,9 +386,11 @@ class _Crossing:
         solve = _stream.alone(device) if two else None
         count = _opened(host, device, st, solve is not None) if two else 1
         if "slots" not in st or (st.get("lent") and len(st["slots"]) < count):
-            st["slots"] = [
+            # Another beside the one there is: the kernels that read that one keep it.
+            slots = st.get("slots", [])
+            st["slots"] = slots + [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(count)
+                for _ in range(count - len(slots))
             ]
             if count > 1 and st.get("lent"):
                 solve.lent.append(lambda: (st.pop("slots", None), st.pop("terms", 0)))
@@ -724,10 +726,16 @@ def _opened(host: torch.Tensor, device: torch.device, state: dict, alone: bool) 
 
 
 def _to_come(host: torch.Tensor, device: torch.device, state: dict, alone: bool) -> int:
-    """The bytes on a card that the units in ``host`` will take when first used."""
+    """The bytes on a card that the units in ``host`` will take when first used.  Of a
+    budget set by hand they take those of the slots that are there already too: only
+    what is free is less by them."""
+    from . import _stream
+
     if device.type != "cuda":
         return 0
-    more = _opened(host, device, state, alone) - len(state.get("slots", ()))
+    more = _opened(host, device, state, alone)
+    if not _stream.by_hand(device):
+        more -= len(state.get("slots", ()))
     return max(more, 0) * host[0].numel() * host.element_size()
 
 
@@ -973,6 +981,13 @@ class NUFFT(LinearOperator):
         memory does (docs/design/ownership.md)."""
         if "_stack_plane" in self.__dict__:  # a full stack: mr.Sense
             return self._stack_plane._toeplitz()
+        if (
+            self.basis is not None
+            and len(self.basis) == 1
+            and len(self.spatial) == 3
+            and self.traj.device.type == "cuda"
+        ):
+            return self._of_one_coefficient()._toeplitz()
         key = self._samples_key()
         if key is not None:
             found = _FUNCTIONS.get(key)
@@ -1091,6 +1106,28 @@ class NUFFT(LinearOperator):
         image along some axes."""
         settings = _psf_settings(self, tight)
         return _Points(self.traj, grid, *settings, span=self.spatial)
+
+    def _of_one_coefficient(self) -> NUFFT:
+        """With a basis of one row: the transform without a basis that has the
+        same A^H A, the samples weighted by the row's magnitudes.  Its function
+        is a real number at each frequency, not a matrix of one entry, whose
+        kernels hold as many scratch volumes and lines a block as any matrix's
+        (A40, 192^3, 4 coils: 35.0 ms and 1174 MiB, 22.8 and 1120 without).
+        On a processor both take the same time."""
+        row = self.basis[0].abs()
+        row = row.reshape(*row.shape, *(1,) * (len(self.samples) - row.dim()))
+        other = object.__new__(NUFFT)
+        other.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        other.basis = None
+        other.batch = (*self.batch, 1)
+        other.oshape = (*other.batch, *self.samples)
+        kept = self._scale if self.weights is None else self.weights
+        other.weights = (kept * row).expand(self.samples).to(torch.complex64)
+        other.weights = other.weights.contiguous()
+        other._scale = None
+        return other
 
     def _toeplitz_made(self) -> LinearOperator:
         ndim = len(self.spatial)
@@ -1653,7 +1690,9 @@ class NUFFT(LinearOperator):
         lead = math.prod(self.ishape[: len(self.ishape) - len(n)])
         long = _line_lengths(n, device, whole)
         narrow = self._narrow(math.prod(long)) is torch.bfloat16
-        pairs = real and not any(whole) and _paired.takes(n, rank)
+        # Of several coefficients the generated kernels take the same units in the same
+        # time and memory (A40, 192^3 and 256^3: docs/design/rules-in-mlir.md).
+        pairs = real and rank == 1 and not any(whole) and _paired.takes(n, rank)
         by_hand = self._stream_sets is not None
         if self._stream_pairs is not None and pairs:
             has, by_hand = ["pairs"], True

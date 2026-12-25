@@ -62,6 +62,14 @@ CASES = [
     ((3, 20, 24, 18, 5), (-4, -3, -2)),
     ((2, 32, 36, 30, 6), (-4, -3, -2)),
     ((60, 50, 96), (-3, -2)),
+    # A prime factor from 17 on, which has passes of its own: more lines than a
+    # register holds and fewer, two such factors, beside another axis.
+    ((3, 40, 496), (-1,)),
+    ((2, 3, 310), (-1,)),
+    ((124, 37), (-2,)),
+    ((3, 323, 21), (-2,)),
+    ((2, 31, 48, 5), (-3, -2)),
+    ((1, 496), (-1,)),
 ]
 
 

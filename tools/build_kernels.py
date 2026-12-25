@@ -427,13 +427,15 @@ def catalog() -> list[mr.LinearOperator]:
     # (simultaneous multislice) the sets are added after it.
     for ndim in (2, 3):
         small = (2,) * ndim
+        image = (2, *small)
+        row = _encodings._row(c(2, *small), image)
         for mask in (None, r(*small)):
             A = mr.Sense(c(2, 2, *small), mask=mask, sets=True)
             ops.extend([A, A.H, A.N])
             for storage in (None, torch.bfloat16):
-                A = _encodings._slices(
-                    c(2, 2, *small), (2, *small), mask, c(2, *small), storage
-                )
+                # The mask apart: a user's goes into the phases unless its
+                # gradient is asked for, or segments keep their own row.
+                A = _encodings._slices(c(2, 2, *small), image, mask, None, storage, row)
                 ops.extend([A, A.H, A.N])
             # The sets with a basis: image (sets, coefficients, *spatial).
             for basis in (r(2, 2), c(2, 2)):
@@ -708,6 +710,34 @@ def catalog() -> list[mr.LinearOperator]:
             ops.append(_columned((2, 2, 2), storage, matrix))
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
+    ops += _folded_kernels()
+    return ops
+
+
+def _folded_kernels() -> list[mr.LinearOperator]:
+    """Short transforms along the two outer axes of a volume between maps that the
+    kernel makes of k-space kernels (runtime/cuda/lines/made.cuh)."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._linop import _product
+
+    ops: list[mr.LinearOperator] = []
+    for n in (8, 6):
+        C = mr.Coils(c(2, n, n, n), (n, n, n))
+        M = Made(CoilKernels(c(2, 2, 2, 2), (n, n, n)))
+        S = mr.Diagonal(r(n, n, n))
+        for op in _lattice.forms(C, 3):
+            inner = op._factors()[1:-1]
+            if len(op.ishape) != 3 or len(op.oshape) != 3:
+                continue
+            ffts = [f.axes for f in inner if type(f) is mr.FFT]
+            folds = [f for f in inner if type(f) is _lattice.Fold]
+            # One pass over the image, and nothing along the readout.
+            if any(f.axis + f.phases.dim() > 3 for f in folds):
+                continue
+            if ffts not in ([], [(1,)], [(2,)]):
+                continue
+            N = _product([M.H, *inner, M])
+            ops += [N, S @ N @ S]
     return ops
 
 

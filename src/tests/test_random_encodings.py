@@ -7,6 +7,10 @@ long run, and one case again::
 
     python test_random_encodings.py 0 20000
     python test_random_encodings.py 1234
+
+and the gradients by all its arrays, likewise::
+
+    python test_random_encodings.py gradients 0 2000
 """
 
 import collections
@@ -279,21 +283,21 @@ def draw(seed):
     return at, a
 
 
-def made(at, a):
-    """mrlang's operator of a case."""
-    one = {
-        k: (v.to(torch.complex64) if v.is_complex() else v.float())
-        for k, v in a.items()
-        if k not in ("basis", "positions")
-    }
-    basis = tuple(
-        (
-            None
-            if B is None
-            else B.to(torch.complex64 if B.is_complex() else torch.float32)
-        )
-        for B in a["basis"]
-    )
+def _single(v):
+    if v is None or not (v.is_complex() or v.is_floating_point()):
+        return v
+    return v.to(torch.complex64 if v.is_complex() else torch.float32)
+
+
+def in_single(a):
+    """The arrays of a case as mrlang takes them."""
+    one = {k: _single(v) for k, v in a.items() if k != "basis"}
+    return one | {"basis": tuple(map(_single, a["basis"]))}
+
+
+def made(at, one):
+    """mrlang's operator of a case, of arrays in single precision."""
+    basis = one["basis"]
     how = {}
     if basis:
         how["basis"] = basis[0] if at["single"] else basis
@@ -310,7 +314,7 @@ def made(at, a):
         if at["sets"]:
             how["sets"] = True
         if at["kind"] == "positions":
-            how["positions"] = a["positions"]
+            how["positions"] = one["positions"]
         if at["kind"] == "traj":
             how["toeplitz"] = at["toeplitz"]
             if at["fine"]:
@@ -350,6 +354,20 @@ def chosen(at, entries: int):
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
 
 
+def allowed(at):
+    close = EXACT
+    if at["kind"] == "traj":
+        close = FINE if at["fine"] else DEFAULT
+    return max(close, 2e-2) if at["half"] else close
+
+
+def enlarged(normal, v, lam):
+    """How much a solve enlarges what the operator is off by."""
+    for _ in range(8):
+        v = normal(v / v.norm().clamp_min(1e-30))
+    return max(1.0, float(v.norm()) / lam)
+
+
 def differences(seed):
     """How far each of the four is off, and what is allowed."""
     at, a = draw(seed)
@@ -361,14 +379,9 @@ def differences(seed):
     normal = lambda v: exact.adjoint(exact(v), v.shape)  # noqa: E731
     back, twice = exact.adjoint(e, x.shape), normal(x)
     lam = float(twice.norm() / x.norm()) + 1e-3
-    close = EXACT
-    if at["kind"] == "traj":
-        close = FINE if at["fine"] else DEFAULT
-    if at["half"]:
-        close = max(close, 2e-2)
-
+    close = allowed(at)
     with chosen(at, max(x.numel(), y.numel())):
-        A = made(at, a)
+        A = made(at, in_single(a))
         single = [t.to(torch.complex64) for t in (x, e, back)]
         got = {
             "forward": A(single[0]),
@@ -388,12 +401,109 @@ def differences(seed):
     for k, v in got.items():
         gap = (v.reshape(want[k].shape).to(torch.complex128) - want[k]).norm()
         off[k] = float(gap / typical[k].norm().clamp_min(1e-6))
-    if close != EXACT:  # a solve enlarges what the operator is off by
-        v = back
-        for _ in range(8):
-            v = normal(v / v.norm().clamp_min(1e-30))
-        off["solve"] /= max(1.0, float(v.norm()) / lam)
+    if close != EXACT:
+        off["solve"] /= enlarged(normal, back, lam)
     return off, close
+
+
+def leaves(a):
+    """The arrays of a case that may be learned, by name, and the case with them."""
+    found = {}
+
+    def leaf(name, v):
+        if v is None or not (v.is_complex() or v.is_floating_point()):
+            return v
+        found[name] = v.clone().requires_grad_()
+        return found[name]
+
+    new = {k: leaf(k, v) for k, v in a.items() if k != "basis"}
+    new["basis"] = [leaf(f"basis {i}", B) for i, B in enumerate(a["basis"])]
+    return found, new
+
+
+def gradients(seed):
+    """How far the gradients of the four are off, by every array of the case and by
+    what they are applied to, what is allowed, and what has none and says so."""
+    at, a = draw(seed)
+    g = torch.Generator().manual_seed(seed + 1)
+    cplx = lambda *s: torch.randn(*s, dtype=torch.complex128, generator=g)  # noqa: E731
+    x = cplx(*at["image"])
+    y = Written(at, a)(x)
+    e, w = cplx(*y.shape), cplx(*at["image"])
+    want_of, there = leaves(a)
+    exact = Written(at, there)
+
+    def by_all(out, w, given):
+        """Of ``Re <w, out>``, by the arrays and by ``given``."""
+        them = [*want_of.values(), given]
+        loss = (w.conj() * out).real.sum()
+        return torch.autograd.grad(loss, them, allow_unused=True, retain_graph=True)
+
+    def adjoint(y, x):  # recorded: Re <y, A x> by x, for arrays that are learned
+        x = x.detach().requires_grad_()
+        return torch.autograd.grad((y.conj() * exact(x)).real.sum(), x, create_graph=1)
+
+    zero = torch.zeros(at["image"], dtype=torch.complex128)
+    normal = lambda v: exact.adjoint(exact(v), v.shape).detach()  # noqa: E731
+    lam = float(normal(x).norm() / x.norm()) + 1e-3
+    x.requires_grad_()
+    e.requires_grad_()
+    want = {"forward": by_all(exact(x), e.detach(), x)}
+    want["adjoint"] = by_all(adjoint(e, zero)[0], w, e)
+    want["normal"] = by_all((adjoint(exact(x), zero)[0]), w, x)
+    solution, back = descents(normal, x.detach(), lam), descents(normal, w, lam)
+    # d(N + lam)^-1 b = (N + lam)^-1 (db - dN x)
+    held = -adjoint(exact(solution), zero)[0]
+    want["solve"] = (*by_all(held, back, x)[:-1], back)
+
+    close, more = allowed(at), 1.0
+    if close != EXACT:
+        more = enlarged(normal, w, lam)
+
+    got_of, one = leaves(in_single(a))
+    single = {k: t.detach().to(torch.complex64) for k, t in (("x", x), ("e", e))}
+    w1 = w.to(torch.complex64)
+    off, says = {}, {}
+    names = [*want_of, "given"]
+    with chosen(at, max(x.numel(), y.numel())):
+        for what, exactly in want.items():
+            for name, right in zip(names, exactly, strict=True):
+                # One array learned at a time: each is reported by itself.
+                for k, v in got_of.items():
+                    v.requires_grad_(k == name)
+                given = single["e" if what == "adjoint" else "x"].clone()
+                given.requires_grad_(name == "given")
+                leaf = given if name == "given" else got_of[name]
+                try:
+                    A = made(at, one)
+                    if what == "forward":
+                        out, by = A(given), single["e"]
+                    elif what == "adjoint":
+                        out, by = A.H(given.reshape(A.oshape)), w1
+                    elif what == "normal":
+                        out, by = A.N(given), w1
+                    else:
+                        out, by = mr.cg(A.N, given, lam=lam, iters=ITERS), w1
+                    loss = (by.reshape(out.shape).conj() * out).real.sum()
+                    got = torch.autograd.grad(loss, leaf, allow_unused=True)[0]
+                except (
+                    NotImplementedError,
+                    ValueError,
+                    TypeError,
+                    RuntimeError,
+                ) as err:
+                    says[what, name] = f"{type(err).__name__}: {err}"
+                    continue
+                right = torch.zeros_like(leaf) if right is None else right
+                got = torch.zeros_like(leaf) if got is None else got
+                gap = (got.to(right.dtype) - right).norm()
+                # Terms that cancel: no closer than a part of their own size.
+                size = (by.norm() * out.norm() / leaf.norm().clamp_min(1e-6)).detach()
+                size = max(float(right.norm()), 0.1 * float(size), 1e-6)
+                off[what, name] = float(gap) / size
+                if what == "solve":
+                    off[what, name] /= more
+    return off, close, says
 
 
 def said(seed):
@@ -423,6 +533,16 @@ def test_random_encodings_are_the_written_out_sum(some):
         except NotImplementedError:
             continue  # says that it does not exist
         assert max(off.values()) < close, (off, said(seed))
+
+
+@pytest.mark.parametrize("some", range(8))
+def test_gradients_of_random_encodings_are_the_written_out_sums(some):
+    """By every array an encoding is made of, or an error that says there is none."""
+    for seed in range(1000 + 10 * some, 1010 + 10 * some):
+        off, close, says = gradients(seed)
+        assert max(off.values()) < close, (off, said(seed))
+        for (_, name), why in says.items():
+            assert why.startswith("NotImplementedError"), (name, why, said(seed))
 
 
 # --- with priors ----------------------------------------------------------------------
@@ -487,7 +607,7 @@ def with_priors(seed):
 
     want = torch.stack([solve(normal, one) for one in b]) if stack else solve(normal, b)
     with chosen(at, b.numel()):
-        got = solve(made(at, a).N, b)
+        got = solve(made(at, in_single(a)).N, b)
     # A linear solve taken apart takes its steps for each part.
     close = 1e-1 if splits else 3e-4
     off = float((got - want).norm() / want.norm().clamp_min(1e-4))
@@ -578,8 +698,29 @@ def test_a_few_places_of_every_frame_go_by_its_own_pattern(
         torch.set_num_threads(before)
 
 
+def main_of_gradients(first, last=None):
+    wrong, none = collections.defaultdict(list), collections.defaultdict(list)
+    for seed in range(first, last or first + 1):
+        try:
+            off, close, says = gradients(seed)
+        except NotImplementedError:
+            continue
+        for k, v in off.items():
+            if not v < close:
+                wrong[k].append((seed, f"{v:.0e}"))
+        for (_, name), why in says.items():
+            none[name.split()[0], why[:120]].append(seed)
+    for k, v in wrong.items():
+        print(len(v), "wrong", *k, v[:8])
+    for k, v in none.items():
+        print(len(v), "says", *k, v[:4])
+
+
 def main():
-    given = [int(v) for v in sys.argv[1:]]
+    learned = "gradients" in sys.argv
+    given = [int(v) for v in sys.argv[1:] if v != "gradients"]
+    if learned:
+        return main_of_gradients(*given)
     if len(given) == 1:
         print(said(given[0]))
         print(differences(given[0]))

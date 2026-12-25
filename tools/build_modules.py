@@ -193,7 +193,7 @@ def paired(out: pathlib.Path, nvcc: str, cxx: str, finish) -> None:
         return
     mathdx_notices(mathdx, out)
     sizes = os.environ.get("MRLANG_PAIRED_SIZES", "32 192 256").split()
-    ranks = os.environ.get("MRLANG_PAIRED_RANKS", "1 4").split()
+    ranks = os.environ.get("MRLANG_PAIRED_RANKS", "1").split()
     archs = os.environ.get("MRLANG_PAIRED_ARCHS", "86 89").split()
     src = ROOT / "runtime" / "cuda" / "paired"
     toolkit = pathlib.Path(nvcc).resolve().parent.parent
