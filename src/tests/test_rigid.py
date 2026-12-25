@@ -258,21 +258,24 @@ def test_simultaneous_slices(device):
     assert len(A.N.shots[0]["group"]) == nz // 2 + 1
 
 
-@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
 @pytest.mark.parametrize("coil_frame", ["scanner", "object"])
-def test_derivatives_by_the_poses_of_shots(coil_frame, adjoint, device):
+def test_derivatives_by_the_poses_of_shots(coil_frame, way, device):
     E = mr.ShotSense(smooth_maps(device), masks(), VOXEL, coil_frame=coil_frame)
     turns, d = poses()
     x = smooth().to(device)
-    if adjoint:
+
+    def turned(A):
+        return {"forward": A, "adjoint": A.H, "normal": A.N}[way]
+
+    if way == "adjoint":
         x = E.posed()(x)
     dw = 0.1 * torch.randn(SHOTS, 3, dtype=torch.float64)
     de = torch.randn(SHOTS, 3, dtype=torch.float64)
     dx = 0.1 * cplx(*x.shape, seed=6).to(device)
 
     def seen(x, w, d):
-        A = E.posed(turns @ _turning(w), d)
-        return (A.H if adjoint else A)(x)
+        return turned(E.posed(turns @ _turning(w), d))(x)
 
     at = x, torch.zeros(SHOTS, 3, dtype=torch.float64), d
     leaves = [t.clone().requires_grad_() for t in at]
@@ -299,7 +302,7 @@ def test_derivatives_by_the_poses_of_shots(coil_frame, adjoint, device):
 
     def sheared(s):
         A = E._from_lines() @ E._still._posed(shears + s * rates, None)
-        return (A.H if adjoint else A)(x + s * dx)
+        return turned(A)(x + s * dx)
 
     numeric = (sheared(h) - sheared(-h)) / (2 * h)
     assert rel(_jvp(seen, at, (dx, dw, de)), numeric) < 1e-3
@@ -319,7 +322,16 @@ def test_image_and_poses_fitted_together(device):
     seen = J(a)
     loose = 1e-5 * float(seen.norm() * b.norm())
     assert abs(inner(b, seen) - inner(J.H(b), a)) < loose
+    assert rel(J.N(a), J.H(seen)) < 1e-5
+    held = E.joint(hold=True)
+    assert rel(held.linearize(x0).N(a), J.N(a)) < 1e-5
     x = mr.gauss_newton(F, y, x0, iters=12, cg_iters=30)
+    assert F._columns.before == 30 and held._columns.image is None
+    assert rel(mr.gauss_newton(held, y, x0, iters=12, cg_iters=30), x) < 1e-3
+    # By an image, the units follow the scale of the data.
+    scaled = [E.joint(like=c * x0[: F.size]).unit for c in (1, 1000)]
+    for one, other in zip(*scaled, strict=True):
+        assert one == pytest.approx(1000 * other, rel=1e-3)
     image, found, moves = F.split(x)
     assert (found - turns).abs().max() < 2e-3
     assert (moves - shifts).abs().max() < 2e-2
@@ -332,10 +344,68 @@ def test_priors_go_with_poses(device):
     A = mr.ShotSense(S, masks("lattice"), VOXEL).posed(*poses())
     x = smooth().to(device)
     b = A.H(A(x))
-    prior = mr.priors.TotalVariation(SHAPE, 1e-4)
+    prior = mr.priors.TotalVariation((0, 1, 2), 1e-4)
     out = mr.admm(A.N, b, [prior], iters=5)
     N = mr.TorchOp(lambda v: A.H(A(v)), SHAPE, SHAPE)
     assert rel(out, mr.admm(N, b, [prior], iters=5)) < 1e-4
+
+
+@pytest.mark.parametrize(
+    "solve",
+    [
+        lambda N, b: mr.Unrolled(mr.ISTBlock(mr.priors.L1(1e-3), step=0.5), 3)(N, b),
+        lambda N, b: mr.cg(N, b, lam=0.1, iters=40),
+        lambda N, b: mr.fista(N, b, mr.priors.L1(1e-3), step=0.5, iters=10),
+    ],
+    ids=["unrolled", "cg", "fista"],
+)
+def test_solves_learn_the_poses(solve, device):
+    """Image and gradients of a solve, by the normal operator that holds no
+    lines, against lines there and back in PyTorch's graph."""
+    E = mr.ShotSense(smooth_maps(device), masks(), VOXEL)
+    turns, shifts = poses()
+    b = E.posed(turns, shifts).H(E.posed(turns, shifts)(smooth().to(device)))
+    got = []
+    for lines in (False, True):
+        at = [t.clone().requires_grad_() for t in (turns, shifts)]
+        A = E.posed(*at)
+        N = (lambda v, A=A: A.H(A(v))) if lines else A.N
+        x = solve(N, b)
+        got.append((x.detach(), *torch.autograd.grad(x.abs().square().sum(), at)))
+    assert float(got[0][1].norm()) > 0 < float(got[0][2].norm())
+    for one, other in zip(*got, strict=True):
+        assert rel(one, other) < 1e-4
+
+
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+@pytest.mark.parametrize("more", ["lines", "traj", "basis", "kernels"])
+def test_the_normal_operator_has_the_derivative_of_its_parts(more, coil_frame, device):
+    """Of shots with any positions, a basis over them and maps kept as kernels."""
+    g = torch.Generator().manual_seed(4)
+    traj = torch.rand(SHOTS, 40, 3, generator=g) - 0.5
+    given = {"traj": traj * torch.tensor(SHAPE[::-1])}
+    if more == "basis":
+        given["basis"] = torch.linalg.qr(cplx(SHOTS, 2, seed=8))[0].T
+    elif more == "kernels":
+        given["kernels"] = 4
+    elif more == "lines":
+        given = {"masks": masks()}
+    E = mr.ShotSense(
+        smooth_maps(device), voxel_size=VOXEL, coil_frame=coil_frame, **given
+    )
+    x, g = cplx(*E.ishape, seed=6).to(device), cplx(*E.ishape, seed=7).to(device)
+    got = []
+    for whole in (True, False):
+        turns, shifts = (t.clone().requires_grad_() for t in poses())
+        at, A = x.clone().requires_grad_(), E.posed(turns, shifts)
+        y = A.N(at) if whole else A.H(A(at))
+        got.append((y.detach(), *torch.autograd.grad(y, (at, turns, shifts), g)))
+    for one, other in zip(got[0][:3], got[1][:3], strict=True):
+        assert rel(one, other) < 3e-3  # the accuracy of a NUFFT
+    if coil_frame == "scanner":
+        assert rel(got[0][3], got[1][3]) < 3e-3
+    else:  # a shift is a phase of the samples then, which the normal has not
+        assert float(got[0][3].norm()) < 1e-3 * float(got[0][2].norm())
 
 
 def test_what_does_not_fit_is_refused(device):
@@ -378,3 +448,81 @@ def test_maps_kept_as_kernels(coil_frame, scaled, device):
     for E in small:
         for a, b in zip(answers(E), full, strict=True):
             assert rel(a, b) < 2e-6
+
+
+# --- shots that are not Cartesian --------------------------------------------------
+
+
+@pytest.mark.parametrize("extra", ["", "weights", "basis", "phase"])
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+def test_a_trajectory_per_shot(device, coil_frame, extra):
+    """On the grid's own lines it is the Cartesian encoding, within the NUFFT's
+    tolerance; every shot has as many."""
+    S, x = smooth_maps(device), smooth().to(device)
+    nz, ny, nx = SHAPE
+    lines = [m.nonzero() for m in masks()]
+    n = min(len(p) for p in lines)
+    rows = torch.stack([p[:n] for p in lines])
+    k = torch.stack(
+        [
+            (torch.arange(nx) - nx // 2).expand(SHOTS, n, nx),
+            (rows[..., 1:] - ny // 2).expand(-1, -1, nx),
+            (rows[..., :1] - nz // 2).expand(-1, -1, nx),
+        ],
+        -1,
+    )
+    # Lines take neither with coils that move: a trajectory does.
+    more, by_lines, w = {}, {}, None
+    if extra == "weights":
+        w = torch.rand(SHOTS, n) + 0.5
+        more["weights"], by_lines["weights"] = w[..., None].to(device), w
+    if extra == "phase":
+        if coil_frame == "object":
+            pytest.skip("such a phase moves with the coils")
+        more["moving_phase"] = by_lines["moving_phase"] = torch.polar(
+            torch.ones(SHAPE), smooth().abs()
+        ).to(device)
+    turns, shifts = poses()
+    A = mr.ShotSense(
+        S, positions=rows, voxel_size=VOXEL, coil_frame=coil_frame, **by_lines
+    )
+    A = A.posed(turns, shifts)
+    if extra == "basis":
+        basis = cplx(2, SHOTS, seed=5).to(device)
+        E = mr.ShotSense(
+            S, traj=k.float(), voxel_size=VOXEL, coil_frame=coil_frame, basis=basis
+        )
+        B = E.posed(turns, shifts)
+        x = torch.stack([x, 1j * x.flip(-1)])
+        frames = torch.einsum("ks,kzyx->szyx", basis, x)
+        seen = torch.stack([A(f)[:, s] for s, f in enumerate(frames)], 1)
+    else:
+        E = mr.ShotSense(
+            S, traj=k.float(), voxel_size=VOXEL, coil_frame=coil_frame, **more
+        )
+        B = E.posed(turns, shifts)
+        seen = A(x)
+        assert rel(B.N(x), A.N(x)) < 2e-3
+    assert B.oshape == seen.shape and rel(B(x), seen) < 2e-3
+    y = cplx(*B.oshape, seed=7).to(device)
+    assert abs(inner(y, B(x)) - inner(B.H(y), x)) < 2e-3 * float(y.norm() * seen.norm())
+
+
+@pytest.mark.parametrize("coil_frame", ["scanner", "object"])
+def test_poses_of_non_cartesian_shots(device, coil_frame):
+    """Three turned radial shots: image and poses fitted together."""
+    S, truth = smooth_maps(device), smooth().to(device)
+    g = torch.Generator().manual_seed(4)
+    to = torch.randn(SHOTS, 260, 3, generator=g)
+    to = to / to.norm(dim=-1, keepdim=True)
+    reach = torch.linspace(-0.5, 0.5, 49)[:-1, None]
+    traj = to[:, :, None] * reach * torch.tensor(SHAPE[::-1])
+    E = mr.ShotSense(S, traj=traj, voxel_size=VOXEL, coil_frame=coil_frame)
+    turns, shifts = poses()
+    y = E.posed(turns, shifts)(truth)
+    F = E.joint()
+    x0 = F.join(mr.cg(E.posed().N, E.posed().H(y), lam=1e-3, iters=10))
+    x = mr.gauss_newton(F, y, x0, iters=8, cg_iters=20)
+    _, found, moves = F.split(x)
+    assert (found - turns).abs().max() < 1e-2
+    assert (moves - shifts).abs().max() < 5e-2

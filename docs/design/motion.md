@@ -5,7 +5,7 @@ E = mr.ShotSense(maps, masks, voxel_size)       # masks (shots, z, y)
 A = E.posed(rotations, shifts)                  # samples = A(image)
 image = mr.cg(A.N, A.H(samples), lam=1e-3)
 
-F = E.joint()                                   # the poses are unknown as well
+F = E.joint(like=image)                                   # the poses are unknown as well
 x = mr.gauss_newton(F, samples, F.join(image))
 image, rotations, shifts = F.split(x)
 ```
@@ -66,6 +66,41 @@ determine both: in a small simulation (5 coils, a sixth of the lines) the data w
 and the poses were wrong. With three fifths of the lines, random, the image came back to
 5e-5. Check on your own sampling.
 
+What a solve holds and does, in `mr.gauss_newton`:
+
+- The data as the acquired lines in front of the transform along x, which is unitary: no
+  grid of samples per coil.
+- The normal operator of the derivative goes a shot at a time from the image to the image,
+  with two volumes and no samples, at a bit more than twice the time of the one with known
+  poses.
+- Its part by the poses is six columns, volumes, for every shot but the first. Held, they
+  leave the normal of known poses and two products with a small matrix: that saves half of
+  the passes that move the image. The coils' part is the same either way, and making the
+  columns costs about six normals. So whether they pay is timed once on a shot, and they are
+  held where they do and fit an eighth of the free memory (or budget);
+  `E.joint(hold=True)` and `hold=False` decide by hand. The normal is the same to 1e-6.
+
+Tried and left out: the derivative by the poses through the gradient of the image, which
+would need one volume a shot in place of two. It is 0.6 % (smooth image) to 2.3 % (sharp
+edges) off, and Gauss-Newton stopped at three times the misfit of the exact one.
+
+## Shots that are not Cartesian
+
+`mr.ShotSense(maps, traj=k, voxel_size=v)` with `k` of `(shots, *samples, 3)`:
+
+- Coils that stay: every shot has a NUFFT of its own, made once for all poses, in the place
+  of the read of the lines. The rest is the Cartesian encoding's: a posed volume at a time,
+  the same derivatives, the same joint fit. Its time grows with the number of shots, so give
+  everything acquired in one pose as one shot.
+- Coils that move: one NUFFT for all shots, at turned positions, with its usual normal. It
+  does not get slower with more shots, but it is an approximation for coils that stay.
+
+A basis over the shots works with both, a phase that moves with the object with coils that
+stay. For coils that move the derivative by the poses is PyTorch's, through the positions of
+the NUFFT, and slow; the joint fit then gains most from the columns: a normal operator took
+about 50 ms with them against 1100 without (5 coils, 64 x 96 x 96, 9000 spokes, cloud CPU), and two
+Gauss-Newton steps of 30 iterations 39 s against 81.
+
 ## Measured
 
 32 x 432 x 496, 3 shots, Ry 4, Rz 2, partial Fourier 0.75 (col32 of pulserver-experiments),
@@ -90,6 +125,16 @@ runs a normal operator took 485 and 418 ms against 890 and 609 with full maps, w
 104 MiB added. Against the maps those kernels stand for the answers differ by 4e-7 (4 coils).
 Kernels of 24 are not these simulated maps, which do not fade at the edges of the grid: 16 %
 off. Kernels from NLINV have no such step.
+
+Kernels are now used without making any map. A coil with `my` frequencies along y turns the
+image's spectrum into its own row by a sum over `my` of its values, so the image goes to its
+spectrum once a shot, whatever the number of coils, and a coil takes `rows x my` products
+each way: 648 in place of the 10368 (col32, kernels of 24) that its map alone takes, before
+the transform onto the rows. On the CPU, where positions w and -w had shared those products
+already, a normal operator of one shot without its passes went from 34 to 29 ms and from 43 to
+35 (two alternating runs, 12 coils), the whole one from 491 to 489 and from 778 to 610 ms: there
+the passes take most of the time. On the card it has not been timed yet; the rows for kernels
+in the table below are from before.
 
 ## On a card
 
@@ -118,13 +163,62 @@ NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
 - Full maps, not counted above, are 628 MiB for 12 coils and 1674 MiB for 32. Kernels of 24
   are 1.3 and 3.4 MiB, but take longer on a card, unlike on the CPU.
 - With 8 GB free on the card times and memory are the same.
+- These times are for lines on a lattice, 27 rows a shot. Up to 32 rows come from one pass
+  over the maps. Lines without order can need every row, and then the transform goes in two
+  halves, with the coils' folded lines in memory between them. Before that a normal operator
+  took 834 ms with three fifths of all lines at random (12 coils): the maps were read once for
+  every 32 rows.
 - The answers differ from bartorch's by at most 7e-7.
+
+The joint fit as a whole solve on the A40, 3 Gauss-Newton steps of 40 iterations, 12 coils,
+turned about all axes (`src/tests/bench_joint.py`). Before the rewrite for many rows and with
+units that did not follow the data; to be measured again:
+
+| lines | | time | memory added | misfit |
+|---|---|---|---|---|
+| the scan's lattice | bartorch | 6.5 s | 2739 MiB | 0.0337 |
+| the scan's lattice | mrlang | 4.7 s | 1322 MiB | 0.0384 |
+| random | bartorch | 53.3 s | 10452 MiB | 0.0948 |
+| random | mrlang | 106.9 s | 1781 MiB | 0.0949 |
+| random, 8 GB free | bartorch | out of memory | | |
+| random, 8 GB free | mrlang | 107.0 s | 1781 MiB | 0.0949 |
 
 What made the first version twice as slow as bartorch, for whoever writes such a kernel:
 divisions of 64-bit indices and shifts in double precision in the phase; values of an odd
 factor's transform in a thread's local memory (`Odd` has them in registers); one value of a
 map at a time, so that every thread waited for each; and blocks whose threads did not share
 the rows they had read.
+
+## Inside a whole reconstruction
+
+`src/tests/bench_motion_solves.py`, seconds and memory added at the peak, four cores, 12
+coils, 16 x 216 x 248 (an image is 6.5 MiB), three fifths of the lines at random, 4 iterations
+(ADMM: of 5 conjugate-gradient steps). "At rest" is the same `ShotSense` without motion:
+
+| | at rest | known poses | poses learned too |
+|---|---|---|---|
+| conjugate gradients | 0.75 s, 34 MiB | 0.97 s, 36 MiB | |
+| FISTA, l1 | 0.68 s, 28 MiB | 0.85 s, 30 MiB | |
+| FISTA, wavelets | 0.70 s, 30 MiB | 0.81 s, 31 MiB | |
+| FISTA, low rank | 0.70 s, 28 MiB | 0.92 s, 28 MiB | |
+| ADMM, total variation | 3.19 s, 54 MiB | 4.29 s, 55 MiB | |
+| ADMM, low rank | 2.06 s, 47 MiB | 3.16 s, 48 MiB | |
+| unrolled proximal gradient and its gradient | 1.10 s, 79 MiB | 1.62 s, 88 MiB | 3.24 s, 131 MiB |
+| unrolled ADMM, total variation | 6.92 s, 224 MiB | 8.79 s, 188 MiB | 14.34 s, 344 MiB |
+| unrolled ADMM, a small network | 9.83 s, 205 MiB | 10.67 s, 212 MiB | 13.82 s, 234 MiB |
+
+Motion costs its passes in every normal operator and next to no memory. What it does take
+away: with poses, no axis is alike for all lines, so that a solve cannot be taken apart into
+places along the readout as in `_places.py`.
+
+The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M T` with only
+`T` posed, so `Re <dN x, g> = Re <dT x, M T g> + Re <dT g, M T x>`, each with two volumes.
+Before, a normal operator with poses to learn went through all lines and kept them for the
+gradient: 8 steps of proximal gradient with 8 coils took 7.1 s and 739 MiB, now 5.5 s and 144.
+
+With coils that move, the poses are in the positions of a NUFFT. There `Re <N x, g>` is the sum
+over the coils of `Re <A x, A g>`, and its gradient is taken a coil at a time: 473 to 202 MiB for
+one normal operator and its gradient by the poses with 8 coils, in 1.9 s for 1.7.
 
 ## Not done
 

@@ -113,17 +113,7 @@ def test_lines_of_shots(kind, room, kernels, both, monkeypatch):
         maps = mr.CoilKernels(cplx(COILS, 4, 5, 4, seed=4), SHAPE, 2.0, scale)
     E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=phase, **lines(kind))
     if room == "least":  # a coil at a time
-
-        def least(self, t, way):
-            (nz, ny, nx), made = self.grid, self.kernels
-            rows = t["residue"].numel()
-            maps = 0 if made[0] is None else made[0].shape[2]
-            if way != _rigid.NORMAL:
-                return (nz * rows + maps) * nx
-            sets = t["group"][1:] - t["group"][:-1]
-            return int(sets.max()) * (ny + rows + maps) * nx
-
-        monkeypatch.setattr(_rigid._ShotLines, "_room", least)
+        monkeypatch.setattr(_rigid._ShotLines, "_room", _rigid._ShotLines._least)
 
     def answers():
         turns, shifts = poses()
