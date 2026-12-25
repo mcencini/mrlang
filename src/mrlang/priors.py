@@ -74,6 +74,15 @@ def _scales(scales, axes) -> tuple[float, ...] | None:
     return scales
 
 
+def _rescaled(prior, s: float):
+    """The same prior of finite differences that are ``s`` times as large."""
+    other = copy.copy(prior)
+    other.__dict__.pop("_gradient", None)
+    other.scales = tuple(s * c for c in prior.scales or (1.0,) * len(prior.axes))
+    other.weight = prior.weight / s
+    return other
+
+
 def _weight(w: float | torch.Tensor) -> float | torch.Tensor:
     """A weight: a number, or a real scalar tensor to be differentiated in."""
     return w if isinstance(w, torch.Tensor) else float(w)
@@ -336,6 +345,8 @@ class TotalVariation(Prior):
         joint = tuple(1 + a % (ndim - 1) for a in self.joint_axes)
         return (0, *joint) if self.isotropic else joint
 
+    _rescaled = _rescaled
+
     def prox(self, v, step):
         return soft_threshold(v, self.weight * step, self._joint(v.dim()))
 
@@ -395,6 +406,8 @@ class TotalGeneralizedVariation(Prior):
         sizes = first, shape[0] - first
         steps = (L1(self.weight * a, joint) for a in self.alpha)
         return Parts(*zip(sizes, steps, strict=True))
+
+    _rescaled = _rescaled
 
     def prox(self, v, step):
         return self._parts(v.shape).prox(v, step)

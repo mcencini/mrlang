@@ -107,7 +107,7 @@ def cards(tmp_path_factory):
         lib = card_on_host.library("solvers", out, f"-DMRLANG_REAL={real}")
         room = torch.empty(lib.mrlang_cuda_solver_scalars(), dtype=torch.float64)
         made[wide] = types.SimpleNamespace()
-        for name in ("admm", "halve", "unhalve"):
+        for name in ("admm", "cg", "halve", "unhalve"):
             fn = getattr(lib, f"mrlang_cuda_{name}")
             same = getattr(solver_library("cpu", wide), f"mrlang_cpu_{name}")
             fn.restype = same.restype

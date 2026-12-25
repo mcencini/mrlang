@@ -979,6 +979,57 @@ def test_a_rho_that_fits(name):
     assert _solvers._fitting_rho(A.N, b, nothing, b.device) == 0.5
 
 
+def test_each_prior_has_a_rho_that_fits_it():
+    """Weights thirty times apart: the same solution, sooner, and the same gradients."""
+    P, S = mr.priors, (-2, -1)
+    g = torch.Generator().manual_seed(4)
+    maps = torch.randn(4, 24, 20, dtype=torch.complex64, generator=g) + 2
+    A = mr.Sense(maps, mask=(torch.rand(24, 1, generator=g) < 0.6).float())
+    x = torch.zeros(24, 20, dtype=torch.complex64)
+    x[6:18, 5:15] = 1 + 0.5j
+    b = A.H(A(x)) / 4
+
+    def solve(w1, w2, **how):
+        wavelet = P.Wavelet(S, w1, randshift=False, edges="periodic")
+        return mr.admm(A.N, b, [wavelet, P.TotalVariation(S, w2)], **how)
+
+    with torch.no_grad():
+        priors = [P.L1(0.03), P.TotalVariation(S, 1e-3), P.TotalVariation(S, 0.03)]
+        rho, fitted = _solvers._fit(A.N, b, priors, b.device)
+        first = _solvers._fitting_rho(A.N, b, priors[:1], b.device)
+        assert fitted[0] is priors[0] and rho == pytest.approx(first)
+        assert float(fitted[1](x)) == pytest.approx(float(priors[1](x)), rel=1e-5)
+        assert fitted[2].scales == pytest.approx((1.0, 1.0))
+        one = _solvers._fitting_rho(A.N, b, priors[:2], b.device)
+        want = solve(0.03, 1e-3, iters=1500, rho=one / 3)
+        far = [rel(solve(0.03, 1e-3, iters=20, **h), want) for h in ({}, {"rho": one})]
+    assert far[0] < far[1] / 2
+    grads = []
+    for how in ({}, {"rho": one}):
+        weights = [torch.tensor(w, requires_grad=True) for w in (0.03, 1e-3)]
+        solve(*weights, iters=800, **how).abs().square().sum().backward()
+        grads.append([float(w.grad) for w in weights])
+    assert grads[0] == pytest.approx(grads[1], rel=0.02)
+
+
+def test_the_size_of_an_image_that_one_step_does_not_find():
+    """Eigenvalues far apart, as with a basis off the grid: rho follows the image."""
+    x = torch.ones(16, 16, dtype=torch.complex64)
+    d = torch.full((16, 16), 0.01)
+    d[:4] = 1.0
+    x[4:] = 40.0
+    rho = _solvers._fitting_rho(lambda v: d * v, d * x, [mr.priors.L1(0.1)], x.device)
+    assert rho == pytest.approx(0.1 / _solvers.THRESHOLD / 40, rel=0.05)
+
+
+def test_several_priors_where_one_is_taken():
+    b, pair = torch.ones(4, 4, dtype=torch.complex64), [mr.priors.L1(0.1)] * 2
+    calls = [mr.ISTBlock, mr.FISTABlock, lambda p: mr.fista(lambda v: v, b, p)]
+    for call in (*calls, lambda p: mr.IRGNMBlock(prior=p)):
+        with pytest.raises(TypeError, match="takes one prior: for several use"):
+            call(pair)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("circulant", [False, True])
 def test_linear_solves_end_once_the_residual_has_fallen(device, circulant):
