@@ -71,6 +71,8 @@ What it still takes, not measured here:
 | axes a pattern is alike along: no transform (off) | `NormalRules.cpp` (`AlikeAlongAxes`), from a size of one in the weights' type | done |
 | the same, moved to the data | `runtime/common/rules.h` (`readout`), C++ that the compiler shares; `_rules.decouple` makes the factors | done |
 | regular undersampling as a fold, short transforms | `NormalRules.cpp` (`ShortTransforms`, on `mri.regular`); `_lattice.regular` reads the lattice off the mask, a fact given to it, and `_Regular` makes the tables | done |
+| slices excited together: the readout transformed once for all, slices and lines folded | `NormalRules.cpp` (`SlicesTogether`, on `mri.bands`); `_lattice._Bands` reads the row off the matrix, a fact given to the rule, and makes the tables | done |
+| ramp resampling on the acquired lines alone | `_lattice._on_lines` | nothing: the product stays as it is, a mask read off the weights goes to the operator |
 | GRAPPA into the coil maps | `NormalRules.cpp` (`KernelsIntoMaps`, on `mri.kernels`, `mri.merged`); that a mask is the kernels' lattice is a fact given to it, `_grappa._with_kernels` makes the maps | done |
 | normal of items (frames, contrasts) in one coil loop | `NormalRules.cpp` (`SideBySide`, on `mri.batch`); `_beside.py` makes the factors, `_encodings.items_normal` asks | done |
 | segments along the readout in one coil loop, for any chain of transforms, paddings, weights and coils | the same rule; with samples off the grid `SumIntoSamples` makes their weights a basis | done |
@@ -84,7 +86,7 @@ What it still takes, not measured here:
 | frames, phases, contrasts solved one after another | `NormalRules.cpp` (`ProductIntoItems`, on `mri.items`); `_items._less` makes the factors of one of them | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
 | a run of factors a kernel exists for | `_apply._plan` | the longest from the first factor on, as now: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
-| what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |
+| what may run in slabs | `slabs.h` cuts; `_stream._restrict` says what an operator is on a slab of it | nothing: how an operator acts on part of an axis is a fact about it, and no product is rewritten |
 
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
 they pick among what the rules offer.
@@ -146,8 +148,7 @@ gap marked "?" has never been measured.
    user puts together by hand is not asked about yet (`_Block._normal`).
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.  Done.
-5. Labels: slabs, readout, axis order.
-   Then the planner in C++.
+5. The planner in C++: cost, schedules, passes, slabs, budgets.  Done.
 6. The small ones: ramp, motion, several cards.  Done.
 7. Handmade kernels one by one, pairs first.
 

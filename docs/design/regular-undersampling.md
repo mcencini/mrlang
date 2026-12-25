@@ -143,7 +143,8 @@ normal stays as it was.
 
 A multiband sample is the sum of the slices' samples, each with a phase that depends on the line:
 `Mix @ FFT @ Coils`, or the slices taken apart by `mr.SliceGrappa`, whose adjoint of `Mix` is the same
-row. `_lattice._Bands` reads the row off the weights. The slices are an axis of the grid along which every
+row. `_lattice._Bands` reads the row off the weights, and the rule `SlicesTogether` (`NormalRules.cpp`)
+puts folds and short transforms in its place. The slices are an axis of the grid along which every
 line has one sample, so the tables and the kernels are those above, with nothing new to compile:
 
 - the readout is transformed once a coil. It was once a coil and slice, although the phase of a slice is

@@ -94,6 +94,15 @@ memory beside two. Where the connection is half as fast the averages are 1.053, 
 Since the units come to the card in the first product, a solver counts them as taken
 before it decides which vectors wait on the host (`_stream.to_come`).
 
+### What a training step holds
+
+The second question for passes 4 and 5 was what an unrolled network still holds once its
+recorded patches are under a budget. Read off the graph of a step (64^3, 3 to 5
+iterations, CPU): one image an iteration, the network's input, and nothing of the linear
+solves. That image already waits in host memory on a card (`_stream.aside`). Budgets are kept
+down to a floor of a few images and the network's one patch. So there is nothing left for
+a pass over the whole list to place, and pass 5 is the rule above.
+
 ## What it gains
 
 | part | time | memory |
@@ -130,6 +139,6 @@ cannot be asked to change, but the solve beside it can.
 1. Taking apart the solve inside ADMM and in the unrolled steps. Done.
 2. The list in C++ (solver thread), then passes 2 and 3 on it. `_layout.py` and
    `_places.py` go.
-3. Passes 4 and 5, with the function's schedule as one of the choices. `_schedules.py`
-   and the choices of `_stream.py` go.
+3. Passes 4 and 5. Done as rules in C++ (`schedules.h`, `budget.h`, `slabs.h`), since a
+   search would gain a hundredth.
 4. The network's peak and its recorded patches among the choices of pass 5.

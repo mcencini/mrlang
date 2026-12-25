@@ -535,13 +535,31 @@ def MRI_RegularOp : MRI_Op<"regular", [Pure]> {
   }];
 }
 
+def MRI_BandsOp : MRI_Op<"bands", [Pure]> {
+  let summary = "Slices excited together, on equidistant lines.";
+  let description = [{
+    A matrix with one row that adds up what lies along `axis`, each slice with a
+    phase for every line, the axis after it, and nothing on the lines between.
+    `moved`: over the lines that are there the phase of each slice runs evenly and
+    by whole places, which moves the slice; `even`: then the weights of all those
+    lines have one size, too.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$axis,
+                       UnitAttr:$moved, UnitAttr:$even);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $weights `along` $axis attr-dict `:` type($weights) `as` type($result)
+  }];
+}
+
 def MRI_PlacesOp : MRI_Op<"places", [Pure]> {
   let summary = "The tables of an `mri.fold` that a lattice leads to.";
   let description = [{
     `of` says for which transform: "both" axes, the "lines", the "other"
     axis after the lines were transformed, or none: the "samples" out of the whole
     k-space, times their weights.  With `weighted` the root of the weights of
-    each line is in the phases.
+    each line is in the phases.  Of `mri.bands`: the "lines", the "bands" on each
+    line, "both" at once, or the "samples", the lines out of all of them.
   }];
   let arguments = (ins AnyRankedTensor:$weights, StrAttr:$of,
                        UnitAttr:$weighted);
@@ -555,7 +573,10 @@ def MRI_PlacesOp : MRI_Op<"places", [Pure]> {
 
 def MRI_HeldOp : MRI_Op<"held", [Pure]> {
   let summary = "The weights on a lattice, without the zeros between them.";
-  let description = "With `one` they are all the same, and it is that number.";
+  let description = [{
+    With `one` they are all the same, and it is that number.  Of `mri.bands`: the
+    squared size on each line.
+  }];
   let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$one);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
