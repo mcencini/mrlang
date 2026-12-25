@@ -15,7 +15,9 @@ images as hold them, the ``pages`` (one, mostly)::
 from __future__ import annotations
 
 import ctypes
+import functools
 import math
+import operator
 import types
 from collections.abc import Sequence
 
@@ -393,9 +395,10 @@ class FrameByFrame:
         p, S = self.G.split(x)
         s, J = self.G.model._approximate(p, None)
         factors = J._factors()
-        if [type(f) for f in factors] != [Mix, RealPart]:
+        if len(factors) < 2 or type(factors[0]) is not Mix:
             return None
-        w, real = factors[0].weights, factors[1]
+        # What follows the matrices is the same for every image.
+        w, real = factors[0].weights, functools.reduce(operator.matmul, factors[1:])
         if w.shape != (*s.shape[:1], *p.shape):
             return None
         normal = _FramedNormal(self, S, s, w, real)
@@ -424,7 +427,7 @@ class _FramedNormal(LinearOperator):
     _native = True
     _label = "some images at a time"
 
-    def __init__(self, step: FrameByFrame, S, s, w, real: RealPart) -> None:
+    def __init__(self, step: FrameByFrame, S, s, w, real: LinearOperator) -> None:
         self.S, self.s, self.w = (v.resolve_conj().contiguous() for v in (S, s, w))
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
