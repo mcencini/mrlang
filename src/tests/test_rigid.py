@@ -462,6 +462,26 @@ def test_a_function_for_every_shot_or_none(toeplitz, device):
     assert rel(A.N(x), A.H(A(x))) < 3e-3
 
 
+@pytest.mark.parametrize("nx", [32, 36])
+def test_shots_of_many_rows(nx, device):
+    """More than a card makes in a pass over the maps, with tiles of x that are full
+    and with one that is not."""
+    g = torch.Generator().manual_seed(4)
+    owner = torch.randint(0, 4, (4, 90), generator=g)
+    M = torch.stack([owner == s for s in range(SHOTS)])
+    maps, x = cplx(COILS, 4, 90, nx, seed=1), cplx(4, 90, nx, seed=2)
+
+    def answers(to):
+        A = mr.ShotSense(maps.to(to), M, VOXEL).posed(*poses())
+        y = A(x.to(to))
+        return y.cpu(), A.H(y).cpu(), A.N(x.to(to)).cpu()
+
+    here, there = answers(device), answers("cpu")
+    assert rel(here[2], here[1]) < 1e-6
+    for a, b in zip(here, there, strict=True):
+        assert rel(a, b) < 1e-6
+
+
 def test_shots_of_frames_read_their_own(device):
     """A frame is a coefficient whose shots alone see it: as many encodings."""
     turns, shifts = poses()

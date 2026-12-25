@@ -1089,6 +1089,23 @@ template <class V> int64_t each(V &v, Each &f) {
   auto *const split = static_cast<Admm *>(f.run);
   auto *const inner = static_cast<Each *>(f.run);
   v.flush();
+  if (f.kind == EACH_LARGEST) {
+    f.tol = 0;
+    for (int64_t at = 0; at < parts.count; at += parts.size) {
+      Cut<V> cut(v, parts, at);
+      if (cut.open())
+        return -1;
+      void **const own = system->normal->buffers;
+      v.zero(own[CG_X], cut.few());
+      v.combine(false, 1.0, f.b, own[CG_R], cut.few());
+      v.clear(0, SLOTS);
+      const double found = lanczos(v, *system->normal, cut.few(), f.iters);
+      if (!(found >= 0) || v.failed)
+        return -1;
+      f.tol = std::max(f.tol, found);
+    }
+    return 0;
+  }
   std::vector<double> all(f.images, 0.0);
   for (int64_t k = 0; f.tol > 0 && k < f.images; ++k) {
     v.clear(0, SLOTS);

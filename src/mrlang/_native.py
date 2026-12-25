@@ -957,7 +957,7 @@ class Fista(ctypes.Structure):
     ]
 
 
-EACH_CG, EACH_FISTA, EACH_ADMM, EACH_PARTS = range(4)
+EACH_CG, EACH_FISTA, EACH_ADMM, EACH_PARTS, EACH_LARGEST = range(5)
 
 
 class Each(ctypes.Structure):
@@ -1189,11 +1189,16 @@ def noise(like: torch.Tensor, seed: int = 0) -> torch.Tensor:
     return r.to(like.device).to(like.dtype)
 
 
-def lanczos(normal, r: torch.Tensor, iters: int) -> float:
-    """See ``_solvers.max_eig``.  Overwrites ``r``."""
-    pool = Pool([torch.zeros_like(r), r, torch.empty_like(r), torch.empty_like(r)])
-    c = Program(normal, pool)
+def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
+    """See ``_solvers.max_eig``.  Overwrites ``r``, but for a ``launch`` that runs
+    other parts from it, whose result it is."""
+    first = r if launch is None else torch.empty_like(r)
+    pool = Pool([torch.zeros_like(r), first, torch.empty_like(r), torch.empty_like(r)])
+    c = _program(normal, pool)
     s = c.struct()
+    if launch is not None:
+        system = System(ctypes.pointer(s), None, 0, 0.0, 0.0, -1, -1)
+        return launch(pool, system, r, iters)
     return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters)
 
 

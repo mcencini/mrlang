@@ -1045,7 +1045,7 @@ class Compiled:
         #: the input that is one; the inputs that a solve does not need, and those
         #: whose memory is this list's.
         self.cells, self.inputs, self.outputs, self.idle, self.spent = made.places()
-        self.vectors = made.vectors()
+        self._vectors = made.vectors()
         self._programs, self._views = {}, {}
         #: The places that its solve has at a time, if not all.
         self.few = plan.few if made.system() >= 0 else None
@@ -1059,8 +1059,9 @@ class Compiled:
             plan.whats[at].H if adjoint else plan.whats[at]
             for at, adjoint in made.programs()
         ]
+        self._takes = [*ops, *([] if self.linear is None else [plan.normal])]
         self.pool = _Cells(self.cells, plan.dtype, plan.device)
-        with _stream.reserve(self.like, self.vectors):
+        with _stream.reserve(self.like, self.vectors), _stream.sharing():
             for op in ops:
                 self._program(op)
             if self.few is not None:
@@ -1074,6 +1075,12 @@ class Compiled:
         solve = None if self._solve is None else ctypes.addressof(self._solve)
         buffers = ctypes.addressof(self.pool.pointers())
         self.layer = ctypes.c_void_p(made.bind(views, solve, buffers))
+
+    @property
+    def vectors(self) -> float:
+        """The arrays like ``like`` that a run takes, with what its operators will."""
+        with _stream.sharing():
+            return self._vectors + _stream.to_come(self.like, *self._takes)
 
     def _program(self, op) -> _native.Program:
         if id(op) not in self._programs:
@@ -1140,7 +1147,7 @@ class Compiled:
             room = contextlib.nullcontext()
         else:
             room = _stream.reserve(self.like, self.vectors)
-        with room:
+        with room, _stream.sharing():
             pool.buffers = [
                 (
                     _plain(given[i])

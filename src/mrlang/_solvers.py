@@ -20,6 +20,7 @@ src/tests/test_against_bartorch.py compares the iterates.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable, Sequence
 
@@ -54,7 +55,25 @@ def _ratio(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.where((a > least) & (b > least), a / b, torch.zeros_like(a))
 
 
+def _in_turns(solver):
+    """``solver``, sharing the card (``_stream.sharing``) where it takes turns with a
+    prior from outside, or where a gradient will be asked for."""
+
+    @functools.wraps(solver)
+    def run(normal, b, *args, **how):
+        priors = args[0] if args else how.get("priors", how.get("prior", ()))
+        priors = priors if isinstance(priors, list | tuple) else [priors]
+        recorded = torch.is_grad_enabled() and (
+            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        )
+        with _stream.sharing(recorded or not all(map(_library_prior, priors))):
+            return solver(normal, b, *args, **how)
+
+    return run
+
+
 @apart
+@_in_turns
 def cg(
     normal: Operator,
     b: torch.Tensor,
@@ -154,7 +173,7 @@ def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
             return sum((value * term(v) for term in terms), start=normal(v))
 
     def solve(g, start=None):
-        with torch.no_grad():
+        with torch.no_grad(), _stream.sharing():
             at = None if precond is None else _At(precond, value)
             return _cg(system, g, value * identities, start, **settings, precond=at)
 
@@ -245,7 +264,7 @@ def _cg(
 
         return _places.each(alone, [], stack, x0).view(b.shape)
     # x, r, p and q, and z.
-    vectors = 4 if precond is None else 5
+    vectors = (4 if precond is None else 5) + _stream.to_come(b, normal)
     args = (normal, b, lam, x0, iters, tol, check, precond)
     if _native.library(b, device) is None:
         with _stream.reserve(b, vectors, device):
@@ -363,6 +382,12 @@ def max_eig(
     return float(torch.linalg.eigvalsh(T)[-1])
 
 
+def _largest(parts) -> float:
+    """``max_eig`` of a solve taken apart: the largest over its parts."""
+    found = _each.largest(parts, EIG_ITERS, _native.noise)
+    return parts.largest(max_eig) if found is None else found
+
+
 def soft_threshold(
     x: torch.Tensor, t: float, joint_axes: tuple[int, ...] = ()
 ) -> torch.Tensor:
@@ -411,6 +436,7 @@ def _check_untransformed(prior, shape) -> None:
 
 
 @apart
+@_in_turns
 def fista(
     normal: Operator,
     b: torch.Tensor,
@@ -473,7 +499,9 @@ def fista(
     if monitor is None:
         parts = _places.plan(normal, [prior], one, _where(b), times, 4)
     # x, z, the gradient and the prox's temporary
-    with _stream.reserve(parts.like if parts else one, 4), torch.no_grad():
+    like = parts.like if parts else one
+    vectors = 4 + _stream.to_come(like, normal)
+    with _stream.reserve(like, vectors), torch.no_grad():
         laid = None
         if parts is None:
             laid = _layout.plan(normal, [prior], one, None, times)
@@ -484,7 +512,7 @@ def fista(
             given = order.normal, order.there(one), p, order.watch(monitor)
         N, c, p, watch = given
         if step is None:
-            step = 0.95 / (parts.largest(max_eig) if parts else max_eig(N, c))
+            step = 0.95 / (_largest(parts) if parts else max_eig(N, c))
         steps = _steps(step, iters, continuation, hogwild)
         how = {"check": check, "pqr": pqr, "monitor": watch}
 
@@ -681,6 +709,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
 
 
 @apart
+@_in_turns
 def admm(
     normal: Operator,
     b: torch.Tensor,
@@ -888,6 +917,7 @@ def admm(
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
+    vectors += _stream.to_come(b, normal)
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None
