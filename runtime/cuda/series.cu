@@ -134,6 +134,8 @@ template <class W, int T> struct Block {
 
 /// Two blocks of 256 threads fit a processor at 128 registers a thread, one above.
 /// Unlimited the kernels took 149 to 194; at 128 nothing goes to the stack, at 96 some does.
+/// A40, a spoke of 2 n samples an image, 100 images, 8 coils, there and back, ms: n = 128 3.85 to
+/// 3.25, 192 8.43 to 6.95, 256 15.07 to 12.57, 384 38.7 to 29.6; the same memory (14 to 117 MiB).
 #ifdef __maxnreg__
 #define TWO_BLOCKS __maxnreg__(128)
 #else
