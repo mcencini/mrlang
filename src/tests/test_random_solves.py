@@ -46,6 +46,7 @@ def priors_of(r, shape, solver, scale):
 
     out = []
     kinds = ["L1", "L2", "NonNegative", "Wavelet", "LocallyLowRank"]
+    kinds += ["LocallySparse"]
     if solver != "fista":
         kinds += ["TotalVariation"] * 3
     for _ in range(1 if solver == "fista" else r.choice([1, 1, 2])):
@@ -75,6 +76,13 @@ def priors_of(r, shape, solver, scale):
             if r.random() < 0.3:
                 how["scales"] = scales
             p = mr.priors.TotalVariation(axes, weight, rest(axes), **how)
+        elif kind == "LocallySparse":
+            axes = some(1)
+            how = {"randshift": r.random() < 0.5, "seed": r.randint(0, 9)}
+            how |= {"block": r.choice([2, 3, 4]), "overlapping": r.random() < 0.3}
+            p = mr.priors.LocallySparse(axes, weight, rest(axes), **how)
+            if r.random() < 0.5:
+                p = mr.priors.Average(p, mr.priors.L1(weight))
         else:
             axes = some(1)
             how = {"randshift": r.random() < 0.5, "seed": r.randint(0, 9)}

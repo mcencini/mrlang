@@ -72,6 +72,8 @@ def _weighed(prior, shape: Sequence[int]):
     whole image."""
     from . import priors
 
+    if type(prior) is priors.Average:
+        return priors.Average(*(_weighed(p, shape) for p in prior.priors))
     if type(prior) is not priors.LocallyLowRank or torch.is_tensor(prior.weight):
         return prior
     few = copy.copy(prior)
@@ -95,6 +97,11 @@ def _apart(prior, rank: int) -> bool:
         if prior.scaled or prior.joint_axes is None:
             return False
         return all(a % rank for a in (*prior.axes, *prior.joint_axes))
+    if type(prior) is priors.LocallySparse:
+        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
+    if type(prior) is priors.Average:
+        known = priors.L1, priors.Wavelet, priors.LocallyLowRank, priors.LocallySparse
+        return all(type(p) in known and _apart(p, rank) for p in prior.priors)
     axes = _axes(prior)
     return axes is not None and all(a % rank for a in axes)
 
@@ -116,13 +123,23 @@ def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
     return b.reshape(-1, *normal.ishape)
 
 
+def generators(priors: Sequence) -> list[torch.Generator]:
+    """Those that the priors draw their random shifts from."""
+    from .priors import Average
+
+    found = []
+    for p in priors:
+        if type(p) is Average:
+            found += generators(p.priors)
+        else:
+            found.append(getattr(getattr(p, "denoiser", p), "_generator", None))
+    return [g for g in found if g is not None]
+
+
 def replay(priors: Sequence) -> Callable[[], None]:
     """Sets the random shifts of the priors back to where they are now: they are
     those of one run, for every part and image."""
-    made = [
-        getattr(getattr(p, "denoiser", p), "_generator", None) for p in priors
-    ]  # fmt: skip
-    drawn = [(g, g.get_state()) for g in made if g is not None]
+    drawn = [(g, g.get_state()) for g in generators(priors)]
 
     def back() -> None:
         for g, state in drawn:
