@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import gc
 import pickle
+import sys
 import types
 import weakref
 
@@ -13,7 +14,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native
+from mrlang import _native, _stream, _tape
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -456,6 +457,42 @@ def test_mixed_steps(kind, monkeypatch):
     for a, c, d in zip(want, plain, again, strict=True):
         assert rel(a, c) < 2e-3
         assert rel(d, c) < 2e-3
+
+
+@pytest.mark.parametrize("anderson", [0, 3])
+def test_a_gradient_waits_in_host_memory(anderson, monkeypatch):
+    """As on a card: what the solves of a gradient do not need is away meanwhile, the
+    numbers are the same, and a gradient that somebody else has stays as it is."""
+    A, b = well_posed("cpu")
+    net = Damp()
+
+    def solve(keep=None):
+        net.zero_grad()
+        block = mr.ADMMBlock(P.ImplicitPrior(net), rho=0.5, cg_tol=1e-7)
+        x = mr.FixedPoint(block, 200, 1e-5, anderson=anderson)(A.N, b)
+        if keep is not None:
+            x.register_hook(lambda g: keep.append(g))
+        x.abs().square().sum().backward()
+        return [x.detach(), *(p.grad.clone() for p in net.parameters())]
+
+    want = solve()
+    away, freed, kept = [], [], []
+    monkeypatch.setattr(_stream, "aside", lambda t: away.append(1) or t.clone())
+    monkeypatch.setattr(_stream, "fetched", lambda t, device: t.clone())
+    resize = torch.UntypedStorage.resize_
+
+    def noted(self, size):
+        freed.append(sys._getframe(1).f_code.co_name)
+        return resize(self, size)
+
+    monkeypatch.setattr(torch.UntypedStorage, "resize_", noted)
+    for keep in (None, kept):
+        freed.clear()
+        for a, c in zip(solve(keep), want, strict=True):
+            assert torch.equal(a, c)
+        assert ("_summed" in freed) == (keep is None and _tape._ALONE is not None)
+    assert away
+    assert rel(kept[0], 2 * want[0]) < 1e-6
 
 
 @pytest.mark.parametrize("room", [2, 3, 6])
