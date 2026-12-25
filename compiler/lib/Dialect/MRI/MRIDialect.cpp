@@ -285,6 +285,44 @@ FFTKernelOp::bufferize(RewriterBase &rewriter,
                                                *buffer);
   return success();
 }
+
+//===----------------------------------------------------------------------===//
+// mri.dwt_kernel
+//===----------------------------------------------------------------------===//
+
+bool DwtKernelOp::bufferizesToMemoryRead(
+    OpOperand &, const bufferization::AnalysisState &) {
+  return true;
+}
+
+bool DwtKernelOp::bufferizesToMemoryWrite(
+    OpOperand &operand, const bufferization::AnalysisState &) {
+  return operand.get() == getInput();
+}
+
+bufferization::AliasingValueList
+DwtKernelOp::getAliasingValues(OpOperand &operand,
+                               const bufferization::AnalysisState &) {
+  if (operand.get() != getInput())
+    return {};
+  return {{getResult(), bufferization::BufferRelation::Equivalent}};
+}
+
+LogicalResult
+DwtKernelOp::bufferize(RewriterBase &rewriter,
+                       const bufferization::BufferizationOptions &options) {
+  FailureOr<Value> buffer =
+      bufferization::getBuffer(rewriter, getInput(), options);
+  FailureOr<Value> filters =
+      bufferization::getBuffer(rewriter, getFilters(), options);
+  if (failed(buffer) || failed(filters))
+    return failure();
+  rewriter.create<DwtKernelBufferOp>(getLoc(), *buffer, *filters, getExtents(),
+                                     getAxis(), getTranspose());
+  bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(),
+                                               *buffer);
+  return success();
+}
 #endif // MRLANG_OPERATORS_ONLY
 
 //===----------------------------------------------------------------------===//

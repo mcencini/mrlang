@@ -43,12 +43,13 @@ EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
+BANDS, MOVED, EVEN = 16, 1, 2
 PLANES, ITEMS, ALONG_AXES = 32, 64, 131072
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
-FOLDS = "both", "lines", "other", "samples"
+FOLDS = "both", "lines", "other", "samples", "bands"
 #: Of a factor of terms side by side: each term has its own, it reads what all
 #: terms read, it adds them up.
 OWN, REPEATS, ADDS = 1, 2, 4
@@ -423,17 +424,25 @@ def added(
 
 def folded(factors: Sequence) -> list | None:
     """The product with short transforms: ``factors`` are operators, or what is
-    known of a regular pattern (``_lattice._Regular``).  An entry is an operator
+    known of a regular pattern (``_lattice._Regular``) or, with whether it is the
+    adjoint, of slices excited together (``_lattice._Bands``).  An entry is a factor
     that was given, ``(pattern, "both", weighted, adjoint)`` for one of its
     folds, ``(pattern, "held", one)`` for its weights, or ``(axes,
     centred, adjoint)`` for a transform.  None where no pattern
     stands beside its transform.
     """
-    names, words = _Names(), []
+    names, words, bands = _Names(), [], {}
     for i, f in enumerate(factors):
         if isinstance(f, LinearOperator):
             known = type(_plain(f)[0]) is FFT
             words += _factor(f, names(f), known=known)
+            continue
+        if isinstance(f, tuple):
+            f, adjoint = f
+            name = bands.setdefault(id(f), len(factors) + i)
+            flags, rank = MOVED * f.moved | EVEN * f.even, len(f.shape)
+            words += [BANDS, int(adjoint), name, flags, rank, rank, rank]
+            words += [f.axis, 0, 0]
             continue
         other, lines = f.axes
         (along, across), flags = f.found.varies, SHIFTED * (f.found.step != 0)
@@ -443,18 +452,22 @@ def folded(factors: Sequence) -> list | None:
         words += [REGULAR, 0, len(factors) + i, flags, rank, rank, 2, lines, at, 0]
     room = _answer((len(factors), 0, *words))
     out: list = []
+    changed = False
     for i in range(1, len(room), ANSWER):
         what, a, b = room[i : i + ANSWER]
+        if what in (FOLDED, HELD):
+            changed = True
+            of = factors[a][0] if isinstance(factors[a], tuple) else factors[a]
         if what == FOLDED:
-            out.append((factors[a], FOLDS[b >> 2], bool(b & 2), bool(b & 1)))
+            out.append((of, FOLDS[b >> 2], bool(b & 2), bool(b & 1)))
         elif what == HELD:
-            out.append((factors[a], "held", bool(b)))
+            out.append((of, "held", bool(b)))
         elif what == FOURIER:
             axes = tuple(k for k in range(64) if b >> k + 1 & 1)
             out.append((axes, bool(a), bool(b & 1)))
         else:
             out.append(factors[a])
-    return out if any(type(f) is tuple for f in out) else None
+    return out if changed else None
 
 
 def _along(some: list[int], g: Pad) -> None:

@@ -71,6 +71,8 @@ What it still takes, not measured here:
 | axes a pattern is alike along: no transform (off) | `NormalRules.cpp` (`AlikeAlongAxes`), from a size of one in the weights' type | done |
 | the same, moved to the data | `runtime/common/rules.h` (`readout`), C++ that the compiler shares; `_rules.decouple` makes the factors | done |
 | regular undersampling as a fold, short transforms | `NormalRules.cpp` (`ShortTransforms`, on `mri.regular`); `_lattice.regular` reads the lattice off the mask, a fact given to it, and `_Regular` makes the tables | done |
+| slices excited together: the readout transformed once for all, slices and lines folded | `NormalRules.cpp` (`SlicesTogether`, on `mri.bands`); `_lattice._Bands` reads the row off the matrix, a fact given to the rule, and makes the tables | done |
+| ramp resampling on the acquired lines alone | `_lattice._on_lines` | nothing: the product stays as it is, a mask read off the weights goes to the operator |
 | GRAPPA into the coil maps | `NormalRules.cpp` (`KernelsIntoMaps`, on `mri.kernels`, `mri.merged`); that a mask is the kernels' lattice is a fact given to it, `_grappa._with_kernels` makes the maps | done |
 | normal of items (frames, contrasts) in one coil loop | `NormalRules.cpp` (`SideBySide`, on `mri.batch`); `_beside.py` makes the factors, `_encodings.items_normal` asks | done |
 | segments along the readout in one coil loop, for any chain of transforms, paddings, weights and coils | the same rule; with samples off the grid `SumIntoSamples` makes their weights a basis | done |
@@ -84,7 +86,7 @@ What it still takes, not measured here:
 | frames, phases, contrasts solved one after another | `NormalRules.cpp` (`ProductIntoItems`, on `mri.items`); `_items._less` makes the factors of one of them | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
 | a run of factors a kernel exists for | `_apply._plan` | the longest from the first factor on, as now: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
-| what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |
+| what may run in slabs | `slabs.h` cuts; `_stream._restrict` says what an operator is on a slab of it | nothing: how an operator acts on part of an axis is a fact about it, and no product is rewritten |
 
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
 they pick among what the rules offer.
@@ -133,8 +135,41 @@ gap marked "?" has never been measured.
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
-| `wavelet.*` | `mri.dwt` steps | handmade is the default, ? on the A40 | several levels in one pass |
+| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
 | `low_rank.*`, `networks.*`, `rigid.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+
+### Wavelets on a processor
+
+The generator sees all steps of a transform. Where no step runs along the first axis (coils,
+slices, frames), a thread does all levels of one image before the next, which stays in its
+cache; in a volume the axes within a slice are done slice by slice. Along the last axis a
+register takes neighbouring results of one line, not one result of each of eight lines, so
+nothing is gathered. The handmade code goes over the whole array once an axis and level.
+
+Four cores, 3 levels (`*`: 5), periodic, forward / back in ms, median of 7; both hold the answer
+and a few KiB a thread. AVX-512, "before" is the generated kernel of 2000c0a, forward:
+
+| | filter | before | handmade | generated |
+|---|---|---|---|---|
+| 8 x 256 x 256, in plane | db4 | 26.6 | 1.65 / 1.91 | 0.31 / 0.37 |
+| 1024 x 1024 | db4 | 60.9 | 5.99 / 5.28 | 1.68 / 1.79 |
+| 128 x 128 x 128 | db4 | 210 | 9.58 / 10.7 | 3.77 / 3.76 |
+| 256 x 256 x 256 | db4 | | 111 / 129 | 48.3 / 51.2 |
+| 24 x 320 x 320 *, in plane | db4 | | 10.9 / 12.6 | 2.94 / 2.75 |
+
+With AVX2 and with SSE alone the ratios are 2 to 4.5.
+
+The priors' transforms, any size with BART's mirrored edges, take the same lines (`dau2`, all
+levels; the coefficients and a line a thread are all the memory, as before):
+
+| | handmade, there / back | generated |
+|---|---|---|
+| 8 x 256 x 256, in plane | 1.86 / 2.33 | 0.53 / 0.68 |
+| 128 x 128 x 128 | 7.84 / 9.36 | 2.55 / 3.27 |
+| 60 x 190 x 170 | 7.18 / 9.12 | 2.48 / 3.32 |
+| 24 x 320 x 320, in plane | 8.84 / 10.2 | 2.17 / 2.93 |
+| 10 steps of FISTA, 16 coils, 320 x 320 | 46.2 | 39.9 |
+| 10 steps of FISTA, 8 coils, 128 x 128 x 128 | 656 | 521 |
 
 ## Order
 
@@ -146,8 +181,7 @@ gap marked "?" has never been measured.
    user puts together by hand is not asked about yet (`_Block._normal`).
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.  Done.
-5. Labels: slabs, readout, axis order.
-   Then the planner in C++.
+5. The planner in C++: cost, schedules, passes, slabs, budgets.  Done.
 6. The small ones: ramp, motion, several cards.  Done.
 7. Handmade kernels one by one, pairs first.
 

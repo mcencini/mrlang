@@ -709,6 +709,9 @@ Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// On an mri.dwt: becomes a step in place, which `mri-lower-wavelet` writes.
+constexpr StringLiteral IN_PLACE = "in_place";
+
 /// mri.dwt.  The loop nest is the data's dimensions plus the filter taps
 /// (and, for the adjoint, the two channels) as reductions; the source entry
 /// and the coefficient are selected per point, so entries outside the block
@@ -717,6 +720,17 @@ Data emitDwt(OpBuilder &b, Location loc, DwtOp op, Data x, bool adjoint) {
   x = settle(b, loc, x);
   RankedTensorType type = op.getType().getDomain();
   Type elem = type.getElementType();
+  if (op->hasAttr(IN_PLACE)) {
+    // The first step works on a copy: a pass, which fuses with what made the
+    // data and writes where the result goes.
+    if (!x.value.getDefiningOp<DwtKernelOp>()) {
+      Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+      x.value = b.create<linalg::CopyOp>(loc, x.value, init).getResult(0);
+    }
+    x.value = b.create<DwtKernelOp>(loc, x.value, op.getFilters(),
+                                    op.getExtents(), op.getAxis(), adjoint);
+    return x;
+  }
   Type real = realTypeOf(elem);
   unsigned rank = type.getRank(), axis = op.getAxis();
   unsigned loops = rank + (adjoint ? 2 : 1);
@@ -1149,6 +1163,12 @@ struct LowerToLinalgPass
                      "neighbouring passes even when sizes are not static"),
       llvm::cl::init(false)};
 
+  Option<bool> waveletsInPlace{
+      *this, "wavelets-in-place",
+      llvm::cl::desc("Wavelet steps stay kernels on a buffer, for "
+                     "mri-lower-wavelet"),
+      llvm::cl::init(false)};
+
   StringRef getArgument() const final { return "mri-lower-to-linalg"; }
   StringRef getDescription() const final {
     return "Lower mri.apply to linalg operations and mri kernels";
@@ -1162,6 +1182,10 @@ struct LowerToLinalgPass
   void runOnOperation() override {
     SmallVector<ApplyOp> applies;
     getOperation().walk([&](ApplyOp op) { applies.push_back(op); });
+    if (waveletsInPlace)
+      getOperation().walk([](DwtOp op) {
+        op->setAttr(IN_PLACE, UnitAttr::get(op.getContext()));
+      });
 
     for (ApplyOp apply : applies) {
       OpBuilder b(apply);

@@ -33,6 +33,7 @@ import mrlang as mr  # noqa: E402
 from mrlang import _encodings, _lattice, _layout  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
+    WAVELET_LINES,
     build_library,
     build_runtime,
     host_target,
@@ -908,7 +909,9 @@ def main() -> None:
         return
     forms = both_parities(catalog())
     for kind in kinds:
-        build("kernels", kind, forms, out, target)
+        # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
+        more = [(WAVELET_LINES, False)] if kind == "cpu" else []
+        build("kernels", kind, forms + more, out, target)
 
 
 if __name__ == "__main__":
