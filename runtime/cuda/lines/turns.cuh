@@ -414,8 +414,8 @@ struct Leg {
  * every frequency, transforms them back and puts them down (`k_shear` in
  * runtime/cuda/rigid.cu).  The first pass takes what the kernel loads, summed over
  * the coils, and the last gives what it stores. */
-template <bool In, bool Out, class Op>
-MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool first, bool last, Length l, const cplx* table,
+template <bool In, bool Out, class Op, class L>
+MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool first, bool last, L l, const cplx* table,
 		unsigned T, cplx* smem, size_t block, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
@@ -531,8 +531,8 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 
 #ifdef __CUDACC__
 
-template <bool In, bool Out, class Op>
-__global__ void turned_kernel(Op op, Leg leg, cplx* work, bool first, bool last, Length l, const cplx* table, unsigned T)
+template <bool In, bool Out, class Op, class L>
+__global__ MRLANG_REGISTERS(L) void turned_kernel(Op op, Leg leg, cplx* work, bool first, bool last, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	turned_block<In, Out>(op, leg, work, first, last, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
@@ -541,8 +541,17 @@ __global__ void turned_kernel(Op op, Leg leg, cplx* work, bool first, bool last,
 template <bool In, bool Out, class Op>
 bool turned_pass(const Op& op, const Leg& leg, cplx* work, bool first, bool last, Length l, const cplx* table, unsigned T, size_t blocks)
 {
-	turned_kernel<In, Out, Op><<<(unsigned)blocks, threads_for(l.P), shared_of(l.P, T), stream()>>>(op, leg, work, first, last, l, table, T);
-	return cudaSuccess == cudaGetLastError();
+	return by_length(l, [&] (auto l) {
+
+		using L = decltype(l);
+		static const Room room = room_of(turned_kernel<In, Out, Op, L>);
+		const size_t shared = shared_of(l.P, T);
+		unsigned threads = ((0 != tune().threads) || (0 == room.registers)) ? threads_for(l.P) : filling(room.registers, shared);
+
+		threads = (threads > room.most) ? room.most / 32 * 32 : threads;
+		turned_kernel<In, Out, Op, L><<<(unsigned)blocks, threads, shared, stream()>>>(op, leg, work, first, last, l, table, T);
+		return cudaSuccess == cudaGetLastError();
+	});
 }
 
 #else
