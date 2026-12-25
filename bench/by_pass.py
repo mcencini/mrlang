@@ -98,6 +98,8 @@ out = show(
     f"{n}^3 rank {a.rank} {a.how} {a.tune} lib {os.environ.get('MRLANG_LINES_LIBRARY', '')}"
 )
 print("arguments of the first:", out[0][1])
+y = N(x)
+print(f"answer {float(y.norm()):.9g} {complex(y.reshape(-1)[::997].sum()):.7g}")
 if a.sweep:
     for threads in (128, 192, 256, 320, 384, 512):
         for strided, inner in ((4, 1), (8, 2), (16, 4), (16, 8)):
