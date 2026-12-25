@@ -5,6 +5,8 @@ their fixed points against the converged solvers."""
 import copy
 import dataclasses
 import gc
+import itertools
+import math
 import pickle
 import sys
 import types
@@ -713,6 +715,56 @@ def test_a_step_leaves_nothing_to_the_garbage_collector(name):
         gc.enable()
 
 
+AXES = (-2, -1)
+SPLITS = {
+    "tv": ("TotalVariation", {}),
+    "tv, each": ("TotalVariation", {"isotropic": False}),
+    "tv, scaled": ("TotalVariation", {"scales": (1.0, 0.3)}),
+    "tgv": ("TotalGeneralizedVariation", {}),
+    "tgv, scaled": ("TotalGeneralizedVariation", {"scales": (1.0, 0.3)}),
+}
+
+
+def two_steps(kind, second, A, b, native):
+    """Two steps with another rho, and three that nobody looks into."""
+    name, how = SPLITS[kind]
+    prior = getattr(mr.priors, name)(AXES, 0.03, **how)
+    if second:
+        other = getattr(mr.priors, name)(AXES, 0.05)
+        prior = mr.priors.InfimalConvolution(prior, other)
+    solve = {"cg_iters": 5, "cg_tol": 0.0}
+    block = mr.ADMMBlock(prior, rho=[0.5, 0.8, 0.8], **solve)
+    block.native = native
+    with torch.no_grad():
+        state = block.start(A.N, b)
+        for _ in range(2):
+            state = block(state, A.N)
+        whole = mr.Unrolled(block, 3)(A.N, b)
+    return [state.x, *state.w, *getattr(state, "fields", ()), whole]
+
+
+@pytest.mark.parametrize("second", [False, True])
+@pytest.mark.parametrize("kind", SPLITS)
+def test_a_shrinkage_formed_where_it_is_read(kind, second, monkeypatch):
+    A, b = problem("cpu", (15, 12))
+    want = two_steps(kind, second, A, b, False)
+    made, init = [], _tape.Compiled.__init__
+
+    def counted(self, *args):
+        init(self, *args)
+        made.append(self)
+
+    monkeypatch.setattr(_tape.Compiled, "__init__", counted)
+    for a, c in zip(two_steps(kind, second, A, b, True), want, strict=True):
+        assert rel(a, c) < 1e-5
+    # Beside its inputs the loop holds no array of a split's size, but for what
+    # a last step may leave.
+    sizes = [math.prod(c) for c in made[-1].cells]
+    split = want[1].numel()
+    assert sum(s == split for s in sizes) <= 1 + second
+    assert made[-1].vectors < 7
+
+
 # --- a card's version -----------------------------------------------------------------
 
 
@@ -766,6 +818,13 @@ def test_the_steps_of_a_card(wide, tmp_path, monkeypatch):
         for a, c in zip(got, want, strict=True):
             assert rel(a, c) < (1e-11 if wide else 2e-5), name
     assert len(calls) > 5 * len(names)
+    for kind, second in [] if wide else itertools.product(SPLITS, (False, True)):
+        want = two_steps(kind, second, A, b, False)
+        with monkeypatch.context() as m:
+            m.setattr(_native, "solver_library", lambda kind, wide=False: card)
+            got = two_steps(kind, second, A, b, True)
+        for a, c in zip(got, want, strict=True):
+            assert rel(a, c) < 1e-5, kind
     with monkeypatch.context() as m:
         m.setattr(_native, "solver_library", lambda kind, wide=False: card)
         test_what_is_mixed(3, torch.complex128 if wide else torch.complex64)
