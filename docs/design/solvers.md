@@ -939,10 +939,45 @@ wavelet problem.
 
 `mr.adam(loss, x0, step=, prior=, monitor=)` minimizes any real function PyTorch can
 differentiate: waveforms, pulses, whole sequences. The unknown is a tensor or a list of
-them, real or complex, in single or double precision. `loss` and what it means belong to
-the caller; the update is one pass of the solver module, with the numbers of
-`torch.optim.Adam` (equal to 1e-12 in double precision after 200 steps). It takes 10 us
-for 1000 numbers, 57 in PyTorch.
+them, real or complex, in single or double precision. The loop, the moments, the
+schedule and the constraints are in C++ (`runtime/adam.h`, `runtime/common/adam.h`),
+with the numbers of `torch.optim.Adam` (equal to 1e-12 in double precision after 200
+steps). Update and projection are one pass over the arrays, in place.
+
+What is called back depends on the loss:
+
+- A function of the user's own: that call and its derivative, once an iteration.
+- `mr.Misfit(F, y, lam=, prior=)`, `1/2 ||F(x) - y||^2 + lam/2 ||x||^2 + g(x)`, with a
+  linear `F` and complex `x`: nothing, but for an energy `g` or a monitor. The gradient is
+  `N x - b + lam x`, formed inside the update's pass; where the kernel has the places of
+  the image apart, a CPU goes from the product through the update one place at a time,
+  and no array holds the product. (The same trips as `fista`'s.)
+- `mr.Misfit` with a nonlinear `F`: the model's evaluation, as in `gauss_newton`.
+  PyTorch records nothing.
+
+`Misfit` is also an ordinary function of `x`, so it can be one term of a larger loss.
+
+Moments of a complex image of 32 MiB or more are in half precision, as the splits of
+ADMM are. The first is stored as it is, the second as its root. That one changes by less
+than a half resolves (`1 - beta2` is a thousandth), so it is rounded up or down by
+chance, which is right on average. After 600 steps of a small SENSE problem `x` was 1e-3
+from the run in full precision and the objective 17.0167 against 17.0167; bfloat16 gave
+17.06. A run costs the same time.
+
+Measured (`bench/descent.py`), 4 cores with AVX-512, 3-D Cartesian SENSE, 4 coils, ms an
+iteration and MiB at the peak; the objective reached is the same in all rows:
+
+| | 128^3 | | 192^3 | |
+|---|---|---|---|---|
+| `torch.optim.Adam` on `1/2 ||A x - y||^2` | 118 | 304 | 365 | 1026 |
+| the same, `fused=True` on real numbers | 106 | 304 | 351 | 1026 |
+| fused, with `N x - b` written by hand | 52 | 64 | 169 | 216 |
+| `mr.adam`, the loss called back | 105 | 304 | 341 | 972 |
+| `mr.adam(mr.Misfit(A, y))` | 19 | 65 | 79 | 164 |
+
+The update alone, for a gradient that is given, in us: 1000 numbers 57 in PyTorch, 164
+fused, 13 here (with the call for the loss); 10 million 29700, 12800 and 6700. Not run on
+a card yet; the card's kernels were checked by running them on the CPU.
 
 Constraints are projections after every update (`mr.priors.Ball` for a peak limit,
 `Box`, or a function). Adam scales each real number by itself, and a projection onto a
@@ -1061,7 +1096,7 @@ What makes the difference:
 | `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
 | `admm` | BART `src/iter/admm.c`; inner solves that end by the residual of their warm start: none of the references (BART's `cg_eps` and riesling's `aTol` are relative to the right-hand side) |
 | `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
-| `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch |
+| `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch; moments in half precision and the joined gradient: none |
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
 | blocks and their states | bartorch `optim/_blocks.py` |
