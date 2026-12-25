@@ -170,6 +170,19 @@ NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
   every 32 rows.
 - The answers differ from bartorch's by at most 7e-7.
 
+The joint fit as a whole solve on the A40, 3 Gauss-Newton steps of 40 iterations, 12 coils,
+turned about all axes (`src/tests/bench_joint.py`). Before the rewrite for many rows and with
+units that did not follow the data; to be measured again:
+
+| lines | | time | memory added | misfit |
+|---|---|---|---|---|
+| the scan's lattice | bartorch | 6.5 s | 2739 MiB | 0.0337 |
+| the scan's lattice | mrlang | 4.7 s | 1322 MiB | 0.0384 |
+| random | bartorch | 53.3 s | 10452 MiB | 0.0948 |
+| random | mrlang | 106.9 s | 1781 MiB | 0.0949 |
+| random, 8 GB free | bartorch | out of memory | | |
+| random, 8 GB free | mrlang | 107.0 s | 1781 MiB | 0.0949 |
+
 What made the first version twice as slow as bartorch, for whoever writes such a kernel:
 divisions of 64-bit indices and shifts in double precision in the phase; values of an odd
 factor's transform in a thread's local memory (`Odd` has them in registers); one value of a
