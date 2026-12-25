@@ -1,4 +1,4 @@
-"""How much room a card's encoding and adjoint of posed shots want (``_ShotLines._room``).
+"""How much room the encoding and adjoint of posed shots want on a card.
 
     python src/tests/bench_motion_room.py --coils 32 --kernels 24 [--random]
 
