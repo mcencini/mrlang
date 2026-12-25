@@ -32,6 +32,8 @@ void registerEPGPasses();
 
 /// Products with a matrix along one axis -> loops over registers (LowerMatrix.cpp).
 void registerMatrixPasses();
+/// Kernels that take a place of the grid at a time (SharePlaces.cpp).
+void registerPlacesPasses();
 /// Wavelet steps on a buffer -> loops for a processor (LowerWavelet.cpp).
 void registerWaveletPasses();
 

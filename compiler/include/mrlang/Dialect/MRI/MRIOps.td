@@ -269,6 +269,39 @@ def MRI_JointOp : MRI_Op<"joint", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_DecaysOp : MRI_Op<"decays", [Pure]> {
+  let summary = "A model's derivative made of its formula, a decay at every place.";
+  let description = [{
+    `out[t, p, i..] = a[t, p] + b[t, p] exp(-after[t] rates[i..])`
+
+    Like `mri.expand` not an operator but the weights of one, for `mri.joint`:
+    a kernel that takes them a place at a time never holds them.
+  }];
+  let arguments = (ins AnyRankedTensor:$a, AnyRankedTensor:$b,
+                       AnyRankedTensor:$after, AnyRankedTensor:$rates);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$a `,` $b `,` $after `,` $rates attr-dict `:` type($a) `,` type($b) `,` type($after) `,` type($rates) `->` type($result)";
+}
+
+def MRI_SeriesOp : MRI_Op<"series", [Pure]> {
+  let summary = "The images of a model that is linear in its last maps.";
+  let description = [{
+    `out[t, i..] = sum_j jac[t, P - K + j, i..] maps[j, i..]`, with the `K` maps
+    that the model is linear in: by its derivative its images need not be held.
+    `P` and `K` are known.
+  }];
+  let arguments = (ins AnyRankedTensor:$jac, AnyRankedTensor:$maps);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$jac `,` $maps attr-dict `:` type($jac) `,` type($maps) `->` type($result)";
+}
+
+def MRI_AccumulateOp : MRI_Op<"accumulate", [Pure, AllTypesMatch<["input", "given", "result"]>]> {
+  let summary = "given + factor * input";
+  let arguments = (ins AnyRankedTensor:$input, AnyFloat:$factor, AnyRankedTensor:$given);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $factor `,` $given attr-dict `:` type($input) `,` type($factor)";
+}
+
 def MRI_DwtOp : MRI_Op<"dwt", [Pure]> {
   let summary = "One periodic two-channel wavelet step along an axis, on a block.";
   let description = [{
