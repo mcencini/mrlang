@@ -84,7 +84,7 @@ def check_cards() -> None:
         return
     _runtime.runtime("cuda")
     assert _runtime.lines() is not None and _runtime.fast_lines() is not None
-    for stem in ("kernels", "models", "nufft", "paired", "pulse"):
+    for stem in ("kernels", "models", "nufft", "pulse"):
         assert _runtime.kernel_path(f"{stem}_cuda.so").is_file(), stem
     print(f"cuda: {len(_runtime.card_libraries())} libraries in mrlang-cuda")
 

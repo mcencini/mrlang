@@ -245,13 +245,10 @@ def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
     """cuFFTDx's kernels are compiled for named cards.  On another one they are
     left out before anything is launched, and the generated kernels, which the
     driver compiles for any card, take over."""
-    from mrlang import _paired
-
     here = {}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: here["is"])
     lib = type("Library", (), {})()
-    monkeypatch.setattr(_paired, "_library", lambda: lib)
     monkeypatch.setattr(_runtime, "_fast_lines", lambda: lib)
     cards = {
         (7, 5): False,  # T4
@@ -263,7 +260,6 @@ def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
     }
     for card_is, runs in cards.items():
         here["is"] = card_is
-        assert (_paired.library() is lib) == runs
         assert (_runtime.fast_lines() is lib) == runs
     here["is"] = (12, 1)
     assert _runtime.runs_on_card("75 80 120") and not _runtime.runs_on_card("90 100")
