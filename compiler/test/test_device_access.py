@@ -98,3 +98,25 @@ def test_a_block_may_have_any_number_of_threads(ptx):
     assert kernels
     assert len(re.findall(r"%ctaid\.x", ptx)) == kernels
     assert len(re.findall(r"%ntid\.x", ptx)) == kernels
+
+
+def test_a_card_reads_the_numbers_of_a_shift_itself():
+    """They lie in its memory: read by the caller, the process ended there."""
+    sys.path[:0] = [str(ROOT / "src")]
+    import torch
+    from mrlang import _compile
+    from mrlang._apply import form
+    from mrlang._linop import FFT, Ramp
+
+    shape = (4, 6, 8)
+    F = FFT(shape, axes=(1,), centred=False)
+    A = F.H @ Ramp(shape, torch.zeros(3, dtype=torch.float64), 1) @ F
+    text, _ = form(A, device=torch.device("cuda"), dtype=torch.complex64)
+    passes = ["--canonicalize", "--mri-lower-to-linalg"]
+    passes += [*_compile._FRONT, *_compile._CUDA[0]]
+    done = subprocess.run(
+        [OPT, "-", *passes], input=text, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    host, card = done.stdout.split("gpu.module", 1)
+    assert "memref.load" in card and "memref.load" not in host

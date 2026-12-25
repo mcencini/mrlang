@@ -18,7 +18,7 @@
 //   bandwidth, much less than three quarters are lost.
 // - How long a line is.  The library's price of a point depends on the prime factors of
 //   the length (`cost::line`): 310 and 496, both with a 31, cost oneMKL four times what
-//   320 and 512 do.
+//   320 and 512 do, and the runtime's own passes for such lengths about twice.
 // - Whether pages are new.  An array above what the C library keeps for itself is given
 //   back and asked for again in every call, and the system clears each page of it.
 //   Compiled code keeps more for itself, and what is beyond that comes in pages of 2

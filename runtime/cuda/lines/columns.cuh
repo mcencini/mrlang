@@ -15,7 +15,7 @@
 #include "fold.cuh"
 #include "made.cuh"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 struct Columned {
 
@@ -55,12 +55,6 @@ struct PieceMaps {
 	size_t row(size_t r) const { return r * nx + x0; }
 };
 
-struct MadeOf {
-
-	Made from;
-	Matrix by[3];
-};
-
 template <>
 struct PieceMaps<MadeOf> {
 
@@ -69,7 +63,7 @@ struct PieceMaps<MadeOf> {
 
 	static size_t room(size_t piece) { return piece; }
 	PieceMaps(const Columned&, const MadeOf& m, size_t T, cplx* out) : maker(m.from, m.by, T), made(out) {}
-	void take(size_t coil, size_t x0, size_t n) { maker.make(coil, x0, n, made); }
+	void take(size_t coil, size_t x0, size_t) { maker.make(coil, x0, made); }
 	Maps maps(void) const { return Maps{ made, 0 }; }
 	size_t row(size_t r) const { return r * maker.T; }
 };
@@ -242,7 +236,10 @@ inline int columned(const Columned& f, const Made& m)
 	if ((0 == m.m[0]) || (0 == m.m[1]) || (0 == m.m[2]))
 		return 1;
 
-	return columned(f, MadeOf{ m, { Matrix(m.by[0], f.n[0], m.m[0]), Matrix(m.by[1], f.n[1], m.m[1]), Matrix(m.by[2], f.n[2], m.m[2]) } });
+	Columned scaled = f;
+
+	scaled.scale = m.scale;
+	return columned(scaled, MadeOf(m, f.n));
 }
 
 #else

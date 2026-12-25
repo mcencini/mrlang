@@ -526,6 +526,9 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
     answers<mrlang::cost::columned>("columned", "columned(coils, image): whether a few places of the "
                                                 "readout go through all coils"),
+    answers<mrlang::cost::made_inside>("made_inside",
+                                       "made_inside(coils, image): whether maps of k-space "
+                                       "kernels are made in the kernel of a regular pattern"),
     answers<mrlang::cost::large>("large", "large(bytes): whether a function is kept as bfloat16 "
                                           "and may stay on the host"),
     answers<mrlang::cost::narrow>("narrow", "narrow(places, rank)"),
@@ -564,7 +567,7 @@ PyMethodDef functions[] = {
     answers<patches::together>("together", "together(asked, found, limit, each, budget): patches"),
     answers<patches::recorded>("recorded", "recorded(asked, limit, first, more, room, budget): "
                                           "patches of a pass with its gradient"),
-    answers<patches::planes>("planes", "planes(area, budget or -1, images, waiting, widths): "
+    answers<patches::planes>("planes", "planes(area, budget or -1, images, waiting, widths, card): "
                                        "planes that go through a network together"),
     python<patches_judged>("judged", "judged(left, now, best, known, rate, load): the same four "
                                     "after a way of running patches was timed"),

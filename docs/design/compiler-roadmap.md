@@ -407,7 +407,10 @@ speeds do not describe one. It counts, for each parallel loop:
   two threads on one core do less than two cores;
 - the FFT library's price of a length. In oneMKL a length with a factor 17 or
   31 (136, 272, 310, 496) costs 4 to 5 times its neighbours, which matters for
-  EPI matrices; in DUCC0, used on AMD and Arm, much less;
+  EPI matrices, so the runtime has passes of its own for factors from 17 to 127
+  (`PrimePlan` in `runtime/cpu/fft.cpp`), 1.5 to 2 times a neighbour's price down the
+  columns and 2 to 4 along the rows;
+  in DUCC0, used on AMD and Arm, much less;
 - memory the system has to clear: answers above 32 MiB (or more than 64 MiB of
   them together), which are given back after every call;
 - products between coefficients by the core's clock and registers. In a line

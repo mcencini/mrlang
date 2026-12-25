@@ -433,6 +433,17 @@ def test_the_symbol_of_differences():
         assert rel(got, torch.fft.fftshift(y)) < 1e-5
 
 
+def test_the_correlation_of_smooth_maps_on_a_coarser_grid():
+    """Which serves one solve; of rough maps it is taken in full."""
+    A, _, _ = problem("radial", "cpu", 64)
+    got, want = _precond.Circulant._of_normal(A.N), mr.Circulant(A)
+    assert not torch.equal(got.spectrum, want.spectrum)
+    assert rel(got.spectrum, want.spectrum) < 5e-3
+    A = mr.Sense(random(3, 32, 32), traj=points(3))
+    got, want = _precond.Circulant._of_normal(A.N), mr.Circulant(A)
+    assert torch.equal(got.spectrum, want.spectrum)
+
+
 CHOSEN = [
     "radial",
     "one coil",
@@ -441,6 +452,9 @@ CHOSEN = [
     "complex basis",
     "mask basis",
     "3-D",
+    "items",
+    "items basis",
+    "two bases",
 ]
 
 
@@ -455,11 +469,11 @@ def test_admm_makes_it_from_the_normal_operator(name, sets, monkeypatch):
     like = torch.zeros(A.ishape, dtype=torch.complex64)
     got, want = _precond.chosen(N, like, "cpu", 30), mr.Circulant(A)
     assert got.once and got.coupled == want.coupled
-    assert torch.equal(got.spectrum, want.spectrum)
+    assert float((got.spectrum - want.spectrum).abs().max()) < 1e-5 * want.largest
     assert _precond.chosen(N, like, "cpu", 3) is None  # too few iterations
 
 
-@pytest.mark.parametrize("name", ["frames", "items", "two bases", "segments"])
+@pytest.mark.parametrize("name", ["frames", "segments"])
 def test_admm_makes_none_where_it_does_not_help_or_fit(name, monkeypatch):
     monkeypatch.setattr(_precond, "_SMALL", 0)
     A = ENCODINGS.get(name, ENCODINGS["radial"])()

@@ -1142,9 +1142,6 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
     }
     return out;
   };
-  SmallVector<Value> shared;
-  if (!each)
-    shared = numbers(b, loc);
   auto size = [&](unsigned a) -> Value {
     return b.create<arith::IndexCastOp>(
         loc, i64, getValueOrCreateConstantIndexOp(b, loc, x.sizes[a]));
@@ -1168,7 +1165,8 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
         auto at = [&](unsigned a) -> Value {
           return nb.create<arith::IndexCastOp>(l, i64, nb.create<linalg::IndexOp>(l, a));
         };
-        const SmallVector<Value> number = each ? numbers(nb, l) : shared;
+        // Read in here: on a card the numbers lie in its memory, not the host's.
+        const SmallVector<Value> number = numbers(nb, l);
         Value d = number[2];
         for (unsigned i = 0; i < 2; ++i) {
           Value c = nb.create<arith::SubFOp>(

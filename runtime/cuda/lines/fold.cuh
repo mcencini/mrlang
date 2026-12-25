@@ -31,7 +31,7 @@
 #include <vector>
 #endif
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* One mri.fold's tables: `to` of (places, short grid.., k), phases of the long
  * grid. */
@@ -708,46 +708,59 @@ inline void along_lines(cplx* tile, size_t sets, size_t P, size_t n, bool fwd)
 	mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
 }
 
-template <class Map>
-void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size_t n, cplx* room, size_t* place, cplx* phases)
-{
-	const size_t B = f.second.many, M = f.first.many, P = f.P, L = f.along;
-	cplx *const in = room, *const out = in + B * M * P * n, *const tile = out + B * M * P * n, *const joined = tile + B * P * n;
+/* The short lines that go together (`row`), n places of the readout wide from
+ * x0 on: which places of the image fall on them, and room for these in and out. */
+struct FoldedPiece {
 
-	for (size_t b = 0, k = 0; b < B; b++)
-		for (size_t m = 0; m < M; m++)
-			for (size_t j = 0; j < P; j++, k++) {
+	const Folded& f;
+	unsigned row;
+	size_t x0, n;
+	size_t* place;
+	cplx *phases, *in, *out;
+	size_t given = n;	/* places that there are, the others being zero */
 
-				place[k] = fallen(f, b, m, row, j, &phases[k]) * f.nx + x0;
-				turned(in + k * n, f.src + place[k], phases[k], n);
-			}
+	size_t places(void) const { return (size_t)f.second.many * f.first.many * f.P; }
 
-	memset((void*)out, 0, sizeof(cplx) * B * M * P * n);
+	void take(void) const
+	{
+		const size_t M = f.first.many, P = f.P;
 
-	auto turn = [&](size_t b, size_t e) {
-
-		const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * P + (L ? (size_t)row * P : (size_t)row)) + (1 - L)];
-		return f.second.phases[L ? other * P + e : e * f.N[1] + other];
-	};
-
-	for (size_t coil = 0; coil < f.coils; coil++) {
-
-		memset((void*)tile, 0, sizeof(cplx) * B * P * n);
-
-		for (size_t b = 0, k = 0; b < B; b++)
+		for (size_t b = 0, k = 0; b < f.second.many; b++)
 			for (size_t m = 0; m < M; m++)
 				for (size_t j = 0; j < P; j++, k++) {
 
-					const size_t next = k + MRLANG_FOLD_AHEAD, all = B * M * P;
-
-					if (MRLANG_FOLD_AHEAD && ((next < all) || (coil + 1 < f.coils)))
-						ask_for(line_of(map, coil + next / all, place[next % all]), n * map.bytes);
-
-					onto(tile + (b * P + j) * n, in + k * n, map, coil, place[k], n);
+					place[k] = fallen(f, b, m, row, j, &phases[k]) * f.nx + x0;
+					turned(in + k * n, f.src + place[k], phases[k], n);
 				}
 
+		memset((void*)out, 0, sizeof(cplx) * places() * n);
+	}
+
+	/* The short lines of `coils` coils at the head of `room`, B P of them n wide for
+	 * each, through what is between the folds; one more line of room behind them. */
+	void short_lines(cplx* room, size_t coils = 1) const
+	{
+		const size_t B = f.second.many, P = f.P;
+
 		if (f.transformed)
-			along_lines(tile, B, P, n, true);
+			along_lines(room, coils * B, P, n, true);
+
+		for (size_t c = 0; c < coils; c++)
+			between(room + c * B * P * n, room + coils * B * P * n);
+
+		if (f.transformed)
+			along_lines(room, coils * B, P, n, false);
+	}
+
+	void between(cplx* tile, cplx* joined) const
+	{
+		const size_t B = f.second.many, P = f.P, L = f.along;
+
+		const auto turn = [&](size_t b, size_t e) {
+
+			const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * P + (L ? (size_t)row * P : (size_t)row)) + (1 - L)];
+			return f.second.phases[L ? other * P + e : e * f.N[1] + other];
+		};
 
 		for (size_t e = 0; e < P; e++) {
 
@@ -774,7 +787,7 @@ void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size
 
 				const float* const w = f.weights + (L ? row : e) * f.apart[0] + (L ? e : row) * f.apart[1] + x0 * f.apart[2];
 
-				weighted(line, w, f.apart[2], n);
+				weighted(line, w, f.apart[2], given);
 			}
 
 			for (size_t b = 0; (B > 1) && (b < B); b++) {
@@ -784,9 +797,30 @@ void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size
 				turned(tile + (b * P + e) * n, joined, by, n);
 			}
 		}
+	}
 
-		if (f.transformed)
-			along_lines(tile, B, P, n, false);
+	/* A coil there and back; `room` for its short lines. */
+	template <class Map>
+	void coil(const Map& map, size_t coil, cplx* room) const
+	{
+		const size_t B = f.second.many, M = f.first.many, P = f.P;
+		cplx* const tile = room;
+
+		memset((void*)tile, 0, sizeof(cplx) * B * P * n);
+
+		for (size_t b = 0, k = 0; b < B; b++)
+			for (size_t m = 0; m < M; m++)
+				for (size_t j = 0; j < P; j++, k++) {
+
+					const size_t next = k + MRLANG_FOLD_AHEAD, all = B * M * P;
+
+					if (MRLANG_FOLD_AHEAD && ((next < all) || (coil + 1 < f.coils)))
+						ask_for(line_of(map, coil + next / all, place[next % all]), n * map.bytes);
+
+					onto(tile + (b * P + j) * n, in + k * n, map, coil, place[k], n);
+				}
+
+		short_lines(room);
 
 		for (size_t b = 0, k = 0; b < B; b++)
 			for (size_t m = 0; m < M; m++)
@@ -794,22 +828,39 @@ void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size
 					back_from(out + k * n, tile + (b * P + j) * n, map, coil, place[k], n);
 	}
 
-	/* The solver's sum (`Last`) is not asked of the host's kernels: ends_for. */
-	for (size_t k = 0; k < B * M * P; k++) {
+	void put_down(void) const
+	{
+		/* The solver's sum (`Last`) is not asked of the host's kernels: ends_for. */
+		for (size_t k = 0; k < places(); k++) {
 
-		cplx* const __restrict to = f.dst + place[k];
-		const cplx* const __restrict from = out + k * n;
-		const cplx by = phases[k];
-		const float scale = f.scale;
-		const bool adds = f.adds;
+			cplx* const __restrict to = f.dst + place[k];
+			const cplx* const __restrict from = out + k * n;
+			const cplx by = phases[k];
+			const float scale = f.scale;
+			const bool adds = f.adds;
 
-		MRLANG_APART
-		for (size_t x = 0; x < n; x++) {
+			MRLANG_APART
+			for (size_t x = 0; x < n; x++) {
 
-			const cplx v = cscale(cmulc(at(from, x), by), scale);
-			put(to, x, adds ? cadd(v, at(to, x)) : v);
+				const cplx v = cscale(cmulc(at(from, x), by), scale);
+				put(to, x, adds ? cadd(v, at(to, x)) : v);
+			}
 		}
 	}
+};
+
+template <class Map>
+void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size_t n, cplx* room, size_t* place, cplx* phases)
+{
+	const size_t held = (size_t)f.second.many * f.first.many * f.P * n;
+	const FoldedPiece piece{ f, row, x0, n, place, phases, room, room + held };
+
+	piece.take();
+
+	for (size_t coil = 0; coil < f.coils; coil++)
+		piece.coil(map, coil, room + 2 * held);
+
+	piece.put_down();
 }
 
 template <class Map>

@@ -237,8 +237,10 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
    run one after another and add into one answer, in the time and the memory of the
    handmade kernel. One form in the catalog serves every pose, there and back,
-   because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
-   for it yet.
+   because the adjoint of a ramp is a ramp. On a processor and with
+   full maps `ShotSense` now runs the compiler's normal operator of a shot at rest
+   (`_ShotLines._by_compiler`; `MRLANG_SHOTS_BY_HAND=1` for the other), also in the
+   gradient by the poses, and falls back where no such kernel is installed.
 3. **Irregular lines.** Done on a processor. By hand a shot's few rows are read by a small
    matrix along y, a tile at a time, and no coil image exists. The compiler needs less
    for that: where the pattern is alike along the readout, the transform there cancels
@@ -250,28 +252,71 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    temporal basis (T2 shuffling, 4 coefficients) 1643 ms and 246 MiB, the answer's 209
    among them, instead of 3356 and 445. Small
    volumes keep whole transforms (`_cost.columned`). On a card the same product is three
-   passes over one coil's volume where a transform along all axes is five. Right on a
-   processor and compiled by nvcc; off (`MRLANG_COLUMNS=1` turns it on) until it is timed
-   on a card (`src/tests/bench_motion_generated.py`).
-4. **Maps kept as kernels.** Done on a processor for irregular lines. `mri.expand` says that
-   an array is made of a small one by a matrix along each axis, and `emitColumns` makes a
-   coil's maps for the places of its piece where it uses them
-   (`runtime/cuda/lines/made.cuh`): 12 coils as kernels of 24 with random lines take 260 ms
-   and 67 MiB, as with full maps, instead of 691 and 55. Short transforms of regular lines
-   still make a coil's maps in full, and so does a card. By hand (`ShotSense(kernels=)`)
-   the image's spectrum is made once and moved for each coil, which pays where a shot has
-   few rows.
+   passes over one coil's volume where a transform along all axes is five: on an A40
+   the normal operator of a shot with random lines takes 14.9 ms and 52 MiB instead of
+   29.1 and 105 with 12 coils, 39.7 and 52 instead of 78.1 and 105 with 32
+   (`src/tests/bench_motion_generated.py`; the answers agree to 3e-7). On there too now.
+4. **Maps kept as kernels.** Done on a processor. `mri.expand` says that an array is made of
+   a small one by a matrix along each axis, and `emitColumns` and `emitFolded` make a
+   coil's maps for the places of their piece where they use them
+   (`runtime/cuda/lines/made.cuh`). 12 coils as kernels of 24, 32 x 432 x 496, four cores:
+   random lines 691 ms and 55 MiB to 260 and 67, regular lines with short transforms 210
+   to 250 and 56 to 72 to 81 and 57. A card still makes a coil's maps in full. Two rules, for any
+   regular pattern (`fold_normal` counts the products and takes the cheapest):
+   - *Folding before the coils.* A map is a sum over k of `by(y, k) half_c(z, k, x)`, and
+     `by` is alike for all coils. What falls from one line of the image on one short place is
+     added up once for all coils with each k, and a coil sums the few k (`Gathered`).
+   - *The coils at the samples.* Where `by` is a transform, which is read off its values, and
+     the fold has short transforms, a coil's sample q is a sum over k of
+     `half_c(z, k, x) S(q - k)`, with `S` the transform of the image's line, made once for all
+     coils. Places of the short lines without a sample cost nothing: three quarters of them
+     for a shot of 160^3 (`Meeting`; by hand `meet` and `part` in `rigid.cpp`).
+
+   One normal operator with kernels of 24 under plain `mr.Sense`, acceleration 4 with partial
+   Fourier, 32 coils of 16 x 216 x 248: 48 ms to 15, without the maps in full (219 MiB);
+   below 32 MiB of coil images these are made once and kept (`_cost.made_inside`).
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
 6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
-   when its blocks run on a processor, compiled by nvcc, not run on a card yet. It leaves
+   when its blocks run on a processor, and on an A40 within 0.4 ms of the handmade one:
+
+   | 32 x 432 x 496, ms / MiB | By hand | Generated |
+   | --- | --- | --- |
+   | rotation | 2.8 / 52 | 3.2 / 52 |
+   | rotation and maps, 12 and 32 coils | 6.3 / 680, 12.1 / 1726 | 6.7 / 680, 12.5 / 1726 |
+   | its adjoint | 10.6 / 105, 24.0 / 105 | 11.0 / 105, 24.4 / 105 |
+   | three shots, random lines | 67.9 / 243, 152.1 / 243 | **61.4 / 157, 131.9 / 157** |
+   | three shots, regular lines | **30.4 / 131, 51.0 / 131** | 50.9 / 209, 104.9 / 209 |
+
+   The answers agree to 8e-7. So what is left on a card is the encoding of regular lines:
+   without the rotations a shot takes about 4.5 ms by hand and 10.6 by `fold_normal` with
+   12 coils, 11 and 28.6 with 32. (The plain kernel, which the first call tries beside the
+   other, read the three numbers of a shear on the host and ended the process; corrected,
+   `emitRamp` in `LowerToLinalg.cpp`.) The kernel of rotations leaves
    lengths its transform does not take, odd ones among them, to the plain kernel, and
    launches a batch volume by volume, where many small ones should go together
    (`MRLANG_LINES_MANY`).
 
-On a processor the generated way is now as lean as the handmade one and 1.3 to 1.8 times
-as fast. Until 1 is done and 3 and 6 are measured on a card, `ShotSense` keeps
-its handmade kernels.
+`ShotSense`, one normal operator of three shots, 12 coils, by hand and with that:
+
+| | lattice | random lines |
+| --- | --- | --- |
+| 32 x 432 x 496 | 661 ms, 106 MiB to 646, 106 | 2357 ms, 116 MiB to 1198, 107 |
+| 16 x 216 x 248 | 73 ms, 15 MiB to 60, 15 | 179 ms, 16 MiB, stays by hand |
+| 12 x 96 x 96 | 7.5 ms, 2 MiB to 7.3, 2 | 16 ms, 3 MiB, stays by hand |
+
+The same with maps as k-space kernels of 24; the machine's times vary by 15 %:
+
+| | lattice | random lines |
+| --- | --- | --- |
+| 32 x 432 x 496, 12 coils | 530 to 610 ms, 106 MiB to 570 to 620, 110 | 1718 ms, 118 MiB to 1374, 119 |
+| 32 x 432 x 496, 32 coils | 620 to 730 ms, 106 MiB to 680 to 700, 110 | 4016 ms, 118 MiB to 2542, 119 |
+| 160 x 160 x 160, 16 coils | 258 to 266 ms, 66 MiB to 263 to 296, 71 | 5305 ms, 88 MiB to 966, 79 |
+| 16 x 216 x 248, 32 coils | 69 to 86 ms, 14 MiB to 85 to 108, 16 | 307 ms, 15 MiB, stays by hand |
+
+By hand remain on a processor: the shears (as fast as the generated ones), small volumes
+with irregular lines or with maps as kernels, slice phases, the lines themselves (encoding and
+adjoint) and the derivatives by the pose; on a card everything, until 3 and 6 are measured.
 
 ### Wavelets on a processor
 

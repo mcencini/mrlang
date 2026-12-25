@@ -4,7 +4,7 @@
 #include "lines.cuh"
 #include "twiddles.h"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 #ifdef __CUDACC__
 

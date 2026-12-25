@@ -104,6 +104,24 @@ Forward and backward through 128^3, 3-D UNet: 1.27 s in 473 MiB with patches run
 WCRR's energy and gradient over 192^3 took 1.16 s and 2.8 GiB with PyTorch's convolutions,
 in slabs as thick as free memory allowed. That was wrong, see below.
 
+### Several patches together on a processor
+
+There too a pass takes more than one patch where that is faster (`patches.h`; the clock is
+`_Pace`'s). A deep level of a UNet is a few voxels wide, too little for all threads, and
+PyTorch leaves oneDNN out for a single small image in float32. What a patch takes is read
+from the network without running it (`_reading.py`), since a processor counts no peak; the
+gradient takes no more patches than was best forward. Four threads of a Xeon with AMX,
+`mr.nets.UNet(8)`, patches of 32:
+
+| | one patch, s | MiB more | as chosen, s | MiB more |
+|---|---|---|---|---|
+| 64x64x128, float32, gradient | 6.6 | 180 | 5.2 to 5.8 (2 patches) | 307 to 332 |
+| the same, bfloat16 | 2.4 | 111 | 2.0 (2) | 170 |
+| 32x216x248, 2 iterations, bfloat16: network forward + backward | 1.9 + 7.5 | | 1.4 + 5.5 (4) | |
+
+The peak of that last step goes from 5.6 to 11 images of 52 MiB above what was there,
+about 290 MiB: the allowance of 256 MiB, which does not grow with the image.
+
 ### Low memory comes first
 
 Free memory is a limit, not a target.

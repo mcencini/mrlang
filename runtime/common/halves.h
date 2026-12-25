@@ -90,13 +90,16 @@ struct Stored {
   static MRLANG_HD int64_t runs(int64_t n) { return (n + RUN - 1) / RUN; }
 };
 
-/// The size of the larger part as an integer in the same order: a maximum of
-/// integers is vector code without leave to reorder those of floats.
+/// The size of a number as an integer in the same order: a maximum of integers is
+/// vector code without leave to reorder those of floats.
+MRLANG_HD int32_t size_of(float a) {
+  int32_t x;
+  memcpy(&x, &a, 4);
+  return x & 0x7fffffff;
+}
+/// That of the larger part.
 MRLANG_HD int32_t size_of(Complex<float> a) {
-  int32_t x, y;
-  memcpy(&x, &a.x, 4);
-  memcpy(&y, &a.y, 4);
-  x &= 0x7fffffff, y &= 0x7fffffff;
+  const int32_t x = size_of(a.x), y = size_of(a.y);
   return x > y ? x : y;
 }
 MRLANG_HD float unit_of(int32_t size) {

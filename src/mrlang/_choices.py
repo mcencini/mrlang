@@ -212,6 +212,8 @@ def measured(device: torch.device) -> Machine:
         m = replace(m, lines=lines, fast=lines)
     except Exception:  # no such library here: nothing to choose either
         pass
+    x = v = op = there = small = None
+    _give_back(device)
     return m
 
 
@@ -299,6 +301,16 @@ def near(costs: dict) -> list:
     return [names[i] for i in extension().near(tuple(costs.values()), TRIALS)]
 
 
+def _give_back(device: torch.device) -> None:
+    """What a trial leaves behind, kept by the kernels tried for a next call that
+    those not chosen never get."""
+    from . import _runtime
+
+    _runtime.release_scratch(device)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
 def pick(
     what: str,
     case: tuple,
@@ -340,7 +352,10 @@ def pick(
     ways = runs()
     if ways is None:
         return first
-    took = {n: 1e3 * _best(ways[n], device, least=1e-3) for n in close}
+    took = {}
+    for n in close:
+        took[n] = 1e3 * _best(ways[n], device, least=1e-3)
+        _give_back(device)
     best = fastest(took)
     if held is not None:
         first = best

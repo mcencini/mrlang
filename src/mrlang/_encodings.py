@@ -1104,6 +1104,8 @@ def _slices(by_coil, image, mask, phase, storage=None, row=None) -> LinearOperat
     C = _coils.coils_of(by_coil, image, storage)
     each = C.oshape  # (coils, sets, *spatial)
     if row is None:
+        # For the whole grid, also where every line has the same: the kernels of masks
+        # read them so.
         phase = torch.as_tensor(phase).to(by_coil.device, torch.complex64)
         row = torch.broadcast_to(phase, tuple(image)).unsqueeze(0)
         if mask is not None and not (row.requires_grad or _asks_gradient(mask)):

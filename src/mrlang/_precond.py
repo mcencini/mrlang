@@ -150,35 +150,24 @@ class Circulant:
 
     @classmethod
     def _of_normal(cls, N: LinearOperator, floor: float = 1e-4) -> Circulant | None:
-        """The one of ``N = A^H A`` for a single image, or coefficients of a basis,
-        behind coil maps; None for anything else."""
-        last = _terms(N)[0][1]._factors()[-1]
-        maps = last if isinstance(last, Coils | CoilKernels) else None
-        inside = N if maps is None else _between(maps, N)
-        rest = [] if inside is None else _terms(inside)[0][1]._factors()
-        from ._nufft import _Ramp
-
-        plain = Pad, FFT, Diagonal, Mix, Ramp  # and nothing laid out anew
-        if not rest or not all(issubclass(_type(f), plain) for f in rest):
-            return None
-        if _type(rest[-1]) not in (Pad, FFT, Ramp, _Ramp):
-            return None  # a phase in the image, such as off-resonance
-        shape = tuple(N.ishape)
-        ndim = _spatial_axes(rest)
-        coupled = _couples(rest)
-        if ndim > len(shape) - coupled or (coupled and ndim != len(shape) - 1):
-            return None
-        new = object.__new__(cls)
-        new.floor, new.ishape, new.shape = floor, shape, shape
-        new.layout, new.items, new.ndim = None, False, ndim
+        """The one of ``N = A^H A`` for images, or coefficients of a basis, behind
+        coil maps; None for anything else."""
+        layout, each = _items(N)
+        found = []
         with torch.no_grad():
-            one = inside
-            if maps is not None:
-                one = added([(a, _one_coil(t)) for a, t in _terms(inside)])
-            coarse = _coarse(shape[-ndim:])
-            new.spectrum, new.coupled = _spectrum(
-                one, maps, shape, ndim, coupled, coarse
-            )
+            for scale, t in each:
+                one = _of_normal(t)
+                if one is None or (found and one[1:] != found[0][1:]):
+                    return None
+                found.append((one[0].mul_(scale), *one[1:]))
+        new = object.__new__(cls)
+        new.floor, new.ishape, new.layout = floor, tuple(N.ishape), layout
+        new.shape = tuple(each[0][1].ishape)
+        inside = new.ishape if layout is None else layout.oshape
+        new.items = len(new.shape) < len(inside)
+        spectra = [one[0] for one in found]
+        new.spectrum = torch.stack(spectra) if new.items else spectra[0]
+        _, new.coupled, new.ndim = found[0]
         new.largest = float(new._diagonal().max())
         return new
 
@@ -358,15 +347,16 @@ def chosen(normal, b: torch.Tensor, device, iters: int) -> Circulant | None:
         return None
     if not b.is_complex() or b.numel() < _SMALL:
         return None
-    terms = _terms(normal)
+    _, each = _items(normal)
+    terms = _terms(each[0][1])
     factors = [getattr(f, "op", f) for f in terms[0][1]._factors()]
     basis = _couples(factors)
     if not basis and len(terms) == 1 and not any(type(f) is Pad for f in factors):
         return None
     # What stays, and what it is made with before the solver has any arrays.
-    k = b.shape[0] if basis else 1
+    k = each[0][1].ishape[0] if basis else 1
     free = _stream.budget(torch.device(device))
-    held = k * (k + 1) // 2 * (b.nbytes // k)
+    held = (k + 1) * b.nbytes // 2
     making = held + 4 * b.nbytes
     if held > free // 8 or making > free // 2:
         return None
@@ -466,6 +456,48 @@ def _terms(N: LinearOperator) -> list[tuple[complex, LinearOperator]]:
         if first.iaxis is None and first.oaxis is None:
             return first.terms
     return [(1.0, N)]
+
+
+def _items(N: LinearOperator):
+    """The layout of images as items in front of ``N``, or None, and what acts on
+    each of these with its factor, or on all of them at once."""
+    first, *rest = N._factors()
+    if isinstance(first, _Scale) and rest:
+        layout, each = _items(_product(rest))
+        return layout, [(first.value * a, t) for a, t in each]
+    core = [first, *rest]
+    tail = [f for f in core if isinstance(f, _MOVES)]
+    core = [f for f in core if not isinstance(f, _MOVES)]
+    tail = tail[len(tail) // 2 :]  # the other half undoes it
+    if not core or tail != N._factors()[len(tail) + len(core) :]:
+        return None, [(1.0, N)]
+    block = core[0]
+    apart = len(core) == 1 and isinstance(block, _Block) and block.inew and block.onew
+    each = block.terms if apart else [(1.0, _product(core))]
+    return _product(tail) if tail else None, each
+
+
+def _of_normal(N: LinearOperator) -> tuple[torch.Tensor, bool, int] | None:
+    """``_of_encoding`` from ``A^H A`` alone, with coarse maps."""
+    from ._nufft import _Ramp
+
+    last = _terms(N)[0][1]._factors()[-1]
+    maps = last if isinstance(last, Coils | CoilKernels) else None
+    inside = N if maps is None else _between(maps, N)
+    rest = [] if inside is None else _terms(inside)[0][1]._factors()
+    plain = Pad, FFT, Diagonal, Mix, Ramp  # and nothing laid out anew
+    if not rest or not all(issubclass(_type(f), plain) for f in rest):
+        return None
+    if _type(rest[-1]) not in (Pad, FFT, Ramp, _Ramp):
+        return None  # a phase in the image, such as off-resonance
+    shape = tuple(N.ishape)
+    ndim, coupled = _spatial_axes(rest), _couples(rest)
+    if ndim > len(shape) - coupled or (coupled and ndim != len(shape) - 1):
+        return None
+    if maps is not None:
+        inside = added([(a, _one_coil(t)) for a, t in _terms(inside)])
+    coarse = _coarse(shape[-ndim:])
+    return *_spectrum(inside, maps, shape, ndim, coupled, coarse), ndim
 
 
 def _between(maps, N: LinearOperator) -> LinearOperator | None:
@@ -633,11 +665,16 @@ def _correlation(maps, spatial, device, coarse: int):
         return planes
 
     small, dims = [n // coarse for n in spatial], tuple(range(-ndim, 0))
-    twice, power = [2 * n for n in small], 0.0
+    twice, power, seen, there = [2 * n for n in small], 0.0, 0.0, 0.0
     for c in _each_map(maps, spatial, device):
+        there += float(torch.linalg.vector_norm(c)) ** 2
         for d, n in zip(dims, small, strict=True):
             c = c.unflatten(d, (n, coarse)).mean(d % c.dim() + 1)
+        seen += float(torch.linalg.vector_norm(c)) ** 2 * coarse**ndim
         power = power + torch.fft.fftn(c, s=twice, dim=dims).abs().square_()
+    if seen < 0.95 * there:  # not smooth after all
+        del power
+        return _correlation(maps, spatial, device, 1)
     whole = torch.fft.fftn(power, dim=dims).div_(math.prod(twice) * math.prod(small))
     del power
 
@@ -743,7 +780,8 @@ def _spectrum(
 
 def _device(N, maps) -> torch.device:
     """Where the encoding runs."""
-    for f in (*N._factors(), *([maps] if maps is not None else [])):
+    first = _terms(_items(N)[1][0][1])[0][1]
+    for f in (*first._factors(), *([maps] if maps is not None else [])):
         for name in ("traj", "positions", "weights"):
             v = getattr(f, name, None)
             if isinstance(v, torch.Tensor):

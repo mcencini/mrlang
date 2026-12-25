@@ -445,6 +445,20 @@ def free_memory(device: torch.device) -> int:
     return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
 
+def resident() -> tuple[int, int]:
+    """Bytes of host memory that this program has now, and the most it has had; zeros
+    where the system does not tell."""
+    try:
+        import resource
+
+        with open("/proc/self/statm") as f:
+            now = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        # In KiB on Linux, which is where there is a /proc.
+        return now, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    except (ImportError, OSError):
+        return 0, 0
+
+
 def _own(device: torch.device) -> int:
     """Bytes of a card in PyTorch's arrays, the caller's and ours."""
     return torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
@@ -461,7 +475,7 @@ def by_hand(device: torch.device) -> bool:
     """Whether the budget is the one set by hand, not what is free on ``device``."""
     s = _SETTINGS.get()
     free = free_memory(device) if s.budget is not None else 0
-    return s.budget is not None and _allowed(free, s) == s.budget
+    return s.budget is not None and _allowed(free, _own(device), s) == s.budget
 
 
 def budget(device: torch.device) -> int:
@@ -1042,7 +1056,12 @@ def explain(op: LinearOperator, device: torch.device) -> list[str]:
                 0,
                 f"  the coil maps and what is sliced with them take {_mib(maps)}: "
                 "kernels=24 in mr.Sense keeps the maps in less than 1 MiB a coil "
-                "and smooths them slightly",
+                "and smooths them slightly"
+                + (
+                    ""
+                    if c.host
+                    else "; maps given in host memory cross a part at a time"
+                ),
             )
     if c.host and c.streams == 1 and c.device.type == "cuda":
         lines.append(

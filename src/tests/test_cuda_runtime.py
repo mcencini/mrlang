@@ -266,6 +266,8 @@ CARDS = r"""
 #undef __CUDACC__  /* the limits alone, without NVIDIA's header */
 #include "fitted.h"
 #define __CUDACC__
+#define MRLANG_LOCAL
+#define MRLANG_SHARED
 namespace mrlang_lines {
 struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };

@@ -3,7 +3,7 @@
  * src/mrlang/_choices.py, `blocks`). */
 #include "lines.cuh"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* The middle of a trial.  By itself, about what a weight costs.  Between
  * coefficients, the symmetric matrix as the kernels apply it (EmitLines.cpp,

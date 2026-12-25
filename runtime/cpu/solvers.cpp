@@ -4,6 +4,7 @@
 // Sums are taken in double over the parts of a fixed split, so that a result
 // does not depend on the number of threads.
 
+#include "../adam.h"
 #include "../layers.h"
 #include "../smooth.h"
 #include "../wavelet.h"
@@ -339,6 +340,17 @@ struct Cpu : Passes<Cpu> {
   template <class P>
   bool through(const Program &A, int32_t x, P pass, const cx *P::*take, int64_t n) {
     static_assert(P::In == 0 && P::Out == 0);
+    return places(A, x, n, [pass, take](const cx *made, int64_t from, int64_t to) {
+      P mine = pass;
+      mine.*take = made;
+      real none[1];
+#pragma omp simd
+      for (int64_t i = from; i < to; ++i)
+        mine(i, none);
+    });
+  }
+  /// The same for f(y, from, to), y[from .. to) being the product at a place.
+  template <class F> bool places(const Program &A, int32_t x, int64_t n, F f) {
     static const char *const said = std::getenv("MRLANG_TOGETHER");
     static const bool never = said && !std::strcmp(said, "0");
     if (never || !apart(A))
@@ -356,18 +368,133 @@ struct Cpu : Passes<Cpu> {
           failed = true;
           return;
         }
-        P mine = pass;
-        mine.*take = own.data() - p * each;
-        real none[1];
-#pragma omp simd
-        for (int64_t i = p * each; i < (p + 1) * each; ++i)
-          mine(i, none);
+        f(own.data() - p * each, p * each, (p + 1) * each);
       }
     };
     sweep.add(std::move(q));
     if (!collecting)
       flush();
     return true;
+  }
+
+  // --- Adam (adam.h) -----------------------------------------------------------------------
+
+  template <class P> void numbers(P pass, int64_t n) { run(pass, n, {}, {}, false); }
+
+  /// The entries [from, to), whole runs of them but for the last.
+  template <bool Fit>
+  static void halved_run(float *x, Stored m, Stored v, Gradients<float, Fit> slope,
+                         const Moments<float> &by, Rounding round, int64_t from, int64_t to) {
+    constexpr int64_t N = 2 * Stored::RUN;
+    for (int64_t k = from / Stored::RUN; k * Stored::RUN < to; ++k) {
+      const int64_t first = k * N, count = std::min(N, 2 * to - first);
+      uint16_t *const hm = &m.p[k * Stored::RUN].x, *const hv = &v.p[k * Stored::RUN].x;
+      float a[N], r[N];
+      const float um = m.units[k], uv = v.units[k];
+      float *const at = x + first;
+      int32_t most = 0, highest = 0;
+#pragma omp simd reduction(max : most, highest)
+      for (int64_t i = 0; i < count; ++i) {
+        const float g = slope(first + i, at[i]), root = uv * widen(hv[i]);
+        a[i] = by.first(um * widen(hm[i]), g);
+        r[i] = std::sqrt(by.second(root * root, g * g));
+        at[i] = by.moved(at[i], a[i], r[i]);
+        r[i] = round.root(r[i], first + i);
+        const int32_t s = size_of(a[i]), t = size_of(r[i]);
+        most = s > most ? s : most, highest = t > highest ? t : highest;
+      }
+      const float tm = m.units[k] = unit_of(most), tv = v.units[k] = unit_of(highest);
+      const float pm = 1 / tm, pv = 1 / tv;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        hm[i] = narrow(pm * a[i]), hv[i] = Rounding::kept(pv * r[i]);
+    }
+  }
+  template <bool Fit>
+  void halved(float *x, void *m, void *v, Gradients<float, Fit> slope, const Moments<float> &by,
+              Rounding round, int64_t n) {
+    const Stored a(m, n), b(v, n);
+    const int64_t parts = (n + PART - 1) / PART;
+#pragma omp parallel for num_threads(threads) schedule(static) if (parts > 1)
+    for (int64_t k = 0; k < parts; ++k)
+      halved_run(x, a, b, slope, by, round, k * PART, std::min(n, (k + 1) * PART));
+  }
+
+  template <class T, int C, bool Fit> void tied(const Tied<T, C, Fit> &pass) {
+    const Layout &l = pass.at;
+    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
+#pragma omp parallel for num_threads(threads) schedule(static) if (all > 1)
+    for (int64_t k = 0; k < all; ++k) {
+      const Tied<T, C, Fit> p = pass;
+      const int64_t from = k % pieces * RUN, count = std::min(RUN, l.kept[1] - from);
+      const int64_t at = k / pieces * l.kept_stride[0] + from * l.kept_stride[1];
+      const int64_t stride = l.kept_stride[1];
+      T *const v = p.v + k / pieces * l.kept[1] + from;
+      T sum[RUN] = {}, root[RUN];
+      joint(l, [&](int64_t o) {
+        for (int c = 0; c < C; ++c)
+#pragma omp simd
+          for (int64_t i = 0; i < count; ++i) {
+            const int64_t j = (at + o + i * stride) * C + c;
+            const T g = p.slope(j, p.x[j]);
+            sum[i] += g * g;
+          }
+      });
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i) {
+        v[i] = p.by.second(v[i], sum[i]);
+        root[i] = std::sqrt(v[i]), sum[i] = 0;
+      }
+      joint(l, [&](int64_t o) {
+        for (int c = 0; c < C; ++c)
+#pragma omp simd
+          for (int64_t i = 0; i < count; ++i) {
+            const int64_t j = (at + o + i * stride) * C + c;
+            p.m[j] = p.by.first(p.m[j], p.slope(j, p.x[j]));
+            const T y = p.x[j] = p.by.moved(p.x[j], p.m[j], root[i]);
+            sum[i] += y * y;
+          }
+      });
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        sum[i] = p.within(sum[i]);
+      joint(l, [&](int64_t o) {
+        for (int c = 0; c < C; ++c)
+#pragma omp simd
+          for (int64_t i = 0; i < count; ++i)
+            p.x[(at + o + i * stride) * C + c] *= sum[i];
+      });
+    }
+  }
+
+  /// The step from the product with N, a place at a time.  False: nothing was done.
+  template <class T>
+  bool descends(const Program &N, const Unknown &u, Gradients<T, true> slope,
+                const Moments<T> &by) {
+    const int64_t n = u.n / 2;
+    if (u.constraint == BALL || !apart(N) || (u.halves && n / N.steps[0].shape[0] % Stored::RUN))
+      return false;
+    T *const x = static_cast<T *>(u.x);
+    // `places` finds its input in the buffers of N.
+    if (u.halves) {
+      if constexpr (sizeof(T) == sizeof(float))
+        return places(N, 0, n,
+                      [=, a = Stored(u.m, n), b = Stored(u.v, n),
+                       t = uint32_t(u.t)](const cx *q, int64_t from, int64_t to) {
+                        auto mine = slope;
+                        mine.q = &q->x;
+                        halved_run(x, a, b, mine, by, Rounding{t}, from, to);
+                      });
+      return false;
+    }
+    T *const m = static_cast<T *>(u.m), *const v = static_cast<T *>(u.v);
+    return places(N, 0, n, [=](const cx *q, int64_t from, int64_t to) {
+      Adam<T, true> pass{x, m, v, slope, nullptr, by};
+      pass.slope.q = &q->x;
+#pragma omp simd
+      for (int64_t i = 2 * from; i < 2 * to; ++i)
+        pass(i, static_cast<T *>(nullptr));
+    });
   }
 
   void read(int slot, int count, double *out) {
@@ -856,8 +983,7 @@ struct Cpu : Passes<Cpu> {
       n[k] = shape[order[k]], a[k] = from[order[k]], b[k] = into[order[k]];
     cx *const to = static_cast<cx *>(out);
     const int64_t blocks = (n[3] + LINE - 1) / LINE;
-#pragma omp parallel for num_threads(threads) schedule(static)                                      \
-    if (n[0] * n[1] * n[2] * n[3] > PART)
+#pragma omp parallel for num_threads(threads) schedule(static) if (n[0] * n[1] * n[2] * n[3] > PART)
     for (int64_t i = 0; i < n[0] * n[1]; ++i) {
       const cx *x = in + i / n[1] * a[0] + i % n[1] * a[1];
       cx *y = to + i / n[1] * b[0] + i % n[1] * b[1];
@@ -912,10 +1038,13 @@ EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void
                             int wide, double beta1, double beta2, double step, double eps,
                             int64_t t, int threads) {
   Cpu c{threads};
+  const Unknown u{x, m, v, g, w, nullptr, n, t, {}, 0, 0, HOST_SIDE, wide, 0, 0};
   if (wide)
-    c.run(adam<double>(x, m, v, g, w, beta1, beta2, step, eps, t), n, {}, {}, false);
+    moved(c, u, Gradients<double, false>{static_cast<const double *>(g), nullptr, 0},
+          moments<double>(beta1, beta2, step, eps, t));
   else
-    c.run(adam<float>(x, m, v, g, w, beta1, beta2, step, eps, t), n, {}, {}, false);
+    moved(c, u, Gradients<float, false>{static_cast<const float *>(g), nullptr, 0},
+          moments<float>(beta1, beta2, step, eps, t));
 }
 
 EXPORT double mrlang_cpu_lanczos(const Program *A, int64_t n, int64_t iters, int threads) {
@@ -951,6 +1080,11 @@ EXPORT int64_t mrlang_cpu_nmapg(Smooth *f, void **buffers, int threads) {
 EXPORT int64_t mrlang_cpu_downhill(Smooth *f, void **buffers, int threads) {
   Cpu v{threads};
   return downhill(v, *f, buffers);
+}
+
+EXPORT int64_t mrlang_cpu_descent(Descent *f, int threads) {
+  Cpu v{threads};
+  return v.done(descent(v, *f));
 }
 
 /// See Stored; arrays of single precision, in either library.
