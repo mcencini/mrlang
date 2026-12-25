@@ -1105,6 +1105,86 @@ Data emitFold(OpBuilder &b, Location loc, FoldOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// mri.ramp: the phase worked out at every entry.  What the generated passes
+/// do line by line (EmitLines.cpp, `emitTurns`) is much faster; this one runs
+/// where none was built.
+Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  auto type = cast<RankedTensorType>(x.value.getType());
+  const unsigned rank = type.getRank(), axis = op.getAxis();
+  Type elem = type.getElementType(), real = realTypeOf(elem);
+  Type i64 = b.getI64Type(), f64 = b.getF64Type();
+  SmallVector<unsigned> others; // the inner one first
+  for (unsigned a = rank; a-- > rank - 3;)
+    if (a != axis)
+      others.push_back(a);
+  auto constant = [&](OpBuilder &nb, Location l, double v) -> Value {
+    return nb.create<arith::ConstantOp>(l, nb.getF64FloatAttr(v));
+  };
+  Value row = b.create<arith::ConstantIndexOp>(loc, op.getRow());
+  const bool each = cast<RankedTensorType>(op.getNumbers().getType()).getRank() == 3;
+  auto numbers = [&](OpBuilder &nb, Location l) {
+    SmallVector<Value> out, at;
+    if (each)
+      at.push_back(nb.create<linalg::IndexOp>(l, rank - 4));
+    at.append({row, Value()});
+    for (int64_t i = 0; i < 3; ++i) {
+      at.back() = nb.create<arith::ConstantIndexOp>(l, i);
+      out.push_back(nb.create<tensor::ExtractOp>(l, op.getNumbers(), at));
+    }
+    return out;
+  };
+  SmallVector<Value> shared;
+  if (!each)
+    shared = numbers(b, loc);
+  auto size = [&](unsigned a) -> Value {
+    return b.create<arith::IndexCastOp>(
+        loc, i64, getValueOrCreateConstantIndexOp(b, loc, x.sizes[a]));
+  };
+  Value one = b.create<arith::ConstantIntOp>(loc, 1, 64);
+  Value n = size(axis);
+  // Frequencies from (n + 1) / 2 on are negative.
+  Value half = b.create<arith::ShRSIOp>(loc, b.create<arith::AddIOp>(loc, n, one), one);
+  Value step = b.create<arith::DivFOp>(loc, constant(b, loc, adjoint ? 1. : -1.),
+                                       b.create<arith::SIToFPOp>(loc, f64, n));
+  SmallVector<Value> centre;
+  for (unsigned a : others)
+    centre.push_back(b.create<arith::SIToFPOp>(
+        loc, f64, b.create<arith::ShRSIOp>(loc, size(a), one)));
+  Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+  SmallVector<AffineMap> maps(2, b.getMultiDimIdentityMap(rank));
+  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{x.value}, ValueRange{init}, maps, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        auto at = [&](unsigned a) -> Value {
+          return nb.create<arith::IndexCastOp>(l, i64, nb.create<linalg::IndexOp>(l, a));
+        };
+        const SmallVector<Value> number = each ? numbers(nb, l) : shared;
+        Value d = number[2];
+        for (unsigned i = 0; i < 2; ++i) {
+          Value c = nb.create<arith::SubFOp>(
+              l, nb.create<arith::SIToFPOp>(l, f64, at(others[i])), centre[i]);
+          d = nb.create<arith::AddFOp>(l, d, nb.create<arith::MulFOp>(l, number[i], c));
+        }
+        Value k = at(axis);
+        k = nb.create<arith::SelectOp>(
+            l, nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, k, half), k,
+            nb.create<arith::SubIOp>(l, k, n));
+        Value turns = nb.create<arith::MulFOp>(
+            l, nb.create<arith::MulFOp>(l, nb.create<arith::SIToFPOp>(l, f64, k), step), d);
+        // Whole turns go before the angle is rounded to the data's precision.
+        turns = nb.create<arith::SubFOp>(l, turns, nb.create<math::RoundEvenOp>(l, turns));
+        Value angle = nb.create<arith::MulFOp>(l, turns, constant(nb, l, 2 * M_PI));
+        if (real != f64)
+          angle = nb.create<arith::TruncFOp>(l, real, angle);
+        Value w = nb.create<complex::CreateOp>(l, elem, nb.create<math::CosOp>(l, angle),
+                                               nb.create<math::SinOp>(l, angle));
+        nb.create<linalg::YieldOp>(l, emitProduct(nb, l, w, args[0], elem, false));
+      });
+  return Data(generic.getResult(0), x.sizes);
+}
+
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
 /// empty Data, after reporting an error, for an operator it cannot lower.
 Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
@@ -1128,6 +1208,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
 
   if (auto op = dyn_cast_or_null<MultiplyOp>(def))
     return emitMultiply(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<RampOp>(def))
+    return emitRamp(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<PadOp>(def))
     return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FoldOp>(def))
