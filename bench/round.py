@@ -225,6 +225,7 @@ class Lock:
 
     def __init__(self, path) -> None:
         self.file, self.since = path and open(path.expanduser(), "a"), None
+        self.held = 0.0
 
     def take(self) -> None:
         if self.file and self.since is None:
@@ -238,6 +239,7 @@ class Lock:
             import fcntl
 
             fcntl.flock(self.file, fcntl.LOCK_UN)
+            self.held += time.monotonic() - self.since
             self.since = None
             time.sleep(0 if now else 2)
 
@@ -261,6 +263,8 @@ def run(a) -> int:
     if a.device == "cuda":
         others(a.lock)
     lock = Lock(a.lock)
+    # Some cases again: the others of that commit stay.
+    kept = read(out) if a.only and out.exists() else {}
     begun, rows = time.time(), {n: [] for n in names}
     for turn in range(a.turns):
         for name in names:
@@ -268,15 +272,19 @@ def run(a) -> int:
             rows[name].append(row)
             said = row.get("failed") or f"{row['ms']:.2f} ms, {row['peak_mib']:.0f} MiB"
             print(f"# {turn + 1}/{a.turns} {name}: {said}", flush=True)
-            found = [joined(r, commit, a.small) for r in rows.values() if r]
+            made = [joined(r, commit, a.small) for r in rows.values() if r]
+            kept |= {r["case"]: r for r in made}
+            found = [kept[n] for n in CASES if n in kept]
             out.write_text("".join(json.dumps(r) + "\n" for r in found))
     lock.give(now=True)
-    print(f"# {time.time() - begun:.0f} s, {out}")
+    took = f"{time.time() - begun:.0f} s, {lock.held:.0f} of them under the lock"
+    print(f"# {took}, {out}")
     if not a.against:
         return any("failed" in r for r in found)
     old, new = read(a.against), read(out)
+    whole = new
     if a.only:
-        old = {n: r for n, r in old.items() if n in new}
+        old, new = ({n: r[n] for n in names if n in r} for r in (old, new))
     if a.before:
         for name in slower(old, new):
             pairs = [
@@ -292,7 +300,7 @@ def run(a) -> int:
                 new[name]["again_spread"] = round(
                     max(max(m) / min(m) - 1 for m in ms), 4
                 )
-        out.write_text("".join(json.dumps(r) + "\n" for r in new.values()))
+        out.write_text("".join(json.dumps(r) + "\n" for r in whole.values()))
     lock.give(now=True)
     return report(old, new)
 

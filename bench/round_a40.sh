@@ -2,7 +2,7 @@
 # The benchmark of every merge on Aleatico2 (bench/round.py), started there:
 #
 #   tmux new-session -d -s mrlang-a40-round \
-#     "bash ~/mrlang-a40/round/bench/round_a40.sh NEW [EARLIER]"
+#     "bash ~/mrlang-a40/round/bench/round_a40.sh NEW EARLIER [--only CASE ..]"
 #
 # NEW, EARLIER: folders with a copy of the code and its COMMIT file, below ~/mrlang-a40;
 # they are only read.  The cases are those beside this script, so ~/mrlang-a40/round needs
@@ -22,5 +22,5 @@ if [ -n "$2" ]; then
   [ -s "$OUT/$(name "$2").jsonl" ] && more+=(--against "$OUT/$(name "$2").jsonl")
 fi
 nice -n 5 python -u "$OWN/round.py" run --lock ~/a40.lock --src "$A/$1/src" \
-  --out "$OUT/$NEW.jsonl" "${more[@]}" > "$OUT/$NEW.txt" 2>&1
+  --out "$OUT/$NEW.jsonl" "${more[@]}" "${@:3}" > "$OUT/$NEW.txt" 2>&1
 echo "# done, exit $?" >> "$OUT/$NEW.txt"

@@ -331,7 +331,9 @@ def _solve(c, encoding, solver):
     import mrlang as mr
 
     A, x = encoding
-    b, N = A.H(A(x)), A.N
+    N = A.N
+    # On the grid the samples of all coils and frames would be the peak of the setup.
+    b = A.H(A(x)) if c.kind in ("cg-radial", "cg-stack") else N(x)
     weight = 1e-3 * float(b.abs().max())
     step = 0.95 / float(mr.max_eig(N, b)) if c.kind.startswith("fista") else None
     return Run(lambda: solver(N, b, weight, step), _off(x))
@@ -483,7 +485,8 @@ def _training(c, maps, x, mask):
     import mrlang as mr
 
     A = _sense(c, maps, mask=mask, basis=_basis(c.rank, FRAMES, x.device))
-    N, b = A.N, A.H(A(x))
+    N = A.N
+    b = N(x)
     scale = float(b.abs().max())
     b, want = b / scale, x / scale
     torch.manual_seed(0)
