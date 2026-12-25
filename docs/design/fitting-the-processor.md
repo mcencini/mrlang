@@ -97,15 +97,25 @@ Our 96 registers come from the stage for factors up to 31, which every kernel
 carried whatever its length. Now a kernel exists twice: `Light`, for powers of
 two times 3, 5, 7 or two of these, has no such stage and needs 64 registers with
 nothing kept in the card's memory; `Heavy` takes the other lengths. The library
-doubles. The way without that is one kernel held to 64 (`MRLANG_ONE_KIND`), where
-the factors above 7 keep 128 to 300 bytes a thread in the card's memory. The A40
-decides between the two (`bench/card_tuning_gap.sh`): **not timed yet**.
+doubles (56 to 108 MB, 8 packed with xz).
 
-384 = 24 16 in two steps in place of three needs 24 values in registers and does
-not fit in 64. 384 = 6 8 8 does, and with it passes that load straight into
-registers and store straight from them: two accesses to shared memory a value fewer
-at each end. That trial also fits in 64 registers and gives the same answers, but
-its code is 2.6 times as large, so it is left out (`MRLANG_STRAIGHT`) until it is timed.
+Two other ways were timed on the A40 (ms, by the rule, the same peak within 20 MiB):
+
+| case | one kernel, 64 registers | two kinds | straight into registers | cuFFTDx |
+| --- | --- | --- | --- | --- |
+| rank 4 Toeplitz, 192^3, 4 coils (3.2 GB) | 79.5 | 73.4 | 68.4 | 71.1 |
+| rank 4 Toeplitz, 256^3, 2 coils (7.2 GB) | 84.5 | 79.5 | 77.3 | 70.3 |
+| Cartesian, 192^3, 8 coils (1.0 GB) | | 16.3 | 16.8 | |
+| subspace, 192^3, 8 coils (3.1 GB) | | 53.6 | 55.7 | |
+| Cartesian, 32 x 432 x 496, 8 coils (1.0 GB) | 19.0 | 16.3 | | |
+| subspace, 32 x 432 x 496, 8 coils (3.0 GB) | 70.6 | 61.0 | 61.0 | |
+
+One kernel held to 64 keeps values of the factors above 7 in the card's memory and
+is slower everywhere. Straight into registers, 384 as 6 8 8, saves two accesses to
+shared memory a value at each end of a pass, but the library is 85 MB packed. It is
+taken out again: the queue of a warp's threads at one bank of shared memory, which
+their order in the middle pass caused, was the larger loss, and without it the two
+kinds take 67.7 and 72.5 ms.
 
 Counted again over 24 kernels: reads and writes of arrays and spills 10,751
 before both changes, 1,825 after. What is left is the matrix of nine or more

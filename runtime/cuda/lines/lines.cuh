@@ -427,39 +427,6 @@ MRLANG_DEVICE void total_at(const Op&, double, void*, size_t, unsigned, unsigned
 {
 }
 
-/* A row's end of a stage: element e of row c in the card's memory. */
-struct Rows {
-
-	static constexpr bool rows_first = true;
-
-	cplx* at;
-	size_t apart;	/* from one row to the next */
-
-	MRLANG_DEVICE cplx get(unsigned c, unsigned e) const { return at[c * apart + e]; }
-	MRLANG_DEVICE void set(unsigned c, unsigned e, cplx v) const { at[c * apart + e] = v; }
-};
-
-/* The ends of a pass along an outer axis, as functions. */
-template <class Get>
-struct Loaded {
-
-	static constexpr bool rows_first = false;
-
-	Get function;
-
-	MRLANG_DEVICE cplx get(unsigned c, unsigned e) const { return function(c, e); }
-};
-
-template <class Set>
-struct Stored {
-
-	static constexpr bool rows_first = false;
-
-	Set function;
-
-	MRLANG_DEVICE void set(unsigned c, unsigned e, cplx v) const { function(c, e, v); }
-};
-
 /* The places a thread has of a tile whose rows are `width` wide, k = row * width
  * + col for k = tid, tid + nthreads, ...: a step to the next without a division,
  * which a width that is no power of two (the length of a line) takes at every
@@ -537,40 +504,6 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 
 	double sum = 0.;
 	const size_t block = before + bx + by * ((m.nx + T - 1) / T);
-
-#ifdef MRLANG_STRAIGHT
-	if (std::is_same<L, Light>::value && straight(l)) {
-
-		const auto get = [&] (unsigned c, unsigned j) {
-
-			const unsigned from = m.gather ? order(l, j) : j;
-
-			return ((j < filled) && (x0 + c < m.nx)) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
-		};
-
-		const auto set = [&] (unsigned c, unsigned j, cplx v) {
-
-			const unsigned to = m.scatter ? order(l, j) : j;
-
-			if ((j < m.n_out) && (x0 + c < m.nx))
-				sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(v, to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
-		};
-
-		const Loaded<decltype(get)> from = { get };
-		const Stored<decltype(set)> to = { set };
-
-		MRLANG_SYNC();
-
-		if (fwd)
-			forward_across(from, to, tile, Q, T, l, smem, filled, tid, nthreads);
-		else
-			inverse_across(from, to, tile, Q, T, l, smem, m.n_out, tid, nthreads);
-
-		MRLANG_SYNC();
-		total_at(op, sum, smem, block, tid, nthreads, 0);
-		return;
-	}
-#endif
 
 	ahead(filled, T, tid, nthreads, [&](unsigned j, unsigned c) {
 
@@ -790,22 +723,6 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
-#ifdef MRLANG_STRAIGHT
-	if (std::is_same<L, Light>::value && straight(l)) {
-
-		const Rows rows = { B + row * nx, apart };
-		const Tile t = { tile, Q };
-
-		MRLANG_SYNC();
-		forward_across(rows, t, tile, Q, T, l, smem, filled, tid, nthreads);
-		MRLANG_SYNC();
-		middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
-		MRLANG_SYNC();
-		inverse_across(t, rows, tile, Q, T, l, smem, filled, tid, nthreads);
-		return;
-	}
-#endif
-
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
 			tile[(size_t)j * Q + c] = B[c * apart + row * nx + j];
@@ -876,9 +793,7 @@ struct Plain {
  * fit a processor, not four, and that stage alone keeps five numbers in memory.
  * Without it 64 are enough for everything (ptxas -v, sm_86), and half as many
  * threads again fit.  cuFFTDx's kernels take 40 to 72. */
-#if defined(__maxnreg__) && defined(MRLANG_ONE_KIND)
-#define MRLANG_REGISTERS(L) __maxnreg__(MRLANG_ONE_KIND)
-#elif defined(__maxnreg__)
+#ifdef __maxnreg__
 #define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 96))
 #else
 #define MRLANG_REGISTERS(L)
@@ -1062,20 +977,16 @@ inline Blocks blocks_for(unsigned kind, unsigned P, unsigned count, size_t lines
 	return b;
 }
 
-/* `launch` with the length as the kind that has kernels of its own.  With
- * MRLANG_ONE_KIND, a number of registers, one kernel takes all lengths: smaller
- * libraries, and what the two kinds are timed against. */
+/* `launch` with the length as the kind that has kernels of its own.  One kernel
+ * for all lengths at 64 registers makes the library half as large, and was 6 to
+ * 16 % slower on an A40. */
 template <class Launch>
 bool by_length(const Length& l, Launch launch)
 {
-#ifdef MRLANG_ONE_KIND
-	return launch(l);
-#else
 	if (is_light(l))
 		return launch(Light{ l });
 
 	return launch(Heavy{ l });
-#endif
 }
 
 #endif
