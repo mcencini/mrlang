@@ -457,6 +457,13 @@ def _allowed(free: int, own: int, settings) -> int:
     return extension().allowed(free, own, settings.headroom, asked)
 
 
+def by_hand(device: torch.device) -> bool:
+    """Whether the budget is the one set by hand, not what is free on ``device``."""
+    s = _SETTINGS.get()
+    free = free_memory(device) if s.budget is not None else 0
+    return s.budget is not None and _allowed(free, s) == s.budget
+
+
 def budget(device: torch.device) -> int:
     """Bytes a step that is no operator (a denoiser, a learned prior) may take on
     ``device`` now, inside a solver less what its vectors will."""
@@ -815,6 +822,9 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             masks[id(spread)] = spread.bytes
     budget = max(budget - sum(masks.values()), 0)
     walks = s.slab is None and _walks(split, device, host, input_on_host)
+    if walks and device.type == "cpu" and _flat(split):
+        # An image a thread: with too little room for those, slabs of the coils.
+        walks = _line_volumes(split, device) <= budget
 
     def planned():
         return split.cut.plan(
@@ -873,6 +883,15 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     return c
 
 
+def _flat(split: Split) -> bool:
+    """Whether a line kernel gives the images of this split to a thread each: at
+    their own size, transformed along two axes."""
+    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    if split.zero_filled or any(type(f).__name__ == "Fold" for f in plain):
+        return False
+    return all(len(getattr(f, "axes", ())) < 3 for f in plain)
+
+
 def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the one line kernel of a split keeps between its passes, whatever
     the number of entries."""
@@ -886,7 +905,10 @@ def _line_volumes(split: Split, device: torch.device) -> int:
             return extension().fold_volumes(planes, inside, torch.get_num_threads())
         from ._counts import callback_volumes
 
-        return callback_volumes(_product(split.core))
+        one = callback_volumes(_product(split.core))
+        if device.type == "cpu" and _flat(split):  # an image each
+            return one * min(torch.get_num_threads(), split.count)
+        return one
     return split.cut.volumes(device.type == "cuda", torch.get_num_threads())
 
 
@@ -913,21 +935,30 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
 
 
 def _in_lines(split: Split, device: torch.device) -> bool:
-    """Whether a volume at its own size goes through the CPU's line kernel,
-    which puts all threads to work on one coil (160^3, rank 4, 6 coils as
-    kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s and 431 MiB a
-    coil at a time), or a regular pattern, whose kernel holds a few lines of it."""
-    if ("lines", device) not in split.cache:
+    """Whether the core goes through the CPU's line kernel, which walks the coils
+    itself: a volume at its own size, where all threads work on one coil (160^3,
+    rank 4, 6 coils as kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s
+    and 431 MiB a coil at a time), a regular pattern, whose kernel holds a few lines
+    of it, or flat images, of which each thread holds one.  Those the kernel leaves
+    to the plain one if few of them meet many threads."""
+    threads = torch.get_num_threads()
+    if ("lines", device, threads) not in split.cache:
+        from . import _host, _runtime
         from ._apply import _step
 
         plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+        alone = split.summed and not any(map(_is_native, plain))
         volume = any(len(getattr(f, "axes", ())) > 2 for f in plain)
         volume = volume or any(type(f).__name__ == "Fold" for f in plain)
-        step = None
-        if split.summed and volume and not any(map(_is_native, plain)):
-            step = _step(_product(split.core), device, torch.complex64)
-        split.cache["lines", device] = getattr(step and step.fn, "fused", False)
-    return split.cache["lines", device]
+        if alone and not volume:
+            op = _product(split.core)
+            alone = _runtime.line_kernel(op, device)
+            alone = alone and _host.lines(op, threads) != _host.plain(op, threads)
+        step = _step(_product(split.core), device, torch.complex64) if alone else None
+        split.cache["lines", device, threads] = getattr(
+            step and step.fn, "fused", False
+        )
+    return split.cache["lines", device, threads]
 
 
 def _one_kernel(split: Split, device: torch.device, plain: list) -> bool:

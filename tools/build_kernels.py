@@ -427,13 +427,15 @@ def catalog() -> list[mr.LinearOperator]:
     # (simultaneous multislice) the sets are added after it.
     for ndim in (2, 3):
         small = (2,) * ndim
+        image = (2, *small)
+        row = _encodings._row(c(2, *small), image)
         for mask in (None, r(*small)):
             A = mr.Sense(c(2, 2, *small), mask=mask, sets=True)
             ops.extend([A, A.H, A.N])
             for storage in (None, torch.bfloat16):
-                A = _encodings._slices(
-                    c(2, 2, *small), (2, *small), mask, c(2, *small), storage
-                )
+                # The mask apart: a user's goes into the phases unless its
+                # gradient is asked for, or segments keep their own row.
+                A = _encodings._slices(c(2, 2, *small), image, mask, None, storage, row)
                 ops.extend([A, A.H, A.N])
             # The sets with a basis: image (sets, coefficients, *spatial).
             for basis in (r(2, 2), c(2, 2)):

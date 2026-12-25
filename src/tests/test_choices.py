@@ -220,6 +220,12 @@ def test_what_a_processor_goes_over(monkeypatch):
     # and there is nothing to choose or to time.
     one = _choices._items(1, 1, 1, (256, 256), False, HOST, _choices._spread)
     assert _host.lines(one, 4) == _host.plain(one, 4)
+    # Images beyond a core's cache go a coil a thread as well, into one sum, also
+    # where a thread or two have none; a single one is the plain kernel's.
+    for coils, apart in ((8, True), (5, True), (2, True), (1, False)):
+        large = _choices._items(coils, 1, 4, (512, 512), False, HOST, _choices._spread)
+        assert (_host.lines(large, 4) != _host.plain(large, 4)) == apart
+        assert not apart or len(_host.lines(large, 4)) == 1
     never = lambda: pytest.fail("not to be tried")  # noqa: E731
     monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
     assert _choices.kernel_of(one, "form", never, HOST, ("plain", "lines")) == "plain"
