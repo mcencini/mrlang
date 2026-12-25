@@ -136,7 +136,7 @@ gap marked "?" has never been measured.
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
-| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default and 1.2 to 3.4 times faster, [below](#wavelets-on-a-card) | on a card all axes of a level in one pass |
+| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
@@ -380,19 +380,37 @@ levels; the coefficients and a line a thread are all the memory, as before):
 
 ### Wavelets on a card
 
-A40, 3 levels, forward / there and back in ms, and the MiB the card holds afterwards; by hand
-all axes of a level are one pass (`k_split`, `k_join`), generated each axis is one:
+What the generated kernels did, a step along one axis after the other, each with a copy
+of the whole volume and all steps over a grid of the finest size, against the priors'
+handmade passes, which do all axes of a level at once (`k_split`, `k_join`). A40, db4, 3 levels,
+there / back in ms, and MiB above the input:
 
-| | filter | handmade | generated |
-|---|---|---|---|
-| 8 x 256 x 256, in plane | db4 | 0.15 / 0.41, 0 | 0.21 / 0.58, 20 |
-| 1024 x 1024 | db4 | 0.18 / 0.60, 20 | 0.41 / 1.11, 40 |
-| 128 x 128 x 128 | db4 | 0.43 / 0.99, 46 | 1.13 / 3.35, 144 |
+| | handmade | generated, step by step |
+|---|---|---|
+| 128 x 128 x 128 | 0.40, 18 / 0.57, 32 | 1.13, 16 / 2.10, 16 |
+| 192 x 192 x 192 | 0.71, 61 / 1.20, 108 | 3.65, 54 / 7.34, 54 |
+| 256 x 256 x 256 | 1.46, 144 / 2.57, 256 | 8.99, 128 / 17.7, 128 |
+| 32 x 432 x 496 | 0.66, 59 / 1.13, 105 | 4.17, 52 / 7.46, 52 |
+| 1024 x 1024 | 0.19, 10 / 0.48, 16 | 1.57, 8 / 1.87, 8 |
 
-The two transforms are the same but for a shift of each level's bands, so on a card
-`mr.Wavelet` runs the handmade passes too (`mrlang_cuda_wavelet_aligned`,
-`_apply._wavelets`): right with their blocks on a processor, not timed yet. The generated
-steps stay for lines shorter than the filter, one axis, and forms that hold other factors.
+Now `emitLevels` (EmitLines.cpp) finds the steps that make whole levels along two or three axes and
+calls that pass, which is a template (`runtime/cuda/levels.cuh`) for the priors too:
+`mr.Wavelet` is one kernel again and has no code of its own in Python or by hand. The steps
+stay for one axis and for lines shorter than the filter.
+
+The kernels one by one showed what the handmade code wasted, at 256^3:
+
+- Back took 1602 us where there took 763, and in the plane 893 for 112 (32 x 320 x 320): the
+  filter was read at a place known only at run time, so the compiler put it on every
+  thread's stack, which is memory of the card. Now one of two known places is chosen.
+- 232 us there cleared the coefficients, though periodic bands are written in full, and 477 back
+  copied them, as each level's result went among them. 196 and 70 carried the low band out
+  and back in at every level. Now the low bands between levels have an array of their own, a
+  seventh of a volume (a third in the plane), and nothing is carried or copied.
+- A filter takes every other entry of a row, and the threads of a warp then asked half of the banks
+  of shared memory. Even and odd entries lie apart now.
+
+Checked with the card's blocks on a processor; not timed again yet.
 
 ## Order
 
