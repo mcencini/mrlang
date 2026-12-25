@@ -915,6 +915,16 @@ A fingerprinting fit of T1, T2 and amplitude (128 x 128, 10 steps with 10 inner 
 conjugate gradients leave the errors where they were, also with 40 inner steps; with
 the preconditioner they fall to 1.9 % and 3.4 %.
 
+`mr.admm` makes the circulant itself, from `A.N`, where it saves time: for data off the
+grid and for the coefficients of a basis, from ten iterations on. The problem and what
+ends its linear solves stay the same. `chosen` in `src/mrlang/_precond.py` decides; it
+says no without a basis on the grid, where a solve takes one or two steps either way,
+under several `rho`, with `cg_iters` or `cg_tol` given, where the solve falls apart into
+smaller ones, and where the preconditioner would take more than an eighth of the free
+memory. It serves one system, so its inverse is written over it: half the memory of one
+that is kept. `precond=None` turns it off. `mr.cg` makes none: where the system is
+singular the solution it finds would be another one.
+
 Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
 more applications of `A.N` than FISTA without, and changed the weighting of the data;
 k-space weights (SigPy's `kspace_precond`) reached 10 % sooner and 1 % no sooner, for

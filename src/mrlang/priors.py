@@ -832,7 +832,7 @@ class Normalized(Prior):
         if recorded(v):
             return self.prior.prox(v / norm, step) * norm
         new = self.prior.prox(v.div_(norm), step)
-        return v.copy_(new).mul_(norm)
+        return new * norm if recorded(new) else v.copy_(new).mul_(norm)
 
     def __call__(self, x):
         return self.prior(x / self._norm(x))

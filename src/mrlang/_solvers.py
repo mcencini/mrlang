@@ -201,10 +201,7 @@ def _moves(normal) -> bool:
 
 def _reaches(normal, b, priors) -> bool:
     """Whether a derivative may be asked for of a solve with these."""
-    fixed = (
-        _library_prior(p) and not tracked(getattr(p, "weight", None)) for p in priors
-    )
-    return tracked(b) or _moves(normal) or not all(fixed)
+    return tracked(b) or _moves(normal) or not all(map(_fixed, priors))
 
 
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:
@@ -272,7 +269,7 @@ def _cg(
 
         return _places.each(alone, [], stack, x0).view(b.shape)
     # x, r, p and q, and z.
-    vectors = (4 if precond is None else 5) + _stream.to_come(b, normal)
+    vectors = 4 + _stream.to_come(b, normal)
     args = (normal, b, lam, x0, iters, tol, check, precond)
     if _native.library(b, device) is None:
         with _stream.reserve(b, vectors, device):
@@ -585,11 +582,24 @@ def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=
 
 
 def _library_prior(prior) -> bool:
-    """Whether everything a derivative can reach is in the prior's weight."""
+    """Whether everything a derivative can reach is a tensor the prior has, or one
+    of the priors it is made of."""
     from .priors import Prior
 
     known = type(prior).__module__ == Prior.__module__
     return known and not hasattr(prior, "denoiser")
+
+
+def _fixed(prior) -> bool:
+    """Whether no derivative is asked for by what the prior is made of, and that is
+    known: a function or a network may hold anything."""
+
+    def still(v) -> bool:
+        if isinstance(v, tuple | list):
+            return all(map(still, v))
+        return _fixed(v) if hasattr(v, "prox") else not tracked(v)
+
+    return _library_prior(prior) and all(map(still, vars(prior).values()))
 
 
 def _linear_prox(prior, prox, point, joint_axes=None):
@@ -620,7 +630,7 @@ def _linear_prox(prior, prox, point, joint_axes=None):
 def _parameters(prior, prox, point):
     """The proximal step at a fixed ``point``, where it depends on something
     that is differentiated; None otherwise."""
-    if _library_prior(prior) and not tracked(getattr(prior, "weight", None)):
+    if _fixed(prior):
         return None
     p = prox(point().clone())
     return p if tracked(p) else None
@@ -742,7 +752,7 @@ def admm(
     tau_max: float = 20.0,
     hogwild: bool = False,
     monitor: Callable[[int, torch.Tensor], None] | None = None,
-    precond=None,
+    precond="auto",
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """ADMM for ``min_x 1/2 ||A x - y||^2 + sum_j g_j(G_j x)`` with
@@ -791,11 +801,13 @@ def admm(
       case.  ``relative_norm`` compares each relative to its scale;
       ``dynamic_tau`` takes tau from the residuals, up to ``tau_max``.
     - ``hogwild``: double ``rho`` after iteration 1, 3, 7, 15, ...
-    - ``precond``: a preconditioner for the linear solves, ``mr.Circulant(A)``.
-      It follows ``rho`` and takes in the priors' transforms.  On radial and
-      spiral data the image is reached with two to four times fewer
-      applications of ``A.N``.  Any other positive definite operator is used
-      as it is, whatever ``rho``.
+    - ``precond``: a preconditioner for the linear solves, which leaves the
+      solution as it is.  By default it is ``mr.Circulant``, made here from ``A.N``
+      for one solve, where that saves time: for data off the grid and for the
+      coefficients of a basis, from ten iterations on, with one ``rho``, if it takes
+      less than an eighth of the memory that is free.  None: never.  ``mr.Circulant(A)``
+      made once serves many solves and any ``rho``.  Another positive definite
+      operator is used as it is, whatever ``rho``.
     - ``monitor(i, x)`` is called after every iteration; it must not change
       ``x``.
     - ``device``: where it runs, by default where ``b`` is, to where the image
@@ -840,6 +852,10 @@ def admm(
         cg_drop = 0.1 if cg_iters is None and cg_tol is None else 0.0
     if not 0 <= cg_drop < 1:
         raise ValueError("cg_drop is a fraction, or 0 for none")
+    # A given number of steps means those of plain conjugate gradients.
+    auto = isinstance(precond, str) and precond == "auto"
+    given_precond, precond = precond, None if auto else precond
+    auto = auto and cg_drop > 0
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
     solve = _inner(cg_iters, cg_tol, cg_drop, precond)
@@ -877,7 +893,7 @@ def admm(
         given |= dict(alpha=alpha, abstol=abstol, reltol=reltol, mu=mu)
         given |= dict(dynamic_rho=dynamic_rho, dynamic_tau=dynamic_tau)
         given |= dict(relative_norm=relative_norm, tau_max=tau_max, hogwild=hogwild)
-        given |= dict(x0=_to(x0, device), monitor=monitor, precond=precond)
+        given |= dict(x0=_to(x0, device), monitor=monitor, precond=given_precond)
         return admm(normal, b.to(device), priors, **given).to(b.device)
 
     if not (recording or balance.wanted or monitor):
@@ -909,7 +925,7 @@ def admm(
                 return x.view(b.shape)
 
             def part(N, b, priors, x0, _):
-                return admm(N, b, priors, x0=x0, **how)
+                return admm(N, b, priors, x0=x0, precond=None, **how)
 
             return parts.solve(part, start, stack=stack).view(b.shape)
         if stack is not None:
@@ -949,8 +965,6 @@ def admm(
     vectors += 3 if linear else 2
     if balance.wanted:  # G^H z and G^H u; and G x, in the shared memory
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
-    if precond is not None:
-        vectors += 1
     vectors += _stream.to_come(b, normal)
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
@@ -964,6 +978,8 @@ def admm(
             few = _places.within(normal, [], b, device or b.device, turns)
     if few is not None:
         vectors += 4 * few.size / few.count - 1
+    elif auto and len(rhos) == 1 and not (hogwild or dynamic_rho):
+        precond = _precond.chosen(normal, b, device, iters)
     like = b.new_empty(1, device=device).expand(b.shape)
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)

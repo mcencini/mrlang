@@ -149,11 +149,7 @@ def solvers(solver, kind, weight, A, B, b, y):
                 ),
             )
         yield "mrlang", None, lambda _, n: mr.admm(A.N, b, p, iters=n)
-        yield (
-            "mrlang circulant",
-            lambda: mr.Circulant(A),
-            lambda m, n: mr.admm(A.N, b, p, iters=n, precond=m),
-        )
+        yield "plain", None, lambda _, n: mr.admm(A.N, b, p, iters=n, precond=None)
 
 
 def clock(f, repeats=1):
@@ -182,7 +178,6 @@ def case(name, radial, subspace, a):
     y = y + 0.05 * y.norm() / noise.norm() * noise * (y != 0)
     b = A.H(y)
     given = list(solvers(solver, kind, weight, A, B, b, y.contiguous()))
-    reference = next(f for n, _, f in given if n == "mrlang")
     every = dict((n, (m, f)) for n, m, f in given if a.only in ("", n))
     if a.peak:
         made, solve = every[a.peak]
@@ -193,8 +188,9 @@ def case(name, radial, subspace, a):
     print(f"\n{name}, {'radial' if radial else 'Cartesian'}", end="")
     print(f"{', 4 coefficients' if subspace else ''}; ", end="")
     print(f"operator {first:.0f} ms, bartorch's {second:.0f}")
-    many = {"cg": 300, "fista": 1000, "admm": 600}[solver]
-    base = reference(None, many)
+    many = {"cg": 200, "fista": 600, "admm": 400}[solver]
+    best = next(f for n, _, f in given if n == "mrlang")
+    base = best(None, many)
     if a.check:
         other = next(f for n, _, f in reversed(given) if "bartorch" in n)(None, many)
         print(f"  solutions apart {float((base - other).norm() / base.norm()):.1e}")

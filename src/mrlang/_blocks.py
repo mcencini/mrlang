@@ -37,11 +37,12 @@ import torch
 from torch import nn
 
 from . import _tape
-from ._autograd import apart
+from ._autograd import apart, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
+from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
 __all__ = ["LinearSolve", "ProximalBlock", "ISTBlock", "FISTABlock", "ADMMBlock"]
@@ -254,6 +255,19 @@ class ProximalBlock(nn.Module):
 def _inside(prior):
     """The network of a prior, or the prior itself, which may be one."""
     return getattr(prior, "denoiser", getattr(prior, "net", prior))
+
+
+def _learns(block) -> bool:
+    """Whether a derivative may reach what the block is made of, its priors'
+    tensors, functions and the priors in them included."""
+
+    def asks(prior) -> bool:
+        if isinstance(_inside(prior), nn.Module):  # its parameters are the block's
+            return any(tracked(v) for v in vars(prior).values())
+        return not _fixed_prior(prior)
+
+    own = any(p.requires_grad for p in block.parameters())
+    return own or any(map(asks, getattr(block, "priors", ())))
 
 
 def _silent(module) -> bool:
