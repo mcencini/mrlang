@@ -29,6 +29,11 @@ constexpr double BESIDE = 0.1;
 /// A graph has a pool of its own, in whole blocks (measured on an A40).
 constexpr int64_t POOL = 20 << 20;
 constexpr double GRAPH = 1.25;
+/// What recording one again adds to a call, in times of the recording itself: its
+/// memory is given back and asked for again too.  Measured on an A40 with 8
+/// patches of 32^3 through a UNet: 13 ms, and calls of 224 patches 42 ms longer
+/// than their passes.
+constexpr double AGAIN = 3;
 /// Passes that pay for recording one that is not kept.
 constexpr int64_t WORTH_RECORDING = 8;
 /// Passes in a call from which they are timed together, as they overlap.
@@ -161,7 +166,7 @@ struct Load {
   double over_a_call(const Way &w, double rate) const {
     if (rate <= 0 || !w.graph || small(each(w), w.batch))
       return rate;
-    return double(patches) / (double(patches) / rate + recording_took);
+    return double(patches) / (double(patches) / rate + AGAIN * recording_took);
   }
   /// The most patches in a pass without a graph that take no more than `most`.
   Way plain(Way w, int64_t most) const {
@@ -183,6 +188,46 @@ struct Search {
   Way now, best;
   double rate = -1;
 };
+
+/// The next way to be tried: that of the first change that is possible, and the
+/// best one if there is none.
+inline Search following(Search s, const Load &load) {
+  for (; !s.left.empty(); s.left.erase(s.left.begin())) {
+    const Change change = s.left[0];
+    std::vector<Way> ways(1, s.best);
+    if (change == Change::Last) {
+      ways[0].last = true;
+    } else if (change == Change::Batch) {
+      ways[0].batch *= 2;
+      ways.push_back(ways[0]); // a graph takes a quarter more: without, where
+                               // that is too much
+      ways[1].graph = false;
+    } else {
+      ways[0].graph = change == Change::Graph;
+    }
+    const int64_t most = std::max(load.room, load.takes(s.best));
+    bool fits = false;
+    for (const Way &w : ways) {
+      s.now = w;
+      if ((fits = load.takes(w) <= most && load.possible(w)))
+        break;
+    }
+    if (fits && !(s.now == s.best))
+      return s;
+  }
+  s.now = s.best;
+  return s;
+}
+
+/// At the start of a call, after a search that has ended: more patches in a pass
+/// than were `tried` are, if there is room for them by now.  The first call of a
+/// program does not know yet what the rest of it takes.
+inline Search resumed(Search s, int64_t tried, const Load &load) {
+  if (!s.left.empty() || s.rate <= 0 || 2 * s.best.batch <= tried)
+    return s;
+  s.left = {Change::Batch};
+  return following(std::move(s), load);
+}
 
 /// After a way ran at `rate`, 0 if it cannot be run at all: it is kept or not,
 /// and the next is chosen.
@@ -214,31 +259,7 @@ inline Search judged(Search s, double rate, const Load &load) {
     }
     next();
   }
-  for (; !s.left.empty(); next()) {
-    const Change change = s.left[0];
-    std::vector<Way> ways(1, s.best);
-    if (change == Change::Last) {
-      ways[0].last = true;
-    } else if (change == Change::Batch) {
-      ways[0].batch *= 2;
-      ways.push_back(ways[0]); // a graph takes a quarter more: without, where
-                               // that is too much
-      ways[1].graph = false;
-    } else {
-      ways[0].graph = change == Change::Graph;
-    }
-    const int64_t most = std::max(load.room, load.takes(s.best));
-    bool fits = false;
-    for (const Way &w : ways) {
-      s.now = w;
-      if ((fits = load.takes(w) <= most && load.possible(w)))
-        break;
-    }
-    if (fits && !(s.now == s.best))
-      return s;
-  }
-  s.now = s.best;
-  return s;
+  return following(std::move(s), load);
 }
 
 } // namespace mrlang::patches

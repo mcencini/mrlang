@@ -806,6 +806,11 @@ def test_what_a_graph_costs_to_record_counts():
     assert tuned(speed, kinds, **how)[0] == Way(4, graph=True)
     way, tried = tuned(speed, kinds, recording=0.09, **how)
     assert way == Way(8)
+    # What a UNet takes there: a graph is a tenth faster by the pass, not the call.
+    by = {(1, 0): 6.7, (1, 1): 2.1, (2, 1): 3.0, (4, 1): 4.6, (8, 1): 7.3, (8, 0): 8.3}
+    took = lambda w: 1e3 * w.batch / by[w.batch, w.graph]  # noqa: E731
+    some = {"each": 22.5, "room": 256, "patches": 224}
+    assert tuned(took, kinds, recording=0.013, **some)[0] == Way(8)
     # Not by way of two patches launched one by one, slower than one from a graph.
     assert Way(2) not in tried
     # A small one is recorded once and for all.
@@ -1230,3 +1235,42 @@ def test_patches_together_in_a_gradient(monkeypatch, best, spare, count):
     monkeypatch.setattr(_stream, "spare", lambda _: spare * mib)
     monkeypatch.setattr(_stream, "budget", lambda _: 6000 * mib)
     assert job._recorded_at_once(500 * mib, 100 * mib) == count
+
+
+def test_a_batch_of_ones_own_leaves_the_rest_to_be_found(monkeypatch):
+    """Passes of that many patches are the ones that are timed."""
+    now = [0.0]
+    monkeypatch.setattr(_denoiser._Pace, "_clock", staticmethod(lambda _: now[0]))
+    D = mr.Denoiser(nn.Identity(), 8, batch=4)
+    D._cost[(8, 8, 8), False] = 1 << 20
+    pace = D._open((8, 8, 8), 100)
+    pace.kinds = ["graph"]  # as on a card
+    for _ in range(20):
+        now[0] += 1.0 if pace.now.graph else 6.0
+        pace.stop(torch.device("cpu"), 4)
+    assert not pace.kinds and pace.now == _denoiser._Way(4, graph=True)
+
+
+def test_more_patches_are_tried_once_there_is_room():
+    """The first call does not know how much the rest of a program takes."""
+    Way, room = _denoiser._Way, [256]
+    pace = _denoiser._Pace(["batch"])
+    pace.load = lambda: _denoiser._Load(
+        23 << 20, 0, patches=224, room=room[0] << 20, long=True
+    )
+
+    def settle():
+        while pace.kinds:
+            pace._judge(pace.now.batch / (4 + pace.now.batch))
+        return pace.now
+
+    assert settle() == Way(8)
+    pace.resume()
+    assert not pace.kinds and pace.now == Way(8)
+    room[0] = 1024
+    pace.resume()
+    assert pace.now == Way(16) and pace.kinds == ["batch"]
+    settle()
+    rounds = pace.rate
+    pace.resume()  # what was tried is not tried again
+    assert not pace.kinds and pace.rate == rounds
