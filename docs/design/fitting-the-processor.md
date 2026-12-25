@@ -121,6 +121,28 @@ Counted again over 24 kernels: reads and writes of arrays and spills 10,751
 before both changes, 1,825 after. What is left is the matrix of nine or more
 coefficients.
 
+### In the card's cache
+
+The passes over a volume wait for the slow memory, which hides what the transform
+itself costs. In the cache it shows. `bench/transform_alone`, A40, 5 MiB of lines, us a
+launch (an empty one takes 1.9):
+
+| | rows 256 | rows 512 | columns 256 | columns 512 |
+| --- | --- | --- | --- | --- |
+| before | 9.6 | 11.6 | | |
+| the frequencies' order by the card's bit reversal | 7.1 | 8.9 | 7.4 | 9.0 |
+| straight between cache and registers | 5.8 | 8.0 | 5.9 | 7.3 |
+| the same, length known to the compiler | 5.1 | 6.5 | 5.1 | 6.2 |
+| cuFFTDx | 5.5 | 5.4 | 9.5 | 17.6 |
+| cuFFT | 5.0 | 5.2 | | |
+
+The order of the frequencies was found bit by bit, some five instructions a bit. The
+bit reversal is one, and every kernel has it. Straight ends (`straight.h`) are for the
+planes in the cache only: a volume gains nothing from them (above). So are the kernels
+with the length in the code, for 128, 192, 256, 320 and 384.
+
+Two blocks that meet at a counter wait 0.8 to 1.05 us each time.
+
 ## Which machine
 
 - **CPU:** every library is built per instruction level (x86-64, -v3 with AVX2,

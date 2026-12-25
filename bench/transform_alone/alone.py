@@ -7,8 +7,8 @@ The libraries are alone.cu, without its synchronisations (-DNO_WAITS), and with 
 frequencies' order found bit by bit (-DMRLANG_BIT_BY_BIT; its first lines
 say what is measured).  A step-point is a value times log2 of its line's length;
 rates are of the whole card, in units of 1e9 step-points a second.  Five operations
-of floating point make one.  No transform here touches the card's memory but the last
-table's, which stays within its cache.
+of floating point make one.  The launches over rows and columns read and write 5 MiB,
+which stay in the card's cache; the other transforms stay in shared memory.
 """
 
 import ctypes
@@ -167,7 +167,8 @@ def through_the_cache(lib):
 
                 name = f"{of}, straight, known length"
                 launched(name, known, out, hope, points, P=P, T=T, registers=regs)
-            for T in (1, 4, 8):
+            # Only the first library has cuFFTDx.
+            for T in (1, 4, 8) if hasattr(lib, "alone_dx_row") else ():
 
                 def dx():
                     shape = P, T, rows, columns, times
@@ -218,6 +219,7 @@ def main():
     for lib in slow:
         say(way="the same, frequencies found bit by bit")
         through_the_cache(lib)
+    meetings(libraries[0])
     in_shared_memory(*libraries)
 
 

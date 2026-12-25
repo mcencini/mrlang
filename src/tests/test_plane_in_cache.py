@@ -112,6 +112,24 @@ def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     assert abs(parts.sum() / dot - 1) < 1e-5
 
 
+@pytest.mark.parametrize(
+    "plane, define",
+    [
+        ((64, 96), ()),
+        ((128, 128), ()),  # a kernel of its own
+        ((128, 128), ("MRLANG_PLANE_LENGTHS(X)=",)),
+        ((128, 128), ("MRLANG_PLANE_STRAIGHT=false", "MRLANG_PLANE_LENGTHS(X)=")),
+    ],
+)
+def test_lines_straight_from_the_cache(plane, define, tmp_path):
+    """Lengths whose ends skip shared memory (straight.h), and the ways beside them."""
+    op, x = at_its_own_size(1, 2, *plane)
+    y, together = ran(op, x, tmp_path, processors=8, define=define)
+    assert together >= 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
 @pytest.mark.parametrize("columns", [4, 6])
 def test_narrow_columns(columns, tmp_path):
     """As large images have them: the rest of an image's columns in the last block."""
