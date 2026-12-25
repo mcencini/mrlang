@@ -849,8 +849,8 @@ def test_no_part_of_a_network_changes_the_order_of_the_axes(net, device):
     for m in net.modules():
         if isinstance(m, nn.Conv3d | nn.ConvTranspose3d):
             m.register_forward_pre_hook(look)
-    D = mr.Denoiser(net, 8, device=device, dtype=torch.bfloat16, channels_last=True)
-    x = cplx(8, 8, 8, seed=1).to(device).requires_grad_()
+    D = mr.Denoiser(net, 16, device=device, dtype=torch.bfloat16, channels_last=True)
+    x = cplx(16, 16, 16, seed=1).to(device).requires_grad_()
     given = (x, 0.05) if isinstance(net, mr.nets.DRUNet) else (x,)
     D(*given).abs().sum().backward()
     assert seen and all(seen)
