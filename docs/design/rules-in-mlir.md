@@ -135,7 +135,7 @@ gap marked "?" has never been measured.
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
-| `wavelet.*` | `mri.dwt` steps; on a processor loops of their own (`LowerWavelet.cpp`), periodic edges | processor: none, the generated ones are 2 to 5 times faster (below). Card: handmade is the default, ? on the A40 | mirrored edges and any size in the generator, and the solvers calling it; on a card several levels in one pass |
+| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
 | `low_rank.*`, `networks.*`, `rigid.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
 ### Wavelets on a processor
@@ -158,6 +158,18 @@ and a few KiB a thread. AVX-512, "before" is the generated kernel of 2000c0a, fo
 | 24 x 320 x 320 *, in plane | db4 | | 10.9 / 12.6 | 2.94 / 2.75 |
 
 With AVX2 and with SSE alone the ratios are 2 to 4.5.
+
+The priors' transforms, any size with BART's mirrored edges, take the same lines (`dau2`, all
+levels; the coefficients and a line a thread are all the memory, as before):
+
+| | handmade, there / back | generated |
+|---|---|---|
+| 8 x 256 x 256, in plane | 1.86 / 2.33 | 0.53 / 0.68 |
+| 128 x 128 x 128 | 7.84 / 9.36 | 2.55 / 3.27 |
+| 60 x 190 x 170 | 7.18 / 9.12 | 2.48 / 3.32 |
+| 24 x 320 x 320, in plane | 8.84 / 10.2 | 2.17 / 2.93 |
+| 10 steps of FISTA, 16 coils, 320 x 320 | 46.2 | 39.9 |
+| 10 steps of FISTA, 8 coils, 128 x 128 x 128 | 656 | 521 |
 
 ## Order
 

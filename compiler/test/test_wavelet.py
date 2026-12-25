@@ -1,6 +1,7 @@
 """Wavelet steps written as loops for a processor (LowerWavelet.cpp), compiled
 here: the kernels that ship may be older than the source."""
 
+import ctypes
 import pathlib
 import sys
 
@@ -10,7 +11,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _apply, _runtime  # noqa: E402
+from mrlang import _apply, _compile, _runtime  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -101,3 +102,71 @@ def test_a_wavelet_in_double_precision(name):
     single = W(x.to(torch.complex64))
     assert 0 < float((c - single).norm() / x.norm()) < 1e-6
     assert float((W.H(c) - x).norm() / x.norm()) < 1e-6  # filters are single
+
+
+ZERO, MIRROR, PERIODIC = 0, 2, 4
+
+
+@pytest.fixture(scope="module")
+def lines(tmp_path_factory):
+    """The functions of runtime/cpu/wavelet.cpp, for one line or 8 beside each
+    other: ``(what, lie, x, n, high, filters, edges)`` works on ``x`` in place."""
+    out, level = tmp_path_factory.mktemp("lines") / "lines.so", _runtime.cpu_level()
+    _compile.build_library([(_compile.WAVELET_LINES, False)], "cpu", out, (level,))
+    _runtime.runtime("cpu")
+    lib = ctypes.CDLL(str(_compile.leveled(out, level)))
+    kinds = [ctypes.c_void_p, *[ctypes.c_int64] * 4, ctypes.c_void_p]
+    kinds += [ctypes.c_int64] * 2 + [ctypes.c_void_p]
+
+    def run(what, lie, x, n, high, filters, edges):
+        fn = getattr(lib, f"mrlang_wavelet_{what}_{lie}")
+        fn.restype, fn.argtypes = None, kinds
+        taps = filters.shape[1]
+        work = torch.full(((n + 5 * taps + 16) * 16,), float("nan"))
+        stride, reals = 2 * x.stride(0), 2 * x[0].numel()
+        fn(x.data_ptr(), stride, n, high, reals, filters.data_ptr(), taps, edges,
+           work.data_ptr())  # fmt: skip
+
+    return run
+
+
+def splitting(n, high, filters, edges):
+    """The matrix of a split, from the formula of runtime/wavelet.h."""
+    taps = filters.shape[1]
+    m = n // 2 if edges == PERIODIC else (n + taps - 1) // 2
+    W = torch.zeros(high + m, n)
+    for j in range(m):
+        for r in range(taps):
+            i = 2 * j + 1 - r
+            if edges == PERIODIC:
+                i %= n
+            elif edges == MIRROR and not 0 <= i < n:
+                i = -1 - i if i < 0 else 2 * n - 1 - i
+            if 0 <= i < n:
+                W[j, i] += filters[0, r]
+                W[high + j, i] += filters[1, r]
+    return W
+
+
+@pytest.mark.parametrize("lie, beside", [("along", 1), ("partly", 5), ("across", 8)])
+@pytest.mark.parametrize("edges", [ZERO, MIRROR, PERIODIC])
+@pytest.mark.parametrize("taps", [2, 4, 6, 8, 10])
+def test_lines_of_any_size_and_edge(lines, lie, beside, edges, taps):
+    g = torch.Generator().manual_seed(taps)
+    filters = torch.randn(2, taps, generator=g)
+    for n in (10, 16, 37, 64):
+        if edges == PERIODIC and n % 2:
+            continue
+        m = n // 2 if edges == PERIODIC else (n + taps - 1) // 2
+        high = m if edges == PERIODIC else m + 3  # a gap between the bands
+        W = splitting(n, high, filters, edges).to(torch.complex64)
+        room = high + m + 1
+        x = torch.randn(room, beside, dtype=torch.complex64, generator=g)
+        c = x.clone()
+        lines("split", lie, c, n, high, filters, edges)
+        assert torch.allclose(c[:-1], W @ x[:n], atol=1e-5)
+        assert torch.equal(c[-1], x[-1])
+        back = x.clone()
+        lines("join", lie, back, n, high, filters, edges)
+        assert torch.allclose(back[:n], W.T @ x[:-1], atol=1e-5)
+        assert torch.equal(back[-1], x[-1])
