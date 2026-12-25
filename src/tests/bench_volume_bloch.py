@@ -12,6 +12,7 @@ and prints its time and the peak memory beyond what it started with::
     python bench_volume_bloch.py FOLDER compare
 
 The steps are solved with ``mr.Voxelwise``; ``SOLVER=fista`` leaves it out.
+``LAST=40``: the last Newton step by so many of ``fista``'s iterations.
 """
 
 import math
@@ -111,7 +112,7 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
         F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
         how = {"prior": prior, "ridge": ridge} | SETTINGS | short
         if os.environ.get("SOLVER") != "fista":
-            how["precond"] = mr.Voxelwise(last=0)
+            how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
         x = mr.irgnm(F, y.mul_(data), x0, **how)
     if spatial[0] <= 48:  # holds the images of all coils
         print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
