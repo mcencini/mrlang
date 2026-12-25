@@ -38,7 +38,7 @@ sys.path.insert(0, str(pathlib.Path(given.get("mq", ".")) / "src"))
 import bench_tolerance as B
 import mrlang as mr
 import torch
-from card_memory import host_peak, peak
+from card_memory import Taken, host_peak, peak
 from mrlang import _nufft, _stream
 
 ours = given.get("grid", "mrlang") == "mrlang"
@@ -51,10 +51,10 @@ if "slots" in given:  # how much of a function in host memory is on the card
 cuda = device == "cuda"
 if cuda:
     torch.zeros(1, device=device)
-    ballast = torch.empty(0, dtype=torch.uint8)
+    ballast = Taken(0)
     if "card" in given:
         left = torch.cuda.mem_get_info()[0] - _stream._bytes(given["card"])
-        ballast = torch.empty(left, dtype=torch.uint8, device=device)
+        ballast = Taken(left)
     empty = torch.cuda.mem_get_info()[0]
 
 
@@ -122,7 +122,7 @@ def said():
     lib = _runtime.runtime("cuda")
     held = {
         "taken": empty - torch.cuda.mem_get_info()[0],
-        "PyTorch, in use": torch.cuda.memory_allocated() - ballast.numel(),
+        "PyTorch, in use": torch.cuda.memory_allocated(),
         "PyTorch, idle": torch.cuda.memory_reserved() - torch.cuda.memory_allocated(),
         "transforms' work area": lib.mrlang_cuda_fft_held_bytes(),
         "kernels' temporaries": lib.mrlang_cuda_cached_bytes(),

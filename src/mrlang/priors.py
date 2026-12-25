@@ -1073,8 +1073,44 @@ class SmoothPrior(Prior):
                     into.copy_(self._leave(g, flat)[0])
         return weight * self.scale**2 * total, out.mul_(weight).view(x.shape)
 
+    def _climb(self, x, into, energy: bool) -> float:
+        """Adds the gradient at ``x`` to ``into``, with no other array for it where the
+        network goes through a few planes at a time.  The energy, where asked for."""
+        if not hasattr(self.net, "by_planes"):
+            value, g = self._both(x)
+            into.add_(g)
+            return float(value)
+        device, weight = self._on(x), plain(self.weight)
+        space = x.shape[-self.spatial :]
+        flat, more = x.reshape(-1, *space), into.view(-1, *space)
+        more = {"scale": self.scale, "device": device, "into": (more, weight)}
+        with torch.no_grad():
+            value = self.net.by_planes(flat, *self._given(), energy, True, **more)[0]
+        return weight * self.scale**2 * float(value.sum()) if energy else 0.0
+
     def _by_planes(self, flat, device, energy: bool, gradient: bool):
         return self.net.by_planes(flat, *self._given(), energy, gradient, scale=self.scale, device=device)  # fmt: skip # noqa: E501
+
+    def _bending(self, x, device):
+        """The second derivative at ``x``, as a function of an image on ``device`` and
+        of the array to which it adds the result; None where the network has no such
+        function of its own."""
+        if not hasattr(self.net, "bending"):
+            return None
+        weight, space = plain(self.weight), x.shape[-self.spatial :]
+        on = self._on(x) if self.device is not None else device
+        flat = x.reshape(-1, *space)
+        bend = self.net.bending(flat, *self._given(), scale=self.scale, device=on)
+
+        return lambda p, into: bend(p.view(-1, *space), into.view(-1, *space), weight)
+
+    def _along(self, x, direction, device):
+        """The inner product of the gradient at ``x`` and ``direction``, recorded for
+        what is learned alone; for a network with a ``bending``."""
+        on, space = self.device or device, x.shape[-self.spatial :]
+        flat, along = x.reshape(-1, *space), direction.reshape(-1, *space)
+        some = self.net.along(flat, *self._given(), along, scale=self.scale, device=on)
+        return self.weight * some
 
     def _by_autograd(self, part, create_graph=False):
         with torch.enable_grad():
