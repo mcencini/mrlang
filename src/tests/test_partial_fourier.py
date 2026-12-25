@@ -372,7 +372,9 @@ def test_pocs_in_the_order_of_the_encoding(places, lead, axis, kind, monkeypatch
     used = []
     module = _places if places else _layout
     plan = module.plan
-    monkeypatch.setattr(module, "plan", lambda *a: used.append(plan(*a)) or used[-1])
+    monkeypatch.setattr(
+        module, "plan", lambda *a, **k: used.append(plan(*a, **k)) or used[-1]
+    )
     monkeypatch.setattr(_cost, "turned", lambda *a: True)
     monkeypatch.setenv("MRLANG_PLACES", "5" if places else "0")
     if not places and not _runtime.cpu_lines():
