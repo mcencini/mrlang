@@ -22,6 +22,15 @@
 // of the Term before each; a sum inside it stands between Open, which has its
 // number, and Close.
 //
+// A transform has a bit for each of its axes in place of the rank of weights;
+// kernels in k-space (GRAPPA) the number of theirs, and in place of `axis` the
+// name of the weights that are their lattice.
+//
+// Pointwise weights have a bit in place of `axis` for each axis of the output
+// they are alike along, where that is of interest, and a matrix across an axis,
+// in the value after it, one for each axis of its weights.  Weights on a lattice have the axis of the lines in place of `axis` and the
+// other one, or a negative number, as an integer after it.
+//
 // Terms side by side come one after the other, a factor of kind Term before
 // each.
 //
@@ -45,6 +54,17 @@
 // an axis, then for each term 1 with its number and 0 with the place of the
 // product it is among all that were given, which without a number of its own is
 // what the number belongs to.
+// 13: the coil maps and the kernels at these places as new maps; the
+// next line has the place of the transform between them.
+// Of a regular pattern: 14, its place, and which fold (0 both axes, 1 the lines,
+// 2 the other axis, 3 the samples) in the bits from 2 on, above whether it is the
+// adjoint (1) and has the weights in it (2); 15, the weights on the lattice of the
+// pattern at this place, and whether they are one number.  A transform that was
+// made has its axes in the bits above the one for the adjoint.
+// 16: the normal operator of the factor at this place, as it has one of its own.
+// Asked for planes (32): 17, the axis of the volume that goes to the front and
+// whether there is a zero-filling; then the places of the coil maps, the
+// transform, the zero-filling and each factor between.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -55,6 +75,8 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+
+#include "llvm/ADT/StringSwitch.h"
 
 #include <cstring>
 #include <mutex>
@@ -77,13 +99,16 @@ enum Kind : int64_t {
   Zero = 11,
   Open = 12, // a sum inside the sum: its terms follow, up to
   Close = 13,
+  Kernels = 14, // GRAPPA
+  Regular = 15, // weights on a lattice
 };
 enum Asked : int64_t {
   Normal = 1,
   Beside = 2,
   Repeats = 4,
   Adds = 8,
-  Total = 16
+  Total = 16,
+  Planes = 32
 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
@@ -99,6 +124,15 @@ enum Flag : int64_t {
   Scaled = 1024,  // Real
   Unplanned = 2048, // Nufft: no grid was chosen for its normal
   Apart = 4096,     // Open: blocks, not added to each other
+  Wrap = 8192,      // Kernels: they run over the edges of k-space
+  Slices = 16384,   // Kernels: they take slices apart
+  Normed = 32768,   // Opaque: A^H A has a form of its own
+  Conormed = 65536, // Opaque: A A^H has
+  AlongAxes = 131072, // Opaque: works along the axes it names alone
+  Shifted = 1,      // Regular: as in the dialect
+  Together = 2,
+  OtherVaries = 4,
+  LinesVary = 8,
 };
 enum Made : int64_t {
   Given = 0,
@@ -114,21 +148,29 @@ enum Made : int64_t {
   Along = 10,
   Nothing = 11,
   Terms = 12,
+  Merged = 13,
+  Folded = 14,
+  Held = 15,
+  Own = 16,
+  Flat = 17,
 };
 
 struct Rewriter {
   MLIRContext context{MLIRContext::Threading::DISABLED};
-  FrozenRewritePatternSet product, normal, sums;
+  FrozenRewritePatternSet product, normal, sums, places;
   std::mutex busy;
 
   Rewriter() {
     context.allowUnregisteredDialects();
     context.loadDialect<MRIDialect>();
-    RewritePatternSet some(&context), all(&context), adding(&context);
+    RewritePatternSet some(&context), all(&context), adding(&context),
+        flat(&context);
     populateProductRules(some);
     populateNormalRules(all);
     populateSumRules(adding);
     sums = std::move(adding);
+    populatePlaceRules(flat);
+    places = std::move(flat);
     product = std::move(some);
     normal = std::move(all);
   }
@@ -178,6 +220,19 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   };
   // A weight's place is that of the first factor that has it.
   auto from = [](Value w) { return placeOf(cast<BlockArgument>(w).getLoc()); };
+  if (auto merged = dyn_cast<MergedOp>(plain)) {
+    auto place = [](Value v) { return placeOf(v.getDefiningOp()->getLoc()); };
+    say(Merged, place(merged.getMaps()), place(merged.getKernels()));
+    return say(Given, place(merged.getTransform()), 0);
+  }
+  if (auto flat = dyn_cast<FlatOp>(plain)) {
+    say(Flat, flat.getAxis(), bool(flat.getFill()));
+    for (Value part : flat->getOperands())
+      say(Given, placeOf(part.getDefiningOp()->getLoc()), 0);
+    return;
+  }
+  if (isa<NormalOp>(plain))
+    return say(Own, placeOf(plain->getLoc()), 0);
   if (isa<ZeroOp>(plain))
     return say(Nothing, 0, 0);
   if (auto sum = dyn_cast<SumOp>(plain)) {
@@ -213,8 +268,21 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   } else if (auto phase = dyn_cast<PhaseOp>(plain)) {
     return say(Phase, phase.getAxis(), adjoint);
   } else if (auto fft = dyn_cast<FFTOp>(plain)) {
-    if (fft.getAxes().front() >= 0) // one that was given has its name there
-      return say(Fourier, fft.getCentered(), adjoint);
+    if (!fft->hasAttr("id")) {
+      int64_t axes = 0;
+      for (int64_t axis : fft.getAxes())
+        axes |= int64_t(1) << axis;
+      return say(Fourier, fft.getCentered(), adjoint | axes << 1);
+    }
+  } else if (auto fold = dyn_cast<FoldOp>(plain)) {
+    auto places = fold.getTo().getDefiningOp<PlacesOp>();
+    const int64_t of = llvm::StringSwitch<int64_t>(places.getOf())
+                           .Case("both", 0)
+                           .Case("lines", 1)
+                           .Case("other", 2)
+                           .Default(3);
+    return say(Folded, placeOf(fold.getLoc()),
+               adjoint | places.getWeighted() << 1 | of << 2);
   } else if (auto scale = dyn_cast<ScaleOp>(plain)) {
     return say(Number, bits(scale.getRe()), bits(scale.getIm()));
   } else if (auto m = dyn_cast<MultiplyOp>(plain)) {
@@ -222,6 +290,8 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
       return say(Energy, from(energy.getWeights()), 0);
     if (m.getWeights().getDefiningOp<TransferOp>())
       return say(Weights, 0, 0);
+    if (auto held = m.getWeights().getDefiningOp<HeldOp>())
+      return say(Held, placeOf(m.getLoc()), held.getOne());
   } else if (auto m = dyn_cast<MixOp>(plain)) {
     if (auto gram = m.getWeights().getDefiningOp<GramOp>())
       return say(Gram, from(gram.getMask()), from(gram.getBasis()));
@@ -231,10 +301,13 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   say(Given, placeOf(op->getLoc()), 0);
 }
 
-/// A tensor of `rank` unknown sizes.
-RankedTensorType tensor(int64_t rank, Type element) {
-  return RankedTensorType::get(SmallVector<int64_t>(rank, ShapedType::kDynamic),
-                               element);
+/// A tensor of `rank` unknown sizes, but one along the axes of `ones`.
+RankedTensorType tensor(int64_t rank, Type element, int64_t ones = 0) {
+  SmallVector<int64_t> sizes(rank, ShapedType::kDynamic);
+  for (int64_t axis : bitsOf(ones))
+    if (axis < rank)
+      sizes[axis] = 1;
+  return RankedTensorType::get(sizes, element);
 }
 } // namespace
 
@@ -289,7 +362,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   for (int64_t place = 0; place < count; ++place, in += WORDS) {
     const int64_t kind = in[0], name = in[2], flags = in[3];
     for (int k : {4, 5, 6})
-      if (in[k] < 0 || in[k] > 64)
+      if (in[k] < 0 || (in[k] > 64 && (k < 6 || kind != Fft)))
         return -1;
     Location loc = placed(context, place);
     if (kind == Term && !total) {
@@ -323,10 +396,15 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
         opened = place;
       continue;
     }
+    // The axes pointwise weights are alike along.
+    const int64_t ones =
+        kind == Multiply ? in[7] >> std::max<int64_t>(in[5] - in[6], 0)
+        : kind == Mix    ? in[8]
+                         : 0;
     auto weight = [&]() {
       Value &w = named[name];
       if (!w)
-        w = weights.addArgument(tensor(in[6], real32), loc);
+        w = weights.addArgument(tensor(in[6], real32, ones), loc);
       return w;
     };
     auto flag = [&](int64_t which) {
@@ -342,10 +420,10 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                           b.getI64IntegerAttr(in[7]),
                           b.getBoolAttr(flags & Packed));
       break;
-    case Fft: // `name` stands for the axes: the rules only compare them
-      f = b.create<FFTOp>(loc, type, b.getDenseI64ArrayAttr({-1 - name}),
-                          UnitAttr(),
-                          UnitAttr());
+    case Fft: // two of other sizes are not one operator: hence the name
+      f = b.create<FFTOp>(loc, type, b.getDenseI64ArrayAttr(bitsOf(in[6])),
+                          flag(Centered), UnitAttr());
+      f.getDefiningOp()->setAttr("id", b.getI64IntegerAttr(name));
       break;
     case Scale:
       f = b.create<ScaleOp>(loc, type, llvm::APFloat(real(in[8])),
@@ -368,8 +446,23 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                             bool(flags & Centered));
       break;
     }
+    case Kernels: {
+      Value &lattice = named[in[7]]; // a mask with these values, or its own
+      if (!lattice)
+        lattice = weights.addArgument(tensor(in[6], real32), loc);
+      f = b.create<KernelsOp>(loc, type, name, lattice, in[6],
+                              bool(flags & Wrap), bool(flags & Slices));
+      break;
+    }
+    case Regular:
+      f = b.create<RegularOp>(loc, type, weight(), in[8], in[7],
+                              bool(flags & Shifted), bool(flags & Together),
+                              bool(flags & OtherVaries),
+                              bool(flags & LinesVary));
+      break;
     case Units: {
-      Value body = b.create<OpaqueOp>(loc, type, name, false, false, false);
+      Value body = b.create<OpaqueOp>(loc, type, name, false, false, false,
+                                        false, false, DenseI64ArrayAttr());
       f = b.create<UnitsOp>(loc, type, body, ArrayRef<int64_t>(),
                             bool(flags & Maps), bool(flags & Matrix),
                             bool(flags & Filled));
@@ -391,7 +484,11 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     default:
       f = b.create<OpaqueOp>(loc, type, name, bool(flags & Isometry),
                              bool(flags & Coisometry),
-                             bool(flags & Hermitian));
+                             bool(flags & Hermitian), bool(flags & Normed),
+                             bool(flags & Conormed),
+                             (flags & AlongAxes)
+                                 ? b.getDenseI64ArrayAttr(bitsOf(in[7]))
+                                 : DenseI64ArrayAttr());
     }
     factors.push_back(in[1] ? b.create<AdjointOp>(loc, f).getResult() : f);
   }
@@ -420,6 +517,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   Operation *answer = b.create(state);
   if (failed(applyPatternsAndFoldGreedily(
           *module, total              ? rewriter.sums
+                   : (asked & Planes) ? rewriter.places
                    : (asked & Normal) ? rewriter.normal
                                       : rewriter.product)))
     return -1;

@@ -331,6 +331,12 @@ struct Cuda : Passes<Cuda> {
                                           g.filters, g.taps, g.modes, float(t), there, again,
                                           nullptr, stream);
   }
+  /// out = in, arrays of one shape and strides of their own.
+  void carry(const cx *in, const int64_t *from, void *out, const int64_t *into,
+             const int64_t *shape) {
+    const int64_t none[4] = {};
+    roll(in, from, out, into, 4, shape, none, 1);
+  }
   void roll(const void *in, const int64_t *from, void *out, const int64_t *into, int rank,
             const int64_t *shape, const int64_t *shift, int sign) {
     Turn r;
@@ -398,7 +404,7 @@ EXPORT int64_t mrlang_cuda_gauss_newton(Newton *f, void *scalars, void *stream) 
 
 EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
-  return checked(layer(v, *f));
+  return checked(layers(v, *f));
 }
 
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }

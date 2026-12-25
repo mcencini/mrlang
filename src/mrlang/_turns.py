@@ -1,0 +1,173 @@
+"""Many steps of a block as one loop in C++.
+
+A block says what one step does (``_blocks.py``), with settings that may change
+from step to step: a momentum, a penalty.  Here the steps are described ahead,
+without arrays, until they repeat themselves; those that are the same list of
+operations run as one, with a row of scalars for each (``Layer::turns`` in
+runtime/common/ops.h).  Python sees none of them, unless a prior or an operator is
+Python code itself.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import torch
+
+from . import _tape
+from ._autograd import live
+from ._linop import LinearOperator
+
+
+class Arrays:
+    """The fields of a state that hold arrays, or tuples of them."""
+
+    def __init__(self, state) -> None:
+        self.sizes = {}
+        for f in dataclasses.fields(state):
+            v = getattr(state, f.name)
+            some = v if isinstance(v, tuple) else (v,)
+            if some and all(isinstance(t, torch.Tensor) and t.dim() for t in some):
+                self.sizes[f.name] = len(v) if isinstance(v, tuple) else None
+        self.sizes.pop("b", None)  # the data: the same in every step
+
+    def of(self, state) -> list:
+        """The arrays one after another."""
+        out: list = []
+        for name, size in self.sizes.items():
+            v = getattr(state, name)
+            if size is not None and len(v) != size:
+                raise _tape.Interrupted
+            out += [v] if size is None else v
+        return out
+
+    def put(self, state, arrays):
+        """``state`` with these instead."""
+        left = iter(arrays)
+        return dataclasses.replace(
+            state,
+            **{
+                name: (
+                    next(left)
+                    if size is None
+                    else tuple(next(left) for _ in range(size))
+                )  # fmt: skip # noqa: E501
+                for name, size in self.sizes.items()
+            },
+        )
+
+    def rest(self, state) -> list:
+        """What a step may depend on beside the arrays and its number."""
+        skipped = {*self.sizes, "b", "k", "plans"}
+        fields = [f.name for f in dataclasses.fields(state)]
+        return [getattr(state, name) for name in fields if name not in skipped]
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, list | tuple) and type(a) is type(b):
+        return len(a) == len(b) and all(map(_same, a, b))
+    return a is b or isinstance(a, float) and isinstance(b, float) and a == b
+
+
+def _memory(t: torch.Tensor) -> int:
+    return t.untyped_storage().data_ptr()
+
+
+@dataclasses.dataclass
+class _Same:
+    """Steps that are one list."""
+
+    plan: object
+    constants: list  # the arrays that no step changes
+    values: list  # the scalars of each; the last ones for all that follow
+    count: int
+    end: object = None  # the state behind them, but for the arrays
+
+
+def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list[_Same]:
+    shapes = [t.shape for t in arrays.of(state)]
+    found: list[_Same] = []
+    # A step that is the same map as the last, of a state with the same settings.
+    settled = all(block(0) is block(k) for k in range(1, count)) and block(0).stationary
+    settled = settled and not any(hasattr(p, "_at") for p in block(0).priors)
+    tuned = getattr(getattr(state, "linear", None), "precond", None) is not None
+    for k in range(count):
+        t = _tape.Turn(normal, state.b, state.plans, shapes)
+        t.far = [] if tested else None  # by the step's own measure, if it has one
+        before = arrays.put(state, t.state)
+        made = block(k).iterate(t, before)
+        if "k" not in made and hasattr(state, "k"):
+            made["k"] = state.k + 1
+        after = dataclasses.replace(before, **made)
+        plan, values = t.described(arrays.of(after))
+        last = found[-1] if found else None
+        if (
+            last is None
+            or last.plan is not plan
+            or not _same(last.constants, t.inputs)
+            or (tuned and last.values[-1] != values)
+        ):
+            found.append(last := _Same(plan, t.inputs, [], 0))
+        last.values.append(values)
+        last.count += 1
+        last.end = after
+        if settled and _same(arrays.rest(before), arrays.rest(after)):
+            last.count += count - k - 1
+            break
+        state = after
+    return found
+
+
+def learns(block, normal, *arrays) -> bool:
+    """Whether a gradient is wanted of what a block does."""
+    return torch.is_grad_enabled() and (
+        any(p.requires_grad for p in block.parameters())
+        or any(t is not None and t.requires_grad for t in arrays)
+        or not isinstance(normal, LinearOperator)
+        or live(normal)
+    )
+
+
+def run(block, state, normal, count: int, *, theirs=(), still: float = 0.0):
+    """``count`` steps from ``state``, or until one moves it by less than ``still``
+    of its norm: the state, how many were done, and whether it was still.  Fewer
+    are where PyTorch has to run a part of them.  ``block(k)`` is that of step
+    ``k``, and the arrays ``theirs`` are not written into."""
+    nothing = state, 0, False
+    kinds = {id(b): b for b in map(block, range(count))}.values()
+    if count < 2 or not isinstance(normal, LinearOperator) or live(normal):
+        return nothing
+    if not all(b._spends() for b in kinds) or not hasattr(state, "plans"):
+        return nothing
+    if not all(type(b._tape(state, normal)) is _tape.Native for b in kinds):
+        return nothing
+    arrays, done = Arrays(state), 0
+    with torch.no_grad():
+        try:
+            steps = _described(block, state, normal, count, arrays, still > 0)
+        except _tape.Interrupted:
+            return nothing
+        given = (state.b, *theirs)
+        seen = {_memory(t) for t in given if isinstance(t, torch.Tensor)}
+        own = []
+        for t in arrays.of(state):
+            own.append(t.clone() if _memory(t) in seen else t)
+            seen.add(_memory(t))
+        del t
+        state = arrays.put(state, own)
+        while steps:
+            some = steps.pop(0)
+            made = some.plan.repeat(own, some.constants, some.values, some.count, still)
+            if made is None:
+                break
+            own, turns = made
+            done += turns
+            state = arrays.put(dataclasses.replace(some.end, b=state.b), own)
+            if hasattr(state, "k"):
+                state = dataclasses.replace(state, k=done)
+            if turns < some.count:
+                return state, done, True
+    return state, done, False
+
+
+__all__ = ["learns", "run"]

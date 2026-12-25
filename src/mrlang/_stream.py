@@ -218,18 +218,98 @@ def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> in
 _LARGE = 32 << 20
 
 
+#: With this many times its size free, an image crosses to the host and back while the
+#: card computes, which holds it on the card for a while longer.
+_ROOMY = 16
+
+#: By device: the stream of those copies.
+_COPIES: dict = {}
+#: By address: when the image there has left the card.
+_LEAVING: dict[int, torch.cuda.Event] = {}
+
+
+def _roomy(t: torch.Tensor, device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    return available(device) >= _ROOMY * t.numel() * t.element_size()
+
+
+def _copies(device: torch.device) -> torch.cuda.Stream:
+    if device not in _COPIES:
+        _COPIES[device] = torch.cuda.Stream(device)
+    return _COPIES[device]
+
+
+def leaving(t: torch.Tensor) -> bool:
+    """Whether a copy of ``t`` is still on its way, so that nobody may write there."""
+    if not _LEAVING:
+        return False
+    for at in [at for at, left in _LEAVING.items() if left.query()]:
+        del _LEAVING[at]
+    return t.data_ptr() in _LEAVING
+
+
 def aside(t: torch.Tensor) -> torch.Tensor | None:
     """A copy in host memory of an image that waits on a card for its gradient, where
     it is large: there is one of every iteration, and crossing takes a hundredth of
-    the time of what is done with it.  None if it stays."""
+    the time of what is done with it.  None if it stays.  ``fetched`` brings it back.
+
+    Where the card has room the copy is made beside the computing; PyTorch then gives
+    the memory on once it is done, and ``leaving`` says if it still is not."""
     if not t.is_cuda or t.numel() * t.element_size() < _LARGE:
         return None
     try:
         held = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
     except RuntimeError:  # the host is short of memory too
         return None
-    # Its memory is given on in the order of this stream, so nothing has to wait.
-    return held.copy_(t, non_blocking=True)
+    if not _roomy(t, t.device):
+        # The memory is given on in the order of this stream: nothing has to wait.
+        return held.copy_(t, non_blocking=True)
+    copies = _copies(t.device)
+    copies.wait_stream(torch.cuda.current_stream(t.device))
+    with torch.cuda.stream(copies):
+        held.copy_(t, non_blocking=True)
+    t.record_stream(copies)
+    _LEAVING[t.data_ptr()] = copies.record_event()
+    return held
+
+
+def fetched(held: torch.Tensor, device) -> torch.Tensor:
+    """``held``, from ``aside``, on ``device`` again."""
+    device = _device(torch.device(device))
+    if device in _COPIES:  # it may have been a moment ago that it left
+        torch.cuda.current_stream(device).wait_stream(_COPIES[device])
+    return held.to(device, non_blocking=True, copy=True)
+
+
+class Early:
+    """``held``, from ``aside``, on its way back while the card computes something that
+    is needed first."""
+
+    def __init__(self, held: torch.Tensor, device: torch.device) -> None:
+        self.t = torch.empty(held.shape, dtype=held.dtype, device=device)
+        copies = _copies(device)
+        # Whoever had this memory before is done with it.
+        copies.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(copies):
+            self.t.copy_(held, non_blocking=True)
+        self.there = copies.record_event()
+
+    @classmethod
+    def start(cls, held: torch.Tensor, device) -> Early | None:
+        """None where the card has no room for one more, or there is no card."""
+        device = _device(torch.device(device))
+        return cls(held, device) if held.is_pinned() and _roomy(held, device) else None
+
+    def take(self) -> torch.Tensor:
+        """The image, for what is computed from here on."""
+        torch.cuda.current_stream(self.t.device).wait_event(self.there)
+        self.there = None
+        return self.t
+
+    def __del__(self) -> None:
+        if getattr(self, "there", None) is not None:  # nobody took it
+            self.there.synchronize()
 
 
 def release(op: LinearOperator) -> None:
@@ -784,6 +864,22 @@ _WALKS = "one line kernel walks the entries itself"
 _OWN = 5 * 512 * 1024
 
 
+#: ``MRLANG_FOLD_CACHE`` of fold.cuh.
+_FOLD_CACHE = 512 * 1024
+
+
+def _fold_volumes(folds: list) -> int:
+    """Bytes the CPU's kernels of a regular pattern hold (fold.cuh): for each
+    thread the places of the image that fall on some short lines, before and
+    after, and those lines.  A plane at a time where the plane is innermost, else
+    as many places along the readout as a core's cache holds, 16 at least."""
+    spans = [(f.axis, f.axis + f.onto.shape[-1], f) for f in folds]
+    plane = max(math.prod(f.ishape[a:b]) for a, b, f in spans)
+    inside = any(b == len(f.ishape) for _, b, f in spans)
+    held = 4 * 8 * plane if inside else max(_FOLD_CACHE, 3 * 8 * 16 * plane)
+    return torch.get_num_threads() * held
+
+
 def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the generated line kernel of a zero-filled convolution keeps
     between its passes, whatever the number of entries: the volume after
@@ -792,16 +888,22 @@ def _line_volumes(split: Split, device: torch.device) -> int:
     On the CPU the inner axes go a plane at a time, one a thread
     (``pass_planes``)."""
     if not split.zero_filled:
+        plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+        folds = [f for f in plain if type(f).__name__ == "Fold"]
+        if folds and device.type == "cpu":
+            return _fold_volumes(folds)
         from ._counts import callback_volumes
 
         return callback_volumes(_product(split.core))
-    ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
+    ops = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
     fill = next(f for f in ops if getattr(f, "corner", False))
     small, big = fill.ishape, fill.oshape
     if device.type == "cuda":
         from ._cost import between
 
-        return between(small[1:], big[1:])
+        d = next(len(f.axes) for f in ops if hasattr(f, "axes"))
+        lead = math.prod(big[1 : len(big) - d])
+        return lead * between(small[-d:], big[-d:])
     ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
     lead = math.prod(big[1 : len(big) - ndim])
     n, long = small[len(small) - ndim :], big[len(big) - ndim :]
@@ -846,12 +948,13 @@ def _in_lines(split: Split, device: torch.device) -> bool:
     """Whether a volume at its own size goes through the CPU's line kernel,
     which puts all threads to work on one coil (160^3, rank 4, 6 coils as
     kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s and 431 MiB a
-    coil at a time)."""
+    coil at a time), or a regular pattern, whose kernel holds a few lines of it."""
     if ("lines", device) not in split.cache:
         from ._apply import _step
 
         plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
         volume = any(len(getattr(f, "axes", ())) > 2 for f in plain)
+        volume = volume or any(type(f).__name__ == "Fold" for f in plain)
         step = None
         if split.summed and volume and not any(map(_is_native, plain)):
             step = _step(_product(split.core), device, torch.complex64)

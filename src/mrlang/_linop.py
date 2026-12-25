@@ -1208,22 +1208,7 @@ class _Compose(LinearOperator):
                 )
         if not simple:
             flat = _simplified(flat)
-        # A^H A of an operator that has a cheaper normal form (the NUFFT's
-        # gridding-free Toeplitz form) is replaced by it, wherever it occurs.
-        merged: list[LinearOperator] = []
-        for f in flat:
-            if (
-                merged
-                and getattr(f, "_native", False)
-                and getattr(f, "toeplitz", False)
-                and not f.adjoint
-                and adjoint_pair(merged[-1], f)
-            ):
-                merged.pop()
-                merged.extend(f.N._factors())
-            else:
-                merged.append(f)
-        self.factors = _without_cancelling_transforms(merged)
+        self.factors = flat
         self.ishape, self.oshape = flat[-1].ishape, flat[0].oshape
 
     def _factors(self) -> list[LinearOperator]:
@@ -1241,7 +1226,7 @@ class _Compose(LinearOperator):
 
         # ``self.H`` is ``self`` for a normal operator, factor by factor.
         found = rewritten([*self.H._factors(), *self._factors()], normal=True)
-        out = _simplest(_kernels_taken_in(found), simple=True)
+        out = _simplest(found, simple=True)
         return remember(out, "product", [bare(self.H), bare(self)])
 
     def _even(self) -> bool:
@@ -1278,55 +1263,6 @@ class _Compose(LinearOperator):
 SKIP_CONSTANT_AXES = False
 
 
-def _without_cancelling_transforms(factors: list) -> list:
-    """``F^H D F`` with ``D`` pointwise and constant along some of the axes
-    ``F`` transforms: along those the two transforms cancel, so they are left
-    out.  bartorch's Cartesian normal transforms only the axes the pattern
-    varies along (``varying`` in src/csrc/ops/grid.c, ``_CartesianNative``):
-    the readout of a Cartesian scan costs nothing in ``A^H A``."""
-    if not SKIP_CONSTANT_AXES:
-        return factors
-    for j, F in enumerate(factors):
-        if type(F) is not FFT or F._forward is not None:
-            continue
-        for i in range(j - 1, -1, -1):
-            between = factors[i + 1 : j]
-            if adjoint_pair(factors[i], F) and between:
-                break
-            inner = factors[i].op if isinstance(factors[i], _Adjoint) else factors[i]
-            if not isinstance(inner, Multiply) or inner.ishape != inner.oshape:
-                i = -1
-                break
-        else:
-            i = -1
-        if i < 0:
-            continue
-        constant = set(F.axes)
-        for f in between:
-            f = f.op if isinstance(f, _Adjoint) else f
-            constant &= set(getattr(f, "_constant", ()))
-        keep = tuple(a for a in F.axes if a not in constant)
-        # The kernels transform 1 to 3 neighbouring axes, and the catalog
-        # holds these forms for a pattern that varies along the first of
-        # them (phase encodes in front, the readout last).
-        if (
-            not constant
-            or F.axes[0] in constant
-            or keep != tuple(range(keep[0], keep[-1] + 1))
-        ):
-            continue
-        G = FFT(F.ishape, keep, centred=F.centered)
-        G._why = (
-            f"the pattern does not vary along {len(constant)} of the "
-            f"{len(F.axes)} transformed axes: the normal transforms the other "
-            f"{len(keep)} only"
-        )
-        return _without_cancelling_transforms(
-            factors[:i] + [G.H] + between + [G] + factors[j + 1 :]
-        )
-    return factors
-
-
 def _product(factors: list[LinearOperator]) -> LinearOperator:
     return remember(_simplest(factors), "product", list(factors))
 
@@ -1334,42 +1270,8 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
 def _simplest(factors: list[LinearOperator], simple: bool = False) -> LinearOperator:
     """The product as an operator, which is the factor itself when only one
     is left."""
-    from ._rewrite import into_units
-
     out = _Compose(factors, simple)
-    # What stands on both sides of a sum over units (the NUFFT's Toeplitz form)
-    # goes into every term where the rules say so: IntoUnits in NormalRules.cpp.
-    fs, closed = out.factors, ()
-    while any(getattr(f, "_sets", False) for f in fs):
-        found = into_units(fs, closed)
-        if found is None:
-            break
-        i, sides = found
-        inner = _with_inside(fs[i], fs[i - sides : i], fs[i + 1 : i + 1 + sides])
-        if inner is not None:
-            _keep_costs(inner, fs[i])
-            return _product([*fs[: i - sides], inner, *fs[i + 1 + sides :]])
-        closed = (*closed, fs[i])  # it does not take these maps
     return out.factors[0] if len(out.factors) == 1 else out
-
-
-def _with_inside(units, left: list, right: list) -> LinearOperator | None:
-    """A sum over units with factors of both sides in every term; None where
-    its kernels do not take them."""
-    from ._algebra import total
-
-    if hasattr(units, "_around"):  # streamed: one operator, not a sum
-        # Nearest first: maps, then what a unit takes once they are inside.
-        while units is not None and left:
-            near = 2 if len(left) > 1 and isinstance(right[1], RealPart) else 1
-            a, b = left[-near:], right[:near]
-            units = units._around(_product(a), _product(b))
-            left, right = left[:-near], right[near:]
-        return units
-    a, b = _product(left), _product(right)
-    inner = total([(c, a @ t @ b) for c, t in units.terms])
-    inner._sets = True
-    return inner
 
 
 def _real_parts(left: LinearOperator, right: LinearOperator) -> bool:
@@ -1390,17 +1292,6 @@ def _through(left: LinearOperator, right: LinearOperator) -> bool:
         and as_given(right).ndim == len(right.ishape) + 1
         and adjoint_pair(left, right)
     )
-
-
-def _keep_costs(inner: LinearOperator, sets: LinearOperator) -> None:
-    """The estimates that came with a normal operator (``_schedules.py``) stay
-    with what it becomes once coil maps are inside it."""
-    costs = getattr(sets, "_costs", None)
-    if costs is not None and getattr(inner, "_costs", None) is None:
-        try:
-            inner._costs = costs
-        except AttributeError:
-            pass
 
 
 def _fans_out(op: LinearOperator) -> bool:
@@ -1441,48 +1332,7 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
         return [Identity(flat[-1].ishape)]
     if len(left) == 1 and not isinstance(left[0], _Scale):
         return left
-    return _kernels_taken_in(rewritten(left))
-
-
-def _kernels_taken_in(factors: list[LinearOperator]) -> list[LinearOperator]:
-    """The product with every GRAPPA that can go into the coil maps in them.  In
-    Python and not among the compiler's rules: whether it can is a fact about
-    the kernels and the maps."""
-    if not any(hasattr(f, "_merged") for f in factors):
-        return factors
-    kept: list[LinearOperator] = []
-    for f in factors:
-        kept.append(f)
-        if len(kept) > 2 and (hasattr(f, "_merged") or _fans_out(f)):
-            while _kernels_at_the_end(kept):
-                pass
-    return kept
-
-
-def _kernels_at_the_end(kept: list[LinearOperator]) -> bool:
-    """GRAPPA between the samples and ``Coils.H @ FFT.H`` goes into the maps
-    (``_grappa.into_maps``): done to the end of ``kept``, or, for the product
-    read the other way round, to ``GRAPPA.H @ FFT @ Coils`` there."""
-    from ._grappa import into_maps
-
-    last = kept[-1]
-    turned = not hasattr(last, "_merged")
-    for width in (3, 4):  # 4: the lattice of a GRAPPA that went in before
-        some = kept[-width:]
-        if len(some) < width:
-            return False
-        if turned:
-            some = [f.H for f in reversed(some)]
-        combine, inverse, *mask, G = some
-        if not hasattr(G, "_merged") or not all(
-            isinstance(m, _Adjoint) and isinstance(m.op, Sampling) for m in mask
-        ):
-            continue
-        made = into_maps(combine, inverse, G, *mask)
-        if made is not None:
-            kept[-width:] = [f.H for f in reversed(made)] if turned else made
-            return True
-    return False
+    return rewritten(left)
 
 
 def _gram(mask: Multiply, basis: Mix) -> Mix:
