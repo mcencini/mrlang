@@ -1,0 +1,24 @@
+{"case": "hcp", "step": "ramps", "code": "06beb98", "runs": 3, "ms_median": 2.04, "ms_best": 1.27, "MiB_most": 2}
+{"case": "hcp", "step": "unfold", "code": "06beb98", "runs": 3, "ms_median": 4.62, "ms_best": 4.14, "MiB_most": 1}
+{"case": "hcp", "step": "operator", "code": "06beb98", "runs": 3, "ms_median": 7.52, "ms_best": 7.49, "MiB_most": 3}
+{"case": "hcp", "step": "normal", "code": "06beb98", "runs": 3, "ms_median": 8.16, "ms_best": 6.34, "MiB_most": 2}
+{"case": "mb1mm", "step": "ramps", "code": "06beb98", "runs": 3, "ms_median": 8.21, "ms_best": 8.19, "MiB_most": 5}
+{"case": "mb1mm", "step": "unfold", "code": "06beb98", "runs": 3, "ms_median": 4.72, "ms_best": 4.71, "MiB_most": 2}
+{"case": "mb1mm", "step": "operator", "code": "06beb98", "runs": 3, "ms_median": 13.86, "ms_best": 13.74, "MiB_most": 7}
+{"case": "mb1mm", "step": "normal", "code": "06beb98", "runs": 3, "ms_median": 8.84, "ms_best": 8.79, "MiB_most": 14}
+{"case": "hcp", "step": "ramps", "code": "with bands", "runs": 3, "ms_median": 2.05, "ms_best": 1.18, "MiB_most": 2}
+{"case": "hcp", "step": "unfold", "code": "with bands", "runs": 3, "ms_median": 1.85, "ms_best": 1.85, "MiB_most": 1}
+{"case": "hcp", "step": "operator", "code": "with bands", "runs": 3, "ms_median": 4.45, "ms_best": 3.56, "MiB_most": 3}
+{"case": "hcp", "step": "normal", "code": "with bands", "runs": 3, "ms_median": 3.26, "ms_best": 2.67, "MiB_most": 1}
+{"case": "mb1mm", "step": "ramps", "code": "with bands", "runs": 3, "ms_median": 8.16, "ms_best": 8.05, "MiB_most": 5}
+{"case": "mb1mm", "step": "unfold", "code": "with bands", "runs": 3, "ms_median": 1.74, "ms_best": 0.98, "MiB_most": 2}
+{"case": "mb1mm", "step": "operator", "code": "with bands", "runs": 3, "ms_median": 6.22, "ms_best": 3.61, "MiB_most": 8}
+{"case": "mb1mm", "step": "normal", "code": "with bands", "runs": 3, "ms_median": 1.41, "ms_best": 1.06, "MiB_most": 3}
+{"case": "hcp", "step": "homodyne", "code": "06beb98", "runs": 4, "ms_median": 3.69, "ms_best": 3.06, "MiB_most": 4}
+{"case": "hcp", "step": "chain", "code": "06beb98", "runs": 4, "ms_median": 11.51, "ms_best": 11.29, "MiB_most": 6}
+{"case": "mb1mm", "step": "homodyne", "code": "06beb98", "runs": 4, "ms_median": 4.06, "ms_best": 3.82, "MiB_most": 11}
+{"case": "mb1mm", "step": "chain", "code": "06beb98", "runs": 4, "ms_median": 18.72, "ms_best": 15.12, "MiB_most": 13}
+{"case": "hcp", "step": "homodyne", "code": "with bands", "runs": 4, "ms_median": 2.5, "ms_best": 2.46, "MiB_most": 6}
+{"case": "hcp", "step": "chain", "code": "with bands", "runs": 4, "ms_median": 7.44, "ms_best": 7.15, "MiB_most": 7}
+{"case": "mb1mm", "step": "homodyne", "code": "with bands", "runs": 4, "ms_median": 2.87, "ms_best": 2.29, "MiB_most": 8}
+{"case": "mb1mm", "step": "chain", "code": "with bands", "runs": 4, "ms_median": 9.64, "ms_best": 7.66, "MiB_most": 17}

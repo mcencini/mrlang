@@ -459,6 +459,27 @@ def test_mixed_steps(kind, monkeypatch):
         assert rel(d, c) < 2e-3
 
 
+def test_the_steps_to_a_fixed_point_use_the_last_ones_arrays(monkeypatch):
+    """Of the four that a solve needs beside its input, two are taken over."""
+    A, b = well_posed("cpu", (8, 16, 12))
+    net = torch.nn.Conv3d(2, 2, 3, padding=1)
+    D = mr.Denoiser(net, 8, channels=0, randshift=False, scale=None)
+    made, run = [], _tape.Compiled._run
+
+    def noted(self, values, inputs):
+        made.append(self.vectors)
+        return run(self, values, inputs)
+
+    monkeypatch.setattr(_tape.Compiled, "_run", noted)
+    block = mr.ADMMBlock(P.ImplicitPrior(D), rho=0.5)
+    for anderson in (0, 3):
+        made.clear()
+        x = mr.FixedPoint(block, 4, 0.0, anderson=anderson)(A.N, b)
+        assert x.requires_grad
+        assert len(made) == 5  # the last is recorded
+        assert made[1:] == [2.0] * 4 or _tape._ALONE is None
+
+
 @pytest.mark.parametrize("anderson", [0, 3])
 def test_a_gradient_waits_in_host_memory(anderson, monkeypatch):
     """As on a card: what the solves of a gradient do not need is away meanwhile, the
