@@ -643,6 +643,8 @@ class IRGNMBlock(torch.nn.Module):
             raise ValueError("ridge goes with a prior")
         if search and inner is not None:
             raise ValueError("search= is for steps without inner")
+        if search and voxelwise:
+            raise ValueError("search= is for steps without mr.Voxelwise")
         if search and prior is not None and not hasattr(prior, "_cost"):
             raise ValueError("search= takes a prior with a value, of mr.priors")
         self.inner, self.precond, self.search = inner, precond, search
