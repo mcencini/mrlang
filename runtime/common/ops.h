@@ -12,6 +12,7 @@ namespace mrlang_solvers {
 struct Grid;   // common/differences.h
 struct Layout; // solvers.h, as are:
 struct Program;
+struct Prox;
 struct System;
 
 constexpr int TERMS = 4;
@@ -30,6 +31,7 @@ enum OpKind : int32_t {
   DROP = 9,   // out = G^H in, or with `part` the field in + E^H in
   SWEEP = 10, // out = a sweep from zero for out, from the last with `part`
   NORM = 11,  // |sum_i c_i in_i|, for the tolerance of the solve that follows
+  STEP = 12,  // out = the proximal step `prox` with the length t, applied to out
 };
 
 struct Op {
@@ -52,7 +54,10 @@ struct Op {
   const Layout *second;
   int64_t split;
   double ratio;
-  int32_t part, padding;
+  int32_t part;         // RUN: 1 if the next operation, a sum, alone reads the result
+  int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
+  const int64_t *shape; // its axes, by which a backend may cut it
+  Prox *prox;           // STEP, which has the array `dual` to work in, or -1
 };
 
 /// An array of a turn, and the same one of the turn before.

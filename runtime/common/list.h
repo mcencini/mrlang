@@ -113,7 +113,7 @@ struct Node {
   // A bit for each axis of the image, the first the lowest: whether an entry of
   // the result depends on others along it.  The transpose has the same.
   uint32_t across = EVERY;
-  std::array<int, 3> room{NONE, NONE, NONE}; // SOLVE: r, p, q
+  std::array<int, 3> room{NONE, NONE, NONE}; // SOLVE: r, p, q.  STEP: what it works in
 
   template <class F> void reads(F f) const {
     for (const Term &t : source)
@@ -148,6 +148,7 @@ struct What {
   double tol = 0;                 //
   int64_t iters = 0;              //
   bool apart = false;             // ... a few places at a time (parts.h), with p, q of their own
+  Shape room;                     // STEP: of the array it works in, or empty
 };
 
 // --- fewer passes -------------------------------------------------------------------
@@ -221,7 +222,7 @@ class Simplified {
     for (int i = 0; i < int(nodes.size()); ++i) {
       const int kind = nodes[i].kind;
       if (kind != SUM && kind != SHRINK && kind != TANGENT && kind != MASK && kind != SOLVE &&
-          kind != PROX && kind != SWEEP)
+          kind != PROX && kind != SWEEP && kind != STEP)
         continue;
       const Terms &source = nodes[i].source;
       for (int k = 0; k < int(source.size()); ++k)
@@ -318,7 +319,7 @@ public:
       Op &o = ops[i];
       for (std::size_t k = 0; k < s.source.size(); ++k)
         o.c[slot(s, int(k))] = s.source[k].c.value(values);
-      if (s.kind == SHRINK || s.kind == TANGENT) {
+      if (s.kind == SHRINK || s.kind == TANGENT || s.kind == STEP) {
         o.t = s.t.value(values);
         o.lift = s.lifted ? o.t : 0;
       } else if (s.kind == SOLVE) {
@@ -446,16 +447,20 @@ private:
     if (n.kind == SUM) {
       shorten(n, n.out);
     } else if ((n.kind == TANGENT || n.kind == MASK || n.kind == SHRINK || n.kind == SOLVE ||
-                n.kind == SWEEP) &&
+                n.kind == SWEEP || n.kind == STEP) &&
                n.source.size() > std::size_t(TERMS)) {
       Node whole = sum(extra(n.out), std::move(n.source));
       n.source = {{{}, whole.out}};
       shorten(whole, n.out);
       steps.push_back(std::move(whole));
     }
-    if (n.kind == TANGENT || n.kind == MASK || n.kind == SWEEP) {
+    if (n.kind == TANGENT || n.kind == MASK || n.kind == SWEEP || n.kind == STEP) {
       steps.push_back(sum(n.out, std::move(n.source)));
       n.source.clear();
+      if (n.kind == STEP && !whats[n.what].room.empty()) {
+        n.room[0] = int(shapes.size());
+        shapes.push_back(whats[n.what].room);
+      }
     } else if (n.kind == SOLVE) {
       for (int k = 0; k < (whats[n.what].apart ? 1 : 3); ++k)
         n.room[k] = extra(n.out);
@@ -588,6 +593,17 @@ private:
         idle.push_back(v);
   }
 
+  /// Whether the array that step i makes is one term of the sum behind it and
+  /// nothing else.
+  bool passing(std::size_t i) const {
+    if (i + 1 == steps.size() || steps[i + 1].kind != SUM || last[steps[i].out] != int(i) + 1)
+      return false;
+    const Terms &s = steps[i + 1].source;
+    return s.size() > 1 && std::count_if(s.begin(), s.end(), [&](const Term &t) {
+             return t.v == steps[i].out;
+           }) == 1;
+  }
+
   /// Where source k stands in an `Op`.
   static int slot(const Node &n, int k) {
     if (n.kind != LIFT)
@@ -626,7 +642,14 @@ private:
         if (s.kind == SHRINK && w.second) {
           o.second = w.second;
           o.ratio = w.ratio;
+        } else if (s.kind == SHRINK) {
+          o.rank = int32_t(shapes[s.out].size());
+          o.shape = shapes[s.out].data();
         }
+      } else if (s.kind == RUN) {
+        o.part = passing(i);
+      } else if (s.kind == STEP) {
+        o.dual = at(s.room[0]);
       } else if (s.kind == LIFT || s.kind == DROP || s.kind == SWEEP) {
         const What &w = whats[s.what];
         o.grid = w.grid;

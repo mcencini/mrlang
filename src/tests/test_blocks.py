@@ -968,3 +968,70 @@ def test_only_the_last_pass_makes_the_gradients_of_weights(monkeypatch):
     model(A.N, b).abs().square().sum().backward()
     assert len(asked) > 2 and asked[-1] == 2 and not any(asked[:-1])
     assert all(p.grad is not None for p in net.parameters())
+
+
+def shifted(kind):
+    """A prior with random shifts, from their start."""
+    wavelet = P.Wavelet((0, 1, 2), 0.02)
+    return {
+        "wavelet": lambda: wavelet,
+        "in planes": lambda: P.Wavelet((1, 2), 0.02),
+        "low rank": lambda: P.LocallyLowRank((1, 2), 0.05, block=4),
+        "low rank, windows": lambda: P.LocallyLowRank((1, 2), 0.05, block=4, window=2),
+        "one after the other": lambda: P.Successive(wavelet, P.L1(0.01)),
+    }[kind]()
+
+
+def places_apart(device, shape=(32, 24, 20)):
+    """Samples that are alike along the first axis: a thread takes a few places of
+    it through the operator and the passes around it."""
+    maps = cplx(3, *shape, seed=1).to(device)
+    mask = (cplx(*shape[1:], seed=2).real > -0.3).expand(shape).to(device)
+    A = mr.Sense(maps, mask=mask)
+    return A, A.H(A(cplx(*shape, seed=3).to(device)))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["ist", "fista", "admm"])
+@pytest.mark.parametrize(
+    "kind",
+    ["wavelet", "in planes", "low rank", "low rank, windows", "one after the other"],
+)
+def test_priors_with_memory_of_their_own_are_steps_of_the_list(
+    kind, name, device, monkeypatch
+):
+    """Many iterations with a transform on a shifted grid, whose memory is that of
+    other arrays in turn."""
+    A, b = places_apart(device)
+    launches = []
+    launch = _native._launch
+    monkeypatch.setattr(
+        _native, "_launch", lambda *a: (launches.append(a[0]), launch(*a))[1]
+    )
+
+    def solve(native):
+        prior = shifted(kind)
+        block = {
+            "ist": lambda: mr.ISTBlock(prior, step=0.2),
+            "fista": lambda: mr.FISTABlock(prior, step=0.2),
+            "admm": lambda: mr.ADMMBlock(prior, rho=0.5, cg_iters=3),
+        }[name]()
+        block.native = native
+        with torch.no_grad():
+            return mr.Unrolled(block, 7)(A.N, b)
+
+    got = solve(True)
+    assert launches.count("layer") <= 3  # all iterations are one, but for the last
+    assert rel(got, solve(False)) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["wavelet", "in planes"])
+def test_fista_that_looks_at_its_residual_does_the_same(kind, device):
+    """The gradient, then an array, lies where the coefficients do."""
+    A, b = places_apart(device)
+    how = {"step": 0.2, "iters": 12}
+    want = mr.fista(A.N, b, shifted(kind), **how)
+    for check in (1, 5):
+        got = mr.fista(A.N, b, shifted(kind), tol=1e-9, check=check, **how)
+        assert rel(got, want) < 1e-6

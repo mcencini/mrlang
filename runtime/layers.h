@@ -17,6 +17,7 @@
 #include <cmath>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "common/ops.h"
 #include "solvers.h"
@@ -58,8 +59,81 @@ template <class F> void summed(const Op &o, void **buffers, F f) {
   }
 }
 
+/// A sum in which A x, that nobody else reads, is a term and need not be an array.
+template <int N> struct Fused {
+  static constexpr int In = 0, Out = 0;
+  const cx *made;
+  real c;
+  Sum<N> rest;
+  cx *out;
+  MRLANG_HD void operator()(int64_t i, real *) const { out[i] = rest(i) + c * made[i]; }
+};
+
+/// The product `o` and the sum behind it as one, where the backend can.
+template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers) {
+  auto make = [&](auto n) {
+    Fused<decltype(n)::value> s{};
+    s.out = static_cast<cx *>(buffers[next.out]);
+    for (int k = 0, at = 0; k <= n; ++k) {
+      if (next.in[k] == o.out) {
+        s.c = static_cast<real>(next.c[k]);
+        continue;
+      }
+      s.rest.in[at] = static_cast<const cx *>(buffers[next.in[k]]);
+      s.rest.c[at++] = static_cast<real>(next.c[k]);
+    }
+    return v.through(*o.program, o.in[0], s, &decltype(s)::made, next.size);
+  };
+  if (o.size != next.size)
+    return false;
+  switch (next.terms) {
+  case 2:
+    return make(std::integral_constant<int, 1>{});
+  case 3:
+    return make(std::integral_constant<int, 2>{});
+  default:
+    return make(std::integral_constant<int, 3>{});
+  }
+}
+
+/// Keeps apart what was put off and proximal steps in the same memory: a place of a
+/// transform on a shifted grid is not that of the image.
+class Rooms {
+  std::vector<const void *> touched, rooms;
+  bool others = false; // a solve has put off passes on arrays of its own
+  static bool has(const std::vector<const void *> &all, const void *p) {
+    return p && std::find(all.begin(), all.end(), p) != all.end();
+  }
+
+public:
+  /// Whether what was put off has to run before `o`.
+  bool meets(const Op &o, void *const *buffers) {
+    const bool step = o.kind == STEP;
+    auto at = [&](int32_t k) { return k < 0 ? nullptr : buffers[k]; };
+    const void *own[] = {at(o.out), step ? nullptr : at(o.dual), at(o.in[0]), at(o.in[1]),
+                         at(o.in[2]), at(o.in[3])};
+    const int count = step ? 1 : o.kind == LIFT ? 6 : 2 + std::clamp(o.terms, o.kind == DOT ? 2 : 1, TERMS);
+    const void *room = step ? at(o.dual) : nullptr;
+    bool meet = room && (others || has(touched, room));
+    for (int k = 0; k < count; ++k)
+      meet |= has(rooms, own[k]);
+    const bool solve = o.kind == SOLVE;
+    if (meet || solve) {
+      touched.clear();
+      rooms.clear();
+      others = solve;
+    }
+    for (int k = 0; k < count; ++k)
+      if (own[k] && !has(touched, own[k]))
+        touched.push_back(own[k]);
+    if (room && !has(rooms, room))
+      rooms.push_back(room);
+    return meet || solve;
+  }
+};
+
 /// Runs the list.  Non-zero: a host step failed.
-template <class V> int64_t layer(V &v, Layer &f) {
+template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
   void **buffers = f.buffers;
   // Scalars wait on the device, so that one read serves several.
   constexpr int ROOM = S4 - S0 + 1;
@@ -87,6 +161,19 @@ template <class V> int64_t layer(V &v, Layer &f) {
     Op &o = f.ops[i];
     void *out = o.out < 0 ? nullptr : buffers[o.out];
     void *dual = o.dual < 0 ? nullptr : buffers[o.dual];
+    if (o.kind == RUN && o.part) {
+      Op alone = o; // its result is no array
+      alone.out = -1;
+      const bool first = rooms.meets(alone, buffers), second = rooms.meets(f.ops[i + 1], buffers);
+      if (first || second)
+        v.flush();
+      if (fused(v, o, f.ops[i + 1], buffers)) {
+        ++i;
+        continue;
+      }
+    }
+    if (rooms.meets(o, buffers))
+      v.flush();
     switch (o.kind) {
     case RUN:
       if (apply(v, *o.program, o.in[0], o.out))
@@ -101,6 +188,8 @@ template <class V> int64_t layer(V &v, Layer &f) {
     case SHRINK:
       if (o.t > 0) {
         summed(o, buffers, [&](auto s) {
+          if (o.rank > 0 && o.rank <= MAX_RANK)
+            v.shaped(o.rank, o.shape);
           v.shrink(s, out, dual, o.t, *o.layout);
           if (!o.second)
             return;
@@ -155,6 +244,17 @@ template <class V> int64_t layer(V &v, Layer &f) {
       void *in[] = {at(2), at(3)};
       Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
                                               out, o.part);
+      break;
+    }
+    case STEP: {
+      Prox &g = *o.prox;
+      if (g.coefficients >= 0)
+        g.coefficients = o.dual;
+      for (int64_t k = 0; g.kind == PROX_LIST && k < g.count; ++k)
+        if (g.each[k].coefficients >= 0)
+          g.each[k].coefficients = o.dual;
+      if (prox(v, buffers, g, 0, o.out, o.t, f.turns ? f.done : 0, Hooks{}))
+        return -1;
       break;
     }
     case DROP:
@@ -280,13 +380,15 @@ template <class V> bool mix(V &v, Mixing &m, void *const *now, void *const *befo
   return false;
 }
 
-/// Runs the list as often as it says.
-template <class V> int64_t layers(V &v, Layer &f) {
+/// Runs the list as often as it says.  Its passes may wait for others and run a few
+/// places at a time with them, those of the turns that follow too.
+template <class V> int64_t turned(V &v, Layer &f) {
+  Rooms rooms;
   if (!f.turns)
-    return layer(v, f);
+    return layer(v, f, rooms);
   bool still = false;
   for (f.done = 0; f.done < f.turns && !still; ++f.done) {
-    if (layer(v, f))
+    if (layer(v, f, rooms))
       return -1;
     if (f.mixing) {
       void *now[Mixing::MOST], *before[Mixing::MOST];
@@ -305,10 +407,18 @@ template <class V> int64_t layers(V &v, Layer &f) {
       v.read(S0, 3, s);
       still = s[0] <= f.still * f.still * s[1];
     }
-    v.flush(); // what waits has the arrays' addresses, but not `next` their places
+    // What waits has the arrays' addresses, whatever place `next` gives them.
     still = f.next(f.context, f.done) || still;
   }
   return 0;
+}
+
+template <class V> int64_t layers(V &v, Layer &f) {
+  v.together(true);
+  if (turned(v, f))
+    return -1;
+  v.together(false);
+  return v.failed ? -1 : 0;
 }
 
 } // namespace mrlang_solvers

@@ -223,6 +223,13 @@ PyObject *step_system(Step &step, int what, int identities, std::vector<int> ter
   return none();
 }
 
+PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room) {
+  if (PyErr_Occurred())
+    return nullptr;
+  described(step, what).room = std::move(room);
+  return none();
+}
+
 /// The inputs' numbers.
 PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant) {
   if (!known(step, outputs))
@@ -324,6 +331,8 @@ PyMethodDef step_methods[] = {
     python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
                                         "layouts"),
     python<step_system>("system", "system(what, identities, terms, tol, iters, apart): of a solve"),
+    python<step_proximal>("proximal", "proximal(what, room): of a proximal step, the shape of the "
+                                      "array it works in"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
@@ -373,6 +382,14 @@ PyObject *compiled_programs(const Compiled &list) {
       all.push_back({n.what, n.adjoint});
   return object(all);
 }
+/// Its proximal steps, one after another: (what, the place it works in or -1)
+PyObject *compiled_steps(const Compiled &list) {
+  std::vector<std::pair<int, int>> all;
+  for (const Node &n : list.steps)
+    if (n.kind == mrlang_solvers::STEP)
+      all.push_back({n.what, n.room[0] == NONE ? NONE : list.cell[n.room[0]]});
+  return object(all);
+}
 /// The linear system it solves, or -1
 PyObject *compiled_system(const Compiled &list) {
   return object(list.solve == NONE ? NONE : list.steps[list.solve].what);
@@ -381,11 +398,17 @@ PyObject *compiled_shape(const Compiled &list) { return object(list.shapes[0]); 
 PyObject *compiled_vectors(const Compiled &list) { return object(list.vectors()); }
 
 PyObject *compiled_bind(Compiled &list, std::vector<Address> programs, Address system,
-                        Address buffers) {
-  std::size_t i = 0;
+                        Address buffers, std::vector<Address> steps) {
+  std::size_t i = 0, j = 0;
   for (std::size_t k = 0; !PyErr_Occurred() && k < list.steps.size(); ++k) {
     if (list.steps[k].kind == mrlang_solvers::SOLVE)
       list.ops[k].system = static_cast<mrlang_solvers::System *>(system.at);
+    if (list.steps[k].kind == mrlang_solvers::STEP) {
+      if (j == steps.size())
+        PyErr_SetString(PyExc_ValueError, "fewer proximal steps than the list has");
+      else
+        list.ops[k].prox = static_cast<mrlang_solvers::Prox *>(steps[j++].at);
+    }
     if (list.steps[k].kind != mrlang_solvers::RUN)
       continue;
     if (i == programs.size())
@@ -414,10 +437,11 @@ PyObject *compiled_gradients(Compiled &list) { return object(list.gradients()); 
 PyMethodDef compiled_methods[] = {
     python<compiled_places>("places", "places(): the arrays' shapes, and which is what"),
     python<compiled_programs>("programs", "programs(): the operators it applies"),
+    python<compiled_steps>("steps", "steps(): the proximal steps it takes"),
     python<compiled_system>("system", "system(): the linear system it solves, or -1"),
     python<compiled_shape>("shape", "shape(): of an image"),
     python<compiled_vectors>("vectors", "vectors(): the memory it needs, in images"),
-    python<compiled_bind>("bind", "bind(programs, system, buffers): what it runs with, by address; "
+    python<compiled_bind>("bind", "bind(programs, system, buffers, steps): what it runs with, by address; "
                                   "the address of the list (runtime/layers.h)"),
     python<compiled_set>("set", "set(values, loose): the scalars, and a tolerance that is enough; the solve's rho"),
     python<compiled_turns>("turns", "turns(values, count, still, loose, beside, mixing): how often it runs, and with "

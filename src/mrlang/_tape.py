@@ -40,7 +40,7 @@ from ._linop import Gradient, LinearOperator, bare
 from ._solvers import _penalised
 
 RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
-LIFT, DROP, SWEEP, NORM = range(8, 12)
+LIFT, DROP, SWEEP, NORM, STEP = range(8, 13)
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 IMAGE, FIELD = 1, 2  # what a LIFT starts from
 SMALL = 1 << 18  # entries of an image whose plans its operator keeps
@@ -84,6 +84,36 @@ def compiled(prior, shape) -> tuple[int, object] | None:
         a, b = prior.alpha
         return SHRINK, Halves(*layouts, each[1][0], b / a)
     return None
+
+
+class Stepped:
+    """A prior whose proximal step is a function of C++ with a memory of its own to
+    work in, such as that of a wavelet transform: one operation of a list without
+    a gradient."""
+
+    def __init__(self, prior, shape) -> None:
+        self.prior, self.shape = prior, tuple(shape)
+        self.room = _native.coefficients(prior, self.shape) or ()
+
+    def made(self, pool, room: int) -> _native.ProxStep:
+        # Its random shifts are drawn as it runs.
+        how = {"skip": True, "coefficients": room}
+        return _native.ProxStep(self.prior, self.shape, pool, **how)
+
+
+def _facts(prior, shape) -> tuple | None:
+    """What tells such a step from others, or None: it is none."""
+    from . import priors as P
+
+    flat = _native.pieces(prior, shape)
+    if flat is None:
+        if type(prior) not in (P.Wavelet, P.LocallyLowRank):
+            return None
+        flat = [(0, tuple(shape), prior)]
+    return tuple(
+        (id(p), _native.plain(getattr(p, "weight", 0.0)), getattr(p, "randshift", 0))
+        for _, _, p in flat
+    )
 
 
 def _counts(t: torch.Tensor) -> tuple[int, int]:
@@ -403,6 +433,10 @@ class Native:
     def _prox(self, prior, v, step, dual: bool):
         shape = v.shape
         known = compiled(prior, shape)
+        if known is None and (what := self._stepped(prior, shape)) is not None:
+            t, source = self._scalar(step), [(*ONE, self._in(v))]
+            z = self._made(self._add(STEP, source, shape, what=what, t=t), shape)
+            return z, self.sum((1.0, v), (-1.0, z)) if dual else None
         if known is None:
             w = self.materialize(v)
             z = Plain.prox(self, prior, w, step)
@@ -422,6 +456,18 @@ class Native:
         what = self._what(layout, bytes(layout), prior)
         z = self._add(SHRINK, source, shape, what=what, t=t, dual=dual)
         return self._made(z, shape), self._made(z + 1, shape) if dual else None
+
+    def _stepped(self, prior, shape) -> int | None:
+        """The number of a ``Stepped``, or None where PyTorch runs the step."""
+        if torch.is_grad_enabled() or (facts := _facts(prior, shape)) is None:
+            return None
+        mark = id(prior), tuple(shape), facts
+        if mark not in self.marks:
+            what = Stepped(prior, shape)
+            if not what.made(_native.Pool([self.like]), 0).native:
+                return None
+            return self._what(what, mark, prior)
+        return self.marks[mark]
 
     def solve(self, b, rho, linear: LinearSolve, start=None):
         ops = self._normal, *linear.operators
@@ -584,7 +630,8 @@ def _lasting(what, normal) -> bool:
         return what.precond is None and all(
             g is None or type(g) in (Gradient, Strained, Pair) for g in what.given
         )
-    if what is normal or what is None or isinstance(what, Halves | _native.Layout):
+    small = Halves | _native.Layout | Stepped
+    if what is normal or what is None or isinstance(what, small):
         return True
     return type(getattr(what, "op", what)) in (Gradient, Strained, _Symbol)
 
@@ -952,6 +999,8 @@ class Plan:
             self.step.shrinkage(at, first, second, what.split, what.ratio)
         elif isinstance(what, _native.Layout):
             self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0)
+        elif isinstance(what, Stepped):
+            self.step.proximal(at, what.room)
         elif type(what) in (Gradient, Strained):
             grid = _native.grid(what.ishape, what)
             if grid is not None:
@@ -1058,11 +1107,13 @@ class Compiled:
                 self._prepare(plan.normal)
         views = tuple(ctypes.addressof(self._view(op)) for op in ops)
         self._ops, self._solve = ops, None
+        self._steps = [plan.whats[at].made(self.pool, k) for at, k in made.steps()]
         if self.linear is not None:
             self._solve = self._system(plan.normal)
         solve = None if self._solve is None else ctypes.addressof(self._solve)
         buffers = ctypes.addressof(self.pool.pointers())
-        self.layer = ctypes.c_void_p(made.bind(views, solve, buffers))
+        steps = tuple(ctypes.addressof(s.c) for s in self._steps)
+        self.layer = ctypes.c_void_p(made.bind(views, solve, buffers, steps))
 
     @property
     def vectors(self) -> float:
@@ -1169,6 +1220,8 @@ class Compiled:
             pool = self.pool
             with self._arrays(given):
                 pool.moves = len(self.cells)
+                for s in self._steps:
+                    s.shuffle(count)
                 try:
                     _native._launch("layer", pool, self.layer)
                     made = [pool.at(self.inputs[k]) for k in state]
@@ -1191,6 +1244,8 @@ class Compiled:
             inputs[k] = host
         given = dict(zip(self.inputs, inputs, strict=True))
         with self._arrays(given):
+            for s in self._steps:
+                s.shuffle(1)
             _native._launch("layer", pool, self.layer)
             made = [pool.buffers[at] if k < 0 else inputs[k] for at, k in self.outputs]
             if waited:

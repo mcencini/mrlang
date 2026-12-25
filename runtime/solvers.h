@@ -540,6 +540,10 @@ template <class V> int64_t fista(V &v, Fista &f) {
   // Between the products there is nothing but passes, unless the prior is the
   // host's: a backend may run them together, and the products with them.
   v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
+  // The wavelet's coefficients may take the gradient's memory, where a place of
+  // theirs is not that of the image.
+  const bool shares =
+      f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool look = f.tol > 0 && i % f.check == 0;
     // z -= step (N z - b), where N z need not be an array.
@@ -548,6 +552,8 @@ template <class V> int64_t fista(V &v, Fista &f) {
                                                     static_cast<cx *>(b), real(f.steps[i])},
                                             &Descend::g, f.n);
     if (!through) {
+      if (shares)
+        v.flush();
       if (apply(v, *f.normal, z, FISTA_G))
         return -1;
     }
@@ -565,8 +571,7 @@ template <class V> int64_t fista(V &v, Fista &f) {
     }
     if (!through) {
       v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n);
-      // The wavelet's coefficients may take the gradient's memory.
-      if (f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G])
+      if (shares)
         v.flush();
     }
     // The prox that follows belongs to the next iteration, if there is one.
