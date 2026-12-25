@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _stream, _tape, _unrolled
+from mrlang import _native, _parts, _stream, _tape
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -1161,9 +1161,9 @@ def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeyp
         return made.requires_grad_()
 
     taken = []
-    make = _unrolled._InParts.apply
+    make = _parts.InParts.apply
     monkeypatch.setattr(
-        _unrolled._InParts, "apply", lambda *how: taken.append(1) or make(*how)
+        _parts.InParts, "apply", lambda *how: taken.append(1) or make(*how)
     )
 
     def run(whole):
@@ -1193,6 +1193,54 @@ def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeyp
     ]
     for g, w in zip(*states, strict=True):  # the next random shift is the same
         assert g is None or torch.equal(g.get_state(), w.get_state())
+
+
+@pytest.mark.parametrize("anderson", [0, 4])
+@pytest.mark.parametrize("kind", ["wavelet", "tv", "network"])
+def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypatch):
+    """And its gradient: every part has a fixed point of its own."""
+    monkeypatch.setenv("MRLANG_PLACES", "7")
+    A, b = large((18, 24, 20))
+    net = torch.nn.Conv2d(2, 2, 3, padding=1)
+    with torch.no_grad():  # a little less than the image: there is a fixed point
+        net.weight.mul_(0.05)[(0, 1), (0, 1), 1, 1] += 0.8
+    how = {"patch": 16, "spatial": 2, "dtype": None, "device": "cpu"}
+    learned = P.ImplicitPrior(mr.Denoiser(net, **how))
+
+    def block():
+        weight = torch.nn.Parameter(torch.tensor(0.02))
+        exact = {"rho": 0.5, "cg_iters": 30, "cg_tol": 1e-6}
+        made = {
+            "wavelet": lambda: mr.ISTBlock(
+                P.Wavelet((1, 2), weight), step=0.9, eigen=True
+            ),
+            "tv": lambda: mr.ADMMBlock(P.TotalVariation((1, 2), weight), **exact),
+            "network": lambda: mr.ADMMBlock(learned, **exact),
+        }[kind]()
+        return made.requires_grad_()
+
+    taken, make = [], _parts.InParts.apply
+    monkeypatch.setattr(
+        _parts.InParts, "apply", lambda *how: taken.append(1) or make(*how)
+    )
+    found = []
+    for whole in (False, True):
+        model = mr.FixedPoint(block(), 300, 3e-5, anderson=anderson)
+        if whole:
+            monkeypatch.setattr(_parts, "solved", lambda *_: None)
+        given = b.clone().requires_grad_()
+        x = model(A.N, given)
+        value = (x * x.conj().roll(3, 1)).real.sum()
+        # The point does not depend on how far a step goes.
+        idle = "block.step", "block.rho", "block.alpha"
+        named = model.named_parameters()
+        wanted = [given, *(p for name, p in named if name not in idle)]
+        grads = torch.autograd.grad(value, wanted)
+        assert model.iterations > 1 and model.backward_iterations
+        found.append([x.detach(), *grads])
+    assert len(taken) == 1
+    assert len(found[0]) > 2
+    assert max(rel(g, w) for g, w in zip(*found, strict=True)) < 3e-2
 
 
 @pytest.mark.parametrize("places", ["0", "8"])

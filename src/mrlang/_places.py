@@ -22,7 +22,6 @@ section IV; BART's users, who transform the readout and loop over it.
 
 from __future__ import annotations
 
-import math
 import os
 import threading
 import types
@@ -305,18 +304,13 @@ class Places(_Solve):
         if x0 is not None and stack is None:
             x0 = x0[None]
         out = torch.empty_like(given, memory_format=torch.contiguous_format)
-        sizes = [float(torch.linalg.vector_norm(b)) if tol > 0 else 0.0 for b in given]
-        share = math.sqrt(self.size / self.count)
+        sizes = [_items.size(whole, tol) for whole in given]
         for at in self.starts():
             self._open(at)
             for i, whole in enumerate(given):
                 self._replay()
                 b = self._bring(whole, at)
-                own, limit = 1.0, tol
-                if tol > 0:
-                    own = float(torch.linalg.vector_norm(b))
-                if own > 0 and tol > 0:
-                    limit = tol * share * sizes[i] / own
+                limit = _items.limit(self, tol, sizes[i], b)
                 start = None if x0 is None else self._bring(x0[i], at)
                 x = run(self.normal, b, self.priors, start, limit)
                 self.of(out[i], at).copy_(x)

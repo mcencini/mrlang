@@ -289,6 +289,18 @@ def _beside(prior):
     return other
 
 
+def size(b: torch.Tensor, tol: float) -> float:
+    """The norm of the right-hand side, for ``limit``."""
+    return float(torch.linalg.vector_norm(b.detach())) if tol > 0 else 0.0
+
+
+def limit(parts, tol: float, whole: float, b: torch.Tensor) -> float:
+    """The tolerance of the part with the right-hand side ``b``, so that all of them
+    together are as far off as one solve to ``tol``; ``whole`` is ``size`` of all."""
+    own = size(b, tol)
+    return tol * math.sqrt(parts.size / parts.count) * whole / own if own > 0 else tol
+
+
 class Items:
     """The solve of ``size`` items after another; as ``_places.Places``."""
 
@@ -381,17 +393,14 @@ class Items:
         if x0 is not None and stack is None:
             x0 = x0[None]
         out = torch.empty_like(given, memory_format=torch.contiguous_format)
-        share = math.sqrt(self.size / self.count)
         for i, whole in enumerate(given):
-            size = float(torch.linalg.vector_norm(whole)) if tol > 0 else 0.0
+            all_ = size(whole, tol)
             for first in self.starts():
                 self._replay()
-                b, own, limit = self._bring(whole, first), 1.0, tol
-                if tol > 0:
-                    own = float(torch.linalg.vector_norm(b))
-                    limit = tol * share * size / own if own > 0 else tol
+                b = self._bring(whole, first)
                 start = None if x0 is None else self._bring(x0[i], first)
-                x = run(self.at(first), b, self.priors, start, limit)
+                own = limit(self, tol, all_, b)
+                x = run(self.at(first), b, self.priors, start, own)
                 into = self.of(out[i], first)
                 into.copy_(x.reshape(into.shape))
         return out[0] if stack is None else out
