@@ -1653,8 +1653,13 @@ def gauss_newton(
             v, k = pool.buffers[at], kept[i]
             if real:  # what the products leave beside it is no unknown
                 v.imag.zero_()
-            # A derivative holds its point, which here is a buffer of the solver.
-            v = v.real.clone() if real else v.clone() if derivative else v
+            # A derivative holds its point, which here is a buffer of the solver: one
+            # that stays as it is until the next derivative, where images are framed.
+            v = (
+                v.real.clone()
+                if real
+                else v.clone() if derivative and not framed else v
+            )
             if framed:
                 # The last derivative goes before there is another.  (A structure
                 # of ctypes holds on to what a pointer had before a None.)

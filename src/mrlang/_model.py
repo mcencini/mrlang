@@ -632,7 +632,8 @@ class IRGNMBlock(torch.nn.Module):
             raise ValueError("with a prior the regularization is centred on zero")
         if _series(as_nonlinear(F), y, x0) is not None:
             raise ValueError("a step is of one fit: start each of the series")
-        xref = torch.zeros_like(x0) if xref is None else xref
+        if xref is None:  # one zero for all
+            xref = x0.new_zeros(()).expand(x0.shape)
         return self.State(x0, xref, _Problem(as_nonlinear(F), y))
 
     def weight(self, k: int) -> torch.Tensor:

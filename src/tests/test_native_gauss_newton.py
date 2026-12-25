@@ -257,10 +257,14 @@ def test_irgnm_with_a_prior(device, kind, monkeypatch):
     for got, w, start in zip(x, want, x0, strict=True):
         assert rel(got, w) < 2e-4 < rel(w, start)
 
-    block = mr.IRGNMBlock(prior=kinds[kind](), **how)
-    state = block.start(E @ M, y, x0)
-    for _ in range(iters):
-        state = block(state)
+    # With gradients on, a step under a function of one's own runs in Python, as it
+    # may hold what is learned: rounded otherwise, and a relaxed fit enlarges that.
+    with torch.no_grad():
+        x = solve()
+        block = mr.IRGNMBlock(prior=kinds[kind](), **how)
+        state = block.start(E @ M, y, x0)
+        for _ in range(iters):
+            state = block(state)
     assert rel(state.x, x) < 1e-5
 
 
