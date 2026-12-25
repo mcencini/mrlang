@@ -25,6 +25,7 @@
  */
 #pragma once
 
+#include "fits.h"
 #include "transform.h"
 
 #include <type_traits>
@@ -38,6 +39,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 typedef void* cudaStream_t;
@@ -86,47 +88,11 @@ MRLANG_DEVICE cplx pair_of(const __nv_bfloat16* w, size_t i)
 	return v;
 }
 
-/* The most coefficients a matrix in the innermost pass couples. */
-#define MRLANG_LINES_MOST 16
-
 /* The neighbours a processor takes through that matrix together. */
 #define MRLANG_LINES_RUN 64
 
-/* What a block may hold in shared memory on every card. */
-#define MRLANG_LINES_SHARED (48 * 1024)
-
 /* The table of exp(-2 pi i k / P), k < P, where the kernels run. */
 const cplx* twiddles(unsigned P);
-
-/* Lines of P side by side in a block: as many of 16, 8 or 4 as fit beside
- * the table (octet.cu's rule), or 0 where not even four do. */
-inline unsigned tile_of(unsigned P)
-{
-#ifdef MRLANG_LINES_LIBRARY
-	(void)P;
-	return 16;	/* panels are sized by the cache, below */
-#endif
-	for (unsigned T = 16; T >= 4; T /= 2)
-		if (sizeof(cplx) * P * (T + 2) <= MRLANG_LINES_SHARED)
-			return T;
-
-	return 0;
-}
-
-inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T + 2); }
-
-/* The same for the innermost axis, whose lines are contiguous: a block may
- * hold one or two of them and still read whole lines of memory.  A readout is
- * often the long axis (wave encoding at three times 512), and it is here. */
-inline unsigned row_tile_of(unsigned P)
-{
-	const unsigned T = tile_of(P);
-
-	if (0 != T)
-		return T;
-
-	return (shared_of(P, 2) <= MRLANG_LINES_SHARED) ? 2 : (shared_of(P, 1) <= MRLANG_LINES_SHARED) ? 1 : 0;
-}
 
 /* What a card may want different, set without a rebuild
  * (mrlang_lines_tune): threads to a block, lines to a block in the passes
@@ -975,12 +941,6 @@ namespace mrlang_lines {
 
 namespace dx {
 
-/* The lengths compiled: MRLANG_LINES_DX_SIZES(X) names them, by default the
- * one of MRLANG_LINES_DX.  A kernel whose passes are all among them runs. */
-#ifndef MRLANG_LINES_DX_SIZES
-#define MRLANG_LINES_DX_SIZES(X) X(MRLANG_LINES_DX)
-#endif
-
 template <unsigned P, cufftdx::fft_direction D, unsigned F>
 using FFT1 = decltype(cufftdx::Size<P>() + cufftdx::Precision<float>() + cufftdx::Type<cufftdx::fft_type::c2c>()
 		+ cufftdx::Direction<D>() + cufftdx::FFTsPerBlock<F>() + cufftdx::SM<MRLANG_LINES_SM>() + cufftdx::Block());
@@ -1191,10 +1151,6 @@ __global__ void __launch_bounds__(Shape<P>::RF::max_threads_per_block) inner(cpl
  * shared memory only for the matrix, which runs through the function as it
  * lies in memory, transformed back in registers and stored once.  The rank
  * is compiled in (MRLANG_LINES_DX_RANK), as there. */
-#ifndef MRLANG_LINES_DX_RANK
-#define MRLANG_LINES_DX_RANK 4
-#endif
-
 constexpr unsigned R = MRLANG_LINES_DX_RANK;
 
 template <unsigned P>
@@ -1648,6 +1604,89 @@ bool planes_apart(size_t count, size_t held, cplx* dst, size_t out, bool sum, F 
 	return ok;
 }
 
+/* Images at their own size, a plane for each thread as above, whose answers
+ * add up: into one sum, which every place receives in the order of the coils,
+ * so that no thread needs a sum of its own and the answer is that of one
+ * thread.  Each adds a few rows and then waits, if at all, for the coil before
+ * it to have passed the next ones.  Planes are taken in order, so the one
+ * waited for is at work or done, however many threads there are.
+ *
+ * The plain kernel, the other choice for these, holds a plane for every coil
+ * it takes, no fewer than there are threads, and goes over the memory between
+ * its steps: so this one is taken for images beyond a core's cache, too, and
+ * where some threads find no plane.  4 cores, 4 coefficients, 512^2: 8 coils
+ * 81 ms against 28, 5 coils 55 against 30, 3 coils 35 against 17. */
+inline bool worth_turns(size_t planes)
+{
+	return 2 * planes >= (size_t)mrlang_max_threads();
+}
+
+struct Turns
+{
+	std::vector<std::atomic<size_t>> passed; /* coils, for each group of rows of an item */
+	std::atomic<size_t> next{ 0 };
+	std::atomic<bool> stop{ false };
+
+	explicit Turns(size_t groups) : passed(groups) {}
+};
+
+struct MyTurn
+{
+	Turns* turns = nullptr;
+	size_t coil = 0;
+	size_t group = 0;
+
+	bool wait() const
+	{
+		for (unsigned tries = 0; turns->passed[group].load(std::memory_order_acquire) != coil; tries++) {
+
+			if (turns->stop.load(std::memory_order_relaxed))
+				return false;
+
+			if (tries > 1000)
+				std::this_thread::yield();
+		}
+
+		return true;
+	}
+
+	void done() { turns->passed[group++].store(coil + 1, std::memory_order_release); }
+};
+
+static thread_local MyTurn my_turn;
+
+#ifndef MRLANG_LINES_GROUP
+#define MRLANG_LINES_GROUP 32 /* rows added at a time */
+#endif
+
+/* `f(i, first)` is plane i, of coil i % coils of item i / coils, which ends in
+ * `count` calls of `flat_out` for images of `rows` rows. */
+template <class F>
+bool planes_in_turn(size_t items, size_t coils, size_t count, size_t rows, size_t held, F f)
+{
+	const size_t groups = count * ((rows + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP);
+	const size_t threads = (size_t)mrlang_max_threads();
+	const size_t planes = items * coils;
+	Turns turns(items * groups);
+
+	over_threads((planes < threads) ? planes : threads, [&](size_t, size_t) {
+
+		std::vector<cplx> first(held);
+
+		for (size_t i; !turns.stop && ((i = turns.next++) < planes);) {
+
+			my_turn = MyTurn{ &turns, i % coils, i / coils * groups };
+
+			if (!f(i, first.data()))
+				turns.stop = true;
+		}
+
+		my_turn = MyTurn{};
+	});
+
+	return !turns.stop;
+}
+
 template <class Op>
 bool pass_each(size_t count, Op op, cudaStream_t)
 {
@@ -1932,7 +1971,24 @@ bool flat_out(const Op& op, cplx* plane, const size_t* n)
 	const int64_t strides[2] = { (int64_t)n[1], 1 };
 
 	mrlang_cpu_fft_strided_f32(plane, 2, shape, strides, 3, 0, 1.0, 1);
-	store_run(op, 0, n[0] * n[1], plane);
+
+	if (nullptr == my_turn.turns) {
+
+		store_run(op, 0, n[0] * n[1], plane);
+		return true;
+	}
+
+	for (size_t y = 0; y < n[0]; y += MRLANG_LINES_GROUP) {
+
+		const size_t rows = (n[0] - y < MRLANG_LINES_GROUP) ? n[0] - y : MRLANG_LINES_GROUP;
+
+		if (!my_turn.wait())
+			return false;
+
+		store_run(op, y * n[1], rows * n[1], plane + y * n[1]);
+		my_turn.done();
+	}
+
 	return true;
 }
 
