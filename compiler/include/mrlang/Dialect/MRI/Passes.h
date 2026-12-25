@@ -32,6 +32,8 @@ void registerEPGPasses();
 
 /// Products with a matrix along one axis -> loops over registers (LowerMatrix.cpp).
 void registerMatrixPasses();
+/// Echo trains with a field map -> one launch on a card (LowerEchoes.cpp).
+void registerEchoesPasses();
 /// Wavelet steps on a buffer -> loops for a processor (LowerWavelet.cpp).
 void registerWaveletPasses();
 

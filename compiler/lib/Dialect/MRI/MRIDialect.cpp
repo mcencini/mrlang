@@ -292,6 +292,22 @@ LogicalResult GradOp::verify() {
   return success();
 }
 
+LogicalResult EchoesOp::verify() {
+  auto shape = [](Value v) { return cast<RankedTensorType>(v.getType()); };
+  if (shape(getField()).getRank() != 3 || shape(getRuns()).getRank() != 2 ||
+      shape(getRuns()).getDimSize(1) != 3 || shape(getSteps()).getRank() != 1 ||
+      shape(getSteps()).getDimSize(0) != 3)
+    return emitOpError("needs a field (z, y, x), runs (.., 3) and 3 steps");
+  auto weights = shape(getWeights());
+  if (weights.getRank() != 2 || weights.isDynamicDim(1) || weights.getDimSize(1) % 2)
+    return emitOpError("the lines of a run are a static, even number");
+  LinopType type = getType();
+  if (type.getCodomain().getRank() != type.getDomain().getRank() + 1 ||
+      type.getDomain().getRank() < 3)
+    return emitOpError("takes (.., z, y, x) to (.., z, run, line, x)");
+  return success();
+}
+
 #ifndef MRLANG_OPERATORS_ONLY
 //===----------------------------------------------------------------------===//
 // mri.fft_kernel
@@ -363,6 +379,45 @@ DwtKernelOp::bufferize(RewriterBase &rewriter,
                                      getAxis(), getTranspose());
   bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(),
                                                *buffer);
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// mri.echoes_kernel
+//===----------------------------------------------------------------------===//
+
+bool EchoesKernelOp::bufferizesToMemoryRead(
+    OpOperand &operand, const bufferization::AnalysisState &) {
+  return operand.get() != getInto();
+}
+
+bool EchoesKernelOp::bufferizesToMemoryWrite(
+    OpOperand &operand, const bufferization::AnalysisState &) {
+  return operand.get() == getInto();
+}
+
+bufferization::AliasingValueList
+EchoesKernelOp::getAliasingValues(OpOperand &operand,
+                                  const bufferization::AnalysisState &) {
+  if (operand.get() != getInto())
+    return {};
+  return {{getResult(), bufferization::BufferRelation::Equivalent}};
+}
+
+LogicalResult
+EchoesKernelOp::bufferize(RewriterBase &rewriter,
+                          const bufferization::BufferizationOptions &options) {
+  SmallVector<Value> buffers;
+  for (Value v : getOperands().drop_back()) {
+    FailureOr<Value> buffer = bufferization::getBuffer(rewriter, v, options);
+    if (failed(buffer))
+      return failure();
+    buffers.push_back(*buffer);
+  }
+  Value into = buffers.back();
+  buffers.push_back(getFolds());
+  rewriter.create<EchoesKernelBufferOp>(getLoc(), TypeRange(), buffers);
+  bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(), into);
   return success();
 }
 #endif // MRLANG_OPERATORS_ONLY
