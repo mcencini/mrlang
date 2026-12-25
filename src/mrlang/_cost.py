@@ -76,7 +76,7 @@ def shortened(device, together: bool = True) -> bool | None:
     1144 to 4.3 and 1102, 18.2 and 726 to 2.7 and 712; 4 x 240 x 240 with every 3rd
     line 0.75 to 0.22.  Where the axes fold one
     after the other a card gains with a kernel of its own and an image that fills
-    it: 4.3 and 506 to 0.74 and 486 at 90 x 128 x 128, 0.40 and 358 to 0.88 and 338
+    it: 4.3 and 506 to 0.74 and 486 at 90 x 128 x 128, 0.40 and 358 to 0.81 and 338
     at 5 x 136 x 156; the plain kernels take 10.2 and 0.48.  ``MRLANG_SHORT`` = 0
     or 1 decides for all.
     """
