@@ -369,8 +369,9 @@ every array until Python looks for one (`test_a_gradient_of_wcrr_leaves_nothing_
 Planes of all four orientations waited side by side, 2.9 GB in the weights' gradient there
 (98a9dd54).  Now one orientation goes through the volume after another.  Counted on the
 CPU, with as many planes together as a card takes: 2270 to 750 MiB with planes of 432x496,
-1343 to 321 with 192x192, in about the same time.  To be timed on the card, where the image crosses from the
-host four times if it waits there.
+1343 to 321 with 192x192, in about the same time.  On the A40 (b411d580): 19.5 s and
+3562 MiB in all, before 19.6 s and 5182; 256^3 with 8 GB 36.7 s and 6312 MiB, before 36.3
+and 6808.
 
 On a card more planes a pass have less to do at their ends. A40, 256^3, 6985dee, before
 the change above, ms / MiB beside what was there:
