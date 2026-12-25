@@ -11,6 +11,7 @@ import json
 import os
 import statistics
 import tempfile
+import time
 
 import mrlang as mr
 import torch
@@ -105,7 +106,18 @@ out = show(
     f"{n}^3 rank {a.rank} {a.how} {a.tune} lib {os.environ.get('MRLANG_LINES_LIBRARY', '')}"
 )
 print("arguments of the first:", out[0][1])
-y = N(x)
+torch.cuda.reset_peak_memory_stats()
+took = []
+for _ in range(7):
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    y = N(x)
+    torch.cuda.synchronize()
+    took.append(1e3 * (time.perf_counter() - start))
+print(
+    f"elapsed {statistics.median(took):.2f} ms, "
+    f"peak {torch.cuda.max_memory_allocated() >> 20} MiB"
+)
 print(f"answer {float(y.norm()):.9g} {complex(y.reshape(-1)[::997].sum()):.7g}")
 if a.sweep:
     for threads in map(int, a.threads.split(",")):
