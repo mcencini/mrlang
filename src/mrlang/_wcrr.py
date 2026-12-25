@@ -233,7 +233,7 @@ class WCRR(nn.Module):
 
     def bending(self, x, sigma, *, scale=1.0, device=None):
         """The second derivative of the energies at ``x``, as a function of the image it
-        is applied to, which returns one where that is.  ``x`` may wait on the host."""
+        is applied to, which returns one where that is.  ``x`` may be on the host."""
         job = _Job(self, x, sigma, False, True, float(scale), device)
         with torch.no_grad():
             given = self._levels(self.beta, sigma)

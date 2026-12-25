@@ -229,8 +229,8 @@ def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
     """``(N + d2g)^-1 w`` by conjugate gradients, with the second derivative ``bend`` of
     ``g``.  That is linear over real numbers only, so the dot products are real.  A
     network leaves its weights' gradients out here.  In a gradient that is a sum of ever
-    smaller terms, no more digits are taken than are asked for.  The result, which a step
-    only adds to, waits on the host where a card has no room for it."""
+    smaller terms, no more digits are taken than are asked for.  The result, which a
+    step only adds to, waits on the host where a card has no room for it."""
     tol = max(tol, _tape._WITHIN.get())
     with torch.no_grad(), images_only():
 
