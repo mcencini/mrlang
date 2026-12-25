@@ -185,6 +185,9 @@ struct System {
   const Program *inverse; // the preconditioner, near K^-1, or null
   const Grid *grid;       // the differences G of terms rho G^H G, or null
   const Parts *parts;     // to solve for a few places at a time (parts.h), or null
+  // What rounding leaves of the residual, as a share of the tolerance, or zero: a part
+  // of an image, whose tolerance follows from the whole, has the rounding of the whole.
+  double noise;
 };
 
 inline void **buffers_of(const System &K) { return K.normal->buffers; }
@@ -263,7 +266,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     return solve_apart(v, *K.parts, static_cast<cx *>(buffers[CG_X]),
                        static_cast<cx *>(buffers[CG_R]), n, started != 0, started == READY, tol,
                        [&](System few, int64_t m, double limit) {
-                         few.rho = K.rho, few.lam = K.lam;
+                         few.rho = K.rho, few.lam = K.lam, few.noise = K.noise;
                          return cg(v, few, m, from, limit, iters, check, drop);
                        });
   }
@@ -298,6 +301,11 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     v.lead(r, z, p, started, n); // p = z;  rs = <r, z>;  size = |r|^2 unless started
   }
   double first = -1;
+  // Only a system that nothing regularizes can be singular.  As READY without a
+  // tolerance nobody has written SIZE.
+  const bool guarded = K.rho == 0 && K.lam == 0 && (started != READY || tol > 0);
+  if (guarded && !started && plain) // else |r|^2 is not known yet; a warm start moves
+    v.guarded(K.noise * tol);
   for (int64_t i = 0; i < iters; ++i) {
     // q = K p;  pq = <p, q>: in the operator's own last store where it can.
     Ends *const ends = K.count || differences ? nullptr : K.normal->ends;
@@ -325,10 +333,8 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     }
     // x waits for the pass that reads p anyway.
     v.turn(x, z, p, last, n); // x += a p;  unless last: p = z + (rs' / rs) p
-    // Only a system that nothing regularizes can be singular.  As READY without a
-    // tolerance nobody has written SIZE.
-    if (i == 0 && K.rho == 0 && K.lam == 0 && (started != READY || tol > 0))
-      v.guarded();
+    if (guarded && i == 0)
+      v.guarded(K.noise * tol);
     if (done)
       return linear.add(i + 1, true);
   }

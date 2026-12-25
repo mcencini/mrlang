@@ -58,7 +58,7 @@ python tools/check_wheel.py                                     # where installe
 The libraries for NVIDIA cards (`*_cuda.so`) are a wheel of their own,
 `mrlang-cuda` (src/cuda/, 52 MB), which `pip install mrlang[cuda]` installs, and
 which brings the generated line kernels and callbacks as a third,
-`mrlang-cuda-lines` (src/cuda_lines/, 49 MB): together they pass PyPI's 100 MB a
+`mrlang-cuda-lines` (src/cuda_lines/): together they pass PyPI's 100 MB a
 file.  It is
 bartorch's arrangement (src/cuda/ there), with one package where bartorch has
 one per CUDA major: none of the libraries names a CUDA library to the linker,
@@ -76,9 +76,10 @@ and to the file stems `build_wheel.py` requires; every platform then builds it.
 `lines_cuda.so` (tools/build_lines.py) is built in two stages: the job that
 has LLVM 18 writes the kernels' CUDA C++ (`--emit`), and `lines-linux`
 compiles it in the manylinux image (`--units`).  With each kernel in two kinds (64 and
-96 registers a thread) it has 116 MB, more than the 100 MB GitHub takes a file, so the
-repository holds `lines_cuda.so.xz` (tools/pack_library.py, 6 MB); a checkout unpacks
-it at first use, wheels hold the library itself.  `lines_cuda.so.from` beside it says which
+96 registers a thread) it has 147 MB, more than the 100 MB GitHub takes a file, so the
+repository holds `lines_cuda.so.xz` (tools/pack_library.py, 7 MB), and so does the wheel,
+which came to 109 MB with the library itself; it is unpacked at first use, once, in
+0.7 s, beside itself or in the user's cache folder.  `lines_cuda.so.from` beside it says which
 packed file it came with, by hash: a library left from an earlier commit is replaced,
 whatever its time (`src/mrlang/_packed.py`).  Times decided this before, and a folder
 copied with `cp -r` on 2026-12-25 kept its old kernels beside the new packed ones.

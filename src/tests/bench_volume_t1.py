@@ -169,6 +169,33 @@ def steps(device: str = "cpu", budget: str | None = None) -> None:
         with Watch("J^H E^H E J, 3 times", device):
             for _ in range(3):
                 N(x)
+        if device == "cuda":
+            kernels(lambda: N(x))
+
+
+def kernels(product) -> None:
+    """Every kernel that ``product`` runs, by PyTorch's profiler."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+        product()
+        torch.cuda.synchronize()
+    # When kernels ran, and what lies between them: the card waits there.
+    ran = [e for e in p.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    ran = sorted((e.time_range.start, e.time_range.end, e.name) for e in ran)
+    if not ran:
+        return
+    each, busy, end = {}, 0.0, ran[0][0]
+    for start, stop, name in ran:
+        count, total = each.get(name, (0, 0.0))
+        each[name] = count + 1, total + (stop - start) / 1e3
+        busy += max(0.0, stop - max(start, end)) / 1e3
+        end = max(end, stop)
+    print(f"one product: {(end - ran[0][0]) / 1e3:.1f} ms, busy {busy:.1f} ms")
+    for name, (count, total) in sorted(each.items(), key=lambda v: -v[1][1]):
+        print(
+            f"{total:9.2f} ms {count:6d} x {1e3 * total / count:8.1f} us  {name[:90]}"
+        )
 
 
 def compare() -> None:

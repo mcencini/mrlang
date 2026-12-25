@@ -724,6 +724,7 @@ struct CardMatrix {
   bool adjoint, complexWeights, varies;
   Value w, out, sums, terms;
   int64_t kept, sharing, along; // see the pass's options
+  bool together, squares;
 
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(n); }
 
@@ -774,6 +775,21 @@ struct CardMatrix {
                                     b.create<arith::ConstantIndexOp>(size));
   }
 
+  /// The matrix with its sums last, a register of terms j for neighbouring k.
+  Value turned() {
+    Value table = b.create<memref::AllocOp>(
+        MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic},
+                        cast<MemRefType>(w.getType()).getElementType()),
+        ValueRange{terms, sums});
+    b.create<scf::ParallelOp>(
+        ValueRange{index(0), index(0)}, ValueRange{terms, sums},
+        ValueRange{index(1), index(1)}, [&](OpBuilder &in, Location l, ValueRange at) {
+          Value v = in.create<memref::LoadOp>(l, w, ValueRange{at[1], at[0]});
+          in.create<memref::StoreOp>(l, v, table, at);
+        });
+    return table;
+  }
+
   /// The matrix with the entries of a thread's sums together, term after term: one
   /// read and one address for all of them.  Beyond the last sum it repeats it.
   Value packed(int64_t rows) {
@@ -792,13 +808,13 @@ struct CardMatrix {
         [&](OpBuilder &in, Location l, ValueRange at) {
           OpBuilder::InsertionGuard guard(b);
           b.setInsertionPoint(in.getInsertionBlock(), in.getInsertionPoint());
-          Value all = b.create<LLVM::UndefOp>(wide), first = at[1];
+          Value first = at[1];
+          Value all = b.create<arith::ConstantOp>(b.getZeroAttr(wide));
           Value end = b.create<arith::SubIOp>(sums, index(1));
           if (rows > 1)
             first = b.create<arith::MulIOp>(first, index(rows));
           auto put = [&](Value v, int64_t i) {
-            all = b.create<LLVM::InsertElementOp>(
-                all, v, b.create<arith::ConstantIntOp>(i, 32));
+            all = b.create<vector::InsertOp>(v, all, i);
           };
           for (int64_t i = 0; i < rows; ++i) {
             Value k = first;
@@ -823,7 +839,7 @@ struct CardMatrix {
     // Along the axis itself neighbouring threads have neighbouring k, so many each;
     // elsewhere they have neighbouring places behind it, and a thread several k.
     const int64_t rows = last ? along : kept;
-    Value table = last ? packed(rows) : w;
+    Value table = !last ? w : together ? packed(rows) : adjoint ? w : turned();
     const int64_t front = axis == 0 ? 1 : last ? kept : varies ? sharing : 1;
     SmallVector<Value> to;
     for (int64_t d = 0; d < rank; ++d)
@@ -844,10 +860,9 @@ struct CardMatrix {
         chunks);
     enum { CHUNK = -1, THREAD = -2, LINES = -3, SUMS = -4, LINE = -5, SUM = -6 };
     SmallVector<int64_t> loops;
-    // Along the last axis a block takes a square: 16 threads with sums of their own,
-    // times 16 with lines of their own.  As a strip along the sums it read all of the
-    // matrix for 8 lines: 2.0 GB for 496 sums of 992 terms and 7776 lines, 0.7 now.
-    const bool square = last && axis > 0;
+    // Along the last axis a block is a strip along the sums, or a square: 16 threads
+    // with sums of their own, times 16 with lines of their own.
+    const bool square = last && axis > 0 && squares;
     auto cut = [&](Value n) {
       Value parts = tiles(n, SIDE);
       Value each = b.create<arith::DivUIOp>(
@@ -930,7 +945,7 @@ struct CardMatrix {
             at[axis] = b.create<arith::MulIOp>(sum, index(rows));
           }
           if (last)
-            return tile(at, to, rows, front, table, sum);
+            return tile(at, to, rows, front, table, together ? sum : Value());
           auto only = b.create<scf::IfOp>(
               b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, place, places),
               false);
@@ -978,9 +993,10 @@ struct CardMatrix {
       Value j = sum.getInductionVar();
       SmallVector<Pair> f, v;
       Value all = group ? b.create<memref::LoadOp>(table, ValueRange{j, group}) : Value();
+      // The place in the vector belongs to the operation.  As a constant of its own it
+      // would become an argument of the kernel, and every entry go through the stack.
       auto part = [&](int64_t i) -> Value {
-        return b.create<LLVM::ExtractElementOp>(all,
-                                                b.create<arith::ConstantIntOp>(i, 32));
+        return b.create<vector::ExtractOp>(all, i);
       };
       for (auto [i, k] : llvm::enumerate(ks)) {
         if (group) {
@@ -989,7 +1005,7 @@ struct CardMatrix {
           continue;
         }
         SmallVector<Value> entry{k, j};
-        if (adjoint)
+        if (adjoint || table != w)
           entry = {j, k};
         if (varies)
           entry.append(at.end() - (cast<MemRefType>(w.getType()).getRank() - 2),
@@ -1087,12 +1103,13 @@ struct LowerMatrixPass
                        llvm::cl::desc("Sums of a card's thread, and lines where the "
                                       "axis is the last one"),
                        llvm::cl::init(4)};
-  // 72 registers with 4 sums of 2 coils; 4 of 4 take 121, which leaves half the
-  // threads under way.
+  // On an A40 4 sums of 4 coils, 121 registers, take 0.18, 0.31 and 0.28 ms for the
+  // matrices of a field map at 136, 270 and 432 terms; of 2 coils, 72 registers, 0.27,
+  // 0.49 and 0.48: the matrices are larger than the cache, and each pass reads them all.
   Option<int64_t> coils{*this, "coils",
                         llvm::cl::desc("Coils of a card's thread whose places have "
                                        "a matrix each"),
-                        llvm::cl::init(2)};
+                        llvm::cl::init(4)};
   // For each of 4 lines one sum reads 5 numbers for 8 products, 4 sums 8 for 32: 310
   // sums of 620 terms for 6528 lines take 1.43 ms on an A40 with 1, 0.99 with 2, 0.76
   // with 4.
@@ -1100,6 +1117,16 @@ struct LowerMatrixPass
                         llvm::cl::desc("Sums a card's thread keeps of each of its "
                                        "lines where the axis is the last one"),
                         llvm::cl::init(4)};
+  // Neither is faster as far as measured: with one sum a line both together took 1.73 ms
+  // at 310 sums for 1.43, though a square block reads a third as much.
+  Option<bool> together{*this, "together",
+                        llvm::cl::desc("Along the last axis, pack a thread's entries "
+                                       "into one read"),
+                        llvm::cl::init(false)};
+  Option<bool> squares{*this, "squares",
+                       llvm::cl::desc("Along the last axis, a block of threads is 16 "
+                                      "groups of sums by 16 of lines"),
+                       llvm::cl::init(false)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1166,7 +1193,8 @@ struct LowerMatrixPass
                         bool(weights)))
         return;
       CardMatrix made{b,     factors, axis, rank, adjoint, bool(weights), trail > 0,
-                      w,     out,     {},   {},   sums, coils, along};
+                      w,     out,     {},   {},   sums, coils, along,
+                      together, squares};
       if (!made.possible())
         return;
       made.sums = b.create<memref::DimOp>(out, axis);

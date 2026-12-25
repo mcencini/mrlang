@@ -452,9 +452,12 @@ public:
     left = plain ? rs : int(LEFT), fresh = plain ? next : int(FRESH);
     noise = -1;
   }
-  /// From the next step on a residual that is the rounding of |b|^2 makes no step.  Not
-  /// in the first one: a warm start moves at least once.
-  void guarded() { noise = ROUNDING * ROUNDING; }
+  /// From the next step on a residual that is rounding makes no step: that of b, or
+  /// `more` times b where b is a part of something larger.
+  void guarded(double more) {
+    const double least = more > ROUNDING ? more : ROUNDING;
+    noise = least * least;
+  }
   void start(void *r, void *p, bool started, int64_t n) {
     run(Start{c(r), c(p)}, n, {}, {rs});
     if (!started)

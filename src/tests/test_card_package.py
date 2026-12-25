@@ -1,5 +1,7 @@
 """Where a card's libraries are found: beside the package, or in mrlang-cuda's."""
 
+import lzma
+
 import pytest
 from mrlang import _runtime
 
@@ -41,3 +43,13 @@ def test_card_libraries_are_found_in_their_packages(bare, monkeypatch):
     (own / "runtime_cuda.so").touch()
     assert _runtime.kernel_path("runtime_cuda.so") == own / "runtime_cuda.so"
     assert _runtime.kernel_path("lines_cpu_x.so") == own / "lines_cpu_x.so"
+
+
+def test_a_packed_library_in_a_package(bare, monkeypatch):
+    """The wheel holds lines_cuda.so.xz; the library is made at first use."""
+    lines = bare / "lines"
+    lines.mkdir()
+    (lines / "lines_cuda.so.xz").write_bytes(lzma.compress(b"kernels"))
+    monkeypatch.setattr(_runtime, "_cuda_packages", lambda: (lines,))
+    assert set(_runtime.card_libraries()) == {lines / "lines_cuda.so"}
+    assert _runtime.kernel_path("lines_cuda.so").read_bytes() == b"kernels"

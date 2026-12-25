@@ -40,7 +40,25 @@ __attribute__((used, visibility("default"))) inline int card_ran(int *what) {
 }
 }
 
-using cudaEvent_t = void *;
+// Time passes with launches: `card_takes`, us, of one with so many threads and bytes
+// of shared memory; what was recorded has happened once `card_waits` is false.
+using cudaEvent_t = double *;
+enum { cudaErrorNotReady = 600 };
+extern "C" {
+inline double card_time = 0;
+inline double (*card_costs)(int, int) = nullptr;
+inline bool card_waits = false;
+inline int card_events = 0;
+__attribute__((used, visibility("default"))) inline void card_takes(double (*us)(int, int)) { card_costs = us; }
+__attribute__((used, visibility("default"))) inline void card_is_behind(int yes) { card_waits = yes != 0; }
+__attribute__((used, visibility("default"))) inline int card_has_events() { return card_events; }
+}
+inline cudaError_t cudaEventCreate(cudaEvent_t *e) { return *e = new double(0), ++card_events, cudaSuccess; }
+inline cudaError_t cudaEventDestroy(cudaEvent_t e) { return delete e, --card_events, cudaSuccess; }
+inline cudaError_t cudaEventQuery(cudaEvent_t) { return card_waits ? cudaError_t(cudaErrorNotReady) : cudaSuccess; }
+inline cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b) {
+  return *ms = float(1e-3 * (*b - *a)), cudaSuccess;
+}
 enum { cudaDevAttrMultiProcessorCount, cudaDevAttrComputeCapabilityMajor,
        cudaDevAttrComputeCapabilityMinor, cudaEventDisableTiming, cudaMemcpyHostToDevice };
 inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
@@ -60,7 +78,7 @@ inline cudaError_t cudaMemset(void *to, int value, size_t n) {
 #define cudaMemsetAsync(to, value, n, stream) cudaMemset(to, value, n)
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
 inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t *, unsigned) { return cudaErrorInvalidValue; }
-inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t) { return *e = card_time, cudaSuccess; }
 struct cudaFuncAttributes {
   int maxThreadsPerBlock, numRegs;
 };
@@ -72,6 +90,7 @@ template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *can, F)
 template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaStream_t s, F kernel) {
   card_launch[0] = width, card_launch[1] = int(shared), card_launch[2] = int(blocks.x * blocks.y);
   ++card_launches;
+  if (card_costs) card_time += card_costs(width, int(shared));
   for (unsigned y = 0; y < blocks.y; ++y)
     launch(dim3(blocks.x), width, 0, s, [&, y] {
       blockIdx.y = y;

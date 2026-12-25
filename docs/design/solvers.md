@@ -785,8 +785,31 @@ is one multiplication; all peak at 5.0 to 5.2 images:
 | 4 x 128^3 | 22.5 | 26.4 | 35.6 | 42.1 |
 | 8 x 256^2 | 1.5 | 0.9 | 2.2 | 2.2 |
 
+On an A40 (`bench/block_priors.py`; blocks of 8, `LocallySparse` and wavelets joint over
+the first axis), milliseconds and, in brackets, the peak that PyTorch counts beside the
+image in MiB:
+
+| 4 x 256^3, 512 MiB | a step | a step and its gradient | an iteration of FISTA |
+|---|---|---|---|
+| low rank | 7.1 (0) | 34.7 (2304) | 18.5 (1664) |
+| `LocallySparse` | 7.5 (0) | 46.7 (2304) | 19.0 (1664) |
+| `dau2` | 24.4 (2629) | 129.6 (3940) | 23.1 (1733) |
+| low rank and `LocallySparse` | 21.1 (512) | 78.8 (3072) | 31.3 (1664) |
+| low rank and `dau2` | 38.2 (3141) | 161.7 (4964) | 35.7 (2245) |
+
+With 8 GB of the card free the times are the same within 3 %, but for one of 22.3 and
+19.4 ms. The wavelet's step by itself runs in PyTorch's memory, that of FISTA in the
+solver's, so in a solve the blocks save 18 % of the prior's iteration and little memory;
+the gradient of a layer is where they save most. An average called back in Python takes
+the same time on a card. A transform along 32 echoes as well has matrices too large for
+the card's kernel and runs in PyTorch: 2.2 ms and 80 MiB for 32 x 256^2, where the joint
+one takes 0.7 and nothing. Taking the block pattern out of low rank changed none of its
+times or peaks (`bench/low_rank_step.py`).
+
 One kernel for low rank and a transform on the same blocks, gathered and scattered once,
-could save a copy and a sum of these, at most 5 of the 35.6 ms, and no memory. There is none.
+would save the copy, the sum and a pass over the volume: at most 5 of the 35.6 ms above on
+the CPU, and at most 13 of the 31.3 on the card, where a product with 6 coils takes about
+100 more. There is none.
 
 The wavelet step (`runtime/wavelet.h`) is built the same way, a line of the image
 at a time: in shared memory on a card, several lines per vector register on the CPU.
@@ -1110,6 +1133,10 @@ times too large, since the tolerance is only read every `check` steps. So with `
 passes themselves make no step once the residual is below four units in the last place of
 `b` (`stride` in `runtime/common/passes.h`), on a card without a word to the host. With
 `lam` or ADMM's `rho` the longest step is bounded, and the last digits still help.
+
+Where planes are solved a few at a time, those outside the object hold nothing but the
+rounding of the others. Their own `b` is no measure then: each part has a tolerance made
+from the whole image's, and `System.noise` says which share of it is rounding.
 
 ## Preconditioners
 

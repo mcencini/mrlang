@@ -41,6 +41,8 @@ B1_SCALE, SMOOTH = 0.1, (44.0, 22.0)
 ADDED_SCALE = 0.2  # of the relaxation that the readout adds
 #: ``moba -i10 -C250 -s0.95 -R3 -j0.0025``
 SETTINGS = {"iters": 10, "alpha": 1.0, "alpha_min": 0.0025, "redu": 3.0}
+#: ``VOXELWISE=0.02,5,3``: solve the steps by `mr.Voxelwise` with these.
+VOXELWISE = [float(v) for v in os.environ.get("VOXELWISE", "").split(",") if v]
 SETTINGS |= {"cg_iters": 250, "step": 0.95}
 
 
@@ -161,6 +163,7 @@ def run_mrlang(device: str, name: str = "bloch") -> None:
             cg_tol=1e-3,
             prior=P.Parts((1, None), (2, maps), (G.pages, None)),
             ridge=torch.tensor([1.0, 0.0, 0.0] + [1.0] * G.pages).reshape(-1, 1, 1),
+            precond=mr.Voxelwise(*VOXELWISE) if VOXELWISE else None,
             **SETTINGS,
         )
         if device == "cuda":
