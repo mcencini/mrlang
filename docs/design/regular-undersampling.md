@@ -185,18 +185,21 @@ unfolding and homodyne.
 
 ## The A40 on these protocols
 
-12 coils, ms / MiB on the card, at d3f3d56b (`bench/timings.jsonl`). The way in bold is the one the cost
+12 coils, ms / MiB on the card, short transforms at 3307da73 (`bench/timings.jsonl`). The way in bold is the one the cost
 formula takes by itself, asked without a card in the cloud with the A40's numbers.
 
 | `A.N` | whole transforms | short |
 |---|---|---|
-| 40 x 270 x 310, 3 x 2 | 18.20 / 726 | **4.38 / 704** |
-| 90 x 128 x 128, 2 x 3 | 4.30 / 506 | **3.12 / 486** |
-| 5 x 136 x 156, 2 x 5 | **0.40 / 358** | 0.48 / 358 |
+| 32 x 432 x 496, 4 x 2 | 26.62 / 1144 | **4.26 / 1102** |
+| 40 x 270 x 310, 3 x 2 | 18.20 / 726 | **2.73 / 712** |
+| 90 x 128 x 128, 2 x 3 | 4.30 / 506 | **0.74 / 486** |
+| 5 x 136 x 156, 2 x 5 | **0.40 / 358** | 0.88 / 338 |
 | 4 x 240 x 240, 3 x 4 | 0.75 / 368 | **0.22 / 368** |
 
-90 x 128 x 128 took 1.92 at d1fcce0: its kernel had grown from 128 to 167 registers a thread since. It has 123
-now, not timed yet; nor is 32 x 432 x 496, 12.26 / 1142 because the planner gave the kernel one coil at a time (8.10 with all).
+Before, 32 x 432 x 496 took 12.26 because the planner gave the kernel one coil at a time, and 90 x 128 x 128 took
+3.12 with 167 registers a thread for 123 now. Open: 5 x 136 x 156 by the short way has got slower, 0.48 (plain
+kernel) and 0.53 (one pass) to 0.88. Its lines of 68 = 4 x 17 take the kernel for all factors, which keeps up to
+a kilobyte a thread in memory to stay at 128 registers. The formula does not take it.
 
 With a field map, ten iterations of CG by the exact matrices: 14.5 / 606 at 4 x 240 x 240, 77.5 / 1054 at
 90 x 128 x 128, 374.5 / 2308 at 32 x 432 x 496 (375.7 with 8 GiB free). By 15 time segments one single `A.N` at
@@ -206,16 +209,18 @@ A matrix along an axis (ramps, coil compression, a basis), ms / MiB added:
 
 | | loops, before | compiled, 4 sums x 2 coils | PyTorch's product |
 |---|---|---|---|
-| ramps, 310 | 73.08 / 0 | 1.44 / 0 | 0.71 / 46 |
+| ramps, 156 | 5.70 / 0 | 0.11 / 0 | 0.09 / 3 |
+| ramps, 310 | 57.24 / 0 | 0.76 / 0 | 0.71 / 46 |
+| ramps, 496 | 459.27 / 0 | 3.55 / 0 | 1.53 / 88 |
 | field map, 270 | 7.49 / 0 | 0.66 / 0 | 0.35 / 16 |
 | basis | 1.80 / 0 | 0.50 / 0 | 0.51 / 0 |
 | coil compression | 3.28 / 0 | 0.50 / 0 | 0.50 / 0 |
 
-The first two are half as fast as PyTorch's, which copies the array into another order first. For the ramps a
-thread kept one sum of each of four lines: 6 reads for 8 products. With `along=4` (LowerMatrix.cpp) it keeps
-four of each, 9 reads for 32, at 80 registers for 48 (ptxas, sm_86). Not timed, so the default is still 1;
-`bench/card_matrices.py` has it as `along2` and `along4`. The field map's matrices are larger than the card's
-cache, so each pass over them counts; `4x4` halves the passes and waits for the same run.
+For the ramps a thread keeps four sums of each of four lines (`along=4` of `mri-lower-matrix`), 9 reads for 32
+products. With one sum of each, 6 for 8, they took 0.10, 1.43 and 4.82; with two 0.10, 0.99 and 3.36. The longest
+is still 2.3 times as slow as PyTorch's: all of the matrix, 2 MB, is read for every four lines, and does not fit
+a processor's own cache. `along2x8` of `bench/card_matrices.py` reads it for eight, not timed. The field map's
+matrices are larger than the card's cache, so each pass over them counts; `4x4` halves the passes, not timed.
 
 ## Every EPI protocol, one by one
 

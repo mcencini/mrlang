@@ -994,11 +994,13 @@ struct LowerMatrixPass
                         llvm::cl::desc("Coils of a card's thread whose places have "
                                        "a matrix each"),
                         llvm::cl::init(2)};
-  // For each of 4 lines one sum reads 5 numbers for 8 products, 4 sums 8 for 32.
+  // For each of 4 lines one sum reads 5 numbers for 8 products, 4 sums 8 for 32: 310
+  // sums of 620 terms for 6528 lines take 1.43 ms on an A40 with 1, 0.99 with 2, 0.76
+  // with 4.
   Option<int64_t> along{*this, "along",
                         llvm::cl::desc("Sums a card's thread keeps of each of its "
                                        "lines where the axis is the last one"),
-                        llvm::cl::init(1)};
+                        llvm::cl::init(4)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
