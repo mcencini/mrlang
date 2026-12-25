@@ -136,7 +136,7 @@ gap marked "?" has never been measured.
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
-| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
+| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default and 1.2 to 3.4 times faster, [below](#wavelets-on-a-card) | on a card all axes of a level in one pass |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
@@ -257,6 +257,20 @@ levels; the coefficients and a line a thread are all the memory, as before):
 | 24 x 320 x 320, in plane | 8.84 / 10.2 | 2.17 / 2.93 |
 | 10 steps of FISTA, 16 coils, 320 x 320 | 46.2 | 39.9 |
 | 10 steps of FISTA, 8 coils, 128 x 128 x 128 | 656 | 521 |
+
+### Wavelets on a card
+
+A40, 3 levels, forward / there and back in ms, and the MiB the card holds afterwards; by hand
+all axes of a level are one pass (`k_split`, `k_join`), generated each axis is one:
+
+| | filter | handmade | generated |
+|---|---|---|---|
+| 8 x 256 x 256, in plane | db4 | 0.15 / 0.41, 0 | 0.21 / 0.58, 20 |
+| 1024 x 1024 | db4 | 0.18 / 0.60, 20 | 0.41 / 1.11, 40 |
+| 128 x 128 x 128 | db4 | 0.43 / 0.99, 46 | 1.13 / 3.35, 144 |
+
+The two transforms are the same but for a shift of each level's bands, so `mr.Wavelet` could
+run the handmade passes too.
 
 ## Order
 
