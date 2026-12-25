@@ -11,6 +11,13 @@ bartorch = pytest.importorskip("bartorch")
 from bartorch import linop  # noqa: E402
 from bartorch import priors as ref  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def single_precision(monkeypatch):
+    """BART's iterates are compared to more digits than halves have."""
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+
+
 S = (-2, -1)
 
 

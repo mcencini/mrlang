@@ -8,6 +8,13 @@ import pytest
 import torch
 from mrlang import _coils, _cost, _linop, _places
 
+
+@pytest.fixture(autouse=True)
+def single_precision(monkeypatch):
+    """Two ways to one image are compared to more digits than halves have."""
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+
+
 P = mr.priors
 
 
