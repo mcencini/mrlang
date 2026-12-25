@@ -12,7 +12,8 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _coils
+from . import _coils, _line_times
+from ._autograd import constant, live, recorded, remember
 from ._call import extension
 from ._linop import (
     FFT,
@@ -21,6 +22,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Pad,
+    RealPart,
     Sampling,
     _Adjoint,
     _product,
@@ -755,6 +757,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     from ._shape import Reshape
 
     count, ndim, chain = int(b.shape[0]), len(encoding.ishape), encoding._factors()
+    if count == 1:  # nothing to put together: every factor counts as shared
+        return None
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
@@ -767,6 +771,16 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
                 return None
     device = (samples.traj if samples is not None else as_given(chain[-1])).device
     b, c = b.to(device), c.to(device)
+    if samples is not None and b.dim() - 1 <= len(samples.samples):
+        # Against the last axes, as ``Diagonal`` has it: a basis is read from the
+        # first, and where there are as many shots as samples in one both fit.
+        try:
+            b = b.reshape(
+                count, *(1,) * (len(samples.samples) + 1 - b.dim()), *b.shape[1:]
+            )
+            b = b.expand(count, *samples.samples)
+        except RuntimeError:
+            return None  # the chains say what does not fit
     try:
         ends = Diagonal(b[0], encoding.oshape), Diagonal(c[0], encoding.ishape)
     except ValueError:
@@ -792,6 +806,18 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     if out.oshape != encoding.oshape:
         out = Reshape(encoding.oshape, out.oshape) @ out
     return out
+
+
+def _without_real_part(encoding: LinearOperator):
+    """``encoding`` as what follows an image of known phase (``RealImage``), and that
+    image; or ``encoding`` and None."""
+    factors = encoding._factors()
+    at = next((i for i, f in enumerate(factors) if isinstance(f, RealPart)), 0)
+    if at == 0:
+        return encoding, None
+    while at > 1 and getattr(factors[at - 1], "_view", False):
+        at -= 1
+    return _product(factors[:at]), _product(factors[at:])
 
 
 def Segmented(  # noqa: N802
@@ -832,20 +858,24 @@ def Segmented(  # noqa: N802
             f"segments are b (L, *samples) and c (L, *image) with one L, not "
             f"{tuple(b.shape)} and {tuple(c.shape)}"
         )
+    encoding, real = _without_real_part(encoding)
+    if real is not None:  # the segments are phases: before the imaginary part goes
+        return Segmented(encoding, b, c, form) @ real
     count = int(b.shape[0])
+    together = None
     if form != "chains":
-        together = _segments_together(encoding, b, c, form)
-        if together is not None:
-            return together
-    total = None
-    for part in range(count):
-        term = (
-            Diagonal(b[part], encoding.oshape)
-            @ encoding
-            @ Diagonal(c[part], encoding.ishape)
-        )
-        total = term if total is None else total + term
-    return total
+        together = _segments_together(encoding, constant(b), constant(c), form)
+    if together is not None and not recorded(b, c) and not live(encoding):
+        return together
+    terms = [
+        Diagonal(b[part], encoding.oshape)
+        @ encoding
+        @ Diagonal(c[part], encoding.ishape)
+        for part in range(count)
+    ]
+    if together is not None:  # derivatives go by the chains
+        return remember(together, "sum", [(1.0, term) for term in terms])
+    return sum(terms[1:], start=terms[0])
 
 
 def FieldCorrected(  # noqa: N802
@@ -857,25 +887,58 @@ def FieldCorrected(  # noqa: N802
     segments: int = -1,
     method: str = "svd",
     coefficients: tuple[torch.Tensor, torch.Tensor] | None = None,
+    tolerance: float = 1e-4,
 ) -> LinearOperator:
-    r"""Off-resonance-corrected encoding, by time segmentation.
+    r"""Off-resonance-corrected encoding.
 
     A voxel off resonance by ``f`` Hz accrues the phase ``exp(2 pi i f t)``
-    at sample time ``t``; the exact operator is approximated by
-    ``sum_l diag(b_l) E diag(c_l)`` (see ``Segmented``).  As bartorch's
-    ``FieldCorrected`` (src/bartorch/linop/_mri.py): the factors are fitted
-    by ``mri-nufft`` (``pip install mri-nufft``) over 1024 bins of the field
-    map, or given as ``coefficients=(b, c)``.
+    at sample time ``t``.  ``field_map`` broadcasts over the image,
+    ``readout_time`` (seconds) over one coil's samples; ``mask`` is the field
+    map's support.
 
-    ``field_map`` broadcasts over the image, ``readout_time`` (seconds) over
-    one coil's samples; ``mask`` is the field map's support; ``segments=-1``
-    lets the fit choose; ``method`` is "svd", "mti" or "mfi".
+    Where the time depends on the phase-encode line alone, as in echo-planar
+    imaging (``readout_time`` of shape ``(lines, 1)``), and the encoding is
+    Cartesian, the operator is exact: a small matrix for every place along the
+    readout (``_line_times.py``).
+
+    Else it is approximated by time segments, ``sum_l diag(b_l) E diag(c_l)``
+    (see ``Segmented``): as few as keep the phase of every voxel and sample
+    within ``tolerance``.  With ``segments`` given, or ``method`` "mti" or "mfi",
+    the factors are fitted by ``mri-nufft`` (``pip install mri-nufft``) over 1024
+    bins of the field map, as in bartorch's ``FieldCorrected``
+    (src/bartorch/linop/_mri.py).  Or they are given as ``coefficients=(b, c)``.
     """
     if coefficients is not None:
         b, c = coefficients
         return Segmented(encoding, b, c)
     if field_map is None or readout_time is None:
         raise ValueError("give a field map and readout times, or coefficients")
+    if recorded(*map(torch.as_tensor, (field_map, readout_time))):
+        raise NotImplementedError(
+            "the segments are fitted outside PyTorch, so the field map and the readout "
+            "times get no gradient: detach them, or give coefficients=(b, c)"
+        )
+    encoding, real = _without_real_part(encoding)
+    if real is not None:  # off resonance has a phase: before the imaginary part goes
+        given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)
+        return FieldCorrected(encoding, field_map, readout_time, **given) @ real
+    if segments == -1 and method == "svd":
+        field = torch.broadcast_to(torch.as_tensor(field_map), encoding.ishape)
+        support = None
+        if mask is not None:
+            support = torch.as_tensor(mask).to(field.device) != 0
+            support = torch.broadcast_to(support, field.shape)
+            field = torch.where(support, field, 0.0)
+        inside = field if support is None else field[support]
+        if inside.numel() and bool(inside.min() == inside.max()):
+            raise ValueError(ONE_VALUE)
+        made = _line_times.with_line_times(encoding, field, readout_time)
+        if made is not None:
+            return made
+        b, c = _line_times.fitted(
+            field, torch.as_tensor(readout_time), inside, tolerance
+        )
+        return Segmented(encoding, b, c)
     try:
         import numpy as np
         from mrinufft.extras import get_orc_factorization
@@ -902,10 +965,7 @@ def FieldCorrected(  # noqa: N802
         .astype(bool)
     )
     if flat_map[support].size and 0.0 == float(np.ptp(flat_map[support])):
-        raise ValueError(
-            "a field map with one value has nothing to segment: demodulate the "
-            "samples or chain one Diagonal instead"
-        )
+        raise ValueError(ONE_VALUE)
     b, c, _ = get_orc_factorization(method)(
         flat_map, flat_times, support, L=segments, n_bins=FIELD_MAP_BINS
     )
@@ -918,6 +978,11 @@ def FieldCorrected(  # noqa: N802
 #: (bartorch's FIELD_MAP_BINS: mri-nufft's own choice bins coarsely enough to
 #: change exp(i w t) by up to 5 %).
 FIELD_MAP_BINS = 1024
+
+ONE_VALUE = (
+    "a field map with one value has nothing to segment: demodulate the "
+    "samples or chain one Diagonal instead"
+)
 
 
 def _with_sets(

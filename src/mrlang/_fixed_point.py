@@ -19,10 +19,9 @@ import sys
 
 import torch
 from torch import nn
-from torch.autograd.function import once_differentiable
 
 from . import _native, _stream, _tape, _turns
-from ._autograd import apart, images_only, live, tracked
+from ._autograd import Once, apart, images_only, live, tracked
 from ._blocks import ProximalBlock
 from ._linop import LinearOperator
 from ._unrolled import _each, _fields, _scans, _tensors, _with
@@ -217,7 +216,7 @@ class _Give(torch.autograd.Function):
         return None, *ctx.given.pop()
 
 
-class _Sole(torch.autograd.Function):
+class _Sole(Once):
     """Counts the references to a gradient that nobody else has."""
 
     @staticmethod
@@ -226,7 +225,6 @@ class _Sole(torch.autograd.Function):
         return x.view_as(x)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, *grads):
         ctx.found += _held(grads)
         return None, None
@@ -241,7 +239,7 @@ def _sole() -> int:
     return found[0]
 
 
-class _Implicit(torch.autograd.Function):
+class _Implicit(Once):
     """The state after the recorded step: its gradient takes in what every step
     before it would have added."""
 
@@ -259,7 +257,6 @@ class _Implicit(torch.autograd.Function):
         return tuple(t.view_as(t) for t in made)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, *grads):
         held = zip(grads, _held(grads), strict=True)
         ours = [g is not None and n == _sole() and _tape.alone(g) for g, n in held]

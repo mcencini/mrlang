@@ -112,6 +112,28 @@ LogicalResult FFTOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.ramp
+//===----------------------------------------------------------------------===//
+
+LogicalResult RampOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  if (domain != getType().getCodomain())
+    return emitOpError("domain and codomain must be the same type");
+  if (!isa<ComplexType>(domain.getElementType()))
+    return emitOpError("needs complex data");
+  const int64_t rank = domain.getRank(), axis = getAxis();
+  if (rank < 3 || axis < rank - 3 || axis >= rank)
+    return emitOpError("needs one of the last three axes of ") << domain << ", not " << axis;
+  auto numbers = cast<RankedTensorType>(getNumbers().getType());
+  const int64_t lead = numbers.getRank() - 1;
+  if (lead < 0 || lead > std::min<int64_t>(1, rank - 3) || !numbers.getElementType().isF64() ||
+      (!numbers.isDynamicDim(lead) && numbers.getDimSize(lead) != 3))
+    return emitOpError("needs three f64 (lo, hi, moved), or these for each array of ")
+           << domain << ", not " << numbers;
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.pad
 //===----------------------------------------------------------------------===//
 
@@ -281,6 +303,44 @@ FFTKernelOp::bufferize(RewriterBase &rewriter,
   rewriter.create<FFTKernelBufferOp>(getLoc(), *buffer, getAxes(),
                                      getInverse(), getCentered(),
                                      getNormalized());
+  bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(),
+                                               *buffer);
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// mri.dwt_kernel
+//===----------------------------------------------------------------------===//
+
+bool DwtKernelOp::bufferizesToMemoryRead(
+    OpOperand &, const bufferization::AnalysisState &) {
+  return true;
+}
+
+bool DwtKernelOp::bufferizesToMemoryWrite(
+    OpOperand &operand, const bufferization::AnalysisState &) {
+  return operand.get() == getInput();
+}
+
+bufferization::AliasingValueList
+DwtKernelOp::getAliasingValues(OpOperand &operand,
+                               const bufferization::AnalysisState &) {
+  if (operand.get() != getInput())
+    return {};
+  return {{getResult(), bufferization::BufferRelation::Equivalent}};
+}
+
+LogicalResult
+DwtKernelOp::bufferize(RewriterBase &rewriter,
+                       const bufferization::BufferizationOptions &options) {
+  FailureOr<Value> buffer =
+      bufferization::getBuffer(rewriter, getInput(), options);
+  FailureOr<Value> filters =
+      bufferization::getBuffer(rewriter, getFilters(), options);
+  if (failed(buffer) || failed(filters))
+    return failure();
+  rewriter.create<DwtKernelBufferOp>(getLoc(), *buffer, *filters, getExtents(),
+                                     getAxis(), getTranspose());
   bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(),
                                                *buffer);
   return success();

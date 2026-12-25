@@ -152,6 +152,10 @@ class ProximalBlock(nn.Module):
         ]
         return other
 
+    def _separate(self) -> bool:
+        """Whether its priors may be others, one for each, on a part of the image."""
+        return True
+
     def recorded(self, state, tol: float):
         """``state`` for the step whose gradient ``mr.FixedPoint`` iterates to
         ``tol``."""
@@ -270,6 +274,9 @@ class ISTBlock(ProximalBlock):
     largest eigenvalue of ``normal``, estimated in ``start``.
     """
 
+    #: The largest eigenvalue, where it is known: of the whole image, for a part.
+    divisor: float | None = None
+
     @dataclasses.dataclass(frozen=True)
     class State:
         x: torch.Tensor
@@ -286,7 +293,9 @@ class ISTBlock(ProximalBlock):
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         _check_untransformed(self.priors[0], tuple(b.shape))
         x = torch.zeros_like(b) if x0 is None else x0
-        return self.State(x, b, max_eig(normal, b.detach()) if self.eigen else 1.0)
+        if self.eigen and self.divisor is None:
+            return self.State(x, b, max_eig(normal, b.detach()))
+        return self.State(x, b, self.divisor if self.eigen else 1.0)
 
     def _tau(self, state: State, k: int):
         return self.value(self.step) / state.divisor
@@ -452,6 +461,10 @@ class ADMMBlock(ProximalBlock):
         tol = max(tol, 10 * torch.finfo(state.b.dtype).eps)
         linear = LinearSolve(a.given, max(a.iters, 200), tol, a.precond)
         return dataclasses.replace(state, linear=linear)
+
+    def _separate(self) -> bool:
+        whole = all(convolved is None for convolved, _ in self.given)
+        return whole and self.precond is None
 
     def _rho(self, k: int):
         if not self.rho.dim():

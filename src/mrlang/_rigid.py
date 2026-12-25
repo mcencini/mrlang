@@ -16,7 +16,6 @@ from collections.abc import Sequence
 
 import torch
 import torch.autograd.forward_ad as fwAD
-from torch.autograd.function import once_differentiable
 
 from ._autograd import constant, recorded, tracked
 from ._coils import (
@@ -80,7 +79,8 @@ def _product(shears: list[torch.Tensor]) -> torch.Tensor:
 def _split(rotation: torch.Tensor) -> torch.Tensor:
     """bartorch's ``split_rotation``: the nine coefficients ``(..., 9)`` of the
     shears whose product is ``rotation``, by Gauss-Newton steps of least norm from
-    Paeth's split of the skew part.  Its derivative is that of the last step."""
+    Paeth's split of the skew part.  Its
+    derivatives, two of them, are those of two more steps."""
     given, rotation = rotation, constant(rotation)
     if not given.numel():
         return given.new_zeros((*given.shape[:-2], 9))
@@ -126,8 +126,11 @@ def _split(rotation: torch.Tensor) -> torch.Tensor:
                 f"as for a half turn: {given.tolist()}"
             )
     if tracked(given):  # forward mode goes on without the gradient's
-        change = given - constant(given)
-        theta = theta + (back @ change.flatten(-2)[..., None])[..., 0]
+        # The first step has the first derivative, the second the second one.
+        for _ in range(2):
+            error = _product(_matrices(theta)) - given
+            error = error - constant(error)
+            theta = theta - (back @ error.flatten(-2)[..., None])[..., 0]
     return theta
 
 
@@ -400,6 +403,55 @@ class RigidTransform(LinearOperator):
         return "RigidTransform" + (".H" if self.adjoint else "")
 
 
+# A gradient that is differentiated itself is worked out by recorded steps: what
+# the kernels do, in torch, with arrays for every step.  `once_differentiable` is no
+# help: its error hangs beside the graph, so torch.autograd.grad goes past it, and
+# what it stood for is missing without a word.
+
+
+def _ramps(passes: torch.Tensor, j: int, like: torch.Tensor):
+    """The axis of pass ``j``, its frequencies and the places along the other two
+    axes (runtime/rigid.h)."""
+    axis, shape = SHEAR_AXES[j], like.shape[-3:]
+    along = []
+    for a in range(3):
+        n = shape[2 - a]
+        places = torch.arange(n, dtype=torch.float64, device=like.device) - n // 2
+        if a == axis:
+            places = torch.fft.fftfreq(n, dtype=torch.float64, device=like.device)
+        along.append(places.view([-1 if d == 2 - a else 1 for d in range(3)]))
+    lo, hi = (along[a] for a in range(3) if a != axis)
+    lines = passes[j, 0] * lo + passes[j, 1] * hi + passes[j, 2]
+    phase = torch.polar(torch.ones_like(lines), -2 * math.pi * lines * along[axis])
+    return -1 - axis, along[axis], (lo, hi), phase.to(like)
+
+
+def _moved(x: torch.Tensor, passes: torch.Tensor, adjoint: bool) -> torch.Tensor:
+    """``T x`` or ``T^H x``, recorded."""
+    passes = passes.to(x.device)
+    for j in reversed(range(5)) if adjoint else range(5):
+        dim, _, _, phase = _ramps(passes, j, x)
+        phase = phase.conj() if adjoint else phase
+        x = torch.fft.ifft(torch.fft.fft(x, dim=dim) * phase, dim=dim)
+    return x
+
+
+def _back(moved, other, passes) -> tuple[torch.Tensor, torch.Tensor]:
+    """``GRADIENT``, recorded: from ``(T x, v)`` to ``T^H v`` and the derivatives of
+    ``Re <T x, v>`` by the numbers of every pass."""
+    where, passes = passes.device, passes.to(moved.device)
+    found = [None] * 5
+    for j in reversed(range(5)):
+        dim, f, (lo, hi), phase = _ramps(passes, j, moved)
+        a, b = (torch.fft.fft(v, dim=dim) for v in (moved, other))
+        # Re (conj(b) times -2 pi i f a)
+        by = (b.real * a.imag - b.imag * a.real).to(f) * f
+        by = 2 * math.pi / moved.shape[dim] * by.sum(dim, keepdim=True)
+        found[j] = torch.stack([(by * lo).sum(), (by * hi).sum(), by.sum()])
+        moved, other = (torch.fft.ifft(v * phase.conj(), dim=dim) for v in (a, b))
+    return other, torch.stack(found).to(where)
+
+
 class _Moved(torch.autograd.Function):
     """``T x`` or ``T^H x``, differentiable in the passes of ``T`` too."""
 
@@ -408,17 +460,22 @@ class _Moved(torch.autograd.Function):
         ctx.op, ctx.adjoint, ctx.device = op, adjoint, live.device
         ctx.set_materialize_grads(False)
         y = op._apply_native(x.resolve_conj().contiguous())
-        ctx.save_for_backward(x if adjoint else y)  # the moved volumes
+        ctx.save_for_backward(x if adjoint else y, live)  # the moved volumes
         ctx.save_for_forward(x)
         return y
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         if g is None:
             return None, None, None, None
         op, grid = ctx.op, ctx.op.ishape[-3:]
-        g, (kept,) = g.resolve_conj().contiguous(), ctx.saved_tensors
+        g, (kept, live) = g.resolve_conj().contiguous(), ctx.saved_tensors
+        if recorded(g, kept, live):
+            if ctx.adjoint:
+                back = _moved(g, live[0], False)
+                return back, _back(back, kept, live[0])[1][None], None, None
+            back, found = _back(kept, g, live[0])
+            return back, found[None], None, None
         back, kept = None, kept.resolve_conj().clone()
         if ctx.adjoint:
             # Re <T^H v, g> = Re <v, T g>: the same derivative with g in x's place.
@@ -641,6 +698,7 @@ class _ShotLines(LinearOperator):
         lead = () if basis is None else (basis.shape[1],)
         self.ishape = (*lead, *grid)
         self.oshape = (maps.shape[0], self.count, grid[-1])
+        self._shape_of_lines = self.oshape[1:]
         self.adjoint = self.normal = False
         self.phase = still
 
@@ -866,6 +924,52 @@ class _ShotLines(LinearOperator):
                     found[s] += torch.tensor(got)
         return found
 
+    def _lines_of(self, x) -> torch.Tensor:
+        """The shape of all lines, without any."""
+        lead = self.maps.shape[0], *self._shape_of_lines
+        return torch.empty(1, dtype=x.dtype, device=x.device).expand(lead)
+
+    def _recorded_gradient(self, x, g, live) -> tuple[torch.Tensor, torch.Tensor]:
+        """What ``_Posed.backward`` gives, by steps that are recorded."""
+
+        def posed(s, x):
+            if self.basis is not None:
+                x = torch.tensordot(self.basis[s], x, 1)
+            return _moved(x if self.phase is None else self.phase * x, live[s], False)
+
+        def images(s, v):
+            v = v if self.phase is None else self.phase.conj() * v
+            if self.basis is None:
+                return v
+            return self.basis[s].conj().view(-1, 1, 1, 1) * v
+
+        if self.adjoint:
+            out = torch.zeros_like(self._lines_of(g)).contiguous()
+        else:
+            out = torch.zeros(self.ishape, dtype=g.dtype, device=g.device)
+        found = []
+        for s, t in enumerate(self.shots):
+            if not t["row"].numel():
+                found.append(torch.zeros_like(live[s]))
+                continue
+            if self.normal:
+                here, there = posed(s, x), posed(s, g)
+                back, one = _back(here, _AtRest.apply(there, self, s, NORMAL), live[s])
+                _, two = _back(there, _AtRest.apply(here, self, s, NORMAL), live[s])
+                found.append(one + two)
+            else:
+                image, lines = (g, x) if self.adjoint else (x, g)
+                here, lines = posed(s, image), self._mine(s, lines)
+                there = _AtRest.apply(lines, self, s, SPREAD)
+                back, one = _back(here, there, live[s])
+                found.append(one)
+                if self.adjoint:
+                    lines = _AtRest.apply(here, self, s, READ)
+                    self._mine(s, out).copy_(lines)
+                    continue
+            out = out + images(s, back)
+        return out, torch.stack(found)
+
     def _along_poses(self, x, dx, rates) -> torch.Tensor:
         """``A dx + dA x``, or for the adjoint ``A^H dx + dA^H x``, or for the
         normal ``N dx + dN x``."""
@@ -909,6 +1013,7 @@ class _ShotSamples(_ShotLines):
         lead = () if basis is None else (basis.shape[1],)
         self.ishape = (*lead, *grid)
         self.oshape = (maps.shape[0], len(encodings), *samples)
+        self._shape_of_lines = self.oshape[1:]
         self.adjoint = self.normal = False
 
     def _name(self) -> str:
@@ -968,6 +1073,32 @@ def _seconds(call, device) -> float:
     return time.perf_counter() - start
 
 
+class _AtRest(torch.autograd.Function):
+    """``_ShotLines._through``, recorded: from a volume to the lines of a shot, back,
+    or both."""
+
+    @staticmethod
+    def forward(ctx, x, op, s, way):
+        ctx.given = op, s, way
+        x = x.resolve_conj().contiguous()
+        if way == NORMAL:
+            out = x.clone()
+            op._through(s, way, out)
+        elif way == READ:
+            out = torch.empty_like(op._mine(s, op._lines_of(x))).contiguous()
+            op._through(s, way, x.clone(), out)
+        else:
+            out = op._volume(x)
+            op._through(s, way, out, x)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        op, s, way = ctx.given
+        back = {READ: SPREAD, SPREAD: READ, NORMAL: NORMAL}[way]
+        return _AtRest.apply(g, op, s, back), None, None, None
+
+
 class _Posed(torch.autograd.Function):
     """Lines of posed images, differentiable in the image and in the poses.  It
     keeps its input and no volume of a shot."""
@@ -976,16 +1107,17 @@ class _Posed(torch.autograd.Function):
     def forward(ctx, x, live, op):
         ctx.op, ctx.device = op, live.device
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x)
+        ctx.save_for_backward(x, live)
         ctx.save_for_forward(x)
         return op._apply_native(x.resolve_conj().contiguous())
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         if g is None:
             return None, None, None
-        op, (x,) = ctx.op, ctx.saved_tensors
+        op, (x, live) = ctx.op, ctx.saved_tensors
+        if recorded(x, g, live):
+            return *op._recorded_gradient(x, g, live), None
         x, g = (t.resolve_conj().contiguous() for t in (x, g))
         if op.normal:
             out = torch.zeros(op.ishape, dtype=torch.complex64, device=x.device)
@@ -1107,8 +1239,12 @@ class ShotSense:
             raise ValueError(f"maps are (coils, z, y, x), not {tuple(maps.shape)}")
         if sum(given is not None for given in (masks, positions, traj)) != 1:
             raise ValueError("give the lines as masks or as positions, or a traj")
-        if getattr(maps, "requires_grad", False):
-            raise NotImplementedError("the maps of a posed encoding are constants")
+        for part in (maps, traj, basis, slice_phase, weights, moving_phase):
+            if tracked(part):
+                raise NotImplementedError(
+                    "of an encoding with poses only these and the image have "
+                    "derivatives: its maps, samples, weights and phases are constants"
+                )
         device = maps.device
         if not isinstance(maps, KernelMaps):
             maps = maps.resolve_conj().to(torch.complex64).contiguous()
@@ -1269,6 +1405,8 @@ class ShotSense:
         turn, move = _poses(self.shots, rotations, shifts)
         device = self.maps.device
         if phase is not None:
+            if tracked(phase) and self.coil_frame == "scanner":
+                raise NotImplementedError("a phase before the poses is a constant")
             phase = phase.to(device, torch.complex64).resolve_conj()
             phase = phase.expand(self.grid).contiguous()
         if self.coil_frame == "object":
@@ -1549,15 +1687,23 @@ class _Turned(torch.autograd.Function):
     def forward(ctx, x, traj, weights, op):
         ctx.op = op
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x)
+        ctx.save_for_backward(x, traj, weights)
         return op._apply_native(x.resolve_conj().contiguous())
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         if g is None:
             return None, None, None, None
-        x, g = (t.resolve_conj().contiguous() for t in (*ctx.saved_tensors, g))
+        x, *live = ctx.saved_tensors
+        if recorded(x, g, *live):
+            # By samples of all coils, which NUFFT records.
+            A = ctx.op.written
+            with torch.enable_grad():
+                there = A(x), A(g)
+                value = (there[0].conj() * there[1]).real.sum()
+                by = torch.autograd.grad(value, live, create_graph=True)
+            return ctx.op._apply_live(g, False), *by, None
+        x, g = (t.resolve_conj().contiguous() for t in (x, g))
         back = ctx.op._apply_native(g) if ctx.needs_input_grad[0] else None
         return back, *ctx.op._by_samples(x, g), None
 

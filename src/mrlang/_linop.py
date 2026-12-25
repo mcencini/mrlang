@@ -247,7 +247,11 @@ class LinearOperator:
             # Kept, so nothing of a torch.func transform around it may be in it.
             with contextlib.nullcontext() if live(self) else outside_transforms():
                 made = make() if make is not None else None
-                kept["N"] = self._normal() if made is None else made
+                if made is None:
+                    made = self._normal()
+                if make is not None or not live(made):
+                    made = remember(made, "product", [bare(self.H), bare(self)])
+                kept["N"] = made
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
             # run the kernels it has.
             kept["N"].__dict__["_hermitian"] = True
@@ -573,8 +577,12 @@ class Multiply(_Weighted):
     #: has kernels for.
     _shared: tuple[int, ...] = ()
 
+    def _live_weights(self) -> torch.Tensor:
+        """The weights as they were recorded."""
+        return self._live
+
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        w = self._live
+        w = self._live_weights()
         if not adjoint:
             return w * x
         lead = tuple(range(len(self.oshape) - len(self.ishape)))
@@ -776,6 +784,52 @@ class FFT(LinearOperator):
         q = e.emit(f"mri.multiply {e.weight(post, wtype)} : {wtype} as {self.type}")
         return e.emit(
             f"mri.compose {q}, {f}, {p} : {self.type}, {self.type}, {self.type}"
+        )
+
+
+class Ramp(LinearOperator):
+    """Phases on the spectrum of every line along an axis, as ``FFT`` without
+    centring leaves it, that move the line by its own number of places::
+
+        exp(-2j pi f (moved + lo c_lo + hi c_hi))
+
+    ``numbers`` are ``(lo, hi, moved)`` in double precision, or ``(arrays, 3)``,
+    their own for each array along the axis in front of the last three; ``c``
+    counts places from ``size // 2`` along the two others of the last three
+    axes, ``lo`` along the inner one.  The phases are worked out in the pass
+    that uses them and are an array nowhere (``mri.ramp``)."""
+
+    def __init__(self, shape, numbers: torch.Tensor, axis: int) -> None:
+        self.ishape = self.oshape = tuple(int(n) for n in shape)
+        self.axis = axis % len(self.ishape)
+        if len(self.ishape) < 3 or self.axis < len(self.ishape) - 3:
+            raise ValueError(f"one of the last three axes of {self.ishape}, not {axis}")
+        lead = self.ishape[-4:-3] if numbers.dim() == 2 else ()
+        if numbers.shape != (*lead, 3) or numbers.dtype != torch.float64:
+            raise ValueError(
+                "numbers are ([arrays,] 3) in double precision, not "
+                f"{tuple(numbers.shape)} in {numbers.dtype}"
+            )
+        self.numbers = numbers.contiguous()
+        self._made = numbers, False  # these, or the negative of these
+
+    def _reversed(self) -> LinearOperator:
+        """A ramp as well, so that a rotation back is the kernel of one there."""
+        given, negative = self._made
+        new = Ramp(self.ishape, -self.numbers, self.axis)
+        new._made = given, not negative
+        return new
+
+    def _unitary(self):
+        given, negative = self._made
+        this = (Ramp, self.ishape, self.axis, id(given))
+        return (*this, negative), (*this, not negative), True, True
+
+    def _emit(self, e: Emitter) -> str:
+        t = _tensor_type(self.numbers.dim(), torch.float64)
+        return e.emit(
+            f"mri.ramp {e.weight(self.numbers, t)} "
+            f"{{axis = {self.axis} : i64}} : {t} as {self.type}"
         )
 
 
@@ -1038,6 +1092,16 @@ class RealPart(LinearOperator):
             if not trail or trail != self.ishape[1:][-len(trail) :]:
                 raise ValueError(f"a scale over {trail} for entries of {self.ishape}")
             self.scale = scale.resolve_conj().to(torch.complex64).contiguous()
+            if recorded(self.scale):
+                self._live, self.scale = self.scale, constant(self.scale)
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        first, rest = x[: self.count], x[self.count :]
+        if adjoint:
+            first = (self._live.conj() * first).real
+        else:
+            first = self._live * first.real
+        return torch.cat([first.to(torch.complex64), rest])
 
     @property
     def H(self) -> LinearOperator:

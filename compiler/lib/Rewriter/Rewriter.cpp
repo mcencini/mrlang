@@ -57,7 +57,7 @@
 // 13: the coil maps and the kernels at these places as new maps; the
 // next line has the place of the transform between them.
 // Of a regular pattern: 14, its place, and which fold (0 both axes, 1 the lines,
-// 2 the other axis, 3 the samples) in the bits from 2 on, above whether it is the
+// 2 the other axis, 3 the samples, 4 slices on each line) in the bits from 2 on, above whether it is the
 // adjoint (1) and has the weights in it (2); 15, the weights on the lattice of the
 // pattern at this place, and whether they are one number.  A transform that was
 // made has its axes in the bits above the one for the adjoint.
@@ -102,6 +102,7 @@ enum Kind : int64_t {
   Close = 13,
   Kernels = 14, // GRAPPA
   Regular = 15, // weights on a lattice
+  Bands = 16,   // slices excited together
 };
 enum Asked : int64_t {
   Normal = 1,
@@ -135,6 +136,8 @@ enum Flag : int64_t {
   Together = 2,
   OtherVaries = 4,
   LinesVary = 8,
+  Moved = 1, // Bands: as in the dialect
+  Even = 2,
 };
 enum Made : int64_t {
   Given = 0,
@@ -287,6 +290,7 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
                            .Case("both", 0)
                            .Case("lines", 1)
                            .Case("other", 2)
+                           .Case("bands", 4)
                            .Default(3);
     return say(Folded, placeOf(fold.getLoc()),
                adjoint | places.getWeighted() << 1 | of << 2);
@@ -466,6 +470,10 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                               bool(flags & Shifted), bool(flags & Together),
                               bool(flags & OtherVaries),
                               bool(flags & LinesVary));
+      break;
+    case Bands:
+      f = b.create<BandsOp>(loc, type, weight(), in[7], bool(flags & Moved),
+                            bool(flags & Even));
       break;
     case Units: {
       Value body = b.create<OpaqueOp>(loc, type, name, false, false, false,

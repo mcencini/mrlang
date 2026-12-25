@@ -19,7 +19,7 @@ import torch
 
 from . import _native, _stream
 from ._algebra import Identity
-from ._autograd import tracked
+from ._autograd import Once, tracked
 from ._joint import FrameByFrame
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
@@ -239,7 +239,7 @@ def _asks(F: NonlinearOperator) -> bool:
     return torch.is_grad_enabled() and F._learned()
 
 
-class _GaussNewton(torch.autograd.Function):
+class _GaussNewton(Once):
     """``0 = J^H (F(x) - y) + lam (x - x0)`` at the solution, so ``(J^H J +
     lam) dx = J^H dy + lam dx0 - dlam (x - x0)``."""
 
@@ -294,7 +294,6 @@ class _GaussNewton(torch.autograd.Function):
         return _GaussNewton._solve(ctx, rhs)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         x, x0 = ctx.saved_tensors
         w = _GaussNewton._solve(ctx, grad)
@@ -925,7 +924,7 @@ class _PerVoxel:
         return s.flatten(1), J.flatten(2)
 
 
-class _Varpro(torch.autograd.Function):
+class _Varpro(Once):
     """Per voxel, ``min |a s(p) - y|^2 + lam |y|^2 |p - p0|^2``: its normal
     equations at the solution give the derivatives, one small solve each."""
 
@@ -985,7 +984,6 @@ class _Varpro(torch.autograd.Function):
         return dx, da
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, gx, ga):
         k = gx.shape[0]
         gy, gp = torch.empty_like(ctx.saved_tensors[0]), torch.empty_like(gx)

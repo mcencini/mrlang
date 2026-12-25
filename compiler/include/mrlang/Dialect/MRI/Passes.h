@@ -30,6 +30,9 @@ std::unique_ptr<mlir::Pass> createLowerToRuntimePass();
 /// mri.epg -> a parallel loop over voxels around the event loop (LowerEPG.cpp).
 void registerEPGPasses();
 
+/// Wavelet steps on a buffer -> loops for a processor (LowerWavelet.cpp).
+void registerWaveletPasses();
+
 /// Register the passes of this dialect with the global pass registry.
 void registerPasses();
 
