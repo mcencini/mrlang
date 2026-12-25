@@ -1025,7 +1025,8 @@ def test_slabs_give_the_result_of_the_whole_operator(device, slab):
     assert torch.isfinite(xg.grad).all()
 
 
-def test_a_small_budget_makes_slabs_by_itself():
+def test_a_small_budget_makes_slabs_by_itself(monkeypatch):
+    monkeypatch.setenv("MRLANG_LINES", "0")  # holds an image of every coil
     nc, n = 8, 32
     P, F, C = _sense(nc, n, "cpu")
     A = P @ F @ C
@@ -1037,6 +1038,29 @@ def test_a_small_budget_makes_slabs_by_itself():
         assert "3 slab(s) of 3" in B.N.plan()
         assert "headroom" in B.N.plan()
         assert rel(B.N(x), want) < 1e-5
+
+
+def test_flat_images_of_a_thread_each_stay_in_the_budget():
+    """The line kernel walks the coils of flat images with an image a thread;
+    where not even those fit, it is given slabs of the coils."""
+    from mrlang import _runtime
+
+    P, F, C = _sense(8, 32, "cpu")
+    if not _runtime.line_kernel((P @ F @ C).N, torch.device("cpu")):
+        pytest.skip("lines_cpu_*.so is not built")
+    x, threads = torch.randn(32, 32, dtype=torch.complex64), torch.get_num_threads()
+    try:
+        torch.set_num_threads(4)
+        with mr.memory(budget=1 << 20):
+            A = P @ F @ C
+            assert "walks the entries itself" in A.N.plan()
+            want = A.N(x)
+        with mr.memory(budget=3 * 8 * 32 * 32):
+            B = P @ F @ C
+            assert "3 slab(s) of 3" in B.N.plan()
+            assert rel(B.N(x), want) < 1e-6
+    finally:
+        torch.set_num_threads(threads)
 
 
 def test_coil_maps_in_host_memory_are_streamed_to_the_card():
@@ -1165,9 +1189,10 @@ def test_old_names_still_resolve_with_a_warning():
         assert mr.Pad((4,), (8,)).oshape == (8,)
 
 
-def test_solver_vectors_come_out_of_the_operator_budget():
+def test_solver_vectors_come_out_of_the_operator_budget(monkeypatch):
     """One budget for the operator and the solver: inside cg the operator is
     planned once, with what the four vectors of the solver leave."""
+    monkeypatch.setenv("MRLANG_LINES", "0")  # holds an image of every coil
     g = torch.Generator().manual_seed(105)
     nc, n = 8, 32
     maps = torch.randn(nc, n, n, dtype=torch.complex64, generator=g)
@@ -1667,6 +1692,7 @@ def test_dropped_operators_are_collected_before_memory_is_called_short(monkeypat
     """An operator in a reference cycle of the user's own outlives its last
     use until Python's collector runs.  The planner runs the collector before
     it concludes that an operator does not fit whole."""
+    monkeypatch.setenv("MRLANG_LINES", "0")  # holds an image of every coil
     import gc
     import weakref
 

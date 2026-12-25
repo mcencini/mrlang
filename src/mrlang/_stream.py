@@ -772,6 +772,9 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     bases = list(_plain(split.core))
     made = {id(f.__dict__): getattr(f, "_inflated_bytes", 0) for f in bases}
     walks = s.slab is None and _walks(split, device, host, input_on_host)
+    if walks and device.type == "cpu" and _flat(split):
+        # An image a thread: with too little room for those, slabs of the coils.
+        walks = _line_volumes(split, device) <= budget
 
     def planned():
         return split.cut.plan(
@@ -829,6 +832,15 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     return c
 
 
+def _flat(split: Split) -> bool:
+    """Whether a line kernel gives the images of this split to a thread each: at
+    their own size, transformed along two axes."""
+    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    if split.zero_filled or any(type(f).__name__ == "Fold" for f in plain):
+        return False
+    return all(len(getattr(f, "axes", ())) < 3 for f in plain)
+
+
 def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the one line kernel of a split keeps between its passes, whatever
     the number of entries."""
@@ -843,8 +855,7 @@ def _line_volumes(split: Split, device: torch.device) -> int:
         from ._counts import callback_volumes
 
         one = callback_volumes(_product(split.core))
-        flat = all(len(getattr(f, "axes", ())) < 3 for f in plain)
-        if device.type == "cpu" and flat:  # an image each
+        if device.type == "cpu" and _flat(split):  # an image each
             return one * min(torch.get_num_threads(), split.count)
         return one
     return split.cut.volumes(device.type == "cuda", torch.get_num_threads())
