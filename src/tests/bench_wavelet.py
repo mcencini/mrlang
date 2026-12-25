@@ -1,6 +1,6 @@
 """Times of the wavelet steps of any size against the generated kernels.
 
-    python src/tests/bench_wavelet.py cpu|cuda
+python src/tests/bench_wavelet.py cpu|cuda
 """
 
 # ruff: noqa: B023, E402, E501, F821, UP038

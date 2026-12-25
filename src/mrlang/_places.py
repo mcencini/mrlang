@@ -24,13 +24,15 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+import types
 from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _layout, _stream
+from . import _cost, _layout, _native, _stream
 from ._apply import _leading
-from ._linop import LinearOperator
+from ._linop import Gradient, LinearOperator
 
 #: Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
 #: volume against 2^22 points, ms an iteration and MiB beside the data:
@@ -131,10 +133,17 @@ def each(run: Callable, priors: Sequence, stack, x0=None) -> torch.Tensor:
 
 
 def plan(
-    normal, priors: Sequence, b: torch.Tensor, device, applications: int, vectors: float
+    normal,
+    priors: Sequence,
+    b: torch.Tensor,
+    device,
+    applications: int,
+    vectors: float,
+    terms: Sequence[Gradient] = (),
 ) -> Places | None:
     """How to solve for a few places at a time on ``device``, with ``vectors``
-    arrays like the image held by the solver; None to solve for all at once."""
+    arrays like the image held by the solver; None to solve for all at once.
+    ``terms``: what a linear solve has beside ``normal`` (``within``)."""
     asked = _asked()
     if asked == 0 or applications < ENOUGH or b.dtype != torch.complex64:
         return None
@@ -149,6 +158,9 @@ def plan(
     priors = [_layout.moved(p, flat.order) for p in priors]
     if not all(p is not None and _apart(p, b.dim()) for p in priors):
         return None
+    terms = [_turned(g, flat.order, b.shape) for g in terms]
+    if any(0 in g.axes for g in terms):
+        return None
     count, plane = flat.image[0], flat.image[-2:]
     if (asked or 0) > 1:
         size = asked
@@ -156,16 +168,87 @@ def plan(
         arrays = flat.coils + flat.count * (vectors + 2)
         one = b.element_size() * math.prod(plane) * arrays
         size = min(-(-FULL // math.prod(plane)), _stream.budget(device) // one)
+        # Parts of one size: 57 of 64 places would be solved for twice, nearly all
+        # of them (A40, 64 x 192^2: 87.6 ms an iteration for 49.6).
+        size = -(-count // -(-count // max(1, int(size))))
     else:
         size = AT_ONCE * torch.get_num_threads()
         worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
         small = vectors * b.numel() * b.element_size() < SMALL
         if size >= count or small or not worth:
             return None
-    return Places(flat, priors, b, device, max(1, min(size, count)), real)
+    few = Places(flat, priors, b, device, max(1, min(size, count)), real)
+    few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
+    return few
 
 
-class Places:
+def _turned(g: Gradient, order, shape) -> Gradient:
+    """Finite differences of an image whose axes are in ``order``."""
+    axes = [order.index(a) for a in g.axes]
+    return Gradient([shape[a] for a in order], axes, g.scales)
+
+
+def within(normal, G: Sequence, b: torch.Tensor, device, iters: int):
+    """How the linear solve ``normal + rho sum_j G_j^H G_j`` of a step runs beside
+    priors that keep the image as it is: a few places at a time, or all of them
+    in the order of the axes that suits the products; None to leave it alone."""
+    terms = [g for g in G if g is not None]
+    if any(type(g) is not Gradient for g in terms):
+        return None
+    if terms and _native.grid(tuple(b.shape), *terms) is None:
+        return None
+    few = plan(normal, [], b, device, iters, 4, terms)
+    if few is None and _asked() != 0 and torch.device(device).type == "cpu":
+        laid = _layout.plan(normal, [_Term(g) for g in terms], b, device, iters)
+        few = laid and Turned(laid[0], [p.g for p in laid[1]], b)
+    return few
+
+
+class _Term:
+    """Stands for a prior with these finite differences (``_layout.plan``)."""
+
+    def __init__(self, g: Gradient) -> None:
+        self.g = g
+
+    def moved(self, order) -> _Term:
+        return _Term(_turned(self.g, order, self.g.ishape))
+
+    def transform(self, shape) -> Gradient:
+        return self.g
+
+
+class _Solve:
+    """The arrays of a linear solve of its own, inside another solver."""
+
+    #: What it has beside the normal operator: finite differences.
+    terms: Sequence[Gradient] = ()
+    phase, _own = None, None
+
+    def vectors(self) -> list[torch.Tensor]:
+        """The vectors x, r, p and q, the same for all solves."""
+        if self._own is None:
+            how = {"memory_format": torch.contiguous_format}
+            self._own = [torch.empty_like(self.like, **how) for _ in range(4)]
+        return self._own
+
+
+class Turned(_Solve):
+    """All places at once, but with the axes in the order of a ``_layout.Order``:
+    the maps are those of its operator."""
+
+    def __init__(self, laid, terms, b: torch.Tensor) -> None:
+        self.normal, self.terms, self.maps = laid.normal, terms, None
+        shape = tuple(b.shape)
+        image = tuple(shape[a] for a in laid.order)
+        self.flat = types.SimpleNamespace(
+            order=laid.order, shape=shape, image=image, fill=lambda *_: None
+        )
+        self.size = self.count = image[0]
+        self.like = b.new_empty(1).expand(image)
+        self.lock = threading.Lock()
+
+
+class Places(_Solve):
     """The operator and the priors for ``size`` places, and what fills them.
     ``real``: the ``RealPart`` on either side of the operator, whose phase goes
     into the maps of the places at hand."""
@@ -182,6 +265,7 @@ class Places:
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
         self._at = -1
         self._replay = replay(priors)
+        self.lock = threading.Lock()  # one solve at a time has the maps
 
     def _starts(self) -> list[int]:
         """The last part begins earlier and not all of it is new, so that one

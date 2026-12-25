@@ -39,6 +39,7 @@ import build_kernels
 import build_modules
 from mrlang import _runtime
 from mrlang._compile import symbol, tool
+from objects import compiled
 
 
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
@@ -147,8 +148,7 @@ def host(
 
             def compile_(unit: pathlib.Path, flags=flags, level=level) -> pathlib.Path:
                 obj = work / f"{unit.stem}.{level}.o"
-                run = [str(cxx), *flags, "-x", "c++", "-c", str(unit), "-o", str(obj)]
-                subprocess.run(run, check=True)
+                compiled([str(cxx), *flags, "-x", "c++"], unit, obj)
                 return obj
 
             with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -341,7 +341,7 @@ def main() -> None:
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
-            subprocess.run([nvcc, *flags, "-c", str(unit), "-o", str(obj)], check=True)
+            compiled([nvcc, *flags], unit, obj, given=lines.glob("*.*"))
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:

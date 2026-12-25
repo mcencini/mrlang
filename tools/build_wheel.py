@@ -8,8 +8,9 @@ committed in src/mrlang/_kernels unless that directory is named.  The wheel
 lands in dist/.  Needs ``pip install build wheel``.
 
 Where LIBDIR hold libraries for NVIDIA cards (``*_cuda.so``), they go into a
-second wheel, mrlang-cuda (src/cuda/), which ``mrlang[cuda]`` installs: one
-wheel with everything is larger than PyPI takes.
+second wheel, mrlang-cuda (src/cuda/), which ``mrlang[cuda]`` installs, and the
+generated line kernels into a third, mrlang-cuda-lines (src/cuda_lines/), which
+that brings: one wheel with everything is larger than PyPI takes.
 """
 
 from __future__ import annotations
@@ -43,6 +44,11 @@ SUFFIXES = {
 
 #: What PyPI takes in one file unless a project is granted more.
 LIMIT = 100_000_000
+
+#: The packages of the libraries for NVIDIA cards, in src/, and what those of the
+#: second are called.
+CARDS = "cuda", "cuda_lines"
+LINES = "lines_", "callbacks_"
 
 
 def version(project: pathlib.Path) -> str:
@@ -94,11 +100,13 @@ def main() -> None:
 
     ours = version(ROOT / "pyproject.toml")
     pin = f'"mrlang-cuda=={ours};'
+    theirs = [ROOT / "src" / name / "pyproject.toml" for name in CARDS]
     if (
-        version(ROOT / "src" / "cuda" / "pyproject.toml") != ours
+        any(version(p) != ours for p in theirs)
         or pin not in (ROOT / "pyproject.toml").read_text()
+        or f'"mrlang-cuda-lines=={ours}"' not in theirs[0].read_text()
     ):
-        sys.exit("mrlang, its cuda extra and mrlang-cuda must have one version")
+        sys.exit("mrlang, its cuda extra and the cuda packages must have one version")
 
     with tempfile.TemporaryDirectory() as tmp:
         stage = pathlib.Path(tmp) / "mrlang"
@@ -113,29 +121,33 @@ def main() -> None:
         )
         kernels = package / "_kernels"
         kernels.mkdir()
-        cuda = pathlib.Path(tmp) / "cuda"
-        shutil.copytree(
-            ROOT / "src" / "cuda",
-            cuda,
-            ignore=shutil.ignore_patterns("_kernels", "__pycache__"),
-        )
-        shutil.copy(ROOT / "LICENSE", cuda / "LICENSE")
-        cards = cuda / "mrlang_cuda" / "_kernels"
-        cards.mkdir()
+        cards = []
+        for name in CARDS:
+            stage_of = pathlib.Path(tmp) / name
+            shutil.copytree(
+                ROOT / "src" / name,
+                stage_of,
+                ignore=shutil.ignore_patterns("_kernels", "__pycache__"),
+            )
+            shutil.copy(ROOT / "LICENSE", stage_of / "LICENSE")
+            cards.append(stage_of / f"mrlang_{name}" / "_kernels")
+            cards[-1].mkdir()
         notices = []
         for libdir in args.libdirs:
             for path in sorted(libdir.iterdir()):
                 # Import libraries (.lib) only serve to link; they stay out.
                 if path.name.endswith("_cuda.so"):
-                    shutil.copy(path, cards / path.name)
+                    lines = path.name.startswith(LINES)
+                    shutil.copy(path, cards[lines] / path.name)
                 elif path.suffix == suffix:
                     shutil.copy(path, kernels / path.name)
                 elif path.name.startswith("LICENSE"):
                     notices.append(path)
-        with_cards = any(cards.iterdir())
+        with_cards = [c for c in cards if any(c.iterdir())]
         # The libraries' own notices are of what is in the card's (MathDx).
         for path in notices:
-            shutil.copy(path, (cards if with_cards else kernels) / path.name)
+            for folder in with_cards or [kernels]:
+                shutil.copy(path, folder / path.name)
         # What is compiled in from third_party (DUCC0, BSD-3-Clause, and
         # whatever the modules vendor) ships its notices.
         for notice in sorted((ROOT / "third_party").glob("*/*")):
@@ -143,9 +155,8 @@ def main() -> None:
                 word in notice.name for word in ("LICENSE", "NOTICE", "BSD")
             ):
                 name = f"LICENSE.{notice.parent.name}-{notice.name}"
-                shutil.copy(notice, kernels / name)
-                if with_cards:
-                    shutil.copy(notice, cards / name)
+                for folder in (kernels, *with_cards):
+                    shutil.copy(notice, folder / name)
         found = {p.name for p in kernels.glob(f"*{suffix}")}
         # Every module tools/build_modules.py builds must be there too.
         for stem in ("runtime", "kernels", "models", "nufft", "lines", *modules()):
@@ -157,8 +168,8 @@ def main() -> None:
             sys.exit(f"no rewrite_cpu{suffix} in {', '.join(map(str, args.libdirs))}")
 
         build(stage, args.target, args.out)
-        if with_cards:
-            build(cuda, args.target, args.out)
+        for folder in with_cards:
+            build(folder.parent.parent, args.target, args.out)
 
 
 if __name__ == "__main__":
