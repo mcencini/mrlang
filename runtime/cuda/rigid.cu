@@ -147,6 +147,16 @@ template <int R> __global__ void k_read(Read p, Batch b, cx *rows, Shape by) {
       residue[j] = p.residue[j0 + j];
     for (int t0 = 0; t0 < m; t0 += span) {
       const int some = m - t0 < span ? m - t0 : span;
+      // The map's values are asked for one step before they are used, so that
+      // waiting for them and working on the last ones go on together.
+      const auto ask = [&](int t, int s0, cx(&v)[EACH]) {
+#pragma unroll
+        for (int e = 0; e < EACH; ++e)
+          v[e] =
+              live && t < some && s0 + e < g ? map[int64_t((s0 + e) * m + t0 + t) * nx] : cx{0, 0};
+      };
+      cx next[EACH];
+      ask(0, 0, next);
       __syncthreads();
       for (int k = tid; k < ROWS * span; k += threads) {
         const int j = k / span, t = k % span;
@@ -168,11 +178,12 @@ template <int R> __global__ void k_read(Read p, Batch b, cx *rows, Shape by) {
           for (int r = 0; r < residues; ++r)
             folded[r * threads] = cx{0, 0};
         for (int s0 = 0; s0 < g; s0 += EACH) {
-          // All of the memory first, so that nothing waits for one value of it.
           cx v[EACH];
 #pragma unroll
           for (int e = 0; e < EACH; ++e)
-            v[e] = s0 + e < g ? map[int64_t((s0 + e) * m + t0 + t) * nx] : cx{0, 0};
+            v[e] = next[e];
+          const bool more = s0 + EACH < g;
+          ask(more ? t : t + 1, more ? s0 + EACH : 0, next);
 #pragma unroll
           for (int e = 0; e < EACH; ++e) {
             const int s = s0 + e;
@@ -259,6 +270,12 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
     fold[k] = p.fold[k];
   for (int64_t c = 0; c < b.coils; ++c) {
     const cx *row = rows + (c * b.held + b.first - b.base + i) * p.rows * nx + at.x;
+    // Asked for here, used at the end: the wait for the map is that for the rows.
+    const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x;
+    cx v[EACH];
+#pragma unroll
+    for (int e = 0; e < EACH; ++e)
+      v[e] = has[e] ? map[int64_t(s[e] * m + t0 + t[e]) * nx] : cx{0, 0};
     for (int64_t j0 = 0; j0 < p.rows; j0 += ROWS) {
       const int left = int(p.rows - j0 < ROWS ? p.rows - j0 : ROWS);
       __syncthreads();
@@ -283,11 +300,6 @@ __global__ void k_spread(Read p, Batch b, const cx *rows, cx *out, bool packed, 
     __syncthreads();
     if (!live)
       continue;
-    cx v[EACH];
-    const cx *map = p.maps + ((b.coil + c) * p.nz + z) * p.ny * nx + at.x;
-#pragma unroll
-    for (int e = 0; e < EACH; ++e)
-      v[e] = has[e] ? map[int64_t(s[e] * m + t0 + t[e]) * nx] : cx{0, 0};
 #pragma unroll
     for (int e = 0; e < EACH; ++e)
       if (has[e]) {
@@ -1028,7 +1040,8 @@ void move(const Move &m) {
   }
       SHEAR(0, 1)
       SHEAR(1, 1)
-      SHEAR(2, 1) SHEAR(0, 2) SHEAR(1, 2) SHEAR(2, 2)
+      SHEAR(2, 1)
+      SHEAR(0, 2) SHEAR(1, 2) SHEAR(2, 2)
 #undef SHEAR
           taken = true;
       continue;
