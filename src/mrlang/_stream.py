@@ -824,13 +824,16 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         key = (id(split), input_device, s, lock)
         if key in solve.choices:
             return solve.choices[key]
-    else:
-        # Outside a solve the plan of an operator is kept for a moment:
+    lasting = solve is None or solve.state < KEPT_FROM
+    if lasting:
+        # Outside a solve, and in a small one (the steps of a network are solves
+        # of one application each), the plan of an operator is kept for a moment:
         # asking the driver for free memory and working the plan out on
         # every application cost a 2-D SENSE normal on an RTX 4060 four to
         # seven times its own 0.3 ms.  A loop of applications reuses it; a
         # card that fills up meanwhile is seen at the next look.
-        kept_key = ("choice", input_device, s, lock)
+        state = 0 if solve is None else solve.state
+        kept_key = ("choice", input_device, s, lock, state)
         kept = split.cache.get(kept_key)
         now = time.monotonic()
         if kept is not None and now - kept[0] < RECHECK:
@@ -923,7 +926,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     )  # fmt: skip
     if solve is not None:
         solve.choices[key] = c
-    else:
+    if lasting:
         split.cache[kept_key] = (now, c)
     return c
 

@@ -1020,6 +1020,27 @@ def test_a_network_is_planned_once(name, monkeypatch):
     assert len(made) >= planned + 2
 
 
+def test_a_small_solve_takes_the_plan_there_is(monkeypatch):
+    """The steps of a network are solves of one product: the slabs of the operator are
+    not planned again for each, but for other settings, and for a large solve."""
+    A, b = problem("cpu", (16, 12))
+    split = _stream.find_split(A.N)
+
+    def chosen(vectors=3, **how):
+        with mr.memory(**how), _stream.reserve(b, vectors):
+            return _stream.choose(split, b.device)
+
+    monkeypatch.setattr(_stream, "RECHECK", 60.0)
+    first = chosen()
+    assert chosen() is first
+    assert chosen(vectors=4) is not first
+    assert chosen(budget="1G") is not first
+    many = 2 * _stream.KEPT_FROM / (b.numel() * b.element_size())
+    assert chosen(many) is not chosen(many)
+    monkeypatch.setattr(_stream, "RECHECK", 0.0)
+    assert chosen() is not first
+
+
 class Damped(torch.nn.Module):
     """A network that does not expand."""
 
