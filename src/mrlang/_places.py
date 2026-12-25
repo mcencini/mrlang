@@ -22,6 +22,7 @@ section IV; BART's users, who transform the readout and loop over it.
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import types
@@ -65,6 +66,19 @@ def _axes(prior) -> tuple[int, ...] | None:
     return (*getattr(prior, "axes", ()), *getattr(prior, "joint_axes", ()))
 
 
+def _weighed(prior, shape: Sequence[int]):
+    """A moved prior as it is to be on a few places of an image of ``shape``: the
+    weight of locally low rank follows the number of blocks, which stays that of the
+    whole image."""
+    from . import priors
+
+    if type(prior) is not priors.LocallyLowRank or torch.is_tensor(prior.weight):
+        return prior
+    few = copy.copy(prior)
+    few.scaled, few.weight = False, prior._grid(shape)[2]
+    return few
+
+
 def _apart(prior, rank: int) -> bool:
     """Whether a prior, moved, leaves the places along the first axis of an
     image of ``rank`` axes apart."""
@@ -76,6 +90,11 @@ def _apart(prior, rank: int) -> bool:
         denoiser = prior.denoiser
         known = isinstance(denoiser, Denoiser) and not denoiser._forward_hooks
         return known and prior._transform is None and denoiser._stacks(rank)
+    if type(prior) is priors.LocallyLowRank:
+        # Without joint axes every other one is, those places among them.
+        if prior.scaled or prior.joint_axes is None:
+            return False
+        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
     axes = _axes(prior)
     return axes is not None and all(a % rank for a in axes)
 
@@ -150,6 +169,7 @@ def plan(
     if flat is None or (real is not None and device.type != "cpu"):
         return None
     priors = [_layout.moved(p, flat.order) for p in priors]
+    priors = [_weighed(p, flat.image) for p in priors]
     if not all(p is not None and _apart(p, b.dim()) for p in priors):
         return None
     terms = [_turned(g, flat.order, b.shape) for g in terms]

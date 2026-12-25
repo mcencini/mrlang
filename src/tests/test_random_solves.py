@@ -79,7 +79,9 @@ def priors_of(r, shape, solver, scale):
             axes = some(1)
             how = {"randshift": r.random() < 0.5, "seed": r.randint(0, 9)}
             how |= {"block": r.choice([2, 3, 4]), "overlapping": r.random() < 0.3}
-            p = mr.priors.LocallyLowRank(axes, weight, **how)
+            left = [a for a in range(rank) if a not in {b % rank for b in axes}]
+            joint = some(1, left) if left and r.random() < 0.5 else None
+            p = mr.priors.LocallyLowRank(axes, weight, joint, **how)
         out.append(p)
     if all(isinstance(p, mr.priors.TotalVariation) for p in out):
         out.append(mr.priors.L2(0.1))  # what no difference and no sample sees
