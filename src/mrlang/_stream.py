@@ -842,7 +842,11 @@ def _line_volumes(split: Split, device: torch.device) -> int:
             return extension().fold_volumes(planes, inside, torch.get_num_threads())
         from ._counts import callback_volumes
 
-        return callback_volumes(_product(split.core))
+        one = callback_volumes(_product(split.core))
+        flat = all(len(getattr(f, "axes", ())) < 3 for f in plain)
+        if device.type == "cpu" and flat:  # an image each
+            return one * min(torch.get_num_threads(), split.count)
+        return one
     return split.cut.volumes(device.type == "cuda", torch.get_num_threads())
 
 
@@ -869,21 +873,30 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
 
 
 def _in_lines(split: Split, device: torch.device) -> bool:
-    """Whether a volume at its own size goes through the CPU's line kernel,
-    which puts all threads to work on one coil (160^3, rank 4, 6 coils as
-    kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s and 431 MiB a
-    coil at a time), or a regular pattern, whose kernel holds a few lines of it."""
-    if ("lines", device) not in split.cache:
+    """Whether the core goes through the CPU's line kernel, which walks the coils
+    itself: a volume at its own size, where all threads work on one coil (160^3,
+    rank 4, 6 coils as kernels, 4 cores: 0.65 s and 727 MiB in slabs of 4, 0.63 s
+    and 431 MiB a coil at a time), a regular pattern, whose kernel holds a few lines
+    of it, or flat images, of which each thread holds one.  Those the kernel leaves
+    to the plain one if few of them meet many threads."""
+    threads = torch.get_num_threads()
+    if ("lines", device, threads) not in split.cache:
+        from . import _host, _runtime
         from ._apply import _step
 
         plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+        alone = split.summed and not any(map(_is_native, plain))
         volume = any(len(getattr(f, "axes", ())) > 2 for f in plain)
         volume = volume or any(type(f).__name__ == "Fold" for f in plain)
-        step = None
-        if split.summed and volume and not any(map(_is_native, plain)):
-            step = _step(_product(split.core), device, torch.complex64)
-        split.cache["lines", device] = getattr(step and step.fn, "fused", False)
-    return split.cache["lines", device]
+        if alone and not volume:
+            op = _product(split.core)
+            alone = _runtime.line_kernel(op, device)
+            alone = alone and _host.lines(op, threads) != _host.plain(op, threads)
+        step = _step(_product(split.core), device, torch.complex64) if alone else None
+        split.cache["lines", device, threads] = getattr(
+            step and step.fn, "fused", False
+        )
+    return split.cache["lines", device, threads]
 
 
 def _one_kernel(split: Split, device: torch.device, plain: list) -> bool:

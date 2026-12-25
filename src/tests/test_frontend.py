@@ -3978,6 +3978,47 @@ def test_a_matrix_in_cpu_panels_takes_neighbours_together(
     _against_the_plain_way(op, made, image, g)
 
 
+@pytest.mark.parametrize("coils,items,rank", [(8, 1, 3), (3, 1, 1), (4, 3, 1)])
+def test_flat_images_of_all_threads_end_in_one_sum(coils, items, rank, tmp_path):
+    """Images at their own size, a coil a thread, add into one sum in the order
+    of the coils (lines.cuh, `planes_in_turn`): the same bits whatever the number
+    of threads, also more than there are cores, and those of the plain kernel up
+    to rounding."""
+    from mrlang import _choices, _runtime
+    from mrlang._apply import _memref
+    from mrlang._linop import resolved
+
+    _runtime.runtime("cpu")
+    g = torch.Generator().manual_seed(35)
+    shape = (70, 48)  # rows in three groups, the last one shorter
+
+    def real(shape, dtype, device):
+        return torch.randn(shape, dtype=dtype, generator=g)
+
+    op = _choices._items(coils, items, rank, shape, False, torch.device("cpu"), real)
+    made = _host_line_kernel(op, tmp_path, define=("MRLANG_LINES_LIBRARY",))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, operands = made
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    args = []
+    for v in map(resolved, operands):
+        args += _memref(v) if isinstance(v, torch.Tensor) else [ctypes_int(v)]
+    before, seen = torch.get_num_threads(), []
+    try:
+        for threads in (1, 2, 3, 4, 8, 4, 4):
+            torch.set_num_threads(threads)
+            y = torch.empty(op.oshape, dtype=torch.complex64)
+            if fn(*_memref(x), *args, *_memref(y)) == 0:
+                seen.append(y)
+    finally:
+        torch.set_num_threads(before)
+    assert len(seen) >= 4
+    assert all(torch.equal(seen[0], y) for y in seen)
+    want = op(x)
+    assert (seen[0] - want).norm() < 1e-6 * want.norm()
+
+
 def test_the_cpu_default_in_3d_is_the_convolution_in_panels():
     """In 3-D on the CPU the Toeplitz normal is the zero-filled convolution,
     run by the generated line kernels as panels (lines_cpu_*.so): the same

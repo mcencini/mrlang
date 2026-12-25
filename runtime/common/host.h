@@ -406,7 +406,7 @@ inline std::vector<Trip> apart(const Case &c, int64_t pieces, bool summed) {
   t.filled = {image * c.items};
   t.panels = true;
   std::vector<Trip> trips{std::move(t)};
-  if (summed && c.threads > 1) {
+  if (summed && !c.same && c.threads > 1) { // a sum for each thread
     const double out = COMPLEX * v * count * c.items;
     const double parts = double(std::min(c.threads, pieces) - 1);
     Trip sum;
@@ -474,12 +474,15 @@ inline std::vector<Trip> lines(const Operator &op, int64_t threads) {
     const std::pair<int64_t, bool> ways[] = {
         {c.items > 1 || c.coils == 1 ? c.items : 0, false}, {c.items * c.coils, true}};
     for (const auto &[pieces, summed] : ways) {
-      if (!pieces || own > double(OWN))
+      // At their own size also beyond a core's cache (lines.cuh, `planes_in_turn`).
+      if (!pieces || (!c.same && own > double(OWN)))
         continue;
       bool good = threads == 1
                       ? c.same
                       : 3 * pieces >= 2 * threads * ((pieces + threads - 1) / threads);
-      if (summed && c.items * v > 4 * between)
+      if (c.same && (summed || c.coils == 1)) // some threads may find none
+        good = 2 * pieces >= threads;
+      if (summed && !c.same && c.items * v > 4 * between)
         good = false;
       if (good)
         return apart(c, pieces, summed);

@@ -206,20 +206,21 @@ inline bool segments_in_cache(int64_t segments, int64_t points) {
 constexpr int64_t OWN = 5 * 512 * 1024;
 
 /// Whether a solve gains from having `places` flat problems in front of a volume
-/// (_layout.py): the planes of all its coefficients fit the cache of a core, there
-/// is work for every core, and the applications make up for turning the maps over
-/// once and the image there and back.
+/// (_layout.py): there is work for every core, and the applications make up for
+/// turning the maps over once and the image there and back.
 ///
 /// Measured on 4 cores, for a voxel of a coil: one application takes 6 ns as a
 /// volume and 2 as planes (192^3 with 8 coils; 7 and 2.2 at 256^3 with 4), and
-/// turning a volume over 4 to 5.
+/// turning a volume over 4 to 5.  Planes of all coefficients that no core's cache
+/// holds gain less, 5.0 against 2.6 at 320^2 and rank 4; CG with 8 iterations and 8
+/// coils: 16 x 320^2 3.0 to 1.4 s, 12 x 432 x 496 5.4 to 3.4 s, 386 and 320 MiB.
 inline bool turned(int64_t places, const Shape &plane, int64_t coils, int64_t count,
                    int64_t applications, int64_t threads) {
-  if (*std::min_element(plane.begin(), plane.end()) < 2 || COMPLEX * entries(plane) * count > OWN)
+  if (*std::min_element(plane.begin(), plane.end()) < 2)
     return false;
   if (threads > 1 && 3 * places < 2 * threads * ((places + threads - 1) / threads))
     return false;
-  const double each = 5.0, gain = 4.0;
+  const double each = 5.0, gain = COMPLEX * entries(plane) * count > OWN ? 2.0 : 4.0;
   return applications * gain * coils * count > each * (coils + 3 * count);
 }
 

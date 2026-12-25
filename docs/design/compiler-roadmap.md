@@ -746,6 +746,24 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    | ADMM, L1 joint over time, Cartesian, 10 x 128^3 | 3.05 s, 800 MiB | 1.45 s, 640 MiB |
    | ADMM, L1 joint over time, radial, 12 x 96^3 | 4.29 s, 486 MiB | 4.00 s, 351 MiB |
 
+11. **Every flat image at its own size, a coil a thread, into one sum**
+   (`planes_in_turn` in lines.cuh, 2026-12-25).  A thread took whole images only
+   while they fit a core's cache, and kept a sum of its own.  Now all add into one
+   sum, 32 rows at a time in the order of the coils, so that the answer is that of
+   one thread to the last bit and no sum is copied.  The other way for these, the
+   plain kernel, holds an image for every coil it takes and goes over the memory
+   between its steps.  So the size no longer matters, uneven numbers of coils go
+   this way too, and 32 coils are no longer cut into slabs of five.  Four cores
+   (AVX-512), 4 coefficients, ms before / now: 320^2, 8 coils 21 / 10; 512^2, 8
+   coils 108 / 38, 5 coils 72 / 31, 2 coils 18.5 / 16.5; 320^2, 32 coils 73 / 30;
+   one image of 640^2, 8 coils 22 / 12.  Between the passes 512^2 with 8 coils holds
+   33 MiB; with a sum for each thread it was 58.  One coil alone stays with the plain
+   kernel.
+   `_cost.turned` puts the readout in front for large planes as well: CG, 8
+   iterations, 8 coils, 4 coefficients, 16 x 320^2 2220 to 1130 ms, 246 / 250 MiB;
+   12 x 432 x 496 5.4 to 3.4 s, 386 / 320 MiB; ADMM with TV, 16 x 320^2, 4 coils,
+   3 iterations 4.8 to 2.7 s, 322 / 325 MiB.
+
 30 products, 4 cores, two runs each; a wavelet or differences in the plane:
 
 | solve | whole: s, MiB | 16 places at a time |

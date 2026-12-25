@@ -2445,7 +2445,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "#ifdef MRLANG_LINES_LIBRARY\n"
          << "\tconst bool same = (r.n[0] == r.P[0]) && (r.n[1] == r.P[1]);\n\n";
       if (apart)
-        os << "\tif (side_by_side(items, A * count, same)) {\n\n\t\tflat = same;\n"
+        os << "\tif (side_by_side(items, same ? 0 : A * count, same) || (same && (coils == 1) && worth_turns(items))) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items, A * count, dst, 0, false, [&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\tbool ok = true;\n\n\t\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
            << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\t}\n\n";
@@ -2477,11 +2477,19 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
            << "\t\tok = seen(dst, first, second, images.data(), f, 0, coils);\n\n"
            << "\treturn ok ? 0 : 4;\n";
-      else if (coils || !apart)
+      else if (coils || !apart) {
+        // Into one sum, a coil after the other at every place.  (The segments of
+        // one image add several volumes of a coil into the same places.)
+        if (!model && !spread)
+          os << "\tif (same && worth_turns(items * coils)) {\n\n\t\tflat = true;\n"
+             << "\t\treturn planes_in_turn(items, coils, count, r.n[0], A * count, "
+             << "[&](size_t i, cplx* at) {\n\n"
+             << "\t\t\treturn one(r, dst, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n\t}\n\n";
         os << "\tif (side_by_side(items * coils, A * count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
            << "\t\treturn planes_apart(items * coils, A * count, dst, " << out << ", true, "
            << "[&](size_t i, cplx* to, cplx* at) {\n\n"
            << "\t\t\treturn one(r, to, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n\t}\n";
+      }
       // The plain kernel is the faster one for a plane no core can hold.
       if (!model)
         os << "\n\tif (same)\n\t\treturn 1;\n";
