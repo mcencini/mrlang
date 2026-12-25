@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "../cuda/lines/planes.h"
 #include "cost.h"
 
 namespace mrlang::counts {
@@ -177,6 +178,7 @@ struct Pass {
   bool apart = false;   // its lines do not lie along the innermost axis at all
   double points = 0;    // products between the transforms: maps, function, matrix
   double folds = 0; // points a fold's kernel takes the time of at the least
+  bool meanwhile = false; // read and written while the transforms are at work
 };
 
 /// Voxels below which the one pass of a fold does not fill a card: at 5 x 136 x 156
@@ -192,27 +194,7 @@ constexpr double ACROSS = 8;
 
 inline double log2(int64_t n) { return std::log2(double(std::max<int64_t>(n, 2))); }
 
-/// What a line kernel's transform of length `n` costs a point, in steps of a radix of
-/// two (runtime/cuda/lines/transform.h): log2 of its power of two, and for each stage
-/// of an odd factor m the m multiply-adds and the twiddle's four, where a step of two
-/// takes about four.
-inline double steps(int64_t n) {
-  const int64_t odd = n / (n & -n);
-  const double twos = std::log2(double(n / odd));
-  if (odd == 1)
-    return std::max(twos, 1.0);
-  int64_t outer = odd;
-  if (odd > 25) // MRLANG_LINES_ONCE
-    for (int64_t a = 3; a < 32; a += 2)
-      if (odd % a == 0 && odd <= a * a) {
-        outer = a;
-        break;
-      }
-  double all = (outer + 4) / 4.0;
-  if (outer != odd)
-    all += (odd / outer + 4) / 4.0;
-  return twos + all;
-}
+using planes::steps;
 
 /// The passes of the plain kernel, each one call for all there is.
 inline std::vector<Pass> plain(const Operator &op) {
@@ -313,6 +295,18 @@ inline int64_t volumes(const Operator &op) {
   return std::max<int64_t>(all / mixed, 1);
 }
 
+/// The launches of a pass over flat images whose first axis has so many places by then:
+/// neighbours go together, slices and frames, then coils (lines.cuh, `together`).
+inline int64_t launches(const Operator &op, int64_t places) {
+  const int64_t all = volumes(op);
+  const size_t held = size_t(places * op.image().back() * (entries(op.long_shape()) /
+                             (all * op.long_shape().back() * op.long_shape().end()[-2])));
+  const size_t coils = std::max<int64_t>(op.long_shape().front(), 1);
+  const size_t items = std::max<size_t>(size_t(all) / coils, 1);
+  const size_t some = planes::together(held, items), of = planes::together(held * some, coils);
+  return int64_t((items + some - 1) / some * ((coils + of - 1) / of));
+}
+
 /// The passes of the generated line kernel, a volume at a time.
 inline std::vector<Pass> lines(const Operator &op) {
   if (const auto one = folded(op))
@@ -391,13 +385,75 @@ inline std::vector<Pass> lines(const Operator &op) {
     const Row &r = found[i];
     Pass p;
     const auto inside = int64_t(COMPLEX * std::max(r.in, r.out)) / all;
-    p.calls = all * (i > 0 && i < outer ? cost::inner_slabs(inside) : 1);
+    p.calls = op.spatial == 2 ? launches(op, op.long_shape().end()[-2])
+                              : all * (i > 0 && i < outer ? cost::inner_slabs(inside) : 1);
     p.moved = COMPLEX * (r.in + r.out) + r.beside;
     p.work = r.work;
     p.flight = (COMPLEX * std::max(r.in, r.out) + r.beside) / p.calls;
     p.points = r.products;
     passes.push_back(p);
   }
+  return passes;
+}
+
+/// What a processor of a card does in a kernel that keeps a plane in the cache, beside
+/// what it does in a pass of a line kernel (A40: 9.7e9 of 1.31e10 steps x points a second).
+constexpr double IN_PLANES = 0.74;
+/// Shared memory a processor gives its blocks (fitted.h; more on some cards).
+constexpr size_t SHARED = 100 << 10;
+
+/// The one pass of a flat normal operator whose slices stay in the cache of a card with so
+/// many processors (runtime/cuda/lines/plane.cuh), if that is how it runs: `lines` are its
+/// passes otherwise.
+///
+/// A coil of the slices under way takes as long as two launches, 11 us on an A40, beside the
+/// transforms of a block.  A fit to eight cases, 192^2 to 512^2 with 1 and 4 coefficients,
+/// within 20 %, ms: 256 x 256^2, 8 coils 10.9 for 10.0, zero-filled 128 x 192^2 6.5 and 6.4.  It
+/// does not say what the 11 us are.  Not the two meetings of the blocks: with two or three
+/// coils between them 192 x 192^2 took 7 and 16 % more, as their half-done planes, 3.4 MiB,
+/// no longer stay in the cache beside the maps that are read meanwhile.
+inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &lines,
+                                 int64_t processors) {
+  if (processors <= 0 || op.spatial != 2 || lines.size() != 3)
+    return {};
+  const Link *first = nullptr;
+  double points = 0, beside = 0;
+  for (const Link &s : op.chain) {
+    if (s.transform && !first)
+      first = &s;
+    points += s.products;
+    beside += s.beside;
+  }
+  const Shape &image = op.image(), &wide = first->in;
+  if (image.size() < 2 || first->axes.size() != 2)
+    return {};
+  const int64_t n0 = image[image.size() - 2], n1 = image.back();
+  const int64_t P0 = wide[wide.size() - 2], P1 = wide.back();
+  int64_t count = 1;
+  for (const Factor &f : op.factors)
+    if (f.kind == Kind::Matrix)
+      count = std::max(count, f.in.at(f.axis()));
+  const int64_t items = entries(image) / (n0 * n1 * count);
+  const int64_t coils = entries(wide) / (P0 * P1 * count * items);
+  if (items * coils < 2)
+    return {};
+  const planes::Slices s{size_t(n0), size_t(n1), size_t(P0), size_t(P1), size_t(count), size_t(items)};
+  const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
+  if (!a)
+    return {};
+  Pass p;
+  p.meanwhile = true;
+  p.moved = 2 * COMPLEX * double(entries(image)) + beside;
+  p.calls = 2 * int64_t(a.rounds) * coils;
+  p.work = double(a.rounds * coils) * a.each * double(processors) / IN_PLANES * (a.pairs ? 2 : 1);
+  return p;
+}
+
+/// The passes of the line kernel on a card with so many processors.
+inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
+  std::vector<Pass> passes = lines(op);
+  if (const auto one = plane(op, passes, processors))
+    return {*one};
   return passes;
 }
 

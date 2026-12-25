@@ -29,10 +29,12 @@ def spread(*shape, dtype=torch.complex64):
     return torch.ones((), dtype=dtype).expand(shape)
 
 
-def cartesian(coils, *n):
+def cartesian(coils, *n, over=3):
+    """Transformed ``over`` the last axes, a pattern for all images in front."""
     shape = (coils, *n)
-    C, F = Coils(spread(*shape), n), FFT(shape, axes=range(1, 1 + len(n)))
-    S = Sampling(spread(*n, dtype=torch.float32), shape)
+    first = max(1, 1 + len(n) - over)
+    C, F = Coils(spread(*shape), n), FFT(shape, axes=range(first, 1 + len(n)))
+    S = Sampling(spread(*shape[first:], dtype=torch.float32), shape)
     return _Compose([C.H, F.H, S.H, S, F, C])
 
 
@@ -454,6 +456,29 @@ def test_what_runs_inside_the_library_transform(monkeypatch):
         assert len(passes) == (4 if alone else 6)
 
 
+def test_slices_in_the_cards_cache_as_timed():
+    """A40, ms: passes and planes, all coils in one call (bench/plane_in_cache).  The
+    formula of the passes was fitted to other encodings."""
+    raw = _choices.MACHINES["NVIDIA A40"]
+    m = _choices._reached(raw, "cuda")
+    timed = {
+        (8, 256, 256): (19.2, 10.9),
+        (8, 192, 192): (8.2, 4.6),
+        (32, 256, 256): (76.0, 42.8),
+    }
+    for (coils, items, n), (passes, planes) in timed.items():
+        op = cartesian(coils, items, n, n, over=2)
+        many = _counts.lines(op)
+        (one,) = _counts.lines(op, int(raw.processors))
+        assert len(many) == 3 and one.meanwhile
+        assert abs(1e3 * _choices.seconds(many, m) / passes - 1) < 0.25
+        assert abs(1e3 * _choices.seconds([one], m) / planes - 1) < 0.25
+        ways, numbers = ("plain", "lines", "callbacks"), _choices._numbers(m)
+        counted = _counts.counted(op)
+        took = {w: counted.on_card(_counts.way(op, w), numbers) for w in ways}
+        assert min(took, key=took.get) == "lines"
+
+
 def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
     """Inside the library's transform the coils and coefficients take turns
     in one volume: the planner neither cuts them into slabs nor counts
@@ -471,7 +496,7 @@ def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
     monkeypatch.setattr(_stream, "_device", lambda d: device)
     monkeypatch.setattr(_runtime, "release_scratch", lambda device=None: 0)
     monkeypatch.setattr(type(split), "weights", [])
-    monkeypatch.setattr(_stream, "_inside", lambda split, device: True)
+    monkeypatch.setattr(_stream, "_in_one", lambda split, device: True)
     monkeypatch.setattr(_stream, "free_memory", lambda _: 20 * volume)
     choice = _stream.choose(split, device, lock=False)
     assert choice.slab == coils and choice.slabs == 1

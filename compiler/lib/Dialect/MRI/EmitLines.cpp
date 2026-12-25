@@ -2061,6 +2061,20 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     }
+    // The same in two steps, for a sum that stays in shared memory until the last
+    // coil (plane.cuh).
+    const bool cached = d == 2 && !model && !spread;
+    if (cached) {
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tMRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+      handed();
+      each(L, apply1);
+      os << "\t\treturn cscale(v, r.scale);\n\t}\n"
+         << "\tMRLANG_DEVICE double whole(size_t g, cplx v) const\n\t{\n"
+         << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
+         << "\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : 0.;\n\n"
+         << "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n#endif\n";
+    }
     os << "};\n\n";
 
     // What the callbacks are told of all that (callbacks.cuh).
@@ -2185,6 +2199,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
           os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << ");\n";
         });
       };
+      const std::string matrix = !rows              ? ""
+                                 : at >= 0          ? ", r.kept"
+                                 : (inside || pair) ? ", r.entry"
+                                                    : ", (size_t)r.P[0] * r.P[1]";
       os << "#ifdef MRLANG_LINES_MANY\nstruct Many {\n\n"
          << "\tRun a, b, f, c; /* the first image, and one coefficient, item and coil on */\n"
          << "\tunsigned count, items;\n\n"
@@ -2194,11 +2212,17 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       steps("b", "kb");
       steps("f", "kf");
       steps("c", "kc");
-      os << "\t\treturn q;\n\t}\n};\n\n"
+      os << "\t\treturn q;\n\t}\n";
+      if (cached)
+        os << "\n\tMRLANG_DEVICE static In in(const Run& r) { return In{ r, nullptr }; }\n"
+           << "\tMRLANG_DEVICE static Mid mid(const Run& r) { return Mid{ r" << matrix << " }; }\n"
+           << "\tMRLANG_DEVICE static Out out(const Run& r) { return Out{ r, nullptr }; }\n"
+           << "\tstatic constexpr bool rows = " << (rows ? "true" : "false") << ";\n";
+      os << "};\n\n"
          << "struct Ins {\n\tMany m;\n\tMRLANG_DEVICE In item(size_t i) const { const Run q = m.at(i); return In{ q, q.buf[0] }; }\n};\n\n"
          << "struct Outs {\n\tMany m;\n\tMRLANG_DEVICE Out item(size_t i) const { const Run q = m.at(i); return Out{ q, q.buf[0] }; }\n};\n\n"
          << "struct Mids {\n\tMany m;\n\tMRLANG_DEVICE Mid item(size_t i) const { const Run r = m.at(i * m.count); return Mid{ r"
-         << (!rows ? "" : at >= 0 ? ", r.kept" : (inside || pair) ? ", r.entry" : ", (size_t)r.P[0] * r.P[1]")
+         << matrix
          << " }; }\n};\n\n"
          << "bool ins(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
          << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", (unsigned)r.n[0], r.P[0] };\n"
@@ -2331,6 +2355,39 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     else
       os << "\tconst unsigned zs = r.P[0];\n\tconst size_t Bs = B;\n";
     os << "\tr.z0 = 0;\n\tr.zs = zs;\n";
+    if (cached) {
+      // Slices kept in the card's cache (plane.cuh), before anything is allocated.
+      const std::string place = inside ? "(b * items + f) * V" : "(f * count + b) * V";
+      os << "#if defined(MRLANG_LINES_MANY) && defined(__CUDACC__)\n\t{\n"
+         << "\t\tr.scale = 1.f / (float)W;\n\t\tr.count = (unsigned)count;\n\t\tr.adds = keeps();\n\n"
+         << "\t\tEnds* const ends = asked();\n"
+         << "\t\tconst bool solves = (nullptr != ends) && ((size_t)ends->size == V * count * items);\n\n"
+         << "\t\tauto image = [&](size_t f, size_t c, size_t b) {\n\n\t\t\tRun q = r;\n\n"
+         << "\t\t\tq.src = (const cplx*)a" << in << " + o" << in << " + " << place << ";\n"
+         << "\t\t\tq.dst = (cplx*)a" << out << " + o" << out << " + " << place << ";\n"
+         << "\t\t\tq.buf[0] = q.buf[1] = nullptr;\n";
+      seen.clear();
+      for (ArrayRef<Pointwise> ps : {ArrayRef<Pointwise>(R), ArrayRef<Pointwise>(M), ArrayRef<Pointwise>(L)})
+        each(ps, [&](const Pointwise &p) {
+          if (!llvm::is_contained(seen, p.arg)) {
+            seen.push_back(p.arg);
+            point(p, true, "\t\t\tq");
+          }
+        });
+      if (rows)
+        os << "\t\t\tq.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg << " + o" << K.arg
+           << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string()) << ";\n";
+      if (inside || pair)
+        os << "\t\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
+      os << "\t\t\tq.last = last_of(solves ? ends : nullptr, c + 1 == coils, " << place << ");\n\t\t\treturn q;\n\t\t};\n\n"
+         << "\t\tauto from = [&](size_t c) {\n\n"
+         << "\t\t\tconst Run a = image(0, c, 0);\n\n"
+         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items };\n\t\t};\n\n"
+         << "\t\tif (pass_planes_cached(from(0), from(coils - 1), r.n[0], r.n[1], r.len[0], r.len[1], "
+         << (centred ? 1 : 0) << ", count, items, coils, s)) {\n\n"
+         << "\t\t\tasked() = nullptr;\n\n\t\t\tif (solves)\n\t\t\t\tends->done = 1;\n\n"
+         << "\t\t\treturn 0;\n\t\t}\n\t}\n#endif\n";
+    }
     if (many)
       os << "#ifdef MRLANG_LINES_MANY\n"
          << "\tconst size_t G = together(A * count, items), C = together(A * count * G, coils);\n"

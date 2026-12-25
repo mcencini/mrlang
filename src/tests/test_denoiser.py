@@ -1181,8 +1181,12 @@ def test_blocks_go_back_where_they_take_the_headroom(monkeypatch):
     now, emptied = {}, []
     cuda, mib = torch.cuda, 1 << 20
     monkeypatch.setattr(cuda, "mem_get_info", lambda d: (now["free"] * mib, 0))
-    monkeypatch.setattr(cuda, "memory_reserved", lambda d: now["pool"] * mib)
-    monkeypatch.setattr(cuda, "memory_allocated", lambda d: now["held"] * mib)
+
+    def stats(_):
+        kinds = {"reserved_bytes": now["pool"], "allocated_bytes": now["held"]}
+        return {k: {"all": {"current": n * mib}} for k, n in kinds.items()}
+
+    monkeypatch.setattr(cuda, "memory_stats_as_nested_dict", stats)
     monkeypatch.setattr(cuda, "empty_cache", lambda: emptied.append(dict(now)))
     with mr.memory(headroom=0.2):
         for free, pool, held, back in (

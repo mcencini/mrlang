@@ -71,23 +71,25 @@ __device__ __forceinline__ void collect(double *slope, double part) {
 /// it the gradient, zero where the block does not give the result.
 struct Columns {
   const Problem &p;
-  const int64_t *start, *rows;
+  const Corner &from;
+  const int64_t *rows;
   const cx *base, *along;
   cx *held;
   int k, n, wide;
-  __device__ __forceinline__ Columns(const Problem &p, const int64_t *start, const int64_t *rows,
-                                     int64_t at, const Work<float> &w)
-      : p(p), start(start), rows(rows), base(p.data + at), along(p.along ? p.along + at : nullptr),
-        held(w.V), k(p.k), n((p.k + 1) & ~1), wide(p.along ? n / 2 : n) {}
+  __device__ __forceinline__ Columns(const Problem &p, const Corner &from, const int64_t *rows,
+                                     const Work<float> &w)
+      : p(p), from(from), rows(rows), base(p.data + from.at),
+        along(p.along ? p.along + from.at : nullptr), held(w.V), k(p.k), n((p.k + 1) & ~1),
+        wide(p.along ? n / 2 : n) {}
 
   __device__ __forceinline__ const cx *x(int i) const { return held + i * n; }
   __device__ __forceinline__ const cx *d(int i) const { return held + i * n + wide; }
   __device__ __forceinline__ bool given(int i, int v) const {
-    return inside(p, start, p.by_joint ? v : i);
+    return inside(p, from, p.by_joint ? v : i);
   }
   __device__ __forceinline__ void load(const Threads &team, int v, int count) const {
     team.each(k, count, [&](int i, int c) {
-      const int64_t o = far(p, start, v + c) + rows[i];
+      const int64_t o = far(p, from, v + c) + rows[i];
       held[i * n + c] = base[o];
       if (along)
         held[i * n + wide + c] = given(i, v + c) ? along[o] : cx{0.f, 0.f};
@@ -132,7 +134,7 @@ __device__ __forceinline__ void apply(const Threads &team, const Columns &M, int
                                       const cx *Q) {
   const Problem &p = M.p;
   const int k = M.k, n = M.n;
-  const bool adds = Q && p.extended && M.start;
+  const bool adds = Q && p.extended && M.from.around;
   // `others`: what a derivative adds to entries that other blocks give, or this one
   // elsewhere, once those have their own result.
   const auto deliver_all = [&](int v, int count, bool others) {
@@ -145,7 +147,7 @@ __device__ __forceinline__ void apply(const Threads &team, const Columns &M, int
         sum = sum +
               (Q ? S[i * n + j] * M.held[j * n + M.wide + c] + Q[i * n + j] * x : S[i * n + j] * x);
       }
-      const int64_t at = M.base - p.data + far(p, M.start, v + c) + M.rows[i];
+      const int64_t at = M.base - p.data + far(p, M.from, v + c) + M.rows[i];
       if (others) {
         atomicAdd(&p.along[at].x, sum.x);
         atomicAdd(&p.along[at].y, sum.y);
@@ -169,7 +171,7 @@ __device__ __forceinline__ void apply(const Threads &team, const Columns &M, int
 /// `along`, also Q = D M^H + M D^H.
 template <int K, bool ALONG = false>
 __device__ __forceinline__ void
-gram_by_voxels(const Threads &team, const Problem &p, const int64_t *start, const int64_t *rows,
+gram_by_voxels(const Threads &team, const Problem &p, const Corner &from, const int64_t *rows,
                const cx *base, const cx *along, int l, const Work<float> &w) {
   constexpr int N = (K + 1) & ~1, WARPS = ALONG ? 2 : 4, FIELDS = ALONG ? 2 : 1;
   constexpr int ENTRIES = FIELDS * K * K;
@@ -181,9 +183,9 @@ gram_by_voxels(const Threads &team, const Problem &p, const int64_t *start, cons
       to[j * K + i] += a.y;
   };
   team.each(l, [&](int v) {
-    const int64_t o = far(p, start, v);
+    const int64_t o = far(p, from, v);
     cx x[K], d[K];
-    const bool given = !ALONG || inside(p, start, v);
+    const bool given = !ALONG || inside(p, from, v);
     EVERY(i, 0, K) {
       x[i] = base[o + rows[i]];
       if (ALONG)
@@ -231,25 +233,24 @@ __device__ __forceinline__ double derive_block(const Problem &p, int64_t b, int6
                                                const Work<float> &w) {
   const Threads team;
   const int k = K ? K : p.k, n = (k + 1) & ~1, l = int(p.by_joint ? p.voxels : p.joint);
-  int64_t corner_[MAX_AXES], at;
-  const int64_t *start = corner(p, b, at, corner_) ? corner_ : nullptr;
-  cx *const base = p.data + at, *const along = p.along + at, *const Q = third(w);
+  const Corner from = corner(p, b);
+  cx *const base = p.data + from.at, *const along = p.along + from.at, *const Q = third(w);
   double slope = 0.;
-  team.each(k, [&](int i) { rows[i] = near(p, start, i); });
+  team.each(k, [&](int i) { rows[i] = near(p, from, i); });
   team.sync();
   if constexpr (K > 0)
-    gram_by_voxels<K, true>(team, p, start, rows, base, along, l, w);
+    gram_by_voxels<K, true>(team, p, from, rows, base, along, l, w);
   else
-    gram_by_entries(team, Columns(p, start, rows, at, w), l, w.G, Q);
+    gram_by_entries(team, Columns(p, from, rows, w), l, w.G, Q);
   derivative(team, k, p.t, w, Q, [&](int, float part) { slope += part; });
   if constexpr (K == 0) {
-    apply(team, Columns(p, start, rows, at, w), l, w.G, Q);
+    apply(team, Columns(p, from, rows, w), l, w.G, Q);
     return slope;
   }
   // K joint entries, columns of voxels.
   team.each(l, [&](int v) {
-    const int64_t o = far(p, start, v);
-    if (!inside(p, start, v))
+    const int64_t o = far(p, from, v);
+    if (!inside(p, from, v))
       return;
     cx x[K + 1], d[K + 1];
     EVERY(i, 0, K) {
@@ -263,12 +264,12 @@ __device__ __forceinline__ double derive_block(const Problem &p, int64_t b, int6
       deliver(p, base + o + rows[i], sum);
     }
   });
-  if (p.extended && start) { // added to voxels that other blocks give
+  if (p.extended && from.around) { // added to voxels that other blocks give
     team.sync();
     team.each(l, [&](int v) {
-      if (inside(p, start, v))
+      if (inside(p, from, v))
         return;
-      const int64_t o = far(p, start, v);
+      const int64_t o = far(p, from, v);
       EVERY(i, 0, K) {
         cx sum{0.f, 0.f};
         EVERY(j, 0, K)
@@ -298,23 +299,22 @@ __device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_
   const Threads team;
   const int k = K ? K : p.k, n = (k + 1) & ~1;
   const int l = int(p.by_joint ? p.voxels : p.joint);
-  int64_t corner_[MAX_AXES], at;
-  const int64_t *start = corner(p, b, at, corner_) ? corner_ : nullptr;
-  cx *const base = p.data + at;
+  const Corner from = corner(p, b);
+  cx *const base = p.data + from.at;
 
-  team.each(k, [&](int i) { rows[i] = near(p, start, i); });
+  team.each(k, [&](int i) { rows[i] = near(p, from, i); });
   team.sync();
   if constexpr (K > 0)
-    gram_by_voxels<K>(team, p, start, rows, base, nullptr, l, w);
+    gram_by_voxels<K>(team, p, from, rows, base, nullptr, l, w);
   else
-    gram_by_entries(team, Columns(p, start, rows, at, w), l, w.G, nullptr);
+    gram_by_entries(team, Columns(p, from, rows, w), l, w.G, nullptr);
   shrinkage(team, k, p.t, w);
   if constexpr (K == 0)
-    return apply(team, Columns(p, start, rows, at, w), l, w.G, nullptr);
+    return apply(team, Columns(p, from, rows, w), l, w.G, nullptr);
   team.each(l, [&](int v) {
-    if (!inside(p, start, v))
+    if (!inside(p, from, v))
       return;
-    cx *const column = base + far(p, start, v);
+    cx *const column = base + far(p, from, v);
     cx x[K + 1];
     EVERY(i, 0, K)
       x[i] = column[rows[i]];

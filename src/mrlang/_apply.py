@@ -534,7 +534,11 @@ def _run(
     ``out`` where the last kernel can do that; otherwise it comes back as an
     array of its own and ``out`` is as it was."""
     kind = x.device.type
-    given = x
+    if (again := op._kept.get("again")) is not None:
+        y = _repeated(*again, x, out, spend, add)
+        if y is not None:
+            return y
+    asked, given = op, x
     # PyTorch conjugates lazily: kernels read what is in memory.
     x = x.resolve_conj().resolve_neg()
     # Single precision unless the data is double: double is an opt-in.
@@ -594,8 +598,32 @@ def _run(
         launch = _launch(plan, x.device, dtype, held)
         if not held:
             plan.launch = launch
+    if plan.launch is not None and dtype == torch.complex64:
+        split = None if op.__dict__.get("_whole") else _stream.find_split(op)
+        asked._kept["again"] = plan.launch, split, x.device
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
+        return launch.run(x, out, spend, add and out is not None)
+
+
+def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
+    """What ``_run`` does for an operator whose kernels ran whole before, a term of a
+    sum or an image of a series: without looking for them again, which took a frame of
+    50 longer than its kernels.  None: the long way."""
+    if (
+        x.dtype != torch.complex64
+        or x.device != device
+        or not x.is_contiguous()
+        or x.is_conj()
+        or x.is_neg()
+        or (split is not None and not _stream.choose(split, device).whole)
+    ):
+        return None
+    if out is not None and (out.dtype != x.dtype or out.device != device):
+        out = None
+    if device.type != "cuda" or _call.current_card() == device.index:
+        return launch.run(x, out, spend, add and out is not None)
+    with torch.cuda.device(device):
         return launch.run(x, out, spend, add and out is not None)
 
 
@@ -796,12 +824,13 @@ def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
             raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
         return _each(op, x)
     ready = "ready" in op._kept
-    alive = not ready and live(op)
+    alive = not ready and "still" not in op._kept and live(op)
     if alive and torch.is_grad_enabled():
         return apply_live(op, x)
     if followed:
         return _Followed.apply(x, op)
     y = _Apply.apply(x, op)
     if not ready and not alive:
+        op._kept["still"] = True  # no derivative reaches its parts: asked once
         _keep_ready(op, x.device)
     return y

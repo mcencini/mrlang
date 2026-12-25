@@ -1035,6 +1035,8 @@ def test_each_prior_has_a_rho_that_fits_it():
     A = mr.Sense(maps, mask=(torch.rand(24, 1, generator=g) < 0.6).float())
     x = torch.zeros(24, 20, dtype=torch.complex64)
     x[6:18, 5:15] = 1 + 0.5j
+    # Without noise, rounding decides which differences are zero, and so the gradient.
+    x += 0.1 * torch.randn(24, 20, dtype=torch.complex64, generator=g)
     b = A.H(A(x)) / 4
 
     def solve(w1, w2, **how):
@@ -1057,7 +1059,7 @@ def test_each_prior_has_a_rho_that_fits_it():
         weights = [torch.tensor(w, requires_grad=True) for w in (0.03, 1e-3)]
         solve(*weights, iters=800, **how).abs().square().sum().backward()
         grads.append([float(w.grad) for w in weights])
-    assert grads[0] == pytest.approx(grads[1], rel=0.02)
+    assert grads[0] == pytest.approx(grads[1], rel=1e-3)
 
 
 def test_the_size_of_an_image_that_one_step_does_not_find():

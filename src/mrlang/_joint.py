@@ -24,6 +24,7 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import _Block, hstack
+from ._apply import _run
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._precond import Voxelwise, WithinVoxels
@@ -593,9 +594,13 @@ class FrameByFrame:
             and large
         )
 
-    def step(self, x: torch.Tensor):
+    def step(self, x: torch.Tensor, about: bool = False):
         """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the
-        model's derivative is not a matrix per voxel."""
+        model's derivative is not a matrix per voxel.  ``about``: the first with
+        ``J^H E^H E J x`` added.
+
+        The coils enter linearly, so ``F(x) = J c`` for ``c`` the coils of ``x``
+        without its maps, and ``F(x) - J x`` is ``J`` of its maps, negated."""
         model, s, made = self.G.model, None, None
         if self.by_formula():
             made = model._made_of(x[: self.G.maps])
@@ -604,7 +609,7 @@ class FrameByFrame:
             images = model._halves(p)
             if images is not None:
                 normal = _CoilByCoil(self, x, images[0], images[0].w, images[1])
-                gradient = normal.gradient(self.y)
+                gradient = normal.gradient(self.y, x if about else None)
                 images[0].round()
                 return gradient, normal
         if made is not None:
@@ -621,37 +626,41 @@ class FrameByFrame:
                 return None
         if self.each_coil():
             normal = _CoilByCoil(self, x, s, w, real)
-            return normal.gradient(self.y), normal
+            return normal.gradient(self.y, x if about else None), normal
         S = self.G.smooth(self.G.coefficients(x))
         normal = _FramedNormal(self, S, s, w, real)
         out = torch.zeros(self.wide, dtype=p.dtype, device=p.device)
-        if self.few is not None:
+
+        def images_of() -> torch.Tensor:
+            """What ``J`` takes to the images, or to what they are beyond ``J x``."""
             z = torch.zeros_like(out)
-            z[normal.maps :] = S
+            if about:
+                z[: normal.maps] = -real(p.contiguous())
+            else:
+                z[normal.maps :] = S
+            return z
+
+        if self.few is not None:
+            z = images_of()
             d = z.new_empty((len(self.terms), self.G.coils, self.few.samples))
             self.few.encode(normal.seen_all(), z, d, True, False)
             y = self.y.transpose(0, 1).reshape(d.shape)
-            # A step from no maps to the maps themselves is the images.
             d.mul_(-self.few.tables["energy"][:, None])
             d.addcmul_(self.few.weights[:, None].conj(), y)
             self.few.encode(normal.seen_all(), d, out, False, True)
             return normal.after(out, None), normal
         if normal.fused is not None:
-            # A step from no maps to the maps themselves is the images.
-            z = torch.zeros_like(out)
-            z[normal.maps :] = S
-            out -= normal.fused(z)
+            out -= normal.fused(images_of())
             for t, (a, A) in enumerate(self.terms):
                 r = A.H(self.y[:, t].contiguous()).mul_(a)
                 normal.pass_(t, 1, 1.0, True, r, out)
             return normal.after(out, None), normal
         for t, count, scale, N in self.groups():
             apart = isinstance(N, list)
-            if s is not None and not apart:
+            if s is not None and not apart and not about:
                 images = S[:, None] * s[t : t + count]
-            else:  # a step from no maps to the maps themselves is the images
-                z = torch.zeros_like(out)
-                z[normal.maps :] = S
+            else:
+                z = images_of()
                 shape = (count, len(S)) if apart else (len(S), count)
                 images = p.new_empty((*shape, *S.shape[1:]))
                 normal.pass_(t, count, 1.0, False, z, images, apart)
@@ -892,13 +901,18 @@ class _FramedNormal(LinearOperator):
 
 
 class _CoilByCoil(LinearOperator):
-    """``J^H E^H E J`` of :class:`FrameByFrame` one coil and one image at a time,
-    for volumes: beside the unknowns it holds a coil's map, its change, an image
-    there and back and the sums, whatever the number of coils; and the series ``s``
+    """``J^H E^H E J`` of :class:`FrameByFrame` one coil and a few images at a time,
+    for volumes: beside the unknowns it holds a coil's map, its change, these images
+    and one more, and the sums, whatever the number of coils; and the series ``s``
     with its derivative ``w`` where the kernels cannot make them (`Factors`)."""
 
     _native = True
-    _label = "a coil and an image at a time"
+    _label = "a coil and some images at a time"
+
+    #: Images that a pass over the voxels takes together.  On a card it is as quick
+    #: as the memory, and most of what it reads is the same for all images; each
+    #: holds one more.
+    TOGETHER = {"cpu": 1, "cuda": 4}
 
     def __init__(self, step: FrameByFrame, x, s, w, real: LinearOperator) -> None:
         G = step.G
@@ -911,38 +925,75 @@ class _CoilByCoil(LinearOperator):
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
         self.density = step.density
+        kind = x.device.type
+        served = hasattr(series_library(kind), f"mrlang_{kind}_series_together")
+        self.together = self.TOGETHER.get(kind, 1) if served else 0
         self.ishape = self.oshape = step.shape
 
     @property
     def H(self) -> LinearOperator:
         return self
 
-    def _pass(self, t: int, s, S, gather: bool, x, y) -> None:
+    def _pass(self, t: int, s, S, gather: bool, x, u, scale=1.0) -> None:
+        """Between the maps ``x`` and the images ``u`` from ``t`` on.  ``s``: their
+        signals, or the amplitude of `Halves`."""
         run, stream = _series_pass(S.device)
         at, real = _series_at(s, self.w, t)
-        numbers = 1.0, self.maps, 1, 1, S.numel(), real, gather
+        way = gather | (4 if s is not None and s.dim() == len(S.shape) - 1 else 0)
+        numbers = scale, self.maps, 1, len(u), S.numel(), real, way
         seen = Seen(S.data_ptr(), *at, *numbers)
-        if run(x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen), *stream):
+        there = (u, x) if gather else (x, u)
+        ends = there[0].data_ptr(), None, there[1].data_ptr(), None
+        if run(*ends, ctypes.byref(seen), *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
 
-    def _sum(self, z: torch.Tensor, change, y=None):
+    def _signals(self, t: int, count: int):
+        """What the pass is told of ``count`` signals from ``t`` on."""
+        if self.s is None or torch.is_tensor(self.s):
+            return None if self.s is None else self.s[t : t + count]
+        if self.s.rest is None and self.together > 0:
+            return self.s.amplitude
+        return torch.stack([self.s[i] for i in range(t, t + count)])
+
+    def _sum(self, z: torch.Tensor, change=None, y=None):
         """``J^H E^H (E J - y)`` for the maps' part of ``z`` and the coils'
-        ``change``, their blocks of k-space."""
-        spatial = self.ishape[1:]
+        ``change``, their blocks of k-space (None: there is none)."""
+        spatial, terms = self.ishape[1:], self.terms
         out = torch.zeros_like(z)
-        blocks = torch.empty_like(change)
-        u = z.new_empty((1, *spatial))
-        for c in range(len(change)):
+        blocks = torch.empty_like(self.at)
+        # What rounding left out of the signals is of the images alone.
+        rest = getattr(self.s, "rest", None) if change is None else None
+        # The gradient holds the data's part, too, and is made only once a step.
+        most = 1 if y is not None else max(self.together, 1)
+        # An image encoded is written where the one before it was.
+        room = z.new_empty((most + 1, *spatial))
+        groups = []
+        for t, (a, _) in enumerate(terms):
+            if groups and groups[-1][1] < most and abs(terms[t - 1][0]) == abs(a):
+                groups[-1][1] += 1
+            else:
+                groups.append([t, 1])
+        for c in range(len(self.at)):
             S = self.there(self.at[c : c + 1]).resolve_conj().contiguous()
-            z[self.maps :] = self.there(change[c : c + 1]) if y is None else S
+            if change is self.at or rest is not None:
+                z[self.maps :] = S
+            elif change is not None:
+                z[self.maps :] = self.there(change[c : c + 1])
             out[self.maps :] = 0
-            for t, (a, A) in enumerate(self.terms):
-                s = None if self.s is None else self.s[t]
-                self._pass(t, s, S, False, z, u)
-                r = A.N(u).mul_(abs(a) ** 2)
-                if y is not None:
-                    r.add_(A.H(y[c : c + 1, t].contiguous()), alpha=-a)
-                self._pass(t, s, S, True, r, out)
+            for t, count in groups:
+                s = begins = self._signals(t, count)
+                if rest is not None:
+                    begins = (rest[t].float() * self.s.amplitude)[None]
+                self._pass(t, begins, S, False, z, room[1 : count + 1])
+                for i, (a, A) in enumerate(terms[t : t + count]):
+                    to = room[i : i + 1]
+                    r = _run(A.N, room[i + 1 : i + 2], out=to)
+                    if y is not None:
+                        r = r - A.H(y[c : c + 1, t].contiguous()) / a.conjugate()
+                    if r.data_ptr() != to.data_ptr():
+                        to.copy_(r)
+                scale = abs(terms[t][0]) ** 2
+                self._pass(t, s, S, True, out, room[:count], scale)
             blocks[c : c + 1] = self.back(out[self.maps :])
         done = z  # its memory
         done[: self.maps] = self.real.H(out[: self.maps].contiguous())
@@ -970,8 +1021,10 @@ class _CoilByCoil(LinearOperator):
         self.coefficients(z).copy_(blocks)
         return z
 
-    def gradient(self, y: torch.Tensor) -> torch.Tensor:
-        """``J^H E^H (y - E F(x))``."""
+    def gradient(self, y: torch.Tensor, about: torch.Tensor | None = None):
+        """``J^H E^H (y - E F(x))``; ``about`` this ``x``: with ``J^H E^H E J x``."""
+        if about is not None:
+            return self._packed(*self._sum(self._wide(about).neg_(), None, y)).neg_()
         # A step from no maps to the maps themselves is the images.
         return self._packed(*self._sum(self._wide(None), self.at, y)).neg_()
 
