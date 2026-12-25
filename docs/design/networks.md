@@ -554,11 +554,22 @@ alone (solvers.md, "Deep equilibrium"), all with 8 GB:
 | unrolled, a training step | 13.1 | 6815 | 32.9 | 7540 |
 | plug-and-play, `mr.admm` | 6.3 | 6201 | 17.5 | 7276 |
 | deep equilibrium, a training step | 14.3 | 7817 | out of memory | |
+| the same at a111cdd | | | 75.2 | 7542 |
 
 The radial deep equilibrium step was 90 MiB short in the step that is recorded: the
 function's schedule holds 2 GB more than the slow one did (3846 MiB against 1890 before
 the step). Since then that step works in the arrays of the one before, as the others do,
-and the gradient's sum waits in host memory; not run on a card yet.
+and the gradient's sum waits in host memory, so it fits (last row).  A gradient step
+takes 8.7 s against 4.7 s forward, because its linear solve starts from zero and has to
+converge.  `mr.Circulant` does not shorten that solve (this case at 48^3 on the CPU, `rho`
+0.5, largest eigenvalue 44: 1.3e-3 off after 25 steps without it, 1.9e-3 with it).
+
+On the CPU, what a network frees stays with the C library, which cannot return a piece
+while others above it are in use, and large arrays never come from there: 0.8 GB after
+the gradient of a DRUNet. `_runtime.heap_returned` hands it back after a long run (20 ms),
+as `empty_cache` does on a card. MiB held between the network's runs in a gradient, 48^3,
+patches of 32, before and after: DRUNet unrolled 1599 and 413, of which its weights and
+their gradients are most, UNet unrolled 174 and 108, UNet as deep equilibrium 99 and 53.
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.
