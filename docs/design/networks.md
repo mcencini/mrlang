@@ -363,6 +363,20 @@ potential was computed a channel at a time, since a compiler does not reorder a 
 floats unasked; 16 at once (`MRLANG_CHANNELS` in runtime/potential.h) it takes 0.2 s: the
 weights' gradient 6.1 to 5.0 s, energy and gradient of the same images 1.6 to 1.25.
 
+On a card more planes a pass have less to do at their ends. A40, 256^3, 6985dee, before
+the change above, ms / MiB beside what was there:
+
+| planes | gradient | curvature times an image | gradient of the weights |
+|---|---|---|---|
+| 4 | 270 / 143 | 414 / 211 | 1154 / 142 |
+| 8 | 217 / 171 | 345 / 270 | 965 / 230 |
+| 16 | 194 / 235 | 312 / 388 | 866 / 408 |
+| 32 | 182 / 361 | 291 / 618 | 805 / 760 |
+
+So a card takes as many as fit the 256 MiB that need no asking (`planes` in
+runtime/common/patches.h): 23 for a gradient at 256^2, 10 for a curvature, and as before 2
+at 432x496, where what waits between the parts is as much already.
+
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
@@ -628,8 +642,15 @@ network and step.
   time. They may be given in host memory (`mr.Sense(maps, mask=mask.cuda())`): a solve
   that is taken apart along the readout needs those of a few places, 88 MiB for 16
   places with 4 coils, and each crosses once in a solve. The next places are gathered
-  into page-locked memory while the card computes (`_layout._Crossing`). By this count
-  the step takes the memory of the one with kernels; not run on a card yet.
+  into page-locked memory while the card computes (`_layout._Crossing`). It fits (6985dee with 1f987d8's `_layout.py`, one run each; our
+  peak in a card of 8192 MiB):
+
+  | 8 iterations, bfloat16 | a step, s | peak, MiB |
+  |---|---|---|
+  | 416^3, 8 GB, whole maps in host memory | 75.4 | 7524 |
+  | 416^3, 8 GB, maps as kernels of 24 | 70.3 | 6478 |
+  | 256^3, free card, whole maps in host memory | 17.6 | 3036 |
+  | 256^3, free card, whole maps on the card | 17.3 | 3284 |
 
 Whole runs of the other two kinds, 256^3, rank 4, 6 or 8 coils, 4 iterations, a123ff4
 (`bench_whole.py how=deq`, `how=pnp`; the memory is the whole card's peak):
