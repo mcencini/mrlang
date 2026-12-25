@@ -242,8 +242,8 @@ class WCRR(nn.Module):
         return lambda direction: job.bent(x, given, direction)
 
     def along(self, x, sigma, direction, *, scale=1.0, device=None):
-        """The inner product of the gradient at ``x`` and ``direction``, and neither is
-        differentiated by: the noise level and the parameters are."""
+        """The inner product of the gradient at ``x`` and ``direction``, to be
+        differentiated by the noise level and the parameters, not by these images."""
         job = _Job(self, x, sigma, False, True, float(scale), device)
         given = *self._levels(self.beta, sigma), *self._weights()
         return _Along.apply(job, x, direction, *given)
