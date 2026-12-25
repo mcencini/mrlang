@@ -80,12 +80,13 @@ What it still takes, not measured here:
 | stack of stars as a plane's function | `OwnNormal`: that a trajectory is a stack is a fact read off it (`_encodings._stack`), and the transform then brings the plane's function as its normal | done |
 | blocks that do not meet: normal of each | `_algebra._Block._normal` | nothing: it asks each block for its own normal |
 | sums: nested ones opened, equal terms gathered, numbers joined, zeros dropped; a product with a zero in it | `NormalRules.cpp` (`OpenSums`, `GatherTerms`, `ZeroProduct`, on `mri.sum`); equal products are found now, before only one and the same operator | done |
+| encodings of one image that differ in their samples alone, `a L W R + b L V R`, as one with the sum of their weights: masks, functions of a convolution, matrices of a subspace | `NormalRules.cpp` (`ShareEnds`, on `mri.sum`); `_rewrite._joined` adds the weights up, `_rewrite._equal` says that two arrays of maps are the same ones. Four cores, before / now: three samplings of 32 x 432 x 496 with 8 coils 1307 / 462 ms, 52 MiB both, functions 78 / 26 MiB; four radial segments of 256 x 256 with 16 coils 37 / 8 ms, 4 / 1 MiB; three with a basis of rank 4 276 / 83 ms, 30 / 10 MiB | done |
 | normal of ramp resampling as one matrix, of motion by shots as one pass | `OwnNormal`; inside an encoding with its samples on the ramps the two matrices are one now, 256 x 256 with 12 coils and 320 samples 26 to 12 ms on two cores, 325 and 319 MiB | done |
 | normal of an operator over several cards: a sum of the parts' normals | `OwnNormal`; `_distributed._normal` asks each part for its own | done |
 | a volume as planes, for the axis order of a solve and for places solved apart | `NormalRules.cpp` (`VolumeIntoPlanes`, on `mri.flat`); `_layout._alike` reads the pattern where nothing says it is alike, `_layout.Flat` holds the arrays; whether it pays stays with the planner | done |
 | frames, phases, contrasts solved one after another | `NormalRules.cpp` (`ProductIntoItems`, on `mri.items`); `_items._less` makes the factors of one of them | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
-| a run of factors a kernel exists for | `_apply._plan` | the longest from the first factor on, as now: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
+| a run of factors a kernel exists for | `_apply._plan`; `pieces.h` where an array between two pieces may be smaller than both ends | the longest from the first factor on otherwise: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
 | what may run in slabs | `slabs.h` cuts; `_stream._restrict` says what an operator is on a slab of it | nothing: how an operator acts on part of an axis is a fact about it, and no product is rewritten |
 
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
@@ -226,8 +227,8 @@ levels; the coefficients and a line a thread are all the memory, as before):
 2. The convolution of a non-uniform transform, with the schedule as an attribute,
    and coil maps and Jacobian into its sets and units. Done, and the Python
    rules are deleted: without `rewrite_cpu.so` no product can be made.
-3. Sums and blocks that share both ends: items and segments. Done. A block a
-   user puts together by hand is not asked about yet (`_Block._normal`).
+3. Sums and blocks that share both ends: items, segments, and what a user adds up or
+   stacks by hand. Done.
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.  Done.
 5. The planner in C++: cost, schedules, passes, slabs, budgets.  Done.
