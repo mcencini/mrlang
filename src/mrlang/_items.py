@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _coils, _layout, _native, _stream
+from . import _coils, _layout, _native, _rewrite, _stream
 from ._algebra import _Block, scaled
 from ._linop import (
     FFT,
@@ -133,27 +133,28 @@ def _all(op: LinearOperator):
 
 
 def _of_product(core: list, view: torch.Tensor, rank: int) -> Separate | None:
-    """The items of one product: an axis that every factor leaves alone."""
+    """The items of one product, along an axis that every factor leaves alone."""
     if len(core) < 3 or len(core[0].oshape) != view.dim():
         return None
     if any(getattr(_plain(f)[0], "_live", None) is not None for f in core):
         return None
-    for axis in range(view.dim() - 1):
-        back = view.dim() - axis  # counted from the end, where coils do not count
-        some = _cut(core, back, 0, 0) if view.shape[axis] > 1 else None
-        if some is None:
-            continue
-        order = (axis, *(a for a in range(view.dim()) if a != axis))
-        shared: dict = {}
+    axis = _rewrite.items(core)  # ProductIntoItems in NormalRules.cpp
+    if axis is None or view.shape[axis] < 2:
+        return None
+    back = view.dim() - axis  # counted from the end, where coils do not count
+    some = _cut(core, back, 0, 0)
+    if some is None:
+        return None
+    order = (axis, *(a for a in range(view.dim()) if a != axis))
+    shared: dict = {}
 
-        def one(first: int, size: int, back=back, shared=shared) -> LinearOperator:
-            return _product(_cut(core, back, first, size, shared))
+    def one(first: int, size: int) -> LinearOperator:
+        return _product(_cut(core, back, first, size, shared))
 
-        found = Separate(view.permute(order), one, axis == 0, rank)
-        found.whole = True
-        found.copies = any(map(_copied, some, core))
-        return found
-    return None
+    found = Separate(view.permute(order), one, axis == 0, rank)
+    found.whole = True
+    found.copies = any(map(_copied, some, core))
+    return found
 
 
 def _copied(new: LinearOperator, old: LinearOperator) -> bool:
@@ -189,8 +190,9 @@ def _cut(
 
 
 def _less(f: LinearOperator, back: int, first: int, size: int):
-    """``f`` for these items, and whether it is another for others; None where
-    ``f`` looks from one to the next."""
+    """``f`` for these items, and whether it is another for others; None for a
+    kind of factor that has no form for them.  That it leaves them apart is known
+    (ProductIntoItems in NormalRules.cpp)."""
 
     def fewer(shape) -> tuple[int, ...]:
         at = len(shape) - back
@@ -205,18 +207,12 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
         return (w.narrow(at, first, size) if own else w.narrow(at, 0, 1)), own
 
     at = len(f.ishape) - back
-    if at < 0:
-        return None, False
     # Weights may have been written out along such an axis since.
     alike = len(f.oshape) - back in f.__dict__.get("_constant", ())
     if type(f) is FFT:
-        if at in f.axes:
-            return None, False
         axes = [a - (size == 0 and a > at) for a in f.axes]
         return FFT(fewer(f.ishape), axes=axes, centred=f.centered), False
     if type(f) is Pad:
-        if f.ishape[at] != f.oshape[at]:
-            return None, False
         return Pad(fewer(f.ishape), fewer(f.oshape), corner=f.corner), False
     if type(f) is _coils.CoilKernels:
         return _coils.coils_of(_coils.maps_of(f), fewer(f.ishape)), False
@@ -227,9 +223,7 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
         if f.pairs:
             w = w.view(torch.int32)  # both parts of an entry in one
             w = w.reshape(w.shape[:-1])
-        w, own = taken(w, w.dim() - back)
-        if own:  # maps of every item: a volume of planes (``_layout.py``)
-            return None, False
+        w, _ = taken(w, w.dim() - back)
         if not f.pairs:
             return Coils(w, fewer(f.ishape)), False
         return _pairs_of(w, fewer(f.ishape)), False
@@ -240,9 +234,7 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
         w, own = taken(w, w.dim() - back)
         half = torch.bfloat16 if w.dtype == torch.bfloat16 else None
         return type(f)(w, fewer(f.ishape), storage=half), own
-    if type(f) is Mix and f.packed:
-        if at <= f.axis:
-            return None, False
+    if type(f) is Mix:
         w, places = f.weights, f.places
         if places is not None:
             places, own = taken(places, places.dim() - back)
@@ -286,7 +278,7 @@ def without(prior, found: Separate):
     return other
 
 
-def _beside(prior, _found) -> object:
+def _beside(prior):
     """A prior on several items in front of the image: ``without`` its axes, on
     an image with one more."""
     other = copy.copy(prior)
@@ -444,7 +436,7 @@ def plan(
         if size >= found.count:
             return None
     if size > 1:
-        priors = [_beside(p, found) for p in priors]
+        priors = [_beside(p) for p in priors]
     ahead = 0 if size == 1 else 1
     part = found.inner if size == 1 else (size, *found.inner)
     kept = [a for a in range(b.dim()) if a not in found.axes]

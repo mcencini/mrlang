@@ -65,6 +65,7 @@
 // Asked for planes (32): 17, the axis of the volume that goes to the front and
 // whether there is a zero-filling; then the places of the coil maps, the
 // transform, the zero-filling and each factor between.
+// Asked for items (64): 18 and the axis of the image that they are.
 // Room for ROOM factors more than came in.  Returns 0, or -1 for a description it cannot read.
 //
 //===----------------------------------------------------------------------===//
@@ -108,7 +109,8 @@ enum Asked : int64_t {
   Repeats = 4,
   Adds = 8,
   Total = 16,
-  Planes = 32
+  Planes = 32,
+  Items = 64
 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
@@ -153,24 +155,27 @@ enum Made : int64_t {
   Held = 15,
   Own = 16,
   Flat = 17,
+  Separate = 18,
 };
 
 struct Rewriter {
   MLIRContext context{MLIRContext::Threading::DISABLED};
-  FrozenRewritePatternSet product, normal, sums, places;
+  FrozenRewritePatternSet product, normal, sums, places, items;
   std::mutex busy;
 
   Rewriter() {
     context.allowUnregisteredDialects();
     context.loadDialect<MRIDialect>();
     RewritePatternSet some(&context), all(&context), adding(&context),
-        flat(&context);
+        flat(&context), separate(&context);
     populateProductRules(some);
     populateNormalRules(all);
     populateSumRules(adding);
     sums = std::move(adding);
     populatePlaceRules(flat);
     places = std::move(flat);
+    populateItemRules(separate);
+    items = std::move(separate);
     product = std::move(some);
     normal = std::move(all);
   }
@@ -231,6 +236,8 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
       say(Given, placeOf(part.getDefiningOp()->getLoc()), 0);
     return;
   }
+  if (auto items = dyn_cast<ItemsOp>(plain))
+    return say(Separate, items.getAxis(), 0);
   if (isa<NormalOp>(plain))
     return say(Own, placeOf(plain->getLoc()), 0);
   if (isa<ZeroOp>(plain))
@@ -518,6 +525,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   if (failed(applyPatternsAndFoldGreedily(
           *module, total              ? rewriter.sums
                    : (asked & Planes) ? rewriter.places
+                   : (asked & Items)  ? rewriter.items
                    : (asked & Normal) ? rewriter.normal
                                       : rewriter.product)))
     return -1;

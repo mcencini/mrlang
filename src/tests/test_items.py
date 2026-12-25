@@ -6,6 +6,7 @@ import torch
 from mrlang import _items, priors
 
 FRAMES = 5
+DEVICES = ["cpu", *(["cuda"] if torch.cuda.is_available() else [])]
 
 
 def cplx(*shape, seed=0):
@@ -21,8 +22,12 @@ def rand(*shape, seed=3):
     return torch.rand(*shape, generator=torch.Generator().manual_seed(seed))
 
 
-def problem(kind, frames=FRAMES):
+def problem(kind, device="cpu"):
     """An encoding of frames with samplings of their own."""
+    return _problem(kind).to(device)
+
+
+def _problem(kind, frames=FRAMES):
     plane, volume = (12, 14), (6, 12, 14)
     basis = torch.linalg.qr(torch.randn(4, 4))[0][:2]
     if kind == "planes":
@@ -68,12 +73,13 @@ def few(monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "2")
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", KINDS)
-def test_items_together_are_the_whole(kind):
-    A = problem(kind)
+def test_items_together_are_the_whole(kind, device):
+    A = problem(kind, device)
     found = _items.separate(A.N)
     assert found is not None and found.count == FRAMES
-    x = cplx(*A.ishape)
+    x = cplx(*A.ishape).to(device)
     want = A.N(x)
     there, back = found.view(x), torch.empty_like(want)
     for i in range(FRAMES):
@@ -99,10 +105,11 @@ def whole(run, monkeypatch):
     return x
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", KINDS)
-def test_a_solve_goes_item_by_item(kind, monkeypatch):
-    A = problem(kind)
-    b = A.N(cplx(*A.ishape))
+def test_a_solve_goes_item_by_item(kind, device, monkeypatch):
+    A = problem(kind, device)
+    b = A.N(cplx(*A.ishape).to(device))
     b = b / b.abs().max()
     planned = []
     plan = _items.plan
@@ -129,10 +136,11 @@ def test_a_solve_goes_item_by_item(kind, monkeypatch):
     close(admm(), whole(admm, monkeypatch), 1e-3)
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", KINDS)
-def test_linear_solves_beside_a_prior_along_time(kind, monkeypatch):
-    A = problem(kind)
-    b = A.N(cplx(*A.ishape))
+def test_linear_solves_beside_a_prior_along_time(kind, device, monkeypatch):
+    A = problem(kind, device)
+    b = A.N(cplx(*A.ishape).to(device))
     b = b / b.abs().max()
     at = _items.separate(A.N).axes[0]
     prior = priors.L1(0.05, joint_axes=(at,))
@@ -148,15 +156,16 @@ def test_linear_solves_beside_a_prior_along_time(kind, monkeypatch):
     close(got, whole(admm, monkeypatch), 1e-3)
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", ["volumes", "contrasts", "radial"])
-def test_unrolled_steps_and_their_gradient(kind, monkeypatch):
-    A = problem(kind)
-    b = A.N(cplx(*A.ishape))
+def test_unrolled_steps_and_their_gradient(kind, device, monkeypatch):
+    A = problem(kind, device)
+    b = A.N(cplx(*A.ishape).to(device))
     b = (b / b.abs().max()).requires_grad_()
     at = _items.separate(A.N).axes[0]
 
     def run():
-        weight = torch.tensor(0.05, requires_grad=True)
+        weight = torch.tensor(0.05, requires_grad=True, device=device)
         prior = priors.L1(weight, joint_axes=(at,))
         block = mr.ADMMBlock(prior, rho=0.5, cg_iters=40, cg_tol=1e-7)
         x = mr.Unrolled(block, 3)(A.N, b)

@@ -394,3 +394,57 @@ func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
 def test_a_volume_is_planes_where_its_pattern_is_alike(weights, more, axis):
     out = volume(weights, **more)
     assert (out is None) if axis is None else f"along {axis}" in out
+
+
+FRAMES = "tensor<?x?x?x?xcomplex<f32>>"
+
+
+def frames(weights, *, axes="2, 3, 4", maps="?x1x?x?x?", matrix=None):
+    """The normal of an image (frames, z, y, x), or (coefficients, frames, y, x)
+    with a ``matrix`` across the first axis, asked for its items."""
+    between = (
+        f"mri.multiply %m : tensor<{weights}xf32> as !coils"
+        if matrix is None
+        else f"mri.mix %m {{axis = {matrix}, packed = true}} : tensor<{weights}xf32> as !coils"
+    )
+    text = f"""
+!image = !mri.linop<{FRAMES} -> {FRAMES}>
+!maps = !mri.linop<{FRAMES} -> tensor<?x?x?x?x?xcomplex<f32>>>
+!back = !mri.linop<tensor<?x?x?x?x?xcomplex<f32>> -> {FRAMES}>
+!coils = !mri.linop<tensor<?x?x?x?x?xcomplex<f32>> -> tensor<?x?x?x?x?xcomplex<f32>>>
+func.func @f(%x: {FRAMES}, %w: tensor<{maps}xcomplex<f32>>,
+    %m: tensor<{weights}xf32>) -> {FRAMES} {{
+  %c = mri.multiply %w : tensor<{maps}xcomplex<f32>> as !maps
+  %f = mri.fft {{axes = array<i64: {axes}>, centered}} : !coils
+  %d = {between}
+  %ch = mri.adjoint %c : !maps
+  %fh = mri.adjoint %f : !coils
+  %a = mri.compose %ch, %fh, %d, %f, %c : !back, !coils, !coils, !coils, !maps
+  %y = mri.apply %a, %x : !image, {FRAMES}
+  return %y : {FRAMES}
+}}
+"""
+    how = "--mri-simplify-products=items=true"
+    done = subprocess.run(
+        [str(OPT), how, "-"], input=text, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    return next((s for s in done.stdout.splitlines() if "mri.items" in s), None)
+
+
+@pytest.mark.parametrize(
+    "weights, more, axis",
+    [
+        ("?x?x?x?", {}, 0),  # a pattern for every frame
+        ("?x?x?", {}, 0),  # one for all
+        ("?x?x?x?", {"maps": "?x?x?x?x?"}, None),  # and maps for every frame
+        ("?x?x?x?", {"axes": "1, 2, 3, 4"}, None),  # a transform along time
+        ("?x?x?x?", {"axes": "3, 4"}, 0),
+        ("?x?x?x?", {"axes": "3, 4", "matrix": 1, "maps": "?x1x1x?x?"}, 1),
+        ("?x?x?x?", {"matrix": 1}, None),
+        ("?x?x?", {"axes": "3, 4", "matrix": 2, "maps": "?x1x1x?x?"}, None),
+    ],
+)
+def test_frames_that_are_never_joined_are_items(weights, more, axis):
+    out = frames(weights, **more)
+    assert (out is None) if axis is None else f"along {axis}" in out
