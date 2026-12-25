@@ -379,7 +379,10 @@ class Flat:
             axis = self.order[0] - self.lead
             _coils.maps_at(self.kernels, axis, first, room)
         else:
-            room.copy_(self.maps.narrow(1, first, room.shape[1]))
+            maps, into = self.maps.narrow(1, first, room.shape[1]), room
+            if self.pairs:  # both parts of an entry in one step
+                maps, into = maps.view(torch.int32), room.view(torch.int32)
+            _bring(maps, into)
         if phase is not None:
             some = self._turned(phase).narrow(0, first, room.shape[1])
             _times(room, some.contiguous(), self.pairs, room)
@@ -414,6 +417,25 @@ class Flat:
             return D.H @ flat.H @ K @ flat @ D
         Z = Pad(full, wide, corner=self.corner)
         return D.H @ Z.H @ flat.H @ K @ flat @ Z @ D
+
+
+def _bring(maps: torch.Tensor, into: torch.Tensor) -> None:
+    """``into.copy_(maps)`` for coils of places in front of a plane.  Where the
+    places are neighbours in memory a coil's are packed first as they lie, and
+    turned over within the cache: read across, every entry is a line of memory
+    of its own, and at powers of two those lines push each other out.  All of
+    256^3 with 4 coils, 16 places at a time, 4 cores: 484 to 122 ms; 90 x 128 x
+    128 with 12: 82 to 29; 40 x 270 x 310: 76 to 66."""
+    host = into.device.type == maps.device.type == "cpu"
+    if not host or maps.stride(1) != 1 or maps.shape[1] < 8:
+        into.copy_(maps)
+        return
+    rest = range(1, maps.dim() - 1)
+    packed = maps.new_empty((*maps.shape[2:], maps.shape[1]))
+    turned = packed.permute(len(rest), *(a - 1 for a in rest))
+    for one, to in zip(maps, into, strict=True):
+        packed.copy_(one.permute(*rest, 0))
+        to.copy_(turned)
 
 
 def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
