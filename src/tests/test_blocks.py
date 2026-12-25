@@ -1041,6 +1041,21 @@ def test_a_small_solve_takes_the_plan_there_is(monkeypatch):
     assert chosen() is not first
 
 
+def test_small_solves_read_the_memory_of_a_card_once_in_a_while(monkeypatch):
+    card, asked = torch.device("cuda", 0), []
+    monkeypatch.setattr(_stream, "_FOUND", {})
+    monkeypatch.setattr(_stream, "free_memory", lambda d: asked.append(d) or 5)
+    monkeypatch.setattr(_stream, "_own", lambda d: 3)
+    monkeypatch.setattr(_stream, "RECHECK", 60.0)
+    assert [_stream._found(card, 100) for _ in range(3)] == 3 * [(5, 3)]
+    assert len(asked) == 1
+    _stream._found(card, _stream.KEPT_FROM)  # a large one always reads
+    assert len(asked) == 2
+    monkeypatch.setattr(_stream, "RECHECK", 0.0)
+    _stream._found(card, 100)
+    assert len(asked) == 3
+
+
 class Damped(torch.nn.Module):
     """A network that does not expand."""
 
