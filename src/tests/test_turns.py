@@ -166,3 +166,105 @@ def test_a_learned_setting_is_recorded(monkeypatch):
     with torch.no_grad():
         mr.Unrolled(block, 4)(A.N, b)
     assert loops.found == [(4, False)]
+
+
+class Small(torch.nn.Module):
+    """A network that is not linear, and fails where it is told to."""
+
+    fails = None
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.net, self.seen = torch.nn.Conv2d(2, 2, 3, padding=1), 0
+        with torch.no_grad():
+            self.net.weight.mul_(0.3)
+
+    def forward(self, x):
+        self.seen += 1
+        if self.seen == self.fails:
+            raise ArithmeticError("the network's own")
+        return self.net(x).tanh()
+
+
+def denoised(net):
+    how = {"patch": None, "spatial": 2, "scale": None, "dtype": None}
+    return P.ImplicitPrior(mr.Denoiser(net, device="cpu", **how))
+
+
+NETWORKS = {
+    "ist": lambda p, ax: mr.ISTBlock(p),
+    "fista": lambda p, ax: mr.FISTABlock(p),
+    "admm": lambda p, ax: mr.ADMMBlock(p, cg_iters=3),
+    "admm, more": lambda p, ax: mr.ADMMBlock(
+        [P.TotalVariation(ax, 0.03), p], cg_iters=3, rho=[0.5, 1.0, 1.0, 2.0]
+    ),
+    "admm, learned": lambda p, ax: mr.ADMMBlock(
+        p, cg_iters=3, rho=torch.tensor([0.5, 1.0, 1.0, 2.0])
+    ),
+    "pridu": lambda p, ax: mr.PRIDUBlock([p, P.TotalVariation(ax, 0.03)]),
+}
+
+
+@pytest.mark.parametrize("name", NETWORKS)
+def test_a_network_is_called_from_the_loop(name, monkeypatch):
+    """Its numbers are those of the steps one after another, as often as it runs."""
+    torch.manual_seed(1)
+    A, b = problem("cpu", (6, 16, 12))
+    monkeypatch.setattr(_tape, "LENT", 0)  # small arrays go as well
+    net, loops = Small(), Loops(monkeypatch)
+    block = NETWORKS[name](denoised(net), (0, 1, 2))
+    with torch.no_grad():
+        mr.Unrolled(block, 2)(A.N, b)  # its first call is one more, to measure
+        loops.found.clear()
+        net.seen = 0
+        x = mr.Unrolled(block, 5)(A.N, b)
+        count, net.seen, loops.on = net.seen, 0, False
+        want = mr.Unrolled(block, 5)(A.N, b)
+    assert count == net.seen
+    assert all(done >= 4 for done, _ in loops.found) and loops.found
+    assert float((x - want).norm()) <= 1e-6 * float(want.norm())
+
+
+@pytest.mark.parametrize("anderson", [0, 3])
+def test_a_fixed_point_of_a_network_is_one_loop(anderson, monkeypatch):
+    torch.manual_seed(1)
+    A, b = problem("cpu", (6, 16, 12))
+    net, loops = Small(), Loops(monkeypatch)
+    block, found = mr.ADMMBlock(denoised(net), cg_iters=3), []
+    for loops.on in (True, False):
+        net.zero_grad()
+        x = mr.FixedPoint(block, 8, 0.0, anderson=anderson)(A.N, b)
+        x.abs().square().sum().backward()
+        found.append((x.detach(), net.net.weight.grad.clone()))
+    assert loops.found
+    for got, want in zip(*found, strict=True):
+        assert float((got - want).norm()) < 1e-4 * float(want.norm())
+
+
+def test_what_a_network_raises_ends_the_loop():
+    A, b = problem("cpu", (6, 16, 12))
+    net = Small()
+    solve = mr.Unrolled(mr.ADMMBlock(denoised(net)), 5)
+    with torch.no_grad():
+        want = solve(A.N, b)
+        net.seen, net.fails = 0, 3
+        with pytest.raises(ArithmeticError, match="own"):
+            solve(A.N, b)
+        assert net.seen == 3
+        net.fails = None
+        assert torch.equal(solve(A.N, b), want)
+
+
+def test_a_loop_inside_the_loop():
+    """A network that solves with the same operator, whose lists are running."""
+    A, b = problem("cpu", (16, 12))
+
+    class Inside(torch.nn.Module):
+        def forward(self, x):
+            z = torch.view_as_complex(x.movedim(1, -1).contiguous())[0]
+            z = mr.Unrolled(mr.ADMMBlock(P.L1(0.1), cg_iters=3), 3)(A.N, z)
+            return torch.view_as_real(0.1 * z)[None].movedim(-1, 1)
+
+    block = mr.ADMMBlock([denoised(Inside()), P.L1(0.1)], cg_iters=3)
+    with torch.no_grad():
+        assert mr.Unrolled(block, 4)(A.N, b).isfinite().all()
