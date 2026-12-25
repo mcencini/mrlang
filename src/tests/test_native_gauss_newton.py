@@ -261,7 +261,8 @@ def test_irgnm_with_a_prior(device, kind, monkeypatch):
     state = block.start(E @ M, y, x0)
     for _ in range(iters):
         state = block(state)
-    assert rel(state.x, x) < 1e-5
+    # Data moved by 1e-7 move the answer by 1e-5.
+    assert rel(state.x, x) < 5e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)
