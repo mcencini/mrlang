@@ -459,7 +459,8 @@ void mrlang_cuda_launch_tiled(void *function, intptr_t grid_x, intptr_t grid_y,
                               intptr_t grid_z, intptr_t block_x, intptr_t block_y,
                               intptr_t block_z, int32_t shared_bytes, void *stream,
                               void **params, void **extra, size_t n_params) {
-  if (function && !last_error[0] && grid_x > 0) {
+  /* A block with a second dimension is of the kernel's own shape (LowerMatrix.cpp). */
+  if (function && !last_error[0] && grid_x > 0 && block_y == 1) {
     int64_t total = (int64_t)grid_x * block_x;
     int64_t threads = block_for(function, total, block_x);
     grid_x = (intptr_t)((total + threads - 1) / threads);

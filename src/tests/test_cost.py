@@ -1,6 +1,7 @@
 """What a schedule holds, and which lengths and layouts pay (mrlang._cost)."""
 
 import mrlang as mr
+import pytest
 import torch
 from mrlang import _cost
 
@@ -138,3 +139,27 @@ def test_a_compiled_kernel_holds_the_array_it_transforms(monkeypatch):
     # Without a basis the transform works in the answer.
     A = mr.Sense(maps, mask=torch.rand(*n).round())
     assert planned(A, 100).slabs == 1 and planned(A.H, 100).slabs == coils
+
+
+def test_a_line_kernel_of_slices_gets_all_coils_in_one_call(monkeypatch):
+    """Given the coils one by one it reads and writes the image for each of them:
+    40 bytes a point where 24 are enough (A40, 256 slices of 256^2, 8 coils)."""
+    from mrlang import _runtime, _stream
+
+    if _runtime.lines() is None:
+        pytest.skip("no line kernels for cards are built")
+    monkeypatch.setenv("MRLANG_LINES", "1")
+    coils, items, n = 8, 16, 64
+    g = torch.Generator().manual_seed(3)
+    maps = torch.randn(coils, items, n, n, dtype=torch.complex64, generator=g)
+    C = mr.Coils(maps, (items, n, n))
+    F = mr.FFT((coils, items, n, n), axes=(2, 3))
+    K = mr.Diagonal(torch.rand(n, n, generator=g), (coils, items, n, n))
+    split = _stream.find_split(C.H @ F.H @ K @ F @ C)
+    card = torch.device("cuda", 0)
+    assert split.count == coils and not split.zero_filled
+    assert _stream._walks(split, card, [], False)
+    # Without a line kernel the transform's own memory is a volume a coil.
+    monkeypatch.setenv("MRLANG_LINES", "0")
+    split = _stream.find_split(C.H @ F.H @ K @ F @ C)
+    assert not _stream._walks(split, card, [], False)

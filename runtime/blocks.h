@@ -13,6 +13,7 @@
 #pragma once
 
 #include "common/complex.h"
+#include "common/team.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -65,25 +66,48 @@ template <class I> MRLANG_HD int64_t place(const Axes &a, I i) {
   return at;
 }
 
-// Where a block begins: the place of its corner, and the corner itself along
-// every blocked axis.  True when the block runs over an edge of the image, to
-// continue at the opposite one.  A corner beyond the edge is no address by itself.
-MRLANG_HD bool corner(const Problem &p, int64_t b, int64_t &at, int64_t *start) {
-  bool around = false;
-  at = 0;
-  for (int d = p.image.count - 1; d >= 0; --d) {
+/// Calls f(d) for the blocked axes, the last one first, until it returns false.  They are
+/// written out, so that each is asked for by a number known when compiled.  Otherwise the
+/// corner of a block lies on the stack of a card's thread, which is the card's memory, and
+/// is read there for every voxel.  More than four are rare, and one question passes
+/// over them.
+template <class F> MRLANG_HD bool each_blocked(const Problem &p, F f) {
+  constexpr int FEW = 4;
+  if (p.image.count > FEW)
+    MRLANG_EACH for (int d = MAX_AXES - 1; d >= FEW; --d)
+      if (d < p.image.count && !f(d))
+        return false;
+  MRLANG_EACH for (int d = FEW - 1; d >= 0; --d)
+    if (d < p.image.count && !f(d))
+      return false;
+  return true;
+}
+
+// Where a block begins.  `around`: it runs over an edge of the image, to continue at
+// the opposite one; the corner along every blocked axis is only asked for then.  A corner
+// beyond the edge is no address by itself.
+struct Corner {
+  int64_t at, start[MAX_AXES];
+  bool around;
+};
+
+MRLANG_HD Corner corner(const Problem &p, int64_t b) {
+  Corner c{};
+  each_blocked(p, [&](int d) {
     const int64_t n = p.count[d];
-    start[d] = (p.first[d] + b % n) * p.window[d] + p.shift[d] - (p.side[d] - p.window[d]) / 2;
-    while (start[d] >= p.full[d])
-      start[d] -= p.full[d];
-    if (start[d] < 0)
-      start[d] += p.full[d];
-    around |= start[d] + p.side[d] > p.image.size[d];
-    at += start[d] * p.image.stride[d];
+    int64_t start = (p.first[d] + b % n) * p.window[d] + p.shift[d] - (p.side[d] - p.window[d]) / 2;
+    while (start >= p.full[d])
+      start -= p.full[d];
+    if (start < 0)
+      start += p.full[d];
+    c.around |= start + p.side[d] > p.image.size[d];
+    c.at += start * p.image.stride[d];
+    c.start[d] = start;
     b /= n;
-  }
-  at += place(p.rest, b);
-  return around;
+    return true;
+  });
+  c.at += place(p.rest, b);
+  return c;
 }
 
 // Where entry i of a block lies along axis d; `beyond`: past the image's end, where the
@@ -99,44 +123,46 @@ MRLANG_HD int64_t along_axis(const Problem &p, int d, int64_t start, int64_t i, 
   return at;
 }
 
-// Voxel v of a block, from its corner; without `start`, of one that runs over
-// no edge.
-MRLANG_HD int64_t voxel(const Problem &p, const int64_t *start, int v) {
+// Voxel v of a block, from its corner.
+MRLANG_HD int64_t voxel(const Problem &p, const Corner &c, int v) {
   int64_t at = 0;
-  for (int d = p.image.count - 1; d >= 0; --d) {
+  each_blocked(p, [&](int d) {
     int64_t i = v % p.side[d];
     bool beyond;
-    if (start)
-      i = along_axis(p, d, start[d], i, beyond) - start[d];
+    if (c.around)
+      i = along_axis(p, d, c.start[d], i, beyond) - c.start[d];
     at += i * p.image.stride[d];
     v /= p.side[d];
-  }
+    return true;
+  });
   return at;
 }
 
 // Whether the result for voxel v of a block is taken.
-MRLANG_HD bool inside(const Problem &p, const int64_t *start, int v) {
-  const bool over = p.extended && start;
-  for (int d = p.image.count - 1; d >= 0 && (over || !p.whole); --d) {
+MRLANG_HD bool inside(const Problem &p, const Corner &c, int v) {
+  const bool over = p.extended && c.around;
+  if (!over && p.whole)
+    return true;
+  return each_blocked(p, [&](int d) {
     const int at = v % p.side[d], i = at - (p.side[d] - p.window[d]) / 2;
     if (i < 0 || i >= p.window[d])
       return false;
     bool beyond = false;
     if (over)
-      along_axis(p, d, start[d], at, beyond);
+      along_axis(p, d, c.start[d], at, beyond);
     if (beyond)
       return false;
     v /= p.side[d];
-  }
-  return true;
+    return true;
+  });
 }
 
 // Entry i along the shorter and entry v along the longer side of a block.
-MRLANG_HD int64_t near(const Problem &p, const int64_t *start, int i) {
-  return p.by_joint ? place(p.joints, i) : voxel(p, start, i);
+MRLANG_HD int64_t near(const Problem &p, const Corner &c, int i) {
+  return p.by_joint ? place(p.joints, i) : voxel(p, c, i);
 }
-MRLANG_HD int64_t far(const Problem &p, const int64_t *start, int v) {
-  return p.by_joint ? voxel(p, start, v) : place(p.joints, v);
+MRLANG_HD int64_t far(const Problem &p, const Corner &c, int v) {
+  return p.by_joint ? voxel(p, c, v) : place(p.joints, v);
 }
 
 // Where the result for the entry `at` goes.

@@ -1,0 +1,269 @@
+"""How far reconstructions on an A40 are from what the card's memory allows.
+
+    PYTHONPATH=src python bench/limits.py [--markdown] [--write]
+
+Three times for each case, of which only the last is a measurement:
+
+- *least*: every number that is needed is brought from the card's memory once, and a
+  result written once.  A transform whose data do not fit the last cache also has to
+  leave them in memory once on the way there and once on the way back: with M numbers in
+  the cache, two trips reach M^2 (Hong and Kung 1981, Aggarwal and Vitter 1988).  So a
+  normal operator takes one trip where the transforms fit and three where they do not.
+  What the line kernels move beyond that goes at the speed of the cache.
+- *passes*: the bytes that the kernels move which run today, as the planner counts them
+  (runtime/common/counts.h), by the same speed.
+- *took*: the time on record, with its peak memory and where it was written down.
+
+The speed is the one the card's probe reached, two reads and a write (machines.h, 553
+GB/s; bench/card_speed.py measures 525 to 591, the data sheet has 696).
+The times are lower limits for complex64 images and maps
+in full: other numbers (halves, coils as k-space kernels) or fewer iterations move them.
+Nothing runs on a card here; only shapes are counted.
+"""
+
+import argparse
+import json
+import math
+import pathlib
+import sys
+from dataclasses import dataclass
+
+import torch
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "tools"))
+import cost_cases  # noqa: E402
+from mrlang import _choices, _counts, _runtime  # noqa: E402
+from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling  # noqa: E402
+
+A40 = _choices.MACHINES["NVIDIA A40"]
+#: Operations a second: the data sheet's, in ordinary code.
+ARITHMETIC = 37.4e12
+#: Bytes a second of the last cache, copied (bench/card_speed.py, 3 to 6 MiB).
+CACHE = 3.2e12
+COMPLEX = 8
+MIB = 2**20
+#: Masks, functions and matrices.
+REST = (Sampling, Mix, Diagonal)
+
+
+@dataclass
+class Case:
+    name: str
+    op: object  # the normal operator, or None
+    took: float  # ms
+    peak: float  # MiB, beside the data or of the whole card as recorded
+    least_memory: float | None  # MiB, counted in the same way
+    source: str
+    way: str = "lines"  # what ran
+    times: int = 1  # products an iteration
+    vectors: float = 0  # images a solver moves beside its products, at the least
+    image: float = 0  # MiB of an image, where there is no operator
+    moves: float = 0  # bytes of today's passes, where there is no operator
+    round: str = ""  # its name in the benchmark of every merge (bench/cases.py)
+
+    def least_ms(self) -> float:
+        """Its bytes at full speed, or its arithmetic where that takes longer."""
+        if self.op is None:
+            return self.vectors * self.image * MIB / A40.memory * 1e3
+        one = least(self.op)[0]
+        total = one + self.vectors * COMPLEX * math.prod(self.op.ishape)
+        cached = max(0.0, today(self.op, "lines") - one)
+        moves = total / A40.memory + cached / CACHE
+        return self.times * 1e3 * max(moves, arithmetic(self.op) / ARITHMETIC)
+
+
+def bytes_of(op, kind) -> float:
+    """The arrays of a kind of factor, each once."""
+    held = {}
+    for f in op._factors():
+        g, _ = _counts._inner(f)
+        if isinstance(g, kind):
+            w = _counts._weights(g)
+            held[g.oshape, w.dtype] = w.numel() * w.element_size()
+    return sum(held.values())
+
+
+def least(op) -> tuple[float, int, float]:
+    """Bytes a normal operator cannot do without, its trips over the data, and the bytes
+    that wait between two of them."""
+    factors = [_counts._inner(f)[0] for f in reversed(op._factors())]
+    maps = bytes_of(op, Coils)
+    others = bytes_of(op, REST)
+    image = COMPLEX * math.prod(op.ishape)
+    transform = next((f for f in factors if isinstance(f, FFT)), None)
+    if transform is None or any(type(f).__name__ == "Fold" for f in factors):
+        return 2 * image + maps + others, 1, 0.0  # short lines, or none
+    shape = transform.ishape
+    pad = next((f for f in factors if isinstance(f, Pad)), None)
+    mixed = next((f.ishape[f.axis] for f in factors if isinstance(f, Mix)), 1)
+    # What waits between two trips: one axis at its full length, the others as given.
+    given = pad.ishape if pad is not None else shape
+    longer = min(shape[a] / given[a] for a in transform.axes)
+    one = COMPLEX * math.prod(given[a] for a in transform.axes) * longer * mixed
+    if one <= A40.holds:  # of a coil and an image, with all its coefficients
+        return 2 * image + maps + others, 1, 0.0
+    waits = COMPLEX * math.prod(given) * longer
+    return 2 * image + 2 * maps + others + 2 * 2 * waits, 3, waits
+
+
+def today(op, way: str) -> float:
+    return sum(p.moved for p in getattr(_counts, way)(op))
+
+
+def arithmetic(op) -> float:
+    """Operations: 5 N log2 N for a transform, 8 for a product and its sum."""
+    ps = _counts.lines(op)
+    return sum(5 * p.work + 8 * p.points for p in ps)
+
+
+def record(case, shape, coils, **more):
+    return cost_cases.made({"case": case, "shape": shape, "coils": coils} | more)
+
+
+def lines_of_a_volume(n, coils):
+    """Cartesian, the pattern alike along the readout: transforms in the plane only."""
+    shape = (coils, *n)
+    of = cost_cases._of
+    first = [Coils(of(shape), n), FFT(shape, axes=(2, 3))]
+    return cost_cases._around(first, [Diagonal(of(n[1:], torch.float32), shape)])
+
+
+def toeplitz(n, coils, rank=1):
+    long = tuple(_runtime.line_length(2 * k - 1) for k in n)
+    return cost_cases.convolution(coils, rank, n, long, 0, torch.bfloat16)
+
+
+def cases() -> list[Case]:
+    n256, n192, epi = (256,) * 3, (192,) * 3, (32, 432, 496)
+    random = record("cartesian", n256, 8)
+    igrog = record("igrog", n256, 6, rank=4)
+    lines, smaller = lines_of_a_volume(n256, 8), lines_of_a_volume(n192, 8)
+    radial, less, four = toeplitz(n256, 4), toeplitz(n192, 4), toeplitz(n192, 4, 4)
+    regular = record("regular", epi, 12, every=(4, 2), pf=0.75, variant="short")
+    volume, small = (COMPLEX * math.prod(n) / MIB for n in (n256, n192))
+    log, road, solve = "bench/timings.jsonl ", "compiler-roadmap.md", "solvers.md"
+    run = "ca4b9fe0, limits.md"
+    rules, fitted = "rules-in-mlir.md (PR 117)", "tuning, sixth run"
+    return [
+        Case("A.N, Cartesian, random points, 256^3, 8 coils",
+             random, 32.6, 2194, card(random, 8), log + "89a97d1", "callbacks",
+             round="normal-points-256x256x256-c8"),
+        Case("A.N, radial, 256^3, 4 coils",
+             radial, 33.4, 1182, added(radial, 4), rules,
+             round="normal-radial-256x256x256-c4"),
+        Case("A.N, radial, 192^3, 4 coils", less, 16.0, 502, added(less, 4), rules),
+        Case("A.N, radial, rank 4, 192^3, 4 coils",
+             four, 67.6, 2936, card(four, 4), fitted,
+             round="normal-radial-192x192x192-c4-r4"),
+        Case("A.N, iGROG, rank 4, 256^3, 6 coils",
+             igrog, 103.0, 3560, card(igrog, 6), log + "89a97d1", "callbacks"),
+        Case("A.N, EPI 32x432x496, 4 x 2, 12 coils",
+             regular, 4.26, 56, added(regular, 12), log + "3307da73 (PR 123)",
+             round="normal-epi-32x432x496-c12"),
+        # Solves that fall apart along an axis need the vectors of a part, and x whole.
+        Case("CG iteration, Cartesian lines, 256^3, 8 coils",
+             lines, 30.5, 320, volume, run, "callbacks", vectors=6,
+             round="cg-lines-256x256x256-c8"),
+        Case("CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils",
+             toeplitz(n256[1:], 6, 4), 69.6, 736, 2 * volume, road, times=128,
+             vectors=6, round="cg-stack-128x256x256-c6-r4"),
+        Case("FISTA iteration, wavelets in the plane, the same data",
+             lines, 31.3, 322, volume, run, "callbacks", vectors=2),
+        # x, r, p, K p, and the three differences in half precision.
+        Case("ADMM iteration, TV, 10 CG steps, 192^3, 8 coils",
+             smaller, 109.0, 312, 5.5 * small, solve + " 2026-12-25", "callbacks",
+             times=10, vectors=6.8),
+        Case("wavelet FISTA step without an encoding, 4 x 256^3",
+             None, 16.0, 1604, 8 * volume, rules, vectors=4, image=4 * volume),
+        Case("low rank step, one grid of 8^3, 4 x 256^3",
+             None, 5.1, 0, 0, solve + " (PR 117)", vectors=2, image=4 * volume),
+        Case("low rank step, all blocks of 8^3, 4 x 256^3",
+             None, 36.0, 154, 0, solve + " (PR 117)", vectors=2, image=4 * volume),
+        signal_model(),
+    ]  # fmt: skip
+
+
+def signal_model() -> Case:
+    """A product J^H E^H E J of the T1 fit of a volume (bench_volume_t1.py): 40 images,
+    8 coils, few spokes an image, gridded on 1.25 times the size.  Estimated by hand,
+    as the planner does not count gridding: the maps twice and what waits between the
+    trips, as in ``least``; today three passes of cuFFT each way, and a grid cleared."""
+    points, images, coils, up = 192**3, 40, 8, 1.25
+    one = points * images * coils * COMPLEX
+    needed = one * (2 + 2 * 2 * up)
+    moves = one * (2 + (2 * 3 * 2 + 1) * up**3)
+    return Case(
+        "J^H A^H A J, 40 images, 8 coils, 192^3 (estimate)",
+        *(None, 1330, 922, None, "bench_volume_t1.py, 2026-12-25"),
+        vectors=1,
+        image=needed / MIB,
+        moves=moves,
+    )
+
+
+#: What a process holds on the card before any data: the least peak on record is 338.
+CONTEXT = 330
+
+
+def added(op, coils) -> float:
+    """MiB beside the data: the answer, and what waits for one coil between trips."""
+    waits = (least(op)[2] / coils) if least(op)[1] > 1 else 0.0
+    return (COMPLEX * math.prod(op.ishape) + waits) / MIB
+
+
+def card(op, coils) -> float:
+    """The same with the data: the image, the maps and the function."""
+    held = COMPLEX * math.prod(op.ishape) + bytes_of(op, Coils) + bytes_of(op, REST)
+    return CONTEXT + held / MIB + added(op, coils)
+
+
+def write():
+    """The least of the cases that every merge is timed on, for bench/round.py."""
+    rows = [
+        {"case": c.round, "least_ms": round(c.least_ms(), 2)}
+        | ({} if c.least_memory is None else {"least_mib": round(c.least_memory)})
+        for c in cases()
+        if c.round
+    ]
+    text = "".join(json.dumps(r) + "\n" for r in rows)
+    pathlib.Path(__file__).with_suffix(".jsonl").write_text(text)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    p.add_argument("--markdown", action="store_true")
+    p.add_argument("--write", action="store_true", help="bench/limits.jsonl")
+    a = p.parse_args()
+    if a.write:
+        return write()
+    head = ("case", "least ms", "arithmetic ms", "trips", "passes ms", "took ms",
+            "took / least", "took / passes", "peak MiB", "least MiB",
+            "from")  # fmt: skip
+    rows = []
+    for c in cases():
+        trips, work, now, low = 1, 0.0, None, c.least_ms()
+        if c.op is None:
+            now = c.moves or None
+            trips = 3 if c.moves else 1
+        else:
+            trips = least(c.op)[1]
+            beside = c.vectors * COMPLEX * math.prod(c.op.ishape)
+            now = c.times * (today(c.op, c.way) + beside)
+            work = c.times * arithmetic(c.op)
+        ms = 1e3 / A40.memory
+        rows.append((
+            c.name, f"{low:.1f}", f"{work / ARITHMETIC * 1e3:.1f}" if work else "",
+            trips,
+            "" if now is None else f"{now * ms:.1f}", c.took, f"{c.took / low:.1f}",
+            "" if now is None else f"{c.took / (now * ms):.2f}", c.peak,
+            "" if c.least_memory is None else f"{c.least_memory:.0f}", c.source,
+        ))  # fmt: skip
+    if a.markdown:
+        print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
+    for r in rows if a.markdown else [head, *rows]:
+        line = " | ".join(map(str, r))
+        print(f"| {line} |" if a.markdown else line)
+
+
+if __name__ == "__main__":
+    main()
