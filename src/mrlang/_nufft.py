@@ -343,9 +343,9 @@ def _into(dst: torch.Tensor, value: torch.Tensor) -> None:
 #: With ``compress=True``: how far beyond the samples the function of A^H A on the
 #: zero-filled grid is kept, in cells of the image's grid.  Radial and spiral samples,
 #: 32^3 and 64^3, one and four coefficients, 15 steps of conjugate gradients against
-#: those with the whole function: 3e-5 to 1e-3 off with samples weighted alike,
-#: 5e-4 to 2e-3 weighted for their density; with 2 cells up to 1e-2.  Four are 57 % of
-#: the function at 256^3, two 55 %.
+#: those with the whole function: 5e-4 to 2e-3 off with samples weighted for their
+#: density, 2e-5 without weights (6e-3 for a spiral with few samples); with 2 cells up
+#: to 1e-2, with one 6e-2.  Four are 57 % of the function at 256^3, two 55 %.
 REACH = 4.0
 
 
