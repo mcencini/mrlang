@@ -38,18 +38,10 @@ from dataclasses import asdict, dataclass, fields, replace
 import torch
 
 from . import _counts, _host, _stream, _wisdom
+from ._call import extension
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
-#: Two ways are timed where the formula has them within this factor: about
-#: twice what it is off by on encodings it was not fitted to.
-CLOSE = 1.6
-#: And whatever the formula says where a trial of all of them takes less than
-#: this many seconds: small operators, where it is least accurate.
-CHEAP = 0.1
-#: Not where that would take longer than this many seconds (FFTW stops at two,
-#: ``FFTW_TIME_LIMIT``).
-PATIENCE = 2.0
 #: Counts with every change that makes kernels of the same form faster or
 #: slower: what was timed before it is not looked at again.
 KERNELS = 1
@@ -71,79 +63,41 @@ class Machine:
     folds: float = 0.0  # products of a fold's kernel; 0: as the lines give them
     crossing: float = 6e9  # bytes from page-locked host memory, PCIe 3.0 x8
 
-    def __post_init__(self):
-        if not self.fast:
-            object.__setattr__(self, "fast", self.lines)
-        if not self.products:
-            object.__setattr__(self, "products", self.cache / 24)
-        if not self.folds:
-            object.__setattr__(self, "folds", self.lines)
+
+@functools.cache
+def _known() -> dict[str, dict]:
+    """The machines the planner knows by name, ``MACHINES`` (raw speeds, for a start
+    without measuring; ``measured`` on each), and what the passes of real operators
+    reach of those speeds, ``REACHED``.  In runtime/common/machines.h, where
+    ``tools/fit_cost.py`` writes them.  On a processor it is the time that is
+    multiplied (``_host.seconds``), and for products and numbers turned over their
+    price."""
+    cards, card, host = extension().machines()
+    names = [f.name for f in fields(Machine)]
+    return {
+        "MACHINES": {name: Machine(*speeds) for name, speeds in cards},
+        "REACHED": {
+            "cuda": dict(zip(names, card, strict=True)),
+            "cpu": dict(zip(_host.REACHED, host, strict=True)),
+        },
+    }
 
 
-#: Raw speeds by name, for a start without measuring (``measured`` on each).
-MACHINES: dict[str, Machine] = {
-    "NVIDIA A40": Machine(
-        memory=5.53e11,
-        cache=6.1e11,
-        holds=6 * 2**20,
-        library=3.0e11,
-        apart=2.22e11,
-        lines=1.37e11,
-        launch=6.3e-06,
-        crossing=2.449e10,
-    ),
-}
-
-#: What the passes of real operators reach of a machine's raw speeds, fitted
-#: by ``tools/fit_cost.py`` to ``bench/timings.jsonl``.  On a processor
-#: (``bench/timings-cpu.jsonl.gz``) it is the time that is multiplied
-#: (``_host.seconds``), and for products and numbers turned over their price.
-REACHED: dict[str, dict[str, float]] = {
-    "cuda": {
-        "memory": 0.877,
-        "cache": 18.3,
-        "library": 6.57,
-        "apart": 0.157,
-        "lines": 3.09,
-        "launch": 0.68,
-        "products": 132.0,
-        "fast": 41.6,
-        "folds": 0.35,
-        "crossing": 1.02,
-    },
-    "cpu": {
-        "moving": 0.71,
-        "along": 0.87,
-        "across": 1.51,
-        "within": 1.03,
-        "mixed": 1.71,
-        "paired": 1.51,
-        "turned": 0.913,
-        "region": 2.22,
-        "fresh": 1.11,
-        "huge": 0.00724,
-    },
-}
+def __getattr__(name: str):
+    # Not before they are asked for: the library is built with mrlang's own tools.
+    if name in ("MACHINES", "REACHED"):
+        return _known()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def seconds(passes: list[_counts.Pass], m: Machine) -> float:
-    """The time the passes take on a card."""
-    total = 0.0
-    for p in passes:
-        # The part of the data that is still in the cache when it is needed
-        # again: all of it up to the cache's size, none from twice that on.
-        kept = min(1.0, max(0.0, 2.0 - p.flight / m.holds))
-        if p.work and not p.library:
-            # A line kernel's launch finds nothing there: its lines
-            # lie across those the one before has written.  With this the
-            # formula's picks lose 2 % on average on the A40, 6 % without, when
-            # it took 2-D images coil by coil through line kernels.
-            kept = 0.0
-        total += p.moved * ((1.0 - kept) / m.memory + kept / m.cache)
-        rate = m.lines if not p.library else m.apart if p.apart else m.library
-        products = p.folds / m.folds if p.folds else p.points / m.products
-        total += p.work / rate + products + p.calls * m.launch
-    return total
+    """The time the passes take on a card (runtime/common/card.h)."""
+    return extension().card_seconds(tuple(passes), _numbers(m))
+
+
+def _numbers(m: Machine) -> tuple[float, ...]:
+    """A card as the planner takes it."""
+    return tuple(getattr(m, f.name) for f in fields(Machine))
 
 
 # --- the machine ------------------------------------------------------------
@@ -269,11 +223,11 @@ def raw(device: torch.device) -> Machine:
         names = [f.name for f in fields(Machine)]
         if all(isinstance(known.get(n), int | float) for n in names):
             return Machine(**{n: float(known[n]) for n in names})
-    shipped = MACHINES.get(called.partition("|")[0])
+    shipped = _known()["MACHINES"].get(called.partition("|")[0])
     if shipped is not None:
         return shipped
     if not _wisdom.on():
-        return next(iter(MACHINES.values()))
+        return next(iter(_known()["MACHINES"].values()))
     m = measured(device)
     _wisdom.put("machines", called, asdict(m))
     return m
@@ -289,35 +243,27 @@ def processor() -> _host.Processor:
     known = _wisdom.get("machines", called)
     if known is not None:
         with contextlib.suppress(TypeError, ValueError):
-            return _host.Processor(
-                **{
-                    k: v
-                    for k, v in known.items()
-                    if k in _host.Processor.__match_args__
-                }
-            )
+            return _host.kept(known)
     if not _wisdom.on():
         return _host.shipped(threads, library)
     m = _host.measured(threads, library)
-    _wisdom.put("machines", called, asdict(m))
+    _wisdom.put("machines", called, m._asdict())
     return m
 
 
 def predicted(op, way: str, device: torch.device) -> float:
     """The seconds an operator takes by one of its kernels (``kernel_of``)."""
     if device.type != "cpu":
-        return seconds(getattr(_counts, way)(op), machine(device))
-    m = processor()
-    return _host.seconds(getattr(_host, way)(op, m.threads), m, REACHED["cpu"])
+        m = _numbers(machine(device))
+        return _counts.counted(op).on_card(_counts.way(op, way), m)
+    return _host.predicted(op, way, processor(), _known()["REACHED"]["cpu"])
 
 
 @functools.lru_cache(maxsize=32)
 def _reached(m: Machine, kind: str) -> Machine:
-    part = REACHED[kind]
-    values = asdict(m)
-    for n, k in part.items():
-        values[n] = values[n] / k if n == "launch" else values[n] * k
-    return Machine(**values)
+    part = _known()["REACHED"][kind]
+    reached = tuple(part.get(f.name, 1.0) for f in fields(Machine))
+    return Machine(*extension().scaled(_numbers(m), reached))
 
 
 def machine(device: torch.device) -> Machine:
@@ -341,11 +287,8 @@ def _several() -> bool:
 def near(costs: dict) -> list:
     """The ways worth a trial, the one predicted fastest first; that one alone
     where the others are too far behind or a trial would take too long."""
-    order = sorted(costs, key=costs.get)
-    if TRIALS * sum(costs.values()) < CHEAP:
-        return order
-    close = [n for n in order if costs[n] < CLOSE * costs[order[0]]]
-    return close if TRIALS * sum(costs[n] for n in close) < PATIENCE else order[:1]
+    names = list(costs)
+    return [names[i] for i in extension().near(tuple(costs.values()), TRIALS)]
 
 
 def pick(

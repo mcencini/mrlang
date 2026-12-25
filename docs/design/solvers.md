@@ -179,7 +179,18 @@ solves `v = g + (df/ds)^T v` by repeating the gradient of that step. So the
 memory does not grow with the number of steps, and the gradient does not depend on
 how the point was reached: that of `rho` is zero. `anderson=5` mixes the last five
 states, which took a third of the steps on small problems with IST and
-half as many with ADMM and total variation, for ten more states of memory.
+half as many with ADMM and total variation. Around a small network that does not expand
+(32^3, 4 coils, `tol` 1e-4) 33 steps forward and 42 of the gradient became 17 and 21 with
+`anderson=3`, and 15 and 15 with 5. It keeps ten arrays, of ADMM only `z + u` and what
+that was off by: the image and the residual are those of the last step. The mixing is a
+part of the loop in C++ (`mix` in `runtime/layers.h`), which Python calls by itself where
+the step has a network in it. On a card large arrays of older steps stay in page-locked
+host memory, where the passes read them, so the card holds one array more than without.
+
+While a step of the gradient solves its linear system, three large images wait in host
+memory on a card: the sum so far, the gradient of the loss, and what the network saw. The
+last term is handed to the step, which uses its memory. What is left on the card is what
+the solve itself needs and the caller's own arrays.
 
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
@@ -201,7 +212,7 @@ What makes a whole run lean and fast:
   from `z + u`, which moves by `alpha (image - z)`, and both are at hand within the
   step. So no state is kept to compare with, and a step works in the arrays of the
   last one, as in `mr.Unrolled`. It stops when `z + u` moves by less than `tol` of its
-  norm; other blocks and `anderson` compare all arrays of two states. In C++ the two
+  norm; other blocks compare all arrays of two states, `anderson` those that it mixes. In C++ the two
   norms are numbers of the list (`Step::measure`).
 - **ADMM's state is `w = z + u` alone, also of a network** (`ADMMBlock.settled`). A step
   then begins with the network, `z = D(w)` and `u = w - z`, and ends with the new `w`:

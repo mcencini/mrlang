@@ -14,9 +14,11 @@ import math
 from collections.abc import Callable
 
 import torch
+from torch.autograd import forward_ad as fwAD
+from torch.autograd.function import once_differentiable
 
 from . import _native, _stream
-from ._autograd import apart, plain, recorded
+from ._autograd import apart, learning, plain, recorded
 
 __all__ = ["nmapg"]
 
@@ -190,7 +192,7 @@ def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
     return x
 
 
-def _implicit(x, normal, b, prior, iters: int, tol: float = 1e-5) -> torch.Tensor:
+def _implicit(x, normal, b, prior, iters: int) -> torch.Tensor:
     """``x``, the minimizer, with the derivative of one: of the residual
     ``N x - b + dg(x)`` with ``x`` held, through ``(N + d2g)^-1``."""
     residual = normal(x) - b + prior.gradient(x)
@@ -199,33 +201,76 @@ def _implicit(x, normal, b, prior, iters: int, tol: float = 1e-5) -> torch.Tenso
     point = x.detach().requires_grad_()
     with torch.enable_grad():
         slope = prior.gradient(point)
-
-    def solve(w):
-        """Conjugate gradients.  The second derivative is linear over real numbers
-        only, so the dot products are real."""
-        with torch.no_grad():
-
-            def apply(p):
-                (h,) = torch.autograd.grad(slope, point, p, retain_graph=True)
-                return h.add_(normal(p))
-
-            u, r, p = torch.zeros_like(w), w.clone(), w.clone()
-            size = first = _dot(r, r)
-            for _ in range(iters):
-                if size <= tol**2 * first:
-                    break
-                Ap = apply(p)
-                along = _dot(p, Ap)
-                if along <= 0:  # not convex there
-                    break
-                u.add_(p, alpha=size / along)
-                r.add_(Ap, alpha=-size / along)
-                size, last = _dot(r, r), size
-                p.mul_(size / last).add_(r)
-            return u
-
-    residual.register_hook(solve)
+    residual.register_hook(lambda w: _inverse(slope, point, normal, w, iters))
     return x - (residual - residual.detach())
+
+
+def _inverse(slope, point, normal, w, iters: int, tol: float = 1e-5):
+    """``(N + d2g)^-1 w`` by conjugate gradients, for the gradient ``slope`` of ``g`` at
+    ``point``.  Its derivative is linear over real numbers only, so the dot products
+    are real."""
+    with torch.no_grad():
+
+        def apply(p):
+            (h,) = torch.autograd.grad(slope, point, p, retain_graph=True)
+            return h.add_(normal(p))
+
+        u, r, p = torch.zeros_like(w), w.clone(), w.clone()
+        size = first = _dot(r, r)
+        for _ in range(iters):
+            if size <= tol**2 * first:
+                break
+            Ap = apply(p)
+            along = _dot(p, Ap)
+            if along <= 0:  # not convex there
+                break
+            u.add_(p, alpha=size / along)
+            r.add_(Ap, alpha=-size / along)
+            del Ap
+            size, last = _dot(r, r), size
+            p.mul_(size / last).add_(r)
+        return u
+
+
+class _Proximal(torch.autograd.Function):
+    """``z``, the minimizer of ``g(z) + |z - v|^2 / (2 step)``, with its gradient by
+    ``v``, ``step`` and what ``g`` learns.  It keeps ``z`` alone, in host memory where
+    that is a large one of a card, and takes the gradient of ``g`` there again."""
+
+    @staticmethod
+    def forward(ctx, prior, iters, z, v, step, *learned):
+        ctx.prior, ctx.iters, ctx.step, ctx.device = prior, iters, float(step), z.device
+        ctx.like = step.new_empty(()) if isinstance(step, torch.Tensor) else None
+        ctx.aside = _stream.aside(z)
+        # What is learned too, so that PyTorch notices if it has changed by then.
+        ctx.save_for_backward(None if ctx.aside is not None else z, *learned)
+        return z.view_as(z)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, w):
+        z, *learned = ctx.saved_tensors
+        if ctx.aside is not None:
+            z = _stream.fetched(ctx.aside, ctx.device)
+        c, wants = 1.0 / ctx.step, list(ctx.needs_input_grad[3:])
+        if not learning():
+            wants[1:] = [False] * (len(wants) - 1)
+        point = z.detach().requires_grad_()
+        del z
+        with torch.enable_grad():
+            slope = ctx.prior.gradient(point)
+        # z - v = -step dg(z), of which ``step`` moves the solution.
+        slant = slope.detach() if wants[1] else None
+        slope = torch.autograd.graph.get_gradient_edge(slope)
+        u = _inverse(slope, point, lambda p: p * c, w, ctx.iters)
+        by_step = ctx.like.new_tensor(-c * _dot(u, slant)) if wants[1] else None
+        del slant
+        some = [t for t, on in zip(learned, wants[2:], strict=True) if on]
+        made = iter(torch.autograd.grad(slope, some, u) if some else ())
+        return (
+            *(None, None, None, u.mul_(c) if wants[0] else None, by_step),
+            *(next(made).neg() if on else None for on in wants[2:]),
+        )
 
 
 def _norm(x) -> float:
@@ -289,4 +334,15 @@ def proximal(prior, v, step, iters: int = 100, tol: float = 1e-4) -> torch.Tenso
             z = _descend(prior, v, c, bounds, iters, tol)
         else:
             z = _nmapg(c, v, prior, None, iters, tol, None, None)
-    return _implicit(z, scaled, v / step, prior, iters) if torch.is_grad_enabled() else z  # fmt: skip # noqa: E501
+    if not torch.is_grad_enabled():
+        return z
+    learned = [prior.weight, prior.sigma, *prior.net.parameters()]
+    learned = [t for t in learned if isinstance(t, torch.Tensor) and recorded(t)]
+    if not (learned or recorded(v, step)):
+        return z
+    if fwAD._current_level < 0 and all(
+        isinstance(t, torch.nn.Parameter) for t in prior.net.parameters()
+    ):
+        return _Proximal.apply(prior, iters, z, v, step, *learned)
+    # Weights that ``torch.func.functional_call`` put there are gone by then.
+    return _implicit(z, scaled, v / step, prior, iters)

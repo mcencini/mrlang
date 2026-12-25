@@ -32,9 +32,15 @@ struct SimplifyProductsPass
                       llvm::cl::desc("a volume into planes, and nothing else"),
                       llvm::cl::init(false)};
 
+  Option<bool> items{*this, "items",
+                     llvm::cl::desc("frames that are never joined, and nothing else"),
+                     llvm::cl::init(false)};
+
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    if (planes)
+    if (items)
+      mrlang::mri::populateItemRules(patterns);
+    else if (planes)
       mrlang::mri::populatePlaceRules(patterns);
     else if (normal)
       mrlang::mri::populateNormalRules(patterns);

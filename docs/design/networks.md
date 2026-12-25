@@ -315,6 +315,11 @@ Tried in ADMM (32^3, 20 iterations) and left out:
   from the converged one after 20 iterations at weights up to 0.01 (9.7e-2); at 0.2 it
   is 7.3e-2 away in place of 4.6e-2, and plain steps end at another image.
 
+For its gradient a proximal step keeps its result alone, on a card in host memory, and
+takes the gradient of the energy there once more in the backward pass. Before, it kept
+the residual of its equation with all that went into it: in a training step of six
+iterations (48^3, rank 4, CPU) 25 images are held now where 38 were, in the same time.
+
 ## Training an unrolled network in a given memory
 
 `mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
