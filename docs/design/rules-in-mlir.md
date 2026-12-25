@@ -428,7 +428,9 @@ The kernels one by one showed what the handmade code wasted, at 256^3:
 - 232 us there cleared the coefficients, though periodic bands are written in full, and 477 back
   copied them, as each level's result went among them. 196 and 70 carried the low band out
   and back in at every level. Now the low bands between levels have an array of their own, a
-  seventh of a volume (a third in the plane), and nothing is carried or copied.
+  seventh of a volume (a third in the plane), and nothing is carried or copied. In a prior's step,
+  there, threshold and back in one call, the image's own memory is that array: the bands of the
+  coarser levels lie in it too, as nobody else reads them.
 - A filter takes every other entry of a row, and the threads of a warp then asked half of the banks
   of shared memory. Even and odd entries lie apart now.
 

@@ -356,6 +356,10 @@ struct Levels {
   /// not `apart` is written among the bands first and carried over.
   cx *held[64];
   bool apart[64];
+  /// Bands that nobody else looks at lie where there is room: those of a level that has
+  /// a `home`, without gaps, there, and the finest low band stays among the coefficients.
+  bool loose = false;
+  cx *home[64] = {};
 
   /// Steps of one axis each; those of a level go from its last axis to its first.
   int axes(int64_t i) const {
@@ -422,24 +426,52 @@ struct Levels {
     }
   }
 
+  /// The same for bands that only the way back reads.  False: no room in the image.
+  bool place_loose(cx *_bands, cx *image) {
+    int64_t n[MAX_RANK], own[MAX_RANK];
+    if (here != count)
+      return false;
+    bands = _bands;
+    held[0] = bands;
+    apart[0] = true;
+    cx *next = image, *const end = image + dense(rank, shape, own);
+    for (int k = 1; k < levels; ++k) {
+      extent(k + 1, n); // of the low band
+      const int64_t size = dense(rank, n, own);
+      home[k] = next;
+      held[k] = next + (size << (first[k + 1] - first[k]));
+      apart[k] = true;
+      next = held[k] + (k < levels - 1 ? size : 0);
+    }
+    if (next > end) {
+      for (cx *&at : home)
+        at = nullptr;
+      return false;
+    }
+    loose = true;
+    return true;
+  }
+
   /// Level k as its kernel takes it; returns the number of blocks.
   int64_t level(Level &l, int k, bool back) const {
     l = {};
     unsigned done = 0;
-    int64_t extents[MAX_RANK], from[MAX_RANK], under[MAX_RANK];
+    int64_t extents[MAX_RANK], low[MAX_RANK], from[MAX_RANK], into[MAX_RANK], under[MAX_RANK];
     extent(k, extents);
-    if (k)
-      dense(rank, extents, from);
-    else
-      dense(rank, shape, from);
+    extent(k + 1, low);
     l.deepest = k == levels - 1 && here == count;
-    if (k < levels - 1 && apart[k]) {
-      int64_t low[MAX_RANK];
-      extent(k + 1, low);
-      dense(rank, low, under);
-    } else {
-      for (int d = 0; d < rank; ++d)
-        under[d] = inside[d];
+    dense(rank, extents, from);
+    dense(rank, low, under);
+    const bool among = k < levels - 1 ? !apart[k] || (loose && !k) : true;
+    for (int d = 0; d < rank; ++d) {
+      from[d] = loose && k == 1 ? inside[d] : from[d];
+      under[d] = among ? inside[d] : under[d];
+      into[d] = inside[d];
+    }
+    if (home[k]) {
+      for (int i = int(first[k]); i < first[k + 1]; ++i)
+        low[steps[i].axis] *= 2;
+      dense(rank, low, into);
     }
     for (int d = 0; d < 3; ++d)
       l.n[d] = l.bands[d] = 1, l.tiles[d] = 1;
@@ -450,9 +482,9 @@ struct Levels {
       done |= 1u << s.axis;
       l.n[d] = int(s.n);
       l.bands[d] = band(int(s.n), taps, mode);
-      l.high[d] = s.high;
+      l.high[d] = home[k] ? l.bands[d] : s.high;
       l.from[d] = from[s.axis];
-      l.into[d] = inside[s.axis];
+      l.into[d] = into[s.axis];
       l.under[d] = under[s.axis];
       const int64_t by = aligned ? 2 - taps : k ? 0 : shift[s.axis];
       l.shift[d] = int((by % s.n + s.n) % s.n);
@@ -463,7 +495,7 @@ struct Levels {
         l.size[l.others] = extents[d];
         l.image[l.others] = from[d];
         l.low[l.others] = under[d];
-        l.band[l.others++] = inside[d];
+        l.band[l.others++] = into[d];
         others *= extents[d];
       }
     const auto pairs = [&](int d) { return int64_t(back ? (l.n[d] + 1) / 2 : l.bands[d]); };
@@ -495,6 +527,13 @@ struct Levels {
       corner<true>(bands, held[k], rank, n, inside, own, 0, stream);
   }
 
+  /// `f`, which reads or writes the bands, for those of level k.
+  template <class F> F at_home(F f, int k) const {
+    if (home[k])
+      f.data = home[k];
+    return f;
+  }
+
   /// Image to bands; `into` writes those that are results.
   template <int TAPS, class Filters, class From, class Into>
   void there(From image, Into into, Filters filters, cudaStream_t stream) const {
@@ -506,11 +545,11 @@ struct Levels {
         if (first[k + 1] - first[k] == 3)
           k_split<TAPS, true, Filters, F, Into>
               <<<blocks(n), 256, sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
-                  from, into, low(k), l, filters, mode, n);
+                  from, at_home(into, k), low(k), l, filters, mode, n);
         else
           k_split<TAPS, false, Filters, F, Into>
               <<<blocks(n), 128, sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
-                  from, into, low(k), l, filters, mode, n);
+                  from, at_home(into, k), low(k), l, filters, mode, n);
       };
       if (k)
         run(Plain{held[k - 1]});
@@ -534,11 +573,11 @@ struct Levels {
         if (first[k + 1] - first[k] == 3)
           k_join<TAPS, true, Filters, From, I>
               <<<blocks(n), 256, sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
-                  from, low(k), into, l, filters, how, n);
+                  at_home(from, k), low(k), into, l, filters, how, n);
         else
           k_join<TAPS, false, Filters, From, I>
               <<<blocks(n), 128, sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
-                  from, low(k), into, l, filters, how, n);
+                  at_home(from, k), low(k), into, l, filters, how, n);
       };
       if (k)
         run(Plain{held[k - 1]});

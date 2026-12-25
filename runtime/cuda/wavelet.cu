@@ -124,7 +124,9 @@ mrlang_cuda_wavelet(void *data, int rank, const int64_t *stride, const Step *ste
 /// The transforms of a proximal step: `there`, the image, on a grid turned by
 /// `shift`, to its bands, shrunk by t; `again` back.  The levels along one axis go
 /// in place, by the function above.  The low bands between the others lie in `room`, an
-/// array for all of them, or in the image, which is not kept then.  Returns 1 for an error, 2 for a transform that is not done here.
+/// array for all of them, or in the image, which is not kept then.  With both ways the
+/// coefficients are not left in `coefficients` as a transform would leave them.
+/// Returns 1 for an error, 2 for a transform that is not done here.
 extern "C" __attribute__((visibility("default"))) int
 mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int64_t *shape,
                            const int64_t *whole, const int64_t *shift, const Step *steps,
@@ -156,7 +158,9 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
   }
   cx *const a = static_cast<cx *>(image), *const c = static_cast<cx *>(coefficients);
   const auto stream = static_cast<cudaStream_t>(queue);
-  all.place(c, a, static_cast<cx *>(room));
+  // The bands of a whole step are nobody's but its own.
+  if (!(there && again && all.place_loose(c, a)))
+    all.place(c, a, static_cast<cx *>(room));
   const char *wrong = nullptr;
   Bank bank;
   const bool known = with_taps(taps, [&](auto TAPS) {
