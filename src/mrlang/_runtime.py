@@ -323,44 +323,44 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
     return _NUFFT[kind]
 
 
-_LOW_RANK: dict[str, ctypes.CDLL | None] = {}
+_ON_BLOCKS: dict[tuple[str, str], ctypes.CDLL | None] = {}
+
+
+def _on_blocks(name: str, kind: str) -> ctypes.CDLL | None:
+    """A module that does something to every block of an image in place, as cut by
+    the table of runtime/blocks.h, or None where it is not built."""
+    if (name, kind) not in _ON_BLOCKS:
+        lib = None
+        path = _file(name, kind) if kind in ("cpu", "cuda") else None
+        if path is not None and path.is_file():
+            if kind == "cpu":
+                _preload_openmp()
+            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
+            last = ctypes.c_int if kind == "cpu" else ctypes.c_void_p
+            head = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_float]
+            fn = getattr(lib, f"mrlang_{kind}_{name}")
+            fn.restype = ctypes.c_char_p  # null, or what went wrong
+            fn.argtypes = [*head, ctypes.c_void_p, last]
+            fn = getattr(lib, f"mrlang_{kind}_{name}_room")
+            fn.restype = ctypes.c_int64
+            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            fn = getattr(lib, f"mrlang_{kind}_{name}_derivative")
+            fn.restype = ctypes.c_char_p
+            fn.argtypes = [*head, *(ctypes.c_void_p,) * 3, last]
+        _ON_BLOCKS[name, kind] = lib
+    return _ON_BLOCKS[name, kind]
 
 
 def low_rank_library(kind: str) -> ctypes.CDLL | None:
     """The module that shrinks the singular values of image blocks in place
     (runtime/low_rank.h), or None where it is not built."""
-    if kind not in _LOW_RANK:
-        lib = None
-        path = _file("low_rank", kind) if kind in ("cpu", "cuda") else None
-        if path is not None and path.is_file():
-            if kind == "cpu":
-                _preload_openmp()
-            lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
-            fn = getattr(lib, f"mrlang_{kind}_low_rank")
-            fn.restype = ctypes.c_char_p  # null, or what went wrong
-            fn.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_float,
-                ctypes.c_void_p,
-                ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
-            ]
-            fn = getattr(lib, f"mrlang_{kind}_low_rank_room")
-            fn.restype = ctypes.c_int64
-            fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
-            fn = getattr(lib, f"mrlang_{kind}_low_rank_derivative")
-            fn.restype = ctypes.c_char_p
-            fn.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_float,
-                *(ctypes.c_void_p,) * 3,
-                ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
-            ]
-        _LOW_RANK[kind] = lib
-    return _LOW_RANK[kind]
+    return _on_blocks("low_rank", kind)
+
+
+def block_transform_library(kind: str) -> ctypes.CDLL | None:
+    """The module that shrinks a transform of image blocks in place
+    (runtime/block_transform.h), or None where it is not built."""
+    return _on_blocks("block_transform", kind)
 
 
 _WAVELET: dict[str, ctypes.CDLL | None] = {}
@@ -529,13 +529,16 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
             bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]
             turn = getattr(lib, f"mrlang_{kind}_turn_on")
-            turn.argtypes, turn.restype = [
-                ptr,
-                ptr,
-                ctypes.c_int64,
-                ptr,
-                last,
-            ], fn.restype
+            turn.argtypes, turn.restype = (
+                [
+                    ptr,
+                    ptr,
+                    ctypes.c_int64,
+                    ptr,
+                    last,
+                ],
+                fn.restype,
+            )
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 

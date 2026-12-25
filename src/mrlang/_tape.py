@@ -129,7 +129,7 @@ class Stepped:
 def _alone(prior) -> bool:
     from . import priors as P
 
-    return type(prior) in (P.Wavelet, P.LocallyLowRank)
+    return type(prior) in P.STEPS
 
 
 def _facts(prior, shape) -> tuple | None:
