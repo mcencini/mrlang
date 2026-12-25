@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import math
 import weakref
 from collections.abc import Hashable, Sequence
 
@@ -441,19 +442,58 @@ def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = Fa
     return new if changed else op
 
 
-class Spread:
+class Spread(Later):
     """Weights that are alike along some axes, as they were given: written out
     in full only for a kernel that reads them so.  A mask over (frames, z, y)
     of 48 frames at 256^3 is 12 MiB, and 3 GiB with a value for every sample;
     the normal operator of a subspace encoding needs it once, to make its
-    matrix.  Copies of an operator share it, and so the array."""
+    matrix.  Copies of an operator share it, and so the array.
 
-    def __init__(self, compact: torch.Tensor, shape: Sequence[int]) -> None:
+    A small one is written out once and kept.  A large one (``LEAST`` bytes) is
+    written out for as long as somebody runs kernels on it: a call, a slab of
+    one, a solve.  That is a pass over memory, beside the transforms of all the
+    coils, and with the mask of a volume it frees half an image between calls."""
+
+    LEAST = 32 << 20
+
+    def __init__(
+        self, compact: torch.Tensor, shape: Sequence[int], brief: bool = False
+    ) -> None:
         self.compact, self.shape = compact, tuple(shape)
+        self.brief = brief  # not kept, small as they may be: there are many
+        self._made = None  # a weak reference to what is written out now
 
     def view(self) -> torch.Tensor:
         """All of them, in the memory of what was given."""
         return self.compact.expand(self.shape)
+
+    @property
+    def bytes(self) -> int:
+        """What they take written out."""
+        return math.prod(self.shape) * self.compact.element_size()
+
+    @property
+    def fleeting(self) -> bool:
+        """Whether they are written out for a while only."""
+        whole = tuple(self.compact.shape) == self.shape
+        return not whole and (self.brief or self.bytes >= self.LEAST)
+
+    def make(self) -> torch.Tensor:
+        """All of them written out: whoever passes the array to a kernel holds
+        it until the kernel has run."""
+        if not self.fleeting:
+            return self.whole()
+        made = self._made and self._made()
+        if made is None:
+            made = self.view().contiguous()
+            self._made = weakref.ref(made)
+        return made
+
+    def part(self, n: int, take) -> Spread:
+        """Those of ``n`` entries of the leading axis, which ``take`` slices."""
+        w = self.compact
+        w = take.rows(w) if w.shape[0] == self.shape[0] else take.whole(w)
+        return Spread(w, (n, *self.shape[1:]), brief=True)
 
     def whole(self) -> torch.Tensor:
         """All of them written out, from now on."""
@@ -461,7 +501,7 @@ class Spread:
         return self.compact
 
     def _moved(self, move) -> Spread:
-        return Spread(move(self.compact), self.shape)
+        return Spread(move(self.compact), self.shape, self.brief)
 
 
 def as_given(op) -> torch.Tensor:
@@ -470,6 +510,14 @@ def as_given(op) -> torch.Tensor:
     if "weights" not in op.__dict__ and "_spread" in op.__dict__:
         return op._spread.view()
     return op.weights
+
+
+def fleeting(op) -> Spread | None:
+    """The weights of ``op`` if they are written out for a while only."""
+    if "weights" in op.__dict__:
+        return None
+    spread = op.__dict__.get("_spread")
+    return spread if spread is not None and spread.fleeting else None
 
 
 def _once(w: torch.Tensor, first: int = 0) -> torch.Tensor:
@@ -606,7 +654,7 @@ class Multiply(_Weighted):
     def _argument(self):
         """What stands for the weights in a kernel's argument list: the
         tensor, or a :class:`Later` that makes it when a kernel first runs."""
-        return self.weights
+        return fleeting(self) or self.weights
 
 
 class Diagonal(Multiply):
@@ -1367,6 +1415,34 @@ def _real_parts(left: LinearOperator, right: LinearOperator) -> bool:
     if right.scale is None and isinstance(left, RealPart):
         return left.scale is None and left.count == right.count
     return adjoint_pair(left, right)
+
+
+def real_images(normal) -> LinearOperator | None:
+    """What drops the imaginary part that ``normal``, and every sum of such, does
+    not see of an image (``RealPart``); None where it sees all of one.
+
+    A system of ``normal`` and finite differences alone says nothing of an
+    imaginary constant.  Its solutions have none, as ``A.H(y)`` has none, but the
+    gradient of a loss by them may: the solve for that gradient never ends unless
+    it is dropped first, which changes no derivative of a solution."""
+    if not isinstance(normal, LinearOperator):
+        return None
+    factors, moves = normal._factors(), []
+    last = factors[-1]
+    if len(factors) == 1 and last.__dict__.get("terms") and last.ishape == last.oshape:
+        found = [real_images(term) for term in last.terms]
+        parts = {
+            f and tuple(g.__dict__.get("count") for g in f._factors()) for f in found
+        }
+        return found[0] if len(parts) == 1 else None
+    for f in reversed(factors):
+        if isinstance(f, RealPart) and f.count:
+            part = RealPart(f.ishape, f.count)
+            return _product([*(m.H for m in moves), part, *reversed(moves)])
+        if not getattr(f, "_view", False):
+            return None
+        moves.append(f)
+    return None
 
 
 def _through(left: LinearOperator, right: LinearOperator) -> bool:

@@ -33,9 +33,9 @@ def test_the_cpu_default_gives_way_to_the_sets_under_a_small_budget():
     n = 16
     maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g)
     traj = (torch.rand(3000, 3, generator=g) - 0.5) * n
-    assert "zero-filled" in mr.Sense(maps, traj=traj).N.plan()
+    assert "zero-filled" in mr.Sense(maps, traj=traj, toeplitz=True).N.plan()
     with mr.memory(budget=64 * 1024):
-        plan = mr.Sense(maps, traj=traj).N.plan()
+        plan = mr.Sense(maps, traj=traj, toeplitz=True).N.plan()
     assert "zero-filled" not in plan and "sum of 8 terms" in plan
 
 

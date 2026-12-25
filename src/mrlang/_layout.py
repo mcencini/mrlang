@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
@@ -225,35 +226,59 @@ class _Lines(Diagonal):
     _shared = (2,)
 
 
+class _LineMix(Mix):
+    """A packed matrix across the coefficients of ``(coils, coefficients, z, y,
+    x)``, one for every ``x``: ``weights`` is ``(entries, z, y, 1)``."""
+
+    def __init__(self, weights: torch.Tensor, shape) -> None:
+        self.ishape = self.oshape = tuple(shape)
+        self.axis, self.packed, self.places = 1, True, None
+        self.weights = weights
+        self._keep_live(weights)
+
+    def _emit(self, e) -> str:
+        elem = "complex<f32>" if self.weights.is_complex() else "f32"
+        w = f"tensor<?x?x?x1x{elem}>"
+        return e.emit(
+            f"mri.mix {e.weight(self.weights, w)} {{axis = 1, packed = true}} : {w} as {self.type}"  # noqa: E501
+        )
+
+
 def columns(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along the readout, without its
     transform there (runtime/cuda/lines/columns.cuh): a processor's kernel then
     takes a few places of the readout through all coils, and no coil's image is an
-    array; a card's holds one coil's volume.  None where it is not one, or that
-    kernel is missing.  Maps kept as k-space kernels are made in the kernel, a
-    piece at a time.  Whole transforms are a circulant whether they are centred or
-    not: the weights move, no sign."""
+    array; a card's holds one coil's volume.  With a temporal basis on a processor
+    alone.  None where it is not one, or that kernel is missing.  Maps kept as
+    k-space kernels are made in the kernel, a piece at a time.  Whole transforms are
+    a circulant whether they are centred or not: the weights move, no sign."""
     card = device.type == "cuda"
     if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
         return None
     found = _flat(normal)
-    if found is None or found.lead or (card and found.kernels is not None):
+    if found is None or found.lead > 1 or (card and found.kernels is not None):
         return None
-    if found.order[0] != 2 or found.corner is not None:
+    lead = found.lead
+    if found.order[0] != lead + 2 or found.corner is not None:
         return None
     C, w = normal._factors()[-1], found.between
     if not _cost.columned(C.oshape[0], C.ishape, card):
         return None
-    if card and not all(_runtime.transforms(n) for n in C.ishape[:2]):
+    if card and (lead or not all(_runtime.transforms(n) for n in C.ishape[:2])):
         return None
-    w = torch.fft.ifftshift(w) if found.centred else w
-    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    w = torch.fft.ifftshift(w, dim=(-2, -1)) if found.centred else w
+    w = w[..., None].contiguous()
+    F = FFT(C.oshape, axes=(lead + 1, lead + 2), centred=False)
+    if lead:
+        K = _LineMix(w.float() if w.dtype == torch.bfloat16 else w, C.oshape)
+    else:
+        K = _Lines(w, C.oshape)
     scale = None
     if found.kernels is not None:
         C, scale = _coils.Made(C), C.scale
-    made = C.H @ F.H @ _Lines(w[..., None].contiguous(), C.oshape) @ F @ C
+    made = C.H @ F.H @ K @ F @ C
     if scale is not None:
-        S = Diagonal(scale)
+        S = Diagonal(scale, C.ishape)
         made = S @ made @ S
     if not _runtime.line_kernel(made, device):
         return None
@@ -373,6 +398,7 @@ class Flat:
         self.lead = len(shape) - 3
         self.coils, self.count = coils, self.image[1] if self.lead else 1
         self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
+        self._crossing: _Crossing | None = None
 
     def room(self, places: int, device) -> torch.Tensor:
         """An array for the maps of so many places."""
@@ -390,10 +416,15 @@ class Flat:
             axis = self.order[0] - self.lead
             _coils.maps_at(self.kernels, axis, first, room)
         else:
-            maps, into = self.maps.narrow(1, first, room.shape[1]), room
+            maps, into = self.maps, room
             if self.pairs:  # both parts of an entry in one step
                 maps, into = maps.view(torch.int32), room.view(torch.int32)
-            _bring(maps, into)
+            if into.is_cuda and maps.device.type == "cpu":
+                if self._crossing is None:
+                    self._crossing = _Crossing(maps, into)
+                self._crossing.fill(into, first)
+            else:
+                _bring(maps.narrow(1, first, into.shape[1]), into)
         if phase is not None:
             some = self._turned(phase).narrow(0, first, room.shape[1])
             _times(room, some.contiguous(), self.pairs, room)
@@ -447,6 +478,54 @@ def _bring(maps: torch.Tensor, into: torch.Tensor) -> None:
     for one, to in zip(maps, into, strict=True):
         packed.copy_(one.permute(*rest, 0))
         to.copy_(turned)
+
+
+class _Crossing:
+    """Coil maps in host memory, brought to a card a few places at a time.  Along the
+    readout those are read across memory, which takes longer than the way to the card,
+    so the next ones are gathered into page-locked memory while the card works on
+    those at hand (the overlap of bartorch's ``Patchwise``, here for the maps)."""
+
+    def __init__(self, maps: torch.Tensor, like: torch.Tensor) -> None:
+        self.maps, self.size = maps, like.shape[1]
+        shape, dtype, pinned = like.shape, like.dtype, like.is_cuda
+        self.slots = [_locked(shape, dtype, pinned) for _ in range(2)]
+        self.left: list = [None, None]  # when each has been read by the card
+        self.turn, self.coming = 0, None
+        self.worker = ThreadPoolExecutor(1, "mrlang-maps")
+
+    def _gather(self, first: int, turn: int) -> torch.Tensor:
+        if self.left[turn] is not None:
+            self.left[turn].synchronize()
+        _bring(self.maps.narrow(1, first, self.size), self.slots[turn])
+        return self.slots[turn]
+
+    def fill(self, into: torch.Tensor, first: int) -> None:
+        ready = None
+        if self.coming is not None:
+            at, turn, gathered = self.coming
+            ready = gathered.result()  # also where it is not wanted: it has the slot
+            self.coming = None
+        if ready is None or at != first:
+            turn = self.turn
+            ready = self._gather(first, turn)
+        into.copy_(ready, non_blocking=True)
+        if into.is_cuda:
+            self.left[turn] = torch.cuda.current_stream(into.device).record_event()
+        self.turn = 1 - turn
+        # After the last places a solver begins again.
+        last = self.maps.shape[1] - self.size
+        after = 0 if first >= last else min(first + self.size, last)
+        if last:
+            gathered = self.worker.submit(self._gather, after, self.turn)
+            self.coming = after, self.turn, gathered
+
+
+def _locked(shape, dtype, pinned: bool) -> torch.Tensor:
+    try:
+        return torch.empty(shape, dtype=dtype, pin_memory=pinned)
+    except RuntimeError:  # no more memory may be page-locked
+        return torch.empty(shape, dtype=dtype)
 
 
 def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):

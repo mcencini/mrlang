@@ -268,10 +268,10 @@ template <class V> int64_t nmapg(V &v, Smooth &f, void **buffers) {
       v.run(Stepped{m.at(x.x), m.at(old.x)}, f.n, {}, {S0, S1}, false);
       v.read(S0, 2, s);
       if (s[0] < f.tol * f.tol * s[1])
-        return i + 1;
+        return smooth.add(i + 1, true);
     }
   }
-  return m.failed ? -1 : f.iters;
+  return m.failed ? -1 : smooth.add(f.iters, !(f.tol > 0));
 }
 
 /// g = g + c (z - b);  |g|^2, |z|^2 and <r, g>
@@ -317,7 +317,7 @@ template <class V> int64_t downhill(V &v, Smooth &f, void **buffers) {
     size = std::sqrt(s[0]);
     const double enough = f.tol * std::sqrt(s[1]);
     if (size <= f.low * enough || close == 5)
-      return i;
+      return smooth.add(i, true);
     if (r >= 0 && size > 2 * last && step > 1 / f.high) { // too far: part of the way back
       const double shorter = std::max(step / 4, 1 / f.high);
       v.combine(true, step - shorter, m.at(r), m.at(z), f.n);
@@ -335,7 +335,7 @@ template <class V> int64_t downhill(V &v, Smooth &f, void **buffers) {
     v.combine(true, -step, m.at(r), m.at(z), f.n);
     close = step * size <= enough ? close + 1 : 0;
   }
-  return f.iters;
+  return smooth.add(f.iters, !(f.tol > 0));
 }
 
 } // namespace mrlang_solvers

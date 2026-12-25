@@ -89,6 +89,9 @@ MRLANG_DEVICE cplx pair_of(const __nv_bfloat16* w, size_t i)
 /* The most coefficients a matrix in the innermost pass couples. */
 #define MRLANG_LINES_MOST 16
 
+/* The neighbours a processor takes through that matrix together. */
+#define MRLANG_LINES_RUN 64
+
 /* What a block may hold in shared memory on every card. */
 #define MRLANG_LINES_SHARED (48 * 1024)
 
@@ -143,6 +146,12 @@ struct Tune {
 };
 
 Tune& tune(void);
+
+/* The answers to that, beside those of a kernel that does not take the product. */
+enum Able { ABLE = 16, IN_PLACE = 1, ADDS = 2 };
+
+unsigned& query(void);	/* on its own for the same reason as `spending` */
+inline bool queried(void) { return 0 != query(); }
 
 /* Whether pass `k` (1: along z in, 2: along y in, 3: the innermost,
  * 4: along y back, 5: along z back) is left out. */
@@ -1547,6 +1556,26 @@ void over_threads(size_t count, F f)
 
 extern "C" int mrlang_max_threads(void);
 
+/* The neighbours a panel holds of `most`, in each of `rows` rows: the panels
+ * come out alike, and where they are few there is the same number for every
+ * thread.  Panels of 51 columns of 320 are seven, so that two threads of four
+ * wait half of the time for the others. */
+inline size_t shared_panel(unsigned P, size_t most, size_t rows)
+{
+	const size_t threads = (size_t)mrlang_max_threads();
+	const size_t fit = panel_of(P, most);
+	size_t across = (most + fit - 1) / fit;
+
+	if (rows * across < 8 * threads)
+		across = ((rows * across + threads - 1) / threads * threads + rows - 1) / rows;
+
+	const size_t even = (most + across - 1) / across;
+
+	const size_t whole = (even + 7) / 8 * 8; /* `turned` goes 8 at a time */
+
+	return (even >= 8 && whole <= fit) ? whole : even;
+}
+
 /* The largest volume between passes that a thread keeps for itself: beyond
  * the cache of a core the threads do better inside one volume (4 cores, 8
  * coils: 256^2, 1 MiB each, 2.5 ms against 3.6; 512^2, 4 MiB each, 17.6
@@ -1685,7 +1714,7 @@ template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 {
 	const unsigned P = l.P;
-	const size_t T = panel_of(P, m.nx);
+	const size_t T = shared_panel(P, m.nx, rows);
 	const size_t across = (m.nx + T - 1) / T;
 	const unsigned filled = (m.n_in < P) ? m.n_in : P;
 
@@ -1761,8 +1790,9 @@ auto middle_run(const Op op, cplx* row, size_t, unsigned, size_t g, unsigned fro
 		restrict_row[e] = op.mid(g + e, restrict_row[e]);
 }
 
+/* A matrix in the middle, a sample after the other. */
 template <class Op>
-auto middle_run(const Op& op, cplx* row, size_t S, unsigned count, size_t g, unsigned from, unsigned to) -> decltype(op.mix(g, row), void())
+void mix_places(const Op& op, cplx* row, size_t S, unsigned count, size_t g, unsigned from, unsigned to, long)
 {
 	for (unsigned e = from; e < to; e++) {
 
@@ -1776,6 +1806,21 @@ auto middle_run(const Op& op, cplx* row, size_t S, unsigned count, size_t g, uns
 		for (unsigned c = 0; c < count; c++)
 			row[c * S + e] = v[c];
 	}
+}
+
+/* Neighbours together, an entry of the matrix at a time: loops which the
+ * compiler vectorizes, over runs that stay in the first cache. */
+template <class Op>
+auto mix_places(const Op& op, cplx* row, size_t S, unsigned, size_t g, unsigned from, unsigned to, int) -> decltype(op.mix_run(g, row, S, 1))
+{
+	for (unsigned e = from; e < to; e += MRLANG_LINES_RUN)
+		op.mix_run(g + (e - from), row + e, S, (to - e < MRLANG_LINES_RUN) ? to - e : MRLANG_LINES_RUN);
+}
+
+template <class Op>
+auto middle_run(const Op& op, cplx* row, size_t S, unsigned count, size_t g, unsigned from, unsigned to) -> decltype(op.mix(g, row), void())
+{
+	mix_places(op, row, S, count, g, from, to, 0);
 }
 
 /* The innermost axis: a panel is some neighbouring rows, zero-filled,
@@ -2172,6 +2217,11 @@ inline unsigned& spending(void)
 	return on;
 }
 
+inline unsigned& query(void)
+{
+	static thread_local unsigned on = 0;
+	return on;
+}
 
 #endif
 

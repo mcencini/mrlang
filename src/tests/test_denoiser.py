@@ -436,8 +436,9 @@ def test_the_card_has_a_half_precision_copy_that_follows_the_weights():
 @CUDA
 @pytest.mark.parametrize("last", [False, True])
 def test_a_large_network_leaves_the_card_between_long_calls(monkeypatch, last):
-    monkeypatch.setattr(_denoiser, "_KEPT", 0)
-    monkeypatch.setattr(_denoiser, "_MOVING", 1e6)  # however short the call
+    Denoiser = mr.Denoiser
+    monkeypatch.setattr(Denoiser, "_small", lambda *_: False)
+    monkeypatch.setattr(Denoiser, "_leaves", lambda *_: True)  # however short the call
     net, x = seeded(Block), cplx(16, 16, 16, seed=9)
     how = {"randshift": False, "graphs": False, "channels_last": last}
     D = mr.Denoiser(net, 8, **how)
@@ -451,7 +452,7 @@ def test_a_large_network_leaves_the_card_between_long_calls(monkeypatch, last):
         assert D._copy[0] is held and D._copy[3][2] is first
         net.tail.weight.mul_(2)  # seen, as before
         assert rel(D(x, 0.1), mr.Denoiser(net, 8, **how)(x, 0.1)) < 1e-6
-        monkeypatch.setattr(_denoiser, "_MOVING", 0)
+        monkeypatch.setattr(Denoiser, "_leaves", lambda *_: False)
         D(x, 0.1)
         assert {t.device.type for t in D._parts()} == {"cuda"}
 
@@ -569,7 +570,7 @@ def test_an_unrolled_solver_is_the_solver():
     A, b = problem()
     prior = mr.priors.L1(0.02)
     with torch.no_grad():
-        want = mr.admm(A.N, b, prior, iters=5)
+        want = mr.admm(A.N, b, prior, iters=5, rho=0.5, cg_drop=0)
         model = mr.Unrolled(mr.ADMMBlock(prior), 5)
         assert rel(model(A.N, b), want) < 1e-5
         images = list(model.steps(A.N, b))
@@ -698,24 +699,27 @@ def test_attention_is_given_what_the_fused_kernels_take(heads, masked, monkeypat
 
 
 def test_what_the_denoiser_may_take_grows_with_the_program(monkeypatch):
-    card, held = torch.device("cuda"), 0
+    card, held, highest = torch.device("cuda"), 0, 0
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _: held)
-    monkeypatch.setattr(_denoiser, "_unnoticed", lambda _: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _: highest)
     found = []
     for held in (0, 1 << 30, 6 << 30):  # noqa: B007
         found.append(_denoiser._room(card) >> 20)
     assert found == [256, 256, 614]
+    highest = 8 << 30  # which the encoding needed: nobody sees it taken again
+    assert _denoiser._room(card) >> 20 == 2048
     assert _denoiser._room(torch.device("cpu")) >> 20 == 256
 
 
-def tuned(speed, kinds=("last", "graph", "batch"), possible=None, takes=None, room=0):
-    """What the denoiser settles for, where ``speed(way)`` is what it would measure."""
+def tuned(
+    speed, kinds=("last", "graph", "batch"), each=1, last=1.0, room=256, limit=16
+):
+    """What the denoiser settles for, where ``speed(way)`` is what it would measure.
+    In MiB, a patch takes ``each``, ``last`` times that with the channels last."""
     pace, tried = _denoiser._Pace(kinds), []
-    pace.possible = possible or (lambda way: way.batch <= 16)
-    # A patch of 1 MiB, unless told otherwise.
-    pace.takes = takes or (lambda w: w.batch * (1 + w.graph) << 20)
-    if room:
-        pace.comfortable = lambda: room << 20
+    sizes = int(each * 2**20), int(each * last * 2**20)
+    load = _denoiser._Load(*sizes, patches=1000, limit=limit, room=room << 20)
+    pace.load = lambda: load
     while pace.kinds:
         tried.append(pace.now)
         pace._judge(speed(pace.now))
@@ -733,7 +737,7 @@ def test_the_fastest_way_is_kept():
     assert way == Way(1, graph=True)
     way, _ = tuned(lambda w: w.batch / max(w.batch, 10), ["batch"])
     assert way == Way(16)
-    way, _ = tuned(lambda w: w.batch, ["batch"], lambda w: w.batch <= 5)
+    way, _ = tuned(lambda w: w.batch, ["batch"], limit=5)
     assert way == Way(4)
     # A network that cannot be recorded.
     way, _ = tuned(lambda w: 0.0 if w.graph else 1.0 + w.last)
@@ -742,40 +746,33 @@ def test_the_fastest_way_is_kept():
 
 def test_low_memory_comes_first():
     Way = _denoiser._Way
-
-    def takes(each, last=1.0):  # MiB of a patch, and what channels last make of it
-        return lambda w: int(
-            each * w.batch * (1.25 if w.graph else 1) * (last if w.last else 1) * 2**20
-            + w.graph * _denoiser._POOL
-        )
-
     # A UNet on an A40, 1/ms. Patches of 64 in 183 MiB: a graph is a fifth faster and
     # fits, two patches at once are not even tried.
-    way, tried = tuned(lambda w: 1.2**w.graph * w.batch, takes=takes(183))
+    way, tried = tuned(lambda w: 1.2**w.graph * w.batch, each=183)
     assert way == Way(graph=True)
     assert tried == [Way(), Way(last=True), Way(graph=True)]
     # Patches of 32 in 23 MiB: up to four at once, 115 MiB of activations.
     ms = {(1, 0): 6.8, (1, 1): 1.7, (2, 1): 2.6, (4, 1): 4.3, (8, 1): 8.2}
-    way, tried = tuned(lambda w: w.batch / ms[w.batch, w.graph], takes=takes(23))
+    way, tried = tuned(lambda w: w.batch / ms[w.batch, w.graph], each=23)
     assert way == Way(4, graph=True) and max(w.batch for w in tried) == 8
     # Patches of 32 in 32 MiB, 1/ms: eight fit without a graph only, and are faster.
     ms = {(1, 0): 6.0, (1, 1): 2.1, (2, 1): 3.6, (4, 1): 5.8, (8, 0): 9.1}
-    way, _ = tuned(lambda w: w.batch / ms[w.batch, w.graph], takes=takes(32))
+    way, _ = tuned(lambda w: w.batch / ms[w.batch, w.graph], each=32)
     assert way == Way(8)
     # A little faster is not worth more memory.
-    assert tuned(lambda w: 1.05**w.graph * w.batch**0.1, takes=takes(50))[0] == Way()
+    assert tuned(lambda w: 1.05**w.graph * w.batch**0.1, each=50)[0] == Way()
     # Less memory at about the same speed is taken, but not at a real loss.
-    assert tuned(lambda w: 0.97**w.last, takes=takes(186, 0.7))[0] == Way(last=True)
-    assert tuned(lambda w: 0.9**w.last, takes=takes(186, 0.7))[0] == Way()
-    assert tuned(lambda w: 1.05**w.last, takes=takes(100, 1.3))[0] == Way()
+    assert tuned(lambda w: 0.97**w.last, each=186, last=0.7)[0] == Way(last=True)
+    assert tuned(lambda w: 0.9**w.last, each=186, last=0.7)[0] == Way()
+    assert tuned(lambda w: 1.05**w.last, each=100, last=1.3)[0] == Way()
     # A large network, 502 MiB a patch: alone it stays at one at a time; after an
     # encoding with a higher peak it may use what was needed there.
     # mri2qmap's teacher on an A40: a graph helps one patch alone, not two together.
     kinds, ms = ("graph", "batch", "plain"), {1: (55.8, 45.9), 2: (40.3, 41.5)}
     speed = lambda w: 1 / ms.get(w.batch, (38.5, 41.2))[w.graph]  # noqa: E731
-    way, _ = tuned(speed, kinds, takes=takes(502), room=3000)
+    way, _ = tuned(speed, kinds, each=502, room=3000)
     assert way == Way(2)
-    large = {"takes": takes(502), "kinds": ("batch",)}
+    large = {"each": 502, "kinds": ("batch",)}
     assert tuned(lambda w: w.batch**0.35, **large)[0] == Way()
     assert tuned(lambda w: w.batch**0.35, room=3000, **large)[0] == Way(batch=4)
 
@@ -834,7 +831,7 @@ def test_graphs_by_themselves(home, recordable, monkeypatch):
             assert rel(D(x), want) < 1e-5
         (pace,) = D._pace.values()
         assert not pace.kinds and pace.now.graph is recordable
-        assert pace.now.batch == _denoiser._MOST_AT_ONCE
+        assert pace.now.batch == 16
         for p in net.parameters():  # a kept graph sees new weights
             p.mul_(1.1)
         want = mr.Denoiser(net, graphs=False, batch=1, **options)(x)
@@ -860,7 +857,7 @@ def test_activations_are_handed_back(home):
     with torch.no_grad():
         D(x, 0.1)
         D(x, 0.1)
-    assert idle() - before <= _denoiser._KEPT
+    assert idle() - before <= 64 << 20
 
 
 @CUDA

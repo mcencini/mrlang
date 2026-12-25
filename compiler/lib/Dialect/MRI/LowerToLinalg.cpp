@@ -683,8 +683,12 @@ Data emitPackedMix(OpBuilder &b, Location loc, MixOp op, Data x) {
                 two));
         SmallVector<Value> idx{at};
         SmallVector<Value> where;
-        for (unsigned t = 0; t < trail; ++t)
-          where.push_back(nb.create<linalg::IndexOp>(l, rank - trail + t));
+        for (unsigned t = 0; t < trail; ++t) {
+          // One entry for all places along an axis: a pattern alike along it.
+          const bool one = !places && wtype.getDimSize(1 + t) == 1;
+          where.push_back(one ? nb.create<arith::ConstantIndexOp>(l, 0).getResult()
+                              : nb.create<linalg::IndexOp>(l, rank - trail + t).getResult());
+        }
         Value absent;
         if (places) {
           Value place = nb.create<tensor::ExtractOp>(l, places, where);

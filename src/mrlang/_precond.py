@@ -17,14 +17,35 @@ from collections.abc import Iterator, Sequence
 
 import torch
 
-from ._algebra import _Block
+from . import _stream
+from ._algebra import _Block, _Scale
+from ._algebra import total as added
+from ._autograd import live
 from ._coils import CoilKernels, kernels_to_maps
-from ._linop import FFT, Coils, Diagonal, LinearOperator, Mix, RealPart, _product
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    Gradient,
+    LinearOperator,
+    Mix,
+    Pad,
+    Ramp,
+    RealPart,
+    _product,
+)
 from ._shape import Permute, Reshape
 from ._stream import _restrict
 
-#: Matrices inverted at a time.
-_CHUNK = 1 << 14
+
+def _chunk(k: int, device: torch.device) -> int:
+    """How many matrices of ``k x k`` are inverted at a time, with six arrays of
+    them: half a MiB each on the CPU, two on a card."""
+    return max((1 << (16 if device.type == "cpu" else 18)) // k**2, 1)
+
+
+#: Planes of an image that are worked on at a time while one is made.
+_PLANES = 8
 
 #: Added to a circulant that stands for a model's derivative as well, relative
 #: to its mean: voxels differ more than one circulant can say.  Between 0.3
@@ -34,6 +55,18 @@ _SPREAD = 0.5
 
 def _transform(x: torch.Tensor, ndim: int) -> torch.Tensor:
     return torch.fft.fftn(x, dim=tuple(range(-ndim, 0)))
+
+
+def _transform_(x: torch.Tensor, ndim: int) -> torch.Tensor:
+    """The same in place, some planes and then some columns at a time: the library
+    keeps buffers of what it is given in one call."""
+    if ndim < 3 or x.shape[-ndim:].numel() < 1 << 18:
+        return x.copy_(_transform(x, ndim))
+    for part in x.split(_PLANES, -ndim):
+        part.copy_(_transform(part, ndim - 1))
+    for part in x.split(_PLANES, -1):
+        part.copy_(torch.fft.fft(part, dim=-ndim))
+    return x
 
 
 #: Operators that only lay out an image's entries anew.
@@ -63,6 +96,9 @@ class Circulant:
     A smaller one follows weakly sampled frequencies further, which takes a
     regularized system or data without noise.
     """
+
+    #: Whether it serves one linear system and may spend its spectrum on it.
+    once = False
 
     def __init__(self, A: LinearOperator, *, floor: float = 1e-4) -> None:
         if not 0.0 < floor < 1.0:
@@ -111,6 +147,40 @@ class Circulant:
     def __repr__(self) -> str:
         what = "a matrix per frequency" if self.coupled else "a number per frequency"
         return f"Circulant({self.ishape}, {what})"
+
+    @classmethod
+    def _of_normal(cls, N: LinearOperator, floor: float = 1e-4) -> Circulant | None:
+        """The one of ``N = A^H A`` for a single image, or coefficients of a basis,
+        behind coil maps; None for anything else."""
+        last = _terms(N)[0][1]._factors()[-1]
+        maps = last if isinstance(last, Coils | CoilKernels) else None
+        inside = N if maps is None else _between(maps, N)
+        rest = [] if inside is None else _terms(inside)[0][1]._factors()
+        from ._nufft import _Ramp
+
+        plain = Pad, FFT, Diagonal, Mix, Ramp  # and nothing laid out anew
+        if not rest or not all(issubclass(_type(f), plain) for f in rest):
+            return None
+        if _type(rest[-1]) not in (Pad, FFT, Ramp, _Ramp):
+            return None  # a phase in the image, such as off-resonance
+        shape = tuple(N.ishape)
+        ndim = _spatial_axes(rest)
+        coupled = _couples(rest)
+        if ndim > len(shape) - coupled or (coupled and ndim != len(shape) - 1):
+            return None
+        new = object.__new__(cls)
+        new.floor, new.ishape, new.shape = floor, shape, shape
+        new.layout, new.items, new.ndim = None, False, ndim
+        with torch.no_grad():
+            one = inside
+            if maps is not None:
+                one = added([(a, _one_coil(t)) for a, t in _terms(inside)])
+            coarse = _coarse(shape[-ndim:])
+            new.spectrum, new.coupled = _spectrum(
+                one, maps, shape, ndim, coupled, coarse
+            )
+        new.largest = float(new._diagonal().max())
+        return new
 
     def _bind(self, G: Sequence[LinearOperator | None], like: torch.Tensor) -> _Bound:
         """For the system ``A.N + rho sum_j G_j^H G_j + lam``."""
@@ -185,9 +255,10 @@ class _Bound:
         self.symbol = None
         for g in G:
             if g is not None:
-                s = _symbol(g.N, c.ishape, c.ndim, device)
+                s = _symbol(g, c.ishape, c.ndim, device)
                 self.symbol = s if self.symbol is None else self.symbol.add_(s)
-        self.weights = torch.empty_like(self.spectrum)
+        # Where only this system needs the spectrum, its inverse takes its place.
+        self.weights = self.spectrum if c.once else torch.empty_like(self.spectrum)
         if c.coupled:
             F = _centred(c.shape, c.ndim)
             each = self.weights if c.items else [self.weights]
@@ -206,6 +277,8 @@ class _Bound:
     def set(self, rho: float, lam: float) -> None:
         if self.now == (rho, lam):
             return
+        if self.c.once and self.now is not None:
+            raise RuntimeError("this preconditioner is for one rho")
         self.now = (rho, lam)
         c, w = self.c, self.weights
         least = c.floor * c.largest
@@ -227,8 +300,9 @@ class _Bound:
         k = self.c.shape[0]
         i, j = _upper(k, out.device)
         eye = torch.eye(k, device=out.device, dtype=flat.dtype)
-        for at in range(0, flat.shape[1], _CHUNK):
-            part = slice(at, at + _CHUNK)
+        chunk = _chunk(k, out.device)
+        for at in range(0, flat.shape[1], chunk):
+            part = slice(at, at + chunk)
             Q = _unpacked(flat[:, part], k, i, j)
             extra = lam if shift is None else (shift[part] + lam)[:, None, None]
             Q += extra * eye
@@ -267,6 +341,46 @@ def around(precond, J: LinearOperator, lam: float):
     return precond
 
 
+#: Iterations of ADMM from which on ``chosen`` pays: it costs a few products.
+_LEAST = 10
+
+#: Entries of an image below which its products take no time worth saving.
+_SMALL = 1 << 12
+
+
+def chosen(normal, b: torch.Tensor, device, iters: int) -> Circulant | None:
+    """The preconditioner for ADMM's linear solves where nobody asks for one: data
+    off the grid, or the coefficients of a basis, whose systems take several steps
+    each.  Cartesian data without a basis are solved in one or two either way.  Not
+    where its memory counts: it is half an image without a basis, next to a Toeplitz
+    function of several."""
+    if iters < _LEAST or not isinstance(normal, LinearOperator) or live(normal):
+        return None
+    if not b.is_complex() or b.numel() < _SMALL:
+        return None
+    terms = _terms(normal)
+    factors = [getattr(f, "op", f) for f in terms[0][1]._factors()]
+    basis = _couples(factors)
+    if not basis and len(terms) == 1 and not any(type(f) is Pad for f in factors):
+        return None
+    # What stays, and what it is made with before the solver has any arrays.
+    k = b.shape[0] if basis else 1
+    free = _stream.budget(torch.device(device))
+    held = k * (k + 1) // 2 * (b.nbytes // k)
+    making = held + 4 * b.nbytes
+    if held > free // 8 or making > free // 2:
+        return None
+    if _device(normal, None).type != torch.device(device).type:
+        return None  # weights that are streamed to the card
+    try:
+        made = Circulant._of_normal(normal)
+    except (ValueError, NotImplementedError):
+        return None
+    if made is not None:
+        made.once = True
+    return made
+
+
 def bind(precond, G, like: torch.Tensor):
     """``precond`` for one linear system on images like ``like``: its ``op``,
     and ``set(rho, lam)`` to be called before that is used.  Or None."""
@@ -301,8 +415,9 @@ def _orthonormal(w: torch.Tensor, real: int, eps: float, scale=None):
     S = w.new_zeros((columns, columns, flat.shape[2]), dtype=torch.complex64)
     mean = torch.zeros((rows, rows), dtype=torch.complex128, device=w.device)
     eye = torch.eye(real, dtype=torch.float64, device=w.device)
-    for at in range(0, flat.shape[2], _CHUNK):
-        part = slice(at, at + _CHUNK)
+    chunk = _chunk(columns, w.device)
+    for at in range(0, flat.shape[2], chunk):
+        part = slice(at, at + chunk)
         v = flat[..., part].permute(2, 0, 1).to(torch.complex128)
         if scale is not None:
             v[..., :real] *= scale.reshape(-1, 1, 1)[part]
@@ -336,6 +451,37 @@ def _centred(shape, ndim: int) -> FFT:
     return FFT(shape, axes=tuple(range(rank - ndim, rank)), centred=True)
 
 
+def _type(f) -> type:
+    """What kind of operator a factor is, adjoint or not."""
+    return type(getattr(f, "op", f))
+
+
+def _terms(N: LinearOperator) -> list[tuple[complex, LinearOperator]]:
+    """The frequency sets that a Toeplitz function was split into, or ``N`` alone,
+    each less a number in front of it."""
+    first, *rest = N._factors()
+    if isinstance(first, _Scale) and rest:
+        return [(first.value * a, t) for a, t in _terms(_product(rest))]
+    if isinstance(first, _Block) and not rest:
+        if first.iaxis is None and first.oaxis is None:
+            return first.terms
+    return [(1.0, N)]
+
+
+def _between(maps, N: LinearOperator) -> LinearOperator | None:
+    """``E^H E`` out of ``S^H E^H E S``, for every frequency set."""
+    name = "weights" if type(maps) is Coils else "kernels"
+    held, terms = getattr(maps, name), []
+    for scale, t in _terms(N):
+        factors = t._factors()
+        ends = [getattr(factors[0], "op", None), factors[-1]]
+        same = [type(e) is type(maps) and getattr(e, name) is held for e in ends]
+        if len(factors) < 3 or not all(same):
+            return None
+        terms.append((scale, _product(factors[1:-1])))
+    return added(terms)
+
+
 def _of_encoding(factors, shape, A=None) -> tuple[torch.Tensor, bool, int]:
     """The spectrum of one encoding, whether it couples the axis in front, and
     the number of spatial axes.  ``A``: the product of ``factors``, whose own
@@ -345,20 +491,19 @@ def _of_encoding(factors, shape, A=None) -> tuple[torch.Tensor, bool, int]:
     if not rest:
         raise ValueError("maps alone have no transform to approximate")
     ndim = _spatial_axes(rest)
-    N = _product(rest).N if A is None or maps is None else _within(A.N, rest)
+    N = _product(rest).N if A is None or maps is None else _within(A.N, rest, maps)
     if maps is not None:
         N = _one_coil(N)
     spectrum, coupled = _spectrum(N, maps, shape, ndim, _couples(rest))
     return spectrum, coupled, ndim
 
 
-def _within(N: LinearOperator, rest) -> LinearOperator:
+def _within(N: LinearOperator, rest, maps) -> LinearOperator:
     """``E^H E`` out of ``S^H E^H E S``, which a solver holds anyway: a second
     one would hold the Toeplitz function again."""
-    first, *core, last = N._factors()
-    if isinstance(last, Coils) and isinstance(getattr(first, "op", None), Coils):
-        if core and core[-1].ishape == last.oshape:
-            return _product(core)
+    inside = _between(maps, N)
+    if inside is not None and inside.ishape == maps.oshape:
+        return inside
     return _product(rest).N
 
 
@@ -410,19 +555,109 @@ def _unpacked(q: torch.Tensor, k: int, i, j) -> torch.Tensor:
     return Q
 
 
-def _symbol(N: LinearOperator, shape, ndim: int, device) -> torch.Tensor:
-    """The eigenvalues of a shift-invariant operator, from its answer to one
-    voxel.  Along the axes in front, the diagonal stands for the operator."""
+def _symbol(g: LinearOperator, shape, ndim: int, device) -> torch.Tensor:
+    """The eigenvalues of ``g.N`` where that is invariant to shifts, from its answer
+    to one voxel.  Along the axes in front, the diagonal stands for the operator."""
+    if type(g) is Gradient:  # |exp(i 2 pi k / n) - 1|^2 along each axis
+        spatial = shape[len(shape) - ndim :]
+        out = torch.zeros(spatial, device=device)
+        for axis, scale in zip(g.axes, g.scales, strict=True):
+            d = axis - len(shape)
+            if d < -ndim:
+                out += 2 * scale**2 * (shape[axis] > 1)
+                continue
+            n = shape[axis]
+            k = torch.arange(n, device=device) - n // 2
+            line = 2 * scale**2 * (1 - torch.cos(2 * math.pi / n * k))
+            out += line.reshape(-1, *(1,) * (-1 - d))
+        return out
     middle = tuple(n // 2 for n in shape)
     x = torch.zeros(shape, dtype=torch.complex64, device=device)
     x[middle] = 1.0
-    y = N(x)[middle[: len(shape) - ndim]]
+    x = g.N(x)[middle[: len(shape) - ndim]].clone()
     dims = tuple(range(-ndim, 0))
-    s = _transform(torch.fft.ifftshift(y, dim=dims), ndim).real
-    return torch.fft.fftshift(s, dim=dims).clamp_(min=0.0)
+    x = torch.fft.ifftshift(x, dim=dims)
+    x = _transform_(x, ndim).real.clamp(min=0.0)
+    return torch.fft.fftshift(x, dim=dims)
 
 
-def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
+def _coarse(spatial) -> int:
+    """Voxels on a side taken as one for the maps' autocorrelation where the
+    preconditioner serves one solve: with 4 it is 1e-3 off, and no solve took
+    another step (128 x 128, a tenth and a thousandth of the largest eigenvalue)."""
+    fits = [f for f in (4, 2) if all(n % f == 0 and n >= 8 * f for n in spatial)]
+    return fits[0] if fits else 1
+
+
+def _correlation(maps, spatial, device, coarse: int):
+    """The autocorrelation of the coil maps, as a function that gives the part for
+    some planes and one corner (``_spectrum``).
+
+    In full it comes from the maps' power on the even and odd frequencies of the
+    doubled grid, a set at a time, and these take ``2^d`` images.  Maps are smooth,
+    and so is this but for a kink at zero displacement: ``coarse`` voxels on a side
+    are taken as one, and it is interpolated between, with zero on its own grid."""
+    ndim, voxels = len(spatial), math.prod(spatial)
+    corners = list(itertools.product((0, 1), repeat=ndim))
+    if coarse == 1:
+        ramps = [
+            torch.arange(n, device=device, dtype=torch.float32) / n for n in spatial
+        ]
+
+        def phase(bits) -> torch.Tensor:
+            """exp(-i pi bits . x / n)"""
+            angle = torch.zeros((1,) * ndim, device=device)
+            for d, (bit, r) in enumerate(zip(bits, ramps, strict=True)):
+                if bit:
+                    angle = angle - math.pi * r.reshape(-1, *(1,) * (ndim - 1 - d))
+            return torch.polar(torch.ones_like(angle), angle)
+
+        # Less the phase that tells the corners apart.
+        sets = []
+        for bits in corners:
+            turn = phase(bits)
+            power = 0.0
+            for c in _each_map(maps, spatial, device):
+                power = power + _transform(c * turn, ndim).abs().square_()
+            power = _transform(power.to(torch.complex64), ndim)
+            sets.append(power.mul_(turn / (len(corners) * voxels**2)))
+        del power
+
+        def planes(corner, start: int, count: int) -> torch.Tensor:
+            out = 0.0
+            for bits, part in zip(corners, sets, strict=True):
+                sign = (-1) ** sum(p * q for p, q in zip(bits, corner, strict=True))
+                out = out + sign * part.narrow(-ndim, start, count)
+            return out
+
+        return planes
+
+    small, dims = [n // coarse for n in spatial], tuple(range(-ndim, 0))
+    twice, power = [2 * n for n in small], 0.0
+    for c in _each_map(maps, spatial, device):
+        for d, n in zip(dims, small, strict=True):
+            c = c.unflatten(d, (n, coarse)).mean(d % c.dim() + 1)
+        power = power + torch.fft.fftn(c, s=twice, dim=dims).abs().square_()
+    whole = torch.fft.fftn(power, dim=dims).div_(math.prod(twice) * math.prod(small))
+    del power
+
+    def planes(corner, start: int, count: int) -> torch.Tensor:
+        out = whole
+        for d, n, bit in zip(dims, spatial, corner, strict=True):
+            first, number = (start, count) if d == -ndim else (0, n)
+            at = torch.arange(first, first + number, device=device) + bit * n
+            low = at // coarse
+            share = (at % coarse / coarse).reshape(-1, *(1,) * (-1 - d))
+            high = out.index_select(d, (low + 1) % (2 * n // coarse))
+            out = torch.lerp(out.index_select(d, low), high, share.to(high.dtype))
+        return out
+
+    return planes
+
+
+def _spectrum(
+    N, maps, shape, ndim, coupled, coarse: int = 1
+) -> tuple[torch.Tensor, bool]:
     """``diag(F A^H A F^H)`` for ``A = E @ maps`` and the unitary transform F,
     given ``N = E^H E``, invariant to shifts; centred, as ``FFT`` orders it.
     With coupled coefficients, that diagonal for every pair of them, packed.
@@ -431,10 +666,8 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
     displacement between two voxels, that is the transform of h a, wrapped
     onto the image's grid.  h comes from N's answers to voxels at the corners
     of the image, each of which sees the displacements of one sign per axis,
-    and a from the maps' power on the even and odd frequencies of the doubled
-    grid, a set at a time.  Nothing is larger than the image."""
+    and a from ``_correlation``.  Nothing is larger than the image."""
     spatial, lead = shape[len(shape) - ndim :], shape[: len(shape) - ndim]
-    voxels = math.prod(spatial)
     device = _device(N, maps)
     corners = list(itertools.product((0, 1), repeat=ndim))
     if coupled and len(lead) != 1:
@@ -462,26 +695,7 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
                 h = y[s] if maps is not None else y
                 yield h[: b + 1] if coupled else h
 
-    ramps = [torch.arange(n, device=device, dtype=torch.float32) / n for n in spatial]
-
-    def phase(bits) -> torch.Tensor:
-        """exp(-i pi bits . x / n)"""
-        angle = torch.zeros((1,) * ndim, device=device)
-        for d, (bit, r) in enumerate(zip(bits, ramps, strict=True)):
-            if bit:
-                angle = angle - math.pi * r.reshape(-1, *(1,) * (ndim - 1 - d))
-        return torch.polar(torch.ones_like(angle), angle)
-
-    # The autocorrelation, less the phase that tells the corners apart.
-    sets = []
-    for bits in corners:
-        turn = phase(bits)
-        power = 0.0
-        for c in _each_map(maps, spatial, device):
-            power = power + _transform(c * turn, ndim).abs().square_()
-        sets.append(_transform(power.to(torch.complex64), ndim).mul_(turn))
-        del power
-    scale = 1.0 / (len(corners) * voxels**2)
+    near = _correlation(maps, spatial, device, coarse)
 
     # Coefficients one at a time: only the answer itself holds all of them.
     entries, volume = k * (k + 1) // 2, (-1, *spatial)
@@ -490,22 +704,27 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
     for b in range(k):
         wrapped = None
         for corner, h in zip(corners, answers(b), strict=True):
-            a = torch.zeros_like(sets[0])
-            for bits, part in zip(corners, sets, strict=True):
-                sign = (-1) ** sum(p * q for p, q in zip(bits, corner, strict=True))
-                a.add_(part, alpha=sign)
-            both = torch.broadcast_shapes(h.shape, a.shape)
-            if wrapped is None:
-                wrapped = torch.zeros(both, dtype=h.dtype, device=device)
-            axes = [d - ndim for d, c in enumerate(corner) if c]
-            flat = (v.expand(both).reshape(volume) for v in (wrapped, h, a))
-            for total, one, by in zip(*flat, strict=True):
+            for at in range(0, spatial[0], _PLANES):
+                # h is of displacements less one where the corner is at the end;
+                # a is zero for the one that then comes round.
+                some = min(_PLANES, spatial[0] - at)
+                a = near(corner, at, some)
+                turned = (
+                    torch.arange(at, at + some, device=device) - corner[0]
+                ) % spatial[0]
+                one = h.index_select(-ndim, turned)
+                axes = [d for d, c in zip(dims[1:], corner[1:], strict=True) if c]
                 one = torch.roll(one, [1] * len(axes), axes) if axes else one
-                total.addcmul_(one, by)
-            del h, a, one, by
-        for total in wrapped.reshape(volume):
-            total.copy_(torch.fft.fftshift(_transform(total, ndim), dim=dims))
-        q = wrapped.mul_(scale)
+                if wrapped is None:
+                    both = torch.broadcast_shapes(h.shape[:-ndim], a.shape[:-ndim])
+                    wrapped = torch.zeros(
+                        (*both, *spatial), dtype=h.dtype, device=device
+                    )
+                wrapped.narrow(-ndim, at, some).addcmul_(one, a)
+            del h, a, one
+        for one in wrapped.reshape(volume):
+            one.copy_(torch.fft.fftshift(_transform_(one, ndim), dim=dims))
+        q = wrapped
         if not coupled:
             return q.real.clamp_(min=0.0).contiguous(), False
         # A real basis has a real spectrum: held as one until an entry is not.
@@ -518,7 +737,7 @@ def _spectrum(N, maps, shape, ndim, coupled) -> tuple[torch.Tensor, bool]:
             out = out.to(q.dtype)
         rows = out[b * (b + 1) // 2 : (b + 1) * (b + 2) // 2]
         rows.copy_(q if out.is_complex() else q.real)
-        del wrapped, q, total
+        del wrapped, q, one
     return out, True
 
 
