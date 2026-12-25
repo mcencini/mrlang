@@ -211,7 +211,11 @@ A matrix along an axis (ramps, coil compression, a basis), ms / MiB added:
 | basis | 1.80 / 0 | 0.50 / 0 | 0.51 / 0 |
 | coil compression | 3.28 / 0 | 0.50 / 0 | 0.50 / 0 |
 
-The first two are half as fast as PyTorch's, which copies the array into another order first. Open.
+The first two are half as fast as PyTorch's, which copies the array into another order first. For the ramps a
+thread kept one sum of each of four lines: 6 reads for 8 products. With `along=4` (LowerMatrix.cpp) it keeps
+four of each, 9 reads for 32, at 80 registers for 48 (ptxas, sm_86). Not timed, so the default is still 1;
+`bench/card_matrices.py` has it as `along2` and `along4`. The field map's matrices are larger than the card's
+cache, so each pass over them counts; `4x4` halves the passes and waits for the same run.
 
 ## Every EPI protocol, one by one
 

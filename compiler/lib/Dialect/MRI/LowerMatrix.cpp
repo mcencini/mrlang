@@ -722,7 +722,7 @@ struct CardMatrix {
   int64_t axis, rank;
   bool adjoint, complexWeights, varies;
   Value w, out, sums, terms;
-  int64_t kept, sharing; // see the pass's options
+  int64_t kept, sharing, along; // see the pass's options
 
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(n); }
 
@@ -783,9 +783,9 @@ struct CardMatrix {
             in.create<memref::StoreOp>(l, v, table, at);
           });
     }
-    // Along the axis itself neighbouring threads have neighbouring k; elsewhere
-    // they have neighbouring places behind it, and a thread several k.
-    const int64_t rows = last ? 1 : kept;
+    // Along the axis itself neighbouring threads have neighbouring k, or so many
+    // each; elsewhere they have neighbouring places behind it, and a thread several k.
+    const int64_t rows = last ? along : kept;
     const int64_t front = axis == 0 ? 1 : last ? kept : varies ? sharing : 1;
     SmallVector<Value> to;
     for (int64_t d = 0; d < rank; ++d)
@@ -994,6 +994,11 @@ struct LowerMatrixPass
                         llvm::cl::desc("Coils of a card's thread whose places have "
                                        "a matrix each"),
                         llvm::cl::init(2)};
+  // For each of 4 lines one sum reads 5 numbers for 8 products, 4 sums 8 for 32.
+  Option<int64_t> along{*this, "along",
+                        llvm::cl::desc("Sums a card's thread keeps of each of its "
+                                       "lines where the axis is the last one"),
+                        llvm::cl::init(1)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1060,7 +1065,7 @@ struct LowerMatrixPass
                         bool(weights)))
         return;
       CardMatrix made{b,     factors, axis, rank, adjoint, bool(weights), trail > 0,
-                      w,     out,     {},   {},   sums, coils};
+                      w,     out,     {},   {},   sums, coils, along};
       if (!made.possible())
         return;
       made.sums = b.create<memref::DimOp>(out, axis);
