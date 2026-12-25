@@ -626,9 +626,10 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     ready = op._kept.get("ready")
     if ready is None:
         return None
-    launch, split = ready
-    if split is not None and not _stream.choose(split, x.device).whole:
-        return None
+    launch, splits = ready
+    for split in splits:
+        if not _stream.choose(split, x.device).whole:
+            return None
     return launch.attempt(x)
 
 
@@ -636,9 +637,21 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     """After a run by the long way: what the short one needs, where there is one."""
     ran = _lattice.stand_in(op, device)
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
-    if plan is not None and plan.launch is not None:
-        whole = ran.__dict__.get("_whole")
-        op._kept["ready"] = plan.launch, None if whole else _stream.find_split(ran)
+    if plan is None:
+        return
+    parts = [_lattice.stand_in(s.op, device) for s in plan.steps if _is_part(s)]
+    if parts and len(parts) == len(plan.steps):
+        plans = [_plan(part, device) for part in parts]
+        steps = [s for p in plans for s in p.steps]
+        if all(s.fn is not None for s in steps):
+            plan.launch = _launch(Plan(steps, False), device, torch.complex64)
+    if plan.launch is not None:
+        found = [
+            None if part.__dict__.get("_whole") else _stream.find_split(part)
+            for part in parts or [ran]
+        ]
+        splits = tuple(split for split in found if split is not None)
+        op._kept["ready"] = plan.launch, splits
 
 
 def _leading(op: LinearOperator, x: torch.Tensor) -> tuple[int, ...] | None:
