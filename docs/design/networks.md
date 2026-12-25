@@ -353,6 +353,13 @@ of 510, 4 iterations 21 in place of 22, both as far from an exact solution as be
 (2.3e-4 and 2.6e-4). Where the sum is not convex `nmapg` still starts from `v`: it ends
 when its steps are short, and from nearby that was too early (6.5e-3 off for 2.1e-3).
 
+The weights' gradient went through the filters part by part, each part with the planes that
+the filters reach on both sides: at 256^2 and four planes a part twice the work, at
+432x496 and two planes three times. Now what entered a filter waits a few planes until its
+derivative comes back (`_wcrr._Pull`), and no plane is filtered twice. The numbers are the
+same to 1e-5. On the CPU, 2 x 64 x 192^2, eight planes a part, it is within 10 % of
+before: 2.7 of 6.8 s are the filters, 1.9 the weights' sums, 1.3 the potential.
+
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
