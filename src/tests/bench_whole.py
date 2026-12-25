@@ -4,7 +4,7 @@ encodings' solves and the denoiser take forward and backward, and what is held t
     python src/tests/bench_whole.py [cpu|cuda] [shape=96x96x96] [enc=cartesian|radial]
         [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
         [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
-        [how=unrolled|deq|pnp]
+        [how=unrolled|deq|pnp] [anderson=0]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
@@ -172,7 +172,8 @@ def main() -> None:
     tol = 1e-5 if kind == "deq" else 0.0
     block = mr.ADMMBlock(prior, rho=0.5, alpha=1.0, cg_iters=cg, cg_tol=tol)
     if kind == "deq":
-        model = mr.FixedPoint(block, iters, tol=0.0, backward_tol=1e-3)
+        mix = int(given.get("anderson", 0))
+        model = mr.FixedPoint(block, iters, tol=0.0, backward_tol=1e-3, anderson=mix)
     elif kind == "pnp":
 
         def model(N, b):

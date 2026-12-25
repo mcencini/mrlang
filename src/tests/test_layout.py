@@ -6,6 +6,14 @@ import pytest
 import torch
 from mrlang import _cost, _layout, _runtime
 
+
+@pytest.fixture(autouse=True)
+def single_precision(request, monkeypatch):
+    """What these compare to a loop in Python is held as that holds it."""
+    if "halves" not in request.node.name:
+        monkeypatch.setenv("MRLANG_HALVES", "0")
+
+
 P = mr.priors
 CPU = torch.device("cpu")
 

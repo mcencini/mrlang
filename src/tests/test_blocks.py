@@ -404,6 +404,44 @@ def test_the_fixed_point_is_the_solution(device, name, anderson):
         assert rel(a, c) < 1e-3
 
 
+def test_mixed_steps_wait_in_host_memory(monkeypatch):
+    """Anderson's older images, of ADMM one a step, as on a card: the same numbers."""
+    from mrlang import _stream
+
+    A, b = well_posed("cpu")
+    net = Damp()
+
+    def solve(anderson):
+        net.zero_grad()
+        block = mr.ADMMBlock(P.ImplicitPrior(net), rho=0.5, cg_tol=1e-7)
+        model = mr.FixedPoint(block, 200, 1e-5, anderson=anderson)
+        x = model(A.N, b)
+        x.abs().square().sum().backward()
+        grads = [p.grad.clone() for p in net.parameters()]
+        return [x.detach(), *grads], model
+
+    plain, slow = solve(0)
+    want, model = solve(3)
+    for a, c in zip(want, plain, strict=True):
+        assert rel(a, c) < 1e-3
+    assert model.iterations < slow.iterations
+    assert model.backward_iterations < slow.backward_iterations
+    away = []
+
+    def aside(t):
+        away.append(tuple(t.shape))
+        return t.clone()
+
+    monkeypatch.setattr(_stream, "aside", aside)
+    monkeypatch.setattr(_stream, "fetched", lambda t, device: t.clone())
+    for a, c in zip(solve(3)[0], want, strict=True):
+        assert torch.equal(a, c)
+    # One image and its residual a step but the last, and nothing beside them.
+    steps = model.iterations + model.backward_iterations - 2
+    assert away.count(tuple(b.shape)) >= 2 * steps
+    assert set(away) == {tuple(b.shape)}
+
+
 @pytest.mark.parametrize("kind", ["ist", "admm", "pridu", "own"])
 def test_a_network_learns_at_its_fixed_point(kind):
     A, b = well_posed("cpu")

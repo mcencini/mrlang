@@ -11,11 +11,20 @@
 #ifndef MRLANG_COMMON_DIFFERENCES_H
 #define MRLANG_COMMON_DIFFERENCES_H
 
+#include "halves.h"
 #include "passes.h"
 
 namespace mrlang_solvers {
 
 constexpr int MAX_DIFFERENCES = 4;
+
+// Loops over the axes are gone before the compiler looks at the one over the
+// entries, which it turns into vector code only then.
+#ifdef __CUDACC__
+#define MRLANG_UNROLL _Pragma("unroll")
+#else
+#define MRLANG_UNROLL _Pragma("GCC unroll 8")
+#endif
 
 /// The axes of the differences, the one with the largest stride first, in an
 /// array without gaps.
@@ -57,6 +66,7 @@ template <int D> struct Laplacian {
   MRLANG_HD cx operator()(int64_t i, const Near<D> &near) const {
     const cx a = real(2) * x[i];
     cx sum = times[0] * (a - (x[i + near.ahead[0]] + x[i + near.behind[0]]));
+    MRLANG_UNROLL
     for (int k = 1; k < D; ++k)
       sum = sum + times[k] * (a - (x[i + near.ahead[k]] + x[i + near.behind[k]]));
     return sum;
@@ -109,10 +119,11 @@ template <int D> struct NearAdd {
 };
 
 /// z = (1 - c) w, the shrinkage of a split's w = z + u.  The direction k of w
-/// starts at k n, and its c at k each.
-struct Shorter {
+/// starts at k n, and its c at k each.  W: how w is held, see halves.h.
+template <class W> struct Shorter {
+  using Array = W;
   using Factor = real;
-  const cx *w;
+  W w;
   const real *c;
   int64_t n, each;
   MRLANG_HD cx operator()(int64_t i, int k) const { return (1 - c[i + k * each]) * w[i + k * n]; }
@@ -120,9 +131,10 @@ struct Shorter {
 
 /// z = m w + e p, the derivative of a shrinkage at p, applied to w: see
 /// `tangent` of the backends.
-struct Leaning {
+template <class W> struct Leaning {
+  using Array = W;
   using Factor = cx; // m and e
-  const cx *w;
+  W w;
   const cx *c;
   int64_t n, each;
   const cx *p;
@@ -150,6 +162,7 @@ template <int D, class Z, bool Field> struct Diverge {
   }
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     cx sum = {0, 0};
+    MRLANG_UNROLL
     for (int k = 0; k < D; ++k)
       sum = sum + near.scale[k] * (at(i + near.behind[k], k) - at(i, k));
     out[i] = b[i] + f * sum;
@@ -161,12 +174,13 @@ template <int D, class Z> struct Advance {
   static constexpr int Rank = D, Out = 0;
   const cx *x;
   Z z;
-  cx *w;
+  typename Z::Array w;
   real a;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
       const int64_t j = i + k * z.n;
-      w[j] = w[j] + a * (near.step(x, i, k) - z(i, k));
+      w.put(j, w[j] + a * (near.step(x, i, k) - z(i, k)));
     }
   }
 };
@@ -213,6 +227,7 @@ template <int D, int L, class Z> struct Slope {
     const cx *a = v + L * n;
     const cx here = a[i];
     cx sum = apart(z1, i, L) - near.step(x, i, L) - here;
+    MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
       const int at = pair_at(D, k, L);
       const int64_t j = i + near.behind[k];
@@ -236,20 +251,23 @@ template <int D, class Z> struct AdvanceField {
   static constexpr int Rank = D, Out = 0;
   Z z1, z2;
   const cx *x, *v;
-  cx *w;
+  typename Z::Array w;
   real a;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     const int64_t n = z1.n;
+    MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
       const int64_t j = i + k * n;
-      w[j] = w[j] + a * (near.step(x, i, k) + v[j] - z1(i, k));
+      w.put(j, w[j] + a * (near.step(x, i, k) + v[j] - z1(i, k)));
     }
+    MRLANG_UNROLL
     for (int k = 0; k < D; ++k)
-      for (int l = k; l < D; ++l) {
-        const int at = pair_at(D, k, l);
-        const int64_t j = i + (D + at) * n;
-        w[j] = w[j] + a * (strain(v, n, i, near, k, l) - z2(i, at));
-      }
+      MRLANG_UNROLL
+    for (int l = k; l < D; ++l) {
+      const int at = pair_at(D, k, l);
+      const int64_t j = i + (D + at) * n;
+      w.put(j, w[j] + a * (strain(v, n, i, near, k, l) - z2(i, at)));
+    }
   }
 };
 
@@ -270,6 +288,7 @@ template <int D, bool X, bool V, int N, bool Second = true> struct Lift {
     out[j] = s;
   }
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
       cx s = {0, 0};
       if constexpr (X)
@@ -278,13 +297,15 @@ template <int D, bool X, bool V, int N, bool Second = true> struct Lift {
         s = s + b * v[i + k * n];
       put(i + k * n, s);
     }
+    MRLANG_UNROLL
     for (int k = 0; Second && k < D; ++k)
-      for (int l = k; l < D; ++l) {
-        cx s = {0, 0};
-        if constexpr (V)
-          s = b * strain(v, n, i, near, k, l);
-        put(i + (D + pair_at(D, k, l)) * n, s);
-      }
+      MRLANG_UNROLL
+    for (int l = k; l < D; ++l) {
+      cx s = {0, 0};
+      if constexpr (V)
+        s = b * strain(v, n, i, near, k, l);
+      put(i + (D + pair_at(D, k, l)) * n, s);
+    }
   }
 };
 
@@ -300,14 +321,17 @@ template <int D, bool Field> struct Drop {
   }
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     if constexpr (Field) {
+      MRLANG_UNROLL
       for (int l = 0; l < D; ++l) {
         cx s = w[i + l * n];
+        MRLANG_UNROLL
         for (int k = 0; k < D; ++k)
           s = s + (k == l ? real(1) : HALF_ROOT) * back(i, near, D + pair_at(D, k, l), k);
         out[i + l * n] = s;
       }
     } else {
       cx s = {0, 0};
+      MRLANG_UNROLL
       for (int k = 0; k < D; ++k)
         s = s + back(i, near, k, k);
       out[i] = s;
@@ -324,6 +348,7 @@ template <int D, int L, bool Back> struct Sweep {
   real step;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     cx s = p[i + L * n];
+    MRLANG_UNROLL
     for (int k = Back ? L + 1 : 0; k < (Back ? D : L); ++k) {
       const cx *b = p + k * n;
       const int64_t j = i + near.behind[k];
@@ -336,21 +361,22 @@ template <int D, int L, bool Back> struct Sweep {
 
 /// out = of_g g + of_z z + of_w w for a split's w = z + u, where z, its proximal
 /// step, is (1 - c) w.  g may be null; out may be w or g.
-struct Blend {
-  const cx *w, *g;
-  cx *out;
+template <class W, class O> struct Blend {
+  W w;
+  const cx *g;
+  O out;
   real of_g, of_z, of_w;
   MRLANG_HD void put(int64_t i, cx z) const {
     const cx a = of_z * z + of_w * w[i];
-    out[i] = g ? of_g * g[i] + a : a;
+    out.put(i, g ? of_g * g[i] + a : a);
   }
 };
 
 /// The proximal steps that take each entry alone: a factor, or the parts kept
 /// at zero or above.
-template <bool Clamped> struct Blended {
+template <bool Clamped, class W, class O> struct Blended {
   static constexpr int In = 0, Out = 0;
-  Blend b;
+  Blend<W, O> b;
   real f;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     const cx a = b.w[i];
@@ -359,14 +385,14 @@ template <bool Clamped> struct Blended {
 };
 
 /// What a shrinkage does with an entry and its c (`shrunk` of a backend).
-struct Shrunk {
-  Blend b;
+template <class W, class O> struct Shrunk {
+  Blend<W, O> b;
   MRLANG_HD void operator()(int64_t i, real c) const { b.put(i, (1 - c) * b.w[i]); }
 };
 
 /// Likewise with the m and e of the derivative of one at p (`leaning`).
-struct Leaned {
-  Blend b;
+template <class W, class O> struct Leaned {
+  Blend<W, O> b;
   const cx *p;
   MRLANG_HD void operator()(int64_t i, cx f) const { b.put(i, f.x * b.w[i] + f.y * p[i]); }
 };
@@ -414,6 +440,7 @@ template <class Backend> struct Differences {
   template <int D> Laplacian<D> laplacian(void *x) const {
     Laplacian<D> out;
     out.x = static_cast<cx *>(x);
+    MRLANG_UNROLL
     for (int k = 0; k < D; ++k)
       out.times[k] = real(grid.times[k]);
     return out;
@@ -523,16 +550,17 @@ template <class Backend> struct Differences {
       });
     });
   }
-  template <class Z> void advance(void *x, Z z1, Z z2, void *field, void *w, double a) const {
+  template <class Z>
+  void advance(void *x, Z z1, Z z2, void *field, typename Z::Array w, double a) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      v.near(AdvanceField<D, Z>{z1, z2, c(x), c(field), c(w), real(a)}, grid, n, -1);
+      v.near(AdvanceField<D, Z>{z1, z2, c(x), c(field), w, real(a)}, grid, n, -1);
     });
   }
-  template <class Z> void advance(void *x, Z z, void *w, double a) const {
+  template <class Z> void advance(void *x, Z z, typename Z::Array w, double a) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      v.near(Advance<D, Z>{c(x), z, c(w), real(a)}, grid, n, -1);
+      v.near(Advance<D, Z>{c(x), z, w, real(a)}, grid, n, -1);
     });
   }
 };

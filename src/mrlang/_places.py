@@ -30,7 +30,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _layout, _native, _stream
+from . import _cost, _items, _layout, _native, _stream
 from ._apply import _leading
 from ._linop import Gradient, LinearOperator
 
@@ -140,10 +140,12 @@ def plan(
     applications: int,
     vectors: float,
     terms: Sequence[Gradient] = (),
-) -> Places | None:
+    items: bool = True,
+) -> Places | _items.Items | None:
     """How to solve for a few places at a time on ``device``, with ``vectors``
     arrays like the image held by the solver; None to solve for all at once.
-    ``terms``: what a linear solve has beside ``normal`` (``within``)."""
+    ``terms``: what a linear solve has beside ``normal`` (``within``).  ``items``:
+    or for a few frames, each with an operator of its own (``_items.py``)."""
     asked = _asked()
     if asked == 0 or applications < ENOUGH or b.dtype != torch.complex64:
         return None
@@ -152,6 +154,8 @@ def plan(
     device = _stream._device(device)
     inner, real = _layout._constrained(normal)
     flat = _layout._flat(inner)
+    if flat is None and items:
+        return _items.plan(normal, priors, b, device, applications, vectors, terms)
     # Real images on a card: a pass more on either side, not timed yet.
     if flat is None or (real is not None and device.type != "cpu"):
         return None
@@ -257,7 +261,8 @@ class Places(_Solve):
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
         self.maps = flat.room(size, device)
-        self.normal = flat.around(self.maps, flat.between.to(device))
+        self.between = flat.between.to(device)
+        self.normal = flat.around(self.maps, self.between)
         self.phase = None if real is None else real.scale
         if real is not None:
             self.normal = _layout.real_around(self.normal, device)
