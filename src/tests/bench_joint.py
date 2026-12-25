@@ -94,7 +94,8 @@ def one(args):
             kept["fit"] = x, R, d
 
     else:
-        F = E.joint(hold={"auto": None, "yes": True, "no": False}[args.hold])
+        hold = {"auto": None, "yes": True, "no": False}[args.hold]
+        F = E.joint(hold=hold, like=start)
 
         def solve(steps=args.steps, iters=args.iters):
             x = mr.gauss_newton(

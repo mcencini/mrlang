@@ -325,6 +325,10 @@ def test_image_and_poses_fitted_together(device):
     x = mr.gauss_newton(F, y, x0, iters=12, cg_iters=30)
     assert F._columns.before == 30 and held._columns.image is None
     assert rel(mr.gauss_newton(held, y, x0, iters=12, cg_iters=30), x) < 1e-3
+    # By an image, the units follow the scale of the data.
+    scaled = [E.joint(like=c * x0[: F.size]).unit for c in (1, 1000)]
+    for one, other in zip(*scaled, strict=True):
+        assert one == pytest.approx(1000 * other, rel=1e-3)
     image, found, moves = F.split(x)
     assert (found - turns).abs().max() < 2e-3
     assert (moves - shifts).abs().max() < 2e-2

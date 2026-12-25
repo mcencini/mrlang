@@ -5,7 +5,7 @@ E = mr.ShotSense(maps, masks, voxel_size)       # masks (shots, z, y)
 A = E.posed(rotations, shifts)                  # samples = A(image)
 image = mr.cg(A.N, A.H(samples), lam=1e-3)
 
-F = E.joint()                                   # the poses are unknown as well
+F = E.joint(like=image)                                   # the poses are unknown as well
 x = mr.gauss_newton(F, samples, F.join(image))
 image, rotations, shifts = F.split(x)
 ```

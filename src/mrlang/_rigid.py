@@ -1263,9 +1263,11 @@ class ShotSense:
         more = {"stack": False} if self._basis is None else {"basis": self._basis}
         return Sense(maps, self.ishape, traj=traj, weights=weights, **more)
 
-    def joint(self, rotations=None, shifts=None, unit=None, hold=None) -> JointPoses:
+    def joint(
+        self, rotations=None, shifts=None, unit=None, hold=None, like=None
+    ) -> JointPoses:
         """The encoding with image and poses as unknowns: :class:`JointPoses`."""
-        return JointPoses(self, rotations, shifts, unit, hold)
+        return JointPoses(self, rotations, shifts, unit, hold, like)
 
     def __repr__(self) -> str:
         what = f"{len(self._lines)} lines"
@@ -1521,7 +1523,13 @@ class JointPoses(NonlinearOperator):
     ``R exp([w]_x)`` and ``d + e`` about the poses this was made with.  ``join`` and
     ``split`` go between the vector and its parts.  They are in units of ``unit``
     ``(radians, length)``: by default the turn and the shift that move the edge of
-    the grid by a voxel, so that steps in the image and in the poses compare.
+    the grid by a voxel.
+
+    ``like``: an image such as the one a fit starts from.  It sets the units: a step
+    then changes the samples by as much as the encoding makes of an image of size
+    one.  Conjugate gradients treat image and poses alike this way, whatever the
+    scale of the data (bartorch's ``estimate_rigid_motion`` scales its derivative by
+    the poses for this).  Give it for real data.
 
     ``mr.gauss_newton(E.joint(), y, x0)`` fits both.
 
@@ -1531,7 +1539,9 @@ class JointPoses(NonlinearOperator):
     memory free, or of the budget.  The result is the same.
     """
 
-    def __init__(self, encoding: ShotSense, rotations, shifts, unit, hold=None) -> None:
+    def __init__(
+        self, encoding: ShotSense, rotations, shifts, unit, hold=None, like=None
+    ) -> None:
         self.encoding, self._columns = encoding, _Columns(hold)
         self.rotations, self.shifts = _poses(encoding.shots, rotations, shifts)
         if unit is None:
@@ -1544,6 +1554,8 @@ class JointPoses(NonlinearOperator):
         self.size = math.prod(encoding.ishape)
         self.ishape = (self.size + 6 * (encoding.shots - 1),)
         self.oshape = encoding.posed(self.rotations, self.shifts).oshape
+        if like is not None:
+            self._set_units(like)
 
     def join(self, image: torch.Tensor, steps=None) -> torch.Tensor:
         """The vector of an image and of steps ``(shots - 1, 6)``, zero by default."""
@@ -1552,6 +1564,26 @@ class JointPoses(NonlinearOperator):
         if steps is not None:
             x[self.size :] = torch.as_tensor(steps).reshape(-1).to(x)
         return x
+
+    def _set_units(self, like: torch.Tensor) -> None:
+        """The unit of the turns and that of the shifts, by the size of the change
+        that steps of either sign make together."""
+        x = self.join(like.detach())
+        size, steps = self.size, x.shape[0] - self.size
+        J, still = self.linearize(x), torch.zeros_like(x)
+        still[:size] = x[:size]
+        seen = float(J(still).norm() / x.norm().clamp_min(1e-30))
+        signs = torch.randint(
+            0, 2, (steps,), generator=torch.Generator().manual_seed(0)
+        )
+        found = []
+        for part in range(2):
+            step = torch.zeros_like(x)
+            which = (torch.arange(steps) // 3) % 2 == part
+            step[size:] = ((2 * signs - 1) * which).to(x)
+            one = float(J(step).norm()) / math.sqrt(max(int(which.sum()), 1))
+            found.append(seen / one if one > 0 and seen > 0 else 1.0)
+        self.unit = tuple(u * f for u, f in zip(self.unit, found, strict=True))
 
     def split(self, x: torch.Tensor):
         """The image, the rotations and the shifts of a vector of unknowns."""
