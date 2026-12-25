@@ -1492,10 +1492,7 @@ class NUFFT(LinearOperator):
         # budget (which leaves the headroom alone).
         rank = 1 if self.basis is None else int(self.basis.shape[0])
         real = self.basis is None or _basis_is_real(self.basis)
-        s = _stream._SETTINGS.get()
-        budget = s.budget
-        if budget is None:
-            budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+        budget = _stream.available(device)
         held = _cost.shared(self.spatial, rank, real, host=True, lengths=long)
         return _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget)
 

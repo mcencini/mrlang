@@ -63,10 +63,6 @@ HEADROOM = 0.2  # the share of free memory that is never planned for
 #: x 4 x 64^3) for well under two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
-#: What an operator is taken to need beside its input and output, in arrays of
-#: a solver: the Toeplitz pairs work in one, with a coil map's slots or the
-#: function's beside it.
-OPERATOR_VECTORS = 2
 #: A solver with less state than this leaves PyTorch's free blocks alone.
 KEPT_FROM = 64 << 20
 
@@ -236,25 +232,16 @@ def to_come(like: torch.Tensor, *ops) -> float:
 def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> int:
     """How many of a solver's arrays stay in host memory while it runs on the
     card ``device``: none where its ``vectors`` arrays like ``like`` fit beside
-    OPERATOR_VECTORS more for the operator, else the first of ``parts``, sizes
-    in arrays like ``like``, until the rest does."""
+    what the operator needs, else the first of ``parts``, sizes in arrays like
+    ``like``, until the rest does (``waiting`` in runtime/common/budget.h)."""
     if device.type != "cuda":
         return 0
     s, solve = _SETTINGS.get(), _SOLVE.get()
     inside = solve is not None and solve.device == device
     free = solve.free if inside else free_memory(device)
-    budget = int(free * (1.0 - s.headroom))
-    if s.budget is not None:
-        budget = min(budget, s.budget)
-    if inside:
-        budget -= solve.state
+    budget = _allowed(free, s) - (solve.state if inside else 0)
     one = max(like.numel() * like.element_size(), 1)
-    missing = (vectors + OPERATOR_VECTORS) * one - budget
-    for count, size in enumerate(parts):
-        if missing <= 0:
-            return count
-        missing -= size * one
-    return len(parts)
+    return extension().waiting(vectors, tuple(parts), one, budget)
 
 
 #: An image of this size does not wait on the card for its gradient.
@@ -411,9 +398,7 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
 def available(device: torch.device) -> int:
     """Bytes a schedule may plan with: what is free less the headroom, or the
     budget set by hand where that is less."""
-    s = _SETTINGS.get()
-    budget = int(free_memory(device) * (1.0 - s.headroom))
-    return budget if s.budget is None else min(budget, s.budget)
+    return _allowed(free_memory(device), _SETTINGS.get())
 
 
 def free_memory(device: torch.device) -> int:
@@ -438,8 +423,8 @@ def free_memory(device: torch.device) -> int:
 
 def _allowed(free: int, settings) -> int:
     """What of ``free`` bytes may be taken: less the headroom, or as set by hand."""
-    budget = int(free * (1.0 - settings.headroom))
-    return budget if settings.budget is None else min(budget, settings.budget)
+    asked = -1 if settings.budget is None else settings.budget
+    return extension().allowed(free, settings.headroom, asked)
 
 
 def budget(device: torch.device) -> int:

@@ -1,10 +1,11 @@
 // What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
-// _stream.py (slabs.h), _counts.py, _choices.py and _host.py (counts.h, card.h and
+// _stream.py (slabs.h, budget.h), _keeping.py (budget.h), _counts.py, _choices.py and _host.py (counts.h, card.h and
 // host.h, both with machines.h), and _schedules.py (schedules.h).
 
 #ifndef MRLANG_PYTHON_PLANNER_H
 #define MRLANG_PYTHON_PLANNER_H
 
+#include "../common/budget.h"
 #include "../common/card.h"
 #include "../common/cost.h"
 #include "../common/host.h"

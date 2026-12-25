@@ -464,6 +464,11 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
                                                 "nanoseconds"),
+    answers<mrlang::budget::allowed>("allowed", "allowed(free, headroom, asked or -1): bytes"),
+    answers<mrlang::budget::waiting>("waiting", "waiting(vectors, parts, one, room): how many "
+                                                "of a solver's arrays wait on the host"),
+    answers<mrlang::budget::kept>("kept", "kept(memory, calls, later, patches, cost, inside, "
+                                          "image, weights): patches that stay recorded"),
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
                                                          "threads): bytes"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
