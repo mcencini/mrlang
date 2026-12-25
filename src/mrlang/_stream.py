@@ -475,7 +475,7 @@ def by_hand(device: torch.device) -> bool:
     """Whether the budget is the one set by hand, not what is free on ``device``."""
     s = _SETTINGS.get()
     free = free_memory(device) if s.budget is not None else 0
-    return s.budget is not None and _allowed(free, s) == s.budget
+    return s.budget is not None and _allowed(free, _own(device), s) == s.budget
 
 
 def budget(device: torch.device) -> int:
