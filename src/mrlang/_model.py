@@ -790,7 +790,9 @@ class IRGNMBlock(torch.nn.Module):
             )
         alpha = float(self.weight(k))
         with torch.set_grad_enabled(recorded):
-            M, rho = normal.within(self.precond.rho, alpha)
+            M, rho, hold = normal.within(self.precond, alpha, recorded)
+            if hold:  # back to where the step begins
+                normal, b = normal + hold * Identity(x.shape), b.add_(x, alpha=hold)
             how = dict(rho=rho / alpha, precond=M, x0=x, alpha=1.0)
             turns = dict(iters=self.precond.iters, cg_iters=self.precond.cg_iters)
             how |= turns | {"cg_tol": 1e-7}
