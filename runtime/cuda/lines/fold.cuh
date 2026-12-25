@@ -123,8 +123,8 @@ MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned 
 	return (unsigned)(at[0] * f.N[1] + at[1]);
 }
 
-template <unsigned B, unsigned M, class Map>
-MRLANG_DEVICE void folded_block(const Folded& f, Length l, const cplx* table, const Map& map, unsigned T, cplx* smem,
+template <unsigned B, unsigned M, class Map, class Kind>
+MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, const Map& map, unsigned T, cplx* smem,
 		size_t bx, unsigned row, unsigned tid, unsigned nthreads)
 {
 	const unsigned Q = T + 1, L = f.along;
@@ -515,7 +515,8 @@ MRLANG_DEVICE double scatter_any(const Folded& f, const Map& map, const cplx* su
 }
 
 /* Short lines there, by the weights, and back. */
-MRLANG_DEVICE void short_block(const Folded& f, Length l, const cplx* table, cplx* sums, unsigned T, cplx* smem,
+template <class Kind>
+MRLANG_DEVICE void short_block(const Folded& f, Kind l, const cplx* table, cplx* sums, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
 	const unsigned Q = T + 1, L = f.along;
@@ -570,23 +571,22 @@ inline size_t at_a_time_any(const Folded& f) { return (f.first.many / 2 < MANY) 
 
 #ifdef __CUDACC__
 
-/* Bounded to the 512 threads `folded` asks for, which leaves each 128 registers.
- * Unbounded the compiler takes what it likes, 167 since complex numbers are one
- * 64-bit word: 384 threads, half the lines side by side, and 90 x 128 x 128 took
+/* 128 registers, for the 512 threads `folded` asks for.  Unbounded the compiler
+ * takes up to 255, for half the lines side by side: with 167 90 x 128 x 128 took
  * 3.1 ms on an A40 for 1.9. */
-template <unsigned B, unsigned M, class Map>
-__global__ void __launch_bounds__(512) folded_kernel(Folded f, Length l, const cplx* table, Map map, unsigned T)
+template <unsigned B, unsigned M, class Map, class Kind>
+__global__ void __launch_bounds__(512) folded_kernel(Folded f, Kind l, const cplx* table, Map map, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	folded_block<B, M>(f, l, table, map, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <unsigned B, unsigned M, class Map>
-int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s)
+template <unsigned B, unsigned M, class Map, class Kind>
+int folded_as(const Folded& f, Kind l, const cplx* table, Map map, cudaStream_t s)
 {
 	cudaFuncAttributes can;
 
-	if (cudaSuccess != cudaFuncGetAttributes(&can, folded_kernel<B, M, Map>)) {
+	if (cudaSuccess != cudaFuncGetAttributes(&can, folded_kernel<B, M, Map, Kind>)) {
 
 		cudaGetLastError();
 		return 4;
@@ -605,8 +605,20 @@ int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s
 		return 1;
 
 	dim3 grid((unsigned)((f.nx + T - 1) / T), f.rows);
-	folded_kernel<B, M, Map><<<grid, f.P * T, shared_of(f.P, T), s>>>(f, l, table, map, T);
+	folded_kernel<B, M, Map, Kind><<<grid, f.P * T, shared_of(f.P, T), s>>>(f, l, table, map, T);
 	return (cudaSuccess == cudaGetLastError()) ? 0 : 4;
+}
+
+template <unsigned B, unsigned M, class Map>
+int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s)
+{
+	int error = 0;
+
+	by_length(l, [&](auto as) {
+		error = folded_as<B, M>(f, as, table, map, s);
+		return true;
+	});
+	return error;
 }
 
 template <unsigned M, class Map>
@@ -654,7 +666,8 @@ __global__ void scatter_kernel(Folded f, Map map, const cplx* sums, size_t from,
 	f.last.total(total, reinterpret_cast<double*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
 }
 
-static __global__ void short_kernel(Folded f, Length l, const cplx* table, cplx* sums, unsigned T)
+template <class Kind>
+__global__ MRLANG_REGISTERS(Kind) void short_kernel(Folded f, Kind l, const cplx* table, cplx* sums, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	short_block(f, l, table, sums, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -682,7 +695,10 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
 
 		gather_kernel<M><<<blocks, threads, 0, s>>>(f, map, sums, from, some);
-		short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, l, table, sums, T);
+		by_length(l, [&](auto as) {
+			short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, as, table, sums, T);
+			return true;
+		});
 		scatter_kernel<M><<<blocks, threads, threads * sizeof(double), s>>>(f, map, sums, from, some);
 
 		if (cudaSuccess != cudaGetLastError())
@@ -740,7 +756,10 @@ int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 		gather_any_kernel<<<blocks, threads, 0, s>>>(f, map, sums, from, some);
 
 		if (f.transformed)
-			short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, l, table, sums, T);
+			by_length(l, [&](auto as) {
+				short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, as, table, sums, T);
+				return true;
+			});
 
 		scatter_any_kernel<<<blocks, threads, threads * sizeof(double), s>>>(f, map, sums, from, some);
 
