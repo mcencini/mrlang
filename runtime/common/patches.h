@@ -100,27 +100,33 @@ inline int64_t recorded(int64_t asked, int64_t limit, int64_t first,
 }
 
 /// Planes of `area` voxels that go through a stack of filters together (WCRR):
-/// enough for launches not to matter on a card, and no more than fit in
-/// `budget` bytes of float32 (negative: any).  `widths`: the channels before
+/// enough for launches not to matter on a card, there (`card`) as many more as
+/// need no asking, since each launch has less to do at its ends (A40, 256^2:
+/// a gradient takes 270 ms with 4 planes, 217 with 8, 194 with 16), and no
+/// more than fit in `budget` bytes of float32 (negative: any).  `widths`: the channels before
 /// every filter, there and back, of which `waiting` planes stay for the next;
 /// `images` run side by side up to the middle.
 inline int64_t planes(int64_t area, int64_t budget, int64_t images,
-                      int64_t waiting, const std::vector<int64_t> &widths) {
+                      int64_t waiting, const std::vector<int64_t> &widths,
+                      bool card) {
   constexpr int64_t TOGETHER = 1 << 18; // voxels
   int64_t count = std::clamp<int64_t>((TOGETHER + area - 1) / area, 2, 32);
-  if (budget >= 0) {
-    int64_t all = 0, forth = 0, one = 0;
-    for (std::size_t i = 0; i < widths.size(); ++i) {
-      all += widths[i];
-      forth += 2 * i < widths.size() ? widths[i] : 0;
-      one = std::max(one, i ? widths[i - 1] + widths[i] : 0);
-    }
-    const int64_t kept = waiting * (all + (images - 1) * forth);
-    one = images * one + (images + 1) * widths[0] +
-          1; // the images, the gradient, the energy
-    count = std::min(
-        count, int64_t(double(budget) / double(4 * area) - double(kept)) / one);
+  int64_t all = 0, forth = 0, one = 0;
+  for (std::size_t i = 0; i < widths.size(); ++i) {
+    all += widths[i];
+    forth += 2 * i < widths.size() ? widths[i] : 0;
+    one = std::max(one, i ? widths[i - 1] + widths[i] : 0);
   }
+  const int64_t kept = waiting * (all + (images - 1) * forth);
+  one = images * one + (images + 1) * widths[0] +
+        1; // the images, the gradient, the energy
+  auto within = [&](int64_t bytes) {
+    return int64_t(double(bytes) / double(4 * area) - double(kept)) / one;
+  };
+  if (card)
+    count = std::max(count, std::min<int64_t>(within(COMFORTABLE), 32));
+  if (budget >= 0)
+    count = std::min(count, within(budget));
   return std::max<int64_t>(count, 1);
 }
 

@@ -240,7 +240,24 @@ def test_the_second_derivative_of_wcrr(device, sigma, together, compiled, monkey
     x, way = x if len(torch.as_tensor(sigma).shape) else x[:1], torch.randn_like(x)
     way = way[: len(x)]
     want = second(net, x, sigma, way, exactly)
-    assert rel(second(net, x, sigma, way), want) < ROUNDING
+    found = []
+    # As a solver inside a gradient, which for a card is in a thread of PyTorch's own.
+    here = _Inside.apply(torch.ones(1, device=device, requires_grad=True), lambda: found.append(second(net, x, sigma, way)))  # fmt: skip # noqa: E501
+    here.sum().backward()
+    assert rel(found[0], want) < ROUNDING
+
+
+class _Inside(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, run):
+        ctx.run = run
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, g):
+        with torch.enable_grad():
+            ctx.run()
+        return g, None
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -412,6 +429,12 @@ def test_few_planes_even_with_much_memory():
     assert net.planes(192 * 192, 50 << 20) < 8
     assert net.planes(512 * 512, 1 << 40) == 2
     assert net.planes(192 * 192, 0) == 1
+    # A card takes what needs no asking.
+    area = 256 * 256
+    assert net.planes(area) == 4 and net.planes(area, None, 1, True) == 23
+    assert net.planes(area, None, 2, True) == 10
+    assert net.planes(area, 100 << 20, 1, True) < 4
+    assert net.planes(432 * 496, None, 1, True) == net.planes(432 * 496) == 2
 
 
 @CUDA

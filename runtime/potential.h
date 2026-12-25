@@ -37,6 +37,15 @@
 #include <cmath>
 #include <cstdint>
 
+// The channels side by side in a register.  A sum over them keeps a compiler from
+// doing so by itself; a card's threads each do one after the other.
+#if defined(__CUDACC__) || !defined(_OPENMP) || _OPENMP < 201307 // simd: 4.0
+#define MRLANG_CHANNELS(...)
+#else
+#define MRLANG_PRAGMA(text) _Pragma(#text)
+#define MRLANG_CHANNELS(...) MRLANG_PRAGMA(omp simd reduction(__VA_ARGS__))
+#endif
+
 namespace mrlang_networks {
 
 MRLANG_HD float huber(float v) {
@@ -51,6 +60,7 @@ MRLANG_HD float clip(float v) { return v < -1.f ? -1.f : v > 1.f ? 1.f : v; }
 template <int O> MRLANG_HD float respond(float *r, const float *settings) {
   const float beta = settings[0], weak = settings[1];
   float e = 0.f;
+  MRLANG_CHANNELS(+ : e)
   for (int o = 0; o < O; o++) {
     const float s = settings[2 + o], g = r[o] * s;
     e += (huber(beta * g) / beta - weak * huber(g)) / (s * s);
@@ -66,6 +76,8 @@ template <int O>
 MRLANG_HD void bend(float *u, float *v, const float *settings, float energy, float share,
                     float *sums) {
   const float beta = settings[0], weak = settings[1];
+  float all_beta = 0.f, all = 0.f;
+  MRLANG_CHANNELS(+ : all_beta, all)
   for (int o = 0; o < O; o++) {
     const float s = settings[2 + o], r = 1.f / s, t = u[o] * s, bt = beta * t;
     const float steep = std::fabs(bt) < 1.f ? 1.f : 0.f;
@@ -76,13 +88,14 @@ MRLANG_HD void bend(float *u, float *v, const float *settings, float energy, flo
     const float of_beta =
         w * t * steep * r + energy * (clip(bt) * bt - huber(bt)) * r * r / (beta * beta);
     const float of_scale = (d * u[o] - w * phi + energy * (phi * u[o] - 2.f * e)) * r;
-    sums[0] += share * of_beta;
+    all_beta += share * of_beta;
     sums[1 + o] += share * of_scale;
-    sums[1 + O] += share * phi * w;
+    all += share * phi * w;
     u[o] = share * (d + energy * phi);
     if (v)
       v[o] = share * phi;
   }
+  sums[0] += all_beta, sums[1 + O] += all;
 }
 
 /// The derivative of `respond` at `u` times `v`, instead of `u`: what a solve with the

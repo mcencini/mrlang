@@ -30,7 +30,7 @@ def main():
     shape = 1, a.slices, a.n, a.n
     x = torch.randn(shape, dtype=torch.cfloat, device=a.device)
     prior = mr.priors.SmoothPrior(net, 1e-3, sigma=0.05)
-    own = net.planes(a.n**2)
+    own = net.planes(a.n**2, None, 1, a.device == "cuda")
 
     def learned():
         torch.autograd.grad(prior._along(x, x, x.device), [*net.parameters()])

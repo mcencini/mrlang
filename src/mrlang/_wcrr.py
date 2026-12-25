@@ -269,15 +269,17 @@ class WCRR(nn.Module):
 
     # --- a few planes at a time ------------------------------------------------------
 
-    def planes(self, area: int, budget: int | None = None, images: int = 1) -> int:
+    def planes(
+        self, area: int, budget: int | None = None, images: int = 1, card: bool = False
+    ) -> int:
         """How many planes of ``area`` voxels go through together, by default or in
-        ``budget`` bytes where that is less; ``images`` side by side up to the middle.
-        """
+        ``budget`` bytes where that is less; ``images`` side by side up to the
+        middle.  A ``card`` takes more."""
         widths = [f.in_channels for f in self.filters]
         widths += [f.out_channels for f in reversed(self.filters)]
         waiting = 2 * self._pad * len(self._turns)
         budget = -1 if budget is None else max(budget, 0)
-        return extension().planes(area, budget, images, waiting, tuple(widths))
+        return extension().planes(area, budget, images, waiting, tuple(widths), card)
 
     def _compiled(self, x) -> bool:
         """Whether the kernels of runtime/potential.h do it."""
@@ -811,7 +813,8 @@ class _Job:
 
     def _step(self, images: int = 1) -> int:
         room = _memory.budget(self.device)
-        return self.net.planes(math.prod(self.plane), room, images)
+        card = self.device.type == "cuda"
+        return self.net.planes(math.prod(self.plane), room, images, card)
 
     def run(self, x, into=None):
         """Energies and gradients, with nothing recorded; ``into`` as ``by_planes``."""
@@ -893,7 +896,7 @@ class _Job:
         dx = torch.zeros_like(x) if needs[0] else None
         d_scales = torch.zeros_like(scales) if needs[2] else None
         d_beta, d_weights = 0.0, None
-        depth, step, self.value = self.depth, self._step(), 0.0
+        depth, step, self.value = self.depth, self._step(2), 0.0
         for k in range(self.count):
             row = k % len(scales)
             some = beta, scales[row], *weights
