@@ -17,7 +17,8 @@
 //
 // For training, two more steps.  With u the filtered image and v the filtered cotangent
 // of the potential's gradient, `bend` makes the derivatives of
-// `energy * e(u) + phi(u) v`, and `weights3` those of a filter,
+// `energy * e(u) + phi(u) v` (`turn_on` that by u alone, for a linear solve with the
+// second derivative), and `weights3` those of a filter,
 //
 //   out[turn[d]][i][o] = sum over p of in[p + d][i] back[p][o]
 //
@@ -80,6 +81,16 @@ MRLANG_HD void bend(float *u, float *v, const float *settings, float energy, flo
     u[o] = share * (d + energy * phi);
     if (v)
       v[o] = share * phi;
+  }
+}
+
+/// The derivative of `respond` at `u` times `v`, instead of `u`: what a solve with the
+/// second derivative of the energy asks for, which wants nothing of beta or the scales.
+template <int O> MRLANG_HD void turn_on(float *u, const float *v, const float *settings) {
+  const float beta = settings[0], weak = settings[1];
+  for (int o = 0; o < O; o++) {
+    const float t = std::fabs(u[o] * settings[2 + o]);
+    u[o] = v[o] * ((beta * t < 1.f ? beta : 0.f) - (t < 1.f ? weak : 0.f));
   }
 }
 

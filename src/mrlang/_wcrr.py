@@ -253,17 +253,20 @@ class WCRR(nn.Module):
 
     # --- a few planes at a time ------------------------------------------------------
 
-    def planes(self, area: int, budget: int | None = None) -> int:
+    def planes(self, area: int, budget: int | None = None, images: int = 1) -> int:
         """How many planes of ``area`` voxels go through together, by default or in
-        ``budget`` bytes where that is less."""
+        ``budget`` bytes where that is less; ``images`` side by side up to the middle.
+        """
         count = min(max(-(-_TOGETHER // area), 2), 32)
         if budget is not None:
             widths = [f.in_channels for f in self.filters]
             widths += [f.out_channels for f in reversed(self.filters)]
             turns = len(self._turns)
-            kept = turns * 2 * self._pad * sum(widths)
+            forth = sum(widths[: len(self.filters)])
+            kept = turns * 2 * self._pad * (sum(widths) + (images - 1) * forth)
             a_plane = max(a + b for a, b in zip(widths, widths[1:], strict=False))
-            a_plane += 2 * widths[0] + 1  # the image, the gradient, the energy
+            a_plane = images * a_plane + (images + 1) * widths[0] + 1  # and the images,
+            # the gradient, the energy
             count = min(count, int(budget / (4 * area) - kept) // a_plane)
         return max(count, 1)
 
@@ -374,12 +377,19 @@ class _Rolling(_Filters):
         compiled = net._compiled(like)
         super().__init__(net, net._tables(compiled), plane, device, compiled)
         self.energy, self.gradient = energy, gradient
-        self.beta, self.scale = net._levels(like, sigma)
-        weak = like.new_tensor([net.weak_convexity])
+        self._start(*net._levels(like, sigma))
+
+    def _start(self, beta, scale) -> None:
+        net, self.beta, self.scale = self.net, beta, scale
+        weak = beta.new_tensor([net.weak_convexity])
         self.settings = torch.cat([self.beta[None], weak, self.scale.flatten()])
         self.first = self._empty(0, net._pad).zero_()
-        self.waiting = [
-            [self._empty(i, net._pad).zero_() for i in range(1, self._steps())]
+        self.waiting = self._zeros(self._steps())
+
+    def _zeros(self, steps: int) -> list:
+        """What waits before the filters 1 to ``steps`` of every orientation."""
+        return [
+            [self._empty(i, self.net._pad).zero_() for i in range(1, steps)]
             for _ in self.tables
         ]
 
@@ -407,24 +417,25 @@ class _Rolling(_Filters):
         self.first = None if last else self._rest(a)
         room: dict = {}  # what the orientations add up in
         for turn, filters in enumerate(self.tables):
-            b = a
-            for i in range(self._steps()):
-                new = max(self._count(b) - 2 * self.net._pad, 0)
-                if i + 1 < self._steps():
-                    waited = self.waiting[turn][i]
-                    c, into = self._join(i + 1, waited, new, last)
-                else:
-                    c = into = self._sum(room, "slope", new) if self.gradient else None
-                if new:
-                    self._filter(i, filters[i], b, into, new, turn, room)
-                if i + 1 < self._steps():
-                    self.waiting[turn][i] = None if last else self._rest(c)
-                b = c
+            self._through(range(self._steps()), a, turn, filters, room, last)
         value = room["energy"].sum(dtype=torch.float64) if "energy" in room else 0.0
         g = room.get("slope")
         if g is not None and self.compiled:
             g = g.movedim(-1, 0)
         return value, g
+
+    def _through(self, steps, b, turn: int, filters, room, last: bool) -> None:
+        for i in steps:
+            new = max(self._count(b) - 2 * self.net._pad, 0)
+            if i + 1 < self._steps():
+                c, into = self._join(i + 1, self.waiting[turn][i], new, last)
+            else:
+                c = into = self._sum(room, "slope", new) if self.gradient else None
+            if new:
+                self._filter(i, filters[i], b, into, new, turn, room)
+            if i + 1 < self._steps():
+                self.waiting[turn][i] = None if last else self._rest(c)
+            b = c
 
     def _sum(self, room, name: str, count: int):
         if name not in room:
@@ -460,7 +471,76 @@ class _Rolling(_Filters):
                 into.copy_(b[0].mul_(share) if final else b[0])
 
 
+class _Bent(_Rolling):
+    """The second derivative of the energy at an image, applied to a ``direction``:
+    ``W^T (phi'(W x) W direction)``, both images through the filters side by side.  It
+    is what a linear solve with that derivative asks for, step after step, and no
+    plane is filtered twice, as those at the ends of a part are in ``_Pull``."""
+
+    def __init__(self, net: WCRR, tables, beta, scale, plane, device, compiled) -> None:
+        _Filters.__init__(self, net, tables, plane, device, compiled)
+        self.energy, self.gradient = False, True
+        self._start(beta.detach(), scale.detach())
+        self.also = self.first.clone()
+        self.beside = self._zeros(self.half)
+
+    def push(self, part, direction, last: bool):
+        both = []
+        for held, planes in ((self.first, part), (self.also, direction)):
+            a, into = self._join(0, held, planes.shape[1], last)
+            into.copy_(planes.movedim(0, -1) if self.compiled else planes)
+            both.append(a)
+        self.first, self.also = (None if last else self._rest(a) for a in both)
+        room: dict = {}
+        for turn, filters in enumerate(self.tables):
+            a, d = both
+            for i in range(self.half):
+                new = max(self._count(a) - 2 * self.net._pad, 0)
+                b, into = self._join(i + 1, self.waiting[turn][i], new, last)
+                if i + 1 < self.half:
+                    e, beside = self._join(i + 1, self.beside[turn][i], new, last)
+                else:
+                    e = beside = self._empty(i + 1, new)
+                if new:
+                    self._plain(i, filters[i], a, into, new)
+                    self._plain(i, filters[i], d, beside, new)
+                    if i + 1 == self.half:
+                        self._bend(into, beside)
+                self.waiting[turn][i] = None if last else self._rest(b)
+                if i + 1 < self.half:
+                    self.beside[turn][i] = None if last else self._rest(e)
+                a, d = b, e
+            del d, e, beside
+            adjoint = range(self.half, 2 * self.half)
+            self._through(adjoint, a, turn, filters, room, last)
+        g = room["slope"]
+        return g.movedim(-1, 0) if self.compiled else g
+
+    def _plain(self, i: int, weights, a, into, new: int) -> None:
+        if self.compiled:
+            self._kernel(i, weights, a, into, new)
+        else:
+            pad = self.net._pad
+            into.copy_(F.conv3d(a[None], weights, padding=(0, pad, pad))[0])
+
+    def _bend(self, u, v) -> None:
+        """``u`` becomes ``phi'(u) v``."""
+        if self.compiled:
+            count = math.prod(u.shape[:3])
+            at = u.data_ptr(), v.data_ptr()
+            self._run("turn_on", *at, count, self.settings.data_ptr())
+        else:
+            scale = self.scale.flatten()[:, None, None, None]
+            steep, near = _bends(u * scale, self.beta)
+            u.copy_(v * (self.beta * steep - self.net.weak_convexity * near))
+
+
 # --- derivatives ---------------------------------------------------------------------
+
+
+def _bends(t, beta):
+    """Where the two parts of the potential are not yet linear, as numbers."""
+    return ((beta * t).abs() < 1).float(), (t.abs() < 1).float()
 
 
 class _Pull(_Filters):
@@ -619,9 +699,9 @@ class _Pull(_Filters):
         s = self.scales.flatten()[:, None, None, None]
         axes = (1, 2, 3)
         t = u * s
-        steep, near = (beta * t).abs() < 1, t.abs() < 1
+        steep, near = _bends(t, beta)
         phi = ((beta * t).clamp(-1, 1) - weak * t.clamp(-1, 1)) / s
-        du = torch.zeros_like(u) if v is None else v * (beta * steep - weak * near.float())  # fmt: skip # noqa: E501
+        du = torch.zeros_like(u) if v is None else v * (beta * steep - weak * near)  # fmt: skip # noqa: E501
         if self.of_scale:
             each = du * u
             if v is not None:
@@ -678,9 +758,9 @@ class _Job:
     def _of(self, image, start: int, count: int):
         return image.narrow(1 if self.channels else 0, start, count)
 
-    def _step(self) -> int:
+    def _step(self, images: int = 1) -> int:
         room = _memory.budget(self.device)
-        return self.net.planes(math.prod(self.plane), room)
+        return self.net.planes(math.prod(self.plane), room, images)
 
     def run(self, x):
         """Energies and gradients, with nothing recorded."""
@@ -720,10 +800,32 @@ class _Job:
             g = g.to(x.device)
         return (total if self.energy else None), (g if self.gradient else None)
 
+    def bent(self, x, given, direction):
+        """The second derivative of the energies at ``x``, times ``direction``."""
+        beta, scales, depth = *given[:2], self.depth
+        step, out = self._step(2), torch.empty_like(x)
+        with torch.no_grad():
+            for k in range(self.count):
+                levels = beta, scales[k % len(scales)]
+                roll = _Bent(self.net, self.tables, *levels, self.plane, self.device, self.compiled)  # fmt: skip # noqa: E501
+                at = 0
+                for start in range(0, depth, step):
+                    stop = min(start + step, depth)
+                    part = self._enter(x[k], start, stop, self.scale)
+                    along = self._enter(direction[k], start, stop, 1.0)
+                    g = roll.push(part, along, stop == depth)
+                    if g.shape[1]:
+                        into = self._of(out[k], at, g.shape[1])
+                        into.copy_(self._leave(x, g, 1.0))
+                        at += g.shape[1]
+        return out
+
     def pull(self, x, given, d_total, d_slope, needs):
         """The derivatives of ``x`` and of what else was given, for the cotangents of
         energies and gradients."""
         beta, scales, *weights = given
+        if d_total is None and needs[0] and not any(needs[1:]):
+            return self.bent(x, given, d_slope), *(None for _ in given)
         dx = torch.zeros_like(x) if needs[0] else None
         d_scales = torch.zeros_like(scales) if needs[2] else None
         d_beta, d_weights = 0.0, None
