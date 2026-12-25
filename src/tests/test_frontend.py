@@ -3126,8 +3126,7 @@ def test_cartesian_segments_through_one_coil_loop(spatial, masked):
     """``mr.Segmented`` over ``Sense(maps, mask=...)``: the image times each
     segment's ``c`` is a stack through one coil loop and one transform, and
     ``b`` adds the segments at every sample.  It is the sum of the chains;
-    by default only while the stack is small (``SEGMENTS_TOGETHER``)."""
-    from mrlang import _encodings
+    by default only while the stack is small (``cost::segments_in_cache``)."""
 
     g = torch.Generator().manual_seed(13)
     L = 3
@@ -3154,7 +3153,7 @@ def test_cartesian_segments_through_one_coil_loop(spatial, masked):
     b = torch.randn(L, 64, dtype=torch.complex64, generator=g)
     stack = 8 * 8 * L * 64 ** len(spatial)
     auto = mr.Segmented(mr.Sense(maps), b, c)
-    assert ("Mix" in auto._name()) == (stack <= _encodings.SEGMENTS_TOGETHER)
+    assert ("Mix" in auto._name()) == (stack <= 1 << 20)
     assert "Mix" in mr.Segmented(mr.Sense(maps), b, c, form="basis")._name()
 
 

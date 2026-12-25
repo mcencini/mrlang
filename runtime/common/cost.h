@@ -83,6 +83,107 @@ inline bool accepted(int64_t held, int64_t reference, int64_t budget) {
   return held <= reference || held <= budget;
 }
 
+// --- the function of a normal operator ----------------------------------------------
+
+/// Whether a real function across `rank` coefficients at so many places is worth
+/// keeping as bfloat16 on a card, as bartorch keeps its sets (`to_bf16` in
+/// src/csrc/substitute/nufft_finufft.c).  The x pass reads the function once for every
+/// coil, so it is half of that traffic too.
+inline bool narrow(int64_t places, int64_t rank) {
+  return REAL * places * triangle(rank) > 16 << 20;
+}
+
+/// How many units of a function kept on the host, `unit` bytes each, a card holds at a
+/// time: two, one of them on its way, where a solve still fits beside them.  With a
+/// basis of rank 4 its four vectors and the working volume take what four slots of the
+/// pairs do.  Asked for an eighth, the pairs at 256^3 went without in a solve with 8 GB
+/// free, whose first arrays were there already: 404 against 357 ms on the A40, for 640
+/// MiB.
+inline int slots(int64_t unit, int64_t budget) { return unit <= budget / 6 ? 2 : 1; }
+
+/// The number of axes (the first of `lengths`) whose two parities are gridded apart
+/// when the function is made on a grid of `lengths`: the fewest for which the plan's
+/// fine grid, `up` times the grid per axis, stays within a sixteenth of the budget.  A
+/// fold doubles the griddings, which is what the time goes into where samples are many
+/// (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three folds), so none
+/// is taken that memory does not ask for.  With no more samples than voxels the
+/// griddings are the smaller part and folding is free: A40, 192^3, rank 4, 0.2 samples
+/// a voxel: 1.87 s and a peak of 3464 MiB unfolded, 2.01 s and 1285 MiB with three
+/// folds.  bartorch always makes its sets at the image's size.
+inline int folds(const Shape &spatial, const Shape &lengths, const std::vector<bool> &whole,
+                 double up, int64_t samples, int64_t budget) {
+  const int all = int(lengths.size());
+  if (samples <= entries(spatial))
+    return all;
+  int64_t fine = COMPLEX;
+  for (int64_t n : lengths)
+    fine *= int64_t(up * n);
+  for (std::size_t a = 0; a < std::min(whole.size(), spatial.size()); ++a)
+    if (whole[a])
+      fine *= 2 * spatial[a];
+  int found = 0;
+  for (; found < all && fine > budget / 16; ++found)
+    fine /= 2;
+  return found;
+}
+
+/// Along how many axes of a volume `count` devices should divide the function by
+/// parity, `item` bytes a number of it and `maps` those of all the coil maps: a device
+/// then holds a part of the function and the maps of that many devices, for the same
+/// work in all but the passes that the parts of an axis no longer share.
+///
+/// One axis costs no transform (two of n for one of 2n along z), and is divided where
+/// it leaves a device with less.  Radial, rank 4, 8 coils, 64x160x128, one CPU core:
+/// 2.85 s whole, 3.48 s in two parts, 6.24 s in four.  So more only where what is left
+/// does not fit half of the budget, or where memory comes first (`lean`).
+inline int divided(const Shape &spatial, int64_t rank, bool real, int64_t item, int64_t count,
+                   int64_t maps, int64_t budget, bool lean) {
+  const int64_t function = item * triangle(rank) * 8 * entries(spatial);
+  int splits = 0;
+  while (splits < 3 && count % (int64_t(2) << splits) == 0) {
+    const int64_t parts = int64_t(2) << splits;
+    if (function / parts <= maps * (parts / 2) / count)
+      break; // the maps of more devices weigh more than what goes
+    const int64_t unit = int64_t(1) << (3 - splits);
+    if (splits && !lean && streamed(spatial, rank, real, item, unit, 1) <= budget / 2)
+      break;
+    ++splits;
+  }
+  return splits;
+}
+
+// --- one kernel or several ----------------------------------------------------------
+
+/// Whether a signal model's Jacobian and its adjoint run apart from the zero-filled
+/// convolution between them on a card, for coefficient images of so many points
+/// together: where those before and after fit an eighth of the memory there is.
+///
+/// One kernel holds no images, but every coil loads them through the matrix again and
+/// adds its answer to every map.  A40, 192^3, 4 coils, 4 coefficients of 3 maps: 135 ms
+/// and 3074 MiB in one kernel; apart 113 ms and 3344 MiB with the same transform, 77 ms
+/// and 3992 MiB with cuFFTDx, which the one kernel does not have.
+inline bool model_apart(int64_t points, int64_t budget) {
+  return 2 * COMPLEX * points <= budget / 8;
+}
+
+/// Whether segments along the readout go through one operator, with `samples` of a coil
+/// and so many voxels: its normal costs transforms per segment and a matrix per pair,
+/// whatever the samples; the chains cost two NUFFTs per segment.  4 CPU cores, 8 coils,
+/// 64^3: 1,024k samples, 2, 4, 8 segments: 269, 675, 2103 ms against 743, 1553, 2738;
+/// 102k samples, 4 segments: 658 against 221 ms.  Not yet measured on a card.
+inline bool segments_stacked(int64_t segments, int64_t samples, int64_t voxels) {
+  return double(samples) >= (0.9 + 0.2 * segments) * voxels;
+}
+
+/// The same for Cartesian segments, whose largest images have so many points for each:
+/// while their stack stays in the cache.  4 CPU cores, the normal: 4 coils, 32^2, 8
+/// segments (0.25 MiB) 0.2 ms against 0.8 ms for the chains; 8 coils, 192^2, 2 segments
+/// (4.5 MiB) 4.7 against 1.7 ms, and 8 segments 12.6 against 5.3; 48x64x64, 8 segments,
+/// 105 against 29 ms.  Not measured on a card.
+inline bool segments_in_cache(int64_t segments, int64_t points) {
+  return COMPLEX * segments * points <= 1 << 20;
+}
+
 // --- the order of an image ----------------------------------------------------------
 
 /// The most a volume between the passes of a flat image may hold for a thread to

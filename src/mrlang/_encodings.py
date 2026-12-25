@@ -13,6 +13,7 @@ from collections.abc import Sequence
 import torch
 
 from . import _coils
+from ._call import extension
 from ._linop import (
     FFT,
     Coils,
@@ -716,26 +717,6 @@ def _stack(traj, weights, spatial):
     return plane[0].contiguous(), w
 
 
-#: The one-operator form of segments along the readout is taken when the
-#: samples of one coil are at least this many times the voxels, for L
-#: segments: ``SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * L``.  Its normal costs
-#: transforms per segment and a matrix per pair, whatever the samples; the
-#: chains cost two NUFFTs per segment.  Measured on 4 CPU cores, 8 coils,
-#: 64^3: 1,024k samples, L = 2, 4, 8: 269, 675, 2103 ms against 743, 1553,
-#: 2738 ms; 102k samples, L = 4: 658 against 221 ms.  Not yet measured on a
-#: card.
-SEGMENTS_FROM = (0.9, 0.2)
-
-
-#: Cartesian segments go through one coil loop while the stack of images,
-#: coils x segments x voxels, is at most this many bytes.  4 CPU cores, the
-#: normal: 4 coils, 32^2, 8 segments (0.25 MiB) 0.2 ms against 0.8 ms for the
-#: chains; 8 coils, 192^2, 2 segments (4.5 MiB) 4.7 against 1.7 ms, and 8
-#: segments 12.6 against 5.3; 48x64x64, 8 segments, 105 against 29 ms.  The
-#: larger stack leaves the cache.  Not measured on a card.
-SEGMENTS_TOGETHER = 1 << 20
-
-
 def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     """``Segmented`` as one operator: the images times ``c`` are a stack
     through one coil loop and one transform (or two, with a wave), and ``b``
@@ -749,12 +730,12 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
-            least = SEGMENTS_FROM[0] + SEGMENTS_FROM[1] * count
-            if math.prod(samples.samples) < least * math.prod(encoding.ishape):
+            sizes = math.prod(samples.samples), math.prod(encoding.ishape)
+            if not extension().segments_stacked(count, *sizes):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
-            if 8 * count * largest > SEGMENTS_TOGETHER:
+            if not extension().segments_in_cache(count, largest):
                 return None
     device = (samples.traj if samples is not None else as_given(chain[-1])).device
     b, c = b.to(device), c.to(device)
@@ -809,10 +790,10 @@ def Segmented(  # noqa: N802
     Over ``Sense(maps, mask=...)`` without a basis the segments likewise go
     through one coil loop and one transform, ``b`` adding them at every
     sample; by default only while that stack of images is small
-    (``SEGMENTS_TOGETHER``).
+    (``cost::segments_in_cache``).
 
     ``form`` is "auto" (the one operator where it fits and the samples are
-    many enough for it to be the faster normal, see ``SEGMENTS_FROM``),
+    many enough for it to be the faster normal, see ``cost::segments_stacked``),
     "basis" (the one operator wherever it fits) or "chains".
     """
     if form not in ("auto", "basis", "chains"):

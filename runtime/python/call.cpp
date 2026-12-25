@@ -446,6 +446,16 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::streamed>("streamed", "streamed(spatial, rank, real, storage, unit, "
                                                 "slots): bytes"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
+    answers<mrlang::cost::narrow>("narrow", "narrow(places, rank)"),
+    answers<mrlang::cost::slots>("slots", "slots(unit, budget)"),
+    answers<mrlang::cost::folds>("folds", "folds(spatial, lengths, whole, up, samples, budget)"),
+    answers<mrlang::cost::divided>("divided", "divided(spatial, rank, real, item, count, maps, "
+                                              "budget, lean): axes"),
+    answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
+    answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
+                                                                "samples, voxels)"),
+    answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
+                                                                  "points)"),
     answers<mrlang::cost::turned>("turned", "turned(places, plane, coils, count, applications, "
                                             "threads)"),
     answers<mrlang::cost::scattered>("scattered", "scattered(count, copy, budget, inside)"),

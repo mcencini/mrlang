@@ -96,13 +96,13 @@ machine, trials, wisdom.
 
 | Choice | Header | Asked by |
 | --- | --- | --- |
-| bytes a schedule holds, axis order, copied or scattered maps, transform lengths | `cost.h` | `_cost.py` |
+| bytes a schedule holds, axis order, copied or scattered maps, transform lengths, folds, slots and units of a function, segments together, signal model apart | `cost.h` | `_cost.py`, `_nufft.py`, `_encodings.py`, `_apply.py` |
 | slabs, streams, what stays on the host | `slabs.h` | `_stream.py` |
 | passes of an operator over memory | `counts.h` | `_counts.py` |
 | their seconds on a card, on a processor | `card.h`, `host.h` | `_choices.py`, `_host.py` |
 | machines known by name, fitted numbers, which ways a trial compares | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
 | schedule of the convolution, slots, units | `schedules.h` | `_schedules.py` |
-| items or segments together, signal model inside the kernel or apart, folds of the function's own gridding | not yet | `_choices.together`, `SEGMENTS_FROM`, `_apply._model_apart`, `_nufft._folds`, `_slots`, `_narrow` |
+| images side by side in one kernel or one by one | asks the headers above twice and may time both | `_choices.together` |
 
 Every header was compared with the Python it replaces before that was deleted: random
 operators, the recorded timings of both machines, random budgets and patterns. Choices

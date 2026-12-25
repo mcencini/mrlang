@@ -10,7 +10,8 @@ a formula improved after seeing them needs new ones.  Printed are the numbers
 for ``CARD_REACHED`` and ``HOST_REACHED`` of runtime/common/machines.h (what passes
 of real operators reach of a machine's raw speeds; ``--write`` puts them there), how
 far the predictions are off, and what matters: how often the way that is
-predicted fastest is the fastest, and what the others cost in time and memory.  Needs scipy.
+predicted fastest is the fastest, and what the others cost in time and memory.
+Needs scipy.
 
 Processors (``bench/timings-cpu.jsonl.gz``) are fitted apart, all of them together
 (``_host.py``): each process that
