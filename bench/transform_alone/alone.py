@@ -15,11 +15,13 @@ import json
 import math
 import sys
 import time
+from itertools import product
 
 import torch
 
 WAYS = {"full": 0, "registers": 1, "exchange": 2, "waits": 3}
 FEW, MANY = 4, 12
+TIMES = 200
 torch.zeros(1, device="cuda")
 stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
 processors = torch.cuda.get_device_properties(0).multi_processor_count
@@ -55,7 +57,7 @@ def rate(run, P, T, each):
     wrong.zero_()
     times = [least(lambda n=n: run(blocks, n)) for n in (FEW, MANY)]
     if None in times:
-        return None, None
+        return None, run(blocks, FEW)
     points = blocks * (MANY - FEW) * 2 * T * P * math.log2(P)
     return points / (times[1] - times[0]) / 1e9, int(wrong.item())
 
@@ -83,6 +85,7 @@ def in_shared_memory(lib, bare):
 
                     got, off = rate(run, P, T, each)
                     if got is None:
+                        say(way=name, P=P, T=T, threads=threads, each=each, refused=off)
                         continue
                     say(
                         **dict(way=name, waits=waits, P=P, T=T, threads=threads),
@@ -106,9 +109,21 @@ def cufft():
     return ctypes.CDLL(paths.pop())
 
 
+def launched(name, run, y, want, points, **shape):
+    """us of one of many launches over the rows, and how far from cuFFT's."""
+    y.zero_()
+    seconds = least(run)
+    if seconds is None:
+        say(way="row, " + name, refused=run(), **shape)
+        return
+    us = 1e6 * seconds / TIMES
+    off = float((y - want).norm() / want.norm())
+    say(way="row, " + name, **shape, us=us, rate=points / us, off=off)
+
+
 def through_the_cache(lib):
     """A launch over rows in the cache: cuFFT, ours, ours without its transform."""
-    fft, times = cufft(), 200
+    fft, times = cufft(), TIMES
     empty = least(lambda: lib.alone_empty(times, stream))
     say(way="empty launch", us=1e6 * empty / times)
     for P in (256, 512, 384, 192):
@@ -126,21 +141,22 @@ def through_the_cache(lib):
         us = 1e6 * least(theirs) / times
         off = float((y - want).norm() / want.norm())
         say(way="cuFFT launch", P=P, rows=rows, us=us, rate=points / us, off=off)
-        for T, threads in ((4, 128), (4, 256), (8, 256)):
-            for bare in (0, 1):
+        kinds = {"tile": (0, 0), "tile, no transform": (1, 0)}
+        kinds |= {"straight": (0, 1), "straight, table in the cache": (0, 2)}
+        shapes = (4, 128), (4, 256), (8, 256), (2, 64), (2, 128), (1, 64)
+        for (name, (bare, straight)), (T, threads) in product(kinds.items(), shapes):
 
-                def ours():
-                    shape = P, T, threads, rows, bare, times
-                    return lib.alone_row(*shape, at(t), at(x), at(y), stream)
+            def ours():
+                shape = P, T, threads, rows, bare, straight, times
+                return lib.alone_row(*shape, at(t), at(x), at(y), stream)
 
-                y.zero_()
-                us = 1e6 * least(ours) / times
-                off = None if bare else float((y - want).norm() / want.norm())
-                say(
-                    way="our launch, no transform" if bare else "our launch",
-                    **dict(P=P, T=T, threads=threads, rows=rows, us=us),
-                    **dict(rate=None if bare else points / us, off=off),
-                )
+            launched(name, ours, y, want, points, P=P, T=T, threads=threads)
+        for T in (1, 4, 8):
+
+            def dx():
+                return lib.alone_dx_row(P, T, rows, times, at(x), at(y), stream)
+
+            launched("cuFFTDx", dx, y, want, points, P=P, T=T)
         fft.cufftDestroy(plan)
 
 
@@ -163,6 +179,13 @@ def meetings(lib):
 
                 few, many = (least(lambda n=n: run(n)) for n in (200, 1200))
                 if None in (few, many):
+                    say(
+                        way="meeting",
+                        blocks=K,
+                        slices=slices,
+                        each=each,
+                        refused=run(1),
+                    )
                     break
                 say(
                     **dict(way="meeting", how=name, blocks=K, slices=slices),

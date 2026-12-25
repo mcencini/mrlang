@@ -15,7 +15,8 @@
  * `meet` is the meeting of a slice's blocks at a counter, by itself.
  *
  * `row` is one pass over rows that lie in the card's cache, forward only, as
- * cuFFT does it: for a comparison with a launch of cuFFT on the same data.
+ * cuFFT does it: for a comparison with a launch of cuFFT on the same data.  It goes
+ * through a tile as the line kernels do, or straight between cache and registers.
  */
 #if defined(__CUDACC__) && defined(NO_WAITS)
 #include <cuda_runtime.h>
@@ -227,6 +228,91 @@ MRLANG_DEVICE void row_of(cplx* smem, const cplx* table, L l, unsigned T, const 
 		dst[(first + k / l.P) * l.P + k % l.P] = tile[(size_t)(l.bare ? k % l.P : spot(l, k % l.P)) * Q + k / l.P];
 }
 
+/* A pass whose values come from `load(line, place)` and go to `store(line, place, v)`. */
+template <unsigned S, class W, class Load, class Store>
+MRLANG_DEVICE void pass_between(unsigned T, unsigned P, unsigned lq, W tw, unsigned tid, unsigned nthreads, const Load& load, const Store& store)
+{
+	const unsigned run = 1u << S, q = 1u << lq;
+
+	for (unsigned k = tid; k < (P >> S) * T; k += nthreads) {
+
+		/* neighbouring threads take neighbouring places of a line */
+		const unsigned c = k / (P >> S), m = k % (P >> S);
+		const unsigned pos = m & (q - 1);
+		const unsigned base = ((m >> lq) << (S + lq)) + pos;
+		cplx r[1u << S];
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++)
+			r[i] = load(c, base + (i << lq));
+
+		butterfly<S>::forward(r);
+
+		if (0 != pos) {
+
+			cplx w[1u << S];
+			butterfly<S>::powers(w, tw, pos * (P >> (S + lq)));
+
+			MRLANG_UNROLL
+			for (unsigned i = 1; i < run; i++)
+				r[i] = cmul(r[i], w[i]);
+		}
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++)
+			store(c, base + (i << lq), r[i]);
+	}
+}
+
+struct MRLANG_LOCAL Plainly {
+	const cplx* at;
+	MRLANG_DEVICE cplx operator[](size_t k) const { return at[k]; }
+};
+
+/* `row_of` with its first pass from `src` and its last into `dst`, a line's length
+ * a power of two: a value goes through shared memory once less at either end. */
+template <class W>
+MRLANG_DEVICE void straight_row(cplx* tile, Length l, W tw, unsigned T, const cplx* src, cplx* dst, unsigned block, unsigned tid, unsigned nthreads)
+{
+	const Row Q = laid(l.P, T);
+	const Passes passes = passes_of(l.log2);
+	const unsigned P = l.P;
+	const cplx* const mine = src + (size_t)block * T * P;
+	cplx* const its = dst + (size_t)block * T * P;
+	unsigned left = l.log2;
+
+	for (unsigned n = 0; n < passes.count; n++) {
+
+		const unsigned S = passes.steps(n);
+		const bool begins = (0 == n), ends = (n + 1 == passes.count);
+
+		left -= S;
+
+		const auto from = [&](unsigned c, unsigned e) { return mine[c * P + e]; };
+		const auto to = [&](unsigned c, unsigned e, cplx v) { its[c * P + order(l, e)] = v; };
+		const auto out = [&](unsigned c, unsigned e) { return tile[(size_t)e * Q + c]; };
+		const auto in = [&](unsigned c, unsigned e, cplx v) { tile[(size_t)e * Q + c] = v; };
+
+		const auto one = [&](const auto& load, const auto& store) {
+
+			if (3 == S)
+				pass_between<3>(T, P, left, tw, tid, nthreads, load, store);
+			else
+				pass_between<4>(T, P, left, tw, tid, nthreads, load, store);
+		};
+
+		if (begins)
+			one(from, in);
+		else if (ends)
+			one(out, to);
+		else
+			one(out, in);
+
+		if (!ends)
+			MRLANG_SYNC();
+	}
+}
+
 #ifdef __CUDACC__
 
 #define SHARED ((size_t)100 << 10)	/* a processor's, for the blocks at work together */
@@ -251,24 +337,25 @@ __global__ REGISTERS_OF(L) void row_kernel(L l, const cplx* table, unsigned T, c
 	row_of(reinterpret_cast<cplx*>(smem), table, l, T, src, dst, blockIdx.x, threadIdx.x, blockDim.x);
 }
 
-template <class F>
-static int by_kind(int P, F f)
+template <bool LEFT>
+__global__ __maxnreg__(80) void straight_kernel(Length l, const cplx* table, unsigned T, const cplx* src, cplx* dst)
 {
-	Length l;
+	extern __shared__ __align__(16) unsigned char smem[];
+	cplx* const all = reinterpret_cast<cplx*>(smem);
+	cplx* const tile = all + Roots::place(l.P - 1) + 1;
+	const unsigned tid = threadIdx.x, n = blockDim.x;
 
-	if (!length_of(P, &l))
-		return -1;
+	if constexpr (LEFT) {
 
-	if (is_light(l)) {
-
-		Light k;
-		static_cast<Length&>(k) = l;
-		return f(k);
+		straight_row(tile, l, Plainly{ table }, T, src, dst, blockIdx.x, tid, n);
+		return;
 	}
 
-	Heavy k;
-	static_cast<Length&>(k) = l;
-	return f(k);
+	for (unsigned k = tid; k < l.P; k += n)
+		all[Roots::place(k)] = table[k];
+
+	MRLANG_SYNC();
+	straight_row(tile, l, Roots{ all }, T, src, dst, blockIdx.x, tid, n);
 }
 
 static int answer(void)
@@ -276,43 +363,112 @@ static int answer(void)
 	return (cudaSuccess == cudaGetLastError()) ? 0 : -3;
 }
 
+/* A launch with `room` bytes of shared memory a block: above 48 KiB a kernel has to
+ * be allowed them. */
+static bool allowed(const void* kernel, size_t room)
+{
+	return cudaSuccess == cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room);
+}
+
+static size_t room_of(int each)
+{
+	const size_t room = (SHARED / each) & ~(size_t)255;
+
+	return (room < ((size_t)100 << 10)) ? room : ((size_t)99 << 10);
+}
+
+template <int WAY, class L>
+static int launch_rounds(L l, int T, int threads, size_t room, int blocks, int rounds, const cplx* table, float* off, cudaStream_t stream)
+{
+	if (!allowed((const void*)rounds_kernel<WAY, L>, room))
+		return -5;
+
+	rounds_kernel<WAY, L><<<blocks, threads, room, stream>>>(l, table, T, rounds, off);
+	return answer();
+}
+
+template <class L>
+static int launch_way(int way, L l, int T, int threads, size_t room, int blocks, int rounds, const cplx* table, float* off, cudaStream_t stream)
+{
+	switch (way) {
+	case FULL: return launch_rounds<FULL>(l, T, threads, room, blocks, rounds, table, off, stream);
+	case REGISTERS: return launch_rounds<REGISTERS>(l, T, threads, room, blocks, rounds, table, off, stream);
+	case EXCHANGE: return launch_rounds<EXCHANGE>(l, T, threads, room, blocks, rounds, table, off, stream);
+	case WAITS: return launch_rounds<WAITS>(l, T, threads, room, blocks, rounds, table, off, stream);
+	}
+
+	return -1;
+}
+
 /* `each` blocks to a processor, held to it by the shared memory they ask for. */
 extern "C" MRLANG_SHARED int alone_rounds(int way, int P, int T, int threads, int each, int blocks, int rounds, const cplx* table, float* off, void* stream)
 {
-	return by_kind(P, [&](auto l) {
+	Length l;
+	const size_t room = room_of(each);
 
-		using L = decltype(l);
-		const size_t room = (SHARED / each) & ~(size_t)255;
+	if (!length_of(P, &l))
+		return -1;
 
-		if (sizeof(cplx) * values_of(P, T) > room)
-			return -2;
+	if (sizeof(cplx) * values_of(P, T) > room)
+		return -2;
 
-		if ((FULL != way) && ((1 != l.odd) || (passes_of(l.log2).least < 3)))
-			return -2;
+	if ((FULL != way) && ((1 != l.odd) || (l.log2 / ((l.log2 + 3) / 4) < 3)))
+		return -2;
 
-#define WAY(w) if (w == way) rounds_kernel<w, L><<<blocks, threads, room, (cudaStream_t)stream>>>(l, table, T, rounds, off)
-		WAY(FULL);
-		WAY(REGISTERS);
-		WAY(EXCHANGE);
-		WAY(WAITS);
-#undef WAY
-		return answer();
-	});
+	if (is_light(l)) {
+
+		Light k;
+		static_cast<Length&>(k) = l;
+		return launch_way(way, k, T, threads, room, blocks, rounds, table, off, (cudaStream_t)stream);
+	}
+
+	Heavy k;
+	static_cast<Length&>(k) = l;
+	return launch_way(way, k, T, threads, room, blocks, rounds, table, off, (cudaStream_t)stream);
 }
 
-extern "C" MRLANG_SHARED int alone_row(int P, int T, int threads, int rows, int bare, int times, const cplx* table, const cplx* src, cplx* dst, void* stream)
+/* `straight`: 0 through a tile as the line kernels do it, 1 the first and the last pass
+ * between the cache and registers, 2 so with the table left in the cache too. */
+template <class L>
+static int launch_row(L l, int T, int threads, int rows, int straight, int times, const cplx* table, const cplx* src, cplx* dst, cudaStream_t stream)
 {
-	return by_kind(P, [&](auto l) {
+	const size_t room = sizeof(cplx) * values_of(l.P, T);
 
-		using L = decltype(l);
+	if (room > ((size_t)48 << 10))
+		return -2;
 
-		l.bare = bare;
+	for (int n = 0; n < times; n++) {
 
-		for (int n = 0; n < times; n++)
-			row_kernel<L><<<rows / T, threads, sizeof(cplx) * values_of(P, T), (cudaStream_t)stream>>>(l, table, T, src, dst);
+		if (0 == straight)
+			row_kernel<L><<<rows / T, threads, room, stream>>>(l, table, T, src, dst);
+		else if (1 == straight)
+			straight_kernel<false><<<rows / T, threads, room, stream>>>(l, table, T, src, dst);
+		else
+			straight_kernel<true><<<rows / T, threads, room, stream>>>(l, table, T, src, dst);
+	}
 
-		return answer();
-	});
+	return answer();
+}
+
+extern "C" MRLANG_SHARED int alone_row(int P, int T, int threads, int rows, int bare, int straight, int times, const cplx* table, const cplx* src, cplx* dst, void* stream)
+{
+	Length l;
+
+	if (!length_of(P, &l) || ((0 != straight) && (1 != l.odd)))
+		return -1;
+
+	l.bare = bare;
+
+	if (is_light(l)) {
+
+		Light k;
+		static_cast<Length&>(k) = l;
+		return launch_row(k, T, threads, rows, straight, times, table, src, dst, (cudaStream_t)stream);
+	}
+
+	Heavy k;
+	static_cast<Length&>(k) = l;
+	return launch_row(k, T, threads, rows, straight, times, table, src, dst, (cudaStream_t)stream);
 }
 
 /* What a meeting of the blocks of a slice costs (`meet`, plane.cuh), with nothing
@@ -357,7 +513,10 @@ extern "C" MRLANG_SHARED int alone_meet(int K, int slices, int threads, int each
 	unsigned blocks = (unsigned)(K * slices), k = (unsigned)K, n = (unsigned)times, p = (unsigned)pause, a = (unsigned)apart;
 	void* args[] = { &k, &n, &how, &p, &a, &counters };
 
-	if (cudaSuccess != cudaLaunchCooperativeKernel((const void*)meet_kernel, dim3(blocks), dim3(threads), args, (SHARED / each) & ~(size_t)255, (cudaStream_t)stream)) {
+	if (!allowed((const void*)meet_kernel, room_of(each)))
+		return -5;
+
+	if (cudaSuccess != cudaLaunchCooperativeKernel((const void*)meet_kernel, dim3(blocks), dim3(threads), args, room_of(each), (cudaStream_t)stream)) {
 
 		cudaGetLastError();	/* not all of them fit at once */
 		return -4;
@@ -398,7 +557,7 @@ extern "C" MRLANG_SHARED float alone_host(int P, int T, int rounds)
 	return rounds_of<FULL>(smem.data(), table.data(), k, T, rounds, 3, 0, 1);
 }
 
-extern "C" MRLANG_SHARED void alone_row_host(int P, int T, int rows, const cplx* src, cplx* dst)
+extern "C" MRLANG_SHARED void alone_row_host(int P, int T, int rows, int straight, const cplx* src, cplx* dst)
 {
 	Length l;
 	length_of(P, &l);
@@ -407,8 +566,13 @@ extern "C" MRLANG_SHARED void alone_row_host(int P, int T, int rows, const cplx*
 	const std::vector<cplx> table = table_of(P);
 	std::vector<cplx> smem(values_of(P, T));
 
-	for (int b = 0; b < rows / T; b++)
-		row_of(smem.data(), table.data(), k, T, src, dst, b, 0, 1);
+	for (int b = 0; b < rows / T; b++) {
+
+		if (straight)
+			straight_row(smem.data(), l, Plainly{ table.data() }, T, src, dst, b, 0, 1);
+		else
+			row_of(smem.data(), table.data(), k, T, src, dst, b, 0, 1);
+	}
 }
 
 #endif
@@ -465,15 +629,67 @@ __global__ void __launch_bounds__(F::max_threads_per_block) dx_kernel(unsigned r
 		atomicAdd(off, 1.f);
 }
 
+/* Rows of `src` forward by cuFFTDx, from the cache into its registers and back. */
+template <class F>
+__global__ void __launch_bounds__(F::max_threads_per_block) dx_row_kernel(unsigned P, unsigned T, const cplx* src, cplx* dst)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	typename F::value_type r[F::storage_size];
+	const size_t first = ((size_t)blockIdx.x * T + threadIdx.y) * P;
+
+#pragma unroll
+	for (unsigned i = 0; i < F::elements_per_thread; i++) {
+
+		const cplx v = src[first + threadIdx.x + i * F::stride];
+		r[i].x = v.x;
+		r[i].y = v.y;
+	}
+
+	F().execute(r, smem);
+
+#pragma unroll
+	for (unsigned i = 0; i < F::elements_per_thread; i++) {
+
+		cplx v;
+		v.x = r[i].x;
+		v.y = r[i].y;
+		dst[first + threadIdx.x + i * F::stride] = v;
+	}
+}
+
+template <unsigned P, unsigned T>
+static int dx_rows(int rows, int times, const cplx* src, cplx* dst, cudaStream_t stream)
+{
+	using F = Dx<P, T, cufftdx::fft_direction::forward>;
+
+	for (int n = 0; n < times; n++)
+		dx_row_kernel<F><<<rows / T, F::block_dim, F::shared_memory_size, stream>>>(P, T, src, dst);
+
+	return answer();
+}
+
+extern "C" MRLANG_SHARED int alone_dx_row(int P, int T, int rows, int times, const cplx* src, cplx* dst, void* stream)
+{
+#define CASE(p, t) if ((p == P) && (t == T)) return dx_rows<p, t>(rows, times, src, dst, (cudaStream_t)stream)
+	CASE(256, 1); CASE(256, 4); CASE(256, 8);
+	CASE(512, 1); CASE(512, 4); CASE(512, 8);
+	CASE(384, 1); CASE(384, 4); CASE(384, 8);
+#undef CASE
+	return -2;
+}
+
 template <unsigned P, unsigned T>
 static int dx_launch(int each, int blocks, int rounds, float* off, cudaStream_t stream)
 {
 	using F = Dx<P, T, cufftdx::fft_direction::forward>;
 	using I = Dx<P, T, cufftdx::fft_direction::inverse>;
-	const size_t room = (SHARED / each) & ~(size_t)255;
+	const size_t room = room_of(each);
 
 	if ((F::shared_memory_size > room) || (I::shared_memory_size > room))
 		return -2;
+
+	if (!allowed((const void*)dx_kernel<F, I>, room))
+		return -5;
 
 	dx_kernel<F, I><<<blocks, F::block_dim, room, stream>>>(rounds, P, off);
 	return answer();
