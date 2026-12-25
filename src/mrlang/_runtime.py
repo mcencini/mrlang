@@ -449,17 +449,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             ):
                 if wide and name.startswith("varpro"):
                     continue
-                fn = getattr(lib, f"mrlang_{kind}_{name}", None)
-                if fn is None and name == "lbfgs":  # of a library built before it
-                    continue
+                fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where
-            if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
+            if kind == "cpu":
                 lib.mrlang_cpu_shrink.restype = None
                 lib.mrlang_cpu_shrink.argtypes = [ptr, ptr, f64, *where]
-            if kind == "cpu" and hasattr(lib, "mrlang_lines_run"):  # common/lines.h
-                call = [ptr, ptr, ctypes.c_int]
-                lib.mrlang_lines_run.argtypes = [*call, ptr, ptr, ctypes.c_int]
-                lib.mrlang_lines_able.argtypes = call
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64
@@ -1328,8 +1322,9 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     import torch
 
     start = solver_library("cpu")
-    if not hasattr(start, "mrlang_lines_run"):
-        return None  # solvers built before they started these
+    call = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    start.mrlang_lines_run.argtypes = [*call, *call]
+    start.mrlang_lines_able.argtypes = call
 
     @_HEARD
     def heard(way: int, said: int, launch: int, what, us) -> None:

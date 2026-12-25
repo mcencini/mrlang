@@ -322,8 +322,7 @@ class Program:
         self.ends: Ends | None = None
         self._kept: list = [op]  # what the steps point into
         single = pool.dtype == torch.complex64 and self.device.type == "cpu"
-        tells = single and hasattr(solver_library("cpu"), "mrlang_cpu_tells")
-        self._tune = host_settings() if tells else None  # of the line kernels
+        self._tune = host_settings() if single else None  # of the line kernels
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
@@ -655,7 +654,7 @@ def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
     if wrapped or x.is_conj() or not x.is_contiguous():
         return False
     lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
-    if not hasattr(lib, "mrlang_cpu_shrink") or how is None:
+    if lib is None or how is None:
         return False
     if x.numel():
         at, threads = x.data_ptr(), torch.get_num_threads()
@@ -777,10 +776,6 @@ class ProxStep:
             self._list(found, pool, turns, skip, coefficients)
             return
         elif kind is P.Average:
-            lib = solver_library(self.kind, pool.dtype == torch.complex128)
-            if not hasattr(lib, f"mrlang_{self.kind}_averages"):
-                self.why = "the solvers were built before they had averages"
-                return
             each = [(0, self.shape, p) for p in prior.priors]
             self._list(each, pool, turns, skip, coefficients, PROX_AVERAGE)
             return

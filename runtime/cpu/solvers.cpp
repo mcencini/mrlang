@@ -1057,9 +1057,6 @@ struct Cpu : Passes<Cpu> {
 
 #define EXPORT extern "C" MRLANG_EXPORT
 
-/// Whether the loops tell a kernel what it may do with its arrays (`Step::how`).
-EXPORT int mrlang_cpu_tells() { return 1; }
-
 /// A card's generated kernel started from Python (common/lines.h): 0 done, -1 not
 /// taken, positive a failure.
 EXPORT int mrlang_lines_run(const mrlang_lines_call::Lines *l, const int64_t *args, int count,
@@ -1071,9 +1068,6 @@ EXPORT int mrlang_lines_run(const mrlang_lines_call::Lines *l, const int64_t *ar
 EXPORT int mrlang_lines_able(const mrlang_lines_call::Lines *l, const int64_t *args, int count) {
   return mrlang_lines_call::able(*l, args, count);
 }
-
-/// Whether they know PROX_AVERAGE.
-EXPORT int mrlang_cpu_averages() { return 1; }
 
 EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                              int64_t check, int threads) {

@@ -638,6 +638,3 @@ EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol,
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }
-
-/// Whether they know PROX_AVERAGE.
-EXPORT int mrlang_cuda_averages(void) { return 1; }
