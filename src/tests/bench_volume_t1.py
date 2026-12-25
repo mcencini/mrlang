@@ -146,7 +146,7 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
         F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
         how = {"prior": prior, "ridge": ridge} | SETTINGS | short
         if os.environ.get("SOLVER") != "fista":
-            how["precond"] = mr.Voxelwise()
+            how["precond"] = mr.Voxelwise(last=0)
         x = mr.irgnm(F, y.mul_(data), x0, **how)
     if spatial[0] <= 48:  # holds the images of all coils
         print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")

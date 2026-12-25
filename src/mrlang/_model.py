@@ -11,6 +11,7 @@ included, fuses.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
 from collections.abc import Callable
@@ -797,9 +798,17 @@ class IRGNMBlock(torch.nn.Module):
             turns = dict(iters=self.precond.iters, cg_iters=self.precond.cg_iters)
             how |= turns | {"cg_tol": 1e-7}
             system = (1 / alpha) * normal + self._ridge(x)
-            new = admm(system, b.div_(alpha), self.prior, **how)
+            # A norm of the maps is not that of the images and duals of ``admm``.
+            prior = self.prior._at(x) if hasattr(self.prior, "_at") else self.prior
+            new = admm(system, b.div_(alpha), prior, **how)
             # Its image has not been through the prior: within the bounds here.
             return self.prior.prox(new, 0.0)
+
+    def _last(self) -> IRGNMBlock:
+        """The step that ends a fit whose others are by ``mr.Voxelwise``."""
+        other = copy.copy(self)
+        other.cg_iters, other.precond = self.precond.last, None
+        return other
 
     def _with_prior(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
         alpha, momentum = float(self.weight(k)), (1.0, 1.0, 4.0)
@@ -906,4 +915,6 @@ def irgnm(
     with torch.no_grad():
         for _ in range(iters - 1):
             state = block(state)
+    if isinstance(precond, Voxelwise) and precond.last and iters > 1 and not recorded:
+        block = block._last()
     return block(state).x if iters > 0 else x0.clone()
