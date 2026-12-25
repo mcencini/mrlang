@@ -64,20 +64,11 @@ under the same rule (4 coils, 32x48, 8 segments: 0.28 against 1.34 ms;
 | maps as k-space kernels inflated per slab | yes |
 | several sets of maps, SMS slices | yes: `mr.Sense(maps, sets=True)` (a matrix per voxel from sets to coils before the transform) and `slice_phase=` for SMS (Cartesian: the slices added after the transform by a row of phases; with a trajectory: the phases are a basis along the samples, so the normal is the frequency sets with a function per pair of slices and the maps inside); with one basis the image is `(sets, coefficients, *spatial)` and the Cartesian normal stays one kernel with the packed function; not with a phase per set and a basis together, several bases, or positions yet. In the non-Cartesian normal the matrix stays outside the frequency sets: inside every set (one kernel each, no bank of coil images) measured slower on the CPU (8 coils, 2 sets of maps: 128^2 2.5 against 1.2 ms, 48^3 28 against 12 ms; with 3 coefficients 215 against 146 ms), so it would only be a way to save memory on a card |
 
-## Hand-fused kernels kept from bartorch (NVIDIA cards)
+## Hand-fused kernels from bartorch (NVIDIA cards)
 
-The rule: a hand-fused combination stays only where it measures clearly
-faster than the generated form.  Both of these do (RTX 4060, 4 coils,
-results equal to 1e-6), so both are defaults; `toeplitz="sets"`, `"pairs"`
-or `"octet"` decides by hand.
-
-| Kernels | Source in bartorch | Where they apply | Measured against the generated sets |
-|---|---|---|---|
-| Octet (`mrlang._paired.Octet`) | `src/csrc/ops/octet.cu` | 3-D, all axes off the grid, no basis, each axis at most 256; function on the zero-filled grid fits half the budget | 192^3: 66 ms against 248; 128x160x192: 40 against 107; 64^3: 1.2 against 3.4 The function made from the samples in double precision (`bartorch_octet_create_exact`, through cuFINUFFT's double transform in the NUFFT module) is ported and off (`mrlang._paired.EXACT`) until it has run on a card |
-| Pairs (`mrlang._paired.Pairs`) | `src/csrc/ops/paired.cu`, `paired_rank.cu` | 3-D, cubic 32, 192 or 256, real function, 1 or 4 coefficients; eight sets fit half the budget | 192^3: 72 ms against 247; with 4 coefficients 62 against 234 |
-
-Not carried over: streaming the sets through two slots for the pair kernels
-when eight do not fit.
+The rule: a hand-fused combination stays only where it measures clearly faster than the
+generated form.  bartorch's octet and pair kernels (`src/csrc/ops/octet.cu`, `paired.cu`)
+were here until 2026-12-25 and are not any more: rules-in-mlir.md, "Pairs and octet".
 
 ## Function kept only where the samples reach
 
