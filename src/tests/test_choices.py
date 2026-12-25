@@ -15,6 +15,7 @@ from mrlang import (
     _counts,
     _host,
     _lattice,
+    _layout,
     _runtime,
     _stream,
     _wisdom,
@@ -73,6 +74,24 @@ def test_the_passes_of_a_line_kernel():
     assert sum(p.calls for p in _counts.lines(zero_filled(3, *n))) == 3 * 5
     large = _counts.lines(zero_filled(1, 128, 128, 160))
     assert [p.calls for p in large] == [1, 4, 4, 4, 1]
+
+
+def test_a_pattern_folded_whole_counts_the_same_in_a_solver(monkeypatch):
+    """There the maps lie with the places in front, in a class of their own, and no
+    transform is left to count instead: a card's solve stopped with an error."""
+    known = next(iter(_choices._known()["MACHINES"].values()))
+    monkeypatch.setattr(_choices, "raw", lambda device: known)
+    mask = (torch.arange(6) % 2 == 0).float()[:, None, None].expand(6, 8, 10)
+    maps = torch.ones(3, 6, 8, 10, dtype=torch.complex64)
+    normal = _lattice.stand_in(mr.Sense(maps, mask=mask).N, HOST, torch.complex64)
+    _, *folds, C = normal._factors()
+    assert [type(f).__name__ for f in (folds[-1], C)] == ["Fold", "Coils"]
+    P = _layout._Placed(maps, C.ishape, False)
+    placed = _Compose([P.H, *folds, P])
+    for way in ("plain", "lines"):
+        card = torch.device("cuda")
+        want = _choices.predicted(normal, way, card)
+        assert _choices.predicted(placed, way, card) == want > 0
 
 
 def test_a_wave_leaves_lines_out_between_its_transforms():
