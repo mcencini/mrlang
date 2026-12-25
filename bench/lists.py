@@ -4,7 +4,10 @@ without a gradient as it runs now, and that with every step on the whole image.
     python bench/lists.py fista l1 128                 # the solver
     python bench/lists.py fista l1 128 --how unrolled
     python bench/lists.py admm network 192 --how steps --device cuda
+    python bench/lists.py admm network 192 --how kept --train    # or again, steps
 
+``--train`` takes the gradients of what a block learns too: ``kept``, a few places after
+others with their records kept, or ``again``, with every part run a second time.
 ``network`` is a small one over the planes across the readout.  One case per
 process; the memory is what a run adds at its peak, its answer included.
 """
@@ -48,8 +51,11 @@ def main():
     parser.add_argument("--coils", type=int, default=8)
     parser.add_argument("--iters", type=int, default=6)
     parser.add_argument(
-        "--how", choices=["solver", "unrolled", "steps"], default="solver"
+        "--how",
+        choices=["solver", "unrolled", "steps", "kept", "again"],
+        default="solver",
     )
+    parser.add_argument("--train", action="store_true")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     A, b = problem(args.n, args.coils, args.device)
@@ -71,11 +77,19 @@ def main():
         net = mr.Unrolled(block, iters)
         if args.how == "steps":
             net._whole = lambda *_: None
+        elif args.how in ("kept", "again"):
+            keeps = net._keeps
+            net._keeps = lambda *how: keeps(*how) is None or args.how == "kept"
+        net.requires_grad_(args.train)
 
         def solve():
-            return net(A.N, b)
+            x = net(A.N, b)
+            if args.train:
+                net.zero_grad()
+                x.abs().square().sum().backward()
+            return x.detach()
 
-    with torch.no_grad():
+    with torch.set_grad_enabled(args.train):
         solve()
         peak, best = Peak(args.device), float("inf")
         for _ in range(3):
@@ -87,7 +101,7 @@ def main():
             best = min(best, time.perf_counter() - start)
             most, size = peak.most(), float(torch.linalg.vector_norm(x))
             del x
-    case = f"{args.solver} {args.prior} {args.n} {args.how}"
+    case = f"{args.solver} {args.prior} {args.n} {args.how}{' train' * args.train}"
     print(
         f"{case}: {best * 1e3 / iters:.1f} ms an iteration, {most:.0f} MiB, "
         f"|x| {size:.5e}"
