@@ -466,7 +466,7 @@ def test_few_planes_even_with_much_memory():
 def test_memory_does_not_grow_with_the_volume():
     prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.5, 0.04, device="cuda")
     peaks = []
-    for depth in (64, 128):
+    for depth in (128, 256):  # 32 planes go together: more than a first and a last part
         x = torch.randn(depth, 192, 192, dtype=torch.complex64)
         prior._both(x)
         before = torch.cuda.memory_allocated()
