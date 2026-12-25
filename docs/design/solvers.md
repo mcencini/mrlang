@@ -896,6 +896,47 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
+### Shorter steps
+
+`search=True`, in `gauss_newton`, `irgnm` and `IRGNMBlock`, tries the full step first and
+shortens it along the same direction as long as the cost has not fallen enough (Armijo).
+The next length is the minimum of the parabola through what is known, between a tenth and
+half of the last, up to five times. The rule is `Backtrack` in `runtime/common/search.h`:
+it sees numbers only, so the value can be a misfit or any loss. In `gauss_newton` it comes
+before the damping, which then grows only if no length is good. In `irgnm`, where every
+step has an `alpha` of its own, the cost is the one with that `alpha`; BART takes every
+step in full.
+
+It is off by default. Full steps that are good enough cost nothing more, since the model is
+evaluated there for the next step anyway, except after the last step of `irgnm`. Memory:
+one more array of unknowns in `irgnm`. A series with a transform per image is held as
+images then, not one image at a time, because the misfit needs them. With `prior=` or
+`inner=` there is no search yet: the cost would need the value of the prior.
+
+What it gains depends on the problem. Image and coils together (`nlinv`'s model, 48 x 48, 6
+coils, every second line and 12 at the centre, 1 % noise), error after 6, 8 and 10 steps:
+
+| `cg_tol`, `redu` | Full steps | With the search |
+|---|---|---|
+| 0.1, 2 (BART) | 27, 13, 6.7 % | 19, 10, 6.6 % |
+| 0.1, 3 | 14, 6.5, 4.6 % | 13, 9.0, 5.8 % |
+| 0.01, 2 | 413, 70, 14 % | 17, 9.9, 6.5 % |
+| 0, 2 | 1052, 984, 302 % | 17, 9.9, 6.5 % |
+
+There full steps rely on linear solves that stop early; one solved to its end sets the image
+to zero, because `alpha` pulls it there while the coils are still zero. A
+Look-Locker fit started five times off had its misfit jump up a hundredfold and come back;
+the search removes the jumps and ends at the same error. Fingerprinting without an
+encoding, 14 steps of `gauss_newton` with its default damping: from T1 and T2 far off
+4.7 to 3.6 % and 99 to 97 % off; with `damping=1e-4` 9.7 to 6.1 % and 101
+to 55 %, but 27 to 45 % from an amplitude twenty times too small. One length serves all
+voxels, so a few bad ones can hold up the rest: `mr.varpro`, where every voxel has a
+damping of its own, is the better start.
+
+Not everywhere: `cg` knows its step, `fista` and `admm` have the largest eigenvalue of a
+linear encoding from a few products, once for all, and images solved apart would take
+different steps. `nmapg` has a search of its own, with the rule of its authors.
+
 ### Voxel by voxel
 
 `mr.varpro` fits every voxel on its own, with the amplitude in closed form and a damping
@@ -988,6 +1029,20 @@ smaller ones, and where the preconditioner would take more than an eighth of the
 memory. It serves one system, so its inverse is written over it: half the memory of one
 that is kept. `precond=None` turns it off. `mr.cg` makes none: where the system is
 singular the solution it finds would be another one.
+
+In 3-D `A^H A` can be a NUFFT and its adjoint instead of a convolution, on an A40 for
+six coils at 192³ without a basis. The circulant is made from its answers to a few voxels
+all the same (64³, 4 coils, 20 iterations on four CPU cores: 6.9 to 2.7 s). On the A40
+(6f0edcd, `bench/preconditioned.py 192`, before that was so) such data had none: 9.9 s for
+30 iterations. With three coefficients, 192³ and 6 coils:
+
+| A40 | 10 iterations | 30 iterations | Peak |
+|---|---|---|---|
+| with the circulant | 5.3 s, 4.12 % off | 10.9 s, 1.90 % | 1284 MiB |
+| without | 9.7 s, 4.87 % | 31.5 s, 2.11 % | 1054 MiB |
+
+Inner solves that stop at a tenth, same card, 192³ and 8 coils, an iteration: total
+variation 155 to 109 ms (312 MiB), generalized 162 to 118 ms (636 MiB).
 
 Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
 more applications of `A.N` than FISTA without, and changed the weighting of the data;

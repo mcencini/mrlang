@@ -63,7 +63,9 @@ def both(solve, monkeypatch):
     calls = []
     native = _native.gauss_newton
     with monkeypatch.context() as m:
-        m.setattr(_native, "gauss_newton", lambda *a: calls.append(1) or native(*a))
+        m.setattr(
+            _native, "gauss_newton", lambda *a, **k: calls.append(1) or native(*a, **k)
+        )
         got = solve()
         assert calls, "the loop in Python ran"
         m.setattr(_model, "_native_solver", lambda *_: False)
@@ -144,6 +146,86 @@ def test_steps_that_are_refused(device, real, lam, held, monkeypatch):
     first, second = (steps[:7] for steps in taken)
     assert first == second and not all(first) and any(first)
     assert rel(x, want) < 1e-3
+
+
+class Arctangent(mr.NonlinearOperator):
+    """Full steps of Gauss-Newton go ever further from zero beyond 1.39."""
+
+    ishape = oshape = (2, 9)
+
+    def __init__(self):
+        self.asked = 0
+
+    def _evaluate(self, x):
+        self.asked += 1
+        return torch.atan(x.real).to(C64)
+
+    def linearize(self, x):
+        return mr.Diagonal((1 / (1 + x.real**2)).to(C64))
+
+
+def far(device):
+    x0 = torch.linspace(1.5, 6, 18, device=device).reshape(2, 9).to(C64)
+    return Arctangent(), torch.atan(0.1 * x0.real).to(C64), x0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("held", [1, 2])
+@pytest.mark.parametrize("how", [{"damping": 0.0}, {"damping": 1e-3}, {"lam": 1e-3}])
+def test_a_search_shortens_steps(device, held, how, monkeypatch):
+    if held == 1:
+        monkeypatch.setattr(_native, "SINGLE", 0)
+    F, y, x0 = far(device)
+
+    def solve(**more):
+        costs, lam = [], how.get("lam", 0.0)
+
+        def see(_, x):
+            away = lam**0.5 * (x - x0)
+            costs.append(torch.stack([F(x) - y, away]).norm())
+
+        x = mr.gauss_newton(F, y, x0, iters=9, callback=see, **how, **more)
+        return x, torch.stack(costs)
+
+    (x, costs), (want, _) = both(lambda: solve(search=True), monkeypatch)
+    assert rel(x, want) < 1e-3
+    assert (costs[1:] <= 1.001 * costs[:-1] + 1e-3 * y.norm()).all()
+    if how.get("damping") == 0:
+        assert rel(x, 0.1 * x0) < 1e-3 and not rel(solve()[0], 0.1 * x0) < 10
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_search_in_irgnm(device):
+    F, y, x0 = far(device)
+    how = {"iters": 14, "alpha": 1e-2, "redu": 3.0}
+    x = mr.irgnm(F, y, x0, x0, search=True, **how)
+    assert rel(x, 0.1 * x0) < 1e-3 and not rel(mr.irgnm(F, y, x0, x0, **how), x) < 1
+    block = mr.IRGNMBlock(alpha=1e-2, redu=3.0, search=True)
+    state = block.start(F, y, x0, x0)
+    for _ in range(14):
+        state = block(state)
+    assert rel(state.x, x) < 1e-4
+    # A derivative is that of a full step.
+    data = y.clone().requires_grad_()
+    mr.irgnm(F, data, x0, x0, search=True, **how).real.sum().backward()
+    assert rel(data.grad.real, 1 + (0.1 * x0.real) ** 2) < 1e-2
+    with pytest.raises(ValueError, match="search"):
+        mr.irgnm(F, y, x0, search=True, prior=mr.priors.L1(0.1))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("solver", [mr.gauss_newton, mr.irgnm])
+def test_a_search_costs_nothing_where_full_steps_do(solver, device):
+    """But the last step of ``irgnm``, which nothing else looks at."""
+    F, y, x0 = far(device)
+    x0 = 0.2 * x0
+    y, asked, found = torch.atan(0.5 * x0.real).to(C64), [], []
+    for search in (False, True):
+        F.asked = 0
+        found.append(solver(F, y, x0, iters=4, search=search))
+        asked.append(F.asked)
+    assert rel(*found) < 1e-6
+    assert asked[1] - asked[0] == (solver is mr.irgnm)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -364,6 +446,8 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
         lambda: mr.gauss_newton(M, M(near(x0)), x0, iters=4, cg_iters=5),
         lambda: mr.irgnm(E @ M, y, x0, x0, iters=4, cg_iters=5),
         lambda: mr.irgnm(E @ M, y, near(x0), iters=4, cg_tol=1e-2, prior=prior),
+        lambda: mr.gauss_newton(*far("cpu"), iters=5, search=True),
+        lambda: mr.irgnm(*far("cpu"), iters=5, alpha=1e-2, search=True),
     ]
     wanted = [solve() for solve in solves]
     monkeypatch.setattr(_native, "solver_library", lambda kind, wide=False: card)

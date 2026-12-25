@@ -343,6 +343,8 @@ def chosen(normal, b: torch.Tensor, device, iters: int) -> Circulant | None:
     each.  Cartesian data without a basis are solved in one or two either way.  Not
     where its memory counts: it is half an image without a basis, next to a Toeplitz
     function of several."""
+    from ._nufft import NUFFT
+
     if iters < _LEAST or not isinstance(normal, LinearOperator) or live(normal):
         return None
     if not b.is_complex() or b.numel() < _SMALL:
@@ -351,7 +353,8 @@ def chosen(normal, b: torch.Tensor, device, iters: int) -> Circulant | None:
     terms = _terms(each[0][1])
     factors = [getattr(f, "op", f) for f in terms[0][1]._factors()]
     basis = _couples(factors)
-    if not basis and len(terms) == 1 and not any(type(f) is Pad for f in factors):
+    off_the_grid = any(isinstance(f, Pad | NUFFT) for f in factors)
+    if not basis and len(terms) == 1 and not off_the_grid:
         return None
     # What stays, and what it is made with before the solver has any arrays.
     k = each[0][1].ishape[0] if basis else 1
@@ -479,16 +482,17 @@ def _items(N: LinearOperator):
 
 def _of_normal(N: LinearOperator) -> tuple[torch.Tensor, bool, int] | None:
     """``_of_encoding`` from ``A^H A`` alone, with coarse maps."""
-    from ._nufft import _Ramp
+    from ._nufft import NUFFT, _Ramp
 
     last = _terms(N)[0][1]._factors()[-1]
     maps = last if isinstance(last, Coils | CoilKernels) else None
     inside = N if maps is None else _between(maps, N)
     rest = [] if inside is None else _terms(inside)[0][1]._factors()
-    plain = Pad, FFT, Diagonal, Mix, Ramp  # and nothing laid out anew
+    # And nothing laid out anew.  A NUFFT where its normal operator is two of them.
+    plain = Pad, FFT, NUFFT, Diagonal, Mix, Ramp
     if not rest or not all(issubclass(_type(f), plain) for f in rest):
         return None
-    if _type(rest[-1]) not in (Pad, FFT, Ramp, _Ramp):
+    if _type(rest[-1]) not in (Pad, FFT, NUFFT, Ramp, _Ramp):
         return None  # a phase in the image, such as off-resonance
     shape = tuple(N.ishape)
     ndim, coupled = _spatial_axes(rest), _couples(rest)

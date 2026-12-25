@@ -473,6 +473,31 @@ def test_admm_makes_it_from_the_normal_operator(name, sets, monkeypatch):
     assert _precond.chosen(N, like, "cpu", 3) is None  # too few iterations
 
 
+@pytest.mark.parametrize("rank", [1, 2])
+def test_admm_makes_it_of_two_transforms_too(rank, monkeypatch):
+    """In 3-D ``A^H A`` can be a NUFFT and its adjoint, with no Toeplitz function."""
+    n, g = 16, torch.Generator().manual_seed(3)
+    way = torch.nn.functional.normalize(
+        torch.randn(rank * 80, 1, 3, generator=g), dim=2
+    )
+    traj = torch.linspace(-n / 2, n / 2, 2 * n)[:, None] * way
+    how = {}
+    if rank > 1:
+        traj = traj.unflatten(0, (rank, 80))
+        how["basis"] = torch.linalg.qr(random(rank, rank, seed=1))[0]
+    maps, found = random(3, n, n, n) / 4 + 1, []
+    for grids in (False, True):
+        monkeypatch.setattr(mr.NUFFT, "_grids", lambda self, grids=grids: grids)
+        N = mr.Sense(maps, traj=traj, **how).N
+        same = [isinstance(f, mr.NUFFT) for f in N._factors()]
+        assert any(same) == grids
+        like = torch.zeros(N.ishape, dtype=torch.complex64)
+        found.append(_precond.chosen(N, like, "cpu", 30))
+    want, got = found
+    # The transform is good to 1e-3.
+    assert float((got.spectrum - want.spectrum).abs().max()) < 5e-3 * want.largest
+
+
 @pytest.mark.parametrize("name", ["frames", "segments"])
 def test_admm_makes_none_where_it_does_not_help_or_fit(name, monkeypatch):
     monkeypatch.setattr(_precond, "_SMALL", 0)
