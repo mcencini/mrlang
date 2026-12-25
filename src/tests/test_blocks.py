@@ -681,6 +681,31 @@ def test_layers_inside_a_compiled_model(kind):
     assert torch.equal(made[0][1], made[1][1])
 
 
+@pytest.mark.parametrize("made", ["tv", "parts", "function"])
+def test_a_solution_by_a_weight_that_is_no_parameter(made):
+    """A tensor a prior was given, also one inside another prior or a function."""
+    g = torch.Generator().manual_seed(0)
+    b, c = torch.randn(2, 3, 8, 8, dtype=torch.complex64, generator=g)
+    N = mr.Diagonal(torch.rand(3, 8, 8, generator=g) + 0.5).N
+
+    def prior(w):
+        if made == "tv":
+            return P.TotalVariation((-2, -1), w)
+        waves = P.Wavelet((-2, -1), w, randshift=False)
+        shrinks = P.ImplicitPrior(lambda v: v / (1 + w))
+        return P.Parts((2, waves if made == "parts" else shrinks), (1, None))
+
+    def loss(w):
+        x = mr.pridu(N, b, prior(w), iters=300, tol=1e-7)
+        return (c.conj() * x).sum().real
+
+    w = torch.tensor(0.2, requires_grad=True)
+    loss(w).backward()
+    with torch.no_grad():
+        want = (loss(w + 3e-3) - loss(w - 3e-3)) / 6e-3
+    assert abs(float(w.grad - want)) < 2e-2 * abs(float(want))
+
+
 def test_pridu_solves_what_admm_does():
     A, b = well_posed("cpu")
     priors = [P.L1(0.1), P.TotalVariation((-2, -1), 0.1)]

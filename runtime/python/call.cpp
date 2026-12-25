@@ -560,6 +560,17 @@ PyMethodDef functions[] = {
                                                 "of a solver's arrays wait on the host"),
     answers<mrlang::budget::kept>("kept", "kept(memory, calls, later, patches, cost, inside, "
                                           "image, weights): patches that stay recorded"),
+    answers<patches::room>("room", "room(held, highest): bytes a network takes for speed alone"),
+    answers<patches::small>("small", "small(each, batch): whether a graph may stay"),
+    answers<patches::recording>("recording", "recording(each, batch, patches): whether it pays"),
+    answers<patches::parked>("parked", "parked(size, seconds): whether a network leaves the card"),
+    answers<patches::together>("together", "together(asked, found, limit, each, budget): patches"),
+    answers<patches::recorded>("recorded", "recorded(asked, limit, first, more, room, budget): "
+                                          "patches of a pass with its gradient"),
+    answers<patches::planes>("planes", "planes(area, budget or -1, images, waiting, widths): "
+                                       "planes that go through a network together"),
+    python<patches_judged>("judged", "judged(left, now, best, known, rate, load): the same four "
+                                    "after a way of running patches was timed"),
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
                                                          "threads): bytes"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
@@ -568,6 +579,12 @@ PyMethodDef functions[] = {
                                          "storage, real, has, fast, parts, slots, octet, "
                                          "on_host_from, together): (way, seconds, bytes, "
                                          "splits, slots, parts) of each"),
+    python<gridded_on_card>("gridded_on_card", "gridded_on_card(machine, coils, rank, spatial, "
+                                               "samples, tolerance, upsampling): (seconds, "
+                                               "bytes)"),
+    python<gridded_on_host>("gridded_on_host", "gridded_on_host(processor, reached, coils, rank, "
+                                               "spatial, long, samples, tolerance, upsampling): "
+                                               "whether that is faster than the convolution"),
     answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
     answers<schedules_best>("best_schedule", "best_schedule(ways, seconds, bytes, splits, slots, "
                                              "budget, rank, image): which"),

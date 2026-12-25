@@ -10,11 +10,13 @@ function, an operator the memory planner runs in slabs) is a callback here.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import dataclasses
 import math
 import os
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -30,6 +32,7 @@ from ._linop import (
     Multiply,
     Scattered,
     _Adjoint,
+    fleeting,
     resolved,
     same,
 )
@@ -52,6 +55,8 @@ SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
 CG_P = 2
+#: The product K p, and once the residual has taken it, the preconditioned residual.
+CG_Q = 3
 MAX_ARGS, MAX_RANK = 160, 8
 
 
@@ -218,7 +223,7 @@ class Pool:
 PLACES = -1
 
 
-def _scattered(step) -> tuple[list[int], int] | None:
+def _scattered(step, held: list) -> tuple[list[int], int] | None:
     """``step.words``, with a weight that lies in memory in another order of
     its axes (``_linop.Scattered``) as it is; None where there is none."""
     if not any(isinstance(w, Scattered) for w in step.weights):
@@ -226,6 +231,7 @@ def _scattered(step) -> tuple[list[int], int] | None:
     words = _call.blank(step.op.ishape)
     for w in step.weights:
         w = w.view if isinstance(w, Scattered) else resolved(w)
+        held.append(w)
         words += _call.memref(w) if isinstance(w, torch.Tensor) else [int(w)]
     return words + _call.blank(step.op.oshape), len(words)
 
@@ -268,10 +274,10 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
                 return None
             along[g.weights.data_ptr()] = -1
         elif isinstance(g, Multiply):
-            dims = g.weights.dim() - bool(g.pairs)
-            at = dims - rank
-            alike = at < 0 or g.weights.shape[at] == 1
-            along[g.weights.data_ptr()] = -1 if alike else at
+            w = resolved(fleeting(g) or g.weights)
+            at = w.dim() - bool(g.pairs) - rank
+            alike = at < 0 or w.shape[at] == 1
+            along[w.data_ptr()] = -1 if alike else at
         else:
             return None
     moves = [0] * len(words)
@@ -460,11 +466,11 @@ class Program:
 
     def _kernel(self, step, x: int, y: int) -> None:
         op = step.op
-        scattered = _scattered(step)
+        scattered = _scattered(step, self._kept)
         moves = scattered and _moves(step, *scattered)
         if moves is None:  # not a place at a time: a scattered weight is copied
             scattered = None
-        words, slot = scattered or step.words(self.device)
+        words, slot = scattered or step.words(self.device, self._kept)
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
             return
@@ -863,9 +869,37 @@ class Hooks(ctypes.Structure):
     ]
 
 
+#: A prior, and an image near the result of its next proximal step.
+_NEAR: contextvars.ContextVar = contextvars.ContextVar("near", default=(None, None))
+
+
+@contextlib.contextmanager
+def starting(prior, near: torch.Tensor | None):
+    """Around the proximal step of ``prior``: ADMM's image, which the result comes ever
+    closer to, for those that iterate themselves."""
+    token = _NEAR.set((prior, near))
+    try:
+        yield
+    finally:
+        _NEAR.reset(token)
+
+
+def nearby(prior, v: torch.Tensor) -> torch.Tensor | None:
+    """Where the proximal step of ``prior`` at ``v`` may start, if not there."""
+    of, near = _NEAR.get()
+    same = of is prior and near is not None and near.shape == v.shape
+    return near if same and near.device == v.device and near.dtype == v.dtype else None
+
+
 def _hooks(
-    pool: Pool, steps: Sequence[ProxStep], monitor: Callable | None, precond=None
+    pool: Pool,
+    steps: Sequence[ProxStep],
+    monitor: Callable | None,
+    precond=None,
+    near: Sequence[bool] = (),
 ) -> Hooks:
+    """``near``: by the step, whether its result is near the image, in buffer 0."""
+
     def prox(_context, index: int, buffer: int, step: float) -> int:
         def call() -> None:
             z, prior = pool.buffers[buffer], steps[index]
@@ -876,7 +910,9 @@ def _hooks(
                         _settle(pool.device)
                     else:
                         at = z.to(pool.device)
-                out = prior.call(at, step)
+                x = pool.at(0) if near and near[index] else None
+                with starting(prior.prior, x):
+                    out = prior.call(at, step)
                 if out is not z:
                     z.copy_(out)
                 del at, out
@@ -1097,6 +1133,7 @@ class Admm(ctypes.Structure):
         ("rho_count", ctypes.c_int64),
         ("alpha", ctypes.c_double),
         ("cg_tol", ctypes.c_double),
+        ("cg_drop", ctypes.c_double),
         ("cg_iters", ctypes.c_int64),
         *[(n, ctypes.c_double) for n in ("abstol", "reltol", "mu", "tau_max")],
         *[(n, ctypes.c_int32) for n in ("b", "t", "hz", "hu", "fresh")],
@@ -1136,6 +1173,24 @@ def _launch(name: str, pool: Pool, *args):
         stream = torch.cuda.current_stream().cuda_stream
         fn = getattr(lib, f"mrlang_cuda_{name}")
         return pool.finish(fn(*args, scalars.data_ptr(), stream))
+
+
+class Solves(NamedTuple):
+    """Solves inside others: how many, their steps together, the most of one, and how
+    many ended at the limit of their steps before they met their tolerance."""
+
+    count: int
+    steps: int
+    most: int
+    open: int
+
+
+def solves(like: torch.Tensor) -> tuple[Solves, Solves]:
+    """Of linear systems and of smooth energies, on the device and in the precision of
+    ``like``, since the last time this was asked.  Taken apart, each part counts."""
+    lib, kind, out = library(like), like.device.type, (ctypes.c_int64 * 8)()
+    getattr(lib, f"mrlang_{kind}_solves")(out)
+    return Solves(*out[:4]), Solves(*out[4:])
 
 
 class _Mixing(ctypes.Structure):
@@ -1247,8 +1302,8 @@ def cg(
     apart=0,
     launch=_run,
 ) -> torch.Tensor:
-    """See ``_solvers.cg``.  Holds x, r, p and q, and with a preconditioner
-    its image of r.
+    """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
+    into q, which nobody reads between two products.
 
     ``apart`` of them, x and then r, are kept in page-locked host memory,
     which the passes of a card read and write where it is.  An operator never
@@ -1266,7 +1321,7 @@ def cg(
     z, inverse = -1, None
     if precond is not None:
         precond.set(0.0, lam)
-        z, inverse = pool.new(b.shape), Program(precond.op, pool)
+        z, inverse = CG_Q, Program(precond.op, pool)
     c = program.struct()
     system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, z)
     if inverse is not None:
@@ -1425,7 +1480,7 @@ def admm(
     at = 0 if places is not None else max([n, *factors])  # of q
     linear = bool(terms) or any(programs)
     ends = at + n + (n if linear else 0)
-    room = max([ends + (n if precond is not None else 0), *beside])
+    room = max([ends, *beside])
     room = torch.empty(room, dtype=b.dtype, device=device)
 
     def part(shape, at: int = 0) -> torch.Tensor:
@@ -1437,7 +1492,7 @@ def admm(
         b = _room(b, device, apart=True).copy_(b)
     at_b = pool.add(b.contiguous())
     at_t = pool.add(part(b.shape, at + n)) if linear else -1
-    at_z = pool.add(part(b.shape, ends)) if precond is not None else -1
+    at_z = CG_Q if precond is not None else -1
     hz = hu = fresh = -1
     if balance.wanted:
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
@@ -1475,7 +1530,7 @@ def admm(
     terms = [Program(t, pool) for t in terms]
     inverse = None if precond is None else Program(precond.op, pool)
     # Every array is known now: the C views can be made.
-    kept = []
+    kept, plainly = [], [g is None for g in G]
     for s, own, pair in zip(splits, steps, pairs, strict=True):
         s.prox = ctypes.pointer(own[0].struct())
         if len(own) > 1:
@@ -1498,9 +1553,10 @@ def admm(
     run = Admm(
         system,
         (Split * len(splits))(*splits),
-        _hooks(pool, [own[0] for own in steps], monitor, precond),
+        _hooks(pool, [own[0] for own in steps], monitor, precond, plainly),
         *(len(splits), n, iters),
-        *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner["iters"]),
+        *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner.get("drop", 0.0)),
+        inner["iters"],
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),
         *(at_b, at_t, hz, hu, fresh, int(x0 is not None), int(balance.wanted)),
         *(int(balance.move), int(balance.dynamic_tau), int(balance.relative)),
@@ -1713,7 +1769,7 @@ def gauss_newton(
     held = pool.new(x.shape) if damping > 0 or (framed and shrinks) else -1
     if framed and not shrinks:
         held = 1  # where cg expects it
-    at_z = -1 if precond is None else pool.new(x.shape)
+    at_z = -1 if precond is None else CG_Q
     points, kept = (Point * 2)(), [{}, {}]
     encoding = None if at_s == at_n else Program(problem.E.N, pool)
     whole = (_Program * 1)()

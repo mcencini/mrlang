@@ -33,7 +33,7 @@ class Schedule:
 
 
 #: ``Way`` of schedules.h.
-_WAYS = {"sets": 1, "grid": 2, "pairs": 4, "octet": 8, "lines": 16}
+_WAYS = {"sets": 1, "grid": 2, "pairs": 4, "octet": 8, "lines": 16, "gridded": 32}
 _NAMES = {number: name for name, number in _WAYS.items()}
 
 
@@ -80,6 +80,13 @@ def found(
         tuple(octet_grid or ()),
     )
     return [Schedule(_NAMES[way], *of) for way, *of in made]
+
+
+def gridded(m, *of) -> Schedule:
+    """No convolution, on a machine ``m``: every coefficient of every coil to its
+    samples and back.  ``of``: coils, rank, the image's shape, samples of a coil,
+    tolerance, upsampling."""
+    return Schedule("gridded", *extension().gridded_on_card(_numbers(m), *of))
 
 
 def best(schedules: list[Schedule], budget: int, rank: int, spatial) -> Schedule:

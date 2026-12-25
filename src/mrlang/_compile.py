@@ -265,7 +265,7 @@ def _zig(tool_name: str, target: Target) -> list[str]:
     return [sys.executable, "-m", "ziglang", tool_name, "-target", target.zig]
 
 
-_SHARED = re.compile(r"define linkonce_odr (void @(\w+)\([^{]*\)) \{")
+_SHARED = re.compile(r"define linkonce_odr ([^@\n]+ @(\w+)\([^{]*\)(?: noinline)?) \{")
 
 
 def _once(code: str, target: Target) -> str:
@@ -285,15 +285,18 @@ def _ir(
     kind: str,
     work: pathlib.Path,
     target: Target | None = None,
+    level: str | None = None,
 ) -> pathlib.Path:
     """Lower one form to LLVM IR (its function carries its symbol name).
-    ``target`` is asked for on a processor alone."""
+    ``target`` is asked for on a processor alone, and ``level`` for a form whose loops
+    are written for one (``_per_level``)."""
     opt = tool(
         "MRLANG_OPT", str(_ROOT / "build" / "compiler" / "mrlang-opt"), "mrlang-opt"
     )
     translate = tool("MLIR_TRANSLATE", "mlir-translate-18", "mlir-translate")
     name = symbol(text, even)
-    src = work / f"{name}.mlir"
+    files = f"{name}.for.{level}" if level else name
+    src = work / f"{files}.mlir"
     src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
     model = "mri.epg" in text
     cpu, cuda = (_EPG_CPU, _EPG_CUDA) if model else (_CPU, _CUDA)
@@ -301,6 +304,9 @@ def _ir(
     if kind == "cpu" and "mri.dwt" in text:
         cpu = _DWT_CPU
         how.append("wavelets-in-place")
+    if level:
+        how_wide = f"--mri-lower-matrix=lanes={_LANES[level]}"
+        cpu = [how_wide if p == "--mri-lower-matrix" else p for p in cpu]
     lower = "--mri-lower-to-linalg" + ("=" + " ".join(how) if how else "")
     front = ["--canonicalize", lower, *_FRONT]
     if text == WAVELET_LINES:  # functions and nothing around them
@@ -310,10 +316,10 @@ def _ir(
     if kind == "cuda":
         stages.append(cuda[1])
     for i, passes in enumerate(stages):
-        dst = work / f"{name}.{i}.mlir"
+        dst = work / f"{files}.{i}.mlir"
         run([opt, str(src), *passes, "-o", str(dst)])
         src = dst
-    ll = work / f"{name}.ll"
+    ll = work / f"{files}.ll"
     run([translate, "--mlir-to-llvmir", str(src), "-o", str(ll)])
     # Parallel loops call the OpenMP runtime interface; point those calls at
     # the mrlang runtime's own implementation (see runtime/cpu/threads.cpp).
@@ -361,6 +367,43 @@ def _deflate_images(code: str) -> str:
     return _IMAGE.sub(pack, code)
 
 
+#: Reals in a register of each level.
+_LANES = {"x86-64": 4, "x86-64-v3": 8, "x86-64-v4": 16, "armv8-a": 4}
+
+
+def _per_level(text: str) -> bool:
+    """Whether a form's loops are written for the registers of a level."""
+    return "mri.mix" in text
+
+
+#: Levels whose processors read or write a part of a register number by number.
+_WITHOUT_MASKS = ("x86-64", "armv8-a")
+_PART = re.compile(r"declare ([^@]+) @llvm\.masked\.(load|store)\.(\w+)\.p0\(([^)]*)\)")
+_LIST = re.compile(r", (?![^<]*>)")
+
+
+def _parts_once(code: str, target: Target) -> str:
+    """Reads and writes of a part of a register as functions of their own, one of each
+    in a library: written out in every loop they made most of its size."""
+    apart = []
+    for out, what, kind, args in _PART.findall(code):
+        name, there = f"mrlang_{what}_part_{kind}", f"@llvm.masked.{what}.{kind}.p0"
+        code = re.sub(f"(call [^@]*){re.escape(there)}", rf"\1@{name}", code)
+        types = [
+            t.replace("nocapture", "").replace("immarg", "").strip()
+            for t in _LIST.split(args)
+        ]
+        named = ", ".join(f"{t} %a{i}" for i, t in enumerate(types))
+        given = named.replace(f"i32 %a{types.index('i32')}", "i32 4")
+        answer = "ret void" if out == "void" else f"ret {out} %r"
+        apart.append(
+            f"define linkonce_odr {out} @{name}({named}) noinline {{\n"
+            f"  {'' if out == 'void' else '%r = '}call {out} {there}({given})\n"
+            f"  {answer}\n}}\n"
+        )
+    return _once(code + "\n" + "".join(apart), target)
+
+
 def _object(
     ll: pathlib.Path, kind: str, level: str | None, target: Target
 ) -> pathlib.Path:
@@ -371,6 +414,10 @@ def _object(
     if target.suffix != ".dll":  # Windows code is relocatable as it is
         flags.append("-fPIC")
     obj = ll.with_suffix(f".{level or kind}.o")
+    if level in _WITHOUT_MASKS:
+        code = _parts_once(ll.read_text(), target)
+        ll = ll.with_suffix(f".{level}.ll")
+        ll.write_text(code)
     run([clang, *flags, "-c", "-Wno-override-module", str(ll), "-o", str(obj)])
     return obj
 
@@ -404,11 +451,17 @@ def build_library(
         # The work is in subprocesses, so threads run it in parallel.
         pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1)
         with pool:
-            irs = list(pool.map(lambda f: _ir(*f, kind, work, target), unique))
+            some = [f for f in unique if kind != "cpu" or not _per_level(f[0])]
+            irs = list(pool.map(lambda f: _ir(*f, kind, work, target), some))
+            own = [f for f in unique if kind == "cpu" and _per_level(f[0])]
             for level in levels if kind == "cpu" else (None,):
+                here = pool.map(
+                    lambda f, at=level: _ir(*f, kind, work, target, at), own
+                )
                 objects = list(
                     pool.map(
-                        lambda ll, at=level: str(_object(ll, kind, at, target)), irs
+                        lambda ll, at=level: str(_object(ll, kind, at, target)),
+                        [*irs, *here],
                     )
                 )
                 dst = leveled(out, level)

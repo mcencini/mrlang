@@ -16,7 +16,8 @@ as calculated.
 | axis order, solves taken apart | `_layout.py`, `_places.py`, `_items.py`; the loop over the parts: `each` in `solvers.h` | asked in Python, runs in C++ |
 | slabs, what waits in host memory | `_stream.py`, `slabs.h` | C++, asked by Python |
 | the Toeplitz function's schedule | `_schedules.py`, `schedules.h` | C++, asked by Python |
-| which patches of a network stay recorded | `_keeping.py` | Python |
+| which patches of a network stay recorded | `_keeping.py`, `budget.h` | C++, asked by Python |
+| patches and planes a pass, graphs, the order of the axes | `_denoiser.py`, `_wcrr.py`, `patches.h` | C++; Python holds the clock |
 
 Each decides by itself, with a share of the memory it assumes for the others. Two losses
 follow from that:

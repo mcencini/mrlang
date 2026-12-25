@@ -107,6 +107,7 @@ machine, trials, wisdom.
 | machines known by name, fitted numbers, which ways a trial compares, and that a leaner one is worth a twentieth more time | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
 | schedule of the convolution, slots, units | `schedules.h` | `_schedules.py` |
 | what may be planned with, a solver's arrays on the host, patches that stay recorded | `budget.h` | `_stream.py`, `_keeping.py` |
+| patches of a network in a pass, from a CUDA graph or not, planes of WCRR in a pass | `patches.h` | `_denoiser.py`, `_wcrr.py`, which time the passes |
 | images side by side in one kernel or one by one | asks the headers above twice and may time both | `_choices.together` |
 
 Every header was compared with the Python it replaces before that was deleted: random
@@ -155,6 +156,14 @@ Memory is what a call holds beside its result.
 | GRAPPA and slice GRAPPA (`_grappa.py`) | on a lattice the kernels become coil maps, and the normal operator is generated | equal | equal | kernels applied to k-space by themselves gather samples in PyTorch: a sum over neighbours at fixed steps, `mri.gather` or a convolution. Only a user who asks for unfolded k-space needs it |
 | `RampResampling` (`_ramp.py`, sgemm) | real `mri.mix` between two phases, used where it is installed | with the phases, 708 x 312 to 156: 0.51 / **0.37** ms (before 6.9). 6528 x 620 to 310: 12.8 / **10.2** (251). 7776 x 992 to 496: 32.8 / **31.4** (835). The matrix alone with AVX2 on both sides: 0.85 / 0.58, 32.8 / 33.4, 88 / 98 | 3e-7 to 5e-7; 64 kB a thread and a copy of the matrix | on the host nothing but AVX2's last 12 %; on a card the library stays |
 | field map in EPI, a matrix per place (`_line_times.py`, batched cgemm) | `mri.mix` with a matrix per place, coil maps fused, image in its own order | A at 5x136x16, 59 lines: **0.26** / 0.32 ms (before 3.2). 40x270x4, 68 lines: **0.96** / 1.22 (24). 32x432x2, 81 lines: **0.80** / 1.25. A.N: 0.50 / 0.61, 1.88 / 2.31, 1.56 / 2.30 | 2e-7 to 4e-7; 0.12 MB a thread, the library up to 1 MiB in all | 20 to 55 % of the time: the matrices lie with the readout last, so that a register reads a step of a whole plane from term to term. The library's order (place first) needs `mri.mix` with leading places. The matrices themselves (`exp` of a field times a time) are made in PyTorch: an operation for a phase that is a product of two small factors |
+
+A kernel with a matrix is lowered once for each level of the processor
+(`lanes=4`, 8 or 16, `_LANES` in `_compile.py`), as its sums have to fit the level's
+registers. One width for all, 16, was as fast on AVX2 and up to twice as slow without it,
+and its spills and its masks taken apart made that level's library 2.5 times as large. Without
+masks a part of a register is read and written by one function for the whole library.
+Beside the library without these loops: 18.5 to 23.3 MiB, 20.5 to 25.0 with AVX2 and 21.4 to 26.4
+with AVX-512.
 
 On a card (`card=true`) a thread keeps 4 sums in registers, for 2 coils where every
 place has a matrix of its own and for 4 lines where the axis is the last one, so that

@@ -1,9 +1,15 @@
 """The register-blocked loops for a matrix along one axis (LowerMatrix.cpp)."""
 
 import pathlib
+import re
 import subprocess
+import sys
 
 import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
+
+from mrlang import _compile  # noqa: E402
 
 OPT = pathlib.Path(__file__).parents[2] / "build" / "compiler" / "mrlang-opt"
 STEPS = [
@@ -69,6 +75,29 @@ def test_a_matrix_along_an_axis_keeps_its_sums_in_registers(axis, weights):
     out = lowered(axis, weights)
     assert "vector<16xf32>" in out and "scf.parallel" in out
     assert out.count("linalg.generic") == 1  # for axes shorter than a register
+
+
+@pytest.mark.parametrize("lanes", [4, 8, 16])
+def test_registers_are_as_wide_as_the_processor_has_them(lanes):
+    step = f"--mri-lower-matrix=lanes={lanes}"
+    out = lowered(1, "tensor<?x?x?xcomplex<f32>>", step=step)
+    found = {int(n) for n in re.findall(r"vector<(\d+)xf32>", out)}
+    assert found == {lanes}
+
+
+def test_parts_of_registers_are_read_by_one_function_where_there_are_no_masks():
+    load = "<4 x float> @llvm.masked.load.v4f32.p0(ptr"
+    code = f"""define void @f(ptr %p, <4 x i1> %m) {{
+  %1 = call {load} %p, i32 4, <4 x i1> %m, <4 x float> zeroinitializer)
+  ret void
+}}
+declare {load} nocapture, i32 immarg, <4 x i1>, <4 x float>) #1
+attributes #1 = {{ nounwind }}
+"""
+    out = _compile._parts_once(code, _compile.host_target())
+    assert out.count("llvm.masked.load") == 2  # declared, and in that function
+    assert "%1 = call <4 x float> @mrlang_load_part_v4f32(ptr %p" in out
+    assert "define linkonce_odr" in out and "noinline" in out
 
 
 def test_a_factor_for_every_sample_goes_into_the_same_loops():

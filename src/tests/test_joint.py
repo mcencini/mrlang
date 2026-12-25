@@ -304,6 +304,7 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
     monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
     monkeypatch.setattr(FrameByFrame, "FUSED", (device,) if fused else ())
+    monkeypatch.setattr(FrameByFrame, "by_formula", lambda _: False)
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
     k = spokes(len(TIMES), 3, device)
@@ -334,6 +335,46 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     # And as steps of a loop in C++.
     solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole)]
     assert rel(*solved) < 10 * close
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("flipped", [False, True])
+@pytest.mark.parametrize("toeplitz", [False, True])
+@pytest.mark.parametrize("spatial", [(20, 18, 16), (24, 28)])
+def test_the_series_made_in_every_pass(spatial, toeplitz, flipped, device, monkeypatch):
+    """Signal and derivative from the maps where they are used, all coils
+    together and a coil at a time, are those held as matrices."""
+    from mrlang import _joint
+    from mrlang._model import _Problem
+    from mrlang._samples import Factors, FewSamples
+
+    if not Factors.serves(device):
+        pytest.skip("the module is not built here")
+    monkeypatch.setattr(FewSamples, "MOST", {device: 0})
+    monkeypatch.setattr(_joint.FrameByFrame, "FUSED", ())
+    t = TIMES[::3].to(device)
+    M = mr.LookLocker(t, spatial)
+    if flipped:
+        M = mr.LookLockerT1(t, spatial, tr=0.004, flip=0.1, scale=0.7)
+    G = mr.JointCoils(M, COILS)
+    size = torch.tensor(spatial[::-1])
+    k = torch.rand(len(t), 200, len(spatial), generator=torch.manual_seed(1)) - 0.5
+    F = 0.3 * (mr.DynamicNUFFT((k * size).to(device), G.oshape, toeplitz=toeplitz) @ G)
+    x = 0.2 * cplx(*G.ishape, seed=4, device=device)
+    x[:3] += 1.0
+    x[:2] = x[:2].real
+    y, d = (cplx(*s, seed=5, device=device) for s in (F.oshape, G.ishape))
+    whole = _Problem(F, y).step(x, whole=True)
+    for room, kind in ((0, _joint._CoilByCoil), (1 << 40, _joint._FramedNormal)):
+        monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: room})
+        gradient, normal, _ = _Problem(F, y).step(x)
+        assert type(normal) is (kind if len(spatial) == 3 else _joint._FramedNormal)
+        assert normal is not None and getattr(normal, "s", None) is None
+        # The matrices are in bfloat16.
+        assert rel(gradient, whole[0]) < 2e-3
+        assert rel(normal(d), whole[1](d)) < 2e-3
+        solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole[1])]
+        assert rel(*solved) < 1e-2
 
 
 @pytest.mark.parametrize("real", [True, False])
@@ -381,7 +422,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     they take by convolutions."""
     from mrlang._model import _Problem
     from mrlang._runtime import series_library
-    from mrlang._samples import FewSamples
+    from mrlang._samples import Factors, FewSamples
 
     if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
         pytest.skip("the module is not built here")
@@ -396,6 +437,9 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     x[3:] *= 1000
     y = cplx(*F.oshape, seed=5, device=device)
     d = cplx(*G.ishape, seed=6, device=device)
+    # The kernels make the derivative themselves, not in bfloat16.
+    if Factors.serves(device):
+        G.model._approximate = lambda x, _: G.model._evaluate_and_linearize(x)
     found = []
     for most in (16, 0):
         monkeypatch.setattr(FewSamples, "MOST", {device: most})
@@ -411,7 +455,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
 
 
 @pytest.mark.parametrize("shape", [(32, 48), (45, 37)])
-@pytest.mark.parametrize("kind", ["real", "complex", "a product"])
+@pytest.mark.parametrize("kind", ["real", "complex", "a product", "decays"])
 @pytest.mark.parametrize("where", ["cpu", "card on the host"])
 def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     """runtime/series.h (`Samples`) against the plain sum over the voxels, by
@@ -427,7 +471,7 @@ def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     if where == "cpu":
         library = series_library("cpu")
         run = getattr(library, "mrlang_cpu_few_samples", None)
-        if kind == "a product" and not Factors.serves("cpu"):
+        if kind in ("a product", "decays") and not Factors.serves("cpu"):
             run = None
     elif card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
         library = card_on_host.library("series", tmp_path)
@@ -448,11 +492,15 @@ def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     w = w.real.to(torch.bfloat16).contiguous() if kind == "real" else w
     seen = Seen(*[t.data_ptr() for t in (S, s, w)], 1.0, maps, COILS, frames, voxels)
     seen.real = kind == "real"
-    if kind == "a product":  # one map of the signal, two of which it is made
+    if kind in ("a product", "decays"):  # one map of the signal, two of its parts
         L, D, x = (cplx(n, voxels, seed=10 + n) for n in (2, 4, 3))
         D, a, b = D.real.reshape(2, 2, voxels), *cplx(2, frames, maps, seed=9)
         at, slot = [[1, 0], [0, 1]], [0, 1, 0]
         made = Factors(L, D, x, a, b, at, slot, 1, 1)
+        if kind == "decays":  # computed there, for one echo that is not given
+            rates, after = 20 * D[0].abs() - 1, torch.tensor([0.3, 0.02])
+            L, D = torch.ones_like(L), torch.exp(-after[:, None, None] * rates)
+            made = Factors(None, None, x, a, b, at, slot, 1, 1, rates, after)
         seen.real, seen.s = Factors.REAL, None
         seen.w = ctypes.addressof(made.of(0))
         for t, (e, i) in enumerate(at):
@@ -521,4 +569,7 @@ def test_few_samples_seen_by_known_coils(device, monkeypatch):
     fine = {"tolerance": 1e-6, "upsampling": 2.0, "toeplitz": False}
     exact = mr.Sense(maps, traj=k, weights=w, basis=(None,), **fine)
     assert rel(normal(x), exact.H(exact(x))) < 1e-3
-    assert rel(solved, mr.cg(exact.N, x, iters=4, lam=0.1)) < 1e-3
+    # A function is solved as a whole; of an operator on the images one by one, each
+    # image may be, in steps of its own.
+    whole = mr.cg(lambda v: exact.H(exact(v)), x, iters=4, lam=0.1)
+    assert rel(solved, whole) < 1e-3

@@ -177,16 +177,21 @@ inline double by_rank(int64_t rank) {
 /// And of any product where registers are narrow, against what they move.
 constexpr double NARROW = 0.18;
 
-/// Nanoseconds of a product with all threads at work, in the unit in which one thread
-/// moves a cache line that it has at hand: like the products, that takes the clock and
-/// the registers' width, not the FFT library.
+/// Nanoseconds in which one thread moves a cache line that it has at hand, over the
+/// `share` threads that work: like products, that takes the clock and the registers'
+/// width, not the FFT library.
+inline double at_hand(const Processor &m, double share) {
+  return 1e9 * LINE / m.moving_alone.at(0).second / share;
+}
+
+/// Nanoseconds of a product with all threads at work.
 inline double product(const Trip &t, const Processor &m) {
   double share = m.share(m.threads);
   // Products of a line kernel wait for each other, so that a second thread on a core
   // finds more to do than beside the library's transforms.
   if (t.panels)
     share = std::sqrt(share * m.threads);
-  const double unit = 1e9 * LINE / m.moving_alone.at(0).second / share;
+  const double unit = at_hand(m, share);
   if (!m.wide)
     return NARROW * unit;
   return unit * (t.panels ? by_rank(t.rank) : 1.0);

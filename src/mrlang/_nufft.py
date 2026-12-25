@@ -810,8 +810,11 @@ class NUFFT(LinearOperator):
         transformed together.
     weights : real or complex tensor broadcasting over ``samples``, optional
         Applied on the forward and conjugated on the adjoint.
-    toeplitz : bool
-        Apply ``A.N`` (and ``A.H @ A`` inside a product) without gridding.
+    toeplitz : "auto", True, False or a schedule's name
+        Apply ``A.N`` (and ``A.H @ A`` inside a product) without gridding: a
+        convolution, whose time does not depend on the number of samples but
+        whose function has to be made and held.  "auto": in 3-D the one that is
+        predicted to be faster, and gridding where they are close.
     psf_tolerance, psf_upsampling : float, optional
         The settings the Toeplitz function is made with: the defaults
         (1e-3, 1.25) unless the operator's are looser; a tighter operator
@@ -845,7 +848,7 @@ class NUFFT(LinearOperator):
         traj: torch.Tensor,
         image_shape: Sequence[int],
         weights: torch.Tensor | None = None,
-        toeplitz: bool = True,
+        toeplitz: bool | str = "auto",
         tolerance: float = TOLERANCE,
         upsampling: float = UPSAMPLING,
         max_batch: int = 0,
@@ -856,10 +859,9 @@ class NUFFT(LinearOperator):
         psf_tolerance: float | None = None,
         psf_upsampling: float | None = None,
     ) -> None:
-        if toeplitz not in (True, False, "sets", "grid", "pairs", "octet", "lines"):
-            raise ValueError(
-                'toeplitz is True, False, "sets", "grid", "pairs", "octet" or "lines"'
-            )
+        ways = ("auto", True, False, "sets", "grid", "pairs", "octet", "lines")
+        if toeplitz not in ways:
+            raise ValueError(f"toeplitz is one of {', '.join(map(repr, ways))}")
         #: How the Toeplitz function is kept: float32, or ``torch.bfloat16``
         #: for half the memory at a rounding of 2^-9 of each value (bartorch
         #: keeps a streamed function that way: bf16_enabled in
@@ -911,7 +913,9 @@ class NUFFT(LinearOperator):
             )
         self.ishape = tuple(image_shape)
         self.oshape = (*self.batch, *self.samples)  # frames are samples of a basis
-        self.toeplitz = toeplitz
+        self.toeplitz = True if toeplitz == "auto" else toeplitz
+        #: As it was given: "auto" leaves it to ``_grids``.
+        self.asked = toeplitz
         #: Whether the sets' function is streamed from the host: None, on a card.
         self._stream_sets: bool | None = None
         #: The pair kernels' function in host memory, a pair on the card at a
@@ -948,6 +952,10 @@ class NUFFT(LinearOperator):
     def _normal(self) -> LinearOperator:
         if self.adjoint or not self.toeplitz:
             return self._squared()
+        if self._grids():
+            gridded = self._turned().H  # a copy of its own
+            gridded.toeplitz = False
+            return gridded._squared()
         # The bare handle, as the sets are made later by functions that hold it.
         with outside_transforms():
             out = bare(self)._toeplitz()
@@ -996,6 +1004,43 @@ class NUFFT(LinearOperator):
             except TypeError:  # an operator that takes no weak reference
                 pass
         return out
+
+    def _grids(self) -> bool:
+        """Whether A^H A is a forward and an adjoint transform and no convolution:
+        where nobody asked for one, and the time predicted for the two
+        (``_schedules.gridded``) is less, or close, as the function is the
+        largest thing a reconstruction holds.  Not in 2-D, where the function is
+        small and those of many frames go into one kernel."""
+        from . import _choices, _schedules, _stream
+
+        device = self.traj.device
+        if (
+            self.asked != "auto"
+            or len(self.spatial) < 3
+            or not hasattr(extension(), "gridded_on_host")  # an older library
+            or "_stack_plane" in self.__dict__
+            or self._part is not None
+            or self._stream_sets is not None
+            or self._stream_pairs is not None
+            or self._splits
+            or any(self._whole_axes())
+            or self.low_memory
+            or self.storage is not None
+        ):
+            return False
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        of = math.prod(self.batch), rank, tuple(self.spatial)
+        up = self.upsampling if self.upsampling > 1.0 else 2.0
+        asked = math.prod(self.samples), self.tolerance, up
+        taken = self._scheduled()
+        if device.type == "cuda":
+            way = _schedules.gridded(_choices.machine(device), *of, *asked)
+            both = [way, taken]
+            free = _stream.available(device)
+            return _schedules.best(both, free, *of[1:]).name == "gridded"
+        by_lines = taken.name == "lines"
+        long = _line_lengths(self.spatial, device) if by_lines else self.spatial
+        return _choices.gridded(*of, tuple(long), *asked)
 
     def _count_costs(self, out: LinearOperator) -> None:
         """What every schedule this normal operator could have taken on its card is

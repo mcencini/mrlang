@@ -20,6 +20,7 @@
 #define MRLANG_SOLVERS_H
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -219,6 +220,25 @@ template <class V> int add_terms(V &v, const System &K, int32_t x, int32_t y, do
   return 0;
 }
 
+/// What solves inside others took since somebody asked: a solve that never meets its
+/// tolerance gives the right image, only late, so no comparison of images finds it.
+struct Solves {
+  std::atomic<int64_t> count{0}, steps{0}, most{0}, open{0};
+
+  /// One more, of `did` steps; `ended`: it met its tolerance, or had none.
+  int64_t add(int64_t did, bool ended) {
+    ++count, steps += did, open += !ended;
+    for (int64_t m = most; m < did && !most.compare_exchange_weak(m, did);)
+      ;
+    return did;
+  }
+  void take(int64_t *out) {
+    out[0] = count.exchange(0), out[1] = steps.exchange(0);
+    out[2] = most.exchange(0), out[3] = open.exchange(0);
+  }
+};
+inline Solves linear, smooth; // `cg`; `nmapg` and `downhill`
+
 /// The buffers of conjugate gradients, by number.
 enum : int32_t { CG_X = 0, CG_R = 1, CG_P = 2, CG_Q = 3 };
 constexpr int APART = 2, READY = 3;
@@ -228,14 +248,14 @@ constexpr int APART = 2, READY = 3;
 /// passes reach it but an operator does not.  (r may be there without a
 /// preconditioner, which would read it: only the passes here touch it.)
 /// As READY, r is the residual at x already, and SIZE is set for a `tol`.
-/// Stops when the residual falls below `tol` times b, for a positive `tol`.  Returns the iterations
-/// done, or -1 when a host step failed.
+/// Stops when the residual falls below `tol` times b, for a positive `tol`, or below `drop`
+/// times the residual at the start.  Returns the iterations done, or -1 when a host step failed.
 ///
 /// With a preconditioner M the search directions start from z = M r, and the
 /// scalars are <r, z>; the residual that is tested is still r.
 template <class V>
-int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t iters,
-           int64_t check) {
+int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t iters, int64_t check,
+           double drop = 0) {
   void **buffers = K.normal->buffers;
   if (K.parts) {
     const int from = started == APART ? 1 : started; // the parts are never in host memory
@@ -243,7 +263,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
                        static_cast<cx *>(buffers[CG_R]), n, started != 0, started == READY, tol,
                        [&](System few, int64_t m, double limit) {
                          few.rho = K.rho, few.lam = K.lam;
-                         return cg(v, few, m, from, limit, iters, check);
+                         return cg(v, few, m, from, limit, iters, check, drop);
                        });
   }
   void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
@@ -271,8 +291,11 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   } else {
     if (apply(v, *K.inverse, CG_R, K.z))
       return -1;
+    if (drop > 0)
+      v.norm(r, S4, n);
     v.lead(r, z, p, started, n); // p = z;  rs = <r, z>;  size = |r|^2 unless started
   }
+  double first = -1;
   for (int64_t i = 0; i < iters; ++i) {
     // q = K p;  pq = <p, q>: in the operator's own last store where it can.
     Ends *const ends = K.count || differences ? nullptr : K.normal->ends;
@@ -290,7 +313,8 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
       ends->parts = nullptr; // asked for this product alone
     v.reduce(r, q, n);       // a = rs / pq;  r -= a q;  rs' = |r|^2
     // After the step, as in BART: a warm start always moves at least once.
-    const bool done = tol > 0 && (i + 1) % check == 0 && v.converged(tol);
+    const bool done = (tol > 0 || drop > 0) && (i + 1) % check == 0 &&
+                      (drop > 0 ? v.fallen(tol, drop, plain, first) : v.converged(tol));
     const bool last = done || i + 1 == iters;
     if (!plain && !last) {
       if (apply(v, *K.inverse, CG_R, K.z))
@@ -300,9 +324,9 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     // x waits for the pass that reads p anyway.
     v.turn(x, z, p, last, n); // x += a p;  unless last: p = z + (rs' / rs) p
     if (done)
-      return i + 1;
+      return linear.add(i + 1, true);
   }
-  return iters;
+  return linear.add(iters, !(tol > 0));
 }
 
 /// The largest eigenvalue of the symmetric tridiagonal matrix with `d` on its
@@ -658,7 +682,7 @@ struct Admm {
   int64_t count, n, iters;
   const double *rhos; // one per iteration, or one
   int64_t rho_count;
-  double alpha, cg_tol;
+  double alpha, cg_tol, cg_drop; // see `cg`
   int64_t cg_iters;
   double abstol, reltol, mu, tau_max;
   int32_t b, t;          // buffers: the right-hand side; room for one image
@@ -974,7 +998,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
     const int start = held != 0 ? READY : started && f.apart ? APART : started;
     known = nullptr; // its memory is the linear solve's again
     settle(shares);
-    const int64_t did = cg(v, f.system, f.n, start, f.cg_tol, f.cg_iters, 1);
+    const int64_t did = cg(v, f.system, f.n, start, f.cg_tol, f.cg_iters, 1, f.cg_drop);
     settle(shares);
     if (did < 0 || v.failed)
       return -1;

@@ -163,7 +163,7 @@ def _with_basis(T: NUFFT, basis: torch.Tensor, ndim: int) -> LinearOperator | No
         T.traj,
         _wider(T.ishape, basis.shape[0], ndim),
         weights=None if T.weights is None else T.weights * scale,
-        toeplitz=T.toeplitz,
+        toeplitz=T.asked,
         tolerance=T.tolerance,
         upsampling=T.upsampling,
         psf_tolerance=T.psf_tolerance,
