@@ -25,6 +25,17 @@
 
 namespace mrlang_lines MRLANG_LOCAL {
 
+/* The lines go straight between the plane and a thread's registers (straight.h); 0 for
+ * a comparison. */
+#ifndef MRLANG_PLANE_STRAIGHT
+#define MRLANG_PLANE_STRAIGHT true
+#endif
+
+/* The lengths, of both axes, that have a kernel of their own. */
+#ifndef MRLANG_PLANE_LENGTHS
+#define MRLANG_PLANE_LENGTHS(X) X(128) X(192) X(256) X(320) X(384)
+#endif
+
 /* MRLANG_PLANES: 0 never, 1 where they fit (support.cu). */
 bool planes_wanted(void);
 
@@ -118,10 +129,25 @@ __device__ __forceinline__ void meet(unsigned* met, unsigned K)
 	__threadfence();	/* nothing of the plane as the first cache had it */
 }
 
-/* `ends`: the runs of the last coil, whose stores do a solver's work. */
-template <class Many, class L>
+/* A length that the compiler knows: its passes, its places and the turns' steps are
+ * numbers in the code. */
+template <unsigned P>
+__device__ __forceinline__ Light length_known(void)
+{
+	Light l;
+
+	length_of(P, &l);
+	return l;
+}
+
+/* `ends`: the runs of the last coil, whose stores do a solver's work.  FIXED: the
+ * length of both axes, 0 where it is read at run time. */
+template <class Many, class L, unsigned FIXED>
 __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a, L l0, L l1, Many m, Many ends)
 {
+	if constexpr (0 != FIXED)
+		l0 = l1 = length_known<FIXED>();
+
 	extern __shared__ __align__(16) unsigned char smem[];
 	cplx* const all = MRLANG_OWN(smem);
 	const unsigned tid = threadIdx.x, n = blockDim.x;
@@ -169,7 +195,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			if (x0 < a.n1) {
 
 				const auto in = m.in(m.at(anew(image + own)));
-				strided_tile(fwd, l0, ToPlane<decltype(in)>{ in, mine }, true, T0, tile, r0, bx, 0, tid, n);
+				strided_tile<MRLANG_PLANE_STRAIGHT>(fwd, l0, ToPlane<decltype(in)>{ in, mine }, true, T0, tile, r0, bx, 0, tid, n);
 			}
 
 			meet(met, a.K);
@@ -177,9 +203,9 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
 
 				if constexpr (Many::rows)
-					mixed_tile(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
+					mixed_tile<MRLANG_PLANE_STRAIGHT>(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 				else
-					inner_tile(W, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
+					inner_tile<MRLANG_PLANE_STRAIGHT>(W, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 
 				MRLANG_SYNC();
 			}
@@ -189,7 +215,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			if (x0 < a.n1) {
 
 				const auto out = m.out(m.at(anew(image + own)));
-				strided_tile(back, l0, FromPlane<decltype(out)>{ out, mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
+				strided_tile<MRLANG_PLANE_STRAIGHT>(back, l0, FromPlane<decltype(out)>{ out, mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
 			}
 		}
 
@@ -242,10 +268,10 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 
 	const mrlang::planes::Slices slices{ n0, n1, l0.P, l1.P, count, items };
 
-	auto launch = [&](auto one, auto two) {
+	auto launch = [&](auto one, auto two, auto fixed) {
 
 		using L = decltype(one);
-		const auto kernel = plane_kernel<Many, L>;
+		const auto kernel = plane_kernel<Many, L, decltype(fixed)::value>;
 
 		const auto way = mrlang::planes::best(slices, processors(), [&](size_t room) {
 
@@ -292,7 +318,23 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 
 	before_middle(stream);
 
-	const bool gone = (is_light(l0) && is_light(l1)) ? launch(Light{ l0 }, Light{ l1 }) : launch(Heavy{ l0 }, Heavy{ l1 });
+	const auto general = [&](void) {
+
+		const std::integral_constant<unsigned, 0> any;
+
+		return (is_light(l0) && is_light(l1)) ? launch(Light{ l0 }, Light{ l1 }, any) : launch(Heavy{ l0 }, Heavy{ l1 }, any);
+	};
+
+	bool gone = false;
+
+	/* A trip through the cache takes a sixth less with the length in the code (A40, 256,
+	 * bench/transform_alone: 6.0 and 5.1 us). */
+	switch (((l0.P == l1.P) && !l0.bare) ? l0.P : 0) {
+#define MRLANG_PLANE_CASE(N) case N: gone = launch(Light{ l0 }, Light{ l1 }, std::integral_constant<unsigned, N>()); break;
+	MRLANG_PLANE_LENGTHS(MRLANG_PLANE_CASE)
+#undef MRLANG_PLANE_CASE
+	default: gone = general();
+	}
 
 	if (gone)
 		after_middle(stream);
