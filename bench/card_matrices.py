@@ -30,6 +30,7 @@ WAYS = {
     "4x4": "sums=4 coils=4",
     "apart": "together=1000000000",
     "together": "together=0",
+    "tiles": "tiles=1",
     "8x2": "sums=8 coils=2",
     "2x2": "sums=2 coils=2",
     "along2": "along=2",
@@ -40,6 +41,7 @@ WAYS = {
 CASES = {
     "ramp-156": ("ramp", 708, 156, 312, 0),
     "ramp-310": ("ramp", 6528, 310, 620, 0),
+    "ramp-400": ("ramp", 7000, 400, 800, 0),
     "ramp-496": ("ramp", 7776, 496, 992, 0),
     "field-136": ("field", 12, 59, 136, (5, 156)),
     "field-270": ("field", 12, 68, 270, (40, 16)),

@@ -122,7 +122,8 @@ def test_a_block_may_have_any_number_of_threads(ptx):
     assert len(re.findall(r"%ntid\.x", ptx)) == kernels
 
 
-def test_a_matrix_along_the_last_axis_stays_in_registers(tmp_path):
+@pytest.mark.parametrize("how, kernels", [("", 4), ("tiles=1", 5)])
+def test_a_matrix_along_the_last_axis_stays_in_registers(how, kernels, tmp_path):
     """A thread that keeps its matrix entries on a stack takes four times as long."""
     sys.path[:0] = [str(ROOT / "src")]
     import torch
@@ -132,11 +133,16 @@ def test_a_matrix_along_the_last_axis_stays_in_registers(tmp_path):
 
     A = Mix(torch.ones(5, 7), (3, 7), axis=1)
     patch = pytest.MonkeyPatch()
+    first = [
+        f"{p} {how}" if p.startswith("--mri-lower-matrix") else p
+        for p in _compile._CUDA[0]
+    ]
+    patch.setattr(_compile, "_CUDA", [first, _compile._CUDA[1]])
     patch.setattr(_compile, "_deflate_images", lambda code: code)
     try:
         text, _ = form(A, device=torch.device("cuda"), dtype=torch.complex64)
         code = _compile._ir(text, True, "cuda", tmp_path).read_text()
     finally:
         patch.undo()
-    # Two kernels a way: the matrix is turned or packed first.
-    assert code.count(".visible .entry") == 4 and "__local_depot" not in code
+    # Two kernels a way, as the matrix is turned or packed first, and one with tiles.
+    assert code.count(".visible .entry") == kernels and "__local_depot" not in code

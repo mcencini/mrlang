@@ -243,6 +243,13 @@ At first both took four times as long, 4.07 at 310 and 13.24 at 496: the kernel 
 vector as arguments, not as constants, so it wrote each vector to its stack four times a term to read one entry from it.
 `compiler/test/test_device_access.py` looks for a stack.
 
+Not timed yet, and off: tiles (`tiles`), as in Goto's matrix product. A thread that reads its entries as it needs them
+waits for the card's memory once a term, 992 times at 496 sums; that would also explain why the squares, which read less
+but wait as often, did not gain. With tiles a block of 16 x 16 threads makes 64 sums of 64 lines: it copies the data and
+the entries of 32 terms into shared memory, 25 KB, waits for them once, and multiplies there. No copy of the matrix is
+made. 79 registers a thread, so three blocks a processor as before. `compiler/test/test_card_matrix_on_host.py` runs the
+card's code for all three ways on the processor, a thread for a thread.
+
 ## Every EPI protocol, one by one
 
 The protocols of pulserver-experiments (`epi/cheap3d`, `epi/cheap2d`) with 12 virtual
