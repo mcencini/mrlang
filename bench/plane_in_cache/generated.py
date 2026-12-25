@@ -8,8 +8,8 @@ KIND: slices (Cartesian lines, maps for every slice), filled (slices of a Toepli
 normal, transforms of twice the size), subspace (the same with a real matrix across
 RANK coefficients, 4 unless given behind COILS), volume (that of an image of ITEMS x
 P x P with RANK coefficients: no planes, but the same transforms) cine (frames of one
-slice, each with lines of its own) or lines (a volume whose readout of ITEMS places lies last
-in memory).
+slice, each with lines of its own) or lines (a volume whose readout of ITEMS places lies
+last in memory).
 One case and one way per process, chosen from outside:
 
     MRLANG_WISDOM=0                                    as mrlang chooses
