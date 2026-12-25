@@ -77,7 +77,7 @@ and to the file stems `build_wheel.py` requires; every platform then builds it.
 has LLVM 18 writes the kernels' CUDA C++ (`--emit`), and `lines-linux`
 compiles it in the manylinux image (`--units`).  With each kernel in two kinds (64 and
 96 registers a thread) it has 116 MB, more than the 100 MB GitHub takes a file, so the
-repository holds `lines_cuda.so.xz` (tools/pack_library.py, 11 MB); a checkout unpacks
+repository holds `lines_cuda.so.xz` (tools/pack_library.py, 6 MB); a checkout unpacks
 it at first use, wheels hold the library itself.
 
 Its CPU form, `lines_cpu_<level>` (`--host`), is built for every platform from
