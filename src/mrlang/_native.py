@@ -1445,7 +1445,12 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
         if prior._window() is None:
             return None
         table = prior._table(shape, "cpu")
-        return table and (_priors._low_rank_room("cpu", table),)
+        if table is None:
+            return None
+        # A card may turn down what a processor does with less memory.
+        kinds = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+        kinds = [k for k in kinds if low_rank_library(k) is not None]
+        return (max(_priors._low_rank_room(k, table) for k in kinds),)
     found = [coefficients(p, s) for _, s, p in pieces(prior, shape) or ()]
     if any(found):  # one after the other in the same memory
         return (max(math.prod(f) for f in found if f),)

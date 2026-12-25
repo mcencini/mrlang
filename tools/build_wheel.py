@@ -137,17 +137,18 @@ def main() -> None:
         for libdir in args.libdirs:
             for path in sorted(libdir.iterdir()):
                 # Import libraries (.lib) only serve to link; they stay out.
-                if path.name.endswith("_cuda.so"):
+                packed = path.with_name(path.name + ".xz").is_file()
+                if path.name.endswith("_cuda.so") and not packed:
                     lines = path.name.startswith(LINES)
                     shutil.copy(path, cards[lines] / path.name)
                 elif path.name.endswith("_cuda.so.xz"):  # of a checkout
                     lines = path.name.startswith(LINES)
-                    if not path.with_suffix("").is_file():
-                        with lzma.open(path) as source:
-                            library = cards[lines] / path.with_suffix("").name
-                            with library.open("wb") as target:
-                                shutil.copyfileobj(source, target)
-                elif path.suffix == suffix:
+                    # Always from the packed one: a library beside it may be older.
+                    with lzma.open(path) as source:
+                        library = cards[lines] / path.with_suffix("").name
+                        with library.open("wb") as target:
+                            shutil.copyfileobj(source, target)
+                elif path.suffix == suffix and not packed:
                     shutil.copy(path, kernels / path.name)
                 elif path.name.startswith("LICENSE"):
                     notices.append(path)

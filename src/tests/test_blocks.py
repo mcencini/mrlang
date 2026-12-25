@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _parts, _stream, _tape, _turns
+from mrlang import _native, _parts, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -1238,6 +1238,22 @@ def test_a_network_is_on_its_device_before_its_weights_are_recorded(monkeypatch)
     )
     mr.Unrolled(mr.ISTBlock(P.ImplicitPrior(learned), step=0.5), 4)(A.N, b)
     assert seen[:2] == [True, "recorded"]
+
+
+def test_when_a_card_takes_a_gradient_of_the_whole_image(monkeypatch):
+    """Where nothing is saved by parts whose graphs all wait."""
+    from types import SimpleNamespace as Some
+
+    image = torch.empty(64, 64, 64, dtype=torch.complex64, device="meta")
+    monkeypatch.setattr(_unrolled._stream, "budget", lambda _: free)
+    fista = mr.Unrolled(mr.FISTABlock(P.L1(0.1), step=0.5), 4)
+    admm = mr.Unrolled(mr.ADMMBlock(P.L1(0.1), rho=0.5), 4)
+    found = []
+    for free in (8 << 30, 64 << 20):  # noqa: B007
+        for device in ("cuda", "cpu"):
+            parts = Some(b=image, like=Some(device=torch.device(device)))
+            found += [m._rather_whole(parts) for m in (fista, admm)]
+    assert found == [True] + 7 * [False]
 
 
 @pytest.mark.parametrize("anderson", [0, 4])

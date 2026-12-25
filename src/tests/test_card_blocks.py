@@ -120,6 +120,16 @@ def test_blocks_do_not_change_the_answer(kind, length, card):
     assert wants(card) == []
 
 
+def test_found_rows_are_no_more_than_places(card):
+    """A row keeps where it starts beside the place of its number."""
+    x, w = torch.randn(40 * 8, dtype=torch.complex64), torch.rand(40 * 8)
+    by_rule = drive(card, INNER, 40, 8, x, w)
+    (launch,) = wants(card)
+    assert 0 == card.mrlang_lines_blocks(*launch, 64, 16)
+    assert torch.equal(drive(card, INNER, 40, 8, x, w), by_rule)
+    assert ran(card)[1] == 8 * 8 * (8 + 2)
+
+
 def test_a_block_has_no_more_threads_than_its_kernel_takes(card):
     x = torch.zeros(4 * 32, dtype=torch.complex64)
     drive(card, INNER, 4, 32, x, torch.ones(4 * 32))

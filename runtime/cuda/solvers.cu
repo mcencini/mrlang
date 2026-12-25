@@ -419,6 +419,8 @@ struct Cuda : Passes<Cuda> {
                     void *room, int slot) {
     using Fn = const char *(*)(void *, int, const int64_t *, float, void *, double *, void *,
                                void *);
+    if (slot >= 0) // it adds to what is there
+      clear(slot, 1);
     return reinterpret_cast<Fn>(f)(point, rank, table, float(t), z, slot < 0 ? nullptr : at(slot),
                                    room, stream) != nullptr;
   }

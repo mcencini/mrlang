@@ -961,7 +961,7 @@ inline Blocks blocks_for(unsigned kind, unsigned P, unsigned count, size_t lines
 	if (PASS_MIXED == kind)
 		b.lines = count;
 	else if ((0 == asked) && (0 != best.lines))
-		b.lines = best.lines;
+		b.lines = (PASS_INNER == kind) ? row_tile_for(P, best.lines) : best.lines;
 	else if (PASS_INNER == kind)
 		b.lines = row_tile_for(P, asked);
 	else

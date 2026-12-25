@@ -118,6 +118,9 @@ class FixedPoint(nn.Module):
     def _keeps(self, parts, few) -> bool:
         return True  # one step
 
+    def _rather_whole(self, parts) -> bool:
+        return False
+
     def _seen(self, few: FixedPoint) -> None:
         self.iterations = max(self.iterations, few.iterations)
         self.backward_iterations = max(
