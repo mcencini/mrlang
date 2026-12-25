@@ -33,6 +33,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/Pass/PassRegistry.h"
 
@@ -670,15 +671,292 @@ struct Matrix {
   }
 };
 
+/// The same for a card, whose threads have registers and no lanes.  A thread keeps
+/// some sums k in registers, for some neighbours in front of the axis where those
+/// share entries of the matrix, so that one read serves several products.
+/// Neighbouring threads take neighbouring places, which one access to the card's
+/// memory serves.
+struct CardMatrix {
+  /// Threads of a block (_CUDA in _compile.py).
+  static constexpr int64_t BLOCK = 256;
+
+  ImplicitLocOpBuilder b;
+  Factors &factors;
+  int64_t axis, rank;
+  bool adjoint, complexWeights, varies;
+  Value w, out, sums, terms;
+  int64_t kept, sharing; // see the pass's options
+
+  Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(n); }
+
+  /// The factors' product where the loops of the linalg.generic are at `at`.
+  Pair product(ArrayRef<Value> at) {
+    IRMapping seen;
+    linalg::GenericOp op = factors.op;
+    for (unsigned i : factors.inputs) {
+      SmallVector<Value> place;
+      AffineMap map = op.getMatchingIndexingMap(op.getDpsInputOperand(i));
+      for (unsigned r = 0; r < map.getNumResults(); ++r)
+        place.push_back(at[map.getDimPosition(r)]);
+      seen.map(op.getRegion().getArgument(i),
+               b.create<memref::LoadOp>(op.getInputs()[i], place));
+    }
+    std::function<Value(Value)> made = [&](Value v) -> Value {
+      if (seen.contains(v) || isa<BlockArgument>(v))
+        return seen.lookup(v);
+      Operation *def = v.getDefiningOp();
+      for (Value operand : def->getOperands())
+        made(operand);
+      b.clone(*def, seen);
+      return seen.lookup(v);
+    };
+    Value re = made(factors.re);
+    return {re, made(factors.im)};
+  }
+
+  /// sum + f v, with the matrix conjugate in the adjoint.
+  Pair accumulate(Pair sum, Pair f, Pair v) {
+    auto joined = [&](Value s, Value p, Value q, bool minus) -> Value {
+      Value made = b.create<arith::MulFOp>(p, q);
+      return minus ? b.create<arith::SubFOp>(s, made).getResult()
+                   : b.create<arith::AddFOp>(s, made).getResult();
+    };
+    sum = {joined(sum.re, f.re, v.re, false), joined(sum.im, f.re, v.im, false)};
+    if (f.im)
+      sum = {joined(sum.re, f.im, v.im, !adjoint),
+             joined(sum.im, f.im, v.re, adjoint)};
+    return sum;
+  }
+
+  void run() {
+    const bool last = axis == rank - 1;
+    // A register of terms j for neighbouring k: the matrix with k last.
+    Value table = w;
+    if (last && !adjoint) {
+      auto type = cast<MemRefType>(w.getType());
+      table = b.create<memref::AllocOp>(
+          MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic},
+                          type.getElementType()),
+          ValueRange{terms, sums});
+      b.create<scf::ParallelOp>(
+          ValueRange{index(0), index(0)}, ValueRange{terms, sums},
+          ValueRange{index(1), index(1)},
+          [&](OpBuilder &in, Location l, ValueRange at) {
+            Value v = in.create<memref::LoadOp>(l, w, ValueRange{at[1], at[0]});
+            in.create<memref::StoreOp>(l, v, table, at);
+          });
+    }
+    // Along the axis itself neighbouring threads have neighbouring k; elsewhere
+    // they have neighbouring places behind it, and a thread several k.
+    const int64_t rows = last ? 1 : kept;
+    const int64_t front = axis == 0 ? 1 : last ? kept : varies ? sharing : 1;
+    SmallVector<Value> to;
+    for (int64_t d = 0; d < rank; ++d)
+      to.push_back(b.create<memref::DimOp>(out, d));
+    auto tiles = [&](Value n, int64_t size) -> Value {
+      if (size == 1)
+        return n;
+      return b.create<arith::DivUIOp>(b.create<arith::AddIOp>(n, index(size - 1)),
+                                      index(size));
+    };
+    // The places the matrix varies over, or all those behind the axis, a block of
+    // threads at a time: the blocks that read the same data run together, and find
+    // it in the card's cache.
+    const int64_t trail = cast<MemRefType>(w.getType()).getRank() - 2;
+    const int64_t behind = last ? rank : varies ? rank - trail : axis + 1;
+    Value places = index(1);
+    for (int64_t d = behind; d < rank; ++d)
+      places = b.create<arith::MulIOp>(places, to[d]);
+    Value chunks = tiles(places, BLOCK);
+    Value chunk = b.create<arith::DivUIOp>(
+        b.create<arith::AddIOp>(places,
+                                b.create<arith::SubIOp>(chunks, index(1))),
+        chunks);
+    enum { CHUNK = -1, THREAD = -2 };
+    SmallVector<int64_t> loops;
+    if (varies)
+      loops.append({CHUNK, axis});
+    for (int64_t d = 0; d < axis; ++d)
+      loops.push_back(d);
+    if (varies)
+      for (int64_t d = axis + 1; d < behind; ++d)
+        loops.push_back(d);
+    else if (last)
+      loops.push_back(axis);
+    else
+      loops.append({CHUNK, axis});
+    if (!last)
+      loops.push_back(THREAD);
+    auto size = [&](int64_t d) {
+      return d == axis ? rows : d == axis - 1 ? front : 1;
+    };
+    SmallVector<Value> counts;
+    for (int64_t d : loops)
+      counts.push_back(d == CHUNK    ? chunks
+                       : d == THREAD ? chunk
+                                     : tiles(to[d], size(d)));
+    SmallVector<Value> from(loops.size(), index(0)), step(loops.size(), index(1));
+    b.create<scf::ParallelOp>(
+        from, counts, step, [&](OpBuilder &in, Location l, ValueRange n) {
+          OpBuilder::InsertionGuard guard(b);
+          b.setInsertionPoint(in.getInsertionBlock(), in.getInsertionPoint());
+          SmallVector<Value> at(rank);
+          Value place = index(0);
+          for (auto [i, d] : llvm::enumerate(loops)) {
+            if (d == CHUNK)
+              place = b.create<arith::AddIOp>(
+                  place, b.create<arith::MulIOp>(n[i], chunk));
+            else if (d == THREAD)
+              place = b.create<arith::AddIOp>(place, n[i]);
+            else
+              at[d] = size(d) == 1
+                          ? n[i]
+                          : b.create<arith::MulIOp>(n[i], index(size(d)));
+          }
+          if (last)
+            return tile(at, to, rows, front, table, !adjoint);
+          auto only = b.create<scf::IfOp>(
+              b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, place, places),
+              false);
+          b.setInsertionPointToStart(only.thenBlock());
+          for (int64_t d = rank; --d > behind;) {
+            at[d] = b.create<arith::RemUIOp>(place, to[d]);
+            place = b.create<arith::DivUIOp>(place, to[d]);
+          }
+          at[behind] = place;
+          tile(at, to, rows, front, table, false);
+        });
+    if (table != w)
+      b.create<memref::DeallocOp>(table);
+  }
+
+  /// The sums of one thread.  Beyond the end it repeats the last ones, which are
+  /// not written.
+  void tile(SmallVector<Value> at, ArrayRef<Value> to, int64_t rows,
+            int64_t front, Value table, bool turned) {
+    auto along = [&](int64_t d, int64_t n) {
+      SmallVector<Value> places{at[d]}, inside{Value()};
+      Value end = b.create<arith::SubIOp>(to[d], index(1));
+      for (int64_t i = 1; i < n; ++i) {
+        Value place = b.create<arith::AddIOp>(at[d], index(i));
+        inside.push_back(
+            b.create<arith::CmpIOp>(arith::CmpIPredicate::ule, place, end));
+        places.push_back(b.create<arith::SelectOp>(inside.back(), place, end));
+      }
+      return std::make_pair(places, inside);
+    };
+    auto [ks, goodk] = along(axis, rows);
+    SmallVector<Value> fronts{Value()}, goodf{Value()};
+    if (front > 1)
+      std::tie(fronts, goodf) = along(axis - 1, front);
+    Type real = cast<ComplexType>(cast<MemRefType>(out.getType()).getElementType())
+                    .getElementType();
+    Value zero = b.create<arith::ConstantOp>(b.getFloatAttr(real, 0.0));
+    SmallVector<Value> start(2 * rows * front, zero);
+    auto sum = b.create<scf::ForOp>(index(0), terms, index(1), start);
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPointToStart(sum.getBody());
+      Value j = sum.getInductionVar();
+      SmallVector<Pair> f, v;
+      for (Value k : ks) {
+        SmallVector<Value> entry{k, j};
+        if (adjoint || turned)
+          entry = {j, k};
+        if (varies)
+          entry.append(at.end() - (cast<MemRefType>(w.getType()).getRank() - 2),
+                       at.end());
+        Value e = b.create<memref::LoadOp>(table, entry);
+        if (complexWeights)
+          f.push_back({b.create<complex::ReOp>(e), b.create<complex::ImOp>(e)});
+        else
+          f.push_back({e, Value()});
+      }
+      for (Value o : fronts) {
+        SmallVector<Value> place(at);
+        if (o)
+          place[axis - 1] = o;
+        place[axis] = Value(); // the factors do not depend on k
+        place.push_back(j);
+        v.push_back(product(place));
+      }
+      SmallVector<Value> next;
+      for (int64_t o = 0; o < front; ++o)
+        for (int64_t k = 0; k < rows; ++k) {
+          int64_t i = 2 * (o * rows + k);
+          Pair a = accumulate({sum.getRegionIterArg(i), sum.getRegionIterArg(i + 1)},
+                              f[k], v[o]);
+          next.append({a.re, a.im});
+        }
+      b.create<scf::YieldOp>(next);
+    }
+    Type elem = cast<MemRefType>(out.getType()).getElementType();
+    for (int64_t o = 0; o < front; ++o)
+      for (int64_t k = 0; k < rows; ++k) {
+        SmallVector<Value> place(at);
+        if (fronts[o])
+          place[axis - 1] = fronts[o];
+        place[axis] = ks[k];
+        int64_t i = 2 * (o * rows + k);
+        auto store = [&] {
+          Value v = b.create<complex::CreateOp>(elem, sum.getResult(i),
+                                                sum.getResult(i + 1));
+          b.create<memref::StoreOp>(v, out, place);
+        };
+        Value inside = goodk[k];
+        if (goodf[o])
+          inside = inside ? b.create<arith::AndIOp>(inside, goodf[o]).getResult()
+                          : goodf[o];
+        if (!inside) {
+          store();
+          continue;
+        }
+        auto only = b.create<scf::IfOp>(inside, false);
+        OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPointToStart(only.thenBlock());
+        store();
+      }
+  }
+
+  /// Whether no factor changes along the axis of the sums k.
+  bool possible() {
+    for (unsigned i : factors.inputs) {
+      AffineMap map = factors.op.getMatchingIndexingMap(
+          factors.op.getDpsInputOperand(i));
+      if (!map.isProjectedPermutation())
+        return false;
+      for (unsigned r = 0; r < map.getNumResults(); ++r)
+        if (int64_t(map.getDimPosition(r)) == axis)
+          return false;
+    }
+    return true;
+  }
+};
+
 struct LowerMatrixPass
     : PassWrapper<LowerMatrixPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerMatrixPass)
+  LowerMatrixPass() = default;
+  LowerMatrixPass(const LowerMatrixPass &other) : PassWrapper(other) {}
+  Option<bool> card{*this, "card",
+                    llvm::cl::desc("For the threads of a card, not for lanes"),
+                    llvm::cl::init(false)};
+  Option<int64_t> sums{*this, "sums",
+                       llvm::cl::desc("Sums of a card's thread, and lines where the "
+                                      "axis is the last one"),
+                       llvm::cl::init(4)};
+  // 72 registers with 4 sums of 2 coils; 4 of 4 take 121, which leaves half the
+  // threads under way.
+  Option<int64_t> coils{*this, "coils",
+                        llvm::cl::desc("Coils of a card's thread whose places have "
+                                       "a matrix each"),
+                        llvm::cl::init(2)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect, LLVM::LLVMDialect,
+    registry.insert<arith::ArithDialect, complex::ComplexDialect, LLVM::LLVMDialect,
                     memref::MemRefDialect, scf::SCFDialect,
                     vector::VectorDialect>();
   }
@@ -727,6 +1005,24 @@ struct LowerMatrixPass
         !reads(op.getDpsInputOperand(op.getNumDpsInputs() - 1), entries) ||
         (trail && (axis == rank - 1 || !weights)))
       return;
+
+    if (card) {
+      Factors factors;
+      factors.op = op;
+      ImplicitLocOpBuilder b(op.getLoc(), op);
+      if (!factors.find(op.getRegion().getArgument(op.getNumDpsInputs() - 1),
+                        bool(weights)))
+        return;
+      CardMatrix made{b,     factors, axis, rank, adjoint, bool(weights), trail > 0,
+                      w,     out,     {},   {},   sums, coils};
+      if (!made.possible())
+        return;
+      made.sums = b.create<memref::DimOp>(out, axis);
+      made.terms = b.create<memref::DimOp>(w, adjoint ? 0 : 1);
+      made.run();
+      op.erase();
+      return;
+    }
 
     OpBuilder at(op);
     Matrix made(op.getLoc(), at, real);

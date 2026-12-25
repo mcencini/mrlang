@@ -97,6 +97,7 @@ _CPU = [
 _CUDA = [
     [
         "--mri-copies-to-linalg",
+        "--mri-lower-matrix=card=true",
         "--mri-reductions-innermost",
         "--convert-linalg-to-parallel-loops",
         "--mri-collapse-parallel-loops",

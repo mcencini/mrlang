@@ -152,6 +152,15 @@ Memory is what a call holds beside its result.
 | `RampResampling` (`_ramp.py`, sgemm) | real `mri.mix` between two phases, used where it is installed | with the phases, 708 x 312 to 156: 0.51 / **0.37** ms (before 6.9). 6528 x 620 to 310: 12.8 / **10.2** (251). 7776 x 992 to 496: 32.8 / **31.4** (835). The matrix alone with AVX2 on both sides: 0.85 / 0.58, 32.8 / 33.4, 88 / 98 | 3e-7 to 5e-7; 64 kB a thread and a copy of the matrix | on the host nothing but AVX2's last 12 %; on a card the library stays |
 | field map in EPI, a matrix per place (`_line_times.py`, batched cgemm) | `mri.mix` with a matrix per place, coil maps fused, image in its own order | A at 5x136x16, 59 lines: **0.26** / 0.32 ms (before 3.2). 40x270x4, 68 lines: **0.96** / 1.22 (24). 32x432x2, 81 lines: **0.80** / 1.25. A.N: 0.50 / 0.61, 1.88 / 2.31, 1.56 / 2.30 | 2e-7 to 4e-7; 0.12 MB a thread, the library up to 1 MiB in all | 20 to 55 % of the time: the matrices lie with the readout last, so that a register reads a step of a whole plane from term to term. The library's order (place first) needs `mri.mix` with leading places. The matrices themselves (`exp` of a field times a time) are made in PyTorch: an operation for a phase that is a product of two small factors |
 
+On a card (`card=true`) a thread keeps 4 sums in registers, for 2 coils where every
+place has a matrix of its own and for 4 lines where the axis is the last one, so that
+a read serves several products; blocks that read the same data run side by side. A
+matrix along the last axis is turned once, a copy in the card's memory. 48 to 72
+registers, no spills, 0.6 MB more in `kernels_cuda.so`; the line kernels are not
+touched. Checked by running the same loops on the processor
+(`test_matrix_products.py`); **not timed yet**: `bench/card_matrices.py`, item 12 of
+gpu-runs-owed-epi.md. Until then `RampResampling` keeps the library there.
+
 The same step also serves subspace bases (500 echoes to 4 over 64x64: 20.5 to
 0.4 ms), coil compression (32 to 8 at 96^3: 107 to 20 ms; within a Cartesian
 normal operator 118 to 82 ms, 13 MiB both) and a matrix for every voxel (4x4: 1.2
