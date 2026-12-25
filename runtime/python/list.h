@@ -21,6 +21,7 @@ PyObject *object(double v) { return PyFloat_FromDouble(v); }
 PyObject *object(int v) { return PyLong_FromLong(v); }
 PyObject *object(int64_t v) { return PyLong_FromLongLong(v); }
 PyObject *object(bool v) { return PyBool_FromLong(v); }
+PyObject *object(const char *v) { return PyUnicode_FromString(v); }
 PyObject *object(void *v) { return PyLong_FromVoidPtr(v); }
 PyObject *object(Ref v) { return v.release(); }
 template <class A, class B> PyObject *object(const std::pair<A, B> &v);

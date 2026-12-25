@@ -28,6 +28,7 @@ from ._autograd import (
     recorded,
     remember,
 )
+from ._call import extension
 from ._linop import (
     _DERIVED,
     FFT,
@@ -221,36 +222,17 @@ def _basis_is_real(basis: torch.Tensor) -> bool:
 
 def _folds(nufft, lengths, whole=None) -> int:
     """The number of axes (the first of ``lengths``) whose two parities are
-    gridded apart when a Toeplitz function is made: the fewest for which
-    the plan's fine grid, twice the grid per axis at the function's
-    stays within a sixteenth of the memory budget, and all of them
-    where the samples are no more than the voxels.  A fold doubles the
-    griddings, which is what the time goes into where samples are many
-    (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three
-    folds), so none is taken that memory does not ask for.  ``FOLDS``
+    gridded apart when a Toeplitz function is made (``cost::folds``); ``FOLDS``
     decides by hand."""
     from . import _stream
 
     if FOLDS is not None:
         return min(FOLDS, len(lengths))
-    device = nufft.traj.device
-    budget = _stream.available(device)
     up = 2.0 * _psf_settings(nufft)[1]
-    fine = 8 * math.prod(int(up * n) for n in lengths)
-    for n, w in zip(nufft.spatial, whole or (), strict=False):
-        fine *= 2 * n if w else 1
-    # With no more samples than voxels the griddings are the smaller part
-    # and folding is free: A40, 192^3, rank 4, 0.2 samples a voxel: 1.87 s
-    # and a peak of 3464 MiB unfolded, 2.01 s and 1285 MiB with three
-    # folds.  bartorch always makes its sets at the image's size.
     samples = nufft.traj.numel() // nufft.traj.shape[-1]
-    if samples <= math.prod(nufft.spatial):
-        return len(lengths)
-    folds = 0
-    while folds < len(lengths) and fine > budget // 16:
-        fine //= 2
-        folds += 1
-    return folds
+    budget = _stream.available(nufft.traj.device)
+    sizes = tuple(nufft.spatial), tuple(lengths), tuple(whole or ())
+    return extension().folds(*sizes, up, samples, budget)
 
 
 def _into(dst: torch.Tensor, value: torch.Tensor) -> None:
@@ -636,18 +618,13 @@ def _around(middle) -> LinearOperator:
 
 
 def _slots(slot: int, device: torch.device) -> int:
-    """How many units of a function kept on the host, `slot` bytes each, a
-    card holds at a time: two, one of them on its way, where a solve still
-    fits beside them.  With a basis of rank 4 its four vectors and the working
-    volume take what four slots of the pairs do.  Asked for an eighth, the
-    pairs at 256^3 went without in a solve with 8 GB free, whose first arrays
-    were there already: 404 against 357 ms on the A40, for 640 MiB."""
+    """How many units of a function kept on the host, ``slot`` bytes each, a
+    card holds at a time (``cost::slots``)."""
     if SLOTS is not None:
         return SLOTS
     from . import _stream
 
-    budget = _stream.available(device)
-    return 2 if slot <= budget // 6 else 1
+    return extension().slots(slot, _stream.available(device))
 
 
 #: The number of axes folded while a function is made; None: from memory.
@@ -917,15 +894,11 @@ class NUFFT(LinearOperator):
             pass
 
     def _narrow(self, places: int):
-        """The type a real function across coefficients is kept in on a
-        card: bfloat16 unless asked, as bartorch keeps its sets (``to_bf16``
-        in src/csrc/substitute/nufft_finufft.c), once it is large enough to
-        matter.  The x pass reads the function once for every coil, so it
-        is half of that traffic too."""
+        """The type a real function across coefficients is kept in on a card:
+        bfloat16 unless asked, once it is large enough to matter."""
         if self.storage is not None or self.basis is None:
             return self.storage
-        count = self.basis.shape[0]
-        large = 4 * places * count * (count + 1) // 2 > (16 << 20)
+        large = extension().narrow(places, self.basis.shape[0])
         return torch.bfloat16 if large and self.traj.device.type == "cuda" else None
 
     def _samples_key(self):
@@ -1585,7 +1558,7 @@ class NUFFT(LinearOperator):
             real=real,
             has=tuple(has),
             fast=fast,
-            slots=lambda unit: (2, 1) if SLOTS is None else (SLOTS,),
+            slots=(2, 1) if SLOTS is None else (SLOTS,),
             octet_grid=grid,
         )
 
@@ -1914,17 +1887,8 @@ class NUFFT(LinearOperator):
 
     def _divides(self, count: int, maps: int, low_memory: bool | None) -> int:
         """Along how many axes ``count`` devices should divide the function of
-        A^H A by parity, ``maps`` being the bytes of all the coil maps: a
-        device then holds a part of the function and the maps of that many
-        devices, for the same work in all but the passes that the parts of an
-        axis no longer share.
-
-        One axis costs no transform (two of n for one of 2n along z), and is
-        divided where it leaves a device with less.  Radial, rank 4, 8 coils,
-        64x160x128, one CPU core: 2.85 s whole, 3.48 s in two parts, 6.24 s in
-        four.  So more only where what is left does not fit half of the memory
-        budget, as in ``_schedules.best``, or by hand (``low_memory``).
-        """
+        A^H A by parity (``cost::divided``), ``maps`` being the bytes of all the
+        coil maps; by hand with ``low_memory``."""
         from . import _cost, _runtime, _stream
 
         device, n = self.traj.device, self.spatial
@@ -1956,25 +1920,9 @@ class NUFFT(LinearOperator):
             return 0
         narrow = self._narrow(math.prod(2 * m for m in n))
         each = 2 if narrow == torch.bfloat16 else _cost.REAL if real else _cost.COMPLEX
-        function = each * rank * (rank + 1) // 2 * math.prod(2 * m for m in n)
         budget = _stream.available(device)
-
-        def fits(splits: int) -> bool:
-            unit = 2 ** (3 - splits)
-            held = _cost.streamed(n, rank, real, each, unit=unit, slots=1)
-            return held <= budget // 2
-
-        splits = 0
-        while splits < 3 and count % 2 ** (splits + 1) == 0:
-            parts = 2 ** (splits + 1)
-            if function // parts <= maps * (parts // 2) // count:
-                break  # the maps of more devices weigh more than what goes
-            if splits and not low_memory and fits(splits):
-                break
-            splits += 1
-        if device.type == "cuda" and splits and not fits(splits):
-            return 0  # each card streams the whole function from its host
-        return splits
+        lean = bool(low_memory)
+        return extension().divided(n, rank, real, each, count, maps, budget, lean)
 
     #: A slab must divide the coil count: the library's plan is made for one
     #: batch size, and a shorter last slab would remake it every application.
