@@ -94,6 +94,7 @@ class _Grid:
                 fresh = min(p, n - start)  # the rest was in the first patch already
                 axis.append((self._pieces(n, min(p, n), start - o), fresh))
             axes.append(axis)
+        self.axes = axes
         self.places = list(itertools.product(*axes))
 
     @staticmethod
@@ -113,6 +114,18 @@ class _Grid:
         for parts in itertools.product(*(pieces for pieces, _ in place)):
             image, patch = zip(*parts, strict=True)
             yield (..., *image), (..., *patch)
+
+    def full(self, images: torch.Tensor) -> list[bool]:
+        """Whether a patch has anything in an image, for every place and image.  An axis
+        at a time, so a few passes for all patches and not one for each."""
+        lead = images.dim() - len(self.axes)
+        some = images.flatten(1, lead - 1).any(1) if lead > 1 else images != 0
+        for k, axis in enumerate(self.axes, 1):
+            some = torch.stack(
+                [torch.cat([some.narrow(k, i.start, i.stop - i.start) for i, _ in pieces], k).any(k) for pieces, _ in axis],  # fmt: skip # noqa: E501
+                k,
+            )
+        return some.movedim(0, -1).flatten().tolist()
 
     @staticmethod
     def fresh(place):
@@ -970,12 +983,8 @@ class _Job:
         """The units whose patches are not all zero; ``out`` is cleared at the rest."""
         if not self.owner.skip_zero:
             return self.units
-        some = []
-        for i, place in self.units:
-            parts = [self.flat[i][image].any() for image, _ in self.grid.pieces(place)]
-            some.append(torch.stack(parts).any())
         kept = []
-        for unit, full in zip(self.units, torch.stack(some).tolist(), strict=True):
+        for unit, full in zip(self.units, self.grid.full(self.flat), strict=True):
             if full:
                 kept.append(unit)
             elif out is not None:

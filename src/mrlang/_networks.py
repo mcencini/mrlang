@@ -53,10 +53,11 @@ def _rows(t: torch.Tensor | None, ndim: int) -> torch.Tensor | None:
     return t.float().reshape(*lead, *t.shape, *(1,) * (ndim - 2))
 
 
-def _in_torch(x, groups, weight, bias, scale, shift, eps, silu):
+def _in_torch(x, groups, weight, bias, scale, shift, offset, eps, silu):
     """The same arithmetic in PyTorch, statistics in float32."""
     with torch.autocast(x.device.type, enabled=False):
-        h = F.group_norm(x.float(), groups, _plain(weight), _plain(bias), eps)
+        h = x.float() if offset is None else x.float() + _rows(offset, x.dim())
+        h = F.group_norm(h, groups, _plain(weight), _plain(bias), eps)
         if scale is not None:
             h = h * (1 + _rows(scale, x.dim()))
         if shift is not None:
@@ -112,18 +113,20 @@ def _stream(device: torch.device):
         yield torch.cuda.current_stream(device).cuda_stream
 
 
-def _forward(lib, x, groups, affine, eps, silu):
-    """The step, and the statistics of every group."""
+def _forward(lib, x, groups, affine, eps, silu, stats=None):
+    """The step, and the statistics of every group, unless they are given."""
     last = _channels_last(x)
     x = x if last else x.contiguous()
     n, c = x.shape[:2]
     shape = (ctypes.c_int64 * 4)(n, c, x[0, 0].numel(), groups)
     out = torch.empty_like(x)
-    stats = torch.empty(n * groups, 2, device=x.device)
+    known = stats is not None
+    if not known:
+        stats = torch.empty(n * groups, 2, device=x.device)
     if _is_fake(x):
         return out, stats
     call = (x.data_ptr(), out.data_ptr(), shape, *map(_pointer, affine))
-    call = (*call, eps, int(silu), stats.data_ptr())
+    call = (*call, eps, int(silu), int(known), stats.data_ptr())
     if x.is_cuda:
         size = lib.mrlang_cuda_group_norm_workspace(shape)
         room = torch.empty(size, device=x.device)
@@ -281,16 +284,18 @@ class _GroupNormSilu(Once):
     """The fused step with its gradient: see runtime/group_norm.h."""
 
     @staticmethod
-    def forward(ctx, x, weight, bias, scale, shift, groups, eps, silu):
+    def forward(ctx, x, weight, bias, scale, shift, offset, groups, eps, silu):
         x = x if _channels_last(x) else x.contiguous()
-        affine = _settings(x, weight, bias, scale, shift)
+        affine = _settings(x, weight, bias, scale, shift, offset)
         out, stats = _forward(network_library(x.device.type), x, groups, affine, eps, silu)  # fmt: skip # noqa: E501
         if _Lean.now is not None:
             lib = network_library(x.device.type)
-            _Lean.now.note(out, _Again(_norm_again, lib, x, groups, affine, eps, silu))
+            given = lib, x, groups, affine, eps, silu, stats
+            _Lean.now.note(out, _Again(_norm_again, *given))
         ctx.save_for_backward(x, stats, *affine)
         ctx.like = [None if t is None else t for t in (scale, shift)]
         ctx.like = [None if t is None else (t.shape, t.dtype) for t in ctx.like]
+        ctx.offset = None if offset is None else offset.dtype
         ctx.groups, ctx.silu = groups, silu
         return out
 
@@ -307,11 +312,11 @@ class _GroupNormSilu(Once):
         if not _is_fake(x):
             _backward(x, g, dx, affine, ctx.groups, ctx.silu, stats, sums, last)
 
-        weight, bias, scale, _ = affine
+        weight, bias, scale, *_ = affine
         s0, s1 = sums.unbind(-1)
         needs = ctx.needs_input_grad
         up = 1.0 if scale is None else 1.0 + scale
-        out = [dx, None, None, None, None]
+        out = [dx, None, None, None, None, None]
         if needs[1]:
             out[1] = (up * s1).sum(0)
         if needs[2]:
@@ -324,6 +329,9 @@ class _GroupNormSilu(Once):
         for i, like in zip((3, 4), ctx.like, strict=True):
             if out[i] is not None:  # one scale for all items, or in half precision
                 out[i] = out[i].sum_to_size(like[0]).to(like[1])
+        if needs[5]:
+            axes = (0, *range(2, x.dim()))
+            out[5] = dx.sum(axes, dtype=torch.float32).to(ctx.offset)
         return (*out, None, None, None)
 
 
@@ -334,6 +342,7 @@ def group_norm_silu(
     bias: torch.Tensor | None = None,
     scale: torch.Tensor | None = None,
     shift: torch.Tensor | None = None,
+    offset: torch.Tensor | None = None,
     *,
     eps: float = 1e-5,
     silu: bool = True,
@@ -343,13 +352,14 @@ def group_norm_silu(
     ``x`` is ``(n, channels, *spatial)`` in float32, float16 or bfloat16, and the
     result has its shape and type; statistics are in float32.  ``weight`` and
     ``bias`` are ``(channels,)``, ``scale`` and ``shift`` ``(n, channels)`` or
-    ``(1, channels)``.  Differentiable once.  Where the compiled step does not
+    ``(1, channels)``.  ``offset``, ``(channels,)``, is added to ``x`` before anything
+    else: a convolution's bias.  Differentiable once.  Where the compiled step does not
     apply (float16 on the CPU, forward-mode derivatives), PyTorch does the
     same arithmetic.
     """
     if x.shape[1] % groups:
         raise ValueError(f"{x.shape[1]} channels do not split into {groups} groups")
-    given = (x, weight, bias, scale, shift)
+    given = (x, weight, bias, scale, shift, offset)
     lib = _library(x)
     forward_mode = fwAD._current_level >= 0 and any(
         t is not None and fwAD.unpack_dual(t).tangent is not None for t in given
@@ -432,16 +442,16 @@ class _Pending(torch.Tensor):
     be cast to float32."""
 
     @staticmethod
-    def __new__(cls, source, dtype, norm=None, scale=None, shift=None):
+    def __new__(cls, source, dtype, norm=None, scale=None, shift=None, offset=None):
         grad = torch.is_grad_enabled()
-        made_of = (source, *(norm or ())[1:3], scale, shift)
+        made_of = (source, *(norm or ())[1:3], scale, shift, offset)
         needs = grad and any(getattr(t, "requires_grad", False) for t in made_of)
         self = torch.Tensor._make_wrapper_subclass(
             cls, source.shape, dtype=dtype, device=source.device, requires_grad=needs
         )
         self._recording = grad
         self._source, self._norm = source, norm
-        self._scale, self._shift = scale, shift
+        self._scale, self._shift, self._offset = scale, shift, offset
         self._value = None
         if needs:
             # Gradients go to the values, once computed.  One that arrives here
@@ -462,6 +472,7 @@ class _Pending(torch.Tensor):
                     *self._norm[:3],
                     None if self._scale is None else self._scale - 1.0,
                     self._shift,
+                    self._offset,
                     eps=self._norm[3],
                     silu=silu,
                 )
@@ -500,7 +511,7 @@ class _Pending(torch.Tensor):
             shift = by if shift is None else shift + by
         with torch._C.DisableTorchFunctionSubclass():
             dtype = self.dtype
-        return _Pending(self._source, dtype, self._norm, scale, shift)
+        return _Pending(self._source, dtype, self._norm, scale, shift, self._offset)
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
@@ -523,7 +534,7 @@ class _Pending(torch.Tensor):
                 if func in _CASTS and me._norm is not None:
                     wanted = _cast(func, args, kwargs)
                     if wanted in _ELEMENTS:
-                        return _Pending(me._source, wanted, me._norm, me._scale, me._shift)  # fmt: skip # noqa: E501
+                        return _Pending(me._source, wanted, me._norm, me._scale, me._shift, me._offset)  # fmt: skip # noqa: E501
         if len(args) == 2 and not kwargs and (func in _PRODUCTS or func in _SUMS):
             a, b = args if isinstance(me, _Pending) else args[::-1]
             made = a._joined(b, func in _PRODUCTS) if isinstance(a, _Pending) else None
@@ -544,13 +555,111 @@ class _Pending(torch.Tensor):
 
 
 def _remember(input, num_groups, weight=None, bias=None, eps=1e-5):
+    offset = None
     if type(input) is _Doubled:
         input = input._compute()
-    source = input._source if isinstance(input, _Pending) else input
+    if type(input) is _Biased:
+        source, offset = input._apart()
+    else:
+        source = input._source if isinstance(input, _Pending) else input
     # In half precision the result stays there: the next convolution wants it so.
     with torch._C.DisableTorchFunctionSubclass():
         dtype = input.dtype
-    return _Pending(source, dtype, (int(num_groups), weight, bias, float(eps)))
+    norm = int(num_groups), weight, bias, float(eps)
+    return _Pending(source, dtype, norm, offset=offset)
+
+
+class _Biased(_Pending):
+    """What a convolution gives, before its bias is added.  On a card PyTorch adds it in
+    a pass of its own over the whole array; a norm that follows adds it as it reads, and
+    a sum or a join before the norm hands it on."""
+
+    @staticmethod
+    def __new__(cls, source, bias):
+        needs = torch.is_grad_enabled() and (source.requires_grad or bias.requires_grad)
+        self = torch.Tensor._make_wrapper_subclass(
+            cls, source.shape, dtype=source.dtype, device=source.device, requires_grad=needs  # fmt: skip # noqa: E501
+        )
+        self._recording, self._value, self._norm = torch.is_grad_enabled(), None, None
+        self._source, self._bias, self._read = source, bias, False
+        if needs:
+            with torch._C.DisableTorchFunctionSubclass():
+                self.register_hook(_lost)
+        return self
+
+    def _apart(self):
+        """The array and what has to be added to it, for one who keeps to that."""
+        if self._value is not None:
+            return self._value, None
+        self._read = True
+        return self._source, self._bias
+
+    def _compute(self, silu: bool = False) -> torch.Tensor:
+        if self._value is None:
+            with torch.set_grad_enabled(self._recording):
+                bias = self._bias.reshape(-1, *(1,) * (self._source.dim() - 2))
+                bias = bias.to(self._source.dtype)
+                # In place as PyTorch does, unless somebody has the array already.
+                add = torch.Tensor.add if self._read else torch.Tensor.add_
+                self._value = add(self._source, bias)
+            self._source = self._bias = None
+        return self._value
+
+    def _mine(self) -> bool:
+        return self._value is None and torch.is_grad_enabled() == self._recording
+
+    @staticmethod
+    def _sum(a, b):
+        """Of two arrays of one shape, of which one or both are such."""
+        if not all(_is_plain(t) or type(t) is _Biased and t._mine() for t in (a, b)):
+            return None
+        if a.shape != b.shape or a.dtype != b.dtype:
+            return None
+        (a, p), (b, q) = (t._apart() if type(t) is _Biased else (t, None) for t in (a, b))  # fmt: skip # noqa: E501
+        return _Biased(a + b, q if p is None else p if q is None else p + q)
+
+    @staticmethod
+    def _join(parts):
+        if not all(_is_plain(t) or type(t) is _Biased and t._mine() for t in parts):
+            return None
+        if len({t.dtype for t in parts}) > 1:
+            return None
+        apart = [t._apart() if type(t) is _Biased else (t, None) for t in parts]
+        some = next(b for _, b in apart if b is not None)
+        biases = [some.new_zeros(t.shape[1]) if b is None else b for t, b in apart]
+        return _Biased(torch.cat(_alike([t for t, _ in apart]), 1), torch.cat(biases))
+
+    def _convolved(self, func, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):  # fmt: skip # noqa: E501
+        """By weights one wide, which carry a constant on as a constant."""
+        if not self._mine() or not isinstance(weight, torch.Tensor):
+            return None
+        if any(n > 1 for n in weight.shape[2:]) or groups != 1 or isinstance(padding, str):  # fmt: skip # noqa: E501
+            return None
+        if any([padding] if isinstance(padding, int) else padding):
+            return None
+        x, before = self._apart()
+        made = func(x, weight, None, stride, padding, dilation, groups)
+        with torch.autocast(x.device.type, enabled=False):
+            after = weight.flatten(1).float() @ before.float()
+            return _Biased(made, after if bias is None else after + bias)
+
+
+def _bias_apart(func, args, kwargs):
+    """The convolution of these with its bias still to be added, or None."""
+    x, weight = args[:2]
+    bias = args[2] if len(args) > 2 else kwargs.get("bias")
+    if type(x) is _Biased:
+        kwargs = {k: v for k, v in kwargs.items() if k != "bias"}
+        return x._convolved(func, weight, bias, *args[3:], **kwargs)
+    if not (_is_plain(x) and _apart_there(x) and isinstance(bias, torch.Tensor)):
+        return None
+    if x.dim() != weight.dim() or x.dim() not in (4, 5):
+        return None
+    kwargs = {k: v for k, v in kwargs.items() if k != "bias"}
+    if _Lean.now is not None:
+        weight = _Lean.now.cast(weight)
+    made = func(x, weight, None, *args[3:], **kwargs)
+    return _Biased(made, bias)
 
 
 #: Voxels of the larger grid, over all items, from which sums of weights are worth
@@ -600,7 +709,9 @@ class _Doubled(_Pending):
         if any(p >= k for p, k in zip(padding * axes, weight.shape[2:], strict=False)):
             return None
         padding = padding * (axes // len(padding))
-        return doubled_convolution(self._source, weight, bias, padding)
+        if bias is None or not _apart_there(self._source):
+            return doubled_convolution(self._source, weight, bias, padding)
+        return _Biased(doubled_convolution(self._source, weight, None, padding), bias)
 
 
 def _doubles(x, size=None, scale_factor=None, mode="nearest", align_corners=None, recompute_scale_factor=None, antialias=False) -> bool:  # fmt: skip # noqa: E501
@@ -615,6 +726,11 @@ def _doubles(x, size=None, scale_factor=None, mode="nearest", align_corners=None
         return size == [2 * n for n in x.shape[2:]]
     by = scale_factor if isinstance(scale_factor, tuple | list) else [scale_factor]
     return all(v == 2 for v in by)
+
+
+def _apart_there(x) -> bool:
+    """Whether a convolution of ``x`` adds its bias in a pass of its own."""
+    return x.is_cuda
 
 
 def _takes(x) -> bool:
@@ -658,6 +774,23 @@ class _Fused(TorchFunctionMode):
             if made is not None:
                 self.norms += 1
                 return made
+        if func in (F.conv2d, F.conv3d) and len(args) > 1:
+            made = _bias_apart(func, args, kwargs)
+            if made is not None:
+                return made
+        if func in _SUMS and len(args) == 2 and not kwargs:
+            if any(type(t) is _Biased for t in args):
+                made = _Biased._sum(*args)
+                if made is not None:
+                    return made
+        if func in _JOINS and isinstance(x, tuple | list):
+            if any(type(t) is _Biased for t in x) and (args[1:] or tuple(kwargs.values())) == (1,):  # fmt: skip # noqa: E501
+                made = _Biased._join(x)
+                if made is not None:
+                    return made
+        if type(x) is _Biased and func is F.interpolate:
+            x, *rest = x._compute(), *args[1:]
+            args = (x, *rest)
         if func is F.interpolate and _doubles(*args, **kwargs):
             return _Doubled(x, func, args, kwargs)
         if func in (F.conv2d, F.conv3d) and type(x) is _Doubled:

@@ -19,6 +19,7 @@ CONVOLUTIONS = re.compile(r"conv|mkldnn|xmma|fprop|bprop|bpropi|wgrad|dgrad", re
 NORMS = re.compile(r"norm|pull_groups|moments", re.I)
 OURS = re.compile(r"_[A-Z]|mrlang")  # autograd functions of ours, around our kernels
 OPERATORS = 14  # as many lines as are worth reading
+SHORT = 20  # microseconds between two kernels that say nothing
 
 
 def kind(name: str, op: str) -> str:
@@ -80,7 +81,7 @@ class Where:
 
     def read(self, events: list[dict]) -> None:
         """Sums over the events of a trace of PyTorch's profiler (times in us)."""
-        ops, spans, given = {}, [], {}
+        ops, spans, given, starts = {}, [], {}, []
         self.kinds, self.names = collections.Counter(), collections.Counter()
         self.calls = collections.Counter()
         for e in events:
@@ -101,6 +102,14 @@ class Where:
                 line = f"{line[:70]} {sizes(given.get(e['args'].get('External id')))}"
             self.names[line] += s
             self.calls[line] += 1
+            starts.append((e["ts"], e["ts"] + e["dur"], line))
+        end = None  # what the card had to wait for, longest in sum first
+        self.waits, self.often = collections.Counter(), collections.Counter()
+        for a, b, line in sorted(starts):
+            if end is not None and a - end > SHORT:
+                self.waits[line] += (a - end) / 1e6
+                self.often[line] += 1
+            end = b if end is None else max(end, b)
         # Copies run beside kernels, and kernels of two streams side by side.
         busy = covered((a, b) for a, b, runs in spans if runs) / 1e6
         either = covered((a, b) for a, b, _ in spans) / 1e6
@@ -114,6 +123,11 @@ class Where:
         lines += ["| the longest | times | s |", "|---|---|---|"]
         for name, s in self.names.most_common(self.shapes or OPERATORS):
             lines.append(f"| {name[:150]} | {self.calls[name]} | {s:.2f} |")
+        waits = getattr(self, "waits", None)
+        if waits:
+            lines += [f"| idle for more than {SHORT} us before | times | s |", "|---|---|---|"]  # fmt: skip # noqa: E501
+            for name, s in waits.most_common(self.shapes // 2 or OPERATORS):
+                lines.append(f"| {name[:150]} | {self.often[name]} | {s:.3f} |")
         return "\n".join(lines)
 
 
