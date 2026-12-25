@@ -1,0 +1,51 @@
+"""What it takes to bring places along the readout in front of their planes:
+PyTorch's copy and the card's own kernel (k_turned, runtime/cuda/solvers.cu).
+
+    python turn_trial.py solvers_cuda.so
+"""
+
+import ctypes
+import sys
+import time
+
+import torch
+
+lib = ctypes.CDLL(sys.argv[1])
+table = ctypes.c_int64 * 4
+
+
+def turned(x, y):
+    code = lib.mrlang_cuda_turned(
+        ctypes.c_void_p(x.data_ptr()), table(*x.stride()), ctypes.c_void_p(y.data_ptr()),
+        table(*y.stride()), table(*x.shape), 8,
+        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    assert code == 0
+
+
+def ms(run):
+    run()
+    best = 9e9
+    for _ in range(8):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        run()
+        torch.cuda.synchronize()
+        best = min(best, time.perf_counter() - start)
+    return 1e3 * best
+
+
+for n in (192, 256, 384):
+    whole = torch.randn(8 if n < 384 else 4, n, n, n, dtype=torch.complex64, device="cuda")
+    for size in (16, 64):
+        few = whole.permute(0, 3, 1, 2)[:, 32 : 32 + size]
+        room = torch.empty(few.shape, dtype=few.dtype, device="cuda")
+        a = ms(lambda: room.copy_(few))
+        want = room.clone()
+        room.zero_()
+        b = ms(lambda: turned(few, room))
+        assert torch.equal(room, want)
+        c = ms(lambda: few.copy_(room))
+        d = ms(lambda: turned(room, few))
+        gib = few.numel() * 8 / 2**30
+        print(f"{n}^3, {size} places, {gib:.2f} GiB: there torch {a:.2f} ms, own {b:.2f}; "
+              f"back torch {c:.2f}, own {d:.2f}", flush=True)
