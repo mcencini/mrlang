@@ -1226,6 +1226,7 @@ def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypat
     """And its gradient: every part has a fixed point of its own."""
     monkeypatch.setenv("MRLANG_PLACES", "7")
     A, b = large((18, 24, 20))
+    torch.manual_seed(0)  # of some networks the steps grow without bound
     net = torch.nn.Conv2d(2, 2, 3, padding=1)
     with torch.no_grad():  # a little less than the image: there is a fixed point
         net.weight.mul_(0.05)[(0, 1), (0, 1), 1, 1] += 0.8

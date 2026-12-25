@@ -18,6 +18,8 @@ from torch.autograd import forward_ad as fwAD
 
 from . import _native, _stream, _tape
 from ._autograd import Once, apart, images_only, learning, plain, recorded
+from ._real import Pairs, Smooth, is_real
+from ._runtime import solver_library
 
 __all__ = ["nmapg"]
 
@@ -97,6 +99,13 @@ def _nmapg(normal, b, prior, x0, iters, tol, step, monitor, delta=0.1):
     """``normal`` may be a number ``c``: then the data term is ``c/2 ||x - b||^2``, and
     no products are held beside the images, nor a copy of the start.  This is the
     reference for the loop in C++ (runtime/smooth.h), and serves real images."""
+    if is_real(b) and solver_library(b.device.type, b.dtype == torch.float64):
+        pairs = Pairs(b)
+        given = normal if isinstance(normal, float) else pairs.function(normal)
+        start = None if x0 is None else pairs.join(x0)
+        watch = monitor and (lambda i, z: monitor(i, pairs.split(z)))
+        given = given, pairs.join(b), Smooth(prior, pairs), start, iters, tol, step
+        return pairs.split(_native.smooth(*given, watch))
     if _native.library(b) is not None:
         given = normal, b, prior, x0, iters, tol, step, monitor
         return _native.smooth(*given)
@@ -252,6 +261,16 @@ def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
     has no room for it."""
     tol, system = max(tol, _tape._WITHIN.get()), _Bowl(bend, normal)
     with torch.no_grad(), images_only():
+        if is_real(w) and solver_library(w.device.type, w.dtype == torch.float64):
+            pairs = Pairs(w)
+
+            def bent(p, into):
+                bend(pairs.split(p), pairs.split(into))
+
+            if not isinstance(normal, float):
+                normal = pairs.function(normal)
+            u = _inverse(bent, normal, pairs.join(w), iters, tol)
+            return pairs.split(u)
         if _native.library(w) is None:
             return _inverse_in_python(system, w, iters, tol)
         apart = _stream.apart(w, 4, w.device, [1])
@@ -346,6 +365,10 @@ def _descend(prior, v, c, bounds, iters, tol):
     derivative, is no less than the distance to the minimizer: that ends it, or that the
     last five steps were all that short, as ``nmapg`` ends.  In C++ too, as above."""
     low, high = c + bounds[0], c + bounds[1]
+    if is_real(v) and solver_library(v.device.type, v.dtype == torch.float64):
+        pairs = Pairs(v)
+        given = c, pairs.join(v), Smooth(prior, pairs)
+        return pairs.split(_native.smooth(*given, None, iters, tol, bounds=(low, high)))
     if _native.library(v) is not None:
         return _native.smooth(c, v, prior, None, iters, tol, bounds=(low, high))
     z, short = v.clone(), 0  # how many short steps in a row

@@ -991,6 +991,22 @@ template that the caller gives its least-squares step and projections. Gradient 
 `runtime/solvers.h` is the one for images.
 
 
+## Real images
+
+`cg`, `fista`, `admm`, `nmapg` and `max_eig` take a real `b` with a function of real
+images (`src/mrlang/_real.py`). The arrays of the C++ loops are complex, and nothing in
+these loops but inner products depends on that, so two real numbers go as one complex
+one: no array is larger. Priors are called back on the real image. With a prior behind a
+transform (total variation, wavelets), whose kernels take complex images, the image is a
+complex one without imaginary part, which takes twice the memory; these raised an error
+before. An operator of mrlang maps complex images, and so the solution is complex too.
+
+Before, these loops ran in Python. 128^3, a product with weights as the operator, 4
+cores, C++ / Python: `cg` 83 / 84 ms and 48 / 40 MiB, `fista` with an L1 norm 132 / 116
+ms and 32 / 32 MiB, `admm` 244 / 277 ms and 64 / 72 MiB, `nmapg` 371 / 656 ms and 96 / 96
+MiB. The loops in PyTorch are left for devices without the module, and as the reference
+of the tests.
+
 ## ADMM's rho
 
 The solution does not depend on `rho`; how many iterations it takes does, more than on
