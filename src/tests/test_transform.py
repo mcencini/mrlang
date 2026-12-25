@@ -150,12 +150,10 @@ int main(void) { return check<Length>(300) || check<Light>(40) || check<Heavy>(2
 
 
 @pytest.mark.skipif(CXX is None, reason="needs a C++ compiler")
-@pytest.mark.parametrize("joined", (0, 1, 2))
-def test_every_length_is_its_sum_and_back(tmp_path, joined):
+def test_every_length_is_its_sum_and_back(tmp_path):
     source, program = tmp_path / "t.cpp", tmp_path / "t"
     source.write_text(PROGRAM)
-    build = [CXX, "-std=c++17", "-O2", "-w", f"-DMRLANG_JOINED={joined}"]
-    build += ["-I", LINES, source, "-o", program]
+    build = [CXX, "-std=c++17", "-O2", "-w", "-I", LINES, source, "-o", program]
     subprocess.run(build, check=True)
     done = subprocess.run([program], capture_output=True, text=True)
     assert done.returncode == 0, done.stdout
