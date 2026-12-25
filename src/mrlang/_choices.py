@@ -292,17 +292,32 @@ def near(costs: dict) -> list:
 
 
 def pick(
-    what: str, case: tuple, costs: dict, runs, device: torch.device, stay: float = 0.0
+    what: str,
+    case: tuple,
+    costs: dict,
+    runs,
+    device: torch.device,
+    stay: float = 0.0,
+    held: dict | None = None,
 ) -> str:
     """One of the names in ``costs`` (predicted seconds).
 
     ``case``: everything else the choice depends on.  ``runs()`` gives, for each
     name, a function that applies the operator that way; it is only called
     where the times are close.  ``stay``: the one predicted fastest is kept
-    unless another takes less than its time by this part."""
+    unless another takes less than its time by this part.  ``held``: the bytes
+    each works in, where a leaner one is worth some time (``machines::taken``)."""
     from ._compile import PIPELINE_VERSION
 
-    first = min(costs, key=costs.get)
+    def fastest(times: dict) -> str:
+        if held is None:
+            return min(times, key=times.get)
+        names, bytes_ = list(times), tuple(int(held[n]) for n in times)
+        return names[extension().taken(tuple(times.values()), bytes_)]
+
+    first = fastest(costs)
+    if held is not None:
+        case = *case, "lean"
     if len(costs) == 1:
         return first
     machine_name = name(device)
@@ -318,8 +333,10 @@ def pick(
     if ways is None:
         return first
     took = {n: 1e3 * _best(ways[n], device, least=1e-3) for n in close}
-    best = min(took, key=took.get)
-    if first not in took or took[best] < (1.0 - stay) * took[first]:
+    best = fastest(took)
+    if held is not None:
+        first = best
+    elif first not in took or took[best] < (1.0 - stay) * took[first]:
         first = best
     entry = {
         "what": what,
@@ -431,12 +448,18 @@ def _folds(op) -> bool:
     return any(type(f).__name__ == "Fold" for f in plain)
 
 
+def _volumes(op) -> bool:
+    """Whether an operator transforms whole volumes of every coil."""
+    factors = [getattr(f, "op", f) for f in op._factors()]
+    return any(len(getattr(f, "axes", ())) > 2 for f in factors)
+
+
 def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
     """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
     ``"callbacks"``, the library's transform with the rest inside it."""
     from ._compile import symbol
 
-    parts = [(1, op)]
+    parts, lean = [(1, op)], None
     if device.type == "cpu":
         if "lines" in ways and _folds(op):
             # No bank of coil images, and up to twice as fast; only the smallest
@@ -456,11 +479,17 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
             ways = [w for w in ways if w != "plain"]
         elif held > room // 4:
             runs = None
+        if device.type == "cpu" and "lines" in ways and _volumes(op):
+            # All threads work on one coil there, not each on its own.
+            coils = max(op._factors(), key=lambda f: math.prod(f.oshape)).oshape
+            lean = {"plain": held, "lines": 8 * math.prod(coils[1:])}
     costs = {way: predicted(op, way, device) for way in ways if way != "plain"}
     if "plain" in ways:
         costs["plain"] = sum(n * predicted(part, "plain", device) for n, part in parts)
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
-    return pick(repr(op), case, costs, runs, device)
+    if lean is not None:
+        lean = {way: lean[way] for way in costs}
+    return pick(repr(op), case, costs, runs, device, held=lean)
 
 
 def _spread(shape, dtype, device) -> torch.Tensor:

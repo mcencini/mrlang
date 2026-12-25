@@ -63,10 +63,6 @@ HEADROOM = 0.2  # the share of free memory that is never planned for
 #: x 4 x 64^3) for well under two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
-#: What an operator is taken to need beside its input and output, in arrays of
-#: a solver: the Toeplitz pairs work in one, with a coil map's slots or the
-#: function's beside it.
-OPERATOR_VECTORS = 2
 #: A solver with less state than this leaves PyTorch's free blocks alone.
 KEPT_FROM = 64 << 20
 
@@ -137,10 +133,16 @@ class _Solve:
     free: int  # as found when the outermost solver started
     state: int  # bytes the solvers in progress hold or will hold there
     choices: dict
+    lent: list = dataclasses.field(default_factory=list)  # to be called at the end
 
 
 _SOLVE: contextvars.ContextVar[_Solve | None] = contextvars.ContextVar(
     "mrlang_solve", default=None
+)
+
+
+_SHARED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "mrlang_shared", default=False
 )
 
 
@@ -170,7 +172,7 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     state = int(vectors * like.numel() * like.element_size())
     outer = _SOLVE.get()
     if outer is not None and outer.device == device:
-        new = _Solve(device, outer.free, outer.state + state, {})
+        new = _Solve(device, outer.free, outer.state + state, {}, outer.lent)
     else:
         new = _Solve(device, free_memory(device), state, {})
     token = _SOLVE.set(new)
@@ -178,6 +180,9 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
         yield
     finally:
         _SOLVE.reset(token)
+        if outer is None:
+            for back in new.lent:
+                back()
         if outer is None and device.type == "cuda" and state >= KEPT_FROM:
             idle = torch.cuda.memory_reserved(device)
             idle -= torch.cuda.memory_allocated(device)
@@ -185,28 +190,58 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
                 torch.cuda.empty_cache()
 
 
+def alone(device: torch.device) -> _Solve | None:
+    """The solver in progress, if it has the card for itself and its operators."""
+    solve = _SOLVE.get()
+    if solve is None or _SHARED.get() or solve.device != _device(device):
+        return None
+    return solve
+
+
+@contextlib.contextmanager
+def sharing(on: bool = True):
+    """Around a solver whose operators take turns on the card with something of which
+    nobody here knows what it needs: a network, a prior in Python, what a gradient
+    keeps.  A function in host memory then has one part on the card, not two, where two
+    take more than half of the memory."""
+    token = _SHARED.set(on or _SHARED.get())
+    try:
+        yield
+    finally:
+        _SHARED.reset(token)
+
+
+def to_come(like: torch.Tensor, *ops) -> float:
+    """What the operators ``ops`` take on a card when they first run and keep, in arrays
+    like ``like``: the parts of a function that waits in host memory.  A schedule counts
+    on them (runtime/common/schedules.h), and until then they look free."""
+
+    def of(op) -> int:
+        own = getattr(op, "_to_come", None)
+        if own is not None:
+            return own(not _SHARED.get())
+        inside = [term for _, term in getattr(op, "terms", ())]
+        if not inside and hasattr(op, "_factors"):
+            inside = op._factors()
+            inside = inside if len(inside) > 1 else []
+        return sum(map(of, inside))
+
+    return sum(map(of, ops)) / max(like.numel() * like.element_size(), 1)
+
+
 def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> int:
     """How many of a solver's arrays stay in host memory while it runs on the
     card ``device``: none where its ``vectors`` arrays like ``like`` fit beside
-    OPERATOR_VECTORS more for the operator, else the first of ``parts``, sizes
-    in arrays like ``like``, until the rest does."""
+    what the operator needs, else the first of ``parts``, sizes in arrays like
+    ``like``, until the rest does (``waiting`` in runtime/common/budget.h)."""
     if device.type != "cuda":
         return 0
     s, solve = _SETTINGS.get(), _SOLVE.get()
     inside = solve is not None and solve.device == device
     free = solve.free if inside else free_memory(device)
-    budget = int(free * (1.0 - s.headroom))
-    if s.budget is not None:
-        budget = min(budget, s.budget)
-    if inside:
-        budget -= solve.state
+    budget = _allowed(free, s) - (solve.state if inside else 0)
     one = max(like.numel() * like.element_size(), 1)
-    missing = (vectors + OPERATOR_VECTORS) * one - budget
-    for count, size in enumerate(parts):
-        if missing <= 0:
-            return count
-        missing -= size * one
-    return len(parts)
+    return extension().waiting(vectors, tuple(parts), one, budget)
 
 
 #: An image of this size does not wait on the card for its gradient.
@@ -374,9 +409,7 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
 def available(device: torch.device) -> int:
     """Bytes a schedule may plan with: what is free less the headroom, or the
     budget set by hand where that is less."""
-    s = _SETTINGS.get()
-    budget = int(free_memory(device) * (1.0 - s.headroom))
-    return budget if s.budget is None else min(budget, s.budget)
+    return _allowed(free_memory(device), _SETTINGS.get())
 
 
 def free_memory(device: torch.device) -> int:
@@ -401,8 +434,8 @@ def free_memory(device: torch.device) -> int:
 
 def _allowed(free: int, settings) -> int:
     """What of ``free`` bytes may be taken: less the headroom, or as set by hand."""
-    budget = int(free * (1.0 - settings.headroom))
-    return budget if settings.budget is None else min(budget, settings.budget)
+    asked = -1 if settings.budget is None else settings.budget
+    return extension().allowed(free, settings.headroom, asked)
 
 
 def budget(device: torch.device) -> int:
@@ -467,6 +500,25 @@ def _here(take, w: torch.Tensor) -> torch.Tensor:
     return getattr(take, "whole", lambda t: t)(w)
 
 
+def _unsliced(f: LinearOperator, take) -> LinearOperator:
+    """A factor that goes into every slab whole, where the arithmetic runs."""
+    if isinstance(f, _Adjoint):
+        return _unsliced(f.op, take).H
+    if isinstance(f, Multiply):
+        w = _here(take, f.weights)
+        return f if w is f.weights else _clone(f, weights=w)
+    if getattr(take, "device", None) is not None and any(
+        isinstance(v, torch.Tensor) for v in f.__dict__.values()
+    ):
+        raise ValueError(f"{f!r} cannot be moved to a card on its own")
+    return f
+
+
+def _across(f: LinearOperator) -> bool:
+    """Whether ``f`` is a matrix across the leading axis."""
+    return isinstance(f, Mix) and f.axis == 0 and not f.packed
+
+
 def _restrict(f: LinearOperator, present: bool):
     """How ``f`` acts on a slab of the leading axis.
 
@@ -480,6 +532,9 @@ def _restrict(f: LinearOperator, present: bool):
         return custom(present)
     if isinstance(f, _Adjoint):
         inner = f.op
+        if _across(inner):  # sums the axis away
+            got = _restrict(inner, False) if present else None
+            return None if got is None else (False, lambda n, take: got[1](n, take).H)
         if isinstance(inner, Multiply) and len(inner.ishape) < len(inner.oshape):
             got = _restrict(inner, False) if present else None  # sums the axis away
             return None if got is None else (False, lambda n, take: got[1](n, take).H)
@@ -501,6 +556,12 @@ def _restrict(f: LinearOperator, present: bool):
             )
 
         return True, build
+    if _across(f) and not present:
+        # A row of the matrix for each entry: the maps of slices excited together,
+        # (coils, slices, ...), a coil at a time.
+        return True, lambda n, take, f=f: _clone(
+            f, weights=take(f.weights), oshape=(n, *f.oshape[1:])
+        )
     if not present:
         return None
     if isinstance(f, FFT) and 0 not in f.axes:
@@ -577,6 +638,20 @@ class Split:
         return seen
 
 
+def _is_sum(f: LinearOperator) -> bool:
+    return hasattr(f, "terms") and hasattr(f, "iaxis")
+
+
+def _plain(factors):
+    """The factors, less that one is an adjoint, and those of a sum's terms."""
+    for f in factors:
+        f = f.op if isinstance(f, _Adjoint) else f
+        yield f
+        if _is_sum(f):
+            for _, term in f.terms:
+                yield from _plain(term._factors())
+
+
 def _described(f: LinearOperator, ways: tuple) -> tuple:
     """A factor as the planner reads it (slabs.h, ``Factor``); ``ways``: how it
     acts on a slab without and with the leading axis."""
@@ -586,7 +661,8 @@ def _described(f: LinearOperator, ways: tuple) -> tuple:
     elif isinstance(g, FFT):
         kind = 2
     else:
-        kind = 3 if getattr(g, "corner", False) else 0
+        kinds = getattr(g, "corner", False), _across(g), getattr(g, "_view", False)
+        kind = 3 + kinds.index(True) if True in kinds else 6 * _is_sum(g)
     after = (-1 if way is None else int(way[0]) for way in ways)
     axes = len(g.axes) if kind == 2 else 0
     return kind, adjoint, tuple(f.ishape), tuple(f.oshape), *after, axes
@@ -686,7 +762,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     else:
         pinned = all(w.is_pinned() for w in host)
     # Maps a slab inflates from k-space kernels (CoilKernels).
-    bases = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    bases = list(_plain(split.core))
     made = {id(f.__dict__): getattr(f, "_inflated_bytes", 0) for f in bases}
     walks = s.slab is None and _walks(split, device, host, input_on_host)
 
@@ -696,13 +772,15 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             torch.get_num_threads(),
             # Along a trajectory, or places of the grid.
             any(hasattr(f, "traj") or hasattr(f, "_on_grid") for f in bases),
-            any(getattr(f, "_split_divides", False) for f in split.core),
+            any(getattr(f, "_split_divides", False) for f in [*split.core, *bases]),
             walks,
             _line_volumes(split, device) if walks else 0,
             sum(made.values()),
             sum(w[:1].numel() * w.element_size() for w in host),
             input_on_host,
             pinned,
+            # On a card, two arrays and what cuFFT works in: the safe count.
+            device.type == "cpu" and _one_kernel(split, device, bases),
             s.slab or 0,
             s.streams or 0,
             WHOLE_UP_TO,
@@ -799,6 +877,16 @@ def _in_lines(split: Split, device: torch.device) -> bool:
             step = _step(_product(split.core), device, torch.complex64)
         split.cache["lines", device] = getattr(step and step.fn, "fused", False)
     return split.cache["lines", device]
+
+
+def _one_kernel(split: Split, device: torch.device, plain: list) -> bool:
+    """Whether the split's core is one compiled kernel here."""
+    if "fused" not in split.cache:
+        from ._runtime import has_kernel
+
+        alone = not any(map(_is_native, plain))
+        split.cache["fused"] = alone and any(has_kernel(_product(split.core), device))
+    return split.cache["fused"]
 
 
 def _is_native(f: LinearOperator) -> bool:
@@ -1070,7 +1158,13 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         return split.cache[key]
 
     out = None
-    if not split.summed:
+    if into is not None and (
+        into.device != device or not into.is_contiguous() or split.post
+    ):
+        into = None
+    if not split.summed and into is not None and into.dtype == torch.complex64:
+        out = into.view(split.core[-1].oshape)
+    elif not split.summed:
         tail = split.core[-1].oshape[1:]
         out = torch.empty(
             (split.count, *tail),
@@ -1079,9 +1173,6 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
             pin_memory=bool(cuda and home.type == "cpu"),
         )
     acc, sure = None, False
-    if into is not None:
-        there = into.device == device and into.is_contiguous() and not split.post
-        into = into if there and split.summed else None
     from ._apply import add_last, last_adds, one_kernel
     from ._runtime import LINE_CALLS, can_add
 
@@ -1103,8 +1194,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         else:
             xin = x
         op_k = slab_op(k)
-        for f in op_k._factors():  # maps kept as kernels: this slab's, made now
-            f = f.op if isinstance(f, _Adjoint) else f
+        for f in _plain(op_k._factors()):  # maps kept as kernels: made now
             if hasattr(f, "_inflate"):
                 f._inflate((id(c), calls, k))
         piece = None
@@ -1115,7 +1205,11 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         else:
             can_add(device)  # what earlier kernels said is forgotten
             ran = LINE_CALLS["fused"], LINE_CALLS["plain"]
-            piece = run_whole(op_k, xin, out=into if acc is None else None)
+            if split.summed:
+                target = into if acc is None else None
+            else:  # where it goes, if that is on this device
+                target = out[a:b] if out.device == device else None
+            piece = run_whole(op_k, xin, out=target)
             if split.summed and acc is None and b - a == c.slab:
                 # The next slabs of this size are the same kernel, which has
                 # said whether it can add to what is there.
@@ -1130,7 +1224,8 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
         elif split.summed:
             acc = piece if acc is None else acc.add_(piece)
         elif out.device == piece.device:
-            out[a:b] = piece
+            if piece.data_ptr() != target.data_ptr():
+                out[a:b] = piece
         else:
             if len(pending) >= 2:
                 pending.pop(0)[1].synchronize()

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -161,6 +162,28 @@ inline std::vector<int> near(const std::vector<double> &seconds, int64_t runs) {
   if (runs * took < PATIENCE)
     return close;
   return {order[0]};
+}
+
+/// A leaner way is worth this much time, as among schedules (`schedules::SLOWER`), where
+/// it saves more than this many bytes.
+constexpr double SLOWER = 1.05;
+constexpr int64_t SMALL = 32 << 20;
+
+/// Which way runs, by the seconds and the bytes each takes: of those within a twentieth
+/// of the fastest the leanest.  Four cores, normal product of 4 volumes of 128^3 with 8
+/// coils: 283 ms and 384 MiB a coil to a thread, 227 ms and 64 MiB by lines, predicted
+/// within one part in 200 of each other.
+inline int taken(const std::vector<double> &seconds, const std::vector<int64_t> &held) {
+  if (seconds.empty() || held.size() != seconds.size())
+    throw std::invalid_argument("each way takes some time and some memory");
+  const int first =
+      int(std::min_element(seconds.begin(), seconds.end()) - seconds.begin());
+  int best = first;
+  for (std::size_t i = 0; i < seconds.size(); ++i)
+    if (seconds[i] <= SLOWER * seconds[first] && held[i] + SMALL < held[first] &&
+        held[i] < held[best])
+      best = int(i);
+  return best;
 }
 
 } // namespace mrlang::machines

@@ -1,5 +1,6 @@
 """What a schedule holds, and which lengths and layouts pay (mrlang._cost)."""
 
+import mrlang as mr
 import torch
 from mrlang import _cost
 
@@ -108,3 +109,31 @@ def test_frequency_sets_or_zero_filling_is_a_matter_of_time_and_memory():
 
     assert gain((96, 96, 96), (False,) * 3) > gain((384, 384), (False,) * 2) > 1
     assert gain((386, 386), (False,) * 2) > 3  # the sets are at a slow length
+
+
+def test_a_compiled_kernel_holds_the_array_it_transforms(monkeypatch):
+    """Where the core is one kernel, slabs under a budget are as large as what
+    it works in allows, and the answer it writes in place is none of that."""
+    from mrlang import _stream
+
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+    coils, frames, rank, n = 8, 16, 3, (64, 64)
+    maps = torch.randn(coils, *n, dtype=torch.complex64)
+    basis = torch.randn(rank, frames)
+    A = mr.Sense(maps, mask=torch.rand(frames, *n).round(), basis=basis)
+    volumes = 8 * rank * 64 * 64  # of one coil
+    host = torch.device("cpu")
+
+    def planned(op, budget):
+        with mr.memory(budget=budget):
+            op._kept.pop("split", None)
+            return _stream.choose(_stream.find_split(op), host)
+
+    monkeypatch.setattr(_stream, "WHOLE_UP_TO", 0)
+    for op in (A, A.H):
+        for coils_that_fit in (1, 3):
+            c = planned(op, coils_that_fit * volumes + 100)
+            assert c.slab == coils_that_fit
+    # Without a basis the transform works in the answer.
+    A = mr.Sense(maps, mask=torch.rand(*n).round())
+    assert planned(A, 100).slabs == 1 and planned(A.H, 100).slabs == coils
