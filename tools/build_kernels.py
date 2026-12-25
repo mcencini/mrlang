@@ -197,7 +197,7 @@ def catalog() -> list[mr.LinearOperator]:
             ops.append(C.H @ F.H @ D @ F @ C)
             # Both normals where the pattern does not vary along some axes
             # (the readout): the transforms along those cancel and are left
-            # out (_linop._without_cancelling_transforms).
+            # out (AlikeAlongAxes in NormalRules.cpp).
             ops.extend([C.H @ M.H @ M @ C, C.H @ D @ C])
             for start in range(1, ndim + 1):
                 for stop in range(start + 1, ndim + 2):

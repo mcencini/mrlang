@@ -304,7 +304,10 @@ maps with any model's parameters. Together, single-shot T1 mapping as BART's
     maps, coil_maps = G.split(x)
 
 The steps then take one image at a time (all coils of it), so the images of
-every coil are never held together.
+every coil are never held together. Where an image has few samples, such as one
+spoke, they are encoded without any grid of two dimensions: a gridded transform
+along the columns, and a plain sum over the samples along the rows
+(`runtime/series.h`, chosen by itself).
 
 The unknown coils are a small block of k-space each, packed into the
 last `G.pages` images of `x` (so a `prior` and a `ridge` name `G.maps +
@@ -348,6 +351,19 @@ solves for R1 and R2 as BART does, `mr.priors.Normalized` makes one threshold
 fit maps of any unit, and `relax=(4, 0.5)` goes half way in the first four
 steps. `tests/bench_bart_bloch.py` maps T1 and T2 from 1000 pulses of
 inversion-recovery bSSFP, one spoke each, with 21 slice positions.
+
+Echoes that decay and turn are `mr.MultiEcho`, BART's `moba -G` and `moba -T`:
+water, or water and fat, R2* (one, or one of fat's own) and the field in Hz, or
+spin echoes without a field. `smooth=(222.0, 32.0)` keeps the field map smooth as
+BART does, and `split` gives the maps by name:
+
+    M = mr.MultiEcho(TE, (n, n), fat=mr.fat_signal(TE, 3.0),
+                     scale={"R2": 1000.0, "field": 1000.0}, smooth=(222.0, 32.0))
+    G = mr.JointCoils(M, coils)
+    x = mr.irgnm(mr.DynamicNUFFT(traj, G.oshape) @ G, y, x0, alpha=1.0, redu=3.0)
+    maps = M.split(G.split(x)[0])                  # water, fat, R2, field
+
+`tests/bench_bart_echoes.py` runs both programs on the same simulated data.
 
 Between steps `gauss_newton` and `irgnm` keep the derivative as real numbers
 in half precision times the complex amplitude, where the signal has that form:
