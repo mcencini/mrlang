@@ -205,13 +205,28 @@ memory:
 
 | | octet | pairs, function on the host | generated, before | generated | in four units, before | in four units |
 | --- | --- | --- | --- | --- | --- | --- |
+| 64^3 | 0.73 / 25 | | | **0.73 / 21** | | 2.25 / 17 |
+| 96^3 | 2.41 / 86 | | | **2.16 / 59** | | |
 | 128^3 | 4.46 / 199 | | 8.2 | **4.37 / 167** | | 8.6 / 135 |
-| 192^3 | 21.6 / 664 | 29.3 | 23.1 | **17.2 / 448** | 34.8 | |
+| 192^3 | 21.6 / 664 | **28.2** / 450 | 23.1 | **17.2 / 448** | 34.8 | 30.3 / **396** |
 | 256^3 | **33.7** / 1566 | 59.0 / 1054 | 50.4 | 35.2 / **1054** | 71.0 | **57.4 / 926** |
 
 At 256^3 octet keeps 4 % in time for half as much memory again: its pass along x takes
 11.3 ms and the generated one 12.5; the others are level. That is within what a leaner
-schedule may cost (`SLOWER`, 5 %), so octet went as well. A basis gains by the same
+schedule may cost (`SLOWER`, 5 %), so octet went as well. In units at 192^3 the pairs keep
+7 %, in the passes along z and y. Both have one cause, found by counting the banks that
+the threads of a warp ask (each value goes through shared memory twice a pass):
+
+- **Few lines a block, few banks.** A transform's last pass starts its runs 8 or 16 places
+  apart, and the table of turns is read in steps of P / 2, P / 4, ..: with four lines at
+  512 a warp asked 4 of 32 banks. A few values are left free every eight places of a line
+  and one every sixteen of the table (`Row`, `Roots` in transform.h).
+- **A trip too many.** With one coefficient the last forward pass, the function and the
+  first pass back stay in a thread's registers (`there_and_back`), as in octet.
+
+Turns at shared memory a value, from the addresses: the innermost pass with four rows 46 to
+24 at 512 and 50 to 14 at 256, eight lines along another axis at 384 43 to 26. The times
+on a card follow. A basis gains by the same
 repair: 192^3 with four coefficients 73.0 to 67.7 ms (70.9 with cuFFTDx inside), 256^3 with
 2 coils 79.7 to 72.5 (70.3).
 
