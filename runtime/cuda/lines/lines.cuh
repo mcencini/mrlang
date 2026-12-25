@@ -140,7 +140,6 @@ struct Tune {
 	unsigned slabs;	/* of the first axis, for the passes along the inner ones (0: the default) */
 	unsigned keep;	/* the output is added to, not cleared and written */
 	unsigned heard;	/* a kernel that can do so has asked for `keep` */
-	unsigned spend;	/* what a kernel reads may be written over: nobody needs it again */
 };
 
 Tune& tune(void);
@@ -160,8 +159,12 @@ inline bool keeps(void)
 	return 0 != tune().keep;
 }
 
-/* Whether a kernel's passes may lie where its input does. */
-inline bool spends(void) { return 0 != tune().spend; }
+/* Whether a kernel's passes may lie where its input does, which nobody needs
+ * again (mrlang_lines_tune, 8).  Not a field of `Tune`: on a processor all
+ * libraries that a process loads have one of these between them, and those of
+ * another version have another `Tune`. */
+unsigned& spending(void);
+inline bool spends(void) { return 0 != spending(); }
 
 /* What a solver has the next kernel do as it writes its answer for the last
  * time: q = answer + lam p and the parts of <p, q>, conjugate gradients'
@@ -2155,8 +2158,14 @@ inline void after_middle(cudaStream_t) {}
 
 inline Tune& tune(void)
 {
-	static thread_local Tune t = { 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static thread_local Tune t = { 1, 0, 0, 0, 0, 0, 0, 0 };
 	return t;
+}
+
+inline unsigned& spending(void)
+{
+	static thread_local unsigned on = 0;
+	return on;
 }
 
 

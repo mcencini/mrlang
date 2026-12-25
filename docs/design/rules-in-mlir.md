@@ -134,7 +134,7 @@ gap marked "?" has never been measured.
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
 | `wavelet.*` | `mri.dwt` steps | handmade is the default, ? on the A40 | several levels in one pass |
-| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel, on a processor | none for a rotation or for shots on a regular pattern; two thirds more memory for any other lines; no card kernel; see below | [below](#motion-by-shots) |
+| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
 ### Motion by shots
@@ -169,12 +169,12 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    saying so by hand. The planner has to: which array is dead after which step, and which
    kernel may work in place (`_apply._run`, then the list of a whole step,
    docs/design/whole-step.md).
-2. **An entry in the catalog.** The sum over shots of `T.H @ E.N @ T`, written as plain algebra
-   with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel at hand the
-   terms run one after another and add into one answer, in the time of the handmade
-   kernel, at 160 MiB until 1 is done. One form serves every pose, there and back, because
-   the adjoint of a ramp is a ramp. It is not in the catalog yet, as `RigidTransform` and
-   `ShotSense` do not ask for it.
+2. **Someone who asks for it.** The sum over shots of `T.H @ E.N @ T`, written as plain algebra
+   with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
+   run one after another and add into one answer, in the time of the handmade kernel, at
+   160 MiB until 1 is done. One form in the catalog serves every pose, there and back,
+   because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
+   for it yet.
 3. **Irregular lines.** By hand a shot's few rows are read by a small matrix along y,
    a tile at a time, and no coil image exists. The compiler transforms whole
    lines and holds a coil's volume: the 95 MiB above.
@@ -182,10 +182,13 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    each coil. No operator of the dialect says that.
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
-6. **A card.** `turns.cuh` has loops for a processor only; a card's kernel answers "not mine"
-   and is left out of its library. The passes `rigid.cu` has can become the template.
+6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
+   when its blocks run on a processor, compiled by nvcc, not run on a card yet. It leaves
+   lengths its transform does not take, odd ones among them, to the plain kernel, and
+   launches a batch volume by volume, where many small ones should go together
+   (`MRLANG_LINES_MANY`).
 
-Until 1, 3 and 6 are done `ShotSense` keeps its handmade kernels.
+Until 1 and 3 are done and 6 is measured, `ShotSense` keeps its handmade kernels.
 
 ## Order
 

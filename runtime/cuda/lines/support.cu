@@ -104,9 +104,13 @@ Blocks found(unsigned kind, unsigned P, unsigned count, size_t lines)
 	return c.best[launch] = Blocks{ 0, 0 };
 }
 
-static Tune tuned = {};
+static Tune tuned = { 0, 0, 0, 0, 0, 0, 0 };
 
 Tune& tune(void) { return tuned; }
+
+static unsigned spent = 0;
+
+unsigned& spending(void) { return spent; }
 
 /* A function that crosses from host memory while the kernels run (bartorch
  * slot_ready and slot_read, src/csrc/substitute/nufft_finufft.c): the first
@@ -302,7 +306,7 @@ extern "C" unsigned long long mrlang_lines_held_bytes(void)
 extern "C" int mrlang_lines_tune(int what, int value)
 {
 	mrlang_lines::Tune& t = mrlang_lines::tune();
-	unsigned* field[9] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep, &t.heard, &t.spend };
+	unsigned* field[9] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep, &t.heard, &mrlang_lines::spending() };
 
 	if ((what < 0) || (what > 8) || (value < 0))
 		return -1;
@@ -379,7 +383,7 @@ extern "C" int mrlang_lines_tune(int what, int value)
 	if ((what < 6) || (what > 8) || (value < 0))
 		return -1;
 
-	unsigned& field = (6 == what) ? t.keep : ((7 == what) ? t.heard : t.spend);
+	unsigned& field = (6 == what) ? t.keep : ((7 == what) ? t.heard : mrlang_lines::spending());
 	const int was = (int)field;
 
 	field = (unsigned)value;
