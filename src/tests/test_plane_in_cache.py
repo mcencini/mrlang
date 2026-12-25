@@ -123,10 +123,10 @@ def test_left_alone(tmp_path, monkeypatch):
 
 
 def test_left_alone_where_blocks_would_wait(tmp_path):
-    """Two blocks a slice on a card that holds sixteen, and five slices: passes over all
+    """Some twenty blocks for five slices on a card that holds eighty: passes over all
     of them keep every processor at work."""
     op, x = at_its_own_size(5, 3, 16, 16)
-    y, together = ran(op, x, tmp_path, processors=8)
+    y, together = ran(op, x, tmp_path, processors=40)
     assert together == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5

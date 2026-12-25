@@ -430,14 +430,14 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
   const int64_t coils = entries(wide) / (P0 * P1 * count * items);
   if (items * coils < 2)
     return {};
-  const planes::Slices s{size_t(n0), size_t(n1), size_t(P0), size_t(P1), size_t(count), size_t(items)};
+  const planes::Slices s{size_t(n0), size_t(n1), size_t(P0), size_t(P1), size_t(count), size_t(items), size_t(coils)};
   const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
   if (!a)
     return {};
   Pass p;
   p.meanwhile = true;
   p.moved = 2 * COMPLEX * double(entries(image)) + beside;
-  p.calls = 2 * int64_t(a.rounds) * coils; // a meeting takes as long as a launch
+  p.calls = 2 * int64_t(a.meetings); // a meeting takes as long as a launch
   p.work = double(a.rounds * coils) * a.each * double(processors) / IN_PLANES * (a.pairs ? 2 : 1);
   return p;
 }

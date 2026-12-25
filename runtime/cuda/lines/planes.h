@@ -25,6 +25,10 @@ constexpr size_t together(size_t held, size_t count, size_t places = LAUNCH) {
   return fit < 1 ? 1 : fit < count ? fit : count;
 }
 
+/// Bytes of half-done planes that a card keeps in its cache (6 MiB on an A40), where a
+/// slice's blocks take some coils before they meet.
+constexpr size_t KEPT = size_t(11) << 19;
+
 /// What two blocks of 256 threads leave of a processor's registers: no third one.
 constexpr int TOGETHER = 2;
 
@@ -57,9 +61,9 @@ inline double steps(int64_t n) {
 }
 
 /// Slices of `items` images of n0 x n1, zero-filled to P0 x P1, with `count`
-/// coefficients that a matrix mixes.
+/// coefficients that a matrix mixes, of so many coils.
 struct Slices {
-  size_t n0, n1, P0, P1, count, items;
+  size_t n0, n1, P0, P1, count, items, coils;
 };
 
 /// The blocks of a slice.
@@ -72,9 +76,11 @@ struct Laid {
   size_t room = 0;     // bytes of shared memory
   size_t slices = 0;   // on the card at a time
   size_t rounds = 0;   // until all slices had their turn
+  size_t some = 1;     // coils between two meetings
+  size_t meetings = 0; // pairs of them, all in all
   bool pairs = false;  // two blocks share a processor
   double each = 0;     // a block's steps x points for one coil
-  double cost = 0;     // of a coil of all slices, in such steps of a block
+  double cost = 0;     // of everything, in such steps of a block
 
   explicit operator bool() const { return K != 0; }
 };
@@ -135,7 +141,11 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
     if (5 * s.items * a.K < 4 * a.rounds * most)
       continue;
     a.pairs = a.slices * a.K > processors;
-    a.cost = double(a.rounds) * (MEETING + a.each * (a.pairs ? 1.0 : 0.5));
+    const size_t half = 8 * s.P0 * s.n1 * s.count * a.slices;
+    a.some = std::clamp<size_t>(KEPT / half, 1, s.coils);
+    a.meetings = a.rounds * ((s.coils + a.some - 1) / a.some);
+    a.cost = double(a.meetings) * MEETING +
+             double(a.rounds * s.coils) * a.each * (a.pairs ? 1.0 : 0.5);
     if (!found || a.cost < found.cost)
       found = a;
   }

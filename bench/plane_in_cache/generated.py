@@ -121,11 +121,11 @@ def main():
     op, x, plain = problem(kind, items, P, coils, *rank)
     want = plain(x)
     torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-    held, card = torch.cuda.memory_allocated(), used()
+    held, card = torch.cuda.memory_allocated() - want.numel() * 8, used()
     y = op(x)
     off = float((y - want).norm() / want.norm())
-    del y
+    del y, want
+    torch.cuda.reset_peak_memory_stats()  # without the comparison above
     best, turns = float("inf"), 1
     for _ in range(10):
         torch.cuda.synchronize()
@@ -136,7 +136,6 @@ def main():
         spent = time.perf_counter() - start
         best, turns = min(best, spent / turns), max(3, min(100, int(0.05 / spent) + 1))
     peak = (torch.cuda.max_memory_allocated() - held) / 2**20 - x.numel() * 8 / 2**20
-    del want
     way = "chosen" if "MRLANG_LINES" not in os.environ else "planes"
     way = "lines" if os.environ.get("MRLANG_PLANES") == "0" else way
     print(
