@@ -713,7 +713,7 @@ def _within(normal, rss, rho: float, ridge: float) -> tuple[WithinVoxels, float]
             seen(t, p, c)
         for at, (i, j) in enumerate(pairs):
             B[at].addcmul_(u[i].real, u[j].real, value=density)
-    del u, z
+    z = u = None  # their memory
     size, phase = real.scale.abs(), torch.sgn(real.scale)
     phase[phase == 0] = 1
     for b, (i, j) in zip(B, pairs, strict=True):

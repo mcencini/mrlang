@@ -337,9 +337,9 @@ class Voxelwise:
     For unknown coils (``mr.JointCoils``) under an encoding per image, and a
     signal that is an amplitude times a real function of the tissue.
     A step with a prior is then solved by ``iters`` iterations of ``mr.admm`` with
-    ``cg_iters`` products each.  ``rho`` is the weight that couples its two halves,
-    in units of the images' energy per voxel; any gives the same solution.  Holds the matrices' factors in bfloat16, 12
-    bytes a voxel for three parameters.
+    ``cg_iters`` products each. ``rho`` is the weight that couples its two halves, in
+    units of the images' energy per voxel; any gives the same solution. Holds the
+    matrices' factors in bfloat16, 12 bytes a voxel for three parameters.
     """
 
     def __init__(self, rho: float = 0.02, iters: int = 5, cg_iters: int = 3) -> None:
