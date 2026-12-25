@@ -110,7 +110,6 @@ def test_maps_of_another_type(both, rank, dtype, solver):
     assert solver != "fista" or rel(parts, whole) < 1e-5
 
 
-
 def test_the_step_is_that_of_the_whole_volume(both):
     E, b, flat, _ = _problem()
     _close(*both(lambda: mr.fista(E.N, b, P.L1(0.05), iters=150), 3), 1e-4)
