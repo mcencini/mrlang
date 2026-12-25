@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import gc
 import pickle
+import sys
 import types
 import weakref
 
@@ -13,7 +14,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native
+from mrlang import _native, _stream, _tape
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -458,6 +459,42 @@ def test_mixed_steps(kind, monkeypatch):
         assert rel(d, c) < 2e-3
 
 
+@pytest.mark.parametrize("anderson", [0, 3])
+def test_a_gradient_waits_in_host_memory(anderson, monkeypatch):
+    """As on a card: what the solves of a gradient do not need is away meanwhile, the
+    numbers are the same, and a gradient that somebody else has stays as it is."""
+    A, b = well_posed("cpu")
+    net = Damp()
+
+    def solve(keep=None):
+        net.zero_grad()
+        block = mr.ADMMBlock(P.ImplicitPrior(net), rho=0.5, cg_tol=1e-7)
+        x = mr.FixedPoint(block, 200, 1e-5, anderson=anderson)(A.N, b)
+        if keep is not None:
+            x.register_hook(lambda g: keep.append(g))
+        x.abs().square().sum().backward()
+        return [x.detach(), *(p.grad.clone() for p in net.parameters())]
+
+    want = solve()
+    away, freed, kept = [], [], []
+    monkeypatch.setattr(_stream, "aside", lambda t: away.append(1) or t.clone())
+    monkeypatch.setattr(_stream, "fetched", lambda t, device: t.clone())
+    resize = torch.UntypedStorage.resize_
+
+    def noted(self, size):
+        freed.append(sys._getframe(1).f_code.co_name)
+        return resize(self, size)
+
+    monkeypatch.setattr(torch.UntypedStorage, "resize_", noted)
+    for keep in (None, kept):
+        freed.clear()
+        for a, c in zip(solve(keep), want, strict=True):
+            assert torch.equal(a, c)
+        assert ("_summed" in freed) == (keep is None and _tape._ALONE is not None)
+    assert away
+    assert rel(kept[0], 2 * want[0]) < 1e-6
+
+
 @pytest.mark.parametrize("room", [2, 3, 6])
 def test_what_is_mixed(room, dtype=torch.complex64):
     """The next turn starts from the mean with the weights that make the residuals'
@@ -481,6 +518,30 @@ def test_what_is_mixed(room, dtype=torch.complex64):
         want = w @ torch.stack(images[-room:])
         assert rel(torch.cat([t.flatten() for t in x]), want) < 1e-5
     assert mixed([t.clone() for t in x], x, 1e-3)
+
+
+@pytest.mark.parametrize("deep", [True, False])
+def test_an_energy_of_a_network_learns(deep):
+    """``mr.priors.SmoothPrior`` in a block: its weights are the model's, and the fixed
+    point's gradient is that of many steps."""
+    A, b = well_posed("cpu", (6, 8, 9))
+    net = mr.nets.WCRR.pretrained().requires_grad_(True)
+    prior = P.SmoothPrior(net, 0.1, sigma=0.05)
+    block = mr.ADMMBlock(prior, rho=0.5, cg_tol=1e-7)
+    model = mr.FixedPoint(block, 200, 1e-5) if deep else mr.Unrolled(block, 4)
+    ours = {id(p) for p in net.parameters()}
+    assert ours <= {id(p) for p in model.parameters()}
+    x = model(A.N, b)
+    x.abs().square().sum().backward()
+    got = [p.grad.clone() for p in net.parameters()]
+    assert all(g.norm() > 0 for g in got)
+    if deep:
+        net.zero_grad()
+        y = mr.Unrolled(block, 60)(A.N, b)
+        y.abs().square().sum().backward()
+        assert rel(x.detach(), y.detach()) < 1e-3
+        want = [p.grad.flatten() for p in net.parameters()]
+        assert rel(torch.cat([g.flatten() for g in got]), torch.cat(want)) < 1e-2
 
 
 @pytest.mark.parametrize("kind", ["ist", "admm", "pridu", "own"])

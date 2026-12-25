@@ -13,13 +13,15 @@ the end, whatever its steps do; and both iterations may be accelerated.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
+import sys
 
 import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
-from . import _native, _tape, _turns
+from . import _native, _stream, _tape, _turns
 from ._autograd import apart, images_only, live, tracked
 from ._blocks import ProximalBlock
 from ._linop import LinearOperator
@@ -143,7 +145,13 @@ class FixedPoint(nn.Module):
         if hasattr(block, "recorded"):
             state = block.recorded(state, self.backward_tol)
         begin = _Begin.apply(torch.zeros((), requires_grad=True), *point)
-        made = _tensors(block(_with(state, names, begin), normal), names)
+        state = _with(state, names, begin)
+        del point
+        if done + count and isinstance(block, ProximalBlock):  # nobody else has these
+            made = block._advance(state, normal, False, (b, x0))
+        else:
+            made = block(state, normal)
+        made = _tensors(made, names)
         if any(t.requires_grad for t in made):
             made = _Implicit.apply(self, begin, made, b.grad_fn, *made)
         return block.output(_with(state, names, made))
@@ -186,6 +194,44 @@ class _Begin(torch.autograd.Function):
         return (None,) * ctx.count
 
 
+class _Give(torch.autograd.Function):
+    """Hands the gradients in ``given`` to a recorded step, which then is the only one
+    that has them."""
+
+    @staticmethod
+    def forward(ctx, given, *made):
+        ctx.given = given
+        return torch.zeros(())
+
+    @staticmethod
+    def backward(ctx, _):
+        return None, *ctx.given.pop()
+
+
+class _Sole(torch.autograd.Function):
+    """Counts the references to a gradient that nobody else has."""
+
+    @staticmethod
+    def forward(ctx, found, x):
+        ctx.found = found
+        return x.view_as(x)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grads):
+        ctx.found += _held(grads)
+        return None, None
+
+
+@functools.cache
+def _sole() -> int:
+    found: list[int] = []
+    with torch.enable_grad():
+        x = torch.ones(1, requires_grad=True)
+        torch.autograd.grad(_Sole.apply(found, x).square(), x, allow_unused=True)
+    return found[0]
+
+
 class _Implicit(torch.autograd.Function):
     """The state after the recorded step: its gradient takes in what every step
     before it would have added."""
@@ -198,51 +244,68 @@ class _Implicit(torch.autograd.Function):
         edge = torch.autograd.graph.get_gradient_edge
         ctx.begin = [edge(t) for t in begin]
         ctx.recorded = [edge(t) if t.requires_grad else None for t in recorded]
+        ctx.given = []
+        with torch.enable_grad():
+            ctx.root = edge(_Give.apply(ctx.given, *recorded))
         return tuple(t.view_as(t) for t in made)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, *grads):
+        held = zip(grads, _held(grads), strict=True)
+        ours = [g is not None and n == _sole() and _tape.alone(g) for g, n in held]
         owner, begin = ctx.owner, ctx.begin
-        on = [i for i, at in enumerate(ctx.recorded) if at is not None]
 
         def pull(values):
-            """What a gradient by the state after a step is before it."""
-            some = [i for i in on if values[i] is not None]
-            if not some:
+            """What a gradient by the state after a step is before it.  The list is
+            empty then, and the step may use the memory of arrays that nobody else
+            holds."""
+            pairs = zip(values, ctx.recorded, strict=True)
+            some = [None if at is None else t for t, at in pairs]
+            values.clear()
+            if all(t is None for t in some):
                 return [None] * len(begin)
-            return torch.autograd.grad(
-                [ctx.recorded[i] for i in some],
-                begin,
-                [values[i] for i in some],
-                retain_graph=True,
-                allow_unused=True,
-            )
+            ctx.given.append(some)
+            del some
+            one = torch.ones(())
+            how = {"retain_graph": True, "allow_unused": True}
+            return list(torch.autograd.grad([ctx.root], begin, [one], **how))
 
         mixing = owner._mixing()
 
         def rest(d, total, iters, tol):
             """The terms that are left, all in C++ where the step is one list."""
-            how = d, total, iters, tol, mixing
-            found = _tape.iterated(ctx.recorded, begin, ctx.source, *how)
-            return _mixed(pull, *how) if found is None and mixing else found
+            found, how = None, (iters, tol, mixing)
+            if _tape.one_list(ctx.recorded, begin) is not None:
+                every = [None if t is None else t.back() for t in total]
+                how = d, every, *how
+                found = _tape.iterated(ctx.recorded, begin, ctx.source, *how)
+                how = how[2:]
+            return _mixed(pull, d, total, *how) if found is None and mixing else found
 
         iters, tol = owner.backward_iters, owner.backward_tol
-        total, count = _summed(pull, grads, iters, tol, rest)
+        total, count = _summed(pull, grads, ours, iters, tol, rest)
         owner.backward_iterations = max(owner.backward_iterations, count)
         return (None, None, None, None, *total)
 
 
-def _summed(pull, grads, iters: int, tol: float, rest):
+def _held(arrays) -> list[int]:
+    """How often Python refers to each."""
+    return [sys.getrefcount(t) for t in arrays]
+
+
+def _summed(pull, grads, ours, iters: int, tol: float, rest):
     """``v = g + J^T v`` for the gradients ``g`` and ``J^T = pull``, and the steps
     taken: ``J^T`` is linear, so a step is taken of what the last one added, and
     ``v`` is the sum of all.  That gets smaller, so a linear solve in the step needs
     fewer digits of it each time, and there is no older ``v`` to compare with.
     ``rest(d, v, steps, tol)`` may go on by itself, from the step where the same
     arrays take part as before it: ADMM's image depends on the duals, and is itself
-    only where the next solve starts."""
-    total, new, count, taking = list(grads), list(grads), 0, None
+    only where the next solve starts.  ``ours``: nobody else has that gradient."""
     size = whole = _norm([g for g in grads if g is not None])
+    total = [None if g is None else _Waiting(g) for g in grads]
+    new = [None if t is None else t.back() for t in total]
+    count, taking, own = 0, None, set()
     for count in range(1, iters + 1):  # noqa: B007
         # A tenth of what is still allowed for ``v``, and no solve so loose that the
         # steps would not get smaller as they should.
@@ -254,39 +317,72 @@ def _summed(pull, grads, iters: int, tol: float, rest):
                 if found is not None:
                     return found[0], count - 1 + found[1]
             taking, new = now, pull(new)
+        for i, g in enumerate(grads if count == 1 else ()):
+            if ours[i] and total[i].host is not None:  # its values wait there
+                g.untyped_storage().resize_(0)
+        square = 0.0
         for i, d in enumerate(new):
-            if d is None:
-                continue
-            if total[i] is None:  # its own array: ``new`` is read once more
-                total[i] = d.clone()
-            else:  # the gradients that came are not ours to write into
-                own = total[i] is not grads[i]
-                total[i] = total[i].add_(d) if own else total[i] + d
-        size = _norm([d for d in new if d is not None])
-        whole = _norm([t for t in total if t is not None])
+            t = None if total[i] is None else total[i].back()
+            if d is not None:
+                if t is None:
+                    t = d.clone()
+                else:
+                    t = t.add_(d) if i in own else t + d
+                own.add(i)
+                total[i] = _Waiting(t)
+            if t is not None:
+                square += _norm([t]) ** 2
+            del t
+        size, whole = _norm([d for d in new if d is not None]), math.sqrt(square)
         if size <= tol * whole:
             break
-    return total, count
+        del d
+    return [None if t is None else t.back() for t in total], count
 
 
 def _mixed(pull, d, total, iters: int, tol: float, mixing):
     """``total`` with the terms after ``d`` added, as ``v = d + J^T v`` less ``d``, and
     the steps taken."""
     moving = [i for i, t in enumerate(d) if t is not None]
+    start = [d[i] for i in moving]
+    first = [_Waiting(t) for t in start]
+    d.clear()
 
     def step(v):
-        out = [None] * len(d)
-        for i, t in zip(moving, v, strict=True):
-            out[i] = t
+        out = [None] * len(total)
+        for i in reversed(moving):
+            out[i] = v.pop()
         new = pull(out)
-        return [d[i] + new[i] for i in moving]
+        return [new[i].add(t.back()) for i, t in zip(moving, first, strict=True)]
 
     # The solves in a step need a tenth of what the last one was off by.
-    v, count = _anderson(step, [d[i] for i in moving], iters, tol, mixing, loose=True)
-    total = list(total)
-    for i, t in zip(moving, v, strict=True):
-        total[i] = t - d[i] + total[i]
+    v, count = _anderson(step, start, iters, tol, mixing, loose=True)
+    total = [None if t is None else t.back() for t in total]
+    for i, t, d in zip(moving, v, first, strict=True):
+        total[i] = t.sub(d.back()).add_(total[i])
     return total, count
+
+
+class _Waiting:
+    """An array that is wanted again after a step: a large one of a card waits in host
+    memory, where a step needs all there is."""
+
+    def __init__(self, t: torch.Tensor) -> None:
+        self.host, self.device = _stream.aside(t), t.device
+        self.t = t if self.host is None else None
+        # One more reference to its memory, so that no step takes it for its own.
+        self.more = None if self.t is None else t.view(t.shape)
+
+    @property
+    def there(self) -> torch.Tensor:
+        """The array where it is."""
+        return self.t if self.host is None else self.host
+
+    def back(self) -> torch.Tensor:
+        """Its values: in memory of their own only if it was away."""
+        if self.host is None:
+            return self.t.view(self.t.shape)
+        return _stream.fetched(self.host, self.device)
 
 
 def _leading(block, state, names) -> list[int] | None:
@@ -333,19 +429,20 @@ def _anderson(step, x, iters: int, tol: float, mixing, of=None, loose=False):
     of = range(len(x)) if of is None else of
     given, x = x, list(x)
     given.clear()
-    for i in of:  # they are written into
-        x[i] = x[i].clone()
+    # Written into, so nobody else's: the step has them, or a copy if they are away.
+    before = [_Waiting(x[i].clone()) for i in of]
     mixed, count = mixing([x[i] for i in of]), 0
     digits = 0.01 if loose else 0.0
     for count in range(1, iters + 1):  # noqa: B007
-        with _tape.within(digits):
-            new = list(step(x))
-        before, x = [x[i] for i in of], new
-        if mixed([new[i] for i in of], before, tol):
-            break
         for i, t in zip(of, before, strict=True):
-            x[i] = t
+            x[i] = t.back()
+        with _tape.within(digits):
+            x = list(step(x))
+        if mixed([x[i] for i in of], [t.there for t in before], tol):
+            break
         digits = min(0.1 * mixed.off, 0.01) if loose else 0.0
-        del before, new
+    else:
+        for i, t in zip(of, before, strict=True):
+            x[i] = t.back()
     mixed.close()
     return x, count

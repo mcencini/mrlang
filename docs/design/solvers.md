@@ -187,6 +187,11 @@ part of the loop in C++ (`mix` in `runtime/layers.h`), which Python calls by its
 the step has a network in it. On a card large arrays of older steps stay in page-locked
 host memory, where the passes read them, so the card holds one array more than without.
 
+While a step of the gradient solves its linear system, three large images wait in host
+memory on a card: the sum so far, the gradient of the loss, and what the network saw. The
+last term is handed to the step, which uses its memory. What is left on the card is what
+the solve itself needs and the caller's own arrays.
+
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
 gives them up to 200 CG steps and a tolerance ten times below its own, but not below
