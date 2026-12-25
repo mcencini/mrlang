@@ -455,6 +455,13 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
                                                 "nanoseconds"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
+    python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
+    python<card_seconds>("card_seconds", "card_seconds(passes, machine)"),
+    python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
+    python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),
+    answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
+                                                  "target)"),
+    answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,
@@ -487,7 +494,8 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
       {"Launch", &launch_spec},
       {"Step", &step_spec},
       {"Compiled", &compiled_spec},
-      {"Cut", &cut_spec}};
+      {"Cut", &cut_spec},
+      {"Counted", &counted_spec}};
   for (const auto &[name, spec] : types) {
     PyObject *type = PyType_FromSpec(spec);
     if (!type || PyModule_AddObject(module.get(), name, type) < 0) {
@@ -498,6 +506,8 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
       compiled_type = reinterpret_cast<PyTypeObject *>(type);
     if (spec == &cut_spec)
       cut_type = reinterpret_cast<PyTypeObject *>(type);
+    if (spec == &counted_spec)
+      counted_type = reinterpret_cast<PyTypeObject *>(type);
   }
   return module.release();
 }

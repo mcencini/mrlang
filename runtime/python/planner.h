@@ -1,10 +1,13 @@
-// What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h) and
-// src/mrlang/_stream.py (runtime/common/slabs.h).
+// What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
+// _stream.py (slabs.h), and _counts.py, _choices.py and _host.py (counts.h, card.h
+// and host.h).
 
 #ifndef MRLANG_PYTHON_PLANNER_H
 #define MRLANG_PYTHON_PLANNER_H
 
+#include "../common/card.h"
 #include "../common/cost.h"
+#include "../common/host.h"
 #include "../common/slabs.h"
 #include "arguments.h"
 #include "list.h" // object()
@@ -96,6 +99,188 @@ PyType_Slot cut_slots[] = {
     {0, nullptr}};
 
 PyType_Spec cut_spec = {"mrlang_call.Cut", sizeof(Holder<Cut>), 0, Py_TPFLAGS_DEFAULT, cut_slots};
+
+// --- counts and seconds -------------------------------------------------------------
+
+namespace card = mrlang::card;
+namespace counts = mrlang::counts;
+namespace host = mrlang::host;
+
+/// (kind, whether it is an adjoint, the operator's shapes in and out, axes, what tells
+/// its arrays apart, bytes of a number, their shape, entries of the table of places,
+/// bytes of one, packed, places that fall on one another)
+template <> struct From<counts::Factor> {
+  static counts::Factor get(PyObject *o) {
+    using mrlang::cost::Shape;
+    const Tuple f = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {counts::Kind(f.at<int>(0)), f.at<bool>(1),    f.at<Shape>(2),
+            f.at<Shape>(3),             f.at<std::vector<int>>(4), f.at<int64_t>(5),
+            f.at<int64_t>(6),           f.at<Shape>(7),   f.at<int64_t>(8),
+            f.at<int64_t>(9),           f.at<bool>(10),   f.at<int64_t>(11)};
+  }
+};
+
+/// The fields of _counts.Pass, in order.
+template <> struct From<counts::Pass> {
+  static counts::Pass get(PyObject *o) {
+    const Tuple p = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {p.at<double>(0), p.at<double>(1), p.at<double>(2), p.at<int64_t>(3), p.at<bool>(4),
+            p.at<bool>(5),   p.at<double>(6), p.at<double>(7)};
+  }
+};
+Ref made(const counts::Pass &p) {
+  return tuple(p.moved, p.work, p.flight, p.calls, p.library, p.apart, p.points, p.folds);
+}
+
+/// The fields of _choices.Machine, in order.
+template <> struct From<card::Machine> {
+  static card::Machine get(PyObject *o) {
+    const Tuple m = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return card::Machine{m.at<double>(0), m.at<double>(1), m.at<double>(2),  m.at<double>(3),
+                         m.at<double>(4), m.at<double>(5), m.at<double>(6),  m.at<double>(7),
+                         m.at<double>(8), m.at<double>(9), m.at<double>(10)}
+        .complete();
+  }
+};
+
+template <> struct From<host::Moved> {
+  static host::Moved get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    return PyErr_Occurred() ? host::Moved{} : host::Moved{t.at<double>(0), t.at<double>(1)};
+  }
+};
+template <> struct From<host::Lines> {
+  static host::Lines get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<double>(0), t.at<int64_t>(1), t.at<int>(2) % 3};
+  }
+};
+template <> struct From<std::pair<double, double>> {
+  static std::pair<double, double> get(PyObject *o) {
+    const auto t = From<host::Moved>::get(o);
+    return {t.bytes, t.far};
+  }
+};
+
+/// The fields of _host.Trip, in order.
+template <> struct From<host::Trip> {
+  static host::Trip get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<std::vector<host::Moved>>(0),
+            t.at<std::vector<host::Lines>>(1),
+            t.at<double>(2),
+            t.at<int64_t>(3),
+            t.at<double>(4),
+            t.at<double>(5),
+            t.at<int64_t>(6),
+            t.at<std::vector<double>>(7),
+            t.at<std::vector<double>>(8),
+            t.at<bool>(9)};
+  }
+};
+Ref made(const host::Trip &t) {
+  const auto moved =
+      mapped(t.moved, [](const host::Moved &m) { return std::pair(m.bytes, m.far); }).release();
+  const auto lines =
+      mapped(t.lines, [](const host::Lines &l) { return tuple(l.points, l.length, l.lie); })
+          .release();
+  return tuple(Ref(moved), Ref(lines), t.mixed, t.rank, t.turned, t.pieces, t.regions, t.filled,
+               t.held, t.panels);
+}
+
+/// The fields of _host.Processor, in order.
+template <> struct From<host::Processor> {
+  static host::Processor get(PyObject *o) {
+    const Tuple m = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {m.at<host::Curve>(0), m.at<double>(1), m.at<double>(2),
+            m.at<double>(3),      m.at<host::Curve>(4), m.at<double>(5),
+            m.at<double>(6),      m.at<double>(7), m.at<int64_t>(8),
+            m.at<mrlang::cost::Library>(9), m.at<bool>(10)};
+  }
+};
+template <> struct From<host::Reached> {
+  static host::Reached get(PyObject *o) {
+    const Tuple k = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {k.at<double>(0), k.at<double>(1), k.at<double>(2), k.at<double>(3), k.at<double>(4),
+            k.at<double>(5), k.at<double>(6), k.at<double>(7), k.at<double>(8), k.at<double>(9)};
+  }
+};
+
+PyTypeObject *counted_type; // set when the module is made
+
+PyObject *counted_new(std::vector<counts::Factor> factors) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return holder(counted_type, new counts::Operator(std::move(factors))).release();
+}
+
+/// 0: plain kernels, 1: line kernels, 2: inside the library's transform, 3: the same
+/// where the transforms along the last axis cancel
+std::vector<counts::Pass> passes(const counts::Operator &op, int way) {
+  return way == 0 ? counts::plain(op) : way == 1 ? counts::lines(op) : counts::callbacks(op, way == 3);
+}
+std::vector<host::Trip> trips(const counts::Operator &op, int way, int64_t threads) {
+  return way == 0 ? host::plain(op, threads) : host::lines(op, threads);
+}
+
+PyObject *counted_passes(const counts::Operator &op, int way) {
+  return mapped(passes(op, way), [](const counts::Pass &p) { return made(p); }).release();
+}
+PyObject *counted_trips(const counts::Operator &op, int way, int64_t threads) {
+  return mapped(trips(op, way, threads), [](const host::Trip &t) { return made(t); }).release();
+}
+PyObject *counted_on_card(const counts::Operator &op, int way, card::Machine m) {
+  return PyErr_Occurred() ? nullptr : object(card::seconds(passes(op, way), m));
+}
+PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m,
+                          host::Reached reached) {
+  return PyErr_Occurred() ? nullptr : object(host::seconds(trips(op, way, m.threads), m, reached));
+}
+PyObject *counted_volumes(const counts::Operator &op) {
+  return object(counts::callback_volumes(op));
+}
+
+PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m) {
+  return PyErr_Occurred() ? nullptr : object(card::seconds(passes, m));
+}
+PyObject *host_seconds(std::vector<host::Trip> trips, host::Processor m, host::Reached reached) {
+  return PyErr_Occurred() ? nullptr : object(host::seconds(trips, m, reached));
+}
+PyObject *host_rate(host::Processor m, double far, int64_t busy) {
+  return PyErr_Occurred() ? nullptr : object(m.rate(far, busy));
+}
+
+PyMethodDef counted_methods[] = {
+    python<counted_passes>("passes", "passes(way): a card's"),
+    python<counted_trips>("trips", "trips(way, threads): a processor's"),
+    python<counted_on_card>("on_card", "on_card(way, machine): seconds"),
+    python<counted_on_host>("on_host", "on_host(way, processor, reached): seconds"),
+    python<counted_volumes>("volumes", "volumes(): bytes the library's transform holds with "
+                                       "everything inside it"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyType_Slot counted_slots[] = {
+    {Py_tp_doc, const_cast<char *>("A product whose passes over memory can be counted.")},
+    {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<counts::Operator>)},
+    {Py_tp_methods, counted_methods},
+    {0, nullptr}};
+
+PyType_Spec counted_spec = {"mrlang_call.Counted", sizeof(Holder<counts::Operator>), 0,
+                            Py_TPFLAGS_DEFAULT, counted_slots};
 
 } // namespace
 

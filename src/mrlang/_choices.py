@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, fields, replace
 import torch
 
 from . import _counts, _host, _stream, _wisdom
+from ._call import extension
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
@@ -127,23 +128,13 @@ REACHED: dict[str, dict[str, float]] = {
 
 
 def seconds(passes: list[_counts.Pass], m: Machine) -> float:
-    """The time the passes take on a card."""
-    total = 0.0
-    for p in passes:
-        # The part of the data that is still in the cache when it is needed
-        # again: all of it up to the cache's size, none from twice that on.
-        kept = min(1.0, max(0.0, 2.0 - p.flight / m.holds))
-        if p.work and not p.library:
-            # A line kernel's launch finds nothing there: its lines
-            # lie across those the one before has written.  With this the
-            # formula's picks lose 2 % on average on the A40, 6 % without, when
-            # it took 2-D images coil by coil through line kernels.
-            kept = 0.0
-        total += p.moved * ((1.0 - kept) / m.memory + kept / m.cache)
-        rate = m.lines if not p.library else m.apart if p.apart else m.library
-        products = p.folds / m.folds if p.folds else p.points / m.products
-        total += p.work / rate + products + p.calls * m.launch
-    return total
+    """The time the passes take on a card (runtime/common/card.h)."""
+    return extension().card_seconds(tuple(passes), _numbers(m))
+
+
+def _numbers(m: Machine) -> tuple[float, ...]:
+    """A card as the planner takes it."""
+    return tuple(getattr(m, f.name) for f in fields(Machine))
 
 
 # --- the machine ------------------------------------------------------------
@@ -289,26 +280,20 @@ def processor() -> _host.Processor:
     known = _wisdom.get("machines", called)
     if known is not None:
         with contextlib.suppress(TypeError, ValueError):
-            return _host.Processor(
-                **{
-                    k: v
-                    for k, v in known.items()
-                    if k in _host.Processor.__match_args__
-                }
-            )
+            return _host.kept(known)
     if not _wisdom.on():
         return _host.shipped(threads, library)
     m = _host.measured(threads, library)
-    _wisdom.put("machines", called, asdict(m))
+    _wisdom.put("machines", called, m._asdict())
     return m
 
 
 def predicted(op, way: str, device: torch.device) -> float:
     """The seconds an operator takes by one of its kernels (``kernel_of``)."""
     if device.type != "cpu":
-        return seconds(getattr(_counts, way)(op), machine(device))
-    m = processor()
-    return _host.seconds(getattr(_host, way)(op, m.threads), m, REACHED["cpu"])
+        m = _numbers(machine(device))
+        return _counts.counted(op).on_card(_counts.way(op, way), m)
+    return _host.predicted(op, way, processor(), REACHED["cpu"])
 
 
 @functools.lru_cache(maxsize=32)
