@@ -149,12 +149,11 @@ means that a rule can be broken; the others have no counterpart to be compared w
 | --- | --- | --- | --- |
 | short matrices along an axis on a card (PyTorch's product: ramps, field maps in EPI) | every iteration of EPI with ramps or field maps | `LowerMatrix.cpp`, `card=true` | 310 points 0.71 ms, 46 MiB / 0.76, 0 on an A40; 496 points 1.5, 88 / 3.5, 0, repaired since and not timed (PR 123) |
 | rotations inside `ShotSense` (`k_shear`) | every iteration with motion | `turns.cuh` | three shots 16.9 ms / 14.6, the same memory. The compiler's does all five shears, also those that move nothing: a turn about one axis needs three |
-| `sampled.*`: samples in and out of the grid | `A` and `A.H`, once a solve | the normal's mask, inside the transform | not compared: one pass over the grid beside a transform's four to six |
+| `sampled.*`: samples in and out of the grid | `A` and `A.H`, once a solve | the normal's mask, inside the transform | on four cores, 160^3, 8 coils, a quarter of the lines: `A` 141 ms and 62 MiB, `A.H` 184 and 94, `A.N` 116 and 62. All of `A` and `A.H` is some three iterations a solve, and the samples one pass of five in them: at most 2 % of 30 iterations, so not worth a kernel of its own |
 | steps of the solvers (`solvers.h`) | every iteration | sums inside a kernel's last store | level where both exist |
 | low rank, networks, iGROG, sweeps of Bloch and extended phase graphs, gridding (cuFINUFFT, FINUFFT) | as asked | none | eigenvalues of small matrices, convolutions by cuDNN, table look-ups and recursions in time: building blocks, not products of operators |
 
-Next, then: the matrices on a card (with PR 123), rotations that leave out still shears, and
-gather and scatter in the transform's last and first pass.
+Next, then: the matrices on a card (with PR 123), then rotations that leave out still shears.
 
 ### Large EPI, GRAPPA and slice GRAPPA
 
