@@ -290,6 +290,28 @@ def _unit(x: torch.Tensor) -> torch.Tensor:
     return torch.where(size > 0, x / size.clamp(min=1e-38), 1.0)
 
 
+#: Voxels homodyne takes at a time, in whole slices or frames.  Four slices of 240 x
+#: 240, 4 cores: 3.3 ms and 6 MiB one at a time, 2.8 and 6 two at a time, 2.7 and 9
+#: together.
+AT_ONCE = 1 << 17
+
+
+def _few_at_once(f, image: torch.Tensor, own: int) -> torch.Tensor:
+    """``f`` of the entries of the axes in front of the last ``own``, a few after
+    the other, which bounds what it holds on the way; all together where a
+    derivative is asked for."""
+    size = max(1, AT_ONCE // max(1, math.prod(image.shape[-own:])))
+    if math.prod(image.shape[:-own]) <= size or (
+        torch.is_grad_enabled() and image.requires_grad
+    ):
+        return f(image)
+    out = torch.empty_like(image, memory_format=torch.contiguous_format)
+    into, given = (t.flatten(0, -own - 1).split(size) for t in (out, image))
+    for y, x in zip(into, given, strict=True):
+        y.copy_(f(x))
+    return out
+
+
 def _seen_real(whole: torch.Tensor, seen: torch.Tensor) -> torch.Tensor:
     """The real part of ``whole`` without the phase of ``seen``, in a complex
     tensor: ``RealImage(_unit(seen)).H(whole)`` with neither phase nor product
@@ -359,8 +381,13 @@ def homodyne(
         if phase is None:
             if not bool(centre.any()):
                 raise ValueError(f"no lines around the centre of axis {axis}")
-            seen = _filtered(image, axis, centre)
-            image = _seen_real(_filtered(image, axis, weights), seen)
+            image = _few_at_once(
+                lambda x, a=axis, w=weights, c=centre: _seen_real(
+                    _filtered(x, a, w), _filtered(x, a, c)
+                ),
+                image,
+                mask.dim(),
+            )
         else:
             whole = _filtered(image, axis, weights)
             image = RealImage(phase, whole.shape).H(whole)

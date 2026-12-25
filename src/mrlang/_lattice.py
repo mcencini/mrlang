@@ -464,13 +464,210 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
         from . import _layout  # made on top of this module
 
         with torch.device("cpu"):  # patterns are read there, whatever the default
-            made = _layout.shortened(op, device) or _shortened(op, device)
+            made = (
+                _with_bands(op, device)
+                or _layout.shortened(op, device)
+                or _shortened(op, device)
+            )
             some = _on_lines(made or op)
             if some is not None and made is not None:
                 some._short_why = getattr(made, "_short_why", None)
             made = some or made
         op._kept[key] = made
     return op._kept[key] or op
+
+
+class _Bands:
+    """Slices excited together, each with a phase that depends on the line, seen on
+    every ``p``-th line: the row ``w`` of ``Mix``, ``(bands, lines)``, behind the
+    transform.  The bands are the grid's other axis, of which one sample is taken
+    a line, so the folds are those of ``_Regular``; but the phases need not be
+    those of a transform along the bands.
+
+    The readout is then transformed once a coil, not once a band, and the lines
+    of a band by ``p`` times fewer points."""
+
+    def __init__(self, w: torch.Tensor, found: Lattice, shape, axis: int) -> None:
+        self.w, self.found, self.shape, self.axis = w, found, tuple(shape), axis
+        self.regular = _Regular(found, shape, (None, axis + 1))
+        self.at = found.held()[1][0]  # the lines of the lattice
+        self.m = len(self.at)
+        self.shift, self.size = self._shifts()
+
+    def _shifts(self):
+        """By how many places of the short grid each band is moved, where its
+        phase runs evenly over the lines and by whole places; and its weight on
+        every line, and the phase it starts with."""
+        w = self.w[:, self.at].to(torch.complex128)
+        size = w.abs()
+        j = torch.arange(self.m)
+        on = size[0] > 0
+        if not bool(on.any()) or bool(((size > 0) != on).any()):
+            return None, None
+        i = j[on]
+        # The angle from line to line, first roughly and then over all of them.
+        if len(i) < 2 or int(i.diff().max()) > 1:
+            return None, None
+        u = w[:, on] / size[:, on]
+        turn = torch.angle((u[:, 1:] * u[:, :-1].conj()).sum(1)) / (2 * math.pi)
+        shift = (turn * self.m).round()
+        angle = 2 * math.pi * shift[:, None] * j / self.m
+        moved = torch.polar(torch.ones_like(angle), angle)
+        start = (u * moved[:, on].conj()).mean(1)
+        off = (start[:, None] * moved * size[0] - w).abs().max()
+        # What single precision leaves of the phases of some hundred turns.
+        if float(off) > 3e-5 * float(size.max()):
+            return None, None
+        return shift.long(), (size[0], start)
+
+    def lines(self) -> Fold:
+        return self.regular.lines()
+
+    def bands(self) -> Fold:
+        """The bands added up on each line, with their weights."""
+        count, shape = len(self.w), list(self.shape)
+        shape[self.axis + 1] = self.m
+        onto = torch.zeros(count, self.m, 2, dtype=torch.long)
+        onto[..., 1] = torch.arange(self.m)
+        return Fold(onto, self.w[:, self.at], (1, self.m), shape, self.axis)
+
+    def samples(self) -> Fold:
+        """The lines of the lattice out of all of them."""
+        n = self.w.shape[1]
+        onto = torch.full((1, n, 2), -1)
+        onto[0, self.at, 0], onto[0, self.at, 1] = 0, torch.arange(self.m)
+        shape = list(self.shape)
+        shape[self.axis] = 1
+        return Fold(onto, torch.ones(1, n), (1, self.m), shape, self.axis)
+
+    def both(self) -> Fold:
+        """Bands and lines at once: a phase that moves a band by whole places."""
+        places, phases = self.regular.r[1][0], self.regular.p2.flatten()
+        onto = torch.zeros(len(self.w), len(places), 2, dtype=torch.long)
+        onto[..., 1] = (places - self.shift[:, None]) % self.m
+        phases = _turn(phases, self.found.p**-0.5) * self.size[1][:, None]
+        return Fold(onto, phases, (1, self.m), self.shape, self.axis)
+
+    def forward(self, F: FFT) -> list[LinearOperator]:
+        """``Mix @ F``."""
+        last, bands, first = self.samples(), self.bands(), self.lines()
+        a, short = self.axis, bands.oshape
+        out = [_Adjoint(last)]
+        out += [FFT(short, axes=(k,)) for k in reversed(F.axes) if k != a + 1]
+        # The transform over the one sample there is along the bands: nothing, but
+        # the kernels of volumes have it.
+        out += [FFT(short, axes=(a,), centered=False), bands]
+        return [*out, FFT(first.oshape, axes=(a + 1,), centered=False), first]
+
+    def normal(self) -> list[LinearOperator]:
+        """``F.H @ Mix.H @ Mix @ F``: the readout's transforms cancel."""
+        a = self.axis
+        if self.shift is None:
+            half = [self.bands(), None, self.lines()]
+            half[1] = FFT(half[2].oshape, axes=(a + 1,), centered=False)
+            return [*(f.H for f in reversed(half)), *half]
+        fold, size = self.both(), self.size[0].square().float()
+        if bool((size == size[0]).all()):
+            scale = float(size[0])
+            if scale != 1:
+                fold.phases = (fold.phases * scale**0.5).contiguous()
+            return [fold.H, fold]
+        F = FFT(fold.oshape, axes=(a + 1,), centered=False)
+        size = size.reshape(1, -1, *(1,) * (len(fold.oshape) - a - 2))
+        return [fold.H, F.H, Diagonal(size, fold.oshape), F, fold]
+
+    def why(self) -> str:
+        return (
+            f"one line in {self.found.p}, and {len(self.w)} slices that are told "
+            "apart by a phase on each line: the readout is transformed once for "
+            "all of them, and a slice has transforms as short as its lines are few"
+        )
+
+
+def _bands(M: LinearOperator, F: LinearOperator) -> _Bands | None:
+    """What is known of ``M @ F`` where that is slices excited together."""
+    if not isinstance(M, Mix) or M.packed or M.places is not None or not _whole(F):
+        return None
+    w, a = M.weights, M.axis
+    if w.dim() < 3 or w.shape[0] != 1 or w.shape[1] < 2 or a + 1 not in F.axes:
+        return None
+    if min(F.axes) <= a or w.dim() - 2 != len(M.ishape) - a - 1:
+        return None
+    if getattr(M, "_rewritten", False) or w.dtype not in (
+        torch.complex64,
+        torch.complex128,
+        torch.float32,
+    ):
+        return None
+    row = w[(0, slice(None), slice(None), *(0,) * (w.dim() - 3))]
+    if w.dim() > 3 and not bool(
+        (w[0] == row.reshape(*row.shape, *(1,) * (w.dim() - 3))).all()
+    ):
+        return None
+    row = row.detach().cpu().to(torch.complex64)
+    found = read((row != 0).any(0)[None].float())
+    return None if found is None else _Bands(row, found, M.ishape, a)
+
+
+def _alike(f: LinearOperator, g: LinearOperator) -> bool:
+    """Whether two transforms, or two matrices, are the same."""
+    if f is g:
+        return True
+    if type(f) is not type(g) or f.ishape != g.ishape:
+        return False
+    if isinstance(f, FFT):
+        return f.axes == g.axes and _whole(g)
+    v, w = f.weights, g.weights
+    same = v.data_ptr() == w.data_ptr() and v.shape == w.shape
+    return same and v.stride() == w.stride() and v.dtype == w.dtype and f.axis == g.axis
+
+
+def _with_bands(op: _Compose, device: torch.device) -> LinearOperator | None:
+    """``op`` with short transforms for slices excited together, and the readout
+    transformed once for all of them."""
+    factors = op._factors()
+    if any(getattr(f, "_native", False) for f in factors):
+        return None
+    plain = [_plainly(f) for f in factors]
+    for i, f in enumerate(plain):
+        if not isinstance(f, Mix):
+            continue
+        adjoint = isinstance(factors[i], _Adjoint)
+        k = i - 1 if adjoint else i + 1
+        if not 0 <= k < len(factors) or isinstance(factors[k], _Adjoint) != adjoint:
+            continue
+        found = _bands(f, plain[k])
+        if found is None:
+            return None
+        if adjoint and i + 2 < len(factors) and isinstance(plain[i + 1], Mix):
+            if not _alike(f, plain[i + 1]) or not _alike(plain[k], plain[i + 2]):
+                return None
+            if (
+                isinstance(factors[i + 1], _Adjoint)
+                or factors[i + 2] is not plain[i + 2]
+            ):
+                return None
+            made, first, last = found.normal(), i - 1, i + 3
+        elif adjoint:
+            made = [g.H for g in reversed(found.forward(plain[k]))]
+            first, last = i - 1, i + 1
+        else:
+            made, first, last = found.forward(plain[k]), i, i + 2
+        there = f.weights.device
+        if there.type != "cpu":
+            made = _together(made, there)
+        short = _Compose([*factors[:first], *made, *factors[last:]])
+        plainly, lines = _runtime.has_kernel(short, device)
+        if not (_runtime.jit_enabled() or plainly):
+            return None
+        take = _cost.shortened(device, False)
+        if take is None:
+            take = lines and _in_one_pass(made) and _quicker(short, op, device)
+        if not take:
+            return None
+        short._short_why = found.why()
+        return short
+    return None
 
 
 def _used(f: LinearOperator, behind: bool) -> torch.Tensor | None:

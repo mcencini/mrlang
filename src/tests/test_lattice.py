@@ -384,3 +384,83 @@ def test_ramps_are_resampled_everywhere_where_every_line_counts():
     x = torch.randn(R.ishape, dtype=torch.complex64)
     assert torch.equal((P @ R)(x), P(R(x)))
     assert "lines that were acquired" in (P @ R).plan()
+
+
+# --- slices excited together -----------------------------------------------------
+
+
+def bands(kind, count=4, ny=24, nx=10, p=3, below=0):
+    """The row that adds slices up, each with a phase on every ``p``-th line."""
+    j = torch.arange(ny)
+    on = ((j % p == 1) & (j >= below)).float()
+    if kind == "whole places":  # the shift is one of the short grid's places
+        turns = torch.arange(count)[:, None] * (j - 1) / p / (ny // p) * 2
+    elif kind == "part of a place":
+        turns = torch.arange(count)[:, None] * (j - 1) / p / 5
+    else:
+        g = torch.Generator().manual_seed(3)
+        turns = torch.rand(count, ny, generator=g)
+    return torch.polar(on.expand(count, ny), 2 * math.pi * turns)
+
+
+def together(row, nx=10, pairs=False):
+    count, ny = row.shape
+    g = torch.Generator().manual_seed(1)
+    maps = torch.randn(COILS, count, ny, nx, dtype=torch.complex64, generator=g)
+    C = mr.Coils(maps, (count, ny, nx))
+    M = mr.Mix(row[None, :, :, None].expand(1, count, ny, nx), C.oshape, axis=1)
+    return M @ mr.FFT(C.oshape, axes=(2, 3)) @ C
+
+
+@pytest.mark.parametrize("below", [0, 8])
+@pytest.mark.parametrize("kind", ["whole places", "part of a place", "any phase"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_slices_excited_together(kind, below, device, monkeypatch):
+    A = together(bands(kind, below=below)).to(device)
+    g = torch.Generator().manual_seed(2)
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g).to(device)
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g).to(device)
+    short = [A(x), A.H(y), A.N(x)]
+    plan = A.N.plan(device)
+    assert "4 slices that are told apart" in plan and "1 fused kernel" in plan
+    ran = repr(_lattice.stand_in(A.N, torch.device(device)))
+    # Whole places: bands and lines fold at once, and with the same weight on all
+    # lines nothing is transformed at all.
+    if kind == "whole places" and not below:
+        assert "FFT" not in ran
+    elif kind == "whole places":
+        assert ran.count("Fold") == 2
+    else:
+        assert ran.count("Fold") == 4
+    monkeypatch.setenv("MRLANG_SHORT", "0")
+    A = together(bands(kind, below=below)).to(device)
+    for got, want in zip(short, [A(x), A.H(y), A.N(x)], strict=True):
+        assert (got - want).norm() < 2e-6 * want.norm()
+
+
+def test_slices_with_phases_of_their_own_sizes_or_along_the_readout():
+    row = bands("whole places") * torch.tensor([1.0, 2.0, 0.5, 1.0])[:, None]
+    A = together(row)
+    assert repr(_lattice.stand_in(A.N, torch.device("cpu"))).count("Fold") == 4
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    want = A.H(A(x))
+    assert (A.N(x) - want).norm() < 1e-6 * want.norm()
+    # A phase that changes along the readout keeps the transforms whole.
+    C, F, M = (f for f in reversed(A._factors()))
+    turn = torch.polar(torch.ones(10), torch.arange(10.0))
+    other = mr.Mix(M.weights * turn, M.ishape, axis=1) @ F @ C
+    assert _lattice.stand_in(other, torch.device("cpu")) is other
+
+
+def test_slices_excited_together_a_coil_at_a_time_and_in_a_solve():
+    A = together(bands("whole places", ny=48, below=20), nx=64)
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    b = A.H(A(x))
+    want = mr.cg(lambda v: A.H(A(v)), b, lam=1.0, iters=8)
+    got = mr.cg(A.N, b, lam=1.0, iters=8)
+    assert (got - want).norm() < 1e-5 * want.norm()
+    y = A(x)
+    with mr.memory(slab=1):  # a coil at a time
+        assert "3 slab(s) of 1 " in A.N.plan()
+        assert (A.N(x) - b).norm() < 1e-6 * b.norm()
+        assert (A.H(y) - b).norm() < 1e-6 * b.norm()

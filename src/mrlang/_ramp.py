@@ -22,6 +22,10 @@ __all__ = ["RampResampling", "ramp_matrix"]
 #: 128, and 59 ms with the complex matrix.
 LINES_AT_ONCE = 512
 
+#: And where the acquired ones have to be gathered first, which is a copy: as fast,
+#: with 2 MiB less at 12 coils of 240 lines of 480 samples.
+GATHERED = 128
+
 #: Entries of the matrix from which the real one is the faster, although parts
 #: have to be taken apart and put together.  4 cores, 4000 readouts, real against
 #: complex: 272 x 136 3.2 and 2.2 ms, 992 x 496 21 and 30 ms.  A40, twelve coils
@@ -262,7 +266,7 @@ class RampResampling(LinearOperator):
         at = (first + self._lines).flatten().to(x.device)
         lines = x.reshape(-1, self.ishape[-1])
         into = out.view(-1, self.oshape[-1])
-        some = self._at_once(x.device)
+        some = GATHERED if x.device.type == "cpu" else self._at_once(x.device)
         room = into.new_empty(min(some, len(at)), into.shape[1])
         for rows in at.split(some):
             y = room[: len(rows)]
