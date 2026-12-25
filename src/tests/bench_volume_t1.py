@@ -31,7 +31,7 @@ SETTINGS |= {"cg_iters": 60, "cg_tol": 0.01, "step": 0.95}
 
 DENSITY, MEAN = 0.015, 1.0
 #: `NUFFT`'s options.
-WAY = {"toeplitz": os.environ.get("WAY") != "gridded"}
+WAY = {"toeplitz": {"gridded": False}.get(os.environ.get("WAY"), "auto")}
 
 
 def times() -> torch.Tensor:

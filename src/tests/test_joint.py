@@ -386,6 +386,41 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
         assert rel(*solved) < 1e-2
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
+    """The images made of the derivative's last column, for the gradient with
+    what bfloat16 left out."""
+    from mrlang import _joint
+    from mrlang._model import _Problem
+    from mrlang._sequences import Halves
+
+    spatial, train = (6, 8, 10), mr.Train().pulse(3.1).spoil()
+    for i in range(12):
+        train.pulse(0.6, math.pi * (i % 2)).wait(3e-3)
+        train.sample(math.pi * (i % 2)).wait(3e-3)
+    made = mr.EPGSequence(train, states=1)
+    made.receiver = -1j
+    M = made.operator(spatial, "T1", "T2", rates=("T1", "T2"), scale={"T2": 3.0})
+    G = mr.JointCoils(M, COILS)
+    k = torch.rand(12, 200, 3, generator=torch.manual_seed(1)) - 0.5
+    k = (k * torch.tensor(spatial[::-1])).to(device)
+    F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, toeplitz=False) @ G)
+    x = 0.2 * cplx(*G.ishape, seed=4, device=device)
+    x[:2] = 1.0 + x[:2].real.abs()
+    x[2] += 1.0
+    y, d = (cplx(*s, seed=5, device=device) for s in (F.oshape, G.ishape))
+    gradient, normal, _ = _Problem(F, y).step(x, whole=True)
+    monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: 0})
+    g, N, _ = _Problem(F, y).step(x)
+    assert type(N) is _joint._CoilByCoil and isinstance(N.s, Halves)
+    images = M(x[:3])
+    exact, _ = M._halves(x[:3])
+    assert rel(torch.stack([exact[t] for t in range(12)]), images) < 2e-5
+    assert N.s.rest is None  # not needed once the gradient is there
+    assert rel(g, gradient) < 1e-4
+    assert rel(N(d), normal(d)) < 2e-3
+
+
 @pytest.mark.parametrize("real", [True, False])
 def test_the_pass_of_a_card_on_the_host(real, tmp_path):
     """runtime/cuda/series.cu against PyTorch, and the host's module with it."""

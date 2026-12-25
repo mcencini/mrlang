@@ -20,12 +20,15 @@ import mrlang as mr
 import torch
 from bench_bart_t1 import limited
 from bench_nlinv import Watch, scene
-from bench_volume_t1 import COILS, IMAGES, SETTINGS, WAY, begun, scaled, spokes
+from bench_volume_t1 import COILS, IMAGES, WAY, begun, scaled, spokes
+from bench_volume_t1 import SETTINGS as T1_SETTINGS
 
 PULSES, TR, FLIP = 20, 5e-3, math.radians(45)  # pulses an image
 #: T1 (ms), T2 (ms), M0
 TISSUES = ((400.0, 60.0, 0.9), (900.0, 80.0, 0.7), (1600.0, 200.0, 1.0))
-T2_SCALE = 10.0  # R2 is solved for in units of 10/s
+T2_SCALE = 3.0  # unit of R2, 1/s: with 10 its maps are smoothed away
+#: T2 leaves its first guess later than T1 does.
+SETTINGS = T1_SETTINGS | {"iters": 6}
 GUESS = {"T1": 1000.0, "T2": 100.0}
 
 
@@ -109,7 +112,9 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
         )
     if spatial[0] <= 48:  # holds the images of all coils
         print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
-    torch.save({"T1": 1e3 / x[0].real.cpu(), "T2": 1e2 / x[1].real.cpu()}, "maps.pt")
+    torch.save(
+        {"T1": 1e3 / x[0].real.cpu(), "T2": 1e3 / T2_SCALE / x[1].real.cpu()}, "maps.pt"
+    )
 
 
 def steps(device: str = "cpu", budget: str | None = None) -> None:
