@@ -13,7 +13,10 @@
 #ifndef MRLANG_LAYERS_H
 #define MRLANG_LAYERS_H
 
+#include <algorithm>
+#include <cmath>
 #include <type_traits>
+#include <utility>
 
 #include "common/ops.h"
 #include "solvers.h"
@@ -168,6 +171,115 @@ template <class V> int64_t layer(V &v, Layer &f) {
   return 0;
 }
 
+/// The weights, of sum one, that make the mean of `n` residuals smallest: G w = 1 by
+/// Cholesky's method, with a ridge on the scale of the residuals.
+inline void weights(const Mixing &m, int n, double *w) {
+  double g[Mixing::MOST][Mixing::MOST], most = 1e-300;
+  for (int i = 0; i < n; ++i)
+    most = std::max(most, m.gram[i * m.room + i]);
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      double v = m.gram[i * m.room + j] / most + (i == j ? 1e-8 : 0);
+      for (int k = 0; k < j; ++k)
+        v -= g[i][k] * g[j][k];
+      g[i][j] = i == j ? std::sqrt(std::max(v, 1e-16)) : v / g[j][j];
+    }
+    w[i] = 1;
+    for (int k = 0; k < i; ++k)
+      w[i] -= g[i][k] * w[k];
+    w[i] /= g[i][i];
+  }
+  double sum = 0;
+  for (int i = n - 1; i >= 0; --i) {
+    for (int k = i + 1; k < n; ++k)
+      w[i] -= g[k][i] * w[k];
+    w[i] /= g[i][i];
+    sum += w[i];
+  }
+  for (int i = 0; i < n; ++i)
+    w[i] /= sum;
+}
+
+/// Anderson acceleration of a turn that made `now` of `before`: the next one starts
+/// from the mean of the last ones' images with the weights above, which is written to
+/// `before`.  As in the tutorial of Kolter, Duvenaud and Johnson on implicit layers
+/// (http://implicit-layers-tutorial.org, chapter 4).  True, and nothing is mixed,
+/// where the arrays moved by less than `tol` of their norm.
+template <class V> bool mix(V &v, Mixing &m, void *const *now, void *const *before, double tol) {
+  double s[3];
+  v.clear(S0, 3);
+  for (int a = 0; a < m.count; ++a)
+    v.measure(now[a], before[a], m.size[a]);
+  v.read(S0, 3, s);
+  m.far = s[0];
+  m.whole = s[1];
+  if (tol > 0 && m.far <= tol * tol * m.whole)
+    return true;
+  const int at = int(m.turn % m.room), n = int(std::min<int64_t>(m.turn + 1, m.room));
+  ++m.turn;
+  auto in = [](const void *p) { return static_cast<const cx *>(p); };
+  void **const images = m.images + at * m.count, **const residuals = m.residuals + at * m.count;
+  for (int a = 0; a < m.count; ++a) {
+    v.assign(Sum<1>{{in(now[a])}, {1}}, images[a], m.size[a]);
+    v.assign(Sum<2>{{in(now[a]), in(before[a])}, {1, -1}}, before[a], m.size[a]);
+    v.assign(Sum<1>{{in(before[a])}, {1}}, residuals[a], m.size[a]);
+  }
+  // A few inner products to a read
+  constexpr int ROOM = S4 - S0 + 1;
+  double *to[ROOM], some[ROOM];
+  double row[Mixing::MOST] = {};
+  int waiting = 0;
+  auto flush = [&] {
+    if (waiting)
+      v.read(S0, waiting, some);
+    for (int k = 0; k < waiting; ++k)
+      *to[k] += some[k];
+    waiting = 0;
+  };
+  row[at] = m.far;
+  for (int k = 0; k < n; ++k)
+    for (int a = 0; k != at && a < m.count; ++a) {
+      if (waiting == ROOM)
+        flush();
+      v.clear(S0 + waiting, 1); // a larger array may have filled more parts
+      v.overlap(before[a], m.residuals[k * m.count + a], S0 + waiting, m.size[a]);
+      to[waiting++] = &row[k];
+    }
+  flush();
+  for (int k = 0; k < n; ++k)
+    m.gram[at * m.room + k] = m.gram[k * m.room + at] = row[k];
+  double w[Mixing::MOST];
+  weights(m, n, w);
+  for (int a = 0; a < m.count; ++a) {
+    const cx *whole = in(before[a]);
+    for (int k = -1; k < n;) {
+      // The newest image is still at hand, the others are taken three at a time.
+      Sum<4> s;
+      int terms = 0;
+      auto term = [&](const cx *p, double c) {
+        s.in[terms] = p;
+        s.c[terms++] = static_cast<real>(c);
+      };
+      if (k < 0) {
+        term(in(now[a]), w[at]);
+        k = 0;
+      } else {
+        term(whole, 1);
+      }
+      for (; k < n && terms < 4; ++k)
+        if (k != at)
+          term(in(m.images[k * m.count + a]), w[k]);
+      if (terms == 1 && whole == s.in[0])
+        break;
+      for (; terms < 4;)
+        term(s.in[0], 0);
+      v.assign(s, before[a], m.size[a]);
+    }
+  }
+  v.flush();
+  return false;
+}
+
 /// Runs the list as often as it says.
 template <class V> int64_t layers(V &v, Layer &f) {
   if (!f.turns)
@@ -176,7 +288,16 @@ template <class V> int64_t layers(V &v, Layer &f) {
   for (f.done = 0; f.done < f.turns && !still; ++f.done) {
     if (layer(v, f))
       return -1;
-    if (f.still > 0) {
+    if (f.mixing) {
+      void *now[Mixing::MOST], *before[Mixing::MOST];
+      for (int64_t k = 0; k < f.moved_count; ++k) {
+        now[k] = f.buffers[f.moved[k].now];
+        before[k] = f.buffers[f.moved[k].before];
+      }
+      still = mix(v, *f.mixing, now, before, f.still);
+      for (int64_t k = 0; k < f.moved_count && !still; ++k)
+        std::swap(f.buffers[f.moved[k].now], f.buffers[f.moved[k].before]);
+    } else if (f.moved_count) {
       v.clear(S0, 3);
       for (int64_t k = 0; k < f.moved_count; ++k)
         v.measure(f.buffers[f.moved[k].now], f.buffers[f.moved[k].before], f.moved[k].size);
@@ -185,7 +306,7 @@ template <class V> int64_t layers(V &v, Layer &f) {
       still = s[0] <= f.still * f.still * s[1];
     }
     v.flush(); // what waits has the arrays' addresses, but not `next` their places
-    f.next(f.context, f.done);
+    still = f.next(f.context, f.done) || still;
   }
   return 0;
 }

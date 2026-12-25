@@ -338,7 +338,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | whole or in slabs; slab size | `_stream.WHOLE_UP_TO` 32 MiB, `SLAB_TARGET` 16 MiB |
 | doubled grid, frequency sets, pairs, octet, the generated kernel whole or in units | none any more: `_schedules.py` (seconds and bytes of each; speeds on a card provisional until fitted) |
 | line kernels, library transforms, or callbacks inside those | none any more: `_choices.kernel_of`; `MRLANG_LINES=1`, `0` or `callbacks` by hand |
-| segments in one coil loop | `SEGMENTS_TOGETHER` 1 MiB, `SEGMENTS_FROM` (0.9, 0.2) |
+| segments in one coil loop | `segments_in_cache` 1 MiB, `segments_stacked` (0.9, 0.2) |
 | items in one coil loop | none any more in 2-D: `_choices.together`; volumes one by one |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
 | lines to a tile where a launch has few blocks | `spread` in lines.cuh: at least 2.5 blocks a processor |
@@ -730,7 +730,21 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    Where a prior or a network does look across the readout, the linear solves
    inside ADMM, its unrolled steps and their gradients still go a few places at
    a time (`runtime/parts.h`, whole-step.md).
-10. Next: the same for items (slices, frames).
+10. **Items one after another** (`_items.py`).  Frames, phases and contrasts with
+   samplings of their own, Cartesian or not, never meet in the normal operator: all
+   iterations run on one of them (small planes: on a few), whose places along the
+   readout are taken apart in turn.  Beside a prior along time, the linear solves in
+   ADMM and in unrolled steps do the same (`runtime/parts.h`, a list inside a list).
+   Four cores, 4 coils, 10 iterations (ADMM: 2 steps of 5), not on a card yet:
+
+   | | all frames at once | one after another |
+   |---|---|---|
+   | CG, Cartesian, 16 x 128^3 | 4.96 s, 1024 MiB | 2.08 s, 310 MiB |
+   | CG, radial, 12 x 96^3 | 4.34 s, 405 MiB | 4.20 s, 114 MiB |
+   | FISTA, 3-D wavelets, Cartesian, 10 x 128^3 | 4.54 s, 516 MiB | 2.83 s, 208 MiB |
+   | FISTA, 3-D wavelets, radial, 12 x 96^3 | 5.0 to 5.7 s, 343 MiB | 4.8 to 5.9 s, 116 MiB |
+   | ADMM, L1 joint over time, Cartesian, 10 x 128^3 | 3.05 s, 800 MiB | 1.45 s, 640 MiB |
+   | ADMM, L1 joint over time, radial, 12 x 96^3 | 4.29 s, 486 MiB | 4.00 s, 351 MiB |
 
 30 products, 4 cores, two runs each; a wavelet or differences in the plane:
 
@@ -1054,6 +1068,39 @@ card's kernels do not need to (bartorch shares it within a pair). To do
 next: the cost model's choice of the number of units from memory and the
 transfer term, and the same schedule as the default where the acceptance
 rule allows.
+
+### Interleaved parts of one axis: tried, left out (2026-12-25)
+
+Four units by the parity of two axes transform along the first axis twice as often as
+they need to. The frequencies of the first axis alone can be dealt out to K units
+instead: unit r takes k = K q + r of the 2 n frequencies. Then
+
+    X[K q + r] = sum_j (x[j] exp(-2 pi i j r / 2n)) exp(-2 pi i j q / (2n / K)),
+
+a transform of 2n/K places of the image under a ramp, which wraps around where that is
+shorter than the image: the first step of a transform decimated in frequency. It was
+built (`mri.pad {corner, wrap}`, line kernels that add up as they load; commits 3703273
+and d02bb86) and gave the same numbers. On an A40, 256^3, rank 4, 8 coils, all with
+cuFFTDx, a normal alone:
+
+| units | slots | ms | held, MiB |
+|---|---|---|---|
+| all on the card | | 281 | 3749 |
+| two by parity | 2 | 317 | 3777 |
+| two by parity | 1 | 372 | 2497 |
+| four interleaved | 2 | 417 | 2497 |
+| pairs | 2 | 474 | 2341 |
+| four interleaved | 1 | 497 | 1857 |
+| pairs | 1 | 521 | 1701 |
+| eight interleaved, our own transform | 1 | 807 | 1537 |
+
+At equal memory two units by parity are faster, and against the pairs one slot is 5 %
+faster for 156 MiB more. That does not pay for seven more kernel forms, so what stayed
+is cuFFTDx for the two units by parity (558 to 372 ms).
+
+The function made a unit at a time differs by 1.6e-3 from the one made on the doubled
+grid, with every number of units: its NUFFT has another grid along the split axis, and
+the tolerance is about that.
 
 ### RTX 4060, 2026-12-23: our transform against cuFFTDx
 

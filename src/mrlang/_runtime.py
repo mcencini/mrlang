@@ -417,6 +417,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("admm", i64, [ptr]),
                 ("gauss_newton", i64, [ptr]),
                 ("layer", i64, [ptr]),
+                ("mix", i64, [ptr, ptr, ptr, f64]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
@@ -1120,8 +1121,8 @@ def _line_kernel(text: str, plain, libraries=None):
         # Every library was told which event to wait for (``lines_wait``), and
         # one ran.  The others must not wait for it in a later kernel, when
         # the event may be gone.
-        for lib in line_libraries():
-            lib.mrlang_lines_forget()
+        for each in line_libraries():
+            each.mrlang_lines_forget()
         if code in (1, 4) and plain is not None:
             LINE_CALLS["plain"] += 1
             return plain(*args)

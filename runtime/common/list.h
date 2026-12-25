@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -268,6 +269,7 @@ public:
   int solve = NONE;             // the step that is one
   std::vector<Op> ops;
   Layer layer{};
+  bool series = false; // each turn adds a term, see `Step::adjoint`
 
   Compiled(Nodes nodes, std::vector<Shape> sizes, std::vector<int> given, std::vector<int> made,
            const std::vector<char> &lent, const std::vector<What> &whats, int learned)
@@ -307,7 +309,9 @@ public:
   }
 
   /// The coefficients for these values of the scalars.  The solve's rho, or 0.
-  double set(const std::vector<double> &values) {
+  /// The solve may stop at the tolerance `loose`, if its own is tighter.
+  double set(const std::vector<double> &values, double loose = 0) {
+    layer.tol = std::max(tolerance, loose);
     double rho = 0;
     for (std::size_t i = 0; i < steps.size(); ++i) {
       const Node &s = steps[i];
@@ -327,8 +331,9 @@ public:
   }
 
   /// Makes this a list that runs again and again: output i of one turn is what the
-  /// next reads as the input `state[i]`.  `tested`: until they move no more.
-  void repeat(const std::vector<int> &state, bool tested) {
+  /// next reads as the input `state[i]`.  `compared`: which of them are compared with
+  /// the last turn's, to stop when they move no more or to mix them.
+  void repeat(const std::vector<int> &state, const std::vector<char> &compared) {
     const int count = int(cells.size());
     std::vector<int> after(count, NONE); // where the memory of a place is needed next
     from.assign(count, NONE);
@@ -338,7 +343,7 @@ public:
         throw std::invalid_argument("an array changes its shape from turn to turn");
       from[to] = at;
       after[at] = to;
-      if (tested)
+      if (compared[i])
         moved.push_back({at, to, entries(cells[at])});
     }
     // A place whose array moved on gets the one that was free at the end of the row.
@@ -353,15 +358,23 @@ public:
   }
   /// The next run has `count` turns with these values of the scalars, the last of
   /// which are repeated.
-  void turns(std::vector<std::vector<double>> each, int64_t count, double still) {
+  /// `loose` is for the first.  Where the list measures itself, `beside` is the
+  /// square of the norm of what else belongs to the whole.  `mixing`, or null: for the
+  /// arrays that are compared.
+  void turns(std::vector<std::vector<double>> each, int64_t count, double still, double loose,
+             double beside, Mixing *mixing) {
+    if (mixing && mixing->count != int(moved.size()))
+      throw std::invalid_argument("not the arrays that are mixed");
     if (each.empty() || count < 1)
       throw std::invalid_argument("no turns");
     values = std::move(each);
-    set(values[0]);
+    set(values[0], loose);
     layer.turns = count;
-    layer.next = [](void *list, int64_t turn) { static_cast<Compiled *>(list)->next(turn + 1); };
+    layer.next = [](void *list, int64_t turn) { return static_cast<Compiled *>(list)->next(turn + 1); };
     layer.context = this;
     layer.still = still;
+    layer.mixing = mixing;
+    fixed = beside;
     layer.moved = moved.data();
     layer.moved_count = int64_t(moved.size());
   }
@@ -377,17 +390,39 @@ public:
 
 private:
   std::vector<double> numbers, gradient;
-  int identities = 0;    // of the linear system
+  int identities = 0;    // of the linear system, and
+  double tolerance = 0;  // when it stops
+  double fixed = 0;      // see `turns`
   std::vector<int> from; // of a repeated list, by place: whose memory it has next
   std::vector<Moved> moved;
   std::vector<std::vector<double>> values;
 
-  void next(int64_t turn) {
+  /// Whether the turns are over: where the list says itself how far one went, by
+  /// the squares of two norms, of what moved and of the whole.
+  bool next(int64_t turn) {
     if (turn < int64_t(values.size()))
       set(values[turn]);
+    bool still = false;
+    if (layer.mixing && series) {
+      // The solves of a turn need a tenth of what the last one was off by.
+      const Mixing &m = *layer.mixing;
+      layer.tol = std::max(tolerance, m.whole > 0 ? std::min(0.1 * std::sqrt(m.far / m.whole), 0.01) : 0);
+    } else if (gradient.size() == 2 && layer.still > 0) {
+      const double far = gradients()[0], whole = gradient[1] + fixed;
+      still = far <= layer.still * layer.still * whole;
+      if (series)
+        layer.tol = std::max(tolerance, enough(layer.still, far, whole));
+    }
     std::vector<void *> old(layer.buffers, layer.buffers + from.size());
     for (std::size_t k = 0; k < from.size(); ++k)
       layer.buffers[k] = old[from[k]];
+    return still;
+  }
+  /// The tolerance of a solve for the next term of a sum that is wanted to `tol`: a
+  /// tenth of what that allows, and none so loose that the terms would not get
+  /// smaller as they should.
+  static double enough(double tol, double term, double whole) {
+    return term > 0 ? std::min(0.1 * tol * std::sqrt(whole / term), 0.01) : 0;
   }
 
   int extra(int like) {
@@ -605,7 +640,7 @@ private:
           o.in[1] = at(s.b);
         }
         identities = whats[s.what].identities;
-        layer.tol = whats[s.what].tol;
+        tolerance = whats[s.what].tol;
         layer.iters = whats[s.what].iters;
       }
     }
@@ -639,10 +674,26 @@ public:
   std::vector<int> learned; // by scalar: its place among the learned ones, or NONE
   int constant = NONE;      // an array that every step has
   int count = 0;            // of the learned scalars
+  int measured = 0;         // of the numbers it returns, see `measure`
 
   int array(Shape shape) {
     shapes.push_back(std::move(shape));
     return int(shapes.size()) - 1;
+  }
+
+  static Node square(int v, int k) {
+    Node n;
+    n.kind = DOT;
+    n.source = {{{}, v}, {{}, v}};
+    n.learned = k;
+    n.by = 1;
+    n.across = 0;
+    return n;
+  }
+  /// Number k gets |v|^2 added.  Of a step without a gradient.
+  void measure(int v, int k) {
+    nodes.push_back(square(v, k));
+    measured = std::max(measured, k + 1);
   }
 
   /// The list is complete.
@@ -686,21 +737,26 @@ public:
       }
       made.push_back(v);
     }
-    return new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats, 0);
+    return new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats, measured);
   }
 
   /// The step again and again: output i is the input `state[i]` of the next one.
   /// It writes into the memory of these, but not if it is `tested` whether they
-  /// still move.
-  Compiled *repeated(const std::vector<int> &state, bool tested) const {
-    return repeated(nodes, shapes, inputs, outputs, state, tested, whats);
+  /// still move, unless the step measures that itself.  `mixed`: none, or which are
+  /// mixed with those of the last turns.
+  Compiled *repeated(const std::vector<int> &state, bool tested, const Flags &mixed) const {
+    const Flags all(state.size(), tested && !measured);
+    return repeated(nodes, shapes, inputs, outputs, state, mixed.empty() ? all : mixed, whats,
+                    measured);
   }
   static Compiled *repeated(Nodes all, std::vector<Shape> sizes, std::vector<int> inputs,
-                            std::vector<int> made, const std::vector<int> &state, bool tested,
-                            const std::vector<What> &whats) {
+                            std::vector<int> made, const std::vector<int> &state, const Flags &compared,
+                            const std::vector<What> &whats, int measured) {
     Flags lent(inputs.size());
-    for (std::size_t i = 0; i < inputs.size(); ++i)
-      lent[i] = !tested && std::count(state.begin(), state.end(), inputs[i]);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      const auto at = std::find(state.begin(), state.end(), inputs[i]);
+      lent[i] = at != state.end() && !compared[at - state.begin()];
+    }
     for (std::size_t i = 0; i < made.size(); ++i) {
       // Each has an array of its own to hand on: not what comes in from outside in
       // every turn, nor what an output before this one is.
@@ -714,9 +770,9 @@ public:
       all.push_back(sum(made[i], {{{}, v}}));
     }
     auto *list = new Compiled(std::move(all), std::move(sizes), std::move(inputs), std::move(made),
-                              lent, whats, 0);
+                              lent, whats, measured);
     try {
-      list->repeat(state, tested);
+      list->repeat(state, compared);
     } catch (...) {
       delete list;
       throw;
@@ -738,13 +794,17 @@ public:
   /// and those gradients, of which `lent` lose their values.
   Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh);
 
-  /// The transpose again and again: h <- J^T (g + h), for a step that is at its fixed
-  /// point.  `some` are the inputs of the step that h belongs to, among those that
-  /// `needs` a gradient, and `outputs[after[i]]` is what the step makes of the i-th
-  /// of them.  g belongs to the outputs `given` beside these.  Its inputs are what it
-  /// wants of the step, then g, then h, both in the order of the step's outputs.
+  /// The transpose again and again, for a step that is at its fixed point: the sum of
+  /// (J^T)^k d.  A turn takes d to J^T d and adds that, so d gets smaller, and a
+  /// linear solve in the step needs fewer digits of it each time.  `some` are the
+  /// inputs of the step that d belongs to, among those that `needs` a gradient, and
+  /// `outputs[after[i]]` is what the step makes of the i-th of them.  Its inputs are
+  /// what it wants of the step, then d, in the order of the step's outputs, then the
+  /// sums, in the order of its inputs.
+  /// `mixed`: for Anderson acceleration a turn takes v to d + J^T v for the first d,
+  /// which are the last inputs in the place of the sums.
   Backward adjoint(const Flags &needs, const Flags &some, const std::vector<int> &after,
-                   Flags given);
+                   bool mixed);
 
 private:
   friend class Transpose;
@@ -1172,45 +1232,51 @@ inline Step::Backward Step::backward(const Flags &needs, const Flags &given, con
 }
 
 inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
-                                    const std::vector<int> &after, Flags given) {
-  given.resize(outputs.size());
-  Flags again(outputs.size());
+                                    const std::vector<int> &after, bool mixed) {
+  Flags given(outputs.size());
   for (int i : after)
-    given.at(i) = again.at(i) = 1;
+    given.at(i) = 1;
   Transpose t(*this, some, given, false);
   Backward out{nullptr, wanted(needs, t.held), t.places};
-  if (after.size() != t.places.size() || std::count(t.places.begin(), t.places.end(), int(NONE)))
+  if (after.size() != t.places.size() || t.incoming.size() != after.size() ||
+      std::count(t.places.begin(), t.places.end(), int(NONE)))
     throw std::invalid_argument("not every array has a gradient of its own");
-  std::vector<int> from = t.at, g, h;
-  std::vector<int> place(outputs.size(), NONE); // by output: which of h it is
-  Nodes all;
-  for (std::size_t i = 0, k = 0; i < outputs.size(); ++i) {
-    if (!given[i])
-      continue;
-    const int v = t.incoming[k++];
-    auto like = [&](std::vector<int> &of) {
-      of.push_back(int(t.shapes.size()));
-      t.shapes.push_back(Shape(t.shapes[v]));
-      return of.back();
-    };
-    Terms both{{{}, like(g)}};
-    if (again[i]) {
-      place[i] = int(h.size());
-      both.push_back({{}, like(h)});
-    }
-    all.push_back(sum(v, std::move(both)));
-  }
-  all.insert(all.end(), t.nodes.begin(), t.nodes.end());
-  from.insert(from.end(), g.begin(), g.end());
-  from.insert(from.end(), h.begin(), h.end());
+  std::vector<int> place(outputs.size(), NONE); // by output: which of `incoming` it is
+  for (std::size_t i = 0, k = 0; i < outputs.size(); ++i)
+    if (given[i])
+      place[i] = t.incoming[k++];
+  std::vector<int> from = t.at, made, state, sums, wholes;
+  from.insert(from.end(), t.incoming.begin(), t.incoming.end());
+  auto like = [&](int v) {
+    t.shapes.push_back(Shape(t.shapes[v]));
+    return int(t.shapes.size()) - 1;
+  };
   // By input of the step: its gradient, and where that goes in again
-  std::vector<int> made, state;
   for (std::size_t i = 0; i < after.size(); ++i) {
-    made.push_back(t.outputs[t.places[i]]);
-    state.push_back(h[place[after[i]]]);
+    const int d = t.outputs[t.places[i]];
+    made.push_back(d);
+    state.push_back(place[after[i]]);
+    sums.push_back(like(d));
+    wholes.push_back(like(d));
+    if (mixed) {
+      t.nodes.push_back(sum(wholes.back(), {{{}, sums.back()}, {{}, d}}));
+      continue;
+    }
+    t.nodes.push_back(sum(wholes.back(), {{{}, sums.back()}, {{}, d}}));
+    t.nodes.push_back(square(d, 0));
+    t.nodes.push_back(square(wholes.back(), 1));
   }
-  out.list = repeated(std::move(all), std::move(t.shapes), std::move(from), std::move(made), state,
-                      true, whats);
+  from.insert(from.end(), sums.begin(), sums.end());
+  if (mixed) {
+    made = wholes;
+  } else {
+    made.insert(made.end(), wholes.begin(), wholes.end());
+    state.insert(state.end(), sums.begin(), sums.end());
+  }
+  const Flags compared(state.size(), mixed);
+  out.list = repeated(std::move(t.nodes), std::move(t.shapes), std::move(from), std::move(made),
+                      state, compared, whats, mixed ? 0 : 2);
+  out.list->series = true;
   return out;
 }
 

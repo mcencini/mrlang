@@ -30,7 +30,6 @@ import ctypes
 import dataclasses
 import functools
 import gc
-import math
 import os
 import subprocess
 import sys
@@ -39,6 +38,7 @@ import weakref
 
 import torch
 
+from ._call import extension
 from ._linop import (
     _DERIVED,
     FFT,
@@ -57,17 +57,12 @@ RECHECK = 0.25  # seconds a plan stands before free memory is read again
 HEADROOM = 0.2  # the share of free memory that is never planned for
 #: An operator whose largest intermediate is beyond WHOLE_UP_TO runs in slabs of
 #: about SLAB_TARGET even when it would fit whole, on a CPU where that saves
-#: memory (``_saves``).  Measured on an RTX 4060: whole is faster at 25 MiB
-#: (32 x 320^2), slabs are faster at 96 MiB (48 x 512^2) and level in time at
-#: 54 and 64 MiB (3-D Toeplitz sets, 8 x 96^3 and 8 x 4 x 64^3) for well under
-#: two thirds of the memory.
+#: memory (runtime/common/slabs.h, ``Cut::saves``).  Measured on an RTX 4060:
+#: whole is faster at 25 MiB (32 x 320^2), slabs are faster at 96 MiB (48 x
+#: 512^2) and level in time at 54 and 64 MiB (3-D Toeplitz sets, 8 x 96^3 and 8
+#: x 4 x 64^3) for well under two thirds of the memory.
 WHOLE_UP_TO = 32 << 20
 SLAB_TARGET = 16 << 20
-#: Maps kept as k-space kernels are all made, once, up to this many bytes: what
-#: a cache holds.  Beyond it a coil at a time, which takes a card little longer
-#: (A40, 32 coils of 128^3, rank 4: 150 ms against 146 a normal product, and
-#: 512 MiB of maps less).
-_ALL_MADE = 32 << 20
 #: What an operator is taken to need beside its input and output, in arrays of
 #: a solver: the Toeplitz pairs work in one, with a coil map's slots or the
 #: function's beside it.
@@ -272,6 +267,17 @@ def aside(t: torch.Tensor) -> torch.Tensor | None:
     t.record_stream(copies)
     _LEAVING[t.data_ptr()] = copies.record_event()
     return held
+
+
+def beside(t: torch.Tensor) -> torch.Tensor:
+    """Room for a copy of ``t`` where ``aside`` would put it, or else beside it: the
+    passes of a card read page-locked host memory where it is."""
+    if t.is_cuda and t.numel() * t.element_size() >= _LARGE:
+        try:
+            return torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        except RuntimeError:  # the host is short of memory too
+            pass
+    return torch.empty(t.shape, dtype=t.dtype, device=t.device)
 
 
 def fetched(held: torch.Tensor, device) -> torch.Tensor:
@@ -540,27 +546,20 @@ class Split:
     count: int
     sliced: bool
     summed: bool
+    cut: object  # what the planner makes of it (runtime/common/slabs.h, ``Cut``)
     cache: dict = dataclasses.field(default_factory=dict)
 
-    # Both are asked for whenever a plan is made, which every solve does.
+    # These are asked for whenever a plan is made, which every solve does.
     @functools.cached_property
     def per_entry(self) -> int:
         """Elements of the largest array a slab of one entry passes through."""
-        sizes = []
-        last = len(self.core) - 1
-        for i, f in enumerate(self.core):
-            if i > 0 or self.sliced:
-                sizes.append(math.prod(f.ishape[1:]))
-            if i < last or not self.summed:
-                sizes.append(math.prod(f.oshape[1:]))
-        return max(sizes, default=1)
+        return self.cut.per_entry()
 
     @functools.cached_property
     def zero_filled(self) -> bool:
         """Whether the core is a zero-filled convolution, which on a card
         the compiler writes as one kernel of line passes."""
-        ops = (f.op if isinstance(f, _Adjoint) else f for f in self.core)
-        return any(getattr(f, "corner", False) for f in ops)
+        return self.cut.zero_filled()
 
     @functools.cached_property
     def weights(self) -> list[torch.Tensor]:
@@ -578,94 +577,51 @@ class Split:
         return seen
 
 
+def _described(f: LinearOperator, ways: tuple) -> tuple:
+    """A factor as the planner reads it (slabs.h, ``Factor``); ``ways``: how it
+    acts on a slab without and with the leading axis."""
+    g, adjoint = (f.op, True) if isinstance(f, _Adjoint) else (f, False)
+    if isinstance(g, Multiply):
+        kind = 1
+    elif isinstance(g, FFT):
+        kind = 2
+    else:
+        kind = 3 if getattr(g, "corner", False) else 0
+    after = (-1 if way is None else int(way[0]) for way in ways)
+    axes = len(g.axes) if kind == 2 else 0
+    return kind, adjoint, tuple(f.ishape), tuple(f.oshape), *after, axes
+
+
 def find_split(op: LinearOperator) -> Split | None:
     if "split" in op._kept:
         return op._kept["split"]
     # In order of application; the split is kept, so not ``op`` itself.
     order = [bare(f) if f is op else f for f in reversed(op._factors())]
+    ways = [(_restrict(f, False), _restrict(f, True)) for f in order]
+    cut = extension().cut(tuple(map(_described, order, ways)))
     found = None
-    for start, present in _starts(order):
-        builders, state, stop = [], present, start
-        while stop < len(order):
-            got = _restrict(order[stop], state)
-            if got is None:
-                break
-            state = got[0]
-            builders.append(got[1])
-            stop += 1
-            if not state:  # the axis has been summed away
-                break
-        if not builders:
-            continue
-        core = order[start:stop]
-        # Pointwise factors in front of something that is not separable (the
-        # ramps of a frequency set before its transform of a single volume):
-        # slabs of those save nothing, the transform holds the volume whole.
-        if stop < len(order) and all(f.ishape == f.oshape for f in core):
-            continue
-        count = core[0].ishape[0] if present else core[0].oshape[0]
-        if count > 1:
-            pre, post = order[:start], order[stop:]
-            if found is not None:
-                # Maps in front of the coils' (segments): they go into every
-                # coil, as in the kernel of the whole operator.
-                into = pre if state else (*pre, *post)
-                if any(_transforms(f) for f in post) or not all(
-                    isinstance(f.op if isinstance(f, _Adjoint) else f, Multiply)
-                    for f in into
-                ):
-                    continue
-                # The samples of the coils are laid out one behind the other;
-                # that is only better than slabs with a transform in them if
-                # the first one has none.
-                if state and any(_transforms(f) for f in found.core):
-                    continue
-                same = [lambda n, take, f=f: f for f in into]
-                builders = [*same[: len(pre)], *builders, *same[len(pre) :]]
-                core, pre = [*pre, *core], []
-                if not state:
-                    core, post = [*core, *post], []
-            elif (
-                not state
-                and len(post) == 1
-                and isinstance(post[0], _Adjoint)
-                and isinstance(post[0].op, Multiply)
-                and len(post[0].op.ishape) < len(post[0].op.oshape)
-            ):
-                # The segments' maps after the coils', on the way back: into
-                # every coil too, and the slabs add up one image, not one a
-                # segment.
-                last = post[0]
-                builders = [*builders, lambda n, take, f=last: f]
-                core, post = [*core, last], []
-            found = Split(pre, core, builders, post, count, present, not state)
-            if not any(_transforms(f) for f in post):
-                break
-            # An axis that ends before the way back (segments, summed on the
-            # samples) leaves half an operator behind: see if another goes on
-            # to the end.
+    if cut is not None:
+        begin, end, first, last, count, sliced, summed = cut.places()
+        builders, there = [], sliced
+        for i in range(begin, end):
+            if first <= i < last:
+                there, build = ways[i][there]
+            else:  # a map for every coil
+
+                def build(n, take, f=order[i]):
+                    return f
+
+            builders.append(build)
+        core = order[begin:end]
+        found = Split(
+            order[:begin], core, builders, order[end:], count, sliced, summed, cut
+        )
     op._kept["split"] = found
     return found
 
 
 def _transforms(f: LinearOperator) -> bool:
     return isinstance(f.op if isinstance(f, _Adjoint) else f, FFT)
-
-
-def _starts(order: list[LinearOperator]):
-    """Where a separable run may start: at a factor that creates a leading
-    axis, or at the input if it carries one already."""
-    made = [
-        i
-        for i, f in enumerate(order)
-        if isinstance(f, Multiply) and len(f.ishape) < len(f.oshape)
-    ]
-    for i in made[:1]:
-        yield i, False
-    if order and order[0].ishape:
-        yield 0, True
-    for i in made[1:]:
-        yield i, False
 
 
 # --- the planner --------------------------------------------------------------
@@ -729,34 +685,32 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             pinned = all(w.is_pinned() or w.is_contiguous() for w in host)
     else:
         pinned = all(w.is_pinned() for w in host)
-    overlap = device.type == "cuda" and (bool(host) or input_on_host) and pinned
-    streams = 1 if not overlap else (s.streams or 2)
-    buffers = 2 if streams == 2 else 1
-    per = 8 * split.per_entry  # complex64
-    staged = sum(w[:1].numel() * w.element_size() for w in host) * buffers
-    if input_on_host:
-        staged += 8 * math.prod(split.core[0].ishape[1:]) * buffers
-    # A fused slab kernel keeps one temporary; two arrays are live between
-    # the steps of one that is not fused.  Two is the safe count.  On a card
-    # cuFFT works in an area as large as what it transforms.
-    area = device.type == "cuda" and any(map(_transforms, split.core))
-    each = (3 if area else 2) * per + staged
     # Maps a slab inflates from k-space kernels (CoilKernels).
-    made = {}
     bases = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
-    # Along a trajectory, or places of the grid: all threads work on one coil.
-    gridding = any(hasattr(f, "traj") or hasattr(f, "_on_grid") for f in bases)
-    for f in bases:
-        made[id(f.__dict__)] = getattr(f, "_inflated_bytes", 0)
-    made_later = sum(made.values())
-    each += made_later
+    made = {id(f.__dict__): getattr(f, "_inflated_bytes", 0) for f in bases}
     walks = s.slab is None and _walks(split, device, host, input_on_host)
-    # What the plan takes with all the memory there could be: a card runs in
-    # slabs that stay small whatever is free.
-    most = split.count
-    if device.type == "cuda" and per * most > WHOLE_UP_TO:
-        most = max(1, min(most, SLAB_TARGET // per))
-    wanted = _line_volumes(split, device) if walks else each * most
+
+    def planned():
+        return split.cut.plan(
+            device.type == "cuda",
+            torch.get_num_threads(),
+            # Along a trajectory, or places of the grid.
+            any(hasattr(f, "traj") or hasattr(f, "_on_grid") for f in bases),
+            any(getattr(f, "_split_divides", False) for f in split.core),
+            walks,
+            _line_volumes(split, device) if walks else 0,
+            sum(made.values()),
+            sum(w[:1].numel() * w.element_size() for w in host),
+            input_on_host,
+            pinned,
+            s.slab or 0,
+            s.streams or 0,
+            WHOLE_UP_TO,
+            SLAB_TARGET,
+            budget,
+        )
+
+    slab, slabs, streams, working, wanted, why = planned()
     if solve is None and wanted > budget:
         # Before memory is called short: an operator goes when it is dropped,
         # but one in a reference cycle of the user's own (a module, a closure)
@@ -778,59 +732,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         if freed:
             free = free_memory(device)
             budget = _allowed(free, s)
-    if s.slab is not None:
-        slab, why = max(1, min(s.slab, split.count)), "slab size set by hand"
-    elif walks and made_later * split.count > _ALL_MADE:
-        # Making a map takes a write of a volume, little beside its transforms,
-        # and a line kernel has all threads, or the card, at work on one coil.
-        slab, why = 1, "coil maps made from their kernels a coil at a time"
-    elif walks:
-        # bartorch's pair kernels take every coil in one call for the same
-        # reason (paired.cu): the volumes held are those of one entry
-        # however many there are, and a unit of the function that is one
-        # call adds into the answer.  A40, 192^3, rank 4, 4 coils, four
-        # units: 115 ms and 2006 MiB whole against 136 ms and 2438 MiB a
-        # coil at a time.
-        slab, why = split.count, _WALKS
-    elif each * split.count <= budget and (
-        per * split.count <= WHOLE_UP_TO
-        or (device.type != "cuda" and not (made_later or _saves(split, gridding)))
-    ):
-        slab, why = split.count, "fits the budget whole"
-    elif each * split.count <= budget:
-        # It would fit, but on a card a smaller working set was measured
-        # faster as well as leaner (RTX 4060, 48 coils of 512 x 512: 4.6 ms
-        # in slabs of 12 MiB against 7.1 ms whole at 96 MiB).  On a CPU it is
-        # as fast (4 cores, 16 coils of 96^3 along a trajectory, rank 4:
-        # adjoint 2.2 s and 666 MiB whole, 2.4 s and 135 MiB a coil at a time;
-        # samples on the grid, 160^3, 6 coils, rank 4: 0.77 s and 1614 MiB in
-        # slabs of 4, 1.0 s and 569 MiB).
-        slab = max(1, SLAB_TARGET // per)
-        if device.type != "cuda" and not gridding:
-            # A compiled kernel gives every thread a coil of its own; gridding
-            # has them all at one (32 coils of 200 x 256^2 on a mask, adjoint:
-            # 19.3 s a coil at a time, 4.9 s whole).
-            slab = max(slab, torch.get_num_threads())
-        slab = min(slab, split.count)
-        why = "a smaller working set is as fast as the whole operator"
-    else:
-        slab = max(1, min(split.count, budget // max(each, 1)))
-        if device.type == "cuda":  # nor larger than where there is room
-            slab = max(1, min(slab, SLAB_TARGET // per))
-        why = (
-            "the largest slab within the budget"
-            if each <= budget
-            else "one entry at a time; even that exceeds the budget"
-        )
-    if any(getattr(f, "_split_divides", False) for f in split.core):
-        while split.count % slab:
-            slab -= 1
-    slabs = -(-split.count // slab)
-    working = each * slab
-    if why == _WALKS:
-        working = _line_volumes(split, device)
-    elif walks:  # a coil at a time, for its map
-        working = _line_volumes(split, device) + slab * made_later
+            slab, slabs, streams, working, wanted, why = planned()
     c = Choice(
         device, slab, slabs, streams, host, input_on_host, working, budget, free,
         s.headroom, why, state,
@@ -842,82 +744,21 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
     return c
 
 
-def _saves(split: Split, gridding: bool) -> bool:
-    """Whether slabs hold much less than the whole operator: not where the
-    largest array is what it returns (samples or images of every coil), nor
-    where the images it adds up are few beside its input and answer.  Adding up
-    the coils of a masked series, a compiled kernel never holds the frames (32
-    coils, 200 x 256^2, rank 4: 64 MiB of images beside 3.2 GiB of samples)."""
-    first, last = split.core[0], split.core[-1]
-    if not split.summed:
-        return split.per_entry > 2 * math.prod(last.oshape[1:])
-    if gridding:
-        return True
-    given = math.prod(first.ishape)
-    return 8 * math.prod(last.ishape) > given + math.prod(last.oshape)
-
-
-_WALKS = "one line kernel walks the entries itself"
-
-
-#: ``MRLANG_LINES_OWN`` of lines.cuh.
-_OWN = 5 * 512 * 1024
-
-
-#: ``MRLANG_FOLD_CACHE`` of fold.cuh.
-_FOLD_CACHE = 512 * 1024
-
-
-def _fold_volumes(folds: list) -> int:
-    """Bytes the CPU's kernels of a regular pattern hold (fold.cuh): for each
-    thread the places of the image that fall on some short lines, before and
-    after, and those lines.  A plane at a time where the plane is innermost, else
-    as many places along the readout as a core's cache holds, 16 at least."""
-    spans = [(f.axis, f.axis + f.onto.shape[-1], f) for f in folds]
-    plane = max(math.prod(f.ishape[a:b]) for a, b, f in spans)
-    inside = any(b == len(f.ishape) for _, b, f in spans)
-    held = 4 * 8 * plane if inside else max(_FOLD_CACHE, 3 * 8 * 16 * plane)
-    return torch.get_num_threads() * held
-
-
 def _line_volumes(split: Split, device: torch.device) -> int:
-    """Bytes the generated line kernel of a zero-filled convolution keeps
-    between its passes, whatever the number of entries: the volume after
-    the pass along the first axis and, in 3-D, a quarter of the one after
-    the second (lines.cuh, ``slabs()``), as ``_cost.between`` counts them.
-    On the CPU the inner axes go a plane at a time, one a thread
-    (``pass_planes``)."""
+    """Bytes the one line kernel of a split keeps between its passes, whatever
+    the number of entries."""
     if not split.zero_filled:
         plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
         folds = [f for f in plain if type(f).__name__ == "Fold"]
         if folds and device.type == "cpu":
-            return _fold_volumes(folds)
+            spans = [(f.ishape, f.axis, f.axis + f.onto.shape[-1]) for f in folds]
+            planes = tuple(shape[a:b] for shape, a, b in spans)
+            inside = any(b == len(shape) for shape, _, b in spans)
+            return extension().fold_volumes(planes, inside, torch.get_num_threads())
         from ._counts import callback_volumes
 
         return callback_volumes(_product(split.core))
-    ops = (f.op if isinstance(f, _Adjoint) else f for f in split.core)
-    fill = next(f for f in ops if getattr(f, "corner", False))
-    small, big = fill.ishape, fill.oshape
-    if device.type == "cuda":
-        from ._cost import between
-
-        return between(small[1:], big[1:])
-    ndim = sum(1 for a, b in zip(small[1:], big[1:], strict=True) if a != b)
-    lead = math.prod(big[1 : len(big) - ndim])
-    n, long = small[len(small) - ndim :], big[len(big) - ndim :]
-    if ndim == 0:
-        # Every axis taken by parity (eight units in 3-D): nothing is
-        # zero-filled, and the passes run in place in one volume.
-        return 8 * math.prod(big[1:])
-    held = long[0] * math.prod(n[1:])
-    threads, held_each = torch.get_num_threads(), held
-    held += threads * math.prod(long[1:])
-    if ndim == len(n) == 2:
-        # Each thread has whole images, and a sum of its own, while they fit
-        # its cache (lines.cuh, ``planes_apart``).
-        if 8 * lead * held_each <= _OWN:
-            held += (threads - 1) * (held_each + math.prod(n))
-    return 8 * lead * held
+    return split.cut.volumes(device.type == "cuda", torch.get_num_threads())
 
 
 def _walks(split: Split, device, host, input_on_host: bool) -> bool:

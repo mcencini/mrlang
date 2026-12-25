@@ -5,6 +5,13 @@ import mrlang as mr
 import pytest
 import torch
 
+
+@pytest.fixture(autouse=True)
+def single_precision(monkeypatch):
+    """Two ways to one image are compared to more digits than halves have."""
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+
+
 P = mr.priors
 FRAMES = 3
 
@@ -109,3 +116,50 @@ def test_the_gradient_of_the_maps_sees_every_image(name):
         out = solve(b) if stacked else torch.stack([solve(one) for one in b])
         grads.append(torch.autograd.grad((out * x.conj()).real.sum(), maps)[0])
     assert _far(*grads) < 1e-4
+
+
+TIED = {
+    "groups over the frames": P.L1(0.05, joint_axes=(0,)),
+    "differences between the frames": P.TotalVariation((0, -1), 0.05),
+    "the same, from the back": P.TotalVariation((-4, -1), 0.05),
+}
+
+
+@pytest.mark.parametrize("name", TIED)
+def test_a_prior_over_the_frames_sees_all_of_them(name):
+    A, _, b = _problem()
+    assert mr._places.images(A.N, [TIED[name]], b) is None
+    how = {"rho": 0.5, "iters": 10, "cg_iters": 30}
+    got = mr.admm(A.N, b, TIED[name], **how)
+    want = mr.admm(lambda x: torch.stack([A.N(v) for v in x]), b, TIED[name], **how)
+    assert _far(got, want) < 1e-4
+    alone = torch.stack([mr.admm(A.N, v, P.L1(0.05), **how) for v in b])
+    assert _far(got, alone) > 1e-3
+
+
+@pytest.mark.parametrize("places", ["0", "3"])
+@pytest.mark.parametrize("solver", ["cg", "fista", "admm"])
+def test_the_frames_share_the_maps(solver, places, monkeypatch):
+    """A few places at a time or all: the images, starts and random shifts of
+    every frame are those of its own solve."""
+    A, x, b = _problem("regular")
+    monkeypatch.setenv("MRLANG_PLACES", places)
+
+    def solve(b, x0):
+        if solver == "cg":
+            return mr.cg(A.N, b, lam=0.05, x0=x0, iters=7)
+        prior = P.Wavelet((-3, -2), 0.02)
+        if solver == "fista":
+            return mr.fista(A.N, b, prior, x0=x0, step=0.9, iters=7, tol=1e-9)
+        return mr.admm(A.N, b, prior, x0=x0, rho=0.5, iters=4, cg_iters=5)
+
+    filled = []
+    fill = mr._layout.Flat.fill
+    monkeypatch.setattr(
+        mr._layout.Flat, "fill", lambda *a: (filled.append(a[2]), fill(*a))[1]
+    )
+    got = solve(b, 0.5 * x)
+    # 12 places, 3 at a time, once for all the frames; PyTorch records by default.
+    assert len(filled) == (4 if places == "3" else 0)
+    want = torch.stack([solve(one, 0.5 * at) for one, at in zip(b, x, strict=True)])
+    assert _far(got, want) < 1e-5

@@ -32,7 +32,34 @@ constexpr int64_t PART = 1 << 13; // entries
 /// PART the scalars of conjugate gradients were 1e-6 off, which a badly
 /// conditioned system (unknown coils on a full 3-D grid) turned into 20 % of x.
 constexpr int64_t EXACT = 1 << 8;
-constexpr int64_t RUN = 512;      // groups shrunk at a time
+constexpr int64_t RUN = 512; // groups shrunk at a time
+
+/// f(i, s) for the entries [from, to), as vector code, and what it adds to s on top
+/// of `sums`, of which there are `Out`.  Each has a variable of its own: GCC makes
+/// no vector code of a loop that reduces an array, where the entries' arrays could
+/// overlap for all it knows.
+template <int Out, class F>
+inline __attribute__((always_inline)) void entries(int64_t from, int64_t to, double *sums, F f) {
+  static_assert(Out <= 3);
+  if constexpr (Out == 0) {
+#pragma omp simd
+    for (int64_t i = from; i < to; ++i)
+      f(i, nullptr);
+  } else {
+    real a = 0, b = 0, c = 0;
+#pragma omp simd reduction(+ : a, b, c)
+    for (int64_t i = from; i < to; ++i) {
+      real s[3] = {};
+      f(i, s);
+      a += s[0];
+      b += s[1];
+      c += s[2];
+    }
+    const double all[3] = {a, b, c};
+    for (int o = 0; o < Out; ++o)
+      sums[o] += all[o];
+  }
+}
 
 struct Cpu : Passes<Cpu> {
   int threads;
@@ -114,12 +141,7 @@ struct Cpu : Passes<Cpu> {
         constexpr int64_t STEP = P::Out > 0 ? EXACT : PART;
         for (int64_t from = first; from < first + count; from += STEP) {
           const int64_t end = std::min(first + count, from + STEP);
-          real s[P::Out + 1] = {};
-#pragma omp simd reduction(+ : s)
-          for (int64_t i = from; i < end; ++i)
-            mine(i, s);
-          for (int o = 0; o < P::Out; ++o)
-            sums[o] += s[o];
+          entries<P::Out>(from, end, sums, [&](int64_t i, real *s) { mine(i, s); });
         }
       });
     };
@@ -156,12 +178,7 @@ struct Cpu : Passes<Cpu> {
       constexpr int64_t STEP = P::Out > 0 ? EXACT : PART;
       for (int64_t from = k * PART; from < end; from += STEP) {
         const int64_t to = std::min(end, from + STEP);
-        real s[P::Out + 1] = {};
-#pragma omp simd reduction(+ : s)
-        for (int64_t i = from; i < to; ++i)
-          mine(i, s);
-        for (int o = 0; o < P::Out; ++o)
-          total[o] += s[o];
+        entries<P::Out>(from, to, total, [&](int64_t i, real *s) { mine(i, s); });
       }
     }
     for (int o = 0; o < P::Out; ++o)
@@ -270,8 +287,8 @@ struct Cpu : Passes<Cpu> {
 #pragma omp parallel for num_threads(threads) schedule(static) reduction(| : bad)
     for (int64_t t = 0; t < (places + few - 1) / few; ++t)
       for (int64_t p = t * few; p < std::min(places, (t + 1) * few); ++p)
-        bad |= !place(s, p, static_cast<const cx *>(in) + p * each,
-                      static_cast<cx *>(out) + p * each);
+        bad |=
+            !place(s, p, static_cast<const cx *>(in) + p * each, static_cast<cx *>(out) + p * each);
     return bad;
   }
 
@@ -373,8 +390,7 @@ struct Cpu : Passes<Cpu> {
     const int64_t parts = (n + PART - 1) / PART;
 #pragma omp parallel for num_threads(threads) schedule(static) if (parts > 1)
     for (int64_t k = 0; k < parts; ++k)
-      std::memset(static_cast<cx *>(out) + k * PART, 0,
-                  std::min(PART, n - k * PART) * sizeof(cx));
+      std::memset(static_cast<cx *>(out) + k * PART, 0, std::min(PART, n - k * PART) * sizeof(cx));
   }
 
   // --- soft thresholding --------------------------------------------------------------
@@ -460,7 +476,7 @@ struct Cpu : Passes<Cpu> {
     for (int k = 0; k < rank; ++k)
       if (joined(k))
         from[k] = 0, to[k] = 1; // walked by `joint`
-    if (q.corner.size[0] == 0) // all of it
+    if (q.corner.size[0] == 0)  // all of it
       return box(from, to);
     if (!q.corner.outside) {
       for (int k = 0; k < rank; ++k)
@@ -640,7 +656,7 @@ struct Cpu : Passes<Cpu> {
   }
 
   /// f(entry, c) for the shrinkage (1 - c) w of w by t.
-  template <class F> void shrunk(const cx *w, double t, const Layout &l, F f) {
+  template <class W, class F> void shrunk(W w, double t, const Layout &l, F f) {
     const real tf = static_cast<real>(t);
     walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
       real m[RUN] = {};
@@ -661,8 +677,7 @@ struct Cpu : Passes<Cpu> {
 
   /// f(entry, {m, e}) for the derivative m w + e p of the shrinkage by t at p,
   /// applied to w: that of `tangent` with nothing written.
-  template <class F>
-  void leaning(const cx *w, const cx *p, double t, const Layout &l, F f) {
+  template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
     flush();
     const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
@@ -695,7 +710,8 @@ struct Cpu : Passes<Cpu> {
   /// calling thread; returns their sum.  Along a row of the innermost
   /// differentiated axis the neighbours stay at the same distance, but for the
   /// first and the last entry of that axis.
-  template <class P> static double stretch(const P &pass, const Grid &grid, int64_t lo, int64_t hi) {
+  template <class P>
+  static double stretch(const P &pass, const Grid &grid, int64_t lo, int64_t hi) {
     constexpr int D = P::Rank;
     const int64_t inner = grid.stride[D - 1], last = grid.size[D - 1], row = inner * last;
     double total = 0;
@@ -707,11 +723,8 @@ struct Cpu : Passes<Cpu> {
       for (int k = 0; k < D; ++k)
         beside.set(k, i / grid.stride[k] % grid.size[k], grid);
       const P mine = pass;
-      real s[P::Out + 1] = {};
-#pragma omp simd reduction(+ : s)
-      for (int64_t j = i; j < end; ++j)
-        mine(j, beside, s);
-      total += s[0];
+      const Near<D> known = beside; // unlike `beside`, never passed on by address
+      entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
     }
     return total;
   }
@@ -732,8 +745,7 @@ struct Cpu : Passes<Cpu> {
   int low_rank(void *f, void *z, int rank, const int64_t *table, double t, void *room) {
     flush();
     using Fn = const char *(*)(void *, int, const int64_t *, float, void *, int);
-    return reinterpret_cast<Fn>(f)(z, rank, table, static_cast<float>(t), room, threads) !=
-           nullptr;
+    return reinterpret_cast<Fn>(f)(z, rank, table, static_cast<float>(t), room, threads) != nullptr;
   }
 
   /// A card's way to do a level (cuda/wavelet.cu).  Here the steps join the trips.
@@ -774,8 +786,8 @@ struct Cpu : Passes<Cpu> {
       }
       return taps == 2 || taps == 4 || taps == 8 || taps == 10 ? 0 : 1;
     }
-    return reinterpret_cast<Fn>(f)(c, rank, stride, steps, count, filters, taps, mode,
-                                   threads) != nullptr;
+    return reinterpret_cast<Fn>(f)(c, rank, stride, steps, count, filters, taps, mode, threads) !=
+           nullptr;
   }
 
   /// out[(i + sign shift) mod shape] = in[i], for arrays whose last axis is
@@ -811,8 +823,8 @@ struct Cpu : Passes<Cpu> {
       return;
     }
     flush();
-#pragma omp parallel for num_threads(threads) schedule(static)                                      \
-    if (rows * shape[rank - 1] > 2 * PART)
+#pragma omp parallel for num_threads(threads)                                                      \
+    schedule(static) if (rows * shape[rank - 1] > 2 * PART)
     for (int64_t row = 0; row < rows; ++row)
       rolled(in, from, out, into, rank, shape, shift, sign, shape, 0, 0, row);
   }
@@ -892,9 +904,8 @@ EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol
 }
 
 EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void *w, int64_t n,
-                            int wide,
-                            double beta1, double beta2, double step, double eps, int64_t t,
-                            int threads) {
+                            int wide, double beta1, double beta2, double step, double eps,
+                            int64_t t, int threads) {
   Cpu c{threads};
   if (wide)
     c.run(adam<double>(x, m, v, g, w, beta1, beta2, step, eps, t), n, {}, {}, false);
@@ -925,4 +936,10 @@ EXPORT int64_t mrlang_cpu_gauss_newton(Newton *f, int threads) {
 EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   Cpu v{threads};
   return layers(v, *f);
+}
+
+/// See `mix`.  1: they moved by less than `tol`.
+EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
+  Cpu v{threads};
+  return mix(v, *m, now, before, tol);
 }

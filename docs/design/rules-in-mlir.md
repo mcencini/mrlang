@@ -81,25 +81,33 @@ What it still takes, not measured here:
 | normal of ramp resampling as one matrix, of motion by shots as one pass | `OwnNormal`; inside an encoding with its samples on the ramps the two matrices are one now, 256 x 256 with 12 coils and 320 samples 26 to 12 ms on two cores, 325 and 319 MiB | done |
 | normal of an operator over several cards: a sum of the parts' normals | `OwnNormal`; `_distributed._normal` asks each part for its own | done |
 | a volume as planes, for the axis order of a solve and for places solved apart | `NormalRules.cpp` (`VolumeIntoPlanes`, on `mri.flat`); `_layout._alike` reads the pattern where nothing says it is alike, `_layout.Flat` holds the arrays; whether it pays stays with the planner | done |
+| frames, phases, contrasts solved one after another | `NormalRules.cpp` (`ProductIntoItems`, on `mri.items`); `_items._less` makes the factors of one of them | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
-| a run of factors a kernel exists for | `_apply._plan` | split by the passes `rules.h` finds, then the catalog |
+| a run of factors a kernel exists for | `_apply._plan` | the longest from the first factor on, as now: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
 | what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |
 
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
 they pick among what the rules offer.
 
-| Choice | Where today |
-| --- | --- |
-| schedule of the convolution, slots, units | `_schedules.py`, `NUFFT._scheduled`, `_panels`, `_divides` |
-| plain kernel, line kernel, callbacks | `_choices.py`, `_counts.py`, `_wisdom.py` |
-| slabs, streams, what stays on the host | `_stream.choose` |
-| items or segments together | `_choices.together`, `SEGMENTS_FROM`, `SEGMENTS_TOGETHER` |
-| axis order, copied or scattered maps, transform lengths | `_cost.py` |
-| signal model inside the kernel or apart | `_apply._model_apart` |
-| folds of the function's own gridding | `_nufft._folds`, `_slots`, `_narrow` |
+The planner is plain C++17 on sizes, in `runtime/common/`, without Python, MLIR or
+arrays. The `call` library holds it for Python (`runtime/python/planner.h`), and a
+planner of a whole step (`whole-step.md`) can call it directly. The Python modules
+named here describe an operator to it, ask, and keep what needs torch: timing the
+machine, trials, wisdom.
 
-These work, are fitted and tested; moving them gains nothing until the rules they
-serve are out of Python. They come second.
+| Choice | Header | Asked by |
+| --- | --- | --- |
+| bytes a schedule holds, axis order, copied or scattered maps, transform lengths, folds, slots and units of a function, segments together, signal model apart | `cost.h` | `_cost.py`, `_nufft.py`, `_encodings.py`, `_apply.py` |
+| slabs, streams, what stays on the host | `slabs.h` | `_stream.py` |
+| passes of an operator over memory | `counts.h` | `_counts.py` |
+| their seconds on a card, on a processor | `card.h`, `host.h` | `_choices.py`, `_host.py` |
+| machines known by name, fitted numbers, which ways a trial compares | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
+| schedule of the convolution, slots, units | `schedules.h` | `_schedules.py` |
+| images side by side in one kernel or one by one | asks the headers above twice and may time both | `_choices.together` |
+
+Every header was compared with the Python it replaces before that was deleted: random
+operators, the recorded timings of both machines, random budgets and patterns. Choices
+are the same everywhere; seconds agree to 15 digits.
 
 **Stays in Python.** The classes a user writes; `TorchOp`, autograd and
 `torch.func`; facts read off tensors (`_basis_is_real`, `_whole_axes`, `_stack`'s
@@ -137,7 +145,7 @@ gap marked "?" has never been measured.
    user puts together by hand is not asked about yet (`_Block._normal`).
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.  Done.
-5. Labels: slabs, readout, axis order, where a product is split into kernels.
+5. Labels: slabs, readout, axis order.
    Then the planner in C++.
 6. The small ones: ramp, motion, several cards.  Done.
 7. Handmade kernels one by one, pairs first.

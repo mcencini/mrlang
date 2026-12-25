@@ -20,6 +20,7 @@ operator is made of, in forward mode, and for real arrays.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import dataclasses
 import math
@@ -144,6 +145,20 @@ class LinearSolve:
         return f"LinearSolve(iters={self.iters}, tol={self.tol:g})"
 
 
+_WITHIN = contextvars.ContextVar("mrlang_solves_within", default=0.0)
+
+
+@contextlib.contextmanager
+def within(tol: float):
+    """Linear solves in here stop at ``tol``, where their own tolerance is tighter:
+    for who knows that fewer digits are enough this time."""
+    token = _WITHIN.set(float(tol))
+    try:
+        yield
+    finally:
+        _WITHIN.reset(token)
+
+
 # --- with PyTorch ---------------------------------------------------------------------
 
 
@@ -222,6 +237,11 @@ class Plain:
             out = out - rho * (x if g is None else g.N(x))
         return out.detach()
 
+    def moved(self, change, whole) -> None:
+        """Adds the norms of ``change``, terms as for ``sum``, and of the array
+        ``whole`` to how far the step went, for who runs steps until they stop.
+        Kept from ``Native`` alone, and where that was asked for."""
+
     def finish(self, made):
         """The arrays of what a step made."""
         return made
@@ -251,6 +271,9 @@ class Native:
         self.gone: set[int] = set()
         #: Whether what it returns goes to a next step alone, gradients alike.
         self.inner = False
+        #: The squares of ``moved``, the change's and the whole's, added; None:
+        #: nobody asks.
+        self.far: list[float] | None = None
         self._begin()
 
     def _begin(self) -> None:
@@ -403,8 +426,8 @@ class Native:
     def solve(self, b, rho, linear: LinearSolve, start=None):
         ops = self._normal, *linear.operators
         if any(self._apart(op, b.shape) for op in ops):
-            b = self.materialize(b)
-            start = None if start is None else self.materialize(start)
+            b = self._early(b)
+            start = None if start is None else self._early(start)
             return Plain(self._normal).solve(b, rho, linear, start)
         source, what = [(*ONE, self._in(b))], self._what(linear, linear.key())
         out = self._add(SOLVE, source, b.shape, what=what, t=self._scalar(rho))
@@ -415,8 +438,8 @@ class Native:
     def resume(self, b, terms, rho, linear: LinearSolve, start, e):
         ops = self._normal, *linear.operators
         if any(self._apart(op, b.shape) for op in ops):
-            terms = [(c, self.materialize(v)) for c, v in terms]
-            start = self.materialize(start)
+            terms = [(c, self._early(v)) for c, v in terms]
+            start = self._early(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
         if isinstance(e, torch.Tensor) and e.requires_grad:
             e = e.detach()
@@ -426,6 +449,12 @@ class Native:
         return x, self.sum((1.0, left), *((_less(c), v) for c, v in terms))
 
     # --- running --------------------------------------------------------------------
+
+    def moved(self, change, whole) -> None:
+        if self.far is None or torch.is_grad_enabled():
+            return
+        for i, v in enumerate((self.sum(*change), whole)):
+            self.step.measure(self._in(v), i)
 
     def finish(self, made):
         """The arrays of what a step made: in dictionaries, tuples, or alone."""
@@ -440,6 +469,15 @@ class Native:
         if v.tensor is None:
             self._run([w for r in self.pending if (w := r()) is not None])
         return v.tensor
+
+    def _early(self, v) -> torch.Tensor:
+        """``materialize`` in the middle of a step that goes on to read its arrays: the
+        list so far may not write into those of the step before."""
+        spent, self.spent = self.spent, set()
+        try:
+            return self.materialize(v)
+        finally:
+            self.spent = spent
 
     def _plan(self, outputs, learned) -> Plan:
         """The plan of what was described: one there is, or a new one."""
@@ -488,7 +526,9 @@ class Native:
             how = plan, needs, spent, self.inner, values
             made = _Step.apply(*how, given, *self.inputs)
         else:
-            made, _ = plan.forward(None, values, self.inputs, spent)
+            made, _, numbers = plan.forward(None, values, self.inputs, spent)
+            for i, number in enumerate(numbers):
+                self.far[i] += number
         found = dict(zip(unique, made, strict=True))
         for v in wanted:
             v.tensor = found[v.at]
@@ -704,7 +744,7 @@ class _Step(torch.autograd.Function):
         ctx.owned = owned
         ctx.plan, ctx.needs, ctx.values = plan, needs, values
         ctx.device = None if given is None else given.device
-        made, saved = plan.forward(needs, values, inputs, spent)
+        made, saved, _ = plan.forward(needs, values, inputs, spent)
         ctx.aside, ctx.early = [_stream.aside(t) for t in saved], None
         stay = zip(saved, ctx.aside, strict=True)
         ctx.save_for_backward(*(t if away is None else None for t, away in stay))
@@ -766,44 +806,49 @@ def _ahead(node) -> None:
             node.early[i] = coming
 
 
-def iterated(made, begin, source, grads, start, iters: int, tol: float):
-    """The gradients ``h`` of the arrays ``begin`` of a step that made ``made`` of
-    them, after ``h = J^T (g + h)`` until they move by less than ``tol``, and how often
-    that was: in C++, from the values ``start``.  A gradient ``g`` can be None, and so
-    can ``start`` for an array that takes no part.  None where the step is not one list,
-    or memory is short."""
-    moving = [i for i, h in enumerate(start) if h is not None]
-    # An image is given a gradient, but is itself only where the next solve starts.
-    given = [
-        i
-        for i, t in enumerate(made)
-        if i in moving or (grads[i] is not None and t.requires_grad)
-    ]
-    nodes = {made[i].grad_fn for i in given}
+def one_list(made, begin):
+    """The node of the one list that made an array of ``begin`` ones, all these but
+    for what has no gradient (None); ``made`` and ``begin`` are gradient edges.  None
+    where there are several, or PyTorch ran a part."""
+    nodes = {e.node for e in made if e is not None}
     node = nodes.pop() if len(nodes) == 1 else None
     if not isinstance(getattr(node, "plan", None), Plan):
         return None
-    first, plan = begin[0].grad_fn, node.plan
+    reads = {f for f, _ in node.next_functions[-len(node.needs) :]}
+    return node if begin[0].node in reads else None
+
+
+def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=None):
+    """The sum ``total`` with ``J^T d`` of a step, ``J^T J^T d``, ... added, for its
+    last ``term`` ``d``, until one is less than ``tol`` of it, and how many that were:
+    in C++.  The step made ``made`` of ``begin``: gradient edges, so that the arrays
+    need not live, and None for an array without a gradient.  ``term`` is None for one
+    that takes no part.  The arrays are written into.  None where the step is not one
+    list, or memory is short: then they are not.
+
+    ``mixing(arrays)`` is what mixes the terms' sum ``v = d + J^T v`` instead."""
+    moving = [i for i, d in enumerate(term) if d is not None]
+    node = one_list(made, begin)
+    if node is None or not moving or any(made[i] is None for i in moving):
+        return None
+    first, plan = begin[0].node, node.plan
     # By input of the list: which of ``begin`` it is.
     inputs = [
         at if f is first and at in moving else None
         for f, at in node.next_functions[-len(node.needs) :]
     ]
-    if sorted(i for i in inputs if i is not None) != moving:
+    order = [i for i in inputs if i is not None]
+    if sorted(order) != moving:
         return None
     for (f, _), i in zip(node.next_functions[-len(node.needs) :], inputs, strict=True):
         # What else has a gradient is learned or the data's, given as ``source``: not
         # what a network made of the arrays on the way.
         if i is None and f not in (None, first, source) and not hasattr(f, "variable"):
             return None
-    after = tuple(made[i].output_nr for i in inputs if i is not None)
-    given.sort(key=lambda i: made[i].output_nr)
-    order = [i for i in given if i in moving]
-    outputs = {made[i].output_nr for i in given}
-    if len(outputs) != len(given):
+    after = tuple(made[i].output_nr for i in order)
+    if len(set(after)) != len(after):
         return None
-    outputs = tuple(i in outputs for i in range(plan.outputs))
-    how = node.needs, tuple(i is not None for i in inputs), after, outputs
+    how = node.needs, tuple(i is not None for i in inputs), after, mixing is not None
     if how not in plan._repeated:
         try:
             run, wants = plan.step.adjoint(*how)
@@ -813,18 +858,31 @@ def iterated(made, begin, source, grads, start, iters: int, tol: float):
     run, wants = plan._repeated[how]
     saved = _back(node)
     inputs = [saved[k] for k in wants]
-    inputs += [
-        torch.zeros_like(made[i]) if grads[i] is None else grads[i] for i in given
-    ]
-    inputs += [start[i].clone(memory_format=torch.contiguous_format) for i in order]
+    sorts = sorted(moving, key=lambda i: made[i].output_nr)
+    if mixing is not None:
+        first = len(inputs)
+        state = [first + sorts.index(i) for i in order]
+        inputs += [term[i].clone() for i in sorts] + [term[i] for i in order]
+        mixed = mixing([term[i] for i in order])
+        found = run.repeat(inputs, state, [node.values], iters, tol, mixing=mixed)
+        if found is None:
+            return None
+        total = list(total)
+        for i, v in zip(order, found[0], strict=True):  # d is in both
+            total[i] = v.add_(total[i]).sub_(term[i])
+        return total, found[1]
+    inputs += [term[i] for i in sorts]
+    inputs += [total[i] for i in order]
     state = range(len(inputs) - len(order), len(inputs))
-    found = run.repeat(inputs, state, [node.values], iters, tol)
+    others = [t for i, t in enumerate(total) if t is not None and i not in moving]
+    beside = sum(float(torch.linalg.vector_norm(t)) ** 2 for t in others)
+    found = run.repeat(inputs, state, [node.values], iters, tol, beside)
     if found is None:
         return None
-    out: list = [None] * len(start)
+    total = list(total)
     for i, h in zip(order, found[0], strict=True):
-        out[i] = h
-    return out, found[1]
+        total[i] = h
+    return total, found[1]
 
 
 class Plan:
@@ -871,29 +929,33 @@ class Plan:
         return None
 
     def forward(self, needs, values, inputs, spent=()):
-        """The outputs, and the arrays the transpose reads for the inputs that
-        ``needs`` a gradient; none without.  Inputs that are ``spent`` lose their
-        values."""
+        """The outputs, the arrays the transpose reads for the inputs that ``needs``
+        a gradient, none without, and the numbers that were to be measured.  Inputs
+        that are ``spent`` lose their values."""
         saved = () if needs is None else self.step.saved(needs)
         spent = spent if any(spent) else self.none
         if (saved, spent) not in self._forward:
             made = Compiled(self, self.step.forward(needs, spent))
             self._forward[saved, spent] = made
-        made = self._forward[saved, spent].run(values, inputs)
-        return made[: self.outputs], made[self.outputs :]
+        run = self._forward[saved, spent]
+        made = run.run(values, inputs)
+        return made[: self.outputs], made[self.outputs :], run.list.gradients()
 
-    def repeat(self, state, constants, values, count: int, still: float = 0.0):
+    def repeat(self, state, constants, values, count: int, still=0.0, mixed=None):
         """The arrays ``state`` after ``count`` steps, each from what the last one
         made, and how many it took until they moved by less than ``still`` of their
         norm.  Their memory is used.  ``values`` are the scalars of every step, the
-        last ones for all that follow.  None where the memory is short."""
-        tested = still > 0
-        if tested not in self._repeated:
-            made = self.step.repeated(tuple(range(len(state))), tested)
-            self._repeated[tested] = Compiled(self, made)
-        inputs = *state, *constants
-        some = range(len(state))
-        return self._repeated[tested].repeat(inputs, some, values, count, still)
+        last ones for all that follow.  ``mixed``: a ``_native.Mixing``, and which of
+        the arrays it is for.  None where the memory is short."""
+        mixing, which = mixed or (None, ())
+        how = still > 0 if mixing is None else which
+        if how not in self._repeated:
+            made = self.step.repeated(tuple(range(len(state))), still > 0, which)
+            self._repeated[how] = Compiled(self, made)
+        inputs, some = (*state, *constants), range(len(state))
+        return self._repeated[how].repeat(
+            inputs, some, values, count, still, mixing=mixing
+        )
 
     def backward(self, needs, given, values, saved, grads, spent=(), fresh=False):
         """The gradients of the learned scalars and of the inputs.  ``fresh``:
@@ -1017,7 +1079,7 @@ class Compiled:
             return self._run(values, list(inputs))
 
     def _set(self, values) -> None:
-        rho, linear = self.list.set(values), self.linear
+        rho, linear = self.list.set(values, _WITHIN.get()), self.linear
         if linear is not None and linear.precond is not None:
             linear.precond.set(rho, rho * linear.identities)
 
@@ -1049,16 +1111,20 @@ class Compiled:
             finally:
                 pool.buffers, pool.error = empty, None
 
-    def repeat(self, inputs, state, values, count: int, still: float):
+    def repeat(
+        self, inputs, state, values, count: int, still: float, beside=0.0, mixing=None
+    ):
         """See ``Plan.repeat``: the ``inputs`` of the list, of which those numbered
-        ``state`` are the last turn's arrays."""
+        ``state`` are the last turn's arrays.  ``beside``: the square of the norm of
+        what else belongs to them where the list measures how far it goes."""
         sizes = [math.prod(self.cells[self.inputs[k]]) for k in self.idle]
         sizes = [size / max(self.like.numel(), 1) for size in sizes]
         if sizes and _stream.apart(self.like, self.vectors, self.device, sizes):
             return None
         with self._one:
             self._set(values[0])
-            self.list.turns(tuple(values), count, still)
+            within, mix = _WITHIN.get(), None if mixing is None else mixing.address
+            self.list.turns(tuple(values), count, still, within, beside, mix)
             given = dict(zip(self.inputs, inputs, strict=True))
             pool = self.pool
             with self._arrays(given):

@@ -41,6 +41,15 @@ class Arrays:
             out += [v] if size is None else v
         return out
 
+    def leading(self, block) -> tuple:
+        """Which of them the others follow from: these are that step's own."""
+        follow = getattr(block, "_follow", ())
+        return tuple(
+            name not in follow
+            for name, size in self.sizes.items()
+            for _ in range(1 if size is None else size)
+        )
+
     def put(self, state, arrays):
         """``state`` with these instead."""
         left = iter(arrays)
@@ -84,7 +93,7 @@ class _Same:
     end: object = None  # the state behind them, but for the arrays
 
 
-def _described(block, state, normal, count: int, arrays: Arrays) -> list[_Same]:
+def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list[_Same]:
     shapes = [t.shape for t in arrays.of(state)]
     found: list[_Same] = []
     # A step that is the same map as the last, of a state with the same settings.
@@ -93,6 +102,7 @@ def _described(block, state, normal, count: int, arrays: Arrays) -> list[_Same]:
     tuned = getattr(getattr(state, "linear", None), "precond", None) is not None
     for k in range(count):
         t = _tape.Turn(normal, state.b, state.plans, shapes)
+        t.far = [] if tested else None  # by the step's own measure, if it has one
         before = arrays.put(state, t.state)
         made = block(k).iterate(t, before)
         if "k" not in made and hasattr(state, "k"):
@@ -127,11 +137,14 @@ def learns(block, normal, *arrays) -> bool:
     )
 
 
-def run(block, state, normal, count: int, *, theirs=(), still: float = 0.0):
+def run(
+    block, state, normal, count: int, *, theirs=(), still: float = 0.0, mixing=None
+):
     """``count`` steps from ``state``, or until one moves it by less than ``still``
     of its norm: the state, how many were done, and whether it was still.  Fewer
     are where PyTorch has to run a part of them.  ``block(k)`` is that of step
-    ``k``, and the arrays ``theirs`` are not written into."""
+    ``k``, and the arrays ``theirs`` are not written into.  ``mixing(arrays)`` gives a
+    ``_native.Mixing`` for those that all others of the state follow from."""
     nothing = state, 0, False
     kinds = {id(b): b for b in map(block, range(count))}.values()
     if count < 2 or not isinstance(normal, LinearOperator) or live(normal):
@@ -143,8 +156,11 @@ def run(block, state, normal, count: int, *, theirs=(), still: float = 0.0):
     arrays, done = Arrays(state), 0
     with torch.no_grad():
         try:
-            steps = _described(block, state, normal, count, arrays)
+            tested = still > 0 and mixing is None
+            steps = _described(block, state, normal, count, arrays, tested)
         except _tape.Interrupted:
+            return nothing
+        if mixing is not None and len(steps) != 1:
             return nothing
         given = (state.b, *theirs)
         seen = {_memory(t) for t in given if isinstance(t, torch.Tensor)}
@@ -154,9 +170,16 @@ def run(block, state, normal, count: int, *, theirs=(), still: float = 0.0):
             seen.add(_memory(t))
         del t
         state = arrays.put(state, own)
+        mixed = None
+        if mixing is not None:
+            which = arrays.leading(block(0))
+            some = [t for t, lead in zip(own, which, strict=True) if lead]
+            mixed = mixing(some), which
         while steps:
             some = steps.pop(0)
-            made = some.plan.repeat(own, some.constants, some.values, some.count, still)
+            made = some.plan.repeat(
+                own, some.constants, some.values, some.count, still, mixed
+            )
             if made is None:
                 break
             own, turns = made

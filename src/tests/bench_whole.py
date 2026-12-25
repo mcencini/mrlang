@@ -3,12 +3,17 @@ encodings' solves and the denoiser take forward and backward, and what is held t
 
     python src/tests/bench_whole.py [cpu|cuda] [shape=96x96x96] [enc=cartesian|radial]
         [coils=6] [rank=4] [maps=24] [iters=4] [cg=10] [patch=32] [batch=N] [memory=8G]
-        [card=8G] [repeats=2] [summary=1]
+        [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
+        [how=unrolled|deq|pnp] [anderson=0] [net=unet|drunet|wcrr]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
 cube.  ``maps=24`` gives the coils as k-space kernels of that size, ``maps=0`` whole
-maps.  The network is ``mr.nets.UNet`` on all coefficients together, in bfloat16.
+maps.  The network is ``mr.nets.UNet`` on all coefficients together, in bfloat16, or
+``DRUNet`` or the published ``WCRR`` on each by itself.
+
+``how=deq``: ``mr.FixedPoint``, ``iters`` steps forward and as many backward, whatever
+they still move; ``how=pnp``: ``mr.admm`` with the network as its prior, no gradient.
 
 Memory is above what was in use before the step, so without the operator, ``b`` and
 the network; what these take is printed.  An image is all coefficients.
@@ -29,7 +34,7 @@ import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_iteration import CARD, MIB, Meter  # noqa: E402
 from bench_tolerance import problem  # noqa: E402
-from mrlang import _denoiser, _native, _runtime  # noqa: E402
+from mrlang import _denoiser, _native, _runtime, _schedules  # noqa: E402
 from mrlang._stream import _bytes  # noqa: E402
 
 device = "cuda" if CARD else "cpu"
@@ -100,6 +105,34 @@ class Stages:
         return timed
 
 
+def asked_for(label: str) -> None:
+    """The normal operator's schedule of that label (``_schedules.Schedule``), whatever
+    the memory rule says, so that schedules can be timed under one budget."""
+    ours = _schedules.best
+
+    def best(found, budget):
+        print(f"budget {budget / MIB:.0f} MiB, own choice: {ours(found, budget).label}")
+        return next((s for s in found if s.label == label), None) or ours(found, budget)
+
+    _schedules.best = best
+
+
+def normal(N, x, meter) -> None:
+    """The time and memory of the normal operator alone."""
+    _, held = meter.cut()
+    for _ in range(3):  # the first applications set things up
+        N(x)
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(5):
+        N(x)
+    torch.cuda.synchronize()
+    took = (time.perf_counter() - start) / 5
+    high, _ = meter.cut()
+    beside = f"{high - held:.0f} MiB beside {held:.0f}"
+    print(f"the normal alone: {1e3 * took:.0f} ms, {beside}")
+
+
 def summary(N, meter) -> None:
     """What a card holds before the step: tensors, PyTorch's pool, and the rest."""
     used, pool = torch.cuda.memory_allocated() / MIB, torch.cuda.memory_reserved() / MIB
@@ -118,21 +151,56 @@ def summary(N, meter) -> None:
     print(N.plan(torch.device("cuda", 0)))
 
 
+def network():
+    """The network to train and its prior.  WCRR sees a coefficient at a time, whole."""
+    torch.manual_seed(0)
+    kind = given.get("net", "unet")
+    if kind == "wcrr":
+        net = mr.nets.WCRR.pretrained().to(device).requires_grad_(True)
+        return net, mr.priors.SmoothPrior(net, 1e-3, sigma=0.05)
+    how = {"batch": int(given["batch"])} if "batch" in given else {}
+    how |= {"device": device, "dtype": torch.bfloat16, "randshift": False}
+    if kind == "drunet":  # each coefficient by itself
+        net, how["channels"], level = mr.nets.DRUNet(2).to(device), 0, 0.05
+    else:
+        net, how["channels"], level = mr.nets.UNet(2 * rank).to(device), 1, None
+    D = mr.Denoiser(net, patch, scale=None, **how)
+    return net, mr.priors.ImplicitPrior(D, sigma=level)
+
+
+def paces(prior):
+    return getattr(getattr(prior, "denoiser", None), "_pace", {}).values()
+
+
 def main() -> None:
     rest = None
     if "card" in given:
         whole = torch.cuda.mem_get_info()[1]
         room = whole - _bytes(given["card"])
         rest = torch.empty(room, dtype=torch.uint8, device=device)
+    if "schedule" in given:
+        asked_for(given["schedule"])
     meter = Meter()
+    if CARD:  # not in any other number here
+        ours = meter.base - (0 if rest is None else rest.numel() / MIB)
+        print(f"CUDA's own memory: {ours:.0f} MiB")
     N, b, x = encoding()
-    torch.manual_seed(0)
-    net = mr.nets.UNet(2 * rank).to(device)
-    how = {"batch": int(given["batch"])} if "batch" in given else {}
-    D = mr.Denoiser(net, patch, channels=1, device=device, dtype=torch.bfloat16, randshift=False, scale=None, **how)  # fmt: skip # noqa: E501
-    prior = mr.priors.ImplicitPrior(D)
-    block = mr.ADMMBlock(prior, rho=0.5, alpha=1.0, cg_iters=cg, cg_tol=0.0)
-    model = mr.Unrolled(block, iters, memory=given.get("memory"))
+    net, prior = network()
+    kind = given.get("how", "unrolled")
+    tol = 1e-5 if kind == "deq" else 0.0
+    block = mr.ADMMBlock(prior, rho=0.5, alpha=1.0, cg_iters=cg, cg_tol=tol)
+    if kind == "deq":
+        mix = int(given.get("anderson", 0))
+        model = mr.FixedPoint(block, iters, tol=0.0, backward_tol=1e-3, anderson=mix)
+    elif kind == "pnp":
+
+        def model(N, b):
+            again = dict(rho=0.5, alpha=1.0, iters=iters, cg_iters=cg, cg_tol=0.0)
+            with torch.no_grad():
+                return mr.admm(N, b, prior, **again)
+
+    else:
+        model = mr.Unrolled(block, iters, memory=given.get("memory"))
     image = b.numel() * 8 / MIB
     stages = Stages(meter)
     _native._launch = stages.around(_native._launch, lambda name, *_: f"{name} {way[0]}")  # fmt: skip # noqa: E501
@@ -143,6 +211,7 @@ def main() -> None:
     _, ready = meter.cut()
     if "summary" in given:
         summary(N, meter)
+        normal(N, x, meter)
     way = [""]
     for _ in range(int(given.get("repeats", 2))):
         stages.rows.clear()
@@ -151,13 +220,14 @@ def main() -> None:
         way[0] = "forward"
         loss = (model(N, b) - x).abs().square().sum()
         way[0] = "backward"
-        loss.backward()
+        if loss.requires_grad:
+            loss.backward()
         took = time.perf_counter() - start
         del loss
     meter.stop()
     del rest
     print(f"{given}: an image {image:.0f} MiB; before the step {ready:.0f} MiB; a step {took:.1f} s")  # fmt: skip # noqa: E501
-    print("passes of the denoiser:", *(pace.now for pace in D._pace.values()))
+    print("passes of the denoiser:", *(pace.now for pace in paces(prior)))
     print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
     print("|---|---|---|---|---|")
     for stage, rows in stages.rows.items():

@@ -61,6 +61,18 @@ struct Moved {
   int64_t size;
 };
 
+/// Anderson acceleration: what it keeps of the last `room` turns, in memory of the
+/// caller's.  On a card that may be page-locked host memory: a pass reads it there.
+struct Mixing {
+  static constexpr int MOST = 32;
+  int32_t room, count; // turns, and arrays of each
+  const int64_t *size;
+  void **images, **residuals; // of turn t and array a: [t % room * count + a]
+  int64_t turn;               // so many were mixed
+  double far, whole;          // |what moved|^2 and |the array|^2, of the last one
+  double gram[MOST * MOST];   // of the residuals
+};
+
 struct Layer {
   Op *ops;
   void **buffers;
@@ -69,14 +81,16 @@ struct Layer {
   int64_t iters, check;
   // The list again and again, `turns` times: `next` puts what a turn returns where
   // the following one reads it, and sets that one's coefficients.  It ends when the
-  // arrays move by less than `still` of their norm, for a positive `still`.
+  // arrays `moved` do so by less than `still` of their norm, or when `next` says so.
   int64_t turns; // 0 is once, without `next`
-  void (*next)(void *context, int64_t turn);
+  bool (*next)(void *context, int64_t turn);
   void *context;
   double still;
   const Moved *moved;
   int64_t moved_count;
   int64_t done; // on return, the turns
+  // Or null: then it is the arrays `moved` of the last turns that are mixed.
+  Mixing *mixing;
 };
 
 } // namespace mrlang_solvers

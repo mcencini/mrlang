@@ -604,6 +604,56 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// `F .. C -> items(F, .., C)`: no factor joins the entries along an axis of the
+/// image that lies in front of others.  The first such axis is taken.  Coil maps
+/// that have it are no items but a volume of planes (VolumeIntoPlanes).
+struct ProductIntoItems : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  /// Whether `f` keeps the entries apart along the axis that is the `back`-th
+  /// from the end.
+  static bool apart(Value f, int64_t back) {
+    if (auto adjoint = f.getDefiningOp<AdjointOp>())
+      f = adjoint.getInput();
+    const int64_t in = rankIn(f) - back;
+    if (in < 0 || rankOut(f) < back)
+      return false;
+    if (auto fft = f.getDefiningOp<FFTOp>())
+      return !llvm::is_contained(fft.getAxes(), in);
+    if (auto opaque = f.getDefiningOp<OpaqueOp>()) {
+      auto along = opaque.getAlong();
+      return along && !llvm::is_contained(*along, in);
+    }
+    if (auto matrix = f.getDefiningOp<MixOp>())
+      return matrix.getPacked() && in > int64_t(matrix.getAxis());
+    auto weights = f.getDefiningOp<MultiplyOp>();
+    if (!weights)
+      return false;
+    if (rankIn(f) == rankOut(f))
+      return true;
+    auto type = cast<RankedTensorType>(weights.getWeights().getType());
+    const int64_t at = type.getRank() - back;
+    return at < 0 || type.getDimSize(at) == 1;
+  }
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    auto factors = op.getFactors();
+    if (factors.size() < 3)
+      return failure();
+    const int64_t rank = rankIn(factors.back());
+    if (rankOut(factors.front()) != rank)
+      return failure();
+    for (int64_t axis = 0; axis + 1 < rank; ++axis)
+      if (llvm::all_of(factors,
+                       [&](Value f) { return apart(f, rank - axis); })) {
+        rewriter.replaceOpWithNewOp<ItemsOp>(op, op.getType(), factors, axis);
+        return success();
+      }
+    return failure();
+  }
+};
+
 /// `C^H F^H [M] G -> merged(C, G)`, and the same read from the other end: GRAPPA
 /// between the samples and the coil maps is a convolution, so a product in the
 /// image, and the maps take it in.  `M` is the lattice of kernels that went in
@@ -970,4 +1020,8 @@ void mrlang::mri::populateNormalRules(RewritePatternSet &patterns) {
 
 void mrlang::mri::populatePlaceRules(RewritePatternSet &patterns) {
   patterns.add<VolumeIntoPlanes>(patterns.getContext());
+}
+
+void mrlang::mri::populateItemRules(RewritePatternSet &patterns) {
+  patterns.add<ProductIntoItems>(patterns.getContext());
 }

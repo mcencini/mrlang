@@ -1,15 +1,17 @@
-"""Fit the cost model of src/mrlang/_choices.py to the timings on record, and
-check it on those that were set aside.
+"""Fit the cost model of the planner (runtime/common/card.h, host.h) to the
+timings on record, and check it on those that were set aside.
 
     PYTHONPATH=src python tools/fit_cost.py [--rows] [--held] [--only processors]
+                                            [--write]
 
 ``bench/timings.jsonl`` holds one timing a line (``src/tests/bench_choices.py``
 writes them).  Lines marked ``held`` are not fitted, and only looked at when asked for:
 a formula improved after seeing them needs new ones.  Printed are the numbers
-for ``_choices.REACHED`` (what passes of real operators reach of a machine's
-raw speeds), how far the predictions are off, and what matters: how often the
-way that is predicted fastest is the fastest, and what the others cost in
-time and memory.  Needs scipy.
+for ``CARD_REACHED`` and ``HOST_REACHED`` of runtime/common/machines.h (what passes
+of real operators reach of a machine's raw speeds; ``--write`` puts them there), how
+far the predictions are off, and what matters: how often the way that is
+predicted fastest is the fastest, and what the others cost in time and memory.
+Needs scipy.
 
 Processors (``bench/timings-cpu.jsonl.gz``) are fitted apart, all of them together
 (``_host.py``): each process that
@@ -25,12 +27,16 @@ import argparse
 import functools
 import json
 import math
+import pathlib
+import re
 import statistics
 
 import cost_cases
 import numpy as np
 from mrlang import _choices, _counts, _host, _runtime, _schedules
 from scipy.optimize import least_squares
+
+MACHINES = pathlib.Path(__file__).parents[1] / "runtime/common/machines.h"
 
 NAMES = ("memory", "cache", "library", "apart", "lines", "launch", "products")
 NAMES += ("fast", "folds", "crossing")
@@ -47,7 +53,6 @@ def schedules(r: dict, m) -> list:
     entries = rank * (rank + 1) // 2
     narrow = rank > 1 and 4 * entries * math.prod(long) > 16 << 20
     grid = [min((p for p in OCTET if p >= 2 * k - 1), default=0) for k in n]
-    budget = r["budget_MiB"] << 20 if "budget_MiB" in r else 32 << 30
     return _schedules.found(
         m,
         r["coils"],
@@ -59,10 +64,8 @@ def schedules(r: dict, m) -> list:
         fast=lambda k: rank == 4
         and narrow
         and len(n) == 3
-        and k in (0, 2)
+        and k in (0, 1, 2)
         and {*n[:k], *long[k:]} <= _runtime.FAST_LENGTHS,
-        # What the timed code did: two of them within an eighth of the budget.
-        slots=lambda unit: (2, 1) if unit <= budget // 8 else (1, 2),
         octet_grid=tuple(grid) if len(n) == 3 and all(grid) else None,
     )
 
@@ -74,7 +77,14 @@ def told(r: dict, m) -> float:
         return k * _choices.seconds(q, m)
     name = "lines" if r["variant"] == "units" else r["variant"]
     wanted = name, r.get("splits", 0)
-    return next(s.seconds for s in schedules(r, m) if (s.name, s.splits) == wanted)
+    found = [s for s in schedules(r, m) if (s.name, s.splits) == wanted]
+    if len(found) == 1:
+        return found[0].seconds
+    two, one = sorted(found, key=lambda s: -s.slots)
+    # The code timed first took two within an eighth of the budget.
+    budget = r["budget_MiB"] << 20 if "budget_MiB" in r else 32 << 30
+    slots = r.get("slots", 2 if two.held - one.held <= budget // 8 else 1)
+    return (two if slots == 2 else one).seconds
 
 
 @functools.cache
@@ -232,7 +242,25 @@ def judged_choices(rows: list, known: list, reached: np.ndarray, verbose: bool):
         )
 
 
-def processors(rows: list, verbose: bool, held_too: bool) -> None:
+def kept(table: str, reached: dict, write: bool) -> None:
+    """The numbers of a fit, into a table of machines.h if they are to stay."""
+    reached = {n: float(f"{v:.3g}") for n, v in reached.items()}
+    print(table, reached)
+    if not write:
+        return
+    text = MACHINES.read_text(encoding="utf-8")
+    start = text.index(f" {table}{{")
+    end = text.index("};", start)
+    block = text[start:end]
+    for name, value in reached.items():
+        block, count = re.subn(
+            rf"(/\* {name} \*/) [^,]+,", rf"\g<1> {value:.3g},", block
+        )
+        assert count == 1, name
+    MACHINES.write_text(text[:start] + block + text[end:], encoding="utf-8")
+
+
+def processors(rows: list, verbose: bool, held_too: bool, write: bool) -> None:
     machines = asked(rows)
     rows = [r for r in rows if r["case"] != "machine"]
     known = [features(r, machines[_process(r)]) for r in rows]
@@ -244,7 +272,7 @@ def processors(rows: list, verbose: bool, held_too: bool) -> None:
     fit = of(lambda r: r["split"] != "held")
     reached = fitted_to_processors(*fit)
     names = list(_choices.REACHED["cpu"])
-    print({n: float(f"{v:.3g}") for n, v in zip(names, reached, strict=True)})
+    kept("HOST_REACHED", dict(zip(names, reached, strict=True)), write)
     shipped = np.array(list(_choices.REACHED["cpu"].values()))
     models = sorted({r["device"] for r in rows})
     print("all processors, fitted")
@@ -257,7 +285,7 @@ def processors(rows: list, verbose: bool, held_too: bool) -> None:
             judged_choices(*here, fitted_to_processors(*rest), False)
     held = of(lambda r: r["split"] == "held")
     if held_too and held[0]:
-        print("set aside, with the numbers in _choices.py")
+        print("set aside, with the numbers in machines.h")
         judged_choices(*held, shipped, verbose)
         for model in models:
             here = of(
@@ -352,6 +380,7 @@ def main() -> None:
         action="store_true",
         help="also judge the timings set aside: once, when nothing changes any more",
     )
+    parser.add_argument("--write", action="store_true", help="into machines.h")
     args = parser.parse_args()
     files = [args.file] if args.file else [cost_cases.FILE, cost_cases.PROCESSORS]
     rows = [r for file in files for r in cost_cases.records(file)]
@@ -360,7 +389,7 @@ def main() -> None:
     rows = [r for r in rows if r.get("variant") not in ("lines-dx", "default")]
     turns = [r for r in rows if "threads" in r]
     if turns and args.only != "cards":
-        processors(turns, args.rows, args.held)
+        processors(turns, args.rows, args.held, args.write)
     if args.only == "processors":
         return
     # Processors timed before they were asked first ("cores") tell it nothing.
@@ -374,7 +403,8 @@ def main() -> None:
         fit = [r for r in here if r.get("split") != "held"]
         held = [r for r in here if r.get("split") == "held"]
         reached = fitted(fit, raw)
-        print(device, {n: float(f"{v:.3g}") for n, v in reached.items()})
+        print(device)
+        kept("CARD_REACHED", reached, args.write)
         m = scaled(raw, reached)
         print(" fitted")
         judged(fit, m, args.rows)
