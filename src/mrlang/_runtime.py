@@ -471,7 +471,7 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             last = num if kind == "cpu" else ptr
             fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, last]
             pull = getattr(lib, f"mrlang_{kind}_weights3")
-            bend = getattr(lib, f"mrlang_{kind}_bend")
+            bend = getattr(lib, f"mrlang_{kind}_bend_and_sum")
             pull.restype = bend.restype = fn.restype
             pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
             bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]

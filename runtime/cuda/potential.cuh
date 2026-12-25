@@ -194,11 +194,11 @@ __global__ void k_bend(float *__restrict__ u, float *__restrict__ v, int64_t cou
                        float *__restrict__ partial) {
   constexpr int Q = O / 4;
   const int64_t row = (int64_t)blockIdx.x * VOXELS + threadIdx.x;
-  float known[O + 2], sums[O + 1];
+  float known[O + 2], sums[O + 2];
   for (int i = 0; i < O + 2; i++)
     known[i] = settings[i];
-  for (int i = 0; i < O + 1; i++)
-    sums[i] = partial[row * (O + 1) + i];
+  for (int i = 0; i < O + 2; i++)
+    sums[i] = partial[row * (O + 2) + i];
   for (int64_t here = row; here < count; here += (int64_t)gridDim.x * VOXELS) {
     float4 a[Q], b[Q];
     for (int q = 0; q < Q; q++) {
@@ -213,8 +213,8 @@ __global__ void k_bend(float *__restrict__ u, float *__restrict__ v, int64_t cou
         reinterpret_cast<float4 *>(v)[here * Q + q] = b[q];
     }
   }
-  for (int i = 0; i < O + 1; i++)
-    partial[row * (O + 1) + i] = sums[i];
+  for (int i = 0; i < O + 2; i++)
+    partial[row * (O + 2) + i] = sums[i];
 }
 
 template <int O>
@@ -290,7 +290,7 @@ mrlang_cuda_weights3(const float *in, const float *back,
 }
 
 /// `bend` for `count` voxels of 16 channels; `rows` is a multiple of the block's 128.
-extern "C" MRLANG_API const char *mrlang_cuda_bend(float *u, float *v, int64_t count,
+extern "C" MRLANG_API const char *mrlang_cuda_bend_and_sum(float *u, float *v, int64_t count,
                                                    const float *settings, float energy,
                                                    float share, float *partial, int rows,
                                                    cudaStream_t stream) {
