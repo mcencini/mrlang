@@ -9,12 +9,13 @@
 #include <cuda_runtime.h>
 
 #include "../epg_adjoint_pools.h"
+#include "fitted.h"
 
 using namespace mrlang_epg;
 
 namespace {
 
-constexpr int WIDTH = 128; // threads per block
+constexpr int WIDTH = 128; // threads per block, at most: fewer where the card holds more so
 
 template <class N> struct Card {
   static constexpr bool REMEMBERS = false; // a look-up costs less than the memory
@@ -119,7 +120,7 @@ template <class N> struct Card {
 
 template <class N, class S, int COMPONENTS, int CAPACITY>
 __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t stride) {
-  const int64_t slot = int64_t(blockIdx.x) * WIDTH + threadIdx.x;
+  const int64_t slot = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t numbers = (PER_ROW * p.rows + PER_SAMPLE * p.samples) * Traits<N>::PARTS;
   Card<N> env{first + (slot < count ? slot : count - 1), slot,        stride, slot < count,
               p.by_train + slot / 32 * numbers,          p.trajectory};
@@ -129,19 +130,30 @@ __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t strid
   run(sweep);
 }
 
-template <class N, class S, int COMPONENTS>
+template <class N, class S, int COMPONENTS, int CAPACITY>
 void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
+  static thread_local int device = -1;
+  static thread_local mrlang::Fitted fitted;
+  int here = 0;
+  if (cudaGetDevice(&here) || here != device)
+    fitted = mrlang::Fitted(k_adjoint<N, S, COMPONENTS, CAPACITY>), device = here;
+  const int64_t stride = (at_once + WIDTH - 1) / WIDTH * WIDTH;
   for (int64_t first = 0; first < p.voxels; first += at_once) {
     const int64_t count = p.voxels - first < at_once ? p.voxels - first : at_once;
-    const dim3 blocks(static_cast<unsigned>((count + WIDTH - 1) / WIDTH));
-    const int64_t stride = (at_once + WIDTH - 1) / WIDTH * WIDTH;
-    if (p.states <= 12)
-      k_adjoint<N, S, COMPONENTS, 12><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
-    else if (p.states <= 24)
-      k_adjoint<N, S, COMPONENTS, 24><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
-    else
-      k_adjoint<N, S, COMPONENTS, 64><<<blocks, WIDTH, 0, stream>>>(p, first, count, stride);
+    const int threads = fitted.block(count, WIDTH);
+    const dim3 blocks(static_cast<unsigned>((count + threads - 1) / threads));
+    k_adjoint<N, S, COMPONENTS, CAPACITY><<<blocks, threads, 0, stream>>>(p, first, count, stride);
   }
+}
+
+template <class N, class S, int COMPONENTS>
+void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
+  if (p.states <= 12)
+    launch<N, S, COMPONENTS, 12>(p, at_once, stream);
+  else if (p.states <= 24)
+    launch<N, S, COMPONENTS, 24>(p, at_once, stream);
+  else
+    launch<N, S, COMPONENTS, 64>(p, at_once, stream);
 }
 
 template <class N> void pick(const Problem &p, int64_t at_once, cudaStream_t stream) {

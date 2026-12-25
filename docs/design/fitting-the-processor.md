@@ -120,15 +120,17 @@ the user's machine.
 
 The plain kernels and the signal models are a loop over elements or voxels, a
 thread each. The size of a block changes neither the answer nor the work, only
-how many threads a processor can hold: it has 65,536 registers and takes whole
-blocks. A model of 176 registers has room for 11 warps of 32 threads; blocks of
+how many threads a processor can hold: it has 65,536 registers, takes whole
+blocks and keeps track of so many warps and blocks (48 and 16 on an A40, 64 and
+32 on an A100, 48 and 24 on an RTX 4090; `fitted.h`, after the CUDA programming
+guide). A model of 176 registers has room for 11 warps of 32 threads; blocks of
 128 threads use 8 of them, blocks of 64 use 10. How many registers a kernel takes
 is decided by the driver's compiler, for each card anew, so it is asked there:
 
 - `mri-blocks-at-launch` (`DevicePasses.cpp`) makes a kernel read the size of its
   block instead of holding it as a number.
 - `mrlang_cuda_launch_tiled` (`driver.c`) asks the driver for the kernel's
-  registers and the card's processors, once a kernel, and picks the largest block
+  registers and for the card's generation and processors, once a kernel, and picks the largest block
   that fills at least nine tenths of what is possible. Blocks are halved while
   there are fewer than two and a half to a processor, as in the line kernels.
 
@@ -138,6 +140,17 @@ blocks of 256 already fill it: they change for small images only. Of 1,020
 signal models 134 run with 12 to 25 % more threads at once. Whether they are as
 much faster is for a card to say.
 
-The hand-written kernels of the priors, solvers and networks take 24 to 72
-registers for the most part, where the size of a block makes no difference
-either, and cuFINUFFT's were compared by hand on the A40. cuFFTDx has its own.
+The hand-written kernels were read the same way (`Fitted` in `fitted.h` is the
+same rule for them). Most take 24 to 48 registers and fill the card as they are.
+Three kinds did not, and now ask:
+
+| on an A40 | registers | before | now |
+|---|---|---|---|
+| signal models backwards, one and two pools | 136 to 176 | 8 or 12 warps of 128-thread blocks | 10 or 14 |
+| overlapping low rank: products along a row, and writing | 40 to 48 | 32 warps: 16 blocks of 64 | 48 or 40: blocks of 128, where rows are long enough |
+| overlapping low rank: 3 and 4 contrasts, eigenvalues | 136 to 174 | 8 or 12 warps | 10 or 14 |
+
+These are counts too, not times. The first and the third sum over warps, so the
+answers stay; blocks of 128 along a row also read fewer entries twice. The
+solvers sum over blocks and stay at 256 threads, and cuFINUFFT's blocks were
+compared by hand on the A40. cuFFTDx has its own.

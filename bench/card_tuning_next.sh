@@ -1,8 +1,8 @@
 # After tuning.sh: the changes made on top of PR 90 (this branch), on the A40.
 # ~/mrlang-a40/tuning/     as tuning.sh left it (PR 90's merge commit and its libraries)
 #   src/tests/conftest.py  that of this branch (it reads MRLANG_TEST_WISDOM)
-#   next/                  copy of src/mrlang/_kernels/ with the kernels, models, runtime, lines and rigid
-#                          _cuda.so of the pull request (its CI artifacts) in their place
+#   next/                  copy of src/mrlang/_kernels/ with the kernels, models, runtime, lines,
+#                          rigid, low_rank and epg_adjoint _cuda.so of the pull request (its CI artifacts) in their place
 # One variant a process; every line gives time and whole-card peak together.
 prlimit --core=1:1 --pid $$; export PYTHONFAULTHANDLER=1
 . ~/mrlang-a40/env.sh; R=$HOME/mrlang-a40/tuning; export PYTHONPATH=$R/src; cd $R
@@ -28,7 +28,7 @@ OLD="--deselect $B::test_the_steps_as_layers[admm-False] --deselect $B::test_the
   --deselect $B::test_infimal_convolution_with_scales[TV] --deselect $B::test_infimal_convolution_with_scales[TGV]"
 
 # 1. Right answers first; stop and report if one fails.
-way next; ( cd src; run python -m pytest -q -p no:cacheprovider $OLD tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py tests/test_joint.py ) > $O/tests.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
+way next; ( cd src; run python -m pytest -q -p no:cacheprovider $OLD tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py tests/test_joint.py tests/test_models.py tests/test_native_gauss_newton.py ) > $O/tests.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
 # The same with the blocks found on this card.
 ( cd src; MRLANG_TEST_WISDOM=$O/wisdom-tests.json run python -m pytest -q -p no:cacheprovider $OLD tests/test_frontend.py tests/test_encodings_priors.py tests/test_against_bartorch.py ) > $O/tests-found.txt 2>&1 || { echo 'tests failed' > $O/done.txt; exit 1; }
 head -c 4000 $O/wisdom-tests.json >> $O/tests-found.txt
@@ -48,4 +48,7 @@ done; done; done
 
 # 4. Threads to a block of the signal models: chosen by the runtime, then by hand.
 for W in new next next128 next64 next32; do bench $W models python src/tests/bench_models.py cuda 256; done
+# 5. The low-rank step and models backwards: blocks by the card's limits.
+for W in new next; do for B in "" "--card 8G"; do bench $W low-rank python bench/low_rank_step.py $B; done
+  bench $W fits python src/tests/bench_fits.py cuda; done
 echo done > $O/done.txt

@@ -23,6 +23,7 @@
  *    pointer (which would poison the whole CUDA context).
  */
 
+#include "fitted.h"
 #include "internal.h"
 #include "puff.h"
 
@@ -398,43 +399,12 @@ void mgpuLaunchKernel(void *function, intptr_t grid_x, intptr_t grid_y,
 
 /* ---- the threads of a block ---------------------------------------------- */
 
-/* A processor of a card keeps many threads under way and turns to another
- * warp (32 threads) whenever one waits.  How many it can hold follows from its
- * registers (65536 on every card so far, given out by eights to a thread) and
- * from the registers a kernel takes, which the driver's compiler decides for
- * each card.  Threads come in whole blocks: a kernel of 176 registers has room
- * for 11 warps, of which two blocks of 128 threads use 8, five of 64 use 10.
- *
- * The largest block that uses at least nine tenths of what is possible is
- * taken, the generated size first.  Where that leaves fewer than two and a half
- * blocks a processor, some would have twice the work of others, and blocks are
- * halved, as in the line kernels (lines/lines.cuh). */
-enum { WARP = 32, FILE_REGISTERS = 65536, MOST_WARPS = 64, MOST_BLOCKS = 16 };
-
-static int warps_held(int registers, int threads) {
-  int held = FILE_REGISTERS / (WARP * ((registers + 7) / 8 * 8));
-  held = held < MOST_WARPS ? held : MOST_WARPS;
-  int blocks = held / (threads / WARP);
-  return (blocks < MOST_BLOCKS ? blocks : MOST_BLOCKS) * (threads / WARP);
-}
-
-/* The threads of a block for a kernel generated with `given` of them. */
+/* The rule of fitted.h, for tests: threads to a block on a card of compute
+ * capability `major`.`minor`. */
 int64_t mrlang_cuda_block(int64_t total, int64_t given, int registers, int most,
-                          int processors) {
-  if (given < WARP || given % WARP || registers <= 0)
-    return given; /* not a block of whole warps, or nothing is known */
-  int64_t chosen = given;
-  int best = 0;
-  for (int64_t t = WARP; t <= given; t += t)
-    if (t <= most && warps_held(registers, (int)t) > best)
-      best = warps_held(registers, (int)t);
-  while (chosen > WARP && (chosen / 2) % WARP == 0 &&
-         (chosen > most || 10 * warps_held(registers, (int)chosen) < 9 * best))
-    chosen /= 2;
-  while (chosen > WARP && (chosen / 2) % WARP == 0 &&
-         2 * total < 5 * processors * chosen)
-    chosen /= 2;
-  return chosen;
+                          int processors, int major, int minor) {
+  return mrlang_fitted_block(mrlang_limits_of(major, minor), total, given, registers, most,
+                             processors);
 }
 
 /* The choice for one kernel and card, asked of the driver once. */
@@ -442,6 +412,7 @@ int64_t mrlang_cuda_block(int64_t total, int64_t given, int registers, int most,
 static struct {
   CUfunction function;
   int registers, most, processors;
+  mrlang_limits limits;
 } kernels[MAX_KERNELS];
 static int forced = -1;
 
@@ -454,28 +425,32 @@ static int64_t block_for(CUfunction function, int64_t total, int64_t given) {
     forced = asked ? atoi(asked) : 0;
   }
   if (forced > 0)
-    return forced % WARP ? given : forced;
+    return forced % MRLANG_WARP ? given : forced;
   if (!cu_FuncGetAttribute || !cu_CtxGetDevice || !cu_DeviceGetAttribute)
     return given;
   unsigned at = (unsigned)(((uintptr_t)function >> 4) * 2654435761u) % MAX_KERNELS;
   pthread_mutex_lock(&lock);
   if (kernels[at].function != function) {
     /* CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0, _NUM_REGS = 4;
-     * CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16 */
-    int registers = 0, most = 0, processors = 0, device = 0;
+     * CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16,
+     * _COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76 */
+    int registers = 0, most = 0, processors = 0, device = 0, major = 0, minor = 0;
     if (cu_FuncGetAttribute(&registers, 4, function) ||
         cu_FuncGetAttribute(&most, 0, function) || cu_CtxGetDevice(&device) ||
-        cu_DeviceGetAttribute(&processors, 16, device))
+        cu_DeviceGetAttribute(&processors, 16, device) ||
+        cu_DeviceGetAttribute(&major, 75, device) || cu_DeviceGetAttribute(&minor, 76, device))
       registers = 0;
     kernels[at].function = function;
     kernels[at].registers = registers;
     kernels[at].most = most;
     kernels[at].processors = processors;
+    kernels[at].limits = mrlang_limits_of(major, minor);
   }
   int registers = kernels[at].registers, most = kernels[at].most,
       processors = kernels[at].processors;
+  const mrlang_limits limits = kernels[at].limits;
   pthread_mutex_unlock(&lock);
-  return mrlang_cuda_block(total, given, registers, most, processors);
+  return mrlang_fitted_block(limits, total, given, registers, most, processors);
 }
 
 /* A kernel of ours, whose threads find their place by the size of the block

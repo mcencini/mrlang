@@ -34,7 +34,9 @@ int cuFuncGetAttribute(int *v, int what, void *f) {
   *v = what == 4 ? registers : 1024; return 0; }
 int cuCtxGetDevice(int *d) { *d = card; return 0; }
 int cuDeviceGetAttribute(int *v, int what, int d) {
-  *v = processors; return what != 16; }
+  /* processors, and compute capability 8.6 */
+  *v = what == 16 ? processors : what == 75 ? 8 : 6;
+  return what != 16 && what != 75 && what != 76; }
 int limit = 1000;  /* blocks the card has room for */
 int cuMemAlloc_v2(void **p, size_t n) {
   if (memory >= limit) return 2;
@@ -180,29 +182,38 @@ rt.mrlang_cuda_force_block(0)
 assert rt.mrlang_cuda_last_error() == b""
 
 rt.mrlang_cuda_block.restype = ctypes.c_int64
-rt.mrlang_cuda_block.argtypes = [ctypes.c_int64] * 2 + [ctypes.c_int] * 3
+rt.mrlang_cuda_block.argtypes = [ctypes.c_int64] * 2 + [ctypes.c_int] * 5
 
 
-def held(registers, threads):
-    # Warps of a processor in use: whole blocks, sixteen at the most.
-    warps = min(64, 65536 // (32 * (-(-registers // 8) * 8)))
-    return min(16, warps // (threads // 32)) * (threads // 32)
+CARDS = {  # warps and blocks a processor holds, from the CUDA programming guide
+    (7, 5): (32, 16), (8, 0): (64, 32), (8, 6): (48, 16), (8, 9): (48, 24),
+    (9, 0): (64, 32), (12, 0): (48, 24),
+}
 
 
-for given in (128, 256):
-    for count in range(1, 256):
-        size = rt.mrlang_cuda_block(10**8, given, count, 1024, 84)
-        sizes = [t for t in (32, 64, 128, 256) if t <= given]
-        assert size in sizes
-        best = max(held(count, t) for t in sizes)
-        assert 10 * held(count, size) >= 9 * best, (given, count, size)
-        # and no larger block would have done as well
-        assert all(10 * held(count, t) < 9 * best for t in sizes if t > size)
-    assert rt.mrlang_cuda_block(10**8, given, 16, 64, 84) == 64  # the most it can
+def held(registers, threads, most_warps, most_blocks):
+    warps = min(most_warps, 65536 // (32 * (-(-registers // 8) * 8)))
+    return min(most_blocks, warps // (threads // 32)) * (threads // 32)
+
+
+for card_of, limits in CARDS.items():
+    for given in (128, 256):
+        for count in range(1, 256):
+            size = rt.mrlang_cuda_block(10**8, given, count, 1024, 84, *card_of)
+            sizes = [t for t in (32, 64, 128, 256) if t <= given]
+            assert size in sizes
+            best = max(held(count, t, *limits) for t in sizes)
+            assert 10 * held(count, size, *limits) >= 9 * best, (given, count, size)
+            # and no larger block would have done as well
+            assert all(
+                10 * held(count, t, *limits) < 9 * best for t in sizes if t > size
+            )
+        # the most it can
+        assert rt.mrlang_cuda_block(10**8, given, 16, 64, 84, *card_of) == 64
 # A small image over many processors: at least two and a half blocks for each.
-assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 84) == 128
-assert rt.mrlang_cuda_block(64 * 64, 256, 16, 1024, 84) == 32
-assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 10) == 256
+assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 84, 8, 6) == 128
+assert rt.mrlang_cuda_block(64 * 64, 256, 16, 1024, 84, 8, 6) == 32
+assert rt.mrlang_cuda_block(64 * 64 * 8, 256, 16, 1024, 10, 8, 6) == 256
 blocks = []
 for card.value in (0, 1):
     blocks.append(rt.mgpuMemAlloc(64, None, 0))

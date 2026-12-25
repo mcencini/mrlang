@@ -32,6 +32,7 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     # Shared memory of a size that the launch says: one block runs at a time.
     text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[8192]", text)
     text = text.replace('#include "../', f'#include "{RUNTIME}/')
+    text = text.replace('#include "fitted.h"', f'#include "{RUNTIME}/cuda/fitted.h"')
     source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
     source.write_text(text)
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
