@@ -570,7 +570,7 @@ def test_an_unrolled_solver_is_the_solver():
     A, b = problem()
     prior = mr.priors.L1(0.02)
     with torch.no_grad():
-        want = mr.admm(A.N, b, prior, iters=5)
+        want = mr.admm(A.N, b, prior, iters=5, rho=0.5, cg_drop=0)
         model = mr.Unrolled(mr.ADMMBlock(prior), 5)
         assert rel(model(A.N, b), want) < 1e-5
         images = list(model.steps(A.N, b))

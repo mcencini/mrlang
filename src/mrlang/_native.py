@@ -55,6 +55,8 @@ SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
 CG_P = 2
+#: The product K p, and once the residual has taken it, the preconditioned residual.
+CG_Q = 3
 MAX_ARGS, MAX_RANK = 160, 8
 
 
@@ -1131,6 +1133,7 @@ class Admm(ctypes.Structure):
         ("rho_count", ctypes.c_int64),
         ("alpha", ctypes.c_double),
         ("cg_tol", ctypes.c_double),
+        ("cg_drop", ctypes.c_double),
         ("cg_iters", ctypes.c_int64),
         *[(n, ctypes.c_double) for n in ("abstol", "reltol", "mu", "tau_max")],
         *[(n, ctypes.c_int32) for n in ("b", "t", "hz", "hu", "fresh")],
@@ -1299,8 +1302,8 @@ def cg(
     apart=0,
     launch=_run,
 ) -> torch.Tensor:
-    """See ``_solvers.cg``.  Holds x, r, p and q, and with a preconditioner
-    its image of r.
+    """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
+    into q, which nobody reads between two products.
 
     ``apart`` of them, x and then r, are kept in page-locked host memory,
     which the passes of a card read and write where it is.  An operator never
@@ -1318,7 +1321,7 @@ def cg(
     z, inverse = -1, None
     if precond is not None:
         precond.set(0.0, lam)
-        z, inverse = pool.new(b.shape), Program(precond.op, pool)
+        z, inverse = CG_Q, Program(precond.op, pool)
     c = program.struct()
     system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, z)
     if inverse is not None:
@@ -1477,7 +1480,7 @@ def admm(
     at = 0 if places is not None else max([n, *factors])  # of q
     linear = bool(terms) or any(programs)
     ends = at + n + (n if linear else 0)
-    room = max([ends + (n if precond is not None else 0), *beside])
+    room = max([ends, *beside])
     room = torch.empty(room, dtype=b.dtype, device=device)
 
     def part(shape, at: int = 0) -> torch.Tensor:
@@ -1489,7 +1492,7 @@ def admm(
         b = _room(b, device, apart=True).copy_(b)
     at_b = pool.add(b.contiguous())
     at_t = pool.add(part(b.shape, at + n)) if linear else -1
-    at_z = pool.add(part(b.shape, ends)) if precond is not None else -1
+    at_z = CG_Q if precond is not None else -1
     hz = hu = fresh = -1
     if balance.wanted:
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
@@ -1552,7 +1555,8 @@ def admm(
         (Split * len(splits))(*splits),
         _hooks(pool, [own[0] for own in steps], monitor, precond, plainly),
         *(len(splits), n, iters),
-        *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner["iters"]),
+        *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner.get("drop", 0.0)),
+        inner["iters"],
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),
         *(at_b, at_t, hz, hu, fresh, int(x0 is not None), int(balance.wanted)),
         *(int(balance.move), int(balance.dynamic_tau), int(balance.relative)),
@@ -1765,7 +1769,7 @@ def gauss_newton(
     held = pool.new(x.shape) if damping > 0 or (framed and shrinks) else -1
     if framed and not shrinks:
         held = 1  # where cg expects it
-    at_z = -1 if precond is None else pool.new(x.shape)
+    at_z = -1 if precond is None else CG_Q
     points, kept = (Point * 2)(), [{}, {}]
     encoding = None if at_s == at_n else Program(problem.E.N, pool)
     whole = (_Program * 1)()

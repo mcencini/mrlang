@@ -37,11 +37,12 @@ import torch
 from torch import nn
 
 from . import _tape
-from ._autograd import apart
+from ._autograd import apart, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind
 from ._solvers import _check_untransformed, _inner, _steps, max_eig
+from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
 __all__ = ["LinearSolve", "ProximalBlock", "ISTBlock", "FISTABlock", "ADMMBlock"]
@@ -256,6 +257,19 @@ def _inside(prior):
     return getattr(prior, "denoiser", getattr(prior, "net", prior))
 
 
+def _learns(block) -> bool:
+    """Whether a derivative may reach what the block is made of, its priors'
+    tensors, functions and the priors in them included."""
+
+    def asks(prior) -> bool:
+        if isinstance(_inside(prior), nn.Module):  # its parameters are the block's
+            return any(tracked(v) for v in vars(prior).values())
+        return not _fixed_prior(prior)
+
+    own = any(p.requires_grad for p in block.parameters())
+    return own or any(map(asks, getattr(block, "priors", ())))
+
+
 def _silent(module) -> bool:
     """A part of mrlang's without a hook, which keeps no array it was given."""
     if not type(module).__module__.startswith("mrlang."):
@@ -415,7 +429,8 @@ class ADMMBlock(ProximalBlock):
         self.rho, self.alpha = self.setting(rho), self.setting(alpha)
         if self.rho.dim() > 1 or not self.rho.numel() or bool((self.rho <= 0).any()):
             raise ValueError("rho is a positive value, or a sequence of them")
-        self.cg_iters, self.cg_tol = _inner(cg_iters, precond), float(cg_tol)
+        solve = _inner(cg_iters, cg_tol, 0.0, precond)
+        self.cg_iters, self.cg_tol = solve["iters"], solve["tol"]
         self.precond = precond
 
     @property

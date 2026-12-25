@@ -1,6 +1,7 @@
 """Preconditioners: what they hold, against brute force, and what they do to
 the solvers: fewer steps, the same solutions and the same gradients."""
 
+import contextlib
 import math
 
 import mrlang as mr
@@ -257,7 +258,7 @@ def test_unrolled_admm_block(device):
     state = block.start(A.N, b)
     for _ in range(6):
         state = block(state, A.N)
-    assert rel(state.x, mr.admm(A.N, b, prior, iters=6, **how)) < 1e-3
+    assert rel(state.x, mr.admm(A.N, b, prior, iters=6, cg_drop=0, **how)) < 1e-3
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -418,3 +419,68 @@ def test_coils_kept_as_kernels():
         A = mr.Sense(maps, (2, *n), traj=traj, basis=basis)
         x.append(mr.cg(A.N, b, lam=0.1, iters=4, precond=mr.Circulant(A)))
     assert (x[0] - x[1]).norm() <= 1e-4 * x[1].norm()
+
+
+def test_the_symbol_of_differences():
+    """Written down for them, against the answer to one voxel."""
+    for axes, scales in (((-1, -2), None), ((0, -1), (0.5, 2.0))):
+        g = mr.Gradient((3, 7, 8), axes, scales)
+        plain = g.H @ g if g.scaled else g.N
+        got = _precond._symbol(g, g.ishape, 2, "cpu")
+        x = torch.zeros(g.ishape, dtype=torch.complex64)
+        x[1, 3, 4] = 1.0
+        y = torch.fft.fft2(torch.fft.ifftshift(plain(x)[1])).real
+        assert rel(got, torch.fft.fftshift(y)) < 1e-5
+
+
+CHOSEN = [
+    "radial",
+    "one coil",
+    "weights",
+    "basis",
+    "complex basis",
+    "mask basis",
+    "3-D",
+]
+
+
+@pytest.mark.parametrize("name", CHOSEN)
+@pytest.mark.parametrize("sets", [False, True])
+def test_admm_makes_it_from_the_normal_operator(name, sets, monkeypatch):
+    """Also of one that is split into frequency sets."""
+    monkeypatch.setattr(_precond, "_SMALL", 0)
+    with mr.memory(budget=1 << 10) if sets else contextlib.nullcontext():
+        A = ENCODINGS[name]()
+        N = A.N
+    like = torch.zeros(A.ishape, dtype=torch.complex64)
+    got, want = _precond.chosen(N, like, "cpu", 30), mr.Circulant(A)
+    assert got.once and got.coupled == want.coupled
+    assert torch.equal(got.spectrum, want.spectrum)
+    assert _precond.chosen(N, like, "cpu", 3) is None  # too few iterations
+
+
+@pytest.mark.parametrize("name", ["frames", "items", "two bases"])
+def test_admm_makes_none_where_it_does_not_help_or_fit(name, monkeypatch):
+    monkeypatch.setattr(_precond, "_SMALL", 0)
+    A = ENCODINGS[name]()
+    like = torch.zeros(A.ishape, dtype=torch.complex64)
+    assert _precond.chosen(A.N, like, "cpu", 30) is None
+
+
+@pytest.mark.parametrize("name", ["radial", "basis"])
+def test_the_one_admm_makes_leaves_the_solution(name, device):
+    """And its gradient."""
+    A, b, top = problem(name, device, 64)
+    A, b, W = (1 / top) * A.N, b / top, random(*A.ishape, seed=5).to(device)
+    found = {}
+    for precond in ("auto", None):
+        given = b.clone().requires_grad_()
+        # Total variation's gradient takes thousands of iterations.
+        prior = mr.priors.Wavelet((-2, -1), 3e-3, randshift=False)
+        x = mr.admm(A, given, prior, iters=200, precond=precond)
+        (x.conj() * W).sum().real.backward()
+        found[precond] = x.detach(), given.grad
+    for got, want in zip(found["auto"], found[None], strict=True):
+        assert rel(got, want) < 5e-3
+    made = _precond.chosen(A, b, device, 30)
+    assert made is not None and made.once
