@@ -345,9 +345,10 @@ void emitSignature(raw_ostream &os, func::FuncOp fn) {
 /// does anything: what it can do beside writing its answer into an array nobody reads,
 /// for a caller that asks (`Tune::ask`, lines.cuh).  `place`: the input and the output may
 /// be one array, as every place of the image is read before it is written and not
-/// after; `adds`: the answer can be added to what the output holds (`keeps`).
-void emitAble(raw_ostream &os, bool place, bool adds) {
-  os << "#ifndef __CUDACC__\n\tif (queried())\n\t\treturn ABLE" << (place ? " | IN_PLACE" : "")
+/// after; `adds`: the answer can be added to what the output holds (`keeps`).  `later`:
+/// the passes for a card say so themselves, once they know that they take the lengths.
+void emitAble(raw_ostream &os, bool place, bool adds, bool later = false) {
+  os << (later ? "#ifdef MRLANG_LINES_LIBRARY" : "#ifndef __CUDACC__") << "\n\tif (queried())\n\t\treturn ABLE" << (place ? " | IN_PLACE" : "")
      << (adds ? " | ADDS" : "") << ";\n\n#endif\n";
 }
 
@@ -1325,7 +1326,7 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
         many = "(size_t)z" + std::to_string(p.arg) + "_0";
   }
   // Not several volumes made of one, or made into one.
-  emitAble(os, !items || (itemsIn && itemsOut), true);
+  emitAble(os, !items || (itemsIn && itemsOut), true, true);
   if (items)
     os << "\n\tconst Run whole = r;\n\n\tfor (size_t i = 0; i < " << many << "; i++) {\n\n"
        // One volume that all of them read is free with the last.
@@ -1938,6 +1939,32 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\tv[c] = czero();\n\t}\n\n";
     }
     if (rows) {
+      // The host takes neighbours together (lines.cuh, `middle_run`), an
+      // entry of the matrix at a time, so that the loops over them vectorize.
+      if (!pair && at < 0) {
+        const std::string w = "r.w" + std::to_string(K.arg);
+        const char *times = K.complex ? "cmul" : "cscale", *back = K.complex ? "cmulc" : "cscale";
+        os << "#ifdef MRLANG_LINES_LIBRARY\n"
+           << "\tvoid mix_run(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
+           << "\t\tcplx o[MRLANG_LINES_MOST][MRLANG_LINES_RUN];\n\n"
+           << "\t\tfor (unsigned hi = 0; hi < r.count; hi++) {\n\n"
+           << "\t\t\tconst cplx* __restrict high = row + hi * S;\n"
+           << "\t\t\tcplx* __restrict to = o[hi];\n"
+           << "\t\t\tconst " << ctype(K) << "* __restrict m = " << w
+           << " + (size_t)(hi + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\tMRLANG_APART\n\t\t\tfor (size_t e = 0; e < n; e++)\n"
+           << "\t\t\t\tto[e] = " << times << "(high[e], " << (K.complex ? "m[e]" : "widen(m[e])") << ");\n\n"
+           << "\t\t\tfor (unsigned lo = 0; lo < hi; lo++) {\n\n"
+           << "\t\t\t\tconst cplx* __restrict low = row + lo * S;\n"
+           << "\t\t\t\tcplx* __restrict up = o[lo];\n\n"
+           << "\t\t\t\tm = " << w << " + (size_t)(lo + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\t\tMRLANG_APART\n\t\t\t\tfor (size_t e = 0; e < n; e++) {\n\n"
+           << "\t\t\t\t\tconst " << (K.complex ? "cplx one = m[e]" : "float one = widen(m[e])") << ";\n\n"
+           << "\t\t\t\t\tup[e] = cadd(up[e], " << times << "(high[e], one));\n"
+           << "\t\t\t\t\tto[e] = cadd(to[e], " << back << "(low[e], one));\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n"
+           << "\t\tfor (unsigned c = 0; c < r.count; c++)\n"
+           << "\t\t\tmemcpy(row + c * S, o[c], sizeof(cplx) * n);\n\t}\n#endif\n\n";
+      }
       os << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
          << "\t\tswitch (r.count) {\n";
       for (unsigned k = 2; k <= 8; k++)
