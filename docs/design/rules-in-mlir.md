@@ -269,8 +269,10 @@ all axes of a level are one pass (`k_split`, `k_join`), generated each axis is o
 | 1024 x 1024 | db4 | 0.18 / 0.60, 20 | 0.41 / 1.11, 40 |
 | 128 x 128 x 128 | db4 | 0.43 / 0.99, 46 | 1.13 / 3.35, 144 |
 
-The two transforms are the same but for a shift of each level's bands, so `mr.Wavelet` could
-run the handmade passes too.
+The two transforms are the same but for a shift of each level's bands, so on a card
+`mr.Wavelet` runs the handmade passes too (`mrlang_cuda_wavelet_aligned`,
+`_apply._wavelets`): right with their blocks on a processor, not timed yet. The generated
+steps stay for lines shorter than the filter, one axis, and forms that hold other factors.
 
 ## Order
 

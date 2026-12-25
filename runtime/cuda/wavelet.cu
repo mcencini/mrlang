@@ -443,15 +443,14 @@ mrlang_cuda_wavelet(void *data, int rank, const int64_t *stride, const Step *ste
   return err == cudaSuccess ? nullptr : cudaGetErrorString(err);
 }
 
-/// The transforms of a proximal step: `there`, the image, on a grid turned by
-/// `shift`, to its bands, shrunk by t; `again` back.  The levels along one axis go
-/// in place, by the function above.  The others work in `room`, an array as large as
-/// the finest low band, or in the image, which is not kept then.  Returns 1 for an error, 2 for a transform that is not done here.
-extern "C" __attribute__((visibility("default"))) int
-mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int64_t *shape,
-                           const int64_t *whole, const int64_t *shift, const Step *steps,
-                           int64_t count, const float *filters, int taps, const int *modes,
-                           float t, int there, int again, void *room, void *queue) {
+namespace {
+
+/// See the two functions below.  `aligned`: the bands of every level begin with the
+/// sum over the line's first entries, not with that over the entries around them.
+int levels_in_one_pass(void *image, void *coefficients, int rank, const int64_t *shape,
+                       const int64_t *whole, const int64_t *shift, const Step *steps, int64_t count,
+                       const float *filters, int taps, const int *modes, float t, int there,
+                       int again, void *room, void *queue, bool aligned) {
   if (again && modes[1] & MIRROR) // no code for what folds back at the edges
     return 2;
   if (rank > MAX_RANK || taps > MAX_TAPS || count < 2)
@@ -486,8 +485,10 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
     first[levels++] = here;
     here += axes;
   }
-  if (!levels)
+  if (!levels || (aligned && here < count))
     return 2;
+  int64_t back_by[MAX_RANK]; // turns the grid so that a filter starts where the line does
+  std::fill_n(back_by, MAX_RANK, 2 - taps);
   for (int k = 0; shift && k < rank; ++k) { // only what is transformed is turned
     bool found = !shift[k];
     for (int i = 0; i < axes_at(0); ++i)
@@ -519,7 +520,7 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
       Level l;
       const int axes = axes_at(first[k]);
       const int64_t n = level(l, steps + first[k], axes, rank, extent, strides, inside,
-                              k ? nullptr : shift, taps, modes[0], back);
+                              aligned ? back_by : k ? nullptr : shift, taps, modes[0], back);
       l.deepest = k == levels - 1 && !rest;
       const unsigned grid = blocks(n);
       if (back) {
@@ -573,4 +574,30 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
   if (!known)
     return 2;
   return cudaGetLastError() == cudaSuccess && !wrong ? 0 : 1;
+}
+
+} // namespace
+
+/// The transforms of a proximal step: `there`, the image, on a grid turned by
+/// `shift`, to its bands, shrunk by t; `again` back.  The levels along one axis go
+/// in place, by the function above.  The others work in `room`, an array as large as
+/// the finest low band, or in the image, which is not kept then.  Returns 1 for an error, 2 for a transform that is not done here.
+extern "C" __attribute__((visibility("default"))) int
+mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int64_t *shape,
+                           const int64_t *whole, const int64_t *shift, const Step *steps,
+                           int64_t count, const float *filters, int taps, const int *modes,
+                           float t, int there, int again, void *room, void *queue) {
+  return levels_in_one_pass(image, coefficients, rank, shape, whole, shift, steps, count, filters,
+                            taps, modes, t, there, again, room, queue, false);
+}
+
+/// The same for the transform that the compiler's steps make (`mri.dwt`): periodic, and
+/// entry j of a band is the sum of f[L - 1 - k] x[2 j + k], k < L.
+extern "C" __attribute__((visibility("default"))) int
+mrlang_cuda_wavelet_aligned(void *image, void *coefficients, int rank, const int64_t *shape,
+                            const int64_t *whole, const int64_t *, const Step *steps,
+                            int64_t count, const float *filters, int taps, const int *modes,
+                            float t, int there, int again, void *room, void *queue) {
+  return levels_in_one_pass(image, coefficients, rank, shape, whole, nullptr, steps, count, filters,
+                            taps, modes, t, there, again, room, queue, true);
 }

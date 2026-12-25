@@ -811,7 +811,8 @@ def test_wavelet_is_orthogonal(device, wavelet):
     assert rel(W.H(c), x) < 1e-5
     from mrlang._priors import TorchWavelet
 
-    assert "1 fused kernel" in W.plan(device)
+    plan = W.plan(device)
+    assert "1 fused kernel" in plan or "axes of a level in one pass" in plan
     assert rel(c, TorchWavelet(shape, axes=(1, 2), levels=3, wavelet=wavelet)(x)) < 1e-5
     smooth = torch.ones(shape, dtype=torch.complex64, device=device)
     cs = W(smooth)
