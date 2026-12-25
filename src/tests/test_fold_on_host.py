@@ -1,4 +1,4 @@
-"""The card's one-pass kernels for regular patterns (runtime/cuda/lines/fold.cuh),
+"""The card's kernels for regular patterns (runtime/cuda/lines/fold.cuh),
 compiled for the CPU: against the normal with whole transforms."""
 
 import ctypes
@@ -11,7 +11,7 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _cost, _counts, _lattice, _runtime
+from mrlang import _counts, _lattice, _runtime
 from mrlang._apply import _memref
 from test_frontend import _against_the_plain_way, _host_line_kernel
 from test_lattice import CASES, problem
@@ -76,8 +76,7 @@ def test_weights_along_both_axes_have_no_such_kernel(passes, tmp_path):
 
 
 def test_the_choice_asks_the_kernels_what_they_take(passes, tmp_path, monkeypatch):
-    """Off for a shift by a part of a place, unless the one pass takes it."""
-    monkeypatch.delenv("MRLANG_SHORT")
+    """A shift by a part of a place folds only where one of them takes it."""
     built = tmp_path / "folds.so"
     cxx = shutil.which("c++") or shutil.which("g++")
     link = ["-shared", "-Wl,-undefined,dynamic_lookup"]
@@ -89,19 +88,26 @@ def test_the_choice_asks_the_kernels_what_they_take(passes, tmp_path, monkeypatc
     assert _runtime.folds(1, 8, 62, True)
     assert _runtime.folds(3, 2, 64, True)
     assert not _runtime.folds(1, 7, 62, True)  # no kernel for seven places
-    assert not _runtime.folds(1, 2, 512, True)  # more places than threads
-    assert _cost.shortened(torch.device("cuda"), False, True)
-    assert not _cost.shortened(torch.device("cuda"), False, False)
+    assert not _runtime.folds(3, 2, 512, True)  # more places than threads
     monkeypatch.setattr(_runtime, "lines", lambda: None)
     assert not _runtime.folds(1, 8, 62, True)
 
 
-def test_the_cost_counts_one_pass():
-    """The image in and out and every map once, no bank of coil images."""
-    shape, mask = CASES[ONE_PASS[0]]
-    maps, _ = problem(shape, None)
-    A = mr.Sense(maps, mask=mask)
-    (only,) = _counts.lines(_lattice.stand_in(A.N, torch.device("cpu")))
-    image = maps[0].numel() * 8
-    assert only.moved == 2 * image + maps.numel() * 8
-    assert len(_counts.lines(A.N)) > 1
+def test_the_cost_counts_the_passes():
+    """Nothing transformed: the image in and out and every map once.  With short
+    lines left: the image read twice and written once for a few coils, every map
+    twice, the sums four times.  Never a bank of coil images."""
+    for name, passes in (("shifted", 1), ("partial", 3)):
+        shape, mask = CASES[name]
+        maps, _ = problem(shape, None)
+        A = mr.Sense(maps, mask=mask)
+        short = _lattice.stand_in(A.N, torch.device("cpu"))
+        (only,) = _counts.lines(short)
+        image, coils = maps[0].numel() * 8, len(maps)
+        places = short._factors()[-2].many
+        want = 2 * image + coils * image
+        if passes == 3:
+            times = -(-coils // min(coils, places // 2 if places >= 4 else 1))
+            want = 3 * times * image + 2 * coils * image + 4 * coils * image // places
+        assert only.moved == want
+        assert len(_counts.lines(A.N)) > 1

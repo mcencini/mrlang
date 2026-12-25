@@ -1289,8 +1289,14 @@ def test_kernels_stay_inside_their_tables(device, name, what, monkeypatch):
     on, across = _epg.Tables.on, _epg.Tables.profile_on
     monkeypatch.setattr(_epg.Tables, "on", lambda *a: tuple(fenced(t) for t in on(*a)))
     monkeypatch.setattr(_epg.Tables, "profile_on", lambda *a: fenced(across(*a)))
+    # Several positions across the slice add up on a card as they get there.
+    adds = device in _epg.AVERAGING and name == "shaped"
     for got, was in zip(everything(), want, strict=True):
-        assert torch.equal(got, was)
+        if adds:  # one number read outside would make all of a voxel NaN
+            room = 1e-5 * float(was.abs().max())
+            torch.testing.assert_close(got, was, rtol=0, atol=room)
+        else:
+            assert torch.equal(got, was)
 
 
 @pytest.mark.parametrize("order", ["signal", "derivatives"])

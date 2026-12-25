@@ -758,6 +758,10 @@ __global__ void each_kernel(size_t count, Op op)
 
 /* No transform: every place loaded and stored, as a transform along one
  * axis has its line brought in and taken out. */
+/* The filling (log2 of the lines a processor has) from which on launches
+ * count as the same. */
+#define MRLANG_LINES_FULL 6
+
 #ifndef MRLANG_LINES_DX
 
 /* Processors of the current card (support.cu). */
