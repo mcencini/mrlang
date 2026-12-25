@@ -439,3 +439,34 @@ def test_the_weights_gradients_are_held_once():
     again = torch.autograd.grad(loss, [net.deep[1].weight, net.back.bias])
     assert torch.allclose(again[0], wanted[4], rtol=1e-4, atol=1e-6)
     assert torch.allclose(again[1], wanted[-1], rtol=1e-4, atol=1e-6)
+
+
+def test_a_pass_too_large_does_not_add_twice(monkeypatch):
+    """Memory runs out in the middle of the gradient of three patches: they come again
+    one by one, and the weights that had theirs already do not get it again."""
+    net, x = Net(), cplx(N, N, N, seed=4)
+    whole, full = _denoiser._Job._back, []
+
+    def back(self, net_, units, *given):
+        if len(units) == 1 or full:
+            return whole(self, net_, units, *given)
+
+        def stop(g):
+            full.append(len(units))
+            raise torch.OutOfMemoryError("full")
+
+        hook = net.inside.weight.register_hook(stop)
+        try:
+            return whole(self, net_, units, *given)
+        finally:
+            hook.remove()
+
+    found = []
+    for run in (whole, back):
+        monkeypatch.setattr(_denoiser._Job, "_back", run)
+        D = mr.Denoiser(net, 6, device="cpu", dtype=None, seed=3, batch=3)
+        some = D(x).abs().square().sum()
+        found.append(torch.autograd.grad(some, [*net.parameters()]))
+    assert full == [3]
+    for a, b in zip(*found, strict=True):
+        assert rel(a, b) < 1e-5

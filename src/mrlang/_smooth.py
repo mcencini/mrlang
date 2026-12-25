@@ -226,15 +226,18 @@ def _more(u, p, alpha: float) -> None:
 
 
 def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
-    """``(N + d2g)^-1 w`` by conjugate gradients, with the second derivative ``bend`` of
-    ``g``.  That is linear over real numbers only, so the dot products are real.  A
-    network leaves its weights' gradients out here.  In a gradient that is a sum of ever
-    smaller terms, no more digits are taken than are asked for.  The result, which a
-    step only adds to, waits on the host where a card has no room for it."""
+    """``(N + d2g)^-1 w`` by conjugate gradients, ``N`` a function or a number, with the
+    second derivative ``bend`` of ``g``.  That is linear over real numbers only, so the
+    dot products are real.  A network leaves its weights' gradients out here.  In a
+    gradient that is a sum of ever smaller terms, no more digits are taken than are
+    asked for.  The result, which a step only adds to, waits on the host where a card
+    has no room for it."""
     tol = max(tol, _tape._WITHIN.get())
     with torch.no_grad(), images_only():
 
         def apply(p):
+            if isinstance(normal, float):  # a multiple, with no array for it
+                return bend(p).add_(p, alpha=normal)
             return bend(p).add_(normal(p))
 
         away = _stream.apart(w, 4, w.device, [1])
@@ -283,7 +286,7 @@ class _Proximal(torch.autograd.Function):
         made, by_step = (), None
         # z - v = -step dg(z), of which ``step`` moves the solution.
         if bend := ctx.prior._bending(there, ctx.device):
-            u = _inverse(bend, lambda p: p * c, w, ctx.iters)
+            u = _inverse(bend, c, w, ctx.iters)
             if any(wants[1:]):
                 with torch.enable_grad():
                     value = ctx.prior._along(there, u.detach(), ctx.device)
@@ -296,7 +299,7 @@ class _Proximal(torch.autograd.Function):
                 slope = ctx.prior.gradient(point)
             slant = slope.detach() if wants[1] else None
             slope = torch.autograd.graph.get_gradient_edge(slope)
-            u = _inverse(_bending(slope, point), lambda p: p * c, w, ctx.iters)
+            u = _inverse(_bending(slope, point), c, w, ctx.iters)
             by_step = -c * _dot(u, slant) if wants[1] else None
             made = torch.autograd.grad(slope, some, u) if some else ()
         made = iter(made)

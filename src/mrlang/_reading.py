@@ -20,7 +20,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
-from ._networks import lean
+from ._networks import adding, lean
 
 
 @dataclasses.dataclass(frozen=True)
@@ -29,7 +29,7 @@ class Reading:
 
     work: float  #: operations of the matrix products and convolutions, forward
     kept: int  #: bytes that wait for the gradient
-    peak: int  #: the most there is at a time, bytes, the weights' gradients included
+    peak: int  #: the most there is at a time, bytes; the weights' gradients pass by
 
 
 class _Alive(TorchDispatchMode):
@@ -72,12 +72,16 @@ def read(run, given, weights) -> Reading | None:
     try:
         with FakeTensorMode(allow_non_fake_inputs=True) as mode, torch.enable_grad():
             given = [mode.from_tensor(t.detach()).requires_grad_(t.requires_grad) for t in given]  # fmt: skip # noqa: E501
+            own = [mode.from_tensor(w).untyped_storage() for w in weights]
             with _Alive(flop_registry) as alive:
+                alive.known.update((held, None) for held in own)  # there already
                 with lean() as saved:
                     out = run(*given)
                 work, kept = alive.work, saved.kept([*weights, *given])
                 wanted = [t for t in (*given, *weights) if t.requires_grad]
-                torch.autograd.grad(out, wanted, torch.empty_like(out), allow_unused=True)  # fmt: skip # noqa: E501
+                learned = [w for w in weights if w.requires_grad]
+                with adding(learned, None, set()):  # their sum is held elsewhere
+                    torch.autograd.grad(out, wanted, torch.empty_like(out), allow_unused=True)  # fmt: skip # noqa: E501
             return Reading(float(work), kept, alive.peak)
     except Exception:  # whatever a network does with values it does not have
         return None

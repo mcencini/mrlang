@@ -21,7 +21,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
-import functools
 import itertools
 import math
 import time
@@ -1199,15 +1198,14 @@ class _Job:
         # What is kept goes first, and its memory with it.
         there = {id(unit) for units, _ in self.graphs for unit in units}
         todo = [unit for unit in self._full() if id(unit) not in there]
-        passes = self.graphs + [(units, None) for units in _groups(todo, self.together)]
+        passes = [(units, made, set()) for units, made in self.graphs]
+        passes += [(units, None, set()) for units in _groups(todo, self.together)]
         self.graphs = []
         while passes:
-            units, kept = passes.pop(0)
+            units, kept, summed = passes.pop(0)
             try:
-                alone = len(units) == 1
-                with _adding(own, totals) if alone else contextlib.nullcontext():
+                with _networks.adding(own, totals, summed):
                     parts = self._back(net, units, kept, g, sigma, weights, needs)
-                parts = parts[: len(parts) - len(weights) * alone]
             except torch.OutOfMemoryError as error:
                 if len(units) == 1:
                     raise torch.OutOfMemoryError(self._advice()) from error
@@ -1216,11 +1214,12 @@ class _Job:
             if parts is None:  # one at a time from here on
                 torch.cuda.empty_cache()
                 owner._limit["recorded", self.shape] = 1
-                left = units + [
-                    unit for more, k in passes if k is None for unit in more
-                ]
-                passes = [p for p in passes if p[1] is not None]
-                passes += [([unit], None) for unit in left]
+                # What these patches gave some weights is in the sum: not again.
+                left = [([unit], None, set(summed)) for unit in units]
+                for more, k, at in passes:
+                    if k is None:
+                        left += [([unit], None, set(at)) for unit in more]
+                passes = [p for p in passes if p[1] is not None] + left
                 continue
             if needs[0]:
                 part = parts.pop(0)
@@ -1232,8 +1231,6 @@ class _Job:
                 part = parts.pop(0)
                 if part is not None:
                     dsigma += part.to(dsigma.device)
-            for i, part in enumerate(parts):
-                _add(totals, i, part)
         return dx, dsigma, totals
 
     def _back(self, net, units, kept, g, sigma, weights, needs) -> list:
@@ -1250,32 +1247,6 @@ class _Job:
         with self.owner._as_run():
             back = back.to(self.owner.device)
             return list(torch.autograd.grad(made, wrt, back, allow_unused=True))
-
-
-def _add(totals: list, i: int, part) -> None:
-    if part is not None:
-        totals[i] = part if totals[i] is None else totals[i].add_(part)
-
-
-@contextlib.contextmanager
-def _adding(weights, totals: list):
-    """Adds the gradient of each of the ``weights`` to ``totals`` as soon as there is
-    one, and hands PyTorch zeros without memory in its place.  It would keep those of
-    all weights until the pass is over: as much as the network again (368 MiB for a 3-D
-    DRUNet).  Not for a pass that may be run again, which would add twice."""
-
-    def add(g, i):
-        _add(totals, i, g)
-        return g.new_zeros(()).expand_as(g)
-
-    hooks = [
-        w.register_hook(functools.partial(add, i=i)) for i, w in enumerate(weights)
-    ]
-    try:
-        yield
-    finally:
-        for hook in hooks:
-            hook.remove()
 
 
 def _groups(units: list, size: int) -> list[list]:

@@ -16,7 +16,6 @@ import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from card_memory import peak  # noqa: E402
 from mrlang import _wcrr  # noqa: E402
-from mrlang._autograd import images_only  # noqa: E402
 
 
 def main():
@@ -32,25 +31,15 @@ def main():
     x = torch.randn(shape, dtype=torch.cfloat, device=a.device)
     prior = mr.priors.SmoothPrior(net, 1e-3, sigma=0.05)
     own = net.planes(a.n**2)
-    weights = [w for w in net.parameters() if w.ndim > 1]
 
-    def curvature(slope, point):
-        with images_only():
-            torch.autograd.grad(slope, point, x, retain_graph=True)
+    def learned():
+        torch.autograd.grad(prior._along(x, x, x.device), [*net.parameters()])
 
     print("| planes | gradient | curvature | weights |\n|---|---|---|---|")
     for count in a.planes:
         _wcrr._Job._step = lambda job, images=1, count=count: count
-        point = x.clone().requires_grad_()
-        slope = prior.gradient(point)
-        cells = []
-        for run in (
-            lambda: prior._both(x),
-            lambda slope=slope, point=point: curvature(slope, point),
-            lambda slope=slope: torch.autograd.grad(
-                slope, weights, x, retain_graph=True
-            ),
-        ):
+        bend, cells = prior._bending(x, x.device), []
+        for run in (lambda: prior._both(x), lambda bend=bend: bend(x), learned):
             took = []
             for _ in range(a.runs + 1):
                 if a.device == "cuda":
