@@ -175,7 +175,8 @@ def _constrained(normal: LinearOperator):
     inner = factors[ends[0] : ends[1]]
     while len(inner) > 2 and type(inner[0]) is Reshape and type(inner[-1]) is Reshape:
         inner = inner[1:-1]
-    if len(inner) < 2 or inner[-1].ishape != normal.ishape:
+    alone = len(inner) < 2 and "_apart" not in inner[0].__dict__
+    if alone or inner[-1].ishape != normal.ishape:
         return normal, None
     return _product(inner), real
 

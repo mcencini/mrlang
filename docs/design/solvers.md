@@ -56,6 +56,15 @@ planning of a whole solve needs. In short:
 - A combination that only one other operation reads becomes part of that one, so
   `(-tau, N z) + (tau, b) + z` is one pass over the arrays. In ADMM the
   relaxation, the dual, the shrinkage and the new dual are one pass too.
+- A shrinkage of finite differences that nobody else needs is no array (`Thin` in
+  `runtime/common/list.h`). Its readers form it from `w = z + u` and one real number an
+  entry of the image, as in `mr.admm`: the differences' adjoint of `2 z - w`, the sweep of
+  a field and the new `w` are the passes of `runtime/common/differences.h`. Forward only,
+  since a gradient reads `z`. Eight steps of 5 linear ones at 128^3, 4 coils, four CPU
+  cores: total variation 2026 to 1882 ms and 259 to 172 MiB, the generalized one 2811 to
+  2355 ms and 643 to 324 MiB. In loops of at most 200 turns (next section) of which only
+  the image is wanted, `w` itself is in half precision, as in `mr.admm`
+  (`Compiled::rough`): 131 and 243 MiB in the same time, the image as far off as there.
 - The gradient is the transposed list, made once from the same description: an
   operator becomes its adjoint, a combination hands its gradient to every array in
   it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
@@ -392,6 +401,32 @@ a frame (calibration apart) and MiB at the peak, against reading all frames firs
 | 40 x 270 x 310, GRAPPA | 12 | 209, 3984 | 156, 639 |
 
 The memory is the same for 20 frames and for 300. Calibration takes 1.1 to 1.9 s, once.
+
+### Priors across the frames of such a series
+
+`mr.joint_series` (`_across.py`) is `mr.fista` or `mr.admm` on all frames together, where the images do not fit.
+The encoding has to leave the places along the readout apart. If the prior does too (total variation or
+sparsity in time), all frames of a few places are solved to the end, then the next. Blocks of locally low rank join
+places, and with a random grid others in every iteration; but a block needs only its own places of the iteration
+before. So one sweep along the readout does every iteration on every block as soon as that is there, which is
+temporal blocking of stencils: what is held are the places between the first unfinished and the last brought. In less
+memory the iterations are shared out over several sweeps, with FISTA's two vectors in a file between them.
+
+`bench/joint_series.py`, 12 coils, 4 cores, 20 iterations (ADMM: with 3 of CG each), seconds from file to file and
+MiB at the peak:
+
+| | frames | images, MiB | all in memory | 1024 allowed | 256 | 64 |
+|---|---|---|---|---|---|---|
+| 4 x 240 x 240, low rank | 200 | 352 | 71.7, 2822 | 81.5, 739 | 80.8, 351 | 93.3, 210 |
+| 4 x 240 x 240, total variation | 200 | 352 | 36.6, 2287 | 68.3, 156 | 66.6, 156 | 71.3, 77 |
+| 5 x 136 x 156, low rank | 300 | 243 | 76.1, 2116 | | 79.8, 360 | 87.1, 237 |
+| 40 x 270 x 310, low rank | 20 | 511 | | 27.0, 730 | | |
+
+`memory` counts the images in work; the frame being read, the maps and one block's own arrays come on top, and one
+block is the least it can hold. Low rank gives the same images to 1.3e-5. Total variation differs by 1 % there, as
+the 3 steps of conjugate gradients in each iteration are chosen for the places at hand (`_places.py`); converged, the
+two agree (`test_joint_series.py`). It takes nearly twice the time at 4 x 240 x 240 because the normal
+operator is 3 times slower there a few places at a time, 3.4 ms for 1.1; at the other two sizes it is not slower.
 
 ### Total generalized variation
 
@@ -733,7 +768,12 @@ converged image, a step is one of conjugate gradients, and the memory beside the
 | infimal convolution, total variation | 3.1 s, 200 MiB, 0.26 % | 26.4 s, 393 MiB, 1.3 % |
 | infimal convolution, generalized | 4.5 s, 457 MiB, 0.72 % | 64.1 s, 987 MiB, 3.0 % |
 
-On an A40 at d35af46, one solve in a new process, so with what happens only once:
+Since then neither shrinkage is an array, nor the sums made of it (`Thin`, above). On a
+day when the machine was slower: total variation 6.5 to 5.8 s and 192 to 138 MiB, the
+generalized one 8.1 to 6.8 s and 455 to 267 MiB. With both `w` in half precision they
+take 118 and 206 MiB in the same time, and the image changes by 1e-5.
+
+On an A40 at d35af46, before that, one solve in a new process, so with what happens only once:
 
 | | 24 x 192^2 | 40 x 320^2 |
 |---|---|---|

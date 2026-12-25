@@ -706,6 +706,7 @@ class ProxStep:
         self.why = "" if hasattr(prior, "prox") else "a function"
         #: Whether it is called with what is in host memory as it is.
         self.from_host = bool(getattr(prior, "from_host", False))
+        self.steps, self.each, self._draw = [], (), None
         self.c = c = Prox()
         c.size = math.prod(self.shape)
         c.rank = len(self.shape)
@@ -776,7 +777,16 @@ class ProxStep:
         for i in range(int(skip), turns):
             for a, s in zip(axes, draw(), strict=True):
                 table[i * self.c.rank + a] = s
-        self.c.shifts, self.c.shift_count = table, turns
+        self.c.shifts, self.c.shift_count, self._draw = table, turns, draw
+
+    def shuffle(self, turns: int) -> None:
+        """Draws the random shifts of the next ``turns`` applications."""
+        if self._draw is not None:
+            self._draws(turns, False, self._draw)
+        for step, c in zip(self.steps, self.each, strict=True):
+            step.shuffle(turns)
+            if step._draw is not None:
+                c.shifts, c.shift_count = step.c.shifts, step.c.shift_count
 
     def _low_rank(self, turns: int, skip: bool, room: int) -> None:
         prior, c = self.prior, self.c

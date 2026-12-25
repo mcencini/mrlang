@@ -144,13 +144,13 @@ def test_a_series_on_a_basis_takes_it_and_agrees(real, monkeypatch):
     kind = torch.float32 if real else torch.complex64
     mask = (torch.rand(frames, *shape[:2], 1, generator=g) < 0.4).float()
     mask = mask.expand(frames, *shape).contiguous()
-    basis = torch.randn(frames, rank, dtype=kind, generator=g)
+    basis = torch.randn(rank, frames, dtype=kind, generator=g)
     A = mr.Sense(cplx(3, *shape), mask=mask, basis=basis)
     x, cpu = cplx(rank, *shape, seed=1), torch.device("cpu")
     want = A.H(A(x))
     monkeypatch.setattr(_runtime, "line_kernel", lambda *a, **k: True)
     monkeypatch.setattr(_runtime, "cpu_lines", lambda: True)
-    monkeypatch.setattr(_cost, "columned", lambda coils, image: True)
+    monkeypatch.setattr(_cost, "columned", lambda *a: True)
     made = _layout.columns(A.N, cpu)
     assert type(made._factors()[2]) is _layout._LineMix
     try:

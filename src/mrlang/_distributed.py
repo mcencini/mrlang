@@ -60,8 +60,7 @@ class _Enter(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g):
-        g = g.resolve_conj().clone(memory_format=torch.contiguous_format)
-        return _add_up(g, ctx.group), None
+        return _Leave.apply(g, ctx.group), None  # recorded, for a second derivative
 
     @staticmethod
     def jvp(ctx, dx, _):
@@ -79,7 +78,7 @@ class _Leave(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g):
-        return g, None
+        return _Enter.apply(g, ctx.group), None
 
     @staticmethod
     def jvp(ctx, dx, _):

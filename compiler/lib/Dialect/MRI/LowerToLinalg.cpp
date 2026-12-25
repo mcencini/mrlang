@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "Arithmetic.h"
 #include "mrlang/Dialect/MRI/MRIDialect.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
@@ -1181,8 +1182,8 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
         Value angle = nb.create<arith::MulFOp>(l, turns, constant(nb, l, 2 * M_PI));
         if (real != f64)
           angle = nb.create<arith::TruncFOp>(l, real, angle);
-        Value w = nb.create<complex::CreateOp>(l, elem, nb.create<math::CosOp>(l, angle),
-                                               nb.create<math::SinOp>(l, angle));
+        auto [sine, cosine] = Math{nb, l, cast<FloatType>(real), 1}.sincos(angle);
+        Value w = nb.create<complex::CreateOp>(l, elem, cosine, sine);
         nb.create<linalg::YieldOp>(l, emitProduct(nb, l, w, args[0], elem, false));
       });
   return Data(generic.getResult(0), x.sizes);

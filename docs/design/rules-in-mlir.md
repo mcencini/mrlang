@@ -134,7 +134,7 @@ gap marked "?" has never been measured.
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
-| `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
+| `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
@@ -180,7 +180,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    `emitColumns` takes 8 to 32 places of it through all coils before the next ones
    (`runtime/cuda/lines/columns.cuh`), with whole transforms along y and z in a core's
    cache. This is every Cartesian normal of that kind, not only motion: 12 coils at
-   32 x 432 x 496 with random lines take 249 ms and 62 MiB instead of 597 and 104. Small
+   32 x 432 x 496 with random lines take 249 ms and 62 MiB instead of 597 and 104. With a
+   temporal basis (T2 shuffling, 4 coefficients) 1643 ms and 246 MiB, the answer's 209
+   among them, instead of 3356 and 445. Small
    volumes keep whole transforms (`_cost.columned`). On a card the same product is three
    passes over one coil's volume where a transform along all axes is five. Right on a
    processor and compiled by nvcc; off (`MRLANG_COLUMNS=1` turns it on) until it is timed
