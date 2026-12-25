@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _parts, _stream, _tape
+from mrlang import _native, _parts, _stream, _tape, _turns
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -473,6 +473,8 @@ def test_the_steps_to_a_fixed_point_use_the_last_ones_arrays(monkeypatch):
         return run(self, values, inputs, drawn)
 
     monkeypatch.setattr(_tape.Compiled, "_run", noted)
+    # One after another, as where a loop of them has no room.
+    monkeypatch.setattr(_turns, "run", lambda _, state, *args, **how: (state, 0, False))
     block = mr.ADMMBlock(P.ImplicitPrior(D), rho=0.5)
     for anderson in (0, 3):
         made.clear()

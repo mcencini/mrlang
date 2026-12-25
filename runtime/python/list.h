@@ -123,7 +123,7 @@ PyObject *step_add(Step &step, int kind, mrlang::list::Terms source, int what,
   return object(step.nodes.back().out);
 }
 
-/// The solve that was added last begins at x0.
+/// The solve that was added last begins at x0, or the proximal step ends near it.
 PyObject *step_start(Step &step, int x0) {
   if (!known(step, {x0}))
     return nullptr;
@@ -334,7 +334,7 @@ PyMethodDef step_methods[] = {
     python<step_array>("array", "array(shape): the number of a new array"),
     python<step_add>("add", "add(kind, terms, what, t, part, shape, dual): the number of the "
                             "array it makes; a dual has the next one"),
-    python<step_start>("start", "start(x0): of the solve that was added last"),
+    python<step_start>("start", "start(x0): of the solve or proximal step that was added last"),
     python<step_resume>("resume", "resume(e, b): the same solve's; its last residual's number"),
     python<step_measure>("measure",
                          "measure(v, k): adds the square of an array's norm to number k"),
@@ -409,6 +409,21 @@ PyObject *compiled_steps(const Compiled &list) {
                      n.room[0] == NONE ? NONE : list.cell[n.room[0]]});
   return object(all);
 }
+/// The same steps by number in the list, and the places that hold nothing meanwhile
+PyObject *compiled_unused(const Compiled &list) {
+  std::vector<std::pair<int, std::vector<int>>> all;
+  for (int i = 0; i < int(list.steps.size()); ++i)
+    if (mrlang::list::proximal(list.steps[i]))
+      all.push_back({i, list.unused(i)});
+  return object(all);
+}
+/// Who takes the steps that are not C++, for the runs to come
+PyObject *compiled_calls(Compiled &list, Address called) {
+  if (PyErr_Occurred())
+    return nullptr;
+  list.layer.called = reinterpret_cast<mrlang_solvers::Called>(called.at);
+  return none();
+}
 /// The linear system it solves, or -1
 PyObject *compiled_system(const Compiled &list) {
   return object(list.solve == NONE ? NONE : list.steps[list.solve].what);
@@ -466,15 +481,21 @@ PyMethodDef compiled_methods[] = {
     python<compiled_places>("places", "places(): the arrays' shapes, and which is what"),
     python<compiled_programs>("programs", "programs(): the operators it applies"),
     python<compiled_steps>("steps", "steps(): the proximal steps it takes"),
+    python<compiled_unused>("unused", "unused(): of each such step its number, and the places "
+                                      "that hold nothing while it runs"),
+    python<compiled_calls>("calls", "calls(function): who takes the steps that are not C++"),
     python<compiled_system>("system", "system(): the linear system it solves, or -1"),
     python<compiled_halves>("halves", "halves(): its inputs in half precision"),
     python<compiled_shape>("shape", "shape(): of an image"),
     python<compiled_vectors>("vectors", "vectors(): the memory it needs, in images"),
-    python<compiled_bind>("bind", "bind(programs, system, buffers, steps): what it runs with, by address; "
-                                  "the address of the list (runtime/layers.h)"),
-    python<compiled_set>("set", "set(values, loose): the scalars, and a tolerance that is enough; the solve's rho"),
-    python<compiled_turns>("turns", "turns(values, count, still, loose, beside, mixing): how often it runs, and with "
-                                    "which scalars, the last of them again and again"),
+    python<compiled_bind>("bind",
+                          "bind(programs, system, buffers, steps): what it runs with, by address; "
+                          "the address of the list (runtime/layers.h)"),
+    python<compiled_set>(
+        "set", "set(values, loose): the scalars, and a tolerance that is enough; the solve's rho"),
+    python<compiled_turns>(
+        "turns", "turns(values, count, still, loose, beside, mixing): how often it runs, and with "
+                 "which scalars, the last of them again and again"),
     python<compiled_done>("done", "done(): how often it ran"),
     python<compiled_gradients>("gradients", "gradients(): the learned scalars', after a run"),
     {nullptr, nullptr, 0, nullptr}};

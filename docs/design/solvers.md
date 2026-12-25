@@ -81,8 +81,9 @@ planning of a whole solve needs. In short:
   last one ended with: one `A.N` fewer per step, for one more array, as in
   `mr.admm`. Not with a `rho` per iteration.
 - Arrays inside a step share memory once the last operation that reads them is over.
-- A network, or a prior that C++ does not know, ends the list. It runs in PyTorch
-  between two lists, each still in one piece.
+- A network, or a prior that C++ does not know, ends the list where a gradient is
+  recorded. It runs in PyTorch between two lists, each still in one piece. Where none is,
+  the list calls it (next section).
 - Where a gradient reaches what an operator is made of (learned coil maps), that
   operator runs on its own between two lists as well. Under forward mode or
   `torch.func`, and with `block.native = False`, PyTorch runs every operation. The
@@ -211,10 +212,21 @@ Steps whose arrays nobody sees in between are one loop in C++ (`src/mrlang/_turn
 infimal convolution makes it run as steps. The steps are described ahead with the
 scalars of each, a momentum or a `rho` that changes; as soon as one is the same as the
 last with the same settings, it stands for all that follow. Steps with the same list of
-operations run as that list again and again, after which its arrays change places. A
-prior or a block in Python keeps them apart. The results are the same numbers, bit by
+operations run as that list again and again, after which its arrays change places.
+A block of one's own, or a prior that may keep the arrays it is given, keeps them apart.
+The results are the same numbers, bit by
 bit. 16 x 160 x 160 with 8 coils on four CPU cores: 30 steps of `mr.pridu` 410 to 355 ms,
 until nothing moves 1177 to 416 ms, 20 of ADMM with total variation 370 to 342 ms.
+
+A denoiser is called from inside the loop, as `mr.admm` does it (`Called` in
+`runtime/common/ops.h`): the list has the proximal step as an operation, and which prior
+takes it in which step is told to the run, so one list serves priors that change from step
+to step. While the network runs it may use the memory of all arrays that hold nothing just
+then, by the list's own plan (`Compiled::unused`). Before, every call ended one loop and
+began another, with its arrays, scalars and a wait for the card: six steps of ADMM took 11
+runs of the C++ code for each part of the image, now 2. The images are the same bit by
+bit. On four CPU cores, 96^3 and 8 coils, a step takes the same 200 ms, 32 places at a
+time in 33 MiB (39 before) and FISTA in 20 (33).
 
 ## Deep equilibrium
 
@@ -228,8 +240,7 @@ half as many with ADMM and total variation. Around a small network that does not
 (32^3, 4 coils, `tol` 1e-4) 33 steps forward and 42 of the gradient became 17 and 21 with
 `anderson=3`, and 15 and 15 with 5. It keeps ten arrays, of ADMM only `z + u` and what
 that was off by: the image and the residual are those of the last step. The mixing is a
-part of the loop in C++ (`mix` in `runtime/layers.h`), which Python calls by itself where
-the step has a network in it. On a card large arrays of older steps stay in page-locked
+part of the loop in C++ (`mix` in `runtime/layers.h`), networks included. On a card large arrays of older steps stay in page-locked
 host memory, where the passes read them, so the card holds one array more than without.
 
 While a step of the gradient solves its linear system, three large images wait in host
