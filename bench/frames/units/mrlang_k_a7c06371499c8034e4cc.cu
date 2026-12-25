@@ -37,6 +37,7 @@ struct In {
 
 struct Mid {
 	Run r;
+	MRLANG_DEVICE float fetch(size_t g) const { return widen(r.w2[g]); }
 	MRLANG_DEVICE cplx mid(size_t g, cplx v) const
 	{
 		v = cscale(v, widen(r.w2[g]));

@@ -22,6 +22,10 @@ p.add_argument("how")
 p.add_argument("--rank", type=int, default=0)
 p.add_argument("--coils", type=int, default=4)
 p.add_argument("--sweep", action="store_true")
+p.add_argument("--threads", default="128,192,256,320,384,512", help="for the sweep")
+p.add_argument(
+    "--shapes", default="4x1,8x2,16x4,16x8", help="lines x rows, for the sweep"
+)
 p.add_argument("--tune", default="", help="threads=256,strided=8,inner=2,bare=1")
 a = p.parse_args()
 n, dev = a.n, torch.device("cuda")
@@ -101,8 +105,8 @@ print("arguments of the first:", out[0][1])
 y = N(x)
 print(f"answer {float(y.norm()):.9g} {complex(y.reshape(-1)[::997].sum()):.7g}")
 if a.sweep:
-    for threads in (128, 192, 256, 320, 384, 512):
-        for strided, inner in ((4, 1), (8, 2), (16, 4), (16, 8)):
+    for threads in map(int, a.threads.split(",")):
+        for strided, inner in (map(int, s.split("x")) for s in a.shapes.split(",")):
             _runtime.tune_lines(threads=threads, strided=strided, inner=inner)
             out, busy, span = kernels(3)
             passes = collections.OrderedDict()
