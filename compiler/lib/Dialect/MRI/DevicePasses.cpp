@@ -388,6 +388,16 @@ struct BlocksAtLaunchPass
           launch, launch.getKernelAttr());
       if (!f)
         return fail("no kernel");
+      // A launch written with a block of its own shape (LowerMatrix.cpp): its threads
+      // are fixed, and so are the constants in it, which came to it as arguments.
+      if (!matchPattern(launch.getBlockSizeOperandValues().y, m_One())) {
+        OpBuilder b(f.getContext());
+        b.setInsertionPointToStart(&f.getBody().front());
+        for (auto [i, given] : llvm::enumerate(launch.getKernelOperands()))
+          if (Operation *made = given.getDefiningOp<arith::ConstantOp>())
+            f.getArgument(i).replaceAllUsesWith(b.clone(*made)->getResult(0));
+        return WalkResult::advance();
+      }
       auto block = placed<gpu::BlockIdOp>(f);
       auto thread = placed<gpu::ThreadIdOp>(f);
       if (!block || !thread)

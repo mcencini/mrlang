@@ -122,8 +122,8 @@ def test_a_block_may_have_any_number_of_threads(ptx):
     assert len(re.findall(r"%ntid\.x", ptx)) == kernels
 
 
-@pytest.mark.parametrize("how", ["", "together=true", "together=true squares=true"])
-def test_a_matrix_along_the_last_axis_stays_in_registers(how, tmp_path):
+@pytest.mark.parametrize("how, kernels", [("", 4), ("tiles=1", 5)])
+def test_a_matrix_along_the_last_axis_stays_in_registers(how, kernels, tmp_path):
     """A thread that keeps its matrix entries on a stack takes four times as long."""
     sys.path[:0] = [str(ROOT / "src")]
     import torch
@@ -144,5 +144,5 @@ def test_a_matrix_along_the_last_axis_stays_in_registers(how, tmp_path):
         code = _compile._ir(text, True, "cuda", tmp_path).read_text()
     finally:
         patch.undo()
-    # Two kernels: the matrix is turned or packed first.
-    assert code.count(".visible .entry") == 2 and "__local_depot" not in code
+    # Two kernels a way, as the matrix is turned or packed first, and one with tiles.
+    assert code.count(".visible .entry") == kernels and "__local_depot" not in code
