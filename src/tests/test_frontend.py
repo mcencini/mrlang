@@ -3926,11 +3926,16 @@ def test_the_line_libraries_are_here():
 
 
 def _as_on_card(points, adjoint, batch, image, samples, maps, weights, scale, add):
-    """``_Points.run_on_card`` made of plain transforms."""
+    """``_Points.transform`` made of plain transforms."""
     w = 1.0 if weights is None else weights
     if adjoint:
         each = torch.empty_like(maps)
-        points.run(True, batch, each, (samples * torch.conj(w)).contiguous())
+        points.run(
+            True,
+            batch,
+            each,
+            (samples * (w if weights is None else w.conj())).contiguous(),
+        )
         made, to = (each * maps.conj()).sum(0) * scale, image
     else:
         each = torch.empty_like(samples)
@@ -3944,7 +3949,7 @@ def _as_on_card(points, adjoint, batch, image, samples, maps, weights, scale, ad
 @pytest.mark.parametrize("coils", [1, 3])
 def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis, monkeypatch):
     """The step a card takes for coil maps beside a NUFFT with a basis, here
-    over a stand-in for ``run_on_card`` made of plain transforms."""
+    over a stand-in for ``transform`` made of plain transforms."""
     from mrlang._nufft import _Points, _SenseNUFFT
 
     torch.manual_seed(0)
@@ -3963,7 +3968,7 @@ def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis, monke
     x = torch.randn(A.ishape, dtype=torch.complex64)
     y = torch.randn(A.oshape, dtype=torch.complex64)
     wants = A(x), A.H(y)
-    monkeypatch.setattr(_Points, "run_on_card", _as_on_card)
+    monkeypatch.setattr(_Points, "transform", _as_on_card)
     for step, given, wanted in zip(steps, (x, y), wants, strict=True):
         assert tuple(step.ishape) == tuple(given.shape)
         out = step._apply_native(given)
@@ -3977,47 +3982,38 @@ def test_fused_coil_transform_with_a_basis(coils, weighted, complex_basis, monke
 
 @pytest.mark.parametrize("ranked", [False, True])
 @pytest.mark.parametrize("coils, slab", [(5, 1), (4, 2)])
+@pytest.mark.parametrize("library", [False, True])
 def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
-    coils, slab, ranked, monkeypatch
+    coils, slab, ranked, library, monkeypatch
 ):
     """Of the slabs of an adjoint or a normal only the first writes; the others
-    are told to add, and only in their last step.
-    The plan is a card's, its transforms are the CPU's."""
-    from mrlang import _apply
-    from mrlang._nufft import _Points, _SenseNUFFT
+    are told to add, and only in their last step.  Without the ``library`` the
+    transforms are plain ones, as for a card."""
+    from mrlang import _apply, _runtime
+    from mrlang._nufft import _Points
 
+    lib = _runtime.nufft_library("cpu")
+    if library and not lib.mrlang_fused:
+        pytest.skip("a library from before it took coil maps")
     torch.manual_seed(0)
     traj = torch.rand(5, 60, 3) * 8 - 4
     maps = torch.randn(coils, 8, 8, 8, dtype=torch.complex64)
-    basis = torch.randn(2, 5) if ranked else None
-    w = torch.rand(5, 60)
+    basis, w = torch.randn(2, 5) if ranked else None, torch.rand(5, 60)
     A = mr.Sense(maps, traj=traj, basis=basis, weights=w, toeplitz=False)
-    N = A.H @ A
     x = torch.randn(A.ishape, dtype=torch.complex64)
     y = torch.randn(A.oshape, dtype=torch.complex64)
-    want = A.H(y), A.H(A(x))
+    nufft, C = A.factors
+    want = C.H(nufft.H(y)), C.H(nufft.H(nufft(C(x))))
+    told, real = [], _Points.transform
 
-    planned, cuda = _apply._plan, torch.device("cuda")
-
-    def plan(op, device, dtype):
-        order = list(reversed(op._factors()))
-        pairs = zip(order[::2], order[1::2], strict=False)
-        fused = [_SenseNUFFT.match(a, b, cuda) for a, b in pairs]
-        if len(order) % 2 or not all(fused):
-            return planned(op, device, dtype)
-        kept = op.__dict__.setdefault("_fused_here", fused)
-        return _apply.Plan([_apply.Step(f, None, []) for f in kept], fused=False)
-
-    told = []
-
-    def run_on_card(self, adjoint, *given):
+    def transform(self, adjoint, *given):
         told.append((adjoint, given[-1]))
-        _as_on_card(self, adjoint, *given)
+        (real if library else _as_on_card)(self, adjoint, *given)
 
-    monkeypatch.setattr(_apply, "_plan", plan)
-    monkeypatch.setattr(_Points, "run_on_card", run_on_card)
+    monkeypatch.setattr(lib, "mrlang_fused", True)
+    monkeypatch.setattr(_Points, "transform", transform)
     slabs, rank = coils // slab, 2 if ranked else 1
-    for op, given, wanted in ((A.H, y, want[0]), (N, x, want[1])):
+    for op, given, wanted in ((A.H, y, want[0]), (A.H @ A, x, want[1])):
         for into in (None, torch.full(A.ishape, 3e33, dtype=torch.complex64)):
             told.clear()
             with mr.memory(slab=slab):
@@ -4027,8 +4023,49 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
             adds = [add for adjoint, add in told if adjoint]
             assert adds == [k > 0 for k in range(slabs) for _ in range(rank)]
             adds = [add for adjoint, add in told if not adjoint]
-            ways = slabs if op is N else 0
+            ways = slabs if op is not A.H else 0
             assert adds == [a > 0 for _ in range(ways) for a in range(rank)]
+
+
+@pytest.mark.parametrize("shape", [(90, 100), (22, 24, 26)])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_library_applies_maps_weights_and_scale(shape, weighted):
+    """The CPU's transform with coil maps against its plain one, over more than
+    one block of the products and written to or added."""
+    from mrlang import _runtime
+
+    if not _runtime.nufft_library("cpu").mrlang_fused:
+        pytest.skip("a library from before it took coil maps")
+    torch.manual_seed(1)
+    coils, count = 3, 9000
+    traj = (torch.rand(count, len(shape)) - 0.5) * shape[0]
+    points = mr.NUFFT(traj, (coils, *shape))._points
+    maps = torch.randn(coils, *shape, dtype=torch.complex64)
+    weights = torch.randn(count, dtype=torch.complex64) if weighted else None
+    x = torch.randn(shape, dtype=torch.complex64)
+    y = torch.randn(coils, count, dtype=torch.complex64)
+    for adjoint in (False, True):
+        for add in (False, True):
+            made = []
+            for run in (type(points).transform, _as_on_card):
+                image, samples = x.clone(), y.clone()
+                run(points, adjoint, coils, image, samples, maps, weights, 0.3, add)
+                kept, given = (samples, y) if adjoint else (image, x)
+                assert torch.equal(kept, given)
+                made.append(image if adjoint else samples)
+            assert (made[0] - made[1]).norm() < 1e-5 * made[1].norm()
+
+
+def test_one_coil_as_a_kernel_with_a_basis():
+    """The maps' product then has no repeated axes to look for."""
+    torch.manual_seed(2)
+    kernel = torch.randn(1, 4, 4, dtype=torch.complex64)
+    traj = (torch.rand(5, 60, 2) - 0.5) * 16
+    given = dict(traj=traj, basis=torch.randn(2, 5), toeplitz=False)
+    A = mr.Sense(kernel, (2, 16, 16), kernels=True, **given)
+    B = mr.Sense(mr.CoilKernels(kernel, (16, 16)).weights, **given)
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    assert (A(x) - B(x)).norm() < 1e-5 * B(x).norm()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no card")

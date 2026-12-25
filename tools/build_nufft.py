@@ -166,8 +166,8 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
         ]
         ducc = next(cpm.glob("ducc0/*/src"))
         obj = build / "mrlang_nufft.o"
-        compile_flags = ["-O2", "-std=c++17", "-fvisibility=hidden", *arch.split()]
-        compile_flags.append("-DMRLANG_FOREIGN_OPENMP")
+        compile_flags = ["-O3", "-std=c++17", "-fvisibility=hidden", *arch.split()]
+        compile_flags += ["-DMRLANG_FOREIGN_OPENMP", *omp.split()]
         run(
             [tools["c++"], *compile_flags, f"-I{src / 'include'}", f"-I{ducc}"]
             + ["-c", ROOT / "runtime" / "cpu" / "nufft.cpp", "-o", obj]
@@ -241,18 +241,18 @@ def main() -> None:
         ducc = ducc or next((work / "cpm").glob("ducc0/*/src"))
         dst = out / f"nufft_cpu_{level}.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+        obj = build / "mrlang_nufft.o"
+        # Apart from linking, which must not bring an OpenMP runtime in.
+        run(
+            [cxx, "-O3", "-std=c++17", "-fPIC", "-fopenmp", "-fvisibility=hidden"]
+            + [*_level_flags(level), f"-I{src / 'include'}", f"-I{ducc}"]
+            + ["-c", ROOT / "runtime" / "cpu" / "nufft.cpp", "-o", obj]
+        )
         run(
             [
                 cxx,
-                "-O2",
-                "-std=c++17",
-                "-fPIC",
                 "-shared",
-                "-fvisibility=hidden",
-                *_level_flags(level),
-                f"-I{src / 'include'}",
-                f"-I{ducc}",
-                ROOT / "runtime" / "cpu" / "nufft.cpp",
+                obj,
                 build / "src" / "libfinufft.a",
                 build / "src" / "common" / "libfinufft_common.a",
                 build / "src" / "libducc0.a",

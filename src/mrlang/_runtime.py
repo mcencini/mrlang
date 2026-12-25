@@ -233,6 +233,15 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
                 ctypes.cast(shared.mrlang_cpu_fft_strided_f32, ctypes.c_void_p),
                 ctypes.cast(shared.mrlang_cpu_fft_strided_f64, ctypes.c_void_p),
             )
+            # Transforms of an image times coil maps: absent from older builds.
+            lib.mrlang_fused = hasattr(lib, "mrlang_cpu_nufft_sense")
+            if lib.mrlang_fused:
+                sense = lib.mrlang_cpu_nufft_sense
+                sense.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                lib.mrlang_cpu_nufft_set_memory(
+                    ctypes.cast(shared.mrlang_take, ctypes.c_void_p),
+                    ctypes.cast(shared.mrlang_give, ctypes.c_void_p),
+                )
         pre = f"mrlang_{kind}_nufft_"
         getattr(lib, pre + "last_error").restype = ctypes.c_char_p
         create = getattr(lib, pre + "create")
