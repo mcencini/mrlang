@@ -672,7 +672,9 @@ class Denoiser(nn.Module):
                 kinds.append("batch")
             if graphs:  # which more patches may have made pointless
                 kinds.append("plain")
-            pace = self._pace[shape] = _Pace(kinds, self.channels_last is True)
+            batch = 1 if self.batch == "auto" else self.batch
+            pace = _Pace(kinds, self.channels_last is True, batch)
+            self._pace[shape] = pace
 
         def load() -> _Load:
             limit = self._limit.get(shape, _UNLIMITED)
@@ -686,6 +688,8 @@ class Denoiser(nn.Module):
         if long or long != pace.long:  # short calls are counted, and timed, together
             pace.passes, pace._times = 0, []
         pace.long = long
+        if self.batch == "auto" and not pace.kinds:
+            pace.resume()
         return pace
 
     @contextlib.contextmanager
@@ -1332,10 +1336,11 @@ class _Pace:
     LONG = 6  # passes in a call from which they are timed together, as they overlap
     SETTLE = 2  # passes before a clock starts: kernels load, libraries set up
 
-    def __init__(self, kinds: Sequence[str], last: bool = False) -> None:
+    def __init__(self, kinds: Sequence[str], last=False, batch: int = 1) -> None:
         self.kinds = list(kinds)
-        self.now = self.best = _Way(last=last)
+        self.now = self.best = _Way(batch, last=last)
         self.rate = None  # patches per second, the best way
+        self.tried = batch  # the most patches in a pass that was timed
         self.long, self.load, self.recording = False, _Load, 0.0
         self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
 
@@ -1379,9 +1384,23 @@ class _Pace:
     def _judge(self, rate: float) -> bool:
         """What was tried ran at ``rate``: keep it or not, and try the next."""
         was = self.now
+        self.tried = max(self.tried, was.batch)
         left = tuple(map(_CHANGES.index, self.kinds))
         known = -1.0 if self.rate is None else self.rate
-        found = extension().judged(left, was, self.best, known, rate, self.load())
+        return self._follow(
+            extension().judged(left, was, self.best, known, rate, self.load())
+        )
+
+    def resume(self) -> bool:
+        """Whether there is room by now for more patches than were tried."""
+        if self.rate is None:
+            return False
+        return self._follow(
+            extension().resumed(self.best, self.rate, self.tried, self.load())
+        )
+
+    def _follow(self, found) -> bool:
+        was = self.now
         left, now, best, self.rate = found
         self.kinds = [_CHANGES[i] for i in left]
         self.now, self.best = _Way(*now), _Way(*best)

@@ -88,6 +88,21 @@ def largest(parts, iters: int, noise: Callable) -> float | None:
         return _native.lanczos(normal, r, iters, launch)
 
 
+def _called(prior, shape, device) -> bool:
+    """Whether a prior with random shifts has no step in C++ for images of ``shape``.
+    Called from there, each part would draw shifts of its own."""
+    from . import priors
+
+    if type(prior) is priors.Average:
+        lib = _native.solver_library(device.type)
+        if not hasattr(lib, f"mrlang_{device.type}_averages"):
+            return True
+        return any(_called(p, shape, device) for p in prior.priors)
+    if type(prior) not in (priors.LocallyLowRank, priors.LocallySparse):
+        return False
+    return prior._table(tuple(shape), device.type) is None
+
+
 def solve(
     parts, solver: str, run: Callable, b: torch.Tensor, x0, tol: float = 0.0
 ) -> torch.Tensor | None:
@@ -101,6 +116,8 @@ def solve(
     if any(type(p) is ImplicitPrior for p in parts.priors):
         return None  # its random shifts are those of the first part in all others
     if _native.library(b) is None:
+        return None
+    if any(_called(p, parts.like.shape, parts.device) for p in parts.priors):
         return None
     b = b.contiguous()
     x = torch.empty_like(b)

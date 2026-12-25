@@ -141,10 +141,7 @@ class Parts:
         parts, found = self.parts, [None] * len(self.needs)
         wanted = [i for i, need in enumerate(self.needs) if need]
         starts, whole = parts.starts(), _items.size(g, 1.0)
-        own = [
-            getattr(getattr(p, "denoiser", p), "_generator", None) for p in parts.priors
-        ]
-        now = [(p, p.get_state()) for p in own if p is not None]
+        now = [(g, g.get_state()) for g in _places.generators(parts.priors)]
         again = torch._C._autograd._get_current_graph_task_keep_graph()
         for at, after in zip(starts, [*starts[1:], None], strict=True):
             back = parts._bring(g, at)

@@ -22,6 +22,7 @@ section IV; BART's users, who transform the readout and loop over it.
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import types
@@ -65,6 +66,21 @@ def _axes(prior) -> tuple[int, ...] | None:
     return (*getattr(prior, "axes", ()), *getattr(prior, "joint_axes", ()))
 
 
+def _weighed(prior, shape: Sequence[int]):
+    """A moved prior as it is to be on a few places of an image of ``shape``: the
+    weight of locally low rank follows the number of blocks, which stays that of the
+    whole image."""
+    from . import priors
+
+    if type(prior) is priors.Average:
+        return priors.Average(*(_weighed(p, shape) for p in prior.priors))
+    if type(prior) is not priors.LocallyLowRank or torch.is_tensor(prior.weight):
+        return prior
+    few = copy.copy(prior)
+    few.scaled, few.weight = False, prior._grid(shape)[2]
+    return few
+
+
 def _apart(prior, rank: int) -> bool:
     """Whether a prior, moved, leaves the places along the first axis of an
     image of ``rank`` axes apart."""
@@ -76,6 +92,16 @@ def _apart(prior, rank: int) -> bool:
         denoiser = prior.denoiser
         known = isinstance(denoiser, Denoiser) and not denoiser._forward_hooks
         return known and prior._transform is None and denoiser._stacks(rank)
+    if type(prior) is priors.LocallyLowRank:
+        # Without joint axes every other one is, those places among them.
+        if prior.scaled or prior.joint_axes is None:
+            return False
+        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
+    if type(prior) is priors.LocallySparse:
+        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
+    if type(prior) is priors.Average:
+        known = priors.L1, priors.Wavelet, priors.LocallyLowRank, priors.LocallySparse
+        return all(type(p) in known and _apart(p, rank) for p in prior.priors)
     axes = _axes(prior)
     return axes is not None and all(a % rank for a in axes)
 
@@ -97,13 +123,23 @@ def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
     return b.reshape(-1, *normal.ishape)
 
 
+def generators(priors: Sequence) -> list[torch.Generator]:
+    """Those that the priors draw their random shifts from."""
+    from .priors import Average
+
+    found = []
+    for p in priors:
+        if type(p) is Average:
+            found += generators(p.priors)
+        else:
+            found.append(getattr(getattr(p, "denoiser", p), "_generator", None))
+    return [g for g in found if g is not None]
+
+
 def replay(priors: Sequence) -> Callable[[], None]:
     """Sets the random shifts of the priors back to where they are now: they are
     those of one run, for every part and image."""
-    made = [
-        getattr(getattr(p, "denoiser", p), "_generator", None) for p in priors
-    ]  # fmt: skip
-    drawn = [(g, g.get_state()) for g in made if g is not None]
+    drawn = [(g, g.get_state()) for g in generators(priors)]
 
     def back() -> None:
         for g, state in drawn:
@@ -150,6 +186,7 @@ def plan(
     if flat is None or (real is not None and device.type != "cpu"):
         return None
     priors = [_layout.moved(p, flat.order) for p in priors]
+    priors = [_weighed(p, flat.image) for p in priors]
     if not all(p is not None and _apart(p, b.dim()) for p in priors):
         return None
     terms = [_turned(g, flat.order, b.shape) for g in terms]

@@ -23,6 +23,7 @@
 #define __device__
 #define __host__
 #define __global__ static
+#define __launch_bounds__(...)
 #define __forceinline__ inline
 #define __shared__ static
 #define __align__(n) __attribute__((aligned(n)))

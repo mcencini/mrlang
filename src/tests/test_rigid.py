@@ -513,24 +513,40 @@ def test_solves_learn_the_poses(solve, device):
 
 
 def by_sums(E, x, turns, shifts):
-    """The normal operator of shots with any positions, summed over all voxels."""
+    """The normal operator of shots with any positions, summed over all voxels.
+    There and back by a NUFFT is no judge: on an A40 its gradient by the poses is up to
+    7e-3 off."""
     S = torch.stack([E._map(c) for c in range(COILS)])
     n = [torch.arange(m, device=x.device).double() - m // 2 for m in SHAPE]
     basis = torch.ones(1, SHOTS) if E._basis is None else E._basis
+    still, extent = E.coil_frame == "object", E._extent().to(x.device)
+    k, owner = E._positions()
     y = torch.zeros_like(x)
-    for s, k in enumerate(E.traj.to(x.device).double()):
+    for s in range(SHOTS):
+        at = k[owner == s].reshape(-1, 3)
         T = mr.RigidTransform(SHAPE, VOXEL, turns[s], shifts[s])
-        turned = torch.stack([T(v) for v in x.reshape(-1, *SHAPE)])
+        if still:  # the coils go along: the samples turn, their phase cancels
+            at, turned = at @ turns[s].to(at), x.reshape(-1, *SHAPE)
+        else:
+            turned = torch.stack([T(v) for v in x.reshape(-1, *SHAPE)])
+        at = at * extent
         b = basis[:, s].to(turned)
         e = [
-            torch.exp(-2j * torch.pi * k[:, 2 - a, None] * n[a] / SHAPE[a])
+            torch.exp(-2j * torch.pi * at[:, 2 - a, None] * n[a] / SHAPE[a])
             for a in range(3)
         ]
-        image = S * torch.einsum("r,rzyx->zyx", b, turned)
-        there = torch.einsum("sz,sy,sx,czyx->cs", *e, image.to(torch.complex128))
-        back = torch.einsum("sz,sy,sx,cs->czyx", *(f.conj() for f in e), there)
+        image = (S * torch.einsum("r,rzyx->zyx", b, turned)).to(torch.complex128)
+        there = torch.einsum("czyx,sx->czys", image, e[2])
+        there = torch.einsum("czys,sy->czs", there, e[1])
+        there = torch.einsum("czs,sz->cs", there, e[0])
+        back = torch.einsum("cs,sz->czs", there, e[0].conj())
+        back = torch.einsum("czs,sy->czys", back, e[1].conj())
+        back = torch.einsum("czys,sx->czyx", back, e[2].conj())
         back = (S.conj() * back).sum(0).to(turned) / math.prod(SHAPE)
-        y = y + torch.stack([T.H(v.conj() * back) for v in b]).reshape(x.shape)
+        parts = [v.conj() * back for v in b]
+        y = y + torch.stack(parts if still else [T.H(v) for v in parts]).reshape(
+            x.shape
+        )
     return y
 
 
@@ -557,13 +573,12 @@ def test_the_normal_operator_has_the_derivative_of_its_parts(more, coil_frame, d
         at, A = x.clone().requires_grad_(), E.posed(turns, shifts)
         if whole:
             y = A.N(at)
-        elif more != "lines" and coil_frame == "scanner":
-            # There and back by a NUFFT is no judge: on an A40 its gradient by the
-            # poses is up to 7e-3 off, that of the normal operator 5e-4.
+        elif more != "lines" or coil_frame == "object":
             y = by_sums(E, at, turns, shifts)
         else:
             y = A.H(A(at))
-        got.append((y.detach(), *torch.autograd.grad(y, (at, turns, shifts), g)))
+        given = torch.autograd.grad(y, (at, turns, shifts), g, materialize_grads=True)
+        got.append((y.detach(), *given))
     for one, other in zip(got[0][:3], got[1][:3], strict=True):
         assert rel(one, other) < 3e-3  # the accuracy of a NUFFT
     if coil_frame == "scanner":
@@ -618,7 +633,7 @@ def test_coils_that_move_learn_without_the_samples_of_all_coils(
     device, halves, monkeypatch
 ):
     """The gradient by the poses through the normal operator keeps the image alone,
-    also in an unrolled network, and is that of the samples written out."""
+    also in an unrolled network, and is that of sums over all voxels."""
     g = torch.Generator().manual_seed(4)
     monkeypatch.setattr(mr._rigid._TurnedNormal, "HALVES", halves)
     many = 2000  # samples of a shot
@@ -628,7 +643,8 @@ def test_coils_that_move_learn_without_the_samples_of_all_coils(
     x = cplx(*SHAPE, seed=6).to(device)
     leaves = [t.clone().requires_grad_() for t in poses()]
     A, sizes = E.posed(*leaves), []
-    want = torch.autograd.grad(A(x).abs().square().sum(), leaves, retain_graph=True)
+    want = (x.conj() * by_sums(E, x, *leaves)).real.sum()
+    want = torch.autograd.grad(want, leaves[:1])
 
     def keep(t):
         sizes.append(t.numel())

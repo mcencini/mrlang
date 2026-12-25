@@ -266,6 +266,9 @@ def test_nothing_is_left_when_it_goes():
     import gc
     import weakref
 
+    from mrlang import _distributed
+
+    gc.collect()
     maps, make = encodings()["radial"]
     gc.disable()
     try:
@@ -274,6 +277,7 @@ def test_nothing_is_left_when_it_goes():
         seen = [weakref.ref(op) for op, _ in D.parts] + [weakref.ref(D.N)]
         del D
         assert [r() for r in seen] == [None] * len(seen)
+        assert not any(isinstance(o, _distributed.Part) for o in gc.get_objects())
     finally:
         gc.enable()
 

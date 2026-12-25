@@ -564,6 +564,29 @@ random 40 % of the samples, four CPU cores, distance to the solution):
 
 Other ratios of its two step sizes (0.003 to 0.3) left 3.6 to 12 % after 200 steps.
 
+What `mr.pridu` holds (`_pridu.py`). BART's step begins with the operator and ends with
+the image; here a step begins with the priors, one turn of the same circle. Then the
+extrapolated image is read by the transform as soon as it is there, and its memory is
+free after `A.N`. And what a prior is applied to next, `w = G ahead + u`, stands for the
+dual `u = w - prox(w)`: as in ADMM, the shrinkage of finite differences is a factor an
+entry, formed where it is read, and with only passes reading `w` it is in half precision
+where the image alone is wanted and the steps are up to 200. The step sizes come from
+the largest eigenvalue, whose estimate held more than the steps did with a field:
+`Strained.gram` forms the product a component at a time, and Lanczos' method no longer
+keeps the solution that nobody reads (for every solver: 3 arrays, not 4). In images,
+beside `b`, 4 coils on the CPU at 96^3 and 160^3, times at 96^3:
+
+| | before | now |
+|---|---|---|
+| total variation | 10.0, 30 ms a step | 6.0, 24 to 27 ms |
+| total generalized variation | 37.0, 51 ms | 20.0, 49 to 60 ms |
+| training 6 steps, total variation | 337 MiB, 479 ms | 317 MiB, 443 to 475 ms |
+| the same, generalized | 702 MiB, 963 ms | 628 MiB, 864 to 899 ms |
+
+The images differ by 5e-6, those of whole precision by rounding. Before a prior that
+PyTorch runs, a step by itself forms the dual in an array of its own. Not run on a card
+yet; the passes were checked by running a card's version on the CPU.
+
 FISTA's gradient is not needed after its step, so the coefficients of a wavelet prior
 lie in the same memory. A prior that is called back, a network say, has that memory
 while it runs, and in ADMM that of the linear solve.
@@ -702,6 +725,68 @@ data only: complex blocks with singular values over the threshold can come out a
 Seen with bartorch 0.0.63 on noise plus three components, 4 joint entries, 8 x 8 blocks:
 3 of 64 blocks, one with a singular value of 25 at a threshold of 9.9. Here the bound is
 from `X X^H`.
+
+The blocks themselves, where they lie, which gives the result for an entry and in which
+order they run in place, are `runtime/blocks.h`. What is done to a block is a second
+file: `low_rank.h`, or `block_transform.h` for `priors.LocallySparse`, a cosine transform
+(or any orthonormal matrices) of each block with coefficients shrunk together along the
+joint axes. Beside low rank across coils that is the second penalty of CLEAR (Trzasko and
+Manduca, ISMRM 2012, abstract 517). Both have the same C interface, so the solvers and
+the lists of layers run either. A one-level or deeper Haar wavelet inside blocks of a
+power of two is the global one with as many levels, so it has no kernel of its own.
+
+Four CPU cores (AVX-512), one step in place, milliseconds and MiB beside the image:
+
+| | low rank | `LocallySparse`, joint | `LocallySparse`, echoes transformed | global `dau2`, joint |
+|---|---|---|---|---|
+| 4 x 128^3, blocks of 8 | 8.8, 0 | 14.0, 1 | 16.5, 2 | 70.2, 334 |
+| 4 x 192^3, blocks of 8 | 33.4, 0 | 49.1, 1 | 63.0, 2 | 273.8, 1112 |
+| 8 x 256^2, blocks of 8 | 1.1, 0 | 0.7, 0 | 1.3, 0 | 4.9, 16 |
+
+What they are worth, on one brain slice of 160 x 160 with simulated coils and echoes,
+random samples, noise of 1 % of the maximum, each weight the best of a grid, 50 steps of
+ADMM, two random patterns: error of the image in percent.
+
+| | 8 coils without maps, 3-fold | 8 echoes, 4-fold |
+|---|---|---|
+| low rank | 3.7, 3.7 | 5.5, 5.5 |
+| global `dau2`, joint | 4.8, 4.9 | 7.7, 7.6 |
+| `LocallySparse`, joint | 5.1, 5.1 | 8.0, 7.9 |
+| `LocallySparse`, echoes or coils transformed | 5.2, 5.2 | 5.7, 5.6 |
+| low rank and global `dau2`, joint | 3.3, 3.4 | 5.1, 5.1 |
+| low rank and `LocallySparse`, joint | 3.4, 3.4 | 5.2, 5.2 |
+
+A second penalty beside low rank helps, as CLEAR's authors found; whether it is in blocks
+matters little. Blocks save the memory of the coefficients and most of the time.
+
+`priors.Average` makes one prior of several, for the solvers and blocks that take one: the
+mean of their proximal steps, each as many times longer as there are priors. This is the
+proximal average (Bauschke et al. 2008; Yu, NIPS 2013), and CLEAR's step. It is a kind of
+step of the C++ solvers (`average` in `runtime/solvers.h`); in the lists of layers its
+steps are operations of their own, with a gradient for every weight. FISTA keeps its plain
+momentum with it, since the average is the step of another function for every length.
+`mr.admm` with a list of priors solves the sum exactly. On the slice above, with low rank
+and a joint `dau2` or `LocallySparse` on fixed grids, the image of FISTA is this far from
+ADMM's, in percent, and in proportion to the step from there on:
+
+| step | 1 | 0.5 | 0.25 | 0.1 |
+|---|---|---|---|---|
+| 8 coils without maps, 3-fold | 1.4 | 0.8 | 0.5 | 0.2 |
+| 8 echoes, 4-fold | 1.1 | 0.6 | 0.4 | 0.2 |
+
+At step 1 the error of the image is 0.3 points above ADMM's (4.1 for 3.8, 5.8 for 5.5).
+
+The sum so far takes one more image, two from three priors on. In FISTA the first is the
+memory of the gradient. Milliseconds an iteration on four CPU cores, with an operator that
+is one multiplication; all peak at 5.0 to 5.2 images:
+
+| | low rank | `LocallySparse` | both | both, called back in Python |
+|---|---|---|---|---|
+| 4 x 128^3 | 22.5 | 26.4 | 35.6 | 42.1 |
+| 8 x 256^2 | 1.5 | 0.9 | 2.2 | 2.2 |
+
+One kernel for low rank and a transform on the same blocks, gathered and scattered once,
+could save a copy and a sum of these, at most 5 of the 35.6 ms, and no memory. There is none.
 
 The wavelet step (`runtime/wavelet.h`) is built the same way, a line of the image
 at a time: in shared memory on a card, several lines per vector register on the CPU.
@@ -919,8 +1004,8 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 
 | 256 x 256 | in slabs of 64 MiB | summed in the kernel |
 |---|---|---|
-| `gauss_newton` | 514 ms, 184 MiB | 53 ms, 49 MiB |
-| `varpro` | 574 ms, 236 MiB | 48 ms, 27 MiB |
+| `gauss_newton` | 509 ms, 184 MiB | 47 ms, 49 MiB |
+| `varpro` | 156 ms, 66 MiB | 36 ms, 13 MiB |
 
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
@@ -1015,6 +1100,17 @@ beside the data; a gradient by the images is as large as they are (200 and 32 Mi
 
 What is left is the model: a PyTorch model's own arrays are most of its memory.
 
+## Steps after the solution
+
+Where nothing regularizes a system, as in `mr.cg(A.N, b)` for undersampled data, it is
+singular, and what rounding leaves of the residual lies in part where the operator is
+zero. A step along that is as long as the operator is small there. Cartesian data of one
+coil are solved in one step; a third, fourth and fifth made the image 2e5, 1e7 and 3e7
+times too large, since the tolerance is only read every `check` steps. So with `lam=0` the
+passes themselves make no step once the residual is below four units in the last place of
+`b` (`stride` in `runtime/common/passes.h`), on a card without a word to the host. With
+`lam` or ADMM's `rho` the longest step is bounded, and the last digits still help.
+
 ## Preconditioners
 
 `M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:
@@ -1083,8 +1179,16 @@ singular the solution it finds would be another one.
 In 3-D `A^H A` can be a NUFFT and its adjoint instead of a convolution, on an A40 for
 six coils at 192³ without a basis. The circulant is made from its answers to a few voxels
 all the same (64³, 4 coils, 20 iterations on four CPU cores: 6.9 to 2.7 s). On the A40
-(6f0edcd, `bench/preconditioned.py 192`, before that was so) such data had none: 9.9 s for
-30 iterations. With three coefficients, 192³ and 6 coils:
+without a basis (97d039ed, `bench/preconditioned.py`):
+
+| A40 | 10 iterations | 30 iterations | Peak |
+|---|---|---|---|
+| 192³, with the circulant | 1.4 s, 2.40 % off | 3.3 s, 0.86 % | 434 MiB |
+| without | 1.8 s, 4.01 % | 5.4 s, 1.24 % | 352 MiB |
+| 256³, with the circulant | 2.9 s, 2.38 % | 6.9 s, 0.88 % | 1024 MiB |
+| without | 4.1 s, 3.81 % | 13.3 s, 1.13 % | 832 MiB |
+
+With three coefficients, 192³ and 6 coils (6f0edcd):
 
 | A40 | 10 iterations | 30 iterations | Peak |
 |---|---|---|---|
@@ -1103,7 +1207,9 @@ anew wherever `rho` changes, on the way back too. That is twice the memory of `m
 `src/mrlang/_precond.py` tells the size beforehand. Such a solve ends at a residual of
 3e-4 of `b`, or after ten steps. At that the distance to layers with exact solves is that
 of ten plain steps where these do well (`rho` 0.05) and 2 to 50 times smaller where they
-do not (0.5 and 2). There is none in a network whose memory is planned
+do not (0.5 and 2). Layers with a fixed number of steps (`cg_iters` with `cg_tol=0`) get
+none: it would bring them nearer to the solution, but save no time, and cost its memory.
+There is none in a network whose memory is planned
 (`mr.Unrolled(memory=)` with a denoiser), nor in `mr.FixedPoint`, whose gradient solves
 to the end. Four CPU cores, 4 coils (6 in 2-D), radial, total variation, `rho` 0.5, a run
 and a training step with `rho` learned (`bench/preconditioned.py --layers`); off: from
@@ -1118,6 +1224,17 @@ exact solves:
 
 The 3-D runs include making it. With four coefficients the gain is
 in the error; `cg_tol=1e-3` trades it for time.
+
+The same on the A40 at 192³ (97d039ed):
+
+| Layers | run, plain | circulant | training, plain | circulant | off, plain | circulant |
+|---|---|---|---|---|---|---|
+| 8 | 2.2 s, 434 MiB | 0.8 s, 543 MiB | 4.5 s, 1325 MiB | 2.9 s, 1433 MiB | 1.93 % | 0.10 % |
+| 4, 4 coefficients | 4.6 s, 1728 MiB | 2.8 s, 2309 MiB | 9.3 s, 5296 MiB | 7.7 s, 5809 MiB | 4.82 % | 0.20 % |
+
+With 8 GB free the second case makes none: it would take more than an eighth of that. Where
+`rho` is so small that the solves end at their ten steps with it too (0.012 of the largest
+eigenvalue, 256³, 4 coefficients) it saves no time, only error.
 
 Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
 more applications of `A.N` than FISTA without, and changed the weighting of the data;
@@ -1167,14 +1284,73 @@ iteration and MiB at the peak; the objective reached is the same in all rows:
 | `mr.adam(mr.Misfit(A, y))` | 19 | 65 | 79 | 164 |
 
 The update alone, for a gradient that is given, in us: 1000 numbers 57 in PyTorch, 164
-fused, 13 here (with the call for the loss); 10 million 29700, 12800 and 6700. Not run on
-a card yet; the card's kernels were checked by running them on the CPU.
+fused, 13 here (with the call for the loss); 10 million 29700, 12800 and 6700.
+
+On an A40 (at 9329805), the same rows, ms and MiB; its update alone takes 1000 numbers
+298, 241 and 40 us, 10 million 1403, 632 and 485:
+
+| | 128^3 | | 192^3 | | 256^3 | |
+|---|---|---|---|---|---|---|
+| `torch.optim.Adam` | 4.6 | 304 | 16.2 | 1026 | 37.3 | 2432 |
+| `fused=True` | 4.2 | 304 | 14.9 | 1026 | 34.4 | 2432 |
+| fused, `N x - b` by hand | 4.4 | 64 | 11.5 | 216 | 22.5 | 512 |
+| `mr.adam`, called back | 4.3 | 304 | 15.0 | 972 | 33.9 | 2305 |
+| `mr.adam(mr.Misfit(A, y))` | 3.2 | 80 | 9.6 | 217 | 21.7 | 513 |
+
+At 256^3 `Misfit` holds what the plain normal equations hold: moments in halves pay for
+the product, which a card does not take apart into places.
 
 Constraints are projections after every update (`mr.priors.Ball` for a peak limit,
 `Box`, or a function). Adam scales each real number by itself, and a projection onto a
 disc is not the right one in that metric: with separate scales for the real and the
 imaginary part, the descent settles away from the constrained minimum. So numbers a `Ball`
 ties together share one scale.
+
+### With a model of the curvature
+
+`mr.lbfgs(loss, x0, memory=6)` takes the same losses where they are smooth and free of
+noise, and has no step to choose. It is BART's `lbfgs` (`runtime/lbfgs.h`) with three
+changes:
+
+- **The two loops run over numbers.** BART goes through the history a pair at a time,
+  a product and an update each. Here one pass makes the products of the gradient with
+  all pairs and one sums the direction (Chen, Wang and Zhou 2014); the products of the
+  pairs with one another follow from those of the gradients. Every pair is read twice
+  an iteration instead of four times, and a card is waited for a few times instead of
+  twice a pair.
+- **BART's `xprev`, `gprev`, `r` and `q` are gone.** The last gradient waits where the
+  `y` made of it will be, the last point where `s` will be. Those places are free: the
+  pair in them is the oldest, and the direction has been formed.
+- **The search** (`Wolfe` in `runtime/common/search.h`) has BART's conditions, and goes
+  to where the slope would be zero instead of by factors of 0.5 and 2.1. The first
+  steps may be a thousand times longer or shorter than the one before, so the scale of
+  the unknowns does not matter: the same iterations from `1e-6 x` to `1e5 x`.
+
+For `mr.Misfit(A, y)` with a linear `A` everything but an energy is a parabola along the
+direction, known from one `N d`. A trial is then a value of the energy, and without one
+the step is exact: conjugate gradients, by a longer way. `mr.cg` is the solver for that.
+
+The pairs of an image of 32 MiB or more are in half precision, each array in a unit of
+its own. The model is built from what is stored, not from what was meant.
+
+Values of the loss until the gradient is 1e-8 of the first (PyTorch's own rule for its
+own), `mr.lbfgs` and `torch.optim.LBFGS` with the strong Wolfe search, 8 starts each:
+Rosenbrock with 20 unknowns 137 to 157 and 150 to 181, a quartic with 100 unknowns 34 to
+39 and 43 to 53, a logistic fit 28 to 31 and 36 to 44, to the same minimum.
+
+`bench/descent.py lbfgs`, six pairs, the case of the table above on the CPU, ms an
+iteration and MiB:
+
+| | 128^3 | | 192^3 | |
+|---|---|---|---|---|
+| `torch.optim.LBFGS` | 300 | 560 | 1430 | 1998 |
+| `mr.lbfgs`, the loss called back | 242 | 480 | 863 | 1296 |
+| `mr.lbfgs(mr.Misfit(A, y))` | 92 | 240 | 363 | 487 |
+
+With 1000 unknowns a value of the loss and all around it take 150 to 170 us, against 370
+to 430 in PyTorch.  At 128^3 the history costs about 18 ms of an iteration. No constraints: BART has none
+either, and a projection after the step would make the model wrong. Not run on a card
+yet; its kernels were checked by running them on the CPU.
 
 `runtime/common/admm.h` is ADMM for small real problems in C++ without PyTorch, a
 template that the caller gives its least-squares step and projections. Gradient lobes
@@ -1232,14 +1408,29 @@ geometric mean:
 | iterations / best | 4.1 | 2.1 | 1.36 | 1.16 | 1.41 | 2.3 |
 
 So `rho=None`, the default of `mr.admm`, makes it a fifth (`_fitting_rho`). The image's
-size is that of the first steepest-descent step, for one product with `A.N`, there where
-the image is not empty. Images that a prior looks at one by one, such as the coefficients
+size is that after five steps of conjugate gradients, there where the image is not
+empty. For data off the grid with a basis the
+first step alone gave an image five to ten times too small, and so a `rho` as much too
+large. Distance to the solution after 20 iterations, 16 x 24 x 24, 6 coils, 4
+coefficients, with that and with now: spiral, total variation 12.8 to 3.3 % (23 and 37
+products); radial, total variation 9.1 to 2.9 (28, 46), wavelets 78 to 21 (22, 38), low
+rank 50 to 1.4 (23, 65). Images that a prior looks at one by one, such as the coefficients
 of a basis, count by their mean size: the largest one alone made `rho` three to ten times
 too small for 0.2 % on Cartesian data, their geometric mean three times too large on radial
 data. (With the mean, the threshold of 0.2 takes 1.3 and 1.6 times the best value's
 iterations to 1 % with a basis; the table above has the largest one.) Every prior says how its threshold compares with such an image:
 entries shrunk together by the square root of their number, blocks by their weight over
-the square root of their entries. Several priors take the geometric mean. A denoiser or a
+the square root of their entries.
+
+Of several priors each has the `rho` that fits it, where its transform can take it:
+finite differences `s` times as large with a weight `s` times smaller are the same prior
+with a `rho` `s^2` times larger (`_fit`), so the loops know one `rho` only. Those on the
+image itself share the geometric mean of theirs. Wavelets and total variation, weights a
+factor of 10 to 30 apart, distance after 15 and 30 iterations with the mean for both and
+with one each: Cartesian 1.24, 0.48 and 0.29, 0.11 %, with a basis 0.60, 0.12 and 0.05,
+0.02 %; radial 1.40, 0.37 and 0.28, 0.11 %. In two of eight cases, both off the grid with
+a basis, the mean was closer, by up to a third.
+ A denoiser or a
 constraint has no threshold, and gets 0.5. `mr.ADMMBlock` keeps 0.5, since `rho` is a
 parameter of a network there.
 
@@ -1347,6 +1538,7 @@ What makes the difference:
 | `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
 | `pogm` | Kim and Fessler, J. Optim. Theory Appl. 178 (2018), algorithm 3; the limit, one array for two and the damping: none |
 | `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch; moments in half precision and the joined gradient: none |
+| `lbfgs` | BART `src/iter/italgos.c` (`lbfgs`, `line_search_backtracking`), its history of six; loops over numbers: Chen, Wang and Zhou, NIPS 2014; the places of the last point and gradient, pairs in half precision: none |
 | one scale for numbers that a constraint ties together | none |
 | small ADMM template | BART `src/iter/admm.c`, with the loop of `runtime/design/lobe.h` |
 | blocks and their states | bartorch `optim/_blocks.py` |
@@ -1408,7 +1600,7 @@ was four to eight times faster.
 
 What the warm start makes useless is a tolerance relative to the right-hand side. One
 relative to the residual that the warm start leaves has neither fault: a solve ends once
-the residual is a tenth of it (`cg_drop=0.1`), after ten steps at the latest, and always
+the residual has fallen to a part of it (`cg_drop`, now 0.3), after ten steps at the latest, and always
 does something. `mr.admm` does this unless `cg_iters` or `cg_tol` is given. Neither the
 problem nor what the iterations converge to depends on it. The scalar it compares is
 the one the tolerance needs anyway. Distance to the solution and products with `A.N`,
@@ -1441,3 +1633,18 @@ rows, 0.05 for the others), two threads, plain and with `mr.Circulant`:
 
 Three fixed steps are as fast here, but stalled above; the rule finds its number of steps
 itself. The preconditioner is worth its memory (an image and half of one) on radial data.
+
+The tables above are of a tenth. With 0.3, the default since, more iterations of fewer
+steps get there with fewer products. Products with `A.N` until 1 % and 0.3 %, 16 to 20 x
+24 x 24, 6 coils, 5 % noise, `rho` by itself, for a tenth and for 0.3:
+
+| | circulant | without |
+|---|---|---|
+| Cartesian, total variation | 30, 53 and 19, 34 | 51, 85 and 33, 55 |
+| Cartesian, 4 coefficients, wavelets | 10, 25 and 10, 19 | 25, 53 and 25, 46 |
+| radial, total variation | 53, 90 and 37, 62 | 99, 155 and 57, 90 |
+| radial, wavelets | 88, 149 and 61, 102 | 123, 199 and 94, 151 |
+
+After 30 iterations the image is as close, or a little less (0.49 and 0.63 % for the
+wavelets), for two thirds of the products. A solve then takes one or two steps, and the
+limit of ten is hardly ever met.
