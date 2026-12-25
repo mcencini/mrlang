@@ -39,7 +39,10 @@ int check(unsigned fewest)
 
 		for (unsigned k = 0; k < P; k++) {
 
-			table[Roots::place(k)] = { (float)cos(-2 * M_PI * k / P), (float)sin(-2 * M_PI * k / P) };
+			table[Roots::place(k)] = {
+				(float)cos(-2 * M_PI * k / P),
+				(float)sin(-2 * M_PI * k / P)
+			};
 			x[k] = { (float)sin(k * 1.3 + .2), (float)cos(k * k * .7) };
 		}
 
