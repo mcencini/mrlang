@@ -306,8 +306,8 @@ inline int64_t volumes(const Operator &op) {
 }
 
 /// The launches of a pass over flat images whose first axis has so many places by then,
-/// and how many of them go over the coils of one image: neighbours go together, coils,
-/// which share the image, then slices and frames (lines.cuh, `together`).
+/// and how many of them go over the coils of one image: neighbours go together,
+/// slices and frames, then coils (lines.cuh, `together`).
 struct Launches {
   int64_t coils = 1, items = 1;
   int64_t all() const { return coils * items; }
@@ -318,7 +318,7 @@ inline Launches launches(const Operator &op, int64_t places) {
                              (all * op.long_shape().back() * op.long_shape().end()[-2])));
   const size_t coils = std::max<int64_t>(op.long_shape().front(), 1);
   const size_t items = std::max<size_t>(size_t(all) / coils, 1);
-  const size_t of = planes::together(held, coils), some = planes::together(held * of, items);
+  const size_t some = planes::together(held, items), of = planes::together(held * some, coils);
   return {int64_t((coils + of - 1) / of), int64_t((items + some - 1) / some)};
 }
 

@@ -2390,7 +2390,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     }
     if (many)
       os << "#ifdef MRLANG_LINES_MANY\n"
-         << "\tconst size_t C = together(A * count, coils), G = together(A * count * C, items);\n"
+         << "\tconst size_t G = together(A * count, items), C = together(A * count * G, coils);\n"
          << "\tconst size_t held = A * count * G * C;\n#else\n\tconst size_t held = A * count;\n#endif\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * " << (many ? "held" : "A * count") << ");\n"
        << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
