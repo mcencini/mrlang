@@ -102,8 +102,11 @@ def test_a_function_on_the_host_crosses_behind_the_work(a40):
     m = dataclasses.replace(a40, crossing=1e9)
     unit = 10**8  # a tenth of a second
     assert _schedules.crossed(0.2, unit, 4, 2, m) == pytest.approx(0.8)
-    assert _schedules.crossed(0.05, unit, 4, 2, m) == pytest.approx(0.4)
-    assert _schedules.crossed(0.05, unit, 4, 1, m) > 0.4
+    # Of four units, two are there from the application before.
+    assert _schedules.crossed(0.05, unit, 4, 2, m) == pytest.approx(0.3)
+    assert _schedules.crossed(0.05, unit, 2, 2, m) == pytest.approx(0.1)
+    assert 0.4 < _schedules.crossed(0.05, unit, 4, 1, m) < 0.5
+    assert _schedules.crossed(0.05, unit, 1, 1, m) == pytest.approx(0.05)
 
 
 @pytest.fixture

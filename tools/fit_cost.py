@@ -34,6 +34,7 @@ import statistics
 import cost_cases
 import numpy as np
 from mrlang import _choices, _counts, _host, _runtime, _schedules
+from mrlang._call import extension
 from scipy.optimize import least_squares
 
 MACHINES = pathlib.Path(__file__).parents[1] / "runtime/common/machines.h"
@@ -54,8 +55,7 @@ def schedules(r: dict, m) -> list:
     """The schedules of a record's operator, as ``NUFFT._schedules`` lists them."""
     n, rank = tuple(r["shape"]), r.get("rank", 1)
     long = tuple(_runtime.line_length(2 * k - 1) for k in n)
-    entries = rank * (rank + 1) // 2
-    narrow = rank > 1 and 4 * entries * math.prod(long) > 16 << 20
+    narrow = extension().narrow(math.prod(long), rank)  # NUFFT._narrow
     return _schedules.found(
         m,
         r["coils"],
