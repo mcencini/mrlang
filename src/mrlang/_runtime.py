@@ -534,6 +534,11 @@ def series_library(kind: str) -> ctypes.CDLL | None:
     return lib
 
 
+def repeats_library(kind: str) -> ctypes.CDLL | None:
+    """Balanced trains whose pulses repeat (runtime/repeats.h)."""
+    return _module("repeats", kind, [ctypes.c_void_p])
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
