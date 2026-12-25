@@ -148,34 +148,31 @@ class Between:
     GENERATED = True
 
     def __init__(self, s: torch.Tensor | None, w, S: torch.Tensor) -> None:
-        self.S, self.voxels = S.flatten(1), S[0].numel()
-        self.linear = 0
+        self.S, self.voxels, self.linear = S.flatten(1), S[0].numel(), 0
+        # What a kernel is given: arrays with a part for each image, and others.
         if s is None:
             L, D, of, a, b, at, _, rates, after = w.arrays
             slots, signals, self.linear = w.sizes
-            self.kind = "decay"
+            self.kind, self.maps = "decay", len(of)
             if L is not None or D is not None or slots != 1 or signals:
                 self.kind = None  # more than the formula of `mri.decays`
                 return
-            self.maps = len(of)
-            self.of = of[self.linear :].flatten(1)
-            self.each = [a, b, after[at[:, 1].long()]]
-            self.same = [rates.reshape(-1)]
+            each = [(v, True) for v in (a, b, after[at[:, 1].long()])]
+            same = [(rates.reshape(-1), False), (of[self.linear :].flatten(1), False)]
+            self.arrays = each + same
         else:
-            self.maps, self.each, self.same = w.shape[1], [w.flatten(2)], []
-            if s.dim() == S.dim() - 1:
-                self.kind, self.of = "amplitude", s.reshape(1, -1)
-            else:
-                self.kind, self.of = "complex" if w.is_complex() else "half", None
-                self.s = s.flatten(1)
-
-    def pieces(self) -> list[tuple[int, int]]:
-        """The coils that each kernel takes: from where, and how many."""
-        sizes, out, c = COILS[self.S.device.type], [], 0
-        while c < len(self.S):
-            out.append((c, next(n for n in sizes if n <= len(self.S) - c)))
-            c += out[-1][1]
-        return out
+            self.maps, one = w.shape[1], s.dim() == S.dim() - 1
+            self.kind = "amplitude" if one else "complex" if w.is_complex() else "half"
+            signals = s.reshape(1, -1) if one else s.flatten(1)
+            self.arrays = [(w.flatten(2), True), (signals, not one)]
+        self.words = [
+            (memref(v), v.stride(0) * v.element_size() * each)
+            for v, each in self.arrays
+        ]
+        sizes, self.pieces, c = COILS[S.device.type], [], 0
+        while c < len(S):  # the coils that each kernel takes: from where, how many
+            self.pieces.append((c, next(n for n in sizes if n <= len(S) - c)))
+            c += self.pieces[-1][1]
 
     def kernel(self, gather: bool, coils: int):
         """The kernel for so many coils, or None."""
@@ -190,60 +187,62 @@ class Between:
                 _KERNELS[(*which, device)] = fn
         return fn
 
-    def given(self, t: int, count: int, c: int, coils: int) -> list:
-        """What a kernel is told of ``count`` images from ``t`` on and of the coils
-        from ``c`` on, between the unknowns and the images."""
-        of = self.s[t : t + count] if self.of is None else self.of
-        each = [v[t : t + count] for v in self.each]
-        return [*each, *self.same, of, self.S[c : c + coils], self.maps + c]
+    def calls(self, t: int, count: int, gather: bool, factor, apart: bool, x=0, u=0):
+        """The kernels of a pass over ``count`` images from ``t`` on, each with its
+        arguments and the place among them of the array it writes; ``x`` and ``u``
+        are the addresses of the maps and of the images.  None: there are none."""
+        if self.kind is None:
+            return None
+        given = []
+        for (at, _, zero, size, *rest), step in self.words:
+            at += t * step
+            given += [at, at, zero, count if step else size, *rest]
+        coils, voxels, S = len(self.S), self.voxels, self.S.data_ptr()
+        unknowns = [x, x, *blank((self.maps + coils, voxels))[2:]]
+        # From a coil to the next, and from an image to the next.
+        steps = (voxels, coils * voxels) if apart else (count * voxels, voxels)
+        number, out = [bits(factor)] * gather, []
+        for c, n in self.pieces:
+            fn = self.kernel(gather, n)
+            if fn is None:
+                return None
+            images = [u, u, c * steps[0], n, count, voxels, *steps, 1]
+            source, target = (images, unknowns) if gather else (unknowns, images)
+            at = S + c * voxels * self.S.element_size()
+            words = [*source, *given, at, at, 0, n, voxels, voxels, 1]
+            words += [self.maps + c, *number]
+            out.append((fn, words + target, len(words)))
+        return out
 
     def __call__(self, t: int, gather: bool, x, u, factor=1.0, apart=False) -> bool:
         """Between ``x``, the maps and the coils' changes behind them, and the images
         ``u`` from ``t`` on, ``(coils, images, *spatial)`` or, ``apart``, ``(images,
         coils, *spatial)``.  False where there is no such kernel: nothing is done."""
-        pieces = self.pieces()
-        kernels = [self.kernel(gather, n) for _, n in pieces]
-        if None in kernels:
+        x, u = x.view(-1), u.view(-1)  # in one piece: they are given by address
+        count = len(u) // (len(self.S) * self.voxels)
+        ends = x.data_ptr(), u.data_ptr()
+        calls, device = (
+            self.calls(t, count, gather, factor, apart, *ends),
+            self.S.device,
+        )
+        if calls is None:
             return False
-        S, x = self.S, x.view(len(x), -1)
-        # Views, not copies: one of them is written to.
-        if apart:
-            u = u.view(-1, len(S), self.voxels).transpose(0, 1)
-        else:
-            u = u.view(len(S), -1, self.voxels)
-        number = [bits(factor)] * gather
-        with torch.cuda.device(S.device) if S.is_cuda else contextlib.nullcontext():
-            for fn, (c, n) in zip(kernels, pieces, strict=True):
-                images = u[c : c + n]
-                source, target = (images, x) if gather else (x, images)
-                given = self.given(t, u.shape[1], c, n)
-                call(fn, source, *given, *number, target, kind=S.device.type)
+        here = device.type == "cpu" or torch.cuda.current_device() == device.index
+        with contextlib.nullcontext() if here else torch.cuda.device(device):
+            for fn, words, _ in calls:
+                call(fn, *words, kind=device.type)
         return True
 
     def add_steps(
         self, program, x: int, u: int, t: int, count: int, gather: bool, factor, apart
     ) -> bool:
         """The same as steps of a solver, between its arrays ``x`` and ``u``."""
-        pieces = self.pieces()
-        kernels = [self.kernel(gather, n) for _, n in pieces]
-        if None in kernels:
+        calls = self.calls(t, count, gather, factor, apart)
+        if calls is None:
             return False
-        coils, voxels = len(self.S), self.voxels
-        unknowns = blank((self.maps + coils, voxels))
-        # From a coil to the next, and from an image to the next.
-        steps = (voxels, coils * voxels) if apart else (count * voxels, voxels)
-        number = [bits(factor)] * gather
-        for fn, (c, n) in zip(kernels, pieces, strict=True):
-            images = [0, 0, c * steps[0], n, count, voxels, *steps, 1]
-            source, target = (images, unknowns) if gather else (unknowns, images)
-            given = self.given(t, count, c, n)
-            words = [*source]
-            for g in given:
-                words += memref(g) if isinstance(g, torch.Tensor) else [g]
-            words += number
-            ends = (u, x) if gather else (x, u)
-            at = ctypes.cast(fn, ctypes.c_void_p)
-            program.call(at, [*words, *target], len(words), *ends, keep=given)
+        for fn, words, slot in calls:
+            fn, ends = ctypes.cast(fn, ctypes.c_void_p), (u, x) if gather else (x, u)
+            program.call(fn, words, slot, *ends, keep=self)
         return True
 
 

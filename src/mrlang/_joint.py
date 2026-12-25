@@ -929,6 +929,7 @@ class _CoilByCoil(LinearOperator):
     def __init__(self, step: FrameByFrame, x, s, w, real: LinearOperator) -> None:
         G = step.G
         self.s, self.w, self.real, self.maps = s, w, real, G.maps
+        self.between = None
         if s is not None:
             # An image at a time where the series is made of the derivative.
             self.s = s.resolve_conj().contiguous() if torch.is_tensor(s) else s
@@ -949,9 +950,12 @@ class _CoilByCoil(LinearOperator):
     def _pass(self, t: int, s, S, gather: bool, x, u, scale=1.0) -> None:
         """Between the maps ``x`` and the images ``u`` from ``t`` on.  ``s``: their
         signals, or the amplitude of `Halves`."""
-        # Of a derivative held, the images from `t` on, as `s` has them.
-        w, at = (self.w, t) if s is None else (self.w[t:], 0)
-        if Between.GENERATED and Between(s, w, S)(at, gather, x, u[None], scale):
+        if s is None:  # the same for every coil and image but for the coil's map
+            between = self.between = self.between or Between(None, self.w, S)
+            between.S, at = S.flatten(1), t
+        else:  # of the derivative the images from `t` on, as `s` has them
+            between, at = Between(s, self.w[t:], S), 0
+        if Between.GENERATED and between(at, gather, x, u[None], scale):
             return
         run, stream = _series_pass(S.device)
         at, real = _series_at(s, self.w, t)
