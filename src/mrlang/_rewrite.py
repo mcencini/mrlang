@@ -109,7 +109,7 @@ def _described(
     names = list(map(_Names(), factors))
     if not any(a[0] == b[0] for a, b in itertools.pairwise(names)):
         rules = (
-            isinstance(f, (_Scale, Zero)) or getattr(f, "_sets", False) for f in factors
+            isinstance(f, _Scale | Zero) or getattr(f, "_sets", False) for f in factors
         )
         if not any(rules):
             return None
