@@ -247,7 +247,11 @@ class LinearOperator:
             # Kept, so nothing of a torch.func transform around it may be in it.
             with contextlib.nullcontext() if live(self) else outside_transforms():
                 made = make() if make is not None else None
-                kept["N"] = self._normal() if made is None else made
+                if made is None:
+                    made = self._normal()
+                if make is not None or not live(made):
+                    made = remember(made, "product", [bare(self.H), bare(self)])
+                kept["N"] = made
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
             # run the kernels it has.
             kept["N"].__dict__["_hermitian"] = True
@@ -573,8 +577,12 @@ class Multiply(_Weighted):
     #: has kernels for.
     _shared: tuple[int, ...] = ()
 
+    def _live_weights(self) -> torch.Tensor:
+        """The weights as they were recorded."""
+        return self._live
+
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        w = self._live
+        w = self._live_weights()
         if not adjoint:
             return w * x
         lead = tuple(range(len(self.oshape) - len(self.ishape)))
@@ -1075,6 +1083,16 @@ class RealPart(LinearOperator):
             if not trail or trail != self.ishape[1:][-len(trail) :]:
                 raise ValueError(f"a scale over {trail} for entries of {self.ishape}")
             self.scale = scale.resolve_conj().to(torch.complex64).contiguous()
+            if recorded(self.scale):
+                self._live, self.scale = self.scale, constant(self.scale)
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        first, rest = x[: self.count], x[self.count :]
+        if adjoint:
+            first = (self._live.conj() * first).real
+        else:
+            first = self._live * first.real
+        return torch.cat([first.to(torch.complex64), rest])
 
     @property
     def H(self) -> LinearOperator:

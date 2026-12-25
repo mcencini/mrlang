@@ -29,10 +29,9 @@ from collections.abc import Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 from torch import nn
-from torch.autograd.function import once_differentiable
 
 from . import _autograd, _keeping, _networks, _reading, _runtime, _stream
-from ._autograd import apart
+from ._autograd import Once, apart
 
 __all__ = ["Denoiser"]
 
@@ -1467,7 +1466,7 @@ class _Assembled(torch.autograd.Function):
         return _Assembled.apply(shape, [p for p, _ in some], dtype, device, *(t for _, t in some))  # fmt: skip # noqa: E501
 
 
-class _Patched(torch.autograd.Function):
+class _Patched(Once):
     """All patches of a call.  Only the images are kept for the gradient, which
     runs the network again on one patch after another (checkpointing), or on a few
     at a time where a card has room for them."""
@@ -1496,7 +1495,6 @@ class _Patched(torch.autograd.Function):
         return out
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         flat, sigma, *weights = ctx.saved_tensors
         if flat is None:

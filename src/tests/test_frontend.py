@@ -2262,6 +2262,165 @@ def _against_the_plain_way(op, made, shape, g, ends=False, blocks=500):
     assert (y - (want - lam * x)).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("lean", [False, True])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("spatial", [(16, 20), (8, 10, 12)])
+def test_gradients_of_maps_and_weights_keep_the_merged_step(
+    device, spatial, rank, lean, monkeypatch
+):
+    """The derivatives of the transform with coil maps and weights, against
+    PyTorch's own through the same product written out; ``lean``: where memory is
+    too short to keep what the first pass has made."""
+    from mrlang import _nufft, _stream
+
+    if device == "cpu" and not _nufft.nufft_library("cpu").mrlang_fused:
+        pytest.skip("the library is older")
+    if lean:
+        monkeypatch.setattr(_stream, "available", lambda _: 0)
+    monkeypatch.setattr(_nufft.NUFFT, "_plain", None)  # nothing goes by coil images
+    g = torch.Generator().manual_seed(8)
+    frames, coils, count = 4, 3, 50
+    lead = (rank,) if rank else ()
+
+    def some(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g).to(device)
+
+    traj = (torch.rand(frames, count, len(spatial), generator=g) - 0.5).to(device) * 8
+    basis = torch.randn(rank, frames, generator=g).to(device) if rank else None
+    given = some(*lead, *spatial), some(coils, *spatial), some(frames, count).real
+    data = some(coils, frames, count)
+    # Written out: every sample's exponentials, one matrix.
+    axes = [torch.arange(n, device=device) - n // 2 for n in spatial]
+    at = torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).reshape(-1, len(spatial))
+    turns = traj.flip(-1) / torch.tensor(spatial, device=device) @ at.T.float()
+    F = torch.polar(torch.ones_like(turns), -2 * math.pi * turns)
+    F /= math.sqrt(math.prod(spatial))
+
+    def forward(x, maps, w):
+        images = (maps[:, None] * x.reshape(-1, *spatial)).flatten(2)
+        if basis is None:
+            return w * torch.einsum("tkr,car->ctk", F, images)
+        return w * torch.einsum("tkr,car,at->ctk", F, images, basis + 0j)
+
+    def adjoint(y, maps, w):
+        rows = torch.ones(1, frames, device=device) if basis is None else basis
+        images = torch.einsum("tkr,ctk,at->car", F.conj(), w * y, rows + 0j)
+        images = images.reshape(coils, -1, *spatial)
+        return (maps.conj()[:, None] * images).sum(0).reshape(*lead, *spatial)
+
+    want = {
+        "forward": forward,
+        "adjoint": adjoint,
+        "normal": lambda x, maps, w: adjoint(forward(x, maps, w), maps, w),
+    }
+    for name, f in want.items():
+        for asked in ((1, 1, 1), (0, 1, 0), (0, 0, 1)):
+            first = data if name == "adjoint" else given[0]
+            found = []
+            for way in (f, None):
+                v = [
+                    t.clone().requires_grad_(bool(a))
+                    for t, a in zip((first, *given[1:]), asked, strict=True)
+                ]
+                if way is None:
+                    A = mr.Sense(v[1], traj=traj, weights=v[2], basis=basis)
+                    out = {"forward": A, "adjoint": A.H}.get(name) or A.N
+                    out = out(v[0])
+                else:
+                    out = way(*v)
+                g.manual_seed(9)
+                back = torch.autograd.grad(
+                    out, [t for t in v if t.requires_grad], some(*out.shape)
+                )
+                found.append([out.detach(), *back])
+            # The transform's own error in 2-D is 2.2e-3 here, by coil images too.
+            for a, b in zip(*found, strict=True):
+                assert a.dtype == b.dtype and rel(b, a) < 3e-3, (name, asked)
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+@pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
+def test_gradients_of_maps_and_weights_are_differentiable(way, rank):
+    """Second derivatives, against the same coil by coil: of one coil's images,
+    which the maps are multiplied into before the transform."""
+    g = torch.Generator().manual_seed(11)
+    n, frames = 10, 3
+    lead = (rank,) if rank else ()
+    traj = (torch.rand(frames, 40, 2, generator=g) - 0.5) * n
+    basis = torch.randn(rank, frames, generator=g) if rank else None
+
+    def some(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    maps, w = some(2, n, n), torch.rand(frames, 40, generator=g)
+    x = some(2, frames, 40) if way == "adjoint" else some(*lead, n, n)
+    one = mr.NUFFT(traj, (*lead, n, n), basis=basis)
+
+    def by_coil(x, maps, w):
+        if way == "adjoint":
+            return sum(m.conj() * one.H(w * y) for m, y in zip(maps, x, strict=True))
+        y = torch.stack([w * one(m * x) for m in maps])
+        if way == "forward":
+            return y
+        return sum(m.conj() * one.H(w * a) for m, a in zip(maps, y, strict=True))
+
+    def merged(x, maps, w):
+        A = mr.Sense(maps, traj=traj, weights=w, basis=basis)
+        return {"forward": A, "adjoint": A.H, "normal": A.N}[way](x)
+
+    found = []
+    for f in (by_coil, merged):
+        v = [t.clone().requires_grad_() for t in (x, maps, w)]
+        y = f(*v).abs().square().sum()
+        first = torch.autograd.grad(y, v, create_graph=True)
+        total = sum(t.abs().square().sum() for t in first)
+        found.append(torch.autograd.grad(total, v))
+    for a, b in zip(*found, strict=True):
+        assert rel(b, a) < 1e-2
+
+
+def test_gradients_of_a_trajectory_are_differentiable():
+    """Second derivatives, against the exponentials written out."""
+    g = torch.Generator().manual_seed(12)
+    n = 10
+    traj = (torch.rand(40, 2, generator=g) - 0.5) * n
+    x = torch.randn(n, n, dtype=torch.complex64, generator=g)
+    r = torch.stack(torch.meshgrid(*[torch.arange(n) - n // 2] * 2, indexing="ij"), -1)
+
+    def written_out(x, traj):
+        turns = traj.flip(-1) / n @ r.reshape(-1, 2).T.float()
+        return torch.exp(-2j * math.pi * turns) @ x.reshape(-1) / n
+
+    found = []
+    for f in (written_out, lambda x, traj: mr.NUFFT(traj, (n, n))(x)):
+        v = [t.clone().requires_grad_() for t in (x, traj)]
+        first = torch.autograd.grad(f(*v).abs().square().sum(), v, create_graph=True)
+        total = sum(t.abs().square().sum() for t in first)
+        found.append(torch.autograd.grad(total, v))
+    for a, b in zip(*found, strict=True):
+        assert rel(b, a) < 5e-3
+
+
+@pytest.mark.parametrize("of", ["maps", "weights"])
+def test_frames_of_their_own_pass_gradients_through_the_normal(of):
+    """The normal of all the frames is one operator, which knows what it was made
+    from."""
+    g = torch.Generator().manual_seed(10)
+    n, frames = 16, 3
+    traj = (torch.rand(frames, 60, 2, generator=g) - 0.5) * n
+    maps = torch.randn(2, n, n, dtype=torch.complex64, generator=g)
+    weights = torch.rand(frames, 60, generator=g)
+    x = torch.randn(frames, n, n, dtype=torch.complex64, generator=g)
+    (maps if of == "maps" else weights).requires_grad_()
+    A = mr.Sense(maps, traj=traj, weights=weights, basis=(None,))
+    found = []
+    for y in (A.N(x), A.H(A(x))):
+        given = maps if of == "maps" else weights
+        found += torch.autograd.grad((y.conj() * x.flip(0)).sum().real, given)
+    assert rel(*found) < 1e-3
+
+
 @pytest.mark.parametrize("shape", [(8, 12, 20), (12, 16), (36, 40), (24,)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("centred", [True, False])

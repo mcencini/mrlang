@@ -15,10 +15,9 @@ from collections.abc import Callable
 
 import torch
 from torch.autograd import forward_ad as fwAD
-from torch.autograd.function import once_differentiable
 
 from . import _native, _stream, _tape
-from ._autograd import apart, images_only, learning, plain, recorded
+from ._autograd import Once, apart, images_only, learning, plain, recorded
 
 __all__ = ["nmapg"]
 
@@ -234,7 +233,7 @@ def _inverse(slope, point, normal, w, iters: int, tol: float = 1e-5):
         return u
 
 
-class _Proximal(torch.autograd.Function):
+class _Proximal(Once):
     """``z``, the minimizer of ``g(z) + |z - v|^2 / (2 step)``, with its gradient by
     ``v``, ``step`` and what ``g`` learns.  It keeps ``z`` alone, in host memory where
     that is a large one of a card, and takes the gradient of ``g`` there again."""
@@ -249,7 +248,6 @@ class _Proximal(torch.autograd.Function):
         return z.view_as(z)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, w):
         z, *learned = ctx.saved_tensors
         if ctx.aside is not None:

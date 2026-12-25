@@ -33,7 +33,6 @@ import sys
 
 import torch
 import torch.autograd.forward_ad as fwAD
-from torch.autograd.function import once_differentiable
 
 
 def tracked(v) -> bool:
@@ -46,6 +45,73 @@ def tracked(v) -> bool:
 def recorded(*values) -> bool:
     """Whether an operation on these has to be recorded."""
     return torch.is_grad_enabled() and any(tracked(v) for v in values)
+
+
+class _Edge(torch.autograd.Function):
+    """Nothing, made from ``x``: an edge to where ``x`` comes from that does not hold
+    its values."""
+
+    @staticmethod
+    def forward(ctx, x):
+        return x.new_empty(())
+
+    @staticmethod
+    def backward(ctx, g):
+        raise AssertionError("only _Refuse leads here")
+
+
+class _Refuse(torch.autograd.Function):
+    """``out``, a gradient that is not to be differentiated."""
+
+    @staticmethod
+    def forward(ctx, out, name, *edges):
+        ctx.name = name
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, *_):
+        raise RuntimeError(
+            f"mrlang: {ctx.name} has a first derivative only, and a second one was "
+            "asked for. Leave create_graph=False, or detach its gradient."
+        )
+
+
+class Once(torch.autograd.Function):
+    """A function whose gradient cannot be differentiated, and which says so.
+
+    PyTorch's ``once_differentiable`` does not in ``torch.autograd.grad``: its node that
+    raises has no edge to the inputs, so that it is not on the way to them, is left
+    out, and the second derivative comes out wrong without a word.  Here the
+    gradient has an edge to every input."""
+
+    def __init_subclass__(cls, **keywords) -> None:
+        super().__init_subclass__(**keywords)
+        forward, backward = cls.forward, cls.backward
+
+        @functools.wraps(forward)
+        def first(ctx, *given):
+            with torch.enable_grad(), fwAD._set_fwd_grad_enabled(False):
+                ctx.edges = [
+                    _Edge.apply(t)
+                    for t in given
+                    if isinstance(t, torch.Tensor) and t.requires_grad
+                ]
+            return forward(ctx, *given)
+
+        @functools.wraps(backward)
+        def back(ctx, *grads):
+            if not torch.is_grad_enabled():
+                return backward(ctx, *grads)
+            with torch.no_grad():
+                out = backward(ctx, *grads)
+            edges = [*(g for g in grads if g is not None), *ctx.edges]
+            name = f"{cls.__module__.rpartition('.')[2]}.{cls.__name__}"
+            return tuple(
+                _Refuse.apply(v, name, *edges) if isinstance(v, torch.Tensor) else v
+                for v in (out if isinstance(out, tuple) else (out,))
+            )
+
+        cls.forward, cls.backward = staticmethod(first), staticmethod(back)
 
 
 _IMAGES_ONLY = contextvars.ContextVar("mrlang_images_only", default=False)
@@ -103,6 +169,17 @@ def apart(forward):
     return run
 
 
+def no_gradient(what: str, **arrays) -> None:
+    """For arrays that ``what`` is computed from in a way that is not recorded: an
+    error where one of them is learned, rather than a gradient that is missing."""
+    for name, value in arrays.items():
+        if recorded(value):
+            raise NotImplementedError(
+                f"{what} passes no gradient to its {name}: give it {name}.detach(), "
+                "or make it under torch.no_grad()"
+            )
+
+
 def outside_transforms():
     """Where a library is told about samples: what is computed there is no part of
     what ``torch.func``'s transforms around it follow, and has an address."""
@@ -129,7 +206,7 @@ def _sharing():
     return sharing()
 
 
-class Solution(torch.autograd.Function):
+class Solution(Once):
     """``x``, the solution of ``K x = b`` found already, as a function of the
     residual ``source``, whose derivatives are those of ``b - K x`` at fixed
     ``x``.  Forward and backward mode are one solve with ``K`` each."""
@@ -140,7 +217,7 @@ class Solution(torch.autograd.Function):
         return x.view_as(x)
 
     @staticmethod
-    @once_differentiable  # x is held fixed above, so no second derivative
+    # x is held fixed above, so no second derivative
     def backward(ctx, g):
         with _sharing():
             w = ctx.solve(_contiguous(g))
@@ -152,7 +229,7 @@ class Solution(torch.autograd.Function):
             return ctx.solve(_contiguous(source))
 
 
-class ProximalSolution(torch.autograd.Function):
+class ProximalSolution(Once):
     """``x``, a solution of a problem with priors found already.  ``source``
     carries the derivatives of ``b - N x`` at fixed ``x``, and every ``p`` those
     of a proximal step at a fixed argument, with respect to its parameters.
@@ -167,7 +244,6 @@ class ProximalSolution(torch.autograd.Function):
         return x.view_as(x)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         if g is None:
             return (None,) * (4 + ctx.count)
@@ -280,26 +356,36 @@ def apply_live(op, x: torch.Tensor) -> torch.Tensor:
         if kind == "sum":
             out = [a * t(x) for a, t in parts]
             return sum(out[1:], start=out[0])
-        for part in reversed(parts):
-            x = part(x)
-        return x
+        return _in_turn(parts, x)
     if hasattr(op, "_apply_live"):
         return op._apply_live(x, False)
     inner = op.__dict__.get("op")
     if inner is not None:
         return inner._apply_live(x, True)
     if hasattr(op, "factors"):
-        for part in reversed(op.factors):
-            x = part(x)
-        return x
+        return _in_turn(op.factors, x)
     return op._apply_native(x, lambda t, v, out=None: t(v))
+
+
+def _in_turn(factors, x: torch.Tensor) -> torch.Tensor:
+    """The factors of a product one after the other, the last first; coil maps
+    beside a non-uniform transform as the one step they are without derivatives."""
+    from ._nufft import live_sense
+
+    waiting = list(factors)
+    while waiting:
+        both = live_sense(*waiting[:-3:-1], x) if len(waiting) > 1 else None
+        x = waiting[-1](x) if both is None else both
+        del waiting[-1 if both is None else -2 :]
+    return x
 
 
 class Samples(torch.autograd.Function):
     """The non-uniform transform, differentiable in the trajectory as well:
     the derivative of ``exp(-2 pi i k . r / N)`` along ``k_d`` is a transform
     of the image times ``-2 pi i r_d / N_d``.  (BART and bartorch keep the
-    trajectory constant.)"""
+    trajectory constant.)  The gradient is made of the same steps, so that it
+    can be differentiated again."""
 
     @staticmethod
     def forward(ctx, x, traj, op, adjoint: bool):
@@ -308,7 +394,7 @@ class Samples(torch.autograd.Function):
         out = op._plain(x, adjoint)
         # The derivative along the trajectory needs the image, in forward
         # mode, and the samples of the adjoint, in backward mode.
-        ctx.save_for_backward(x)
+        ctx.save_for_backward(x, traj)
         ctx.save_for_forward(x)
         return out
 
@@ -317,28 +403,28 @@ class Samples(torch.autograd.Function):
         """The derivative of the samples along coordinate ``d``."""
         return op._plain(image * op._ramp(d), False)
 
-    @classmethod
-    @once_differentiable
-    def backward(cls, ctx, g):
+    @staticmethod
+    def backward(ctx, g):
         if g is None:
             return None, None, None, None
-        op, (x,), adjoint = ctx.op, ctx.saved_tensors, ctx.adjoint
+        op, (x, traj), adjoint = ctx.op, ctx.saved_tensors, ctx.adjoint
         dx = dk = None
         if ctx.needs_input_grad[0]:
-            dx = op._plain(g, not adjoint)
+            dx = Samples.apply(g, traj, op, not adjoint)
         if ctx.needs_input_grad[1]:
             # Re <g, dF x> forward; Re <g, dF^H y> = Re <dF g, y> adjoint.
             image, samples = (g, x) if adjoint else (x, g)
             parts = []
             for d in range(len(op.spatial)):
-                part = (samples.conj() * cls._moved(op, image, d)).real
+                moved = Samples.apply(image * op._ramp(d), traj, op, False)
+                part = (samples.conj() * moved).real
                 parts.append(part.reshape(-1, *op.samples).sum(0))
             dk = torch.stack(parts, -1).to(op.traj.dtype)
         return dx, dk, None, None
 
     @classmethod
     def jvp(cls, ctx, dx, dk, *_):
-        op, (x,), out = ctx.op, ctx.saved_tensors, None
+        op, x, out = ctx.op, ctx.saved_tensors[0], None
         if dx is not None:
             out = op._plain(dx, ctx.adjoint)
         if dk is not None:

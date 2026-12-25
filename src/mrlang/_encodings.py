@@ -13,6 +13,7 @@ from collections.abc import Sequence
 import torch
 
 from . import _coils, _line_times
+from ._autograd import constant, live, recorded, remember
 from ._call import extension
 from ._linop import (
     FFT,
@@ -861,19 +862,20 @@ def Segmented(  # noqa: N802
     if real is not None:  # the segments are phases: before the imaginary part goes
         return Segmented(encoding, b, c, form) @ real
     count = int(b.shape[0])
+    together = None
     if form != "chains":
-        together = _segments_together(encoding, b, c, form)
-        if together is not None:
-            return together
-    total = None
-    for part in range(count):
-        term = (
-            Diagonal(b[part], encoding.oshape)
-            @ encoding
-            @ Diagonal(c[part], encoding.ishape)
-        )
-        total = term if total is None else total + term
-    return total
+        together = _segments_together(encoding, constant(b), constant(c), form)
+    if together is not None and not recorded(b, c) and not live(encoding):
+        return together
+    terms = [
+        Diagonal(b[part], encoding.oshape)
+        @ encoding
+        @ Diagonal(c[part], encoding.ishape)
+        for part in range(count)
+    ]
+    if together is not None:  # derivatives go by the chains
+        return remember(together, "sum", [(1.0, term) for term in terms])
+    return sum(terms[1:], start=terms[0])
 
 
 def FieldCorrected(  # noqa: N802
@@ -911,6 +913,11 @@ def FieldCorrected(  # noqa: N802
         return Segmented(encoding, b, c)
     if field_map is None or readout_time is None:
         raise ValueError("give a field map and readout times, or coefficients")
+    if recorded(*map(torch.as_tensor, (field_map, readout_time))):
+        raise NotImplementedError(
+            "the segments are fitted outside PyTorch, so the field map and the readout "
+            "times get no gradient: detach them, or give coefficients=(b, c)"
+        )
     encoding, real = _without_real_part(encoding)
     if real is not None:  # off resonance has a phase: before the imaginary part goes
         given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)

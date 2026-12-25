@@ -30,10 +30,9 @@ from collections.abc import Sequence
 
 import torch
 from torch.autograd import forward_ad as fwAD
-from torch.autograd.function import once_differentiable
 
 from . import _call, _native, _places, _stream
-from ._autograd import live, recorded
+from ._autograd import Once, live, recorded
 from ._field import Strained
 from ._infimal import Pair, _Symbol
 from ._linop import Gradient, LinearOperator, _Adjoint, _Divergence, bare
@@ -789,7 +788,7 @@ class Listing(Native):
 # --- a list and its transpose ---------------------------------------------------------
 
 
-class _Step(torch.autograd.Function):
+class _Step(Once):
     """A list as one node of PyTorch's graph."""
 
     @staticmethod
@@ -809,7 +808,7 @@ class _Step(torch.autograd.Function):
         return tuple(made)
 
     @staticmethod
-    @once_differentiable  # `block.native = False` records every operation
+    # `block.native = False` records every operation
     def backward(ctx, *grads):
         given = tuple(g is not None for g in grads)
         if not any(given):

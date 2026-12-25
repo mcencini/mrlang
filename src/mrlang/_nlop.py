@@ -19,6 +19,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
+from ._autograd import Once
 from ._linop import LinearOperator, _moved
 from ._torchop import TorchOp
 
@@ -137,7 +138,7 @@ class NonlinearOperator:
         )
 
 
-class _Evaluate(torch.autograd.Function):
+class _Evaluate(Once):
     @staticmethod
     def forward(ctx, x, op):
         ctx.op, ctx.real, ctx.J = op, not x.is_complex(), None
@@ -155,7 +156,6 @@ class _Evaluate(torch.autograd.Function):
         return ctx.J(tangent)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         g = ctx.J.H(grad)
         return g.real if ctx.real and g.is_complex() else g, None

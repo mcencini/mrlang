@@ -275,7 +275,7 @@ def test_a_second_derivative_is_refused():
     (g,) = torch.autograd.grad(x.abs().square().sum(), lam, create_graph=True)
     with pytest.raises(RuntimeError):
         torch.autograd.grad(g, lam, retain_graph=True)
-    with pytest.raises(RuntimeError, match="once_differentiable"):
+    with pytest.raises(RuntimeError, match="first derivative only"):
         g.backward()
 
 

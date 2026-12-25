@@ -14,6 +14,7 @@ from collections.abc import Sequence
 
 import torch
 
+from ._autograd import constant, recorded
 from ._linop import Coils, Later, LinearOperator, Multiply
 
 
@@ -217,6 +218,10 @@ class CoilKernels(Coils):
                 )
             scale = scale.to(kernels.device, torch.float32)
         self.scale = scale
+        if recorded(self.kernels, *(() if scale is None else (scale,))):
+            self._live = self.kernels, scale
+            self.kernels = constant(self.kernels)
+            self.scale = None if scale is None else constant(scale)
         self.ishape = image_shape
         self.oshape = (kernels.shape[0], *image_shape)
         #: The shape the maps have as weights: shared by a leading image axis.
@@ -261,6 +266,11 @@ class CoilKernels(Coils):
     @weights.setter
     def weights(self, value: torch.Tensor) -> None:
         self._bank.made = value
+
+    def _live_weights(self) -> torch.Tensor:
+        kernels, scale = self._live
+        of = self.spatial, None, self.oversampling, scale
+        return kernels_to_maps(kernels, *of).reshape(-1, *self._tail)
 
     def _wtype(self) -> str:
         rank = 1 + len(self._tail)
