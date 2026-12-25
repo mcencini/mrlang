@@ -41,5 +41,20 @@ processor, against those by hand (`tests/bench_between.py`, four threads, three 
 | 96^3, one coil | 0.86 to 1.17 of the time, mostly 1.02 | 0.49 to 0.77 | |
 | 256^2, 8 coils | 1.05 to 1.23 | 0.78 to 0.96 | 0.69 to 0.92 |
 
-One small image is up to 0.05 ms slower, which is little beside its transforms.  Times on
-a card are to come.
+One small image is up to 0.05 ms slower, which is little beside its transforms.
+
+On an A40, against those by hand (962bc50f):
+
+| | one image | four images | 16 images |
+| --- | --- | --- | --- |
+| 192^3, one coil | 0.92 to 1.02 of the time | 0.94 to 1.01 | |
+| 256^2, 8 coils | 1.34 to 1.53 (0.03 ms, Python's, since cut to a third) | 0.74 to 1.01 | 0.40 to 0.70 |
+
+| | by hand | by the compiler | memory added, both |
+| --- | --- | --- | --- |
+| one product, 192^3, 40 images, 8 coils | 1.33 s | 1.30 s | 922 MiB |
+| T1 fit of that volume | 204.9 s | 202.7 s | 2852 MiB |
+| BART's IR-FLASH, `fista` | 15.2 s | 15.3 s | card's peak 902 MiB |
+| the same, `mr.Voxelwise` | 4.0 s | 4.1 s | card's peak 631 MiB |
+
+The same with a budget of 8 GB, and the same T1 maps.
