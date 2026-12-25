@@ -328,7 +328,10 @@ plane filtered twice (`_wcrr._Bent`), and what is between the filters and their 
 is a pass of its own (`turn_on` in runtime/potential.h). One such product for 4 x 48^3
 takes 217 ms where a gradient of the energy takes 130 (four cores, AVX-512); the three
 solves of a training step 2.0 s in place of 5.3, its whole backward pass 5.0 in place of
-8.1.
+8.1. In a deep equilibrium network these solves also stop at the digits that the term of
+the gradient's sum needs (`_tape.within`), as the image's do: 919 products in place of
+1777 for 60 steps at 16 x 24 x 20, 13.3 s in place of 29.6, gradients 0.3 % apart at a
+`backward_tol` of 1e-3.
 
 ## Training an unrolled network in a given memory
 
