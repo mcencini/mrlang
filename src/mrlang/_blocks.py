@@ -37,7 +37,7 @@ import torch
 from torch import nn
 
 from . import _tape
-from ._autograd import apart, tracked
+from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind
@@ -262,6 +262,8 @@ def _learns(block) -> bool:
     tensors, functions and the priors in them included."""
 
     def asks(prior) -> bool:
+        if isinstance(prior, LinearOperator):  # a projection (POCSBlock)
+            return live(prior)
         if isinstance(_inside(prior), nn.Module):  # its parameters are the block's
             return any(tracked(v) for v in vars(prior).values())
         return not _fixed_prior(prior)
