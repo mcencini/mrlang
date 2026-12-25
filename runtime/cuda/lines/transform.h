@@ -167,6 +167,9 @@ MRLANG_BOTH bool is_light(const Length& l)
 
 MRLANG_DEVICE unsigned reversed(unsigned v, unsigned bits)
 {
+#if defined(__CUDA_ARCH__) && !defined(MRLANG_BIT_BY_BIT)
+	return (0 == bits) ? 0 : (__brev(v) >> (32 - bits));	/* one instruction, the loop some five a bit */
+#endif
 	unsigned r = 0;
 
 	for (unsigned i = 0; i < bits; i++)

@@ -1,9 +1,10 @@
 # ruff: noqa: B023
 """How fast a card transforms lines in shared memory, and what holds it up.
 
-    python bench/transform_alone/alone.py alone.so nowaits.so > alone.jsonl
+    python bench/transform_alone/alone.py alone.so nowaits.so bitwise.so > alone.jsonl
 
-The libraries are alone.cu, with and without its synchronisations (its first lines
+The libraries are alone.cu, without its synchronisations (-DNO_WAITS), and with the
+frequencies' order found bit by bit (-DMRLANG_BIT_BY_BIT; its first lines
 say what is measured).  A step-point is a value times log2 of its line's length;
 rates are of the whole card, in units of 1e9 step-points a second.  Five operations
 of floating point make one.  No transform here touches the card's memory but the last
@@ -114,11 +115,11 @@ def launched(name, run, y, want, points, **shape):
     y.zero_()
     seconds = least(run)
     if seconds is None:
-        say(way="row, " + name, refused=run(), **shape)
+        say(way=name, refused=run(), **shape)
         return
     us = 1e6 * seconds / TIMES
     off = float((y - want).norm() / want.norm())
-    say(way="row, " + name, **shape, us=us, rate=points / us, off=off)
+    say(way=name, **shape, us=us, rate=points / us, off=off)
 
 
 def through_the_cache(lib):
@@ -141,22 +142,38 @@ def through_the_cache(lib):
         us = 1e6 * least(theirs) / times
         off = float((y - want).norm() / want.norm())
         say(way="cuFFT launch", P=P, rows=rows, us=us, rate=points / us, off=off)
-        kinds = {"tile": (0, 0), "tile, no transform": (1, 0)}
-        kinds |= {"straight": (0, 1), "straight, table in the cache": (0, 2)}
-        shapes = (4, 128), (4, 256), (8, 256), (2, 64), (2, 128), (1, 64)
-        for (name, (bare, straight)), (T, threads) in product(kinds.items(), shapes):
+        wide = 16 if P == 256 else 8  # values a thread holds
+        for columns in (0, 1):
+            of = "columns" if columns else "rows"
+            a = x.T.contiguous() if columns else x
+            out, hope = torch.empty_like(a), want.T if columns else want
+            kinds = {"tile": (0, 0), "tile, no transform": (1, 0)}
+            kinds |= {"straight": (0, 1), "straight, table in the cache": (0, 2)}
+            # as the line kernels have them, and with as many threads as there are runs
+            shapes = {(4, 128), (4, 256), (8, 256), (2, 128)}
+            shapes |= {(T, P // wide * T) for T in (2, 4, 8, 16) if P * T <= 4096}
+            for (name, (bare, how)), (T, n) in product(kinds.items(), sorted(shapes)):
 
-            def ours():
-                shape = P, T, threads, rows, bare, straight, times
-                return lib.alone_row(*shape, at(t), at(x), at(y), stream)
+                def ours():
+                    shape = P, T, n, rows, bare, how, columns, times
+                    return lib.alone_row(*shape, at(t), at(a), at(out), stream)
 
-            launched(name, ours, y, want, points, P=P, T=T, threads=threads)
-        for T in (1, 4, 8):
+                launched(f"{of}, {name}", ours, out, hope, points, P=P, T=T, threads=n)
+            for T, regs in product((1, 2, 4, 8, 16), (48, 80)):
 
-            def dx():
-                return lib.alone_dx_row(P, T, rows, times, at(x), at(y), stream)
+                def known():
+                    shape = P, T, regs, rows, columns, times
+                    return lib.alone_known(*shape, at(t), at(a), at(out), stream)
 
-            launched("cuFFTDx", dx, y, want, points, P=P, T=T)
+                name = f"{of}, straight, known length"
+                launched(name, known, out, hope, points, P=P, T=T, registers=regs)
+            for T in (1, 4, 8):
+
+                def dx():
+                    shape = P, T, rows, columns, times
+                    return lib.alone_dx_row(*shape, at(a), at(out), stream)
+
+                launched(f"{of}, cuFFTDx", dx, out, hope, points, P=P, T=T)
         fft.cufftDestroy(plan)
 
 
@@ -195,9 +212,12 @@ def meetings(lib):
 
 def main():
     libraries = [ctypes.CDLL(name) for name in sys.argv[1:3]]
+    slow = [ctypes.CDLL(name) for name in sys.argv[3:]]  # MRLANG_BIT_BY_BIT
     torch.fft.fft(torch.zeros(64, dtype=torch.complex64, device="cuda"))
     through_the_cache(libraries[0])
-    meetings(libraries[0])
+    for lib in slow:
+        say(way="the same, frequencies found bit by bit")
+        through_the_cache(lib)
     in_shared_memory(*libraries)
 
 

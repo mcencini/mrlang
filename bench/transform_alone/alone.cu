@@ -207,44 +207,73 @@ MRLANG_DEVICE float rounds_of(cplx* smem, const cplx* table, L l, unsigned T, un
 	return off;
 }
 
-/* Rows of `src` forward, the frequencies in their natural order in `dst`. */
+/* Where a line's values lie: `rows` of P one after the other, or in columns, `across`
+ * of them side by side. */
+struct MRLANG_LOCAL Lines {
+	unsigned to_next, to_line;
+
+	MRLANG_DEVICE unsigned operator()(unsigned c, unsigned e) const { return c * to_line + e * to_next; }
+};
+
+/* Lines of `src` forward, the frequencies in their natural order in `dst`. */
 template <class L>
-MRLANG_DEVICE void row_of(cplx* smem, const cplx* table, L l, unsigned T, const cplx* src, cplx* dst, unsigned block, unsigned tid, unsigned nthreads)
+MRLANG_DEVICE void row_of(cplx* smem, const cplx* table, L l, unsigned T, Lines at, const cplx* src, cplx* dst, unsigned tid, unsigned nthreads)
 {
 	const Row Q = laid(l.P, T);
 	cplx* tile = smem + Roots::place(l.P - 1) + 1;
-	const size_t first = (size_t)block * T;
+	const bool columns = (1 != at.to_next);
 
 	for (unsigned k = tid; k < l.P; k += nthreads)
 		smem[Roots::place(k)] = table[k];
 
-	for (unsigned k = tid; k < l.P * T; k += nthreads)
-		tile[(size_t)(k % l.P) * Q + k / l.P] = src[(first + k / l.P) * l.P + k % l.P];
+	for (unsigned k = tid; k < l.P * T; k += nthreads) {
+
+		const unsigned c = columns ? k % T : k / l.P, e = columns ? k / T : k % l.P;
+		tile[(size_t)e * Q + c] = src[at(c, e)];
+	}
 
 	MRLANG_SYNC();
 	forward(tile, Q, T, l, Roots{ smem }, l.P, tid, nthreads);
 
-	for (unsigned k = tid; k < l.P * T; k += nthreads)
-		dst[(first + k / l.P) * l.P + k % l.P] = tile[(size_t)(l.bare ? k % l.P : spot(l, k % l.P)) * Q + k / l.P];
+	for (unsigned k = tid; k < l.P * T; k += nthreads) {
+
+		const unsigned c = columns ? k % T : k / l.P, e = columns ? k / T : k % l.P;
+		dst[at(c, e)] = tile[(size_t)(l.bare ? e : spot(l, e)) * Q + c];
+	}
 }
 
-/* A pass whose values come from `load(line, place)` and go to `store(line, place, v)`. */
-template <unsigned S, class W, class Load, class Store>
-MRLANG_DEVICE void pass_between(unsigned T, unsigned P, unsigned lq, W tw, unsigned tid, unsigned nthreads, const Load& load, const Store& store)
+struct MRLANG_LOCAL Plainly {
+	const cplx* at;
+	MRLANG_DEVICE cplx operator[](size_t k) const { return at[k]; }
+};
+
+/* Pass n of `straight`: the first from `src` and the last into `dst`, a value goes
+ * through shared memory once less at either end.  L: the length read at run time, or
+ * one whose numbers the compiler knows. */
+template <unsigned S, bool BEGINS, bool ENDS, class L, class W>
+MRLANG_DEVICE void straight_pass(cplx* tile, L l, W tw, unsigned T, Row Q, unsigned lq, const cplx* src, cplx* dst, Lines at, unsigned tid, unsigned nthreads)
 {
-	const unsigned run = 1u << S, q = 1u << lq;
+	const unsigned run = 1u << S, q = 1u << lq, P = l.P;
 
 	for (unsigned k = tid; k < (P >> S) * T; k += nthreads) {
 
-		/* neighbouring threads take neighbouring places of a line */
-		const unsigned c = k / (P >> S), m = k % (P >> S);
+		unsigned c = k / (P >> S), m = k % (P >> S);
+
+		if (1 != at.to_next)	/* columns: neighbours in memory are neighbouring lines */
+			split(k, T, &c, &m);
+
 		const unsigned pos = m & (q - 1);
 		const unsigned base = ((m >> lq) << (S + lq)) + pos;
 		cplx r[1u << S];
 
 		MRLANG_UNROLL
-		for (unsigned i = 0; i < run; i++)
-			r[i] = load(c, base + (i << lq));
+		for (unsigned i = 0; i < run; i++) {
+
+			if constexpr (BEGINS)
+				r[i] = src[at(c, base + (i << lq))];
+			else
+				r[i] = tile[(size_t)(base + (i << lq)) * Q + c];
+		}
 
 		butterfly<S>::forward(r);
 
@@ -258,64 +287,85 @@ MRLANG_DEVICE void pass_between(unsigned T, unsigned P, unsigned lq, W tw, unsig
 				r[i] = cmul(r[i], w[i]);
 		}
 
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < run; i++)
-			store(c, base + (i << lq), r[i]);
+		if constexpr (ENDS) {	/* the frequency of place base + i: that of base, and i's own */
+
+			const unsigned first = at(c, order(l, base)), step = (P >> S) * at.to_next;
+
+			MRLANG_UNROLL
+			for (unsigned i = 0; i < run; i++)
+				dst[first + reversed(i, S) * step] = r[i];
+
+		} else {
+
+			MRLANG_UNROLL
+			for (unsigned i = 0; i < run; i++)
+				tile[(size_t)(base + (i << lq)) * Q + c] = r[i];
+		}
 	}
+
+	if constexpr (!ENDS)
+		MRLANG_SYNC();
 }
 
-struct MRLANG_LOCAL Plainly {
-	const cplx* at;
-	MRLANG_DEVICE cplx operator[](size_t k) const { return at[k]; }
-};
-
-/* `row_of` with its first pass from `src` and its last into `dst`, a line's length
- * a power of two: a value goes through shared memory once less at either end. */
+/* The passes one by one, for a length read at run time. */
 template <class W>
-MRLANG_DEVICE void straight_row(cplx* tile, Length l, W tw, unsigned T, const cplx* src, cplx* dst, unsigned block, unsigned tid, unsigned nthreads)
+MRLANG_DEVICE void straight_line(cplx* tile, Length l, W tw, unsigned T, const cplx* src, cplx* dst, Lines at, unsigned tid, unsigned nthreads)
 {
 	const Row Q = laid(l.P, T);
 	const Passes passes = passes_of(l.log2);
-	const unsigned P = l.P;
-	const cplx* const mine = src + (size_t)block * T * P;
-	cplx* const its = dst + (size_t)block * T * P;
 	unsigned left = l.log2;
 
 	for (unsigned n = 0; n < passes.count; n++) {
 
 		const unsigned S = passes.steps(n);
-		const bool begins = (0 == n), ends = (n + 1 == passes.count);
 
 		left -= S;
 
-		const auto from = [&](unsigned c, unsigned e) { return mine[c * P + e]; };
-		const auto to = [&](unsigned c, unsigned e, cplx v) { its[c * P + order(l, e)] = v; };
-		const auto out = [&](unsigned c, unsigned e) { return tile[(size_t)e * Q + c]; };
-		const auto in = [&](unsigned c, unsigned e, cplx v) { tile[(size_t)e * Q + c] = v; };
-
-		const auto one = [&](const auto& load, const auto& store) {
-
-			if (3 == S)
-				pass_between<3>(T, P, left, tw, tid, nthreads, load, store);
-			else
-				pass_between<4>(T, P, left, tw, tid, nthreads, load, store);
-		};
-
-		if (begins)
-			one(from, in);
-		else if (ends)
-			one(out, to);
+#define ONE(B, E) ((3 == S) ? straight_pass<3, B, E>(tile, l, tw, T, Q, left, src, dst, at, tid, nthreads) \
+		: straight_pass<4, B, E>(tile, l, tw, T, Q, left, src, dst, at, tid, nthreads))
+		if (0 == n)
+			ONE(true, false);
+		else if (n + 1 == passes.count)
+			ONE(false, true);
 		else
-			one(out, in);
-
-		if (!ends)
-			MRLANG_SYNC();
+			ONE(false, false);
+#undef ONE
 	}
+}
+
+/* The same for 256 (16 16) and 512 (8 8 8), every number known to the compiler. */
+template <unsigned P, unsigned T, class W>
+MRLANG_DEVICE void straight_known(cplx* tile, W tw, const cplx* src, cplx* dst, Lines at, unsigned tid)
+{
+	Length l;
+	length_of(P, &l);
+	const Row Q = laid(P, T);
+
+	if constexpr (256 == P) {
+
+		straight_pass<4, true, false>(tile, l, tw, T, Q, 4, src, dst, at, tid, 16 * T);
+		straight_pass<4, false, true>(tile, l, tw, T, Q, 0, src, dst, at, tid, 16 * T);
+
+	} else {
+
+		straight_pass<3, true, false>(tile, l, tw, T, Q, 6, src, dst, at, tid, 64 * T);
+		straight_pass<3, false, false>(tile, l, tw, T, Q, 3, src, dst, at, tid, 64 * T);
+		straight_pass<3, false, true>(tile, l, tw, T, Q, 0, src, dst, at, tid, 64 * T);
+	}
+}
+
+/* Where block b of T lines starts and how its lines lie, `rows` lines in all. */
+MRLANG_BOTH Lines lying(unsigned P, unsigned rows, bool columns)
+{
+	Lines at;
+	at.to_next = columns ? rows : 1;
+	at.to_line = columns ? 1 : P;
+	return at;
 }
 
 #ifdef __CUDACC__
 
-#define SHARED ((size_t)100 << 10)	/* a processor's, for the blocks at work together */
+#define SHARED ((size_t)96 << 10)	/* a processor's, for the blocks at work together */
 
 /* The registers of the line kernels (lines.cuh, MRLANG_REGISTERS). */
 #define REGISTERS_OF(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 128))
@@ -326,36 +376,58 @@ __global__ REGISTERS_OF(L) void rounds_kernel(L l, const cplx* table, unsigned T
 	extern __shared__ __align__(16) unsigned char smem[];
 	const float mine = rounds_of<WAY>(reinterpret_cast<cplx*>(smem), table, l, T, rounds, blockIdx.x, threadIdx.x, blockDim.x);
 
-	if (!(mine <= 1e-3f))
-		atomicAdd(off, 1.f);
+	/* A block's answer and not a thread's, and only of the ways that keep the values: the
+	 * counter was most of the time otherwise. */
+	if constexpr (FULL == WAY) {
+
+#ifndef NO_WAITS
+		if (!(mine <= 1e-3f))
+			atomicAdd(off, 1.f);
+#endif
+	}
+
+	if (mine == 1234.5f)	/* never, but the compiler does not know */
+		*off = mine;
 }
 
 template <class L>
-__global__ REGISTERS_OF(L) void row_kernel(L l, const cplx* table, unsigned T, const cplx* src, cplx* dst)
+__global__ REGISTERS_OF(L) void row_kernel(L l, const cplx* table, unsigned T, Lines at, const cplx* src, cplx* dst)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	row_of(reinterpret_cast<cplx*>(smem), table, l, T, src, dst, blockIdx.x, threadIdx.x, blockDim.x);
+	const size_t first = (size_t)blockIdx.x * T * at.to_line;
+	row_of(reinterpret_cast<cplx*>(smem), table, l, T, at, src + first, dst + first, threadIdx.x, blockDim.x);
 }
 
 template <bool LEFT>
-__global__ __maxnreg__(80) void straight_kernel(Length l, const cplx* table, unsigned T, const cplx* src, cplx* dst)
+__global__ __maxnreg__(80) void straight_kernel(Length l, const cplx* table, unsigned T, Lines at, const cplx* src, cplx* dst)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	cplx* const all = reinterpret_cast<cplx*>(smem);
-	cplx* const tile = all + Roots::place(l.P - 1) + 1;
 	const unsigned tid = threadIdx.x, n = blockDim.x;
+	const size_t first = (size_t)blockIdx.x * T * at.to_line;
 
 	if constexpr (LEFT) {
 
-		straight_row(tile, l, Plainly{ table }, T, src, dst, blockIdx.x, tid, n);
-		return;
+		straight_line(all, l, Plainly{ table }, T, src + first, dst + first, at, tid, n);
+
+	} else {
+
+		for (unsigned k = tid; k < l.P; k += n)
+			all[Roots::place(k)] = table[k];
+
+		MRLANG_SYNC();
+		straight_line(all + Roots::place(l.P - 1) + 1, l, Roots{ all }, T, src + first, dst + first, at, tid, n);
 	}
+}
 
-	for (unsigned k = tid; k < l.P; k += n)
-		all[Roots::place(k)] = table[k];
+/* REGS: what a thread may take, for more blocks at work. */
+template <unsigned P, unsigned T, unsigned REGS>
+__global__ __maxnreg__(REGS) void known_kernel(const cplx* table, Lines at, const cplx* src, cplx* dst)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	const size_t first = (size_t)blockIdx.x * T * at.to_line;
 
-	MRLANG_SYNC();
-	straight_row(tile, l, Roots{ all }, T, src, dst, blockIdx.x, tid, n);
+	straight_known<P, T>(reinterpret_cast<cplx*>(smem), Plainly{ table }, src + first, dst + first, at, threadIdx.x);
 }
 
 static int answer(void)
@@ -374,7 +446,7 @@ static size_t room_of(int each)
 {
 	const size_t room = (SHARED / each) & ~(size_t)255;
 
-	return (room < ((size_t)100 << 10)) ? room : ((size_t)99 << 10);
+	return room;
 }
 
 template <int WAY, class L>
@@ -430,9 +502,10 @@ extern "C" MRLANG_SHARED int alone_rounds(int way, int P, int T, int threads, in
 /* `straight`: 0 through a tile as the line kernels do it, 1 the first and the last pass
  * between the cache and registers, 2 so with the table left in the cache too. */
 template <class L>
-static int launch_row(L l, int T, int threads, int rows, int straight, int times, const cplx* table, const cplx* src, cplx* dst, cudaStream_t stream)
+static int launch_row(L l, int T, int threads, int rows, int straight, bool columns, int times, const cplx* table, const cplx* src, cplx* dst, cudaStream_t stream)
 {
 	const size_t room = sizeof(cplx) * values_of(l.P, T);
+	const Lines at = lying(l.P, rows, columns);
 
 	if (room > ((size_t)48 << 10))
 		return -2;
@@ -440,17 +513,17 @@ static int launch_row(L l, int T, int threads, int rows, int straight, int times
 	for (int n = 0; n < times; n++) {
 
 		if (0 == straight)
-			row_kernel<L><<<rows / T, threads, room, stream>>>(l, table, T, src, dst);
+			row_kernel<L><<<rows / T, threads, room, stream>>>(l, table, T, at, src, dst);
 		else if (1 == straight)
-			straight_kernel<false><<<rows / T, threads, room, stream>>>(l, table, T, src, dst);
+			straight_kernel<false><<<rows / T, threads, room, stream>>>(l, table, T, at, src, dst);
 		else
-			straight_kernel<true><<<rows / T, threads, room, stream>>>(l, table, T, src, dst);
+			straight_kernel<true><<<rows / T, threads, room, stream>>>(l, table, T, at, src, dst);
 	}
 
 	return answer();
 }
 
-extern "C" MRLANG_SHARED int alone_row(int P, int T, int threads, int rows, int bare, int straight, int times, const cplx* table, const cplx* src, cplx* dst, void* stream)
+extern "C" MRLANG_SHARED int alone_row(int P, int T, int threads, int rows, int bare, int straight, int columns, int times, const cplx* table, const cplx* src, cplx* dst, void* stream)
 {
 	Length l;
 
@@ -463,12 +536,35 @@ extern "C" MRLANG_SHARED int alone_row(int P, int T, int threads, int rows, int 
 
 		Light k;
 		static_cast<Length&>(k) = l;
-		return launch_row(k, T, threads, rows, straight, times, table, src, dst, (cudaStream_t)stream);
+		return launch_row(k, T, threads, rows, straight, 0 != columns, times, table, src, dst, (cudaStream_t)stream);
 	}
 
 	Heavy k;
 	static_cast<Length&>(k) = l;
-	return launch_row(k, T, threads, rows, straight, times, table, src, dst, (cudaStream_t)stream);
+	return launch_row(k, T, threads, rows, straight, 0 != columns, times, table, src, dst, (cudaStream_t)stream);
+}
+
+template <unsigned P, unsigned T, unsigned REGS>
+static int launch_known(int rows, bool columns, int times, const cplx* table, const cplx* src, cplx* dst, cudaStream_t stream)
+{
+	const size_t room = sizeof(cplx) * ((size_t)P * (T + 1) + (P / 8) * 3 + T);
+
+	for (int n = 0; n < times; n++)
+		known_kernel<P, T, REGS><<<rows / T, (256 == P) ? 16 * T : 64 * T, room, stream>>>(table, lying(P, rows, columns), src, dst);
+
+	return answer();
+}
+
+extern "C" MRLANG_SHARED int alone_known(int P, int T, int regs, int rows, int columns, int times, const cplx* table, const cplx* src, cplx* dst, void* stream)
+{
+#define CASE(p, t) \
+	if ((p == P) && (t == T)) \
+		return (48 == regs) ? launch_known<p, t, 48>(rows, 0 != columns, times, table, src, dst, (cudaStream_t)stream) \
+			: launch_known<p, t, 80>(rows, 0 != columns, times, table, src, dst, (cudaStream_t)stream)
+	CASE(256, 4); CASE(256, 8); CASE(256, 16);
+	CASE(512, 1); CASE(512, 2); CASE(512, 4); CASE(512, 8);
+#undef CASE
+	return -2;
 }
 
 /* What a meeting of the blocks of a slice costs (`meet`, plane.cuh), with nothing
@@ -557,7 +653,7 @@ extern "C" MRLANG_SHARED float alone_host(int P, int T, int rounds)
 	return rounds_of<FULL>(smem.data(), table.data(), k, T, rounds, 3, 0, 1);
 }
 
-extern "C" MRLANG_SHARED void alone_row_host(int P, int T, int rows, int straight, const cplx* src, cplx* dst)
+extern "C" MRLANG_SHARED void alone_row_host(int P, int T, int rows, int straight, int columns, const cplx* src, cplx* dst)
 {
 	Length l;
 	length_of(P, &l);
@@ -568,10 +664,13 @@ extern "C" MRLANG_SHARED void alone_row_host(int P, int T, int rows, int straigh
 
 	for (int b = 0; b < rows / T; b++) {
 
+		const Lines at = lying(P, rows, 0 != columns);
+		const size_t first = (size_t)b * T * at.to_line;
+
 		if (straight)
-			straight_row(smem.data(), l, Plainly{ table.data() }, T, src, dst, b, 0, 1);
+			straight_line(smem.data(), l, Plainly{ table.data() }, T, src + first, dst + first, at, 0, 1);
 		else
-			row_of(smem.data(), table.data(), k, T, src, dst, b, 0, 1);
+			row_of(smem.data(), table.data(), k, T, at, src + first, dst + first, 0, 1);
 	}
 }
 
@@ -631,16 +730,16 @@ __global__ void __launch_bounds__(F::max_threads_per_block) dx_kernel(unsigned r
 
 /* Rows of `src` forward by cuFFTDx, from the cache into its registers and back. */
 template <class F>
-__global__ void __launch_bounds__(F::max_threads_per_block) dx_row_kernel(unsigned P, unsigned T, const cplx* src, cplx* dst)
+__global__ void __launch_bounds__(F::max_threads_per_block) dx_row_kernel(unsigned T, Lines at, const cplx* src, cplx* dst)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	typename F::value_type r[F::storage_size];
-	const size_t first = ((size_t)blockIdx.x * T + threadIdx.y) * P;
+	const size_t first = ((size_t)blockIdx.x * T + threadIdx.y) * at.to_line;
 
 #pragma unroll
 	for (unsigned i = 0; i < F::elements_per_thread; i++) {
 
-		const cplx v = src[first + threadIdx.x + i * F::stride];
+		const cplx v = src[first + (threadIdx.x + i * F::stride) * at.to_next];
 		r[i].x = v.x;
 		r[i].y = v.y;
 	}
@@ -653,24 +752,24 @@ __global__ void __launch_bounds__(F::max_threads_per_block) dx_row_kernel(unsign
 		cplx v;
 		v.x = r[i].x;
 		v.y = r[i].y;
-		dst[first + threadIdx.x + i * F::stride] = v;
+		dst[first + (threadIdx.x + i * F::stride) * at.to_next] = v;
 	}
 }
 
 template <unsigned P, unsigned T>
-static int dx_rows(int rows, int times, const cplx* src, cplx* dst, cudaStream_t stream)
+static int dx_rows(int rows, bool columns, int times, const cplx* src, cplx* dst, cudaStream_t stream)
 {
 	using F = Dx<P, T, cufftdx::fft_direction::forward>;
 
 	for (int n = 0; n < times; n++)
-		dx_row_kernel<F><<<rows / T, F::block_dim, F::shared_memory_size, stream>>>(P, T, src, dst);
+		dx_row_kernel<F><<<rows / T, F::block_dim, F::shared_memory_size, stream>>>(T, lying(P, rows, columns), src, dst);
 
 	return answer();
 }
 
-extern "C" MRLANG_SHARED int alone_dx_row(int P, int T, int rows, int times, const cplx* src, cplx* dst, void* stream)
+extern "C" MRLANG_SHARED int alone_dx_row(int P, int T, int rows, int columns, int times, const cplx* src, cplx* dst, void* stream)
 {
-#define CASE(p, t) if ((p == P) && (t == T)) return dx_rows<p, t>(rows, times, src, dst, (cudaStream_t)stream)
+#define CASE(p, t) if ((p == P) && (t == T)) return dx_rows<p, t>(rows, 0 != columns, times, src, dst, (cudaStream_t)stream)
 	CASE(256, 1); CASE(256, 4); CASE(256, 8);
 	CASE(512, 1); CASE(512, 4); CASE(512, 8);
 	CASE(384, 1); CASE(384, 4); CASE(384, 8);
