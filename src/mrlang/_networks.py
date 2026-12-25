@@ -512,7 +512,7 @@ class _Pending(torch.Tensor):
             if func in _SIZES or (name == "__get__" and owner in _QUESTIONS):
                 with torch._C.DisableTorchFunctionSubclass():
                     return func(*args, **kwargs)
-            if me._value is None:
+            if me._value is None and type(me) is _Pending:
                 if name in ("silu", "silu_"):
                     out = me._compute(silu=True)
                     if name == "silu_" or kwargs.get("inplace") or args[1:] == (True,):
@@ -530,7 +530,7 @@ class _Pending(torch.Tensor):
             if made is not None:
                 return made
         args, kwargs = torch.utils._pytree.tree_map_only(
-            _Pending, _Pending._compute, (args, kwargs)
+            _Pending, lambda t: t._compute(), (args, kwargs)
         )
         return func(*args, **kwargs)
 
@@ -544,11 +544,77 @@ class _Pending(torch.Tensor):
 
 
 def _remember(input, num_groups, weight=None, bias=None, eps=1e-5):
+    if type(input) is _Doubled:
+        input = input._compute()
     source = input._source if isinstance(input, _Pending) else input
     # In half precision the result stays there: the next convolution wants it so.
     with torch._C.DisableTorchFunctionSubclass():
         dtype = input.dtype
     return _Pending(source, dtype, (int(num_groups), weight, bias, float(eps)))
+
+
+#: Voxels of the larger grid, over all items, from which sums of weights are worth
+#: making: their time does not shrink with the grid.  Measured on a processor, 3-D.
+_WORTH_SUMMING = 2**15
+
+
+class _Doubled(_Pending):
+    """``x`` with every value repeated along every axis of space, before that is done:
+    a convolution that follows does without (``doubled_convolution``)."""
+
+    @staticmethod
+    def __new__(cls, source, func, args, kwargs):
+        shape = (*source.shape[:2], *(2 * n for n in source.shape[2:]))
+        needs = torch.is_grad_enabled() and source.requires_grad
+        self = torch.Tensor._make_wrapper_subclass(
+            cls, shape, dtype=source.dtype, device=source.device, requires_grad=needs
+        )
+        self._recording, self._value = torch.is_grad_enabled(), None
+        self._source, self._norm, self._make = source, None, (func, args, kwargs)
+        if needs:
+            with torch._C.DisableTorchFunctionSubclass():
+                self.register_hook(_lost)
+        return self
+
+    def _compute(self, silu: bool = False) -> torch.Tensor:
+        if self._value is None:
+            func, args, kwargs = self._make
+            with torch.set_grad_enabled(self._recording):
+                self._value = func(*args, **kwargs)
+            self._source = self._make = None
+        return self._value
+
+    def convolved(self, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+        """The convolution of it, or None if it has to be computed first."""
+        axes = self.dim() - 2
+        ones = all(v in (1, (1,) * axes, [1] * axes) for v in (stride, dilation))
+        if self._value is not None or isinstance(padding, str) or not ones:
+            return None
+        if groups != 1 or not isinstance(weight, torch.Tensor):
+            return None
+        if self.shape[0] * math.prod(self.shape[2:]) < _WORTH_SUMMING:
+            return None
+        if torch.is_grad_enabled() != self._recording:
+            return None
+        padding = [padding] * axes if isinstance(padding, int) else list(padding)
+        if any(p >= k for p, k in zip(padding * axes, weight.shape[2:], strict=False)):
+            return None
+        padding = padding * (axes // len(padding))
+        return doubled_convolution(self._source, weight, bias, padding)
+
+
+def _doubles(x, size=None, scale_factor=None, mode="nearest", align_corners=None, recompute_scale_factor=None, antialias=False) -> bool:  # fmt: skip # noqa: E501
+    """Whether ``F.interpolate`` of these repeats every value once along every axis."""
+    if mode not in ("nearest", "nearest-exact") or not _is_plain(x):
+        return False
+    if x.dim() not in (4, 5) or not x.is_floating_point() or x.numel() == 0:
+        return False
+    axes = x.dim() - 2
+    if size is not None:
+        size = [size] * axes if isinstance(size, int) else list(size)
+        return size == [2 * n for n in x.shape[2:]]
+    by = scale_factor if isinstance(scale_factor, tuple | list) else [scale_factor]
+    return all(v == 2 for v in by)
 
 
 def _takes(x) -> bool:
@@ -591,6 +657,12 @@ class _Fused(TorchFunctionMode):
             made = self._instance(*args, **kwargs)
             if made is not None:
                 self.norms += 1
+                return made
+        if func is F.interpolate and _doubles(*args, **kwargs):
+            return _Doubled(x, func, args, kwargs)
+        if func in (F.conv2d, F.conv3d) and type(x) is _Doubled:
+            made = x.convolved(*args[1:], **kwargs)
+            if made is not None:
                 return made
         if func in _CASTS and _is_plain(x) and x.dtype in _HALF:
             # Diffusion networks cast to float32 for the norm and back after it.
@@ -678,7 +750,43 @@ def fused() -> _Fused:
 
 def computed(out):
     """A network's output, with a norm it may end on computed."""
-    return torch.utils._pytree.tree_map_only(_Pending, _Pending._compute, out)
+    return torch.utils._pytree.tree_map_only(_Pending, lambda t: t._compute(), out)
+
+
+# --- a grid doubled and then convolved ---------------------------------------------
+
+
+def _summed(weight: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """The weights of the transposed convolution that ``doubled_convolution`` runs."""
+    if weight.dtype in _HALF:  # rounded once, after the sums
+        weight = weight.float()
+    axes = weight.dim() - 2
+    for axis in range(axes):
+        before = [0] * (2 * axes)
+        after = list(before)
+        before[2 * axis], after[2 * axis + 1] = 1, 1
+        weight = F.pad(weight, before) + F.pad(weight, after)
+    made = weight.flip(tuple(range(2, 2 + axes))).transpose(0, 1)
+    return made.to(dtype).contiguous()
+
+
+def doubled_convolution(x, weight, bias=None, padding=0) -> torch.Tensor:
+    """``conv(interpolate(x, scale_factor=2, mode="nearest"), weight)`` without the
+    larger grid.  Values in a cell of two along every axis are equal, so weights that
+    fall into one cell can be added first: 3 weights along an axis become 2 for every
+    voxel, 8 in place of 27 in 3-D.  Which two depends on whether the voxel is even or
+    odd, and that is a transposed convolution with stride 2 and one more weight."""
+    axes, kind = weight.dim() - 2, weight.device.type
+    padding = [padding] * axes if isinstance(padding, int) else list(padding)
+    over = [k - 1 - p for k, p in zip(weight.shape[2:], padding, strict=True)]
+    run = F.conv_transpose3d if axes == 3 else F.conv_transpose2d
+    dtype = weight.dtype
+    if dtype == torch.float32 and torch.is_autocast_enabled(kind):
+        dtype = torch.get_autocast_dtype(kind)
+    made = _summed(weight, dtype)
+    if _Lean.now is not None and dtype != weight.dtype:
+        _Lean.now.note(made, _Again(_summed, weight.detach(), dtype))
+    return run(x, made, bias, stride=2, padding=over)
 
 
 # --- neighbourhood attention ------------------------------------------------------

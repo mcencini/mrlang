@@ -1278,3 +1278,54 @@ def test_more_patches_are_tried_once_there_is_room():
     rounds = pace.rate
     pace.resume()  # what was tried is not tried again
     assert not pace.kinds and pace.rate == rounds
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("axes", (2, 3))
+@pytest.mark.parametrize("kernel, padding", ((3, 1), (5, 2), (3, 0), (1, 0), (4, 3)))
+def test_a_grid_doubled_and_convolved_at_once(axes, kernel, padding, device):
+    how = {"dtype": torch.float64, "device": device}
+    x = torch.randn(2, 5, *range(3, 3 + axes), **how).requires_grad_()
+    w = torch.randn(4, 5, *[kernel] * axes, **how).requires_grad_()
+    b = torch.randn(4, **how)
+    conv = F.conv2d if axes == 2 else F.conv3d
+    want = conv(F.interpolate(x, scale_factor=2, mode="nearest"), w, b, padding=padding)
+    got = _networks.doubled_convolution(x, w, b, padding)
+    assert rel(got, want) < 1e-12
+    g = torch.randn_like(want)
+    ours, theirs = (torch.autograd.grad(y, (x, w), g) for y in (got, want))
+    assert all(rel(a, b) < 1e-12 for a, b in zip(ours, theirs, strict=True))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_doubled_grids_are_only_made_where_something_else_reads_them(
+    device, monkeypatch
+):
+    monkeypatch.setattr(_networks, "_WORTH_SUMMING", 0)
+    calls = []
+    ours = _networks.doubled_convolution
+    counted = lambda *a: calls.append(1) or ours(*a)  # noqa: E731
+    monkeypatch.setattr(_networks, "doubled_convolution", counted)
+    x = torch.randn(2, 4, 6, 8, 6, device=device)
+    w = torch.randn(4, 4, 3, 3, 3, device=device)
+    split = w[:, :2]
+
+    def up(**how):
+        return F.interpolate(x, mode="nearest", **how)
+
+    def net():
+        yield F.conv3d(up(scale_factor=2), w, padding=1)
+        yield F.conv3d(up(size=(12, 16, 12)), w, None, 1, 1)
+        yield F.conv3d(up(scale_factor=2), w, padding=1, stride=2)
+        yield F.conv3d(up(scale_factor=2), split, padding=1, groups=2)
+        yield F.conv3d(up(scale_factor=(1, 2, 2)), w, padding=1)
+        yield F.conv3d(up(scale_factor=2) + 1.0, w, padding=1)
+        yield F.group_norm(up(scale_factor=2), 2)
+        yield F.silu(up(scale_factor=2))
+        yield torch.cat([up(scale_factor=2), up(scale_factor=2)], 1)
+
+    plain = list(net())
+    with _networks.fused():
+        fused = [_networks.computed(y) for y in net()]
+    assert all(rel(a, b) < 1e-5 for a, b in zip(fused, plain, strict=True))
+    assert len(calls) == 2

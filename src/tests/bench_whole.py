@@ -6,7 +6,7 @@ encodings' solves and the denoiser take forward and backward, and what is held t
         [card=8G] [repeats=2] [summary=1] [schedule="lines/2, one slot"]
         [how=unrolled|deq|pnp] [anderson=0] [net=unet|drunet|wcrr] [held=1]
         [rule=each|all] [profile=1] [tol=auto|1e-3] [precond=none]
-        [graphs=0|1] [trace=1]
+        [graphs=0|1] [trace=1] [shapes=40] [doubled=0] [last=0|1]
 
 ``enc=cartesian``: phase encodes drawn for every frame, solved with a temporal basis
 (``shape=32x432x496`` is a 3-D EPI volume); ``radial``: ``bench_tolerance.py``'s case, a
@@ -19,7 +19,8 @@ maps.  The network is ``mr.nets.UNet`` on all coefficients together, in bfloat16
 ``all``: of the whole, as in ``runtime/common/budget.h``.
 
 ``profile=1``: one more step at the end, and where its time goes: convolutions, norms,
-copies, our kernels, and the card idle.
+copies, our kernels, and the card idle; ``shapes=40`` with it: by the sizes of the
+arrays, the 40 longest.  ``doubled=0``: a grid that a network doubles is always made.
 
 ``how=deq``: ``mr.FixedPoint``, ``iters`` steps forward and as many backward, whatever
 they still move; ``how=pnp``: ``mr.admm`` with the network as its prior, no gradient.
@@ -48,6 +49,7 @@ from card_memory import Held, Taken  # noqa: E402
 from mrlang import (  # noqa: E402
     _denoiser,
     _native,
+    _networks,
     _runtime,
     _schedules,
     _stream,
@@ -182,6 +184,7 @@ def network():
         return net, mr.priors.SmoothPrior(net, 1e-3, sigma=0.05)
     how = {"batch": int(given["batch"])} if "batch" in given else {}
     how |= {"graphs": given["graphs"] == "1"} if "graphs" in given else {}
+    how |= {"channels_last": given["last"] == "1"} if "last" in given else {}
     how |= {"device": device, "dtype": torch.bfloat16, "randshift": False}
     if kind == "drunet":  # each coefficient by itself
         net, how["channels"], level = mr.nets.DRUNet(2).to(device), 0, 0.05
@@ -256,6 +259,8 @@ def main() -> None:
     net, prior = network()
     if "trace" in given:
         traced()
+    if given.get("doubled") == "0":
+        _networks._doubles = lambda *_, **__: False
     kind = given.get("how", "unrolled")
     tol = {"deq": 1e-5}.get(kind, 0.0)
     if "tol" in given:  # "auto": what a user gets who asks for nothing
@@ -319,7 +324,7 @@ def main() -> None:
     meter.stop()
     if "profile" in given:
         stages.inside = True  # no more stops between stages
-        with Where() as where:
+        with Where(int(given.get("shapes", 0))) as where:
             step()
         print(where, flush=True)
     del rest
