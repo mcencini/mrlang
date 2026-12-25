@@ -36,10 +36,10 @@ for S in "192 192 192 --coils 4" "256 256 256 --coils 2"; do
   done
   unset MRLANG_LINES_LIBRARY; W=cufftdx; gap --only $S
 done
-# Passes that load straight into registers: 512 has them (8 8 8), 384 not yet.
-lib straight; for T in "" "--tune threads=256" "--tune threads=320" "--tune threads=512"; do
-  gap --only 256 256 256 --coils 2 $T; done
-gap --only 256 256 256 --coils 2 --budget 8G
+# Passes that load straight into registers, 512 as 8 8 8 and 384 as 6 8 8, as cuFFTDx.
+lib straight; for S in "192 192 192 --coils 4" "256 256 256 --coils 2"; do
+  for T in "" "--tune threads=256" "--tune threads=320" "--tune threads=512" "--budget 8G"; do gap --only $S $T; done
+done
 # 3. Lengths with a long odd factor and flat images: what the one kernel at 64 costs there.
 export MRLANG_LINES=1
 for V in one96 one64 split; do lib $V; bench flat python bench/line_lengths.py cuda

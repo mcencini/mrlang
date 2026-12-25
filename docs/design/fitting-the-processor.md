@@ -102,7 +102,10 @@ the factors above 7 keep 128 to 300 bytes a thread in the card's memory. The A40
 decides between the two (`bench/card_tuning_gap.sh`): **not timed yet**.
 
 384 = 24 16 in two steps in place of three needs 24 values in registers and does
-not fit in 64, so it is left out.
+not fit in 64. 384 = 6 8 8 does, and with it passes that load straight into
+registers and store straight from them: two accesses to shared memory a value fewer
+at each end. That trial also fits in 64 registers and gives the same answers, but
+its code is 2.6 times as large, so it is a branch of its own until it is timed.
 
 Counted again over 24 kernels: reads and writes of arrays and spills 10,751
 before both changes, 1,825 after. What is left is the matrix of nine or more
