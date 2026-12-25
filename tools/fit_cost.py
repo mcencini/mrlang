@@ -127,7 +127,7 @@ def asked(rows: list) -> dict:
         return {float(k) * 2**20: v for k, v in r["moving"].items()}
 
     for (*process, _), r in said.items():
-        alone = said[*process, 1]
+        alone = said[(*process, 1)]
         out[_process(r)] = _host.of_probes(
             curve(r),
             curve(alone),
