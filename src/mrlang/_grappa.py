@@ -25,6 +25,7 @@ from collections.abc import Sequence
 
 import torch
 
+from ._autograd import no_gradient
 from ._coils import CoilKernels, maps_of
 from ._linop import FFT, Coils, LinearOperator, Mix, Multiply, Sampling, _Adjoint, bare
 
@@ -390,6 +391,7 @@ class Grappa(_KernelsInKspace):
         lambda_: float = 1e-3,
         edges: str = "wrap",
     ) -> None:
+        no_gradient("GRAPPA", calibration=calibration)
         mask = torch.as_tensor(mask).detach().to("cpu") != 0
         extra = calibration.dim() - mask.dim() - 1
         if extra not in (0, 1):
@@ -521,6 +523,11 @@ class SliceGrappa(_KernelsInKspace):
         lambda_: float = 1e-3,
         edges: str = "wrap",
     ) -> None:
+        no_gradient(
+            "Slice GRAPPA",
+            references=references,
+            slice_phase=torch.as_tensor(slice_phase),
+        )
         mask = torch.as_tensor(mask).detach().to("cpu") != 0
         grid = tuple(references.shape[2:])
         lines = mask.reshape(mask.shape[0], -1).any(1).nonzero().flatten()

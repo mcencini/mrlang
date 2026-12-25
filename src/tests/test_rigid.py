@@ -143,6 +143,78 @@ def test_derivatives_by_a_pose(w, adjoint, device):
     assert rel(along, (ahead - behind) / (2 * h)) < 2e-3
 
 
+@pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
+@pytest.mark.parametrize("what", ["pose", "masks", "basis", "traj"])
+def test_second_derivatives_by_the_poses(what, way, device):
+    """Against the same steps in torch, which records all of them.  A gradient whose
+    graph lacks a part shows nowhere else: torch.autograd.grad goes past it."""
+    from mrlang._rigid import _moved
+
+    S, (turns, d), given = smooth_maps(device), poses(), {"masks": masks()}
+    rows, lead = None, ()
+    if what == "traj":
+        g = torch.Generator().manual_seed(3)
+        k = 0.9 * (torch.rand(SHOTS, 90, 3, generator=g) - 0.5)
+        given = {"traj": k * torch.tensor(SHAPE[::-1])}
+        each = [mr.Sense(S, traj=k.to(device)) for k in given["traj"]]
+    else:
+        lines = masks()[..., None].float().to(device)
+        each = [mr.Sense(S, mask=m) for m in lines]
+    if what == "basis":
+        given["basis"] = cplx(2, SHOTS, seed=9)
+        rows, lead = given["basis"].T.to(device), (2,)
+    E = mr.ShotSense(S, voxel_size=VOXEL, **given)
+
+    def seen(x, w, d):
+        turn = turns @ _turning(w)
+        A = E.posed(turn, d)
+        if what == "pose":
+            A = mr.RigidTransform(SHAPE, VOXEL, turn[0], d[0])
+        return {"forward": A, "adjoint": A.H, "normal": A.H @ A}[way](x)
+
+    def written(x, w, d):
+        passes = shear_passes(turns @ _turning(w), d, SHAPE, VOXEL)
+        if what == "pose":
+            return x if way == "normal" else _moved(x, passes[0], way == "adjoint")
+        parts = []
+        for s, L in enumerate(each):
+            y = x[:, s] if what == "traj" else x
+            if way != "adjoint":
+                image = x if rows is None else torch.tensordot(rows[s], x, 1)
+                y = L(_moved(image, passes[s], False))
+            if way != "forward":
+                y = _moved(L.H(y), passes[s], True)
+                y = y if rows is None else rows[s].conj().view(-1, 1, 1, 1) * y
+            parts.append(y)
+        if what == "traj" and way == "forward":
+            return torch.stack(parts, 1)
+        return sum(parts)
+
+    x = cplx(*lead, *SHAPE, seed=2).to(device)
+    if way == "adjoint" and what != "pose":
+        x = E.posed()(x)
+    along = x.flip(-1), torch.randn(d.shape).double(), torch.randn(d.shape).double()
+    got = []
+    for call in (seen, written):
+        leaves = [t.clone().requires_grad_() for t in (x, torch.zeros_like(d), d)]
+        y = call(*leaves)
+        # Linear in y: what is asked back does not depend on the leaves then.
+        g = cplx(*y.shape, seed=5).to(device)
+        first = torch.autograd.grad(y, leaves, g, create_graph=True, allow_unused=True)
+        value = sum(
+            (f.conj() * a).real.sum().double()
+            for f, a in zip(first, along, strict=True)
+            if f is not None
+        )
+        if not value.requires_grad:  # T^H T
+            assert (what, way) == ("pose", "normal")
+            return
+        second = torch.autograd.grad(value, leaves)
+        got.append([f.detach() for f in (*first, *second)])
+    for one, other in zip(*got, strict=True):
+        assert rel(one, other) < (3e-3 if what == "traj" else 2e-5)
+
+
 # --- a pose per shot -----------------------------------------------------------------
 
 
@@ -460,6 +532,26 @@ def test_a_function_for_every_shot_or_none(toeplitz, device):
     )
     A, x = E.posed(*poses()), cplx(*SHAPE, seed=6).to(device)
     assert rel(A.N(x), A.H(A(x))) < 3e-3
+
+
+@pytest.mark.parametrize("nx", [32, 36])
+def test_shots_of_many_rows(nx, device):
+    """More than a card makes in a pass over the maps, with tiles of x that are full
+    and with one that is not."""
+    g = torch.Generator().manual_seed(4)
+    owner = torch.randint(0, 4, (4, 90), generator=g)
+    M = torch.stack([owner == s for s in range(SHOTS)])
+    maps, x = cplx(COILS, 4, 90, nx, seed=1), cplx(4, 90, nx, seed=2)
+
+    def answers(to):
+        A = mr.ShotSense(maps.to(to), M, VOXEL).posed(*poses())
+        y = A(x.to(to))
+        return y.cpu(), A.H(y).cpu(), A.N(x.to(to)).cpu()
+
+    here, there = answers(device), answers("cpu")
+    assert rel(here[2], here[1]) < 1e-6
+    for a, b in zip(here, there, strict=True):
+        assert rel(a, b) < 1e-6
 
 
 def test_shots_of_frames_read_their_own(device):

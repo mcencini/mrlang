@@ -197,6 +197,33 @@ def SmoothMaps(  # noqa: N802
     return W
 
 
+def SmoothUnknown(
+    shape: Sequence[int], at: int, a: float = 440.0, b: float = 20.0
+) -> LinearOperator:
+    """Unknowns ``(maps, *spatial)`` of which map ``at`` is smooth: it is made
+    from a block of its k-space under the weights of :func:`SmoothMaps`, which
+    takes the first places of its image.  In front of a model, ``M @
+    mr.SmoothUnknown(M.ishape, 2)``, as BART's ``moba`` has fields and flip
+    angles; such a map starts at zero."""
+    shape = tuple(shape)
+    W = SmoothMaps(1, shape[1:], a, b)
+    block = tuple(W.ishape)
+    size = math.prod(block)
+
+    def forward(x: torch.Tensor) -> torch.Tensor:
+        out = x.clone()
+        out[at] = W(x[at].reshape(-1)[:size].reshape(block))[0]
+        return out
+
+    def adjoint(y: torch.Tensor) -> torch.Tensor:
+        out = y.clone()
+        out[at] = 0
+        out[at].view(-1)[:size] = W.H(y[at][None].contiguous()).reshape(-1)
+        return out
+
+    return TorchOp(forward, shape, shape, adjoint=adjoint, name="SmoothUnknown")
+
+
 class JointCoils(NonlinearOperator):
     """The images of ``model`` as every coil sees them, by coil maps that are
     unknowns too: ``(maps + pages, *spatial) -> (coils, images, *spatial)``.

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/differences.h"
+#include "common/ops.h"
 #include "common/passes.h"
 #include "parts.h"
 
@@ -354,12 +355,6 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
 
 // --- proximal steps -------------------------------------------------------------
 
-/// Entries that share a magnitude: every kept index has joint[0] x joint[1]
-/// of them.  Strides are in complex entries.
-struct Layout {
-  int64_t kept[2], kept_stride[2], joint[2], joint_stride[2];
-};
-
 enum ProxKind : int32_t {
   PROX_HOST = 0,  // a function of the host
   PROX_SOFT = 1,  // soft thresholding of joint magnitudes
@@ -540,6 +535,10 @@ template <class V> int64_t fista(V &v, Fista &f) {
   // Between the products there is nothing but passes, unless the prior is the
   // host's: a backend may run them together, and the products with them.
   v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
+  // The wavelet's coefficients may take the gradient's memory, where a place of
+  // theirs is not that of the image.
+  const bool shares =
+      f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool look = f.tol > 0 && i % f.check == 0;
     // z -= step (N z - b), where N z need not be an array.
@@ -548,6 +547,8 @@ template <class V> int64_t fista(V &v, Fista &f) {
                                                     static_cast<cx *>(b), real(f.steps[i])},
                                             &Descend::g, f.n);
     if (!through) {
+      if (shares)
+        v.flush();
       if (apply(v, *f.normal, z, FISTA_G))
         return -1;
     }
@@ -565,8 +566,7 @@ template <class V> int64_t fista(V &v, Fista &f) {
     }
     if (!through) {
       v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n);
-      // The wavelet's coefficients may take the gradient's memory.
-      if (f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G])
+      if (shares)
         v.flush();
     }
     // The prox that follows belongs to the next iteration, if there is one.
@@ -1094,6 +1094,23 @@ template <class V> int64_t each(V &v, Each &f) {
   auto *const split = static_cast<Admm *>(f.run);
   auto *const inner = static_cast<Each *>(f.run);
   v.flush();
+  if (f.kind == EACH_LARGEST) {
+    f.tol = 0;
+    for (int64_t at = 0; at < parts.count; at += parts.size) {
+      Cut<V> cut(v, parts, at);
+      if (cut.open())
+        return -1;
+      void **const own = system->normal->buffers;
+      v.zero(own[CG_X], cut.few());
+      v.combine(false, 1.0, f.b, own[CG_R], cut.few());
+      v.clear(0, SLOTS);
+      const double found = lanczos(v, *system->normal, cut.few(), f.iters);
+      if (!(found >= 0) || v.failed)
+        return -1;
+      f.tol = std::max(f.tol, found);
+    }
+    return 0;
+  }
   std::vector<double> all(f.images, 0.0);
   for (int64_t k = 0; f.tol > 0 && k < f.images; ++k) {
     v.clear(0, SLOTS);
@@ -1102,7 +1119,8 @@ template <class V> int64_t each(V &v, Each &f) {
   }
   int64_t most = 0;
   // An image in one piece of memory is read where it is.
-  const bool there = f.kind == EACH_PARTS && parts.size == 1 && parts.shape[1] * parts.shape[2] == 1;
+  const bool there =
+      f.kind == EACH_PARTS && parts.size == 1 && parts.shape[1] * parts.shape[2] == 1;
   for (int64_t at = 0; at < parts.count; at += parts.size) {
     Cut<V> cut(v, parts, at);
     if (cut.open())

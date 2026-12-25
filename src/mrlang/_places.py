@@ -30,33 +30,11 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _items, _layout, _native, _stream
+from . import _items, _layout, _native, _stream
 from ._apply import _leading
+from ._call import extension
+from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
-
-#: Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
-#: volume against 2^22 points, ms an iteration and MiB beside the data:
-#: conjugate gradients 35.3, 528 to 28.4, 544; with rank 4 157.7, 2208 to 124.7,
-#: 1538; FISTA with wavelets in the plane 38.8, 412 to 32.4, 515, and with maps
-#: and data in host memory 149.3, 512 to 43.5, 419.  ADMM with total variation:
-#: 360.8, 784 whole; 2^20, 2^21, 2^22 and 2^23 points: 302.6, 248; 288.9, 368;
-#: 275.9, 608; 274.9, 1088.  The least memory within 5 % of the fastest.
-FULL = 1 << 21
-
-#: Places for each thread of a processor.  With 4 threads, whole volume against
-#: 16 places, seconds for 30 products and MiB added at the peak:
-#: conjugate gradients 256^3, 4 coils: 3.4, 516 to 2.6, 196; 128^3, 8 coils,
-#: rank 4: 3.8 to 5.1, 407 to 3.8 to 4.0, 215; FISTA with wavelets in the plane,
-#: 256^3: 5.1, 404 to 5.0 to 5.3, 184; 128^3, rank 4: 5.4, 369 to 5.0, 205.
-#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.  With
-#: a regular pattern and short transforms (fold.cuh), 12 coils, ms and MiB an
-#: iteration of 30: 40 x 270 x 310 54 and 153 to 30 and 32, 32 x 432 x 496 115
-#: and 261 to 72 and 104.
-AT_ONCE = 4
-
-#: A solver's vectors that are left whole on a processor: total variation at
-#: 96^3 holds 24 MiB in place of 42 and takes 50 ms an iteration for 41.
-SMALL = 64 << 20
 
 #: Applications from which one more pass over the maps is nothing.
 ENOUGH = 4
@@ -66,6 +44,11 @@ def _asked() -> int | None:
     """``MRLANG_PLACES``: 0 never, 1 by the rule, more: so many at a time."""
     asked = os.environ.get("MRLANG_PLACES", "")
     return int(asked) if asked.isdigit() else None
+
+
+def _many(asked: int | None) -> int:
+    """So many at a time, if a number was asked for; else 0."""
+    return asked if (asked or 0) > 1 else 0
 
 
 def _axes(prior) -> tuple[int, ...] | None:
@@ -86,8 +69,14 @@ def _axes(prior) -> tuple[int, ...] | None:
 def _apart(prior, rank: int) -> bool:
     """Whether a prior, moved, leaves the places along the first axis of an
     image of ``rank`` axes apart."""
+    from . import priors
+
     if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
         return True
+    if type(prior) is priors.ImplicitPrior:  # a network over flat images
+        denoiser = prior.denoiser
+        known = isinstance(denoiser, Denoiser) and not denoiser._forward_hooks
+        return known and prior._transform is None and denoiser._stacks(rank)
     axes = _axes(prior)
     return axes is not None and all(a % rank for a in axes)
 
@@ -112,7 +101,9 @@ def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
 def replay(priors: Sequence) -> Callable[[], None]:
     """Sets the random shifts of the priors back to where they are now: they are
     those of one run, for every part and image."""
-    made = [getattr(p, "_generator", None) for p in priors]
+    made = [
+        getattr(getattr(p, "denoiser", p), "_generator", None) for p in priors
+    ]  # fmt: skip
     drawn = [(g, g.get_state()) for g in made if g is not None]
 
     def back() -> None:
@@ -165,23 +156,18 @@ def plan(
     terms = [_turned(g, flat.order, b.shape) for g in terms]
     if any(0 in g.axes for g in terms):
         return None
-    count, plane = flat.image[0], flat.image[-2:]
-    if (asked or 0) > 1:
-        size = asked
-    elif device.type == "cuda":
-        arrays = flat.coils + flat.count * (vectors + 2)
-        one = b.element_size() * math.prod(plane) * arrays
-        size = min(-(-FULL // math.prod(plane)), _stream.budget(device) // one)
-        # Parts of one size: 57 of 64 places would be solved for twice, nearly all
-        # of them (A40, 64 x 192^2: 87.6 ms an iteration for 49.6).
-        size = -(-count // -(-count // max(1, int(size))))
+    card = device.type == "cuda"
+    if getattr(flat, "always", False) and (asked or 0) < 2:
+        size = min(flat.at_once, flat.image[0])
     else:
-        size = AT_ONCE * torch.get_num_threads()
-        worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
-        small = vectors * b.numel() * b.element_size() < SMALL
-        if size >= count or small or not worth:
-            return None
-    few = Places(flat, priors, b, device, max(1, min(size, count)), real)
+        size = extension().places_at_once(
+            *(card, flat.image[0], tuple(flat.image[-2:]), flat.coils, flat.count),
+            *(float(vectors), applications, torch.get_num_threads()),
+            *(_stream.budget(device) if card else 0, _many(asked)),
+        )
+    if not size:
+        return None
+    few = Places(flat, priors, b, device, size, real)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few

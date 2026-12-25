@@ -56,6 +56,15 @@ planning of a whole solve needs. In short:
 - A combination that only one other operation reads becomes part of that one, so
   `(-tau, N z) + (tau, b) + z` is one pass over the arrays. In ADMM the
   relaxation, the dual, the shrinkage and the new dual are one pass too.
+- A shrinkage of finite differences that nobody else needs is no array (`Thin` in
+  `runtime/common/list.h`). Its readers form it from `w = z + u` and one real number an
+  entry of the image, as in `mr.admm`: the differences' adjoint of `2 z - w`, the sweep of
+  a field and the new `w` are the passes of `runtime/common/differences.h`. Forward only,
+  since a gradient reads `z`. Eight steps of 5 linear ones at 128^3, 4 coils, four CPU
+  cores: total variation 2026 to 1882 ms and 259 to 172 MiB, the generalized one 2811 to
+  2355 ms and 643 to 324 MiB. In loops of at most 200 turns (next section) of which only
+  the image is wanted, `w` itself is in half precision, as in `mr.admm`
+  (`Compiled::rough`): 131 and 243 MiB in the same time, the image as far off as there.
 - The gradient is the transposed list, made once from the same description: an
   operator becomes its adjoint, a combination hands its gradient to every array in
   it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
@@ -109,30 +118,39 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
-On an A40 at 3988886, `bench/layers.py cuda 192`, eight steps; training is milliseconds
+On an A40 at d35af46, `bench/layers.py cuda 192`, eight steps; training is milliseconds
 and the peak on the card beside what was held before:
 
 | | PyTorch: forward | training | peak | C++: forward | training | peak |
 |---|---|---|---|---|---|---|
-| 384^2, 8 coils: IST, L1 | 2.6 ms | 6.6 ms | 28 MiB | 2.5 ms | 5.0 ms | 15 MiB |
-| FISTA, L1 | 2.7 | 7.1 | 30 | 2.6 | 5.5 | 15 |
-| ADMM, L1 | 18.5 | 41.8 | 31 | 13.6 | 26.7 | 16 |
-| ADMM, total variation | 20.2 | 47.6 | 43 | 13.9 | 27.2 | 28 |
-| ADMM, total generalized variation | 28.7 | 96.9 | 101 | 15.7 | 31.5 | 72 |
-| PRIDU, total variation | 3.1 | 9.2 | 48 | 2.9 | 6.6 | 33 |
-| 192^3, 4 coils: IST, L1 | 75.6 | 153 | 1323 | 62.5 | 158 | 270 |
-| FISTA, L1 | 81.3 | 163 | 1377 | 65.1 | 163 | 324 |
-| ADMM, L1 | 485 | 854 | 1431 | 342 | 715 | 432 |
-| ADMM, total variation | 601 | 1087 | 2538 | 366 | 823 | 972 |
-| ADMM, total generalized variation | 1544 | 6273 | 7452 | 529 | 1401 | 3078 |
-| PRIDU, total variation | 122 | 269 | 2781 | 86.9 | 286 | 1080 |
+| 384^2, 8 coils: IST, L1 | 2.7 ms | 6.9 ms | 28 MiB | 2.6 ms | 5.4 ms | 15 MiB |
+| FISTA, L1 | 2.8 | 7.2 | 30 | 3.2 | 5.7 | 15 |
+| ADMM, L1 | 25.4 | 53.8 | 31 | 14.2 | 26.8 | 16 |
+| ADMM, total variation | 20.4 | 48.4 | 43 | 14.2 | 27.3 | 28 |
+| ADMM, total generalized variation | 31.7 | 105 | 102 | 16.3 | 31.6 | 72 |
+| PRIDU, total variation | 3.2 | 9.5 | 48 | 3.0 | 6.8 | 33 |
+| PRIDU, total generalized variation | 8.2 | 30.8 | 103 | 3.7 | 8.6 | 71 |
+| 192^3, 4 coils: IST, L1 | 75.6 | 152 | 1325 | 62.7 | 131 | 324 |
+| FISTA, L1 | 80.3 | 162 | 1379 | 65.7 | 134 | 378 |
+| ADMM, L1 | 482 | 849 | 1433 | 339 | 682 | 486 |
+| ADMM, total variation | 596 | 1075 | 2540 | 369 | 750 | 1134 |
+| ADMM, total generalized variation | 1659 | 6494 | 7454 | 536 | 1188 | 3564 |
+| PRIDU, total variation | 121 | 267 | 2783 | 87.0 | 208 | 1242 |
+| PRIDU, total generalized variation | 443 | 1878 | 7292 | 152 | 446 | 3078 |
 
 At 192^3 the images kept for the gradient wait in host memory (`_stream.aside`), which
-is most of the smaller peak and the reason why training IST and PRIDU is no faster there:
-the copies took turns with the kernels when this was measured. Where the card has 16
-times an image free they now have a stream of their own, and what a step kept comes back
-while the step after it is transposed (`_stream.Early`); with less room they still take
-turns, which holds one image less.
+is most of the smaller peak. Where the card has 16 times an image free the copies have a
+stream of their own, and what a step kept comes back while the step after it is
+transposed (`_stream.Early`). With less room they take turns with the kernels, which
+holds one image less; training at 192^3 then takes longer:
+
+| | IST | FISTA | ADMM, L1 | TV | TGV | PRIDU, TV | TGV |
+|---|---|---|---|---|---|---|---|
+| in turns | 158 ms, 270 MiB | 163, 324 | 716, 432 | 829, 972 | 1408, 3078 | 286, 1080 | 644, 2592 |
+| a stream of their own | 131 ms, 324 MiB | 134, 378 | 682, 486 | 750, 1134 | 1188, 3564 | 208, 1242 | 446, 3078 |
+
+At 96^3 IST and FISTA still train slower in C++ than in PyTorch (22 against 19 to 20 ms)
+with half the memory (87 against 168 MiB).
 
 On 2-D images IST and FISTA were slower in C++, by up to 0.2 ms a step in training:
 every call of a network made its lists again, which took longer than its steps. For
@@ -330,6 +348,25 @@ GCC did not unroll in time (`entries` in `runtime/cpu/solvers.cpp`, `MRLANG_UNRO
 4 cores: the last step of a generalized split 9.9 to 5.2 ms, a sweep over its field 10.4 to
 7.8 ms.
 
+What a step of an unrolled network keeps for its gradient is in halves too, from 32 MiB on
+and where nobody else holds the array (`_lighter` in `_tape.py`): it is the point that the
+proximal step was applied to, or a direction, and a gradient there is no more exact than the
+image. On a card such an array waits in host memory, and half as much crosses. Eight steps
+with 5 cg iterations, 4 coils, 4 cores, one gradient; "learned" with the weights and steps
+learned, "data" with the gradient of the data alone:
+
+| | single | half |
+|---|---|---|
+| total variation, 128^3, learned | 3937 ms, 1493 MiB | 4056 ms, 1165 MiB |
+| the same, data | 3768 ms, 739 MiB | 3718 ms, 556 MiB |
+| generalized, 96^3, learned | 2381 ms, 1379 MiB | 2444 ms, 1055 MiB |
+| the same, data | 2092 ms, 767 MiB | 2261 ms, 617 MiB |
+
+The conversion is one pass, as every 256 entries have a unit of their own (`Stored`): it
+takes no longer than a copy. The gradients by the learned numbers change by 1e-5 to
+2e-4, those by the data by 8e-4: at an entry whose magnitude is just at the threshold the
+derivative jumps.
+
 ### A stack of images
 
 The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior
@@ -364,6 +401,32 @@ a frame (calibration apart) and MiB at the peak, against reading all frames firs
 | 40 x 270 x 310, GRAPPA | 12 | 209, 3984 | 156, 639 |
 
 The memory is the same for 20 frames and for 300. Calibration takes 1.1 to 1.9 s, once.
+
+### Priors across the frames of such a series
+
+`mr.joint_series` (`_across.py`) is `mr.fista` or `mr.admm` on all frames together, where the images do not fit.
+The encoding has to leave the places along the readout apart. If the prior does too (total variation or
+sparsity in time), all frames of a few places are solved to the end, then the next. Blocks of locally low rank join
+places, and with a random grid others in every iteration; but a block needs only its own places of the iteration
+before. So one sweep along the readout does every iteration on every block as soon as that is there, which is
+temporal blocking of stencils: what is held are the places between the first unfinished and the last brought. In less
+memory the iterations are shared out over several sweeps, with FISTA's two vectors in a file between them.
+
+`bench/joint_series.py`, 12 coils, 4 cores, 20 iterations (ADMM: with 3 of CG each), seconds from file to file and
+MiB at the peak:
+
+| | frames | images, MiB | all in memory | 1024 allowed | 256 | 64 |
+|---|---|---|---|---|---|---|
+| 4 x 240 x 240, low rank | 200 | 352 | 71.7, 2822 | 81.5, 739 | 80.8, 351 | 93.3, 210 |
+| 4 x 240 x 240, total variation | 200 | 352 | 36.6, 2287 | 68.3, 156 | 66.6, 156 | 71.3, 77 |
+| 5 x 136 x 156, low rank | 300 | 243 | 76.1, 2116 | | 79.8, 360 | 87.1, 237 |
+| 40 x 270 x 310, low rank | 20 | 511 | | 27.0, 730 | | |
+
+`memory` counts the images in work; the frame being read, the maps and one block's own arrays come on top, and one
+block is the least it can hold. Low rank gives the same images to 1.3e-5. Total variation differs by 1 % there, as
+the 3 steps of conjugate gradients in each iteration are chosen for the places at hand (`_places.py`); converged, the
+two agree (`test_joint_series.py`). It takes nearly twice the time at 4 x 240 x 240 because the normal
+operator is 3 times slower there a few places at a time, 3.4 ms for 1.1; at the other two sizes it is not slower.
 
 ### Total generalized variation
 
@@ -415,7 +478,7 @@ and a field and formed only where they are read (`joint` in `runtime/common/list
 step works on 56 images where it had 92 (the nine kept and the gradients given and
 returned included), and that training step takes 2300 to 2400 ms and 546 to 633 MiB
 (before, on the same day, 2533 to 2743 ms and 890 to 937 MiB). On the A40 it went from
-146 ms and 1000 MiB to 170 ms and 386 MiB, the split's images waiting on the host.
+146 ms and 1000 MiB to 146 ms and 446 MiB, the split's images waiting on the host.
 
 On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free the
 3-D solves take the same time:
@@ -425,8 +488,8 @@ On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free th
 | an iteration, 192^3, 8 coils | 154 ms, 378 MiB | 167 ms, 864 MiB |
 | an iteration, 256^3, 4 coils | 203 ms, 897 MiB | 242 ms, 2049 MiB |
 | an iteration, 512^2, 8 coils | 5.3 ms, 12 MiB | 5.6 ms, 22 MiB |
-| training 8 steps, 96^3, 4 coils, at 3988886 | 91 ms, 224 MiB | 170 ms, 386 MiB |
-| the same, every operation in PyTorch | 141 ms, 318 MiB | 788 ms, 932 MiB |
+| training 8 steps, 96^3, 4 coils, at d35af46 | 96 ms, 225 MiB | 146 ms, 446 MiB |
+| the same, every operation in PyTorch | 143 ms, 318 MiB | 811 ms, 932 MiB |
 
 `mr.pridu` and `mr.PRIDUBlock` take it by the same operations, on the step that all
 their priors share: the field is part of the unknown, as in BART, and both step sizes
@@ -704,6 +767,20 @@ converged image, a step is one of conjugate gradients, and the memory beside the
 | total generalized variation | 4.3 s, 111 MiB, 0.95 % | 28.2 s, 623 MiB, 2.5 % |
 | infimal convolution, total variation | 3.1 s, 200 MiB, 0.26 % | 26.4 s, 393 MiB, 1.3 % |
 | infimal convolution, generalized | 4.5 s, 457 MiB, 0.72 % | 64.1 s, 987 MiB, 3.0 % |
+
+Since then neither shrinkage is an array, nor the sums made of it (`Thin`, above). On a
+day when the machine was slower: total variation 6.5 to 5.8 s and 192 to 138 MiB, the
+generalized one 8.1 to 6.8 s and 455 to 267 MiB. With both `w` in half precision they
+take 118 and 206 MiB in the same time, and the image changes by 1e-5.
+
+On an A40 at d35af46, before that, one solve in a new process, so with what happens only once:
+
+| | 24 x 192^2 | 40 x 320^2 |
+|---|---|---|
+| total variation | 1.08 s, 49 MiB | 2.27 s, 224 MiB |
+| total generalized variation | 0.44 s, 110 MiB | 1.57 s, 505 MiB |
+| infimal convolution, total variation | 0.69 s, 184 MiB | 2.06 s, 786 MiB |
+| infimal convolution, generalized | 0.79 s, 447 MiB | 2.54 s, 2006 MiB |
 
 ## Gauss-Newton
 

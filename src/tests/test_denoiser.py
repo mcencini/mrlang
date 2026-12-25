@@ -3,12 +3,14 @@
 import copy
 import gc
 import math
+import os
+import time
 
 import mrlang as mr
 import pytest
 import torch
 import torch.nn.functional as F
-from mrlang import _denoiser, _networks
+from mrlang import _denoiser, _networks, _runtime
 from mrlang._runtime import network_library
 from test_algebra import DEVICES, cplx, rel
 from torch import nn
@@ -1009,3 +1011,24 @@ def test_reach_of_a_denoiser_is_what_it_reads(patch, randshift, scale):
             if n is not None:
                 rows = read.movedim(axis, 0).flatten(1).any(1).nonzero().flatten()
                 assert (rows - at[axis]).abs().max() <= n
+
+
+@pytest.mark.skipif(_runtime._heap() is None, reason="no glibc heap to give back")
+def test_freed_memory_goes_back_to_the_system():
+    def resident():
+        with open("/proc/self/statm") as file:
+            return int(file.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+    def pieces():  # below the size at which each piece has its own mapping
+        made = [torch.ones(1 << 14) for _ in range(1024)]  # 64 MiB in all
+        last = made[-1].clone()  # above them: nothing can shrink by itself
+        time.sleep(1.0)  # a run worth it
+        return last
+
+    with _runtime.heap_returned():
+        pieces()
+    before = resident()
+    with _runtime.heap_returned():
+        last = pieces()
+    assert resident() - before < 16 << 20
+    assert last[0] == 1

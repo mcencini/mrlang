@@ -122,7 +122,8 @@ Free memory is a limit, not a target.
   is not tried beyond 256 MiB, or a tenth of what the program holds on the card
   (`_room`). Alone, four patches of 64^3 per pass (744 MiB) are out. `batch=`,
   `graphs=` and `channels_last=` overrule it.
-- **`nmapg`** keeps 11 arrays of the image's size, `b` not counted.
+- **`nmapg`** keeps 10 arrays of the image's size, `b` not counted, and one more while
+  the gradient of the energy is made.
 
 ### On an A40
 
@@ -206,7 +207,9 @@ takes the whole volume at once.
 - `BatchNorm` in training mode updates its averages twice where patches run again.
 - On the CPU, norms in half precision are PyTorch's.
 - `mr.Unrolled` takes the ISTA, FISTA and ADMM steps, not `mr.IRGNMBlock`.
-- `mr.nmapg` runs in Python: each iteration is a network and a normal operator. It
+- `mr.nmapg` and the proximal step of an energy have their loops in C++
+  (`runtime/smooth.h`), and the network is called back. An iteration was 12 % vector
+  operations (96^3, 8 coils, 4 cores), so this saves up to a tenth. `mr.nmapg`
   treats a stack as one problem, and has no forward mode.
 
 - Do not write into slices in anything that is recorded for a gradient; use `_Assembled`

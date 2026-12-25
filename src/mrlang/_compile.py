@@ -146,6 +146,22 @@ _EPG_CPU = [
     "--mri-lower-epg=lanes=16",
     *_insert(_CPU, "--convert-scf-to-cf", "--convert-vector-to-llvm"),
 ]
+# Wavelet steps are loops over registers of their own, in place.
+_DWT_CPU = _insert(
+    _insert(_CPU, "--mri-parallelize-outer-loops", "--mri-lower-wavelet"),
+    "--convert-scf-to-cf",
+    "--convert-vector-to-llvm",
+)
+#: What the lines of ``runtime/cpu/wavelet.cpp`` are built from, as if it were a
+#: form: there is no operator in it, the pass writes the functions.
+WAVELET_LINES = "module {}\n"
+#: Their names: splitting lines into two bands and joining them, for a register of
+#: neighbours, for part of one, and along the last axis.
+WAVELET_NAMES = tuple(
+    f"mrlang_wavelet_{what}_{lie}"
+    for what in ("split", "join")
+    for lie in ("across", "partly", "along")
+)
 _EPG_CUDA = [
     [
         "--mri-lower-epg=lanes=1 unroll-orders=true",
@@ -252,8 +268,29 @@ def _zig(tool_name: str, target: Target) -> list[str]:
     return [sys.executable, "-m", "ziglang", tool_name, "-target", target.zig]
 
 
-def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
-    """Lower one form to LLVM IR (its function carries its symbol name)."""
+_SHARED = re.compile(r"define linkonce_odr (void @(\w+)\([^{]*\)) \{")
+
+
+def _once(code: str, target: Target) -> str:
+    """Functions that many kernels have (LowerWavelet.cpp) marked so that a library
+    keeps one of each, and does not show it."""
+    if target.suffix == ".dylib":  # the linker does so by itself
+        return _SHARED.sub(r"define linkonce_odr hidden \1 {", code)
+    seen = "" if target.suffix == ".dll" else "hidden "
+    names = "".join(f"${m[2]} = comdat any\n" for m in _SHARED.finditer(code))
+    # A file's head comes first; between functions such a name may stand anywhere.
+    return _SHARED.sub(rf"define linkonce_odr {seen}\1 comdat {{", code) + names
+
+
+def _ir(
+    text: str,
+    even: bool,
+    kind: str,
+    work: pathlib.Path,
+    target: Target | None = None,
+) -> pathlib.Path:
+    """Lower one form to LLVM IR (its function carries its symbol name).
+    ``target`` is asked for on a processor alone."""
     opt = tool(
         "MRLANG_OPT", str(_ROOT / "build" / "compiler" / "mrlang-opt"), "mrlang-opt"
     )
@@ -261,10 +298,18 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     name = symbol(text, even)
     src = work / f"{name}.mlir"
     src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
-    lower = "--mri-lower-to-linalg" + ("=assume-even-fft-sizes" if even else "")
     model = "mri.epg" in text
     cpu, cuda = (_EPG_CPU, _EPG_CUDA) if model else (_CPU, _CUDA)
-    stages = [["--canonicalize", lower] + _FRONT + (cpu if kind == "cpu" else cuda[0])]
+    how = ["assume-even-fft-sizes"] if even else []
+    if kind == "cpu" and "mri.dwt" in text:
+        cpu = _DWT_CPU
+        how.append("wavelets-in-place")
+    lower = "--mri-lower-to-linalg" + ("=" + " ".join(how) if how else "")
+    front = ["--canonicalize", lower, *_FRONT]
+    if text == WAVELET_LINES:  # functions and nothing around them
+        front = ["--mri-lower-wavelet=library"]
+        cpu = _DWT_CPU[_DWT_CPU.index("--convert-scf-to-openmp") :]
+    stages = [front + (cpu if kind == "cpu" else cuda[0])]
     if kind == "cuda":
         stages.append(cuda[1])
     for i, passes in enumerate(stages):
@@ -279,6 +324,7 @@ def _ir(text: str, even: bool, kind: str, work: pathlib.Path) -> pathlib.Path:
     if kind == "cpu":  # and its temporaries' memory (runtime/cpu/scratch.cpp)
         code = code.replace("@malloc(", "@mrlang_take(")
         code = code.replace("@free(", "@mrlang_give(")
+        code = _once(code, target)
     if kind == "cuda" and "@memcpy" in code:
         raise CompileError(f"{name}: host memcpy in code that handles device memory")
     if "@memrefCopy" in code:
@@ -363,7 +409,7 @@ def build_library(
         # The work is in subprocesses, so threads run it in parallel.
         pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1)
         with pool:
-            irs = list(pool.map(lambda f: _ir(*f, kind, work), unique))
+            irs = list(pool.map(lambda f: _ir(*f, kind, work, target), unique))
             for level in levels if kind == "cpu" else (None,):
                 objects = list(
                     pool.map(

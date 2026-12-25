@@ -11,10 +11,12 @@ import os
 import pathlib
 import platform
 import sys
+import time
 
 from . import _fft
 from ._compile import (
     CPU_LEVELS,
+    WAVELET_NAMES,
     CompileError,
     build_library,
     host_target,
@@ -353,6 +355,16 @@ def wavelet_library(kind: str) -> ctypes.CDLL | None:
                 ctypes.c_int,
                 ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
             ]
+            # Its lines are compiled with the kernels; a module built before that
+            # has its own.
+            if kind == "cpu" and hasattr(lib, "mrlang_cpu_wavelet_lines"):
+                kernels = next(iter(_libraries("cpu", False)), None)
+                if not hasattr(kernels, WAVELET_NAMES[0]):
+                    lib = None
+                else:
+                    held = [getattr(kernels, name) for name in WAVELET_NAMES]
+                    lines = [ctypes.cast(f, ctypes.c_void_p) for f in held]
+                    lib.mrlang_cpu_wavelet_lines((ctypes.c_void_p * len(lines))(*lines))
         _WAVELET[kind] = lib
     return _WAVELET[kind]
 
@@ -415,7 +427,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("admm", i64, [ptr]),
                 ("each", i64, [ptr]),
                 ("gauss_newton", i64, [ptr]),
+                ("nmapg", i64, [ptr, ptr]),
+                ("downhill", i64, [ptr, ptr]),
                 ("layer", i64, [ptr]),
+                ("halve", None, [ptr, ptr, i64]),
+                ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
@@ -473,6 +489,14 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             pull.restype = bend.restype = fn.restype
             pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
             bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]
+            turn = getattr(lib, f"mrlang_{kind}_turn_on")
+            turn.argtypes, turn.restype = [
+                ptr,
+                ptr,
+                ctypes.c_int64,
+                ptr,
+                last,
+            ], fn.restype
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 
@@ -650,6 +674,17 @@ def _jit(text: str, even: bool, kind: str):
     return getattr(_JIT[key], name)
 
 
+def _libraries(kind: str, double: bool) -> list[ctypes.CDLL]:
+    """The compiled kernels: of the linear operators, then of the signal models."""
+    key = (kind, double)
+    if key not in _CATALOGS:
+        runtime(kind)  # what they call
+        stems = ("kernels64",) if double else ("kernels", "models")
+        paths = [_file(stem, kind) for stem in stems]
+        _CATALOGS[key] = [ctypes.CDLL(str(p)) for p in paths if p.is_file()]
+    return _CATALOGS[key]
+
+
 def kernel(
     text: str, even: bool, kind: str, double: bool = False, better=None, inside=None
 ):
@@ -662,14 +697,9 @@ def kernel(
     transform (``_choices.py``).  ``inside()`` says how those treat the last axis
     (``_choices.inside``), or None where the operator does not run so."""
     runtime(kind)
-    key = (kind, double)
-    if key not in _CATALOGS:
-        # The linear operators' kernels, and those of the signal models.
-        stems = ("kernels64",) if double else ("kernels", "models")
-        paths = [_file(stem, kind) for stem in stems]
-        _CATALOGS[key] = [ctypes.CDLL(str(p)) for p in paths if p.is_file()]
     name = symbol(text, even)
-    fn = next((f for c in _CATALOGS[key] if (f := getattr(c, name, None))), None)
+    known = _libraries(kind, double)
+    fn = next((f for c in known if (f := getattr(c, name, None))), None)
     if fn is None and jit_enabled():
         try:
             fn = _jit(text, even, kind)
@@ -934,16 +964,20 @@ def _adders(device) -> list:
 
 
 @contextlib.contextmanager
-def adding(device):
-    """Kernels in here that can add their answer to what the output holds."""
+def adding(device, spend: bool = False):
+    """Kernels in here that can add their answer to what the output holds.
+    ``spend``: they may write over their input as well, which saves the passes of a
+    turned volume one of their own."""
     libs = _adders(device)
     for lib in libs:
         lib.mrlang_lines_tune(6, 1)
+        lib.mrlang_lines_tune(8, int(spend))
     try:
         yield
     finally:
         for lib in libs:
             lib.mrlang_lines_tune(6, 0)
+            lib.mrlang_lines_tune(8, 0)
 
 
 def can_add(device) -> bool:
@@ -985,6 +1019,53 @@ def _release_volumes(device=None) -> int:
                 lib.mrlang_lines_release()
             freed += held
     return freed
+
+
+class _Heap(ctypes.Structure):
+    """glibc's ``struct mallinfo2``; ``fordblks`` is what is free but kept."""
+
+    _fields_ = [
+        (name, ctypes.c_size_t)
+        for name in (
+            "arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks "
+            "keepcost"
+        ).split()
+    ]
+
+
+@functools.cache
+def _heap():
+    """glibc's report on its heap and its way to give back; None elsewhere."""
+    if sys.platform != "linux":
+        return None
+    libc = ctypes.CDLL(None)
+    try:
+        report, trim = libc.mallinfo2, libc.malloc_trim
+    except AttributeError:  # musl, or a glibc before 2.33
+        return None
+    report.restype, report.argtypes = _Heap, []
+    trim.restype, trim.argtypes = ctypes.c_int, [ctypes.c_size_t]
+    return report, trim
+
+
+@contextlib.contextmanager
+def heap_returned():
+    """Give the system what the C library keeps of the memory freed in here.
+
+    A network's activations come from the C library's heap, which holds on to a
+    freed piece while others above it are in use.  Large arrays never go there, so
+    what follows a network cannot use it: 0.8 GB after the gradient of a DRUNet.
+    Taking a page again costs time (about 4 GB a second), so this waits for a run
+    that took fifty times as long."""
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        heap = _heap()
+        if heap is not None:
+            report, trim = heap
+            if report().fordblks / 4e9 < (time.perf_counter() - start) / 50:
+                trim(0)
 
 
 def release_scratch(device=None) -> int:

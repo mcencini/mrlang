@@ -22,6 +22,7 @@ import math
 
 import torch
 
+from ._autograd import Once
 from ._runtime import trains_library
 
 F = torch.float64
@@ -84,7 +85,7 @@ def _wants_gradient(*values) -> bool:
     )
 
 
-class _Linked(torch.autograd.Function):
+class _Linked(Once):
     """What the kernels computed, tied to the tensors it was computed from.
 
     ``compute`` returns the results and the way back: a function of the

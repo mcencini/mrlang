@@ -1,0 +1,64 @@
+// Who gets which part of the memory in a solve or a training step.  Part of the planner:
+// plain C++ on sizes in bytes.
+//
+// The function's schedule comes first (schedules.h): it decides most of the time.  Then
+// a solver's vectors, which wait on the host where they do not fit, and the slabs of the
+// products (slabs.h).  What a network keeps for its gradient takes what is left.
+
+#ifndef MRLANG_COMMON_BUDGET_H
+#define MRLANG_COMMON_BUDGET_H
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace mrlang::budget {
+
+/// What an operator is taken to need beside its input and output, in arrays of a solver:
+/// the Toeplitz pairs work in one, with a coil map's slots or the function's beside it.
+constexpr double OPERATOR = 2;
+/// Images a solver's step and its gradient work in, ADMM with one prior; measured.
+constexpr int64_t STEP = 16;
+
+/// Of `free` bytes, those that may be planned with: less the headroom, or as set by hand
+/// (`asked`, negative if not) where that is less.
+inline int64_t allowed(int64_t free, double headroom, int64_t asked) {
+  const int64_t most = int64_t(double(free) * (1.0 - headroom));
+  return asked < 0 ? most : std::min(most, asked);
+}
+
+/// How many of the arrays that a solver can do without on the card wait on the host: the
+/// first of `parts` until the rest of its `vectors` fits in `room` beside what an
+/// operator needs.  Sizes in arrays of `one` byte count, `room` in bytes.
+inline int64_t waiting(double vectors, const std::vector<double> &parts, int64_t one,
+                       int64_t room) {
+  double missing = (vectors + OPERATOR) * double(one) - double(room);
+  int64_t count = 0;
+  for (double size : parts) {
+    if (missing <= 0)
+      break;
+    missing -= size * double(one);
+    ++count;
+  }
+  return count;
+}
+
+/// How many of the `patches` of a network's call stay recorded for its gradient, the
+/// `later` ones of the calls to come first: the backward pass begins with those and gives
+/// their memory back, so that what has to run again later finds it free.  All cost the
+/// same to keep and to run again, so only their number matters.
+///
+/// `calls` in all; in bytes `cost` of a patch kept, `inside` what the gradient of one
+/// takes besides, `image` what a call keeps anyway, `weights` of the network, twice there
+/// as their gradients of a call and of all calls.
+inline int64_t kept(int64_t memory, int64_t calls, int64_t later, int64_t patches, int64_t cost,
+                    int64_t inside, int64_t image, int64_t weights) {
+  const int64_t fixed = (calls + STEP) * image + 2 * weights + inside;
+  cost += cost / 64; // what the allocator adds, 1 % on the CPU
+  const int64_t most = std::max<int64_t>(memory - fixed, 0) / std::max<int64_t>(cost, 1);
+  return std::clamp<int64_t>(most - later, 0, patches);
+}
+
+} // namespace mrlang::budget
+
+#endif

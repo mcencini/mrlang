@@ -57,6 +57,7 @@ class Loops:
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("name", BLOCKS)
 def test_steps_in_one_loop(name, warm, monkeypatch):
+    monkeypatch.setenv("MRLANG_HALVES", "0")  # the same numbers, and all but the last
     A, b = problem("cpu", (8, 10, 6))
     x0 = 0.1 * b if warm else None
     given = b.clone()
@@ -145,9 +146,12 @@ def test_a_prior_in_python_keeps_its_steps_apart(monkeypatch):
             assert isinstance(s.x, torch.Tensor)
             return super().iterate(t, s)
 
+    class Slow(P.L1):
+        def prox(self, v, step):
+            return super().prox(v, step)
+
     loops = Loops(monkeypatch)
-    slow = mr.ISTBlock(P.LocallyLowRank((-1,), 0.1, block=4, randshift=False))
-    for block in (slow, Own(P.L1(0.1))):
+    for block in (mr.ISTBlock(Slow(0.1)), Own(P.L1(0.1))):
         assert mr.Unrolled(block, 4)(A.N, b).isfinite().all()
     assert loops.found == [(0, False)] * 2
 

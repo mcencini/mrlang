@@ -28,8 +28,10 @@ using cost::Shape;
 constexpr int64_t ALL_MADE = 32 << 20;
 
 /// What a factor is, or is the adjoint of.  `Corner`: zeros behind an image, as a
-/// convolution wants them.
-enum class Kind { Other, Multiply, Transform, Corner };
+/// convolution wants them.  `Mixes`: a matrix across the leading axis (the maps of
+/// slices excited together, which take the slices to the coils).  `View`: the same
+/// memory under other axes.  `Sum`: products side by side, whose results are added up.
+enum class Kind { Other, Multiply, Transform, Corner, Mixes, View, Sum };
 
 /// The leading axis after a factor: it does not go slab by slab, or the axis is
 /// gone, or it is there.
@@ -46,7 +48,8 @@ struct Factor {
   bool transforms() const { return kind == Kind::Transform; }
   /// Maps that give every image a leading axis, and those that sum it away.
   bool makes() const {
-    return kind == Kind::Multiply && !adjoint && in.size() < out.size();
+    return (kind == Kind::Multiply && !adjoint && in.size() < out.size()) ||
+           ((kind == Kind::Mixes || kind == Kind::Sum) && absent == THERE);
   }
   bool sums() const { return kind == Kind::Multiply && adjoint && out.size() < in.size(); }
 };
@@ -89,6 +92,7 @@ struct Case {
   int64_t weights = 0;      // bytes of an entry of the weights that stay on the host
   bool given = false;       // the input stays there too
   bool locked = false;      // what crosses is page-locked, or nothing does
+  bool fused = false;       // the core is one compiled kernel, with its answer here
   int64_t slab = 0;         // set by hand, or 0
   int64_t streams = 0;      // set by hand, or 0
   int64_t whole = 32 << 20;  // bytes up to which it runs whole if that fits
@@ -124,6 +128,22 @@ struct Cut {
         most = std::max(most, each(core[i].out));
     }
     return most ? most : 1;
+  }
+
+  /// Elements that one compiled kernel of the core holds for each entry, beside what it
+  /// reads and writes: the array a transform works in, or two of them where it goes from
+  /// one to a larger one.  The last is the answer itself where that has its size.
+  int64_t held() const {
+    std::vector<int64_t> arrays;
+    for (const Factor &f : core)
+      if (f.transforms() && (arrays.empty() || arrays.back() != each(f.in)))
+        arrays.push_back(each(f.in));
+    if (!summed && !arrays.empty() && arrays.back() == each(core.back().out))
+      arrays.back() = 0;
+    int64_t most = 0;
+    for (std::size_t i = 0; i < arrays.size(); ++i)
+      most = std::max(most, arrays[i] + (i ? arrays[i - 1] : 0));
+    return most;
   }
 
   /// Whether the core is a zero-filled convolution, which the compiler writes as
@@ -178,9 +198,12 @@ struct Cut {
   /// array is what it returns (samples or images of every coil), nor where the
   /// images it adds up are few beside its input and answer.  Adding up the coils of
   /// a masked series, a compiled kernel never holds the frames (32 coils, 200 x
-  /// 256^2, rank 4: 64 MiB of images beside 3.2 GiB of samples).
+  /// 256^2, rank 4: 64 MiB of images beside 3.2 GiB of samples).  The terms of a sum
+  /// each make an array as large as its result.
   bool saves(bool gridding) const {
     const Factor &f = core.front(), &l = core.back();
+    if (!summed && l.kind == Kind::Sum)
+      return true;
     if (!summed)
       return per_entry() > 2 * each(l.out);
     return gridding || 8 * entries(l.in) > entries(f.in) + entries(l.out);
@@ -196,13 +219,14 @@ struct Cut {
     if (of.given)
       staged += COMPLEX * each(core.front().in);
     staged *= s.streams; // a buffer each
-    // A fused slab kernel keeps one temporary; two arrays are live between the steps
-    // of one that is not fused.  Two is the safe count.  On a card cuFFT works in an
-    // area as large as what it transforms.
-    const bool area = of.card && std::any_of(core.begin(), core.end(), [](const Factor &f) {
-                        return f.transforms();
-                      });
-    const int64_t one = (area ? 3 : 2) * per + staged + of.made;
+    // Two arrays are live between the steps of one that is not fused.  On a card cuFFT
+    // works in an area as large as what it transforms.  A sum adds up its terms in one
+    // array more.
+    const bool area = std::any_of(core.begin(), core.end(), [&](const Factor &f) {
+      return (of.card && f.transforms()) || f.kind == Kind::Sum;
+    });
+    const int64_t one =
+        (of.fused ? COMPLEX * held() : (area ? 3 : 2) * per) + staged + of.made;
     // A card runs in slabs that stay small whatever is free.
     const int64_t small = std::max<int64_t>(1, of.target / per);
     const int64_t most = of.card && per * count > of.whole ? std::min(count, small) : count;
@@ -294,7 +318,15 @@ inline std::unique_ptr<Cut> find(const std::vector<Factor> &order) {
     // frequency set before its transform of a single volume): slabs of those save
     // nothing, the transform holds the volume whole.
     if (stop < all && std::all_of(order.begin() + start, order.begin() + stop,
-                                  [](const Factor &f) { return f.in == f.out; }))
+                                  [](const Factor &f) { return f.in == f.out || f.kind == Kind::View; }))
+      continue;
+    // A matrix across the axis alone (a signal model's before its encoding) holds
+    // nothing beside what it reads and writes.
+    if (std::any_of(order.begin() + start, order.begin() + stop,
+                    [](const Factor &f) { return f.kind == Kind::Mixes; }) &&
+        std::all_of(order.begin() + start, order.begin() + stop, [](const Factor &f) {
+          return f.kind == Kind::Mixes || f.kind == Kind::Multiply || f.kind == Kind::View;
+        }))
       continue;
     const int64_t count = present ? order[start].in.at(0) : order[start].out.at(0);
     int begin = start, end = stop;

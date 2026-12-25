@@ -10,6 +10,7 @@ C++ do not take, and for data that is not on the solver's device.
 from __future__ import annotations
 
 import ctypes
+import functools
 from collections.abc import Callable
 
 import torch
@@ -56,14 +57,49 @@ def _fits(parts, solver: str) -> bool:
     return parts.device.type == "cuda" and solver != "admm"
 
 
+def largest(parts, iters: int, noise: Callable) -> float | None:
+    """The largest eigenvalue over the parts (``_solvers.max_eig``), each from
+    ``noise(like)``; None where only Python can."""
+    if parts.b.device != parts.device or _native.library(parts.b) is None:
+        return None
+    items = isinstance(parts, _items.Items)
+    if items and parts.places is not None:
+        found = []
+        for first in parts.starts():
+            parts.turn(first)
+            found.append(largest(parts.places, iters, noise))
+        return max(found)
+    if len(parts.flat.order) > 4 or not _fits(parts, "fista"):
+        return None
+    normal = _Turning(parts) if items else parts.normal
+
+    def launch(pool: _native.Pool, system, r: torch.Tensor, iters: int) -> float:
+        turn = None
+        if items:
+            turn = functools.partial(normal.turns.turn, system)
+        c = _native.Each(_native.parts_of(parts, pool, turn), ctypes.addressof(system))
+        c.kind, c.iters, c.b = _native.EACH_LARGEST, iters, r.data_ptr()
+        _native._run("each", pool, c)
+        return c.tol
+
+    held = 5 + _stream.to_come(parts.like, parts.at(0) if items else normal)
+    with _stream.reserve(parts.like, held), torch.no_grad():
+        r = noise(parts.like).contiguous()
+        return _native.lanczos(normal, r, iters, launch)
+
+
 def solve(
     parts, solver: str, run: Callable, b: torch.Tensor, x0, tol: float = 0.0
 ) -> torch.Tensor | None:
     """The images for the right-hand sides ``b`` (images, ...), from ``run(normal, b,
     priors, x0, launch)``, which makes the arrays of a part and calls ``launch``
     with them; None where only Python can."""
+    from .priors import ImplicitPrior  # made on top of the solvers
+
     if b.device != parts.device or b.dim() - 1 > 4 or not _fits(parts, solver):
         return None
+    if any(type(p) is ImplicitPrior for p in parts.priors):
+        return None  # its random shifts are those of the first part in all others
     if _native.library(b) is None:
         return None
     b = b.contiguous()
@@ -78,10 +114,7 @@ def solve(
     def launch(name: str, pool: _native.Pool, struct, *args):
         turn = None
         if isinstance(normal, _Turning):
-            turns, at = normal.turns, _target(name, struct)
-
-            def turn(first: int) -> None:
-                turns.turn(at, first)
+            turn = functools.partial(normal.turns.turn, _target(name, struct))
 
         c = _native.Each(_native.parts_of(few, pool, turn), ctypes.addressof(struct))
         c.kind, c.started = _KINDS[name], int(x0 is not None)
@@ -104,7 +137,9 @@ def solve(
         return _native._run("each", pool, c)
 
     like = few.like
-    with _stream.reserve(like, few.held), torch.no_grad():
+    N = parts.at(0) if isinstance(normal, _Turning) else normal
+    held = few.held + _stream.to_come(like, N)
+    with _stream.reserve(like, held), torch.no_grad():
         # Whatever is in ``like`` goes into arrays that are filled for every part.
         run(normal, like, few.priors, None if x0 is None else like, launch)
     return x

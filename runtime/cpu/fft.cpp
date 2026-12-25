@@ -86,11 +86,13 @@ struct Leaf {
   Loop batch{1, 0};
   bool forward = true;
   double scale = 1.0;
+  bool builtin = false; // DUCC0's, whichever library was chosen
 };
 
 bool operator==(const Loop &a, const Loop &b) { return a.n == b.n && a.stride == b.stride; }
 bool operator==(const Leaf &a, const Leaf &b) {
-  return a.dims == b.dims && a.batch == b.batch && a.forward == b.forward && a.scale == b.scale;
+  return a.dims == b.dims && a.batch == b.batch && a.forward == b.forward && a.scale == b.scale &&
+         a.builtin == b.builtin;
 }
 
 /// A leaf made ready.  run() is called from several threads at once.
@@ -355,7 +357,7 @@ template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
   static auto &entries = *new std::vector<Entry>;
   static auto &lock = *new std::mutex;
   static uint64_t clock = 0;
-  int library = g_library.load();
+  int library = leaf.builtin ? BUILTIN : g_library.load();
   std::lock_guard<std::mutex> guard(lock);
   for (Entry &e : entries)
     if (e.library == library && e.leaf == leaf) {
@@ -384,6 +386,36 @@ template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
 
 // ---------------------------------------------------------------- the split
 
+/// How to transform several axes of data whose neighbours in memory lie along an axis
+/// that is not transformed (`near`): a grid with its coefficients last, or y and z of a
+/// volume that is stored along x.
+///
+/// One transform after the other, a library gathers each column by itself and leaves the
+/// rest of every cache line it reads: y and z of 128 x 128 x 256 take 5 to 7 times what
+/// they do one axis at a time, over lines side by side.  Few neighbours do not fill a
+/// register that way.  DUCC0 fills it with other lines of the same transform, at half
+/// of oneMKL's time for 2 or 3, until a transform's own data leave the core's cache.
+/// (Measured with 2 to 64 neighbours, 32^2 to 512^2 and 128^3 on a Xeon with AVX-512.)
+enum Way { TOGETHER, TOGETHER_BUILTIN, APART };
+
+template <typename R> Way across(const std::vector<Loop> &dims, const std::vector<Loop> &loops) {
+  constexpr int64_t CORE = 1 << 20; // bytes of a core's own cache
+  if (dims.size() < 2 || loops.empty())
+    return TOGETHER;
+  auto closer = [](const Loop &a, const Loop &b) { return std::abs(a.stride) < std::abs(b.stride); };
+  const Loop near = *std::min_element(loops.begin(), loops.end(), closer);
+  if (near.n < 2 || closer(*std::min_element(dims.begin(), dims.end(), closer), near))
+    return TOGETHER;
+  int64_t beside = near.n * int64_t(sizeof(std::complex<R>)), all = beside;
+  for (const Loop &l : dims)
+    all *= l.n;
+  if (g_library.load() != DFTI)
+    return beside >= 64 && all >= CORE ? APART : TOGETHER;
+  if (beside >= 64 || beside == 32 || (beside > 32 && all >= CORE))
+    return APART;
+  return TOGETHER_BUILTIN;
+}
+
 /// Transform `dims`, in place, everywhere along `loops`, over the threads.
 template <typename R>
 void transform(std::complex<R> *data, const std::vector<Loop> &dims, std::vector<Loop> loops,
@@ -399,7 +431,8 @@ void transform(std::complex<R> *data, const std::vector<Loop> &dims, std::vector
   // Too few transforms to occupy every thread: one axis at a time instead,
   // each pass split over the lines of the others.
   int64_t rounds = (count + threads - 1) / threads;
-  if (dims.size() > 1 && threads > 1 && 4 * rounds * threads > 5 * count) {
+  const Way way = across<R>(dims, loops);
+  if (way == APART || (dims.size() > 1 && threads > 1 && 4 * rounds * threads > 5 * count)) {
     std::vector<Loop> inner(dims.begin() + 1, dims.end()), around(loops);
     around.push_back(dims[0]);
     transform(data, inner, around, forward, scale, threads);
@@ -413,6 +446,7 @@ void transform(std::complex<R> *data, const std::vector<Loop> &dims, std::vector
   leaf.dims = dims;
   leaf.forward = forward;
   leaf.scale = scale;
+  leaf.builtin = way == TOGETHER_BUILTIN;
   // Lines are handed over many at a time, the closest neighbours together:
   // libraries transform those side by side in vector registers.
   Loop lines{1, 0};

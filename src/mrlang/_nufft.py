@@ -287,22 +287,20 @@ class _Crossing:
 
     def __init__(self, host: torch.Tensor, device: torch.device, state: dict) -> None:
         self.host, self.device, self.state = host, device, state
-        st = state
-        if "slots" not in st:  # ``wanted``: what the schedule counted on
-            from . import _stream
+        from . import _stream
 
-            cuda = device.type == "cuda"
-            two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
+        st = state
+        cuda = device.type == "cuda"
+        two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
+        solve = _stream.alone(device) if two else None
+        count = _opened(host, device, st, solve is not None) if two else 1
+        if "slots" not in st or (st.get("lent") and len(st["slots"]) < count):
             st["slots"] = [
                 torch.empty(host.shape[1:], dtype=host.dtype, device=device)
-                for _ in range(
-                    SLOTS
-                    or st.get("wanted")
-                    or _slots(host[0].numel() * host.element_size(), device)
-                    if two and len(host) > 1
-                    else 1
-                )
+                for _ in range(count)
             ]
+            if count > 1 and st.get("lent"):
+                solve.lent.append(lambda: (st.pop("slots", None), st.pop("terms", 0)))
             st["stream"] = torch.cuda.Stream(device) if two else None
             st["released"] = [None, None]
             st["holds"] = [-1, -1]
@@ -449,22 +447,29 @@ class _SetWalk(LinearOperator):
         a kernel's own: with other factors around it is another kernel."""
         return f"adds {len(self.around[1]._factors()) if self.around else 0}"
 
+    def _to_come(self, alone: bool) -> int:
+        return _to_come(self.host, self.device, self.state, alone)
+
     def _slots(self) -> list[torch.Tensor]:
         return _Crossing(self.host, self.device, self.state).slots
 
     @property
     def terms(self):
         """The sets, each reading the slot it is brought into."""
-        if "_terms" not in self.__dict__:
-            slots = self._slots()
+        slots = self._slots()
+        # With the slots they read, so that nothing keeps those alive.
+        kept = self.state.get("terms")
+        if kept is None or kept[0] is not slots:
+            kept = self.state["terms"] = slots, weakref.WeakKeyDictionary()
+        if self not in kept[1]:
             terms = []
             for i, make in enumerate(self.makers):
                 term = make(slots[i % len(slots)])
                 if self.around is not None:
                     term = self.around[0] @ term @ self.around[1]
                 terms.append((1.0, term))
-            self._terms = terms
-        return self._terms
+            kept[1][self] = terms
+        return kept[1][self]
 
     def _name(self) -> str:
         return f"{len(self.makers)} sets streamed: {self.terms[0][1]._name()}"
@@ -615,6 +620,24 @@ def _around(middle) -> LinearOperator:
     N = _product([*(f.H for f in reversed(right)), middle, *right])
     N._middle = middle
     return N
+
+
+def _opened(host: torch.Tensor, device: torch.device, state: dict, alone: bool) -> int:
+    """How many slots the units in ``host`` get.  ``wanted``: what the schedule counted
+    on.  ``lent``: more than one is for a solver that has the card for itself, and goes
+    back when it ends."""
+    if len(host) < 2 or (state.get("lent") and not alone and SLOTS is None):
+        return 1
+    one = host[0].numel() * host.element_size()
+    return SLOTS or state.get("wanted") or _slots(one, device)
+
+
+def _to_come(host: torch.Tensor, device: torch.device, state: dict, alone: bool) -> int:
+    """The bytes on a card that the units in ``host`` will take when first used."""
+    if device.type != "cuda":
+        return 0
+    more = _opened(host, device, state, alone) - len(state.get("slots", ()))
+    return max(more, 0) * host[0].numel() * host.element_size()
 
 
 def _slots(slot: int, device: torch.device) -> int:
@@ -869,7 +892,7 @@ class NUFFT(LinearOperator):
             if self._taken.slots and isinstance(getattr(f, "state", None), dict):
                 own = f.state if isinstance(f, _SetWalk) else None
                 own = f.state.setdefault("slots_", {}) if own is None else own
-                own["wanted"] = self._taken.slots
+                own["wanted"], own["lent"] = self._taken.slots, self._taken.lent
         self._count_costs(out)
         if key is not None:
             try:
@@ -1469,10 +1492,7 @@ class NUFFT(LinearOperator):
         # budget (which leaves the headroom alone).
         rank = 1 if self.basis is None else int(self.basis.shape[0])
         real = self.basis is None or _basis_is_real(self.basis)
-        s = _stream._SETTINGS.get()
-        budget = s.budget
-        if budget is None:
-            budget = int(_stream.free_memory(device) * (1.0 - s.headroom))
+        budget = _stream.available(device)
         held = _cost.shared(self.spatial, rank, real, host=True, lengths=long)
         return _cost.accepted(held, _cost.streamed(self.spatial, rank, real), budget)
 
@@ -1495,10 +1515,9 @@ class NUFFT(LinearOperator):
         budget = _stream.available(device)
         if how == "lines":
             lines = [s for s in found if s.name == "lines"]
-            lines = lines or [_schedules.Schedule("lines", 0.0, 0)]
-            fits = [s for s in lines if s.held <= _schedules.SHARE * budget]
-            return fits[0] if fits else lines[-1]
-        return _schedules.best(found, budget)
+            found = lines or [_schedules.Schedule("lines", 0.0, 0)]
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        return _schedules.best(found, budget, rank, self.spatial)
 
     def _schedules(self) -> list:
         """Every way this normal operator can run on its card."""
@@ -2047,6 +2066,20 @@ class NUFFT(LinearOperator):
                 )
         return y if self.adjoint or w is None else y * w
 
+    def _rows(self):
+        """For every coefficient its place and what a sample is multiplied with:
+        its row of the basis times the weights.  Without a basis once, for None."""
+        B = self.basis
+        if B is None:
+            yield None, self.weights
+            return
+        frames = (*B.shape[1:], *(1,) * (len(self.samples) - B.dim() + 1))
+        for a in range(B.shape[0]):
+            row = B[a].reshape(frames)
+            w = self.weights
+            row = row.expand(self.samples) if w is None else row * w
+            yield a, row.to(torch.complex64).contiguous()
+
     def _expand(self, x: torch.Tensor) -> torch.Tensor:
         """With a basis: one coefficient at a time through the transform."""
         B, axis = self.basis, len(self.batch)
@@ -2092,6 +2125,156 @@ class NUFFT(LinearOperator):
 
     def _name(self) -> str:
         return "NUFFT.H" if self.adjoint else "NUFFT"
+
+
+def _add_over_coils(out, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``out += sum_c conj(a_c) b_c``, a coil at a time."""
+    for one, other in zip(a, b, strict=True):
+        out.addcmul_(one.conj(), other)
+    return out
+
+
+def _over_coils(a: torch.Tensor, b: torch.Tensor, real: bool) -> torch.Tensor:
+    out = _add_over_coils(torch.zeros_like(a[0]), a, b)
+    return out.real if real else out
+
+
+class _LiveSense(torch.autograd.Function):
+    """``_SenseNUFFT`` for derivatives with respect to the coil maps and the
+    density weights too.  The gradient of the maps are the images of the coils
+    times the conjugate image, made where the gradient is; summed over the maps
+    the same images are the gradient of the image.  That of the weights takes the
+    samples without them.  What the first pass has made of these, the samples or
+    the adjoint's coil images, is kept where that is a small part of the memory that
+    is free, otherwise made once more."""
+
+    @staticmethod
+    def _fits(count: int, device: torch.device) -> bool:
+        from ._stream import available
+
+        return 8 * count <= available(device) // 16
+
+    @staticmethod
+    def forward(ctx, x, maps, weights, op):
+        ctx.op, ctx.made = op, None
+        _, by_maps, by_weights = ctx.needs_input_grad[:3]
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x, maps, weights)
+        ctx.save_for_forward(x, maps, weights)
+        if (
+            by_weights
+            and not op.adjoint
+            and _LiveSense._fits(math.prod(op.oshape), x.device)
+        ):
+            ctx.made = op._with(weights=None)._apply_native(x)
+            return ctx.made * weights
+        images = op.maps.shape[0] * math.prod(op.oshape)
+        if by_maps and op.adjoint and _LiveSense._fits(images, x.device):
+            y, ctx.made = op._coil_images(x)
+            return y
+        return op._apply_native(x)
+
+    @staticmethod
+    def _written_out(op, x, maps, weights) -> torch.Tensor:
+        """The same as recorded steps, by way of the coils' images."""
+        n = op.nufft._turned()._turned()  # a copy of its own
+        if weights is None and n.weights is not None:  # nobody asked for theirs
+            weights = n.weights * math.sqrt(math.prod(n.spatial))
+        n._live = n.traj, weights, n.basis
+        if n.basis is not None:
+            maps = maps[:, None]
+        if op.adjoint:
+            return (maps.conj() * n._apply_live(x, False)).sum(0)
+        return n._apply_live(maps * x, False)
+
+    @staticmethod
+    def backward(ctx, g):
+        if g is None:
+            return None, None, None, None
+        op, (x, maps, weights) = ctx.op, ctx.saved_tensors
+        by_x, by_maps, by_weights = ctx.needs_input_grad[:3]
+        if torch.is_grad_enabled():  # the gradient is to be differentiated again
+            # Views, as one of the three may have been made from another.
+            given = [t if t is None else t.view_as(t) for t in (x, maps, weights)]
+            wanted = by_x, by_maps, by_weights
+            asked = [t for t, by in zip(given, wanted, strict=True) if by]
+            y = _LiveSense._written_out(op, *given)
+            found = iter(torch.autograd.grad(y, asked, g, create_graph=True))
+            return *(next(found) if by else None for by in wanted), None
+        g = g.resolve_conj().contiguous()
+        dx = dm = dw = None
+        if op.adjoint:
+            if by_weights:
+                bare = op._with(weights=None)._reversed()._apply_native(g)
+                dw = _over_coils(bare, x, not weights.is_complex())
+                dx = bare.mul_(weights) if by_x else None
+            elif by_x:
+                dx = op._reversed()._apply_native(g)
+            if by_maps and ctx.made is not None:
+                g = g.conj()
+                if op.nufft.basis is None:
+                    dm = ctx.made * g
+                else:
+                    dm = torch.zeros_like(ctx.made[0])
+                    for images, one in zip(ctx.made, g, strict=True):
+                        dm.addcmul_(images, one)
+            elif by_maps:
+                dm = op._by_coil(x, g, False)[0]
+        else:
+            if by_weights:
+                bare = ctx.made
+                if bare is None:
+                    bare = op._with(weights=None)._apply_native(x)
+                dw = _over_coils(bare, g, not weights.is_complex())
+                del bare
+            if by_maps:
+                dm, dx = op._by_coil(g, x, by_x)
+            elif by_x:
+                dx = op._reversed()._apply_native(g)
+        if dm is not None and not maps.is_complex():
+            dm = dm.real
+        return dx, dm, dw, None
+
+    @staticmethod
+    def jvp(ctx, dx, dm, dw, _):
+        op, (x, _maps, _weights) = ctx.op, ctx.saved_tensors
+        parts = []
+        if dx is not None:
+            parts.append(op._apply_native(dx))
+        if dm is not None:
+            dm = dm.to(torch.complex64).contiguous()
+            parts.append(op._with(maps=dm)._apply_native(x))
+        if dw is not None:
+            parts.append(op._with(weights=dw)._apply_native(x))
+        return sum(parts[1:], start=parts[0]) if parts else None
+
+
+def live_sense(first, second, x: torch.Tensor) -> torch.Tensor | None:
+    """``second(first(x))`` recorded as one step, or None where the two are not
+    coil maps and a non-uniform transform, or a derivative with respect to the
+    trajectory or the basis is asked for."""
+    if torch._C._are_functorch_transforms_active():
+        return None
+    op = _SenseNUFFT.match(first, second, x.device)
+    if op is None or x.dtype != torch.complex64 or tuple(x.shape) != op.ishape:
+        return None
+    nufft = op.nufft
+    mult = second.op if nufft.adjoint else first
+    _, weights, _ = given = nufft.__dict__.get("_live", (None,) * 3)
+    if any(recorded(v) for v in given[::2] if v is not None):
+        return None
+    if "_live" not in mult.__dict__:
+        maps = op.maps
+    else:
+        maps = mult._live_weights()
+        if nufft.basis is not None:
+            if maps.dim() != len(nufft.spatial) + 2 or maps.shape[1] != 1:
+                return None
+            maps = maps[:, 0]
+        maps = maps.expand(op.maps.shape)
+    if weights is not None:
+        weights = torch.broadcast_to(weights.to(x.device), nufft.samples)
+    return _LiveSense.apply(x, maps, weights, op)
 
 
 class _SenseNUFFT(LinearOperator):
@@ -2183,30 +2366,88 @@ class _SenseNUFFT(LinearOperator):
         image, samples = (out, x) if self.adjoint else (x, out)
         coils = self.maps.shape[0]
 
-        def run(image, weights, add):
+        scale = n._scale if n.weights is None else 1.0
+        for a, weights in n._rows():
             n._points.transform(
                 self.adjoint,
                 coils,
-                image,
+                image if a is None else image[a],
                 samples,
                 self.maps,
                 weights,
-                n._scale if n.weights is None else 1.0,
-                add,
+                scale,
+                # Every coefficient has an image; the samples are their sum.
+                add or (bool(a) and not self.adjoint),
             )
-
-        if n.basis is None:
-            run(image, n.weights, add)
-            return out
-        B = n.basis
-        frames = (*B.shape[1:], *(1,) * (len(n.samples) - B.dim() + 1))
-        for a in range(B.shape[0]):
-            row = B[a].reshape(frames)
-            row = row.expand(n.samples) if n.weights is None else row * n.weights
-            row = row.to(torch.complex64).contiguous()
-            # Every coefficient has an image; the samples are their sum.
-            run(image[a], row, add or (a > 0 and not self.adjoint))
         return out
+
+    def _with(self, maps=None, weights=False) -> _SenseNUFFT:
+        """The same samples seen through other maps, or with other weights (None:
+        without)."""
+        n = self.nufft
+        if weights is not False:
+            n = n._turned()._turned()  # a copy of its own
+            scale = 1.0 / math.sqrt(math.prod(n.spatial))
+            n.weights = n._scale = None
+            if weights is None:
+                n._scale = scale
+            else:
+                w = torch.broadcast_to(weights, n.samples) * scale
+                n.weights = w.to(torch.complex64).contiguous()
+        return _SenseNUFFT(n, self.maps if maps is None else maps)
+
+    def _reversed(self) -> LinearOperator:
+        return _SenseNUFFT(self.nufft._turned(), self.maps)
+
+    def _coil_images(self, samples: torch.Tensor):
+        """The adjoint of ``samples``, and the coils' images it is the sum of:
+        ``([coefficients,] coils, *spatial)``."""
+        n, coils = self.nufft, self.maps.shape[0]
+        n._take_turn()
+        kind = {"dtype": torch.complex64, "device": samples.device}
+        lead = self.oshape[: -len(n.spatial)]
+        images = torch.empty((*lead, coils, *n.spatial), **kind)
+        out = torch.zeros(self.oshape, **kind)
+        scale = n._scale if n.weights is None else 1.0
+        samples = samples.resolve_conj().contiguous()
+        for a, weights in n._rows():
+            each, to = (images, out) if a is None else (images[a], out[a])
+            n._points.transform(True, coils, each, samples, None, weights, scale)
+            _add_over_coils(to, self.maps, each)
+        return out, images
+
+    def _by_coil(self, samples: torch.Tensor, by: torch.Tensor, summed: bool):
+        """The images of the coils' ``samples``, times the conjugate of the image
+        ``by`` and summed over the coefficients: ``(coils, *spatial)``.
+        ``summed``: with them, what the adjoint makes of the same samples.  Of a
+        volume one coil is held at a time beside the answer."""
+        n, coils = self.nufft, self.maps.shape[0]
+        n._take_turn()
+        kind = {"dtype": torch.complex64, "device": samples.device}
+        some = 1 if len(n.spatial) == 3 else coils
+        out = torch.empty((coils, *n.spatial), **kind)
+        total = torch.zeros(by.shape, **kind) if summed else None
+        room = None if n.basis is None else torch.empty((some, *n.spatial), **kind)
+        scale = n._scale if n.weights is None else 1.0
+        samples = samples.resolve_conj().contiguous()
+        for a, weights in n._rows():
+            image = (by if a is None else by[a]).conj()
+            for c in range(0, coils, some):
+                into = out[c : c + some]
+                made = into if room is None else room[: into.shape[0]]
+                n._points.transform(
+                    True, made.shape[0], made, samples[c:], None, weights, scale
+                )
+                if summed:
+                    to = total if a is None else total[a]
+                    _add_over_coils(to, self.maps[c : c + some], made)
+                if room is None:
+                    into.mul_(image)
+                elif a:
+                    into.addcmul_(made, image)
+                else:
+                    torch.mul(made, image, out=into)
+        return out, total
 
     def _name(self) -> str:
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"

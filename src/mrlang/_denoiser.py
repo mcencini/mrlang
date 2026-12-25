@@ -29,10 +29,9 @@ from collections.abc import Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 from torch import nn
-from torch.autograd.function import once_differentiable
 
-from . import _autograd, _keeping, _networks, _reading, _stream
-from ._autograd import apart
+from . import _autograd, _keeping, _networks, _reading, _runtime, _stream
+from ._autograd import Once, apart
 
 __all__ = ["Denoiser"]
 
@@ -511,6 +510,18 @@ class Denoiser(nn.Module):
         other = copy.copy(self)
         other._order = None if order == tuple(range(len(order))) else order
         return other
+
+    def _stacks(self, rank: int) -> bool:
+        """Whether the first axis of images of ``rank`` axes is one of a stack, whose
+        images it takes one by one."""
+        inside = self.spatial + int(self.frames) + self.channels
+        first = 0 if self._order is None else self._order[0]
+        return first < rank - inside and self._images_apart()
+
+    def _images_apart(self) -> bool:
+        """Whether what one image of a stack becomes does not depend on others."""
+        norms = nn.modules.batchnorm._BatchNorm
+        return not any(isinstance(m, norms) and m.training for m in self.net.modules())
 
     def _back(self, x: torch.Tensor) -> torch.Tensor:
         """An image in the order of ``moved`` seen in the network's own."""
@@ -1455,7 +1466,7 @@ class _Assembled(torch.autograd.Function):
         return _Assembled.apply(shape, [p for p, _ in some], dtype, device, *(t for _, t in some))  # fmt: skip # noqa: E501
 
 
-class _Patched(torch.autograd.Function):
+class _Patched(Once):
     """All patches of a call.  Only the images are kept for the gradient, which
     runs the network again on one patch after another (checkpointing), or on a few
     at a time where a card has room for them."""
@@ -1474,7 +1485,8 @@ class _Patched(torch.autograd.Function):
             out = torch.empty_like(flat, memory_format=torch.contiguous_format)
             needs = [bool(v) for v in ctx.needs_input_grad[1:3]]
             job.keep(_keeping.current(), needs, weights)
-            job.run(out)
+            with contextlib.nullcontext() if cuda else _runtime.heap_returned():
+                job.run(out)
         finally:
             job.owner.batch = batch
         job.flat = job.sigma = None
@@ -1483,7 +1495,6 @@ class _Patched(torch.autograd.Function):
         return out
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         flat, sigma, *weights = ctx.saved_tensors
         if flat is None:
@@ -1498,6 +1509,7 @@ class _Patched(torch.autograd.Function):
             learns = _autograd.learning()
             wanted = weights if learns else []
             needs[1] &= learns
-            dx, dsigma, totals = ctx.job.pull(g, flat, sigma, wanted, needs)
+            with contextlib.nullcontext() if cuda else _runtime.heap_returned():
+                dx, dsigma, totals = ctx.job.pull(g, flat, sigma, wanted, needs)
         ctx.job.flat = None
         return None, dx, dsigma, *(totals if learns else [None] * len(weights))

@@ -214,13 +214,11 @@ registers for the plain kernels, which LLVM keeps mostly at 256 bits, gave nothi
 | --- | --- | --- |
 | soft threshold by itself, 4 x 128 x 128 x 96 | 31 to 6 | 74 to 0 beside the image |
 | the same with the 4 contrasts shrunk together | 412 to 3 | 0, 0 |
-| wavelet transform, 4 x 96^3 (median) | 19.8 to 12.6 | 292, 292 |
-| its inverse | 20.3 to 14.7 | 325, 325 |
 
 PyTorch takes a norm along an outer axis one number at a time; a prior called by
-itself now takes the solvers' own loop (`mrlang_cpu_shrink`). The wavelet collected
-the lines of the last axis number by number; it now reads whole registers and turns
-them over. Pulses in double precision still run a point at a time.
+itself now takes the solvers' own loop (`mrlang_cpu_shrink`). The wavelet
+also collected the lines of its last axis number by number; its lines are the
+compiler's by now. Pulses in double precision still run a point at a time.
 
 **Threads.** A loop of a generated kernel gave each thread one equal part, and every
 loop waited for the slowest core: an efficient core of a laptop, or one that another

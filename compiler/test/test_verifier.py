@@ -23,6 +23,16 @@ def run(body: str, args: str, *flags: str):
 
 
 CASES = {
+    "ramp along a leading axis": (
+        "%n: tensor<2x3xf64>",
+        f"""  %R = mri.ramp %n {{axis = 0}} : tensor<2x3xf64> as {LIN("tensor<2x4x8x16xcomplex<f32>>", "tensor<2x4x8x16xcomplex<f32>>")}""",
+        "needs one of the last three axes",
+    ),
+    "ramp of two numbers": (
+        "%n: tensor<2xf64>",
+        f"""  %R = mri.ramp %n {{axis = 0}} : tensor<2xf64> as {LIN("tensor<4x8x16xcomplex<f32>>", "tensor<4x8x16xcomplex<f32>>")}""",
+        "needs three f64",
+    ),
     "fold with a table of floats": (
         "%t: tensor<2x8x1xf32>, %f: tensor<16x1xi32>, %p: tensor<16xcomplex<f32>>",
         f"""  %F = mri.fold %t, %f, %p {{axis = 0}} : tensor<2x8x1xf32>, tensor<16x1xi32>, tensor<16xcomplex<f32>> as {LIN(IMG, "tensor<8x16xcomplex<f32>>")}""",

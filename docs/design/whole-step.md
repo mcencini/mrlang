@@ -69,6 +69,40 @@ Functions from list to list, in one processor library:
 Free memory is asked for at run time, not when the list is made. An operator's schedule
 is part of the plan of the list that runs it.
 
+### Function and vectors under one budget
+
+What a search over the schedules of the function and the solver's vectors together would
+gain was calculated first, with the cost model: conjugate gradients at the speeds of an
+A40, 1872 cases of 160^3 to 384 x 384 x 192, 1 to 8 coefficients, 6 to 32 coils, 4 to
+24 GB, the generated kernels alone. Time of an iteration against the best combination:
+
+| rule | on average | above 1.1 | worst |
+|---|---|---|---|
+| function up to half of the budget, then the vectors (before) | 1.047 | 270 | 1.63 |
+| function up to the budget less two vectors and two coil maps | 1.007 | 22 | 1.22 |
+| the same, with room left for others (built) | 1.012 | 38 | 1.56 |
+
+So a rule with the right number in it does what the search would, and there is no
+search (`schedules::best`). The third row is for networks and priors, which nobody knows
+of when the function is made: only a function in host memory, which can do with one unit
+on the card, gets more than half, and must leave a third even so. A second unit beyond
+the half is lent: to a solver that has the card for itself, until it ends. Beside a
+network or a gradient there is one (`_stream.sharing`), since a network did run out of
+memory beside two. Where the connection is half as fast the averages are 1.053, 1.012 and
+1.014. A card has not confirmed them yet.
+
+Since the units come to the card in the first product, a solver counts them as taken
+before it decides which vectors wait on the host (`_stream.to_come`).
+
+### What a training step holds
+
+The second question for passes 4 and 5 was what an unrolled network still holds once its
+recorded patches are under a budget. Read off the graph of a step (64^3, 3 to 5
+iterations, CPU): one image an iteration, the network's input, and nothing of the linear
+solves. That image already waits in host memory on a card (`_stream.aside`). Budgets are kept
+down to a floor of a few images and the network's one patch. So there is nothing left for
+a pass over the whole list to place, and pass 5 is the rule above.
+
 ## What it gains
 
 | part | time | memory |
@@ -100,11 +134,29 @@ at 256^3), a prior that looks along all axes:
 Most of the large factors is the order of the axes, which a prior written by the user
 cannot be asked to change, but the solve beside it can.
 
+The same list for solvers and unrolled networks. `mr.Unrolled` without a gradient runs as
+`mr.fista` and `mr.admm` do: its list goes over all iterations, is taken apart
+along the readout or laid in the order that suits the products, its passes wait for one
+another (`sweep.h`), and wavelets and low rank are operations of it (`STEP`). Four cores,
+128^3, 8 coils, time and memory beside the arrays that are there:
+
+| | solver | list before | list now |
+|---|---|---|---|
+| FISTA, 24 iterations, L1 | 382 ms, 0 MiB | 1114 ms, 63 MiB | 315 ms, 16 MiB |
+| wavelets in planes | 603 ms, 32 MiB | 1895 ms, 117 MiB | 574 ms, 0 MiB |
+| wavelets in 3-D | 769 ms, 51 MiB | 1622 ms, 31 MiB | 808 ms, 32 MiB |
+| ADMM, 6 iterations of 5 CG steps, L1 | 441 ms, 0 MiB | 608 ms, 113 MiB | 442 ms, 48 MiB |
+| wavelets in planes | 515 ms, 0 MiB | - | 499 ms, 54 MiB |
+
+So `fista` and `admm` of `solvers.h` can become lists without losing anything on a processor.
+With a gradient the order alone gained nothing (1034 against 846 ms and 143 against 207 MiB
+for eight steps with L1), so training keeps the image as it is.
+
 ## Order
 
 1. Taking apart the solve inside ADMM and in the unrolled steps. Done.
-2. The list in C++ (solver thread), then passes 2 and 3 on it. `_layout.py` and
-   `_places.py` go.
-3. Passes 4 and 5, with the function's schedule as one of the choices. `_schedules.py`
-   and the choices of `_stream.py` go.
+2. The list in C++, and passes 2 and 3 for unrolled networks. Done. Next `mr.fista` and
+   `mr.admm` as lists; then `_layout.py` and `_places.py` go.
+3. Passes 4 and 5. Done as rules in C++ (`schedules.h`, `budget.h`, `slabs.h`), since a
+   search would gain a hundredth.
 4. The network's peak and its recorded patches among the choices of pass 5.

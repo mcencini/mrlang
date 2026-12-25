@@ -7,10 +7,12 @@
 #pragma once
 #define MRLANG_CARD_ON_HOST
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -38,7 +40,11 @@ struct float4 {
 inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 using cudaStream_t = void *;
 enum cudaError_t { cudaSuccess = 0, cudaErrorInvalidValue = 1 };
-inline cudaError_t cudaGetLastError() { return cudaSuccess; }
+/// Whether the lanes of a block ever met at different places.
+inline std::atomic<bool> apart{false};
+inline cudaError_t cudaGetLastError() {
+  return apart.exchange(false) ? cudaErrorInvalidValue : cudaSuccess;
+}
 inline const char *cudaGetErrorString(cudaError_t) { return "invalid argument"; }
 
 #ifndef MRLANG_LINES_ON_HOST // cuda_lines.h has a card of its own
@@ -109,7 +115,18 @@ inline thread_local dim3 blockIdx, threadIdx, gridDim, blockDim;
 inline thread_local Barrier *warp, *whole;
 inline thread_local double *lanes;
 
-inline void __syncthreads() { whole->arrive_and_wait(); }
+inline thread_local int *places; // this lane's meeting and the last one, all lanes
+inline thread_local unsigned met;
+
+/// All lanes have to come to the very same call: a card waits forever where some
+/// are at another one, which a barrier that counts does not notice.
+inline void __syncthreads(int line = __builtin_LINE()) {
+  int *mine = places + (met++ % 2) * blockDim.x;
+  mine[threadIdx.x] = line;
+  whole->arrive_and_wait();
+  if (mine[0] != line && !apart.exchange(true))
+    std::fprintf(stderr, "lanes of a block wait at lines %d and %d\n", mine[0], line);
+}
 
 template <class T> T __shfl_xor_sync(unsigned, T x, int apart) {
   const int lane = threadIdx.x & 31;
@@ -161,6 +178,7 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
     Barrier all(width);
     std::deque<Barrier> meet;
     std::vector<double> shared(width);
+    std::vector<int> where(2 * width);
     std::vector<std::thread> threads;
     for (int first = 0; first < width; first += 32)
       meet.emplace_back(32);
@@ -169,6 +187,7 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
         blockIdx = dim3(block, 0, 0), threadIdx = dim3(i, 0, 0), gridDim = blocks;
         blockDim = dim3(width, 1, 1);
         whole = &all, warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
+        places = where.data(), met = 0;
         kernel();
       });
     for (auto &t : threads)
