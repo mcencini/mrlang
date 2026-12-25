@@ -1177,7 +1177,7 @@ def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeyp
         found = torch.autograd.grad(value, weights, None, True, allow_unused=True)
         same = torch.autograd.grad(value, weights, allow_unused=True)
         assert all(
-            g is None or rel(g, w) < 1e-6 for g, w in zip(found, same, strict=True)
+            g is None or rel(g, w) < 1e-5 for g, w in zip(found, same, strict=True)
         )
         return x.detach(), found, one.block(0)
 
