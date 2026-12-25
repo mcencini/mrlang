@@ -1,9 +1,10 @@
 // How far to go along a descent direction: the full step first, and a shorter one as
 // long as the value has not fallen enough (Armijo).  The next length is the minimum of
 // the parabola through the value and the slope at the start and the value just found,
-// no less than a tenth and no more than half of the last (Dennis and Schnabel,
-// Numerical Methods for Unconstrained Optimization, algorithm A6.3.1; BART's
-// line_search_backtracking in src/iter/italgos.c always takes half).
+// no less than a quarter and no more than half of the last (Dennis and Schnabel,
+// Numerical Methods for Unconstrained Optimization, algorithm A6.3.1, who allow a
+// tenth; BART's line_search_backtracking in src/iter/italgos.c always takes half).  A
+// signal that grows exponentially is no parabola, and a tenth was far too short there.
 //
 // Only numbers: whoever steps says what the value is, a misfit or any loss.
 
@@ -30,9 +31,9 @@ struct Backtrack {
     if (--tries < 1)
       return false;
     const double fall = slope * length, bent = value - before + fall;
-    double part = 0.1; // of something infinite or none
+    double part = 0.25; // of something infinite or none
     if (std::isfinite(value) && fall > 0 && bent > 0)
-      part = std::min(std::max(0.5 * fall / bent, 0.1), 0.5);
+      part = std::min(std::max(0.5 * fall / bent, 0.25), 0.5);
     length *= part;
     return true;
   }
