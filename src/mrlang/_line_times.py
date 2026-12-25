@@ -35,15 +35,18 @@ from ._linop import (
     as_given,
 )
 
-#: Bytes of the matrices and maps of the places at hand.  4 cores, 10 iterations at
-#: 40 x 270 x 310, ms and MiB in all: 8 MiB 3023 and 94, 16 2791 and 98, 32 2430 and
-#: 136, 64 2395 and 191, 128 2845 and 353.
-TOGETHER = {"cpu": 32 << 20, "cuda": 256 << 20}
+#: Bytes of the matrices and maps of the places at hand, unless ``LEAST`` are more.
+#: 4 cores, ms and MiB of 10 iterations: 5 x 136 x 156 with 8, 16 and 78 places 106
+#: and 9, 127 and 16, 121 and 68; 4 x 240 x 240 with 4, 8, 16 and 40 397 and 9, 324
+#: and 15, 284 and 26, 246 and 60; 40 x 270 x 310 with 1, 2, 4 and 8 4620 and 67, 4076
+#: and 82, 3529 and 112, 3807 and 172.
+TOGETHER = {"cpu": 8 << 20, "cuda": 256 << 20}
+LEAST = 4
 
 
 def _matrices(field: torch.Tensor, times: torch.Tensor, lines: torch.Tensor):
-    """``(.., phase encodes, lines)``: of the
-    field ``(.., phase encodes)`` in Hz."""
+    """``(.., phase encodes, lines)``, for the field ``(.., phase encodes)``
+    in Hz."""
     n = field.shape[-1]
     y = torch.arange(n, device=field.device) - n // 2
     turns = (y[:, None] * (lines - n // 2)) % n / -n  # without the whole turns
@@ -64,10 +67,9 @@ class Lines:
         self.coils, self.nz, self.ny, self.nx = maps.shape
         self.device = maps.device
         self.folded = None if added else self._regular()
-        # At a time as many places as the matrices and maps of fit in there.
         one = 8 * self.nz * self.ny * (len(lines) + 2 * self.coils)
         some = TOGETHER.get(self.device.type, 1 << 28) // one
-        self.at_once = max(1, min(self.nx, some))
+        self.at_once = min(self.nx, max(LEAST, some))
 
     def _regular(self):
         """The partitions that fall on each other, where the mask is a lattice alike

@@ -70,10 +70,10 @@ KINDS = ["lattice", "lines", "random", "one slice", "together"]
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", KINDS)
 def test_every_line_has_its_own_time(kind, device, monkeypatch):
-    monkeypatch.setitem(_line_times.TOGETHER, device, 20000)  # some places at a time
+    monkeypatch.setitem(_line_times.TOGETHER, device, 1)  # some places at a time
     E, f, times = case(kind)
     A = mr.FieldCorrected(E.to(device), f, times[:, None])
-    assert type(A) is _line_times.LineTimes and 1 <= A.own.at_once < 12
+    assert type(A) is _line_times.LineTimes and A.own.at_once == 4
     x, y = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
     want = written_out(E, f, times, x)
     assert off(A(x.to(device)), want) < 2e-6
@@ -99,7 +99,7 @@ def test_a_gradient_reaches_the_image():
 @pytest.mark.parametrize("kind", ["lattice", "together"])
 def test_a_solve_goes_a_few_places_at_a_time(kind, known, monkeypatch):
     E, f, times = case(kind)
-    monkeypatch.setitem(_line_times.TOGETHER, "cpu", 20000)
+    monkeypatch.setitem(_line_times.TOGETHER, "cpu", 1)
     P = mr.Identity(E.ishape)
     if known:
         P = mr.RealImage(torch.polar(torch.ones(E.ishape), torch.randn(E.ishape)))

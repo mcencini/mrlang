@@ -186,11 +186,11 @@ CG and FISTA, 5 of ADMM with 2 of CG in each.
 
 | | matrix | acceleration | partial Fourier | `A.N` | CG | wavelet | TV | GRAPPA | exact SENSE | `A.N`, field map | CG, field map |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| hcp | 5 x 136 x 156 | 2, five slices together | 7/8 | 3.9 / 5 | 49.4 / 8 | 68.6 / 8 | 43.6 / 9 | 1.9 / 2 | refused | 25.3 / 75 | 131 / 76 |
-| mb1mm | 4 x 240 x 240 | 3, four slices together | 7/8 | 2.5 / 8 | 21.4 / 14 | 42.5 / 15 | 26 / 18 | 1.7 / 4 | 0.9 / 4 | 56.9 / 102 | 181 / 80 |
-| caipi2mm | 90 x 128 x 128 | 2 x 3 | full | 13.5 / 35 | 274 / 69 | 389 / 49 | 362 / 86 | 16.3 / 34 | refused | 364 / 106 | 1.03e+03 / 107 |
-| lam3d | 40 x 270 x 310 | 3 x 2 | 6/8 | 38.9 / 129 | 314 / 97 | 620 / 186 | 589 / 244 | 49.5 / 77 | 40.8 / 77 | 757 / 174 | 2.39e+03 / 136 |
-| col32 | 32 x 432 x 496 | 4 x 2, 3 shots | 6/8 | 96.1 / 158 | 535 / 141 | 1.29e+03 / 327 | 1.19e+03 / 446 | 96.6 / 157 | 94.2 / 157 | 2.86e+03 / 209 | 8.92e+03 / 153 |
+| hcp | 5 x 136 x 156 | 2, five slices together | 7/8 | 3.9 / 5 | 49.4 / 8 | 68.6 / 8 | 43.6 / 9 | 1.9 / 2 | refused | 21.2 / 24 | 80.3 / 21 |
+| mb1mm | 4 x 240 x 240 | 3, four slices together | 7/8 | 2.5 / 8 | 21.4 / 14 | 42.5 / 15 | 26 / 18 | 1.7 / 4 | 0.9 / 4 | 54.6 / 32 | 179 / 24 |
+| caipi2mm | 90 x 128 x 128 | 2 x 3 | full | 13.5 / 35 | 274 / 69 | 389 / 49 | 362 / 86 | 16.3 / 34 | refused | 326 / 106 | 986 / 107 |
+| lam3d | 40 x 270 x 310 | 3 x 2 | 6/8 | 38.9 / 129 | 314 / 97 | 620 / 186 | 589 / 244 | 49.5 / 77 | 40.8 / 77 | 706 / 174 | 2280 / 139 |
+| col32 | 32 x 432 x 496 | 4 x 2, 3 shots | 6/8 | 96.1 / 158 | 535 / 141 | 1290 / 327 | 1190 / 446 | 96.6 / 157 | 94.2 / 157 | 2200 / 259 | 5690 / 207 |
 
 Without a field map every encoding is one kernel with the short transforms; nothing
 falls back.  Exact SENSE refuses the two patterns that are not regular on their grid.
@@ -208,7 +208,7 @@ the next.
 Before, time segments ran as whole transforms, one after the other: 91 of them at hcp,
 as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an error of
 3e-4; folded with the short transforms they were estimated at 40 to 65 ms (hcp), 230
-(caipi2mm) and 900 (lam3d) in a prototype, against 25, 364 and 757 of the matrices.
+(caipi2mm) and 900 (lam3d) in a prototype, against 21, 326 and 706 of the matrices.
 So at caipi2mm segments may win for one application, and not in a solve, which makes
 the matrices once.
 
