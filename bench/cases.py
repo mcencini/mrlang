@@ -427,7 +427,6 @@ def _scan(c, device):
     """Inversion and a balanced readout, 40 images with spokes of their own, coils
     unknown: the volume of bench_volume_bloch.py."""
     import bench_volume_bloch as bloch
-
     import mrlang as mr
 
     n = c.shape[-1]
@@ -448,7 +447,6 @@ def _bloch_fit(c, y, traj, tissue):
     """The whole fit of bench_volume_bloch.py, its start by nlinv included, with
     fewer steps.  The error is that of T1 inside the tissues."""
     import bench_volume_bloch as bloch
-
     import mrlang as mr
 
     G = mr.JointCoils(bloch.model(c.shape), c.coils)

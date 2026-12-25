@@ -33,6 +33,19 @@ On the card the first three take 28 MiB less than by lines. The kernel by hand
 (`bench/plane_in_cache/plane.cu`) keeps the maps of a coil in shared memory at 192^2; the
 compiler's reads them twice.
 
+## Cine: the frames have to arrive together
+
+Frames that share their maps and have a pattern each, 20 of them, 8 coils, ms:
+
+| frames | one operator a frame (before) | together, by lines | together, planes |
+|---|---|---|---|
+| 384^2 | 5.40 (4.94 by lines) | 3.47 | 4.49 with columns of 8 (one frame at once), 3.11 with 6 (two) |
+| 256^2 | 1.31 | 1.37 | 0.78 |
+| 192^2 | 1.25 | 0.77 | 0.44 |
+
+The planner made an operator of each frame, as it counted a launch for every image, so no
+kernel saw two frames. With the launches counted right (`counts.h`) it joins them.
+
 ## What the tries said
 
 - **All coils in one call.** The planner gave the kernel one coil at a time. The image was
@@ -51,5 +64,9 @@ compiler's reads them twice.
 - **`__builtin_assume(__isShared(p))`** made the compiler delete half of the arithmetic, and the
   kernel never ended. Tables go to functions as plain pointers instead.
 
-Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
+- **Wider columns**: at 128^2 16 values are better than 8 (2.7 ms for 3.1, 256 slices);
+  at 192^2 and 256^2 8 stay best (4.6, 5.3 and 6.4 ms
+  with 8, 12 and 16).
+
+Open: the width chosen by size (16 at 128^2, 6 at 384^2); maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.
