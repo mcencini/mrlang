@@ -9,12 +9,14 @@ Three times for each case, of which only the last is a measurement:
   leave them in memory once on the way there and once on the way back: with M numbers in
   the cache, two trips reach M^2 (Hong and Kung 1981, Aggarwal and Vitter 1988).  So a
   normal operator takes one trip where the transforms fit and three where they do not.
+  What the line kernels move beyond that goes at the speed of the cache.
 - *passes*: the bytes that the kernels move which run today, as the planner counts them
   (runtime/common/counts.h), by the same speed.
 - *took*: the time on record, with its peak memory and where it was written down.
 
 The speed is the one the card's probe reached, two reads and a write (machines.h, 553
-GB/s; the data sheet has 696).  The times are lower limits for complex64 images and maps
+GB/s; bench/card_speed.py measures 525 to 591, the data sheet has 696).
+The times are lower limits for complex64 images and maps
 in full: other numbers (halves, coils as k-space kernels) or fewer iterations move them.
 Nothing runs on a card here; only shapes are counted.
 """
@@ -35,6 +37,8 @@ from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling  # noqa: E402
 A40 = _choices.MACHINES["NVIDIA A40"]
 #: Operations a second: the data sheet's, in ordinary code.
 ARITHMETIC = 37.4e12
+#: Bytes a second of the last cache, copied (bench/card_speed.py, 3 to 6 MiB).
+CACHE = 3.2e12
 COMPLEX = 8
 MIB = 2**20
 #: Masks, functions and matrices.
@@ -127,6 +131,7 @@ def cases() -> list[Case]:
     regular = record("regular", epi, 12, every=(4, 2), pf=0.75, variant="short")
     volume, small = (COMPLEX * math.prod(n) / MIB for n in (n256, n192))
     log, road, solve = "bench/timings.jsonl ", "compiler-roadmap.md", "solvers.md"
+    run = "ca4b9fe0, limits.md"
     rules, fitted = "rules-in-mlir.md (PR 117)", "tuning, sixth run"
     return [
         Case("A.N, Cartesian, random points, 256^3, 8 coils",
@@ -142,12 +147,12 @@ def cases() -> list[Case]:
              regular, 4.26, 56, added(regular, 12), log + "3307da73 (PR 123)"),
         # Solves that fall apart along an axis need the vectors of a part, and x whole.
         Case("CG iteration, Cartesian lines, 256^3, 8 coils",
-             lines, 28.4, 544, volume, road, "callbacks", vectors=6),
+             lines, 30.5, 320, volume, run, "callbacks", vectors=6),
         Case("CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils",
              toeplitz(n256[1:], 6, 4), 69.6, 736, 2 * volume, road, times=128,
              vectors=6),
         Case("FISTA iteration, wavelets in the plane, the same data",
-             lines, 32.4, 515, volume, road, "callbacks", vectors=2),
+             lines, 31.3, 322, volume, run, "callbacks", vectors=2),
         # x, r, p, K p, and the three differences in half precision.
         Case("ADMM iteration, TV, 10 CG steps, 192^3, 8 coils",
              smaller, 155.0, 324, 5.5 * small, solve + " be7d988", "callbacks",
@@ -205,7 +210,7 @@ def main():
             "from")  # fmt: skip
     rows = []
     for c in cases():
-        beside, trips, work, now = 0.0, 1, 0.0, None
+        beside, trips, work, now, cached = 0.0, 1, 0.0, None, 0.0
         if c.op is None:
             total = c.vectors * c.image * MIB
             now = c.moves or None
@@ -216,8 +221,9 @@ def main():
             total = c.times * (one + beside)
             now = c.times * (today(c.op, c.way) + beside)
             work = c.times * arithmetic(c.op)
+            cached = c.times * max(0.0, today(c.op, "lines") - one)
         ms = 1e3 / A40.memory
-        low = max(total * ms, work / ARITHMETIC * 1e3)
+        low = max(total * ms + cached / CACHE * 1e3, work / ARITHMETIC * 1e3)
         rows.append((
             c.name, f"{low:.1f}", f"{work / ARITHMETIC * 1e3:.1f}" if work else "",
             trips,
