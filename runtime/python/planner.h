@@ -1,6 +1,7 @@
 // What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
-// _stream.py (slabs.h, budget.h), _keeping.py (budget.h), _counts.py, _choices.py and _host.py (counts.h, card.h and
-// host.h, both with machines.h), and _schedules.py (schedules.h).
+// _stream.py (slabs.h, budget.h), _keeping.py (budget.h), _denoiser.py (patches.h),
+// _counts.py, _choices.py and _host.py (counts.h, card.h and host.h, both with machines.h),
+// and _schedules.py (schedules.h).
 
 #ifndef MRLANG_PYTHON_PLANNER_H
 #define MRLANG_PYTHON_PLANNER_H
@@ -10,6 +11,7 @@
 #include "../common/cost.h"
 #include "../common/host.h"
 #include "../common/machines.h"
+#include "../common/patches.h"
 #include "../common/schedules.h"
 #include "../common/slabs.h"
 #include "arguments.h"
@@ -349,6 +351,42 @@ std::pair<int64_t, bool> schedules_best(std::vector<int> way, std::vector<double
     of.push_back({schedules::Way(way[i]), seconds.at(i), held.at(i), splits.at(i), slots.at(i)});
   const int64_t taken = schedules::best(of, budget, schedules::beside(rank, image));
   return {taken, schedules::lent(of[taken], budget)};
+}
+
+// --- passes of a network ------------------------------------------------------------
+
+namespace patches = mrlang::patches;
+
+template <> struct From<patches::Change> {
+  static patches::Change get(PyObject *o) { return patches::Change(From<int>::get(o)); }
+};
+template <> struct From<patches::Way> { // the fields of _denoiser._Way, in order
+  static patches::Way get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<int64_t>(0), t.at<bool>(1), t.at<bool>(2)};
+  }
+};
+template <> struct From<patches::Load> { // the fields of _denoiser._Load, in order
+  static patches::Load get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<int64_t>(0), t.at<int64_t>(1), t.at<int64_t>(2), t.at<bool>(3),
+            t.at<int64_t>(4), t.at<int64_t>(5), t.at<int64_t>(6)};
+  }
+};
+
+PyObject *patches_judged(std::vector<patches::Change> left, patches::Way now, patches::Way best,
+                        double known, double rate, patches::Load load) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto s = patches::judged({std::move(left), now, best, known}, rate, load);
+  auto way = [](const patches::Way &w) { return tuple(w.batch, w.graph, w.last); };
+  return tuple(mapped(s.left, [](patches::Change c) { return int(c); }), way(s.now),
+               way(s.best), s.rate)
+      .release();
 }
 
 } // namespace
