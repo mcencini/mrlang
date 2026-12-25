@@ -119,6 +119,26 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
+Small images, where the host sets the time: `bench/layers.py cuda 96` on an A40
+(8aeb527e), training eight steps, ms and MiB:
+
+| | PyTorch | | C++ | |
+|---|---|---|---|---|
+| 96^3, 4 coils: IST, L1 | 19.4 | 167 | 15.2 | 85 |
+| FISTA, L1 | 20.1 | 173 | 15.9 | 85 |
+| ADMM, total variation | 138 | 318 | 88 | 224 |
+| ADMM, generalized | 811 | 932 | 128 | 416 |
+| 192^2, 8 coils: IST, L1 | 5.9 | 6.9 | 6.9 | 3.5 |
+| FISTA, L1 | 6.4 | 7.2 | 7.0 | 3.5 |
+| ADMM, total variation | 27.8 | 10.3 | 10.1 | 6.8 |
+
+IST and FISTA took 23.5 and 27.6 ms at 96^3 before, for three things the host did at
+every layer: PyTorch's table of all memory statistics, for two of its numbers; a wait
+for the card to read a step size (`read_once` in `_blocks.py`); a new plan of slabs and
+of lists. At 384^2 IST went from 16 to 10.7 ms, against 8.4 in PyTorch: on flat images a
+node of PyTorch's graph costs more in Python than the three or four operations it is
+made of, with half the memory.
+
 On an A40, `bench/layers.py cuda 192`, eight steps; the two ADMM rows with
 differences at 192^3 at 99ad8ee, the rest at be7d988 and the same since; training is milliseconds
 and the peak on the card beside what was held before:
