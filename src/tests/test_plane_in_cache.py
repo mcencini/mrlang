@@ -8,7 +8,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang._apply import _memref
-from mrlang._linop import resolved
+from mrlang._linop import keep_places, resolved
 from mrlang._native import Ends
 from test_frontend import _host_line_kernel, ctypes_int
 from test_many_images import complexes, made_of
@@ -60,6 +60,37 @@ def test_zero_filled_slices(kind, storage, tmp_path):
 def test_a_matrix_across_coefficients(storage, tmp_path):
     """Subspace images of some slices: the coefficients' lines meet in one block."""
     op, x = made_of("slices, basis", storage)
+    y, together = ran(op, x, tmp_path)
+    assert together == 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+def subspace(kind):
+    """Cartesian samples: frames of coefficients, each with a matrix of its own, or
+    slices whose matrix is kept where there are samples."""
+    g = torch.Generator().manual_seed(6)
+    coils, rank, items, plane = 2, 3, 2, (16, 12)
+    entries = rank * (rank + 1) // 2
+    if kind == "frames":
+        image, axis = (rank, items, *plane), 1
+        maps = complexes(coils, 1, *image[1:], generator=g)
+        table, places = torch.rand(entries, items, *plane, generator=g), None
+    else:
+        image, axis = (items, rank, *plane), 2
+        maps = complexes(coils, items, 1, *plane, generator=g)
+        table = torch.rand(entries, *plane, generator=g)
+        table, places = keep_places(table, torch.rand(*plane, generator=g) < 0.4)
+    wide = (coils, *image)
+    C = mr.Coils(maps, image)
+    F = mr.FFT(wide, axes=(3, 4))
+    K = mr.Mix(table, wide, axis=axis, packed=True, places=places)
+    return C.H @ F.H @ K @ F @ C, complexes(*image, generator=g)
+
+
+@pytest.mark.parametrize("kind", ["frames", "samples"])
+def test_other_orders_of_a_matrix(kind, tmp_path):
+    op, x = subspace(kind)
     y, together = ran(op, x, tmp_path)
     assert together == 1
     want = op(x)
