@@ -848,6 +848,8 @@ class Host(nn.Module):
 @pytest.mark.parametrize("device", DEVICES)
 def test_no_part_of_a_network_changes_the_order_of_the_axes(net, device):
     """What is joined to the features may lie otherwise, as a map of the noise."""
+    if device == "cpu" and not torch.ops.mkldnn._is_mkldnn_bf16_supported():
+        pytest.skip("PyTorch's own convolutions in bfloat16, which keep no order")
     net, seen = net().to(device), []
 
     def look(_module, given):
