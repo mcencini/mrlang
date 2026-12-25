@@ -296,6 +296,8 @@ def main() -> None:
     for what, some in zip(("linear", "smooth"), solves, strict=True):
         print(f"inner solves, {what}: {some}")
     print("passes of the denoiser:", *(pace.now for pace in paces(prior)))
+    if any(pace.kinds for pace in paces(prior)):  # repeats=4 or so gets to the end
+        print("still to be tried:", *(pace.kinds for pace in paces(prior)))
     print("| stage | times | s | held, MiB (images) | peak, MiB (images) |")
     print("|---|---|---|---|---|")
     for stage, rows in stage_rows.items():

@@ -468,7 +468,7 @@ def chosen(
         return normal._kept[device, "circulant"]
     # What stays, and what it is made with before the solver has any arrays.
     free = _stream.budget(device)
-    if size > free // 8 or size + 4 * b.nbytes > free // 2:
+    if size > _stream.spare(device) // 8 or size + 4 * b.nbytes > free // 2:
         return None
     if _device(normal, None).type != device.type:
         return None  # weights that are streamed to the card
