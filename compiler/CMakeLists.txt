@@ -44,6 +44,7 @@ add_library(mrlang_mri STATIC
   lib/Dialect/MRI/LowerToLinalg.cpp
   lib/Dialect/MRI/LowerToRuntime.cpp
   lib/Dialect/MRI/LowerEPG.cpp
+  lib/Dialect/MRI/LowerMatrix.cpp
   lib/Dialect/MRI/ReuseBuffers.cpp
   lib/Dialect/MRI/DevicePasses.cpp
   lib/Dialect/MRI/EmitLines.cpp

@@ -106,4 +106,5 @@ void mrlang::mri::registerPasses() {
   registerPass(createLowerToRuntimePass);
   registerDevicePasses();
   registerEPGPasses();
+  registerMatrixPasses();
 }

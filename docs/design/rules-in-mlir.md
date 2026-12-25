@@ -134,7 +134,29 @@ gap marked "?" has never been measured.
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
 | `wavelet.*` | `mri.dwt` steps | handmade is the default, ? on the A40 | several levels in one pass |
-| `low_rank.*`, `networks.*`, `rigid.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+| `low_rank.*`, `networks.*`, `rigid.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+
+### Large EPI, GRAPPA and slice GRAPPA
+
+A matrix along an axis (`mri.mix`) is written by `mri-lower-matrix`
+(LowerMatrix.cpp): some sums at a time in registers, over blocks of the terms that
+fit the cache, as a matrix library does. Coil maps and phases that fusion puts
+before it stay in the same loops. Times are medians on four cores with AVX-512,
+12 coils, both ways alternating in one process, `before` the loops this replaces.
+Memory is what a call holds beside its result.
+
+| Handmade | Generated counterpart | Time, handmade / generated | Error against it, memory | What is missing |
+| --- | --- | --- | --- | --- |
+| short transforms of a regular pattern (`fold.cuh`) | the same: `mri.fold` calls it, as any transform calls its library | equal | equal | nothing |
+| GRAPPA and slice GRAPPA (`_grappa.py`) | on a lattice the kernels become coil maps, and the normal operator is generated | equal | equal | kernels applied to k-space by themselves gather samples in PyTorch: a sum over neighbours at fixed steps, `mri.gather` or a convolution. Only a user who asks for unfolded k-space needs it |
+| `RampResampling` (`_ramp.py`, sgemm) | real `mri.mix` | 708 x 312 to 156: 0.55 / **0.32** ms (before 6.9). 6528 x 620 to 310: 13.8 / **9.7** (251). 7776 x 992 to 496: 32.6 / **30.0** (835). With AVX2 on both sides 0.85 / 0.58, 32.8 / 33.4, 88 / 98 | 1e-7 to 9e-7; 64 kB a thread and a copy of the matrix | the phases of an even support behind the matrix are a pass of their own; the operator still calls the library until the kernels are built |
+| field map in EPI, a matrix per place (`_line_times.py`, batched cgemm) | `mri.mix` with a matrix per place, coil maps fused, image in its own order | A at 5x136x16, 59 lines: **0.26** / 0.32 ms (before 3.2). 40x270x4, 68 lines: **0.96** / 1.22 (24). 32x432x2, 81 lines: **0.80** / 1.25. A.N: 0.50 / 0.61, 1.88 / 2.31, 1.56 / 2.30 | 2e-7 to 4e-7; 0.12 MB a thread, the library up to 1 MiB in all | 20 to 55 % of the time: the matrices lie with the readout last, so that a register reads a step of a whole plane from term to term. The library's order (place first) needs `mri.mix` with leading places. The matrices themselves (`exp` of a field times a time) are made in PyTorch: an operation for a phase that is a product of two small factors |
+
+The same step also serves subspace bases (500 echoes to 4 over 64x64: 20.5 to
+0.4 ms), coil compression (32 to 8 at 96^3: 107 to 20 ms; within a Cartesian
+normal operator 118 to 82 ms, 13 MiB both) and a matrix for every voxel (4x4: 1.2
+to 0.3 ms). Hermitian matrices by their triangle, matrices through a table of
+places, and axes shorter than eight places keep the loops they had.
 
 ## Order
 

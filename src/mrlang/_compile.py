@@ -75,6 +75,7 @@ _FRONT = [
 _CPU = [
     "--mri-lower-to-runtime=backend=cpu",
     "--mri-copies-to-linalg",
+    "--mri-lower-matrix",
     "--convert-linalg-to-parallel-loops",
     "--mri-parallelize-outer-loops",
     "--convert-scf-to-openmp",
@@ -82,6 +83,7 @@ _CPU = [
     "--lower-affine",
     "--convert-complex-to-llvm",
     "--convert-scf-to-cf",
+    "--convert-vector-to-llvm",
     "--convert-math-to-llvm",
     "--expand-strided-metadata",
     "--lower-affine",
