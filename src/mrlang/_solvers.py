@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from . import _layout, _native, _places, _precond, _stream
+from ._apply import _leading
 from ._autograd import (
     Linearized,
     ProximalSolution,
@@ -74,6 +75,10 @@ def cg(
     least one step is always taken.  Besides ``x`` it holds three vectors of
     the size of ``b``.
 
+    ``b`` may have more axes in front than ``N`` takes, such as the frames of
+    a time series: every entry is solved for by itself, in the working memory of
+    one.
+
     ``precond`` is a preconditioner, ``mr.Circulant(A)`` or any positive
     definite operator near the inverse of ``N + lam I``, up to a factor.  It
     changes how fast the solution is reached, not the solution, and gets no
@@ -100,6 +105,8 @@ def cg(
     given = plain(lam)
     # Bound for where it is applied: the shape alone, no copy of b.
     like = b if device is None else b.new_empty(1, device=device).expand(b.shape)
+    if isinstance(normal, LinearOperator) and _leading(normal, b) is not None:
+        like = like.reshape(-1, *normal.ishape)[0]  # entry by entry (_cg)
     precond = _precond.bind(precond, (), like)
     settings = {"iters": iters, "tol": tol, "check": check, "precond": precond}
     settings["device"] = device
@@ -115,6 +122,22 @@ def cg(
     if not tracked(source):
         return x
     return Solution.apply(source, x, lambda g: cg(normal, g, lam=given, **settings))
+
+
+def _fitted(normal, b: torch.Tensor):
+    """``normal`` as it applies to images like ``b``.  With more axes in front
+    than its own (frames, repetitions) it runs over their entries, as when it is
+    called; the solvers' loops know an operator by one entry's size."""
+    if not isinstance(normal, LinearOperator) or tuple(b.shape) == normal.ishape:
+        return normal
+    if _leading(normal, b) is None:
+        if b.numel() == math.prod(normal.ishape):
+            return normal  # the same entries, named by other axes
+        raise ValueError(
+            f"the normal operator takes images of {normal.ishape}, alone or with "
+            f"more axes in front, not {tuple(b.shape)}"
+        )
+    return lambda x: normal(x)
 
 
 def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
@@ -151,14 +174,12 @@ def _moves(normal) -> bool:
     return not isinstance(normal, LinearOperator) or live(normal)
 
 
-def _sought(normal, b, priors) -> bool:
-    """Whether a derivative of a solve may be asked for later."""
-    if not torch.is_grad_enabled():
-        return False
-    known = (
+def _reaches(normal, b, priors) -> bool:
+    """Whether a derivative may be asked for of a solve with these."""
+    fixed = (
         _library_prior(p) and not tracked(getattr(p, "weight", None)) for p in priors
     )
-    return tracked(b) or _moves(normal) or not all(known)
+    return tracked(b) or _moves(normal) or not all(fixed)
 
 
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:
@@ -184,20 +205,39 @@ def _cg(
     normal, b, lam, x0, iters, tol, check, precond=None, device=None
 ) -> torch.Tensor:
     device = b.device if device is None else _stream._device(torch.device(device))
+    stack = _places.images(normal, [], b)
+    if stack is None:
+        normal = _fitted(normal, b)
+    elif x0 is not None:
+        x0 = x0.expand(b.shape).reshape(stack.shape)
+    one, count = (b, 1) if stack is None else (stack[0], len(stack))
     if precond is None:
         at = _where(b) if device == b.device else device
-        parts = _places.plan(normal, [], b, at, iters, 4)
+        parts = _places.plan(normal, [], one, at, iters * count, 4)
         if parts is not None:
 
             def part(N, b, _, x0, tol):
                 return _cg(N, b, lam, x0, iters, tol, check)
 
-            return parts.solve(part, x0, tol)
-        laid = _layout.plan(normal, [], b, device, iters)
+            return parts.solve(part, x0, tol, stack).view(b.shape)
+        laid = _layout.plan(normal, [], one, device, iters * count)
         if laid is not None:
             order = laid[0]
-            given = order.normal, order.there(b), lam, order.there(x0)
-            return order.back(_cg(*given, iters, tol, check, device=device))
+
+            def turned(b, x0):
+                given = order.normal, order.there(b), lam, order.there(x0)
+                return order.back(_cg(*given, iters, tol, check, device=device))
+
+            if stack is None:
+                return turned(b, x0)
+            return _places.each(turned, [], stack, x0).view(b.shape)
+    if stack is not None:
+        # Images that have nothing to do with one another, each with the steps
+        # that suit it, in the working memory of one.
+        def alone(b, x0):
+            return _cg(normal, b, lam, x0, iters, tol, check, precond, device)
+
+        return _places.each(alone, [], stack, x0).view(b.shape)
     # x, r, p and q, and z.
     vectors = 4 if precond is None else 5
     args = (normal, b, lam, x0, iters, tol, check, precond)
@@ -269,7 +309,7 @@ def solver_plan(normal: Operator, priors, like: torch.Tensor) -> str:
     elif hasattr(priors, "prox") or callable(priors):
         priors = [priors]
     with _stream.reserve(like, 2 + 2 * len(priors) + 2), torch.no_grad():
-        return _native.describe(normal, priors, like)
+        return _native.describe(_fitted(normal, like), priors, like)
 
 
 #: Products with the operator that ``max_eig`` takes for a step size.
@@ -293,6 +333,7 @@ def max_eig(
         .to(like.device)
         .to(like.dtype)
     )
+    normal = _fitted(normal, like)
     with _stream.reserve(like, 4), torch.no_grad():
         if _native.library(like) is not None:
             return _native.lanczos(normal, r, iters)
@@ -419,22 +460,28 @@ def fista(
     _check_untransformed(prior, tuple(b.shape))
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
-    recording = _sought(normal, b, [prior])
-    times, parts = iters + (0 if step is not None else EIG_ITERS), None
+    recording = torch.is_grad_enabled()
+    stack = None if monitor else _places.images(normal, [prior], b)
+    one, start, count = b, x0, 1
+    if stack is not None:
+        one, count = stack[0], len(stack)
+        start = None if x0 is None else x0.expand(b.shape).reshape(stack.shape)
+    else:
+        normal = _fitted(normal, b)
+    times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
-        parts = _places.plan(normal, [prior], b, _where(b), times, 4)
+        parts = _places.plan(normal, [prior], one, _where(b), times, 4)
     # x, z, the gradient and the prox's temporary
-    with _stream.reserve(parts.like if parts else b, 4), torch.no_grad():
+    with _stream.reserve(parts.like if parts else one, 4), torch.no_grad():
         laid = None
         if parts is None:
-            laid = _layout.plan(normal, [prior], b, None, times)
+            laid = _layout.plan(normal, [prior], one, None, times)
         if laid is None:
-            order, given = None, (normal, b, prior, x0, monitor)
+            order, given = None, (normal, one, prior, monitor)
         else:
             order, (p,) = laid
-            given = order.normal, order.there(b), p, order.there(x0)
-            given = *given, order.watch(monitor)
-        N, c, p, start, watch = given
+            given = order.normal, order.there(one), p, order.watch(monitor)
+        N, c, p, watch = given
         if step is None:
             step = 0.95 / (parts.largest(max_eig) if parts else max_eig(N, c))
         steps = _steps(step, iters, continuation, hogwild)
@@ -444,12 +491,22 @@ def fista(
             return _run_fista(N, c, _counted(priors[0]), start, steps, tol, **how)
 
         if parts is not None:
-            x = parts.solve(run, x0, tol)
+            x = parts.solve(run, start, tol, stack)
         else:
-            x = run(N, c, [p], start, tol)
-            x = x if order is None else order.back(x)
-    if not recording or not steps:
+
+            def whole(b, x0):
+                if order is None:
+                    return run(N, b, [p], x0, tol)
+                return order.back(run(N, order.there(b), [p], order.there(x0), tol))
+
+            if stack is None:
+                x = whole(b, start)
+            else:
+                x = _places.each(whole, [p], stack, start)
+    x = x if stack is None else x.view(b.shape)
+    if not recording or not steps or not _reaches(normal, b, [prior]):
         return x
+    normal = _fitted(normal, b)
     last = steps[-1][1] / steps[-1][0]  # what continuation made of the weight
     return _fista_solution(x, normal, b, prior, step, step * last, iters, pqr)
 
@@ -712,11 +769,18 @@ def admm(
         raise ValueError("dynamic_tau sets the factor of dynamic_rho: ask for both")
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
-
-    recording = _sought(normal, b, priors)
+    recording = torch.is_grad_enabled() and _reaches(normal, b, priors)
     device = _stream._device(b.device if device is None else torch.device(device))
+    balance = _Balance(
+        abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
+    )
+    stack = None
+    if not (recording or balance.wanted or monitor):
+        stack = _places.images(normal, priors, b)
+    if stack is None:
+        normal = _fitted(normal, b)
     if any(hasattr(p, "convolved") for p in priors):
-        if abstol or reltol or dynamic_rho or (recording and monitor):
+        if abstol or reltol or dynamic_rho or (torch.is_grad_enabled() and monitor):
             raise ValueError(
                 "infimal convolution has no residuals: leave abstol, reltol and "
                 "dynamic_rho out, and monitor where gradients are recorded"
@@ -736,21 +800,32 @@ def admm(
         given |= dict(x0=_to(x0, device), monitor=monitor, precond=precond)
         return admm(normal, b.to(device), priors, **given).to(b.device)
 
-    balance = _Balance(
-        abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
-    )
-    if not (recording or balance.wanted or precond or monitor):
-        times = iters * _inner(cg_iters, None)
-        at = _where(b) if device == b.device else device
-        parts = _places.plan(normal, priors, b, at, times, 4 + 2 * len(priors))
+    if not (recording or balance.wanted or monitor):
+        how = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
+        how |= dict(alpha=alpha, hogwild=hogwild)
+        one, start, count = b, x0, 1
+        if stack is not None:
+            one, count = stack[0], len(stack)
+            start = None if x0 is None else x0.expand(b.shape).reshape(stack.shape)
+        parts = None
+        if not precond:
+            times = count * iters * _inner(cg_iters, None)
+            at = _where(b) if device == b.device else device
+            held = 4 + 2 * len(priors)
+            parts = _places.plan(normal, priors, one, at, times, held)
         if parts is not None:
-            how = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
-            how |= dict(alpha=alpha, hogwild=hogwild)
 
             def part(N, b, priors, x0, _):
                 return admm(N, b, priors, x0=x0, **how)
 
-            return parts.solve(part, x0)
+            return parts.solve(part, start, stack=stack).view(b.shape)
+        if stack is not None:
+
+            def alone(b, x0):
+                more = {"x0": x0, "precond": precond, "device": device}
+                return admm(normal, b, priors, **more, **how)
+
+            return _places.each(alone, priors, stack, start).view(b.shape)
     G = [p.transform(tuple(b.shape)) for p in priors]
     # x, the residual of the linear system, and z and u of every prior or their
     # sum; then what the linear solve and the priors take turns to use.
@@ -783,6 +858,18 @@ def admm(
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
+    # A prior looks across the readout, or the duals are asked for: the linear
+    # solves are still a problem of its own for every place (runtime/parts.h).
+    few = None
+    if native and precond is None and all(g is None for g in G):
+        inner = iters * _inner(cg_iters, None)
+        few = _places.plan(normal, [], b, device, inner, 4)
+        if few is None and any(
+            _layout.moved(p, range(b.dim())) is None for p in priors
+        ):
+            few = _places.within(normal, [], b, device or b.device, inner)
+    if few is not None:
+        vectors += 4 * few.size / few.count - 1
     like = b.new_empty(1, device=device).expand(b.shape)
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)
@@ -793,7 +880,7 @@ def admm(
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
     vectors -= sum(parts[:apart])
-    where = {"device": device, "apart": apart}
+    where = {"device": device, "apart": apart, "places": few}
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
@@ -843,12 +930,13 @@ def _run_admm(
     image_only=False,
     device=None,
     apart=0,
+    places=None,
 ):
     """The image, the scaled duals and the last ``rho``; with ``image_only``
     the duals are those before the last step of the priors, which is left out."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
-    if precond is None and not apart:
+    if precond is None and not apart and places is None:
         laid = _layout.plan(normal, priors, b, device, iters * inner["iters"])
         if laid is not None:
             order, moved = laid
@@ -863,7 +951,8 @@ def _run_admm(
                 pairs = zip(u, G, there, strict=True)
                 u = [order.back_split(v, g, h) for v, g, h in pairs]
             return order.back(x), u, rho
-    run, more = _native.admm, {"device": device, "apart": apart}
+    run = _native.admm
+    more = {"device": device, "apart": apart, "places": places}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)
     if not native or _native.library(b, device) is None:

@@ -28,6 +28,7 @@
 
 #include "common/differences.h"
 #include "common/passes.h"
+#include "parts.h"
 
 namespace mrlang_solvers {
 
@@ -162,7 +163,10 @@ struct System {
   int32_t z;              // with a preconditioner, the buffer for its image of the residual
   const Program *inverse; // the preconditioner, near K^-1, or null
   const Grid *grid;       // the differences G of terms rho G^H G, or null
+  const Parts *parts;     // to solve for a few places at a time (parts.h), or null
 };
+
+inline void **buffers_of(const System &K) { return K.normal->buffers; }
 
 /// q = K p but for the last term, the differences and lam: the pass that
 /// follows adds them, the term from the buffer `rest` (negative: there is none).
@@ -214,6 +218,15 @@ template <class V>
 int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t iters,
            int64_t check) {
   void **buffers = K.normal->buffers;
+  if (K.parts) {
+    const int from = started == APART ? 1 : started; // the parts are never in host memory
+    return solve_apart(v, *K.parts, static_cast<cx *>(buffers[CG_X]),
+                       static_cast<cx *>(buffers[CG_R]), n, started != 0, started == READY, tol,
+                       [&](System few, int64_t m, double limit) {
+                         few.rho = K.rho, few.lam = K.lam;
+                         return cg(v, few, m, from, limit, iters, check);
+                       });
+  }
   void *x = buffers[CG_X], *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   int32_t rest;
   auto other = [&] { return rest < 0 ? nullptr : buffers[rest]; };

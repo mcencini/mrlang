@@ -829,6 +829,50 @@ struct Cpu : Passes<Cpu> {
       rolled(in, from, out, into, rank, shape, shift, sign, shape, 0, 0, row);
   }
 
+  /// out = in, arrays of one shape and strides of their own.  Where another axis
+  /// is dense in the one than in the other, eight entries at a time along one of
+  /// them, so that a line of the cache is read, and written, all at once.
+  void carry(const cx *in, const int64_t *from, void *out, const int64_t *into,
+             const int64_t *shape) {
+    flush();
+    constexpr int64_t LINE = 64 / sizeof(cx);
+    // The dense axis of `out` last, that of `in` before it, or one of size one.
+    int order[4] = {0, 1, 2, 3};
+    const auto last = [&](const int64_t *stride, int end) {
+      int least = -1;
+      for (int k = 0; k < end; ++k)
+        if (shape[order[k]] > 1 && (least < 0 || stride[order[k]] < stride[order[least]]))
+          least = k;
+      if (least >= 0)
+        std::rotate(order + least, order + least + 1, order + end);
+    };
+    last(into, 4);
+    if (from[order[3]] != 1)
+      last(from, 3);
+    int64_t n[4], a[4], b[4];
+    for (int k = 0; k < 4; ++k)
+      n[k] = shape[order[k]], a[k] = from[order[k]], b[k] = into[order[k]];
+    cx *const to = static_cast<cx *>(out);
+    const int64_t blocks = (n[3] + LINE - 1) / LINE;
+#pragma omp parallel for num_threads(threads) schedule(static)                                      \
+    if (n[0] * n[1] * n[2] * n[3] > PART)
+    for (int64_t i = 0; i < n[0] * n[1]; ++i) {
+      const cx *x = in + i / n[1] * a[0] + i % n[1] * a[1];
+      cx *y = to + i / n[1] * b[0] + i % n[1] * b[1];
+      if (a[3] == 1 && b[3] == 1) {
+        for (int64_t j = 0; j < n[2]; ++j)
+          std::memcpy(y + j * b[2], x + j * a[2], n[3] * sizeof(cx));
+        continue;
+      }
+      for (int64_t k = 0; k < blocks; ++k) {
+        const int64_t lo = k * LINE, hi = std::min(lo + LINE, n[3]);
+        for (int64_t j = 0; j < n[2]; ++j)
+          for (int64_t l = lo; l < hi; ++l)
+            y[j * b[2] + l * b[3]] = x[j * a[2] + l * a[3]];
+      }
+    }
+  }
+
   /// One row of `roll`: the `row`-th of those with `few` places along each
   /// axis, the first at `lo` along `axis`.
   static void rolled(const void *in, const int64_t *from, void *out, const int64_t *into, int rank,

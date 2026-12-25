@@ -25,6 +25,9 @@
 #include "lines.cuh"
 
 #ifndef __CUDACC__
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <vector>
 #endif
 
@@ -63,6 +66,7 @@ struct Maps {
 
 	const cplx* w;
 	size_t apart;	/* from coil to coil */
+	enum { bytes = 8 };	/* of an entry */
 	MRLANG_DEVICE cplx operator()(size_t c, size_t g) const { return w[c * apart + g]; }
 };
 
@@ -70,6 +74,7 @@ struct PairMaps {
 
 	const __nv_bfloat16* w;
 	size_t apart;	/* in numbers, two to an entry */
+	enum { bytes = 4 };
 	MRLANG_DEVICE cplx operator()(size_t c, size_t g) const { return pair_of(w + c * apart, g); }
 };
 
@@ -598,6 +603,409 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 	return 0;
 }
 
+#elif defined(MRLANG_LINES_LIBRARY)
+
+/* The host as a target of its own.  A thread takes the places that fall on one
+ * set of short lines, over a piece of the readout that its cache holds: the
+ * image is read once and written once, and a coil costs one read of its map,
+ * which is in the cache still on the way back.  A coil at a time the image was
+ * read, and read and written, for every coil: 40 x 270 x 310, 12 coils, 1.6 GB,
+ * against 0.4. */
+#ifndef MRLANG_FOLD_CACHE
+#define MRLANG_FOLD_CACHE (512 * 1024)
+#endif
+
+/* The rows of a map that one piece reads lie pages apart, where a processor does
+ * not read ahead by itself: `ahead` rows on is asked for in time. */
+#ifndef MRLANG_FOLD_AHEAD
+#define MRLANG_FOLD_AHEAD 8
+#endif
+
+inline const void* line_of(const Maps& m, size_t c, size_t g) { return m.w + c * m.apart + g; }
+inline const void* line_of(const PairMaps& m, size_t c, size_t g) { return m.w + c * m.apart + 2 * g; }
+
+inline void ask_for(const void* from, size_t bytes)
+{
+	const uintptr_t end = (uintptr_t)from + bytes;
+
+	for (uintptr_t at = (uintptr_t)from / 64 * 64; at < end; at += 64)
+		__builtin_prefetch((const void*)at, 0, 3);
+}
+
+/* An entry by its two numbers: copied as a whole, clang takes it for one of
+ * eight bytes and does not vectorize the loop around it. */
+inline cplx at(const cplx* p, size_t i)
+{
+	const float* const f = (const float*)p;
+	cplx v;
+
+	v.x = f[2 * i];
+	v.y = f[2 * i + 1];
+	return v;
+}
+
+inline void put(cplx* p, size_t i, cplx v)
+{
+	float* const f = (float*)p;
+
+	f[2 * i] = v.x;
+	f[2 * i + 1] = v.y;
+}
+
+inline cplx at(const Maps& m, size_t c, size_t g) { return at(m.w + c * m.apart, g); }
+inline cplx at(const PairMaps& m, size_t c, size_t g) { return m(c, g); }
+
+/* sum += a map, and back; loops the compiler vectorizes. */
+template <class Map>
+void onto(cplx* __restrict sum, const cplx* __restrict in, const Map map, size_t coil, size_t g, size_t n)
+{
+	MRLANG_APART
+	for (size_t x = 0; x < n; x++)
+		put(sum, x, cadd(at(sum, x), cmul(at(in, x), at(map, coil, g + x))));
+}
+
+template <class Map>
+void back_from(cplx* __restrict out, const cplx* __restrict sum, const Map map, size_t coil, size_t g, size_t n)
+{
+	MRLANG_APART
+	for (size_t x = 0; x < n; x++)
+		put(out, x, cadd(at(out, x), cmulc(at(sum, x), at(map, coil, g + x))));
+}
+
+inline void turned(cplx* __restrict v, const cplx* __restrict from, cplx by, size_t n)
+{
+	MRLANG_APART
+	for (size_t x = 0; x < n; x++)
+		put(v, x, cmul(at(from, x), by));
+}
+
+/* By the weights of neighbours, `step` apart: one for all, or one for each. */
+inline void weighted(cplx* __restrict v, const float* __restrict w, size_t step, size_t n)
+{
+	const float all = w[0];
+
+	if (0 == step)
+		MRLANG_APART
+		for (size_t x = 0; x < n; x++)
+			put(v, x, cscale(at(v, x), all));
+
+	else if (1 == step)
+		MRLANG_APART
+		for (size_t x = 0; x < n; x++)
+			put(v, x, cscale(at(v, x), w[x]));
+
+	else
+		for (size_t x = 0; x < n; x++)
+			put(v, x, cscale(at(v, x), w[x * step]));
+}
+
+/* `sets` times P short lines of n places side by side, along the lines. */
+inline void along_lines(cplx* tile, size_t sets, size_t P, size_t n, bool fwd)
+{
+	const int64_t shape[3] = { (int64_t)sets, (int64_t)P, (int64_t)n };
+	const int64_t strides[3] = { (int64_t)(P * n), (int64_t)n, 1 };
+
+	mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
+}
+
+template <class Map>
+void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size_t n, cplx* room, size_t* place, cplx* phases)
+{
+	const size_t B = f.second.many, M = f.first.many, P = f.P, L = f.along;
+	cplx *const in = room, *const out = in + B * M * P * n, *const tile = out + B * M * P * n, *const joined = tile + B * P * n;
+
+	for (size_t b = 0, k = 0; b < B; b++)
+		for (size_t m = 0; m < M; m++)
+			for (size_t j = 0; j < P; j++, k++) {
+
+				place[k] = fallen(f, b, m, row, j, &phases[k]) * f.nx + x0;
+				turned(in + k * n, f.src + place[k], phases[k], n);
+			}
+
+	memset((void*)out, 0, sizeof(cplx) * B * M * P * n);
+
+	auto turn = [&](size_t b, size_t e) {
+
+		const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * P + (L ? (size_t)row * P : (size_t)row)) + (1 - L)];
+		return f.second.phases[L ? other * P + e : e * f.N[1] + other];
+	};
+
+	for (size_t coil = 0; coil < f.coils; coil++) {
+
+		memset((void*)tile, 0, sizeof(cplx) * B * P * n);
+
+		for (size_t b = 0, k = 0; b < B; b++)
+			for (size_t m = 0; m < M; m++)
+				for (size_t j = 0; j < P; j++, k++) {
+
+					const size_t next = k + MRLANG_FOLD_AHEAD, all = B * M * P;
+
+					if (MRLANG_FOLD_AHEAD && ((next < all) || (coil + 1 < f.coils)))
+						ask_for(line_of(map, coil + next / all, place[next % all]), n * map.bytes);
+
+					onto(tile + (b * P + j) * n, in + k * n, map, coil, place[k], n);
+				}
+
+		if (f.transformed)
+			along_lines(tile, B, P, n, true);
+
+		for (size_t e = 0; e < P; e++) {
+
+			cplx* line = tile + e * n;
+
+			if (B > 1) {
+
+				memset((void*)joined, 0, sizeof(cplx) * n);
+
+				for (size_t b = 0; b < B; b++) {
+
+					const cplx by = turn(b, e);
+					const cplx* const from = tile + (b * P + e) * n;
+
+					MRLANG_APART
+					for (size_t x = 0; x < n; x++)
+						put(joined, x, cadd(at(joined, x), cmul(at(from, x), by)));
+				}
+
+				line = joined;
+			}
+
+			if (nullptr != f.weights) {
+
+				const float* const w = f.weights + (L ? row : e) * f.apart[0] + (L ? e : row) * f.apart[1] + x0 * f.apart[2];
+
+				weighted(line, w, f.apart[2], n);
+			}
+
+			for (size_t b = 0; (B > 1) && (b < B); b++) {
+
+				cplx by = turn(b, e);
+				by.y = -by.y;
+				turned(tile + (b * P + e) * n, joined, by, n);
+			}
+		}
+
+		if (f.transformed)
+			along_lines(tile, B, P, n, false);
+
+		for (size_t b = 0, k = 0; b < B; b++)
+			for (size_t m = 0; m < M; m++)
+				for (size_t j = 0; j < P; j++, k++)
+					back_from(out + k * n, tile + (b * P + j) * n, map, coil, place[k], n);
+	}
+
+	/* The solver's sum (`Last`) is not asked of the host's kernels: ends_for. */
+	for (size_t k = 0; k < B * M * P; k++) {
+
+		cplx* const __restrict to = f.dst + place[k];
+		const cplx* const __restrict from = out + k * n;
+		const cplx by = phases[k];
+		const float scale = f.scale;
+		const bool adds = f.adds;
+
+		MRLANG_APART
+		for (size_t x = 0; x < n; x++) {
+
+			const cplx v = cscale(cmulc(at(from, x), by), scale);
+			put(to, x, adds ? cadd(v, at(to, x)) : v);
+		}
+	}
+}
+
+template <class Map>
+int folded_host(const Folded& f, const Map& map)
+{
+	const size_t places = (size_t)f.second.many * f.first.many * f.P;
+	size_t n = MRLANG_FOLD_CACHE / (3 * sizeof(cplx) * places) / 8 * 8;
+
+	n = (n < 16) ? 16 : n;
+	n = (n < f.nx) ? n : f.nx;
+
+	/* With few pieces none of the threads waits for the last ones: 5 of them
+	 * on 4 threads take as long as 8 (5 x 136 x 156). */
+	const size_t threads = (size_t)mrlang_max_threads();
+	const size_t all = (f.nx + n - 1) / n * f.rows, even = all / threads * threads;
+
+	if ((all > threads) && (all < 4 * threads) && (0 == even % f.rows))
+		n = (f.nx * f.rows + even - 1) / even;
+
+	const size_t pieces = (f.nx + n - 1) / n, tasks = pieces * f.rows;
+
+	over_threads(tasks, [&](size_t begin, size_t end) {
+
+		std::vector<size_t> place(places);
+		std::vector<cplx> phases(places);
+		cplx* const room = (cplx*)malloc(sizeof(cplx) * n * (2 * places + (size_t)f.second.many * f.P + 1));
+
+		for (size_t t = begin; t < end; t++) {
+
+			const size_t x0 = (t % pieces) * n;
+
+			folded_piece(f, map, (unsigned)(t / pieces), x0, (f.nx - x0 < n) ? f.nx - x0 : n, room, place.data(), phases.data());
+		}
+
+		free(room);
+	});
+
+	return 0;
+}
+
+/* What falls where in a plane, for all places along the readout alike. */
+struct Run {
+
+	size_t t, g, n;	/* from place t of the short lines on, place g of the image */
+};
+
+struct Falls {
+
+	std::vector<Run> runs;
+	std::vector<cplx> phases, turns;	/* of the image, and of the second fold */
+	size_t each;	/* places of the short grid */
+
+	explicit Falls(const Folded& f) : phases(f.N[0] * f.N[1]), each((size_t)f.rows * f.P)
+	{
+		const size_t B = f.second.many, L = f.along;
+
+		for (size_t b = 0; b < B; b++)
+			for (size_t m = 0; m < f.first.many; m++)
+				for (size_t t = 0; t < each; t++) {
+
+					const unsigned row = (unsigned)(L ? t / f.P : t % f.rows), j = (unsigned)(L ? t % f.P : t / f.rows);
+					cplx phase;
+					const size_t g = fallen(f, (unsigned)b, (unsigned)m, row, j, &phase);
+
+					phases[g] = phase;
+
+					if ((t > 0) && (runs.back().g + runs.back().n == g))
+						runs.back().n++;
+					else
+						runs.push_back(Run{ b * each + t, g, 1 });
+				}
+
+		if (1 == B)
+			return;
+
+		turns.resize(B * each);
+
+		for (size_t b = 0; b < B; b++)
+			for (size_t t = 0; t < each; t++) {
+
+				const size_t row = L ? t / f.P : t % f.rows, e = L ? t % f.P : t / f.rows;
+				const size_t other = (size_t)f.second.to[2 * (b * each + (L ? row * f.P : row)) + (1 - L)];
+
+				turns[b * each + t] = f.second.phases[L ? other * f.P + e : e * f.N[1] + other];
+			}
+	}
+};
+
+/* One place along the readout, whose plane, short lines and maps of a coil a
+ * core's cache holds from the first step to the last. */
+template <class Map>
+void folded_plane(const Folded& f, const Falls& falls, const Map& map, cplx* room)
+{
+	const size_t B = f.second.many, S = falls.each, plane = f.N[0] * f.N[1];
+	cplx *const in = room, *const out = in + plane, *const tile = out + plane, *const joined = tile + B * S;
+	const cplx* const __restrict phases = falls.phases.data();
+	const cplx* const __restrict src = f.src;
+
+	MRLANG_APART
+	for (size_t g = 0; g < plane; g++)
+		put(in, g, cmul(at(src, g), at(phases, g)));
+
+	memset((void*)out, 0, sizeof(cplx) * plane);
+
+	const int64_t shape[3] = { (int64_t)B, (int64_t)f.P, (int64_t)f.rows };
+	const int64_t strides[3] = { (int64_t)S, f.along ? 1 : (int64_t)f.rows, f.along ? (int64_t)f.P : 1 };
+
+	for (size_t coil = 0; coil < f.coils; coil++) {
+
+		memset((void*)tile, 0, sizeof(cplx) * B * S);
+
+		for (const Run& r : falls.runs)
+			onto(tile + r.t, in + r.g, map, coil, r.g, r.n);
+
+		if (f.transformed)
+			mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 2, 1, 1.0, 1);
+
+		cplx* __restrict line = tile;
+
+		if (B > 1) {
+
+			memset((void*)joined, 0, sizeof(cplx) * S);
+
+			for (size_t b = 0; b < B; b++)
+				onto(joined, tile + b * S, Maps{ falls.turns.data(), S }, b, 0, S);
+
+			line = joined;
+		}
+
+		if (nullptr != f.weights) {
+
+			const size_t inner = f.along ? f.P : f.rows, step = f.apart[1];
+
+			for (size_t t = 0; t < S; t += inner)
+				weighted(line + t, f.weights + t / inner * f.apart[0], step, inner);
+		}
+
+		for (size_t b = 0; (B > 1) && (b < B); b++) {
+
+			cplx* const __restrict to = tile + b * S;
+			const cplx* const __restrict turn = falls.turns.data() + b * S;
+
+			MRLANG_APART
+			for (size_t t = 0; t < S; t++)
+				put(to, t, cmulc(at(joined, t), at(turn, t)));
+		}
+
+		if (f.transformed)
+			mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 2, 0, 1.0, 1);
+
+		for (const Run& r : falls.runs)
+			back_from(out + r.g, tile + r.t, map, coil, r.g, r.n);
+	}
+
+	cplx* const __restrict to = f.dst;
+	const float scale = f.scale;
+	const bool adds = f.adds;
+
+	MRLANG_APART
+	for (size_t g = 0; g < plane; g++) {
+
+		const cplx v = cscale(cmulc(at(out, g), at(phases, g)), scale);
+		put(to, g, adds ? cadd(v, at(to, g)) : v);
+	}
+}
+
+inline Maps from_place(const Maps& m, size_t g) { return Maps{ m.w + g, m.apart }; }
+inline PairMaps from_place(const PairMaps& m, size_t g) { return PairMaps{ m.w + 2 * g, m.apart }; }
+
+/* The places along the readout in front of the plane (`_layout.Flat`): every
+ * thread takes some of them. */
+template <class Map>
+int fold_planes(const Folded& f, size_t places, const Map& map)
+{
+	const size_t plane = f.N[0] * f.N[1];
+	const Falls falls(f);
+
+	over_threads(places, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> room(2 * plane + (f.second.many + 1) * falls.each);
+
+		for (size_t at = begin; at < end; at++) {
+
+			Folded one = f;
+
+			one.src += at * plane;
+			one.dst += at * plane;
+			folded_plane(one, falls, from_place(map, at * plane), room.data());
+		}
+	});
+
+	return 0;
+}
+
+inline int fold_normal(const Folded& f, const Maps& maps) { return folded_host(f, maps); }
+inline int fold_normal(const Folded& f, const PairMaps& maps) { return folded_host(f, maps); }
 #else
 
 /* A block as one thread that has every place.  The tests also give each place its
@@ -684,7 +1092,13 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 /* The kernels, one for each number of sets and places: compiled once
  * (fold.cu), whatever the number of forms that call them.  0: done; 1: not one
  * of these, nothing written; 4: the card refused the launch. */
+#ifndef MRLANG_LINES_LIBRARY
 int fold_normal(const Folded& f, const Maps& maps);
 int fold_normal(const Folded& f, const PairMaps& maps);
+
+/* The places in front of the plane: a processor's kernel only. */
+template <class Map>
+int fold_planes(const Folded&, size_t, const Map&) { return 1; }
+#endif
 
 } // namespace mrlang_lines

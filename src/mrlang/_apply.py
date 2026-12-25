@@ -182,8 +182,9 @@ def _plan(
 
         order = list(reversed(factors))  # in order of application
         # A coil-map product next to the NUFFT joins it where the library can
-        # apply the maps inside its own passes (cuFINUFFT).
-        if dtype == torch.complex64 and device.type == "cuda":
+        # apply the maps inside its own passes (cuFINUFFT), or where a coil image
+        # at a time can lie between the two (FINUFFT).
+        if dtype == torch.complex64 and device.type in ("cuda", "cpu"):
             from ._nufft import _SenseNUFFT
 
             i = 0
@@ -466,7 +467,7 @@ def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
 
 def _adding_plan(op: LinearOperator, x: torch.Tensor) -> Plan | None:
     """The plan of ``op`` if its last step is a library's that adds to what is
-    there by itself (cuFINUFFT with coil maps)."""
+    there by itself (a NUFFT with coil maps)."""
     if x.dtype != torch.complex64:
         return None
     op = _lattice.stand_in(op, x.device, torch.complex64)

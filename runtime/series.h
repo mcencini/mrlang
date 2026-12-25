@@ -9,6 +9,18 @@
 // model.c, src/moba/moba.c, by a chain of generic operators), in one pass over
 // the voxels.  w is real in half precision, as the solvers keep it where a
 // signal is real, or complex.
+//
+// Where every image has few samples (a spoke of its own), the encodings are here
+// too.  The usual ways take a transform of a doubled grid there and one back for
+// each image, or read a function of that size.  Instead: a gridded transform
+// along the columns only, and along the rows the plain sum over the samples,
+//
+//   d[t, c, j] = sum_x exp(-2 pi i across[t, j] x) sum_q taps[t, j, q]
+//                Y[t, c, first[t, j] + q, x],   Y: roll[y] u[c, t, y, x] along y
+//
+// which costs (columns x samples) and not (columns x rows), but holds nothing
+// between the way there and the way back other than the samples.  The kernel's
+// values and the correction for them (FINUFFT's kernel) are tables of the caller.
 
 #pragma once
 
@@ -30,6 +42,18 @@ struct Problem {
   double factor; // of what is gathered
   int64_t maps, coils, frames, voxels;
   int32_t real, gather; // whether w is bfloat16, and the direction
+};
+
+struct Samples {
+  Problem p;           // `factor`, `gather` are not read
+  const float *taps;   // (frames, samples, width)
+  const int32_t *first; // (frames, samples), of the width's places on the fine grid
+  const float *across; // (frames, samples), turns from a column to the next
+  const float *energy; // (frames, samples): of the samples before the way back, or null
+  const float *roll;   // (rows)
+  const cx *turns;     // (grid): exp(-2 pi i k / grid)
+  int64_t samples, width, rows, columns, grid;
+  int32_t there, back; // which halves; the samples are (frames, coils, samples)
 };
 
 struct Half { // bfloat16

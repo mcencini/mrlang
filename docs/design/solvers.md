@@ -184,8 +184,33 @@ half as many with ADMM and total variation, for ten more states of memory.
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
 gives them up to 200 CG steps and a tolerance ten times below its own, but not below
-what the numbers can hold. Where the step is one list, `v` is iterated in C++ too, as
-the transposed list again and again (`Step::adjoint` in `runtime/common/list.h`).
+what the numbers can hold.
+
+What makes a whole run lean and fast:
+
+- **The gradient is a sum of ever smaller parts** (`_summed`). The transposed step is
+  linear, so it is applied to what the last step added, not to all of `v`. A linear
+  solve then needs fewer digits each time, relative to its right side, and no older
+  `v` is kept to compare with. Where the step is one list, without a network, the sum
+  is made in C++, by the transposed list again and again (`Step::adjoint` in
+  `runtime/common/list.h`): each turn sets the tolerance of the next one's solve.
+- **Only the last pass makes the gradients of weights.** The others ask for those of
+  the state alone. PyTorch does not tell a function written in Python which gradients
+  are asked for this time, so `_autograd.images_only` does.
+- **ADMM says itself how far a step went** (`moved` on the tape). All its state follows
+  from `z + u`, which moves by `alpha (image - z)`, and both are at hand within the
+  step. So no state is kept to compare with, and a step works in the arrays of the
+  last one, as in `mr.Unrolled`. It stops when `z + u` moves by less than `tol` of its
+  norm; other blocks and `anderson` compare all arrays of two states. In C++ the two
+  norms are numbers of the list (`Step::measure`).
+- **ADMM's state is `w = z + u` alone, also of a network** (`ADMMBlock.settled`). A step
+  then begins with the network, `z = D(w)` and `u = w - z`, and ends with the new `w`:
+  the same fixed point with the same work. The sum `v` and its last part are one image
+  each then, not two, and the gradient's list runs half as often.
+- **The recorded step is held by its place in PyTorch's graph**, not by its arrays.
+
+With a UNet at 96^3, rank 4, on the CPU the peak above operator and data went from 12.7
+to 9.7 images in the forward run and from 19.8 to 11.8 in the backward one.
 
 A prior's random shifts are left out, as there is no fixed point with them.
 
@@ -293,6 +318,26 @@ all, before halves too: a reduction over an array in the loop, and loops over th
 GCC did not unroll in time (`entries` in `runtime/cpu/solvers.cpp`, `MRLANG_UNROLL`). 96^3,
 4 cores: the last step of a generalized split 9.9 to 5.2 ms, a sweep over its field 10.4 to
 7.8 ms.
+
+### A stack of images
+
+The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior
+looks from one image to the next, every image is a problem of its own (`_places.images`): one after the
+other, in the working memory of one, and if the solve goes a few places at a time, the coil maps of these
+places are brought once for all images. A prior along the stack (`joint_axes=(0,)`, differences over
+time) keeps it one problem, as do a monitor, residuals and, in ADMM, a derivative.
+
+12 coils, 40 x 270 x 310, 3 x 2 with partial Fourier 6/8, 4 frames, 4 cores, ms a frame and MiB beside the
+answer, as one problem and one by one:
+
+| | as one | one by one |
+|---|---|---|
+| `cg`, 10 iterations (one by one before too, maps brought for every frame) | 468, 53 | 387, 27 |
+| `fista`, L1, 10 iterations | 678, 359 | 427, 24 |
+| `admm`, total variation, 4 x 5 iterations | 1456, 665 | 688, 29 |
+
+FISTA and ADMM keep what a derivative needs only if one can be asked for (`_reaches`), and not whenever
+PyTorch records, which is its default.
 
 ### Total generalized variation
 

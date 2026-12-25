@@ -84,7 +84,7 @@ class _Same:
     end: object = None  # the state behind them, but for the arrays
 
 
-def _described(block, state, normal, count: int, arrays: Arrays) -> list[_Same]:
+def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list[_Same]:
     shapes = [t.shape for t in arrays.of(state)]
     found: list[_Same] = []
     # A step that is the same map as the last, of a state with the same settings.
@@ -93,6 +93,7 @@ def _described(block, state, normal, count: int, arrays: Arrays) -> list[_Same]:
     tuned = getattr(getattr(state, "linear", None), "precond", None) is not None
     for k in range(count):
         t = _tape.Turn(normal, state.b, state.plans, shapes)
+        t.far = [] if tested else None  # by the step's own measure, if it has one
         before = arrays.put(state, t.state)
         made = block(k).iterate(t, before)
         if "k" not in made and hasattr(state, "k"):
@@ -143,7 +144,7 @@ def run(block, state, normal, count: int, *, theirs=(), still: float = 0.0):
     arrays, done = Arrays(state), 0
     with torch.no_grad():
         try:
-            steps = _described(block, state, normal, count, arrays)
+            steps = _described(block, state, normal, count, arrays, still > 0)
         except _tape.Interrupted:
             return nothing
         given = (state.b, *theirs)

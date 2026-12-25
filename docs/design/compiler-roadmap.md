@@ -727,8 +727,10 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    Stacks of stars and spirals go slice by slice in the same way, with a basis
    too (`_encodings._stacked`): one 2-D function for all slices, no transform
    along kz.
-10. Next: the same for items (slices, frames) and for coil kernels, networks as
-   pieces, blocks of unrolled networks.
+   Where a prior or a network does look across the readout, the linear solves
+   inside ADMM, its unrolled steps and their gradients still go a few places at
+   a time (`runtime/parts.h`, whole-step.md).
+10. Next: the same for items (slices, frames).
 
 30 products, 4 cores, two runs each; a wavelet or differences in the plane:
 
@@ -754,7 +756,7 @@ On an A40, 256^3, 8 coils, ms an iteration and MiB beside the data, in parts of
 | CG, 4 contrasts, data in host memory | 163.3, 2048 | 149.5, 1026 |
 
 A stack of stars with a basis, 64 x 192^2, rank 4, 6 coils, 4 cores
-(`bench/stack.py`, not run on a card yet):
+(`bench/stack.py`):
 
 | normal operator | setup: s, MiB | CG iteration: ms, MiB |
 |---|---|---|
@@ -762,6 +764,20 @@ A stack of stars with a basis, 64 x 192^2, rank 4, 6 coils, 4 cores
 | one 2-D function for all slices | 0.9, 282 | 494, 504 |
 | the same, slices taken apart (default) | 1.0, 282 | 439, 205 |
 | the same, 4 slices at a time | 1.1, 282 | 522, 104 |
+
+The same on an A40, CG iteration in ms and MiB:
+
+| | 64 x 192^2 | 128 x 256^2 |
+|---|---|---|
+| one 3-D function | 29.3, 288 | 96.0, 1024 |
+| one 2-D function for all slices | 50.1, 504 | 140.0, 1792 |
+| 16 slices at a time | 49.2, 208 | 135.7, 496 |
+| 4 slices at a time | 49.6, 106 | 136.9, 316 |
+
+The slices need less arithmetic and lost all the same: every slice, coil and
+coefficient was a launch of its own, 3456 a product.  Since then the generated
+kernels take many flat images in one launch (`MRLANG_LINES_MANY` in lines.cuh),
+some 70 a product here; not timed yet.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
@@ -1038,6 +1054,39 @@ card's kernels do not need to (bartorch shares it within a pair). To do
 next: the cost model's choice of the number of units from memory and the
 transfer term, and the same schedule as the default where the acceptance
 rule allows.
+
+### Interleaved parts of one axis: tried, left out (2026-12-25)
+
+Four units by the parity of two axes transform along the first axis twice as often as
+they need to. The frequencies of the first axis alone can be dealt out to K units
+instead: unit r takes k = K q + r of the 2 n frequencies. Then
+
+    X[K q + r] = sum_j (x[j] exp(-2 pi i j r / 2n)) exp(-2 pi i j q / (2n / K)),
+
+a transform of 2n/K places of the image under a ramp, which wraps around where that is
+shorter than the image: the first step of a transform decimated in frequency. It was
+built (`mri.pad {corner, wrap}`, line kernels that add up as they load; commits 3703273
+and d02bb86) and gave the same numbers. On an A40, 256^3, rank 4, 8 coils, all with
+cuFFTDx, a normal alone:
+
+| units | slots | ms | held, MiB |
+|---|---|---|---|
+| all on the card | | 281 | 3749 |
+| two by parity | 2 | 317 | 3777 |
+| two by parity | 1 | 372 | 2497 |
+| four interleaved | 2 | 417 | 2497 |
+| pairs | 2 | 474 | 2341 |
+| four interleaved | 1 | 497 | 1857 |
+| pairs | 1 | 521 | 1701 |
+| eight interleaved, our own transform | 1 | 807 | 1537 |
+
+At equal memory two units by parity are faster, and against the pairs one slot is 5 %
+faster for 156 MiB more. That does not pay for seven more kernel forms, so what stayed
+is cuFFTDx for the two units by parity (558 to 372 ms).
+
+The function made a unit at a time differs by 1.6e-3 from the one made on the doubled
+grid, with every number of units: its NUFFT has another grid along the split axis, and
+the tolerance is about that.
 
 ### RTX 4060, 2026-12-23: our transform against cuFFTDx
 

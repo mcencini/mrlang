@@ -69,9 +69,9 @@ struct Layer {
   int64_t iters, check;
   // The list again and again, `turns` times: `next` puts what a turn returns where
   // the following one reads it, and sets that one's coefficients.  It ends when the
-  // arrays move by less than `still` of their norm, for a positive `still`.
+  // arrays `moved` do so by less than `still` of their norm, or when `next` says so.
   int64_t turns; // 0 is once, without `next`
-  void (*next)(void *context, int64_t turn);
+  bool (*next)(void *context, int64_t turn);
   void *context;
   double still;
   const Moved *moved;
