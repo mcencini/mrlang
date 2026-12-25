@@ -4,6 +4,9 @@
 #include "lines.cuh"
 #include "twiddles.h"
 
+#include <cstdlib>
+#include <cstring>
+
 #ifdef __CUDACC__
 #include <algorithm>
 #include <deque>
@@ -121,6 +124,13 @@ mrlang_limits limits(void)
 		cudaGetLastError();	/* 0.0: as the oldest */
 
 	return c.limits = mrlang_limits_of(major, minor);
+}
+
+bool planes_wanted(void)
+{
+	static const char* const said = getenv("MRLANG_PLANES");
+
+	return (nullptr == said) || (0 != strcmp(said, "0"));
 }
 
 /* What the caller is to hear (mrlang_lines_news): of a launch that nobody has asked

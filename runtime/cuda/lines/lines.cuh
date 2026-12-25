@@ -506,12 +506,10 @@ MRLANG_DEVICE void ahead(unsigned rows, unsigned width, unsigned tid, unsigned n
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
  * transform, write the first `n_out` -- `op.store(g, v)`. */
 template <class Op, class L>
-MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op& op, bool fwd, unsigned T, cplx* smem,
-		size_t bx, size_t by, unsigned tid, unsigned nthreads, size_t before = 0)
+MRLANG_DEVICE double strided_tile(const Geom& m, L l, const Op& op, bool fwd, unsigned T, cplx* tile, Roots turns,
+		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_across(T);
-	const Roots turns{ smem };
-	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const size_t x0 = bx * T;
 	const size_t in = x0 + by * m.O_in;
@@ -522,7 +520,6 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 	const unsigned filled = (m.n_in < l.P) ? m.n_in : l.P;
 
 	double sum = 0.;
-	const size_t block = before + bx + by * ((m.nx + T - 1) / T);
 
 	ahead(filled, T, tid, nthreads, [&](unsigned j, unsigned c) {
 
@@ -559,7 +556,17 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
 
-	total_at(op, sum, smem, block, tid, nthreads, 0);
+	return sum;
+}
+
+template <class Op, class L>
+MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op& op, bool fwd, unsigned T, cplx* smem,
+		size_t bx, size_t by, unsigned tid, unsigned nthreads, size_t before = 0)
+{
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const double sum = strided_tile(m, l, op, fwd, T, tile, Roots{ smem }, bx, by, tid, nthreads);
+
+	total_at(op, sum, smem, before + bx + by * ((m.nx + T - 1) / T), tid, nthreads, 0);
 }
 
 /* A transform alone along the innermost axis: T rows of P to a block,
@@ -607,13 +614,11 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
  * with g its place in the natural order of all axes, transformed back, and
  * the first `nx` written where they were read. */
 template <class Op, class L>
-MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, const cplx* table, const Op& op,
-		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
+MRLANG_DEVICE void inner_tile(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, const Op& op,
+		unsigned T, cplx* tile, Roots turns, size_t bx, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_along(l.P, T);
-	const Roots turns{ smem };
 	const unsigned P = l.P;
-	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
@@ -640,6 +645,15 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
 		if (bx * T + w.row < rows)
 			B[(bx * T + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
+}
+
+template <class Op, class L>
+MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, const cplx* table, const Op& op,
+		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
+{
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+
+	inner_tile(B, rows, nx, l, outer, op, T, tile, Roots{ smem }, bx, tid, nthreads);
 }
 
 /* One line that is the whole of the data (a transform along one axis):
@@ -2439,3 +2453,5 @@ inline unsigned& query(void)
 #endif
 
 } // namespace mrlang_lines
+
+#include "plane.cuh"
