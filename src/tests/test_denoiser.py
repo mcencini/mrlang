@@ -1116,3 +1116,30 @@ def test_freed_memory_goes_back_to_the_system():
         last = pieces()
     assert resident() - before < 16 << 20
     assert last[0] == 1
+
+
+def test_a_gradient_takes_what_there_is_by_then(monkeypatch):
+    """Patches together were chosen in the forward call; a card may be fuller after."""
+    from mrlang import _denoiser
+
+    D = mr.Denoiser(nn.Conv2d(2, 2, 3, padding=1), 4, spatial=2, device="cpu", seed=3)
+    D.randshift, seen, back = False, [], _denoiser._Job._back
+    x = cplx(8, 8, seed=12).requires_grad_()
+
+    def watched(self, net, units, *rest):
+        seen.append(len(units))
+        return back(self, net, units, *rest)
+
+    monkeypatch.setattr(_denoiser._Job, "_back", watched)
+    at_once = [4]
+    monkeypatch.setattr(
+        _denoiser._Job, "_recorded_at_once", lambda self, first, more: at_once[0]
+    )
+    grads = []
+    for later in (4, 1):
+        at_once[0] = 4
+        y = D(x)
+        at_once[0] = later
+        grads.append(torch.autograd.grad(y.abs().square().sum(), x)[0])
+    assert seen == [4, 1, 1, 1, 1]
+    assert (grads[0] - grads[1]).norm() < 1e-5 * grads[0].norm()

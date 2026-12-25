@@ -1200,8 +1200,12 @@ class _Job:
         there = {id(unit) for units, _ in self.graphs for unit in units}
         todo = [unit for unit in self._full() if id(unit) not in there]
         passes = [(units, made, set()) for units, made in self.graphs]
-        passes += [(units, None, set()) for units in _groups(todo, self.together)]
         self.graphs = []
+        if self.together > 1:  # what there is now, not when the image was made
+            kept, inside, more = self._kept(self._full()[0])
+            again = self._recorded_at_once(inside + kept, more)
+            self.together = min(self.together, again)
+        passes += [(units, None, set()) for units in _groups(todo, self.together)]
         while passes:
             units, kept, summed = passes.pop(0)
             try:
