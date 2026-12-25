@@ -16,6 +16,13 @@ from test_algebra import DEVICES, cplx, matrix, rel
 
 
 @pytest.fixture(autouse=True)
+def single_precision(request, monkeypatch):
+    """What these compare to a loop in Python is held as that holds it."""
+    if "halves" not in request.node.name:
+        monkeypatch.setenv("MRLANG_HALVES", "0")
+
+
+@pytest.fixture(autouse=True)
 def _built():
     if solver_library("cpu") is None:
         pytest.skip("the module is not built: tools/build_modules.py")

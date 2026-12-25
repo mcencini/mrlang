@@ -351,6 +351,22 @@ def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
   }];
 }
 
+def MRI_ItemsOp : MRI_Op<"items", [Pure]> {
+  let summary = "A product that never joins the entries along an axis.";
+  let description = [{
+    The composition of `factors`, none of which reads one entry along `axis` of
+    the image for another: frames, phases or contrasts, each with weights of its
+    own where they have that axis.  Every one of them is an operator by itself.
+    The factors in between may have axes in front of the image's, so that `axis`
+    is found counting from the last.
+  }];
+  let arguments = (ins Variadic<MRI_LinopType>:$factors, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $factors `along` $axis attr-dict `:` type($factors) `as` type($result)
+  }];
+}
+
 def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {
   let summary = "Weights made once: |w|^2 summed over the leading axes.";
   let description = [{
