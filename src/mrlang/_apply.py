@@ -171,6 +171,8 @@ def _plan(
         def flush() -> None:
             if run:
                 sub = run[0] if len(run) == 1 else _compose(list(reversed(run)))
+                if len(run) > 1 and op.__dict__.get("_whole"):
+                    sub.__dict__["_whole"] = True  # nor is part of a slab split
                 steps.extend(_plan(sub, device, dtype).steps)
                 run.clear()
 

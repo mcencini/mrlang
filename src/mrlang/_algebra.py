@@ -236,7 +236,7 @@ class _Block(LinearOperator):
         """A sum whose terms all make the leading axis (segments over the coils),
         or all sum it away, does so an entry at a time: a slab of the sum is the
         sum of the terms' slabs.  Of other sums the terms go in slabs."""
-        from ._stream import _restrict, _unsliced
+        from ._stream import _product, _restrict, _unsliced
 
         if self.iaxis is not None or self.oaxis is not None:
             return None
@@ -268,11 +268,8 @@ class _Block(LinearOperator):
                 for part in (part for _, parts in sums for part in parts):
                     part(n, take)
                 return self
-            made = [
-                (a, _product([part(n, take) for part in reversed(parts)]))
-                for a, parts in sums
-            ]
-            return _Block(made)
+            slabs = [(a, [part(n, take) for part in parts]) for a, parts in sums]
+            return _Block([(a, _product(factors)) for a, factors in slabs])
 
         return not present, build
 
