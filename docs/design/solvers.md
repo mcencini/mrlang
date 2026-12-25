@@ -896,6 +896,47 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
+### Shorter steps
+
+`search=True`, in `gauss_newton`, `irgnm` and `IRGNMBlock`, tries the full step first and
+shortens it along the same direction as long as the cost has not fallen enough (Armijo).
+The next length is the minimum of the parabola through what is known, between a tenth and
+half of the last, up to five times. The rule is `Backtrack` in `runtime/common/search.h`:
+it sees numbers only, so the value can be a misfit or any loss. In `gauss_newton` it comes
+before the damping, which then grows only if no length is good. In `irgnm`, where every
+step has an `alpha` of its own, the cost is the one with that `alpha`; BART takes every
+step in full.
+
+It is off by default. Full steps that are good enough cost nothing more, since the model is
+evaluated there for the next step anyway, except after the last step of `irgnm`. Memory:
+one more array of unknowns in `irgnm`. A series with a transform per image is held as
+images then, not one image at a time, because the misfit needs them. With `prior=` or
+`inner=` there is no search yet: the cost would need the value of the prior.
+
+What it gains depends on the problem. Image and coils together (`nlinv`'s model, 48 x 48, 6
+coils, every second line and 12 at the centre, 1 % noise), error after 6, 8 and 10 steps:
+
+| `cg_tol`, `redu` | Full steps | With the search |
+|---|---|---|
+| 0.1, 2 (BART) | 27, 13, 6.7 % | 19, 10, 6.6 % |
+| 0.1, 3 | 14, 6.5, 4.6 % | 13, 9.0, 5.8 % |
+| 0.01, 2 | 413, 70, 14 % | 17, 9.9, 6.5 % |
+| 0, 2 | 1052, 984, 302 % | 17, 9.9, 6.5 % |
+
+There full steps rely on linear solves that stop early; one solved to its end sets the image
+to zero, because `alpha` pulls it there while the coils are still zero. A
+Look-Locker fit started five times off had its misfit jump up a hundredfold and come back;
+the search removes the jumps and ends at the same error. Fingerprinting without an
+encoding, 14 steps of `gauss_newton` with its default damping: from T1 and T2 far off
+4.7 to 3.6 % and 99 to 97 % off; with `damping=1e-4` 9.7 to 6.1 % and 101
+to 55 %, but 27 to 45 % from an amplitude twenty times too small. One length serves all
+voxels, so a few bad ones can hold up the rest: `mr.varpro`, where every voxel has a
+damping of its own, is the better start.
+
+Not everywhere: `cg` knows its step, `fista` and `admm` have the largest eigenvalue of a
+linear encoding from a few products, once for all, and images solved apart would take
+different steps. `nmapg` has a search of its own, with the rule of its authors.
+
 ### Voxel by voxel
 
 `mr.varpro` fits every voxel on its own, with the amplitude in closed form and a damping
@@ -964,8 +1005,8 @@ largest eigenvalue:
 | 64 spokes, `admm`, wavelet, the same | 517 (9) | 144 (9) |
 | 16 spiral arms, the same | 424 (8) | 94 (7) |
 
-`mr.ADMMBlock` takes 2 inner steps by default with a preconditioner instead of 10, for
-the same image in every iteration; `mr.admm` ends them by the rule below. It holds 4 bytes
+`mr.ADMMBlock` takes 2 inner steps by default with a preconditioner that is given to it
+instead of 10, for the same image in every iteration; `mr.admm` ends them by the rule below. It holds 4 bytes
 per voxel (`4 K (K + 1) / 2` with `K` coefficients and a real basis, 8 for a complex
 one), and as much again during a solve where `rho` may change. The preconditioned
 residual takes the place of the product `K p`, which nobody reads by then.
@@ -988,6 +1029,45 @@ smaller ones, and where the preconditioner would take more than an eighth of the
 memory. It serves one system, so its inverse is written over it: half the memory of one
 that is kept. `precond=None` turns it off. `mr.cg` makes none: where the system is
 singular the solution it finds would be another one.
+
+In 3-D `A^H A` can be a NUFFT and its adjoint instead of a convolution, on an A40 for
+six coils at 192³ without a basis. The circulant is made from its answers to a few voxels
+all the same (64³, 4 coils, 20 iterations on four CPU cores: 6.9 to 2.7 s). On the A40
+(6f0edcd, `bench/preconditioned.py 192`, before that was so) such data had none: 9.9 s for
+30 iterations. With three coefficients, 192³ and 6 coils:
+
+| A40 | 10 iterations | 30 iterations | Peak |
+|---|---|---|---|
+| with the circulant | 5.3 s, 4.12 % off | 10.9 s, 1.90 % | 1284 MiB |
+| without | 9.7 s, 4.87 % | 31.5 s, 2.11 % | 1054 MiB |
+
+Inner solves that stop at a tenth, same card, 192³ and 8 coils, an iteration: total
+variation 155 to 109 ms (312 MiB), generalized 162 to 118 ms (636 MiB).
+
+`mr.ADMMBlock` makes the circulant itself too (`precond="auto"`), by the same rule, so
+unrolled networks off the grid have it in training as well. Its `rho` is learned and may
+differ between the layers. So the part that knows no `rho` is made once and stays with
+`A.N`, and the inverse has storage of its own, one for the whole network, which is written
+anew wherever `rho` changes, on the way back too. That is twice the memory of `mr.admm`'s:
+8 bytes per voxel without a basis, `4 K (K + 1)` with a real one. `held` in
+`src/mrlang/_precond.py` tells the size beforehand. Such a solve ends at a residual of
+3e-4 of `b`, or after ten steps. At that the distance to layers with exact solves is that
+of ten plain steps where these do well (`rho` 0.05) and 2 to 50 times smaller where they
+do not (0.5 and 2). There is none in a network whose memory is planned
+(`mr.Unrolled(memory=)` with a denoiser), nor in `mr.FixedPoint`, whose gradient solves
+to the end. Four CPU cores, 4 coils (6 in 2-D), radial, total variation, `rho` 0.5, a run
+and a training step with `rho` learned (`bench/preconditioned.py --layers`); off: from
+exact solves:
+
+| Layers | run, plain | circulant | training, plain | circulant | off, plain | circulant |
+|---|---|---|---|---|---|---|
+| 8, 256², in 2-D | 317 ms | 86 | 662 ms | 342 | 0.52 % | 0.22 % |
+| 8, 256², 3 coefficients | 1186 ms | 370 | 2364 ms | 1427 | 0.81 % | 0.19 % |
+| 8, 80³ | 3.9 s, 30 MiB | 1.4 s, 41 MiB | 7.7 s, 298 MiB | 4.0 s, 293 MiB | 1.01 % | 0.06 % |
+| 4, 48³, 4 coefficients | 1.9 s, 27 MiB | 2.0 s, 38 MiB | 3.9 s, 149 MiB | 3.5 s, 146 MiB | 1.89 % | 0.12 % |
+
+The 3-D runs include making it. With four coefficients the gain is
+in the error; `cg_tol=1e-3` trades it for time.
 
 Tried and left out: polynomial preconditioners (Iyer et al., arXiv 2204.10252) took
 more applications of `A.N` than FISTA without, and changed the weighting of the data;

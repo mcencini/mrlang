@@ -1735,6 +1735,7 @@ class Newton(ctypes.Structure):
         ("step", ctypes.c_double),
         ("relaxed", ctypes.c_int64),
         ("ratio", ctypes.c_double),
+        ("search", ctypes.c_int32),
     ]
 
 
@@ -1763,6 +1764,7 @@ def gauss_newton(
     monitor,
     relax=(0, 1.0),
     shrinks: Shrinks | None = None,
+    search: bool = False,
 ) -> torch.Tensor:
     """Gauss-Newton on a ``_model._Problem``, see runtime/solvers.h.  ``weights``
     are lam for every step, ``centre`` what it pulls to (None: zero), ``cg`` the
@@ -1773,12 +1775,17 @@ def gauss_newton(
     vector and, up to ``SINGLE`` bytes, a second derivative.  Beyond, a step
     that is refused costs another evaluation instead.
 
+    ``search`` shortens steps that do not lower the cost, without a prior.  It holds
+    what ``damping`` does but the second derivative.
+
     With ``shrinks`` the linear problems have a prior and are solved by fista
     (BART's moba), in the arrays of cg and what the prior needs for coefficients.
     """
     # Where every image has an encoding of its own the images of all coils are
     # held nowhere, and the gradient comes from the model's side.
-    real, framed = not x0.is_complex(), problem.framed is not None and damping == 0
+    # The cost needs them.
+    real, valued = not x0.is_complex(), damping > 0 or search
+    framed = problem.framed is not None and not valued
     dtype = (problem.y if framed else problem.b).dtype
 
     def vector(v: torch.Tensor) -> torch.Tensor:
@@ -1794,7 +1801,7 @@ def gauss_newton(
         at_b, at_s = pool.add(b), pool.new(b.shape)
         at_n = at_s if problem.E is None else pool.new(b.shape)
     at_c = -1 if centre is None else pool.add(vector(centre))
-    held = pool.new(x.shape) if damping > 0 or (framed and shrinks) else -1
+    held = pool.new(x.shape) if valued or (framed and shrinks) else -1
     if framed and not shrinks:
         held = 1  # where cg expects it
     at_z = -1 if precond is None else CG_Q
@@ -1912,7 +1919,7 @@ def gauss_newton(
         ctypes.pointer(inner) if inner is not None else None,
         (ctypes.c_int64 * len(turns))(*turns),
         *((shrinks.products, shrinks.step) if shrinks is not None else (0, 0.0)),
-        *relax,
+        *(*relax, search),
     )
     _launch("gauss_newton", pool, ctypes.byref(run))
     return x.real.to(x0.dtype).contiguous() if real else x
