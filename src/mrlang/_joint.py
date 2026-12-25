@@ -25,6 +25,7 @@ import torch
 
 from ._algebra import _Block, hstack
 from ._apply import _run
+from ._between import between
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._precond import Voxelwise, WithinVoxels
@@ -913,6 +914,8 @@ class _CoilByCoil(LinearOperator):
     #: as the memory, and most of what it reads is the same for all images; each
     #: holds one more.
     TOGETHER = {"cpu": 1, "cuda": 4}
+    #: Whether the compiler's kernels make the passes, where they are installed.
+    GENERATED = True
 
     def __init__(self, step: FrameByFrame, x, s, w, real: LinearOperator) -> None:
         G = step.G
@@ -937,6 +940,8 @@ class _CoilByCoil(LinearOperator):
     def _pass(self, t: int, s, S, gather: bool, x, u, scale=1.0) -> None:
         """Between the maps ``x`` and the images ``u`` from ``t`` on.  ``s``: their
         signals, or the amplitude of `Halves`."""
+        if self.GENERATED and between(s, self.w, t, S, gather, x, u, scale):
+            return
         run, stream = _series_pass(S.device)
         at, real = _series_at(s, self.w, t)
         way = gather | (4 if s is not None and s.dim() == len(S.shape) - 1 else 0)

@@ -1283,6 +1283,77 @@ Value emitExpand(OpBuilder &b, ExpandOp op) {
   return cur;
 }
 
+/// The arrays made place by place: mri.decays, mri.series, mri.accumulate.
+Value emitPlaces(OpBuilder &b, Operation *op) {
+  Location loc = op->getLoc();
+  auto type = cast<RankedTensorType>(op->getResult(0).getType());
+  Type elem = type.getElementType();
+  const unsigned rank = type.getRank();
+  auto dim = [&](unsigned d) { return b.getAffineDimExpr(d); };
+  auto map = [&](unsigned loops, unsigned from, unsigned to) {
+    SmallVector<AffineExpr> at;
+    for (unsigned d = from; d < to; ++d)
+      at.push_back(dim(d));
+    return AffineMap::get(loops, 0, at, b.getContext());
+  };
+  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  SmallVector<AffineMap> maps;
+  SmallVector<OpFoldResult> sizes;
+  SmallVector<Value> inputs;
+  std::function<Value(OpBuilder &, Location, ValueRange)> body;
+
+  if (auto decays = dyn_cast<DecaysOp>(op)) {
+    inputs = {decays.getA(), decays.getB(), decays.getAfter(), decays.getRates()};
+    maps = {map(rank, 0, 2), map(rank, 0, 2), map(rank, 0, 1), map(rank, 2, rank),
+            map(rank, 0, rank)};
+    sizes = tensor::getMixedSizes(b, loc, decays.getA());
+    llvm::append_range(sizes, tensor::getMixedSizes(b, loc, decays.getRates()));
+    body = [=](OpBuilder &nb, Location l, ValueRange a) {
+      Math math{nb, l, cast<FloatType>(a[3].getType()), 1};
+      Value decay = math.expAndExpm1(math.neg(math.mul(a[2], a[3]))).first;
+      return emitSum(nb, l, a[0], emitProduct(nb, l, decay, a[1], elem, false), elem);
+    };
+  } else if (auto series = dyn_cast<SeriesOp>(op)) {
+    inputs = {series.getJac(), series.getMaps()};
+    auto jac = cast<RankedTensorType>(inputs[0].getType());
+    auto of = cast<RankedTensorType>(inputs[1].getType());
+    if (jac.isDynamicDim(1) || of.isDynamicDim(0) || of.getDimSize(0) > jac.getDimSize(1)) {
+      op->emitError("needs to know how many maps there are");
+      return {};
+    }
+    SmallVector<AffineExpr> at{dim(0), dim(rank) + jac.getDimSize(1) - of.getDimSize(0)};
+    SmallVector<AffineExpr> from{dim(rank)};
+    for (unsigned d = 1; d < rank; ++d)
+      at.push_back(dim(d)), from.push_back(dim(d));
+    maps = {AffineMap::get(rank + 1, 0, at, b.getContext()),
+            AffineMap::get(rank + 1, 0, from, b.getContext()), map(rank + 1, 0, rank)};
+    iterators.push_back(utils::IteratorType::reduction);
+    sizes = tensor::getMixedSizes(b, loc, inputs[1]);
+    sizes[0] = tensor::getMixedSize(b, loc, inputs[0], 0);
+    body = [=](OpBuilder &nb, Location l, ValueRange a) {
+      Value sum = firstOrSum(nb, l, nb.create<linalg::IndexOp>(l, rank), a[2], elem);
+      return emitSum(nb, l, sum, emitProduct(nb, l, a[0], a[1], elem, false), elem);
+    };
+  } else {
+    auto more = cast<AccumulateOp>(op);
+    inputs = {more.getInput(), more.getGiven()};
+    maps.assign(3, map(rank, 0, rank));
+    sizes = tensor::getMixedSizes(b, loc, inputs[0]);
+    body = [=, factor = more.getFactor()](OpBuilder &nb, Location l, ValueRange a) {
+      return emitSum(nb, l, a[1], emitProduct(nb, l, factor, a[0], elem, false), elem);
+    };
+  }
+  refine(b, sizes, type);
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  Value made = b.create<linalg::GenericOp>(loc, TypeRange{init.getType()}, inputs, ValueRange{init},
+                                           maps, iterators,
+                                           [&](OpBuilder &nb, Location l, ValueRange a) {
+                                             nb.create<linalg::YieldOp>(l, body(nb, l, a));
+                                           })
+                   .getResult(0);
+  return made.getType() == type ? made : b.create<tensor::CastOp>(loc, type, made).getResult();
+}
+
 struct LowerToLinalgPass
     : PassWrapper<LowerToLinalgPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerToLinalgPass)
@@ -1353,6 +1424,19 @@ struct LowerToLinalgPass
         made.emplace_back(op, known);
       }
       op.getResult().replaceAllUsesWith(known);
+    }
+
+    SmallVector<Operation *> places;
+    getOperation().walk([&](Operation *op) {
+      if (isa<DecaysOp, SeriesOp, AccumulateOp>(op))
+        places.push_back(op);
+    });
+    for (Operation *op : places) {
+      OpBuilder b(op);
+      Value made = emitPlaces(b, op);
+      if (!made)
+        return signalPassFailure();
+      op->getResult(0).replaceAllUsesWith(made);
     }
 
     // The operator description has served its purpose; drop what is unused.

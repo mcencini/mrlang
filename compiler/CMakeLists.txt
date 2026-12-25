@@ -47,6 +47,7 @@ add_library(mrlang_mri STATIC
   lib/Dialect/MRI/LowerMatrix.cpp
   lib/Dialect/MRI/LowerWavelet.cpp
   lib/Dialect/MRI/ReuseBuffers.cpp
+  lib/Dialect/MRI/SharePlaces.cpp
   lib/Dialect/MRI/DevicePasses.cpp
   lib/Dialect/MRI/EmitLines.cpp
   lib/Dialect/MRI/NormalRules.cpp
