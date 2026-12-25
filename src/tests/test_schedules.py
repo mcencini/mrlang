@@ -162,6 +162,16 @@ def test_slots_that_are_there_count_in_a_budget_set_by_hand(monkeypatch):
             assert _nufft._to_come(host, fake, state, True) == more * unit
 
 
+def test_a_large_real_function_is_kept_in_half_precision(card):
+    n, some, many = (16, 16, 16), 32**3, 256**3
+    A = card(mr.NUFFT(_samples(n), n))
+    assert A._narrow(some) is None and A._narrow(many) is torch.bfloat16
+    A = card(mr.NUFFT(_samples(n), n, psf_tolerance=1e-5))  # as asked
+    assert A._narrow(many) is None
+    A = card(mr.NUFFT(_samples(n), n, storage=torch.float32))
+    assert A._narrow(many) is torch.float32
+
+
 def test_the_default_follows_the_budget(card):
     n = (128, 128, 128)
     A = card(mr.NUFFT(_samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6)))
