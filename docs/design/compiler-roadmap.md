@@ -26,7 +26,7 @@ product.
 
 | Code | Why it is by hand | Could the compiler write it |
 | --- | --- | --- |
-| Pair and octet kernels (`runtime/cuda/paired`, from bartorch) | the compiler could not fuse through a transform or share passes between sets | yes: `mri-emit-lines` writes the same five passes; never timed on a card |
+| Pair and octet kernels from bartorch | the compiler could not fuse through a transform or share passes between sets | done: gone since 2026-12-25 (rules-in-mlir.md, "Pairs and octet") |
 | Coil maps in cuFINUFFT's deconvolution (`nufft_sense.cu`) | gridding is a library; its transform carries them as callbacks | only with gridding as an operator of the dialect; keep |
 | Solver loops (`runtime/*/solvers`) | a loop over operators, not a kernel | fusing the vector updates of an iteration with the operator's last pass is a compiler job; later |
 | Wavelet, low rank, EPG, pools | written as lowerings of their own ops (`mri.dwt`, `mri.epg`) or as C++ modules | they are building blocks; fusing neighbours into their first and last pass is the open part |
@@ -81,7 +81,7 @@ or faster ones. What each rule has to reproduce before it is done:
 | Cost model | the nine thresholds: sets or grid, pairs, octet, lines, slab size, streams, segments or items together, constant axes skipped, zero-filled length, compression |
 | Fusing into building blocks (later) | the first and last pass of wavelet, low rank, EPG and gridding; a solver's vector updates with the operator's last pass |
 
-The hand-written pair, octet, coil-gridding and solver code stays as the
+The hand-written coil-gridding and solver code stays as the
 benchmark each rule is measured against.
 
 ## Where the rules run: C++, with kernels built ahead of time

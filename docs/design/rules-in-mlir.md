@@ -130,8 +130,7 @@ gap marked "?" has never been measured.
 
 | Handmade | Generated counterpart | Gap | What closes it |
 | --- | --- | --- | --- |
-| `paired.cu`, `paired_rank.cu` (function streamed) | convolution in units, cuFFTDx inside | [below](#pairs-of-frequency-sets-on-a-card): several coefficients none, so they are neither built nor chosen there any more. One coefficient with the function in host memory: 29 against 37 ms at 192^3, 59 against 81 at 256^3. Elsewhere octet or the whole convolution is faster | what surrounds the transforms, as for `octet.cu`. Stays for one coefficient and little memory |
-| `octet.cu` (one coefficient) | whole convolution | A40, 4 coils, by hand / generated, ms and MiB: 0.71 / 1.13 and 14 / 8 at 64^3, 4.44 / 9.32 and 112 / 64 at 128^3, 21.6 / 22.8 and 378 / 216 at 192^3; the same with 8 GB. The generated one is leaner everywhere and slower below 192^3. With its transforms left out it still takes 0.97, 8.10 and 19.4: the loss is in the loads and stores around them | fewer threads under way for each register the kernel takes (docs/design/fitting-the-processor.md). Stays until then |
+| `paired.cu`, `paired_rank.cu`, `octet.cu` (convolution off the grid, from bartorch) | the whole convolution, or in units with their function in host memory | gone since 2026-12-25: [below](#pairs-and-octet) | |
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
@@ -189,31 +188,44 @@ normal operator 118 to 82 ms, 13 MiB both) and a matrix for every voxel (4x4: 1.
 to 0.3 ms). Hermitian matrices by their triangle, matrices through a table of
 places, and axes shorter than eight places keep the loops they had.
 
-### Pairs of frequency sets on a card
+### Pairs and octet
 
-A40, 4 coils, ms / peak MiB of the card, commit be7d988; "lean" keeps the function in host
-memory with a unit of it on the card (the four pairs, or the generated convolution in four units):
+bartorch's kernels for samples off the grid were the fastest a card had for one image until
+2026-12-25. They run the same passes over the same lengths as the generated kernel, so
+their lead lay in how a block reads and writes (bench/by_pass.py times every kernel of a
+product). Two things cost the generated ones their time, neither of them the transform:
 
-| | | pairs | pairs, lean | generated | generated, lean |
-| --- | --- | --- | --- | --- | --- |
-| 192^3 | 1 coefficient | 29.8 / 1014 | 30.1 / 874 | 35.0 / 1174 | 50.5 / 926 |
-| | 4 | 111.7 / 3640 | 111.5 / 2044 | 70.8 / 2990 | 110.4 / 2042 |
-| 256^3 | 1 | 58.8 / 1924 | 58.9 / 1560 | 73.0 / 2306 | 105.8 / 1686 |
-| | 4 | 247.9 / 8166 | 233.5 / 4354 | 139.8 / 6628 | 225.6 / 4352 |
+- **A division for every value.** The place of a value was worked out from its number, by
+  a division through a length only known at run time. A line is now walked (`Walk`), and
+  where its row of the function starts is found once a line and kept in the column that
+  pads the block's shared memory.
+- **A queue at one bank of the shared memory.** The transform leaves the frequencies in
+  bit-reversed order. The 32 threads of a warp took neighbouring frequencies to the
+  function, and those lie 16 places apart: at 512 all 32 asked the same bank, one
+  after the other. They take frequencies a 32nd of the line apart now (`visited`). Timing a
+  kernel without its transforms does not show this.
 
-The same with a budget of 8 GB, and the same errors against gridding (3e-3). With four
-coefficients the generated ones match the pairs lean and beat them where memory is free.
-With one row a basis went through the kernels of a matrix, whose innermost pass takes a line
-a block; it is a weight now. Refusing it cost the library with cuFFTDx 162 MiB of scratch
-volumes, and hardly any time.
+Besides, a small volume goes through the inner axes at once and not in four slabs
+(`inner_slabs`), and a large real function is kept in bfloat16 without a basis too: half its
+memory and traffic, and 1e-3 of A^H A, as with one.
 
-One coefficient without a basis, ms / peak MiB (192^3: three rounds within 3 %):
+A40, 4 coils, one application, ms / MiB (PyTorch's peak); units have their function in host
+memory:
 
-| | octet | pairs | pairs, lean | generated | in two units | in four |
+| | octet | pairs, function on the host | generated, before | generated | in four units, before | in four units |
 | --- | --- | --- | --- | --- | --- | --- |
-| 192^3 | 21.2 / 1280 | 27.7 / 1012 | 29.3 / 872 | 22.9 / 1118 | 26.6 / 1060 | 37.0 / 924 |
-| 256^3 | 33.7 / 2560 | 58.5 / 1922 | 58.7 / 1826 | 52.3 / 2176 | 59.6 / 2006 | 81.5 / 1686 |
-| 192x192x256 | 21.5 / 1586 | not cubic | | 29.5 / 1370 | 34.3 / 1284 | 47.2 / 1104 |
+| 128^3 | 4.46 / 199 | | 8.2 | **4.37 / 167** | | 8.6 / 135 |
+| 192^3 | 21.6 / 664 | 29.3 | 23.1 | **17.2 / 448** | 34.8 | |
+| 256^3 | **33.7** / 1566 | 59.0 / 1054 | 50.4 | 35.2 / **1054** | 71.0 | **57.4 / 926** |
+
+At 256^3 octet keeps 4 % in time for half as much memory again: its pass along x takes
+11.3 ms and the generated one 12.5; the others are level. That is within what a leaner
+schedule may cost (`SLOWER`, 5 %), so octet went as well. A basis gains by the same
+repair: 192^3 with four coefficients 73.0 to 67.7 ms (70.9 with cuFFTDx inside), 256^3 with
+2 coils 79.7 to 72.5 (70.3).
+
+With several coefficients the pairs had lost before that: 111.5 ms / 2044 MiB against
+110.4 / 2042 at 192^3, 233.5 / 4354 against 225.6 / 4352 at 256^3 (whole card).
 
 ### Motion by shots
 
@@ -391,7 +403,7 @@ steps stay for lines shorter than the filter, one axis, and forms that hold othe
    short transform, stack of stars, samples on the grid.  Done.
 5. The planner in C++: cost, schedules, passes, slabs, budgets.  Done.
 6. The small ones: ramp, motion, several cards.  Done.
-7. Handmade kernels one by one, pairs first.
+7. Handmade kernels one by one; pairs and octet are gone.
 
 A step is done when the text of every form in the catalog is unchanged
 (`tools/build_lines.py --emit`, `both_parities(catalog())`), the tests of the
