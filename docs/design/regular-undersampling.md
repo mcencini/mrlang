@@ -210,6 +210,35 @@ partitions or the slices excited together do.  The matrices are made for a few p
 along the readout, a solve does all its iterations there (`_places`), and goes on to
 the next.
 
+On the processor `A.N` does not write them out (`_Tables`). Lines that follow each other
+in an echo train differ by one phase per phase encode, so an entry is one number for the
+line in a block of 8, 12 or 16 times one for the block, and the compiled kernel multiplies
+the two as it sums. The tables are made for 16 places along the readout and as many
+partitions as fit the cache; the image keeps its order. A solve without a prior goes on
+with the matrices, as it makes them once for all its iterations.
+
+| a solve, ms / MiB beside the caller's arrays | prior | matrices | two tables | with a budget of 4 images: matrices | two tables |
+|---|---|---|---|---|---|
+| mb1mm, 4 x 240 x 240 | none, 10 iterations of CG | 225 / 21 | 253 / 16 | 241 / 17 | 248 / 18 |
+| mb1mm, 4 x 240 x 240 | wavelet, 10 of FISTA | 708 / 24 | 512 / 28 | 790 / 24 | 479 / 37 |
+| mb1mm, 4 x 240 x 240 | total variation, 5 of ADMM | 868 / 31 | 503 / 38 | 748 / 30 | 517 / 32 |
+| caipi2mm, 90 x 128 x 128 | none, 10 iterations of CG | 1169 / 71 | 1211 / 63 | 1485 / 71 | 1224 / 90 |
+| caipi2mm, 90 x 128 x 128 | wavelet, 10 of FISTA | 2854 / 118 | 2345 / 103 | 3003 / 129 | 2056 / 128 |
+| caipi2mm, 90 x 128 x 128 | total variation, 5 of ADMM | 3634 / 152 | 2318 / 137 | 3496 / 152 | 2301 / 141 |
+| col32, 32 x 432 x 496 | none, 10 iterations of CG | 6423 / 156 | 6183 / 157 | - | - |
+| col32, 32 x 432 x 496 | wavelet, 10 of FISTA | 16761 / 436 | 13172 / 395 | 17924 / 429 | 13130 / 394 |
+| col32, 32 x 432 x 496 | total variation, 5 of ADMM | 18275 / 578 | 13408 / 576 | 18654 / 576 | 12678 / 556 |
+
+(`bench/epi_solves.py`, 4 cores, 12 coils, known phase; the machine varies by up to 1.7,
+so the ways took turns.) ADMM keeps more than ten images of its own and does not fit four:
+the budget holds for the products, not for the solver's vectors.
+
+A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
+*shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
+went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
+ms / 253 MiB, now 203 / 41. Ten iterations with a locally low-rank prior over 32 frames
+take 10.0 s / 407 MiB, of which the encoding is 8.7 s.
+
 Before, time segments ran as whole transforms, one after the other: 91 of them at hcp,
 as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an error of
 3e-4; folded with the short transforms they were estimated at 40 to 65 ms (hcp), 230

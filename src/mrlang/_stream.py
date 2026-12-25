@@ -166,11 +166,10 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     package do this themselves; a hand-written loop can.  Nested uses add up.
     ``device``: where they are, if not where ``like`` is.
 
-    When the outermost one ends, blocks that PyTorch keeps free on a card go
-    back to it if they are more than what is free for everybody else: what
-    follows a solve (FFT plans, another library, a denoiser's process) cannot
-    use them.  mri2qmap-bartorch does so after each solve (``_release`` in its
-    recon.py): 2.5 GB, and not slower.
+    When the outermost one ends, blocks that PyTorch keeps free on a card may
+    go back to it (``tidy``): what follows a solve (FFT plans, another library,
+    a denoiser's process) cannot use them.  mri2qmap-bartorch does so after each
+    solve (``_release`` in its recon.py): 2.5 GB, and not slower.
     """
     device = _device(like.device if device is None else device)
     state = int(vectors * like.numel() * like.element_size())
@@ -188,10 +187,18 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
             for back in new.lent:
                 back()
         if outer is None and device.type == "cuda" and state >= KEPT_FROM:
-            idle = torch.cuda.memory_reserved(device)
-            idle -= torch.cuda.memory_allocated(device)
-            if idle > torch.cuda.mem_get_info(device)[0]:
-                torch.cuda.empty_cache()
+            tidy(device)
+
+
+def tidy(device: torch.device) -> None:
+    """Blocks that PyTorch keeps free go back to a card on which they are more than
+    what is free for everybody else, or on which less than the headroom is: those of
+    one stage may have sizes that the next cannot use."""
+    free, pool = torch.cuda.mem_get_info(device)[0], torch.cuda.memory_reserved(device)
+    idle = pool - torch.cuda.memory_allocated(device)
+    least = _SETTINGS.get().headroom * (free + pool)
+    if idle > free or (idle >= KEPT_FROM and free < least):
+        torch.cuda.empty_cache()
 
 
 def alone(device: torch.device) -> _Solve | None:
@@ -486,6 +493,18 @@ def budget(device: torch.device) -> int:
     if solve is not None and solve.device == device:
         left = min(left, _allowed(solve.free, solve.own, settings) - solve.state)
     return max(left, 0)
+
+
+def spare(device: torch.device) -> int:
+    """Bytes that may be taken for speed alone: they leave the whole headroom, of which
+    ``budget`` gives up to half where little is left."""
+    s, solve = _SETTINGS.get(), _SOLVE.get()
+    free, own = free_memory(device), _own(device)
+    left = free - s.headroom * (free + own)
+    if solve is not None and solve.device == device:
+        most = solve.free - s.headroom * (solve.free + solve.own)
+        left = min(left, most - solve.state)
+    return max(int(left if s.budget is None else min(left, s.budget)), 0)
 
 
 def _free_windows() -> int:

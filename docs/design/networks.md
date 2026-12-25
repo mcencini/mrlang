@@ -692,8 +692,30 @@ only, with what is set up once):
 | unrolled, DRUNet | out of memory | | 222.3 | 7266 | 98.7 | 7830 |
 | deep equilibrium, WCRR | out of memory | | 67.9 | 7710 | 38.9 | 6624 |
 
+Now: WCRR unrolled 36.3 s / 6808 MiB (8efbc4c), DRUNet unrolled 82.6 s / 6944 MiB
+(98a9dd54).
+
 DRUNet spent 178 s of its 222 in the denoiser's gradient, one patch at a time; several go
-together since e0089a8, 69 s. Of WCRR's 46 s, 19 are the linear solves of its gradient and
+together since e0089a8, 69 s. How many, the same case (a step in s / our peak in MiB):
+
+| patches together in the gradient | f5f0b4c | 8efbc4c |
+|---|---|---|
+| 2 | 153.4 / 6296 | |
+| 4 | 116.8 / 6526 | |
+| 8 | 101.8 / 7014 | 84.6 / 6918 |
+| chosen | 103.1 / 7834 | 149.9 / 6562 |
+
+The first choice was made while the image was computed, and did not count the image and
+its gradient that the backward pass holds. The second took the first patch, which has to
+run anyway, out of what may be taken for speed, and so ran nearly one at a time. Since
+98a9dd54 they are as many as a pass without a gradient was timed to be faster with, up to
+a fifth of what the program holds and beside the whole headroom: 82.6 / 6944. That still
+leaves 15 % of the card, not 20: about 0.4 GB of a pass is not in what the planner reads
+from the network (`bench/recorded_patches.py`). Four at a time would keep them for some
+15 % more time. The sums of the weights' gradients are made before the first pass: made in
+it, each kept a large block of PyTorch's from going back, 0.6 GB after the gradient.
+
+ Of WCRR's 46 s at 6985dee, 19 are the linear solves of its gradient and
 14 the gradient of its weights.
 
 The rule for the headroom, which was a share of what each plan finds free and is one of
@@ -753,7 +775,8 @@ iterations, one run each; the share of the time, by the kernels PyTorch's profil
   PyTorch gives up channels last where one part is not, and no convolution after it had
   it. Parts that are joined are now brought into one order (`_networks._alike`, for any
   network). On the CPU, 64^3 in patches of 32, four together, bfloat16: a gradient 6.2
-  to about 4.6 s. To be timed on the card.
+  to about 4.6 s. On the card, 256^3 with 8 GB, eight
+  patches in the gradient: 101.8 to 84.6 s a step (f5f0b4c, 8efbc4c).
 - **CUDA graphs too large to stay were recorded anew in every call**, and the choice did
   not count that. At 32x432x496 eight patches from a graph took 1.04 s forward in three
   calls, eight without one 0.78 s, with 560 MiB less at the peak; sixteen 0.66 s, 0.5 GB

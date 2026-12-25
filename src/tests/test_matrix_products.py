@@ -3,6 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
+from mrlang._linop import Matrices
 
 # Shape, axis, sums, axes behind the last ones the matrix varies along: whole
 # registers and parts of one, more terms than a block holds, and odd rests.
@@ -62,3 +63,37 @@ def test_coil_maps_and_a_matrix_for_every_place_are_one_kernel():
     assert (run(A, x) - want).norm() < 2e-6 * want.norm()
     back = torch.einsum("lyzx,cyzx,clzx->yzx", G.conj(), maps.conj(), want)
     assert (run(A.N, x) - back).norm() < 2e-6 * back.norm()
+
+
+@pytest.mark.parametrize(
+    "shape, axis, over, sums, varies",
+    [
+        ((3, 2, 5, 9, 40), 3, 1, 12, 1),  # an echo train at a place (_line_times.py)
+        ((3, 2, 5, 9, 40), 3, 2, 7, 0),
+        ((6, 21, 17), 1, 1, 8, 1),
+        ((6, 21, 17), 1, 1, 37, 0),
+        ((4, 5, 33), 2, 2, 6, 0),
+        ((1, 21, 17), 1, 1, 16, 1),
+        ((3, 40), 1, 1, 5, 0),
+    ],
+)
+def test_a_matrix_for_every_place_before_its_axis(shape, axis, over, sums, varies):
+    lead, behind = shape[axis - over : axis], shape[len(shape) - varies :]
+    W, before = random(*lead, sums, shape[axis], *behind), random(*shape)
+    letters = "abcde"[: len(shape)]
+    entry = letters[axis - over : axis] + "z" + letters[axis]
+    entry += letters[len(shape) - varies :]
+    out = letters.replace(letters[axis], "z")
+    x = random(*shape)
+    A = Matrices(W, shape, axis, over) @ mr.Diagonal(before)
+    want = torch.einsum(f"{entry},{letters}->{out}", W, before * x)
+    assert (run(A, x) - want).norm() < 2e-6 * want.norm()
+    back = torch.einsum(f"{entry},{out}->{letters}", W.conj(), want) * before.conj()
+    assert (run(A.H, want) - back).norm() < 2e-6 * back.norm()
+    assert (run(A.N, x) - back).norm() < 2e-6 * back.norm()  # no rule reads it as a Mix
+
+
+def test_matrices_that_do_not_fit_are_refused():
+    for shape, axis, over in [((5, 9, 4), 1, 2), ((4, 9, 4), 1, 1), ((5, 8, 4), 1, 1)]:
+        with pytest.raises(ValueError, match="do not apply"):
+            Matrices(random(5, 3, 9), shape, axis, over)

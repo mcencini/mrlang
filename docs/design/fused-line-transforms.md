@@ -97,7 +97,8 @@ card.
 Generated kernels match the octet and pair kernels on the RTX 4060 within
 noise for the cases those cover, and cover the cases they do not (other
 sizes, any number of coefficients, stacks, Cartesian
-SENSE normals).  When they do, the hand-fused copies are removed.
+SENSE normals).  When they do, the hand-fused copies are removed (done on 2026-12-25,
+after the A40's timings: rules-in-mlir.md, "Pairs and octet").
 
 ## Cartesian normals (no zero-fill, centred transform)
 
@@ -146,8 +147,7 @@ such weights (`Pointwise::along`): the first and last pass read them at the
 coordinate along their axis, so a set with its coil maps, ramps, function
 (or packed matrix) is one line kernel.  With these the library holds 107
 kernels (4.1 MiB).  On a card they are what would replace the set kernels
-for sizes and ranks the cuFFTDx pair and octet kernels do not cover; with a
-basis in 3-D they do by default, otherwise with `MRLANG_LINES=1`.
+too; with a basis in 3-D they do by default, otherwise with `MRLANG_LINES=1`.
 
 ## One transformed axis, and a matrix kept at places
 
@@ -221,7 +221,7 @@ What a card may want different is set at run time (`_runtime.tune_lines`):
 threads to a block, lines to a block along outer axes and along the
 innermost one, and `bare`, the passes without their transforms, to time
 loads and stores alone. `tests/bench_lines.py` is the one script for the
-card: correctness, then sets, pairs, octet, lines and bare at 64^3 to 192^3
+card: correctness, then sets, lines and bare at 64^3 to 192^3
 with peak memory, and with `--sweep` the block shapes. Where nothing is set,
 the blocks are found on the card itself (`fitting-the-processor.md`).
 

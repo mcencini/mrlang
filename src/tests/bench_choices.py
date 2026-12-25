@@ -9,11 +9,10 @@ cases. Every way runs in a process of its own, so that the peak memory is its ow
 and one line is written for each: the encoding, its sizes, the way, the median time
 and the peak. ``--schedules`` draws samples off the grid only and runs every
 schedule of their normal operator, with whatever kernels a user gets: the frequency
-sets, the doubled grid, bartorch's pairs and octet, the generated kernels whole and
-in 2, 4 or 8 units. ``--slabs`` runs Cartesian ones with 1, 2, 4, ... coils in a
-call. ``--protocols`` runs matrices as they are scanned (3D-EPI, fMRI,
-multiband) and draws only coils and the encoding. ``--split held`` marks lines
-that are never fitted, only predicted.
+sets, the doubled grid, the generated kernels whole and in 2, 4 or 8 units.
+``--slabs`` runs Cartesian ones with 1, 2, 4, ... coils in a call. ``--protocols``
+runs matrices as they are scanned (3D-EPI, fMRI, multiband) and draws only coils and
+the encoding. ``--split held`` marks lines that are never fitted, only predicted.
 
 ``--taken-in-turns`` is for processors, whose speed drifts by half again within
 minutes on shared machines: one process has all ways of an encoding there at
@@ -53,13 +52,13 @@ WAYS = {
         "lines-dx": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "1"},
         "callbacks": {"MRLANG_LINES": "callbacks"},
         "plain-each": {"MRLANG_LINES": "0"},
-        **{k: {} for k in ("sets", "grid", "pairs", "octet", "units", "default")},
+        **{k: {} for k in ("sets", "grid", "units", "default")},
     },
     "cpu": {
         "plain": {"MRLANG_LINES_CPU": "0"},
         "lines": {},
         "plain-each": {"MRLANG_LINES_CPU": "0"},
-        **{k: {} for k in ("sets", "grid", "pairs", "octet", "units", "default")},
+        **{k: {} for k in ("sets", "grid", "units", "default")},
     },
 }
 
@@ -114,7 +113,7 @@ def drawn_off_the_grid(rng: random.Random, device: str) -> dict:
 
 def schedules(spec: dict) -> list[dict]:
     d = len(spec["shape"])
-    names = ("sets", "grid", *(("pairs", "octet") if d == 3 else ()), "default")
+    names = ("sets", "grid", "default")
     units = [{"variant": "units", "splits": s} for s in range(d + 1)]
     return [*({"variant": n} for n in names), *units]
 
@@ -249,7 +248,7 @@ def timed(spec: dict, device: str) -> dict:
         more = {}
         if case != "stack":
             how = spec["variant"]
-            named = how in ("sets", "grid", "pairs", "octet")
+            named = how in ("sets", "grid")
             more["toeplitz"] = how if named else how == "default" or "lines"
         if case == "radial-subspace":
             k = k[: spokes // frames * frames].reshape(frames, -1, readout, d)

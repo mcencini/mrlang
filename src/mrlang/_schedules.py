@@ -33,7 +33,7 @@ class Schedule:
 
 
 #: ``Way`` of schedules.h.
-_WAYS = {"sets": 1, "grid": 2, "pairs": 4, "octet": 8, "lines": 16, "gridded": 32}
+_WAYS = {"sets": 1, "grid": 2, "lines": 16, "gridded": 32}
 _NAMES = {number: name for name, number in _WAYS.items()}
 
 
@@ -56,7 +56,6 @@ def found(
     has=("sets", "grid", "lines"),
     fast=lambda splits: False,
     slots: tuple[int, ...] = (2, 1),
-    octet_grid=None,
 ) -> list[Schedule]:
     """The schedules in ``has`` with their time and memory on a machine ``m``.
 
@@ -77,7 +76,6 @@ def found(
         sum(_WAYS[name] for name in {*has}),
         tuple(int(fast(k)) for k in range(d + 1)) if lines else (),
         tuple(slots),
-        tuple(octet_grid or ()),
     )
     return [Schedule(_NAMES[way], *of) for way, *of in made]
 

@@ -3,9 +3,9 @@
 //
 // `A^H A` is a convolution, and there are many ways to run one: a frequency set after
 // the other, all of them on the zero-filled grid with the passes they share, that grid
-// in units (axes taken by parity, or the first axis dealt out in turn), bartorch's
-// pair and octet kernels by hand, the doubled grid with library transforms.  They
-// differ in time and in what they hold on the card.  For each this counts
+// in units (axes taken by parity, or the first axis dealt out in turn), the
+// doubled grid with library transforms.  They differ in time and in what they hold on
+// the card.  For each this counts
 //
 // - the seconds, from the passes of the product that would run (counts.h) and the
 //   machine's speeds (card.h), a function kept in host memory crossing behind the
@@ -50,7 +50,7 @@ constexpr double WAITS = 0.17;
 constexpr int64_t TOGETHER = 16 << 20;
 
 /// The ways, by the names `NUFFT(toeplitz=)` calls them.
-enum Way { SETS = 1, GRID = 2, PAIRS = 4, OCTET = 8, LINES = 16, GRIDDED = 32 };
+enum Way { SETS = 1, GRID = 2, LINES = 16, GRIDDED = 32 };
 
 struct Schedule {
   Way way = LINES;
@@ -72,7 +72,6 @@ struct Case {
                             // with the vendor's transform inside take that form
   std::vector<int> slots{2, 1}; // units of a function in host memory that the card may
                                 // hold at a time
-  Shape octet;              // the grid of that kernel, or none
 };
 
 /// The product a convolution is, in order of application: maps, a ramp for the axes
@@ -178,7 +177,7 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
   auto at_once = [&](int64_t points) {
     return std::min(c.coils, std::max<int64_t>(1, TOGETHER / (COMPLEX * c.rank * points)));
   };
-  auto volumes = [&](const Shape &shape) { return c.rank * cost::between(n, shape, false); };
+  auto volumes = [&](const Shape &shape) { return c.rank * cost::between(n, shape, false, c.rank); };
   auto streamed = [&](Schedule s, double each, int64_t unit, int64_t units, int64_t beside) {
     for (int slots : c.slots) {
       s.seconds = crossed(each, unit, units, slots, m.crossing);
@@ -211,21 +210,6 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
     const int64_t b = entries(big), some = at_once(b);
     out.push_back({GRID, plain(big, false, some),
                    number * triangle * b + 2 * COMPLEX * c.rank * b * some});
-  }
-  if (c.has & PAIRS) {
-    Shape shape = n;
-    shape.back() *= 2;
-    const int64_t unit = 2 * c.storage * triangle * v;
-    const double each = lines(shape, true, quick, c.storage);
-    if (cost::large(4 * COMPLEX * triangle * v))
-      streamed({PAIRS}, each, unit, 4, volumes(shape));
-    else
-      out.push_back({PAIRS, 4 * each, 4 * unit + volumes(shape)});
-  }
-  if (c.has & OCTET && !c.octet.empty()) {
-    const Shape &g = c.octet;
-    out.push_back({OCTET, lines(g, false, quick, cost::REAL),
-                   cost::REAL * entries(g) + COMPLEX * g[0] * n.at(2) * (n[1] + g.at(1))});
   }
   if (c.has & LINES) {
     for (int splits = 0; splits <= (gridded ? 0 : d); ++splits) {

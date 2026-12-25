@@ -60,13 +60,15 @@ inline size_t shared_of(unsigned P, unsigned T) { return sizeof(cplx) * P * (T +
 
 /* The same for the innermost axis, whose lines are contiguous: a block may
  * hold one or two of them and still read whole lines of memory.  A readout is
- * often the long axis (wave encoding at three times 512), and it is here. */
+ * often the long axis (wave encoding at three times 512), and it is here.  No more
+ * lines than places: a line keeps where it starts beside a place of its number
+ * (lines.cuh, inner_block). */
 inline unsigned row_tile_of(unsigned P)
 {
 	const unsigned T = tile_of(P);
 
 	if ((0 != T) || !compiled_for(P))
-		return T;
+		return (T < P) ? T : P;
 
 	return (shared_of(P, 2) <= MRLANG_LINES_SHARED) ? 2 : (shared_of(P, 1) <= MRLANG_LINES_SHARED) ? 1 : 0;
 }

@@ -32,6 +32,7 @@ from ._epg import (
     _lapses,
     beside,
     fitted,
+    packed_products,
     products,
     simulate,
     simulation_kind,
@@ -708,33 +709,40 @@ class SequenceModel(NonlinearOperator):
         return fitted(self.tables, self.unknown, self.kind) is not None
 
     def _products(
-        self,
-        x: torch.Tensor,
-        y: torch.Tensor,
-        derivatives: bool = True,
-        amplitudes: torch.Tensor | None = None,
+        self, x: torch.Tensor, y: torch.Tensor, derivatives: bool = True
     ) -> torch.Tensor:
         """The products ``v_a^H v_b``, ``a <= b``, of every voxel's columns
         ``[J, M(x) - y]``, summed by the kernel while it simulates: ``(n, n, V)``,
         and no signal is stored.  ``x`` is ``(parameters, V)``, ``y (rows, V)``.
-        Without ``derivatives`` the columns are the last two.  ``amplitudes``
-        multiply the derivatives in place of those in ``x``."""
+        Without ``derivatives`` the columns are the last two."""
         tissue, slopes = self._tissue(x, slice(None))
-        amplitude = x[-1]
-        turn = None
-        if self._phase is not None:
-            turn = self._phases(x.device, slice(None))
-            amplitude = amplitude * turn
+        amplitude, turn = self._turned(x[-1], slice(None))
         wrt = self.unknown if derivatives else ()
         G = products(self.tables, tissue, y, amplitude, wrt=wrt)
-        amplitudes = x[-1] if amplitudes is None else amplitudes
-        scale = [amplitudes * f for f in slopes] if derivatives else []
+        scale = [x[-1] * f for f in slopes] if derivatives else []
         for i, f in enumerate(scale):
             G[i] *= f.conj()
             G[:, i] *= f
         if turn is not None:
             G[:-1, -1] *= turn.conj()
         return G
+
+    def _packed(self, x, y, derivatives: bool, voxels: slice):
+        """The ``products`` of the kernel at ``x (parameters, V)``, the ``voxels``,
+        which of its columns are which, and what ``_products`` multiplies them by: the
+        slopes of the unknowns, and the phase or None."""
+        tissue, slopes = self._tissue(x, voxels)
+        amplitude, turn = self._turned(x[-1], voxels)
+        wrt = self.unknown if derivatives else ()
+        packed, at = packed_products(self.tables, tissue, y, amplitude, wrt=wrt)
+        return packed, at, slopes if derivatives else [], turn
+
+    def _turned(self, amplitude: torch.Tensor, voxels: slice):
+        """The amplitude with the phase of the signal, and that phase or None."""
+        if self._phase is None:
+            return amplitude, None
+        turn = self._phases(amplitude.device, voxels)
+        return amplitude * turn, turn
 
     def _simulate(
         self,
@@ -794,11 +802,12 @@ class SequenceModel(NonlinearOperator):
         room = jacobian_room(device)
         return need <= room, need, room
 
-    def _slabs(self, device: torch.device) -> list[slice]:
+    def _slabs(self, device: torch.device, each: int | None = None) -> list[slice]:
         """The voxels, as many at a time as have matrices of ``SLAB`` bytes, or
-        of what there is room for."""
+        of what there is room for; ``each``: the bytes of one."""
         voxels = math.prod(self.shape)
-        each = 8 * self.rows * (len(self.unknown) + 1)
+        if each is None:
+            each = 8 * self.rows * (len(self.unknown) + 1)
         room = min(jacobian_room(device), SLAB.get(device.type, 64 << 20))
         step = max(1, min(voxels, room // each))
         if step > 64:

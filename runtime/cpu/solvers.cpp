@@ -4,9 +4,14 @@
 // Sums are taken in double over the parts of a fixed split, so that a result
 // does not depend on the number of threads.
 
+#ifndef MRLANG_REAL
+#define MRLANG_SINGLE // what there is in single precision only is in this library
+#endif
+
 #include "../adam.h"
 #include "../layers.h"
 #include "../smooth.h"
+#include "../varpro.h"
 #include "../wavelet.h"
 #include "sweep.h"
 
@@ -877,6 +882,18 @@ struct Cpu : Passes<Cpu> {
     return reinterpret_cast<Fn>(f)(z, rank, table, static_cast<float>(t), room, threads) != nullptr;
   }
 
+  int low_rank_back(void *f, void *point, int rank, const int64_t *table, double t, void *z,
+                    void *room, int slot) {
+    flush();
+    using Fn = const char *(*)(void *, int, const int64_t *, float, void *, double *, void *, int);
+    double slope = 0;
+    const bool bad =
+        reinterpret_cast<Fn>(f)(point, rank, table, float(t), z, &slope, room, threads);
+    if (slot >= 0)
+      slots[slot] = slope;
+    return bad;
+  }
+
   /// A card's way to do a level (cuda/wavelet.cu).  Here the steps join the trips.
   int levels(const Prox &, void *, void *, const int64_t *, double, bool, bool) { return 2; }
   int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,
@@ -1124,6 +1141,76 @@ EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   Cpu v{threads};
   return layers(v, *f);
 }
+
+/// z = z shrunk by t in place, for a step that Python code takes.
+EXPORT void mrlang_cpu_shrink(void *z, const Layout *l, double t, int threads) {
+  Cpu v{threads};
+  v.shrink(z, t, *l);
+}
+
+#ifdef MRLANG_SINGLE
+
+namespace {
+
+/// LANES voxels from i on, or `count` if there are no more.
+struct Many {
+  using T = mrlang::Wide;
+  static constexpr int W = mrlang::LANES;
+  int64_t i;
+  int count;
+
+  T get(const float *p) const {
+    T v{};
+    if (count == W)
+      std::memcpy(&v, p + i, sizeof(v));
+    else
+      std::memcpy(&v, p + i, sizeof(float) * count);
+    return v;
+  }
+  Complex<T> get(const Complex<float> *p) const {
+    const float *at = &p[i].x;
+    float re[W] = {}, im[W] = {};
+    if (count == W)
+      for (int k = 0; k < W; ++k)
+        re[k] = at[2 * k], im[k] = at[2 * k + 1];
+    else
+      for (int k = 0; k < count; ++k)
+        re[k] = at[2 * k], im[k] = at[2 * k + 1];
+    Complex<T> v;
+    std::memcpy(&v.x, re, sizeof(re));
+    std::memcpy(&v.y, im, sizeof(im));
+    return v;
+  }
+  void put(float *p, T v) const { std::memcpy(p + i, &v, sizeof(float) * count); }
+  void put(Complex<float> *p, Complex<T> v) const {
+    for (int k = 0; k < count; ++k)
+      p[i + k] = {v.x[k], v.y[k]};
+  }
+};
+
+struct Voxels {
+  int threads;
+  template <class P> void voxels(const P &pass, int64_t n) const {
+#pragma omp parallel for num_threads(threads) schedule(static) if (n > 1 << 10)
+    for (int64_t i = 0; i < n; i += Many::W)
+      pass(Many{i, int(std::min<int64_t>(Many::W, n - i))});
+  }
+};
+
+} // namespace
+
+/// See varpro.h.
+EXPORT int64_t mrlang_cpu_varpro(mrlang_varpro::Fit *f, int threads) {
+  Voxels v{threads};
+  return mrlang_varpro::fit(v, *f);
+}
+
+EXPORT int64_t mrlang_cpu_varpro_along(mrlang_varpro::Implicit *f, int back, int threads) {
+  Voxels v{threads};
+  return mrlang_varpro::along(v, *f, back);
+}
+
+#endif
 
 /// See `mix`.  1: they moved by less than `tol`.
 EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {

@@ -259,8 +259,11 @@ def test_irgnm_with_a_prior(device, kind, monkeypatch):
 
     block = mr.IRGNMBlock(prior=kinds[kind](), **how)
     state = block.start(E @ M, y, x0)
-    for _ in range(iters):
-        state = block(state)
+    # With gradients on, a step with a function as its prior is arranged in Python, as
+    # what that learns is not known, and rounds differently.
+    with torch.no_grad():
+        for _ in range(iters):
+            state = block(state)
     # Data off by their last digit move the image by 1.2e-5.
     assert rel(state.x, x) < 5e-5
 

@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include "../low_rank_everywhere.h"
+#include "fitted.h"
 
 #include <algorithm>
 
@@ -325,19 +326,19 @@ template <int K> __global__ void k_low_rank(Problem p) {
 
 // --- the steps of low_rank_everywhere.h ----------------------------------------------------
 
-constexpr int SPAN = 64; // entries along x that a thread block does
+constexpr int SPAN = 64; // entries along x that a thread block does, a thread to each; or twice
 
 /// Where a thread block of `grams` and `write` works: a stretch of a row.
 struct Row {
   int64_t plane, y, x;
   __device__ __forceinline__ Row(const Everywhere &s, int64_t b) {
-    const int64_t spans = (s.n[2] + SPAN - 1) / SPAN;
-    x = b % spans * SPAN;
+    const int64_t spans = (s.n[2] + blockDim.x - 1) / blockDim.x;
+    x = b % spans * blockDim.x;
     y = b / spans % s.n[1];
     plane = b / spans / s.n[1];
   }
   __device__ __forceinline__ int count(const Everywhere &s) const {
-    return int(s.n[2] - x < SPAN ? s.n[2] - x : SPAN);
+    return s.n[2] - x < blockDim.x ? int(s.n[2] - x) : int(blockDim.x);
   }
 };
 
@@ -356,7 +357,7 @@ __global__ void k_save(Everywhere s, cx *out, int64_t count) {
 __global__ void k_grams(Everywhere s, int64_t first, float *F, const cx *saved, int64_t count) {
   const Threads team;
   cx *const line = reinterpret_cast<cx *>(scratch);
-  const int k = s.k, all = s.fields() * k, more = s.side[2] - 1, wide = SPAN + more;
+  const int k = s.k, all = s.fields() * k, more = s.side[2] - 1, wide = int(blockDim.x) + more;
   const int64_t nx = s.n[2], row = s.n[1] * nx;
   for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
     const Row at(s, b);
@@ -515,7 +516,7 @@ template <int K>
 __global__ void k_write(Everywhere s, int64_t first, const float *F, int64_t count) {
   const Threads team;
   float *const re = reinterpret_cast<float *>(scratch);
-  const int k = K ? K : s.k, more = s.side[2] - 1, wide = SPAN + more, fields = s.fields();
+  const int k = K ? K : s.k, more = s.side[2] - 1, wide = int(blockDim.x) + more, fields = s.fields();
   float *const im = re + k * wide;
   const int64_t nx = s.n[2], row = s.n[1] * nx;
   for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
@@ -589,16 +590,23 @@ struct Card {
   static bool takes(const Everywhere &s) {
     return s.fields() * s.k * (SPAN + s.side[2] - 1) * sizeof(cx) <= 47 * 1024;
   }
-  int64_t rows() const { return s.n[1] * ((s.n[2] + SPAN - 1) / SPAN); }
+  int64_t rows(int span) const { return s.n[1] * ((s.n[2] + span - 1) / span); }
+  /// SPAN threads to a block or twice that, whichever keeps more entries under way.
+  template <class F> int span(const mrlang::Fitted &fitted, F bytes) const {
+    return bytes(2 * SPAN) > 47 * 1024 ? SPAN : fitted.span(s.n[2], SPAN, 2 * SPAN, bytes);
+  }
 
   void save(cx *at) const {
     const int64_t count = (s.side[0] - 1) * s.fields() * s.k * s.n[1];
     k_save<<<blocks(count), 128, 0, stream>>>(s, at, count);
   }
   void grams(int64_t z, int64_t planes, float *F, const cx *saved) const {
-    const int64_t count = planes * rows();
-    const size_t line = s.fields() * s.k * (SPAN + s.side[2] - 1) * sizeof(cx);
-    k_grams<<<blocks(count), SPAN, line, stream>>>(s, z, F, saved, count);
+    const auto line = [&](int span) {
+      return s.fields() * s.k * (span + s.side[2] - 1) * sizeof(cx);
+    };
+    const int threads = span(mrlang::Fitted(k_grams), line);
+    const int64_t count = planes * rows(threads);
+    k_grams<<<blocks(count), threads, line(threads), stream>>>(s, z, F, saved, count);
   }
   void sums(float *F, int64_t outer, int64_t n, int64_t inner, int side, bool around) const {
     const int64_t count = outer * ((inner + 127) / 128);
@@ -611,8 +619,9 @@ struct Card {
     with_joint(s.k, [&](auto K) {
       constexpr int k = decltype(K)::value;
       if constexpr (k > 0) {
-        const int64_t count = planes * ((row + 127) / 128);
-        k_shrink<k><<<blocks(count), 128, 0, stream>>>(F, row, s.t, count, two, total, s.part);
+        const int threads = mrlang::Fitted(k_shrink<k>).block(planes * row, 128);
+        const int64_t count = planes * ((row + threads - 1) / threads);
+        k_shrink<k><<<blocks(count), threads, 0, stream>>>(F, row, s.t, count, two, total, s.part);
       } else {
         const int64_t count = planes * row;
         const size_t bytes = scratch_bytes(s.k, two ? 3 : 2);
@@ -622,11 +631,14 @@ struct Card {
     });
   }
   void write(int64_t z, int64_t planes, const float *F) const {
-    const int64_t count = planes * rows();
-    const size_t lines = 2 * s.k * (SPAN + s.side[2] - 1) * sizeof(float);
+    const auto lines = [&](int span) {
+      return 2 * s.k * (span + s.side[2] - 1) * sizeof(float);
+    };
     with_joint(s.k, [&](auto K) {
       constexpr int k = decltype(K)::value;
-      k_write<k><<<blocks(count), SPAN, lines, stream>>>(s, z, F, count);
+      const int threads = span(mrlang::Fitted(k_write<k>), lines);
+      const int64_t count = planes * rows(threads);
+      k_write<k><<<blocks(count), threads, lines(threads), stream>>>(s, z, F, count);
     });
   }
   void move(float *F, int64_t to, int64_t from, int64_t count) const {

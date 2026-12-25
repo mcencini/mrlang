@@ -1946,77 +1946,6 @@ def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch)
     assert "1 fused kernel" in plan and "varies along 2 of" in plan
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
-@pytest.mark.parametrize("coefficients", [1, 4])
-@pytest.mark.parametrize("coils", [0, 3])
-@pytest.mark.parametrize("storage", [None, torch.bfloat16])
-def test_pair_kernels_agree_with_the_generated_sets(coefficients, coils, storage):
-    """bartorch's pair kernels (paired_cuda.so) against the generated set
-    kernels, on the 32^3 grid they are built for."""
-    from mrlang import _apply, _paired
-
-    if not _paired.takes((32, 32, 32), coefficients):
-        pytest.skip("paired_cuda.so is not built for this case")
-    g = torch.Generator().manual_seed(12)
-    n, frames = 32, 6
-    lead = () if coefficients == 1 else (frames,)
-    traj = ((torch.rand(*lead, 4000, 3, generator=g) - 0.5) * n).cuda()
-    B = (
-        None
-        if coefficients == 1
-        else torch.randn(coefficients, frames, generator=g).cuda()
-    )  # noqa: E501
-    image = (n, n, n) if B is None else (coefficients, n, n, n)
-    results = {}
-    if coils:
-        maps = torch.randn(coils, n, n, n, dtype=torch.complex64, generator=g).cuda()
-    for how in ("sets", "pairs"):
-        if coils:
-            E = mr.Sense(maps, traj=traj, basis=B, toeplitz=how)
-        else:
-            E = mr.NUFFT(traj, image, basis=B, toeplitz=how, storage=storage)
-        x = torch.randn(
-            image, dtype=torch.complex64, generator=torch.Generator().manual_seed(1)
-        ).cuda()  # noqa: E501
-        results[how] = E.N(x)
-        if how == "pairs":
-            assert "pair kernels" in E.N.plan()
-            if coils:
-                # The maps go through the kernels a coil at a time, with a
-                # basis too: no image of all coils before or after.
-                assert "Coils.H @ Pairs @ Coils" in E.N.plan()
-            # Written where a solver wants it, whatever was there.
-            pairs, into = _apply._plan(E.N, x.device).steps[-1].op, x + 3
-            assert pairs._apply_native(x, into) is into
-            assert (into - results[how]).norm() <= 1e-6 * into.norm()
-    scale = results["sets"].norm()
-    assert (results["pairs"] - results["sets"]).norm() <= 1e-4 * scale
-    if coils:
-        # Maps kept as k-space kernels are made for a coil at a time.
-        small = mr.coil_kernels(maps, 9)
-        whole = mr.Sense(mr.kernels_to_maps(small, (n, n, n)), traj=traj, basis=B)
-        C = mr.CoilKernels(small, image)
-        E = mr.NUFFT(traj, C.oshape, basis=B, toeplitz="pairs") @ C
-        assert "Coils.H @ Pairs @ Coils" in E.N.plan()
-        want = whole.N(x)
-        assert (E.N(x) - want).norm() <= 1e-3 * want.norm()
-        assert C._bank.made is None and not C._scratch
-    # The function in host memory, a pair of sets at a time on the card
-    # (bartorch's psf_host with unit 2), in the type it was asked in.
-    if coils:
-        E = mr.Sense(maps, traj=traj, basis=B, toeplitz="pairs")
-        nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
-    else:
-        E = nufft = mr.NUFFT(traj, image, basis=B, toeplitz="pairs", storage=storage)
-    nufft._stream_pairs = True
-    plan = E.N.plan()
-    assert "in host memory" in plan and "a pair of sets" in plan
-    for _ in range(3):  # back and forth through the slots
-        got = E.N(x)
-        bound = 5e-3  # streamed, the function is bfloat16 (bartorch's to_bf16)
-        assert (got - results["sets"]).norm() <= bound * scale
-
-
 @pytest.mark.parametrize("how", ["sets", "grid", "lines"])
 @pytest.mark.parametrize("every", ["frame", "sample"])
 @pytest.mark.parametrize("weighted", [False, True])
@@ -2036,24 +1965,6 @@ def test_a_basis_of_one_row_is_a_weight(how, every, weighted):
     want, got = A.N(x), one.N(x)
     assert (got - want).norm() <= 1e-3 * want.norm()
     assert not any(type(f).__name__ == "Mix" for f in one.N._factors())
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
-def test_octet_kernels_agree_with_the_generated_sets():
-    """bartorch's octet kernels (ops/octet.cu) against the set kernels, on a
-    grid whose axes differ, with and without coil maps."""
-    torch.manual_seed(0)
-    shape = (24, 32, 28)
-    traj = (torch.rand(4000, 3) - 0.5).cuda() * torch.tensor(shape).cuda()
-    maps = torch.randn(3, *shape, dtype=torch.complex64).cuda()
-    x = torch.randn(shape, dtype=torch.complex64).cuda()
-    for operator, v in (
-        (lambda how: mr.NUFFT(traj, shape, toeplitz=how), x),
-        (lambda how: mr.Sense(maps, traj=traj, toeplitz=how), x),
-    ):
-        want = operator("sets").N(v)
-        got = operator("octet").N(v)
-        assert (got - want).norm() / want.norm() < 2e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -2418,9 +2329,13 @@ def test_gradients_of_maps_and_weights_keep_the_merged_step(
                     out, [t for t in v if t.requires_grad], some(*out.shape)
                 )
                 found.append([out.detach(), *back])
-            # The transform's own error in 2-D is 2.2e-3 here, by coil images too.
+            # The transform's own error, by coil images too: 2.2e-3 in 2-D, 3e-4 in
+            # 3-D on a processor.  A card's kernel is one point narrower than
+            # FINUFFT's in 3-D: A.N is 3.1e-3 off, and as much with the card's code
+            # run on a processor (test_nufft_on_host.py) for any other samples.
+            limit = 4e-3 if len(spatial) == 3 and device == "cuda" else 3e-3
             for a, b in zip(*found, strict=True):
-                assert a.dtype == b.dtype and rel(b, a) < 3e-3, (name, asked)
+                assert a.dtype == b.dtype and rel(b, a) < limit, (name, asked)
 
 
 @pytest.mark.parametrize("rank", [0, 2])
@@ -2503,6 +2418,42 @@ def test_frames_of_their_own_pass_gradients_through_the_normal(of):
         given = maps if of == "maps" else weights
         found += torch.autograd.grad((y.conj() * x.flip(0)).sum().real, given)
     assert rel(*found) < 1e-3
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_a_processor_convolves_at_once_within_half_of_the_budget(rank):
+    """Frequency sets one after another hold as much on a processor and take four
+    times as long; beyond half of the budget the samples are gridded."""
+    from mrlang import _runtime
+    from mrlang._call import extension
+
+    if _runtime.cpu_lines() is None or not hasattr(extension(), "gridded_on_host"):
+        pytest.skip("the libraries are not there")
+    g = torch.Generator().manual_seed(8)
+    n, frames = 64, 8
+    maps = torch.randn(2, n, n, n, dtype=torch.complex64, generator=g)
+    basis = torch.randn(rank, frames, generator=g) if rank else None
+    x = torch.randn(*((rank,) if rank else ()), n, n, n, dtype=torch.complex64)
+    traj = (torch.rand(frames, n**3 // 2, 3, generator=g) - 0.5) * n
+    entries = rank * (rank + 1) // 2 or 1
+    stored = entries * 8 * n**3 * (2 if rank else 4)  # bfloat16 across coefficients
+
+    def normal(budget, **how):
+        with mr.memory(budget=budget):
+            return mr.Sense(maps, traj=traj, basis=basis, **how).N
+
+    def held(N):
+        kept = [getattr(f, "weights", None) for f in N._factors()]
+        return [k.numel() * k.element_size() for k in kept if k is not None]
+
+    N = normal(4 * stored)
+    assert stored in held(N)
+    assert stored in held(normal(stored, toeplitz=True))
+    if rank:  # an accuracy that bfloat16 does not have
+        assert 2 * stored in held(normal(None, toeplitz=True, psf_tolerance=1e-4))
+    tight = normal(stored)
+    assert any(isinstance(f, mr.NUFFT) for f in tight._factors())
+    assert rel(N(x), tight(x)) < 3e-3
 
 
 @pytest.mark.parametrize("rank", [0, 3])
@@ -4336,7 +4287,6 @@ def test_a_tighter_operator_keeps_its_function_at_the_defaults():
         assert _nufft._psf_settings(loose) == (1e-2, 1.25)
         asked = mr.NUFFT(traj, (8, 8, 8), psf_tolerance=1e-5)
         assert _nufft._psf_settings(asked) == (1e-5, 2.0)  # not 1.25 below 1e-4
-        assert _nufft._psf_settings(tight, True) == (1e-6, 2.0)  # the octet's
     finally:
         _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = was
 
@@ -4836,3 +4786,12 @@ def test_off_resonance_goes_along_the_readout(shots):
         4, shots, 32
     )
     assert (A(x) - y).norm() < 5e-3 * y.norm()
+
+
+def test_maps_in_double_and_an_image_in_single_are_told_apart(monkeypatch):
+    monkeypatch.setenv("MRLANG_JIT", "0")
+    maps = torch.randn(3, 8, 8, dtype=torch.complex128)
+    A = mr.Sense(maps, mask=torch.ones(8, 8))
+    for op in (A, A.H, A.N):
+        with pytest.raises(mr.MissingKernel, match="maps.to"):
+            op(torch.ones(op.ishape, dtype=torch.complex64))

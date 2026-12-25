@@ -36,13 +36,13 @@
 #include <utility>
 #include <vector>
 
+#include "caches.h"
 #include "counts.h"
 
 namespace mrlang::host {
 
 using cost::COMPLEX;
 using cost::entries;
-using cost::OWN;
 using cost::Shape;
 using counts::Kind;
 using counts::Link;
@@ -480,7 +480,7 @@ inline std::vector<Trip> lines(const Operator &op, int64_t threads) {
         {c.items > 1 || c.coils == 1 ? c.items : 0, false}, {c.items * c.coils, true}};
     for (const auto &[pieces, summed] : ways) {
       // At their own size also beyond a core's cache (lines.cuh, `planes_in_turn`).
-      if (!pieces || (!c.same && own > double(OWN)))
+      if (!pieces || (!c.same && own > double(own_volume(threads, c.count))))
         continue;
       bool good = threads == 1
                       ? c.same

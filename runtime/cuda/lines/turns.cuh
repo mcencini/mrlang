@@ -421,7 +421,7 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 	const unsigned P = l.P, Q = T + 1;
 	const unsigned nx = (unsigned)op.n[2], ny = (unsigned)op.n[1], nz = (unsigned)op.n[0];
 	const bool inner = (2 == leg.axis);
-	cplx* tile = staged(smem, table, P, tid, nthreads);
+	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	/* Line c starts at `start` + c `next` and goes on by `step`. */
 	const unsigned tiles = (nx + T - 1) / T, b = (unsigned)block;

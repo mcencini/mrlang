@@ -200,6 +200,11 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
     sample: the normal operator of a basis under a sampling pattern).  The
     adjoint applies the conjugate transpose.  One pass in each direction.
 
+    With `over = n` the matrix varies over the `n` axes before `axis` too, and the
+    weights have them first: `w[h.., k, j, i..]`.  This is off-resonance in
+    echo-planar imaging, where every partition has a matrix from phase encodes to
+    lines for each place along the readout.
+
     With `packed`, the matrix is Hermitian and only its upper triangle is
     given, as one leading dimension of `n (n + 1) / 2` entries in BART's
     order (`upper_triag_idx` in src/num/triagmat.c: entry `(i, j)` with
@@ -215,7 +220,8 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
   }];
   let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$places,
                        I64Attr:$axis,
-                       DefaultValuedAttr<BoolAttr, "false">:$packed);
+                       DefaultValuedAttr<BoolAttr, "false">:$packed,
+                       DefaultValuedAttr<I64Attr, "0">:$over);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights (`at` $places^)? attr-dict `:` type($weights) (`,` type($places)^)? `as` type($result)";
   let hasVerifier = 1;

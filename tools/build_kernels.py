@@ -47,6 +47,7 @@ from mrlang._epg import (
 )
 
 # noqa: E402
+from mrlang._line_times import by_tables  # noqa: E402
 from mrlang._linop import form  # noqa: E402
 
 
@@ -360,6 +361,10 @@ def catalog() -> list[mr.LinearOperator]:
     M = mr.Mix(r(3, 2), (2, 2), axis=1)
     add(M)
     add(mr.Diagonal(c(3), (2, 3)) @ M @ mr.Diagonal(c(2), (2, 2)))
+
+    # The lines of an echo train at one place along the readout, off-resonance and all:
+    # a matrix that changes with the partition, times two tables (_line_times.py).
+    add(by_tables(c(2, 3, 2, 2), c(2, 1, 2, 2, 2), c(2, 2, 2, 2)))
 
     # A set's ramps alone, so that a product the catalog does not hold whole
     # (two Toeplitz operators in a row) still runs, factor by factor.

@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _apply, _call, _lattice, _priors, _stream
+from . import _apply, _call, _lattice, _priors, _runtime, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._field import Strained
@@ -635,6 +635,25 @@ def layout(shape: Sequence[int], joint: Sequence[int]) -> Layout | None:
     return out
 
 
+def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
+    """Shrink ``x`` in place as the solvers do, on a processor: PyTorch takes
+    the norm along an outer axis one entry at a time.  False: not done."""
+    wide = x.dtype is torch.complex128
+    if x.device.type != "cpu" or not (wide or x.dtype is torch.complex64):
+        return False
+    wrapped = torch._C._functorch.is_functorch_wrapped_tensor(x)
+    if wrapped or x.is_conj() or not x.is_contiguous():
+        return False
+    lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
+    if not hasattr(lib, "mrlang_cpu_shrink") or how is None:
+        return False
+    if x.numel():
+        at, threads = x.data_ptr(), torch.get_num_threads()
+        lib.mrlang_cpu_shrink(at, ctypes.byref(how), float(t), threads)
+        torch.autograd.graph.increment_version(x)
+    return True
+
+
 class Prox(ctypes.Structure):
     _fields_ = [
         ("kind", ctypes.c_int32),
@@ -659,6 +678,7 @@ class Prox(ctypes.Structure):
         ("each", ctypes.c_void_p),
         ("begin", ctypes.c_int64),
         ("levels", ctypes.c_void_p),
+        ("derivative", ctypes.c_void_p),
     ]
 
 
@@ -721,6 +741,7 @@ class ProxStep:
         #: Whether it is called with what is in host memory as it is.
         self.from_host = bool(getattr(prior, "from_host", False))
         self.steps, self.each, self._draw = [], (), None
+        self.shifts = None
         self.c = c = Prox()
         c.size = math.prod(self.shape)
         c.rank = len(self.shape)
@@ -792,9 +813,14 @@ class ProxStep:
             for a, s in zip(axes, draw(), strict=True):
                 table[i * self.c.rank + a] = s
         self.c.shifts, self.c.shift_count, self._draw = table, turns, draw
+        self.shifts = table  # who keeps it past the next draw needs the array itself
 
-    def shuffle(self, turns: int) -> None:
-        """Draws the random shifts of the next ``turns`` applications."""
+    def shuffle(self, turns: int, given=None) -> None:
+        """Draws the random shifts of the next ``turns`` applications, or takes those
+        that another step had."""
+        if given is not None:
+            self.c.shifts, self.c.shift_count = given, turns
+            return
         if self._draw is not None:
             self._draws(turns, False, self._draw)
         for step, c in zip(self.steps, self.each, strict=True):
@@ -813,6 +839,8 @@ class ProxStep:
         fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
         c.kind = PROX_LOW_RANK
         c.function = ctypes.cast(fn, ctypes.c_void_p)
+        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank_derivative")
+        c.derivative = ctypes.cast(fn, ctypes.c_void_p)
         c.table = table
         c.weight = plain(weight / prior.weight) if prior.weight else 1.0
         c.coefficients = -1 if prior._window() is None else room
@@ -1088,8 +1116,7 @@ class Fista(ctypes.Structure):
         ("steps", ctypes.POINTER(ctypes.c_double)),
         ("shrinks", ctypes.POINTER(ctypes.c_double)),
         *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
-        ("started", ctypes.c_int32),
-        ("result", ctypes.c_int32),
+        *[(n, ctypes.c_int32) for n in ("started", "result", "optimized", "padding")],
     ]
 
 
@@ -1362,7 +1389,7 @@ def fista(
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
     in turn, the coefficients of a wavelet prior.  A prior that is called back
-    has that block's memory meanwhile."""
+    has that block's memory meanwhile.  With "optimized" as ``pqr`` it is ``pogm``."""
     x = _start(b, x0)
     b = b.contiguous()
     pool = Pool([x, torch.empty_like(x), x, b])
@@ -1378,10 +1405,9 @@ def fista(
         hooks,
         *(x.numel(), len(steps), max(check, 1)),
         *(_doubles([s[k] for s in steps]) for k in (0, 1)),
-        *pqr,
+        *((0.0, 0.0, 0.0) if pqr == "optimized" else pqr),
         tol,
-        int(started),
-        0,
+        *(int(started), 0, int(pqr == "optimized")),
     )
     done = launch("fista", pool, run)
     return pool.buffers[run.result], done

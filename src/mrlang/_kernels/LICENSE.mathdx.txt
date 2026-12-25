@@ -1,6 +1,5 @@
-paired_cuda.so and lines_fast_cuda.so contain code from NVIDIA MathDx
-(cuFFTDx).  That code is
-not under mrlang's MIT licence: it stays under NVIDIA's terms, below, and
+lines_fast_cuda.so contains code from NVIDIA MathDx (cuFFTDx).  That code
+is not under mrlang's MIT licence: it stays under NVIDIA's terms, below, and
 is licensed only for use on systems with NVIDIA GPUs.
 
 LICENSE AGREEMENT FOR NVIDIA MATH LIBRARIES SOFTWARE DEVELOPMENT KITS

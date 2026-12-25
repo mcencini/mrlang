@@ -15,6 +15,13 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(params=(40, 200), autouse=True)
+def registers(request, monkeypatch):
+    """Of every kernel, which decide the threads of a block: 40 leave the A40 room for
+    128 threads a stretch of a row, 200 make the blocks of small matrices narrower."""
+    monkeypatch.setenv("MRLANG_HOST_REGISTERS", str(request.param))
+
+
 @pytest.fixture(scope="module")
 def card(tmp_path_factory):
     lib = card_on_host.library("low_rank", tmp_path_factory.mktemp("low_rank"))
@@ -45,6 +52,7 @@ def card(tmp_path_factory):
         ((20, 7, 5), (1, 2), None, dict(block=2)),
         ((9, 13, 11), (1, 2), None, dict(block=5)),
         ((3, 9, 70), (1, 2), None, dict(block=(4, 8), overlapping=True)),
+        ((3, 5, 200), (1, 2), None, dict(block=(4, 8), overlapping=True)),
     ],
 )
 def test_kernels(card, shape, axes, joint, options):
@@ -89,6 +97,7 @@ def test_kernels(card, shape, axes, joint, options):
         ((20, 7, 5), (1, 2), None, dict(block=2)),
         ((9, 13, 11), (1, 2), None, dict(block=5)),
         ((3, 9, 70), (1, 2), None, dict(block=(4, 8), overlapping=True)),
+        ((3, 5, 200), (1, 2), None, dict(block=(4, 8), overlapping=True)),
     ],
 )
 def test_derivative(card, shape, axes, joint, options):

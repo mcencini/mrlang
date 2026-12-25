@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -45,6 +46,26 @@ inline cudaError_t cudaGetLastError() {
   return apart.exchange(false) ? cudaErrorInvalidValue : cudaSuccess;
 }
 inline const char *cudaGetErrorString(cudaError_t) { return "invalid argument"; }
+
+#ifndef MRLANG_LINES_ON_HOST // cuda_lines.h has a card of its own
+// A card as an A40, whose compiler gave every kernel the registers that the
+// test asks for (MRLANG_HOST_REGISTERS).
+struct cudaFuncAttributes {
+  int numRegs, maxThreadsPerBlock;
+};
+enum { cudaDevAttrMultiProcessorCount, cudaDevAttrComputeCapabilityMajor,
+       cudaDevAttrComputeCapabilityMinor };
+inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *) {
+  const char *asked = getenv("MRLANG_HOST_REGISTERS");
+  *a = {asked ? atoi(asked) : 40, 1024};
+  return cudaSuccess;
+}
+inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
+inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {
+  *value = what == cudaDevAttrMultiProcessorCount ? 84 : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
+  return cudaSuccess;
+}
+#endif
 enum { cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 inline void cudaMemcpyAsync(void *to, const void *from, size_t n, int, cudaStream_t) {
   std::memcpy(to, from, n);
