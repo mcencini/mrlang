@@ -7,7 +7,6 @@ seconds that ``_choices.py`` and ``_schedules.py`` predict.
 
 from __future__ import annotations
 
-import math
 import os
 
 import torch
