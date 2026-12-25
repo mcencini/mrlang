@@ -23,3 +23,6 @@ runs:
         cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
           -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
         cmake --build build/compiler
+        # The catalog of kernels is written with the rules of this very commit,
+        # not with those of the library in the repository.
+        cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
