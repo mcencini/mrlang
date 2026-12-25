@@ -29,6 +29,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from . import _cost, _layout, _stream
+from ._apply import _leading
 from ._linop import LinearOperator
 
 #: Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
@@ -65,24 +66,68 @@ def _asked() -> int | None:
     return int(asked) if asked.isdigit() else None
 
 
-def _apart(prior, rank: int) -> bool:
-    """Whether a prior, moved, leaves the places along the first axis of an
-    image of ``rank`` axes apart."""
+def _axes(prior) -> tuple[int, ...] | None:
+    """The axes along which a prior looks from one voxel to another; None where
+    that is not known, or its weight has a value for every voxel."""
     from . import priors  # made on top of the solvers
 
     known = (
         *(priors.L1, priors.L2, priors.NonNegative, priors.Wavelet),
         *(priors.TotalVariation, priors.TotalGeneralizedVariation),
     )
+    given = [v for v in vars(prior).values() if torch.is_tensor(v)]
+    if type(prior) not in known or any(v.numel() != 1 for v in given):
+        return None
+    return (*getattr(prior, "axes", ()), *getattr(prior, "joint_axes", ()))
+
+
+def _apart(prior, rank: int) -> bool:
+    """Whether a prior, moved, leaves the places along the first axis of an
+    image of ``rank`` axes apart."""
     if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
         return True
-    if type(prior) not in known:
-        return False
-    given = [v for v in vars(prior).values() if torch.is_tensor(v)]
-    if any(v.numel() != 1 for v in given):  # a weight for every voxel
-        return False
-    axes = (*getattr(prior, "axes", ()), *getattr(prior, "joint_axes", ()))
-    return all(a % rank for a in axes)
+    axes = _axes(prior)
+    return axes is not None and all(a % rank for a in axes)
+
+
+def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
+    """``b`` as images of ``normal`` one after another, where it has more axes
+    in front (frames, repetitions) and no prior looks from one to the next: then
+    every image is a problem of its own.  None otherwise."""
+    if not isinstance(normal, LinearOperator) or not b.numel():
+        return None
+    if _leading(normal, b) is None:
+        return None
+    rank = len(normal.ishape)
+    for p in priors:
+        axes = _axes(p) if hasattr(p, "prox") else None
+        # An axis counted from the front is one of the stack.
+        if axes is None or not all(-rank <= a < 0 for a in axes):
+            return None
+    return b.reshape(-1, *normal.ishape)
+
+
+def replay(priors: Sequence) -> Callable[[], None]:
+    """Sets the random shifts of the priors back to where they are now: they are
+    those of one run, for every part and image."""
+    made = [getattr(p, "_generator", None) for p in priors]
+    drawn = [(g, g.get_state()) for g in made if g is not None]
+
+    def back() -> None:
+        for g, state in drawn:
+            g.set_state(state)
+
+    return back
+
+
+def each(run: Callable, priors: Sequence, stack, x0=None) -> torch.Tensor:
+    """``run(b, x0)`` of every image of a stack."""
+    out = torch.empty_like(stack, memory_format=torch.contiguous_format)
+    back = replay(priors)
+    for i, b in enumerate(stack):
+        back()
+        out[i] = run(b, None if x0 is None else x0[i])
+    return out
 
 
 def plan(
@@ -136,9 +181,7 @@ class Places:
         #: Stands for one array of the solver.
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
         self._at = -1
-        # The random shifts of a prior are those of one run, for every part.
-        made = [getattr(p, "_generator", None) for p in priors]
-        self._drawn = [(g, g.get_state()) for g in made if g is not None]
+        self._replay = replay(priors)
 
     def _starts(self) -> list[int]:
         """The last part begins earlier and not all of it is new, so that one
@@ -168,22 +211,27 @@ class Places:
             found = max(found, value(self.normal, self._bring(self.b, at)))
         return found
 
-    def solve(self, run: Callable, x0=None, tol: float = 0.0) -> torch.Tensor:
-        """The image, from ``run(normal, b, priors, x0, tol)`` of every part."""
-        out = torch.empty_like(self.b, memory_format=torch.contiguous_format)
-        into = out.permute(self.flat.order)
-        size = float(torch.linalg.vector_norm(self.b)) if tol > 0 else 0.0
+    def solve(self, run: Callable, x0=None, tol: float = 0.0, stack=None):
+        """The image, from ``run(normal, b, priors, x0, tol)`` of every part.
+        With a ``stack`` of images (and of ``x0``) in place of the one planned
+        for, all of them: the maps of a part are brought once."""
+        given = self.b[None] if stack is None else stack
+        if x0 is not None and stack is None:
+            x0 = x0[None]
+        out = torch.empty_like(given, memory_format=torch.contiguous_format)
+        sizes = [float(torch.linalg.vector_norm(b)) if tol > 0 else 0.0 for b in given]
         share = math.sqrt(self.size / self.count)
         for at in self._starts():
             self._open(at)
-            for g, state in self._drawn:
-                g.set_state(state)
-            b = self._bring(self.b, at)
-            own, limit = 1.0, tol
-            if tol > 0:
-                own = float(torch.linalg.vector_norm(b))
-            if own > 0 and tol > 0:
-                limit = tol * share * size / own
-            x = run(self.normal, b, self.priors, self._bring(x0, at), limit)
-            into.narrow(0, at, self.size).copy_(x)
-        return out
+            for i, whole in enumerate(given):
+                self._replay()
+                b = self._bring(whole, at)
+                own, limit = 1.0, tol
+                if tol > 0:
+                    own = float(torch.linalg.vector_norm(b))
+                if own > 0 and tol > 0:
+                    limit = tol * share * sizes[i] / own
+                start = None if x0 is None else self._bring(x0[i], at)
+                x = run(self.normal, b, self.priors, start, limit)
+                out[i].permute(self.flat.order).narrow(0, at, self.size).copy_(x)
+        return out[0] if stack is None else out
