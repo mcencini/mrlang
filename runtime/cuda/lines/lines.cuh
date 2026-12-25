@@ -595,6 +595,7 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 {
 	const unsigned Q = T + 1;
 	const unsigned P = l.P;
+	l.swizzle = swizzle_for(l.log2);
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
@@ -610,7 +611,7 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 	/* A line at a time, its neighbours in memory to neighbouring threads. */
 	ahead(T, filled, tid, nthreads,
 		[&](unsigned c, unsigned j) { return (bx * T + c < rows) ? B[(bx * T + c) * nx + j] : czero(); },
-		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
+		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)swizzled(j, l.swizzle) * Q + c] = v; });
 
 	MRLANG_SYNC();
 	forward(tile, Q, T, l, smem, filled, tid, nthreads);
@@ -619,7 +620,7 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 	for (unsigned k = tid; k < P; k += nthreads) {
 
 		const unsigned f = visited(k, P);
-		cplx* at = tile + (size_t)spot_of(l, f, outer.centred) * Q;
+		cplx* at = tile + (size_t)swizzled(spot_of(l, f, outer.centred), l.swizzle) * Q;
 
 		for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++)
 			at[c] = op.mid(starts[(size_t)c * Q] + f, at[c]);
@@ -630,7 +631,7 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 
 	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
 		if (bx * T + w.row < rows)
-			B[(bx * T + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
+			B[(bx * T + w.row) * nx + w.col] = tile[(size_t)swizzled(w.col, l.swizzle) * Q + w.row];
 }
 
 /* One line that is the whole of the data (a transform along one axis):
@@ -679,7 +680,7 @@ MRLANG_DEVICE void middle_tile(const Op& op, cplx* tile, unsigned Q, unsigned ma
 	for (unsigned k = tid; k < l.P; k += nthreads) {
 
 		const unsigned f = visited(k, l.P);
-		cplx* at = tile + (size_t)spot_of(l, f, centred) * Q;
+		cplx* at = tile + (size_t)swizzled(spot_of(l, f, centred), l.swizzle) * Q;
 		cplx v[(0 != R) ? R : MRLANG_LINES_MOST];
 
 		MRLANG_UNROLL
@@ -722,13 +723,14 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	const unsigned T = count;
 	const unsigned Q = T + 1;
 	const unsigned P = l.P;
+	l.swizzle = swizzle_for(l.log2);
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
-			tile[(size_t)j * Q + c] = B[c * apart + row * nx + j];
+			tile[(size_t)swizzled(j, l.swizzle) * Q + c] = B[c * apart + row * nx + j];
 
 	MRLANG_SYNC();
 	forward(tile, Q, T, l, smem, filled, tid, nthreads);
@@ -740,7 +742,7 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
-			B[c * apart + row * nx + j] = tile[(size_t)j * Q + c];
+			B[c * apart + row * nx + j] = tile[(size_t)swizzled(j, l.swizzle) * Q + c];
 }
 
 /* A pointer of image k where those of image 0 and 1 are `a` and `b`. */
@@ -961,7 +963,7 @@ inline Blocks blocks_for(unsigned kind, unsigned P, unsigned count, size_t lines
 	if (PASS_MIXED == kind)
 		b.lines = count;
 	else if ((0 == asked) && (0 != best.lines))
-		b.lines = best.lines;
+		b.lines = (PASS_INNER == kind) ? row_tile_for(P, best.lines) : best.lines;
 	else if (PASS_INNER == kind)
 		b.lines = row_tile_for(P, asked);
 	else
