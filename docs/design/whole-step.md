@@ -16,7 +16,8 @@ as calculated.
 | axis order, solves taken apart | `_layout.py`, `_places.py`, `_items.py`; the loop over the parts: `each` in `solvers.h` | asked in Python, runs in C++ |
 | slabs, what waits in host memory | `_stream.py`, `slabs.h` | C++, asked by Python |
 | the Toeplitz function's schedule | `_schedules.py`, `schedules.h` | C++, asked by Python |
-| which patches of a network stay recorded | `_keeping.py` | Python |
+| which patches of a network stay recorded | `_keeping.py`, `budget.h` | C++, asked by Python |
+| patches and planes a pass, graphs, the order of the axes | `_denoiser.py`, `_wcrr.py`, `patches.h` | C++; Python holds the clock |
 
 Each decides by itself, with a share of the memory it assumes for the others. Two losses
 follow from that:
@@ -93,6 +94,33 @@ memory beside two. Where the connection is half as fast the averages are 1.053, 
 
 Since the units come to the card in the first product, a solver counts them as taken
 before it decides which vectors wait on the host (`_stream.to_come`).
+
+### Arrays between kernels
+
+Within one product the first question of pass 4 is which kernel may write over what it
+reads. Four rules, in the order they are asked:
+
+- **Where to cut.** A product no kernel takes whole is cut where the smallest arrays lie
+  between the pieces (`runtime/common/pieces.h`).
+- **Asked, not known.** A generated kernel says of itself, for the sizes of this call,
+  whether it may read and write one array and whether it can add into its output
+  (`emitAble`, `mrlang_lines_tune(9)`). It answers before it does any work.
+- **Sums add up.** Terms of a sum write into one array where their kernels can add.
+- **The solver lends.** A vector that a solver writes next anyway (`Program._spare`) is a
+  product's array between two kernels.
+
+Four cores, 32 x 432 x 496, the same answers to the last bit, before / now:
+
+| | ms | MiB at the peak |
+|---|---|---|
+| sum of three encodings, 8 coils | the same to 16 % less | 104 / 52 |
+| three encodings one after the other | 2000 / 330 | 575 / 52 |
+| three shots with motion, 12 coils, regular pattern | 640 to 700, by hand 670 to 910 | 211 / 104, by hand 106 |
+| CG, 4 iterations, on the shots | 3360 / 3090 | 366 / 261 |
+| CG, 4 iterations, on the sum | 784 / 740 | 261 / 209 |
+
+On a card the rotations answer (`turn_volume`), and sums already added into one array; the kernels with
+coils read their input once a coil, so it cannot be their output. Not run on a card yet.
 
 ### What a training step holds
 

@@ -23,7 +23,7 @@ from torch import nn
 
 from . import _native, _parts, _stream, _tape, _turns
 from ._autograd import Once, apart, images_only, live, tracked
-from ._blocks import ProximalBlock
+from ._blocks import ProximalBlock, _learns
 from ._linop import LinearOperator
 from ._unrolled import _each, _fields, _scans, _tensors, _with
 
@@ -163,7 +163,7 @@ class FixedPoint(nn.Module):
                 state = _with(state, names, [t.new_empty(0) for t in point])
                 point, count = _iterate(step, point, *how)
         self.iterations = max(self.iterations, done + count)
-        learns = any(p.requires_grad for p in block.parameters()) or tracked(b)
+        learns = _learns(block) or tracked(b)
         moves = not isinstance(normal, LinearOperator) or live(normal)
         if not (torch.is_grad_enabled() and (learns or moves)):
             return block.output(_with(state, names, point))

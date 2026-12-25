@@ -267,6 +267,126 @@ struct GatherTerms : OpRewritePattern<SumOp> {
   }
 };
 
+/// `a L W R + b L V R -> L (a W + b V) R` with real weights W and V: several samplings
+/// of one image by the same coils are one encoding with one function.  The weights
+/// are what somebody marked so (`weights`, a name for their form); a run of pointwise
+/// ones is one, and none is the identity.  Not where nothing is left on either side.
+struct ShareEnds : OpRewritePattern<SumOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  static int64_t formOf(Value f) {
+    if (auto adjoint = f.getDefiningOp<AdjointOp>())
+      f = adjoint.getInput();
+    auto form = f.getDefiningOp()->getAttrOfType<IntegerAttr>("weights");
+    return form ? form.getInt() : -1;
+  }
+
+  /// Whether the weights between the ends can be added to others: 0 is the form
+  /// of pointwise ones.
+  static bool canAdd(ArrayRef<Value> between, std::optional<int64_t> &form) {
+    if (between.size() != 1 &&
+        !llvm::all_of(between, [](Value f) { return formOf(f) == 0; }))
+      return false;
+    const int64_t own = between.empty() ? 0 : formOf(between.front());
+    if (own < 0 || (form && *form != own))
+      return false;
+    form = own;
+    return true;
+  }
+
+  LogicalResult matchAndRewrite(SumOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getApart() || op.getTerms().size() < 2)
+      return failure();
+    struct Group {
+      SmallVector<unsigned> of; // places in the sum
+      size_t before = 0, after = 0;
+    };
+    SmallVector<SmallVector<Value>> factors;
+    for (Value term : op.getTerms()) {
+      auto product = term.getDefiningOp<ComposeOp>();
+      if (!product)
+        return failure();
+      factors.emplace_back(product.getFactors());
+    }
+    auto between = [&](unsigned term, const Group &g) {
+      ArrayRef<Value> all = factors[term];
+      return all.drop_front(g.before).drop_back(g.after);
+    };
+    SmallVector<Group> groups;
+    for (unsigned t = 0; t < factors.size(); ++t) {
+      auto joins = [&](Group &g) {
+        ArrayRef<Value> mine = factors[t], first = factors[g.of.front()];
+        if (op.getIm()[t] != 0 || op.getIm()[g.of.front()] != 0)
+          return false;
+        const bool alone = g.of.size() == 1;
+        const size_t most = std::min(mine.size(), first.size());
+        Group with = g;
+        with.before = with.after = 0;
+        while (with.before < (alone ? most : g.before) &&
+               with.before < most &&
+               sameOperator(mine[with.before], first[with.before]))
+          ++with.before;
+        while (with.after < (alone ? most : g.after) &&
+               with.before + with.after < most &&
+               sameOperator(mine[mine.size() - 1 - with.after],
+                            first[first.size() - 1 - with.after]))
+          ++with.after;
+        if (with.before + with.after == 0)
+          return false;
+        with.of.push_back(t);
+        std::optional<int64_t> form;
+        if (!llvm::all_of(with.of, [&](unsigned k) {
+              return canAdd(between(k, with), form);
+            }))
+          return false;
+        g = with;
+        return true;
+      };
+      if (llvm::none_of(groups, joins))
+        groups.push_back({{t}});
+    }
+    if (groups.size() == factors.size())
+      return failure();
+    Terms all;
+    for (const Group &g : groups) {
+      const unsigned first = g.of.front();
+      Value term = op.getTerms()[first];
+      if (g.of.size() == 1) {
+        all.add({op.getRe()[first], op.getIm()[first]}, term);
+        continue;
+      }
+      // The sum's terms have the places of the products they are from.
+      Terms weights;
+      const int64_t at = g.before;
+      Type inside;
+      for (unsigned k : g.of)
+        if (!between(k, g).empty())
+          inside = between(k, g).front().getType();
+      for (unsigned k : g.of) {
+        Location loc = op.getTerms()[k].getLoc();
+        SmallVector<Value> own(between(k, g));
+        if (own.empty())
+          own.push_back(rewriter.create<ScaleOp>(loc, inside, APFloat(1.0),
+                                                 APFloat(0.0)));
+        const int64_t count = between(k, g).size();
+        auto product = rewriter.create<ComposeOp>(loc, inside, own);
+        product->setAttr("run", rewriter.getDenseI64ArrayAttr({at, count}));
+        weights.add({op.getRe()[k], op.getIm()[k]}, product);
+      }
+      ArrayRef<Value> ends = factors[first];
+      SmallVector<Value> joined(ends.take_front(g.before));
+      joined.push_back(rewriter.create<SumOp>(term.getLoc(), inside, weights.of,
+                                              weights.re, weights.im, false));
+      llvm::append_range(joined, ends.take_back(g.after));
+      all.add(1.0, rewriter.create<ComposeOp>(term.getLoc(), term.getType(),
+                                              joined));
+    }
+    all.replace(op, false, rewriter);
+    return success();
+  }
+};
+
 /// Numbers next to each other are one, and one is none.  A real number goes to
 /// the front of the product.  A complex one stays where it is until it meets
 /// its conjugate or the front: the Jacobian of a model with real parameters
@@ -1116,7 +1236,7 @@ void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
 }
 
 void mrlang::mri::populateSumRules(RewritePatternSet &patterns) {
-  patterns.add<OpenSums, GatherTerms>(patterns.getContext());
+  patterns.add<OpenSums, GatherTerms, ShareEnds>(patterns.getContext());
 }
 
 void mrlang::mri::populateNormalRules(RewritePatternSet &patterns) {

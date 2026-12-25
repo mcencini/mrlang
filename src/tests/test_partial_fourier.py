@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _runtime, tools
+from mrlang import _runtime, _solvers, tools
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -513,3 +513,51 @@ def test_homodyne_is_the_real_part_without_the_phase_of_the_centre(monkeypatch):
     v = x.clone().requires_grad_()
     tools.homodyne(v, mask).abs().square().sum().backward()
     assert v.grad.isfinite().all()
+
+
+@pytest.mark.parametrize("kind", ["phase", "frames", "a learned phase", "a sum"])
+@pytest.mark.parametrize("solver", ["cg", "admm", "a block", "a function"])
+def test_gradients_of_real_images_take_the_real_part_of_a_loss(solver, kind):
+    """A loss may see an imaginary part, which the solution has none of.  Finite
+    differences say nothing of a constant one: the solve for the gradient grew
+    without end."""
+    g = torch.Generator().manual_seed(4)
+    shape = (4, 12, 10)
+
+    def random(*s):
+        return torch.randn(*s, dtype=torch.complex64, generator=g)
+
+    maps, phase = random(3, *shape), torch.randn(shape, generator=g)
+    phase = torch.polar(torch.ones(shape), phase)
+    frames = kind == "frames"
+    mask = (torch.rand(*(3,) * frames, 4, 12, 1, generator=g) < 0.6).float()
+    basis = torch.randn(2, 3, generator=g) if frames else None
+    if kind == "a learned phase":
+        phase.requires_grad_()
+    A = mr.Sense(maps, mask=mask, phase=phase, basis=basis)
+    N = A.N + 0.5 * A.N if kind == "a sum" else A.N
+    given = A.H(random(*A.oshape)).detach()
+    loss = random(*A.ishape)
+    prior = mr.priors.TotalVariation((-1, -2), 0.3)
+    how = {"rho": 1.0, "cg_iters": 60, "cg_tol": 1e-6}
+    if solver == "a function" and kind == "a sum":
+        pytest.skip("the same as a block")
+
+    def gradients(loss):
+        b = given.clone().requires_grad_()
+        if solver == "cg":
+            x = mr.cg(N, b, iters=60, tol=1e-6)
+        elif solver == "admm":
+            x = mr.admm(N, b, prior, iters=20, **how)
+        elif solver == "a block":
+            x = mr.Unrolled(mr.ADMMBlock([prior], **how), 3)(N, b)
+        else:
+            x = _solvers._penalised(
+                N, b, [mr.Gradient(A.ishape, (-1, -2))], 1.0, None,
+                {"iters": 60, "tol": 1e-6, "check": 1},
+            )  # fmt: skip
+        wanted = [b, *([phase] if phase.requires_grad else [])]
+        return torch.autograd.grad((loss.conj() * x).real.sum(), wanted)
+
+    for whole, real in zip(gradients(loss), gradients(loss.real + 0j), strict=True):
+        assert (whole - real).norm() < 1e-3 * real.norm()

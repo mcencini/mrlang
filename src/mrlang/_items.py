@@ -369,7 +369,10 @@ class Items:
         few = _places.plan(one, self.priors, *given, items=False)
         if few is not None:
             own = (_layout._flat(self.at(i), (axis,)).between for i in rest)
-            few.normal._refilled = not all(torch.equal(w, flat.between) for w in own)
+            if not all(torch.equal(w, flat.between) for w in own):
+                for f, _ in map(_plain, few.normal._factors()):
+                    if type(f) in (Diagonal, Mix):  # in slabs of coils as well
+                        f._refilled = True
         return few
 
     def turn(self, first: int) -> None:

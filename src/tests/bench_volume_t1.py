@@ -1,0 +1,180 @@
+"""T1 of a whole volume by the nonlinear model itself: ``mr.LookLocker`` with
+coils unknown, radial spokes in all directions, every image of the inversion
+recovery encoded by spokes of its own.  No basis: BART's ``moba -L`` in three
+dimensions.
+
+40 images, 8 coils and in each image ``n^2 / 92`` spokes (400 at 192^3), 145
+times fewer than a volume of its own would need.  Each program runs by itself and
+prints its time and the peak memory beyond what it started with::
+
+    python bench_volume_t1.py FOLDER data [N]
+    python bench_volume_t1.py FOLDER fit [cpu|cuda] [8G] [Newton x inner steps]
+    python bench_volume_t1.py FOLDER steps [cpu|cuda] [8G]
+    python bench_volume_t1.py FOLDER compare
+"""
+
+import math
+import os
+import sys
+
+import mrlang as mr
+import torch
+from bench_bart_t1 import limited
+from bench_nlinv import Watch, scene
+from mrlang.tools import nlinv
+
+IMAGES, COILS, GAP = 40, 8, 0.1  # s between images
+#: T1 (s), what the readout leaves of it (R1* / R1), and the amplitude.
+TISSUES = ((0.4, 1.3, 0.9), (0.9, 1.5, 0.7), (1.6, 1.8, 1.0))
+SETTINGS = {"iters": 4, "alpha": 0.1, "alpha_min": 1e-3, "redu": 3.0}
+SETTINGS |= {"cg_iters": 60, "cg_tol": 0.01, "step": 0.95}
+
+DENSITY, MEAN = 0.015, 1.0
+#: `NUFFT`'s options.
+WAY = {"toeplitz": os.environ.get("WAY") != "gridded"}
+
+
+def times() -> torch.Tensor:
+    return GAP * (torch.arange(IMAGES) + 0.5)
+
+
+def truth(n: int):
+    """R1*, Mss and M0, and the coil maps."""
+    tissue, _, maps = scene(n, COILS)
+    x = torch.zeros(3, n, n, n, dtype=torch.complex64)
+    for part, (T1, ratio, M0) in zip(tissue, TISSUES, strict=True):
+        for k, v in enumerate((ratio / T1, M0 / ratio, M0)):
+            x[k] += part * v
+    return x, maps
+
+
+def spokes(n: int) -> torch.Tensor:
+    each = round(n * n / 92)
+    i = torch.arange(IMAGES * each).double()  # golden means of a sphere
+    z = 2 * (i * 0.4656 % 1) - 1
+    turn, r = 2 * math.pi * (i * 0.6823 % 1), (1 - z * z).sqrt()
+    way = torch.stack([r * turn.cos(), r * turn.sin(), z], -1)
+    along = torch.arange(2 * n) / 2 - n / 2
+    return (way[:, None] * along[:, None]).float().reshape(IMAGES, -1, 3)
+
+
+def data(n: str = "48") -> None:
+    n = int(n)
+    x, maps = truth(n)
+    traj, M = spokes(n), mr.LookLocker(times(), x.shape[1:])
+    y = torch.empty(COILS, *traj.shape[:2], dtype=torch.complex64)
+    e = torch.exp(-times()[:, None, None, None] * x[0].real)
+    for t in range(IMAGES):
+        image = x[1] - (x[1] + x[2]) * e[t]
+        A = mr.NUFFT(traj[t], (COILS, *M.oshape[1:]), tolerance=1e-5, upsampling=2.0)
+        y[:, t] = A(maps * image)
+    noise = torch.randn(y.shape, dtype=y.dtype, generator=torch.manual_seed(2))
+    y += 0.02 * y.abs().square().mean().sqrt() * noise
+    torch.save({"y": y, "traj": traj, "n": n}, "scan.pt")
+    print(f"{n}^3, {traj.shape[1] // (2 * n)} spokes an image")
+
+
+def problem(device: str):
+    scan = torch.load("scan.pt")
+    y, traj, spatial = scan["y"].to(device), scan["traj"].to(device), (scan["n"],) * 3
+    G = mr.JointCoils(mr.LookLocker(times(), spatial), COILS)
+    return y, traj, spatial, G
+
+
+def scaled(y: torch.Tensor, traj: torch.Tensor, spatial) -> tuple[float, float]:
+    """What data and encoding are multiplied by: ``E^H E`` is `DENSITY` on
+    average (what ``moba`` makes of one spoke at 192 x 192), and the last image
+    `MEAN` on average, which the centre of k-space tells."""
+    psf = (DENSITY / (traj.shape[1] / math.prod(spatial))) ** 0.5
+    centre = y[:, -1, (traj[-1] == 0).all(-1)].mean(1).norm()
+    return psf * MEAN * math.prod(spatial) ** 0.5 / float(centre), psf
+
+
+def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
+    """Coils and image of the last images together, by ``nlinv`` on their centre of
+    k-space: where a fit that begins without coils only gets after many steps.
+    Maps and coils share the ``unit`` of the images, and are as large as each
+    other."""
+    spatial, late = G.ishape[1:], 10
+    found = nlinv(
+        y[:, -late:].flatten(1), spatial, traj[-late:].flatten(0, 1), iters=14
+    )
+    # The unknowns behind these coils, from maps on the small grid.
+    small = tuple(found.image.shape)
+    maps = mr.kernels_to_maps(found.kernels, small, oversampling=found.oversampling)
+    maps /= maps.abs().square().sum(0).sqrt()
+    a = [880 * (m / n) ** 2 for m, n in zip(small, spatial, strict=True)]
+    W = mr.SmoothMaps(COILS, small, a, device=y.device)
+    grown = math.prod(spatial) / math.prod(small)
+    coils = mr.cg(W.N, W.H(maps), iters=100, lam=1e-6) * grown**0.5
+    # The image between the points of the small grid.
+    small, wide = (mr.FFT(n, axes=(0, 1, 2)) for n in (small, spatial))
+    image = wide.H(mr.Resize(spatial, small.oshape)(small(found.image)))
+    A, there, back = mr.NUFFT(traj[-1], (1, *spatial)), 0.0, 0.0
+    for c, d in zip(coils, y[:, -1], strict=True):
+        seen = A(G.smooth.each[0](c[None]) * image)[0]
+        there += float(seen.abs().square().sum())
+        back = back + torch.vdot(seen, d)
+    image *= unit * back / there
+    size = float(image.abs().square().sum() / image.abs().sum()) ** 0.5
+    x = torch.zeros(G.ishape, dtype=torch.complex64, device=y.device)
+    x[0], x[1], x[2] = 1.5, image / size, 1.5 * image / size
+    G.coefficients(x).copy_(coils * size)
+    return x
+
+
+def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None:
+    y, traj, spatial, G = problem(device)
+    P = mr.priors
+    maps = P.Parts((1, P.RealAbove()), (2, None))
+    maps = P.Successive(P.Wavelet((-3, -2, -1), 1.0, joint_axes=0), maps)
+    prior = P.Parts((3, maps), (G.pages, None))
+    ridge = torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1, 1)
+    given = [int(v) for v in steps.split("x") if v]
+    short = dict(zip(("iters", "cg_iters"), given, strict=False))
+    with limited(budget or None), Watch("fit", device):
+        data, psf = scaled(y, traj, spatial)
+        x0 = start(y, traj, G, data / psf)
+        F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
+        x = mr.irgnm(
+            F, y.mul_(data), x0, prior=prior, ridge=ridge, **(SETTINGS | short)
+        )
+    if spatial[0] <= 48:  # holds the images of all coils
+        print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
+    p = x[: G.maps]
+    torch.save(G.model.T1(p).cpu(), "T1.pt")
+
+
+def steps(device: str = "cpu", budget: str | None = None) -> None:
+    """What a fit is made of."""
+    from mrlang._model import _Problem
+
+    y, traj, _, G = problem(device)
+    x = G.initial(1.0, 1.0, 2.0, device=y.device)
+    x[3:] = 0.01
+    with limited(budget):
+        with Watch("operators and first step", device):
+            F = mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G
+            _, N, _ = _Problem(F, y).step(x)
+        N(x)
+        with Watch("J^H E^H E J, 3 times", device):
+            for _ in range(3):
+                N(x)
+
+
+def compare() -> None:
+    T1, n = torch.load("T1.pt"), torch.load("scan.pt", mmap=True)["n"]
+    tissue, _, _ = scene(n, 1)
+    for part, (known, _, _) in zip(tissue, TISSUES, strict=True):
+        # Away from other tissues, as the voxels at an edge hold two.
+        inside = -torch.nn.functional.max_pool3d(-part[None], 3, 1, 1)[0]
+        v = 100 * (T1[inside > 0] / known - 1)
+        low, mid, high = v.quantile(torch.tensor([0.25, 0.5, 0.75])).tolist()
+        print(f"T1 {known} s: {mid:+.2f} % (quarters {low:+.2f} to {high:+.2f})")
+
+
+if __name__ == "__main__":
+    folder, what, *more = sys.argv[1:]
+    os.makedirs(folder, exist_ok=True)
+    os.chdir(folder)
+    {"data": data, "fit": fit, "steps": steps, "compare": compare}[what](*more)

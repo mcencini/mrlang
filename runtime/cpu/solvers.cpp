@@ -899,6 +899,9 @@ struct Cpu : Passes<Cpu> {
 
 #define EXPORT extern "C" MRLANG_EXPORT
 
+/// Whether the loops tell a kernel what it may do with its arrays (`Step::how`).
+EXPORT int mrlang_cpu_tells() { return 1; }
+
 EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                              int64_t check, int threads) {
   Cpu v{threads};
@@ -998,4 +1001,10 @@ EXPORT void mrlang_cpu_shrink(void *z, const Layout *l, double t, int threads) {
 EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
   Cpu v{threads};
   return mix(v, *m, now, before, tol);
+}
+
+/// See `Solves`: of linear systems, then of smooth energies.  Asking clears them.
+EXPORT void mrlang_cpu_solves(int64_t *out) {
+  linear.take(out);
+  smooth.take(out + 4);
 }

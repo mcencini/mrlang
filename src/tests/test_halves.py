@@ -43,7 +43,7 @@ def solve(monkeypatch):
     def run(name, halves, scale=1.0, **how):
         monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
         normal, b = problem((18, 12, 14))
-        given = {"iters": 60} | how
+        given = {"iters": 60, "cg_drop": 0} | how
         with torch.no_grad():
             x = mr.admm(normal, scale * b, PRIORS[name](scale), **given)
         return x, held[-1] / (8 * b.numel())
@@ -84,10 +84,10 @@ def test_halves_where_nothing_is_differentiated(solve):
     """Gradients enabled, but nobody can ask for one: the same as without."""
     normal, b = problem((18, 12, 14))
     want, held = solve("tv", True)
-    x = mr.admm(normal, b, PRIORS["tv"](1.0), iters=60)
+    x = mr.admm(normal, b, PRIORS["tv"](1.0), iters=60, cg_drop=0)
     assert torch.equal(x, want)
     prior = P.TotalVariation(AXES, torch.tensor(0.1, requires_grad=True))
-    y = mr.admm(normal, b, prior, iters=60)
+    y = mr.admm(normal, b, prior, iters=60, cg_drop=0)
     assert y.requires_grad and 0 < rel(y.detach(), want) < LITTLE
 
 

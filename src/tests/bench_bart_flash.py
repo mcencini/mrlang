@@ -182,10 +182,10 @@ def compare(name: str = "bloch") -> None:
     found = {"mrlang": (t1, FLIP * flip)}
     if os.path.exists(f"bart_{name}.cfl"):
         maps = read(f"bart_{name}").squeeze().real
-        if name == "bloch":  # R1, M0, R2, B1; the other M0, R1, degrees
+        if name == "bloch":  # R1, M0, R2, B1; the other M0, R1, degrees x scale
             found["BART"] = 1e3 / maps[0], FLIP * maps[3]
         else:
-            found["BART"] = 1e3 / maps[1], maps[2]
+            found["BART"] = 1e3 / maps[1], maps[2] / ADDED_SCALE
     print("tube  T1 [ms] | T1 off, in % (quarter to three quarters), flip angle")
     for i in range(len(T1)):
         line = f"{i:4d}  {1e3 * T1[i]:7.0f}"

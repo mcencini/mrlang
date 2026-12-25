@@ -126,6 +126,24 @@ class Prior:
             other._transforms = {}
         return other
 
+    def _strength(self, shape: Sequence[int]) -> float | None:
+        """The threshold of ``prox(v, 1)`` for an image of ``shape``, over the size
+        that what is compared with it has where every entry of the image is one: for
+        ADMM's choice of ``rho``.  None where there is no such number."""
+        return None
+
+    def _looks_along(self, shape) -> tuple[int, ...]:
+        """The axes of an image with ``_strength`` that belong together."""
+        axes = getattr(self, "axes", None)
+        if axes is None or getattr(self, "joint_axes", ()) is None:
+            return tuple(range(len(shape)))
+        return tuple(sorted({a % len(shape) for a in (*axes, *self.joint_axes)}))
+
+    def _thresholds(self, shape, axes) -> float:
+        """The same, where entries along ``axes`` are shrunk together."""
+        together = math.prod(shape[a] for a in axes)
+        return float(self.weight) / together**0.5
+
     def _steady(self) -> Prior:
         """This prior without random shifts: the map to differentiate where
         the solution, not one application, is differentiated."""
@@ -159,6 +177,9 @@ class L1(Prior):
 
     def prox(self, v, step):
         return soft_threshold(v, self.weight * step, self.joint_axes)
+
+    def _strength(self, shape):
+        return self._thresholds(shape, self.joint_axes)
 
     def __call__(self, x):
         return self.weight * _magnitude(x, self.joint_axes).sum()
@@ -257,6 +278,9 @@ class Wavelet(Prior):
             out = torch.roll(out, [-s for s in shifts], self.axes)
         return out
 
+    def _strength(self, shape):
+        return self._thresholds(shape, self.joint_axes)
+
     def __call__(self, x):
         c = self.wavelet(x.shape)(x)
         return self.weight * _magnitude(c, self.joint_axes).sum()
@@ -304,6 +328,9 @@ class TotalVariation(Prior):
 
     def prox(self, v, step):
         return soft_threshold(v, self.weight * step, self._joint(v.dim()))
+
+    def _strength(self, shape):
+        return self._thresholds(shape, self.joint_axes)
 
     def __call__(self, x):
         d = self.transform(x.shape)(x)
@@ -362,6 +389,9 @@ class TotalGeneralizedVariation(Prior):
     def prox(self, v, step):
         return self._parts(v.shape).prox(v, step)
 
+    def _strength(self, shape):
+        return self._thresholds(shape, self.joint_axes)
+
     def __call__(self, x, field):
         """The value for one field, which is at least that of the prior."""
         G = self.transform(x.shape)
@@ -410,6 +440,13 @@ class InfimalConvolution(Prior):
 
     def prox(self, v, step):
         raise TypeError("an infimal convolution has no proximal step: use mr.admm")
+
+    def _strength(self, shape):
+        both = [p._strength(shape) for p in self.convolved]
+        return math.prod(both) ** 0.5 if all(both) else None
+
+    def _looks_along(self, shape):
+        return self.convolved[0]._looks_along(shape)
 
     def __call__(self, x, second):
         """The value for one second image, which is at least that of the prior."""
@@ -503,6 +540,16 @@ class LocallyLowRank(Prior):
             count = math.prod(rest) * math.prod(places)
         width = m**0.5 + n**0.5 + math.log(max(count * min(m, n), 1)) ** 0.5
         return block, sizes, self.weight * width
+
+    def _strength(self, shape):
+        block, _, weight = self._grid(shape)
+        if self.joint_axes is None:
+            axes = [a % len(shape) for a in self.axes]
+            joint = [a for a in range(len(shape)) if a not in axes]
+        else:
+            joint = self.joint_axes
+        entries = math.prod(block) * math.prod(shape[a] for a in joint)
+        return float(weight) / entries**0.5
 
     def _self_adjoint(self, shape):
         """Not where a block only gives the middle of what it reads, or reads the
@@ -785,7 +832,7 @@ class Normalized(Prior):
         if recorded(v):
             return self.prior.prox(v / norm, step) * norm
         new = self.prior.prox(v.div_(norm), step)
-        return v.copy_(new).mul_(norm)
+        return new * norm if recorded(new) else v.copy_(new).mul_(norm)
 
     def __call__(self, x):
         return self.prior(x / self._norm(x))

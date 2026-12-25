@@ -295,3 +295,37 @@ def test_a_known_phase_goes_into_the_maps_of_that_order(
     prior = P.TotalVariation((-2, -1), 1e-2)
     _close(*_both(monkeypatch, lambda: mr.admm(R.N, b, prior, iters=3)), limit)
     assert torch.equal(maps, E._factors()[-1].weights)
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("slab", [1, 2, 3])
+def test_a_few_coils_at_a_time_in_another_order_of_the_axes(rank, slab, monkeypatch):
+    """Every slab has its own coils' maps, not the first ones or all of them."""
+    monkeypatch.setattr(_layout, "SCATTERED", True)
+    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    E, b = _problem(rank)
+    order, _ = _layout.plan(E.N, [], b, CPU, 10)
+    turned = order.there(b)
+    with mr.memory(slab=slab), torch.no_grad():
+        _close(E.N(b), order.back(order.normal(turned)))
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("solver", ["cg", "fista", "admm"])
+@pytest.mark.parametrize("coils", [0.5, 2, 8])
+def test_solves_under_a_small_budget(solver, rank, coils):
+    """What the planner does by itself with less memory than the maps take, or
+    little more, changes no image."""
+    E, b = _problem(rank)
+
+    def run():
+        if solver == "cg":
+            return mr.cg(E.N, b, lam=0.1, iters=12)
+        if solver == "fista":
+            return mr.fista(E.N, b, P.Wavelet((-3, -1), 0.05), iters=12, step=0.2)
+        return mr.admm(E.N, b, P.TotalVariation((-3, -1), 0.05), iters=5, rho=1.0)
+
+    with torch.no_grad():
+        free = run()
+        with mr.memory(budget=int(coils * b.numel() * b.element_size())):
+            _close(free, run())

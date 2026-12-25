@@ -572,7 +572,7 @@ def test_blocks_repeat_the_solvers(device, name):
         return block.output(state)
 
     options = {"rho": 0.7, "cg_iters": 4}
-    want = mr.admm(A.N, b, make(0.05), iters=9, **options)
+    want = mr.admm(A.N, b, make(0.05), iters=9, cg_drop=0, **options)
     assert rel(run(mr.ADMMBlock(make(0.05), **options)), want) < 1e-5
     learned = mr.ADMMBlock(make(0.05), **options)
     learned.rho.requires_grad_()
@@ -788,7 +788,8 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array(direct):
     g = torch.Generator().manual_seed(5)
     shape = (16, 16, 16)
     traj = torch.rand(400, 3, generator=g) * 16 - 8
-    A = mr.Sense(torch.randn(3, *shape, dtype=torch.complex64, generator=g), traj=traj)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    A = mr.Sense(maps, traj=traj, toeplitz=True)
     b = A.H(torch.randn(A.oshape, dtype=torch.complex64, generator=g))
     seen, run = [], _apply._run
 
@@ -926,6 +927,88 @@ def test_admm_from_host_memory(name):
     assert rel(*grads) < 1e-5
 
 
+def test_a_solve_ends_where_rounding_begins():
+    """A singular system: going on after that, the iterates grew without bound."""
+    g = torch.Generator().manual_seed(0)
+    mask = (torch.rand(8, 1, generator=g) < 0.5).float()
+    A = mr.Sense(torch.randn(1, 8, 8, dtype=torch.complex64, generator=g), mask=mask)
+    b = A.N(torch.randn(8, 8, dtype=torch.complex64, generator=g))
+    tv = mr.priors.TotalVariation((-2, -1), 0.01)
+    with torch.no_grad():
+        want = mr.cg(A.N, b, iters=30)
+        assert rel(mr.cg(A.N, b, iters=1000), want) < 1e-4
+        few, many = (
+            mr.admm(A.N, b, tv, rho=0.5, iters=30, cg_iters=n, cg_tol=0.0)
+            for n in (10, 100)
+        )
+        assert rel(many, few) < 1e-2
+
+
+@pytest.mark.parametrize("name", ["TV", "TGV", "wavelet", "low rank"])
+def test_a_rho_that_fits(name):
+    """No unit counts, and one that is thirty times too small or too large is later."""
+    make = {
+        "TV": lambda w: mr.priors.TotalVariation((-2, -1), w),
+        "TGV": lambda w: mr.priors.TotalGeneralizedVariation((-2, -1), w),
+        "wavelet": lambda w: mr.priors.Wavelet((-2, -1), w, randshift=False),
+        "low rank": lambda w: mr.priors.LocallyLowRank((-2, -1), w, (), block=4),
+    }[name]
+    g = torch.Generator().manual_seed(4)
+    y, x = torch.meshgrid(torch.arange(24.0), torch.arange(20.0), indexing="ij")
+    near = [(y - 24 * i) ** 2 + (x - 20 * j) ** 2 for i in (0, 1) for j in (0, 1)]
+    maps = torch.stack([torch.exp(-d / 400) for d in near]).to(torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(24, 1, generator=g) < 0.5).float())
+    x = torch.zeros(24, 20, dtype=torch.complex64)
+    x[6:18, 5:15] = 1 + 0.5j
+    b = A.H(A(x))
+
+    def away(scale=1.0, **how):
+        got = mr.admm(A.N, scale * b, make(0.05 * scale), iters=15, **how) / scale
+        return rel(got, want)
+
+    with torch.no_grad():
+        want = mr.admm(A.N, b, make(0.05), iters=600)
+        found = _solvers._fitting_rho(A.N, b, [make(0.05)], b.device)
+        assert away(1e4) == pytest.approx(away(), rel=0.2)
+        others = [away(rho=found * f) for f in (1 / 30, 30.0)]
+    assert away() < min(others) and away() < max(others) / 5
+    nothing = [mr.priors.NonNegative()]
+    assert _solvers._fitting_rho(A.N, b, nothing, b.device) == 0.5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("circulant", [False, True])
+def test_linear_solves_end_once_the_residual_has_fallen(device, circulant):
+    """Closer to the solution than exact solves with the same products."""
+    A, b = problem(device)
+    calls = []
+
+    def normal(x):
+        calls.append(1)
+        return A.N(x)
+
+    def run(iters, **how):
+        calls.clear()
+        with torch.no_grad():
+            x = mr.admm(normal, b, prior, rho=0.3, iters=iters, precond=M, **how)
+        return x, len(calls)
+
+    prior = mr.priors.TotalVariation((-2, -1), 0.02)
+    M = mr.Circulant(A) if circulant else None
+    want, _ = run(200, cg_iters=30, cg_tol=1e-7)
+    exact, many = run(15, cg_iters=10, cg_tol=1e-7)
+    got, few = run(30)
+    assert few < many and rel(got, want) < rel(exact, want)
+    # The rule of the loop in PyTorch, and none where settings are given.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_native, "library", lambda *_: None)
+        there, _ = run(30)
+    assert rel(there, got) < 1e-4
+    assert torch.equal(run(5, cg_iters=4)[0], run(5, cg_iters=4, cg_drop=0)[0])
+    with pytest.raises(ValueError, match="cg_drop"):
+        run(5, cg_drop=1.0)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("name", list(SPLITS))
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -946,7 +1029,7 @@ def test_admm_starts_a_linear_solve_from_the_last_one(device, name, dynamic):
         how["rho"] = [0.3 * 1.1**i for i in range(23)]
     with torch.no_grad():
         got = mr.admm(normal, b, SPLITS[name](), **how)
-        assert len(calls) == 23 * 3 + 2
+        assert len(calls) <= 23 * 3 + 2  # fewer once nothing but rounding is left
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(_native, "library", lambda *_: None)
             want = mr.admm(normal, b, SPLITS[name](), **how)
@@ -1046,3 +1129,38 @@ def test_the_largest_eigenvalue_of_a_singular_operator(device, start, monkeypatc
         assert abs(mr.max_eig(A.N, like, iters=iters) - 1) < 1e-4
         python = in_python(lambda n=iters: mr.max_eig(A.N, like, n), monkeypatch)
         assert abs(python - 1) < 1e-4
+
+
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+@pytest.mark.parametrize("made", ["parts", "successive", "normalized", "box", "own"])
+def test_gradients_of_weights_inside_priors(solver, made):
+    """Of a prior in a prior, of a bound, and of a function in one."""
+    P = mr.priors
+    b, c = torch.randn(
+        2, 3, 8, 8, dtype=torch.complex64, generator=torch.Generator().manual_seed(0)
+    )
+    D = torch.rand(3, 8, 8, generator=torch.Generator().manual_seed(1)) + 0.5
+    N = mr.Diagonal(D).N
+
+    def prior(w):
+        waves = P.Wavelet((-2, -1), w, randshift=False)
+        shrinks = P.ImplicitPrior(lambda v: v / (1 + w))
+        return {
+            "parts": lambda: P.Parts((1, None), (2, waves)),
+            "successive": lambda: P.Successive(waves, P.L1(0.1)),
+            "normalized": lambda: P.Normalized(P.L1(w)),
+            "box": lambda: P.Box(-w, w),
+            "own": lambda: P.Parts((2, shrinks), (1, None)),
+        }[made]()
+
+    def loss(w):
+        how = {"cg_iters": 20} if solver == "admm" else {}
+        x = getattr(mr, solver)(N, b, prior(w), iters=100, **how)
+        return (c.conj() * x).sum().real
+
+    w = torch.tensor(0.05 if made == "normalized" else 0.2, requires_grad=True)
+    loss(w).backward()
+    with torch.no_grad():
+        want = (loss(w + 1e-3) - loss(w - 1e-3)) / 2e-3
+    # Entries that pass a threshold in between make the difference rough.
+    assert abs(float(w.grad - want)) < 8e-2 * abs(float(want)) + 5e-3

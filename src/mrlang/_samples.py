@@ -34,7 +34,7 @@ class _Product(ctypes.Structure):
     """``Product`` in runtime/series.h."""
 
     _fields_ = [
-        *[(n, ctypes.c_void_p) for n in "L D x a b at slot".split()],
+        *[(n, ctypes.c_void_p) for n in "L D x a b at slot rates after".split()],
         *[(n, ctypes.c_int64) for n in ("slots", "signals", "linear")],
     ]
 
@@ -44,31 +44,41 @@ class Factors:
     (``Product`` in runtime/series.h, where the names are explained), in the
     place of a matrix for each voxel.  ``L`` is ``(echoes, *spatial)``, ``D``
     ``(times, slots, *spatial)``, ``x`` ``(maps, *spatial)``, ``a`` and ``b``
-    ``(images, maps)``."""
+    ``(images, maps)``.  ``L`` may be None, for ones, and ``D`` None with ``rates``
+    ``(slots, *spatial)`` and the times ``after``: then nothing of the size of the
+    series is held."""
 
     REAL = 2  # what `Seen.real` says of it
 
-    def __init__(self, L, D, x, a, b, at, slot, signals: int, linear: int) -> None:
-        device, dtype = L.device, torch.complex64
+    def __init__(
+        self, L, D, x, a, b, at, slot, signals: int, linear: int, rates=None, after=None
+    ) -> None:
+        device, dtype = x.device, torch.complex64
         a, b = (torch.as_tensor(v, dtype=dtype, device=device) for v in (a, b))
         at, slot = (
             torch.as_tensor(v, dtype=torch.int32, device=device) for v in (at, slot)
         )
-        self.arrays = [v.resolve_conj().contiguous() for v in (L, D, x, a, b, at, slot)]
-        self.sizes = D.shape[1], signals, linear
+        if after is not None:
+            after = torch.as_tensor(after, dtype=torch.float32, device=device)
+        self.arrays = [
+            v if v is None else v.resolve_conj().contiguous()
+            for v in (L, D, x, a, b, at, slot, rates, after)
+        ]
+        self.sizes = len(rates) if D is None else D.shape[1], signals, linear
         self._from: dict[int, _Product] = {}
 
     def of(self, t: int) -> _Product:
         """The images from ``t`` on; kept, as kernels are given its address."""
         if t not in self._from:
-            L, D, x, a, b, at, slot = self.arrays
-            each = L, D, x, a[t:], b[t:], at[t:], slot
-            self._from[t] = _Product(*(v.data_ptr() for v in each), *self.sizes)
+            L, D, x, a, b, at, *rest = self.arrays
+            each = L, D, x, a[t:], b[t:], at[t:], *rest
+            at = (v if v is None else v.data_ptr() for v in each)
+            self._from[t] = _Product(*at, *self.sizes)
         return self._from[t]
 
     @staticmethod
     def serves(kind: str) -> bool:
-        return hasattr(series_library(kind), f"mrlang_{kind}_series_products")
+        return hasattr(series_library(kind), f"mrlang_{kind}_series_decays")
 
 
 class _Problem(ctypes.Structure):

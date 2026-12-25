@@ -167,3 +167,17 @@ def test_the_system_of_the_gradient(weight, normal, monkeypatch):
         return _smooth._inverse(bend, normal, w, 20)
 
     assert rel(solve(), in_python(solve, monkeypatch)) < 1e-5
+
+
+def test_a_proximal_step_from_nearby(monkeypatch):
+    """The loop in C++ and that in Python, from an image that is not ``v``."""
+    prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.05, sigma=0.05)
+    v = 0.3 * random(22)
+    exact = _smooth.proximal(prior, v, 2.0, 500, 1e-6)
+
+    def step():
+        with _native.starting(prior, exact + 0.01 * random(23)):
+            return prior.prox(v, 2.0)
+
+    assert rel(step(), exact) < 3e-4
+    assert rel(in_python(step, monkeypatch), exact) < 3e-4

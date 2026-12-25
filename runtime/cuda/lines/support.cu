@@ -125,6 +125,10 @@ static unsigned spent = 0;
 
 unsigned& spending(void) { return spent; }
 
+static unsigned questioned = 0;
+
+unsigned& query(void) { return questioned; }
+
 /* A function that crosses from host memory while the kernels run (bartorch
  * slot_ready and slot_read, src/csrc/substitute/nufft_finufft.c): the first
  * middle pass of the next kernel waits for `awaited`, so that the passes
@@ -328,9 +332,9 @@ extern "C" unsigned long long mrlang_lines_held_bytes(void)
 extern "C" int mrlang_lines_tune(int what, int value)
 {
 	mrlang_lines::Tune& t = mrlang_lines::tune();
-	unsigned* field[9] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep, &t.heard, &mrlang_lines::spending() };
+	unsigned* field[10] = { &t.threads, &t.strided, &t.inner, &t.bare, &t.upto, &t.slabs, &t.keep, &t.heard, &mrlang_lines::spending(), &mrlang_lines::query() };
 
-	if ((what < 0) || (what > 8) || (value < 0))
+	if ((what < 0) || (what > 9) || (value < 0))
 		return -1;
 
 	if ((0 == what) && (0 != value) && ((value < 32) || (value > 1024) || (0 != value % 32)))
@@ -396,16 +400,18 @@ extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }
 
 #else
 
-/* The host's kernels have two of those: 6, add to what the output holds, and
- * 7, whether a kernel asked for that. */
+/* The host's kernels have four of those: 6, add to what the output holds, 7,
+ * whether a kernel asked for that, 8, write over the input, and 9, say what you
+ * can and do nothing (`Able`). */
 extern "C" int mrlang_lines_tune(int what, int value)
 {
 	mrlang_lines::Tune& t = mrlang_lines::tune();
 
-	if ((what < 6) || (what > 8) || (value < 0))
+	if ((what < 6) || (what > 9) || (value < 0))
 		return -1;
 
-	unsigned& field = (6 == what) ? t.keep : ((7 == what) ? t.heard : mrlang_lines::spending());
+	unsigned* const fields[4] = { &t.keep, &t.heard, &mrlang_lines::spending(), &mrlang_lines::query() };
+	unsigned& field = *fields[what - 6];
 	const int was = (int)field;
 
 	field = (unsigned)value;

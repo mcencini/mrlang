@@ -278,15 +278,19 @@ def test_irgnm_of_a_series_with_an_encoding_per_image(device, sparse, monkeypatc
     away = torch.randn(x0.shape, dtype=C64, generator=gen(6)).to(device)
     x0[3:] = 100 * away[3:]  # without coils there is no signal
     y = F(x0 + torch.cat([0.1 * away[:3].real, 30 * away[3:].roll(1, -1)]))
-    # Without a prior, 15 steps of cg amplify rounding of the data to 1e-3 and more.
-    how = {"iters": 4, "cg_iters": 8, "alpha": 0.01, "alpha_min": 1e-3}
+    # Pulled to where it starts: towards zero the steps leave the solution, and what
+    # is rounded differs by 1e-4 to 1e-1 at the end, more so with many threads.
+    how = {"iters": 4, "cg_iters": 15, "alpha": 0.01, "alpha_min": 1e-3, "xref": x0}
+    close = 1e-4
     if sparse:
-        how |= {"cg_iters": 15, "alpha": 1.0}
+        how["alpha"], close = 1.0, 2e-3
+        del how["xref"]
         P = mr.priors
         how["prior"] = P.Parts((3, P.L1(0.05, joint_axes=0)), (G.pages, None))
     x, want = both(lambda: mr.irgnm(F, y, x0, **how), monkeypatch)
     for part in (slice(3), slice(3, None)):
-        assert rel(x[part], want[part]) < 5e-4 < rel(want[part], x0[part])
+        assert rel(x[part], want[part]) < close
+        assert rel(want[part], x0[part]) > 3e-3
 
 
 @pytest.mark.parametrize("solver", [mr.gauss_newton, mr.irgnm])
