@@ -17,8 +17,7 @@ DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 
 @pytest.fixture(autouse=True)
 def _built():
-    lib = solver_library("cpu")
-    if lib is None or not hasattr(lib, "mrlang_cpu_lbfgs"):
+    if solver_library("cpu") is None:
         pytest.skip("the solver module is not built")
 
 

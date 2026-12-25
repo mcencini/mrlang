@@ -329,6 +329,7 @@ struct Cuda : Passes<Cuda> {
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
+  void *queue() const { return stream; }
   template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
     return false;
   }
@@ -655,6 +656,3 @@ EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol,
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }
-
-/// Whether they know PROX_AVERAGE.
-EXPORT int mrlang_cuda_averages(void) { return 1; }
