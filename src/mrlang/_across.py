@@ -249,7 +249,9 @@ class _Sweep:
             self.width, self.wide = self.block[self.along], self.sizes[self.along]
         random = prior.randshift
         zero = [0] * len(self.block)
-        self.shifts = [prior._shifts(self.block) if random else zero for _ in steps]
+        self.shifts = [
+            prior._shifts(self.block, image) if random else zero for _ in steps
+        ]
         p, q, r = pqr
         t, self.momenta = (p + math.sqrt(q + r)) / 2, []
         for _ in steps:

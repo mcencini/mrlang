@@ -685,6 +685,68 @@ Seen with bartorch 0.0.63 on noise plus three components, 4 joint entries, 8 x 8
 3 of 64 blocks, one with a singular value of 25 at a threshold of 9.9. Here the bound is
 from `X X^H`.
 
+The blocks themselves, where they lie, which gives the result for an entry and in which
+order they run in place, are `runtime/blocks.h`. What is done to a block is a second
+file: `low_rank.h`, or `block_transform.h` for `priors.LocallySparse`, a cosine transform
+(or any orthonormal matrices) of each block with coefficients shrunk together along the
+joint axes. Beside low rank across coils that is the second penalty of CLEAR (Trzasko and
+Manduca, ISMRM 2012, abstract 517). Both have the same C interface, so the solvers and
+the lists of layers run either. A one-level or deeper Haar wavelet inside blocks of a
+power of two is the global one with as many levels, so it has no kernel of its own.
+
+Four CPU cores (AVX-512), one step in place, milliseconds and MiB beside the image:
+
+| | low rank | `LocallySparse`, joint | `LocallySparse`, echoes transformed | global `dau2`, joint |
+|---|---|---|---|---|
+| 4 x 128^3, blocks of 8 | 8.8, 0 | 14.0, 1 | 16.5, 2 | 70.2, 334 |
+| 4 x 192^3, blocks of 8 | 33.4, 0 | 49.1, 1 | 63.0, 2 | 273.8, 1112 |
+| 8 x 256^2, blocks of 8 | 1.1, 0 | 0.7, 0 | 1.3, 0 | 4.9, 16 |
+
+What they are worth, on one brain slice of 160 x 160 with simulated coils and echoes,
+random samples, noise of 1 % of the maximum, each weight the best of a grid, 50 steps of
+ADMM, two random patterns: error of the image in percent.
+
+| | 8 coils without maps, 3-fold | 8 echoes, 4-fold |
+|---|---|---|
+| low rank | 3.7, 3.7 | 5.5, 5.5 |
+| global `dau2`, joint | 4.8, 4.9 | 7.7, 7.6 |
+| `LocallySparse`, joint | 5.1, 5.1 | 8.0, 7.9 |
+| `LocallySparse`, echoes or coils transformed | 5.2, 5.2 | 5.7, 5.6 |
+| low rank and global `dau2`, joint | 3.3, 3.4 | 5.1, 5.1 |
+| low rank and `LocallySparse`, joint | 3.4, 3.4 | 5.2, 5.2 |
+
+A second penalty beside low rank helps, as CLEAR's authors found; whether it is in blocks
+matters little. Blocks save the memory of the coefficients and most of the time.
+
+`priors.Average` makes one prior of several, for the solvers and blocks that take one: the
+mean of their proximal steps, each as many times longer as there are priors. This is the
+proximal average (Bauschke et al. 2008; Yu, NIPS 2013), and CLEAR's step. It is a kind of
+step of the C++ solvers (`average` in `runtime/solvers.h`); in the lists of layers its
+steps are operations of their own, with a gradient for every weight. FISTA keeps its plain
+momentum with it, since the average is the step of another function for every length.
+`mr.admm` with a list of priors solves the sum exactly. On the slice above, with low rank
+and a joint `dau2` or `LocallySparse` on fixed grids, the image of FISTA is this far from
+ADMM's, in percent, and in proportion to the step from there on:
+
+| step | 1 | 0.5 | 0.25 | 0.1 |
+|---|---|---|---|---|
+| 8 coils without maps, 3-fold | 1.4 | 0.8 | 0.5 | 0.2 |
+| 8 echoes, 4-fold | 1.1 | 0.6 | 0.4 | 0.2 |
+
+At step 1 the error of the image is 0.3 points above ADMM's (4.1 for 3.8, 5.8 for 5.5).
+
+The sum so far takes one more image, two from three priors on. In FISTA the first is the
+memory of the gradient. Milliseconds an iteration on four CPU cores, with an operator that
+is one multiplication; all peak at 5.0 to 5.2 images:
+
+| | low rank | `LocallySparse` | both | both, called back in Python |
+|---|---|---|---|---|
+| 4 x 128^3 | 22.5 | 26.4 | 35.6 | 42.1 |
+| 8 x 256^2 | 1.5 | 0.9 | 2.2 | 2.2 |
+
+One kernel for low rank and a transform on the same blocks, gathered and scattered once,
+could save a copy and a sum of these, at most 5 of the 35.6 ms, and no memory. There is none.
+
 The wavelet step (`runtime/wavelet.h`) is built the same way, a line of the image
 at a time: in shared memory on a card, several lines per vector register on the CPU.
 It takes any size, with BART's edges, and works in the array of the coefficients.

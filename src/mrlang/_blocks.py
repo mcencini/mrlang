@@ -105,14 +105,15 @@ class ProximalBlock(nn.Module):
         # What the priors learn is part of this module: weights and noise
         # levels that are parameters, and denoisers that are modules.
         found = [
-            (j, n, getattr(p, n, None))
-            for j, p in enumerate(self.priors)
+            (j, m, n, getattr(p, n, None))
+            for j, prior in enumerate(self.priors)
+            for m, p in enumerate(each_of(prior))
             for n in ("weight", "sigma")
         ]
-        found = [f for f in found if isinstance(f[2], nn.Parameter)]
-        self.weights = nn.ParameterList([f[2] for f in found])
-        self._learned = [f[:2] for f in found]
-        inside = [_inside(p) for p in self.priors]
+        found = [f for f in found if isinstance(f[3], nn.Parameter)]
+        self.weights = nn.ParameterList([f[3] for f in found])
+        self._learned = [f[:3] for f in found]
+        inside = [_inside(p) for prior in self.priors for p in each_of(prior)]
         self.modules_inside = nn.ModuleList(
             [m for m in inside if isinstance(m, nn.Module)]
         )
@@ -131,18 +132,20 @@ class ProximalBlock(nn.Module):
 
     def prior_at(self, j: int, k: int):
         """Prior ``j`` as it is in iteration ``k``."""
-        prior = self.priors[j]
-        for (i, name), value in zip(self._learned, self.weights, strict=True):
+        each = each_of(self.priors[j])
+        for (i, m, name), value in zip(self._learned, self.weights, strict=True):
             # Not the same where ``torch.func.functional_call`` gave another.
-            if i == j and getattr(prior, name) is not value:
-                prior = copy.copy(prior)
-                setattr(prior, name, value)
-        return prior._at(k) if hasattr(prior, "_at") else prior
+            if i == j and getattr(each[m], name) is not value:
+                each[m] = copy.copy(each[m])
+                setattr(each[m], name, value)
+        each = iter([p._at(k) if hasattr(p, "_at") else p for p in each])
+        return _made_of(self.priors[j], each)
 
     @property
     def stationary(self) -> bool:
         """Whether every step is the same map, which has a fixed point then."""
-        return not any(getattr(p, "step", False) is True for p in self.priors)
+        each = [p for prior in self.priors for p in each_of(prior)]
+        return not any(getattr(p, "step", False) is True for p in each)
 
     def settled(self) -> ProximalBlock:
         """This block with the step it settles at: no random shifts, and the last
@@ -215,7 +218,8 @@ class ProximalBlock(nn.Module):
         """Whether nobody sees the arrays between two steps: only mrlang's own code
         runs there, and no hook."""
         own = "mrlang._blocks", "mrlang._pridu"
-        seen = [self, *self.priors, *map(_inside, self.priors)]
+        each = [p for prior in self.priors for p in each_of(prior)]
+        seen = [self, *each, *map(_inside, each)]
         hooks = nn.modules.module
         return (
             type(self).__module__ in own
@@ -252,6 +256,24 @@ class ProximalBlock(nn.Module):
         return dataclasses.replace(state, **made)
 
 
+def each_of(prior) -> list:
+    """The priors of an average, or the one prior there is."""
+    from .priors import Average  # made on top of the solvers
+
+    if type(prior) is not Average:
+        return [prior]
+    return [q for p in prior.priors for q in each_of(p)]
+
+
+def _made_of(prior, each):
+    """``prior`` with the next ones of ``each`` in the place of ``each_of(prior)``."""
+    from .priors import Average
+
+    if type(prior) is not Average:
+        return next(each)
+    return Average(*(_made_of(p, each) for p in prior.priors))
+
+
 def _inside(prior):
     """The network of a prior, or the prior itself, which may be one."""
     return getattr(prior, "denoiser", getattr(prior, "net", prior))
@@ -269,7 +291,8 @@ def _learns(block) -> bool:
         return not _fixed_prior(prior)
 
     own = any(p.requires_grad for p in block.parameters())
-    return own or any(map(asks, getattr(block, "priors", ())))
+    given = getattr(block, "priors", ())
+    return own or any(asks(p) for prior in given for p in each_of(prior))
 
 
 def _silent(module) -> bool:

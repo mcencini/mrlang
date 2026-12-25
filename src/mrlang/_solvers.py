@@ -642,7 +642,7 @@ def _proximal(prior) -> bool:
 
     if type(prior) is P.Parts:
         return all(p is None or _proximal(p) for _, p in prior.parts)
-    if type(prior) is P.LocallyLowRank:
+    if type(prior) in (P.LocallyLowRank, P.LocallySparse):
         return prior.window is None
     known = (P.L1, P.L2, P.Wavelet, P.NonNegative, P.RealAbove, P.Box, P.Ball)
     return type(prior) in known
@@ -654,7 +654,10 @@ def _library_prior(prior) -> bool:
     from .priors import Prior
 
     known = type(prior).__module__ == Prior.__module__
-    return known and not hasattr(prior, "denoiser")
+    several = getattr(prior, "priors", ())
+    return (
+        known and not hasattr(prior, "denoiser") and all(map(_library_prior, several))
+    )
 
 
 def _fixed(prior) -> bool:

@@ -303,6 +303,18 @@ struct Absorb {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { w.u[i] = w.z[i] = w(i); }
 };
 
+/// sum_i c_i in_i
+template <int N> struct Sum {
+  const cx *in[N];
+  real c[N];
+  MRLANG_HD cx operator()(int64_t i) const {
+    cx v = c[0] * in[0][i];
+    for (int k = 1; k < N; ++k)
+      v = v + c[k] * in[k][i];
+    return v;
+  }
+};
+
 /// out = w, a function of the index such as a sum of arrays
 template <class W> struct Assign {
   static constexpr int In = 0, Out = 0;

@@ -151,19 +151,31 @@ def _nobody(v, step):
 def _alone(prior) -> bool:
     from . import priors as P
 
-    return type(prior) in (P.Wavelet, P.LocallyLowRank)
+    return type(prior) in P.STEPS
 
 
 def _facts(prior, shape) -> tuple | None:
     """What tells such a step from others, or None: it is none."""
     if _alone(prior):
         return (id(prior), prior.randshift)
-    flat = _native.pieces(prior, shape)
-    if flat is None:
+    if (flat := _native.pieces(prior, shape)) is None:
         return None
+    return _each_of(p for _, _, p in flat)
+
+
+def _each_of(priors) -> tuple:
+    from . import priors as P
+
     return tuple(
-        (id(p), _native.plain(getattr(p, "weight", 0.0)), getattr(p, "randshift", 0))
-        for _, _, p in flat
+        (
+            _each_of(p.priors)
+            if type(p) is P.Average
+            else (
+                *(id(p), _native.plain(getattr(p, "weight", 0.0))),
+                getattr(p, "randshift", 0),
+            )
+        )
+        for p in priors
     )
 
 
@@ -491,7 +503,12 @@ class Native:
         return self._prox(prior, v, step, True, near)
 
     def _prox(self, prior, v, step, dual: bool, near=None):
+        from . import priors as P
+
         shape = v.shape
+        if type(prior) is P.Average:  # its steps, each with the gradient by its weight
+            z = prior.mean(lambda p, t: self._prox(p, v, t, False)[0], step, self.sum)
+            return z, self.sum((1.0, v), (-1.0, z)) if dual else None
         known = compiled(prior, shape)
         if known is None and (what := self._stepped(prior, shape)) is not None:
             t = self._scalar(self.whats[what].strength() * step)

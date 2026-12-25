@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import ctypes
 import dataclasses
+import functools
 import math
 import os
 from collections.abc import Callable, Sequence
@@ -38,6 +39,7 @@ from ._linop import (
 )
 from ._precond import around, bind
 from ._runtime import (
+    block_transform_library,
     host_settings,
     lines_ends,
     low_rank_library,
@@ -692,7 +694,8 @@ class Prox(ctypes.Structure):
     PROX_TANGENT,
     PROX_ABOVE,
     PROX_LIST,
-) = range(9)
+    PROX_AVERAGE,
+) = range(10)
 
 
 def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
@@ -703,7 +706,8 @@ def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
     shape = tuple(shape)
     if type(prior) is P.TotalGeneralizedVariation:  # of a split
         prior = prior._parts(shape)
-    if type(prior) is P.Successive:
+    alone = type(prior) is P.Average and len(prior.priors) == 1
+    if type(prior) is P.Successive or alone:
         found = [(0, shape, p) for p in prior.priors]
     elif type(prior) is P.Parts and sum(n for n, _ in prior.parts) == shape[0]:
         found, at, each = [], 0, math.prod(shape[1:])
@@ -764,10 +768,18 @@ class ProxStep:
         elif found := pieces(prior, self.shape):
             self._list(found, pool, turns, skip, coefficients)
             return
-        elif kind in (P.LocallyLowRank, P.Wavelet) and pool.dtype != torch.complex64:
+        elif kind is P.Average:
+            lib = solver_library(self.kind, pool.dtype == torch.complex128)
+            if not hasattr(lib, f"mrlang_{self.kind}_averages"):
+                self.why = "the solvers were built before they had averages"
+                return
+            each = [(0, self.shape, p) for p in prior.priors]
+            self._list(each, pool, turns, skip, coefficients, PROX_AVERAGE)
+            return
+        elif kind in P.STEPS and pool.dtype != torch.complex64:
             self.why = "its module computes in single precision"
-        elif kind is P.LocallyLowRank:
-            self._low_rank(turns, skip, coefficients)
+        elif kind in (P.LocallyLowRank, P.LocallySparse):
+            self._on_blocks(turns, skip, coefficients)
         elif kind is P.Wavelet:
             self._wavelet(turns, skip, coefficients)
         elif not self.why:
@@ -779,7 +791,7 @@ class ProxStep:
     def native(self) -> bool:
         return self.c.kind != PROX_HOST
 
-    def _list(self, found, pool, turns, skip, room) -> None:
+    def _list(self, found, pool, turns, skip, room, kind=PROX_LIST) -> None:
         """Steps of their own, all in C++ or none of them."""
         steps = [
             ProxStep(
@@ -794,7 +806,7 @@ class ProxStep:
         self.each = (Prox * len(steps))(*(s.c for s in steps))
         for c, (at, _, _) in zip(self.each, found, strict=True):
             c.begin = at
-        self.c.kind, self.c.count = PROX_LIST, len(steps)
+        self.c.kind, self.c.count = kind, len(steps)
         self.c.each = ctypes.addressof(self.each)
         self.c.coefficients = room
 
@@ -828,24 +840,29 @@ class ProxStep:
             if step._draw is not None:
                 c.shifts, c.shift_count = step.c.shifts, step.c.shift_count
 
-    def _low_rank(self, turns: int, skip: bool, room: int) -> None:
+    def _on_blocks(self, turns: int, skip: bool, room: int) -> None:
+        from . import priors as P
+
         prior, c = self.prior, self.c
-        kind = self.kind
+        kind, low = self.kind, type(prior) is P.LocallyLowRank
         block, _, weight = prior._grid(self.shape)
         table = prior._table(self.shape, kind)
         if table is None or c.rank > MAX_RANK:
-            self.why = "its blocks are too large for the compiled shrinkage"
+            what = "shrinkage" if low else "transform"
+            self.why = f"its blocks are too large for the compiled {what}"
             return
-        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank")
+        lib = (low_rank_library if low else block_transform_library)(kind)
+        name = f"mrlang_{kind}_" + ("low_rank" if low else "block_transform")
+        # Both modules take the table of runtime/blocks.h and have one signature.
         c.kind = PROX_LOW_RANK
-        c.function = ctypes.cast(fn, ctypes.c_void_p)
-        fn = getattr(low_rank_library(kind), f"mrlang_{kind}_low_rank_derivative")
-        c.derivative = ctypes.cast(fn, ctypes.c_void_p)
+        c.function = ctypes.cast(getattr(lib, name), ctypes.c_void_p)
+        c.derivative = ctypes.cast(getattr(lib, name + "_derivative"), ctypes.c_void_p)
         c.table = table
         c.weight = plain(weight / prior.weight) if prior.weight else 1.0
         c.coefficients = -1 if prior._window() is None else room
         if prior.randshift and not prior.overlapping:
-            self._draws(turns, skip, lambda: [-s for s in prior._shifts(block)])
+            draw = functools.partial(prior._shifts, block, self.shape)
+            self._draws(turns, skip, lambda: [-s for s in draw()])
 
     def _wavelet(self, turns: int, skip: bool, coefficients: int) -> None:
         prior, c = self.prior, self.c
@@ -1438,7 +1455,7 @@ def _shares(prior, pool: Pool, like: torch.Tensor) -> int:
 def coefficients(prior, shape) -> tuple[int, ...] | None:
     """The shape of the array a prior works in beside its argument: that of a
     wavelet prior's coefficients, or the working memory of low-rank blocks that
-    overlap.  None for other priors."""
+    overlap or of an average.  None for other priors."""
     from . import priors as P
 
     if type(prior) is P.LocallyLowRank:
@@ -1451,9 +1468,20 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
         kinds = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
         kinds = [k for k in kinds if low_rank_library(k) is not None]
         return (max(_priors._low_rank_room(k, table) for k in kinds),)
-    found = [coefficients(p, s) for _, s, p in pieces(prior, shape) or ()]
-    if any(found):  # one after the other in the same memory
-        return (max(math.prod(f) for f in found if f),)
+    if type(prior) is P.LocallySparse:
+        room = prior._room(shape)
+        return room and (room,)
+    several = pieces(prior, shape)
+    average = several is None and type(prior) is P.Average
+    if average:
+        several = [(0, shape, p) for p in prior.priors]
+    found = [coefficients(p, s) for _, s, p in several or ()]
+    # One after the other in the same memory; see `average` in runtime/solvers.h.
+    most = max((math.prod(f) for f in found if f), default=0)
+    if average:
+        return (min(len(several) - 1, 2) * math.prod(shape) + most,)
+    if most:
+        return (most,)
     return prior.wavelet(shape).oshape if type(prior) is P.Wavelet else None
 
 
@@ -1694,7 +1722,7 @@ def movable(
     ]
     for j, (g, p) in each:
         inside = pieces(p, like.shape) or [(0, None, p)]
-        called = any(isinstance(q, P.LocallyLowRank | P.Wavelet) for *_, q in inside)
+        called = any(isinstance(q, (*P.STEPS, P.Average)) for *_, q in inside)
         if j in single or (g is None and not called):
             found.append(("z", j))
     if all(g is None or j in single for j, g in enumerate(G)):

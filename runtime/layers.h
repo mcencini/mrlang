@@ -24,18 +24,6 @@
 
 namespace mrlang_solvers {
 
-/// sum_i c_i in_i
-template <int N> struct Sum {
-  const cx *in[N];
-  real c[N];
-  MRLANG_HD cx operator()(int64_t i) const {
-    cx v = c[0] * in[0][i];
-    for (int k = 1; k < N; ++k)
-      v = v + c[k] * in[k][i];
-    return v;
-  }
-};
-
 /// f(the sum of the operation), with the number of its terms known to the
 /// compiler.
 template <class F> void summed(const Op &o, void **buffers, F f) {
@@ -327,11 +315,7 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
           return -1;
         break;
       }
-      if (g.coefficients >= 0)
-        g.coefficients = o.dual;
-      for (int64_t k = 0; g.kind == PROX_LIST && k < g.count; ++k)
-        if (g.each[k].coefficients >= 0)
-          g.each[k].coefficients = o.dual;
+      works_in(g, o.dual);
       const int64_t turn = f.turns ? f.done : 0;
       if (o.kind == STEP) {
         if (prox(v, buffers, g, 0, o.out, o.t, turn, Hooks{}))
