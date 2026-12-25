@@ -304,7 +304,10 @@ maps with any model's parameters. Together, single-shot T1 mapping as BART's
     maps, coil_maps = G.split(x)
 
 The steps then take one image at a time (all coils of it), so the images of
-every coil are never held together.
+every coil are never held together. Where an image has few samples, such as one
+spoke, they are encoded without any grid of two dimensions: a gridded transform
+along the columns, and a plain sum over the samples along the rows
+(`runtime/series.h`, chosen by itself).
 
 The unknown coils are a small block of k-space each, packed into the
 last `G.pages` images of `x` (so a `prior` and a `ridge` name `G.maps +

@@ -39,7 +39,8 @@ def prepare() -> None:
     for i, t2 in enumerate(T2):
         times = ("-1", "3:3:1", "-2", f"{t2}:{t2}:1")
         bart("signal", "-G", "--fat", f"-n{ECHOES + 1}", *times, "a")
-        bart("extract", 5, 1, ECHOES + 1, "a", f"tube{i}")
+        # Without the first: `extract`, but bartorch takes its numbers for files.
+        write(f"tube{i}", read("a").narrow(-6, 1, ECHOES))
     bart("join", 6, *(f"tube{i}" for i in range(len(T2))), "curves")
     bart("phantom", "--NIST", f"-s{COILS}", "-b", "-k", "-t", "traj", "shapes")
     bart("fmac", "-s", 64, "shapes", "curves", "ksp")

@@ -540,7 +540,11 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 
 def series_library(kind: str) -> ctypes.CDLL | None:
     """A model's derivative seen by unknown coils (runtime/series.h)."""
-    return _module("series", kind, [ctypes.c_void_p] * 5)
+    lib = _module("series", kind, [ctypes.c_void_p] * 5)
+    if (run := getattr(lib, f"mrlang_{kind}_samples", None)) is not None:
+        run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
+        run.restype = ctypes.c_int64
+    return lib
 
 
 def trains_library() -> ctypes.CDLL | None:
