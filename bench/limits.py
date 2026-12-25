@@ -36,8 +36,10 @@ from mrlang import _choices, _counts, _runtime  # noqa: E402
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling  # noqa: E402
 
 A40 = _choices.MACHINES["NVIDIA A40"]
-#: Operations a second: the data sheet's, in ordinary code.
-ARITHMETIC = 37.4e12
+#: Operations a second of transforms that stay in registers: 4000e9 points x log2 n at
+#: length 256, of 5 each (3277e9 at 512; bench/transform_alone, 6489494a).  The data
+#: sheet has 37.4e12.
+ARITHMETIC = 20e12
 #: Bytes a second of the last cache, copied (bench/card_speed.py, 3 to 6 MiB).
 CACHE = 3.2e12
 COMPLEX = 8

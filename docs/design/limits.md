@@ -7,7 +7,7 @@ The speeds of the card's memory and cache, and the CG and FISTA rows, were measu
 ## What the columns mean
 
 A card computes much faster than it reads its memory. In all these cases the arithmetic
-alone would take at most a quarter of the least time, so the limit is the bytes that have to be moved.
+alone would take about half of the least time or less, so the limit is the bytes that have to be moved.
 
 - **Least**: maps, function and image are read once, the answer is written once. The card's
   fast memory (its cache, 6 MiB) holds one plane of 256 x 256 but not a volume. So a 3-D
@@ -60,6 +60,12 @@ Two cases can only be estimated:
   count; the best (EPI) comes to 90 % of it.
 - **The cache at 3200 GB/s**, copying 3 to 6 MiB (the same script; 2100 reading). That is six times
   the memory. At 12 MiB nearly all of it is gone (760 to 850).
+- **All 6 MiB of the cache.** In trials half-done planes stayed there only up to 2 or 2.5 MiB. One coil of
+  the stack of stars has 4 MiB with its four coefficients, so its least (12.6 ms) is a true lower
+  limit, but no kernel is known that comes near.
+- **Transforms at 20 x 10^12 operations a second**, as measured in registers at length 256
+  (`bench/transform_alone`, 6489494a; 16 at 512). In shared memory ours do half of that. Blocks that meet
+  at a counter in the cache wait 0.8 to 1.05 us each time, which the least leaves out.
 - **The transform's trips**: with M numbers in the cache, one trip reaches M numbers, two reach
   M^2 (Hong and Kung 1981; Aggarwal and Vitter 1988). M is 786 000 here, a volume has 16.8 million.
 - **Same numbers.** `complex64` images and full maps. Halves or coils as k-space kernels move the
