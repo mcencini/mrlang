@@ -59,6 +59,79 @@ struct Samples {
   int32_t tile, threads; // of a card's block: at most how many columns, and threads; 0 is by itself
 };
 
+/// Where `real` is PRODUCT, `w` points to this and `s` is not read: echo trains at
+/// several times after an inversion (mrlang/_echoes.py), whose derivative is large
+/// and is made of little,
+///   w[t, m] = L[e] (a[t, m] + b[t, m] D[i, slot[m]])   for m from `signals` on
+///   s[t]    = sum_m w[t, m] x[m]                       for m from `linear` on
+///   w[t, m] = a[t, m] s[t]                             for m below `signals`
+/// with e and i, the echo and the time after the inversion, from `at`.
+struct Product {
+  const cx *L;         // (echoes, voxels)
+  const float *D;      // (times, slots, voxels)
+  const cx *x;         // (maps, voxels)
+  const cx *a, *b;     // (frames, maps)
+  const int32_t *at;   // (frames, 2)
+  const int32_t *slot; // (maps)
+  int64_t slots, signals, linear;
+};
+enum : int32_t { PRODUCT = 2 };
+
+/// A voxel at a time; the host also has one that reads several.
+struct One {
+  using Many = cx;
+  MRLANG_HD cx operator()(const cx *from) const { return *from; }
+  MRLANG_HD float operator()(const float *from) const { return *from; }
+  MRLANG_HD cx all(cx a) const { return a; }
+};
+
+/// One image of a Product.
+struct Factors {
+  const Product &f;
+  int64_t maps, voxels;
+  const cx *L, *a, *b;
+  const float *D;
+
+  MRLANG_HD Factors(const Product &f, const Problem &p, int64_t t)
+      : f(f), maps(p.maps), voxels(p.voxels), L(f.L + f.at[2 * t] * p.voxels), a(f.a + t * p.maps),
+        b(f.b + t * p.maps), D(f.D + f.at[2 * t + 1] * f.slots * p.voxels) {}
+
+  template <class Load> MRLANG_HD typename Load::Many weight(int64_t m, int64_t v, Load load) const {
+    return load.all(a[m]) + load(D + f.slot[m] * voxels + v) * load.all(b[m]);
+  }
+  template <class Load> MRLANG_HD typename Load::Many signal(int64_t v, Load load) const {
+    typename Load::Many sum{};
+    for (int64_t m = f.linear; m < maps; ++m)
+      sum = sum + weight(m, v, load) * load(f.x + m * voxels + v);
+    return load(L + v) * sum;
+  }
+  /// The signal, and the image of the maps.
+  template <class Load>
+  MRLANG_HD void both(const cx *z, int64_t v, Load load, typename Load::Many &s, typename Load::Many &image) const {
+    typename Load::Many still{}, sum{}, turn{};
+    for (int64_t m = f.signals; m < maps; ++m) {
+      const typename Load::Many w = weight(m, v, load);
+      sum = sum + w * load(z + m * voxels + v);
+      if (m >= f.linear)
+        still = still + w * load(f.x + m * voxels + v);
+    }
+    for (int64_t m = 0; m < f.signals; ++m)
+      turn = turn + load.all(a[m]) * load(z + m * voxels + v);
+    const typename Load::Many echo = load(L + v);
+    s = echo * still;
+    image = echo * sum + s * turn;
+  }
+  /// add(map, value) for what each map receives of an image.
+  template <class Load, class Add>
+  MRLANG_HD void gather(typename Load::Many u, typename Load::Many s, int64_t v, Load load, Add add) const {
+    const typename Load::Many by = conj(s) * u, rest = conj(load(L + v)) * u;
+    for (int64_t m = 0; m < f.signals; ++m)
+      add(m, conj(load.all(a[m])) * by);
+    for (int64_t m = f.signals; m < maps; ++m)
+      add(m, conj(weight(m, v, load)) * rest);
+  }
+};
+
 struct Half { // bfloat16
   uint16_t bits;
 };
@@ -117,6 +190,31 @@ MRLANG_HD void gather(const Problem &p, const cx *u, cx *z, int64_t t, int64_t v
   for (int64_t m = 0; m < p.maps; ++m, w += p.voxels)
     for (int i = 0; i < n; ++i)
       add(z[m * p.voxels + v + i], conj(value(w[i])) * image[i]);
+}
+
+/// The same two for a Product, at the voxels from v on that `load` reads at once;
+/// store(to, value) sets them and add(to, value) adds.
+template <class Load, class Store>
+MRLANG_HD void images(const Product &f, const Problem &p, const cx *z, cx *u, int64_t t, int64_t v, Load load, Store store) {
+  typename Load::Many image, s;
+  Factors(f, p, t).both(z, v, load, s, image);
+  for (int64_t c = 0; c < p.coils; ++c)
+    store(u + (c * p.frames + t) * p.voxels + v,
+          load(p.S + c * p.voxels + v) * image + s * load(z + (p.maps + c) * p.voxels + v));
+}
+
+template <class Load, class Add>
+MRLANG_HD void gather(const Product &f, const Problem &p, const cx *u, cx *z, int64_t t, int64_t v, Load load, Add add) {
+  const Factors w(f, p, t);
+  const float factor = float(p.factor);
+  const typename Load::Many s = w.signal(v, load);
+  typename Load::Many image{};
+  for (int64_t c = 0; c < p.coils; ++c) {
+    const typename Load::Many r = load.all({factor, 0.f}) * load(u + (c * p.frames + t) * p.voxels + v);
+    image = image + conj(load(p.S + c * p.voxels + v)) * r;
+    add(z + (p.maps + c) * p.voxels + v, conj(s) * r);
+  }
+  w.gather(image, s, v, load, [&](int64_t m, typename Load::Many a) { add(z + m * p.voxels + v, a); });
 }
 
 } // namespace mrlang_series

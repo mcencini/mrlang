@@ -15,11 +15,12 @@ and what PyTorch's gradients mean.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Sequence
 
 import torch
 
-from ._autograd import Once
+from ._autograd import Once, live, tracked
 from ._linop import LinearOperator, _moved
 from ._torchop import TorchOp
 
@@ -63,7 +64,17 @@ class NonlinearOperator:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         self._check(x)
+        if torch.is_grad_enabled() and self._learned():
+            return self._recorded(x)
         return _Evaluate.apply(x, self)
+
+    def _learned(self) -> bool:
+        """Whether a gradient is asked for by something this is made of."""
+        return any(map(_is_learned, vars(self).values()))
+
+    def _recorded(self, x: torch.Tensor) -> torch.Tensor:
+        """The evaluation, recorded by PyTorch for those derivatives too."""
+        return self._evaluate(x)
 
     def _check(self, x: torch.Tensor) -> None:
         if tuple(x.shape) != tuple(self.ishape):
@@ -136,6 +147,27 @@ class NonlinearOperator:
             f"{type(self).__name__.lstrip('_')}"
             f"({tuple(self.ishape)} -> {tuple(self.oshape)})"
         )
+
+
+def _is_learned(v) -> bool:
+    if isinstance(v, torch.Tensor):
+        return tracked(v)
+    if isinstance(v, NonlinearOperator):
+        return v._learned()
+    if isinstance(v, LinearOperator):
+        return live(v)
+    if isinstance(v, torch.nn.Module):
+        return any(p.requires_grad for p in v.parameters())
+    if isinstance(v, dict):
+        v = tuple(v.values())
+    if callable(v):  # what a user's function reads, or the module it is one of
+        inside = [getattr(v, "__self__", None)]
+        for cell in getattr(v, "__closure__", None) or ():
+            with contextlib.suppress(ValueError):  # one that is not set yet
+                inside.append(cell.cell_contents)
+        simple = torch.Tensor, torch.nn.Module, list, tuple, dict
+        v = [c for c in inside if isinstance(c, simple)]
+    return isinstance(v, list | tuple) and any(map(_is_learned, v))
 
 
 class _Evaluate(Once):
@@ -228,6 +260,11 @@ class _Chain(NonlinearOperator):
             x = s._evaluate(x)
         return x
 
+    def _recorded(self, x: torch.Tensor) -> torch.Tensor:
+        for s in self.stages:
+            x = s(x)
+        return x
+
     def _evaluate_and_linearize(self, x):
         J = None
         for s in self.stages:
@@ -287,6 +324,9 @@ class _Sum(NonlinearOperator):
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         return _combine([(c, op._evaluate(x)) for c, op in self.terms])
+
+    def _recorded(self, x: torch.Tensor) -> torch.Tensor:
+        return sum(c * op(x) for c, op in self.terms)
 
     def _evaluate_and_linearize(self, x):
         both = [(c, *op._evaluate_and_linearize(x)) for c, op in self.terms]
