@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 import mrlang as mr
 import torch
@@ -56,10 +57,11 @@ def random_lines(masks):
 def one(case, way, device, coils, repeats):
     maps, image = (t.to(device) for t in scene(SHAPE, coils))
     turns, shifts = poses(oblique=True)
-    numbers = _rigid.shear_passes(turns, shifts, SHAPE, VOXEL)
+    numbers = _rigid.shear_passes(turns, shifts, SHAPE, VOXEL).to(device)
     masks = shots()
     if "random" in case:
         masks = random_lines(masks)
+    masks = masks.to(device)
     x = image
     if "shot" not in case:
         T = (
@@ -86,7 +88,8 @@ def one(case, way, device, coils, repeats):
     before = dict(_runtime.LINE_CALLS)
     y = A(x)
     ran = {k: v - before[k] for k, v in _runtime.LINE_CALLS.items()}
-    kept = f"/tmp/bench_generated_{case}_{device}_{coils}.pt".replace(" ", "_")
+    kept = f"bench_generated_{case}_{device}_{coils}.pt".replace(" ", "_")
+    kept = os.path.join(tempfile.gettempdir(), kept)
     off = None
     if way in ("hand", "whole") and not ("three" in case and way == "whole"):
         torch.save(y.cpu(), kept)
