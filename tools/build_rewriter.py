@@ -66,7 +66,10 @@ def main() -> None:
             if p.suffix in kinds
         )
         args.out.mkdir(parents=True, exist_ok=True)
-        shutil.copy(made, args.out / made.name)
+        # Not in place: a process that has the old one loaded would run into it.
+        part = args.out / f"{made.name}.{os.getpid()}.tmp"
+        shutil.copy(made, part)
+        os.replace(part, args.out / made.name)
     print(f"{args.out / made.name}: {(args.out / made.name).stat().st_size} bytes")
 
 

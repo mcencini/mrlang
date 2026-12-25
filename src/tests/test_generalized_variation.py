@@ -10,6 +10,14 @@ import torch.autograd.forward_ad as fwAD
 from mrlang import _layout, _native, _solvers
 from test_one_array import cards  # noqa: F401
 
+
+@pytest.fixture(autouse=True)
+def single_precision(request, monkeypatch):
+    """What these compare to a loop in Python is held as that holds it."""
+    if "halves" not in request.node.name:
+        monkeypatch.setenv("MRLANG_HALVES", "0")
+
+
 P = mr.priors
 
 

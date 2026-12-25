@@ -730,7 +730,21 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    Where a prior or a network does look across the readout, the linear solves
    inside ADMM, its unrolled steps and their gradients still go a few places at
    a time (`runtime/parts.h`, whole-step.md).
-10. Next: the same for items (slices, frames).
+10. **Items one after another** (`_items.py`).  Frames, phases and contrasts with
+   samplings of their own, Cartesian or not, never meet in the normal operator: all
+   iterations run on one of them (small planes: on a few), whose places along the
+   readout are taken apart in turn.  Beside a prior along time, the linear solves in
+   ADMM and in unrolled steps do the same (`runtime/parts.h`, a list inside a list).
+   Four cores, 4 coils, 10 iterations (ADMM: 2 steps of 5), not on a card yet:
+
+   | | all frames at once | one after another |
+   |---|---|---|
+   | CG, Cartesian, 16 x 128^3 | 4.96 s, 1024 MiB | 2.08 s, 310 MiB |
+   | CG, radial, 12 x 96^3 | 4.34 s, 405 MiB | 4.20 s, 114 MiB |
+   | FISTA, 3-D wavelets, Cartesian, 10 x 128^3 | 4.54 s, 516 MiB | 2.83 s, 208 MiB |
+   | FISTA, 3-D wavelets, radial, 12 x 96^3 | 5.0 to 5.7 s, 343 MiB | 4.8 to 5.9 s, 116 MiB |
+   | ADMM, L1 joint over time, Cartesian, 10 x 128^3 | 3.05 s, 800 MiB | 1.45 s, 640 MiB |
+   | ADMM, L1 joint over time, radial, 12 x 96^3 | 4.29 s, 486 MiB | 4.00 s, 351 MiB |
 
 30 products, 4 cores, two runs each; a wavelet or differences in the plane:
 

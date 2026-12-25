@@ -374,6 +374,8 @@ class ADMMBlock(ProximalBlock):
 
     measures = True
     _alone = False
+    #: Where the next solve starts and what is left there: made by the step alone.
+    _follow = ("x", "e")
 
     def __init__(
         self,

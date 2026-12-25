@@ -43,8 +43,8 @@ EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
-PLANES, ALONG_AXES = 32, 131072
-FOLDED, HELD, OWN_NORMAL, FLAT = 14, 15, 16, 17
+PLANES, ITEMS, ALONG_AXES = 32, 64, 131072
+FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -457,6 +457,31 @@ def folded(factors: Sequence) -> list | None:
     return out if any(type(f) is tuple for f in out) else None
 
 
+def _along(some: list[int], g: Pad) -> None:
+    """Zero-filling works along the axes it makes longer alone."""
+    sizes = zip(g.ishape, g.oshape, strict=True)
+    some[3] |= ALONG_AXES
+    some[7] = sum(1 << a for a, (m, n) in enumerate(sizes) if m != n)
+
+
+def items(factors: Sequence[LinearOperator]) -> int | None:
+    """The first axis of the image along which no factor of a product reads one
+    entry for another (frames, phases, contrasts); None where there is none."""
+    names, words = _Names(), []
+    for f in factors:
+        some = _factor(f, names(f))
+        g, _ = _plain(f)
+        if isinstance(g, Pad):
+            _along(some, g)
+        elif some[0] == MULTIPLY and some[4] != some[5]:  # coil maps
+            many = len(g.oshape) - len(getattr(g, "spatial", ()))
+            alike = getattr(g, "_constant", range(1, many))
+            some[7] = sum(1 << a for a in alike)
+        words += some
+    room = _answer((len(factors), ITEMS, *words))
+    return room[2] if room[1] == SEPARATE else None
+
+
 def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
     """A normal operator on volumes as one on planes: the axis of the volume the
     planes lie behind one another along, and the coil maps, the transform, the
@@ -467,9 +492,7 @@ def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
         some = _factor(f, names(f))
         g, _ = _plain(f)
         if isinstance(g, Pad):
-            sizes = zip(g.ishape, g.oshape, strict=True)
-            some[3] |= ALONG_AXES
-            some[7] = sum(1 << a for a, (m, n) in enumerate(sizes) if m != n)
+            _along(some, g)
         elif isinstance(g, Mix):
             some[8] = sum(1 << d for d in alike(g))
         elif some[0] == MULTIPLY and some[4] == some[5]:

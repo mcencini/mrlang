@@ -102,7 +102,8 @@ before it decides which vectors wait on the host (`_stream.to_come`).
 | function, network and solver under one budget | 43.0 to 39.6 s in the case above; the rest needs a better schedule | stays within the budget |
 | a solve's gradient taken apart | as the first row, on the way back too | the same |
 | FISTA steps between networks | nothing: one product a step | nothing |
-| non-Cartesian volumes | nothing from taking apart: every axis is coupled | nothing |
+| frames with samplings of their own, one after another (built, `_items.py`) | Cartesian on four cores: half; radial: the same | the solver's vectors of one frame, not of all |
+| one non-Cartesian volume | nothing from taking apart: every axis is coupled | nothing |
 | planner in C++ | fractions of a millisecond a call | nothing; it is structure |
 
 A network remains PyTorch's: its convolutions cannot be beaten by fusing
