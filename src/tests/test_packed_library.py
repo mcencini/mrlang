@@ -2,40 +2,117 @@
 
 import lzma
 import os
+import shutil
+import warnings
 
-from mrlang import _runtime
+import pytest
+from mrlang import _packed, _runtime
+
+NAME = "some_cuda.so"
 
 
-def test_it_is_unpacked_once_and_again_when_it_is_newer(tmp_path, monkeypatch):
-    monkeypatch.setattr(_runtime, "_KERNEL_DIR", tmp_path)
-    packed, name = tmp_path / "some_cuda.so.xz", "some_cuda.so"
-    packed.write_bytes(lzma.compress(b"first"))
-    path = _runtime.kernel_path(name)
-    assert path == tmp_path / name and path.read_bytes() == b"first"
-    path.write_bytes(b"built here")
-    assert _runtime.kernel_path(name).read_bytes() == b"built here"
-    packed.write_bytes(lzma.compress(b"second"))
-    later = path.stat().st_mtime + 5
-    os.utime(packed, (later, later))
-    assert _runtime.kernel_path(name).read_bytes() == b"second"
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    folder = tmp_path / "kernels"
+    folder.mkdir()
+    monkeypatch.setattr(_runtime, "_KERNEL_DIR", folder)
+    monkeypatch.setattr(_packed, "_FOUND", {})
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    return folder
+
+
+def pack(folder, text):
+    (folder / f"{NAME}.xz").write_bytes(lzma.compress(text))
+
+
+def read():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        path = _runtime.kernel_path(NAME)
     assert _runtime.card_libraries() == [path]
+    return path.read_bytes()
 
 
-def test_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
-    kernels, cache = tmp_path / "kernels", tmp_path / "cache"
-    kernels.mkdir()
-    (kernels / "some_cuda.so.xz").write_bytes(lzma.compress(b"library"))
-    monkeypatch.setattr(_runtime, "_KERNEL_DIR", kernels)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
-    replace = os.replace
+def test_it_is_unpacked_once(folder):
+    pack(folder, b"first")
+    assert read() == b"first"
+    made = (folder / NAME).stat()
+    _packed._FOUND.clear()  # another process
+    assert read() == b"first" and (folder / NAME).stat().st_ino == made.st_ino
+
+
+def test_an_old_library_with_a_newer_time_is_not_used(folder, monkeypatch):
+    """A folder copied with ``cp -r`` before the packed library was."""
+    pack(folder, b"first")
+    assert read() == b"first"
+    copy = folder.with_name("copy")
+    shutil.copytree(folder, copy, copy_function=shutil.copyfile)
+    pack(copy, b"other")
+    past = (copy / NAME).stat().st_mtime - 1000
+    os.utime(copy / f"{NAME}.xz", (past, past))
+    monkeypatch.setattr(_runtime, "_KERNEL_DIR", copy)
+    assert read() == b"other"
+    # And one copied after it was unpacked is used as it is.
+    again = folder.with_name("again")
+    shutil.copytree(copy, again, copy_function=shutil.copyfile)
+    monkeypatch.setattr(_runtime, "_KERNEL_DIR", again)
+    made = (again / NAME).stat().st_ino
+    assert read() == b"other" and (again / NAME).stat().st_ino == made
+
+
+def test_a_process_that_has_it_loaded_keeps_it(folder):
+    pack(folder, b"first")
+    read()
+    with (folder / NAME).open("rb") as loaded:
+        pack(folder, b"later")
+        assert read() == b"later" and loaded.read() == b"first"
+
+
+def test_a_library_of_unknown_origin_is_put_aside(folder):
+    pack(folder, b"packed")
+    (folder / NAME).write_bytes(b"from somewhere")
+    with pytest.warns(RuntimeWarning, match="is not used"):
+        assert _runtime.kernel_path(NAME).read_bytes() == b"packed"
+    assert (folder / f"{NAME}.unknown").read_bytes() == b"from somewhere"
+    # The same bytes without a note are only noted.
+    (folder / f"{NAME}.from").unlink()
+    _packed._FOUND.clear()
+    assert read() == b"packed"
+
+
+def test_a_library_built_here_is_used_until_another_is_packed(folder):
+    pack(folder, b"packed")
+    (folder / NAME).write_bytes(b"built here")
+    _packed.belongs(folder / NAME)
+    assert read() == b"built here"
+    pack(folder, b"packed later")
+    assert read() == b"packed later"
+
+
+def test_a_folder_that_cannot_be_written(folder, monkeypatch):
+    pack(folder, b"library")
+    (folder / NAME).write_bytes(b"an older one")
+    replace, cache = os.replace, folder.with_name("cache")
 
     def refused(source, target):
-        if kernels in target.parents:
+        if folder in target.parents:
             raise PermissionError(target)
         replace(source, target)
 
     monkeypatch.setattr(os, "replace", refused)
-    path = _runtime.kernel_path("some_cuda.so")
-    assert cache in path.parents and path.read_bytes() == b"library"
-    assert _runtime.kernel_path("some_cuda.so") == path
-    assert [p.name for p in kernels.iterdir()] == ["some_cuda.so.xz"]
+    assert read() == b"library" and cache in _runtime.kernel_path(NAME).parents
+    assert {p.name for p in folder.iterdir()} == {NAME, f"{NAME}.xz"}
+
+
+def test_where_nothing_can_be_written_the_old_one_is_not_used(folder, monkeypatch):
+    pack(folder, b"library")
+    (folder / NAME).write_bytes(b"an older one")
+
+    def refused(source, target):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", refused)
+    with pytest.warns(RuntimeWarning, match="No space left"):
+        assert not _runtime.kernel_path(NAME).is_file()
+    with pytest.warns(RuntimeWarning):
+        assert _runtime.card_libraries() == []
