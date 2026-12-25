@@ -23,6 +23,7 @@ import functools
 import importlib.machinery
 import importlib.util
 import math
+import threading
 from collections.abc import Sequence
 
 import torch
@@ -76,6 +77,19 @@ def blank(shape: Sequence[int]) -> list[int]:
     return [0, 0, 0, *shape, *strides]
 
 
+_THREAD = threading.local()
+
+
+def current_card() -> int:
+    """The number of the current card, with its context on this thread: PyTorch's
+    backward pass has threads of its own, where nothing has touched the card yet."""
+    card = torch.cuda.current_device()
+    if not getattr(_THREAD, "touched", False):
+        torch.cuda.set_device(card)
+        _THREAD.touched = True
+    return card
+
+
 def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
     """Kernels applied one after the other to an array of ``ishape`` on
     ``device``.  Each of ``steps`` is a function, its arguments with zeros for
@@ -121,7 +135,7 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
         {"dtype": dtype, "device": device},
         clear,
         error,
-        torch.cuda.current_device if device.type == "cuda" else None,
+        current_card if device.type == "cuda" else None,
     )
 
 
