@@ -338,19 +338,22 @@ def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
     return (at,) if known or _same(w, at) else ()
 
 
-def _flat(normal: LinearOperator):
+def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one axis, as a
     ``Flat``; None where it is not one.  The transform may be zero-filled along
     the other axes, and leave out the first: a stack of stars.  The rule is
-    VolumeIntoPlanes in NormalRules.cpp."""
+    VolumeIntoPlanes in NormalRules.cpp.  ``axes``: those of the volume that
+    will do, the first of them first."""
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
-        return found
+        return found if found.order[0] - found.lead in axes else None
     factors = normal._factors()
     C = factors[-1]
     kernels = type(C) is _coils.CoilKernels
     if len(factors) < 5 or not (kernels or type(C) is Coils):
+        return None
+    if kernels and len(C.spatial) != 3:  # frames of a slice are no volume
         return None
     inner = [_plain(f)[0] for f in factors[1:-1]]
     if any(getattr(f, "_live", None) is not None for f in (C, *inner)):
@@ -360,7 +363,7 @@ def _flat(normal: LinearOperator):
     ):
         return None
     # Read along one axis at a time: the first that will do is taken.
-    for axis in (2, 1, 0):
+    for axis in axes:
         found = planes(factors, lambda f, axis=axis: _alike(f, axis))
         if found is not None and found[0] == axis:
             break
@@ -520,7 +523,15 @@ class _Placed(Coils):
         self.oshape = (maps.shape[0], *self.ishape)
         self.weights, self.pairs = maps, pairs
         self._constant = tuple(1 + d for d in self._ones)
-        self._scattered = None if maps.is_contiguous() else Scattered(maps)
 
     def _argument(self):
-        return self._scattered or self.weights
+        # By the weights it has now: a part for some coils is a copy of this with
+        # weights of its own (``_stream``), one tensor for the maps and their adjoint.
+        w = self.weights
+        if w.is_contiguous():
+            return w
+        if (
+            "_mrlang_scattered" not in w.__dict__
+        ):  # an alias: ``w`` does not hold itself
+            w.__dict__["_mrlang_scattered"] = Scattered(w.view(w.shape))
+        return w.__dict__["_mrlang_scattered"]

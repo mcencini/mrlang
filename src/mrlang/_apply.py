@@ -17,7 +17,17 @@ import torch
 from . import _call, _choices, _lattice, _stream
 from ._autograd import apply_live, live, outside_transforms
 from ._call import extension
-from ._linop import LinearOperator, bare, form, resolved, same
+from ._linop import (
+    Diagonal,
+    LinearOperator,
+    Sampling,
+    _Adjoint,
+    as_given,
+    bare,
+    form,
+    resolved,
+    same,
+)
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel
 
@@ -275,7 +285,10 @@ def _plan(
             cache[device] = Plan([whole], fused=True)
         else:
             order = list(reversed(factors))  # order of application
-            if len(order) == 1:
+            fewer = _fewer_axes(op) if len(order) == 1 else None
+            if fewer is not None:
+                missing, steps = None, _plan(fewer, device, dtype).steps
+            elif len(order) == 1:
                 missing = op
                 steps = [None]
             else:
@@ -292,9 +305,13 @@ def _plan(
                             i = j
                             break
                     else:
-                        missing = order[i]
-                        steps.append(None)
-                        break
+                        fewer = _fewer_axes(order[i])
+                        if fewer is None:
+                            missing = order[i]
+                            steps.append(None)
+                            break
+                        steps.extend(_plan(fewer, device, dtype).steps)
+                        i += 1
             if missing is not None:
                 if double:
                     raise MissingKernel(
@@ -318,6 +335,29 @@ def _plan(
                 ),
             )
     return cache[device]
+
+
+def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
+    """A diagonal over more axes than there are kernels for (coils, phases,
+    contrasts and a volume), with those in front of the volume as one; None for
+    anything else.  Nothing is moved."""
+    adjoint = isinstance(op, _Adjoint)
+    f = op.op if adjoint else op
+    rank = len(f.ishape)
+    if type(f) not in (Diagonal, Sampling) or f.pairs or rank < 6:
+        return None
+    w = as_given(f)
+    own = max(w.dim() - 3, 0)  # its axes in front of the volume; coils have none
+    lead, spatial = f.ishape[: rank - 3], f.ishape[rank - 3 :]
+    split = len(lead) - own
+    some = [math.prod(part) for part in (lead[:split], lead[split:]) if part]
+    if own > 1:
+        w = w.flatten(0, own - 1)
+    from ._shape import Reshape
+
+    lay = Reshape((*some, *spatial), f.ishape)
+    D = type(f)(w, lay.oshape)
+    return lay.H @ (D.H if adjoint else D) @ lay
 
 
 def _terms(op: LinearOperator) -> list:

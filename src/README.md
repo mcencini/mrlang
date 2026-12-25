@@ -367,8 +367,10 @@ than the train:
                      scale={"B1": 0.1}, around={"B1": 1.0}, basis=means)
     G = mr.JointCoils(M @ mr.SmoothUnknown(M.ishape, 0, 44.0, 22.0), coils)
 
-`tests/bench_bart_flash.py` has it whole, on the data of BART's example with
-both programs.
+`mr.LookLockerT1(times, (n, n), tr=TR, flip=flip)` has a formula in the place of
+the train (`moba -P`): T1 itself, and in front of it the relaxation that the
+readout adds, smooth as the flip angle it stands for. `tests/bench_bart_flash.py`
+has both whole, on the data of BART's example with both programs.
 
 Echoes that decay and turn are `mr.MultiEcho`, BART's `moba -G` and `moba -T`:
 water, or water and fat, R2* (one, or one of fat's own) and the field in Hz, or
@@ -383,12 +385,23 @@ BART does, and `split` gives the maps by name:
 
 `tests/bench_bart_echoes.py` runs both programs on the same simulated data.
 
+Behind an inversion that is `mr.InversionMultiEcho(TI, TE, (n, n), fat=...)`,
+`moba -D`: T1 of water and of fat, R2* and the field from all the echoes after
+all the inversion times. With coils unknown the fit holds neither those images
+nor their derivative, only the decays that both are products of: for 54
+inversion times and 7 echoes about 0.5 kB a voxel, not 27.
+`tests/bench_bart_inversion_echoes.py` compares it with BART.
+
 Between steps `gauss_newton` and `irgnm` keep the derivative as real numbers
 in half precision times the complex amplitude, where the signal has that form:
 32 bytes a voxel instead of 96 for T1, T2 and an amplitude on four
 coefficients. The misfit is always computed in full, so this rounds the path
 and not where the data are met. `M.linearize(x)` stays exact, and
 `M.storage = None` keeps the exact one in the solvers too.
+
+A model is differentiable also by what it was given: known maps, transmit
+fields, the basis and the numbers of the sequence, as `M(x)` with any of them
+requiring a gradient.
 
 Solutions of `gauss_newton` and `varpro` are differentiable by the data and the starting point, in
 PyTorch's backward and forward modes. The iterations are not recorded: the

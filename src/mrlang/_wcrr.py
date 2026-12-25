@@ -31,7 +31,7 @@ from torch import nn
 
 from . import _autograd
 from . import _stream as _memory
-from ._autograd import recorded
+from ._autograd import Once, recorded
 from ._networks import _check, _stream
 from ._runtime import network_library
 
@@ -211,17 +211,18 @@ class WCRR(nn.Module):
         return self.by_planes(x, sigma, energy, gradient)
 
     def by_planes(
-        self, x, sigma, energy=True, gradient=True, *, scale=1.0, device=None
+        self, x, sigma, energy=True, gradient=True, *, scale=1.0, device=None, into=None
     ):
         """Energies and gradients of images ``x`` (``(n, z, y, x)``, or real with
         channels behind ``n``) in units of ``scale``, a few planes at a time.  No more
         than those are on ``device``; the gradient is where the images are.  What is
-        not asked for is zero.
+        not asked for is zero.  With ``into``, an array and a factor, the gradient is
+        added there that many times instead, with nothing recorded.
 
         Their derivatives keep only ``x``, and go through it in the same way."""
         job = _Job(self, x, sigma, energy, gradient, float(scale), device)
-        if not recorded(x, sigma, *self.parameters()):
-            return job.run(x)
+        if into is not None or not recorded(x, sigma, *self.parameters()):
+            return job.run(x, into)
         beta, levels = self._levels(self.beta, sigma)
         given = beta, levels, *self._weights()
         if any(fwAD._current_level >= 0 and _moves(v) for v in (x, *given)):
@@ -229,6 +230,22 @@ class WCRR(nn.Module):
         else:
             made = _Kept.apply(job, x, *given)
         return tuple(0.0 if v is None else v for v in made)
+
+    def bending(self, x, sigma, *, scale=1.0, device=None):
+        """The second derivative of the energies at ``x``, as a function of the image it
+        and an array are given to: it adds a multiple of the result to the array, the
+        multiple being the last argument.  ``x`` may be on the host."""
+        job = _Job(self, x, sigma, False, True, float(scale), device).ready()
+        with torch.no_grad():
+            given = self._levels(self.beta, sigma)
+        return lambda direction, *into: job.bent(x, given, direction, into)
+
+    def along(self, x, sigma, direction, *, scale=1.0, device=None):
+        """The inner product of the gradient at ``x`` and ``direction``, to be
+        differentiated by the noise level and the parameters, not by these images."""
+        job = _Job(self, x, sigma, False, True, float(scale), device).ready()
+        given = *self._levels(self.beta, sigma), *self._weights()
+        return _Along.apply(job, x, direction, *given)
 
     def _all_at_once(self, x, beta, scale, weights, energy: bool, gradient: bool):
         """With PyTorch's own derivatives, of any order, and everything kept."""
@@ -563,6 +580,7 @@ class _Pull(_Filters):
         self.of_x, self.of_beta, self.of_scale, *of_weights = needs
         self.of_weights = any(of_weights)
         self.d_beta = torch.zeros((), dtype=torch.float64, device=self.device)
+        self.value = torch.zeros_like(self.d_beta)  # of <gradient, cotangent>
         self.d_scale = torch.zeros_like(self.scales, dtype=torch.float64)
         self.d_weights = [torch.zeros_like(w) for w in weights]
         if self.compiled:
@@ -571,7 +589,7 @@ class _Pull(_Filters):
                 [beta.detach()[None], weak, self.scales.flatten()]
             )
             of_weights, of_levels = _ROWS[self.device.type]
-            self.levels = beta.new_zeros(of_levels, 1 + self.scales.numel())
+            self.levels = beta.new_zeros(of_levels, 2 + self.scales.numel())
             self.sums = [w.new_zeros(of_weights, w.numel()) for w in weights] if self.of_weights else []  # fmt: skip # noqa: E501
             taps = torch.arange(27, dtype=torch.int32).view(3, 3, 3)
             self.turned = [
@@ -584,7 +602,8 @@ class _Pull(_Filters):
         if self.compiled:
             sums = self.levels.sum(0, dtype=torch.float64)
             self.d_beta += sums[0]
-            self.d_scale += sums[1:].view_as(self.d_scale)
+            self.d_scale += sums[1:-1].view_as(self.d_scale)
+            self.value += sums[-1]
             for total, rows in zip(
                 self.d_weights, self.sums, strict=False
             ):  # none: not asked for
@@ -694,13 +713,15 @@ class _Pull(_Filters):
         if self.compiled:  # in place
             count, rows = math.prod(u.shape[:3]), self.levels
             at = None if v is None else v.data_ptr()
-            self._run("bend", u.data_ptr(), at, count, self.settings.data_ptr(), energy, share, rows.data_ptr(), len(rows))  # fmt: skip # noqa: E501
+            self._run("bend_and_sum", u.data_ptr(), at, count, self.settings.data_ptr(), energy, share, rows.data_ptr(), len(rows))  # fmt: skip # noqa: E501
             return u, v
         s = self.scales.flatten()[:, None, None, None]
         axes = (1, 2, 3)
         t = u * s
         steep, near = _bends(t, beta)
         phi = ((beta * t).clamp(-1, 1) - weak * t.clamp(-1, 1)) / s
+        if v is not None:
+            self.value += share * (phi * v).sum(dtype=torch.float64)
         du = torch.zeros_like(u) if v is None else v * (beta * steep - weak * near)  # fmt: skip # noqa: E501
         if self.of_scale:
             each = du * u
@@ -734,6 +755,12 @@ class _Job:
         self.depth, self.count = x.shape[-3], x.shape[0]
         self.compiled = self.tables = None
 
+    def ready(self) -> _Job:
+        """With the filters, for derivatives alone; ``run`` makes them otherwise."""
+        self.compiled = self.net._compiled(self.net.beta)
+        self.tables = self.net._tables(self.compiled)
+        return self
+
     def _enter(self, image, start: int, stop: int, scale: float):
         """Planes of an image on the device, channels in front."""
         if self.channels:
@@ -762,13 +789,13 @@ class _Job:
         room = _memory.budget(self.device)
         return self.net.planes(math.prod(self.plane), room, images)
 
-    def run(self, x):
-        """Energies and gradients, with nothing recorded."""
+    def run(self, x, into=None):
+        """Energies and gradients, with nothing recorded; ``into`` as ``by_planes``."""
         net, step, depth = self.net, self._step(), self.depth
         total, slope = 0.0, 0.0
         if self.energy:
             total = torch.zeros(self.count, dtype=torch.float64, device=self.device)
-        if self.gradient:
+        if self.gradient and into is None:
             slope = torch.empty_like(x, memory_format=torch.contiguous_format)
         with torch.no_grad():
             for k in range(self.count):
@@ -782,8 +809,12 @@ class _Job:
                     if self.energy:
                         total[k] += value
                     if g is not None and g.shape[1]:
-                        into = self._of(slope[k], at, g.shape[1])
-                        into.copy_(self._leave(x, g, self.scale))
+                        part = self._leave(x, g, self.scale)
+                        if into is None:
+                            self._of(slope[k], at, g.shape[1]).copy_(part)
+                        else:
+                            there = self._of(into[0][k], at, g.shape[1])
+                            there.add_(part, alpha=into[1])
                         at += g.shape[1]
         return total, slope
 
@@ -800,10 +831,12 @@ class _Job:
             g = g.to(x.device)
         return (total if self.energy else None), (g if self.gradient else None)
 
-    def bent(self, x, given, direction):
-        """The second derivative of the energies at ``x``, times ``direction``."""
+    def bent(self, x, given, direction, into=None):
+        """The second derivative of the energies at ``x``, times ``direction``; ``into``
+        as ``by_planes``."""
         beta, scales, depth = *given[:2], self.depth
-        step, out = self._step(2), torch.empty_like(x)
+        step = self._step(2)
+        out = torch.empty_like(direction) if into is None else into[0]
         with torch.no_grad():
             for k in range(self.count):
                 levels = beta, scales[k % len(scales)]
@@ -815,21 +848,28 @@ class _Job:
                     along = self._enter(direction[k], start, stop, 1.0)
                     g = roll.push(part, along, stop == depth)
                     if g.shape[1]:
-                        into = self._of(out[k], at, g.shape[1])
-                        into.copy_(self._leave(x, g, 1.0))
+                        there = self._of(out[k], at, g.shape[1])
+                        part = self._leave(direction, g, 1.0)
+                        if into is None:
+                            there.copy_(part)
+                        else:
+                            there.add_(part, alpha=into[1])
                         at += g.shape[1]
         return out
 
     def pull(self, x, given, d_total, d_slope, needs):
         """The derivatives of ``x`` and of what else was given, for the cotangents of
         energies and gradients."""
-        beta, scales, *weights = given
         if d_total is None and needs[0] and not any(needs[1:]):
             return self.bent(x, given, d_slope), *(None for _ in given)
+        return self._weights(x, given, d_total, d_slope, needs)
+
+    def _weights(self, x, given, d_total, d_slope, needs):
+        beta, scales, *weights = given
         dx = torch.zeros_like(x) if needs[0] else None
         d_scales = torch.zeros_like(scales) if needs[2] else None
         d_beta, d_weights = 0.0, None
-        depth, step = self.depth, self._step()
+        depth, step, self.value = self.depth, self._step(), 0.0
         for k in range(self.count):
             row = k % len(scales)
             some = beta, scales[row], *weights
@@ -846,6 +886,7 @@ class _Job:
                 if part is not None:
                     self._of(dx[k], low, high - low).add_(self._leave(x, part, 1.0 / self.scale))  # fmt: skip # noqa: E501
             pull.finish()
+            self.value = self.value + pull.value
             d_beta = d_beta + pull.d_beta
             if needs[2]:
                 d_scales[row] += pull.d_scale
@@ -856,6 +897,23 @@ class _Job:
         d_beta = d_beta.to(beta.dtype) if needs[1] else None
         d_weights = [d if n else None for d, n in zip(d_weights, needs[3:], strict=True)]  # fmt: skip # noqa: E501
         return dx, d_beta, d_scales, *d_weights
+
+
+class _Along(Once):
+    """``WCRR.along`` as a function of the levels and the filters, whose gradients come
+    with the value: they are made of the same filtered images."""
+
+    @staticmethod
+    def forward(ctx, job: _Job, x, direction, *given):
+        needs = False, *ctx.needs_input_grad[3:]
+        _, *made = job.pull(x, given, None, direction, needs)
+        ctx.save_for_backward(*made)
+        return job.value.to(direction.device)
+
+    @staticmethod
+    def backward(ctx, g):
+        made = (None if d is None else (g * d).to(d.dtype) for d in ctx.saved_tensors)
+        return None, None, None, *made
 
 
 class _Kept(torch.autograd.Function):

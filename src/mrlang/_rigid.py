@@ -803,8 +803,8 @@ class _ShotLines(LinearOperator):
     def _by_compiler(self, s: int) -> LinearOperator | None:
         """The normal operator of shot ``s`` at rest as the kernel that the compiler
         writes for it, where there is one: on a processor, and with maps as k-space
-        kernels where it makes them itself.  It makes no coil's image either and writes over the volume it reads
-        (docs/design/rules-in-mlir.md, "Motion by shots")."""
+        kernels where it makes them itself.  It makes no coil's image either and writes
+        over the volume it reads (docs/design/rules-in-mlir.md, "Motion by shots")."""
         t, device = self.shots[s], self.maps.device
         if device.type != "cpu" or os.environ.get("MRLANG_SHOTS_BY_HAND") == "1":
             return None

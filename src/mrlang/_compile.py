@@ -75,6 +75,7 @@ _FRONT = [
 _CPU = [
     "--mri-lower-to-runtime=backend=cpu",
     "--mri-copies-to-linalg",
+    "--mri-lower-matrix",
     "--convert-linalg-to-parallel-loops",
     "--mri-parallelize-outer-loops",
     "--convert-scf-to-openmp",
@@ -82,6 +83,7 @@ _CPU = [
     "--lower-affine",
     "--convert-complex-to-llvm",
     "--convert-scf-to-cf",
+    "--convert-vector-to-llvm",
     "--convert-math-to-llvm",
     "--expand-strided-metadata",
     "--lower-affine",
@@ -95,6 +97,7 @@ _CPU = [
 _CUDA = [
     [
         "--mri-copies-to-linalg",
+        "--mri-lower-matrix=card=true",
         "--mri-reductions-innermost",
         "--convert-linalg-to-parallel-loops",
         "--mri-collapse-parallel-loops",
@@ -142,14 +145,10 @@ def _insert(passes: list[str], after: str, *new: str) -> list[str]:
 # reach the kernel as constants, or its stack buffers never become registers.
 _EPG_CPU = [
     "--mri-lower-epg=lanes=16",
-    *_insert(_CPU, "--convert-scf-to-cf", "--convert-vector-to-llvm"),
+    *_CPU,
 ]
 # Wavelet steps are loops over registers of their own, in place.
-_DWT_CPU = _insert(
-    _insert(_CPU, "--mri-parallelize-outer-loops", "--mri-lower-wavelet"),
-    "--convert-scf-to-cf",
-    "--convert-vector-to-llvm",
-)
+_DWT_CPU = _insert(_CPU, "--mri-parallelize-outer-loops", "--mri-lower-wavelet")
 #: What the lines of ``runtime/cpu/wavelet.cpp`` are built from, as if it were a
 #: form: there is no operator in it, the pass writes the functions.
 WAVELET_LINES = "module {}\n"

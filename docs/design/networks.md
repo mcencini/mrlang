@@ -333,6 +333,22 @@ the gradient's sum needs (`_tape.within`), as the image's do: 919 products in pl
 1777 for 60 steps at 16 x 24 x 20, 13.3 s in place of 29.6, gradients 0.3 % apart at a
 `backward_tol` of 1e-3.
 
+Of what a card holds in that backward pass, two to three images are gone (512 MiB each
+at 256^3, rank 4):
+
+- `WCRR.bending` gives the second derivative times an image as a function of its own.
+  PyTorch's way needed the gradient of the energy first, with the graph around it. The
+  result of the proximal step stays on the host: a few planes of it cross at a time.
+- What the weights, the noise level, the prior's weight and `rho` get follows from one
+  number, the inner product of the energy's gradient and the solution `u` of the linear
+  system. `WCRR.along` adds it up plane by plane and has it as a scalar to be
+  differentiated; the gradient is never there as an image.
+- `u` itself, which a step of conjugate gradients only adds to, waits on the host where
+  the card is short of memory (`_stream.apart`, as in the solvers).
+
+A fourth is gone from the forward pass: the minimizer in C++ adds the energy's gradient
+to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
+
 ## Training an unrolled network in a given memory
 
 `mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what
@@ -361,6 +377,12 @@ What is decided for the whole network, before it runs:
 - **What is not run.** The priors' step after ADMM's last solve does not change the
   image (`ProximalBlock.finish`). One of 8 runs of the network goes. Weights that only
   the last iteration has get no gradient, as before.
+
+- **One sum of the weights' gradients.** A 3-D DRUNet has 368 MiB of weights. PyTorch would hold their gradients three
+  times: those of a patch until its backward pass is over, the sum over the patches, and
+  the sum over the iterations. Each is added to the sum as soon as it is there
+  (`_denoiser._adding`), and the sum goes on from an iteration to the one before it
+  (`_Patched.backward`).
 
 The numbers for the plan come from the network itself. `_reading.py` runs a patch on
 PyTorch's fake tensors, which have sizes and no values, and reads its arithmetic, what
@@ -445,6 +467,34 @@ steps kept. BART keeps the input of a part and evaluates it again
 (`nlop_checkpoint_create`), as `checkpoint=True` does.
 
 Not done yet: several different denoisers in one network, where time per byte decides.
+
+### Whole small trainings
+
+`src/tests/bench_training.py` trains small networks on synthetic volumes (16 x 24 x 20,
+four coils, a third of the phase encodes, 8 volumes in turn, Adam with its rate falling
+to zero), twice from the same weights: with `mr.Unrolled`, `mr.FixedPoint` or `mr.admm`,
+the network in bfloat16 and implicit gradients, and written out in plain PyTorch in
+float32 with everything recorded. Loss at the end (mean of the last 8 steps) and errors
+of two volumes not trained on, ours / plain; CPU, one thread each and several beside one
+another, so the times are rough:
+
+| | steps | s | loss | error 1 | error 2 |
+|---|---|---|---|---|---|
+| Unrolled, UNet | 300 | 74 / 205 | 0.0345 / 0.0344 | 0.192 / 0.191 | 0.217 / 0.217 |
+| Unrolled, DRUNet | 300 | 61 / 180 | 0.0877 / 0.0917 | 0.282 / 0.292 | 0.307 / 0.311 |
+| Unrolled, WCRR | 80 | 369 / 1522 | 0.0458 / 0.0461 | 0.198 / 0.199 | 0.209 / 0.210 |
+| Plug-and-play, UNet | 300 | 11 / 38 | 0.0205 / 0.0206 | 0.239 / 0.241 | 0.272 / 0.272 |
+| Plug-and-play, DRUNet | 300 | 7 / 30 | 0.0718 / 0.0711 | 0.284 / 0.283 | 0.328 / 0.326 |
+| Plug-and-play, WCRR | 80 | 44 / 577 | 0.0208 / 0.0208 | 0.177 / 0.178 | 0.194 / 0.195 |
+| Deep equilibrium, UNet | 150 | 461 / 797 | 0.0545 / 0.0521 | 0.232 / 0.226 | 0.242 / 0.243 |
+| Deep equilibrium, DRUNet | 300 | 376 / 652 | 0.1040 / 0.1014 | 0.314 / 0.310 | 0.324 / 0.323 |
+
+The deep equilibrium UNet starts as the identity, close to where there is no fixed point
+any more: its loss jumps from 0.07 to 0.4 and back within the first steps both ways, and
+the runs part there. Their first gradients are 1.4 % apart, 0.3 % in float32 (DRUNet:
+0.2 %, 5e-6). Every parameter gets a gradient and moves in all nine cases, `rho`, `alpha`,
+WCRR's weight and noise level included; `test_training.py` checks that, and the first
+steps of three of the comparisons.
 
 ## Encoding and denoiser in one memory plan
 
@@ -576,6 +626,42 @@ and the gradient's sum waits in host memory, so it fits (last row).  A gradient 
 takes 8.7 s against 4.7 s forward, because its linear solve starts from zero and has to
 converge.  `mr.Circulant` does not shorten that solve (this case at 48^3 on the CPU, `rho`
 0.5, largest eigenvalue 44: 1.3e-3 off after 25 steps without it, 1.9e-3 with it).
+
+The other two networks on the same card, Cartesian, 256^3 with 8 GB, one run each. The memory is our peak beside what blocks the card:
+
+| 8 GB | a111cdd, s | MiB | b5dd381, s | MiB |
+|---|---|---|---|---|
+| unrolled, WCRR | 89.9 | 7752 | 59.8 | 7266 |
+| unrolled, DRUNet | out of memory | | 222.3 | 7266 |
+| deep equilibrium, WCRR | out of memory | | 67.9 | 7710 |
+
+DRUNet spends 178 s of its 222 in the denoiser's gradient, 29 ms a patch against 4.2 ms
+forward: one patch goes at a time there. Several go together since e0089a8, not timed on
+the card yet.
+
+The rule for the headroom, which was a share of what each plan finds free and is one of
+the whole card now (`runtime/common/budget.h`), was compared at a0db4e4, 8 GB, one run
+each (`bench_whole.py rule=each`, `rule=all`):
+
+| 8 GB, the step in s / our peak in MiB | of what is free | of the whole |
+|---|---|---|
+| unrolled, Cartesian | 12.4 / 6104 | 12.5 / 6306 |
+| unrolled, radial | 33.1 / 7382 | 33.4 / 7254 |
+| plug-and-play, Cartesian | 4.8 / 5806 | 4.8 / 5806 |
+| plug-and-play, radial | 17.1 / 7248 | 17.5 / 6736 |
+| deep equilibrium, Cartesian | 29.4 / 6450 | 29.3 / 6450 |
+| deep equilibrium, radial | 76.3 / 7354 | 76.7 / 7354 |
+
+It costs no time to speak of. The Cartesian cases leave 21 to 29 % of the card free. The
+radial ones leave 10 to 18 %, and that is a choice: half of what a plan finds free may be
+used in any case (`budget::allowed`), so the function goes in two units by parity, 2059
+MiB. As pairs, 1152 MiB, the unrolled step left 21 % free and took 43 s in place of 33.
+
+Deep equilibrium took 14.7 s in the Cartesian case before. The recorded step goes on from
+the residual that the last one left, to a tolerance. Since 1b5b1ae its solve, which takes
+a few places of the readout at a time, was not told how large that residual is, so it
+always did all 200 steps it may take (`solve_apart` in runtime/parts.h; layer forward 19.2
+s in place of 4.0). On the CPU, 48^3: 6.8 s, repaired 0.5.
 
 On the CPU, what a network frees stays with the C library, which cannot return a piece
 while others above it are in use, and large arrays never come from there: 0.8 GB after

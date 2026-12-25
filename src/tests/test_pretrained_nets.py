@@ -169,7 +169,7 @@ class Card:
         for name, given in (
             ("filter3", [ptr] * 6 + [f32, num]),
             ("weights3", [ptr] * 5 + [num]),
-            ("bend", [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num]),
+            ("bend_and_sum", [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num]),
             ("turn_on", [ptr, ptr, ctypes.c_int64, ptr]),
         ):
             fn = getattr(lib, f"mrlang_cuda_{name}")

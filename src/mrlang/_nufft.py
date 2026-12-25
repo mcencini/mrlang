@@ -79,22 +79,33 @@ class _Points:
         upsampling: float,
         max_batch: int = 0,
         low_memory: bool = False,
+        span: tuple[int, ...] | None = None,
     ):
+        """``span``: the image the trajectory is in grid units of, where that is
+        not the grid ``spatial`` (a wider one, for its point-spread function)."""
         traj = plain_tensor(traj)
         #: What it was made from: a copy, a pickle or a move makes it anew.
-        self.given = (traj, spatial, tolerance, upsampling, max_batch, low_memory)
+        self.given = (
+            *(traj, spatial, tolerance, upsampling),
+            *(max_batch, low_memory, span),
+        )
         self.device = traj.device
         self.kind = kind = traj.device.type
         self.lib = lib = nufft_library(kind)
         ndim = len(spatial)
         k = traj.detach().reshape(-1, ndim).to(torch.float32)
-        # Grid units (kx, ky[, kz]) to radians per pixel; x is the last image axis.
-        sizes = tuple(reversed(spatial))
-        self.comps = [
-            (k[:, i] * (2 * math.pi / sizes[i])).contiguous() for i in range(ndim)
-        ]  # kept alive
+        sizes = tuple(reversed(spatial))  # x is the last image axis
         modes = (ctypes.c_int64 * 3)(*sizes, *([1] * (3 - ndim)))
-        ptrs = [ctypes.c_void_p(c.data_ptr()) for c in self.comps] + [None] * (3 - ndim)
+        turns = [2 * math.pi / n for n in reversed(span or spatial)]
+        if kind == "cuda":
+            #: Read where it is, in grid units (kx, ky[, kz]); and what cuFINUFFT
+            #: goes on reading in a form of its own, if its kernels are used.
+            self.places, self.radians = k.contiguous(), None
+            self.version = self.places._version
+            ptrs = [self.places.data_ptr(), (ctypes.c_float * 3)(*turns)]
+        else:  # copied by the library, in radians per pixel
+            comps = [(k[:, i] * turn).contiguous() for i, turn in enumerate(turns)]
+            ptrs = [ctypes.c_void_p(c.data_ptr()) for c in comps] + [None] * (3 - ndim)
         self.count = k.shape[0]
         self._apply = getattr(lib, f"mrlang_{kind}_nufft_apply")
         self._error = getattr(lib, f"mrlang_{kind}_nufft_last_error")
@@ -167,19 +178,57 @@ class _Points:
             return
         with torch.cuda.device(self.device):
             how.stream = torch.cuda.current_stream().cuda_stream
-            size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
-            if size < 0:
-                raise RuntimeError(self._error().decode())
             # The fine grid, and what cuFFT works in: PyTorch's memory, so that
             # it serves other steps between two transforms and is in its counts.
-            room = torch.empty(size, dtype=torch.uint8, device=self.device)
+            room = self._plan(how)
+            size = self._size(how)  # more, now that the samples are counted
+            if room is None or room.numel() < size:
+                room = torch.empty(size, dtype=torch.uint8, device=self.device)
             how.room = room.data_ptr()
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
 
+    def _size(self, how: _Transform) -> int:
+        size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
+        if size < 0:
+            raise RuntimeError(self._error().decode())
+        return size
+
+    def _plan(self, how: _Transform) -> torch.Tensor | None:
+        """The samples in order, if they are not or have moved since: the room they
+        were sorted in, where the transform can go on with it."""
+        if self.version != self.places._version:
+            self.release()
+            self.version = self.places._version
+        if self.lib.mrlang_cuda_nufft_planned(self.handle):
+            return None
+
+        def plan(room):
+            kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room, how.stream)
+            if kept < 0:
+                raise RuntimeError(self._error().decode())
+            return bool(kept)
+
+        if plan(None):
+            self.radians = self._room()
+            plan(self.radians.data_ptr())
+            return None
+        # The coordinates lie where the fine grid comes to lie: beside it they were
+        # the peak (12 bytes a sample).
+        self.radians = None
+        size = max(self._size(how), 4 * self.places.numel())
+        room = torch.empty(size, dtype=torch.uint8, device=self.device)
+        plan(room.data_ptr())
+        return room
+
+    def _room(self) -> torch.Tensor:
+        """For the coordinates as cuFINUFFT sorts them, an axis after the other."""
+        return torch.empty_like(self.places)
+
     def release(self) -> None:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
+            self.radians = None
 
     def take(self, other: _Points) -> int:
         """Take the plans of ``other``, pointed at these samples: the number
@@ -190,7 +239,14 @@ class _Points:
             return 0
         if self.kind == "cuda":
             with torch.cuda.device(self.device):
-                return int(take(self.handle, other.handle))
+                stream = torch.cuda.current_stream().cuda_stream
+                room = self._room()
+                taken = take(self.handle, other.handle, room.data_ptr(), stream)
+                if taken:
+                    # Kept where cuFINUFFT goes on reading it.
+                    kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, stream)
+                    self.radians, other.radians = room if kept else None, None
+                return int(taken)
         return int(take(self.handle, other.handle))
 
 
@@ -233,6 +289,41 @@ def _folds(nufft, lengths, whole=None) -> int:
     budget = _stream.available(nufft.traj.device)
     sizes = tuple(nufft.spatial), tuple(lengths), tuple(whole or ())
     return extension().folds(*sizes, up, samples, budget)
+
+
+def _entries(basis: torch.Tensor | None, energy: torch.Tensor):
+    """The weights the functions of A^H A are gridded with, for ``energy`` at the
+    samples: ``(weights, entries)``, each entry ``(place, read)``, its place in the
+    packed upper triangle (0 without a basis) and the part of the result it is.
+
+    The function of a pair of coefficients is real where its weights are, so two
+    such functions are made at a time, as the real and the imaginary part of one:
+    with four coefficients of a real basis 5 griddings and transforms, not 10."""
+    count = 1 if basis is None else basis.shape[0]
+    frames = () if basis is None else basis.shape[1:]
+    energy = energy.reshape(*frames, -1)
+
+    def weights(a: int, b: int, real: bool) -> torch.Tensor:
+        if basis is None:
+            return energy
+        pair = basis[a].conj() * basis[b]
+        return energy * (pair.real if real else pair)[..., None]
+
+    every = [(a, b) for b in range(count) for a in range(b + 1)]
+    whole = basis is None or _basis_is_real(basis)
+    real = [p for p in every if whole or p[0] == p[1]]
+
+    def place(pair) -> int:
+        return pair[0] + pair[1] * (pair[1] + 1) // 2
+
+    for two in itertools.zip_longest(real[::2], real[1::2]):
+        w = [weights(*pair, True) for pair in two if pair is not None]
+        w = torch.complex(w[0], w[1] if len(w) == 2 else torch.zeros_like(w[0]))
+        reads = (lambda t: t.real), (lambda t: t.imag)
+        yield w, [(place(p), f) for p, f in zip(two, reads, strict=True) if p]
+    for pair in every:
+        if pair not in real:
+            yield weights(*pair, False).contiguous(), [(place(pair), lambda t: t)]
 
 
 def _into(dst: torch.Tensor, value: torch.Tensor) -> None:
@@ -950,6 +1041,12 @@ class NUFFT(LinearOperator):
             repr(_stream._SETTINGS.get()),
         )
 
+    def _points_on(self, grid: tuple[int, ...], tight: bool = False) -> _Points:
+        """The samples for the function of A^H A, on a grid that is wider than the
+        image along some axes."""
+        settings = _psf_settings(self, tight)
+        return _Points(self.traj, grid, *settings, span=self.spatial)
+
     def _toeplitz_made(self) -> LinearOperator:
         ndim = len(self.spatial)
         # An axis along which every sample lies on the grid is periodic at
@@ -964,30 +1061,18 @@ class NUFFT(LinearOperator):
         # The point-spread function, once, at a tighter tolerance than the
         # transform itself: its error would otherwise repeat every iteration.  Its
         # plan and fine grid leave the card when this function returns.
-        double = torch.tensor(
-            [1.0 if w else 2.0 for w in reversed(whole)], device=self.traj.device
-        )
         # Tight only for the octet's function (decided below, before any
         # plan is made: the plans are made when first run).
         tight = {"on": False}
 
         # The plan for the doubled grid, made when first run: the sets made
         # one at a time never ask for it.
-        psf_points = _LaterPoints(
-            lambda: _Points(self.traj * double, big, *_psf_settings(self, tight["on"]))
-        )
+        psf_points = _LaterPoints(lambda: self._points_on(big, tight["on"]))
         device = self.traj.device
         if self.weights is None:
-            energy = torch.full(
-                (self._points.count,),
-                self._scale**2,
-                dtype=torch.complex64,
-                device=device,
-            )
+            energy = torch.full((self._points.count,), self._scale**2, device=device)
         else:
-            energy = (
-                (self.weights.abs() ** 2).to(torch.complex64).reshape(-1).contiguous()
-            )
+            energy = (self.weights.abs() ** 2).to(torch.float32).reshape(-1)
 
         def transfer(energy: torch.Tensor) -> torch.Tensor:
             psf = torch.empty(big, dtype=torch.complex64, device=device)
@@ -1064,11 +1149,7 @@ class NUFFT(LinearOperator):
                 grid = tuple(
                     2 * n if a in rest else n for a, n in enumerate(self.spatial)
                 )
-                scale = [2.0 if a in rest else 1.0 for a in reversed(range(ndim))]
-                scale = torch.tensor(scale, device=device)
-                small["points"] = _Points(
-                    self.traj * scale, grid, *_psf_settings(self, tight["on"])
-                )
+                small["points"] = self._points_on(grid, tight["on"])
                 small["k"] = self.traj.detach().reshape(-1, ndim)
                 small["grid"] = grid
             k = small["k"]
@@ -1217,7 +1298,8 @@ class NUFFT(LinearOperator):
             )
 
         if self.basis is None:
-            T = later(energy, True)
+            ((w, _),) = _entries(None, energy)
+            T = later(w, True)
             if streamed:
                 kept = self.storage
                 host = on_host((), kept or torch.float32)
@@ -1295,7 +1377,6 @@ class NUFFT(LinearOperator):
             B = self.basis
             count = B.shape[0]
             real = _basis_is_real(B)
-            energy = energy.reshape(*B.shape[1:], -1)
             kept = self.storage if real else None
             # Only the places the samples reach, where that pays: bartorch's
             # rule in ``install_psf``, what is given back against what the
@@ -1348,16 +1429,14 @@ class NUFFT(LinearOperator):
                     )
                     for _ in every
                 ]
-            for b in range(count):
-                for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                    t = later(pair.to(torch.complex64), real)
-                    for part, bits in zip(parts, every, strict=True):
-                        r = restricted(t, bits)
-                        _into(
-                            part[a + b * (b + 1) // 2], r if mask is None else r[mask]
-                        )
-                    del t, r
+            for w, entries in _entries(B, energy):
+                t = later(w, False)
+                for part, bits in zip(parts, every, strict=True):
+                    r = restricted(t, bits)
+                    r = r if mask is None else r[mask]
+                    for e, read in entries:
+                        _into(part[e], read(r))
+                del t, r
             if streamed:
                 makers = [
                     lambda w, bits=bits: phased(
@@ -1649,7 +1728,8 @@ class NUFFT(LinearOperator):
 
         full = (*self.ishape[:lead], *long)
         if self.basis is None:
-            T = function(energy).real.contiguous()
+            ((w, _),) = _entries(None, energy)
+            T = function(w).real.contiguous()
             middle = Diagonal(T, full, storage=self.storage)
         else:
             # The function of every pair of coefficients, upper triangle
@@ -1667,22 +1747,13 @@ class NUFFT(LinearOperator):
                 dtype=kept or (torch.float32 if real else torch.complex64),
                 device=device,
             )
-            energy = energy.reshape(*B.shape[1:], -1)
-            for b in range(count):
-                for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                    pair = pair.to(torch.complex64)
-                    entry = T[a + b * (b + 1) // 2]
-                    if one_set is None:
-                        t = function(pair)
-                        entry.copy_(t.real if real else t)
-                        del t
-                        continue
-                    for bits in itertools.product((0, 1), repeat=folds):
-                        places = tuple(slice(bit, None, 2) for bit in bits)
-                        t = one_set(pair, bits) * 2**folds
-                        entry[places] = t.real if real else t
-                        del t
+            for w, entries in _entries(B, energy):
+                for bits in itertools.product((0, 1), repeat=folds if one_set else 0):
+                    places = tuple(slice(bit, None, 2) for bit in bits)
+                    t = one_set(w, bits) * 2 ** folds if one_set else function(w)
+                    for e, read in entries:
+                        T[e][places] = read(t)
+                    del t
             middle = Mix(T, full, axis=lead - 1, storage=kept, packed=True)
         middle._why = (
             f"one convolution on the grid zero-filled to {long}: the passes "
@@ -1715,9 +1786,7 @@ class NUFFT(LinearOperator):
         if not (BY_SET and all(n % 2 == 0 for n in self.spatial[:splits])):
             return None
         grid = tuple(n if a < splits else 2 * n for a, n in enumerate(self.spatial))
-        scale = [1.0 if a < splits else 2.0 for a in reversed(range(ndim))]
-        scale = torch.tensor(scale, device=device)
-        points = _Points(self.traj * scale, grid, *_psf_settings(self))
+        points = self._points_on(grid)
         k = self.traj.detach().reshape(-1, ndim)
 
         def unit_function(e: torch.Tensor, bits) -> torch.Tensor:
@@ -1772,15 +1841,11 @@ class NUFFT(LinearOperator):
         real = self.basis is None or _basis_is_real(self.basis)
         kept = self._narrow(math.prod(size)) if real else None
         if self.basis is None:
-            entries, pairs = (), [None]
+            count = ()
         else:
-            B = self.basis
-            count = B.shape[0]
-            entries = (count * (count + 1) // 2,)
-            energy = energy.reshape(*B.shape[1:], -1)
-            pairs = [(a, b) for b in range(count) for a in range(b + 1)]
+            count = (self.basis.shape[0] * (self.basis.shape[0] + 1) // 2,)
         host = torch.empty(
-            (len(every), *entries, *size),
+            (len(every), *count, *size),
             dtype=kept or (torch.float32 if real else torch.complex64),
             # A device's own unit stays on it: nothing takes turns.
             device=None if self._part is None else device,
@@ -1789,38 +1854,24 @@ class NUFFT(LinearOperator):
         unit_function = self._alone(splits, size)
         alone = unit_function is not None
 
-        for e, pair in enumerate(pairs):
-            if pair is None:
-                w = energy
-            else:
-                a, b = pair
-                w = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                w = w.to(torch.complex64)
-            if alone:
-                for u, bits in enumerate(every):
-                    part = unit_function(w, bits)
-                    part = part.real if real else part
-                    if pair is None:
-                        _into(host[u], part)
-                    else:
-                        _into(host[u, e], part)
-                del part
-                continue
-            t = function(w)
-            # A unitary transform at half the length is 2^(1/2) the larger
-            # one's at the frequencies it has, there and back: a half.
-            t = (t.real if real else t) / 2**splits
+        for w, entries in _entries(self.basis, energy):
+            t = None if alone else function(w)
             for u, bits in enumerate(every):
-                part = t
-                for axis, bit in enumerate(bits):
-                    part = part.narrow(axis, 0, 2 * self.spatial[axis])
-                    index = torch.arange(bit, part.shape[axis], 2, device=device)
-                    part = part.index_select(axis, index)
-                if pair is None:
-                    _into(host[u], part)
+                if alone:
+                    part = unit_function(w, bits)
                 else:
-                    _into(host[u, e], part)
-            del t, part
+                    # A unitary transform at half the length is 2^(1/2) the
+                    # larger one's at the frequencies it has, there and back:
+                    # a half.
+                    part = t / 2**splits
+                    for axis, bit in enumerate(bits):
+                        part = part.narrow(axis, 0, 2 * self.spatial[axis])
+                        index = torch.arange(bit, part.shape[axis], 2, device=device)
+                        part = part.index_select(axis, index)
+                for e, read in entries:
+                    _into(host[u, e] if count else host[u], read(part))
+                del part
+            del t
         parity = [a < splits for a in range(ndim)]
         phased = self._convolution(full, parity, (), centred=False)
 
@@ -1856,9 +1907,8 @@ class NUFFT(LinearOperator):
         lead = len(self.ishape) - ndim
         full = (*self.ishape[:lead], *big)
         if self.basis is None:
-            middle = Diagonal(
-                transfer(energy).real.contiguous(), full, storage=self.storage
-            )
+            ((w, _),) = _entries(None, energy)
+            middle = Diagonal(transfer(w).real.contiguous(), full, storage=self.storage)
         else:
             # y_t = sum_b B[b, t] F_t x_b, so A^H A couples coefficients a and
             # b by the point-spread function of conj(B[a, t]) B[b, t].
@@ -1870,12 +1920,11 @@ class NUFFT(LinearOperator):
                 dtype=torch.float32 if real else torch.complex64,
                 device=device,
             )
-            energy = energy.reshape(*B.shape[1:], -1)
-            for b in range(count):
-                for a in range(b + 1):
-                    pair = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
-                    t = transfer(pair.to(torch.complex64))
-                    T[a + b * (b + 1) // 2] = t.real if real else t
+            for w, entries in _entries(B, energy):
+                t = transfer(w)
+                for e, read in entries:
+                    T[e] = read(t)
+                del t
             middle = Mix(
                 T,
                 full,

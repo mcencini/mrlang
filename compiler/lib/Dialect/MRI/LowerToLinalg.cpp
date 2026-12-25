@@ -453,7 +453,11 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
       ValueRange{init}, ArrayRef<AffineMap>{xmap, wmap, omap}, iterators,
       [&](OpBuilder &nb, Location l, ValueRange args) {
         Value term = emitProduct(nb, l, args[1], args[0], elem, adjoint);
-        Value j = nb.create<linalg::IndexOp>(l, rank);
+        auto j = nb.create<linalg::IndexOp>(l, rank);
+        // For LowerMatrix.cpp: an operation inside stays when factors are fused in.
+        j->setAttr("mri.matrix", nb.getI64IntegerAttr(axis));
+        if (adjoint)
+          j->setAttr("mri.adjoint", nb.getUnitAttr());
         nb.create<linalg::YieldOp>(
             l, emitSum(nb, l, firstOrSum(nb, l, j, args[2], elem), term, elem));
       });

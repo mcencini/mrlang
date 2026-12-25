@@ -141,7 +141,7 @@ def joint_series(
                 size = min(size, image[1], 4 * torch.get_num_threads())
                 few = _few(flat, real, like, device, size)
                 again = _places.replay(turned)
-                for at in few._starts():
+                for at in few.starts():
                     few._open(at)
                     again()
                     c = b.read(at, size).to(device)

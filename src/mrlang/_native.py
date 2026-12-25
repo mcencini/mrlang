@@ -461,6 +461,9 @@ class Program:
     def _kernel(self, step, x: int, y: int) -> None:
         op = step.op
         scattered = _scattered(step)
+        moves = scattered and _moves(step, *scattered)
+        if moves is None:  # not a place at a time: a scattered weight is copied
+            scattered = None
         words, slot = scattered or step.words(self.device)
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
@@ -473,16 +476,7 @@ class Program:
             )
             self.call(fn, words, slot, x, y, keep=step, plain=plain)
             self.steps[-1].tune = tune and ctypes.cast(tune, ctypes.c_void_p)
-            moves = _moves(step, words, slot)
-            if scattered and moves is None:
-                raise AssertionError("a scattered weight without places apart")
-            if moves is not None:
-                last = self.steps[-1]
-                last.moves = (ctypes.c_int64 * len(moves))(*moves)
-                last.shape = (ctypes.c_int64 * len(op.ishape))(*op.ishape)
-                last.rank = len(op.ishape)
-                if scattered:
-                    last.gather = ctypes.pointer(_gather(step))
+            self._apart(step, moves or _moves(step, words, slot), bool(scattered))
             return
         if not isinstance(step.fn, ctypes._CFuncPtr):
             # A kernel behind a Python wrapper (the line kernels set their
@@ -494,6 +488,20 @@ class Program:
                 self.ends = Ends()
             return
         self.call(ctypes.cast(step.fn, ctypes.c_void_p), words, slot, x, y, keep=step)
+        if scattered:  # read as if it lay in order: brought into it a place at a time
+            self._apart(step, moves, True)
+
+    def _apart(self, step, moves: list[int] | None, scattered: bool) -> None:
+        """Has the kernel just added run a place at a time, where it can."""
+        if moves is None:
+            return
+        shape = step.op.ishape
+        last = self.steps[-1]
+        last.moves = (ctypes.c_int64 * len(moves))(*moves)
+        last.shape = (ctypes.c_int64 * len(shape))(*shape)
+        last.rank = len(shape)
+        if scattered:
+            last.gather = ctypes.pointer(_gather(step))
 
     def call(
         self, fn, words: list[int], slot: int, x: int, y: int, keep=None, plain=None
@@ -985,7 +993,7 @@ class Apart:
         self.pool = Pool(own)
         self.pool.guard = pool.guard  # who runs the loop hears of an error
         self._each = None
-        if hasattr(places, "at"):  # every part has an operator of its own
+        if hasattr(places, "turn"):  # every part has an operator of its own
             from ._items import Turns  # which makes them of ``Program``
 
             self._each = Turns(places, self.pool)
@@ -1860,9 +1868,12 @@ def smooth(
             if into < 0:
                 out[0] = float(prior(x))
                 return
+            if hasattr(prior, "_climb"):
+                out[0] = prior._climb(x, pool.buffers[into], bounds is None)
+                return
             value, g = prior._both(x)
             pool.buffers[into].add_(g)
-            out[0] = float(value) if bounds is None else 0.0
+            out[0] = float(value)
 
         return pool.guard(call)
 

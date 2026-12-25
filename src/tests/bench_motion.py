@@ -20,6 +20,7 @@ import tempfile
 import time
 
 import torch
+from card_memory import Taken
 
 SHAPE, SHOTS = (32, 432, 496), 3
 VOXEL = (0.8, 0.5, 0.5)
@@ -105,7 +106,7 @@ def one(args):
     device = args.device
     if args.free:  # the card is as full as one with so much memory
         free = torch.cuda.mem_get_info()[0] - args.free * 2**20
-        ballast = torch.empty(free, dtype=torch.uint8, device=device)  # noqa: F841
+        ballast = Taken(free)  # noqa: F841
     maps, image = scene(SHAPE, args.coils)
     maps, image = maps.to(device), image.to(device)
     held = maps.numel() * maps.element_size()
