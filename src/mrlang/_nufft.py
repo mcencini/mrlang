@@ -384,7 +384,9 @@ class _Crossing:
         cuda = device.type == "cuda"
         two = cuda and _stream._SETTINGS.get().streams != 1 and host.is_pinned()
         solve = _stream.alone(device) if two else None
-        count = _opened(host, device, st, solve is not None) if two else 1
+        # Settled once: how much is free is a question to the driver, on every pass.
+        ask = two and ("slots" not in st or st.get("lent"))
+        count = _opened(host, device, st, solve is not None) if ask else 1
         if "slots" not in st or (st.get("lent") and len(st["slots"]) < count):
             # Another beside the one there is: the kernels that read that one keep it.
             slots = st.get("slots", [])
