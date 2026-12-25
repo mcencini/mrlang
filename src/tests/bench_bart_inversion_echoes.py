@@ -15,7 +15,7 @@ field (``-b222:32``) and without its filter of k-space.  One program per run
     python bench_bart_inversion_echoes.py FOLDER compare
 
 A40 (BART's whole program, mrlang's fit): BART 103.0 s, 5006 MiB of the card;
-mrlang 63.0 s, 848 MiB, of which 547 were held before.  Two threads of a
+mrlang 44.9 s, 886 MiB, of which 545 were held before.  Two threads of a
 processor at 64 x 64: BART 1714 s, 794 MiB; mrlang 366 s, 359 MiB.  The maps
 are the same: T1 of water within 0.4 points of each other in every tube, and
 1 % of the truth at 128 x 128.

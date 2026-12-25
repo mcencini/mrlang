@@ -31,7 +31,7 @@ SETTINGS |= {"cg_iters": 60, "cg_tol": 0.01, "step": 0.95}
 
 DENSITY, MEAN = 0.015, 1.0
 #: `NUFFT`'s options.
-WAY = {"toeplitz": os.environ.get("WAY") != "gridded"}
+WAY = {"toeplitz": {"gridded": False}.get(os.environ.get("WAY"), "auto")}
 
 
 def times() -> torch.Tensor:
@@ -90,32 +90,37 @@ def scaled(y: torch.Tensor, traj: torch.Tensor, spatial) -> tuple[float, float]:
     return psf * MEAN * math.prod(spatial) ** 0.5 / float(centre), psf
 
 
-def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
+def begun(y: torch.Tensor, traj: torch.Tensor, G, unit: float):
     """Coils and image of the last images together, by ``nlinv`` on their centre of
-    k-space: where a fit that begins without coils only gets after many steps.
-    Maps and coils share the ``unit`` of the images, and are as large as each
-    other."""
+    k-space: where a fit that begins without coils only gets after many steps."""
     spatial, late = G.ishape[1:], 10
     found = nlinv(
         y[:, -late:].flatten(1), spatial, traj[-late:].flatten(0, 1), iters=14
     )
-    # The unknowns behind these coils, from maps on the small grid.
-    small = tuple(found.image.shape)
-    maps = mr.kernels_to_maps(found.kernels, small, oversampling=found.oversampling)
+    # The unknowns behind these coils, from maps on a grid that holds their block.
+    block = [n + n % 2 for n in G.smooth.ishape[1:]]
+    grid = [max(m, n) for m, n in zip(found.image.shape, block, strict=True)]
+    maps = mr.kernels_to_maps(found.kernels, grid, oversampling=found.oversampling)
     maps /= maps.abs().square().sum(0).sqrt()
-    a = [880 * (m / n) ** 2 for m, n in zip(small, spatial, strict=True)]
-    W = mr.SmoothMaps(COILS, small, a, device=y.device)
-    grown = math.prod(spatial) / math.prod(small)
+    a = [880 * (m / n) ** 2 for m, n in zip(grid, spatial, strict=True)]
+    W = mr.SmoothMaps(COILS, grid, a, device=y.device)
+    grown = math.prod(spatial) / math.prod(grid)
     coils = mr.cg(W.N, W.H(maps), iters=100, lam=1e-6) * grown**0.5
     # The image between the points of the small grid.
-    small, wide = (mr.FFT(n, axes=(0, 1, 2)) for n in (small, spatial))
+    small, wide = (mr.FFT(n, axes=(0, 1, 2)) for n in (found.image.shape, spatial))
     image = wide.H(mr.Resize(spatial, small.oshape)(small(found.image)))
     A, there, back = mr.NUFFT(traj[-1], (1, *spatial)), 0.0, 0.0
     for c, d in zip(coils, y[:, -1], strict=True):
         seen = A(G.smooth.each[0](c[None]) * image)[0]
         there += float(seen.abs().square().sum())
         back = back + torch.vdot(seen, d)
-    image *= unit * back / there
+    return image.mul_(unit * back / there), coils
+
+
+def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
+    """Maps and coils share the ``unit`` of the images, and are as large as each
+    other."""
+    image, coils = begun(y, traj, G, unit)
     size = float(image.abs().square().sum() / image.abs().sum()) ** 0.5
     x = torch.zeros(G.ishape, dtype=torch.complex64, device=y.device)
     x[0], x[1], x[2] = 1.5, image / size, 1.5 * image / size

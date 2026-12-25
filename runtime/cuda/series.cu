@@ -53,15 +53,15 @@ static Product product(const Problem &p) {
 
 template <class W> static void run(const Problem &p, const cx *in, cx *out, cudaStream_t stream) {
   const int threads = 256;
-  const int64_t count = p.gather ? p.voxels : p.frames * p.voxels;
+  const int64_t count = p.gather & GATHER ? p.voxels : p.frames * p.voxels;
   const int64_t want = (count + threads - 1) / threads;
   const unsigned blocks = unsigned(want < 65535 * 16 ? want : 65535 * 16);
   if constexpr (PRODUCTS<W>) {
-    if (p.gather)
+    if (p.gather & GATHER)
       k_gather_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
     else
       k_images_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
-  } else if (p.gather) {
+  } else if (p.gather & GATHER) {
     k_gather<W><<<blocks, threads, 0, stream>>>(p, in, out);
   } else {
     k_images<W><<<blocks, threads, 0, stream>>>(p, in, out);
@@ -322,3 +322,6 @@ mrlang_cuda_series(const cx *in, const cx *, cx *out, cx *, const Problem *p, vo
 
 /// Tells Python that `Product` is served, with decays that are not held.
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_decays() { return 1; }
+
+/// And that `APART` is.
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_apart() { return 1; }
