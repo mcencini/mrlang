@@ -373,10 +373,10 @@ class _Cut:
         ball = math.pi / 6 * math.prod(1 + 2 * REACH / n for n in op.spatial)
         if self.part < 0.8 * ball:
             warnings.warn(
-                f"compress=True keeps {100 * self.part:.0f} % of the function; samples "
-                f"in all directions would need {100 * ball:.0f} %. Where they leave part "
-                "of k-space empty, A^H A is no longer positive without what is left out, "
-                "and a solve without a prior or lam can diverge",
+                f"compress=True keeps {100 * self.part:.0f} % of the function; "
+                f"samples in all directions would need {100 * ball:.0f} %. Where they "
+                "leave part of k-space empty, A^H A is no longer positive without what "
+                "is left out, and a solve without a prior or lam can diverge",
                 stacklevel=2,
             )
         self.all = self.left = 0.0

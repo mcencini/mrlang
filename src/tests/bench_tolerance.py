@@ -333,7 +333,7 @@ def main():
     if "compress" in given or only == "kept":
         for how, more in ((SETTINGS[0], {}), (SETTINGS[0], {"compress": True})):
             M = normal(how, **more)
-            print(*(line for line in M.plan().splitlines() if "function" in line))
+            print(*(line for line in M.plan(device).splitlines() if "function" in line))
             once, this, taken = seconds(lambda: M(b), 5)  # noqa: B023
             took, image, high = seconds(lambda: solve(M, b), 1)  # noqa: B023
             text = f"{1e3 * once:.1f} ms, {taken}; the solve {took:.2f} s, {high}"
