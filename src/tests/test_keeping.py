@@ -391,3 +391,82 @@ def test_arrays_that_a_solve_does_not_need_wait_on_the_host(device, monkeypatch)
     for a, b in zip(trained(mr.ADMMBlock, device)[0], want, strict=True):
         assert rel(a, b) < 1e-5
     assert asked and max(asked) >= 2
+
+
+class _Heavy(nn.Module):
+    """Far more in its weights than in its results, and one of them used twice."""
+
+    def __init__(self):
+        super().__init__()
+        self.wide = nn.Conv1d(2, 2048, 1)
+        self.deep = nn.ModuleList(nn.Conv1d(2048, 2048, 1, groups=4) for _ in range(8))
+        self.back = nn.Conv1d(2048, 2, 1)
+
+    def forward(self, x):
+        y = self.wide(x)
+        for conv in (*self.deep, self.deep[0]):
+            y = conv(y.tanh())
+        return x + 0.01 * self.back(y)
+
+
+def test_the_weights_gradients_are_held_once():
+    """Not again for every pass, nor for every iteration; and they are the same."""
+    torch.manual_seed(0)
+    net = _Heavy()
+    size = sum(4 * p.numel() for p in net.parameters())
+    x = torch.randn(16, dtype=torch.cfloat)
+
+    def run(**how):
+        D = mr.Denoiser(
+            net, 8, spatial=1, scale=None, randshift=False, dtype=None, **how
+        )
+        with _keeping.Keeping(3, 0).active():
+            y = D(D(D(x)))
+        return y.abs().square().sum()
+
+    seen = []
+    hook = net.back.weight.register_hook(lambda g: seen.append(1))
+    wanted = torch.autograd.grad(run(recompute=False), [*net.parameters()])
+    loss = run()
+    seen.clear()
+    with _reading._Alive({}) as alive:
+        loss.backward(retain_graph=True)
+    assert alive.peak < 2.5 * size  # the weights, a sum, and a few of its terms
+    for p, g in zip(net.parameters(), wanted, strict=True):
+        assert torch.allclose(p.grad, g, rtol=1e-4, atol=1e-6)
+    hook.remove()
+    # Again, and for some of the weights alone.
+    again = torch.autograd.grad(loss, [net.deep[1].weight, net.back.bias])
+    assert torch.allclose(again[0], wanted[4], rtol=1e-4, atol=1e-6)
+    assert torch.allclose(again[1], wanted[-1], rtol=1e-4, atol=1e-6)
+
+
+def test_a_pass_too_large_does_not_add_twice(monkeypatch):
+    """Memory runs out in the middle of the gradient of three patches: they come again
+    one by one, and the weights that had theirs already do not get it again."""
+    net, x = Net(), cplx(N, N, N, seed=4)
+    whole, full = _denoiser._Job._back, []
+
+    def back(self, net_, units, *given):
+        if len(units) == 1 or full:
+            return whole(self, net_, units, *given)
+
+        def stop(g):
+            full.append(len(units))
+            raise torch.OutOfMemoryError("full")
+
+        hook = net.inside.weight.register_hook(stop)
+        try:
+            return whole(self, net_, units, *given)
+        finally:
+            hook.remove()
+
+    found = []
+    for run in (whole, back):
+        monkeypatch.setattr(_denoiser._Job, "_back", run)
+        D = mr.Denoiser(net, 6, device="cpu", dtype=None, seed=3, batch=3)
+        some = D(x).abs().square().sum()
+        found.append(torch.autograd.grad(some, [*net.parameters()]))
+    assert full == [3]
+    for a, b in zip(*found, strict=True):
+        assert rel(a, b) < 1e-5

@@ -1,5 +1,7 @@
 """The Look-Locker model, coil maps estimated with it, and sparse maps."""
 
+import math
+
 import mrlang as mr
 import pytest
 import torch
@@ -67,6 +69,30 @@ def test_look_locker(size, device):
     v = cplx(*y.shape, seed=2, device=device)
     a, b = (J(d).conj() * v).sum().real, (d.conj() * J.H(v)).sum().real
     assert abs(float(a - b)) < 1e-4 * float(J(d).norm() * v.norm())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("size", [None, 4])
+def test_look_locker_in_t1_and_flip_angle(size, device):
+    B = None if size is None else basis(size).to(device)
+    given = {"tr": 4.1e-3, "flip": math.radians(6.0), "scale": 0.2, "basis": B}
+    M = mr.LookLockerT1(TIMES.to(device), SPATIAL, **given)
+    x = cplx(3, *SPATIAL, device=device)
+    x[1] = 0.3 + x[1].abs()
+    added = -math.log(math.cos(math.radians(6.0))) / 4.1e-3 + 0.2 * x[0].real
+    # The other model at the same tissue: R1*, Mss = M0 R1 / R1*, M0.
+    same = torch.stack([x[1] + added, x[2] * x[1] / (x[1] + added), x[2]])
+    want = mr.LookLocker(TIMES.to(device), SPATIAL, basis=B)(same)
+    y, J = M._evaluate_and_linearize(x)
+    assert rel(M(x), want) < 1e-6 and rel(y, want) < 1e-6
+    d, h = cplx(3, *SPATIAL, seed=1, device=device), 1e-2
+    want = (M(x + h * d) - M(x - h * d)) / (2 * h)
+    assert rel(J(d), want) < 1e-3
+    kept, half = M._approximate(x, None)
+    assert rel(kept, y) < 1e-6 and rel(half(d), want) < 5e-3
+    assert rel(M.T1(x), 1 / x[1].real) < 1e-6
+    turned = (added.clamp_min(0) * -4.1e-3).exp()
+    assert rel(torch.cos(M.flip(x)), turned) < 1e-6
 
 
 def test_t1_of_look_locker():
@@ -385,9 +411,9 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
 
 
 @pytest.mark.parametrize("shape", [(32, 48), (45, 37)])
-@pytest.mark.parametrize("real", [True, False])
+@pytest.mark.parametrize("kind", ["real", "complex", "a product"])
 @pytest.mark.parametrize("where", ["cpu", "card on the host"])
-def test_few_samples_against_the_sum(where, real, shape, tmp_path):
+def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     """runtime/series.h (`Samples`) against the plain sum over the voxels, by
     the host's module and by the card's kernels compiled for the host."""
     import ctypes
@@ -395,13 +421,17 @@ def test_few_samples_against_the_sum(where, real, shape, tmp_path):
 
     import card_on_host
     from mrlang._runtime import series_library
-    from mrlang._samples import FewSamples, Seen
+    from mrlang._samples import Factors, FewSamples, Seen
 
     stream = () if where == "cpu" else (None,)
     if where == "cpu":
-        run = getattr(series_library("cpu"), "mrlang_cpu_few_samples", None)
+        library = series_library("cpu")
+        run = getattr(library, "mrlang_cpu_few_samples", None)
+        if kind == "a product" and not Factors.serves("cpu"):
+            run = None
     elif card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
-        run = card_on_host.library("series", tmp_path).mrlang_cuda_few_samples
+        library = card_on_host.library("series", tmp_path)
+        run = library.mrlang_cuda_few_samples
     else:
         run = None
     if run is None:
@@ -415,9 +445,20 @@ def test_few_samples_against_the_sum(where, real, shape, tmp_path):
     few = FewSamples(E.terms)
     S, s = cplx(COILS, voxels, seed=1), cplx(frames, voxels, seed=2)
     w = cplx(frames, maps, voxels, seed=3)
-    w = w.real.to(torch.bfloat16).contiguous() if real else w
+    w = w.real.to(torch.bfloat16).contiguous() if kind == "real" else w
     seen = Seen(*[t.data_ptr() for t in (S, s, w)], 1.0, maps, COILS, frames, voxels)
-    seen.real = real
+    seen.real = kind == "real"
+    if kind == "a product":  # one map of the signal, two of which it is made
+        L, D, x = (cplx(n, voxels, seed=10 + n) for n in (2, 4, 3))
+        D, a, b = D.real.reshape(2, 2, voxels), *cplx(2, frames, maps, seed=9)
+        at, slot = [[1, 0], [0, 1]], [0, 1, 0]
+        made = Factors(L, D, x, a, b, at, slot, 1, 1)
+        seen.real, seen.s = Factors.REAL, None
+        seen.w = ctypes.addressof(made.of(0))
+        for t, (e, i) in enumerate(at):
+            w[t] = L[e] * (a[t][:, None] + b[t][:, None] * D[i, slot])
+            s[t] = (w[t, 1:] * x[1:]).sum(0)
+            w[t, 0] = a[t, 0] * s[t]
 
     rows, columns = (torch.arange(n) - n // 2 for n in shape)
     turns = k[..., 1, None, None] * rows[:, None] / shape[0]
@@ -447,6 +488,17 @@ def test_few_samples_against_the_sum(where, real, shape, tmp_path):
     if where == "cpu":
         both = ran(z, z.clone(), True, True, True)
         assert rel(both - z, back(energy * there) - z) < 1e-3
+    # The passes over the voxels, for encodings with more samples.
+    run = getattr(library, f"mrlang_{'cpu' if where == 'cpu' else 'cuda'}_series")
+    run.argtypes, run.restype = [ctypes.c_void_p] * (5 + len(stream)), ctypes.c_int64
+    v, seen.factor = cplx(*images.shape, seed=6), 2.0
+    onto = torch.einsum("tmv,cv,ctv->mv", full.conj(), S.conj(), 2 * v)
+    onto = z + torch.cat([onto, (s.conj() * 2 * v).sum(1)])
+    ways = (0, z, torch.empty_like(v), images), (1, v, z.clone(), onto)
+    for seen.gather, given, out, want in ways:
+        arrays = (given.data_ptr(), None, out.data_ptr(), None)
+        assert run(*arrays, ctypes.byref(seen), *stream) == 0
+        assert rel(out, want) < 1e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)

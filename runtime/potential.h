@@ -61,7 +61,7 @@ template <int O> MRLANG_HD float respond(float *r, const float *settings) {
 
 /// `u` becomes the derivative with respect to it, and `v`, if there is one, phi(u),
 /// which is the derivative with respect to v.  Those of beta and of the scales are
-/// added to `sums`.
+/// added to `sums`, and phi(u) v itself behind them.
 template <int O>
 MRLANG_HD void bend(float *u, float *v, const float *settings, float energy, float share,
                     float *sums) {
@@ -78,6 +78,7 @@ MRLANG_HD void bend(float *u, float *v, const float *settings, float energy, flo
     const float of_scale = (d * u[o] - w * phi + energy * (phi * u[o] - 2.f * e)) * r;
     sums[0] += share * of_beta;
     sums[1 + o] += share * of_scale;
+    sums[1 + O] += share * phi * w;
     u[o] = share * (d + energy * phi);
     if (v)
       v[o] = share * phi;

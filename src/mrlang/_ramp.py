@@ -3,7 +3,8 @@
 ``ramp_matrix`` is bartorch's ``epi_ramp_operator``
 (src/bartorch/tools/_correct/_epi.py) and ``RampResampling`` its operator
 (src/bartorch/linop/_ramp.py).  Different here: the matrix is real but for a
-phase per sample and per target, so it is kept and applied as a real one.
+phase per sample and per target, so it is kept and applied as a real one.  On the
+host that product is compiled, with the phases in it; on a card it is a library's.
 """
 
 from __future__ import annotations
@@ -13,8 +14,9 @@ from collections.abc import Sequence
 
 import torch
 
+from . import _runtime
 from ._autograd import no_gradient
-from ._linop import _DERIVED, LinearOperator
+from ._linop import _DERIVED, Diagonal, LinearOperator, Mix
 
 __all__ = ["RampResampling", "ramp_matrix"]
 
@@ -186,6 +188,7 @@ class RampResampling(LinearOperator):
         self.ishape, self.oshape = shape, (*shape[:-1], W.shape[0])
         self.adjoint = False
         self._complex = None
+        self._compiled = {}
         self._lines = None
 
     @property
@@ -199,6 +202,7 @@ class RampResampling(LinearOperator):
     def _reversed(self) -> LinearOperator:
         new = self._turned()
         new._complex = None  # transposed, for this direction
+        new._compiled = {}
         return new
 
     def _split(self, present: bool):
@@ -280,7 +284,34 @@ class RampResampling(LinearOperator):
             into[rows] = y
         return out
 
+    def _kernel(self, lines: torch.Tensor) -> LinearOperator | None:
+        """The phases and the matrix as one compiled product for so many
+        readouts, where it is installed: on the host, whose compiled matrices
+        keep up with a library's (LowerMatrix.cpp)."""
+        if lines.device.type != "cpu" or lines.dtype != torch.complex64:
+            return None
+        n = lines.shape[0]
+        if n not in self._compiled:
+            M, before, after = self._parts(lines.device)
+            made = Mix(M.T.contiguous(), tuple(lines.shape), axis=1)
+            if before is not None:
+                made = Diagonal(after, made.oshape) @ made
+                made = made @ Diagonal(before.conj().resolve_conj(), made.ishape)
+            there = _runtime.jit_enabled() or _runtime.has_kernel(made, lines.device)[0]
+            if len(self._compiled) > 2:  # a block, its rest and the whole
+                self._compiled.clear()
+            self._compiled[n] = made if there else None
+        return self._compiled[n]
+
     def _resample(self, lines: torch.Tensor, into: torch.Tensor) -> None:
+        made = self._kernel(lines)
+        if made is not None:
+            from ._apply import _run
+
+            y = _run(made, lines, into)
+            if y is not into:
+                into.copy_(y)
+            return
         if self._matrix.numel() < REAL_FROM.get(lines.device.type, 1 << 18):
             if self._complex is None or self._complex.device != lines.device:
                 self._complex = self.matrix.to(lines.device).T.contiguous()

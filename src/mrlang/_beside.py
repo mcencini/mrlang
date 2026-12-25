@@ -138,7 +138,7 @@ def _row_of(weights: torch.Tensor, shape, ndim: int) -> LinearOperator | None:
     """What adds the terms up under ``weights``: a matrix of one row."""
     from ._encodings import _row
 
-    if weights.dim() > ndim + 1:
+    if weights.dim() > ndim + 1 or len(shape) <= ndim:  # samples in a list
         return None
     lift = (1,) * (ndim + 1 - weights.dim())
     row = weights.reshape(weights.shape[0], *lift, *weights.shape[1:])
@@ -154,6 +154,7 @@ def _with_basis(T: NUFFT, basis: torch.Tensor, ndim: int) -> LinearOperator | No
         T.adjoint
         or getattr(T, "_stack_plane", None) is not None
         or len(T.batch) != 1
+        or len(T.spatial) != ndim  # sets of maps, added up before the samples
         or T.samples[: len(one)] != one
     ):
         return None

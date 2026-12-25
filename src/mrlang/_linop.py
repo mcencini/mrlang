@@ -889,6 +889,8 @@ class Gradient(LinearOperator):
     ``scales`` multiplies the differences along each of ``axes``, as BART's
     ``--tvscales`` (src/iter/tgv.c)."""
 
+    _native = False
+
     def __init__(
         self,
         shape: Sequence[int],
@@ -906,7 +908,10 @@ class Gradient(LinearOperator):
         self.axes = tuple(a for a, _ in both)
         self.scales = tuple(s for _, s in both)
         self.oshape = (len(self.axes), *self.ishape)
-        if self.scaled:
+        # Kernels are for differences of one size, along any axes of a volume, or
+        # of a few, and else along the last ones (tools/build_kernels.py).
+        last = self.axes == tuple(range(rank - len(axes), rank))
+        if self.scaled or len(axes) > 3 or not (last or rank in (3, 4)):
             # No kernel: the solvers have passes for it (common/differences.h).
             self._native = self._any_precision = True
 
@@ -915,7 +920,7 @@ class Gradient(LinearOperator):
         return any(s != 1.0 for s in self.scales)
 
     def _reversed(self) -> LinearOperator:
-        if not self.scaled:
+        if not self._native:
             return super()._reversed()
         return _Divergence(self.ishape, self.axes, self.scales)
 
@@ -932,7 +937,7 @@ class Gradient(LinearOperator):
 
 
 class _Divergence(LinearOperator):
-    """The adjoint of ``Gradient`` with ``scales``."""
+    """The adjoint of a ``Gradient`` that has no kernel."""
 
     _native = _any_precision = True
 
@@ -1416,7 +1421,8 @@ def _over_grid(flat: list[LinearOperator]) -> list[LinearOperator]:
         near = (m for m in mixes[max(i - 1, 0) : i + 2] if type(m) is Mix)
         beside = [m for m in near if as_given(m).dim() == 2]
         far = max((len(m.ishape) - m.axis for m in beside), default=0)
-        out.append(_wide(f, max(reach, far)))
+        # Samples in a list have fewer axes than the volume they came from.
+        out.append(_wide(f, min(max(reach, far), len(f.oshape))))
     return out
 
 

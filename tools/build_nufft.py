@@ -127,6 +127,7 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
     cpm = work.parent / "cpm"
     fetch(src)
     share_fft(src)
+    lock_planes(src)
     tools, omp, link_flags, stub = toolchain(target, work)
     system = []
     if target.name == "macos-arm64":
@@ -184,8 +185,8 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
 def share_fft(src: pathlib.Path) -> None:
     """Send FINUFFT's transforms to the runtime: its ducc0::c2c calls become
     those of runtime/cpu/finufft_fft.h.  runtime/cpu/nufft.cpp takes a plan's
-    steps one by one, so it is named a friend there.  These are the only changes
-    to its CPU code."""
+    steps one by one, so it is named a friend there.  The other change
+    to its CPU code is ``lock_planes``."""
     header = src / "include" / "finufft" / "plan.hpp"
     text = header.read_text()
     anchor = "template<typename TF> struct FINUFFT_PLAN_T { // the main plan class"
@@ -208,6 +209,76 @@ def share_fft(src: pathlib.Path) -> None:
     path.write_text(text)
 
 
+def lock_planes(src: pathlib.Path) -> None:
+    """FINUFFT's image-to-grid step adds the threads' own pieces of the grid under
+    one lock, and from 11 threads on with a compare-and-swap for each number, so it
+    hardly gains from more threads.  Here every plane (in 2-D every row) of the grid
+    has a lock, as every row has in ducc0/nufft/spreadinterp_impl.h
+    (``HelperNu2u::dump``)."""
+    include = src / "include" / "finufft"
+
+    def change(name: str, *pairs: tuple[str, str]) -> None:
+        text = (include / name).read_text()
+        for old, new in pairs:
+            if text.count(old) != 1:
+                sys.exit(f"finufft/{name} is not as expected: cannot lock its planes")
+            text = text.replace(old, new)
+        (include / name).write_text(text)
+
+    change(
+        "plan.hpp",
+        (
+            "TF *FINUFFT_RESTRICT data_uniform,\n"
+            "                           const TF *du0) const;",
+            "TF *FINUFFT_RESTRICT data_uniform,\n"
+            "                           const TF *du0,\n"
+            "                           my_omp_lock_t *locks = nullptr) const;",
+        ),
+    )
+    size = "UBIGINT size3, TF *FINUFFT_RESTRICT data_uniform, const TF *du0"
+    change("spread.hpp", (f"{size}) const", f"{size}, my_omp_lock_t *locks) const"))
+    change(
+        "spread.hpp",
+        (
+            "    for (UBIGINT dy = 0; dy < size2; dy++) {\n"
+            "      const auto oy = N1 * o2[dy] + oz; // off due to y & z (0 in 1D)\n",
+            "    if (locks && N3 > 1) MY_OMP_SET_LOCK(&locks[o3[dz]]);\n"
+            "    for (UBIGINT dy = 0; dy < size2; dy++) {\n"
+            "      if (locks && N3 == 1) MY_OMP_SET_LOCK(&locks[o2[dy]]);\n"
+            "      const auto oy = N1 * o2[dy] + oz; // off due to y & z (0 in 1D)\n",
+        ),
+        (
+            "        accumulate(out[j + o], in[j]);\n      }\n    }\n",
+            "        accumulate(out[j + o], in[j]);\n      }\n"
+            "      if (locks && N3 == 1) MY_OMP_UNSET_LOCK(&locks[o2[dy]]);\n    }\n"
+            "    if (locks && N3 > 1) MY_OMP_UNSET_LOCK(&locks[o3[dz]]);\n",
+        ),
+    )
+    change(
+        "spreadinterp.hpp",
+        (
+            "        needs_guard && std::min((UBIGINT)nthr, nb) > "
+            "(UBIGINT)m.spopts.atomic_threshold;",
+            "        false; // a lock for every plane instead (mrlang)\n"
+            "    const UBIGINT planes = N3 > 1 ? N3 : N2;",
+        ),
+        ("!use_atomic ? batchSize : 0", "!use_atomic ? batchSize * planes : 0"),
+        ("            MY_OMP_SET_LOCK(&locks[ib]);\n", ""),
+        ("            MY_OMP_UNSET_LOCK(&locks[ib]);\n", ""),
+        (
+            "            add_wrapped_subgrid<false>(offset1, offset2, offset3, "
+            "padded_size1, size1,\n"
+            "                                       size2, size3, out, du0.data());\n"
+            "          } else {",
+            "            add_wrapped_subgrid<false>(offset1, offset2, offset3, "
+            "padded_size1, size1,\n"
+            "                                       size2, size3, out, du0.data(),\n"
+            "                                       &locks[ib * planes]);\n"
+            "          } else {",
+        ),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build mrlang's NUFFT modules.")
     parser.add_argument("out", nargs="?", type=pathlib.Path)
@@ -227,6 +298,7 @@ def main() -> None:
     src = work / "finufft"
     fetch(src)
     share_fft(src)
+    lock_planes(src)
     ducc = None
     for level in target.levels:
         build = work / level

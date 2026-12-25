@@ -541,6 +541,7 @@ class SequenceModel(NonlinearOperator):
                     f"a basis of shape {tuple(basis.shape)} for {samples} samples"
                 )
         self.basis = None if basis is None else _transposed(basis)
+        self._given_basis = basis
         self.rows = samples if basis is None else basis.shape[0]
         self.ishape = (len(self.unknown) + 1, *self.shape)
         self.oshape = (self.rows, *self.shape)
@@ -624,6 +625,21 @@ class SequenceModel(NonlinearOperator):
         return {**out, "amplitude": x[-1]}
 
     # -- simulation ---------------------------------------------------------------
+
+    def _learned(self) -> bool:
+        return super()._learned() or self.sequence._designed
+
+    def _recorded(self, x: torch.Tensor) -> torch.Tensor:
+        """The signal for derivatives by what the operator was given too: known
+        maps, transmit fields, the basis, the sequence's numbers."""
+        maps = {**self.known, **self._driven, **self.split(x)}
+        amplitude = maps.pop("amplitude")
+        y = signal(self.sequence, self.sequence._tissue(maps, self.shape, x.device))
+        if self._given_basis is not None:
+            y = self._given_basis.conj().to(x.device, y.dtype) @ y
+        if self._phase is not None:
+            amplitude = amplitude * self._phase
+        return y.reshape(self.oshape) * amplitude
 
     def _known(self, device: torch.device) -> dict[str, torch.Tensor]:
         if device not in self._on:

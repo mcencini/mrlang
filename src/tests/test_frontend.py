@@ -188,7 +188,17 @@ def test_a_form_without_any_kernel_is_an_error_that_says_what_to_do(monkeypatch)
     monkeypatch.delenv("MRLANG_JIT", raising=False)
     w = torch.zeros((2,) * 6, dtype=torch.complex64)
     with pytest.raises(mr.MissingKernel, match="tools/build_kernels.py"):
-        mr.Diagonal(w)(w)
+        mr.Diagonal(w, storage=torch.bfloat16)(w)
+
+
+def test_a_diagonal_over_many_axes_runs_with_those_in_front_as_one():
+    g = torch.Generator().manual_seed(2)
+    for shape in ((2, 3, 4, 5, 6, 7), (3, 4, 5, 6, 7), (5, 6, 7), (3, 1, 1, 1, 1)):
+        w = torch.randn(shape, dtype=torch.complex64, generator=g)
+        x = torch.randn((2, 3, 4, 5, 6, 7), dtype=torch.complex64, generator=g)
+        D = mr.Diagonal(w, x.shape)
+        assert rel(D(x), w * x) < 2e-6
+        assert rel(D.H(x), w.conj() * x) < 2e-6
 
 
 def test_jit_is_an_explicit_opt_in(monkeypatch, tmp_path):
@@ -2260,6 +2270,32 @@ def _against_the_plain_way(op, made, shape, g, ends=False, blocks=500):
     parts.zero_()
     assert fn(*_memref(x), *args, *_memref(y)) == 0 and not parts.any()
     assert (y - (want - lam * x)).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("complex_basis", [False, True])
+@pytest.mark.parametrize("rank", [0, 1, 3, 4])
+def test_real_functions_are_made_two_at_a_time(rank, complex_basis):
+    from mrlang._nufft import _entries
+
+    g = torch.Generator().manual_seed(4)
+    kind = torch.complex64 if complex_basis else torch.float32
+    B = torch.randn(rank, 5, dtype=kind, generator=g) if rank else None
+    energy = torch.rand(5 * 7, generator=g)
+    count = max(rank, 1)
+    found, made = {}, 0
+    for w, entries in _entries(B, energy):
+        assert w.dtype == torch.complex64
+        made += 1
+        found.update({place: read(w) for place, read in entries})
+    every = [(a, b) for b in range(count) for a in range(b + 1)]
+    assert sorted(found) == list(range(len(every)))
+    for e, (a, b) in enumerate(every):
+        want = energy.reshape(5, 7)
+        if rank:
+            want = want * (B[a].conj() * B[b])[:, None]
+        assert rel(found[e].reshape(5, 7) + 0j, want + 0j) < 1e-6
+    apart = len(every) - count if complex_basis else 0  # complex, one at a time
+    assert made == apart + (len(every) - apart + 1) // 2
 
 
 @pytest.mark.parametrize("device", DEVICES)

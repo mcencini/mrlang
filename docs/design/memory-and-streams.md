@@ -12,7 +12,7 @@ Three rules follow.
    operator is applied. Manual control exists for those who want it
    (`mr.memory`), and `plan()` always says what was chosen and why.
 2. **All hardware keeps headroom.** The planner never plans for more than a
-   share of what is free (80% by default; `headroom=0.2`). This holds for
+   share of what the program can have (80% by default; `headroom=0.2`). This holds for
    device memory, page-locked host memory and, later, threads.
 3. **Every operator form declares how it splits.** Whatever is added (sums,
    stacks, signal models, denoisers, the NUFFT) says along which axis it can
@@ -39,8 +39,12 @@ Three rules follow.
   frees its buffer. This needs page-locked host memory (`mr.pin`); with
   pageable memory the transfers are in order but do not overlap, and the plan
   says so.
-- **Budget.** `free memory x (1 - headroom)`, capped by `budget=` or
-  `MRLANG_MEMORY_BUDGET`. Expected working memory per slab entry is two
+- **Budget.** `free - headroom x (free + own)`, capped by `budget=` or
+  `MRLANG_MEMORY_BUDGET`, with `own` what PyTorch has handed out on the card. It
+  was `free x (1 - headroom)`: plans that follow one another (a Toeplitz function, a
+  solver's arrays, the operator, a denoiser) then each left 20 % of a rest, and 5 to
+  17 % of an 8 GB card in the end. Where the arrays there leave less than the
+  headroom, half of the rest is planned with. Expected working memory per slab entry is two
   arrays of the largest intermediate plus the staging buffers; the largest
   slab that fits is used. On a card, an operator whose largest intermediate
   is above 64 MiB runs in slabs of about 16 MiB even when it would fit whole:

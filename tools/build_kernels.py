@@ -355,6 +355,12 @@ def catalog() -> list[mr.LinearOperator]:
                             ops.append(C.H @ N @ C)
                     if maps is not None:
                         ops.append(Cb.H @ N @ Cb)
+    # Readouts sampled on the gradient's ramps (RampResampling): a real matrix
+    # along them, between the phases of an even support.
+    M = mr.Mix(r(3, 2), (2, 2), axis=1)
+    add(M)
+    add(mr.Diagonal(c(3), (2, 3)) @ M @ mr.Diagonal(c(2), (2, 2)))
+
     # A set's ramps alone, so that a product the catalog does not hold whole
     # (two Toeplitz operators in a row) still runs, factor by factor.
     from mrlang._nufft import _Ramp
@@ -454,8 +460,10 @@ def catalog() -> list[mr.LinearOperator]:
             # The same with weights along the readout alone, also for one coil.
             line = c(2, *(1,) * (ndim - 1), 2)
             for count in (2, 1) if storage is None else (2,):
+                image = (2, *small)
+                row = _encodings._row(line, image)
                 A = _encodings._slices(
-                    c(count, 1, *small), (2, *small), mask, line, storage
+                    c(count, 1, *small), image, mask, None, storage, row
                 )
                 ops.extend([A, A.H, A.N, A @ X, X.H @ A.H, X.H @ A.N @ X])
         M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
@@ -697,7 +705,24 @@ def catalog() -> list[mr.LinearOperator]:
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
     ops.append(_turned((2, 2, 2)))
+    ops += [_columned((2, 2, 2), storage) for storage in (None, torch.bfloat16)]
+    ops += [_columned((2, 2, 2), kernels=True, scaled=s) for s in (False, True)]
     return ops
+
+
+def _columned(shape, storage=None, kernels=False, scaled=False) -> mr.LinearOperator:
+    """A normal operator whose pattern is alike along the readout, without its
+    transform there (runtime/cuda/lines/columns.cuh)."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._layout import _Lines
+
+    C = mr.Coils(c(2, *shape), shape, storage=storage)
+    if kernels:
+        C = Made(CoilKernels(c(2, *shape), shape))
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    N = C.H @ F.H @ _Lines(r(*shape[:2], 1), C.oshape) @ F @ C
+    S = mr.Diagonal(r(*shape))
+    return S @ N @ S if scaled else N
 
 
 def _turned(shape) -> mr.LinearOperator:

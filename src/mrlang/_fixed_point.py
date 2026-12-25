@@ -12,6 +12,7 @@ the end, whatever its steps do; and both iterations may be accelerated.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
 import math
@@ -20,7 +21,7 @@ import sys
 import torch
 from torch import nn
 
-from . import _native, _stream, _tape, _turns
+from . import _native, _parts, _stream, _tape, _turns
 from ._autograd import Once, apart, images_only, live, tracked
 from ._blocks import ProximalBlock, _learns
 from ._linop import LinearOperator
@@ -97,10 +98,33 @@ class FixedPoint(nn.Module):
         self.iterations = self.backward_iterations = 0
         scans = _scans(normal, b)
         if scans is None:
-            return self._one(normal, b, x0)
-        return _each(self._one, scans, b, x0)
+            return self._whole(normal, b, x0)
+        return _each(self._whole, scans, b, x0)
 
-    def _one(self, normal, b, x0):
+    def _whole(self, normal, b, x0) -> torch.Tensor:
+        """The image, found a few places after others where the readout leaves them
+        apart (``_parts.py``): each part stops by itself."""
+        block = self.block.settled() if hasattr(self.block, "settled") else self.block
+        x = _parts.solved(self, [block], normal, b, x0, self.iters, self.tol)
+        return self._run(normal, b, x0) if x is None else x
+
+    def _with(self, priors, divisor, tol: float) -> FixedPoint:
+        other = copy.copy(self)
+        other._modules = dict(self._modules)
+        (other.block,) = _parts.others([self.block.settled()], priors, divisor)
+        other.tol, other.iterations, other.backward_iterations = tol, 0, 0
+        return other
+
+    def _keeps(self, parts, few) -> bool:
+        return True  # one step
+
+    def _seen(self, few: FixedPoint) -> None:
+        self.iterations = max(self.iterations, few.iterations)
+        self.backward_iterations = max(
+            self.backward_iterations, few.backward_iterations
+        )
+
+    def _run(self, normal, b, x0) -> torch.Tensor:
         block = self.block.settled() if hasattr(self.block, "settled") else self.block
         with torch.no_grad():
             state = first = block.start(normal, b, x0)
