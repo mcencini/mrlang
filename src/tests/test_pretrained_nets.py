@@ -578,3 +578,39 @@ def test_network_priors_for_axes_in_another_order():
         assert rel(smooth(x), smooth._both(x)[0]) < 1e-6
     assert smooth.moved((1, 0, 2, 3)) is None
     assert mr.priors.ImplicitPrior(lambda v: v).moved(order) is None
+
+
+def test_a_proximal_step_keeps_its_result_alone(monkeypatch):
+    """For its gradient by the input, the step and all that is learned, which is that
+    of the equation that the result solves."""
+    from mrlang import _smooth
+
+    torch.manual_seed(0)
+    v0 = 0.3 * torch.randn(6, 10, 8, dtype=torch.complex64)
+    kept = []
+
+    def solve():
+        net = mr.nets.WCRR.pretrained().requires_grad_(True)
+        given = [torch.tensor(t, requires_grad=True) for t in (0.5, 0.05, 0.7)]
+        v = v0.clone().requires_grad_()
+        prior = mr.priors.SmoothPrior(net, 2 * given[0], sigma=given[1], scale=1.5)
+        kept.clear()
+
+        def pack(t):
+            kept.append(t.shape)
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            z = prior.prox(v, given[2])
+        z.abs().square().sum().backward()
+        return [z.detach(), *(t.grad for t in (v, *given, *net.parameters()))]
+
+    got = solve()
+    assert kept.count(v0.shape) == 1
+
+    def recorded(prior, iters, z, v, step, *_):
+        return _smooth._implicit(z, lambda p: p / step, v / step, prior, iters)
+
+    monkeypatch.setattr(_smooth._Proximal, "apply", recorded)
+    for a, b in zip(got, solve(), strict=True):
+        assert (a - b).norm() <= 1e-3 * b.norm()
