@@ -71,6 +71,39 @@ values and leaves it at the factor's half: one piece of code for all, no array.
 
 The kernels are held to 96 registers a thread for it (`MRLANG_REGISTERS`).
 
+### Two kinds of kernel
+
+cuFFTDx was still ahead on the A40: a rank 4 Toeplitz normal took 79.5 ms against
+70.9 at 192^3 and 92.9 against 70.3 at 256^3, with the same peak memory (3.2 to
+3.5 GB, 7.2 to 7.4 GB). Its lines are 384 and 512 long. The machine code of both,
+compiled for the A40, side by side:
+
+| | ours | cuFFTDx |
+| --- | --- | --- |
+| registers a thread, passes along outer axes | 96 | 48 (384), 40 (512) |
+| registers a thread, the innermost pass | 96 | 59 to 72 |
+| threads a processor keeps under way, 384 | 512 | 768 |
+| threads a processor keeps under way, 512 | 512 | 1,024 |
+| the innermost pass loads into | shared memory, then registers | registers |
+| the transform's table | read into shared memory by every block | not in shared memory |
+
+A processor waits for the card's memory with as many threads as it can hold, so
+the first rows weigh most. At 256^3 our passes take as long with their transforms
+left out (71.1 ms) as cuFFTDx's do with them. The other two are smaller: two more
+accesses to shared memory a value, of about nine, and one read of the table for
+eight of the data (four in the innermost pass), nearly always from the card's cache.
+
+Our 96 registers come from the stage for factors up to 31, which every kernel
+carried whatever its length. Now a kernel exists twice: `Light`, for powers of
+two times 3, 5, 7 or two of these, has no such stage and needs 64 registers with
+nothing kept in the card's memory; `Heavy` takes the other lengths. The library
+doubles. The way without that is one kernel held to 64 (`MRLANG_ONE_KIND`), where
+the factors above 7 keep 128 to 300 bytes a thread in the card's memory. The A40
+decides between the two (`bench/card_tuning_gap.sh`): **not timed yet**.
+
+384 = 24 16 in two steps in place of three needs 24 values in registers and does
+not fit in 64, so it is left out.
+
 Counted again over 24 kernels: reads and writes of arrays and spills 10,751
 before both changes, 1,825 after. What is left is the matrix of nine or more
 coefficients.
