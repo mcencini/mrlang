@@ -40,13 +40,16 @@ from ._linop import (
     Diagonal,
     Emitter,
     LinearOperator,
+    Mix,
     Multiply,
     _Adjoint,
     _Compose,
+    _once,
     _tensor_type,
     as_given,
 )
 from ._rewrite import folded
+from ._shape import Reshape
 
 
 class Fold(LinearOperator):
@@ -450,7 +453,8 @@ def regular(patterns: list[LinearOperator]) -> _Regular | None:
 
 def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     """What runs in place of ``op`` on ``device``: the same product with short
-    transforms where a regular pattern allows them, else ``op``."""
+    transforms where a regular pattern allows them, and with ramp resampling on
+    the acquired lines alone, else ``op``."""
     if type(op) is not _Compose or dtype != torch.complex64:
         return op
     if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
@@ -461,8 +465,70 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
 
         with torch.device("cpu"):  # patterns are read there, whatever the default
             made = _layout.shortened(op, device) or _shortened(op, device)
+            some = _on_lines(made or op)
+            if some is not None and made is not None:
+                some._short_why = getattr(made, "_short_why", None)
+            made = some or made
         op._kept[key] = made
     return op._kept[key] or op
+
+
+def _used(f: LinearOperator, behind: bool) -> torch.Tensor | None:
+    """The lines, all axes but the last, of the side of ``f`` that is its input
+    (``behind``: ``f`` is applied next) or its output on which it has a weight
+    that is not zero.  None where that is not known, or lasts for one call."""
+    adjoint = isinstance(f, _Adjoint)
+    g = f.op if adjoint else f
+    mix = isinstance(g, Mix) and not g.packed and g.places is None
+    if not mix and not (isinstance(g, Multiply) and not g.pairs):
+        return None
+    if getattr(g, "_rewritten", False):
+        return None
+    w = as_given(g)
+    shape = g.ishape if behind != adjoint else g.oshape
+    if mix:
+        rank = len(shape)
+        if w.dim() < 4 or w.dim() - 2 != rank - g.axis - 1:
+            return None  # a matrix for every place, or not one by line
+        # (out, in, trailing): over the axis the matrix takes away.
+        w = (_once(w, 2) != 0).any(0 if shape is g.ishape else 1)
+    elif g.ishape != g.oshape:
+        return None  # coil maps
+    else:
+        w = _once(w)
+    on = (w != 0).any(-1)
+    return on.expand(shape[:-1]).cpu()
+
+
+def _on_lines(op: LinearOperator) -> LinearOperator | None:
+    """``op`` with its steps along the readout (ramp resampling) on the lines
+    alone that the sampling next to them keeps, there being any it leaves out.
+    The lines left out are multiplied by zero in the product."""
+    factors = op._factors()
+    if not any(hasattr(f, "_on_lines") for f in factors):
+        return None
+    out, changed = list(factors), False
+    for i, f in enumerate(factors):
+        if not hasattr(f, "_on_lines") or len(f.ishape) < 3:
+            continue
+        used = None
+        for way in (-1, 1):  # what is applied next, and what was before
+            shape = f.oshape if way < 0 else f.ishape
+            k = i + way
+            while 0 <= k < len(factors) and isinstance(factors[k], Reshape):
+                k += way
+            if not 0 <= k < len(factors):
+                continue
+            near = factors[k].ishape if way < 0 else factors[k].oshape
+            if near[-1] != shape[-1] or math.prod(near) != math.prod(shape):
+                continue
+            on = _used(factors[k], way < 0)
+            if on is not None:
+                on = on.reshape(shape[:-1]).any(0)
+                used = on if used is None else used & on
+        if used is not None and not bool(used.all()):
+            out[i], changed = f._on_lines(used), True
+    return _Compose(out) if changed else None
 
 
 def _together(factors: list, device, copy: bool = False) -> list:

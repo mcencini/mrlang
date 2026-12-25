@@ -176,6 +176,7 @@ class RampResampling(LinearOperator):
         self.ishape, self.oshape = shape, (*shape[:-1], W.shape[0])
         self.adjoint = False
         self._complex = None
+        self._lines = None
 
     @property
     def matrix(self) -> torch.Tensor:
@@ -213,6 +214,23 @@ class RampResampling(LinearOperator):
         new._set(self.ishape, (W.mT @ W).float(), self._right, self._right)
         return new
 
+    def _on_lines(self, used: torch.Tensor) -> RampResampling:
+        """The same step where only the lines ``used`` are read behind it, or
+        hold samples in front: the others are left at zero.  ``used`` has the
+        axes between the first, which slabs cut, and the readout."""
+        new = object.__new__(RampResampling)
+        new.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        new._lines = used.flatten().nonzero().flatten()
+        return new
+
+    def _at_once(self, device: torch.device) -> int:
+        """Readouts taken at a time: on a card 64 MiB of them."""
+        if device.type == "cpu":
+            return LINES_AT_ONCE
+        return max(1, (64 << 20) // (8 * max(self._matrix.shape)))
+
     def _parts(self, device: torch.device):
         """The real matrix, transposed as ``x @ M`` takes it, and the phases of
         the inputs and of the outputs.  They stay on the device of the data."""
@@ -226,19 +244,40 @@ class RampResampling(LinearOperator):
     def _apply_native(
         self, x: torch.Tensor, out: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if self._lines is not None:
+            return self._some_lines(x, out)
         if out is None:
             out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        self._resample(x.reshape(-1, self.ishape[-1]), out.view(-1, self.oshape[-1]))
+        return out
+
+    def _some_lines(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+        """The lines that count, gathered a few at a time."""
+        if out is None:  # on the host, zeros nobody wrote take no memory
+            out = torch.zeros(self.oshape, dtype=x.dtype, device=x.device)
+        else:
+            out.zero_()
+        every = math.prod(self.ishape[1:-1])
+        first = torch.arange(self.ishape[0])[:, None] * every
+        at = (first + self._lines).flatten().to(x.device)
         lines = x.reshape(-1, self.ishape[-1])
         into = out.view(-1, self.oshape[-1])
-        if self._matrix.numel() < REAL_FROM.get(x.device.type, 1 << 18):
-            if self._complex is None or self._complex.device != x.device:
-                self._complex = self.matrix.to(x.device).T.contiguous()
+        some = self._at_once(x.device)
+        room = into.new_empty(min(some, len(at)), into.shape[1])
+        for rows in at.split(some):
+            y = room[: len(rows)]
+            self._resample(lines[rows], y)
+            into[rows] = y
+        return out
+
+    def _resample(self, lines: torch.Tensor, into: torch.Tensor) -> None:
+        if self._matrix.numel() < REAL_FROM.get(lines.device.type, 1 << 18):
+            if self._complex is None or self._complex.device != lines.device:
+                self._complex = self.matrix.to(lines.device).T.contiguous()
             torch.matmul(lines, self._complex, out=into)
-            return out
-        M, before, after = self._parts(x.device)
-        some = LINES_AT_ONCE
-        if x.device.type != "cpu":  # 64 MiB of readouts
-            some = max(1, (64 << 20) // (8 * max(M.shape)))
+            return
+        M, before, after = self._parts(lines.device)
+        some = self._at_once(lines.device)
         for y, v in zip(into.split(some), lines.split(some), strict=True):
             if before is not None:
                 v = v * before.conj()
@@ -247,11 +286,11 @@ class RampResampling(LinearOperator):
             torch.view_as_real(y).copy_(v.view(len(y), 2, -1).transpose(1, 2))
             if after is not None:
                 y.mul_(after)
-        return out
 
     @property
     def _label(self) -> str:
-        return "one matrix along the readout"
+        some = "" if self._lines is None else ", on the lines that were acquired"
+        return "one matrix along the readout" + some
 
     def _name(self) -> str:
         return f"RampResampling{'.H' if self.adjoint else ''}"

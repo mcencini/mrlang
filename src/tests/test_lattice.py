@@ -315,3 +315,72 @@ def test_a_pattern_is_read_on_the_host_whatever_the_default_device():
     assert made is not N
     x = torch.randn(5, 12, 8, dtype=torch.complex64)
     assert torch.equal(made(x), _lattice.stand_in(N, torch.device("cpu"))(x))
+
+
+# --- ramp resampling on the lines that were acquired -----------------------------
+
+
+def resampling(product):
+    """The ramp resampling that runs in ``product``."""
+    ran = _lattice.stand_in(product, torch.device("cpu"))
+    found = [f for f in ran._factors() if isinstance(f, mr.RampResampling)]
+    assert len(found) == 1
+    return found[0]
+
+
+def ramp(shape, samples):
+    n = shape[-1]
+    taken = 0.5 * torch.sin(torch.linspace(-1.4, 1.38, samples, dtype=torch.float64))
+    grid = (torch.arange(n) - n // 2).to(torch.float64) / n
+    return mr.RampResampling(taken, grid, n, (*shape[:-1], samples))
+
+
+@pytest.mark.parametrize("samples", [24, 700])  # by the complex and the real matrix
+@pytest.mark.parametrize("way", ["mask", "mask by partition", "bands"])
+def test_ramps_are_resampled_on_acquired_lines_alone(way, samples):
+    nz, ny, nx = shape = 4, 12, 16 if samples < 100 else 256
+    g = torch.Generator().manual_seed(0)
+    if way == "bands":
+        keep = torch.zeros(ny)
+        keep[1::3] = 1
+        turn = torch.randn(1, 3, ny, 1, dtype=torch.complex64, generator=g)
+        weights = (turn * keep[:, None]).expand(1, 3, ny, nx).contiguous()
+        M = mr.Mix(weights, (COILS, 3, ny, nx), axis=1)
+        R = ramp((COILS, ny, nx), samples)
+        A = mr.FFT(M.ishape, axes=(2, 3)).H @ M.H
+        A = A @ mr.Reshape((COILS, 1, ny, nx), (COILS, ny, nx)) @ R
+    else:
+        keep = lines((nz, ny), 3, 2 if way == "mask by partition" else 1, 1)[..., 0]
+        P = mr.Sampling(keep[:, :, None], (COILS, *shape))
+        R = ramp((COILS, *shape), samples)
+        A = mr.FFT(P.ishape, axes=(1, 2, 3)).H @ P @ R
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    for op, v in ((A, x), (A.H, y)):
+        some = resampling(op)
+        assert some._lines.tolist() == keep.flatten().nonzero().flatten().tolist()
+        want = v
+        for f in reversed(op._factors()):  # one step after the other
+            want = f(want)
+        got = op(v)
+        assert (got - want).norm() < 1e-6 * want.norm()
+    v = x.clone().requires_grad_()
+    (A(v).conj() * y).sum().real.backward()
+    assert (v.grad - A.H(y)).norm() < 1e-6 * v.grad.norm()
+
+
+def test_ramps_are_resampled_everywhere_where_every_line_counts():
+    shape = COILS, 12, 16
+    R = ramp(shape, 24)
+    mask = torch.ones(12, 1)
+    assert resampling(mr.FFT(shape, axes=(1, 2)).H @ R)._lines is None
+    assert resampling(mr.Sampling(mask, shape) @ R)._lines is None
+    # The coils differ: a line one of them has is made for all.
+    each = torch.zeros(COILS, 12, 1)
+    each[0, 2] = each[1, 5] = 1
+    P = mr.Sampling(each, shape)
+    some = resampling(P @ R)
+    assert some._lines.tolist() == [2, 5]
+    x = torch.randn(R.ishape, dtype=torch.complex64)
+    assert torch.equal((P @ R)(x), P(R(x)))
+    assert "lines that were acquired" in (P @ R).plan()

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import functools
 import math
 from collections.abc import Sequence
 
@@ -245,13 +246,20 @@ def _left_out(image: torch.Tensor, mask: torch.Tensor):
     return [(a, r) for a, r in found if r is not None]
 
 
+@functools.lru_cache(maxsize=8)
+def _filter(shape: tuple, axis: int, weights: tuple, device: torch.device):
+    """The product that multiplies the k-space lines along ``axis`` of ``shape`` by
+    ``weights``.  Kept, as slices and frames ask for the same one."""
+    lines = torch.tensor(weights, dtype=torch.float32, device=device)
+    F = FFT(shape, axes=(axis,))
+    return F.H @ Diagonal(lines.reshape(-1, *(1,) * (-axis - 1)), shape) @ F
+
+
 def _filtered(image: torch.Tensor, axis: int, weights: torch.Tensor):
     """``image`` with its k-space lines along ``axis`` multiplied by ``weights``:
     transforms along that axis alone, as they cancel along the others."""
     shape = image.shape[axis:] if image.dim() + axis < 2 else image.shape[axis - 1 :]
-    lines = weights.to(image.device, torch.float32).reshape(-1, *(1,) * (-axis - 1))
-    F = FFT(shape, axes=(axis,))
-    return (F.H @ Diagonal(lines, shape) @ F)(image)
+    return _filter(tuple(shape), axis, tuple(weights.tolist()), image.device)(image)
 
 
 def partial_fourier_phase(image: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -280,6 +288,18 @@ def _mirrored(lines: torch.Tensor) -> torch.Tensor:
 def _unit(x: torch.Tensor) -> torch.Tensor:
     size = x.abs()
     return torch.where(size > 0, x / size.clamp(min=1e-38), 1.0)
+
+
+def _seen_real(whole: torch.Tensor, seen: torch.Tensor) -> torch.Tensor:
+    """The real part of ``whole`` without the phase of ``seen``, in a complex
+    tensor: ``RealImage(_unit(seen)).H(whole)`` with neither phase nor product
+    written out in full."""
+    size = seen.abs()
+    parts = torch.view_as_real(whole), torch.view_as_real(seen)
+    real = parts[0][..., 0] * parts[1][..., 0]
+    real = real.addcmul(parts[0][..., 1], parts[1][..., 1])
+    real = torch.where(size > 0, real / size.clamp(min=1e-38), parts[0][..., 0])
+    return torch.complex(real, torch.zeros_like(real))
 
 
 def _homodyne_lines(n: int, fraction: float, ramp: float):
@@ -339,9 +359,9 @@ def homodyne(
         if phase is None:
             if not bool(centre.any()):
                 raise ValueError(f"no lines around the centre of axis {axis}")
-            seen = _unit(_filtered(image, axis, centre))
+            seen = _filtered(image, axis, centre)
+            image = _seen_real(_filtered(image, axis, weights), seen)
         else:
-            seen = phase
-        whole = _filtered(image, axis, weights)
-        image = RealImage(seen, whole.shape).H(whole)
+            whole = _filtered(image, axis, weights)
+            image = RealImage(phase, whole.shape).H(whole)
     return image
