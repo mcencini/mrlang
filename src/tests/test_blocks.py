@@ -1133,6 +1133,25 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
 
 
 @pytest.mark.parametrize("places", ["0", "8"])
+def test_a_solve_that_goes_on_stops_at_its_tolerance(places, monkeypatch):
+    """A few places at a time too, which begin with the residual that is left."""
+    monkeypatch.setenv("MRLANG_PLACES", places)
+    A, b = large()
+    block = mr.ADMMBlock(P.L1(0.01), rho=0.5, cg_iters=3, cg_tol=0.0)
+
+    def last(tol):
+        state = block.start(A.N, b)
+        for _ in range(3):
+            state = block(state, A.N)
+        linear = mr.LinearSolve(state.linear.given, 100, tol)
+        return block(dataclasses.replace(state, linear=linear), A.N).x
+
+    with torch.no_grad():
+        exact = last(1e-6)
+        assert 1e-3 < rel(last(1e-2), exact) < 1e-1
+
+
+@pytest.mark.parametrize("places", ["0", "8"])
 @pytest.mark.parametrize("kind", ["admm", "fista", "unrolled"])
 def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch):
     """Along the readout, which is an axis of a stack for it: a few planes go

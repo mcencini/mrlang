@@ -639,6 +639,28 @@ DRUNet spends 178 s of its 222 in the denoiser's gradient, 29 ms a patch against
 forward: one patch goes at a time there. Several go together since e0089a8, not timed on
 the card yet.
 
+The rule for the headroom, which was a share of what each plan finds free and is one of
+the whole card now (`runtime/common/budget.h`), was compared at a0db4e4, 8 GB, one run
+each (`bench_whole.py rule=each`, `rule=all`):
+
+| 8 GB, the step in s / our peak in MiB | of what is free | of the whole |
+|---|---|---|
+| unrolled, Cartesian | 12.4 / 6104 | 12.5 / 6306 |
+| unrolled, radial | 33.1 / 7382 | 33.4 / 7254 |
+| plug-and-play, Cartesian | 4.8 / 5806 | 4.8 / 5806 |
+| plug-and-play, radial | 17.1 / 7248 | 17.5 / 6736 |
+| deep equilibrium, Cartesian | 29.4 / 6450 | 29.3 / 6450 |
+| deep equilibrium, radial | 76.3 / 7354 | 76.7 / 7354 |
+
+It costs no time to speak of. Where less than 20 % stay free, it is what one operator
+holds at the least for its schedule (radial), not a choice.
+
+Deep equilibrium took 14.7 s in the Cartesian case before. The recorded step goes on from
+the residual that the last one left, to a tolerance. Since 1b5b1ae its solve, which takes
+a few places of the readout at a time, was not told how large that residual is, so it
+always did all 200 steps it may take (`solve_apart` in runtime/parts.h; layer forward 19.2
+s in place of 4.0). On the CPU, 48^3: 6.8 s, repaired 0.5.
+
 On the CPU, what a network frees stays with the C library, which cannot return a piece
 while others above it are in use, and large arrays never come from there: 0.8 GB after
 the gradient of a DRUNet. `_runtime.heap_returned` hands it back after a long run (20 ms),
