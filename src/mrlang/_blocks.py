@@ -175,6 +175,11 @@ class ProximalBlock(nn.Module):
         """The image of a state."""
         return state.x
 
+    def _follow(self, state) -> tuple[str, ...]:
+        """The fields whose values make a step quicker, and change nothing at the
+        fixed point: the others are all that a gradient or an acceleration needs."""
+        return ()
+
     def _tape(self, state, normal):
         arrays = [getattr(state, f.name) for f in dataclasses.fields(state)]
         arrays += [v for a in arrays if isinstance(a, tuple) for v in a]
@@ -379,8 +384,6 @@ class ADMMBlock(ProximalBlock):
 
     measures = True
     _alone = False
-    #: Where the next solve starts and what is left there: made by the step alone.
-    _follow = ("x", "e")
 
     def __init__(
         self,
@@ -462,6 +465,13 @@ class ADMMBlock(ProximalBlock):
         other = super().settled()
         other._alone = True
         return other
+
+    def _follow(self, state: State) -> tuple[str, ...]:
+        # Where the next solve starts and what is left there; a field moves from the
+        # image too.
+        G = state.linear.transforms
+        more = state.linear.pairs or any(type(g) is Strained for g in G)
+        return () if more else ("x", "e")
 
     def _one(self, prior, shape) -> bool:
         """Whether a state has one array of a prior, see ``State.w``."""

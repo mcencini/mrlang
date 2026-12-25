@@ -3,6 +3,7 @@
 The reference is a textbook extended phase graph written out below in complex
 double precision, differentiated by PyTorch, and BlochSim where installed."""
 
+import ctypes
 import dataclasses
 import math
 import re
@@ -2128,3 +2129,155 @@ def test_a_pulse_played_in_parts_relaxes_while_it_plays(device):
     assert rel(signal(6, slow, slow, 11), signal(1, slow, slow, 11)) < 1e-4
     with pytest.raises(ValueError, match="with a shape"):
         mr.Train().pulse(flip, parts=2)
+
+
+def _balanced(pulses, flip=lambda i: 0.6, parts=3, more=None):
+    """Inversion and balanced pulses of alternating sign, played in parts."""
+    shape, train = mr.PulseShape.sinc(1.0, 4.0), mr.Train().invert().wait(5e-3)
+    for i in range(pulses):
+        train.pulse(flip(i), math.pi * (i % 2), shape, parts=parts).wait(1e-3)
+        train.sample(math.pi * (i % 2)).wait(2e-3)
+    if more is not None:
+        more(train)
+    return mr.EPGSequence(train, states=1, slice_samples=5)
+
+
+def _in_parts(monkeypatch, run):
+    """What ``run`` gives with no period looked for."""
+    import mrlang._epg as epg
+
+    with monkeypatch.context() as patch:
+        patch.setattr(epg, "simulated", lambda *a, **k: False)
+        return run()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("basis", [None, 3, 10])
+@pytest.mark.parametrize("unknown", [("T1", "T2"), ("T2",), ("T1",)])
+@pytest.mark.parametrize("spoiled", [False, True])
+def test_pulses_that_repeat_are_one_matrix(
+    device, basis, unknown, spoiled, monkeypatch
+):
+    from mrlang._runtime import repeats_library
+
+    if repeats_library(device) is None:
+        pytest.skip("runtime/repeats.h is not built here")
+    # An odd number of pulses leaves a part of a period at the end.
+    end = (lambda t: t.spoil().wait(3e-3).pulse(0.3).sample()) if spoiled else None
+    sequence = _balanced(61, more=end)
+    if basis is not None:
+        torch.manual_seed(0)
+        rows = torch.randn(basis, 61 + spoiled, dtype=torch.complex64)
+        basis = (rows / 8).to(device)
+    torch.manual_seed(1)
+    maps = {"T1": 200 + 2000 * torch.rand(5, 7), "T2": 10 + 150 * torch.rand(5, 7)}
+    maps["T1"][0, 0] = maps["T2"][0, 1] = 0.0  # air
+    maps = {name: value.to(device) for name, value in maps.items()}
+    known = {name: maps.pop(name) for name in {"T1", "T2"} - set(unknown)}
+    M = sequence.operator((5, 7), *unknown, basis=basis, known=known)
+    amplitude = torch.randn(5, 7, dtype=torch.complex64).to(device)
+    x = M.initial(amplitude, **maps)
+    signal, slopes = M(x), M._simulate(x, True)
+    assert sequence.tables.__dict__["_repeats"]["period"] is not None
+    want, wanted = _in_parts(monkeypatch, lambda: (M(x), M._simulate(x, True)))
+    # Each is about 1e-5 from the train in double precision.
+    assert rel(signal, want) < 1e-5
+    for i in range(slopes.shape[1]):
+        assert rel(slopes[:, i], wanted[:, i]) < 2e-5
+
+
+def _anywhere(shape):
+    """Maps of what a train that repeats can be asked for."""
+    torch.manual_seed(2)
+    of = {"T1": (200, 2000), "T2": (10, 150), "B1": (0.7, 0.6), "B0": (-80, 160)}
+    of["inv_efficiency"] = (0.8, 0.2)
+    return {k: low + wide * torch.rand(shape) for k, (low, wide) in of.items()}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("rf_spoiled", [False, True])
+@pytest.mark.parametrize(
+    "unknown",
+    [
+        ("T1", "T2", "B1"),
+        ("T1", "B1"),
+        ("T2", "B0"),
+        ("B0", "inv_efficiency", "T1"),
+        ("T1", "T2", "B1", "B0", "inv_efficiency"),
+    ],
+)
+def test_fields_act_through_one_matrix(device, unknown, rf_spoiled, monkeypatch):
+    from mrlang._runtime import repeats_library
+
+    if repeats_library(device) is None:
+        pytest.skip("runtime/repeats.h is not built here")
+    shape, train = mr.PulseShape.sinc(1.0, 4.0), mr.Train().invert().wait(5e-3)
+    for i in range(61):  # FLASH, or balanced
+        turn = 0.0 if rf_spoiled else math.pi * (i % 2)
+        train.pulse(0.6, turn, shape, parts=3).wait(1e-3).sample(turn).wait(2e-3)
+        if rf_spoiled:
+            train.spoil()
+    sequence = mr.EPGSequence(train, states=1, slice_samples=5)
+    maps = {k: v.to(device) for k, v in _anywhere((5, 7)).items()}
+    for name in ("B1", "B0", "inv_efficiency"):  # also with fewer maps
+        if name not in unknown and rf_spoiled:
+            del maps[name]
+    known = {k: maps.pop(k) for k in list(maps) if k not in unknown}
+    M = sequence.operator((5, 7), *unknown, known=known)
+    x = M.initial(torch.randn(5, 7, dtype=torch.complex64).to(device), **maps)
+    slopes = M._simulate(x, True)
+    kept = [
+        t for t in (sequence.__dict__.get("_tables_for") or {"": M.tables}).values()
+    ]
+    assert any(t.__dict__.get("_repeats", {}).get("period") for t in kept)
+    wanted = _in_parts(monkeypatch, lambda: M._simulate(x, True))
+    for i in range(slopes.shape[1]):
+        assert rel(slopes[:, i], wanted[:, i]) < 5e-5
+
+
+@pytest.mark.parametrize(
+    "coefficients, unknown",
+    [(None, ("T1", "T2")), (3, ("T1", "T2")), (None, ("T1", "B1", "B0"))],
+)
+def test_the_card_s_matrix_on_the_host(coefficients, unknown, monkeypatch, tmp_path):
+    """runtime/cuda/repeats.cu, compiled for the CPU, against every part."""
+    import types
+
+    import card_on_host
+    from mrlang import _repeats
+
+    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
+        pytest.skip("the sources and a compiler are needed")
+    run = card_on_host.build("repeats", tmp_path)
+    run.argtypes, run.restype = [ctypes.c_void_p] * 2, ctypes.c_int64
+    ran = []
+
+    def card(problem):
+        ran.append(run(problem, None))
+        return ran[-1]
+
+    host = types.SimpleNamespace(mrlang_cpu_repeats=card)
+    monkeypatch.setattr(_repeats, "repeats_library", lambda kind: host)
+    torch.manual_seed(0)
+    basis = coefficients and torch.randn(coefficients, 31, dtype=torch.complex64) / 6
+    maps = _anywhere((2, 5))
+    known = {k: maps.pop(k) for k in list(maps) if k not in unknown}
+    known = {k: v for k, v in known.items() if k in ("T1", "T2")}
+    M = _balanced(31).operator((2, 5), *unknown, basis=basis, known=known)
+    x = M.initial(torch.randn(2, 5, dtype=torch.complex64), **maps)
+    slopes = M._simulate(x, True)
+    assert ran == [0]
+    assert rel(slopes, _in_parts(monkeypatch, lambda: M._simulate(x, True))) < 2e-5
+
+
+def test_what_repeats_in_a_train_is_found():
+    from mrlang._repeats import _period
+
+    # Two pulses of three parts; the wait before the first is another one.
+    assert _period(_balanced(60).tables) == (2, 6, 29, 2)
+    assert _period(_balanced(60, parts=6).tables)[1:] == (12, 29, 2)
+    # Half of the train at another angle, or every pulse at its own.
+    half = _period(_balanced(200, flip=lambda i: 0.2 if i < 40 else 0.6).tables)
+    assert half[1:] in ((6, 79, 2), (6, 80, 2)) and 120 <= half[0] <= 122
+    assert _period(_balanced(60, flip=lambda i: 0.2 + 0.01 * i).tables) is None
+    assert _period(_balanced(8).tables) is None

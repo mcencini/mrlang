@@ -323,13 +323,8 @@ class FrameByFrame:
         self._series: tuple | None = None
         #: The encodings as tables, where every image has few samples.
         self.few: FewSamples | None = None
-        run = getattr(series_library(y.device.type), self._entry(y.device), None)
-        if run and FewSamples.serves(E.terms, G.ishape[1:], y.device):
+        if FewSamples.serves(E.terms, G.ishape[1:], y.device):
             self.few = FewSamples(E.terms)
-
-    @staticmethod
-    def _entry(device: torch.device) -> str:
-        return f"mrlang_{device.type}_samples"
 
     def series(self) -> LinearOperator | None:
         """``E^H E`` for all images, as one convolution, where it is used."""
@@ -406,12 +401,12 @@ class FrameByFrame:
             z = torch.zeros_like(out)
             z[normal.maps :] = S
             d = z.new_empty((len(self.terms), self.G.coils, self.few.samples))
-            normal.encode(z, d, True, False)
+            self.few.encode(normal.seen_all(), z, d, True, False)
             y = self.y.transpose(0, 1).reshape(d.shape)
             # A step from no maps to the maps themselves is the images.
             d.mul_(-self.few.tables["energy"][:, None])
             d.addcmul_(self.few.weights[:, None].conj(), y)
-            normal.encode(d, out, False, True)
+            self.few.encode(normal.seen_all(), d, out, False, True)
             return normal.after(out, None), normal
         if normal.fused is not None:
             # A step from no maps to the maps themselves is the images.
@@ -441,7 +436,7 @@ class _FramedNormal(LinearOperator):
         self.S, self.s, self.w = (v.resolve_conj().contiguous() for v in (S, s, w))
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
-        self.few, self.frames = step.few, len(step.terms)
+        self.few = step.few
         self.fused = None if self.few else step.fused(self.w, self.s, self.S)
         self.groups = [] if self.few or self.fused else step.groups()
         self.ishape = self.oshape = step.shape
@@ -455,6 +450,9 @@ class _FramedNormal(LinearOperator):
         at = [self.S.data_ptr(), self.s[t:].data_ptr(), self.w[t:].data_ptr()]
         real = not self.w.is_complex()
         return Seen(*at, factor, self.maps, coils, count, voxels, real, gather)
+
+    def seen_all(self) -> Seen:
+        return self._seen(0, len(self.s), 1.0, False)
 
     def _library(self) -> tuple:
         """The pass over the voxels, and what follows its arguments."""
@@ -470,27 +468,6 @@ class _FramedNormal(LinearOperator):
         at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen))
         if run(*at, *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
-
-    def _samples(self, there: bool, back: bool, energy: bool):
-        """The encodings of few samples, and what follows their arguments."""
-        seen = self._seen(0, self.frames, 1.0, False)
-        kind, (_, stream) = self.S.device.type, self._library()
-        run = getattr(series_library(kind), f"mrlang_{kind}_samples")
-        return run, self.few.problem(seen, there, back, energy), stream
-
-    def encode(self, x, y, there: bool, back: bool, energy: bool = False) -> None:
-        """From maps to samples, which it sets, or from either to maps, to
-        which it adds."""
-        run, problem, stream = self._samples(there, back, energy)
-        at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(problem))
-        if run(*at, *stream):
-            raise RuntimeError("the samples of a series could not be computed")
-
-    def _halves(self) -> list[tuple[bool, bool]]:
-        """There and back: at once on the host, where a few images at a time
-        stay in the cache."""
-        at_once = self.S.device.type == "cpu"
-        return [(True, True)] if at_once else [(True, False), (False, True)]
 
     def before(self, x: torch.Tensor, z: torch.Tensor | None) -> torch.Tensor:
         """The real parts and the smooth maps, which are the same for every
@@ -511,12 +488,8 @@ class _FramedNormal(LinearOperator):
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         z = self.before(x, None)
         if self.few is not None:
-            out, d = torch.zeros_like(z), None
-            for there, back in self._halves():
-                if not back:
-                    d = z.new_empty((self.frames, len(self.S), self.few.samples))
-                given = z if there else d
-                self.encode(given, out if back else d, there, back, True)
+            out = torch.zeros_like(z)
+            self.few.normal(self.seen_all(), z, out)
             return self.after(out, None)
         if self.fused is not None:
             return self.after(self.fused(z), None)
@@ -538,9 +511,7 @@ class _FramedNormal(LinearOperator):
         back = types.SimpleNamespace(ishape=self.wide, oshape=self.ishape)
 
         def seen(at: int, to: int, *what) -> None:
-            called(fn, at, to, self._seen(*what))
-
-        def called(fn, at: int, to: int, problem) -> None:
+            problem = self._seen(*what)
             words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
             program.call(fn, words, 2, at, to, keep=problem)
 
@@ -550,14 +521,7 @@ class _FramedNormal(LinearOperator):
         else:
             program.clear(z, g, self.wide)
         if self.few is not None:
-            d, halves = None, self._halves()
-            if len(halves) > 1:
-                d = pool.temporary((self.frames, coils, self.few.samples))
-                pool.free.append(d)
-            for half in halves:
-                run, problem, _ = self._samples(*half, True)
-                at, to = z if half[0] else d, g if half[1] else d
-                called(ctypes.cast(run, ctypes.c_void_p), at, to, problem)
+            self.few.add_normal(program, self.seen_all(), z, g)
         for t, count, scale, N in self.groups:
             u = pool.temporary((coils, count, *spatial))
             seen(z, u, t, count, 1.0, False)

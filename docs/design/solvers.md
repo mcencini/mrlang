@@ -350,6 +350,21 @@ answer, as one problem and one by one:
 FISTA and ADMM keep what a derivative needs only if one can be asked for (`_reaches`), and not whenever
 PyTorch records, which is its default.
 
+### A series from a file to a file
+
+`mr.series` (`_files.py`) holds the data of the frame at hand and of the next one, and a few images. A thread
+reads a frame ahead, another writes. `bench/series.py`, 12 coils, 4 cores, the file not in the system's cache, ms
+a frame (calibration apart) and MiB at the peak, against reading all frames first:
+
+| | frames | all at once | `mr.series` |
+|---|---|---|---|
+| 5 x 136 x 156, slice GRAPPA and GRAPPA | 300 | 6.6, 825 | 7.2, 6 |
+| 4 x 240 x 240, `cg`, 10 iterations | 300 | 36, 7382 | 38, 73 |
+| 40 x 270 x 310, `cg`, 10 iterations | 12 | 597, 4291 | 562, 937 |
+| 40 x 270 x 310, GRAPPA | 12 | 209, 3984 | 156, 639 |
+
+The memory is the same for 20 frames and for 300. Calibration takes 1.1 to 1.9 s, once.
+
 ### Total generalized variation
 
 `priors.TotalGeneralizedVariation` is BART's `tgv_reg` (`src/iter/tgv.c`):

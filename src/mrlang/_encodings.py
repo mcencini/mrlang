@@ -601,9 +601,16 @@ def _over_axes(
     together = None
     if traj is not None and count > 1:
         from ._nufft import share_the_card
+        from ._samples import FewSamples, FewSamplesNormal
 
         E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
-        if B is None and _items_together(maps, count, 1, spatial, True):
+        few = None
+        if B is None and maps.dim() == len(spatial) + 1:
+            terms = [(1.0, b._factors()[0]) for b in blocks]
+            few = FewSamples.serves(terms, spatial, traj.device, known=True)
+        if few:
+            together = lambda: FewSamplesNormal(FewSamples(terms), maps)  # noqa: E731
+        elif B is None and _items_together(maps, count, 1, spatial, True):
             # 4 CPU cores, 8 coils, 6 items: 128^2 9.1 ms item by item, 6.5
             # together (4 kernels for 24); 48^3 179 against 185 ms.
             transforms = [b._factors()[0] for b in blocks]

@@ -415,6 +415,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("lanczos", f64, [ptr, i64, i64]),
                 ("fista", i64, [ptr]),
                 ("admm", i64, [ptr]),
+                ("each", i64, [ptr]),
                 ("gauss_newton", i64, [ptr]),
                 ("layer", i64, [ptr]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
@@ -544,10 +545,15 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 def series_library(kind: str) -> ctypes.CDLL | None:
     """A model's derivative seen by unknown coils (runtime/series.h)."""
     lib = _module("series", kind, [ctypes.c_void_p] * 5)
-    if (run := getattr(lib, f"mrlang_{kind}_samples", None)) is not None:
+    if (run := getattr(lib, f"mrlang_{kind}_few_samples", None)) is not None:
         run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
         run.restype = ctypes.c_int64
     return lib
+
+
+def repeats_library(kind: str) -> ctypes.CDLL | None:
+    """Balanced trains whose pulses repeat (runtime/repeats.h)."""
+    return _module("repeats", kind, [ctypes.c_void_p])
 
 
 def trains_library() -> ctypes.CDLL | None:

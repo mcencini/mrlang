@@ -781,17 +781,18 @@ A stack of stars with a basis, 64 x 192^2, rank 4, 6 coils, 4 cores
 
 The same on an A40, CG iteration in ms and MiB:
 
-| | 64 x 192^2 | 128 x 256^2 |
-|---|---|---|
-| one 3-D function | 29.3, 288 | 96.0, 1024 |
-| one 2-D function for all slices | 50.1, 504 | 140.0, 1792 |
-| 16 slices at a time | 49.2, 208 | 135.7, 496 |
-| 4 slices at a time | 49.6, 106 | 136.9, 316 |
+| | 64 x 192^2, a launch each | many in one | 128 x 256^2, a launch each | many in one |
+|---|---|---|---|---|
+| one 3-D function | 29.3, 288 | 24.0, 288 | 96.0, 1024 | 81.4, 1024 |
+| one 2-D function for all slices | 50.1, 504 | 20.1, 504 | 140.0, 1792 | 73.0, 1792 |
+| as many slices at a time as fill a kernel (default) | 87.6 | 19.3, 342 | | 69.6, 736 |
+| 16 slices at a time | 49.2, 208 | 19.8, 208 | 135.7, 496 | 69.8, 496 |
+| 4 slices at a time | 49.6, 106 | 20.4, 106 | 136.9, 316 | 72.6, 316 |
 
-The slices need less arithmetic and lost all the same: every slice, coil and
-coefficient was a launch of its own, 3456 a product.  Since then the generated
+The slices need less arithmetic and lost all the same at first: every slice, coil
+and coefficient was a launch of its own, 3456 a product.  Since then the generated
 kernels take many flat images in one launch (`MRLANG_LINES_MANY` in lines.cuh),
-some 70 a product here; not timed yet.
+some 70 a product here, and slices are faster than the volume in less memory.
 
 | whole iteration | ms before | ms after (rule 1) | peak above the data, MiB |
 |---|---|---|---|
