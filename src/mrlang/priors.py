@@ -1071,6 +1071,29 @@ class SmoothPrior(Prior):
     def _by_planes(self, flat, device, energy: bool, gradient: bool):
         return self.net.by_planes(flat, *self._given(), energy, gradient, scale=self.scale, device=device)  # fmt: skip # noqa: E501
 
+    def _bending(self, x, device):
+        """The second derivative at ``x``, as a function of the image it is applied to,
+        on ``device``; None where the network has no such function of its own."""
+        if not hasattr(self.net, "bending"):
+            return None
+        weight, space = plain(self.weight), x.shape[-self.spatial :]
+        on = self._on(x) if self.device is not None else device
+        flat = x.reshape(-1, *space)
+        bend = self.net.bending(flat, *self._given(), scale=self.scale, device=on)
+
+        def bent(p):
+            return bend(p.reshape(-1, *space)).mul_(weight).view(p.shape)
+
+        return bent
+
+    def _along(self, x, direction, device):
+        """The inner product of the gradient at ``x`` and ``direction``, recorded for
+        what is learned alone; for a network with a ``bending``."""
+        on, space = self.device or device, x.shape[-self.spatial :]
+        flat, along = x.reshape(-1, *space), direction.reshape(-1, *space)
+        some = self.net.along(flat, *self._given(), along, scale=self.scale, device=on)
+        return self.weight * some
+
     def _by_autograd(self, part, create_graph=False):
         with torch.enable_grad():
             part = part if part.requires_grad else part.detach().requires_grad_()

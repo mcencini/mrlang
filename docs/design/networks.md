@@ -333,6 +333,19 @@ the gradient's sum needs (`_tape.within`), as the image's do: 919 products in pl
 1777 for 60 steps at 16 x 24 x 20, 13.3 s in place of 29.6, gradients 0.3 % apart at a
 `backward_tol` of 1e-3.
 
+Of what a card holds in that backward pass, two to three images are gone (512 MiB each
+at 256^3, rank 4):
+
+- `WCRR.bending` gives the second derivative times an image as a function of its own.
+  PyTorch's way needed the gradient of the energy first, with the graph around it. The
+  result of the proximal step stays on the host: a few planes of it cross at a time.
+- What the weights, the noise level, the prior's weight and `rho` get follows from one
+  number, the inner product of the energy's gradient and the solution `u` of the linear
+  system. `WCRR.along` adds it up plane by plane and has it as a scalar to be
+  differentiated; the gradient is never there as an image.
+- `u` itself, which a step of conjugate gradients only adds to, waits on the host where
+  the card is short of memory (`_stream.apart`, as in the solvers).
+
 ## Training an unrolled network in a given memory
 
 `mr.Unrolled(block, 8, memory="8G")` lets a training step take that much, beside what

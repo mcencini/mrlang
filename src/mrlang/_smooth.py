@@ -201,23 +201,45 @@ def _implicit(x, normal, b, prior, iters: int) -> torch.Tensor:
     point = x.detach().requires_grad_()
     with torch.enable_grad():
         slope = prior.gradient(point)
-    residual.register_hook(lambda w: _inverse(slope, point, normal, w, iters))
+    bend = _bending(slope, point)
+    residual.register_hook(lambda w: _inverse(bend, normal, w, iters))
     return x - (residual - residual.detach())
 
 
-def _inverse(slope, point, normal, w, iters: int, tol: float = 1e-5):
-    """``(N + d2g)^-1 w`` by conjugate gradients, for the gradient ``slope`` of ``g`` at
-    ``point``.  Its derivative is linear over real numbers only, so the dot products
-    are real.  A network leaves its weights' gradients out here.  In a gradient that is
-    a sum of ever smaller terms, no more digits are taken than are asked for."""
+def _bending(slope, point):
+    """The derivative of ``slope``, a function of ``point``, times an image."""
+
+    def bend(p):
+        return torch.autograd.grad(slope, point, p, retain_graph=True)[0]
+
+    return bend
+
+
+def _more(u, p, alpha: float) -> None:
+    """``u += alpha p``, a part after another where ``u`` waits on the host."""
+    if u.device == p.device:
+        u.add_(p, alpha=alpha)
+        return
+    for into, part in zip(*(t.view(-1).split(_PART) for t in (u, p)), strict=True):
+        new = into.to(p.device, non_blocking=True).add_(part, alpha=alpha)
+        into.copy_(new, non_blocking=True)
+
+
+def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
+    """``(N + d2g)^-1 w`` by conjugate gradients, with the second derivative ``bend`` of
+    ``g``.  That is linear over real numbers only, so the dot products are real.  A
+    network leaves its weights' gradients out here.  In a gradient that is a sum of ever
+    smaller terms, no more digits are taken than are asked for.  The result, which a step
+    only adds to, waits on the host where a card has no room for it."""
     tol = max(tol, _tape._WITHIN.get())
     with torch.no_grad(), images_only():
 
         def apply(p):
-            (h,) = torch.autograd.grad(slope, point, p, retain_graph=True)
-            return h.add_(normal(p))
+            return bend(p).add_(normal(p))
 
-        u, r, p = torch.zeros_like(w), w.clone(), w.clone()
+        away = _stream.apart(w, 4, w.device, [1])
+        u = (_stream.beside(w) if away else torch.empty_like(w)).zero_()
+        r, p = w.clone(), w.clone()
         size = first = _dot(r, r)
         for _ in range(iters):
             if size <= tol**2 * first:
@@ -226,12 +248,13 @@ def _inverse(slope, point, normal, w, iters: int, tol: float = 1e-5):
             along = _dot(p, Ap)
             if along <= 0:  # not convex there
                 break
-            u.add_(p, alpha=size / along)
+            _more(u, p, size / along)
             r.add_(Ap, alpha=-size / along)
             del Ap
             size, last = _dot(r, r), size
             p.mul_(size / last).add_(r)
-        return u
+        del r, p
+        return u if u.device == w.device else _stream.fetched(u, w.device)
 
 
 class _Proximal(torch.autograd.Function):
@@ -252,27 +275,40 @@ class _Proximal(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, w):
         z, *learned = ctx.saved_tensors
-        if ctx.aside is not None:
-            z = _stream.fetched(ctx.aside, ctx.device)
         c, wants = 1.0 / ctx.step, list(ctx.needs_input_grad[3:])
         if not learning():
             wants[1:] = [False] * (len(wants) - 1)
-        point = z.detach().requires_grad_()
-        del z
-        with torch.enable_grad():
-            slope = ctx.prior.gradient(point)
-        # z - v = -step dg(z), of which ``step`` moves the solution.
-        slant = slope.detach() if wants[1] else None
-        slope = torch.autograd.graph.get_gradient_edge(slope)
-        u = _inverse(slope, point, lambda p: p * c, w, ctx.iters)
-        by_step = ctx.like.new_tensor(-c * _dot(u, slant)) if wants[1] else None
-        del slant
         some = [t for t, on in zip(learned, wants[2:], strict=True) if on]
-        made = iter(torch.autograd.grad(slope, some, u) if some else ())
+        there = ctx.aside if z is None else z  # planes of it cross as they are needed
+        made, by_step = (), None
+        # z - v = -step dg(z), of which ``step`` moves the solution.
+        if bend := ctx.prior._bending(there, ctx.device):
+            u = _inverse(bend, lambda p: p * c, w, ctx.iters)
+            if any(wants[1:]):
+                with torch.enable_grad():
+                    value = ctx.prior._along(there, u.detach(), ctx.device)
+                by_step = -c * float(value) if wants[1] else None
+                made = torch.autograd.grad(value, some) if some else ()
+        else:
+            here = _stream.fetched(there, ctx.device) if z is None else z
+            point = here.detach().requires_grad_()
+            with torch.enable_grad():
+                slope = ctx.prior.gradient(point)
+            slant = slope.detach() if wants[1] else None
+            slope = torch.autograd.graph.get_gradient_edge(slope)
+            u = _inverse(_bending(slope, point), lambda p: p * c, w, ctx.iters)
+            by_step = -c * _dot(u, slant) if wants[1] else None
+            made = torch.autograd.grad(slope, some, u) if some else ()
+        made = iter(made)
+        by_step = None if by_step is None else ctx.like.new_tensor(by_step)
         return (
             *(None, None, None, u.mul_(c) if wants[0] else None, by_step),
             *(next(made).neg() if on else None for on in wants[2:]),
         )
+
+
+#: Values that cross at a time to a sum on the host.
+_PART = 1 << 21
 
 
 def _norm(x) -> float:
