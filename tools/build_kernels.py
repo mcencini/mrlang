@@ -696,7 +696,22 @@ def catalog() -> list[mr.LinearOperator]:
                 image = (n,) * ndim
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
+    ops.append(_turned((2, 2, 2)))
     return ops
+
+
+def _turned(shape) -> mr.LinearOperator:
+    """A volume moved and turned (runtime/cuda/lines/turns.cuh): one form for every
+    pose, and for the way back, which is a ramp too."""
+    from mrlang._linop import Ramp
+    from mrlang._rigid import SHEAR_AXES
+
+    moves, T = torch.zeros(5, 3, dtype=torch.float64), None
+    for numbers, axis in zip(moves, SHEAR_AXES, strict=True):
+        F = mr.FFT(shape, axes=(2 - axis,), centred=False)
+        leg = F.H @ Ramp(shape, numbers, 2 - axis) @ F
+        T = leg if T is None else leg @ T
+    return T
 
 
 def model_catalog() -> list[mr.LinearOperator]:

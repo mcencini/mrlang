@@ -1121,13 +1121,12 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
   auto constant = [&](OpBuilder &nb, Location l, double v) -> Value {
     return nb.create<arith::ConstantOp>(l, nb.getF64FloatAttr(v));
   };
-  Value row = b.create<arith::ConstantIndexOp>(loc, op.getRow());
-  const bool each = cast<RankedTensorType>(op.getNumbers().getType()).getRank() == 3;
+  const bool each = cast<RankedTensorType>(op.getNumbers().getType()).getRank() == 2;
   auto numbers = [&](OpBuilder &nb, Location l) {
     SmallVector<Value> out, at;
     if (each)
       at.push_back(nb.create<linalg::IndexOp>(l, rank - 4));
-    at.append({row, Value()});
+    at.push_back(Value());
     for (int64_t i = 0; i < 3; ++i) {
       at.back() = nb.create<arith::ConstantIndexOp>(l, i);
       out.push_back(nb.create<tensor::ExtractOp>(l, op.getNumbers(), at));

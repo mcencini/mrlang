@@ -125,13 +125,11 @@ LogicalResult RampOp::verify() {
   if (rank < 3 || axis < rank - 3 || axis >= rank)
     return emitOpError("needs one of the last three axes of ") << domain << ", not " << axis;
   auto numbers = cast<RankedTensorType>(getNumbers().getType());
-  const int64_t rows = numbers.getRank() - 2;
-  if (rows < 0 || rows > std::min<int64_t>(1, rank - 3) || !numbers.getElementType().isF64() ||
-      (!numbers.isDynamicDim(rows + 1) && numbers.getDimSize(rows + 1) != 3))
-    return emitOpError("needs rows of three f64 (lo, hi, moved), or these for each array of ")
+  const int64_t lead = numbers.getRank() - 1;
+  if (lead < 0 || lead > std::min<int64_t>(1, rank - 3) || !numbers.getElementType().isF64() ||
+      (!numbers.isDynamicDim(lead) && numbers.getDimSize(lead) != 3))
+    return emitOpError("needs three f64 (lo, hi, moved), or these for each array of ")
            << domain << ", not " << numbers;
-  if (getRow() < 0 || (!numbers.isDynamicDim(rows) && getRow() >= numbers.getDimSize(rows)))
-    return emitOpError("has no row ") << getRow() << " in " << numbers;
   return success();
 }
 

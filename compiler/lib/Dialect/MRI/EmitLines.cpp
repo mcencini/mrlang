@@ -1133,13 +1133,15 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
       os << "\tr.w" << p.arg << " = whole.w" << p.arg << " + i * t" << p.arg << "_0;\n";
   os << "\n";
   for (size_t l = 0; l < found.legs.size(); ++l) {
-    os << "\tlegs[" << l << "] = Leg{ " << found.legs[l].axis - (items ? 1 : 0) << ", 0., 0., 0. };\n";
+    if (items) // the one before had its own numbers
+      os << "\tlegs[" << l << "] = Leg{};\n";
+    os << "\tlegs[" << l << "].axis = " << found.legs[l].axis - (items ? 1 : 0) << ";\n";
     for (int i : found.legs[l].ramps) {
       auto ramp = cast<RampOp>(factors[i].op);
       const std::string a = std::to_string(argumentOf(ramp.getNumbers()));
-      const bool each = cast<RankedTensorType>(ramp.getNumbers().getType()).getRank() == 3;
+      const bool each = cast<RankedTensorType>(ramp.getNumbers().getType()).getRank() == 2;
       os << "\tlegs[" << l << "].add((const double*)a" << a << " + o" << a << (each ? " + i * t" + a + "_0" : "")
-         << " + " << ramp.getRow() << " * t" << a << (each ? "_1" : "_0") << ", " << (factors[i].adjoint ? "-1." : "1.")
+         << ", " << (factors[i].adjoint ? "-1." : "1.")
          << ");\n";
     }
   }

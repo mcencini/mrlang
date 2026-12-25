@@ -311,8 +311,8 @@ def main() -> None:
             units = [u for u in units if text in u.read_text()]
         # The planes of places along the readout are a processor's (fold.cuh).
         units = [u for u in units if "fold_planes(" not in u.read_text()]
-        # So far only a processor has the passes of a turned volume.
-        units = [u for u in units if '"turns.cuh"' not in u.read_text()]
+        if args.callbacks or args.dx:  # of our own transform as well
+            units = [u for u in units if '"turns.cuh"' not in u.read_text()]
         if args.callbacks:
             callbacks(out, units, work)
             return
