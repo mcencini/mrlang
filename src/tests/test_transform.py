@@ -112,8 +112,12 @@ int check(unsigned fewest)
 
 			forward(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 
-			for (unsigned j = 0; j < P; j++)
-				want[j] = cscale(want[j], weight(c, (order(l, j) + ((P & 2) ? P / 2 : 0)) % P));
+			for (unsigned j = 0; j < P; j++) {
+
+				const unsigned at = order(l, j) + ((P & 2) ? P / 2 : 0);
+
+				want[j] = cscale(want[j], weight(c, at % P));
+			}
 
 			inverse(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 			off = all = 0;

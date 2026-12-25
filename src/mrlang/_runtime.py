@@ -870,8 +870,14 @@ def _lines_entries(lib):
     lib.mrlang_lines_ends.restype = None
     lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_marked_wait.restype = ctypes.c_int
-    # Blocks are chosen for the passes with our own transform (trial.cu).
-    lib.chooses = hasattr(lib, "mrlang_lines_try")
+    # Blocks are found for the passes with our own transform (climb.h).
+    lib.chooses = hasattr(lib, "mrlang_lines_news")
+    if lib.chooses:
+        lib.mrlang_lines_watch.argtypes = [ctypes.c_ulonglong]
+        lib.mrlang_lines_watch.restype = None
+        both = [ctypes.c_int, ctypes.c_int]
+        lib.mrlang_lines_blocks.argtypes = [ctypes.c_ulonglong, *both]
+        lib.mrlang_lines_blocks_forget.restype = None
     return lib
 
 
@@ -1267,8 +1273,8 @@ def _line_kernel(text: str, plain, libraries=None):
         LINE_CALLS["fused"] += 1
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
-        # Launches it met for the first time on this card: which blocks suit
-        # them is tried once and kept (``_choices.blocks``).
+        # Launches it met for the first time on this card, and blocks it found
+        # to suit them (``_choices.blocks``).
         if lib.chooses:
             from . import _choices
 

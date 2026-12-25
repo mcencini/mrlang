@@ -1,6 +1,6 @@
-"""The blocks of the line kernels, chosen on the card (``_choices.blocks``,
-runtime/cuda/lines/support.cu): the card's own code, a thread for a thread, on
-the CPU."""
+"""The blocks of the line kernels, found on the card while they work
+(``_choices.blocks``, runtime/cuda/lines/climb.h and support.cu): the card's own
+code, a thread for a thread, on the CPU."""
 
 import ctypes
 import json
@@ -87,11 +87,19 @@ def drive(card, kind, rows, length, x, w, forward=True):
     return v
 
 
-def wants(card):
-    what, found = (ctypes.c_int * 4)(), []
-    while card.mrlang_lines_wants(what):
-        found.append(tuple(what))
+def news(card):
+    launch, found = ctypes.c_ulonglong(), []
+    what, us = (ctypes.c_int * 8)(), (ctypes.c_double * 2)()
+    while said := card.mrlang_lines_news(ctypes.byref(launch), what, us):
+        found.append((said, launch.value, *what))
     return found
+
+
+def noted(card):
+    """The one launch that is new."""
+    ((said, launch, *_),) = news(card)
+    assert said == 1
+    return launch
 
 
 @pytest.mark.parametrize("length", [32, 40])
@@ -109,100 +117,143 @@ def test_blocks_do_not_change_the_answer(kind, length, card):
         got = by_rule.view(length, rows)
         near = (got[:, None] - want[None]).abs().amax(-1).amin(1)
         assert near.max() < 1e-4
-    (launch,) = wants(card)
-    assert launch[:2] == (kind, length)
+    ((said, launch, *what),) = news(card)
+    assert said == 1 and what[:4] == [kind, length, many // rows, many]
     for threads, lines in [(32, 1), (64, 4), (96, 2), (128, 8), (256, 16)]:
-        given = 0 if kind == MIXED else lines
-        assert 0 == card.mrlang_lines_blocks(*launch, threads, given)
-        assert torch.equal(drive(card, kind, rows, length, x, w), by_rule)
         side = 3 if kind == MIXED else lines
+        assert 0 == card.mrlang_lines_blocks(launch, threads, side)
+        assert torch.equal(drive(card, kind, rows, length, x, w), by_rule)
         # The table's free places have room beside sixteen lines only where it is added.
         free = length // 16 if side == 16 else 0
         assert ran(card)[:2] == (threads, 8 * (length * (side + 2) + free))
-    assert wants(card) == []
+    assert news(card) == []
 
 
-def test_found_rows_are_no_more_than_places(card):
-    """A row keeps where it starts beside the place of its number."""
-    x, w = torch.randn(40 * 8, dtype=torch.complex64), torch.rand(40 * 8)
-    by_rule = drive(card, INNER, 40, 8, x, w)
-    (launch,) = wants(card)
-    assert 0 == card.mrlang_lines_blocks(*launch, 64, 16)
-    assert torch.equal(drive(card, INNER, 40, 8, x, w), by_rule)
-    assert ran(card)[1] == 8 * 8 * (8 + 2)
+def test_blocks_that_do_not_fit_the_launch_are_not_used(card):
+    """More rows than places, more threads than the kernel takes, lines that shared
+    memory has no room for."""
+    for kind, length, threads, lines in [
+        (INNER, 8, 64, 16),
+        (INNER, 32, 512, 2),  # 384 in cuda_lines.h
+        (STRIDED, 512, 128, 16),  # 72 KiB
+        (MIXED, 32, 64, 4),
+    ]:
+        x = torch.randn(3 * 8 * length, dtype=torch.complex64)
+        w = torch.rand(3 * 8 * length)
+        by_rule, rule = drive(card, kind, 8, length, x, w), ran(card)
+        assert 0 == card.mrlang_lines_blocks(noted(card), threads, lines)
+        assert torch.equal(drive(card, kind, 8, length, x, w), by_rule)
+        assert ran(card) == rule
+    assert card.mrlang_lines_blocks(1, 100, 4) == 1
+    assert card.mrlang_lines_blocks(1, 128, 17) == 1
+    assert card.mrlang_lines_blocks(1, 128, 0) == 1
 
 
-def test_a_block_has_no_more_threads_than_its_kernel_takes(card):
-    x = torch.zeros(4 * 32, dtype=torch.complex64)
-    drive(card, INNER, 4, 32, x, torch.ones(4 * 32))
-    (launch,) = wants(card)
-    assert 0 == card.mrlang_lines_blocks(*launch, 512, 2)
-    drive(card, INNER, 4, 32, x, torch.ones(4 * 32))
-    assert ran(card)[0] == 384  # cuda_lines.h
+COSTS = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_int, ctypes.c_int)
 
 
-def test_what_no_card_takes_is_refused(card):
-    launch = STRIDED, 512, 1, 0
-    assert card.mrlang_lines_blocks(*launch, 100, 4) == 1
-    assert card.mrlang_lines_blocks(*launch, 128, 3) == 1
-    assert card.mrlang_lines_blocks(*launch, 128, 16) == 1  # 72 KiB
-    assert card.mrlang_lines_blocks(*launch, 128, 8) == 0
+@pytest.fixture
+def solve(card):
+    """Launches of one kind, one after another as in a solve, on a card that takes
+    ``us(threads, lines, n)`` for the n-th."""
+
+    def run(us, times=100, rows=40, behind=0):
+        made = []
+
+        def cost(threads, shared):
+            made.append((threads, shared // (8 * 32) - 2))
+            return us(*made[-1], len(made) - 1)
+
+        kept = COSTS(cost)
+        card.card_takes(kept)
+        x, w = torch.randn(rows * 32, dtype=torch.complex64), torch.ones(rows * 32)
+        first = drive(card, STRIDED, rows, 32, x, w)
+        _choices.blocks(card, CARD)
+        for n in range(times):
+            card.card_is_behind(int(n < behind))
+            assert torch.equal(drive(card, STRIDED, rows, 32, x, w), first)
+            _choices.blocks(card, CARD)
+        card.card_takes(COSTS())
+        return made
+
+    yield run
+    card.card_takes(COSTS())
+    card.card_is_behind(0)
 
 
-def test_launches_are_alike_where_every_processor_has_enough(card):
-    card.card_is(1)
-    x, w = torch.zeros(300 * 32, dtype=torch.complex64), torch.ones(300 * 32)
-    for rows in (3, 2, 70, 300):
-        drive(card, STRIDED, rows, 32, x, w)
-    assert wants(card) == [(STRIDED, 32, 1, few) for few in (3, 2, 0)]
+def far(best):
+    """Slower, the further from the blocks ``best``."""
+    return lambda threads, lines, _: (
+        100.0 * (1 + abs(threads - best[0]) / 64) * (1 + abs(lines - best[1]) / 4)
+    )
 
 
-@pytest.mark.parametrize("kind", [STRIDED, INNER, MIXED])
-def test_a_trial_is_of_its_own_launch(kind, card):
-    """It asks for no other."""
-    count = 3 if kind == MIXED else 1
-    for processors, few in [(1, 0), (2, 33), (5, 21)]:
-        card.mrlang_lines_blocks_forget()
-        card.card_is(processors)
-        launch = kind, 32, count, few
-        assert 0 == card.mrlang_lines_blocks(*launch, 64, 0 if count > 1 else 2)
-        assert 0 == card.mrlang_lines_try(*launch)
-        assert ran(card)[0] == 64
-        assert wants(card) == []
-
-
-def choose(card, monkeypatch, best):
-    """``_choices.blocks`` where the blocks ``best`` are twice as fast."""
-    tried = []
-
-    def seconds(run, device, least=0.0, times=3):
-        run()
-        threads, shared, _ = ran(card)
-        tried.append((threads, shared // (8 * 32) - 2))
-        return 1.0 / (1 + sum(a == b for a, b in zip(tried[-1], best, strict=True)))
-
-    monkeypatch.setattr(_choices, "_best", seconds)
-    x, w = torch.zeros(40 * 32, dtype=torch.complex64), torch.ones(40 * 32)
-    drive(card, STRIDED, 40, 32, x, w)
-    _choices.blocks(card, CARD)
-    drive(card, STRIDED, 40, 32, x, w)
-    return tried, ran(card)
-
-
-def test_the_fastest_blocks_are_found_and_remembered(card, monkeypatch, tmp_path):
-    tried, (threads, shared, _) = choose(card, monkeypatch, (192, 4))
-    assert (threads, shared) == (192, 8 * 32 * 6)
-    assert len(tried) == 4 + 8  # the rule and 4, 8, 16 lines; then the threads
+@pytest.mark.parametrize("best", [(256, 4), (64, 8), (384, 4)])
+def test_the_fastest_blocks_are_found_and_remembered(best, card, solve, tmp_path):
+    made = solve(far(best))
+    assert made[-1] == best
+    assert card.card_has_events() == 0
     kept = json.loads((tmp_path / "wisdom.json").read_text())["winners"]
-    assert sorted(e["pick"] for e in kept.values()) == ["0x4", "192x4"]
-    # In a new process: read, not tried again.
+    assert [e["blocks"] for e in kept.values()] == [list(best)]
+    # In a new process: read, not timed again.
     card.mrlang_lines_blocks_forget()
-    again, (threads, *_) = choose(card, monkeypatch, (64, 8))
-    assert again == [] and threads == 192
+    again = solve(far((128, 8)), times=20)
+    assert again[1:] == [best] * 20
+
+
+def test_nothing_waits_for_the_times(card, solve):
+    """While the card is behind, the best so far runs, and is not timed."""
+    made = solve(far((256, 4)), behind=30)
+    rule = made[0]
+    assert made[9:31] == [rule] * 22
+    assert made[-1] == (256, 4)
+
+
+def test_the_rule_stays_where_nothing_is_clearly_faster(card, solve, tmp_path):
+    rules = []
+
+    def us(threads, lines, n):
+        rules.append((threads, lines))
+        return 100.0 if rules[0] == (threads, lines) else 98.0
+
+    made = solve(us)
+    assert made[-1] == made[0]
+    (kept,) = json.loads((tmp_path / "wisdom.json").read_text())["winners"].values()
+    assert kept["blocks"] == [0, 0]
+
+
+def test_what_changes_beside_the_blocks_does_not_choose(solve):
+    """A clock that rises, a neighbour now and then, launches dear by turns."""
+    for beside in (
+        lambda n: 1.0 / (1 + n / 100),
+        lambda n: 3.0 if n % 5 == 0 else 1.0,
+        lambda n: 1.5 if n % 2 else 1.0,
+        lambda n: 1.0 if n % 2 else 1.5,
+    ):
+        made = solve(lambda *of, beside=beside: 100.0 * beside(of[-1]))
+        assert made[-1] == made[0]
+
+
+def test_launches_too_short_to_time_keep_the_rule(solve):
+    made = solve(lambda threads, *_: 5.0 if threads < 200 else 2.0)
+    assert made[-1] == made[0] and len(set(made[12:])) == 1
+
+
+def test_nothing_is_tried_without_wisdom_or_by_hand(card, solve, monkeypatch):
+    monkeypatch.setenv("MRLANG_WISDOM", "0")
+    assert len(set(solve(far((256, 4)), times=20))) == 1
+    card.mrlang_lines_blocks_forget()
+    monkeypatch.setenv("MRLANG_WISDOM", "1")
+    card.mrlang_lines_tune(0, 96)
+    try:
+        assert {threads for threads, _ in solve(far((256, 4)), times=5)} == {96}
+    finally:
+        card.mrlang_lines_tune(0, 0)
+    assert news(card) == []
 
 
 @pytest.mark.parametrize("takes", ["first", "second"])
-def test_the_library_that_ran_is_the_one_tried(takes, monkeypatch):
+def test_the_library_that_ran_is_the_one_heard(takes, monkeypatch):
     """Not the last of all the libraries that are told to forget an event."""
 
     class Library:
@@ -225,32 +276,6 @@ def test_the_library_that_ran_is_the_one_tried(takes, monkeypatch):
     monkeypatch.setattr(_choices, "blocks", lambda lib, _: asked.append(lib))
     _runtime._line_kernel("", None, [first, second])()
     assert asked == [first if takes == "first" else second]
-
-
-def test_the_rule_stays_where_nothing_is_clearly_faster(card, monkeypatch):
-    monkeypatch.setattr(_choices, "_best", lambda run, *_, **__: run() or 1.0)
-    x, w = torch.zeros(40 * 32, dtype=torch.complex64), torch.ones(40 * 32)
-    drive(card, STRIDED, 40, 32, x, w)
-    rule = ran(card)
-    took = iter([1.0, *[0.98] * 30])
-    monkeypatch.setattr(_choices, "_best", lambda run, *_, **__: run() or next(took))
-    _choices.blocks(card, CARD)
-    drive(card, STRIDED, 40, 32, x, w)
-    assert ran(card) == rule
-
-
-def test_nothing_is_tried_without_wisdom_or_by_hand(card, monkeypatch):
-    monkeypatch.setattr(_choices, "_best", None)  # not called
-    monkeypatch.setenv("MRLANG_WISDOM", "0")
-    x, w = torch.zeros(40 * 32, dtype=torch.complex64), torch.ones(40 * 32)
-    drive(card, STRIDED, 40, 32, x, w)
-    _choices.blocks(card, CARD)
-    assert wants(card) == []
-    card.mrlang_lines_blocks_forget()
-    card.mrlang_lines_tune(0, 96)
-    drive(card, STRIDED, 40, 32, x, w)
-    card.mrlang_lines_tune(0, 0)
-    assert ran(card)[0] == 96 and wants(card) == []
 
 
 def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):

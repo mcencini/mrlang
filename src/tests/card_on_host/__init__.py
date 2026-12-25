@@ -73,7 +73,6 @@ def lines(out: pathlib.Path, *units: pathlib.Path) -> ctypes.CDLL:
     built = out / "lines_on_host.so"
     sources = [
         folder / "support.cu",
-        folder / "trial.cu",
         folder / "wavelet.cu",
         *(folder / u.name for u in units),
     ]
