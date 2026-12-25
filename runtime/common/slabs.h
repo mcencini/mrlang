@@ -29,8 +29,9 @@ constexpr int64_t ALL_MADE = 32 << 20;
 
 /// What a factor is, or is the adjoint of.  `Corner`: zeros behind an image, as a
 /// convolution wants them.  `Mixes`: a matrix across the leading axis (the maps of
-/// slices excited together, which take the slices to the coils).
-enum class Kind { Other, Multiply, Transform, Corner, Mixes };
+/// slices excited together, which take the slices to the coils).  `View`: the same
+/// memory under other axes.
+enum class Kind { Other, Multiply, Transform, Corner, Mixes, View };
 
 /// The leading axis after a factor: it does not go slab by slab, or the axis is
 /// gone, or it is there.
@@ -296,13 +297,15 @@ inline std::unique_ptr<Cut> find(const std::vector<Factor> &order) {
     // frequency set before its transform of a single volume): slabs of those save
     // nothing, the transform holds the volume whole.
     if (stop < all && std::all_of(order.begin() + start, order.begin() + stop,
-                                  [](const Factor &f) { return f.in == f.out; }))
+                                  [](const Factor &f) { return f.in == f.out || f.kind == Kind::View; }))
       continue;
     // A matrix across the axis alone (a signal model's before its encoding) holds
     // nothing beside what it reads and writes.
-    if (!any(start, stop) &&
-        std::any_of(order.begin() + start, order.begin() + stop,
-                    [](const Factor &f) { return f.kind == Kind::Mixes; }))
+    if (std::any_of(order.begin() + start, order.begin() + stop,
+                    [](const Factor &f) { return f.kind == Kind::Mixes; }) &&
+        std::all_of(order.begin() + start, order.begin() + stop, [](const Factor &f) {
+          return f.kind == Kind::Mixes || f.kind == Kind::Multiply || f.kind == Kind::View;
+        }))
       continue;
     const int64_t count = present ? order[start].in.at(0) : order[start].out.at(0);
     int begin = start, end = stop;

@@ -620,7 +620,9 @@ def test_segments_of_a_wave_go_a_coil_at_a_time(tmp_path):
     assert (parts - whole).norm() < 1e-6 * whole.norm()
 
 
-@pytest.mark.parametrize("what", ["sets", "basis", "trajectory", "frames", "model"])
+@pytest.mark.parametrize(
+    "what", ["sets", "phase", "basis", "trajectory", "frames", "model"]
+)
 def test_a_matrix_across_the_coils_goes_a_coil_at_a_time(what):
     """Slices excited together have (coils, slices) maps, a matrix that makes
     the coils' axis: a slab of coils is some of its rows, so that this fits
@@ -632,6 +634,10 @@ def test_a_matrix_across_the_coils_goes_a_coil_at_a_time(what):
     maps = cplx(slices, coils, *n)
     if what == "sets":
         A, count = mr.Sense(maps, mask=torch.rand(*n).round(), sets=True), coils
+    elif what == "phase":  # one coil axis from the slices to the samples
+        phase = torch.polar(torch.ones(slices, 8, 1), torch.rand(slices, 8, 1))
+        given = {"mask": torch.rand(*n).round(), "slice_phase": phase}
+        A, count = mr.Sense(maps, **given), coils
     elif what == "basis":
         given = {"mask": torch.rand(frames, *n).round(), "basis": cplx(2, frames)}
         A, count = mr.Sense(maps, sets=True, **given), coils
@@ -648,6 +654,7 @@ def test_a_matrix_across_the_coils_goes_a_coil_at_a_time(what):
     split = _stream.find_split(A.N)
     assert (split.count, split.summed) == (count, True)
     assert len(split.pre) == len(split.post) == int(what == "model")
+    assert _stream.find_split(A.H).count == _stream.find_split(A).count == count
     for op in (A, A.H, A.N):
         x = cplx(*op.ishape)
         whole = op(x)

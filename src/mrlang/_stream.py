@@ -622,7 +622,8 @@ def _described(f: LinearOperator, ways: tuple) -> tuple:
     elif isinstance(g, FFT):
         kind = 2
     else:
-        kind = 3 if getattr(g, "corner", False) else 4 if _across(g) else 0
+        kinds = getattr(g, "corner", False), _across(g), getattr(g, "_view", False)
+        kind = 3 + kinds.index(True) if True in kinds else 0
     after = (-1 if way is None else int(way[0]) for way in ways)
     axes = len(g.axes) if kind == 2 else 0
     return kind, adjoint, tuple(f.ishape), tuple(f.oshape), *after, axes
