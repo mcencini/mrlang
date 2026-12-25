@@ -120,3 +120,26 @@ def test_solves_end_at_their_tolerance(name, places, device, monkeypatch):
     assert systems.count and not systems.open
     assert systems.most <= 2 * plain.most
     assert bool(smooth.count) == energies and not smooth.open
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("way", ["admm", "unrolled", "alone"])
+def test_a_proximal_step_starts_from_the_image(way, device, monkeypatch):
+    """Of ADMM, where the result of an energy's step gets ever closer to it."""
+    N, b = problem(device)
+    prior, how = learned(device), dict(rho=0.5, cg_iters=30, cg_tol=1e-5)
+
+    def solve():
+        if way == "admm":
+            return mr.admm(N, b, prior, iters=30, **how)
+        block = mr.ADMMBlock(prior, **how)
+        # A state with ``z + u`` alone, as in a deep equilibrium network.
+        return mr.Unrolled(block.settled() if way == "alone" else block, 30)(N, b)
+
+    with torch.no_grad():
+        _native.solves(b)
+        near, few = solve(), _native.solves(b)[1]
+        monkeypatch.setattr(_native, "nearby", lambda *_: None)
+        far, many = solve(), _native.solves(b)[1]
+    assert few.count == many.count and 3 * few.steps < 2 * many.steps
+    assert (near - far).norm() < 1e-3 * far.norm()

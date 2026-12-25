@@ -346,7 +346,14 @@ at 256^3, rank 4):
 - `u` itself, which a step of conjugate gradients only adds to, waits on the host where
   the card is short of memory (`_stream.apart`, as in the solvers).
 
-A fourth is gone from the forward pass: the minimizer in C++ adds the energy's gradient
+In ADMM the step starts from the image `x` of that iteration, not from `v = x + u`: the
+two come together, so ever fewer gradients are needed, and `x` is there anyway
+(`_native.starting`). 16 x 24 x 20, weight 0.05: 60 iterations take 267 gradients in place
+of 510, 4 iterations 21 in place of 22, both as far from an exact solution as before
+(2.3e-4 and 2.6e-4). Where the sum is not convex `nmapg` still starts from `v`: it ends
+when its steps are short, and from nearby that was too early (6.5e-3 off for 2.1e-3).
+
+A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
 ## Training an unrolled network in a given memory
@@ -488,6 +495,9 @@ another, so the times are rough:
 | Plug-and-play, WCRR | 80 | 44 / 577 | 0.0208 / 0.0208 | 0.177 / 0.178 | 0.194 / 0.195 |
 | Deep equilibrium, UNet | 150 | 461 / 797 | 0.0545 / 0.0521 | 0.232 / 0.226 | 0.242 / 0.243 |
 | Deep equilibrium, DRUNet | 300 | 376 / 652 | 0.1040 / 0.1014 | 0.314 / 0.310 | 0.324 / 0.323 |
+| Deep equilibrium, WCRR | 10 | 101 / 2387 | 0.0064 / 0.0062 | 0.140 / 0.140 | 0.154 / 0.155 |
+
+The last row has three threads to itself, and the loss of its last two steps.
 
 The deep equilibrium UNet starts as the identity, close to where there is no fixed point
 any more: its loss jumps from 0.07 to 0.4 and back within the first steps both ways, and

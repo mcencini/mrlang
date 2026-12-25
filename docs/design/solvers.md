@@ -250,7 +250,7 @@ images does not find it. The module counts the solves inside others and their st
 (`Solves` in runtime/solvers.h, `_native.solves`): how many, all their steps, the most of
 one, and how many ended at the limit of their steps. `test_solves.py` asks that none does,
 for `cg`, `admm`, unrolled and deep equilibrium networks and their gradients, whole and a
-few places at a time; `bench_whole.py` prints the counts. Over 1300 other tests, the
+few places at a time; `bench_whole.py` prints the counts. Over 1200 other tests, the
 solves that end at their limit were given few steps on purpose, but for one kind: where
 the right side's entries are below about 1e-11, their squares leave the range of float32
 sums on a CPU, and conjugate gradients take all their steps for the last digits.
