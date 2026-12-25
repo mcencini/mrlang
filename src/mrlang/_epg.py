@@ -1084,6 +1084,27 @@ def products(
     sample: ``(n, n, V)``, the products ``conj(v_a) v_b`` summed over the samples
     for ``a <= b``, of the columns ``v = [*(d signal / d wrt), signal, guess
     signal - data]``.  ``data`` is ``(samples, V)``, ``guess`` ``(V,)``."""
+    packed, at = packed_products(tables, tissue, data, guess, wrt=wrt)
+    shape = (len(at), len(at), data.shape[-1])
+    out = torch.zeros(shape, dtype=packed.dtype, device=data.device)
+    for b, kb in enumerate(at):
+        for a, ka in enumerate(at[: b + 1]):
+            low, high = min(ka, kb), max(ka, kb)
+            entry = packed[high * (high + 1) // 2 + low]
+            out[a, b] = entry if ka <= kb else entry.conj()
+    return out
+
+
+def packed_products(
+    tables: Tables,
+    tissue: dict[str, torch.Tensor],
+    data: torch.Tensor,
+    guess: torch.Tensor,
+    *,
+    wrt: tuple[str, ...] = (),
+) -> tuple[torch.Tensor, list[int]]:
+    """The ``products`` as the kernel leaves them, that of its columns ``i <= j`` in
+    row ``j (j + 1) / 2 + i``, and which of its columns each of ``v`` is."""
     device, voxels, kind = data.device, data.shape[-1], simulation_kind(tissue)
     kwrt = fitted(tables, wrt, kind)
     if kwrt is None:
@@ -1097,14 +1118,7 @@ def products(
         fit = (data.resolve_conj(), guess.resolve_conj())
         _launch(tables, tissue, packed, None, kwrt, None, None, None, kind, fit=fit)
     # The kernel's columns: the signal, its derivatives, the misfit.
-    at = [1 + kwrt.index(CODES[n]) for n in wrt] + [0, columns - 1]
-    out = torch.zeros((len(at), len(at), voxels), dtype=packed.dtype, device=device)
-    for b, kb in enumerate(at):
-        for a, ka in enumerate(at[: b + 1]):
-            low, high = min(ka, kb), max(ka, kb)
-            entry = packed[high * (high + 1) // 2 + low]
-            out[a, b] = entry if ka <= kb else entry.conj()
-    return out
+    return packed, [1 + kwrt.index(CODES[n]) for n in wrt] + [0, columns - 1]
 
 
 def _launches(wrt: tuple[str, ...], kind: str):

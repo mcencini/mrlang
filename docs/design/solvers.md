@@ -896,6 +896,34 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
+### Voxel by voxel
+
+`mr.varpro` fits every voxel on its own, with the amplitude in closed form and a damping
+of its own. The model is called for all voxels, whether it is a compiled sequence or
+your own PyTorch code; everything between two calls is one pass over the voxels in C++
+(`runtime/varpro.h`): the best amplitude, the misfit, its gradient and Gauss-Newton
+matrix, whether the step is taken, and the next step from a small linear system. A CPU
+does as many voxels at once as a register has lanes, a card one per thread, from the same
+code. The number of unknowns is fixed at compile time up to three and read at run time up
+to 16.
+
+The gradient needs no loop: at the solution the same normal equations, solved once per
+voxel, give the derivatives by the images and by the start, backward and forward.
+
+Compiled sequences go in parts that hold 8 MiB with their data on a CPU, so that the data
+stay in its cache from one step to the next and the memory does not grow with the volume.
+64³ voxels, 10 steps, four CPU cores, before (the same steps in PyTorch) and now, memory
+beside the data; a gradient by the images is as large as they are (200 and 32 MiB):
+
+| Model | Fit before | Fit now | Gradient before | Gradient now |
+|---|---|---|---|---|
+| Fingerprinting, 100 samples, T1, T2 | 3.7 s, 82 MiB | 2.3 s, 9 MiB | 3.5 s, 290 MiB | 0.6 s, 200 MiB |
+| the same with B1 | 5.1 s, 127 MiB | 3.4 s, under 10 MiB | 4.0 s, 267 MiB | 0.8 s, 203 MiB |
+| PyTorch model, 16 samples, 2 unknowns | 5.0 s, 322 MiB | 1.8 s, 160 MiB | 0.51 s, 376 MiB | 0.16 s, 160 MiB |
+| the same, 3 unknowns | 6.2 s, 508 MiB | 2.3 s, 224 MiB | 1.29 s, 530 MiB | 0.19 s, 224 MiB |
+
+What is left is the model: a PyTorch model's own arrays are most of its memory.
+
 ## Preconditioners
 
 `M = mr.Circulant(A)` is the nearest circulant approximation of `A.N`:

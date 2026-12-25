@@ -8,12 +8,17 @@
 
 #include <cuda_runtime.h>
 
+#ifndef MRLANG_REAL
+#define MRLANG_SINGLE // what there is in single precision only is in this library
+#endif
+
 #include <algorithm>
 #include <numeric>
 
 #include "../adam.h"
 #include "../layers.h"
 #include "../smooth.h"
+#include "../varpro.h"
 
 using namespace mrlang_solvers;
 
@@ -582,6 +587,37 @@ EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(layers(v, *f));
 }
+
+#ifdef MRLANG_SINGLE
+
+/// See varpro.h.
+template <class P> __global__ void k_voxels(P pass, int64_t n) {
+  EACH(i, n) pass(mrlang_varpro::One{i});
+}
+
+namespace {
+
+struct Voxels {
+  cudaStream_t stream;
+  template <class P> void voxels(const P &pass, int64_t n) const {
+    k_voxels<P><<<dim3(unsigned(grid(n))), WIDTH, 0, stream>>>(pass, n);
+  }
+};
+
+} // namespace
+
+EXPORT int64_t mrlang_cuda_varpro(mrlang_varpro::Fit *f, void *, void *stream) {
+  Voxels v{static_cast<cudaStream_t>(stream)};
+  return checked(int64_t(mrlang_varpro::fit(v, *f)));
+}
+
+EXPORT int64_t mrlang_cuda_varpro_along(mrlang_varpro::Implicit *f, int back, void *,
+                                        void *stream) {
+  Voxels v{static_cast<cudaStream_t>(stream)};
+  return checked(int64_t(mrlang_varpro::along(v, *f, back)));
+}
+
+#endif
 
 /// See `mix`.  1: they moved by less than `tol`.
 EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol, void *scalars,
