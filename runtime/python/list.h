@@ -267,6 +267,17 @@ PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool f
   return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
 }
 
+/// (the list that iterates the transpose, which of `saved(needs)` it reads)
+PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after, Flags given) {
+  if (!sized("inputs", needs.size(), step.inputs.size()) ||
+      !sized("inputs", some.size(), step.inputs.size()) ||
+      !sized("outputs", given.size(), step.outputs.size()))
+    return nullptr;
+  auto made = step.adjoint(needs, some, after, given);
+  Ref list = holder(compiled_type, made.list);
+  return list ? tuple(std::move(list), made.wants).release() : nullptr;
+}
+
 /// The passes, to look at: (kind, what, the arrays read, the coefficients, the
 /// arrays written and their shapes) of each
 PyObject *step_passes(const Step &step, std::vector<int> keep, std::vector<double> values) {
@@ -309,6 +320,9 @@ PyMethodDef step_methods[] = {
                                       "outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
+    python<step_adjoint>("adjoint",
+                         "adjoint(needs, some, after, given): the transpose again and again, "
+                         "and what that reads"),
     python<step_passes>("passes", "passes(keep, values): the operations, to look at"),
     {nullptr, nullptr, 0, nullptr}};
 

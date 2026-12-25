@@ -422,9 +422,10 @@ class ADMMBlock(ProximalBlock):
         return self.State(x, b, w, z, u, linear, e, after, fields=v, second=second)
 
     def recorded(self, state: State, tol: float) -> State:
-        # A step of the gradient starts its solve from zero, and has to finish it.
+        # A step of the gradient starts its solve from zero, and has to finish it: as
+        # far as the numbers go, beyond which more steps change nothing.
         a = state.linear
-        tol = min(a.tol, 0.1 * tol)
+        tol = max(min(a.tol, 0.1 * tol), 10 * torch.finfo(state.b.dtype).eps)
         linear = LinearSolve(a.given, max(a.iters, 200), tol, a.precond)
         return dataclasses.replace(state, linear=linear)
 

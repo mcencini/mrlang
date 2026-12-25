@@ -109,21 +109,27 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
-On an A40, `bench/layers.py cuda 192`, eight steps; training is milliseconds and the
-peak on the card beside what was held before:
+On an A40 at 3988886, `bench/layers.py cuda 192`, eight steps; training is milliseconds
+and the peak on the card beside what was held before:
 
 | | PyTorch: forward | training | peak | C++: forward | training | peak |
 |---|---|---|---|---|---|---|
-| 384^2, 8 coils: IST, L1 | 2.6 ms | 6.8 ms | 28 MiB | 2.9 ms | 7.6 ms | 15 MiB |
-| FISTA, L1 | 2.8 | 7.2 | 30 | 3.0 | 8.7 | 16 |
-| ADMM, L1 | 18.5 | 41.7 | 34 | 13.9 | 27.5 | 19 |
-| ADMM, total variation | 20.1 | 48.3 | 51 | 14.3 | 28.3 | 36 |
-| PRIDU, total variation | 3.1 | 9.6 | 48 | 3.4 | 9.2 | 34 |
-| 192^3, 4 coils: IST, L1 | 98.6 | 196 | 1323 | 87.0 | 168 | 702 |
-| FISTA, L1 | 104 | 207 | 1377 | 89.6 | 174 | 810 |
-| ADMM, L1 | 654 | 1145 | 1593 | 466 | 935 | 972 |
-| ADMM, total variation | 778 | 1395 | 3078 | 489 | 992 | 2376 |
-| PRIDU, total variation | 145 | 312 | 2781 | 111 | 238 | 2214 |
+| 384^2, 8 coils: IST, L1 | 2.6 ms | 6.6 ms | 28 MiB | 2.5 ms | 5.0 ms | 15 MiB |
+| FISTA, L1 | 2.7 | 7.1 | 30 | 2.6 | 5.5 | 15 |
+| ADMM, L1 | 18.5 | 41.8 | 31 | 13.6 | 26.7 | 16 |
+| ADMM, total variation | 20.2 | 47.6 | 43 | 13.9 | 27.2 | 28 |
+| ADMM, total generalized variation | 28.7 | 96.9 | 101 | 15.7 | 31.5 | 72 |
+| PRIDU, total variation | 3.1 | 9.2 | 48 | 2.9 | 6.6 | 33 |
+| 192^3, 4 coils: IST, L1 | 75.6 | 153 | 1323 | 62.5 | 158 | 270 |
+| FISTA, L1 | 81.3 | 163 | 1377 | 65.1 | 163 | 324 |
+| ADMM, L1 | 485 | 854 | 1431 | 342 | 715 | 432 |
+| ADMM, total variation | 601 | 1087 | 2538 | 366 | 823 | 972 |
+| ADMM, total generalized variation | 1544 | 6273 | 7452 | 529 | 1401 | 3078 |
+| PRIDU, total variation | 122 | 269 | 2781 | 86.9 | 286 | 1080 |
+
+At 192^3 the images kept for the gradient wait in host memory (`_stream.aside`), which
+is most of the smaller peak and the reason why training IST and PRIDU is no faster there:
+the copies take turns with the kernels.
 
 On 2-D images IST and FISTA were slower in C++, by up to 0.2 ms a step in training:
 every call of a network made its lists again, which took longer than its steps. For
@@ -150,6 +156,18 @@ unformed between iterations, to fuse it with the next shrinkage. On the CPU that
 is 0.3 % of a step at 128^3 with 8 coils and nothing at 256^2; all vector passes
 together are about 6 % of a step there.
 
+### Many steps
+
+Steps whose arrays nobody sees in between are one loop in C++ (`src/mrlang/_turns.py`):
+`mr.Unrolled` without a gradient, `mr.FixedPoint`, `mr.pridu`, and `mr.admm` where an
+infimal convolution makes it run as steps. The steps are described ahead with the
+scalars of each, a momentum or a `rho` that changes; as soon as one is the same as the
+last with the same settings, it stands for all that follow. Steps with the same list of
+operations run as that list again and again, after which its arrays change places. A
+prior or a block in Python keeps them apart. The results are the same numbers, bit by
+bit. 16 x 160 x 160 with 8 coils on four CPU cores: 30 steps of `mr.pridu` 410 to 355 ms,
+until nothing moves 1177 to 416 ms, 20 of ADMM with total variation 370 to 342 ms.
+
 ## Deep equilibrium
 
 `mr.FixedPoint(block)` runs a block until its state stops changing, without
@@ -162,7 +180,9 @@ half as many with ADMM and total variation, for ten more states of memory.
 
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
-gives them up to 200 CG steps and a tolerance ten times below its own.
+gives them up to 200 CG steps and a tolerance ten times below its own, but not below
+what the numbers can hold. Where the step is one list, `v` is iterated in C++ too, as
+the transposed list again and again (`Step::adjoint` in `runtime/common/list.h`).
 
 A prior's random shifts are left out, as there is no fixed point with them.
 
@@ -293,8 +313,8 @@ alone between steps, and the terms `K (q, p)` of the backward pass added up as a
 and a field and formed only where they are read (`joint` in `runtime/common/list.h`), a backward
 step works on 56 images where it had 92 (the nine kept and the gradients given and
 returned included), and that training step takes 2300 to 2400 ms and 546 to 633 MiB
-(before, on the same day, 2533 to 2743 ms and 890 to 937 MiB). The A40 numbers below
-are from before that change.
+(before, on the same day, 2533 to 2743 ms and 890 to 937 MiB). On the A40 it went from
+146 ms and 1000 MiB to 170 ms and 386 MiB, the split's images waiting on the host.
 
 On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free the
 3-D solves take the same time:
@@ -304,8 +324,8 @@ On an A40 at 5fe3a0d, `bench/solves.py` and `bench/layers.py`; with 8 GB free th
 | an iteration, 192^3, 8 coils | 154 ms, 378 MiB | 167 ms, 864 MiB |
 | an iteration, 256^3, 4 coils | 203 ms, 897 MiB | 242 ms, 2049 MiB |
 | an iteration, 512^2, 8 coils | 5.3 ms, 12 MiB | 5.6 ms, 22 MiB |
-| training 8 steps, 96^3, 4 coils | 92 ms, 284 MiB | 146 ms, 1000 MiB |
-| the same, every operation in PyTorch | 140 ms, 350 MiB | 784 ms, 993 MiB |
+| training 8 steps, 96^3, 4 coils, at 3988886 | 91 ms, 224 MiB | 170 ms, 386 MiB |
+| the same, every operation in PyTorch | 141 ms, 318 MiB | 788 ms, 932 MiB |
 
 `mr.pridu` and `mr.PRIDUBlock` take it by the same operations, on the step that all
 their priors share: the field is part of the unknown, as in BART, and both step sizes

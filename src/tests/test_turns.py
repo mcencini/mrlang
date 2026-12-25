@@ -4,7 +4,7 @@ steps one after another, and nothing of the caller's is written into."""
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _turns
+from mrlang import _fixed_point, _tape, _turns
 from test_blocks import problem
 
 P = mr.priors
@@ -79,6 +79,38 @@ def test_a_loop_ends_where_nothing_moves(name, monkeypatch):
     assert loops.found == [(taken, True)] and 5 < taken < 200
     loops.on = False
     assert torch.equal(got, model(A.N, b)) and model.iterations == taken
+
+
+@pytest.mark.parametrize("learned", [False, True])
+@pytest.mark.parametrize("name", ["ist", "admm", "admm, tgv", "admm, infimal", "pridu"])
+def test_the_gradient_of_a_fixed_point_is_one_loop(name, learned, monkeypatch):
+    A, b = problem("cpu", (8, 10, 6))
+    make = BLOCKS[name] if name != "ist" else lambda A, ax: mr.ISTBlock(P.L1(0.01), eigen=True)  # fmt: skip # noqa: E501
+    own, taken = _tape.iterated, []
+
+    def spy(*args):
+        found = None if taken else own(*args)
+        taken.append(found is not None)
+        return found
+
+    monkeypatch.setattr(_fixed_point._tape, "iterated", spy)
+    results = []
+    for _ in range(2):  # in C++, and then not
+        block, image = make(A, (-3, -2, -1)), b.clone().requires_grad_()
+        settings = list(block.parameters()) if learned else []
+        for p in settings:
+            p.requires_grad_()
+        model = mr.FixedPoint(block, 40, 1e-3)
+        model(A.N, image).abs().square().sum().backward()
+        found = [p.grad for p in settings if p.grad is not None]
+        results.append([model.backward_iterations, image.grad, *found])
+    assert taken == [True, False]
+    (count, *got), (want, *all_) = results
+    assert count == want > 1 and len(got) == len(all_)
+    for g, w in zip(got, all_, strict=True):  # of a setting: a small difference
+        assert float((g - w).norm()) <= (1e-2 if w.dim() < 1 else 1e-5) * float(
+            w.norm()
+        )
 
 
 def test_a_prior_in_python_keeps_its_steps_apart(monkeypatch):

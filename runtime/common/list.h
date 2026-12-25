@@ -691,9 +691,11 @@ public:
   /// It writes into the memory of these, but not if it is `tested` whether they
   /// still move.
   Compiled *repeated(const std::vector<int> &state, bool tested) const {
-    Nodes all = nodes;
-    std::vector<Shape> sizes = shapes;
-    std::vector<int> made = outputs;
+    return repeated(nodes, shapes, inputs, outputs, state, tested, whats);
+  }
+  static Compiled *repeated(Nodes all, std::vector<Shape> sizes, std::vector<int> inputs,
+                            std::vector<int> made, const std::vector<int> &state, bool tested,
+                            const std::vector<What> &whats) {
     Flags lent(inputs.size());
     for (std::size_t i = 0; i < inputs.size(); ++i)
       lent[i] = !tested && std::count(state.begin(), state.end(), inputs[i]);
@@ -709,8 +711,8 @@ public:
       sizes.push_back(Shape(sizes[v]));
       all.push_back(sum(made[i], {{{}, v}}));
     }
-    auto *list =
-        new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats, 0);
+    auto *list = new Compiled(std::move(all), std::move(sizes), std::move(inputs), std::move(made),
+                              lent, whats, 0);
     try {
       list->repeat(state, tested);
     } catch (...) {
@@ -734,9 +736,18 @@ public:
   /// and those gradients, of which `lent` lose their values.
   Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh);
 
+  /// The transpose again and again: h <- J^T (g + h), for a step that is at its fixed
+  /// point.  `some` are the inputs of the step that h belongs to, among those that
+  /// `needs` a gradient, and `outputs[after[i]]` is what the step makes of the i-th
+  /// of them.  g belongs to the outputs `given` beside these.  Its inputs are what it
+  /// wants of the step, then g, then h, both in the order of the step's outputs.
+  Backward adjoint(const Flags &needs, const Flags &some, const std::vector<int> &after,
+                   Flags given);
+
 private:
   friend class Transpose;
   using Sum = std::vector<std::pair<int, double>>; // arrays with their factors, sorted
+  std::vector<int> wanted(const Flags &needs, const std::vector<Kept> &held);
   std::map<Flags, std::vector<Kept>> kept;
   std::map<Flags, std::set<Sum>> mixed; // see `Transpose::pair`
 };
@@ -773,9 +784,10 @@ class Transpose {
 
   bool lifted(int v) const { return v < int(lifts.size()) && lifts[v].what != NONE; }
 
+  const bool scalars; // whether the learned scalars get their gradients
   bool moves(const Coefficient &c) const {
-    return std::any_of(c.scalars.begin(), c.scalars.end(),
-                       [&](int k) { return step.learned[k] != NONE; });
+    return scalars && std::any_of(c.scalars.begin(), c.scalars.end(),
+                                  [&](int k) { return step.learned[k] != NONE; });
   }
   int fresh(const Shape &shape) {
     shapes.push_back(Shape(shape));
@@ -895,7 +907,8 @@ public:
   std::vector<int> at;    // their numbers here
   std::vector<int> incoming, outputs, places;
 
-  Transpose(Step &of, const Flags &wanted, const Flags &given) : step(of), needs(wanted) {
+  Transpose(Step &of, const Flags &wanted, const Flags &given, bool learned = true)
+      : step(of), needs(wanted), scalars(learned) {
     const std::size_t arrays = step.shapes.size();
     moving.assign(arrays, 0);
     to.resize(arrays);
@@ -922,7 +935,8 @@ public:
       if (!terms.empty() || !duals.empty())
         operation(*n, std::move(terms), duals);
     }
-    pair();
+    if (scalars)
+      pair();
     for (std::size_t i = 0; i < step.inputs.size(); ++i) {
       const int v = step.inputs[i];
       if (!needs[i])
@@ -1128,23 +1142,73 @@ inline const std::vector<Kept> &Step::saved(const Flags &needs) {
   return known->second;
 }
 
-inline Step::Backward Step::backward(const Flags &needs, const Flags &given, const Flags &lent,
-                                     bool fresh) {
+/// Where these are in `saved(needs)`.
+inline std::vector<int> Step::wanted(const Flags &needs, const std::vector<Kept> &held) {
   const std::vector<Kept> &all = saved(needs);
-  Transpose t(*this, needs, given);
-  Backward out{nullptr, {}, t.places};
-  for (const Kept &k : t.held) {
+  std::vector<int> out;
+  for (const Kept &k : held) {
     const auto at = std::find(all.begin(), all.end(), k);
     if (at == all.end())
       throw std::logic_error("a gradient reads what its step did not keep");
-    out.wants.push_back(int(at - all.begin()));
+    out.push_back(int(at - all.begin()));
   }
+  return out;
+}
+
+inline Step::Backward Step::backward(const Flags &needs, const Flags &given, const Flags &lent,
+                                     bool fresh) {
+  saved(needs); // first, as it decides which sums are kept
+  Transpose t(*this, needs, given);
+  Backward out{nullptr, wanted(needs, t.held), t.places};
   std::vector<int> from = t.at;
   from.insert(from.end(), t.incoming.begin(), t.incoming.end());
   Flags own(t.held.size(), fresh);
   own.insert(own.end(), lent.begin(), lent.end());
   out.list = new Compiled(std::move(t.nodes), std::move(t.shapes), std::move(from),
                           std::move(t.outputs), own, whats, count);
+  return out;
+}
+
+inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
+                                    const std::vector<int> &after, Flags given) {
+  given.resize(outputs.size());
+  Flags again(outputs.size());
+  for (int i : after)
+    given.at(i) = again.at(i) = 1;
+  Transpose t(*this, some, given, false);
+  Backward out{nullptr, wanted(needs, t.held), t.places};
+  if (after.size() != t.places.size() || std::count(t.places.begin(), t.places.end(), int(NONE)))
+    throw std::invalid_argument("not every array has a gradient of its own");
+  std::vector<int> from = t.at, g, h;
+  std::vector<int> place(outputs.size(), NONE); // by output: which of h it is
+  Nodes all;
+  for (std::size_t i = 0, k = 0; i < outputs.size(); ++i) {
+    if (!given[i])
+      continue;
+    const int v = t.incoming[k++];
+    auto like = [&](std::vector<int> &of) {
+      of.push_back(int(t.shapes.size()));
+      t.shapes.push_back(Shape(t.shapes[v]));
+      return of.back();
+    };
+    Terms both{{{}, like(g)}};
+    if (again[i]) {
+      place[i] = int(h.size());
+      both.push_back({{}, like(h)});
+    }
+    all.push_back(sum(v, std::move(both)));
+  }
+  all.insert(all.end(), t.nodes.begin(), t.nodes.end());
+  from.insert(from.end(), g.begin(), g.end());
+  from.insert(from.end(), h.begin(), h.end());
+  // By input of the step: its gradient, and where that goes in again
+  std::vector<int> made, state;
+  for (std::size_t i = 0; i < after.size(); ++i) {
+    made.push_back(t.outputs[t.places[i]]);
+    state.push_back(h[place[after[i]]]);
+  }
+  out.list = repeated(std::move(all), std::move(t.shapes), std::move(from), std::move(made), state,
+                      true, whats);
   return out;
 }
 

@@ -720,14 +720,7 @@ class _Step(torch.autograd.Function):
         if len({id(g) for g in grads if g is not None}) < len(spent):
             spent = ()
         grads = [g.resolve_conj().contiguous() for g in grads if g is not None]
-        saved = [
-            (
-                t
-                if away is None
-                else away.to(ctx.plan.device, non_blocking=True, copy=True)
-            )
-            for t, away in zip(ctx.saved_tensors, ctx.aside, strict=True)
-        ]
+        saved = _back(ctx)
         numbers, made = ctx.plan.backward(
             ctx.needs, given, ctx.values, saved, grads, spent, None not in ctx.aside
         )
@@ -738,6 +731,76 @@ class _Step(torch.autograd.Function):
         made = iter(made)
         made = [next(made) if n else None for n in ctx.needs]
         return None, None, None, None, None, numbers, *made
+
+
+def _back(node) -> list[torch.Tensor]:
+    """What a step kept, where it runs."""
+    device = node.plan.device
+    return [
+        t if away is None else away.to(device, non_blocking=True, copy=True)
+        for t, away in zip(node.saved_tensors, node.aside, strict=True)
+    ]
+
+
+def iterated(made, begin, source, grads, start, iters: int, tol: float):
+    """The gradients ``h`` of the arrays ``begin`` of a step that made ``made`` of
+    them, after ``h = J^T (g + h)`` until they move by less than ``tol``, and how often
+    that was: in C++, from the values ``start``.  A gradient ``g`` can be None, and so
+    can ``start`` for an array that takes no part.  None where the step is not one list,
+    or memory is short."""
+    moving = [i for i, h in enumerate(start) if h is not None]
+    # An image is given a gradient, but is itself only where the next solve starts.
+    given = [
+        i
+        for i, t in enumerate(made)
+        if i in moving or (grads[i] is not None and t.requires_grad)
+    ]
+    nodes = {made[i].grad_fn for i in given}
+    node = nodes.pop() if len(nodes) == 1 else None
+    if not isinstance(getattr(node, "plan", None), Plan):
+        return None
+    first, plan = begin[0].grad_fn, node.plan
+    # By input of the list: which of ``begin`` it is.
+    inputs = [
+        at if f is first and at in moving else None
+        for f, at in node.next_functions[-len(node.needs) :]
+    ]
+    if sorted(i for i in inputs if i is not None) != moving:
+        return None
+    for (f, _), i in zip(node.next_functions[-len(node.needs) :], inputs, strict=True):
+        # What else has a gradient is learned or the data's, given as ``source``: not
+        # what a network made of the arrays on the way.
+        if i is None and f not in (None, first, source) and not hasattr(f, "variable"):
+            return None
+    after = tuple(made[i].output_nr for i in inputs if i is not None)
+    given.sort(key=lambda i: made[i].output_nr)
+    order = [i for i in given if i in moving]
+    outputs = {made[i].output_nr for i in given}
+    if len(outputs) != len(given):
+        return None
+    outputs = tuple(i in outputs for i in range(plan.outputs))
+    how = node.needs, tuple(i is not None for i in inputs), after, outputs
+    if how not in plan._repeated:
+        try:
+            run, wants = plan.step.adjoint(*how)
+        except RuntimeError:  # a gradient that is zero, or a plain copy
+            return None
+        plan._repeated[how] = Compiled(plan, run), wants
+    run, wants = plan._repeated[how]
+    saved = _back(node)
+    inputs = [saved[k] for k in wants]
+    inputs += [
+        torch.zeros_like(made[i]) if grads[i] is None else grads[i] for i in given
+    ]
+    inputs += [start[i].clone(memory_format=torch.contiguous_format) for i in order]
+    state = range(len(inputs) - len(order), len(inputs))
+    found = run.repeat(inputs, state, [node.values], iters, tol)
+    if found is None:
+        return None
+    out: list = [None] * len(start)
+    for i, h in zip(order, found[0], strict=True):
+        out[i] = h
+    return out, found[1]
 
 
 class Plan:
@@ -796,7 +859,9 @@ class Plan:
         if tested not in self._repeated:
             made = self.step.repeated(tuple(range(len(state))), tested)
             self._repeated[tested] = Compiled(self, made)
-        return self._repeated[tested].repeat(state, constants, values, count, still)
+        inputs = *state, *constants
+        some = range(len(state))
+        return self._repeated[tested].repeat(inputs, some, values, count, still)
 
     def backward(self, needs, given, values, saved, grads, spent=(), fresh=False):
         """The gradients of the learned scalars and of the inputs.  ``fresh``:
@@ -938,8 +1003,9 @@ class Compiled:
             finally:
                 pool.buffers, pool.error = empty, None
 
-    def repeat(self, state, constants, values, count, still):
-        """See ``Plan.repeat``."""
+    def repeat(self, inputs, state, values, count: int, still: float):
+        """See ``Plan.repeat``: the ``inputs`` of the list, of which those numbered
+        ``state`` are the last turn's arrays."""
         sizes = [math.prod(self.cells[self.inputs[k]]) for k in self.idle]
         sizes = [size / max(self.like.numel(), 1) for size in sizes]
         if sizes and _stream.apart(self.like, self.vectors, self.device, sizes):
@@ -947,13 +1013,13 @@ class Compiled:
         with self._one:
             self._set(values[0])
             self.list.turns(tuple(values), count, still)
-            given = dict(zip(self.inputs, (*state, *constants), strict=True))
+            given = dict(zip(self.inputs, inputs, strict=True))
             pool = self.pool
             with self._arrays(given):
                 pool.moves = len(self.cells)
                 try:
                     _native._launch("layer", pool, self.layer)
-                    made = [pool.at(i) for i in self.inputs[: len(state)]]
+                    made = [pool.at(self.inputs[k]) for k in state]
                 finally:
                     pool.moves = 0
             return made, self.list.done()
