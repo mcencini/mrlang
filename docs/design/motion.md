@@ -172,16 +172,20 @@ NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
 | 12 | mrlang, turned about all axes | 30.4 ms, 131 MiB | 16.6 ms, 687 MiB | 21.5 ms, 210 MiB |
 | 32 | bartorch | 51.2 ms, 366 MiB | 49.7 ms, 3976 MiB | 38.1 ms, 732 MiB |
 | 32 | mrlang | 44.6 ms, 131 MiB | 26.7 ms, 1831 MiB | 38.5 ms, 340 MiB |
-| 12 | mrlang, kernels of 24 | 20.5 ms, 131 MiB | 16.3 ms, 687 MiB | 24.0 ms, 209 MiB |
-| 32 | mrlang, kernels of 24 | 30.4 ms, 131 MiB | 35.1 ms, 1831 MiB | 53.9 ms, 340 MiB |
+| 12 | mrlang, kernels of 24 | 20.5 ms, 131 MiB | 11.5 ms, 687 MiB | 16.9 ms, 262 MiB |
+| 32 | mrlang, kernels of 24 | 30.4 ms, 131 MiB | 20.7 ms, 1831 MiB | 33.2 ms, 392 MiB |
 | 12 | mrlang, coils move | 47.7 ms, 52 MiB | 41.8 ms, 685 MiB | 73.3 ms, 110 MiB |
 
 - A nod turns about one axis only, and mrlang leaves out the shears that do nothing.
   bartorch does not, which is why the rows turned about all axes are there.
 - Full maps, not counted above, are 628 MiB for 12 coils and 1674 MiB for 32. Kernels of 24
   are 1.3 and 3.4 MiB. The normal is faster with them, because the image's spectrum along y
-  is made once for all coils; the adjoint is slower, and slower than bartorch's with
-  full maps.
+  is made once for all coils. Encoding and adjoint work in one and a half volumes there, and
+  so do random lines with full maps; with half a volume the coils waited for one another
+  (32 coils: 35.1 ms and 53.9 with 340 MiB). Random lines, 32 coils, full maps: 195 ms to 154
+  and 188 to 146 for 24 MiB more; with kernels and four volumes 800 to 179 and 286 to 193.
+  Regular lines with full maps gain at most 6 % and keep half a volume
+  (`src/tests/bench_motion_room.py`).
 - With 8 GB free on the card times and memory are the same.
 - These times are for lines on a lattice, 27 rows a shot. Up to 32 rows come from one pass
   over the maps. Lines without order can need every row, and then the transform goes in two
@@ -236,6 +240,36 @@ Motion costs its passes in every normal operator and next to no memory. What it 
 away: with poses, no axis is alike for all lines, so that a solve cannot be taken apart into
 places along the readout as in `_places.py`.
 
+On an A40, `bench_motion_solves.py --device cuda`: 12 coils, 32 x 432 x 496 (an image is 52
+MiB), three fifths of the lines at random, 8 iterations:
+
+| | at rest | known poses | poses learned too |
+|---|---|---|---|
+| conjugate gradients | 0.54 s, 419 MiB | 0.62 s, 419 MiB | |
+| FISTA, l1 | 0.53 s, 366 MiB | 0.62 s, 366 MiB | |
+| FISTA, wavelets | 0.54 s, 378 MiB | 0.63 s, 378 MiB | |
+| FISTA, low rank | 0.57 s, 366 MiB | 0.65 s, 366 MiB | |
+| ADMM, total variation | 2.71 s, 497 MiB | 3.11 s, 497 MiB | |
+| ADMM, low rank | 1.80 s, 523 MiB | 2.15 s, 523 MiB | |
+| unrolled proximal gradient and its gradient | 1.01 s, 575 MiB | 1.17 s, 575 MiB | 2.32 s, 1046 MiB |
+| unrolled ADMM, total variation | 5.97 s, 1360 MiB | 6.83 s, 1360 MiB | 10.01 s, 1517 MiB |
+| unrolled ADMM, a small network | 6.62 s, 666 MiB | 7.33 s, 666 MiB | 10.83 s, 1107 MiB |
+
+The same volume from 8 shots of spokes (`--radial 8`), 8192 spokes in all:
+
+| | at rest | known poses | poses learned too |
+|---|---|---|---|
+| FISTA, wavelets, coils stay | 2.79 s, 426 MiB | 3.00 s, 426 MiB | |
+| unrolled proximal gradient, coils stay | 5.44 s, 623 MiB | 5.83 s, 623 MiB | 10.59 s, 1094 MiB |
+| FISTA, wavelets, coils move | 0.65 s, 169 MiB | 0.64 s, 169 MiB | |
+| unrolled proximal gradient, coils move | 1.16 s, 340 MiB | 1.16 s, 340 MiB | 3.32 s, 17380 MiB |
+| unrolled ADMM, total variation, coils move | 6.55 s, 1073 MiB | 6.52 s, 1073 MiB | 10.77 s, 17301 MiB |
+| unrolled ADMM, a small network, coils move | 8.56 s, 608 MiB | 8.50 s, 608 MiB | 12.76 s, 17309 MiB |
+
+The 17 GB were a mistake: the gradient kept the samples of all coils in every iteration, as
+the normal operator was written out as `A^H A`. Repaired and to be measured again; on four
+cores the same case at a quarter of the size went from 7.1 s and 1173 MiB to 0.7 s and 244.
+
 The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M T` with only
 `T` posed, so `Re <dN x, g> = Re <dT x, M T g> + Re <dT g, M T x>`, each with two volumes.
 Before, a normal operator with poses to learn went through all lines and kept them for the
@@ -245,7 +279,10 @@ With coils that move, the poses are in the positions of a NUFFT. There `Re <N x,
 `sum_c conj((A x)_c) (A g)_c` over the samples, one smooth function of k: the spectrum of the
 correlation of the coils' images, on a grid of twice the size. Its derivative by the positions
 is three transforms onto the samples, however many coils there are; where that grid does not fit
-an eighth of the free memory or there is a basis, it goes a coil at a time. Three unrolled steps
+an eighth of the free memory or there is a basis, it goes a coil at a time. The 3776 MiB above
+were this grid. The function is real, so half of the grid says it all, and its spectrum is now made
+in eight shifted grids of the image's size: 16 x 216 x 248 with 6 coils on four cores went from
+0.70 s and 268 MiB to 0.55 and 112. Three unrolled steps
 and their gradient, 10 x 144 x 165, 8 coils, 8 shots of 1024 spokes: 7.5 to 1.1 s.
 
 In FISTA, ADMM and unrolled steps with spokes, motion adds no memory in either frame

@@ -86,6 +86,34 @@ def test_fista_takes_the_same_steps(both, size, rank, axis, prior):
     _close(*both(run, size), 2e-6)
 
 
+@pytest.mark.parametrize("solver", ["cg", "fista", "admm"])
+@pytest.mark.parametrize("dtype", [torch.complex128, torch.float32, torch.float64])
+@pytest.mark.parametrize("rank", [0, 2])
+def test_maps_of_another_type(both, rank, dtype, solver):
+    """Maps in double precision, or real, which C++ does not copy itself."""
+    E, _, inside, _ = _problem(rank)
+    given = E._factors()[-1].weights
+    maps = given.reshape(len(given), *E.ishape[-3:])
+    maps = (maps if dtype.is_complex else maps.abs()).to(dtype)
+    g = torch.Generator().manual_seed(3)
+    mask = (torch.rand(*((5,) if rank else ()), 1, 16, 20, generator=g) < 0.6).float()
+    basis = torch.linalg.qr(torch.randn(5, 2, generator=g))[0].T.contiguous()
+    A = mr.Sense(maps, mask=mask, basis=basis if rank else None)
+    try:
+        b = A.H(A(cplx(*A.ishape, seed=5)))
+        A.N(b)
+    except mr.MissingKernel:
+        pytest.skip("kernels for these maps are not shipped (MRLANG_JIT=1)")
+    run = {
+        "cg": lambda: mr.cg(A.N, b, iters=60),
+        "fista": lambda: mr.fista(A.N, b, P.L2(0.1), step=0.05, iters=8),
+        "admm": lambda: mr.admm(A.N, b, [P.L2(0.1)], rho=1.0, iters=5, cg_iters=40),
+    }[solver]
+    whole, parts = both(run, 3)
+    assert rel(A.N(parts), A.N(whole)) < 1e-3
+    assert solver != "fista" or rel(parts, whole) < 1e-5
+
+
 def test_the_step_is_that_of_the_whole_volume(both):
     E, b, flat, _ = _problem()
     _close(*both(lambda: mr.fista(E.N, b, P.L1(0.05), iters=150), 3), 1e-4)

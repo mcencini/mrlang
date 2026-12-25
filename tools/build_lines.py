@@ -84,7 +84,7 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     for unit in emitted(work):
         corner = "{corner}" in unit.with_suffix(".mlir").read_text()
         text = unit.read_text()
-        fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns"))
+        fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns", "made"))
         if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)
         else:

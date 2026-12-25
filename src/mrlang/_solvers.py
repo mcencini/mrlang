@@ -40,6 +40,8 @@ from ._autograd import (
 )
 from ._field import Strained
 from ._linop import LinearOperator, real_images
+from ._real import Pairs, in_complex, is_real
+from ._runtime import solver_library
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
 
@@ -281,6 +283,16 @@ def _cg(
     # x, r, p and q, and z.
     vectors = 4 + _stream.to_come(b, normal)
     args = (normal, b, lam, x0, iters, tol, check, precond)
+    if is_real(b) and solver_library(device.type, b.dtype == torch.float64):
+        if isinstance(normal, LinearOperator):  # the solution is complex
+            x0 = None if x0 is None else x0 + 0j
+            return _cg(normal, b + 0j, *(lam, x0, iters, tol, check, precond, device))
+        if precond is None:
+            pairs = Pairs(b)
+            given = pairs.function(normal), pairs.join(b), lam
+            start = None if x0 is None else pairs.join(x0)
+            x = _cg(*given, start, iters, tol, check, None, device)
+            return pairs.split(x)
     if _native.library(b, device) is None:
         with _stream.reserve(b, vectors, device):
             if device == b.device:
@@ -370,9 +382,16 @@ def max_eig(
     ``estimate_maxeigenval``) it stays below, but 12 products come closer
     than 30 of that (at most 1.4 % below against 3.7 % over Cartesian, radial
     and subspace encodings)."""
+    if is_real(like) and isinstance(normal, LinearOperator):
+        like = like + 0j  # what it makes of a real image may be complex
     r = _native.noise(like, seed)
     normal = _fitted(normal, like)
     with _stream.reserve(like, 4), torch.no_grad():
+        if is_real(like):
+            pairs = Pairs(like)
+            few = pairs.join(r)
+            if _native.library(few) is not None:
+                return _native.lanczos(pairs.function(normal), few, iters)
         if _native.library(like) is not None:
             return _native.lanczos(normal, r, iters)
         r = normal(r).contiguous()  # nothing that the operator takes to zero
@@ -454,6 +473,7 @@ def _check_untransformed(prior, shape) -> None:
 
 
 @apart
+@in_complex
 @_in_turns
 def fista(
     normal: Operator,
@@ -740,6 +760,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
 
 
 @apart
+@in_complex
 @_in_turns
 def admm(
     normal: Operator,
