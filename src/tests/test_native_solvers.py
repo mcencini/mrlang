@@ -10,7 +10,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _native, _solvers, _stream
+from mrlang import _each, _native, _solvers, _stream
 from mrlang._native import Pool, Program
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, cplx, matrix, rel
@@ -971,6 +971,30 @@ def test_steps_after_the_solution_leave_it(way, wide):
         assert rel(x, want) < (1e-12 if wide else 2e-6)
 
 
+@pytest.mark.parametrize("way", ["cpp", "python"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_planes_without_data_stay_empty(device, way, monkeypatch):
+    """Of planes solved a few at a time some hold the rounding of the others only.
+    That is no system to be solved to a residual of its own."""
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    if way == "python":
+        monkeypatch.setattr(_each, "solve", lambda *_: None)
+    n = 48
+    at = torch.linspace(-1, 1, n)
+    image = (at[:, None, None] ** 2 + at[:, None] ** 2 + at**2 < 0.7).to(
+        torch.complex64
+    )
+    maps = torch.stack([0.5 + 0.15 * torch.cos(at * c) for c in range(1, 5)])
+    maps = maps[..., None, None].expand(4, n, n, n).to(torch.complex64).contiguous()
+    g = torch.Generator().manual_seed(1)
+    mask = (torch.rand(n, n, generator=g) < 0.5).float().expand(n, n, n).contiguous()
+    A = mr.Sense(maps.to(device), mask=mask.to(device))
+    b = A.H(A(image.to(device)))
+    for iters in (12, 30):
+        off = float(rel(A.N(mr.cg(A.N, b, iters=iters, tol=0.0)), b))
+        assert off < 1e-5
+
+
 @pytest.mark.parametrize("name", ["TV", "TGV", "wavelet", "low rank"])
 def test_a_rho_that_fits(name):
     """No unit counts, and one that is thirty times too small or too large is later."""
@@ -1050,7 +1074,7 @@ def test_several_priors_where_one_is_taken():
     b, pair = torch.ones(4, 4, dtype=torch.complex64), [mr.priors.L1(0.1)] * 2
     calls = [mr.ISTBlock, mr.FISTABlock, lambda p: mr.fista(lambda v: v, b, p)]
     for call in (*calls, lambda p: mr.IRGNMBlock(prior=p)):
-        with pytest.raises(TypeError, match="takes one prior: for several use"):
+        with pytest.raises(TypeError, match=r"mr\.priors\.Average"):
             call(pair)
 
 

@@ -233,3 +233,23 @@ def test_moved_and_steady():
     steady = prior._steady()
     turned = steady.moved((2, 0, 1)).prox(v.permute(2, 0, 1).contiguous(), 0.5)
     assert torch.allclose(turned.permute(1, 2, 0), steady.prox(v, 0.5), atol=1e-6)
+
+
+@compiled
+@pytest.mark.parametrize("name", ["CLEAR", "four"])
+@pytest.mark.parametrize("search", [False, True])
+def test_in_gauss_newton(name, search):
+    """On some of the maps, with constraints on others; nothing of it is called back."""
+    M = mr.LookLocker(torch.linspace(0.1, 3, 5), (24, 20))
+    size = torch.tensor([0.2, 1.0, 1.4])[:, None, None]
+    y = M(size * (1 + 0.3 * noise(*SHAPE).real) + 0j)
+    x0 = size.expand(SHAPE) + 0j
+
+    def solve(kind):
+        prior = P.Successive(kind(*several(name)), P.RealAbove(1e-3))
+        how = {"cg_iters": 10, "alpha_min": 1e-3, "search": search}
+        return mr.irgnm(M, y, x0, iters=4, prior=prior, **how)
+
+    x = solve(P.Average)
+    assert torch.allclose(x, solve(CalledBack), atol=2e-4)
+    assert float((x - x0).norm() / x0.norm()) > 0.05
