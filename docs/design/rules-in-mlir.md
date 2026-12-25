@@ -243,12 +243,21 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
    answer with them are sums over the same loops; `mri.ramp` has no such form.
 6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
-   when its blocks run on a processor, compiled by nvcc, not timed on a card yet: the
-   plain kernel, which the first call tries beside it, read the three numbers of a shear
-   on the host and ended the process there. Corrected (`emitRamp` in `LowerToLinalg.cpp`).
-   By hand an A40 takes 2.8 ms and 52 MiB for a rotation, 30.4 and 131 for the normal of three
-   shots with 12 coils (67.6 and 243 with random lines), 51.0 and 131 with 32 (152.1 and
-   243). It leaves
+   when its blocks run on a processor, and on an A40 within 0.4 ms of the handmade one:
+
+   | 32 x 432 x 496, ms / MiB | By hand | Generated |
+   | --- | --- | --- |
+   | rotation | 2.8 / 52 | 3.2 / 52 |
+   | rotation and maps, 12 and 32 coils | 6.3 / 680, 12.1 / 1726 | 6.7 / 680, 12.5 / 1726 |
+   | its adjoint | 10.6 / 105, 24.0 / 105 | 11.0 / 105, 24.4 / 105 |
+   | three shots, random lines | 67.9 / 243, 152.1 / 243 | **61.4 / 157, 131.9 / 157** |
+   | three shots, regular lines | **30.4 / 131, 51.0 / 131** | 50.9 / 209, 104.9 / 209 |
+
+   The answers agree to 8e-7. So what is left on a card is the encoding of regular lines:
+   without the rotations a shot takes about 4.5 ms by hand and 10.6 by `fold_normal` with
+   12 coils, 11 and 28.6 with 32. (The plain kernel, which the first call tries beside the
+   other, read the three numbers of a shear on the host and ended the process; corrected,
+   `emitRamp` in `LowerToLinalg.cpp`.) The kernel of rotations leaves
    lengths its transform does not take, odd ones among them, to the plain kernel, and
    launches a batch volume by volume, where many small ones should go together
    (`MRLANG_LINES_MANY`).

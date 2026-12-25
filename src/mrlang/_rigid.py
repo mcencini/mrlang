@@ -779,8 +779,22 @@ class _ShotLines(LinearOperator):
 
     def _room(self, t: dict, way: int) -> int:
         """What a card's kernels hold between them: half a volume, or what one
-        coil takes at least."""
-        return max(self._least(t, way), math.prod(self.grid) // 2)
+        coil takes at least.
+
+        There or back, coils or partitions wait for one another with that where a
+        pass has a half way: with maps as kernels, or more rows than one pass makes.
+        An A40, 32 x 432 x 496, 32 coils, from half a volume to one and a half
+        (bench_motion_room.py): adjoint with kernels 53.2 ms and 340 MiB to 33.2 and
+        392, random lines 188 and 1507 to 146 and 1531; the encoding, whose answer is
+        larger than that, 35 ms to 21 and 195 to 154.  With both, 800 ms to 179 with
+        four volumes.  Not where that is more than an eighth of what is free."""
+        size, many = math.prod(self.grid), t["residue"].numel() > 32  # ROWS, rigid.cu
+        halves = 1
+        if way != NORMAL and (many or self.kernels[0] is not None):
+            halves = 8 if many and self.kernels[0] is not None else 3
+            if 8 * halves * size // 2 > available(self.maps.device) // 8:
+                halves = 1
+        return max(self._least(t, way), halves * size // 2)
 
     def _least(self, t: dict, way: int) -> int:
         nz, ny, nx = self.grid
