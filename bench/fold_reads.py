@@ -21,7 +21,8 @@ several forms, to see whether the reading is to blame:
 
 It is not.  A40, 12 and 32 coils: the form that `in_three_any` has takes 1.25 and
 3.19 ms there, 1.27 and 3.42 back, 87 to 93 % of the speed of reading the maps in a
-row, and none of the others is more than 4 % faster.  So 4.7 of the 7.2 ms are spent elsewhere:
+row, and none of the others is more than 4 % faster.  So 4.7 of the 7.2 ms
+are spent elsewhere:
 ``--whole`` lists the time of every kernel in the real normal operator.
 
 An experiment; not part of the package.  The kernels are compiled here by NVRTC, which
