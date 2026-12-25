@@ -232,6 +232,7 @@ class Lines:
             return None
         runs, weights, steps = (v.to(self.device) for v in made)
         N = echoes_normal(self.maps, self.field, runs, weights, steps, folds)
+        N._whole = True  # its kernel walks the coils itself, with none of their volumes
         if _runtime.jit_enabled() or _runtime.has_kernel(N, self.device)[0]:
             return N
         return None
@@ -683,13 +684,17 @@ class LineTimesNormal(LinearOperator):
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         own = self.own
         frames = x.to(own.device).view(-1, own.nz, own.ny, own.nx)
-        got = torch.empty_like(frames)
         N = own.in_one()
         if N is not None:
-            for image, into in zip(frames, got, strict=True):
-                into.copy_(N(image.contiguous()))
-            got = got.view(self.oshape)
-            return got.to(x.device) if out is None else out.copy_(got)
+            from ._apply import _run
+
+            into = torch.empty_like(frames) if out is None else out.view(frames.shape)
+            for image, to in zip(frames, into, strict=True):
+                done = _run(N, image, to if to.data_ptr() != image.data_ptr() else None)
+                if done.data_ptr() != to.data_ptr():
+                    to.copy_(done)
+            return into.view(self.oshape).to(x.device) if out is None else out
+        got = torch.empty_like(frames)
         if own.blocks is not None and own.compiled():
             for few, places, where in own.pieces():
                 tables = _Tables(own, places, few)
