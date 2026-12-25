@@ -352,6 +352,8 @@ class Voxelwise:
     IR-FLASH example T1 is then 0.8 % from where long runs end, and 1.9 % without;
     in its scan of the NIST phantom 150 leave half the noise in T1 that 40 do.  In
     volumes of a few hundred spokes an image it gained nothing for 40 % more time.
+    Where the signal says as much about every parameter, as a Look-Locker train,
+    ``fista`` is slower but ends closer to the truth in as many Newton steps.
     A fit that is differentiated ends like it began.
 
     Its maps are not those of BART's ``moba``.  That, as ``irgnm`` without this,

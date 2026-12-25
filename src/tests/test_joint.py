@@ -338,6 +338,8 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     assert rel(gradient, expected) < close
     d = cplx(*G.ishape, seed=6, device=device)
     assert rel(normal(d), whole(d)) < close
+    both = problem.step(x, about=True)[0]
+    assert rel(both, gradient + normal(x)) < close
     # And as steps of a loop in C++.
     solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole)]
     assert rel(*solved) < 10 * close
@@ -383,6 +385,9 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
         # The matrices are in bfloat16.
         assert rel(gradient, whole[0]) < 2e-3
         assert rel(normal(d), whole[1](d)) < 2e-3
+        # The right-hand side for the next x itself, without a product for it.
+        both, normal, _ = _Problem(F, y).step(x, about=True)
+        assert rel(both, gradient + normal(x)) < 1e-4
         solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole[1])]
         assert rel(*solved) < 1e-2
 
@@ -433,6 +438,8 @@ def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     assert N.s.rest is None  # not needed once the gradient is there
     assert rel(g, gradient) < 1e-4
     assert rel(N(d), normal(d)) < 2e-3
+    both, N, _ = _Problem(F, y).step(x, about=True)
+    assert rel(both, g + N(x)) < 1e-5
 
 
 @pytest.mark.parametrize("reals", [0, 1, 2, 3])
