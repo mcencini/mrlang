@@ -69,5 +69,11 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
   8 from 96^2 to 320^2, 6 at 384^2 (64 slices 9.9 ms, by passes 12.4) and 4 at 512^2 (20 frames
   5.6, by passes 6.5). `planes.h` takes the widest that lets two blocks in.
 
+- **Volumes with their readout last** (`N` on Cartesian lines, FISTA with a prior over the whole
+  volume): the same kernel reading across memory took 31 to 71 ms at 256^3 where the passes of
+  `columns.cuh` take 19, though the values of neighbouring planes shared their lines of memory in
+  the cache: each piece of 64 bytes lies 2 KiB from the next, and the card's memory is
+  slow at that. Places have to be brought into order first.
+
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.

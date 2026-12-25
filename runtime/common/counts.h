@@ -414,7 +414,7 @@ constexpr size_t SHARED = 100 << 10;
 /// no longer stay in the cache beside the maps that are read meanwhile.
 inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &lines,
                                  int64_t processors) {
-  if (processors <= 0 || lines.size() != 3)
+  if (processors <= 0 || op.spatial != 2 || lines.size() != 3)
     return {};
   const Link *first = nullptr;
   double points = 0, beside = 0;
@@ -425,23 +425,17 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
     beside += s.beside;
   }
   const Shape &image = op.image(), &wide = first->in;
-  if (image.size() < 2 || first->axes.size() != 2 || op.spatial > int(image.size()))
+  if (image.size() < 2 || first->axes.size() != 2)
     return {};
-  // The places along the readout lie side by side in the last axis (columns.cuh), or in
-  // front of the plane.
-  const int rank = int(wide.size()), behind = op.spatial == 3 ? 1 : 0;
-  for (int a : first->axes)
-    if ((a < 0 ? a : a - rank) != -1 - behind && (a < 0 ? a : a - rank) != -2 - behind)
-      return {};
-  const int64_t n0 = image.end()[-2 - behind], n1 = image.end()[-1 - behind];
-  const int64_t P0 = wide.end()[-2 - behind], P1 = wide.end()[-1 - behind];
+  const int64_t n0 = image[image.size() - 2], n1 = image.back();
+  const int64_t P0 = wide[wide.size() - 2], P1 = wide.back();
   int64_t count = 1;
   for (const Factor &f : op.factors)
     if (f.kind == Kind::Matrix)
       count = std::max(count, f.in.at(f.axis()));
   const int64_t items = entries(image) / (n0 * n1 * count);
   const int64_t coils = entries(wide) / (P0 * P1 * count * items);
-  if (items * coils < 2 || (behind && (count > 1 || P0 != n0 || P1 != n1)))
+  if (items * coils < 2)
     return {};
   const planes::Slices s{size_t(n0), size_t(n1), size_t(P0), size_t(P1), size_t(count), size_t(items)};
   const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });

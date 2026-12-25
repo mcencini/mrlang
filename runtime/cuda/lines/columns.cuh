@@ -327,8 +327,7 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 
 /* Without the other kernels' limit of registers: with 64 and 96 for 124 the normal of
  * a shot of random lines took 14.2 ms for 13.1 on an A40. */
-template <class L>
-__global__ void columned_kernel(Columned f, cplx* work, Length first, L l, const cplx* table, unsigned T)
+static __global__ void columned_kernel(Columned f, cplx* work, Length first, Length l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	columned_block(f, work, first, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -336,14 +335,14 @@ __global__ void columned_kernel(Columned f, cplx* work, Length first, L l, const
 
 inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
 {
-	static const Room room = room_of(columned_kernel<Length>);
+	static const Room room = room_of(columned_kernel);
 	const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room, stream());
 
 	if (0 != b.lines)
 		T = b.lines;
 
 	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0]);
-	columned_kernel<Length><<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
+	columned_kernel<<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
 	return cudaSuccess == cudaGetLastError();
 }
 
@@ -399,91 +398,6 @@ bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned T)
 
 #endif
 
-#if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
-
-/* The planes of a volume whose places along the readout lie side by side, as plane.cuh
- * asks for them: item x is every nx-th value from x on.  Neighbouring planes are under
- * way at the same time, so what a line of memory holds of the others is read from the cache. */
-template <class Map>
-struct Across {
-
-	struct Run {
-
-		const cplx* src;
-		cplx* dst;
-		const float* weights;
-		Map map;
-		size_t coil, x, nx, row;	/* the last two: from a value of the plane to the next, of the weights */
-		float scale;
-		bool adds;
-	};
-
-	struct In {
-
-		Run r;
-
-		MRLANG_DEVICE cplx load(size_t g) const { return cmul(r.map(r.coil, g * r.nx + r.x), r.src[g * r.nx]); }
-	};
-
-	struct Mid {
-
-		Run r;
-
-		MRLANG_DEVICE cplx mid(size_t g, cplx v) const { return cscale(v, r.scale * r.weights[g * r.row]); }
-	};
-
-	struct Out {
-
-		Run r;
-
-		MRLANG_DEVICE Last last() const { return Last{ nullptr, nullptr, 0.f, 1 }; }
-		MRLANG_DEVICE cplx part(size_t g, cplx v, unsigned, unsigned, unsigned) const { return cmulc(v, r.map(r.coil, g * r.nx + r.x)); }
-
-		MRLANG_DEVICE double whole(size_t g, cplx v) const
-		{
-			cplx* const to = r.dst + g * r.nx;
-
-			*to = r.adds ? cadd(*to, v) : v;
-			return 0.;
-		}
-	};
-
-	Run a;
-	size_t each;	/* of the weights, from a place to the next */
-
-	static constexpr bool rows = false;
-
-	MRLANG_DEVICE Run at(size_t i) const
-	{
-		const unsigned coil = (unsigned)i / (unsigned)a.nx, x = (unsigned)i - coil * (unsigned)a.nx;
-		Run r = a;
-
-		r.src += x;
-		r.dst += x;
-		r.weights += x * each;
-		r.x = x;
-		r.coil = coil;
-		return r;
-	}
-
-	MRLANG_DEVICE static In in(const Run& r) { return In{ r }; }
-	MRLANG_DEVICE static Mid mid(const Run& r) { return Mid{ r }; }
-	MRLANG_DEVICE static Out out(const Run& r) { return Out{ r }; }
-};
-
-template <class Map>
-bool columned_planes(const Columned& f, const Map& map, Length z, Length y)
-{
-	if ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1]))
-		return false;
-
-	const Across<Map> all{ { f.src, f.dst, f.weights, map, 0, 0, f.n[2], f.apart[1], 1.f / ((float)z.P * (float)y.P), f.adds }, f.apart[2] };
-
-	return pass_planes_cached(all, all, f.n[0], f.n[1], z, y, 0, 1, f.n[2], f.coils, stream());
-}
-
-#endif
-
 /* 1: a length whose transform is not one of these, a matrix across coefficients, or
  * the image is to be written over, which the next coil still reads; nothing is
  * written then. */
@@ -501,11 +415,6 @@ int columned(const Columned& f, const Map& map)
 	if ((0 == over_z) || (0 == over_y) || (nullptr == twiddles(z.P)) || (nullptr == twiddles(y.P)))
 		return 1;
 
-#if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
-	if (columned_planes(f, map, z, y))
-		return 0;
-
-#endif
 	cplx* work = (cplx*)scratch(0, f.n[0] * rows * sizeof(cplx));
 
 	if (nullptr == work)
