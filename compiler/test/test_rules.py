@@ -80,10 +80,12 @@ def test_a_real_number_goes_to_the_front_and_a_complex_one_waits():
 
 @pytest.mark.parametrize("known", ["isometry", "coisometry"])
 def test_an_adjoint_cancels_on_the_side_that_is_known(known):
-    out = simplified(f"""  %j = mri.opaque 7 {{{known}}} as !image
+    out = simplified(
+        f"""  %j = mri.opaque 7 {{{known}}} as !image
   %h = mri.adjoint %j : !image
   %a = mri.compose %h, %j : !image, !image
-{END}""")
+{END}"""
+    )
     assert ("mri.opaque" in out) == (known == "coisometry")
 
 
@@ -156,10 +158,12 @@ def test_a_sum_over_segments_repeats_the_image_and_adds_the_samples():
 
 
 def test_terms_with_factors_of_their_own_stay_apart():
-    out = simplified(f"""  %o = mri.opaque 1 as !image
+    out = simplified(
+        f"""  %o = mri.opaque 1 as !image
   %q = mri.opaque 2 as !image
   %a = mri.batch %o, %q : !image, !image as !image
-{END}""")
+{END}"""
+    )
     assert "mri.batch" in out and "mri.each" not in out
 
 
@@ -210,10 +214,12 @@ def test_a_sum_in_a_sum_is_opened_and_blocks_take_its_number(apart):
 
 
 def test_a_product_with_zero_is_zero():
-    out = simplified(f"""  %f = mri.fft {{axes = array<i64: 0, 1>}} : !image
+    out = simplified(
+        f"""  %f = mri.fft {{axes = array<i64: 0, 1>}} : !image
   %n = mri.zero as !image
   %a = mri.compose %f, %n : !image, !image
-{END}""")
+{END}"""
+    )
     assert "mri.zero" in out and "mri.compose" not in out
 
 
@@ -349,10 +355,12 @@ def test_slices_together_need_their_transform_beside_them():
 def test_an_operator_brings_a_normal_of_its_own(states, side):
     """Samples on the grid: a matrix a place in the stead of gather and scatter."""
     order = ["%h, %o", "%o, %h"][side]
-    out = simplified(f"""  %o = mri.opaque 1 {{{states}}} as !image
+    out = simplified(
+        f"""  %o = mri.opaque 1 {{{states}}} as !image
   %h = mri.adjoint %o : !image
   %a = mri.compose {order} : !image, !image
-{END}""")
+{END}"""
+    )
     assert ("mri.normal" in out) == bool(states)
 
 
