@@ -8,6 +8,7 @@ import pytest
 import torch
 from mrlang import _cost, _layout, _runtime
 from mrlang._apply import MissingKernel, _memref
+from mrlang._coils import CoilKernels, Made, kernels_to_maps
 from mrlang._linop import FFT, resolved
 from test_frontend import _host_line_kernel
 
@@ -82,6 +83,31 @@ def test_the_kernel_is_the_product(shape, storage, way, tmp_path):
     assert _rel(x, want) < 1e-6
 
 
+@pytest.mark.parametrize("scaled", [False, True], ids=["alone", "scaled"])
+@pytest.mark.parametrize("shape", [(6, 10, 40), (5, 9, 21), (6, 6, 6)])
+def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
+    """Of k-space kernels, a piece at a time: against the maps they stand for."""
+    kernels, w = cplx(3, 4, 5, 6), 0.2 + lines(shape)
+    scale = lines((*shape[:2], 1), seed=5) + 0.5 * torch.ones(shape) if scaled else None
+    C = Made(CoilKernels(kernels, shape, 2.0, scale))
+    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    A = C.H @ F.H @ _layout._Lines(w, C.oshape) @ F @ C
+    if scaled:
+        S = mr.Diagonal(scale)
+        A = S @ A @ S
+    made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    maps, x = kernels_to_maps(kernels, shape, None, 2.0, scale), cplx(*shape, seed=1)
+    k = torch.fft.fft2((maps * x).to(torch.complex128), dim=(1, 2)) * w
+    want = (maps.conj() * torch.fft.ifft2(k, dim=(1, 2))).sum(0)
+    given = [a for v in weights for a in _memref(resolved(v))]
+    y = torch.full(shape, 7 + 0j)
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6
+
+
 def _matrix(shape, rank, real, seed=5):
     """The upper triangle of a Hermitian matrix across ``rank`` coefficients at
     every frequency of the plane, as ``B^H M B`` gives it."""
@@ -96,12 +122,19 @@ def _matrix(shape, rank, real, seed=5):
 
 
 @pytest.mark.parametrize("real", [True, False], ids=["real", "complex"])
-@pytest.mark.parametrize("storage", [None, torch.bfloat16], ids=["full", "pairs"])
+@pytest.mark.parametrize(
+    "storage", [None, torch.bfloat16, "kernels"], ids=["full", "pairs", "kernels"]
+)
 @pytest.mark.parametrize("shape", SHAPES[:2])
 def test_with_a_basis(shape, storage, real, tmp_path):
     rank, maps = 3, cplx(3, 1, *shape)
     w = _matrix(shape, rank, real)
-    C = mr.Coils(maps, (rank, *shape), storage=storage)
+    if storage == "kernels":
+        kernels, storage = cplx(3, 4, 5, 6), None
+        C = Made(CoilKernels(kernels, (rank, *shape), 2.0))
+        maps = kernels_to_maps(kernels, shape, None, 2.0, None)[:, None]
+    else:
+        C = mr.Coils(maps, (rank, *shape), storage=storage)
     F = FFT(C.oshape, axes=(2, 3), centred=False)
     A = C.H @ F.H @ _layout._LineMix(w[..., None], C.oshape) @ F @ C
     made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])

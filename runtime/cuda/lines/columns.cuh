@@ -13,6 +13,7 @@
 #define MRLANG_COLUMNS_CUH
 
 #include "fold.cuh"
+#include "made.cuh"
 
 namespace mrlang_lines {
 
@@ -29,6 +30,7 @@ struct Columned {
 	size_t entry;		/* from an entry of the matrix to the next */
 	size_t between[2];	/* from a coefficient to the next: of src, of dst */
 	bool adds;
+	const float* scale;	/* a real image that all maps are multiplied by, or none */
 };
 
 #if !defined(__CUDACC__) && defined(MRLANG_LINES_LIBRARY)
@@ -37,6 +39,40 @@ struct Columned {
 #ifndef MRLANG_COLUMNS_CACHE
 #define MRLANG_COLUMNS_CACHE (1024 * 1024)
 #endif
+
+/* The maps of a piece: as they lie, or made into `room` a coil at a time. */
+template <class Map>
+struct PieceMaps {
+
+	const Map& map;
+	const size_t nx;
+	size_t x0 = 0;
+
+	static size_t room(size_t) { return 0; }
+	PieceMaps(const Columned& f, const Map& m, size_t, cplx*) : map(m), nx(f.n[2]) {}
+	void take(size_t, size_t from, size_t) { x0 = from; }
+	const Map& maps(void) const { return map; }
+	size_t row(size_t r) const { return r * nx + x0; }
+};
+
+struct MadeOf {
+
+	Made from;
+	Matrix by[3];
+};
+
+template <>
+struct PieceMaps<MadeOf> {
+
+	Maker maker;
+	cplx* const made;
+
+	static size_t room(size_t piece) { return piece; }
+	PieceMaps(const Columned&, const MadeOf& m, size_t T, cplx* out) : maker(m.from, m.by, T), made(out) {}
+	void take(size_t coil, size_t x0, size_t n) { maker.make(coil, x0, n, made); }
+	Maps maps(void) const { return Maps{ made, 0 }; }
+	size_t row(size_t r) const { return r * maker.T; }
+};
 
 /* Places along the readout in a piece. */
 inline size_t columns_of(const Columned& f, size_t threads)
@@ -100,7 +136,7 @@ inline size_t columned_room(const Columned& f, size_t T)
 }
 
 template <class Map>
-void columned_piece(const Columned& f, const Map& map, size_t x0, size_t n, size_t T, cplx* room)
+void columned_piece(const Columned& f, PieceMaps<Map>& maps, size_t x0, size_t n, size_t T, cplx* room)
 {
 	const size_t rows = f.n[0] * f.n[1], nx = f.n[2], R = f.rank ? f.rank : 1, one = rows * T;
 	cplx *const in = room, *const tiles = in + R * one, *const out = tiles + R * one, *const sums = out + R * one;
@@ -114,17 +150,23 @@ void columned_piece(const Columned& f, const Map& map, size_t x0, size_t n, size
 		for (size_t r = 0; r < rows; r++)
 			memcpy((void*)(in + c * one + r * T), f.src + c * f.between[0] + r * nx + x0, sizeof(cplx) * n);
 
+	for (size_t c = 0; f.scale && (c < R); c++)
+		for (size_t r = 0; r < rows; r++)
+			weighted(in + c * one + r * T, f.scale + r * nx + x0, 1, n);
+
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
 		if (0 < coil)
 			memset((void*)tiles, 0, sizeof(cplx) * R * one);
+
+		maps.take(coil, x0, n);
 
 		for (size_t c = 0; c < R; c++) {
 
 			cplx* const tile = tiles + c * one;
 
 			for (size_t r = 0; r < rows; r++)
-				onto(tile + r * T, in + c * one + r * T, map, coil, r * nx + x0, n);
+				onto(tile + r * T, in + c * one + r * T, maps.maps(), coil, maps.row(r), n);
 
 			mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 1, 1, 1., 1);
 			mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 2, 1, 1., 1);
@@ -150,7 +192,7 @@ void columned_piece(const Columned& f, const Map& map, size_t x0, size_t n, size
 			mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 1, 0, 1. / (double)rows, 1);
 
 			for (size_t r = 0; r < rows; r++)
-				back_from(out + c * one + r * T, tile + r * T, map, coil, r * nx + x0, n);
+				back_from(out + c * one + r * T, tile + r * T, maps.maps(), coil, maps.row(r), n);
 		}
 	}
 
@@ -158,7 +200,10 @@ void columned_piece(const Columned& f, const Map& map, size_t x0, size_t n, size
 		for (size_t r = 0; r < rows; r++) {
 
 			cplx* const to = f.dst + c * f.between[1] + r * nx + x0;
-			const cplx* const from = out + c * one + r * T;
+			cplx* const from = out + c * one + r * T;
+
+			if (f.scale)
+				weighted(from, f.scale + r * nx + x0, 1, n);
 
 			if (!f.adds)
 				memcpy((void*)to, from, sizeof(cplx) * n);
@@ -176,17 +221,28 @@ int columned(const Columned& f, const Map& map)
 
 	over_threads((nx + T - 1) / T, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> room(columned_room(f, T));
+		const size_t mine = columned_room(f, T);
+		std::vector<cplx> room(mine + PieceMaps<Map>::room(f.n[0] * f.n[1] * T));
+		PieceMaps<Map> maps(f, map, T, room.data() + mine);
 
 		for (size_t at = begin; at < end; at++) {
 
 			const size_t x0 = at * T;
 
-			columned_piece(f, map, x0, (nx - x0 < T) ? nx - x0 : T, T, room.data());
+			columned_piece(f, maps, x0, (nx - x0 < T) ? nx - x0 : T, T, room.data());
 		}
 	});
 
 	return 0;
+}
+
+/* The maps' matrices once for all threads. */
+inline int columned(const Columned& f, const Made& m)
+{
+	if ((0 == m.m[0]) || (0 == m.m[1]) || (0 == m.m[2]))
+		return 1;
+
+	return columned(f, MadeOf{ m, { Matrix(m.by[0], f.n[0], m.m[0]), Matrix(m.by[1], f.n[1], m.m[1]), Matrix(m.by[2], f.n[2], m.m[2]) } });
 }
 
 #else
@@ -349,7 +405,7 @@ int columned(const Columned& f, const Map& map)
 	const size_t rows = f.n[1] * f.n[2];
 	Length z, y;
 
-	if ((0 != f.rank) || (f.src == f.dst) || !length_of((unsigned)f.n[0], &z) || !length_of((unsigned)f.n[1], &y))
+	if ((0 != f.rank) || f.scale || (f.src == f.dst) || !length_of((unsigned)f.n[0], &z) || !length_of((unsigned)f.n[1], &y))
 		return 1;
 
 	const unsigned over_z = tile_for(z.P, tune().strided), over_y = tile_for(y.P, tune().strided);

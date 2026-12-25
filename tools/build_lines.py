@@ -309,8 +309,10 @@ def main() -> None:
             units = [u for u in units if u.stem in args.symbols.split(",")]
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
-        # The planes of places along the readout are a processor's (fold.cuh).
-        units = [u for u in units if "fold_planes(" not in u.read_text()]
+        # The planes of places along the readout are a processor's (fold.cuh), and
+        # so are maps made a piece at a time (made.cuh).
+        theirs = "fold_planes(", "Made maps"
+        units = [u for u in units if not any(t in u.read_text() for t in theirs)]
         if args.callbacks or args.dx:  # of our own transform as well
             own = '"turns.cuh"', '"columns.cuh"'
             units = [u for u in units if not any(t in u.read_text() for t in own)]

@@ -83,10 +83,6 @@ struct Ramp {
 	}
 };
 
-/* Lanes of a register: GCC does not take loops this short for them unasked
- * (2.1 against 0.4 ns a value).  Needs -fopenmp-simd, no OpenMP. */
-#define MRLANG_LANES _Pragma("omp simd")
-
 /* Frequencies between two phases that are worked out afresh. */
 enum { TURNS_FRESH = 16 };
 

@@ -28,6 +28,11 @@ CASES = {
         f"""  %R = mri.ramp %n {{axis = 0}} : tensor<2x3xf64> as {LIN("tensor<2x4x8x16xcomplex<f32>>", "tensor<2x4x8x16xcomplex<f32>>")}""",
         "needs one of the last three axes",
     ),
+    "expand by a cube": (
+        "%k: tensor<2x3xf32>, %m: tensor<4x3x1xf32>",
+        """  %w = mri.expand %k by %m : tensor<2x3xf32>, tensor<4x3x1xf32> -> tensor<2x4xf32>""",
+        "a matrix is of rank two",
+    ),
     "ramp of two numbers": (
         "%n: tensor<2xf64>",
         f"""  %R = mri.ramp %n {{axis = 0}} : tensor<2xf64> as {LIN("tensor<4x8x16xcomplex<f32>>", "tensor<4x8x16xcomplex<f32>>")}""",
