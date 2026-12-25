@@ -779,6 +779,43 @@ class FFT(LinearOperator):
         )
 
 
+class Ramp(LinearOperator):
+    """Phases on the spectrum of every line along an axis, as ``FFT`` without
+    centring leaves it, that move the line by its own number of places::
+
+        exp(-2j pi f (moved + lo c_lo + hi c_hi))
+
+    ``numbers`` are ``(rows, 3)`` in double precision, ``(lo, hi, moved)`` in row
+    ``row``, or ``(arrays, rows, 3)`` with their own for each array along the
+    axis in front of the last three; ``c`` counts places from ``size // 2``
+    along the two others of the last three axes, ``lo`` along the inner one.
+    The phases are worked out in the pass that uses them and are an array
+    nowhere (``mri.ramp``)."""
+
+    def __init__(self, shape, numbers: torch.Tensor, axis: int, row: int = 0) -> None:
+        self.ishape = self.oshape = tuple(int(n) for n in shape)
+        self.axis = axis % len(self.ishape)
+        if len(self.ishape) < 3 or self.axis < len(self.ishape) - 3:
+            raise ValueError(f"one of the last three axes of {self.ishape}, not {axis}")
+        lead = self.ishape[-4:-3] if numbers.dim() == 3 else ()
+        if numbers.shape != (*lead, *numbers.shape[-2:-1], 3):
+            raise ValueError(f"numbers are ([arrays,] rows, 3), not {numbers.shape}")
+        if numbers.dtype != torch.float64:
+            raise ValueError("numbers are in double precision")
+        self.numbers, self.row = numbers, int(row)
+
+    def _unitary(self):
+        this = (Ramp, self.ishape, self.axis, id(self.numbers), self.row)
+        return (*this, False), (*this, True), True, True
+
+    def _emit(self, e: Emitter) -> str:
+        t = _tensor_type(self.numbers.dim(), torch.float64)
+        return e.emit(
+            f"mri.ramp {e.weight(self.numbers, t)} "
+            f"{{axis = {self.axis} : i64, row = {self.row} : i64}} : {t} as {self.type}"
+        )
+
+
 class Pad(LinearOperator):
     """Centred zero-padding from ``ishape`` to ``oshape``; ``.H`` crops.
     What ``Resize`` is made of.

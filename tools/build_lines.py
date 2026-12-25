@@ -84,7 +84,7 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     for unit in emitted(work):
         corner = "{corner}" in unit.with_suffix(".mlir").read_text()
         text = unit.read_text()
-        fold = '#include "fold.cuh"' in text
+        fold = '#include "fold.cuh"' in text or '#include "turns.cuh"' in text
         if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)
         else:
@@ -139,6 +139,7 @@ def host(
         for level in target.levels:
             flags = ["-O3", "-std=c++17", "-DMRLANG_LINES_LIBRARY"]
             flags += ["-ffp-contract=fast", "-fno-math-errno", "-Wno-psabi"]
+            flags += ["-fopenmp-simd"]  # loops over lanes (turns.cuh)
             flags += ["-I", str(lines)]
             flags += _level_flags(level, zig=target.name == "macos-arm64")
             if target.suffix == ".dll":
@@ -310,6 +311,8 @@ def main() -> None:
             units = [u for u in units if text in u.read_text()]
         # The planes of places along the readout are a processor's (fold.cuh).
         units = [u for u in units if "fold_planes(" not in u.read_text()]
+        # So far only a processor has the passes of a turned volume.
+        units = [u for u in units if '"turns.cuh"' not in u.read_text()]
         if args.callbacks:
             callbacks(out, units, work)
             return
