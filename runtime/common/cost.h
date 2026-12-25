@@ -106,24 +106,27 @@ inline int slots(int64_t unit, int64_t budget) { return unit <= budget / 6 ? 2 :
 /// fine grid, `up` times the grid per axis, stays within a sixteenth of the budget.  A
 /// fold doubles the griddings, which is what the time goes into where samples are many
 /// (64^3, rank 4, 6 samples a voxel: 1.7 s unfolded, 4.8 s with three folds), so none
-/// is taken that memory does not ask for.  With no more samples than voxels the
-/// griddings are the smaller part and folding is free: A40, 192^3, rank 4, 0.2 samples
-/// a voxel: 1.87 s and a peak of 3464 MiB unfolded, 2.01 s and 1285 MiB with three
-/// folds.  bartorch always makes its sets at the image's size.
+/// is taken that memory does not ask for.  With few samples the griddings are the
+/// smaller part and folding is next to free: A40, 192^3, rank 4, 0.2 samples a voxel:
+/// 1.87 s and a peak of 3464 MiB unfolded, 2.01 s and 1285 MiB with three folds.  CPU,
+/// 128^3, rank 4, one sample a voxel: 2.6, 3.0 and 4.6 s, 1338, 1113 and 1071 MiB with
+/// 0, 1 and 3 folds; with 0.3, 2.2 to 2.3 s for any.  bartorch always makes its sets at
+/// the image's size.
 inline int folds(const Shape &spatial, const Shape &lengths, const std::vector<bool> &whole,
                  double up, int64_t samples, int64_t budget) {
-  const int all = int(lengths.size());
-  if (samples <= entries(spatial))
-    return all;
   int64_t fine = COMPLEX;
   for (int64_t n : lengths)
     fine *= int64_t(up * n);
   for (std::size_t a = 0; a < std::min(whole.size(), spatial.size()); ++a)
     if (whole[a])
       fine *= 2 * spatial[a];
+  const double free = 2.5 * double(entries(spatial));
   int found = 0;
-  for (; found < all && fine > budget / 16; ++found)
+  while (found < int(lengths.size()) &&
+         (fine > budget / 16 || double(samples) * double(2 << found) <= free)) {
     fine /= 2;
+    ++found;
+  }
   return found;
 }
 

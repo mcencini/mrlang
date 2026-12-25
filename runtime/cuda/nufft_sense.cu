@@ -215,21 +215,30 @@ void run(Transform &t, cx *grid, void *area, int sign, cudaStream_t s) {
 
 size_t aligned(size_t bytes) { return (bytes + 511) / 512 * 512; }
 
+// cuFINUFFT's coordinates, for as long as it sorts the samples.
+__global__ void k_radians(Points p, float *out) {
+  const int64_t j = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (j < p.count)
+    for (int d = 0; d < p.dim; ++d)
+      out[d * p.count + j] = mrlang_points::radians(p, j, d);
+}
+
 } // namespace
 
 // The friend named in the patched plan header.
 struct mrlang_sense {
   using Plan = cufinufft_plan_t<float>;
 
-  static Points points(const Plan &p) {
+  static Points points(const Plan &p, const MrlangPlaces &from) {
     Points a = {};
     a.dim = p.dim, a.width = p.spopts.nspread;
     const int bin[3] = {p.opts.gpu_binsizex, p.opts.gpu_binsizey, p.opts.gpu_binsizez};
     for (int d = 0; d < 3; ++d) {
       a.fine[d] = d < p.dim ? (int)p.nf123[d] : 1;
       a.bin[d] = d < p.dim ? bin[d] : 1;
-      a.at[d] = p.kxyz[d];
+      a.turn[d] = from.turn[d];
     }
+    a.places = from.at;
     a.per = p.opts.gpu_maxsubprobsize, a.blocks = p.totalnumsubprob;
     a.count = p.M, a.grid = p.nf;
     a.sigma = (float)p.spopts.upsampfac, a.beta = (float)p.spopts.beta;
@@ -237,6 +246,13 @@ struct mrlang_sense {
     a.first = dethrust(p.binstartpts), a.held = dethrust(p.binsize);
     a.bin_of = dethrust(p.subprob_to_bin), a.block_of = dethrust(p.subprobstartpts);
     return a;
+  }
+
+  // Whether a direction's samples are handled by nufft_points.cuh.
+  static bool ours(const Plan &p, bool adjoint) {
+    return p.spopts.nspread <= mrlang_points::kWidest &&
+           (!adjoint || (mrlang_nufft_tuned[MRLANG_NUFFT_SPREADER] == 0 &&
+                         p.tol >= mrlang_points::kFixedFrom && p.opts.gpu_method == 2));
   }
 
   // What a call is made of, given the plan's grid.
@@ -254,10 +270,7 @@ struct mrlang_sense {
     // Offsets into a batch are 32-bit in the callbacks.
     w.batch = (int)std::max<int64_t>(
         1, std::min<int64_t>(w.batch, ((int64_t)1 << 32) / std::max<int64_t>(p.nf, 1) - 1));
-    const bool here = p.spopts.nspread <= mrlang_points::kWidest;
-    w.ours = here && (!how.adjoint ||
-                      (mrlang_nufft_tuned[MRLANG_NUFFT_SPREADER] == 0 &&
-                       p.tol >= mrlang_points::kFixedFrom && p.opts.gpu_method == 2));
+    w.ours = ours(p, how.adjoint);
     const bool between = !w.ours && (how.adjoint ? how.weights != nullptr
                                                  : how.weights != nullptr || how.add);
     w.kept = between ? aligned((size_t)p.M * w.batch * sizeof(cx)) : 0;
@@ -294,13 +307,13 @@ struct mrlang_sense {
     }
   }
 
-  static void execute(Plan &p, const MrlangTransform &how) {
+  static void execute(Plan &p, const MrlangPlaces &from, const MrlangTransform &how) {
     std::lock_guard<std::mutex> guard(transforms_lock);
     DeviceSwitcher switcher(p.opts.gpu_device_id);
     const cudaStream_t s = (cudaStream_t)how.stream;
     p.stream = s; // PyTorch's now, for cuFINUFFT's own kernels
     const Way w = way(p, how);
-    const Points at = points(p);
+    const Points at = points(p, from);
     const auto *weights = static_cast<const cx *>(how.weights);
     cx *const grid = static_cast<cx *>(how.room);
     char *rest = static_cast<char *>(how.room) + aligned(p.nf * (size_t)w.batch * sizeof(cx));
@@ -384,14 +397,37 @@ void mrlang_sense_trim(void *plan) {
   mrlang_sense::trim(*static_cast<cufinufft_plan_t<float> *>(plan));
 }
 
+bool mrlang_sense_keeps(void *plan) {
+  const auto &p = *static_cast<cufinufft_plan_t<float> *>(plan);
+  return !mrlang_sense::ours(p, false) || !mrlang_sense::ours(p, true);
+}
+
+int mrlang_sense_radians(const MrlangPlaces &at, int dim, int64_t count, float *out, void *stream,
+                         std::string &error) {
+  Points p = {};
+  p.dim = dim, p.count = count, p.places = at.at;
+  for (int d = 0; d < 3; ++d)
+    p.turn[d] = at.turn[d];
+  const cudaStream_t s = (cudaStream_t)stream;
+  if (count > 0)
+    k_radians<<<blocks(count), 256, 0, s>>>(p, out);
+  cudaError_t bad = cudaGetLastError();
+  if (bad == cudaSuccess)
+    bad = cudaStreamSynchronize(s); // cuFINUFFT sorts on a stream of its own
+  if (bad != cudaSuccess)
+    error = std::string("the trajectory could not be read: ") + cudaGetErrorString(bad);
+  return bad != cudaSuccess;
+}
+
 size_t mrlang_sense_room(void *plan, const MrlangTransform &how) {
   return mrlang_sense::room(*static_cast<cufinufft_plan_t<float> *>(plan), how);
 }
 
 // Returns 0, or 1 with the reason in `error`.
-int mrlang_sense_execute(void *plan, const MrlangTransform &how, std::string &error) {
+int mrlang_sense_execute(void *plan, const MrlangPlaces &at, const MrlangTransform &how,
+                         std::string &error) {
   try {
-    mrlang_sense::execute(*static_cast<cufinufft_plan_t<float> *>(plan), how);
+    mrlang_sense::execute(*static_cast<cufinufft_plan_t<float> *>(plan), at, how);
   } catch (const std::exception &e) {
     error = std::string("the non-uniform transform failed: ") + e.what();
     return 1;
