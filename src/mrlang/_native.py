@@ -10,11 +10,13 @@ function, an operator the memory planner runs in slabs) is a callback here.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import dataclasses
 import math
 import os
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -863,9 +865,37 @@ class Hooks(ctypes.Structure):
     ]
 
 
+#: A prior, and an image near the result of its next proximal step.
+_NEAR: contextvars.ContextVar = contextvars.ContextVar("near", default=(None, None))
+
+
+@contextlib.contextmanager
+def starting(prior, near: torch.Tensor | None):
+    """Around the proximal step of ``prior``: ADMM's image, which the result comes ever
+    closer to, for those that iterate themselves."""
+    token = _NEAR.set((prior, near))
+    try:
+        yield
+    finally:
+        _NEAR.reset(token)
+
+
+def nearby(prior, v: torch.Tensor) -> torch.Tensor | None:
+    """Where the proximal step of ``prior`` at ``v`` may start, if not there."""
+    of, near = _NEAR.get()
+    same = of is prior and near is not None and near.shape == v.shape
+    return near if same and near.device == v.device and near.dtype == v.dtype else None
+
+
 def _hooks(
-    pool: Pool, steps: Sequence[ProxStep], monitor: Callable | None, precond=None
+    pool: Pool,
+    steps: Sequence[ProxStep],
+    monitor: Callable | None,
+    precond=None,
+    near: Sequence[bool] = (),
 ) -> Hooks:
+    """``near``: by the step, whether its result is near the image, in buffer 0."""
+
     def prox(_context, index: int, buffer: int, step: float) -> int:
         def call() -> None:
             z, prior = pool.buffers[buffer], steps[index]
@@ -876,7 +906,9 @@ def _hooks(
                         _settle(pool.device)
                     else:
                         at = z.to(pool.device)
-                out = prior.call(at, step)
+                x = pool.at(0) if near and near[index] else None
+                with starting(prior.prior, x):
+                    out = prior.call(at, step)
                 if out is not z:
                     z.copy_(out)
                 del at, out
@@ -1136,6 +1168,24 @@ def _launch(name: str, pool: Pool, *args):
         stream = torch.cuda.current_stream().cuda_stream
         fn = getattr(lib, f"mrlang_cuda_{name}")
         return pool.finish(fn(*args, scalars.data_ptr(), stream))
+
+
+class Solves(NamedTuple):
+    """Solves inside others: how many, their steps together, the most of one, and how
+    many ended at the limit of their steps before they met their tolerance."""
+
+    count: int
+    steps: int
+    most: int
+    open: int
+
+
+def solves(like: torch.Tensor) -> tuple[Solves, Solves]:
+    """Of linear systems and of smooth energies, on the device and in the precision of
+    ``like``, since the last time this was asked.  Taken apart, each part counts."""
+    lib, kind, out = library(like), like.device.type, (ctypes.c_int64 * 8)()
+    getattr(lib, f"mrlang_{kind}_solves")(out)
+    return Solves(*out[:4]), Solves(*out[4:])
 
 
 class _Mixing(ctypes.Structure):
@@ -1475,7 +1525,7 @@ def admm(
     terms = [Program(t, pool) for t in terms]
     inverse = None if precond is None else Program(precond.op, pool)
     # Every array is known now: the C views can be made.
-    kept = []
+    kept, plainly = [], [g is None for g in G]
     for s, own, pair in zip(splits, steps, pairs, strict=True):
         s.prox = ctypes.pointer(own[0].struct())
         if len(own) > 1:
@@ -1498,7 +1548,7 @@ def admm(
     run = Admm(
         system,
         (Split * len(splits))(*splits),
-        _hooks(pool, [own[0] for own in steps], monitor, precond),
+        _hooks(pool, [own[0] for own in steps], monitor, precond, plainly),
         *(len(splits), n, iters),
         *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner["iters"]),
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),

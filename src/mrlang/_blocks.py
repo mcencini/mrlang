@@ -523,7 +523,9 @@ class ADMMBlock(ProximalBlock):
                 w.append(new)
                 after.append((j, prior, rho))
             else:
-                for to, v in zip((z, u), t.split(prior, new, 1.0 / rho), strict=True):
+                near = images[j] if s.linear.transforms[j] is None else None
+                two = t.split(prior, new, 1.0 / rho, near)
+                for to, v in zip((z, u), two, strict=True):
                     to.append(v)
             del new
         made |= {"w": tuple(w), "z": tuple(z), "u": tuple(u), "after": tuple(after)}
@@ -539,7 +541,8 @@ class ADMMBlock(ProximalBlock):
         for j in range(len(s.linear.transforms)):
             if j in one:  # by the state: the step may have been another block's
                 w, prior, rho = one[j]
-                z = t.prox(prior, w, 1.0 / rho)
+                near = s.x if s.linear.transforms[j] is None else None
+                z = t.prox(prior, w, 1.0 / rho, near)
                 less = -scale if isinstance(scale, float) else (-1.0, scale)
                 found.append((z, [(scale, w), (less, z)]))
             else:
