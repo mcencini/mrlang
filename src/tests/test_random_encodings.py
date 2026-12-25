@@ -474,7 +474,8 @@ def with_priors(seed):
     top = 1.1 * float(v.norm()) + 1e-3
     r = random.Random(seed)
     stack, iters = r.random() < 0.15, r.choice([5, 12])
-    b = torch.stack([b, 0.5 * b.flip(-1)]) if stack else b
+    # Data that the encoding can give: else nothing holds a singular solve.
+    b = torch.stack([b, normal(b.flip(-1)) / top]) if stack else b
     make = lambda: _priors(seed, image, len(at["spatial"]))  # noqa: E731
     splits = len(make()) > 1 or type(make()[0]).__name__.startswith("Total")
 
