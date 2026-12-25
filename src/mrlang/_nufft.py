@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import itertools
 import math
+import warnings
 import weakref
 from collections.abc import Sequence
 
@@ -369,6 +370,15 @@ class _Cut:
                 )
             self.tables[bits] = run_places(*own)
         self.size = max(int(self._kept(t)) for t in self.tables.values())
+        ball = math.pi / 6 * math.prod(1 + 2 * REACH / n for n in op.spatial)
+        if self.part < 0.8 * ball:
+            warnings.warn(
+                f"compress=True keeps {100 * self.part:.0f} % of the function; samples in "
+                f"all directions would need {100 * ball:.0f} %. Where they leave part of "
+                "k-space empty, A^H A is no longer positive without what is left out, "
+                "and a solve without a prior or lam can diverge",
+                stacklevel=2,
+            )
         self.all = self.left = 0.0
 
     def __bool__(self) -> bool:
@@ -956,6 +966,9 @@ class NUFFT(LinearOperator):
         self.compress = bool(low_memory) if compress is None else bool(compress)
         #: The same for the function on the zero-filled grid, a run of every line
         #: (``_reached_lines``): only where it is asked for by name.
+        #: Not for a solve that nothing regularizes with samples that miss part of
+        #: k-space: without what is left out A^H A has negative eigenvalues there, and
+        #: conjugate gradients can diverge (32^3, a half sphere: the image was lost).
         self._by_lines = bool(compress)
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:

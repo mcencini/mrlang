@@ -3,6 +3,7 @@ to the last entry they reach (``compress_psf`` of bartorch, by lines)."""
 
 import math
 import pathlib
+import warnings
 
 import mrlang as mr
 import pytest
@@ -151,3 +152,17 @@ def test_a_schedule_counts_the_part_that_is_kept():
     assert whole["lines", 0, 0].held - cut["lines", 0, 0].held == pytest.approx(
         0.4 * one, rel=1e-3
     )
+
+
+def test_samples_that_miss_part_of_k_space_are_named():
+    n = (32, 32, 32)
+    traj = _spokes(n, 6, 60)
+    B = torch.randn(3, 6)
+    how = dict(toeplitz="lines", storage=torch.bfloat16, compress=True)
+    half = traj.reshape(6, 60, -1, 3)[:, :, :32].clone()
+    half[..., 2].abs_()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert mr.NUFFT(traj, (3, *n), basis=B, **how).N is not None
+    with pytest.warns(UserWarning, match="can diverge"):
+        mr.NUFFT(half.reshape(6, -1, 3).contiguous(), (3, *n), basis=B, **how).N.plan()
