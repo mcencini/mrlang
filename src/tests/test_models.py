@@ -1091,10 +1091,12 @@ def _both_modes(solve, args, i, v):
         dual = list(args)
         dual[i] = torch.autograd.forward_ad.make_dual(args[i], d)
         out = torch.autograd.forward_ad.unpack_dual(solve(*dual)).tangent
-    e = 3e-3
-    up, down = list(args), list(args)
-    up[i], down[i] = args[i] + e * d, args[i] - e * d
-    change = (solve(*up) - solve(*down)) / (2 * e)
+    # Steps so large that rounding does not count, extrapolated to none.
+    change = 0.0
+    for e, share in ((1e-2, 4 / 3), (2e-2, -1 / 3)):
+        up, down = list(args), list(args)
+        up[i], down[i] = args[i] + e * d, args[i] - e * d
+        change = change + share * (solve(*up) - solve(*down)) / (2 * e)
     return [float(t) for t in ((change.conj() * v).real.sum(), back)] + [
         float((out.conj() * v).real.sum())
     ]

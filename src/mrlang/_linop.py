@@ -1119,6 +1119,47 @@ class Mix(_Weighted):
         )
 
 
+class Matrices(_Weighted):
+    """A matrix along ``axis`` for every place of the ``over`` axes before it and of
+    trailing ones: ``y[.., h.., k, i..] = sum_j w[h.., k, j, i..] x[.., h.., j, i..]``.
+
+    ``Mix`` with weights that vary over axes in front of the matrix's own as well.  A
+    class of its own, because the rules that know a ``Mix`` read its weights from the
+    matrix on."""
+
+    def __init__(
+        self, weights: torch.Tensor, ishape: Sequence[int], axis: int, over: int
+    ) -> None:
+        self.ishape, self.axis, self.over = tuple(ishape), axis, over
+        weights = weights.resolve_conj().resolve_neg().to(torch.complex64)
+        lead, trail = weights.shape[:over], tuple(weights.shape[over + 2 :])
+        rank = len(self.ishape)
+        if (
+            not 0 < over <= axis < rank
+            or tuple(lead) != self.ishape[axis - over : axis]
+            or weights.shape[over + 1] != self.ishape[axis]
+            or len(trail) > rank - axis - 1
+            or trail != self.ishape[rank - len(trail) :]
+        ):
+            raise ValueError(
+                f"matrices of {tuple(weights.shape)} do not apply along axis {axis} of "
+                f"{self.ishape} and over the {over} before it"
+            )
+        self._keep_weights(weights.contiguous(), weights.shape)
+        self.oshape = (
+            *self.ishape[:axis],
+            weights.shape[over],
+            *self.ishape[axis + 1 :],
+        )
+
+    def _emit(self, e: Emitter) -> str:
+        wtype = _tensor_type(self.weights.dim(), self.weights.dtype)
+        return e.emit(
+            f"mri.mix {e.weight(self.weights, wtype)} {{axis = {self.axis}, "
+            f"over = {self.over}}} : {wtype} as {self.type}"
+        )
+
+
 class RealPart(LinearOperator):
     """Drops the imaginary part of the first ``count`` entries of the leading
     axis and passes the others through.

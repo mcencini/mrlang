@@ -19,7 +19,7 @@ import torch
 
 from . import _items, _layout, _places, _stream, _turns
 from ._autograd import Once, constant, live
-from ._blocks import ADMMBlock, FISTABlock, ISTBlock
+from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
 from ._linop import LinearOperator
 from ._solvers import max_eig
 
@@ -67,6 +67,15 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     inputs = b, x0, *module.parameters()
     needs = [x is not None and x.requires_grad for x in inputs]
     run = Parts(module, parts, divisor, vectors, needs, tol)
+    if learns:
+        # A network moves to its device at its first run: before its parameters are
+        # recorded, so that the gradients fit them.
+        for net in map(_inside, priors):
+            trained = isinstance(net, torch.nn.Module) and any(
+                p.requires_grad for p in net.parameters()
+            )
+            if trained and hasattr(net, "_on_device"):
+                net._on_device(training=True)
     return InParts.apply(run, *inputs) if learns else run.once(x0)
 
 

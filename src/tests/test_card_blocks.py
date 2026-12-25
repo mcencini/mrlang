@@ -130,29 +130,29 @@ def test_a_block_has_no_more_threads_than_its_kernel_takes(card):
 
 
 def test_what_no_card_takes_is_refused(card):
-    launch = STRIDED, 512, 1, 6
+    launch = STRIDED, 512, 1, 0
     assert card.mrlang_lines_blocks(*launch, 100, 4) == 1
     assert card.mrlang_lines_blocks(*launch, 128, 3) == 1
     assert card.mrlang_lines_blocks(*launch, 128, 16) == 1  # 72 KiB
     assert card.mrlang_lines_blocks(*launch, 128, 8) == 0
 
 
-def test_launches_are_alike_by_the_lines_a_processor_has(card):
+def test_launches_are_alike_where_every_processor_has_enough(card):
     card.card_is(1)
     x, w = torch.zeros(300 * 32, dtype=torch.complex64), torch.ones(300 * 32)
     for rows in (3, 2, 70, 300):
         drive(card, STRIDED, rows, 32, x, w)
-    assert wants(card) == [(STRIDED, 32, 1, 1), (STRIDED, 32, 1, 6)]
+    assert wants(card) == [(STRIDED, 32, 1, few) for few in (3, 2, 0)]
 
 
 @pytest.mark.parametrize("kind", [STRIDED, INNER, MIXED])
 def test_a_trial_is_of_its_own_launch(kind, card):
-    """Whatever the number of its lines rounds to: it asks for no other."""
+    """It asks for no other."""
     count = 3 if kind == MIXED else 1
-    for processors, fill in [(1, 0), (2, 3), (5, 2)]:
+    for processors, few in [(1, 0), (2, 33), (5, 21)]:
         card.mrlang_lines_blocks_forget()
         card.card_is(processors)
-        launch = kind, 32, count, fill
+        launch = kind, 32, count, few
         assert 0 == card.mrlang_lines_blocks(*launch, 64, 0 if count > 1 else 2)
         assert 0 == card.mrlang_lines_try(*launch)
         assert ran(card)[0] == 64
@@ -178,14 +178,14 @@ def choose(card, monkeypatch, best):
 
 
 def test_the_fastest_blocks_are_found_and_remembered(card, monkeypatch, tmp_path):
-    tried, (threads, shared, _) = choose(card, monkeypatch, (192, 8))
-    assert (threads, shared) == (192, 8 * 32 * 10)
+    tried, (threads, shared, _) = choose(card, monkeypatch, (192, 4))
+    assert (threads, shared) == (192, 8 * 32 * 6)
     assert len(tried) == 4 + 8  # the rule and 4, 8, 16 lines; then the threads
     kept = json.loads((tmp_path / "wisdom.json").read_text())["winners"]
-    assert sorted(e["pick"] for e in kept.values()) == ["0x8", "192x8"]
+    assert sorted(e["pick"] for e in kept.values()) == ["0x4", "192x4"]
     # In a new process: read, not tried again.
     card.mrlang_lines_blocks_forget()
-    again, (threads, *_) = choose(card, monkeypatch, (64, 4))
+    again, (threads, *_) = choose(card, monkeypatch, (64, 8))
     assert again == [] and threads == 192
 
 
@@ -245,13 +245,10 @@ def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
     """cuFFTDx's kernels are compiled for named cards.  On another one they are
     left out before anything is launched, and the generated kernels, which the
     driver compiles for any card, take over."""
-    from mrlang import _paired
-
     here = {}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: here["is"])
     lib = type("Library", (), {})()
-    monkeypatch.setattr(_paired, "_library", lambda: lib)
     monkeypatch.setattr(_runtime, "_fast_lines", lambda: lib)
     cards = {
         (7, 5): False,  # T4
@@ -263,7 +260,6 @@ def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
     }
     for card_is, runs in cards.items():
         here["is"] = card_is
-        assert (_paired.library() is lib) == runs
         assert (_runtime.fast_lines() is lib) == runs
     here["is"] = (12, 1)
     assert _runtime.runs_on_card("75 80 120") and not _runtime.runs_on_card("90 100")

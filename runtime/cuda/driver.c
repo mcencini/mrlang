@@ -23,6 +23,7 @@
  *    pointer (which would poison the whole CUDA context).
  */
 
+#include "fitted.h"
 #include "internal.h"
 #include "puff.h"
 
@@ -59,6 +60,10 @@ static CUresult (*cu_LaunchKernel)(CUfunction, unsigned, unsigned, unsigned,
                                    unsigned, unsigned, unsigned, unsigned,
                                    CUstream, void **, void **);
 static CUresult (*cu_GetErrorString)(CUresult, const char **);
+/* What a kernel and a card are like; the size of a block is chosen by them. */
+static CUresult (*cu_FuncGetAttribute)(int *, int, CUfunction);
+static CUresult (*cu_CtxGetDevice)(int *);
+static CUresult (*cu_DeviceGetAttribute)(int *, int, int);
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int driver_state; /* 0 unknown, 1 ready, -1 unavailable */
@@ -119,6 +124,9 @@ static int load_driver(void) {
   SYM(cu_MemFree, "cuMemFree_v2")
   SYM(cu_CtxSynchronize, "cuCtxSynchronize")
   SYM(cu_GetErrorString, "cuGetErrorString")
+  cu_FuncGetAttribute = dlsym(lib, "cuFuncGetAttribute");
+  cu_CtxGetDevice = dlsym(lib, "cuCtxGetDevice");
+  cu_DeviceGetAttribute = dlsym(lib, "cuDeviceGetAttribute");
 #undef SYM
   CUresult rc = cu_Init(0);
   if (rc) {
@@ -387,4 +395,76 @@ void mgpuLaunchKernel(void *function, intptr_t grid_x, intptr_t grid_y,
     mrlang_cuda_set_error("cuLaunchKernel", rc);
   else
     __sync_fetch_and_add(&launches, 1);
+}
+
+/* ---- the threads of a block ---------------------------------------------- */
+
+/* The rule of fitted.h, for tests: threads to a block on a card of compute
+ * capability `major`.`minor`. */
+int64_t mrlang_cuda_block(int64_t total, int64_t given, int registers, int most,
+                          int processors, int major, int minor) {
+  return mrlang_fitted_block(mrlang_limits_of(major, minor), total, given, registers, most,
+                             processors);
+}
+
+/* The choice for one kernel and card, asked of the driver once. */
+#define MAX_KERNELS 4096 /* a power of two */
+static struct {
+  CUfunction function;
+  int registers, most, processors;
+  mrlang_limits limits;
+} kernels[MAX_KERNELS];
+static int forced = -1;
+
+/* Threads to a block for every launch from now on; 0: chosen for the card. */
+void mrlang_cuda_force_block(int threads) { forced = threads; }
+
+static int64_t block_for(CUfunction function, int64_t total, int64_t given) {
+  if (forced < 0) {
+    const char *asked = getenv("MRLANG_BLOCK");
+    forced = asked ? atoi(asked) : 0;
+  }
+  if (forced > 0)
+    return forced % MRLANG_WARP ? given : forced;
+  if (!cu_FuncGetAttribute || !cu_CtxGetDevice || !cu_DeviceGetAttribute)
+    return given;
+  unsigned at = (unsigned)(((uintptr_t)function >> 4) * 2654435761u) % MAX_KERNELS;
+  pthread_mutex_lock(&lock);
+  if (kernels[at].function != function) {
+    /* CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0, _NUM_REGS = 4;
+     * CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16,
+     * _COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76 */
+    int registers = 0, most = 0, processors = 0, device = 0, major = 0, minor = 0;
+    if (cu_FuncGetAttribute(&registers, 4, function) ||
+        cu_FuncGetAttribute(&most, 0, function) || cu_CtxGetDevice(&device) ||
+        cu_DeviceGetAttribute(&processors, 16, device) ||
+        cu_DeviceGetAttribute(&major, 75, device) || cu_DeviceGetAttribute(&minor, 76, device))
+      registers = 0;
+    kernels[at].function = function;
+    kernels[at].registers = registers;
+    kernels[at].most = most;
+    kernels[at].processors = processors;
+    kernels[at].limits = mrlang_limits_of(major, minor);
+  }
+  int registers = kernels[at].registers, most = kernels[at].most,
+      processors = kernels[at].processors;
+  const mrlang_limits limits = kernels[at].limits;
+  pthread_mutex_unlock(&lock);
+  return mrlang_fitted_block(limits, total, given, registers, most, processors);
+}
+
+/* A kernel of ours, whose threads find their place by the size of the block
+ * they are in (mri-blocks-at-launch in compiler/lib/Dialect/MRI). */
+void mrlang_cuda_launch_tiled(void *function, intptr_t grid_x, intptr_t grid_y,
+                              intptr_t grid_z, intptr_t block_x, intptr_t block_y,
+                              intptr_t block_z, int32_t shared_bytes, void *stream,
+                              void **params, void **extra, size_t n_params) {
+  if (function && !last_error[0] && grid_x > 0) {
+    int64_t total = (int64_t)grid_x * block_x;
+    int64_t threads = block_for(function, total, block_x);
+    grid_x = (intptr_t)((total + threads - 1) / threads);
+    block_x = (intptr_t)threads;
+  }
+  mgpuLaunchKernel(function, grid_x, grid_y, grid_z, block_x, block_y, block_z,
+                   shared_bytes, stream, params, extra, n_params);
 }

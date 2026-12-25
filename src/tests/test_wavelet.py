@@ -132,8 +132,8 @@ def test_gradient_through_a_solve(device):
     w, d = (cplx(33, 21, device=device, seed=s) for s in (3, 4))
     prior = mr.priors.Wavelet(S, 0.3, randshift=False)
 
-    def solve(b):
-        return mr.fista(A.N, b, prior, iters=400)
+    def solve(b):  # BART's edges: the solution moves a little with the step's length
+        return mr.fista(A.N, b, prior, iters=400, pqr=(1, 1, 4))
 
     h = 1e-2
     want = float(

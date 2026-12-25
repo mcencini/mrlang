@@ -295,8 +295,10 @@ def in_single(a):
     return one | {"basis": tuple(map(_single, a["basis"]))}
 
 
-def made(at, one):
-    """mrlang's operator of a case, of arrays in single precision."""
+def made(at, a):
+    """mrlang's operator of a case. Arrays that are in single precision already stay
+    the same tensors, so that one of them can be learned."""
+    one = in_single(a)
     basis = one["basis"]
     how = {}
     if basis:
@@ -381,7 +383,7 @@ def differences(seed):
     lam = float(twice.norm() / x.norm()) + 1e-3
     close = allowed(at)
     with chosen(at, max(x.numel(), y.numel())):
-        A = made(at, in_single(a))
+        A = made(at, a)
         single = [t.to(torch.complex64) for t in (x, e, back)]
         got = {
             "forward": A(single[0]),
@@ -607,7 +609,7 @@ def with_priors(seed):
 
     want = torch.stack([solve(normal, one) for one in b]) if stack else solve(normal, b)
     with chosen(at, b.numel()):
-        got = solve(made(at, in_single(a)).N, b)
+        got = solve(made(at, a).N, b)
     # A linear solve taken apart takes its steps for each part.
     close = 1e-1 if splits else 3e-4
     off = float((got - want).norm() / want.norm().clamp_min(1e-4))

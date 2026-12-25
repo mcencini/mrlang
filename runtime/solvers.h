@@ -614,16 +614,117 @@ struct Fista {
   int64_t n, iters, check;
   const double *steps;   // of every iteration
   const double *shrinks; // the prox's, which continuation makes smaller
-  double p, q, r;        // the momentum: t <- (p + sqrt(q + r t^2)) / 2
+  double p, q, r;        // FISTA's momentum: t <- (p + sqrt(q + r t^2)) / 2
   double tol;
   int32_t started; // x is not zero: it gets the first prox
   int32_t result;  // on return, the buffer that holds the image
+  int32_t optimized; // see `pogm`; p, q and r are not used then
+  int32_t padding;
 };
+
+/// The momentum of the proximal optimized gradient method: D. Kim, J. A. Fessler,
+/// "Adaptive restart of the optimized gradient method for convex optimization", J.
+/// Optim. Theory Appl. 178 (2018), algorithm 3.  Its t grows without end, and on a
+/// problem that is better conditioned than the worst the image then swings around
+/// the solution.  The paper starts again where that shows; a limit that grows slowly
+/// takes as many steps or fewer (docs/design/solvers.md), and as it does not look at the
+/// image, places and frames solved apart take the steps of the whole.
+///
+/// The method goes `OVER` = 1 times t / t_next further along the gradient than FISTA,
+/// which is 0 here, and grows without bound from a step of 1 over the largest eigenvalue
+/// on, where FISTA forgives 4/3: in the limit of large t the bound is 1 + (1 - OVER) /
+/// (3 + OVER).  As the eigenvalue is an estimate from below, a little less: 1.096.
+struct Leaps {
+  static constexpr double OVER = 0.65;
+  double t = 1, gamma = 0; // of the step before
+  double of_new = 0, of_old = 0, of_x = 0;
+
+  /// For step `i` of size `step`: t, and what w - w_before, w - x and the prox's
+  /// argument before weigh in the prox's new argument.
+  void next(int64_t i, double step) {
+    const double longer = (1 + std::sqrt(1 + 4 * t * t)) / 2;
+    of_new = (t - 1) / longer;
+    of_x = OVER * t / longer;
+    of_old = i ? of_new * step / gamma : 0;
+    gamma = step * (1 + of_new + of_x); // so that a solution stays where it is
+    t = std::min(longer, std::max(10.0, 10.0 + double(i - 19) / 8));
+  }
+};
+
+/// FISTA's problem, a product and a prox a step, and FISTA's memory, in fewer steps.
+/// The two arrays the method keeps beside the image, the gradient step w and the
+/// prox's argument, are only read as one sum whose weights are known a step ahead: u.
+template <class V> int64_t pogm(V &v, Fista &f) {
+  void **buffers = f.normal->buffers;
+  constexpr int32_t x = FISTA_X, u = FISTA_Z;
+  void *b = buffers[FISTA_B];
+  f.result = x;
+  if (f.iters <= 0)
+    return 0;
+  if (f.started && prox(v, buffers, *f.prior, 0, x, f.shrinks[0], 0, f.hooks))
+    return -1;
+  v.combine(false, 0.0, buffers[x], buffers[u], f.n);
+  if (f.tol > 0)
+    v.norm(b, S1, f.n);
+  v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
+  const bool shares =
+      f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
+  Leaps now;
+  now.next(0, f.steps[0]);
+  for (int64_t i = 0; i < f.iters; ++i) {
+    Leaps then = now;
+    then.next(i + 1, f.steps[i + 1 < f.iters ? i + 1 : i]);
+    const Leap leap{static_cast<cx *>(buffers[x]),
+                    static_cast<cx *>(buffers[u]),
+                    nullptr,
+                    static_cast<cx *>(b),
+                    real(f.steps[i]),
+                    real(1 + now.of_new + now.of_x),
+                    real(-now.of_x - now.of_old),
+                    real(-then.of_new),
+                    real(then.of_old)};
+    const bool look = f.tol > 0 && i % f.check == 0;
+    if (look || !v.through(*f.normal, x, leap, &Leap::g, f.n)) {
+      if (shares)
+        v.flush();
+      if (apply(v, *f.normal, x, FISTA_G))
+        return -1;
+      if (look) {
+        v.distance(buffers[FISTA_G], b, S0, f.n);
+        double s[2];
+        v.read(S0, 2, s);
+        if (s[0] < f.tol * f.tol * s[1]) {
+          v.together(false);
+          return v.failed ? -1 : i;
+        }
+      }
+      Leap whole = leap;
+      whole.g = static_cast<const cx *>(buffers[FISTA_G]);
+      v.leap(whole, f.n);
+      if (shares)
+        v.flush();
+    }
+    // The weight is the next iteration's, as in `fista`.
+    const double shrink = f.shrinks[i + 1 < f.iters ? i + 1 : i] * now.gamma / f.steps[i];
+    if (prox(v, buffers, *f.prior, 0, x, shrink, i + 1, f.hooks))
+      return -1;
+    if (f.hooks.monitor) {
+      v.flush();
+      if (f.hooks.monitor(f.hooks.context, i, x))
+        return -1;
+    }
+    now = then;
+  }
+  v.together(false);
+  return v.failed ? -1 : f.iters;
+}
 
 /// BART's loop is prox, momentum, gradient, and one more prox at the end.
 /// This is the same sequence, cut before the gradient: the first prox acts on
 /// the start, and the first momentum has the weight zero.
 template <class V> int64_t fista(V &v, Fista &f) {
+  if (f.optimized)
+    return pogm(v, f);
   void **buffers = f.normal->buffers;
   // The gradient's memory is free from the step on, for the prox.
   void *b = buffers[FISTA_B];

@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _apply, _call, _lattice, _priors, _stream
+from . import _apply, _call, _lattice, _priors, _runtime, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._field import Strained
@@ -635,6 +635,25 @@ def layout(shape: Sequence[int], joint: Sequence[int]) -> Layout | None:
     return out
 
 
+def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
+    """Shrink ``x`` in place as the solvers do, on a processor: PyTorch takes
+    the norm along an outer axis one entry at a time.  False: not done."""
+    wide = x.dtype is torch.complex128
+    if x.device.type != "cpu" or not (wide or x.dtype is torch.complex64):
+        return False
+    wrapped = torch._C._functorch.is_functorch_wrapped_tensor(x)
+    if wrapped or x.is_conj() or not x.is_contiguous():
+        return False
+    lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
+    if not hasattr(lib, "mrlang_cpu_shrink") or how is None:
+        return False
+    if x.numel():
+        at, threads = x.data_ptr(), torch.get_num_threads()
+        lib.mrlang_cpu_shrink(at, ctypes.byref(how), float(t), threads)
+        torch.autograd.graph.increment_version(x)
+    return True
+
+
 class Prox(ctypes.Structure):
     _fields_ = [
         ("kind", ctypes.c_int32),
@@ -1097,8 +1116,7 @@ class Fista(ctypes.Structure):
         ("steps", ctypes.POINTER(ctypes.c_double)),
         ("shrinks", ctypes.POINTER(ctypes.c_double)),
         *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
-        ("started", ctypes.c_int32),
-        ("result", ctypes.c_int32),
+        *[(n, ctypes.c_int32) for n in ("started", "result", "optimized", "padding")],
     ]
 
 
@@ -1371,7 +1389,7 @@ def fista(
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
     in turn, the coefficients of a wavelet prior.  A prior that is called back
-    has that block's memory meanwhile."""
+    has that block's memory meanwhile.  With "optimized" as ``pqr`` it is ``pogm``."""
     x = _start(b, x0)
     b = b.contiguous()
     pool = Pool([x, torch.empty_like(x), x, b])
@@ -1387,10 +1405,9 @@ def fista(
         hooks,
         *(x.numel(), len(steps), max(check, 1)),
         *(_doubles([s[k] for s in steps]) for k in (0, 1)),
-        *pqr,
+        *((0.0, 0.0, 0.0) if pqr == "optimized" else pqr),
         tol,
-        int(started),
-        0,
+        *(int(started), 0, int(pqr == "optimized")),
     )
     done = launch("fista", pool, run)
     return pool.buffers[run.result], done
@@ -1815,8 +1832,10 @@ def gauss_newton(
             v, k = pool.buffers[at], kept[i]
             if real:  # what the products leave beside it is no unknown
                 v.imag.zero_()
-            # A derivative holds its point, which here is a buffer of the solver.
-            v = v.real.clone() if real else v.clone() if derivative or framed else v
+            # A derivative holds its point, which here is a buffer of the solver.  That of
+            # a step stays as it is until the next derivative, not that of a search.
+            holds = search if framed else derivative
+            v = v.real.clone() if real else v.clone() if holds else v
             if framed:
                 # The last derivative goes before there is another.  (A structure
                 # of ctypes holds on to what a pointer had before a None.)

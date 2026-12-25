@@ -182,9 +182,6 @@ struct Pass {
 /// Voxels below which the one pass of a fold does not fill a card: at 5 x 136 x 156
 /// it is 39 blocks for the 84 processors of an A40 (src/tests/bench_epi.py).
 constexpr double FOLD_FILLS = 6e5;
-/// Pieces of the first axis the inner passes of a volume go in
-/// (runtime/cuda/lines/lines.cuh, `slabs()`).
-constexpr int64_t SLABS = 4;
 /// Points that go through a transform at once where images are many
 /// (runtime/cuda/lines/callbacks.cuh, MRLANG_LINES_BATCH).
 constexpr int64_t BATCH = 1 << 22;
@@ -255,7 +252,8 @@ inline std::vector<Pass> plain(const Operator &op) {
 /// written once, the maps read once, and there and back a short transform for every
 /// coil.  Where all places fall at once and a transform is left, there are three for
 /// every few coils: the image and their maps read and the sums written, the sums
-/// transformed there and back, and the image added to.
+/// transformed there and back, and the image added to.  So it is for the numbers of
+/// places that a thread does not hold together (`in_three_any`), transform or none.
 inline std::optional<Pass> folded(const Operator &op) {
   const Factor &last = op.factors.back();
   int64_t folds = 0, places = 0, sums = 0;
@@ -280,18 +278,22 @@ inline std::optional<Pass> folded(const Operator &op) {
   Pass p;
   p.points = 2.0 * held;
   p.work = work;
-  if (folds > 2 || !transforms) {
+  const int64_t together[] = {2, 3, 4, 5, 6, 8, 9, 10, 12, 16}; // MRLANG_FOLDS_AT_ONCE
+  const bool held_together =
+      std::find(std::begin(together), std::end(together), places) != std::end(together);
+  if (folds > 2 || (!transforms && held_together)) {
     if (folds > 2) // the phases of the second fold, on the short lines
       p.points += 2.0 * sums;
     p.moved = double(2 * COMPLEX * image) + maps;
     p.folds = p.points * std::max(1.0, FOLD_FILLS / image);
   } else {
     const int64_t coils = held / image;
-    const int64_t some = std::min(coils, places >= 4 ? places / 2 : 1); // fold.cuh,
-    const int64_t times = (coils + some - 1) / some;                    // at_a_time
+    int64_t some = std::max<int64_t>(places / 2, 1); // fold.cuh, at_a_time
+    some = std::min({coils, places < 4 ? 1 : some, held_together ? coils : int64_t(16)});
+    const int64_t times = (coils + some - 1) / some;
     p.moved = double(3 * COMPLEX * image * times) + 2 * maps +
               4 * double(COMPLEX * held / places);
-    p.calls = 3 * times;
+    p.calls = (transforms ? 3 : 2) * times;
     p.folds = p.points;
   }
   p.flight = p.moved;
@@ -388,7 +390,8 @@ inline std::vector<Pass> lines(const Operator &op) {
   for (std::size_t i = 0; i < found.size(); ++i) {
     const Row &r = found[i];
     Pass p;
-    p.calls = all * (i > 0 && i < outer ? SLABS : 1);
+    const auto inside = int64_t(COMPLEX * std::max(r.in, r.out)) / all;
+    p.calls = all * (i > 0 && i < outer ? cost::inner_slabs(inside) : 1);
     p.moved = COMPLEX * (r.in + r.out) + r.beside;
     p.work = r.work;
     p.flight = (COMPLEX * std::max(r.in, r.out) + r.beside) / p.calls;

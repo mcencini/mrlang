@@ -267,8 +267,11 @@ The same volume from 8 shots of spokes (`--radial 8`), 8192 spokes in all:
 | unrolled ADMM, a small network, coils move | 8.56 s, 608 MiB | 8.50 s, 608 MiB | 12.76 s, 17309 MiB |
 
 The 17 GB were a mistake: the gradient kept the samples of all coils in every iteration, as
-the normal operator was written out as `A^H A`. Repaired and to be measured again; on four
-cores the same case at a quarter of the size went from 7.1 s and 1173 MiB to 0.7 s and 244.
+the normal operator was written out as `A^H A`. Repaired, the three take 4.63 s and 2711 MiB,
+11.84 and 3105, 13.83 and 2746; on four cores the first at a quarter of the size went from
+7.1 s and 1173 MiB to 0.7 s and 244. Then a card began to take the correlation through its
+NUFFT in four pieces of the image's size (`_TurnedNormal.HALVES`): 1852 MiB instead of 2695
+for the first, 2246 instead of 3105 for the second, in the same time.
 
 The gradient by the poses through `A.N` holds no lines either. A shot is `T^H M T` with only
 `T` posed, so `Re <dN x, g> = Re <dT x, M T g> + Re <dT g, M T x>`, each with two volumes.

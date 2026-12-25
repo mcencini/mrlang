@@ -70,7 +70,10 @@ def _described(f, seen: list) -> tuple:
     """A factor as the planner reads it (counts.h, ``Factor``).  ``seen``: the
     arrays met so far, by which a map and its adjoint are known to be one."""
     g, adjoint = _inner(f)
-    kind = _KINDS.get(type(g).__name__, 0)
+    from ._linop import Coils
+
+    # Coil maps are maps however they lie: also a solver's, with the places in front.
+    kind = 4 if isinstance(g, Coils) else _KINDS.get(type(g).__name__, 0)
     axes, places, packed, many = (), getattr(g, "places", None), False, 0
     if kind == 1:
         axes = tuple(g.axes)

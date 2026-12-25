@@ -1142,6 +1142,12 @@ EXPORT int64_t mrlang_cpu_layer(Layer *f, int threads) {
   return layers(v, *f);
 }
 
+/// z = z shrunk by t in place, for a step that Python code takes.
+EXPORT void mrlang_cpu_shrink(void *z, const Layout *l, double t, int threads) {
+  Cpu v{threads};
+  v.shrink(z, t, *l);
+}
+
 #ifdef MRLANG_SINGLE
 
 namespace {

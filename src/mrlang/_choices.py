@@ -44,7 +44,7 @@ from ._call import extension
 TRIALS = 5
 #: Counts with every change that makes kernels of the same form faster or
 #: slower: what was timed before it is not looked at again.
-KERNELS = 3
+KERNELS = 6
 
 
 @dataclass(frozen=True)
@@ -472,6 +472,19 @@ def _folds(op) -> bool:
     return any(type(f).__name__ == "Fold" for f in plain)
 
 
+def _in_one_pass(op) -> bool:
+    """Whether the card's kernel for regular patterns (fold.cuh) takes ``op``, the
+    normal operator of one."""
+    from . import _lattice  # it asks the planner, which imports this module
+
+    factors = op._factors()
+    kinds = [type(getattr(f, "op", f)).__name__ for f in factors]
+    there = [isinstance(f, _lattice._Adjoint) for f in factors]
+    folded = [a for a, kind in zip(there, kinds, strict=True) if kind == "Fold"]
+    normal = kinds[0] == kinds[-1] == "Coils" and True in folded and False in folded
+    return normal and _lattice._in_one_pass(factors)
+
+
 def _volumes(op) -> bool:
     """Whether an operator transforms whole volumes of every coil."""
     factors = [getattr(f, "op", f) for f in op._factors()]
@@ -484,12 +497,15 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
     from ._compile import symbol
 
     parts, lean = [(1, op)], None
+    if "lines" in ways and _folds(op) and (device.type == "cpu" or _in_one_pass(op)):
+        # No bank of coil images, and up to twice as fast on a processor; only the
+        # smallest case timed, 4 x 240 x 240, was slower, 2.1 ms to 1.8
+        # (docs/design/regular-undersampling.md).  On an A40 1.5 to 5 times as fast
+        # and 20 to 60 MiB less, or 0.53 ms to 0.48 (5 x 136 x 156), where the
+        # formula had the plain kernels ahead: it does not see that their folds read
+        # the maps by indices.
+        return "lines"
     if device.type == "cpu":
-        if "lines" in ways and _folds(op):
-            # No bank of coil images, and up to twice as fast; only the smallest
-            # case timed, 4 x 240 x 240, was slower, 2.1 ms to 1.8
-            # (docs/design/regular-undersampling.md).
-            return "lines"
         threads = torch.get_num_threads()
         if "lines" in ways and _host.lines(op, threads) == _host.plain(op, threads):
             return "plain"  # the line kernel would hand the images to it

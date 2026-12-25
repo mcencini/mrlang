@@ -29,9 +29,11 @@ jobs:
           cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
           cmake --build build/compiler
-          # The rules and the planner of this commit, not of the shipped libraries.
+          # The rules, the planner and the runtime of this commit, not of the shipped
+          # libraries: kernels written by its compiler call its runtime.
           cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
           python tools/build_modules.py src/mrlang/_kernels --only call
+          PYTHONPATH=src python -c "import pathlib, mrlang._compile as c; c.build_runtime('cpu', pathlib.Path('src/mrlang/_kernels/runtime_cpu.so'))"
       - name: Compiler tests
         run: python -m pytest -q compiler/test
       - name: Frontend tests on the shipped kernels

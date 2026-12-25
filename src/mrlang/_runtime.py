@@ -102,7 +102,7 @@ def _cuda_packages() -> tuple[pathlib.Path, ...]:
 def kernel_path(name: str) -> pathlib.Path:
     """Where the library ``name`` is: beside the package or, for a card's, in
     one of the mrlang-cuda packages.  A path that is no file where there is none."""
-    path = _KERNEL_DIR / name
+    path = _unpacked(_KERNEL_DIR / name)
     # A folder named by MRLANG_KERNELS is used alone.
     if path.is_file() or "MRLANG_KERNELS" in os.environ or "_cuda." not in name:
         return path
@@ -110,11 +110,43 @@ def kernel_path(name: str) -> pathlib.Path:
     return next((p for p in theirs if p.is_file()), path)
 
 
+def _unpacked(path: pathlib.Path) -> pathlib.Path:
+    """``path``, made from ``path``.xz where that is newer: the repository holds a
+    library over GitHub's 100 MB a file so (tools/pack_library.py), wheels as it is.
+    In a folder that cannot be written the user's cache folder takes it."""
+    packed = path.with_name(path.name + ".xz")
+    if not packed.is_file():
+        return path
+    made = packed.stat().st_mtime_ns
+    cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser()
+    places = path, cache / "mrlang" / f"{made}-{path.name}"
+    for place in places:
+        if place.is_file() and place.stat().st_mtime_ns >= made:
+            return place
+    import lzma
+    import shutil
+
+    for place in places:
+        part = place.with_name(f"{place.name}.{os.getpid()}.tmp")
+        try:
+            place.parent.mkdir(parents=True, exist_ok=True)
+            with lzma.open(packed) as source, part.open("wb") as target:
+                shutil.copyfileobj(source, target, 1 << 20)
+            os.replace(part, place)  # whole, or not there: others may start now too
+        except OSError:
+            part.unlink(missing_ok=True)
+        else:
+            return place
+    return path
+
+
 def card_libraries() -> list[pathlib.Path]:
     """Every card library here."""
     folders = [_KERNEL_DIR]
     if "MRLANG_KERNELS" not in os.environ:
         folders += _cuda_packages()
+    for packed in _KERNEL_DIR.glob("*_cuda.so.xz"):
+        _unpacked(packed.with_suffix(""))
     return sorted(p for folder in folders for p in folder.glob("*_cuda.so"))
 
 
@@ -444,6 +476,9 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                     continue
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where
+            if kind == "cpu" and hasattr(lib, "mrlang_cpu_shrink"):
+                lib.mrlang_cpu_shrink.restype = None
+                lib.mrlang_cpu_shrink.argtypes = [ptr, ptr, f64, *where]
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64
@@ -1160,7 +1195,8 @@ def tune_lines(**settings: int) -> dict[str, int]:
     of 32), ``strided`` and ``inner``, the lines to a block along outer axes
     and along the innermost one (0 for the default, else 1 to 16), and
     ``bare``, the passes without their transforms (wrong answers; for timing
-    the loads and stores alone), and ``upto``, the pass after which a
+    the loads and stores alone; 2: without the table of the transforms
+    too), and ``upto``, the pass after which a
     kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass),
     and ``slabs``, how many slabs of the first axis the passes along the
     inner axes are taken in (0: the default of 4; 1: the whole volume), and

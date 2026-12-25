@@ -1,6 +1,6 @@
 //===- DevicePasses.cpp - shaping the data path for GPU targets -----------===//
 //
-// Three small passes used by the GPU pipelines, between bufferization and
+// Small passes used by the GPU pipelines, between bufferization and
 // the upstream parallel-loops-to-gpu conversion:
 //
 //   mri-reductions-innermost     reorder a pass so its parallel dimensions
@@ -15,6 +15,8 @@
 //                                (a memref.copy would be a host memcpy on
 //                                device pointers).
 //   mri-paired-accesses          a complex number moves by one instruction.
+//   mri-blocks-at-launch         the threads of a block are read by the kernel,
+//                                so that the runtime can fit them to the card.
 //
 // and one used by the CPU pipeline:
 //
@@ -26,6 +28,7 @@
 
 #include "mrlang/Dialect/MRI/Passes.h"
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -34,6 +37,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -337,6 +341,74 @@ struct ParallelizeOuterLoopsPass
   }
 };
 
+/// The tiling of a kernel's loop fixes the threads of a block: a thread's own
+/// index is `block * 256 + thread`, with 256 in the code.  How many threads
+/// a block should have depends on the card, though: on the registers the
+/// driver's compiler gives the kernel there, and on how many processors there
+/// are to fill.  The kernel therefore reads the size of the block it runs in
+/// (gpu.block_dim), and any size gives the same answer; the runtime chooses it
+/// at the launch (mrlang_cuda_launch_tiled in runtime/cuda/driver.c).
+struct BlocksAtLaunchPass
+    : PassWrapper<BlocksAtLaunchPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BlocksAtLaunchPass)
+  StringRef getArgument() const final { return "mri-blocks-at-launch"; }
+  StringRef getDescription() const final {
+    return "Kernels of tiled loops read the number of threads in their block";
+  }
+
+  /// The one affine.apply `id * step + first` an id of the kernel goes into.
+  template <typename Id> static affine::AffineApplyOp placed(gpu::GPUFuncOp f) {
+    affine::AffineApplyOp found;
+    WalkResult all = f.walk([&](Id id) {
+      if (id.getDimension() != gpu::Dimension::x)
+        return id->use_empty() ? WalkResult::advance() : WalkResult::interrupt();
+      for (Operation *user : id->getUsers()) {
+        auto apply = dyn_cast<affine::AffineApplyOp>(user);
+        AffineExpr d, s, first;
+        bindDims(f.getContext(), d);
+        bindSymbols(f.getContext(), s, first);
+        if (!apply || found || apply.getAffineMap().getNumResults() != 1 ||
+            apply.getAffineMap().getResult(0) != d * s + first)
+          return WalkResult::interrupt();
+        found = apply;
+      }
+      return WalkResult::advance();
+    });
+    return all.wasInterrupted() ? affine::AffineApplyOp() : found;
+  }
+
+  void runOnOperation() override {
+    SymbolTableCollection symbols;
+    WalkResult done = getOperation().walk([&](gpu::LaunchFuncOp launch) {
+      auto fail = [&](StringRef why) {
+        launch.emitError("the threads of this kernel's blocks are fixed: ") << why;
+        return WalkResult::interrupt();
+      };
+      auto f = symbols.lookupNearestSymbolFrom<gpu::GPUFuncOp>(
+          launch, launch.getKernelAttr());
+      if (!f)
+        return fail("no kernel");
+      auto block = placed<gpu::BlockIdOp>(f);
+      auto thread = placed<gpu::ThreadIdOp>(f);
+      if (!block || !thread)
+        return fail("not a tiled loop");
+      // Neighbouring threads take neighbouring steps, so that the step from a
+      // block to the next is its number of threads.
+      Value step = thread.getSymbolOperands()[0];
+      if (auto arg = dyn_cast<BlockArgument>(step))
+        step = launch.getKernelOperand(arg.getArgNumber());
+      if (!matchPattern(step, m_One()))
+        return fail("its threads are further apart than one step");
+      OpBuilder b(block);
+      Value size = b.create<gpu::BlockDimOp>(block.getLoc(), gpu::Dimension::x);
+      block->setOperand(1, size);
+      return WalkResult::advance();
+    });
+    if (done.wasInterrupted())
+      signalPassFailure();
+  }
+};
+
 /// A complex<f32> reaches the NVPTX back end as a struct of two floats, which
 /// it loads and stores one float at a time.  As a vector of two it is one
 /// 64-bit access, CUDA's float2.  Such an access must be aligned to 8 bytes:
@@ -421,6 +493,7 @@ struct PairedAccessesPass
 
 void mrlang::mri::registerDevicePasses() {
   PassRegistration<PairedAccessesPass>();
+  PassRegistration<BlocksAtLaunchPass>();
   PassRegistration<ParallelizeOuterLoopsPass>();
   PassRegistration<CopiesToLinalgPass>();
   PassRegistration<ReductionsInnermostPass>();

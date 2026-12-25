@@ -1,0 +1,99 @@
+"""The transform inside the line kernels (runtime/cuda/lines/transform.h), by
+itself: every length it takes, against the sum it stands for."""
+
+import pathlib
+import shutil
+import subprocess
+
+import pytest
+
+CXX = shutil.which("g++") or shutil.which("clang++")
+LINES = pathlib.Path(__file__).resolve().parents[2] / "runtime" / "cuda" / "lines"
+
+PROGRAM = r"""
+#include <cmath>
+#include <complex>
+#include <cstdio>
+#include <vector>
+#include "transform.h"
+using namespace mrlang_lines;
+
+/* Every length there is a kernel of this kind for, forward and back. */
+template <class L>
+int check(unsigned fewest)
+{
+	unsigned seen = 0;
+
+	for (unsigned P = 2; P <= 1280; P += 2) {
+
+		Length any;
+
+		if (!length_of(P, &any) || (std::is_same<L, Light>::value && !is_light(any)) ||
+			(std::is_same<L, Heavy>::value && is_light(any)))
+			continue;
+
+		const L l{ any };
+
+		std::vector<cplx> tw(P), x(P);
+
+		for (unsigned k = 0; k < P; k++) {
+
+			tw[k] = { (float)cos(-2 * M_PI * k / P), (float)sin(-2 * M_PI * k / P) };
+			x[k] = { (float)sin(k * 1.3 + .2), (float)cos(k * k * .7) };
+		}
+
+		std::vector<cplx> t(x);
+		std::vector<char> once(P, 0);
+		forward(t.data(), 1, 1, l, tw.data(), P, 0, 1);
+
+		double off = 0, all = 0;
+
+		for (unsigned j = 0; j < P; j++) {
+
+			const unsigned f = order(l, j);
+			std::complex<double> s = 0;
+
+			for (unsigned k = 0; k < P; k++)
+				s += std::complex<double>(x[k].x, x[k].y)
+					* std::polar(1., -2 * M_PI * (double)((size_t)k * f % P) / P);
+
+			off += std::norm(s - std::complex<double>(t[j].x, t[j].y));
+			all += std::norm(s);
+
+			if ((f >= P) || once[f]++ || (spot(l, f) != j))
+				return printf("order at %u of %u\n", j, P), 1;
+		}
+
+		if (off > 1e-13 * all)
+			return printf("forward %u: %g\n", P, sqrt(off / all)), 1;
+
+		inverse(t.data(), 1, 1, l, tw.data(), P, 0, 1);
+		off = all = 0;
+
+		for (unsigned k = 0; k < P; k++) {
+
+			off += pow(t[k].x / P - x[k].x, 2) + pow(t[k].y / P - x[k].y, 2);
+			all += pow(x[k].x, 2) + pow(x[k].y, 2);
+		}
+
+		if (off > 2e-13 * all)
+			return printf("inverse %u: %g\n", P, sqrt(off / all)), 1;
+
+		seen++;
+	}
+
+	return (seen > fewest) ? 0 : (printf("%u lengths\n", seen), 1);
+}
+
+int main(void) { return check<Length>(300) || check<Light>(40) || check<Heavy>(200); }
+"""
+
+
+@pytest.mark.skipif(CXX is None, reason="needs a C++ compiler")
+def test_every_length_is_its_sum_and_back(tmp_path):
+    source, program = tmp_path / "t.cpp", tmp_path / "t"
+    source.write_text(PROGRAM)
+    build = [CXX, "-std=c++17", "-O2", "-w", "-I", LINES, source, "-o", program]
+    subprocess.run(build, check=True)
+    done = subprocess.run([program], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout

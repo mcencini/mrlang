@@ -67,12 +67,18 @@ def _count_afresh(device: torch.device) -> None:
     torch.cuda.reset_peak_memory_stats(device)
 
 
+#: Of what the program holds, what patches together in a gradient may take beside it
+#: where they are known to be faster.
+_TIMED = 0.2
+
+
 def _room(device: torch.device) -> int:
     """Bytes that a pass may take for speed alone (``room`` in patches.h)."""
     if device.type != "cuda":
         return extension().room(*_stream.resident())
     highest = max(_HIGHEST.get(device, 0), torch.cuda.max_memory_allocated(device))
-    return extension().room(torch.cuda.memory_allocated(device), highest)
+    room = extension().room(torch.cuda.memory_allocated(device), highest)
+    return min(room, _stream.spare(device))
 
 
 class _Grid:
@@ -833,6 +839,7 @@ class _Job:
         self.wanted: list = []  # patches that stay recorded, and what that is
         self.graphs: list = []  # with the patches of each
         self.together = 1  # patches in one recorded pass
+        self.chosen = False  # by what there was room for
 
     def may_overwrite(self) -> bool:
         """Whether no patch reads what another has written."""
@@ -1090,7 +1097,7 @@ class _Job:
     def keep(self, plan, needs, weights) -> None:
         """Decides which patches stay recorded until the gradient: ``plan`` is that
         of all iterations of an unrolled network, None outside of one."""
-        self.wanted, self.graphs, self.together = [], [], 1
+        self.wanted, self.graphs, self.together, self.chosen = [], [], 1, False
         if self.random():  # the patches meet the same numbers one by one
             return
         if plan is not None:
@@ -1101,9 +1108,10 @@ class _Job:
         if not units:
             return
         kept, inside, more = self._kept(units[0])
-        self.together = self._recorded_at_once(inside + kept, more)
+        size = sum(w.numel() * w.element_size() for w in weights)
+        self.together = self._recorded_at_once(inside + kept + size, more)
+        self.chosen = True
         if plan is not None:
-            size = sum(w.numel() * w.element_size() for w in weights)
             image = self.flat.numel() * self.flat.element_size()
             inside += (self.together - 1) * max(more - kept, 0)
             most = plan.grant(len(units), kept, inside, image, size)
@@ -1119,9 +1127,22 @@ class _Job:
             # Of a processor's caches and threads the passes without a gradient know.
             limit = min(limit, pace.best.batch if pace else 1)
         asked = 0 if owner.batch == "auto" else owner.batch
-        room = 0 if asked else _room(owner.device)
-        budget = 0 if asked else _stream.budget(owner.device)
-        return extension().recorded(asked, limit, first, more, room, budget)
+        if asked:
+            return extension().recorded(asked, limit, first, more, 0, 0)
+
+        def fit(limit: int, room: int) -> int:  # the first has to run anyway
+            budget = _stream.budget(owner.device)
+            return extension().recorded(0, limit, first, more, first + room, budget)
+
+        found = fit(limit, _room(owner.device))
+        if owner.device.type == "cuda" and pace:
+            # As many as a pass without a gradient was timed to be faster with may take
+            # more: the gradient, of a network that runs twice, has most of the time
+            # (A40, DRUNet, 256^3 on 8 GB: a step takes 153 s with 2, 102 with 8).
+            held = torch.cuda.memory_allocated(owner.device)
+            room = min(int(_TIMED * held), _stream.spare(owner.device))
+            found = max(found, fit(min(limit, pace.best.batch), room))
+        return found
 
     def _kept(self, unit) -> tuple[int, int, int]:
         """The bytes a recorded patch keeps, those its gradient takes besides, and
@@ -1196,16 +1217,26 @@ class _Job:
         own = self.weights[
             : len(weights)
         ]  # not as unpacked, which may be other objects
+        if owner.device.type == "cuda":
+            # Side by side, before any activation.  Where the first pass made them
+            # they could each hold on to a large block of PyTorch's, long after the
+            # rest of it is free.
+            homes = [torch.empty_like(w) if t is None else None for w, t in zip(own, totals, strict=True)]  # fmt: skip # noqa: E501
+        else:
+            homes = [None] * len(own)
         # What is kept goes first, and its memory with it.
         there = {id(unit) for units, _ in self.graphs for unit in units}
         todo = [unit for unit in self._full() if id(unit) not in there]
         passes = [(units, made, set()) for units, made in self.graphs]
-        passes += [(units, None, set()) for units in _groups(todo, self.together)]
         self.graphs = []
+        if self.chosen and todo:  # what there is now, not when the image was made
+            kept, inside, more = self._kept(todo[0])
+            self.together = self._recorded_at_once(inside + kept, more)
+        passes += [(units, None, set()) for units in _groups(todo, self.together)]
         while passes:
             units, kept, summed = passes.pop(0)
             try:
-                with _networks.adding(own, totals, summed):
+                with _networks.adding(own, totals, summed, homes):
                     parts = self._back(net, units, kept, g, sigma, weights, needs)
             except torch.OutOfMemoryError as error:
                 if len(units) == 1:
@@ -1495,7 +1526,11 @@ class _Patched(Once):
             needs[1] &= learns
             behind, ctx.behind, ctx.done = ctx.behind, None, True
             with contextlib.nullcontext() if cuda else _runtime.heap_returned():
+                if cuda:  # what a solve left has other sizes than activations
+                    _stream.tidy(device)
                 made = ctx.job.pull(g, flat, sigma, wanted, needs, behind)
+                if cuda:
+                    _stream.tidy(device)
         ctx.job.flat = None
         dx, dsigma, totals = made
         # The iterations of a network share its weights: one sum for all of them goes
