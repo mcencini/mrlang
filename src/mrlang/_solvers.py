@@ -841,6 +841,7 @@ def admm(
             "and dynamic_rho out"
         )
     native = _native.library(b, device) is not None
+    rough = not recording and iters <= _native.ROUGH
     held = [
         n * (1 if native and _native.one_array(p, g, balance, b) else 2)
         for n, p, g in zip(sizes, priors, G, strict=True)
@@ -848,6 +849,12 @@ def admm(
     linear = [
         n for n, m, g in zip(sizes, held, G, strict=True) if g is not None and m != n
     ]
+    if native:
+        given = balance, b, rough
+        held = [
+            m / 2 if _native.halved(p, g, *given) else m
+            for m, p, g in zip(held, priors, G, strict=True)
+        ]
     unit = max(b.numel(), 1)
     vectors = 2 + sum(held) / unit + sum(len(g.axes) for g in fields)
     vectors += 3 if linear else 2
@@ -872,11 +879,7 @@ def admm(
     precond = _precond.bind(precond, images, like)
     inner = {"iters": _inner(cg_iters, precond), "tol": cg_tol, "check": 1}
     how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
-    order, parts = _native.movable(priors, G, balance, x0, precond, b)
-    parts = [
-        sizes[k[1]] / unit if n is None else n
-        for k, n in zip(order, parts, strict=True)
-    ]
+    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough)
     if not native:
         parts = []
     apart = _stream.apart(b, vectors, device, parts)

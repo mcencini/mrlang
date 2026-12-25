@@ -612,20 +612,24 @@ struct Split {
   int32_t kept, field; // with a grid: room for the factors of Shorter or
   int64_t each;        // Leaning, and how far apart those of the directions are
   Prox *second;        // null without a field, in buffer `field`
+  int64_t half;        // one array, in half precision: see halves.h
 };
 
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
-template <class V> void blend(V &v, const Prox &g, double t, const Blend &b) {
+template <class V, class W, class O>
+void blend(V &v, const Prox &g, double t, const Blend<W, O> &b) {
   if (g.rank <= MAX_RANK && g.shape[0] > 0)
     v.shaped(g.rank, g.shape);
   if (g.kind == PROX_CLAMP)
-    v.run(Blended<true>{b, 0}, g.size, {}, {}, false);
+    v.run(Blended<true, W, O>{b, 0}, g.size, {}, {}, false);
   else if (g.kind == PROX_SCALE || t <= 0)
-    v.run(Blended<false>{b, real(g.kind == PROX_SCALE ? 1 / (1 + t) : 1)}, g.size, {}, {}, false);
+    v.run(Blended<false, W, O>{b, real(g.kind == PROX_SCALE ? 1 / (1 + t) : 1)}, g.size, {}, {},
+          false);
   else if (g.kind == PROX_TANGENT)
-    v.leaning(b.w, static_cast<cx *>(g.point), t, g.layout, Leaned{b, static_cast<cx *>(g.point)});
+    v.leaning(b.w, static_cast<cx *>(g.point), t, g.layout,
+              Leaned<W, O>{b, static_cast<cx *>(g.point)});
   else
-    v.shrunk(b.w, t, g.layout, Shrunk{b});
+    v.shrunk(b.w, t, g.layout, Shrunk<W, O>{b});
 }
 
 struct Admm {
@@ -672,52 +676,90 @@ template <class V> int64_t admm(V &v, Admm &f) {
   };
   f.cg_done = 0;
 
-  // The steps of a split with one array.
+  // act(w), the one array of a split
+  double unit = 0; // of those in half precision; zero as long as they are
+  auto held_in = [&](Split &s, auto act) {
+    if constexpr (sizeof(real) == 4)
+      if (s.half) {
+        const double u = unit > 0 ? unit : 1;
+        return act(Halved{static_cast<Half *>(buffers[s.z]), float(u), float(1 / u)});
+      }
+    act(Whole{static_cast<cx *>(buffers[s.z])});
+  };
+  // Once there is an image.  Its root mean square is 8 of them: up to 8000 times
+  // that and down to 1e-5 of it, entries have all their digits.
+  auto measure = [&] {
+    if (unit > 0)
+      return;
+    double most = 0, size = 0;
+    bool any = false;
+    for (int64_t j = 0; j < f.count; ++j)
+      if (f.splits[j].half) {
+        any = true;
+        most = std::max(most, f.splits[j].prox->weight / rho);
+      }
+    if (!any)
+      return;
+    v.norm(x, S0, f.n);
+    v.read(S0, 1, &size);
+    unit = std::max(std::sqrt(size / double(f.n)) / 8, most / 4096);
+    unit = unit > 1e-30 && unit < 1e30 ? unit : 1;
+  };
+  // The steps of a split with one array: out = of_g g + of_z z + of_w w.
   auto single = [&](Split &s, void *g, double of_g, double of_z, double of_w, void *out) {
-    blend(v, *s.prox, s.prox->weight / rho,
-          Blend{static_cast<cx *>(buffers[s.z]), static_cast<cx *>(g), static_cast<cx *>(out),
-                real(of_g), real(of_z), real(of_w)});
+    held_in(s, [&](auto w) {
+      blend(v, *s.prox, s.prox->weight / rho,
+            Blend<decltype(w), Whole>{w,
+                                      static_cast<cx *>(g),
+                                      {static_cast<cx *>(out)},
+                                      real(of_g),
+                                      real(of_z),
+                                      real(of_w)});
+    });
   };
-  auto strained = [&](Split &s) { // its part of w for E v
-    return static_cast<cx *>(buffers[s.z]) + s.grid->rank * f.n;
-  };
-  // w = of_z z + of_w w, all of it
-  auto within = [&](Split &s, double of_z, double of_w) {
-    single(s, nullptr, 0, of_z, of_w, buffers[s.z]);
-    if (s.second)
-      blend(v, *s.second, s.second->weight / rho,
-            Blend{strained(s), nullptr, strained(s), 0, real(of_z), real(of_w)});
+  // w = of_g g + of_z z + of_w w, all of it
+  auto within = [&](Split &s, void *g, double of_g, double of_z, double of_w) {
+    held_in(s, [&](auto w) {
+      using W = decltype(w);
+      const real a = real(of_g), b = real(of_z), c = real(of_w);
+      blend(v, *s.prox, s.prox->weight / rho, Blend<W, W>{w, static_cast<cx *>(g), w, a, b, c});
+      if (!s.second)
+        return;
+      w = w + s.grid->rank * f.n; // the part for E v
+      blend(v, *s.second, s.second->weight / rho, Blend<W, W>{w, nullptr, w, 0, b, c});
+    });
   };
   const Split *known = nullptr; // whose factors are there already
   // act(z1, z2) from the factors of w as it is: z2 is that of `second`, if any
   auto shrinkage = [&](Split &s, auto act) {
-    auto *w = static_cast<cx *>(buffers[s.z]);
     void *room = buffers[s.kept];
     const int64_t shared = s.each ? 0 : f.n;
     const bool there = known == &s;
     known = &s;
-    auto leaning = [&](const Prox &g, cx *w, cx *c) {
+    auto leaning = [&](const Prox &g, auto w, cx *c) {
       auto *p = static_cast<cx *>(g.point);
       if (!there)
         v.leaning(w, p, g.weight / rho, g.layout, Keep<cx>{c, shared});
-      return Leaning{w, c, f.n, s.each, p};
+      return Leaning<decltype(w)>{w, c, f.n, s.each, p};
     };
-    auto shorter = [&](const Prox &g, cx *w, real *c) {
+    auto shorter = [&](const Prox &g, auto w, real *c) {
       const double t = g.weight / rho;
       if (!there && t > 0)
         v.shrunk(w, t, g.layout, Keep<real>{c, shared});
       else if (!there)
         v.zero(c, (f.n + 1) / 2 * (s.each ? s.grid->rank : 1));
-      return Shorter{w, c, f.n, s.each};
+      return Shorter<decltype(w)>{w, c, f.n, s.each};
     };
-    auto both = [&](auto make, auto *c, int64_t apart) {
-      const auto z = make(*s.prox, w, c);
-      act(z, s.second ? make(*s.second, strained(s), c + apart) : z);
-    };
-    if (s.prox->kind == PROX_TANGENT && s.prox->weight > 0)
-      both(leaning, static_cast<cx *>(room), f.n);
-    else
-      both(shorter, static_cast<real *>(room), (f.n + 1) / 2 * 2);
+    held_in(s, [&](auto w) {
+      auto both = [&](auto make, auto *c, int64_t apart) {
+        const auto z = make(*s.prox, w, c);
+        act(z, s.second ? make(*s.second, w + s.grid->rank * f.n, c + apart) : z);
+      };
+      if (s.prox->kind == PROX_TANGENT && s.prox->weight > 0)
+        both(leaning, static_cast<cx *>(room), f.n);
+      else
+        both(shorter, static_cast<real *>(room), (f.n + 1) / 2 * 2);
+    });
   };
   auto field = [&](Split &s) { return s.second ? buffers[s.field] : nullptr; };
   // out = base + factor G^H (z - u)
@@ -735,12 +777,12 @@ template <class V> int64_t admm(V &v, Admm &f) {
       shrinkage(s, [&](auto z1, auto z2) {
         const Differences<V> d{v, *s.grid, f.n};
         if (s.second)
-          d.advance(x, z1, z2, field(s), buffers[s.z], a);
+          d.advance(x, z1, z2, field(s), z1.w, a);
         else
-          d.advance(x, z1, buffers[s.z], a);
+          d.advance(x, z1, z1.w, a);
       });
     else
-      single(s, x, a, -a, 1.0, buffers[s.z]);
+      within(s, x, a, -a, 1.0);
     known = nullptr;
   };
   // The fields, for x as it is: before a linear solve and, `back`, after it.
@@ -760,7 +802,14 @@ template <class V> int64_t admm(V &v, Admm &f) {
     identities += s.forward == nullptr && s.grid == nullptr;
     splits += s.size;
     if (s.u < 0) { // w = G x
-      v.combine(false, f.started && !s.grid ? 1.0 : 0.0, x, buffers[s.z], s.size);
+      if (f.started)
+        measure();
+      if (!f.started || s.grid)
+        v.zero(buffers[s.z], s.half ? (s.size + 1) / 2 : s.size);
+      else
+        held_in(s, [&](auto w) {
+          v.run(Store<decltype(w)>{static_cast<cx *>(x), w}, s.size, {}, {}, false);
+        });
       if (s.second)
         v.zero(buffers[s.field], s.grid->rank * f.n);
       if (f.started && s.grid)
@@ -806,7 +855,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
     for (int64_t j = 0; j < f.count; ++j) {
       Split &s = f.splits[j];
       if (s.u < 0) {
-        within(s, 1 - factor, factor);
+        within(s, nullptr, 0, 1 - factor, factor);
         continue;
       }
       void *z = buffers[s.z], *u = buffers[s.u];
@@ -911,6 +960,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
       return -1;
     f.cg_done += did;
     started = true;
+    measure();
     if (f.image_only && i + 1 == f.iters && !f.residuals) {
       // The priors would only change z and u, and one may be a large network.
       v.flush();
@@ -1028,7 +1078,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
   if (!f.image_only) // the duals are asked for
     for (int64_t j = 0; j < f.count; ++j)
       if (f.splits[j].u < 0)
-        within(f.splits[j], -1, 1);
+        within(f.splits[j], nullptr, 0, -1, 1);
   f.rho = rho;
   return i;
 }

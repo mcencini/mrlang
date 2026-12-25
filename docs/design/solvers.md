@@ -296,6 +296,33 @@ The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` 
 point `p`, in the same form. Forward and backward through total variation at 96^3
 with 8 coils the peak fell from 204 to 151 MiB.
 
+### Half precision for the splits of total variation
+
+ADMM reads and writes `w = z + u` once an iteration and computes nothing in it, and it is
+the largest thing it holds: one image a direction for total variation, nine in 3-D for the
+generalized one. In a solve that nobody differentiates, of at most 200 iterations, it is
+held in half precision (`runtime/common/halves.h`), in units of an eighth of the image's
+root mean square; the passes compute in single precision as before. 128^3, 4 coils, 4 cores,
+8 iterations, memory beside the data:
+
+| | single | half | image differs by |
+|---|---|---|---|
+| total variation | 619 ms, 98 MiB | 642 ms, 74 MiB | 1.5e-5 |
+| generalized | 1130 ms, 257 MiB | 1049 ms, 185 MiB | 1.4e-5 |
+
+After 100 iterations the image differs by 3e-5 to 1e-4. With bfloat16 it was ten times
+that. In directions that the data hardly see the differences add up: after 1500 iterations
+on random data they reached 4e-3, so longer solves stay in single precision. So does an L1
+norm on the image itself, where one array is one image, its errors are the image's, and
+nothing was gained in time. `MRLANG_HALVES=0` turns it off.
+
+The conversion is written with integers, because GCC 12 and 13 make no vector code of
+`_Float16` (three times slower). Two more things kept these passes from being vector code at
+all, before halves too: a reduction over an array in the loop, and loops over the axes that
+GCC did not unroll in time (`entries` in `runtime/cpu/solvers.cpp`, `MRLANG_UNROLL`). 96^3,
+4 cores: the last step of a generalized split 9.9 to 5.2 ms, a sweep over its field 10.4 to
+7.8 ms.
+
 ### A stack of images
 
 The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior

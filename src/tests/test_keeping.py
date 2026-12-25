@@ -318,9 +318,9 @@ def unrolled(name, device):
     block = {
         "ist": lambda: mr.ISTBlock(P.L1(0.01), eigen=True),
         "fista": lambda: mr.FISTABlock(P.L1(0.01), eigen=True),
-        "admm": lambda: mr.ADMMBlock(P.TotalVariation(3, 0.01)),
-        "tgv": lambda: mr.ADMMBlock(P.TotalGeneralizedVariation(3, 0.01)),
-        "pridu": lambda: mr.PRIDUBlock([P.TotalVariation(3, 0.01), P.L1(0.01)]),
+        "admm": lambda: mr.ADMMBlock(P.TotalVariation((0, 1, 2), 0.01)),
+        "tgv": lambda: mr.ADMMBlock(P.TotalGeneralizedVariation((0, 1, 2), 0.01)),
+        "pridu": lambda: mr.PRIDUBlock([P.TotalVariation((0, 1, 2), 0.01), P.L1(0.01)]),
     }[name]()
     A, b = encoding(device), cplx(N, N, N, seed=4).to(device).requires_grad_()
     settings = [p.requires_grad_() for p in block.parameters()]

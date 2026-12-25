@@ -964,6 +964,7 @@ class Split(ctypes.Structure):
         *[(n, ctypes.c_int32) for n in ("kept", "field")],
         ("each", ctypes.c_int64),
         ("second", ctypes.POINTER(Prox)),
+        ("half", ctypes.c_int64),
     ]
 
 
@@ -1236,9 +1237,12 @@ def admm(
         turns = iters + 1, x0 is None
         steps.append([ProxStep(q, part, pool, *turns, c) for _, part, q in halves])
         pairs.append([Program(o, pool) for o in (g, g.H)] if programs[j] else None)
-        z = pool.add(_room(b, device, shape, ("z", j) in away))
+        half = halved(p, g, balance, x, image_only and iters <= ROUGH)
+        there = ((size + 1) // 2,) if half else shape
+        z = pool.add(_room(b, device, there, ("z", j) in away))
         if single[j]:
             splits.append(Split(None, None, None, size, z, -1, -1, 0))
+            splits[-1].half = half
             duals.append(z)
             if g is not None:
                 own = grid(b.shape, g)
@@ -1330,9 +1334,28 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
     return grid(like.shape, g) is not None and layout(g.oshape, joint) is not None
 
 
-def movable(priors, G, balance, x0, precond, like) -> tuple[list, list[int]]:
+#: More iterations than this ask for more digits than halves have: in directions that
+#: the data hardly see, what each one rounds adds up.
+ROUGH = 200
+
+
+def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
+    """Whether that one array is in half precision (runtime/common/halves.h): that of
+    total variation, plain or generalized, with one or more images a direction, for a
+    ``rough`` solve: nobody sees that array, and there are at most ``ROUGH`` iterations.
+    The image after a hundred changes by about 1e-4 of its norm.  Without differences it
+    is one image, whose errors are the result's: there it stays as it is."""
+    if g is None or not rough or like.dtype != torch.complex64:
+        return False
+    wanted = os.environ.get("MRLANG_HALVES", "") != "0"
+    return wanted and one_array(prior, g, balance, like)
+
+
+def movable(
+    priors, G, balance, x0, precond, like, rough=False
+) -> tuple[list, list[float]]:
     """The arrays of ADMM that only its own passes touch, least used first,
-    and their sizes as a multiple of the image (None: that of ``G x``).
+    and their sizes as a multiple of the image.
 
     What a prior's transform reads or writes is not among them, nor what a
     compiled low-rank or wavelet step works in, nor the residual where a
@@ -1357,7 +1380,15 @@ def movable(priors, G, balance, x0, precond, like) -> tuple[list, list[int]]:
         found.append("x")
     if precond is None:
         found.append("r")
-    return found, [None if type(k) is tuple else 1 for k in found]
+    sizes = []
+    for k in found:
+        n = 1.0
+        if type(k) is tuple:
+            g, p = G[k[1]], priors[k[1]]
+            n = 1.0 if g is None else math.prod(g.oshape) / max(like.numel(), 1)
+            n *= 0.5 if halved(p, g, balance, like, rough) else 1.0
+        sizes.append(n)
+    return found, sizes
 
 
 class Point(ctypes.Structure):
