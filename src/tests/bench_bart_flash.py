@@ -25,7 +25,7 @@ import sys
 import time
 
 import torch
-from bench_bart_t1 import bart, card, read, said, scales
+from bench_bart_t1 import bart, card, read, said, scales, write
 
 # ``func/opts.sh``
 SIDE, PULSES, COILS, SPOKES = 192, 1000, 5, 15
@@ -44,10 +44,10 @@ SETTINGS |= {"cg_iters": 250, "step": 0.95}
 def prepare() -> None:
     used = IMAGES * SPOKES
     bart("traj", *f"-x{2 * SIDE} -y1 -s7 -c -G -t{PULSES} -D -r".split(), "a")
-    bart("scale", "--", 0.5, "a", "b")
-    bart("extract", 10, 0, used, "b", "a")
-    bart("reshape", 4 + 1024, SPOKES, IMAGES, "a", "b")
-    bart("transpose", 5, 10, "b", "traj")
+    # Cut and reshaped here: bartorch's command line takes the numbers of
+    # BART's ``extract`` and ``reshape`` for files.
+    k = 0.5 * read("a").reshape(PULSES, 2 * SIDE, 3)[:used]
+    write("traj", k.reshape(IMAGES, 1, 1, SPOKES, 2 * SIDE, 3))
     train = f"IR-FLASH,TR={TR},TE={TE},FA={FLIP},Nrep={used},Trf={RF},BWTP=4,"
     train += "ipl=0.01,ppl=0,sl-grad=0.012,isp=0.005,slice-thickness=0.03,Nspins=41"
     for i, (t1, t2) in enumerate(zip(T1, T2, strict=True)):
@@ -55,16 +55,17 @@ def prepare() -> None:
         bart("sim", "--ODE", "--seq", train, *times, f"tube{i}")
     bart("join", 6, *(f"tube{i}" for i in range(len(T1))), "curves")
     bart("phantom", "--SONAR", "-s8", "-b", "-k", "-t", "traj", "a")
-    bart("reshape", 4 + 32, 1, used, "a", "shapes")
-    bart("fmac", "-s", 64, "shapes", "curves", "a")
-    bart("reshape", 4 + 32, SPOKES, IMAGES, "a", "b")
+    shapes = read("a").squeeze()  # (tubes, images, coils, spokes, samples)
+    curves = read("curves").reshape(len(T1), IMAGES, 1, SPOKES, 1)
+    ksp = (shapes * curves).sum(0)
+    write("b", ksp.reshape(IMAGES, 1, -1, SPOKES, 2 * SIDE, 1))
     bart("noise", "-n", 1, "-s", 42, "b", "a")
     bart("cc", "-p", COILS, "-A", "a", "data")
     bart("phantom", "--SONAR", f"-x{SIDE}", "-b", "tubes")
     bart("morphop", "-e", 3, "tubes", "rois")
     bart("index", 5, IMAGES, "a")
     bart("scale", TR * SPOKES, "a", "TI")
-    for name in ("a", "b", "shapes"):
+    for name in ("a", "b"):
         for end in (".hdr", ".cfl"):
             os.remove(name + end)
 
