@@ -164,14 +164,17 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 
 1. **Memory nobody needs again.** Three shots are rotation, encoding and rotation
    back, three kernels. They fit in the answer and one volume only if each may write over
-   what it reads. The kernels can now be told so (`spend`, beside `keep` in `lines.cuh`:
-   211 to 107 MiB on a regular pattern), and the short-transform normal
-   can work in place; the measurement above says so by hand. The planner has to: which
-   array is dead after which step, and which kernel may work in place (`_apply._run`,
-   then the list of a whole step, docs/design/whole-step.md).
-2. **A sum whose terms share both ends.** `sum of T_s^H N_s T_s` is seen as separate products.
-   The rule for sums (`SideBySide`) joins terms with one encoding and different weights;
-   here the two rotations differ as well, by their numbers alone.
+   what it reads. The kernels can now be told so (`spend`, beside `keep` in `lines.cuh`),
+   and the short-transform normal can work in place; the 107 MiB above were reached by
+   saying so by hand. The planner has to: which array is dead after which step, and which
+   kernel may work in place (`_apply._run`, then the list of a whole step,
+   docs/design/whole-step.md).
+2. **An entry in the catalog.** The sum over shots of `T.H @ E.N @ T`, written as plain algebra
+   with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel at hand the
+   terms run one after another and add into one answer, in the time of the handmade
+   kernel, at 160 MiB until 1 is done. One form serves every pose, there and back, because
+   the adjoint of a ramp is a ramp. It is not in the catalog yet, as `RigidTransform` and
+   `ShotSense` do not ask for it.
 3. **Irregular lines.** By hand a shot's few rows are read by a small matrix along y,
    a tile at a time, and no coil image exists. The compiler transforms whole
    lines and holds a coil's volume: the 95 MiB above.
@@ -182,8 +185,7 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 6. **A card.** `turns.cuh` has loops for a processor only; a card's kernel answers "not mine"
    and is left out of its library. The passes `rigid.cu` has can become the template.
 
-Until 1 to 3 are done `ShotSense` keeps its handmade kernels, and no catalog entry is made:
-one form serves every pose, but nothing would call it.
+Until 1, 3 and 6 are done `ShotSense` keeps its handmade kernels.
 
 ## Order
 

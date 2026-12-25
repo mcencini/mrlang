@@ -1137,9 +1137,9 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
     for (int i : found.legs[l].ramps) {
       auto ramp = cast<RampOp>(factors[i].op);
       const std::string a = std::to_string(argumentOf(ramp.getNumbers()));
-      const bool each = cast<RankedTensorType>(ramp.getNumbers().getType()).getRank() == 3;
+      const bool each = cast<RankedTensorType>(ramp.getNumbers().getType()).getRank() == 2;
       os << "\tlegs[" << l << "].add((const double*)a" << a << " + o" << a << (each ? " + i * t" + a + "_0" : "")
-         << " + " << ramp.getRow() << " * t" << a << (each ? "_1" : "_0") << ", " << (factors[i].adjoint ? "-1." : "1.")
+         << ", " << (factors[i].adjoint ? "-1." : "1.")
          << ");\n";
     }
   }

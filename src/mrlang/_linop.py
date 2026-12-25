@@ -785,34 +785,43 @@ class Ramp(LinearOperator):
 
         exp(-2j pi f (moved + lo c_lo + hi c_hi))
 
-    ``numbers`` are ``(rows, 3)`` in double precision, ``(lo, hi, moved)`` in row
-    ``row``, or ``(arrays, rows, 3)`` with their own for each array along the
-    axis in front of the last three; ``c`` counts places from ``size // 2``
-    along the two others of the last three axes, ``lo`` along the inner one.
-    The phases are worked out in the pass that uses them and are an array
-    nowhere (``mri.ramp``)."""
+    ``numbers`` are ``(lo, hi, moved)`` in double precision, or ``(arrays, 3)``,
+    their own for each array along the axis in front of the last three; ``c``
+    counts places from ``size // 2`` along the two others of the last three
+    axes, ``lo`` along the inner one.  The phases are worked out in the pass
+    that uses them and are an array nowhere (``mri.ramp``)."""
 
-    def __init__(self, shape, numbers: torch.Tensor, axis: int, row: int = 0) -> None:
+    def __init__(self, shape, numbers: torch.Tensor, axis: int) -> None:
         self.ishape = self.oshape = tuple(int(n) for n in shape)
         self.axis = axis % len(self.ishape)
         if len(self.ishape) < 3 or self.axis < len(self.ishape) - 3:
             raise ValueError(f"one of the last three axes of {self.ishape}, not {axis}")
-        lead = self.ishape[-4:-3] if numbers.dim() == 3 else ()
-        if numbers.shape != (*lead, *numbers.shape[-2:-1], 3):
-            raise ValueError(f"numbers are ([arrays,] rows, 3), not {numbers.shape}")
-        if numbers.dtype != torch.float64:
-            raise ValueError("numbers are in double precision")
-        self.numbers, self.row = numbers, int(row)
+        lead = self.ishape[-4:-3] if numbers.dim() == 2 else ()
+        if numbers.shape != (*lead, 3) or numbers.dtype != torch.float64:
+            raise ValueError(
+                "numbers are ([arrays,] 3) in double precision, not "
+                f"{tuple(numbers.shape)} in {numbers.dtype}"
+            )
+        self.numbers = numbers.contiguous()
+        self._made = numbers, False  # these, or the negative of these
+
+    def _reversed(self) -> LinearOperator:
+        """A ramp as well, so that a rotation back is the kernel of one there."""
+        given, negative = self._made
+        new = Ramp(self.ishape, -self.numbers, self.axis)
+        new._made = given, not negative
+        return new
 
     def _unitary(self):
-        this = (Ramp, self.ishape, self.axis, id(self.numbers), self.row)
-        return (*this, False), (*this, True), True, True
+        given, negative = self._made
+        this = (Ramp, self.ishape, self.axis, id(given))
+        return (*this, negative), (*this, not negative), True, True
 
     def _emit(self, e: Emitter) -> str:
         t = _tensor_type(self.numbers.dim(), torch.float64)
         return e.emit(
             f"mri.ramp {e.weight(self.numbers, t)} "
-            f"{{axis = {self.axis} : i64, row = {self.row} : i64}} : {t} as {self.type}"
+            f"{{axis = {self.axis} : i64}} : {t} as {self.type}"
         )
 
 

@@ -93,13 +93,12 @@ def MRI_RampOp : MRI_Op<"ramp", [Pure]> {
     the transform and its adjoint that is a shift of every line by its own
     number of places: a shear, or a move of all of them.
 
-    `(lo, hi, moved)` is row `row` of `numbers`, in double precision, or
-    `numbers[s, row]` for the `s`-th array along the axis in front of the last
-    three: a pose for every shot, say.  The
-    weights follow from them and are an array nowhere.  The operator is
+    `(lo, hi, moved)` are `numbers`, in double precision, or `numbers[s]` for
+    the `s`-th array along the axis in front of the last three: a pose for
+    every shot, say.  The weights follow from them and are an array nowhere.  The operator is
     unitary; its adjoint is the ramp of the negative numbers.
   }];
-  let arguments = (ins AnyRankedTensor:$numbers, I64Attr:$axis, I64Attr:$row);
+  let arguments = (ins AnyRankedTensor:$numbers, I64Attr:$axis);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$numbers attr-dict `:` type($numbers) `as` type($result)";
   let hasVerifier = 1;

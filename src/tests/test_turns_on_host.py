@@ -38,7 +38,7 @@ def product(shape, p, axes):
     lead, A = len(shape) - 3, None
     for j, axis in enumerate(axes):
         F = FFT(shape, axes=(lead + axis,), centred=False)
-        leg = F.H @ Ramp(shape, p, lead + axis, j) @ F
+        leg = F.H @ Ramp(shape, p[..., j, :], lead + axis) @ F
         A = leg if A is None else leg @ A
 
     def steps(x, adjoint):
@@ -121,7 +121,7 @@ def _rel(a, b):
 
 
 def test_what_is_no_leg_is_refused():
-    p = torch.zeros(1, 3, dtype=torch.float64)
+    p = torch.zeros(3, dtype=torch.float64)
     with pytest.raises(ValueError, match="last three axes"):
         Ramp((4, *SHAPE), p, axis=0)
     with pytest.raises(ValueError, match="double precision"):
