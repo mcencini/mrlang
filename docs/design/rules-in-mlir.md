@@ -434,7 +434,21 @@ The kernels one by one showed what the handmade code wasted, at 256^3:
 - A filter takes every other entry of a row, and the threads of a warp then asked half of the banks
   of shared memory. Even and odd entries lie apart now.
 
-Checked with the card's blocks on a processor; not timed again yet.
+The same runs with 4f2d67aa, there / back in ms and MiB above the input:
+
+| | the priors' transform | `mr.Wavelet` |
+|---|---|---|
+| 128 x 128 x 128 | 0.33, 18 / 0.39, 18 | 0.34, 16 / 0.40, 16 |
+| 192 x 192 x 192 | 0.53, 62 / 0.63, 62 | 0.52, 54 / 0.63, 54 |
+| 256 x 256 x 256 | 1.01, 146 / 1.19, 146 | 1.00, 128 / 1.22, 128 |
+| 32 x 432 x 496 | 0.47, 60 / 0.56, 60 | 0.47, 52 / 0.57, 52 |
+| 1024 x 1024 | 0.15, 10 / 0.16, 10 | 0.15, 8 / 0.16, 8 |
+
+Card against processor differs by 1.4e-7 at most. The two columns agree because both run the same
+passes: the compiler finds the levels and calls the template, whose loops are written by hand,
+as those of the line kernels are. In the plane 0.06 of the 0.15 ms are kernels, the rest is
+launches and Python. The prior's whole step with the coarser bands in the image's memory
+is not timed yet.
 
 ## Order
 
