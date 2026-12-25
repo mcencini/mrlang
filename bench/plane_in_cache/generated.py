@@ -80,9 +80,26 @@ def volume(items, P, coils, rank):
     return C.H @ Z.H @ F.H @ K @ F @ Z @ C, torch.randn(image, **new), plain
 
 
+def cine(items, P, coils, _):
+    """bench/cases.py, normal-cine: frames of a slice, each with lines of its own."""
+    new = dict(dtype=torch.complex64, device="cuda")
+    maps = torch.randn(coils, P, P, **new)
+    mask = (torch.rand(items, P, 1, device="cuda") < 0.3).float()
+
+    def plain(x):
+        order = torch.fft.ifftshift(mask, -2)
+        y = torch.zeros_like(x)
+        for m in maps:
+            y += m.conj() * torch.fft.ifft2(torch.fft.fft2(m * x) * order)
+        return y
+
+    N = mr.Sense(maps, mask=mask, basis=(None,)).N
+    return N, torch.randn(items, P, P, **new), plain
+
+
 def problem(kind, items, P, coils, rank=4):
     torch.manual_seed(0)
-    if kind in ("subspace", "volume"):
+    if kind in ("subspace", "volume", "cine"):
         return globals()[kind](items, P, coils, rank)
     new = dict(dtype=torch.complex64, device="cuda")
     image, N = (items, P, P), 2 * P if kind == "filled" else P
