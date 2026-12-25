@@ -890,7 +890,6 @@ class Apart:
         return self.program.native
 
     def __init__(self, places, pool: Pool) -> None:
-        flat, room = places.flat, places.maps
         self.places = places
         own = places.vectors()
         self.pool = Pool(own)
