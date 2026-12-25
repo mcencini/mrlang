@@ -415,7 +415,8 @@ class ADMMBlock(ProximalBlock):
         self.rho, self.alpha = self.setting(rho), self.setting(alpha)
         if self.rho.dim() > 1 or not self.rho.numel() or bool((self.rho <= 0).any()):
             raise ValueError("rho is a positive value, or a sequence of them")
-        self.cg_iters, self.cg_tol = _inner(cg_iters, precond), float(cg_tol)
+        solve = _inner(cg_iters, cg_tol, 0.0, precond)
+        self.cg_iters, self.cg_tol = solve["iters"], solve["tol"]
         self.precond = precond
 
     @property

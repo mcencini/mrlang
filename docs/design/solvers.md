@@ -118,7 +118,7 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
-On an A40 at d35af46, `bench/layers.py cuda 192`, eight steps; training is milliseconds
+On an A40 at be7d988, `bench/layers.py cuda 192`, eight steps; training is milliseconds
 and the peak on the card beside what was held before:
 
 | | PyTorch: forward | training | peak | C++: forward | training | peak |
@@ -130,13 +130,16 @@ and the peak on the card beside what was held before:
 | ADMM, total generalized variation | 31.7 | 105 | 102 | 16.3 | 31.6 | 72 |
 | PRIDU, total variation | 3.2 | 9.5 | 48 | 3.0 | 6.8 | 33 |
 | PRIDU, total generalized variation | 8.2 | 30.8 | 103 | 3.7 | 8.6 | 71 |
-| 192^3, 4 coils: IST, L1 | 75.6 | 152 | 1325 | 62.7 | 131 | 324 |
-| FISTA, L1 | 80.3 | 162 | 1379 | 65.7 | 134 | 378 |
-| ADMM, L1 | 482 | 849 | 1433 | 339 | 682 | 486 |
-| ADMM, total variation | 596 | 1075 | 2540 | 369 | 750 | 1134 |
-| ADMM, total generalized variation | 1659 | 6494 | 7454 | 536 | 1188 | 3564 |
-| PRIDU, total variation | 121 | 267 | 2783 | 87.0 | 208 | 1242 |
-| PRIDU, total generalized variation | 443 | 1878 | 7292 | 152 | 446 | 3078 |
+| 192^3, 4 coils: IST, L1 | 75.5 | 152 | 1325 | 62.6 | 129 | 298 |
+| FISTA, L1 | 81.4 | 162 | 1379 | 65.4 | 134 | 352 |
+| ADMM, L1 | 482 | 848 | 1433 | 343 | 684 | 460 |
+| ADMM, total variation | 596 | 1076 | 2540 | 369 | 753 | 1053 |
+| ADMM, total generalized variation | 1660 | 6494 | 7454 | 536 | 1183 | 3322 |
+| PRIDU, total variation | 121 | 267 | 2783 | 86.8 | 206 | 1161 |
+| PRIDU, total generalized variation | 443 | 1878 | 7292 | 152 | 408 | 2836 |
+
+Without half precision (`MRLANG_HALVES=0`) the memory of the C++ steps at 192^3 is 26 to
+242 MiB larger, and no training step is faster.
 
 At 192^3 the images kept for the gradient wait in host memory (`_stream.aside`), which
 is most of the smaller peak. Where the card has 16 times an image free the copies have a
@@ -340,6 +343,15 @@ that. In directions that the data hardly see the differences add up: after 1500 
 on random data they reached 4e-3, so longer solves stay in single precision. So does an L1
 norm on the image itself, where one array is one image, its errors are the image's, and
 nothing was gained in time. `MRLANG_HALVES=0` turns it off.
+
+On an A40 at be7d988, an iteration and the memory beside the data (`bench/solves.py`):
+
+| | single | half |
+|---|---|---|
+| total variation, 192^3, 8 coils | 155 ms, 384 MiB | 155 ms, 324 MiB |
+| generalized, 192^3, 8 coils | 168 ms, 870 MiB | 162 ms, 628 MiB |
+| total variation, 256^3, 4 coils | 193 ms, 912 MiB | 191 ms, 720 MiB |
+| generalized, 256^3, 4 coils | 232 ms, 2064 MiB | 222 ms, 1728 MiB |
 
 The conversion is written with integers, because GCC 12 and 13 make no vector code of
 `_Float16` (three times slower). Two more things kept these passes from being vector code at
@@ -773,7 +785,9 @@ day when the machine was slower: total variation 6.5 to 5.8 s and 192 to 138 MiB
 generalized one 8.1 to 6.8 s and 455 to 267 MiB. With both `w` in half precision they
 take 118 and 206 MiB in the same time, and the image changes by 1e-5.
 
-On an A40 at d35af46, before that, one solve in a new process, so with what happens only once:
+On an A40 at d35af46, before that, one solve in a new process. The first of them, total
+variation at 24 x 192^2, paid about 0.65 s for waking the card: right after another
+process it takes 0.41 s:
 
 | | 24 x 192^2 | 40 x 320^2 |
 |---|---|---|
@@ -887,8 +901,8 @@ largest eigenvalue:
 | 64 spokes, `admm`, wavelet, the same | 517 (9) | 144 (9) |
 | 16 spiral arms, the same | 424 (8) | 94 (7) |
 
-ADMM takes 2 inner steps by default with a preconditioner instead of 10, for the same
-image in every iteration. Making the preconditioner took 25 ms (285 with 4
+`mr.ADMMBlock` takes 2 inner steps by default with a preconditioner instead of 10, for
+the same image in every iteration; `mr.admm` ends them by the rule below. Making the preconditioner took 25 ms (285 with 4
 coefficients). It holds 4 bytes per voxel (`4 K (K + 1) / 2` with `K` coefficients and
 a real basis, 8 for a complex one), as much again during a solve, and one more image.
 
@@ -928,12 +942,58 @@ template that the caller gives its least-squares step and projections. Gradient 
 (`runtime/design/lobe.h`) are such problems, a few milliseconds each. The loop in
 `runtime/solvers.h` is the one for images.
 
+
+## ADMM's rho
+
+The solution does not depend on `rho`; how many iterations it takes does, more than on
+anything else. BART's 0.5 suits data scaled to a maximum of about one with strong priors.
+Iterations to 1 %, 96 x 96, 8 coils, of `rho` from 2 to 0.003 (a dash: not in 150):
+
+| | 2 | 0.5 | 0.1 | 0.03 | 0.01 | 0.003 |
+|---|---|---|---|---|---|---|
+| total variation, Cartesian | - | 97 | 20 | 8 | 8 | 12 |
+| the same, radial | - | - | 69 | 21 | 10 | 21 |
+| wavelet, Cartesian | - | - | 40 | 14 | 13 | 29 |
+| total variation, 4 coefficients, Cartesian | 148 | 38 | 9 | 4 | 3 | 4 |
+| low rank, 4 coefficients, radial | - | 44 | 10 | 6 | 11 | 30 |
+
+Rules that change `rho` on the way were tried first. Balancing the residuals as BART does
+(`dynamic_rho`) starts from the wrong side and rarely arrives. Balancing them relative to
+their sizes (`relative_norm`, Wohlberg 2017, riesling's rule) reaches 1 % in 5 to 20
+iterations for total variation, 13 to 43 for wavelets, whose `rho` it makes ten times too
+small, and there it does not reach 0.1 %. Spectral steps (Xu, Figueiredo and Goldstein
+2017) end near the best value or ten times above, depending on where they start, and hold
+four more arrays of the size of `G x`.
+
+The best fixed value is in proportion to the prior's weight. An image and a weight twice
+as large give the same iterations, so it goes with weight over image, and what is
+constant is the threshold of the shrinkage, weight / `rho`, in units of the image. 42 cases
+(four priors; weights of 0.1, 1 and 10 times a usual one; Cartesian and radial, with and
+without a basis; 64 x 64), iterations to 1 % over those of the best of six thresholds,
+geometric mean:
+
+| threshold / image | 0.02 | 0.05 | 0.1 | 0.2 | 0.4 | 0.8 |
+|---|---|---|---|---|---|---|
+| iterations / best | 4.1 | 2.1 | 1.36 | 1.16 | 1.41 | 2.3 |
+
+So `rho=None`, the default of `mr.admm`, makes it a fifth (`_fitting_rho`). The image's
+size is that of the first steepest-descent step, for one product with `A.N`, there where
+the image is not empty. Images that a prior looks at one by one, such as the coefficients
+of a basis, count by their mean size: the largest one alone made `rho` three to ten times
+too small for 0.2 % on Cartesian data, their geometric mean three times too large on radial
+data. (With the mean, the threshold of 0.2 takes 1.3 and 1.6 times the best value's
+iterations to 1 % with a basis; the table above has the largest one.) Every prior says how its threshold compares with such an image:
+entries shrunk together by the square root of their number, blocks by their weight over
+the square root of their entries. Several priors take the geometric mean. A denoiser or a
+constraint has no threshold, and gets 0.5. `mr.ADMMBlock` keeps 0.5, since `rho` is a
+parameter of a network there.
+
 ## References
 
 | Piece | Reference |
 |---|---|
 | `cg`, `power`, `fista` | BART `src/iter/italgos.c` (`conjgrad`, `power`, `fista`), `src/iter/iter2.c` (continuation, hogwild) |
-| `admm` | BART `src/iter/admm.c` |
+| `admm` | BART `src/iter/admm.c`; inner solves that end by the residual of their warm start: none of the references (BART's `cg_eps` and riesling's `aTol` are relative to the right-hand side) |
 | `gauss_newton`, `irgnm` | BART `src/iter/italgos.c` (`irgnm`); bartorch `nlop/_irgnm.py`; the damping is Levenberg and Marquardt's |
 | `adam` | BART `src/iter/iter6_ops.c` (`adam_update_apply`), `src/iter/italgos.c` (`sgd`); defaults and bias correction of PyTorch |
 | one scale for numbers that a constraint ties together | none |
@@ -955,14 +1015,17 @@ template that the caller gives its least-squares step and projections. Gradient 
 | its version for subspaces, `rho G^H G` and Gauss-Newton; made without the doubled grid | none |
 | merged vector passes, shared memory between stages | none |
 
+The choice of `rho` by the threshold is from none of the references; bartorch's
+`mean_diagonal` serves `rho` in proportion to the operator, for denoisers.
+
 ADMM's residuals cost one more adjoint `G^H` per iteration here and two in BART:
 the sums of `G^H z` and `G^H u` are kept, and the next right-hand side is made from
 them.
 
 ## ADMM's inner solve
 
-Ten conjugate-gradient steps with a relative tolerance of 1e-5 are the default.
-Milliseconds on four CPU cores until the image is within 1 % of the converged one,
+Until 2026-12-25, and in `mr.ADMMBlock` still, ten conjugate-gradient steps with a
+relative tolerance of 1e-5 were the default. Milliseconds on four CPU cores until the image is within 1 % of the converged one,
 total variation, 128 x 128, 8 coils, `rho` 0.5 and 0.05, with operators scaled so
 that the largest eigenvalue is about one:
 
@@ -991,3 +1054,39 @@ On the Cartesian and noisy radial problems tried, 1e-5 was at least as close as
 1e-4 for 1.1 to 2.3 times the time, and 1e-6 was no closer.
 `rho` matters more than any of this: on the radial data a value ten times smaller
 was four to eight times faster.
+
+What the warm start makes useless is a tolerance relative to the right-hand side. One
+relative to the residual that the warm start leaves has neither fault: a solve ends once
+the residual is a tenth of it (`cg_drop=0.1`), after ten steps at the latest, and always
+does something. `mr.admm` does this unless `cg_iters` or `cg_tol` is given. Neither the
+problem nor what the iterations converge to depends on it. The scalar it compares is
+the one the tolerance needs anyway. Distance to the solution and products with `A.N`,
+total variation, 64 x 64, `rho` 0.05:
+
+| ADMM iterations | 10 | 20 | 40 | 80 |
+|---|---|---|---|---|
+| Cartesian: 10 steps, 1e-7 | 3.44 %, 100 | 1.02 %, 201 | 0.21 %, 403 | 0.019 %, 765 |
+| to a tenth | 3.80 %, 38 | 1.09 %, 83 | 0.22 %, 165 | 0.020 %, 329 |
+| to 0.3 | 4.59 %, 22 | 2.25 %, 43 | 0.68 %, 85 | 0.106 %, 169 |
+| to 0.03 | 3.55 %, 64 | 1.04 %, 135 | 0.21 %, 257 | 0.019 %, 501 |
+| radial: 10 steps, 1e-7 | 4.84 %, 100 | 2.19 %, 201 | 0.49 %, 403 | 0.081 %, 778 |
+| to a tenth | 5.07 %, 45 | 2.28 %, 81 | 0.52 %, 143 | 0.081 %, 275 |
+
+On data where ADMM itself converges fast (random, `rho` 0.3) a tenth needs about a
+third more iterations than exact solves, still for a third fewer products. Milliseconds
+to 0.3 % at 128 x 128 with 8 coils (`rho` 0.2 for the low-rank and wavelet
+rows, 0.05 for the others), two threads, plain and with `mr.Circulant`:
+
+| | 10 steps, 1e-5 | 3 steps | to a tenth | circulant, 2 steps | circulant, to a tenth |
+|---|---|---|---|---|---|
+| total variation, Cartesian | 62 | 34 | 43 | 29 | 39 |
+| the same, 4 coefficients | 212 | 55 | 94 | 76 | 57 |
+| the same, radial | 724 | 453 | 559 | 277 | 273 |
+| generalized, Cartesian | 113 | 90 | 93 | 79 | 91 |
+| the same, 4 coefficients | 247 | 97 | 115 | 107 | 93 |
+| the same, radial | 783 | 604 | 755 | 311 | 285 |
+| wavelet, 4 coefficients | 272 | 140 | 141 | 126 | 91 |
+| low rank, 4 coefficients | 162 | 73 | 45 | 69 | 41 |
+
+Three fixed steps are as fast here, but stalled above; the rule finds its number of steps
+itself. The preconditioner is worth its memory (an image and half of one) on radial data.

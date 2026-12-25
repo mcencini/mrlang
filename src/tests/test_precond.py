@@ -257,7 +257,7 @@ def test_unrolled_admm_block(device):
     state = block.start(A.N, b)
     for _ in range(6):
         state = block(state, A.N)
-    assert rel(state.x, mr.admm(A.N, b, prior, iters=6, **how)) < 1e-3
+    assert rel(state.x, mr.admm(A.N, b, prior, iters=6, cg_drop=0, **how)) < 1e-3
 
 
 @pytest.mark.parametrize("device", DEVICES)

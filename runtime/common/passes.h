@@ -468,6 +468,17 @@ public:
     static_cast<Backend *>(this)->read(SIZE, SLOTS - SIZE, s);
     return s[next - SIZE] <= tol * tol * s[0];
   }
+  /// Or, after the first step or a later one, to `drop` times what it was before the
+  /// first: `first` is |r|^2 then, negative as long as it is not known.  It is the
+  /// scalar of the first step, or with a preconditioner what was left in S4.
+  bool fallen(double tol, double drop, bool plain, double &first) {
+    double s[SLOTS - S4];
+    static_cast<Backend *>(this)->read(S4, SLOTS - S4, s);
+    if (first < 0)
+      first = s[plain ? rs - S4 : 0];
+    const double size = tol > 0 ? tol * tol * s[SIZE - S4] : 0;
+    return s[next - S4] <= std::max(size, drop * drop * first);
+  }
 
   // Sums.
   void norm(void *x, int slot, int64_t n) { run(Norm{c(x)}, n, {}, {slot}); }
