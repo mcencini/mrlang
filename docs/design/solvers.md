@@ -179,7 +179,11 @@ solves `v = g + (df/ds)^T v` by repeating the gradient of that step. So the
 memory does not grow with the number of steps, and the gradient does not depend on
 how the point was reached: that of `rho` is zero. `anderson=5` mixes the last five
 states, which took a third of the steps on small problems with IST and
-half as many with ADMM and total variation, for ten more states of memory.
+half as many with ADMM and total variation. Around a small network that does not expand
+(32^3, 4 coils, `tol` 1e-4) 33 steps forward and 42 of the gradient became 17 and 21 with
+`anderson=3`, and 15 and 15 with 5. It keeps ten arrays, of ADMM only `z + u` and what
+that was off by: the image and the residual are those of the last step. On a card they
+wait in host memory where they are large, and come back one at a time.
 
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`

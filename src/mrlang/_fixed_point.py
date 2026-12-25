@@ -19,7 +19,7 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
-from . import _tape, _turns
+from . import _stream, _tape, _turns
 from ._autograd import apart, images_only, live, tracked
 from ._blocks import ProximalBlock
 from ._linop import LinearOperator
@@ -50,7 +50,8 @@ class FixedPoint(nn.Module):
     moving; the counts are then those of the slowest scan.
 
     ``anderson=m`` mixes the last ``m`` states (Anderson acceleration), which
-    takes fewer steps and ``2 m`` states of memory.
+    takes fewer steps and ``2 m`` states of memory, of ADMM one image each: in host
+    memory, for large images of a card.
 
     The step has to be the same map every time.  Random shifts of a prior are
     left out, and one whose level follows a list has the last one of it.  FISTA,
@@ -124,7 +125,9 @@ class FixedPoint(nn.Module):
 
             point = _tensors(state, names)
             if left:
-                point, count = _iterate(step, point, left, self.tol, self.anderson)
+                how = left, self.tol, self.anderson, _leading(block, state, names)
+                state = _with(state, names, [t.new_empty(0) for t in point])
+                point, count = _iterate(step, point, *how)
         self.iterations = max(self.iterations, done + count)
         learns = any(p.requires_grad for p in block.parameters()) or tracked(b)
         moves = not isinstance(normal, LinearOperator) or live(normal)
@@ -245,7 +248,7 @@ class _Implicit(torch.autograd.Function):
             return [new[i] for i in moving]
 
         start = [v[i] for i in moving]
-        some, count = _anderson(step, start, iters, tol, owner.anderson)
+        some, count = _anderson(step, start, iters, tol, owner.anderson, loose=True)
         v = spread(some)
         owner.backward_iterations = max(owner.backward_iterations, count)
         return (None, None, None, None, *with_grads(v))
@@ -287,6 +290,17 @@ def _summed(pull, grads, iters: int, tol: float, rest):
     return total, count
 
 
+def _leading(block, state, names) -> list[int] | None:
+    """Of the arrays ``_tensors(state, names)`` those that all others follow from."""
+    follow = getattr(block, "_follow", ())
+    at, out = 0, []
+    for name in names:
+        count = len(_tensors(state, [name]))
+        out += [] if name in follow else range(at, at + count)
+        at += count
+    return out
+
+
 def _norm(values) -> float:
     return math.sqrt(sum(float(torch.linalg.vector_norm(v)) ** 2 for v in values))
 
@@ -295,12 +309,14 @@ def _moved(new, old) -> float:
     return math.hypot(*(_norm([a - b]) for a, b in zip(new, old, strict=True)))
 
 
-def _iterate(step, values, iters: int, tol: float, anderson: int):
+def _iterate(step, values, iters: int, tol: float, anderson: int, of=None):
     """``values`` after ``values = step(values)`` until they move by less than
-    ``tol`` of their norm, and how often that was."""
+    ``tol`` of their norm, and how often that was.  The list is empty then: who gave
+    the arrays holds them no more."""
     if anderson > 1:
-        return _anderson(step, values, iters, tol, anderson)
-    count = 0
+        return _anderson(step, values, iters, tol, anderson, of)
+    count, given, values = 0, values, list(values)
+    given.clear()
     for count in range(1, iters + 1):  # noqa: B007
         new = step(values)
         done = tol > 0 and _moved(new, values) <= tol * _norm(new)
@@ -310,35 +326,61 @@ def _iterate(step, values, iters: int, tol: float, anderson: int):
     return values, count
 
 
-def _anderson(step, x, iters: int, tol: float, m: int):
+def _anderson(step, x, iters: int, tol: float, m: int, of=None, loose=False):
     """Anderson acceleration: the next point is the mean of the last ``m`` images
     whose weights, of sum one, make the mean of their residuals smallest.  As in
     the tutorial of Kolter, Duvenaud and Johnson on implicit layers
     (http://implicit-layers-tutorial.org, chapter 4), with the ridge on the scale
-    of the residuals."""
-    images, residuals, count = [], [], 0
+    of the residuals.  ``of``: the places of the arrays that all others follow from,
+    which are those of the last step.  Large images of a card wait in host memory.
+    ``loose``: the solves in a step need a tenth of what the last one was off by."""
+    of = range(len(x)) if of is None else of
+    images, residuals, count = [None] * m, [None] * m, 0
+    given, x = x, list(x)
+    given.clear()
+    digits = 0.01 if loose else 0.0
     gram = torch.zeros(m, m, dtype=torch.float64)
     for count in range(1, iters + 1):  # noqa: B007
-        fx = step(x)
-        r = [a - b for a, b in zip(fx, x, strict=True)]
-        if tol > 0 and _norm(r) <= tol * _norm(fx):
+        with _tape.within(digits):
+            fx = step(x)
+        r = [fx[i] - x[i] for i in of]
+        x = None
+        off, whole = _norm(r), _norm([fx[i] for i in of])
+        if tol > 0 and off <= tol * whole:
             return fx, count
-        at = (count - 1) % m
-        if len(images) < m:
-            images.append(fx)
-            residuals.append(r)
-        else:
-            images[at], residuals[at] = fx, r
-        n = len(images)
-        for k, other in enumerate(residuals):
-            dot = sum(
-                float(torch.linalg.vecdot(a.flatten(), b.flatten()).real)
-                for a, b in zip(r, other, strict=True)
-            )
+        digits = min(0.1 * off / whole, 0.01) if loose and whole > 0 else 0.0
+        at, n = (count - 1) % m, min(count, m)
+        images[at] = [_Waiting(fx[i]) for i in of]
+        residuals[at] = [_Waiting(t) for t in r]
+        for k in range(n):
+            dot = 0.0
+            for a, b in zip(r, r if k == at else residuals[k], strict=True):
+                b = b if k == at else b.back()
+                dot += float(torch.linalg.vecdot(a.flatten(), b.flatten()).real)
             gram[at, k] = gram[k, at] = dot
+        del r, a, b
         G = gram[:n, :n]
         ridge = 1e-8 * G.diagonal().max().clamp(min=1e-300) * torch.eye(n)
         w = torch.linalg.solve(G + ridge, torch.ones(n, dtype=torch.float64))
         w = (w / w.sum()).tolist()
-        x = [sum(c * v for c, v in zip(w, parts, strict=True)) for parts in zip(*images, strict=True)]  # fmt: skip # noqa: E501
+        x = list(fx)
+        del fx
+        for j, i in enumerate(of):
+            x[i] = w[at] * x[i]
+            for k in range(n):
+                if k != at:
+                    x[i].add_(images[k][j].back(), alpha=w[k])
     return x, count
+
+
+class _Waiting:
+    """An array that is wanted again after a few steps."""
+
+    def __init__(self, t: torch.Tensor) -> None:
+        self.host, self.device = _stream.aside(t), t.device
+        self.t = t if self.host is None else None
+
+    def back(self) -> torch.Tensor:
+        if self.host is None:
+            return self.t
+        return _stream.fetched(self.host, self.device)
