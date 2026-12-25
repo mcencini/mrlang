@@ -111,7 +111,7 @@ class ProximalBlock(nn.Module):
         found = [f for f in found if isinstance(f[2], nn.Parameter)]
         self.weights = nn.ParameterList([f[2] for f in found])
         self._learned = [f[:2] for f in found]
-        inside = [getattr(p, "denoiser", p) for p in self.priors]
+        inside = [_inside(p) for p in self.priors]
         self.modules_inside = nn.ModuleList(
             [m for m in inside if isinstance(m, nn.Module)]
         )
@@ -175,6 +175,11 @@ class ProximalBlock(nn.Module):
         """The image of a state."""
         return state.x
 
+    def _follow(self, state) -> tuple[str, ...]:
+        """The fields whose values make a step quicker, and change nothing at the
+        fixed point: the others are all that a gradient or an acceleration needs."""
+        return ()
+
     def _tape(self, state, normal):
         arrays = [getattr(state, f.name) for f in dataclasses.fields(state)]
         arrays += [v for a in arrays if isinstance(a, tuple) for v in a]
@@ -205,7 +210,7 @@ class ProximalBlock(nn.Module):
         """Whether nobody sees the arrays between two steps: only mrlang's own code
         runs there, and no hook."""
         own = "mrlang._blocks", "mrlang._pridu"
-        seen = [self, *self.priors, *(getattr(p, "denoiser", p) for p in self.priors)]
+        seen = [self, *self.priors, *map(_inside, self.priors)]
         hooks = nn.modules.module
         return (
             type(self).__module__ in own
@@ -240,6 +245,11 @@ class ProximalBlock(nn.Module):
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
         return dataclasses.replace(state, **made)
+
+
+def _inside(prior):
+    """The network of a prior, or the prior itself, which may be one."""
+    return getattr(prior, "denoiser", getattr(prior, "net", prior))
 
 
 def _silent(module) -> bool:
@@ -455,6 +465,13 @@ class ADMMBlock(ProximalBlock):
         other = super().settled()
         other._alone = True
         return other
+
+    def _follow(self, state: State) -> tuple[str, ...]:
+        # Where the next solve starts and what is left there; a field moves from the
+        # image too.
+        G = state.linear.transforms
+        more = state.linear.pairs or any(type(g) is Strained for g in G)
+        return () if more else ("x", "e")
 
     def _one(self, prior, shape) -> bool:
         """Whether a state has one array of a prior, see ``State.w``."""

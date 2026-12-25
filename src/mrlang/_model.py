@@ -124,6 +124,40 @@ class SignalModel(NonlinearOperator):
         return f"SignalModel({name})"
 
 
+def _series(F: NonlinearOperator, y: torch.Tensor, x0: torch.Tensor):
+    """The axes that ``y`` and ``x0`` have in front of what ``F`` takes and gives
+    (slices, repetitions), or None for a fit of its own.  Data and unknowns that
+    do not belong together are refused: what runs inside reads arrays by their
+    size, and would fit the wrong voxels."""
+    given, wanted = (tuple(y.shape), tuple(x0.shape)), (F.oshape, F.ishape)
+    leads = []
+    for shape, own in zip(given, wanted, strict=True):
+        if own is None:  # a model that takes voxels of any shape
+            leads.append(())
+            continue
+        extra = len(shape) - len(own)
+        if extra < 0 or shape[extra:] != tuple(own):
+            leads.append(None)
+        else:
+            leads.append(shape[:extra])
+    free = isinstance(F, SignalModel) and given[0][1:] != given[1][:-1]
+    if None in leads or leads[0] != leads[1] or free:
+        raise ValueError(
+            f"{F!r}: data of {given[0]} and unknowns of {given[1]} do not belong "
+            "together; a series of fits has the same axes in front of both"
+        )
+    return leads[0] or None
+
+
+def _each_fit(solve: Callable, lead, y, *starts) -> torch.Tensor:
+    """``solve(y, *starts)`` of every fit of a series, one after another."""
+    n = len(lead)
+    flat = [None if v is None else v.flatten(0, n - 1) for v in (y, *starts)]
+    items = range(flat[0].shape[0])
+    out = [solve(*(None if v is None else v[i] for v in flat)) for i in items]
+    return torch.stack(out).unflatten(0, lead)
+
+
 def gauss_newton(
     F: NonlinearOperator,
     *data: torch.Tensor,
@@ -154,6 +188,9 @@ def gauss_newton(
     fewer steps for the same accuracy on radial fingerprinting data.  A model
     that gives products but no matrices is solved without it.
 
+    ``y`` and ``x0`` may both have the same axes in front of what ``F`` gives and
+    takes (slices, repetitions): every one is a fit of its own.
+
     ``gauss_newton(M, E, y, x0)`` is the same as ``gauss_newton(E @ M, y, x0)``.
 
     The solution is differentiable by ``y``, ``x0`` and a tensor ``lam``, in
@@ -169,6 +206,15 @@ def gauss_newton(
     else:
         y, x0 = data
     settings = (iters, cg_iters, damping, callback, precond)
+    lead = _series(F, y, x0)
+    if lead is not None:
+        if callback is not None:
+            raise ValueError("callback follows one fit: call it for each of the series")
+
+        def solve(y, x0):
+            return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
+
+        return _each_fit(solve, lead, y, x0)
     return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
 
 
@@ -352,6 +398,8 @@ class _Problem:
     small matrices (``_Reduced``)."""
 
     def __init__(self, F: NonlinearOperator, y: torch.Tensor) -> None:
+        if hasattr(F, "_within"):  # the data as the operator's own, if smaller
+            F, y = F._within(y)
         self.E, self.inner, self.y, self._b = None, F, y, None
         self.framed = None
         if _Reduced.serves(F, y):
@@ -399,8 +447,10 @@ class _Problem:
 def _native_solver(problem: _Problem, y: torch.Tensor, x0: torch.Tensor) -> bool:
     """Whether the loop runs in C++ (``runtime/solvers.h``): for complex data
     in one precision.  The loops here are for the rest, and to test it."""
-    same = {v.dtype.to_complex() for v in (y, x0, problem.b)} == {problem.b.dtype}
-    return same and _native.library(problem.b) is not None
+    # Images of all coils that nobody asked for are not made for this.
+    b = y if problem.framed is not None else problem.b
+    same = {v.dtype.to_complex() for v in (y, x0, b)} == {b.dtype}
+    return same and _native.library(b) is not None
 
 
 def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
@@ -452,6 +502,9 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond):
 def _room(b: torch.Tensor, x0: torch.Tensor, vectors: int):
     """The solver's share of the memory: vectors of unknowns, three of images."""
     return _stream.reserve(b, 3 + vectors * x0.numel() / max(1, b.numel()))
+
+
+PRODUCTS = 10  # with J^H J, for its largest eigenvalue
 
 
 class IRGNMBlock(torch.nn.Module):
@@ -540,6 +593,8 @@ class IRGNMBlock(torch.nn.Module):
         """``xref``, the centre of the regularization, is zero by default."""
         if xref is not None and self.prior is not None:
             raise ValueError("with a prior the regularization is centred on zero")
+        if _series(as_nonlinear(F), y, x0) is not None:
+            raise ValueError("a step is of one fit: start each of the series")
         xref = torch.zeros_like(x0) if xref is None else xref
         return self.State(x0, xref, _Problem(as_nonlinear(F), y))
 
@@ -551,6 +606,8 @@ class IRGNMBlock(torch.nn.Module):
 
     def forward(self, state: IRGNMBlock.State) -> IRGNMBlock.State:
         x, xref, problem = state.x.detach(), state.xref, state.problem
+        if self.prior is not None and self._in_one(state):
+            return self._run(state, 1)
         alpha = self.weight(state.k)
         gradient, normal, J = problem.step(x, self.precond is not None)
         # On the device only for a derivative: a number costs no transfer.
@@ -573,16 +630,48 @@ class IRGNMBlock(torch.nn.Module):
             new = x + ratio * (new - x)
         return dataclasses.replace(state, x=new, k=state.k + 1)
 
+    def _in_one(self, state: IRGNMBlock.State) -> bool:
+        """Whether C++ runs the steps.  Those with a solver of one's own are made
+        here."""
+        problem = state.problem
+        return self.inner is None and _native_solver(problem, problem.y, state.x)
+
+    def _run(self, state: IRGNMBlock.State, steps: int) -> IRGNMBlock.State:
+        """The next ``steps`` in C++, without a derivative."""
+        x, xref, problem, k = state.x.detach(), state.xref, state.problem, state.k
+        settings = {"iters": self.cg_iters, "tol": self.cg_tol}
+        settings["check"] = 1  # as BART: where it stops is part of the answer
+        shrinks, vectors = None, 7 + (self.precond is not None)
+        if self.prior is not None:
+            turns = [self._turns(i) for i in range(k, k + steps)]
+            ridge = self._ridge(x)
+            shrinks = _native.Shrinks(self.prior, turns, ridge, self.step, PRODUCTS)
+        images = x if problem.framed is not None else problem.b
+        with torch.no_grad(), _room(images, x, vectors):
+            x = _native.gauss_newton(
+                *(problem, x, None if shrinks else xref, 0.0),
+                [float(self.weight(i)) for i in range(k, k + steps)],
+                *(0.0, settings, self.precond, None),
+                *((max(self.relax[0] - k, 0), self.relax[1]), shrinks),
+            )
+        return dataclasses.replace(state, x=x, k=k + steps)
+
+    def _turns(self, k: int) -> int:
+        """Iterations of fista in step ``k``, as in BART."""
+        return min(self.cg_iters, 10 * 2**k)
+
+    def _ridge(self, x: torch.Tensor) -> LinearOperator:
+        if self.ridge is None:
+            return Identity(x.shape)
+        weights = self.ridge.to(x.device, torch.float32).expand(x.shape)
+        return Diagonal(weights.contiguous())
+
     def _with_prior(self, b, normal, x, k: int) -> torch.Tensor:
         alpha = float(self.weight(k))
-        ridge = Identity(normal.ishape)
-        if self.ridge is not None:
-            weights = self.ridge.to(b.device, torch.float32).expand(b.shape)
-            ridge = Diagonal(weights.contiguous())
         with torch.no_grad():
-            step = self.step / (alpha + max_eig(normal, b, iters=10))
-            steps = [(step, step * alpha)] * min(self.cg_iters, 10 * 2**k)
-            damped = normal + alpha * ridge
+            step = self.step / (alpha + max_eig(normal, b, iters=PRODUCTS))
+            steps = [(step, step * alpha)] * self._turns(k)
+            damped = normal + alpha * self._ridge(x)
             x0 = x.to(b.dtype)
             new = _run_fista(
                 damped,
@@ -625,6 +714,8 @@ def irgnm(
     ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
     ``gauss_newton``.
 
+    A series, the same axes in front of ``y`` and ``x0``, is one fit after another.
+
     ``gauss_newton`` instead has a fixed weight and refuses steps that make
     the misfit larger, and suits models that start far from the solution.
 
@@ -644,24 +735,25 @@ def irgnm(
         relax=relax,
         precond=precond,
     )
+    F = as_nonlinear(F)
+    lead = _series(F, y, x0)
+    if lead is not None:
+        settings = dict(iters=iters, alpha=alpha, alpha_min=alpha_min, redu=redu)
+        settings |= dict(cg_iters=cg_iters, cg_tol=cg_tol, inner=inner, prior=prior)
+        settings |= dict(ridge=ridge, step=step, relax=relax, precond=precond)
+
+        def solve(y, x0, xref):
+            return irgnm(F, y, x0, xref, **settings)
+
+        xref = None if xref is None else xref.expand(x0.shape)
+        return _each_fit(solve, lead, y, x0, xref)
     state = block.start(F, y, x0, xref)
     recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref))
-    # A series taken some images at a time has its steps made here.
-    plain = inner is None and prior is None and relax[0] < 1
-    plain = plain and state.problem.framed is None
-    if iters > 0 and plain and _native_solver(state.problem, y, x0):
+    if iters > 0 and block._in_one(state):
         # A derivative is that of the last step, which then runs apart.
-        steps = iters - 1 if recorded else iters
-        settings = {"iters": block.cg_iters, "tol": block.cg_tol, "check": 1}
-        with torch.no_grad(), _room(state.problem.b, x0, 7 + (precond is not None)):
-            x = _native.gauss_newton(
-                *(state.problem, x0, xref, 0.0),
-                [float(block.weight(k)) for k in range(steps)],
-                *(0.0, settings, precond, None),
-            )
-        if not recorded:
-            return x
-        return block(dataclasses.replace(state, x=x, k=steps)).x
+        apart = recorded and prior is None
+        state = block._run(state, iters - apart)
+        return block(state).x if apart else state.x
     with torch.no_grad():
         for _ in range(iters - 1):
             state = block(state)
@@ -696,6 +788,11 @@ def varpro(
     """
     compiled = isinstance(model, SequenceModel)
     spatial = images.shape[1:]
+    if (x0.shape[1:] if compiled else x0.shape[:-1]) != spatial:
+        raise ValueError(
+            f"images of {tuple(images.shape)}, contrasts first, and unknowns of "
+            f"{tuple(x0.shape)} do not have the same voxels"
+        )
     if compiled:
         p0 = x0[:-1].real.reshape(x0.shape[0] - 1, -1)
     else:

@@ -13,9 +13,9 @@ as calculated.
 | products: what fuses into which kernel | rules (`rules-in-mlir.md`) | MLIR, C++ |
 | solver operations of a block and their transposes | `_tape.py` | Python, runs in C++ |
 | cg, fista, admm | `_native.py`, `solvers.h` | Python and C++ |
-| axis order, solves taken apart | `_layout.py`, `_places.py` | Python |
-| slabs, what waits in host memory | `_stream.py` | Python |
-| the Toeplitz function's schedule | `_schedules.py` | Python |
+| axis order, solves taken apart | `_layout.py`, `_places.py`, `_items.py`; the loop over the parts: `each` in `solvers.h` | asked in Python, runs in C++ |
+| slabs, what waits in host memory | `_stream.py`, `slabs.h` | C++, asked by Python |
+| the Toeplitz function's schedule | `_schedules.py`, `schedules.h` | C++, asked by Python |
 | which patches of a network stay recorded | `_keeping.py` | Python |
 
 Each decides by itself, with a share of the memory it assumes for the others. Two losses
@@ -69,6 +69,31 @@ Functions from list to list, in one processor library:
 Free memory is asked for at run time, not when the list is made. An operator's schedule
 is part of the plan of the list that runs it.
 
+### Function and vectors under one budget
+
+What a search over the schedules of the function and the solver's vectors together would
+gain was calculated first, with the cost model: conjugate gradients at the speeds of an
+A40, 1872 cases of 160^3 to 384 x 384 x 192, 1 to 8 coefficients, 6 to 32 coils, 4 to
+24 GB, the generated kernels alone. Time of an iteration against the best combination:
+
+| rule | on average | above 1.1 | worst |
+|---|---|---|---|
+| function up to half of the budget, then the vectors (before) | 1.047 | 270 | 1.63 |
+| function up to the budget less two vectors and two coil maps | 1.007 | 22 | 1.22 |
+| the same, with room left for others (built) | 1.012 | 38 | 1.56 |
+
+So a rule with the right number in it does what the search would, and there is no
+search (`schedules::best`). The third row is for networks and priors, which nobody knows
+of when the function is made: only a function in host memory, which can do with one unit
+on the card, gets more than half, and must leave a third even so. A second unit beyond
+the half is lent: to a solver that has the card for itself, until it ends. Beside a
+network or a gradient there is one (`_stream.sharing`), since a network did run out of
+memory beside two. Where the connection is half as fast the averages are 1.053, 1.012 and
+1.014. A card has not confirmed them yet.
+
+Since the units come to the card in the first product, a solver counts them as taken
+before it decides which vectors wait on the host (`_stream.to_come`).
+
 ## What it gains
 
 | part | time | memory |
@@ -77,7 +102,9 @@ is part of the plan of the list that runs it.
 | function, network and solver under one budget | 43.0 to 39.6 s in the case above; the rest needs a better schedule | stays within the budget |
 | a solve's gradient taken apart | as the first row, on the way back too | the same |
 | FISTA steps between networks | nothing: one product a step | nothing |
-| non-Cartesian volumes | nothing from taking apart: every axis is coupled | nothing |
+| frames with samplings of their own, one after another (built, `_items.py`) | Cartesian on four cores: half; radial: the same | the solver's vectors of one frame, not of all |
+| one non-Cartesian volume | nothing from taking apart: every axis is coupled | nothing |
+| the loop over places and frames in C++ (built, `_each.py`) | 0.5 to 1 ms a part, of 1.7 to 2.7 | nothing |
 | planner in C++ | fractions of a millisecond a call | nothing; it is structure |
 
 A network remains PyTorch's: its convolutions cannot be beaten by fusing

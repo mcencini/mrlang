@@ -179,7 +179,18 @@ solves `v = g + (df/ds)^T v` by repeating the gradient of that step. So the
 memory does not grow with the number of steps, and the gradient does not depend on
 how the point was reached: that of `rho` is zero. `anderson=5` mixes the last five
 states, which took a third of the steps on small problems with IST and
-half as many with ADMM and total variation, for ten more states of memory.
+half as many with ADMM and total variation. Around a small network that does not expand
+(32^3, 4 coils, `tol` 1e-4) 33 steps forward and 42 of the gradient became 17 and 21 with
+`anderson=3`, and 15 and 15 with 5. It keeps ten arrays, of ADMM only `z + u` and what
+that was off by: the image and the residual are those of the last step. The mixing is a
+part of the loop in C++ (`mix` in `runtime/layers.h`), which Python calls by itself where
+the step has a network in it. On a card large arrays of older steps stay in page-locked
+host memory, where the passes read them, so the card holds one array more than without.
+
+While a step of the gradient solves its linear system, three large images wait in host
+memory on a card: the sum so far, the gradient of the loss, and what the network saw. The
+last term is handed to the step, which uses its memory. What is left on the card is what
+the solve itself needs and the caller's own arrays.
 
 ADMM's solves start from the previous image on the way forward and get better by
 themselves. Those of the gradient start from zero each time, so `FixedPoint`
@@ -201,7 +212,7 @@ What makes a whole run lean and fast:
   from `z + u`, which moves by `alpha (image - z)`, and both are at hand within the
   step. So no state is kept to compare with, and a step works in the arrays of the
   last one, as in `mr.Unrolled`. It stops when `z + u` moves by less than `tol` of its
-  norm; other blocks and `anderson` compare all arrays of two states. In C++ the two
+  norm; other blocks compare all arrays of two states, `anderson` those that it mixes. In C++ the two
   norms are numbers of the list (`Step::measure`).
 - **ADMM's state is `w = z + u` alone, also of a network** (`ADMMBlock.settled`). A step
   then begins with the network, `z = D(w)` and `u = w - z`, and ends with the new `w`:
@@ -292,6 +303,33 @@ The solve for a gradient runs with the derivative of the shrinkage, `m w + e p` 
 point `p`, in the same form. Forward and backward through total variation at 96^3
 with 8 coils the peak fell from 204 to 151 MiB.
 
+### Half precision for the splits of total variation
+
+ADMM reads and writes `w = z + u` once an iteration and computes nothing in it, and it is
+the largest thing it holds: one image a direction for total variation, nine in 3-D for the
+generalized one. In a solve that nobody differentiates, of at most 200 iterations, it is
+held in half precision (`runtime/common/halves.h`), in units of an eighth of the image's
+root mean square; the passes compute in single precision as before. 128^3, 4 coils, 4 cores,
+8 iterations, memory beside the data:
+
+| | single | half | image differs by |
+|---|---|---|---|
+| total variation | 619 ms, 98 MiB | 642 ms, 74 MiB | 1.5e-5 |
+| generalized | 1130 ms, 257 MiB | 1049 ms, 185 MiB | 1.4e-5 |
+
+After 100 iterations the image differs by 3e-5 to 1e-4. With bfloat16 it was ten times
+that. In directions that the data hardly see the differences add up: after 1500 iterations
+on random data they reached 4e-3, so longer solves stay in single precision. So does an L1
+norm on the image itself, where one array is one image, its errors are the image's, and
+nothing was gained in time. `MRLANG_HALVES=0` turns it off.
+
+The conversion is written with integers, because GCC 12 and 13 make no vector code of
+`_Float16` (three times slower). Two more things kept these passes from being vector code at
+all, before halves too: a reduction over an array in the loop, and loops over the axes that
+GCC did not unroll in time (`entries` in `runtime/cpu/solvers.cpp`, `MRLANG_UNROLL`). 96^3,
+4 cores: the last step of a generalized split 9.9 to 5.2 ms, a sweep over its field 10.4 to
+7.8 ms.
+
 ### A stack of images
 
 The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior
@@ -311,6 +349,21 @@ answer, as one problem and one by one:
 
 FISTA and ADMM keep what a derivative needs only if one can be asked for (`_reaches`), and not whenever
 PyTorch records, which is its default.
+
+### A series from a file to a file
+
+`mr.series` (`_files.py`) holds the data of the frame at hand and of the next one, and a few images. A thread
+reads a frame ahead, another writes. `bench/series.py`, 12 coils, 4 cores, the file not in the system's cache, ms
+a frame (calibration apart) and MiB at the peak, against reading all frames first:
+
+| | frames | all at once | `mr.series` |
+|---|---|---|---|
+| 5 x 136 x 156, slice GRAPPA and GRAPPA | 300 | 6.6, 825 | 7.2, 6 |
+| 4 x 240 x 240, `cg`, 10 iterations | 300 | 36, 7382 | 38, 73 |
+| 40 x 270 x 310, `cg`, 10 iterations | 12 | 597, 4291 | 562, 937 |
+| 40 x 270 x 310, GRAPPA | 12 | 209, 3984 | 156, 639 |
+
+The memory is the same for 20 frames and for 300. Calibration takes 1.1 to 1.9 s, once.
 
 ### Total generalized variation
 
@@ -659,6 +712,14 @@ a step that would raise the cost and shortens the next one; without it every ste
 taken, with a `lam` that falls from step to step (BART). The model and its derivative
 are a callback, once per step. The products with the derivative are programs of compiled
 kernels, as for cg.
+
+With a prior (`irgnm(..., prior=)`, BART's `moba`) the loop is the same one, with fista
+for the linear problems: the largest eigenvalue from ten products, then up to 10, 20,
+40, ... iterations from where the last step ended. It holds no more than fista does
+beside the model. The model with its derivative and the damped operator are made in two
+callbacks a step. T1 maps and four coils from radial data at 192 x 192 in eight steps, on
+four CPU cores: 9.8 s, as with the outer loop in Python, of which the C++ loops were
+97 % already.
 
 The trial point uses the search direction's array, which is free between two linear
 solves, and a derivative is written over the one before it. Against the loop in Python

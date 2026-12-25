@@ -122,6 +122,13 @@ def _contiguous(g: torch.Tensor) -> torch.Tensor:
     return g.resolve_conj().contiguous()
 
 
+def _sharing():
+    """A gradient's solve has the card with all that the network kept."""
+    from ._stream import sharing  # which imports this module
+
+    return sharing()
+
+
 class Solution(torch.autograd.Function):
     """``x``, the solution of ``K x = b`` found already, as a function of the
     residual ``source``, whose derivatives are those of ``b - K x`` at fixed
@@ -135,12 +142,14 @@ class Solution(torch.autograd.Function):
     @staticmethod
     @once_differentiable  # x is held fixed above, so no second derivative
     def backward(ctx, g):
-        w = ctx.solve(_contiguous(g))
+        with _sharing():
+            w = ctx.solve(_contiguous(g))
         return (w.real if ctx.real else w), None, None
 
     @staticmethod
     def jvp(ctx, source, *_):
-        return ctx.solve(_contiguous(source))
+        with _sharing():
+            return ctx.solve(_contiguous(source))
 
 
 class ProximalSolution(torch.autograd.Function):
@@ -162,12 +171,14 @@ class ProximalSolution(torch.autograd.Function):
     def backward(ctx, g):
         if g is None:
             return (None,) * (4 + ctx.count)
-        w, p = ctx.adjoint(_contiguous(g))
+        with _sharing():
+            w, p = ctx.adjoint(_contiguous(g))
         return None, None, None, w, *p
 
     @staticmethod
     def jvp(ctx, _x, _a, _t, source, *p):
-        return ctx.tangent(source, p)
+        with _sharing():
+            return ctx.tangent(source, p)
 
 
 LINEAR = contextvars.ContextVar("mrlang.linear", default=False)

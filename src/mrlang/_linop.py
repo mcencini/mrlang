@@ -119,6 +119,7 @@ _DERIVED = (
     "_make_normal",
     "_apart",
     "_with_kernels",
+    "_wide",
 )
 
 
@@ -1221,6 +1222,7 @@ class _Compose(LinearOperator):
                 raise ValueError(
                     f"cannot compose {left!r} with {right!r}: {right.oshape} is not {left.ishape}"  # noqa: E501
                 )
+        flat = _over_grid(flat)
         if not simple:
             flat = _simplified(flat)
         self.factors = flat
@@ -1329,6 +1331,55 @@ def _coil_energy(op: Multiply) -> Diagonal:
             energy = part if energy is None else energy.add_(part)
         op._energy = Diagonal(energy, op.ishape)
     return op._energy
+
+
+def _over_grid(flat: list[LinearOperator]) -> list[LinearOperator]:
+    """Weights next to a transform with every axis it goes over.  ``Multiply``
+    drops leading axes of size one, and a mask of a volume read out along its
+    first axis, (1, ny, nz), then is one of a plane, which no kernel of a volume
+    takes: 160^3, 8 coils, normal operator on 4 cores 279 ms and 281 MiB in four
+    pieces, 126 and 58 as one.  It is written out for a kernel only."""
+    plain = (f.op if isinstance(f, _Adjoint) else f for f in flat)
+    ffts = [f for f in plain if isinstance(f, FFT)]
+    reach = max((len(f.ishape) - min(f.axes) for f in ffts), default=0)
+    if not reach:
+        return flat
+    mixes = [f.op if isinstance(f, _Adjoint) else f for f in flat]
+    out = []
+    for i, f in enumerate(flat):
+        # One mask for all frames that a basis is written out to.  (Sets of maps
+        # and wave encoding, a matrix a sample, have kernels with one mask.)
+        near = (m for m in mixes[max(i - 1, 0) : i + 2] if type(m) is Mix)
+        beside = [m for m in near if as_given(m).dim() == 2]
+        far = max((len(m.ishape) - m.axis for m in beside), default=0)
+        out.append(_wide(f, max(reach, far)))
+    return out
+
+
+def _wide(f: LinearOperator, rank: int) -> LinearOperator:
+    """``f`` with weights over the last ``rank`` axes, if it is a ``Diagonal``."""
+    if isinstance(f, _Adjoint):
+        wide = _wide(f.op, rank)
+        return f if wide is f.op else wide.H
+    if type(f) not in (Diagonal, Sampling):
+        return f
+    given = as_given(f)
+    pair = (2,) if f.pairs else ()
+    missing = rank - (given.dim() - len(pair))
+    if missing <= 0:
+        return f
+    known = f.__dict__.setdefault("_wide", {})
+    if rank not in known:
+        new = object.__new__(type(f))
+        new.__dict__.update({k: v for k, v in f.__dict__.items() if k not in _DERIVED})
+        new.__dict__.pop("weights", None)
+        compact = _once(given).contiguous()
+        new._spread = Spread(
+            compact.reshape(*(1,) * missing, *compact.shape),
+            (*f.oshape[len(f.oshape) - rank :], *pair),
+        )
+        known[rank] = new
+    return known[rank]
 
 
 def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:

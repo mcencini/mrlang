@@ -226,6 +226,24 @@ def catalog() -> list[mr.LinearOperator]:
                     continue
                 G = mr.FFT(C.oshape, axes=tuple(range(start, stop)), centred=True)
                 ops.append(C.H @ G.H @ Ms.H @ Ms @ G @ C)
+        # One mask, or one count of samples, for all images of the series
+        # (echoes of one readout): kept once.  Normal operator on 2 cores, in
+        # pieces and as one kernel: 12 coils, 20 x 192^2 57 and 35 ms, 17 and
+        # 5 MiB; 8 coils, 12 x 320^2 85 and 45 ms, 28 and 9 MiB.
+        one = r(*(2,) * ndim)
+        M, D = mr.Sampling(one, C.oshape), mr.Diagonal(one, C.oshape)
+        for storage in (None, torch.bfloat16):
+            Cs = mr.Coils(maps, (2, *(2,) * ndim), storage=storage)
+            A = M @ F @ Cs
+            ops.extend([A, A.H, A.N, Cs.H @ F.H @ D @ F @ Cs])
+        ops.append(C.H @ M.H @ M @ C)
+        for start in range(2, ndim + 2):
+            for stop in range(start + 1, ndim + 3):
+                if stop - start == ndim:
+                    continue
+                G = mr.FFT(C.oshape, axes=tuple(range(start, stop)), centred=True)
+                ops.append(C.H @ G.H @ M.H @ M @ G @ C)
+                ops.append(C.H @ G.H @ D @ G @ C)
         # The same series written on a temporal basis (coefficients in,
         # frames sampled): forward, adjoint, and the normal operator, where
         # mask and basis collapse into a matrix per sample.

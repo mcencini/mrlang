@@ -16,6 +16,7 @@ import torch
 
 from . import _call, _choices, _lattice, _stream
 from ._autograd import apply_live, live, outside_transforms
+from ._call import extension
 from ._linop import LinearOperator, bare, form, resolved, same
 from ._linop import _Compose as _compose
 from ._runtime import cpu_level, jit_enabled, kernel
@@ -132,14 +133,7 @@ def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
 def _model_apart(factors: list, device: torch.device) -> list | None:
     """The parts a signal model's Jacobian, a zero-filled convolution and the
     Jacobian's adjoint run as on a card, in order of application; None where
-    one kernel is better, which is where memory is short.
-
-    The one kernel holds no images, but every coil loads them through the
-    matrix again and adds its answer to every map.  A40, 192^3, 4 coils, 4
-    coefficients of 3 maps: 135 ms and 3074 MiB in one kernel; apart 113 ms and
-    3344 MiB with the same transform, 77 ms and 3992 MiB with cuFFTDx, which
-    the one kernel does not have.  So the images are kept where
-    both are within an eighth of the memory there is."""
+    one kernel is better (``cost::model_apart``)."""
     from ._linop import _Adjoint, _real_parts, _through
 
     if device.type != "cuda":
@@ -151,7 +145,7 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
     if len(factors) < 2 * a + 5 or not _through(factors[a], factors[-1 - a]):
         return None
     J = factors[-1 - a]
-    if 2 * 8 * math.prod(J.oshape) > _stream.available(device) // 8:
+    if not extension().model_apart(math.prod(J.oshape), _stream.available(device)):
         return None
     runs = factors[-1 - a :], factors[a + 1 : -1 - a], factors[: a + 1]
     return [r[0] if len(r) == 1 else _compose(r) for r in runs]
@@ -177,6 +171,8 @@ def _plan(
         def flush() -> None:
             if run:
                 sub = run[0] if len(run) == 1 else _compose(list(reversed(run)))
+                if len(run) > 1 and op.__dict__.get("_whole"):
+                    sub.__dict__["_whole"] = True  # nor is part of a slab split
                 steps.extend(_plan(sub, device, dtype).steps)
                 run.clear()
 
@@ -343,7 +339,7 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         else f"{_kernel_count(plan, device)} kernels in sequence"
     )
     lines = [head]
-    if op is not written:
+    if getattr(op, "_short_why", None):
         lines.append(f"  short transforms: {op._short_why}")
     for i, s in enumerate(plan.steps):
         if _native(s.op):

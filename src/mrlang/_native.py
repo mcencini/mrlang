@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import dataclasses
 import math
 import os
 from collections.abc import Callable, Sequence
@@ -884,40 +885,62 @@ class Apart:
     """The linear solve of ``pool``'s arrays x and r for a few places of the
     image at a time, as ``_places.Places`` has found them (runtime/parts.h)."""
 
+    @property
+    def native(self) -> bool:
+        return self.program.native
+
     def __init__(self, places, pool: Pool) -> None:
-        flat, room = places.flat, places.maps
         self.places = places
         own = places.vectors()
         self.pool = Pool(own)
         self.pool.guard = pool.guard  # who runs the loop hears of an error
-        self.program = Program(places.normal, self.pool)
-        self._normal = self.program.struct()
+        self._each = None
+        if hasattr(places, "at"):  # every part has an operator of its own
+            from ._items import Turns  # which makes them of ``Program``
+
+            self._each = Turns(places, self.pool)
+            self.program, self._normal = self._each.program, self._each.first
+        else:
+            self.program = Program(places.normal, self.pool)
+            self._normal = self.program.struct()
         self._system = System(ctypes.pointer(self._normal))
         self._system.t = self._system.z = -1
         if places.terms:
             self._grid = grid(places.like.shape, *places.terms)
             self._system.grid = ctypes.pointer(self._grid)
-        stride = torch.empty(flat.shape, device="meta").stride()
-        c = self.parts = Parts(ctypes.pointer(self._system), places.count, places.size)
-        ones = 4 - len(flat.order)
-        size = (places.size, *flat.image[1:])
-        # The places first, then ones, then what is left of the image.
-        c.shape[:] = (size[0], *(1,) * ones, *size[1:])
-        far = [stride[a] for a in flat.order]
-        c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+        # Neither refers to this object, which would be a cycle.
+        each, system = self._each, self._system
+        if each is not None:
+            each.start(system)
+        turn = None if each is None else lambda first: each.turn(system, first)
+        self.parts = parts_of(places, pool, turn)
+        self.parts.system = ctypes.pointer(system)
 
-        def fill(_context, first: int) -> int:
-            return pool.guard(lambda: flat.fill(room, first, places.phase))
 
-        plain = room is not None and places.phase is None and flat.kernels is None
-        if plain and not flat.pairs and flat.maps.device == room.device:
-            maps = flat.maps
-            maps = maps if maps.dim() == 4 else maps.select(2, 0)
-            c.maps, c.room = maps.data_ptr(), room.data_ptr()
-            c.maps_shape[:] = (maps.shape[0], places.size, *maps.shape[2:])
-            c.maps_stride[:] = maps.stride()
-        else:
-            self._fill = c.fill = _FILL(fill)
+def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
+    """How the image, and the coil maps if there are any, lie apart; ``turn``: what
+    else to do when the places from ``first`` on have their turn."""
+    flat, room, c = places.flat, places.maps, Parts()
+    stride = torch.empty(flat.shape, device="meta").stride()
+    c.count, c.size = places.count, places.size
+    ones = 4 - len(flat.order)
+    size = (places.size, *flat.image[1:])
+    # The places first, then ones, then what is left of the image.
+    c.shape[:] = (size[0], *(1,) * ones, *size[1:])
+    far = [stride[a] for a in flat.order]
+    c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+    plain = room is not None and places.phase is None and flat.kernels is None
+    if plain and not flat.pairs and flat.maps.device == room.device:
+        maps = flat.maps
+        maps = maps if maps.dim() == 4 else maps.select(2, 0)
+        c.maps, c.room = maps.data_ptr(), room.data_ptr()
+        c.maps_shape[:] = (maps.shape[0], places.size, *maps.shape[2:])
+        c.maps_stride[:] = maps.stride()
+        return c
+    fill, phase = flat.fill, places.phase
+    go = turn or (lambda first: fill(room, first, phase))
+    c.fill = _FILL(lambda _context, first: pool.guard(lambda: go(first)))
+    return c
 
 
 class Fista(ctypes.Structure):
@@ -934,6 +957,23 @@ class Fista(ctypes.Structure):
     ]
 
 
+EACH_CG, EACH_FISTA, EACH_ADMM, EACH_PARTS, EACH_LARGEST = range(5)
+
+
+class Each(ctypes.Structure):
+    """Mirrors ``Each`` in runtime/parts.h."""
+
+    _fields_ = [
+        ("parts", Parts),
+        ("run", ctypes.c_void_p),
+        *[(n, ctypes.c_int32) for n in ("kind", "started")],
+        *[(n, ctypes.c_void_p) for n in ("b", "x")],
+        *[(n, ctypes.c_int64) for n in ("images", "n")],
+        ("tol", ctypes.c_double),
+        *[(n, ctypes.c_int64) for n in ("iters", "check")],
+    ]
+
+
 class Split(ctypes.Structure):
     _fields_ = [
         ("forward", ctypes.POINTER(_Program)),
@@ -945,6 +985,7 @@ class Split(ctypes.Structure):
         *[(n, ctypes.c_int32) for n in ("kept", "field")],
         ("each", ctypes.c_int64),
         ("second", ctypes.POINTER(Prox)),
+        ("half", ctypes.c_int64),
     ]
 
 
@@ -977,6 +1018,11 @@ def library(like: torch.Tensor, device: torch.device | None = None):
     return solver_library(device.type, like.dtype == torch.complex128)
 
 
+def _run(name: str, pool: Pool, struct, *args):
+    """A solver, whose arguments start with a structure."""
+    return _launch(name, pool, ctypes.byref(struct), *args)
+
+
 def _launch(name: str, pool: Pool, *args):
     """Call a solver on the arrays of ``pool``."""
     kind = pool.device.type
@@ -994,8 +1040,70 @@ def _launch(name: str, pool: Pool, *args):
         return pool.finish(fn(*args, scalars.data_ptr(), stream))
 
 
+class _Mixing(ctypes.Structure):
+    """``Mixing`` in runtime/common/ops.h."""
+
+    MOST = 32
+    _fields_ = [
+        ("room", ctypes.c_int32),
+        ("count", ctypes.c_int32),
+        ("size", ctypes.c_void_p),
+        ("images", ctypes.c_void_p),
+        ("residuals", ctypes.c_void_p),
+        ("turn", ctypes.c_int64),
+        ("far", ctypes.c_double),
+        ("whole", ctypes.c_double),
+        ("gram", ctypes.c_double * MOST**2),
+    ]
+
+
+class Mixing:
+    """Anderson acceleration of arrays like ``like`` (``mix`` in runtime/layers.h): the
+    last ``room`` images and what they were off by, in page-locked host memory where
+    they are large and the arrays on a card."""
+
+    def __init__(self, room: int, like: Sequence[torch.Tensor]) -> None:
+        self.device, self.dtype = like[0].device, like[0].dtype
+        self.held = [
+            [_stream.beside(t) for _ in range(room) for t in like] for _ in range(2)
+        ]
+        self._sizes = (ctypes.c_int64 * len(like))(*(t.numel() for t in like))
+        self._rows = [_addresses(row) for row in self.held]
+        self.struct = _Mixing(
+            room, len(like), *map(ctypes.addressof, (self._sizes, *self._rows))
+        )
+        self.address = ctypes.addressof(self.struct)
+
+    def __call__(self, now, before, tol: float) -> bool:
+        """Whether they moved by less than ``tol`` of their norm; if not, the next turn
+        starts from ``before``."""
+        pool = Pool([*now, *before], self.device)
+        there = _addresses(now), _addresses(before)
+        return _launch("mix", pool, self.address, *there, tol) == 1
+
+    @property
+    def off(self) -> float:
+        """What the last turn was off by, of the arrays' norm."""
+        far, whole = self.struct.far, self.struct.whole
+        return math.sqrt(far / whole) if whole > 0 else 0.0
+
+    def close(self) -> None:
+        """The card has read all of it."""
+        _settle(self.device)
+
+
+def _addresses(arrays: Sequence[torch.Tensor]):
+    return (ctypes.c_void_p * len(arrays))(*(t.data_ptr() for t in arrays))
+
+
 def _doubles(values: Sequence[float]):
     return (ctypes.c_double * len(values))(*values)
+
+
+def _program(normal, pool: Pool):
+    """The program of an operator, or of what ``_each`` runs in its place."""
+    make = getattr(normal, "program_in", None)
+    return Program(normal, pool) if make is None else make(pool)
 
 
 def _start(b: torch.Tensor, x0: torch.Tensor | None) -> torch.Tensor:
@@ -1029,7 +1137,17 @@ def _settle(device: torch.device) -> None:
 
 
 def cg(
-    normal, b, lam, x0, iters, tol, check, precond=None, device=None, apart=0
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    device=None,
+    apart=0,
+    launch=_run,
 ) -> torch.Tensor:
     """See ``_solvers.cg``.  Holds x, r, p and q, and with a preconditioner
     its image of r.
@@ -1046,7 +1164,7 @@ def cg(
     x = x.zero_() if x0 is None else x.copy_(x0)
     pool = Pool([x, r, p, q], device)
     started = 0 if x0 is None else APART if apart else 1
-    program = Program(normal, pool)
+    program = _program(normal, pool)
     z, inverse = -1, None
     if precond is not None:
         precond.set(0.0, lam)
@@ -1057,35 +1175,44 @@ def cg(
         system.inverse = ctypes.pointer(inverse.struct())
     args = (x.numel(), started, tol, iters, max(check, 1))
     try:
-        _launch("cg", pool, ctypes.byref(system), *args)
+        launch("cg", pool, system, *args)
     finally:
         if apart:
             _settle(device)
     return x
 
 
-def lanczos(normal, r: torch.Tensor, iters: int) -> float:
-    """See ``_solvers.max_eig``.  Overwrites ``r``."""
-    pool = Pool([torch.zeros_like(r), r, torch.empty_like(r), torch.empty_like(r)])
-    c = Program(normal, pool)
+def noise(like: torch.Tensor, seed: int = 0) -> torch.Tensor:
+    """Random numbers where ``like`` is, the same ones on every device."""
+    g = torch.Generator().manual_seed(seed)
+    r = torch.randn(like.shape, dtype=torch.float32, generator=g)
+    return r.to(like.device).to(like.dtype)
+
+
+def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
+    """See ``_solvers.max_eig``.  Overwrites ``r``, but for a ``launch`` that runs
+    other parts from it, whose result it is."""
+    first = r if launch is None else torch.empty_like(r)
+    pool = Pool([torch.zeros_like(r), first, torch.empty_like(r), torch.empty_like(r)])
+    c = _program(normal, pool)
     s = c.struct()
+    if launch is not None:
+        system = System(ctypes.pointer(s), None, 0, 0.0, 0.0, -1, -1)
+        return launch(pool, system, r, iters)
     return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters)
 
 
 def fista(
-    normal, b, prior, x0, steps, tol, check, pqr, monitor
+    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=_run
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
     in turn, the coefficients of a wavelet prior.  A prior that is called back
     has that block's memory meanwhile."""
     x = _start(b, x0)
     b = b.contiguous()
-    whole = coefficients(prior, b.shape)
-    shared = x.new_empty(max(x.numel(), math.prod(whole or (0,))))
-    pool = Pool([x, torch.empty_like(x), shared[: x.numel()].view(x.shape), b])
-    room = pool.add(shared[: math.prod(whole)].view(whole)) if whole else -1
-    pool.spare = shared
-    program = Program(normal, pool)
+    pool = Pool([x, torch.empty_like(x), x, b])
+    room = _shares(prior, pool, x)
+    program = _program(normal, pool)
     started = x0 is not None
     turns = len(steps) + 1
     g = ProxStep(prior, b.shape, pool, turns, not started, room)
@@ -1101,8 +1228,18 @@ def fista(
         int(started),
         0,
     )
-    done = _launch("fista", pool, ctypes.byref(run))
+    done = launch("fista", pool, run)
     return pool.buffers[run.result], done
+
+
+def _shares(prior, pool: Pool, like: torch.Tensor) -> int:
+    """Gives ``pool`` the array of fista's gradient, whose memory a prior has in
+    turn: the number of its coefficients, or -1."""
+    whole = coefficients(prior, like.shape)
+    shared = like.new_empty(max(like.numel(), math.prod(whole or (0,))))
+    pool.buffers[2] = shared[: like.numel()].view(like.shape)
+    pool.spare = shared
+    return pool.add(shared[: math.prod(whole)].view(whole)) if whole else -1
 
 
 def coefficients(prior, shape) -> tuple[int, ...] | None:
@@ -1140,6 +1277,7 @@ def admm(
     device=None,
     apart=0,
     places=None,
+    launch=_run,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
     With ``image_only`` the priors are not applied after the last solve.
@@ -1205,7 +1343,7 @@ def admm(
     hz = hu = fresh = -1
     if balance.wanted:
         hz, hu, fresh = pool.new(b.shape), pool.new(b.shape), 2
-    N = Program(normal, pool) if places is None else None
+    N = _program(normal, pool) if places is None else None
     splits, steps, pairs, duals = [], [], [], []
     if not (balance.wanted and linear):  # or G x waits there for its residual
         pool.spare = room
@@ -1217,9 +1355,12 @@ def admm(
         turns = iters + 1, x0 is None
         steps.append([ProxStep(q, part, pool, *turns, c) for _, part, q in halves])
         pairs.append([Program(o, pool) for o in (g, g.H)] if programs[j] else None)
-        z = pool.add(_room(b, device, shape, ("z", j) in away))
+        half = halved(p, g, balance, x, image_only and iters <= ROUGH)
+        there = ((size + 1) // 2,) if half else shape
+        z = pool.add(_room(b, device, there, ("z", j) in away))
         if single[j]:
             splits.append(Split(None, None, None, size, z, -1, -1, 0))
+            splits[-1].half = half
             duals.append(z)
             if g is not None:
                 own = grid(b.shape, g)
@@ -1268,7 +1409,7 @@ def admm(
         *(int(hogwild), int(image_only), int("x" in away), 0, 0.0, 0),
     )
     try:
-        _launch("admm", pool, ctypes.byref(run))
+        launch("admm", pool, run)
     finally:
         if away or b.device != device:
             _settle(device)
@@ -1311,9 +1452,28 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
     return grid(like.shape, g) is not None and layout(g.oshape, joint) is not None
 
 
-def movable(priors, G, balance, x0, precond, like) -> tuple[list, list[int]]:
+#: More iterations than this ask for more digits than halves have: in directions that
+#: the data hardly see, what each one rounds adds up.
+ROUGH = 200
+
+
+def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
+    """Whether that one array is in half precision (runtime/common/halves.h): that of
+    total variation, plain or generalized, with one or more images a direction, for a
+    ``rough`` solve: nobody sees that array, and there are at most ``ROUGH`` iterations.
+    The image after a hundred changes by about 1e-4 of its norm.  Without differences it
+    is one image, whose errors are the result's: there it stays as it is."""
+    if g is None or not rough or like.dtype != torch.complex64:
+        return False
+    wanted = os.environ.get("MRLANG_HALVES", "") != "0"
+    return wanted and one_array(prior, g, balance, like)
+
+
+def movable(
+    priors, G, balance, x0, precond, like, rough=False
+) -> tuple[list, list[float]]:
     """The arrays of ADMM that only its own passes touch, least used first,
-    and their sizes as a multiple of the image (None: that of ``G x``).
+    and their sizes as a multiple of the image.
 
     What a prior's transform reads or writes is not among them, nor what a
     compiled low-rank or wavelet step works in, nor the residual where a
@@ -1338,7 +1498,15 @@ def movable(priors, G, balance, x0, precond, like) -> tuple[list, list[int]]:
         found.append("x")
     if precond is None:
         found.append("r")
-    return found, [None if type(k) is tuple else 1 for k in found]
+    sizes = []
+    for k in found:
+        n = 1.0
+        if type(k) is tuple:
+            g, p = G[k[1]], priors[k[1]]
+            n = 1.0 if g is None else math.prod(g.oshape) / max(like.numel(), 1)
+            n *= 0.5 if halved(p, g, balance, like, rough) else 1.0
+        sizes.append(n)
+    return found, sizes
 
 
 class Point(ctypes.Structure):
@@ -1346,6 +1514,7 @@ class Point(ctypes.Structure):
         ("normal", _Program),
         ("adjoint", _Program),
         ("inverse", ctypes.POINTER(_Program)),
+        ("damped", ctypes.POINTER(_Program)),
     ]
 
 
@@ -1374,11 +1543,40 @@ class Newton(ctypes.Structure):
         *[(n, ctypes.c_int32) for n in ("x", "centre", "held", "images")],
         *[(n, ctypes.c_int32) for n in ("normal_images", "data", "z", "taken")],
         ("single", ctypes.c_int32),
+        ("inner", ctypes.POINTER(Fista)),
+        ("turns", ctypes.POINTER(ctypes.c_int64)),
+        ("products", ctypes.c_int64),
+        ("step", ctypes.c_double),
+        ("relaxed", ctypes.c_int64),
+        ("ratio", ctypes.c_double),
     ]
 
 
+@dataclasses.dataclass(frozen=True)
+class Shrinks:
+    """What ``gauss_newton`` takes for a prior: the most iterations of fista in
+    each step, the operator that ``lam`` comes with, the length of a step
+    relative to the longest safe one, and the products for the eigenvalue."""
+
+    prior: object
+    turns: Sequence[int]
+    ridge: object
+    step: float
+    products: int
+
+
 def gauss_newton(
-    problem, x0, centre, energy, weights, damping, cg, precond, monitor
+    problem,
+    x0,
+    centre,
+    energy,
+    weights,
+    damping,
+    cg,
+    precond,
+    monitor,
+    relax=(0, 1.0),
+    shrinks: Shrinks | None = None,
 ) -> torch.Tensor:
     """Gauss-Newton on a ``_model._Problem``, see runtime/solvers.h.  ``weights``
     are lam for every step, ``centre`` what it pulls to (None: zero), ``cg`` the
@@ -1388,22 +1586,34 @@ def gauss_newton(
     data, and the model's derivative with its point; with ``damping`` one more
     vector and, up to ``SINGLE`` bytes, a second derivative.  Beyond, a step
     that is refused costs another evaluation instead.
+
+    With ``shrinks`` the linear problems have a prior and are solved by fista
+    (BART's moba), in the arrays of cg and what the prior needs for coefficients.
     """
-    real, b = not x0.is_complex(), problem.b
+    # Where every image has an encoding of its own the images of all coils are
+    # held nowhere, and the gradient comes from the model's side.
+    real, framed = not x0.is_complex(), problem.framed is not None and damping == 0
+    dtype = (problem.y if framed else problem.b).dtype
 
     def vector(v: torch.Tensor) -> torch.Tensor:
-        return v.detach().to(b.dtype).resolve_conj().contiguous()
+        return v.detach().to(dtype).resolve_conj().contiguous()
 
-    b = vector(b)
-    x = x0.detach().to(b.dtype, copy=True).contiguous()
+    x = x0.detach().to(dtype, copy=True).contiguous()
     pool = Pool([torch.empty_like(x) for _ in range(4)])
-    at_x, at_b, at_s = pool.add(x), pool.add(b), pool.new(b.shape)
-    at_n = at_s if problem.E is None else pool.new(b.shape)
+    room = -1 if shrinks is None else _shares(shrinks.prior, pool, x)
+    at_x, at_b, at_s, at_n, size, width = pool.add(x), -1, -1, -1, 0, 0
+    if not framed:
+        b = vector(problem.b)
+        size, width = b.numel(), b.element_size()
+        at_b, at_s = pool.add(b), pool.new(b.shape)
+        at_n = at_s if problem.E is None else pool.new(b.shape)
     at_c = -1 if centre is None else pool.add(vector(centre))
-    held = pool.new(x.shape) if damping > 0 else -1
+    held = pool.new(x.shape) if damping > 0 or (framed and shrinks) else -1
+    if framed and not shrinks:
+        held = 1  # where cg expects it
     at_z = -1 if precond is None else pool.new(x.shape)
     points, kept = (Point * 2)(), [{}, {}]
-    encoding = None if problem.E is None else Program(problem.E.N, pool)
+    encoding = None if at_s == at_n else Program(problem.E.N, pool)
     whole = (_Program * 1)()
 
     def refresh() -> None:
@@ -1412,14 +1622,30 @@ def gauss_newton(
         for c in (whole[0], *(c for p in points for c in (p.normal, p.adjoint))):
             c.buffers = now
         for k in kept:
-            if "inverse" in k:
-                k["inverse"][1].buffers = now
+            for name in ("inverse", "damped"):
+                if name in k:
+                    k[name][1].buffers = now
 
     def evaluate(_context, i: int, at: int, derivative: int) -> int:
         def call() -> None:
             v, k = pool.buffers[at], kept[i]
+            if real:  # what the products leave beside it is no unknown
+                v.imag.zero_()
             # A derivative holds its point, which here is a buffer of the solver.
             v = v.real.clone() if real else v.clone() if derivative else v
+            if framed:
+                # The last derivative goes before there is another.  (A structure
+                # of ctypes holds on to what a pointer had before a None.)
+                k.clear()
+                points[i].normal = _Program()
+                points[i].damped = ctypes.pointer(_Program())
+                gradient, normal, J = problem.step(v, precond is not None)
+                pool.buffers[held].copy_(gradient)
+                k["J"], k["normal"] = J, normal
+                k["programs"] = [Program(normal, pool)]
+                points[i].normal = k["programs"][0].struct()
+                refresh()
+                return
             s = pool.buffers[at_s]
             if not derivative:
                 s.copy_(problem.inner._evaluate(v))
@@ -1428,8 +1654,8 @@ def gauss_newton(
             s.copy_(y)
             if J is k.get("J"):
                 return  # the same arrays with other numbers in them
-            k["J"] = J
-            k["programs"] = [Program(op, pool) for op in (problem.normal(J), J.H)]
+            k["J"], k["normal"] = J, problem.normal(J)
+            k["programs"] = [Program(op, pool) for op in (k["normal"], J.H)]
             points[i].normal, points[i].adjoint = (p.struct() for p in k["programs"])
             refresh()
 
@@ -1451,6 +1677,18 @@ def gauss_newton(
 
         return pool.guard(call)
 
+    def damp(_context, i: int, lam: float) -> int:
+        def call() -> None:
+            kept[i].pop("damped", None)
+            op = kept[i]["normal"] + lam * shrinks.ridge
+            program = Program(op, pool)
+            kept[i]["damped"] = program, program.struct()
+            points[i].damped = ctypes.pointer(kept[i]["damped"][1])
+            pool.buffers[1].copy_(noise(x))
+            refresh()
+
+        return pool.guard(call)
+
     def watch(_context, i: int, at: int) -> int:
         # The caller may keep what it is shown.
         v = pool.buffers[at]
@@ -1459,19 +1697,31 @@ def gauss_newton(
     if encoding is not None:
         whole[0] = encoding.struct()
     points[0].normal.buffers = pool.pointers()
+    inner, turns = None, ()
+    if shrinks is not None:
+        turns, prepare = shrinks.turns, damp
+        g = ProxStep(shrinks.prior, x.shape, pool, sum(turns) + len(turns), False, room)
+        inner = Fista(None, ctypes.pointer(g.struct()), _hooks(pool, [g], None))
+        inner.n, inner.check, inner.started = x.numel(), 1, 1
+        inner.p, inner.q, inner.r = 1.0, 1.0, 4.0
+    asks = precond is not None or shrinks is not None
     run = Newton(
         ctypes.pointer(whole[0]) if encoding is not None else None,
         points,
         _EVALUATE(evaluate),
-        _PREPARE(prepare) if precond is not None else _PREPARE(),
+        _PREPARE(prepare) if asks else _PREPARE(),
         _MONITOR(watch) if monitor else _MONITOR(),
         None,
-        *(x.numel(), b.numel(), len(weights), cg["iters"], cg.get("check", 5)),
+        *(x.numel(), size, len(weights), cg["iters"], cg.get("check", 5)),
         _doubles(weights),
         *(cg["tol"], damping, energy),
         *(at_x, at_c, held, at_s, at_n, at_b, at_z, 0),
         # Bytes of a derivative: a matrix per voxel.
-        b.numel() * b.element_size() * x.shape[0] > SINGLE,
+        size * width * x.shape[0] > SINGLE,
+        ctypes.pointer(inner) if inner is not None else None,
+        (ctypes.c_int64 * len(turns))(*turns),
+        *((shrinks.products, shrinks.step) if shrinks is not None else (0, 0.0)),
+        *relax,
     )
     _launch("gauss_newton", pool, ctypes.byref(run))
     return x.real.to(x0.dtype).contiguous() if real else x

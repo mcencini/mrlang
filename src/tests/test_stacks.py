@@ -5,6 +5,13 @@ import mrlang as mr
 import pytest
 import torch
 
+
+@pytest.fixture(autouse=True)
+def single_precision(monkeypatch):
+    """Two ways to one image are compared to more digits than halves have."""
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+
+
 P = mr.priors
 FRAMES = 3
 
@@ -87,10 +94,14 @@ def test_the_largest_eigenvalue_is_that_of_one():
 
 
 def test_images_of_another_size_are_refused():
+    """The same number of voxels in another order of the axes is another size."""
     A, _, b = _problem()
-    for solve in (mr.cg, lambda N, b: mr.fista(N, b, P.L1(0.1), step=0.5)):
-        with pytest.raises(ValueError, match="takes images of"):
-            solve(A.N, b[..., :-1])
+    solvers = (mr.cg, lambda N, b: mr.fista(N, b, P.L1(0.1), step=0.5), mr.max_eig)
+    solvers = (*solvers, lambda N, b: mr.admm(N, b, P.L1(0.1)))
+    for solve in solvers:
+        for image in (b[..., :-1], b[0].permute(2, 1, 0), b[0].flatten()):
+            with pytest.raises(ValueError, match="takes images of"):
+                solve(A.N, image)
 
 
 @pytest.mark.parametrize("name", ["fista", "admm"])
@@ -146,13 +157,16 @@ def test_the_frames_share_the_maps(solver, places, monkeypatch):
             return mr.fista(A.N, b, prior, x0=x0, step=0.9, iters=7, tol=1e-9)
         return mr.admm(A.N, b, prior, x0=x0, rho=0.5, iters=4, cg_iters=5)
 
-    filled = []
-    fill = mr._layout.Flat.fill
-    monkeypatch.setattr(
-        mr._layout.Flat, "fill", lambda *a: (filled.append(a[2]), fill(*a))[1]
-    )
+    seen = []
+    run = mr._each.solve
+
+    def watched(parts, solver, make, stack, *rest):
+        seen.append((parts.size, parts.count, len(stack)))
+        return run(parts, solver, make, stack, *rest)
+
+    monkeypatch.setattr(mr._each, "solve", watched)
     got = solve(b, 0.5 * x)
-    # 12 places, 3 at a time, once for all the frames; PyTorch records by default.
-    assert len(filled) == (4 if places == "3" else 0)
+    # 12 places, 3 at a time, once for all the frames.
+    assert seen == ([(3, 12, len(b))] if places == "3" else [])
     want = torch.stack([solve(one, 0.5 * at) for one, at in zip(b, x, strict=True)])
     assert _far(got, want) < 1e-5

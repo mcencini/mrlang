@@ -64,8 +64,9 @@ VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 HOST_ONLY = ("call", "design", "trains", "rules")
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
 # gradient design decides by comparisons, and gives the same waveform at every
-# instruction level, and as pypulseqpp, only if its arithmetic is the same.
-EXACT = ("design", "trains")
+# instruction level, and as pypulseqpp, only if its arithmetic is the same.  The
+# planner, which is in ``call``, is to choose the same everywhere too.
+EXACT = ("design", "trains", "call")
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",

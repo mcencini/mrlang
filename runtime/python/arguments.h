@@ -178,7 +178,8 @@ using Fast = PyObject *(*)(PyObject *, PyObject *const *, Py_ssize_t);
 /// signature.  One whose first is a reference is a method of the type that holds it.
 template <auto F> struct Method;
 template <class... A, PyObject *(*F)(A...)> struct Method<F> {
-  static constexpr bool bound = std::is_reference_v<std::tuple_element_t<0, std::tuple<A...>>>;
+  // (the last `int` is for one without parameters)
+  static constexpr bool bound = std::is_reference_v<std::tuple_element_t<0, std::tuple<A..., int>>>;
 
   template <std::size_t... I>
   static PyObject *call(PyObject *self, PyObject *const *args, std::index_sequence<I...>) {

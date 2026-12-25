@@ -20,12 +20,13 @@ src/tests/test_against_bartorch.py compares the iterates.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _layout, _native, _places, _precond, _stream
+from . import _each, _items, _layout, _native, _places, _precond, _stream
 from ._apply import _leading
 from ._autograd import (
     Linearized,
@@ -54,7 +55,25 @@ def _ratio(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.where((a > least) & (b > least), a / b, torch.zeros_like(a))
 
 
+def _in_turns(solver):
+    """``solver``, sharing the card (``_stream.sharing``) where it takes turns with a
+    prior from outside, or where a gradient will be asked for."""
+
+    @functools.wraps(solver)
+    def run(normal, b, *args, **how):
+        priors = args[0] if args else how.get("priors", how.get("prior", ()))
+        priors = priors if isinstance(priors, list | tuple) else [priors]
+        recorded = torch.is_grad_enabled() and (
+            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        )
+        with _stream.sharing(recorded or not all(map(_library_prior, priors))):
+            return solver(normal, b, *args, **how)
+
+    return run
+
+
 @apart
+@_in_turns
 def cg(
     normal: Operator,
     b: torch.Tensor,
@@ -131,8 +150,6 @@ def _fitted(normal, b: torch.Tensor):
     if not isinstance(normal, LinearOperator) or tuple(b.shape) == normal.ishape:
         return normal
     if _leading(normal, b) is None:
-        if b.numel() == math.prod(normal.ishape):
-            return normal  # the same entries, named by other axes
         raise ValueError(
             f"the normal operator takes images of {normal.ishape}, alone or with "
             f"more axes in front, not {tuple(b.shape)}"
@@ -156,7 +173,7 @@ def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
             return sum((value * term(v) for term in terms), start=normal(v))
 
     def solve(g, start=None):
-        with torch.no_grad():
+        with torch.no_grad(), _stream.sharing():
             at = None if precond is None else _At(precond, value)
             return _cg(system, g, value * identities, start, **settings, precond=at)
 
@@ -216,6 +233,14 @@ def _cg(
         parts = _places.plan(normal, [], one, at, iters * count, 4)
         if parts is not None:
 
+            def run(N, b, _, x0, launch):
+                _native.cg(N, b, lam, x0, iters, tol, check, launch=launch)
+
+            given = b[None] if stack is None else stack
+            x = _each.solve(parts, "cg", run, given, x0, tol)
+            if x is not None:
+                return x.view(b.shape)
+
             def part(N, b, _, x0, tol):
                 return _cg(N, b, lam, x0, iters, tol, check)
 
@@ -239,7 +264,7 @@ def _cg(
 
         return _places.each(alone, [], stack, x0).view(b.shape)
     # x, r, p and q, and z.
-    vectors = 4 if precond is None else 5
+    vectors = (4 if precond is None else 5) + _stream.to_come(b, normal)
     args = (normal, b, lam, x0, iters, tol, check, precond)
     if _native.library(b, device) is None:
         with _stream.reserve(b, vectors, device):
@@ -327,12 +352,7 @@ def max_eig(
     ``estimate_maxeigenval``) it stays below, but 12 products come closer
     than 30 of that (at most 1.4 % below against 3.7 % over Cartesian, radial
     and subspace encodings)."""
-    g = torch.Generator().manual_seed(seed)
-    r = (
-        torch.randn(like.shape, dtype=torch.float32, generator=g)
-        .to(like.device)
-        .to(like.dtype)
-    )
+    r = _native.noise(like, seed)
     normal = _fitted(normal, like)
     with _stream.reserve(like, 4), torch.no_grad():
         if _native.library(like) is not None:
@@ -360,6 +380,12 @@ def max_eig(
     e = torch.tensor(beside[:-1], dtype=torch.float64)
     T += torch.diag(e, 1) + torch.diag(e, -1)
     return float(torch.linalg.eigvalsh(T)[-1])
+
+
+def _largest(parts) -> float:
+    """``max_eig`` of a solve taken apart: the largest over its parts."""
+    found = _each.largest(parts, EIG_ITERS, _native.noise)
+    return parts.largest(max_eig) if found is None else found
 
 
 def soft_threshold(
@@ -410,6 +436,7 @@ def _check_untransformed(prior, shape) -> None:
 
 
 @apart
+@_in_turns
 def fista(
     normal: Operator,
     b: torch.Tensor,
@@ -472,7 +499,9 @@ def fista(
     if monitor is None:
         parts = _places.plan(normal, [prior], one, _where(b), times, 4)
     # x, z, the gradient and the prox's temporary
-    with _stream.reserve(parts.like if parts else one, 4), torch.no_grad():
+    like = parts.like if parts else one
+    vectors = 4 + _stream.to_come(like, normal)
+    with _stream.reserve(like, vectors), torch.no_grad():
         laid = None
         if parts is None:
             laid = _layout.plan(normal, [prior], one, None, times)
@@ -483,14 +512,29 @@ def fista(
             given = order.normal, order.there(one), p, order.watch(monitor)
         N, c, p, watch = given
         if step is None:
-            step = 0.95 / (parts.largest(max_eig) if parts else max_eig(N, c))
+            step = 0.95 / (_largest(parts) if parts else max_eig(N, c))
         steps = _steps(step, iters, continuation, hogwild)
         how = {"check": check, "pqr": pqr, "monitor": watch}
 
         def run(N, c, priors, start, tol):
+            if type(parts) is _items.Items:  # may be taken apart further
+                more = dict(step=step, tol=tol, continuation=continuation)
+                more |= dict(hogwild=hogwild, x0=start, check=check, pqr=pqr)
+                return fista(N, c, priors[0], iters=iters, **more)
             return _run_fista(N, c, _counted(priors[0]), start, steps, tol, **how)
 
+        x = None
         if parts is not None:
+
+            def made(N, b, priors, x0, launch):
+                p = _counted(priors[0])
+                _native.fista(N, b, p, x0, steps, tol, check, pqr, None, launch)
+
+            given = b[None] if stack is None else stack
+            x = _each.solve(parts, "fista", made, given, start, tol)
+        if x is not None:
+            x = x if stack is not None else x[0]
+        elif parts is not None:
             x = parts.solve(run, start, tol, stack)
         else:
 
@@ -665,6 +709,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
 
 
 @apart
+@_in_turns
 def admm(
     normal: Operator,
     b: torch.Tensor,
@@ -815,6 +860,20 @@ def admm(
             parts = _places.plan(normal, priors, one, at, times, held)
         if parts is not None:
 
+            def run(N, b, priors, x0, launch):
+                G = [p.transform(tuple(b.shape)) for p in priors]
+                inner = {"iters": _inner(cg_iters, None), "tol": cg_tol, "check": 1}
+                given = N, b, [_counted(p) for p in priors], G, rhos, iters, inner, x0
+                more = {"image_only": True, "launch": launch}
+                _native.admm(*given, alpha, balance, hogwild, None, **more)
+
+            shape = tuple(parts.like.shape)
+            fields = any(type(p.transform(shape)) is Strained for p in parts.priors)
+            given = b[None] if stack is None else stack
+            x = None if fields else _each.solve(parts, "admm", run, given, start)
+            if x is not None:
+                return x.view(b.shape)
+
             def part(N, b, priors, x0, _):
                 return admm(N, b, priors, x0=x0, **how)
 
@@ -837,6 +896,7 @@ def admm(
             "and dynamic_rho out"
         )
     native = _native.library(b, device) is not None
+    rough = not recording and iters <= _native.ROUGH
     held = [
         n * (1 if native and _native.one_array(p, g, balance, b) else 2)
         for n, p, g in zip(sizes, priors, G, strict=True)
@@ -844,6 +904,12 @@ def admm(
     linear = [
         n for n, m, g in zip(sizes, held, G, strict=True) if g is not None and m != n
     ]
+    if native:
+        given = balance, b, rough
+        held = [
+            m / 2 if _native.halved(p, g, *given) else m
+            for m, p, g in zip(held, priors, G, strict=True)
+        ]
     unit = max(b.numel(), 1)
     vectors = 2 + sum(held) / unit + sum(len(g.axes) for g in fields)
     vectors += 3 if linear else 2
@@ -851,6 +917,7 @@ def admm(
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
+    vectors += _stream.to_come(b, normal)
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None
@@ -868,11 +935,7 @@ def admm(
     precond = _precond.bind(precond, images, like)
     inner = {"iters": _inner(cg_iters, precond), "tol": cg_tol, "check": 1}
     how = {"iters": iters, "inner": inner, "alpha": alpha, "precond": precond}
-    order, parts = _native.movable(priors, G, balance, x0, precond, b)
-    parts = [
-        sizes[k[1]] / unit if n is None else n
-        for k, n in zip(order, parts, strict=True)
-    ]
+    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough)
     if not native:
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
