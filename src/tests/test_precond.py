@@ -261,6 +261,68 @@ def test_unrolled_admm_block(device):
     assert rel(state.x, mr.admm(A.N, b, prior, iters=6, cg_drop=0, **how)) < 1e-3
 
 
+def layers(blocks, normal, b):
+    state = blocks[0].start(normal, b)
+    for block in blocks:
+        state = block(state, normal)
+    return state
+
+
+@pytest.mark.parametrize("kind", ["radial", "basis"])
+def test_admm_blocks_make_it_themselves(device, kind):
+    """Layers with a learned rho each: the images and gradients of exact solves,
+    which ten plain steps do not reach."""
+    A, b, top = problem(kind, device, 72)
+    N, b = (1 / top) * A.N, b / top
+    prior = mr.priors.TotalVariation((-2, -1), 1e-3 * float(b.abs().max()))
+
+    def run(**how):
+        blocks = [mr.ADMMBlock(prior, rho=r, **how) for r in (0.5, 0.2, 1.0, 0.5)]
+        for block in blocks:
+            block.rho.requires_grad_()
+        state = layers(blocks, N, b)
+        state.x.abs().square().sum().backward()
+        return state, torch.stack([block.rho.grad for block in blocks])
+
+    state, by_rho = run()
+    assert isinstance(state.linear.precond, _precond._Bound)
+    exact, want = run(precond=None, cg_iters=200, cg_tol=1e-7)
+    assert exact.linear.precond is None
+    assert rel(state.x.detach(), exact.x.detach()) < 5e-3
+    assert rel(by_rho, want) < 2e-2
+    # The part without rho is made once, and the inverse is the state's own.
+    again = run()[0].linear.precond
+    assert again.c is state.linear.precond.c
+    assert again.weights is not state.linear.precond.weights
+    assert not again.c.once
+    taken = again.weights.nbytes + again.spectrum.nbytes
+    assert taken <= _precond.held(N, b, once=False) <= 2 * taken
+
+
+def test_blocks_without_one(device):
+    """Where it does not pay, or its memory is given away."""
+    from mrlang._keeping import Keeping
+
+    prior = mr.priors.L2(0.1)
+
+    def made(normal, b, block=None):
+        return (block or mr.ADMMBlock(prior)).start(normal, b).linear.precond
+
+    A, b, _ = problem("radial", device, 72)
+    assert made(A.N, b) is not None
+    assert made(A.N, b, mr.ADMMBlock(prior, precond=None)) is None
+    assert made(A.N, b, mr.ADMMBlock(prior).settled()) is None
+    with Keeping(1, 1 << 30).active():
+        assert made(A.N, b) is None
+    grid = mr.Coils(smooth_maps(4, 96, 96).to(device), (96, 96))
+    grid = mr.FFT((4, 96, 96), axes=(-2, -1)) @ grid
+    assert made(grid.N, random(96, 96).to(device)) is None
+    small = ENCODINGS["radial"]()
+    assert made(small.N, random(6, 5)) is None
+    with pytest.raises(ValueError, match="auto"):
+        mr.ADMMBlock(prior, precond="none")
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("real", [False, True])
 def test_every_frequency_of_a_large_image_is_inverted(device, real):
@@ -471,6 +533,31 @@ def test_admm_makes_it_from_the_normal_operator(name, sets, monkeypatch):
     assert got.once and got.coupled == want.coupled
     assert float((got.spectrum - want.spectrum).abs().max()) < 1e-5 * want.largest
     assert _precond.chosen(N, like, "cpu", 3) is None  # too few iterations
+
+
+@pytest.mark.parametrize("rank", [1, 2])
+def test_admm_makes_it_of_two_transforms_too(rank, monkeypatch):
+    """In 3-D ``A^H A`` can be a NUFFT and its adjoint, with no Toeplitz function."""
+    n, g = 16, torch.Generator().manual_seed(3)
+    way = torch.nn.functional.normalize(
+        torch.randn(rank * 80, 1, 3, generator=g), dim=2
+    )
+    traj = torch.linspace(-n / 2, n / 2, 2 * n)[:, None] * way
+    how = {}
+    if rank > 1:
+        traj = traj.unflatten(0, (rank, 80))
+        how["basis"] = torch.linalg.qr(random(rank, rank, seed=1))[0]
+    maps, found = random(3, n, n, n) / 4 + 1, []
+    for grids in (False, True):
+        monkeypatch.setattr(mr.NUFFT, "_grids", lambda self, grids=grids: grids)
+        N = mr.Sense(maps, traj=traj, **how).N
+        same = [isinstance(f, mr.NUFFT) for f in N._factors()]
+        assert any(same) == grids
+        like = torch.zeros(N.ishape, dtype=torch.complex64)
+        found.append(_precond.chosen(N, like, "cpu", 30))
+    want, got = found
+    # The transform is good to 1e-3.
+    assert float((got.spectrum - want.spectrum).abs().max()) < 5e-3 * want.largest
 
 
 @pytest.mark.parametrize("name", ["frames", "segments"])

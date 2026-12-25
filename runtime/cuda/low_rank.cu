@@ -276,7 +276,8 @@ template <int K> __global__ void k_derivative(Problem p, double *total) {
     slope += derive_block<K>(p, b, scratch, work((p.k + 1) & ~1));
     __syncthreads();
   }
-  collect(total, slope * (p.sum ? p.part : 1.f));
+  if (total)
+    collect(total, slope * (p.sum ? p.part : 1.f));
 }
 
 /// K: the joint entries if they are few and the shorter side; else 0.
@@ -708,7 +709,7 @@ mrlang_cuda_low_rank(void *data, int rank, const int64_t *axes, float t, void *r
 
 // The derivative of the above at `data`, which is kept: along `g`, a second array like
 // it, which it replaces.  It is its own adjoint, windows apart.  `slope`, a number on
-// the card: plus Re <g, the derivative for t>.
+// the card or null: plus Re <g, the derivative for t>.
 extern "C" __attribute__((visibility("default"))) const char *
 mrlang_cuda_low_rank_derivative(void *data, int rank, const int64_t *axes, float t, void *g,
                                 double *slope, void *room, void *queue) {

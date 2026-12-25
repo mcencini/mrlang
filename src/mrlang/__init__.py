@@ -67,7 +67,7 @@ from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
-from ._precond import Circulant
+from ._precond import Circulant, Voxelwise
 from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
 from ._pulse import play_pulse, spinors
@@ -104,6 +104,7 @@ __all__ = [
     "ShotSense",
     "JointPoses",
     "RigidTransform",
+    "Voxelwise",
     "Wave",
     "wave_psf",
     "wisdom",
