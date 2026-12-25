@@ -815,6 +815,7 @@ class _ShotLines(LinearOperator):
             t["normal"] = None
             if t["pattern"] is not None:
                 from ._encodings import Sense
+                from ._layout import _Lines
 
                 kept = isinstance(self.maps, KernelMaps)
                 maps = coils_of(self.maps, self.grid) if kept else self.maps
@@ -823,7 +824,7 @@ class _ShotLines(LinearOperator):
                 parts = found._factors()
                 inside = not kept or any(type(f) is Made for f in parts)
                 if card:
-                    inside = any(type(f) is _layout._Lines for f in parts)
+                    inside = any(type(f) is _Lines for f in parts)
                 if found is not N and inside and _runtime.line_kernel(found, device):
                     t["normal"] = N
         return t["normal"]

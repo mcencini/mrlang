@@ -285,7 +285,9 @@ def test_a_large_volume_takes_it_and_agrees(shape, monkeypatch):
     # such kernel.
     whole = (torch.rand(shape) < 0.5).float()
     assert _layout.columns(mr.Sense(cplx(3, *shape), mask=whole).N, cpu) is None
-    assert _layout.columns(A.N, torch.device("cuda")) is None
+    with monkeypatch.context() as without:
+        without.setattr(_runtime, "line_kernel", lambda *_: False)
+        assert _layout.columns(A.N, torch.device("cuda")) is None
     try:
         got = made(x)
     except MissingKernel:
