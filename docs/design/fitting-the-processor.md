@@ -140,7 +140,8 @@ coefficients.
 How many threads a block has and how many lines lie side by side in it depends on
 the card's registers and shared memory, on the length, and on how many lines
 there are for each processor. The rule in `lines.cuh` (`threads_for`, `tile_of`,
-`spread`) was read off an RTX 4060 and an A40. Now it is where the search starts:
+`spread`) was read off an RTX 4060 and an A40. With `MRLANG_FIND_BLOCKS=1` it is where
+a search starts (off until a card has shown that it never loses):
 
 1. A pass that is about to launch makes a `Launch` (`lines.cuh`), which asks
    `found()` (`support.cu`) for its blocks. The launch is known by its kernel, its

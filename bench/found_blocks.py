@@ -50,6 +50,7 @@ else:
     more["traj"] = traj.reshape(16, -1, 3) if a.rank else traj
     more["toeplitz"] = "lines"
 
+_choices.FIND_BLOCKS = True
 finds, known = _choices.blocks, set()
 
 

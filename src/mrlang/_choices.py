@@ -619,6 +619,10 @@ def together(coils, items, rank, spatial, traj, device: torch.device) -> bool:
 
 # --- the blocks of a line kernel --------------------------------------------
 
+#: Whether blocks are looked for.  Off until a card has shown that they are never
+#: slower than the rule's (bench/found_blocks.py).
+FIND_BLOCKS = os.environ.get("MRLANG_FIND_BLOCKS", "0") == "1"
+
 
 def blocks(lib, device: torch.device) -> None:
     """Hear what a library of line kernels has to say of the blocks of its launches
@@ -653,11 +657,11 @@ def blocks(lib, device: torch.device) -> None:
             }
             _wisdom.put("winners", key, entry)
             continue
-        known = _wisdom.get("winners", key)
+        known = _wisdom.get("winners", key) if FIND_BLOCKS else None
         given = known.get("blocks") if known else None
         if not (isinstance(given, list) and len(given) == 2):
             # Processes of a group would each take their own time.
-            if _wisdom.on() and not _several():
+            if FIND_BLOCKS and _wisdom.on() and not _several():
                 lib.mrlang_lines_watch(launch)
                 continue
             given = 0, 0

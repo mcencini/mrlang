@@ -65,6 +65,7 @@ def card(built, monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: Stream)
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "wisdom.json"))
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "FIND_BLOCKS", True)
     yield built
     built.mrlang_lines_blocks_forget()
 
@@ -237,6 +238,11 @@ def test_what_changes_beside_the_blocks_does_not_choose(solve):
 def test_launches_too_short_to_time_keep_the_rule(solve):
     made = solve(lambda threads, *_: 5.0 if threads < 200 else 2.0)
     assert made[-1] == made[0] and len(set(made[12:])) == 1
+
+
+def test_nothing_is_tried_unless_asked_for(card, solve, monkeypatch):
+    monkeypatch.setattr(_choices, "FIND_BLOCKS", False)
+    assert len(set(solve(far((256, 4)), times=20))) == 1
 
 
 def test_nothing_is_tried_without_wisdom_or_by_hand(card, solve, monkeypatch):
