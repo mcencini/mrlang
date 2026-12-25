@@ -190,13 +190,6 @@ struct Plan {
       crop = cast<PadOp>(factors[found.crop].op);
     if (found.fill >= 0)
       fill = cast<PadOp>(factors[found.fill].op);
-    // A grid that is shorter than the image wraps around on both sides, and
-    // only where the passes know it: in the kernel there and back.
-    if (found.uncrop >= 0 &&
-        cast<PadOp>(factors[found.uncrop].op).getWrap() != fill.getWrap())
-      return false;
-    if (fill && fill.getWrap() && found.lines != rules::Lines::Both)
-      return false;
     if (found.fft >= 0)
       fft = cast<FFTOp>(factors[found.fft].op);
     if (found.mix >= 0)
@@ -1056,7 +1049,6 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     const bool pair = static_cast<bool>(plan.down);
     MixOp mix = pair ? plan.down : plan.mix;
     bool centred = fft.getCentered();
-    const bool wraps = pad && pad.getWrap();
 
     // The transform is over the last `spatial` axes of the padded data.
     // Before them: the coefficients the matrix mixes, where there is one,
@@ -1472,8 +1464,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // What the store returns is a solver's sum (lines.cuh, `Last`).  With a
     // signal model a place is written once for every image: not the end.
     const char *stored = model ? "void" : "double";
-    const char *around = wraps ? "\tstatic constexpr bool wraps = true;\n" : "";
-    os << "struct In {\n" << around << "\tRun r;\n\tcplx* out;\n"
+    os << "struct In {\n\tRun r;\n\tcplx* out;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = " << read << ";\n";
     if (partialAny(R))
       coordinates("r.n");
@@ -1583,7 +1574,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\tdefault: mixed<0>(g, v);\n\t\t}\n\t}\n};\n\n";
     }
 
-    os << "struct Out {\n" << around << "\tRun r;\n\tconst cplx* in;\n"
+    os << "struct Out {\n\tRun r;\n\tconst cplx* in;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g) const { return in[g]; }\n"
        << (model ? "" : "\tMRLANG_DEVICE const Last& last() const { return r.last; }\n")
        << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v) const\n\t{\n";
@@ -1733,9 +1724,6 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\tr.P[" << i << "] = (unsigned)" << large[lead + i] << ";\n";
     for (unsigned i = d; i < 3; ++i)
       os << "\tr.n[" << i << "] = 1;\n\tr.P[" << i << "] = 1;\n";
-    // The outermost axis alone may be longer than its transform.
-    for (unsigned i = d > 1 ? 1 : 0; wraps && i < d; ++i)
-      os << "\n\tif (r.n[" << i << "] > r.P[" << i << "])\n\t\treturn 1;\n";
     os << "\n" << (called ? "#ifndef MRLANG_LINES_CALLBACKS\n" : "");
     os << "\tif (";
     for (unsigned i = 0; i < d; ++i)

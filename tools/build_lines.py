@@ -81,7 +81,7 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     thread took 1.23 s and 1474 MiB)."""
     units = []
     for unit in emitted(work):
-        corner = "{corner" in unit.with_suffix(".mlir").read_text()
+        corner = "{corner}" in unit.with_suffix(".mlir").read_text()
         text = unit.read_text()
         if corner or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)
@@ -172,21 +172,16 @@ def host(
 
 #: The kernels shipped a second time with cuFFTDx as the transform of a line
 #: (lines_fast_cuda.so): the Toeplitz normal with a real subspace function
-#: kept as bfloat16, at the lengths of 192^3 and 256^3 images: with all passes
-#: shared (`lines`), in two and in four units by parity, and in four
-#: interleaved parts along the first axis, whose grid the image wraps around.
-#: Other forms, lengths and ranks run the same kernel with our own transform
-#: from lines_cuda.so.
-_LONG = sorted(_runtime.FAST_LENGTHS)
-FAST = {
-    "mrlang_k_7106e002d483dff470c4": _LONG,
-    "mrlang_k_9852e3ec380b41bbcc0b": _LONG,
-    "mrlang_k_e643141d6dcc8293c438": _LONG,
-    "mrlang_k_735fe8be41ba33724b91": [
-        *sorted(_runtime.FAST_WRAPPED),
-        *(2 * n for n in _LONG if 2 * n in _LONG),
-    ],
-}
+#: kept as bfloat16, with all passes shared (`lines`) and in two and four
+#: units by parity (the lean forms), at the lengths of 192^3 and 256^3
+#: images.  Other forms, lengths and ranks run the same kernel with our own
+#: transform from lines_cuda.so.
+FAST = (
+    "mrlang_k_7106e002d483dff470c4",
+    "mrlang_k_9852e3ec380b41bbcc0b",
+    "mrlang_k_e643141d6dcc8293c438",
+)
+FAST_LENGTHS = sorted(_runtime.FAST_LENGTHS)
 
 
 def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) -> None:
@@ -292,7 +287,7 @@ def main() -> None:
         host(out, args.units, args.target)
         return
     if args.fast:
-        args.dx = _LONG
+        args.dx = FAST_LENGTHS
         args.symbols = ",".join(FAST)
     nvcc = os.environ.get("NVCC", "nvcc")
     cxx = os.environ.get("CXX", "g++")
@@ -333,7 +328,9 @@ def main() -> None:
                 if (pathlib.Path(r) / "mathdx" / "include" / "cufftdx.hpp").exists()
             )
             cutlass = mathdx / "external" / "cutlass" / "include"
+            sizes = " ".join(f"X({n})" for n in args.dx)
             flags += [f"-DMRLANG_LINES_DX={max(args.dx)}"]
+            flags += [f"-DMRLANG_LINES_DX_SIZES(X)={sizes}"]
             flags += ["-I", str(mathdx / "include")]
             flags += ["-I", str(cutlass)]
             archs = os.environ.get("MRLANG_LINES_ARCHS", "86 89")
@@ -345,12 +342,7 @@ def main() -> None:
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
-            run = [nvcc, *flags, "-c", str(unit), "-o", str(obj)]
-            if args.dx:
-                lengths = FAST.get(unit.stem, args.dx) if args.fast else args.dx
-                sizes = " ".join(f"X({n})" for n in lengths)
-                run.append(f"-DMRLANG_LINES_DX_SIZES(X)={sizes}")
-            subprocess.run(run, check=True)
+            subprocess.run([nvcc, *flags, "-c", str(unit), "-o", str(obj)], check=True)
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:

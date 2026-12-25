@@ -80,23 +80,6 @@ def test_with_little_memory_a_schedule_gives_up_a_slot_and_not_its_kernel(a40):
     assert "one slot" in "\n".join(_schedules.table(found, tight))
 
 
-def test_parts_of_the_first_axis_transform_nothing_twice(a40):
-    """256^3 on a full card: four interleaved parts hold less than four units by the
-    parity of two axes, and take fewer passes along the first."""
-    n, long = (256,) * 3, (512,) * 3
-    more = {"storage": 2, "has": ("lines",), "parts": (4, 8), "fast": lambda *_: True}
-    found = _schedules.found(a40, 8, 4, n, long, **more)
-    of = {s.label: s for s in found}
-    part, parity = of["lines/z4, one slot"], of["lines/4, one slot"]
-    assert (part.splits, part.parts) == (1, 4)
-    assert part.held < parity.held and part.seconds < parity.seconds
-    # What lines.cuh allocates: the slot, the volume after the first pass, and a
-    # quarter of the one after the second.
-    entries = 10 * 128 * 512 * 512 * 2
-    assert part.held == entries + 4 * 8 * (128 * 256 * 256 + 128 * 512 * 256 // 4)
-    assert of["lines/z8, one slot"].held < part.held
-
-
 def test_a_function_on_the_host_crosses_behind_the_work(a40):
     m = dataclasses.replace(a40, crossing=1e9)
     unit = 10**8  # a tenth of a second

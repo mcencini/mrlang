@@ -92,16 +92,8 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
     With `corner` the input keeps its place at the start of every dimension
     and the zeros follow it: the zero-fill of a convolution taken on a longer
     grid, where no origin has to stay centred.
-
-    With `wrap` as well the grid is periodic: along a dimension that is
-    shorter in the codomain, places a codomain's length apart fall on each
-    other and add up, and the adjoint repeats.  A transform of N places that
-    follows gives every (2 n / N)-th of the 2 n frequencies of the zero-filled
-    input, so a convolution can be taken in as many interleaved parts, each
-    under a linear phase.
   }];
-  let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner,
-                       UnitAttr:$wrap);
+  let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$sizes attr-dict `:` type($result)";
   let hasVerifier = 1;

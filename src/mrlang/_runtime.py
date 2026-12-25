@@ -670,7 +670,7 @@ def kernel(
     if len(ways) < 2:
         return fused or fn
     # A zero-filled convolution has its lengths chosen for the line kernel.
-    if "{corner" in text or better is None:
+    if "{corner}" in text or better is None:
         return fused or fn
     asked = os.environ.get("MRLANG_LINES", "")
     asked = {"0": "plain", "1": "lines"}.get(asked, asked)
@@ -788,8 +788,6 @@ def _lines_entries(lib):
 
 #: The lengths its kernels have (tools/build_lines.py ``--fast``).
 FAST_LENGTHS = {192, 256, 384, 512}
-#: And of grids that the image wraps around, a quarter of the frequencies.
-FAST_WRAPPED = {96, 128}
 
 
 def runs_on_card(archs: str, device=None) -> bool:

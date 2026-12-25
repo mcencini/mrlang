@@ -11,7 +11,6 @@ crop), with the transfer function computed once from the trajectory.
 from __future__ import annotations
 
 import ctypes
-import functools
 import hashlib
 import itertools
 import math
@@ -32,7 +31,6 @@ from ._autograd import (
 from ._linop import (
     _DERIVED,
     FFT,
-    Coils,
     Diagonal,
     LinearOperator,
     Mix,
@@ -41,7 +39,6 @@ from ._linop import (
     _Adjoint,
     _product,
     bare,
-    form,
 )
 from ._runtime import nufft_library
 
@@ -829,7 +826,6 @@ class NUFFT(LinearOperator):
         #: parity: 0 is every set at once, 3 the eight sets, 1 and 2 units
         #: of four and of two sets whose shared axes are zero-filled.
         self._splits = 0
-        self._parts = 0  # by hand: ``_schedules.Schedule.parts``
         self.tolerance, self.upsampling = tolerance, upsampling
         self.psf_tolerance, self.psf_upsampling = psf_tolerance, psf_upsampling
         self.adjoint = False
@@ -949,7 +945,6 @@ class NUFFT(LinearOperator):
             self._stream_sets,
             self._stream_pairs,
             self._splits,
-            self._parts,
             self._part,
             self._scale,
             repr(_stream._SETTINGS.get()),
@@ -1565,26 +1560,16 @@ class NUFFT(LinearOperator):
             if grid is not None:
                 has.append("octet")
 
-        def fast(splits: int, parts: int = 0) -> bool:
-            if not (rank == 4 and narrow and len(n) == 3 and splits < 3):
-                return False
-            first, others = {*n[:splits], *long[splits:]}, _runtime.FAST_LENGTHS
-            if parts:
-                first, others = {2 * n[0] // parts}, _runtime.FAST_WRAPPED
-                if not {*long[1:]} <= _runtime.FAST_LENGTHS:
-                    return False
-            return first <= others and _shipped(device.type, splits, parts)[1]
+        def fast(splits: int) -> bool:
+            return (
+                rank == 4
+                and narrow
+                and len(n) == 3
+                and splits in (0, 1, 2)
+                and _runtime.fast_lines() is not None
+                and {*n[:splits], *long[splits:]} <= _runtime.FAST_LENGTHS
+            )
 
-        # The kernels are there for a real function in half precision.
-        parts = tuple(
-            k
-            for k in (4, 8)
-            if narrow
-            and len(n) == 3
-            and 2 * n[0] % k == 0
-            and _runtime.line_length(2 * n[0] // k) == 2 * n[0] // k
-            and _shipped(device.type, 1, k)[0]
-        )
         return _schedules.found(
             _choices.machine(device),
             max(lead // rank, 1),
@@ -1596,7 +1581,6 @@ class NUFFT(LinearOperator):
             real=real,
             has=tuple(has),
             fast=fast,
-            parts=parts,
             slots=lambda unit: (2, 1) if SLOTS is None else (SLOTS,),
             octet_grid=grid,
         )
@@ -1623,9 +1607,6 @@ class NUFFT(LinearOperator):
             splits = len(self._part)
         else:
             splits = max(min(int(self._splits), ndim), self._taken.splits)
-        parts = 0 if self._part is not None else self._parts or self._taken.parts
-        if parts:
-            splits = 1
         if splits and any(whole):
             raise ValueError("units of the zero-filled grid take no axis on the grid")
         long = tuple(
@@ -1652,7 +1633,7 @@ class NUFFT(LinearOperator):
             return torch.fft.fftn(psf)
 
         if splits:
-            return self._units(function, energy, long, splits, parts)
+            return self._units(function, energy, long, splits)
         # Where every axis is zero-filled to twice its length, the function
         # is the 2^d frequency sets interleaved: made a set at a time at
         # the image's size, the plan for the doubled grid is not (which was
@@ -1767,9 +1748,7 @@ class NUFFT(LinearOperator):
 
         return unit_function
 
-    def _units(
-        self, function, energy, long, splits: int, parts: int = 0
-    ) -> LinearOperator:
+    def _units(self, function, energy, long, splits: int) -> LinearOperator:
         """The zero-filled convolution a unit at a time: the frequencies of
         the first ``splits`` axes taken by parity, each parity a transform
         at the image's own length of the image under a linear phase (a
@@ -1782,14 +1761,6 @@ class NUFFT(LinearOperator):
         any number of splits, any size and any rank, and the function is a
         unit's worth at a time: ``2**splits`` units kept in host memory on a
         card and brought over through two slots (``_SetWalk``).
-
-        ``parts``, a multiple of 4: the first axis alone, its frequencies
-        dealt out to so many units in turn.  A unit's grid is shorter than the
-        image there, which wraps around it under a ramp (``Pad.wrap``), so a
-        unit holds as little as one by the parity of several axes, and no
-        pass along the first axis is taken again for another half of the
-        second.  (Splitting one transform into interleaved shorter ones is
-        the step of every FFT, decimation in frequency.)
         """
         ndim = len(self.spatial)
         device = self.traj.device
@@ -1798,13 +1769,8 @@ class NUFFT(LinearOperator):
             n if a < splits else p
             for a, (n, p) in enumerate(zip(self.spatial, long, strict=True))
         )
-        every = list(itertools.product((0, 1), repeat=splits))
-        if parts:
-            if long[0] % parts or parts % 2:
-                raise ValueError(f"{long[0]} frequencies do not go into {parts} parts")
-            grid, size = size, (long[0] // parts, *size[1:])
-            every = [(k,) for k in range(parts)]
         full = (*self.ishape[:lead], *size)
+        every = list(itertools.product((0, 1), repeat=splits))
         if self._part is not None:
             every = [self._part]  # the others are other devices' work
         real = self.basis is None or _basis_is_real(self.basis)
@@ -1824,7 +1790,7 @@ class NUFFT(LinearOperator):
             device=None if self._part is None else device,
             pin_memory=self._part is None and device.type == "cuda",
         )
-        unit_function = self._alone(splits, grid if parts else size)
+        unit_function = self._alone(splits, size)
         alone = unit_function is not None
 
         for e, pair in enumerate(pairs):
@@ -1834,16 +1800,6 @@ class NUFFT(LinearOperator):
                 a, b = pair
                 w = (energy * (B[a].conj() * B[b])[..., None]).contiguous()
                 w = w.to(torch.complex64)
-            if alone and parts:
-                # Every (parts / 2)-th of the frequencies of a parity.
-                for bit in (0, 1):
-                    half = unit_function(w, (bit,))
-                    half = half.real if real else half
-                    for k in range(bit, parts, 2):
-                        into = host[k] if pair is None else host[k, e]
-                        _into(into, half[k // 2 :: parts // 2] * (2 / parts))
-                    del half
-                continue
             if alone:
                 for u, bits in enumerate(every):
                     part = unit_function(w, bits)
@@ -1857,10 +1813,10 @@ class NUFFT(LinearOperator):
             t = function(w)
             # A unitary transform at half the length is 2^(1/2) the larger
             # one's at the frequencies it has, there and back: a half.
-            t = (t.real if real else t) / (parts or 2**splits)
+            t = (t.real if real else t) / 2**splits
             for u, bits in enumerate(every):
-                part = t[bits[0] :: parts] if parts else t
-                for axis, bit in enumerate(() if parts else bits):
+                part = t
+                for axis, bit in enumerate(bits):
                     part = part.narrow(axis, 0, 2 * self.spatial[axis])
                     index = torch.arange(bit, part.shape[axis], 2, device=device)
                     part = part.index_select(axis, index)
@@ -1892,14 +1848,8 @@ class NUFFT(LinearOperator):
         # Each unit has a kernel that loads through a model's Jacobian.
         walk.state["matrix"] = self.basis is not None and ndim == 3
         walk.state["why"] = (
-            f"{len(every)} units of the grid zero-filled to {long}: "
-            + (
-                f"every {parts}th frequency along the first axis, a grid of "
-                f"{size[0]} that the image wraps around, the others shared"
-                if parts
-                else f"the first {splits} axes by parity at the image's length, "
-                "the others shared"
-            )
+            f"{len(every)} units of the grid zero-filled to {long}: the first "
+            f"{splits} axes by parity at the image's length, the others shared"
         )
         return walk
 
@@ -2297,30 +2247,6 @@ class _SenseNUFFT(LinearOperator):
 
     def _name(self) -> str:
         return "Coils.H @ NUFFT.H" if self.adjoint else "NUFFT @ Coils"
-
-
-@functools.lru_cache(maxsize=16)
-def _shipped(kind: str, splits: int, parts: int) -> tuple[bool, bool]:
-    """Whether the libraries there have the convolution of a subspace in that
-    many units (``_schedules.Schedule``) as a line kernel; and as one with the
-    vendor's transform inside.  A card's libraries are built apart from the
-    sources (tools/build_lines.py)."""
-    from . import _runtime
-
-    grid = (2, 4, 4) if parts else tuple(2 if a < splits else 4 for a in range(3))
-    small = (4, 2, 2) if parts else (2, 2, 2)
-    image, full = (2, 2, *small), (2, 2, *grid)
-    maps = torch.ones(2, 1, *small, dtype=torch.complex64)
-    A = Pad(image, full, corner=True)
-    for axis in range(splits):
-        ramp = torch.ones(small[axis], *(1,) * (2 - axis), dtype=torch.complex64)
-        A = A @ _Ramp(ramp, image)
-    A = FFT(full, axes=(2, 3, 4), centred=False) @ A @ Coils(maps, image[1:])
-    K = Mix(torch.ones(3, *grid), full, axis=1, storage=torch.bfloat16, packed=True)
-    N, fast = A.H @ K @ A, _runtime.fast_lines()
-    device = torch.device(kind)
-    name = _runtime.symbol(form(N, device=device)[0], True)
-    return all(_runtime.has_kernel(N, device)), hasattr(fast, name)
 
 
 def _line_lengths(spatial, device: torch.device, whole=()) -> tuple[int, ...]:

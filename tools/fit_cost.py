@@ -56,10 +56,10 @@ def schedules(r: dict, m) -> list:
         long,
         storage=2 if narrow else 4,
         has=SCHEDULES[:3] + (("octet",) if rank == 1 else ()) + ("lines",),
-        fast=lambda k, parts=0: rank == 4
+        fast=lambda k: rank == 4
         and narrow
         and len(n) == 3
-        and k in (0, 2)
+        and k in (0, 1, 2)
         and {*n[:k], *long[k:]} <= _runtime.FAST_LENGTHS,
         # What the timed code did: two of them within an eighth of the budget.
         slots=lambda unit: (2, 1) if unit <= budget // 8 else (1, 2),
@@ -74,7 +74,9 @@ def told(r: dict, m) -> float:
         return k * _choices.seconds(q, m)
     name = "lines" if r["variant"] == "units" else r["variant"]
     wanted = name, r.get("splits", 0)
-    return next(s.seconds for s in schedules(r, m) if (s.name, s.splits) == wanted)
+    found = [s for s in schedules(r, m) if (s.name, s.splits) == wanted]
+    slots = r.get("slots", found[0].slots)
+    return next(s.seconds for s in found if s.slots == slots)
 
 
 @functools.cache
