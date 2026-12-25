@@ -1803,7 +1803,7 @@ class _TurnedNormal(LinearOperator):
                 lag = _count(box[axis], device) + first[axis]
                 # d/dk exp(-2 pi i k l / n), and the lags below 0 along x once more
                 ramp = (-2j * math.pi / grid[axis] * lag).reshape(-1, *[1] * d)
-                some = lags[*at, :nx].conj() * ramp.to(torch.complex64)
+                some = lags[(*at, slice(nx))].conj() * ramp.to(torch.complex64)
                 some[..., 1:] *= 2
                 found[d] += (F(some[None])[0] * turned).real
                 del some
