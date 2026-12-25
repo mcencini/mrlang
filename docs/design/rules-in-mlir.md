@@ -82,7 +82,7 @@ What it still takes, not measured here:
 | normal of an operator over several cards: a sum of the parts' normals | `OwnNormal`; `_distributed._normal` asks each part for its own | done |
 | a volume as planes, for the axis order of a solve and for places solved apart | `NormalRules.cpp` (`VolumeIntoPlanes`, on `mri.flat`); `_layout._alike` reads the pattern where nothing says it is alike, `_layout.Flat` holds the arrays; whether it pays stays with the planner | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
-| a run of factors a kernel exists for | `_apply._plan` | split by the passes `rules.h` finds, then the catalog |
+| a run of factors a kernel exists for | `_apply._plan` | the longest from the first factor on, as now: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
 | what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |
 
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
@@ -144,7 +144,7 @@ gap marked "?" has never been measured.
    user puts together by hand is not asked about yet (`_Block._normal`).
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.  Done.
-5. Labels: slabs, readout, axis order, where a product is split into kernels.
+5. Labels: slabs, readout, axis order.
    Then the planner in C++.
 6. The small ones: ramp, motion, several cards.  Done.
 7. Handmade kernels one by one, pairs first.
