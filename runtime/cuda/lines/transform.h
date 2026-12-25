@@ -43,7 +43,14 @@
 
 namespace mrlang_lines {
 
+/* On a card a complex number is one 64-bit word of memory, as CUDA's float2:
+ * without the alignment the compiler moves its halves by two instructions,
+ * each with an address of its own. */
+#ifdef __CUDACC__
+struct alignas(8) cplx { float x, y; };
+#else
 struct cplx { float x, y; };
+#endif
 
 MRLANG_DEVICE cplx cmul(cplx a, cplx b) { cplx c; c.x = a.x * b.x - a.y * b.y; c.y = a.x * b.y + a.y * b.x; return c; }
 MRLANG_DEVICE cplx cmulc(cplx a, cplx b) { cplx c; c.x = a.x * b.x + a.y * b.y; c.y = a.y * b.x - a.x * b.y; return c; }	/* a conj(b) */

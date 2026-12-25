@@ -61,6 +61,8 @@ class PRIDUBlock(ProximalBlock):
         self.eigen = bool(eigen)
 
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
+        if any(hasattr(p, "convolved") for p in self.priors):
+            raise ValueError("infimal convolution is solved with mr.admm")
         G = [p.transform(tuple(b.shape)) for p in self.priors]
         if G and G[0] is None:
             G = G[1:]

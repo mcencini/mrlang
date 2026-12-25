@@ -75,8 +75,8 @@ What it still takes, not measured here:
 | segments along the readout in one coil loop, for any chain of transforms, paddings, weights and coils | the same rule; with samples off the grid `SumIntoSamples` makes their weights a basis | done |
 | slices, sets of maps, phases of slices; a mask for each item | `_encodings._with_sets`, `_slices`, `_over_axes` | nothing: they write the encoding down, no product is rewritten |
 | stack of stars as a plane's function | `_encodings._stack`, `_stack_plane` | pattern; "is a stack" is a fact |
-| blocks that do not meet: normal of each | `_algebra._Block._normal`, `_total` | patterns on `mri.sum`, `mri.block` |
-| sums: nested ones opened, equal terms gathered, zeros dropped; a product with a zero in it | `_algebra._total`, `_linop._simplest` | patterns on `mri.sum` |
+| blocks that do not meet: normal of each | `_algebra._Block._normal` | nothing: it asks each block for its own normal |
+| sums: nested ones opened, equal terms gathered, numbers joined, zeros dropped; a product with a zero in it | `NormalRules.cpp` (`OpenSums`, `GatherTerms`, `ZeroProduct`, on `mri.sum`); equal products are found now, before only one and the same operator | done |
 | normal of ramp resampling as one matrix, of motion by shots as one pass | `RampResampling._normal`, `_ShotLines._normal` | patterns, small |
 | normal of an operator over several cards: a sum of the parts' normals | `_distributed._normal` | the pattern of `mri.sum`, once parts are terms |
 | axis order of a solve | `_layout._flat` | rewrite; whether it pays stays with the planner |
