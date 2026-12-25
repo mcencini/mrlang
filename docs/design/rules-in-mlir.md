@@ -130,14 +130,14 @@ gap marked "?" has never been measured.
 
 | Handmade | Generated counterpart | Gap | What closes it |
 | --- | --- | --- | --- |
-| `paired.cu`, `paired_rank.cu` (function streamed, rank 1 to 8) | convolution in four units, cuFFTDx inside | A40, 192^3, 4 coils, rank 4: 110.7 against 108.8 ms, 2006 against 2010 MiB. In 2 GB: 136 / 1736 against 129 / 1740. Where memory is free the whole convolution wins, 73 ms / 2954 MiB | the first and last pass along z (31.5 against part of 45 ms on the way back); cuFFTDx builds for more sizes and ranks. **First to go** |
+| `paired.cu`, `paired_rank.cu` (function streamed) | convolution in four units, cuFFTDx inside | several coefficients: none, [below](#pairs-of-frequency-sets-on-a-card), so they are neither built nor chosen there any more. One: 1.4 to 1.8 times slower in the runs so far, which took the kernels of a matrix for one number | one coefficient is a weight now (`_of_one_coefficient`), to be timed |
 | `octet.cu` (one coefficient) | whole convolution | A40, 4 coils, by hand / generated, ms and MiB: 0.71 / 1.13 and 14 / 8 at 64^3, 4.44 / 9.32 and 112 / 64 at 128^3, 21.6 / 22.8 and 378 / 216 at 192^3; the same with 8 GB. The generated one is leaner everywhere and slower below 192^3. With its transforms left out it still takes 0.97, 8.10 and 19.4: the loss is in the loads and stores around them | fewer threads under way for each register the kernel takes (docs/design/fitting-the-processor.md). Stays until then |
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
-| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
+| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default and 1.2 to 3.4 times faster, [below](#wavelets-on-a-card) | on a card all axes of a level in one pass |
 | `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
@@ -179,6 +179,24 @@ The same step also serves subspace bases (500 echoes to 4 over 64x64: 20.5 to
 normal operator 118 to 82 ms, 13 MiB both) and a matrix for every voxel (4x4: 1.2
 to 0.3 ms). Hermitian matrices by their triangle, matrices through a table of
 places, and axes shorter than eight places keep the loops they had.
+
+### Pairs of frequency sets on a card
+
+A40, 4 coils, ms / peak MiB of the card, commit be7d988; "lean" keeps the function in host
+memory with a unit of it on the card (the four pairs, or the generated convolution in four units):
+
+| | | pairs | pairs, lean | generated | generated, lean |
+| --- | --- | --- | --- | --- | --- |
+| 192^3 | 1 coefficient | 29.8 / 1014 | 30.1 / 874 | 35.0 / 1174 | 50.5 / 926 |
+| | 4 | 111.7 / 3640 | 111.5 / 2044 | 70.8 / 2990 | 110.4 / 2042 |
+| 256^3 | 1 | 58.8 / 1924 | 58.9 / 1560 | 73.0 / 2306 | 105.8 / 1686 |
+| | 4 | 247.9 / 8166 | 233.5 / 4354 | 139.8 / 6628 | 225.6 / 4352 |
+
+The same with a budget of 8 GB, and the same errors against gridding (3e-3). With four
+coefficients the generated ones match the pairs lean and beat them where memory is free.
+With one the comparison was not fair: a basis of one row went through the kernels of a
+matrix, whose innermost pass takes a line a block, and a second library held a set of
+scratch volumes for nothing. The transform without a basis takes 22.8 ms and 1120 MiB at 192^3.
 
 ### Motion by shots
 
@@ -327,6 +345,22 @@ levels; the coefficients and a line a thread are all the memory, as before):
 | 24 x 320 x 320, in plane | 8.84 / 10.2 | 2.17 / 2.93 |
 | 10 steps of FISTA, 16 coils, 320 x 320 | 46.2 | 39.9 |
 | 10 steps of FISTA, 8 coils, 128 x 128 x 128 | 656 | 521 |
+
+### Wavelets on a card
+
+A40, 3 levels, forward / there and back in ms, and the MiB the card holds afterwards; by hand
+all axes of a level are one pass (`k_split`, `k_join`), generated each axis is one:
+
+| | filter | handmade | generated |
+|---|---|---|---|
+| 8 x 256 x 256, in plane | db4 | 0.15 / 0.41, 0 | 0.21 / 0.58, 20 |
+| 1024 x 1024 | db4 | 0.18 / 0.60, 20 | 0.41 / 1.11, 40 |
+| 128 x 128 x 128 | db4 | 0.43 / 0.99, 46 | 1.13 / 3.35, 144 |
+
+The two transforms are the same but for a shift of each level's bands, so on a card
+`mr.Wavelet` runs the handmade passes too (`mrlang_cuda_wavelet_aligned`,
+`_apply._wavelets`): right with their blocks on a processor, not timed yet. The generated
+steps stay for lines shorter than the filter, one axis, and forms that hold other factors.
 
 ## Order
 

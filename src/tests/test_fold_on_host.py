@@ -148,7 +148,14 @@ def test_the_choice_asks_the_kernels_what_they_take(passes, tmp_path, monkeypatc
     cxx = shutil.which("c++") or shutil.which("g++")
     link = ["-shared", "-Wl,-undefined,dynamic_lookup"]
     link = link if sys.platform == "darwin" else ["-shared"]
-    run = [cxx, *link, "-pthread", str(passes), "-o", str(built)]
+    # What another unit of the library has: its tables, which nothing asks for here.
+    rest = tmp_path / "rest.cpp"
+    rest.write_text(
+        '#include "transform.h"\nnamespace mrlang_lines {\n'
+        "const cplx *twiddles(unsigned) { return nullptr; }\n}\n"
+    )
+    given = ["-fPIC", f"-I{LINES}", str(rest), str(passes)]
+    run = [cxx, *link, "-pthread", *given, "-o", str(built)]
     subprocess.run(run, check=True)
     card = ctypes.CDLL(str(built), mode=ctypes.RTLD_LOCAL | os.RTLD_LAZY)
     monkeypatch.setattr(_runtime, "lines", lambda: card)

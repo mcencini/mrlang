@@ -32,8 +32,8 @@ struct Weighted {
   }
 };
 
-extern "C" int drive(int kind, cplx *v, const float *w, size_t rows, unsigned P,
-                     int fwd) {
+extern "C" MRLANG_SHARED int drive(int kind, cplx *v, const float *w, size_t rows,
+                                  unsigned P, int fwd) {
   Length l;
   if (!length_of(P, &l)) return 1;
   Outer outer = {};

@@ -3,7 +3,7 @@
  * src/mrlang/_choices.py, `blocks`). */
 #include "lines.cuh"
 
-namespace mrlang_lines {
+namespace mrlang_lines MRLANG_LOCAL {
 
 /* The middle of a trial: about what a weight costs. */
 struct Tried {

@@ -433,7 +433,11 @@ class Flat:
             shape = (self.coils, places, *middle, *self.image[-2:])
             return torch.empty(shape, dtype=torch.complex64, device=device)
         shape = (self.coils, places, *self.maps.shape[2:])
-        return torch.empty(shape, dtype=self.maps.dtype, device=device)
+        # As the kernels read them: they would make a copy of maps in double, and not
+        # see the ones of the next places.
+        single = {torch.complex128: torch.complex64, torch.float64: torch.float32}
+        dtype = single.get(self.maps.dtype, self.maps.dtype)
+        return torch.empty(shape, dtype=dtype, device=device)
 
     def fill(self, room: torch.Tensor, first: int, phase=None) -> None:
         """The maps of the places from ``first`` on, into what ``room`` made,

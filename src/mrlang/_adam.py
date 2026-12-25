@@ -4,17 +4,21 @@ pulses, sequences, the parameters of a model.
 ``adam`` is BART's (``adam_update_apply``, src/iter/iter6_ops.c, inside the
 loop of ``sgd``, src/iter/italgos.c, with its proximal step after every
 update) with PyTorch's defaults, and PyTorch's bias correction, so that it
-gives the numbers of ``torch.optim.Adam``.  The update is one pass of the
-solvers' C++ module.  The objective is the caller's, in PyTorch.
+gives the numbers of ``torch.optim.Adam``.  The loop, its state and its
+constraints are in C++ (runtime/adam.h).  An objective of PyTorch's is called
+back; one of mrlang's own parts (``Misfit``) runs there too.
 """
 
 from __future__ import annotations
 
+import ctypes
 from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _call
+from . import _layout, _native, _stream
+from ._linop import LinearOperator
+from ._misfit import Misfit
 from ._runtime import solver_library
 
 _DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
@@ -35,8 +39,9 @@ def adam(
     PyTorch can differentiate, from ``x0``.
 
     ``x0`` is a tensor, real or complex, in single or double precision, or a
-    list of such tensors; ``loss`` and ``monitor`` are given ``x`` alike, and
-    the result is alike.  For a list, ``step`` and ``prior`` may be lists too::
+    list of such tensors on one device; ``loss`` and ``monitor`` are given ``x``
+    alike, and the result is alike.  For a list, ``step`` and ``prior`` may be lists
+    too::
 
         pulse, grad = mr.adam(loss, [b1, g], step=[1e-7, 1e-4],
                               prior=[mr.priors.Ball(max_b1), None])
@@ -55,6 +60,15 @@ def adam(
       updated, and ends the run by returning True.  What it wants to keep of
       ``x`` it must copy.
 
+    ``mr.Misfit(F, y)`` as the ``loss`` is ``1/2 ||F(x) - y||^2`` and what else it
+    has.  PyTorch then records nothing, and for a linear ``F`` nothing but a
+    ``monitor`` is called from C++.
+
+    The moments of a complex image of 32 MiB or more are kept in half precision:
+    with ``x`` they take half the memory they would, and the result differs by about
+    1e-3 of its norm on the way and less where the descent has settled.
+    ``MRLANG_HALVES=0`` keeps them in full.
+
     ``x`` is updated in place between calls; ``x0`` is not changed.  The result
     is not differentiable.
     """
@@ -63,34 +77,105 @@ def adam(
     for x in starts:
         if x.dtype not in _DTYPES:
             raise TypeError(f"adam works on real or complex numbers, not {x.dtype}")
+    if len({x.device for x in starts}) > 1:
+        raise ValueError("adam takes unknowns on one device")
     steps = _each(step, len(starts), several, "step")
     priors = _each(prior, len(starts), several, "prior")
-    states = [_State(x, betas, eps) for x in starts]
-    xs = [s.x for s in states]
+    iters = int(iters)
+    if isinstance(loss, Misfit) and not several and starts[0].is_complex():
+        x = starts[0]
+        same = x.dtype == loss.y.dtype and x.device == loss.y.device
+        if same and isinstance(loss.F, LinearOperator) and _native.library(x):
+            return _fitted(loss, x, iters, steps[0], betas, eps, priors[0], monitor)
+    xs = [_own(x).requires_grad_() for x in starts]
     given = xs if several else xs[0]
-    for i in range(int(iters)):
-        with torch.enable_grad():
-            value = loss(given)
-            if value.dim() or value.is_complex():
-                raise ValueError("the loss is one real number")
-            # Outside of the update, which must not be recorded.
-            gradients = torch.autograd.grad(value, xs, allow_unused=True)
-        with torch.no_grad():
-            if monitor is not None and monitor(i, given, value.detach()) is True:
-                break
-            for state, g, h, p in zip(states, gradients, steps, priors, strict=True):
-                if g is None:
-                    continue
-                h = float(h(i) if callable(h) else h)
-                state.update(g, h, getattr(p, "together", None))
-                if p is not None:
-                    prox = p.prox if hasattr(p, "prox") else p
-                    new = prox(state.x.detach(), h)
-                    if new.data_ptr() != state.x.data_ptr():
-                        state.x.copy_(new)
-        del value, gradients
+
+    def slope(i: int):
+        """The gradients at ``x``, or None once the monitor has seen enough."""
+        if isinstance(loss, Misfit) and not several:
+            with torch.no_grad():
+                value, g = loss._slope(xs[0].detach(), monitor is not None)
+            value, gradients = torch.tensor(value, dtype=torch.float64), [g]
+        else:
+            with torch.enable_grad():
+                value = loss(given)
+                if value.dim() or value.is_complex():
+                    raise ValueError("the loss is one real number")
+                # Outside of the update, which must not be recorded.
+                gradients = torch.autograd.grad(value, xs, allow_unused=True)
+        if monitor is not None and monitor(i, given, value.detach()) is True:
+            return None
+        return gradients
+
+    kind = xs[0].device.type
+    if kind not in ("cpu", "cuda") or solver_library(kind) is None:
+        _in_python(slope, xs, iters, steps, betas, eps, priors)
+    else:
+        _in_cpp(slope, xs, iters, steps, betas, eps, priors)
     out = [x.detach() for x in xs]
     return out if several else out[0]
+
+
+def _own(x: torch.Tensor) -> torch.Tensor:
+    return x.detach().resolve_conj().clone(memory_format=torch.contiguous_format)
+
+
+def _in_cpp(slope, xs, iters, steps, betas, eps, priors) -> None:
+    fixed = [0.0 if callable(h) else float(h) for h in steps]
+    table = [(ctypes.c_double * max(iters, 1))(*[h] * iters) for h in fixed]
+    moving = [
+        _native.Moving(x, p, t) for x, p, t in zip(xs, priors, table, strict=True)
+    ]
+    held: list[torch.Tensor] = []
+
+    def slopes(i: int) -> bool:
+        held.clear()  # those of the last update, before the loss needs memory
+        gradients = slope(i)
+        if gradients is None:
+            return True
+        for u, g, h in zip(moving, gradients, steps, strict=True):
+            held.extend(u.along(g))
+            if callable(h):
+                u.steps[i] = float(h(i))
+        return False
+
+    _native.descent(moving, slopes, iters, betas, eps)
+
+
+def _fitted(loss: Misfit, x, iters, step, betas, eps, prior, monitor) -> torch.Tensor:
+    """All of it in C++: a linear operator, and complex numbers."""
+    with torch.no_grad():
+        N, b = loss.F.N, loss.F.H(loss.y.detach()).contiguous()
+        x = torch.broadcast_to(x, b.shape)
+        inside = [p for p in (prior, loss.prior) if p is not None]
+        plain = all(hasattr(p, "moved") for p in inside)
+        # x, the product, two moments and b
+        with _stream.reserve(b, 5 + _stream.to_come(b, N)):
+            laid = None
+            if monitor is None and plain:
+                laid = _layout.plan(N, inside, b, None, iters, True)
+            energy = loss.prior
+            given, back = x, None
+            if laid is not None:
+                order, inside = laid
+                N, b, x, back = order.normal, order.there(b), order.there(x), order.back
+                prior = None if prior is None else inside[0]
+                energy = None if energy is None else inside[-1]
+            if x.data_ptr() == given.data_ptr():  # x0 is not changed
+                x = _own(x)
+            table = [float(step(i) if callable(step) else step) for i in range(iters)]
+            moving = _native.Moving(x, prior, (ctypes.c_double * max(iters, 1))(*table))
+
+            def watch(i: int, value: float) -> bool:
+                value = torch.tensor(value + loss.energy, dtype=torch.float64)
+                return monitor(i, x, value) is True
+
+            _native.descent(
+                *([moving], None, iters, betas, eps),
+                fit=(N, b, loss.lam, energy),
+                monitor=None if monitor is None else watch,
+            )
+        return x if back is None else back(x)
 
 
 def _each(value, count: int, several: bool, name: str) -> list:
@@ -101,52 +186,34 @@ def _each(value, count: int, several: bool, name: str) -> list:
     return list(value)
 
 
-class _State:
-    """One unknown and its moments."""
-
-    def __init__(self, x: torch.Tensor, betas, eps: float) -> None:
-        self.x = x.detach().clone(memory_format=torch.contiguous_format)
-        self.x = self.x.resolve_conj().requires_grad_()
-        self.betas, self.eps, self.t = betas, eps, 0
-        self.m = torch.zeros_like(self.x, requires_grad=False)
-        self.v = torch.zeros_like(self.m)
-        self.call = None
-
-    def update(self, g: torch.Tensor, step: float, together=None) -> None:
-        self.t += 1
-        kind = self.x.device.type
-        library = solver_library(kind)
-        g = g.resolve_conj().resolve_neg().contiguous()
-        size = g
-        if together is not None:  # the same number for all that are tied
-            size = together(g)
-            size = torch.complex(size, size) if g.is_complex() else size
-            size = size.contiguous()
-        if library is None:
-            return self._in_python(g, size, step)
-        if self.call is None:
-            name = f"{kind}_adam"
-            self.call = _call.function(name, getattr(library, f"mrlang_{name}"))
-            self.numbers = self.x.numel() * (2 if self.x.is_complex() else 1)
-            self.wide = int(self.x.dtype in (torch.float64, torch.complex128))
-        args = (self.x, self.m, self.v, g, size, self.numbers, self.wide)
-        args += (*self.betas, step, self.eps, self.t)
-        if kind == "cpu":
-            self.call(*args, torch.get_num_threads())
-        else:
-            with torch.cuda.device(self.x.device):
-                stream = torch.cuda.current_stream()
-                self.call(*args, None, stream.cuda_stream)
-            g.record_stream(stream)
-            size.record_stream(stream)
-
-    def _in_python(self, g: torch.Tensor, size: torch.Tensor, step: float) -> None:
-        (b1, b2), t = self.betas, self.t
-        x, m, v, g, size = (
-            torch.view_as_real(a) if a.is_complex() else a
-            for a in (self.x.detach(), self.m, self.v, g, size)
-        )
-        m.lerp_(g, 1 - b1)
-        v.mul_(b2).addcmul_(size, size, value=1 - b2)
-        below = v.sqrt().div_((1 - b2**t) ** 0.5).add_(self.eps)
-        x.addcdiv_(m, below, value=-step / (1 - b1**t))
+def _in_python(slope, xs, iters, steps, betas, eps, priors) -> None:
+    """The reference, and for devices without the module."""
+    parts = [
+        torch.view_as_real(x.detach()) if x.is_complex() else x.detach() for x in xs
+    ]
+    first = [torch.zeros_like(x) for x in parts]
+    second, count = [torch.zeros_like(x) for x in parts], [0] * len(xs)
+    b1, b2 = betas
+    for i in range(iters):
+        gradients = slope(i)
+        if gradients is None:
+            return
+        for k, (g, h, p) in enumerate(zip(gradients, steps, priors, strict=True)):
+            if g is None:
+                continue
+            count[k] += 1
+            t, h = count[k], float(h(i) if callable(h) else h)
+            size = p.together(g) if hasattr(p, "together") else None
+            g = torch.view_as_real(g.resolve_conj()) if g.is_complex() else g
+            if size is None:
+                size = g
+            elif g.dim() > size.dim():
+                size = size[..., None]
+            x, m, v = parts[k], first[k], second[k]
+            m.lerp_(g, 1 - b1)
+            v.mul_(b2).addcmul_(size, size, value=1 - b2)
+            below = v.sqrt().div_((1 - b2**t) ** 0.5).add_(eps)
+            x.addcdiv_(m, below, value=-h / (1 - b1**t))
+            if p is not None:
+                whole = xs[k].detach()
+                whole.copy_((p.prox if hasattr(p, "prox") else p)(whole, h))

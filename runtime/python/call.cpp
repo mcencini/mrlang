@@ -567,7 +567,7 @@ PyMethodDef functions[] = {
     answers<patches::together>("together", "together(asked, found, limit, each, budget): patches"),
     answers<patches::recorded>("recorded", "recorded(asked, limit, first, more, room, budget): "
                                           "patches of a pass with its gradient"),
-    answers<patches::planes>("planes", "planes(area, budget or -1, images, waiting, widths): "
+    answers<patches::planes>("planes", "planes(area, budget or -1, images, waiting, widths, card): "
                                        "planes that go through a network together"),
     python<patches_judged>("judged", "judged(left, now, best, known, rate, load): the same four "
                                     "after a way of running patches was timed"),
