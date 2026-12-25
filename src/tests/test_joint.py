@@ -525,7 +525,7 @@ def test_a_damped_step_goes_less_far_and_leaves_the_solution():
     how = dict(alpha=0.01, alpha_min=0.01, ridge=ridge, prior=prior)
 
     def fit(x, damping, iters=1):
-        precond = mr.Voxelwise(0.02, 20, 10, damping)
+        precond = mr.Voxelwise(0.02, 20, 10, damping, last=0)
         return mr.irgnm(F, y, x, iters=iters, precond=precond, **how)
 
     free, held = fit(x0, 0.0), fit(x0, 0.1)
@@ -536,8 +536,35 @@ def test_a_damped_step_goes_less_far_and_leaves_the_solution():
     assert rel(fit(end, 0.1), end) < 5e-3
 
 
+def test_admm_with_a_prior_on_maps_over_their_norms():
+    """What admm gives a prior is the image and the dual: with the norm of these,
+    and not of the maps, it ends elsewhere than fista."""
+    P = mr.priors
+    b = cplx(3, 16, 18, seed=1) + 2.0
+    N = mr.Diagonal(1.0 + torch.rand(b.shape, generator=torch.manual_seed(2)))
+    maps = P.Successive(
+        P.Normalized(P.L1(0.01)), P.Parts((2, P.RealAbove()), (1, None))
+    )
+    prior = P.Parts((2, None), (3, maps))
+    N = mr.Diagonal(torch.cat([N.weights[:2], N.weights]))
+    b = torch.cat([b[:2], b])
+    want = mr.fista(N, b, prior, step=0.05, iters=1000)
+    x = b
+    for _ in range(12):  # each with the norms of the one before, as Newton steps
+        x = mr.admm(N, b, prior._at(x), rho=0.05, iters=200, cg_iters=10)
+    # fista's own norm is of maps that a step has moved: closer the shorter it is.
+    assert rel(x, want) < 0.1
+    without = mr.admm(N, b, prior, rho=0.05, iters=200, cg_iters=10)
+    assert rel(without, want) > 0.5
+    zero = P.Normalized(P.L1(0.05))._at(torch.zeros(2, 4, 4))
+    v = cplx(2, 4, 4, seed=3)  # nothing to take a norm of
+    assert torch.equal(
+        zero.prox(v.clone(), 1.0), P.Normalized(P.L1(0.05)).prox(v.clone(), 1.0)
+    )
+
+
 @pytest.mark.parametrize("samples", [40, 600])  # sums along the rows, a grid
-def test_maps_stay_within_their_bounds_between_steps(samples):
+def test_maps_stay_within_their_bounds_between_steps(samples, monkeypatch):
     """In 2-D: what admm returns has not been through the prior."""
     G = mr.JointCoils(balanced((12, 14)), 2)
     k = (torch.rand(12, samples, 2) - 0.5) * torch.tensor([14.0, 12.0])
@@ -552,6 +579,13 @@ def test_maps_stay_within_their_bounds_between_steps(samples):
     x = mr.irgnm(F, y, x0, **how)
     assert float(x[:2].real.min()) >= 0.9 - 1e-6
     assert rel(F(x), y) < rel(F(x0), y)
+    # The last step is fista's.
+    how |= dict(iters=1, precond=mr.Voxelwise())
+    begun = mr.irgnm(F, y, x0, **how)
+    how |= dict(precond=None, cg_iters=40, alpha=0.005)
+    turns = mr.IRGNMBlock._turns
+    monkeypatch.setattr(mr.IRGNMBlock, "_turns", lambda self, k: turns(self, 1))
+    assert rel(mr.irgnm(F, y, begun, **how), x) < 1e-3
 
 
 @pytest.mark.parametrize("real", [True, False])
