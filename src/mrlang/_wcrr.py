@@ -552,17 +552,44 @@ def _bends(t, beta):
     return ((beta * t).abs() < 1).float(), (t.abs() < 1).float()
 
 
+class _Planes:
+    """Planes of a volume that wait for others: ``a`` begins with plane ``start``.
+    Those before the volume and behind it are zeros."""
+
+    def __init__(self, filters: _Filters, step: int) -> None:
+        self.filters, self.step, self.pad = filters, step, filters.net._pad
+        self.a, self.start = filters._empty(step, self.pad).zero_(), -self.pad
+
+    @property
+    def stop(self) -> int:
+        return self.start + self.filters._count(self.a)
+
+    def of(self, start: int, stop: int):
+        return self.filters._planes(self.a, start - self.start, stop - start)
+
+    def more(self, count: int, last: bool, first: int):
+        """Room for ``count`` new planes, returned to be written into; those before
+        ``first`` are not needed any more."""
+        first = min(max(first, self.start), self.stop)
+        held = self.of(first, self.stop)
+        kept = self.stop - first
+        a = self.filters._empty(self.step, kept + count + self.pad * last)
+        self.filters._planes(a, 0, kept).copy_(held)
+        if last:
+            self.filters._planes(a, kept + count, self.pad).zero_()
+        self.a, self.start = a, first
+        return self.filters._planes(a, kept, count)
+
+
 class _Pull(_Filters):
-    """The derivatives of ``energy * E(x) + sum(cotangent * gradient of E(x))``, from
-    a few planes ``a`` to ``b`` of the filtered images at a time.
+    """The derivatives of ``energy * E(x) + sum(cotangent * gradient of E(x))``, part
+    after part along z, as ``_Rolling`` goes.
 
     With ``u = W x`` and ``v = W cotangent``, that is a sum over the voxels of
-    ``energy * e(u) + phi(u) v``, as the gradient is ``W^T phi(W x)``.  So the parts
-    add up exactly, each needs only the planes the filters reach, and the adjoint
+    ``energy * e(u) + phi(u) v``, as the gradient is ``W^T phi(W x)``.  So the adjoint
     filters do the rest: neither the gradient nor anything of the size of the volume
-    is made again.  Keeping the input and going through part after part again is what
-    ``CheckpointFunction`` of mri2qmap-bartorch (models/nn.py) and the patches of
-    ``mr.Denoiser`` do.
+    is made again, and no plane is filtered twice.  What entered a filter waits until
+    the derivative by what left it is there, a few planes later.
     """
 
     def __init__(self, job, tables, plane, given, needs) -> None:
@@ -602,57 +629,66 @@ class _Pull(_Filters):
                 cout, cin, *extent = total.shape
                 total += rows.sum(0).view(*extent, cin, cout).permute(4, 3, 0, 1, 2)
 
-    def _range(self, a: int, b: int, layers: int, depth: int):
-        """The planes that ``layers`` filters need for ``a`` to ``b``."""
-        reach = layers * self.net._pad
-        return max(a - reach, 0), min(b + reach, depth)
+    def begin(self) -> None:
+        """Nothing waits yet."""
+        self.waiting = [
+            {
+                name: [_Planes(self, i) for i in steps]
+                for name, steps in (
+                    ("x", range(self.half)),
+                    ("c", range(self.half)),
+                    ("by u", range(self.half, 2 * self.half)),
+                    ("by v", range(self.half, 2 * self.half)),
+                )
+            }
+            for _ in self.tables
+        ]
 
-    def _around(self, step: int, part, low: int, high: int):
-        """``part`` with ``low`` and ``high`` planes of zeros on its sides."""
-        if not low and not high:
-            return part
-        count = self._count(part)
-        a = self._empty(step, low + count + high)
-        self._planes(a, 0, low).zero_()
-        self._planes(a, low, count).copy_(part)
-        self._planes(a, low + count, high).zero_()
-        return a
+    def _new(self, i: int, weights, rows: _Planes, first: int, into) -> None:
+        """Filter ``i`` for as many planes as ``into`` has, from ``first`` on."""
+        count, pad = self._count(into), self.net._pad
+        if not count:
+            return
+        a = rows.of(first - pad, first + count + pad)
+        if self.compiled:
+            self._kernel(i, weights, a, into, count)
+        else:
+            into.copy_(F.conv3d(a[None], weights, padding=(0, pad, pad))[0])
 
-    def _step(self, i: int, weights, a):
-        """Filter ``i``, for the planes that have both neighbours in ``a``."""
-        pad = self.net._pad
-        new = self._count(a) - 2 * pad
-        if not self.compiled:
-            return F.conv3d(a[None], weights, padding=(0, pad, pad))[0]
-        out = self._empty(i + 1, new)
-        self._kernel(i, weights, a, out, new)
-        return out
+    def _forth(self, turn: int, name: str, part, last: bool):
+        """New planes of an image: those that leave the last filter for them."""
+        rows, pad, made = self.waiting[turn][name], self.net._pad, None
+        for i, row in enumerate(rows):
+            done = max(row.stop - pad, 0)  # planes that left this filter before
+            # Of a weight's derivative wait the last planes, and their neighbours.
+            wait = 2 * pad * (self.half - 1 - i) if self.of_weights else 0
+            count = self._count(part)
+            row.more(count, last, done - wait - pad).copy_(part)
+            new = max(row.stop - pad - done, 0)
+            part = made = self._empty(i + 1, new)
+            self._new(i, self.tables[turn][i], row, done, made)
+        return made
 
-    def _forth(self, turn: int, part, a: int, b: int, depth: int):
-        """The filtered planes ``a`` to ``b``, and what entered every filter."""
-        entered, pad = [], self.net._pad
-        for i in range(self.half):
-            low, high = self._range(a, b, self.half - i, depth)
-            first, last = self._range(a, b, self.half - i - 1, depth)
-            part = self._around(i, part, pad - (first - low), pad - (high - last))
-            entered.append(part if self.of_weights else None)
-            part = self._step(i, self.tables[turn][i], part)
-        return part, entered
-
-    def _back(self, turn: int, d, entered, a: int, b: int, depth: int):
-        """Through the adjoint filters, to planes of the image; the gradients of the
-        weights are taken on the way."""
-        pad = self.net._pad
+    def _back(self, turn: int, name: str, entered: str, d, last: bool, whole: bool):
+        """New planes through the adjoint filters, to those of the image if it is
+        ``whole``; the gradients of the weights are taken on the way."""
+        pad, rows = self.net._pad, self.waiting[turn][name]
         for i in reversed(range(self.half)):
-            if self.of_weights:
-                self._correlate(turn, i, entered[i], d)
-                if not i and not self.of_x:
-                    return None
-            low, high = self._range(a, b, self.half - i, depth)
-            first, last = self._range(a, b, self.half - i - 1, depth)
+            row = rows[self.half - 1 - i]
+            first = row.stop
+            count = self._count(d)
+            if self.of_weights and count:
+                there = self.waiting[turn][entered][i]
+                a = there.of(first - pad, first + count + pad)
+                self._correlate(turn, i, a, d)
+            if not i and not whole:
+                row.start += count  # counted, not kept
+                return None
+            done = max(first - pad, 0)
+            row.more(count, last, done - pad).copy_(d)
             j = 2 * self.half - 1 - i
-            d = self._step(j, self.tables[turn][j], self._around(j, d, 2 * pad, 2 * pad))  # fmt: skip # noqa: E501
-            d = self._planes(d, pad - (first - low), high - low)
+            d = self._empty(j + 1, max(row.stop - pad - done, 0))
+            self._new(j, self.tables[turn][j], row, done, d)
         return d
 
     def _correlate(self, turn: int, i: int, a, d) -> None:
@@ -668,35 +704,31 @@ class _Pull(_Filters):
         axes = self.net._turns[turn]
         total += g if axes is None else g.rot90(1, axes)
 
-    def add(self, x, cotangent, energy: float, a: int, b: int, depth: int):
-        """For the planes of ``x`` and ``cotangent`` around ``a`` to ``b``: what they
-        add to the derivative of these planes of ``x``."""
+    def push(self, x, cotangent, energy: float, last: bool):
+        """The next planes of ``x`` and ``cotangent``: what the derivative by ``x`` is
+        at planes that follow those returned before, if it is asked for."""
         if self.compiled:
-            x = x.movedim(0, -1).contiguous()
-            if cotangent is not None:
-                cotangent = cotangent.movedim(0, -1).contiguous()
+            x = x.movedim(0, -1)
+            cotangent = None if cotangent is None else cotangent.movedim(0, -1)
         total = None
         for turn in range(len(self.tables)):
-            u, with_x = self._forth(turn, x, a, b, depth)
-            v = with_c = None
+            u, v = self._forth(turn, "x", x, last), None
             if cotangent is not None:
-                v, with_c = self._forth(turn, cotangent, a, b, depth)
-            du, phi = self._middle(u, v, energy)
+                v = self._forth(turn, "c", cotangent, last)
+            du = phi = u
+            if self._count(u):
+                du, phi = self._middle(u, v, energy)
             if self.of_x or self.of_weights:
-                d = self._back(turn, du, with_x, a, b, depth)
+                d = self._back(turn, "by u", "x", du, last, self.of_x)
                 if d is not None:
                     total = d if total is None else total.add_(d)
-            del u, v, du, with_x
             if self.of_weights and cotangent is not None:
-                self._to_weights(turn, phi, with_c, a, b, depth)
+                phi = v if phi is u else phi
+                self._back(turn, "by v", "c", phi, last, False)
+            del u, v, du, phi
         if total is not None and self.compiled:
             total = total.movedim(-1, 0)
         return total
-
-    def _to_weights(self, turn, phi, entered, a, b, depth):
-        before, self.of_x = self.of_x, False
-        self._back(turn, phi, entered, a, b, depth)
-        self.of_x = before
 
     def _middle(self, u, v, energy: float):
         """The derivatives with respect to ``u`` and, ``phi(u)``, to ``v``; those of
@@ -867,16 +899,19 @@ class _Job:
             some = beta, scales[row], *weights
             pull = _Pull(self, self.tables, self.plane, some, needs)
             weight = 0.0 if d_total is None else float(d_total[k])
+            pull.begin()
+            at = 0
             for a in range(0, depth, step):
                 b = min(a + step, depth)
-                low, high = pull._range(a, b, pull.half, depth)
-                part = self._enter(x[k], low, high, self.scale)
+                part = self._enter(x[k], a, b, self.scale)
                 g = None
                 if d_slope is not None:  # scale * gradient(x / scale)
-                    g = self._enter(d_slope[k], low, high, 1.0 / self.scale)
-                part = pull.add(part, g, weight, a, b, depth)
-                if part is not None:
-                    self._of(dx[k], low, high - low).add_(self._leave(x, part, 1.0 / self.scale))  # fmt: skip # noqa: E501
+                    g = self._enter(d_slope[k], a, b, 1.0 / self.scale)
+                part = pull.push(part, g, weight, b == depth)
+                if part is not None and part.shape[1]:
+                    there = self._of(dx[k], at, part.shape[1])
+                    there.copy_(self._leave(x, part, 1.0 / self.scale))
+                    at += part.shape[1]
             pull.finish()
             self.value = self.value + pull.value
             d_beta = d_beta + pull.d_beta
