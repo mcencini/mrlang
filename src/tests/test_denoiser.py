@@ -641,7 +641,9 @@ def test_copies_and_pickles():
         others = [copy.deepcopy(D), torch.load(file, weights_only=False)]
         want = D(x)
         for other in others:
-            assert torch.equal(other(x), want)
+            # The same shifts; how many patches go together is timed, and that
+            # may change the last digit.
+            assert (other(x) - want).abs().max() < 1e-6
     assert set(D.state_dict()) == {"net.weight", "net.bias"}
 
 
