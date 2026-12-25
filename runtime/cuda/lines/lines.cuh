@@ -249,7 +249,10 @@ inline unsigned tile_for(unsigned P, unsigned asked)
 
 inline unsigned row_tile_for(unsigned P, unsigned asked)
 {
-	return ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED)) ? asked : ((row_tile_of(P) < 4) ? row_tile_of(P) : 4);
+	if ((0 != asked) && (shared_of(P, asked) <= MRLANG_LINES_SHARED))
+		return (asked < P) ? asked : P;
+
+	return (row_tile_of(P) < 4) ? row_tile_of(P) : 4;
 }
 
 /* What the blocks of a pass hold: threads, and lines side by side. */
@@ -597,7 +600,7 @@ MRLANG_DEVICE void inner_block(cplx* B, size_t rows, size_t nx, L l, const Outer
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 
 	/* Where each line's row of the function starts, in the column that pads the
-	 * tile: found once a line, and not once a value. */
+	 * tile (T <= P: row_tile_of): found once a line, and not once a value. */
 	size_t* const starts = reinterpret_cast<size_t*>(tile + T);
 
 	for (unsigned c = tid; c < T; c += nthreads)

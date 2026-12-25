@@ -1,7 +1,7 @@
 # ruff: noqa: E501
 """Every kernel of a Toeplitz normal on a card, with its time, threads and shape of block.
 
-    python by_pass.py 192 octet            # or pairs, lines, lines/2, lines/4 (~: function in host memory)
+    python by_pass.py 192 lines            # or sets, lines/2, lines/4 (in units, their function in host memory)
     python by_pass.py 192 lines --sweep    # block shapes, pass by pass
 """
 
@@ -11,6 +11,7 @@ import json
 import os
 import statistics
 import tempfile
+import time
 
 import mrlang as mr
 import torch
@@ -40,11 +41,10 @@ if a.rank:
     more["basis"] = torch.randn(a.rank, 16, generator=g).to(dev)
     shape = (a.rank, *shape)
 x = torch.randn(shape, dtype=torch.complex64, generator=g).to(dev)
-name, _, units = a.how.rstrip("~").partition("/")
+name, _, units = a.how.partition("/")
 E = mr.Sense(maps, traj=traj, toeplitz=name, **more)
 f = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
 f._splits = {"": 0, "2": 1, "4": 2, "8": 3}[units]
-f._stream_pairs = a.how == "pairs~"
 if a.half:
     f.storage = torch.bfloat16
 N = E.N
@@ -105,7 +105,18 @@ out = show(
     f"{n}^3 rank {a.rank} {a.how} {a.tune} lib {os.environ.get('MRLANG_LINES_LIBRARY', '')}"
 )
 print("arguments of the first:", out[0][1])
-y = N(x)
+torch.cuda.reset_peak_memory_stats()
+took = []
+for _ in range(7):
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    y = N(x)
+    torch.cuda.synchronize()
+    took.append(1e3 * (time.perf_counter() - start))
+print(
+    f"elapsed {statistics.median(took):.2f} ms, "
+    f"peak {torch.cuda.max_memory_allocated() >> 20} MiB"
+)
 print(f"answer {float(y.norm()):.9g} {complex(y.reshape(-1)[::997].sum()):.7g}")
 if a.sweep:
     for threads in map(int, a.threads.split(",")):

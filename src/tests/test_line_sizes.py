@@ -20,6 +20,11 @@ int main() {
     printf("%d%d ", 0 != tile_of(P), 0 != row_tile_of(P));
   for (size_t count : {1, 3, 4, 8, 17})
     printf("%d", rows_fit(192, count));
+#ifndef MRLANG_LINES_DX
+  for (unsigned P = 1; P < 64; ++P) // a line keeps its start beside a place
+    if (row_tile_of(P) > P)
+      printf(" %u lines of %u", row_tile_of(P), P);
+#endif
 }
 """
 

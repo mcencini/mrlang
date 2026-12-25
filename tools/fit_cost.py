@@ -41,9 +41,10 @@ MACHINES = pathlib.Path(__file__).parents[1] / "runtime/common/machines.h"
 NAMES = ("memory", "cache", "library", "apart", "lines", "launch", "products")
 NAMES += ("fast", "folds", "crossing")
 #: Ways of a normal operator off the grid (``bench_choices.py --schedules``).
-SCHEDULES = ("sets", "grid", "pairs", "octet", "units")
-#: The lengths paired_cuda.so has for the octet (MRLANG_OCTET_SIZES).
-OCTET = (32, 64, 128, 192, 256, 384, 512)
+SCHEDULES = ("sets", "grid", "units")
+#: On record, and no choice of the formula: cuFFTDx has a transform rate of its own,
+#: and bartorch's pair and octet kernels went on 2026-12-25.
+GONE = ("lines-dx", "pairs", "octet", "default")
 
 
 def schedules(r: dict, m) -> list:
@@ -52,7 +53,6 @@ def schedules(r: dict, m) -> list:
     long = tuple(_runtime.line_length(2 * k - 1) for k in n)
     entries = rank * (rank + 1) // 2
     narrow = rank > 1 and 4 * entries * math.prod(long) > 16 << 20
-    grid = [min((p for p in OCTET if p >= 2 * k - 1), default=0) for k in n]
     return _schedules.found(
         m,
         r["coils"],
@@ -60,13 +60,11 @@ def schedules(r: dict, m) -> list:
         n,
         long,
         storage=2 if narrow else 4,
-        has=SCHEDULES[:3] + (("octet",) if rank == 1 else ()) + ("lines",),
         fast=lambda k: rank == 4
         and narrow
         and len(n) == 3
         and k in (0, 1, 2)
         and {*n[:k], *long[k:]} <= _runtime.FAST_LENGTHS,
-        octet_grid=tuple(grid) if len(n) == 3 and all(grid) else None,
     )
 
 
@@ -385,8 +383,7 @@ def main() -> None:
     files = [args.file] if args.file else [cost_cases.FILE, cost_cases.PROCESSORS]
     rows = [r for file in files for r in cost_cases.records(file)]
     rows = [r for r in rows if "failed" not in r]
-    # cuFFTDx has a transform rate of its own; not a choice of the formula.
-    rows = [r for r in rows if r.get("variant") not in ("lines-dx", "default")]
+    rows = [r for r in rows if r.get("variant") not in GONE]
     turns = [r for r in rows if "threads" in r]
     if turns and args.only != "cards":
         processors(turns, args.rows, args.held, args.write)
