@@ -312,6 +312,59 @@ def test_what_a_step_keeps_for_the_gradient_may_wait_elsewhere(block, monkeypatc
     assert moved and all(torch.isfinite(t.abs()).all() for t in moved)
 
 
+def unrolled(name, device):
+    """Eight steps with nothing in between, the image and its gradients."""
+    P = mr.priors
+    block = {
+        "ist": lambda: mr.ISTBlock(P.L1(0.01), eigen=True),
+        "fista": lambda: mr.FISTABlock(P.L1(0.01), eigen=True),
+        "admm": lambda: mr.ADMMBlock(P.TotalVariation(3, 0.01)),
+        "tgv": lambda: mr.ADMMBlock(P.TotalGeneralizedVariation(3, 0.01)),
+        "pridu": lambda: mr.PRIDUBlock([P.TotalVariation(3, 0.01), P.L1(0.01)]),
+    }[name]()
+    A, b = encoding(device), cplx(N, N, N, seed=4).to(device).requires_grad_()
+    settings = [p.requires_grad_() for p in block.parameters()]
+    x = mr.Unrolled(block, 8)(A.N, b)
+    x.abs().square().sum().backward()
+    return x.detach(), b.grad, *(p.grad for p in settings if p.grad is not None)
+
+
+STEPS = ["ist", "fista", "admm", "tgv", "pridu"]
+
+
+@pytest.mark.parametrize("name", STEPS)
+def test_what_waits_elsewhere_comes_back_early(name, monkeypatch):
+    want, taken = unrolled(name, "cpu"), []
+
+    class Early:
+        def __init__(self, held, device):
+            self.t = held.clone()
+
+        def take(self):
+            taken.append(self)
+            return self.t
+
+    monkeypatch.setattr(_stream, "aside", lambda t: t.clone())
+    monkeypatch.setattr(_stream.Early, "start", Early)
+    for a, b in zip(unrolled(name, "cpu"), want, strict=True):
+        assert rel(a, b) < 1e-5
+    assert len(taken) >= 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no card")
+@pytest.mark.parametrize("roomy", [1, 1 << 40])
+@pytest.mark.parametrize("name", STEPS)
+def test_copies_beside_the_computing_do_not_meet_it(name, roomy, monkeypatch):
+    """Nothing is written over an image before it has left, nor read before it is
+    back: with room for that on the card, and with none."""
+    want = unrolled(name, "cuda")
+    monkeypatch.setattr(_stream, "_LARGE", 0)
+    monkeypatch.setattr(_stream, "_ROOMY", roomy)
+    for _ in range(3):
+        for a, b in zip(unrolled(name, "cuda"), want, strict=True):
+            assert rel(a, b) < 1e-5
+
+
 @pytest.mark.parametrize("block", BLOCKS)
 def test_an_array_that_somebody_may_have_is_left_alone(block):
     kept = []

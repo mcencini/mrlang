@@ -55,12 +55,28 @@ struct Op {
   int32_t part, padding;
 };
 
+/// An array of a turn, and the same one of the turn before.
+struct Moved {
+  int32_t now, before;
+  int64_t size;
+};
+
 struct Layer {
   Op *ops;
   void **buffers;
   int64_t count;
   double tol; // of the linear solves, as are:
   int64_t iters, check;
+  // The list again and again, `turns` times: `next` puts what a turn returns where
+  // the following one reads it, and sets that one's coefficients.  It ends when the
+  // arrays `moved` do so by less than `still` of their norm, or when `next` says so.
+  int64_t turns; // 0 is once, without `next`
+  bool (*next)(void *context, int64_t turn);
+  void *context;
+  double still;
+  const Moved *moved;
+  int64_t moved_count;
+  int64_t done; // on return, the turns
 };
 
 } // namespace mrlang_solvers

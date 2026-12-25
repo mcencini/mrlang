@@ -26,6 +26,7 @@ compiled loops.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import sys
@@ -45,6 +46,26 @@ def tracked(v) -> bool:
 def recorded(*values) -> bool:
     """Whether an operation on these has to be recorded."""
     return torch.is_grad_enabled() and any(tracked(v) for v in values)
+
+
+_IMAGES_ONLY = contextvars.ContextVar("mrlang_images_only", default=False)
+
+
+@contextlib.contextmanager
+def images_only():
+    """``torch.autograd.grad`` by arrays of a solver and by nothing that is learned.
+    PyTorch tells a function written in Python what its inputs need in general, not
+    what is asked this time, so a network would make its weights' gradients too."""
+    token = _IMAGES_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _IMAGES_ONLY.reset(token)
+
+
+def learning() -> bool:
+    """Whether a backward pass has to give the gradients of weights and settings."""
+    return not _IMAGES_ONLY.get()
 
 
 def plain(v) -> float:

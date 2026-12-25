@@ -1,4 +1,4 @@
-"""Where a card's libraries are found: beside the package, or in mrlang-cuda."""
+"""Where a card's libraries are found: beside the package, or in mrlang-cuda's."""
 
 import pytest
 from mrlang import _runtime
@@ -9,7 +9,7 @@ def bare(tmp_path, monkeypatch):
     """mrlang without card libraries, and no mrlang-cuda installed."""
     monkeypatch.delenv("MRLANG_KERNELS", raising=False)
     monkeypatch.setattr(_runtime, "_KERNEL_DIR", tmp_path / "own")
-    monkeypatch.setattr(_runtime, "_cuda_package", lambda: None)
+    monkeypatch.setattr(_runtime, "_cuda_packages", lambda: ())
     monkeypatch.setattr(_runtime, "_RUNTIMES", {})
     return tmp_path
 
@@ -25,13 +25,16 @@ def test_a_missing_card_runtime_says_what_to_install(bare, monkeypatch):
     assert _runtime.card_hint("cpu") == ""
 
 
-def test_card_libraries_are_found_in_mrlang_cuda(bare, monkeypatch):
-    theirs = bare / "theirs"
-    theirs.mkdir()
-    (theirs / "runtime_cuda.so").touch()
-    monkeypatch.setattr(_runtime, "_cuda_package", lambda: theirs)
+def test_card_libraries_are_found_in_their_packages(bare, monkeypatch):
+    theirs, lines = bare / "theirs", bare / "lines"
+    for folder, name in ((theirs, "runtime_cuda.so"), (lines, "lines_cuda.so")):
+        folder.mkdir()
+        (folder / name).touch()
+    monkeypatch.setattr(_runtime, "_cuda_packages", lambda: (theirs, lines))
     assert _runtime.kernel_path("runtime_cuda.so") == theirs / "runtime_cuda.so"
-    assert _runtime.card_libraries() == [theirs / "runtime_cuda.so"]
+    assert _runtime.kernel_path("lines_cuda.so") == lines / "lines_cuda.so"
+    both = {theirs / "runtime_cuda.so", lines / "lines_cuda.so"}
+    assert set(_runtime.card_libraries()) == both
     # One beside the package comes first, and CPU libraries are only there.
     own = bare / "own"
     own.mkdir()

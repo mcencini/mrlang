@@ -73,9 +73,9 @@ is part of the plan of the list that runs it.
 
 | part | time | memory |
 |---|---|---|
-| linear solves taken apart beside a prior that looks along the readout | to be measured; a whole CG gained 20 % on the A40 | two images less at most, and the operator's scratch |
+| linear solves taken apart beside a prior that looks along the readout (below) | four cores: a third of the time and less; the A40 is to be measured | two images less, and the operator's scratch |
 | function, network and solver under one budget | 43.0 to 39.6 s in the case above; the rest needs a better schedule | stays within the budget |
-| a solve's gradient taken apart | as the first row, once more on the way back | the same |
+| a solve's gradient taken apart | as the first row, on the way back too | the same |
 | FISTA steps between networks | nothing: one product a step | nothing |
 | non-Cartesian volumes | nothing from taking apart: every axis is coupled | nothing |
 | planner in C++ | fractions of a millisecond a call | nothing; it is structure |
@@ -83,9 +83,24 @@ is part of the plan of the list that runs it.
 A network remains PyTorch's: its convolutions cannot be beaten by fusing
 (`networks.md`), so the plan treats it as one operation with a peak and a time.
 
+The first row, built (`runtime/parts.h`): the solver carries x and r of a few places
+into arrays of their size, solves there and carries them back. Four cores, 6 coils (4
+at 256^3), a prior that looks along all axes:
+
+| | whole | taken apart |
+|---|---|---|
+| `mr.admm`, network, 160^3, an iteration | 1147 to 1215 ms, 218 MiB | 325 to 458 ms, 93 to 175 MiB |
+| `mr.admm`, 3-D wavelets, 160^3 | 581 ms, 312 MiB | 520 ms, 93 MiB |
+| `mr.admm`, 3-D wavelets, 256^3 | 2.0 s, 1536 MiB | 2.0 s, 824 to 850 MiB |
+| two unrolled steps of 10 CG steps, network, 160^3 | 4.5 s, 562 MiB | 0.5 to 1.0 s, 181 to 219 MiB |
+| the same with the gradient | 6.2 to 6.6 s, 375 to 406 MiB | 1.1 to 1.4 s, 62 to 189 MiB |
+
+Most of the large factors is the order of the axes, which a prior written by the user
+cannot be asked to change, but the solve beside it can.
+
 ## Order
 
-1. Taking apart the solve inside ADMM, on what there is, to measure the first row.
+1. Taking apart the solve inside ADMM and in the unrolled steps. Done.
 2. The list in C++ (solver thread), then passes 2 and 3 on it. `_layout.py` and
    `_places.py` go.
 3. Passes 4 and 5, with the function's schedule as one of the choices. `_schedules.py`

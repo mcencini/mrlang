@@ -53,7 +53,6 @@ def schedules(r: dict, m) -> list:
     entries = rank * (rank + 1) // 2
     narrow = rank > 1 and 4 * entries * math.prod(long) > 16 << 20
     grid = [min((p for p in OCTET if p >= 2 * k - 1), default=0) for k in n]
-    budget = r["budget_MiB"] << 20 if "budget_MiB" in r else 32 << 30
     return _schedules.found(
         m,
         r["coils"],
@@ -65,10 +64,8 @@ def schedules(r: dict, m) -> list:
         fast=lambda k: rank == 4
         and narrow
         and len(n) == 3
-        and k in (0, 2)
+        and k in (0, 1, 2)
         and {*n[:k], *long[k:]} <= _runtime.FAST_LENGTHS,
-        # What the timed code did: two of them within an eighth of the budget.
-        slots=lambda unit: (2, 1) if unit <= budget // 8 else (1, 2),
         octet_grid=tuple(grid) if len(n) == 3 and all(grid) else None,
     )
 
@@ -80,7 +77,14 @@ def told(r: dict, m) -> float:
         return k * _choices.seconds(q, m)
     name = "lines" if r["variant"] == "units" else r["variant"]
     wanted = name, r.get("splits", 0)
-    return next(s.seconds for s in schedules(r, m) if (s.name, s.splits) == wanted)
+    found = [s for s in schedules(r, m) if (s.name, s.splits) == wanted]
+    if len(found) == 1:
+        return found[0].seconds
+    two, one = sorted(found, key=lambda s: -s.slots)
+    # The code timed first took two within an eighth of the budget.
+    budget = r["budget_MiB"] << 20 if "budget_MiB" in r else 32 << 30
+    slots = r.get("slots", 2 if two.held - one.held <= budget // 8 else 1)
+    return (two if slots == 2 else one).seconds
 
 
 @functools.cache

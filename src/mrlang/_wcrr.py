@@ -29,6 +29,7 @@ import torch.nn.functional as F
 import torch.nn.utils.parametrize as parametrize
 from torch import nn
 
+from . import _autograd
 from . import _stream as _memory
 from ._autograd import recorded
 from ._networks import _check, _stream
@@ -773,6 +774,8 @@ class _Kept(torch.autograd.Function):
     def backward(ctx, d_total, d_slope):
         x, *given = ctx.saved_tensors
         needs = ctx.needs_input_grad[1:]
+        if not _autograd.learning():
+            needs = needs[0], *(False for _ in needs[1:])
         if d_total is None and d_slope is None:
             return (None,) * (1 + len(needs))
         if not torch.is_grad_enabled():

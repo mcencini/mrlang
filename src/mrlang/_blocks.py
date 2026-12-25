@@ -198,6 +198,9 @@ class ProximalBlock(nn.Module):
     #: are not written into by the next step.
     _lasting = ("b",)
 
+    #: Whether ``iterate`` tells the tape how far the step went (``moved``).
+    measures = False
+
     def _spends(self) -> bool:
         """Whether nobody sees the arrays between two steps: only mrlang's own code
         runs there, and no hook."""
@@ -211,11 +214,18 @@ class ProximalBlock(nn.Module):
             and all(_silent(p) for p in seen)
         )
 
-    def _advance(self, state, normal, last: bool, theirs=None):
+    def _measured(self, state, normal) -> bool:
+        """Whether ``_advance`` fills ``far``."""
+        native = isinstance(self._tape(state, normal), _tape.Native)
+        return self.measures and native and self._spends()
+
+    def _advance(self, state, normal, last: bool, theirs=None, far=None):
         """``theirs``: given by who has all the steps and shows nobody a state
         between them, so its memory is the next step's, but for these arrays: what
-        the caller gave to ``start``."""
+        the caller gave to ``start``.  ``far``: a list of two numbers the tape adds
+        to, see its ``moved``."""
         t = self._tape(state, normal)
+        t.far = far
         inner = theirs is not None and isinstance(t, _tape.Native)
         inner = inner and isinstance(normal, LinearOperator) and self._spends()
         t.inner = inner and not last
@@ -362,6 +372,9 @@ class ADMMBlock(ProximalBlock):
         k: int = 0
         plans: dict = _plans()
 
+    measures = True
+    _alone = False
+
     def __init__(
         self,
         priors,
@@ -422,9 +435,11 @@ class ADMMBlock(ProximalBlock):
         return self.State(x, b, w, z, u, linear, e, after, fields=v, second=second)
 
     def recorded(self, state: State, tol: float) -> State:
-        # A step of the gradient starts its solve from zero, and has to finish it.
+        # A step of the gradient starts its solve from zero, and has to finish it: as
+        # far as the numbers go, beyond which more steps change nothing.
         a = state.linear
-        tol = min(a.tol, 0.1 * tol)
+        tol = min(a.tol, 0.1 * tol) if a.tol > 0 else 0.1 * tol  # 0: so many steps
+        tol = max(tol, 10 * torch.finfo(state.b.dtype).eps)
         linear = LinearSolve(a.given, max(a.iters, 200), tol, a.precond)
         return dataclasses.replace(state, linear=linear)
 
@@ -434,10 +449,16 @@ class ADMMBlock(ProximalBlock):
         at = self.rho[min(k, len(self.rho) - 1)]
         return at if self.rho.requires_grad else float(at)
 
-    @staticmethod
-    def _one(prior, shape) -> bool:
+    def settled(self) -> ADMMBlock:
+        # Of its state only the fixed point is wanted, not the image of a network:
+        # z + u alone is enough, and one array less in every place of a gradient.
+        other = super().settled()
+        other._alone = True
+        return other
+
+    def _one(self, prior, shape) -> bool:
         """Whether a state has one array of a prior, see ``State.w``."""
-        return _tape.compiled(prior, shape) is not None
+        return self._alone or _tape.compiled(prior, shape) is not None
 
     def finish(self, t, s: State) -> dict:
         # The priors' step after the last solve does not change the image.
@@ -462,6 +483,9 @@ class ADMMBlock(ProximalBlock):
             else:  # the gradient of alpha is one array then, image - z
                 rest = [*_gathered((1.0, old), *dual), ((-1.0, alpha), old)]
             given.append(t.sum((alpha, image), *rest))
+            # All the state follows from z + u, which moves by alpha (image - z).
+            far = [(alpha, image), (-alpha, old)]
+            t.moved(far, given[-1])
         for j in range(len(given)):
             new, given[j] = given[j], None
             prior = self.prior_at(j, s.k)
@@ -503,9 +527,14 @@ class ADMMBlock(ProximalBlock):
         same = s.rho is None or s.rho is rho or _fixed(s.rho, rho) and s.rho == rho
         scale, e = 1.0 if same else s.rho / rho, s.e
         if e is not None and not same:
-            with torch.no_grad():
-                for g in s.linear.G:
-                    e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
+            if _fixed(s.rho, rho) and not torch.is_grad_enabled():
+                images = [s.x if g is None else t.apply(g.N, s.x) for g in s.linear.G]
+                e = t.sum((1.0, e), *((s.rho - rho, v) for v in images))
+                del images
+            else:
+                with torch.no_grad():
+                    for g in s.linear.G:
+                        e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
         rhs, fields, duals = [], [], self._duals(t, s, scale)
         pairs, second, before = s.linear.pairs, iter(s.second), {}
         for j, g in pairs.items():

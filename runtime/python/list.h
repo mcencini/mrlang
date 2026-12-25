@@ -142,6 +142,13 @@ PyObject *step_resume(Step &step, int e, int b) {
   return object(n.dual);
 }
 
+PyObject *step_measure(Step &step, int v, int k) {
+  if (!known(step, {v}))
+    return nullptr;
+  step.measure(v, k);
+  return none();
+}
+
 /// Everything that was said about the operations and arrays, as bytes: equal for
 /// lists that are, if what their operators' numbers stand for is.
 PyObject *step_key(const Step &step) {
@@ -162,7 +169,7 @@ PyObject *step_key(const Step &step) {
     w.insert(w.end(), shape.begin(), shape.end());
   }
   for (const Node &n : step.nodes) {
-    w.insert(w.end(), {n.kind, n.out, n.dual, n.what, n.part, n.start, n.e, n.b});
+    w.insert(w.end(), {n.kind, n.out, n.dual, n.what, n.part, n.start, n.e, n.b, n.learned});
     coefficient(n.t);
     w.push_back(int64_t(n.source.size()));
     for (const auto &term : n.source) {
@@ -204,7 +211,7 @@ PyObject *step_shrinkage(Step &step, int what, Address first, Address second, in
   return none();
 }
 PyObject *step_system(Step &step, int what, int identities, std::vector<int> terms, double tol,
-                      int64_t iters) {
+                      int64_t iters, bool apart) {
   if (PyErr_Occurred())
     return nullptr;
   auto &w = described(step, what);
@@ -212,6 +219,7 @@ PyObject *step_system(Step &step, int what, int identities, std::vector<int> ter
   w.terms = std::move(terms);
   w.tol = tol;
   w.iters = iters;
+  w.apart = apart;
   return none();
 }
 
@@ -250,6 +258,13 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
       .release();
 }
 
+/// The step repeated: output i is input `state[i]` of the next one.
+PyObject *step_repeated(Step &step, std::vector<int> state, bool tested) {
+  if (!known(step, state) || !sized("outputs", state.size(), step.outputs.size()))
+    return nullptr;
+  return holder(compiled_type, step.repeated(state, tested)).release();
+}
+
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
 /// which output that is or -1)
 PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool fresh) {
@@ -259,6 +274,16 @@ PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool f
   auto made = step.backward(needs, given, lent, fresh);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
+}
+
+/// (the list that iterates the transpose, which of `saved(needs)` it reads)
+PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after) {
+  if (!sized("inputs", needs.size(), step.inputs.size()) ||
+      !sized("inputs", some.size(), step.inputs.size()))
+    return nullptr;
+  auto made = step.adjoint(needs, some, after);
+  Ref list = holder(compiled_type, made.list);
+  return list ? tuple(std::move(list), made.wants).release() : nullptr;
 }
 
 /// The passes, to look at: (kind, what, the arrays read, the coefficients, the
@@ -290,17 +315,23 @@ PyMethodDef step_methods[] = {
                             "array it makes; a dual has the next one"),
     python<step_start>("start", "start(x0): of the solve that was added last"),
     python<step_resume>("resume", "resume(e, b): the same solve's; its last residual's number"),
+    python<step_measure>("measure", "measure(v, k): adds the square of an array's norm to number k"),
     python<step_key>("key", "key(): what was added, as bytes"),
     python<step_near>("near", "near(what, image, result, axes, plain, grid): a pass over "
                               "neighbours"),
     python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
                                         "layouts"),
-    python<step_system>("system", "system(what, identities, terms, tol, iters): of a solve"),
+    python<step_system>("system", "system(what, identities, terms, tol, iters, apart): of a solve"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
+    python<step_repeated>("repeated", "repeated(state, tested): the step again and again, whose "
+                                      "outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
+    python<step_adjoint>("adjoint",
+                         "adjoint(needs, some, after): the transpose again and again, "
+                         "and what that reads"),
     python<step_passes>("passes", "passes(keep, values): the operations, to look at"),
     {nullptr, nullptr, 0, nullptr}};
 
@@ -364,9 +395,17 @@ PyObject *compiled_bind(Compiled &list, std::vector<Address> programs, Address s
   return PyErr_Occurred() ? nullptr : object(static_cast<void *>(&list.layer));
 }
 
-PyObject *compiled_set(Compiled &list, std::vector<double> values) {
-  return PyErr_Occurred() ? nullptr : object(list.set(values));
+PyObject *compiled_set(Compiled &list, std::vector<double> values, double loose) {
+  return PyErr_Occurred() ? nullptr : object(list.set(values, loose));
 }
+PyObject *compiled_turns(Compiled &list, std::vector<std::vector<double>> values, int64_t count,
+                         double still, double loose, double beside) {
+  if (PyErr_Occurred())
+    return nullptr;
+  list.turns(std::move(values), count, still, loose, beside);
+  return none();
+}
+PyObject *compiled_done(const Compiled &list) { return object(list.layer.done); }
 PyObject *compiled_gradients(Compiled &list) { return object(list.gradients()); }
 
 PyMethodDef compiled_methods[] = {
@@ -377,7 +416,10 @@ PyMethodDef compiled_methods[] = {
     python<compiled_vectors>("vectors", "vectors(): the memory it needs, in images"),
     python<compiled_bind>("bind", "bind(programs, system, buffers): what it runs with, by address; "
                                   "the address of the list (runtime/layers.h)"),
-    python<compiled_set>("set", "set(values): the scalars; the solve's rho"),
+    python<compiled_set>("set", "set(values, loose): the scalars, and a tolerance that is enough; the solve's rho"),
+    python<compiled_turns>("turns", "turns(values, count, still, loose, beside): how often it runs, and with "
+                                    "which scalars, the last of them again and again"),
+    python<compiled_done>("done", "done(): how often it ran"),
     python<compiled_gradients>("gradients", "gradients(): the learned scalars', after a run"),
     {nullptr, nullptr, 0, nullptr}};
 

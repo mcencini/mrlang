@@ -39,6 +39,7 @@ import build_kernels
 import build_modules
 from mrlang import _runtime
 from mrlang._compile import symbol, tool
+from objects import compiled
 
 
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
@@ -147,8 +148,7 @@ def host(
 
             def compile_(unit: pathlib.Path, flags=flags, level=level) -> pathlib.Path:
                 obj = work / f"{unit.stem}.{level}.o"
-                run = [str(cxx), *flags, "-x", "c++", "-c", str(unit), "-o", str(obj)]
-                subprocess.run(run, check=True)
+                compiled([str(cxx), *flags, "-x", "c++"], unit, obj)
                 return obj
 
             with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -173,11 +173,15 @@ def host(
 
 #: The kernels shipped a second time with cuFFTDx as the transform of a line
 #: (lines_fast_cuda.so): the Toeplitz normal with a real subspace function
-#: kept as bfloat16, in its form with all passes shared (`lines`) and in
-#: four units by parity (the lean form), at the lengths of 192^3 and 256^3
+#: kept as bfloat16, with all passes shared (`lines`) and in two and four
+#: units by parity (the lean forms), at the lengths of 192^3 and 256^3
 #: images.  Other forms, lengths and ranks run the same kernel with our own
 #: transform from lines_cuda.so.
-FAST = ("mrlang_k_7106e002d483dff470c4", "mrlang_k_e643141d6dcc8293c438")
+FAST = (
+    "mrlang_k_7106e002d483dff470c4",
+    "mrlang_k_9852e3ec380b41bbcc0b",
+    "mrlang_k_e643141d6dcc8293c438",
+)
 FAST_LENGTHS = sorted(_runtime.FAST_LENGTHS)
 
 
@@ -341,7 +345,7 @@ def main() -> None:
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
-            subprocess.run([nvcc, *flags, "-c", str(unit), "-o", str(obj)], check=True)
+            compiled([nvcc, *flags], unit, obj, given=lines.glob("*.*"))
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
