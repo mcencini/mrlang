@@ -131,8 +131,6 @@ def _fitted(normal, b: torch.Tensor):
     if not isinstance(normal, LinearOperator) or tuple(b.shape) == normal.ishape:
         return normal
     if _leading(normal, b) is None:
-        if b.numel() == math.prod(normal.ishape):
-            return normal  # the same entries, named by other axes
         raise ValueError(
             f"the normal operator takes images of {normal.ishape}, alone or with "
             f"more axes in front, not {tuple(b.shape)}"
