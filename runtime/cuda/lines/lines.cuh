@@ -415,6 +415,39 @@ MRLANG_DEVICE void total_at(const Op&, double, void*, size_t, unsigned, unsigned
 {
 }
 
+/* A row's end of a stage: element e of row c in the card's memory. */
+struct Rows {
+
+	static constexpr bool rows_first = true;
+
+	cplx* at;
+	size_t apart;	/* from one row to the next */
+
+	MRLANG_DEVICE cplx get(unsigned c, unsigned e) const { return at[c * apart + e]; }
+	MRLANG_DEVICE void set(unsigned c, unsigned e, cplx v) const { at[c * apart + e] = v; }
+};
+
+/* The ends of a pass along an outer axis, as functions. */
+template <class Get>
+struct Loaded {
+
+	static constexpr bool rows_first = false;
+
+	Get function;
+
+	MRLANG_DEVICE cplx get(unsigned c, unsigned e) const { return function(c, e); }
+};
+
+template <class Set>
+struct Stored {
+
+	static constexpr bool rows_first = false;
+
+	Set function;
+
+	MRLANG_DEVICE void set(unsigned c, unsigned e, cplx v) const { function(c, e, v); }
+};
+
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
  * transform, write the first `n_out` -- `op.store(g, v)`. */
 template <class Op, class L>
@@ -431,6 +464,43 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 	/* Only as far as the line is filled: the transform does not read the
 	 * rest (octet.cu loads `n_in` too, and zeroes in registers). */
 	const unsigned filled = (m.n_in < l.P) ? m.n_in : l.P;
+
+	double sum = 0.;
+	const size_t block = before + bx + by * ((m.nx + T - 1) / T);
+
+#ifndef MRLANG_LINES_LIBRARY
+	if (std::is_same<L, Light>::value && straight(l)) {
+
+		const auto get = [&] (unsigned c, unsigned j) {
+
+			const unsigned from = m.gather ? order(l, j) : j;
+
+			return ((j < filled) && (x0 + c < m.nx)) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
+		};
+
+		const auto set = [&] (unsigned c, unsigned j, cplx v) {
+
+			const unsigned to = m.scatter ? order(l, j) : j;
+
+			if ((j < m.n_out) && (x0 + c < m.nx))
+				sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(v, to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+		};
+
+		const Loaded<decltype(get)> from = { get };
+		const Stored<decltype(set)> to = { set };
+
+		MRLANG_SYNC();
+
+		if (fwd)
+			forward_across(from, to, tile, Q, T, l, smem, filled, tid, nthreads);
+		else
+			inverse_across(from, to, tile, Q, T, l, smem, m.n_out, tid, nthreads);
+
+		MRLANG_SYNC();
+		total_at(op, sum, smem, block, tid, nthreads, 0);
+		return;
+	}
+#endif
 
 	for (unsigned k = tid; k < filled * T; k += nthreads) {
 
@@ -461,8 +531,6 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 		inverse(tile, Q, T, l, smem, m.n_out, tid, nthreads);
 	}
 
-	double sum = 0.;
-
 	for (unsigned k = tid; k < m.n_out * T; k += nthreads) {
 
 		unsigned c, j;
@@ -474,7 +542,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
 
-	total_at(op, sum, smem, before + bx + by * ((m.nx + T - 1) / T), tid, nthreads, 0);
+	total_at(op, sum, smem, block, tid, nthreads, 0);
 }
 
 /* A transform alone along the innermost axis: T rows of P to a block,
@@ -674,6 +742,22 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
+
+#ifndef MRLANG_LINES_LIBRARY
+	if (std::is_same<L, Light>::value && straight(l)) {
+
+		const Rows rows = { B + row * nx, apart };
+		const Tile t = { tile, Q };
+
+		MRLANG_SYNC();
+		forward_across(rows, t, tile, Q, T, l, smem, filled, tid, nthreads);
+		MRLANG_SYNC();
+		middle_of(op, tile, Q, count, l, natural(outer, row) * P, outer.centred, tid, nthreads);
+		MRLANG_SYNC();
+		inverse_across(t, rows, tile, Q, T, l, smem, filled, tid, nthreads);
+		return;
+	}
+#endif
 
 	for (unsigned c = 0; c < T; c++)
 		for (unsigned j = tid; j < filled; j += nthreads)
