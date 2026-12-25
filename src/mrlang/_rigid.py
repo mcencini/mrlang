@@ -1707,6 +1707,22 @@ class _TurnedNormal(LinearOperator):
                     total += part
         return tuple(found)
 
+    def _by_recorded(self, x, g, live) -> list[torch.Tensor | None]:
+        """The same made of steps that are recorded, for a second derivative.  By
+        positions and weights that go into this product alone: ``g`` may have been
+        made from ``live`` too, through this very step."""
+        to = [t.view_as(t) for t in live]
+        with torch.enable_grad():
+            F = self.scan._of_a_coil(*to)
+            value = 0.0
+            for c in range(self.scan.maps.shape[0]):
+                sens = self.scan._map(c)
+                one, other = (F((sens * v).reshape(F.ishape)) for v in (x, g))
+                value = value + (one.conj() * other).real.sum()
+            asked = [t for t in to if t.requires_grad]
+            found = iter(torch.autograd.grad(value, asked, create_graph=True))
+        return [next(found) if t.requires_grad else None for t in to]
+
     def _by_correlation(self, x, g) -> tuple[torch.Tensor, torch.Tensor]:
         """The same from ``Re sum_c conj((A x)_c) (A g)_c`` as one function of k: that
         of the images' correlation, summed over the coils.  Three transforms onto the
@@ -1782,12 +1798,7 @@ class _Turned(torch.autograd.Function):
             return None, None, None, None
         x, *live = ctx.saved_tensors
         if recorded(x, g, *live):
-            # By samples of all coils, which NUFFT records.
-            A = ctx.op.written
-            with torch.enable_grad():
-                there = A(x), A(g)
-                value = (there[0].conj() * there[1]).real.sum()
-                by = torch.autograd.grad(value, live, create_graph=True)
+            by = ctx.op._by_recorded(x, g, live)
             return ctx.op._apply_live(g, False), *by, None
         x, g = (t.resolve_conj().contiguous() for t in (x, g))
         back = ctx.op._apply_native(g) if ctx.needs_input_grad[0] else None

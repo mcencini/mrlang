@@ -589,6 +589,32 @@ def test_the_joint_fit_with_coils_that_move(more, device):
     assert rel(held.linearize(F.join(image, at)).N(step), both) < 3e-3
 
 
+def test_coils_that_move_learn_without_the_samples_of_all_coils(device):
+    """The gradient by the poses through the normal operator keeps the image alone,
+    also in an unrolled network, and is that of the samples written out."""
+    g = torch.Generator().manual_seed(4)
+    many = 2000  # samples of a shot
+    traj = (torch.rand(SHOTS, many, 3, generator=g) - 0.5) * torch.tensor(SHAPE[::-1])
+    maps = smooth_maps(device)
+    E = mr.ShotSense(maps, traj=traj, voxel_size=VOXEL, coil_frame="object")
+    x = cplx(*SHAPE, seed=6).to(device)
+    leaves = [t.clone().requires_grad_() for t in poses()]
+    A, sizes = E.posed(*leaves), []
+    want = torch.autograd.grad(A(x).abs().square().sum(), leaves, retain_graph=True)
+
+    def keep(t):
+        sizes.append(t.numel())
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
+        value = (x.conj() * A.N(x)).real.sum()
+    assert max(sizes) < maps.shape[0] * SHOTS * many
+    got = torch.autograd.grad(value, leaves)
+    assert rel(got[0], want[0]) < 2e-3
+    # A shift turns the phase of the samples, which their size does not see.
+    assert got[1].abs().max() < 1e-5 * got[0].abs().max()
+
+
 @pytest.mark.parametrize("toeplitz", [True, False, None])
 def test_a_function_for_every_shot_or_none(toeplitz, device):
     """What is chosen changes time and memory, not the answer."""
