@@ -35,7 +35,7 @@ inline const std::vector<Card> CARDS = {
     {"NVIDIA A40",
      {/* memory */ 5.53e11, /* cache */ 6.1e11, /* holds */ 6 << 20, /* library */ 3.0e11,
       /* apart */ 2.22e11, /* lines */ 1.37e11, /* launch */ 6.3e-6, /* products */ 0,
-      /* fast */ 0, /* folds */ 0, /* crossing */ 2.449e10}},
+      /* fast */ 0, /* folds */ 0, /* crossing */ 2.449e10, /* processors */ 84}},
 };
 
 /// The part of each raw speed that real operators reach, by the fields of `Machine`: a
@@ -53,6 +53,7 @@ constexpr Machine CARD_REACHED{
     /* fast */ 71.6,
     /* folds */ 0.35,
     /* crossing */ 0.963,
+    /* processors */ 1,
 };
 
 /// What passes of real operators do in a second, on a card with these raw speeds.

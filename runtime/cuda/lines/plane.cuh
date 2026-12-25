@@ -45,12 +45,6 @@ struct Planes {
 	MRLANG_BOTH_MEMBER static size_t table(unsigned P) { return Roots::place(P - 1) + 1; }
 };
 
-/* What a tile of lines takes behind its table. */
-inline size_t lines_of(unsigned P, unsigned T)
-{
-	return shared_of(P, T) / sizeof(cplx) - (P + P / 16);
-}
-
 template <class In>
 struct ToPlane {
 
@@ -221,7 +215,7 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 {
 	int device = 0, able = 0;
 
-	if (!planes_wanted() || (0 != tune().upto) || (count * n0 * n1 > ((size_t)1 << 19)) || (items * coils < 2))
+	if (!planes_wanted() || (0 != tune().upto) || (items * coils < 2))
 		return false;
 
 	if ((cudaSuccess != cudaGetDevice(&device)) || (cudaSuccess != cudaDeviceGetAttribute(&able, cudaDevAttrCooperativeLaunch, device)) || (0 == able)) {
@@ -246,56 +240,45 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 
 	l0.bare = l1.bare = tune().bare;
 
+	const mrlang::planes::Slices slices{ n0, n1, l0.P, l1.P, count, items };
+
 	auto launch = [&](auto one, auto two) {
 
 		using L = decltype(one);
 		const auto kernel = plane_kernel<Many, L>;
 
-		for (unsigned T = 8; T >= 4; T--) {
+		/* A layout that is refused at the launch is not looked at again. */
+		size_t most = ~(size_t)0;
 
-			a.T0 = T;
-			a.K = (a.n1 + T - 1) / T * a.count;
-			a.T1 = (l0.P + a.K - 1) / a.K;
-			a.turns = 1;
+		for (int tries = 0; tries < 2; tries++) {
 
-			/* As many lines at a time as of the other axis, or one row's. */
-			while ((a.T1 > 1) && (a.T1 * a.count > 8)) {
+			const auto way = mrlang::planes::best(slices, processors(), [&](size_t room) {
 
-				a.T1 = (a.T1 + 1) / 2;
-				a.turns *= 2;
-			}
+				int each = 0;
 
-			if (a.T1 > l1.P)
-				continue;
+				/* More than 48 KiB a block has to be asked for. */
+				if (   (room >= most)
+				    || (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room))
+				    || (cudaSuccess != cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, MRLANG_PLANE_THREADS, room))) {
 
-			const size_t here = lines_of(l0.P, a.T0), there = lines_of(l1.P, a.T1 * a.count);
+					cudaGetLastError();
+					return 0;
+				}
 
-			a.room = (unsigned)((here > there) ? here : there);
+				return each;
+			});
 
-			const size_t room = sizeof(cplx) * (Planes::table(l0.P) + Planes::table(l1.P) + a.room + n0 * T);
-			int each = 0;
-
-			/* More than 48 KiB a block has to be asked for. */
-			if (   (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room))
-			    || (cudaSuccess != cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, MRLANG_PLANE_THREADS, room))) {
-
-				cudaGetLastError();
-				continue;
-			}
-
-			const size_t most = (size_t)each * processors() / a.K;
-			const size_t slices = (most < items) ? most : items;
-
-			if (0 == slices)
-				continue;
-
-			/* Processors without a slice wait: with more than half of the time
-			 * lost so, passes over all of the card are the faster way. */
-			if (2 * items < most * ((items + slices - 1) / slices))
+			if (!way)
 				return false;
 
-			const size_t held = sizeof(cplx) * l0.P * n1 * count * slices;
-			unsigned char* work = (unsigned char*)scratch(0, held + 128 * slices);
+			a.K = way.K;
+			a.T0 = way.T0;
+			a.T1 = way.T1;
+			a.turns = way.turns;
+			a.room = (unsigned)way.tile;
+
+			const size_t held = sizeof(cplx) * l0.P * n1 * count * way.slices;
+			unsigned char* work = (unsigned char*)scratch(0, held + 128 * way.slices);
 
 			if (nullptr == work)
 				return false;
@@ -303,13 +286,15 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 			a.work = (cplx*)work;
 			a.met = (unsigned*)(work + held);
 
-			if (cudaSuccess != cudaMemsetAsync(a.met, 0, 128 * slices, stream))
+			if (   (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)way.room))
+			    || (cudaSuccess != cudaMemsetAsync(a.met, 0, 128 * way.slices, stream)))
 				return false;
 
-			if (cudaSuccess == launched_together(kernel, (unsigned)slices * a.K, room, stream, a, one, two, m, ends))
+			if (cudaSuccess == launched_together(kernel, (unsigned)way.slices * a.K, way.room, stream, a, one, two, m, ends))
 				return true;
 
 			cudaGetLastError();
+			most = way.room;
 		}
 
 		return false;

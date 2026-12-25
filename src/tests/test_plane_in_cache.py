@@ -28,8 +28,9 @@ def at_its_own_size(slices, coils, *plane):
     return C.H @ F.H @ K @ F @ C, complexes(slices, *plane, generator=g)
 
 
-def ran(op, x, tmp_path, ends=None):
-    """The product by the generated kernel, and how many launches of all blocks."""
+def ran(op, x, tmp_path, ends=None, processors=2):
+    """The product by the generated kernel, and how many launches of all blocks, on a
+    card with so many ``processors``."""
     if _host_line_kernel(op, tmp_path) is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     (unit,) = tmp_path.glob("*.cu")
@@ -41,6 +42,7 @@ def ran(op, x, tmp_path, ends=None):
     y = torch.ones_like(x)
     if ends is not None:
         lib.mrlang_lines_ends(ctypes.byref(ends))
+    lib.card_is(processors)
     before = lib.card_ran_together()
     assert getattr(lib, made[0].__name__)(*_memref(x), *args, *_memref(y)) == 0
     return y, lib.card_ran_together() - before
@@ -60,7 +62,7 @@ def test_zero_filled_slices(kind, storage, tmp_path):
 def test_a_matrix_across_coefficients(storage, tmp_path):
     """Subspace images of some slices: the coefficients' lines meet in one block."""
     op, x = made_of("slices, basis", storage)
-    y, together = ran(op, x, tmp_path)
+    y, together = ran(op, x, tmp_path, processors=3)
     assert together == 1
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
@@ -91,7 +93,7 @@ def subspace(kind):
 @pytest.mark.parametrize("kind", ["frames", "samples"])
 def test_other_orders_of_a_matrix(kind, tmp_path):
     op, x = subspace(kind)
-    y, together = ran(op, x, tmp_path)
+    y, together = ran(op, x, tmp_path, processors=3)
     assert together == 1
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
@@ -102,7 +104,7 @@ def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     op, x = at_its_own_size(5, 3, *plane)
     p, parts = complexes(*x.shape, generator=None), torch.zeros(7, dtype=torch.float64)
     ends = Ends(p.data_ptr(), parts.data_ptr(), 0.5, p.numel(), len(parts), 0)
-    y, together = ran(op, x, tmp_path, ends)
+    y, together = ran(op, x, tmp_path, ends, processors=3 if plane[1] > 16 else 2)
     assert together == 1 and ends.done == 1
     want = op(x) + 0.5 * p
     assert (y - want).norm() / want.norm() < 1e-5
@@ -115,6 +117,16 @@ def test_left_alone(tmp_path, monkeypatch):
     monkeypatch.setenv("MRLANG_PLANES", "0")
     op, x = made_of("slices")
     y, together = ran(op, x, tmp_path)
+    assert together == 0
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+def test_left_alone_where_blocks_would_wait(tmp_path):
+    """Two blocks a slice on a card that holds sixteen, and five slices: passes over all
+    of them keep every processor at work."""
+    op, x = at_its_own_size(5, 3, 16, 16)
+    y, together = ran(op, x, tmp_path, processors=8)
     assert together == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5

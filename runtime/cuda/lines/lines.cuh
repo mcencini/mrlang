@@ -791,15 +791,13 @@ MRLANG_DEVICE void stepped(const T*& to, const T* a, const T* b, size_t k)
 /* The places of the working memory that a launch fills: some 10 us have to be
  * little beside it. */
 #ifndef MRLANG_LINES_TOGETHER
-#define MRLANG_LINES_TOGETHER ((size_t)1 << 22)
+#define MRLANG_LINES_TOGETHER mrlang::planes::LAUNCH
 #endif
 
 /* How many of `count` images that hold so many places each go together. */
 inline size_t together(size_t held, size_t count)
 {
-	const size_t fit = MRLANG_LINES_TOGETHER / held;
-
-	return (fit < 1) ? 1 : ((fit < count) ? fit : count);
+	return mrlang::planes::together(held, count, MRLANG_LINES_TOGETHER);
 }
 #endif
 
