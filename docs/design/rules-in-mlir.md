@@ -171,8 +171,10 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
    run one after another and add into one answer, in the time and the memory of the
    handmade kernel. One form in the catalog serves every pose, there and back,
-   because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
-   for it yet.
+   because the adjoint of a ramp is a ramp. On a processor and with
+   full maps `ShotSense` now runs the compiler's normal operator of a shot at rest
+   (`_ShotLines._by_compiler`; `MRLANG_SHOTS_BY_HAND=1` for the other), also in the
+   gradient by the poses, and falls back where no such kernel is installed.
 3. **Irregular lines.** Done on a processor. By hand a shot's few rows are read by a small
    matrix along y, a tile at a time, and no coil image exists. The compiler needs less
    for that: where the pattern is alike along the readout, the transform there cancels
@@ -204,9 +206,17 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    launches a batch volume by volume, where many small ones should go together
    (`MRLANG_LINES_MANY`).
 
-On a processor the generated way is now as lean as the handmade one and 1.3 to 1.8 times
-as fast. Until 1 is done and 3 and 6 are measured on a card, `ShotSense` keeps
-its handmade kernels.
+`ShotSense`, one normal operator of three shots, 12 coils, by hand and with that:
+
+| | lattice | random lines |
+| --- | --- | --- |
+| 32 x 432 x 496 | 661 ms, 106 MiB to 646, 106 | 2357 ms, 116 MiB to 1198, 107 |
+| 16 x 216 x 248 | 73 ms, 15 MiB to 60, 15 | 179 ms, 16 MiB, stays by hand |
+| 12 x 96 x 96 | 7.5 ms, 2 MiB to 7.3, 2 | 16 ms, 3 MiB, stays by hand |
+
+By hand remain on a processor: the shears (as fast as the generated ones), small volumes
+with irregular lines, maps as kernels, slice phases, the lines themselves (encoding and
+adjoint) and the derivatives by the pose; on a card everything, until 3 and 6 are measured.
 
 ### Wavelets on a processor
 

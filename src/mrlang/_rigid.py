@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import itertools
 import math
+import os
 import time
 import weakref
 from collections.abc import Sequence
@@ -18,6 +19,7 @@ from collections.abc import Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
+from . import _apply, _lattice, _runtime
 from ._autograd import constant, recorded, tracked
 from ._coils import (
     CoilKernels,
@@ -591,11 +593,12 @@ def _spectrum(k: torch.Tensor, ny: int, my: int, wide: int) -> dict:
     }
 
 
-def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
+def _shot_tables(lines, across, ny, weights, kernel=None, plain=False) -> dict:
     """What reading the lines ``(count, 2)``, partition and phase encode, takes.
 
     ``across`` is ``(partitions, z)``; ``weights`` ``(count)`` or None; ``kernel``
-    the frequencies along y of maps kept as kernels and the grid they are of."""
+    the frequencies along y of maps kept as kernels and the grid they are of;
+    ``plain`` where ``across`` is the transform along z."""
     partition, y = lines[:, 0], lines[:, 1]
     rows, row = torch.unique(y, return_inverse=True)
     k = rows - ny // 2
@@ -611,6 +614,11 @@ def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
     power = torch.ones(len(lines), dtype=torch.float64)
     if weights is not None:
         power = weights.abs().to(torch.float64) ** 2
+    pattern = None
+    if plain:  # as a mask, whose square weighs the lines
+        pattern = torch.zeros(nz * ny, dtype=torch.float64)
+        pattern.index_add_(0, partition * ny + y, power)
+        pattern = pattern.sqrt().float().reshape(nz, ny, 1)
     # Rows that read the same partitions share the matrix of the normal.
     kinds: dict = {}
     kind = []
@@ -631,6 +639,7 @@ def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
     first = _starts(row, len(k))
     near = torch.arange(ny // g) - ny // 2
     return {
+        "pattern": pattern,
         "fold": _phases(residues, pieces, g).to(torch.complex64),
         "small": (_phases(k, near, ny) / math.sqrt(ny)).to(torch.complex64),
         **{
@@ -790,9 +799,41 @@ class _ShotLines(LinearOperator):
             return many * (2 * places + max(rows + my, half)) * nx
         return (nz * rows + places + max(my, half)) * nx
 
+    def _by_compiler(self, s: int) -> LinearOperator | None:
+        """The normal operator of shot ``s`` at rest as the kernel that the compiler
+        writes for it, where there is one: on a processor, with full coil maps.  It
+        makes no coil's image either and writes over the volume it reads
+        (docs/design/rules-in-mlir.md, "Motion by shots")."""
+        t, device = self.shots[s], self.maps.device
+        if (
+            device.type != "cpu"
+            or self.kernels[0] is not None
+            or os.environ.get("MRLANG_SHOTS_BY_HAND") == "1"
+        ):
+            return None
+        if "normal" not in t:
+            t["normal"] = None
+            if t["pattern"] is not None:
+                from ._encodings import Sense
+
+                N = Sense(self.maps, mask=t["pattern"].to(device)).N
+                found = _lattice.stand_in(N, device)
+                if found is not N and _runtime.line_kernel(found, device):
+                    t["normal"] = N
+        return t["normal"]
+
     def _through(self, s: int, way: int, image, lines=None) -> None:
         """The coils and the transform onto the lines of shot ``s``, or back."""
         t = self.shots[s]
+        if way == NORMAL and (N := self._by_compiler(s)) is not None:
+            if self.still is not None:
+                image.mul_(self.still.conj())
+            made = _apply._run(N, image, spend=True)
+            if made.data_ptr() != image.data_ptr():
+                image.copy_(made)
+            if self.still is not None:
+                image.mul_(self.still)
+            return
         if lines is not None:
             # Every coil's lines of a shot in one piece, as the kernel has them.
             whole = lines.is_contiguous()
@@ -1325,12 +1366,12 @@ class ShotSense:
                     if isinstance(v, tuple)
                     else (
                         v.to(device)
-                        if isinstance(v, torch.Tensor) and k != "group"
+                        if isinstance(v, torch.Tensor) and k not in ("group", "pattern")
                         else v
                     )
                 )
                 for k, v in _shot_tables(
-                    p, across, ny, w, _kernel_along_y(maps)
+                    p, across, ny, w, _kernel_along_y(maps), slice_phase is None
                 ).items()
             }
             for p, w in zip(shots, parts, strict=True)
