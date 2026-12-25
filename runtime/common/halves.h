@@ -87,7 +87,7 @@ struct Stored {
   float *units;
   Stored(void *at, int64_t n)
       : p(static_cast<Half *>(at)), units(reinterpret_cast<float *>(p + n)) {}
-  static constexpr int64_t runs(int64_t n) { return (n + RUN - 1) / RUN; }
+  static MRLANG_HD int64_t runs(int64_t n) { return (n + RUN - 1) / RUN; }
 };
 
 /// The size of the larger part as an integer in the same order: a maximum of
