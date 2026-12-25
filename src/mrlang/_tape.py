@@ -35,7 +35,14 @@ from . import _call, _native, _places, _stream
 from ._autograd import Once, live, recorded
 from ._field import Strained
 from ._infimal import Pair, _Symbol
-from ._linop import Gradient, LinearOperator, _Adjoint, _Divergence, bare
+from ._linop import (
+    Gradient,
+    LinearOperator,
+    _Adjoint,
+    _Divergence,
+    bare,
+    real_images,
+)
 from ._solvers import _penalised
 
 RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
@@ -1003,6 +1010,10 @@ class Plan:
                 self.few = _places.within(self.normal, what.G, like, self.device, iters)
             how = what.tol, what.iters, self.few is not None
             self.step.system(at, what.identities, terms, *how)
+            real = None if what.identities else real_images(self.normal)
+            if real is not None:
+                self.step.real(at, len(self.whats))
+                self.whats.append(real)
         elif isinstance(what, Halves):
             first, second = map(ctypes.addressof, (what.first, what.second))
             self.step.shrinkage(at, first, second, what.split, what.ratio)

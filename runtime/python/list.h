@@ -224,6 +224,13 @@ PyObject *step_system(Step &step, int what, int identities, std::vector<int> ter
   return none();
 }
 
+PyObject *step_real(Step &step, int what, int real) {
+  if (PyErr_Occurred())
+    return nullptr;
+  described(step, what).real = real;
+  return none();
+}
+
 PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room) {
   if (PyErr_Occurred())
     return nullptr;
@@ -333,6 +340,8 @@ PyMethodDef step_methods[] = {
     python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
                                         "layouts"),
     python<step_system>("system", "system(what, identities, terms, tol, iters, apart): of a solve"),
+    python<step_real>("real", "real(what, real): of a solve whose solutions are real images, "
+                              "what drops an imaginary part"),
     python<step_proximal>("proximal", "proximal(what, room): of a proximal step, the shape of the "
                                       "array it works in"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
