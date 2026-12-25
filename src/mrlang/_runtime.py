@@ -74,41 +74,45 @@ def _file(stem: str, kind: str) -> pathlib.Path:
 
 
 @functools.cache
-def _cuda_package() -> pathlib.Path | None:
-    """The libraries of the installed mrlang-cuda (src/cuda/), or None."""
-    spec = importlib.util.find_spec("mrlang_cuda")
-    if spec is None or not spec.submodule_search_locations:
-        return None
-    try:
-        ours = importlib.metadata.version("mrlang")
-        theirs = importlib.metadata.version("mrlang-cuda")
-    except importlib.metadata.PackageNotFoundError:  # a source checkout
-        pass
-    else:
-        if ours != theirs:
-            raise RuntimeError(
-                f"mrlang {ours} cannot load the libraries of mrlang-cuda {theirs}; "
-                f"run `pip install mrlang[cuda]=={ours}`"
-            )
-    return pathlib.Path(spec.submodule_search_locations[0]) / "_kernels"
+def _cuda_packages() -> tuple[pathlib.Path, ...]:
+    """The libraries of the installed mrlang-cuda (src/cuda/) and of
+    mrlang-cuda-lines (src/cuda_lines/), which it brings."""
+    found = []
+    for name in ("mrlang-cuda", "mrlang-cuda-lines"):
+        spec = importlib.util.find_spec(name.replace("-", "_"))
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        try:
+            ours = importlib.metadata.version("mrlang")
+            theirs = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:  # a source checkout
+            pass
+        else:
+            if ours != theirs:
+                raise RuntimeError(
+                    f"mrlang {ours} cannot load the libraries of {name} {theirs}; "
+                    f"run `pip install mrlang[cuda]=={ours}`"
+                )
+        found.append(pathlib.Path(spec.submodule_search_locations[0]) / "_kernels")
+    return tuple(found)
 
 
 def kernel_path(name: str) -> pathlib.Path:
     """Where the library ``name`` is: beside the package or, for a card's, in
-    the mrlang-cuda package.  A path that is no file where there is none."""
+    one of the mrlang-cuda packages.  A path that is no file where there is none."""
     path = _KERNEL_DIR / name
     # A folder named by MRLANG_KERNELS is used alone.
     if path.is_file() or "MRLANG_KERNELS" in os.environ or "_cuda." not in name:
         return path
-    folder = _cuda_package()
-    return folder / name if folder and (folder / name).is_file() else path
+    theirs = (folder / name for folder in _cuda_packages())
+    return next((p for p in theirs if p.is_file()), path)
 
 
 def card_libraries() -> list[pathlib.Path]:
     """Every card library here."""
     folders = [_KERNEL_DIR]
-    if "MRLANG_KERNELS" not in os.environ and _cuda_package() is not None:
-        folders.append(_cuda_package())
+    if "MRLANG_KERNELS" not in os.environ:
+        folders += _cuda_packages()
     return sorted(p for folder in folders for p in folder.glob("*_cuda.so"))
 
 
@@ -538,7 +542,11 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 
 def series_library(kind: str) -> ctypes.CDLL | None:
     """A model's derivative seen by unknown coils (runtime/series.h)."""
-    return _module("series", kind, [ctypes.c_void_p] * 5)
+    lib = _module("series", kind, [ctypes.c_void_p] * 5)
+    if (run := getattr(lib, f"mrlang_{kind}_samples", None)) is not None:
+        run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
+        run.restype = ctypes.c_int64
+    return lib
 
 
 def trains_library() -> ctypes.CDLL | None:

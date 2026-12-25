@@ -270,9 +270,11 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     from mrlang._joint import FrameByFrame
     from mrlang._model import _Problem
     from mrlang._runtime import series_library
+    from mrlang._samples import FewSamples
 
     if series_library(device) is None:
         pytest.skip("the module is not built here")
+    monkeypatch.setattr(FewSamples, "MOST", {device: 0})
     room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
     monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
     monkeypatch.setattr(FrameByFrame, "FUSED", (device,) if fused else ())
@@ -314,7 +316,7 @@ def test_the_pass_of_a_card_on_the_host(real, tmp_path):
     import ctypes
 
     import card_on_host
-    from mrlang._joint import _Seen
+    from mrlang._joint import Seen
     from mrlang._runtime import series_library
 
     runs = []
@@ -340,7 +342,108 @@ def test_the_pass_of_a_card_on_the_host(real, tmp_path):
         for gather, given, want in ((0, z, images), (1, v, back)):
             out = z.clone() if gather else torch.empty(images.shape) + 0j
             at = [t.data_ptr() for t in (S, s, w)]
-            p = _Seen(*at, 0.5, maps, COILS, frames, voxels, real, gather)
+            p = Seen(*at, 0.5, maps, COILS, frames, voxels, real, gather)
             arrays = (given.data_ptr(), None, out.data_ptr(), None)
             assert run(*arrays, ctypes.byref(p), *stream) == 0
             assert rel(out, want) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weighted", [False, True])
+def test_few_samples_an_image(weighted, device, monkeypatch):
+    """Images with a spoke each go by columns and samples, and take the step
+    they take by convolutions."""
+    from mrlang._model import _Problem
+    from mrlang._runtime import series_library
+    from mrlang._samples import FewSamples
+
+    if not hasattr(series_library(device), f"mrlang_{device}_samples"):
+        pytest.skip("the module is not built here")
+    G = mr.JointCoils(mr.LookLocker(TIMES.to(device), SPATIAL), COILS)
+    k = spokes(len(TIMES), 1, device)
+    w = cplx(*k.shape[:-1], seed=9, device=device) if weighted else None
+    fine = {"tolerance": 1e-6, "upsampling": 2.0}
+    fine |= {"psf_tolerance": 1e-6, "psf_upsampling": 2.0}
+    F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, w, **fine) @ G)
+    x = cplx(*G.ishape, seed=4, device=device)
+    x[0] = x[0].abs()
+    x[3:] *= 1000
+    y = cplx(*F.oshape, seed=5, device=device)
+    d = cplx(*G.ishape, seed=6, device=device)
+    found = []
+    for most in (16, 0):
+        monkeypatch.setattr(FewSamples, "MOST", {device: most})
+        gradient, normal, J = _Problem(F, y).step(x)
+        assert J is None and (normal.few is not None) == (most > 0)
+        solved = mr.cg(normal, d, iters=4, lam=0.1)
+        found.append((gradient, normal(d), solved))
+    for one, other in zip(*found, strict=True):
+        assert rel(one, other) < 3e-5
+    # The user's choice of a way is followed.
+    E = mr.DynamicNUFFT(k, G.oshape, toeplitz=False)
+    assert not FewSamples.serves(E.terms, SPATIAL, k.device)
+
+
+@pytest.mark.parametrize("shape", [(32, 48), (45, 37)])
+@pytest.mark.parametrize("real", [True, False])
+@pytest.mark.parametrize("where", ["cpu", "card on the host"])
+def test_few_samples_against_the_sum(where, real, shape, tmp_path):
+    """runtime/series.h (`Samples`) against the plain sum over the voxels, by
+    the host's module and by the card's kernels compiled for the host."""
+    import ctypes
+    import math
+
+    import card_on_host
+    from mrlang._runtime import series_library
+    from mrlang._samples import FewSamples, Seen
+
+    stream = () if where == "cpu" else (None,)
+    if where == "cpu":
+        run = getattr(series_library("cpu"), "mrlang_cpu_samples", None)
+    elif card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
+        run = card_on_host.library("series", tmp_path).mrlang_cuda_samples
+    else:
+        run = None
+    if run is None:
+        pytest.skip("neither the module nor its sources and a compiler")
+    run.argtypes, run.restype = [ctypes.c_void_p] * (5 + len(stream)), ctypes.c_int64
+    maps, frames, samples, voxels = 3, 2, 70, math.prod(shape)
+    size = torch.tensor(shape[::-1])
+    generator = torch.Generator().manual_seed(8)
+    k = (torch.rand(frames, samples, 2, generator=generator) - 0.5) * size
+    E = mr.DynamicNUFFT(k, (COILS, frames, *shape))
+    few = FewSamples(E.terms)
+    S, s = cplx(COILS, voxels, seed=1), cplx(frames, voxels, seed=2)
+    w = cplx(frames, maps, voxels, seed=3)
+    w = w.real.to(torch.bfloat16).contiguous() if real else w
+    seen = Seen(*[t.data_ptr() for t in (S, s, w)], 1.0, maps, COILS, frames, voxels)
+    seen.real = real
+
+    rows, columns = (torch.arange(n) - n // 2 for n in shape)
+    turns = k[..., 1, None, None] * rows[:, None] / shape[0]
+    turns = (turns + k[..., 0, None, None] * columns / shape[1]).double()
+    A = torch.exp(-2j * math.pi * turns).flatten(2).to(torch.complex64)
+    z, d = cplx(maps + COILS, voxels, seed=4), cplx(frames, COILS, samples, seed=5)
+    full = w.to(torch.complex64)
+    images = S[:, None] * torch.einsum("tmv,mv->tv", full, z[:maps])
+    images += s * z[maps:, None]
+    there = torch.einsum("tjv,ctv->tcj", A, images)
+
+    def back(d):
+        v = torch.einsum("tjv,tcj->ctv", A.conj(), d)
+        onto = torch.einsum("tmv,cv,ctv->mv", full.conj(), S.conj(), v)
+        return z + torch.cat([onto, (s.conj() * v).sum(1)])
+
+    def ran(given, out, *ways):
+        p = few.problem(seen, *ways)
+        arrays = (given.data_ptr(), None, out.data_ptr(), None)
+        assert run(*arrays, ctypes.byref(p), *stream) == 0
+        return out
+
+    energy = few.tables["energy"][:, None]
+    assert rel(ran(z, torch.empty_like(d), True, False, False), there) < 1e-3
+    assert rel(ran(d, z.clone(), False, True, False), back(d)) < 1e-3
+    assert rel(ran(d, z.clone(), False, True, True), back(energy * d)) < 1e-3
+    if where == "cpu":
+        both = ran(z, z.clone(), True, True, True)
+        assert rel(both - z, back(energy * there) - z) < 1e-3

@@ -39,6 +39,7 @@ from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
 from ._distributed import distribute
+from ._echoes import MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._fixed_point import FixedPoint
@@ -183,6 +184,8 @@ __all__ = [
     "MRF",
     "SignalModel",
     "LookLocker",
+    "MultiEcho",
+    "fat_signal",
     "JointCoils",
     "SmoothMaps",
     "gauss_newton",

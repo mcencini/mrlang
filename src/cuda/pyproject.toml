@@ -16,7 +16,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 # The libraries follow mrlang's own interface, so the versions are the same.
-dependencies = ["mrlang==0.1.0"]
+dependencies = ["mrlang==0.1.0", "mrlang-cuda-lines==0.1.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["mrlang_cuda"]

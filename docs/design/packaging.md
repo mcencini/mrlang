@@ -53,17 +53,19 @@ python tools/build_wheel.py --target macos-arm64 build/libs     # into dist/
 python tools/check_wheel.py                                     # where installed
 ```
 
-## Two wheels on Linux x86-64
+## Three wheels on Linux x86-64
 
-The libraries for NVIDIA cards (`*_cuda.so`, about 52 MiB compressed) are a
-wheel of their own, `mrlang-cuda` (src/cuda/), which `pip install mrlang[cuda]`
-installs: together with the rest they pass PyPI's 100 MB a file.  It is
+The libraries for NVIDIA cards (`*_cuda.so`) are a wheel of their own,
+`mrlang-cuda` (src/cuda/, 52 MB), which `pip install mrlang[cuda]` installs, and
+which brings the generated line kernels and callbacks as a third,
+`mrlang-cuda-lines` (src/cuda_lines/, 49 MB): together they pass PyPI's 100 MB a
+file.  It is
 bartorch's arrangement (src/cuda/ there), with one package where bartorch has
 one per CUDA major: none of the libraries names a CUDA library to the linker,
 the CUDA runtime is linked in statically and cuFFT is opened at run time,
 whichever of 10, 11 or 12 torch brought.  `_runtime.kernel_path` finds a
-library beside mrlang's own or in that package, which has to be of the same
-version.  `tools/build_wheel.py` builds both and refuses a wheel over the limit.
+library beside mrlang's own or in those packages, which have to be of the same
+version.  `tools/build_wheel.py` builds all three and refuses a wheel over the limit.
 
 ## Adding a compiled library
 

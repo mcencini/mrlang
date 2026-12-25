@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from . import _layout, _native, _places, _precond, _stream
+from ._apply import _leading
 from ._autograd import (
     Linearized,
     ProximalSolution,
@@ -74,6 +75,10 @@ def cg(
     least one step is always taken.  Besides ``x`` it holds three vectors of
     the size of ``b``.
 
+    ``b`` may have more axes in front than ``N`` takes, such as the frames of
+    a time series: every entry is solved for by itself, in the working memory of
+    one.
+
     ``precond`` is a preconditioner, ``mr.Circulant(A)`` or any positive
     definite operator near the inverse of ``N + lam I``, up to a factor.  It
     changes how fast the solution is reached, not the solution, and gets no
@@ -100,6 +105,8 @@ def cg(
     given = plain(lam)
     # Bound for where it is applied: the shape alone, no copy of b.
     like = b if device is None else b.new_empty(1, device=device).expand(b.shape)
+    if isinstance(normal, LinearOperator) and _leading(normal, b) is not None:
+        like = like.reshape(-1, *normal.ishape)[0]  # entry by entry (_cg)
     precond = _precond.bind(precond, (), like)
     settings = {"iters": iters, "tol": tol, "check": check, "precond": precond}
     settings["device"] = device
@@ -115,6 +122,22 @@ def cg(
     if not tracked(source):
         return x
     return Solution.apply(source, x, lambda g: cg(normal, g, lam=given, **settings))
+
+
+def _fitted(normal, b: torch.Tensor):
+    """``normal`` as it applies to images like ``b``.  With more axes in front
+    than its own (frames, repetitions) it runs over their entries, as when it is
+    called; the solvers' loops know an operator by one entry's size."""
+    if not isinstance(normal, LinearOperator) or tuple(b.shape) == normal.ishape:
+        return normal
+    if _leading(normal, b) is None:
+        if b.numel() == math.prod(normal.ishape):
+            return normal  # the same entries, named by other axes
+        raise ValueError(
+            f"the normal operator takes images of {normal.ishape}, alone or with "
+            f"more axes in front, not {tuple(b.shape)}"
+        )
+    return lambda x: normal(x)
 
 
 def _penalised(normal, b, G, rho, x0, settings, precond=None) -> torch.Tensor:
@@ -174,6 +197,20 @@ def _cg(
     normal, b, lam, x0, iters, tol, check, precond=None, device=None
 ) -> torch.Tensor:
     device = b.device if device is None else _stream._device(torch.device(device))
+    own = isinstance(normal, LinearOperator) and _leading(normal, b) is not None
+    if own and b.numel():
+        # Entries that have nothing to do with one another, each with the steps
+        # that suit it, in the working memory of one.
+        out = torch.empty_like(b, memory_format=torch.contiguous_format)
+        each = (-1, *normal.ishape)
+        start = None if x0 is None else x0.expand(b.shape).reshape(each)
+        for i, (one, into) in enumerate(
+            zip(b.reshape(each), out.view(each), strict=True)
+        ):
+            at = None if start is None else start[i]
+            into.copy_(_cg(normal, one, lam, at, iters, tol, check, precond, device))
+        return out
+    normal = _fitted(normal, b)
     if precond is None:
         at = _where(b) if device == b.device else device
         parts = _places.plan(normal, [], b, at, iters, 4)
@@ -259,7 +296,7 @@ def solver_plan(normal: Operator, priors, like: torch.Tensor) -> str:
     elif hasattr(priors, "prox") or callable(priors):
         priors = [priors]
     with _stream.reserve(like, 2 + 2 * len(priors) + 2), torch.no_grad():
-        return _native.describe(normal, priors, like)
+        return _native.describe(_fitted(normal, like), priors, like)
 
 
 #: Products with the operator that ``max_eig`` takes for a step size.
@@ -283,6 +320,7 @@ def max_eig(
         .to(like.device)
         .to(like.dtype)
     )
+    normal = _fitted(normal, like)
     with _stream.reserve(like, 4), torch.no_grad():
         if _native.library(like) is not None:
             return _native.lanczos(normal, r, iters)
@@ -409,6 +447,7 @@ def fista(
     _check_untransformed(prior, tuple(b.shape))
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
+    normal = _fitted(normal, b)
     recording = torch.is_grad_enabled()
     times, parts = iters + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
@@ -702,6 +741,7 @@ def admm(
         raise ValueError("dynamic_tau sets the factor of dynamic_rho: ask for both")
     if _nothing_to_solve(b):
         return torch.zeros_like(b) if x0 is None else x0.clone()
+    normal = _fitted(normal, b)
 
     recording = torch.is_grad_enabled()
     device = _stream._device(b.device if device is None else torch.device(device))
@@ -766,6 +806,18 @@ def admm(
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     if precond is not None:
         vectors += 1
+    # A prior looks across the readout, or the duals are asked for: the linear
+    # solves are still a problem of its own for every place (runtime/parts.h).
+    few = None
+    if native and precond is None and all(g is None for g in G):
+        inner = iters * _inner(cg_iters, None)
+        few = _places.plan(normal, [], b, device, inner, 4)
+        if few is None and any(
+            _layout.moved(p, range(b.dim())) is None for p in priors
+        ):
+            few = _places.within(normal, [], b, device or b.device, inner)
+    if few is not None:
+        vectors += 4 * few.size / few.count - 1
     like = b.new_empty(1, device=device).expand(b.shape)
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)
@@ -780,7 +832,7 @@ def admm(
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
     vectors -= sum(parts[:apart])
-    where = {"device": device, "apart": apart}
+    where = {"device": device, "apart": apart, "places": few}
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
@@ -830,12 +882,13 @@ def _run_admm(
     image_only=False,
     device=None,
     apart=0,
+    places=None,
 ):
     """The image, the scaled duals and the last ``rho``; with ``image_only``
     the duals are those before the last step of the priors, which is left out."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
-    if precond is None and not apart:
+    if precond is None and not apart and places is None:
         laid = _layout.plan(normal, priors, b, device, iters * inner["iters"])
         if laid is not None:
             order, moved = laid
@@ -850,7 +903,8 @@ def _run_admm(
                 pairs = zip(u, G, there, strict=True)
                 u = [order.back_split(v, g, h) for v, g, h in pairs]
             return order.back(x), u, rho
-    run, more = _native.admm, {"device": device, "apart": apart}
+    run = _native.admm
+    more = {"device": device, "apart": apart, "places": places}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)
     if not native or _native.library(b, device) is None:

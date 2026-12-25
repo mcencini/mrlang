@@ -215,7 +215,23 @@ def test_of_two_equal_readings_the_lines_fold_first():
     shape = (8, 24, 10)
     F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
     on = mr.Sampling(lines(shape, 3, 2, 1), F.oshape)
-    assert _lattice.short_of([on], F).found.p == 3
+    assert _lattice.regular([on]).found.p == 3
+
+
+def test_weights_beside_the_mask_are_part_of_the_pattern():
+    """Density weights and a mask in one encoding: read as one pattern."""
+    shape, mask = CASES["shifted"]
+    maps, x = problem(shape)
+    F = mr.FFT((COILS, *shape), (1, 2, 3))
+    w = torch.rand(*shape[:2], 1)
+    A = (
+        mr.Diagonal(w, F.oshape)
+        @ mr.Sampling(mask, F.oshape)
+        @ F
+        @ mr.Coils(maps, shape)
+    )
+    replaced(A)
+    assert far(A(x), w * mask * F(maps * x)) < 1e-6
 
 
 def test_beside_a_step_of_its_own_the_encoding_is_still_shortened():
@@ -238,7 +254,8 @@ def test_moved_to_a_card_the_form_stays_the_same(name):
     moved apart had no kernel, and a card silently ran whole transforms."""
     shape, mask = CASES[name]
     F = mr.FFT((COILS, *shape), axes=(1, 2, 3))
-    some = _lattice.short_of([mr.Sampling(mask, F.oshape)], F).normal()
+    on = _lattice.regular([mr.Sampling(mask, F.oshape)])
+    some = _lattice._made(_lattice.folded([F.H, on, F]))
     moved = _lattice._together(some, "cpu", copy=True)
     assert moved[0] is not some[0]
     forms = [_linop.form(_linop._Compose(f), device="cuda") for f in (some, moved)]

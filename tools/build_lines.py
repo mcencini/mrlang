@@ -39,6 +39,7 @@ import build_kernels
 import build_modules
 from mrlang import _runtime
 from mrlang._compile import symbol, tool
+from objects import compiled
 
 
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
@@ -78,12 +79,13 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     at the image's own size that callbacks_cuda.so has as well: all threads at
     work on one coil's volumes (samples on the grid, 160^3, rank 4, 6 coils as
     kernels, 4 cores: 0.63 s and 431 MiB, where the plain kernel with a coil a
-    thread took 1.23 s and 1474 MiB)."""
+    thread took 1.23 s and 1474 MiB); and the regular patterns (fold.cuh)."""
     units = []
     for unit in emitted(work):
         corner = "{corner}" in unit.with_suffix(".mlir").read_text()
         text = unit.read_text()
-        if corner or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
+        fold = '#include "fold.cuh"' in text
+        if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)
         else:
             unit.unlink()
@@ -146,8 +148,7 @@ def host(
 
             def compile_(unit: pathlib.Path, flags=flags, level=level) -> pathlib.Path:
                 obj = work / f"{unit.stem}.{level}.o"
-                run = [str(cxx), *flags, "-x", "c++", "-c", str(unit), "-o", str(obj)]
-                subprocess.run(run, check=True)
+                compiled([str(cxx), *flags, "-x", "c++"], unit, obj)
                 return obj
 
             with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -303,6 +304,8 @@ def main() -> None:
             units = [u for u in units if u.stem in args.symbols.split(",")]
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
+        # The planes of places along the readout are a processor's (fold.cuh).
+        units = [u for u in units if "fold_planes(" not in u.read_text()]
         if args.callbacks:
             callbacks(out, units, work)
             return
@@ -338,7 +341,7 @@ def main() -> None:
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
-            subprocess.run([nvcc, *flags, "-c", str(unit), "-o", str(obj)], check=True)
+            compiled([nvcc, *flags], unit, obj, given=lines.glob("*.*"))
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:

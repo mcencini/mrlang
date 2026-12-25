@@ -312,12 +312,43 @@ def MRI_OpaqueOp : MRI_Op<"opaque", [Pure]> {
     which.  Rules may use what is stated and nothing else: with `isometry`
     the adjoint after it is the identity, with `coisometry` the adjoint
     before it is, and a rearrangement or a unitary transform has both.  With
-    `hermitian` it is its own adjoint, as half a turn of an axis is.
+    `hermitian` it is its own adjoint, as half a turn of an axis is.  With
+    `along` names the only axes of its output it works along.  With
+    `normal` there is something cheaper than the adjoint after it, a matrix a
+    place for samples on the grid, and with `conormal` than the adjoint before
+    it: `mri.normal`.
   }];
   let arguments = (ins I64Attr:$id, UnitAttr:$isometry, UnitAttr:$coisometry,
-                       UnitAttr:$hermitian);
+                       UnitAttr:$hermitian, UnitAttr:$normal,
+                       UnitAttr:$conormal,
+                       OptionalAttr<DenseI64ArrayAttr>:$along);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$id attr-dict `as` type($result)";
+}
+
+def MRI_NormalOp : MRI_Op<"normal", [Pure]> {
+  let summary = "`A^H A` as whoever made `A` writes it.";
+  let arguments = (ins MRI_LinopType:$of);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
+}
+
+def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
+  let summary = "A normal operator on volumes as one on planes, one a place.";
+  let description = [{
+    `C^H Z^H F^H W F Z C`, where `W` (the product of `weights`) is alike along
+    `axis` of the volume: the transform along it cancels, and every place along
+    it is a problem of its own.  `F` is left with the other two axes, and the
+    axes of the image are free to lie in another order.
+  }];
+  let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
+                       Optional<MRI_LinopType>:$fill,
+                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $maps `,` $transform (`fill` $fill^)? `weights` $weights `along` $axis
+    attr-dict `:` type(operands) `as` type($result)
+  }];
 }
 
 def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {
@@ -435,6 +466,84 @@ def MRI_EachOp : MRI_Op<"each", [Pure]> {
 //===----------------------------------------------------------------------===//
 // Signal models
 //===----------------------------------------------------------------------===//
+
+def MRI_KernelsOp : MRI_Op<"kernels", [Pure]> {
+  let summary = "Missing samples of every coil from those of all coils (GRAPPA).";
+  let description = [{
+    Convolution kernels on the last `axes` axes of k-space, for samples on
+    `lattice`; `wrap`: they run over the edges, as a transform does.  With
+    `slices` the axis behind the coils becomes one: slice GRAPPA, which takes
+    slices apart that were excited together.
+  }];
+  let arguments = (ins I64Attr:$id, AnyRankedTensor:$lattice, I64Attr:$axes,
+                       UnitAttr:$wrap, UnitAttr:$slices);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $id `,` $lattice `axes` $axes attr-dict `:` type($lattice) `as`
+    type($result)
+  }];
+}
+
+def MRI_MergedOp : MRI_Op<"merged", [Pure]> {
+  let summary = "Kernels in k-space as part of the coil maps.";
+  let description = [{
+    `C^H F^H G` without a convolution: `G` is a product in the image, which the
+    maps `C` take in.  With the factors the other way round, its adjoint.
+  }];
+  let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
+                       MRI_LinopType:$kernels);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $maps `,` $transform `,` $kernels attr-dict `:` type($maps) `,`
+    type($transform) `,` type($kernels) `as` type($result)
+  }];
+}
+
+def MRI_RegularOp : MRI_Op<"regular", [Pure]> {
+  let summary = "Real weights that are zero but on a lattice, regular undersampling.";
+  let description = [{
+    A pointwise factor that varies along `lines`, and along `other` where that
+    is no negative number: equidistant lines, on each of them equidistant
+    samples.  `shifted`: the samples of the next line start elsewhere, and with
+    `together` a line further on is a whole number of places aside.
+    `other_varies` and `lines_vary` say along which of the two the weights on
+    the lattice are not alike.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$other, I64Attr:$lines,
+                       UnitAttr:$shifted, UnitAttr:$together,
+                       UnitAttr:$other_varies, UnitAttr:$lines_vary);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $weights `along` $other `,` $lines attr-dict `:` type($weights) `as`
+    type($result)
+  }];
+}
+
+def MRI_PlacesOp : MRI_Op<"places", [Pure]> {
+  let summary = "The tables of an `mri.fold` that a lattice leads to.";
+  let description = [{
+    `of` says for which transform: "both" axes, the "lines", the "other"
+    axis after the lines were transformed, or none: the "samples" out of the whole
+    k-space, times their weights.  With `weighted` the root of the weights of
+    each line is in the phases.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, StrAttr:$of,
+                       UnitAttr:$weighted);
+  let results = (outs AnyRankedTensor:$to, AnyRankedTensor:$from,
+                      AnyRankedTensor:$phases);
+  let assemblyFormat = [{
+    $weights $of attr-dict `:` type($weights) `->` type($to) `,` type($from) `,`
+    type($phases)
+  }];
+}
+
+def MRI_HeldOp : MRI_Op<"held", [Pure]> {
+  let summary = "The weights on a lattice, without the zeros between them.";
+  let description = "With `one` they are all the same, and it is that number.";
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$one);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
+}
 
 def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                                MemoryEffects<[MemRead, MemWrite]>]> {
