@@ -128,6 +128,31 @@ def _made(tables, device, basis):
     return kept["period"], *kept[device], tables.on(device, basis)
 
 
+def _outputs(fixed: tuple) -> tuple:
+    """The tables of a basis in which every sample goes to one output, as when
+    the spokes of several pulses make an image: with that output beside the
+    sample, in the place of a column for each.  Others as they are, and whether
+    they are projected."""
+    factors = fixed[4]
+    kept = factors.__dict__.setdefault("_mrlang_outputs", [])
+    if not kept:
+        used = (factors != 0).any(-1).cpu()
+        to = used.int().argmax(1)
+        filled = torch.cummax(to, 0).values  # samples that go nowhere add zero
+        alone = bool(
+            (used.sum(1) <= 1).all() and (filled[used.any(1)] == to[used.any(1)]).all()
+        )
+        if alone and bool(used.any(0).all()):
+            ints = fixed[2].clone()
+            ints[:, 2] = filled.to(ints)
+            each = torch.arange(len(filled), device=factors.device)
+            own = factors[each, filled.to(factors.device)][:, None].contiguous()
+            kept.append(((*fixed[:2], ints, fixed[3], own), False))
+        else:
+            kept.append((fixed, True))
+    return kept[0]
+
+
 def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) -> bool:
     """``_epg.simulate`` for a balanced train that repeats; False where the
     train, or what is asked of it, is another."""
@@ -139,6 +164,7 @@ def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) ->
     if found is None:
         return False
     (start, period, repeats, sampled), rotations, profile, fixed = found
+    fixed, projected = (fixed, False) if basis is None else _outputs(fixed)
     voxels, device = signal.shape[-1], signal.device
     if device.type == "cuda" and fixed[4].shape[1] > COEFFICIENTS:
         return False
@@ -169,7 +195,7 @@ def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) ->
             *profile.shape[:3],
             *(voxels, start, period, repeats),
             *(fixed[0].shape[1], fixed[1].shape[1], fixed[3].shape[1]),
-            *(basis is not None, tables.analytic, sampled, len(some)),
+            *(projected, tables.analytic, sampled, len(some)),
             (ctypes.c_int32 * 3)(*order),
         )
         if run(ctypes.byref(problem), *stream):

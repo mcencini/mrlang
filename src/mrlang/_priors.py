@@ -12,9 +12,8 @@ import math
 from collections.abc import Callable, Sequence
 
 import torch
-from torch.autograd.function import once_differentiable
 
-from ._autograd import LINEAR, recorded
+from ._autograd import LINEAR, Once, recorded
 from ._linop import Dwt, _Compose
 from ._runtime import low_rank_library
 from ._torchop import TorchOp
@@ -426,7 +425,7 @@ def _run_low_rank(fn, x: torch.Tensor, call: tuple) -> None:
 _DERIVATIVE_UP_TO = {"cuda": 40, "cpu": 48}
 
 
-class _LowRankStep(torch.autograd.Function):
+class _LowRankStep(Once):
     """The compiled shrinkage with its derivative: ``_SpectralShrink`` for all
     blocks, in place of the gradient and with nothing kept but ``x``."""
 
@@ -459,7 +458,6 @@ class _LowRankStep(torch.autograd.Function):
         return out
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         if g is None:
             return (None,) * 4

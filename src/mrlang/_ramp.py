@@ -13,6 +13,7 @@ from collections.abc import Sequence
 
 import torch
 
+from ._autograd import no_gradient
 from ._linop import _DERIVED, LinearOperator
 
 __all__ = ["RampResampling", "ramp_matrix"]
@@ -158,6 +159,11 @@ class RampResampling(LinearOperator):
         delay: float = 0.0,
         regularization: float = 1e-6,
     ) -> None:
+        no_gradient(
+            "Ramp resampling",
+            sample_positions=sample_positions,
+            target_positions=target_positions,
+        )
         W, left, right = ramp_matrix(
             sample_positions,
             target_positions,

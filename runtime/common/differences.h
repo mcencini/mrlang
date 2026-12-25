@@ -12,11 +12,10 @@
 #define MRLANG_COMMON_DIFFERENCES_H
 
 #include "halves.h"
+#include "ops.h"
 #include "passes.h"
 
 namespace mrlang_solvers {
-
-constexpr int MAX_DIFFERENCES = 4;
 
 // Loops over the axes are gone before the compiler looks at the one over the
 // entries, which it turns into vector code only then.
@@ -25,15 +24,6 @@ constexpr int MAX_DIFFERENCES = 4;
 #else
 #define MRLANG_UNROLL _Pragma("GCC unroll 8")
 #endif
-
-/// The axes of the differences, the one with the largest stride first, in an
-/// array without gaps.
-struct Grid {
-  int64_t rank;
-  int64_t size[MAX_DIFFERENCES], stride[MAX_DIFFERENCES];
-  double times[MAX_DIFFERENCES]; // of G^H G: the sum of its transforms' scales squared
-  double scale[MAX_DIFFERENCES]; // of the differences along each axis (BART's --tvscales)
-};
 
 /// Where the neighbours of an entry are, along each axis, and that one's scale.
 template <int D> struct Near {
@@ -118,6 +108,17 @@ template <int D> struct NearAdd {
   }
 };
 
+/// out = f G^H G x
+template <int D> struct NearCurve {
+  static constexpr int Rank = D, Out = 0;
+  Laplacian<D> laplacian;
+  cx *out;
+  real f;
+  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+    out[i] = f * laplacian(i, near);
+  }
+};
+
 /// z = (1 - c) w, the shrinkage of a split's w = z + u.  The direction k of w
 /// starts at k n, and its c at k each.  W: how w is held, see halves.h.
 template <class W> struct Shorter {
@@ -149,8 +150,23 @@ template <class Z> MRLANG_HD cx apart(const Z &z, int64_t i, int k) {
   return real(2) * z(i, k) - z.w[i + k * z.n];
 }
 
-/// out = b + f G^H (z - u), or with a field v (below) f G^H (z - u - v)
-template <int D, class Z, bool Field> struct Diverge {
+/// a z + b w for the shrinkage z of w: what an operation of a layer's list reads of
+/// both (runtime/layers.h).  With `apart` the same.
+template <class W> struct Shared {
+  using Array = W;
+  W w;
+  const real *c;
+  int64_t n, each;
+  real both, less; // a + b and a
+  MRLANG_HD cx operator()(int64_t i, int k) const {
+    return (both - less * c[i + k * each]) * w[i + k * n];
+  }
+};
+template <class W> MRLANG_HD cx apart(const Shared<W> &z, int64_t i, int k) { return z(i, k); }
+
+/// out = b + f G^H (z - u), or with a field v (below) f G^H (z - u - v); b is zero
+/// without `Based`
+template <int D, class Z, bool Field, bool Based = true> struct Diverge {
   static constexpr int Rank = D, Out = 0;
   Z z;
   const cx *b, *v;
@@ -165,7 +181,7 @@ template <int D, class Z, bool Field> struct Diverge {
     MRLANG_UNROLL
     for (int k = 0; k < D; ++k)
       sum = sum + near.scale[k] * (at(i + near.behind[k], k) - at(i, k));
-    out[i] = b[i] + f * sum;
+    out[i] = Based ? b[i] + f * sum : f * sum;
   }
 };
 
@@ -274,19 +290,35 @@ template <int D, class Z> struct AdvanceField {
 // The same map (x, v) -> (G x + v, E v) and its parts for layers, which take a
 // step apart into operations that each have a transpose.
 
-/// out = a (G x, 0) + b (v, E v) + sum_m c_m in_m, with N of these; or, not
-/// `Second`, only the D directions of G x.
-template <int D, bool X, bool V, int N, bool Second = true> struct Lift {
-  static constexpr int Rank = D, Out = 0;
-  const cx *x, *v, *in[N ? N : 1];
-  real a, b, c[N ? N : 1];
-  cx *out;
+/// The other terms of a `Lift`: of the directions at `Kind` 0, of the strains at 1.
+template <int N> struct Others {
+  const cx *in[N ? N : 1];
+  real c[N ? N : 1];
   int64_t n;
-  MRLANG_HD void put(int64_t j, cx s) const {
+  template <int Kind> MRLANG_HD cx add(cx s, int64_t i, int k, int D) const {
+    const int64_t j = i + (Kind ? D + k : k) * n;
     for (int m = 0; m < N; ++m)
       s = s + c[m] * in[m][j];
-    out[j] = s;
+    return s;
   }
+};
+/// ... a shrinkage and what it was made of
+template <class Z> struct Together {
+  Z z1, z2;
+  template <int Kind> MRLANG_HD cx add(cx s, int64_t i, int k, int) const {
+    return s + (Kind ? z2(i, k) : z1(i, k));
+  }
+};
+
+/// out = a (G x, 0) + b (v, E v) + the others; or, not `Second`, only the D
+/// directions of G x.
+template <int D, bool X, bool V, class More, class W, bool Second = true> struct Lift {
+  static constexpr int Rank = D, Out = 0;
+  const cx *x, *v;
+  real a, b;
+  More more;
+  W out;
+  int64_t n;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
@@ -295,7 +327,7 @@ template <int D, bool X, bool V, int N, bool Second = true> struct Lift {
         s = s + a * near.step(x, i, k);
       if constexpr (V)
         s = s + b * v[i + k * n];
-      put(i + k * n, s);
+      out.put(i + k * n, more.template add<0>(s, i, k, D));
     }
     MRLANG_UNROLL
     for (int k = 0; Second && k < D; ++k)
@@ -304,7 +336,8 @@ template <int D, bool X, bool V, int N, bool Second = true> struct Lift {
       cx s = {0, 0};
       if constexpr (V)
         s = b * strain(v, n, i, near, k, l);
-      put(i + (D + pair_at(D, k, l)) * n, s);
+      const int at = pair_at(D, k, l);
+      out.put(i + (D + at) * n, more.template add<1>(s, i, at, D));
     }
   }
 };
@@ -473,6 +506,12 @@ template <class Backend> struct Differences {
       v.near(NearAdd<D>{laplacian<D>(x), c(y), real(f)}, grid, n, -1);
     });
   }
+  void curve(void *x, double f, void *out) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      v.near(NearCurve<D>{laplacian<D>(x), c(out), real(f)}, grid, n, -1);
+    });
+  }
   /// `field`: v of a total generalized variation, or null
   template <class Z> void diverge(Z z, void *b, void *field, double f, void *out) const {
     ranked([&](auto d) {
@@ -481,6 +520,16 @@ template <class Backend> struct Differences {
         v.near(Diverge<D, Z, true>{z, c(b), c(field), c(out), real(f)}, grid, n, -1);
       else
         v.near(Diverge<D, Z, false>{z, c(b), nullptr, c(out), real(f)}, grid, n, -1);
+    });
+  }
+  /// The same with nothing beside it.
+  template <class Z> void diverge(Z z, void *field, void *out) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      if (field)
+        v.near(Diverge<D, Z, true, false>{z, nullptr, c(field), c(out), 1}, grid, n, -1);
+      else
+        v.near(Diverge<D, Z, false, false>{z, nullptr, nullptr, c(out), 1}, grid, n, -1);
     });
   }
   /// Every direction of the field once, from the last with `back`; q is free.
@@ -499,34 +548,43 @@ template <class Backend> struct Differences {
             void *out, bool gradient = false) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      auto run = [&](auto has_x, auto has_v, auto count, auto second) {
-        constexpr bool X = has_x, V = has_v, E = second;
-        constexpr int N = count;
-        Lift<D, X, V, N, E> f{};
-        f.x = c(x), f.v = c(field), f.a = real(a), f.b = real(b), f.out = c(out), f.n = n;
-        for (int m = 0; m < N; ++m) { // one alone counts twice, half of it each time
-          f.in[m] = c(in[terms == 1 ? 0 : m]);
-          f.c[m] = real(terms == 1 ? by[0] / 2 : by[m]);
-        }
-        v.near(f, grid, n, -1);
-      };
-      auto parts = [&](auto count) {
-        const std::true_type yes;
-        const std::false_type no;
-        if (gradient)
-          run(yes, no, count, no);
-        else if (x && field)
-          run(yes, yes, count, yes);
-        else if (x)
-          run(yes, no, count, yes);
-        else
-          run(no, yes, count, yes);
-      };
-      if (terms)
-        parts(std::integral_constant<int, 2>{});
-      else
-        parts(std::integral_constant<int, 0>{});
+      if (!terms)
+        return lift<D>(x, field, a, b, Others<0>{}, Whole{c(out)}, gradient);
+      Others<2> more;
+      for (int m = 0; m < 2; ++m) { // one alone counts twice, half of it each time
+        more.in[m] = c(in[terms == 1 ? 0 : m]);
+        more.c[m] = real(terms == 1 ? by[0] / 2 : by[m]);
+      }
+      more.n = n;
+      lift<D>(x, field, a, b, more, Whole{c(out)}, gradient);
     });
+  }
+  /// ... with a z + b w of the directions and of the strains.
+  template <class Z>
+  void lift(void *x, void *field, double a, double b, Z z1, Z z2, typename Z::Array out,
+            bool gradient) const {
+    ranked([&](auto d) {
+      constexpr int D = d;
+      lift<D>(x, field, a, b, Together<Z>{z1, z2}, out, gradient);
+    });
+  }
+  template <int D, class More, class W>
+  void lift(void *x, void *field, double a, double b, More more, W out, bool gradient) const {
+    auto run = [&](auto has_x, auto has_v, auto second) {
+      constexpr bool X = has_x, V = has_v, E = second;
+      v.near(Lift<D, X, V, More, W, E>{c(x), c(field), real(a), real(b), more, out, n}, grid, n,
+             -1);
+    };
+    const std::true_type yes;
+    const std::false_type no;
+    if (gradient)
+      run(yes, no, no);
+    else if (x && field)
+      run(yes, yes, yes);
+    else if (x)
+      run(yes, no, yes);
+    else
+      run(no, yes, yes);
   }
   void drop(void *w, void *out, bool field) const {
     ranked([&](auto d) {

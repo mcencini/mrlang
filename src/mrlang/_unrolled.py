@@ -9,18 +9,20 @@ own (wavelets, low rank, ``mr.Denoiser``); there the gradient may be wrong.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from . import _turns
+from . import _items, _layout, _places, _stream, _turns
 from ._autograd import apart
 from ._batch import Batch, together
-from ._blocks import ProximalBlock, _silent
+from ._blocks import ADMMBlock, FISTABlock, ISTBlock, ProximalBlock, _silent
 from ._denoiser import Denoiser
 from ._keeping import Keeping, current
+from ._solvers import max_eig
 from ._stream import _bytes
 
 __all__ = ["Unrolled"]
@@ -222,6 +224,62 @@ class Unrolled(nn.Module):
         if scans is not None:
             with self._keeping(len(scans)):
                 return _each(self.forward, scans, b, x0)
+        whole = self._whole(normal, b, x0)
+        return self._run(normal, b, x0) if whole is None else whole
+
+    def _with(self, priors, divisor) -> Unrolled:
+        """This network with other ``priors``, those of its blocks one after
+        another, and the largest eigenvalue that is known already."""
+        other, left = copy.copy(self), iter(priors)
+        other._modules = dict(self._modules)
+        blocks = []
+        for block in self.blocks:
+            blocks.append(copy.copy(block))
+            blocks[-1].priors = [next(left) for _ in block.priors]
+            blocks[-1].divisor = divisor
+        other.blocks = nn.ModuleList(blocks)
+        return other
+
+    def _whole(self, normal, b, x0) -> torch.Tensor | None:
+        """The image, from all iterations as the solvers run theirs: on a few places
+        of the readout, or a few frames, after others (``_places.py``), or with the
+        axes in the order that suits the products (``_layout.py``).  None for a
+        gradient, and where an iteration, or a prior, has to see the image as it is."""
+        blocks = list(self.blocks)
+        if not all(type(p) in (ISTBlock, FISTABlock, ADMMBlock) for p in blocks):
+            return None
+        plain = all(p.native and p._separate() and p._spends() for p in blocks)
+        if self.checkpoint or self.detach or not plain:
+            return None
+        if _turns.learns(self, normal, b, x0):
+            return None  # the order alone gains nothing there: the copies cost as much
+        priors = [q for p in blocks for q in p.priors]
+        times = self.iterations * max(getattr(p, "cg_iters", 1) for p in blocks)
+        vectors = 4 + len(blocks[0].priors)
+        parts = _places.plan(normal, priors, b, b.device, times, vectors)
+        laid = None
+        if parts is None:
+            laid = _layout.plan(normal, priors, b, None, times, True)
+            if laid is None:
+                return None
+        with torch.no_grad():
+            divisor = None
+            if any(getattr(p, "eigen", False) for p in blocks):
+                divisor = max_eig(normal, b)
+            if laid is not None:
+                order, priors = laid
+                given = order.normal, order.there(b), order.there(x0)
+                return order.back(self._with(priors, divisor)._run(*given))
+
+            def run(N, c, priors, start, _):
+                few = self._with(priors, divisor)
+                apart = type(parts) is _items.Items  # maybe further
+                return (few.forward if apart else few._run)(N, c, start)
+
+            with _stream.reserve(parts.like, vectors):
+                return parts.solve(run, x0)
+
+    def _run(self, normal, b, x0) -> torch.Tensor:
         with self._keeping():
             state = self.blocks[0].start(normal, b, x0)
             names = _fields(state)
@@ -230,8 +288,9 @@ class Unrolled(nn.Module):
                 # The last step may be less than the others.
                 less = type(self.blocks[-1]).finish is not ProximalBlock.finish
                 state, done, _ = _turns.run(
-                    *(self.block, state, normal, self.iterations - less),
+                    *(self.block, state, normal, self.iterations),
                     theirs=(b, x0),
+                    less=less,
                 )
             for k in range(done, self.iterations):
                 if self.detach:

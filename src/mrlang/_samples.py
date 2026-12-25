@@ -75,9 +75,11 @@ class FewSamples:
 
     #: Up to how many samples a row.  4 CPU cores, 4 coils, 128 to 384 squared:
     #: half the time of a convolution at 2 and 4 samples a row, the same at 16,
-    #: always without a function per image.  A40, 8 coils: 0.6 of the time at 2, the
-    #: same at 4 to 6.
-    MOST = {"cpu": 16, "cuda": 4}
+    #: always without a function per image.  A40, 8 coils: half the time at 2, 0.7 at
+    #: 4, the same at 6 to 8.
+    MOST = {"cpu": 16, "cuda": 6}
+    #: With known coil maps, whose convolution takes the images together.
+    KNOWN = {"cpu": 8, "cuda": 2}
     #: Of a card's block: at most how many columns, and threads (0: by itself).
     BLOCK = (0, 0)
 
@@ -126,7 +128,7 @@ class FewSamples:
     def serves(cls, terms, spatial, device: torch.device, known=False) -> bool:
         """Whether all encodings are plain transforms along few samples, whose
         way the user left open, and the module for it is there.  ``known``:
-        so are the coil maps, whose convolution takes the images together."""
+        so are the coil maps."""
         first, kind = terms[0][1], device.type
         if not hasattr(series_library(kind), f"mrlang_{kind}_few_samples"):
             return False
@@ -146,7 +148,8 @@ class FewSamples:
                 == (first.tolerance, first.psf_tolerance)
             ):
                 return False
-        return math.prod(first.samples) <= cls.MOST[kind] / (1 + known) * spatial[0]
+        most = (cls.KNOWN if known else cls.MOST)[kind]
+        return math.prod(first.samples) <= most * spatial[0]
 
     def problem(self, seen: Seen, there: bool, back: bool, energy: bool) -> _Problem:
         at = {k: v.data_ptr() for k, v in self.tables.items()}

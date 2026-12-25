@@ -15,10 +15,9 @@ from collections.abc import Callable
 
 import torch
 from torch.autograd import forward_ad as fwAD
-from torch.autograd.function import once_differentiable
 
-from . import _native, _stream
-from ._autograd import apart, images_only, learning, plain, recorded
+from . import _native, _stream, _tape
+from ._autograd import Once, apart, images_only, learning, plain, recorded
 
 __all__ = ["nmapg"]
 
@@ -208,7 +207,9 @@ def _implicit(x, normal, b, prior, iters: int) -> torch.Tensor:
 def _inverse(slope, point, normal, w, iters: int, tol: float = 1e-5):
     """``(N + d2g)^-1 w`` by conjugate gradients, for the gradient ``slope`` of ``g`` at
     ``point``.  Its derivative is linear over real numbers only, so the dot products
-    are real.  A network leaves its weights' gradients out here."""
+    are real.  A network leaves its weights' gradients out here.  In a gradient that is
+    a sum of ever smaller terms, no more digits are taken than are asked for."""
+    tol = max(tol, _tape._WITHIN.get())
     with torch.no_grad(), images_only():
 
         def apply(p):
@@ -232,7 +233,7 @@ def _inverse(slope, point, normal, w, iters: int, tol: float = 1e-5):
         return u
 
 
-class _Proximal(torch.autograd.Function):
+class _Proximal(Once):
     """``z``, the minimizer of ``g(z) + |z - v|^2 / (2 step)``, with its gradient by
     ``v``, ``step`` and what ``g`` learns.  It keeps ``z`` alone, in host memory where
     that is a large one of a card, and takes the gradient of ``g`` there again."""
@@ -247,7 +248,6 @@ class _Proximal(torch.autograd.Function):
         return z.view_as(z)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, w):
         z, *learned = ctx.saved_tensors
         if ctx.aside is not None:
@@ -326,7 +326,7 @@ def proximal(prior, v, step, iters: int = 100, tol: float = 1e-4) -> torch.Tenso
 
     if not torch.any(v):
         return v
-    c, weight = 1.0 / float(step), float(plain(prior.weight))
+    c, weight = 1.0 / plain(step), plain(prior.weight)
     bounds = getattr(prior.net, "curvature", None)
     bounds = None if bounds is None else [weight * b for b in bounds()]
     with torch.no_grad():
