@@ -801,12 +801,13 @@ struct Plain {
 
 /* The registers a kernel with a transform may take, for each of its threads: a
  * kernel has as many as its hungriest stage, whichever length it is given.
- * The stage of a factor of 31 would like 127; at 96 five blocks of 128 threads
- * fit a processor, not four, and that stage alone keeps five numbers in memory.
- * Without it 64 are enough for everything (ptxas -v, sm_86), and half as many
- * threads again fit.  cuFFTDx's kernels take 40 to 72. */
+ * The stage of a factor of 31 would like 127.  At 96 one more block of 128 threads
+ * fits a processor, but that stage keeps numbers on the stack: on an A40 a rotation of
+ * 32 x 432 x 496 took 2.48 ms so and takes 2.12, the short transform of a fold 0.243
+ * and 0.222, with the same memory.  Without it 64 are enough for everything
+ * (ptxas -v, sm_86).  cuFFTDx's kernels take 40 to 72. */
 #ifdef __maxnreg__
-#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 96))
+#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 128))
 #else
 #define MRLANG_REGISTERS(L)
 #endif
