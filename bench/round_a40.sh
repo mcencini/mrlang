@@ -2,23 +2,25 @@
 # The benchmark of every merge on Aleatico2 (bench/round.py), started there:
 #
 #   tmux new-session -d -s mrlang-a40-round \
-#     "bash ~/mrlang-a40/rounds/NEW/bench/round_a40.sh NEW [EARLIER]"
+#     "bash ~/mrlang-a40/round/bench/round_a40.sh NEW [EARLIER]"
 #
-# NEW, EARLIER: commits (8 digits) whose code lies in ~/mrlang-a40/rounds/<commit>, each
-# with its COMMIT file.  The cases are those of NEW's own bench/, or of the copy whose
-# script this is.  Results and what is said about them: ~/mrlang-a40/rounds/results/.
-# The lock is taken for a process at a time, 36 of them, some 10 minutes in all.
-R=$HOME/mrlang-a40/rounds OWN=$(cd "$(dirname "$0")" && pwd)
-NEW=$1 EARLIER=$2
+# NEW, EARLIER: folders with a copy of the code and its COMMIT file, below ~/mrlang-a40;
+# they are only read.  The cases are those beside this script, so ~/mrlang-a40/round needs
+# bench/, src/tests/ and tools/ only (1 MB).  Results: ~/mrlang-a40/round/results/.  The
+# lock is taken for a process at a time, 36 of them, some 10 minutes in all.
+A=$HOME/mrlang-a40 OWN=$(cd "$(dirname "$0")" && pwd)
+name() { head -c 8 "$A/$1/COMMIT" | tr -d '[:space:]'; }
+NEW=$(name "$1") || exit 1
+OUT=$OWN/../results
+mkdir -p "$OUT"
 prlimit --core=1:1 --pid $$
-. ~/mrlang-a40/env.sh
+. "$A/env.sh"
 export PYTHONFAULTHANDLER=1 PYTHONDONTWRITEBYTECODE=1
-mkdir -p "$R/results"
-free=$(df --output=avail -BG "$HOME" | tail -n 1 | tr -dc 0-9)
-[ "$free" -ge 8 ] || { echo "only $free GB of disk free"; exit 1; }
 more=()
-[ -s "$R/results/$EARLIER.jsonl" ] && more+=(--against "$R/results/$EARLIER.jsonl")
-[ -d "$R/$EARLIER/src" ] && [ -n "$EARLIER" ] && more+=(--before "$R/$EARLIER/src")
-nice -n 5 python -u "$OWN/round.py" run --lock ~/a40.lock --src "$R/$NEW/src" \
-  --out "$R/results/$NEW.jsonl" "${more[@]}" > "$R/results/$NEW.txt" 2>&1
-echo "# done, exit $?" >> "$R/results/$NEW.txt"
+if [ -n "$2" ]; then
+  more=(--before "$A/$2/src")
+  [ -s "$OUT/$(name "$2").jsonl" ] && more+=(--against "$OUT/$(name "$2").jsonl")
+fi
+nice -n 5 python -u "$OWN/round.py" run --lock ~/a40.lock --src "$A/$1/src" \
+  --out "$OUT/$NEW.jsonl" "${more[@]}" > "$OUT/$NEW.txt" 2>&1
+echo "# done, exit $?" >> "$OUT/$NEW.txt"
