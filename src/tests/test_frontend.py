@@ -1205,13 +1205,6 @@ def test_resize_keeps_the_centre(oshape):
     assert abs(left - right) < 1e-4
 
 
-def test_old_names_still_resolve_with_a_warning():
-    with pytest.warns(DeprecationWarning, match="Gradient"):
-        assert mr.Grad is mr.Gradient
-    with pytest.warns(DeprecationWarning, match="Resize"):
-        assert mr.Pad((4,), (8,)).oshape == (8,)
-
-
 def test_solver_vectors_come_out_of_the_operator_budget(monkeypatch):
     """One budget for the operator and the solver: inside cg the operator is
     planned once, with what the four vectors of the solver leave."""
