@@ -20,7 +20,7 @@ import traceback
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _layout
+from mrlang import _encodings, _layout
 
 #: Off the grid the default tolerance leaves up to so much on grids of a few points.
 DEFAULT, FINE, EXACT = 4e-2, 2e-3, 1e-4
@@ -206,15 +206,32 @@ def draw(seed):
         shape = [v if r.random() < 0.6 else 1 for v in long]
         if kind == "wave":
             shape[-1] = 1
-        keep = r.choice([0.3, 0.7, 1.0])
-        a["mask"] = patterns(lambda: (torch.rand(shape, generator=g) < keep).double())
+        keep = r.choice([0.3, 0.7, 1.0, 1.0])
+        every = [r.choice([1, 2, 3, 4]) for _ in shape] if keep == 1 else [1] * d
+
+        def pattern():
+            p = (torch.rand(shape, generator=g) < keep).double()
+            for i, (v, step) in enumerate(zip(shape, every, strict=True)):
+                along = [v if j == i else 1 for j in range(d)]
+                on = torch.arange(v) % step == r.randrange(step)  # each its own shift
+                p = p * (on if v > 1 else torch.ones(1)).reshape(along)
+            return p
+
+        a["mask"] = patterns(pattern)
         samples = long
     elif kind == "positions":
         p = r.randint(1, d)
         many = math.prod(n[:p])
         shots = r.randint(1, many)
 
+        lattice = r.random() < 0.4
+        step = r.randint(1, 4)
+        shots = len(range(0, many // step)) or 1 if lattice else shots
+
         def places():
+            if lattice:  # every so many places, from one of its own
+                flat = (torch.arange(shots) * step + r.randrange(step)) % many
+                return torch.stack(torch.unravel_index(flat, n[:p]), -1)
             flat = torch.randperm(many, generator=g)[:shots]
             return torch.stack(torch.unravel_index(flat, n[:p]), -1)
 
@@ -255,6 +272,10 @@ def draw(seed):
     at["lines"] = r.choice(["", "", "0", "1"])
     at["places"] = r.choice(["", "", "0", "1", "2"])
     at["threads"] = r.choice([1, 2, 4])
+    # What the cost formulas would choose, chosen here.
+    at["short"] = r.choice(["", "", "0", "1"])
+    at["scattered"] = r.choice([None, None, True, False])
+    at["together"] = r.choice([None, None, True, False])
     return at, a
 
 
@@ -320,11 +341,14 @@ def differences(seed):
 
     threads = torch.get_num_threads()
     env = {"MRLANG_LINES": at["lines"], "MRLANG_PLACES": at["places"]}
+    env["MRLANG_SHORT"] = at["short"]
     old = {k: os.environ.get(k) for k in env}
     memory = contextlib.nullcontext()
     if at["budget"] is not None:
         memory = mr.memory(budget=int(8 * at["budget"] * max(x.numel(), y.numel())))
+    chosen = _layout.SCATTERED, _encodings._ITEMS_TOGETHER
     try:
+        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = at["scattered"], at["together"]
         os.environ.update({k: v for k, v in env.items() if v})
         torch.set_num_threads(at["threads"])
         with memory:
@@ -337,6 +361,7 @@ def differences(seed):
                 "solve": mr.cg(A.N, single[2], lam=lam, iters=ITERS),
             }
     finally:
+        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = chosen
         torch.set_num_threads(threads)
         for k, v in old.items():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -467,7 +492,10 @@ def main():
             where = f"{os.path.basename(at.filename)}:{at.lineno}"
             if isinstance(e, KeyboardInterrupt):
                 raise
-            errors[f"{type(e).__name__} {where} {str(e)[:110]}"].append(seed)
+            what = f"{type(e).__name__} {where} {str(e)[:110]}"
+            if what not in errors:
+                print(what, seed, flush=True)
+            errors[what].append(seed)
             continue
         if not max(off.values()) < close:
             wrong.append(seed)
