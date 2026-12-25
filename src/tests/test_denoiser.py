@@ -303,7 +303,8 @@ def test_noise_levels_and_labels_follow_their_images(home):
 
 def test_frames_and_channels_reach_the_network_whole():
     net = Local(6)
-    D = mr.Denoiser(net, 4, spatial=2, channels=1, frames=True, device="cpu")
+    how = {"spatial": 2, "channels": 1, "frames": True, "batch": 1}
+    D = mr.Denoiser(net, 4, device="cpu", **how)
     with torch.no_grad():
         D(cplx(2, 3, 5, 8, 8, seed=3))  # images, coefficients, frames, y, x
     assert set(net.shapes) == {(1, 6, 5, 4, 4)} and len(net.shapes) == 8
@@ -793,7 +794,8 @@ def test_the_way_is_found_over_many_calls(patches, monkeypatch):
             now[0] += 1.0 + count / 8 if pace.now.graph else 6.0 + count / 8
             pace.stop(None, count)
             left -= count
-    assert not pace.kinds and pace.now.graph
+    # A processor has no graphs, but takes patches together.
+    assert not pace.kinds and pace.now.graph == (D.device.type == "cuda")
     assert pace.now.batch == {1: 1, 3: 2, 27: 4}[patches]
 
 
@@ -806,6 +808,43 @@ class Host(nn.Module):
 
     def forward(self, x):
         return self.net(x) * torch.arange(1.0, 3.0).to(x.device)[:, None, None, None]
+
+
+def test_patches_go_together_on_a_processor(monkeypatch):
+    """As many as pay and stay small, in the gradient too; the numbers are the same."""
+    now, count = [0.0], []
+
+    class Net(Local):
+        def forward(self, x):
+            if not hasattr(x, "fake_mode"):  # read, not run
+                count.append(x.shape[0])
+                now[0] += 1.0 + x.shape[0] / 8
+            return super().forward(x)
+
+    monkeypatch.setattr(_denoiser._Pace, "_clock", staticmethod(lambda _: now[0]))
+    torch.manual_seed(0)
+    net, x = Net(2), cplx(32, 32, 32, seed=1)
+    D, one = (
+        mr.Denoiser(net, 8, device="cpu", dtype=None, batch=b) for b in ("auto", 1)
+    )
+    found = {}
+    for name, denoiser in (("auto", D), ("one", one)):
+        for _ in range(2):  # the gradient takes what the calls before it found
+            y = x.clone().requires_grad_()
+            net.zero_grad()
+            denoiser(y).abs().square().sum().backward()
+        found[name] = y.grad, net.conv.weight.grad.clone()
+        if name == "auto":
+            most = max(count[-4:])
+            assert most > 1 and next(iter(D._pace.values())).now.batch >= most
+    for a, b in zip(found["auto"], found["one"], strict=True):
+        assert rel(a, b) < 1e-5
+    monkeypatch.setattr(_denoiser, "_room", lambda _: 0)
+    tight = mr.Denoiser(net, 8, device="cpu")
+    count.clear()
+    with torch.no_grad():
+        tight(x)
+    assert set(count) == {1}
 
 
 @CUDA

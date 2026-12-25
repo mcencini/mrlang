@@ -631,6 +631,7 @@ def _left_slow(x) -> bool:
         and not torch.is_grad_enabled()
         and not torch.is_autocast_enabled("cpu")
         and torch.backends.mkldnn.is_available()
+        and not hasattr(x, "fake_mode")  # _reading.py: oneDNN takes no array of theirs
     )
 
 

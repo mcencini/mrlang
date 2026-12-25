@@ -647,17 +647,18 @@ takes 8.7 s against 4.7 s forward, because its linear solve starts from zero and
 converge.  `mr.Circulant` does not shorten that solve (this case at 48^3 on the CPU, `rho`
 0.5, largest eigenvalue 44: 1.3e-3 off after 25 steps without it, 1.9e-3 with it).
 
-The other two networks on the same card, Cartesian, 256^3 with 8 GB, one run each. The memory is our peak beside what blocks the card:
+The other two networks on the same card, Cartesian, 256^3 with 8 GB, one run each. The memory is our peak beside what blocks the card (b5dd381: one step
+only, with what is set up once):
 
-| 8 GB | a111cdd, s | MiB | b5dd381, s | MiB |
-|---|---|---|---|---|
-| unrolled, WCRR | 89.9 | 7752 | 59.8 | 7266 |
-| unrolled, DRUNet | out of memory | | 222.3 | 7266 |
-| deep equilibrium, WCRR | out of memory | | 67.9 | 7710 |
+| 8 GB | a111cdd, s | MiB | b5dd381, s | MiB | 6985dee, s | MiB |
+|---|---|---|---|---|---|---|
+| unrolled, WCRR | 89.9 | 7752 | 59.8 | 7266 | 46.2 | 6624 |
+| unrolled, DRUNet | out of memory | | 222.3 | 7266 | 98.7 | 7830 |
+| deep equilibrium, WCRR | out of memory | | 67.9 | 7710 | 38.9 | 6624 |
 
-DRUNet spends 178 s of its 222 in the denoiser's gradient, 29 ms a patch against 4.2 ms
-forward: one patch goes at a time there. Several go together since e0089a8, not timed on
-the card yet.
+DRUNet spent 178 s of its 222 in the denoiser's gradient, one patch at a time; several go
+together since e0089a8, 69 s. Of WCRR's 46 s, 19 are the linear solves of its gradient and
+14 the gradient of its weights.
 
 The rule for the headroom, which was a share of what each plan finds free and is one of
 the whole card now (`runtime/common/budget.h`), was compared at a0db4e4, 8 GB, one run
@@ -681,7 +682,8 @@ Deep equilibrium took 14.7 s in the Cartesian case before. The recorded step goe
 the residual that the last one left, to a tolerance. Since 1b5b1ae its solve, which takes
 a few places of the readout at a time, was not told how large that residual is, so it
 always did all 200 steps it may take (`solve_apart` in runtime/parts.h; layer forward 19.2
-s in place of 4.0). On the CPU, 48^3: 6.8 s, repaired 0.5.
+s in place of 4.0). On the CPU, 48^3: 6.8 s, repaired 0.5. On the card, 6985dee: 14.4 s, of
+which 3.6 are the solves forward; radial 75.5 s / 7322 MiB.
 
 On the CPU, what a network frees stays with the C library, which cannot return a piece
 while others above it are in use, and large arrays never come from there: 0.8 GB after
