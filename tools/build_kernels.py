@@ -354,6 +354,12 @@ def catalog() -> list[mr.LinearOperator]:
                             ops.append(C.H @ N @ C)
                     if maps is not None:
                         ops.append(Cb.H @ N @ Cb)
+    # Readouts sampled on the gradient's ramps (RampResampling): a real matrix
+    # along them, between the phases of an even support.
+    M = mr.Mix(r(3, 2), (2, 2), axis=1)
+    add(M)
+    add(mr.Diagonal(c(3), (2, 3)) @ M @ mr.Diagonal(c(2), (2, 2)))
+
     # A set's ramps alone, so that a product the catalog does not hold whole
     # (two Toeplitz operators in a row) still runs, factor by factor.
     from mrlang._nufft import _Ramp
