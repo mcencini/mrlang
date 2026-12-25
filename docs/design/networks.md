@@ -597,9 +597,10 @@ network and step.
   Fixed batches of 1, 2, 4, 8 and 16 patches: 42.7, 28.7, 19.2, 15.2 and 14.1 s.
 - 32x432x496 takes 7.2 s and 3086 MiB where it took 6.6 s and 3390 (three pairs of
   runs, the same each time). The difference is the denoiser's forward pass, 0.65 to
-  1.05 s. The likely cause is that `_room` lets the denoiser take less now that the
-  program holds less, so it runs 8 patches at a time in place of 16. We kept the
-  memory.
+  1.05 s. The cause: `_room` lets the denoiser take less now that the
+  program holds less, so it runs 8 patches at a time in place of 16, and from a graph
+  that is recorded anew in every call ("Where the time of a step goes on a card"). At
+  6985dee: 5.7 s, with 8 patches asked for 5.6 s, with 16 5.1 s.
 - **256^3 radial on 8 GB** trains, at 33 s a step in place of 26: the Toeplitz function
   then waits on the host. With a free card 5866 MiB are held before the step: 2560 the
   function, 1024 `b` and the image, about 1020 the scratch of the line kernels, 513 free
@@ -725,6 +726,34 @@ their gradients are most, UNet unrolled 174 and 108, UNet as deep equilibrium 99
 
 The Cartesian solve's peak is that of its normal operator, which holds several coils at
 once; there the operator's own plan decides.
+
+### Where the time of a step goes on a card
+
+`bench_whole.py profile=1`, A40, 6985dee, rank 4, 6 coils, coil kernels of 24, 4
+iterations, one run each; the share of the time, by the kernels PyTorch's profiler sees:
+
+| | a step, s | encodings, solves, patches | convolutions | rest of the network, norms | card idle |
+|---|---|---|---|---|---|
+| UNet, 32x432x496 | 5.7 | 50 % | 22 % | 14 % | 13 % |
+| the same with 8 GB | 5.8 | 48 % | 21 % | 13 % | 16 % |
+| UNet, 256^3 | 12.7 | 50 % | 22 % | 13 % | 14 % |
+| the same with 8 GB | 12.7 | 49 % | 21 % | 13 % | 15 % |
+| DRUNet, 32x432x496 | 45.2 | 6 % | 78 % | 12 % | 3 % |
+| plug-and-play, UNet, 32x432x496, any memory | 2.2 | 80 % | 12 % | 2 % | 5 % |
+| plug-and-play, UNet, 256^3, 8 GB | 4.8 | 73 % | 12 % | 10 % | 5 % |
+
+8 GB cost no time that can be told from one run to the next. Two things came out of it:
+
+- **DRUNet changed the order of the axes back and forth**, 8.9 of 44 s (`nchwToNhwc` and
+  back, inside cuDNN). Its first layer joins the image and a map of the noise level,
+  PyTorch gives up channels last where one part is not, and no convolution after it had
+  it. Parts that are joined are now brought into one order (`_networks._alike`, for any
+  network). On the CPU, 64^3 in patches of 32, four together, bfloat16: a gradient 6.2
+  to about 4.6 s. To be timed on the card.
+- **CUDA graphs too large to stay were recorded anew in every call**, and the choice did
+  not count that. At 32x432x496 eight patches from a graph took 1.04 s forward in three
+  calls, eight without one 0.78 s, with 560 MiB less at the peak; sixteen 0.66 s, 0.5 GB
+  more. The time to record counts now (`over_a_call` in runtime/common/patches.h).
 
 ## Inside `torch.compile`
 

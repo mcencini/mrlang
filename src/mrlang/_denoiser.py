@@ -672,7 +672,7 @@ class Denoiser(nn.Module):
             limit = self._limit.get(shape, _UNLIMITED)
             budget, room = _stream.budget(self.device), _room(self.device)
             each = self._each(shape, False), self._each(shape, True)
-            return _Load(*each, patches, pace.long, limit, budget, room)
+            return _Load(*each, patches, pace.long, limit, budget, room, pace.recording)
 
         # What a pass takes now is there already, in this count.
         pace.load = load
@@ -1286,6 +1286,7 @@ class _Load(NamedTuple):
     limit: int = _UNLIMITED  # patches a pass, after one that did not fit
     budget: int = 1 << 62  # bytes that may be planned with
     room: int = 256 << 20  # bytes that need no asking
+    recording: float = 0.0  # seconds that the graph just timed took to record
 
 
 #: Changes of a way by their numbers in patches.h (``Change``).
@@ -1304,7 +1305,7 @@ class _Pace:
         self.kinds = list(kinds)
         self.now = self.best = _Way(last=last)
         self.rate = None  # patches per second, the best way
-        self.long, self.load = False, _Load
+        self.long, self.load, self.recording = False, _Load, 0.0
         self.passes, self._times, self._since, self._made = 0, [], 0.0, 0
 
     # Only the clock touches the card, and only until the best way is known.
@@ -1322,8 +1323,10 @@ class _Pace:
         """After a pass: true if the next is to be run in another way."""
         if not self.kinds:
             return False
-        if isinstance(net, _Graphed) and net.failed:
-            return self._judge(0.0)
+        if isinstance(net, _Graphed):
+            self.recording = net.took
+            if net.failed:
+                return self._judge(0.0)
         if patches != self.now.batch:
             # The last ones of a call, or too little memory.
             self.passes = 0 if self.long else self.passes
@@ -1364,6 +1367,7 @@ class _Graphed:
         None: any, the second time."""
         self.net, self.seen = net, {}
         self.size, self.failed = size, False
+        self.took = 0.0  # seconds to record one, in which the card waits
 
     def __call__(self, *inputs, **keywords):
         given = [*inputs, *keywords.values()]
@@ -1390,6 +1394,7 @@ class _Graphed:
     def _record(self, given, count: int, keywords):
         """Some networks cannot be: those that copy from the host, or whose next step
         depends on a value."""
+        start = time.perf_counter()
         held = [t.clone() for t in given]
         stream = torch.cuda.current_stream(held[0].device)
         try:
@@ -1403,6 +1408,7 @@ class _Graphed:
                 raise
             self.failed = True
             return None
+        self.took = time.perf_counter() - start
         return graph, held, out
 
 

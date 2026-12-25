@@ -713,13 +713,21 @@ def test_what_the_denoiser_may_take_grows_with_the_program(monkeypatch):
 
 
 def tuned(
-    speed, kinds=("last", "graph", "batch"), each=1, last=1.0, room=256, limit=16
+    speed,
+    kinds=("last", "graph", "batch"),
+    each=1,
+    last=1.0,
+    room=256,
+    limit=16,
+    patches=1000,
+    recording=0.0,
 ):
     """What the denoiser settles for, where ``speed(way)`` is what it would measure.
     In MiB, a patch takes ``each``, ``last`` times that with the channels last."""
     pace, tried = _denoiser._Pace(kinds), []
     sizes = int(each * 2**20), int(each * last * 2**20)
-    load = _denoiser._Load(*sizes, patches=1000, limit=limit, room=room << 20)
+    how = {"patches": patches, "recording": recording}
+    load = _denoiser._Load(*sizes, limit=limit, room=room << 20, **how)
     pace.load = lambda: load
     while pace.kinds:
         tried.append(pace.now)
@@ -778,6 +786,24 @@ def test_low_memory_comes_first():
     assert tuned(lambda w: w.batch**0.35, room=3000, **large)[0] == Way(batch=4)
 
 
+def test_what_a_graph_costs_to_record_counts():
+    """One that is too large to stay is made again in every call.  Patches of 32 of a
+    32x432x496 volume on an A40, about: 224 a call, 40 MiB each."""
+    Way = _denoiser._Way
+    kinds = "graph", "batch", "plain"
+    ms = lambda w: max(1.1 * w.batch + 0.5, 0 if w.graph else 7)  # noqa: E731
+    speed = lambda w: 1e3 * w.batch / ms(w)  # noqa: E731
+    how = {"each": 40, "room": 450, "patches": 224}
+    assert tuned(speed, kinds, **how)[0] == Way(4, graph=True)
+    way, tried = tuned(speed, kinds, recording=0.09, **how)
+    assert way == Way(8)
+    # Not by way of two patches launched one by one, slower than one from a graph.
+    assert Way(2) not in tried
+    # A small one is recorded once and for all.
+    how |= {"each": 5, "room": 256}
+    assert tuned(speed, kinds, recording=0.09, **how)[0].graph
+
+
 @pytest.mark.parametrize("patches", [1, 3, 27])
 def test_the_way_is_found_over_many_calls(patches, monkeypatch):
     """Also where a call is a single pass, as for one slice."""
@@ -808,6 +834,26 @@ class Host(nn.Module):
 
     def forward(self, x):
         return self.net(x) * torch.arange(1.0, 3.0).to(x.device)[:, None, None, None]
+
+
+@pytest.mark.parametrize("net", [lambda: mr.nets.DRUNet(2, (8, 16)), lambda: mr.nets.UNet(2)])  # fmt: skip # noqa: E501
+@pytest.mark.parametrize("device", DEVICES)
+def test_no_part_of_a_network_changes_the_order_of_the_axes(net, device):
+    """What is joined to the features may lie otherwise, as a map of the noise."""
+    net, seen = net().to(device), []
+
+    def look(_module, given):
+        last = torch.channels_last_3d
+        seen.append(given[0].is_contiguous(memory_format=last))
+
+    for m in net.modules():
+        if isinstance(m, nn.Conv3d | nn.ConvTranspose3d):
+            m.register_forward_pre_hook(look)
+    D = mr.Denoiser(net, 16, device=device, dtype=torch.bfloat16, channels_last=True)
+    x = cplx(16, 16, 16, seed=1).to(device).requires_grad_()
+    given = (x, 0.05) if isinstance(net, mr.nets.DRUNet) else (x,)
+    D(*given).abs().sum().backward()
+    assert seen and all(seen)
 
 
 def test_patches_go_together_on_a_processor(monkeypatch):

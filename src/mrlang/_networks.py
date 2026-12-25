@@ -552,6 +552,20 @@ def _takes(x) -> bool:
 _CONVOLUTIONS = (F.conv2d, F.conv3d, F.conv_transpose2d, F.conv_transpose3d)
 
 
+_JOINS = (torch.cat, torch.concat, torch.concatenate)
+
+
+def _alike(parts):
+    """What a network joins, in one order of the axes.  PyTorch gives up channels last
+    if one part is not, such as the map of the noise level beside the image in a
+    DRUNet, and every convolution after it then brings its input into that order and
+    its output back: a fifth of the time of a training step on an A40."""
+    if not all(_is_plain(t) for t in parts) or not any(map(_channels_last, parts)):
+        return parts
+    layout = torch.channels_last if parts[0].dim() == 4 else torch.channels_last_3d
+    return [t.contiguous(memory_format=layout) for t in parts]
+
+
 class _Fused(TorchFunctionMode):
     """Turns the norms of a network into pending ones; see ``fused``."""
 
@@ -579,6 +593,8 @@ class _Fused(TorchFunctionMode):
                     return _Pending(x, torch.float32)
         if _Lean.now is not None and func in _CONVOLUTIONS and len(args) > 1:
             args = (x, _Lean.now.cast(args[1]), *args[2:])
+        if func in _JOINS and isinstance(x, tuple | list):
+            args = (_alike(x), *args[1:])
         if func is F.conv3d and _left_slow(x):
             return _conv3d(func, *args, **kwargs)
         if func is F.scaled_dot_product_attention:
