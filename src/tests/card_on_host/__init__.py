@@ -16,6 +16,8 @@ import time
 HERE = pathlib.Path(__file__).parent
 RUNTIME = HERE.parents[2] / "runtime"
 COMPILER = shutil.which("g++")
+#: The one that can call a function at every load and store.
+COUNTING = shutil.which("clang++") or shutil.which("clang++-18")
 
 
 def build(name: str, out: pathlib.Path):
@@ -87,15 +89,18 @@ def _user() -> str:
     return str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
 
 
-def lines(out: pathlib.Path, *units: pathlib.Path) -> ctypes.CDLL:
+def lines(
+    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False
+) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
-    the ``units`` of ``mri-emit-lines``, a block's threads as threads."""
+    the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
+    with clang, every load and store of the card's memory added up (count.cpp)."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
     shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
     for file in (*(RUNTIME / "cuda" / "lines").glob("*.*"), *units):
         text = re.sub(
-            r"(\w+_kernel<[^;<>]*>)<<<(.*?)>>>\((.*?)\);",
+            r"(\w+_kernel(?:<[^;<>]*>)?)<<<(.*?)>>>\((.*?)\);",
             r"launch_grid(\2, [&] { \1(\3); });",
             file.read_text(),
             flags=re.S,
@@ -110,10 +115,20 @@ def lines(out: pathlib.Path, *units: pathlib.Path) -> ctypes.CDLL:
     sources = [
         folder / "support.cu",
         folder / "blocks.cu",
+        folder / "fold.cu",
         folder / "wavelet.cu",
         *(folder / u.name for u in units),
     ]
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
     how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
-    subprocess.run([COMPILER, *how, "-x", "c++", *sources, "-o", built], check=True)
+    how += [f"-D{name}" for name in define]
+    compiler = COMPILER
+    if counted:
+        compiler = COUNTING
+        counter = out / "count.o"
+        plain = [compiler, "-std=c++20", "-O2", "-fPIC", "-c", HERE / "count.cpp"]
+        subprocess.run([*plain, "-o", counter], check=True)
+        how += ["-DMRLANG_COUNTED", counter]
+        how.append("-fsanitize-coverage=func,trace-loads,trace-stores")
+    subprocess.run([compiler, *how, "-x", "c++", *sources, "-o", built], check=True)
     return ctypes.CDLL(str(built))

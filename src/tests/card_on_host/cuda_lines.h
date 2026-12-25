@@ -67,13 +67,23 @@ inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {  // 8.6, 
            : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
   return cudaSuccess;
 }
-inline cudaError_t cudaMalloc(void **at, size_t n) { return *at = std::malloc(n), cudaSuccess; }
+#ifdef MRLANG_COUNTED // count.cpp
+extern "C" int count_array(const void *at, size_t bytes);
+extern "C" void count_set(const void *at, size_t bytes);
+#else
+inline int count_array(const void *, size_t) { return -1; }
+inline void count_set(const void *, size_t) {}
+#endif
+inline cudaError_t cudaMalloc(void **at, size_t n) {
+  *at = std::malloc(n);
+  return count_array(*at, n), cudaSuccess;
+}
 inline cudaError_t cudaFree(void *at) { return std::free(at), cudaSuccess; }
 inline cudaError_t cudaMemcpy(void *to, const void *from, size_t n, int) {
   return std::memcpy(to, from, n), cudaSuccess;
 }
 inline cudaError_t cudaMemset(void *to, int value, size_t n) {
-  return std::memset(to, value, n), cudaSuccess;
+  return std::memset(to, value, n), count_set(to, n), cudaSuccess;
 }
 #define cudaMemsetAsync(to, value, n, stream) cudaMemset(to, value, n)
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }

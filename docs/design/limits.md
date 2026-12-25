@@ -31,21 +31,21 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | `A.N`, iGROG, rank 4, 256^3, 6 coils | 36.4 | 82.7 | 103.0 | 2.8 | 1.25 | 3560 card | 2886 |
 | `A.N`, EPI 32 x 432 x 496, 4 x 2, 12 coils | 1.8 | 3.9 | 4.26 | 2.3 | 1.10 | 56 | 52 |
 | CG iteration, Cartesian lines, 256^3, 8 coils | 6.1 | 20.9 | 30.5 | 5.0 | 1.46 | 320 | 128 |
-| CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils | 32.5 | 45.1 | 69.6 | 2.1 | 1.54 | 736 | 256 |
+| CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils | 12.6 | 45.1 | 69.6 | 5.5 | 1.54 | 736 | 256 |
 | FISTA iteration, wavelets in the plane, Cartesian lines, 256^3, 8 coils | 5.2 | 19.9 | 31.3 | 6.0 | 1.57 | 322 | 128 |
-| ADMM iteration, total variation, 10 CG steps, 192^3, 8 coils | 26.8 | 88.9 | 155 | 5.8 | 1.74 | 324 | 297 |
+| ADMM iteration, total variation, 10 CG steps, 192^3, 8 coils | 26.8 | 88.9 | 109 | 4.1 | 1.23 | 312 | 297 |
 | Wavelet FISTA step without an encoding, 4 x 256^3 | 3.9 | | 16.0 | 4.1 | | 1604 | 1024 |
 | Low-rank step, one grid of 8^3, 4 x 256^3 | 1.9 | | 5.1 | 2.6 | | 0 | 0 |
 | Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 36.0 | 19 | | 154 | 0 |
-| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (estimate) | 230 | 900 | 1900 | 8.3 | 2.1 | 760 | |
+| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (estimate) | 230 | 900 | 1330 | 5.8 | 1.5 | 922 | |
 
 Peaks are beside the data, or of the whole card where it says so ("card", with some 330 MiB
 of the process itself); the least is counted in the same way. For each timing's commit see the script.
 
 Two cases can only be estimated:
 
-- **The Bloch fit**, 192^3, six Newton steps with `mr.Voxelwise`: 212 s, 4905 MiB. At 1.9 s a
-  product that is about 110 products, so at least some 25 s. The number of products was not
+- **The Bloch fit**, 192^3, six Newton steps with `mr.Voxelwise`: 160 s, 5067 MiB. At 1.3 s a
+  product that is about 120 products, so at least some 25 s. The number of products was not
   recorded; the simulation itself is left out (under 0.1 s a step, by a rough count of its arithmetic).
 - **A training step with DRUNet**, 32 x 432 x 496, rank 4: 38.8 s, 4340 MiB. Here arithmetic is the
   limit. Convolutions were 78 % of an earlier step of 45.2 s and ran at half of what the data
@@ -80,12 +80,13 @@ Two cases can only be estimated:
    there too: a plane with 8 maps and 4 vectors is 6 MiB, just the cache, and 2 MiB
    with coil kernels. The CPU already works this way (`_places.py`). It covers 2-D
    multislice, cine, 3-D Cartesian, stacks and the solves inside ADMM. It takes a kernel
-   of its own, see below.
+   of its own, see below. The first ones (bench/plane_in_cache, not yet in the libraries) took
+   10.9 ms for 256 slices of 256^2 with 8 coils, where the shipped kernels take 19.2.
 2. **Volumes, radial and iGROG: 2 to 3 times**, nearly all of it trips. The kernels reach 77 to 87 % of
    the memory's speed, so tuning them further brings a quarter at most. Taking y and x in
    one trip through the cache (three trips in all) would bring about twice the speed.
-3. **Fits with few samples an image: 8 times.** About 2 times is speed that today's passes do not
-   reach and nobody has looked for; the rest is trips. By count, profile it first.
+3. **Fits with few samples an image: 6 times.** Of this 1.5 times is speed that today's passes do
+   not reach; the rest is trips.
 4. **All-block low rank: 19 times on paper**, 36 ms beside an encoding of 100 and more. Worth a look
    at the sums (`k_sums`) only where it is the prior in use.
 
@@ -95,6 +96,38 @@ Two cases can only be estimated:
 - **One-grid low rank** (5 ms) and **wavelets** (16 ms for four volumes): small beside any encoding.
 - **Convolutions of large networks**: NVIDIA's.
 - **Tuning kernels of volumes by blocks and registers**: a quarter at most is left.
+
+## Before asking for time on the A40
+
+Two checks find most slow kernels on any processor.
+
+`bench/traffic.py` counts the bytes a voxel that a product moves through the slow memory. It
+asks the planner for the calls and the coils in each, as on an A40, and runs the generated
+kernel on this processor with every load and store counted. In 7 minutes for 9 products
+(`python bench/traffic.py epi` runs one):
+
+| bytes a voxel | slow memory | cache | least | ms at full speed | measured, ms |
+|---|---|---|---|---|---|
+| random points, 256^3, 8 coils | 872 | 80 | 404 | 26.9 | 32.6 (callbacks) |
+| radial, 256^3, 4 coils | 1000 | 160 | 352 | 31.2 | 33.4 |
+| radial, rank 4, 192^3, 4 coils | 1096 | 160 | 328 | 57.5 | 67.6 |
+| EPI 32 x 432 x 496, 12 coils | 304 | 103 | 113 | 4.0 | 4.26 |
+
+`--passes` shows each launch, `--check` fails where a product moves more than
+`bench/traffic.jsonl` has, or where one call with all coils would move less than the calls that
+were planned. The second was a real fault: 8 calls of one coil for Cartesian lines.
+
+`tools/machine_code.py` compiles units for the A40 (nvcc, no card) and counts what became of
+them: loads through the stack or of an unknown memory, up to 8 times slower, and arithmetic that
+the compiler deleted (`--against REF`). Units come from `bench/traffic.py --units DIR`:
+
+    PYTHONPATH=src python bench/traffic.py radial --units units --check
+    PYTHONPATH=src NVCC=nvcc python tools/machine_code.py units/*.cu --against main
+
+Neither sees time. Cache lines of which only a part is used, waiting for the memory once a term
+in place of once for many, and too few threads for want of registers cost time at equal bytes;
+two ramp kernels were ranked wrongly by their bytes alone. So a count that is too high rules a kernel out, and
+one that is right only makes it worth a run.
 
 ## A few planes at a time with today's kernels
 
