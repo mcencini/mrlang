@@ -349,10 +349,11 @@ class Voxelwise:
     stops ``fista`` while T2, and T1 where it is short, still move; this gets
     closer to the solution of the same problem.  Where the model fits the data
     that is closer to the truth.  Where it does not, stopping early hides it: in
-    BART's scan of the NIST phantom the tube with a T1 of 196 ms reads 220 ms by
-    ``fista`` and 159 ms by this.  3000 more steps of ``fista`` make the objective
-    0.5 % smaller and lead it to 156 ms, too; on data simulated from known maps
-    of the same phantom this finds them.  Leave it out to compare with BART.
+    BART's scan of the NIST phantom the tube whose T1 is 310 +- 6 ms reads 293 ms
+    by ``fista`` and 274 ms by this, that of 139 +- 21 ms 211 and 142 ms.  3000
+    more steps of ``fista`` make the objective 0.5 % smaller and lead it to 288
+    and 133 ms.  From data simulated from known maps of the same phantom this finds
+    such T1 within 9 %.  Leave it out to compare with BART.
 
     More ``iters`` are not always better: from a start far away they can follow
     the first, wrong linear steps too far and end at a T1 without bounds.
