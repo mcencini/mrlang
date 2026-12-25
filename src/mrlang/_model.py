@@ -474,15 +474,17 @@ class _Problem:
             self._b = self.y if self.E is None else self.E.H(self.y)
         return self._b
 
-    def step(self, x: torch.Tensor, whole: bool = False):
+    def step(self, x: torch.Tensor, whole: bool = False, about: bool = False):
         """``J^H (y - F(x))``, ``J^H J`` and ``J``.  A series with an encoding
         per image is taken an image at a time, and ``J`` is then None, unless
-        the ``whole`` of it is asked for."""
-        done = None if whole or self.framed is None else self.framed.step(x)
+        the ``whole`` of it is asked for.  ``about``: the first plus ``J^H J x``, the
+        right-hand side for the next ``x`` itself."""
+        done = None if whole or self.framed is None else self.framed.step(x, about)
         if done is not None:
             return *done, None
         _, Ns, J = self.at(x)
-        return J.H(self.b - Ns), self.normal(J), J
+        gradient, normal = J.H(self.b - Ns), self.normal(J)
+        return gradient.add_(normal(x)) if about else gradient, normal, J
 
     def at(self, x: torch.Tensor):
         """The signal (or its images), what the encoding's normal operator
@@ -562,7 +564,10 @@ def _room(b: torch.Tensor, x0: torch.Tensor, vectors: int):
     return _stream.reserve(b, 3 + vectors * x0.numel() / max(1, b.numel()))
 
 
-PRODUCTS = 10  # with J^H J, for its largest eigenvalue
+#: With J^H J, for its largest eigenvalue: that of a model with unknown coils stands
+#: apart, and these find it within 0.2 % in every Newton step of BART's examples and of
+#: volumes.  Five can be 13 % below.
+PRODUCTS = 6
 
 
 class IRGNMBlock(torch.nn.Module):
@@ -699,15 +704,14 @@ class IRGNMBlock(torch.nn.Module):
         alpha = self.weight(state.k)
         voxelwise = isinstance(self.precond, Voxelwise)
         whole = self.precond is not None and not voxelwise
-        gradient, normal, J = problem.step(x, whole)
+        gradient, normal, J = problem.step(x, whole, self.prior is not None)
         # On the device only for a derivative: a number costs no transfer.
         scale = alpha.to(x.device) if alpha.requires_grad else float(alpha)
         if self.prior is not None:
-            b = gradient.add_(normal(x))
             if voxelwise:
-                new = self._split(b, normal, x, state.k, recorded)
+                new = self._split(gradient, normal, x, state.k, recorded)
             else:
-                new = self._with_prior(b, normal, x, state.k, recorded)
+                new = self._with_prior(gradient, normal, x, state.k, recorded)
         elif self.inner is None:
             rhs = gradient - scale * (x - xref)
             M = around(self.precond, J, float(alpha.detach()))
