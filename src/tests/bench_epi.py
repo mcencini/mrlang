@@ -136,7 +136,7 @@ def way(name, case, coils, device, repeats):
 
         A = mr.Sense(maps, mask=mask[:, :, :1].to(device).float())
         out = timed(lambda: A.N(image), device, repeats)
-        out["plan"] = str(A.N.plan())[:200]
+        out["plan"] = str(A.N.plan(device.type))
         return out
     if name in ("unfold", "bartorch-unfold"):  # one solve, exact on the pattern
         if case in MULTIBAND:
