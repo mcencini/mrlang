@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <numeric>
 
+#include "../adam.h"
 #include "../layers.h"
 #include "../smooth.h"
 
@@ -53,7 +54,7 @@ __device__ void keep(double *parts, double *shared, double mine) {
 }
 
 #define EACH(i, n)                                                                                 \
-  for (int64_t i = threadIdx.x + int64_t(WIDTH) * blockIdx.x; i < n;                                \
+  for (int64_t i = threadIdx.x + int64_t(WIDTH) * blockIdx.x; i < n;                               \
        i += int64_t(WIDTH) * gridDim.x)
 
 template <int N> struct Slots {
@@ -84,8 +85,8 @@ __global__ void k_pass(P pass, int64_t n, double *scalars, Slots<P::In> in, Slot
 
 #define JOINT(o, l)                                                                                \
   for (int64_t a_ = 0; a_ < (l).joint[0]; ++a_)                                                    \
-    for (int64_t b_ = 0, o; b_ < (l).joint[1] &&                                                   \
-                            (o = a_ * (l).joint_stride[0] + b_ * (l).joint_stride[1], true);       \
+    for (int64_t b_ = 0, o;                                                                        \
+         b_ < (l).joint[1] && (o = a_ * (l).joint_stride[0] + b_ * (l).joint_stride[1], true);     \
          ++b_)
 
 __device__ __forceinline__ int64_t place(const Layout &l, int64_t i) {
@@ -105,8 +106,7 @@ __global__ void k_shrink(cx *z, real t, Layout l) {
 }
 
 /// See Cpu::shrink.
-template <class W>
-__global__ void k_shrink_split(W w, cx *z, cx *u, real k, real t, Layout l) {
+template <class W> __global__ void k_shrink_split(W w, cx *z, cx *u, real k, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   cx *const to = u ? u : z;
   EACH(i, n) {
@@ -140,8 +140,7 @@ template <class F, class W> __global__ void k_shrunk(F f, W w, real t, Layout l)
 }
 
 /// See Cpu::leaning.
-template <class F, class W>
-__global__ void k_leaning(F f, W w, const cx *p, real t, Layout l) {
+template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
@@ -219,6 +218,85 @@ __global__ void k_roll(const cx *in, cx *out, Turn r, int64_t n) {
   }
 }
 
+/// See Cpu::halved: a block of threads takes one run after the other.
+template <bool Fit>
+__global__ void k_adam_halved(Complex<float> *x, Stored m, Stored v, Gradients<float, Fit> slope,
+                              Moments<float> by, Rounding round, int64_t n) {
+  static_assert(Stored::RUN == WIDTH);
+  __shared__ int32_t shared[2][WIDTH];
+  const int me = threadIdx.x;
+  for (int64_t k = blockIdx.x; k < Stored::runs(n); k += gridDim.x) {
+    const int64_t i = k * WIDTH + me;
+    const float um = m.units[k], uv = v.units[k];
+    float a[2] = {}, r[2] = {};
+    __syncthreads(); // before one of them writes the units
+    if (i < n) {
+      const Half hm = m.p[i], hv = v.p[i];
+      const float olds[2] = {um * widen(hm.x), um * widen(hm.y)};
+      const float roots[2] = {uv * widen(hv.x), uv * widen(hv.y)};
+      const Complex<float> at = x[i];
+      float to[2] = {at.x, at.y};
+      for (int c = 0; c < 2; ++c) {
+        const float g = slope(2 * i + c, to[c]);
+        a[c] = by.first(olds[c], g);
+        r[c] = sqrtf(by.second(roots[c] * roots[c], g * g));
+        to[c] = by.moved(to[c], a[c], r[c]);
+        r[c] = round.root(r[c], 2 * i + c);
+      }
+      x[i] = {to[0], to[1]};
+    }
+    shared[0][me] = size_of(Complex<float>{a[0], a[1]});
+    shared[1][me] = size_of(Complex<float>{r[0], r[1]});
+    for (int half = WIDTH / 2; half > 0; half /= 2) {
+      __syncthreads();
+      if (me < half)
+        for (int c = 0; c < 2; ++c)
+          if (shared[c][me + half] > shared[c][me])
+            shared[c][me] = shared[c][me + half];
+    }
+    __syncthreads();
+    const float tm = unit_of(shared[0][0]), tv = unit_of(shared[1][0]);
+    const float pm = 1 / tm, pv = 1 / tv;
+    __syncthreads();
+    if (me == 0)
+      m.units[k] = tm, v.units[k] = tv;
+    if (i < n) {
+      m.p[i] = {narrow(pm * a[0]), narrow(pm * a[1])};
+      v.p[i] = {Rounding::kept(pv * r[0]), Rounding::kept(pv * r[1])};
+    }
+  }
+}
+
+/// See Cpu::tied.
+template <class T, int C, bool Fit> __global__ void k_tied(Tied<T, C, Fit> p) {
+  const Layout &l = p.at;
+  const int64_t n = l.kept[0] * l.kept[1];
+  EACH(i, n) {
+    const int64_t at = place(l, i);
+    T sum = 0;
+    JOINT(o, l)
+    for (int c = 0; c < C; ++c) {
+      const int64_t j = (at + o) * C + c;
+      const T g = p.slope(j, p.x[j]);
+      sum += g * g;
+    }
+    const T v = p.by.second(p.v[i], sum), root = sqrt(v);
+    p.v[i] = v;
+    sum = 0;
+    JOINT(o, l)
+    for (int c = 0; c < C; ++c) {
+      const int64_t j = (at + o) * C + c;
+      const T m = p.by.first(p.m[j], p.slope(j, p.x[j])), y = p.by.moved(p.x[j], m, root);
+      p.m[j] = m, p.x[j] = y;
+      sum += y * y;
+    }
+    const T f = p.within(sum);
+    JOINT(o, l)
+    for (int c = 0; c < C; ++c)
+      p.x[(at + o) * C + c] *= f;
+  }
+}
+
 /// Transfers of scalars to the host so far: each one makes the card wait.
 int64_t reads = 0;
 
@@ -264,6 +342,24 @@ struct Cuda : Passes<Cuda> {
     std::copy(in.begin(), in.end(), from.at);
     std::copy(out.begin(), out.end(), to.at);
     k_pass<P><<<blocks(n), WIDTH, 0, stream>>>(pass, n, scalars, from, to, add);
+  }
+
+  // --- Adam (adam.h) -----------------------------------------------------------------------
+
+  template <class P> void numbers(P pass, int64_t n) { run(pass, n, {}, {}, false); }
+  template <bool Fit>
+  void halved(float *x, void *m, void *v, Gradients<float, Fit> slope, const Moments<float> &by,
+              Rounding round, int64_t n) {
+    k_adam_halved<Fit><<<blocks(n), WIDTH, 0, stream>>>(
+        reinterpret_cast<Complex<float> *>(x), Stored(m, n), Stored(v, n), slope, by, round, n);
+  }
+  template <class T, int C, bool Fit> void tied(const Tied<T, C, Fit> &pass) {
+    const Layout &l = pass.at;
+    k_tied<T, C, Fit><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(pass);
+  }
+  static constexpr bool descends(const Program &, const Unknown &, const Gradients<real, true> &,
+                                 const Moments<real> &) {
+    return false;
   }
 
   /// The scalars from `slot` on.  Waits for the card.
@@ -317,8 +413,8 @@ struct Cuda : Passes<Cuda> {
               const float *filters, int taps, int mode) {
     using Fn = const char *(*)(void *, int, const int64_t *, const void *, int64_t, const float *,
                                int, int, void *);
-    return reinterpret_cast<Fn>(f)(c, rank, stride, steps, count, filters, taps, mode,
-                                   stream) != nullptr;
+    return reinterpret_cast<Fn>(f)(c, rank, stride, steps, count, filters, taps, mode, stream) !=
+           nullptr;
   }
   /// See mrlang_cuda_wavelet_levels.  2: not done.
   int levels(const Prox &g, void *a, void *c, const int64_t *shift, double t, bool there,
@@ -350,8 +446,8 @@ struct Cuda : Passes<Cuda> {
       r.into[k] = into[k];
       n *= shape[k];
     }
-    k_roll<<<blocks(n), WIDTH, 0, stream>>>(static_cast<const cx *>(in),
-                                            static_cast<cx *>(out), r, n);
+    k_roll<<<blocks(n), WIDTH, 0, stream>>>(static_cast<const cx *>(in), static_cast<cx *>(out), r,
+                                            n);
   }
 };
 
@@ -363,17 +459,23 @@ template <class T> T checked(T done) { return cudaGetLastError() == cudaSuccess 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
 EXPORT void mrlang_cuda_adam(void *x, void *m, void *v, const void *g, const void *w, int64_t n,
-                            int wide,
-                             double beta1, double beta2, double step, double eps, int64_t t,
-                             void *, void *stream) {
+                             int wide, double beta1, double beta2, double step, double eps,
+                             int64_t t, void *, void *stream) {
   const dim3 blocks(static_cast<unsigned>(grid(n)));
   auto *const q = static_cast<cudaStream_t>(stream);
+  auto go = [&](auto one) {
+    using T = decltype(one);
+    auto *const gradient = static_cast<const T *>(g);
+    k_pass<Adam<T, false, true>><<<blocks, WIDTH, 0, q>>>(
+        {static_cast<T *>(x), static_cast<T *>(m), static_cast<T *>(v),
+         Gradients<T, false>{gradient, nullptr, 0}, static_cast<const T *>(w),
+         moments<T>(beta1, beta2, step, eps, t)},
+        n, nullptr, {}, {}, false);
+  };
   if (wide)
-    k_pass<Adam<double>><<<blocks, WIDTH, 0, q>>>(
-        adam<double>(x, m, v, g, w, beta1, beta2, step, eps, t), n, nullptr, {}, {}, false);
+    go(double(0));
   else
-    k_pass<Adam<float>><<<blocks, WIDTH, 0, q>>>(
-        adam<float>(x, m, v, g, w, beta1, beta2, step, eps, t), n, nullptr, {}, {}, false);
+    go(float(0));
 }
 
 EXPORT int64_t mrlang_cuda_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
@@ -383,7 +485,7 @@ EXPORT int64_t mrlang_cuda_cg(const System *K, int64_t n, int started, double to
 }
 
 EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, void *scalars,
-                                void *stream) {
+                                  void *stream) {
   Cuda v(scalars, stream);
   return checked(lanczos(v, *A, n, iters));
 }
@@ -416,6 +518,11 @@ EXPORT int64_t mrlang_cuda_nmapg(Smooth *f, void **buffers, void *scalars, void 
 EXPORT int64_t mrlang_cuda_downhill(Smooth *f, void **buffers, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(downhill(v, *f, buffers));
+}
+
+EXPORT int64_t mrlang_cuda_descent(Descent *f, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(descent(v, *f));
 }
 
 /// See Stored: a block of threads takes one run after the other.
