@@ -309,6 +309,14 @@ The same with maps as k-space kernels of 24; the machine's times vary by 15 %:
 | 160 x 160 x 160, 16 coils | 258 to 266 ms, 66 MiB to 263 to 296, 71 | 5305 ms, 88 MiB to 966, 79 |
 | 16 x 216 x 248, 32 coils | 69 to 86 ms, 14 MiB to 85 to 108, 16 | 307 ms, 15 MiB, stays by hand |
 
+With the transforms for lengths such as 496 (`PrimePlan`, runtime/cpu/fft.cpp), which both
+use, 32 x 432 x 496 with 12 coils on the same four cores, two alternating runs:
+
+| | lattice | random lines |
+| --- | --- | --- |
+| full maps | 561 to 659 ms, 106 MiB to 541 to 562, 107 | 2364 to 2825 ms, 113 MiB to 1066 to 1625, 107 |
+| kernels of 24 | 419 to 552 ms, 106 MiB to 447 to 536, 109 | 1687 to 1713 ms, 118 MiB to 1073 to 1439, 115 |
+
 By hand remain on a processor: the shears (as fast as the generated ones), small volumes
 with irregular lines or with maps as kernels, slice phases, the lines themselves (encoding and
 adjoint) and the derivatives by the pose; on a card everything, until 3 and 6 are measured.
