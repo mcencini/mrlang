@@ -1,0 +1,20 @@
+# The generated line kernels for NVIDIA cards, which mrlang-cuda (src/cuda/) asks
+# for: with its other libraries they pass PyPI's 100 MB a file.
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mrlang-cuda-lines"
+version = "0.1.0"
+description = "mrlang's generated line kernels for NVIDIA cards, for mrlang[cuda]"
+readme = { text = "mrlang's generated line kernels for NVIDIA cards. Install them as `pip install mrlang[cuda]`.", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+# The libraries follow mrlang's own interface, so the versions are the same.
+dependencies = ["mrlang==0.1.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["mrlang_cuda_lines"]
+artifacts = ["mrlang_cuda_lines/_kernels/*"]

@@ -422,9 +422,10 @@ class ADMMBlock(ProximalBlock):
         return self.State(x, b, w, z, u, linear, e, after, fields=v, second=second)
 
     def recorded(self, state: State, tol: float) -> State:
-        # A step of the gradient starts its solve from zero, and has to finish it.
+        # A step of the gradient starts its solve from zero, and has to finish it: as
+        # far as the numbers go, beyond which more steps change nothing.
         a = state.linear
-        tol = min(a.tol, 0.1 * tol)
+        tol = max(min(a.tol, 0.1 * tol), 10 * torch.finfo(state.b.dtype).eps)
         linear = LinearSolve(a.given, max(a.iters, 200), tol, a.precond)
         return dataclasses.replace(state, linear=linear)
 
@@ -503,9 +504,14 @@ class ADMMBlock(ProximalBlock):
         same = s.rho is None or s.rho is rho or _fixed(s.rho, rho) and s.rho == rho
         scale, e = 1.0 if same else s.rho / rho, s.e
         if e is not None and not same:
-            with torch.no_grad():
-                for g in s.linear.G:
-                    e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
+            if _fixed(s.rho, rho) and not torch.is_grad_enabled():
+                images = [s.x if g is None else t.apply(g.N, s.x) for g in s.linear.G]
+                e = t.sum((1.0, e), *((s.rho - rho, v) for v in images))
+                del images
+            else:
+                with torch.no_grad():
+                    for g in s.linear.G:
+                        e = e + (s.rho - rho) * (s.x if g is None else g.N(s.x))
         rhs, fields, duals = [], [], self._duals(t, s, scale)
         pairs, second, before = s.linear.pairs, iter(s.second), {}
         for j, g in pairs.items():

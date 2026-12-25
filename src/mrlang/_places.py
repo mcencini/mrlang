@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+import types
 from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _lattice, _layout, _stream
-from ._linop import LinearOperator
+from . import _cost, _layout, _native, _stream
+from ._linop import Gradient, LinearOperator
 
 #: Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
 #: volume against 2^22 points, ms an iteration and MiB beside the data:
@@ -45,7 +47,10 @@ FULL = 1 << 21
 #: conjugate gradients 256^3, 4 coils: 3.4, 516 to 2.6, 196; 128^3, 8 coils,
 #: rank 4: 3.8 to 5.1, 407 to 3.8 to 4.0, 215; FISTA with wavelets in the plane,
 #: 256^3: 5.1, 404 to 5.0 to 5.3, 184; 128^3, rank 4: 5.4, 369 to 5.0, 205.
-#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.
+#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.  With
+#: a regular pattern and short transforms (fold.cuh), 12 coils, ms and MiB an
+#: iteration of 30: 40 x 270 x 310 54 and 153 to 30 and 32, 32 x 432 x 496 115
+#: and 261 to 72 and 104.
 AT_ONCE = 4
 
 #: A solver's vectors that are left whole on a processor: total variation at
@@ -83,10 +88,17 @@ def _apart(prior, rank: int) -> bool:
 
 
 def plan(
-    normal, priors: Sequence, b: torch.Tensor, device, applications: int, vectors: float
+    normal,
+    priors: Sequence,
+    b: torch.Tensor,
+    device,
+    applications: int,
+    vectors: float,
+    terms: Sequence[Gradient] = (),
 ) -> Places | None:
     """How to solve for a few places at a time on ``device``, with ``vectors``
-    arrays like the image held by the solver; None to solve for all at once."""
+    arrays like the image held by the solver; None to solve for all at once.
+    ``terms``: what a linear solve has beside ``normal`` (``within``)."""
     asked = _asked()
     if asked == 0 or applications < ENOUGH or b.dtype != torch.complex64:
         return None
@@ -94,11 +106,15 @@ def plan(
         return None
     device = _stream._device(device)
     inner, real = _layout._constrained(normal)
-    flat = None if real is not None else _layout._flat(inner)
-    if flat is None:
+    flat = _layout._flat(inner)
+    # Real images on a card: a pass more on either side, not timed yet.
+    if flat is None or (real is not None and device.type != "cpu"):
         return None
     priors = [_layout.moved(p, flat.order) for p in priors]
     if not all(p is not None and _apart(p, b.dim()) for p in priors):
+        return None
+    terms = [_turned(g, flat.order, b.shape) for g in terms]
+    if any(0 in g.axes for g in terms):
         return None
     count, plane = flat.image[0], flat.image[-2:]
     if (asked or 0) > 1:
@@ -107,31 +123,103 @@ def plan(
         arrays = flat.coils + flat.count * (vectors + 2)
         one = b.element_size() * math.prod(plane) * arrays
         size = min(-(-FULL // math.prod(plane)), _stream.budget(device) // one)
+        # Parts of one size: 57 of 64 places would be solved for twice, nearly all
+        # of them (A40, 64 x 192^2: 87.6 ms an iteration for 49.6).
+        size = -(-count // -(-count // max(1, int(size))))
     else:
         size = AT_ONCE * torch.get_num_threads()
         worth = _cost.turned(count, plane, flat.coils, flat.count, applications)
         small = vectors * b.numel() * b.element_size() < SMALL
         if size >= count or small or not worth:
             return None
-        # Short transforms take half the time (40 x 270 x 310, 12 coils: 76 ms and
-        # 104 MiB a step against 153 and 33), where there is room for them.
-        room = 2 * vectors * b.numel() * b.element_size() <= _stream.budget(device)
-        if room and _lattice.stand_in(inner, device) is not inner:
-            return None
-    return Places(flat, priors, b, device, max(1, min(size, count)))
+    few = Places(flat, priors, b, device, max(1, min(size, count)), real)
+    few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
+    return few
 
 
-class Places:
-    """The operator and the priors for ``size`` places, and what fills them."""
+def _turned(g: Gradient, order, shape) -> Gradient:
+    """Finite differences of an image whose axes are in ``order``."""
+    axes = [order.index(a) for a in g.axes]
+    return Gradient([shape[a] for a in order], axes, g.scales)
 
-    def __init__(self, flat, priors, b, device, size: int) -> None:
+
+def within(normal, G: Sequence, b: torch.Tensor, device, iters: int):
+    """How the linear solve ``normal + rho sum_j G_j^H G_j`` of a step runs beside
+    priors that keep the image as it is: a few places at a time, or all of them
+    in the order of the axes that suits the products; None to leave it alone."""
+    terms = [g for g in G if g is not None]
+    if any(type(g) is not Gradient for g in terms):
+        return None
+    if terms and _native.grid(tuple(b.shape), *terms) is None:
+        return None
+    few = plan(normal, [], b, device, iters, 4, terms)
+    if few is None and _asked() != 0 and torch.device(device).type == "cpu":
+        laid = _layout.plan(normal, [_Term(g) for g in terms], b, device, iters)
+        few = laid and Turned(laid[0], [p.g for p in laid[1]], b)
+    return few
+
+
+class _Term:
+    """Stands for a prior with these finite differences (``_layout.plan``)."""
+
+    def __init__(self, g: Gradient) -> None:
+        self.g = g
+
+    def moved(self, order) -> _Term:
+        return _Term(_turned(self.g, order, self.g.ishape))
+
+    def transform(self, shape) -> Gradient:
+        return self.g
+
+
+class _Solve:
+    """The arrays of a linear solve of its own, inside another solver."""
+
+    #: What it has beside the normal operator: finite differences.
+    terms: Sequence[Gradient] = ()
+    phase, _own = None, None
+
+    def vectors(self) -> list[torch.Tensor]:
+        """The vectors x, r, p and q, the same for all solves."""
+        if self._own is None:
+            how = {"memory_format": torch.contiguous_format}
+            self._own = [torch.empty_like(self.like, **how) for _ in range(4)]
+        return self._own
+
+
+class Turned(_Solve):
+    """All places at once, but with the axes in the order of a ``_layout.Order``:
+    the maps are those of its operator."""
+
+    def __init__(self, laid, terms, b: torch.Tensor) -> None:
+        self.normal, self.terms, self.maps = laid.normal, terms, None
+        shape = tuple(b.shape)
+        image = tuple(shape[a] for a in laid.order)
+        self.flat = types.SimpleNamespace(
+            order=laid.order, shape=shape, image=image, fill=lambda *_: None
+        )
+        self.size = self.count = image[0]
+        self.like = b.new_empty(1).expand(image)
+        self.lock = threading.Lock()
+
+
+class Places(_Solve):
+    """The operator and the priors for ``size`` places, and what fills them.
+    ``real``: the ``RealPart`` on either side of the operator, whose phase goes
+    into the maps of the places at hand."""
+
+    def __init__(self, flat, priors, b, device, size: int, real=None) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
         self.maps = flat.room(size, device)
         self.normal = flat.around(self.maps, flat.between.to(device))
+        self.phase = None if real is None else real.scale
+        if real is not None:
+            self.normal = _layout.real_around(self.normal, device)
         #: Stands for one array of the solver.
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
         self._at = -1
+        self.lock = threading.Lock()  # one solve at a time has the maps
         # The random shifts of a prior are those of one run, for every part.
         made = [getattr(p, "_generator", None) for p in priors]
         self._drawn = [(g, g.get_state()) for g in made if g is not None]
@@ -150,7 +238,7 @@ class Places:
 
     def _open(self, at: int) -> None:
         if at != self._at:
-            self.flat.fill(self.maps, at)
+            self.flat.fill(self.maps, at, self.phase)
             for p in self.priors:
                 if hasattr(p, "fill"):
                     p.fill(at, self.size, self.device)

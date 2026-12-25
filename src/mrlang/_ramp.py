@@ -136,7 +136,13 @@ class RampResampling(LinearOperator):
 
     _native = True
     _into = True
-    toeplitz = False
+
+    @property
+    def toeplitz(self) -> bool:
+        """Whether ``A^H A`` in a product is one matrix: where that costs no more
+        than the two."""
+        targets, samples = self._matrix.shape
+        return not self.adjoint and samples <= 2 * targets
 
     def __init__(
         self,
@@ -200,9 +206,7 @@ class RampResampling(LinearOperator):
         return True, build
 
     def _normal(self) -> LinearOperator:
-        """One matrix where that costs no more than the two."""
-        targets, samples = self._matrix.shape
-        if self.adjoint or samples > 2 * targets:
+        if not self.toeplitz:
             return self._squared()
         new = object.__new__(RampResampling)
         W = self._matrix.to(torch.float64)

@@ -28,9 +28,15 @@ struct SimplifyProductsPass
                       llvm::cl::desc("also the rules for A^H A alone"),
                       llvm::cl::init(false)};
 
+  Option<bool> planes{*this, "planes",
+                      llvm::cl::desc("a volume into planes, and nothing else"),
+                      llvm::cl::init(false)};
+
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    if (normal)
+    if (planes)
+      mrlang::mri::populatePlaceRules(patterns);
+    else if (normal)
       mrlang::mri::populateNormalRules(patterns);
     else
       mrlang::mri::populateProductRules(patterns);

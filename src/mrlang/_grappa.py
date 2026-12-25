@@ -273,6 +273,8 @@ class _KernelsInKspace(LinearOperator):
     adjoint = False
     #: Where a source would lie past the edge of k-space.
     edges = "wrap"
+    #: Whether they take slices apart that were excited together.
+    slices_apart = False
 
     def _set_up(self, W, sampled, cell, edges) -> None:
         if edges not in ("wrap", "zero"):
@@ -293,6 +295,15 @@ class _KernelsInKspace(LinearOperator):
         """The lattice, as the adjoint of an encoding has it."""
         on = self.sampled.to(self.kernels.device).float()
         return _Adjoint(Sampling(on, shape))
+
+    def _on_lattice(self, mask) -> bool:
+        """Whether ``mask`` is the lattice, which then changes nothing behind
+        slices that were taken apart on it."""
+        if not (self.slices_apart and isinstance(mask, Sampling)):
+            return False
+        shape = self.ishape if self.adjoint else self.oshape
+        on = self.sampled.to(mask.weights.device)
+        return bool((mask.weights.expand(shape)[0, 0] == on).all())
 
     def _reach(self) -> list[int]:
         return [n // 2 for n in self.kernels.shape[3:]]
@@ -445,10 +456,11 @@ class Grappa(_KernelsInKspace):
                 )
             ]
             out.append(_Gather(places, offsets[near], self._rows(W, near)))
-        self._plain = self.sampled.clone()
+        plain = self.sampled.clone()
         for a, seam in enumerate(seams):
             lift = seam.reshape(-1, *(1,) * (len(grid) - 1 - a))
-            self._plain &= ~lift
+            plain &= ~lift
+        self._gathers["plain"] = plain  # the adjoint has this table too
         return out
 
     @staticmethod
@@ -459,9 +471,9 @@ class Grappa(_KernelsInKspace):
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         items = len(self.ishape) > 1 + self.sampled.dim()
         k = x.transpose(0, 1) if items else x[None]
-        self._here(x.device)  # makes _plain
+        self._here(x.device)  # makes the samples that stay
         on = self.sampled.to(x.device)
-        plain = k * self._plain.to(x.device)  # acquired samples as they are
+        plain = k * self._gathers["plain"].to(x.device)  # acquired samples as they are
         if self.adjoint:
             out = self._spread(k, k.shape[0]) * on + plain
         else:
@@ -497,6 +509,8 @@ class SliceGrappa(_KernelsInKspace):
     coil combination are as for :class:`Grappa`.  The phase has to advance by
     the same angle from line to line for the latter.
     """
+
+    slices_apart = True
 
     def __init__(
         self,
@@ -623,34 +637,3 @@ def _with_kernels(G, C: Multiply, W: torch.Tensor) -> Coils | None:
     if made is not None:
         kept[id(G.kernels)] = (G.kernels, made)
     return made
-
-
-def into_maps(
-    combine: LinearOperator, inverse: LinearOperator, G: LinearOperator, mask=None
-) -> list[LinearOperator] | None:
-    """The factors that replace ``Coils.H @ FFT.H @ [mask @] G``, or None where
-    ``G`` has to run in k-space.  ``mask`` is the lattice of a GRAPPA already
-    taken in: it changes nothing where slices were separated on its lines."""
-    if not isinstance(G, _KernelsInKspace) or G.adjoint or G.edges != "wrap":
-        return None
-    if not (isinstance(combine, _Adjoint) and isinstance(inverse, _Adjoint)):
-        return None
-    C, F = combine.op, inverse.op
-    axes = G.sampled.dim()
-    rank = len(G.oshape)
-    if (
-        not isinstance(C, Multiply)
-        or not isinstance(F, FFT)
-        or not F.centered
-        or tuple(sorted(a % rank for a in F.axes)) != tuple(range(rank - axes, rank))
-        or C.oshape != tuple(G.oshape)
-        or C.ishape != C.oshape[1:]
-    ):
-        return None
-    if mask is not None:
-        on = G.sampled.to(mask.op.weights.device)
-        if not isinstance(G, SliceGrappa) or not bool(
-            (mask.op.weights.expand(G.oshape)[0, 0] == on).all()
-        ):
-            return None
-    return G._merged(C, F)
