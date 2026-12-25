@@ -152,7 +152,7 @@ def plan(
     if not _runtime.line_kernel(made, device):
         return None
     if real is not None:
-        made = _real_around(made, device)
+        made = real_around(made, device)
     return Order(order, made), priors
 
 
@@ -180,11 +180,11 @@ def _constrained(normal: LinearOperator):
     return _product(inner), real
 
 
-def _real_around(made, device) -> LinearOperator:
+def real_around(made, device) -> LinearOperator:
     """``made`` on real images.  Dropping the imaginary part is a pass on either
     side, not a part of the kernel."""
     R = RealPart(made.ishape, made.ishape[0])
-    return _in_steps(R, made, R, device)
+    return _in_steps(R, _lattice.stand_in(made, device), R, device)
 
 
 def _in_steps(left, made, right, device) -> LinearOperator:
@@ -337,21 +337,29 @@ class Flat:
         shape = (self.coils, places, *self.maps.shape[2:])
         return torch.empty(shape, dtype=self.maps.dtype, device=device)
 
-    def fill(self, room: torch.Tensor, first: int) -> None:
-        """The maps of the places from ``first`` on, into what ``room`` made."""
+    def fill(self, room: torch.Tensor, first: int, phase=None) -> None:
+        """The maps of the places from ``first`` on, into what ``room`` made,
+        times the ``phase`` there, if the image has one (``normal``)."""
         if self.kernels is not None:
             axis = self.order[0] - self.lead
-            return _coils.maps_at(self.kernels, axis, first, room)
-        room.copy_(self.maps.narrow(1, first, room.shape[1]))
+            _coils.maps_at(self.kernels, axis, first, room)
+        else:
+            room.copy_(self.maps.narrow(1, first, room.shape[1]))
+        if phase is not None:
+            some = self._turned(phase).narrow(0, first, room.shape[1])
+            _times(room, some.contiguous(), self.pairs, room)
+
+    def _turned(self, phase: torch.Tensor) -> torch.Tensor:
+        """A volume with its axes in this order."""
+        order = [a - self.lead for a in self.order if a >= self.lead]
+        return phase.reshape(self.shape[self.lead :]).permute(order)
 
     def normal(self, scattered: bool = False, phase: torch.Tensor | None = None):
         """The operator on the image in this order.  ``phase``: of the image,
         one volume for all coefficients; it goes into the copy of the maps."""
         maps = self.maps
         if phase is not None:
-            axis, *kept = (a - self.lead for a in self.order if a >= self.lead)
-            phase = phase.reshape(self.shape[self.lead :]).permute(axis, *kept)
-            maps = _times(maps, phase, self.pairs)
+            maps = _times(maps, self._turned(phase), self.pairs)
         made = self.around(maps if scattered else maps.contiguous(), self.between)
         made._in_lines = True  # only these kernels join the solver's passes
         return made
@@ -373,10 +381,11 @@ class Flat:
         return D.H @ Z.H @ flat.H @ K @ flat @ Z @ D
 
 
-def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool) -> torch.Tensor:
-    """Coil maps, as they are stored, times one volume, in a copy.  Maps in half
-    precision are rounded once more, by as much as when they were stored."""
-    out = torch.empty(maps.shape, dtype=maps.dtype)
+def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
+    """Coil maps, as they are stored, times one volume, in a copy or in ``out``.
+    Maps in half precision are rounded once more, by as much as when they were
+    stored."""
+    out = torch.empty(maps.shape, dtype=maps.dtype) if out is None else out
     for one, into in zip(maps, out, strict=True):  # a coil at a time
         if pairs:
             one = torch.view_as_complex(one.float().contiguous())

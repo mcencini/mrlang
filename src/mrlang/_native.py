@@ -905,10 +905,11 @@ class Apart:
         c.stride[:] = (far[0], *(0,) * ones, *far[1:])
 
         def fill(_context, first: int) -> int:
-            return pool.guard(lambda: flat.fill(room, first))
+            return pool.guard(lambda: flat.fill(room, first, places.phase))
 
         maps = flat.maps
-        if flat.kernels is None and not flat.pairs and maps.device == room.device:
+        plain = flat.kernels is None and places.phase is None and not flat.pairs
+        if plain and maps.device == room.device:
             maps = maps if maps.dim() == 4 else maps.select(2, 0)
             c.maps, c.room = maps.data_ptr(), room.data_ptr()
             c.maps_shape[:] = (maps.shape[0], places.size, *maps.shape[2:])

@@ -28,7 +28,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _lattice, _layout, _stream
+from . import _cost, _layout, _stream
 from ._linop import LinearOperator
 
 #: Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
@@ -45,7 +45,10 @@ FULL = 1 << 21
 #: conjugate gradients 256^3, 4 coils: 3.4, 516 to 2.6, 196; 128^3, 8 coils,
 #: rank 4: 3.8 to 5.1, 407 to 3.8 to 4.0, 215; FISTA with wavelets in the plane,
 #: 256^3: 5.1, 404 to 5.0 to 5.3, 184; 128^3, rank 4: 5.4, 369 to 5.0, 205.
-#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.
+#: 4 places are slower by a fifth in some, 32 hold more and gain nothing.  With
+#: a regular pattern and short transforms (fold.cuh), 12 coils, ms and MiB an
+#: iteration of 30: 40 x 270 x 310 54 and 153 to 30 and 32, 32 x 432 x 496 115
+#: and 261 to 72 and 104.
 AT_ONCE = 4
 
 #: A solver's vectors that are left whole on a processor: total variation at
@@ -94,8 +97,9 @@ def plan(
         return None
     device = _stream._device(device)
     inner, real = _layout._constrained(normal)
-    flat = None if real is not None else _layout._flat(inner)
-    if flat is None:
+    flat = _layout._flat(inner)
+    # Real images on a card: a pass more on either side, not timed yet.
+    if flat is None or (real is not None and device.type != "cpu"):
         return None
     priors = [_layout.moved(p, flat.order) for p in priors]
     if not all(p is not None and _apart(p, b.dim()) for p in priors):
@@ -113,22 +117,22 @@ def plan(
         small = vectors * b.numel() * b.element_size() < SMALL
         if size >= count or small or not worth:
             return None
-        # Short transforms take half the time (40 x 270 x 310, 12 coils: 76 ms and
-        # 104 MiB a step against 153 and 33), where there is room for them.
-        room = 2 * vectors * b.numel() * b.element_size() <= _stream.budget(device)
-        if room and _lattice.stand_in(inner, device) is not inner:
-            return None
-    return Places(flat, priors, b, device, max(1, min(size, count)))
+    return Places(flat, priors, b, device, max(1, min(size, count)), real)
 
 
 class Places:
-    """The operator and the priors for ``size`` places, and what fills them."""
+    """The operator and the priors for ``size`` places, and what fills them.
+    ``real``: the ``RealPart`` on either side of the operator, whose phase goes
+    into the maps of the places at hand."""
 
-    def __init__(self, flat, priors, b, device, size: int) -> None:
+    def __init__(self, flat, priors, b, device, size: int, real=None) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
         self.maps = flat.room(size, device)
         self.normal = flat.around(self.maps, flat.between.to(device))
+        self.phase = None if real is None else real.scale
+        if real is not None:
+            self.normal = _layout.real_around(self.normal, device)
         #: Stands for one array of the solver.
         self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
         self._at = -1
@@ -150,7 +154,7 @@ class Places:
 
     def _open(self, at: int) -> None:
         if at != self._at:
-            self.flat.fill(self.maps, at)
+            self.flat.fill(self.maps, at, self.phase)
             for p in self.priors:
                 if hasattr(p, "fill"):
                     p.fill(at, self.size, self.device)

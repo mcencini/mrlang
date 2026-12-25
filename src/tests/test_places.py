@@ -256,7 +256,10 @@ def test_a_stack_with_a_basis_takes_one_function_for_all_slices(both, storage, r
     assert "a stack" not in mr.Sense(maps, **given).N.plan()
 
 
-@pytest.mark.parametrize("kind", ["readout z", "readout x", "half", "kernels", "stack"])
+KINDS = ["readout z", "readout x", "half", "kernels", "stack", "phase"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("tol", [0.0, 1e-5])
 def test_admm_solves_apart_beside_a_prior_that_looks_along_the_readout(both, kind, tol):
     """The priors see the whole image, the linear solves a few places of it
@@ -277,7 +280,9 @@ def test_admm_solves_apart_beside_a_prior_that_looks_along_the_readout(both, kin
         E = mr.Sense(maps, traj=traj, basis=basis)
     else:
         storage = torch.bfloat16 if kind == "half" else None
-        E = mr.Sense(maps, mask=mask, storage=storage)
+        phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+        phase = phase if kind == "phase" else None
+        E = mr.Sense(maps, mask=mask, storage=storage, phase=phase)
     x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
     size = mr.max_eig(E.N, x)
     b = E.N(x) / size
@@ -314,3 +319,31 @@ def test_admm_apart_starts_where_it_is_told(both):
             return mr.admm(E.N, b, prior, x0=x0, rho=[4, 2, 1], iters=4, cg_iters=60)
 
     _close(*both(run, 5), 1e-3)
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("pattern", ["random", "regular", "basis"])
+def test_a_known_phase_goes_into_the_maps_of_the_places(both, storage, pattern):
+    """Real images: partial Fourier's constraint, around the kernel."""
+    shape, g = (12, 16, 20), torch.Generator().manual_seed(5)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask, basis = (torch.rand(12, 16, 1, generator=g) < 0.6).float(), None
+    if pattern == "regular":
+        mask = torch.zeros(12, 16, 1)
+        mask[::2, 6::2] = 1
+    if pattern == "basis":
+        mask = (torch.rand(5, 12, 16, 1, generator=g) < 0.6).float()
+        basis = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T.contiguous()
+    phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+    E = mr.Sense(maps, mask=mask, basis=basis, phase=phase, storage=storage)
+    b = E.H(E(torch.randn(E.ishape, generator=g) + 0j))
+    limit = 2e-6 if storage is None else 5e-3  # maps rounded once more
+    lead = len(E.ishape) - 3
+
+    def run():
+        prior = P.Wavelet((lead, lead + 1), 0.05, joint_axes=(0,) * lead, seed=4)
+        return mr.fista(E.N, b, prior, step=0.02, iters=6)
+
+    whole, parts = both(run, 5)
+    _close(whole, parts, limit)
+    assert not parts.imag.any()
