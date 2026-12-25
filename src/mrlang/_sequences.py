@@ -23,7 +23,6 @@ from collections.abc import Mapping, Sequence
 import torch
 
 from ._adjoint import signal
-from ._autograd import recorded
 from ._epg import (
     DRIVEN,
     NOT_ANALYTIC,
@@ -542,7 +541,7 @@ class SequenceModel(NonlinearOperator):
                     f"a basis of shape {tuple(basis.shape)} for {samples} samples"
                 )
         self.basis = None if basis is None else _transposed(basis)
-        self._given_basis = basis  # may be learned
+        self._given_basis = basis
         self.rows = samples if basis is None else basis.shape[0]
         self.ishape = (len(self.unknown) + 1, *self.shape)
         self.oshape = (self.rows, *self.shape)
@@ -627,14 +626,12 @@ class SequenceModel(NonlinearOperator):
 
     # -- simulation ---------------------------------------------------------------
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        """The signal.  PyTorch also differentiates it by what the operator was
-        given: known maps, transmit fields, the basis, the sequence's numbers."""
-        learned = *self.known.values(), *self._driven.values(), self._phase
-        learned = recorded(*learned, self._given_basis)
-        if not (learned or torch.is_grad_enabled() and self.sequence._designed):
-            return super().__call__(x)
-        self._check(x)
+    def _learned(self) -> bool:
+        return super()._learned() or self.sequence._designed
+
+    def _recorded(self, x: torch.Tensor) -> torch.Tensor:
+        """The signal for derivatives by what the operator was given too: known
+        maps, transmit fields, the basis, the sequence's numbers."""
         maps = {**self.known, **self._driven, **self.split(x)}
         amplitude = maps.pop("amplitude")
         y = signal(self.sequence, self.sequence._tissue(maps, self.shape, x.device))

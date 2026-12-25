@@ -2398,3 +2398,86 @@ def test_gradients_by_what_an_operator_was_given(name, device):
     want = loss(**{name: given[name] + h * d}) - loss(**{name: given[name] - h * d})
     got = (grad.conj() * d).sum().real
     assert float(abs(got - want / (2 * h))) < 2e-2 * float(grad.norm() * d.norm())
+
+
+def _close_to_differences(loss, value, h=1e-2, off=2e-2):
+    leaf = value.clone().requires_grad_()
+    out = loss(leaf)
+    (grad,) = torch.autograd.grad(out, leaf)
+    d = torch.randn(
+        value.shape, dtype=value.dtype, generator=gen(8), device=value.device
+    ) * float(value.abs().mean())
+    with torch.no_grad():
+        want = (loss(value + h * d) - loss(value - h * d)) / (2 * h)
+    got = (grad.conj() * d).sum().real
+    assert float(want.abs()) > 0
+    assert float(abs(got - want)) < off * float(want.abs())
+
+
+def test_gradients_by_what_is_inside_a_chain():
+    """Coils, encodings, sums, echoes and functions of one's own."""
+    x = torch.randn(5, 8, 8, dtype=torch.complex64, generator=gen(1))
+    TE = 1e-3 * torch.arange(1, 5)
+    fat = mr.fat_signal(TE, 3.0)
+    weights = torch.rand(4, 8, 8, generator=gen(2)) + 0.5
+
+    def of(v, F):
+        w = torch.randn(F.oshape, dtype=torch.complex64, generator=gen(3))
+        return (w.conj() * F(v)).sum().real
+
+    M = mr.MultiEcho(TE, (8, 8), fat=fat, scale={"R2": 30.0, "field": 30.0})
+    first = x[: M.ishape[0]]
+    _close_to_differences(
+        lambda f: of(first, mr.MultiEcho(TE, (8, 8), fat=f, scale={"field": 30.0})), fat
+    )
+    joint = torch.randn(6, 8, 8, dtype=torch.complex64, generator=gen(4))
+
+    def coils(f):
+        G = mr.JointCoils(mr.MultiEcho(TE, (8, 8), fat=f), 2)
+        return of(joint[: G.ishape[0]], G)
+
+    _close_to_differences(coils, fat)
+    _close_to_differences(lambda w: of(first, mr.Diagonal(w) @ M), weights)
+    _close_to_differences(lambda w: of(first, 2.0 * (mr.Diagonal(w) @ M) + M), weights)
+    _close_to_differences(
+        lambda w: of(
+            first[:4], mr.TorchFunction(lambda x: w * x.abs() ** 2, *[(4, 8, 8)] * 2)
+        ),
+        weights,
+    )
+    net = torch.nn.Conv2d(4, 4, 3, padding=1)
+    F = mr.TorchFunction(lambda x: net(x.real), (4, 8, 8), (4, 8, 8))
+    F(first[:4]).square().sum().backward()
+    assert net.weight.grad is not None
+
+
+@pytest.mark.parametrize("solver", ["gauss_newton", "irgnm", "varpro"])
+def test_a_fit_is_differentiable_by_known_maps(solver):
+    voxels = 6
+    true = torch.linspace(600, 1400, voxels)
+    b1 = torch.linspace(0.8, 1.1, voxels)
+    seq = mr.MRF(torch.linspace(10, 60, 30), 12.0, TI=20.0)
+
+    def model(b1):
+        known = {"T2": 80.0, "B1": b1}
+        return seq.operator((voxels,), "T1", known=known, scale={"T1": 1000.0})
+
+    M = model(b1)
+    y = M(M.initial(1.0, T1=true)).detach()
+    x0 = M.initial(0.9, T1=0.9 * true)
+
+    def loss(b1):
+        F = model(b1)
+        if solver == "varpro":
+            x = mr.varpro(F, y, x0, iters=30)[0]
+        elif solver == "irgnm":
+            x = mr.irgnm(F, y, x0, x0, iters=20, alpha=1e-3, redu=3.0, cg_iters=30)
+        else:
+            x = mr.gauss_newton(F, y, x0, iters=30, cg_iters=30)
+        return (torch.arange(1.0, voxels + 1) * x[0].real).sum()
+
+    _close_to_differences(loss, b1, off=5e-2)
+    if solver == "irgnm":
+        with pytest.raises(NotImplementedError, match="passes no gradient"):
+            prior = mr.priors.L1(1e-3)
+            mr.irgnm(model(b1.requires_grad_()), y, x0, prior=prior)

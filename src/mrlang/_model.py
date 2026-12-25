@@ -193,12 +193,13 @@ def gauss_newton(
 
     ``gauss_newton(M, E, y, x0)`` is the same as ``gauss_newton(E @ M, y, x0)``.
 
-    The solution is differentiable by ``y``, ``x0`` and a tensor ``lam``, in
-    both of PyTorch's modes, without recording the iterations: the solution's
-    own equation is differentiated, which takes one more linear solve on the
-    same operator (``cg_iters`` steps of it, at least 30).  This assumes a
-    converged solution, and leaves out the curvature of ``F``, which weighs in
-    with the misfit that remains.
+    The solution is differentiable by ``y``, ``x0``, a tensor ``lam`` and what
+    ``F`` is made of (known maps, a basis, sampling weights), in both of
+    PyTorch's modes, without recording the iterations: the solution's own
+    equation is differentiated, which takes one more linear solve on the same
+    operator (``cg_iters`` steps of it, at least 30).  This assumes a converged
+    solution, and leaves out the curvature of ``F``, which weighs in with the
+    misfit that remains.
     """
     if len(data) == 3:
         E, y, x0 = data
@@ -212,10 +213,30 @@ def gauss_newton(
             raise ValueError("callback follows one fit: call it for each of the series")
 
         def solve(y, x0):
-            return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
+            return _fitted(y, x0, torch.as_tensor(lam), F, settings)
 
         return _each_fit(solve, lead, y, x0)
-    return _GaussNewton.apply(y, x0, torch.as_tensor(lam), F, settings)
+    return _fitted(y, x0, torch.as_tensor(lam), F, settings)
+
+
+def _fitted(y, x0, lam, F, settings) -> torch.Tensor:
+    if not _asks(F):
+        return _GaussNewton.apply(y, x0, lam, F, settings, None)
+    with torch.no_grad():
+        x = _GaussNewton.apply(y, x0, lam, F, settings, None)
+    return _GaussNewton.apply(_data_for(F, y, x), x0, lam, F, settings, x)
+
+
+def _data_for(F: NonlinearOperator, y: torch.Tensor, x: torch.Tensor):
+    """``y``, with the gradients of what ``F`` is made of: a change of the signal
+    ``F(x)`` is one of the data the other way.  ``x`` is the solution, or the
+    point a last step starts from."""
+    s = F(x.detach())
+    return y + (s.detach() - s)
+
+
+def _asks(F: NonlinearOperator) -> bool:
+    return torch.is_grad_enabled() and F._learned()
 
 
 class _GaussNewton(torch.autograd.Function):
@@ -223,8 +244,11 @@ class _GaussNewton(torch.autograd.Function):
     lam) dx = J^H dy + lam dx0 - dlam (x - x0)``."""
 
     @staticmethod
-    def forward(ctx, y, x0, lam, F, settings):
-        x = _gauss_newton(F, y.detach(), x0.detach(), float(lam), *settings)
+    def forward(ctx, y, x0, lam, F, settings, found):
+        if found is None:
+            x = _gauss_newton(F, y.detach(), x0.detach(), float(lam), *settings)
+        else:
+            x = found.clone()
         ctx.F, ctx.lam, ctx.J = F, float(lam), None
         ctx.iters, ctx.precond = max(30, settings[1]), settings[4]
         ctx.real = not y.is_complex(), not x0.is_complex()
@@ -283,7 +307,7 @@ class _GaussNewton(torch.autograd.Function):
             gx = gx.real if ctx.real[1] and gx.is_complex() else gx
         if ctx.needs_input_grad[2]:
             gl = -_dot(w, x - x0).to("cpu")
-        return gy, gx, gl, None, None
+        return gy, gx, gl, None, None, None
 
 
 class _Reduced(NonlinearOperator):
@@ -719,8 +743,9 @@ def irgnm(
     ``gauss_newton`` instead has a fixed weight and refuses steps that make
     the misfit larger, and suits models that start far from the solution.
 
-    Differentiable by ``y`` and ``xref`` through the last step alone, on which
-    the solution depends once the steps have converged.
+    Differentiable by ``y``, ``xref`` and what ``F`` is made of through the last
+    step alone, on which the solution depends once the steps have converged; not
+    with a ``prior``.
     """
     block = IRGNMBlock(
         alpha=alpha,
@@ -748,16 +773,29 @@ def irgnm(
         xref = None if xref is None else xref.expand(x0.shape)
         return _each_fit(solve, lead, y, x0, xref)
     state = block.start(F, y, x0, xref)
-    recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref))
+    learned = _asks(F) and iters > 0
+    recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref)) or learned
+
+    if recorded and prior is not None:
+        raise NotImplementedError(
+            "irgnm with a prior passes no gradient: detach what it is given, or run "
+            "it under torch.no_grad()"
+        )
+
+    def last(state):
+        if learned:
+            now = block.start(F, _data_for(F, y, state.x), state.x, state.xref)
+            state = dataclasses.replace(now, k=state.k)
+        return block(state).x
+
     if iters > 0 and block._in_one(state):
         # A derivative is that of the last step, which then runs apart.
-        apart = recorded and prior is None
-        state = block._run(state, iters - apart)
-        return block(state).x if apart else state.x
+        state = block._run(state, iters - recorded)
+        return last(state) if recorded else state.x
     with torch.no_grad():
         for _ in range(iters - 1):
             state = block(state)
-    return block(state).x if iters > 0 else x0.clone()
+    return last(state) if iters > 0 else x0.clone()
 
 
 def varpro(
@@ -798,7 +836,18 @@ def varpro(
     else:
         p0 = torch.movedim(x0, -1, 0).reshape(x0.shape[-1], -1)
     y = images.reshape(images.shape[0], -1)
-    x, a = _Varpro.apply(y, p0, _PerVoxel(model, spatial), iters, lam)
+    dense, found = _PerVoxel(model, spatial), None
+    if _asks(model):
+        with torch.no_grad():
+            x, a = found = _Varpro.apply(y, p0, dense, iters, lam, None)
+        if compiled:
+            at, a = torch.cat([x.to(a.dtype), torch.ones_like(a)[None]]), a[None]
+            at = at.reshape(x0.shape)
+        else:
+            at = torch.movedim(x.reshape(-1, *spatial), 0, -1)
+        s = a.reshape(-1) * model(at).reshape(len(y), -1)
+        y = y + (s.detach() - s)
+    x, a = _Varpro.apply(y, p0, dense, iters, lam, found)
     if compiled:
         out = torch.cat([x.to(torch.complex64), a[None]])
         return out.reshape(x0.shape), a.reshape(spatial)
@@ -881,12 +930,15 @@ class _Varpro(torch.autograd.Function):
     equations at the solution give the derivatives, one small solve each."""
 
     @staticmethod
-    def forward(ctx, y, p0, dense, iters, lam):
+    def forward(ctx, y, p0, dense, iters, lam, found):
         ctx.real = not y.is_complex()
         y, p0 = y.detach().to(torch.complex64), p0.detach()
         x = p0.clone()
         a = torch.empty(y.shape[1], dtype=torch.complex64, device=y.device)
-        for c in [slice(None)] if dense.sums else dense.chunks(x):
+        chunks = [slice(None)] if dense.sums else dense.chunks(x)
+        if found is not None:
+            (x, a), chunks = (v.clone() for v in found), []
+        for c in chunks:
             x[:, c], a[c] = _fit(dense.measure(y[:, c], c), x[:, c], iters, lam)
         ctx.dense, ctx.lam = dense, lam
         ctx.save_for_backward(y, p0, x, a)
@@ -943,7 +995,7 @@ class _Varpro(torch.autograd.Function):
             gy[:, c] = torch.einsum("rkv,kv->rv", G, w.to(G.dtype))
             gy[:, c] -= 2 * ctx.lam * (w[:k] * away).sum(0) * y
             gp[:, c] = weight * w[:k]
-        return gy.real if ctx.real else gy, gp, None, None, None
+        return gy.real if ctx.real else gy, gp, None, None, None, None
 
 
 def _fit(measure, x0, iters: int, lam: float):

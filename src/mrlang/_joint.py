@@ -365,6 +365,10 @@ class JointCoils(NonlinearOperator):
         p, S = self.split(x)
         return S[:, None] * self.model._evaluate(p)
 
+    def _recorded(self, x: torch.Tensor) -> torch.Tensor:
+        p, S = self.split(x)
+        return S[:, None] * self.model(p)
+
     def _evaluate_and_linearize(self, x: torch.Tensor):
         p, S = self.split(x.detach())
         return self._by_parts(S, *self.model._evaluate_and_linearize(p))

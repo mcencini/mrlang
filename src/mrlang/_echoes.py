@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
+from ._autograd import tracked
 from ._joint import SmoothUnknown
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
@@ -62,6 +63,11 @@ def fat_signal(
             2j * math.pi * GAMMA_BAR_HZ_PER_T * tesla * ppm / 1e6 * t
         )
     return out.to(torch.complex64)
+
+
+def _numbers(v: torch.Tensor):
+    """The entries as numbers, or as tensors where one of them is learned."""
+    return v if torch.is_grad_enabled() and tracked(v) else v.tolist()
 
 
 class MultiEcho(NonlinearOperator):
@@ -164,9 +170,9 @@ class MultiEcho(NonlinearOperator):
         """The signal; into ``w`` its derivatives by the unknowns, ``bare`` of
         the amplitude, which is then the only one, in those by a real map."""
         p, count, r = self._maps(x), len(self.times), self.reals
-        times = self.times.tolist()
+        times = _numbers(self.times)
         y = torch.zeros(self.oshape, dtype=torch.complex64, device=x.device)
-        fat = None if self.fat is None else self.fat.tolist()
+        fat = None if self.fat is None else _numbers(self.fat)
         B = None if self.basis is None else self.basis.to(x.device)
         decays, water, scale = self._decays, p[r], self.scale
 
@@ -298,13 +304,13 @@ class InversionMultiEcho(MultiEcho):
         y = torch.zeros(self.oshape, dtype=torch.complex64, device=x.device)
         tissues = 1 if self.fat is None else 2
         first = r - tissues  # of the R1*
-        fat = None if self.fat is None else self.fat.tolist()
+        fat = None if self.fat is None else _numbers(self.fat)
         count = len(self.times)
-        for t, s in enumerate(self.times.tolist()):
+        for t, s in enumerate(_numbers(self.times)):
             echo = torch.exp(-s * p[self._r2].real)
             if self._field is not None:
                 echo = torch.polar(echo, p[self._field].real * (2 * math.pi * s))
-            for i, after in enumerate(self.inversions.tolist()):
+            for i, after in enumerate(_numbers(self.inversions)):
                 at, image = i * count + t, y[i * count + t]
                 for j in range(tissues):
                     by = echo if j == 0 else echo * fat[t]
