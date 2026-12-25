@@ -412,6 +412,28 @@ def test_image_and_poses_fitted_together(device):
     assert rel(image, truth) < 0.1 * before
 
 
+def test_the_compilers_rotation(device, monkeypatch):
+    """A turn runs as the kernel the compiler makes, alone and between the shots."""
+    from mrlang import _rigid, _runtime
+
+    shape = SHAPE if device == "cpu" else (12, 24, 36)
+    turns, shifts = poses()
+    if _rigid._written([[0.1] * 3] * 5, shape, torch.device(device)) is None:
+        pytest.skip("a library without a rotation's kernel (tools/build_lines.py)")
+    x, coils = cplx(*shape, seed=3).to(device), maps(device, shape)
+    made = {}
+    for way in ("1", ""):
+        monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", way)
+        T = mr.RigidTransform(shape, VOXEL, turns[1], shifts[1])
+        before = _runtime.LINE_CALLS["fused"]
+        made[way] = [T(x), T.H(x)]
+        assert _runtime.LINE_CALLS["fused"] - before == (0 if way else 2)
+        E = mr.ShotSense(coils, masks(shape=shape).to(device), VOXEL)
+        made[way].append(E.posed(turns, shifts).N(x))
+    for by_hand, written in zip(made["1"], made[""], strict=True):
+        assert rel(written, by_hand) < 1e-6
+
+
 @pytest.mark.parametrize("more", ["masks", "basis", "weights", "phase", "kernels"])
 @pytest.mark.parametrize("kind", ["lattice", "random"])
 def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):

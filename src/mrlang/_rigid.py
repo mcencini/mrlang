@@ -30,7 +30,7 @@ from ._coils import (
     coils_of,
     read_maps,
 )
-from ._linop import _DERIVED, FFT, Diagonal, LinearOperator
+from ._linop import _DERIVED, FFT, Diagonal, LinearOperator, Ramp
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
 from ._sampled import Sampled
@@ -340,6 +340,33 @@ def _backwards(passes: list) -> list:
     return [[-v for v in p] for p in reversed(passes)]
 
 
+def _written(passes: list, grid, device) -> tuple | None:
+    """The rotation of these numbers and its inverse as the kernel that the compiler
+    writes, five transforms along an axis with phases between (runtime/cuda/lines/
+    turns.cuh); None where there is none, or where nothing moves.
+
+    An A40, 32 x 432 x 496, ms by hand and by it: about three axes 2.82 and 2.12, about
+    one 1.78 and 1.58, 192^3 2.91 and 1.41; the same memory.  Level on a processor."""
+    if os.environ.get("MRLANG_SHOTS_BY_HAND") == "1" or not any(map(any, passes)):
+        return None
+    if device.type == "cuda" and not all(map(_runtime.transforms, grid)):
+        return None
+    numbers = torch.tensor(passes, dtype=torch.float64, device=device)
+    T = None
+    for axis, row in zip(SHEAR_AXES, numbers, strict=True):
+        F = FFT(grid, axes=(2 - axis,), centred=False)
+        leg = F.H @ Ramp(grid, row, 2 - axis) @ F
+        T = leg if T is None else leg @ T
+    return (T, T.H) if _runtime.line_kernel(T, device) else None
+
+
+def _turn(T: LinearOperator, x: torch.Tensor, out: torch.Tensor, add: bool) -> None:
+    """``T x`` into ``out``; or added to it, and then ``x`` may be written over."""
+    made = _apply._run(T, x, out=out, spend=add, add=add)
+    if made.data_ptr() != out.data_ptr():
+        out.add_(made) if add else out.copy_(made)
+
+
 # --- one pose ---------------------------------------------------------------------
 
 
@@ -378,6 +405,7 @@ class RigidTransform(LinearOperator):
         if recorded(passes):
             self._live = passes
         self.adjoint = False
+        self._kernels_of = {}  # by device, for T and T.H
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
@@ -396,8 +424,15 @@ class RigidTransform(LinearOperator):
         grid = self.ishape[-3:]
         what = ADJOINT if self.adjoint else FORWARD
         flat = x.reshape(-1, *grid), out.reshape(-1, *grid)
+        written = self._kernels_of.setdefault(x.device, ...)
+        if written is ...:
+            written = _written(self._passes, grid, x.device)
+            self._kernels_of[x.device] = written
         for a, b in zip(*flat, strict=True):
-            _move(self._passes, grid, what, [b], [a])
+            if written is not None:
+                _turn(written[what], a, b, add=False)
+            else:
+                _move(self._passes, grid, what, [b], [a])
         return out
 
     def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
@@ -720,6 +755,7 @@ class _ShotLines(LinearOperator):
             {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
         )
         new._passes = constant(passes).tolist()
+        new._kernels_of = {}  # by shot
         if recorded(passes):
             new._live = passes
         if phase is not None:
@@ -757,6 +793,8 @@ class _ShotLines(LinearOperator):
 
     def _pass(self, s: int, what: int, work, **more):
         """The passes of shot ``s``, with its row of the basis and the phase."""
+        if self._as_written(s, what, *work, **more):
+            return None
         passes = more.pop("passes", self._passes[s])
         basis = None if self.basis is None else self.basis[s]
         if basis is not None:  # a frame has shots of its own: the others stay out
@@ -768,6 +806,22 @@ class _ShotLines(LinearOperator):
         return _move(
             passes, self.grid, what, work, basis=basis, phase=self.phase, **more
         )
+
+    def _as_written(self, s: int, what: int, work, *more, load=(), add=(), **other):
+        """The same by the compiler's kernel, where one image is turned into a volume
+        or a volume back onto one; False if it is not that, or there is no kernel."""
+        there = what == FORWARD and len(load) == 1 and not add
+        back = what == ADJOINT and len(add) == 1 and not load
+        plain = self.basis is None and self.phase is None
+        if more or other or not plain or not (there or back):
+            return False
+        if s not in self._kernels_of:
+            self._kernels_of[s] = _written(self._passes[s], self.grid, work.device)
+        if self._kernels_of[s] is None:
+            return False
+        T = self._kernels_of[s][what]
+        _turn(T, *((load[0], work) if there else (work, add[0])), add=back)
+        return True
 
     def _span(self, s: int) -> tuple[int, int]:
         """From the first to the last coefficient that shot ``s`` sees."""
