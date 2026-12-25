@@ -47,6 +47,7 @@ from ._files import series
 from ._fixed_point import FixedPoint
 from ._grappa import Grappa, SliceGrappa
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
+from ._lbfgs import lbfgs
 from ._linop import (
     FFT,
     Coils,
@@ -200,6 +201,7 @@ __all__ = [
     "SmoothUnknown",
     "gauss_newton",
     "irgnm",
+    "lbfgs",
     "IRGNMBlock",
     "varpro",
     "memory",

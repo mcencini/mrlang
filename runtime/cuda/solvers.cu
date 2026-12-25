@@ -16,6 +16,7 @@
 #include <numeric>
 
 #include "../adam.h"
+#include "../lbfgs.h"
 #include "../layers.h"
 #include "../smooth.h"
 #include "../varpro.h"
@@ -535,6 +536,11 @@ EXPORT int64_t mrlang_cuda_downhill(Smooth *f, void **buffers, void *scalars, vo
 EXPORT int64_t mrlang_cuda_descent(Descent *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(descent(v, *f));
+}
+
+EXPORT int64_t mrlang_cuda_lbfgs(Lbfgs *f, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(lbfgs(v, *f));
 }
 
 /// See Stored: a block of threads takes one run after the other.
