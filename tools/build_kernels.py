@@ -460,8 +460,10 @@ def catalog() -> list[mr.LinearOperator]:
             # The same with weights along the readout alone, also for one coil.
             line = c(2, *(1,) * (ndim - 1), 2)
             for count in (2, 1) if storage is None else (2,):
+                image = (2, *small)
+                row = _encodings._row(line, image)
                 A = _encodings._slices(
-                    c(count, 1, *small), (2, *small), mask, line, storage
+                    c(count, 1, *small), image, mask, None, storage, row
                 )
                 ops.extend([A, A.H, A.N, A @ X, X.H @ A.H, X.H @ A.N @ X])
         M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
