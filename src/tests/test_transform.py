@@ -28,8 +28,8 @@ int check(unsigned fewest)
 
 		Length any;
 
-		if (!length_of(P, &any) || (std::is_same<L, Light>::value && !is_light(any))
-		    || (std::is_same<L, Heavy>::value && is_light(any)))
+		if (!length_of(P, &any) || (std::is_same<L, Light>::value && !is_light(any)) ||
+			(std::is_same<L, Heavy>::value && is_light(any)))
 			continue;
 
 		const L l{ any };
