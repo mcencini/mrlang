@@ -143,7 +143,8 @@ normal stays as it was.
 
 A multiband sample is the sum of the slices' samples, each with a phase that depends on the line:
 `Mix @ FFT @ Coils`, or the slices taken apart by `mr.SliceGrappa`, whose adjoint of `Mix` is the same
-row. `_lattice._Bands` reads the row off the weights. The slices are an axis of the grid along which every
+row. `_lattice._Bands` reads the row off the weights, and the rule `SlicesTogether` (`NormalRules.cpp`)
+puts folds and short transforms in its place. The slices are an axis of the grid along which every
 line has one sample, so the tables and the kernels are those above, with nothing new to compile:
 
 - the readout is transformed once a coil. It was once a coil and slice, although the phase of a slice is
@@ -176,6 +177,42 @@ only `A.N` may change, where the cost formula says so; it is not timed there yet
 
 What still makes a full array: the resampled lines (coils x lines x readout, 5 MiB), and the image between
 unfolding and homodyne.
+
+## Every EPI protocol, one by one
+
+The protocols of pulserver-experiments (`epi/cheap3d`, `epi/cheap2d`) with 12 virtual
+coils, and `mb1mm`, a multiband case at 1 mm.  4 cores, ms / MiB beside the input;
+`bench/protocols.py` and `.jsonl`, which has the plan of each too.  Iterations: 10 of
+CG and FISTA, 5 of ADMM with 2 of CG in each.
+
+| | matrix | acceleration | partial Fourier | `A.N` | CG | wavelet | TV | GRAPPA | exact SENSE | `A.N`, field map | CG, field map |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| hcp | 5 x 136 x 156 | 2, five slices together | 7/8 | 3.9 / 5 | 49.4 / 8 | 68.6 / 8 | 43.6 / 9 | 1.9 / 2 | refused | 17 / 14 | 74 / 12 |
+| mb1mm | 4 x 240 x 240 | 3, four slices together | 7/8 | 2.5 / 8 | 21.4 / 14 | 42.5 / 15 | 26 / 18 | 1.7 / 4 | 0.9 / 4 | 47 / 18 | 172 / 18 |
+| caipi2mm | 90 x 128 x 128 | 2 x 3 | full | 13.5 / 35 | 274 / 69 | 389 / 49 | 362 / 86 | 16.3 / 34 | refused | 241 / 68 | 857 / 77 |
+| lam3d | 40 x 270 x 310 | 3 x 2 | 6/8 | 38.9 / 129 | 314 / 97 | 620 / 186 | 589 / 244 | 49.5 / 77 | 40.8 / 77 | 494 / 116 | 2020 / 115 |
+| col32 | 32 x 432 x 496 | 4 x 2, 3 shots | 6/8 | 96.1 / 158 | 535 / 141 | 1290 / 327 | 1190 / 446 | 96.6 / 157 | 94.2 / 157 | 1205 / 208 | 4518 / 158 |
+
+Without a field map every encoding is one kernel with the short transforms; nothing
+falls back.  Exact SENSE refuses the two patterns that are not regular on their grid.
+
+### Off-resonance
+
+In echo-planar imaging the time of a sample is, but for the short readout, that of its
+phase-encode line.  `mr.FieldCorrected` with such times is exact, without segments
+(`_line_times.py`): for a coil and a place along the readout the encoding with the
+field is one matrix, lines by phase encodes, the same for all coils, times what the
+partitions or the slices excited together do.  The matrices are made for a few places
+along the readout, a solve does all its iterations there (`_places`), and goes on to
+the next.
+
+Before, time segments ran as whole transforms, one after the other: 91 of them at hcp,
+as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an error of
+3e-4; folded with the short transforms they were estimated at 40 to 65 ms (hcp), 230
+(caipi2mm) and 900 (lam3d) in a prototype, against 17, 241 and 494 of the matrices.
+
+Times that change along the readout, or a trajectory, still go by segments:
+`segments=-1` takes as few as stay within `tolerance` (1e-4) of the exact phase.
 
 ## GRAPPA and exact SENSE
 

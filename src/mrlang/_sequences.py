@@ -387,9 +387,12 @@ class EPGSequence:
         scale: Mapping[str, float] | None = None,
         basis: torch.Tensor | None = None,
         rates: Sequence[str] = (),
+        around: Mapping[str, float] | None = None,
     ) -> SequenceModel:
         """The sequence as an operator from maps to images; see SequenceModel."""
-        return SequenceModel(self, shape, unknown, known, bounds, scale, basis, rates)
+        return SequenceModel(
+            self, shape, unknown, known, bounds, scale, basis, rates, around
+        )
 
 
 def _is_time(name: str) -> bool:
@@ -441,10 +444,11 @@ class SequenceModel(NonlinearOperator):
     order given, of which only the real part counts; the last is the complex
     amplitude (proton density and receive phase).  A property with ``bounds``
     is solved for through a variable that cannot leave them (BlochSim's
-    transforms), one without in units of its ``scale``; ``initial`` and
-    ``split`` convert.  A relaxation time named in ``rates`` is solved for
-    through its rate, in 1/s over its ``scale``, as BART's ``moba`` does: the
-    signal is closer to linear in it, and sparse maps are maps of rates.
+    transforms), one without in units of its ``scale``, counted from
+    ``around`` (zero where not given); ``initial`` and ``split`` convert.  A
+    relaxation time named in ``rates`` is solved for through its rate, in 1/s
+    over its ``scale``, as BART's ``moba`` does: the signal is closer to
+    linear in it, and sparse maps are maps of rates.
 
     ``known`` gives the other properties, as numbers or maps: T1 and T2 in
     ms, B1 relative, B0 in Hz, ``inv_efficiency`` (the fraction of a perfect
@@ -479,11 +483,13 @@ class SequenceModel(NonlinearOperator):
         scale: Mapping | None = None,
         basis: torch.Tensor | None = None,
         rates: Sequence[str] = (),
+        around: Mapping[str, float] | None = None,
     ) -> None:
         self.sequence, self.shape = sequence, tuple(shape)
         self.rates = frozenset(rates)
         self.unknown = tuple(unknown)
         self.bounds, self.scale = dict(bounds or {}), dict(scale or {})
+        self.around = dict(around or {})
         known, self._phase = sequence._drive(known or {}, self.unknown)
         self._driven = {k: known.pop(k) for k in DRIVEN if k in known}
         for name in (*self.unknown, *known):
@@ -509,6 +515,11 @@ class SequenceModel(NonlinearOperator):
                 raise ValueError(f"{name} in rates= is no relaxation time solved for")
             if name in self.bounds:
                 raise ValueError(f"{name} has bounds or is a rate, not both")
+        for name in self.around:
+            if name not in self.unknown or name in self.bounds or name in self.rates:
+                raise ValueError(
+                    f"{name} in around= is no unknown without bounds and rates"
+                )
         for name, (low, high) in self.bounds.items():
             if low is not None and high is not None and not low < high:
                 raise ValueError(f"the bounds of {name} are not increasing")
@@ -552,9 +563,11 @@ class SequenceModel(NonlinearOperator):
         scale = float(self.scale.get(name, 1.0))
         v = x * scale
         if name in self.rates:
-            # A rate of zero or less is that of the longest time.
-            time = 1e3 / v.clamp_min(1e-3)
-            return time, torch.where(v > 1e-3, -1e-3 * scale * time * time, 0.0)
+            # A rate of zero or less is that of the longest time, far below the
+            # bounds that priors put on rates (BART's 1e-3): a voxel held at a
+            # bound must have a derivative, or it never leaves it.
+            time = 1e3 / v.clamp_min(1e-6)
+            return time, torch.where(v > 1e-6, -1e-3 * scale * time * time, 0.0)
         if low is not None and high is not None:
             s = torch.sigmoid(v)
             return low + (high - low) * s, (high - low) * scale * s * (1 - s)
@@ -562,7 +575,7 @@ class SequenceModel(NonlinearOperator):
             return low + torch.nn.functional.softplus(v), scale * torch.sigmoid(v)
         if high is not None:
             return high - torch.nn.functional.softplus(-v), scale * torch.sigmoid(-v)
-        return v, torch.full_like(v, scale)
+        return v + self.around.get(name, 0.0), torch.full_like(v, scale)
 
     def initial(self, amplitude=1.0, **values) -> torch.Tensor:
         """The variables that stand for ``values`` of the unknown properties
@@ -595,6 +608,8 @@ class SequenceModel(NonlinearOperator):
                 v = _softplus_inverse(v - low)
             elif high is not None:
                 v = -_softplus_inverse(high - v)
+            else:
+                v = v - self.around.get(name, 0.0)
             rows.append(v.expand(self.shape) / float(self.scale.get(name, 1.0)))
         rho = torch.as_tensor(amplitude, device=device).to(torch.complex64)
         rows = [r.to(torch.complex64) for r in rows] + [rho.expand(self.shape)]

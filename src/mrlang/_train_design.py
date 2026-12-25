@@ -22,6 +22,7 @@ from typing import NamedTuple
 import torch
 
 from . import _trains
+from ._autograd import Once
 from ._tune import Tuned, tune
 
 F = torch.float64
@@ -409,7 +410,7 @@ def _echo_magnitudes(
     return signal.abs().to(F).T.reshape(scales, tissues, count)
 
 
-class _HeldTE(torch.autograd.Function):
+class _HeldTE(Once):
     """The Busse train (rad) of a centre and a maximum angle (deg) whose
     minimum angle is the one that holds the contrast-equivalent echo time at
     its centre echo, and that minimum (deg).  The way back is the train's

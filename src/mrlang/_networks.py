@@ -30,10 +30,10 @@ import torch
 import torch.autograd.forward_ad as fwAD
 import torch.nn.functional as F
 from torch import nn
-from torch.autograd.function import once_differentiable
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.overrides import TorchFunctionMode
 
+from ._autograd import Once
 from ._runtime import network_library
 
 __all__ = ["NeighborhoodAttention3d", "group_norm_silu", "neighborhood_attention3d"]
@@ -271,7 +271,7 @@ def adding(weights, totals: list | None, summed: set):
             hook.remove()
 
 
-class _GroupNormSilu(torch.autograd.Function):
+class _GroupNormSilu(Once):
     """The fused step with its gradient: see runtime/group_norm.h."""
 
     @staticmethod
@@ -289,7 +289,6 @@ class _GroupNormSilu(torch.autograd.Function):
         return out
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         x, stats, *affine = ctx.saved_tensors
         n, c = x.shape[:2]
@@ -699,7 +698,7 @@ def _attention_pass(name: str, first, second, out, extent, window: int):
     return out
 
 
-class _Attend(torch.autograd.Function):
+class _Attend(Once):
     """Neighbourhood attention through the CUDA passes, and its gradient."""
 
     @staticmethod
@@ -725,7 +724,6 @@ class _Attend(torch.autograd.Function):
         return out
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         qs, k, v, weights = ctx.saved_tensors
         how = ctx.extent, ctx.window

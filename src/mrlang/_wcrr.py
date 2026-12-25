@@ -28,11 +28,10 @@ import torch.autograd.forward_ad as fwAD
 import torch.nn.functional as F
 import torch.nn.utils.parametrize as parametrize
 from torch import nn
-from torch.autograd.function import once_differentiable
 
 from . import _autograd
 from . import _stream as _memory
-from ._autograd import recorded
+from ._autograd import Once, recorded
 from ._networks import _check, _stream
 from ._runtime import network_library
 
@@ -900,7 +899,7 @@ class _Job:
         return dx, d_beta, d_scales, *d_weights
 
 
-class _Along(torch.autograd.Function):
+class _Along(Once):
     """``WCRR.along`` as a function of the levels and the filters, whose gradients come
     with the value: they are made of the same filtered images."""
 
@@ -912,7 +911,6 @@ class _Along(torch.autograd.Function):
         return job.value.to(direction.device)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, g):
         made = (None if d is None else (g * d).to(d.dtype) for d in ctx.saved_tensors)
         return None, None, None, *made

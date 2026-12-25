@@ -575,10 +575,15 @@ class LocallyLowRank(Prior):
 
     def prox(self, v, step):
         block, sizes, weight = self._grid(v.shape)
-        shape, t = v.shape, weight * step
-        shifts = None
+        shifts, t = None, weight * step
         if self.randshift and not self.overlapping:
             shifts = self._shifts(block)
+        return self._blockwise(v, t, block, sizes, shifts)
+
+    def _blockwise(self, v, t, block, sizes, shifts):
+        """The step for blocks from ``_grid`` that were moved by ``shifts``; ``v`` may
+        be some of them (``_across.py``)."""
+        shape = v.shape
         out = self._compiled(v, t, block, shifts)
         if out is None and self.overlapping:
             return self._mean(v, t, block)

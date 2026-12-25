@@ -71,6 +71,8 @@ What it still takes, not measured here:
 | axes a pattern is alike along: no transform (off) | `NormalRules.cpp` (`AlikeAlongAxes`), from a size of one in the weights' type | done |
 | the same, moved to the data | `runtime/common/rules.h` (`readout`), C++ that the compiler shares; `_rules.decouple` makes the factors | done |
 | regular undersampling as a fold, short transforms | `NormalRules.cpp` (`ShortTransforms`, on `mri.regular`); `_lattice.regular` reads the lattice off the mask, a fact given to it, and `_Regular` makes the tables | done |
+| slices excited together: the readout transformed once for all, slices and lines folded | `NormalRules.cpp` (`SlicesTogether`, on `mri.bands`); `_lattice._Bands` reads the row off the matrix, a fact given to the rule, and makes the tables | done |
+| ramp resampling on the acquired lines alone | `_lattice._on_lines` | nothing: the product stays as it is, a mask read off the weights goes to the operator |
 | GRAPPA into the coil maps | `NormalRules.cpp` (`KernelsIntoMaps`, on `mri.kernels`, `mri.merged`); that a mask is the kernels' lattice is a fact given to it, `_grappa._with_kernels` makes the maps | done |
 | normal of items (frames, contrasts) in one coil loop | `NormalRules.cpp` (`SideBySide`, on `mri.batch`); `_beside.py` makes the factors, `_encodings.items_normal` asks | done |
 | segments along the readout in one coil loop, for any chain of transforms, paddings, weights and coils | the same rule; with samples off the grid `SumIntoSamples` makes their weights a basis | done |
@@ -84,7 +86,7 @@ What it still takes, not measured here:
 | frames, phases, contrasts solved one after another | `NormalRules.cpp` (`ProductIntoItems`, on `mri.items`); `_items._less` makes the factors of one of them | done |
 | circulant preconditioner from a normal operator | `_precond._of_encoding` | nothing: it asks the operator for its answer to one voxel, no product is rewritten |
 | a run of factors a kernel exists for | `_apply._plan` | the longest from the first factor on, as now: the split of least predicted seconds (a shortest path over every piece with a kernel) was at most 3 % better on 295 random products on the CPU. Moves with the list of a whole step (`whole-step.md`) |
-| what may run in slabs | `_stream._restrict`, `find_split` | labels of each axis (`rules::separable`), then `mri.each` |
+| what may run in slabs | `slabs.h` cuts; `_stream._restrict` says what an operator is on a slab of it | nothing: how an operator acts on part of an axis is a fact about it, and no product is rewritten |
 
 **To C++ at run time: choices by size, memory and machine.** They do not rewrite;
 they pick among what the rules offer.
@@ -133,8 +135,95 @@ gap marked "?" has never been measured.
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal; none for forward and adjoint | ? | `mri.gather`; small |
 | `series.cu`, `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | ? | reverse pass of `mri.epg` |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | about 1 % expected on a card, ? | loops as `mri` operations; whole-program work |
-| `wavelet.*` | `mri.dwt` steps | handmade is the default, ? on the A40 | several levels in one pass |
-| `low_rank.*`, `networks.*`, `rigid.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+| `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card `mri.dwt` steps | processor: none, the handmade lines are gone (below). Card: handmade is the default, ? on the A40 | on a card several levels in one pass |
+| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | none for a rotation or for shots on a regular pattern; four fifths more memory for any other lines; the card's kernel is not measured | [below](#motion-by-shots) |
+| `low_rank.*`, `networks.*`, `ramp`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
+
+### Motion by shots
+
+A rotation is five shears, a shear is a transform along one axis, phases that follow
+from the place, and the transform back (docs/design/motion.md). `mri.ramp` is
+those phases: three numbers a pass, worked out where they are used, an array nowhere. The
+rule `Legs` (`runtime/common/rules.h`) takes any number of such passes one after
+another as one kernel, with maps and phases before the first and after the last; the
+loops are `runtime/cuda/lines/turns.cuh`. A shift is a ramp too and joins its passes, and
+a batch has its own numbers for every volume.
+
+Four cores (AVX-512), 32 x 432 x 496, ms / MiB in use at the peak, answer included; times
+vary by 15 % from run to run:
+
+| | By hand (`rigid.cpp`) | Generated |
+| --- | --- | --- |
+| rotation | 115 / 59 | 114 / 59 |
+| rotation and 8 coil maps | 164 / 477 | 168 / 425 |
+| its adjoint | 158 / 163 | 146 / 111 |
+| normal of 3 shots, 12 coils, regular pattern | 670 to 910 / 106 | 650 to 815 / 107 |
+| the same, random lines | 1800 to 1980 / 116 | 1780 to 2190 / 211 |
+
+The answers agree to 4e-7. Before, the compiler made 20 kernels of a rotation, 3.5 to
+5 times slower. With maps the generated one needs a volume less, because the
+coils are part of its last pass. What the generated way still lacks, in the order to close it:
+
+1. **Memory nobody needs again.** Three shots are rotation, encoding and rotation
+   back, three kernels. They fit in the answer and one volume only if each may write over
+   what it reads. The kernels can now be told so (`spend`, beside `keep` in `lines.cuh`),
+   and the short-transform normal can work in place; the 107 MiB above were reached by
+   saying so by hand. The planner has to: which array is dead after which step, and which
+   kernel may work in place (`_apply._run`, then the list of a whole step,
+   docs/design/whole-step.md).
+2. **Someone who asks for it.** The sum over shots of `T.H @ E.N @ T`, written as plain algebra
+   with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
+   run one after another and add into one answer, in the time of the handmade kernel, at
+   160 MiB until 1 is done. One form in the catalog serves every pose, there and back,
+   because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
+   for it yet.
+3. **Irregular lines.** By hand a shot's few rows are read by a small matrix along y,
+   a tile at a time, and no coil image exists. The compiler transforms whole
+   lines and holds a coil's volume: the 95 MiB above.
+4. **Maps as kernels along y** (`ShotSense(kernels=)`): the spectrum made once and moved for
+   each coil. No operator of the dialect says that.
+5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
+   answer with them are sums over the same loops; `mri.ramp` has no such form.
+6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`: right
+   when its blocks run on a processor, compiled by nvcc, not run on a card yet. It leaves
+   lengths its transform does not take, odd ones among them, to the plain kernel, and
+   launches a batch volume by volume, where many small ones should go together
+   (`MRLANG_LINES_MANY`).
+
+Until 1 and 3 are done and 6 is measured, `ShotSense` keeps its handmade kernels.
+
+### Wavelets on a processor
+
+The generator sees all steps of a transform. Where no step runs along the first axis (coils,
+slices, frames), a thread does all levels of one image before the next, which stays in its
+cache; in a volume the axes within a slice are done slice by slice. Along the last axis a
+register takes neighbouring results of one line, not one result of each of eight lines, so
+nothing is gathered. The handmade code goes over the whole array once an axis and level.
+
+Four cores, 3 levels (`*`: 5), periodic, forward / back in ms, median of 7; both hold the answer
+and a few KiB a thread. AVX-512, "before" is the generated kernel of 2000c0a, forward:
+
+| | filter | before | handmade | generated |
+|---|---|---|---|---|
+| 8 x 256 x 256, in plane | db4 | 26.6 | 1.65 / 1.91 | 0.31 / 0.37 |
+| 1024 x 1024 | db4 | 60.9 | 5.99 / 5.28 | 1.68 / 1.79 |
+| 128 x 128 x 128 | db4 | 210 | 9.58 / 10.7 | 3.77 / 3.76 |
+| 256 x 256 x 256 | db4 | | 111 / 129 | 48.3 / 51.2 |
+| 24 x 320 x 320 *, in plane | db4 | | 10.9 / 12.6 | 2.94 / 2.75 |
+
+With AVX2 and with SSE alone the ratios are 2 to 4.5.
+
+The priors' transforms, any size with BART's mirrored edges, take the same lines (`dau2`, all
+levels; the coefficients and a line a thread are all the memory, as before):
+
+| | handmade, there / back | generated |
+|---|---|---|
+| 8 x 256 x 256, in plane | 1.86 / 2.33 | 0.53 / 0.68 |
+| 128 x 128 x 128 | 7.84 / 9.36 | 2.55 / 3.27 |
+| 60 x 190 x 170 | 7.18 / 9.12 | 2.48 / 3.32 |
+| 24 x 320 x 320, in plane | 8.84 / 10.2 | 2.17 / 2.93 |
+| 10 steps of FISTA, 16 coils, 320 x 320 | 46.2 | 39.9 |
+| 10 steps of FISTA, 8 coils, 128 x 128 x 128 | 656 | 521 |
 
 ## Order
 
@@ -146,8 +235,7 @@ gap marked "?" has never been measured.
    user puts together by hand is not asked about yet (`_Block._normal`).
 4. Facts handed to rules: GRAPPA into the coil maps, regular undersampling as a
    short transform, stack of stars, samples on the grid.  Done.
-5. Labels: slabs, readout, axis order.
-   Then the planner in C++.
+5. The planner in C++: cost, schedules, passes, slabs, budgets.  Done.
 6. The small ones: ramp, motion, several cards.  Done.
 7. Handmade kernels one by one, pairs first.
 

@@ -80,6 +80,30 @@ def MRI_FFTOp : MRI_Op<"fft", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_RampOp : MRI_Op<"ramp", [Pure]> {
+  let summary = "Multiplication by the phase that moves the lines along an axis.";
+  let description = [{
+    On an array that a plain transform along `axis` made, `n` long there:
+
+    `out[i] = exp(-2 pi i f (moved + lo c_lo + hi c_hi)) x[i]`
+
+    with `f` the frequency of `i[axis]` in cycles a place, negative from
+    `n / 2` on, and `c` the places along the two others of the last three
+    axes, counted from `size / 2`, `lo` along the inner one of them.  Between
+    the transform and its adjoint that is a shift of every line by its own
+    number of places: a shear, or a move of all of them.
+
+    `(lo, hi, moved)` are `numbers`, in double precision, or `numbers[s]` for
+    the `s`-th array along the axis in front of the last three: a pose for
+    every shot, say.  The weights follow from them and are an array nowhere.  The operator is
+    unitary; its adjoint is the ramp of the negative numbers.
+  }];
+  let arguments = (ins AnyRankedTensor:$numbers, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$numbers attr-dict `:` type($numbers) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_PadOp : MRI_Op<"pad", [Pure]> {
   let summary = "Centered zero-padding; the adjoint is centered cropping.";
   let description = [{
@@ -535,13 +559,31 @@ def MRI_RegularOp : MRI_Op<"regular", [Pure]> {
   }];
 }
 
+def MRI_BandsOp : MRI_Op<"bands", [Pure]> {
+  let summary = "Slices excited together, on equidistant lines.";
+  let description = [{
+    A matrix with one row that adds up what lies along `axis`, each slice with a
+    phase for every line, the axis after it, and nothing on the lines between.
+    `moved`: over the lines that are there the phase of each slice runs evenly and
+    by whole places, which moves the slice; `even`: then the weights of all those
+    lines have one size, too.
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, I64Attr:$axis,
+                       UnitAttr:$moved, UnitAttr:$even);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $weights `along` $axis attr-dict `:` type($weights) `as` type($result)
+  }];
+}
+
 def MRI_PlacesOp : MRI_Op<"places", [Pure]> {
   let summary = "The tables of an `mri.fold` that a lattice leads to.";
   let description = [{
     `of` says for which transform: "both" axes, the "lines", the "other"
     axis after the lines were transformed, or none: the "samples" out of the whole
     k-space, times their weights.  With `weighted` the root of the weights of
-    each line is in the phases.
+    each line is in the phases.  Of `mri.bands`: the "lines", the "bands" on each
+    line, "both" at once, or the "samples", the lines out of all of them.
   }];
   let arguments = (ins AnyRankedTensor:$weights, StrAttr:$of,
                        UnitAttr:$weighted);
@@ -555,7 +597,10 @@ def MRI_PlacesOp : MRI_Op<"places", [Pure]> {
 
 def MRI_HeldOp : MRI_Op<"held", [Pure]> {
   let summary = "The weights on a lattice, without the zeros between them.";
-  let description = "With `one` they are all the same, and it is that number.";
+  let description = [{
+    With `one` they are all the same, and it is that number.  Of `mri.bands`: the
+    squared size on each line.
+  }];
   let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$one);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
@@ -747,6 +792,29 @@ def MRI_FFTKernelBufferOp : MRI_Op<"fft_kernel_buffer"> {
                        UnitAttr:$inverse, UnitAttr:$centered,
                        UnitAttr:$normalized);
   let assemblyFormat = "$buffer attr-dict `:` type($buffer)";
+}
+
+def MRI_DwtKernelOp : MRI_Op<"dwt_kernel", [
+    AllTypesMatch<["input", "result"]>,
+    DeclareOpInterfaceMethods<BufferizableOpInterface, [
+        "bufferizesToMemoryRead", "bufferizesToMemoryWrite",
+        "getAliasingValues", "bufferize"]>]> {
+  let summary = "One wavelet step on a tensor (mri.dwt), in place when possible.";
+  let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$filters,
+                       Variadic<Index>:$extents, I64Attr:$axis,
+                       UnitAttr:$transpose);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $filters `,` $extents attr-dict `:` type($input) `,` type($filters)";
+}
+
+def MRI_DwtKernelBufferOp : MRI_Op<"dwt_kernel_buffer"> {
+  let summary = "In-place wavelet step on a buffer (dwt_kernel after bufferization).";
+  let arguments = (ins Arg<AnyStridedMemRef, "the data, transformed in place",
+                           [MemRead, MemWrite]>:$buffer,
+                       Arg<AnyStridedMemRef, "the filter bank", [MemRead]>:$filters,
+                       Variadic<Index>:$extents, I64Attr:$axis,
+                       UnitAttr:$transpose);
+  let assemblyFormat = "$buffer `,` $filters `,` $extents attr-dict `:` type($buffer) `,` type($filters)";
 }
 
 #endif // MRLANG_MRI_OPS
