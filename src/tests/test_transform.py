@@ -22,7 +22,7 @@ using namespace mrlang_lines;
 template <class L>
 int check(unsigned fewest)
 {
-	unsigned seen = 0;
+	unsigned seen = 0, halves = 0;  // halves: of 32 and of 512, two each
 
 	for (unsigned P = 2; P <= 1280; P += 2) {
 
@@ -79,10 +79,14 @@ int check(unsigned fewest)
 		if (off > 2e-13 * all)
 			return printf("inverse %u: %g\n", P, sqrt(off / all)), 1;
 
-		// Three lines filled to about a half, weighted at every frequency on the
+		// Three lines filled to a half (its step of two taken beside the transform
+		// at 32 and 512) or a little more or less, weighted at every frequency on the
 		// way, against the two transforms and a weighting apart.
+		for (unsigned filled : { P / 2 - (P > 2), P / 2, P / 2 + 1 }) {
+
 		const Row row(3, 3);
-		const unsigned filled = P / 2 + 1;
+
+		halves += halved(l, filled);
 		const auto weight = [=](unsigned c, unsigned k) {
 			return 1.f + .5f * cosf(c + k * .37f);
 		};
@@ -96,6 +100,8 @@ int check(unsigned fewest)
 			for (unsigned c = 0; c < 3; c++)
 				tile[k * row + c] = x[(k + c) % P];
 
+		const unsigned on = (P & 2) ? P / 2 : 0;
+		const auto period = [=](unsigned k) { return (k + on) % P; };
 		struct {
 			decltype(weight)& of;
 			unsigned P;
@@ -112,12 +118,8 @@ int check(unsigned fewest)
 
 			forward(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 
-			for (unsigned j = 0; j < P; j++) {
-
-				const unsigned at = order(l, j) + ((P & 2) ? P / 2 : 0);
-
-				want[j] = cscale(want[j], weight(c, at % P));
-			}
+			for (unsigned j = 0; j < P; j++)
+				want[j] = cscale(want[j], weight(c, period(order(l, j))));
 
 			inverse(want.data(), 1, 1, l, tw.data(), P, 0, 1);
 			off = all = 0;
@@ -131,13 +133,16 @@ int check(unsigned fewest)
 			}
 
 			if (off > 2e-13 * all)
-				return printf("there and back %u: %g\n", P, sqrt(off / all)), 1;
+				return printf("both, %u of %u: %g\n", filled, P, sqrt(off / all)), 1;
+		}
 		}
 
 		seen++;
 	}
 
-	return (seen > fewest) ? 0 : (printf("%u lengths\n", seen), 1);
+	const bool right = halves == (std::is_same<L, Heavy>::value ? 0 : 4);
+
+	return ((seen > fewest) && right) ? 0 : (printf("%u, %u\n", seen, halves), 1);
 }
 
 int main(void) { return check<Length>(300) || check<Light>(40) || check<Heavy>(200); }
