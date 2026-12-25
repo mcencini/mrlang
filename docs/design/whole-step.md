@@ -94,6 +94,32 @@ memory beside two. Where the connection is half as fast the averages are 1.053, 
 Since the units come to the card in the first product, a solver counts them as taken
 before it decides which vectors wait on the host (`_stream.to_come`).
 
+### Arrays between kernels
+
+Within one product the first question of pass 4 is which kernel may write over what it
+reads. Four rules, in the order they are asked:
+
+- **Where to cut.** A product no kernel takes whole is cut where the smallest arrays lie
+  between the pieces (`runtime/common/pieces.h`).
+- **Asked, not known.** A generated kernel says of itself, for the sizes of this call,
+  whether it may read and write one array and whether it can add into its output
+  (`emitAble`, `mrlang_lines_tune(9)`). It answers before it does any work.
+- **Sums add up.** Terms of a sum write into one array where their kernels can add.
+- **The solver lends.** A vector that a solver writes next anyway (`Program._spare`) is a
+  product's array between two kernels.
+
+Four cores, 32 x 432 x 496, the same answers to the last bit, before / now:
+
+| | ms | MiB at the peak |
+|---|---|---|
+| sum of three encodings, 8 coils | the same to 16 % less | 104 / 52 |
+| three encodings one after the other | 2000 / 330 | 575 / 52 |
+| three shots with motion, 12 coils, regular pattern | 640 to 700, by hand 670 to 910 | 211 / 104, by hand 106 |
+| CG, 4 iterations, on the shots | 3360 / 3090 | 366 / 261 |
+| CG, 4 iterations, on the sum | 784 / 740 | 261 / 209 |
+
+On a card the kernels do not answer yet, so nothing changes there.
+
 ### What a training step holds
 
 The second question for passes 4 and 5 was what an unrolled network still holds once its

@@ -374,16 +374,18 @@ extern "C" int mrlang_lines_last_error(void) { return (int)cudaGetLastError(); }
 
 #else
 
-/* The host's kernels have two of those: 6, add to what the output holds, and
- * 7, whether a kernel asked for that. */
+/* The host's kernels have four of those: 6, add to what the output holds, 7,
+ * whether a kernel asked for that, 8, write over the input, and 9, say what you
+ * can and do nothing (`Able`). */
 extern "C" int mrlang_lines_tune(int what, int value)
 {
 	mrlang_lines::Tune& t = mrlang_lines::tune();
 
-	if ((what < 6) || (what > 8) || (value < 0))
+	if ((what < 6) || (what > 9) || (value < 0))
 		return -1;
 
-	unsigned& field = (6 == what) ? t.keep : ((7 == what) ? t.heard : mrlang_lines::spending());
+	unsigned* const fields[4] = { &t.keep, &t.heard, &mrlang_lines::spending(), &mrlang_lines::query() };
+	unsigned& field = *fields[what - 6];
 	const int was = (int)field;
 
 	field = (unsigned)value;

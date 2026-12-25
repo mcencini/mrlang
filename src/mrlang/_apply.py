@@ -74,7 +74,7 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
 
             def applied(fn, op=op, weights=weights):
                 launch = _launch(Plan([Step(op, fn, weights)], True), device, dtype)
-                return lambda: launch.run(x, None)
+                return lambda: launch.run(x, None, False, False)
 
             found = {name: applied(fn) for name, fn in ways.items()}
             calls = _choices.calls(op) if device.type == "cpu" else []
@@ -114,6 +114,11 @@ def _native(op: LinearOperator) -> bool:
     return getattr(op, "_native", False)
 
 
+def _is_part(step: Step) -> bool:
+    """Whether a step is a product planned as if it were alone (``_parts``)."""
+    return step.fn is None and not _native(step.op)
+
+
 def _view(op: LinearOperator) -> bool:
     """Whether ``op`` only renames the axes of what is in memory."""
     return getattr(op, "_view", False)
@@ -151,6 +156,56 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
     return [r[0] if len(r) == 1 else _compose(r) for r in runs]
 
 
+def _parts(
+    op: LinearOperator, device: torch.device, dtype: torch.dtype
+) -> list[LinearOperator] | None:
+    """The products ``op`` runs as, in order of application, where no kernel
+    takes it whole and it is narrow somewhere: two encodings one after the other,
+    or one between two rotations.  Every part then has the kernels, short
+    transforms and slabs it has alone, and no more than an image lies between
+    two of them.  Where that is cut: runtime/common/pieces.h."""
+    kept = op._kept.setdefault("parts", {})
+    if (device, dtype) in kept:
+        return kept[device, dtype]
+    kept[device, dtype] = None
+    order = [bare(f) if f is op else f for f in reversed(op._factors())]
+    after = [order.pop()] if type(order[-1]).__name__ == "_Scale" else []
+    between = [math.prod(f.oshape) for f in order[:-1]]
+    ends = max(math.prod(op.ishape), math.prod(op.oshape))
+    if (
+        op.__dict__.get("_whole")
+        or any(_native(f) for f in order)
+        or not between
+        or not min(between) <= ends < max(between)
+    ):
+        return None
+
+    def product(i: int, j: int) -> LinearOperator:
+        return order[i] if j == i + 1 else _compose(list(reversed(order[i:j])))
+
+    def there(sub: LinearOperator) -> bool:
+        text, _ = form(sub, device=device, dtype=dtype)
+        double = dtype == torch.complex128
+        return kernel(text, sub._even(), device.type, double=double) is not None
+
+    count = len(order)
+    if there(product(0, count)):
+        return None
+    runs = tuple(
+        (i, j)
+        for i in range(count)
+        for j in range(i + 1, count + 1)
+        if j - i < count and there(product(i, j))
+    )
+    cuts = extension().cuts(tuple(between), runs)
+    if not cuts or max(between[c - 1] for c in cuts) > ends:
+        return None
+    places = [0, *cuts, count]
+    found = [product(i, j) for i, j in zip(places, places[1:], strict=False)] + after
+    kept[device, dtype] = found
+    return found
+
+
 def _plan(
     op: LinearOperator, device: torch.device, dtype: torch.dtype = torch.complex64
 ) -> Plan:
@@ -162,6 +217,14 @@ def _plan(
     factors = [bare(f) if f is op else f for f in op._factors()]
     kind = device.type
     double = dtype == torch.complex128
+    if parts := _parts(op, device, dtype):
+        cache[device] = Plan(
+            [Step(part, None, []) for part in parts],
+            fused=False,
+            note="no kernel takes this composition as a whole, so its parts run one "
+            "after the other, cut where the least lies between them",
+        )
+        return cache[device]
     if any(_native(f) for f in factors):
         # Library transforms (the NUFFT) are steps of their own; the compiled
         # factors between them are planned, and fused, as usual.
@@ -367,7 +430,12 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         lines += ["    " + r for r in _schedules.table(costs["found"], costs["chosen"])]
     from . import _stream
 
-    lines += _stream.explain(op, device)
+    if any(map(_is_part, plan.steps)):
+        parts = [_lattice.stand_in(s.op, device) for s in plan.steps if _is_part(s)]
+        for line in dict.fromkeys(s for p in parts for s in _stream.explain(p, device)):
+            lines.append(line)
+    else:
+        lines += _stream.explain(op, device)
     if jit_enabled():
         lines.append(
             "  note: MRLANG_JIT is on; missing forms are compiled on this machine"
@@ -384,12 +452,20 @@ def _memref(t: torch.Tensor) -> list:
 
 
 def _run(
-    op: LinearOperator, x: torch.Tensor, out: torch.Tensor | None = None
+    op: LinearOperator,
+    x: torch.Tensor,
+    out: torch.Tensor | None = None,
+    spend: bool = False,
+    add: bool = False,
 ) -> torch.Tensor:
     """``op(x)`` without recording it for autograd.  ``out``, a contiguous
     tensor, is where the result is written when a compiled kernel makes it;
-    the caller checks whether it is what came back."""
+    the caller checks whether it is what came back.  ``spend``: nobody needs
+    ``x`` again, and it may be written over.  ``add``: the result is added to
+    ``out`` where the last kernel can do that; otherwise it comes back as an
+    array of its own and ``out`` is as it was."""
     kind = x.device.type
+    given = x
     # PyTorch conjugates lazily: kernels read what is in memory.
     x = x.resolve_conj().resolve_neg()
     # Single precision unless the data is double: double is an opt-in.
@@ -408,18 +484,20 @@ def _run(
             "arrays of 2^32 elements or more are not supported on a card"
         )
     op = _lattice.stand_in(op, x.device, dtype)
-    streamed = _stream.run(op, x, _run, out)
-    if streamed is not None:
-        return streamed
+    if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
+        streamed = _stream.run(op, x, _run, None if add else out)
+        if streamed is not None:
+            return streamed
     plan = _plan(op, x.device, dtype)
     x = x.to(dtype).contiguous()
-    if any(_native(s.op) for s in plan.steps):
+    spend = spend or x.data_ptr() != given.data_ptr()
+    if any(s.fn is None for s in plan.steps):
         for step in plan.steps:
             _check_precision(step.op, dtype)
         from ._algebra import _owns_result, _Scale
 
         given = x.data_ptr()
-        ours = False  # whether x may be written to
+        ours = spend  # whether x may be written to
         last = next((s for s in reversed(plan.steps) if not _view(s.op)), None)
         for step in plan.steps:
             if _view(step.op):
@@ -427,14 +505,14 @@ def _run(
                 continue
             to = out.view(step.op.oshape) if out is not None and step is last else None
             if not _native(step.op):
-                x = _run(step.op, x, out=to)
+                x = _run(step.op, x, to, spend=ours, add=add and to is not None)
             elif isinstance(step.op, _Scale) and ours:
                 x = x.mul_(step.op.value)
-            elif to is not None and getattr(step.op, "_into", False):
+            elif to is not None and not add and getattr(step.op, "_into", False):
                 x = step.op._apply_native(x, to)
             else:
                 x = step.op._apply_native(x).resolve_conj().resolve_neg()
-            ours = _owns_result(step.op) and x.data_ptr() != given
+            ours = _owns_result(step.op) and (spend or x.data_ptr() != given)
         if _view(plan.steps[-1].op) and not ours:
             x = x.clone()
         if out is not None and x.data_ptr() == out.data_ptr():
@@ -446,7 +524,7 @@ def _run(
         plan.launch = _launch(plan, x.device, dtype)
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
-        return plan.launch.run(x, out)
+        return plan.launch.run(x, out, spend, add and out is not None)
 
 
 def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:

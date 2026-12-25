@@ -5,8 +5,10 @@ for the addresses of the input and of the output.  ``launch`` packs them once
 into an object with two methods, both without ctypes and without an argument
 tuple (METH_FASTCALL, runtime/python/call.cpp):
 
-- ``run(x, out)``: ``x`` is contiguous and of the planned kind; the result is
-  written into ``out`` unless that is None.
+- ``run(x, out, spend, add)``: ``x`` is contiguous and of the planned kind; the
+  result is written into ``out`` unless that is None.  With ``spend`` nobody needs
+  ``x`` again and a kernel may write over it.  With ``add`` the result is added to
+  ``out``, if the last kernel can do so, or another array comes back.
 - ``attempt(x)``: checks that, and that no derivative of ``x`` is asked for,
   and answers None where the general path has to look at ``x``.
 
@@ -27,7 +29,15 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 from ._autograd import plain_tensor
-from ._runtime import LINE_CALLS, _file, runtime
+from ._runtime import (
+    LINE_CALLS,
+    _file,
+    adding,
+    can_add,
+    heard_again,
+    host_settings,
+    runtime,
+)
 
 MAX_ARGS = 160
 
@@ -77,12 +87,14 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
     pairs = [
         (fn.line, fn.plain) if hasattr(fn, "line") else (fn, None) for fn, *_ in steps
     ]
+    lines = [hasattr(fn, "line") for fn, *_ in steps]
     if fast is None or any(
         not isinstance(fn, ctypes._CFuncPtr) or len(words) > MAX_ARGS
         for (fn, _), (_, words, *_) in zip(pairs, steps, strict=True)
     ):
         return Launch(steps, dtype, device)
     clear = error = 0
+    settings = host_settings() if device.type == "cpu" else None
     if device.type == "cuda":
         lib = runtime("cuda")
         clear, error = map(
@@ -90,8 +102,18 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
         )
     return fast.Launch(
         tuple(
-            (_address(fn), tuple(w), at, tuple(o), _address(plain) if plain else 0)
-            for (fn, plain), (_, w, at, o) in zip(pairs, steps, strict=True)
+            (
+                _address(fn),
+                tuple(w),
+                at,
+                tuple(o),
+                _address(plain) if plain else 0,
+                line,
+                _address(settings) if line and settings else 0,
+            )
+            for (fn, plain), line, (_, w, at, o) in zip(
+                pairs, lines, steps, strict=True
+            )
         ),
         shape,
         dtype,
@@ -101,6 +123,22 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
         error,
         torch.cuda.current_device if device.type == "cuda" else None,
     )
+
+
+IN_PLACE, ADDS = 1, 2  # what a line kernel says it can (`Able`, lines.cuh)
+
+
+def able(fn: int, words, count: int, settings: int) -> int:
+    """What the line kernel at ``fn`` says it can do with these arguments beside
+    filling an array nobody reads: ``IN_PLACE``, ``ADDS``."""
+    tune = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int)(settings)
+    asked = ctypes.CFUNCTYPE(ctypes.c_int, *[ctypes.c_int64] * count)(fn)
+    tune(9, 1)
+    try:
+        said = asked(*words[:count])
+    finally:
+        tune(9, 0)
+    return said & (IN_PLACE | ADDS) if said & 16 else 0
 
 
 @functools.cache
@@ -147,6 +185,10 @@ def _address(fn) -> int:
     return ctypes.cast(fn, ctypes.c_void_p).value
 
 
+# Forms whose kernels have asked, as they ran, whether to add to what is there.
+_ADDING: set = set()
+
+
 class Launch:
     """What the extension's ``Launch`` does, for what is not a plain function
     of pointers and integers, and where there is no extension."""
@@ -161,19 +203,47 @@ class Launch:
     def attempt(self, x: torch.Tensor) -> None:
         return None
 
-    def run(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+    def _added(self, fn, args, out: torch.Tensor) -> bool:
+        """Whether the last kernel has added its result to ``out``."""
+        if getattr(fn, "form", None) not in _ADDING:
+            return False
+        with adding(out.device):
+            return fn(*args, instead=False)
+
+    def run(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor | None,
+        spend: bool = False,
+        add: bool = False,
+    ) -> torch.Tensor:
         cuda = self.device.type == "cuda"
         if cuda:
             lib = runtime("cuda")
             lib.mrlang_cuda_clear_error()
         for i, (fn, words, at, oshape) in enumerate(self.stages):
-            y = out if i == len(self.stages) - 1 else None
-            if y is None:
-                y = torch.empty(oshape, dtype=self.dtype, device=self.device)
             args = list(words)
             args[0] = args[1] = ctypes.c_void_p(x.data_ptr())
+            y = out if i == len(self.stages) - 1 else None
+            if y is not None and add:
+                args[at] = args[at + 1] = ctypes.c_void_p(y.data_ptr())
+                if self._added(fn, args, y):
+                    x = y
+                    continue
+                y = None
+            if y is None:
+                y = torch.empty(oshape, dtype=self.dtype, device=self.device)
             args[at] = args[at + 1] = ctypes.c_void_p(y.data_ptr())
+            ask = getattr(fn, "form", None) not in (None, *_ADDING)
+            if ask:
+                before, plain = can_add(self.device), LINE_CALLS["plain"]
             fn(*args)
+            if ask:
+                heard = can_add(self.device)
+                if heard and LINE_CALLS["plain"] == plain:
+                    _ADDING.add(fn.form)
+                if before or heard:  # for whoever asks next
+                    heard_again(self.device)
             x = y
         if cuda and (error := lib.mrlang_cuda_last_error().decode()):
             raise RuntimeError(f"mrlang CUDA kernel failed: {error}")

@@ -192,42 +192,74 @@ class _Block(LinearOperator):
         return _Block(terms, self.iaxis, self.iaxis, self.inew, self.inew)
 
     def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
+        if self.oaxis is None:
+            return self._summed(x, run)
         if run is None:
             from ._apply import _run as run
 
-        out = None
-        if self.oaxis is not None:
-            out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
         for (a, op), ipart, opart in zip(
             self.terms, self._iparts, self._oparts, strict=True
         ):
             source = _part(x, self.iaxis, self.inew, ipart)
-            if self.oaxis is not None:
-                target = _part(out, self.oaxis, self.onew, opart)
-                if isinstance(op, Zero):
-                    target.zero_()
-                    continue
-                if isinstance(op, Identity):
-                    y = source
-                else:
-                    y = run(op, source, out=target if target.is_contiguous() else None)
-                if y is not target:
-                    target.copy_(y)
-                if a != 1:
-                    target.mul_(a)
+            target = _part(out, self.oaxis, self.onew, opart)
+            if isinstance(op, Zero):
+                target.zero_()
+                continue
+            if isinstance(op, Identity):
+                y = source
+            else:
+                y = run(op, source, out=target if target.is_contiguous() else None)
+            if y is not target:
+                target.copy_(y)
+            if a != 1:
+                target.mul_(a)
+            y = None  # before the next term makes its own
+        return out
+
+    def _summed(self, x: torch.Tensor, run) -> torch.Tensor:
+        """The terms added up in one array, by the kernels themselves where they
+        can: no term then has an array of its own.  A number in front of a term is
+        put on what is there already, ``a A + b B = b ((a / b) A + B)``."""
+        from ._apply import _run
+
+        inside = run is None  # not while gradients are recorded
+        run = run or _run
+        out, by = None, 1.0  # the sum so far is ``by * out``
+        plain = []
+        for (a, op), ipart in zip(self.terms, self._iparts, strict=True):
+            source = _part(x, self.iaxis, self.inew, ipart)
+            if isinstance(op, Identity):
+                plain.append((a, source))
             elif isinstance(op, Zero):
                 continue
-            elif out is not None:
-                y = source if isinstance(op, Identity) else run(op, source)
-                out.add_(y, alpha=a)
-            elif isinstance(op, Identity) or not _owns_result(op):
-                y = source if isinstance(op, Identity) else run(op, source)
+            elif out is None:
+                out = run(op, source)
+                if inside and a != 0:
+                    by = a
+                    out = out if _owns_result(op) else out.clone()
+                elif a != 1:
+                    out = out * a
+                elif not _owns_result(op):
+                    out = out.clone()
+            elif not inside:
+                out.add_(run(op, source), alpha=a)
+            else:
+                if a != by and 1e-6 < abs(by / a if a else 0) < 1e6:
+                    out.mul_(by / a)
+                    by = a
+                into = out if a == by and out.is_contiguous() else None
+                y = run(op, source, out=into, add=into is not None)
+                if y is not out:
+                    out.add_(y, alpha=a / by)
+                y = None  # before the next term makes its own
+        if out is not None and by != 1:
+            out.mul_(by)
+        for a, y in plain:
+            if out is None:
                 out = y * a if a != 1 else y.clone()
             else:
-                out = run(op, source)
-                if a != 1:
-                    out.mul_(a)
-            y = None  # before the next term makes its own
+                out.add_(y, alpha=a)
         if out is None:
             out = torch.zeros(self.oshape, dtype=x.dtype, device=x.device)
         return out

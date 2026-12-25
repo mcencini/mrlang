@@ -897,6 +897,9 @@ struct Cpu : Passes<Cpu> {
 
 #define EXPORT extern "C" MRLANG_EXPORT
 
+/// Whether the loops tell a kernel what it may do with its arrays (`Step::how`).
+EXPORT int mrlang_cpu_tells() { return 1; }
+
 EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
                              int64_t check, int threads) {
   Cpu v{threads};

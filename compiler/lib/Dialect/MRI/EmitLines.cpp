@@ -341,6 +341,16 @@ void emitSignature(raw_ostream &os, func::FuncOp fn) {
   os << ")\n";
 }
 
+/// Where a kernel for a processor has seen that it takes the product, and before it
+/// does anything: what it can do beside writing its answer into an array nobody reads,
+/// for a caller that asks (`Tune::ask`, lines.cuh).  `place`: the input and the output may
+/// be one array, as every place of the image is read before it is written and not
+/// after; `adds`: the answer can be added to what the output holds (`keeps`).
+void emitAble(raw_ostream &os, bool place, bool adds) {
+  os << "#ifndef __CUDACC__\n\tif (queried())\n\t\treturn ABLE" << (place ? " | IN_PLACE" : "")
+     << (adds ? " | ADDS" : "") << ";\n\n#endif\n";
+}
+
 /// Transforms that stand alone, forward or adjoint, each a stage: one pass
 /// along each of its axes.  What comes before the first is in what the
 /// first pass loads (through a centred zero-fill, if there is one); what
@@ -992,8 +1002,9 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
      << "\tf.scale = " << (fft ? "1.f / (float)f.P" : "1.f") << ";\n"
      << "\tf.coils = (size_t)" << size(maps.arg, 0) << ";\n"
      << "\tf.src = (const cplx*)a0 + o0;\n\tf.dst = (cplx*)a" << out << " + o" << out << ";\n"
-     << "\tf.adds = keeps();\n\n"
-     << "\tEnds* const ends = ends_for(f.N[0] * f.N[1] * f.nx);\n\n"
+     << "\tf.adds = keeps();\n\n";
+  emitAble(os, true, true);
+  os << "\tEnds* const ends = ends_for(f.N[0] * f.N[1] * f.nx);\n\n"
      << "\tf.last = last_of(ends, true, 0);\n\n"
      << "\tconst int code = " << (lead ? "fold_planes(f, (size_t)" + size(0, 0) + ", " : "fold_normal(f, ")
      << (maps.pairs ? "PairMaps{ (const __nv_bfloat16*)a" : "Maps{ (const cplx*)a") << maps.arg << " + o" << maps.arg
@@ -1122,6 +1133,8 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
       if (p.rank > d)
         many = "(size_t)z" + std::to_string(p.arg) + "_0";
   }
+  // Not several volumes made of one, or made into one.
+  emitAble(os, !items || (itemsIn && itemsOut), true);
   if (items)
     os << "\n\tconst Run whole = r;\n\n\tfor (size_t i = 0; i < " << many << "; i++) {\n\n"
        // One volume that all of them read is free with the last.
@@ -1910,23 +1923,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
 
     // The kernel, with the arguments of the function it stands for: a
     // memref is two pointers, an offset, its sizes and its strides.
-    os << "extern \"C\" int " << name << "(";
-    FunctionType type = fn.getFunctionType();
-    for (unsigned a = 0; a < type.getNumInputs(); ++a) {
-      if (a)
-        os << ", ";
-      if (auto mt = dyn_cast<MemRefType>(type.getInput(a))) {
-        os << "void* b" << a << ", void* a" << a << ", int64_t o" << a;
-        for (int64_t k = 0; k < mt.getRank(); ++k)
-          os << ", int64_t z" << a << "_" << k;
-        for (int64_t k = 0; k < mt.getRank(); ++k)
-          os << ", int64_t t" << a << "_" << k;
-      } else {
-        os << "int64_t a" << a;
-      }
-    }
-    unsigned out = type.getNumInputs() - 1;
-    os << ")\n{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+    emitSignature(os, fn);
+    unsigned out = fn.getFunctionType().getNumInputs() - 1;
+    os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
     for (unsigned i = 0; i < d; ++i)
       os << "\tr.n[" << i << "] = (size_t)" << small[lead + i] << ";\n"
          << "\tr.P[" << i << "] = (unsigned)" << large[lead + i] << ";\n";
@@ -2075,10 +2074,23 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
           os << "\tif ((size_t)z" << w << "_" << i << " != (size_t)r.n[" << i
              << "])\n\t\treturn 1;\n";
       }
-      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n"
-         << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * "
+      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n";
+    }
+    if (joint) {
+      const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
+      for (unsigned k = 0; k < d; ++k)
+        os << "\tif (((size_t)z" << i << "_" << k + 1 << " != r.n[" << k << "]) || ((size_t)z" << m << "_"
+           << k + 1 << " != r.n[" << k << "]))\n\t\treturn 1;\n";
+      os << "\tif (((size_t)z" << i << "_0 != items * count) || ((size_t)z" << J.arg
+         << "_0 != items * count) || ((size_t)z" << m << "_0 != coils) || ((size_t)z" << in
+         << "_0 != r.maps + coils))\n\t\treturn 1;\n\n";
+    }
+    // A flat image too large for a core's cache is refused further down.
+    emitAble(os, false, model || d == 3);
+    if (model)
+      os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * "
          << (joint ? "(r.maps + coils)" : "r.maps") << ", s)))\n\t\treturn 3;\n\n";
-    } else if (coils)
+    else if (coils)
       os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * " << (spread ? "1" : "count * items") << ", s)))\n\t\treturn 3;\n\n";
 
     const std::string a = std::to_string(J.arg);
@@ -2088,12 +2100,6 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     std::string jointAt;
     if (joint) {
       const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
-      for (unsigned k = 0; k < d; ++k)
-        os << "\tif (((size_t)z" << i << "_" << k + 1 << " != r.n[" << k << "]) || ((size_t)z" << m << "_"
-           << k + 1 << " != r.n[" << k << "]))\n\t\treturn 1;\n";
-      os << "\tif (((size_t)z" << i << "_0 != items * count) || ((size_t)z" << a
-         << "_0 != items * count) || ((size_t)z" << m << "_0 != coils) || ((size_t)z" << in
-         << "_0 != r.maps + coils))\n\t\treturn 1;\n\n";
       jointAt = "\t\t\tr.frame = (const cplx*)a" + i + " + o" + i + " + (f * count + b) * t" + i +
                 "_0;\n\t\t\tr.coil = (const cplx*)a" + m + " + o" + m + " + c * t" + m +
                 "_0;\n\t\t\tr.own = (r.maps + c) * V;\n";

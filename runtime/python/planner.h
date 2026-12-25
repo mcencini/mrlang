@@ -10,6 +10,7 @@
 #include "../common/cost.h"
 #include "../common/host.h"
 #include "../common/machines.h"
+#include "../common/pieces.h"
 #include "../common/schedules.h"
 #include "../common/slabs.h"
 #include "arguments.h"

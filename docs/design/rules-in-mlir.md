@@ -158,23 +158,18 @@ vary by 15 % from run to run:
 | rotation and 8 coil maps | 164 / 477 | 168 / 425 |
 | its adjoint | 158 / 163 | 146 / 111 |
 | normal of 3 shots, 12 coils, regular pattern | 670 to 910 / 106 | 650 to 815 / 107 |
-| the same, random lines | 1800 to 1980 / 116 | 1780 to 2190 / 211 |
+| the same, random lines | 1800 to 1980 / 116 | 1780 to 2190 / 211 (before 1 below) |
 
 The answers agree to 4e-7. Before, the compiler made 20 kernels of a rotation, 3.5 to
 5 times slower. With maps the generated one needs a volume less, because the
 coils are part of its last pass. What the generated way still lacks, in the order to close it:
 
-1. **Memory nobody needs again.** Three shots are rotation, encoding and rotation
-   back, three kernels. They fit in the answer and one volume only if each may write over
-   what it reads. The kernels can now be told so (`spend`, beside `keep` in `lines.cuh`),
-   and the short-transform normal can work in place; the 107 MiB above were reached by
-   saying so by hand. The planner has to: which array is dead after which step, and which
-   kernel may work in place (`_apply._run`, then the list of a whole step,
-   docs/design/whole-step.md).
+1. **Memory nobody needs again.** Done: a kernel writes over what nobody reads again and
+   the shots add into one answer ([whole-step.md](whole-step.md#arrays-between-kernels)).
 2. **Someone who asks for it.** The sum over shots of `T.H @ E.N @ T`, written as plain algebra
    with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
-   run one after another and add into one answer, in the time of the handmade kernel, at
-   160 MiB until 1 is done. One form in the catalog serves every pose, there and back,
+   run one after another and add into one answer, in the time and the memory of the
+   handmade kernel. One form in the catalog serves every pose, there and back,
    because the adjoint of a ramp is a ramp. `RigidTransform` and `ShotSense` do not ask
    for it yet.
 3. **Irregular lines.** By hand a shot's few rows are read by a small matrix along y,
@@ -190,7 +185,7 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    launches a batch volume by volume, where many small ones should go together
    (`MRLANG_LINES_MANY`).
 
-Until 1 and 3 are done and 6 is measured, `ShotSense` keeps its handmade kernels.
+Until 3 is done and 6 is measured, `ShotSense` keeps its handmade kernels.
 
 ### Wavelets on a processor
 

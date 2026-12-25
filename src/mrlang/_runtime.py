@@ -777,17 +777,23 @@ def _panel_kernel(text: str, plain):
         return None
     fused.restype = ctypes.c_int
 
-    def run(*args) -> None:
+    def run(*args, instead: bool = True) -> bool:
+        """``instead``: the plain kernel runs where this one does not take the
+        product.  Whether there is a result."""
         code = fused(*args)
         if code in (1, 4) and plain is not None:
-            LINE_CALLS["plain"] += 1
-            return plain(*args)
+            if instead:
+                LINE_CALLS["plain"] += 1
+                plain(*args)
+            return instead
         LINE_CALLS["fused"] += 1
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
+        return True
 
     run.fused = True
-    if isinstance(plain, ctypes._CFuncPtr):
+    run.form = symbol(text, True)
+    if plain is None or isinstance(plain, ctypes._CFuncPtr):
         # Both have an address: a solver's loop calls them without Python.
         run.line, run.plain = fused, plain
     return run
@@ -920,11 +926,12 @@ def _callback_kernel(text: str, otherwise, inside):
         return None
     made = _line_kernel(text, otherwise, [lib])
 
-    def run(*args) -> None:
+    def run(*args, instead: bool = True) -> bool:
         lib.mrlang_callbacks_last_alone(alone)
-        made(*args)
+        return made(*args, instead=instead)
 
     run.fused = run.inside = True
+    run.form = symbol(text, True), "callbacks"
     return run
 
 
@@ -969,6 +976,20 @@ def can_add(device) -> bool:
     """Whether a kernel that ran since the last question can: it says so
     itself, as it asks whether it should (``keeps``, runtime/cuda/lines/lines.cuh)."""
     return any([lib.mrlang_lines_tune(7, 0) > 0 for lib in _adders(device)])
+
+
+def heard_again(device) -> None:
+    """``can_add`` answers yes to the next question."""
+    for lib in _adders(device):
+        lib.mrlang_lines_tune(7, 1)
+
+
+@functools.cache
+def host_settings():
+    """``mrlang_lines_tune`` of the processor's line kernels, if those say what they
+    can beside filling an array nobody reads; None for a library without that."""
+    tune = getattr(cpu_lines(), "mrlang_lines_tune", None)
+    return tune if tune is not None and tune(9, 0) >= 0 else None
 
 
 def lines_wait(event) -> None:
@@ -1171,7 +1192,7 @@ def _line_kernel(text: str, plain, libraries=None):
         fused.restype = ctypes.c_int
     import torch
 
-    def run(*args) -> None:
+    def run(*args, instead: bool = True) -> bool:
         # 1: a length (or, with cuFFTDx, a number of coefficients) the
         # kernel does not take; 4: a launch the card refused.  Nothing but
         # scratch was written: the next library's kernel runs, then the
@@ -1197,8 +1218,10 @@ def _line_kernel(text: str, plain, libraries=None):
         for each in line_libraries():
             each.mrlang_lines_forget()
         if code in (1, 4) and plain is not None:
-            LINE_CALLS["plain"] += 1
-            return plain(*args)
+            if instead:
+                LINE_CALLS["plain"] += 1
+                plain(*args)
+            return instead
         LINE_CALLS["fused"] += 1
         if code:
             raise RuntimeError(f"mrlang line kernel failed with code {code}")
@@ -1208,8 +1231,10 @@ def _line_kernel(text: str, plain, libraries=None):
             from . import _choices
 
             _choices.blocks(lib, torch.device("cuda", torch.cuda.current_device()))
+        return True
 
     run.fused = True
+    run.form = symbol(text, True)
     return run
 
 
