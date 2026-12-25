@@ -551,7 +551,7 @@ def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
     if wrapped or x.is_conj() or not x.is_contiguous():
         return False
     lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
-    if lib is None or how is None:
+    if not hasattr(lib, "mrlang_cpu_shrink") or how is None:
         return False
     if x.numel():
         at, threads = x.data_ptr(), torch.get_num_threads()
