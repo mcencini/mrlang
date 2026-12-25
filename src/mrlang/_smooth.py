@@ -207,22 +207,41 @@ def _implicit(x, normal, b, prior, iters: int) -> torch.Tensor:
 
 
 def _bending(slope, point):
-    """The derivative of ``slope``, a function of ``point``, times an image."""
+    """The derivative of ``slope``, a function of ``point``, times an image, added to an
+    array."""
 
-    def bend(p):
-        return torch.autograd.grad(slope, point, p, retain_graph=True)[0]
+    def bend(p, into):
+        into.add_(torch.autograd.grad(slope, point, p, retain_graph=True)[0])
 
     return bend
 
 
-def _more(u, p, alpha: float) -> None:
-    """``u += alpha p``, a part after another where ``u`` waits on the host."""
-    if u.device == p.device:
-        u.add_(p, alpha=alpha)
-        return
-    for into, part in zip(*(t.view(-1).split(_PART) for t in (u, p)), strict=True):
-        new = into.to(p.device, non_blocking=True).add_(part, alpha=alpha)
-        into.copy_(new, non_blocking=True)
+class _Upwards(Exception):
+    """A direction along which the energy does not curve up."""
+
+
+class _Bowl:
+    """``N + d2g`` for conjugate gradients, which end where it is not positive."""
+
+    def __init__(self, bend, normal) -> None:
+        self.bend, self.normal = bend, normal
+
+    def __call__(self, p, out):
+        if isinstance(self.normal, float):  # a multiple, with no array for it
+            torch.mul(p, self.normal, out=out)
+        else:
+            out.copy_(self.normal(p))
+        self.bend(p, out)
+        if _dot(p, out) <= 0:
+            raise _Upwards
+        return out
+
+    def program_in(self, pool):
+        """For the loop in C++, whose solution so far is what counts at the end."""
+        self.solution = pool.buffers[0]
+        made = _native.Program(self, pool)
+        made.direct.add(0)  # it is given its output
+        return made
 
 
 def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
@@ -232,32 +251,36 @@ def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
     gradient that is a sum of ever smaller terms, no more digits are taken than are
     asked for.  The result, which a step only adds to, waits on the host where a card
     has no room for it."""
-    tol = max(tol, _tape._WITHIN.get())
+    tol, system = max(tol, _tape._WITHIN.get()), _Bowl(bend, normal)
     with torch.no_grad(), images_only():
-
-        def apply(p):
-            if isinstance(normal, float):  # a multiple, with no array for it
-                return bend(p).add_(p, alpha=normal)
-            return bend(p).add_(normal(p))
-
-        away = _stream.apart(w, 4, w.device, [1])
-        u = (_stream.beside(w) if away else torch.empty_like(w)).zero_()
-        r, p = w.clone(), w.clone()
-        size = first = _dot(r, r)
-        for _ in range(iters):
-            if size <= tol**2 * first:
-                break
-            Ap = apply(p)
-            along = _dot(p, Ap)
-            if along <= 0:  # not convex there
-                break
-            _more(u, p, size / along)
-            r.add_(Ap, alpha=-size / along)
-            del Ap
-            size, last = _dot(r, r), size
-            p.mul_(size / last).add_(r)
-        del r, p
+        if _native.library(w) is None:
+            return _inverse_in_python(system, w, iters, tol)
+        apart = _stream.apart(w, 4, w.device, [1])
+        try:
+            u = _native.cg(system, w, 0.0, None, iters, tol, 1, apart=apart)
+        except _Upwards as end:
+            u = system.solution
+            end.__traceback__ = None  # it holds the arrays, and they hold it
         return u if u.device == w.device else _stream.fetched(u, w.device)
+
+
+def _inverse_in_python(system, w, iters: int, tol: float):
+    """The same in PyTorch: the reference, and for real images."""
+    u, r, p, Ap = torch.zeros_like(w), w.clone(), w.clone(), torch.empty_like(w)
+    size = first = _dot(r, r)
+    for _ in range(iters):
+        try:
+            system(p, Ap)
+        except _Upwards:
+            break
+        step = size / _dot(p, Ap)
+        u.add_(p, alpha=step)
+        r.add_(Ap, alpha=-step)
+        size, last = _dot(r, r), size
+        if size <= tol**2 * first:
+            break
+        p.mul_(size / last).add_(r)
+    return u
 
 
 class _Proximal(torch.autograd.Function):
@@ -308,10 +331,6 @@ class _Proximal(torch.autograd.Function):
             *(None, None, None, u.mul_(c) if wants[0] else None, by_step),
             *(next(made).neg() if on else None for on in wants[2:]),
         )
-
-
-#: Values that cross at a time to a sum on the host.
-_PART = 1 << 21
 
 
 def _norm(x) -> float:

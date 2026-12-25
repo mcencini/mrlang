@@ -38,8 +38,12 @@ def main():
     print("| planes | gradient | curvature | weights |\n|---|---|---|---|")
     for count in a.planes:
         _wcrr._Job._step = lambda job, images=1, count=count: count
-        bend, cells = prior._bending(x, x.device), []
-        for run in (lambda: prior._both(x), lambda bend=bend: bend(x), learned):
+        bend, g, cells = prior._bending(x, x.device), torch.zeros_like(x), []
+        for run in (
+            lambda g=g: prior._climb(x, g, False),
+            lambda bend=bend, g=g: bend(x, g),
+            learned,
+        ):
             took = []
             for _ in range(a.runs + 1):
                 if a.device == "cuda":

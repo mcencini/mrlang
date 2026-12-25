@@ -1087,8 +1087,9 @@ class SmoothPrior(Prior):
         return self.net.by_planes(flat, *self._given(), energy, gradient, scale=self.scale, device=device)  # fmt: skip # noqa: E501
 
     def _bending(self, x, device):
-        """The second derivative at ``x``, as a function of the image it is applied to,
-        on ``device``; None where the network has no such function of its own."""
+        """The second derivative at ``x``, as a function of an image on ``device`` and
+        of the array to which it adds the result; None where the network has no such
+        function of its own."""
         if not hasattr(self.net, "bending"):
             return None
         weight, space = plain(self.weight), x.shape[-self.spatial :]
@@ -1096,10 +1097,7 @@ class SmoothPrior(Prior):
         flat = x.reshape(-1, *space)
         bend = self.net.bending(flat, *self._given(), scale=self.scale, device=on)
 
-        def bent(p):
-            return bend(p.reshape(-1, *space)).mul_(weight).view(p.shape)
-
-        return bent
+        return lambda p, into: bend(p.view(-1, *space), into.view(-1, *space), weight)
 
     def _along(self, x, direction, device):
         """The inner product of the gradient at ``x`` and ``direction``, recorded for

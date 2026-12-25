@@ -234,11 +234,12 @@ class WCRR(nn.Module):
 
     def bending(self, x, sigma, *, scale=1.0, device=None):
         """The second derivative of the energies at ``x``, as a function of the image it
-        is applied to, which returns one where that is.  ``x`` may be on the host."""
+        and an array are given to: it adds a multiple of the result to the array, the
+        multiple being the last argument.  ``x`` may be on the host."""
         job = _Job(self, x, sigma, False, True, float(scale), device).ready()
         with torch.no_grad():
             given = self._levels(self.beta, sigma)
-        return lambda direction: job.bent(x, given, direction)
+        return lambda direction, *into: job.bent(x, given, direction, into)
 
     def along(self, x, sigma, direction, *, scale=1.0, device=None):
         """The inner product of the gradient at ``x`` and ``direction``, to be
@@ -831,10 +832,12 @@ class _Job:
             g = g.to(x.device)
         return (total if self.energy else None), (g if self.gradient else None)
 
-    def bent(self, x, given, direction):
-        """The second derivative of the energies at ``x``, times ``direction``."""
+    def bent(self, x, given, direction, into=None):
+        """The second derivative of the energies at ``x``, times ``direction``; ``into``
+        as ``by_planes``."""
         beta, scales, depth = *given[:2], self.depth
-        step, out = self._step(2), torch.empty_like(direction)
+        step = self._step(2)
+        out = torch.empty_like(direction) if into is None else into[0]
         with torch.no_grad():
             for k in range(self.count):
                 levels = beta, scales[k % len(scales)]
@@ -846,8 +849,12 @@ class _Job:
                     along = self._enter(direction[k], start, stop, 1.0)
                     g = roll.push(part, along, stop == depth)
                     if g.shape[1]:
-                        into = self._of(out[k], at, g.shape[1])
-                        into.copy_(self._leave(direction, g, 1.0))
+                        there = self._of(out[k], at, g.shape[1])
+                        part = self._leave(direction, g, 1.0)
+                        if into is None:
+                            there.copy_(part)
+                        else:
+                            there.add_(part, alpha=into[1])
                         at += g.shape[1]
         return out
 
