@@ -344,7 +344,9 @@ def _ir(
     return ll
 
 
-_IMAGE = re.compile(r'(_kernel_bin_cst = internal constant )\[(\d+) x i8\] c"([^"]*)"')
+_IMAGE = re.compile(
+    r'(_kernel(?:_\d+)?_bin_cst = internal constant )\[(\d+) x i8\] c"([^"]*)"'
+)
 _ESCAPE = re.compile(rb"\\([0-9A-Fa-f]{2})")
 
 
@@ -355,7 +357,8 @@ def _deflate_images(code: str) -> str:
     (mgpuModuleLoadJIT in runtime/cuda/driver.c, with zlib's puff): a few
     milliseconds, once per kernel and process.  The image becomes "MRZ1",
     the lengths of the text and of the deflated data as 32-bit little-endian
-    numbers, and the data as a raw deflate stream."""
+    numbers, and the data as a raw deflate stream.  A form's second and further
+    kernels are images of their own, ``..._kernel_0_bin_cst`` and so on."""
 
     def pack(m: re.Match) -> str:
         raw = _ESCAPE.sub(

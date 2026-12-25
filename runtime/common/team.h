@@ -28,15 +28,20 @@ struct Threads {
   __device__ __forceinline__ bool first() const { return threadIdx.x == 0; }
 };
 
+/// A loop over a small matrix, written out where its size is known when compiled: an
+/// entry asked for by a number that is not keeps the matrix on the thread's stack, in
+/// the card's memory.
+#define MRLANG_EACH _Pragma("unroll")
+
 /// One thread of a card with a problem of its own, as `Alone` is on the CPU.
 struct Single {
   template <class F> __device__ __forceinline__ void each(int n, F f) const {
-    for (int i = 0; i < n; ++i)
+    MRLANG_EACH for (int i = 0; i < n; ++i)
       f(i);
   }
   template <class F> __device__ __forceinline__ void each(int n, int m, F f) const {
-    for (int i = 0; i < n; ++i)
-      for (int j = 0; j < m; ++j)
+    MRLANG_EACH for (int i = 0; i < n; ++i)
+      MRLANG_EACH for (int j = 0; j < m; ++j)
         f(i, j);
   }
   __device__ __forceinline__ void sync() const {}
@@ -48,6 +53,7 @@ struct Single {
 #else
 
 #define MRLANG_TEAM static
+#define MRLANG_EACH
 
 namespace mrlang {
 

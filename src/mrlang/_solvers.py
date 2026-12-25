@@ -146,7 +146,8 @@ def cg(
     settings = {"iters": iters, "tol": tol, "check": check, "precond": precond}
     settings["device"] = device
     with torch.no_grad():
-        x = _cg(normal, b, given, x0, **settings)
+        noise = _above_rounding(0, b, _NOISE) / tol
+        x = _cg(normal, b, given, x0, **settings, noise=noise)
     if not torch.is_grad_enabled():
         return x
     # dx = (N + lam)^-1 (db - dN x - dlam x): the residual at the solution
@@ -242,8 +243,11 @@ class _At:
 
 
 def _cg(
-    normal, b, lam, x0, iters, tol, check, precond=None, device=None
+    normal, b, lam, x0, iters, tol, check, precond=None, device=None, noise=0.0
 ) -> torch.Tensor:
+    """``noise`` is what rounding leaves of the residual, as a share of ``tol``: of a
+    part of the image, whose tolerance is made from the whole, it is that of the whole.
+    """
     device = b.device if device is None else _stream._device(torch.device(device))
     stack = _places.images(normal, [], b)
     if stack is None:
@@ -257,7 +261,7 @@ def _cg(
         if parts is not None:
 
             def run(N, b, _, x0, launch):
-                _native.cg(N, b, lam, x0, iters, tol, check, launch=launch)
+                _native.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
 
             given = b[None] if stack is None else stack
             x = _each.solve(parts, "cg", run, given, x0, tol)
@@ -265,7 +269,7 @@ def _cg(
                 return x.view(b.shape)
 
             def part(N, b, _, x0, tol):
-                return _cg(N, b, lam, x0, iters, tol, check)
+                return _cg(N, b, lam, x0, iters, tol, check, noise=noise)
 
             return parts.solve(part, x0, tol, stack).view(b.shape)
         laid = _layout.plan(normal, [], one, device, iters * count)
@@ -274,7 +278,9 @@ def _cg(
 
             def turned(b, x0):
                 given = order.normal, order.there(b), lam, order.there(x0)
-                return order.back(_cg(*given, iters, tol, check, device=device))
+                return order.back(
+                    _cg(*given, iters, tol, check, device=device, noise=noise)
+                )
 
             if stack is None:
                 return turned(b, x0)
@@ -283,7 +289,7 @@ def _cg(
         # Images that have nothing to do with one another, each with the steps
         # that suit it, in the working memory of one.
         def alone(b, x0):
-            return _cg(normal, b, lam, x0, iters, tol, check, precond, device)
+            return _cg(normal, b, lam, x0, iters, tol, check, precond, device, noise)
 
         return _places.each(alone, [], stack, x0).view(b.shape)
     # x, r, p and q, and z.
@@ -292,23 +298,24 @@ def _cg(
     if is_real(b) and solver_library(device.type, b.dtype == torch.float64):
         if isinstance(normal, LinearOperator):  # the solution is complex
             x0 = None if x0 is None else x0 + 0j
-            return _cg(normal, b + 0j, *(lam, x0, iters, tol, check, precond, device))
+            more = lam, x0, iters, tol, check, precond, device, noise
+            return _cg(normal, b + 0j, *more)
         if precond is None:
             pairs = Pairs(b)
             given = pairs.function(normal), pairs.join(b), lam
             start = None if x0 is None else pairs.join(x0)
-            x = _cg(*given, start, iters, tol, check, None, device)
+            x = _cg(*given, start, iters, tol, check, None, device, noise)
             return pairs.split(x)
     if _native.library(b, device) is None:
         with _stream.reserve(b, vectors, device):
             if device == b.device:
-                return _cg_in_python(*args)
+                return _cg_in_python(*args, noise=noise)
             args = (normal, b.to(device), lam, _to(x0, device), *args[4:])
-            return _cg_in_python(*args).to(b.device)
+            return _cg_in_python(*args, noise=noise).to(b.device)
     # The preconditioner reads r, so r is not apart from it.
     apart = _stream.apart(b, vectors, device, [1] * (2 if precond is None else 1))
     with _stream.reserve(b, vectors - apart, device):
-        x = _native.cg(*args, device=device, apart=apart)
+        x = _native.cg(*args, device=device, apart=apart, noise=noise)
     return _native.home(x, b.device)
 
 
@@ -322,7 +329,9 @@ def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
     return None if x is None else x.to(device)
 
 
-def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0):
+def _cg_in_python(
+    normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0, noise=0.0
+):
     """The same loop in PyTorch: for devices without the native module."""
     if x0 is None:
         x = torch.zeros_like(b)
@@ -338,7 +347,7 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0)
     p = z.clone()
     rs = _dot(r, z)
     # Nothing regularizes it: further steps are rounding, and may be long.
-    noise = 0.0 if lam else (_above_rounding(0, b, _NOISE) ** 2) * _dot(b, b)
+    least = 0.0 if lam else _above_rounding(noise * tol, b, _NOISE) ** 2 * _dot(b, b)
     stop = (tol * torch.linalg.vector_norm(b)) ** 2 if tol > 0 else None
     if drop:
         left = drop**2 * _dot(r, r)
@@ -356,7 +365,7 @@ def _cg_in_python(normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0)
         # which ADMM needs to keep going.
         if stop is not None and (i + 1) % check == 0 and bool(size <= stop):
             break
-        if bool(size <= noise):
+        if bool(size <= least):
             break
         z = r if precond is None else precond.op(r)
         rs_new = size if precond is None else _dot(r, z)
@@ -477,7 +486,10 @@ def _counted(prior):
 
 def _one_prior(prior, who: str, several: str) -> None:
     if isinstance(prior, list | tuple):
-        raise TypeError(f"{who} takes one prior: for several use {several}")
+        raise TypeError(
+            f"{who} takes one prior: for several use mr.priors.Average, the mean of "
+            f"their steps, or {several} for their sum"
+        )
 
 
 def _check_untransformed(prior, shape) -> None:

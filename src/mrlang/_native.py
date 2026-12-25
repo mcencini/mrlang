@@ -1058,6 +1058,7 @@ class System(ctypes.Structure):
         ("inverse", ctypes.POINTER(_Program)),
         ("grid", ctypes.POINTER(Grid)),
         ("parts", ctypes.POINTER(Parts)),
+        ("noise", ctypes.c_double),
     ]
 
 
@@ -1359,6 +1360,7 @@ def cg(
     device=None,
     apart=0,
     launch=_run,
+    noise=0.0,
 ) -> torch.Tensor:
     """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
     into q, which nobody reads between two products.
@@ -1382,6 +1384,7 @@ def cg(
         z, inverse = CG_Q, Program(precond.op, pool)
     c = program.struct()
     system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, z)
+    system.noise = noise
     if inverse is not None:
         system.inverse = ctypes.pointer(inverse.struct())
     args = (x.numel(), started, tol, iters, max(check, 1))
