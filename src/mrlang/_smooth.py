@@ -252,6 +252,28 @@ class _Bowl:
         return made
 
 
+def _inverses(bend, c: float, w, iters: int, spatial: int, tol: float = 1e-5):
+    """``_inverse`` where the second derivative takes each image by itself, that of image
+    ``k`` being ``bend(k)``: one after another, in the memory for one.  What is left of
+    all together is within ``tol``, so a faint image takes fewer steps.  The result is on
+    the host where a card has no room for it."""
+    tol, w = max(tol, _tape._WITHIN.get()), w.resolve_conj()
+    flat = w.reshape(-1, *w.shape[-spatial:])
+    if len(flat) == 1:
+        return _inverse(bend(0), c, w, iters, tol)
+    sizes = [_norm(v) for v in flat]
+    left = tol * math.hypot(*sizes) / math.sqrt(len(flat))
+    away = _stream.apart(w, 1 + 4 / len(flat), w.device, [1]) > 0
+    out = _native._room(w, w.device, w.shape, apart=away)
+    for k, (v, into) in enumerate(zip(flat, out.view(flat.shape), strict=True)):
+        if sizes[k] == 0:
+            into.zero_()
+        else:
+            some = min(max(tol, left / sizes[k]), 0.1)
+            into.copy_(_inverse(bend(k), c, v, iters, some))
+    return _stream.fetched(out, w.device) if away else out
+
+
 def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
     """``(N + d2g)^-1 w`` by conjugate gradients, ``N`` a function or a number, with the
     second derivative ``bend`` of ``g``.  That is linear over real numbers only, so the
@@ -326,7 +348,7 @@ class _Proximal(Once):
         made, by_step = (), None
         # z - v = -step dg(z), of which ``step`` moves the solution.
         if bend := ctx.prior._bending(there, ctx.device):
-            u = _inverse(bend, c, w, ctx.iters)
+            u = _inverses(bend, c, w, ctx.iters, ctx.prior.spatial)
             if any(wants[1:]):
                 with torch.enable_grad():
                     value = ctx.prior._along(there, u.detach(), ctx.device)

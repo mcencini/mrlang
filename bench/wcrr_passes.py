@@ -38,7 +38,7 @@ def main():
     print("| planes | gradient | curvature | weights |\n|---|---|---|---|")
     for count in a.planes:
         _wcrr._Job._step = lambda *_, count=count: count
-        bend, g, cells = prior._bending(x, x.device), torch.zeros_like(x), []
+        bend, g, cells = prior._bending(x, x.device)(0), torch.zeros_like(x), []
         for run in (
             lambda g=g: prior._climb(x, g, False),
             lambda bend=bend, g=g: bend(x, g),

@@ -160,13 +160,29 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
 @pytest.mark.parametrize("normal", [0.5, lambda v: 0.5 * v])
 def test_the_system_of_the_gradient(weight, normal, monkeypatch):
     prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), weight, sigma=0.05)
-    x, w = (torch.stack([random(k)] * 2) for k in (20, 21))
-    bend = prior._bending(0.1 * x, x.device)
+    x, w = random(20), random(21)
+    bend = prior._bending(0.1 * x, x.device)(0)
 
     def solve():
         return _smooth._inverse(bend, normal, w, 20)
 
     assert rel(solve(), in_python(solve, monkeypatch)) < 1e-5
+
+
+def test_the_systems_of_several_images_one_after_another():
+    """As exact together as one solve of all, whatever their sizes; one is zero."""
+    prior = mr.priors.SmoothPrior(mr.nets.WCRR.pretrained(), 0.05, sigma=0.05)
+    sizes = (1.0, 0.1, 0.0, 1e-3)
+    x, w = (torch.stack([a * random(k) for a in sizes]) for k in (24, 25))
+    c, bend = 0.5, prior._bending(0.1 * x, x.device)
+    u = _smooth._inverses(bend, c, w, 50, 3)
+    left = w - c * u
+    for k, (v, into) in enumerate(zip(u, left, strict=True)):
+        bend(k)(-v, into)
+    assert left.norm() < 1.5e-5 * w.norm()
+    assert not u[2].any()
+    alone = _smooth._inverse(bend(1), c, w[1], 50, 1e-7)
+    assert rel(u[1], alone) < 1e-3
 
 
 def test_a_proximal_step_from_nearby(monkeypatch):
