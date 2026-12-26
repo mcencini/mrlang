@@ -7,6 +7,9 @@ fixed few; a long run, and one case again::
 
     python test_random_solves.py 0 20000
     python test_random_solves.py 1234
+
+Every fourth seed also draws a solve of 40 to 150 steps with a prior whose blocks move
+from step to step, and compares its implicit gradient with that of the iterations.
 """
 
 import collections
@@ -335,6 +338,100 @@ def gap(seed, draw=draw):
     return off, close
 
 
+# --- long solves with a gradient ------------------------------------------------------
+
+
+def moving(r, shape, weight):
+    """A prior whose step differs from one iteration to the next, or whose derivative
+    is not its own adjoint, or both."""
+    how = {"randshift": r.random() < 0.7, "seed": r.randint(0, 9)}
+    kind = r.choice(["wavelet", "wavelet", "sparse", "rank"])
+    if kind == "wavelet":
+        how["family"] = r.choice(["dau2", "db4", "cdf44"])
+        how["edges"] = r.choice(["mirror", "mirror", "periodic"])
+        return mr.priors.Wavelet((-2, -1), weight, **how)
+    how["block"] = r.choice([3, 4, 5])
+    if kind == "rank":
+        return mr.priors.LocallyLowRank((-2, -1), weight, 0, **how)
+    return mr.priors.LocallySparse((-2, -1), weight, **how)
+
+
+def long_case(seed, sides=(16, 20, 24), device="cpu"):
+    """Slices or frames of an undersampled Cartesian image, large enough for the shifts
+    of a wavelet to matter; the arrays, the normal operator in double precision and the
+    prior."""
+    r = random.Random(seed)
+    g = torch.Generator().manual_seed(seed)
+    shape = r.choice([1, 3]), r.choice(sides), r.choice(sides)
+
+    def noise(*size):
+        return torch.randn(size, dtype=torch.complex128, generator=g)
+
+    def smooth(v, keep):
+        k = torch.fft.fft2(v)
+        for a, n in ((-2, shape[1]), (-1, shape[2])):
+            far = torch.fft.fftfreq(n).abs() * n <= keep
+            k = k * (far[:, None] if a == -2 else far)
+        return torch.fft.ifft2(k)
+
+    maps = smooth(noise(4, 1, *shape[1:]), 2).expand(4, *shape)
+    maps = (maps / maps.abs().square().sum(0).sqrt().clamp_min(1e-6)).to(device)
+    mask = (torch.rand(shape[1:], generator=g) < 1 / r.choice([2, 3, 4])).to(device)
+    truth = smooth(noise(*shape), r.choice([5, 12]))
+    truth = (truth / truth.abs().max()).to(device)
+
+    taken = torch.fft.ifftshift(mask)  # the middle of k-space is in the mask's middle
+
+    def normal(v):
+        k = torch.fft.fft2(maps * v, norm="ortho") * taken
+        return (maps.conj() * torch.fft.ifft2(k, norm="ortho")).sum(0)
+
+    b = normal(truth) + 0.05 * normal(noise(*shape).to(device))
+    how = {"fast": r.random() < 0.6, "iters": r.choice([40, 80, 150])}
+    how["weight"] = r.choice([0.001, 0.003, 0.01])
+    prior = moving(r, shape, how["weight"])
+    return maps, mask, truth, normal, b, prior, how
+
+
+def long_gap(seed, runs=3, **where):
+    """How far the gradient of a solve of 40 steps and more is off, and what is allowed.
+
+    The reference is that of every step of the written-out iterations.  With shifts it
+    is another one for each sequence of them, hence the mean of ``runs`` sequences.
+    The measure is how far they are from it, and one without the last quarter of the
+    steps: neither gradient is better than its solve has converged."""
+    maps, mask, truth, N, b, prior, how = long_case(seed, **where)
+    step, rho, iters = 0.9, 0.2, how["iters"]
+
+    def written(prior, iters):
+        y = b.clone().requires_grad_()
+        if how["fast"]:
+            x = fista(N, y, prior, [step] * iters)
+        else:
+            x = admm(N, y, [prior], [rho] * iters, 1.0)
+        return torch.autograd.grad((x - truth).abs().square().sum(), y)[0]
+
+    pulls = [written(copy.deepcopy(prior), iters)]
+    for k in range(1, runs if shifted(prior) else 1):
+        own = copy.deepcopy(prior)
+        own._generator.manual_seed(100 + k)
+        pulls.append(written(own, iters))
+    mean = sum(pulls) / len(pulls)
+    before = written(copy.deepcopy(prior), 3 * iters // 4)
+    A = mr.Sense(maps.to(torch.complex64), mask=mask)
+    given = b.to(torch.complex64).requires_grad_()
+    if how["fast"]:
+        got = mr.fista(A.N, given, prior, step=step, iters=iters)
+    else:
+        exact = {"cg_iters": 60, "cg_tol": 1e-7}
+        got = mr.admm(A.N, given, prior, rho=rho, iters=iters, **exact)
+    (pull,) = torch.autograd.grad((got - truth).abs().square().sum(), given)
+    size = float(mean.norm())
+    spread = max(float((p - mean).norm()) / size for p in [*pulls, before])
+    how |= {"prior": prior, "shape": tuple(b.shape), "spread": round(spread, 3)}
+    return float((pull - mean).norm()) / size, 0.3 + 1.2 * spread, how
+
+
 def told(seed, draw=draw):
     *_, priors, how = case(seed, draw)
     return f"{said(seed, draw)} {how} {priors}"
@@ -348,6 +445,39 @@ def test_random_solves_are_the_written_out_iterations(some):
         except NotImplementedError:
             continue
         assert max(off.values()) < close, (off, told(seed))
+
+
+#: Differentiated at one fixed shift these were 0.5 to 8 times their own size off.
+LONG = [5, 7, 10, 19, 20, 22, 30, 47, 56, 87, 139]
+
+
+@pytest.mark.parametrize("seed", [*LONG, *range(5)])
+def test_the_gradient_of_a_long_solve(seed):
+    off, close, how = long_gap(seed)
+    assert off < close, (off, how)
+
+
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+def test_a_gradient_that_cannot_be_found_is_an_error(solver):
+    """Of a step that throws the image about, so that no solve settles."""
+    maps, mask, truth, _, b, *_ = long_case(0)
+    A = mr.Sense(maps.to(torch.complex64), mask=mask)
+    given = b.to(torch.complex64).requires_grad_()
+
+    def wild(v, t):
+        return torch.view_as_complex(torch.sin(9 * torch.view_as_real(v)))
+
+    if solver == "fista":
+        x = mr.fista(A.N, given, wild, step=0.9, iters=40)
+    else:
+
+        class Wild(mr.priors.Prior):
+            def prox(self, v, step):
+                return wild(v, step)
+
+        x = mr.admm(A.N, given, Wild(), rho=0.2, iters=40)
+    with pytest.raises(RuntimeError, match="gradient of this solve cannot be found"):
+        x.abs().square().sum().backward()
 
 
 @pytest.mark.parametrize("shape, axes", [((8, 6), 0), ((3, 2, 4, 5, 6), (0, 3))])
@@ -376,6 +506,14 @@ def main():
             where = f"{os.path.basename(last.filename)}:{last.lineno}"
             errors[f"{type(e).__name__} {where} {str(e)[:110]}"].append(seed)
             continue
+        if seed % 4 == 0:
+            far, most, how = long_gap(seed)
+            if not far < most:
+                wrong.append(seed)
+                print(
+                    f"{seed} gradient of a long solve {far:.2f}, {most:.2f} allowed",
+                    how,
+                )
         if not max(off.values()) < close:
             wrong.append(seed)
             print({k: f"{v:.1e}" for k, v in off.items()}, told(seed), flush=True)

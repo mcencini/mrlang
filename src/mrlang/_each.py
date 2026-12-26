@@ -119,9 +119,12 @@ def solve(
     if any(_called(p, parts.like.shape, parts.device) for p in parts.priors):
         return None
     b = b.contiguous()
-    x = torch.empty_like(b)
-    if x0 is not None:
-        x.copy_(x0)
+    if isinstance(x0, list):  # nobody else holds it
+        x = x0.pop().view(b.shape).contiguous()
+    else:
+        x = torch.empty_like(b)
+        if x0 is not None:
+            x.copy_(x0)
     items = isinstance(parts, _items.Items)
     nested = parts.places if items else None
     few = nested or parts

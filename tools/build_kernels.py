@@ -49,7 +49,7 @@ from mrlang._epg import (
 
 # noqa: E402
 from mrlang._line_times import HALF, by_tables, echoes_normal  # noqa: E402
-from mrlang._linop import form  # noqa: E402
+from mrlang._linop import RealPairs, form  # noqa: E402
 
 
 def c(*shape):
@@ -74,9 +74,19 @@ def symmetric_ramps() -> list[mr.LinearOperator]:
 
 def echoes(half: int = HALF) -> list[mr.LinearOperator]:
     """``A^H A``, ``A`` and ``A^H`` of an echo train with a field map (``_Train``),
-    one launch each: for a card alone."""
+    one launch each: for a card."""
     given = r(2, 2, 2), r(2, 3), r(2, 2 * half), r(3)
     N = echoes_normal(c(2, 2, 2, 2), *given, 2)
+    back, turned, E, C = N._factors()
+    # And on an image that is real, or but for a phase, in half the memory.
+    real = [RealPairs((2, 2, 2), phase) for phase in (None, c(2, 2, 2))]
+    return [N, E @ C, back @ turned, *(R.H @ N @ R for R in real)]
+
+
+def echo_trains() -> list[mr.LinearOperator]:
+    """The same for a processor, where a run is a whole shot."""
+    given = r(2, 2, 2), r(2, 3), r(2, 2), r(3)
+    N = echoes_normal(c(2, 2, 2, 2), *given, 2, whole=True)
     back, turned, E, C = N._factors()
     return [N, E @ C, back @ turned]
 
@@ -786,6 +796,8 @@ def catalog() -> list[mr.LinearOperator]:
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
     ops.append(_turned((2, 2, 2)))
+    for storage in (None, torch.bfloat16):
+        ops += [_series(storage), _series(storage, own=True)]
     for matrix in (None, r, c):
         for storage in (None, torch.bfloat16):
             ops.append(_columned((2, 2, 2), storage, matrix))
@@ -848,6 +860,17 @@ def _columned(
     N = C.H @ F.H @ K @ F @ C
     S = mr.Diagonal(r(*shape), C.ishape)
     return S @ N @ S if scaled else N
+
+
+def _series(storage=None, own=False) -> mr.LinearOperator:
+    """Flat images whose patterns are alike along the readout, without the transform
+    there (runtime/cuda/lines/series.cuh).  ``own``: each with maps of its own."""
+    from mrlang._layout import _Lines
+
+    shape = (2, 2, 2)
+    C = mr.Coils(c(2, 2 if own else 1, 2, 2), shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(2,), centred=False)
+    return C.H @ F.H @ _Lines(r(2, 2, 1), C.oshape) @ F @ C
 
 
 def _turned(shape) -> mr.LinearOperator:
@@ -931,6 +954,10 @@ def model_catalog() -> list[mr.LinearOperator]:
             real = mr.RealPart((2,) * rank, 1, c(*(2,) * (rank - 1)))
             # The last: the projection onto images of one phase (mr.pocs).
             ops += [real, real.H, real @ real.H]
+        # The same images in half the memory (_real.halved).
+        for phase in (None, c(*(2,) * rank)):
+            R = RealPairs((2,) * rank, phase)
+            ops += [R, R.H]
     for ndim in (2, 3):
         space = (2,) * ndim
         J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)
@@ -1135,7 +1162,9 @@ def main() -> None:
     forms = both_parities(catalog())
     for kind in kinds:
         # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
-        more = [(WAVELET_LINES, False)] if kind == "cpu" else both_parities(echoes())
+        more = both_parities(echo_trains() if kind == "cpu" else echoes())
+        if kind == "cpu":
+            more.append((WAVELET_LINES, False))
         build("kernels", kind, forms + more, out, target)
 
 

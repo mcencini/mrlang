@@ -255,3 +255,22 @@ def test_wave_encoding_there_and_back(volume, readout, factors, built):
     y, launches = ran(built, op, x, slabs=1)  # asked for by its passes
     assert launches == 5 * 2
     assert off(y, want) < 1e-5
+
+
+@pytest.mark.parametrize("kind", ["cube", "chain"])
+def test_compiled_in_parts(kind, tmp_path):
+    """As in the library: every launch is in one of its parts, and in no other."""
+    if kind == "chain":
+        volume = (6, 128, 10)
+        op, want = wave(volume, 30, True)
+        x = complexes(*volume, generator=torch.Generator().manual_seed(1))
+    else:
+        volume = (6, 128, 8)
+        op, x = points(2, *volume)
+        want = op
+    unit, weights = card_on_host.emitted(op, tmp_path)
+    least = ("MRLANG_CUBE_LEAST=1",)
+    lib = card_on_host.lines(tmp_path, unit, define=least, parts=True)
+    y, launches = ran(lambda _: (weights, lib), op, x)
+    assert launches == 3 * 2
+    assert off(y, want(x)) < 1e-5

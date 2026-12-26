@@ -37,6 +37,25 @@ def test_bytes_a_voxel_are_those_of_the_passes():
     assert traffic.moved(launches, 3) == (56.0, 12.0)
 
 
+@pytest.mark.skipif(
+    not card_on_host.COUNTING or not OPT.exists(), reason="needs clang and mrlang-opt"
+)
+@pytest.mark.parametrize("size, twice", [(192, 0), (256, 1 / 8)])
+def test_slices_in_the_cache_read_their_maps_once(size, twice):
+    """Or again in the rows that shared memory has no room for (planes.h)."""
+    import limits
+    import traffic
+
+    coils, n = 2, 16
+    with traffic.cost_cases.there():
+        op = limits.lines_of_a_volume((32, n, n), coils)
+    slow, cached = traffic.moved(
+        traffic.kernel_counts(op, (size / n) ** 2, planes=True)
+    )
+    assert slow == pytest.approx(8 * coils * (2 + twice) + 8)
+    assert cached > 0
+
+
 def test_calls_that_move_more_than_one_would_are_faults():
     import traffic
 
@@ -106,3 +125,23 @@ def test_slow_loads_and_lost_arithmetic_are_faults():
     assert len(machine_code.faults(now, None)) == 2
     assert not machine_code.faults(now, now)
     assert len(machine_code.faults(now, now | {"float": 2})) == 1
+
+
+def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
+    """Every place of the first axis is an image of its own then, as it lies: no
+    transform along that axis, and no turning of the maps (1.6 ms for 6.1 on an A40)."""
+    import traffic
+    from mrlang import _lattice, _runtime
+
+    if _runtime.lines() is None:
+        pytest.skip("no line kernels for a card are installed")
+    shape = (40, 256, 256)
+    for partitions, axes in ((1, (2, 3)), (40, (1, 2))):
+        some = torch.arange(256)[:, None] % 7 % 3 == 0
+        some = some.repeat(partitions, 1, 1)
+        some[0, 100] = True  # one line that no other partition has
+        maps = torch.ones(8, *shape, dtype=torch.complex64)
+        op = traffic.on_card(mr.Sense(maps, mask=some.float()).N)
+        with traffic.an_a40() as device:
+            made = _lattice.stand_in(op, device)
+        assert [f.axes for f in made._factors() if type(f) is mr.FFT] == [axes]

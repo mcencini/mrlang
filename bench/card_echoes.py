@@ -20,6 +20,11 @@ import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from mrlang import _line_times, _runtime  # noqa: E402
 
+try:
+    from mrlang._linop import RealPairs  # noqa: E402
+except ImportError:  # code of an earlier round, timed beside this
+    RealPairs = None
+
 #: The pass's options, and half the lines of a run.
 WAYS = {
     "4x8-96": ("coils=4 places=8 registers=96", 4),
@@ -40,13 +45,16 @@ def build(out):
         _compile._CUDA[0][at] = f"--mri-lower-echoes={how}"
         folder = out / f"echoes-{name}"
         folder.mkdir(parents=True, exist_ok=True)
-        forms = build_kernels.both_parities(build_kernels.echoes(half))
+        pairs = [RealPairs((2, 2, 2), p) for p in (None, torch.ones(2, 2, 2) + 0j)]
+        forms = build_kernels.echoes(half) + [f for R in pairs for f in (R, R.H)]
+        forms = build_kernels.both_parities(forms)
         build_kernels.build("kernels", "cuda", forms, folder, _compile.host_target())
     _compile._CUDA[0][:] = first
 
 
 def beside(way, folder):
     """The library of a shape, asked before the installed ones."""
+    _line_times.HALF = WAYS[way][1]
     path = pathlib.Path(folder).resolve() / f"echoes-{way}" / "kernels_cuda.so"
     _runtime._libraries("cuda", False).insert(0, ctypes.CDLL(str(path)))
 
@@ -56,7 +64,6 @@ def run(way, case, device, repeats):
     from bench_epi import CASES, lattice, scene, timed
     from protocols import SPACING, field_map
 
-    _line_times.HALF = WAYS[way][1]
     shape, ry, rz, pf = CASES[case]
     maps, x = (v.to(device) for v in scene(shape, 12))
     mask = lattice(shape, ry, rz, pf)[:, :, None].float().to(device)
@@ -70,7 +77,7 @@ def run(way, case, device, repeats):
     y = A(x)
     for name, op, v in ("normal", A.N, x), ("there", A, x), ("back", A.H, y):
         got = op(v)
-        A.own._normal = ()  # by matrices
+        A.own._normal = (None,)  # by matrices
         off = op(v).sub_(got).norm() / got.norm()
         A.own._normal = (N,)
         del got

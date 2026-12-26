@@ -116,3 +116,20 @@ def test_a_round_by_the_command_line(tmp_path):
     row = json.loads(out.read_text())
     assert row["ms"] > 0 and len(row["runs"]) == 2 and row["error"] < 2e-6
     assert len(row["sketch"]) == 128
+
+
+def test_kernels_of_a_trace_are_added_up_by_name():
+    import by_kernel
+
+    def ran(name, ts, dur, grid):
+        args = {"grid": [grid, 1, 1], "block": [256, 1, 1]}
+        return {"cat": "kernel", "name": name, "ts": ts, "dur": dur, "args": args}
+
+    first = "void mrlang_lines::strided_kernel<mrlang_k_1a_ns::In>(int, long)"
+    events = [ran(first, 0, 10, 4), ran("k_axpy(float)", 12, 5, 9)]
+    events += [ran(first, 17, 30, 8), {"cat": "cpu_op", "ts": 0, "dur": 99}]
+    rows, idle = by_kernel.grouped(events)
+    assert idle == 2
+    assert [(r[1], r[3], r[4]) for r in rows] == [(8, 2, 40), (9, 1, 5)]
+    assert rows[0][0].startswith("strided_kernel<") and rows[1][0] == "k_axpy"
+    assert by_kernel.waits(events) == [(2, rows[0][0], "k_axpy")]

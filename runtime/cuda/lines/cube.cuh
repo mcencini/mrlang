@@ -320,7 +320,8 @@ inline unsigned cube_threads(unsigned values, const Room& room)
 	return std::min(asked, room.most);
 }
 
-/* The launches, functions of their own for the parts of a unit (MRLANG_FIRST, lines.cuh). */
+/* The launches for one W and for one S, functions of their own: a unit is compiled in parts
+ * (MRLANG_CUBES below). */
 template <unsigned W, bool FORWARD, class Op>
 bool launch_cube_side(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 {
@@ -337,7 +338,7 @@ bool launch_cube_side(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 }
 
 template <unsigned S, unsigned T, class Op>
-bool launch_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
+bool launch_cube_columns(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 {
 	static const Room room = room_of(cube_turn_kernel<S, T, Op>);
 	const size_t shared = shared_of(m.P[0], S * T);
@@ -351,46 +352,56 @@ bool launch_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 	return true;
 }
 
+template <unsigned S, class Op>
+bool launch_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	return (MORE == cube_columns(m.P[0], S)) ? launch_cube_columns<S, MORE>(m, op, grid, stream)
+						: launch_cube_columns<S, FEW>(m, op, grid, stream);
+}
+
 template <bool FORWARD, class Op>
 bool pass_cube_side(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 {
-	return cube_rows(m.W, [&](auto w) { return launch_cube_side<decltype(w)::value, FORWARD, Op>(m, op, grid, stream); });
+	return cube_rows(m.W, [&](auto w) { return launch_cube_side<decltype(w)::value, FORWARD>(m, op, grid, stream); });
 }
 
 template <class Op>
 bool pass_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 {
-	return cube_beside(m.S, [&](auto s) {
-
-		constexpr unsigned S = decltype(s)::value;
-
-		return (MORE == cube_columns(m.P[0], S)) ? launch_cube_turn<S, MORE, Op>(m, op, grid, stream)
-							: launch_cube_turn<S, FEW, Op>(m, op, grid, stream);
-	});
+	return cube_beside(m.S, [&](auto s) { return launch_cube_turn<decltype(s)::value>(m, op, grid, stream); });
 }
 
 } // namespace mrlang_lines
 
-/* The kernels of a volume run only for lengths that `cube_of` takes, and one width of
- * three then: parts 4 to 6 of a unit have the rows of a width each, part 7 the turn. */
-#define MRLANG_CUBE_SIDE(W, FORWARD, OP) template bool mrlang_lines::launch_cube_side<W, FORWARD, OP>(const mrlang_lines::Cube&, OP, mrlang_lines::cplx*, cudaStream_t);
-#define MRLANG_CUBE_TURN(S, T, MID) template bool mrlang_lines::launch_cube_turn<S, mrlang_lines::T, MID>(const mrlang_lines::Cube&, MID, mrlang_lines::cplx*, cudaStream_t);
+/* The parts of a unit with a cube (MRLANG_FIRST, lines.cuh), before the first use: part 0
+ * says that its launches are elsewhere, 4 to 6 hold the rows by W, 7 and 8 the turn by S. */
+#define MRLANG_CUBE_ROWS(W, IN, OUT, HOW) \
+	HOW template bool mrlang_lines::launch_cube_side<W, true, IN>(const mrlang_lines::Cube&, IN, mrlang_lines::cplx*, cudaStream_t); \
+	HOW template bool mrlang_lines::launch_cube_side<W, false, OUT>(const mrlang_lines::Cube&, OUT, mrlang_lines::cplx*, cudaStream_t);
+#define MRLANG_CUBE_TURN(S, MID, HOW) \
+	HOW template bool mrlang_lines::launch_cube_turn<S, MID>(const mrlang_lines::Cube&, MID, mrlang_lines::cplx*, cudaStream_t);
 
-#if defined(MRLANG_PART) && (0 == MRLANG_PART)
-#define MRLANG_CUBE_OF(IN, MID, OUT) \
-	extern MRLANG_CUBE_SIDE(16, true, IN) extern MRLANG_CUBE_SIDE(24, true, IN) extern MRLANG_CUBE_SIDE(32, true, IN) \
-	extern MRLANG_CUBE_SIDE(16, false, OUT) extern MRLANG_CUBE_SIDE(24, false, OUT) extern MRLANG_CUBE_SIDE(32, false, OUT) \
-	extern MRLANG_CUBE_TURN(8, FEW, MID) extern MRLANG_CUBE_TURN(10, FEW, MID) \
-	extern MRLANG_CUBE_TURN(8, MORE, MID) extern MRLANG_CUBE_TURN(10, MORE, MID)
-#elif defined(MRLANG_PART) && (4 <= MRLANG_PART) && (MRLANG_PART <= 6)
-#define MRLANG_CUBE_OF(IN, MID, OUT) MRLANG_CUBE_SIDE(8 * (MRLANG_PART - 2), true, IN) MRLANG_CUBE_SIDE(8 * (MRLANG_PART - 2), false, OUT)
-#elif defined(MRLANG_PART) && (7 == MRLANG_PART)
-#define MRLANG_CUBE_OF(IN, MID, OUT) MRLANG_CUBE_TURN(8, FEW, MID) MRLANG_CUBE_TURN(10, FEW, MID) MRLANG_CUBE_TURN(8, MORE, MID) MRLANG_CUBE_TURN(10, MORE, MID)
+#ifndef MRLANG_PART
+#define MRLANG_CUBES(IN, MID, OUT)
+#elif 0 == MRLANG_PART
+#define MRLANG_CUBES(IN, MID, OUT) \
+	MRLANG_CUBE_ROWS(16, IN, OUT, extern) MRLANG_CUBE_ROWS(24, IN, OUT, extern) MRLANG_CUBE_ROWS(32, IN, OUT, extern) \
+	MRLANG_CUBE_TURN(8, MID, extern) MRLANG_CUBE_TURN(10, MID, extern)
+#elif 4 == MRLANG_PART
+#define MRLANG_CUBES(IN, MID, OUT) MRLANG_CUBE_ROWS(16, IN, OUT, )
+#elif 5 == MRLANG_PART
+#define MRLANG_CUBES(IN, MID, OUT) MRLANG_CUBE_ROWS(24, IN, OUT, )
+#elif 6 == MRLANG_PART
+#define MRLANG_CUBES(IN, MID, OUT) MRLANG_CUBE_ROWS(32, IN, OUT, )
+#elif 7 == MRLANG_PART
+#define MRLANG_CUBES(IN, MID, OUT) MRLANG_CUBE_TURN(8, MID, )
+#elif 8 == MRLANG_PART
+#define MRLANG_CUBES(IN, MID, OUT) MRLANG_CUBE_TURN(10, MID, )
 #endif
 
 #endif
 
-#ifndef MRLANG_CUBE_OF	/* in one piece, or no such launches here */
-#define MRLANG_CUBE_OF(IN, MID, OUT)
+#ifndef MRLANG_CUBES	/* no such launches here */
+#define MRLANG_CUBES(IN, MID, OUT)
 #endif
 #endif /* MRLANG_CUBE_CUH */

@@ -14,6 +14,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Not for those into another pull request's branch: that one builds the wheels.
+    branches: [main]
     types: [opened, synchronize, reopened, labeled]
     paths:
       - pyproject.toml
@@ -161,8 +163,17 @@ jobs:
         with:
           name: lines-source
           path: build/lines
+      # Units that read no changed file are not compiled again (tools/objects.py);
+      # what a stopped run has compiled is kept as well.
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/objects
+          key: lines-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lines-linux-
       - name: Build lines_cuda.so
         run: |
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
+          mkdir -p build && touch build/started
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_lines.py --units build/lines build/libs
@@ -173,6 +184,13 @@ jobs:
           pip install nvidia-mathdx==25.6.0
           python tools/build_lines.py --fast --units build/lines build/libs
           test -f build/libs/lines_fast_cuda.so
+      - name: Forget the units that this build did not use
+        run: find build/objects -type f ! -newer build/started -delete
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: build/objects
+          key: lines-linux-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
           name: lines-linux-x86_64
@@ -195,11 +213,27 @@ jobs:
         with:
           name: lines-source-host
           path: build/lines-host
+      # Units that read no changed file are not compiled again (tools/objects.py);
+      # what a stopped run has compiled is kept as well.
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/objects
+          key: lines-host-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lines-host-${{ matrix.target }}-
       - name: Build lines_cpu_*.so
         run: |
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
+          mkdir -p build && touch build/started
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_lines.py --host --units build/lines-host build/libs
+      - name: Forget the units that this build did not use
+        run: find build/objects -type f ! -newer build/started -delete
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: build/objects
+          key: lines-host-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
           name: lines-host-${{ matrix.target }}
@@ -353,8 +387,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.platforms.outputs.all) }}
-    runs-on: ${{ matrix.runner }}
+        platform: ${{ fromJSON(needs.platforms.outputs.all) }}
+        part: [0, 1, 2, 3]
+    name: test ${{ matrix.platform.target }} (${{ matrix.part }})
+    runs-on: ${{ matrix.platform.runner }}
     defaults:
       run:
         shell: bash
@@ -371,7 +407,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: wheel-${{ matrix.target }}
+          name: wheel-${{ matrix.platform.target }}
           path: dist
       - name: Install torch (CPU) and the wheel
         run: |
@@ -392,12 +428,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/repo/src"
           cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
           cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
-          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider .
+          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider \
+            $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
 
   # The same wheel in a bare container: no compiler, no system OpenMP.
   test-bare:
     needs: [wheel]
     if: ${{ !failure() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    name: test-bare (${{ matrix.part }})
     runs-on: ubuntu-24.04
     container: python:3.10-slim
     steps:
@@ -420,7 +462,8 @@ jobs:
           pip install "$(ls dist/mrlang-*.whl)[cuda]" dist/mrlang_cuda*.whl
           cd /tmp && python check_wheel.py
           pip install numpy pytest
-          cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider .
+          cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider \
+            $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
 
   # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
   # installed and tested on a Mac.

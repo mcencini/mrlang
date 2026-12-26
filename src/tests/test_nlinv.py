@@ -186,3 +186,81 @@ def test_the_library_does_not_need_its_tools():
     code = "import sys, mrlang; m = sys.modules\n"
     code += "sys.exit('mrlang.tools' in m or 'mrlang._igrog' in m)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def _slices(n, coils, count=3):
+    """Images and maps of slices excited together, equally bright."""
+    each = [_measured(n, coils, seed=s + 1)[:2] for s in range(count)]
+    images = torch.stack([m.roll(2 * s, -1) for s, (m, _) in enumerate(each)])
+    maps = torch.stack([S for _, S in each], 1)  # (coils, slices, ny, nx)
+    size = (maps * images).flatten(2).norm(dim=2).norm(dim=0)
+    return images * (size[0] / size)[:, None, None], maps
+
+
+def _phases(slices, partitions):
+    turns = torch.arange(slices)[:, None] * torch.arange(partitions) / partitions
+    return torch.polar(torch.ones(turns.shape), -2 * math.pi * turns)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("radial", [False, True])
+def test_slices_told_apart_by_their_phases_are_fits_of_their_own(radial, device):
+    """With every partition of the phases measured the slices do not meet, and the
+    fit is that of one: for slices that are alike in the same steps, as in BART's
+    tests (tests/nlinv.mk, test-nlinv-sms)."""
+    n, coils, S = (24, 20), 4, 3
+    image, maps, _ = _measured(n, coils)
+    seen = (maps * image)[:, None].repeat(1, S, 1, 1)
+    phase = _phases(S, S) / math.sqrt(S)  # as much data as of one slice
+    how = dict(iters=8)
+    if radial:
+        angles = torch.arange(20)[:, None] * 2.399963
+        r = torch.linspace(-0.5, 0.5, 48) * 20
+        k = torch.stack([r * angles.cos(), r * angles.sin()], -1)
+        each = [mr.NUFFT(k, (coils, *n))(seen[:, s].contiguous()) for s in range(S)]
+        # All spokes under every partition of the phases.
+        y = torch.einsum("sckr,sp->cpkr", torch.stack(each), phase)
+        whole = k.expand(S, *k.shape).contiguous().to(device)
+        given, more = {"traj": k.to(device)}, {"traj": whole}
+    else:
+        F = mr.FFT(seen.shape, axes=(2, 3))
+        each = F(seen).unbind(1)
+        y = torch.einsum("sckr,sp->cpkr", torch.stack(each), phase)
+        given, more = {}, {}
+        phase = phase[..., None, None]
+    f = tools.nlinv(y.to(device), (S, *n), **more, slice_phase=phase, **how)
+    assert f.image.shape == (S, *n) and f.maps().shape == (S, coils, *n)
+    for s in range(S):
+        one = tools.nlinv(each[s].contiguous().to(device), n, **given, **how)
+        limit = 2e-2 if radial else 2e-3
+        assert (f.maps()[s] - one.maps()).norm() <= limit * one.maps().norm()
+        assert (f.image[s] - one.image).norm() <= limit * one.image.norm()
+        assert torch.equal(f.of_slice(s).maps(), f.maps()[s])
+    with pytest.raises(ValueError, match="sets=True"):
+        f.coils()
+
+
+def test_maps_of_slices_from_their_sum():
+    """Three slices at once, each spoke under one of the phases: the maps go to
+    ``Sense`` as its sets."""
+    n, coils, S, spokes = (40, 36), 8, 3, 39
+    images, maps = _slices(n, coils)
+    angles = torch.arange(spokes)[:, None] * 2.399963
+    r = torch.linspace(-0.5, 0.5, 80) * 40
+    k = torch.stack([r * angles.cos(), r * angles.sin()], -1)
+    phase = _phases(S, S)[:, torch.arange(spokes) % S]
+    A = mr.Sense(maps.transpose(0, 1).contiguous(), traj=k, slice_phase=phase)
+    f = tools.nlinv(A(images + 0j), (S, *n), k, slice_phase=phase, iters=12)
+    found = f.maps()
+    for s in range(S):
+        inside = images[s] > 0
+        got, true = found[s][:, inside], maps[:, s][:, inside]
+        true = true / true.norm(dim=0)
+        turn = (got.conj() * true).sum(0)
+        assert (got * turn / turn.abs() - true).norm() <= 0.1 * true.norm(), s
+    B = mr.Sense(found, traj=k, slice_phase=phase)
+    x = mr.cg(B.N, B.H(A(images + 0j)), iters=30, lam=1e-3)
+    rss = maps.abs().square().sum(0).sqrt()
+    assert (x.abs() - images * rss).norm() <= 0.1 * (images * rss).norm()
+    with pytest.raises(ValueError, match="slice_phase"):
+        tools.nlinv(A(images + 0j), n, k, slice_phase=phase)

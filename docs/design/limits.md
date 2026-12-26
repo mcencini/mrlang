@@ -17,30 +17,39 @@ alone would take about half of the least time or less, so the limit is the bytes
   What then stays in the cache is counted at the cache's speed.
 - **Passes at full speed**: the bytes our kernels move today, at the memory's full speed.
   The generated ones make a trip an axis: five for a volume (z, y, x there and back, y, z).
-  cuFFT with callbacks (the Cartesian, iGROG, CG, FISTA and ADMM rows) makes a few more.
+  cuFFT with callbacks (iGROG) makes a few more. Slices that stay in the cache make one.
 - **Took**: measured.
 
 So *took / passes* says how good the kernels are, and *passes / least* what fewer trips could bring.
 
-| A40 | least, ms | passes at full speed, ms | took, ms | took / least | took / passes | peak, MiB | least, MiB |
+| A40 | least, ms | passes at full speed, ms | took, ms | took / least | took / passes | MiB, a call + kept | least, MiB |
 |---|---|---|---|---|---|---|---|
-| `A.N`, Cartesian, random points, 256^3, 8 coils | 14.3 | 28.2 | 32.6 | 2.3 | 1.16 | 2194 card | 1802 |
-| `A.N`, radial, 256^3, 4 coils | 13.9 | 29.1 | 33.4 | 2.4 | 1.15 | 1182 | 384 |
-| `A.N`, radial, 192^3, 4 coils | 5.9 | 12.3 | 16.0 | 2.7 | 1.30 | 502 | 162 |
-| `A.N`, radial, rank 4, 192^3, 4 coils | 23.2 | 54.1 | 67.6 | 2.9 | 1.25 | 2936 card | 2490 |
-| `A.N`, iGROG, rank 4, 256^3, 6 coils | 36.4 | 82.7 | 103.0 | 2.8 | 1.25 | 3560 card | 2886 |
-| `A.N`, EPI 32 x 432 x 496, 4 x 2, 12 coils | 1.8 | 3.9 | 4.26 | 2.3 | 1.10 | 56 | 52 |
-| CG iteration, Cartesian lines, 256^3, 8 coils | 6.1 | 20.9 | 25.1 | 4.1 | 1.20 | 320 | 128 |
-| CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils | 12.6 | 45.1 | 55.8 | 4.4 | 1.24 | 344 | 256 |
-| FISTA iteration, wavelets in the plane, Cartesian lines, 256^3, 8 coils | 5.2 | 19.9 | 31.3 | 6.0 | 1.57 | 322 | 128 |
-| ADMM iteration, total variation, 10 CG steps, 192^3, 8 coils | 26.8 | 88.9 | 109 | 4.1 | 1.23 | 312 | 297 |
+| `A.N`, Cartesian, random points, 256^3, 8 coils | 14.3 | 24.3 | 27.0 | 1.9 | 1.11 | 128 + 0 * | 256 |
+| `A.N`, radial, 256^3, 4 coils | 13.9 | 29.1 | 33.1 | 2.4 | 1.14 | 128 + 256 | 384 |
+| `A.N`, radial, rank 4, 192^3, 4 coils | 23.2 | 54.1 | 66.1 | 2.8 | 1.22 | 216 + 1080 | 648 |
+| `A.N`, iGROG, rank 4, 256^3, 6 coils as kernels of 24 | 33.5 | | 84.4 | 2.5 | | 525 + 453 | |
+| `A.N`, EPI 32 x 432 x 496, 4 x 2, 12 coils | 1.8 | 3.9 | 3.9 | 2.1 | 1.01 | 52 + 4 | 52 |
+| `A.N`, cine, 20 x 384^2, 8 coils | 0.15 | | 2.3 | 15 | | 22 + 12 | |
+| `A.N`, wave, 64 x 256^2, 8 coils | 7.2 | | 22.2 | 3.1 | | 32 + 0 | |
+| Ramps of an EPI, 32 x 432 x 496, 12 coils | 0.3 | | 3.2 | 9.7 | | 83 + 10 | |
+| CG iteration, Cartesian lines, 256^3, 8 coils | 5.6 | 5.8 | 15.2 | 2.7 | 2.6 | 320 + 128 | 128 |
+| CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils | 10.1 | 30.3 | 54.7 | 5.4 | 1.80 | 344 + 266 | 256 |
+| FISTA iteration, wavelets in the plane, Cartesian lines, 256^3, 8 coils | 4.6 | 4.9 | 17.2 | 3.7 | 3.5 | 402 + 128 | 128 |
+| ADMM iteration, total variation, 10 CG steps, 192^3, 8 coils | 24.5 | 25.4 | 51.6 | 2.1 | 2.0 | 298 + 54 | 297 |
+| *Older times:* `A.N`, radial, 192^3, 4 coils | 5.9 | 12.3 | 16.0 | 2.7 | 1.30 | 502 | 162 |
 | Wavelet FISTA step without an encoding, 4 x 256^3 | 3.9 | | 16.0 | 4.1 | | 1604 | 1024 |
 | Low-rank step, one grid of 8^3, 4 x 256^3 | 1.9 | | 5.1 | 2.6 | | 0 | 0 |
 | Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 21.7 | 11 | | 154 | 0 |
-| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (estimate) | 230 | 900 | 1330 | 5.8 | 1.5 | 922 | |
+| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (by hand) | 161 | 570 | 1130 | 7.0 | 1.98 | 922 | |
+| The same through 7 transforms a coil (by hand) | 28 | 100 | 434 | 15 | 4.35 | 908 | |
+| Its Newton step, 5 products and the right-hand side (by hand) | 965 | 3420 | 6800 | 7.0 | 1.99 | 922 | |
 
-Peaks are beside the data, or of the whole card where it says so ("card", with some 330 MiB
-of the process itself); the least is counted in the same way. For each timing's commit see the script.
+The upper part has the times of the eleventh round (`bench/rounds/12a0943.jsonl`); `ROUND` in the
+script names it. Memory is beside the user's data, what a call takes and what the operator keeps. (*) By the
+memory of the process the kernels hold another 128 MiB there, which PyTorch does not know of.
+Against the table of 2025-12-25 CG on Cartesian lines went from 25.1 to 15.2 ms, FISTA from 31.3 to 17.2
+and ADMM from 109 to 51.6: their planes stay in the cache now. The passes of these three leave out that the
+volume is turned so that its readout comes first, which is most of what they take beyond that.
 
 Two cases can only be estimated:
 
@@ -48,9 +57,10 @@ Two cases can only be estimated:
   product that is about 120 products, so at least some 25 s. The number of products was not
   recorded; the simulation itself is left out (under 0.1 s a step, by a rough count of its arithmetic).
 - **A training step with DRUNet**, 32 x 432 x 496, rank 4: 38.8 s, 4340 MiB. Here arithmetic is the
-  limit. Convolutions were 78 % of an earlier step of 45.2 s and ran at half of what the data
-  sheet gives the tensor cores (75 of 150 x 10^12 operations a second, `networks.md`). So the
-  least is about 13 to 18 s, and only NVIDIA's library could come closer.
+  limit. Convolutions were 78 % of an earlier step of 45.2 s. The tensor cores reach 108 x 10^12
+  operations a second in large matrix products, not the data sheet's 150. At 256^3 the
+  convolutions take 57 s of a step of 75, at least 48 at that speed: 1.2 times the least
+  (`bench/convolutions.py`, `networks.md`). For this size that makes the least about 25 s.
 
 ## What it assumes
 
@@ -80,20 +90,40 @@ Two cases can only be estimated:
 
 ## Where to push
 
-1. **Cartesian lines: 5 to 6 times.** Every plane along the readout is a problem of its own and
-   its transform fits the cache, but today's kernels go through the slow memory eight times a
-   coil. If a plane stays in the cache, a product needs one trip. Whole iterations could stay
-   there too: a plane with 8 maps and 4 vectors is 6 MiB, just the cache, and 2 MiB
-   with coil kernels. The CPU already works this way (`_places.py`). It covers 2-D
-   multislice, cine, 3-D Cartesian, stacks and the solves inside ADMM. It takes a kernel
-   of its own, see below. The generated ones (`planes-in-cache.md`) took
-   10.9 ms for 256 slices of 256^2 with 8 coils, where the passes take 19.2. The table's rows were timed before them.
-2. **Volumes, radial and iGROG: 2 to 3 times**, nearly all of it trips. The kernels reach 77 to 87 % of
+1. **Cartesian lines: 2 to 4 times**, 5 to 6 before. A plane of each coil stays in the cache now
+   (`planes-in-cache.md`), and its maps are read once: 256 slices of 256^2 with 8 coils take 9.5 ms, where
+   passes take 19.2. With the readout last in memory the same product takes 16.5, as maps and image
+   are turned on the way. That is what is left. Cine
+   takes 0.78 ms and not 2.3 with the transform along the readout, which cancels, left out (pull
+   request 145, after the round in the table).
+2. **Stacks with a matrix across coefficients: 5 times.** Their planes, zero-filled and four at a time, are
+   too large for the card to hold enough blocks, so they still go by passes, at 55 % of the
+   memory's speed.
+3. **Volumes, radial and iGROG: 2 to 3 times**, nearly all of it trips. The kernels reach 77 to 87 % of
    the memory's speed, so tuning them further brings a quarter at most. Taking y and x in
    one trip through the cache (three trips in all) would bring about twice the speed.
-3. **Fits with few samples an image: 6 times.** Of this 1.5 times is speed that today's passes do
-   not reach; the rest is trips.
-4. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
+4. **Fits with few samples an image: 7 times, or 40.** A product of the T1 fit moves 140 bytes a voxel
+   for each image and coil: 54 between maps and images, 86 in the gridding. But it need not transform
+   40 images. `exp(-t R)` and `t exp(-t R)` at all 40 times follow from their values at 7 of them, for
+   every `R` from 0 up, within 1e-3, which the gridding is off by too, and at 8 within 3e-4. Each image
+   at those times is transformed, and every sample adds up what they give it:
+   `mr.LookLocker(interpolate=3e-4)`. That is the same fit to that accuracy, not a subspace that the
+   user chose. 236 of the 434 ms a product now takes (7 images) are samples, spread and read one grid after
+   the other. A visit that takes all values of a sample at once is what is left to count.
+
+   | whole T1 fit, 192^3, A40 | s | MiB added | T1 of 0.4, 0.9 and 1.6 s against all images, medians |
+   |---|---|---|---|
+   | 40 images | 18.9 | 3366 | |
+   | 8, 3e-4 | 7.8 | 3504 | +0.36, +0.29, -0.15 % |
+   | 8, 3e-4, in a budget of 8 GB | 7.9 | 3504 | +0.39, +0.29, -0.14 % |
+   | 8, 3e-4, by gridding on every grid | 17.7 | 3504 | +0.03, -0.02, -0.06 % |
+   | 40 images, more iterations | 38.8 | 3366 | |
+   | 8, 3e-4, as many iterations | 15.1 | 3504 | +0.03, -0.01, +0.55 % |
+
+   The fit begins on 48^3 and 96^3, where a convolution is taken, as its functions are small there; at 192^3
+   they would hold 4 GB. The differences come from that convolution's rounding, not from the interpolation.
+
+5. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
    37.8 with the sums over blocks in passes of their own (`solvers.md`). The matrices are eight
    times the image and go to the card's memory and back once more, so the limit is not within reach.
 
@@ -101,7 +131,7 @@ Two cases can only be estimated:
 
 - **Regular EPI**: 4.3 ms, at 90 % of what its three passes allow, 56 MiB of at least 52.
 - **One-grid low rank** (5 ms) and **wavelets** (16 ms for four volumes): small beside any encoding.
-- **Convolutions of large networks**: NVIDIA's.
+- **Convolutions of large networks**: NVIDIA's, within 1.2 times of the least.
 - **Tuning kernels of volumes by blocks and registers**: a quarter at most is left.
 
 ## Before asking for time on the A40
@@ -119,8 +149,9 @@ kernel on this processor with every load and store counted. In 7 minutes for 9 p
 | radial, 256^3, 4 coils | 1000 | 160 | 352 | 31.2 | 33.4 |
 | radial, rank 4, 192^3, 4 coils | 1096 | 160 | 328 | 57.5 | 67.6 |
 | EPI 32 x 432 x 496, 12 coils | 304 | 103 | 113 | 4.0 | 4.26 |
-| Cartesian lines, 256^3, 8 coils, planes in the cache | 200 | 296 | 80 | 7.6 | 10.9 |
-| the same, 192^3 | 200 | 291 | 80 | 3.2 | 4.6 |
+| Cartesian lines, 256^3, 8 coils, planes in the cache | 144 | 289 | 80 | 5.9 | 9.5 |
+| the same, 192^3 | 136 | 289 | 80 | 2.4 | 4.1 |
+| both before the maps were kept | 200 | 296 | 80 | 7.6, 3.2 | 10.9, 4.4 |
 
 With planes in the cache, every reading of an image or map counts as slow, though some may still be in the cache.
 
@@ -130,7 +161,9 @@ were planned. The second was a real fault: 8 calls of one coil for Cartesian lin
 
 `tools/machine_code.py` compiles units for the A40 (nvcc, no card) and counts what became of
 them: loads through the stack or of an unknown memory, up to 8 times slower, and arithmetic that
-the compiler deleted (`--against REF`). Units come from `bench/traffic.py --units DIR`:
+the compiler deleted (`--against REF`). It compiles out of the text that
+is shipped for every card (compute_60): with one instruction that this text does not know, the
+driver refuses the whole file. Units come from `bench/traffic.py --units DIR`:
 
     PYTHONPATH=src python bench/traffic.py radial --units units --check
     PYTHONPATH=src NVCC=nvcc python tools/machine_code.py units/*.cu --against main
