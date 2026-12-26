@@ -582,6 +582,15 @@ def igrog_library(kind: str) -> ctypes.CDLL | None:
     return _module("igrog", kind, [ctypes.c_void_p])
 
 
+def inr_library(kind: str) -> ctypes.CDLL | None:
+    """Images as small networks of the place (runtime/inr.h)."""
+    lib = _module("inr", kind, [ctypes.c_void_p])
+    if lib is not None and kind == "cpu":
+        size = lib.mrlang_cpu_inr_size
+        size.argtypes, size.restype = [ctypes.c_void_p], ctypes.c_int64
+    return lib
+
+
 def shots_library(kind: str) -> ctypes.CDLL | None:
     """The lines that a shot reads of an image (runtime/shots.h)."""
     return _module("shots", kind, [ctypes.c_void_p])

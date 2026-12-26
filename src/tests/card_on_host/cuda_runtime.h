@@ -71,9 +71,18 @@ inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {
 }
 enum { cudaMemcpyHostToDevice = 2 };
 template <class T>
-cudaError_t cudaMemcpyToSymbolAsync(T &to, const void *from, size_t n, size_t, int, cudaStream_t) {
-  return std::memcpy(&to, from, n), cudaSuccess;
+cudaError_t cudaMemcpyToSymbolAsync(T &to, const void *from, size_t n, size_t at, int, cudaStream_t) {
+  return std::memcpy(reinterpret_cast<char *>(&to) + at, from, n), cudaSuccess;
 }
+using cudaEvent_t = void *;
+enum { cudaEventDisableTiming = 2, cudaFuncAttributeMaxDynamicSharedMemorySize = 1 };
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t *event, int) {
+  static int one;
+  return *event = &one, cudaSuccess;
+}
+inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, int) { return cudaSuccess; }
+inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
+template <class F> cudaError_t cudaFuncSetAttribute(F &, int, int) { return cudaSuccess; }
 inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
 #endif
 enum { cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
