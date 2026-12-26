@@ -52,6 +52,7 @@ TISSUE = ("T1", "T2", "B1", "B0", "inv_efficiency", "D", "velocity")
 GROUPS = 64  # partial sums on a CPU, whatever the number of threads
 IN_CACHE = 1 << 20  # bytes of states kept per thread before rows are replayed
 AT_ONCE = 1 << 27  # bytes of states kept on a card: at 24 orders more was slower (A40)
+SETTLING = 1 << 26  # bytes that trains played until they settle work in at once
 
 
 class _Problem(ctypes.Structure):
@@ -400,7 +401,7 @@ def _room(device: torch.device) -> int:
     room = settings.budget
     if room is None:
         room = free_memory(device) * (1 - settings.headroom) / 8
-    return int(min(AT_ONCE, room))
+    return int(min(SETTLING, room))
 
 
 def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
