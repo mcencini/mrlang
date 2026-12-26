@@ -7,7 +7,8 @@ and odd ones, next to the nearest that one does: every way there is, a process e
 passes inside the library's kernels, ``lines`` asks for a line kernel (which hands over
 to the plain one), and ``filled`` is the same circulant on a longer grid along the axes
 in question alone: at least 2 n - 1, so that nothing wraps, as Bluestein's transform
-turns a length into a convolution, but once for the pair of transforms.
+turns a length into a convolution, but once for the pair of transforms.  ``columns``
+leaves out the transforms along whole readouts, which cancel, whatever the size.
 """
 
 import argparse
@@ -30,8 +31,8 @@ CASES = [
     ("lines", (160, 164, 160), 8, 1),
     ("lines", (164, 164, 160), 8, 1),
     ("lines", (160, 160, 164), 8, 1),
-    ("lines", (96, 96, 96), 8, 1),
-    ("lines", (96, 96, 82), 8, 1),
+    ("lines", (64, 64, 80), 8, 1),
+    ("lines", (64, 64, 82), 8, 1),
     ("slices", (40, 256, 256), 8, 1),
     ("slices", (40, 262, 256), 8, 1),
     ("slices", (40, 262, 262), 8, 1),
@@ -52,6 +53,7 @@ WAYS = {
     "callbacks": {"MRLANG_LINES": "callbacks"},
     "lines": {"MRLANG_LINES": "1"},
     "filled": {"MRLANG_LINES": "1"},
+    "columns": {"MRLANG_LINES": "1"},
     "default": {},
 }
 
@@ -100,8 +102,10 @@ def timed(kind, spatial, coils, rank, way, device="cuda"):
 
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
     import mrlang as mr
-    from mrlang import _runtime
+    from mrlang import _cost, _runtime
 
+    if way == "columns":
+        _cost.columned = lambda coils, image: True
     g = torch.Generator().manual_seed(1)
     torch.zeros(1, device=device)
 
@@ -214,6 +218,8 @@ def main():
         if args.only and args.only not in str(case):
             continue
         for way in args.ways.split(","):
+            if way == "columns" and case[0] not in ("lines", "basis"):
+                continue
             command = [sys.executable, __file__, "--device", args.device]
             command += ["--child", json.dumps([*case, way])]
             if args.lock:
