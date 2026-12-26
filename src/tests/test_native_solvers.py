@@ -10,7 +10,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _each, _native, _solvers, _stream
+from mrlang import _each, _loops, _native, _solvers, _stream
 from mrlang._native import Pool, Program
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, cplx, matrix, rel
@@ -85,9 +85,9 @@ def test_cg_with_vectors_in_host_memory(device, name):
     for x0 in (None, b.flip(0)):
         for tol in (0.0, 1e-2):
             args = normal, b, 0.1, x0, 20, tol, 2
-            want = _native.cg(*args)
+            want = _loops.cg(*args)
             for apart in (1, 2):
-                got = _native.cg(*args, apart=apart)
+                got = _loops.cg(*args, apart=apart)
                 assert got.device.type == "cpu"
                 assert torch.equal(got, want.cpu())
 
@@ -1200,11 +1200,11 @@ def test_cg_with_the_sum_in_the_operators_last_store(lam, sized, monkeypatch):
             super().__init__(*args)
             self.ends = _native.Ends()
 
-    want = _native.cg(normal, b, lam, b / 2, 7, 0.0, 1)
+    want = _loops.cg(normal, b, lam, b / 2, 7, 0.0, 1)
     assert not any(asked)
     monkeypatch.setattr(_native, "Program", Asking)
     asked.clear()
-    got = _native.cg(normal, b, lam, b / 2, 7, 0.0, 1)
+    got = _loops.cg(normal, b, lam, b / 2, 7, 0.0, 1)
     assert asked == [False] + 7 * [True]  # the first is the start's residual
     assert (got - want).norm() < 1e-5 * want.norm()
 

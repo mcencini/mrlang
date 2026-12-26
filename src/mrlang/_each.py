@@ -39,7 +39,7 @@ def _address(struct) -> int:
 
 
 _KINDS = {
-    "cg": _native.EACH_CG,
+    "cg": _native.EACH_LIST,
     "fista": _native.EACH_LIST,
     "admm": _native.EACH_ADMM,
 }
@@ -134,15 +134,13 @@ def solve(
     few = nested or parts
     normal = _Turning(parts) if items and nested is None else few.normal
 
-    def launch(name: str, pool: _native.Pool, struct, *args):
+    def launch(name: str, pool: _native.Pool, struct):
         turn = None
         if isinstance(normal, _Turning):
             turn = functools.partial(normal.turns.turn, _target(name, struct))
 
         c = _native.Each(_native.parts_of(few, pool, turn), _address(struct))
         c.kind, c.started = _KINDS[name], int(x0 is not None)
-        if name == "cg":
-            *_, c.iters, c.check = args
         room = []
         if nested is not None:
             inner = c

@@ -276,7 +276,7 @@ def _cg(
         if parts is not None:
 
             def run(N, b, _, x0, launch):
-                _native.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
+                _loops.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
 
             given = b[None] if stack is None else stack
             x = _each.solve(parts, "cg", run, given, x0, tol)
@@ -330,7 +330,7 @@ def _cg(
     # The preconditioner reads r, so r is not apart from it.
     apart = _stream.apart(b, vectors, device, [1] * (2 if precond is None else 1))
     with _stream.reserve(b, vectors - apart, device):
-        x = _native.cg(*args, device=device, apart=apart, noise=noise)
+        x = _loops.cg(*args, device=device, apart=apart, noise=noise)
     return _native.home(x, b.device)
 
 

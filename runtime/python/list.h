@@ -260,6 +260,13 @@ PyObject *step_real(Step &step, int what, int real) {
   return none();
 }
 
+PyObject *step_mixes(Step &step, int what, int64_t across) {
+  if (PyErr_Occurred())
+    return nullptr;
+  described(step, what).across = uint32_t(across);
+  return none();
+}
+
 PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room,
                         mrlang::list::Shape behind) {
   if (PyErr_Occurred())
@@ -382,6 +389,8 @@ PyMethodDef step_methods[] = {
     python<step_proximal>("proximal", "proximal(what, room, behind): of a proximal step, the "
                                       "shape of the array it works in, and that of its "
                                       "derivative's"),
+    python<step_mixes>("mixes", "mixes(what, across): a bit for each axis of the image, the "
+                                "first the lowest, along which entries depend on others"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
@@ -527,6 +536,18 @@ PyObject *compiled_gradient_steps(Compiled &list, std::vector<double> steps,
     list.solves(new Fista(std::move(all), std::move(pqr), restart), started, 1);
   return none();
 }
+/// Makes it one linear solve.
+PyObject *compiled_linear_solve(Compiled &list, double lam, int64_t check, bool started,
+                                bool apart) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (list.solve == NONE) {
+    PyErr_SetString(PyExc_ValueError, "no linear solve");
+    return nullptr;
+  }
+  list.solves(lam, check, started, apart);
+  return none();
+}
 /// Who sees the image after every turn, or null
 PyObject *compiled_watch(Compiled &list, Address watch) {
   if (PyErr_Occurred())
@@ -566,6 +587,8 @@ PyMethodDef compiled_methods[] = {
     python<compiled_gradient_steps>("gradient_steps",
                                     "gradient_steps(steps, shrinks, check, started, pqr, restart): "
                                     "makes it FISTA, or with () for pqr POGM"),
+    python<compiled_linear_solve>("linear_solve", "linear_solve(lam, check, started, apart): "
+                                                  "makes it one solve"),
     python<compiled_watch>("watch", "watch(function): who sees the image after every turn"),
     python<compiled_begin>("begin", "begin(tol): of a solver, before it runs"),
     python<compiled_done>("done", "done(): how often it ran"),

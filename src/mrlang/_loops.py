@@ -16,7 +16,7 @@ import torch
 from . import _call, _native
 from ._native import Pool, ProxStep, _Program
 
-RUN, SUM, STEP, LEAP = 0, 1, 16, 18
+RUN, SUM, SOLVE, STEP, LEAP = 0, 1, 7, 16, 18
 AHEAD, LATER, ONCE, AFTER = -1, -2, -3, -4  # ``When`` in runtime/common/ops.h
 _WATCH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32)
 #: The arrays of proximal gradient steps: the image, the rest of the state, b, what the
@@ -34,12 +34,19 @@ class Loop:
     """A list that is a solver, on the arrays of ``pool``: its places are the first
     of them."""
 
-    def __init__(self, pool: Pool, made, program: _Program, prox: ProxStep) -> None:
-        self.pool, self.list, self.prox = pool, made, prox
+    def __init__(
+        self,
+        pool: Pool,
+        made,
+        program: _Program,
+        prox: ProxStep | None = None,
+        system: _native.System | None = None,
+    ) -> None:
+        self.pool, self.list, self.prox, self.system = pool, made, prox, system
         self._program = ctypes.pointer(program)
         self._called = None
         self.bind()
-        if not prox.native:
+        if prox is not None and not prox.native:
             self._call({i: places for i, places in made.unused()})
 
     @property
@@ -54,13 +61,16 @@ class Loop:
 
     def bind(self) -> None:
         """For the arrays as they are now."""
-        program, steps = self._program.contents, len(self.list.steps())
+        program, system = self._program.contents, self.system
         program.buffers = self.pool.pointers()
+        address, steps = ctypes.addressof(program), len(self.list.steps())
+        if system is not None:
+            system.normal = self._program
         self.address = self.list.bind(
-            (ctypes.addressof(program),),
-            None,
-            ctypes.addressof(self.pool.pointers()),
-            (ctypes.addressof(self.prox.struct()),) * steps,
+            (address,) * len(self.list.programs()),
+            None if system is None else ctypes.addressof(system),
+            ctypes.addressof(program.buffers.contents),
+            (ctypes.addressof(self.prox.struct()),) * steps if steps else (),
         )
 
     def _call(self, unused: dict) -> None:
@@ -90,6 +100,62 @@ class Loop:
 def _launch(_name: str, pool: Pool, loop: Loop) -> int:
     _native._launch("layer", pool, ctypes.c_void_p(loop.address))
     return loop.list.done()
+
+
+def cg(
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    device=None,
+    apart=0,
+    launch=_launch,
+    noise=0.0,
+) -> torch.Tensor:
+    """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
+    into q, which nobody reads between two products.
+
+    ``apart`` of them, x and then r, are kept in page-locked host memory,
+    which the passes of a card read and write where it is.  An operator never
+    sees these two: x is touched once an iteration and r three times, always
+    front to back.  bartorch has all four on one side (``CG(device=)``,
+    src/bartorch/optim/_linear.py; mri2qmap-bartorch's ``--cg host``)."""
+    device, started = b.device if device is None else device, x0 is not None
+    x, r, p, q = (_native._room(b, device, apart=i < apart) for i in range(4))
+    r.copy_(b.detach())
+    x = x.copy_(x0) if started else x
+    pool = Pool([x, r, p, q], device)
+    program = _native._program(normal, pool)
+    system = _native.System(None, None, 0, 0.0, lam, -1, -1)
+    system.noise = noise
+    if precond is not None:
+        precond.set(0.0, lam)
+        inverse = _native.Program(precond.op, pool)
+        system.z = _native.CG_Q
+        system.inverse = ctypes.pointer(inverse.struct())
+
+    shape = tuple(b.shape)
+    step = _call.extension().Step()
+    given = [(1.0, -1, step.array(shape)) for _ in range(1 + started)]
+    step.system(0, 1, (), 0.0, iters, False)
+    made = step.add(SOLVE, (given[-1],), 0, (1.0, 0), 0, shape, False)
+    if started:
+        step.start(given[0][-1])
+    inputs = step.finish((made,), (), -1)
+    run = step.forward(None, (True,) * len(inputs))  # b and x0 are r and x already
+    run.linear_solve(lam, max(check, 1), started, bool(apart))
+    loop = Loop(pool, run, program.struct(), system=system)
+    run.begin(tol)
+    try:
+        launch("cg", pool, loop)
+    finally:
+        if apart:
+            _native._settle(device)
+    return x
 
 
 def gradient_steps(

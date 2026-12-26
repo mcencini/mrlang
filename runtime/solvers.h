@@ -1259,13 +1259,11 @@ template <class V> int64_t each(V &v, Each &f) {
         continue;
       }
       // Another part may have programs, and with them buffers, of its own.
-      void **const own = f.kind == EACH_CG     ? system->normal->buffers
-                         : f.kind == EACH_LIST ? list->buffers
+      void **const own = f.kind == EACH_LIST   ? list->buffers
                          : f.kind == EACH_ADMM ? split->system.normal->buffers
                                                : nullptr;
       cx *x = static_cast<cx *>(own ? own[0] : inner->x);
-      cx *const b = static_cast<cx *>(f.kind == EACH_CG     ? own[CG_R]
-                                      : f.kind == EACH_LIST ? own[list->given]
+      cx *const b = static_cast<cx *>(f.kind == EACH_LIST   ? own[list->given]
                                       : f.kind == EACH_ADMM ? own[split->b]
                                                             : inner->b);
       cx *const out = static_cast<cx *>(f.x) + k * f.n;
@@ -1278,9 +1276,6 @@ template <class V> int64_t each(V &v, Each &f) {
       v.clear(0, SLOTS);
       int64_t did = 0;
       switch (f.kind) {
-      case EACH_CG:
-        did = cg(v, *system, cut.few(), f.started, limit, f.iters, f.check);
-        break;
       case EACH_LIST:
         list->begin(list->context, 0, 0, 0, limit);
         did = layers(v, *list) ? -1 : list->done;

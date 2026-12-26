@@ -1270,7 +1270,7 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     return c
 
 
-EACH_CG, EACH_LIST, EACH_ADMM, EACH_PARTS, EACH_LARGEST = range(5)
+EACH_LIST, EACH_ADMM, EACH_PARTS, EACH_LARGEST = range(1, 5)
 
 
 class Each(ctypes.Structure):
@@ -1283,7 +1283,7 @@ class Each(ctypes.Structure):
         *[(n, ctypes.c_void_p) for n in ("b", "x")],
         *[(n, ctypes.c_int64) for n in ("images", "n")],
         ("tol", ctypes.c_double),
-        *[(n, ctypes.c_int64) for n in ("iters", "check")],
+        ("iters", ctypes.c_int64),
     ]
 
 
@@ -1466,54 +1466,6 @@ def _settle(device: torch.device) -> None:
     memory for something else."""
     if device.type == "cuda":
         torch.cuda.current_stream(device).synchronize()
-
-
-def cg(
-    normal,
-    b,
-    lam,
-    x0,
-    iters,
-    tol,
-    check,
-    precond=None,
-    device=None,
-    apart=0,
-    launch=_run,
-    noise=0.0,
-) -> torch.Tensor:
-    """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
-    into q, which nobody reads between two products.
-
-    ``apart`` of them, x and then r, are kept in page-locked host memory,
-    which the passes of a card read and write where it is.  An operator never
-    sees these two: x is touched once an iteration and r three times, always
-    front to back.  bartorch has all four on one side (``CG(device=)``,
-    src/bartorch/optim/_linear.py; mri2qmap-bartorch's ``--cg host``)."""
-    device = b.device if device is None else device
-
-    x, r, p, q = (_room(b, device, apart=i < apart) for i in range(4))
-    r.copy_(b.detach())
-    x = x.zero_() if x0 is None else x.copy_(x0)
-    pool = Pool([x, r, p, q], device)
-    started = 0 if x0 is None else APART if apart else 1
-    program = _program(normal, pool)
-    z, inverse = -1, None
-    if precond is not None:
-        precond.set(0.0, lam)
-        z, inverse = CG_Q, Program(precond.op, pool)
-    c = program.struct()
-    system = System(ctypes.pointer(c), None, 0, 0.0, lam, -1, z)
-    system.noise = noise
-    if inverse is not None:
-        system.inverse = ctypes.pointer(inverse.struct())
-    args = (x.numel(), started, tol, iters, max(check, 1))
-    try:
-        launch("cg", pool, system, *args)
-    finally:
-        if apart:
-            _settle(device)
-    return x
 
 
 def noise(like: torch.Tensor, seed: int = 0) -> torch.Tensor:

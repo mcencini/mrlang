@@ -36,6 +36,8 @@ using namespace mrlang_solvers; // the kinds of operations
 constexpr int32_t PROX = -1;
 /// SOLVE, `Op::terms`: the residual at the start is known.
 constexpr int32_t READY = 3;
+/// The same: the start is in host memory, see `cg`.
+constexpr int32_t APART = 2;
 /// `Node::part` of LIFT: its first sources are an image, a field, or both.
 constexpr int IMAGE = 1, FIELD = 2;
 constexpr int NONE = -1;
@@ -164,6 +166,7 @@ struct What {
   bool apart = false;             // ... a few places at a time (parts.h), with p, q of their own
   int real = NONE;                // ... and drops what its solutions never have, see `solve`
   Shape room, behind;             // STEP and BACK: of the array they work in, or empty
+  uint32_t across = EVERY;        // see `Node::across`, for all operations with it
 };
 
 // --- fewer passes -------------------------------------------------------------------
@@ -640,18 +643,7 @@ public:
   /// Makes this a solver, whose scalars are those of `by`: its first inputs are the image
   /// and the `others` of its state, then b.
   void solves(Schedule *by, bool started, int others) {
-    schedule.reset(by);
-    layer.context = this;
-    layer.next = [](void *list, int64_t turn) {
-      return static_cast<Compiled *>(list)->next(turn + 1);
-    };
-    layer.begin = [](void *list, int64_t count, double step, double shrink, double tol) {
-      auto &own = *static_cast<Compiled *>(list);
-      own.layer.turns = own.schedule->begin(count, step, shrink);
-      own.layer.still = tol;
-      own.set(own.schedule->row(0));
-    };
-    layer.started = started;
+    begins(by, started);
     for (int k = 1; k <= others; ++k)
       cleared.push_back({cell[inputs[k]], entries(shapes[inputs[k]])});
     layer.cleared = cleared.data();
@@ -662,7 +654,36 @@ public:
       if (o.kind == RUN)
         layer.start = o.in[0];
   }
+  /// Makes this one linear solve, whose tolerance is looked at every `check` steps.  Its
+  /// last input is b, and one before that its start; `apart`: that is in host memory.
+  void solves(double lam, int64_t check, bool started, bool apart) {
+    begins(new Once(lam), started);
+    exact = true;
+    layer.check = check;
+    layer.given = cell[inputs.back()];
+    if (started && apart)
+      ops[solve].terms = APART;
+  }
 
+private:
+  void begins(Schedule *by, bool started) {
+    schedule.reset(by);
+    layer.context = this;
+    layer.next = [](void *list, int64_t turn) {
+      return static_cast<Compiled *>(list)->next(turn + 1);
+    };
+    layer.begin = [](void *list, int64_t count, double step, double shrink, double tol) {
+      auto &own = *static_cast<Compiled *>(list);
+      own.layer.turns = own.schedule->begin(count, step, shrink);
+      own.layer.still = tol;
+      own.tolerance = own.exact ? tol : own.tolerance;
+      own.set(own.schedule->row(0));
+    };
+    layer.started = started;
+    layer.start = NONE;
+  }
+
+public:
   /// The places that hold nothing while operation `i` runs.
   std::vector<int> unused(int i) const {
     std::vector<int> found;
@@ -698,6 +719,7 @@ private:
   std::vector<double> numbers, gradient;
   std::unique_ptr<Schedule> schedule; // of a solver, and
   std::vector<Cleared> cleared;       // see `Layer`
+  bool exact = false;                 // whether its tolerance is that of the solve
   int identities = 0;    // of the linear system, and
   double tolerance = 0;  // when it stops
   double fixed = 0;      // see `turns`
@@ -912,7 +934,10 @@ private:
       auto fits = [&](const Span &s) {
         return to < s.from || (to == s.from && steps[s.from].kind == SUM);
       };
-      occupy(v, spent[v] ? found(v, fits, {}) : int(cells.size()), {-1, to});
+      // First the memory of the sum that reads it last: that may have nothing to do.
+      const Node *reader = last[v] >= 0 && last[v] < end ? &steps[last[v]] : nullptr;
+      const Terms near = reader && reader->kind == SUM ? Terms{{{}, reader->out}} : Terms{};
+      occupy(v, spent[v] ? found(v, fits, near) : int(cells.size()), {-1, to});
     }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return first[a] < first[b]; });
     for (int v : order) {
@@ -1098,6 +1123,9 @@ public:
   void finish(std::vector<int> made, const Flags &learns, int always) {
     outputs = std::move(made);
     constant = always;
+    for (Node &n : nodes)
+      if (n.what != NONE && whats[n.what].across != EVERY)
+        n.across = whats[n.what].across;
     learned.assign(learns.size(), NONE);
     count = 0;
     for (std::size_t k = 0; k < learns.size(); ++k)

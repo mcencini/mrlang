@@ -163,7 +163,8 @@ struct Layer {
   // It has the image in buffer 0, from its start on, unless not `started`: from zero.
   void (*begin)(void *context, int64_t count, double step, double shrink, double tol);
   int32_t started;
-  int32_t start;                                            // what its product reads
+  int32_t start;                                            // what its product reads, or -1:
+                                                            // it makes its own zeros
   int32_t given;                                            // b
   const Cleared *cleared;                                   // the rest of its state, zero
   int64_t cleared_count;                                    // before the first turn

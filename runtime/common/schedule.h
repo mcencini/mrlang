@@ -24,6 +24,17 @@ public:
   virtual bool over(int64_t turn, const std::vector<double> &found, double tol) = 0;
 };
 
+/// Of one linear solve: its lam.
+class Once : public Schedule {
+  std::vector<double> values;
+
+public:
+  explicit Once(double lam) : values{lam} {}
+  int64_t begin(int64_t, double, double) override { return 1; }
+  const std::vector<double> &row(int64_t) override { return values; }
+  bool over(int64_t, const std::vector<double> &, double) override { return false; }
+};
+
 /// What was asked of proximal gradient steps: their lengths and thresholds, in which
 /// turns the residual is looked at, and whether they have a start.
 struct Asked {

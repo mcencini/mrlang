@@ -130,8 +130,7 @@ int64_t solve_apart(V &v, const Parts &f, cx *x, cx *r, int64_t n, bool started,
 /// Mirrors _native.Each: a whole solver for a few places of an image after others,
 /// or for one frame, each perhaps with an operator of its own.
 enum EachKind : int32_t {
-  EACH_CG = 0,
-  EACH_LIST = 1,
+  EACH_LIST = 1, // a list that is a solver (layers.h)
   EACH_ADMM = 2,
   EACH_PARTS = 3,
   EACH_LARGEST = 4, // the largest eigenvalue of all parts, by `lanczos`
@@ -139,7 +138,7 @@ enum EachKind : int32_t {
 
 struct Each {
   Parts parts;  // its system is not read
-  void *run;    // System, Layer, Admm, or an Each for places of these places
+  void *run;    // Layer, Admm, System or an Each for places of these places
   int32_t kind;
   int32_t started; // x is not zero
   // `images` right-hand sides of n entries one after another, and where they go.
@@ -148,7 +147,7 @@ struct Each {
   void *x;
   int64_t images, n;
   double tol;           // EACH_LARGEST: what was found
-  int64_t iters, check; // of EACH_CG and EACH_LARGEST
+  int64_t iters;        // of EACH_LARGEST
 };
 
 } // namespace mrlang_solvers

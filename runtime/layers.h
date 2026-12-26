@@ -531,7 +531,7 @@ template <class V> int64_t turned(V &v, Layer &f) {
     return layer(v, f, rooms);
   bool still = false;
   if (f.begin) {
-    if (!f.started)
+    if (!f.started && f.start >= 0)
       v.zero(static_cast<cx *>(f.buffers[0]), f.ops[0].size);
     for (int64_t k = 0; k < f.cleared_count; ++k)
       v.zero(static_cast<cx *>(f.buffers[f.cleared[k].buffer]), f.cleared[k].size);
