@@ -125,3 +125,23 @@ def test_slow_loads_and_lost_arithmetic_are_faults():
     assert len(machine_code.faults(now, None)) == 2
     assert not machine_code.faults(now, now)
     assert len(machine_code.faults(now, now | {"float": 2})) == 1
+
+
+def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
+    """Every place of the first axis is an image of its own then, as it lies: no
+    transform along that axis, and no turning of the maps (1.6 ms for 6.1 on an A40)."""
+    import traffic
+    from mrlang import _lattice, _runtime
+
+    if _runtime.lines() is None:
+        pytest.skip("no line kernels for a card are installed")
+    shape = (40, 256, 256)
+    for partitions, axes in ((1, (2, 3)), (40, (1, 2))):
+        some = torch.arange(256)[:, None] % 7 % 3 == 0
+        some = some.repeat(partitions, 1, 1)
+        some[0, 100] = True  # one line that no other partition has
+        maps = torch.ones(8, *shape, dtype=torch.complex64)
+        op = traffic.on_card(mr.Sense(maps, mask=some.float()).N)
+        with traffic.an_a40() as device:
+            made = _lattice.stand_in(op, device)
+        assert [f.axes for f in made._factors() if type(f) is mr.FFT] == [axes]

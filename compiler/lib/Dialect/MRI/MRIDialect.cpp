@@ -309,8 +309,8 @@ LogicalResult EchoesOp::verify() {
       shape(getSteps()).getDimSize(0) != 3)
     return emitOpError("needs a field (z, y, x), runs (.., 3) and 3 steps");
   auto weights = shape(getWeights());
-  if (weights.getRank() != 2 || weights.isDynamicDim(1) || weights.getDimSize(1) % 2)
-    return emitOpError("the lines of a run are a static, even number");
+  if (weights.getRank() != 2 || (!weights.isDynamicDim(1) && weights.getDimSize(1) % 2))
+    return emitOpError("the lines of a run are an even number where it is static");
   LinopType type = getType();
   if (type.getCodomain().getRank() != type.getDomain().getRank() + 1 ||
       type.getDomain().getRank() < 3)

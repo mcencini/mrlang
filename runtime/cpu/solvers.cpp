@@ -787,22 +787,30 @@ struct Cpu : Passes<Cpu> {
   template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
     if (u)
       return split(w, static_cast<cx *>(z), static_cast<cx *>(u), t, l);
-    gather(w, static_cast<cx *>(z), t, l, [](cx *z, int64_t j, real c) { z[j] = (1 - c) * z[j]; });
+    gather(w, static_cast<cx *>(z), t, l,
+           [](cx *z, int64_t j, auto c) { z[j] = each_by(less(1, 1, c), z[j]); });
   }
 
   template <class W> void split(W w, cx *z, cx *u, double t, const Layout &l) {
-    gather(w, u, t, l, [=](cx *u, int64_t j, real c) {
+    gather(w, u, t, l, [=](cx *u, int64_t j, auto c) {
       const cx a = u[j];
-      z[j] = (1 - c) * a;
-      u[j] = c * a;
+      z[j] = each_by(less(1, 1, c), a);
+      u[j] = each_by(c, a);
     });
   }
 
-  /// to = w, and then f(to, entry, c) for c = t / max(|w|, t).
+  /// to = w, and then f(to, entry, c) for c = t / max(|w|, t), or with pairs those two.
   template <class W, class F> void gather(W w, cx *to, double t, const Layout &l, F f) {
+    if (l.pairs)
+      gathered<true>(w, to, t, l, f);
+    else
+      gathered<false>(w, to, t, l, f);
+  }
+  template <bool Pairs, class W, class F>
+  void gathered(W w, cx *to, double t, const Layout &l, F f) {
     const real tf = static_cast<real>(t);
     walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
-      real m[RUN] = {};
+      real m[RUN] = {}, q[Pairs ? RUN : 1] = {};
       joint(l, [&](int64_t o) {
         const W mine = w;
 #pragma omp simd
@@ -810,16 +818,26 @@ struct Cpu : Passes<Cpu> {
           const int64_t j = at + o + i * stride;
           const cx a = mine(j);
           to[j] = a;
-          m[i] += square<real>(a);
+          if constexpr (Pairs) {
+            m[i] += a.x * a.x;
+            q[i] += a.y * a.y;
+          } else {
+            m[i] += square<real>(a);
+          }
         }
       });
       kept(m, tf, count);
+      if constexpr (Pairs)
+        kept(q, tf, count);
       joint(l, [&](int64_t o) {
         const F mine = f;
         cx *const out = to;
 #pragma omp simd
         for (int64_t i = 0; i < count; ++i)
-          mine(out, at + o + i * stride, m[i]);
+          if constexpr (Pairs)
+            mine(out, at + o + i * stride, cx{m[i], q[i]});
+          else
+            mine(out, at + o + i * stride, m[i]);
       });
     });
   }
@@ -891,6 +909,30 @@ struct Cpu : Passes<Cpu> {
     });
   }
 
+  /// ... for pairs of real numbers, each with a magnitude of its own: c is two.
+  template <class W, class F> void shrunk_pairs(W w, double t, const Layout &l, F f) {
+    const real tf = static_cast<real>(t);
+    walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
+      real m[RUN] = {}, q[RUN] = {};
+      joint(l, [&](int64_t o) {
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i) {
+          const cx a = w[at + o + i * stride];
+          m[i] += a.x * a.x;
+          q[i] += a.y * a.y;
+        }
+      });
+      kept(m, tf, count);
+      kept(q, tf, count);
+      joint(l, [&](int64_t o) {
+        const F mine = f;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i)
+          mine(at + o + i * stride, cx{m[i], q[i]});
+      });
+    });
+  }
+
   /// f(entry, {m, e}) for the derivative m w + e p of the shrinkage by t at p,
   /// applied to w: that of `tangent` with nothing written.
   template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
@@ -926,7 +968,7 @@ struct Cpu : Passes<Cpu> {
   /// calling thread; returns their sum.  Along a row of the innermost
   /// differentiated axis the neighbours stay at the same distance, but for the
   /// first and the last entry of that axis.
-  template <class P>
+  template <bool Pairs, class P>
   static double stretch(const P &pass, const Grid &grid, int64_t lo, int64_t hi) {
     constexpr int D = P::Rank;
     const int64_t inner = grid.stride[D - 1], last = grid.size[D - 1], row = inner * last;
@@ -935,23 +977,29 @@ struct Cpu : Passes<Cpu> {
       const int64_t place = i % row, at = place / inner;
       const bool edge = at == 0 || at == last - 1;
       end = std::min({hi, i + EXACT, i - place + (edge ? at + 1 : last - 1) * inner});
-      Near<D> beside;
+      Near<D, Pairs> beside;
       for (int k = 0; k < D; ++k)
         beside.set(k, i / grid.stride[k] % grid.size[k], grid);
       const P mine = pass;
-      const Near<D> known = beside; // unlike `beside`, never passed on by address
+      const Near<D, Pairs> known = beside; // unlike `beside`, never passed on by address
       entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
     }
     return total;
   }
 
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
+    if constexpr (TakesPairs<P>::value)
+      if (grid.pairs)
+        return nearby<true>(pass, grid, n, slot);
+    nearby<false>(pass, grid, n, slot);
+  }
+  template <bool Pairs, class P> void nearby(P pass, const Grid &grid, int64_t n, int slot) {
     flush();
     const int64_t parts = (n + PART - 1) / PART;
     double total = 0;
 #pragma omp parallel for num_threads(threads) schedule(static) reduction(+ : total) if (parts > 1)
     for (int64_t part = 0; part < parts; ++part)
-      total += stretch(pass, grid, part * PART, std::min(n, (part + 1) * PART));
+      total += stretch<Pairs>(pass, grid, part * PART, std::min(n, (part + 1) * PART));
     if (P::Out)
       slots[slot] = total;
   }

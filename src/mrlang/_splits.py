@@ -33,6 +33,7 @@ class _Iteration:
         self.priors, self.G, self.linear = priors, G, linear
         self.alpha, self.measured, self._varies = alpha, measured, False
         self.rho = 1.0  # of the step that is described
+        self.pairs = False  # see ``_tape.Native``
 
     def prior_at(self, j: int, _k: int):
         return self.priors[j]
@@ -72,7 +73,7 @@ class _Iteration:
         arrays that no step changes, and the priors that Python runs."""
         arrays = Arrays(state)
         t = _tape.Turn(normal, state.b, plans, [v.shape for v in arrays.of(state)])
-        t.waits = self._varies
+        t.waits, t.pairs = self._varies, self.pairs
         if self._varies:
             old, new = _tape.Moving(old), _tape.Moving(new)
         after = tuple((j, p, old) for j, p in enumerate(self.priors) if self._has(j))
@@ -112,6 +113,7 @@ class _Iteration:
                 continue
             w = given.pop(("z", j)).to(like.device)
             t = _tape.Native(None, like, {})
+            t.pairs = self.pairs
             t.spent.add(id(w))
             u = t.finish(t.split(prior, w, 1.0 / rho)[1])
             found.append(u)
@@ -181,10 +183,12 @@ def admm(
     device=None,
     apart=0,
     places=None,
+    paired=False,
     launch=launched,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
-    With ``image_only`` the priors are not applied after the last solve.
+    With ``image_only`` the priors are not applied after the last solve.  ``paired``:
+    the image is real, two neighbours along its last axis an entry (``in_pairs``).
 
     An iteration is that of ``ADMMBlock``.  Its state is x, the residual of the linear
     system, and z and u of every prior or their sum; beside it there are the other
@@ -214,6 +218,7 @@ def admm(
     if started and alpha != 1.0:
         alpha = _tape.Moving(alpha)
     step = _Iteration(priors, G, linear, alpha, balance.wanted)
+    step.pairs = paired
     state = step.start(like)
     plans: dict = {}
     each = _changes(rhos, hogwild, iters)

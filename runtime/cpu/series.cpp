@@ -359,7 +359,9 @@ mrlang_cpu_factor(const float *in, const cx *, Half *out, cx *, const Within *q)
 extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cpu_within(const cx *in, const cx *, cx *out, cx *, const Within *q) {
   const int64_t maps = q->maps * q->voxels, rest = q->pages * q->voxels - maps;
-  each_voxel(rest, [&](int64_t i) { behind(*q, in + maps, out + maps, i); });
-  return !known(q->count,
-                [&](auto P) { each_voxel(q->voxels, [&](int64_t v) { within<P>(*q, in, out, v); }); });
+  if (q->part != BACK)
+    each_voxel(rest, [&](int64_t i) { behind(*q, in + maps, out + maps, i); });
+  return !known(q->count, [&](auto P) {
+    each_voxel(q->voxels, [&](int64_t v) { q->part ? halfway<P>(*q, in, out, v) : within<P>(*q, in, out, v); });
+  });
 }

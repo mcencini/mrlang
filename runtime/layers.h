@@ -211,6 +211,13 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
             Leaning<W>{all + o.grid->rank * o.size, c + o.size, o.size, o.split, both, less, q});
       });
     }
+    if (o.grid->pairs) { // total variation alone: no strains
+      const auto *c = static_cast<const cx *>(buffers[o.factors]);
+      return held_in(o, w, [&](auto all) {
+        const Shared<decltype(all), cx> z{all, c, o.size, o.split, both, less};
+        act(z, z);
+      });
+    }
     const auto *c = static_cast<const real *>(buffers[o.factors]);
     held_in(o, w, [&](auto all) {
       using W = decltype(all);
@@ -412,12 +419,16 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         });
         break;
       }
+      const bool pairs = o.layout->pairs;
       if (o.t <= 0) {
-        v.zero(c, (all + 1) / 2);
+        v.zero(c, pairs ? all : (all + 1) / 2);
         break;
       }
       most = std::max(most, o.t);
       held_in(o, buffers[o.in[0]], [&](auto w) {
+        if (pairs)
+          return v.shrunk_pairs(w, o.t, *o.layout,
+                                Keep<cx>{static_cast<cx *>(out), o.part ? 0 : o.size});
         v.shrunk(w, o.t, *o.layout, Keep<real>{c, o.part ? 0 : o.size});
         if (o.second)
           v.shrunk(w + o.split, o.ratio * o.t, *o.second, Keep<real>{c + each, o.size});
@@ -426,7 +437,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     }
     case SETTLE:
       shared(o, o.c, buffers[o.in[1]], [&](auto z1, auto z2) {
-        Differences<V>{v, *o.grid, o.size}.settle(z1, z2, buffers[o.in[0]], out, dual, o.part);
+        if constexpr (!decltype(z1)::Paired)
+          Differences<V>{v, *o.grid, o.size}.settle(z1, z2, buffers[o.in[0]], out, dual, o.part);
       });
       break;
     case CURVE:
@@ -436,7 +448,10 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       shared(o, o.c, buffers[o.in[1]], [&](auto z, auto z2) {
         void *field = o.in[0] < 0 ? nullptr : buffers[o.in[0]];
         const Differences<V> of{v, *o.grid, o.size};
-        o.part ? of.pull(z, z2, out) : of.diverge(z, field, out);
+        if constexpr (!decltype(z)::Paired)
+          if (o.part)
+            return of.pull(z, z2, out);
+        of.diverge(z, field, out);
       });
       break;
     case LIFT: {

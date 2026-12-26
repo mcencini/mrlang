@@ -49,10 +49,6 @@ from ._runtime import (
     wavelet_library,
 )
 
-#: Conjugate gradients' inner product inside the operator's kernel.  To be the
-#: default once a card has shown that it pays (tests/bench_encodings.py --solve).
-_ENDS = os.environ.get("MRLANG_ENDS") == "1"
-
 KERNEL, HOST, SCALE, ADD, LINES = range(5)
 SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
@@ -543,13 +539,13 @@ class Program:
             # A generated kernel of a card: the loop starts it as Python does.
             self.call(ctypes.addressof(lines), words, slot, x, y, keep=step)
             self.steps[-1].kind = LINES
-            if alone and _ENDS:
+            if alone:
                 self.ends = Ends()
             return
         if not isinstance(step.fn, ctypes._CFuncPtr):
             # A kernel behind a Python wrapper has no address to call from the loop.
             self._through(op, x, y, "is called through Python")
-            if alone and getattr(step.fn, "fused", False) and _ENDS:
+            if alone and getattr(step.fn, "fused", False):
                 self.ends = Ends()
             return
         self.call(ctypes.cast(step.fn, ctypes.c_void_p), words, slot, x, y, keep=step)
@@ -674,18 +670,24 @@ class Layout(ctypes.Structure):
         ("kept_stride", ctypes.c_int64 * 2),
         ("joint", ctypes.c_int64 * 2),
         ("joint_stride", ctypes.c_int64 * 2),
+        ("pairs", ctypes.c_int64),
     ]
 
 
-def layout(shape: Sequence[int], joint: Sequence[int]) -> Layout | None:
+def layout(
+    shape: Sequence[int], joint: Sequence[int], pairs: bool = False
+) -> Layout | None:
     """How to walk a contiguous array of ``shape`` in groups of the entries
-    along the axes ``joint``; None when that takes more than two loops each.  Not to
+    along the axes ``joint``; None when that takes more than two loops each.  With
+    ``pairs`` an entry is two real numbers, each with a magnitude of its own.  Not to
     be written into: it is made once."""
-    return _layout_of(tuple(shape), tuple(joint))
+    return _layout_of(tuple(shape), tuple(joint), pairs)
 
 
 @functools.lru_cache(256)
-def _layout_of(shape: tuple[int, ...], joint: tuple[int, ...]) -> Layout | None:
+def _layout_of(
+    shape: tuple[int, ...], joint: tuple[int, ...], pairs: bool
+) -> Layout | None:
     joint = {a % len(shape) for a in joint}
     runs: list[list[int]] = []  # [joint or not, size, stride], innermost first
     stride = 1
@@ -696,7 +698,7 @@ def _layout_of(shape: tuple[int, ...], joint: tuple[int, ...]) -> Layout | None:
             else:
                 runs.append([a in joint, shape[a], stride])
         stride *= shape[a]
-    out = Layout()
+    out = Layout(pairs=pairs)
     for name, which in (("kept", False), ("joint", True)):
         found = [r[1:] for r in runs if r[0] == which][::-1]
         if len(found) > 2:
@@ -1089,19 +1091,21 @@ class Grid(ctypes.Structure):
         ("stride", ctypes.c_int64 * MAX_DIFFERENCES),
         ("times", ctypes.c_double * MAX_DIFFERENCES),
         ("scale", ctypes.c_double * MAX_DIFFERENCES),
+        ("pairs", ctypes.c_int64),
     ]
 
 
-def grid(shape: Sequence[int], *G) -> Grid | None:
+def grid(shape: Sequence[int], *G, pairs: bool = False) -> Grid | None:
     """The finite differences ``G`` of a contiguous array of ``shape`` for the
     solver's own passes; None if it has none for them.  Of several, only their
-    ``G^H G`` together."""
+    ``G^H G`` together.  ``pairs``: of a real image, two neighbours along its last axis
+    an entry."""
     axes = [a for g in G for a in g.axes]
     scales = [s for g in G for s in g.scales]
     kept = sorted(set(axes))
     if len(kept) > MAX_DIFFERENCES or math.prod(shape) >= 1 << 32:
         return None
-    out = Grid(len(kept))
+    out = Grid(len(kept), pairs=pairs)
     for i, a in enumerate(kept):
         out.size[i], out.stride[i] = shape[a], math.prod(shape[a + 1 :])
         own = [s for b, s in zip(axes, scales, strict=True) if b == a]
@@ -1109,11 +1113,11 @@ def grid(shape: Sequence[int], *G) -> Grid | None:
     return out
 
 
-def differences(shape, G) -> tuple[Grid | None, list]:
+def differences(shape, G, pairs: bool = False) -> tuple[Grid | None, list]:
     """The finite differences among the transforms ``G`` as one grid, and the
     ``G_j.N`` of the others."""
     near = [g for g in G if type(g) in (Gradient, Strained)]
-    near_grid = grid(shape, *near) if near else None
+    near_grid = grid(shape, *near, pairs=pairs) if near else None
     skipped = near if near_grid is not None else []
     rest = [g.N for g in G if g is not None and not any(g is s for s in skipped)]
     return near_grid, rest
@@ -1381,7 +1385,7 @@ def _settle(device: torch.device) -> None:
 def noise(like: torch.Tensor, seed: int = 0) -> torch.Tensor:
     """Random numbers where ``like`` is, the same ones on every device."""
     g = torch.Generator().manual_seed(seed)
-    r = torch.randn(like.shape, dtype=torch.float32, generator=g)
+    r = torch.randn(like.shape, dtype=torch.float32, generator=g, device="cpu")
     return r.to(like.device).to(like.dtype)
 
 
@@ -1465,6 +1469,23 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
         return False
     joint = _joint(prior, len(g.oshape))
     return grid(like.shape, g) is not None and layout(g.oshape, joint) is not None
+
+
+def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:
+    """Whether ADMM's step for ``prior`` can take two neighbours of a real image along
+    its last axis as one entry of ``like``, each shrunk by itself."""
+    from . import priors as P
+
+    if type(prior) not in (P.TotalVariation, P.L1, P.L2, P.NonNegative):
+        return False
+    if g is not None and type(g) is not Gradient:
+        return False
+    if type(prior) in (P.TotalVariation, P.L1):
+        ndim = like.dim() + (g is not None)
+        joint = prior.joint_axes if g is None else _joint(prior, ndim)
+        if (ndim - 1) in {a % ndim for a in joint}:
+            return False  # both numbers count for one magnitude
+    return one_array(prior, g, balance, like)
 
 
 #: More iterations than this ask for more digits than halves have: in directions that

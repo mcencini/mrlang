@@ -29,7 +29,7 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | `A.N`, radial, rank 4, 192^3, 4 coils | 23.2 | 54.1 | 66.1 | 2.8 | 1.22 | 216 + 1080 | 648 |
 | `A.N`, iGROG, rank 4, 256^3, 6 coils as kernels of 24 | 33.5 | | 84.4 | 2.5 | | 525 + 453 | |
 | `A.N`, EPI 32 x 432 x 496, 4 x 2, 12 coils | 1.8 | 3.9 | 3.9 | 2.1 | 1.01 | 52 + 4 | 52 |
-| `A.N`, cine, 20 x 384^2, 8 coils | 0.4 | | 2.3 | 6.0 | | 22 + 12 | |
+| `A.N`, cine, 20 x 384^2, 8 coils | 0.15 | | 2.3 | 15 | | 22 + 12 | |
 | `A.N`, wave, 64 x 256^2, 8 coils | 7.2 | | 22.2 | 3.1 | | 32 + 0 | |
 | Ramps of an EPI, 32 x 432 x 496, 12 coils | 0.3 | | 3.2 | 9.7 | | 83 + 10 | |
 | CG iteration, Cartesian lines, 256^3, 8 coils | 5.6 | 5.8 | 15.2 | 2.7 | 2.6 | 320 + 128 | 128 |
@@ -40,7 +40,9 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | Wavelet FISTA step without an encoding, 4 x 256^3 | 3.9 | | 16.0 | 4.1 | | 1604 | 1024 |
 | Low-rank step, one grid of 8^3, 4 x 256^3 | 1.9 | | 5.1 | 2.6 | | 0 | 0 |
 | Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 21.7 | 11 | | 154 | 0 |
-| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (estimate) | 230 | 900 | 1330 | 5.8 | 1.5 | 922 | |
+| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (by hand) | 161 | 570 | 1130 | 7.0 | 1.98 | 922 | |
+| The same through 7 transforms a coil (by hand) | 28 | 100 | 434 | 15 | 4.35 | 908 | |
+| Its Newton step, 5 products and the right-hand side (by hand) | 965 | 3420 | 6800 | 7.0 | 1.99 | 922 | |
 
 The upper part has the times of the eleventh round (`bench/rounds/12a0943.jsonl`); `ROUND` in the
 script names it. Memory is beside the user's data, what a call takes and what the operator keeps. (*) By the
@@ -91,15 +93,36 @@ Two cases can only be estimated:
 1. **Cartesian lines: 2 to 4 times**, 5 to 6 before. A plane of each coil stays in the cache now
    (`planes-in-cache.md`), and its maps are read once: 256 slices of 256^2 with 8 coils take 9.5 ms, where
    passes take 19.2. With the readout last in memory the same product takes 16.5, as maps and image
-   are turned on the way. That, and frames too few to fill the card (cine), is what is left.
+   are turned on the way. That is what is left. Cine
+   takes 0.78 ms and not 2.3 with the transform along the readout, which cancels, left out (pull
+   request 145, after the round in the table).
 2. **Stacks with a matrix across coefficients: 5 times.** Their planes, zero-filled and four at a time, are
    too large for the card to hold enough blocks, so they still go by passes, at 55 % of the
    memory's speed.
 3. **Volumes, radial and iGROG: 2 to 3 times**, nearly all of it trips. The kernels reach 77 to 87 % of
    the memory's speed, so tuning them further brings a quarter at most. Taking y and x in
    one trip through the cache (three trips in all) would bring about twice the speed.
-4. **Fits with few samples an image: 6 times.** Of this 1.5 times is speed that today's passes do
-   not reach; the rest is trips.
+4. **Fits with few samples an image: 7 times, or 40.** A product of the T1 fit moves 140 bytes a voxel
+   for each image and coil: 54 between maps and images, 86 in the gridding. But it need not transform
+   40 images. `exp(-t R)` and `t exp(-t R)` at all 40 times follow from their values at 7 of them, for
+   every `R` from 0 up, within 1e-3, which the gridding is off by too, and at 8 within 3e-4. Each image
+   at those times is transformed, and every sample adds up what they give it:
+   `mr.LookLocker(interpolate=3e-4)`. That is the same fit to that accuracy, not a subspace that the
+   user chose. 236 of the 434 ms a product now takes (7 images) are samples, spread and read one grid after
+   the other. A visit that takes all values of a sample at once is what is left to count.
+
+   | whole T1 fit, 192^3, A40 | s | MiB added | T1 of 0.4, 0.9 and 1.6 s against all images, medians |
+   |---|---|---|---|
+   | 40 images | 18.9 | 3366 | |
+   | 8, 3e-4 | 7.8 | 3504 | +0.36, +0.29, -0.15 % |
+   | 8, 3e-4, in a budget of 8 GB | 7.9 | 3504 | +0.39, +0.29, -0.14 % |
+   | 8, 3e-4, by gridding on every grid | 17.7 | 3504 | +0.03, -0.02, -0.06 % |
+   | 40 images, more iterations | 38.8 | 3366 | |
+   | 8, 3e-4, as many iterations | 15.1 | 3504 | +0.03, -0.01, +0.55 % |
+
+   The fit begins on 48^3 and 96^3, where a convolution is taken, as its functions are small there; at 192^3
+   they would hold 4 GB. The differences come from that convolution's rounding, not from the interpolation.
+
 5. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
    37.8 with the sums over blocks in passes of their own (`solvers.md`). The matrices are eight
    times the image and go to the card's memory and back once more, so the limit is not within reach.

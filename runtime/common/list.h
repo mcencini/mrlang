@@ -162,6 +162,8 @@ struct What {
   double ratio = 0;               //
   const void *point = nullptr;    // ... or the derivative at this array, and for those
   const void *beyond = nullptr;   // from `split` on at the other
+  /// How many factors have room in an entry of an array.
+  int64_t numbers() const { return point || first->pairs ? 1 : 2; }
   int identities = 0;             // SOLVE: the G that are the identity, and
   std::vector<int> terms;         // the other G^H G, as `what`
   double tol = 0;                 // ... of the right-hand side, and
@@ -439,7 +441,7 @@ class Thin {
     if (each == NONE || shapes[z][0] * n != whole)
       return false;
     const Nodes before = nodes;
-    const int64_t numbers = each ? whole : n, own = whats[s.what].point ? 1 : 2; // to an entry
+    const int64_t numbers = each ? whole : n, own = whats[s.what].numbers();
     const int64_t room = (numbers + own - 1) / own * (whats[s.what].second ? 2 : 1);
     const int f = int(shapes.size());
     nodes[i].kind = FACTORS;

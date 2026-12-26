@@ -100,9 +100,9 @@ class Slanted:
         return b"".join(layouts) + repr(places).encode()
 
 
-def compiled(prior, shape) -> tuple[int, object] | None:
+def compiled(prior, shape, pairs: bool = False) -> tuple[int, object] | None:
     """The kind of a prior's proximal step in C++ and the layout of its
-    magnitudes; None where PyTorch runs it."""
+    magnitudes; None where PyTorch runs it.  ``pairs``: see ``Native.pairs``."""
     from . import priors as P
 
     kind = type(prior)
@@ -112,7 +112,7 @@ def compiled(prior, shape) -> tuple[int, object] | None:
         return CLAMP, None
     if kind in (P.L1, P.TotalVariation):
         joint = prior.joint_axes if kind is P.L1 else prior._joint(len(shape))
-        layout = _native.layout(shape, joint)
+        layout = _native.layout(shape, joint, pairs)
         return None if layout is None else (SHRINK, layout)
     if kind is P.TotalGeneralizedVariation:
         each = _native.pieces(prior, shape)
@@ -447,6 +447,9 @@ def _made_shape(op, shape):
 class Native:
     """The operations of a step, collected and then run in C++."""
 
+    #: Whether the image is a real one, two neighbours along its last axis an entry.
+    pairs = False
+
     def __init__(self, normal, like: torch.Tensor, plans: dict) -> None:
         self._normal, self.like, self.plans = normal, like, plans
         # Within a prior that a list calls those plans may be running.
@@ -609,7 +612,7 @@ class Native:
         if type(prior) is P.Average:  # its steps, each with the gradient by its weight
             z = prior.mean(lambda p, t: self._prox(p, v, t, False)[0], step, self.sum)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
-        known = compiled(prior, shape)
+        known = compiled(prior, shape, self.pairs)
         if known is None and (what := self._stepped(prior, shape)) is not None:
             t = self._scalar(self.whats[what].strength() * step)
             source = [(*ONE, self._in(v))]
@@ -721,7 +724,7 @@ class Native:
         key = (
             (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
             _places._asked(),
-            constant,
+            (constant, self.pairs),
             self.step.key(),
             tuple(self.marks),
             tuple(outputs),
@@ -731,7 +734,7 @@ class Native:
         if plan is None:
             whats = [normal if w is self._normal else w for w in self.whats]
             how = tuple(outputs), tuple(learned), constant
-            plan = Plan(normal, self.step, whats, *how, self.like)
+            plan = Plan(normal, self.step, whats, *how, self.like, self.pairs)
             while len(plans) >= PLANS:
                 plans.pop(next(iter(plans)))
             plans[key] = plan
@@ -1209,7 +1212,10 @@ class Plan:
     """A step's list in C++ and its transposes: ``whats`` are the operators,
     layouts and systems by number, ``outputs`` the arrays it returns."""
 
-    def __init__(self, normal, step, whats, outputs, learned, constant, like) -> None:
+    def __init__(
+        self, normal, step, whats, outputs, learned, constant, like, pairs=False
+    ) -> None:
+        self.pairs = pairs  # see ``Native.pairs``
         self.normal, self.step, self.whats = normal, step, list(whats)
         self.dtype, self.device = like.dtype, like.device
         self.like = like.new_empty(()).expand(like.shape)
@@ -1260,7 +1266,7 @@ class Plan:
         ):
             back = type(what) in (_Divergence, _Adjoint)
             what = what.H if back else what
-            grid = _native.grid(what.ishape, what)
+            grid = _native.grid(what.ishape, what, pairs=self.pairs)
             if grid is not None:
                 shapes = tuple(what.ishape), tuple(what.oshape), len(what.axes)
                 how = type(what) is Gradient, back
@@ -1402,6 +1408,7 @@ class Compiled:
         self.like = self.like.expand(made.shape())
         linear = made.system()
         self.linear = None if linear < 0 else plan.whats[linear]
+        self.pairs = plan.pairs
         ops = [
             plan.whats[at].H if adjoint else plan.whats[at]
             for at, adjoint in made.programs()
@@ -1459,7 +1466,9 @@ class Compiled:
 
     def _prepare(self, normal) -> None:
         linear, pool, shape = self.linear, self.pool, self.cells[0]
-        self._grid, self._terms = _native.differences(shape, linear.G)
+        self._grid, self._terms = _native.differences(
+            shape, linear.G, self.pairs
+        )
         self._t = pool.temporary(shape) if self._terms else -1
         self._z = -1 if linear.precond is None else pool.temporary(shape)
         for op in (normal, *self._terms):

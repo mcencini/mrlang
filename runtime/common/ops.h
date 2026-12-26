@@ -22,9 +22,10 @@ struct Grid {
   int64_t size[MAX_DIFFERENCES], stride[MAX_DIFFERENCES];
   double times[MAX_DIFFERENCES]; // of G^H G: the sum of its transforms' scales squared
   double scale[MAX_DIFFERENCES]; // of the differences along each axis (BART's --tvscales)
+  int64_t pairs; // whether an entry is two real numbers, one behind the other along the last axis
 
   bool operator==(const Grid &o) const {
-    bool same = rank == o.rank;
+    bool same = rank == o.rank && pairs == o.pairs;
     for (int64_t k = 0; same && k < rank; ++k)
       same = size[k] == o.size[k] && stride[k] == o.stride[k] && scale[k] == o.scale[k];
     return same;
@@ -35,6 +36,7 @@ struct Grid {
 /// of them.  Strides are in complex entries.
 struct Layout {
   int64_t kept[2], kept_stride[2], joint[2], joint_stride[2];
+  int64_t pairs; // whether an entry is two real numbers, each shrunk with its own magnitude
 };
 
 constexpr int TERMS = 4;
