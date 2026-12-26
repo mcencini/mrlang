@@ -638,6 +638,17 @@ public:
     return found;
   }
 
+  /// The place that has the same array as the one a proximal step `i` works in, or
+  /// NONE: a prior that only reads what it is given can read it there.
+  int original(int i) const {
+    const Node &made = steps[i - 1]; // see `lower`
+    if (made.kind != SUM || made.out != steps[i].out || made.source.size() != 1 ||
+        !made.source[0].c.one())
+      return NONE;
+    const int v = made.source[0].v;
+    return last[v] >= i && !halves[v] && cell[v] != cell[made.out] ? cell[v] : NONE;
+  }
+
   /// The gradients of the learned scalars, after a run.
   const std::vector<double> &gradients() {
     std::fill(gradient.begin(), gradient.end(), 0.0);
