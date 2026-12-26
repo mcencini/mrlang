@@ -51,7 +51,7 @@ Two cases can only be estimated:
   limit. Convolutions were 78 % of an earlier step of 45.2 s. The tensor cores reach 108 x 10^12
   operations a second in large matrix products, not the data sheet's 150. At 256^3 the
   convolutions take 57 s of a step of 75, at least 48 at that speed: 1.2 times the least
-  (`bench/convolutions.py`, `networks.md`). For this size that makes the least some 30 s.
+  (`bench/convolutions.py`, `networks.md`). For this size that makes the least about 25 s.
 
 ## What it assumes
 
