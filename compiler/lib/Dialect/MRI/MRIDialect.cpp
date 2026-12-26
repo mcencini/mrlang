@@ -149,6 +149,25 @@ LogicalResult RampOp::verify() {
   return success();
 }
 
+#ifndef MRLANG_OPERATORS_ONLY
+LogicalResult DualRampOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  if (domain != getType().getCodomain() || !isa<ComplexType>(domain.getElementType()))
+    return emitOpError("needs complex data of one type, not ") << getType();
+  const int64_t rank = domain.getRank(), axis = getAxis();
+  if (rank < 4 || axis < rank - 3 || axis >= rank)
+    return emitOpError("needs pairs in front of three axes, and one of these, not ")
+           << axis << " of " << domain;
+  for (Value v : {getNumbers(), getBy()}) {
+    auto type = cast<RankedTensorType>(v.getType());
+    if (type.getRank() != 1 || !type.getElementType().isF64() ||
+        (!type.isDynamicDim(0) && type.getDimSize(0) != 3))
+      return emitOpError("needs three f64 (lo, hi, moved), not ") << type;
+  }
+  return success();
+}
+#endif
+
 //===----------------------------------------------------------------------===//
 // mri.pad
 //===----------------------------------------------------------------------===//

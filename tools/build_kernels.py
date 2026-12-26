@@ -943,6 +943,17 @@ def made_catalog() -> list[mr.LinearOperator]:
     return ops
 
 
+def line_catalog() -> list[mr.LinearOperator]:
+    """Products that are line kernels alone: nothing else stands in for them."""
+    from mrlang import _rigid
+
+    # A volume in its pose from images with a phase and a basis, and back onto them;
+    # and what both change by, or give against a second one, by the pose.
+    pairs = (_rigid.TANGENT, _rigid.GRADIENT)
+    ops = [_rigid.turning(way, True) for way in (_rigid.FORWARD, _rigid.ADJOINT)]
+    return ops + [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+
+
 def model_catalog() -> list[mr.LinearOperator]:
     """The linearized signal models: one small matrix per voxel, alone and
     behind the encodings of an image series.  ``J^H E^H E J`` is what a

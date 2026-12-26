@@ -247,7 +247,7 @@ struct MadeOf {
  * k, and a coil adds up m of these sums where it went through the whole axis before.
  * The small arrays are taken along the other outer axis once for a row.
  * The way back is the adjoint of each step.  It is the distributive law, and what
- * runtime/cpu/rigid.cpp does with the image's spectrum, for any fold.
+ * runtime/cpu/shots.cpp does with the image's spectrum, for any fold.
  */
 struct Gathered {
 
@@ -718,7 +718,7 @@ int gathered_normal(const Folded& f, const Made& m, const MadeOf& maps, const Ga
  *
  * and S is made once for all coils.  A lattice may hold many places without a sample (a shot
  * has a few of its lines): no coil sees these, and none has an image or a transform.
- * runtime/cpu/rigid.cpp (`meet`, `part`) does this by hand. */
+ * runtime/cpu/shots.cpp (`meet`, `part`) does this by hand. */
 struct Meeting {
 
 	bool holds = false;

@@ -5,8 +5,9 @@ import math
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _rigid
 from mrlang._rigid import _split, _turning, shear_passes
-from mrlang._runtime import rigid_library
+from mrlang._runtime import shots_library
 from test_algebra import cplx, rel
 
 DEVICES = [
@@ -14,7 +15,7 @@ DEVICES = [
         kind,
         marks=pytest.mark.skipif(
             (kind == "cuda" and not torch.cuda.is_available())
-            or rigid_library(kind) is None,
+            or shots_library(kind) is None,
             reason=f"no rigid module for {kind}",
         ),
     )
@@ -412,26 +413,47 @@ def test_image_and_poses_fitted_together(device):
     assert rel(image, truth) < 0.1 * before
 
 
-def test_the_compilers_rotation(device, monkeypatch):
-    """A turn runs as the kernel the compiler makes, alone and between the shots."""
-    from mrlang import _rigid, _runtime
-
+@pytest.mark.parametrize("dressed", ["", "basis", "phase", "both"])
+@pytest.mark.parametrize("what", range(4))
+def test_the_compilers_passes(what, dressed, device):
+    """The kernels that the compiler writes, against the same step by step."""
     shape = SHAPE if device == "cpu" else (12, 24, 36)
     turns, shifts = poses()
-    if _rigid._written([[0.1] * 3] * 5, shape, torch.device(device)) is None:
-        pytest.skip("a library without a rotation's kernel (tools/build_lines.py)")
-    x, coils = cplx(*shape, seed=3).to(device), maps(device, shape)
-    made = {}
-    for way in ("1", ""):
-        monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", way)
-        T = mr.RigidTransform(shape, VOXEL, turns[1], shifts[1])
-        before = _runtime.LINE_CALLS["fused"]
-        made[way] = [T(x), T.H(x)]
-        assert _runtime.LINE_CALLS["fused"] - before == (0 if way else 2)
-        E = mr.ShotSense(coils, masks(shape=shape).to(device), VOXEL)
-        made[way].append(E.posed(turns, shifts).N(x))
-    for by_hand, written in zip(made["1"], made[""], strict=True):
-        assert rel(written, by_hand) < 1e-6
+    numbers = shear_passes(turns[1], shifts[1], shape, VOXEL).to(device)
+    basis = cplx(3, seed=4).to(device) if dressed in ("basis", "both") else None
+    phase = cplx(*shape, seed=5).to(device) if dressed in ("phase", "both") else None
+    two = what in (_rigid.TANGENT, _rigid.GRADIENT)
+    many = shape if basis is None else (3, *shape)
+    ends = [cplx(*many, seed=6 + j).to(device) for j in range(1 + two)]
+    more = [{}] if not dressed else []
+    if what in (_rigid.FORWARD, _rigid.TANGENT):
+        more.append({"load": ends})
+        more += [{"load": [ends[0], None]}] if two else []
+    else:
+        more.append({"add": [None, ends[1]] if two else ends})
+    for given in more:
+        if given:
+            given |= {"basis": basis, "phase": phase}
+        answers = []
+        for run in (_rigid._stepped, _rigid._turned):
+            work = [cplx(*shape, seed=1 + j).to(device) for j in range(1 + two)]
+            kept = {
+                k: [_copied(v) for v in at] if k in ("load", "add") else at
+                for k, at in given.items()
+            }
+            by = torch.full((5, 3), 1e-3, dtype=torch.float64, device=device)
+            at = (numbers, what) if run is _rigid._stepped else (numbers, shape, what)
+            done = run(*at, work, **kept, **({"by": by} if two else {}))
+            if done is False:
+                pytest.skip("a library without these kernels (tools/build_lines.py)")
+            seen = [v for v in kept.get("add", ()) if v is not None] or work
+            answers.append([*seen, *([by] if what == _rigid.GRADIENT else [])])
+        for written, stepped in zip(*reversed(answers), strict=True):
+            assert rel(written, stepped) < 2e-6
+
+
+def _copied(v):
+    return None if v is None else v.clone()
 
 
 @pytest.mark.parametrize("more", ["masks", "basis", "weights", "phase", "kernels"])
