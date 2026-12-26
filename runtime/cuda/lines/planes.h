@@ -68,16 +68,20 @@ inline double steps(int64_t n) {
   const double twos = std::log2(double(n / odd));
   if (odd == 1)
     return std::max(twos, 1.0);
-  int64_t outer = odd;
-  if (odd > 7) // MRLANG_LINES_ONCE
-    for (int64_t a = 3; a < 32; a += 2)
-      if (odd % a == 0 && odd <= a * a) {
-        outer = a;
-        break;
-      }
-  double all = (outer + 4) / 4.0;
-  if (outer != odd)
-    all += (odd / outer + 4) / 4.0;
+  // The stages of `length_of`: one up to 7, three of at most 7 each, the two nearest each other.
+  int64_t outer = odd, second = 1;
+  if (odd > 7) {
+    for (int64_t a = 7; outer == odd && a >= 3; a -= 2)
+      for (int64_t b = a; outer == odd && b >= 3; b -= 2)
+        if (odd % (a * b) == 0 && odd > a * b && odd <= a * b * b)
+          outer = a, second = b;
+    for (int64_t a = 3; outer == odd && a < 32; a += 2)
+      if (odd % a == 0 && odd <= a * a)
+        outer = a, second = odd / a;
+  }
+  double all = 0;
+  for (const int64_t m : {outer, second, odd / (outer * second)})
+    all += m > 1 ? (m + 4) / 4.0 : 0;
   return twos + all;
 }
 

@@ -100,12 +100,12 @@ def test_other_orders_of_a_matrix(kind, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
-@pytest.mark.parametrize("plane", [(16, 16), (32, 16), (24, 40)])
+@pytest.mark.parametrize("plane", [(16, 16), (32, 16), (24, 40), (44, 52)])
 def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     op, x = at_its_own_size(5, 3, *plane)
     p, parts = complexes(*x.shape, generator=None), torch.zeros(7, dtype=torch.float64)
     ends = Ends(p.data_ptr(), parts.data_ptr(), 0.5, p.numel(), len(parts), 0)
-    y, together = ran(op, x, tmp_path, ends, processors=3 if plane[1] > 16 else 2)
+    y, together = ran(op, x, tmp_path, ends, {16: 2, 40: 3, 52: 7}[plane[1]])
     assert together == 1 and ends.done == 1
     want = op(x) + 0.5 * p
     assert (y - want).norm() / want.norm() < 1e-5
