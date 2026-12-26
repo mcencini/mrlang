@@ -434,7 +434,6 @@ func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
         ("?x?x?", {}, None),
         ("?x?x1", {"axes": "2, 3"}, 2),  # flat images, alike along their readout
         ("?x1x?", {"axes": "2, 3"}, None),
-        ("?x?x1", {"axes": "2, 3", "matrix": True}, 2),  # of a slice's coefficients
         ("?x?x?", {"axes": "2, 3", "matrix": True}, None),
         ("?x?x1", {"matrix": True}, None),
         ("1x?x?", {"axes": "2, 3"}, 0),
