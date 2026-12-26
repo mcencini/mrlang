@@ -1344,3 +1344,31 @@
 {"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "cg-field, lists", "ms": 18.46, "added_MiB": 14, "commit": "0c061cb8"}
 {"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "tv-field, grids", "ms": 35.9, "added_MiB": 75, "commit": "d3d436ee"}
 {"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "tv-field, lists", "ms": 32.75, "added_MiB": 16, "commit": "0c061cb8"}
+{"device": "A40", "case": "readout-matrix-ramp-64", "variant": "PyTorch", "ms": 0.0305, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-ramp-96", "variant": "PyTorch", "ms": 0.0297, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-ramp-128", "variant": "PyTorch", "ms": 0.0326, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-mirror-64", "variant": "PyTorch", "ms": 0.0287, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-mirror-96", "variant": "PyTorch", "ms": 0.029, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-mirror-128", "variant": "PyTorch", "ms": 0.0327, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-few-128", "variant": "PyTorch", "ms": 0.0358, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-few-310", "variant": "PyTorch", "ms": 0.0287, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-96", "variant": "PyTorch", "ms": 0.0276, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-128", "variant": "PyTorch", "ms": 0.0266, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-240", "variant": "PyTorch", "ms": 0.0438, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-496", "variant": "PyTorch", "ms": 1.6188, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-ramp-64", "variant": "tiles", "ms": 0.0461, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-ramp-96", "variant": "tiles", "ms": 0.0532, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-ramp-128", "variant": "tiles", "ms": 0.0614, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-mirror-64", "variant": "tiles", "ms": 0.0421, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-mirror-96", "variant": "tiles", "ms": 0.0502, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-mirror-128", "variant": "tiles", "ms": 0.0552, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-few-128", "variant": "tiles", "ms": 0.1236, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-few-310", "variant": "tiles", "ms": 0.2611, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-96", "variant": "tiles", "ms": 0.0439, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-128", "variant": "tiles", "ms": 0.0451, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-240", "variant": "tiles", "ms": 0.0592, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "readout-matrix-gram-496", "variant": "tiles", "ms": 1.3343, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "slice-grappa-mb1mm", "variant": "a frame, waited for", "ms": 0.1822, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "slice-grappa-mb1mm", "variant": "a frame of 240, host to host", "ms": 0.678, "added_MiB": 24, "commit": "d1db572b"}
+{"device": "A40", "case": "slice-grappa-hcp", "variant": "a frame, waited for", "ms": 0.1261, "added_MiB": 0, "commit": "d1db572b"}
+{"device": "A40", "case": "slice-grappa-hcp", "variant": "a frame of 240, host to host", "ms": 0.56, "added_MiB": 21, "commit": "d1db572b"}
