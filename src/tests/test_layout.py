@@ -4,7 +4,7 @@ answer as with the arrays left as they are, whatever the solver and prior."""
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _cost, _layout, _runtime
+from mrlang import _cost, _layout, _runtime, _stream
 
 
 @pytest.fixture(autouse=True)
@@ -359,6 +359,17 @@ def test_places_that_lie_in_front_lose_their_transform_alone_too(storage):
     other = (torch.rand(6, 16, 1, generator=g) < 0.4).float()
     B = mr.Sense(maps, mask=other.expand(6, 16, 12))
     assert _layout._flat(B.N, axes=(0,)) is None
+
+
+def test_maps_are_held_twice_only_where_asked_for():
+    assert not _stream.copies()
+    with mr.memory(copies=True):
+        assert _stream.copies()
+        with mr.memory(budget="1GiB"):
+            assert _stream.copies()
+        with mr.memory(copies=False):
+            assert not _stream.copies()
+    assert not _stream.copies()
 
 
 card = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")

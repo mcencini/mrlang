@@ -143,8 +143,10 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
   - *Once for a whole solve* (`_layout.plan`): image, priors and maps in slice order from the
     first step to the last. FISTA with wavelets at 256^3 18.2 to 13.7 ms an iteration, ADMM with
     total variation at 192^3 53.5 to 39.0, the same images. The maps are there twice then, 402 to
-    1682 MiB and 298 to 784, so it is done only where the copy is an eighth at most of what is
-    free for speed (`cost.h`, `copied_on_card`).
+    1682 MiB and 298 to 784, so it is done only where it is asked for, by
+    `mr.memory(copies=True)`, and the copy is an eighth at most of what is free for speed
+    (`cost.h`, `copied_on_card`). Low memory comes first: four times as much for a quarter of
+    the time is no default.
 
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.

@@ -3,8 +3,9 @@ what GRAPPA, exact SENSE and a solve's right-hand side are.
 
     python bench/one_way.py --way back --case col32 [--slab 12] [--profile]
 
-``--slab``: coils a call of the kernel gets, else as mrlang plans.  ``--profile``: also
-the time of every launch, by the name of its kernel.
+``--listed``: samples as the acquired lines alone, not on the grid.  ``--slab``:
+coils a call of the kernel gets, else as mrlang plans.  ``--profile``: also the time
+of every launch, by the name of its kernel.
 """
 
 import argparse
@@ -58,13 +59,20 @@ def main():
     parser.add_argument("--slab", type=int)
     parser.add_argument("--beside", help="a library asked before the installed ones")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--listed", action="store_true")
     parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--profile", action="store_true")
     a = parser.parse_args()
     device = torch.device(a.device)
     if a.beside:
         _runtime._libraries("cuda", False).insert(0, ctypes.CDLL(a.beside))
-    row = {"way": a.way, "case": a.case, "slab": a.slab, "beside": a.beside}
+    row = {
+        "way": a.way,
+        "case": a.case,
+        "listed": a.listed,
+        "slab": a.slab,
+        "beside": a.beside,
+    }
     held = mr.memory(slab=a.slab) if a.slab else contextlib.nullcontext()
     with held:
         if a.way == "grappa":
@@ -73,15 +81,25 @@ def main():
             shape, ry, rz, pf = CASES[a.case]
             maps, x = (v.to(device) for v in scene(shape, 12))
             mask = lattice(shape, ry, rz, pf)[:, :, None].float().to(device)
+            at = mask[:, :, 0].nonzero()
             A = mr.Sense(maps, mask=mask)
+            if a.listed:  # the acquired lines alone
+                A = mr.Sense(maps, positions=at)
             if a.way == "back":
                 A, x = A.H, A(x)
             row |= timed(lambda: A(x), device, a.repeats)
             row["plan"] = str(A.plan(device.type))[:400]
-            got, want = A(x), by_hand(a.way == "back", maps, mask, x)
+            got, given = A(x), x
+            if a.listed and a.way == "back":
+                grid = torch.zeros(maps.shape, dtype=x.dtype, device=device)
+                grid[:, at[:, 0], at[:, 1]] = x
+                x = grid
+            want = by_hand(a.way == "back", maps, mask, x)
+            if a.listed and a.way == "there":
+                want = want[:, at[:, 0], at[:, 1]]
             row["error"] = float((got - want).norm() / want.norm())
             if a.profile:
-                row["launches"] = launches(lambda: A(x))
+                row["launches"] = launches(lambda: A(given))
     print(json.dumps(row), flush=True)
 
 

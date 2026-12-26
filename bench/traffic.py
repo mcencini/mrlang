@@ -201,9 +201,10 @@ def kernel_counts(op, larger: float, keep=None, planes=False) -> list[dict]:
                 seen.add(w.data_ptr())
                 counts("maps" if w.shape == _maps(op) else "weights", w)
         # The small slice's maps fit shared memory where those of the large one may not.
-        os.environ.pop("MRLANG_PLANES_NO_ROOM", None)
-        if planes and not _keeps_maps(round(x.shape[-1] * larger**0.5)):
-            os.environ["MRLANG_PLANES_NO_ROOM"] = "1"
+        os.environ.pop("MRLANG_PLANES_KEPT", None)
+        if planes:
+            kept = _maps_kept(round(x.shape[-1] * larger**0.5))
+            os.environ["MRLANG_PLANES_KEPT"] = str(kept)
         code = lib.k(*_apply._memref(x), *args, *_apply._memref(y))
         if code:
             raise ValueError(f"the line kernel does not take this product ({code})")
@@ -227,12 +228,13 @@ def kernel_counts(op, larger: float, keep=None, planes=False) -> list[dict]:
         return out
 
 
-def _keeps_maps(n: int, wide: int = 8) -> bool:
-    """Whether two blocks with ``wide`` columns of a slice n x n have room for a coil's
-    maps in a processor's shared memory (planes.h: a table, a tile, the sum, the maps).
-    """
+def _maps_kept(n: int, wide: int = 8) -> int:
+    """How many eighths of a coil's maps two blocks with ``wide`` columns of a slice
+    n x n have room for in a processor's shared memory (planes.h: a table, a tile, the
+    sum, the maps)."""
     table, tile = n + (n - 1) // 16, n * (wide + 2) - (n + n // 16)
-    return 2 * 8 * (table + tile + 2 * n * wide) <= 100 << 10
+    left = (100 << 10) - 2 * 8 * (table + tile + n * wide)
+    return max(0, min(8, left // (2 * n * wide)))
 
 
 def _maps(op):
