@@ -16,8 +16,13 @@ import mmap
 import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import torch
+
+#: Part of a card's free memory that the next frame may take, brought while the one at
+#: hand is computed.
+_AHEAD = 1 / 8
 
 #: Images solved for together at most.  Bringing the maps is a fifth of a short
 #: solve (10 iterations), so that eight images leave little to gain.
@@ -60,7 +65,9 @@ def series(
         ``n``.  By default as many images as take the memory of one frame, up to 8,
         with ``prepare``, and 1 without.
     device : optional
-        Where the frames go before ``prepare`` or ``solve``.  Images come back.
+        Where the frames go before ``prepare`` or ``solve``.  Images come back.  A
+        card is brought the next frame while it computes, where that takes no more
+        than an eighth of its free memory.
 
     The arrays ``prepare`` and ``solve`` are given are used again for later frames: to
     keep one, copy it.
@@ -78,16 +85,21 @@ def series(
         ThreadPoolExecutor(1, "mrlang-read") as reader,
         ThreadPoolExecutor(1, "mrlang-write") as writer,
     ):
-        source = _Frames(y)
-        ahead = reader.submit(source.read, 0)
+        source = _Frames(y, device)
+        ahead = reader.submit(source.bring, 0)
         held, taken, first, written = [], [], 0, None
         for i in range(count):
-            frame = ahead.result()
+            frame, there = ahead.result()
             if i + 1 < count:
-                ahead = reader.submit(source.read, i + 1)
+                ahead = reader.submit(source.bring, i + 1)
             size = frame.numel() * frame.element_size()
             taken.append(frame)
-            frame = frame if device is None else frame.to(device)
+            if there is not None:  # made by the reader's stream
+                there.record_stream(torch.cuda.current_stream(there.device))
+                frame = there
+            elif device is not None:
+                frame = frame.to(device)
+            del there
             held.append(frame if prepare is None else prepare(frame))
             del frame
             if not _shared(held[-1], taken[-1]):
@@ -138,8 +150,29 @@ class _Frames:
     """The frames of ``y`` in host memory.  Arrays that a frame was read into are
     used again: new memory costs as much time as the reading."""
 
-    def __init__(self, y) -> None:
+    def __init__(self, y, device=None) -> None:
         self.y, self.spare, self.lent = y, [], set()
+        self.device = None if device is None else torch.device(device)
+        self.stream = None
+        # A card reads such memory by itself, at twice the speed or more.
+        self.pinned = self.device is not None and self.device.type == "cuda"
+
+    def bring(self, i: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Frame ``i``, and its copy on the card, there when this returns; None where
+        nothing is to be copied, or a frame more would be much for the card."""
+        frame, device = self.read(i), self.device
+        if device is None or device.type != "cuda" or frame.device.type != "cpu":
+            return frame, None
+        free = torch.cuda.mem_get_info(device)[0]
+        free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        if frame.numel() * frame.element_size() > _AHEAD * free:
+            return frame, None
+        if self.stream is None:
+            self.stream = torch.cuda.Stream(device)
+        with torch.no_grad(), torch.cuda.stream(self.stream):
+            there = frame.to(device, non_blocking=True)
+        self.stream.synchronize()
+        return frame, there
 
     def read(self, i: int) -> torch.Tensor:
         import numpy as np
@@ -149,11 +182,15 @@ class _Frames:
             if part.device.type != "cpu" or part.untyped_storage().filename is None:
                 return part
             # In a file: read here, and not in the solve.
-            return self._array(lambda: torch.empty_like(part)).copy_(part)
+            new = partial(torch.empty_like, part, pin_memory=self.pinned)
+            return self._array(new).copy_(part)
         mapped = isinstance(part, np.memmap)
         if not mapped and part.flags.writeable and part.flags.c_contiguous:
             return torch.from_numpy(part)
-        into = self._array(lambda: torch.from_numpy(np.empty(part.shape, part.dtype)))
+        dtype = torch.from_numpy(np.empty(0, part.dtype)).dtype
+        into = self._array(
+            lambda: torch.empty(part.shape, dtype=dtype, pin_memory=self.pinned)
+        )
         target = into.numpy()
         if not (mapped and _read_from_file(part, target)):
             np.copyto(target, part)
