@@ -40,7 +40,7 @@ def ran(op, x, tmp_path, ends=None, processors=2, define=(), parts=False):
     args = []
     for w in map(resolved, made[1]):
         args += _memref(w) if torch.is_tensor(w) else [ctypes_int(w)]
-    y = torch.ones_like(x)
+    y = torch.ones(*op.oshape, dtype=x.dtype)
     if ends is not None:
         lib.mrlang_lines_ends(ctypes.byref(ends))
     lib.card_is(processors)
@@ -184,7 +184,9 @@ def test_places_along_the_readout(places, storage, tmp_path):
 
 
 @pytest.mark.parametrize("planes", [True, False])
-@pytest.mark.parametrize("kind", ["slices", "slices, basis", "volume", "readout"])
+@pytest.mark.parametrize(
+    "kind", ["slices", "slices, basis", "volume", "readout", "forward", "wave"]
+)
 def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
     """As in the library: every launch is in one of its parts, and in no other."""
     monkeypatch.setenv("MRLANG_PLANES", str(int(planes)))
@@ -198,8 +200,13 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
         w = torch.rand(*shape[:2], 1 if kind == "readout" else 8, generator=g)
         K = _Lines(w, C.oshape) if kind == "readout" else mr.Diagonal(w, C.oshape)
         op, x = C.H @ F.H @ K @ F @ C, complexes(*shape, generator=g)
+        if kind == "forward":  # its passes one after the other, no planes
+            op = F @ C
+        if kind == "wave":  # and with one that goes there and back
+            psf = mr.wave_psf(24, shape[:2], 4.0, 18000.0, 8, 5.0, 0.1)
+            op = mr.Wave(complexes(2, *shape, generator=g), 24, psf).N
     y, together = ran(op, x, tmp_path, processors=3, parts=True)
-    assert (together > 0) == (planes and kind != "volume")
+    assert (together > 0) == (planes and kind not in ("volume", "forward", "wave"))
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
 

@@ -412,7 +412,7 @@ struct Leg {
 
 /* What a pass does at a frequency of a line that moves `by` places: `there_and_back`
  * asks for it at `line + frequency`, with the line's move found once for a run. */
-struct Turned {
+struct MovedLine {
 
 	struct At {
 
@@ -550,9 +550,9 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 		const unsigned row = inner ? b * T + c : 0;
 		const int at_lo = inner ? (int)(row % ny) : (int)(across + c), at_hi = inner ? (int)(row / ny) : (int)other;
 
-		return Turned::At{ moved + lo * (float)(at_lo - mid_lo) + hi * (float)(at_hi - mid_hi), 0 };
+		return MovedLine::At{ moved + lo * (float)(at_lo - mid_lo) + hi * (float)(at_hi - mid_hi), 0 };
 
-	}, Turned{ P });
+	}, MovedLine{ P });
 
 	const float scale = 1.f / (float)P;
 

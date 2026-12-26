@@ -655,6 +655,14 @@ MRLANG_DEVICE void turned_block(const Geom& m, L l, const cplx* table, const In&
 			(void)store_at(out, to + w.row * m.S_out + w.col, tile[(size_t)w.row * Q + w.col], w.row, (unsigned)by, (unsigned)x0 + w.col, 0);
 }
 
+/* Two passes that are one. */
+template <class I, class O>
+struct Both {
+
+	using In = I;
+	using Out = O;
+};
+
 /* A row of the volume: which one of all, its plane, and which one of that. */
 struct RowAt {
 
@@ -1225,27 +1233,31 @@ template <class Op>
 bool dx_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred);
 #endif
 
+#ifndef MRLANG_LINES_DX
+template <class Op, class L>
+bool launch_row(size_t rows, size_t plane, L l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
+{
+	static const Room room = room_of(row_kernel<Op, L>);
+	const Launch b(MRLANG_WHO, { l.P, rows, fwd }, PASS_INNER, l.P, 1, rows, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
+
+	if ((0 == T) || (nullptr == table))
+		return false;
+
+	l.bare = tune().bare;
+	row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(rows, plane, l, table, op, fwd ? 1 : 0, centred, T);
+	return true;
+}
+#endif
+
 template <class Op>
 bool pass_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
 {
 #ifdef MRLANG_LINES_DX
 	return dx_row(rows, plane, l, op, stream, fwd, centred);
 #else
-	return by_length(l, [&] (auto l) {
-
-		using L = decltype(l);
-		static const Room room = room_of(row_kernel<Op, L>);
-		const Launch b(MRLANG_WHO, { l.P, rows, fwd }, PASS_INNER, l.P, 1, rows, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
-
-		if ((0 == T) || (nullptr == table))
-			return false;
-
-		l.bare = tune().bare;
-		row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(rows, plane, l, table, op, fwd ? 1 : 0, centred, T);
-		return true;
-	});
+	return by_length(l, [&] (auto l) { return launch_row<Op>(rows, plane, l, op, stream, fwd, centred); });
 #endif
 }
 
@@ -1777,26 +1789,28 @@ bool launch_inner(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, Op o
 	return true;
 }
 
+template <class Two, class L>
+bool launch_turned(const Geom& m, L l, typename Two::In in, typename Two::Out out, cudaStream_t stream, size_t rows)
+{
+	static const Room room = room_of(turned_kernel<typename Two::In, typename Two::Out, L>);
+	const Launch b(MRLANG_WHO, { l.P, m.nx, rows, m.S_in }, PASS_STRIDED, l.P, 1, m.nx * rows, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
+
+	if ((0 == T) || (nullptr == table))
+		return false;
+
+	l.bare = tune().bare;
+
+	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
+	turned_kernel<typename Two::In, typename Two::Out, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, in, out, T);
+	return true;
+}
+
 template <class In, class Out>
 bool pass_turned(const Geom& m, Length l, In in, Out out, cudaStream_t stream, size_t rows)
 {
-	return by_length(l, [&] (auto l) {
-
-		using L = decltype(l);
-		static const Room room = room_of(turned_kernel<In, Out, L>);
-		const Launch b(MRLANG_WHO, { l.P, m.nx, rows, m.S_in }, PASS_STRIDED, l.P, 1, m.nx * rows, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
-
-		if ((0 == T) || (nullptr == table))
-			return false;
-
-		l.bare = tune().bare;
-
-		dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-		turned_kernel<In, Out, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, in, out, T);
-		return true;
-	});
+	return by_length(l, [&] (auto l) { return launch_turned<Both<In, Out>>(m, l, in, out, stream, rows); });
 }
 
 template <class Op>
@@ -2805,6 +2819,8 @@ inline unsigned& query(void)
  * what it runs) for each of its passes, before their first use.  Part 0 says that their
  * launches are elsewhere, parts 1 to 3 hold those of one kind of length. */
 #define MRLANG_KIND_strided(OP, L) template bool mrlang_lines::launch_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, OP, cudaStream_t, size_t, bool);
+#define MRLANG_KIND_row(OP, L) template bool mrlang_lines::launch_row<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, OP, cudaStream_t, bool, unsigned);
+#define MRLANG_KIND_turned(OP, L) template bool mrlang_lines::launch_turned<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, typename OP::In, typename OP::Out, cudaStream_t, size_t);
 #define MRLANG_KIND_inner(OP, L) template bool mrlang_lines::launch_inner<OP, mrlang_lines::L>(mrlang_lines::cplx*, size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, OP, cudaStream_t);
 #define MRLANG_KIND_mixed(OP, L) template bool mrlang_lines::launch_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, size_t, size_t, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, OP, cudaStream_t);
 #define MRLANG_KIND_strided_many(OP, L) template bool mrlang_lines::launch_strided_many<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, OP, cudaStream_t, mrlang_lines::Images);

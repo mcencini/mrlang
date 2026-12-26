@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from . import _apply, _coils, _cost, _lattice, _runtime, _stream
+from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
 from ._field import Strained
 from ._linop import (
     FFT,
@@ -36,6 +36,7 @@ from ._linop import (
     Gradient,
     LinearOperator,
     Mix,
+    Multiply,
     Pad,
     RealPart,
     Scattered,
@@ -421,7 +422,8 @@ def _constrained(normal: LinearOperator):
     inner = factors[ends[0] : ends[1]]
     while len(inner) > 2 and type(inner[0]) is Reshape and type(inner[-1]) is Reshape:
         inner = inner[1:-1]
-    alone = len(inner) < 2 and "_apart" not in inner[0].__dict__
+    known = "_apart" in inner[0].__dict__ or hasattr(inner[0], "on_pairs")
+    alone = len(inner) < 2 and not known
     if alone or inner[-1].ishape != normal.ishape:
         return normal, None
     return _product(inner), real
@@ -431,13 +433,15 @@ def real_around(made, device) -> LinearOperator:
     """``made`` on real images.  Dropping the imaginary part is a pass on either
     side, not a part of the kernel."""
     R = RealPart(made.ishape, made.ishape[0])
-    return _in_steps(R, _lattice.stand_in(made, device), R, device)
+    return _in_steps(R, _lattice.stand_in(made, device), R, device=device)
 
 
-def _in_steps(left, made, right, device) -> LinearOperator:
-    """``left @ made @ right``, one after the other: ``right`` runs first."""
-    whole = left @ made @ right
-    steps = [_apply._plan(op, device).steps for op in (right, made, left)]
+def _in_steps(*parts, device) -> LinearOperator:
+    """The product of ``parts``, one after the other: the last runs first."""
+    whole = parts[0]
+    for part in parts[1:]:
+        whole = whole @ part
+    steps = [_apply._plan(op, device).steps for op in parts[::-1]]
     plans = whole._kept.setdefault("plans", {}).setdefault(torch.complex64, {})
     plans[device] = _apply.Plan(
         [s for part in steps for s in part],
@@ -460,7 +464,35 @@ def shortened(normal: LinearOperator, device) -> LinearOperator | None:
     factors = normal._factors()
     ends = (len(factors) - len(inner._factors())) // 2
     left, right = _product(factors[:ends]), _product(factors[-ends:])
-    made = _in_steps(left, short, right, device)
+    made = _in_steps(left, short, right, device=device)
+    made._short_why = getattr(short, "_short_why", None)
+    return made
+
+
+def one_way(op: LinearOperator, device) -> LinearOperator | None:
+    """``shortened`` for an encoding of real images, or its adjoint, alone."""
+    factors = op._factors()
+
+    def ends(some: list) -> int:
+        """How many of the first of ``some`` are the constraint."""
+        at = 1 if type(some[0]) is Reshape else 0
+        real = getattr(some[at], "op", some[at]) if at < len(some) else None
+        if type(real) is not RealPart or real.count != real.ishape[0]:
+            return 0
+        at += 1
+        return at + (at < len(some) and type(some[at]) is Reshape)
+
+    left, right = ends(factors), ends(factors[::-1])
+    if bool(left) == bool(right) or left + right >= len(factors):
+        return None
+    cut = left or len(factors) - right
+    parts = [_product(factors[:cut]), _product(factors[cut:])]
+    inner = parts[1 if left else 0]
+    short = _lattice.stand_in(inner, device)
+    if short is inner:
+        return None
+    parts[1 if left else 0] = short
+    made = _in_steps(*parts, device=device)
     made._short_why = getattr(short, "_short_why", None)
     return made
 
@@ -613,8 +645,91 @@ def outermost(normal: LinearOperator, device) -> LinearOperator | None:
     made = found.normal()
     if not _runtime.line_kernel(made, device):
         return None
-    made._in_lines = made._whole = True  # what it holds is a few planes
+    # For lengths they do not take, and a few small images, another kernel is faster.
+    made._in_lines = False
+    made._whole = _choices.taken(made)  # what it holds is a few planes
     return made
+
+
+#: How much less a longer grid has to take by the formula to be made.
+LONGER = 0.9
+
+
+def longer(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator with a length that no line kernel of the card transforms, such
+    as 164 = 4 x 41 or 255 = 15 x 17, as a convolution on a grid zero-filled along that
+    axis to at least ``2 n - 1`` places: the same circulant, by line kernels.  None
+    where it is not one, or the library's transform is predicted to take no longer.
+    A40, ms, 8 coils: 160 x 160 x 164 8.2 for 10.2, 40 x 255 x 255 4.3 for 6.3; but
+    164 x 160 x 160 11.8 for 10.2, 164^3 22 for 15 (bench/odd_lengths.py)."""
+    if device.type != "cuda" or _runtime.lines() is None:
+        return None
+    factors = normal._factors()
+    if len(factors) not in (5, 6) or _choices.taken(normal):
+        return None
+    C, (F, back), inner = factors[-1], _plain(factors[-2]), factors[2:-2]
+    if type(C) not in (Coils, _Placed) or type(F) is not FFT or back:
+        return None
+    if not adjoint_pair(factors[0], C) or not adjoint_pair(factors[1], factors[-2]):
+        return None
+    inner = [_plain(f)[0] for f in inner]
+    if not all(isinstance(f, Multiply) and f.ishape == f.oshape for f in inner):
+        return None
+    if any(f.pairs or getattr(f, "_rewritten", False) for f in inner):
+        return None
+    if any(getattr(f, "_live", None) is not None for f in (C, *inner)):
+        return None
+    shape, d = F.oshape, len(F.axes)
+    if tuple(F.axes) != tuple(range(len(shape) - d, len(shape))):
+        return None
+    small = shape[-d:]
+    long = [
+        n if _runtime.transforms(n) else _runtime.line_length(2 * n - 1) for n in small
+    ]
+    if not all(long):
+        return None
+    wide = (*shape[:-d], *long)
+
+    def filled(K):
+        P = Pad(shape, wide, corner=True)
+        G = FFT(wide, axes=F.axes, centred=False)
+        return _product([factors[0], P.H, G.H, Diagonal(K, wide), G, P, C])
+
+    w = math.prod(map(as_given, inner[1:]), start=as_given(inner[0]))
+    if w.is_complex() or any(n != 1 for n in w.shape[:-d]):
+        return None  # a pattern for each frame would be as many functions
+    try:
+        planned = filled(_choices._spread(long, torch.float32, w.device))
+        if not _runtime.line_kernel(planned, device):
+            return None
+    except NotImplementedError:
+        return None
+    ways = ("plain", "callbacks") if normal._even() else ("plain",)
+    now = min(_choices.predicted(normal, way, device) for way in ways)
+    if _choices.predicted(planned, "lines", device) > LONGER * now:
+        return None
+    made = filled(_on_longer(w.float(), small, long, F.centered))
+    made._in_lines = True
+    made._whole = getattr(normal, "_whole", False)
+    return made
+
+
+def _on_longer(w: torch.Tensor, small, long, centred: bool) -> torch.Tensor:
+    """The transfer function on the ``long`` grid of the convolution that ``w`` is on
+    the ``small`` one."""
+    axes = tuple(range(-len(small), 0))
+    w = w.reshape((*(1,) * (len(small) - w.dim()), *w.shape[-len(small) :]))
+    w = w.expand(*small)
+    h = torch.fft.ifftn(torch.fft.ifftshift(w, axes) if centred else w)
+    for a, n, m in zip(axes, small, long, strict=True):
+        if m == n:
+            continue
+        there = torch.arange(m, device=h.device)
+        apart = torch.where(there < n, there, there - m)
+        seen = apart > -n  # nothing asks for the others
+        h = h.index_select(a, apart % n)
+        h *= seen.view(-1, *(1,) * (-a - 1))
+    return torch.fft.fftn(h).real.contiguous()
 
 
 def maps_inside(op: LinearOperator, device) -> LinearOperator | None:

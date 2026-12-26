@@ -1,6 +1,6 @@
 #!/bin/bash
-# GRAPPA over a series on the A40: the next frame brought ahead, and images through two
-# arrays in turn. About a minute of the card. Arguments as grappa_whole_a40.sh.
+# GRAPPA over a series on the A40, with the card's tests of mr.series before it. About
+# two minutes of the card. Arguments as grappa_whole_a40.sh.
 CODE=$1 NEW=$2 LIB=$3 HERE=$4
 mkdir -p "$HERE/src/mrlang" "$HERE/out" || exit 1
 prlimit --core=1:1 --pid $$; . ~/mrlang-a40/env.sh
@@ -18,8 +18,10 @@ run() {
   E=$?; [ $E = 0 ] || echo "{\"failed\": \"$*\", \"exit\": $E}" >> "$OUT"
 }
 flock ~/a40.lock timeout 90 python -m pytest -q -p no:cacheprovider "$HERE/test_files.py" -k card 2>&1 | tail -15 >> "$HERE/out/tests.txt"
-run --case col32 --frames 24 --lines
-run --case col32
-run --case lam3d --frames 24 --lines
-run --case mb1mm --frames 100 --lines
+# On the full grid, of which the acquired lines are taken, and given those alone.
+for lines in "" --lines; do
+  run --case col32 --frames 24 $lines
+  run --case lam3d --frames 24 $lines
+  run --case mb1mm --frames 100 $lines
+done
 echo "# done" >> "$OUT"

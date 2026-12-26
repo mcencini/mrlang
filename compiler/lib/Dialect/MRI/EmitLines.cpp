@@ -771,7 +771,17 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
       os << "\t\tcase " << k << ": mixed<" << k << ">(g); return;\n";
     os << "\t\tdefault: mixed<0>(g);\n\t\t}\n\t}\n};\n\n";
   }
+  // Compiled in parts for a card (MRLANG_FIRST, lines.cuh), by the kinds of length.
+  if (joined)
+    os << "using Turn = Both<P" << joined - 1 << ", P" << joined << ">;\n\n";
   os << "} // namespace\n\n";
+  for (size_t i = 0; i < passes.size(); ++i) {
+    const bool one = joined && i + 1 == joined;
+    os << "MRLANG_KINDS(" << (one ? "turned" : passes[i].axis == d - 1 ? "row" : "strided") << ", " << name << "_ns::"
+       << (one ? "Turn" : "P" + std::to_string(i)) << ")\n";
+    i += one;
+  }
+  os << "\n/* parts: 4 */\n#if MRLANG_FIRST\n";
 
   emitSignature(os, fn);
   os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
@@ -933,7 +943,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     os << "pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
   }
   images(false);
-  os << "\t}\n\n\treturn ran(ok);\n}\n";
+  os << "\t}\n\n\treturn ran(ok);\n}\n#endif\n";
   return true;
 }
 
