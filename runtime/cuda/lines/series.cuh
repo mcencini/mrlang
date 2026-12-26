@@ -108,7 +108,7 @@ int series(const Series& f, const Map& map)
 
 #else
 
-/* The threads of a block, and the most places each has: what a thread keeps of them, map,
+/* The most threads of a block, and the most places each has: what a thread keeps of them, map,
  * image and sum, is in its registers. */
 #define MRLANG_SERIES_THREADS 256
 #define MRLANG_SERIES_HELD 16
@@ -117,8 +117,10 @@ int series(const Series& f, const Map& map)
  * and the maps once a coil.  A40, 8 coils, ms, against the sum in shared memory, with image
  * and maps read again where they are used and strips half as wide: 20 frames that share their
  * maps 256^2 0.37 to 0.26, 512^2 1.58 to 1.20; slices with maps of their own 256 x 256^2 8.0
- * to 3.0, 96 x 384^2 13.8 to 3.6. */
-template <unsigned N, class L, class Map>
+ * to 3.0, 96 x 384^2 13.8 to 3.6.
+ * `Full`: every thread has N places.  Asking at each place instead was 1.4 to 1.7 times as
+ * slow, with the same registers and the same loads, but 190 more branches between them. */
+template <unsigned N, bool Full, class L, class Map>
 MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, cplx* smem,
 		size_t image, size_t bx, unsigned tid, unsigned nthreads)
 {
@@ -136,8 +138,9 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 		const unsigned k = tid + i * nthreads;
 
-		if (k >= P * T)
-			break;
+		if constexpr (!Full)
+			if (k >= P * T)
+				break;
 
 		unsigned c, j;
 		split(k, T, &c, &j);
@@ -153,8 +156,9 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 			const unsigned k = tid + i * nthreads;
 
-			if (k >= P * T)
-				break;
+			if constexpr (!Full)
+				if (k >= P * T)
+					break;
 
 			unsigned c, j;
 			split(k, T, &c, &j);
@@ -170,8 +174,9 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 			const unsigned k = tid + i * nthreads;
 
-			if (k >= P * T)
-				break;
+			if constexpr (!Full)
+				if (k >= P * T)
+					break;
 
 			unsigned c, e;
 			split(k, T, &c, &e);
@@ -186,8 +191,9 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 			const unsigned k = tid + i * nthreads;
 
-			if (k >= P * T)
-				break;
+			if constexpr (!Full)
+				if (k >= P * T)
+					break;
 
 			unsigned c, j;
 			split(k, T, &c, &j);
@@ -200,8 +206,9 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 		const unsigned k = tid + i * nthreads;
 
-		if (k >= P * T)
-			break;
+		if constexpr (!Full)
+			if (k >= P * T)
+				break;
 
 		unsigned c, j;
 		split(k, T, &c, &j);
@@ -215,13 +222,24 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 	}
 }
 
+/* Places each thread of a block has, of as many threads as there may be; 0 where the block's
+ * do not come out even. */
+inline unsigned series_each(unsigned P, unsigned T)
+{
+	for (unsigned N : { 6, 8, 10, 12, MRLANG_SERIES_HELD })
+		if ((0 == P * T % N) && (P * T / N <= MRLANG_SERIES_THREADS))
+			return N;
+
+	return 0;
+}
+
 /* Places of the readout a block has: as many as its threads hold and its shared memory
  * does; 0 where not one fits. */
 inline unsigned series_places(unsigned P)
 {
 	unsigned T = 16;
 
-	while ((T > 0) && ((P * T > MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD) || (shared_of(P, T) > MRLANG_LINES_SHARED)))
+	while ((T > 0) && ((0 == series_each(P, T)) || (shared_of(P, T) > MRLANG_LINES_SHARED)))
 		T /= 2;
 
 	return T;
@@ -233,7 +251,7 @@ template <unsigned N, class L, class Map>
 __global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	series_block<N>(f, map, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	series_block<N, true>(f, map, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 template <unsigned N, class Map>
@@ -243,7 +261,7 @@ bool series_held(const Series& f, const Map& map, Length length, unsigned T)
 
 		const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + T - 1) / T));
 
-		series_kernel<N, decltype(l), Map><<<grid, MRLANG_SERIES_THREADS, shared_of(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T);
+		series_kernel<N, decltype(l), Map><<<grid, l.P * T / N, shared_of(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T);
 		return cudaSuccess == cudaGetLastError();
 	});
 }
@@ -251,15 +269,14 @@ bool series_held(const Series& f, const Map& map, Length length, unsigned T)
 template <class Map>
 bool series_pass(const Series& f, const Map& map, Length l, unsigned T)
 {
-	const unsigned each = (l.P * T + MRLANG_SERIES_THREADS - 1) / MRLANG_SERIES_THREADS;
-
-	if (each <= 6)
-		return series_held<6>(f, map, l, T);
-
-	if (each <= 8)
-		return series_held<8>(f, map, l, T);
-
-	return (each <= 12) ? series_held<12>(f, map, l, T) : series_held<MRLANG_SERIES_HELD>(f, map, l, T);
+	switch (series_each(l.P, T)) {
+	case 6: return series_held<6>(f, map, l, T);
+	case 8: return series_held<8>(f, map, l, T);
+	case 10: return series_held<10>(f, map, l, T);
+	case 12: return series_held<12>(f, map, l, T);
+	case MRLANG_SERIES_HELD: return series_held<MRLANG_SERIES_HELD>(f, map, l, T);
+	default: return false;
+	}
 }
 
 #else
@@ -279,7 +296,7 @@ bool series_pass(const Series& f, const Map& map, Length l, unsigned T)
 
 			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				series_block<MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD>(f, map, l, twiddles(l.P), T, smem.data(), image, bx, tid, nthreads);
+				series_block<MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD, false>(f, map, l, twiddles(l.P), T, smem.data(), image, bx, tid, nthreads);
 			};
 
 			MRLANG_FOLD_BLOCK(l.P * T, run);
