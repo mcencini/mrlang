@@ -4,7 +4,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _adam, _native
+from mrlang import _native
 from mrlang._runtime import solver_library
 from test_smooth import Wells, rel
 
@@ -218,20 +218,27 @@ def test_an_error_ends_the_run(fails):
     assert len(calls) == 3
 
 
-def test_both_loops_give_the_same_numbers(monkeypatch):
+def test_constraints_are_the_written_out_updates():
+    """What a ball ties together has one scale, that of its size."""
     x0, target = [random(6, 50), random(8, dtype=torch.float64)], random(6, 50, seed=3)
+    ball, box, steps, iters = P.Ball(1.1, 0), P.Box(0, 1), [0.1, 0.05], 60
 
     def loss(x):
         return (3 * (x[0] - target).abs() ** 2).sum() + (x[1] - 2).square().sum()
 
-    def run():
-        return mr.adam(
-            *(loss, x0), iters=60, step=[0.1, 0.05], prior=[P.Ball(1.1, 0), P.Box(0, 1)]
-        )
-
-    got = run()
-    monkeypatch.setattr(_adam, "solver_library", lambda *_: None)
-    for a, b in zip(got, run(), strict=True):
+    got = mr.adam(loss, x0, iters=iters, step=steps, prior=[ball, box])
+    xs = [x0[0].to(torch.complex128), x0[1].clone()]
+    first, second = [0.0, 0.0], [0.0, 0.0]
+    for t in range(1, iters + 1):
+        gradients = [6 * (xs[0] - target), 2 * (xs[1] - 2)]
+        sizes = [gradients[0].norm(dim=0, keepdim=True), gradients[1]]
+        for k, prior in enumerate((ball, box)):
+            first[k] = 0.9 * first[k] + 0.1 * gradients[k]
+            second[k] = 0.999 * second[k] + 0.001 * sizes[k].square()
+            scale = (second[k] / (1 - 0.999**t)).sqrt() + 1e-8
+            moved = xs[k] - steps[k] * first[k] / (1 - 0.9**t) / scale
+            xs[k] = prior.prox(moved, steps[k])
+    for a, b in zip(got, xs, strict=True):
         assert rel(a, b) < 1e-5
 
 
