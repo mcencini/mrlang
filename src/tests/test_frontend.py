@@ -2124,7 +2124,31 @@ def test_line_transform_against_numpy(lines, tmp_path):
     ]
     # 3D-EPI and multiband slices as pulserver's zoo scans them, and the
     # zero-filled ones.
-    lengths += [90, 136, 156, 240, 310, 320, 432, 496, 576, 640, 896]
+    lengths += [
+        90,
+        108,
+        126,
+        136,
+        144,
+        156,
+        210,
+        240,
+        250,
+        252,
+        288,
+        294,
+        300,
+        310,
+        320,
+        336,
+        360,
+        420,
+        432,
+        496,
+        576,
+        640,
+        896,
+    ]
     for P in lengths:
         order = np.empty(P, np.uint32)
         assert lib.mrlang_test_order(P, order.ctypes) == 0
