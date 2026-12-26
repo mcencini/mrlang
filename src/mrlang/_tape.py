@@ -575,7 +575,8 @@ class Native:
             start = self._early(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
         if isinstance(e, torch.Tensor) and e.requires_grad:
-            e = e.detach()
+            # The same tensor where this step has its memory: ``alone`` counts others.
+            e = e.detach_() if id(e) in self.spent and not e._is_view() else e.detach()
         at = self._in(b)
         x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
         left = self._made(self.step.resume(self._in(e), at), b.shape)
