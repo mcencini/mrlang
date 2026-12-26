@@ -326,7 +326,13 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 
 		const std::integral_constant<unsigned, 0> any;
 
-		return (is_light(l0) && is_light(l1)) ? launch(Light{ l0 }, Light{ l1 }, any) : launch(Heavy{ l0 }, Heavy{ l1 }, any);
+		if (is_light(l0) && is_light(l1))
+			return launch(Light{ l0 }, Light{ l1 }, any);
+
+		if (is_wide(l0) && is_wide(l1))
+			return launch(Wide{ l0 }, Wide{ l1 }, any);
+
+		return launch(Heavy{ l0 }, Heavy{ l1 }, any);
 	};
 
 	bool gone = false;

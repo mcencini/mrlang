@@ -592,7 +592,7 @@ inline size_t at_a_time_any(const Folded& f) { return (f.first.many / 2 < MANY) 
  * for all factors gets 255: with 128 it kept 450 to 1000 bytes a thread in memory for
  * 16 to 500, and 5 x 136 x 156 (lines of 68 = 4 x 17) took 0.88 for 0.53. */
 template <class Kind>
-constexpr int most_threads() { return std::is_same<Kind, Light>::value ? 512 : 256; }
+constexpr int most_threads() { return std::is_same<Kind, Heavy>::value ? 256 : 512; }
 
 template <unsigned B, unsigned M, class Map, class Kind>
 __global__ void __launch_bounds__(most_threads<Kind>()) folded_kernel(Folded f, Kind l, const cplx* table, Map map, unsigned T)
