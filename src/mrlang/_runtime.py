@@ -1016,6 +1016,25 @@ def _callback_kernel(text: str, otherwise, inside):
     return run
 
 
+def odd_kernel(op, device):
+    """The kernel inside cuFFT for a normal operator with centred transforms of odd
+    lengths, and its arguments, or None.  Between a transform and its adjoint centring
+    is the function read half a period on, at any length (callbacks.cuh, `rolled`).
+    The plain kernel has phases before and after either transform, read for every
+    coil.  A40, 8 coils, ms and MiB: 135^3 7.7 and 40 to 5.1 and 20, 225^3 36.8 and 176
+    to 24.6 and 88, 135^3 with 4 coefficients 33.9 and 304 to 23.4 and 152."""
+    from . import _choices
+    from ._linop import form
+
+    # MRLANG_LINES_MOST (runtime/cuda/lines/fits.h) coefficients at once.
+    if op._even() or _choices.mixed(op) > 16:
+        return None
+    text, weights = form(op, True, device=device)
+    # Nothing stands in for it: the plain kernel's arguments are others.
+    run = _callback_kernel(text, None, lambda: _choices.inside(op))
+    return None if run is None else (run, weights)
+
+
 def _passes_libraries() -> list:
     """The libraries of line kernels here, the one tried first in front."""
     return [lib for lib in (fast_lines(), lines()) if lib is not None]
