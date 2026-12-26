@@ -709,7 +709,7 @@ def _linear_prox(prior, prox, point, joint_axes=None):
         if type(prior) is P.TotalVariation:
             joint = prior._joint(point.dim())
         native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
-        return native, native.prox
+        return native, native
     if type(prior) is P.TotalGeneralizedVariation:
         point = point.detach().contiguous()
         steps = [
@@ -717,7 +717,19 @@ def _linear_prox(prior, prox, point, joint_axes=None):
             for v, p in prior._parts(point.shape)._each(point)
         ]
         native = P.Parts(*steps)
-        return native, native.prox
+        return native, native
+    single = point.dtype == torch.complex64
+    slopes = (*P.STEPS, P.L1)
+    if single and type(prior) is P.Average and {*map(type, prior.priors)} <= {*slopes}:
+        # At one point, all of them: each step is as much longer in its derivative.
+        point = point.detach().contiguous()
+        each = [_linear_prox(p, None, point) for p in prior.priors]
+        return tuple(P.Average(*(pair[k] for pair in each)) for k in (0, 1))
+    if single and type(prior) in P.STEPS:
+        point = point.detach().contiguous()
+        back = P.Slope(prior, point)
+        same = prior._self_adjoint(point.shape)
+        return back, back if same else P.Slope(prior, point, ahead=True)
     known = _library_prior(prior)
     symmetric = known and prior._self_adjoint(point.shape)
 
@@ -730,6 +742,11 @@ def _linear_prox(prior, prox, point, joint_axes=None):
         ), lambda v, _=None: found().tangent(v)
     once = found()
     return once.adjoint, once.tangent
+
+
+def _applied(prox) -> Callable:
+    """A proximal step, a prior or a function, as a function."""
+    return getattr(prox, "prox", prox)
 
 
 def _draws(prior) -> bool:
@@ -827,11 +844,12 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
             restart = RESTART if _draws(prior) else 0
             return _run_fista(normal, b, linear, None, steps, pqr=pqr, restart=restart)
 
-        size = float(torch.linalg.vector_norm(linear(step * b, shrink)))
+        at = _applied(linear)
+        size = float(torch.linalg.vector_norm(at(step * b, shrink)))
 
         def left(y):
             v = normal(y).sub_(b).mul_(-step).add_(y)
-            off = float(torch.linalg.vector_norm(linear(v, shrink) - y))
+            off = float(torch.linalg.vector_norm(at(v, shrink) - y))
             return off / size if size > 0 else 0.0 if off == 0 else math.inf
 
         return _solved([lambda: run(pqr), lambda: run(slow)], left, _draws(prior))
@@ -850,12 +868,11 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
         moved = dp[0] if dp else None
 
         def linear(v, t):
-            v = ahead(v, t)
-            return v if moved is None else v + moved
+            return _applied(ahead)(v, t) + moved
 
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, 4):
-            return solve(db, linear)
+            return solve(db, ahead if moved is None else linear)
 
     return ProximalSolution.apply(
         x, adjoint, tangent, source, *([] if p is None else [p])
@@ -1444,11 +1461,10 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         moved = dict(zip(given, dp, strict=True))
 
         def ahead(i):
-            def prox(v, t):
-                v = linear[i][1](v, t)
-                return v if moved.get(i) is None else v + moved[i]
-
-            return prox
+            step = linear[i][1]
+            if moved.get(i) is None:
+                return step
+            return lambda v, t: _applied(step)(v, t) + moved[i]
 
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, vectors):

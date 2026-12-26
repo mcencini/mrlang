@@ -27,7 +27,7 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 from . import _stream
-from ._autograd import LINEAR, plain, recorded
+from ._autograd import LINEAR, Linearized, plain, recorded
 from ._denoiser import Denoiser
 from ._field import Strained
 from ._infimal import Pair
@@ -984,6 +984,45 @@ class Tangent(Prior):
         c = torch.where(size > t, t / size, 1.0)
         along = torch.where(size > t, c * inner / square, 0.0)
         return (1 - c) * v + along * p
+
+
+class Slope(Prior):
+    """The same of a prior in ``STEPS``: the transpose of its step's derivative at
+    ``point``, or with ``ahead`` the derivative itself.  Each application draws a shift
+    of its own where the prior does."""
+
+    def __init__(self, prior: Prior, point: torch.Tensor, ahead: bool = False) -> None:
+        self.prior, self.point, self.ahead = prior, point, ahead
+
+    def room(self, shape) -> tuple[int, ...] | None:
+        """The shape of the array that it works in, or None: there is none in C++."""
+        if type(self.prior) is Wavelet:  # where it is taken, and what it is applied to
+            return 2, *self.prior.wavelet(shape).oshape
+        # Of blocks there is the transpose only.
+        if self.ahead and not self.prior._self_adjoint(shape):
+            return None
+        return self.prior._derived(shape, self.point.device)
+
+    def _draws(self) -> bool:
+        return self.prior._draws()
+
+    def moved(self, order):
+        inside = self.prior.moved(order)
+        if inside is None:
+            return None
+        return Slope(inside, self.point.permute(order).contiguous(), self.ahead)
+
+    def prox(self, v, step):
+        def at(p):
+            return self.prior.prox(p, step)
+
+        if not self.ahead:
+            return Linearized(at, self.point).adjoint(v)
+        token = LINEAR.set(True)
+        try:
+            return Linearized(at, self.point).tangent(v)
+        finally:
+            LINEAR.reset(token)
 
 
 class NonNegative(Prior):

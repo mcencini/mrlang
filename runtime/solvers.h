@@ -434,11 +434,13 @@ struct Prox {
   int64_t coefficients;  // the buffer for those of PROX_WAVELET; for
                          // PROX_LOW_RANK its working memory, for PROX_AVERAGE see
                          // `average`, else -1
-  void *point;           // PROX_TANGENT: where the derivative is taken
+  void *point;           // PROX_TANGENT: where the derivative is taken.  With one,
+                         // PROX_LOW_RANK and PROX_WAVELET are `prox_back` there
   Prox *each;            // PROX_LIST, PROX_AVERAGE: none of them PROX_HOST
   int64_t from;          // in such a list, the first entry of its part
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
   void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
+  int64_t ahead;         // PROX_WAVELET at a point: the derivative, not its transpose
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -510,6 +512,10 @@ inline void works_in(Prox &g, int64_t buffer) {
     works_in(g.each[j], buffer);
 }
 
+template <class V>
+int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, int64_t turn,
+              int slot);
+
 /// The buffer z becomes prox(z).
 template <class V>
 int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, int64_t turn,
@@ -529,6 +535,8 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   const int64_t *shift =
       g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : nullptr;
   void *a = static_cast<cx *>(buffers[z]) + g.from;
+  if (g.point && g.kind != PROX_TANGENT)
+    return prox_back(v, buffers, g, a, g.point, step, turn, -1);
   switch (g.kind) {
   case PROX_HOST:
     v.flush();
@@ -602,7 +610,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
 /// z <- the transpose of the derivative of prox(point), applied to z; `point` is kept.
 /// For PROX_WAVELET, whose buffer has room for two arrays of coefficients, and
 /// PROX_LOW_RANK.  To `slot`, unless negative, the derivative by the threshold of
-/// Re <z, prox(point)>.
+/// Re <z, prox(point)>.  With `ahead` not the transpose, but the derivative itself.
 template <class V>
 int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, int64_t turn,
               int slot) {
@@ -643,19 +651,21 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
     v.roll(image, dense, c, inside, g.rank, g.shape, shift, 1);
     return v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, filters, g.taps, mode);
   };
+  const float *const second = g.filters + 2 * g.taps;
   if (analysis(point, p, g.filters, g.modes[0]) ||
-      analysis(z, q, g.filters + 2 * g.taps, g.modes[0] & g.modes[1]))
+      analysis(z, q, g.ahead ? g.filters : second, g.modes[0] & (g.ahead ? -1 : g.modes[1])))
     return 1;
   v.tangent(q, p, t, 0, g.layout, slot);
-  const int mode = g.modes[0] | g.modes[1];
-  if (g.levels && g.modes[0] == (g.modes[0] & g.modes[1])) { // no mirror
+  const float *const back = g.ahead ? second : g.filters;
+  const int mode = g.ahead ? g.modes[1] : g.modes[0] | g.modes[1];
+  if (g.levels && (g.ahead || g.modes[0] == (g.modes[0] & g.modes[1]))) { // no mirror
     Prox h = g;
-    h.filters = g.filters - 2 * g.taps; // those of the way back come second there
+    h.filters = back - 2 * g.taps; // those of the way back come second there
     h.modes[1] = mode;
     if (int done = v.levels(h, z, q, shift, 0.0, false, true); done != 2)
       return done;
   }
-  if (v.wavelet(g.function, q, g.rank, inside, g.back, g.count, g.filters, g.taps, mode))
+  if (v.wavelet(g.function, q, g.rank, inside, g.back, g.count, back, g.taps, mode))
     return 1;
   v.roll(q, inside, z, dense, g.rank, g.shape, shift, -1);
   return 0;
