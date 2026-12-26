@@ -48,7 +48,9 @@ from ._linop import (
     _Compose,
     _once,
     _tensor_type,
+    adjoint_pair,
     as_given,
+    same,
 )
 from ._rewrite import folded
 from ._sampled import Sampled
@@ -596,7 +598,8 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
 
         with torch.device("cpu"):  # patterns are read there, whatever the default
             made = (
-                _shortened(op, device, _with_bands)
+                _between_lists(op, device)
+                or _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
                 or _layout.one_way(op, device)
                 or _shortened(op, device)
@@ -826,6 +829,52 @@ def _on_lines(op: LinearOperator) -> LinearOperator | None:
 
 #: A frame is read by its lines where they are at most this part of the grid.
 _FEW = 3 / 4
+
+
+def _between_lists(op: LinearOperator, device: torch.device) -> LinearOperator | None:
+    """``op`` with a step along the readout between a mask and its adjoint (the normal
+    operator of an encoding on ramps) on a list of the acquired lines (``Sampled``) and
+    not on the grids of all coils; None where there is none, or the lines are many or on
+    no lattice."""
+    out, steps = list(op._factors()), []
+    for i in range(1, len(out) - 1):
+        after, f, mask, F = (*out[i - 1 : i + 3], None)[:4]
+        if not hasattr(f, "_on_shape"):
+            continue
+        if hasattr(mask, "on_lines"):  # an echo train with a field map
+            A = mask.on_lines() if adjoint_pair(after, mask) else None
+            if A is None or math.prod(A.oshape) > _FEW * math.prod(mask.oshape):
+                continue
+            out[i - 1 : i + 2] = [A.H, f._on_shape(A.oshape), A]
+            return _Compose(out)
+        if type(F) is not FFT:
+            continue
+        found, shape, first = _pattern(mask), f.ishape, F.axes[0]
+        if found is None or hasattr(mask, "_live") or f.oshape != shape:
+            continue
+        if not (same(_plainly(after), _plainly(mask)) or adjoint_pair(after, mask)):
+            continue
+        lines = range(first, len(shape) - 1)
+        if F.axes != (*lines, len(shape) - 1) or not set(found[1]) <= set(lines):
+            continue
+        w = found[0].reshape([n if a in found[1] else 1 for a, n in enumerate(shape)])
+        w = w.expand(shape).select(-1, 0).reshape(-1, *shape[first:-1])[0]
+        at = (w != 0).nonzero()
+        if len(lines) > 2 or not 0 < len(at) <= _FEW * w.numel():
+            continue
+        some, there = w[tuple(at.T)], as_given(mask).device
+        weights = None if bool((some == 1).all()) else some.to(there)
+        S = Sampled(at.to(there), shape, len(lines) + 1, weights)
+        out[i - 1 : i + 2] = [S.H, f._on_shape(S.oshape), S]
+        steps.append(i)
+    made, ends = [], [-1, *steps, len(out)]
+    for a, b in zip(ends[:-1], ends[1:], strict=True):
+        # Without short transforms a list is gathered from the grids of the coils.
+        side = _shortened(_Compose(out[a + 1 : b]), device) if steps else None
+        if side is None:
+            return None
+        made += [*side._factors(), *out[b : b + 1]]
+    return _Compose(made)
 
 
 def from_lines(

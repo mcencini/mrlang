@@ -25,7 +25,7 @@ sys.path[:0] = [str(ROOT / p) for p in ("bench", "src/tests", "tools")]
 import card_echoes  # noqa: E402
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
-from bench_epi import CASES, lattice, leave_free, scene, timed  # noqa: E402
+from bench_epi import CASES, lattice, leave_free, on_ramps, scene, timed  # noqa: E402
 from mrlang import _line_times  # noqa: E402
 from protocols import SPACING, field_map  # noqa: E402
 
@@ -59,7 +59,7 @@ def part(name, own, x):
     return lambda: [do(at, n) for at, n in own.places()]
 
 
-def run(step, case, device, repeats, small):
+def run(step, case, device, repeats, small, ramps=False):
     shape, ry, rz, pf = CASES[case]
     if small:
         shape = (shape[0] // 4, shape[1] // 5 // 12 * 12, 32)
@@ -88,6 +88,8 @@ def run(step, case, device, repeats, small):
     if step.startswith("part-"):
         out = {"places": A.own.at_once, "lines": len(A.own.lines)}
         return out | timed(part(step[5:], A.own, image), device, repeats)
+    if ramps:
+        A = on_ramps(A, device)
     x = image if phase is None else image.real.to(torch.complex64)
     what = step.removesuffix("-field")
     N = A.N
@@ -128,6 +130,7 @@ def main():
     parser.add_argument(
         "--echoes", nargs=2, metavar=("WAY", "DIR"), help="of bench/card_echoes.py"
     )
+    parser.add_argument("--ramps", action="store_true", help="the solve's samples too")
     parser.add_argument("--small", action="store_true", help="to try the script")
     parser.add_argument("--all", action="store_true")
     a = parser.parse_args()
@@ -146,8 +149,12 @@ def main():
         leave_free(a.free)
     if a.echoes:
         card_echoes.beside(*a.echoes)
-    out = run(a.step, a.case, device, a.repeats, a.small)
-    print(json.dumps({"step": a.step, "case": a.case, "free": a.free, **out}))
+    out = run(a.step, a.case, device, a.repeats, a.small, a.ramps)
+    print(
+        json.dumps(
+            {"step": a.step, "case": a.case, "free": a.free, "ramps": a.ramps, **out}
+        )
+    )
 
 
 if __name__ == "__main__":

@@ -1300,3 +1300,47 @@
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "3 coils, 10 lines (not used)", "ms": 12.69, "commit": "10858573"}
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4 coils, 10 lines (not used)", "ms": 8.83, "commit": "10858573"}
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "6 coils, 10 lines (not used)", "ms": 10.59, "commit": "10858573"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv, pairs", "ms": 85.9, "added_MiB": 279, "commit": "7b2ba7ee"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv, complex", "ms": 99.5, "added_MiB": 392, "commit": "12a0943d"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field, pairs", "ms": 174, "added_MiB": 183, "commit": "7b2ba7ee"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field, complex", "ms": 174, "added_MiB": 445, "commit": "12a0943d"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2, grids", "ms": 3891.9, "added_MiB": 791, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2, lists", "ms": 2070.5, "added_MiB": 458, "commit": "0c061cb8"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2-field, grids", "ms": 6135.5, "added_MiB": 2266, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2-field, lists", "ms": 2694.9, "added_MiB": 605, "commit": "0c061cb8"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv, grids", "ms": 6299.7, "added_MiB": 871, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv, lists", "ms": 3983.2, "added_MiB": 543, "commit": "0c061cb8"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv-field, grids", "ms": 9817.8, "added_MiB": 2397, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv-field, lists", "ms": 4384.5, "added_MiB": 726, "commit": "0c061cb8"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "l2, grids", "ms": 824.2, "added_MiB": 191, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "l2, lists", "ms": 465.4, "added_MiB": 112, "commit": "0c061cb8"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "tv, grids", "ms": 1285.7, "added_MiB": 219, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "tv, lists", "ms": 740.1, "added_MiB": 133, "commit": "0c061cb8"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2, grids", "ms": 53.6, "added_MiB": 53, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2, lists", "ms": 39.5, "added_MiB": 14, "commit": "0c061cb8"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2-field, grids", "ms": 116.5, "added_MiB": 105, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2-field, lists", "ms": 77.2, "added_MiB": 22, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "normal, grids", "ms": 18.02, "added_MiB": 253, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "normal, lists", "ms": 9.32, "added_MiB": 118, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "cg, grids", "ms": 186.69, "added_MiB": 359, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "cg, lists", "ms": 98.81, "added_MiB": 301, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "tv, grids", "ms": 288.55, "added_MiB": 398, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "tv, lists", "ms": 157.16, "added_MiB": 341, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "normal-field, grids", "ms": 31.1, "added_MiB": 1256, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "normal-field, lists", "ms": 14.52, "added_MiB": 232, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "cg-field, grids", "ms": 342.21, "added_MiB": 2147, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "cg-field, lists", "ms": 154.94, "added_MiB": 474, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "tv-field, grids", "ms": 521.85, "added_MiB": 2186, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "tv-field, lists", "ms": 240.79, "added_MiB": 514, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "normal, grids", "ms": 0.57, "added_MiB": 48, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "normal, lists", "ms": 0.38, "added_MiB": 4, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "cg, grids", "ms": 11.92, "added_MiB": 53, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "cg, lists", "ms": 4.3, "added_MiB": 9, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "tv, grids", "ms": 19.94, "added_MiB": 55, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "tv, lists", "ms": 8.48, "added_MiB": 11, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "normal-field, grids", "ms": 2.29, "added_MiB": 44, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "normal-field, lists", "ms": 2.14, "added_MiB": 7, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "cg-field, grids", "ms": 22.83, "added_MiB": 74, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "cg-field, lists", "ms": 18.46, "added_MiB": 14, "commit": "0c061cb8"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "tv-field, grids", "ms": 35.9, "added_MiB": 75, "commit": "d3d436ee"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "tv-field, lists", "ms": 32.75, "added_MiB": 16, "commit": "0c061cb8"}
