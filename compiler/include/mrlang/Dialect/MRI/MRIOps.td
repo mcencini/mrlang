@@ -225,12 +225,18 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
     lies in the weights' second dimension, and the entry it starts at with
     its length 16 bits up.  It may go past the end of the line and on from
     its beginning.
+
+    With `mirrored`, a real matrix `(K, J)` is its own mirror image, so that a kernel
+    may take half the products: bit 1 is set, bit 2 where row `k` belongs to `K - k`
+    and not to `K - 1 - k`, and bit 4 likewise for the columns.  Row 0 is without a
+    partner then.  This is ramp resampling between symmetric readouts.
   }];
   let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$places,
                        I64Attr:$axis,
                        DefaultValuedAttr<BoolAttr, "false">:$packed,
                        DefaultValuedAttr<I64Attr, "0">:$over,
-                       DefaultValuedAttr<BoolAttr, "false">:$runs);
+                       DefaultValuedAttr<BoolAttr, "false">:$runs,
+                       DefaultValuedAttr<I64Attr, "0">:$mirrored);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights (`at` $places^)? attr-dict `:` type($weights) (`,` type($places)^)? `as` type($result)";
   let hasVerifier = 1;
