@@ -10,11 +10,15 @@
  * side, one for each image: maps that all images share are read from memory once and
  * come from the card's cache for the others.  `columned_block` (columns.cuh) does the
  * same middle for one coil of a volume.
+ *
+ * With a temporal basis an image is its coefficients, `between_ranks` apart.  They share
+ * maps, and a packed matrix across them, one for each line, stands where the weights do:
+ * a block has the same places of all of them.
  */
 #ifndef MRLANG_SERIES_CUH
 #define MRLANG_SERIES_CUH
 
-#include "fold.cuh"
+#include "across.cuh"
 
 namespace mrlang_lines MRLANG_LOCAL {
 
@@ -27,7 +31,22 @@ struct Series {
 	size_t apart[2];	/* from an image's weights to the next one's, from line to line */
 	size_t between;		/* from an image's maps to the next one's: 0 where they share them */
 	bool adds;
+	size_t rank;		/* coefficients with a matrix across them; 1 without */
+	const cplx* turned;	/* its entries where they are complex; else they are `weights` */
+	size_t entry;		/* from an entry of the matrix to the next */
+	size_t between_ranks[2];	/* from a coefficient to the next, in and out */
 };
+
+/* What the lines of an image are weighted with: `W` is the type of a matrix's entries, void
+ * without one. */
+template <class W>
+MRLANG_BOTH auto series_row(const Series& f, size_t image)
+{
+	if constexpr (std::is_same<W, cplx>::value)
+		return f.turned + image * f.apart[0];
+	else
+		return f.weights + image * f.apart[0];
+}
 
 #if !defined(__CUDACC__) && defined(MRLANG_LINES_LIBRARY)
 
@@ -36,70 +55,85 @@ struct Series {
 #define MRLANG_SERIES_CACHE (128 * 1024)
 #endif
 
-template <class Map>
+template <class W, class Map>
 void series_piece(const Series& f, const Map& map, size_t image, size_t x0, size_t n, size_t T, cplx* room)
 {
-	const size_t P = f.n[1], nx = f.n[2], one = P * T, at = image * P * nx + x0, maps = image * f.between + x0;
-	cplx *const tile = room, *const in = tile + one, *const out = in + one;
+	const size_t P = f.n[1], nx = f.n[2], R = f.rank, one = P * T, at = image * P * nx + x0, maps = image * f.between + x0;
+	cplx *const tiles = room, *const in = tiles + R * one, *const out = in + R * one, *const sums = out + R * one;
 	const int64_t shape[2] = { (int64_t)P, (int64_t)T }, strides[2] = { (int64_t)T, 1 };
+	const auto row = series_row<W>(f, image);
 
 	/* What is beyond the last place stays zero. */
-	memset((void*)room, 0, sizeof(cplx) * 3 * one);
+	memset((void*)room, 0, sizeof(cplx) * 3 * R * one);
 
-	for (size_t j = 0; j < P; j++)
-		memcpy((void*)(in + j * T), f.src + at + j * nx, sizeof(cplx) * n);
+	for (size_t c = 0; c < R; c++)
+		for (size_t j = 0; j < P; j++)
+			memcpy((void*)(in + c * one + j * T), f.src + c * f.between_ranks[0] + at + j * nx, sizeof(cplx) * n);
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
 		if (0 < coil)
-			memset((void*)tile, 0, sizeof(cplx) * one);
+			memset((void*)tiles, 0, sizeof(cplx) * R * one);
 
-		for (size_t j = 0; j < P; j++)
-			onto(tile + j * T, in + j * T, map, coil, maps + j * nx, n);
+		for (size_t c = 0; c < R; c++) {
 
-		mrlang_cpu_fft_strided_f32(tile, 2, shape, strides, 1, 1, 1., 1);
+			for (size_t j = 0; j < P; j++)
+				onto(tiles + c * one + j * T, in + c * one + j * T, map, coil, maps + j * nx, n);
 
-		for (size_t j = 0; j < P; j++)
-			weighted(tile + j * T, f.weights + image * f.apart[0] + j * f.apart[1], 0, n);
+			mrlang_cpu_fft_strided_f32(tiles + c * one, 2, shape, strides, 1, 1, 1., 1);
+		}
 
-		mrlang_cpu_fft_strided_f32(tile, 2, shape, strides, 1, 0, 1. / (double)P, 1);
+		for (size_t j = 0; j < P; j++) {
 
-		for (size_t j = 0; j < P; j++)
-			back_from(out + j * T, tile + j * T, map, coil, maps + j * nx, n);
+			if constexpr (std::is_void<W>::value)
+				weighted(tiles + j * T, row + j * f.apart[1], 0, n);
+			else
+				across(tiles + j * T, one, row + j * f.apart[1], f.entry, R, T, n, sums);
+		}
+
+		for (size_t c = 0; c < R; c++) {
+
+			mrlang_cpu_fft_strided_f32(tiles + c * one, 2, shape, strides, 1, 0, 1. / (double)P, 1);
+
+			for (size_t j = 0; j < P; j++)
+				back_from(out + c * one + j * T, tiles + c * one + j * T, map, coil, maps + j * nx, n);
+		}
 	}
 
-	for (size_t j = 0; j < P; j++) {
+	for (size_t c = 0; c < R; c++)
+		for (size_t j = 0; j < P; j++) {
 
-		cplx* const to = f.dst + at + j * nx;
+			cplx* const to = f.dst + c * f.between_ranks[1] + at + j * nx;
+			const cplx* const from = out + c * one + j * T;
 
-		if (!f.adds)
-			memcpy((void*)to, out + j * T, sizeof(cplx) * n);
-		else
-			for (size_t x = 0; x < n; x++)
-				put(to, x, cadd(mrlang_lines::at(to, x), mrlang_lines::at(out + j * T, x)));
-	}
+			if (!f.adds)
+				memcpy((void*)to, from, sizeof(cplx) * n);
+			else
+				for (size_t x = 0; x < n; x++)
+					put(to, x, cadd(mrlang_lines::at(to, x), mrlang_lines::at(from, x)));
+		}
 }
 
 /* A piece is read before it is written, so the image may be written over. */
-template <class Map>
+template <class W, class Map>
 int series(const Series& f, const Map& map)
 {
 	const size_t nx = f.n[2];
 	size_t T = 64;
 
-	while ((T > 8) && (T * f.n[1] * sizeof(cplx) > MRLANG_SERIES_CACHE))
+	while ((T > 8) && (T * f.rank * f.n[1] * sizeof(cplx) > MRLANG_SERIES_CACHE))
 		T /= 2;
 
 	/* The same places of all images one after another: their maps are still in the cache. */
 	over_threads((nx + T - 1) / T * f.n[0], [&](size_t begin, size_t end) {
 
-		std::vector<cplx> room(3 * f.n[1] * T);
+		std::vector<cplx> room((3 * f.n[1] + 1) * f.rank * T);
 
 		for (size_t i = begin; i < end; i++) {
 
 			const size_t x0 = i / f.n[0] * T;
 
-			series_piece(f, map, i % f.n[0], x0, (nx - x0 < T) ? nx - x0 : T, T, room.data());
+			series_piece<W>(f, map, i % f.n[0], x0, (nx - x0 < T) ? nx - x0 : T, T, room.data());
 		}
 	});
 
@@ -108,222 +142,212 @@ int series(const Series& f, const Map& map)
 
 #else
 
-/* The most threads of a block, and the most places each has: what a thread keeps of them, map,
- * image and sum, is in its registers. */
-#define MRLANG_SERIES_THREADS 256
-#define MRLANG_SERIES_HELD 16
-
 /* T places of the readout of one image side by side, all coils in turn: the image is read once,
- * and the maps once a coil.  A40, 8 coils, ms, against the sum in shared memory, with image
- * and maps read again where they are used and strips half as wide: 20 frames that share their
- * maps 256^2 0.37 to 0.26, 512^2 1.58 to 1.20; slices with maps of their own 256 x 256^2 8.0
- * to 3.0, 96 x 384^2 13.8 to 3.6.
- * `Full`: every thread has N places.  Asking at each place instead was 1.4 to 1.7 times as
- * slow, with the same registers and the same loads, but 190 more branches between them. */
-template <unsigned N, bool Full, class L, class Map>
-MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, cplx* smem,
+ * and the maps once a coil, for all coefficients.  A40, 8 coils, ms, against the sum in shared
+ * memory, with image and maps read again where they are used and strips half as wide: 20 frames
+ * that share their maps 256^2 0.37 to 0.26, 512^2 1.58 to 1.20; slices with maps of their own
+ * 256 x 256^2 8.0 to 3.0, 96 x 384^2 13.8 to 3.6.
+ * A thread has N places of each of R coefficients, whose tiles lie side by side.  `Full`:
+ * every thread has as many.  Asking at each place instead was 1.4 to 1.7 times as slow, with
+ * the same registers and the same loads, but 190 more branches between them. */
+template <unsigned R, unsigned N, bool Full, class W, class L, class Map>
+MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, unsigned pitch, cplx* smem,
 		size_t image, size_t bx, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
-	const Row Q = row_across(T);
+	const Row Q = (1 == R) ? row_across(T) : Row(pitch);
 	const Roots turns{ smem };
 	const size_t nx = f.n[2], x0 = bx * T, at = image * P * nx + x0, maps = image * f.between + x0;
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
-	const float* const row = f.weights + image * f.apart[0];
+	const auto row = series_row<W>(f, image);
 	const float scale = 1.f / (float)P;
-	cplx in[N], own[N], sum[N];
+	cplx in[N][R], own[N], sum[N][R];
 
-	MRLANG_UNROLL
-	for (unsigned i = 0; i < N; i++) {
+	/* Thread `tid`'s places: `c` along the readout, `j` along the lines. */
+	const auto each = [&](const auto& run) {
 
-		const unsigned k = tid + i * nthreads;
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < N; i++) {
 
-		if constexpr (!Full)
-			if (k >= P * T)
-				break;
+			const unsigned k = tid + i * nthreads;
 
-		unsigned c, j;
-		split(k, T, &c, &j);
-		in[i] = (x0 + c < nx) ? f.src[at + j * nx + c] : czero();
-		sum[i] = czero();
-	}
+			if constexpr (!Full)
+				if (k >= P * T)
+					break;
+
+			unsigned c, j;
+			split(k, T, &c, &j);
+			run(i, c, j);
+		}
+	};
+
+	each([&](unsigned i, unsigned c, unsigned j) {
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < R; r++) {
+
+			in[i][r] = (x0 + c < nx) ? f.src[r * f.between_ranks[0] + at + j * nx + c] : czero();
+			sum[i][r] = czero();
+		}
+	});
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
 		/* A thread's own places, there and back: no meeting between two coils. */
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < N; i++) {
+		each([&](unsigned i, unsigned c, unsigned j) {
 
-			const unsigned k = tid + i * nthreads;
-
-			if constexpr (!Full)
-				if (k >= P * T)
-					break;
-
-			unsigned c, j;
-			split(k, T, &c, &j);
 			own[i] = (x0 + c < nx) ? map(coil, maps + j * nx + c) : czero();
-			tile[(size_t)j * Q + c] = cmul(own[i], in[i]);
-		}
+
+			MRLANG_UNROLL
+			for (unsigned r = 0; r < R; r++)
+				tile[(size_t)j * Q + r * T + c] = cmul(own[i], in[i][r]);
+		});
 
 		MRLANG_SYNC();
-		forward(tile, Q, T, l, turns, P, tid, nthreads);
+		forward(tile, Q, R * T, l, turns, P, tid, nthreads);
 
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < N; i++) {
+		each([&](unsigned, unsigned c, unsigned e) {
 
-			const unsigned k = tid + i * nthreads;
+			cplx* const line = tile + (size_t)e * Q + c;
+			const auto by = row + order(l, e) * f.apart[1];
 
-			if constexpr (!Full)
-				if (k >= P * T)
-					break;
+			if constexpr (std::is_void<W>::value) {
 
-			unsigned c, e;
-			split(k, T, &c, &e);
-			tile[(size_t)e * Q + c] = cscale(tile[(size_t)e * Q + c], scale * row[order(l, e) * f.apart[1]]);
-		}
+				*line = cscale(*line, scale * *by);
+
+			} else {
+
+				cplx v[R];
+
+				MRLANG_UNROLL
+				for (unsigned r = 0; r < R; r++)
+					v[r] = line[r * T];
+
+				across<R>(v, by, f.entry, scale);
+
+				MRLANG_UNROLL
+				for (unsigned r = 0; r < R; r++)
+					line[r * T] = v[r];
+			}
+		});
 
 		MRLANG_SYNC();
-		inverse(tile, Q, T, l, turns, P, tid, nthreads);
+		inverse(tile, Q, R * T, l, turns, P, tid, nthreads);
 
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < N; i++) {
+		each([&](unsigned i, unsigned c, unsigned j) {
 
-			const unsigned k = tid + i * nthreads;
-
-			if constexpr (!Full)
-				if (k >= P * T)
-					break;
-
-			unsigned c, j;
-			split(k, T, &c, &j);
-			sum[i] = cadd(sum[i], cmulc(tile[(size_t)j * Q + c], own[i]));
-		}
+			MRLANG_UNROLL
+			for (unsigned r = 0; r < R; r++)
+				sum[i][r] = cadd(sum[i][r], cmulc(tile[(size_t)j * Q + r * T + c], own[i]));
+		});
 	}
 
-	MRLANG_UNROLL
-	for (unsigned i = 0; i < N; i++) {
-
-		const unsigned k = tid + i * nthreads;
-
-		if constexpr (!Full)
-			if (k >= P * T)
-				break;
-
-		unsigned c, j;
-		split(k, T, &c, &j);
+	each([&](unsigned i, unsigned c, unsigned j) {
 
 		if (x0 + c >= nx)
-			continue;
+			return;
 
-		cplx* const to = f.dst + at + j * nx + c;
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < R; r++) {
 
-		*to = f.adds ? cadd(*to, sum[i]) : sum[i];
-	}
-}
+			cplx* const to = f.dst + r * f.between_ranks[1] + at + j * nx + c;
 
-/* Places each thread of a block has, of as many threads as there may be; 0 where the block's
- * do not come out even. */
-inline unsigned series_each(unsigned P, unsigned T)
-{
-	for (unsigned N : { 6, 8, 10, 12, MRLANG_SERIES_HELD })
-		if ((0 == P * T % N) && (P * T / N <= MRLANG_SERIES_THREADS))
-			return N;
-
-	return 0;
-}
-
-/* Places of the readout a block has: as many as its threads hold and its shared memory
- * does; 0 where not one fits. */
-inline unsigned series_places(unsigned P)
-{
-	unsigned T = 16;
-
-	while ((T > 0) && ((0 == series_each(P, T)) || (shared_of(P, T) > MRLANG_LINES_SHARED)))
-		T /= 2;
-
-	return T;
+			*to = f.adds ? cadd(*to, sum[i][r]) : sum[i][r];
+		}
+	});
 }
 
 #ifdef __CUDACC__
 
-template <unsigned N, class L, class Map>
-__global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T)
+template <unsigned R, unsigned N, class W, class L, class Map>
+__global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T, unsigned pitch)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	series_block<N, true>(f, map, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	series_block<R, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <unsigned N, class Map>
-bool series_held(const Series& f, const Map& map, Length length, unsigned T)
+template <unsigned R, unsigned N, class W, class Map>
+bool series_held(const Series& f, const Map& map, Length length, const Strip& s)
 {
 	return by_length(length, [&](auto l) {
 
-		const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + T - 1) / T));
+		const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + s.T - 1) / s.T));
 
-		series_kernel<N, decltype(l), Map><<<grid, l.P * T / N, shared_of(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T);
+		series_kernel<R, N, W, decltype(l), Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
 		return cudaSuccess == cudaGetLastError();
 	});
 }
 
-template <class Map>
-bool series_pass(const Series& f, const Map& map, Length l, unsigned T)
+template <class W, class Map>
+bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
 {
-	switch (series_each(l.P, T)) {
-	case 6: return series_held<6>(f, map, l, T);
-	case 8: return series_held<8>(f, map, l, T);
-	case 10: return series_held<10>(f, map, l, T);
-	case 12: return series_held<12>(f, map, l, T);
-	case MRLANG_SERIES_HELD: return series_held<MRLANG_SERIES_HELD>(f, map, l, T);
-	default: return false;
-	}
+	if constexpr (!std::is_void<W>::value)
+		return by_rank(f.rank, [&](auto count) {
+
+			constexpr unsigned R = decltype(count)::value;
+
+			if constexpr (1 == R)
+				return false;
+			else
+				return series_held<R, series_each_of(R), W>(f, map, l, s);
+		});
+	else
+		switch (s.each) {
+		case 6: return series_held<1, 6, W>(f, map, l, s);
+		case 8: return series_held<1, 8, W>(f, map, l, s);
+		case 10: return series_held<1, 10, W>(f, map, l, s);
+		case 12: return series_held<1, 12, W>(f, map, l, s);
+		case MRLANG_SERIES_HELD: return series_held<1, MRLANG_SERIES_HELD, W>(f, map, l, s);
+		default: return false;
+		}
 }
 
 #else
 
-#ifndef MRLANG_FOLD_BLOCK
-#define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
-#endif
-
 /* A block may be one thread here, which has all places. */
-template <class Map>
-bool series_pass(const Series& f, const Map& map, Length l, unsigned T)
+template <class W, class Map>
+bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
 {
-	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
+	std::vector<cplx> smem(s.shared / sizeof(cplx));
 
-	for (size_t bx = 0; bx < (f.n[2] + T - 1) / T; bx++)
-		for (size_t image = 0; image < f.n[0]; image++) {
+	return by_rank(f.rank, [&](auto count) {
 
-			const auto run = [&](unsigned tid, unsigned nthreads) {
+		for (size_t bx = 0; bx < (f.n[2] + s.T - 1) / s.T; bx++)
+			for (size_t image = 0; image < f.n[0]; image++) {
 
-				series_block<MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD, false>(f, map, l, twiddles(l.P), T, smem.data(), image, bx, tid, nthreads);
-			};
+				const auto run = [&](unsigned tid, unsigned nthreads) {
 
-			MRLANG_FOLD_BLOCK(l.P * T, run);
-		}
+					series_block<decltype(count)::value, MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD, false, W>(
+							f, map, l, twiddles(l.P), s.T, s.pitch, smem.data(), image, bx, tid, nthreads);
+				};
 
-	return true;
+				MRLANG_FOLD_BLOCK(l.P * s.T, run);
+			}
+
+		return true;
+	});
 }
 
 #endif
 
-/* 1: lines whose transform is not one of these, or are too long for a block; nothing is
- * written then.  A block reads its places before it writes them, and no others, so the
- * image may be written over. */
-template <class Map>
+/* 1: lines whose transform is not one of these, or are too long for a block, or too many
+ * coefficients; nothing is written then.  A block reads its places before it writes them, and
+ * no others, so the image may be written over. */
+template <class W, class Map>
 int series(const Series& f, const Map& map)
 {
 	Length l;
 
-	if (!length_of((unsigned)f.n[1], &l))
+	/* A matrix of one coefficient is left to the other kernels. */
+	if ((MRLANG_COLUMNS_MOST < f.rank) || ((1 < f.rank) == std::is_void<W>::value) || !length_of((unsigned)f.n[1], &l))
 		return 1;
 
-	const unsigned T = series_places(l.P);
+	const Strip s = series_strip(l.P, (unsigned)f.rank);
 
-	if ((0 == T) || (nullptr == twiddles(l.P)) || (f.n[0] > 65535))
+	if ((0 == s.T) || (nullptr == twiddles(l.P)) || (f.n[0] > 65535))
 		return 1;
 
-	return series_pass(f, map, l, T) ? 0 : 4;
+	return series_pass<W>(f, map, l, s) ? 0 : 4;
 }
 
 #endif

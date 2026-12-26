@@ -1053,23 +1053,42 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
 /// their maps, or slices with maps of their own -- with a transform along the
 /// lines alone, since their weights are alike along the readout
 /// (_layout.series).  One pass over the image (runtime/cuda/lines/series.cuh).
+/// With a temporal basis the coefficients lie in front of the images and share
+/// their maps, and a packed matrix across them stands where the weights do.
 /// Returns false, having written nothing, for a product that is not that.
 bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
   const unsigned d = 3;
-  if (argumentOf(apply.getInput()) != 0 || cast<RankedTensorType>(apply.getInput().getType()).getRank() != d)
+  if (argumentOf(apply.getInput()) != 0)
+    return false;
+  const unsigned rank = cast<RankedTensorType>(apply.getInput().getType()).getRank(), lead = rank - d;
+  if (rank < d || lead > 1)
     return false;
   if (factors.size() != 5 || !undone(factors, 0) || !undone(factors, 1))
     return false;
   auto fft = dyn_cast<FFTOp>(factors[1].op);
-  if (!fft || fft.getCentered() || fft.getInverse() || fft.getAxes() != ArrayRef<int64_t>{2})
+  if (!fft || fft.getCentered() || fft.getInverse() || fft.getAxes() != ArrayRef<int64_t>{lead + 2})
     return false;
   Pointwise maps, weights;
-  if (!pointwiseOf(factors[0], d, d + 1, maps) || maps.rank != d + 1 || !maps.complex || maps.along[1] < 0 ||
+  if (!pointwiseOf(factors[0], d, rank + 1, maps) || maps.rank != rank + 1 || !maps.complex || maps.along[1] < 0 ||
       maps.along[2] < 0)
     return false;
-  if (!pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16 ||
-      weights.along[0] < 0 || weights.along[1] < 0 || weights.along[2] >= 0)
+  if (lead) {
+    auto held = cast<RankedTensorType>(cast<MultiplyOp>(factors[0].op).getWeights().getType());
+    auto mix = dyn_cast<MixOp>(factors[2].op);
+    if (held.getDimSize(1) != 1 || !mix || !mix.getPacked() || mix.getPlaces() || mix.getAxis() != 1)
+      return false;
+    auto type = cast<RankedTensorType>(mix.getWeights().getType());
+    weights.arg = argumentOf(mix.getWeights());
+    weights.complex = isa<ComplexType>(type.getElementType());
+    if (weights.arg < 0 || type.getRank() != d + 1 || type.getDimSize(d) != 1 || !type.isDynamicDim(1) ||
+        !type.isDynamicDim(2) || !(type.getElementType().isF32() || weights.complex))
+      return false;
+    weights.along[0] = 1;
+    weights.along[1] = 2;
+  } else if (!pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16 ||
+      weights.along[0] < 0 || weights.along[1] < 0 || weights.along[2] >= 0) {
     return false;
+  }
 
   std::error_code error;
   llvm::raw_fd_ostream os(output, error);
@@ -1083,24 +1102,30 @@ bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   emitSignature(os, fn);
   os << "{\n\tSeries f = {};\n\n";
   for (unsigned a = 0; a < d; ++a) {
-    os << "\tf.n[" << a << "] = (size_t)z0_" << a << ";\n";
+    os << "\tf.n[" << a << "] = (size_t)z0_" << lead + a << ";\n";
     for (const Pointwise *p : {&maps, &weights})
       if (p->along[a] >= 0)
-        os << "\tif (z" << p->arg << "_" << p->along[a] << " != z0_" << a << ")\n\t\treturn 1;\n";
+        os << "\tif (z" << p->arg << "_" << p->along[a] << " != z0_" << lead + a << ")\n\t\treturn 1;\n";
   }
   auto start = [&](int arg, const char *type) { os << "(" << type << ")a" << arg << " + o" << arg; };
   os << "\tf.coils = (size_t)z" << maps.arg << "_0;\n\tf.src = ";
   start(0, "const cplx*");
   os << ";\n\tf.dst = ";
   start(out, "cplx*");
-  os << ";\n\tf.weights = ";
-  start(weights.arg, "const float*");
-  os << ";\n\tf.apart[0] = (size_t)t" << weights.arg << "_0;\n\tf.apart[1] = (size_t)t" << weights.arg << "_1;\n";
+  os << ";\n\tf." << (weights.complex ? "turned = " : "weights = ");
+  start(weights.arg, weights.complex ? "const cplx*" : "const float*");
+  for (unsigned a = 0; a < 2; ++a)
+    os << ";\n\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << weights.along[a];
+  os << ";\n\tf.rank = " << (lead ? "(size_t)z0_0" : "1") << ";\n";
+  if (lead)
+    os << "\tf.entry = (size_t)t" << weights.arg << "_0;\n\tf.between_ranks[0] = (size_t)t0_0;\n"
+       << "\tf.between_ranks[1] = (size_t)t" << out << "_0;\n"
+       << "\tif ((size_t)z" << weights.arg << "_0 != f.rank * (f.rank + 1) / 2)\n\t\treturn 1;\n";
   if (maps.along[0] >= 0)
     os << "\tf.between = f.n[1] * f.n[2];\n";
   os << "\tf.adds = keeps();\n\n";
   emitAble(os, true, true);
-  os << "\treturn series(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
+  os << "\treturn series<" << (!lead ? "void" : weights.complex ? "mrlang_lines::cplx" : "float") << ">(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
   start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
   os << ", (size_t)t" << maps.arg << "_0 });\n}\n";
   return true;

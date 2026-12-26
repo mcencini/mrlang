@@ -12,6 +12,9 @@ namespace mrlang_lines MRLANG_LOCAL {
 /* The most coefficients a matrix in the innermost pass couples. */
 #define MRLANG_LINES_MOST 16
 
+/* The most coefficients that lie side by side in a block's tile (columns.cuh, series.cuh). */
+#define MRLANG_COLUMNS_MOST 8
+
 /* What a block may hold in shared memory on every card. */
 #define MRLANG_LINES_SHARED (48 * 1024)
 
@@ -104,6 +107,71 @@ inline bool rows_fit(unsigned P, size_t count)
 		return false;
 #endif
 	return (count <= MRLANG_LINES_MOST) && (shared_of(P, (unsigned)count) <= MRLANG_LINES_SHARED);
+}
+
+/* How a tile lies that has T lines of each of R coefficients side by side.  A warp has a few places of eight neighbours along the lines, for
+ * one coefficient at a time: with a multiple of eight lines these would share a bank. */
+MRLANG_BOTH unsigned across_pitch(unsigned R, unsigned T)
+{
+	return (0 == R * T % 8) ? (R + 1) * T : R * T;
+}
+
+/* For flat images whose readout is not transformed (series.cuh): the most threads of a
+ * block, and the most places each has.  What a thread keeps of them, map, image and sum, is
+ * in its registers. */
+#define MRLANG_SERIES_THREADS 256
+#define MRLANG_SERIES_HELD 16
+
+/* Places each thread of a block has, of as many threads as there may be; 0 where the block's
+ * do not come out even. */
+inline unsigned series_each(unsigned P, unsigned T)
+{
+	for (unsigned N : { 6, 8, 10, 12, MRLANG_SERIES_HELD })
+		if ((0 == P * T % N) && (P * T / N <= MRLANG_SERIES_THREADS))
+			return N;
+
+	return 0;
+}
+
+/* The same with R coefficients: one number for each, so one kernel. */
+constexpr unsigned series_each_of(unsigned R)
+{
+	return (R <= 2) ? 8 : (R <= 5) ? 4 : 2;
+}
+
+/* What a block is: places of the readout, threads, and how its tile lies. */
+struct Strip {
+
+	unsigned T, each, pitch;
+	size_t shared;
+};
+
+/* As many places as the threads hold and the shared memory does; T is 0 where not one fits. */
+inline Strip series_strip(unsigned P, unsigned R)
+{
+	for (unsigned T = 16; T > 0; T /= 2) {
+
+		if (1 == R) {
+
+			const unsigned each = series_each(P, T);
+
+			if ((0 != each) && (shared_of(P, T) <= MRLANG_LINES_SHARED))
+				return Strip{ T, each, 0, shared_of(P, T) };
+
+			continue;
+		}
+
+		const unsigned each = series_each_of(R);
+
+		if ((0 != P * T % each) || (P * T / each > 2 * MRLANG_SERIES_THREADS))
+			continue;
+
+		for (unsigned pitch : { across_pitch(R, T), R * T + 1 })
+			if (shared_of(P, pitch) <= MRLANG_LINES_SHARED)
+				return Strip{ T, each, pitch, shared_of(P, pitch) };
+	}
+
+	return Strip{ 0, 0, 0, 0 };
 }
 
 } // namespace mrlang_lines

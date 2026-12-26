@@ -12,7 +12,7 @@
 #ifndef MRLANG_COLUMNS_CUH
 #define MRLANG_COLUMNS_CUH
 
-#include "fold.cuh"
+#include "across.cuh"
 #include "made.cuh"
 #ifdef __CUDACC__
 #include "turned.cuh"
@@ -81,47 +81,6 @@ inline size_t columns_of(const Columned& f, size_t threads)
 		T /= 2;
 
 	return T;
-}
-
-inline void added(cplx* __restrict sum, const cplx* __restrict v, float w, size_t n)
-{
-	MRLANG_APART
-	for (size_t x = 0; x < n; x++)
-		put(sum, x, cadd(at(sum, x), cscale(at(v, x), w)));
-}
-
-inline void added(cplx* __restrict sum, const cplx* __restrict v, cplx w, size_t n)
-{
-	MRLANG_APART
-	for (size_t x = 0; x < n; x++)
-		put(sum, x, cadd(at(sum, x), cmul(at(v, x), w)));
-}
-
-inline float other_half(float w) { return w; }
-
-inline cplx other_half(cplx w)
-{
-	w.y = -w.y;
-	return w;
-}
-
-/* The matrix of one frequency on the coefficients of T places, `apart` from each other;
- * `sums` holds T places a coefficient. */
-template <class W>
-void across(cplx* line, size_t apart, const W* w, size_t entry, size_t R, size_t T, size_t n, cplx* sums)
-{
-	memset((void*)sums, 0, sizeof(cplx) * R * T);
-
-	for (size_t j = 0; j < R; j++)
-		for (size_t i = 0; i < R; i++) {
-
-			const W by = (i <= j) ? w[(i + j * (j + 1) / 2) * entry] : other_half(w[(j + i * (i + 1) / 2) * entry]);
-
-			added(sums + i * T, line + j * apart, by, n);
-		}
-
-	for (size_t i = 0; i < R; i++)
-		memcpy((void*)(line + i * apart), sums + i * T, sizeof(cplx) * n);
 }
 
 /* What `columned_piece` works in, in entries. */
@@ -328,43 +287,6 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 	}
 }
 
-/* The entries of the matrix at one frequency on its R coefficients. */
-template <unsigned R, class W>
-MRLANG_DEVICE void across(cplx* v, const W* w, size_t entry, float scale)
-{
-	cplx o[R];
-
-	MRLANG_UNROLL
-	for (unsigned c = 0; c < R; c++)
-		o[c] = czero();
-
-	MRLANG_UNROLL
-	for (unsigned hi = 0; hi < R; hi++)
-		MRLANG_UNROLL
-		for (unsigned lo = 0; lo <= hi; lo++) {
-
-			const W m = w[(lo + hi * (hi + 1) / 2) * entry];
-
-			if constexpr (std::is_same<W, cplx>::value) {
-
-				o[lo] = cadd(o[lo], cmul(v[hi], m));
-
-				if (lo != hi)
-					o[hi] = cadd(o[hi], cmulc(v[lo], m));
-			} else {
-
-				o[lo] = cadd(o[lo], cscale(v[hi], m));
-
-				if (lo != hi)
-					o[hi] = cadd(o[hi], cscale(v[lo], m));
-			}
-		}
-
-	MRLANG_UNROLL
-	for (unsigned c = 0; c < R; c++)
-		v[c] = cscale(o[c], scale);
-}
-
 /* `columned_block` with a matrix across coefficients: the lines of all of them at T places
  * lie side by side in one tile.  The passes around it go a coefficient at a time: four
  * places of four coefficients there took 13.5 and 35.2 ms for 11.0 and 15.3 on an A40
@@ -379,13 +301,6 @@ struct Across {
 	const cplx* table;
 	unsigned T;
 };
-
-/* How such a tile lies.  A warp has a few places of eight neighbours along the lines, for
- * one coefficient at a time: with a multiple of eight lines these would share a bank. */
-MRLANG_BOTH unsigned across_pitch(unsigned R, unsigned T)
-{
-	return (0 == R * T % 8) ? (R + 1) * T : R * T;
-}
 
 template <unsigned R, class W>
 MRLANG_DEVICE void across_block(const Across<W>& a, cplx* smem, size_t bx, size_t by, unsigned tid, unsigned nthreads)
@@ -447,26 +362,6 @@ MRLANG_DEVICE void across_block(const Across<W>& a, cplx* smem, size_t bx, size_
 		MRLANG_UNROLL
 		for (unsigned c = 0; c < R; c++)
 			lines[c * apart + j * nx + x] = tile[(size_t)j * Q + c * T + x];
-	}
-}
-
-/* Coefficients from which on a card keeps its five passes. */
-#define MRLANG_COLUMNS_MOST 8
-
-/* `run` with the number of coefficients known to the compiler. */
-template <class Run>
-bool by_rank(size_t rank, const Run& run)
-{
-	switch (rank) {
-	case 1: return run(std::integral_constant<unsigned, 1>());
-	case 2: return run(std::integral_constant<unsigned, 2>());
-	case 3: return run(std::integral_constant<unsigned, 3>());
-	case 4: return run(std::integral_constant<unsigned, 4>());
-	case 5: return run(std::integral_constant<unsigned, 5>());
-	case 6: return run(std::integral_constant<unsigned, 6>());
-	case 7: return run(std::integral_constant<unsigned, 7>());
-	case 8: return run(std::integral_constant<unsigned, 8>());
-	default: return false;
 	}
 }
 
