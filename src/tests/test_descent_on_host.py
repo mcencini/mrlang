@@ -82,7 +82,7 @@ def case(request, built, monkeypatch):
     return A, lib, name, given
 
 
-def test_the_step_is_written_over_the_image(case):
+def test_the_step_is_written_over_the_image(case, monkeypatch):
     A, lib, name, given = case
     product = getattr(lib, name)
     x, b = cplx(*A.ishape, seed=1), cplx(*A.ishape, seed=2)
@@ -108,6 +108,10 @@ def test_the_step_is_written_over_the_image(case):
         x.copy_(kept)
         done, out = asked(x, **more)
         assert done == 0 and torch.equal(x, kept) and _rel(out, y) < 1e-6
+    monkeypatch.setenv("MRLANG_STEP_INSIDE", "0")
+    done, out = asked(x)
+    assert done == 0 and torch.equal(x, kept) and _rel(out, y) < 1e-6
+    monkeypatch.delenv("MRLANG_STEP_INSIDE")
     lib.mrlang_lines_tune(KEEP, 1)
     try:
         done, out = asked(x)

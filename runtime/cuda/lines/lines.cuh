@@ -219,7 +219,8 @@ struct Descent {
 	MRLANG_DEVICE void store(cplx* to, cplx v) const { (*this)((size_t)(to - z), *to, v); }
 };
 
-/* What was asked of a kernel that takes the image `src`, in one piece of `size` entries. */
+/* What was asked of a kernel that takes the image `src`, in one piece of `size` entries.
+ * MRLANG_STEP_INSIDE=0: nothing, for comparisons. */
 inline Ends* descent_for(const cplx* src, size_t size)
 {
 #ifdef MRLANG_LINES_LIBRARY
@@ -228,8 +229,13 @@ inline Ends* descent_for(const cplx* src, size_t size)
 	return nullptr;
 #else
 	Ends* ends = asked();
+	const char* wanted = getenv("MRLANG_STEP_INSIDE");
 
 	asked() = nullptr;
+
+	if ((nullptr != wanted) && ('0' == wanted[0]))
+		return nullptr;
+
 	return ((nullptr != ends) && (nullptr != ends->b) && (ends->p == src) && ((size_t)ends->size == size)) ? ends : nullptr;
 #endif
 }
