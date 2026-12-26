@@ -10,7 +10,7 @@ coil maps, the pattern, the vectors of the solver and the axes its priors work
 along, which is why no single operator can take it by itself.
 
 The rule reads what the operators say about their axes (``rules.h``, ``along``)
-and names no kind of scan; the cost model says whether it pays (``_cost.turned``).
+and names no kind of scan; the cost model says whether it pays (runtime/common/arrange.h).
 
 Anderson, Tamir et al., arXiv 1809.04195, section IV, solve one place along the
 readout after the other for the same reason.
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import functools
 import math
 import os
 import threading
@@ -31,6 +32,7 @@ import torch
 
 from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
 from ._autograd import live
+from ._call import extension
 from ._field import Strained
 from ._infimal import Pair
 from ._linop import (
@@ -271,21 +273,62 @@ def moved(prior, order: Sequence[int]):
     return None if make is None else make(tuple(order))
 
 
-#: Whether the coil maps are read as they lie; None: the rule in ``plan``.
+#: Whether a solve has its axes in the order of the product's kernels, and whether it
+#: gathers the coil maps from where they lie; None: as runtime/common/arrange.h says.
+ORDERED: bool | None = None
 SCATTERED: bool | None = None
 
+#: `Maps::Gathered` of arrange.h.
+GATHERED = 2
 
-def _inside(prior, rank: int) -> bool:
-    """Whether the step of a prior, moved, leaves the places along the first
-    axis of an image of ``rank`` axes apart."""
+#: Every axis, for what may look anywhere.
+EVERY = (1 << 32) - 1
+
+
+def _asked(value: bool | None) -> int:
+    return -1 if value is None else int(value)
+
+
+def _bits(axes: Sequence[int], rank: int) -> int:
+    return sum(1 << a for a in {a % rank for a in axes})
+
+
+def looks(prior, rank: int) -> tuple[int, bool, bool]:
+    """What runtime/common/arrange.h asks about a prior on images of ``rank`` axes: those
+    along which it looks from one voxel to another, as bits, whether it has arrays for
+    the whole image, and whether C++ may run its step a place at a time (sweep.h)."""
     from . import priors  # made on top of the solvers
+    from ._denoiser import Denoiser
 
-    if type(prior) in (priors.L2, priors.NonNegative):
-        return True
-    if type(prior) not in (priors.L1, priors.Wavelet):
-        return False
-    axes = (*getattr(prior, "axes", ()), *prior.joint_axes)
-    return all(a % rank for a in axes)
+    kind = type(prior)
+    if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
+        return 0, False, False
+    if kind is priors.ImplicitPrior:  # a network over flat images
+        net = prior.denoiser
+        known = isinstance(net, Denoiser) and not net._forward_hooks
+        if not known or prior._transform is not None:
+            return EVERY, False, False
+        return _bits(net._looks(rank), rank), False, False
+    if kind is priors.Average:
+        known = priors.L1, priors.Wavelet, priors.LocallyLowRank, priors.LocallySparse
+        if any(type(p) not in known for p in prior.priors):
+            return EVERY, False, False
+        each = [looks(p, rank) for p in prior.priors]
+        return functools.reduce(int.__or__, (e[0] for e in each)), any(e[1] for e in each), False
+    follows = kind in (priors.L1, priors.L2, priors.NonNegative, priors.Wavelet)
+    axes = *(getattr(prior, "axes", None) or ()), *(getattr(prior, "joint_axes", None) or ())
+    if kind is priors.LocallyLowRank:
+        # Without joint axes every other one is.  A weight by the number of blocks is
+        # that of the whole image (`_places._weighed`), if it is a number.
+        whole = prior.scaled and torch.is_tensor(prior.weight)
+        return EVERY if prior.joint_axes is None else _bits(axes, rank), whole, False
+    known = priors.TotalVariation, priors.TotalGeneralizedVariation, priors.LocallySparse
+    if follows or kind in known:
+        arrays = kind is not priors.LocallySparse and any(
+            torch.is_tensor(v) and v.numel() != 1 for v in vars(prior).values()
+        )
+        return _bits(axes, rank), arrays, follows
+    return EVERY, False, False
 
 
 def plan(
@@ -318,9 +361,15 @@ def plan(
     found = _flat(normal)
     if found is None or found.kernels is not None or found.corner is not None:
         return None  # kernels: made for a few places at a time (_places.py)
-    order, coils, count = found.order, found.coils, found.count
+    order = found.order
     shape = [b.shape[a] for a in order]
-    if not _cost.turned(shape[0], shape[-2:], coils, count, applications):
+    maps = extension().ordered(
+        found.said(weight is not None),
+        tuple(looks(p, b.dim()) for p in priors),
+        (False, torch.get_num_threads(), applications, 0.0, _stream.budget(device)),
+        *(trips, _asked(ORDERED), _asked(SCATTERED)),
+    )
+    if not maps:
         return None
     priors = [moved(p, order) for p in priors]
     if any(p is None for p in priors):
@@ -329,22 +378,7 @@ def plan(
         G = p.transform(tuple(shape))
         if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
-    # The maps in the new order are a second copy of them, read once a product;
-    # or they stay as they are and a few places at a time are gathered, once
-    # for all the products of a place that follow one another.
-    copy = _cost.COMPLEX * coils * b.numel() // count
-    inside = trips and all(_inside(p, b.dim()) for p in priors)
-    scattered = SCATTERED
-    if scattered is None:
-        budget = _stream.budget(device)
-        scattered = _cost.scattered(count, copy, budget, inside)
-        if weight is not None and scattered:  # it goes into a copy
-            if 2 * copy > budget:
-                return None
-            scattered = False
-    if weight is not None and scattered:
-        return None
-    made = found.normal(scattered, weight)
+    made = found.normal(maps == GATHERED, weight)
     if not _runtime.line_kernel(made, device):
         return None
     if real is not None:
@@ -1179,14 +1213,14 @@ class Flat:
         #: Whether `around` leaves out the transform along the last axis (`places`).
         self.straight = False
 
-    def held(self, places: int, vectors: float) -> bool:
-        """Whether so many places at a time, with their maps, take as much memory as
-        a solve with so many arrays like the image, which reads the maps in place."""
-        if self.kernels is not None or self.maps.device.type != "cuda":
-            return False
-        maps = self.coils * self.maps.element_size() * (1 + self.pairs) / 8
-        whole = vectors * self.count
-        return places * (maps + whole) >= self.image[0] * whole
+    def said(self, phased: bool = False) -> tuple:
+        """What runtime/common/arrange.h asks about it (`Product`)."""
+        shape = self.coils, self.count
+        maps = 0  # of a place, where a whole solve reads them as they lie
+        if self.straight and self.kernels is None and self.maps.device.type == "cuda":
+            maps = self.coils * self.maps.element_size() * (1 + self.pairs)
+            maps *= math.prod(self.image[-2:])
+        return self.order, self.image, *shape, maps, 0, False, phased
 
     def lent(self, to, places: int, device) -> tuple:
         """An array for the maps of so many places, what is alike at all of them and
@@ -1320,6 +1354,9 @@ class Several:
         self.coils = len(terms) * first.coils
         # The maps of the next places are asked for here, whatever they are.
         self.kernels = self
+
+    def said(self, phased: bool = False) -> tuple:
+        return self.order, self.image, self.coils, self.count, 0, 0, True, phased
 
     def room(self, places: int, device) -> torch.Tensor:
         one = self.terms[0][1].room(places, "meta")

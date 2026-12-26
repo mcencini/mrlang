@@ -41,7 +41,7 @@ def test_the_order_changes_no_image(name, monkeypatch):
         return mr.admm(N, b, PRIORS[name](), **how)
 
     def always(*args, **how):
-        monkeypatch.setattr(_layout._cost, "turned", lambda *_: True)
+        monkeypatch.setattr(_layout, "ORDERED", True)
         asked.append(plan(*args, **how))
         return asked[-1]
 

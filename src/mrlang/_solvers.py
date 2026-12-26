@@ -1250,8 +1250,11 @@ def admm(
             return _places.each(alone, priors, stack, start).view(b.shape)
     split = None
     if not (recording or balance.wanted or monitor or precond is not None):
-        real = _in_pairs(normal, b, x0, priors, balance, auto, device)
+        start = x0[0] if isinstance(x0, list) else x0
+        real = _in_pairs(normal, b, start, priors, balance, auto, device)
+        start = None
         if real is not None:
+            _own(x0)  # it is not needed any more
             normal, b, x0, split = real
     G = [p.transform(tuple(b.shape)) for p in priors]
     # x, the residual of the linear system, and z and u of every prior or their

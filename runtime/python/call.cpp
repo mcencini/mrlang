@@ -541,15 +541,13 @@ PyMethodDef functions[] = {
                                                                 "samples, voxels, axes, budget)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
                                                                   "points)"),
-    answers<mrlang::cost::turned>("turned", "turned(places, plane, coils, count, applications, "
-                                            "threads)"),
-    answers<mrlang::cost::places_at_once>(
-        "places_at_once", "places_at_once(card, places, plane, coils, count, vectors, "
-                          "applications, threads, budget, asked): of a solve; 0 for all"),
+    python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
+                                     "the products, and so many places at a time; 0 for all"),
+    python<arrange_ordered>("ordered", "ordered(product, priors, solve, trips, order, gathered): 0 "
+                                       "as they lie, 1 with a copy of the maps, 2 gathering them"),
     answers<mrlang::cost::items_at_once>(
         "items_at_once", "items_at_once(card, items, each, whole, beside, vectors, threads, "
                          "asked): of a solve; 0 for all"),
-    answers<mrlang::cost::scattered>("scattered", "scattered(count, copy, budget, inside)"),
     answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),
     answers<mrlang::cost::copied_on_card>("copied_on_card",
                                           "copied_on_card(applications, copy, points, spare)"),

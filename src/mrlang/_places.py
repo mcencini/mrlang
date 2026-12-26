@@ -23,7 +23,6 @@ section IV; BART's users, who transform the readout and loop over it.
 from __future__ import annotations
 
 import copy
-import math
 import os
 import threading
 import types
@@ -31,10 +30,9 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _cost, _items, _layout, _native, _stream
+from . import _items, _layout, _native, _stream
 from ._apply import _leading
 from ._call import extension
-from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
 
 #: Applications from which one more pass over the maps is nothing.
@@ -80,31 +78,6 @@ def _weighed(prior, shape: Sequence[int]):
     few = copy.copy(prior)
     few.scaled, few.weight = False, prior._grid(shape)[2]
     return few
-
-
-def _apart(prior, rank: int) -> bool:
-    """Whether a prior, moved, leaves the places along the first axis of an
-    image of ``rank`` axes apart."""
-    from . import priors
-
-    if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
-        return True
-    if type(prior) is priors.ImplicitPrior:  # a network over flat images
-        denoiser = prior.denoiser
-        known = isinstance(denoiser, Denoiser) and not denoiser._forward_hooks
-        return known and prior._transform is None and denoiser._stacks(rank)
-    if type(prior) is priors.LocallyLowRank:
-        # Without joint axes every other one is, those places among them.
-        if prior.scaled or prior.joint_axes is None:
-            return False
-        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
-    if type(prior) is priors.LocallySparse:
-        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
-    if type(prior) is priors.Average:
-        known = priors.L1, priors.Wavelet, priors.LocallyLowRank, priors.LocallySparse
-        return all(type(p) in known and _apart(p, rank) for p in prior.priors)
-    axes = _axes(prior)
-    return axes is not None and all(a % rank for a in axes)
 
 
 def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
@@ -193,53 +166,32 @@ def plan(
     if flat is None or (around and not asked and device.type != "cpu"):
         return None
     # Along another axis where the products are faster so and nothing looks across it.
-    for flat in (_layout.places(inner, device), flat):
-        found = flat and _along(flat, priors, terms, b)
-        if found:
-            break
-    else:
-        return None
-    priors, terms = found
-    card = device.type == "cuda"
-    if getattr(flat, "always", False) and (asked or 0) < 2:
-        size = min(flat.at_once, flat.image[0])
-    else:
-        # Nothing but this has the axes of a sum in an order that suits it: neither its
-        # size nor the memory of the solver's vectors speaks for the volume as it is.
-        only = type(flat) is _layout.Several
-        size = extension().places_at_once(
-            *(card, flat.image[0], tuple(flat.image[-2:]), flat.coils, flat.count),
-            *(
-                math.inf if only else float(vectors),
-                applications,
-                torch.get_num_threads(),
-            ),
-            *(_stream.budget(device) if card else 0, _many(asked)),
+    flats = [f for f in (_layout.places(inner, device), flat) if f is not None]
+    card, found = device.type == "cuda", None
+    budget = _stream.budget(device) if card else 0
+    rank, seen = b.dim(), [_layout._bits(g.axes, b.dim()) for g in terms]
+    while flats and found is None:
+        k, size = extension().places(
+            tuple(f.said(weight is not None) for f in flats),
+            tuple(_layout.looks(p, rank) for p in priors),
+            tuple(seen),
+            (card, torch.get_num_threads(), applications, float(vectors), budget),
+            *(_many(asked), _layout._asked(_layout.ORDERED)),
         )
-        if only and not size:
-            how = flat.image[-2:], flat.coils, flat.count, applications
-            size = flat.image[0] * _cost.turned(flat.image[0], *how)
-    if not size or (
-        getattr(flat, "straight", False)
-        and not _many(asked)
-        and flat.held(size, vectors)
-    ):
+        if not size:
+            return None
+        flat = flats.pop(k)
+        found = [_layout.moved(p, flat.order) for p in priors]
+        if any(p is None for p in found):  # another order may do
+            found = None
+    if found is None:
         return None
+    priors = [_weighed(p, flat.image) for p in found]
+    terms = [_turned(g, flat.order, b.shape) for g in terms]
     few = Places(flat, priors, b, device, size, real, weight)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
-
-
-def _along(flat, priors: Sequence, terms: Sequence[Gradient], b: torch.Tensor):
-    """The priors and finite differences of a solve in the order of ``flat``; None
-    where one of them looks from a place to the next."""
-    priors = [_layout.moved(p, flat.order) for p in priors]
-    priors = [_weighed(p, flat.image) for p in priors]
-    if not all(p is not None and _apart(p, b.dim()) for p in priors):
-        return None
-    terms = [_turned(g, flat.order, b.shape) for g in terms]
-    return None if any(0 in g.axes for g in terms) else (priors, terms)
 
 
 def _turned(g: Gradient, order, shape) -> Gradient:

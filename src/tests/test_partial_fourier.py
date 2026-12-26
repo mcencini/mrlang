@@ -360,7 +360,7 @@ def test_the_gradient_of_pocs_is_that_of_its_steps():
 def test_pocs_in_the_order_of_the_encoding(places, lead, axis, kind, monkeypatch):
     if torch.empty(0).device.type != "cpu":
         pytest.skip("a card keeps the caller's order")
-    from mrlang import _cost, _layout, _places
+    from mrlang import _layout, _places
 
     shape = (12, 20, 24)
     maps = cplx(3, *shape)
@@ -384,7 +384,7 @@ def test_pocs_in_the_order_of_the_encoding(places, lead, axis, kind, monkeypatch
         x = mr.pocs(A.N, b, projections, iters=6)
         return x.detach(), torch.autograd.grad(x, b, seed)[0]
 
-    monkeypatch.setattr(_cost, "turned", lambda *a: False)
+    monkeypatch.setattr(_layout, "ORDERED", False)
     monkeypatch.setenv("MRLANG_PLACES", "0")
     want = solved()
     used = []
@@ -393,7 +393,7 @@ def test_pocs_in_the_order_of_the_encoding(places, lead, axis, kind, monkeypatch
     monkeypatch.setattr(
         module, "plan", lambda *a, **k: used.append(plan(*a, **k)) or used[-1]
     )
-    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    monkeypatch.setattr(_layout, "ORDERED", True)
     monkeypatch.setenv("MRLANG_PLACES", "5" if places else "0")
     if not places and not _runtime.cpu_lines():
         pytest.skip("no CPU line kernels")

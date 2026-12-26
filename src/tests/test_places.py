@@ -7,7 +7,7 @@ import gc
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _cost, _layout, _linop, _places
+from mrlang import _coils, _layout, _linop, _places
 from test_algebra import cplx, rel
 
 
@@ -480,7 +480,7 @@ def test_a_solve_in_a_step_has_its_own_order_of_the_axes(monkeypatch, terms):
         return out.detach(), given.grad * size
 
     monkeypatch.setattr(_places, "Turned", noted)
-    monkeypatch.setattr(_cost, "turned", lambda *_: True)
+    monkeypatch.setattr(_layout, "ORDERED", True)
     monkeypatch.setenv("MRLANG_PLACES", "0")
     whole = run()
     assert not seen

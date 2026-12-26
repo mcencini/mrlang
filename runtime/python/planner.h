@@ -1,11 +1,12 @@
 // What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
-// _stream.py (slabs.h, budget.h), _keeping.py (budget.h), _denoiser.py (patches.h),
+// _places.py and _layout.py (arrange.h), _stream.py (slabs.h, budget.h), _keeping.py (budget.h), _denoiser.py (patches.h),
 // _counts.py, _choices.py and _host.py (counts.h, card.h and host.h, both with machines.h),
 // and _schedules.py (schedules.h).
 
 #ifndef MRLANG_PYTHON_PLANNER_H
 #define MRLANG_PYTHON_PLANNER_H
 
+#include "../common/arrange.h"
 #include "../common/budget.h"
 #include "../common/card.h"
 #include "../common/cost.h"
@@ -38,6 +39,55 @@ template <class R, class... A, R (*F)(A...)> struct Answer<F> {
 };
 template <auto F> PyMethodDef answers(const char *name, const char *doc) {
   return python<Answer<F>::get>(name, doc);
+}
+
+// --- how a solve is laid out --------------------------------------------------------
+
+namespace arrange = mrlang::arrange;
+
+/// (order, image in that order, coils, coefficients, bytes of the maps of a place that a
+/// whole solve does not copy, places it goes by, a sum, a weight in its maps)
+template <> struct From<arrange::Product> {
+  static arrange::Product get(PyObject *o) {
+    const Tuple f = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {f.at<std::vector<int>>(0), f.at<mrlang::cost::Shape>(1), f.at<int64_t>(2),
+            f.at<int64_t>(3),          f.at<int64_t>(4),             f.at<int64_t>(5),
+            f.at<bool>(6),             f.at<bool>(7)};
+  }
+};
+/// (axes, arrays of the whole image, follows a product)
+template <> struct From<arrange::Prior> {
+  static arrange::Prior get(PyObject *o) {
+    const Tuple f = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {uint32_t(f.at<int64_t>(0)), f.at<bool>(1), f.at<bool>(2)};
+  }
+};
+/// (card, threads, applications, vectors, budget)
+template <> struct From<arrange::Solve> {
+  static arrange::Solve get(PyObject *o) {
+    const Tuple f = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {f.at<bool>(0), f.at<int64_t>(1), f.at<int64_t>(2), f.at<double>(3), f.at<int64_t>(4)};
+  }
+};
+
+PyObject *arrange_places(std::vector<arrange::Product> products, std::vector<arrange::Prior> priors,
+                         std::vector<int64_t> terms, arrange::Solve solve, int64_t asked,
+                         int order) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::places(products, priors, {terms.begin(), terms.end()}, solve, asked, order));
+}
+PyObject *arrange_ordered(arrange::Product product, std::vector<arrange::Prior> priors,
+                          arrange::Solve solve, bool trips, int order, int gathered) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(int(arrange::ordered(product, priors, solve, trips, order, gathered)));
 }
 
 // --- slabs --------------------------------------------------------------------------
