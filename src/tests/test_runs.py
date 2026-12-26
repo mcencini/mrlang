@@ -13,10 +13,13 @@ from test_columns_on_host import WAYS
 from test_frontend import _against_the_plain_way, _host_line_kernel
 
 
+COMPILER = pathlib.Path(__file__).parents[2] / "build/compiler/mrlang-opt"
+
+
 @pytest.fixture(autouse=True)
 def compiled_here(monkeypatch):
     """The libraries that are shipped may be older than these forms."""
-    if (pathlib.Path(__file__).parents[2] / "build/compiler/mrlang-opt").exists():
+    if COMPILER.exists():
         monkeypatch.setenv("MRLANG_JIT", "1")
 
 
@@ -31,6 +34,7 @@ def _runs(shape, g):
     return run_places(first, length), inside
 
 
+@pytest.mark.skipif(not COMPILER.exists(), reason="shipped inside line kernels only")
 @pytest.mark.parametrize("coils", [0, 2])
 @pytest.mark.parametrize("kind", ["real", "bfloat16", "complex"])
 def test_a_matrix_kept_as_runs_is_the_matrix_with_zeros(coils, kind):
