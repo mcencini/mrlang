@@ -2,6 +2,7 @@
 (runtime/cuda/lines/cube.cuh), by the generated kernels, on the CPU."""
 
 import ctypes
+import math
 
 import card_on_host
 import mrlang as mr
@@ -122,3 +123,60 @@ def test_weights_of_an_axis_each(built):
     y, launches = ran(built, op, x)
     assert launches == 3 * 2
     assert off(y, op(x)) < 1e-5
+
+
+def wave(volume, readout, factors):
+    """The normal product of wave encoding: weights between the readout and the rest."""
+    g = torch.Generator().manual_seed(9)
+    nz, ny, nx = volume
+    maps = complexes(2, *volume, generator=g)
+    if factors:  # one for y and one for z, and a mask of one value a readout
+        psf = mr.wave_psf(readout, (nz, ny), 4.0, 18000.0, 3, 5.0, 0.1)
+        mask = (torch.rand(nz, ny, 1, generator=g) < 0.4).float()
+    else:
+        psf = complexes(nz, ny, readout, generator=g)
+        mask = (torch.rand(nz, ny, readout, generator=g) < 0.4).float()
+    before = (readout // 2) - nx // 2
+    room = before, readout - nx - before
+    centred = dict(norm="ortho")
+
+    def there(v, axes):
+        v = torch.fft.ifftshift(v, axes)
+        return torch.fft.fftshift(torch.fft.fftn(v, dim=axes, **centred), axes)
+
+    def back(v, axes):
+        v = torch.fft.ifftshift(v, axes)
+        return torch.fft.fftshift(torch.fft.ifftn(v, dim=axes, **centred), axes)
+
+    def product(x):
+        phase = math.prod(psf) if isinstance(psf, tuple) else psf
+        y = there(torch.nn.functional.pad(maps * x, room), (-1,)) * phase
+        y = back(there(y, (1, 2)) * mask, (1, 2)) * phase.conj()
+        y = back(y, (-1,))[..., before : before + nx]
+        return (maps.conj() * y).sum(0)
+
+    return mr.Wave(maps, readout, psf, mask=mask).N, product
+
+
+# The second axis cut, 16 x 8 and 8 x 8, and the first one, where the second has no such
+# factors: 8 x 8 and 16 x 8.
+CHAINS = [
+    ((6, 128, 10), 30),
+    ((10, 64, 8), 24),
+    ((64, 14, 6), 20),
+    ((128, 6, 10), 18),
+]
+
+
+@pytest.mark.parametrize("volume, readout", CHAINS)
+@pytest.mark.parametrize("factors", [True, False])
+def test_wave_encoding_there_and_back(volume, readout, factors, built):
+    op, product = wave(volume, readout, factors)
+    x = complexes(*volume, generator=torch.Generator().manual_seed(1))
+    want = product(x)
+    y, launches = ran(built, op, x)
+    assert launches == 3 * 2
+    assert off(y, want) < 1e-5
+    y, launches = ran(built, op, x, slabs=1)  # asked for by its passes
+    assert launches == 5 * 2
+    assert off(y, want) < 1e-5
