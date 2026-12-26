@@ -272,6 +272,13 @@ def test_when_the_maps_are_copied():
     assert _cost.scattered(1, G // 2, 8 * G, True)  # once for all the products
 
 
+def test_a_card_copies_the_maps_where_much_more_is_free():
+    maps, points = 1 << 30, 256**3  # 8 coils: 1 GiB, and two images of 128 MiB
+    assert _cost.copied_on_card(10, maps, points, 10 << 30)
+    assert not _cost.copied_on_card(10, maps, points, 9 << 30)
+    assert not _cost.copied_on_card(2, maps, points, 40 << 30)  # few products
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.parametrize("rank", [0, 3])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])

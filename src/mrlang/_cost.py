@@ -114,6 +114,11 @@ def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:
     return extension().scattered(count, copy, budget, inside)
 
 
+def copied_on_card(applications: int, copy: int, points: int, spare: int) -> bool:
+    """Whether a solve on a card copies the coil maps once into the order it works in."""
+    return extension().copied_on_card(applications, copy, points, spare)
+
+
 def line(n: int, library: str = "torch") -> float:
     """What a point of a transform of length ``n`` costs on the CPU, in ns."""
     return extension().line(n, library)

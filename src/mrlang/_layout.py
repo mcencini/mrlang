@@ -126,13 +126,6 @@ def moved(prior, order: Sequence[int]):
     return None if make is None else make(tuple(order))
 
 
-#: Products from which a card copies the maps for them: one turns as many.
-CARD = 3
-# The copy of the maps may take one part in so many of what is free for speed.  On an
-# A40, 8 coils: FISTA 256^3 18.2 to 13.7 ms with 402 to 1682 MiB, ADMM 192^3 53.5 to
-# 39.0 ms with 298 to 784 MiB; a small card keeps the smaller peak.
-PART = 8
-
 #: Whether the coil maps are read as they lie; None: the rule in ``plan``.
 SCATTERED: bool | None = None
 
@@ -211,9 +204,9 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
     """``plan`` on a card: its kernel keeps a plane in the card's cache where the
     planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
     order every product turns the maps, a few places at a time (columns.cuh); a copy
-    of them in this order, made once, is taken where it is a small part (``PART``)
-    of the memory that may go for speed alone."""
-    if os.environ.get("MRLANG_TURNED") == "0" or applications < CARD:
+    of them in this order, made once, is taken where it is a small part of
+    the memory that may go for speed alone (``_cost.copied_on_card``)."""
+    if os.environ.get("MRLANG_TURNED") == "0":
         return None  # 0: never, for comparisons
     if not isinstance(normal, LinearOperator):
         return None
@@ -234,7 +227,8 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
         if G is not None and type(G) not in (Gradient, Strained):
             return None
     copy = found.maps.numel() * found.maps.element_size()
-    if PART * (copy + 2 * _cost.COMPLEX * b.numel()) > _stream.spare(b.device):
+    spare = _stream.spare(b.device)
+    if not _cost.copied_on_card(applications, copy, b.numel(), spare):
         return None
     made = found.normal()
     if not _runtime.line_kernel(made, b.device):

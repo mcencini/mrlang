@@ -122,7 +122,14 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
   volume): the same kernel reading across memory took 31 to 71 ms at 256^3 where the passes of
   `columns.cuh` take 19, though the values of neighbouring planes shared their lines of memory in
   the cache: each piece of 64 bytes lies 2 KiB from the next, and the card's memory is
-  slow at that. Places have to be brought into order first.
+  slow at that. Places have to be brought into order first, and there are two ways:
+  - *A few places at a time in every product* (`columned_ahead`, no more memory): 19.0 to 17.9 ms
+    at 256^3, 10.3 to 7.4 at 192^3, 8 coils. Most of what is left is turning the maps.
+  - *Once for a whole solve* (`_layout.plan`): image, priors and maps in slice order from the
+    first step to the last. FISTA with wavelets at 256^3 18.2 to 13.7 ms an iteration, ADMM with
+    total variation at 192^3 53.5 to 39.0, the same images. The maps are there twice then, 402 to
+    1682 MiB and 298 to 784, so it is done only where the copy is an eighth at most of what is
+    free for speed (`cost.h`, `copied_on_card`).
 
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.
