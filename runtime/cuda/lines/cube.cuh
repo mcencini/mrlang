@@ -37,7 +37,9 @@ struct Cube {
 #define MRLANG_CUBE_LEAST ((size_t)1 << 20)
 #endif
 
-enum { CUBE_COLUMNS = mrlang::planes::CUT_COLUMNS };
+/* Places of a row beside each other in the pass that turns back: two sectors of the cache
+ * where a block has the room, else one. */
+enum { FEW = mrlang::planes::CUT_COLUMNS, MORE = 2 * FEW };
 
 /* Rows of a plane, W apart by S, with the image.  Its values pass through the tile one a
  * thread: W of them and their weights do not fit a thread's registers. */
@@ -118,12 +120,12 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 	}
 }
 
-/* Along the first axis for CUBE_COLUMNS places of a row and S rows, the middle, and back. */
-template <unsigned S, class Op>
+/* Along the first axis for T places of a row and S rows, the middle, and back. */
+template <unsigned S, unsigned T, class Op>
 MRLANG_DEVICE void cube_turn(const Cube& m, const cplx* table, const Op& op, cplx* grid, cplx* smem,
 		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
 {
-	constexpr unsigned T = CUBE_COLUMNS, all = S * T;
+	constexpr unsigned all = S * T;
 	const Light l = m.first;
 	const unsigned P = l.P, nx = m.P[2], x0 = bx * T;
 	const Row Q = row_across(all);
@@ -200,11 +202,11 @@ __global__ MRLANG_REGISTERS(Heavy) void cube_side_kernel(Cube m, const cplx* tab
 	cube_side<W, FORWARD>(m, table, along, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <unsigned S, class Op>
+template <unsigned S, unsigned T, class Op>
 __global__ MRLANG_REGISTERS(Heavy) void cube_turn_kernel(Cube m, const cplx* table, Op op, cplx* grid)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	cube_turn<S>(m, table, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	cube_turn<S, T>(m, table, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 /* `go` with W or S as a number of the code. */
@@ -242,6 +244,12 @@ inline size_t cube_most(void)
 	}
 
 	return (size_t)most;
+}
+
+/* FEW or MORE, for lines of P points and S of them beside each place. */
+inline unsigned cube_columns(unsigned P, unsigned S)
+{
+	return (FEW == tune().strided) ? (unsigned)FEW : (unsigned)mrlang::planes::cut_columns(P, S, cube_most());
 }
 
 /* How a volume is taken, W = 0 where by the five passes: zero-filled, several
@@ -287,19 +295,26 @@ bool launch_cube_side(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 	return true;
 }
 
-template <unsigned S, class Op>
-bool launch_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
+template <unsigned S, unsigned T, class Op>
+bool launch_cube_columns(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 {
-	static const Room room = room_of(cube_turn_kernel<S, Op>);
-	const size_t shared = shared_of(m.P[0], S * CUBE_COLUMNS);
+	static const Room room = room_of(cube_turn_kernel<S, T, Op>);
+	const size_t shared = shared_of(m.P[0], S * T);
 	const cplx* table = twiddles(m.P[0]);
 
 	if ((nullptr == table)
-			|| (cudaSuccess != cudaFuncSetAttribute(cube_turn_kernel<S, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
+			|| (cudaSuccess != cudaFuncSetAttribute(cube_turn_kernel<S, T, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 		return false;
 
-	cube_turn_kernel<S, Op><<<dim3((m.P[2] + CUBE_COLUMNS - 1) / CUBE_COLUMNS, m.W), cube_threads(m.P[0] * S * CUBE_COLUMNS, room), shared, stream>>>(m, table, op, grid);
+	cube_turn_kernel<S, T, Op><<<dim3((m.P[2] + T - 1) / T, m.W), cube_threads(m.P[0] * S * T, room), shared, stream>>>(m, table, op, grid);
 	return true;
+}
+
+template <unsigned S, class Op>
+bool launch_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	return (MORE == cube_columns(m.P[0], S)) ? launch_cube_columns<S, MORE>(m, op, grid, stream)
+						: launch_cube_columns<S, FEW>(m, op, grid, stream);
 }
 
 template <bool FORWARD, class Op>
