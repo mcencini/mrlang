@@ -604,23 +604,30 @@ def outermost(normal: LinearOperator, device) -> LinearOperator | None:
 
 def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
     """A product between maps kept as k-space kernels, with the maps made in its
-    kernel, a piece at a time (runtime/cuda/lines/made.cuh); None where a processor
-    has no such kernel."""
+    kernel: on a processor a piece at a time (runtime/cuda/lines/made.cuh), on a card
+    where the image is read and written (half_made.cuh).  None where there is no such
+    kernel."""
     factors = op._factors()
-    C = factors[-1]
-    if device.type != "cpu" or type(C) is not _coils.CoilKernels or len(factors) < 3:
+    C, card = factors[-1], device.type == "cuda"
+    if type(C) is not _coils.CoilKernels or len(factors) < 3:
         return None
-    if not adjoint_pair(factors[0], C) or len(C.ishape) != 3:
+    if not adjoint_pair(factors[0], C) or len(C.spatial) != 3:
         return None
-    if not _cost.made_inside(C.oshape[0], C.ishape):
+    if card:
+        for f in map(as_given, factors[1:-1]):
+            w = getattr(f, "weights", None)
+            if torch.is_tensor(w) and w.device != device:
+                return None  # streamed in slabs
+        C = C.on(device)
+    elif len(C.ishape) != 3 or not _cost.made_inside(C.oshape[0], C.ishape):
         return None  # small enough for all maps to be made once and kept
     M = _coils.Made(C)
     made = [M.H, *factors[1:-1], M]
     if C.scale is not None:
-        S = Diagonal(C.scale)
+        S = Diagonal(C.scale, C.ishape)
         made = [S, *made, S]
     made = _product(made)
-    if _runtime.cpu_lines() is None or not _runtime.line_kernel(made, device):
+    if not _runtime.line_kernel(made, device):
         return None
     made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
     made._short_why = getattr(op, "_short_why", None)
