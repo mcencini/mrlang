@@ -111,7 +111,8 @@ class _Iteration:
                 found.append(given.pop(("u", j)))
                 continue
             w = given.pop(("z", j)).to(like.device)
-            t = _tape.Native(None, w, {})
+            t = _tape.Native(None, like, {})
+            t.spent.add(id(w))
             u = t.finish(t.split(prior, w, 1.0 / rho)[1])
             found.append(u)
             if type(g) is Strained:
@@ -283,7 +284,7 @@ def admm(
             seen = _shown(monitor, done, device)
             held = run.solver(*how, functools.partial(launch, "admm"), seen, drawn)
             held = held[:size]
-            del arrays
+            del arrays, how
             done += run.list.done()
             drawn = drawn[0] if drawn else run.drawn(), done + 1
             rho = new
