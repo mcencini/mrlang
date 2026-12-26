@@ -1346,7 +1346,7 @@ Value emitExpand(OpBuilder &b, ExpandOp op) {
   return cur;
 }
 
-/// The arrays made place by place: mri.decays, mri.echoes, mri.series, mri.weigh,
+/// The arrays made place by place: mri.decays, mri.echo_signals, mri.series, mri.weigh,
 /// mri.accumulate.
 Value emitPlaces(OpBuilder &b, Operation *op) {
   Location loc = op->getLoc();
@@ -1408,7 +1408,7 @@ Value emitPlaces(OpBuilder &b, Operation *op) {
       Value decay = math.expAndExpm1(math.neg(math.mul(a[2], rate))).first;
       return emitSum(nb, l, a[0], emitProduct(nb, l, decay, a[1], elem, false), elem);
     };
-  } else if (auto echoes = dyn_cast<EchoesOp>(op)) {
+  } else if (auto echoes = dyn_cast<EchoSignalsOp>(op)) {
     inputs = {echoes.getTimes(), echoes.getRates()};
     maps = {map(rank, 0, 1), map(rank, 1, rank), map(rank, 0, rank)};
     sizes = tensor::getMixedSizes(b, loc, echoes.getTimes());
@@ -1548,7 +1548,7 @@ struct LowerToLinalgPass
 
     SmallVector<Operation *> places;
     getOperation().walk([&](Operation *op) {
-      if (isa<DecaysOp, EchoesOp, SeriesOp, WeighOp, AccumulateOp>(op))
+      if (isa<DecaysOp, EchoSignalsOp, SeriesOp, WeighOp, AccumulateOp>(op))
         places.push_back(op);
     });
     for (Operation *op : places) {

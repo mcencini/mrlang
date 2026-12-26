@@ -20,7 +20,7 @@ A function marked `mri.places` has no transform in it: every place of the grid i
 out alone.  The pass starts at the outputs and works out each number from those it is
 made of, in one loop over the places.  Arrays given are read once a place and entry,
 before the loop over the images if they are the same for all.  Arrays made on the way
-are never held: `mri.decays` writes a model's derivative as its formula, `mri.echoes` what
+are never held: `mri.decays` writes a model's derivative as its formula, `mri.echo_signals` what
 is left of it at an echo, `mri.weigh` their product, `mri.series` its images as the
 derivative times the maps in which the model is linear.  Axes of known
 size are written out, so sums stay in registers.  A card's thread takes one place, a

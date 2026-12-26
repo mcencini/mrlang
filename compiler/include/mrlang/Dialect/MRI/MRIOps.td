@@ -299,7 +299,7 @@ def MRI_SeriesOp : MRI_Op<"series", [Pure]> {
   let assemblyFormat = "$jac `,` $maps attr-dict `:` type($jac) `,` type($maps) `->` type($result)";
 }
 
-def MRI_EchoesOp : MRI_Op<"echoes", [Pure]> {
+def MRI_EchoSignalsOp : MRI_Op<"echo_signals", [Pure]> {
   let summary = "What is left of a signal at some times: a decay and a phase.";
   let description = [{
     `out[t, i..] = exp(-times[t] rates[i..])` with complex rates, as `mri.decays`

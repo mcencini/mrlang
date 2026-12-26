@@ -112,7 +112,7 @@ def between_form(
             f"%decays = mri.decays %a1, %b1, %after, %rates "
             f"{{slots = array<i64: {slots}>}} : {few}, {few}, tensor<?xf32>, "
             f"tensor{given['rates']} -> tensor{part}",
-            f"%left = mri.echoes %late, %echo : tensor<?xf32>, tensor<?x{pair}> "
+            f"%left = mri.echo_signals %late, %echo : tensor<?xf32>, tensor<?x{pair}> "
             f"-> tensor{s}",
             f"%w1 = mri.weigh %decays, %left : tensor{part}, tensor{s} -> tensor{part}",
             f"%s = mri.series %w1, %of : tensor{part}, tensor{of} -> tensor{s}",
