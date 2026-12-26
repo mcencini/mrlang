@@ -14,8 +14,10 @@ import pathlib
 import re
 import sys
 import tempfile
+from contextlib import nullcontext
 from dataclasses import replace
 
+import mrlang as mr
 import torch
 from cases import CASES
 from mrlang import _runtime
@@ -81,14 +83,18 @@ def main():
         case = CASES[name]
         if args.coils:
             case = replace(case, coils=args.coils)
-        run = case.build(case.data("cuda"))
-        for _ in range(2):
-            run.apply()
-        torch.cuda.synchronize()
-        kinds = torch.profiler.ProfilerActivity
-        with torch.profiler.profile(activities=[kinds.CPU, kinds.CUDA]) as prof:
-            run.apply()
+        data = case.data("cuda")
+        # In the case's budget, as bench/round.py runs it.
+        given = mr.memory(budget=case.budget) if case.budget else nullcontext()
+        with given:
+            run = case.build(data)
+            for _ in range(2):
+                run.apply()
             torch.cuda.synchronize()
+            kinds = torch.profiler.ProfilerActivity
+            with torch.profiler.profile(activities=[kinds.CPU, kinds.CUDA]) as prof:
+                run.apply()
+                torch.cuda.synchronize()
         with tempfile.TemporaryDirectory() as work:
             trace = pathlib.Path(work) / "trace.json"
             prof.export_chrome_trace(str(trace))
@@ -106,7 +112,7 @@ def main():
             if us > 0.005 * total:
                 print(f"{us * each:8.3f} ms idle from {before[:40]} to {after[:40]}")
         sys.stdout.flush()
-        del run
+        del run, data
         torch.cuda.empty_cache()
 
 
