@@ -16,7 +16,8 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _blocks, _native, _parts, _stream, _tape, _turns, _unrolled
+import torch.utils.checkpoint
+from mrlang import _blocks, _native, _parts, _smooth, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -194,6 +195,15 @@ def test_a_hook_that_holds_what_is_saved_changes_no_gradient(name, held):
     with torch.autograd.graph.saved_tensors_hooks(held, back):
         some = gradients()
     assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    # What users meet them in.
+    with torch.autograd.graph.save_on_cpu():
+        some = gradients()
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    whole = torch.utils.checkpoint.checkpoint(
+        lambda b: layers(A.N, b).abs().square().sum(), b, use_reentrant=False
+    )
+    some = torch.autograd.grad(whole, given)
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
 
 
 def test_what_a_step_keeps_for_its_gradient():
@@ -240,6 +250,33 @@ class Halved(torch.autograd.Function):
 
 
 @pytest.mark.parametrize("training", [True, False])
+def test_no_image_of_the_last_iteration_stays_beside_a_network(training, monkeypatch):
+    """What is left of ADMM's equation has no gradient, and its array is free too."""
+    monkeypatch.setattr(_tape, "LENT", 0)
+    normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
+    run = _smooth._descend
+
+    def counted(*given):
+        size = b.numel() * 8
+        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
+        alive.append(len({t.data_ptr() for t in there}))
+        copies = {t.data_ptr() for t in there if t.shape == b.shape and torch.equal(t, given[1])}  # fmt: skip # noqa: E501
+        assert len(copies) == 1  # the step reads the only one
+        return run(*given)
+
+    monkeypatch.setattr(_smooth, "_descend", counted)
+    net = mr.nets.WCRR.pretrained().requires_grad_()
+    prior = mr.priors.SmoothPrior(net, 0.01, sigma=0.05)
+    block = mr.ADMMBlock(prior, rho=0.4, cg_iters=5, cg_tol=0.0)
+    with torch.set_grad_enabled(training):
+        x = mr.Unrolled(block, 5)(normal, b)
+    block.native = False
+    monkeypatch.setattr(_smooth, "_descend", run)
+    assert rel(x, mr.Unrolled(block, 5)(normal, b)) < 1e-5
+    # The result of every proximal step stays for the gradient; that array was a third.
+    assert alive[3] <= alive[1] + 2 * training
+
+
 @pytest.mark.parametrize("last", [True, False])
 @pytest.mark.parametrize(
     "learned, rho, images",
