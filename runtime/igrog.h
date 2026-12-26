@@ -55,7 +55,7 @@ struct Problem {
   float lam;
   float spacing; // between sources along the readout, in cells; < 0: neighbours
   int32_t few;   // read half of the table's nodes around a displacement: see `run`
-  int32_t at_once; // on a card: runs of the table a thread asks for at once, 1, 4 or 16; 0
+  int32_t at_once; // on a card: runs of the table a thread asks for at once, 1 or 4; 0
                    // for what suits the size of the system
 };
 

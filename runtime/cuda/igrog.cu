@@ -40,8 +40,8 @@ __device__ __forceinline__ cx mulc(cx a, cx b) {
 
 // Entry (r, c) of Q at the taps t (`run`), AT_ONCE runs of the table at a time.  Reading it
 // is most of the work, and what a processor waits for.  With one run at a time a thread takes
-// half the registers and more blocks fit a processor; where few fit anyway, for their shared
-// memory, a thread asks for all runs together (`runs_at_once`).
+// fewer registers (84, with four 102, with all sixteen 168) and more blocks fit a processor;
+// where few fit anyway, for their shared memory, a thread asks for more (`runs_at_once`).
 template <int AT_ONCE, bool FEW, bool FLAT>
 __device__ __forceinline__ cx interpolate(const Problem &p, const Taps &t, int r, int c) {
   const int64_t m = nodes(p), CC = p.C * p.C;
@@ -87,8 +87,9 @@ inline __host__ __device__ int64_t per_warp(int64_t n, int64_t D) {
 }
 
 // How many runs of the table a thread asks for at once, blocks taking so many bytes of shared
-// memory each.
-int runs_at_once(int64_t block) { return block > SHARED / 2 ? 16 : 1; }
+// memory each.  A40, 5 M samples, one run | four | sixteen, ms: 6 coils 576 | 590 | 972, 8 coils
+// 882 | 921 | 1490, 12 coils 2491 | 2410 | 3354; 16 coils, half the samples, 3775 | 3640 | 3947.
+int runs_at_once(int64_t block) { return block > SHARED / 4 ? 4 : 1; }
 template <int N> using AtOnce = std::integral_constant<int, N>;
 
 } // namespace
@@ -254,10 +255,8 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_igrog(cons
     k_grid<decltype(at_once)::value, decltype(few)::value>
         <<<blocks, warps * 32, int(warps * each), stream>>>(p, targets);
   };
-  const auto pick = [&](auto few) {
-    const int at_once = p.at_once ? p.at_once : runs_at_once(warps * each);
-    at_once == 1 ? run(AtOnce<1>{}, few) : at_once == 4 ? run(AtOnce<4>{}, few) : run(AtOnce<16>{}, few);
-  };
+  const bool one = (p.at_once ? p.at_once : runs_at_once(warps * each)) == 1;
+  const auto pick = [&](auto few) { one ? run(AtOnce<1>{}, few) : run(AtOnce<4>{}, few); };
   p.few ? pick(std::true_type{}) : pick(std::false_type{});
   // What the targets met is in `status`, for the caller to read later.
   return cudaSuccess == cudaGetLastError() ? FINE : -1;

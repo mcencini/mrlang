@@ -5,7 +5,7 @@ each quarter of the scan.
 
     python bench/gridding.py [cuda|cpu] [who=mrlang|bartorch] [frames=500]
         [coils=6] [samples=host|card] [inplace=1] [keep=FILE] [repeats=3]
-        [at_once=1|4|16]
+        [at_once=1|4]
 
 One library per process.  Peak: what the process takes in memory beyond the
 data it was given, of the host and of the card.  ``keep`` stores the result, or
