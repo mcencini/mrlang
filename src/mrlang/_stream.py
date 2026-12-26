@@ -1003,6 +1003,10 @@ def _line_volumes(split: Split, device: torch.device) -> int:
         if folds:  # ``in_three`` of fold.cuh: the sums of a few coils, else nothing
             first = folds[0]  # and its adjoint, or two and theirs
             short = split.zero_filled or any(isinstance(f, FFT) for f in plain)
+            if len(folds) > 2 and split.zero_filled:  # the acquired lines, of a few
+                sets = folds[1].many
+                some = min(max(first.many * sets, 4), split.count)
+                return 8 * math.prod(first.oshape) // (split.count * sets) * some
             if len(folds) > 2 or not short:
                 return 0
             some = first.many // 2 if first.many >= 4 else 1
