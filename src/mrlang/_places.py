@@ -23,6 +23,7 @@ section IV; BART's users, who transform the readout and loop over it.
 from __future__ import annotations
 
 import copy
+import math
 import os
 import threading
 import types
@@ -30,7 +31,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _items, _layout, _native, _stream
+from . import _cost, _items, _layout, _native, _stream
 from ._apply import _leading
 from ._call import extension
 from ._denoiser import Denoiser
@@ -178,12 +179,15 @@ def plan(
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
     device = _stream._device(device)
-    inner, real = _layout._constrained(normal)
-    flat = _layout._flat(inner)
+    inner, real, weight = _layout.about_image(normal)
+    flat = _layout._flat(inner) or _layout.several(inner)
     if flat is None and items:
         return _items.plan(normal, priors, b, device, applications, vectors, terms)
-    # Real images on a card: a pass more on either side, not timed yet.
-    if flat is None or (real is not None and device.type != "cpu"):
+    # On a card a pass more on either side, or for the maps: not timed yet:
+    # MRLANG_PLACES asks for it.
+    around = real is not None or weight is not None
+    around = around or type(flat) is _layout.Several
+    if flat is None or (around and not asked and device.type != "cpu"):
         return None
     priors = [_layout.moved(p, flat.order) for p in priors]
     priors = [_weighed(p, flat.image) for p in priors]
@@ -196,14 +200,24 @@ def plan(
     if getattr(flat, "always", False) and (asked or 0) < 2:
         size = min(flat.at_once, flat.image[0])
     else:
+        # Nothing but this has the axes of a sum in an order that suits it: neither its
+        # size nor the memory of the solver's vectors speaks for the volume as it is.
+        only = type(flat) is _layout.Several
         size = extension().places_at_once(
             *(card, flat.image[0], tuple(flat.image[-2:]), flat.coils, flat.count),
-            *(float(vectors), applications, torch.get_num_threads()),
+            *(
+                math.inf if only else float(vectors),
+                applications,
+                torch.get_num_threads(),
+            ),
             *(_stream.budget(device) if card else 0, _many(asked)),
         )
+        if only and not size:
+            how = flat.image[-2:], flat.coils, flat.count, applications
+            size = flat.image[0] * _cost.turned(flat.image[0], *how)
     if not size:
         return None
-    few = Places(flat, priors, b, device, size, real)
+    few = Places(flat, priors, b, device, size, real, weight)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
@@ -279,10 +293,13 @@ class Turned(_Solve):
 
 class Places(_Solve):
     """The operator and the priors for ``size`` places, and what fills them.
-    ``real``: the ``RealPart`` on either side of the operator, whose phase goes
-    into the maps of the places at hand."""
+    ``real``: the ``RealPart`` on either side of the operator, if the image is real.
+    ``weight``: of the image, before the encoding; it goes into the maps of the places
+    at hand."""
 
-    def __init__(self, flat, priors, b, device, size: int, real=None) -> None:
+    def __init__(
+        self, flat, priors, b, device, size: int, real=None, weight=None
+    ) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
         if hasattr(flat, "lent"):
@@ -290,7 +307,7 @@ class Places(_Solve):
         else:
             self.maps, self.between = flat.room(size, device), flat.between.to(device)
             self.normal = flat.around(self.maps, self.between)
-        self.phase = None if real is None else real.scale
+        self.phase = weight
         if real is not None:
             self.normal = _layout.real_around(self.normal, device)
         #: Stands for one array of the solver.

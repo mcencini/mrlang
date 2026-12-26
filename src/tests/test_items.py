@@ -205,3 +205,39 @@ def test_a_card_takes_small_frames_together():
     assert at_once(200, 192, 192) == 0  # all
     assert at_once(2000, 192, 192) == 223
     assert at_once(16, 192, 192, 192) == 1
+
+
+@pytest.mark.parametrize("how", ["lines", "phases", "radial", "basis"])
+def test_sets_of_maps_go_with_an_entry_of_other_axes_each(how):
+    """Frames of slices excited together: each is the encoding it has alone."""
+    maps, more, last = cplx(2, 4, 12, 16), {}, ()
+    frames = (3, 5) if how == "basis" else (3,)
+    if how == "radial":
+        more["traj"] = 12 * (torch.rand(*frames, 7, 16, 2) - 0.5)
+    else:
+        more["mask"] = (torch.rand(*frames, 12, 1) < 0.6).float()
+    if how == "phases":
+        more["slice_phase"] = torch.polar(torch.ones(2, 12, 1), torch.rand(2, 12, 1))
+    if how == "basis":
+        last = (torch.linalg.qr(torch.randn(5, 5))[0][:2],)
+    A = mr.Sense(maps, sets=True, basis=(None, *last), **more)
+    x = cplx(*A.ishape)
+    each = []
+    for t in range(3):
+        own = {k: v if k == "slice_phase" else v[t] for k, v in more.items()}
+        one = mr.Sense(maps, sets=True, basis=last[0] if last else None, **own)
+        each.append(one(x[t]))
+    assert A.oshape == (4, 3, *each[0].shape[1:])
+    close(A(x), torch.stack(each, 1), 1e-6)
+    y = cplx(*A.oshape)
+    inner = torch.vdot(A(x).flatten(), y.flatten())
+    assert abs(inner - torch.vdot(x.flatten(), A.H(y).flatten())) < 1e-4 * abs(inner)
+    close(A.N(x), A.H(A(x)), 5e-3)
+
+
+def test_sets_of_maps_take_one_basis_along_the_last_axis():
+    B = torch.linalg.qr(torch.randn(5, 5))[0][:2]
+    with pytest.raises(ValueError, match="only the last"):
+        mr.Sense(
+            cplx(2, 4, 12, 16), sets=True, mask=torch.ones(5, 3, 12, 1), basis=(B, None)
+        )

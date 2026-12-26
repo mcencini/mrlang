@@ -582,3 +582,90 @@ def test_a_pattern_written_into_is_read_again(monkeypatch):
     w.mul_(2)
     flat = _layout._flat(E.N)
     assert float(flat.between.max()) > 1.5
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("every", [0, 2])
+@pytest.mark.parametrize("solver", ["cg", "fista", "admm"])
+def test_a_weight_of_the_image_goes_into_the_maps_of_a_solve(
+    monkeypatch, solver, every, real
+):
+    """The phase of a diffusion shot, which stands in front of the encoding, hides
+    neither the readout nor a regular pattern."""
+    g, shape = torch.Generator().manual_seed(3), (12, 16, 20)
+    maps, weight = cplx(3, *shape), 1 + 0.3 * cplx(*shape)
+    mask = (torch.rand(*shape[:2], 1, generator=g) < 0.6).float()
+    if every:
+        mask = torch.zeros(shape[1], 1)
+        mask[::every] = 1
+    phase = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
+    within = {"phase": phase} if real else {}
+    first = mr.RealImage(phase) if real else mr.Diagonal(phase, shape)
+    behind = mr.Sense(maps, mask=mask) @ mr.Diagonal(weight, shape) @ first
+    known = mr.Sense(maps * weight * (1 if real else phase), mask=mask, **within)
+    b, made, plan = behind.N(cplx(*shape)), [], _places.plan
+
+    def seen(*args):
+        made.append(plan(*args))
+        return made[-1]
+
+    def solve(normal):
+        if solver == "cg":
+            return mr.cg(normal, b, lam=0.5, iters=5)  # rounding grows after
+        if solver == "fista":
+            return mr.fista(normal, b, P.L1(0.01), iters=10, step=0.02)
+        return mr.admm(normal, b, P.TotalVariation((-2, -1), 0.01), iters=4)
+
+    monkeypatch.setattr(_places, "plan", seen)
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    want = solve(known.N)  # as many places at a time: ADMM's inner solves are theirs
+    assert any(made)
+    made.clear()
+    got = solve(behind.N)
+    assert any(made)
+    assert rel(got, want) < 2e-5
+
+
+@pytest.mark.parametrize("size", [None, 3])
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("solver", ["cg", "admm"])
+def test_shots_with_a_phase_each_are_solved_a_few_places_at_a_time(
+    monkeypatch, solver, real, size
+):
+    """The sum of their normal operators, each with its lines and its phase."""
+    g, shape = torch.Generator().manual_seed(4), (12, 16, 20)
+    maps = cplx(3, *shape) / 8
+    phases = torch.polar(torch.ones(3, *shape), 6 * torch.rand(3, *shape, generator=g))
+    masks = (torch.rand(3, *shape[:2], 1, generator=g) < 0.4).float()
+    if size:  # the maps are not always the same for all of them
+        maps = [maps, maps * 1.5, maps * 0.5]
+    else:
+        maps = [maps] * 3
+    shots = [
+        mr.Sense(m, mask=k) @ mr.Diagonal(p, shape)
+        for m, k, p in zip(maps, masks, phases, strict=True)
+    ]
+    A = mr.stack(shots)
+    if real:
+        A = A @ mr.RealImage(phases[0].conj())
+    b, made, plan = A.H(A(cplx(*shape))), [], _places.plan
+
+    def solve():
+        if solver == "cg":
+            return mr.cg(A.N, b, lam=0.1, iters=60)
+        return mr.admm(A.N, b, P.TotalVariation((-3, -2), 0.01), iters=100, rho=0.05)
+
+    def seen(*args):
+        made.append(plan(*args))
+        return made[-1]
+
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    want = solve()
+    monkeypatch.setattr(_places, "plan", seen)
+    if size:
+        monkeypatch.setenv("MRLANG_PLACES", str(size))
+    else:
+        monkeypatch.delenv("MRLANG_PLACES")
+    got = solve()
+    assert any(type(few.flat) is _layout.Several for few in made if few)
+    assert rel(got, want) < 2e-4

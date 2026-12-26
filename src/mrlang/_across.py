@@ -92,7 +92,7 @@ def joint_series(
     count, shape = len(y), tuple(normal.ishape)
     if count == 0:
         raise ValueError("a series has at least one frame")
-    inner, real = _layout._constrained(normal)
+    inner, *ends = _layout.about_image(normal)
     flat = _layout._flat(inner)
     if flat is None or len(shape) != 3:
         raise ValueError(
@@ -134,12 +134,12 @@ def joint_series(
                         f"not for LocallyLowRank: {set(how) - set(allowed)}"
                     )
                 steps = _solvers._steps(step, iters, **(allowed | how))
-                few = _few(flat, real, like, device)
+                few = _few(flat, ends, like, device)
                 _Sweep(few, turned[0], image, steps, pqr).run(b, x, memory, scratch)
             else:
                 size = max(1, memory // (8 * count * math.prod(image[2:]) * 6))
                 size = min(size, image[1], 4 * torch.get_num_threads())
-                few = _few(flat, real, like, device, size)
+                few = _few(flat, ends, like, device, size)
                 again = _places.replay(turned)
                 for at in few.starts():
                     few._open(at)
@@ -165,8 +165,8 @@ def _apart(prior) -> bool:
     return axes is not None and all(a % 4 != 1 for a in axes)
 
 
-def _few(flat, real, like, device, size: int = 1) -> _places.Places:
-    return _places.Places(flat, [], like, device, size, real)
+def _few(flat, ends, like, device, size: int = 1) -> _places.Places:
+    return _places.Places(flat, [], like, device, size, *(ends or ()))
 
 
 def _bring(y, prepare, into, reader, order, shape) -> torch.Tensor:
