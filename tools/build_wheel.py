@@ -48,6 +48,10 @@ SUFFIXES = {
 #: What PyPI takes in one file unless a project is granted more.
 LIMIT = 100_000_000
 
+#: A card's library over this goes in as ``.xz``, which finds what its kernels repeat:
+#: a third to a tenth of what the wheel's own packing leaves.
+LARGE = 16 << 20
+
 #: The packages of the libraries for NVIDIA cards, in src/, and what those of the
 #: second are called.
 CARDS = "cuda", "cuda_lines"
@@ -142,7 +146,7 @@ def main() -> None:
                 packed = path.with_name(path.name + ".xz").is_file()
                 if path.name.endswith("_cuda.so") and not packed:
                     folder = cards[path.name.startswith(LINES)]
-                    if path.stat().st_size > LIMIT // 2:
+                    if path.stat().st_size > LARGE:
                         with path.open("rb") as source:
                             with lzma.open(folder / f"{path.name}.xz", "wb") as target:
                                 shutil.copyfileobj(source, target)
