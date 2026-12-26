@@ -783,22 +783,17 @@ struct Cpu : Passes<Cpu> {
       m[i] = t / std::max(std::sqrt(m[i]), t);
   }
 
-  /// z = the shrunk w and u = w - z;  with `ahead`, z = z - u already.
-  void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    split(w, w.z, w.u, ahead ? real(2) : real(1), t, l);
-  }
-
   /// z = the shrunk w and, unless it is null, u = w - z.
   template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
     if (u)
-      return split(w, static_cast<cx *>(z), static_cast<cx *>(u), 1, t, l);
+      return split(w, static_cast<cx *>(z), static_cast<cx *>(u), t, l);
     gather(w, static_cast<cx *>(z), t, l, [](cx *z, int64_t j, real c) { z[j] = (1 - c) * z[j]; });
   }
 
-  template <class W> void split(W w, cx *z, cx *u, real k, double t, const Layout &l) {
+  template <class W> void split(W w, cx *z, cx *u, double t, const Layout &l) {
     gather(w, u, t, l, [=](cx *u, int64_t j, real c) {
       const cx a = u[j];
-      z[j] = (1 - k * c) * a;
+      z[j] = (1 - c) * a;
       u[j] = c * a;
     });
   }
@@ -1157,11 +1152,6 @@ EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void
 EXPORT double mrlang_cpu_lanczos(const Program *A, int64_t n, int64_t iters, int threads) {
   Cpu v{threads};
   return lanczos(v, *A, n, iters);
-}
-
-EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
-  Cpu v{threads};
-  return v.done(admm(v, *f));
 }
 
 EXPORT int64_t mrlang_cpu_each(Each *f, int threads) {

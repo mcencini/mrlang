@@ -101,6 +101,9 @@ struct Op {
   const Layout *second;
   int64_t split;
   double ratio;
+  // Or null.  SHRINK is the derivative of a shrinkage at this array, applied to the sum;
+  // of the second part, at the other.  FACTORS and who reads them alike.
+  const void *point, *beyond;
   // RUN: how far behind it the operation is, a sum or LEAP, that alone needs the
   // result, or 0.  Between them there are only SQUAREs.
   int32_t part;

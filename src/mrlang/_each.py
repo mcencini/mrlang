@@ -38,13 +38,6 @@ def _address(struct) -> int:
     return struct.address if hasattr(struct, "address") else ctypes.addressof(struct)
 
 
-_KINDS = {
-    "cg": _native.EACH_LIST,
-    "fista": _native.EACH_LIST,
-    "admm": _native.EACH_LIST,
-}
-
-
 def _given(c: _native.Each, b: torch.Tensor, x: torch.Tensor, n: int) -> None:
     """Right-hand sides of ``n`` entries, one after another, and their images."""
     c.b, c.x = b.data_ptr(), x.data_ptr()
@@ -140,7 +133,7 @@ def solve(
             turn = functools.partial(normal.turns.turn, _target(name, struct))
 
         c = _native.Each(_native.parts_of(few, pool, turn), _address(struct))
-        c.kind, c.started = _KINDS[name], int(x0 is not None)
+        c.kind, c.started = _native.EACH_LIST, int(x0 is not None)
         room = []
         if nested is not None:
             inner = c

@@ -123,6 +123,7 @@ struct Node {
   // of it and its w, which then is every term beyond a LIFT's own.
   int factors = NONE;
   int64_t each = 0;  // ... which are so far apart from one direction to the next
+  int shrunk = NONE; // ... and the `what` of the shrinkage
   int beside = NONE; // SETTLE: the image.  DIVERGE: the field
   // In which turns it runs, see `When`.  One that is AHEAD of them may write into an
   // input, which then has its value.
@@ -159,6 +160,8 @@ struct What {
   const Layout *second = nullptr; // of the entries from `split` on, with
   int64_t split = 0;              // `ratio` times the threshold
   double ratio = 0;               //
+  const void *point = nullptr;    // ... or the derivative at this array, and for those
+  const void *beyond = nullptr;   // from `split` on at the other
   int identities = 0;             // SOLVE: the G that are the identity, and
   std::vector<int> terms;         // the other G^H G, as `what`
   double tol = 0;                 // ... of the right-hand side, and
@@ -276,7 +279,7 @@ inline Nodes simplified(Nodes nodes, const std::vector<int> &keep, std::size_t a
 }
 
 /// The same list with shrinkages that are formed where they are read, of the w that
-/// they are made of and a factor an entry, as those of `Split` in solvers.h: their
+/// they are made of and a factor an entry (`Shared` in common/differences.h): their
 /// arrays and those of the sums with w, before the adjoint of the differences, are
 /// most of what a step of ADMM would hold.
 class Thin {
@@ -293,19 +296,28 @@ class Thin {
     if (!w.first)
       return NONE;
     const int64_t own = w.second ? w.split : whole, d = own / n;
-    auto one = [](const int64_t *size, const int64_t *stride, int64_t count, int64_t step) {
-      return size[0] == 1 && size[1] == count && (count == 1 || stride[1] == step);
-    };
-    auto joint = [&](const Layout &l, int64_t count) {
-      return one(l.kept, l.kept_stride, n, 1) && one(l.joint, l.joint_stride, count, n);
+    // Entry i has one size for all directions: those k n further on are joint with it.
+    auto shared = [&](const Layout &l, int64_t count) {
+      auto there = [&](int64_t at) {
+        for (int64_t i = 0; i < l.joint[0] && i * l.joint_stride[0] <= at; ++i) {
+          const int64_t rest = at - i * l.joint_stride[0], step = l.joint_stride[1];
+          if (rest == 0 || (step > 0 && rest % step == 0 && rest / step < l.joint[1]))
+            return true;
+          if (l.joint_stride[0] <= 0)
+            break;
+        }
+        return false;
+      };
+      for (int64_t k = 1; k < count; ++k)
+        if (!there(k * n))
+          return false;
+      return true;
     };
     if (d * n != own)
       return NONE;
-    if (joint(*w.first, d) && (!w.second || joint(*w.second, (whole - own) / n)))
+    if (shared(*w.first, d) && (!w.second || shared(*w.second, (whole - own) / n)))
       return 0;
-    const Layout &l = *w.first;
-    return !w.second && one(l.kept, l.kept_stride, whole, 1) && l.joint[0] * l.joint[1] == 1 ? n
-                                                                                             : NONE;
+    return w.second ? int64_t(NONE) : n;
   }
   const What *facts(const Node &n) const {
     return n.what != NONE && whats[n.what].grid ? &whats[n.what] : nullptr;
@@ -334,7 +346,7 @@ class Thin {
   static bool minus(const Term &t) { return t.c.scalars.empty() && t.c.factor == -1; }
 
   /// Node i, which reads z and w after its `own` first terms, by the factors f.
-  bool rewrite(int i, int z, int w, int f, int64_t each) {
+  bool rewrite(int i, int z, int w, int f, int64_t each, int shrunk) {
     Node &n = nodes[i];
     const int own = n.kind == LIFT ? bool(n.part & IMAGE) + bool(n.part & FIELD) : 0;
     if ((n.kind != LIFT && n.kind != SUM) || int(n.source.size()) != own + 2)
@@ -357,7 +369,7 @@ class Thin {
       Node &to = nodes[next];
       to.kind = DIVERGE;
       to.source = std::move(two);
-      to.factors = f, to.each = each;
+      to.factors = f, to.each = each, to.shrunk = shrunk;
       to.beside = field ? n.source[0].v : NONE;
       nodes.erase(nodes.begin() + i);
       return true;
@@ -381,7 +393,7 @@ class Thin {
           to.beside = n.source[0].v;
           to.point = v;
           to.source = std::move(two);
-          to.factors = f, to.each = each;
+          to.factors = f, to.each = each, to.shrunk = shrunk;
           nodes[last] = std::move(to);
           for (int k : {sweep, next, i}) // each is behind the one after it here
             nodes.erase(nodes.begin() + k);
@@ -391,7 +403,7 @@ class Thin {
     }
     n.source.resize(own);
     append(n.source, two);
-    n.factors = f, n.each = each;
+    n.factors = f, n.each = each, n.shrunk = shrunk;
     return true;
   }
 
@@ -427,14 +439,13 @@ class Thin {
     if (each == NONE || shapes[z][0] * n != whole)
       return false;
     const Nodes before = nodes;
-    const int64_t own = whats[s.what].second ? 2 * ((n + 1) / 2)
-                        : each               ? (whole + 1) / 2
-                                             : (n + 1) / 2;
+    const int64_t numbers = each ? whole : n, own = whats[s.what].point ? 1 : 2; // to an entry
+    const int64_t room = (numbers + own - 1) / own * (whats[s.what].second ? 2 : 1);
     const int f = int(shapes.size());
     nodes[i].kind = FACTORS;
     nodes[i].out = f;
     nodes[i].each = each;
-    shapes.push_back({own});
+    shapes.push_back({room});
     for (;;) {
       count();
       if (!uses[z])
@@ -443,7 +454,7 @@ class Thin {
       bool here = false;
       for (; k < int(nodes.size()) && !here; ++k)
         nodes[k].reads([&](int v) { here |= v == z; });
-      if (!rewrite(k - 1, z, w, f, each))
+      if (!rewrite(k - 1, z, w, f, each, s.what))
         break;
     }
     nodes = before;
@@ -1256,6 +1267,10 @@ private:
         o.result = &numbers[i];
       o.factors = at(s.factors);
       o.half = (s.kind == FACTORS || s.factors != NONE) && halves[s.source.back().v];
+      if (const int from = s.kind == SHRINK || s.kind == FACTORS ? s.what : s.shrunk; from != NONE) {
+        o.point = whats[from].point;
+        o.beyond = whats[from].beyond;
+      }
       if (s.kind == SETTLE || s.kind == DIVERGE) {
         o.in[0] = at(s.beside);
         o.in[1] = cell[s.source[0].v];

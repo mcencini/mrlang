@@ -166,7 +166,7 @@ __global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
 }
 
 /// See Cpu::shrink.
-template <class W> __global__ void k_shrink_split(W w, cx *z, cx *u, real k, real t, Layout l) {
+template <class W> __global__ void k_shrink_split(W w, cx *z, cx *u, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   cx *const to = u ? u : z;
   EACH(i, n) {
@@ -180,7 +180,7 @@ template <class W> __global__ void k_shrink_split(W w, cx *z, cx *u, real k, rea
     const real c = t / fmax(sqrt(m), t);
     JOINT(o, l) {
       const cx a = to[at + o];
-      z[at + o] = (1 - k * c) * a;
+      z[at + o] = (1 - c) * a;
       if (u)
         u[at + o] = c * a;
     }
@@ -461,13 +461,8 @@ struct Cuda : Passes<Cuda> {
     k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l,
                                                                 ball);
   }
-  void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
-        w, w.z, w.u, ahead ? real(2) : real(1), real(t), l);
-  }
   template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
-    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, c(z), c(u), real(1),
-                                                                        real(t), l);
+    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, c(z), c(u), real(t), l);
   }
   template <class W, class F> void shrunk(W w, double t, const Layout &l, F f) {
     k_shrunk<F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
@@ -572,11 +567,6 @@ EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, vo
                                   void *stream) {
   Cuda v(scalars, stream);
   return checked(lanczos(v, *A, n, iters));
-}
-
-EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  return checked(admm(v, *f));
 }
 
 // out = in for arrays of four axes, with entries of so many bytes, where the fastest axis

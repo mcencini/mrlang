@@ -10,7 +10,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _each, _loops, _native, _solvers, _stream
+from mrlang import _each, _loops, _native, _solvers, _splits, _stream
 from mrlang._native import Pool, Program
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, cplx, matrix, rel
@@ -875,7 +875,7 @@ def test_admm_with_arrays_in_host_memory(device, name, warm):
         rhos = [0.5, 1.0, 2.0]
         args = A.N, b, priors, G, rhos, 5, inner, x0, 1.6, balance, False, seen_by
         with torch.no_grad(), _stream.reserve(b, 8):
-            x, u, _ = _native.admm(*args, apart=apart)
+            x, u, _ = _splits.admm(*args, apart=apart)
         return [x.cpu(), *(v.cpu() for v in u)]
 
     want = run(0)

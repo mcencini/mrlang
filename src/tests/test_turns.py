@@ -7,6 +7,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _fixed_point, _reading, _tape, _turns
+from test_algebra import rel
 from test_blocks import problem
 
 P = mr.priors
@@ -59,19 +60,19 @@ class Loops:
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("name", BLOCKS)
 def test_steps_in_one_loop(name, warm, monkeypatch):
-    monkeypatch.setenv("MRLANG_HALVES", "0")  # the same numbers, and all but the last
+    monkeypatch.setenv("MRLANG_HALVES", "0")  # the same numbers
     A, b = problem("cpu", (8, 10, 6))
     x0 = 0.1 * b if warm else None
     given = b.clone()
     net = mr.Unrolled(BLOCKS[name](A, (-3, -2, -1)), 9)
     loops = Loops(monkeypatch)
     got = net(A.N, b, x0)
-    # Which end with the last solve, or the last image.
-    less = name.startswith(("admm", "pridu"))
-    assert loops.found == [(9 - less, False)]
+    assert loops.found == [(9, False)]
     assert torch.equal(b, given) and (x0 is None or torch.equal(x0, 0.1 * given))
     loops.on = False
-    assert torch.equal(got, net(A.N, b, x0))
+    want = net(A.N, b, x0)
+    # Where the loop's ADMM forms its residual anew, only rounding differs.
+    assert rel(got, want) < 1e-6 if name.startswith("admm") else torch.equal(got, want)
 
 
 @pytest.mark.parametrize("name", ["ist", "admm", "admm, infimal", "pridu"])
@@ -82,7 +83,11 @@ def test_a_loop_ends_where_nothing_moves(name, monkeypatch):
     got, taken = model(A.N, b), model.iterations
     assert loops.found == [(taken, True)] and 5 < taken < 200
     loops.on = False
-    assert torch.equal(got, model(A.N, b)) and model.iterations == taken
+    want = model(A.N, b)
+    if name.startswith("admm"):  # the loop forms its residual anew now and then
+        assert rel(got, want) < 1e-5 and abs(model.iterations - taken) < 2
+    else:
+        assert torch.equal(got, want) and model.iterations == taken
 
 
 @pytest.mark.parametrize("learned", [False, True])

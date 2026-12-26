@@ -527,7 +527,7 @@ class ADMMBlock(ProximalBlock):
 
     measures = True
     _alone = False
-    #: Whether every step is described as one whose rho may be new, see ``_loops.admm``.
+    #: Whether every step is described as one whose rho may be new, see ``_splits.admm``.
     _varies = False
 
     def __init__(

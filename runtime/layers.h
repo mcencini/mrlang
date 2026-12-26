@@ -201,8 +201,17 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
   };
   // act(the directions, the strains) of c_0 z + c_1 w
   auto shared = [&](const Op &o, const double *by, void *w, auto act) {
-    const auto *c = static_cast<const real *>(buffers[o.factors]);
     const real both = real(by[0] + by[1]), less = real(by[0]);
+    if (o.point) {
+      const auto *c = static_cast<const cx *>(buffers[o.factors]);
+      const auto *p = static_cast<const cx *>(o.point), *q = static_cast<const cx *>(o.beyond);
+      return held_in(o, w, [&](auto all) {
+        using W = decltype(all);
+        act(Leaning<W>{all, c, o.size, o.split, both, less, p},
+            Leaning<W>{all + o.grid->rank * o.size, c + o.size, o.size, o.split, both, less, q});
+      });
+    }
+    const auto *c = static_cast<const real *>(buffers[o.factors]);
     held_in(o, w, [&](auto all) {
       using W = decltype(all);
       act(Shared<W>{all, c, o.size, o.split, both, less},
@@ -210,7 +219,7 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
                     less});
     });
   };
-  // The first image says what a half is a multiple of, as in `admm`.
+  // The first image says what a half is a multiple of.
   auto measure = [&](const Op &o) {
     if (!o.half || f.unit > 0)
       return;
@@ -249,7 +258,7 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
   };
   Op spare;             // an operation with fewer terms than the list has
   int64_t altered = -1; // which one
-  auto solves = [](int32_t kind) { return kind == SOLVE || kind == SETTLE || kind == SWEEP; };
+  auto solves = [](int32_t kind) { return kind == SOLVE || kind == SETTLE; };
   if (f.shares > 1)
     v.flush();
   for (int64_t i = 0; i < f.count; ++i) {
@@ -305,7 +314,18 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         summed(s, buffers, [&](auto s) { v.assign(s, out, o.size); });
       break;
     case SHRINK:
-      if (o.t > 0) {
+      if (o.point) {
+        cx *const z = static_cast<cx *>(out);
+        summed(Counted(o), buffers, [&](auto s) { v.assign(s, dual ? dual : out, o.size); });
+        if (dual)
+          v.combine(false, 1, dual, out, o.size);
+        const void *points[] = {o.point, o.beyond};
+        v.tangent(z, const_cast<void *>(points[0]), o.t, 0, *o.layout, -1);
+        if (o.second)
+          v.tangent(z + o.split, const_cast<void *>(points[1]), o.ratio * o.t, 0, *o.second, -1);
+        if (dual)
+          v.combine(true, -1, out, dual, o.size);
+      } else if (o.t > 0) {
         summed(Counted(o), buffers, [&](auto s) {
           if (o.rank > 0 && o.rank <= MAX_RANK)
             v.shaped(o.rank, o.shape);
@@ -381,6 +401,17 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       auto *c = static_cast<real *>(out);
       const int64_t each = (o.size + 1) / 2 * 2;
       const int64_t all = o.part ? o.terms * o.size : o.second ? 2 * each : o.size;
+      if (o.point) {
+        auto *f = static_cast<cx *>(out);
+        const auto *p = static_cast<const cx *>(o.point), *q = static_cast<const cx *>(o.beyond);
+        most = std::max(most, o.t);
+        held_in(o, buffers[o.in[0]], [&](auto w) {
+          v.leaning(w, p, o.t, *o.layout, Keep<cx>{f, o.part ? 0 : o.size});
+          if (o.second)
+            v.leaning(w + o.split, q, o.ratio * o.t, *o.second, Keep<cx>{f + o.size, o.size});
+        });
+        break;
+      }
       if (o.t <= 0) {
         v.zero(c, (all + 1) / 2);
         break;
@@ -438,7 +469,7 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       const bool first = !f.turns || o.when == AHEAD || ahead;
       const int64_t turn = first ? 0 : f.begin ? f.done + 1 : f.done;
       if (o.kind == STEP) {
-        if (prox(v, buffers, g, 0, o.out, o.t, turn, Hooks{}))
+        if (prox(v, buffers, g, o.out, o.t, turn))
           return -1;
       } else if (o.t > 0) {
         if (prox_back(v, buffers, g, out, buffers[o.in[0]], o.t, turn, slot(o.result)))
@@ -452,6 +483,10 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       Differences<V>{v, *o.grid, o.size}.drop(buffers[o.in[0]], out, o.part);
       break;
     case SWEEP:
+      if (ahead) { // the field stays where it is
+        v.zero(static_cast<cx *>(out), o.size * o.grid->rank);
+        break;
+      }
       Differences<V>{v, *o.grid, o.size}.sweep(out, o.part);
       break;
     default:

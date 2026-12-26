@@ -216,7 +216,7 @@ def admm(
     state = step.start(like)
     plans: dict = {}
     each = _changes(rhos, hogwild, iters)
-    rho, done, held = each[0] if each else rhos[0], 0, None
+    rho, done, held, drawn = each[0] if each else rhos[0], 0, None, None
     if not iters:
         return x.zero_() if not started else x, [], rho
 
@@ -281,9 +281,11 @@ def admm(
                 run.list.begin(0.0)
             how = arrays, count + (where < 2), where == 0, [called]
             seen = _shown(monitor, done, device)
-            held = run.solver(*how, functools.partial(launch, "admm"), seen)[:size]
+            held = run.solver(*how, functools.partial(launch, "admm"), seen, drawn)
+            held = held[:size]
             del arrays
             done += run.list.done()
+            drawn = drawn[0] if drawn else run.drawn(), done + 1
             rho = new
             over, factor = run.list.verdict()
             if factor != 1.0:

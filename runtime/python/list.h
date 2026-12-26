@@ -230,7 +230,7 @@ PyObject *step_near(Step &step, int what, mrlang::list::Shape image, mrlang::lis
   return none();
 }
 PyObject *step_shrinkage(Step &step, int what, Address first, Address second, int64_t split,
-                         double ratio) {
+                         double ratio, Address point, Address beyond) {
   if (PyErr_Occurred())
     return nullptr;
   auto &w = described(step, what);
@@ -238,6 +238,8 @@ PyObject *step_shrinkage(Step &step, int what, Address first, Address second, in
   w.second = static_cast<const mrlang_solvers::Layout *>(second.at);
   w.split = split;
   w.ratio = ratio;
+  w.point = point.at;
+  w.beyond = beyond.at;
   return none();
 }
 PyObject *step_system(Step &step, int what, int identities, std::vector<int> terms, double tol,
@@ -382,8 +384,8 @@ PyMethodDef step_methods[] = {
     python<step_key>("key", "key(): what was added, as bytes"),
     python<step_near>("near", "near(what, image, result, axes, plain, back, grid): a pass over "
                               "neighbours"),
-    python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
-                                        "layouts"),
+    python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio, point, beyond): "
+                                        "its layouts, and where it is the derivative of one"),
     python<step_system>("system", "system(what, identities, terms, tol, drop, iters, apart): "
                                   "of a solve"),
     python<step_real>("real", "real(what, real): of a solve whose solutions are real images, "

@@ -27,6 +27,7 @@ import dataclasses
 import math
 import threading
 import time
+import types
 import weakref
 from collections.abc import Sequence
 
@@ -76,6 +77,29 @@ class Halves:
         return bytes(self.first) + bytes(self.second) + rest
 
 
+class Slanted:
+    """The derivative of a shrinkage at a point, or of one in two parts (``Halves``),
+    as a shrinkage: ``priors.Tangent``."""
+
+    def __init__(self, parts: Sequence, shapes: Sequence) -> None:
+        layouts = [_native.layout(s, p.joint_axes) for p, s in zip(parts, shapes)]
+        self.first, self.second = (*layouts, None)[:2]
+        self.points = [p.point for p in parts]
+        self.known = None not in layouts and all(
+            tuple(p.shape) == tuple(s) and p.is_contiguous()
+            for p, s in zip(self.points, shapes)
+        )
+        self.split = math.prod(shapes[0]) if len(parts) > 1 else 0
+        #: A weight of zero has no ratio to it.
+        self.weight = max(parts[0].weight, 1e-30)
+        self.ratio = parts[-1].weight / self.weight
+
+    def __bytes__(self) -> bytes:
+        places = [(p.data_ptr(), self.ratio) for p in self.points]
+        layouts = [bytes(x) for x in (self.first, self.second) if x is not None]
+        return b"".join(layouts) + repr(places).encode()
+
+
 def compiled(prior, shape) -> tuple[int, object] | None:
     """The kind of a prior's proximal step in C++ and the layout of its
     magnitudes; None where PyTorch runs it."""
@@ -97,6 +121,14 @@ def compiled(prior, shape) -> tuple[int, object] | None:
             return None
         a, b = prior.alpha
         return SHRINK, Halves(*layouts, each[1][0], b / a)
+    if kind in (P.Tangent, P.Parts):
+        each = _native.pieces(prior, shape) or [(0, shape, prior)]
+        priors = [p for *_, p in each]
+        whole = sum(math.prod(part) for _, part, _ in each) == math.prod(shape)
+        if len(each) > 2 or not whole or any(type(p) is not P.Tangent for p in priors):
+            return None
+        found = Slanted(priors, [part for _, part, _ in each])
+        return (SHRINK, found) if found.known else None
     return None
 
 
@@ -157,8 +189,12 @@ def _alone(prior) -> bool:
 
 def _facts(prior, shape) -> tuple | None:
     """What tells such a step from others, or None: it is none."""
+    from . import priors as P
+
     if _alone(prior):
         return (id(prior), prior.randshift)
+    if type(prior) is P.Slope:
+        return (id(prior),)
     if (flat := _native.pieces(prior, shape)) is None:
         return None
     return _each_of(p for _, _, p in flat)
@@ -400,6 +436,14 @@ class Value:
         self.shape, self.tensor, self.at = tuple(shape), tensor, at
 
 
+def _made_shape(op, shape):
+    """The shape of what ``op`` makes of an array of ``shape``: a function keeps it,
+    unless it is the adjoint of an object that says otherwise."""
+    if isinstance(op, types.MethodType) and op.__name__ == "H":
+        return getattr(op.__self__, "ishape", shape)
+    return getattr(op, "oshape", shape)
+
+
 class Native:
     """The operations of a step, collected and then run in C++."""
 
@@ -435,7 +479,11 @@ class Native:
         return self.marks[mark]
 
     def _operator(self, op) -> int:
-        return self._what(op, NORMAL if op is self._normal else id(op))
+        if op is self._normal:
+            return self._what(op, NORMAL)
+        # A method is another object each time one asks for it.
+        method = isinstance(op, types.MethodType)
+        return self._what(op, op if method else id(op))
 
     def _add(self, kind, terms, shape, *, what=-1, t=ONE, part=0, dual=False) -> int:
         """One operation on numbered arrays: ``terms`` is what goes in, of each a
@@ -513,7 +561,7 @@ class Native:
             made = self._near(LIFT, op, op.oshape, [v], IMAGE)
             if made is not None:
                 return made
-        shape, source = getattr(op, "oshape", v.shape), [(*ONE, self._in(v))]
+        shape, source = _made_shape(op, v.shape), [(*ONE, self._in(v))]
         return self._made(self._add(RUN, source, shape, what=self._operator(op)), shape)
 
     def _near(self, kind, op: Strained | Gradient, shape, given, part):
@@ -579,7 +627,7 @@ class Native:
             what = self._what(None, CLAMP, prior)
             z = self._made(self._add(CLAMP, source, shape, what=what), shape)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
-        t = prior.weight * step
+        t = (layout if isinstance(layout, Slanted) else prior).weight * step
         t = self._scalar(t * prior.alpha[0] if isinstance(layout, Halves) else t)
         what = self._what(layout, bytes(layout), prior)
         z = self._add(SHRINK, source, shape, what=what, t=t, dual=dual)
@@ -748,7 +796,7 @@ class Turn(Native):
         z = self._made(at, shape)
         return z, self.sum((1.0, v), (-1.0, z)) if dual else None
 
-    #: Whether what is there for a change of rho waits for one, see ``_loops.admm``.
+    #: Whether what is there for a change of rho waits for one, see ``_splits.admm``.
     waits = False
 
     def pull(self, op, v):
@@ -1194,9 +1242,15 @@ class Plan:
                 self.whats.append(real)
         elif isinstance(what, Halves):
             first, second = map(ctypes.addressof, (what.first, what.second))
-            self.step.shrinkage(at, first, second, what.split, what.ratio)
+            rest = what.split, what.ratio, None, None
+            self.step.shrinkage(at, first, second, *rest)
+        elif isinstance(what, Slanted):
+            second = None if what.second is None else ctypes.addressof(what.second)
+            points = (*(p.data_ptr() for p in what.points), None)[:2]
+            rest = second, what.split, what.ratio, *points
+            self.step.shrinkage(at, ctypes.addressof(what.first), *rest)
         elif isinstance(what, _native.Layout):
-            self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0)
+            self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0, None, None)
         elif isinstance(what, Stepped):
             self.step.proximal(at, what.room, what.behind(self.device) or ())
         elif (
@@ -1322,7 +1376,7 @@ class _Cells(_native.Pool):
 
     def new(self, shape) -> int:
         if any(b.device.type != "meta" for b in self.buffers):
-            raise RuntimeError("GROWN WHILE RUNNING")
+            raise RuntimeError("a list has no memory for another array while it runs")
         return self.add(torch.empty(tuple(shape), dtype=self.dtype, device="meta"))
 
 
@@ -1531,15 +1585,19 @@ class Compiled:
     def system(self):
         return self._solve
 
-    def solver(self, given: dict, turns: int, skip: bool, priors, launch, monitor=None):
+    def solver(self, given: dict, turns: int, skip: bool, priors, launch, monitor=None, drawn=None):
         """Runs as a solver, of which ``self.list`` knows all but the arrays ``given``
         by place.  Its priors are applied ``turns`` times, but with ``skip`` for the
-        first.  The arrays of its inputs at the end."""
+        first.  The arrays of its inputs at the end.  ``drawn``: the random shifts of
+        the run that this one goes on from, by step, and how many are used."""
         pool = self.pool
         with self._arrays(given):
             pool.moves = len(self.cells)
-            for s in self._steps:
-                s.shuffle(turns, skip=skip)
+            for k, s in enumerate(self._steps):
+                if drawn is None:
+                    s.shuffle(turns, skip=skip)
+                else:
+                    s.follow(drawn[0][k], drawn[1])
             if monitor is not None:
                 shown = _native.WATCH(
                     lambda _context, i, at: pool.guard(lambda: monitor(i, pool.at(at)))
@@ -1554,6 +1612,10 @@ class Compiled:
                 if monitor is not None:
                     self.list.watch(None)
 
+    def drawn(self) -> list:
+        """The random shifts of its steps, for another ``solver``."""
+        return [s.drawn() for s in self._steps]
+
     @contextlib.contextmanager
     def _calls(self, priors):
         """Within, the steps that are not C++ are those of ``priors``."""
@@ -1567,14 +1629,22 @@ class Compiled:
                 what, unused, same = self._called[op]
                 prior = priors[min(turn, len(priors) - 1)][what]
                 x = None if near < 0 else pool.at(near)
-                if same < 0 or not _reads(prior):
+                held = pool.at(z)
+                if same < 0 or not _reads(prior) or held.device != self.device:
                     with pool.lent(unused):
-                        _native.called(prior, pool.at(z), t, x)
+                        at = None
+                        if held.device == self.device:
+                            pass
+                        elif getattr(prior, "from_host", False):
+                            _native._settle(self.device)
+                        else:
+                            at = held.to(self.device)
+                        _native.called(prior, held, t, x, at)
                     return
                 # A large one gives its memory to the prior, which has no need of it.
                 with pool.lent((*unused, z)), _native.starting(prior, x):
                     out = prior.prox(pool.at(same), t)
-                pool.at(z).copy_(out)
+                pool.at(z).data.copy_(out)  # as in ``called``
 
             return pool.guard(call)
 

@@ -9,7 +9,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _loops, _native, _solvers
+from mrlang import _loops, _native, _solvers, _splits
 from mrlang._runtime import solver_library
 from test_algebra import rel
 from test_native_solvers import in_python
@@ -107,7 +107,7 @@ def cards(tmp_path_factory):
         lib = card_on_host.library("solvers", out, f"-DMRLANG_REAL={real}")
         room = torch.empty(lib.mrlang_cuda_solver_scalars(), dtype=torch.float64)
         made[wide] = types.SimpleNamespace()
-        for name in ("admm", "layer", "halve", "unhalve"):
+        for name in ("layer", "halve", "unhalve"):
             fn = getattr(lib, f"mrlang_cuda_{name}")
             same = getattr(solver_library("cpu", wide), f"mrlang_cpu_{name}")
             fn.restype = same.restype
@@ -181,7 +181,7 @@ def test_the_duals_come_out():
     for hogwild in (False, True):
         rest = *given, balance, hogwild, None
         G = [p.transform(b.shape) for p in priors]
-        x, u, rho = _native.admm(lambda v: d * v, b, priors, G, *rest)
+        x, u, rho = _splits.admm(lambda v: d * v, b, priors, G, *rest)
         G = [p.transform(b.shape) for p in plain]
         y, w, sigma = _solvers._admm(lambda v: d * v, b, plain, G, *rest)
         assert rel(x, y) < 1e-12
@@ -277,7 +277,7 @@ def test_the_derivative_of_a_shrinkage(dtype, where, cards, monkeypatch):
             with monkeypatch.context() as m:
                 if where == "card":
                     m.setattr(_native, "solver_library", lambda _, w=False: cards[w])
-                x, u, _ = _native.admm(
+                x, u, _ = _splits.admm(
                     lambda v: d * v, b, [prior], [g], *rest, False, None
                 )
             y, w, _ = _solvers._admm(
