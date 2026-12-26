@@ -72,6 +72,14 @@ def _count_afresh(device: torch.device) -> None:
 #: where they are known to be faster.
 _TIMED = 0.2
 
+#: ``MOST`` in patches.h.
+_MOST = 16
+
+#: What patches and their gradient take of a card, by the arrays that are read from the
+#: network: PyTorch's blocks and cuDNN's work space come on top (A40, 16 patches of 32^3
+#: through a DRUNet: 1.8 GB of arrays, 2.4 of the card).
+_TAKEN = 4 / 3
+
 
 def _room(device: torch.device) -> int:
     """Bytes that a pass may take for speed alone (``room`` in patches.h)."""
@@ -1170,10 +1178,18 @@ class _Job:
         if asked:
             return extension().recorded(asked, limit, first, more, 0, 0)
 
+        spare = None
+        if owner.device.type == "cuda":
+            spare = int(_stream.spare(owner.device) / _TAKEN)
+            # Before fewer go together than ever do, what solves keep goes.
+            if spare < first + (min(limit, _MOST) - 1) * more:
+                if _runtime.release_scratch(owner.device):
+                    spare = int(_stream.spare(owner.device) / _TAKEN)
+
         def fit(limit: int, room: int) -> int:  # the first has to run anyway
             budget = _stream.budget(owner.device)
-            if owner.device.type == "cuda":  # and takes of what there is to spare
-                room = max(min(room, _stream.spare(owner.device) - first), 0)
+            if spare is not None:  # and takes of what there is to spare
+                room = max(min(room, spare - first), 0)
             return extension().recorded(0, limit, first, more, first + room, budget)
 
         found = fit(limit, _room(owner.device))
