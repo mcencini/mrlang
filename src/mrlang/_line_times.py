@@ -7,15 +7,21 @@ coil and a place along the readout
     s[z, j] = sum_y exp(2 pi i f[z, y] t_j) exp(-2 pi i k_j y / n) m[z, y] x[z, y]
 
 is one small matrix, lines by phase encodes, the same for all coils.  It is applied
-as it stands, by the matrix products of PyTorch, without time segments and their
-error.  In ``A^H A`` the transforms along the readout cancel, so a solve does all its
-iterations for a few places along it, and then for the next (``_places``): the
-matrices are made once and never held for the whole volume.
+exactly, without time segments and their error, in one of three ways:
 
-``A^H A``, 12 coils, 4 cores, ms and MiB: 5 x 136 x 156 with 59 lines 17 and 14, 40 x
-270 x 310 with 68 lines 494 and 116; an iteration of conjugate gradients 7 and 202 ms.
-Time segments of whole transforms took 746 ms at 5 x 136 x 156, 15 of them folded as
-in ``_lattice._Bands`` some 65.
+- the echoes of a shot follow each other evenly, as they nearly always do: one compiled
+  kernel makes the matrix as it goes (``_Train``), by its sums on a card and by a
+  transform along the train on a processor;
+- else, on a processor, from two tables where blocks of lines are alike (``_Tables``);
+- else by the matrix products of PyTorch.
+
+In ``A^H A`` the transforms along the readout cancel, so a solve on a processor does all
+its iterations for a few places along it, and then for the next (``_places``): nothing
+is held for the whole volume.
+
+``A^H A``, 12 coils, 4 cores, ms by a train and by tables: 4 x 240 x 240 with 70 lines 4
+and 48, 32 x 432 x 496 with 82 lines 100 to 130 and 980 to 1200.  Time segments of whole
+transforms took 746 ms at 5 x 136 x 156.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ from ._linop import (
     Matrices,
     Mix,
     Multiply,
+    RealPairs,
     _once,
     as_given,
 )
@@ -102,15 +109,26 @@ def _period(times: torch.Tensor, lines: torch.Tensor) -> int | None:
 
 #: Half of the lines in a run of ``Echoes``, and the runs that a block of a card holds.
 HALF, RUNS = 4, 48
+#: The lines of a shot that a processor's kernel has a grid for (common/echoes.h).
+LONGEST = 890
+#: How a processor applies ``A^H A``, by name, for comparisons: "train" (``_Train``) or
+#: "tables" (``_Tables``); None as is thought best.
+WAY = None
 
 
-def _train(times, lines, kz, size, around: int, ny: int):
+def _train(times, lines, kz, size, around: int, ny: int, whole: bool = False):
     """``(runs, weights, steps, slots, kz)`` for ``Echoes``, of lines ``lines`` at
     ``times`` and ``kz``, known but for multiples of ``around``, with weights ``size``.
     ``slots`` are the places of the lines among those of all runs, ``kz`` is what the
-    runs take it for there.  None where the echoes of a shot do not follow each other
-    evenly."""
+    runs take it for there.  A run has ``2 HALF`` lines, or is a ``whole`` shot.  None
+    where the echoes of a shot do not follow each other evenly."""
     near = 1e-7 * float(times.abs().max())
+
+    def mean(v):
+        """Of numbers that are the same but for multiples of ``around``."""
+        off = v - v[0]
+        return float(v[0] + (off - around * (off / around).round()).mean())
+
     for shots in range(1, min(16, len(lines) - 1) + 1):
         a, b, c = (v[shots:] - v[:-shots] for v in (lines, times, kz))
         turns = (c - c[0]) / around
@@ -120,23 +138,39 @@ def _train(times, lines, kz, size, around: int, ny: int):
                 break
     else:
         return None
-    line, time, part = float(a[0]), float(b[0]), float(c[0])
-    runs, weights, odd = [], [], 2 * HALF - 1
+    # The mean step: one difference is off by the rounding of two times, which counts
+    # as often as there are lines to the end of a run.
+    line, time, part = float(a[0]), float(b.mean()), mean(c)
+    long = -(-len(lines) // shots) if whole else 2 * HALF
+    runs, weights, odd = [], [], long - 1
     slots, taken = torch.empty(len(lines), dtype=torch.long), kz.clone()
     for shot in range(shots):
-        for i in range(shot, len(lines), 2 * HALF * shots):
-            some = size[i::shots][: 2 * HALF]
-            first = 2 * HALF * len(runs)
+        for i in range(shot, len(lines), long * shots):
+            some = size[i::shots][:long]
+            first = long * len(runs)
             along = torch.arange(len(some))
-            slots[i::shots][: 2 * HALF] = first + along
-            taken[i::shots][: 2 * HALF] = kz[i] + part * along
-            weights.append(torch.nn.functional.pad(some, (0, 2 * HALF - len(some))))
-            ky, z = 2 * (float(lines[i]) - ny // 2) + odd * line, 2 * float(kz[i])
-            runs.append((float(times[i]) + odd / 2 * time, ky, z + odd * part))
-    if len(runs) > RUNS:
+            slots[i::shots][:long] = first + along
+            begin = mean(kz[i::shots][:long] - part * along)
+            taken[i::shots][:long] = begin + part * along
+            weights.append(torch.nn.functional.pad(some, (0, long - len(some))))
+            middle = (times[i::shots][:long] - time * along).mean() + odd / 2 * time
+            ky, z = 2 * (float(lines[i]) - ny // 2) + odd * line, 2 * begin
+            runs.append((float(middle), ky, z + odd * part))
+    if len(runs) > RUNS or (whole and long > LONGEST):
         return None
     steps = torch.tensor([time / 2, line, part])
     return torch.tensor(runs), torch.stack(weights).float(), steps, slots, taken
+
+
+def _shared(parts: int) -> int:
+    """How many registers of places at a time give every thread as much to do, or
+    nearly, where each comes in so many parts."""
+    threads = torch.get_num_threads()
+    return next(
+        n
+        for n in range(1, threads + 1)
+        if parts * n / threads >= 0.9 * -(-parts * n // threads)
+    )
 
 
 class Lines:
@@ -196,13 +230,17 @@ class Lines:
         return count, phases.to(self.device, torch.complex64)
 
     def in_one(self) -> _Train | None:
-        """``A``, ``A^H`` and ``A^H A`` as one launch each on a card, where the lines
-        are an echo train and the kernels are installed."""
+        """``A``, ``A^H`` and ``A^H A`` as one kernel each, where the lines are an echo
+        train and the kernels are installed."""
         if self._normal is None:
-            self._normal = (self._as_train(),) if self.device.type == "cuda" else ()
-        return self._normal[0] if self._normal else None
+            tables = self.device.type == "cpu" and WAY == "tables"
+            self._normal = (None if tables else self._as_train(),)
+        return self._normal[0]
 
-    def _as_train(self) -> _Train | None:
+    def _as_train(self, whole: bool | None = None) -> _Train | None:
+        """``whole``: in whole shots, as a processor's kernels take them, or in runs."""
+        if whole is None:
+            whole = self.device.type == "cpu"
         w = self.weights.cpu().to(torch.complex128)
         size, folds = w.abs().amax(0), self.nz
         if self.added:
@@ -234,11 +272,12 @@ class Lines:
             kz = (w != 0).int().argmax(0).double() - self.nz // 2
             size = size * folds**-0.5
         times, lines = self.times.cpu().double(), self.lines.cpu().double()
-        made = _train(times, lines, kz, size * self.ny**-0.5, folds, self.ny)
+        each = size * self.ny**-0.5
+        made = _train(times, lines, kz, each, folds, self.ny, whole)
         if made is None:
             return None
         *made, slots, kz = (v.to(self.device) for v in made)
-        made = _Train(self, made, folds, slots)
+        made = _Train(self, made, folds, slots, whole)
         if self.added:
             turn = w[self.nz // 2]
             made.turn = (turn / size).to(torch.complex64)[None, :, None].to(self.device)
@@ -357,17 +396,23 @@ def by_tables(one, maps, block) -> LinearOperator:
 class Echoes(LinearOperator):
     """The lines of an echo train for every coil and place along the readout, from the
     phase of each voxel as it goes on from line to line (``mri.echoes``):
-    ``(coils, z, y, x)`` to ``(coils, z that are left, runs, lines of a run, x)``."""
+    ``(coils, z, y, x)`` to ``(coils, z that are left, runs, lines of a run, x)``.
+    ``whole``: a run is a whole shot, as a processor takes them."""
 
-    def __init__(self, field, runs, weights, steps, folds: int, coils: int) -> None:
-        self.given = field, runs, weights, steps
+    def __init__(
+        self, field, runs, weights, steps, folds: int, coils: int, whole: bool = False
+    ) -> None:
+        # A kernel reads them as they lie: a map alike in all slices has to be there
+        # for each.
+        self.given = tuple(t.contiguous() for t in (field, runs, weights, steps))
+        self.whole = whole
         self.folds = folds
         nz, ny, nx = field.shape
         self.ishape = coils, nz, ny, nx
         self.oshape = coils, nz // folds, *weights.shape, nx
 
     def _emit(self, e) -> str:
-        size = self.given[2].shape[1]
+        size = "?" if self.whole else self.given[2].shape[1]
         types = "?x?x?", "?x3", f"?x{size}", "3"
         types = [f"tensor<{t}xf32>" for t in types]
         names = [e.weight(w, t) for w, t in zip(self.given, types, strict=True)]
@@ -377,9 +422,12 @@ class Echoes(LinearOperator):
         )
 
 
-def echoes_normal(maps, field, runs, weights, steps, folds: int) -> LinearOperator:
-    """``A^H A`` by ``Echoes``: one launch on a card (LowerEchoes.cpp)."""
-    E = Echoes(field, runs, weights, steps, folds, len(maps))
+def echoes_normal(
+    maps, field, runs, weights, steps, folds: int, whole: bool = False
+) -> LinearOperator:
+    """``A^H A`` by ``Echoes``: one launch on a card (LowerEchoes.cpp), and one pass
+    over the image on a processor, with ``whole`` shots (LowerTrains.cpp)."""
+    E = Echoes(field, runs, weights, steps, folds, len(maps), whole)
     C = Coils(maps, field.shape)
     return C.H @ E.H @ E @ C
 
@@ -390,16 +438,19 @@ class _Train:
 
     turn = partitions = None
 
-    def __init__(self, own: Lines, given, folds: int, slots: torch.Tensor) -> None:
+    def __init__(
+        self, own: Lines, given, folds: int, slots: torch.Tensor, whole: bool
+    ) -> None:
         self.folds, self.slots, self.count = folds, slots, own.nz // folds
-        self.normal = echoes_normal(own.maps, own.field, *given, folds)
+        self.given, self.whole = given, whole
+        self.normal = echoes_normal(own.maps, own.field, *given, folds, self.whole)
         back, turned, E, C = self.normal._factors()
         self.there, self.back = E @ C, back @ turned
         for A in (self.normal, self.there, self.back):
             A._whole = (
                 True  # a kernel walks the coils itself, with none of their volumes
             )
-        self.lines = own.lines
+        self.lines, self.ny = own.lines, own.ny
         shape = self.count, len(slots), own.nx
         self.F = FFT(shape, axes=(2,))
         if self.count > 1:
@@ -433,11 +484,20 @@ class _Train:
                 some.mul_(self.phase)
             into[at] = some if self.turn is None else some * self.turn
 
-    def to_image(self, x: torch.Tensor, got: torch.Tensor) -> None:
-        """What the adjoint makes of samples, to an image."""
+    def rows(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The acquired lines of a coil among those of its grid, in order, and where in
+        that list what the transform gives has its own: for ``to_image(place=)``."""
+        z, line = self._at()
+        rows = line if self.partitions is None else z * self.ny + line
+        rows, place = rows.view(self.count, -1).flatten().sort()
+        return rows, torch.argsort(place).view(self.count, -1)
+
+    def to_image(self, x: torch.Tensor, got: torch.Tensor, place=None) -> None:
+        """What the adjoint makes of samples, to an image; ``place``: of the acquired
+        lines alone, as ``rows`` has them."""
         from ._apply import _run
 
-        at = self._at()
+        at = self._at() if place is None else place
         v = x.new_zeros(self.back.ishape)
         for coil, into in zip(x, v, strict=True):
             some = coil[at]
@@ -679,6 +739,20 @@ class LineTimes(LinearOperator):
             self._frame(some, y, maps_of)
         return got.to(x.device) if out is None else out.copy_(got)
 
+    def from_lines(self) -> tuple[LinearOperator, torch.Tensor] | None:
+        """The adjoint from the acquired lines alone, ``(coils, lines, x)``, and their
+        rows on the grid (``_lattice.from_lines``); None where the grid is needed."""
+        own = self.own
+        single = self.oshape == (own.nz, own.ny, own.nx)[-len(self.oshape) :]
+        train = own.in_one() if self.adjoint and single and own.live is None else None
+        if train is None:
+            return None
+        rows, place = train.rows()
+        parts = 1 if own.added else own.nz
+        coils = torch.arange(own.coils, device=rows.device)[:, None]
+        listed = (rows + coils * parts * own.ny).flatten().cpu()
+        return _FromLines(self, train, place), listed
+
     def _frame(self, x: torch.Tensor, got: torch.Tensor, maps_of) -> None:
         """One image of a series, to ``got``, which holds zeros."""
         own = self.own
@@ -730,6 +804,25 @@ class LineTimes(LinearOperator):
         return f"LineTimes{'.H' if self.adjoint else ''}"
 
 
+class _FromLines(LinearOperator):
+    """``A^H`` of an echo train on the acquired lines alone, ``(coils, lines, x)``."""
+
+    _native = True
+
+    def __init__(self, back: LineTimes, train: _Train, place: torch.Tensor) -> None:
+        self.train, self.place, self.image = train, place, back.own.field.shape
+        self.ishape = back.own.coils, place.numel(), back.own.nx
+        self.oshape = back.oshape
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        got = x.new_empty(self.oshape) if out is None else out
+        self.train.to_image(x, got.view(self.image), self.place)
+        return got
+
+    def _name(self) -> str:
+        return "LineTimes.H of the acquired lines"
+
+
 class LineTimesNormal(LinearOperator):
     """``A^H A``, a few places along the readout at a time."""
 
@@ -739,11 +832,22 @@ class LineTimesNormal(LinearOperator):
         self.own, self.ishape, self.oshape = own, tuple(ishape), tuple(ishape)
         if own.live is not None:
             self._live = own.live
-        if self.ishape == tuple(own.maps.shape[1:]) and own.in_one() is None:
+        one = self.ishape == tuple(own.maps.shape[1:])
+        if one and (own.in_one() is None or own.device.type == "cpu"):
             self._apart = Apart(own, self.ishape)
 
     def _reversed(self) -> LinearOperator:
         return self
+
+    def on_pairs(self, R: RealPairs) -> LinearOperator | None:
+        """``R.H @ self @ R`` in one launch, for ``_real.halved``."""
+        train = self.own.in_one() if self.own.live is None else None
+        if train is None or R.oshape != train.normal.ishape:
+            return None
+        made = R.H @ train.normal @ R
+        made._whole = True
+        known = _runtime.jit_enabled() or _runtime.has_kernel(made, self.own.device)[0]
+        return made if known else None
 
     def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
         return _applied(self, x)
@@ -832,6 +936,35 @@ class _Few(LinearOperator):
         return "LineTimes.H @ LineTimes"
 
 
+class _FewTrain(LinearOperator):
+    """``A^H A`` on the places of ``maps`` ``(coils, z, y, places)`` and ``field``, by
+    the kernel of ``_Train``: the solver has the places in front."""
+
+    _native = True
+
+    def __init__(self, train: _Train, maps: torch.Tensor, field: torch.Tensor) -> None:
+        nz, ny, places = field.shape
+        self.normal = echoes_normal(maps, field, *train.given, train.folds, train.whole)
+        self.normal._whole = True
+        self.ishape = self.oshape = (places, nz, ny)
+        self.x, self.y = (
+            torch.empty(self.normal.ishape, dtype=maps.dtype) for _ in "xy"
+        )
+
+    def _reversed(self) -> LinearOperator:
+        return self
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        from ._apply import _run
+
+        self.x.copy_(x.permute(1, 2, 0))
+        got = _run(self.normal, self.x, self.y).permute(2, 0, 1)
+        return got.contiguous() if out is None else out.copy_(got)
+
+    def _name(self) -> str:
+        return "LineTimes.H @ LineTimes"
+
+
 class Apart:
     """The normal operator as ``_layout.Flat`` has one, for ``_places``: a solve does
     its iterations for a few places along the readout, and then for the next."""
@@ -846,13 +979,29 @@ class Apart:
     def __init__(self, own: Lines, shape) -> None:
         self.own, self.shape, self.coils = own, tuple(shape), own.coils
         self.image = (own.nx, own.nz, own.ny)
+        self.train = own.in_one()
         self.between, self.at_once = own.times, own.at_once
+        if self.train is not None:
+            self.at_once = min(own.nx, PLACES * _shared(self.train.count))
 
     def room(self, places: int, device) -> tuple:
-        return self.own.room(places, device)
+        own = self.own
+        if self.train is None:
+            return own.room(places, device)
+        shape = own.nz, own.ny, places
+        return torch.empty((own.coils, *shape), dtype=torch.complex64), torch.empty(
+            shape
+        )
 
     def fill(self, room: tuple, first: int, phase=None) -> None:
         maps, G = room
+        if self.train is not None:
+            places = maps.shape[-1]
+            G.copy_(self.own.field.narrow(-1, first, places))
+            maps.copy_(self.own.maps.narrow(-1, first, places))
+            if phase is not None:
+                maps.mul_(phase.reshape(self.shape).narrow(-1, first, places))
+            return
         self.own.bring(first, maps)
         self.own.matrices(first, len(maps), G)
         if phase is not None:
@@ -860,7 +1009,52 @@ class Apart:
             maps.mul_(some.permute(2, 0, 1)[:, :, None].to(maps.device))
 
     def around(self, room: tuple, _) -> LinearOperator:
+        if self.train is not None:
+            return _FewTrain(self.train, *room)
         return _Few(self.own, *room)
+
+
+def _slices_apart(factors, oshape) -> list:
+    """``factors`` of an encoding of sets of maps ``(sets, y, x)`` that adds the coil
+    images up before the transform, so written that it adds the samples, all sets with
+    the same weight: each has a phase of its own once there is a field map."""
+    *masks, F, M = factors
+    shape = M.ishape
+    plain = M.weights.dim() == 4 and M.axis == 0 and not M.packed
+    if not plain or len(shape) != 3 or type(F) is not FFT or not F.centered:
+        return factors
+    if getattr(M, "_live", None) is not None or F._forward is not None:
+        return factors
+    if tuple(M.weights.shape[1:]) != shape or tuple(F.axes) != (1, 2):
+        return factors
+    if not all(isinstance(f, Multiply) and f.ishape == oshape for f in masks):
+        return factors
+    C = Coils(M.weights, shape)
+    ones = torch.ones((), dtype=torch.complex64, device=M.weights.device)
+    row = Mix(ones.expand(1, *shape), C.oshape, axis=1)
+    apart = []
+    for f in masks:
+        w = as_given(f)
+        apart.append(Multiply(w.unsqueeze(1) if w.dim() == 3 else w, row.oshape))
+    return [*apart, row, FFT(C.oshape, axes=(2, 3)), C]
+
+
+def _own_phases(w: torch.Tensor) -> torch.Tensor | None:
+    """The phase that each slice has on every line, such as that of its band in the
+    pulse, where the phases of ``w`` ``(slices, lines)`` go on evenly from slice to
+    slice but for it; None where there is none."""
+    if len(w) < 3 or bool((w == 0).any()):
+        return None  # two slices always go on evenly
+    v = w.cpu().to(torch.complex128)
+    steps = v[1:] * v[:-1].conj()
+    steps = steps / steps.abs() * (steps[0] / steps[0].abs()).conj()
+    more = steps.mean(1, keepdim=True)
+    if float((steps - more).abs().max()) > 1e-5:
+        return None
+    own = torch.nn.functional.pad(more.angle().flatten().cumsum(0), (1, 0))
+    if float(own.abs().max()) < 1e-5:
+        return None
+    return torch.polar(torch.ones_like(own), own).to(w.device, torch.complex64)
 
 
 def with_line_times(encoding, field, times) -> LinearOperator | None:
@@ -870,7 +1064,11 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
     factors = list(encoding._factors())
     if len(factors) > 1 and getattr(factors[0], "_view", False):
         factors = factors[1:]
-    if type(factors[-1]) is not Coils or not 2 <= len(factors) <= 4:
+    if not 2 <= len(factors) <= 4:
+        return None
+    if type(factors[-1]) is Mix:
+        factors = _slices_apart(factors, encoding.oshape)
+    if type(factors[-1]) is not Coils:
         return None
     *before, F, C = factors
     if type(F) is not FFT or not F.centered or F._forward is not None or C.pairs:
@@ -933,6 +1131,11 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
     lines = (weights != 0).any(0).nonzero().flatten()
     if not len(lines):
         return None
+    weights, live = weights[:, lines], getattr(C, "_live", None)
+    if row and live is None:
+        own = _own_phases(weights)
+        if own is not None:
+            weights, maps = weights * own.conj()[:, None], maps * own[:, None, None]
     field = torch.broadcast_to(torch.as_tensor(field), (*frames, *shape))
     if frames:
         if bool((field != field[:1]).any()):
@@ -943,9 +1146,9 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
         field.to(maps.device, torch.float32).reshape(nz, ny, nx),
         times.to(maps.device, torch.float32)[lines],
         lines,
-        weights[:, lines],
+        weights,
         bool(row),
-        getattr(C, "_live", None),
+        live,
     )
     return LineTimes(own, C.ishape, encoding.oshape)
 

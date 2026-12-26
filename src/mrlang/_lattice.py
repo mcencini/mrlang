@@ -598,6 +598,7 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
             made = (
                 _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
+                or _layout.one_way(op, device)
                 or _shortened(op, device)
                 or _layout.columns(op, device)
                 or _layout.outermost(op, device)
@@ -819,6 +820,59 @@ def _on_lines(op: LinearOperator) -> LinearOperator | None:
         if used is not None and not bool(used.all()):
             out[i], changed = f._on_lines(used), True
     return _Compose(out) if changed else None
+
+
+#: A frame is read by its lines where they are at most this part of the grid.
+_FEW = 3 / 4
+
+
+def from_lines(
+    op: LinearOperator, device
+) -> tuple[LinearOperator, torch.Tensor] | None:
+    """``op`` from the lines alone of its input that it does not multiply by zero,
+    ``(*batch, lines, x)``, and which rows of the grid, all axes but the last in
+    one, those are.  None where they are most of it, or where the grid would still be
+    made of them: only short transforms read a list of lines as it is."""
+    key = "from lines", device
+    if key not in op._kept:
+        with torch.device("cpu"):
+            op._kept[key] = _from_lines(op, device)
+    return op._kept[key]
+
+
+def _from_lines(op, device) -> tuple[LinearOperator, torch.Tensor] | None:
+    shape = op.ishape
+    first = next((f for f in op._factors()[::-1] if not isinstance(f, Reshape)), None)
+    if first is None or len(shape) < 2 or first.ishape[-1:] != shape[-1:]:
+        return None
+    if math.prod(first.ishape) != math.prod(shape):
+        return None
+    own = getattr(first, "from_lines", None)  # an echo train with a field map
+    if own is not None:
+        found = own()
+        if found is None or len(found[1]) > _FEW * math.prod(shape[:-1]):
+            return None
+        factors = op._factors()
+        rest = factors[: next(i for i, f in enumerate(factors) if f is first)]
+        return (_Compose([*rest, found[0]]) if rest else found[0]), found[1]
+    on = _used(first, True)
+    if on is None:
+        return None
+    on = on.reshape(shape[:-1])
+    if not 0 < int(on.sum()) <= _FEW * on.numel():
+        return None
+    for d in range(1, min(2, on.dim()) + 1):  # the grid's axes that lines are along
+        one = on[(0,) * (on.dim() - d)]
+        if not bool((on == one).all()):
+            continue
+        lines = Sampled(one.nonzero().to(device), shape, ndim=d + 1)
+        few = op @ lines.H
+        ran = stand_in(few, device)
+        if ran is not few and not any(
+            type(_plainly(f)) is Sampled for f in ran._factors()
+        ):
+            return few, on.reshape(-1).nonzero().reshape(-1)
+    return None
 
 
 def _together(factors: list, device, copy: bool = False) -> list:

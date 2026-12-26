@@ -21,6 +21,9 @@
 //     It copies tiles of the image times the maps into shared memory,
 //     all threads wait for the card's memory together, and it adds up there what the
 //     threads give for the image.
+//   - An image that is real but for a known phase comes and goes as one number a voxel
+//     (`mri.pairs`): the phase is a factor as the tiles are copied, and as they are
+//     added up.
 //
 //===----------------------------------------------------------------------===//
 
@@ -196,6 +199,18 @@ struct Echoes {
       // Beyond an end the last entry is read again and zeros taken: no branch, which
       // would wait for the entry.
       auto inside = [&](Value i, Value end) { return least(i, sub(end, one)); };
+      const Value scale = op.getScale(), even = index(2);
+      auto voxel = [&](Value z, Value y, Value x) -> Pair {
+        if (!op.getPairs())
+          return parts(number(image, {z, y, x}));
+        Pair v = parts(number(image, {z, y, div(x, even)}));
+        Value first = b.create<arith::CmpIOp>(arith::CmpIPredicate::eq, rem(x, even), zero);
+        Value real = m.select(first, v.re, v.im);
+        if (!scale)
+          return {real, m.cst(0)};
+        Pair s = parts(number(scale, {z, y, x}));
+        return {m.mul(s.re, real), m.mul(s.im, real)};
+      };
       auto tile = [&](Value z, Value top, bool to) {
         loop(me, held, threads, [&](Value i) {
           Value at = add(left, rem(i, index(places))), j = div(i, index(places));
@@ -204,7 +219,7 @@ struct Echoes {
           Value ay = inside(y, ny), ax = inside(at, nx);
           Pair v = parts(number(maps, {inside(c, coils), z, ay, ax}));
           if (to)
-            v = product(v, parts(number(image, {z, ay, ax})));
+            v = product(v, voxel(z, ay, ax));
           put({m.select(good, v.re, m.cst(0)), m.select(good, v.im, m.cst(0))}, data, i);
         });
         loop(me, index(TILE * places), threads, [&](Value i) {
@@ -352,15 +367,33 @@ struct Echoes {
               put(all, gives, add(mul(add(mul(p, units), u), places), x));
             });
             b.create<gpu::BarrierOp>();
-            loop(me, index(PART * places), threads, [&](Value i) {
-              Value p = div(i, index(places)), along = rem(i, index(places));
-              Value y = add(add(top, some), p), at = add(left, along);
+            const int64_t near = op.getPairs() ? 2 : 1; // places of a number
+            loop(me, index(PART * places / near), threads, [&](Value i) {
+              Value p = div(i, index(places / near)), along = rem(i, index(places / near));
+              Value y = add(add(top, some), p), at = add(div(left, index(near)), along);
+              const Value end = div(nx, index(near));
               SmallVector<Value> none(2, m.cst(0));
-              auto all = loop(zero, units, one, none, [&](Value k, ValueRange so) {
-                Pair v = pair(gives, add(mul(add(mul(p, units), k), places), along));
-                return SmallVector<Value>{m.add(so[0], v.re), m.add(so[1], v.im)};
-              });
-              auto only = b.create<scf::IfOp>(both(below(y, ny), below(at, nx)), false);
+              auto sum = [&](Value along) {
+                return loop(zero, units, one, none, [&](Value k, ValueRange so) {
+                  Pair v = pair(gives, add(mul(add(mul(p, units), k), places), along));
+                  return SmallVector<Value>{m.add(so[0], v.re), m.add(so[1], v.im)};
+                });
+              };
+              SmallVector<Value> all;
+              if (near == 1) {
+                all = sum(along);
+              } else {
+                for (int64_t odd = 0; odd < 2; ++odd) {
+                  auto v = sum(add(mul(along, near), index(odd)));
+                  if (scale) {
+                    Value x = inside(add(mul(at, near), index(odd)), nx);
+                    Pair s = parts(number(scale, {z, inside(y, ny), x}));
+                    v[0] = m.mad(s.re, v[0], m.mul(s.im, v[1]));
+                  }
+                  all.push_back(v[0]);
+                }
+              }
+              auto only = b.create<scf::IfOp>(both(below(y, ny), below(at, end)), false);
               OpBuilder::InsertionGuard guard(b);
               b.setInsertionPointToStart(only.thenBlock());
               // What the coils before these gave is there already.
@@ -407,6 +440,10 @@ struct LowerEchoesPass : PassWrapper<LowerEchoesPass, OperationPass<func::FuncOp
     getOperation().walk([&](EchoesKernelBufferOp op) { found.push_back(op); });
     for (EchoesKernelBufferOp op : found) {
       auto run = cast<MemRefType>(op.getWeights().getType());
+      if (run.isDynamicDim(1)) {
+        op.emitError("a card takes echo trains in runs of a static number of lines");
+        return signalPassFailure();
+      }
       Echoes{ImplicitLocOpBuilder(op.getLoc(), op), op, coils, places,
              run.getDimSize(1) / 2, registers}
           .run();

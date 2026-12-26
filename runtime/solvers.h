@@ -886,12 +886,13 @@ struct Split {
   int32_t kept, field; // with a grid: room for the factors of Shorter or
   int64_t each;        // Leaning, and how far apart those of the directions are
   Prox *second;        // null without a field, in buffer `field`
-  int64_t half;        // one array, in half precision: see halves.h
+  int32_t half;        // one array, in half precision: see halves.h
+  int32_t pairs;       // an entry is two real numbers, each shrunk by itself (one array only)
 };
 
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
 template <class V, class W, class O>
-void blend(V &v, const Prox &g, double t, const Blend<W, O> &b) {
+void blend(V &v, const Prox &g, double t, const Blend<W, O> &b, bool pairs = false) {
   if (g.kind == PROX_CLAMP)
     v.run(Blended<true, W, O>{b, 0}, g.size, {}, {}, false);
   else if (g.kind == PROX_SCALE || t <= 0)
@@ -903,7 +904,10 @@ void blend(V &v, const Prox &g, double t, const Blend<W, O> &b) {
   else {
     if (g.rank <= MAX_RANK && g.shape[0] > 0)
       v.shaped(g.rank, g.shape); // for the very next one, which takes it
-    v.shrunk(b.w, t, g.layout, Shrunk<W, O>{b});
+    if (pairs)
+      v.shrunk_pairs(b.w, t, g.layout, Shrunk<W, O>{b});
+    else
+      v.shrunk(b.w, t, g.layout, Shrunk<W, O>{b});
   }
 }
 
@@ -989,7 +993,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
                                       {static_cast<cx *>(out)},
                                       real(of_g),
                                       real(of_z),
-                                      real(of_w)});
+                                      real(of_w)},
+            s.pairs != 0);
     });
   };
   // w = of_g g + of_z z + of_w w, all of it
@@ -997,7 +1002,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
     held_in(s, [&](auto w) {
       using W = decltype(w);
       const real a = real(of_g), b = real(of_z), c = real(of_w);
-      blend(v, *s.prox, s.prox->weight / rho, Blend<W, W>{w, static_cast<cx *>(g), w, a, b, c});
+      blend(v, *s.prox, s.prox->weight / rho, Blend<W, W>{w, static_cast<cx *>(g), w, a, b, c},
+            s.pairs != 0);
       if (!s.second)
         return;
       w = w + s.grid->rank * f.n; // the part for E v
@@ -1026,6 +1032,16 @@ template <class V> int64_t admm(V &v, Admm &f) {
       return Shorter<decltype(w)>{w, c, f.n, s.each};
     };
     held_in(s, [&](auto w) {
+      if (s.pairs) { // total variation alone: no point and no field
+        auto *c = static_cast<cx *>(room);
+        const double t = s.prox->weight / rho;
+        if (!there && t > 0)
+          v.shrunk_pairs(w, t, s.prox->layout, Keep<cx>{c, shared});
+        else if (!there)
+          v.zero(c, f.n * (s.each ? s.grid->rank : 1));
+        const ShorterPairs<decltype(w)> z{w, c, f.n, s.each};
+        return act(z, z);
+      }
       auto both = [&](auto make, auto *c, int64_t apart) {
         const auto z = make(*s.prox, w, c);
         act(z, s.second ? make(*s.second, w + s.grid->rank * f.n, c + apart) : z);

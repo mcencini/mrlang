@@ -146,6 +146,21 @@ template <class F, class W> __global__ void k_shrunk(F f, W w, real t, Layout l)
   }
 }
 
+/// ... for pairs of real numbers, each with a magnitude of its own
+template <class F, class W> __global__ void k_shrunk_pairs(F f, W w, real t, Layout l) {
+  const int64_t n = l.kept[0] * l.kept[1];
+  EACH(i, n) {
+    const int64_t at = place(l, i);
+    cx m = {0, 0};
+    JOINT(o, l) {
+      const cx a = w[at + o];
+      m = m + each_by(a, a);
+    }
+    const cx c = {t / fmax(sqrt(m.x), t), t / fmax(sqrt(m.y), t)};
+    JOINT(o, l) f(at + o, c);
+  }
+}
+
 /// See Cpu::leaning.
 template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
@@ -165,11 +180,11 @@ template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, rea
 }
 
 /// A pass of common/differences.h, over fewer than 2^32 entries.
-template <class P> __global__ void k_near(P pass, Grid grid, int64_t n, double *parts) {
+template <class P, bool Pairs> __global__ void k_near(P pass, Grid grid, int64_t n, double *parts) {
   __shared__ double shared[P::Out > 0 ? WIDTH : 1];
   double s[P::Out + 1] = {};
   EACH(i, n) {
-    Near<P::Rank> beside;
+    Near<P::Rank, Pairs> beside;
     for (int k = 0; k < P::Rank; ++k)
       beside.set(k, uint32_t(i) / uint32_t(grid.stride[k]) % uint32_t(grid.size[k]), grid);
     pass(i, beside, s);
@@ -401,11 +416,21 @@ struct Cuda : Passes<Cuda> {
   template <class W, class F> void shrunk(W w, double t, const Layout &l, F f) {
     k_shrunk<F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
   }
+  template <class W, class F> void shrunk_pairs(W w, double t, const Layout &l, F f) {
+    k_shrunk_pairs<F, W>
+        <<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+  }
   template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
     k_leaning<F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), l);
   }
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
-    k_near<P><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, P::Out ? at(slot) : nullptr);
+    double *parts = P::Out ? at(slot) : nullptr;
+    if constexpr (TakesPairs<P>::value)
+      if (grid.pairs) {
+        k_near<P, true><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, parts);
+        return;
+      }
+    k_near<P, false><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, parts);
   }
   void tangent(void *z, void *point, double t, double lift, const Layout &l, int slot) {
     if (slot >= 0) // a sum over another size may have filled more parts

@@ -309,8 +309,8 @@ LogicalResult EchoesOp::verify() {
       shape(getSteps()).getDimSize(0) != 3)
     return emitOpError("needs a field (z, y, x), runs (.., 3) and 3 steps");
   auto weights = shape(getWeights());
-  if (weights.getRank() != 2 || weights.isDynamicDim(1) || weights.getDimSize(1) % 2)
-    return emitOpError("the lines of a run are a static, even number");
+  if (weights.getRank() != 2 || (!weights.isDynamicDim(1) && weights.getDimSize(1) % 2))
+    return emitOpError("the lines of a run are an even number where it is static");
   LinopType type = getType();
   if (type.getCodomain().getRank() != type.getDomain().getRank() + 1 ||
       type.getDomain().getRank() < 3)
@@ -418,15 +418,21 @@ LogicalResult
 EchoesKernelOp::bufferize(RewriterBase &rewriter,
                           const bufferization::BufferizationOptions &options) {
   SmallVector<Value> buffers;
-  for (Value v : getOperands().drop_back()) {
+  Value into;
+  for (Value v : getOperands()) {
+    if (v == getFolds()) {
+      buffers.push_back(v);
+      continue;
+    }
     FailureOr<Value> buffer = bufferization::getBuffer(rewriter, v, options);
     if (failed(buffer))
       return failure();
     buffers.push_back(*buffer);
+    if (v == getInto())
+      into = *buffer;
   }
-  Value into = buffers.back();
-  buffers.push_back(getFolds());
-  rewriter.create<EchoesKernelBufferOp>(getLoc(), TypeRange(), buffers);
+  rewriter.create<EchoesKernelBufferOp>(getLoc(), TypeRange(), buffers,
+                                        getOperation()->getAttrs());
   bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(), into);
   return success();
 }

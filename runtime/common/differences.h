@@ -15,6 +15,8 @@
 #include "ops.h"
 #include "passes.h"
 
+#include <type_traits>
+
 namespace mrlang_solvers {
 
 // Loops over the axes are gone before the compiler looks at the one over the
@@ -25,21 +27,40 @@ namespace mrlang_solvers {
 #define MRLANG_UNROLL _Pragma("GCC unroll 8")
 #endif
 
-/// Where the neighbours of an entry are, along each axis, and that one's scale.
-template <int D> struct Near {
+/// Where the neighbours of an entry are, along each axis, and that one's scale.  With
+/// `Pairs` an entry is two real numbers of a real array, one behind the other along its
+/// last axis: along that one the first number's neighbour is the second.
+template <int D, bool Pairs = false> struct Near {
   int64_t ahead[D], behind[D];
   real scale[D];
+  int along; // the axis of the pairs, or -1
 
+  MRLANG_HD Near() : along(-1) {}
   MRLANG_HD void set(int k, int64_t at, const Grid &grid) {
     const int64_t size = grid.size[k], stride = grid.stride[k];
     ahead[k] = at + 1 < size ? stride : -at * stride;
     behind[k] = at ? -stride : (size - 1) * stride;
     scale[k] = real(grid.scale[k]);
+    if (Pairs && stride == 1)
+      along = k;
+  }
+  /// The neighbours of entry i of x along axis k, of an array or what is read like one
+  template <class X> MRLANG_HD cx after(const X &x, int64_t i, int k) const {
+    const cx a = x[i + ahead[k]];
+    return Pairs && k == along ? cx{x[i].y, a.x} : a;
+  }
+  template <class X> MRLANG_HD cx before(const X &x, int64_t i, int k) const {
+    const cx a = x[i + behind[k]];
+    return Pairs && k == along ? cx{a.y, x[i].x} : a;
   }
   /// The difference along axis k at entry i, without and with the scale
-  MRLANG_HD cx raw(const cx *x, int64_t i, int k) const { return x[i + ahead[k]] - x[i]; }
+  MRLANG_HD cx raw(const cx *x, int64_t i, int k) const { return after(x, i, k) - x[i]; }
   MRLANG_HD cx step(const cx *x, int64_t i, int k) const { return scale[k] * raw(x, i, k); }
 };
+
+/// Whether a pass can read pairs: it says so by `Paired`.
+template <class P, class = void> struct TakesPairs : std::false_type {};
+template <class P> struct TakesPairs<P, std::void_t<decltype(P::Paired)>> : std::true_type {};
 
 /// The largest eigenvalue that the direction L of a field can have in 1 + E^H E.
 inline double steepest(const Grid &grid, int L) {
@@ -53,12 +74,12 @@ inline double steepest(const Grid &grid, int L) {
 template <int D> struct Laplacian {
   const cx *x;
   real times[D];
-  MRLANG_HD cx operator()(int64_t i, const Near<D> &near) const {
+  template <bool Pairs> MRLANG_HD cx operator()(int64_t i, const Near<D, Pairs> &near) const {
     const cx a = real(2) * x[i];
-    cx sum = times[0] * (a - (x[i + near.ahead[0]] + x[i + near.behind[0]]));
+    cx sum = times[0] * (a - (near.after(x, i, 0) + near.before(x, i, 0)));
     MRLANG_UNROLL
     for (int k = 1; k < D; ++k)
-      sum = sum + times[k] * (a - (x[i + near.ahead[k]] + x[i + near.behind[k]]));
+      sum = sum + times[k] * (a - (near.after(x, i, k) + near.before(x, i, k)));
     return sum;
   }
 };
@@ -66,11 +87,13 @@ template <int D> struct Laplacian {
 /// q += rho G^H G p + lam p + rho t;  <p, q>
 template <int D, bool Rest> struct NearCurvature {
   static constexpr int Rank = D, Out = 1;
+  static constexpr bool Paired = true;
   Laplacian<D> laplacian;
   cx *q;
   const cx *t;
   real rho, lam;
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *s) const {
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *s) const {
     const cx a = laplacian.x[i];
     cx b = q[i] + rho * laplacian(i, near) + lam * a;
     if (Rest)
@@ -83,11 +106,13 @@ template <int D, bool Rest> struct NearCurvature {
 /// |r|^2;  r -= q + rho G^H G x + lam x + rho t
 template <int D, bool Rest> struct NearResidual {
   static constexpr int Rank = D, Out = 1;
+  static constexpr bool Paired = true;
   Laplacian<D> laplacian;
   cx *r;
   const cx *q, *t;
   real rho, lam;
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *s) const {
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *s) const {
     const cx a = r[i];
     s[0] += square<S>(a);
     cx k = q[i] + rho * laplacian(i, near) + lam * laplacian.x[i];
@@ -100,10 +125,12 @@ template <int D, bool Rest> struct NearResidual {
 /// y += f G^H G x
 template <int D> struct NearAdd {
   static constexpr int Rank = D, Out = 0;
+  static constexpr bool Paired = true;
   Laplacian<D> laplacian;
   cx *y;
   real f;
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
     y[i] = y[i] + f * laplacian(i, near);
   }
 };
@@ -111,10 +138,12 @@ template <int D> struct NearAdd {
 /// out = f G^H G x
 template <int D> struct NearCurve {
   static constexpr int Rank = D, Out = 0;
+  static constexpr bool Paired = true;
   Laplacian<D> laplacian;
   cx *out;
   real f;
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
     out[i] = f * laplacian(i, near);
   }
 };
@@ -128,6 +157,23 @@ template <class W> struct Shorter {
   const real *c;
   int64_t n, each;
   MRLANG_HD cx operator()(int64_t i, int k) const { return (1 - c[i + k * each]) * w[i + k * n]; }
+};
+
+/// a and b number by number: what a pair is shrunk by, one factor each.
+MRLANG_HD cx each_by(cx a, cx b) { return {a.x * b.x, a.y * b.y}; }
+MRLANG_HD cx shorter(real c, cx w) { return (1 - c) * w; }
+MRLANG_HD cx shorter(cx c, cx w) { return each_by({1 - c.x, 1 - c.y}, w); }
+
+/// `Shorter` for entries that are pairs of real numbers, each with its c.
+template <class W> struct ShorterPairs {
+  using Array = W;
+  using Factor = cx;
+  W w;
+  const cx *c;
+  int64_t n, each;
+  MRLANG_HD cx operator()(int64_t i, int k) const {
+    return shorter(c[i + k * each], w[i + k * n]);
+  }
 };
 
 /// z = m w + e p, the derivative of a shrinkage at p, applied to w: see
@@ -168,6 +214,7 @@ template <class W> MRLANG_HD cx apart(const Shared<W> &z, int64_t i, int k) { re
 /// without `Based`
 template <int D, class Z, bool Field, bool Based = true> struct Diverge {
   static constexpr int Rank = D, Out = 0;
+  static constexpr bool Paired = true;
   Z z;
   const cx *b, *v;
   cx *out;
@@ -176,11 +223,17 @@ template <int D, class Z, bool Field, bool Based = true> struct Diverge {
     const cx a = apart(z, i, k);
     return Field ? a - v[i + k * z.n] : a;
   }
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+  struct Direction {
+    const Diverge &pass;
+    int k;
+    MRLANG_HD cx operator[](int64_t i) const { return pass.at(i, k); }
+  };
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
     cx sum = {0, 0};
     MRLANG_UNROLL
     for (int k = 0; k < D; ++k)
-      sum = sum + near.scale[k] * (at(i + near.behind[k], k) - at(i, k));
+      sum = sum + near.scale[k] * (near.before(Direction{*this, k}, i, k) - at(i, k));
     out[i] = Based ? b[i] + f * sum : f * sum;
   }
 };
@@ -188,11 +241,13 @@ template <int D, class Z, bool Field, bool Based = true> struct Diverge {
 /// w += a (G x - z): the dual added to the relaxed G x.
 template <int D, class Z> struct Advance {
   static constexpr int Rank = D, Out = 0;
+  static constexpr bool Paired = true;
   const cx *x;
   Z z;
   typename Z::Array w;
   real a;
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
     MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
       const int64_t j = i + k * z.n;
@@ -440,7 +495,10 @@ template <bool Clamped, class W, class O> struct Blended {
 /// What a shrinkage does with an entry and its c (`shrunk` of a backend).
 template <class W, class O> struct Shrunk {
   Blend<W, O> b;
-  MRLANG_HD void operator()(int64_t i, real c) const { b.put(i, (1 - c) * b.w[i]); }
+  /// c: one, or with pairs one for each of the two numbers
+  template <class C> MRLANG_HD void operator()(int64_t i, C c) const {
+    b.put(i, shorter(c, b.w[i]));
+  }
 };
 
 /// Likewise with the m and e of the derivative of one at p (`leaning`).

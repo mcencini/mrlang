@@ -258,7 +258,8 @@ def _constrained(normal: LinearOperator):
     inner = factors[ends[0] : ends[1]]
     while len(inner) > 2 and type(inner[0]) is Reshape and type(inner[-1]) is Reshape:
         inner = inner[1:-1]
-    alone = len(inner) < 2 and "_apart" not in inner[0].__dict__
+    known = "_apart" in inner[0].__dict__ or hasattr(inner[0], "on_pairs")
+    alone = len(inner) < 2 and not known
     if alone or inner[-1].ishape != normal.ishape:
         return normal, None
     return _product(inner), real
@@ -268,13 +269,15 @@ def real_around(made, device) -> LinearOperator:
     """``made`` on real images.  Dropping the imaginary part is a pass on either
     side, not a part of the kernel."""
     R = RealPart(made.ishape, made.ishape[0])
-    return _in_steps(R, _lattice.stand_in(made, device), R, device)
+    return _in_steps(R, _lattice.stand_in(made, device), R, device=device)
 
 
-def _in_steps(left, made, right, device) -> LinearOperator:
-    """``left @ made @ right``, one after the other: ``right`` runs first."""
-    whole = left @ made @ right
-    steps = [_apply._plan(op, device).steps for op in (right, made, left)]
+def _in_steps(*parts, device) -> LinearOperator:
+    """The product of ``parts``, one after the other: the last runs first."""
+    whole = parts[0]
+    for part in parts[1:]:
+        whole = whole @ part
+    steps = [_apply._plan(op, device).steps for op in parts[::-1]]
     plans = whole._kept.setdefault("plans", {}).setdefault(torch.complex64, {})
     plans[device] = _apply.Plan(
         [s for part in steps for s in part],
@@ -297,7 +300,35 @@ def shortened(normal: LinearOperator, device) -> LinearOperator | None:
     factors = normal._factors()
     ends = (len(factors) - len(inner._factors())) // 2
     left, right = _product(factors[:ends]), _product(factors[-ends:])
-    made = _in_steps(left, short, right, device)
+    made = _in_steps(left, short, right, device=device)
+    made._short_why = getattr(short, "_short_why", None)
+    return made
+
+
+def one_way(op: LinearOperator, device) -> LinearOperator | None:
+    """``shortened`` for an encoding of real images, or its adjoint, alone."""
+    factors = op._factors()
+
+    def ends(some: list) -> int:
+        """How many of the first of ``some`` are the constraint."""
+        at = 1 if type(some[0]) is Reshape else 0
+        real = getattr(some[at], "op", some[at]) if at < len(some) else None
+        if type(real) is not RealPart or real.count != real.ishape[0]:
+            return 0
+        at += 1
+        return at + (at < len(some) and type(some[at]) is Reshape)
+
+    left, right = ends(factors), ends(factors[::-1])
+    if bool(left) == bool(right) or left + right >= len(factors):
+        return None
+    cut = left or len(factors) - right
+    parts = [_product(factors[:cut]), _product(factors[cut:])]
+    inner = parts[1 if left else 0]
+    short = _lattice.stand_in(inner, device)
+    if short is inner:
+        return None
+    parts[1 if left else 0] = short
+    made = _in_steps(*parts, device=device)
     made._short_why = getattr(short, "_short_why", None)
     return made
 
@@ -707,16 +738,20 @@ class _Crossing:
 
 def _locked(shape, dtype, pinned: bool) -> torch.Tensor:
     try:
-        return torch.empty(shape, dtype=dtype, pin_memory=pinned)
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=pinned)
     except RuntimeError:  # no more memory may be page-locked
-        return torch.empty(shape, dtype=dtype)
+        return torch.empty(shape, dtype=dtype, device="cpu")
 
 
 def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
     """Coil maps, as they are stored, times one volume, in a copy or in ``out``.
     Maps in half precision are rounded once more, by as much as when they were
     stored."""
-    out = torch.empty(maps.shape, dtype=maps.dtype) if out is None else out
+    out = (
+        torch.empty_like(maps, memory_format=torch.contiguous_format)
+        if out is None
+        else out
+    )
     for one, into in zip(maps, out, strict=True):  # a coil at a time
         if pairs:
             one = torch.view_as_complex(one.float().contiguous())

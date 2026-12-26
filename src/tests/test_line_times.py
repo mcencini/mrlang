@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _line_times
+from mrlang import _lattice, _line_times, _runtime
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -191,14 +191,18 @@ def test_the_matrix_of_a_period_gives_all_of_them(shots):
 
 def echo_train(kind, nz, ny, nx):
     """An encoding of whole lines with a time each, in the ways ``_Tables`` knows: a
-    lattice, every line, some shots, partitions sampled at random, slices together."""
+    lattice, every line, some shots, partitions sampled at random, slices together with
+    any phases or with those of blips."""
     maps, y = cplx(COILS, nz, ny, nx), torch.arange(ny)
     z = torch.arange(nz)[:, None]
     times = (y - ny // 2) * 0.7e-3
     if kind == "shots":  # three, each a little later than the one before
         times = 2e-3 * (y // 6) + 1e-4 * (y // 2 % 3)
-    if kind == "together":
-        phase = torch.polar(torch.ones(nz, ny, 1), torch.rand(nz, ny, 1))
+    if kind in ("together", "blipped"):
+        phase = 2 * math.pi * torch.rand(nz, ny, 1)
+        if kind == "blipped":  # evenly from slice to slice and from line to line
+            phase = math.pi / 6 * (z * (y // 2 % 12))[..., None]
+        phase = torch.polar(torch.ones(nz, ny, 1), phase.float())
         E = mr.Sense(
             maps.transpose(0, 1),
             sets=True,
@@ -233,6 +237,7 @@ def test_two_tables_are_the_matrices(kind, nz, nx, few, monkeypatch):
     """Of all places together, though a few are worked on at a time."""
     monkeypatch.setattr(_line_times, "FEW", few)
     monkeypatch.setattr(_line_times, "PLACES", 8)
+    monkeypatch.setattr(_line_times, "WAY", "tables")
     N = echo_train(kind, nz, 36, nx).N
     own = N.own
     assert own.blocks is not None
@@ -242,6 +247,86 @@ def test_two_tables_are_the_matrices(kind, nz, nx, few, monkeypatch):
     got = N(x)
     monkeypatch.setattr(own, "blocks", None)
     assert off(got, N(x)) < 1e-6
+
+
+@pytest.mark.parametrize(
+    ("coils", "nz", "ny", "nx", "folds", "shots", "lines"),
+    [
+        (3, 4, 11, 5, 2, 1, 7),
+        (12, 2, 30, 37, 1, 2, 20),
+        (17, 6, 40, 16, 3, 1, 41),
+        (8, 1, 33, 64, 1, 3, 9),
+        (12, 4, 90, 48, 4, 1, 64),
+    ],
+)
+def test_a_train_on_a_processor_is_its_sums(coils, nz, ny, nx, folds, shots, lines):
+    """Both ways and their product, of any number of lines, coils and places."""
+    maps, f = cplx(coils, nz, ny, nx), field(nz, ny, nx)
+    w = 0.2 + torch.rand(shots, lines, generator=torch.Generator().manual_seed(3))
+    dt, dy, dz = 6e-4, 2.0 * shots, 1.0
+    middle, shot = (lines - 1) / 2, torch.arange(shots)
+    time = 1e-3 + dt * (middle + shot / shots)
+    ky, kz = 2 * shot - ny // 2 + dy * middle, shot - 1 + dz * middle
+    runs, steps = torch.stack([time, 2 * ky, 2 * kz], 1), torch.tensor([dt / 2, dy, dz])
+    N = _line_times.echoes_normal(maps, f, runs, w, steps, folds, whole=True)
+    if not _runtime.jit_enabled() and not _runtime.has_kernel(N, maps.device)[0]:
+        pytest.skip("the kernels of echo trains are not built")
+    back, turned, E, C = N._factors()
+
+    y, z = (torch.arange(n).double() - n // 2 for n in (ny, nz))
+    j = torch.arange(lines).double() - middle
+    t, ky, kz = (r[:, None].double() for r in runs.unbind(1))
+    along = f.double()[..., None, None] * (t + 2 * float(steps[0]) * j)
+    along = along - (y / ny)[:, None, None, None] * (ky / 2 + dy * j)
+    along = along - (z / nz)[:, None, None, None, None] * (kz / 2 + dz * j)
+    G = torch.polar(w.double().expand(along.shape), 2 * math.pi * along)
+
+    def there(x):
+        v = torch.einsum("zyxsl,czyx->czslx", G, maps * x.to(torch.complex128))
+        return v.unflatten(1, (folds, -1)).sum(1)
+
+    def again(v):
+        v = v.to(torch.complex128).repeat(1, folds, 1, 1, 1)
+        v = torch.einsum("zyxsl,czslx->czyx", G.conj(), v)
+        return (v * maps.conj()).sum(0)
+
+    x, v = cplx(nz, ny, nx, seed=1), cplx(coils, nz // folds, shots, lines, nx, seed=2)
+    assert off(N(x), again(there(x))) < 4e-7
+    assert off((E @ C)(x), there(x)) < 4e-7
+    assert off((back @ turned)(v), again(v)) < 4e-7
+
+
+def test_a_field_map_alike_in_all_slices_need_not_be_written_out():
+    maps, f = cplx(COILS, 4, 16, 9), field(16, 9).expand(4, -1, -1)
+    rest = torch.zeros(1, 3), torch.ones(1, 8), torch.tensor([3e-4, 2.0, 1.0]), 2
+    N, M = (_line_times.echoes_normal(maps, g, *rest, True) for g in (f, f.clone()))
+    if not _runtime.jit_enabled() and not _runtime.has_kernel(N, maps.device)[0]:
+        pytest.skip("the kernels of echo trains are not built")
+    x = cplx(4, 16, 9, seed=1)
+    assert torch.equal(N(x), M(x))
+
+
+@pytest.mark.parametrize(
+    ("kind", "nz"), [("lattice", 6), ("lines", 1), ("shots", 1), ("blipped", 4)]
+)
+def test_a_train_is_taken_for_one_on_a_processor(kind, nz, monkeypatch):
+    """The encoding both ways, and a solve a few places at a time, are those by tables
+    and matrices."""
+    A = echo_train(kind, nz, 72, 37)
+    if A.own.in_one() is None:
+        assert not _runtime.jit_enabled()
+        pytest.skip("the kernels of echo trains are not built")
+    monkeypatch.setattr(_line_times, "WAY", "tables")
+    B = echo_train(kind, nz, 72, 37)
+    assert B.own.in_one() is None
+    x, v = cplx(*A.ishape, seed=1), cplx(*A.oshape, seed=2)
+    assert off(A(x), B(x)) < 2e-6
+    assert off(A.H(v), B.H(v)) < 2e-6
+    assert off(A.N(x), B.N(x)) < 2e-6
+    assert A.N._apart.train is not None and B.N._apart.train is None
+    b = A.H(A(x))
+    got, want = (mr.cg(M.N, b, lam=1.0, iters=60) for M in (A, B))
+    assert off(got, want) < 1e-5
 
 
 @pytest.mark.parametrize("tables", [True, False])
@@ -259,6 +344,7 @@ def test_a_series_is_its_frames_with_one_field_map(nz, tables, monkeypatch):
     assert type(all_of_them) is type(one) is _line_times.LineTimes
     if not tables:
         monkeypatch.setattr(_line_times.Lines, "compiled", lambda self: False)
+        monkeypatch.setattr(_line_times.Lines, "in_one", lambda self: None)
     x, v = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
     each = torch.stack([one(t) for t in x], 1)
     assert off(all_of_them(x), each) < 1e-6
@@ -278,3 +364,108 @@ def test_frames_with_fields_of_their_own_are_not_a_series_of_one():
     A = mr.FieldCorrected(E, f, times[:, None])
     x = cplx(*E.ishape, seed=1)
     assert off(A(x), written_out(E, f, times, x)) < 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("known", [False, True])
+def test_a_series_from_its_lines_on_a_card(known):
+    """An echo train's frames come as the lines acquired; an image of known phase is
+    solved for in real numbers.  Both give what the processor does."""
+    nz, ny, nx = 4, 60, 16
+    z, y = torch.arange(nz)[:, None], torch.arange(ny)
+    taken = (y % 2 == 0) & (y >= 14) & ((z - y // 2) % 2 == 0)
+    phase = torch.polar(torch.ones(nz, ny, nx), field(nz, ny, nx) / 90)
+    f, times = field(nz, ny, nx), 4e-4 * (y // 2).float()[:, None]
+    how = {"mask": taken.float()[:, :, None], "phase": phase if known else None}
+    maps, images = cplx(COILS, nz, ny, nx), cplx(3, nz, ny, nx, seed=1)
+    if known:
+        images = images.real + 0j
+    out = []
+    for device in ("cpu", "cuda"):
+        there = {k: None if v is None else v.to(device) for k, v in how.items()}
+        A = mr.FieldCorrected(
+            mr.Sense(maps.to(device), **there), f.to(device), times.to(device)
+        )
+        N = A.N
+
+        def solve(b, N=N):
+            return mr.cg(N, b, lam=1e-2, iters=30, tol=0.0)
+
+        if device == "cuda" and _lattice.from_lines(A.H, torch.device(device)) is None:
+            pytest.skip("the kernels of echo trains are not installed")
+        frames = torch.stack([A(x.to(device)) for x in images]).cpu()
+        got = mr.series(solve, frames, prepare=A.H, device=device)
+        assert off(got[0], solve(A.H(frames[0].to(device)))) < 1e-3
+        out.append(got)
+    assert off(out[1], out[0]) < 1e-3
+
+
+def test_an_image_of_known_phase_goes_into_the_kernel_of_a_train(monkeypatch):
+    """On a card its solve has one launch for ``A^H A`` on real numbers, the phase
+    inside; it is not a problem for each place along the readout."""
+    from mrlang import _layout, _places, _real
+
+    nz, ny, nx = 4, 60, 16
+    y = torch.arange(ny)
+    taken = (y % 2 == 0) & (y >= 14) & ((torch.arange(nz)[:, None] - y // 2) % 2 == 0)
+    E = mr.Sense(
+        cplx(COILS, nz, ny, nx),
+        mask=taken.float()[:, :, None],
+        phase=torch.ones(nz, ny, nx) + 0j,
+    )
+    A = mr.FieldCorrected(E, field(nz, ny, nx), 4e-4 * (y // 2).float()[:, None])
+    monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
+    inner, _ = _layout._constrained(A.N)
+    inner.own._normal = (inner.own._as_train(),)  # as where the kernels are installed
+    del inner.__dict__["_apart"]
+    N = A.N
+    got = _real.halved(N, torch.device("cpu"))
+    assert [type(f).__name__ for f in got._factors()].count("Echoes") == 1
+    assert got.ishape == (nz, ny, nx // 2) and len(got._factors()) == 6
+    b = torch.ones(nz, ny, nx) + 0j
+    assert _places.plan(N, [], b, torch.device("cpu"), 10, 4) is None
+    assert _layout.plan(N, [], b, torch.device("cpu"), 10) is None
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("nz", [2, 3, 4])
+@pytest.mark.parametrize("kind", ["no blips", "bands", "both", "neither goes on"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_slices_excited_together_are_an_echo_train(device, kind, nz, known):
+    """Without blips, and with a phase of its own for the band of every slice, one
+    transform of the train gives all lines as well; and only what goes on is one."""
+    ny, nx, y = 24, 10, torch.arange(24)
+    times = (y - 11) * 0.7e-3
+    given = {"mask": (y % 2 == 1).float()[:, None], "sets": True}
+    if kind != "no blips":
+        z = torch.arange(nz)[:, None]
+        phase = 2 * math.pi / 3 * (z + 0.3) * (y // 2 % 3) * (kind != "bands")
+        phase = phase + torch.tensor([0.4, 2.0, -1.0, 2.9])[:nz, None]
+        if kind == "neither goes on":
+            phase = phase + (z == nz - 1) * (y % 4 == 1)
+        phase = torch.polar(torch.ones(nz, ny), phase.float())
+        given["slice_phase"] = phase[..., None]
+    E, f = mr.Sense(cplx(nz, COILS, ny, nx), **given), field(nz, ny, nx)
+    A = mr.FieldCorrected(E.to(device), f, times[:, None])
+    assert type(A) is _line_times.LineTimes
+    if _runtime.jit_enabled():
+        # Two slices go on evenly whatever their phases are.
+        assert (A.own.in_one() is None) == (kind == "neither goes on" and nz > 2)
+    x, v = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
+    want = written_out(E, f, times, x)
+    assert off(A(x.to(device)), want) < 2e-6
+    a = torch.vdot(want.flatten(), v.flatten())
+    b = torch.vdot(x.flatten(), A.H(v.to(device)).cpu().flatten())
+    assert abs(a - b) < 1e-5 * want.norm() * v.norm()
+    if known:
+        A = A @ mr.RealImage(torch.polar(torch.ones(E.ishape), f / 60).to(device))
+    assert off(A.N(x.to(device)), A.H(A(x.to(device)))) < 1e-6
+
+
+def test_the_two_maps_of_a_coil_go_by_the_lines_too():
+    """Two sets of maps of one slice (ESPIRiT) see the same field map."""
+    E = mr.Sense(cplx(2, COILS, 24, 10), sets=True, mask=torch.ones(24, 1))
+    f, times = field(24, 10), torch.linspace(-9e-3, 9e-3, 24)
+    A, x = mr.FieldCorrected(E, f, times[:, None]), cplx(2, 24, 10)
+    assert type(A) is _line_times.LineTimes
+    assert off(A(x), written_out(E, f, times, x)) < 2e-6

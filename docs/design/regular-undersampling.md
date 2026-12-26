@@ -307,6 +307,11 @@ Tried and gone: packed entries; strips made into squares (0.141, 1.32 and 4.14);
 (2.64 at 496: 97 registers, two blocks a processor for three); two or four elements read at once while a tile is
 copied (up to 40 % slower). Copying without a branch at the matrix's end gained 5 to 12 %.
 
+At 496 by halves, copying the tiles takes about 0.65 ms of the 1.08 and the products 0.34, one after the other. Reading
+the next tile into registers while one is multiplied gained 0 to 9 % (1.055 / 1.235), with 200 registers for 118 and a
+second way through the kernel, and is not used; nor is an order of blocks in which all sums of the same lines run side
+by side (5 % faster to 5 % slower).
+
 An early packed kernel took 13.24 ms at 496: it got the places of the entries in their vector as arguments, not as
 constants, and sent every entry through its stack. `compiler/test/test_device_access.py` looks for a stack, and
 `compiler/test/test_card_matrix_on_host.py` runs the card's code on the processor, a thread for a thread.
@@ -339,7 +344,39 @@ partitions or the slices excited together do.  The matrices are made for a few p
 along the readout, a solve does all its iterations there (`_places`), and goes on to
 the next.
 
-On the processor `A.N` does not write them out (`_Tables`). Lines that follow each other
+On the processor the lines of a shot are a transform. From an echo to the next the phase
+of a voxel goes on by the same step, `field * spacing - ky y / ny - kz z / nz` turns, so a
+train is the transform of the voxels at places of their own. `mri.echoes` with whole shots is
+lowered so by `mri-lower-trains` (LowerTrains.cpp): a voxel goes to 7 cells of a grid 2.3 times
+as long as the train or longer (`runtime/common/echoes.h`), one transform gives all lines,
+and the same way leads back. `A`, `A.H` and `A.N` are one kernel each, and a solve goes through its
+iterations 16 places along the readout at a time.
+
+| ms / MiB beside the caller's arrays | | two tables | a transform along the train |
+|---|---|---|---|
+| mb1mm, 4 x 240 x 240 | `A.N` | 36 / 20 | 4 / 9 |
+| | none, 10 iterations of CG | 203 / 13 | 57 / 19 |
+| | total variation, 5 of ADMM | 574 / 34 | 86 / 24 |
+| caipi2mm, 90 x 128 x 128 | `A.N` | 158 / 88 | 33 / 56 |
+| | none, 10 iterations of CG | 1103 / 71 | 299 / 64 |
+| | wavelet, 10 of FISTA | 1396 / 109 | 363 / 81 |
+| | total variation, 5 of ADMM | 2533 / 130 | 593 / 134 |
+| col32, 32 x 432 x 496 | `A.N` | 986 / 173 | 160 / 157 |
+| | none, 10 iterations of CG | 5383 / 157 | 1043 / 141 |
+| | wavelet, 10 of FISTA | 9001 / 394 | 1665 / 378 |
+| | total variation, 5 of ADMM | 13704 / 564 | 2599 / 556 |
+
+(`bench/epi_solves.py --way`, 4 cores with AVX-512, 12 coils, known phase, field map.) `A^H A`
+is off by 2e-7 from the sums in double precision, the tables by 6e-7 to 1e-6. Over 8 to 128
+lines a shot, 1 to 4 shots, 4 to 32 coils, 1 and 4 threads (`bench/echo_ways.jsonl`) the transform
+is 2 to 29 times as fast as the tables in every case and takes less memory, so there is nothing
+to choose. Half of its time was waiting for the coil maps: those of 16 places lie a row apart
+for every phase encode, and asking for them a few rows ahead took `A.N` of 32 x 432 x 496 from
+200 to 240 ms down to 100 to 130. A grid of more than 192 cells no longer fits the nearest cache
+with the one it is transformed to, and a line costs up to 1.5 times as much.
+
+Where the echoes are not even (partitions sampled at random), `A.N` does not write the matrices
+out either (`_Tables`). Lines that follow each other
 in an echo train differ by one phase per phase encode, so an entry is one number for the
 line in a block of 8, 12 or 16 times one for the block, and the compiled kernel multiplies
 the two as it sums. The tables are made for 16 places along the readout and as many
@@ -401,6 +438,42 @@ Without a known phase `A^H A` takes 8.8, and the other protocols 4.3 (40 x 270 x
 (5 x 136 x 156) and 1.26 (4 x 240 x 240). All agree with the matrices to 2.4e-6 or better, `A` and `A^H` too. Ten
 iterations of CG with a field map now cost 1.8 times those without one. The shape is that of `bench/card_echoes.py`'s
 fastest: 3 coils and 8 lines a thread, 8 places a block, at most 80 registers, so that two blocks fit a processor.
+
+Of the 9.3 ms of `A^H A`, reading the maps twice takes 2.4 at least, the products about 2.6, shared memory 1.5 and the
+sines 0.7. Runs of 10 lines with 3, 4 or 6 coils a thread, tried on the A40, took 8.8 to 16.9 ms for the 8.65 of the
+present shape without a known phase, and gained at most 10 % at the smaller protocols: they are not built. A transform
+along the train in place of the sums keeps its grid in shared memory, which is the limit already.
+
+#### Images known to be real
+
+With a known phase the image is real, and a complex solver carries zeros. On a card `mr.cg` keeps two neighbours along the
+readout as one complex number (`mri.pairs`, `RealPairs`): each of its arrays has half the size. The kernel of an echo
+train reads and writes the pairs itself, with the phase inside; other kernels have a pass on either side.
+
+32 x 432 x 496, 12 coils, ten iterations of CG from images to images, A40, and series of 8 frames on the full grid from
+host memory to host memory, ms / MiB added on the card (`bench/epi_whole.py`):
+
+| | complex | pairs |
+|---|---|---|
+| CG | 60.1 / 314 | 50.8 / 239 |
+| CG with a field map | 106 / 366 | 110 / 131 |
+| total variation | 99.5 / 392 | 85.9 / 279 |
+| total variation with a field map | 174 / 445 | 174 / 183 |
+| a frame of a series | 151 / 998 | 61.7 / 403 |
+| a frame of a series with a field map | 205 / 1063 | 125 / 294 |
+
+The images agree to the last figure given. The series gained in two ways more. The encoding of real images alone now takes
+the short transforms its normal operator had (`_layout.one_way`), and an echo train with a field map reads a list of lines
+(`LineTimes.from_lines`), so that a frame goes to the card as its acquired lines; as many images are solved for together as
+take the memory of those lines, here one. The maps, the pattern and the field map stay on the card, and the tables and
+plans made of them for the first frame serve all. ADMM
+keeps pairs too: its finite differences and its shrinkage work on real numbers there. FISTA still has complex images.
+
+Slices excited together (`sets=True`) are an echo train too where their phases go on evenly from slice to slice, which
+blips do. A phase that a slice has on every line, such as that of its band in the pulse, goes into its maps first
+(`_own_phases`); and slices without blips, or the two maps of ESPIRiT, are added after the transform and not before
+(`_slices_apart`). `A.N` at 4 x 240 x 240, 12 coils, 4 cores: 58 to 5 ms with such phases, and 74 to 6 ms without blips,
+which went by time segments. Their solves on a card have images of known phase in half the size as well.
 
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
@@ -492,14 +565,23 @@ product itself is 3.5, 2.2 and 0.18 ms; what led was new host memory for every i
 images back through two page-locked arrays in turn, one filled while the other is written. It also brings the next
 frame while the card computes, where that takes no more than a 32nd of the free memory (one frame more on the card):
 
-| | on the grid, before | lines alone, before | lines alone, now |
-|---|---|---|---|
-| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 38.4 / 111 | 14.6 / 170 |
-| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 15.7 / 64 | 9.2 / 102 |
-| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 1.82 / 4 | 0.97 / 5 |
+| | grid, before | grid, now | lines alone, before | lines alone, now |
+|---|---|---|---|---|
+| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 9.4 / 131 | 38.4 / 111 | 8.0 / 111 |
+| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 6.6 / 78 | 15.7 / 64 | 4.8 / 64 |
+| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 0.90 / 21 | 1.82 / 4 | 0.68 / 24 |
 
-On the grid, 32 x 432 x 496 now takes 81.0 / 1361, of which bringing 628 MiB is 61. The calibration takes 132, 81 and
-130 ms on the card, once a series, more than half of it the kernels taken into the maps.
+Frames on the full grid go to the card as their acquired lines (`_lattice.from_lines`): 628 MiB took 61 ms to bring,
+the lines are an eighth of it. Frames up to 128 MiB are copied by a thread to page-locked arrays, from which the card
+reads (lines alone, 32 x 432 x 496: 14.2 to 9.3 ms).
+Frames below 8 MiB go to the card and back several at a time, up to 8 (slice GRAPPA, median of five runs in turns, one
+at a time and now: grid 1.37 and 0.90 ms, 5 and 21 MiB; lines alone 1.09 and 0.68, 5 and 24; runs differ by up to
+40 % from the median). The volumes are one run each.
+The calibration takes 132, 81 and 130 ms on the card, once a series, more than half of it the kernels taken into the
+maps.
+
+From a file, only the pieces with acquired lines are kept: on 4 cores a frame on the grid of 32 x 432 x 496 needs 271
+MiB beside the input for 1360 before, one of 40 x 270 x 310 136 for 639, in about the same time.
 
 The calibration is done once a series. Its normal matrix is Hermitian: half of it is
 computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at
