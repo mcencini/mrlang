@@ -204,6 +204,8 @@ private:
     Value r = sub(sub(x, mul(qf, cst(1.5703125))), mul(qf, cst(4.83826794896619e-4)));
     return quadrant(q, r);
   }
+
+public:
   /// Sine and cosine of `r` and `q` quarters of a turn, where `r` is an eighth at most.
   std::pair<Value, Value> quadrant(Value q, Value r) const {
     Value z = mul(r, r);
