@@ -27,7 +27,7 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 from . import _stream
-from ._autograd import LINEAR, plain, recorded
+from ._autograd import LINEAR, Linearized, plain, recorded
 from ._denoiser import Denoiser
 from ._field import Strained
 from ._infimal import Pair
@@ -168,14 +168,47 @@ class Prior:
         together = math.prod(shape[a] for a in axes)
         return float(self.weight) / together**0.5
 
+    def _draws(self) -> bool:
+        """Whether each proximal step moves its blocks or its transform at random."""
+        moves = getattr(self, "randshift", False)
+        return moves and not getattr(self, "overlapping", False)
+
+    def _over(self, change: Callable[[Prior], Prior]) -> Prior:
+        """This prior with ``change`` made to each of those that it is made of."""
+        return self
+
+    def _counted(self) -> Prior:
+        """The prior of one run of a solver: a network in it counts the steps."""
+        return self._over(lambda p: p._counted() if hasattr(p, "_counted") else p)
+
+    def _like(self, change: Callable[[Prior], Prior]) -> Prior:
+        """This prior for a derivative, with ``change`` made to each one in it that
+        draws shifts, and a network at its last level."""
+        if hasattr(self, "randshift"):
+            return change(self) if self._draws() else self
+        return self._over(lambda p: p._like(change) if hasattr(p, "_like") else p)
+
     def _steady(self) -> Prior:
-        """This prior without random shifts: the map to differentiate where
-        the solution, not one application, is differentiated."""
-        if not getattr(self, "randshift", False):
-            return self
-        other = copy.copy(self)
-        other.randshift = False
-        return other
+        """This prior without random shifts, whose steps are the same every time."""
+
+        def still(p):
+            other = copy.copy(p)
+            other.randshift = False
+            return other
+
+        return self._like(still)
+
+    def _drawing(self) -> Prior:
+        """This prior with random shifts of its own, so that whoever uses it leaves
+        those of this one as they are."""
+
+        def apart(p):
+            other = copy.copy(p)
+            other._generator = torch.Generator()
+            other._generator.set_state(p._generator.get_state())
+            return other
+
+        return self._like(apart)
 
     def _near(self, x: torch.Tensor) -> Prior:
         """This prior near ``x``: with what it takes from its argument, such as a
@@ -473,6 +506,10 @@ class InfimalConvolution(Prior):
     def __init__(self, first: Prior, second: Prior) -> None:
         self.convolved = first, second
 
+    def moved(self, order):
+        both = [p.moved(order) for p in self.convolved]
+        return None if any(p is None for p in both) else InfimalConvolution(*both)
+
     def transform(self, shape):
         G = [p.transform(shape) for p in self.convolved]
         made = self.__dict__.get("_pair")
@@ -734,7 +771,9 @@ class LocallyLowRank(_OnBlocks):
         else:
             joint = self.joint_axes
         entries = math.prod(block) * math.prod(shape[a] for a in joint)
-        return float(weight) / entries**0.5
+        # The first singular value of a block is far above the others: with twice the
+        # ``rho`` that entries get, a quarter fewer products (docs/design/solvers.md).
+        return 2**0.5 * float(weight) / entries**0.5
 
     def _window(self) -> int | None:
         """As the compiled shrinkage takes it: 0 for overlapping blocks."""
@@ -964,6 +1003,45 @@ class Tangent(Prior):
         return (1 - c) * v + along * p
 
 
+class Slope(Prior):
+    """The same of a prior in ``STEPS``: the transpose of its step's derivative at
+    ``point``, or with ``ahead`` the derivative itself.  Each application draws a shift
+    of its own where the prior does."""
+
+    def __init__(self, prior: Prior, point: torch.Tensor, ahead: bool = False) -> None:
+        self.prior, self.point, self.ahead = prior, point, ahead
+
+    def room(self, shape) -> tuple[int, ...] | None:
+        """The shape of the array that it works in, or None: there is none in C++."""
+        if type(self.prior) is Wavelet:  # where it is taken, and what it is applied to
+            return 2, *self.prior.wavelet(shape).oshape
+        # Of blocks there is the transpose only.
+        if self.ahead and not self.prior._self_adjoint(shape):
+            return None
+        return self.prior._derived(shape, self.point.device)
+
+    def _draws(self) -> bool:
+        return self.prior._draws()
+
+    def moved(self, order):
+        inside = self.prior.moved(order)
+        if inside is None:
+            return None
+        return Slope(inside, self.point.permute(order).contiguous(), self.ahead)
+
+    def prox(self, v, step):
+        def at(p):
+            return self.prior.prox(p, step)
+
+        if not self.ahead:
+            return Linearized(at, self.point).adjoint(v)
+        token = LINEAR.set(True)
+        try:
+            return Linearized(at, self.point).tangent(v)
+        finally:
+            LINEAR.reset(token)
+
+
 class NonNegative(Prior):
     """The real and the imaginary part are each at least zero."""
 
@@ -1019,8 +1097,11 @@ class Successive(Prior):
         self.priors = priors
         self._symmetric = False
 
-    def _steady(self) -> Prior:
-        return Successive(*(p._steady() for p in self.priors))
+    def _draws(self) -> bool:
+        return any(p._draws() for p in self.priors)
+
+    def _over(self, change) -> Prior:
+        return Successive(*map(change, self.priors))
 
     def _near(self, x):
         return Successive(*(p._near(x) for p in self.priors))
@@ -1083,15 +1164,14 @@ class Average(Prior):
     def _self_adjoint(self, shape):
         return all(p._self_adjoint(shape) for p in self.priors)
 
-    def _steady(self) -> Prior:
-        return Average(*(p._steady() for p in self.priors))
+    def _draws(self) -> bool:
+        return any(p._draws() for p in self.priors)
+
+    def _over(self, change) -> Prior:
+        return Average(*map(change, self.priors))
 
     def _near(self, x):
         return Average(*(p._near(x) for p in self.priors))
-
-    def _counted(self) -> Prior:
-        each = (getattr(p, "_counted", lambda p=p: p)() for p in self.priors)
-        return Average(*each)
 
     def moved(self, order):
         other = [p.moved(order) for p in self.priors]
@@ -1142,8 +1222,13 @@ class Normalized(Prior):
         self._symmetric = False
         self._held: torch.Tensor | None = None
 
-    def _steady(self) -> Prior:
-        return Normalized(self.prior._steady(), self.axes)
+    def _draws(self) -> bool:
+        return self.prior._draws()
+
+    def _over(self, change) -> Prior:
+        other = copy.copy(self)  # with the norm that it holds, if it does
+        other.prior = change(self.prior)
+        return other
 
     def _near(self, x):
         other = Normalized(self.prior, self.axes)
@@ -1155,7 +1240,11 @@ class Normalized(Prior):
     def moved(self, order):
         inside = self.prior.moved(order)
         axes = tuple(order.index(a % len(order)) for a in self.axes)
-        return None if inside is None else Normalized(inside, axes)
+        if inside is None:
+            return None
+        other = Normalized(inside, axes)
+        other._held = None if self._held is None else self._held.permute(order)
+        return other
 
     def _norm(self, v):
         if self._held is not None:
@@ -1188,8 +1277,11 @@ class Parts(Prior):
     def __init__(self, *parts: tuple[int, Prior | None]) -> None:
         self.parts = parts
 
-    def _steady(self) -> Prior:
-        return Parts(*((n, p and p._steady()) for n, p in self.parts))
+    def _draws(self) -> bool:
+        return any(p is not None and p._draws() for _, p in self.parts)
+
+    def _over(self, change) -> Prior:
+        return Parts(*((n, p and change(p)) for n, p in self.parts))
 
     def _near(self, x):
         return Parts(*((len(a), p and p._near(a)) for a, p in self._each(x)))
@@ -1225,6 +1317,12 @@ class Box(Prior):
 
     def __init__(self, low, high) -> None:
         self.low, self.high = low, high
+
+    def moved(self, order):
+        limits = self.low, self.high
+        if any(isinstance(v, torch.Tensor) and v.dim() for v in limits):
+            return None
+        return Box(*limits)
 
     def prox(self, v, step):
         parts = torch.view_as_real(v) if v.is_complex() else v
@@ -1329,6 +1427,9 @@ class ImplicitPrior(Prior):
         if not self._varies:
             return self
         return _Counted(self)
+
+    def _like(self, change):
+        return self._steady()
 
     def _steady(self):
         inner = getattr(self.denoiser, "_steady", None)

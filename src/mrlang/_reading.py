@@ -3,8 +3,9 @@
 The network runs once on PyTorch's fake tensors, which have a shape, a type and a
 device but no values: every operation is seen with its sizes, forward and backward, and
 nothing is computed or allocated.  Control flow that depends on the values cannot be
-followed that way, nor can a network that ``torch.compile`` has compiled; ``read`` then
-returns None and the caller measures.
+followed that way, nor can a network that ``torch.compile`` has compiled, or one with
+an operator or a solver of mrlang inside, whose kernels are handed addresses; ``read``
+then returns None and the caller measures.
 
 PyTorch's own parts do the work: ``FakeTensorMode``, which ``torch.export`` and
 ``torch.compile`` trace with, and the formulas of ``FlopCounterMode``.  No graph is
@@ -17,10 +18,11 @@ import dataclasses
 import weakref
 
 import torch
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
-from ._networks import adding, lean
+from ._networks import _is_fake, adding, lean
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,6 +64,16 @@ class _Alive(TorchDispatchMode):
         self.now -= size
 
 
+class _Unaddressed(TorchFunctionMode):
+    """Refuses the address of an array without memory, which PyTorch gives as 0, before
+    a kernel reads there.  The calls in C++ ask for it as those in Python do."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is torch.Tensor.data_ptr and _is_fake(args[0]):
+            raise RuntimeError("a kernel cannot run on an array without values")
+        return func(*args, **(kwargs or {}))
+
+
 def read(run, given, weights, gradient: bool = True) -> Reading | None:
     """``run(*given)`` and the gradient by those of ``given`` and of ``weights`` that
     ask for one, None where it cannot be told.  ``gradient=False``: the pass alone."""
@@ -72,6 +84,7 @@ def read(run, given, weights, gradient: bool = True) -> Reading | None:
     try:
         with (
             FakeTensorMode(allow_non_fake_inputs=True) as mode,
+            _Unaddressed(),
             torch.set_grad_enabled(gradient),
         ):
             given = [mode.from_tensor(t.detach()).requires_grad_(t.requires_grad) for t in given]  # fmt: skip # noqa: E501

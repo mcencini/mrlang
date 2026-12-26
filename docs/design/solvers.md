@@ -31,8 +31,37 @@ the solution:
   `j`'s value is `rho (G_j w + u_j)` for the final `w` and `u_j` of that run.
 
 The adjoint of each is the same solve with `D^T`, and `D^T = D` for the proximal
-step of a convex function. Random shifts (wavelet, low rank) are left out of
-`D`, since the map to differentiate is not a different one in every iteration.
+step of a convex function.
+
+**Random shifts** (wavelets, blocks). The solver approaches a fixed point of the
+*mean* step over all shifts. At any one shift the image is no fixed point, and
+`D (1 - s N)` there has eigenvalues above 1. Taking `D` at shift zero, as we did
+first, gave gradients about right after 10 steps, their own size off after 40, and up
+to 400 times off after 150, with either edges, for blocks as for wavelets, in FISTA as
+in ADMM. So the linear solve draws a new shift for every step too, from a generator of
+its own, and is a stochastic iteration as the solve itself is. FISTA's momentum then
+starts again whenever the image moves by less than in the step before, at the earliest
+after five steps (the speed restart of Su, Boyd and Candès, JMLR 17, 2016, section 5).
+The error is that between two unrolled runs with other shifts, 0.1 to 0.5 of the
+gradient after 40 to 150 steps of an undersampled image. Who needs an exact derivative
+of the program takes `randshift=False` or an unrolled network.
+
+**`D` in C++.** For wavelets, both kinds of blocks and averages of them (`priors.Slope`)
+the solver takes `D` or its transpose at the solution itself, by the functions that the
+layers use for their gradients (`prox_back`), with the solver's random shifts: nothing
+is recorded and no step goes through Python. A gradient of 40 steps then takes about as
+long as its solve. 384 x 384, eight coils, one CPU core, gradient by PyTorch's record of
+the step / by C++ / the solve, in ms: wavelets in FISTA 592 / 349 / 305, in ADMM
+1490 / 1164 / 1114; blocks 374 / 300 / 257 and 1271 / 1051 / 1116. A step of the user's
+own, or one on real or double numbers, is still recorded once for each step.
+
+**A solve that does not converge** is an error, not a wrong gradient. Where a step is
+not known to be that of a convex function (mirrored edges, blocks cut at an edge, a
+function of the user's) or its shifts are drawn, what is left of the linear system is
+computed at the end, for one product with `N` more. FISTA tries once more without
+momentum, then a `RuntimeError` says what to change. In 487 random solves with right
+gradients at most 4.4 times the right-hand side was left with shifts; the limit is 10
+there and 2 elsewhere (`LEFT`).
 
 ## Steps as layers
 
@@ -460,6 +489,29 @@ takes no longer than a copy. The gradients by the learned numbers change by 1e-5
 2e-4, those by the data by 8e-4: at an entry whose magnitude is just at the threshold the
 derivative jumps.
 
+### What still comes back to Python
+
+`mr.solver_plan` says for a solve what in its loop is Python code. One CPU core, 32 x 32,
+4 coils, us a step:
+
+| | in Python | in C++ |
+|---|---|---|
+| FISTA, wavelets of normalized images | 183 | 30 |
+| ADMM, infimal convolution | 1160 to 1960 | 126 |
+| conjugate gradients, 20 images with a mask each | 390 | 200 |
+| the same, 50 images | 1150 | 550 |
+| the same, 20 images of 128 x 128, 8 coils | 9.9 ms | 7.8 ms |
+
+A series whose images have different operators is one list of steps, each of which reads
+and writes from its place on (`Step::begin`), where the parts lie one behind the other in
+memory. Left as they are, because a call costs little beside what it starts:
+
+- functions, networks and steps of one's own, and bounds that are tensors;
+- gridding without its Toeplitz form, samples at single positions, swapped axes;
+- the smooth coil maps of a joint fit: a third of a fit at 32 x 32, a tenth at 192 x 192,
+  most of which is their arithmetic;
+- the outer steps of a joint fit with `mr.Voxelwise`: about a twentieth at 32 x 32.
+
 ### What a step does beside its products
 
 Traced on an A40 (23f5f443), Cartesian lines, 8 coils, ms an iteration:
@@ -481,6 +533,11 @@ waits for the host 1 to 2 % of the time. The vector passes move their arrays at 
 
 Together 5 to 6 % of a FISTA step, for a change in every line kernel and in the wavelets.
 Not built.
+
+With products by planes the same ADMM is about 46 ms an iteration: products 37, conjugate
+gradients 6.2, the prior 2.3. A step of conjugate gradients moves 11 to 12 images at 0.10
+ms each. Joining any two of its passes, or the prior's with the first of them, saves 1 to
+2 % of an iteration at most. Not built either: what is left there is the product's.
 
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.
@@ -1056,6 +1113,16 @@ On an A40, 200 steps, one solve, before that (d35af46) and with it (99ad8ee):
 The one with halves at 40 x 320^2 took 2.50 s, the first run after a pause of the card,
 and was not repeated.
 
+On a processor the image of `mr.admm` now lies in the order that suits the products, as
+with other priors (`_layout.plan`): 3 x 384^2, 8 coils, 40 % of the points, one core, 20
+products: 1.8 to 1.0 s, 47 to 50 MiB.
+
+The Fourier step runs in the loop: the compiled transforms, along up to three neighbouring
+axes at a time, and between them one pass that works out the number of every entry
+(`runtime/common/symbol.h`). 32^2, four coils, one core: 126 us an iteration of ADMM for
+1160 to 1960 when each step came back to PyTorch, and 2.6 ms for the start of a solve
+instead of 6.7 and more.
+
 ## Gauss-Newton
 
 `gauss_newton` and `irgnm` are one loop in `runtime/solvers.h`. With damping it refuses
@@ -1555,8 +1622,60 @@ geometric mean:
 |---|---|---|---|---|---|---|
 | iterations / best | 4.1 | 2.1 | 1.36 | 1.16 | 1.41 | 2.3 |
 
-So `rho=None`, the default of `mr.admm`, makes it a fifth (`_fitting_rho`). The image's
-size is that after five steps of conjugate gradients, there where the image is not
+A fifth was the first choice for `rho=None`, the default of `mr.admm`. It is best for the
+way to 1 % from zero; what a solve costs is products, and most are wanted beyond that. So
+it was measured again, with products to 1 and 0.3 % and volumes among the cases (72 x 72
+and 24 to 32 voxels an axis, lines, radial and spiral, with and without a basis), and is
+a seventh now, 1.4 times the `rho`; for blocks of low rank, whose first singular value is
+far above the others, a tenth (`LocallyLowRank._strength`). Products over those with a
+fifth, geometric mean, planes and volumes, to 1 and 0.3 %:
+
+| `rho` over that of a fifth | 1.4 | 2 | 2.8 |
+|---|---|---|---|
+| total variation, planes | 0.91, 0.76 | 0.95, 0.64 | 1.28, 0.55 |
+| the same, volumes | 0.88, 0.86 | 1.01, 0.68 | 1.06, 0.69 |
+| TGV, planes | 0.73, 0.73 | 0.72, 0.46 | 0.67, 0.32 |
+| wavelets, planes | 1.04, 0.40 | 1.07, 0.33 | 1.45, 0.50 |
+| low rank, planes | 0.78, 0.78 | 0.68, 0.64 | 0.66, 0.64 |
+| the same, volumes | 0.79, 0.83 | 0.74, 0.77 | 0.79, 0.82 |
+
+(A case that did not arrive in 100 iterations counts as three times its products there,
+which makes the second numbers of TGV and wavelets rough.) Off the grid with a basis the
+smaller `rho` stays the better one, by up to a third.
+
+The image that gives `rho` its size, five steps of conjugate gradients, is then the start,
+unless there is an `x0`: it was thrown away before. Against a start from zero that is 5 to
+18 % fewer products to 1 %, for wavelets between 18 % fewer and 1 % more. `x` takes its
+array, on every way through (`_own`), so the peak of memory stays: 37.1 MiB for total
+variation at 96^3, 54.9 for four coefficients at 64^3, 57.8 for low rank, 40.2 for
+wavelets, all as before within 0.3.
+
+Both together on other data (`bench/iterations.py`: other sizes, seeds, noise and
+weights, 64 cases), products over those before, to 3, 1, 0.3 and 0.1 %: total variation
+0.89, 0.93, 0.86, 0.77; TGV 0.84, 0.86, 0.67, 0.87; low rank 0.84, 0.84, 0.84, 0.82;
+wavelets 0.82, 0.90, 0.95, 0.51; wavelets with total variation 0.79, 0.83, 0.82, 0.63. The
+worst is low rank with a strong weight on a spiral, 1.6 times as many.
+
+One more rule that moves `rho` was tried: the dual's step over the split's, both of the
+size of an image, is near one at the best `rho`, above two where it is too small and
+below a half where it is too large. It tells the direction in nearly all of 22 cases, and looked
+at after 5, 10, 20, 40 and 80 iterations it rescues a `rho` that is four times off. In the
+form that holds no more arrays it was no better than the constant above.
+
+What is known before a solve does not tell the losing cases apart. In 87 more cases, with
+six values of `rho` each, the choice above took 1.2 times the products of the best of the
+six in the mean and 2.2 times at worst. For low rank neither the weight against the
+operator's largest eigenvalue nor what five steps of conjugate gradients leave of the
+residual goes with the best `rho`: with the strongest weight it was a third of the chosen
+one on a radial plane, and twice as large or more on radial and spiral volumes. For total
+variation the operator's strength on the image, `c = <x, b> / <x, x>` after those five
+steps, seemed to: `rho / (1 + rho / c)` took 1.10 times the best for 1.23 on 24 cases
+that had not chosen it. On other ones it did not last: the same products over 32 cases in
+planes (0.96 to 1 %, 1.00 to 0.3 and 0.1 %), and among five volumes one that took 2.5
+times as many. Not built.
+
+In `_rhos` the size of the image
+is that after five steps of conjugate gradients, there where the image is not
 empty. For data off the grid with a basis the
 first step alone gave an image five to ten times too small, and so a `rho` as much too
 large. Distance to the solution after 20 iterations, 16 x 24 x 24, 6 coils, 4
@@ -1565,7 +1684,7 @@ products); radial, total variation 9.1 to 2.9 (28, 46), wavelets 78 to 21 (22, 3
 rank 50 to 1.4 (23, 65). Images that a prior looks at one by one, such as the coefficients
 of a basis, count by their mean size: the largest one alone made `rho` three to ten times
 too small for 0.2 % on Cartesian data, their geometric mean three times too large on radial
-data. (With the mean, the threshold of 0.2 takes 1.3 and 1.6 times the best value's
+data. (With the mean, a threshold of 0.2 takes 1.3 and 1.6 times the best value's
 iterations to 1 % with a basis; the table above has the largest one.) Every prior says how its threshold compares with such an image:
 entries shrunk together by the square root of their number, blocks by their weight over
 the square root of their entries.

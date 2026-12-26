@@ -1,10 +1,12 @@
 """Many steps of a block as one loop in C++ (``_turns.py``): the same numbers as the
 steps one after another, and nothing of the caller's is written into."""
 
+from functools import partial
+
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _fixed_point, _tape, _turns
+from mrlang import _fixed_point, _reading, _tape, _turns
 from test_blocks import problem
 
 P = mr.priors
@@ -277,6 +279,38 @@ def test_what_a_network_raises_ends_the_loop():
         assert net.seen == 3
         net.fails = None
         assert torch.equal(solve(A.N, b), want)
+
+
+INSIDE = {
+    "normal": lambda A, x: A.N(x),
+    "forward": lambda A, x: A(x),
+    "cg": lambda A, x: mr.cg(A.N, x, lam=0.1, iters=3),
+    "fista": lambda A, x: mr.fista(A.N, x, P.L1(0.1), iters=3),
+    "admm": lambda A, x: mr.admm(A.N, x, P.TotalVariation((0, 1), 0.1), iters=3),
+    "loop": lambda A, x: mr.Unrolled(mr.ADMMBlock(P.L1(0.1), cg_iters=3), 3)(A.N, x),
+    "prox": lambda A, x: P.Wavelet((0, 1), 0.1).prox(x + 0, 1.0),
+}
+
+
+@pytest.mark.parametrize("before", [False, True], ids=["first", "after a run"])
+@pytest.mark.parametrize("what", INSIDE)
+def test_a_network_with_mrlang_inside_is_not_read(what, before):
+    """Reading what a network costs hands on arrays without values: no kernel may
+    run on them, and nothing of them may stay with the operator."""
+
+    def run(A, x):
+        out = INSIDE[what](A, x)
+        return out if isinstance(out, torch.Tensor) else out[0]
+
+    for gradient in (False, True):
+        A, b = problem("cpu", (16, 12))
+        fresh, _ = problem("cpu", (16, 12))
+        if before:
+            run(A, b)
+        given = [b.clone().requires_grad_(gradient)]
+        assert _reading.read(partial(run, A), given, [], gradient) is None
+        with torch.no_grad():
+            assert torch.equal(run(A, b), run(fresh, b))
 
 
 def test_a_loop_inside_the_loop():

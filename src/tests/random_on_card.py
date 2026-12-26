@@ -258,13 +258,17 @@ def handed_over():
     return _runtime.LINE_CALLS["fused"], _runtime.LINE_CALLS["plain"]
 
 
-def not_taken(at) -> list[int]:
-    """The lengths of a case that no line kernel transforms, such as 82 = 2 x 41: the
-    plain kernel is then the right one."""
+def not_taken(at) -> str:
+    """Why no line kernel takes a case, so that the plain one is right: a length that
+    none transforms, such as 82 = 2 x 41, or more coefficients than meet in a block."""
     from mrlang import _runtime
 
     lengths = {*at["spatial"], at.get("readout", at["spatial"][-1])} - {1}
-    return sorted(n for n in lengths if not _runtime.transforms(n))
+    if long := sorted(n for n in lengths if not _runtime.transforms(n)):
+        return f"lengths {long}"
+    rank = at["image"][0] if len(at["image"]) > len(at["spatial"]) else 1
+    many = at["single"] and rank > 16  # MRLANG_LINES_MOST
+    return f"{rank} coefficients" if many else ""
 
 
 class Turn:
@@ -309,6 +313,12 @@ def off_by(seed):
             if not why.startswith("NotImplementedError"):
                 wrong[f"{name} {k}"] = why[:160]
         seconds[name] = round(time.perf_counter() - t, 1)
+    if seed % 6 == 0:  # an implicit gradient against that of 40 to 150 steps
+        t = time.perf_counter()
+        far, most, how = solves.long_gap(seed, 2, sides=(64, 80, 96), device=DEVICE)
+        if not far < most:
+            wrong["gradient of a long solve"] = f"{far:.2f}, allowed {most:.2f}: {how}"
+        seconds["long"] = round(time.perf_counter() - t, 1)
     return wrong, says, seconds
 
 
@@ -349,7 +359,7 @@ def main():
         if card and plain:
             handed = f"{plain} products to the plain kernel, {fused} not"
             if others := not_taken(draw(seed)[0]):
-                says = [*says, f"({handed}: lengths {others})"]
+                says = [*says, f"({handed}: {others})"]
             else:
                 wrong["handed over"] = handed
         what = KINDS[seed % len(KINDS)]

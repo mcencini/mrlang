@@ -720,7 +720,7 @@ def _within(
         bend = float(bent.mean())
     damping = precond.damping
     if damping is None:
-        damping = 0.0 if smooth is None else 0.1
+        damping = 0.05 if smooth is None else 0.1
     rho, hold = precond.rho * energy, 0.0 if recorded else damping * energy
     shift = rho + hold
     apart = {} if smooth is None else {smooth: bend + shift + ridge}

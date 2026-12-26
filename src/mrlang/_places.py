@@ -150,7 +150,10 @@ def replay(priors: Sequence) -> Callable[[], None]:
 
 def each(run: Callable, priors: Sequence, stack, x0=None) -> torch.Tensor:
     """``run(b, x0)`` of every image of a stack."""
-    out = torch.empty_like(stack, memory_format=torch.contiguous_format)
+    if isinstance(x0, list):  # nobody else holds it: read before it is written
+        out = x0 = x0.pop()
+    else:
+        out = torch.empty_like(stack, memory_format=torch.contiguous_format)
     back = replay(priors)
     for i, b in enumerate(stack):
         back()
@@ -338,9 +341,13 @@ class Places(_Solve):
         With a ``stack`` of images (and of ``x0``) in place of the one planned
         for, all of them: the maps of a part are brought once."""
         given = self.b[None] if stack is None else stack
-        if x0 is not None and stack is None:
-            x0 = x0[None]
-        out = torch.empty_like(given, memory_format=torch.contiguous_format)
+        if isinstance(x0, list):  # nobody else holds it: read before it is written
+            out = x0 = x0.pop().reshape(given.shape)
+        else:
+            if x0 is not None and stack is None:
+                x0 = x0[None]
+            how = {"memory_format": torch.contiguous_format}
+            out = torch.empty_like(given, **how)
         sizes = [_items.size(whole, tol) for whole in given]
         for at in self.starts():
             self._open(at)

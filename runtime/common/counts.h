@@ -204,6 +204,17 @@ constexpr double ACROSS = 8;
 
 inline double log2(int64_t n) { return std::log2(double(std::max<int64_t>(n, 2))); }
 
+/// The trips through memory of the library's transform of so many places: one more where
+/// a prime above 13 is in the length.  A40, 8 coils there and back, against the length
+/// below: 164^3 (41) 6.6 ms more, a trip along each axis is 6.3; 134^3 (67) 3.4 of 3.4,
+/// 40 x 255 x 255 (17) 1.7 of 2.6, 40 x 262 x 256 (131) 1.2 of 1.3; 135^3 (5) nothing.
+inline int64_t library_trips(int64_t n) {
+  for (int64_t p : {2, 3, 5, 7, 11, 13})
+    while (n % p == 0)
+      n /= p;
+  return n > 1 ? 2 : 1;
+}
+
 using planes::steps;
 
 /// The passes of the plain kernel, each one call for all there is.
@@ -214,11 +225,11 @@ inline std::vector<Pass> plain(const Operator &op) {
     Pass p;
     if (const Link &s = chain[i]; s.transform) {
       const double v = s.points();
-      p.moved = 2 * COMPLEX * v;
       p.flight = COMPLEX * v;
       p.library = true;
       p.apart = std::find(s.axes.begin(), s.axes.end(), -1) == s.axes.end();
       for (int a : s.axes) {
+        p.moved = 2 * COMPLEX * v * library_trips(s.length(a));
         p.work = v * log2(s.length(a));
         found.push_back(p);
       }
@@ -584,11 +595,11 @@ inline std::vector<Pass> callbacks(const Operator &op, bool alone) {
     Pass p = one;
     if (s.transform) {
       const double v = s.points();
-      p.moved = 2 * COMPLEX * v;
       p.calls = calls;
       p.library = true;
       p.apart = std::find(s.axes.begin(), s.axes.end(), -1) == s.axes.end();
       for (std::size_t j = 0; j + (alone ? 1 : 0) < s.axes.size(); ++j) {
+        p.moved = 2 * COMPLEX * v * library_trips(s.length(s.axes[j]));
         p.work = v * log2(s.length(s.axes[j]));
         found.push_back(p);
       }

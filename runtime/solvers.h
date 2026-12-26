@@ -72,6 +72,7 @@ struct Step {
   // Null, or a weight (coils, places, ...) that lies in memory in another
   // order of its axes, and is brought into this one a few places at a time.
   const Gather *gather;
+  int64_t begin[2]; // of what it reads and writes, in bytes from their buffers' start
 };
 
 /// The input may be written over, and may be the output; the answer is added to what
@@ -133,13 +134,15 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
   for (int64_t i = 0; i < A.count; ++i) {
     Step &s = A.steps[i];
     const int32_t in = named(s.in), out = named(s.out);
+    void *const from = static_cast<char *>(A.buffers[in]) + s.begin[0];
+    void *const to = static_cast<char *>(A.buffers[out]) + s.begin[1];
     switch (s.kind) {
     case LINES:
     case KERNEL: {
       // A memref starts with two pointers to its data.
-      s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[in]);
+      s.args[0] = s.args[1] = reinterpret_cast<int64_t>(from);
       int64_t *o = s.args + s.output_slot;
-      o[0] = o[1] = reinterpret_cast<int64_t>(A.buffers[out]);
+      o[0] = o[1] = reinterpret_cast<int64_t>(to);
       if (s.kind == LINES) {
         const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
         Ends *const ends = A.ends && A.ends->parts ? A.ends : nullptr;
@@ -147,7 +150,7 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
           return bad;
         break;
       }
-      if (int bad = s.gather ? v.spread(s, A.buffers[in], A.buffers[out]) : launch(s, s.args))
+      if (int bad = s.gather ? v.spread(s, from, to) : launch(s, s.args))
         return bad;
       break;
     }
@@ -156,7 +159,7 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
         return bad;
       break;
     default:
-      v.combine(s.kind == ADD, s.factor, A.buffers[in], A.buffers[out], s.size);
+      v.combine(s.kind == ADD, s.factor, from, to, s.size);
     }
   }
   return 0;
@@ -405,11 +408,14 @@ enum ProxKind : int32_t {
   PROX_SCALE = 2, // z / (1 + weight step)
   PROX_CLAMP = 3, // the parts of z are at least zero
   PROX_LOW_RANK = 4,
-  PROX_WAVELET = 5, // soft thresholding of a transform, on a shifted grid
-  PROX_TANGENT = 6, // the derivative of PROX_SOFT, at a point
-  PROX_ABOVE = 7,   // z is real, and at least `weight`
-  PROX_LIST = 8,    // `count` steps one after the other, each on a part of z
-  PROX_AVERAGE = 9, // the mean of `count` steps, each `count` times as long, on one z
+  PROX_WAVELET = 5,     // soft thresholding of a transform, on a shifted grid
+  PROX_TANGENT = 6,     // the derivative of PROX_SOFT, at a point
+  PROX_ABOVE = 7,       // z is real, and at least `weight`
+  PROX_LIST = 8,        // `count` steps one after the other, each on a part of z
+  PROX_AVERAGE = 9,     // the mean of `count` steps, each `count` times as long, on one z
+  PROX_NORMALIZED = 10, // the step each[0] of z over its norms, times these
+  PROX_BALL = 11,       // sizes of at most `weight`, over the joint entries of `layout`
+  PROX_BOX = 12,        // both parts of z between `weight` and `high`
 };
 
 constexpr int MAX_RANK = 8;
@@ -434,11 +440,16 @@ struct Prox {
   int64_t coefficients;  // the buffer for those of PROX_WAVELET; for
                          // PROX_LOW_RANK its working memory, for PROX_AVERAGE see
                          // `average`, else -1
-  void *point;           // PROX_TANGENT: where the derivative is taken
+  void *point;           // PROX_TANGENT: where the derivative is taken.  With one,
+                         // PROX_LOW_RANK and PROX_WAVELET are `prox_back` there.
+                         // PROX_NORMALIZED: a double for every norm,
+                         // given if `ahead`, else the room for them
   Prox *each;            // PROX_LIST, PROX_AVERAGE: none of them PROX_HOST
   int64_t from;          // in such a list, the first entry of its part
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
   void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
+  int64_t ahead;         // PROX_WAVELET at a point: the derivative, not its transpose
+  double high;           // PROX_BOX
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -510,6 +521,10 @@ inline void works_in(Prox &g, int64_t buffer) {
     works_in(g.each[j], buffer);
 }
 
+template <class V>
+int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, int64_t turn,
+              int slot);
+
 /// The buffer z becomes prox(z).
 template <class V>
 int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, int64_t turn,
@@ -525,10 +540,26 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   }
   if (g.kind == PROX_AVERAGE)
     return average(v, buffers, g, index, z, step, turn, hooks);
+  if (g.kind == PROX_NORMALIZED) {
+    void *const whole = buffers[z];
+    cx *const own = static_cast<cx *>(whole) + g.from;
+    double *const norms = static_cast<double *>(g.point);
+    if (g.ahead)
+      v.scale(own, norms, g.layout, true);
+    else
+      v.normalize(own, norms, g.layout);
+    buffers[z] = own;
+    const int bad = prox(v, buffers, g.each[0], index, z, step, turn, hooks);
+    buffers[z] = whole;
+    v.scale(own, norms, g.layout, false);
+    return bad;
+  }
   const double t = g.weight * step;
   const int64_t *shift =
       g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : nullptr;
   void *a = static_cast<cx *>(buffers[z]) + g.from;
+  if (g.point && g.kind != PROX_TANGENT)
+    return prox_back(v, buffers, g, a, g.point, step, turn, -1);
   switch (g.kind) {
   case PROX_HOST:
     v.flush();
@@ -548,6 +579,12 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     return 0;
   case PROX_ABOVE:
     v.above(a, g.weight, g.size);
+    return 0;
+  case PROX_BALL:
+    v.shrink(a, g.weight, g.layout, true);
+    return 0;
+  case PROX_BOX:
+    v.boxed(a, g.weight, g.high, g.size);
     return 0;
   case PROX_TANGENT:
     if (t > 0)
@@ -602,7 +639,7 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
 /// z <- the transpose of the derivative of prox(point), applied to z; `point` is kept.
 /// For PROX_WAVELET, whose buffer has room for two arrays of coefficients, and
 /// PROX_LOW_RANK.  To `slot`, unless negative, the derivative by the threshold of
-/// Re <z, prox(point)>.
+/// Re <z, prox(point)>.  With `ahead` not the transpose, but the derivative itself.
 template <class V>
 int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, int64_t turn,
               int slot) {
@@ -643,19 +680,21 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
     v.roll(image, dense, c, inside, g.rank, g.shape, shift, 1);
     return v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, filters, g.taps, mode);
   };
+  const float *const second = g.filters + 2 * g.taps;
   if (analysis(point, p, g.filters, g.modes[0]) ||
-      analysis(z, q, g.filters + 2 * g.taps, g.modes[0] & g.modes[1]))
+      analysis(z, q, g.ahead ? g.filters : second, g.modes[0] & (g.ahead ? -1 : g.modes[1])))
     return 1;
   v.tangent(q, p, t, 0, g.layout, slot);
-  const int mode = g.modes[0] | g.modes[1];
-  if (g.levels && g.modes[0] == (g.modes[0] & g.modes[1])) { // no mirror
+  const float *const back = g.ahead ? second : g.filters;
+  const int mode = g.ahead ? g.modes[1] : g.modes[0] | g.modes[1];
+  if (g.levels && (g.ahead || g.modes[0] == (g.modes[0] & g.modes[1]))) { // no mirror
     Prox h = g;
-    h.filters = g.filters - 2 * g.taps; // those of the way back come second there
+    h.filters = back - 2 * g.taps; // those of the way back come second there
     h.modes[1] = mode;
     if (int done = v.levels(h, z, q, shift, 0.0, false, true); done != 2)
       return done;
   }
-  if (v.wavelet(g.function, q, g.rank, inside, g.back, g.count, g.filters, g.taps, mode))
+  if (v.wavelet(g.function, q, g.rank, inside, g.back, g.count, back, g.taps, mode))
     return 1;
   v.roll(q, inside, z, dense, g.rank, g.shape, shift, -1);
   return 0;
@@ -677,7 +716,10 @@ struct Fista {
   int32_t started; // x is not zero: it gets the first prox
   int32_t result;  // on return, the buffer that holds the image
   int32_t optimized; // see `pogm`; p, q and r are not used then
-  int32_t padding;
+  // The momentum starts again where the image moves by less than in the step before,
+  // after so many steps at the least; 0: never.  W. Su, S. Boyd, E. J. Candes, J. Mach.
+  // Learn. Res. 17 (2016), section 5 ("speed restart").
+  int32_t restart;
 };
 
 /// The momentum of the proximal optimized gradient method: D. Kim, J. A. Fessler,
@@ -808,6 +850,8 @@ template <class V> int64_t fista(V &v, Fista &f) {
   // theirs is not that of the image.
   const bool shares =
       f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
+  double speed = 0;
+  int64_t since = 0;
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool still = i == 0 && !f.started; // N 0 = 0
     const bool look = f.tol > 0 && i % f.check == 0 && !still;
@@ -851,6 +895,16 @@ template <class V> int64_t fista(V &v, Fista &f) {
       v.flush();
       if (f.hooks.monitor(f.hooks.context, i, z))
         return -1;
+    }
+    if (f.restart > 0 && i + 1 < f.iters) {
+      double moved;
+      v.distance(buffers[z], buffers[x], S0, f.n);
+      v.read(S0, 1, &moved);
+      if (++since > f.restart && moved < speed) {
+        t = 1.0;
+        since = 0;
+      }
+      speed = moved;
     }
     const double next = longer(t), m = (t - 1.0) / next;
     t = next;

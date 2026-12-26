@@ -834,7 +834,7 @@ def test_admm_without_the_step_nobody_reads(device, native, warm, monkeypatch):
 
     denoiser = mr.priors.ImplicitPrior(lambda v: shrink(v, 1.0))
     priors = [denoiser, mr.priors.TotalVariation((-2, -1), 0.05)]
-    how = {"iters": 5, "x0": b if warm else None}
+    how = {"iters": 5, "x0": b if warm else None, "rho": 0.5}
     how["monitor"] = lambda i, x: seen.append(i)
     want = mr.admm(A.N, b, priors, **how)
     # One more finds out whether the prior has something to differentiate.
@@ -1027,6 +1027,34 @@ def test_a_rho_that_fits(name):
     assert _solvers._fitting_rho(A.N, b, nothing, b.device) == 0.5
 
 
+@pytest.mark.parametrize("way", ["whole", "places", "stack", "python", "gradient"])
+def test_admm_starts_from_the_image_that_gave_rho(way, monkeypatch):
+    """The one that a start and a ``rho`` of one's own give, on every path."""
+    P, S = mr.priors, (-2, -1)
+    g = torch.Generator().manual_seed(4)
+    maps = torch.randn(4, 24, 20, dtype=torch.complex64, generator=g) + 2
+    A = mr.Sense(maps, mask=(torch.rand(24, 1, generator=g) < 0.6).float())
+    lead = (3,) if way == "stack" else ()
+    x = torch.randn(*lead, 24, 20, dtype=torch.complex64, generator=g)
+    x[..., 6:18, 5:15] += 4
+    b = A.H(A(x))
+    prior = P.L1(0.05) if way == "places" else P.TotalVariation(S, 0.05)
+    if way == "places":
+        monkeypatch.setenv("MRLANG_PLACES", "4")
+    if way == "python":
+        monkeypatch.setattr(_native, "library", lambda *_: None)
+    kept = b.clone()
+    rho = _solvers._fitting_rho(A.N, b, [prior], b.device)
+    b.requires_grad_(way == "gradient")
+    got = mr.admm(A.N, b, prior, iters=4)
+    start = mr.cg(A.N, kept, iters=5)
+    want = mr.admm(A.N, b, prior, iters=4, rho=rho, x0=start)
+    # The images of a stack share the steps that find it.
+    assert rel(got, want) < (1e-3 if lead else 1e-5) and torch.equal(b, kept)
+    assert rel(mr.admm(A.N, b, prior, iters=4, rho=rho), want) > 2e-3
+    assert not mr.admm(A.N, b, prior, iters=0).any()
+
+
 def test_each_prior_has_a_rho_that_fits_it():
     """Weights thirty times apart: the same solution, sooner, and the same gradients."""
     P, S = mr.priors, (-2, -1)
@@ -1045,7 +1073,7 @@ def test_each_prior_has_a_rho_that_fits_it():
 
     with torch.no_grad():
         priors = [P.L1(0.03), P.TotalVariation(S, 1e-3), P.TotalVariation(S, 0.03)]
-        rho, fitted = _solvers._fit(A.N, b, priors, b.device)
+        rho, fitted, _ = _solvers._fit(A.N, b, priors, b.device)
         first = _solvers._fitting_rho(A.N, b, priors[:1], b.device)
         assert fitted[0] is priors[0] and rho == pytest.approx(first)
         assert float(fitted[1](x)) == pytest.approx(float(priors[1](x)), rel=1e-5)
@@ -1215,8 +1243,101 @@ def test_a_prior_made_of_others_is_a_list_of_steps(solver):
     assert float(got[0].real.min()) >= 0.1 or solver == "admm"
     assert "stays in C++" in _native.describe(N, [prior(False)], b)
     assert "calls Python" in _native.describe(N, [prior(True)], b)
-    called = mr.priors.Parts((3, mr.priors.Normalized(mr.priors.L1(0.1))), (2, None))
+    called = mr.priors.Parts((3, mr.priors.ImplicitPrior(abs)), (2, None))
     assert "calls Python" in _native.describe(N, [called], b)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("axes", [(-2, -1), (-1,), (0,), (0, 2), (0, 1, 2)])
+@pytest.mark.parametrize("inner", ["wavelet", "l1", "both"])
+def test_a_step_on_normalized_parts_stays_in_cpp(device, held, axes, inner):
+    """Of norms of what comes in and of norms that a joint fit holds."""
+    P = mr.priors
+    b = cplx(5, 40, 72, seed=4).to(device)
+    b *= torch.logspace(-2, 2, 5, device=device)[:, None, None]
+    if axes == (-2, -1) and not held:
+        b[1] = 0  # a part without a norm
+    N = mr.Diagonal(cplx(5, 40, 72, seed=5).real.abs().to(device) + 0.5)
+    waves, l1 = P.Wavelet((-2, -1), 0.02, seed=3), P.L1(0.01)
+    prior = P.Normalized(
+        {"wavelet": waves, "l1": l1, "both": P.Successive(waves, l1)}[inner], axes
+    )
+    if held:
+        prior = prior._near(b)
+        assert prior._held is not None
+    assert "stays in C++" in _native.describe(N, [prior], b)
+
+    class InPython(P.Prior):
+        prox = staticmethod(prior.prox)
+
+    waves._generator.manual_seed(3)
+    got = mr.fista(N, b, prior, iters=7, step=0.5)
+    waves._generator.manual_seed(3)
+    want = mr.fista(N, b, InPython(), iters=7, step=0.5)
+    rel = (got - want).flatten(1).norm(dim=1) / want.flatten(1).norm(dim=1).clamp(1e-9)
+    assert float(rel.max()) < 2e-6
+    assert float((want - b).norm()) > 1e-2 * float(b.norm())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+@pytest.mark.parametrize("which", ["box", "ball", "ball of channels", "of parts"])
+def test_bounds_stay_in_cpp(device, solver, which):
+    P = mr.priors
+    b = cplx(5, 40, 72, seed=4).to(device)
+    b[0, :3] = 0
+    N = mr.Diagonal(cplx(5, 40, 72, seed=5).real.abs().to(device) + 0.5)
+    prior = {
+        "box": lambda: P.Box(-0.3, torch.tensor(0.5)),
+        "ball": lambda: P.Ball(0.7),
+        "ball of channels": lambda: P.Ball(1.5, joint_axes=0),
+        "of parts": lambda: P.Parts((2, P.Ball(0.4, 0)), (3, P.Box(0.0, 0.2))),
+    }[which]()
+
+    class InPython(P.Prior):
+        prox = staticmethod(prior.prox)
+
+    assert "stays in C++" in _native.describe(N, [prior], b)
+    how = {"step": 0.5} if solver == "fista" else {"rho": 0.3}
+    got = getattr(mr, solver)(N, b, prior, iters=7, **how)
+    want = getattr(mr, solver)(N, b, InPython(), iters=7, **how)
+    assert rel(got, want) < 1e-6 and rel(got, b) > 0.1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("which", ["apart", "nested", "one image", "a function"])
+def test_different_operators_side_by_side(device, which):
+    """Each reads and writes its part of the image, in C++; a function of one's own
+    among them is given its part, too."""
+    size = 24, 20
+    maps = cplx(3, *size, seed=1).to(device)
+    masks = [(cplx(*size, seed=9 + t).real > -0.3).to(device) for t in range(4)]
+    A = [mr.Sense(maps, mask=m) for m in masks]
+    D = mr.Diagonal(cplx(*size, seed=5).to(device))
+    E, D = [a.N for a in A], D.N
+    twice = mr.TorchOp(lambda v: 2 * v, size, size, adjoint=lambda v: 2 * v)
+    series = mr.block_diag([E[0], 0.5 * E[1], D, mr.Identity(size), E[2] + 0.1 * D])
+    whole = mr.Identity(series.ishape)
+    N = {
+        "apart": lambda: series,
+        "nested": lambda: mr.block_diag([series, 2.0 * series + 0.5 * whole]),
+        "one image": lambda: mr.stack(A).N,
+        "a function": lambda: mr.block_diag([E[2], 0.5 * twice, E[3]]),
+    }[which]()
+    b = cplx(*N.ishape, seed=6).to(device)
+    called = "calls Python" in _native.describe(N, [], b)
+    assert called == (which == "a function")
+    got = mr.cg(N, b, lam=0.3, iters=12, tol=0.0)
+    r = b.clone()
+    x, p = torch.zeros_like(b), r
+    for _ in range(12):
+        q = N(p) + 0.3 * p
+        a = r.abs().square().sum() / (p.conj() * q).sum()
+        x, new = x + a * p, r - a * q
+        p = new + new.abs().square().sum() / r.abs().square().sum() * p
+        r = new
+    assert rel(got, x) < 1e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)
