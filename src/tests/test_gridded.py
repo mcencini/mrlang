@@ -11,7 +11,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _gridded, _nufft, _runtime
+from mrlang import _gridded, _linop, _nufft, _runtime
 from mrlang._apply import _memref, form
 from mrlang._linop import resolved
 from mrlang._native import Ends
@@ -295,11 +295,19 @@ def _encodings(scan):
     yield "a basis, one coil", F @ mr.Coils(maps[:1, None], (3, *n))
     F = mr.NUFFT(k, (2, 3, *n), w, basis=b, **how)
     yield "segments", F @ mr.Coils(maps[:, None], (3, *n)) @ mr.Multiply(c, n)
+    bank, scale = scan.noise(2, 6, 5, 4), torch.from_numpy(scan.rng.uniform(1, 2, n))
+    given = {"oversampling": 2.0, "scale": scale.float()}
+    small = mr.CoilKernels(bank, (3, *n))
+    yield "made maps, segments", F @ small @ mr.Multiply(c, n)
+    F = mr.NUFFT(k, (2, *n), w, **how)
+    yield "made maps", F @ mr.CoilKernels(bank, n)
+    yield "made maps, scaled", F @ mr.CoilKernels(bank, n, **given)
 
 
 NAMES = [
     *("images", "one image", "coils", "no weights", "one coil", "16 bits"),
     *("a basis", "a basis, one coil", "segments"),
+    *("made maps", "made maps, scaled", "made maps, segments"),
 ]
 
 
@@ -316,9 +324,19 @@ def forms():
     return {form(op, **kinds)[0] for op in build_kernels.grid_catalog()}
 
 
+def _at_home(to):
+    def moved(t, *args, **kwargs):
+        args = [a for a in args if a != torch.device("cuda")]
+        return to(t, *args, **kwargs) if args or kwargs else t
+
+    return moved
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_an_encoding_is_one_step(points, built, forms, monkeypatch, name):
-    scan = Scan(points, (14, 12, 16))
+    # The maps made for the last trip are others in two trips than in three.
+    scan = Scan(points, (12, 192, 9) if name == "made maps" else (14, 12, 16))
+    scan = Scan(points, scan.spatial, touch=name == "made maps")
     A = dict(_encodings(scan))[name]
     kernel = [torch.from_numpy(k) for k in scan.plan.kernel[::-1]]
     frame = scan.fine, kernel
@@ -331,8 +349,13 @@ def test_an_encoding_is_one_step(points, built, forms, monkeypatch, name):
     x, y = scan.noise(*A.ishape), scan.noise(*A.oshape)
     there, back = A._factors(), A.H._factors()
     cases = (there, x, A(x)), (back, y, A.H(y)), ([*back, *there], x, A.H(A(x)))
+    # Weights stay where they are: there is no card.
+    monkeypatch.setattr(torch.Tensor, "to", _at_home(torch.Tensor.to))
     for factors, given, want in cases:
-        steps = _gridded.joined(factors[::-1], torch.device("cuda"))
+        cuda = torch.device("cuda")
+        whole = _gridded.whole(_linop._product(factors), cuda)
+        factors = factors if whole is None else whole._factors()
+        steps = _gridded.joined(factors[::-1], cuda)
         assert len(steps) == 1, steps
         op = steps[0]._whole()
         got, _ = scan.run(built, op, given.reshape(op.ishape))

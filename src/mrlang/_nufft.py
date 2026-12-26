@@ -45,7 +45,7 @@ from ._linop import (
     keep_runs,
     run_places,
 )
-from ._runtime import nufft_library
+from ._runtime import gridded_takes, nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
 UPSAMPLING = 1.25  # bartorch's default
@@ -249,7 +249,8 @@ class _Points:
                     if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
                         raise RuntimeError("the kernel's transform could not be read")
                     lines.append(line)
-                self.framed = tuple(size), lines
+                if gridded_takes(self.given[1], size):
+                    self.framed = tuple(size), lines
         return self.framed or None
 
     def between(self, both: bool):
