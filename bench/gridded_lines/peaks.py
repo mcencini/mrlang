@@ -26,7 +26,7 @@ def case(shape, rank, up, coils=3, frames=40, count=40000):
     A = mr.NUFFT(traj, (coils, *image), **how) @ mr.Coils(maps, image)
     x = torch.randn(image, **new)
     y = A(x)
-    for way in (1, 0, 0, 1, 1, 0):
+    for way in (1, 0):
         tune(S.LINES, way)
         for name, f in (("forward", lambda: A(x)), ("adjoint", lambda: A.H(y))):
             f()
