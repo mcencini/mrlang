@@ -1054,6 +1054,10 @@ class NUFFT(LinearOperator):
             gridded = self._turned().H  # a copy of its own
             gridded.toeplitz = False
             return gridded._squared()
+        if "_partitions" in self.__dict__:  # slices excited together
+            from ._encodings import partitions_normal
+
+            return partitions_normal(*self._partitions, self.batch[0])
         # The bare handle, as the sets are made later by functions that hold it.
         with outside_transforms():
             out = bare(self)._toeplitz()
@@ -2154,6 +2158,7 @@ class NUFFT(LinearOperator):
     def _move(self, device: torch.device) -> None:
         """Make this transform, a copy of another, one of its own on
         ``device`` (a part on another card: ``_distributed``)."""
+        self.__dict__.pop("_partitions", None)
         for name in ("traj", "weights", "basis"):
             value = getattr(self, name)
             if value is not None:

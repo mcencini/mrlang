@@ -253,7 +253,7 @@ class LookLockerT1(LookLocker):
 def SmoothMaps(  # noqa: N802
     coils: int,
     spatial: Sequence[int],
-    a: float | Sequence[float] = 880.0,
+    a: float | Sequence[float | None] = 880.0,
     b: float = 32.0,
     oversampling: float = 2.0,
     device: torch.device | str = "cpu",
@@ -263,7 +263,9 @@ def SmoothMaps(  # noqa: N802
     ``W = (1 + a |k|^2)^(b/2)``, ``|k|`` one at the width of k-space, then an
     inverse FFT on a grid ``oversampling`` times as wide.  The size of the
     coefficients is then a Sobolev norm of the maps.  ``a`` may be one number
-    an axis.  (BART ``src/noir/utils.c``, ``linop_noir_weights_create``.)
+    an axis, and None along the slices of a simultaneous multislice scan, whose
+    maps have nothing to do with each other.  (BART ``src/noir/utils.c``,
+    ``linop_noir_weights_create``.)
 
     The block holds the frequencies whose weight is above 1e-8 of the largest
     (BART's ``nlinv --ksens-dims``, found here from ``a`` and ``b``).
@@ -278,6 +280,11 @@ def SmoothMaps(  # noqa: N802
     each = (a,) * len(spatial) if isinstance(a, int | float) else tuple(a)
     block, matrices, squares = [], [], 0.0
     for i, (n, w, a) in enumerate(zip(spatial, wide, each, strict=True)):
+        if a is None:  # a block for each place
+            block.append(n)
+            matrices.append(None)
+            squares = squares + torch.zeros(n, *(1,) * (len(spatial) - 1 - i))
+            continue
         reach = math.sqrt((least - 1.0) / a) if a > 0 else math.inf
         half = min(n // 2, math.ceil(min(reach, 1.0) * w))
         k = torch.arange(-half, min(half + 1, n - n // 2), dtype=torch.float64)
@@ -295,20 +302,29 @@ def SmoothMaps(  # noqa: N802
     def on(device: torch.device):
         """The weights and matrices where the coefficients are."""
         if device not in held:
-            held[device] = weights.to(device), [t.to(device) for t in matrices]
+            held[device] = (
+                weights.to(device),
+                [None if t is None else t.to(device) for t in matrices],
+            )
         return held[device]
 
     def forward(c: torch.Tensor) -> torch.Tensor:
         weights, matrices = on(c.device)
         m = c * weights
         for turns in matrices:  # the first axis goes last each time
-            m = torch.tensordot(m, turns, dims=([1], [1]))
+            if turns is None:
+                m = m.movedim(1, -1)
+            else:
+                m = torch.tensordot(m, turns, dims=([1], [1]))
         return m.contiguous()
 
     def adjoint(m: torch.Tensor) -> torch.Tensor:
         weights, matrices = on(m.device)
         for turns in matrices:
-            m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
+            if turns is None:
+                m = m.movedim(1, -1)
+            else:
+                m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
         return m * weights
 
     W = TorchOp(forward, small, (coils, *spatial), adjoint=adjoint, name="SmoothMaps")
@@ -319,7 +335,10 @@ def SmoothMaps(  # noqa: N802
     def on_grid(other: Sequence[int]) -> LinearOperator:
         """As smooth maps on another grid of the same field of view: the same
         coefficients, but for the factor between unitary transforms."""
-        a = [v * (m / n) ** 2 for v, m, n in zip(each, other, spatial, strict=True)]
+        a = [
+            None if v is None else v * (m / n) ** 2
+            for v, m, n in zip(each, other, spatial, strict=True)
+        ]
         return SmoothMaps(coils, other, a, b, oversampling, device)
 
     W.on_grid = on_grid
@@ -327,13 +346,17 @@ def SmoothMaps(  # noqa: N802
 
 
 def SmoothUnknown(
-    shape: Sequence[int], at: int, a: float = 440.0, b: float = 20.0
+    shape: Sequence[int],
+    at: int,
+    a: float | Sequence[float | None] = 440.0,
+    b: float = 20.0,
 ) -> LinearOperator:
     """Unknowns ``(maps, *spatial)`` of which map ``at`` is smooth: it is made
     from a block of its k-space under the weights of :func:`SmoothMaps`, which
     takes the first places of its image.  In front of a model, ``M @
     mr.SmoothUnknown(M.ishape, 2)``, as BART's ``moba`` has fields and flip
-    angles; such a map starts at zero."""
+    angles; such a map starts at zero.  ``a`` as in :func:`SmoothMaps`: None along
+    slices that are excited together."""
     shape = tuple(shape)
     W = SmoothMaps(1, shape[1:], a, b)
     block = tuple(W.ishape)
@@ -362,7 +385,10 @@ class JointCoils(NonlinearOperator):
     ``smooth`` makes the maps from their coefficients: :func:`SmoothMaps` with
     BART's defaults.  Those fill the first places of the last ``pages`` images
     of the unknowns; the places behind them count for nothing and stay as
-    they are.  The operator is bilinear in images and maps, and so are
+    they are.  ``slices``: the first spatial axis is of slices excited together,
+    and each has coil maps of its own (BART's ``moba -M``); the images then go
+    through ``DynamicNUFFT(..., slice_phase=)``.  The operator is bilinear in images
+    and maps, and so are
     its derivatives: ``S J dx + s W dc``.
     """
 
@@ -371,10 +397,14 @@ class JointCoils(NonlinearOperator):
         model: NonlinearOperator,
         coils: int,
         smooth: LinearOperator | None = None,
+        slices: bool = False,
     ) -> None:
         self.model, self.coils = model, int(coils)
         self.maps, *spatial = model.ishape
-        self.smooth = SmoothMaps(coils, spatial) if smooth is None else smooth
+        if smooth is None:
+            each = [880.0] * len(spatial)
+            smooth = SmoothMaps(coils, spatial, [None, *each[1:]] if slices else each)
+        self.smooth = smooth
         if tuple(self.smooth.oshape) != (coils, *spatial):
             raise ValueError(
                 f"the coil maps are {(coils, *spatial)}, not {self.smooth.oshape}"

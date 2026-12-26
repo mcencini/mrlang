@@ -287,6 +287,115 @@ def test_an_encoding_per_image(device):
         mr.DynamicNUFFT(k, (COILS, 5, *SPATIAL))
 
 
+def slices_together(device="cpu", kinds=3, count=3):
+    """Images of ``count`` slices, spokes and phases of ``kinds`` partitions."""
+    phase = torch.polar(
+        torch.ones(count, kinds),
+        -2 * math.pi * torch.arange(count)[:, None] * torch.arange(kinds) / kinds,
+    )
+    phase = phase[:, torch.arange(6) % kinds].to(device)
+    x = cplx(COILS, len(TIMES), count, *SPATIAL, seed=1, device=device)
+    return x, spokes(len(TIMES), 6, device), phase
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kinds", [3, 2, 4])  # 4 are more than the slices
+def test_slices_excited_together(device, kinds):
+    x, k, phase = slices_together(device, kinds)
+    w = (0.1 + torch.rand(len(TIMES), 6, 1, generator=gen(3))).to(device)
+    E = mr.DynamicNUFFT(k, x.shape, weights=w, slice_phase=phase)
+    one = mr.DynamicNUFFT(k, (COILS, len(TIMES), *SPATIAL), weights=w)
+    want = sum(one(x[:, :, s].contiguous()) * phase[s][:, None] for s in range(3))
+    y = E(x)
+    assert rel(y, want) < 1e-5
+    back = torch.stack([one.H(y * p.conj()[:, None]) for p in phase], 2)
+    assert rel(E.H(y), back) < 1e-5
+    assert rel(E.N(x), E.H(y)) < 5e-3
+    # A function for each kind of phase, real, and not one for each pair of slices.
+    assert ("_partitions" in vars(E.terms[0][1])) == (kinds <= 3)
+    each = phase.expand(len(TIMES), *phase.shape)
+    assert rel(mr.DynamicNUFFT(k, x.shape, weights=w, slice_phase=each)(x), y) < 1e-6
+    for wrong in (phase[:2], phase[:, :5], each[:4]):
+        with pytest.raises(ValueError, match="phase per slice"):
+            mr.DynamicNUFFT(k, x.shape, slice_phase=wrong)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_smooth_maps_of_slices_that_do_not_meet(device):
+    one, a = mr.SmoothMaps(COILS, SPATIAL, device=device), (None, 880.0, 880.0)
+    W = mr.SmoothMaps(COILS, (3, *SPATIAL), a, device=device)
+    c = cplx(*W.ishape, device=device)
+    want = torch.stack([one(c[:, s].contiguous()) for s in range(3)], 1)
+    assert rel(W(c), want) < 1e-6
+    v = cplx(*W.oshape, seed=1, device=device)
+    want = torch.stack([one.H(v[:, s].contiguous()) for s in range(3)], 1)
+    assert rel(W.H(v), want) < 1e-6
+    half = W.on_grid((3, *(n // 2 for n in SPATIAL)))
+    assert half.ishape[:2] == (COILS, 3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("together", [1, 5])
+@pytest.mark.parametrize("by_coil", [False, True])
+def test_a_step_for_slices_excited_together(device, together, by_coil, monkeypatch):
+    from mrlang._joint import FrameByFrame
+
+    images, k, phase = slices_together(device)
+    size = 8 * COILS * 3 * math.prod(SPATIAL)
+    monkeypatch.setattr(FrameByFrame, "TOGETHER", {device: together * size})
+    monkeypatch.setattr(FrameByFrame, "COILS", {device: 0 if by_coil else 1 << 40})
+    M = mr.LookLocker(TIMES.to(device), (3, *SPATIAL))
+    G = mr.JointCoils(M, COILS, slices=True)
+    E = mr.DynamicNUFFT(k, G.oshape, slice_phase=phase)
+    x = G.initial(1.0, device=device) + 0.1 * cplx(*G.ishape, seed=5, device=device)
+    x[0] = x[0].real
+    y, d = E(images), cplx(*G.ishape, seed=6, device=device)
+    f = FrameByFrame(G, E, y)
+    gradient, normal = f.step(x)
+    F = E @ G
+    J = F.linearize(x)
+    assert f.each_coil() == by_coil
+    assert rel(gradient, J.H(y - F(x))) < 5e-3
+    assert rel(normal(d), J.H(J(d))) < 5e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_t1_of_slices_excited_together(device):
+    """Maps and coils of three slices from their sums alone."""
+    n, count = len(TIMES), 3
+    _, k, phase = slices_together(device)
+    t, truth = TIMES.to(device), tissue(device)
+    truth = torch.stack(
+        [truth, truth.flip(-1).roll(3, 1), truth.roll((-2, 2), (1, 2))], 1
+    )
+    truth[0, 1] *= 1.3
+    S = coil_maps(device)
+    S = torch.stack([S, 0.9 * S.roll(1, 0), S.flip(-1)], 1)
+    M = mr.LookLocker(t, (count, *SPATIAL))
+    G = mr.JointCoils(M, COILS, slices=True)
+    E = mr.DynamicNUFFT(k, G.oshape, slice_phase=phase)
+    y = 100 * E(S[:, None] * M(truth))
+    assert tuple(y.shape) == (COILS, n, *k.shape[1:-1])
+    P = mr.priors
+    sparse = P.Wavelet((-2, -1), 1.0, joint_axes=0)
+    maps = P.Successive(sparse, P.Parts((1, P.RealAbove()), (2, None)))
+    ridge = torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1, 1)
+    x = mr.irgnm(
+        E @ G,
+        *(y, G.initial(1.0, device=device)),
+        iters=8,
+        alpha_min=1e-3,
+        cg_iters=50,
+        cg_tol=1e-3,
+        prior=P.Parts((3, maps), (G.pages, None)),
+        ridge=ridge,
+    )
+    for s in range(count):
+        inside = truth[1, s].abs() > 0
+        got, want = M.T1(x)[s][inside], M.T1(truth)[s][inside]
+        assert float(((got - want).abs() / want).median()) < 0.06, s
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("together", [1, 5, 6])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])

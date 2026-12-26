@@ -329,12 +329,25 @@ The unknown coils are a small block of k-space each, packed into the
 last `G.pages` images of `x` (so a `prior` and a `ridge` name `G.maps +
 G.pages` of them); `G.kernels(x)` gives the blocks and `G.split(x)` the maps.
 
+Slices excited together are one more axis of the maps, `(slices, ny, nx)`, and every
+slice has coils of its own; `slice_phase`, `(slices, spokes)`, is the phase each has
+in a spoke (BART's `moba -M`):
+
+    G = mr.JointCoils(mr.LookLocker(TI, (slices, n, n)), coils, slices=True)
+    F = mr.DynamicNUFFT(traj, G.oshape, slice_phase=phase) @ G
+
+Where the spokes have no more kinds of phases than there are slices, the normal
+operator keeps one real function a kind and not one for each pair of slices.
+
 Coil maps from the data alone are `nlinv`, made of these same parts. It is a
 tool, not a part of the core: nothing in `mrlang` imports `mrlang.tools`.
 
     from mrlang import tools
     fit = tools.nlinv(y, (n, n, n), traj)      # the k-space centre, in seconds
     A = mr.Sense(fit.coils(), traj=traj)       # keeps the blocks, not maps
+
+With `slice_phase` it finds the coils of slices excited together, for
+`mr.Sense(fit.maps(), traj=traj, slice_phase=phase)`.
 
 `fit.coils()` is a `CoilKernels`: 32 coils are 3 MB in place of 540 MB of
 maps at 128^3, and each map is made where it is used, divided by the coils' root sum of squares.
