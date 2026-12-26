@@ -1040,9 +1040,9 @@
 {"device": "A40", "case": "epi-one-way-40x270x310-c12", "op": "A", "variant": "planned, before", "ms": 5.31, "card_MiB": 1002, "commit": "1aac75ea"}
 {"device": "A40", "case": "epi-one-way-40x270x310-c12", "op": "A", "variant": "four coils a call, shared reads", "ms": 2.87, "card_MiB": 1040, "commit": "4a3bf7e1"}
 {"device": "A40", "case": "epi-one-way-40x270x310-c12", "op": "A", "variant": "12 coils a call, shared reads", "ms": 2.77, "card_MiB": 1142, "commit": "4a3bf7e1"}
-{"device": "A40", "case": "epi-one-way-90x128x128-c12", "op": "A.H", "variant": "planned, before", "ms": 0.34, "card_MiB": 398, "commit": "1aac75ea"}
-{"device": "A40", "case": "epi-one-way-90x128x128-c12", "op": "A.H", "variant": "four coils a call, shared reads", "ms": 0.34, "card_MiB": 394, "commit": "4a3bf7e1"}
-{"device": "A40", "case": "epi-one-way-90x128x128-c12", "op": "A.H", "variant": "12 coils a call, shared reads", "ms": 0.14, "card_MiB": 398, "commit": "4a3bf7e1"}
-{"device": "A40", "case": "epi-one-way-90x128x128-c12", "op": "A", "variant": "planned, before", "ms": 0.42, "card_MiB": 398, "commit": "1aac75ea"}
-{"device": "A40", "case": "epi-one-way-90x128x128-c12", "op": "A", "variant": "four coils a call, shared reads", "ms": 0.29, "card_MiB": 394, "commit": "4a3bf7e1"}
-{"device": "A40", "case": "epi-one-way-90x128x128-c12", "op": "A", "variant": "12 coils a call, shared reads", "ms": 0.18, "card_MiB": 398, "commit": "4a3bf7e1"}
+{"device": "A40", "case": "epi-one-way-4x240x240-c12", "op": "A.H", "variant": "planned, before", "ms": 0.34, "card_MiB": 398, "commit": "1aac75ea"}
+{"device": "A40", "case": "epi-one-way-4x240x240-c12", "op": "A.H", "variant": "four coils a call, shared reads", "ms": 0.34, "card_MiB": 394, "commit": "4a3bf7e1"}
+{"device": "A40", "case": "epi-one-way-4x240x240-c12", "op": "A.H", "variant": "12 coils a call, shared reads", "ms": 0.14, "card_MiB": 398, "commit": "4a3bf7e1"}
+{"device": "A40", "case": "epi-one-way-4x240x240-c12", "op": "A", "variant": "planned, before", "ms": 0.42, "card_MiB": 398, "commit": "1aac75ea"}
+{"device": "A40", "case": "epi-one-way-4x240x240-c12", "op": "A", "variant": "four coils a call, shared reads", "ms": 0.29, "card_MiB": 394, "commit": "4a3bf7e1"}
+{"device": "A40", "case": "epi-one-way-4x240x240-c12", "op": "A", "variant": "12 coils a call, shared reads", "ms": 0.18, "card_MiB": 398, "commit": "4a3bf7e1"}

@@ -210,7 +210,7 @@ the plain kernels as mrlang plans them (`bench/one_way.py`; before at 1aac75ea, 
 |---|---|---|---|---|
 | 32 x 432 x 496, 4 x 2 | 11.09 / 1730 | **3.50 / 1892** | 8.34 / 1676 | **4.74 / 1892** |
 | 40 x 270 x 310, 3 x 2 | 6.50 / 1028 | **2.19 / 1142** | 5.31 / 1002 | **2.77 / 1142** |
-| 90 x 128 x 128, 2 x 3 | 0.34 / 398 | **0.14 / 398** | 0.42 / 398 | **0.18 / 398** |
+| 4 x 240 x 240, 3 x 4 | 0.34 / 398 | **0.14 / 398** | 0.42 / 398 | **0.18 / 398** |
 
 The memory includes the maps and, for `A`, the samples. `A.H` at 32 x 432 x 496, by what changed: 11.09 one coil a call;
 6.41 all 12 in one, which adds 162 MiB; 4.39 with the signs and scales of a transform in the kernel beside it, the coils'
