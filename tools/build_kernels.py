@@ -159,6 +159,16 @@ def catalog() -> list[mr.LinearOperator]:
                                 ),
                             )
                         )
+        # The matrix of a plane or a volume, whole or kept as a run of every line of it.
+        for axis in range(max(0, rank - 4), min(1, rank - 3) + 1):
+            n, grid = shape[axis], shape[axis + 1 :]
+            some = {"runs": True}
+            some["places"] = torch.zeros(*grid[:-1], 2, dtype=torch.int32)
+            for make, storage in ((r, None), (r, torch.bfloat16), (c, None)):
+                how = {"axis": axis, "storage": storage, "packed": True}
+                entries = n * (n + 1) // 2
+                add(mr.Mix(make(entries, *grid), shape, **how))
+                add(mr.Mix(make(entries, 1), shape, **how, **some))
         # Wavelet steps (so any transform at least runs step by step), and
         # whole transforms over the trailing 1 to 3 axes, 1 to 6 levels (BART's
         # default is 5 at 256 and 6 at 512).  The filters are data: every
