@@ -18,7 +18,8 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _coils
+from . import _coils, _runtime
+from ._autograd import recorded
 from ._linop import FFT, Diagonal, LinearOperator, Mix, Resize, Sampling, as_given
 
 #: The gyromagnetic ratio of hydrogen, in Hz per Gauss, as BART's ``wavepsf`` has it.
@@ -159,6 +160,54 @@ def _alike(mask: torch.Tensor, over: Sequence[int]) -> torch.Tensor | None:
     return one.expand(*over[:-1], 1).contiguous()
 
 
+def _in_lines(C, G, psf: torch.Tensor, centred: bool) -> LinearOperator | None:
+    """``_line_normal`` where a kernel was compiled for it, or None."""
+    made = _line_normal(C, G, psf, centred)
+    some = made is not None and any(_runtime.has_kernel(made, G.device))
+    return made if some else None
+
+
+def _line_normal(C, G, psf: torch.Tensor, centred: bool) -> LinearOperator | None:
+    """The normal operator of whole readouts as one kernel: ``C`` gives the images of
+    every coil, ``(coils, n, [z,] y, x)``, ``G`` is the packed matrix across the ``n``
+    over the phase encodes, ``(entries, [z,] y, 1)``, and ``psf`` is over ``([z,] y,
+    readout)``, or has an axis of the ``n`` in front.  None for a volume whose phase is
+    not two factors.
+
+    One value a readout, and a volume's phase as two factors, for arrays over the whole
+    longer readout that every coil would read twice (4 coefficients at 64 x 256 x 256,
+    three times the readout: 500 MB and 96 MB).  ``emitChain`` (EmitLines.cpp) has
+    the passes."""
+    from ._layout import _LineMix
+
+    spatial = C.oshape[2:]
+    d = len(spatial)
+    over = (*spatial[:-1], psf.shape[-1])
+    full, n = (*C.oshape[:2], *over), d + 2
+    if not centred:
+        # Between the transforms there and back only frequencies count, not signs.
+        psf = torch.fft.fftshift(psf, -1)
+        G = torch.fft.fftshift(G, tuple(range(1, d)))
+    parts = [psf]
+    if d == 3:
+        each = [_factors(p) for p in psf.reshape(-1, *over)]
+        if any(p is None for p in each):
+            return None
+        parts = [
+            torch.stack(p) if psf.dim() > d else p[0] for p in zip(*each, strict=False)
+        ]
+    phase = [_along(Diagonal, p.contiguous(), full) for p in parts]
+    G = G.expand(-1, *over[:-1], 1).contiguous()
+    A = (
+        FFT(full, axes=range(2, n - 1), centred=True)
+        @ functools.reduce(operator.matmul, phase)
+        @ FFT(full, axes=n - 1, centred=True)
+        @ Resize(full, C.oshape)
+        @ C
+    )
+    return A.H @ _LineMix(G, full) @ A
+
+
 def written_out(factors: Sequence[LinearOperator]) -> list[LinearOperator]:
     """The factors of an encoding with the phase of a wave as one array and its mask
     in full, for a rule that knows a volume's weights only so."""
@@ -262,6 +311,10 @@ def _of_sets(
             @ Resize(full, shape)
         )
 
+    def lines(C, G) -> LinearOperator | None:
+        w = each if each.dim() == d else each.repeat_interleave(rank, 0)
+        return None if each.requires_grad else _in_lines(C, G, w, centred)
+
     by_coil = maps.transpose(0, 1).contiguous()
     if phase is None and each.dim() == d:
         # The sets add up as images of the coils.
@@ -283,16 +336,21 @@ def _of_sets(
     )
     if positions is not None:
         given = by_coil, positions, weights, phase, basis, storage
-        return _encodings._phases_at_positions(*given, transform)
+        return _encodings._phases_at_positions(*given, transform, lines)
     from ._shape import Reshape
 
     B = torch.ones(1, 1) if basis is None else basis
     phase = phase if basis is not None else phase.unsqueeze(1)
-    given = by_coil, mask, None, None, storage, phase, {}, B, transform
+    if mask is not None and mask.shape[-1] > 1 and bool((mask == mask[..., :1]).all()):
+        mask = mask[..., :1]
+    given = by_coil, mask, None, None, storage, phase, {}, B, transform, lines
     E = _encodings._phases_and_basis(*given)
     if basis is not None:
         return E
-    out = Reshape((coils, *over), E.oshape) @ E @ Reshape(E.ishape, image)
+    lay = Reshape(E.ishape, image)
+    out = Reshape((coils, *over), E.oshape) @ E @ lay
+    if "_make_normal" in E.__dict__:
+        out._make_normal = lambda: lay.H @ E.N @ lay
     return out
 
 
@@ -424,6 +482,8 @@ def Wave(  # noqa: N802
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
         )
+    from . import _encodings
+
     coils, spatial = maps.shape[0], tuple(maps.shape[1:])
     psf = _spread(psf, readout, spatial, wave, maps.device)
     over = tuple(psf.shape)
@@ -465,7 +525,16 @@ def Wave(  # noqa: N802
             weights=weights,
             basis=basis,
         )
-        return S @ A
+        E = S @ A
+        # Whole readouts: a value, or a matrix, for each.
+        if S.d < len(over) and not recorded(
+            psf, *(v for v in (weights, basis) if v is not None)
+        ):
+            if basis is not None:
+                E._make_normal = lambda: _in_lines(
+                    C, S._on_encodes()[..., None], psf, centred
+                )
+        return E
     if weights is not None:
         raise ValueError("weights go with positions")
     if basis is not None:
@@ -473,7 +542,27 @@ def Wave(  # noqa: N802
             raise ValueError(
                 f"a basis is (coefficients, frames), not {tuple(basis.shape)}"
             )
-        A = Mix(basis.T, full, axis=1) @ A
+        E = Mix(basis.T, full, axis=1) @ A
+        if mask is not None:
+            E = Sampling(mask, E.oshape) @ E
+        given = mask
+        if mask is not None and mask.shape[-1] > 1 and mask.dim() > 1:
+            given = mask[..., :1]
+            given = given if bool((mask == given).all()) else None
+        if given is None or given.shape[-1] > 1 or recorded(psf, basis, mask):
+            return E
+
+        def normal() -> LinearOperator | None:
+            some = given.reshape(*(1,) * (1 + len(over) - given.dim()), *given.shape)
+            ones = torch.ones(1, 1, *(1,) * len(over), device=maps.device)
+            B = basis.to(maps.device, torch.complex64)
+            G = _encodings._across_sets(ones, some.to(maps.device), B)
+            G = G if basis.is_complex() and bool((basis.imag != 0).any()) else G.real
+            return _in_lines(C, G, psf, centred)
+
+        if lead[0] < 4 * basis.shape[1]:
+            E._make_normal = normal
+        return E
     if along is not None:
         return _along(Sampling, along, A.oshape) @ A
     return A if mask is None else Sampling(mask, A.oshape) @ A

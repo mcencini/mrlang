@@ -1499,12 +1499,23 @@ def _grid(shape, spatial: int, transform=None) -> LinearOperator:
 
 
 def _phases_and_basis(
-    by_coil, mask, traj, weights, storage, phase, nufft, basis, transform=None
+    by_coil,
+    mask,
+    traj,
+    weights,
+    storage,
+    phase,
+    nufft,
+    basis,
+    transform=None,
+    lines=None,
 ):
     """Sets of maps with phases of their own and a basis over the frames.  Set ``s`` and
     coefficient ``k`` are one image with its own weight at every sample, phase times
     basis, so the normal has one matrix over all of them.  (bartorch has no such
-    form.)  ``transform``: in place of the Fourier transform (``_wave.Wave``)."""
+    form.)  ``transform``: in place of the Fourier transform (``_wave.Wave``);
+    ``lines``: the normal from the coils and a matrix that is one along the readout,
+    None where it does not make one."""
     from ._shape import Reshape
 
     coils, count, *spatial = by_coil.shape
@@ -1525,7 +1536,11 @@ def _phases_and_basis(
     E = _sets_to_frames(count, rank, F.oshape, phase, given, basis) @ F @ C @ lay
 
     def normal():
-        G = _across_sets(phase, given, basis).expand(-1, *F.oshape[2:])
+        G = _across_sets(phase, given, basis)
+        made = lines(C, G) if lines is not None and G.shape[-1] == 1 else None
+        if made is not None:
+            return lay.H @ made @ lay
+        G = G.expand(-1, *F.oshape[2:])
         return lay.H @ C.H @ F.H @ Mix(G, F.oshape, axis=1, packed=True) @ F @ C @ lay
 
     if count * rank < 4 * frames and not (
@@ -1630,7 +1645,7 @@ def _pairs(phase, basis, frame: int) -> torch.Tensor:
 
 
 def _phases_at_positions(
-    by_coil, positions, weights, phase, basis, storage, transform=None
+    by_coil, positions, weights, phase, basis, storage, transform=None, lines=None
 ):
     """Sets of maps with phases of their own, sampled at places of the grid: the samples
     of every set, times its phases, added up.  The normal has a matrix over sets and
@@ -1678,6 +1693,9 @@ def _phases_at_positions(
             if size is not None:
                 each = each * (size[f].abs() ** 2).reshape(-1, *(1,) * len(grid[d:]))
             flat.index_add_(1, place[kept].long(), each[:, kept])
+        made = lines(C, out) if lines is not None and out.shape[-1] == 1 else None
+        if made is not None:
+            return lay.H @ made @ lay
         G = Mix(out.expand(-1, *spatial), F.oshape, axis=1, packed=True)
         return lay.H @ C.H @ F.H @ G @ F @ C @ lay
 

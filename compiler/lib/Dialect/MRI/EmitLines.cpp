@@ -458,7 +458,8 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   auto pointwiseAll = [&](ArrayRef<Factor> fs, SmallVectorImpl<Pointwise> &out) {
     for (const Factor &f : fs) {
       Pointwise p;
-      if (!pointwiseOf(f, d, rank, p))
+      // A map for several coefficients (`each`): beside a matrix across them.
+      if (!pointwiseOf(f, d, rank, p, rows && coils) || (p.each && p.rank != rank))
         return false;
       out.push_back(p);
     }
@@ -503,9 +504,13 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
       return false;
     }
     for (unsigned i = d - trail; i < d; ++i) {
-      if (!wtype.isDynamicDim(first + i - (d - trail)))
+      const unsigned at = first + i - (d - trail);
+      if (wtype.isDynamicDim(at))
+        K.along[i] = at;
+      else if (wtype.getDimSize(at) == 1)
+        K.partial = true; // alike along this axis
+      else
         return false;
-      K.along[i] = first + i - (d - trail);
     }
     if (pair) {
       Bt = A[mixAfter];
@@ -835,6 +840,10 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   for (const Pointwise &p : Bt)
     whole(p, "r.n");
   if (rows) {
+    everywhere([&](const Pointwise &p) {
+      if (p.each)
+        os << "\tif (0 != " << count << " % z" << p.arg << "_1)\n\t\treturn 1;\n";
+    });
     whole(K, "r.n");
     os << "\tif (" << count << " > MRLANG_LINES_MOST)\n\t\treturn 1;\n";
     if (pair)
@@ -875,8 +884,9 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     unsigned before = p.rank > d ? p.rank - d : 0;
     for (unsigned k = 0; k < before && !(rows && p.arg == K.arg); ++k) {
       bool isCoil = coils && lead - before + k == 0;
-      os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : " << (isCoil ? "c" : "b") << ") * t" << p.arg << "_"
-         << k;
+      const std::string size = "z" + std::to_string(p.arg) + "_" + std::to_string(k);
+      os << " + ((1 == " << size << ") ? 0 : "
+         << (isCoil ? "c" : p.each ? "b / (count / (size_t)" + size + ")" : "b") << ") * t" << p.arg << "_" << k;
     }
     os << ";\n";
   };

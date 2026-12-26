@@ -164,7 +164,10 @@ def test_waves_of_several_slices(spatial, kind, way, basis):
     over = (*spatial[:-1], readout)
     maps, lead = cplx(SETS, COILS, *spatial), (frames,) if basis else ()
     B = torch.linalg.qr(cplx(frames, frames))[0][:2].contiguous() if basis else None
-    psf = unit(*((SETS,) if way in ("psf", "both") else ()), *over)
+    each = (SETS,) if way in ("psf", "both") else ()
+    psf = unit(*each, *over)
+    if d == 3:  # a factor for each gradient, as the normal's kernels want it
+        psf = unit(*each, over[0], 1, over[2]) * unit(*each, 1, *over[1:])
     if kind == "mask":
         along = (*spatial[:-1], 1)
         how = {"mask": (torch.rand(*lead, *along) < 0.6).float()}
@@ -196,6 +199,38 @@ def test_waves_of_several_slices(spatial, kind, way, basis):
     b = torch.vdot(A.H(y).flatten(), x.flatten())
     assert abs(a - b) < 1e-4 * abs(a)
     assert rel(A.N(x), A.H(want)) < 1e-5
+
+
+@pytest.mark.parametrize("basis", [False, True], ids=["image", "basis"])
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+def test_a_wave_keeps_one_weight_a_readout(spatial, basis):
+    """The normal of slices, or of a basis, holds nothing over the longer readout but
+    the phase of a slice, or two factors of it in a volume, and runs as one kernel."""
+    d, readout, frames = len(spatial), 20, 5
+    B = torch.linalg.qr(torch.randn(frames, frames))[0][:2].contiguous()
+    psf = unit(*spatial[:-1], readout)
+    if d == 3:
+        psf = unit(spatial[0], 1, readout) * unit(1, spatial[1], readout)
+    mask = (torch.rand(*((frames,) if basis else ()), *spatial[:-1], 1) < 0.6).float()
+    how = {"mask": mask, "basis": B if basis else None}
+    slices = cplx(SETS, COILS, *spatial), unit(SETS, *spatial[:-1], 1)
+    encodings = [mr.Wave(slices[0], readout, psf, slice_phase=slices[1], **how)]
+    if basis:
+        encodings.append(mr.Wave(slices[0][0], readout, psf, **how))
+    for A in encodings:
+        weights = [getattr(f, "op", f) for f in A.N._factors()]
+        weights = [w.weights for w in weights if hasattr(w, "weights")]
+        long = [w for w in weights if w.shape[-1] == readout]
+        assert max(w.untyped_storage().nbytes() // 8 for w in long) <= (
+            psf.numel() if d == 2 else spatial[1] * readout
+        )
+        whole = [w for w in weights if w.shape[-1] == 1]
+        assert whole and all(
+            w.untyped_storage().nbytes() // w.element_size() == w.numel() for w in whole
+        )
+        x = cplx(*A.ishape)
+        assert rel(A.N(x), A.H(A(x))) < 1e-5
+        assert "1 fused kernel" in A.N.plan() or "1 kernels" in A.N.plan()
 
 
 def test_sets_of_maps_kept_as_kernels():
