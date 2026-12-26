@@ -56,8 +56,8 @@ def _both(monkeypatch, run):
     """``run()`` with the axes left alone and in the solve's own order."""
     plans, plan = [], _layout.plan
 
-    def seen(*args):
-        plans.append(plan(*args))
+    def seen(*args, **more):
+        plans.append(plan(*args, **more))
         return plans[-1]
 
     monkeypatch.setattr(_layout, "plan", seen)
@@ -237,7 +237,8 @@ def test_a_prior_that_cannot_say_leaves_the_axes_alone(monkeypatch):
     monkeypatch.setattr(_cost, "turned", lambda *a: True)
     plan = _layout.plan
     assert plan(E.N, [lambda v, step: v], b, None, 50) is None
-    assert plan(E.N, [P.Box(-1.0, 1.0)], b, None, 50) is None
+    low = -torch.ones(b.shape[-1], 1)  # another one at every place
+    assert plan(E.N, [P.Box(low, -low)], b, None, 50) is None
 
 
 @pytest.mark.parametrize("rank", [0, 3])
@@ -276,6 +277,7 @@ def test_a_card_copies_the_maps_where_much_more_is_free():
     maps, points = 1 << 30, 256**3  # 8 coils: 1 GiB, and two images of 128 MiB
     assert _cost.copied_on_card(10, maps, points, 10 << 30)
     assert not _cost.copied_on_card(10, maps, points, 9 << 30)
+    assert _cost.lent_on_card(5) and not _cost.lent_on_card(2)
     assert not _cost.copied_on_card(2, maps, points, 40 << 30)  # few products
 
 
@@ -401,7 +403,8 @@ def test_a_solve_in_slice_order_on_a_card(prior, storage, monkeypatch):
     A = mr.Sense(maps, mask=mask, storage=storage)
     b = A.H(A(torch.randn(shape, dtype=torch.complex64, generator=g).cuda()))
     found = {}
-    for asked in ("0", "1"):
+    given = [(t, t.clone()) for t in (A.N._factors()[-1].weights, b)]
+    for asked in ("0", "1", "2"):
         monkeypatch.setenv("MRLANG_TURNED", asked)
         laid = _layout.plan(A.N, [], b, None, 10)
         assert (laid is not None) == (asked == "1")
@@ -411,8 +414,10 @@ def test_a_solve_in_slice_order_on_a_card(prior, storage, monkeypatch):
         else:
             P = mr.priors.TotalVariation((0, 1, 2), 0.01)
             found[asked] = mr.admm(A.N, b, P, rho=0.3, iters=6, cg_iters=4)
-    off = (found["1"] - found["0"]).norm() / found["0"].norm()
-    assert off < 1e-4
+    for asked in ("1", "2"):
+        assert (found[asked] - found["0"]).norm() / found["0"].norm() < 1e-4
+    # Turned where they lie, the maps and the data came back.
+    assert all(torch.equal(t, before) for t, before in given)
 
 
 @pytest.mark.parametrize("kernels", [False, True], ids=["maps", "kernels"])
@@ -443,3 +448,17 @@ def test_a_basis_on_a_card_leaves_out_the_transform_along_the_readout(
     x = torch.randn(image, dtype=torch.complex64, generator=g)
     want = N(x)
     assert (made(x) - want).norm() < 1e-6 * want.norm()
+
+
+def test_what_a_solve_found_of_the_encoding_is_kept_until_a_weight_changes():
+    E, b = _problem()
+    N = E.N
+    found = _layout._flat(N)
+    assert found is not None and _layout._flat(N).between is found.between
+    before = mr.cg(N, b, iters=5, lam=0.1)
+    N._factors()[-1].weights.mul_(0.5)  # the maps
+    assert _layout._flat(N) is not found
+    again = mr.cg(N, b, iters=5, lam=0.1)
+    fresh = mr.cg(lambda x: N(x), b, iters=5, lam=0.1)
+    assert float((before - again).norm()) > 1e-2 * float(again.norm())
+    assert float((again - fresh).norm()) < 1e-5 * float(again.norm())

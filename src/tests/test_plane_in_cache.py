@@ -11,8 +11,10 @@ from mrlang._apply import _memref
 from mrlang._layout import _Lines
 from mrlang._linop import keep_places, resolved
 from mrlang._native import Ends
+from test_columns_on_host import cplx
 from test_frontend import _host_line_kernel, ctypes_int
 from test_many_images import complexes, made_of
+from test_series_on_host import hermitian, with_matrix
 
 pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 
@@ -185,7 +187,8 @@ def test_places_along_the_readout(places, storage, tmp_path):
 
 @pytest.mark.parametrize("planes", [True, False])
 @pytest.mark.parametrize(
-    "kind", ["slices", "slices, basis", "volume", "readout", "forward", "wave"]
+    "kind",
+    ["slices", "slices, basis", "volume", "readout", "forward", "wave", "cine"],
 )
 def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
     """As in the library: every launch is in one of its parts, and in no other."""
@@ -196,9 +199,10 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
     else:
         shape = (16, 12, 8)
         C = mr.Coils(complexes(2, *shape, generator=g), shape)
-        F = mr.FFT(C.oshape, axes=(1, 2, 3)[: 3 - (kind == "readout")], centred=False)
-        w = torch.rand(*shape[:2], 1 if kind == "readout" else 8, generator=g)
-        K = _Lines(w, C.oshape) if kind == "readout" else mr.Diagonal(w, C.oshape)
+        axes = {"readout": (1, 2), "cine": (2,)}.get(kind, (1, 2, 3))
+        F = mr.FFT(C.oshape, axes=axes, centred=False)
+        w = torch.rand(*shape[:2], 8 if len(axes) == 3 else 1, generator=g)
+        K = mr.Diagonal(w, C.oshape) if len(axes) == 3 else _Lines(w, C.oshape)
         op, x = C.H @ F.H @ K @ F @ C, complexes(*shape, generator=g)
         if kind == "forward":  # its passes one after the other, no planes
             op = F @ C
@@ -206,9 +210,25 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
             psf = mr.wave_psf(24, shape[:2], 4.0, 18000.0, 8, 5.0, 0.1)
             op = mr.Wave(complexes(2, *shape, generator=g), 24, psf).N
     y, together = ran(op, x, tmp_path, processors=3, parts=True)
-    assert (together > 0) == (planes and kind not in ("volume", "forward", "wave"))
+    assert (together > 0) == (planes and kind.startswith(("slices", "readout")))
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("sets", [1, 2], ids=["coefficients", "slices too"])
+def test_a_matrix_along_the_lines_compiled_in_parts(sets, tmp_path):
+    """The same for the kernels of whole readouts with a basis: one a rank, a number of
+    sets of maps and a kind of length."""
+    rank, shape = 4, (4, 2, 12, 8)
+    maps = cplx(3, sets, 1 if sets > 1 else 2, *shape[2:])
+    packed, w = hermitian(rank, *shape[1:3], 1, real=sets == 1)
+    op, x = with_matrix(maps, packed, shape, each=sets > 1), cplx(*shape, seed=1)
+    y, _ = ran(op, x, tmp_path, parts=True)
+    maps = maps.repeat_interleave(rank // sets, 1) if sets > 1 else maps
+    k = torch.fft.fft((maps * x).to(torch.complex128), dim=3)
+    k = torch.einsum("ij...,cj...->ci...", w.to(k.dtype), k)
+    want = (maps.conj() * torch.fft.ifft(k, dim=3)).sum(0)
+    assert (y - want).norm() / want.norm() < 1e-6
 
 
 def test_left_alone(tmp_path, monkeypatch):

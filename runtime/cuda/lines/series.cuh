@@ -297,19 +297,23 @@ __global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigne
 	series_block<R, S, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.y, blockIdx.x, threadIdx.x, blockDim.x);
 }
 
+/* A kernel each: a unit may be compiled in parts (MRLANG_SERIES below). */
+template <unsigned R, unsigned S, unsigned N, class W, class L, class Map>
+bool launch_series(const Series& f, const Map& map, L l, const Strip& s)
+{
+	/* Strips next to each other run at the same time, and share what the memory hands
+	 * out at once: strips of 2 places, 32 slices of 256^2 with 4 coefficients and 8
+	 * coils, A40: 2.84 ms with the images side by side, 1.48 so. */
+	const dim3 grid((unsigned)((f.n[2] + s.T - 1) / s.T), (unsigned)f.n[0]);
+
+	series_kernel<R, S, N, W, L, Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
+	return cudaSuccess == cudaGetLastError();
+}
+
 template <unsigned R, unsigned S, unsigned N, class W, class Map>
 bool series_held(const Series& f, const Map& map, Length length, const Strip& s)
 {
-	return by_length(length, [&](auto l) {
-
-		/* Strips next to each other run at the same time, and share what the memory hands
-		 * out at once: strips of 2 places, 32 slices of 256^2 with 4 coefficients and 8
-		 * coils, A40: 2.84 ms with the images side by side, 1.48 so. */
-		const dim3 grid((unsigned)((f.n[2] + s.T - 1) / s.T), (unsigned)f.n[0]);
-
-		series_kernel<R, S, N, W, decltype(l), Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
-		return cudaSuccess == cudaGetLastError();
-	});
+	return by_length(length, [&](auto l) { return launch_series<R, S, N, W, decltype(l), Map>(f, map, l, s); });
 }
 
 template <class W, class Map>
@@ -413,5 +417,68 @@ int series(const Series& f, const Map& map)
 #endif
 
 } // namespace mrlang_lines
+
+/* The parts of a unit with such a kernel (MRLANG_FIRST, lines.cuh), before the first use:
+ * part 0 says that its launches are elsewhere, the others hold one each, a list below times
+ * three kinds of length.  Whole, a unit takes 16 s to assemble at first use, a part 0.6 to
+ * 1.7 (A40).  `W`: as in `series`; `KIND`: the list. */
+#if defined(__CUDACC__) && defined(MRLANG_PART)
+
+namespace mrlang_lines MRLANG_LOCAL {
+
+struct SeriesOf {
+
+	unsigned R, S, N; /* coefficients, sets of maps, places of a thread */
+};
+
+/* What `series_pass` launches without a matrix and with one, and `series_sets`. */
+constexpr SeriesOf SERIES_ALONE[] = { { 1, 1, 6 }, { 1, 1, 8 }, { 1, 1, 10 }, { 1, 1, 12 }, { 1, 1, MRLANG_SERIES_HELD } };
+constexpr SeriesOf SERIES_RANKS[] = {
+	{ 2, 1, series_each_of(2) }, { 3, 1, series_each_of(3) }, { 4, 1, series_each_of(4) }, { 5, 1, series_each_of(5) },
+	{ 6, 1, series_each_of(6) }, { 7, 1, series_each_of(7) }, { 8, 1, series_each_of(8) },
+};
+constexpr SeriesOf SERIES_SETS[] = {
+	{ 2, 2, series_each_of(2) }, { 3, 3, series_each_of(3) }, { 4, 2, series_each_of(4) }, { 4, 4, series_each_of(4) },
+	{ 5, 5, series_each_of(5) }, { 6, 2, series_each_of(6) }, { 6, 3, series_each_of(6) }, { 6, 6, series_each_of(6) },
+	{ 7, 7, series_each_of(7) }, { 8, 2, series_each_of(8) }, { 8, 4, series_each_of(8) }, { 8, 8, series_each_of(8) },
+};
+static_assert(8 == MRLANG_COLUMNS_MOST, "the lists above go up to the most coefficients");
+
+#if 0 != MRLANG_PART
+constexpr unsigned SERIES_AT = (MRLANG_PART - 1) / 3;
+using SeriesL = std::conditional_t<(1 == MRLANG_PART % 3), Light, std::conditional_t<(2 == MRLANG_PART % 3), Wide, Heavy>>;
+#endif
+
+} // namespace mrlang_lines
+
+#define MRLANG_SERIES_ONE(KIND, I, L, W, MAP) \
+	template bool mrlang_lines::launch_series<mrlang_lines::KIND[I].R, mrlang_lines::KIND[I].S, mrlang_lines::KIND[I].N, W, \
+			mrlang_lines::L, mrlang_lines::MAP>(const mrlang_lines::Series&, const mrlang_lines::MAP&, mrlang_lines::L, \
+			const mrlang_lines::Strip&);
+#endif
+
+#if !defined(__CUDACC__) || !defined(MRLANG_PART)
+#define MRLANG_SERIES(KIND, W, MAP)
+#elif 0 == MRLANG_PART
+#define MRLANG_SERIES_ALL(KIND, I, W, MAP) \
+	extern MRLANG_SERIES_ONE(KIND, I, Light, W, MAP) extern MRLANG_SERIES_ONE(KIND, I, Wide, W, MAP) \
+	extern MRLANG_SERIES_ONE(KIND, I, Heavy, W, MAP)
+#define MRLANG_SERIES_ALONE(...) \
+	MRLANG_SERIES_ALL(SERIES_ALONE, 0, __VA_ARGS__) MRLANG_SERIES_ALL(SERIES_ALONE, 1, __VA_ARGS__) \
+	MRLANG_SERIES_ALL(SERIES_ALONE, 2, __VA_ARGS__) MRLANG_SERIES_ALL(SERIES_ALONE, 3, __VA_ARGS__) \
+	MRLANG_SERIES_ALL(SERIES_ALONE, 4, __VA_ARGS__)
+#define MRLANG_SERIES_SEVEN(KIND, ...) \
+	MRLANG_SERIES_ALL(KIND, 0, __VA_ARGS__) MRLANG_SERIES_ALL(KIND, 1, __VA_ARGS__) MRLANG_SERIES_ALL(KIND, 2, __VA_ARGS__) \
+	MRLANG_SERIES_ALL(KIND, 3, __VA_ARGS__) MRLANG_SERIES_ALL(KIND, 4, __VA_ARGS__) MRLANG_SERIES_ALL(KIND, 5, __VA_ARGS__) \
+	MRLANG_SERIES_ALL(KIND, 6, __VA_ARGS__)
+#define MRLANG_SERIES_RANKS(...) MRLANG_SERIES_SEVEN(SERIES_RANKS, __VA_ARGS__)
+#define MRLANG_SERIES_SETS(...) \
+	MRLANG_SERIES_SEVEN(SERIES_SETS, __VA_ARGS__) MRLANG_SERIES_ALL(SERIES_SETS, 7, __VA_ARGS__) \
+	MRLANG_SERIES_ALL(SERIES_SETS, 8, __VA_ARGS__) MRLANG_SERIES_ALL(SERIES_SETS, 9, __VA_ARGS__) \
+	MRLANG_SERIES_ALL(SERIES_SETS, 10, __VA_ARGS__) MRLANG_SERIES_ALL(SERIES_SETS, 11, __VA_ARGS__)
+#define MRLANG_SERIES(KIND, W, MAP) MRLANG_##KIND(W, MAP)
+#else
+#define MRLANG_SERIES(KIND, W, MAP) MRLANG_SERIES_ONE(KIND, SERIES_AT, SeriesL, W, MAP)
+#endif
 
 #endif

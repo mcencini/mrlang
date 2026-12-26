@@ -14,15 +14,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # One after the other the files take three hours.
+  # One after the other the files take three hours.  A pull request into another one's
+  # branch runs those that its change touches: that branch's own runs them all.
   core:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2, 3, 4, 5, 6, 7]
+        part: ${{ fromJSON((github.event_name == 'push' || github.base_ref == 'main') && '[0, 1, 2, 3, 4, 5, 6, 7]' || '[0, 1]') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -42,7 +45,7 @@ jobs:
           # The rules, the planner and the runtime of this commit, not of the shipped
           # libraries: kernels written by its compiler call its runtime.
           cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
-          python tools/build_modules.py src/mrlang/_kernels --only call networks solvers
+          python tools/build_modules.py src/mrlang/_kernels --only call networks solvers solvers64
           PYTHONPATH=src python -c "import pathlib, mrlang._compile as c; c.build_runtime('cpu', pathlib.Path('src/mrlang/_kernels/runtime_cpu.so'))"
       - name: Compiler tests
         if: matrix.part == 0
@@ -51,4 +54,12 @@ jobs:
         working-directory: src
         env:
           PYTHONPATH: .
-        run: python -m pytest -q -rs $(ls tests/test_*.py | awk 'NR % 8 == ${{ matrix.part }}')
+          WHOLE: ${{ github.event_name == 'push' || github.base_ref == 'main' }}
+        run: |
+          if [ "$WHOLE" = true ]; then
+            files=$(ls tests/test_*.py | awk 'NR % 8 == ${{ matrix.part }}')
+          else  # what the merge has that its base has not
+            files=$(python ../tools/pick_tests.py HEAD^1 ${{ matrix.part }} 2)
+          fi
+          echo "$files"
+          python -m pytest -q -rs $files
