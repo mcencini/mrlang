@@ -124,7 +124,7 @@ def in_pytorch(A, G, y, theta, step):
 
 
 def added(f) -> float:
-    """What the setup freed goes back first, or ``f`` would be counted as taking less."""
+    """MiB; what the setup freed goes back first, or ``f`` would seem to take less."""
     ctypes.CDLL(None).malloc_trim(0)
     return host_peak(f)
 
