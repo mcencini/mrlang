@@ -269,6 +269,11 @@ inline bool copied_on_card(int64_t applications, int64_t copy, int64_t points, i
   return applications >= 3 && 8 * (copy + 2 * COMPLEX * points) <= spare;
 }
 
+/// Whether a solve on a card turns the coil maps into that order where they lie, and back at
+/// its end.  Both together cost what turning them in some two products does.  A40, FISTA
+/// with 8 coils at 256^3, ms an iteration: 17.2 to 14.0 in 5 iterations, 20.0 to 13.5 in 30.
+inline bool lent_on_card(int64_t applications) { return applications >= 4; }
+
 // --- solves taken apart (parts.h) ----------------------------------------------------
 
 /// Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole

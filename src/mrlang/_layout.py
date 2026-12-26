@@ -347,10 +347,6 @@ def plan(
     return Order(order, made), priors
 
 
-#: Products from which on turning the maps where they lie, there and back, is worth it.
-LEND = 4
-
-
 def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     """``plan`` on a card: its kernel keeps a plane in the card's cache where the
     planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
@@ -363,7 +359,7 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     )  # 0: never, 1: always a copy, 2: always lent
     copies = asked == "1" or (asked is None and _stream.copies())
     lent = lend is not None and asked in (None, "2")
-    lent = lent and (asked == "2" or applications >= LEND)
+    lent = lent and (asked == "2" or _cost.lent_on_card(applications))
     if not (copies or lent) or not isinstance(normal, LinearOperator):
         return None
     if normal.ishape != tuple(b.shape):
