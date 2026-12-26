@@ -4,14 +4,17 @@ correlation read at all nodes of its table around a displacement and at half of 
 (``_igrog._FEW``), and from a table twice as fine.
 
     python bench/gridding_accuracy.py [cuda|cpu] [n=192] [coils=6,16,32]
-        [paths=spiral,radial] [noise=0,0.02] [readouts=2000] [iters=20] [seeds=1]
+        [paths=spiral,radial] [noise=0,0.02] [readouts=2000] [iters=120] [seeds=1]
         [lam=1e-3]
 
 A volume of ellipsoids with a texture, seen by smooth coils; its samples along the path
 are computed to 1e-6.  ``noise`` is its deviation in every coil against the root mean
 square of the samples.  The samples' truth is the k-space at their grid points, the
 image's the volume.  Images: conjugate gradients on the gridded samples, with ``lam`` of
-the operator's largest eigenvalue, without which late steps fit whatever error there is.
+the operator's largest eigenvalue, until they no longer change.  Before that, in single
+precision, a solve jumps by up to 5e-3 from one rounding to another, at some steps and
+not at others.  ``again`` is the whole table with samples scaled by 1 + 1e-6: what lies
+within its distance is rounding.
 """
 
 import math
@@ -117,7 +120,7 @@ for coils in map(int, given.get("coils", "6,16,32").split(",")):
                     y = clean + size * torch.randn(clean.shape, **more)
                     k0 = calib + size * torch.randn(calib.shape, **more)
                 images = {}
-                for name in ("whole", "half", "finer"):
+                for name in ("whole", "again", "half", "finer"):
                     if name == "finer" and coils > 16:  # a table of 9 GiB
                         continue
                     _igrog._FEW = name == "half"
@@ -142,11 +145,13 @@ for coils in map(int, given.get("coils", "6,16,32").split(",")):
                         off += float((g.samples[c][inside] - want).norm()) ** 2
                         size2 += float(want.norm()) ** 2
                     w = g.weights()
+                    if name == "again":
+                        g.samples.mul_(1 + 1e-6)
                     A = mr.Sense(maps, shape, places=g.places, weights=w)
                     b = A.H(g.samples * w)
                     if name == "whole":  # the same for all
                         lam = float(given.get("lam", 1e-3)) * largest(A.N)
-                    steps = int(given.get("iters", 20))
+                    steps = int(given.get("iters", 120))
                     images[name] = mr.cg(A.N, b, lam=lam, iters=steps)
                     line = f"{coils:2d} coils {kind:6s} seed {seed} noise {level:<5g}"
                     line += f" {name:5s} {1e3 * took:8.1f} ms"
