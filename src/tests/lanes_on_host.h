@@ -33,6 +33,7 @@ template <class F> void lanes(unsigned count, F run) {
     threads.emplace_back([&, i] { run(i, count); });
   for (auto &t : threads)
     t.join();
+  meeting.count = meeting.left = 1; // the passes of lines.cuh have one thread here
 }
 
 #define MRLANG_SYNC() meeting.wait()

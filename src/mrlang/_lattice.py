@@ -836,8 +836,9 @@ _FEW = 3 / 4
 def _along_readout(step: LinearOperator, device: torch.device) -> list | None:
     """``F^H R F`` for a step ``R`` between a centred transform along the readout and
     its adjoint, where that is a convolution: its factors, by a transform zero-filled
-    at the end, the last one applied first.  Samples off the grid along the readout alone
-    make it one, exactly (Fessler et al., IEEE Trans Signal Process 53, 3393, 2005)."""
+    at the end, the last one applied first.  Samples off the grid along the readout
+    alone make it one, exactly (Fessler et al., IEEE Trans Signal Process, 2005,
+    53, 3393)."""
     n = step.ishape[-1]
     if n < 2 or step.oshape != step.ishape or not hasattr(step, "matrix"):
         return None
@@ -853,15 +854,8 @@ def _along_readout(step: LinearOperator, device: torch.device) -> list | None:
     t = torch.zeros(2 * n - 1, dtype=T.dtype).index_add_(0, away, T.flatten()) / many
     if float((t[away].view(n, n) - T).abs().max()) > 3e-6 * float(T.abs().max()):
         return None
-    library = "torch" if device.type != "cpu" else _runtime.fft_library()
-    size = next(
-        (
-            q
-            for q in range(2 * n - 1, 4 * n + 1)
-            if device.type != "cpu" and _runtime.transforms(q)
-        ),
-        _cost.zero_filled(n, library),
-    )
+    size = _runtime.line_length(2 * n - 1) if device.type == "cuda" else 0
+    size = size or _cost.zero_filled(n, _runtime.fft_library())
     d = torch.arange(1 - n, n, dtype=torch.float64)
     e = torch.arange(size, dtype=torch.float64)
     turn = -2 * math.pi * torch.outer(e, d) / size
@@ -875,9 +869,9 @@ def _along_readout(step: LinearOperator, device: torch.device) -> list | None:
 
 def _convolved(op: LinearOperator, device: torch.device) -> LinearOperator | None:
     """The normal operator of a regular pattern whose lines are sampled off the grid
-    along the readout, on ramps, as one kernel: the step between the mask and its adjoint
-    becomes a convolution of the folded lines.  None where there is no such step or
-    kernel."""
+    along the readout, on ramps, as one kernel: the step between the mask and its
+    adjoint becomes a convolution of the folded lines.  None where there is no such
+    step or kernel."""
     out = list(op._factors())
     steps = [i for i, f in enumerate(out) if hasattr(f, "_on_shape")]
     if len(steps) != 1 or not 0 < steps[0] < len(out) - 2:

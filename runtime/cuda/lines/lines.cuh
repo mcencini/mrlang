@@ -1976,6 +1976,9 @@ extern "C" MRLANG_SHARED void mrlang_cpu_fft_strided_f32(void* data, int64_t ran
 		int64_t axes_mask, int64_t forward, double scale, int64_t threads);
 extern "C" MRLANG_SHARED void mrlang_parallel_for(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
 extern "C" MRLANG_SHARED void mrlang_parallel_items(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
+/* Working memory that is kept from call to call (runtime/cpu/scratch.cpp). */
+extern "C" MRLANG_SHARED void* mrlang_take(uint64_t bytes);
+extern "C" MRLANG_SHARED void mrlang_give(void* data);
 
 /* What a panel may take of the cache. */
 #ifndef MRLANG_LINES_PANEL

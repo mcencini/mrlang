@@ -110,6 +110,8 @@ RUNTIME_CALLS = (
     "mrlang_cpu_fft_strided_f32",
     "mrlang_parallel_for",
     "mrlang_parallel_items",
+    "mrlang_take",
+    "mrlang_give",
 )
 
 
