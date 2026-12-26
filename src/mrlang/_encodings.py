@@ -855,6 +855,19 @@ def _over_axes(
         back[j] = len(items) + 1 + place
     out = (len(items), *back, *range(n + 1, len(laid)))
     whole = Permute(laid, out) @ R @ E
+    if count > 1 and mask is not None and phase is not None and maps.dim() == 4:
+        # Whole lines of slices excited together: frames, contrasts and repetitions
+        # beside each other in one kernel, as those of one slice are.
+        P = Permute(shape, (behind, *(at[j] for j in (*kept, *items)), n + 1, n + 2))
+        rank = 1 if B is None else len(B)
+        into = Reshape((maps.shape[0] * rank, count, *spatial), P.oshape) @ P
+
+        def one_pass():
+            inner = _slices_in_one_pass(maps, table, phase, B, storage)
+            return None if inner is None else into.H @ inner @ into
+
+        whole._make_normal = one_pass
+        return whole
     if together is not None:
         # The samples are only moved after the transforms.  Made when the
         # normal is first asked for, as the items' functions are.
@@ -1312,7 +1325,17 @@ def _with_sets(
     # length one where they were; everything up to there is one kernel, and
     # dropping the axis moves nothing.
     inner = _slices(by_coil, image, mask, phase, storage)
-    return Reshape(full, inner.oshape) @ inner
+    A = Reshape(full, inner.oshape) @ inner
+    if mask is not None and len(spatial) == 2:
+        lay = Reshape((count, 1, *spatial), image)
+
+        def normal():
+            given = maps, torch.as_tensor(mask)[None], phase[None], None, storage
+            one = _slices_in_one_pass(*given)
+            return None if one is None else lay.H @ one @ lay
+
+        A._make_normal = normal
+    return A
 
 
 def _phase_of(
@@ -1485,6 +1508,48 @@ def _phases_and_basis(
     ):
         E._make_normal = normal
     return E
+
+
+def _slices_in_one_pass(maps, masks, phases, basis, storage) -> LinearOperator | None:
+    """The normal operator of items (frames, contrasts) of slices excited together,
+    ``(sets * coefficients, items, y, x)``, where the pattern and the phases are alike
+    along the readout and one kernel takes it (``_layout.series``); else None.
+    Regular lines without a basis take shorter transforms instead (``_lattice``).
+    ``masks``: ``(items, [frames,] ...)``, ``phases``: ``(items, sets, [frames,] ...)``.
+    """
+    from . import _lattice, _layout
+
+    if (
+        recorded(phases)
+        or _asks_gradient(masks)
+        or (basis is not None and recorded(basis))
+    ):
+        return None
+    count, by_coil = len(masks), maps.transpose(0, 1)
+    alone = basis is None
+    if alone:
+        basis = torch.ones(1, 1)
+        masks, phases = masks.unsqueeze(1), phases.unsqueeze(2)
+    coils, sets, ny, nx = by_coil.shape
+    image = (sets * len(basis), count, ny, nx)
+    if not _layout.takes_with_basis(coils, image, maps.device):
+        return None
+    masks = masks.reshape(*masks.shape[:2], *(1,) * (4 - masks.dim()), *masks.shape[2:])
+    for w in (masks, phases):
+        if w.shape[-1] != 1 and not _layout._same(w, w.dim() - 1):
+            return None
+    if alone and all(
+        _lattice.read(m[0, :, 0].expand(ny)[None]) is not None for m in masks
+    ):
+        return None  # regular lines: shorter transforms
+    basis = basis.to(maps.device, torch.complex64)
+    masks, phases = masks[..., :1].to(maps.device), phases[..., :1]
+    G = [_across_sets(p, m, basis) for p, m in zip(phases, masks, strict=True)]
+    G = torch.stack([g.expand(-1, ny, 1) for g in G], 1).expand(-1, -1, -1, nx)
+    # The items share their maps.
+    C = _served(by_coil.unsqueeze(2).expand(-1, -1, count, -1, -1), len(basis), storage)
+    F = FFT(C.oshape, axes=(3, 4))
+    return C.H @ F.H @ Mix(G, F.oshape, axis=1, packed=True) @ F @ C
 
 
 def _sets_to_frames(count, rank, shape, phase, mask, basis) -> LinearOperator:

@@ -215,3 +215,38 @@ def test_sets_of_maps_kept_as_kernels():
         assert rel(A.N(x), B.N(x)) < 1e-6
     with pytest.raises(ValueError):
         mr.Sense(core, **how, kernels=True, image_shape=(2, 12, 16))
+
+
+@pytest.mark.parametrize("each", [False, True])
+@pytest.mark.parametrize("axes", [None, *AXES.values(), (None, None)])
+def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
+    """Frames and contrasts beside each other, where a kernel takes them so."""
+    from mrlang import _encodings, _layout
+
+    made, found = [], _encodings._slices_in_one_pass
+    monkeypatch.setattr(_layout, "takes_with_basis", lambda *a: True)
+    monkeypatch.setattr(
+        _encodings,
+        "_slices_in_one_pass",
+        lambda *a: made.append(found(*a)) or made[-1],
+    )
+    sizes, how = (5, 4)[: len(axes or ())], {}
+    if axes is not None:
+        how["basis"] = tuple(
+            None if k is None else torch.linalg.qr(cplx(n, n))[0][:k].contiguous()
+            for k, n in zip(axes, sizes, strict=True)
+        )
+    how["mask"] = (torch.rand(*sizes, 12, 1) < 0.6).float()
+    how["slice_phase"] = unit(SETS, *(sizes if each else ()), 12, 1)
+    A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
+    x = cplx(*A.ishape)
+    assert rel(A.N(x), A.H(A(x))) < 1e-6
+    items = axes is None or None in axes
+    assert [m is not None for m in made] == [True] * items
+    # Regular lines take shorter transforms.
+    if axes is None:
+        lines = (torch.arange(12) % 3 == 1).float()[:, None]
+        A = mr.Sense(
+            cplx(SETS, COILS, 12, 16), mask=lines, slice_phase=unit(SETS, 12, 1)
+        )
+        assert rel(A.N(x), A.H(A(x))) < 1e-6 and made[-1] is None
