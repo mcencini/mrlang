@@ -22,9 +22,9 @@ both share one thread pool.
 With NVCC set to NVIDIA's compiler, cuFINUFFT is built too, into
 nufft_cuda.so.  That is the one step of mrlang that needs the CUDA toolkit,
 and only where the module is built: device code is emitted as portable PTX
-(compute_60), which the driver compiles for the card on first use, the CUDA
-runtime is linked statically, and cuFFT is the one PyTorch ships.  The
-shipped module was built with conda-forge's cuda-nvcc 12.4, cuda-cudart-static
+(compute_60), which the driver compiles for the card on first use, with machine
+code for A100, A40 and the RTX 30 and 40 series beside it, the CUDA runtime is
+linked statically, and cuFFT is the one PyTorch ships.  The shipped module was built with conda-forge's cuda-nvcc 12.4, cuda-cudart-static
 and libcufft-dev, and GCC 12.
 
 Needs cmake, ninja, git and a GCC.  For a library that runs on old Linux
@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 
+from build_modules import READY
 from toolchain import (
     FOREIGN,
     ROOT,
@@ -386,6 +387,9 @@ def main() -> None:
                 )
             header.write_text(text.replace(anchor, anchor + friend))
         better_kernel(src / "include" / "cufinufft")
+        # Text for any card, and machine code beside it: without that the driver
+        # compiled all of it before a user's first gridding, a Toeplitz function's too.
+        portable = ["-gencode", "arch=compute_60,code=compute_60", *READY]
         run(
             [
                 "cmake",
@@ -406,7 +410,8 @@ def main() -> None:
                 "-DFINUFFT_USE_OPENMP=OFF",
                 "-DFINUFFT_ARCH_FLAGS=-march=x86-64",
                 "-DFINUFFT_ENABLE_INSTALL=OFF",
-                "-DCMAKE_CUDA_ARCHITECTURES=60-virtual",
+                "-DCMAKE_CUDA_ARCHITECTURES=OFF",
+                f"-DCMAKE_CUDA_FLAGS={' '.join(portable)}",
                 f"-DCPM_SOURCE_CACHE={work / 'cpm'}",
             ],
             stdout=subprocess.DEVNULL,
