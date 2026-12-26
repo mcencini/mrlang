@@ -572,6 +572,12 @@ as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an err
 Times that change along the readout, or a trajectory, still go by segments:
 `segments=-1` takes as few as stay within `tolerance` (1e-4) of the exact phase.
 
+What that leaves, against an estimate of the least (bytes moved at the rate the A40 reaches): `A.N` with
+ramps 9.3 ms for 2.2 (4 times), an iteration of conjugate gradients 3.5 times, without ramps 2.4 times.
+This is the largest gap among the echo planar cases. The matrix of the ramps reads and writes the volume in
+passes of its own; only a readout that is transformed and resampled inside the kernel of the lines would
+save them.
+
 ### Training on them
 
 An unrolled network takes the gradient to the image and the network through the same
@@ -660,6 +666,9 @@ reads (lines alone, 32 x 432 x 496: 14.2 to 9.3 ms).
 Frames below 8 MiB go to the card and back several at a time, up to 8 (slice GRAPPA, median of five runs in turns, one
 at a time and now: grid 1.37 and 0.90 ms, 5 and 21 MiB; lines alone 1.09 and 0.68, 5 and 24; runs differ by up to
 40 % from the median). The volumes are one run each.
+The product for 4 x 240 x 240 is at its end on the A40: 0.18 ms when each is waited for, 0.12 in a series, and its
+kernels run for 117 of 131 us. In such a series the card stood idle for half the time, waiting for copies between
+arrays of the host, 0.4 to 0.6 ms a frame: `runtime/python/gather.h` makes them by a few named threads.
 The calibration takes 132, 81 and 130 ms on the card, once a series, more than half of it the kernels taken into the
 maps.
 
