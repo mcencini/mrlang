@@ -286,8 +286,8 @@ def test_kernels_with_arguments_that_do_not_fit():
     kernel = _call.extension().kernel
     with pytest.raises(TypeError):
         kernel(0)
-    with pytest.raises(ValueError, match="more than 160"):
-        kernel(0, 0, 0, *range(161))
+    with pytest.raises(ValueError, match="more than 192"):
+        kernel(0, 0, 0, *range(193))
     with pytest.raises(AttributeError):
         kernel(0, 0, 0, 1.5)
 
