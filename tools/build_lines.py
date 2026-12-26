@@ -74,6 +74,10 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     return units
 
 
+#: Headers of kernels that a processor has a way of its own for.
+LINED = ("fold", "turns", "columns", "made", "series")
+
+
 def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     """What the CPU library holds: the zero-filled forms, those of flat
     images, which a thread takes whole (lines.cuh, `planes_apart`), and those
@@ -85,7 +89,7 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     for unit in emitted(work):
         corner = "{corner}" in unit.with_suffix(".mlir").read_text()
         text = unit.read_text()
-        fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns", "made"))
+        fold = any(f'"{n}.cuh"' in text for n in LINED)
         if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
             units.append(unit)
         else:

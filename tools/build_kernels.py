@@ -762,6 +762,8 @@ def catalog() -> list[mr.LinearOperator]:
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
     ops.append(_turned((2, 2, 2)))
+    for storage in (None, torch.bfloat16):
+        ops += [_series(storage), _series(storage, own=True)]
     for matrix in (None, r, c):
         for storage in (None, torch.bfloat16):
             ops.append(_columned((2, 2, 2), storage, matrix))
@@ -821,6 +823,17 @@ def _columned(
     N = C.H @ F.H @ K @ F @ C
     S = mr.Diagonal(r(*shape), C.ishape)
     return S @ N @ S if scaled else N
+
+
+def _series(storage=None, own=False) -> mr.LinearOperator:
+    """Flat images whose patterns are alike along the readout, without the transform
+    there (runtime/cuda/lines/series.cuh).  ``own``: each with maps of its own."""
+    from mrlang._layout import _Lines
+
+    shape = (2, 2, 2)
+    C = mr.Coils(c(2, 2 if own else 1, 2, 2), shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(2,), centred=False)
+    return C.H @ F.H @ _Lines(r(2, 2, 1), C.oshape) @ F @ C
 
 
 def _turned(shape) -> mr.LinearOperator:

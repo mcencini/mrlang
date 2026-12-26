@@ -1,0 +1,116 @@
+"""Flat images whose patterns are alike along the readout, without the transform
+there (runtime/cuda/lines/series.cuh, _layout.series)."""
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _layout, _runtime
+from mrlang._apply import _memref
+from mrlang._linop import FFT, _Compose, resolved
+from test_columns_on_host import KEEP, WAYS, _rel, cplx, lines
+from test_frontend import _host_line_kernel
+
+SHAPES = [(5, 12, 40), (3, 9, 21), (2, 32, 7)]
+
+
+def series(maps, w, shape, storage=None):
+    C = mr.Coils(maps, shape, storage=storage)
+    F = FFT(C.oshape, axes=(2,), centred=False)
+    return C.H @ F.H @ _layout._Lines(w, C.oshape) @ F @ C
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("own", [False, True], ids=["one set of maps", "maps each"])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16], ids=["full", "pairs"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_kernel_is_the_product(shape, storage, own, way, tmp_path):
+    maps, w = cplx(3, shape[0] if own else 1, *shape[1:]), 0.2 + lines(shape)
+    A = series(maps, w, shape, storage)
+    made = _host_line_kernel(A, tmp_path, *WAYS[way])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = [a for v in weights for a in _memref(resolved(v))]
+    x = cplx(*shape, seed=1)
+    if storage is not None:  # as the maps are in half precision
+        half = torch.view_as_real(maps).to(storage).to(torch.float32)
+        maps = torch.view_as_complex(half)
+    k = torch.fft.fft((maps * x).to(torch.complex128), dim=2) * w
+    want = (maps.conj() * torch.fft.ifft(k, dim=2)).sum(0)
+
+    y = torch.full(shape, 7 + 0j)
+    if way != "processor" and shape[1] % 2:  # a length that a card leaves alone
+        assert fn(*_memref(x), *given, *_memref(y)) == 1
+        assert torch.equal(y, torch.full(shape, 7 + 0j))
+        return
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6
+    # Added to what is there, and over its own input.
+    there, tune = cplx(*shape, seed=6), fn.library.mrlang_lines_tune
+    y = there.clone()
+    assert tune(KEEP, 1) == 0
+    try:
+        assert fn(*_memref(x), *given, *_memref(y)) == 0
+    finally:
+        assert tune(KEEP, 0) == 1
+    assert _rel(y, there + want) < 1e-6
+    assert fn(*_memref(x), *given, *_memref(x)) == 0
+    assert _rel(x, want) < 1e-6
+
+
+@pytest.fixture
+def kernels_there(monkeypatch):
+    """As with every kernel of a card built."""
+    monkeypatch.setattr(_runtime, "lines", lambda: True)
+    monkeypatch.setattr(_runtime, "transforms", lambda n: n % 2 == 0)
+    monkeypatch.setattr(_runtime, "line_kernel", lambda op, device: True)
+
+
+def encoded(maps, mask, shape, centred=True):
+    C = mr.Coils(maps, shape)
+    F = FFT(C.oshape, axes=(2, 3), centred=centred)
+    return mr.Sampling(mask, C.oshape) @ F @ C
+
+
+def by_hand(A, maps, x):
+    """What the operator without the transform along the readout stands for."""
+    F, K = A._factors()[3], A._factors()[2]
+    assert type(K) is _layout._Lines and F.axes == (2,) and not F.centered
+    k = torch.fft.fft((maps * x).to(torch.complex128), dim=2) * K.weights
+    return (maps.conj() * torch.fft.ifft(k, dim=2)).sum(0)
+
+
+@pytest.mark.parametrize("centred", [True, False])
+@pytest.mark.parametrize("own", [False, True], ids=["one set of maps", "maps each"])
+def test_the_readout_is_dropped(own, centred, kernels_there):
+    shape, card = (5, 12, 20), torch.device("cuda")
+    maps, x = cplx(3, 5 if own else 1, 12, 20), cplx(*shape, seed=1)
+    A = encoded(maps, lines(shape), shape, centred)
+    want = A.H(A(x))
+    made = _layout.apart(A.N, card)
+    assert made._in_lines and made._whole
+    assert made._factors()[2].weights.numel() == 60  # one number a line
+    assert _rel(by_hand(made, maps, x), want) < 1e-6
+    # Written out for every sample, it is found as well.
+    whole = encoded(maps, lines(shape).expand(shape).contiguous(), shape, centred).N
+    assert _rel(by_hand(_layout.apart(whole, card), maps, x), want) < 1e-6
+
+
+def test_a_series_with_axes_of_size_one(kernels_there):
+    A = mr.Sense(cplx(3, 12, 20), mask=lines((5, 12, 20)), basis=(None,))
+    made = _layout.apart(A.N, torch.device("cuda"))
+    assert made._in_lines and made._whole and made.ishape == A.ishape
+    assert any(type(f) is _layout._Lines for f in made._factors())
+
+
+def test_what_is_no_such_series_stays(kernels_there):
+    shape, card = (5, 12, 20), torch.device("cuda")
+    maps = cplx(3, 1, 12, 20)
+    samples = (torch.rand(shape) < 0.5).float()  # other samples in every line
+    assert _layout.series(encoded(maps, samples, shape).N, card) is None
+    odd = (5, 9, 20)  # lines whose transform a card leaves to a library
+    assert _layout.series(encoded(cplx(3, 1, 9, 20), lines(odd), odd).N, card) is None
+    C = mr.Coils(maps, shape)
+    F = FFT(C.oshape, axes=(2, 3))
+    turned = mr.Diagonal(cplx(5, 12, 1), C.oshape)
+    assert _layout.series(_Compose([C.H, F.H, turned, F, C]), card) is None

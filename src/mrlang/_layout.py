@@ -427,6 +427,80 @@ def _same(weights: torch.Tensor, axis: int) -> bool:
     return bool((weights == first).all())
 
 
+def series(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator of flat images -- the frames of a cine, which share their
+    maps, or slices with maps of their own -- whose patterns are alike along the
+    readout, without its transform there and back, which undo each other
+    (runtime/cuda/lines/series.cuh): one pass over the image, and no coil's image is
+    an array.  Of a pattern, one number a line is kept.  None where it is not one, or
+    that kernel is missing."""
+    card = device.type == "cuda"
+    if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
+        return None
+    factors = normal._factors()
+    C = factors[-1]
+    if len(factors) < 5 or type(C) is not Coils or len(C.ishape) != 3:
+        return None
+    if any(getattr(_plain(f)[0], "_live", None) is not None for f in factors):
+        return None
+    if any(type(_plain(f)[0]) is _Lines for f in factors):  # this very form
+        return None
+    found = planes(factors, lambda f: _alike(f, 2))
+    if found is None or found[0] != 2 or len(found[2].axes) != 2:
+        return None
+    _, _, F, _, between = found
+    images, lines, _ = C.ishape
+    if card and not _runtime.transforms(lines):
+        return None
+    w = _along_lines(between, (images, lines))
+    if w is None:
+        return None
+    w = torch.fft.ifftshift(w, dim=-1) if F.centered else w
+    G = FFT(C.oshape, axes=(2,), centred=False)
+    made = C.H @ G.H @ _Lines(w[..., None].contiguous(), C.oshape) @ G @ C
+    if not _runtime.line_kernel(made, device):
+        return None
+    made._in_lines = made._whole = True  # no coil's image, so nothing for slabs
+    return made
+
+
+def _along_lines(between, shape) -> torch.Tensor | None:
+    """The product of patterns that are alike along the readout, one number a
+    line; None where it is not real."""
+    w = 1.0
+    for f in between:
+        g, adjoint = _plain(f)
+        v = as_given(g)
+        v = v.reshape(*_volume(v.shape))[..., 0].expand(shape)
+        w = w * (v.conj() if adjoint else v)
+    if w.is_complex():
+        if bool((w.imag != 0).any()):
+            return None
+        w = w.real
+    return w.float()
+
+
+def apart(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator whose pattern is alike along an axis, without the transform
+    along it: the first of `columns`, `series` and `outermost` that takes it.  Moves
+    of whole axes around it, such as a series' axes of size one, stay around."""
+    factors = normal._factors()
+    n = 0
+    while len(factors) - 2 * n > 2 and all(
+        type(f) is Reshape for f in (factors[n], factors[-1 - n])
+    ):
+        n += 1
+    inner = _product(factors[n:-n]) if n else normal
+    if inner.ishape != inner.oshape:
+        return None
+    made = columns(inner, device) or series(inner, device) or outermost(inner, device)
+    if made is None or not n:
+        return made
+    whole = _product([*factors[:n], made, *factors[-n:]])
+    whole._in_lines, whole._whole = made._in_lines, made._whole
+    return whole
+
+
 def _volume(space) -> tuple[int, ...]:
     """Sizes over the volume: an axis in front may not be given at all."""
     return (1,) * (3 - len(space)) + tuple(space)
@@ -473,7 +547,8 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     # Read along one axis at a time: the first that will do is taken.
     for axis in axes:
         found = planes(factors, lambda f, axis=axis: _alike(f, axis))
-        if found is not None and found[0] == axis:
+        # Flat images alike along their own readout are for `series`.
+        if found and found[0] == axis and (axis == 0 or len(found[2].axes) == 3):
             break
     else:
         return None

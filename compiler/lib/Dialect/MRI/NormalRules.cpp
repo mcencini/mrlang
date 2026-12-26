@@ -681,14 +681,15 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
     if (!transform || transform.getInverse())
       return failure();
     ArrayRef<int64_t> axes = transform.getAxes();
-    // Along all three axes of the volume, or every place of the first alone.
+    // Along all three axes of the volume, or every place of the first alone: flat
+    // images, which may be alike along their own readout as well.
     const int64_t first = volume + 3 - static_cast<int64_t>(axes.size());
     if ((axes.size() != 2 && axes.size() != 3) ||
         !llvm::equal(axes, llvm::seq<int64_t>(first, volume + 3)))
       return failure();
     llvm::SmallDenseSet<int64_t> apart;
     for (int64_t axis = 0; axis < 3; ++axis)
-      if (axes.size() == 3 || axis == 0)
+      if (axes.size() == 3 || axis != 1)
         apart.insert(axis);
     if (fill) {
       auto along = fill.getDefiningOp<OpaqueOp>().getAlong();
