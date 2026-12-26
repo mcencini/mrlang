@@ -263,7 +263,7 @@ template <unsigned R, unsigned N, class W, class L, class Map>
 __global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T, unsigned pitch)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	series_block<R, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	series_block<R, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.y, blockIdx.x, threadIdx.x, blockDim.x);
 }
 
 template <unsigned R, unsigned N, class W, class Map>
@@ -271,7 +271,10 @@ bool series_held(const Series& f, const Map& map, Length length, const Strip& s)
 {
 	return by_length(length, [&](auto l) {
 
-		const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + s.T - 1) / s.T));
+		/* Strips next to each other run at the same time, and share what the memory hands
+		 * out at once: strips of 2 places, 32 slices of 256^2 with 4 coefficients and 8
+		 * coils, A40: 2.84 ms with the images side by side, 1.48 so. */
+		const dim3 grid((unsigned)((f.n[2] + s.T - 1) / s.T), (unsigned)f.n[0]);
 
 		series_kernel<R, N, W, decltype(l), Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
 		return cudaSuccess == cudaGetLastError();

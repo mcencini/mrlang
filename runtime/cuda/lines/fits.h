@@ -163,7 +163,7 @@ inline Strip series_strip(unsigned P, unsigned R)
 
 		const unsigned each = series_each_of(R);
 
-		if ((0 != P * T % each) || (P * T / each > 2 * MRLANG_SERIES_THREADS))
+		if ((0 != P * T % each) || (P * T / each > MRLANG_SERIES_THREADS))
 			continue;
 
 		for (unsigned pitch : { across_pitch(R, T), R * T + 1 })

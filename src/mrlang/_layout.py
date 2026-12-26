@@ -506,7 +506,8 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
     if matrix is None and len(C.ishape) != 3:
         return None
     lines = C.ishape[-2]
-    if not card and not _cost.columned(C.oshape[0], C.ishape):
+    pays = _cost.columned if matrix is None else _cost.columned_with_basis
+    if not card and not pays(C.oshape[0], C.ishape):
         return None  # images a core's cache holds: 30 x 192^2, 8 coils 12.7 ms for 11.3
     if card and not _runtime.transforms(lines):
         return None

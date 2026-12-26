@@ -7,6 +7,7 @@ seconds that ``_choices.py`` and ``_schedules.py`` predict.
 
 from __future__ import annotations
 
+import math
 import os
 
 import torch
@@ -103,6 +104,16 @@ def columned(coils: int, image, card: bool = False) -> bool:
     if asked in ("0", "1"):
         return asked == "1"
     return extension().columned(coils, tuple(image), card)
+
+
+def columned_with_basis(coils: int, image) -> bool:
+    """The same on a processor for slices whose ``image`` has the coefficients of a
+    temporal basis in front.  4 cores, 4 coefficients, 8 coils, ms: 8 x 256^2 250 to 28,
+    2 x 256^2 with maps for each 17 to 5, one 384^2 9.4 to 7.1, one 256^2 the same."""
+    asked = os.environ.get("MRLANG_COLUMNS")
+    if asked in ("0", "1"):
+        return asked == "1"
+    return 8 * coils * math.prod(image) >= 16 << 20
 
 
 def made_inside(coils: int, image) -> bool:
