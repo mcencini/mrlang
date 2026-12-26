@@ -574,6 +574,15 @@ def igrog_library(kind: str) -> ctypes.CDLL | None:
     return _module("igrog", kind, [ctypes.c_void_p])
 
 
+def inr_library(kind: str) -> ctypes.CDLL | None:
+    """Images as small networks of the place (runtime/inr.h)."""
+    lib = _module("inr", kind, [ctypes.c_void_p])
+    if lib is not None:
+        size = getattr(lib, f"mrlang_{kind}_inr_size")
+        size.argtypes, size.restype = [ctypes.c_void_p], ctypes.c_int64
+    return lib
+
+
 def rigid_library(kind: str) -> ctypes.CDLL | None:
     """Fourier shears, and the lines of a shot (runtime/rigid.h)."""
     return _module("rigid", kind, [ctypes.c_void_p] * 2)

@@ -4,7 +4,8 @@
 (runtime/solvers.h), steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
-pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), rigid
+pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), images as
+small networks of the place (runtime/inr.h), rigid
 motion (runtime/rigid.h), series seen by unknown coils (runtime/series.h),
 trains that repeat (runtime/repeats.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
@@ -53,6 +54,7 @@ MODULES = (
     "pools",
     "pulse",
     "igrog",
+    "inr",
     "rigid",
     "sampled",
     "series",
@@ -63,7 +65,7 @@ MODULES = (
 # Modules that are another one's sources with other settings.
 VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 # Modules with no version for cards.
-HOST_ONLY = ("call", "design", "trains", "rules")
+HOST_ONLY = ("call", "design", "inr", "trains", "rules")
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
 # gradient design decides by comparisons, and gives the same waveform at every
 # instruction level, and as pypulseqpp, only if its arithmetic is the same.  The

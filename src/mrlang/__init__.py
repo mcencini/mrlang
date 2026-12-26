@@ -46,6 +46,7 @@ from ._epg import Train
 from ._files import series
 from ._fixed_point import FixedPoint
 from ._grappa import Grappa, SliceGrappa
+from ._inr import INR
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
 from ._linop import (
@@ -127,6 +128,7 @@ __all__ = [
     "hstack",
     "block_diag",
     "block",
+    "INR",
     "Identity",
     "Zero",
     "Diagonal",
