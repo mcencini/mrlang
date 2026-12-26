@@ -444,6 +444,12 @@ sines 0.7. Runs of 10 lines with 3, 4 or 6 coils a thread, tried on the A40, too
 present shape without a known phase, and gained at most 10 % at the smaller protocols: they are not built. A transform
 along the train in place of the sums keeps its grid in shared memory, which is the limit already.
 
+A block has all runs of the train and as many coils as there is shared memory for, 48 KiB on every card. With 3 coils a
+thread that is 29 runs of 8 lines; a longer train takes several launches, each with a part of the runs, and adds up their
+images. Before, a block had all runs and as many coils as it had threads for, too much from 12 runs with 10 coils and 21 with 4 on (162
+lines, 4 coils): the driver refused the launch. `src/tests/blocks_on_host.py` runs what the compiler writes for a card
+with NumPy, all threads in step, and checks sums, bounds and shared memory for 1 to 128 runs and 1 to 64 coils.
+
 #### Images known to be real
 
 With a known phase the image is real, and a complex solver carries zeros. On a card `mr.cg` keeps two neighbours along the
@@ -474,6 +480,42 @@ blips do. A phase that a slice has on every line, such as that of its band in th
 (`_own_phases`); and slices without blips, or the two maps of ESPIRiT, are added after the transform and not before
 (`_slices_apart`). `A.N` at 4 x 240 x 240, 12 coils, 4 cores: 58 to 5 ms with such phases, and 74 to 6 ms without blips,
 which went by time segments. Their solves on a card have images of known phase in half the size as well.
+
+#### Beside one image: frames, a basis, sets of maps, maps kept as kernels
+
+`FieldCorrected` took the echo train for one image, or for frames with the same lines, and time segments for the rest: 36
+to 200 small kernels. All of them are trains now (`_line_times.with_line_times`), exact, and one kernel for every frame:
+
+- Frames with other lines, other times or a field map of their own: one encoding for each kind, the frames laid beside
+  one another by `Block`. A solve goes a frame at a time where nothing couples them.
+- A basis over the frames (`OfBasis`): the image of a frame is made of the coefficients, encoded and added back, one frame
+  at a time. Frames with the same lines and times are encoded only as often as there are coefficients: with `Phi = Q R`
+  for these frames, `Q^H Q` cancels in `A^H A`, so 40 repeats with 5 coefficients are 5 encodings.
+- Sets of maps are more partitions. Those of a second set fall on the same ones of the first, as folded partitions do, so
+  the kernel is the same and only the place of a partition among the samples is another.
+- Maps kept as k-space kernels: the planner of slabs makes the maps of some coils at a time, for any budget, as it does
+  without a field map.
+
+16 x 128 x 128, 8 coils, 4 cores, ms / MiB added (`bench/epi_beside.py`), with six frames and four coefficients:
+
+| | `A^H A` before | now | 10 CG before | now |
+|---|---|---|---|---|
+| one image | 6 / 2 | 5 / 2 | 80 / 0 | 68 / 1 |
+| frames of two shots | 642 / 108 | 28 / 11 | 5442 / 156 | 291 / 49 |
+| the same as six echoes, each with times of its own | 2385 / 96 | 32 / 11 | 21181 / 144 | 285 / 50 |
+| a basis over frames of two shots | 941 / 104 | 32 / 8 | 8974 / 136 | 353 / 0 |
+| a basis over frames with the same lines | 868 / 104 | 23 / 8 | 8452 / 136 | 270 / 1 |
+| two sets of maps | 123 / 21 | 8 / 4 | 1196 / 35 | 99 / 1 |
+| two sets and a basis | 830 / 111 | 56 / 16 | 9701 / 176 | 741 / 4 |
+| maps kept as kernels | 85 / 19 | 4 / 2 | 811 / 33 | 47 / 5 |
+
+A solve with a basis or two sets goes a few places along the readout at a time, as one of an image does (`Apart`). At 32
+x 256 x 256 with 12 coils that takes 2.6 s and 80 MiB for ten steps with a basis, and the whole volume 3.6 s and 400 MiB;
+at 16 x 128 x 128 it is up to 20 % slower than the whole volume, for a tenth of the memory.
+
+Time segments are left to what is no train: lines that do not go on evenly beside frames, a basis, sets or kernels, and
+maps that are learned beside them. With hundreds of frames, all with lines of their own, and few coefficients, segments
+would do fewer transforms; the trains are taken all the same, as they are exact and hold one frame.
 
 #### Samples on ramps inside a solve
 
@@ -516,7 +558,7 @@ Tried and not built:
   far from it: 0.31 of the products at 496 and 0.36 at 400 for an error of 3e-7, where the symmetric matrix has 0.5. In C++
   on 4 cores 24 to 11 ms at 496, but about 1 of the 10 ms of a frame on a card.
 
-A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
+Where a series of images shares the mask and the field map as well as the maps, `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
 went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
 ms / 253 MiB, now 203 / 41. Ten iterations with a locally low-rank prior over 32 frames
