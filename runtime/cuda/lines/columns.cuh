@@ -523,7 +523,7 @@ int columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 		return 1;
 
 	if (!planes_asked() && !mrlang::planes::pays(all, way, f.coils, Few::bytes))
-		return false;
+		return 1;
 
 	const size_t each = f.coils * Few::bytes + 2 * sizeof(cplx);
 	const size_t size = mrlang::planes::ahead(nx, way.slices, each);

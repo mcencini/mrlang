@@ -42,6 +42,16 @@ def timed(shape) -> dict:
         N(image)
         torch.cuda.synchronize()
         took.append(1e3 * (time.perf_counter() - t))
+    # The image too: a kernel that does nothing is the fastest of all.
+    axes, right = (-3, -2, -1), torch.zeros_like(image)
+    uncentred = torch.fft.ifftshift(mask, dim=axes)
+    for m in maps:
+        k = torch.fft.fftn(torch.fft.ifftshift(m * image, dim=axes), dim=axes)
+        back = torch.fft.fftshift(torch.fft.ifftn(uncentred * k, dim=axes), dim=axes)
+        right += m.conj() * back
+    off = float((N(image) - right).norm() / right.norm())
+    if not off < 1e-5:
+        sys.exit(f"a wrong image, {off:.1e} off, for {shape}")
     return {"ms": round(sorted(took)[len(took) // 2], 3), "least_ms": min(took)}
 
 

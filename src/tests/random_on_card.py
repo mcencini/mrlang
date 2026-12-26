@@ -47,7 +47,8 @@ import test_random_encodings as encodings  # noqa: E402
 import test_random_solves as solves  # noqa: E402
 
 DEVICE = "cuda"
-FIXED = range(72)
+#: The last two: thin volumes for which no kernel ran, and ADMM with coils as kernels.
+FIXED = [*range(72), 615166, 615164]
 KINDS = ["slices", "cine", "volume", "stack", "lines", "basis", "cine", "radial"]
 KINDS += ["slices", "wave", "lines", "coefficients", "shots", "stack", "volume", "flat"]
 
