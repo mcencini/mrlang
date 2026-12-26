@@ -1600,6 +1600,18 @@ def _through(left: LinearOperator, right: LinearOperator) -> bool:
     )
 
 
+def _from_sets(left: LinearOperator, right: LinearOperator) -> bool:
+    """Whether they are several sets of maps, the same for all coefficients of a basis,
+    and their adjoint."""
+    return (
+        isinstance(right, Mix)
+        and not right.packed
+        and right.axis == 0
+        and as_given(right).ndim == len(right.ishape) > 2
+        and adjoint_pair(left, right)
+    )
+
+
 def _fans_out(op: LinearOperator) -> bool:
     return isinstance(op, Multiply) and len(op.ishape) < len(op.oshape)
 

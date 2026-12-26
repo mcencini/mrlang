@@ -1499,7 +1499,6 @@ class NUFFT(LinearOperator):
                 ]
                 walk = _SetWalk(self.ishape, host, makers, device)
                 walk.state["why"] = why
-                walk._apart = lead > 0
                 return walk
             for bits in every:
                 K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
@@ -1581,7 +1580,6 @@ class NUFFT(LinearOperator):
                 ]
                 walk = _SetWalk(self.ishape, parts, makers, device)
                 walk.state["why"] = why
-                walk._apart = lead > (self.basis is not None)
                 return walk
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
@@ -2097,7 +2095,6 @@ class NUFFT(LinearOperator):
             f"{len(every)} units of the grid zero-filled to {long}: the first "
             f"{splits} axes by parity at the image's length, the others shared"
         ) + cut.why()
-        walk._apart = lead > (self.basis is not None)
         return walk
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:

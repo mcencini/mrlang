@@ -189,6 +189,21 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
     return [r[0] if len(r) == 1 else _compose(r) for r in runs]
 
 
+def _sets_apart(factors: list, device: torch.device) -> list | None:
+    """The same of several sets of maps around a normal operator with a basis
+    (``cost::sets_apart``)."""
+    from ._linop import _from_sets
+
+    if device.type != "cuda" or len(factors) < 5:
+        return None
+    if not _from_sets(factors[0], factors[-1]):
+        return None
+    points = math.prod(factors[-1].oshape)
+    if not extension().sets_apart(points, _stream.available(device)):
+        return None
+    return [factors[-1], _compose(factors[1:-1]), factors[0]]
+
+
 def _parts(
     op: LinearOperator, device: torch.device, dtype: torch.dtype
 ) -> list[LinearOperator] | None:
@@ -297,13 +312,16 @@ def _plan(
     if device not in cache:
         whole = _step(bare(op), device, dtype)
         parts = None if whole is None or double else _model_apart(factors, device)
+        what = "the signal model"
+        if parts is None and whole is not None and not double:
+            parts, what = _sets_apart(factors, device), "the sets of maps"
         if parts is not None:
             steps = [s for part in parts for s in _plan(part, device, dtype).steps]
             cache[device] = Plan(
                 steps,
                 fused=False,
-                note="the signal model before and after the encoding, not inside "
-                "its kernel: the images between them fit",
+                note=f"{what} before and after the encoding, not inside its kernel: "
+                "the images between them fit",
             )
         elif whole is not None:
             cache[device] = Plan([whole], fused=True)
