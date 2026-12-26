@@ -208,7 +208,7 @@ class FewSamples:
         way the user left open, and the module for it is there.  ``known``:
         so are the coil maps."""
         first, kind = terms[0][1], device.type
-        if not hasattr(series_library(kind), f"mrlang_{kind}_few_samples"):
+        if series_library(kind) is None:
             return False
         if len(spatial) != 2 or min(spatial) < 16 or max(spatial) > 1024:
             return False

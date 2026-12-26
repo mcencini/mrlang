@@ -22,8 +22,6 @@ def threads():
 def test_every_item_is_done_once(threads, count):
     """However many threads take parts of a loop, and from whose share."""
     lib = runtime("cpu")
-    if not hasattr(lib, "mrlang_parallel_items"):
-        pytest.skip("the runtime is older than its source: tools/build_kernels.py")
     threads(count)
     signature = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
     for items in (0, 1, 3, 4, 5, 31, 32, 33, 1000):

@@ -138,7 +138,7 @@ def separable(op: LinearOperator) -> tuple[bool, ...] | None:
     """For each axis of ``op``'s output, whether the product can be applied
     in pieces along it: no factor mixes or resizes it."""
     lib = rules_library()
-    if lib is None or not hasattr(lib, "mrlang_cpu_rules_separable"):
+    if lib is None:
         return None
     factors = list(reversed(op._factors()))
     rank = len(op.oshape)
@@ -165,7 +165,7 @@ def readout(op: LinearOperator) -> tuple[int | None, ...] | None:
     instead: everything after it treats the axis alike at every place, and
     nothing before it mixes the axis.  None along the other axes."""
     lib = rules_library()
-    if lib is None or not hasattr(lib, "mrlang_cpu_rules_readout"):
+    if lib is None:
         return None
     factors = list(reversed(op._factors()))
     rank = len(op.oshape)

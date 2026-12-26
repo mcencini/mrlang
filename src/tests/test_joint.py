@@ -323,12 +323,9 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     gradient, normal, J = problem.step(x)
     assert J is None  # some images at a time
     assert (normal.fused is not None) == fused  # all of them in one kernel
-    # Images whose own normal operators are of a form that joins go together.  On
-    # a card those of this size may be pair kernels, and go one by one.
+    # Images whose own normal operators are of a form that joins go together.
     counts = [n for _, n, _, _ in problem.framed.groups()]
-    assert counts == (apart if together != 5 else [5, 5, 5, 1]) or (
-        device == "cuda" and counts == [1] * 16  # an older library
-    )
+    assert counts == (apart if together != 5 else [5, 5, 5, 1])
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
     # In bfloat16 the functions of the two grids are rounded each on its own.
@@ -600,7 +597,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     from mrlang._runtime import series_library
     from mrlang._samples import FewSamples
 
-    if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
+    if series_library(device) is None:
         pytest.skip("the module is not built here")
     G = mr.JointCoils(mr.LookLocker(TIMES.to(device), SPATIAL), COILS)
     k = spokes(len(TIMES), 1, device)
@@ -724,7 +721,7 @@ def test_few_samples_seen_by_known_coils(device, monkeypatch):
     from mrlang._runtime import series_library
     from mrlang._samples import FewSamples, FewSamplesNormal
 
-    if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
+    if series_library(device) is None:
         pytest.skip("the module is not built here")
     maps, shape = cplx(COILS, *SPATIAL, seed=1, device=device), (7, *SPATIAL)
     k = spokes(7, 1, device)
