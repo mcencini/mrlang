@@ -1180,13 +1180,15 @@ def _takes(acc: torch.Tensor | None) -> bool:
     return acc is not None and acc.dtype == torch.complex64 and acc.is_contiguous()
 
 
-def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
+def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
     ``run_whole(op, x, out=None)`` applies an operator without splitting it.
     ``into``: where a sum over the slabs is made, if it can be.  The answer is
     then that tensor, and no slab has a volume of its own beside it where
     its kernel adds (bartorch's coils add into one image, ``ZOut::store`` in
-    src/csrc/ops/paired.cu)."""
+    src/csrc/ops/paired.cu).
+    ``onto``: what a sum over the slabs is added to, if it can be: then that tensor
+    comes back, else an answer of its own and ``onto`` is as it was."""
     if op.__dict__.get("_whole") or x.dtype != torch.complex64:
         return None
     split = find_split(op)
@@ -1356,6 +1358,9 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
             pin_memory=bool(cuda and home.type == "cpu"),
         )
     acc, sure = None, False
+    if onto is not None and split.summed and not split.post and _takes(onto):
+        acc = onto if onto.device == device else None
+    onto = acc
     from ._apply import add_last, last_adds, one_kernel
     from ._runtime import LINE_CALLS, can_add
 
@@ -1385,6 +1390,9 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
             _added(op_k, xin, acc, run_whole)
         elif split.summed and _takes(acc) and last_adds(op_k, xin):
             add_last(op_k, xin, acc)
+        elif onto is not None:
+            piece = run_whole(op_k, xin, out=onto, add=True)
+            piece = None if piece.data_ptr() == onto.data_ptr() else piece
         else:
             can_add(device)  # what earlier kernels said is forgotten
             ran = LINE_CALLS["fused"], LINE_CALLS["plain"]
