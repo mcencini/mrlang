@@ -203,26 +203,52 @@ def cases() -> list[Case]:
              None, 5.1, 0, 0, solve + " (PR 117)", vectors=2, image=4 * volume),
         Case("low rank step, all blocks of 8^3, 4 x 256^3",
              None, 36.0, 154, 0, solve + " (PR 117)", vectors=2, image=4 * volume),
-        signal_model(),
+        *signal_models(),
     ]  # fmt: skip
 
 
-def signal_model() -> Case:
-    """A product J^H E^H E J of the T1 fit of a volume (bench_volume_t1.py): 40 images,
-    8 coils, few spokes an image, gridded on 1.25 times the size.  Estimated by hand,
-    as the planner does not count gridding: the maps twice and what waits between the
-    trips, as in ``least``; today three passes of cuFFT each way, and a grid cleared."""
+#: Curves that hold exp(-t R) and t exp(-t R) at the 40 times of the T1 fit for every R
+#: from 0 up, within 8.5e-4: less than its gridding is off.
+CURVES = 7
+
+
+def signal_models() -> list[Case]:
+    """J^H E^H E J of the T1 fit of a volume (src/tests/bench_volume_t1.py): 40 images,
+    8 coils, 400 spokes an image, gridded on 1.25 times the size; and its last Newton
+    step, 5 such products and their right-hand side.  Counted from the kernels, as the
+    planner does not count gridding.
+
+    The least: planes of the grid in the cache, so that a transform's data wait once on
+    the way there and once back, but for the corners that no spoke reaches.  Coil maps
+    from their kernels and the model's curves are made on the way."""
     points, images, coils, up = 192**3, 40, 8, 1.25
-    one = points * images * coils * COMPLEX
-    needed = one * (2 + 2 * 2 * up)
-    moves = one * (2 + (2 * 3 * 2 + 1) * up**3)
-    return Case(
-        "J^H A^H A J, 40 images, 8 coils, 192^3 (estimate)",
-        *(None, 1330, 922, None, "bench_volume_t1.py, 2026-12-25"),
-        vectors=1,
-        image=needed / MIB,
-        moves=moves,
-    )
+    waits = 4 * COMPLEX * up**2 * math.pi / 4  # bytes a voxel, for an image and coil
+    # Today, `_CoilByCoil` with four images at a time: three maps, a coil's and its
+    # change, the model's maps, and the images; back also the four sums.
+    held, some = (3 + 1 + 1 + 2) * COMPLEX + 4, 4
+    model = (held / some + COMPLEX) + ((held - 32 + 2 * 32) / some + COMPLEX)
+    # Two trips each way (runtime/cuda/nufft_trips.cuh) with the image on their outer
+    # side; samples touch 0.205 of the grid's units of 32 bytes.  Written, read off, set
+    # to zero, spread (read and written), read.
+    touched = 0.205 * COMPLEX * up**3
+    gridded = 2 * COMPLEX + 4 * COMPLEX * up**2 + 6 * touched
+    each = points * coils
+
+    def case(name, times, curves, moves, took, source) -> Case:
+        needed = times * curves * each * waits / MIB
+        beside = dict(vectors=1, image=needed, moves=times * moves)
+        return Case(name, None, took, 922 if took else "", None, source, **beside)
+
+    now = images * each * (model + gridded)
+    title = "J^H A^H A J, 40 images, 8 coils, 192^3"
+    return [
+        case(f"{title} (by hand)", 1, images, now, 1130, "models thread, 2026-12-26"),
+        case(f"{title}, {CURVES} transforms a coil (by hand)", 1, CURVES, 0, 0, ""),
+        case(
+            "Newton step of it, 5 products (by hand)",
+            *(6, images, now, 6800, "models thread, 2026-12-26"),
+        ),
+    ]
 
 
 def added(op, coils) -> float:
@@ -303,7 +329,8 @@ def main():
         rows.append((
             c.name, f"{low:.1f}", f"{work / ARITHMETIC * 1e3:.1f}" if work else "",
             trips,
-            "" if now is None else f"{now * ms:.1f}", c.took, f"{c.took / low:.1f}",
+            "" if now is None else f"{now * ms:.1f}", c.took or "",
+            f"{c.took / low:.1f}" if c.took else "",
             "" if now is None else f"{c.took / (now * ms):.2f}", c.peak,
             "" if c.least_memory is None else f"{c.least_memory:.0f}", c.source,
         ))  # fmt: skip
