@@ -349,8 +349,9 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         return None
     if card and not all(_runtime.transforms(n) for n in C.ishape[lead : lead + 2]):
         return None
-    if card and lead and C.ishape[0] > 8:  # MRLANG_COLUMNS_MOST
-        return None
+    if card and lead and C.ishape[0] > 1:
+        if not _runtime.series_fits(C.ishape[lead + 1], C.ishape[0], volume=True):
+            return None  # 640 places of 8 coefficients are more than a block holds
     w = torch.fft.ifftshift(w, dim=(-2, -1)) if found.centred else w
     w = w[..., None].contiguous()
     F = FFT(C.oshape, axes=(lead + 1, lead + 2), centred=False)

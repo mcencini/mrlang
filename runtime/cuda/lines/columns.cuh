@@ -365,18 +365,6 @@ MRLANG_DEVICE void across_block(const Across<W>& a, cplx* smem, size_t bx, size_
 	}
 }
 
-/* Places that a block has of every coefficient: as many as its shared
- * memory holds, up to 8; 0 where not even two fit. */
-inline unsigned columned_places(unsigned P, size_t rank)
-{
-	unsigned T = 8;
-
-	while ((T > 1) && (shared_of(P, across_pitch((unsigned)rank, T)) > MRLANG_LINES_SHARED))
-		T /= 2;
-
-	return (T > 1) ? T : 0;
-}
-
 #ifdef __CUDACC__
 
 /* Without the other kernels' limit of registers: with 64 and 96 for 124 the normal of

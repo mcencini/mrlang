@@ -379,6 +379,12 @@ extern "C" int mrlang_lines_series(int64_t P, int64_t R)
 	return (0 != mrlang_lines_takes(P)) && (1 < R) && (R <= MRLANG_COLUMNS_MOST) && (0 != mrlang_lines::series_strip((unsigned)P, (unsigned)R).T);
 }
 
+/* And in volumes, along the axis whose pass holds the matrix (columns.cuh). */
+extern "C" int mrlang_lines_columned(int64_t P, int64_t R)
+{
+	return (0 != mrlang_lines_takes(P)) && (1 < R) && (R <= MRLANG_COLUMNS_MOST) && (0 != mrlang_lines::columned_places((unsigned)P, (size_t)R));
+}
+
 extern "C" void mrlang_lines_stream(void* s) { mrlang_lines::current = (cudaStream_t)s; }
 
 /* The next kernel's first middle pass waits for this event (a cudaEvent_t). */
