@@ -131,7 +131,7 @@ int64_t solve_apart(V &v, const Parts &f, cx *x, cx *r, int64_t n, bool started,
 /// or for one frame, each perhaps with an operator of its own.
 enum EachKind : int32_t {
   EACH_CG = 0,
-  EACH_FISTA = 1,
+  EACH_LIST = 1,
   EACH_ADMM = 2,
   EACH_PARTS = 3,
   EACH_LARGEST = 4, // the largest eigenvalue of all parts, by `lanczos`
@@ -139,7 +139,7 @@ enum EachKind : int32_t {
 
 struct Each {
   Parts parts;  // its system is not read
-  void *run;    // System, Fista, Admm, or an Each for places of these places
+  void *run;    // System, Layer, Admm, or an Each for places of these places
   int32_t kind;
   int32_t started; // x is not zero
   // `images` right-hand sides of n entries one after another, and where they go.

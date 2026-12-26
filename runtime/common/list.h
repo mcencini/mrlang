@@ -19,12 +19,14 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "ops.h"
+#include "schedule.h"
 
 namespace mrlang::list {
 
@@ -120,6 +122,9 @@ struct Node {
   int factors = NONE;
   int64_t each = 0;  // ... which are so far apart from one direction to the next
   int beside = NONE; // SETTLE: the image.  DIVERGE: the field
+  // In which turns it runs, see `When`.  One that is AHEAD of them may write into an
+  // input, which then has its value.
+  int when = ALWAYS;
 
   template <class F> void reads(F f) const {
     for (const Term &t : source)
@@ -176,7 +181,7 @@ class Simplified {
   template <class F> void makers(F wanted) {
     std::fill(maker.begin(), maker.end(), int(NONE));
     for (int i = 0; i < int(nodes.size()); ++i)
-      if (nodes[i].out != NONE && wanted(nodes[i]))
+      if (nodes[i].out != NONE && nodes[i].when == ALWAYS && wanted(nodes[i]))
         maker[nodes[i].out] = i;
   }
   /// Term k of node i becomes the terms of the node that makes it.
@@ -192,7 +197,8 @@ class Simplified {
   bool idle() {
     auto read = [&](int v) { return v != NONE && (uses[v] || keep[v]); };
     const auto end = std::remove_if(nodes.begin(), nodes.end(), [&](const Node &n) {
-      return n.kind != DOT && n.learned == NONE && !read(n.out) && !read(n.dual);
+      return n.kind != DOT && n.kind != SQUARE && n.learned == NONE && !read(n.out) &&
+             !read(n.dual);
     });
     const bool some = end != nodes.end();
     nodes.erase(end, nodes.end());
@@ -231,6 +237,8 @@ class Simplified {
     makers([](const Node &n) { return n.kind == SUM; });
     for (int i = 0; i < int(nodes.size()); ++i) {
       const int kind = nodes[i].kind;
+      if (nodes[i].when != ALWAYS)
+        continue;
       if (kind != SUM && kind != SHRINK && kind != TANGENT && kind != MASK && kind != SOLVE &&
           kind != PROX && kind != SWEEP && kind != STEP && kind != BACK)
         continue;
@@ -565,7 +573,8 @@ public:
       Op &o = ops[i];
       for (std::size_t k = 0; k < s.source.size(); ++k)
         o.c[slot(s, int(k))] = s.source[k].c.value(values);
-      if (s.kind == SHRINK || s.kind == TANGENT || s.kind == FACTORS || proximal(s)) {
+      if (s.kind == SHRINK || s.kind == TANGENT || s.kind == FACTORS || s.kind == LEAP ||
+          proximal(s)) {
         o.t = s.t.value(values);
         o.lift = s.lifted ? o.t : 0;
       } else if (s.kind == SOLVE) {
@@ -628,6 +637,32 @@ public:
     layer.moved_count = int64_t(moved.size());
   }
 
+  /// Makes this a solver, whose scalars are those of `by`: its first inputs are the image
+  /// and the `others` of its state, then b.
+  void solves(Schedule *by, bool started, int others) {
+    schedule.reset(by);
+    layer.context = this;
+    layer.next = [](void *list, int64_t turn) {
+      return static_cast<Compiled *>(list)->next(turn + 1);
+    };
+    layer.begin = [](void *list, int64_t count, double step, double shrink, double tol) {
+      auto &own = *static_cast<Compiled *>(list);
+      own.layer.turns = own.schedule->begin(count, step, shrink);
+      own.layer.still = tol;
+      own.set(own.schedule->row(0));
+    };
+    layer.started = started;
+    for (int k = 1; k <= others; ++k)
+      cleared.push_back({cell[inputs[k]], entries(shapes[inputs[k]])});
+    layer.cleared = cleared.data();
+    layer.cleared_count = others;
+    layer.given = cell[inputs[others + 1]];
+    layer.shown = cell[outputs[0]];
+    for (const Op &o : ops)
+      if (o.kind == RUN)
+        layer.start = o.in[0];
+  }
+
   /// The places that hold nothing while operation `i` runs.
   std::vector<int> unused(int i) const {
     std::vector<int> found;
@@ -661,6 +696,8 @@ public:
 private:
   std::vector<Shape> whole; // the arrays' shapes, also of those in halves
   std::vector<double> numbers, gradient;
+  std::unique_ptr<Schedule> schedule; // of a solver, and
+  std::vector<Cleared> cleared;       // see `Layer`
   int identities = 0;    // of the linear system, and
   double tolerance = 0;  // when it stops
   double fixed = 0;      // see `turns`
@@ -678,7 +715,11 @@ private:
     if (turn < int64_t(values.size()))
       set(values[turn]);
     bool still = false;
-    if (layer.mixing && series) {
+    if (schedule) {
+      still = schedule->over(turn - 1, gradients(), layer.still);
+      if (!still && turn < layer.turns)
+        set(schedule->row(turn));
+    } else if (layer.mixing && series) {
       // The solves of a turn need a tenth of what the last one was off by.
       const Mixing &m = *layer.mixing;
       layer.tol =
@@ -757,7 +798,8 @@ private:
       steps.push_back(std::move(whole));
     }
     if (n.kind == TANGENT || n.kind == MASK || n.kind == SWEEP || proximal(n)) {
-      steps.push_back(sum(n.out, std::move(n.source)));
+      if (n.when == ALWAYS)
+        steps.push_back(sum(n.out, std::move(n.source)));
       n.source.clear();
       if (proximal(n)) {
         const What &w = whats[n.what];
@@ -877,7 +919,7 @@ private:
       if (cell[v] != NONE)
         continue;
       const int start = first[v], to = last[v], kind = steps[start].kind;
-      const bool inside = kind == SUM || kind == SHRINK || kind == LIFT;
+      const bool inside = kind == SUM || kind == SHRINK || kind == LIFT || kind == LEAP;
       auto fits = [&](const Span &s) {
         return s.to < start || to < s.from || (inside && s.from < s.to && s.to == start);
       };
@@ -898,15 +940,21 @@ private:
         idle.push_back(v);
   }
 
-  /// Whether the array that step i makes is one term of the sum behind it and
-  /// nothing else.
-  bool passing(std::size_t i) const {
-    if (i + 1 == steps.size() || steps[i + 1].kind != SUM || last[steps[i].out] != int(i) + 1)
-      return false;
-    const Terms &s = steps[i + 1].source;
-    return s.size() > 1 && std::count_if(s.begin(), s.end(), [&](const Term &t) {
-             return t.v == steps[i].out;
-           }) == 1;
+  /// How far behind step i the one is that alone needs the array it makes, one term
+  /// of a sum or the gradient of LEAP, or 0.  What is measured may read it before.
+  int passing(std::size_t i) const {
+    std::size_t next = i + 1;
+    while (next < steps.size() && steps[next].kind == SQUARE)
+      ++next;
+    if (next == steps.size() || last[steps[i].out] != int(next))
+      return 0;
+    const Terms &s = steps[next].source;
+    if (steps[next].kind == LEAP)
+      return s[2].v == steps[i].out ? int(next - i) : 0;
+    const bool once = s.size() > 1 && std::count_if(s.begin(), s.end(), [&](const Term &t) {
+                                        return t.v == steps[i].out;
+                                      }) == 1;
+    return steps[next].kind == SUM && once ? int(next - i) : 0;
   }
 
   /// Where source k stands in an `Op`.
@@ -925,6 +973,7 @@ private:
       const Node &s = steps[i];
       Op &o = ops[i];
       o.kind = s.kind;
+      o.when = s.when;
       o.terms = int32_t(s.source.size());
       if (s.kind == LIFT) {
         o.terms -= bool(s.part & IMAGE) + bool(s.part & FIELD);
@@ -1056,7 +1105,8 @@ public:
         learned[k] = count++;
     std::vector<char> own(shapes.size());
     for (const Node &n : nodes)
-      n.writes([&](int v) { own[v] = 1; });
+      if (n.when != AHEAD)
+        n.writes([&](int v) { own[v] = 1; });
     inputs.clear();
     for (int v = 0; v < int(shapes.size()); ++v)
       if (!own[v])

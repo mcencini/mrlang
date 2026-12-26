@@ -127,6 +127,9 @@ class _Program(ctypes.Structure):
     ]
 
 
+LENT = 1 << 20  # bytes of an array whose memory a prior may have while it runs
+
+
 class Pool:
     """The arrays of a solve, by the numbers the steps name them with.  All
     programs of a solve share one, and with it the intermediate arrays, since
@@ -143,6 +146,24 @@ class Pool:
         self._pointers = None
         #: Memory nobody needs while a prior runs, lent to it (``lend``).
         self.spare: torch.Tensor | None = None
+
+    moves = 0  #: so many of the first arrays change places as a list runs
+
+    @contextlib.contextmanager
+    def lent(self, unused):
+        """Within, the arrays at the places ``unused``, and those that operators work
+        in, give their memory back to PyTorch; what is in them is lost."""
+        some = [(i, self.at(i)) for i in (*unused, *self.between)]
+        some = [(i, b) for i, b in some if b.numel() * b.element_size() >= LENT]
+        size = [b.untyped_storage().nbytes() for _, b in some]
+        for _, b in some:
+            b.untyped_storage().resize_(0)
+        try:
+            yield
+        finally:
+            for (i, b), n in zip(some, size, strict=True):
+                b.untyped_storage().resize_(n)
+                self._pointers[i] = b.data_ptr()
 
     @contextlib.contextmanager
     def lend(self):
@@ -165,6 +186,11 @@ class Pool:
 
     def at(self, i: int) -> torch.Tensor:
         """The array that is number ``i`` now."""
+        if i < self.moves and self._pointers is not None:
+            where = self._pointers[i]
+            for b in self.buffers[: self.moves]:
+                if b.data_ptr() == where:
+                    return b
         return self.buffers[i]
 
     def add(self, t: torch.Tensor) -> int:
@@ -195,9 +221,9 @@ class Pool:
     def pointers(self):
         """The addresses, once every array has been added."""
         if self._pointers is None or len(self._pointers) != len(self.buffers):
-            self._pointers = (ctypes.c_void_p * len(self.buffers))(
-                *[b.data_ptr() for b in self.buffers]
-            )
+            old = [] if self._pointers is None else [p or 0 for p in self._pointers]
+            more = [b.data_ptr() for b in self.buffers[len(old) :]]
+            self._pointers = (ctypes.c_void_p * len(self.buffers))(*old, *more)
         return self._pointers
 
     def guard(self, call: Callable) -> int:
@@ -1244,20 +1270,7 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     return c
 
 
-class Fista(ctypes.Structure):
-    _fields_ = [
-        ("normal", ctypes.POINTER(_Program)),
-        ("prior", ctypes.POINTER(Prox)),
-        ("hooks", Hooks),
-        *[(n, ctypes.c_int64) for n in ("n", "iters", "check")],
-        ("steps", ctypes.POINTER(ctypes.c_double)),
-        ("shrinks", ctypes.POINTER(ctypes.c_double)),
-        *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
-        *[(n, ctypes.c_int32) for n in ("started", "result", "optimized", "restart")],
-    ]
-
-
-EACH_CG, EACH_FISTA, EACH_ADMM, EACH_PARTS, EACH_LARGEST = range(5)
+EACH_CG, EACH_LIST, EACH_ADMM, EACH_PARTS, EACH_LARGEST = range(5)
 
 
 class Each(ctypes.Structure):
@@ -1522,46 +1535,6 @@ def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
         system = System(ctypes.pointer(s), None, 0, 0.0, 0.0, -1, -1)
         return launch(pool, system, r, iters)
     return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters)
-
-
-def fista(
-    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=_run, restart=0
-) -> tuple[torch.Tensor, int]:
-    """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
-    in turn, the coefficients of a wavelet prior.  A prior that is called back
-    has that block's memory meanwhile.  With "optimized" as ``pqr`` it is ``pogm``.
-    ``restart``: see ``_solvers._fista``."""
-    x = _start(b, x0)
-    b = b.contiguous()
-    pool = Pool([x, torch.empty_like(x), x, b])
-    room = _shares(prior, pool, x)
-    program = _program(normal, pool)
-    started = x0 is not None
-    turns = len(steps) + 1
-    g = ProxStep(prior, b.shape, pool, turns, not started, room)
-    c, hooks = program.struct(), _hooks(pool, [g], monitor)
-    run = Fista(
-        ctypes.pointer(c),
-        ctypes.pointer(g.struct()),
-        hooks,
-        *(x.numel(), len(steps), max(check, 1)),
-        *(_doubles([s[k] for s in steps]) for k in (0, 1)),
-        *((0.0, 0.0, 0.0) if pqr == "optimized" else pqr),
-        tol,
-        *(int(started), 0, int(pqr == "optimized"), restart),
-    )
-    done = launch("fista", pool, run)
-    return pool.buffers[run.result], done
-
-
-def _shares(prior, pool: Pool, like: torch.Tensor) -> int:
-    """Gives ``pool`` the array of fista's gradient, whose memory a prior has in
-    turn: the number of its coefficients, or -1."""
-    whole = coefficients(prior, like.shape)
-    shared = like.new_empty(max(like.numel(), math.prod(whole or (0,))))
-    pool.buffers[2] = shared[: like.numel()].view(like.shape)
-    pool.spare = shared
-    return pool.add(shared[: math.prod(whole)].view(whole)) if whole else -1
 
 
 def coefficients(prior, shape) -> tuple[int, ...] | None:
@@ -1902,7 +1875,7 @@ class Newton(ctypes.Structure):
         *[(n, ctypes.c_int32) for n in ("x", "centre", "held", "images")],
         *[(n, ctypes.c_int32) for n in ("normal_images", "data", "z", "taken")],
         ("single", ctypes.c_int32),
-        ("inner", ctypes.POINTER(Fista)),
+        ("inner", ctypes.c_void_p),
         ("turns", ctypes.POINTER(ctypes.c_int64)),
         ("products", ctypes.c_int64),
         ("step", ctypes.c_double),
@@ -1959,6 +1932,8 @@ def gauss_newton(
     # Where every image has an encoding of its own the images of all coils are
     # held nowhere, and the gradient comes from the model's side, with the misfit.
     # Not where there are two derivatives.
+    from . import _loops
+
     real, valued = not x0.is_complex(), damping > 0 or search
     framed = problem.framed is not None and damping == 0
     dtype = (problem.y if framed else problem.b).dtype
@@ -1968,7 +1943,7 @@ def gauss_newton(
 
     x = x0.detach().to(dtype, copy=True).contiguous()
     pool = Pool([torch.empty_like(x) for _ in range(4)])
-    room = -1 if shrinks is None else _shares(shrinks.prior, pool, x)
+    room = -1 if shrinks is None else _loops.shares(shrinks.prior, pool, x)
     at_x, at_b, at_s, at_n, size, width = pool.add(x), -1, -1, -1, 0, 0
     if not framed:
         b = vector(problem.b)
@@ -1994,12 +1969,14 @@ def gauss_newton(
             for name in ("inverse", "damped"):
                 if name in k:
                     k[name][1].buffers = now
+        if inner is not None:
+            inner.bind()
 
     from ._smooth import _dot
 
     def evaluate(_context, i: int, at: int, derivative: int) -> int:
         def call() -> None:
-            v, k = pool.buffers[at], kept[i]
+            v, k = pool.at(at), kept[i]
             if real:  # what the products leave beside it is no unknown
                 v.imag.zero_()
             # A derivative holds its point, which here is a buffer of the solver.  It
@@ -2016,10 +1993,10 @@ def gauss_newton(
                 if search:
                     # The coils are linear, so F(x) = J c with c = x without maps:
                     # |y - F(x)|^2 = |y|^2 - 2 <c, gradient> - <c, J^H E^H E J c>.
-                    c = pool.buffers[2].copy_(v)  # free between two solves
+                    c = pool.buffers[3].copy_(v)  # free between two solves
                     c[: problem.framed.G.maps] = 0
                     run.misfit = energy - 2 * _dot(c, gradient) - _dot(c, normal(c))
-                pool.buffers[lands].copy_(gradient)
+                pool.at(lands).copy_(gradient)
                 k["J"], k["normal"] = J, normal
                 k["programs"] = [Program(normal, pool)]
                 points[i].normal = k["programs"][0].struct()
@@ -2063,14 +2040,15 @@ def gauss_newton(
             program = Program(op, pool)
             kept[i]["damped"] = program, program.struct()
             points[i].damped = ctypes.pointer(kept[i]["damped"][1])
-            pool.buffers[1].copy_(noise(x))
             refresh()
+            pool.at(1).copy_(noise(x))
+            inner.normal = points[i].damped
 
         return pool.guard(call)
 
     def penalty(_context, at: int, value) -> int:
         def call() -> None:
-            v = pool.buffers[at]
+            v = pool.at(at)
             if real:
                 v.imag.zero_()
             pulled = _dot(v, shrinks.ridge(v))
@@ -2081,7 +2059,7 @@ def gauss_newton(
 
     def watch(_context, i: int, at: int) -> int:
         # The caller may keep what it is shown.
-        v = pool.buffers[at]
+        v = pool.at(at)
         return pool.guard(lambda: monitor(i, v.real.clone() if real else v.clone()))
 
     if encoding is not None:
@@ -2091,9 +2069,10 @@ def gauss_newton(
     if shrinks is not None:
         turns, prepare = shrinks.turns, damp
         g = ProxStep(shrinks.prior, x.shape, pool, sum(turns) + len(turns), False, room)
-        inner = Fista(None, ctypes.pointer(g.struct()), _hooks(pool, [g], None))
-        inner.n, inner.check, inner.started = x.numel(), 1, 1
-        inner.p, inner.q, inner.r = 1.0, 1.0, 4.0
+        how = int(cg["tol"] > 0), True, (1.0, 1.0, 4.0), 0
+        inner = _loops.gradient_steps(
+            pool, _Program(), g, room >= 0, [(0.0, 0.0)], *how
+        )
     asks = precond is not None or shrinks is not None
     run = Newton(
         ctypes.pointer(whole[0]) if encoding is not None else None,
@@ -2108,7 +2087,7 @@ def gauss_newton(
         *(at_x, at_c, held, at_s, at_n, at_b, at_z, 0),
         # Bytes of a derivative: a matrix per voxel.
         size * width * x.shape[0] > SINGLE,
-        ctypes.pointer(inner) if inner is not None else None,
+        inner.address if inner is not None else None,
         (ctypes.c_int64 * len(turns))(*turns),
         *((shrinks.products, shrinks.step) if shrinks is not None else (0, 0.0)),
         *(*relax, search),

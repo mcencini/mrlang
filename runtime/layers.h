@@ -57,6 +57,21 @@ template <int N> struct Fused {
   MRLANG_HD void operator()(int64_t i, real *) const { out[i] = rest(i) + c * made[i]; }
 };
 
+inline Leap leaping(const Op &o, void *const *buffers) {
+  auto in = [&](int k) { return static_cast<const cx *>(buffers[o.in[k]]); };
+  return {in(0),
+          in(1),
+          in(2),
+          in(3),
+          static_cast<cx *>(buffers[o.out]),
+          static_cast<cx *>(buffers[o.dual]),
+          real(o.c[2]),
+          real(o.t),
+          real(o.c[0]),
+          real(o.c[3]),
+          real(o.c[1])};
+}
+
 /// The product `o` and the sum behind it as one, where the backend can.
 template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers) {
   auto make = [&](auto n) {
@@ -74,6 +89,11 @@ template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers)
   };
   if (o.size != next.size)
     return false;
+  if (next.kind == LEAP) {
+    Leap s = leaping(next, buffers);
+    s.g = nullptr;
+    return v.through(*o.program, o.in[0], s, &Leap::g, next.size);
+  }
   switch (next.terms) {
   case 2:
     return make(std::integral_constant<int, 1>{});
@@ -100,7 +120,7 @@ public:
     auto at = [&](int32_t k) { return k < 0 ? nullptr : buffers[k]; };
     const void *own[] = {at(o.out),   at(o.factors), step ? nullptr : at(o.dual), at(o.in[0]),
                          at(o.in[1]), at(o.in[2]),   at(o.in[3])};
-    const bool sums = o.kind == RUN || o.kind == SUM || o.kind == SHRINK;
+    const bool sums = o.kind == RUN || o.kind == SUM || o.kind == SHRINK || o.kind == SQUARE;
     const int count = back ? 4 : step ? 1 : 3 + (sums ? std::max(o.terms, 1) : TERMS);
     const void *room = step ? at(o.dual) : nullptr;
     bool meet = room && (others || has(touched, room));
@@ -178,18 +198,62 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
     const double u = std::max(std::sqrt(size / double(o.size)) / 8, most / 4096);
     f.unit = u > 1e-30 && u < 1e30 ? u : 1;
   };
+  const int64_t now = f.turns ? f.done : 0;
+  const bool still = f.begin && !f.started && now == 0;
+  auto due = [&](const Op &o) {
+    switch (o.when) {
+    case ALWAYS:
+      return true;
+    case AHEAD:
+      return now == 0 && !still;
+    case LATER:
+      return now + 1 < f.turns;
+    case ONCE:
+      return now == 0;
+    case AFTER:
+      return !still;
+    default:
+      return now % o.when == 0 && !still;
+    }
+  };
+  Op spare;             // an operation with fewer terms than the list has
+  int64_t altered = -1; // which one
   for (int64_t i = 0; i < f.count; ++i) {
-    Op &o = f.ops[i];
+    if (!due(f.ops[i]))
+      continue;
+    Op &o = altered == i ? spare : f.ops[i];
     void *out = o.out < 0 ? nullptr : buffers[o.out];
     void *dual = o.dual < 0 ? nullptr : buffers[o.dual];
-    if (o.kind == RUN && o.part) {
-      Op alone = o; // its result is no array
-      alone.out = -1;
-      const bool first = rooms.meets(alone, buffers), second = rooms.meets(f.ops[i + 1], buffers);
+    if (o.kind == RUN && still && o.in[0] == f.start) {
+      // The product with nothing: the sum that reads it goes without both.
+      const int64_t next = i + o.part;
+      if (o.part && f.ops[next].kind != LEAP) {
+        spare = f.ops[next];
+        altered = next;
+        int32_t left = 0;
+        for (int32_t k = 0; k < spare.terms; ++k)
+          if (spare.in[k] != o.out && spare.in[k] != f.start) {
+            spare.in[left] = spare.in[k];
+            spare.c[left++] = spare.c[k];
+          }
+        spare.terms = left;
+      } else {
+        v.zero(static_cast<cx *>(out), o.size);
+      }
+      continue;
+    }
+    bool alone = o.kind == RUN && o.part;
+    for (int64_t k = i + 1; alone && k < i + o.part; ++k)
+      alone = !due(f.ops[k]);
+    if (alone) {
+      Op product = o; // its result is no array
+      product.out = -1;
+      const int64_t next = i + o.part;
+      const bool first = rooms.meets(product, buffers), second = rooms.meets(f.ops[next], buffers);
       if (first || second)
         v.flush();
-      if (fused(v, o, f.ops[i + 1], buffers)) {
-        ++i;
+      if (fused(v, o, f.ops[next], buffers)) {
+        i = next;
         continue;
       }
     }
@@ -242,6 +306,12 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
       break;
     case DOT:
       v.overlap(buffers[o.in[0]], buffers[o.in[1]], slot(o.result), o.size);
+      break;
+    case SQUARE:
+      summed(o, buffers, [&](auto s) { v.norm_of(s, slot(o.result), o.size); });
+      break;
+    case LEAP:
+      v.leap(leaping(o, buffers), o.size);
       break;
     case NORM:
       summed(o, buffers, [&](auto s) { v.norm_of(s, SIZE, o.size); });
@@ -317,7 +387,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
         break;
       }
       works_in(g, o.dual);
-      const int64_t turn = f.turns ? f.done : 0;
+      // A solver's first step is that for its start.
+      const int64_t turn = !f.turns ? 0 : f.begin && o.when != AHEAD ? f.done + 1 : f.done;
       if (o.kind == STEP) {
         if (prox(v, buffers, g, 0, o.out, o.t, turn, Hooks{}))
           return -1;
@@ -459,9 +530,20 @@ template <class V> int64_t turned(V &v, Layer &f) {
   if (!f.turns)
     return layer(v, f, rooms);
   bool still = false;
+  if (f.begin) {
+    if (!f.started)
+      v.zero(static_cast<cx *>(f.buffers[0]), f.ops[0].size);
+    for (int64_t k = 0; k < f.cleared_count; ++k)
+      v.zero(static_cast<cx *>(f.buffers[f.cleared[k].buffer]), f.cleared[k].size);
+  }
   for (f.done = 0; f.done < f.turns && !still; ++f.done) {
     if (layer(v, f, rooms))
       return -1;
+    if (f.watch) {
+      v.flush();
+      if (f.watch(f.caller, f.done, f.shown))
+        return -1;
+    }
     if (f.mixing) {
       void *now[Mixing::MOST], *before[Mixing::MOST];
       for (int64_t k = 0; k < f.moved_count; ++k) {

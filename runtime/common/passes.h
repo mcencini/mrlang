@@ -271,14 +271,14 @@ struct Descend {
 /// w = x - step (g - b), then x = of_w w + u + of_x x and u = keep_w w + keep_x x
 struct Leap {
   static constexpr int In = 0, Out = 0;
-  cx *x, *u;
-  const cx *g, *b;
+  const cx *x, *u, *g, *b;
+  cx *made_x, *made_u;
   real step, of_w, of_x, keep_w, keep_x;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     const cx old = x[i], w = old - step * (g[i] - b[i]);
     const cx made = of_w * w + u[i] + of_x * old;
-    x[i] = made;
-    u[i] = keep_w * w + keep_x * made;
+    made_x[i] = made;
+    made_u[i] = keep_w * w + keep_x * made;
   }
 };
 

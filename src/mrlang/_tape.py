@@ -56,7 +56,6 @@ SMALL = 1 << 21  # entries of an image whose plans its operator keeps
 PLANS = 64  # of one operator, or one run
 ALONE: dict = {}  # the plans of lists without an operator, which hold no arrays
 NORMAL = "normal"  # the mark of ``A^H A``: another handle on it is the same
-LENT = 1 << 20  # bytes of an array whose memory a prior may have while it runs
 ONE = (1.0, -1)  # a coefficient: a number, times a scalar by its number or -1
 
 
@@ -1217,16 +1216,6 @@ class Plan:
 class _Cells(_native.Pool):
     """The arrays of a list, which have memory only while it runs."""
 
-    moves = 0  # so many of them change places as it runs
-
-    def at(self, i: int) -> torch.Tensor:
-        if i < self.moves:
-            where = self._pointers[i]
-            for b in self.buffers[: self.moves]:
-                if b.data_ptr() == where:
-                    return b
-        return self.buffers[i]
-
     def __init__(self, shapes, dtype, device) -> None:
         super().__init__(
             [torch.empty(s, dtype=dtype, device="meta") for s in shapes], device
@@ -1234,22 +1223,6 @@ class _Cells(_native.Pool):
 
     def new(self, shape) -> int:
         return self.add(torch.empty(tuple(shape), dtype=self.dtype, device="meta"))
-
-    @contextlib.contextmanager
-    def lent(self, unused):
-        """Within, the arrays at the places ``unused``, and those that operators work
-        in, give their memory back to PyTorch; what is in them is lost."""
-        some = [(i, self.at(i)) for i in (*unused, *self.between)]
-        some = [(i, b) for i, b in some if b.numel() * b.element_size() >= LENT]
-        size = [b.untyped_storage().nbytes() for _, b in some]
-        for _, b in some:
-            b.untyped_storage().resize_(0)
-        try:
-            yield
-        finally:
-            for (i, b), n in zip(some, size, strict=True):
-                b.untyped_storage().resize_(n)
-                self._pointers[i] = b.data_ptr()
 
 
 class Compiled:

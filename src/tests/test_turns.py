@@ -213,7 +213,7 @@ def test_a_network_is_called_from_the_loop(name, monkeypatch):
     """Its numbers are those of the steps one after another, as often as it runs."""
     torch.manual_seed(1)
     A, b = problem("cpu", (6, 16, 12))
-    monkeypatch.setattr(_tape, "LENT", 0)  # small arrays go as well
+    monkeypatch.setattr(_tape._native, "LENT", 0)  # small arrays go as well
     net, loops = Small(), Loops(monkeypatch)
     block = NETWORKS[name](denoised(net), (0, 1, 2))
     with torch.no_grad():

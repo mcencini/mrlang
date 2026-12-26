@@ -11,7 +11,8 @@
 // the vector passes they consist of, in common/passes.h; solvers.cpp (CPU) and
 // solvers.cu (CUDA) run them.
 //
-// Algorithms: conjgrad and fista of BART's src/iter/italgos.c, and admm of
+// Algorithms: conjgrad of BART's src/iter/italgos.c (whose fista is a list, see
+// common/schedule.h), and admm of
 // src/iter/admm.c.  Vector operations that follow one another are
 // merged into one pass over the arrays, and scalars stay on the device unless
 // a stopping test reads them.
@@ -700,223 +701,14 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
   return 0;
 }
 
-// --- FISTA ------------------------------------------------------------------------
+// --- proximal gradient steps ---------------------------------------------------------
 
-enum : int32_t { FISTA_X = 0, FISTA_Z = 1, FISTA_G = 2, FISTA_B = 3 };
+/// The list of FISTA or POGM (common/schedule.h) has these buffers: the image, the rest
+/// of its state, b, and what the product makes.
+enum : int32_t { FISTA_X = 0, FISTA_Z = 1, FISTA_B = 2, FISTA_G = 3 };
 
-struct Fista {
-  const Program *normal;
-  Prox *prior;
-  Hooks hooks;
-  int64_t n, iters, check;
-  const double *steps;   // of every iteration
-  const double *shrinks; // the prox's, which continuation makes smaller
-  double p, q, r;        // FISTA's momentum: t <- (p + sqrt(q + r t^2)) / 2
-  double tol;
-  int32_t started; // x is not zero: it gets the first prox
-  int32_t result;  // on return, the buffer that holds the image
-  int32_t optimized; // see `pogm`; p, q and r are not used then
-  // The momentum starts again where the image moves by less than in the step before,
-  // after so many steps at the least; 0: never.  W. Su, S. Boyd, E. J. Candes, J. Mach.
-  // Learn. Res. 17 (2016), section 5 ("speed restart").
-  int32_t restart;
-};
-
-/// The momentum of the proximal optimized gradient method: D. Kim, J. A. Fessler,
-/// "Adaptive restart of the optimized gradient method for convex optimization", J.
-/// Optim. Theory Appl. 178 (2018), algorithm 3.  Its t grows without end, and on a
-/// problem that is better conditioned than the worst the image then swings around
-/// the solution.  The paper starts again where that shows; a limit that grows slowly
-/// takes as many steps or fewer (docs/design/solvers.md), and as it does not look at the
-/// image, places and frames solved apart take the steps of the whole.
-///
-/// The method goes `OVER` = 1 times t / t_next further along the gradient than FISTA,
-/// which is 0 here, and grows without bound from a step of 1 over the largest eigenvalue
-/// on, where FISTA forgives 4/3: in the limit of large t the bound is 1 + (1 - OVER) /
-/// (3 + OVER).  As the eigenvalue is an estimate from below, a little less: 1.096.
-struct Leaps {
-  static constexpr double OVER = 0.65;
-  double t = 1, gamma = 0; // of the step before
-  double of_new = 0, of_old = 0, of_x = 0;
-
-  /// For step `i` of size `step`: t, and what w - w_before, w - x and the prox's
-  /// argument before weigh in the prox's new argument.
-  void next(int64_t i, double step) {
-    const double longer = (1 + std::sqrt(1 + 4 * t * t)) / 2;
-    of_new = (t - 1) / longer;
-    of_x = OVER * t / longer;
-    of_old = i ? of_new * step / gamma : 0;
-    gamma = step * (1 + of_new + of_x); // so that a solution stays where it is
-    t = std::min(longer, std::max(10.0, 10.0 + double(i - 19) / 8));
-  }
-};
-
-/// FISTA's problem, a product and a prox a step, and FISTA's memory, in fewer steps.
-/// The two arrays the method keeps beside the image, the gradient step w and the
-/// prox's argument, are only read as one sum whose weights are known a step ahead: u.
-template <class V> int64_t pogm(V &v, Fista &f) {
-  void **buffers = f.normal->buffers;
-  constexpr int32_t x = FISTA_X, u = FISTA_Z;
-  void *b = buffers[FISTA_B];
-  f.result = x;
-  if (f.iters <= 0)
-    return 0;
-  if (f.started && prox(v, buffers, *f.prior, 0, x, f.shrinks[0], 0, f.hooks))
-    return -1;
-  v.combine(false, 0.0, buffers[x], buffers[u], f.n);
-  if (f.tol > 0)
-    v.norm(b, S1, f.n);
-  v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
-  const bool shares =
-      f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
-  Leaps now;
-  now.next(0, f.steps[0]);
-  for (int64_t i = 0; i < f.iters; ++i) {
-    Leaps then = now;
-    then.next(i + 1, f.steps[i + 1 < f.iters ? i + 1 : i]);
-    const Leap leap{static_cast<cx *>(buffers[x]),
-                    static_cast<cx *>(buffers[u]),
-                    nullptr,
-                    static_cast<cx *>(b),
-                    real(f.steps[i]),
-                    real(1 + now.of_new + now.of_x),
-                    real(-now.of_x - now.of_old),
-                    real(-then.of_new),
-                    real(then.of_old)};
-    const bool still = i == 0 && !f.started; // N 0 = 0
-    const bool look = f.tol > 0 && i % f.check == 0 && !still;
-    if (look || still || !v.through(*f.normal, x, leap, &Leap::g, f.n)) {
-      if (shares)
-        v.flush();
-      if (still)
-        v.combine(false, 0.0, buffers[x], buffers[FISTA_G], f.n);
-      else if (apply(v, *f.normal, x, FISTA_G))
-        return -1;
-      if (look) {
-        v.distance(buffers[FISTA_G], b, S0, f.n);
-        double s[2];
-        v.read(S0, 2, s);
-        if (s[0] < f.tol * f.tol * s[1]) {
-          v.together(false);
-          return v.failed ? -1 : i;
-        }
-      }
-      Leap whole = leap;
-      whole.g = static_cast<const cx *>(buffers[FISTA_G]);
-      v.leap(whole, f.n);
-      if (shares)
-        v.flush();
-    }
-    // The weight is the next iteration's, as in `fista`.
-    const double shrink = f.shrinks[i + 1 < f.iters ? i + 1 : i] * now.gamma / f.steps[i];
-    if (prox(v, buffers, *f.prior, 0, x, shrink, i + 1, f.hooks))
-      return -1;
-    if (f.hooks.monitor) {
-      v.flush();
-      if (f.hooks.monitor(f.hooks.context, i, x))
-        return -1;
-    }
-    now = then;
-  }
-  v.together(false);
-  return v.failed ? -1 : f.iters;
-}
-
-/// BART's loop is prox, momentum, gradient, and one more prox at the end.
-/// This is the same sequence, cut before the gradient: the first prox acts on
-/// the start, and the first momentum has the weight zero.
-template <class V> int64_t fista(V &v, Fista &f) {
-  if (f.optimized)
-    return pogm(v, f);
-  void **buffers = f.normal->buffers;
-  // The gradient's memory is free from the step on, for the prox.
-  void *b = buffers[FISTA_B];
-  int32_t x = FISTA_X, z = FISTA_Z;
-  auto longer = [&](double t) { return (f.p + std::sqrt(f.q + f.r * t * t)) / 2.0; };
-  f.result = x;
-  if (f.iters <= 0)
-    return 0;
-  if (f.started && prox(v, buffers, *f.prior, 0, x, f.shrinks[0], 0, f.hooks))
-    return -1;
-  if (f.started)
-    v.combine(false, 1.0, buffers[x], buffers[z], f.n);
-  if (f.tol > 0)
-    v.norm(b, S1, f.n);
-  double t = longer(1.0);
-  // Between the products there is nothing but passes, unless the prior is the
-  // host's: a backend may run them together, and the products with them.
-  v.together(f.prior->kind != PROX_HOST && f.prior->kind != PROX_LOW_RANK);
-  // The wavelet's coefficients may take the gradient's memory, where a place of
-  // theirs is not that of the image.
-  const bool shares =
-      f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
-  double speed = 0;
-  int64_t since = 0;
-  for (int64_t i = 0; i < f.iters; ++i) {
-    const bool still = i == 0 && !f.started; // N 0 = 0
-    const bool look = f.tol > 0 && i % f.check == 0 && !still;
-    // z -= step (N z - b), where N z need not be an array.
-    const bool through = !look && !still &&
-                         v.through(*f.normal, z,
-                                   Descend{static_cast<cx *>(buffers[z]), nullptr,
-                                           static_cast<cx *>(b), real(f.steps[i])},
-                                   &Descend::g, f.n);
-    if (!through && !still) {
-      if (shares)
-        v.flush();
-      if (apply(v, *f.normal, z, FISTA_G))
-        return -1;
-    }
-    if (look) {
-      v.distance(buffers[FISTA_G], b, S0, f.n);
-      double s[2];
-      v.read(S0, 2, s);
-      if (s[0] < f.tol * f.tol * s[1]) {
-        f.result = z;
-        if (prox(v, buffers, *f.prior, 0, z, f.shrinks[i], i + 1, f.hooks))
-          return -1;
-        v.together(false);
-        return v.failed ? -1 : i;
-      }
-    }
-    if (!through) {
-      if (still)
-        v.combine(false, f.steps[0], b, buffers[z], f.n);
-      else
-        v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n);
-      if (shares)
-        v.flush();
-    }
-    // The prox that follows belongs to the next iteration, if there is one.
-    const double shrink = f.shrinks[i + 1 < f.iters ? i + 1 : i];
-    if (prox(v, buffers, *f.prior, 0, z, shrink, i + 1, f.hooks))
-      return -1;
-    if (f.hooks.monitor) {
-      v.flush();
-      if (f.hooks.monitor(f.hooks.context, i, z))
-        return -1;
-    }
-    if (f.restart > 0 && i + 1 < f.iters) {
-      double moved;
-      v.distance(buffers[z], buffers[x], S0, f.n);
-      v.read(S0, 1, &moved);
-      if (++since > f.restart && moved < speed) {
-        t = 1.0;
-        since = 0;
-      }
-      speed = moved;
-    }
-    const double next = longer(t), m = (t - 1.0) / next;
-    t = next;
-    // z <- z + m (z - x);  x <- z, with two arrays in play.
-    if (i + 1 < f.iters)
-      v.mix(buffers[x], buffers[z], -m, 1.0 + m, f.n);
-    std::swap(x, z);
-  }
-  v.together(false);
-  f.result = x;
-  return v.failed ? -1 : f.iters;
-}
+/// A solver that is a list (layers.h), as often as it says
+template <class V> int64_t layers(V &v, Layer &f);
 
 // --- ADMM -------------------------------------------------------------------------
 
@@ -1419,7 +1211,7 @@ template <class V> int64_t admm(V &v, Admm &f) {
 template <class V> int64_t each(V &v, Each &f) {
   const Parts &parts = f.parts;
   auto *const system = static_cast<System *>(f.run);
-  auto *const fast = static_cast<Fista *>(f.run);
+  auto *const list = static_cast<Layer *>(f.run);
   auto *const split = static_cast<Admm *>(f.run);
   auto *const inner = static_cast<Each *>(f.run);
   v.flush();
@@ -1467,15 +1259,15 @@ template <class V> int64_t each(V &v, Each &f) {
         continue;
       }
       // Another part may have programs, and with them buffers, of its own.
-      void **const own = f.kind == EACH_CG      ? system->normal->buffers
-                         : f.kind == EACH_FISTA ? fast->normal->buffers
-                         : f.kind == EACH_ADMM  ? split->system.normal->buffers
-                                                : nullptr;
+      void **const own = f.kind == EACH_CG     ? system->normal->buffers
+                         : f.kind == EACH_LIST ? list->buffers
+                         : f.kind == EACH_ADMM ? split->system.normal->buffers
+                                               : nullptr;
       cx *x = static_cast<cx *>(own ? own[0] : inner->x);
-      cx *const b = static_cast<cx *>(f.kind == EACH_CG      ? own[CG_R]
-                                      : f.kind == EACH_FISTA ? own[FISTA_B]
-                                      : f.kind == EACH_ADMM  ? own[split->b]
-                                                             : inner->b);
+      cx *const b = static_cast<cx *>(f.kind == EACH_CG     ? own[CG_R]
+                                      : f.kind == EACH_LIST ? own[list->given]
+                                      : f.kind == EACH_ADMM ? own[split->b]
+                                                            : inner->b);
       cx *const out = static_cast<cx *>(f.x) + k * f.n;
       if (f.started)
         cut.bring(out, x);
@@ -1489,10 +1281,10 @@ template <class V> int64_t each(V &v, Each &f) {
       case EACH_CG:
         did = cg(v, *system, cut.few(), f.started, limit, f.iters, f.check);
         break;
-      case EACH_FISTA:
-        fast->tol = limit;
-        did = fista(v, *fast);
-        x = static_cast<cx *>(own[fast->result]);
+      case EACH_LIST:
+        list->begin(list->context, 0, 0, 0, limit);
+        did = layers(v, *list) ? -1 : list->done;
+        x = static_cast<cx *>(own[0]);
         break;
       case EACH_ADMM:
         did = admm(v, *split);
@@ -1551,11 +1343,11 @@ struct Newton {
   // Damped, with one derivative held for two: a refused step makes that of the
   // point before it once more.
   int32_t single;
-  // Or a prior, and no damping: every linear problem is solved by `inner`, whose
-  // normal operator, turns and steps are filled in here.  It takes turns[i]
+  // Or a prior, and no damping: every linear problem is solved by `inner`, a list
+  // with the product of points[0].damped, whose turns and steps are said here.  It takes turns[i]
   // iterations in step i, `step` of the longest safe step long, from where the
   // last one ended.  The largest eigenvalue comes from `products` products.
-  Fista *inner;
+  Layer *inner;
   const int64_t *turns;
   int64_t products;
   double step;
@@ -1584,8 +1376,7 @@ inline void drawn(Prox &g, int64_t turns) {
 template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
   auto at = [&](int32_t k) { return f.points[0].normal.buffers[k]; };
   const Point &here = f.points[0];
-  Fista &g = *f.inner;
-  std::vector<double> steps, shrinks;
+  Layer &g = *f.inner;
   double misfit = 0, penalty = 0; // |y - F(x)|^2, and what comes with lam
   // The misfit at the images that wait, and what `adjoint` takes to the gradient.
   auto compare = [&] {
@@ -1629,21 +1420,21 @@ template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
     v.combine(false, 1, at(f.x), at(FISTA_X), f.n);
     v.clear(S0, 2); // sums over the images
     const double step = f.step / (lam + largest);
-    steps.assign(f.turns[i], step), shrinks.assign(f.turns[i], step * lam);
-    g.normal = here.damped, g.iters = f.turns[i], g.tol = f.cg_tol * lam;
-    g.steps = steps.data(), g.shrinks = shrinks.data();
-    if (fista(v, g) < 0)
+    g.begin(g.context, f.turns[i], step, step * lam, f.cg_tol * lam);
+    if (layers(v, g))
       return -1;
-    drawn(*g.prior, g.iters + 1);
+    for (int64_t k = 0; k < g.count; ++k)
+      if (g.ops[k].kind == STEP && g.ops[k].when != AHEAD)
+        drawn(*g.ops[k].prox, f.turns[i] + 1);
     if (f.search) {
       const bool last = i + 1 == f.iters;
       // Free by now, and no operator of the model works in it.
-      const int32_t trial = g.result == FISTA_B ? int32_t(FISTA_X) : int32_t(FISTA_B);
+      constexpr int32_t made = FISTA_X, trial = FISTA_B;
       double there = 0, now = 0, along[2];
-      if (f.penalty(f.context, g.result, &there))
+      if (f.penalty(f.context, made, &there))
         return -1;
       v.clear(S0, 2);
-      v.overlap(at(f.held), at(g.result), S0, f.n);
+      v.overlap(at(f.held), at(made), S0, f.n);
       v.overlap(at(f.held), at(f.x), S1, f.n);
       v.read(S0, 2, along);
       mrlang::Backtrack way{misfit + lam * penalty, 0, 1e-6 * f.energy};
@@ -1651,11 +1442,11 @@ template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
       way.length = i < f.relaxed ? f.ratio : 1.0;
       for (bool more = true; more;) {
         const bool whole = way.length == 1;
-        const int32_t next = whole ? g.result : trial;
+        const int32_t next = whole ? made : trial;
         now = there;
         if (!whole) {
           v.combine(false, 1, at(f.x), at(trial), f.n);
-          v.mix(at(trial), at(g.result), 1.0 - way.length, way.length, f.n);
+          v.mix(at(trial), at(made), 1.0 - way.length, way.length, f.n);
           if (f.penalty(f.context, trial, &now))
             return -1;
         }
@@ -1676,9 +1467,9 @@ template <class V> int64_t gauss_newton_with_prior(V &v, Newton &f) {
       continue;
     }
     if (i < f.relaxed)
-      v.mix(at(f.x), at(g.result), 1.0 - f.ratio, f.ratio, f.n);
+      v.mix(at(f.x), at(FISTA_X), 1.0 - f.ratio, f.ratio, f.n);
     else
-      v.combine(false, 1, at(g.result), at(f.x), f.n);
+      v.combine(false, 1, at(FISTA_X), at(f.x), f.n);
     ++f.taken;
     if (f.monitor && f.monitor(f.context, i, f.x))
       return -1;

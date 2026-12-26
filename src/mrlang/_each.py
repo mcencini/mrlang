@@ -34,9 +34,13 @@ def _target(name: str, struct):
     return struct.system if name == "admm" else struct
 
 
+def _address(struct) -> int:
+    return struct.address if hasattr(struct, "address") else ctypes.addressof(struct)
+
+
 _KINDS = {
     "cg": _native.EACH_CG,
-    "fista": _native.EACH_FISTA,
+    "fista": _native.EACH_LIST,
     "admm": _native.EACH_ADMM,
 }
 
@@ -135,7 +139,7 @@ def solve(
         if isinstance(normal, _Turning):
             turn = functools.partial(normal.turns.turn, _target(name, struct))
 
-        c = _native.Each(_native.parts_of(few, pool, turn), ctypes.addressof(struct))
+        c = _native.Each(_native.parts_of(few, pool, turn), _address(struct))
         c.kind, c.started = _KINDS[name], int(x0 is not None)
         if name == "cg":
             *_, c.iters, c.check = args

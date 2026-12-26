@@ -1165,11 +1165,6 @@ EXPORT double mrlang_cpu_lanczos(const Program *A, int64_t n, int64_t iters, int
   return lanczos(v, *A, n, iters);
 }
 
-EXPORT int64_t mrlang_cpu_fista(Fista *f, int threads) {
-  Cpu v{threads};
-  return fista(v, *f);
-}
-
 EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
   Cpu v{threads};
   return v.done(admm(v, *f));

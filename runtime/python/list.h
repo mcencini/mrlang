@@ -117,7 +117,7 @@ PyObject *step_add(Step &step, int kind, mrlang::list::Terms source, int what,
   if (dual)
     n.dual = step.array(std::move(shape));
   if (kind == mrlang_solvers::SUM || kind == mrlang_solvers::SHRINK ||
-      kind == mrlang_solvers::CLAMP)
+      kind == mrlang_solvers::CLAMP || kind == mrlang_solvers::LEAP)
     n.across = 0;
   step.nodes.push_back(std::move(n));
   return object(step.nodes.back().out);
@@ -140,6 +140,35 @@ PyObject *step_resume(Step &step, int e, int b) {
   n.b = b;
   n.dual = step.array(mrlang::list::Shape(step.shapes[n.out]));
   return object(n.dual);
+}
+
+/// The operation that was added last runs in some turns only, see `When`, and writes
+/// into array `out` if that is one.
+PyObject *step_when(Step &step, int when, int out) {
+  if (out != NONE && !known(step, {out}))
+    return nullptr;
+  step.nodes.back().when = when;
+  if (out != NONE) {
+    step.nodes.back().out = out;
+    step.shapes.pop_back(); // the one it had
+  }
+  return none();
+}
+/// Number k is the square of the norm of a combination, as one of the turns has it.
+PyObject *step_square(Step &step, mrlang::list::Terms source, int k, int when) {
+  for (const auto &term : source)
+    if (!known(step, {term.v}))
+      return nullptr;
+  Node n;
+  n.kind = mrlang_solvers::SQUARE;
+  n.source = std::move(source);
+  n.learned = k;
+  n.by = 1;
+  n.across = 0;
+  n.when = when;
+  step.nodes.push_back(std::move(n));
+  step.measured = std::max(step.measured, k + 1);
+  return none();
 }
 
 PyObject *step_measure(Step &step, int v, int k) {
@@ -338,6 +367,10 @@ PyMethodDef step_methods[] = {
     python<step_resume>("resume", "resume(e, b): the same solve's; its last residual's number"),
     python<step_measure>("measure",
                          "measure(v, k): adds the square of an array's norm to number k"),
+    python<step_when>("when", "when(when, out): the turns the last operation is of, and what "
+                              "it writes into or -1"),
+    python<step_square>("square", "square(terms, k, when): number k is the square of the norm of "
+                                  "a sum"),
     python<step_key>("key", "key(): what was added, as bytes"),
     python<step_near>("near", "near(what, image, result, axes, plain, back, grid): a pass over "
                               "neighbours"),
@@ -475,6 +508,39 @@ PyObject *compiled_turns(Compiled &list, std::vector<std::vector<double>> values
              static_cast<mrlang_solvers::Mixing *>(mixing.at));
   return none();
 }
+/// Makes it a solver by proximal gradient steps of these lengths and thresholds.
+/// `pqr`: of FISTA's momentum, or empty for POGM's.
+PyObject *compiled_gradient_steps(Compiled &list, std::vector<double> steps,
+                                  std::vector<double> shrinks, int64_t check, bool started,
+                                  std::vector<double> pqr, int64_t restart) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (steps.empty() || steps.size() != shrinks.size() || (!pqr.empty() && pqr.size() != 3)) {
+    PyErr_SetString(PyExc_ValueError, "a threshold for every step, and one at the least");
+    return nullptr;
+  }
+  using namespace mrlang::list;
+  Asked all{std::move(steps), std::move(shrinks), check, started};
+  if (pqr.empty())
+    list.solves(new Leaps(std::move(all)), started, 1);
+  else
+    list.solves(new Fista(std::move(all), std::move(pqr), restart), started, 1);
+  return none();
+}
+/// Who sees the image after every turn, or null
+PyObject *compiled_watch(Compiled &list, Address watch) {
+  if (PyErr_Occurred())
+    return nullptr;
+  list.layer.watch = reinterpret_cast<int (*)(void *, int64_t, int32_t)>(watch.at);
+  return none();
+}
+/// It runs from the start again, to this tolerance.
+PyObject *compiled_begin(Compiled &list, double tol) {
+  if (PyErr_Occurred())
+    return nullptr;
+  list.layer.begin(&list, 0, 0, 0, tol);
+  return none();
+}
 PyObject *compiled_done(const Compiled &list) { return object(list.layer.done); }
 PyObject *compiled_gradients(Compiled &list) { return object(list.gradients()); }
 
@@ -497,6 +563,11 @@ PyMethodDef compiled_methods[] = {
     python<compiled_turns>(
         "turns", "turns(values, count, still, loose, beside, mixing): how often it runs, and with "
                  "which scalars, the last of them again and again"),
+    python<compiled_gradient_steps>("gradient_steps",
+                                    "gradient_steps(steps, shrinks, check, started, pqr, restart): "
+                                    "makes it FISTA, or with () for pqr POGM"),
+    python<compiled_watch>("watch", "watch(function): who sees the image after every turn"),
+    python<compiled_begin>("begin", "begin(tol): of a solver, before it runs"),
     python<compiled_done>("done", "done(): how often it ran"),
     python<compiled_gradients>("gradients", "gradients(): the learned scalars', after a run"),
     {nullptr, nullptr, 0, nullptr}};

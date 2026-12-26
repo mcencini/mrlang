@@ -60,6 +60,19 @@ enum OpKind : int32_t {
   CURVE = 15,   // out = c_0 G^H G in_0
   STEP = 16,    // out = the proximal step `prox` with the length t, applied to out
   BACK = 17,    // out = the transpose of its derivative at in_0, applied to out
+  LEAP = 18,    // two results of x, u, g, b = in and w = x - c_2 (g - b):
+                // out = t w + u + c_0 x;  dual = c_3 w + c_1 out
+  SQUARE = 19,  // |sum_i c_i in_i|^2
+};
+
+/// `Op::when`: in every turn, or in those whose number is a multiple of it, but for a
+/// first one from zero.
+enum When : int32_t {
+  ALWAYS = 0,
+  AHEAD = -1, // before the first turn, where that does not start from zero
+  LATER = -2, // not in the last turn
+  ONCE = -3,  // in the first turn
+  AFTER = -4, // in every turn but a first one from zero
 };
 
 struct Op {
@@ -82,7 +95,9 @@ struct Op {
   const Layout *second;
   int64_t split;
   double ratio;
-  int32_t part; // RUN: 1 if the next operation, a sum, alone reads the result
+  // RUN: how far behind it the operation is, a sum or LEAP, that alone needs the
+  // result, or 0.  Between them there are only SQUAREs.
+  int32_t part;
   // LIFT, SETTLE, DIVERGE: the array of FACTORS, and those of the directions are
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
@@ -91,6 +106,13 @@ struct Op {
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1
                         // STEP by a function of the caller's: in[0], or -1, is near its result
+  int32_t when;         // see `When`
+};
+
+/// An array that begins as zero.
+struct Cleared {
+  int32_t buffer;
+  int64_t size;
 };
 
 /// An array of a turn, and the same one of the turn before.
@@ -136,6 +158,18 @@ struct Layer {
   // Or null: then it is the arrays `moved` of the last turns that are mixed.
   Mixing *mixing;
   Called called; // or null: every step is C++
+  // Of a solver, or null: before it runs, `begin` says so, with the tolerance `still`,
+  // for `count` steps of this length and threshold or, for 0, those it was made with.
+  // It has the image in buffer 0, from its start on, unless not `started`: from zero.
+  void (*begin)(void *context, int64_t count, double step, double shrink, double tol);
+  int32_t started;
+  int32_t start;                                            // what its product reads
+  int32_t given;                                            // b
+  const Cleared *cleared;                                   // the rest of its state, zero
+  int64_t cleared_count;                                    // before the first turn
+  int32_t shown;                                            // the image that a turn makes
+  int (*watch)(void *caller, int64_t turn, int32_t buffer); // or null
+  void *caller;
 };
 
 } // namespace mrlang_solvers

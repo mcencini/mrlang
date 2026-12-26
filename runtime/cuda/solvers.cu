@@ -580,11 +580,6 @@ EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, vo
   return checked(lanczos(v, *A, n, iters));
 }
 
-EXPORT int64_t mrlang_cuda_fista(Fista *f, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  return checked(fista(v, *f));
-}
-
 EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(admm(v, *f));
