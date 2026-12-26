@@ -501,12 +501,10 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	if (!way || !planes_wanted() || !launches_together() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
 		return false;
 
-	/* As many rounds of slices as one coil's volume has room for. */
-	const size_t each = (f.coils * Map::bytes + 2 * sizeof(cplx)) * flat;
-	const size_t rounds = std::max<size_t>(1, nx * flat * sizeof(cplx) / each / way.slices);
-	const size_t size = std::min(nx, rounds * way.slices);
+	const size_t each = f.coils * Map::bytes + 2 * sizeof(cplx);
+	const size_t size = mrlang::planes::ahead(nx, way.slices, each);
 
-	cplx* const src = (cplx*)scratch(1, size * each);
+	cplx* const src = (cplx*)scratch(1, size * each * flat);
 
 	if (nullptr == src)
 		return false;

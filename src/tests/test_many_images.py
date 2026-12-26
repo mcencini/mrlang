@@ -69,8 +69,8 @@ def test_the_answer_is_that_of_one_after_the_other(kind, storage, held, tmp_path
 @pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_product_is_a_few_launches(kind, tmp_path, monkeypatch):
-    """With a block's threads as threads: the coils' last passes add up one after
-    the other, all else is one launch a pass."""
+    """With a block's threads as threads: one launch a pass, the last one too, in
+    which a block adds up the coils one after the other."""
     monkeypatch.setenv("MRLANG_PLANES", "0")  # those of test_plane_in_cache.py
     op, x = made_of(kind)
     if _host_line_kernel(op, tmp_path) is None:
@@ -86,6 +86,6 @@ def test_a_product_is_a_few_launches(kind, tmp_path, monkeypatch):
     before = lib.card_ran((card_on_host.ctypes.c_int * 3)())
     assert fn(*_memref(x), *args, *_memref(y)) == 0
     after = lib.card_ran((card_on_host.ctypes.c_int * 3)())
-    assert after - before == 2 + COILS
+    assert after - before == 3
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
