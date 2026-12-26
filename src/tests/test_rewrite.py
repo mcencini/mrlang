@@ -1,0 +1,308 @@
+"""The compiler's rules for products (mrlang._rewrite): against the loop over the
+factors that they replaced, and against the operators applied one by one."""
+
+import itertools
+import random
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _nufft
+from mrlang._algebra import Zero, _plain, _Scale
+from mrlang._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    Mix,
+    Multiply,
+    _coil_energy,
+    _Compose,
+    _fans_out,
+    adjoint_pair,
+)
+from mrlang._rewrite import FILL, FOURIER, PHASE, convolution
+
+N = (6, 8)
+
+
+def cplx(*shape):
+    return torch.randn(shape, dtype=torch.complex64)
+
+
+def rel(a, b):
+    return float(torch.linalg.vector_norm(a - b) / torch.linalg.vector_norm(b))
+
+
+def kinds(A):
+    return [type(f) for f in A._factors()]
+
+
+def simplified(flat):
+    """The rules for any product, as mrlang had them in Python."""
+
+    def inverts(a, b):
+        this, other = a._unitary(), b._unitary()
+        return bool(this and other and this[3] and this[1] == other[0])
+
+    number: float | complex = 1.0
+    kept = []
+    for f in [part for whole in flat for part in whole._factors()]:
+        if isinstance(f, mr.Identity):
+            continue
+        if isinstance(f, _Scale):
+            value = f.value
+            if kept and isinstance(kept[-1], _Scale):
+                value = _plain(value * kept.pop().value)
+            if isinstance(value, float):
+                number *= value
+            else:
+                kept.append(_Scale(value, f.ishape))
+        elif kept and inverts(kept[-1], f):
+            kept.pop()
+        elif kept and _fans_out(f) and adjoint_pair(kept[-1], f):
+            kept[-1] = _coil_energy(f)
+        else:
+            kept.append(f)
+    if kept and isinstance(kept[0], _Scale):
+        number = _plain(number * kept.pop(0).value)
+    if number != 1:
+        kept.insert(0, _Scale(number, flat[0].oshape))
+    return kept or [mr.Identity(flat[-1].ishape)]
+
+
+def encodings():
+    maps, basis = cplx(3, *N), torch.randn(2, 5)
+    mask, frames = (torch.rand(*N) > 0.5).float(), (torch.rand(5, *N) > 0.5).float()
+    phases = cplx(2, *N)
+    return {
+        "fully sampled": lambda: mr.Sense(maps, N),
+        "mask": lambda: mr.Sense(maps, mask=mask),
+        "subspace": lambda: mr.Sense(maps, mask=frames, basis=basis),
+        "complex basis": lambda: mr.Sense(maps, mask=frames, basis=basis + 0j),
+        "two axes": lambda: mr.Sense(
+            maps, mask=torch.ones(5, 4, *N), basis=(basis, None)
+        ),
+        "slices": lambda: mr.Sense(
+            cplx(2, 3, *N), mask=mask, sets=True, slice_phase=phases
+        ),
+        "sets and basis": lambda: mr.Sense(
+            cplx(2, 3, *N), mask=frames, basis=basis, sets=True
+        ),
+        "radial": lambda: mr.Sense(maps, traj=torch.rand(40, 2) * 6 - 3),
+        "radial subspace": lambda: mr.Sense(
+            maps, traj=torch.rand(5, 40, 2) * 6 - 3, basis=basis
+        ),
+        "a number in front": lambda: 2.5 * mr.Sense(maps, mask=mask),
+        "a complex number": lambda: (1 + 2j) * mr.Sense(maps, mask=mask),
+    }
+
+
+@pytest.mark.parametrize("name", encodings())
+def test_a_normal_operator_is_the_encoding_and_its_adjoint(name):
+    torch.manual_seed(0)
+    A = encodings()[name]()
+    x = cplx(*A.ishape)
+    want = A.H(A(x))
+    for normal in (A.N, A.H @ A):
+        # Off the grid the function is as exact as the transform's tolerance.
+        assert rel(normal(x), want) < (5e-3 if "radial" in name else 2e-6)
+    assert rel(A.N.N(x), A.N(A.N(x))) < 2e-6
+    assert mr.Sampling not in kinds(A.N) or "basis" not in name
+
+
+def test_random_products_are_as_the_loop_made_them():
+    rng = random.Random(0)
+    F, G = FFT(N, (0, 1)), FFT(N, 1)
+    square = [F, F, G, FFT(N, 1), Diagonal(cplx(*N), N), Diagonal(cplx(*N), N)]
+    square += [mr.Identity(N), 2 * mr.Identity(N), (1 + 2j) * mr.Identity(N)]
+    square += [(1 - 2j) * mr.Identity(N), mr.Roll(N, 2, 1), mr.Roll(N, -2, 1)]
+    square += [mr.Roll(N, 6, 1), mr.Roll(N, 4, 1), 0.5 * mr.Identity(N)]
+    C = Coils(cplx(3, *N), N)
+    for _ in range(400):
+        factors = []
+        for _ in range(rng.randint(1, 8)):
+            f = rng.choice(square)
+            some = rng.choice([[f], [f.H], [f.H, f], [f, f.H], [C.H, C]])
+            factors.insert(rng.randint(0, len(factors)), some)
+        factors = [f for some in factors for f in some]
+        new, x = _Compose(factors), cplx(*N)
+        # 5 i against 5 and i: which it is depends on what cancels first.
+        found = [k for k in kinds(new) if k is not _Scale]
+        assert found == [type(f) for f in simplified(factors) if type(f) is not _Scale]
+        want = x
+        for f in reversed(factors):
+            want = f(want)
+        assert rel(new(x), want) < 1e-5
+
+
+def test_a_mask_and_a_basis_become_one_matrix_only_where_they_may():
+    maps, basis = cplx(3, *N), torch.randn(2, 5)
+    A = mr.Sense(maps, mask=torch.ones(5, *N), basis=basis)
+    assert kinds(A.N).count(Mix) == 1 and A.N._factors()[2].packed
+    # A mask that differs from coil to coil has no matrix for all of them.
+    image = (3, 2, *N)
+    B = Mix(basis.T, image, axis=1)
+    by_coil = Diagonal(torch.rand(3, 5, *N), B.oshape)
+    E, x = by_coil @ B @ FFT(image, (2, 3)), cplx(*image)
+    assert not any(isinstance(f, Mix) and f.packed for f in E.N._factors())
+    assert rel(E.N(x), E.H(E(x))) < 2e-6
+
+
+def test_a_number_in_front_does_not_bring_the_frames_back():
+    basis = (None, torch.randn(2, 5))
+    A = mr.Sense(cplx(3, *N), mask=torch.ones(4, 5, *N), basis=basis)
+    twice, x = (2 * A).N, cplx(*A.ishape)
+    assert kinds(twice).count(Mix) == 1 and mr.Sampling not in kinds(twice)
+    assert rel(twice(x), 4 * A.N(x)) < 2e-6
+
+
+def test_coils_against_themselves_leave_no_coil_images():
+    C, x = Coils(cplx(3, *N), N), cplx(*N)
+    assert type(C.H @ C) is Diagonal and isinstance(C.H @ C, Multiply)
+    assert rel((C.H @ C)(x), C.H(C(x))) < 2e-6
+
+
+def test_numbers_gather_in_front_and_complex_ones_stay():
+    J = mr.TorchOp(lambda x: x.real + 0j, N, N)
+    i, two = 1j * mr.Identity(N), 2 * mr.Identity(N)
+    new = _Compose([J, i, J, two, J])
+    assert new.factors[0].value == 2.0 and new.factors[2].value == 1j
+
+
+@pytest.mark.parametrize("centered", [False, True])
+@pytest.mark.parametrize("basis", [False, True])
+def test_a_convolution_is_one_product_for_every_schedule(centered, basis):
+    axes, rank = 3, 4 + basis
+    for parity, periodic in itertools.product(range(8), repeat=2):
+        if parity & periodic:
+            continue
+        right = convolution(rank, axes, basis, parity, periodic, centered)
+        assert right.pop(0) == (FOURIER, centered)
+        filled = not centered or parity | periodic != 7
+        assert not filled or right.pop(0) == (FILL, not centered)
+        every = 7 if centered and parity else parity
+        assert right == [(PHASE, a) for a in range(3) if every >> a & 1]
+
+
+@pytest.mark.parametrize("schedule", ["sets", "grid", "lines"])
+@pytest.mark.parametrize("rank", [1, 2])
+def test_every_schedule_of_a_convolution_is_the_same_operator(schedule, rank):
+    torch.manual_seed(0)
+    shape, more = (8, 10, 12), {}
+    traj = (torch.rand(5, 300, 3) - 0.5) * torch.tensor(shape[::-1])
+    if rank > 1:
+        more = {"basis": torch.randn(rank, 5)}
+    E = mr.Sense(cplx(2, *shape), traj=traj, toeplitz=schedule, **more)
+    x = cplx(*E.ishape)
+    assert rel(E.N(x), E.H(E(x))) < 5e-3
+
+
+def test_what_stands_around_units_goes_into_each():
+    """Coil maps first, then a matrix for every voxel with its real part."""
+    torch.manual_seed(0)
+    shape, coils = (8, 8, 8), 2
+    traj = (torch.rand(400, 3) - 0.5) * 8
+    image = (coils, 3, *shape)
+    basis = torch.randn(3, 4)
+    frames = traj.expand(4, 400, 3)
+    F = mr.NUFFT(frames, image, basis=basis, toeplitz="lines")
+    F._splits = 1
+    C = Coils(cplx(coils, 1, *shape), image[1:])
+    J = Mix(torch.randn(3, 2, *shape), (2, *shape), axis=0)
+    R = mr.RealPart((2, *shape), 2)
+    N = (F @ C @ J @ R).N
+    assert kinds(N) == [_nufft._SetWalk]
+    inside = [type(f).__name__ for f in N.terms[0][1]._factors()]
+    assert inside[0] == inside[-1] == "RealPart" and len(N.terms) == 2
+    x = cplx(2, *shape)
+    y = R(J.H(C.H(F.H(F(C(J(R(x))))))))
+    assert rel(N(x), y) < 5e-3
+
+
+def rnd(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+
+def _segments(E, over, L=3, real=False, seed=5):
+    b, c = rnd(L, *over, seed=seed), rnd(L, *E.ishape, seed=seed + 1)
+    return (b.real, c.real) if real else (b, c)
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("whole", [False, True])
+def test_segments_of_a_wave_run_whatever_their_weights_are(real, whole):
+    """Real ones had no kernel for one of the pieces, and did not run."""
+    n, readout = (6, 8), 12
+    psf = torch.polar(torch.ones(6, readout), rnd(6, readout, seed=3).real)
+    E = mr.Wave(rnd(4, *n, seed=1), readout, psf)
+    b, c = _segments(E, (6, readout) if whole else (readout,), real=real)
+    x = rnd(*n, seed=9)
+    want = mr.Segmented(E, b, c, form="chains")
+    for form in ("auto", "basis"):
+        S = mr.Segmented(E, b, c, form=form)
+        assert torch.allclose(S(x), want(x), atol=1e-5)
+        assert torch.allclose(S.N(x), want.N(x), atol=1e-4)
+
+
+def test_segments_share_one_coil_loop_in_a_product_nobody_named():
+    """Transforms with the origin in the corner: no case of their own."""
+    n = (8, 6)
+    F = mr.FFT((4, *n), axes=(1, 2), centred=False)
+    E = mr.Sampling(rnd(*n, seed=2).real.gt(0), (4, *n)) @ F @ mr.Coils(rnd(4, *n), n)
+    b, c = _segments(E, n)
+    one, chains = mr.Segmented(E, b, c), mr.Segmented(E, b, c, form="chains")
+    assert one._name().count("Coils") == 1 and chains._name().count("Coils") == 3
+    x = rnd(*n, seed=9)
+    assert torch.allclose(one(x), chains(x), atol=1e-5)
+    assert torch.allclose(one.N(x), chains.N(x), atol=1e-4)
+
+
+def test_only_terms_that_are_alike_lie_side_by_side():
+    from mrlang._beside import factors_beside
+
+    n = (4, 6)
+    a, b = (mr.Diagonal(rnd(*n, seed=s)) for s in (1, 2))
+    F, G = mr.FFT(n, (0, 1)), mr.FFT(n, (0,))
+    f, d, g = factors_beside([[F.H, a, F], [F.H, b, F]], 2)
+    x = rnd(2, *n, seed=3)
+    want = torch.stack([F.H(d(F(v))) for d, v in zip((a, b), x, strict=True)])
+    assert torch.allclose((f @ d @ g)(x), want, atol=1e-5)
+    assert d.weights.shape == (2, *n)
+    assert factors_beside([[F.H, a, F], [G.H, b, G]], 2) is None
+    assert factors_beside([[F.H, a, F], [b, F]], 2) is None
+
+
+def test_equal_products_are_one_term_of_a_sum():
+    F = mr.FFT((6, 5), (0, 1))
+    D = mr.Diagonal(torch.randn(6, 5, dtype=torch.complex64))
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    both = F @ D + 2 * (mr.FFT((6, 5), (0, 1)) @ D)  # put together twice
+    assert len(both._factors()) == 3
+    assert torch.allclose(both(x), 3 * F(D(x)), atol=1e-5)
+    assert isinstance(both - 3 * (F @ D), Zero)
+
+
+def test_a_sum_of_a_number_and_operators_has_one_identity():
+    D = mr.Diagonal(torch.randn(6, 5))
+    I = mr.Identity((6, 5))  # noqa: E741
+    A = 0.5 * I + (D + 1j * I) - D
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    assert torch.allclose(A(x), (0.5 + 1j) * x)
+    assert len(A._factors()) == 1
+
+
+def test_the_number_of_a_stack_goes_to_its_blocks():
+    D, E = (mr.Diagonal(torch.randn(6, 5)) for _ in range(2))
+    S = mr.stack([D, 2 * E])
+    assert len((2 * S).terms) == 2
+    assert isinstance(0 * S, Zero) and (0 * S).oshape == S.oshape
+    x = torch.randn(6, 5, dtype=torch.complex64)
+    assert torch.allclose((3 * S - S)(x), 2 * S(x), atol=1e-5)
+    assert (3 * S - S).iaxis is None and len((3 * S - S).terms) == 2
+
+
+def test_zero_in_a_product_is_zero():
+    Z = Zero((4,), (6, 5))
+    made = Z @ mr.FFT((6, 5), (0, 1))
+    assert isinstance(made, Zero) and made.oshape == (4,)

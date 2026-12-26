@@ -1,0 +1,188 @@
+"""The card's kernels for regular patterns (runtime/cuda/lines/fold.cuh),
+compiled for the CPU: against the normal with whole transforms."""
+
+import ctypes
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _counts, _lattice, _layout, _runtime
+from mrlang._apply import _memref
+from mrlang._linop import resolved
+from test_frontend import _against_the_plain_way, _host_line_kernel
+from test_lattice import CASES, problem
+
+LANES = pathlib.Path(__file__).with_name("lanes_on_host.h")
+LINES = LANES.parents[2] / "runtime" / "cuda" / "lines"
+ONE_PASS = [name for name in CASES if name not in ("partial twice", "odd")]
+
+
+@pytest.fixture(autouse=True)
+def _on(monkeypatch):
+    monkeypatch.setenv("MRLANG_SHORT", "1")
+    monkeypatch.setenv("MRLANG_JIT", "1")
+
+
+@pytest.fixture(scope="module", params=["a thread a block", "a thread a place"])
+def passes(request, tmp_path_factory):
+    """fold.cu compiled once, its blocks run by one thread, or by as many as a
+    card has, which meet where a card's do."""
+    cxx = shutil.which("c++") or shutil.which("g++")
+    if cxx is None or not LINES.is_dir():
+        pytest.skip("needs c++ and the sources")
+    made = tmp_path_factory.mktemp("fold") / "fold.o"
+    flags = ["-O1", "-std=c++17", "-fPIC", f"-I{LINES}"]
+    if request.param == "a thread a place":
+        flags += ["-pthread", "-include", str(LANES)]
+    run = [cxx, *flags, "-x", "c++", "-c", str(LINES / "fold.cu"), "-o", str(made)]
+    subprocess.run(run, check=True)
+    return made
+
+
+def made_for(name, storage, passes, tmp_path):
+    shape, mask = CASES[name]
+    maps, x = problem(shape, storage)
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    short = _lattice.stand_in(A.N, torch.device("cpu"))
+    assert short is not A.N
+    made = _host_line_kernel(short, tmp_path, more=(passes,))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    return A, x, made
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("name", ONE_PASS)
+def test_one_pass_is_the_same_normal(name, storage, passes, tmp_path):
+    A, x, made = made_for(name, storage, passes, tmp_path)
+    _against_the_plain_way(A.N, made, x, None, ends=True)
+
+
+@pytest.mark.parametrize("name", ["many places", "seven places"])
+def test_more_coils_than_registers(name, passes, tmp_path):
+    """Any number of places: the coils go in groups, which add up in the image."""
+    shape, mask = CASES[name]
+    torch.manual_seed(0)
+    maps = torch.randn(37, *shape, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=mask)
+    short = _lattice.stand_in(A.N, torch.device("cpu"))
+    assert short._factors()[-2].many == (24 if name == "many places" else 7)
+    made = _host_line_kernel(short, tmp_path, more=(passes,))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    x = torch.randn(shape, dtype=torch.complex64)
+    _against_the_plain_way(A.N, made, x, None, ends=True)
+
+
+def _as_a_processor(op, x, want, tmp_path):
+    """The kernel of ``op`` that a processor's library has, which puts its
+    answer down, or adds it to what a solver keeps."""
+    made = _host_line_kernel(op, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x = x.contiguous()
+    given = [a for w in weights for a in _memref(resolved(w))]
+    y = torch.full_like(x, 7)
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert (y - want).norm() / want.norm() < 1e-6
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
+def test_a_processor_takes_a_few_places_through_all_coils(name, storage, tmp_path):
+    """Any length, as its transform is the library's."""
+    shape, mask = CASES[name]
+    maps, x = problem(shape, storage)
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    short = _lattice.stand_in(A.N, torch.device("cpu"))
+    assert short is not A.N
+    _as_a_processor(short, x, _whole(A.N, x), tmp_path)
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
+def test_a_plane_for_every_place_along_the_readout(name, storage, tmp_path):
+    """The order in which a solve goes through a few places at a time."""
+    shape, mask = CASES[name]
+    maps, x = problem(shape, storage)
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    flat = _layout._flat(A.N)
+    assert flat.order[0] == 2
+    some = flat.room(4, "cpu")
+    flat.fill(some, 1)
+    op = flat.around(some, flat.between)
+    short = _lattice.stand_in(op, torch.device("cpu"))
+    assert short is not op
+    x = x.permute(flat.order)[1:5]
+    _as_a_processor(short, x, _whole(op, x.contiguous()), tmp_path)
+
+
+def _whole(op, x):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("MRLANG_SHORT", "0")
+        return op(x)
+
+
+def test_a_length_it_cannot_transform_is_left_to_the_plain_kernel(passes, tmp_path):
+    """Five lines: 1, with nothing written, and the caller runs the plain one."""
+    _, x, (fn, weights) = made_for("odd", None, passes, tmp_path)
+    y = torch.full_like(x, 7)
+    assert fn(*_memref(x), *(a for w in weights for a in _memref(w)), *_memref(y)) == 1
+    assert (y == 7).all()
+
+
+def test_weights_along_both_axes_have_no_such_kernel(passes, tmp_path):
+    with pytest.raises(AssertionError, match="did not take"):
+        made_for("partial twice", None, passes, tmp_path)
+
+
+def test_the_choice_asks_the_kernels_what_they_take(passes, tmp_path, monkeypatch):
+    """A shift by a part of a place folds only where one of them takes it."""
+    built = tmp_path / "folds.so"
+    cxx = shutil.which("c++") or shutil.which("g++")
+    link = ["-shared", "-Wl,-undefined,dynamic_lookup"]
+    link = link if sys.platform == "darwin" else ["-shared"]
+    # What another unit of the library has: its tables, which nothing asks for here.
+    rest = tmp_path / "rest.cpp"
+    rest.write_text(
+        '#include "transform.h"\nnamespace mrlang_lines {\n'
+        "const cplx *twiddles(unsigned) { return nullptr; }\n}\n"
+    )
+    given = ["-fPIC", f"-I{LINES}", str(rest), str(passes)]
+    run = [cxx, *link, "-pthread", *given, "-o", str(built)]
+    subprocess.run(run, check=True)
+    card = ctypes.CDLL(str(built), mode=ctypes.RTLD_LOCAL | os.RTLD_LAZY)
+    monkeypatch.setattr(_runtime, "lines", lambda: card)
+    assert _runtime.folds(1, 8, 62, True)
+    assert _runtime.folds(3, 2, 64, True)
+    assert _runtime.folds(1, 24, 36, True)  # any number of places
+    assert not _runtime.folds(3, 5, 62, True)  # two folds of these have no kernel
+    assert not _runtime.folds(3, 2, 512, True)  # more places than threads
+    monkeypatch.setattr(_runtime, "lines", lambda: None)
+    assert not _runtime.folds(1, 8, 62, True)
+
+
+def test_the_cost_counts_the_passes():
+    """Nothing transformed: the image in and out and every map once.  With short
+    lines left: the image read twice and written once for a few coils, every map
+    twice, the sums four times.  Never a bank of coil images."""
+    for name, passes in (("shifted", 1), ("partial", 3), ("many places", 3)):
+        shape, mask = CASES[name]
+        maps, _ = problem(shape, None)
+        A = mr.Sense(maps, mask=mask)
+        short = _lattice.stand_in(A.N, torch.device("cpu"))
+        (only,) = _counts.lines(short)
+        image, coils = maps[0].numel() * 8, len(maps)
+        places = short._factors()[-2].many
+        want = 2 * image + coils * image
+        if passes == 3:
+            times = -(-coils // min(coils, places // 2 if places >= 4 else 1))
+            want = 3 * times * image + 2 * coils * image + 4 * coils * image // places
+        assert only.moved == want
+        assert len(_counts.lines(A.N)) > 1

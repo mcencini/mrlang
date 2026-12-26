@@ -1,0 +1,426 @@
+// What Python asks the planner: src/mrlang/_cost.py (runtime/common/cost.h),
+// _stream.py (slabs.h, budget.h), _keeping.py (budget.h), _denoiser.py (patches.h),
+// _counts.py, _choices.py and _host.py (counts.h, card.h and host.h, both with machines.h),
+// and _schedules.py (schedules.h).
+
+#ifndef MRLANG_PYTHON_PLANNER_H
+#define MRLANG_PYTHON_PLANNER_H
+
+#include "../common/budget.h"
+#include "../common/card.h"
+#include "../common/cost.h"
+#include "../common/host.h"
+#include "../common/machines.h"
+#include "../common/patches.h"
+#include "../common/pieces.h"
+#include "../common/schedules.h"
+#include "../common/slabs.h"
+#include "arguments.h"
+#include "list.h" // object()
+
+namespace {
+
+/// "torch" and "mkl" are oneMKL, "built-in" is DUCC0 (_runtime.fft_library).
+template <> struct From<mrlang::cost::Library> {
+  static mrlang::cost::Library get(PyObject *o) {
+    auto is = [o](const char *name) { return PyUnicode_CompareWithASCIIString(o, name) == 0; };
+    using L = mrlang::cost::Library;
+    return is("torch") || is("mkl") ? L::OneMkl : is("built-in") ? L::BuiltIn : L::Other;
+  }
+};
+
+/// A function of sizes and numbers with its answer as an object.
+template <auto F> struct Answer;
+template <class R, class... A, R (*F)(A...)> struct Answer<F> {
+  static PyObject *get(std::decay_t<A>... a) {
+    return PyErr_Occurred() ? nullptr : object(F(std::move(a)...));
+  }
+};
+template <auto F> PyMethodDef answers(const char *name, const char *doc) {
+  return python<Answer<F>::get>(name, doc);
+}
+
+// --- slabs --------------------------------------------------------------------------
+
+using mrlang::slabs::Cut;
+
+/// (kind, whether it is an adjoint, the shapes in and out, `After` without and with
+/// the leading axis, axes of a transform)
+template <> struct From<mrlang::slabs::Factor> {
+  static mrlang::slabs::Factor get(PyObject *o) {
+    using mrlang::cost::Shape;
+    const Tuple f = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {mrlang::slabs::Kind(f.at<int>(0)), f.at<bool>(1), f.at<Shape>(2),
+            f.at<Shape>(3),                    f.at<int>(4),  f.at<int>(5), f.at<int>(6)};
+  }
+};
+
+PyTypeObject *cut_type; // set when the module is made
+
+PyObject *cut(std::vector<mrlang::slabs::Factor> order) {
+  if (PyErr_Occurred())
+    return nullptr;
+  auto found = mrlang::slabs::find(order);
+  return found ? holder(cut_type, found.release()).release() : none();
+}
+PyObject *cut_places(const Cut &c) {
+  return tuple(c.begin, c.end, c.first, c.last, c.count, c.sliced, c.summed).release();
+}
+PyObject *cut_per_entry(const Cut &c) { return object(c.per_entry()); }
+PyObject *cut_zero_filled(const Cut &c) { return object(c.zero_filled()); }
+PyObject *cut_volumes(const Cut &c, bool card, int64_t threads) {
+  return object(c.volumes(card, threads));
+}
+PyObject *cut_plan(const Cut &c, bool card, int64_t threads, bool gridding, bool divides,
+                   bool walks, int64_t volumes, int64_t made, int64_t weights, bool given,
+                   bool locked, bool fused, int64_t slab, int64_t streams, int64_t whole,
+                   int64_t target, int64_t budget) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto s = c.plan({card, threads, gridding, divides, walks, volumes, made, weights, given,
+                         locked, fused, slab, streams, whole, target},
+                        budget);
+  return tuple(s.slab, s.count, s.streams, s.working, s.wanted, s.why).release();
+}
+
+PyMethodDef cut_methods[] = {
+    python<cut_places>("places", "places(): the core's first factor and the one after its last, "
+                                 "the same of those that take a slab, entries of the axis, "
+                                 "whether the input is sliced and the output summed"),
+    python<cut_per_entry>("per_entry", "per_entry(): elements of the largest array of a slab of "
+                                       "one"),
+    python<cut_zero_filled>("zero_filled", "zero_filled(): whether it is such a convolution"),
+    python<cut_volumes>("volumes", "volumes(card, threads): bytes its line kernel holds"),
+    python<cut_plan>("plan", "plan(card, threads, gridding, divides, walks, volumes, made, "
+                             "weights, given, locked, fused, slab, streams, whole, target, budget): "
+                             "entries of a slab, slabs, streams, bytes, bytes wanted, why"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyType_Slot cut_slots[] = {
+    {Py_tp_doc, const_cast<char *>("The part of a product that goes slab by slab.")},
+    {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<Cut>)},
+    {Py_tp_methods, cut_methods},
+    {0, nullptr}};
+
+PyType_Spec cut_spec = {"mrlang_call.Cut", sizeof(Holder<Cut>), 0, Py_TPFLAGS_DEFAULT, cut_slots};
+
+// --- counts and seconds -------------------------------------------------------------
+
+namespace card = mrlang::card;
+namespace counts = mrlang::counts;
+namespace host = mrlang::host;
+
+/// (kind, whether it is an adjoint, the operator's shapes in and out, axes, what tells
+/// its arrays apart, bytes of a number, their shape, entries of the table of places,
+/// bytes of one, packed, places that fall on one another)
+template <> struct From<counts::Factor> {
+  static counts::Factor get(PyObject *o) {
+    using mrlang::cost::Shape;
+    const Tuple f = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {counts::Kind(f.at<int>(0)), f.at<bool>(1),    f.at<Shape>(2),
+            f.at<Shape>(3),             f.at<std::vector<int>>(4), f.at<int64_t>(5),
+            f.at<int64_t>(6),           f.at<Shape>(7),   f.at<int64_t>(8),
+            f.at<int64_t>(9),           f.at<bool>(10),   f.at<int64_t>(11)};
+  }
+};
+
+/// The fields of _counts.Pass, in order.
+template <> struct From<counts::Pass> {
+  static counts::Pass get(PyObject *o) {
+    const Tuple p = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {p.at<double>(0), p.at<double>(1), p.at<double>(2), p.at<int64_t>(3), p.at<bool>(4),
+            p.at<bool>(5),   p.at<double>(6), p.at<double>(7), p.at<bool>(8)};
+  }
+};
+Ref made(const counts::Pass &p) {
+  return tuple(p.moved, p.work, p.flight, p.calls, p.library, p.apart, p.points, p.folds,
+               p.meanwhile);
+}
+
+/// The fields of _choices.Machine, in order.
+template <> struct From<card::Machine> {
+  static card::Machine get(PyObject *o) {
+    const Tuple m = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return card::Machine{m.at<double>(0), m.at<double>(1), m.at<double>(2),  m.at<double>(3),
+                         m.at<double>(4), m.at<double>(5), m.at<double>(6),  m.at<double>(7),
+                         m.at<double>(8), m.at<double>(9), m.at<double>(10), m.at<double>(11)}
+        .complete();
+  }
+};
+
+template <> struct From<host::Moved> {
+  static host::Moved get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    return PyErr_Occurred() ? host::Moved{} : host::Moved{t.at<double>(0), t.at<double>(1)};
+  }
+};
+template <> struct From<host::Lines> {
+  static host::Lines get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<double>(0), t.at<int64_t>(1), t.at<int>(2) % 3};
+  }
+};
+template <class A, class B> struct From<std::pair<A, B>> {
+  static std::pair<A, B> get(PyObject *o) {
+    const Tuple p = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {p.at<A>(0), p.at<B>(1)};
+  }
+};
+
+/// The fields of _host.Trip, in order.
+template <> struct From<host::Trip> {
+  static host::Trip get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<std::vector<host::Moved>>(0),
+            t.at<std::vector<host::Lines>>(1),
+            t.at<double>(2),
+            t.at<int64_t>(3),
+            t.at<double>(4),
+            t.at<double>(5),
+            t.at<int64_t>(6),
+            t.at<std::vector<double>>(7),
+            t.at<std::vector<double>>(8),
+            t.at<bool>(9)};
+  }
+};
+Ref made(const host::Trip &t) {
+  const auto moved =
+      mapped(t.moved, [](const host::Moved &m) { return std::pair(m.bytes, m.far); }).release();
+  const auto lines =
+      mapped(t.lines, [](const host::Lines &l) { return tuple(l.points, l.length, l.lie); })
+          .release();
+  return tuple(Ref(moved), Ref(lines), t.mixed, t.rank, t.turned, t.pieces, t.regions, t.filled,
+               t.held, t.panels);
+}
+
+/// The fields of _host.Processor, in order.
+template <> struct From<host::Processor> {
+  static host::Processor get(PyObject *o) {
+    const Tuple m = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {m.at<host::Curve>(0), m.at<double>(1), m.at<double>(2),
+            m.at<double>(3),      m.at<host::Curve>(4), m.at<double>(5),
+            m.at<double>(6),      m.at<double>(7), m.at<int64_t>(8),
+            m.at<mrlang::cost::Library>(9), m.at<bool>(10)};
+  }
+};
+template <> struct From<host::Reached> {
+  static host::Reached get(PyObject *o) {
+    const Tuple k = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {k.at<double>(0), k.at<double>(1), k.at<double>(2), k.at<double>(3), k.at<double>(4),
+            k.at<double>(5), k.at<double>(6), k.at<double>(7), k.at<double>(8), k.at<double>(9)};
+  }
+};
+
+Ref made(const card::Machine &m) {
+  return tuple(m.memory, m.cache, m.holds, m.library, m.apart, m.lines, m.launch, m.products,
+               m.fast, m.folds, m.crossing, m.processors);
+}
+Ref made(const host::Processor &m, PyObject *library) {
+  return tuple(m.moving, m.along, m.across, m.within, m.moving_alone, m.along_alone, m.fresh,
+               m.region, m.threads, Ref::borrowed(library), m.wide);
+}
+
+namespace machines = mrlang::machines;
+
+PyObject *machines_known() {
+  const auto &k = machines::HOST_REACHED;
+  auto card = [](const machines::Card &c) { return tuple(c.name, made(c.raw.complete())); };
+  return tuple(mapped(machines::CARDS, card),
+               made(machines::CARD_REACHED),
+               tuple(k.moving, k.along, k.across, k.within, k.mixed, k.paired, k.turned, k.region,
+                     k.fresh, k.huge))
+      .release();
+}
+PyObject *machines_scaled(card::Machine raw, card::Machine reached) {
+  return PyErr_Occurred() ? nullptr : made(machines::scaled(raw, reached)).release();
+}
+PyObject *machines_shipped(int64_t threads, PyObject *library, bool wide) {
+  const auto known = From<mrlang::cost::Library>::get(library);
+  if (PyErr_Occurred())
+    return nullptr;
+  return made(machines::shipped(threads, known, wide), library).release();
+}
+
+PyTypeObject *counted_type; // set when the module is made
+
+PyObject *counted_new(std::vector<counts::Factor> factors) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return holder(counted_type, new counts::Operator(std::move(factors))).release();
+}
+
+/// 0: plain kernels, 1: line kernels, 2: inside the library's transform, 3: the same
+/// where the transforms along the last axis cancel
+std::vector<counts::Pass> passes(const counts::Operator &op, int way, int64_t processors = 0) {
+  return way == 0   ? counts::plain(op)
+         : way == 1 ? counts::lines(op, processors)
+                    : counts::callbacks(op, way == 3);
+}
+std::vector<host::Trip> trips(const counts::Operator &op, int way, int64_t threads) {
+  return way == 0 ? host::plain(op, threads) : host::lines(op, threads);
+}
+
+PyObject *counted_passes(const counts::Operator &op, int way, int64_t processors) {
+  return mapped(passes(op, way, processors), [](const counts::Pass &p) { return made(p); }).release();
+}
+PyObject *counted_trips(const counts::Operator &op, int way, int64_t threads) {
+  return mapped(trips(op, way, threads), [](const host::Trip &t) { return made(t); }).release();
+}
+PyObject *counted_on_card(const counts::Operator &op, int way, card::Machine m) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(card::seconds(passes(op, way, int64_t(m.processors)), m) +
+                (way == 0 ? 0 : card::GENERATED));
+}
+PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m,
+                          host::Reached reached) {
+  return PyErr_Occurred() ? nullptr : object(host::seconds(trips(op, way, m.threads), m, reached));
+}
+PyObject *counted_volumes(const counts::Operator &op) {
+  return object(counts::callback_volumes(op));
+}
+
+PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m, bool generated) {
+  return PyErr_Occurred() ? nullptr
+                          : object(card::seconds(passes, m) + (generated ? card::GENERATED : 0));
+}
+PyObject *host_seconds(std::vector<host::Trip> trips, host::Processor m, host::Reached reached) {
+  return PyErr_Occurred() ? nullptr : object(host::seconds(trips, m, reached));
+}
+PyObject *host_rate(host::Processor m, double far, int64_t busy) {
+  return PyErr_Occurred() ? nullptr : object(m.rate(far, busy));
+}
+
+PyMethodDef counted_methods[] = {
+    python<counted_passes>("passes", "passes(way, processors): a card's"),
+    python<counted_trips>("trips", "trips(way, threads): a processor's"),
+    python<counted_on_card>("on_card", "on_card(way, machine): seconds"),
+    python<counted_on_host>("on_host", "on_host(way, processor, reached): seconds"),
+    python<counted_volumes>("volumes", "volumes(): bytes the library's transform holds with "
+                                       "everything inside it"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyType_Slot counted_slots[] = {
+    {Py_tp_doc, const_cast<char *>("A product whose passes over memory can be counted.")},
+    {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<counts::Operator>)},
+    {Py_tp_methods, counted_methods},
+    {0, nullptr}};
+
+PyType_Spec counted_spec = {"mrlang_call.Counted", sizeof(Holder<counts::Operator>), 0,
+                            Py_TPFLAGS_DEFAULT, counted_slots};
+
+// --- schedules ----------------------------------------------------------------------
+
+namespace schedules = mrlang::schedules;
+
+PyObject *gridded_on_card(card::Machine m, int64_t coils, int64_t rank,
+                          mrlang::cost::Shape spatial, int64_t samples, double tolerance,
+                          double upsampling) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const schedules::Samples of{coils, rank, spatial, samples, tolerance, upsampling};
+  return tuple(schedules::gridded(of, m), of.held()).release();
+}
+PyObject *gridded_on_host(host::Processor m, host::Reached reached, int64_t coils, int64_t rank,
+                          mrlang::cost::Shape spatial, mrlang::cost::Shape longer,
+                          int64_t samples, double tolerance, double upsampling) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const schedules::Samples of{coils, rank, spatial, samples, tolerance, upsampling};
+  return object(schedules::gridded(of, m, reached) <=
+                schedules::SLOWER * schedules::convolved(of, longer, m, reached));
+}
+
+PyObject *schedules_found(card::Machine m, int64_t coils, int64_t rank,
+                          mrlang::cost::Shape spatial, mrlang::cost::Shape longer,
+                          std::vector<bool> whole, int64_t storage, bool real, int has,
+                          std::vector<int> fast, std::vector<int> slots, double kept) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto all = schedules::found({coils, rank, spatial, longer, whole, storage, real, has, fast,
+                                     slots, kept},
+                                    m);
+  return mapped(all, [](const schedules::Schedule &s) {
+           return tuple(int(s.way), s.seconds, s.held, s.splits, s.slots);
+         }).release();
+}
+
+/// The place of the one the rule takes, from each one's columns, and whether it has more
+/// than one unit on the card only while a solver has that for itself.
+std::pair<int64_t, bool> schedules_best(std::vector<int> way, std::vector<double> seconds,
+                       std::vector<int64_t> held, std::vector<int> splits,
+                       std::vector<int> slots, double budget, int64_t rank,
+                       mrlang::cost::Shape image) {
+  std::vector<schedules::Schedule> of;
+  for (std::size_t i = 0; i < way.size(); ++i)
+    of.push_back({schedules::Way(way[i]), seconds.at(i), held.at(i), splits.at(i), slots.at(i)});
+  const int64_t taken = schedules::best(of, budget, schedules::beside(rank, image));
+  return {taken, schedules::lent(of[taken], budget)};
+}
+
+// --- passes of a network ------------------------------------------------------------
+
+namespace patches = mrlang::patches;
+
+template <> struct From<patches::Change> {
+  static patches::Change get(PyObject *o) { return patches::Change(From<int>::get(o)); }
+};
+template <> struct From<patches::Way> { // the fields of _denoiser._Way, in order
+  static patches::Way get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<int64_t>(0), t.at<bool>(1), t.at<bool>(2)};
+  }
+};
+template <> struct From<patches::Load> { // the fields of _denoiser._Load, in order
+  static patches::Load get(PyObject *o) {
+    const Tuple t = From<Tuple>::get(o);
+    if (PyErr_Occurred())
+      return {};
+    return {t.at<int64_t>(0), t.at<int64_t>(1), t.at<int64_t>(2), t.at<bool>(3),
+            t.at<int64_t>(4), t.at<int64_t>(5), t.at<int64_t>(6), t.at<double>(7)};
+  }
+};
+
+PyObject *searched(const patches::Search &s) {
+  auto way = [](const patches::Way &w) { return tuple(w.batch, w.graph, w.last); };
+  return tuple(mapped(s.left, [](patches::Change c) { return int(c); }), way(s.now),
+               way(s.best), s.rate)
+      .release();
+}
+
+PyObject *patches_judged(std::vector<patches::Change> left, patches::Way now, patches::Way best,
+                        double known, double rate, patches::Load load) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return searched(patches::judged({std::move(left), now, best, known}, rate, load));
+}
+
+PyObject *patches_resumed(patches::Way best, double known, int64_t tried, patches::Load load) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return searched(patches::resumed({{}, best, best, known}, tried, load));
+}
+
+} // namespace
+
+#endif

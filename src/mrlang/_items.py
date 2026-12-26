@@ -1,0 +1,511 @@
+"""A solve taken apart into items that have nothing to do with one another.
+
+Frames, cardiac or respiratory phases and contrasts with samplings of their own
+make a normal operator that never looks from one to the next, Cartesian or not.
+Where no prior does either, all iterations run on one item (on a few of them,
+where they are small planes) before the next is looked at: the solver's vectors
+are those of an item, and on a card its function, data and image cross once in a
+solve and not once in an iteration.  Beside a prior along time, the linear solves
+inside ADMM still go item by item (``runtime/parts.h``).  Every item has steps of
+its own, as every place along the readout has in ``_places.py``, which then takes
+the items apart in turn.
+"""
+
+from __future__ import annotations
+
+import copy
+import ctypes
+import functools
+import math
+import threading
+import types
+from collections.abc import Callable, Sequence
+
+import torch
+
+from . import _coils, _layout, _native, _rewrite, _stream
+from ._algebra import _Block, scaled
+from ._call import extension
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    Gradient,
+    LinearOperator,
+    Mix,
+    Pad,
+    Sampling,
+    _product,
+    adjoint_pair,
+    as_given,
+)
+from ._rewrite import _plain
+from ._shape import Permute, Reshape
+
+
+class Separate:
+    """The items of a normal operator.  ``there``: the shape and the strides of
+    an image with its items in front, ``(items, *inner)``; ``axes``: those of the
+    image they are; ``one(first, size)``: the operator of so many of them, of one
+    without their axis for ``size`` 0."""
+
+    def __init__(self, view: torch.Tensor, one: Callable, beside: bool, rank: int):
+        self.shape, self.stride, self.one = tuple(view.shape), view.stride(), one
+        #: Whether several of them make one operator, on images as they lie here.
+        self.beside = beside
+        #: Whether they are one operator now, and not one each.
+        self.whole = False
+        self.count, self.inner = self.shape[0], self.shape[1:]
+        self.rank = rank
+        self.axes: tuple[int, ...] = ()
+        #: Whether an operator of ``one`` has weights of its own, in a copy.
+        self.copies = False
+
+    def view(self, x: torch.Tensor) -> torch.Tensor:
+        """``x``, an image in one piece, with the items in front."""
+        return x.as_strided(self.shape, self.stride, x.storage_offset())
+
+
+def separate(normal: LinearOperator) -> Separate | None:
+    """The items of ``normal``, or None where it has none."""
+    kept = normal.__dict__
+    if "_separate" not in kept:
+        kept["_separate"] = _separate(normal)
+    return kept["_separate"]
+
+
+def _separate(normal: LinearOperator) -> Separate | None:
+    factors = normal._factors()
+    # What only lays the image out, on either side.
+    ends = 0
+    while (
+        2 * ends + 1 < len(factors)
+        and type(factors[-1 - ends]) in (Permute, Reshape)
+        and adjoint_pair(factors[ends], factors[-1 - ends])
+    ):
+        ends += 1
+    shape = tuple(normal.ishape)
+    view = torch.empty(shape, device="meta")
+    for f in reversed(factors[len(factors) - ends :]):
+        if type(f) is Permute:
+            view = view.permute(f.order)
+            continue
+        try:
+            view = view.view(f.oshape)
+        except RuntimeError:  # items along axes that are not neighbours
+            return None
+    core = factors[ends : len(factors) - ends]
+    if len(core) == 1 and type(core[0]) is _Block:
+        found = _of_blocks(core[0], view, len(shape))
+    else:
+        found = _of_product(core, view, len(shape))
+    if found is None or found.count < 2:
+        return None
+    # The axes of the image that the items are.
+    stride = torch.empty(shape, device="meta").stride()
+    least, most = found.stride[0], found.stride[0] * found.count
+    axes = [a for a, n in enumerate(shape) if n > 1 and least <= stride[a] < most]
+    if math.prod(shape[a] for a in axes) != found.count:
+        return None
+    if axes != list(range(axes[0], axes[-1] + 1)):
+        return None
+    found.axes = tuple(axes)
+    return found
+
+
+def _of_blocks(op: _Block, view: torch.Tensor, rank: int) -> Separate | None:
+    if (op.iaxis, op.oaxis) != (0, 0) or not (op.inew and op.onew):
+        return None
+    if any(getattr(f, "_live", None) is not None for _, t in op.terms for f in _all(t)):
+        return None
+    made: dict[int, LinearOperator] = {}
+
+    def one(first: int, size: int) -> LinearOperator:
+        if first not in made:
+            a, term = op.terms[first]
+            made[first] = term if a == 1 else scaled(a, term)
+        return made[first]
+
+    return Separate(view, one, False, rank)
+
+
+def _all(op: LinearOperator):
+    return (_plain(f)[0] for f in op._factors())
+
+
+def _of_product(core: list, view: torch.Tensor, rank: int) -> Separate | None:
+    """The items of one product, along an axis that every factor leaves alone."""
+    if len(core) < 3 or len(core[0].oshape) != view.dim():
+        return None
+    if any(getattr(_plain(f)[0], "_live", None) is not None for f in core):
+        return None
+    axis = _rewrite.items(core)  # ProductIntoItems in NormalRules.cpp
+    if axis is None or view.shape[axis] < 2:
+        return None
+    back = view.dim() - axis  # counted from the end, where coils do not count
+    some = _cut(core, back, 0, 0)
+    if some is None:
+        return None
+    order = (axis, *(a for a in range(view.dim()) if a != axis))
+    shared: dict = {}
+
+    def one(first: int, size: int) -> LinearOperator:
+        return _product(_cut(core, back, first, size, shared))
+
+    found = Separate(view.permute(order), one, axis == 0, rank)
+    found.whole = True
+    found.copies = any(map(_copied, some, core))
+    return found
+
+
+def _copied(new: LinearOperator, old: LinearOperator) -> bool:
+    """Whether the weights of a factor are not read where the old one has them."""
+    new, old = _plain(new)[0], _plain(old)[0]
+    if type(old) not in (Coils, Sampling, Diagonal, Mix):
+        return False
+    a, b = (as_given(f).untyped_storage().data_ptr() for f in (new, old))
+    return a != b
+
+
+def _cut(
+    core, back: int, first: int, size: int, shared: dict | None = None
+) -> list | None:
+    """The factors for ``size`` items from ``first`` on, or for that one without
+    its axis, the ``back``-th from the end.  ``shared`` keeps those that are the
+    same for all items."""
+    shared, made, out = {} if shared is None else shared, {}, []
+    for f in core:
+        g, adjoint = _plain(f)
+        key = id(g.__dict__)
+        new = made.get(key) or shared.get((key, size))
+        if new is None:
+            new, own = _less(g, back, first, size)
+            if new is None:
+                return None
+            if own:
+                made[key] = new
+            else:
+                shared[key, size] = new
+        out.append(new.H if adjoint else new)
+    return out
+
+
+def _less(f: LinearOperator, back: int, first: int, size: int):
+    """``f`` for these items, and whether it is another for others; None for a
+    kind of factor that has no form for them.  That it leaves them apart is known
+    (ProductIntoItems in NormalRules.cpp)."""
+
+    def fewer(shape) -> tuple[int, ...]:
+        at = len(shape) - back
+        return (*shape[:at], *((size,) if size else ()), *shape[at + 1 :])
+
+    def taken(w: torch.Tensor, at: int) -> tuple[torch.Tensor, bool]:
+        if at < 0:
+            return w, False
+        own = w.shape[at] > 1 and w.stride(at) != 0 and not alike
+        if size == 0:
+            return w.select(at, first if own else 0), own
+        return (w.narrow(at, first, size) if own else w.narrow(at, 0, 1)), own
+
+    at = len(f.ishape) - back
+    # Weights may have been written out along such an axis since.
+    alike = len(f.oshape) - back in f.__dict__.get("_constant", ())
+    if type(f) is FFT:
+        axes = [a - (size == 0 and a > at) for a in f.axes]
+        return FFT(fewer(f.ishape), axes=axes, centred=f.centered), False
+    if type(f) is Pad:
+        return Pad(fewer(f.ishape), fewer(f.oshape), corner=f.corner), False
+    if type(f) is _coils.CoilKernels:
+        return _coils.coils_of(_coils.maps_of(f), fewer(f.ishape)), False
+    if type(f) is Coils:
+        w = as_given(f)
+        for d in f._constant:  # the maps have all of the output's axes
+            w = w.narrow(d, 0, 1)
+        if f.pairs:
+            w = w.view(torch.int32)  # both parts of an entry in one
+            w = w.reshape(w.shape[:-1])
+        w, _ = taken(w, w.dim() - back)
+        if not f.pairs:
+            return Coils(w, fewer(f.ishape)), False
+        return _pairs_of(w, fewer(f.ishape)), False
+    if type(f) in (Sampling, Diagonal):
+        w = as_given(f)
+        if f.pairs:
+            return None, False
+        w, own = taken(w, w.dim() - back)
+        half = torch.bfloat16 if w.dtype == torch.bfloat16 else None
+        return type(f)(w, fewer(f.ishape), storage=half), own
+    if type(f) is Mix and not f.runs:
+        w, places = f.weights, f.places
+        if places is not None:
+            places, own = taken(places, places.dim() - back)
+        else:
+            w, own = taken(w, w.dim() - back)
+        shape = fewer(f.ishape)
+        if places is not None and not own:
+            places = places.expand(shape[len(shape) - places.dim() :])
+        how = {"axis": f.axis, "packed": True, "places": places}
+        return Mix(w, shape, **how), own
+    return None, False
+
+
+def _pairs_of(maps: torch.Tensor, image) -> Coils:
+    """The maps of ``image``, each entry's two bfloat16 parts as one int32: as
+    they are, where ``storage=`` would round them once more, in a copy."""
+    maps = maps.contiguous()
+    made = Coils(torch.empty(1, device="meta").expand(maps.shape), image)
+    made.pairs = True
+    made.weights = maps.unsqueeze(-1).view(torch.bfloat16)
+    made.__dict__.pop("_spread", None)
+    return made
+
+
+def without(prior, found: Separate):
+    """``prior`` on images without the axes of the items; None where it looks
+    along them, or that is not known."""
+    from ._places import _axes
+
+    axes, rank = _axes(prior), found.rank
+    if axes is None or any(a % rank in found.axes for a in axes):
+        return None
+    rest = [a for a in range(rank) if a not in found.axes]
+    other = prior.moved((*found.axes, *rest))
+    if other is None:
+        return None
+    for name in other._named:
+        if getattr(other, name) is not None:
+            less = tuple(a - len(found.axes) for a in getattr(other, name))
+            setattr(other, name, less)
+    return other
+
+
+def _beside(prior):
+    """A prior on several items in front of the image: ``without`` its axes, on
+    an image with one more."""
+    other = copy.copy(prior)
+    for name in other._named:
+        if getattr(other, name) is not None:
+            setattr(other, name, tuple(a + 1 for a in getattr(other, name)))
+    return other
+
+
+def size(b: torch.Tensor, tol: float) -> float:
+    """The norm of the right-hand side, for ``limit``."""
+    return float(torch.linalg.vector_norm(b.detach())) if tol > 0 else 0.0
+
+
+def limit(parts, tol: float, whole: float, b: torch.Tensor) -> float:
+    """The tolerance of the part with the right-hand side ``b``, so that all of them
+    together are as far off as one solve to ``tol``; ``whole`` is ``size`` of all."""
+    own = size(b, tol)
+    return tol * math.sqrt(parts.size / parts.count) * whole / own if own > 0 else tol
+
+
+class Items:
+    """The solve of ``size`` items after another; as ``_places.Places``."""
+
+    maps, phase = None, None
+
+    def __init__(
+        self, found, priors, b, device, size: int, applications: int, held=4, terms=()
+    ) -> None:
+        from ._places import replay
+
+        self.found, self.priors, self.b, self.device = found, priors, b, device
+        self.count, self.size, self.terms = found.count, size, terms
+        self.applications, self.held = applications, held
+        inner = found.inner
+        #: One item goes without its axis.
+        self.part = inner if size == 1 else (size, *inner)
+        self.like = b.new_empty(1, device=device).expand(self.part)
+        self._replay = replay(priors)
+        self._own: list | None = None
+        self.lock = threading.Lock()  # one solve at a time has the vectors
+        # For the loop in C++: the image as (what is in front, items, the rest).
+        first, last = found.axes[0], found.axes[-1]
+        shape = tuple(b.shape)
+        ahead, behind = math.prod(shape[:first]), math.prod(shape[last + 1 :])
+        self.flat = types.SimpleNamespace(
+            order=(1, 0, 2),
+            shape=(ahead, self.count, behind),
+            image=(self.count, ahead, behind),
+            fill=lambda *_: None,
+        )
+
+    def vectors(self) -> list[torch.Tensor]:
+        """The vectors of a linear solve, the same for all: x and r, and p and q
+        where it is not taken apart further."""
+        if self._own is None:
+            how, count = {"memory_format": torch.contiguous_format}, 4
+            if self.places is not None:
+                count = 2
+            self._own = [torch.empty_like(self.like, **how) for _ in range(count)]
+        return self._own
+
+    @functools.cached_property
+    def places(self):
+        """How the solve of an item goes a few places at a time, in the
+        memory of one for all items: they share their maps, and ``between`` (the
+        pattern, or the matrices) is copied in when an item's turn comes."""
+        from . import _places
+
+        if self.size > 1:
+            return None
+        # Along an axis that every item is alike along: a frame without samples is
+        # alike along all, and the first frame's need not be the next one's.
+        for axis in (2, 1, 0):
+            flat = _layout._flat(self.at(0), (axis,))
+            rest = range(1, self.count)
+            if flat and all(_layout._flat(self.at(i), (axis,)) for i in rest):
+                break
+        else:
+            return None
+        self._axis = axis
+        one = _product(self.at(0)._factors())  # not the one that others may use
+        flat = one.__dict__["_apart"] = copy.copy(flat)
+        flat.between = flat.between.clone()
+        times = self.applications * self.count
+        given = self.like, self.device, times, self.held, self.terms
+        few = _places.plan(one, self.priors, *given, items=False)
+        if few is not None:
+            own = (_layout._flat(self.at(i), (axis,)).between for i in rest)
+            if not all(torch.equal(w, flat.between) for w in own):
+                for f, _ in map(_plain, few.normal._factors()):
+                    if type(f) in (Diagonal, Mix):  # in slabs of coils as well
+                        f._refilled = True
+        return few
+
+    def turn(self, first: int) -> None:
+        """``places`` for the item ``first``."""
+        between = _layout._flat(self.at(first), (self._axis,)).between
+        self.places.between.copy_(between)
+
+    def at(self, first: int) -> LinearOperator:
+        """The operator of the items from ``first`` on."""
+        return self.found.one(first, 0 if self.size == 1 else self.size)
+
+    def starts(self) -> list[int]:
+        """The last part begins earlier and not all of it is new."""
+        last = self.count - self.size
+        return [*range(0, last, self.size), last]
+
+    def of(self, x: torch.Tensor, first: int) -> torch.Tensor:
+        """The items of ``x`` from ``first`` on, as they lie there."""
+        return self.found.view(x).narrow(0, first, self.size)
+
+    def _bring(self, x: torch.Tensor | None, first: int) -> torch.Tensor | None:
+        if x is None:
+            return None
+        part = self.of(x.contiguous(), first)
+        return part.reshape(self.part).to(self.device)
+
+    def largest(self, value: Callable) -> float:
+        """The largest of ``value(normal, b)`` over the items."""
+        return max(value(self.at(i), self._bring(self.b, i)) for i in self.starts())
+
+    def solve(self, run: Callable, x0=None, tol: float = 0.0, stack=None):
+        """The image, from ``run(normal, b, priors, x0, tol)`` of every part."""
+        given = self.b[None] if stack is None else stack
+        if x0 is not None and stack is None:
+            x0 = x0[None]
+        out = torch.empty_like(given, memory_format=torch.contiguous_format)
+        for i, whole in enumerate(given):
+            all_ = size(whole, tol)
+            for first in self.starts():
+                self._replay()
+                b = self._bring(whole, first)
+                start = None if x0 is None else self._bring(x0[i], first)
+                own = limit(self, tol, all_, b)
+                x = run(self.at(first), b, self.priors, start, own)
+                into = self.of(out[i], first)
+                into.copy_(x.reshape(into.shape))
+        return out[0] if stack is None else out
+
+
+def plan(
+    normal,
+    priors: Sequence,
+    b: torch.Tensor,
+    device,
+    applications: int,
+    vectors: float,
+    terms: Sequence[Gradient] = (),
+) -> Items | None:
+    """How to solve for one item after another, or None; see ``_places.plan``."""
+    from . import _places
+
+    found = separate(normal)
+    if found is None:
+        return None
+    if priors or terms:  # they know the image's axes, and those it has left
+        shape = tuple(b.shape)
+        rest = tuple(n for a, n in enumerate(shape) if a not in found.axes)
+        if rest != found.inner:
+            return None
+    priors = [without(p, found) for p in priors]
+    if any(p is None for p in priors):
+        return None
+    if any(a in found.axes for g in terms for a in g.axes):
+        return None
+    device = _stream._device(device)
+    size = extension().items_at_once(
+        *(device.type == "cuda", found.count, math.prod(found.inner)),
+        *(found.whole, found.beside, float(vectors), torch.get_num_threads()),
+        _places._many(_places._asked()),
+    )
+    if not size:
+        return None
+    if size > 1:
+        priors = [_beside(p) for p in priors]
+    ahead = 0 if size == 1 else 1
+    part = found.inner if size == 1 else (size, *found.inner)
+    kept = [a for a in range(b.dim()) if a not in found.axes]
+    terms = [
+        Gradient(part, [ahead + kept.index(a) for a in g.axes], g.scales) for g in terms
+    ]
+    return Items(found, priors, b, device, size, applications, vectors, terms)
+
+
+class Turns:
+    """What the loop in C++ is given for the parts of ``items``, in the arrays of
+    ``pool``: an operator each, as programs made when they are first asked for,
+    which share their intermediate arrays since they never run at the same time;
+    or one solve that goes a few places at a time, filled for each."""
+
+    def __init__(self, items: Items, pool) -> None:
+        self.items, self.pool = items, pool
+        self._made: dict = {}
+        self._structs: dict = {}
+        self._room: list[int] | None = None  # the intermediate arrays
+        if items.places is not None:
+            self.program = _native.Apart(items.places, pool)
+            self.first = _native._Program(None, pool.pointers())
+        else:
+            self.program = self._at(0)
+            self.first = self.program.struct()
+
+    def _at(self, first: int):
+        if first not in self._made:
+            if self.items.found.copies:  # of one part at a time
+                self._made.clear()
+                self._structs.clear()
+            pool, before = self.pool, len(self.pool.buffers)
+            pool.free = list(self._room or ())
+            program = _native.Program(self.items.at(first), pool)
+            self._room = [*(self._room or ()), *range(before, len(pool.buffers))]
+            self._made[first] = program
+        return self._made[first]
+
+    def start(self, system) -> None:
+        if self.items.places is not None:
+            system.parts = ctypes.pointer(self.program.parts)
+
+    def turn(self, system, first: int) -> None:
+        """``system`` is that of the items from ``first`` on."""
+        if self.items.places is not None:
+            self.items.turn(first)
+            return
+        program = self._at(first)
+        if first not in self._structs:  # the solver's arrays are all there now
+            self._structs[first] = program.struct()
+        system.normal = ctypes.pointer(self._structs[first])

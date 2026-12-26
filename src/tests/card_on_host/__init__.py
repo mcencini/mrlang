@@ -1,0 +1,159 @@
+"""The card's hand-written kernels compiled for the CPU, to test them where
+there is no card."""
+
+import ctypes
+import getpass
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).parent
+RUNTIME = HERE.parents[2] / "runtime"
+COMPILER = shutil.which("g++")
+#: The one that can call a function at every load and store.
+COUNTING = shutil.which("clang++") or shutil.which("clang++-18")
+#: With g++ a process has one copy of an inline variable, that of the first library
+#: loaded: a launch of one library would wait with the counters of another.
+OWN = "-fno-gnu-unique"
+
+
+def build(name: str, out: pathlib.Path):
+    """The entry of ``runtime/cuda/{name}.cu``, which takes host memory."""
+    return getattr(library(name, out), f"mrlang_cuda_{name}")
+
+
+def _launched(text: str) -> str:
+    text, launches = re.subn(
+        r"((?:k_\w+|turned_kernel)(?:<[^;]*?>)?)\s*<<<(.*?)>>>\((.*?)\);",
+        r"launch(\2, [&] { \1(\3); });",
+        text,
+        flags=re.S,
+    )
+    assert launches
+    # Shared memory of a size that the launch says: one block runs at a time.
+    text = re.sub(r"extern (__shared__ .*?char.*?)\[\]", r"\1[1 << 18]", text)
+    return re.sub(r"extern (__shared__ .*?)\[\]", r"\1[8192]", text)
+
+
+def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
+    """``runtime/cuda/{name}.cu``, or a header there, with everything it exports."""
+    file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
+    text = file.read_text()
+    # They launch too.
+    for shared in ("levels.cuh", "lines/turned.cuh", "nufft_lines.cuh"):
+        header = (RUNTIME / "cuda" / shared).read_text()
+        text = text.replace(f'#include "{shared}"', header)
+    text = _launched(text)
+    text = text.replace('#include "../', f'#include "{RUNTIME}/')
+    text = text.replace('#include "fitted.h"', f'#include "{RUNTIME}/cuda/fitted.h"')
+    source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
+    source.write_text(text)
+    how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
+    if sys.platform == "win32":
+        how.append("-static")  # MinGW's runtime DLLs are not on ctypes' path
+    _compile([COMPILER, OWN, *how, *flags, f"-I{HERE}", source], built)
+    # Loaded from `out`, so that nobody shares its variables.
+    return ctypes.CDLL(str(built))
+
+
+def _compile(command: list, built: pathlib.Path) -> None:
+    """The solvers take a minute and a dozen test files want them, so what was compiled
+    in the last day is kept, by all that the compiler reads after its preprocessor.
+    The source comes last."""
+    read = subprocess.run([*command, "-E", "-P"], check=True, stdout=subprocess.PIPE)
+    how = [str(c) for c in command[:-1] if not str(c).startswith("-I")]
+    how = repr(how).encode() + _version(command[0])
+    key = hashlib.sha256(how + read.stdout).hexdigest()
+    kept = pathlib.Path(tempfile.gettempdir(), f"mrlang-card-on-host-{_user()}")
+    kept.mkdir(mode=0o700, exist_ok=True)
+    mine = not hasattr(os, "getuid") or kept.stat().st_uid == os.getuid()
+    found = kept / f"{key}{built.suffix}"
+    if mine and found.exists():
+        shutil.copy(found, built)
+        return
+    subprocess.run([*command, "-o", built], check=True)
+    if not mine:
+        return
+    for old in kept.iterdir():
+        if time.time() - old.stat().st_mtime > 86400:
+            old.unlink(missing_ok=True)
+    part = kept / f"{key}.{os.getpid()}"
+    shutil.copy(built, part)
+    os.replace(part, found)  # whole or not at all, for who looks meanwhile
+
+
+def _version(compiler) -> bytes:
+    return subprocess.run([compiler, "--version"], stdout=subprocess.PIPE).stdout
+
+
+def _user() -> str:
+    return str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
+
+
+def _parts(unit: pathlib.Path, wanted: bool) -> list[pathlib.Path]:
+    if not wanted:
+        return [unit]
+    files = []
+    for k in range(int(re.search(r"/\* parts: (\d+) \*/", unit.read_text())[1])):
+        files.append(unit.with_suffix(f".{k}.cu"))
+        files[-1].write_text(f'#define MRLANG_PART {k}\n#include "{unit.name}"\n')
+    return files
+
+
+def lines(
+    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False, parts=False
+) -> ctypes.CDLL:
+    """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
+    the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
+    with clang, every load and store of the card's memory added up (count.cpp).
+    ``parts``: the units compiled in parts, as tools/build_lines.py does."""
+    folder = out / "lines"
+    folder.mkdir(exist_ok=True)
+    shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
+    for file in (*(RUNTIME / "cuda" / "lines").glob("*.*"), *units):
+        text = re.sub(
+            r"(\w+_kernel(?:<[^;<>]*>)?)<<<(.*?)>>>\((.*?)\);",
+            r"launch_grid(\2, [&] { \1(\3); });",
+            file.read_text(),
+            flags=re.S,
+        )
+        # One block runs at a time; 48 KiB is what one may hold (lines.cuh).
+        text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[49152]", text)
+        (folder / file.name).write_text(text)
+    levels = (RUNTIME / "cuda" / "levels.cuh").read_text()
+    levels = _launched(levels.replace('"../', f'"{RUNTIME}/'))
+    (out / "levels.cuh").write_text(levels)
+    built = out / "lines_on_host.so"
+    sources = [
+        folder / "support.cu",
+        folder / "blocks.cu",
+        folder / "fold.cu",
+        folder / "wavelet.cu",
+        *(part for u in units for part in _parts(folder / u.name, parts)),
+    ]
+    how = "-std=c++20 -O2 -fPIC -pthread -w".split()
+    how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
+    how += [f"-D{name}" for name in define]
+    compiler, objects = COMPILER, []
+    if not counted:
+        how.append(OWN)
+    else:
+        compiler = COUNTING
+        counter = out / "count.o"
+        objects.append(counter)
+        plain = [compiler, "-std=c++20", "-O2", "-fPIC", "-c", HERE / "count.cpp"]
+        subprocess.run([*plain, "-o", counter], check=True)
+        how.append("-DMRLANG_COUNTED")
+        how.append("-fsanitize-coverage=func,trace-loads,trace-stores")
+    for source in sources:  # most are the same from one test to the next
+        objects.append(folder / f"{source.stem}.o")
+        _compile([compiler, *how, "-c", "-x", "c++", source], objects[-1])
+    link = [compiler, "-shared", "-pthread", *how[-1:], *objects, "-o", built]
+    subprocess.run(link, check=True)
+    return ctypes.CDLL(str(built))

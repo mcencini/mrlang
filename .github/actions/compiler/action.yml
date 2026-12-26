@@ -1,0 +1,29 @@
+# What a job on x86-64 Linux needs before it can generate libraries.
+name: compiler
+description: Install LLVM/MLIR 18, CPU PyTorch and zig, and build mrlang-opt
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install LLVM and MLIR 18
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libmlir-18-dev mlir-18-tools llvm-18-dev clang-18 libomp-18-dev ninja-build
+    - name: Install Python dependencies
+      shell: bash
+      run: |
+        pip install torch --index-url https://download.pytorch.org/whl/cpu
+        pip install ziglang
+    - name: Build the compiler
+      shell: bash
+      run: |
+        cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
+        cmake --build build/compiler
+        # The catalog of kernels is written with the rules of this very commit,
+        # not with those of the library in the repository.
+        cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
+        python tools/build_modules.py src/mrlang/_kernels --only call

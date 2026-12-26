@@ -36,3 +36,8 @@ docs/_build/
 
 # Misc
 _codeql_detected_source_root
+bench_lines*.json
+
+# Which packed library an unpacked one is from (src/mrlang/_packed.py)
+*.so.from
+*.so.unknown
