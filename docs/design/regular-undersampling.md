@@ -446,7 +446,7 @@ along the train in place of the sums keeps its grid in shared memory, which is t
 
 A block has all runs of the train and as many coils as there is shared memory for, 48 KiB on every card. With 3 coils a
 thread that is 29 runs of 8 lines; a longer train takes several launches, each with a part of the runs, and adds up their
-images. Before, a block had all runs and as many coils as it had threads for, which was too much from 17 to 21 runs on (162
+images. Before, a block had all runs and as many coils as it had threads for, too much from 12 runs with 10 coils and 21 with 4 on (162
 lines, 4 coils): the driver refused the launch. `src/tests/blocks_on_host.py` runs what the compiler writes for a card
 with NumPy, all threads in step, and checks sums, bounds and shared memory for 1 to 128 runs and 1 to 64 coils.
 
