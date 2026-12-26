@@ -24,7 +24,9 @@ maps of its four; ``voxelwise`` in 5,1 42 s, 3420 MiB, +2.8, +0.9, -4.4 %.  Less
 ``INNER=10x3,5x3`` 56 s, +0.5, +0.6, -1.2 %, ``10x5,5x3`` 76 s, -0.2, +0.4, +1.0 %, with
 0.7 and 0.4 of the root mean square errors of ``fista``.  Cheapest,
 ``INNER=5x3+5x3+5x3+5x3+20x3,1x4``: 35 s, +1.0, +0.6, -2.8 %, errors 0.75 to 0.84 of
-those of 5x3.
+those of 5x3.  Begun on a quarter, ``GRIDS=5,1,1``:
+``INNER=5x3+5x3+5x3+5x3+20x3,20x3,1x4`` 26 s, +0.1, +0.6, -1.7 %;
+``INNER=5x3+5x3+5x3+5x3+20x3,8x3,1x4`` 19 s, +0.3, +0.7, -2.6 %.
 """
 
 import math

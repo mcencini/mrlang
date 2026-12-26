@@ -107,7 +107,7 @@ place's arithmetic they could become `mri-share-places`' as well.
 ## The product of a volume's fit
 
 `J^H E^H E J` at 192^3 (40 images, 8 coils unknown, 400 radial spokes an image, gridded on
-240^3) takes 1.2 s on an A40.  What one image of one coil moves through the card's slow
+240^3) takes 1.13 s on an A40 (eleventh round), 4.9 times the least.  What one image of one coil moves through the card's slow
 memory, counted on paper in volumes of 57 MB:
 
 | | volumes | why |
@@ -125,3 +125,34 @@ coil maps included, about what cuFFT takes inside the product (2.4 ms); what is 
 is a pass over each image, written and read again, twice: 0.4 of 3.8 ms, and perhaps 0.25
 by the ball.  With `tools.coarse_to_fine` a fit has five such products at full size, so it
 would gain a few of its 38 seconds.  Not built.
+
+### Where a whole fit's time goes
+
+A40, eleventh round, `bench/volume_fit.py`, five steps on 96^3 and one on 192^3.  The card
+is busy more than 98 % of the time.
+
+| | 96^3 | 192^3 |
+| --- | --- | --- |
+| a product | 0.196 s | 1.13 s |
+| of it the plain transforms | 51 % (cuFFT) | 62 % (`nufft_lines.cuh`) |
+| from the maps to the images and back | 21 % | 19 % |
+| gridding, clearing the grid | 26 % | 18 % |
+| right-hand side, T1 / Bloch | 0.32 / 0.47 s | 1.15 / 2.73 s |
+
+27 of the 36 seconds were products on the *small* grid.  So a third, still smaller one is
+what makes a fit faster (`GRIDS`, `INNER` of the two benches; added memory 3366 MiB for T1 and
+4959 MiB for Bloch in every row; median error of the largest T1 and T2):
+
+| steps on 1/4, 1/2 and the full side | T1 | T1 of 1.6 s | Bloch | T1 of 1.6 s | T2 of 200 ms |
+| --- | --- | --- | --- | --- | --- |
+| 0, 5, 1 | 35.0 s | -2.8 % | 37.5 s | -2.6 % | +1.8 % |
+| 5, 1, 1 (`...,20x3,1x4`) | 26.2 s | -1.7 % | 28.3 s | -0.9 % | +5.3 % |
+| 5, 1, 1 (`...,8x3,1x4`) | 18.8 s | -2.6 % | 21.1 s | -1.7 % | +4.7 % |
+
+With 20x3 the root mean square errors are as low as before or lower, within 3 %, but for
+the T2 of 200 ms: 9.0 instead of 7.3 %.  With 8x3 they are up to 13 % higher in the longer
+T1, and 9.2 % in that T2.  Why a long T2 ends high is not known; solving the
+steps on the half-size grid more exactly has the same effect.
+
+The right-hand side takes the data off at the samples, where the normal operator goes there
+and back: two transforms an image instead of three, 2.34 to 1.15 s for T1 at 192^3.
