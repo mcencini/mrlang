@@ -503,6 +503,7 @@ PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Holder<Plan>), 0, Py_TPF
 
 } // namespace
 
+#include "gather.h"
 #include "walk.h"
 
 namespace {
@@ -525,6 +526,8 @@ PyMethodDef functions[] = {
     python<function>("function", "function(name, address): a function of a loaded library"),
     {"kernel", method(kernel), METH_FASTCALL,
      "kernel(address, clear, error, ...): a compiled kernel with these tensors and integers"},
+    python<gather>("gather", "gather(sources, rows, count, bytes, to, threads, past): rows of "
+                             "arrays in host memory, one behind the other at `to`"),
     // the planner's arithmetic (runtime/common/cost.h)
     answers<mrlang::cost::between>("between", "between(spatial, lengths, host): bytes"),
     answers<mrlang::cost::shared>("shared", "shared(spatial, rank, real, storage, host, lengths): "
