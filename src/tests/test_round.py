@@ -17,7 +17,7 @@ import cases  # noqa: E402
 import round as rounds  # noqa: E402
 
 ROW = {"card": "a card", "ms": 10.0, "spread": 0.01, "peak_mib": 100.0, "held_mib": 9}
-ROW |= {"setup_mib": 200, "card_mib": 900, "error": 1e-3, "reference": "the truth"}
+ROW |= {"setup_mib": 200, "own_mib": 900, "error": 1e-3, "reference": "the truth"}
 ROW |= {"sketch": [3.0, 4.0], "noise": 0.0}
 
 
@@ -32,7 +32,7 @@ def said(capsys, was=None, **now):
     [
         ({"ms": 10.5}, "slower"),
         ({"peak_mib": 110.0}, "larger  a: peak"),
-        ({"card_mib": 1300}, "larger  a: card"),
+        ({"own_mib": 940}, "larger  a: own"),
         ({"error": 2e-3}, "less accurate"),
         ({"error": float("nan")}, "less accurate"),
         ({"failed": "exit 1"}, "FAILED"),
@@ -50,7 +50,7 @@ def test_worse_is_said(capsys, now, word):
         {"ms": 11.0, "spread": 0.06},  # the processes were as far apart
         {"ms": 11.0, "again": [10.6, 10.7], "again_spread": 0.0},  # as was the old code
         {"peak_mib": 102.0},
-        {"card_mib": 1170},
+        {"own_mib": 920},
         {"error": 1e-3 + 1e-7},
     ],
 )
