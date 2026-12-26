@@ -196,7 +196,7 @@ class _Frames:
         self.stream = None
         # A card reads such memory by itself, at twice the speed or more.
         self.pinned = self.device is not None and self.device.type == "cuda"
-        self.size = 0  # of a frame as it was given
+        self.size = 0  # of a frame as it was given, on a card as it goes there
         self.group = 1  # frames read in one go
         self.asked, self.few, self.rows = asked, None, None
         in_file = getattr(y, "_mmap", None) is not None or (
@@ -272,6 +272,8 @@ class _Frames:
             return self._several(i)
         part = self.y[i]
         self.size = part.nbytes
+        if self.pinned and self.few is not None:
+            self.size = 8 * math.prod(self.few.ishape)
         if (lines := self._lines(part)) is not None:
             return lines
         if isinstance(part, torch.Tensor):

@@ -312,3 +312,30 @@ def test_a_series_from_its_lines_on_a_card(known):
         assert off(got[0], solve(A.H(frames[0].to(device)))) < 1e-3
         out.append(got)
     assert off(out[1], out[0]) < 1e-3
+
+
+def test_an_image_of_known_phase_goes_into_the_kernel_of_a_train(monkeypatch):
+    """On a card its solve has one launch for ``A^H A`` on real numbers, the phase
+    inside; it is not a problem for each place along the readout."""
+    from mrlang import _layout, _places, _real
+
+    nz, ny, nx = 4, 60, 16
+    y = torch.arange(ny)
+    taken = (y % 2 == 0) & (y >= 14) & ((torch.arange(nz)[:, None] - y // 2) % 2 == 0)
+    E = mr.Sense(
+        cplx(COILS, nz, ny, nx),
+        mask=taken.float()[:, :, None],
+        phase=torch.ones(nz, ny, nx) + 0j,
+    )
+    A = mr.FieldCorrected(E, field(nz, ny, nx), 4e-4 * (y // 2).float()[:, None])
+    monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
+    inner, _ = _layout._constrained(A.N)
+    inner.own._normal = (inner.own._as_train(),)  # as where the kernels are installed
+    del inner.__dict__["_apart"]
+    N = A.N
+    got = _real.halved(N, torch.device("cpu"))
+    assert [type(f).__name__ for f in got._factors()].count("Echoes") == 1
+    assert got.ishape == (nz, ny, nx // 2) and len(got._factors()) == 6
+    b = torch.ones(nz, ny, nx) + 0j
+    assert _places.plan(N, [], b, torch.device("cpu"), 10, 4) is None
+    assert _layout.plan(N, [], b, torch.device("cpu"), 10) is None

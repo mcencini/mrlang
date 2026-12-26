@@ -1,6 +1,6 @@
 #!/bin/bash
-# Echo trains with a field map: runs of 10 lines beside runs of 8, and solves for real
-# images in half the memory. About three minutes of the card. CODE: folder with src of the
+# Echo trains with a field map: solves for real images in half the memory, and series.
+# Under a minute of the card. CODE: folder with src of the
 # eleventh round and its libraries, only read. NEW: bench and src/mrlang/*.py of the branch.
 CODE=$1 NEW=$2 HERE=$3
 mkdir "$HERE" || exit 1
@@ -30,15 +30,9 @@ import card_echoes
 card_echoes.beside("3x8-80", "$T")
 P
 PYTHONPATH=$HERE/src:$HERE/src/tests flock ~/a40.lock timeout 120 python -m pytest -q -p no:cacheprovider "$HERE/test_line_times.py" -k "card or cuda" 2>&1 | tail -15 > "$HERE/out/tests.txt"
-for w in 3x8-80 3x8-104-10 4x8-112-10 4x8-128-10 6x8-168-10 6x8-208-10 6x8-168 3x8-80; do
-  run "$HERE" card_echoes.py --one $w --case col32 --kernels "$T"
-done
-for c in lam3d caipi2mm hcp mb1mm; do for w in 3x8-80 3x8-104-10 4x8-112-10; do
-  run "$HERE" card_echoes.py --one $w --case $c --kernels "$T"
-done; done
-for s in cg cg-field tv-field start-field series-field; do
-  run "$HERE/old" epi_whole.py --step $s
+for s in cg-field series-field series normal-field; do
+  [ $s = cg-field ] || run "$HERE/old" epi_whole.py --step $s
   run "$HERE" epi_whole.py --step $s --echoes 3x8-80 "$T"
 done
-run "$HERE" epi_whole.py --step cg-field --echoes 4x8-112-10 "$T"
+run "$HERE" epi_whole.py --step cg-field --echoes 3x8-80 "$T"
 echo "# done" >> "$OUT"
