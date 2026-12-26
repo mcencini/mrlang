@@ -415,8 +415,8 @@ def test_slices_with_two_bases_stay_in_the_line_kernel(tmp_path):
     maps, phase = cplx(SETS, COILS, 12, 16), unit(SETS, 12, 1)
     bases = [torch.linalg.qr(torch.randn(5, 5))[0][:3].contiguous() for _ in range(2)]
     mask = (torch.rand(5, 5, 12, 16) < 0.5).float()
-    N = mr.Sense(maps, mask=mask, slice_phase=phase, basis=bases).N
-    core = [f for f in N._factors() if type(f) not in (Permute, Reshape)]
+    A = mr.Sense(maps, mask=mask, slice_phase=phase, basis=bases)
+    core = [f for f in A.N._factors() if type(f) not in (Permute, Reshape)]
     made = _host_line_kernel(_product(core), tmp_path, ["MRLANG_LINES_LIBRARY"])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
@@ -424,5 +424,5 @@ def test_slices_with_two_bases_stay_in_the_line_kernel(tmp_path):
     x, y = cplx(27, 12, 16), torch.empty(27, 12, 16, dtype=torch.complex64)
     given = [a for v in weights for a in _memref(resolved(v))]
     assert fn(*_memref(x), *given, *_memref(y)) == 0
-    want = N(x.view(N.ishape)).reshape(y.shape)
+    want = A.H(A(x.view(A.ishape))).reshape(y.shape)
     assert rel(y, want) < 1e-6
