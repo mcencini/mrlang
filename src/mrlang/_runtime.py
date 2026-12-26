@@ -459,6 +459,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                     *(*there, *there, ctypes.POINTER(i64)),
                     *(ctypes.c_int, ptr),
                 ]
+                table, num = ctypes.POINTER(i64), ctypes.c_int
+                lib.mrlang_cuda_turned_within.argtypes = [
+                    *(ptr, i64, table, table, table, num, num, ptr),
+                    *(ctypes.POINTER(num), ptr),
+                ]
         _SOLVERS[kind, wide] = lib
     return _SOLVERS[kind, wide]
 

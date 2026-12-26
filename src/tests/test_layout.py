@@ -56,8 +56,8 @@ def _both(monkeypatch, run):
     """``run()`` with the axes left alone and in the solve's own order."""
     plans, plan = [], _layout.plan
 
-    def seen(*args):
-        plans.append(plan(*args))
+    def seen(*args, **more):
+        plans.append(plan(*args, **more))
         return plans[-1]
 
     monkeypatch.setattr(_layout, "plan", seen)
@@ -401,7 +401,8 @@ def test_a_solve_in_slice_order_on_a_card(prior, storage, monkeypatch):
     A = mr.Sense(maps, mask=mask, storage=storage)
     b = A.H(A(torch.randn(shape, dtype=torch.complex64, generator=g).cuda()))
     found = {}
-    for asked in ("0", "1"):
+    given = [(t, t.clone()) for t in (A.N._factors()[-1].weights, b)]
+    for asked in ("0", "1", "2"):
         monkeypatch.setenv("MRLANG_TURNED", asked)
         laid = _layout.plan(A.N, [], b, None, 10)
         assert (laid is not None) == (asked == "1")
@@ -411,8 +412,10 @@ def test_a_solve_in_slice_order_on_a_card(prior, storage, monkeypatch):
         else:
             P = mr.priors.TotalVariation((0, 1, 2), 0.01)
             found[asked] = mr.admm(A.N, b, P, rho=0.3, iters=6, cg_iters=4)
-    off = (found["1"] - found["0"]).norm() / found["0"].norm()
-    assert off < 1e-4
+    for asked in ("1", "2"):
+        assert (found[asked] - found["0"]).norm() / found["0"].norm() < 1e-4
+    # Turned where they lie, the maps and the data came back.
+    assert all(torch.equal(t, before) for t, before in given)
 
 
 @pytest.mark.parametrize("kernels", [False, True], ids=["maps", "kernels"])
