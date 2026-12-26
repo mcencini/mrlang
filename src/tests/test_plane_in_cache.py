@@ -154,6 +154,17 @@ def test_narrow_columns(columns, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("eighths", [0, 5])
+def test_maps_with_room_for_some_rows(eighths, tmp_path, monkeypatch):
+    """The other rows' maps are read a second time on the way back."""
+    monkeypatch.setenv("MRLANG_PLANES_KEPT", str(eighths))
+    op, x = at_its_own_size(3, 3, 24, 16)
+    y, together = ran(op, x, tmp_path)
+    assert together >= 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("places", [5, 40])
 def test_places_along_the_readout(places, storage, tmp_path):

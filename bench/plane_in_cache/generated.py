@@ -15,7 +15,8 @@ One case and one way per process, chosen from outside:
     MRLANG_WISDOM=0                                    as mrlang chooses
     MRLANG_WISDOM=0 MRLANG_LINES=1 MRLANG_PLANES=0     line kernels, pass after pass
     MRLANG_WISDOM=0 MRLANG_LINES=1                     a plane in the cache
-    MRLANG_PLANES_NO_ROOM=1                            its maps read twice a coil
+    MRLANG_PLANES_KEPT=0                               its maps read twice a coil
+                                                       (N: but for N rows in 8)
     MRLANG_AGAIN=5000                                  so many products, all the same?
 """
 

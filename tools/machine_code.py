@@ -4,8 +4,9 @@ look, and arithmetic that went missing.
     PYTHONPATH=src NVCC=... python tools/machine_code.py FILE.cu ... [--against REF]
 
 Each file, a unit that mri-emit-lines wrote (tools/build_lines.py --emit,
-bench/traffic.py --units) or one of runtime/cuda, is compiled for an A40 and read back
-with cuobjdump. A kernel should have
+bench/traffic.py --units) or one of runtime/cuda, is compiled to the text we ship, that
+for an A40, and read back with cuobjdump. It fails where the text holds instructions of
+newer cards only, which a driver refuses. A kernel should have
 
 - no *stack* loads: an array read at a place known only at run time lies in the card's
   memory, up to 8 times slower;
@@ -42,6 +43,9 @@ KINDS = {
     "float": r"\b(FFMA|FMUL|FADD)",
 }
 SLOW = "generic", "stack"
+#: For an A40, out of the text that is shipped for every card: its driver refuses the
+#: whole file for one instruction that this text's generation does not know.
+SHIPPED = "arch=compute_60,code=sm_86"
 
 
 def counted(sass: str) -> dict[str, dict[str, int]]:
@@ -61,7 +65,7 @@ def counted(sass: str) -> dict[str, dict[str, int]]:
 def machine_code(unit: pathlib.Path, headers: pathlib.Path) -> dict:
     nvcc = os.environ.get("NVCC", "nvcc")
     dump = pathlib.Path(nvcc).with_name("cuobjdump")
-    flags = ["-O3", "-std=c++17", "-gencode", "arch=compute_86,code=sm_86"]
+    flags = ["-O3", "-std=c++17", "-gencode", SHIPPED]
     flags += ["-ccbin", os.environ.get("CXX", "g++"), "-I", headers]
     with tempfile.TemporaryDirectory() as work:
         obj = pathlib.Path(work) / "unit.o"

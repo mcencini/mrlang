@@ -48,9 +48,10 @@ def padded(x, shape):
 
 
 def exponentials(traj, spatial):
-    r = [torch.arange(n, dtype=torch.float64) - n // 2 for n in spatial]
+    of = {"dtype": torch.float64, "device": traj.device}
+    r = [torch.arange(n, **of) - n // 2 for n in spatial]
     r = torch.stack(torch.meshgrid(*r, indexing="ij"), -1).reshape(-1, len(spatial))
-    k = traj.double().flip(-1) / torch.tensor(spatial, dtype=torch.float64)
+    k = traj.double().flip(-1) / torch.tensor(spatial, **of)
     return torch.exp(-2j * math.pi * (k @ r.T)) / math.sqrt(math.prod(spatial))
 
 
@@ -123,7 +124,7 @@ class Written:
         return sum(p * self.one(v, m) for v, m, p in three)
 
     def adjoint(self, y, shape):
-        x = torch.zeros(shape, dtype=torch.complex128, requires_grad=True)
+        x = torch.zeros(shape, dtype=y.dtype, device=y.device, requires_grad=True)
         out = self(x)
         return torch.autograd.grad(out, x, y.reshape(out.shape))[0]
 
@@ -370,14 +371,15 @@ def enlarged(normal, v, lam):
     return max(1.0, float(v.norm()) / lam)
 
 
-def differences(seed):
+def differences(seed, draw=draw):
     """How far each of the four is off, and what is allowed."""
     at, a = draw(seed)
     g = torch.Generator().manual_seed(seed + 1)
     x = torch.randn(at["image"], dtype=torch.complex128, generator=g)
+    x = x.to(a["maps"].device)
     exact = Written(at, a)
     y = exact(x)
-    e = torch.randn(y.shape, dtype=torch.complex128, generator=g)
+    e = torch.randn(y.shape, dtype=torch.complex128, generator=g).to(y.device)
     normal = lambda v: exact.adjoint(exact(v), v.shape)  # noqa: E731
     back, twice = exact.adjoint(e, x.shape), normal(x)
     lam = float(twice.norm() / x.norm()) + 1e-3
@@ -423,12 +425,13 @@ def leaves(a):
     return found, new
 
 
-def gradients(seed):
+def gradients(seed, draw=draw):
     """How far the gradients of the four are off, by every array of the case and by
     what they are applied to, what is allowed, and what has none and says so."""
     at, a = draw(seed)
     g = torch.Generator().manual_seed(seed + 1)
-    cplx = lambda *s: torch.randn(*s, dtype=torch.complex128, generator=g)  # noqa: E731
+    of, home = {"dtype": torch.complex128}, a["maps"].device
+    cplx = lambda *s: torch.randn(*s, **of, generator=g).to(home)  # noqa: E731
     x = cplx(*at["image"])
     y = Written(at, a)(x)
     e, w = cplx(*y.shape), cplx(*at["image"])
@@ -445,7 +448,7 @@ def gradients(seed):
         x = x.detach().requires_grad_()
         return torch.autograd.grad((y.conj() * exact(x)).real.sum(), x, create_graph=1)
 
-    zero = torch.zeros(at["image"], dtype=torch.complex128)
+    zero = torch.zeros_like(x)
     normal = lambda v: exact.adjoint(exact(v), v.shape).detach()  # noqa: E731
     lam = float(normal(x).norm() / x.norm()) + 1e-3
     x.requires_grad_()
@@ -508,7 +511,7 @@ def gradients(seed):
     return off, close, says
 
 
-def said(seed):
+def said(seed, draw=draw):
     at, a = draw(seed)
     shapes = {
         k: (

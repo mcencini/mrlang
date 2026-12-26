@@ -1218,6 +1218,7 @@ Data emitFold(OpBuilder &b, Location loc, FoldOp op, Data x, bool adjoint) {
   // and the axes after it, which stay innermost.
   unsigned places = axis + grid, loops = rank + (adjoint ? 0 : 1);
   Value table = adjoint ? op.getFrom() : op.getTo();
+  const bool gaps = adjoint || op.getPartial(); // entries of the table below zero
 
   SmallVector<OpFoldResult> sizes(x.sizes.begin(), x.sizes.end());
   for (unsigned g = 0; g < grid; ++g)
@@ -1261,14 +1262,14 @@ Data emitFold(OpBuilder &b, Location loc, FoldOp op, Data x, bool adjoint) {
             t = nb.create<tensor::ExtractOp>(l, table, entry);
             entry.pop_back();
           }
-          if (adjoint) {
+          if (gaps) {
             Value none = nb.create<arith::ConstantIntOp>(l, 0, 32);
             if (g == 0) {
               auto mark = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, t, none);
               // For ShareReads.cpp: which argument of the kernel has the other table.
               auto to = op.getTo().getDefiningOp<bufferization::ToTensorOp>();
               auto arg = to ? dyn_cast<BlockArgument>(to.getMemref()) : BlockArgument();
-              if (arg) {
+              if (adjoint && arg) {
                 mark->setAttr("mri.fold", nb.getI64IntegerAttr(arg.getArgNumber()));
                 mark->setAttr("mri.grid", nb.getI64IntegerAttr(grid));
               }
@@ -1285,9 +1286,9 @@ Data emitFold(OpBuilder &b, Location loc, FoldOp op, Data x, bool adjoint) {
         for (unsigned d = places; d < rank; ++d)
           at.push_back(nb.create<linalg::IndexOp>(l, adjoint ? d : d + 1));
         Value phase = nb.create<tensor::ExtractOp>(l, op.getPhases(), adjoint ? here : there);
-        // Nothing falls from here: a phase of zero, the same all along a line,
-        // where a choice of the product would be one for every entry.
-        if (adjoint) {
+        // Nothing falls from here, or on here: a phase of zero, the same all along a
+        // line, where a choice of the product would be one for every entry.
+        if (gaps) {
           auto type = cast<ComplexType>(phase.getType());
           Value none = nb.create<arith::ConstantOp>(l, nb.getFloatAttr(type.getElementType(), 0.0));
           Value re = nb.create<complex::ReOp>(l, phase), im = nb.create<complex::ImOp>(l, phase);
