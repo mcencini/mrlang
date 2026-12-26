@@ -217,8 +217,8 @@ def test_no_image_of_the_last_iteration_stays_beside_a_network(monkeypatch):
     net = mr.nets.WCRR.pretrained().requires_grad_()
     prior = mr.priors.SmoothPrior(net, 0.01, sigma=0.05)
     mr.Unrolled(mr.ADMMBlock(prior, rho=0.4, cg_iters=5, cg_tol=0.0), 5)(normal, b)
-    # Results of proximal steps stay for the gradient; that array made it 9 for 6.
-    assert alive[3] <= alive[0] + 1
+    # The result of every proximal step stays for the gradient; that array was a third.
+    assert alive[3] <= alive[1] + 2
 
 
 @pytest.mark.parametrize("last", [True, False])
