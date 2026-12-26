@@ -8,10 +8,16 @@ Images are solved for a few together, so that a solver which goes through the co
 maps a few places at a time brings them once for all of these images
 (``_places.Places.solve``).  There are as many as take the memory of one frame's
 data, which for many coils is several images and for one coil is one.
+
+An operator that is applied to the frames themselves (GRAPPA, slice GRAPPA, ``A.H``)
+multiplies the lines that were not acquired by zero.  Where it can do without them
+(``_lattice.from_lines``) they are neither read from a file nor brought to a card.
 """
 
 from __future__ import annotations
 
+import ctypes
+import itertools
 import mmap
 import os
 from collections.abc import Callable
@@ -20,9 +26,19 @@ from functools import partial
 
 import torch
 
+from . import _lattice
+from ._linop import LinearOperator
+
 #: Part of a card's free memory that the next frame may take, brought while the one at
 #: hand is computed.
 _AHEAD = 1 / 32
+
+#: Bytes of a file read in one go where only some lines of them are kept.
+_PIECE = 4 << 20
+
+#: Frames of a file that a processor reads whole although some lines would do: they
+#: take little memory, and the reading is no longer than the choosing.
+_WHOLE = 16 << 20
 
 #: Images solved for together at most.  Bringing the maps is a fifth of a short
 #: solve (10 iterations), so that eight images leave little to gain.
@@ -69,6 +85,10 @@ def series(
         card is brought the next frame while it computes, where that takes no more
         than a 32nd of its free memory.
 
+    Frames on the full k-space grid are read from a file, or brought to a card, by
+    their acquired lines alone, where ``prepare`` or else ``solve`` is an operator with
+    a regular pattern: the other lines are multiplied by zero there.
+
     The arrays ``prepare`` and ``solve`` are given are used again for later frames: to
     keep one, copy it.
 
@@ -85,14 +105,14 @@ def series(
         ThreadPoolExecutor(1, "mrlang-read") as reader,
         ThreadPoolExecutor(1, "mrlang-write") as writer,
     ):
-        source, back = _Frames(y, device), _Back()
+        asked = solve if prepare is None else prepare
+        source, back = _Frames(y, device, asked), _Back()
         ahead = reader.submit(source.bring, 0)
         held, taken, first, written = [], [], 0, None
         for i in range(count):
             frame, there = ahead.result()
             if i + 1 < count:
                 ahead = reader.submit(source.bring, i + 1)
-            size = frame.numel() * frame.element_size()
             taken.append(frame)
             if there is not None:  # made by the reader's stream
                 there.record_stream(torch.cuda.current_stream(there.device))
@@ -100,7 +120,7 @@ def series(
             elif device is not None:
                 frame = frame.to(device)
             del there
-            held.append(frame if prepare is None else prepare(frame))
+            held.append(frame if prepare is None else source.way(frame)(frame))
             del frame
             if not _shared(held[-1], taken[-1]):
                 source.back(taken.pop())
@@ -109,7 +129,7 @@ def series(
                 if prepare is not None:
                     # An image and its solution.
                     image = 2 * held[0].numel() * held[0].element_size()
-                    together = min(_MOST, max(1, size // max(1, image)))
+                    together = min(_MOST, max(1, source.size // max(1, image)))
             if len(held) < together and i + 1 < count:
                 continue
             stack = held[0][None] if len(held) == 1 else torch.stack(held)
@@ -117,7 +137,7 @@ def series(
                 source.back(*taken)
                 taken.clear()
             held.clear()
-            images = solve(stack)
+            images = (solve if prepare is not None else source.way(stack[0]))(stack)
             if len(images) != len(stack):
                 raise ValueError(
                     f"solve made {tuple(images.shape)} of {tuple(stack.shape)}: an "
@@ -148,14 +168,33 @@ def _shared(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 class _Frames:
     """The frames of ``y`` in host memory.  Arrays that a frame was read into are
-    used again: new memory costs as much time as the reading."""
+    used again: new memory costs as much time as the reading.  ``asked`` is applied to
+    them, and may be satisfied with some lines of each."""
 
-    def __init__(self, y, device=None) -> None:
+    def __init__(self, y, device=None, asked=None) -> None:
         self.y, self.spare, self.lent = y, [], set()
         self.device = None if device is None else torch.device(device)
         self.stream = None
         # A card reads such memory by itself, at twice the speed or more.
         self.pinned = self.device is not None and self.device.type == "cuda"
+        self.size = 0  # of a frame as it was given
+        self.asked, self.few, self.rows = asked, None, None
+        in_file = getattr(y, "_mmap", None) is not None or (
+            isinstance(y, torch.Tensor)
+            and y.device.type == "cpu"
+            and y.untyped_storage().filename is not None
+        )
+        # What lies in memory is not copied to be read by a processor.
+        if isinstance(asked, LinearOperator) and (self.pinned or in_file):
+            there = torch.empty(0, device=self.device or "cpu").device
+            found = _lattice.from_lines(asked, there)
+            if found is not None:
+                self.few, self.rows = found
+
+    def way(self, frame: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+        """What is applied to a frame as it was read."""
+        few = self.few
+        return self.asked if few is None or frame.shape != few.ishape else few
 
     def bring(self, i: int) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Frame ``i``, and its copy on the card, there when this returns; None where
@@ -178,6 +217,9 @@ class _Frames:
         import numpy as np
 
         part = self.y[i]
+        self.size = part.nbytes
+        if (lines := self._lines(part)) is not None:
+            return lines
         if isinstance(part, torch.Tensor):
             if part.device.type != "cpu" or part.untyped_storage().filename is None:
                 return part
@@ -194,6 +236,35 @@ class _Frames:
         target = into.numpy()
         if not (mapped and _read_from_file(part, target)):
             np.copyto(target, part)
+        return into
+
+    def _lines(self, part) -> torch.Tensor | None:
+        """The lines of a frame that ``few`` takes; None where it is read whole."""
+        if self.few is None or tuple(part.shape) != self.asked.ishape:
+            return None
+        if not self.pinned and self.size < _WHOLE:
+            return None
+        if isinstance(part, torch.Tensor):
+            if part.device.type != "cpu" or part.dtype != torch.complex64:
+                return None
+            if part.is_conj() or not part.is_contiguous():
+                return None
+            whole = part
+        else:
+            if part.dtype.str != "<c8" or not part.flags.c_contiguous:
+                return None
+            # Not from_numpy, which warns of an array that cannot be written to.
+            memory = (ctypes.c_char * part.nbytes).from_address(part.ctypes.data)
+            whole = torch.frombuffer(memory, dtype=torch.complex64)
+        n = part.shape[-1]
+        new = partial(
+            torch.empty, self.few.ishape, dtype=torch.complex64, pin_memory=self.pinned
+        )
+        into = self._array(new)
+        whole, few = whole.view(-1, n), into.view(-1, n)
+        pick = _pick if self.pinned else _pick_alone
+        if not _lines_from_file(part, whole, self.rows, few, pick):
+            pick(whole, self.rows, few)
         return into
 
     def _array(self, new: Callable[[], torch.Tensor]) -> torch.Tensor:
@@ -270,29 +341,96 @@ def _place(part) -> int | None:
     return part.ctypes.data - np.frombuffer(held, np.uint8).ctypes.data
 
 
+def _offset(part) -> int | None:
+    """Where ``part`` of a mapped file begins in the file."""
+    begin = _place(part)
+    if begin is None or part.filename is None or not part.nbytes:
+        return None
+    # The mapping begins at a multiple of this (numpy/_core/memmap.py).
+    return begin + part.offset - part.offset % mmap.ALLOCATIONGRANULARITY
+
+
+def _pick(whole, rows, into) -> None:
+    torch.index_select(whole, 0, rows, out=into)
+
+
+def _pick_alone(whole, rows, into) -> None:
+    """The same by one thread, the others being at work on the frame before."""
+    import numpy as np
+
+    np.take(whole.numpy(), rows.numpy(), 0, out=into.numpy(), mode="clip")
+
+
+def _lines_from_file(part, whole, rows, into, pick) -> bool:
+    """``into = whole[rows]``, ``whole`` being ``part`` of a mapped file as a tensor.
+    What the system has of the file is taken through the mapping, 13 ms of a frame of
+    32 x 432 x 496 and 12 coils.  The rest is read whole, a piece at a time (230 ms):
+    a disk asked for the lines page by page takes twice as long."""
+    begin = _offset(part)
+    if begin is None:
+        return False
+    line = whole.shape[1] * whole.element_size()
+    piece = max(1, _PIECE // line)
+    edges = torch.arange(0, len(whole) + piece, piece)
+    ends = torch.searchsorted(rows, edges).tolist()
+    space = None
+    with open(part.filename, "rb", buffering=0) as f:
+        for k, (i, j) in enumerate(itertools.pairwise(ends)):
+            if i == j:
+                continue
+            first, count = k * piece, min(piece, len(whole) - k * piece)
+            at = begin + first * line
+            if _at_hand(f, at, count * line):
+                held = whole[first : first + count]
+            else:
+                if space is None:
+                    space = whole.new_empty((piece, whole.shape[1]))
+                held = space[:count]
+                _read(f, at, memoryview(held.numpy()).cast("B"))
+            pick(held, rows[i:j] - first, into[i:j])
+    _forget(part)
+    return True
+
+
+def _at_hand(f, begin: int, size: int) -> bool:
+    """Whether the system has this piece of a file in memory, by its ends and three
+    places between them."""
+    if not hasattr(os, "RWF_NOWAIT"):
+        return False
+    byte = [bytearray(1)]
+    try:
+        return all(
+            os.preadv(f.fileno(), byte, begin + (size - 1) * k // 4, os.RWF_NOWAIT) == 1
+            for k in range(5)
+        )
+    except OSError:  # it would wait for the disk, or cannot tell
+        return False
+
+
+def _read(f, begin: int, into: memoryview) -> None:
+    f.seek(begin)
+    done = 0
+    while done < len(into):
+        got = f.readinto(into[done:])
+        if not got:
+            raise OSError(f"{f.name} ends before its frame does")
+        done += got
+
+
 def _read_from_file(part, target) -> bool:
     """``part`` of a mapped file by reading the file, not through the mapping, whose
     pages come one by one and count as this program's memory: 156 ms a frame for 277
     with GRAPPA at 40 x 270 x 310, 38 for 44 with a solve at 4 x 240 x 240."""
-    begin = _place(part)
-    if begin is None or part.filename is None or not part.nbytes:
+    begin = _offset(part)
+    if begin is None:
         return False
-    # The mapping begins at a multiple of this (numpy/_core/memmap.py).
-    begin += part.offset - part.offset % mmap.ALLOCATIONGRANULARITY
-    into = memoryview(target).cast("B")
     with open(part.filename, "rb", buffering=0) as f:
-        f.seek(begin)
-        done = 0
-        while done < len(into):
-            got = f.readinto(into[done:])
-            if not got:
-                raise OSError(f"{part.filename} ends before its frame does")
-            done += got
+        _read(f, begin, memoryview(target).cast("B"))
     return True
 
 
 def _forget(part) -> None:
-    """Pages of a mapped file that were written count as this program's memory until
+    """Pages of a mapped file that were used count as this program's memory until
     the system wants them back.  They stay in its file cache."""
     begin, page = _place(part), mmap.PAGESIZE
     if begin is None or not hasattr(mmap, "MADV_DONTNEED"):

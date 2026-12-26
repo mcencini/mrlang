@@ -174,3 +174,92 @@ def test_a_card_is_brought_the_next_frame_while_it_computes(
     )
     assert out.device.type == "cpu"
     assert float((out - want).norm() / want.norm()) < 1e-6
+
+
+def _on_the_grid(way):
+    """An operator from k-space on the whole grid, and frames for it."""
+    g = torch.Generator().manual_seed(9)
+    shape = (4, 24, 20)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+    k = torch.randn(3, 4, *shape, dtype=torch.complex64, generator=g)
+    mask = torch.zeros(shape)
+    if way == "slice grappa":
+        mask, k = torch.zeros(24, 20), k[:, :, 0]
+        mask[1::2] = 1
+        phase = torch.exp(1j * torch.arange(4)[:, None] * torch.arange(24) * torch.pi)
+        single = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+        S = mr.SliceGrappa(single, phase, mask, (3, 3))
+        C = mr.Coils(maps, shape)
+        return C.H @ mr.FFT(S.oshape, axes=(2, 3)).H @ S, k
+    for z in range(4):
+        mask[z, 2 * (z % 2) :: 4] = 1
+    if way == "a pattern without a rule":
+        mask = (torch.rand(4, 24, 1, generator=g) < 0.4).float()
+    if way == "sense" or "rule" in way:
+        return mr.Sense(maps, mask=mask[:, :, :1]).H, k
+    G = mr.Grappa(k[0], mask, (3, 5, 3))
+    return mr.Coils(maps, shape).H @ mr.FFT(k[0].shape, axes=(1, 2, 3)).H @ G, k
+
+
+def _lines_read(monkeypatch):
+    from mrlang import _files
+
+    shapes, read = [], _files._Frames.read
+    monkeypatch.setattr(_files, "_WHOLE", 0)
+
+    def watched(self, i):
+        shapes.append(tuple((frame := read(self, i)).shape))
+        return frame
+
+    monkeypatch.setattr(_files._Frames, "read", watched)
+    return shapes
+
+
+WAYS = "grappa", "slice grappa", "sense", "a pattern without a rule"
+
+
+@pytest.mark.parametrize("at_hand", [True, False])
+@pytest.mark.parametrize("source", ["npy", "mapped tensor", "tensor", "order"])
+@pytest.mark.parametrize("way", WAYS)
+def test_only_the_acquired_lines_are_read(way, source, at_hand, tmp_path, monkeypatch):
+    """Where the pattern allows it, whatever the other lines have; otherwise whole."""
+    from mrlang import _files
+
+    shapes = _lines_read(monkeypatch)
+    monkeypatch.setattr(_files, "_PIECE", 5000)
+    monkeypatch.setattr(_files, "_at_hand", lambda *_: at_hand)
+    A, k = _on_the_grid(way)
+    want = torch.stack([A(v) for v in k])
+    given = k
+    if source == "mapped tensor":
+        name = str(tmp_path / "k.bin")
+        given = torch.from_file(name, True, k.numel(), dtype=k.dtype).view(k.shape)
+        given.copy_(k)
+    elif source != "tensor":
+        np.save(
+            tmp_path / "k.npy", np.asarray(k, order="F" if source == "order" else "C")
+        )
+        given = np.load(tmp_path / "k.npy", mmap_mode="r")
+    for how in ({}, {"prepare": A, "together": 2}):
+        got = mr.series(A if not how else lambda b: b, given, **how)
+        assert float((got - want).norm() / want.norm()) < 1e-6
+    some = "rule" not in way and source in ("npy", "mapped tensor")
+    assert len(shapes) == 6
+    assert all((shape != tuple(k[0].shape)) == some for shape in shapes)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("source", ["tensor", "array", "npy"])
+@pytest.mark.parametrize("way", WAYS)
+def test_only_the_acquired_lines_go_to_a_card(way, source, tmp_path, monkeypatch):
+    shapes = _lines_read(monkeypatch)
+    A, k = _on_the_grid(way)
+    want = torch.stack([A(v) for v in k])
+    given = k if source == "tensor" else k.numpy()
+    if source == "npy":
+        np.save(tmp_path / "k.npy", k.numpy())
+        given = np.load(tmp_path / "k.npy", mmap_mode="r")
+    got = mr.series(A.to("cuda"), given, device="cuda")
+    assert float((got - want).norm() / want.norm()) < 1e-6
+    some = "rule" not in way
+    assert all((shape != tuple(k[0].shape)) == some for shape in shapes)
