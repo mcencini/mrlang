@@ -7,7 +7,7 @@ import torch
 from mrlang import _layout, _runtime
 from mrlang._apply import _memref, form
 from mrlang._coils import CoilKernels, kernels_to_maps
-from mrlang._linop import FFT, _Compose, resolved
+from mrlang._linop import FFT, Spread, _Compose, resolved
 from mrlang._shape import Permute, Reshape
 from test_columns_on_host import KEEP, WAYS, _rel, cplx, lines
 from test_frontend import _host_line_kernel
@@ -222,6 +222,21 @@ def test_contrasts_with_a_temporal_basis(kernels_there):
     assert C.weights.shape == (4, 1, 1, 12, 20)
     y = series_by_hand(made, maps[:, None, None], x)
     assert _rel(y.reshape(x.shape), A.H(A(x))) < 1e-6
+
+
+def test_contrasts_go_together_where_whole_lines_are_sampled(monkeypatch):
+    basis = (torch.linalg.qr(torch.randn(9, 3))[0].T.contiguous(), None)
+    monkeypatch.setattr(_layout, "takes_with_basis", lambda *a: True)
+    monkeypatch.setattr(Spread, "LEAST", 0)  # as if they were large
+    alone = torch.rand(9, 5, 12, 20) < 0.5
+    maps, whole = cplx(4, 12, 20), alone[..., :1].expand(alone.shape)
+    together = []
+    for mask in (whole[..., :1], whole.contiguous(), alone):
+        A = mr.Sense(maps, mask=mask.float(), basis=basis)
+        together.append(any(isinstance(f, mr.Coils) for f in A.N._factors()))
+        x = cplx(*A.ishape, seed=1)
+        assert _rel(A.N(x), A.H(A(x))) < 1e-6
+    assert together == [True, True, False]
 
 
 def test_slices_with_a_temporal_basis(kernels_there):

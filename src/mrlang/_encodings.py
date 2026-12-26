@@ -485,8 +485,28 @@ def _items_together(maps, count: int, rank: int, spatial, traj: bool) -> bool:
     return together(maps.shape[0], count, rank, spatial, traj, maps.device)
 
 
+def _coefficients_together(maps, count: int, rank: int, spatial, mask) -> bool:
+    """Whether the normal operator of items (contrasts) in the coefficients of a
+    temporal basis is one kernel, whose maps are written out for every item and
+    coefficient: where they are few enough to be kept so, or where whole lines are
+    sampled, whose kernel reads one set (``_layout.series``).  Else an operator each.
+    8 contrasts of 256^2, 4 coefficients, 8 coils, points at random, 4 cores: 264 ms
+    together, the maps written out for every coil anew, and 28 one by one."""
+    if _ITEMS_TOGETHER is not None:
+        return _ITEMS_TOGETHER
+    from . import _layout
+    from ._linop import Spread
+
+    image, coils = (rank, count, *spatial), maps.shape[0]
+    if maps.element_size() * coils * math.prod(image) < Spread.LEAST:
+        return True
+    return _layout.takes_with_basis(coils, image, maps.device) and (
+        mask.shape[-1] == 1 or _layout._same(mask, mask.dim() - 1)
+    )
+
+
 def _over_axes(
-    maps, image_shape, mask, traj, weights, bases, storage, positions, nufft
+    maps, image_shape, mask, traj, weights, bases, storage, positions, nufft, each=False
 ):  # noqa: E501
     """``Sense`` over several extra axes: see ``basis`` there.
 
@@ -536,6 +556,7 @@ def _over_axes(
         mask is not None
         and kept
         and items
+        and not each
         and not isinstance(maps, _coils.KernelMaps)  # one axis before the grid
         and _items_together(maps, count, B.shape[0], spatial, False)
     ):
@@ -560,10 +581,17 @@ def _over_axes(
             back[j] = 1 + place
         out = (0, *back, *range(n + 1, len(laid)))
         whole = Permute(laid, out) @ Reshape(laid, E.oshape) @ E
+
         # What is done to the samples after the mask only moves them, so the
         # normal is the inner one, mask and basis collapsed, between the
         # two layouts of the image.
-        whole._make_normal = lambda: lay.H @ inner.N @ lay
+        def normal():
+            if _coefficients_together(maps, count, B.shape[0], spatial, mask):
+                return lay.H @ inner.N @ lay
+            given = maps, image_shape, mask, traj, weights, bases, storage, positions
+            return _over_axes(*given, nufft, each=True).N
+
+        whole._make_normal = normal
         return whole
     if (
         mask is not None

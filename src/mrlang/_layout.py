@@ -506,13 +506,12 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
     if matrix is None and len(C.ishape) != 3:
         return None
     lines = C.ishape[-2]
-    pays = _cost.columned if matrix is None else _cost.columned_with_basis
-    if not card and not pays(C.oshape[0], C.ishape):
-        return None  # images a core's cache holds: 30 x 192^2, 8 coils 12.7 ms for 11.3
     if card and not _runtime.transforms(lines):
         return None
     if matrix is not None:
         return _with_basis(C, F, matrix, device)
+    if not card and not _cost.columned(C.oshape[0], C.ishape):
+        return None  # images a core's cache holds: 30 x 192^2, 8 coils 12.7 ms for 11.3
     if 1 not in C._ones and _elsewhere(as_given(C), device):
         return None
     w = _along_lines(between, C.ishape[:2])
@@ -531,11 +530,11 @@ def _with_basis(C: Coils, F: FFT, K: Mix, device) -> LinearOperator | None:
     """`series` with the matrix ``K`` across coefficients: always of
     ``(coefficients, images, y, x)``, also where there is one image."""
     rank, *images, lines, nx = C.ishape
-    if device.type == "cuda" and not _runtime.series_fits(lines, rank):
+    image = (rank, *(images or [1]), lines, nx)
+    if not takes_with_basis(C.oshape[0], image, device):
         return None
     if K.places is not None or getattr(K, "pairs", 0):
         return None
-    image = (rank, *(images or [1]), lines, nx)
     if type(C) is _coils.CoilKernels:
         D = _Kept(C, image)
     else:
@@ -566,6 +565,18 @@ def _with_basis(C: Coils, F: FFT, K: Mix, device) -> LinearOperator | None:
         made = R.H @ made @ R
     made._in_lines = made._whole = True
     return made
+
+
+def takes_with_basis(coils: int, image, device) -> bool:
+    """Whether `series` takes ``image``, (coefficients, images, y, x), here if its
+    pattern is alike along the readout."""
+    if len(image) != 4:
+        return False
+    if device.type == "cuda":
+        lines, rank = image[2], image[0]
+        return _runtime.lines() is not None and _runtime.series_fits(lines, rank)
+    there = device.type == "cpu" and _runtime.cpu_lines() is not None
+    return there and _cost.columned_with_basis(coils, image)
 
 
 def _elsewhere(maps: torch.Tensor, device) -> bool:
