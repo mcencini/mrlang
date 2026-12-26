@@ -12,11 +12,12 @@
 # for all of it.  The runner holds no lock itself.
 #
 # Each script runs in a folder of its own, DIR/done/NAME, with its text and log.txt, and is
-# stopped after MINUTES (5 for a short one, 120 for a long one).  A runner waits while a
-# program of somebody else computes on the card; IGNORED are known ones that do not count.
+# stopped after MINUTES (5 for a short one, 120 for a long one) and WAITS more, for the time
+# it waits for the lock.  A runner waits while a program of somebody else computes on the
+# card; IGNORED are known ones that do not count, and those of the same account never do.
 set -u
 ROOT=$(realpath -m "$1") WHAT=${2:-list}
-IGNORED=${IGNORED:-llama-server}
+IGNORED=${IGNORED:-llama-server} WAITS=${WAITS:-30}
 export PYTHONFAULTHANDLER=1
 mkdir -p "$ROOT"/{short,long,running,done,new}
 
@@ -37,7 +38,7 @@ add)
   minutes=${minutes:-$most}
   if [ "$kind" = short ] && [ "$minutes" -gt 5 ]; then echo "over 5 minutes is long"; exit 2; fi
   [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || { echo "a name of letters, digits, . _ -"; exit 2; }
-  if [ -e "$ROOT/done/$name" ] || compgen -G "$ROOT/*/*@$name@*.sh" >/dev/null; then
+  if [ -e "$ROOT/done/$name" ] || compgen -G "$ROOT/*/*@$name@*.sh*" >/dev/null; then
     echo "$name is there already"; exit 2
   fi
   bash -n "$script" || exit 2
@@ -48,7 +49,7 @@ add)
 list)
   for at in running short long; do
     echo "$at:"
-    find "$ROOT/$at" -name '*.sh' -printf '%f\n' | sort | sed 's/^[0-9]*@\(.*\)@\([0-9]*\)\.sh$/  \1 (at most \2 min)/'
+    find "$ROOT/$at" -name '*.sh*' -printf '%f\n' | sort | sed 's/^[0-9]*@\(.*\)@\([0-9]*\)\.sh.*$/  \1 (at most \2 min)/'
   done
   echo "done:"
   tail -n 10 "$ROOT/done.txt" 2>/dev/null | sed 's/^/  /'
@@ -62,6 +63,8 @@ run)
   exec 9>"$ROOT/$kind.runner"
   flock -n 9 || { echo "a $kind runner is there already"; exit 1; }
   prlimit --core=1:1 --pid $$ 2>/dev/null
+  [ -f "$ROOT/../env.sh" ] && . "$ROOT/../env.sh"
+  rm -f "$ROOT"/running/*-"$kind" # of a runner that is gone
   while :; do
     next=$(find "$ROOT/$kind" -name '*.sh' -printf '%f\n' | sort | head -n 1)
     if [ -z "$next" ] || [ -n "$(foreign)" ]; then sleep "${PAUSE:-10}"; continue; fi
@@ -70,14 +73,14 @@ run)
     folder=$ROOT/done/$name began=$SECONDS
     mkdir -p "$folder"
     mv "$ROOT/running/$next" "$folder/script.sh"
-    touch "$ROOT/running/$next"
+    touch "$ROOT/running/$next-$kind"
     # Its own group of processes: all of it stops with it.  Not the runner's lock file.
-    (cd "$folder" && timeout -k 30 "${minutes}m" bash script.sh) >"$folder/log.txt" 2>&1 9>&- </dev/null
+    (cd "$folder" && timeout -k 30 "$((minutes + WAITS))m" bash script.sh) >"$folder/log.txt" 2>&1 9>&- </dev/null
     code=$?
-    [ $code = 124 ] && why=" (stopped, over $minutes min)" || why=
+    [ $code = 124 ] && why=" (stopped, over $minutes + $WAITS min)" || why=
     echo "$code" >"$folder/exit"
     echo "$(date '+%F %T') $name: exit $code$why, $((SECONDS - began)) s" >>"$ROOT/done.txt"
-    rm -f "$ROOT/running/$next"
+    rm -f "$ROOT/running/$next-$kind"
   done
   ;;
 *) echo "add, list, drop or run"; exit 2 ;;
