@@ -834,6 +834,34 @@ the process at its peak, before and after:
 network adds to what is held fell from 1934 to 1640 MiB.) What is left of the network at 256^3: 2.3 s of
 convolutions, 0.8 s of norms, 0.8 s of sums, joins and casts. Patches 32 at a time gain nothing more.
 
+### What a network's gradient holds
+
+Each of these needs nothing from the user, and holds for any network:
+
+- **An image waits for its gradient as the network reads it**, real and imaginary parts in
+  bfloat16 (`_Job._rough`): half as much in host memory, on the way back and on the card. The
+  gradient is taken at the same numbers.
+- **The gradient by the image is written over the one it is made from**, a pass of patches at a
+  time, where patches do not overlap, only mrlang's own code sees the array
+  (`_autograd.unseen`), and nobody else holds it (`_tape.alone`). One image less.
+- **One sum of the weights' gradients** goes from call to call in any backward pass. It did
+  only with `memory=`; PyTorch holds a sum and a term.
+- **Patches together** are counted with what they take of the card, a third more than their
+  arrays (`_TAKEN`), and what the solves' kernels keep as work space goes before patches do.
+
+A40, 256^3, what the network's gradient takes of the card beside what is there before the step,
+MiB, and the step, s:
+
+| 8 GB | before | now |
+| --- | --- | --- |
+| U-Net | 3090, 9.9 | 1990, 9.9 |
+| radial U-Net | 3145, 27.7 | 2072, 27.7 |
+| DRUNet | 4105, 77.1 | 3353, 74.3 |
+
+The process with DRUNet has 6655 MiB at its peak, 19 % of the card free (it was 7407, 10 %), and
+takes as long as on the whole card. In the other two the solves have the peak: 6220 for the
+U-Net.
+
 ## Inside `torch.compile`
 
 It is never needed: it wants a C++ compiler on the user's machine for a CPU. Where it is
