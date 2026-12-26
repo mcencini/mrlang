@@ -12,7 +12,6 @@ from mrlang._linop import Pad, keep_runs, run_places
 from test_columns_on_host import WAYS
 from test_frontend import _against_the_plain_way, _host_line_kernel
 
-
 COMPILER = pathlib.Path(__file__).parents[2] / "build/compiler/mrlang-opt"
 
 
