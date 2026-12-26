@@ -99,7 +99,7 @@ def passes(r: dict) -> tuple[list, int]:
     if r["variant"] == "plain-each":
         times, r["frames"] = r["frames"], 1
     times *= 2 ** r.get("splits", 0)
-    if len(r["shape"]) == 3:
+    if len(r["shape"]) == 3 and (r["case"], r["variant"]) != ("readouts", "lines"):
         # A coil at a time, unless said.
         some = r.get("slab", 1)
         times, r["coils"] = times * math.ceil(r["coils"] / some), some
@@ -107,7 +107,9 @@ def passes(r: dict) -> tuple[list, int]:
         times, r["coils"] = times * math.ceil(r["coils"] / r["slab"]), r["slab"]
     op = cost_cases.made(r)
     name = r["variant"].partition("-")[0]
-    return getattr(_counts, name)(op), times
+    # Without the card's processors: of kernels that kept no plane in its cache.
+    more = (r.get("processors", 0),) if name == "lines" else ()
+    return getattr(_counts, name)(op, *more), times
 
 
 def group(r: dict) -> tuple:

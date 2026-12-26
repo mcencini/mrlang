@@ -13,7 +13,7 @@ import math
 import pathlib
 
 import torch
-from mrlang import _choices, _lattice
+from mrlang import _choices, _lattice, _layout
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
 from mrlang._rewrite import folded
 from patterns import lattice
@@ -120,6 +120,14 @@ def made(r: dict):
         shape = (c, *n)
         S = Sampling(_of(n, real), shape)
         return _around([Coils(_of(shape), n), transform(shape, axes)], [S, S.H])
+    if case == "readouts":
+        # Alike along the last axis, whose transform cancels but in the library's.
+        shape = (c, *n)
+        if r["variant"] == "plain":
+            S = Sampling(_of(n, real), shape)
+            return _around([Coils(_of(shape), n), transform(shape, axes)], [S, S.H])
+        first = [Coils(_of(shape), n), transform(shape, (-3, -2))]
+        return _around(first, [_layout._Lines(_of((*n[:2], 1), real), shape)])
     if case == "regular":  # large EPI, by bench_epi.py: whole transforms or short
         shape = (c, *n)
         S = Sampling(lattice(n, *r["every"], r["pf"])[..., None].float(), shape)

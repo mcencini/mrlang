@@ -37,6 +37,7 @@ import time
 
 CASES = (
     "cartesian",
+    "readouts",
     "subspace",
     "cine",
     "wave",
@@ -199,7 +200,7 @@ def ways(spec: dict, device: str) -> list[dict]:
     else:
         found = [{"variant": "plain"}, {"variant": "lines"}]
         if device == "cuda":
-            found += [{"variant": "callbacks"}]
+            found += [{"variant": "callbacks"}] if case != "readouts" else []
     if case == "cine":
         found.append({"variant": "plain-each"})
     return found
@@ -235,6 +236,8 @@ def timed(spec: dict, device: str) -> dict:
     basis = torch.randn(rank, frames, generator=g).to(device)
     if case == "cartesian":
         E = mr.Sense(maps, mask=pattern(*n).to(device))
+    elif case == "readouts":  # whole ones, along the last axis
+        E = mr.Sense(maps, mask=pattern(*n[:2], 1).expand(n).contiguous().to(device))
     elif case == "subspace":
         where = (*n[:2], 1) if len(n) == 3 else n
         mask = pattern(frames, *where).expand(frames, *n).contiguous()
@@ -318,6 +321,8 @@ def timed(spec: dict, device: str) -> dict:
         "peak_MiB": round(peak),
         "calls": calls,
     }
+    if spec["variant"].startswith("lines") and device == "cuda":
+        out["processors"] = torch.cuda.get_device_properties(0).multi_processor_count
     if spec["variant"] == "default":
         out["took"] = next(
             (v.strip() for v in N.plan().split("\n") if "normal:" in v), "sets"

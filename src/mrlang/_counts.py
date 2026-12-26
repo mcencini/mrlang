@@ -91,6 +91,8 @@ def _described(f, seen: list) -> tuple:
             seen.append(weights)
         of = at[0] + 1 if at else len(seen)
         item, held = weights.element_size(), tuple(weights.shape)
+        if getattr(g, "pairs", False):  # complex numbers as two halves
+            item, held = 2 * item, held[:-1]
     table = (0, 0) if places is None else (places.numel(), places.element_size())
     if getattr(g, "runs", False):  # nothing to read beside the entries
         table = (places[..., 0].numel() * g.ishape[-1], 0)

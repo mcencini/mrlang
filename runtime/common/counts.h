@@ -479,11 +479,53 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
   return p;
 }
 
+/// The same for a volume whose pattern is alike along its last axis, the readout, if that is
+/// how it runs (runtime/cuda/lines/columns.cuh, `columned_ahead`): a few places at a time,
+/// image and maps, are turned in front of their planes, taken through the cache, and the
+/// result is turned back.
+inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &lines,
+                               int64_t processors) {
+  const Factor &maps = op.factors.front();
+  if (processors <= 0 || op.spatial != 3 || lines.size() != 3 || maps.kind != Kind::Maps ||
+      op.factors.back().kind != Kind::Maps || op.image().size() != 3)
+    return {};
+  double beside = 0; // the weights'
+  for (const Link &s : op.chain) {
+    if (s.pads || (s.transform && s.axes != std::vector<int>{-3, -2}))
+      return {};
+    beside += s.all ? s.beside : 0;
+  }
+  for (const Factor &f : op.factors)
+    if (f.kind == Kind::Matrix)
+      return {};
+  const Shape &image = op.image();
+  const int64_t n0 = image[0], n1 = image[1], nx = image[2], coils = op.long_shape().front();
+  const planes::Slices s{size_t(n0), size_t(n1), size_t(n0), size_t(n1), 1, size_t(nx)};
+  const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
+  if (!a)
+    return {};
+  const double points = double(n0 * n1 * nx), read = double(coils * maps.item) * points;
+  const int64_t size = planes::ahead(nx, a.slices, coils * maps.item + 2 * COMPLEX);
+  const int64_t times = (nx + size - 1) / size;
+  const int64_t rounds = times * ((size + a.slices - 1) / a.slices);
+  Pass turns, p;
+  turns.moved = 4 * COMPLEX * points + 2 * read;
+  turns.flight = turns.moved;
+  turns.calls = 3 * times;
+  p.meanwhile = true;
+  p.moved = 2 * COMPLEX * points + read + beside;
+  p.calls = 2 * rounds * coils;
+  p.work = double(rounds * coils) * a.each * double(processors) / IN_PLANES * (a.pairs ? 2 : 1);
+  return {turns, p};
+}
+
 /// The passes of the line kernel on a card with so many processors.
 inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
   std::vector<Pass> passes = lines(op);
   if (const auto one = plane(op, passes, processors))
     return {*one};
+  if (auto two = ahead(op, passes, processors); !two.empty())
+    return two;
   return passes;
 }
 

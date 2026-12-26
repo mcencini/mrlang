@@ -183,6 +183,14 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
   return on(8, 1);
 }
 
+/// Places of a readout of `nx` that are turned in front of their planes at a time
+/// (columns.cuh): as many rounds of slices as one coil's volume has room for, `each` bytes
+/// a point of a plane.
+constexpr size_t ahead(size_t nx, size_t slices, size_t each) {
+  const size_t rounds = 8 * nx / each / slices;
+  return std::min(nx, std::max<size_t>(1, rounds) * slices);
+}
+
 } // namespace mrlang::planes
 
 #endif
