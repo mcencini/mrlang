@@ -95,3 +95,26 @@ def test_more_maps_than_there_are_kernels_for(monkeypatch):
     monkeypatch.delenv("MRLANG_JIT", raising=False)
     s, w = made("complex", 7, 2)
     assert not Between(s, w, cplx(1, *GRID)).served()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "kind, maps",
+    [(k, n) for k in KINDS[:3] for n in (1, 3, 6)]
+    + [("decay", 3), ("echoes", 4), ("echoes", 5)],
+)
+def test_what_images_say_of_a_voxels_maps_together(kind, maps, device):
+    images = 9
+    s, w = made(kind, maps, images, device=device)
+    between = Between(s, w, cplx(1, *GRID, device=device))
+    if between.kernel(False, 0) is None:
+        pytest.skip("models without these kernels")
+    density = torch.rand(images, generator=torch.manual_seed(8), device="cpu")
+    signals, full = written_out(s, w, images)
+    seen = density.to(device).to(full.dtype)
+    each = torch.einsum("t,ti...,tj...->ij...", seen, full.conj(), full).real
+    want = [each[i, j] for i in range(maps) for j in range(i + 1)]
+    want += [torch.einsum("t,t...->...", seen.real, signals.abs().square())]
+    want = torch.stack(want).flatten(1)
+    got = between.coupled(density.tolist())
+    assert float((got - want).norm() / want.norm()) < 2e-6

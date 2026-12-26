@@ -373,19 +373,50 @@ CPU, with as many planes together as a card takes: 2270 to 750 MiB with planes o
 two runs alike): 19.6 s and 3754 MiB in all, before 19.6 s and 5182.  256^3 with 8 GB is
 as before, 37.1 s and 6808 MiB, in six of seven runs; one had an image less, unexplained.
 
-On a card more planes a pass have less to do at their ends. A40, 256^3, 6985dee, before
-the change above, ms / MiB beside what was there:
+The kernels of a card were a quarter as fast as the arithmetic they do.  What they waited
+for was the memory: a thread went along x, so the 32 threads that run in step read lines
+of voxels far apart.  Now they stand side by side along x and read whole cache lines, each
+makes a few rows of voxels from the same neighbours, and the filters are in the card's
+constant memory (`k_filter3` in runtime/cuda/potential.cuh).  Constant memory alone gained
+2 %, and storing the channels in another order nothing.  The gradient of the weights takes
+eight voxels at a time.  A40, 16 planes of 256^2, one orientation: all six filters 2.8 to
+1.7 ms, the weights' gradients 2.8 to 1.2.
+
+The linear solve in the gradient filtered its image, the same one, in every step.  Of it the
+second derivative needs only whether each of the potential's two parts is still curved: 32
+bits for the 16 channels of a voxel.  The first step notes them (`_Curved` in `_wcrr.py`),
+for as many of the four orientations as fit half of what is to spare beside the whole
+headroom, 256 MiB each at 256^3 with 4 coefficients.  All four in 8 GB took 1.3 s less than
+the two that fit there now, but the peak of the step was 300 MiB higher.
+
+More planes a pass have less to do at their ends.  A40, 256^3 and 32x464x464, one image,
+everything noted, ms / MiB beside what was there:
 
 | planes | gradient | curvature times an image | gradient of the weights |
 |---|---|---|---|
-| 4 | 270 / 143 | 414 / 211 | 1154 / 142 |
-| 8 | 217 / 171 | 345 / 270 | 965 / 230 |
-| 16 | 194 / 235 | 312 / 388 | 866 / 408 |
-| 32 | 182 / 361 | 291 / 618 | 805 / 760 |
+| 256^2: 4 | 209 / 143 | 209 / 156 | 667 / 304 |
+| 10 | 162 / 185 | 163 / 205 | 581 / 397 |
+| 16 | 141 / 235 | 144 / 260 | 525 / 685 |
+| 32 | 123 / 361 | 128 / 402 | 495 / 1198 |
+| 464^2: 2 | 105 / 414 | 103 / 462 | 292 / 739 |
+| 4 | 88 / 463 | 84 / 516 | 262 / 947 |
+| 8 | 78 / 560 | 74 / 625 | 251 / 1367 |
 
 So a card takes as many as fit the 256 MiB that need no asking (`planes` in
-runtime/common/patches.h): 23 for a gradient at 256^2, 10 for a curvature, and as before 2
-at 432x496, where what waits between the parts is as much already.
+runtime/common/patches.h), 23 for a gradient at 256^2, and never fewer than 4 unless its
+budget asks for that.
+
+A training step on the A40 (rank 4, 4 iterations, s / our peak in MiB):
+
+| | before | 9982d891 |
+|---|---|---|
+| 256^3 with 8 GB | 36.7 / 6820 | 25.4 / 6820 |
+| 256^3, whole card | | 23.1 / 7384 |
+| 32x432x496, whole card | 19.6 / 3754 | 11.8 / 4479 |
+| 32x432x496 with 8 GB | | 11.8 / 4483 |
+
+At 256^3 in 8 GB 9.8 s of the 25.4 are the linear solves, 8.0 the gradient of the weights,
+2.6 the minimizations and 4.7 the solves with the encoding.
 
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
@@ -698,7 +729,7 @@ only, with what is set up once):
 | unrolled, DRUNet | out of memory | | 222.3 | 7266 | 98.7 | 7830 |
 | deep equilibrium, WCRR | out of memory | | 67.9 | 7710 | 38.9 | 6624 |
 
-Now: WCRR unrolled 36.3 s / 6808 MiB (8efbc4c), DRUNet unrolled 82.6 s / 6944 MiB
+Now: WCRR unrolled 25.4 s / 6820 MiB (9982d891), DRUNet unrolled 82.6 s / 6944 MiB
 (98a9dd54).
 
 DRUNet spent 178 s of its 222 in the denoiser's gradient, one patch at a time; several go

@@ -120,6 +120,10 @@ comparison, `_lattice`'s regular pattern, `_layout._same`), handed to the rules
 as attributes; and making weights (energy, gram, transfer function), which is
 arithmetic on torch tensors the rules name and the run time carries out.
 
+**Open: the Newton steps of `mr.Voxelwise`** (`IRGNMBlock._split`), some ten lines around
+ADMM, which runs in C++. In C++ they would need more Python for set-up than they are, as
+long as the model's derivative comes from a callback. Look again once it does not.
+
 ## The handmade kernels
 
 Building blocks stay libraries: cuFFT, cuFFTDx, oneMKL, DUCC0, FINUFFT, cuFINUFFT.

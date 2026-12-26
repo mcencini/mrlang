@@ -68,6 +68,22 @@ def test_another_image_is_said(capsys):
     assert code == 0 and "differs by 2.0e-02" in text
 
 
+def test_a_result_without_reference_is_held_to_the_last(capsys):
+    none = {"error": None}
+    code, text = said(capsys, none, **none, sketch=[3.0, 4.01])
+    assert code == 0 and "Nothing got worse" in text
+    for sketch in ([3.0, 4.1], [3.0, float("nan")]):
+        code, text = said(capsys, none, **none, sketch=sketch)
+        assert code == 1 and "another result  a: the result differs" in text
+
+
+@pytest.mark.parametrize("error, sketch", [(1.0, [3.0, 4.0]), (None, [30.0, 4.0])])
+def test_a_wrong_result_is_never_better(capsys, error, sketch):
+    now = {"error": error, "sketch": sketch, "ms": 1.0, "peak_mib": 10.0}
+    code, text = said(capsys, {"error": error and 1e-3}, **now)
+    assert code == 1 and "Better" not in text
+
+
 def test_sketches_are_as_far_apart_as_images():
     x = torch.randn(3, 50, 70, dtype=torch.complex64)
     for off in (1e-2, 1e-5):

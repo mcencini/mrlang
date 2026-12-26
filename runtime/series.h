@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "common/complex.h"
 
@@ -199,5 +200,124 @@ template <class W> struct Signal {
         last(p.gather & AMPLITUDE ? w + (p.maps - 1) * p.voxels : nullptr) {}
   MRLANG_HD cx operator[](int64_t i) const { return last ? value(last[i]) * s[i] : s[i]; }
 };
+
+/// What a Gauss-Newton system couples within a voxel (mr.Voxelwise): the real, symmetric
+/// matrix of P unknowns there, as the volumes of its lower triangle, row by row.
+struct Within {
+  const Half *factor;   // what `factor` made, for `within`
+  const float *rss;     // (voxels): of the coil maps, or null for one
+  const cx *scale;      // (voxels): the amplitude, whose phase the complex maps are seen from
+  int64_t voxels, pages; // pages: the maps and what is behind them
+  float shift;          // added to the diagonal
+  float other;          // what the pages behind the maps are divided by
+  int32_t count, reals; // P, and how many of them, the last, are real and times |scale|
+  int32_t maps, order[8]; // the map of each unknown
+  int32_t at[24]; // of the matrix's lower triangle, for `factor`: which volume it is
+  float apart[8]; // what a map that is not in `order` is divided by, or zero
+};
+constexpr int MOST = 6; // unknowns that these are compiled for
+
+MRLANG_HD constexpr int lower(int i, int j) { return i * (i + 1) / 2 + j; }
+
+MRLANG_HD Half half(float f) { // to the nearest, ties to even
+  uint32_t bits;
+#ifdef __CUDACC__
+  memcpy(&bits, &f, 4);
+#else
+  std::memcpy(&bits, &f, 4);
+#endif
+  return {uint16_t((bits + 0x7fff + (bits >> 16 & 1)) >> 16)};
+}
+
+#ifdef __CUDACC__
+#define MRLANG_UNROLL _Pragma("unroll")
+#else
+#define MRLANG_UNROLL
+#endif
+
+/// M = L^-1 for that matrix, scaled, = L L^T.  M^T M stays positive whatever bfloat16
+/// rounds.
+template <int P> MRLANG_HD void factor(const Within &q, const float *in, Half *out, int64_t v) {
+  float b[P * (P + 1) / 2];
+  const float rss = q.rss ? q.rss[v] : 1.f, size = std::hypot(q.scale[v].x, q.scale[v].y);
+  const int C = P - q.reals;
+  MRLANG_UNROLL for (int i = 0; i < P; ++i)
+    MRLANG_UNROLL for (int j = 0; j <= i; ++j)
+      b[lower(i, j)] = in[q.at[lower(i, j)] * q.voxels + v] * rss * (i >= C ? size : 1.f) * (j >= C ? size : 1.f) +
+                       (i == j ? q.shift : 0.f);
+  MRLANG_UNROLL for (int j = 0; j < P; ++j) { // Cholesky, in place
+    float d = b[lower(j, j)];
+    MRLANG_UNROLL for (int k = 0; k < j; ++k) d -= b[lower(j, k)] * b[lower(j, k)];
+    d = 1.f / std::sqrt(d > 1e-12f ? d : 1e-12f);
+    b[lower(j, j)] = d; // the inverse of the factor's
+    MRLANG_UNROLL for (int i = j + 1; i < P; ++i) {
+      float a = b[lower(i, j)];
+      MRLANG_UNROLL for (int k = 0; k < j; ++k) a -= b[lower(i, k)] * b[lower(j, k)];
+      b[lower(i, j)] = a * d;
+    }
+  }
+  MRLANG_UNROLL for (int j = 0; j < P; ++j) // and its inverse
+    MRLANG_UNROLL for (int i = j + 1; i < P; ++i) {
+      float a = b[lower(i, j)] * b[lower(j, j)];
+      MRLANG_UNROLL for (int k = j + 1; k < i; ++k) a += b[lower(i, k)] * b[lower(k, j)];
+      b[lower(i, j)] = -a * b[lower(i, i)];
+    }
+  MRLANG_UNROLL for (int i = 0; i < P * (P + 1) / 2; ++i) out[i * q.voxels + v] = half(b[i]);
+}
+
+/// M^T M r in the first n unknowns.
+template <int P> MRLANG_HD void solved(const float (&m)[P * (P + 1) / 2], float (&r)[P], int n) {
+  MRLANG_UNROLL for (int i = P - 1; i >= 0; --i) { // from below in its own memory
+    float a = 0;
+    MRLANG_UNROLL for (int k = 0; k <= i; ++k) a += m[lower(i, k)] * r[k];
+    r[i] = i < n ? a : 0.f;
+  }
+  MRLANG_UNROLL for (int i = 0; i < P; ++i) {
+    float a = 0;
+    MRLANG_UNROLL for (int k = i; k < P; ++k) a += m[lower(k, i)] * r[k];
+    r[i] = i < n ? a : 0.f;
+  }
+}
+
+/// The maps of voxel v divided by the matrix.  Real unknowns have no imaginary parts, so
+/// those of the complex ones, which are first, take the factor's first block alone.
+template <int P> MRLANG_HD void within(const Within &q, const cx *in, cx *out, int64_t v) {
+  float m[P * (P + 1) / 2], x[P], y[P];
+  const cx scale = q.scale[v];
+  const float size = std::hypot(scale.x, scale.y);
+  const cx turn = size > 0 ? cx{scale.x / size, scale.y / size} : cx{1.f, 0.f};
+  const int C = P - q.reals;
+  MRLANG_UNROLL for (int i = 0; i < P * (P + 1) / 2; ++i) m[i] = value(q.factor[i * q.voxels + v]);
+  MRLANG_UNROLL for (int i = 0; i < P; ++i) {
+    const cx a = in[q.order[i] * q.voxels + v], b = i < C ? a * conj(turn) : cx{a.x, 0.f};
+    x[i] = b.x, y[i] = b.y;
+  }
+  solved<P>(m, x, P);
+  solved<P>(m, y, C);
+  MRLANG_UNROLL for (int i = 0; i < P; ++i) {
+    const cx a{x[i], y[i]};
+    out[q.order[i] * q.voxels + v] = i < C ? a * turn : a;
+  }
+  for (int i = 0; i < q.maps; ++i)
+    if (q.apart[i] != 0) {
+      const cx a = in[i * q.voxels + v];
+      out[i * q.voxels + v] = {a.x / q.apart[i], a.y / q.apart[i]};
+    }
+}
+
+/// Entry i of what is behind the maps.
+MRLANG_HD void behind(const Within &q, const cx *in, cx *out, int64_t i) {
+  out[i] = {in[i].x / q.other, in[i].y / q.other};
+}
+
+/// act(P as a constant), or false where it is not compiled.
+template <int P = 1, class Act> bool known(int count, Act act) {
+  if constexpr (P > MOST)
+    return false;
+  else if (count == P)
+    return act(std::integral_constant<int, P>{}), true;
+  else
+    return known<P + 1>(count, act);
+}
 
 } // namespace mrlang_series

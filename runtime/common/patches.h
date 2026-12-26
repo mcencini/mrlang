@@ -107,15 +107,18 @@ inline int64_t recorded(int64_t asked, int64_t limit, int64_t first,
 /// Planes of `area` voxels that go through a stack of filters together (WCRR):
 /// enough for launches not to matter on a card, there (`card`) as many more as
 /// need no asking, since each launch has less to do at its ends (A40, 256^2:
-/// a gradient takes 270 ms with 4 planes, 217 with 8, 194 with 16), and no
-/// more than fit in `budget` bytes of float32 (negative: any).  `widths`: the channels before
-/// every filter, there and back, of which `waiting` planes stay for the next;
-/// `images` run side by side up to the middle.
+/// a gradient takes 209 ms with 4 planes, 162 with 10, 123 with 32; 32 planes of
+/// 464^2: 105 ms with 2 together, 88 with 4, which hold 50 MiB more, 78 with 8),
+/// and no more than fit in `budget` bytes of float32 (negative: any).
+/// `widths`: the channels before every filter, there and back, of which
+/// `waiting` planes stay for the next; `images` run side by side up to the
+/// middle.
 inline int64_t planes(int64_t area, int64_t budget, int64_t images,
                       int64_t waiting, const std::vector<int64_t> &widths,
                       bool card) {
   constexpr int64_t TOGETHER = 1 << 18; // voxels
-  int64_t count = std::clamp<int64_t>((TOGETHER + area - 1) / area, 2, 32);
+  int64_t count = std::clamp<int64_t>((TOGETHER + area - 1) / area,
+                                     card ? 4 : 2, 32);
   int64_t all = 0, forth = 0, one = 0;
   for (std::size_t i = 0; i < widths.size(); ++i) {
     all += widths[i];

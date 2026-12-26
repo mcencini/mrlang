@@ -22,8 +22,6 @@
 // imaginary parts apart, in pieces of the grid that its threads share; what is left of
 // a piece, one by one.
 //
-// This is what the passes of runtime/series.h (`Voxel`) do by hand for one operator.
-//
 // The arrays are (.., grid..) with the grid in the same order at the end, or have
 // no axis of the grid at all.  They may be parts of others (memref.subview), whose
 // axes before the grid's then lie further apart.

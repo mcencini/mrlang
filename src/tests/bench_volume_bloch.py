@@ -15,8 +15,12 @@ and prints its time and the peak memory beyond what it started with::
 eighth, then 1 on the full grid; ``5,2,1`` begins at a quarter.  By default all are
 on the full grid.  Not for volumes whose tissues are a few voxels of the small grid.
 The steps are solved with ``mr.Voxelwise``; ``SOLVER=fista`` leaves it out.
-``INNER=5x3``: the iterations of ``mr.Voxelwise``, ``8x3,5x3`` on each grid; fewer
-lose accuracy.  ``LAST=40``: the last Newton step by so many of ``fista``'s.
+``INNER=5x3``: the iterations of ``mr.Voxelwise``, ``8x3,5x3`` on each grid,
+``5x3+20x3,5x3`` in each Newton step on the first; fewer lose accuracy.
+``LAST=40``: the last Newton step by so many of ``fista``'s.
+
+192^3 on an A40, ``GRIDS=5,1``, 5013 MiB: 44 s; ``INNER=5x3+5x3+5x3+5x3+20x3,1x4`` 40 s,
+with 8 GB too, T1 errors 0.80 to 0.84 of those before, T2 0.82 to 0.91.
 """
 
 import math
@@ -155,7 +159,8 @@ def compare() -> None:
             v = 100 * (maps[name][inside > 0] / known[i] - 1)
             low, mid, high = v.quantile(torch.tensor([0.25, 0.5, 0.75])).tolist()
             quarters = f"(quarters {low:+.2f} to {high:+.2f})"
-            print(f"{name} {known[i]:.0f} ms: {mid:+.2f} % {quarters}")
+            off = f"root mean square {float(v.square().mean().sqrt()):.2f}"
+            print(f"{name} {known[i]:.0f} ms: {mid:+.2f} % {quarters}, {off}")
 
 
 if __name__ == "__main__":

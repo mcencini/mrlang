@@ -37,7 +37,7 @@ jobs:
           # The rules, the planner and the runtime of this commit, not of the shipped
           # libraries: kernels written by its compiler call its runtime.
           cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
-          python tools/build_modules.py src/mrlang/_kernels --only call
+          python tools/build_modules.py src/mrlang/_kernels --only call networks
           PYTHONPATH=src python -c "import pathlib, mrlang._compile as c; c.build_runtime('cpu', pathlib.Path('src/mrlang/_kernels/runtime_cpu.so'))"
       - name: Compiler tests
         run: python -m pytest -q compiler/test

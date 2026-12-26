@@ -256,6 +256,15 @@ inline bool scattered(int64_t count, int64_t copy, int64_t budget, bool inside) 
   return inside || 2.0 <= 0.1 * 5.0 * count || 2 * copy > budget;
 }
 
+/// Whether a solve on a card copies the coil maps, `copy` bytes, once into the order of the
+/// planes that stay in its cache, and not a few places at a time in every product: from
+/// three products on, and where the copy and two images take an eighth at most of what may
+/// go for speed alone.  A40, 8 coils: FISTA at 256^3 18.2 to 13.7 ms with 402 to 1682 MiB,
+/// ADMM at 192^3 53.5 to 39.0 ms with 298 to 784; a small card keeps the smaller peak.
+inline bool copied_on_card(int64_t applications, int64_t copy, int64_t points, int64_t spare) {
+  return applications >= 3 && 8 * (copy + 2 * COMPLEX * points) <= spare;
+}
+
 // --- solves taken apart (parts.h) ----------------------------------------------------
 
 /// Points of an image that a card has at a time.  A40, 256^3, 8 coils, whole
