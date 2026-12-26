@@ -46,6 +46,36 @@ Frames that share their maps and have a pattern each, 20 of them, 8 coils, ms:
 The planner made an operator of each frame, as it counted a launch for every image, so no
 kernel saw two frames. With the launches counted right (`counts.h`) it joins them.
 
+### Where the readout is fully sampled: no plane at all
+
+A cine acquires whole lines, so a frame's pattern is alike along the readout, and in the
+normal operator the transform along the readout and the one back undo each other. The
+kernel above did both. `_layout.series` (the rule is `VolumeIntoPlanes` in
+`NormalRules.cpp`) leaves them out, for frames that share their maps and for slices with
+maps of their own, and `runtime/cuda/lines/series.cuh` does what is left in one pass: a
+block has 2 to 16 places of the readout of one frame, takes all coils of them in turn and keeps
+their sum. Nothing waits outside a block, and of the pattern one number a line is kept.
+The same places of all frames are launched side by side, so the maps come from the cache.
+
+A40, 20 frames, 8 coils, ms (`bench/plane_in_cache/generated.py cine`):
+
+| frames | a plane in the cache | one pass |
+|---|---|---|
+| 128^2 | 0.20 | 0.09 |
+| 192^2 | 0.43 | 0.17 |
+| 256^2 | 0.75 | 0.35 |
+| 320^2 | 1.22 | 0.63 |
+| 384^2 | 2.29, and 12 MiB held | 0.79, nothing held |
+| 512^2 | 4.73 | 1.59 |
+
+400 frames of 256^2 take 6.3 ms, 20 with 32 coils 1.35. For a point and a coil that is 29 to 38 ps
+at every size: the maps are read twice a coil from the cache and the image once. Image,
+maps and sum in a thread's registers instead gave 0.76 ms at 384^2, 0.30 at 256^2, but 0.78 at
+320^2, and need a kernel for every number of places a thread.
+
+On a processor the rule holds from the size on that `_cost.columned` asks for: 20 x 256^2 with
+32 coils 60 to 51 ms (4 cores), but 30 x 192^2 with 8 coils 11.3 to 12.7.
+
 ## What the tries said
 
 - **All coils in one call.** The planner gave the kernel one coil at a time. The image was

@@ -108,15 +108,17 @@ int series(const Series& f, const Map& map)
 
 #else
 
-/* Arrays of a tile's size beside the tile: the sum over the coils, then the image, which
- * is else read again for every coil. */
-inline size_t series_shared(unsigned P, unsigned T, unsigned arrays)
+/* The tile, and the sum over the coils behind it.  The image is read again for every coil:
+ * kept in shared memory too it leaves room for fewer blocks, 0.99 ms for 0.79 (A40, 20 x
+ * 384^2, 8 coils); image, maps and sum in registers were 4 to 14 % faster at 192^2 to 384^2
+ * and 512^2, 30 % slower at 320^2, and take a kernel for every number of places a thread. */
+inline size_t series_shared(unsigned P, unsigned T)
 {
-	return shared_of(P, T) + arrays * sizeof(cplx) * P * T;
+	return shared_of(P, T) + sizeof(cplx) * P * T;
 }
 
 template <class L, class Map>
-MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, bool keep, cplx* smem,
+MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, cplx* smem,
 		size_t beside, size_t image, size_t bx, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
@@ -125,19 +127,11 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 	const size_t nx = f.n[2], x0 = bx * T, at = image * P * nx + x0, maps = image * f.between + x0;
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	cplx* const sums = smem + beside;	/* behind the tile */
-	cplx* const kept = keep ? sums + P * T : nullptr;
 	const float* const row = f.weights + image * f.apart[0];
 	const float scale = 1.f / (float)P;
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
-
-		unsigned c, j;
-		split(k, T, &c, &j);
+	for (unsigned k = tid; k < P * T; k += nthreads)
 		sums[k] = czero();
-
-		if (nullptr != kept)
-			kept[k] = (x0 + c < nx) ? f.src[at + j * nx + c] : czero();
-	}
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
@@ -147,8 +141,7 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 			unsigned c, j;
 			split(k, T, &c, &j);
 
-			tile[(size_t)j * Q + c] = (x0 + c < nx)
-				? cmul(map(coil, maps + j * nx + c), (nullptr != kept) ? kept[k] : f.src[at + j * nx + c]) : czero();
+			tile[(size_t)j * Q + c] = (x0 + c < nx) ? cmul(map(coil, maps + j * nx + c), f.src[at + j * nx + c]) : czero();
 		}
 
 		MRLANG_SYNC();
@@ -189,12 +182,12 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 }
 
 /* Places of the readout a block has: whole runs of the cache, of 32 bytes, as far as its
- * shared memory goes with so many arrays; 0 where not one fits. */
-inline unsigned series_places(unsigned P, unsigned arrays)
+ * shared memory goes; 0 where not one fits. */
+inline unsigned series_places(unsigned P)
 {
 	unsigned T = 16;
 
-	while ((T > 0) && (series_shared(P, T, arrays) > MRLANG_LINES_SHARED))
+	while ((T > 0) && (series_shared(P, T) > MRLANG_LINES_SHARED))
 		T /= 2;
 
 	return T;
@@ -203,31 +196,24 @@ inline unsigned series_places(unsigned P, unsigned arrays)
 #ifdef __CUDACC__
 
 template <class L, class Map>
-__global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T, bool keep, size_t beside)
+__global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T, size_t beside)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	series_block(f, map, l, table, T, keep, reinterpret_cast<cplx*>(smem), beside, blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	series_block(f, map, l, table, T, reinterpret_cast<cplx*>(smem), beside, blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 template <class Map>
-bool series_pass(const Series& f, const Map& map, Length length, unsigned T, unsigned arrays)
+bool series_pass(const Series& f, const Map& map, Length length, unsigned T)
 {
 	return by_length(length, [&](auto l) {
 
 		using L = decltype(l);
 		static const Room room = room_of(series_kernel<L, Map>);
-		unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
-#ifdef MRLANG_SERIES_TRIAL
-		if (const char* s = getenv("SERIES_T"))
-			T = atoi(s);
-		if (const char* s = getenv("SERIES_ARRAYS"))
-			arrays = atoi(s);
-		if (const char* s = getenv("SERIES_THREADS"))
-			threads = atoi(s);
-#endif
+		/* A40, 20 x 384^2, ms with 128, 192, 256, 384 and 512: 1.08, 0.87, 0.80, 0.89, 1.30. */
+		const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
 		const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + T - 1) / T));
 
-		series_kernel<L, Map><<<grid, threads, series_shared(l.P, T, arrays), stream()>>>(f, map, l, twiddles(l.P), T, 1 < arrays, shared_of(l.P, T) / sizeof(cplx));
+		series_kernel<L, Map><<<grid, threads, series_shared(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T, shared_of(l.P, T) / sizeof(cplx));
 		return cudaSuccess == cudaGetLastError();
 	});
 }
@@ -239,16 +225,16 @@ bool series_pass(const Series& f, const Map& map, Length length, unsigned T, uns
 #endif
 
 template <class Map>
-bool series_pass(const Series& f, const Map& map, Length l, unsigned T, unsigned arrays)
+bool series_pass(const Series& f, const Map& map, Length l, unsigned T)
 {
-	std::vector<cplx> smem(series_shared(l.P, T, arrays) / sizeof(cplx));
+	std::vector<cplx> smem(series_shared(l.P, T) / sizeof(cplx));
 
 	for (size_t bx = 0; bx < (f.n[2] + T - 1) / T; bx++)
 		for (size_t image = 0; image < f.n[0]; image++) {
 
 			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				series_block(f, map, l, twiddles(l.P), T, 1 < arrays, smem.data(), shared_of(l.P, T) / sizeof(cplx), image, bx, tid, nthreads);
+				series_block(f, map, l, twiddles(l.P), T, smem.data(), shared_of(l.P, T) / sizeof(cplx), image, bx, tid, nthreads);
 			};
 
 			MRLANG_FOLD_BLOCK(l.P * T, run);
@@ -270,12 +256,12 @@ int series(const Series& f, const Map& map)
 	if (!length_of((unsigned)f.n[1], &l))
 		return 1;
 
-	const unsigned arrays = 2, T = series_places(l.P, arrays);
+	const unsigned T = series_places(l.P);
 
 	if ((0 == T) || (nullptr == twiddles(l.P)) || (f.n[0] > 65535))
 		return 1;
 
-	return series_pass(f, map, l, T, arrays) ? 0 : 4;
+	return series_pass(f, map, l, T) ? 0 : 4;
 }
 
 #endif

@@ -450,6 +450,8 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
         return None
     _, _, F, _, between = found
     images, lines, _ = C.ishape
+    if not card and not _cost.columned(C.oshape[0], C.ishape):
+        return None  # images a core's cache holds: 30 x 192^2, 8 coils 12.7 ms for 11.3
     if card and not _runtime.transforms(lines):
         return None
     w = _along_lines(between, (images, lines))
