@@ -15,16 +15,18 @@ prints its time and the peak memory beyond what it started with::
 ``GRIDS=5,1``: 5 Newton steps on half the side, then 1 on the full grid.
 ``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``INNER=5x3`` its iterations,
 ``8x3,5x3`` on each grid, ``5x3+20x3,5x3`` in each Newton step on the first,
-``LAST=40`` the last one by so many of ``fista``'s.  192^3 on an A40, and the medians
-of T1 for 0.4, 0.9 and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %;
-``voxelwise`` in 4 steps 108 s, 3473 MiB, +5.7, +0.9, -5.8 %, in 6 (``6x60``) 144 s,
-+2.0, +0.9, -3.7 %.  With ``GRIDS``: ``fista`` in 3,1 steps 104 s, 3068 MiB and the
-maps of its four; ``voxelwise`` in 5,1 42 s, 3420 MiB, +2.8, +0.9, -4.4 %.  Less than
-5x3 iterations lose accuracy: 5x2 +11.0, +0.5, -12.0 %; more on the small grid gain it:
-``INNER=10x3,5x3`` 56 s, +0.5, +0.6, -1.2 %, ``10x5,5x3`` 76 s, -0.2, +0.4, +1.0 %, with
-0.7 and 0.4 of the root mean square errors of ``fista``.  Cheapest,
+``1x4d`` with ``density=True``, ``LAST=40`` the last one by so many of ``fista``'s.
+192^3 on an A40, and the medians of T1 for 0.4, 0.9 and 1.6 s: ``fista`` 234 s, 2852
+MiB, +1.6, -0.8, -0.1 %; ``voxelwise`` in 4 steps 108 s, 3473 MiB, +5.7, +0.9, -5.8 %,
+in 6 (``6x60``) 144 s, +2.0, +0.9, -3.7 %. With ``GRIDS``: ``fista`` in 3,1 steps 104 s,
+3068 MiB and the maps of its four; ``voxelwise`` in 5,1 42 s, 3420 MiB, +2.8, +0.9, -4.4
+%. Less than 5x3 iterations lose accuracy: 5x2 +11.0, +0.5, -12.0 %; more on the small
+grid gain it: ``INNER=10x3,5x3`` 56 s, +0.5, +0.6, -1.2 %, ``10x5,5x3`` 76 s, -0.2,
++0.4, +1.0 %, with 0.7 and 0.4 of the root mean square errors of ``fista``. Cheapest,
 ``INNER=5x3+5x3+5x3+5x3+20x3,1x4``: 35 s, +1.0, +0.6, -2.8 %, errors 0.75 to 0.84 of
-those of 5x3.
+those of 5x3. Begun on a quarter, ``GRIDS=5,1,1``:
+``INNER=5x3+5x3+5x3+5x3+20x3,20x3,1x4`` 26 s, +0.1, +0.6, -1.7 %;
+``INNER=5x3+5x3+5x3+5x3+20x3,8x3,1x4`` 19 s, +0.3, +0.7, -2.6 %.
 """
 
 import math
@@ -152,8 +154,10 @@ def voxelwise(grids: int) -> list:
     last = int(os.environ.get("LAST", "0"))
 
     def made(each: str) -> mr.Voxelwise:
-        iters, cg_iters = map(int, each.split("x"))
-        return mr.Voxelwise(iters=iters, cg_iters=cg_iters, last=last)
+        density = each.endswith("d")
+        iters, cg_iters = map(int, each.removesuffix("d").split("x"))
+        how = dict(iters=iters, cg_iters=cg_iters, last=last, density=density)
+        return mr.Voxelwise(**how)
 
     return [[made(v) for v in each.split("+")] for each in given]
 
