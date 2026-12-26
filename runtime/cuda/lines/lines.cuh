@@ -651,9 +651,8 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
  * of them, `nx` apart -- transformed, `op.mid(g, v)` at every frequency
  * with g its place in the natural order of all axes, transformed back, and
  * the first `nx` written where they were read. */
-/* `B`: a pointer, or what is read and written like one (plane.cuh, `Fresh`). */
-template <bool STRAIGHT = false, class Op, class L, class At>
-MRLANG_DEVICE void inner_tile(At B, size_t rows, size_t nx, L l, const Outer& outer, const Op& op,
+template <bool STRAIGHT = false, class Op, class L>
+MRLANG_DEVICE void inner_tile(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, const Op& op,
 		unsigned T, cplx* tile, Roots turns, size_t bx, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_along(l.P, T);
@@ -676,10 +675,10 @@ MRLANG_DEVICE void inner_tile(At B, size_t rows, size_t nx, L l, const Outer& ou
 
 		if (goes_straight(l, filled)) {
 
-			const auto line = [&](unsigned c) { return (bx * T + c < rows) ? B + (bx * T + c) * nx : At(nullptr); };
+			const auto line = [&](unsigned c) { return (bx * T + c < rows) ? B + (bx * T + c) * nx : nullptr; };
 
-			const auto from = source<true>(line, [](const At& at, unsigned j) { return (nullptr != at) ? at[j] : czero(); });
-			const auto to = target<true>(line, [](const At& at, unsigned j, cplx v) {
+			const auto from = source<true>(line, [](const cplx* at, unsigned j) { return (nullptr != at) ? at[j] : czero(); });
+			const auto to = target<true>(line, [](cplx* at, unsigned j, cplx v) {
 
 				if (nullptr != at)
 					at[j] = v;
@@ -787,8 +786,8 @@ MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, Row Q, unsigned count, Le
  * each frequency, and transforms them back.  The exchange in shared memory
  * is bartorch's (paired_rank.cu, `fused`), with the number of coefficients
  * read at run time. */
-template <class Op, class L, class At>
-MRLANG_DEVICE void mixed_tile(At B, size_t rows, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const Op& op,
+template <class Op, class L>
+MRLANG_DEVICE void mixed_tile(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const Op& op,
 		unsigned T, cplx* tile, const Roots& turns, size_t bx, unsigned tid, unsigned nthreads)
 {
 	const unsigned all = count * T;
