@@ -498,7 +498,7 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	const mrlang::planes::Slices all{ f.n[0], f.n[1], z.P, y.P, 1, nx };
 	const auto way = mrlang::planes::best(all, processors(), [](size_t room) { return (int)(mrlang::planes::ROOM / room); });
 
-	if (!way || !planes_wanted() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
+	if (!way || !planes_wanted() || !launches_together() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
 		return false;
 
 	/* As many rounds of slices as one coil's volume has room for. */

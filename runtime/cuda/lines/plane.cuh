@@ -329,22 +329,27 @@ constexpr auto keeps(int) -> decltype(Many::in(std::declval<const Many&>().at(0)
 template <class Many>
 constexpr bool keeps(long) { return false; }
 
+/* Whether the card can promise that all blocks of a launch run at once (not with every
+ * driver on Windows). */
+inline bool launches_together(void)
+{
+	int device = 0, able = 0;
+
+	if ((cudaSuccess == cudaGetDevice(&device)) && (cudaSuccess == cudaDeviceGetAttribute(&able, cudaDevAttrCooperativeLaunch, device)))
+		return 0 != able;
+
+	cudaGetLastError();
+	return false;
+}
+
 /* Whether the slices went this way; 0: they do not fit or need not, and nothing was
  * done.  `m`: the runs from the first coil on, `ends` those of the last alone. */
 template <class Many>
 bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, Length l0, Length l1, unsigned centred,
 		size_t count, size_t items, size_t coils, cudaStream_t stream)
 {
-	int device = 0, able = 0;
-
-	if (!planes_wanted() || (0 != tune().upto) || (items * coils < 2))
+	if (!planes_wanted() || !launches_together() || (0 != tune().upto) || (items * coils < 2))
 		return false;
-
-	if ((cudaSuccess != cudaGetDevice(&device)) || (cudaSuccess != cudaDeviceGetAttribute(&able, cudaDevAttrCooperativeLaunch, device)) || (0 == able)) {
-
-		cudaGetLastError();
-		return false;
-	}
 
 	Planes a;
 
