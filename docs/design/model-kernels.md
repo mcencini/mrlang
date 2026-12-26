@@ -9,7 +9,7 @@ Kernels leave once a generated one gives the same numbers in no more time and me
 | `series.*`, few samples an image (`k_there`, `k_back`) | the same with the encoding of a spoke in the kernel | no: a transform along one axis and a sum along the other; on a card they take 0.5 to 0.7 of a convolution's time |
 | `epg_adjoint*` | gradients by the sequence and the tissue, one sweep back | **written** (2026-12-26): `mri.epg` with `back`, below; by hand until it is timed on the A40 |
 | `pools.h` | what an interval does to exchanging pools | made once for a train, small; held-by-formula kernels are `mri.epg`'s |
-| `repeats.*` | balanced trains that repeat: a matrix a period | no; `mri.epg` plays every pulse |
+| `repeats.*` | balanced trains that repeat: a matrix a period | **written** (2026-12-26): `mri.epg` with `repeated`, [below](#a-train-that-repeats-mriepg-with-repeated); by hand until it is timed on the A40 |
 | `pulse.*`, `trains.*` | design of pulses and trains | no; a solve on the host |
 | `varpro.h` | fits voxel by voxel, between two calls of the model | no; a candidate for `mri-share-places`, as it is one pass over the voxels |
 
@@ -51,6 +51,35 @@ pools with flow 1.00.  Tests: `test_gradients_by_the_sequence` in
 test_models.py against finite differences, `test_the_way_back_agrees` in
 compiler/test/test_epg.py for the card's version run on a processor.  Times on a card:
 `bench/way_back.py`.
+
+## A train that repeats (`mri.epg` with `repeated`)
+
+A balanced train has one order, which is a magnetization M.  Whatever pulses, parts of
+pulses and waits a period is made of, it takes M to A M + c, and the samples in it are
+linear in M as well.  The compiler does not form A by formulas of its own: it plays the
+period once more for each axis, of which nothing recovers, and for none, which gives c
+(`Emitter::repeated`).  What an interval and a pulse do is worked out once for all four.
+Derivatives go along, as (A M)' = A M' + A' M.  Then the matrix is applied as often as the
+period comes, and the train ends pulse by pulse.  So a new effect on one order comes
+with it, and hard pulses on one axis or with any phase do too, which `repeats.*` leaves
+to the train pulse by pulse.  Where the period lies is found in the tables (`_period` in
+_repeats.py).
+
+Samples of one output that follow each other, as the spokes of an image, are added up in
+the kernel.  Two samples a period have registers on a card, the third and fourth lie on
+its stack.  `MRLANG_REPEATS=1` takes these kernels while both exist.
+
+Numbers agree with the train pulse by pulse to 3e-6.  One processor core, 1000 pulses of
+three parts, 5 positions, 96 x 96, by hand / by the compiler, in ms:
+
+| derivatives by | 4 coefficients | 40 coefficients |
+| --- | --- | --- |
+| T1 | 93 / 119 | 420 / 505 |
+| T1, T2 | 116 / 118 | 570 / 500 |
+| T1, T2, B1 | 147 / 146 | 727 / 663 |
+
+(T1 alone takes the kernel for T1 and T2.)  Registers on an A40 with T1 and T2: 240 for
+198 by hand, nothing spilled but the far samples.
 
 ## One place at a time (`SharePlaces.cpp`)
 

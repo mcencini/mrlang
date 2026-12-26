@@ -85,6 +85,10 @@ constexpr int64_t NUMBERS = 72;
 // Threads in a block: the tile size of the card's pipeline (_compile.py).
 constexpr int64_t BLOCK = 128;
 constexpr int64_t WARP = 32;
+/// How many samples a period of a train that repeats has at most.
+constexpr int64_t SAMPLES = 4;
+/// And how many of them a card has registers for.
+constexpr int64_t NEAR = 2;
 // On the way back a processor asks for the cotangent so many samples before.
 constexpr int64_t AHEAD = 8;
 constexpr double TWO_PI = 6.283185307179586;
@@ -288,11 +292,22 @@ private:
   }
   // With constant sizes the same addresses are folded here.
   Value load(int comp, int64_t k) {
+    if (op.getPeriod() && k == 0) { // one order is a magnetization, see `repeated`
+      int set = comp / 3 / parts, which = comp % 3;
+      if (which == M)
+        return mirrored(set, get(state, comp - M + P));
+      if (which == Z && set)
+        return m.cst(0.0);
+    }
     return get(state, comp * row() + k);
   }
   void store(int comp, int64_t k, Value v) {
+    if (op.getPeriod() && (comp % 3 == M || (comp % 3 == Z && comp / 3 >= parts)))
+      return;
     set(state, v, comp * row() + k);
   }
+  /// F- of the zeroth order, which is held conjugate, from F+.
+  Value mirrored(int set, Value v) { return set == 0 ? m.neg(v) : v; }
   // Stacked orders end with GHOSTS that stay zero.
   int64_t row() { return slots() + (looped || op.getTotals() ? GHOSTS : 0); }
   /// How many orders the passes may ask for.
@@ -328,7 +343,11 @@ private:
     return b.create<arith::CmpFOp>(loc, how, x, y);
   }
   /// What only the zeroth order gains.
-  Value resting(Value v) { return spread ? m.mul(v, first) : v; }
+  Value resting(Value v) {
+    return !recovers ? m.cst(0.0) : spread ? m.mul(v, first) : v;
+  }
+  /// Whether the stack is a card's, with room for COEFFICIENTS.
+  bool few() const { return unroll && (spread || m.lanes == 1); }
   Value stacked(int comp, Value k) {
     return b.create<memref::LoadOp>(loc, state,
                                     ValueRange{m.iadd(m.index(comp * row()), k)});
@@ -559,6 +578,19 @@ private:
   void ghosts(Value to);
   void play(Value i, const Pulse &q, Value flags);
   void sample(Value j);
+  void lapsed(Value j);
+  SmallVector<Value> heard(Value j);
+  Pair factor(Value j, Value r);
+  SmallVector<Pair> contributions(Value j, ArrayRef<Value> held, Pair f);
+  /// Where the states carry the field, the lapse is not the unrefocused time.
+  Value unrefocused(Value j) {
+    return m.magnitude(column(op.getSampleTimes(), j, velocity ? 4 : 1));
+  }
+  template <class F> void record(Value j, F &&contributions);
+  void leave(Value row, ArrayRef<Pair> v);
+  void gather(Value row, ArrayRef<Pair> v);
+  void leaveGathered();
+  void repeated();
   void back();
   void shift(Value flags, Value shifts, Value held, Value count);
   void shiftBack(Value flags, Value shifts, Value held);
@@ -630,6 +662,10 @@ private:
   Value bySums;                // cells: the voxels' gradient by the tissue,
   Value gains;                 // and by what the orders share
   static constexpr int64_t SHARED = 512;
+  // Of a train that repeats, see `repeated`.
+  bool recovers = true; // or a part of the magnetization that only decays
+  Value gathered;       // cells: samples of one output so far
+  Value output;         // which that is
   Value sums;               // coefficients on the temporal basis
   Value rows;               // how many of them
   Value products;           // of a fit: see `compare`
@@ -1692,7 +1728,7 @@ void Emitter::finishPart(Value part, Value all) {
             m.sub(m.mul(ar, re), m.mul(ai, im)), m.mad(ar, im, m.mul(ai, re)));
     }
   };
-  if (!unroll) {
+  if (!few()) {
     loop(m.index(0), rows, finish);
     loop(m.index(0), m.imul(rows, m.index(2 * parts)), [&](Value i) {
       b.create<memref::StoreOp>(loc, m.cst(0.0), sums, i);
@@ -1705,9 +1741,9 @@ void Emitter::finishPart(Value part, Value all) {
     set(sums, m.cst(0.0), i);
 }
 
-void Emitter::sample(Value j) {
+/// What the time from the pulse to sample `j` does, where that is new.
+void Emitter::lapsed(Value j) {
   Value flags = table(op.getSampleInts(), j, 0);
-  Value shifts = asIndex(table(op.getSampleInts(), j, 1));
   auto time = [&](int64_t which) { return column(op.getSampleTimes(), j, which); };
   renew(flags, NEW_TIME, [&] {
     if (mix && op.getFormed()) {
@@ -1753,17 +1789,21 @@ void Emitter::sample(Value j) {
     if (by(DIFFUSION))
       set(decay, m.mul(m.mul(t, m.cst(-1.0 / 3.0)), e), 2);
   });
-  // Where the states carry the field, the lapse is not the unrefocused time.
-  auto unrefocused = [&] { return m.magnitude(time(velocity ? 4 : 1)); };
   if (b0)
     renew(flags, NEW_LAPSE, [&] {
       Value t = time(1);
       auto [cosine, sine] = precession(t, velocity ? time(2) : Value());
-      Value size = unrefocused();
+      Value size = unrefocused(j);
       Value spread = m.expAndExpm1(m.neg(m.mul(rate3, size))).first;
       set(lapse, m.mul(spread, cosine), 0);
       set(lapse, m.neg(m.mul(spread, sine)), 1);
     });
+}
+
+/// The transverse magnetization at sample `j` in the frame of the last pulse, for
+/// every set and part.
+SmallVector<Value> Emitter::heard(Value j) {
+  Value shifts = asIndex(table(op.getSampleInts(), j, 1));
   Value e = get(decay, 0);
   Value now;
   if (!unroll)
@@ -1790,7 +1830,7 @@ void Emitter::sample(Value j) {
         v = get(held);
       } else {
         v = load(component(set, t, P), 0);
-        for (int64_t by : {1, 2}) {
+        for (int64_t by = 1; by <= 2 && by < slots(); ++by) {
           Value w = load(component(set, t, M), by);
           v = m.select(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
                                                shifts, m.index(by)),
@@ -1801,11 +1841,6 @@ void Emitter::sample(Value j) {
     }
   if (m.tape)
     recorded = zeroth;
-  // The zeroth order's thread alone has the sample.
-  OpBuilder::InsertionGuard guard(b);
-  if (thread)
-    b.setInsertionPointToStart(
-        b.create<scf::IfOp>(loc, mine, /*withElse=*/false).thenBlock());
   SmallVector<Value> held(zeroth);
   held.resize(sets * parts);
   for (int t = 0; mix && t < parts; ++t) {
@@ -1842,40 +1877,56 @@ void Emitter::sample(Value j) {
         v = m.mad(undamped, get(decay, 3), v);
     }
   }
+  return held;
+}
 
-  // Times the sample's factor.  With one set the factor holds the i that
-  // turns the across-axis states into signal.
-  auto contributions = [&](Value r) {
-    Value fr = m.splat(b.create<memref::LoadOp>(loc, op.getFactors(),
-                                                ValueRange{j, r, m.index(0)}));
-    Value fi = m.splat(b.create<memref::LoadOp>(loc, op.getFactors(),
-                                                ValueRange{j, r, m.index(1)}));
-    if (b0) {
-      Value gr = get(lapse, 0), gi = get(lapse, 1);
-      Value re = m.sub(m.mul(fr, gr), m.mul(fi, gi));
-      fi = m.mad(fr, gi, m.mul(fi, gr)), fr = re;
-    }
-    SmallVector<Pair> out;
-    for (int t = 0; t < parts; ++t) {
-      Value a = held[t];
-      Pair v;
-      if (sets == 1) {
-        v = {m.mul(fr, a), m.mul(fi, a)};
-      } else {
-        Value c = held[parts + t];
-        v = {m.sub(m.mul(fr, c), m.mul(fi, a)), m.mad(fr, a, m.mul(fi, c))};
-      }
-      if (t > 0 && (wrt[t - 1] == B0 || wrt[t - 1] == VELOCITY)) {
-        Value w = m.mul(time(wrt[t - 1] == B0 ? 1 : 2), m.cst(TWO_PI)); // times -i
-        v = {m.mad(w, out[0].second, v.first), m.sub(v.second, m.mul(w, out[0].first))};
-      } else if (t > 0 && wrt[t - 1] == T2_PRIME) {
-        Value w = m.mul(unrefocused(), slope(rate3));
-        v = {m.mad(w, out[0].first, v.first), m.mad(w, out[0].second, v.second)};
-      }
-      out.push_back(v);
-    }
-    return out;
+/// The factor of sample `j` for row `r` of its outputs.
+Emitter::Pair Emitter::factor(Value j, Value r) {
+  auto part = [&](int64_t i) {
+    return m.splat(b.create<memref::LoadOp>(loc, op.getFactors(),
+                                            ValueRange{j, r, m.index(i)}));
   };
+  Value re = part(0);
+  return {re, part(1)};
+}
+
+/// The signal and its derivatives at sample `j`, times its factor `f`.  With one
+/// set the factor holds the i that turns the across-axis states into signal.  No
+/// factor is one.
+SmallVector<Emitter::Pair> Emitter::contributions(Value j, ArrayRef<Value> held, Pair f) {
+  auto time = [&](int64_t which) { return column(op.getSampleTimes(), j, which); };
+  auto [fr, fi] = f;
+  if (b0) {
+    Value gr = get(lapse, 0), gi = get(lapse, 1);
+    Value re = fr ? m.sub(m.mul(fr, gr), m.mul(fi, gi)) : gr;
+    fi = fi ? m.mad(fr, gi, m.mul(fi, gr)) : gi, fr = re;
+  } else if (!fr) {
+    fr = m.cst(1.0), fi = m.cst(0.0);
+  }
+  SmallVector<Pair> out;
+  for (int t = 0; t < parts; ++t) {
+    Value a = held[t];
+    Pair v;
+    if (sets == 1) {
+      v = {m.mul(fr, a), m.mul(fi, a)};
+    } else {
+      Value c = held[parts + t];
+      v = {m.sub(m.mul(fr, c), m.mul(fi, a)), m.mad(fr, a, m.mul(fi, c))};
+    }
+    if (t > 0 && (wrt[t - 1] == B0 || wrt[t - 1] == VELOCITY)) {
+      Value w = m.mul(time(wrt[t - 1] == B0 ? 1 : 2), m.cst(TWO_PI)); // times -i
+      v = {m.mad(w, out[0].second, v.first), m.sub(v.second, m.mul(w, out[0].first))};
+    } else if (t > 0 && wrt[t - 1] == T2_PRIME) {
+      Value w = m.mul(unrefocused(j), slope(rate3));
+      v = {m.mad(w, out[0].first, v.first), m.mad(w, out[0].second, v.second)};
+    }
+    out.push_back(v);
+  }
+  return out;
+}
+
+/// Writes one output, and its derivatives times those of the amplitude and chain.
+void Emitter::leave(Value row, ArrayRef<Pair> all) {
   auto tangent = [&](int t, std::pair<Value, Value> v) -> std::pair<Value, Value> {
     Value ar = gather(op.getAmplitudeRe()), ai = gather(op.getAmplitudeIm());
     Value f = gather(op.getChain(), {m.index(t - 1)});
@@ -1883,26 +1934,48 @@ void Emitter::sample(Value j) {
     return {m.sub(m.mul(ar, v.first), m.mul(ai, v.second)),
             m.mad(ar, v.second, m.mul(ai, v.first))};
   };
-
-  if (m.tape) {
-    seen = contributions(m.index(0));
-    return;
+  for (int t = 0; t < parts; ++t) {
+    auto v = all[t];
+    if (t == 0) {
+      write(op.getSignal(), {row}, v.first, v.second);
+    } else {
+      v = tangent(t, v);
+      write(op.getJacobian(), {row, m.index(t - 1)}, v.first, v.second);
+    }
   }
+}
+
+/// Adds to an output, which leaves when a sample of another one comes.
+void Emitter::gather(Value row, ArrayRef<Pair> v) {
+  Value zero = m.index(0);
+  Value before = b.create<memref::LoadOp>(loc, output, ValueRange{zero});
+  when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, row, before), [&] {
+    leaveGathered();
+    b.create<memref::StoreOp>(loc, row, output, ValueRange{zero});
+  });
+  for (int t = 0; t < parts; ++t) {
+    set(gathered, m.add(get(gathered, 2 * t), v[t].first), 2 * t);
+    set(gathered, m.add(get(gathered, 2 * t + 1), v[t].second), 2 * t + 1);
+  }
+}
+
+void Emitter::leaveGathered() {
+  SmallVector<Pair> all;
+  for (int t = 0; t < parts; ++t) {
+    all.push_back({get(gathered, 2 * t), get(gathered, 2 * t + 1)});
+    set(gathered, m.cst(0.0), 2 * t), set(gathered, m.cst(0.0), 2 * t + 1);
+  }
+  leave(b.create<memref::LoadOp>(loc, output, ValueRange{m.index(0)}), all);
+}
+
+/// Puts sample `j` where it belongs: `contributions(r)` are those to row r.
+template <class F> void Emitter::record(Value j, F &&contributions) {
   if (!op.getProjected()) {
     Value row = asIndex(table(op.getSampleInts(), j, 2));
     auto all = contributions(m.index(0));
     if (products)
       return compare(row, all);
-    for (int t = 0; t < parts; ++t) {
-      auto v = all[t];
-      if (t == 0) {
-        write(op.getSignal(), {row}, v.first, v.second);
-      } else {
-        v = tangent(t, v);
-        write(op.getJacobian(), {row, m.index(t - 1)}, v.first, v.second);
-      }
-    }
-    return;
+    return gathered ? gather(row, all) : leave(row, all);
   }
   auto accumulate = [&](Value r) {
     auto all = contributions(r);
@@ -1915,15 +1988,29 @@ void Emitter::sample(Value j) {
       }
     }
   };
-  if (!unroll)
+  if (!few())
     loop(m.index(0), rows, accumulate);
   // Two halves: most bases need the first only.
-  for (int64_t half = 0; unroll && half < 2; ++half)
+  for (int64_t half = 0; few() && half < 2; ++half)
     when(m.less(m.index(half * COEFFICIENTS / 2), rows), [&] {
       for (int64_t r = 0; r < COEFFICIENTS / 2; ++r)
         when(m.less(m.index(half * COEFFICIENTS / 2 + r), rows),
              [&] { accumulate(m.index(half * COEFFICIENTS / 2 + r)); });
     });
+}
+
+void Emitter::sample(Value j) {
+  lapsed(j);
+  SmallVector<Value> held = heard(j);
+  if (m.tape) {
+    seen = contributions(j, held, factor(j, m.index(0)));
+    return;
+  }
+  auto put = [&] {
+    record(j, [&](Value r) { return contributions(j, held, factor(j, r)); });
+  };
+  // The zeroth order's thread alone has the sample.
+  thread ? when(mine, put) : put();
 }
 
 /// What the interval before pulse `i` and the pulse itself do, of which only
@@ -2132,6 +2219,133 @@ void Emitter::play(Value i, const Pulse &q, Value flags) {
     pulseOnCPU(q, flags, shifts, asIndex(table(op.getPulseInts(), i, 3)));
 }
 
+/// The pulses [start, start + period), `repeats` times.  With one order the states
+/// are a magnetization: whatever a period is made of takes it to A M + c, and the
+/// samples are linear in it as well.  So the period is simulated once, for each
+/// axis, of which nothing recovers, and for none, and then applied; derivatives go
+/// along:  (A M)' = A M' + A' M.  From runtime/repeats.h, after BART's `--sim STM`
+/// (src/simu/simulation.c).
+void Emitter::repeated() {
+  // Transverse across and along the pulses' axis, then longitudinal.
+  const int axes = sets + 1;
+  auto place = [&](int axis, int t) {
+    return axis < sets ? component(axis, t, P) : component(0, t, Z);
+  };
+  Value magnetization = state;
+  SmallVector<Value> units;
+  for (int axis = 0; axis <= axes; ++axis) {
+    units.push_back(cell(comps));
+    for (int c = 0; c < comps; ++c)
+      set(units[axis], m.cst(0.0), c);
+    if (axis < axes)
+      set(units[axis], m.cst(1.0), place(axis, 0));
+  }
+  /// Every unit in the place of the states.
+  auto each = [&](auto &&body) {
+    for (int axis = 0; axis <= axes; ++axis) {
+      state = units[axis], recovers = axis == axes;
+      body(axis);
+    }
+    state = magnetization, recovers = true;
+  };
+  // What a unit gives a sample: parts of two numbers.  Those of the first samples
+  // go into registers on a card, of the others onto the stack: most periods have
+  // none.
+  const int64_t numbers = (axes + 1) * parts * 2;
+  SmallVector<Value> near;
+  for (int64_t k = 0; k < NEAR; ++k)
+    near.push_back(cell(numbers));
+  Value far = cell(numbers * (SAMPLES - NEAR));
+  /// Calls body(address) for sample `k` of a period: address(at) is the buffer and
+  /// the index of its number `at`.
+  auto within = [&](Value k, auto &&body) {
+    for (int64_t n = 0; n < NEAR; ++n)
+      when(b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, k, m.index(n)), [&] {
+        body([&](int64_t at) { return std::pair(near[n], m.index(at)); });
+      });
+    when(m.less(m.index(NEAR - 1), k), [&] {
+      Value from = m.imul(m.isub(k, m.index(NEAR)), m.index(numbers));
+      body([&](int64_t at) { return std::pair(far, m.iadd(from, m.index(at))); });
+    });
+  };
+
+  Value start = op.getStart(), stop = m.iadd(start, op.getPeriod());
+  Value firstSample = asIndex(table(op.getPulseInts(), start, 4));
+  loop(start, stop, [&](Value i) {
+    Value flags = table(op.getPulseInts(), i, 0);
+    Pulse q = arrive(i, flags);
+    each([&](int) { play(i, q, flags); });
+    loop(asIndex(table(op.getPulseInts(), i, 4)), asIndex(table(op.getPulseInts(), i, 2)),
+         [&](Value j) {
+           lapsed(j);
+           SmallVector<SmallVector<Pair>> all;
+           each([&](int) { all.push_back(contributions(j, heard(j), {})); });
+           within(m.isub(j, firstSample), [&](auto &&address) {
+             for (int axis = 0; axis <= axes; ++axis)
+               for (int t = 0; t < parts; ++t)
+                 for (int which : {0, 1}) {
+                   auto [re, im] = all[axis][t];
+                   auto [to, at] = address((axis * parts + t) * 2 + which);
+                   b.create<memref::StoreOp>(loc, which ? im : re, to, at);
+                 }
+           });
+         });
+  });
+  Value sampled = m.isub(
+      asIndex(table(op.getPulseInts(), m.isub(stop, m.index(1)), 2)), firstSample);
+
+  loop(m.index(0), op.getRepeats(), [&](Value n) {
+    SmallVector<Value> held; // the magnetization, by axis and part
+    for (int axis = 0; axis < axes; ++axis)
+      for (int t = 0; t < parts; ++t)
+        held.push_back(get(magnetization, place(axis, t)));
+    /// Part `t` of what a linear map gives, by the unit it is of and its part.
+    auto apply = [&](int t, auto &&entry) {
+      Value sum = entry(axes, t);
+      for (int axis = 0; axis < axes; ++axis) {
+        sum = m.mad(entry(axis, 0), held[axis * parts + t], sum);
+        if (t)
+          sum = m.mad(entry(axis, t), held[axis * parts], sum);
+      }
+      return sum;
+    };
+    Value base = m.iadd(firstSample, m.imul(n, sampled));
+    loop(m.index(0), sampled, [&](Value k) {
+      Value j = m.iadd(base, k);
+      within(k, [&](auto &&address) {
+        SmallVector<Pair> now;
+        for (int t = 0; t < parts; ++t) {
+          auto part = [&](int64_t which) {
+            return apply(t, [&](int axis, int by) -> Value {
+              auto [from, at] = address((axis * parts + by) * 2 + which);
+              return b.create<memref::LoadOp>(loc, from, at);
+            });
+          };
+          Value re = part(0);
+          now.push_back({re, part(1)});
+        }
+        record(j, [&](Value r) {
+          auto [fr, fi] = factor(j, r);
+          SmallVector<Pair> out;
+          for (auto [re, im] : now)
+            out.push_back({m.sub(m.mul(fr, re), m.mul(fi, im)),
+                           m.mad(fr, im, m.mul(fi, re))});
+          return out;
+        });
+      });
+    });
+    SmallVector<Value> next;
+    for (int axis = 0; axis < axes; ++axis)
+      for (int t = 0; t < parts; ++t)
+        next.push_back(apply(t, [&](int from, int by) {
+          return get(units[from], place(axis, by));
+        }));
+    for (int axis = 0; axis < axes; ++axis)
+      for (int t = 0; t < parts; ++t)
+        set(magnetization, next[axis * parts + t], place(axis, t));
+  });
+}
+
 void Emitter::run(Value voxelStart) {
   voxel = voxelStart;
   Value zero = m.index(0), one = m.index(1);
@@ -2288,7 +2502,7 @@ void Emitter::run(Value voxelStart) {
   }
   if (op.getProjected()) {
     rows = b.create<memref::DimOp>(loc, op.getFactors(), 1);
-    if (unroll) {
+    if (few()) {
       sums = cell(COEFFICIENTS * 2 * parts);
       for (int64_t i = 0; i < COEFFICIENTS * 2 * parts; ++i)
         set(sums, m.cst(0.0), i);
@@ -2321,7 +2535,19 @@ void Emitter::run(Value voxelStart) {
     Value end = asIndex(table(op.getPulseInts(), i, 2));
     loop(first, end, [&](Value j) { sample(j); });
   };
-  if (op.getProjected()) {
+  if (op.getPeriod()) { // a train of one part
+    if (!op.getProjected()) {
+      gathered = cell(2 * parts);
+      for (int i = 0; i < 2 * parts; ++i)
+        set(gathered, m.cst(0.0), i);
+      output = b.create<memref::AllocaOp>(loc, MemRefType::get({1}, b.getIndexType()));
+      b.create<memref::StoreOp>(loc, zero, output, ValueRange{zero});
+    }
+    loop(zero, op.getStart(), play);
+    repeated();
+    loop(m.iadd(op.getStart(), m.imul(op.getPeriod(), op.getRepeats())), pulses, play);
+    gathered ? leaveGathered() : finishPart(zero, one);
+  } else if (op.getProjected()) {
     // Row p of the samples' third column is the pulse that part p ends before:
     // a test at every sample would slow down the trains of one part.
     Value all = b.create<arith::DivUIOp>(
@@ -3010,7 +3236,7 @@ struct LowerEPGPass : PassWrapper<LowerEPGPass, OperationPass<ModuleOp>> {
     auto copy = cast<EPGOp>(inner.clone(*op));
     copy->setOperands(entry->getArguments().drop_front(own));
     inner.setInsertionPoint(copy);
-    Emitter emitter(inner, copy, lanes, unroll, entry->getArgument(1));
+    Emitter emitter(inner, copy, lanes, unroll || copy.getPeriod(), entry->getArgument(1));
     if (!sums.empty())
       emitter.addTo(entry->getArgument(2), entry->getArgument(3));
     emitter.run(entry->getArgument(0));

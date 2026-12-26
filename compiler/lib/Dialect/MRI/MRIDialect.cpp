@@ -669,6 +669,10 @@ LogicalResult EPGOp::verify() {
     return emitOpError("`formed` needs `pools`, at most one of which "
                        "exchanges and precesses beside the free water, and "
                        "takes neither `diffusion` nor `flow`");
+  if (getPeriod() &&
+      (getCapacity() != 1 || getExchange() || getDataRe() || getTotals()))
+    return emitOpError("`repeated` takes one order and one pool, and neither `fit` "
+                       "nor `back`");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");
