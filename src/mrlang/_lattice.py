@@ -598,6 +598,7 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
             made = (
                 _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
+                or _layout.one_way(op, device)
                 or _shortened(op, device)
                 or _layout.columns(op, device)
                 or _layout.outermost(op, device)
@@ -848,6 +849,14 @@ def _from_lines(op, device) -> tuple[LinearOperator, torch.Tensor] | None:
         return None
     if math.prod(first.ishape) != math.prod(shape):
         return None
+    own = getattr(first, "from_lines", None)  # an echo train with a field map
+    if own is not None:
+        found = own()
+        if found is None or len(found[1]) > _FEW * math.prod(shape[:-1]):
+            return None
+        factors = op._factors()
+        rest = factors[: next(i for i, f in enumerate(factors) if f is first)]
+        return (_Compose([*rest, found[0]]) if rest else found[0]), found[1]
     on = _used(first, True)
     if on is None:
         return None

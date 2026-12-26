@@ -1288,3 +1288,15 @@
 {"device": "A40", "case": "mirror-310", "variant": "tiles, next one read ahead (not used)", "ms": 0.387, "ms_adjoint": 0.463, "added_MiB": 0, "commit": "e307025c"}
 {"device": "A40", "case": "mirror-400", "variant": "tiles, next one read ahead (not used)", "ms": 0.708, "ms_adjoint": 0.835, "added_MiB": 0, "commit": "e307025c"}
 {"device": "A40", "case": "mirror-496", "variant": "tiles, next one read ahead (not used)", "ms": 1.055, "ms_adjoint": 1.235, "added_MiB": 0, "commit": "e307025c"}
+{"device": "A40", "case": "cg-epi-32x432x496-c12", "variant": "complex", "ms": 60.11, "added_MiB": 314, "commit": "12a0943d"}
+{"device": "A40", "case": "cg-epi-32x432x496-c12", "variant": "pairs of real numbers", "ms": 50.76, "added_MiB": 239, "commit": "53acbdff"}
+{"device": "A40", "case": "cg-epi-field-32x432x496-c12", "variant": "complex", "ms": 105.85, "added_MiB": 366, "commit": "12a0943d"}
+{"device": "A40", "case": "cg-epi-field-32x432x496-c12", "variant": "pairs of real numbers", "ms": 110.15, "added_MiB": 131, "commit": "02ef9257"}
+{"device": "A40", "case": "series-epi-32x432x496-c12", "variant": "complex", "ms": 150.78, "added_MiB": 998, "commit": "12a0943d"}
+{"device": "A40", "case": "series-epi-32x432x496-c12", "variant": "pairs of real numbers", "ms": 61.7, "added_MiB": 403, "commit": "53acbdff"}
+{"device": "A40", "case": "series-epi-field-32x432x496-c12", "variant": "complex", "ms": 204.77, "added_MiB": 1063, "commit": "12a0943d"}
+{"device": "A40", "case": "series-epi-field-32x432x496-c12", "variant": "pairs of real numbers", "ms": 125.22, "added_MiB": 294, "commit": "53acbdff"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "3 coils, 8 lines", "ms": 8.65, "commit": "10858573"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "3 coils, 10 lines (not used)", "ms": 12.69, "commit": "10858573"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4 coils, 10 lines (not used)", "ms": 8.83, "commit": "10858573"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "6 coils, 10 lines (not used)", "ms": 10.59, "commit": "10858573"}

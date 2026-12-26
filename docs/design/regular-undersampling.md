@@ -407,6 +407,33 @@ Without a known phase `A^H A` takes 8.8, and the other protocols 4.3 (40 x 270 x
 iterations of CG with a field map now cost 1.8 times those without one. The shape is that of `bench/card_echoes.py`'s
 fastest: 3 coils and 8 lines a thread, 8 places a block, at most 80 registers, so that two blocks fit a processor.
 
+Of the 9.3 ms of `A^H A`, reading the maps twice takes 2.4 at least, the products about 2.6, shared memory 1.5 and the
+sines 0.7. Runs of 10 lines with 3, 4 or 6 coils a thread, tried on the A40, took 8.8 to 16.9 ms for the 8.65 of the
+present shape without a known phase, and gained at most 10 % at the smaller protocols: they are not built. A transform
+along the train in place of the sums keeps its grid in shared memory, which is the limit already.
+
+#### Images known to be real
+
+With a known phase the image is real, and a complex solver carries zeros. On a card `mr.cg` keeps two neighbours along the
+readout as one complex number (`mri.pairs`, `RealPairs`): each of its arrays has half the size. The kernel of an echo
+train reads and writes the pairs itself, with the phase inside; other kernels have a pass on either side.
+
+32 x 432 x 496, 12 coils, ten iterations of CG from images to images, A40, and series of 8 frames on the full grid from
+host memory to host memory, ms / MiB added on the card (`bench/epi_whole.py`):
+
+| | complex | pairs |
+|---|---|---|
+| CG | 60.1 / 314 | 50.8 / 239 |
+| CG with a field map | 106 / 366 | 110 / 131 |
+| a frame of a series | 151 / 998 | 61.7 / 403 |
+| a frame of a series with a field map | 205 / 1063 | 125 / 294 |
+
+The images agree to the last figure given. The series gained in two ways more. The encoding of real images alone now takes
+the short transforms its normal operator had (`_layout.one_way`), and an echo train with a field map reads a list of lines
+(`LineTimes.from_lines`), so that a frame goes to the card as its acquired lines; as many images are solved for together as
+take the memory of those lines, here one. The maps, the pattern and the field map stay on the card, and the tables and
+plans made of them for the first frame serve all. ADMM and FISTA still keep complex images.
+
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
 went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
