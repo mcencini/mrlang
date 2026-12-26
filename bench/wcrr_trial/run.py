@@ -48,7 +48,7 @@ def apart(a, b):
     return float((a - b).norm() / b.norm())
 
 
-kinds = list(itertools.product((2, 4, 8), (0, 1), (0, 1)))
+kinds = list(itertools.product((3, 4, 5, 6, 7, 8), (1,), (0, 1)))
 print("ms; T rows a thread, c: weights in constant memory, r: rolled")
 print(
     "| filter | now |", " | ".join(f"{t}{'c' * c}{'r' * r}" for t, c, r in kinds), "|"
@@ -74,7 +74,7 @@ for i, (cin, cout) in enumerate(itertools.pairwise(widths)):
 print(f"all: {best[0]:.2f}, {best[1]:.2f}")
 
 print("gradients of the weights, ms: voxels at a time x blocks")
-kinds = list(itertools.product((1, 2, 4, 6), (512, 1024, 2048)))
+kinds = list(itertools.product((5, 6, 7, 8, 12), (512, 1024, 2048)))
 print("| filter | now |", " | ".join(f"{t} x {r}" for t, r in kinds), "|")
 best = [0.0, 0.0]
 for cin, cout in itertools.pairwise(widths[:4]):

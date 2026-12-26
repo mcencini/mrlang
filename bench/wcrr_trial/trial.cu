@@ -184,8 +184,8 @@ extern "C" MRLANG_API int trial(int I, int O, int T, int fixed, int rolled, cons
 #define K(i, o, t, f, r)                                                                       \
   if (I == i && O == o && T == t && fixed == f && rolled == r)                                 \
     k<i, o, t, f, r><<<blocks, VOXELS>>>(in, out, w, at, turn, nz, ny, nx, settings);
-#define KT(i, o, t) K(i, o, t, 0, 0) K(i, o, t, 0, 1) K(i, o, t, 1, 0) K(i, o, t, 1, 1)
-#define KK(i, o) KT(i, o, 2) KT(i, o, 4) KT(i, o, 8)
+#define KT(i, o, t) K(i, o, t, 1, 0) K(i, o, t, 1, 1)
+#define KK(i, o) KT(i, o, 3) KT(i, o, 4) KT(i, o, 5) KT(i, o, 6) KT(i, o, 7) KT(i, o, 8)
   KK(2, 4) KK(4, 8) KK(8, 16) KK(16, 8) KK(8, 4) KK(4, 2)
   return cudaGetLastError();
 }
@@ -199,7 +199,7 @@ extern "C" MRLANG_API int trial_gradient(int I, int O, int T, const float *in, c
 #define W(i, o, t)                                                                             \
   if (I == i && O == o && T == t)                                                              \
     k_w<i, o, t><<<rows, 27 * (i < 4 ? 1 : i / 4)>>>(in, back, (int64_t)nz * ny * nx, ny, nx, to, partial);
-#define WW(i, o) W(i, o, 1) W(i, o, 2) W(i, o, 4) W(i, o, 6)
+#define WW(i, o) W(i, o, 5) W(i, o, 6) W(i, o, 7) W(i, o, 8) W(i, o, 12)
   WW(2, 4) WW(4, 8) WW(8, 16)
   return cudaGetLastError();
 }
