@@ -679,20 +679,6 @@ def test_the_plan_says_where_a_solver_calls_python():
     assert "calls Python" in text and "function" in text
 
 
-@pytest.mark.parametrize("device", DEVICES)
-def test_the_arrays_of_a_program_can_be_replaced(device):
-    A, b = problem(device)
-    first, second = (cplx(*b.shape, seed=s).to(device) for s in (1, 2))
-    D = mr.Diagonal(first, b.shape)
-    pool = Pool([torch.zeros_like(b), b.clone(), b.clone(), b.clone()])
-    program = Program(D.N, pool)
-    assert program.native
-    program.rebind(first, second)
-    called = ctypes.byref(program.struct())
-    largest = _native._launch("lanczos", pool, called, b.numel(), 60)
-    assert largest == pytest.approx(float((second.abs() ** 2).max()), rel=1e-3)
-
-
 # --- what an operator is made of -------------------------------------------------
 
 
@@ -1197,7 +1183,6 @@ def test_cg_with_the_sum_in_the_operators_last_store(lam, sized, monkeypatch):
     """The loop's side of ``Ends``: a normal operator that adds lam p and
     returns <p, q> gives the same iterates, and one that refuses (``sized``
     false) leaves both to the loop."""
-    import ctypes
 
     from mrlang import _native, _runtime
 

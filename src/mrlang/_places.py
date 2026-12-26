@@ -170,7 +170,7 @@ def plan(
     # and 50.6, 209; 90 x 128 x 128 39.5, 196 and 10.3, 46; 4 x 240 x 240 9.9, 31 and
     # 3.1, 7.
     if asked is None and device.type == "cuda":
-        here = b.device == device == flat.maps.device
+        here = flat.kernels is None and b.device == device == flat.maps.device
         if here and _layout.folded(normal, device):
             return None
     # Along another axis where the products are faster so and nothing looks across it.
