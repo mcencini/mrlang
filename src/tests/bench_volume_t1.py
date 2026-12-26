@@ -20,7 +20,9 @@ of T1 for 0.4, 0.9 and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %;
 ``voxelwise`` in 4 steps 108 s, 3473 MiB, +5.7, +0.9, -5.8 %, in 6 (``6x60``) 144 s,
 +2.0, +0.9, -3.7 %.  With ``GRIDS``: ``fista`` in 3,1 steps 104 s, 3068 MiB and the
 maps of its four; ``voxelwise`` in 5,1 42 s, 3420 MiB, +2.8, +0.9, -4.4 %.  Less than
-5x3 iterations lose accuracy: 5x2 +11.0, +0.5, -12.0 %.
+5x3 iterations lose accuracy: 5x2 +11.0, +0.5, -12.0 %; more on the small grid gain it:
+``INNER=10x3,5x3`` 56 s, +0.5, +0.6, -1.2 %, ``10x5,5x3`` 76 s, -0.2, +0.4, +1.0 %, with
+0.7 and 0.4 of the root mean square errors of ``fista``.
 """
 
 import math
