@@ -2158,16 +2158,22 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       });
       const std::string w = "r.w" + std::to_string(keep);
       os << "#ifdef MRLANG_LINES_MANY\n"
-         << "\tMRLANG_DEVICE cplx load_kept(size_t g, unsigned line, unsigned "
+         << "\tstatic constexpr bool HOLDS = " << (model ? "false" : "true") << ";\n"
+         << "\tMRLANG_DEVICE cplx image(size_t g) const { return " << read << "; }\n"
+         << "\tMRLANG_DEVICE cplx load_kept(cplx v, size_t g, unsigned line, unsigned "
             "row, unsigned col, cplx* slot) const\n"
          << "\t{\n\t\tconst cplx map = "
-         << (map.pairs ? "pair_of(" + w + ", g)" : w + "[g]") << ";\n"
-         << "\t\tcplx v = " << read << ";\n\n\t\t*slot = map;\n";
+         << (map.pairs ? "pair_of(" + w + ", g)" : w + "[g]") << ";\n\n\t\t*slot = map;\n";
       handed();
       kept = "map";
       each(R, apply1);
-      os << "\t\treturn v;\n\t}\n#endif\n";
       kept = nullptr;
+      os << "\t\treturn v;\n\t}\n"
+         << "\tMRLANG_DEVICE cplx load_held(cplx v, size_t g, unsigned line, unsigned "
+            "row, unsigned col) const\n\t{\n";
+      handed();
+      each(R, apply1);
+      os << "\t\treturn v;\n\t}\n#endif\n";
     }
     os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; "
           "}\n};\n\n";

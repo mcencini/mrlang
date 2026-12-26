@@ -55,6 +55,7 @@ struct Planes {
 	unsigned* met;		/* a counter for each, 32 apart */
 	const cplx *t0, *t1;	/* the tables */
 	unsigned kept;		/* rows whose maps stay in shared memory, behind the sum */
+	unsigned held;		/* the image stays in the threads' registers */
 	unsigned room;		/* values of shared memory for the lines of either axis */
 
 	/* Shared memory: the tables, a tile for either axis, the sum. */
@@ -64,9 +65,9 @@ struct Planes {
 /* `slot`: where the map of a place stays in shared memory from the way there to the way
  * back, in the rows that there is room for (Planes::kept), if the compiler wrote how. */
 template <class In>
-MRLANG_DEVICE auto load_keeping(const In& in, size_t g, unsigned line, unsigned row, unsigned col, cplx* slot, int) -> decltype(in.load_kept(g, line, row, col, slot))
+MRLANG_DEVICE auto load_keeping(const In& in, size_t g, unsigned line, unsigned row, unsigned col, cplx* slot, int) -> decltype(in.load_kept(in.image(g), g, line, row, col, slot))
 {
-	return in.load_kept(g, line, row, col, slot);
+	return in.load_kept(in.image(g), g, line, row, col, slot);
 }
 
 template <class In>
@@ -120,6 +121,69 @@ struct FromPlane {
 		sum[i] = cadd(sum[i], (line < kept) ? part_keeping(out, g, v, line, row, col, maps + i, 0) : out.part(g, v, line, row, col));
 	}
 };
+
+/* Values of the image that a thread keeps in registers from one coil to the next.  Without
+ * them it is read again for every coil, 64 of 144 bytes a voxel at 256^2 with 8 coils. */
+#ifndef MRLANG_PLANE_HELD /* a test, whose blocks have few threads, names more */
+#define MRLANG_PLANE_HELD 8
+#endif
+
+/* Whether the loads take a value of the image that was read before, one that all coils share. */
+template <class In, class = void>
+struct TakesImage : std::false_type {};
+
+template <class In>
+struct TakesImage<In, std::enable_if_t<In::HOLDS>> : std::true_type {};
+
+/* The image of a block's columns into its threads' registers, in the order of `held_tile`. */
+template <class In>
+MRLANG_DEVICE void hold(const In& in, unsigned rows, unsigned n1, unsigned x0, unsigned T, cplx (&held)[MRLANG_PLANE_HELD], unsigned tid, unsigned n)
+{
+	Walk w(T, tid, n);
+
+	MRLANG_UNROLL
+	for (unsigned i = 0; i < MRLANG_PLANE_HELD; i++) {
+
+		held[i] = ((w.row < rows) && (x0 + w.col < n1)) ? in.image((size_t)w.row * n1 + x0 + w.col) : czero();
+		w.next();
+	}
+}
+
+/* A coil's tile from it, some maps asked for ahead (`ahead`, lines.cuh). */
+template <class In>
+MRLANG_DEVICE void held_tile(const In& in, unsigned rows, unsigned n1, unsigned x0, unsigned T, unsigned kept,
+		const cplx (&held)[MRLANG_PLANE_HELD], cplx* maps, cplx* tile, unsigned tid, unsigned n)
+{
+	const Row Q = row_across(T);
+	Walk w(T, tid, n);
+
+	MRLANG_UNROLL
+	for (unsigned i = 0; i < MRLANG_PLANE_HELD; i += MRLANG_AHEAD) {
+
+		cplx v[MRLANG_AHEAD];
+		Walk back = w;
+
+		MRLANG_UNROLL
+		for (unsigned k = 0; k < MRLANG_AHEAD; k++) {
+
+			const size_t g = (size_t)w.row * n1 + x0 + w.col;
+
+			v[k] = ((w.row >= rows) || (x0 + w.col >= n1)) ? czero()
+				: (w.row < kept) ? in.load_kept(held[i + k], g, w.row, 0, x0 + w.col, maps + w.row * T + w.col)
+				: in.load_held(held[i + k], g, w.row, 0, x0 + w.col);
+			w.next();
+		}
+
+		MRLANG_UNROLL
+		for (unsigned k = 0; k < MRLANG_AHEAD; k++) {
+
+			if (back.row < rows)
+				tile[(size_t)back.row * Q + back.col] = v[k];
+
+			back.next();
+		}
+	}
+}
 
 #ifndef MRLANG_LINES_ON_HOST	/* the tests have a card of their own (card_on_host) */
 
@@ -219,7 +283,17 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 	const Outer outer = { { l0, l1 }, 1, a.centred, 0 };
 	double total = 0.;
 
+	/* Where the lines go straight, a thread's places are others; the transforms of `Wide` and
+	 * `Heavy` leave no registers. */
+	using Loads = decltype(m.in(m.at(0)));
+	constexpr bool HOLDS = (0 == FIXED) && std::is_same<L, Light>::value && TakesImage<Loads>::value;
+	cplx held[MRLANG_PLANE_HELD];
+
 	for (unsigned f = slice; f < a.items; f += slices) {
+
+		if constexpr (HOLDS)
+			if (a.held && (x0 < a.n1))
+				hold(m.in(m.at(anew(f * a.count + own))), a.n0, a.n1, x0, T0, held, tid, n);
 
 		for (unsigned k = tid; k < a.n0 * T0; k += n)
 			sum[k] = czero();
@@ -233,7 +307,19 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			if (x0 < a.n1) {
 
 				const auto in = m.in(m.at(anew(image + own)));
-				strided_tile<(0 != FIXED)>(fwd, l0, ToPlane<decltype(in)>{ in, mine, maps, a.kept, x0, T0 }, true, T0, tile, r0, bx, 0, tid, n);
+				const ToPlane<decltype(in)> to{ in, mine, maps, a.kept, x0, T0 };
+				bool filled = false;
+
+				if constexpr (HOLDS)
+					if (a.held) {
+
+						held_tile(in, a.n0, a.n1, x0, T0, a.kept, held, maps, tile, tid, n);
+						strided_filled(fwd, l0, to, true, T0, tile, r0, bx, 0, tid, n);
+						filled = true;
+					}
+
+				if (!filled)
+					strided_tile<(0 != FIXED)>(fwd, l0, to, true, T0, tile, r0, bx, 0, tid, n);
 			}
 
 			meet(met, a.K);
@@ -273,7 +359,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 
 /* Whether the compiler wrote loads that keep the maps. */
 template <class Many>
-constexpr auto keeps(int) -> decltype(Many::in(std::declval<const Many&>().at(0)).load_kept(0, 0, 0, 0, nullptr), true) { return true; }
+constexpr auto keeps(int) -> decltype(Many::in(std::declval<const Many&>().at(0)).load_kept(cplx{}, 0, 0, 0, 0, nullptr), true) { return true; }
 
 template <class Many>
 constexpr bool keeps(long) { return false; }
@@ -326,6 +412,11 @@ bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, 
 	/* So many eighths of the rows at most, for comparisons. */
 	if (const char* most = getenv("MRLANG_PLANES_KEPT"))
 		a.kept = std::min(a.kept, (unsigned)atoi(most) * a.n0 / 8);
+
+	/* 0: read for every coil, for comparisons. */
+	const char* const holds = getenv("MRLANG_PLANES_HELD");
+
+	a.held = (a.n0 * a.T0 <= MRLANG_PLANE_HELD * MRLANG_PLANE_THREADS) && ((nullptr == holds) || ('0' != holds[0]));
 
 	const size_t room = way.room + mrlang::planes::maps(a.kept, way.T0);
 

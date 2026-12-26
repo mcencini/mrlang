@@ -168,6 +168,25 @@ def test_maps_with_room_for_some_rows(eighths, tmp_path, monkeypatch):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("kind", ["one image", "zero-filled", "basis"])
+def test_an_image_held_in_registers_or_read_for_every_coil(kind, tmp_path, monkeypatch):
+    """The same answer to the bit, whichever way."""
+    if kind == "one image":
+        op, x = at_its_own_size(3, 3, 24, 16)
+    else:
+        op, x = made_of("slices" if kind == "zero-filled" else "slices, basis", None)
+    found = []
+    for held in "10":
+        monkeypatch.setenv("MRLANG_PLANES_HELD", held)
+        (tmp_path / held).mkdir()
+        y, together = ran(op, x, tmp_path / held, processors=3)
+        assert together >= 1
+        found.append(y)
+    want = op(x)
+    assert (found[0] - want).norm() / want.norm() < 1e-5
+    assert torch.equal(*found)
+
+
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("places", [5, 40])
 def test_places_along_the_readout(places, storage, tmp_path):

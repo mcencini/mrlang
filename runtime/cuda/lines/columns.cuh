@@ -534,12 +534,17 @@ struct Ahead {
 
 		MRLANG_DEVICE cplx load(size_t g) const { return cmul(r.map(0, r.at + g), r.src[g]); }
 
-		MRLANG_DEVICE cplx load_kept(size_t g, unsigned, unsigned, unsigned, cplx* slot) const
+		static constexpr bool HOLDS = true;
+
+		MRLANG_DEVICE cplx image(size_t g) const { return r.src[g]; }
+		MRLANG_DEVICE cplx load_held(cplx v, size_t g, unsigned, unsigned, unsigned) const { return cmul(r.map(0, r.at + g), v); }
+
+		MRLANG_DEVICE cplx load_kept(cplx v, size_t g, unsigned, unsigned, unsigned, cplx* slot) const
 		{
 			const cplx map = r.map(0, r.at + g);
 
 			*slot = map;
-			return cmul(map, r.src[g]);
+			return cmul(map, v);
 		}
 	};
 
