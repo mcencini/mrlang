@@ -190,8 +190,12 @@ smaller (`grid_compress`).
   lanes.  A readout is copied before it is overwritten, so `out=y` works.
 - Reading the correlation's table, 64 nodes for each of its entries, is most of the time.
   A cubic along each axis in turn with a line along the others is right to the same fourth
-  order from 32, but 10 to 15 % further from the correlation itself.  It is a trial
-  (`_FEW` in `_igrog.py`), not the default.
+  order from 32.  It is 10 to 15 % further from the correlation itself, which neither the
+  samples nor the images show: on an A40, with 6, 16 and 32 coils, spirals and spokes, with
+  and without noise, converged images are as far from the truth as from all 64 nodes, 0.17
+  to 0.23, within 5e-6.  The two images are 0.8 to 1.3e-4 apart; rounding alone makes 0.7 to
+  1.0e-4, a table twice as fine 1.3 to 2.7e-4.  It takes 10 to 31 % less time in the same
+  memory (`bench/gridding_accuracy.py`).
 - A card gets `batch` samples at a time.  Its kernel takes 36 coils with 3
   sources, where bartorch stops at 16.
 
@@ -205,8 +209,8 @@ bartorch 0.0.63):
 | mrlang | 3.8 s | 348 MiB, 230 of them the result |
 | mrlang, `out=y` | 3.8 s | 174 MiB |
 
-The two differ by 8e-5 on samples that are pure noise and by 3e-6 on those of an
-object; mrlang is the nearer of the two to the kernels in double precision.
+From all nodes the two differ by 8e-5 on samples that are pure noise and by 3e-6 on those
+of an object; mrlang is the nearer of the two to the kernels in double precision.
 
 The same on an A40, from samples in host memory (556ed67, bartorch 0.0.55;
 2026-12-24):

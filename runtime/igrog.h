@@ -160,7 +160,8 @@ MRLANG_HD float line(float r, int i) { return i == 1 ? 1 - r : i == 2 ? r : 0.f;
 //   C P P + P C P + P P C - 2 P P P   (C P + P C - P P in the plane)
 //
 // is right to the same fourth order from 32 nodes of 64 (12 of 16 in the plane), and reading
-// the table is most of the gridding's time; its error is 10 to 15 % larger.  `few` asks for it.
+// the table is most of the gridding's time; its error is 10 to 15 % larger,
+// and images do not show it (docs/design/memory-and-streams.md).  `few` asks for it.
 //
 // A run along the last axis, at nodes i and j of those before it (i = 0 in the plane), weighs
 // node l by `lines` P_l + `cubics` C_l.  With `few` those outside have the middle two only,

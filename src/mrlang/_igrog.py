@@ -61,9 +61,9 @@ class _Problem(ctypes.Structure):
     ]
 
 
-#: Read half of the nodes of the correlation's table (``run`` in runtime/igrog.h).  A
-#: trial, for bench/gridding_accuracy.py: its interpolation error is 10 to 15 % larger.
-_FEW = False
+#: Read half of the nodes of the correlation's table (``run`` in runtime/igrog.h): the
+#: same images, by bench/gridding_accuracy.py, in 10 to 30 % less time.
+_FEW = True
 #: Runs of that table a thread of a card asks for at once: 1 or 4; 0 for its choice.
 _AT_ONCE = 0
 

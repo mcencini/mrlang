@@ -135,8 +135,9 @@ def test_the_kernels_are_those_of_the_formula(device, spatial, few, monkeypatch)
 
 @pytest.mark.parametrize("spatial", [(32, 32), (18, 20, 17)])
 @pytest.mark.parametrize("spacing", [1.0, None])
-def test_equal_to_bartorch(spatial, spacing):
+def test_equal_to_bartorch(spatial, spacing, monkeypatch):
     theirs = pytest.importorskip("bartorch.tools._igrog")
+    monkeypatch.setattr(_igrog, "_FEW", False)  # theirs reads all nodes
     _, _, kspace, traj, calib = scene(spatial)
     y = kspace(traj)
     noise = torch.randn(y.shape, dtype=torch.complex64)

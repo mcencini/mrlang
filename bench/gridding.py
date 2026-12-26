@@ -5,13 +5,13 @@ each quarter of the scan.
 
     python bench/gridding.py [cuda|cpu] [who=mrlang|bartorch] [frames=500]
         [coils=6] [samples=host|card] [inplace=1] [keep=FILE] [repeats=3]
-        [at_once=1|4]
+        [at_once=1|4] [few=0|1]
 
 One library per process.  Peak: what the process takes in memory beyond the
 data it was given, of the host and of the card.  ``keep`` stores the result, or
 says how far it is from one already there.  The samples are noise, on which
 single precision shows most.  ``at_once``: runs of the table a card's thread reads at
-once, in place of mrlang's choice.
+once, in place of mrlang's choice; ``few=0``: all nodes of it, not half.
 """
 
 import pathlib
@@ -62,6 +62,7 @@ if who == "mrlang":
     from mrlang import tools
 
     own._AT_ONCE = int(given.get("at_once", 0))
+    own._FEW = given.get("few", "1") == "1"
 
     def run():
         out = y if "inplace" in given else None
