@@ -178,6 +178,7 @@ def test_a_way_is_completed_from_any_kind_of_its_weights(catalog):
         F = mr.FFT(C.oshape, axes=(2, 3), centred=True)
         N = C.H @ F.H @ mr.Diagonal(torch.rand(3, *n), F.oshape, storage=weights)
         found = {form(v, even=True)[0] for v in variants(N @ F @ C)}
-        assert len(found) == 8  # two kinds of maps, shared or not, one pattern or each
+        # Two kinds of maps, shared or not, one weight or one each, real or complex.
+        assert len(found) == 16
         texts |= found
-    assert len(texts) == 8
+    assert len(texts) == 16
