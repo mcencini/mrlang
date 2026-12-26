@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ctypes
 import itertools
+import math
 import mmap
 import os
 from collections.abc import Callable
@@ -43,6 +44,10 @@ _WHOLE = 16 << 20
 #: Frames in memory up to this size are copied to a page-locked array by the reader,
 #: from which a card reads them: 59 MiB, 14.2 ms a frame of GRAPPA without and 9.6 with.
 _LOCKED = 128 << 20
+
+#: Small frames go to a card and back several at a time, up to this much of them, where
+#: an operator makes the images: what a step costs beside its work is 0.8 ms.
+_GROUP = 8 << 20
 
 #: Images solved for together at most.  Bringing the maps is a fifth of a short
 #: solve (10 iterations), so that eight images leave little to gain.
@@ -83,7 +88,8 @@ def series(
         the data of one frame are in use and not of ``n``.
     together : int, optional
         ``n``.  By default as many images as take the memory of one frame, up to 8,
-        with ``prepare``, and 1 without.
+        with ``prepare``, and 1 without; where ``solve`` is an operator on a card, as
+        many frames as take 8 MiB, up to 8.
     device : optional
         Where the frames go before ``prepare`` or ``solve``.  Images come back.  A
         card is brought the next frame while it computes, where that takes no more
@@ -111,11 +117,15 @@ def series(
     ):
         asked = solve if prepare is None else prepare
         source, back = _Frames(y, device, asked), _Back()
+        if together is None and prepare is None and isinstance(solve, LinearOperator):
+            source.join(count)
+        group = source.group
+        steps = -(-count // group)
         ahead = reader.submit(source.bring, 0)
         held, taken, first, written = [], [], 0, None
-        for i in range(count):
+        for i in range(steps):
             frame, there = ahead.result()
-            if i + 1 < count:
+            if i + 1 < steps:
                 ahead = reader.submit(source.bring, i + 1)
             taken.append(frame)
             if there is not None:  # made by the reader's stream
@@ -134,9 +144,12 @@ def series(
                     # An image and its solution.
                     image = 2 * held[0].numel() * held[0].element_size()
                     together = min(_MOST, max(1, source.size // max(1, image)))
-            if len(held) < together and i + 1 < count:
+            if len(held) < together and i + 1 < steps:
                 continue
-            stack = held[0][None] if len(held) == 1 else torch.stack(held)
+            if group > 1:
+                stack = held[0]
+            else:
+                stack = held[0][None] if len(held) == 1 else torch.stack(held)
             if len(held) > 1:
                 source.back(*taken)
                 taken.clear()
@@ -147,6 +160,7 @@ def series(
                     f"solve made {tuple(images.shape)} of {tuple(stack.shape)}: an "
                     "image for every frame, along the first axis"
                 )
+            done = first + len(stack)
             del stack
             images = back.host(images)
             if any(_shared(images, frame) for frame in taken):
@@ -158,7 +172,7 @@ def series(
             else:
                 out = _made(out, count, images)
             written = writer.submit(_write, out, first, images)
-            first = i + 1
+            first = done
             del images
         written.result()
     return out
@@ -182,6 +196,7 @@ class _Frames:
         # A card reads such memory by itself, at twice the speed or more.
         self.pinned = self.device is not None and self.device.type == "cuda"
         self.size = 0  # of a frame as it was given
+        self.group = 1  # frames read in one go
         self.asked, self.few, self.rows = asked, None, None
         in_file = getattr(y, "_mmap", None) is not None or (
             isinstance(y, torch.Tensor)
@@ -194,6 +209,38 @@ class _Frames:
             found = _lattice.from_lines(asked, there)
             if found is not None:
                 self.few, self.rows = found
+
+    def join(self, count: int) -> None:
+        """Small frames are read several at a time from here on."""
+        if not self.pinned or count == 1:
+            return
+        part = self.y[0]
+        shape = tuple(part.shape)
+        if shape != self.asked.ishape or not self._plain(part):
+            return
+        size = part.nbytes if self.few is None else 8 * math.prod(self.few.ishape)
+        self.group = min(_MOST, count, max(1, _GROUP // max(1, size)))
+        self.count = count
+
+    @staticmethod
+    def _plain(part) -> bool:
+        """Whether a frame lies in host memory or a file, one line behind the other."""
+        if isinstance(part, torch.Tensor):
+            here = part.device.type == "cpu" and part.dtype == torch.complex64
+            return here and not part.is_conj() and part.is_contiguous()
+        return part.dtype.str == "<c8" and part.flags.c_contiguous
+
+    def _several(self, i: int) -> torch.Tensor:
+        shape = self.asked.ishape if self.few is None else self.few.ishape
+        new = partial(
+            torch.empty, (self.group, *shape), dtype=torch.complex64, pin_memory=True
+        )
+        into = self._array(new)
+        first = i * self.group
+        into = into[: min(self.group, self.count - first)]
+        for j, one in enumerate(into):
+            self._fill(self.y[first + j], one)
+        return into
 
     def way(self, frame: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
         """What is applied to a frame as it was read."""
@@ -220,6 +267,8 @@ class _Frames:
     def read(self, i: int) -> torch.Tensor:
         import numpy as np
 
+        if self.group > 1:
+            return self._several(i)
         part = self.y[i]
         self.size = part.nbytes
         if (lines := self._lines(part)) is not None:
@@ -257,28 +306,32 @@ class _Frames:
             return None
         if not self.pinned and self.size < _WHOLE:
             return None
-        if isinstance(part, torch.Tensor):
-            if part.device.type != "cpu" or part.dtype != torch.complex64:
-                return None
-            if part.is_conj() or not part.is_contiguous():
-                return None
-            whole = part
-        else:
-            if part.dtype.str != "<c8" or not part.flags.c_contiguous:
-                return None
-            # Not from_numpy, which warns of an array that cannot be written to.
-            memory = (ctypes.c_char * part.nbytes).from_address(part.ctypes.data)
-            whole = torch.frombuffer(memory, dtype=torch.complex64)
-        n = part.shape[-1]
+        if not self._plain(part):
+            return None
         new = partial(
             torch.empty, self.few.ishape, dtype=torch.complex64, pin_memory=self.pinned
         )
         into = self._array(new)
+        self._fill(part, into)
+        return into
+
+    def _fill(self, part, into: torch.Tensor) -> None:
+        """``into`` from a frame: the lines that ``few`` takes, or all of it."""
+        if isinstance(part, torch.Tensor):
+            whole = part
+        else:
+            # Not from_numpy, which warns of an array that cannot be written to.
+            memory = (ctypes.c_char * part.nbytes).from_address(part.ctypes.data)
+            whole = torch.frombuffer(memory, dtype=torch.complex64)
+        if self.few is None:
+            if not (hasattr(part, "_mmap") and _read_from_file(part, into.numpy())):
+                into.copy_(whole.view(into.shape))
+            return
+        n = part.shape[-1]
         whole, few = whole.view(-1, n), into.view(-1, n)
         pick = _pick if self.pinned else _pick_alone
         if not _lines_from_file(part, whole, self.rows, few, pick):
             pick(whole, self.rows, few)
-        return into
 
     def _array(self, new: Callable[[], torch.Tensor]) -> torch.Tensor:
         into = self.spare.pop() if self.spare else new()

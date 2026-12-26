@@ -1,5 +1,6 @@
 """Series of frames from a file to a file, in the memory of a few frames."""
 
+import math
 import subprocess
 import sys
 
@@ -252,6 +253,8 @@ def test_only_the_acquired_lines_are_read(way, source, at_hand, tmp_path, monkey
 @pytest.mark.parametrize("source", ["tensor", "array", "npy"])
 @pytest.mark.parametrize("way", WAYS)
 def test_only_the_acquired_lines_go_to_a_card(way, source, tmp_path, monkeypatch):
+    from mrlang import _files
+
     shapes = _lines_read(monkeypatch)
     A, k = _on_the_grid(way)
     want = torch.stack([A(v) for v in k])
@@ -262,4 +265,17 @@ def test_only_the_acquired_lines_go_to_a_card(way, source, tmp_path, monkeypatch
     got = mr.series(A.to("cuda"), given, device="cuda")
     assert float((got - want).norm() / want.norm()) < 1e-6
     some = "rule" not in way
+    # All three at once, small as they are; one by one where that is asked for.
+    assert [shape[0] for shape in shapes] == [3]
+    shapes[:] = [shape[1:] for shape in shapes]
+    assert all((shape != tuple(k[0].shape)) == some for shape in shapes)
+    monkeypatch.setattr(_files, "_GROUP", 2 * 8 * math.prod(shapes[0]))
+    shapes.clear()
+    got = mr.series(A.to("cuda"), given, device="cuda")
+    assert float((got - want).norm() / want.norm()) < 1e-6
+    assert [shape[0] for shape in shapes] == [2, 1]
+    shapes.clear()
+    got = mr.series(A.to("cuda"), given, device="cuda", together=1)
+    assert float((got - want).norm() / want.norm()) < 1e-6
+    assert len(shapes) == 3
     assert all((shape != tuple(k[0].shape)) == some for shape in shapes)
