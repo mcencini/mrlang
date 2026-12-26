@@ -2544,3 +2544,207 @@ def test_a_step_with_a_prior_says_what_it_does_not_learn():
     block.alpha.requires_grad_()
     with pytest.raises(NotImplementedError, match="alpha and redu"):
         block(block.start(M, M(x0), x0))
+
+
+def array_waveforms(channels=3, samples=60, seed=11):
+    """Waveforms in tesla whose sum turns by about a radian in 0.6 ms."""
+    b1 = torch.randn((channels, samples), dtype=torch.complex64, generator=gen(seed))
+    return b1 * 6e-6 + 3e-6
+
+
+def of_an_array(pulses, count=12, dt=1e-5, gradient=None, shims=None, **how):
+    """``count`` pulses that take turns, phase cycled, one shimmed among them."""
+    t = mr.Train().invert(0.9).wait(15e-3)
+    for i in range(count):
+        t.array_pulse(pulses[i % len(pulses)], dt, 0.4 * i * i, gradient=gradient)
+        t.sample(0.4 * i * i).wait(9e-3).dephase(1)
+        if shims is not None:
+            t.pulse(0.3, 0.1 * i, shim=shims[i % len(shims)]).sample()
+            t.wait(4e-3).dephase(1)
+    return mr.EPGSequence(t, **how)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("pools", ["", "B and bound"])
+def test_an_array_that_plays_one_waveform_is_a_shim(device, pools):
+    """In phase all along, a waveform per channel turns as a shimmed hard pulse."""
+    n, samples, dt = 9, 50, 1e-5
+    T1, T2, B1 = tissue(n)
+    maps = {"T1": T1, "T2": T2, "B1": B1, **pools_of_tissue(pools, n)}
+    maps = {k: v.to(device) for k, v in maps.items()}
+    fields = array_of(n).to(device)
+    flip = 0.7
+    level = flip / (2 * math.pi * mr.design.GAMMA * samples * dt)
+    shape = mr.PulseShape(torch.ones(2000), samples * dt / 2000) if pools else None
+    ours, theirs = mr.Train(), mr.Train()
+    for i in range(12):
+        shim, phase = SHIMS[i % 2], 0.4 * i * i
+        b1 = level * shim[:, None].expand(-1, samples)
+        ours.array_pulse(b1, dt, phase).sample(phase).wait(9e-3).dephase(1)
+        theirs.pulse(flip, phase, shape, shim).sample(phase).wait(9e-3).dephase(1)
+    got = mr.EPGSequence(ours)(**maps, transmit=fields)
+    want = mr.EPGSequence(theirs)(**maps, transmit=fields)
+    assert rel(got, want) < (1e-3 if pools else 1e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_off_resonance_goes_on_during_an_array_pulse(device):
+    """As in the waits between many small pulses, whose sense is the train's."""
+    n, samples, dt = 9, 50, 2e-5
+    T1, T2 = torch.full((2, n), 1e7, device=device)
+    maps = {"T1": T1, "T2": T2, "B0": torch.linspace(-200, 150, n, device=device)}
+    fields, small = array_of(n).to(device), 0.9 / samples
+    level = small / (2 * math.pi * mr.design.GAMMA * dt)
+    whole, apart = mr.Train(), mr.Train()
+    for i in range(3):
+        shim, half = SHIMS[i % 2], samples * dt / 2
+        b1 = level * shim[:, None].expand(-1, samples)
+        whole.wait(half).array_pulse(b1, dt, 0.5 * i).wait(half)
+        for _ in range(samples):
+            apart.wait(dt / 2).pulse(small, 0.5 * i, shim=shim).wait(dt / 2)
+        for t in (whole, apart):
+            t.sample().wait(2e-3).dephase(1)
+    got = mr.EPGSequence(whole)(**maps, transmit=fields)
+    assert rel(got, mr.EPGSequence(apart)(**maps, transmit=fields)) < 1e-4
+
+
+def test_blochsim_gives_the_same_waveforms_per_channel():
+    """The rotations of its ``dynamic_pair``, which has the field's own turn in."""
+    pytest.importorskip("blochsim")
+    from blochsim.sequence._description import RfDefinition, RfShape
+    from blochsim.sequence._transition import dynamic_pair
+
+    n, dt = 11, 1e-5
+    T1, T2, _ = tissue(n)
+    fields, b0 = array_of(n), torch.linspace(-90, 120, n)
+    b1 = array_waveforms()
+    # Their pulses are a flip times a shape of unit area: a constant one, and weights.
+    samples = b1.shape[1]
+    flat = RfDefinition(
+        id=0,
+        bandwidth_hz=0.0,
+        num_bands=1,
+        band_frequency_offsets_hz=(0.0,),
+        band_bandwidth_hz=0.0,
+        total_b1sq_power=1.0,
+        magnitude=RfShape(
+            num_uncompressed=samples, samples=torch.ones(samples).numpy()
+        ),
+    )
+    flip = 2 * math.pi * mr.design.GAMMA * samples * dt * 1e-6
+    a, b = dynamic_pair(
+        flat,
+        fields.mT,
+        weights=b1 * 1e6,
+        flip=flip,
+        off_resonance_hz=b0,
+        rf_raster_time_s=dt,
+    )
+    t = mr.Train().array_pulse(b1, dt, 0.3)
+    s = mr.EPGSequence(t.sample())
+    pair = s._rotations({"B0": -b0}, fields, None, ())["rotations"]
+    got_a, got_b = (torch.complex(pair[:, i], pair[:, i + 1]) for i in (0, 2))
+    turned = torch.polar(torch.ones(n), math.pi * b0 * samples * dt)
+    assert rel(got_a, a.to(torch.complex64) * turned) < 1e-5
+    assert rel(got_b, b.to(torch.complex64)) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_waveforms_per_channel_against_every_spin(device):
+    """The first sample of a train, and an echo, from the magnetization of spins."""
+    n, dt = 7, 1e-5
+    fields, b0 = array_of(n), torch.linspace(-60, 80, n)
+    b1, samples = array_waveforms(), 60
+    where = torch.randn((3, n), generator=gen(3)) * 0.05
+    G = torch.randn((samples, 3), generator=gen(4)) * 2e-3
+    G -= G.mean(0)
+    t = mr.Train().array_pulse(b1, dt, 0.7, gradient=G)
+    t.wait(samples * dt / 2).sample()
+    long = torch.full((n,), 1e7)
+    on = [x.to(device) for x in (long, long)]
+    y = mr.EPGSequence(t)(
+        *on,
+        B0=b0.to(device),
+        transmit=fields.to(device),
+        positions=where.to(device),
+    )
+    turned = b1 * complex(math.cos(0.7), math.sin(0.7))
+    M = mr.play_pulse(
+        *(turned, dt), gradient=G, positions=where.mT, off_resonance=-b0, maps=fields
+    )
+    assert rel(y[0].cpu(), torch.complex(M[:, 0], M[:, 1])) < 1e-4
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("repetitions", [1, "auto"])
+@pytest.mark.parametrize("pools", ["", "B and bound"])
+def test_gradients_by_waveforms_fields_and_shims(repetitions, device, pools):
+    n = 9
+    T1, T2, B1 = (x.to(device) for x in tissue(n))
+    more = {k: v.to(device) for k, v in pools_of_tissue(pools, n).items()}
+    more["B0"] = torch.linspace(-20, 30, n, device=device)
+    b1s = [array_waveforms(seed=s) for s in (1, 2)]
+    where = (torch.randn((3, n), generator=gen(3)) * 0.05).to(device)
+    given = {
+        "waveforms": torch.stack(b1s),
+        "gradient": torch.randn((60, 3), generator=gen(4)) * 2e-3,
+        "shims": torch.stack(SHIMS),
+        "fields": array_of(n).to(device),
+        "B0": more["B0"],
+        "B1": B1,
+        "T1": T1,
+    }
+    size = {"waveforms": 1e-6, "gradient": 1e-3, "B0": 10.0, "T1": 100.0}
+
+    def loss(**new):
+        v = given | new
+        sequence = of_an_array(
+            list(v["waveforms"]),
+            gradient=v["gradient"],
+            shims=list(v["shims"]),
+            repetitions=repetitions,
+        )
+        maps = dict(more, T1=v["T1"], T2=T2, B1=v["B1"], B0=v["B0"])
+        y = sequence.derivatives("T1", **maps, transmit=v["fields"], positions=where)
+        c = torch.randn(y.shape, dtype=torch.complex128, generator=gen(4)).to(device)
+        c[1:] *= 1e3
+        return (y.to(torch.complex128) * c.conj()).real.sum()
+
+    leaves = {k: v.clone().requires_grad_() for k, v in given.items()}
+    loss(**leaves).backward()
+    for i, (name, v) in enumerate(given.items()):
+        # Along the gradient's signs, or single precision is lost in the sum.
+        g = leaves[name].grad
+        d = torch.rand(v.shape, generator=gen(20 + i)).to(v.device) * g.sgn()
+        d = d * size.get(name, 1.0)
+        h = 2e-2
+
+        def at(s, name=name, v=v, d=d):
+            return float(loss(**{name: v + s * d}))
+
+        want = (8 * (at(h) - at(-h)) - at(2 * h) + at(-2 * h)) / (12 * h)
+        got = float((g.conj() * d).sum().real)
+        assert got == pytest.approx(want, rel=1e-2), name
+
+
+def test_an_operator_of_waveforms_per_channel():
+    n, fields = 9, array_of(9)
+    T1, T2, B1 = tissue(n)
+    s = of_an_array([array_waveforms(seed=s) for s in (1, 2)])
+    whole = s(T1, T2, B1=B1, transmit=fields)
+    M = s.operator((n,), "T1", "T2", known={"B1": B1, "transmit": fields})
+    x = M.initial(1.0, T1=T1, T2=T2)
+    assert rel(M(x), whole) < 1e-6
+    J, h = M._simulate(x, True), 5.0
+    want = (
+        s(T1 + h, T2, B1=B1, transmit=fields) - s(T1 - h, T2, B1=B1, transmit=fields)
+    ) / (2 * h)
+    assert rel(J[:, 0], want) < 1e-2
+    with pytest.raises(NotImplementedError, match="B1"):
+        s.operator((n,), "B1", known={"T1": T1, "T2": T2, "transmit": fields})
+    with pytest.raises(ValueError, match="channels"):
+        s(T1, T2, transmit=array_of(n, channels=2))
+    with pytest.raises(ValueError, match="positions"):
+        of_an_array([array_waveforms()], gradient=torch.zeros(60, 3))(
+            T1, T2, transmit=fields
+        )

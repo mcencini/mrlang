@@ -801,6 +801,11 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `shims[3 * shim + (0:3), voxel]` is what the pulse's flip is multiplied by
     and the cos and sin of what its phase gains, for the shim in
     `pulse_ints[i, 6]`; with `pools` in column 7.
+    A pulse flagged as one of an array, each channel of which plays a waveform, has a
+    rotation of its own in every voxel.  Two rows of three hold it: the
+    Cayley-Klein pair `(a, b)`, real before imaginary, at a phase of zero, and the
+    root of the squared field's integral, which is what a semisolid pool absorbs
+    of in the place of the flip.
 
     `pools` replaces T1 and T2 by what an interval does to several pools of
     one voxel that exchange magnetization: `pools` of them precess and are
