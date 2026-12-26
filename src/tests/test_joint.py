@@ -602,6 +602,80 @@ def test_within_voxels_is_the_inverse(P, reals, voxel_passes):
     assert rel(got[P + 1 :], x[P + 1 :] / 4) < 1e-6
 
 
+@pytest.mark.parametrize("P, reals", [(3, 0), (3, 1), (3, 2), (3, 3), (6, 4)])
+def test_within_voxels_and_the_density_of_the_samples(P, reals, voxel_passes):
+    """``M^T F^H d^-1 F M``, for ``M`` the inverse of the factor in each voxel."""
+    from mrlang._precond import WithinVoxels
+
+    spatial = 8, 6
+    a = torch.randn(P, 2 * P, *spatial, generator=torch.manual_seed(1))
+    whole = torch.einsum("ik...,jk...->ij...", a, a)
+    scale, order = cplx(*spatial, seed=2), [*range(P)]
+    B = torch.stack([whole[i, j] for i in range(P) for j in range(i + 1)])
+    size = torch.ones(P, *spatial)
+    size[:reals] = scale.abs()
+    whole = whole * size * size[:, None] + 0.5 * torch.eye(P)[..., None, None]
+    whole = whole.movedim((0, 1), (-2, -1))
+    d = 0.1 + torch.rand(spatial, generator=torch.manual_seed(4))
+    shape = (P + 3, *spatial)
+    how = dict(other=4.0, shift=0.5, spectrum=d)
+    M = WithinVoxels(shape, B, order, reals, scale, **how)
+    x = cplx(*shape, seed=3)
+    x[:reals] = x[:reals].real
+    phase = torch.ones(P, *spatial, dtype=torch.complex64)
+    phase[reals:] = torch.sgn(scale)
+    seen = (x[:P] * phase.conj()).movedim(0, -1)[..., None]
+    inverse = torch.linalg.inv(torch.linalg.cholesky(whole))
+    alone = torch.linalg.inv(torch.linalg.cholesky(whole[..., reals:, reals:]))
+    other = torch.zeros_like(inverse)
+    other[..., reals:, reals:] = alone
+    u = torch.complex(inverse @ seen.real, other @ seen.imag)[..., 0].movedim(-1, 0)
+    F = mr.FFT(u.shape, axes=(1, 2), centred=True)
+    u = F.H((1 + M.SPREAD) / (d + M.SPREAD) * F(u)).movedim(0, -1)[..., None]
+    want = torch.complex(inverse.mT @ u.real, other.mT @ u.imag)[..., 0]
+    got = M(x)
+    assert rel(got[:P], want.movedim(-1, 0) * phase) < 2e-2  # in bfloat16
+    assert rel(got[P:], x[P:] / 4) < 1e-6
+    # Symmetric and positive, which conjugate gradients need.
+    z = cplx(*shape, seed=6)
+    z[:reals] = z[:reals].real
+    one = torch.vdot(z.flatten(), M(x).flatten())
+    two = torch.vdot(M(z).flatten(), x.flatten())
+    assert abs((one - two).real) < 1e-5 * float(x.norm() * z.norm())
+    assert float(torch.vdot(x.flatten(), M(x).flatten()).real) > 0
+
+
+def test_the_density_of_radial_spokes_in_a_step():
+    """``mr.Voxelwise(density=True)`` ends in the same place, in fewer products."""
+    from mrlang._model import _Problem
+
+    spatial = (16, 16, 16)
+    G = mr.JointCoils(balanced(spatial), 2)
+    way = cplx(12, 60, 3, seed=1).real
+    way = way / way.norm(dim=-1, keepdim=True)
+    k = way[:, :, None] * (torch.arange(32) / 2 - 8)[:, None]
+    F = mr.DynamicNUFFT(k.flatten(1, 2), G.oshape) @ G
+    x = torch.zeros(G.ishape, dtype=torch.complex64)
+    x[:3] = torch.tensor([1.0, 3.0, 1.0])[:, None, None, None]
+    maps = torch.ones(2, *spatial, dtype=torch.complex64)
+    maps[1] *= torch.linspace(0.5, 1, 16) + 0j
+    G.coefficients(x).copy_(mr.cg(G.smooth.N, G.smooth.H(maps), iters=30, lam=1e-6))
+    _, N, _ = _Problem(F, F(x)).step(x)
+    want = cplx(*G.ishape, seed=5)
+    want[:2], want[3:] = want[:2].real, 0
+    _, rho, _ = N.within(mr.Voxelwise(), 0.0, False)
+    b = N(want) + rho * want
+    left = []
+    for density in (False, True):
+        M, _, _ = N.within(mr.Voxelwise(density=density), 0.0, False)
+        S = N + rho * mr.Identity(N.ishape)
+        for iters in (25, 300):
+            how = dict(iters=iters, tol=1e-6, precond=M)
+            left.append(rel(mr.cg(S, b, **how)[:3], want[:3]))
+    assert left[2] < 0.6 * left[0]
+    assert max(left[1], left[3]) < 2e-2
+
+
 @pytest.mark.parametrize("smooth", [False, True])
 def test_irgnm_preconditioned_within_voxels(smooth, monkeypatch):
     """The minimum of fista, and its gradient by the prior's weight."""

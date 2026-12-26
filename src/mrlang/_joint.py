@@ -26,7 +26,7 @@ import torch
 from ._algebra import _Block, hstack
 from ._apply import _run
 from ._between import Between
-from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
+from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
 from ._precond import Voxelwise, WithinVoxels, _Within
@@ -400,7 +400,7 @@ class JointCoils(NonlinearOperator):
         smooth: LinearOperator | None = None,
         slices: bool = False,
     ) -> None:
-        self.model, self.coils = model, int(coils)
+        self.model, self.coils, self.slices = model, int(coils), bool(slices)
         self.maps, *spatial = model.ishape
         if smooth is None:
             each = [880.0] * len(spatial)
@@ -616,6 +616,27 @@ class FrameByFrame:
             self._density = [d / v.numel() for d in self._density]
         return self._density
 
+    def spectrum(self) -> torch.Tensor:
+        """The mean of the images' ``E^H E`` as a number a point of k-space, whose
+        centre is in the middle, and one on average: from the images of a point,
+        faded out towards the edges, which leaves nothing below zero."""
+        spatial = self.shape[1:]
+        if self.few is not None or self.G.slices:
+            raise NotImplementedError(
+                "density= is for encodings of single images, one slice or volume each"
+            )
+        point = self.y.new_zeros((1, *spatial))
+        point[(0, *(n // 2 for n in spatial))] = 1
+        seen = torch.zeros_like(point)
+        for a, A in self.terms:
+            seen.add_(A._slab(1, None).N(point), alpha=abs(a) ** 2)
+        for axis, n in enumerate(spatial, 1):
+            fade = 1 - (torch.arange(n, device=seen.device) - n // 2).abs() * (2 / n)
+            seen *= fade.view(-1, *(1,) * (len(spatial) - axis))
+        axes = tuple(range(1, len(spatial) + 1))
+        d = FFT(seen.shape, axes=axes, centred=True)(seen).real[0].clamp(min=0)
+        return d / d.mean()
+
     def each_coil(self) -> bool:
         """Whether the coils go one by one."""
         room = 8 * self.G.coils * math.prod(self.shape[1:])
@@ -750,6 +771,12 @@ def _within(
     order = [m for m in (*range(real.count, maps), *range(real.count)) if m != smooth]
     reals = sum(m < real.count for m in order)
     s = getattr(normal.s, "amplitude", normal.s)  # of `Halves`
+    spectrum = None
+    if precond.density:
+        if smooth is not None:
+            raise NotImplementedError("density= is not for models with a smooth map")
+        spectrum = normal.spectrum()
+        order = order[-reals:] + order[:-reals] if reals else order
     B = Between(s, normal.w, rss[None]).coupled(normal.density())
     energy, bend = float(B[-1].mean()), 0.0  # of the images themselves
     if smooth is not None:
@@ -764,7 +791,7 @@ def _within(
     shift = rho + hold
     apart = {} if smooth is None else {smooth: bend + shift + ridge}
     how = energy + shift + ridge, apart, rss, shift
-    M = WithinVoxels(normal.ishape, B, order, reals, real.scale, *how)
+    M = WithinVoxels(normal.ishape, B, order, reals, real.scale, *how, spectrum)
     return M, rho, hold
 
 
@@ -783,6 +810,7 @@ class _FramedNormal(LinearOperator):
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
         self.few, self.density = step.few, step.density
+        self.spectrum = step.spectrum
         known = s is None or self.few
         self.fused = None if known else step.fused(self.w, self.s, self.S)
         self.groups = [] if self.few or self.fused else step.groups()
@@ -926,7 +954,7 @@ class _CoilByCoil(LinearOperator):
         self.at, self.coefficients = G.coefficients(x).detach().clone(), G.coefficients
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
-        self.density = step.density
+        self.density, self.spectrum = step.density, step.spectrum
         self.together = self.TOGETHER.get(x.device.type, 1)
         self.ishape = self.oshape = step.shape
 
