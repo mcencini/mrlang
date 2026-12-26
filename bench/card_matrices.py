@@ -37,6 +37,8 @@ WAYS = {
     "tiles4": "deep=0",
     "tiles8": "deep=1",
     "pairs2": "many=1000000000",
+    "held64": "held=64",
+    "pairs8": "pairs=8",
 }
 #: Name: lines or coils, sums, terms, places.
 CASES = {
