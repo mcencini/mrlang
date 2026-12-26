@@ -160,4 +160,13 @@ back 128 MiB in place of 8, as kernels repeat each other's code far apart. Today
 lines_cuda.so goes from 19.5 to 14.8 MB; old and new kernels one after the other take 23.7 MB
 (36.1 before), less when they are built into one library, which was not done here.
 
-`bench/any_product/weights.py` times four products that the older list cut.
+`bench/any_product/weights.py` times four products that the older list cut. A40, 8 coils,
+128 along each axis, smallest of 15 runs and PyTorch's peak over the operands (what a kernel
+keeps for itself is not in it); two rounds agree within 0.03 ms, images to 4e-7:
+
+| | older list | generated list |
+|---|---|---|
+| volume, complex weight | 5.73 ms, 48 MiB | 2.86 ms, 16 MiB |
+| 4 volumes, maps each, one pattern | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
+| 4 volumes, maps each, a pattern each | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
+| 32 planes, maps each, complex weight | 0.93 ms, 64 MiB | 0.37 ms, 4 MiB |
