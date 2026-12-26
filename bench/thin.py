@@ -15,8 +15,9 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 #: Shapes (z, y, readout, coils) that no number of the rule was fitted to.
 SHAPES = """20x256x256x8 36x256x256x8 56x256x256x8 80x256x256x8 112x256x256x8
-160x256x256x8 48x192x192x8 96x192x192x8 128x192x192x4 80x128x256x8 128x128x192x8 64x320x320x8
-32x432x496x12 224x144x160x2 128x192x384x2 256x80x256x8 256x64x192x16"""
+160x256x256x8 48x192x192x8 96x192x192x8 128x192x192x4 80x128x256x8
+128x128x192x8 64x320x320x8 32x432x496x12 224x144x160x2 128x192x384x2
+256x80x256x8 256x64x192x16"""
 #: MRLANG_PLANES: as the rule says, wherever they fit, never.
 WAYS = {"default": None, "planes": "1", "passes": "0"}
 
