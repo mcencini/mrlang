@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _apply, _encodings, _gridded, _lattice, _layout  # noqa: E402
+from mrlang import _apply, _coils, _encodings, _gridded, _lattice, _layout  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
@@ -889,8 +889,9 @@ def _turned(shape) -> mr.LinearOperator:
 
 def grid_catalog() -> list[mr.LinearOperator]:
     """Volumes with samples off the grid (``_gridded``): forward, adjoint and normal, of
-    maps, of images of their own, with a temporal basis, and with the time segments of a
-    field map, one image times a phase each.  Kernels of a card's lines library only."""
+    maps, given in full or as k-space kernels, of images of their own, with a temporal
+    basis, and with the time segments of a field map, one image times a phase each.
+    Kernels of a card's lines library only."""
     small, fine, count, rank = (4, 4, 4), (6, 6, 6), 8, 3
     lines = [r(4)] * 3
     ops = []
@@ -909,6 +910,16 @@ def grid_catalog() -> list[mr.LinearOperator]:
         add(C @ mr.Multiply(c(rank, *small), small), c(rank, 4))
     add(None)
     add(None, c(rank, 4))
+    phases = mr.Multiply(c(rank, *small), small)
+    for scale in (None, r(*small)):  # one over the root sum of squares (nlinv)
+        for image in (small, (rank, *small)):
+            C = _coils.Made(mr.CoilKernels(c(2, 3, 3, 3), image))
+            if scale is not None:
+                C = C @ mr.Diagonal(scale, image)
+            rows = None if image == small else c(rank, 4)
+            add(C, rows)
+            if rows is not None:
+                add(C @ phases, rows)
     return ops
 
 

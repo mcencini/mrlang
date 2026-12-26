@@ -367,6 +367,9 @@ bool launch_grid_lines(const Grid& a, Op op, cplx* grid, cudaStream_t stream)
  * 320 along all three does not fit: 16 x 20 of 2 columns took 2.9 and 3.3 for 2.6 and 2.8. */
 unsigned grid_split(const Grid& a, bool there);
 
+/* The axis of the last trip, which writes the image: whole rows, or along z of three trips. */
+inline unsigned grid_back_axis(const Grid& a) { return (0 == grid_split(a, false)) ? 0 : 2; }
+
 /* The trips without the image: the second there, the first back; and zeros where samples will
  * be spread. */
 bool grid_rows_there(const Grid& a, cplx* grid, cudaStream_t stream);

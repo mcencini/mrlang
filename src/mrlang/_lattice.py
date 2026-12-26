@@ -584,6 +584,12 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     the acquired lines alone, else ``op``."""
     if type(op) is not _Compose or dtype != torch.complex64:
         return op
+    if (gridded := ("gridded", device)) not in op._kept:
+        from . import _gridded
+
+        op._kept[gridded] = _gridded.whole(op, device)
+    if op._kept[gridded] is not None:
+        return op._kept[gridded]
     if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
         return op
     key = "short", device

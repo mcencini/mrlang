@@ -1401,6 +1401,16 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     return run
 
 
+def gridded_takes(shape, size) -> bool:
+    """Whether the kernels of ``gridded_kernel`` take images of ``shape`` on fine grids
+    of ``size``, both (z, y, x)."""
+    lib = lines()
+    if lib is None or not hasattr(lib, "mrlang_lines_grid_takes"):
+        return False
+    kind = ctypes.c_int64 * 3
+    return bool(lib.mrlang_lines_grid_takes(kind(*shape), kind(*size)))
+
+
 def gridded_kernel(op):
     """The kernel of a product with ``_gridded.Grid``, as a function of its samples
     (``_gridded.Samples``) and arguments that says whether it took them, or None where

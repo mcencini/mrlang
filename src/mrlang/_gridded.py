@@ -17,9 +17,11 @@ from ._linop import (
     Multiply,
     Pad,
     _Adjoint,
+    _product,
     _simplest,
     _tensor_type,
     adjoint_pair,
+    as_given,
     same,
 )
 
@@ -225,19 +227,9 @@ class Gridded(LinearOperator):
             told = n._points.between(self.both)
             also = adding(x.device) if add else contextlib.nullcontext()
             with also:
-                if told is not None and kernel(told[0], *words):
-                    return out
-        return self._otherwise(x, out, add)
-
-    def _otherwise(self, x: torch.Tensor, out: torch.Tensor, add: bool):
-        """By cuFFT, where a length is not one of the kernel's."""
-        from ._apply import _run
-        from ._nufft import _SenseNUFFT
-
-        for step in _SenseNUFFT.joined(self.parts, x.device):
-            native = getattr(step, "_native", False)
-            x = step._apply_native(x) if native else _run(step, x)
-        return out.add_(x) if add else out.copy_(x)
+                if told is None or not kernel(told[0], *words):
+                    raise RuntimeError(f"no card kernel took {self!r}")
+        return out
 
 
 def joined(order: list[LinearOperator], device: torch.device) -> list[LinearOperator]:
@@ -261,9 +253,9 @@ def joined(order: list[LinearOperator], device: torch.device) -> list[LinearOper
             rest.pop(0)
         before = []
         if not f.adjoint:
-            before = _around(out[::-1], lambda g: g)[::-1]
+            before = _around(out[::-1])[::-1]
         if f.adjoint or both:
-            after = _around(rest, lambda g: g.op if isinstance(g, _Adjoint) else None)
+            after = _around(rest)
         found = _longest(f, before, [two] if both else [], after)
         if found is None and both:  # the one, and then the other
             both, after, rest = False, [], [two, *rest]
@@ -277,14 +269,55 @@ def joined(order: list[LinearOperator], device: torch.device) -> list[LinearOper
     return out
 
 
-def _around(order: list[LinearOperator], plain) -> list[LinearOperator]:
+def _around(order: list[LinearOperator]) -> list[LinearOperator]:
     """The multiplications ``order`` begins with."""
+    from ._coils import Made
+
     run = []
     for f in order:
-        if not isinstance(plain(f), Multiply):
+        if not isinstance(f.op if isinstance(f, _Adjoint) else f, Multiply | Made):
             break
         run.append(f)
     return run
+
+
+def whole(op: LinearOperator, device: torch.device) -> LinearOperator | None:
+    """What runs on a card in place of ``op`` where ``Gridded`` holds one image of one
+    coil, whatever the number of coils: ``op`` itself without slabs of coils, and maps
+    that are kept as k-space kernels made inside its passes
+    (runtime/cuda/lines/half_made.cuh), so that no coil's map is ever written.  None
+    where that is not possible, or a part of it is not on the card."""
+    from ._coils import CoilKernels, Made
+    from ._linop import Diagonal
+    from ._nufft import NUFFT
+
+    given = [f.op if isinstance(f, _Adjoint) else f for f in op._factors()]
+    if device.type != "cuda" or not Gridded.ON or NUFFT not in map(type, given):
+        return None
+    factors, made_of = [], {}
+    for f, C in zip(op._factors(), given, strict=True):
+        if type(C) is not CoilKernels:
+            factors.append(f)
+            continue
+        if id(C) not in made_of:  # there and back one operand, as in the kernels
+            on = CoilKernels(C.kernels.to(device), C.ishape, C.oversampling)
+            scale = C._scale_on(device)
+            made_of[id(C)] = [Made(on)]
+            if scale is not None:
+                made_of[id(C)].append(Diagonal(scale, C.ishape))
+        here = made_of[id(C)]
+        factors += [g.H for g in here[::-1]] if isinstance(f, _Adjoint) else here
+    steps = joined(factors[::-1], device)
+    if made_of:
+        if any(isinstance(s.op if isinstance(s, _Adjoint) else s, Made) for s in steps):
+            return None
+    elif len(steps) > 1 or type(steps[0]) is not Gridded:
+        return None
+    elif any(as_given(f).device != device for f in given if isinstance(f, Multiply)):
+        return None
+    made = _product(factors)
+    made._whole = True
+    return made
 
 
 def _longest(f, before, two, after):
