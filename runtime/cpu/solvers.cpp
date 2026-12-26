@@ -1141,12 +1141,6 @@ EXPORT int mrlang_lines_able(const mrlang_lines_call::Lines *l, const int64_t *a
   return mrlang_lines_call::able(*l, args, count);
 }
 
-EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
-                             int64_t check, int threads) {
-  Cpu v{threads};
-  return v.done(cg(v, *K, n, started, tol, iters, check));
-}
-
 EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void *w, int64_t n,
                             int wide, double beta1, double beta2, double step, double eps,
                             int64_t t, int threads) {

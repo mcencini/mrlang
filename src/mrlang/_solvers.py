@@ -1201,11 +1201,13 @@ def admm(
             parts = _places.plan(normal, priors, one, at, times, held)
         if parts is not None:
 
+            from . import _splits  # made on top of the solvers
+
             def run(N, b, priors, x0, launch):
                 G = [p.transform(tuple(b.shape)) for p in priors]
                 given = N, b, [_counted(p) for p in priors], G, rhos, iters, solve, x0
                 more = {"image_only": True, "launch": launch}
-                _native.admm(*given, alpha, balance, hogwild, None, **more)
+                _splits.admm(*given, alpha, balance, hogwild, None, **more)
 
             shape = tuple(parts.like.shape)
             fields = any(type(p.transform(shape)) is Strained for p in parts.priors)
@@ -1346,6 +1348,8 @@ def _run_admm(
     """The image, the scaled duals and the last ``rho``; with ``image_only``
     the duals are those before the last step of the priors, which is left out.
     ``rounds``: the coil maps may be rounded (``_layout.rounded``)."""
+    from . import _splits  # made on top of the solvers
+
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
     if precond is None and not apart and places is None:
@@ -1367,7 +1371,7 @@ def _run_admm(
             return order.back(x), u, rho
         if rounds:
             normal = _layout.rounded(normal, priors, device)
-    run = _native.admm
+    run = _splits.admm
     more = {"device": device, "apart": apart, "places": places}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)

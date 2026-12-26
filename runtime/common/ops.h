@@ -38,6 +38,9 @@ struct Layout {
 };
 
 constexpr int TERMS = 4;
+/// The residual of a linear solve goes from turn to turn, and rounding adds up in it: so
+/// often one is formed.
+constexpr int64_t REFRESH = 10;
 
 enum OpKind : int32_t {
   RUN = 0,     // out = A in
@@ -73,6 +76,9 @@ enum When : int32_t {
   LATER = -2, // not in the last turn
   ONCE = -3,  // in the first turn
   AFTER = -4, // in every turn but a first one from zero
+  ANEW = -5,  // in every `REFRESH`-th turn but the first, whose solve forms its residual
+  KNOWN = -6, // in the others: it goes on from that of the last solve
+  MOVED = -7, // in those with another rho than the last
 };
 
 struct Op {
@@ -107,6 +113,8 @@ struct Op {
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1
                         // STEP by a function of the caller's: in[0], or -1, is near its result
   int32_t when;         // see `When`
+  // STEP and BACK: `dual` lies over the memory of so many places from `over` on.
+  int32_t over, lies;
 };
 
 /// An array that begins as zero.
@@ -143,6 +151,7 @@ struct Layer {
   void **buffers;
   int64_t count;
   double tol; // of the linear solves, as are:
+  double drop;
   int64_t iters, check;
   // The list again and again, `turns` times: `next` puts what a turn returns where
   // the following one reads it, and sets that one's coefficients.  It ends when the
@@ -166,6 +175,15 @@ struct Layer {
   int32_t start;                                            // what its product reads, or -1:
                                                             // it makes its own zeros
   int32_t given;                                            // b
+  // Before the first turn there is one without its solves, for the image as it is: with a
+  // relaxation of one that makes the rest of the state from the image.
+  int32_t ahead;
+  int32_t shifts; // this turn has another rho than the last
+  int32_t forms;  // the first turn's solve forms its residual
+  int32_t apart;  // the image is in host memory, see `cg`
+  // An array of the passes lies over q or p, see `Compiled::below`; 2: which are there for
+  // others before the solve
+  int32_t shares;
   const Cleared *cleared;                                   // the rest of its state, zero
   int64_t cleared_count;                                    // before the first turn
   int32_t shown;                                            // the image that a turn makes

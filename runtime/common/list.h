@@ -161,7 +161,8 @@ struct What {
   double ratio = 0;               //
   int identities = 0;             // SOLVE: the G that are the identity, and
   std::vector<int> terms;         // the other G^H G, as `what`
-  double tol = 0;                 //
+  double tol = 0;                 // ... of the right-hand side, and
+  double drop = 0;                // of the residual at its start
   int64_t iters = 0;              //
   bool apart = false;             // ... a few places at a time (parts.h), with p, q of their own
   int real = NONE;                // ... and drops what its solutions never have, see `solve`
@@ -452,20 +453,17 @@ class Thin {
   }
 
 public:
-  bool some = false;
   Thin(Nodes given, std::vector<Shape> &sizes, const std::vector<char> &kept,
        const std::vector<What> &facts)
       : nodes(std::move(given)), shapes(sizes), keep(kept), whats(facts) {
     count();
     for (int i = 0; i < int(nodes.size()); ++i)
       if (nodes[i].kind == SHRINK)
-        some |= thin(i);
+        thin(i);
     count();
     for (int i = 0; i < int(nodes.size()); ++i)
-      if (curve(i)) {
-        some = true;
+      if (curve(i))
         count();
-      }
   }
   Nodes &&result() { return std::move(nodes); }
 
@@ -498,9 +496,9 @@ inline Nodes thinned(Nodes nodes, const std::vector<int> &kept, std::vector<Shap
   };
   Nodes other = nodes;
   if (Thin::passes(other, whats)) {
-    Thin made = lean(std::move(other));
-    if (made.some)
-      return made.result();
+    // Never more passes than with the kernels, and there are some in every precision.
+    Nodes made = lean(std::move(other)).result(), with = lean(nodes).result();
+    return made.size() <= with.size() ? made : with;
   }
   return lean(std::move(nodes)).result();
 }
@@ -518,6 +516,13 @@ public:
   std::vector<int> first, last; // by array: the steps that make and last read it
   std::vector<Shape> cells;     // the places
   std::vector<int> cell;        // by array: its place
+  // By place: whether it lies over the memory of so many others, from which on.  Those
+  // are a solve's, and hold nothing meanwhile.
+  struct Over {
+    int first = NONE, count = 0;
+  };
+  std::vector<Over> over;
+  std::vector<char> lent;       // by place: whether something lies over it
   std::vector<int> idle;        // inputs that a solve does not need: they may wait elsewhere
   int solve = NONE;             // the step that is one
   std::vector<Op> ops;
@@ -527,7 +532,7 @@ public:
 
   Compiled(Nodes nodes, std::vector<Shape> sizes, std::vector<int> given, std::vector<int> made,
            const std::vector<char> &lent, const std::vector<What> &whats, int learned,
-           const std::vector<int> &state = {})
+           const std::vector<int> &state = {}, bool many = false, bool image = false)
       : shapes(std::move(sizes)), inputs(std::move(given)), outputs(std::move(made)),
         gradient(learned) {
     nodes = thinned(std::move(nodes), outputs, shapes, whats);
@@ -537,7 +542,7 @@ public:
     for (int v : outputs)
       back[v] = 0;
     for (Node &n : nodes)
-      lower(n, whats);
+      lower(n, whats, many);
     spent = std::move(back);
     spent.resize(shapes.size());
     for (int i = 0; i < int(steps.size()); ++i)
@@ -546,6 +551,11 @@ public:
           throw std::invalid_argument("a step has at most one linear solve");
         solve = i;
       }
+    if (solve != NONE)
+      again();
+    if (image)
+      later();
+    spent.resize(shapes.size());
     whole = shapes;
     halves.assign(shapes.size(), 0);
     rough(state);
@@ -563,6 +573,16 @@ public:
     double n = 0;
     for (std::size_t k = 0; k < cells.size(); ++k)
       n += own[k] ? double(entries(cells[k])) : 0;
+    std::map<int, double> most; // of what lies over others
+    for (std::size_t k = 0; k < over.size(); ++k)
+      if (over[k].count) {
+        const double all = double(entries(cells[k]));
+        n -= all;
+        double &more = most[over[k].first];
+        more = std::max(more, all - over[k].count * double(entries(cells[over[k].first])));
+      }
+    for (const auto &[k, more] : most)
+      n += std::max(more, 0.0);
     return n / double(std::max<int64_t>(entries(shapes[0]), 1));
   }
 
@@ -627,6 +647,10 @@ public:
     if (each.empty() || count < 1)
       throw std::invalid_argument("no turns");
     values = std::move(each);
+    schedule.reset();
+    cleared.clear();
+    layer.begin = nullptr;
+    layer.cleared_count = layer.ahead = layer.forms = layer.shifts = 0;
     set(values[0], loose);
     layer.turns = count;
     layer.next = [](void *list, int64_t turn) {
@@ -654,6 +678,27 @@ public:
       if (o.kind == RUN)
         layer.start = o.in[0];
   }
+  /// Makes this ADMM: its first inputs are the image and the rest of its state, `state`
+  /// in all, and input `given` is b.  From `Start::Goes` it goes on from a state that is
+  /// there.
+  enum class Start : int32_t { Zero, Image, Goes };
+  void solves(Rows *by, Start start, int state, int data) {
+    begins(by, start != Start::Zero);
+    for (int k = start == Start::Zero ? 0 : 1; k < state; ++k)
+      cleared.push_back({cell[inputs[k]], entries(shapes[inputs[k]])});
+    layer.cleared = cleared.data();
+    layer.cleared_count = int64_t(cleared.size());
+    layer.given = cell[inputs[data]];
+    layer.shown = cell[outputs[0]];
+    layer.ahead = start == Start::Image;
+    layer.forms = start != Start::Goes;
+    if (start == Start::Goes) {
+      layer.begin(this, 0, 0, 0, 0);
+      layer.begin = nullptr;
+    }
+  }
+  const Rows *rows() const { return dynamic_cast<const Rows *>(schedule.get()); }
+
   /// Makes this one linear solve, whose tolerance is looked at every `check` steps.  Its
   /// last input is b, and one before that its start; `apart`: that is in host memory.
   void solves(double lam, int64_t check, bool started, bool apart) {
@@ -668,6 +713,9 @@ public:
 private:
   void begins(Schedule *by, bool started) {
     schedule.reset(by);
+    cleared.clear();
+    values.clear();
+    layer.mixing = nullptr;
     layer.context = this;
     layer.next = [](void *list, int64_t turn) {
       return static_cast<Compiled *>(list)->next(turn + 1);
@@ -677,7 +725,8 @@ private:
       own.layer.turns = own.schedule->begin(count, step, shrink);
       own.layer.still = tol;
       own.tolerance = own.exact ? tol : own.tolerance;
-      own.set(own.schedule->row(0));
+      own.layer.unit = 0; // arrays in halves start as zero
+      own.follow(own.layer.started && own.layer.ahead ? -1 : 0);
     };
     layer.started = started;
     layer.start = NONE;
@@ -731,6 +780,12 @@ private:
   };
   std::vector<std::vector<Span>> busy; // by place: from which operation to which
 
+  void follow(int64_t turn) {
+    set(schedule->row(turn));
+    if (const Rows *all = rows())
+      layer.shifts = all->shifts(turn);
+  }
+
   /// Whether the turns are over: where the list says itself how far one went, by
   /// the squares of two norms, of what moved and of the whole.
   bool next(int64_t turn) {
@@ -738,9 +793,9 @@ private:
       set(values[turn]);
     bool still = false;
     if (schedule) {
-      still = schedule->over(turn - 1, gradients(), layer.still);
+      still = turn > 0 && schedule->over(turn - 1, gradients(), layer.still);
       if (!still && turn < layer.turns)
-        set(schedule->row(turn));
+        follow(turn);
     } else if (layer.mixing && series) {
       // The solves of a turn need a tenth of what the last one was off by.
       const Mixing &m = *layer.mixing;
@@ -808,7 +863,7 @@ private:
 
   /// An operation as the loops have it: a derivative and a solve work in place on
   /// a sum that is formed first.
-  void lower(Node n, const std::vector<What> &whats) {
+  void lower(Node n, const std::vector<What> &whats, bool many) {
     if (n.kind == SUM) {
       shorten(n, n.out);
     } else if ((n.kind == TANGENT || n.kind == MASK || n.kind == SHRINK || n.kind == SOLVE ||
@@ -852,18 +907,110 @@ private:
         if (whats[n.what].tol > 0) {
           Node norm;
           norm.kind = NORM;
-          norm.source = std::move(whole);
+          norm.source = whole;
           norm.across = 0;
+          norm.when = many ? KNOWN : ALWAYS;
           steps.push_back(std::move(norm));
         }
+        if (many) {
+          steps.push_back(sum(n.room[0], std::move(n.source)));
+          steps.back().when = KNOWN;
+          steps.push_back(sum(n.room[0], std::move(whole)));
+          steps.back().when = ANEW;
+          n.source.clear();
+          n.part = 1;
+        }
       }
-      steps.push_back(sum(n.room[0], std::move(n.source)));
+      if (!n.source.empty())
+        steps.push_back(sum(n.room[0], std::move(n.source)));
       steps.push_back(sum(n.out, n.start == NONE ? Terms{} : Terms{{{}, n.start}}));
       n.source.clear();
       n.started = n.start != NONE;
       n.start = NONE;
     }
     steps.push_back(std::move(n));
+  }
+
+  /// What is made before the solve and read behind it is made again there, where that
+  /// is a pass or two over arrays that are held anyway: a solve needs the memory for
+  /// longer than all the passes take together.
+  void again() {
+    const int count = int(shapes.size()), end = int(steps.size());
+    std::vector<int> made(count, NONE), writers(count), until(count, NONE), since(count, end);
+    for (int i = 0; i < end; ++i) {
+      steps[i].reads([&](int v) {
+        until[v] = i;
+        since[v] = i < solve ? since[v] : std::min(since[v], i);
+      });
+      steps[i].writes([&](int v) {
+        made[v] = i;
+        ++writers[v];
+      });
+    }
+    std::vector<char> kept(count), some(count);
+    for (const auto *all : {&inputs, &outputs})
+      for (int v : *all)
+        kept[v] = !spent[v];
+    auto pass = [](const Node &n) {
+      return n.when == ALWAYS && n.dual == NONE && n.learned == NONE &&
+             (n.kind == SUM || n.kind == SHRINK || n.kind == CLAMP || n.kind == FACTORS ||
+              n.kind == DIVERGE);
+    };
+    for (int v = 0; v < count; ++v)
+      some[v] = made[v] != NONE && made[v] < solve && until[v] > solve && writers[v] == 1 &&
+                !kept[v] && pass(steps[made[v]]);
+    steps[solve].reads([&](int v) { some[v] = 0; });
+    // What it is made of is there, or is made again too.
+    for (bool fewer = true; fewer;) {
+      fewer = false;
+      for (int v = 0; v < count; ++v) {
+        if (!some[v])
+          continue;
+        steps[made[v]].reads([&](int u) {
+          const bool changed = made[u] != NONE && made[u] >= made[v];
+          if (some[u] || (!changed && (kept[u] || until[u] > solve)))
+            return;
+          some[v] = 0;
+          fewer = true;
+        });
+      }
+    }
+    std::vector<int> fresh(count, NONE);
+    auto renamed = [&](Node &n) {
+      auto to = [&](int &v) { v = v != NONE && fresh[v] != NONE ? fresh[v] : v; };
+      for (Term &t : n.source)
+        to(t.v);
+      for (int *v : {&n.point, &n.start, &n.e, &n.b, &n.factors, &n.beside})
+        to(*v);
+    };
+    Nodes more;
+    for (int i = 0; i < solve; ++i) {
+      const int v = steps[i].out;
+      if (v == NONE || !some[v])
+        continue;
+      Node n = steps[i];
+      renamed(n);
+      n.out = fresh[v] = extra(v);
+      more.push_back(std::move(n));
+    }
+    for (int i = solve + 1; i < end; ++i)
+      renamed(steps[i]);
+    steps.insert(steps.begin() + solve + 1, more.begin(), more.end());
+  }
+
+  /// Nobody looks at more than the image in the end: what is behind the last solve and
+  /// does not change it is left out.
+  void later() {
+    std::vector<char> needed(shapes.size());
+    needed[outputs[0]] = 1;
+    for (int i = int(steps.size()) - 1; i > solve; --i) {
+      bool some = false;
+      steps[i].writes([&](int v) { some |= needed[v]; });
+      if (some)
+        steps[i].reads([&](int v) { needed[v] = 1; });
+      else if (steps[i].when == ALWAYS)
+        steps[i].when = LATER;
+    }
   }
 
   /// The place of every array: those that are read for the last time leave
@@ -904,11 +1051,24 @@ private:
       busy[k].push_back(span);
       cell[v] = k;
     };
-    /// The first place that `v` may have, or a new one.
+    std::vector<char> state(count); // what a turn hands to the next
+    for (int v : outputs)
+      state[v] = 1;
+    /// The first place that `v` may have, or a new one.  What stays gets one of those
+    /// that came in: then a solve's are free for what a prior works in.
     auto found = [&](int v, auto fits, const Terms &near) {
       auto free = [&](int k) {
         return cells[k] == shapes[v] && std::all_of(busy[k].begin(), busy[k].end(), fits);
       };
+      // The one that has it in the next turn first.
+      const auto at = std::find(outputs.begin(), outputs.end(), v) - outputs.begin();
+      if (at < std::ptrdiff_t(std::min(outputs.size(), inputs.size())))
+        if (const int own = cell[inputs[at]]; own != NONE && free(own))
+          return own;
+      if (state[v])
+        for (int u : inputs)
+          if (cell[u] != NONE && free(cell[u]))
+            return cell[u];
       for (const Term &t : near)
         if (cell[t.v] != NONE && free(cell[t.v]))
           return cell[t.v];
@@ -940,16 +1100,97 @@ private:
       occupy(v, spent[v] ? found(v, fits, near) : int(cells.size()), {-1, to});
     }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return first[a] < first[b]; });
+    // What a prior works in comes last where it is no image: whoever has the arrays of a
+    // solver knows their numbers, whether or not it begins with a prior.
+    std::vector<char> room(count);
+    for (const Node &s : steps)
+      if (proximal(s) && s.room[0] != NONE && s.out != NONE)
+        room[s.room[0]] = shapes[s.room[0]] != shapes[s.out];
+    std::stable_partition(order.begin(), order.end(), [&](int v) { return !room[v]; });
+    std::vector<int> above(count, NONE); // by array: what a prior works in, over p and q
     for (int v : order) {
       if (cell[v] != NONE)
         continue;
       const int start = first[v], to = last[v], kind = steps[start].kind;
+      if (room[v] && solve != NONE && steps[solve].room[2] != NONE) {
+        // p and q hold nothing beside the solve.
+        const int p = cell[steps[solve].room[1]];
+        bool idle = true;
+        for (int k : {p, p + 1}) {
+          for (const Span &s : busy[k])
+            idle &= s.to < start || to < s.from;
+          for (const auto *all : {&inputs, &outputs})
+            for (int u : *all)
+              idle &= cell[u] != k;
+        }
+        if (idle) {
+          occupy(v, int(cells.size()), {start, to});
+          busy[p].push_back({start, to});
+          busy[p + 1].push_back({start, to});
+          above[v] = p;
+          continue;
+        }
+      }
       const bool inside = kind == SUM || kind == SHRINK || kind == LIFT || kind == LEAP;
       auto fits = [&](const Span &s) {
         return s.to < start || to < s.from || (inside && s.from < s.to && s.to == start);
       };
       occupy(v, found(v, fits, steps[start].source), {start, to});
     }
+    over.assign(cells.size(), {});
+    for (int v = 0; v < count; ++v)
+      if (above[v] != NONE)
+        over[cell[v]] = {above[v], 2};
+    below();
+  }
+
+  /// An array that a solve does not need lies over q, or p, or over both.  Passes that
+  /// wait for each other must not find two arrays of different sizes there: what else has
+  /// that place does so on the other side of the solve.
+  void below() {
+    if (solve == NONE || steps[solve].room[2] == NONE)
+      return;
+    std::vector<char> fixed(cells.size());
+    for (const auto *all : {&inputs, &outputs})
+      for (int v : *all)
+        fixed[cell[v]] = 1;
+    steps[solve].writes([&](int v) { fixed[cell[v]] = 1; });
+    const int p = cell[steps[solve].room[1]], q = cell[steps[solve].room[2]];
+    // Where the uses of a place are: before the solve 1, behind it 2, both 3
+    auto sides = [&](int c) {
+      int found = 0;
+      for (const Span &s : busy[c])
+        found |= s.to < solve ? 1 : s.from > solve ? 2 : s.from == s.to ? 0 : 4;
+      return found;
+    };
+    auto lies = [&](int first, int number) {
+      int there = 0;
+      for (int c = first; c < first + number; ++c)
+        there |= lent[c] ? 4 : sides(c);
+      for (const auto *all : {&inputs, &outputs}) // these change places
+        for (int v : *all)
+          there |= cell[v] >= first && cell[v] < first + number ? 4 : 0;
+      for (int k = 0; k < int(cells.size()); ++k) {
+        const int own = sides(k);
+        const bool fits = number == 2 || entries(cells[k]) <= entries(cells[first]);
+        if (fixed[k] || over[k].count || k == p || k == q || !own || own + there > 3 ||
+            (own & there) || !fits)
+          continue;
+        over[k] = {first, number};
+        for (int c = first; c < first + number; ++c)
+          lent[c] = 1;
+        layer.shares = std::max(layer.shares, there ? 2 : 1);
+        return;
+      }
+    };
+    lent.assign(cells.size(), 0);
+    for (std::size_t k = 0; k < cells.size(); ++k)
+      for (int c = 0; c < over[k].count; ++c)
+        lent[over[k].first + c] = 1;
+    lies(q, 1);
+    lies(p, 1);
+    if (q == p + 1)
+      lies(p, 2);
   }
 
   /// What a solve does not need may wait for its end in host memory.
@@ -1036,6 +1277,10 @@ private:
         o.part = passing(i);
       } else if (proximal(s)) {
         o.dual = at(s.room[0]);
+        if (s.room[0] != NONE) {
+          o.over = over[cell[s.room[0]]].first;
+          o.lies = over[cell[s.room[0]]].count;
+        }
         if (s.kind == STEP)
           o.in[0] = at(s.start);
       } else if (s.kind == FACTORS) {
@@ -1065,6 +1310,8 @@ private:
         identities = whats[s.what].identities;
         tolerance = whats[s.what].tol;
         layer.iters = whats[s.what].iters;
+        layer.drop = whats[s.what].drop;
+        o.part = s.part;
       }
     }
     layer.ops = ops.data();
@@ -1173,16 +1420,17 @@ public:
   /// still move, unless the step measures that itself.  `mixed`: none, or which are
   /// mixed with those of the last turns.
   /// `rough`: nobody looks at the splits in the end, and there are few turns.
-  Compiled *repeated(const std::vector<int> &state, bool tested, const Flags &mixed,
-                     bool rough) const {
+  /// `image`: nobody looks at more than the first output.
+  Compiled *repeated(const std::vector<int> &state, bool tested, const Flags &mixed, bool rough,
+                     bool image = false) const {
     const Flags all(state.size(), tested && !measured);
     return repeated(nodes, shapes, inputs, outputs, state, mixed.empty() ? all : mixed, whats,
-                    measured, rough);
+                    measured, rough, image);
   }
   static Compiled *repeated(Nodes all, std::vector<Shape> sizes, std::vector<int> inputs,
                             std::vector<int> made, const std::vector<int> &state,
                             const Flags &compared, const std::vector<What> &whats, int measured,
-                            bool rough = false) {
+                            bool rough = false, bool image = false) {
     Flags lent(inputs.size());
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto at = std::find(state.begin(), state.end(), inputs[i]);
@@ -1200,8 +1448,9 @@ public:
       sizes.push_back(Shape(sizes[v]));
       all.push_back(sum(made[i], {{{}, v}}));
     }
-    auto *list = new Compiled(std::move(all), std::move(sizes), std::move(inputs), std::move(made),
-                              lent, whats, measured, rough ? state : std::vector<int>{});
+    auto *list =
+        new Compiled(std::move(all), std::move(sizes), std::move(inputs), std::move(made), lent,
+                     whats, measured, rough ? state : std::vector<int>{}, true, image);
     try {
       list->repeat(state, compared);
     } catch (...) {

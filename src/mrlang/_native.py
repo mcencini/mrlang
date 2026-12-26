@@ -127,6 +127,8 @@ class _Program(ctypes.Structure):
     ]
 
 
+#: Who sees the image after every turn of a list: ``Layer::watch``.
+WATCH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32)
 LENT = 1 << 20  # bytes of an array whose memory a prior may have while it runs
 
 
@@ -154,8 +156,9 @@ class Pool:
         """Within, the arrays at the places ``unused``, and those that operators work
         in, give their memory back to PyTorch; what is in them is lost."""
         some = [(i, self.at(i)) for i in (*unused, *self.between)]
-        some = [(i, b) for i, b in some if b.numel() * b.element_size() >= LENT]
-        size = [b.untyped_storage().nbytes() for _, b in some]
+        size = [b.untyped_storage().nbytes() for _, b in some]  # some share theirs
+        some = [one for one, n in zip(some, size, strict=True) if n >= LENT]
+        size = [n for n in size if n >= LENT]
         for _, b in some:
             b.untyped_storage().resize_(0)
         try:
@@ -960,16 +963,16 @@ class ProxStep:
         self.c.shifts, self.c.shift_count, self._draw = table, turns, draw
         self.shifts = table  # who keeps it past the next draw needs the array itself
 
-    def shuffle(self, turns: int, given=None) -> None:
-        """Draws the random shifts of the next ``turns`` applications, or takes those
-        that another step had."""
+    def shuffle(self, turns: int, given=None, skip: bool = False) -> None:
+        """Draws the random shifts of the next ``turns`` applications, but for the
+        first with ``skip``, or takes those that another step had."""
         if given is not None:
             self.c.shifts, self.c.shift_count = given, turns
             return
         if self._draw is not None:
-            self._draws(turns, False, self._draw)
+            self._draws(turns, skip, self._draw)
         for step, c in zip(self.steps, self.each, strict=True):
-            step.shuffle(turns)
+            step.shuffle(turns, skip=skip)
             if step._draw is not None:
                 c.shifts, c.shift_count = step.c.shifts, step.c.shift_count
 

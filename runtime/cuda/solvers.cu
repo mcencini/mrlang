@@ -568,12 +568,6 @@ EXPORT void mrlang_cuda_adam(void *x, void *m, void *v, const void *g, const voi
     go(float(0));
 }
 
-EXPORT int64_t mrlang_cuda_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
-                              int64_t check, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  return checked(cg(v, *K, n, started, tol, iters, check));
-}
-
 EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, void *scalars,
                                   void *stream) {
   Cuda v(scalars, stream);

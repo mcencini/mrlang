@@ -177,6 +177,72 @@ public:
   }
 };
 
+/// The residuals of ADMM, as in BART's `admm`: when it is over, and how rho moves.  The
+/// numbers: the squares of G x - z, G x and z over all splits, of how far the sum of the
+/// G^H z moved, and of the sum of the G^H u.
+struct Balance {
+  double abstol = 0, reltol = 0, mu = 0, tau_max = 0;
+  bool moves = false, dynamic = false, relative = false;
+  int64_t splits = 0, size = 0; // real values in all splits, and in the image
+  double tau = 2;
+  // After a turn:
+  bool done = false;
+  double factor = 1;
+
+  void look(const std::vector<double> &m, double rho) {
+    const double primal = std::sqrt(m[0]), scale = std::sqrt(std::max(m[1], m[2]));
+    const double dual = rho * std::sqrt(m[3]), dual_scale = rho * std::sqrt(m[4]);
+    done = primal < abstol * std::sqrt(double(splits)) + reltol * scale &&
+           dual < abstol * std::sqrt(double(size)) + reltol * dual_scale;
+    factor = 1;
+    if (done || !moves)
+      return;
+    if (dynamic) {
+      double w = dual > 0 ? std::sqrt(primal / dual) : INFINITY;
+      w = w > 0 ? std::max(w, 1 / w) : INFINITY;
+      tau = std::min(w, tau_max);
+    }
+    double one = primal, two = dual;
+    if (relative) {
+      one = scale > 0 ? one / scale : 0;
+      two = dual_scale > 0 ? two / dual_scale : 0;
+    }
+    factor = one > mu * two ? tau : two > mu * one ? 1 / tau : 1;
+  }
+};
+
+/// Of ADMM: the scalars of each turn as they were described, the last ones for all that
+/// follow, and before them those for the start.  It ends where `balance` says so, or
+/// where rho is to change.
+class Rows : public Schedule {
+  std::vector<std::vector<double>> each;
+  std::vector<double> ahead;
+  std::vector<char> moves; // by turn: whether its rho is another than the last one's
+  int64_t turns;
+
+public:
+  Balance balance;
+  bool watched = false; // whether there are residuals
+  double rho = 0;
+
+  Rows(std::vector<std::vector<double>> values, std::vector<double> start, std::vector<char> shifts,
+       int64_t count)
+      : each(std::move(values)), ahead(std::move(start)), moves(std::move(shifts)), turns(count) {}
+  bool shifts(int64_t turn) const {
+    return turn >= 0 && turn < int64_t(moves.size()) && moves[turn];
+  }
+  int64_t begin(int64_t, double, double) override { return turns; }
+  const std::vector<double> &row(int64_t turn) override {
+    return turn < 0 ? ahead : each[std::min(turn, int64_t(each.size()) - 1)];
+  }
+  bool over(int64_t, const std::vector<double> &found, double) override {
+    if (!watched)
+      return false;
+    balance.look(found, rho);
+    return balance.done || balance.factor != 1;
+  }
+};
+
 } // namespace mrlang::list
 
 #endif

@@ -24,9 +24,23 @@
 
 namespace mrlang_solvers {
 
+/// The terms of a sum that count.  Nobody may have filled the array of one with zero.
+struct Counted {
+  int32_t in[TERMS], terms = 0;
+  double c[TERMS];
+
+  explicit Counted(const Op &o) {
+    for (int k = 0; k < o.terms; ++k)
+      if (o.c[k] != 0 || (terms == 0 && k + 1 == o.terms)) {
+        in[terms] = o.in[k];
+        c[terms++] = o.c[k];
+      }
+  }
+};
+
 /// f(the sum of the operation), with the number of its terms known to the
 /// compiler.
-template <class F> void summed(const Op &o, void **buffers, F f) {
+template <class F> void summed(const Counted &o, void **buffers, F f) {
   auto make = [&](auto n) {
     Sum<decltype(n)::value> s;
     for (int k = 0; k < n; ++k) {
@@ -54,7 +68,9 @@ template <int N> struct Fused {
   real c;
   Sum<N> rest;
   cx *out;
-  MRLANG_HD void operator()(int64_t i, real *) const { out[i] = rest(i) + c * made[i]; }
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    out[i] = rest(i) + c * made[i];
+  }
 };
 
 inline Leap leaping(const Op &o, void *const *buffers) {
@@ -77,6 +93,8 @@ template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers)
   auto make = [&](auto n) {
     Fused<decltype(n)::value> s{};
     s.out = static_cast<cx *>(buffers[next.out]);
+    // A backend may put the product there, whose array nobody else has meanwhile.
+    s.made = static_cast<const cx *>(buffers[o.out]);
     for (int k = 0, at = 0; k <= n; ++k) {
       if (next.in[k] == o.out) {
         s.c = static_cast<real>(next.c[k]);
@@ -122,8 +140,11 @@ public:
                          at(o.in[1]), at(o.in[2]),   at(o.in[3])};
     const bool sums = o.kind == RUN || o.kind == SUM || o.kind == SHRINK || o.kind == SQUARE;
     const int count = back ? 4 : step ? 1 : 3 + (sums ? std::max(o.terms, 1) : TERMS);
+    const int32_t lies = step ? o.lies : 0;
     const void *room = step ? at(o.dual) : nullptr;
     bool meet = room && (others || has(touched, room));
+    for (int32_t k = 0; k < lies; ++k)
+      meet |= has(touched, buffers[o.over + k]);
     for (int k = 0; k < count; ++k)
       meet |= has(rooms, own[k]);
     const bool solve = o.kind == SOLVE;
@@ -137,12 +158,15 @@ public:
         touched.push_back(own[k]);
     if (room && !has(rooms, room))
       rooms.push_back(room);
+    for (int32_t k = 0; k < lies; ++k)
+      rooms.push_back(buffers[o.over + k]);
     return meet || solve;
   }
 };
 
-/// Runs the list.  Non-zero: a host step failed.
-template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
+/// Runs the list.  `ahead`: before the first turn, see `Layer::ahead`.  Non-zero: a host
+/// step failed.
+template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = false) {
   void **buffers = f.buffers;
   // Scalars wait on the device, so that one read serves several.
   constexpr int ROOM = S4 - S0 + 1;
@@ -200,6 +224,7 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
   };
   const int64_t now = f.turns ? f.done : 0;
   const bool still = f.begin && !f.started && now == 0;
+  const bool anew = now % REFRESH == 0 && (now > 0 || f.forms);
   auto due = [&](const Op &o) {
     switch (o.when) {
     case ALWAYS:
@@ -207,19 +232,28 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
     case AHEAD:
       return now == 0 && !still;
     case LATER:
-      return now + 1 < f.turns;
+      return ahead || now + 1 < f.turns;
     case ONCE:
       return now == 0;
     case AFTER:
       return !still;
+    case ANEW:
+      return anew;
+    case KNOWN:
+      return !anew;
+    case MOVED:
+      return f.shifts != 0;
     default:
       return now % o.when == 0 && !still;
     }
   };
   Op spare;             // an operation with fewer terms than the list has
   int64_t altered = -1; // which one
+  auto solves = [](int32_t kind) { return kind == SOLVE || kind == SETTLE || kind == SWEEP; };
+  if (f.shares > 1)
+    v.flush();
   for (int64_t i = 0; i < f.count; ++i) {
-    if (!due(f.ops[i]))
+    if (!due(f.ops[i]) || (ahead && solves(f.ops[i].kind)))
       continue;
     Op &o = altered == i ? spare : f.ops[i];
     void *out = o.out < 0 ? nullptr : buffers[o.out];
@@ -267,12 +301,12 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
     case SUM:
       if (o.terms == 0)
         v.combine(false, 0, out, out, o.size);
-      else if (o.terms > 1 || o.c[0] != 1 || o.in[0] != o.out)
-        summed(o, buffers, [&](auto s) { v.assign(s, out, o.size); });
+      else if (const Counted s(o); s.terms > 1 || s.c[0] != 1 || s.in[0] != o.out)
+        summed(s, buffers, [&](auto s) { v.assign(s, out, o.size); });
       break;
     case SHRINK:
       if (o.t > 0) {
-        summed(o, buffers, [&](auto s) {
+        summed(Counted(o), buffers, [&](auto s) {
           if (o.rank > 0 && o.rank <= MAX_RANK)
             v.shaped(o.rank, o.shape);
           v.shrink(s, out, dual, o.t, *o.layout);
@@ -284,7 +318,7 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
                    dual ? static_cast<cx *>(dual) + o.split : nullptr, o.ratio * o.t, *o.second);
         });
       } else {
-        summed(o, buffers, [&](auto s) { v.assign(s, out, o.size); });
+        summed(Counted(o), buffers, [&](auto s) { v.assign(s, out, o.size); });
         if (dual)
           v.combine(false, 0, dual, dual, o.size);
       }
@@ -308,28 +342,41 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
       v.overlap(buffers[o.in[0]], buffers[o.in[1]], slot(o.result), o.size);
       break;
     case SQUARE:
-      summed(o, buffers, [&](auto s) { v.norm_of(s, slot(o.result), o.size); });
+      summed(Counted(o), buffers, [&](auto s) { v.norm_of(s, slot(o.result), o.size); });
       break;
     case LEAP:
       v.leap(leaping(o, buffers), o.size);
       break;
     case NORM:
-      summed(o, buffers, [&](auto s) { v.norm_of(s, SIZE, o.size); });
+      summed(Counted(o), buffers, [&](auto s) { v.norm_of(s, SIZE, o.size); });
       break;
-    case SOLVE:
+    case SOLVE: {
       flush(); // it has scalars of its own in the same places
       v.clear(S0, ROOM);
       o.system->rho = o.c[0];
       o.system->lam = o.c[1];
-      if (o.terms == READY && f.tol > 0 && o.in[0] >= 0) {
-        const cx *r = static_cast<const cx *>(buffers[CG_R]);
+      bool forms = o.terms == 1 || (anew && o.part);
+      if (o.terms == READY && o.in[0] >= 0) {
+        cx *r = static_cast<cx *>(buffers[CG_R]);
         const cx *e = static_cast<const cx *>(buffers[o.in[0]]);
         const cx *b = static_cast<const cx *>(buffers[o.in[1]]);
-        v.norm_of(Sum<3>{{r, e, b}, {1, -1, 1}}, SIZE, o.size);
+        const Sum<3> whole{{r, e, b}, {1, -1, 1}};
+        forms = anew;
+        if (anew)
+          v.assign(whole, r, o.size);
+        else if (f.tol > 0)
+          v.norm_of(whole, SIZE, o.size);
       }
-      if (cg(v, *o.system, o.size, o.terms, f.tol, f.iters, f.check) < 0 || v.failed)
+      const int start = !forms                              ? o.terms
+                        : now == 0 && f.forms && !f.started ? 0
+                        : f.apart                           ? APART
+                                                            : 1;
+      if (cg(v, *o.system, o.size, start, f.tol, f.iters, f.check, f.drop) < 0 || v.failed)
         return -1;
+      if (f.shares)
+        v.flush();
       break;
+    }
     case FACTORS: {
       auto *c = static_cast<real *>(out);
       const int64_t each = (o.size + 1) / 2 * 2;
@@ -388,7 +435,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
       }
       works_in(g, o.dual);
       // A solver's first step is that for its start.
-      const int64_t turn = !f.turns ? 0 : f.begin && o.when != AHEAD ? f.done + 1 : f.done;
+      const bool first = !f.turns || o.when == AHEAD || ahead;
+      const int64_t turn = first ? 0 : f.begin ? f.done + 1 : f.done;
       if (o.kind == STEP) {
         if (prox(v, buffers, g, 0, o.out, o.t, turn, Hooks{}))
           return -1;
@@ -536,7 +584,13 @@ template <class V> int64_t turned(V &v, Layer &f) {
     for (int64_t k = 0; k < f.cleared_count; ++k)
       v.zero(static_cast<cx *>(f.buffers[f.cleared[k].buffer]), f.cleared[k].size);
   }
-  for (f.done = 0; f.done < f.turns && !still; ++f.done) {
+  f.done = 0;
+  if (f.begin && f.started && f.ahead) {
+    if (layer(v, f, rooms, true))
+      return -1;
+    f.next(f.context, -1);
+  }
+  for (; f.done < f.turns && !still; ++f.done) {
     if (layer(v, f, rooms))
       return -1;
     if (f.watch) {

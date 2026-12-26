@@ -424,7 +424,6 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             i64, f64, ptr = ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
             where = [ctypes.c_int] if kind == "cpu" else [ptr, ptr]
             for name, result, args in (
-                ("cg", i64, [ptr, i64, ctypes.c_int, f64, i64, i64]),
                 ("lanczos", f64, [ptr, i64, i64]),
                 ("admm", i64, [ptr]),
                 ("each", i64, [ptr]),

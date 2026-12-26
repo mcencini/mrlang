@@ -18,7 +18,6 @@ from ._native import Pool, ProxStep, _Program
 
 RUN, SUM, SOLVE, STEP, LEAP = 0, 1, 7, 16, 18
 AHEAD, LATER, ONCE, AFTER = -1, -2, -3, -4  # ``When`` in runtime/common/ops.h
-_WATCH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32)
 #: The arrays of proximal gradient steps: the image, the rest of the state, b, what the
 #: product makes and, in the same memory, what the prior works in.
 X, Z, B, G, ROOM = range(5)
@@ -93,11 +92,11 @@ class Loop:
         def shown(_context, i: int, buffer: int) -> int:
             return pool.guard(lambda: monitor(i, pool.at(buffer)))
 
-        self._watch = _WATCH(shown)
+        self._watch = _native.WATCH(shown)
         self.list.watch(_entry(self._watch))
 
 
-def _launch(_name: str, pool: Pool, loop: Loop) -> int:
+def launched(_name: str, pool: Pool, loop: Loop) -> int:
     _native._launch("layer", pool, ctypes.c_void_p(loop.address))
     return loop.list.done()
 
@@ -113,7 +112,7 @@ def cg(
     precond=None,
     device=None,
     apart=0,
-    launch=_launch,
+    launch=launched,
     noise=0.0,
 ) -> torch.Tensor:
     """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
@@ -141,7 +140,7 @@ def cg(
     shape = tuple(b.shape)
     step = _call.extension().Step()
     given = [(1.0, -1, step.array(shape)) for _ in range(1 + started)]
-    step.system(0, 1, (), 0.0, iters, False)
+    step.system(0, 1, (), 0.0, 0.0, iters, False)
     made = step.add(SOLVE, (given[-1],), 0, (1.0, 0), 0, shape, False)
     if started:
         step.start(given[0][-1])
@@ -203,7 +202,7 @@ def gradient_steps(
         if restart:
             step.square(((1.0, -1, made[0]), (-1.0, -1, x)), 2, LATER)
     step.finish(made, (), -1)
-    run = step.repeated((x, z), False, (), False)
+    run = step.repeated((x, z), False, (), False, False)
     lengths, shrinks = (tuple(float(s[k]) for s in steps) for k in (0, 1))
     momentum = () if leaps else tuple(map(float, pqr))
     how = max(check, 1), started, momentum, restart
@@ -213,7 +212,7 @@ def gradient_steps(
 
 
 def fista(
-    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=_launch, restart=0
+    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=launched, restart=0
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or, in turn,
     what the prior works in.  A prior that is called back has that block's memory

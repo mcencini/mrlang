@@ -665,9 +665,9 @@ def test_the_arrays_of_a_program_can_be_replaced(device):
     program = Program(D.N, pool)
     assert program.native
     program.rebind(first, second)
-    system = _native.System(ctypes.pointer(program.struct()), None, 0, 0.0, 1.0, -1, 0)
-    _native._launch("cg", pool, ctypes.byref(system), b.numel(), 0, 0.0, 200, 5)
-    assert rel(pool.buffers[0], b / (second.abs() ** 2 + 1)) < 1e-4
+    called = ctypes.byref(program.struct())
+    largest = _native._launch("lanczos", pool, called, b.numel(), 60)
+    assert largest == pytest.approx(float((second.abs() ** 2).max()), rel=1e-3)
 
 
 # --- what an operator is made of -------------------------------------------------

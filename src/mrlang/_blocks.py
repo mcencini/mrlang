@@ -527,6 +527,8 @@ class ADMMBlock(ProximalBlock):
 
     measures = True
     _alone = False
+    #: Whether every step is described as one whose rho may be new, see ``_loops.admm``.
+    _varies = False
 
     def __init__(
         self,
@@ -721,10 +723,11 @@ class ADMMBlock(ProximalBlock):
         # The duals carry 1 / rho of the step before: one of several here, or that
         # of another block.
         same = s.rho is None or s.rho is rho or _fixed(s.rho, rho) and s.rho == rho
+        same = same and not self._varies
         scale, e = 1.0 if same else s.rho / rho, s.e
         if e is not None and not same:
             if not torch.is_grad_enabled():
-                images = [s.x if g is None else t.apply(g.N, s.x) for g in s.linear.G]
+                images = [s.x if g is None else t.pull(g, s.x) for g in s.linear.G]
                 e = t.sum((1.0, e), *((s.rho - rho, v) for v in images))
                 del images
             else:
@@ -803,7 +806,7 @@ def _gathered(*terms) -> list:
                 break
         else:
             out.append((c, v))
-    return [(c, v) for c, v in out if not (isinstance(c, float) and c == 0.0)]
+    return [(c, v) for c, v in out if not (_tape.fixed(c) and c == 0.0)]
 
 
 def _below(z, dual) -> list:

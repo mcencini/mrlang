@@ -41,7 +41,7 @@ def _address(struct) -> int:
 _KINDS = {
     "cg": _native.EACH_LIST,
     "fista": _native.EACH_LIST,
-    "admm": _native.EACH_ADMM,
+    "admm": _native.EACH_LIST,
 }
 
 

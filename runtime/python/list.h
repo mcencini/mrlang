@@ -241,13 +241,14 @@ PyObject *step_shrinkage(Step &step, int what, Address first, Address second, in
   return none();
 }
 PyObject *step_system(Step &step, int what, int identities, std::vector<int> terms, double tol,
-                      int64_t iters, bool apart) {
+                      double drop, int64_t iters, bool apart) {
   if (PyErr_Occurred())
     return nullptr;
   auto &w = described(step, what);
   w.identities = identities;
   w.terms = std::move(terms);
   w.tol = tol;
+  w.drop = drop;
   w.iters = iters;
   w.apart = apart;
   return none();
@@ -313,12 +314,12 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
 }
 
 /// The step repeated: output i is input `state[i]` of the next one.
-PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags mixed,
-                        bool rough) {
+PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags mixed, bool rough,
+                        bool image) {
   if (!known(step, state) || !sized("outputs", state.size(), step.outputs.size()) ||
       (!mixed.empty() && !sized("outputs", mixed.size(), step.outputs.size())))
     return nullptr;
-  return holder(compiled_type, step.repeated(state, tested, mixed, rough)).release();
+  return holder(compiled_type, step.repeated(state, tested, mixed, rough, image)).release();
 }
 
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
@@ -383,7 +384,8 @@ PyMethodDef step_methods[] = {
                               "neighbours"),
     python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio): its "
                                         "layouts"),
-    python<step_system>("system", "system(what, identities, terms, tol, iters, apart): of a solve"),
+    python<step_system>("system", "system(what, identities, terms, tol, drop, iters, apart): "
+                                  "of a solve"),
     python<step_real>("real", "real(what, real): of a solve whose solutions are real images, "
                               "what drops an imaginary part"),
     python<step_proximal>("proximal", "proximal(what, room, behind): of a proximal step, the "
@@ -395,7 +397,7 @@ PyMethodDef step_methods[] = {
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent): the step's list"),
     python<step_repeated>("repeated",
-                          "repeated(state, tested, mixed, rough): the step again and again, "
+                          "repeated(state, tested, mixed, rough, image): the step again and again, "
                           "whose outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
@@ -428,9 +430,13 @@ PyObject *compiled_places(const Compiled &list) {
     if (list.spent[list.inputs[i]])
       spent.push_back(i);
   }
+  std::vector<std::vector<int>> over;
+  for (int k = 0; k < int(list.over.size()); ++k)
+    if (list.over[k].count)
+      over.push_back({k, list.over[k].first, list.over[k].count});
   return tuple(list.cells, cells,
                mapped(list.outputs, [&](int v) { return std::pair(list.cell[v], at[v]); }),
-               mapped(list.idle, [&](int v) { return at[v]; }), spent)
+               mapped(list.idle, [&](int v) { return at[v]; }), spent, over)
       .release();
 }
 /// The operators of its RUN operations, one after another: (what, adjoint)
@@ -537,6 +543,36 @@ PyObject *compiled_gradient_steps(Compiled &list, std::vector<double> steps,
   return none();
 }
 /// Makes it one linear solve.
+/// `goes`: 0 from zero, 1 from the image, 2 from a state.  `limits`: abstol, reltol, mu,
+/// tau_max, or ();  `moves`: whether rho follows the residuals, its factor too, and
+/// relative to their scales.
+PyObject *compiled_admm(Compiled &list, std::vector<std::vector<double>> values,
+                        std::vector<double> ahead, Flags shifts, int64_t count, int goes, int state,
+                        int data, bool apart, double rho, std::vector<double> limits, Flags moves,
+                        int64_t splits, int64_t size) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (list.solve == NONE || values.empty() || count < 1 || state < 1 || data < state ||
+      data >= int(list.inputs.size())) {
+    PyErr_SetString(PyExc_ValueError, "no turns of a linear solve");
+    return nullptr;
+  }
+  using namespace mrlang::list;
+  auto rows = std::make_unique<Rows>(std::move(values), std::move(ahead), std::move(shifts), count);
+  if ((rows->watched = limits.size() == 4 && moves.size() == 3)) {
+    rows->rho = rho;
+    rows->balance = {limits[0],      limits[1],      limits[2], limits[3], bool(moves[0]),
+                     bool(moves[1]), bool(moves[2]), splits,    size};
+  }
+  list.layer.apart = apart;
+  list.solves(rows.release(), Compiled::Start(goes), state, data);
+  return none();
+}
+/// Whether the residuals were small enough, and the factor that rho wants.
+PyObject *compiled_verdict(const Compiled &list) {
+  const auto *rows = list.rows();
+  return rows ? tuple(rows->balance.done, rows->balance.factor).release() : none();
+}
 PyObject *compiled_linear_solve(Compiled &list, double lam, int64_t check, bool started,
                                 bool apart) {
   if (PyErr_Occurred())
@@ -566,7 +602,9 @@ PyObject *compiled_done(const Compiled &list) { return object(list.layer.done); 
 PyObject *compiled_gradients(Compiled &list) { return object(list.gradients()); }
 
 PyMethodDef compiled_methods[] = {
-    python<compiled_places>("places", "places(): the arrays' shapes, and which is what"),
+    python<compiled_places>("places",
+                            "places(): the arrays' shapes, which is what, and which lie over the "
+                            "memory of others: (place, the first of them, how many)"),
     python<compiled_programs>("programs", "programs(): the operators it applies"),
     python<compiled_steps>("steps", "steps(): the proximal steps it takes"),
     python<compiled_unused>("unused", "unused(): of each such step its number, and the places "
@@ -589,6 +627,12 @@ PyMethodDef compiled_methods[] = {
                                     "makes it FISTA, or with () for pqr POGM"),
     python<compiled_linear_solve>("linear_solve", "linear_solve(lam, check, started, apart): "
                                                   "makes it one solve"),
+    python<compiled_admm>("admm",
+                          "admm(values, ahead, shifts, count, goes, state, data, apart, rho, "
+                          "limits, moves, splits, size): makes it ADMM"),
+    python<compiled_verdict>("verdict",
+                             "verdict(): of ADMM with residuals, whether it is over, and "
+                             "the factor that rho wants"),
     python<compiled_watch>("watch", "watch(function): who sees the image after every turn"),
     python<compiled_begin>("begin", "begin(tol): of a solver, before it runs"),
     python<compiled_done>("done", "done(): how often it ran"),
