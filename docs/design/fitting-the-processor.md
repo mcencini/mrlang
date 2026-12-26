@@ -60,6 +60,23 @@ steps (192 = 12 x 16, two trips and not three) was written and works, but with
 its relatives for 384 and 320 it makes a kernel's code half as large again: not
 in.
 
+**Tried and left out: the step of two of a zero-filled line where it is read and
+written** (7bd08652, 2026-12-26). A line of 512 with 256 filled is 2 x 16 x 16, and its
+step of two is a pass of its own from the tile to the tile. Done on the way in and out it
+saves two trips and two synchronisations there and back; the pass that mixes
+coefficients also asked for four values at a time and not for one after the other. A40,
+before / after: the CG iteration on a stack of stars, rank 4, 54.7 / 53.3 ms (the middle
+pass 21.5 / 20.4), radial 256^3 33.2 / 33.2, radial 192^3 rank 4 65.8 / 66.5, CG on
+Cartesian lines 15.2 / 15.4. Not worth 3 % more code. What that middle pass takes beside
+its bytes (336 us a launch; 186 at the memory's full speed, 236 without the transform)
+is neither trips through shared memory nor waiting for one coefficient after another.
+
+Nor do other sizes help there: threads from 128 to 512 and 4, 8 or 16 lines are at best
+as fast as the rule. The last pass goes through the coils in 256 large blocks, which
+looked like too few for the card's 84 processors; but with 3, 4, 5 and 6 coils, which make
+640, 512, 384 and 256 blocks, it takes 2.6, 2.8, 2.7 and 2.5 ms a coil. An iteration takes
+7 to 9 ms a coil from 3 coils to 10 (`bench/by_kernel.py cg-stack-128x256x256-c6-r4 --coils 3`).
+
 ### Odd factors
 
 310, 432 and 496 have a factor of 31 or 27. Its stage kept the values in an

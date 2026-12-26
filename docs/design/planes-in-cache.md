@@ -73,6 +73,45 @@ Frames that share their maps and have a pattern each, 20 of them, 8 coils, ms:
 The planner made an operator of each frame, as it counted a launch for every image, so no
 kernel saw two frames. With the launches counted right (`counts.h`) it joins them.
 
+### Where the readout is fully sampled: no plane at all
+
+A cine acquires whole lines, so a frame's pattern is alike along the readout, and in the
+normal operator the transform along the readout and the one back undo each other. The
+kernel above did both. `_layout.series` (the rule is `VolumeIntoPlanes` in
+`NormalRules.cpp`) leaves them out, for frames that share their maps and for slices with
+maps of their own, and `runtime/cuda/lines/series.cuh` does what is left in one pass: a
+block has 2 to 16 places of the readout of one frame, takes all coils of them in turn and keeps
+image, map and sum of them in its threads' registers. Nothing waits outside a block, and of
+the pattern one number a line is kept. The same places of all frames are launched side by
+side, so maps that they share come from the cache.
+
+A40, 20 frames, 8 coils, ms (`bench/plane_in_cache/generated.py cine`):
+
+| frames | a plane in the cache | one pass |
+|---|---|---|
+| 128^2 | 0.20 | 0.08 |
+| 192^2 | 0.43 | 0.16 |
+| 256^2 | 0.75 | 0.26 |
+| 320^2 | 1.22 | 0.59 |
+| 384^2 | 2.29, and 12 MiB held | 0.78, nothing held |
+| 512^2 | 4.73 | 1.21 |
+
+Slices with maps of their own, 8 coils (the first table is another problem: random points,
+which need both transforms): 256 x 256^2 2.9 ms, 192 x 192^2 1.3, 96 x 384^2 3.6. They hold
+nothing beside the answer. Ten steps of CG on 20 x 256^2 take 5.4 ms.
+
+What the tries said:
+
+- **The sum in shared memory**, image and maps read again where they are used: strips half as
+  wide, 20 x 512^2 1.58 ms, 96 x 384^2 with maps of their own 13.8. With strips of 4 places
+  every size with maps of its own took 105 to 125 ps a point and coil, with 8 some 60, with 16
+  and the maps read once 22: few values at a time make poor use of the slow memory.
+- **A question at every place a thread keeps** (whether it exists) in the unrolled loops: 1.4 to
+  1.7 times as slow. The number of threads is now such that all have as many.
+
+On a processor the rule holds from the size on that `_cost.columned` asks for: 20 x 256^2 with
+32 coils 60 to 51 ms (4 cores), but 30 x 192^2 with 8 coils 11.3 to 12.7.
+
 ## What the tries said
 
 - **All coils in one call.** The planner gave the kernel one coil at a time. The image was
@@ -194,6 +233,26 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
     leave open: 1e-2 after 40 (48^3, simulated on a processor). And gradients through a solve were
     0.6 % (FISTA) and 7 % (ADMM) from the exact ones, so a solve that records one keeps the maps
     as they are. `storage=torch.complex64` keeps them so everywhere.
+
+  - *Once for a whole solve, where they lie* (`_layout.Lending`, no more memory, the
+    default): each coil is turned into the place of the one before, which has left it, and
+    the first goes by way of the memory of one coil to the last place; the data by the same
+    function. The end of the solve, or a failure, turns them back to the bit. Nobody may
+    look meanwhile, so not with a monitor, a function of the caller as a prior, or another
+    thread that the program would wait for; then the maps are rounded as above. A40, the
+    same images (2e-6 for FISTA, 9e-6 for ADMM, as far as the other ways are from each
+    other), ms an iteration and MiB at the peak:
+
+    | | in every product | where they lie | a second copy |
+    |---|---|---|---|
+    | FISTA 128^3, 8 coils, 10 steps | 2.62, 52 | 2.06, 52 | 1.94, 212 |
+    | FISTA 192^3, 8 coils, 5 steps | 7.53, 170 | 6.46, 170 | 5.76, 710 |
+    | FISTA 256^3, 8 coils, 5 steps | 17.21, 402 | 13.95, 402 | 12.69, 1682 |
+    | FISTA 256^3, 8 coils, 30 steps | 19.98, 402 | 13.47, 402 | 13.26, 1682 |
+    | FISTA 256^3, 24 coils, 5 steps | 48.25, 402 | 32.07, 402 | 29.06, 3730 |
+    | FISTA 320^3, 8 coils, 5 steps | 30.81, 777 | 27.64, 777 | 25.20, 3277 |
+    | ADMM 192^3, 8 coils, 5 steps | 51.30, 298 | 37.47, 298 | 36.72, 784 |
+    | ADMM 256^3, 8 coils, 5 steps | 121.23, 704 | 87.29, 704 | 86.12, 1856 |
 
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.

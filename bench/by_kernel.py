@@ -14,6 +14,7 @@ import pathlib
 import re
 import sys
 import tempfile
+from dataclasses import replace
 
 import torch
 from cases import CASES
@@ -51,11 +52,25 @@ def grouped(events: list[dict]) -> tuple[list[tuple], float]:
     return sorted(rows, key=lambda r: -r[-1]), idle
 
 
+def waits(events: list[dict]) -> list[tuple]:
+    """``(us, before, after)``: where nothing ran, the longest first."""
+    ran = sorted((e for e in events if e.get("cat") in RUNS), key=lambda e: e["ts"])
+    found, last = collections.Counter(), None
+    for e in ran:
+        if last and e["ts"] > last["ts"] + last["dur"]:
+            pair = short(last["name"]), short(e["name"])
+            found[pair] += e["ts"] - last["ts"] - last["dur"]
+        if not last or e["ts"] + e["dur"] > last["ts"] + last["dur"]:
+            last = e
+    return [(us, *pair) for pair, us in found.most_common()]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="+", choices=sorted(CASES), metavar="case")
     parser.add_argument("--tune", action="append", default=[], metavar="WHAT=VALUE")
     parser.add_argument("--first", type=int, default=0, help="only so many kernels")
+    parser.add_argument("--coils", type=int, help="so many, and not the case's")
     args = parser.parse_args()
     for asked in args.tune:
         what, value = map(int, asked.split("="))
@@ -64,6 +79,8 @@ def main():
                 parser.error(f"the kernels refuse {asked}")
     for name in args.cases:
         case = CASES[name]
+        if args.coils:
+            case = replace(case, coils=args.coils)
         run = case.build(case.data("cuda"))
         for _ in range(2):
             run.apply()
@@ -75,15 +92,19 @@ def main():
         with tempfile.TemporaryDirectory() as work:
             trace = pathlib.Path(work) / "trace.json"
             prof.export_chrome_trace(str(trace))
-            rows, idle = grouped(json.loads(trace.read_text())["traceEvents"])
+            events = json.loads(trace.read_text())["traceEvents"]
+        rows, idle = grouped(events)
         each = 1e-3 / case.iters
         total = sum(r[-1] for r in rows) + idle
-        print(f"== {name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
+        print(f"== {case.name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
         for kernel, blocks, block, times, us in rows[: args.first or None]:
             if us > 0.005 * total:
                 shape = f"up to {blocks:5d} blocks of {'x'.join(map(str, block))}"
                 took = f"{us * each:8.3f} ms {times / case.iters:7.1f} x"
                 print(f"{took} {us / times:8.1f} us, {shape}  {kernel}")
+        for us, before, after in waits(events):
+            if us > 0.005 * total:
+                print(f"{us * each:8.3f} ms idle from {before[:40]} to {after[:40]}")
         sys.stdout.flush()
         del run
         torch.cuda.empty_cache()

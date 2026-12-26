@@ -209,6 +209,32 @@ def test_a_network_may_be_among_them():
     assert levels == [0.3, 0.2, 0.1] and block.output(state).shape == x.shape
 
 
+@pytest.mark.parametrize(
+    "among",
+    [
+        lambda p: P.Successive(p, P.NonNegative()),
+        lambda p: P.Parts((2, p), (1, None)),
+        lambda p: P.Average(P.Normalized(p), P.L2(0.1)),
+        lambda p: P.Average(p, P.LocallyLowRank(AXES, 0.1, 0, block=4)),
+    ],
+)
+def test_levels_of_a_network_inside_another_prior(among):
+    """One level a step, and the last one for the derivative."""
+    levels = []
+
+    def network(x, sigma):
+        levels.append(sigma)
+        return 0.5 * x
+
+    prior = among(P.ImplicitPrior(network, (0.3, 0.2, 0.1)))
+    A = encoding()
+    b = A.H(noise(*SHAPE)).requires_grad_()
+    x = mr.fista(A.N, b, prior, iters=4)
+    assert levels[:4] == [0.3, 0.2, 0.1, 0.1]
+    x.abs().square().sum().backward()
+    assert len(levels) > 4 and set(levels[4:]) == {0.1}
+
+
 def test_a_prior_with_a_transform_is_refused():
     b = noise(*SHAPE)
     prior = P.Average(P.L1(0.1), P.TotalVariation(AXES, 0.1))
