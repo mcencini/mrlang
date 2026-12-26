@@ -187,7 +187,7 @@ inline void trip(const Fine &a, cplx *grid, int device, cudaStream_t s, const un
   const int threads = few ? kFewerThreads : kTripThreads;
   const unsigned wide = Z == FORWARD ? a.modes[2 - axis] : a.fine[2 - axis];
   const dim3 blocks((wide + T - 1) / T, a.fine[1] / V);
-  k_trip<V, T, Z, FORWARD> <<<blocks, threads, shared, s>>>(
+  k_trip<V, T, Z, FORWARD><<<blocks, threads, shared, s>>>(
       a, l, turns_of(device, a.fine[axis]), turns_of(device, a.fine[1]), grid, Touched{touched});
 }
 
@@ -205,7 +205,7 @@ using ByRows = std::integer_sequence<int, 20, 24, 25, 27, 30, 32>;
 // forward 10 x 24 0.96, 12 x 20 0.98, adjoint 8 x 30 1.18, 10 x 24 1.22, by three trips
 // 1.25 and 1.32.  320 along all three does not fit: 16 x 20 of 2 columns took 2.9 and
 // 3.3 for 2.6 and 2.8.
-inline int split(const Fine &a, bool forward, int device) {
+inline int split(const Fine &a, bool forward, int device, bool touched) {
   const size_t most = shared_most(device);
   int best = 0;
   for (int v = 8; v <= 10; ++v) {
@@ -215,13 +215,16 @@ inline int split(const Fine &a, bool forward, int device) {
         (forward || !best))
       best = v;
   }
+  // Without `touched` most adjoints lose by it, some 4 % (A40, 160^3, 200^3, 300^3).
+  if (!forward && !touched && (best != 8 || a.fine[1] / best < 27))
+    return 0;
   return best;
 }
 
 // One coil as `lines`, or false.
 inline bool trips(const Fine &a, cx *grid, bool forward, int device, cudaStream_t s,
                   const unsigned *touched) {
-  const int v = split(a, forward, device);
+  const int v = split(a, forward, device, touched != nullptr);
   if (!v)
     return false;
   cplx *const g = reinterpret_cast<cplx *>(grid);

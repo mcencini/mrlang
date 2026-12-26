@@ -266,6 +266,9 @@ def test_adjoint_writes_the_exact_sum(lib, modes, sigma, tolerance, error):
 def transformed(lib, trips, how, grid, forward, bits=None):
     """In place, by nufft_lines.cuh or in the two ``trips`` of nufft_trips.cuh."""
     run = lib.fine_trips if trips else lib.fine_lines
+    if trips and bits is None:  # all of it: without, some adjoints take three trips
+        x, y, z = how.fine
+        bits = np.full(-(-x // 128) * y * z, 0xFFFFFFFF, np.uint32)
     at = [None if a is None else ctypes.c_void_p(pointer(a)) for a in (grid, bits)]
     return run(ctypes.byref(how), at[0], forward, at[1])
 
@@ -433,7 +436,7 @@ class Library:
 
     def __init__(self, plan):
         self.exact = plan.exact()
-        self.calls = []
+        self.calls, self.told = [], []
 
     plans, there = 0, False
 
@@ -451,9 +454,13 @@ class Library:
     def mrlang_cuda_nufft_room(self, handle, how):
         return 64
 
+    def mrlang_cuda_nufft_bits(self, handle, how):
+        return 32
+
     def mrlang_cuda_nufft_apply(self, handle, how):
         h = how._obj
         self.calls.append((h.transforms, h.add))
+        self.told.append((h.touched is not None, h.known))
         count, voxels = self.exact.shape
 
         def seen(at, *shape):
@@ -504,10 +511,12 @@ def test_what_the_card_is_asked_for(rank, weighted, monkeypatch):
     forward, adjoint, alone = A(C(x)), C.H(A.H(y)), A.H(y)
 
     lib = Library(Plan(spatial[::-1], k))
+    monkeypatch.setattr(_nufft, "_LAST", {})
     monkeypatch.setattr(A._points, "kind", "cuda")
     monkeypatch.setattr(A._points, "lib", lib)
     monkeypatch.setattr(A._points, "places", traj.clone(), raising=False)
     monkeypatch.setattr(A._points, "version", A._points.places._version, raising=False)
+    monkeypatch.setattr(A._points, "touched", None, raising=False)
     monkeypatch.setattr(A._points, "_apply", lib.mrlang_cuda_nufft_apply)
     monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
     stream = types.SimpleNamespace(cuda_stream=0)
@@ -521,6 +530,9 @@ def test_what_the_card_is_asked_for(rank, weighted, monkeypatch):
     assert off(back.numpy(), adjoint.numpy()) < 1e-5
     assert off(A.H._apply_native(y).numpy(), alone.numpy()) < 1e-5
     assert off(A._apply_native(C(x)).numpy(), forward.numpy()) < 1e-5
+    # What the samples touch is found out by the second transform in a row.
+    some = [(False, 0), (True, 0), (True, 1)]
+    assert lib.told[:3] == some and set(lib.told[3:]) == {(True, 1)}
     # One plan so far, and another once the trajectory has been written to.
     assert lib.plans == 1 and A._points.radians is None
     A._points.places.mul_(1.0)

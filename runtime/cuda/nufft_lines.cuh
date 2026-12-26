@@ -55,6 +55,9 @@ struct Touched {
   const unsigned *bits;
 
   static unsigned words(unsigned row) { return (row + 127) / 128; }
+  static size_t bytes(size_t x, size_t y, size_t z) {
+    return words((unsigned)x) * y * z * sizeof(unsigned);
+  }
   __device__ __forceinline__ bool at(const Fine &a, unsigned x, unsigned y, unsigned z) const {
     if (!bits)
       return true;
@@ -89,7 +92,8 @@ __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx
     return AXIS == 1 ? grid[by * plane + e * row + x]
                      : grid[e * plane + lies(a, 1, by) * row + x];
   };
-  // Whether samples touch a point of a row.
+  // Whether samples touch a point of a row.  The forward writes them all: leaving some out
+  // gained nothing, and asking cost 4 % (A40, 240^3 and 320^3).
   const auto seen = [&](unsigned c, unsigned e) {
     const size_t line = first + c;
     return touched.at(a, e, (unsigned)(line % a.fine[1]), (unsigned)(line / a.fine[1]));
@@ -115,7 +119,7 @@ __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx
       if (maps)
         v = mrlang_lines::cmul(v, maps[place(c, i)]);
       v = mrlang_lines::cscale(v, weight(c, i));
-    } else if (AXIS != 0 || FORWARD || seen(c, e)) {
+    } else if (AXIS != 0 || seen(c, e)) {
       v = at(c, e);
     }
     tile[(size_t)(FORWARD ? e : spot(l, e)) * Q + c] = v;
@@ -134,8 +138,7 @@ __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx
       continue;
     cplx v = tile[(size_t)(FORWARD ? spot(l, e) : e) * Q + c];
     if (FORWARD || AXIS != 2) {
-      if (AXIS != 0 || !FORWARD || seen(c, e))
-        at(c, e) = v;
+      at(c, e) = v;
       continue;
     }
     cplx &to = image[place(c, i)];
@@ -240,7 +243,7 @@ inline void lines(const Fine &a, cx *grid, bool forward, int device, cudaStream_
   if (forward) {
     line_launch<2, true>(a, g, device, s);
     line_launch<1, true>(a, g, device, s);
-    line_launch<0, true>(a, g, device, s, touched);
+    line_launch<0, true>(a, g, device, s);
   } else {
     line_launch<0, false>(a, g, device, s, touched);
     line_launch<1, false>(a, g, device, s);
