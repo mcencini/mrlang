@@ -17,6 +17,8 @@ spread       how far those are apart, or half of a process's calls if that is mo
 peak_mib     what a call takes beside all that is there before it, its result included
 held_mib     what the operator keeps beside the user's data
 setup_mib    the peak of making the operator and of its first call, beside the data
+reserved_mib the most PyTorch took from the card, the user's data included: grows where
+             an array is taken twice because a freed one was cut up
 own_mib      the most the whole process had of the card, plans and CUDA's own included,
              by the driver's list of processes (rounds to 8789f1d: ``card_mib``, all
              programs together, which moved by 270 MiB with a service of the server)
@@ -51,7 +53,7 @@ MIB = 2**20
 SLOWER, LARGER, WORSE = (0.03, 0.02), (0.03, 4), (0.02, 1e-6)
 MOVED = 1e-4
 OTHER = 1e-2  # for a case without an error; training moves by 1e-3 between rounds
-MEMORY = ("peak_mib", "held_mib", "setup_mib", "own_mib")
+MEMORY = ("peak_mib", "held_mib", "setup_mib", "reserved_mib", "own_mib")
 
 
 # --- one case, in a process of its own ---
@@ -157,9 +159,12 @@ def measure(name: str, device: str, small: bool, seconds: float) -> dict:
         if card:
             row["setup_mib"] = round((torch.cuda.max_memory_allocated() - start) / MIB)
             row["held_mib"] = round((held() - start) / MIB)
+            pool = torch.cuda.max_memory_reserved()  # ``peak`` counts from zero again
         taken = peak(run.apply)[0] if card else host_peak(run.apply)
         row["peak_mib"] = round(taken, 1)
         if card:  # before the timed calls: asking the driver could slow them
+            pool = max(pool, torch.cuda.max_memory_reserved())
+            row["reserved_mib"] = round(pool / MIB)
             own = round(watch.stop())
             row |= {"own_mib": own} if own else {}
         times: list[float] = []
