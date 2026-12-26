@@ -118,6 +118,7 @@ enum Asked : int64_t {
 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
+  Serves = 2,     // Multiply
   Packed = 2,     // Mix
   Isometry = 4,   // Opaque: A^H A is the identity
   Coisometry = 8, // Opaque: A A^H is
@@ -450,7 +451,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     Value f;
     switch (kind) {
     case Multiply:
-      f = b.create<MultiplyOp>(loc, type, weight(), flag(Pairs));
+      f = b.create<MultiplyOp>(loc, type, weight(), flag(Pairs), UnitAttr(), flag(Serves));
       break;
     case Mix:
       f = b.create<MixOp>(loc, type, weight(), Value(),

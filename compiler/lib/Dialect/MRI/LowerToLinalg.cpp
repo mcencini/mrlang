@@ -1532,8 +1532,13 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return x;
   }
 
-  if (auto op = dyn_cast_or_null<MultiplyOp>(def))
+  if (auto op = dyn_cast_or_null<MultiplyOp>(def)) {
+    if (op.getEach()) {
+      op.emitError("weights that serve several neighbours each have no plain kernel");
+      return {};
+    }
     return emitMultiply(b, loc, op, x, adjoint);
+  }
   if (auto op = dyn_cast_or_null<RampOp>(def))
     return emitRamp(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<PadOp>(def))

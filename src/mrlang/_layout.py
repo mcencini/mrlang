@@ -610,9 +610,10 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
     factors = normal._factors()
     C = factors[-1]
     kernels = type(C) is _coils.CoilKernels and len(C.spatial) == 2
-    if len(factors) < 5 or not (kernels or type(C) is Coils):
+    served = type(C) is _coils.Served
+    if len(factors) < 5 or not (kernels or served or type(C) is Coils):
         return None
-    if len(C.ishape) not in (3, 4):
+    if len(C.ishape) not in ((3,) if served else (3, 4)):
         return None
     if any(getattr(_plain(f)[0], "_live", None) is not None for f in factors):
         return None
@@ -716,9 +717,11 @@ def _with_basis(C: Coils, F: FFT, K: Mix, device) -> LinearOperator | None:
         D = _Kept(C, image)
     else:
         maps = as_given(C)  # (coils, 1 or coefficients, [images,] y, x)[, 2 for pairs]
-        if maps.shape[1] != 1 and maps.stride(1) != 0:
+        # Slices excited together: maps of their own beside a matrix across them.
+        each = maps.shape[1] != 1 and maps.stride(1) != 0
+        if each and (_elsewhere(maps, device) or rank % maps.shape[1]):
             return None
-        maps = maps.narrow(1, 0, 1)
+        maps = maps if each else maps.narrow(1, 0, 1)
         if not images:
             maps = maps.unsqueeze(2)
         elif maps.stride(2) == 0:
@@ -727,7 +730,10 @@ def _with_basis(C: Coils, F: FFT, K: Mix, device) -> LinearOperator | None:
         if 2 not in ones and _elsewhere(maps, device):
             return None
         D = _Placed(contiguous(maps), image, C.pairs, ones)
+        D._each = each
     w = as_given(K)[..., 0]
+    if D._each and not w.is_complex():
+        w = w.to(torch.complex64)  # phases seldom leave it real
     w = w.reshape(w.shape[0], *([1] if not images else []), *w.shape[1:])
     w = w.expand(w.shape[0], image[1], lines)
     w = torch.fft.ifftshift(w, dim=-1) if F.centered else w

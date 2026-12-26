@@ -642,6 +642,9 @@ class Multiply(_Weighted):
     #: Whether the user asked for the weights as they are, and whether a kernel may
     #: round them (``rounded``).
     _asked = _rounded = False
+    #: Whether an entry along the second axis serves several neighbours of the output
+    #: (``_coils.Served``).
+    _each = False
 
     def rounded(self) -> Multiply:
         """The same operator, whose kernel may round the weights."""
@@ -671,7 +674,9 @@ class Multiply(_Weighted):
         return f"tensor<{''.join(sizes)}{_ELEM[w.dtype]}>"
 
     def _emit(self, e: Emitter) -> str:
-        attr = " {pairs}" if self.pairs else " {rounded}" if self._rounded else ""
+        said = ("pairs", self.pairs), ("rounded", self._rounded), ("each", self._each)
+        said = ", ".join(name for name, true in said if true)
+        attr = f" {{{said}}}" if said else ""
         return e.emit(
             f"mri.multiply {e.weight(self._argument(), self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
         )

@@ -39,6 +39,7 @@ from ._runtime import rewrite_library
 ANSWER, ROOM = 3, 16
 OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
+EACH = 2  # of a multiplication
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
 GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
@@ -240,7 +241,7 @@ def _factor(
         kind, flags = TRANSFORM, CENTERED * g.centered
         rank = sum(1 << axis for axis in g.axes)
     elif isinstance(g, Multiply):
-        kind, flags = MULTIPLY, PAIRS * g.pairs
+        kind, flags = MULTIPLY, PAIRS * g.pairs | EACH * g._each
         # Maps may still have to be made (CoilKernels): not asked for.
         rank = as_given(g).dim() if into == onto else onto
     elif isinstance(g, Mix):

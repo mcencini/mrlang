@@ -111,7 +111,7 @@ struct CoilEnergy : RunRule {
   LogicalResult replace(OpBuilder &b, ValueRange run,
                         SmallVectorImpl<Value> &out) const override {
     auto coils = run[1].getDefiningOp<MultiplyOp>();
-    if (!coils || !isAdjointOf(run[0], run[1]) ||
+    if (!coils || coils.getEach() || !isAdjointOf(run[0], run[1]) ||
         rankIn(run[1]) >= rankOut(run[1]))
       return failure();
     RankedTensorType image = coils.getType().getDomain();
@@ -507,7 +507,7 @@ struct NufftNormal : RunRule {
                                 b.getI64IntegerAttr(rank - grid - 1),
                                 b.getBoolAttr(true))
                     .getResult()
-              : b.create<MultiplyOp>(loc, type, weights, UnitAttr(), UnitAttr())
+              : b.create<MultiplyOp>(loc, type, weights, false)
                     .getResult();
     for (Value f : llvm::reverse(right))
       out.push_back(b.create<AdjointOp>(loc, f));

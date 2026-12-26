@@ -23,11 +23,12 @@ def series(maps, w, shape, storage=None):
     return C.H @ F.H @ _layout._Lines(w, C.oshape) @ F @ C
 
 
-def with_matrix(maps, packed, shape, storage=None, behind=False):
+def with_matrix(maps, packed, shape, storage=None, behind=False, each=False):
     ones = (2,) if behind else tuple(d for d in (1, 2) if maps.shape[d] == 1)
     if storage is not None:
         maps = torch.view_as_real(maps).to(storage)
     C = _layout._Placed(maps, shape, storage is not None, ones)
+    C._each = each
     F = FFT(C.oshape, axes=(3,), centred=False)
     return C.H @ F.H @ _layout._LineMix(packed, C.oshape, behind) @ F @ C
 
@@ -129,6 +130,41 @@ def test_coefficients_with_a_matrix_across_them(
     finally:
         assert tune(KEEP, 0) == 1
     assert _rel(y, there + want) < 1e-6
+    assert fn(*_memref(x), *given, *_memref(x)) == 0
+    assert _rel(x, want) < 1e-6
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("storage", [None, torch.bfloat16], ids=["full", "pairs"])
+@pytest.mark.parametrize(
+    "sets, shape", [(2, (4, 3, 12, 40)), (3, (3, 1, 32, 7)), (4, (8, 2, 9, 21))]
+)
+def test_maps_that_serve_several_coefficients(sets, shape, storage, way, tmp_path):
+    """Slices excited together: a matrix across slices and coefficients, and a map for
+    each slice."""
+    rank, images, lines, nx = shape
+    maps = cplx(3, sets, 1, lines, nx)
+    packed, w = hermitian(rank, images, lines, 1, real=False)
+    A = with_matrix(maps, packed, shape, storage, each=True)
+    made = _host_line_kernel(A, tmp_path, *WAYS[way])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = [a for v in weights for a in _memref(resolved(v))]
+    x = cplx(*shape, seed=1)
+    if storage is not None:
+        half = torch.view_as_real(maps).to(storage).to(torch.float32)
+        maps = torch.view_as_complex(half)
+    maps = maps.repeat_interleave(rank // sets, 1)
+    k = torch.fft.fft((maps * x).to(torch.complex128), dim=3)
+    k = torch.einsum("ij...,cj...->ci...", w.to(k.dtype), k)
+    want = (maps.conj() * torch.fft.ifft(k, dim=3)).sum(0)
+    y = torch.full(shape, 7 + 0j)
+    if way != "processor" and lines % 2:  # a length that a card leaves alone
+        assert fn(*_memref(x), *given, *_memref(y)) == 1
+        return
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6
     assert fn(*_memref(x), *given, *_memref(x)) == 0
     assert _rel(x, want) < 1e-6
 

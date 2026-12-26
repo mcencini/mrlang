@@ -112,13 +112,16 @@ def Sense(  # noqa: N802
         (ESPIRiT's second map, or the slices of a simultaneous multislice
         scan).  The image is ``(sets, [z,] y, x)`` and a coil's samples are
         the sum over the sets.  With a ``basis`` the image is
-        ``(sets, coefficients, [z,] y, x)``.
+        ``(sets, coefficients, [z,] y, x)``.  With a tuple of bases the sets come
+        behind the last axis that is kept: ``basis=(None, B)`` gives ``(items,
+        sets, coefficients, [z,] y, x)``.
     slice_phase : tensor ``(sets, ...)`` broadcasting over one coil's k-space, optional
         Implies ``sets``: each set's samples times its own phase before the
         sets add up (the CAIPI shifts of simultaneous multislice), as
         bartorch's phase-per-set form.  With a trajectory it is
         ``(sets, *samples)``, or over the leading sample axes alone (a
-        phase per shot).
+        phase per shot).  With a ``basis`` the phases are the same for every
+        frame, or have the axes of the frames in front, behind the sets'.
     kernels : bool, int or a size per axis
         ``True``: ``maps`` are k-space kernels ``(coils, *size)``, as NLINV
         finds them, and ``image_shape`` gives the image's size.  Full maps are
@@ -176,15 +179,15 @@ def Sense(  # noqa: N802
             image_shape = _covered(maps.dim() - 1, mask, basis)
         maps = _coils.read_maps(maps, kernels, image_shape)
     if sets or slice_phase is not None:
-        if positions is not None or isinstance(basis, tuple | list):
+        if maps.dim() not in (4, 5):
             raise ValueError(
-                "sets of maps go with a mask or a trajectory and at most one basis"
+                f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"
             )
-        if basis is not None and slice_phase is not None:
-            raise ValueError("a phase per set goes without a basis")
-        return _with_sets(
-            maps, image_shape, mask, traj, weights, storage, slice_phase, nufft, basis
-        )
+        given = maps, image_shape, mask, traj, weights
+        if isinstance(basis, tuple | list):
+            how = positions, nufft, False, True, slice_phase
+            return _over_axes(*given, tuple(basis), storage, *how)
+        return _with_sets(*given, storage, slice_phase, nufft, basis, positions)
     if maps.dim() not in (3, 4):
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
@@ -638,15 +641,27 @@ def _coefficients_together(maps, count: int, rank: int, spatial, mask) -> bool:
 
 
 def _over_axes(
-    maps, image_shape, mask, traj, weights, bases, storage, positions, nufft, each=False
-):  # noqa: E501
+    maps,
+    image_shape,
+    mask,
+    traj,
+    weights,
+    bases,
+    storage,
+    positions,
+    nufft,
+    each=False,
+    sets=False,
+    phase=None,
+):
     """``Sense`` over several extra axes: see ``basis`` there.
 
     bartorch's encoding axes (src/bartorch/linop/_sense.py, ``_item_vector``
     and ``_encoding_placement``): an axis the image and the sampling both
     carry is an item with a transform and a normal kernel of its own, and a
     basis contracts an axis.  Several bases are one basis, their Kronecker
-    product, over the contracted axes taken together.
+    product, over the contracted axes taken together.  Sets of maps are an axis
+    of the image alone, behind the last item (``_with_sets``).
     """
     import math
 
@@ -657,7 +672,7 @@ def _over_axes(
     if len(given) != 1:
         raise ValueError("several axes need one of mask, traj or positions")
     sampling, n = given[0], len(bases)
-    spatial = tuple(maps.shape[1:])
+    spatial = tuple(maps.shape[1 + sets :])
     sizes = tuple(sampling.shape[:n])
     for j, B in enumerate(bases):
         if B is not None and (B.dim() != 2 or B.shape[1] != sizes[j]):
@@ -668,6 +683,9 @@ def _over_axes(
     items = [j for j in range(n) if bases[j] is None]
     kept = [j for j in range(n) if bases[j] is not None]
     dims = tuple(sizes[j] if bases[j] is None else bases[j].shape[0] for j in range(n))
+    behind = 1 + max(items, default=-1) if sets else n + 1  # where the sets are
+    if sets:
+        dims = (*dims[:behind], maps.shape[0], *dims[behind:])
     shape = (*dims, *spatial)
     if image_shape is not None and tuple(image_shape) != shape:
         raise ValueError(f"the image over these axes is {shape}, not {image_shape}")
@@ -677,6 +695,20 @@ def _over_axes(
     for j in kept:
         B = bases[j] if B is None else torch.kron(B, bases[j])
     inner = spatial if B is None else (B.shape[0], *spatial)
+    if sets:
+        inner = (maps.shape[0], *inner)
+    if phase is not None:
+        given = sampling, mask is not None, positions, maps.shape[0], spatial
+        phase = _phase_of(phase, maps, sizes, *given)
+        phase = phase.movedim(0, n)  # an item's are (sets, [frames,] ...)
+        for j in items:
+            phase = phase.expand(*phase.shape[:j], sizes[j], *phase.shape[j + 1 :])
+        if any(phase.shape[j] > 1 for j in kept):
+            phase = phase.expand(*sizes, *phase.shape[n:])
+        rest = phase.shape[n + 1 :]
+        some = (math.prod(phase.shape[j] for j in kept),) if kept else ()
+        phase = phase.permute(*items, n, *kept, *range(n + 1, phase.dim()))
+        phase = phase.reshape(count, maps.shape[0], *some, *rest)
 
     def per_item(a):
         """An array over the axes as (items, [frames,] rest)."""
@@ -689,6 +721,7 @@ def _over_axes(
         and kept
         and items
         and not each
+        and not sets
         and not isinstance(maps, _coils.KernelMaps)  # one axis before the grid
         and _items_together(maps, count, B.shape[0], spatial, False)
     ):
@@ -755,6 +788,9 @@ def _over_axes(
     blocks = []
     for i in range(count):
         one = {"mask": None, "traj": None, "positions": None}
+        if sets:
+            one["sets"] = True
+            one["slice_phase"] = None if phase is None else phase[i]
         one[("mask", "traj", "positions")[[mask, traj, positions].index(sampling)]] = (
             table[i]
         )
@@ -781,12 +817,12 @@ def _over_axes(
         E._why = share_the_card([b._factors()[0] for b in blocks], traj.device)
         few = None
         whole = not isinstance(maps, _coils.KernelMaps)  # read by voxels there
-        if B is None and whole and maps.dim() == len(spatial) + 1:
+        if B is None and whole and not sets and maps.dim() == len(spatial) + 1:
             terms = [(1.0, b._factors()[0]) for b in blocks]
             few = FewSamples.serves(terms, spatial, traj.device, known=True)
         if few:
             together = lambda: FewSamplesNormal(FewSamples(terms), maps)  # noqa: E731
-        elif B is None and _items_together(maps, count, 1, spatial, True):
+        elif B is None and not sets and _items_together(maps, count, 1, spatial, True):
             # 4 CPU cores, 8 coils, 6 items: 128^2 9.1 ms item by item, 6.5
             # together (4 kernels for 24); 48^3 179 against 185 ms.
             transforms = [b._factors()[0] for b in blocks]
@@ -795,7 +831,9 @@ def _over_axes(
             )
     # The image as (items, coefficients, *spatial), and the samples back as
     # (coils, *axes, *samples).
-    order = (*items, *kept, *range(n, len(shape)))
+    at = [j + (j >= behind) for j in range(n)]  # an axis's place in the image
+    order = (*(at[j] for j in items), *([behind] if sets else []))
+    order += (*(at[j] for j in kept), *range(n + sets, len(shape)))
     P = Permute(shape, order)
     lead = (count,) if count > 1 else ()
     lay = Reshape((*lead, *inner), P.oshape) @ P
@@ -1168,7 +1206,16 @@ ONE_VALUE = (
 
 
 def _with_sets(
-    maps, image_shape, mask, traj, weights, storage, phase, nufft, basis=None
+    maps,
+    image_shape,
+    mask,
+    traj,
+    weights,
+    storage,
+    phase,
+    nufft,
+    basis=None,
+    positions=None,
 ):
     """``Sense`` with several sets of maps: see ``sets`` and ``slice_phase``.
 
@@ -1177,13 +1224,16 @@ def _with_sets(
     per set).  Here the contraction is an operator the compiler has: a
     matrix per voxel from the sets to the coils (``Mix``), before the
     transform, so the transform sees the coils and not coils times sets.
-    With a phase per set the sets go through the transform apart, and the
+    Phases that only move the slices by whole places leave it at that
+    (``_moved``).  With others the sets go through the transform apart, and the
     matrix that adds them is one row of phases per sample.
 
     With a basis the image is ``(sets, coefficients, *spatial)``: the same
     matrix per voxel serves every coefficient, and what follows is the
     subspace encoding of the coils, so its normal keeps the packed function
-    (Cartesian) or the Toeplitz sets with the maps of every set inside.
+    (Cartesian) or the Toeplitz sets with the maps of every set inside.  With
+    phases as well, the matrix of the samples is over sets and coefficients
+    together (``_phases_and_basis``).
     """
     from ._shape import Reshape
 
@@ -1191,10 +1241,6 @@ def _with_sets(
         # Gridding holds the coil images here, as no step takes maps of several
         # sets into the transform: only where it is asked for.
         nufft.setdefault("toeplitz", True)
-    if maps.dim() not in (4, 5):
-        raise ValueError(
-            f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"
-        )
     count, coils, spatial = maps.shape[0], maps.shape[1], tuple(maps.shape[2:])
     lead = () if basis is None else (int(basis.shape[0]),)
     image = (count, *lead, *spatial)
@@ -1202,55 +1248,346 @@ def _with_sets(
         raise ValueError(
             f"with {count} sets the image is {image}, not {tuple(image_shape)}"
         )
-    by_coil = maps.transpose(0, 1).contiguous()  # (coils, sets, *spatial)
+    if traj is not None and (mask is not None or positions is not None):
+        raise ValueError("a trajectory takes weights, not a mask")
+    if positions is not None and (mask is not None or nufft):
+        raise ValueError("positions take weights, not a mask or NUFFT options")
+    if traj is None and (nufft or (weights is not None and positions is None)):
+        raise ValueError("weights and NUFFT options go with a trajectory")
+    if basis is not None and basis.dim() != 2:
+        raise ValueError(f"a basis is (coefficients, frames), not {tuple(basis.shape)}")
     full = (coils, *lead, *spatial)
     axes = range(len(full) - len(spatial), len(full))
+    nufft.pop("stack", None)
+    if positions is not None:
+        positions = torch.as_tensor(positions).to(maps.device)
+    if phase is not None:
+        sizes = () if basis is None else (int(basis.shape[1]),)
+        sampling = next((v for v in (mask, traj, positions) if v is not None), None)
+        whole = traj is None and positions is None
+        given = sampling, whole, positions, count, spatial
+        phase = _phase_of(phase, maps, sizes, *given)
+        if whole:
+            moved = _moved(maps, mask, phase, basis)
+            if moved is not None:
+                maps, there = moved
+                E = _with_sets(maps, None, mask, None, None, storage, None, {}, basis)
+                return E @ there
+    by_coil = maps.transpose(0, 1).contiguous()  # (coils, sets, *spatial)
     if phase is None:
         M = Mix(by_coil, image, axis=0)
         if traj is not None:
-            if mask is not None:
-                raise ValueError("a trajectory takes weights, not a mask")
-            nufft.pop("stack", None)
             F = NUFFT(traj, full, weights=weights, basis=basis, **nufft)
             # No catalog form of the convolution with coefficients here yet.
             F._sets_only = basis is not None
             return F @ M
-        if weights is not None or nufft:
-            raise ValueError("weights and NUFFT options go with a trajectory")
         A = FFT(full, axes=axes) @ M
+        if positions is not None:
+            how = dict(ndim=len(spatial), weights=weights, basis=basis)
+            return Sampled(positions, full, **how) @ A
         if basis is not None:
-            if basis.dim() != 2:
-                raise ValueError(
-                    f"a basis is (coefficients, frames), not {tuple(basis.shape)}"
-                )
             A = Mix(basis.T, full, axis=1) @ A
         return A if mask is None else Sampling(mask, A.oshape) @ A
+    if positions is not None:
+        return _phases_at_positions(by_coil, positions, weights, phase, basis, storage)
+    if basis is not None:
+        given = by_coil, mask, traj, weights, storage, phase, nufft, basis
+        return _phases_and_basis(*given)
     if traj is not None:
         # Non-Cartesian: the phases are a basis along the samples, one
         # coefficient per set, as the segments of ``Segmented`` are (bartorch
         # ``_nufft_contraction``, src/bartorch/linop/_mri.py).  The normal is
         # then a function per pair of sets.
-        if mask is not None:
-            raise ValueError("a trajectory takes weights, not a mask")
-        nufft.pop("stack", None)
-        along = torch.as_tensor(phase).to(maps.device).to(torch.complex64)
-        if along.shape[0] != count or tuple(along.shape[1:]) != tuple(
-            traj.shape[: along.dim() - 1]
-        ):
-            raise ValueError(
-                f"a phase per set along the samples is ({count}, *leading sample "
-                f"axes of {tuple(traj.shape[:-1])}), not {tuple(along.shape)}"
-            )
         C = Coils(by_coil, image, storage=storage)
-        F = NUFFT(traj, C.oshape, weights=weights, basis=along, **nufft)
+        F = NUFFT(traj, C.oshape, weights=weights, basis=phase.contiguous(), **nufft)
         return F @ C
-    if weights is not None or nufft:
-        raise ValueError("weights and NUFFT options go with a trajectory")
     # The sets are added by a matrix of one row, which leaves an axis of
     # length one where they were; everything up to there is one kernel, and
     # dropping the axis moves nothing.
     inner = _slices(by_coil, image, mask, phase, storage)
     return Reshape(full, inner.oshape) @ inner
+
+
+def _phase_of(
+    phase, like, sizes, sampling, whole: bool, positions, count: int, spatial
+) -> torch.Tensor:
+    """The phases of the sets as ``(sets, *axes, ...)``: ``axes`` are as long as
+    ``sizes`` or of length one, and behind them are those of the grid (``whole``: all of
+    them, some of length one) or the leading ones of the samples."""
+    phase = torch.as_tensor(phase).to(like.device).to(torch.complex64)
+    given, n = tuple(phase.shape[1:]), len(sizes)
+    behind = tuple(spatial)
+    if not whole:
+        behind = tuple(sampling.shape[n:-1])
+        if positions is not None:
+            behind += tuple(spatial[positions.shape[-1] :])
+
+    def alike(some, all_of) -> bool:
+        return all(p in (1, q) for p, q in zip(some, all_of, strict=True))
+
+    if phase.shape[0] == count and whole:
+        if len(given) <= len(behind):  # the same for every entry of the axes
+            given = (*(1,) * (n + len(behind) - len(given)), *given)
+        if len(given) == n + len(behind) and alike(given, (*sizes, *behind)):
+            return phase.reshape(count, *given)
+    elif phase.shape[0] == count:
+        own = given[n:]
+        if len(given) >= n and alike(given[:n], sizes) and own == behind[: len(own)]:
+            return phase
+        if given == behind[: len(given)]:
+            return phase.reshape(count, *(1,) * n, *given)
+    along = f"a grid of {behind}" if whole else f"samples {behind}"
+    raise ValueError(
+        f"a phase per set along the samples is ({count}, [*{sizes},] ...) over "
+        f"{along}, not {tuple(phase.shape)}"
+    )
+
+
+def _moved(maps, mask, phase, basis):
+    """Phases of the sets that move each by a whole number of places, as the maps
+    moved with the images and the operator that moves the images; else None.  Then the
+    sets add up in front of the transform, which is made for the coils and not for the
+    coils of every set.  4 CPU cores, 4 slices of 256^2 with 16 coils and random lines:
+    the normal operator 5.1 ms for 12.1, the operator 1.4 for 5.0.
+
+    A regular pattern of lines takes shorter transforms with the sets apart
+    (``_lattice._bands``), and stays as it is.
+    """
+    from ._algebra import _Block
+    from ._lattice import read
+    from ._shape import Roll
+
+    learned = phase.requires_grad or _asks_gradient(mask)
+    if learned or (basis is not None and phase.shape[1] > 1):
+        return None
+    spatial = tuple(maps.shape[2:])
+    phase = phase.reshape(phase.shape[0], *phase.shape[-len(spatial) :])
+    taken = None
+    if mask is not None:
+        taken = torch.as_tensor(mask).to(phase.device) != 0
+        taken = taken.reshape(-1, *taken.shape[-len(spatial) :]).any(0)
+        lines = taken.reshape(taken.shape[0], -1)
+        if basis is None and lines.shape[1] == 1 and phase[0].numel() == len(lines):
+            if read(lines.T.float()) is not None:
+                return None
+        # Only the samples there are have to have the phase, along the axes it has.
+        for d, n in enumerate(phase.shape[1:]):
+            if n == 1:
+                taken = taken.any(d, keepdim=True)
+        phase = phase * taken
+    found = _whole_places(phase, taken, spatial)
+    if found is None:
+        return None
+    shifts, turns = found
+    dims = tuple(range(1, 1 + len(spatial)))
+    moved = [
+        torch.roll(m, by, dims) * t
+        for m, by, t in zip(maps, shifts, turns, strict=True)
+    ]
+    shape = (*(() if basis is None else (basis.shape[0],)), *spatial)
+    each = []
+    for by in shifts:
+        one = None
+        for d, r in enumerate(by):
+            if r or (one is None and d + 1 == len(spatial)):
+                R = Roll(shape, r, d - len(spatial))
+                one = R if one is None else R @ one
+        each.append((1.0, one))
+    return torch.stack(moved), _Block(each, 0, 0, True, True)
+
+
+def _whole_places(phase, taken, spatial):
+    """Of phases ``(sets, *grid)``, zero where ``taken`` is, how many places each moves
+    its image by and the phase that is left, or None.  A linear phase is one point in
+    the transform."""
+    grid = tuple(phase.shape[1:])
+    many = math.prod(grid) if taken is None else int(taken.expand(grid).sum())
+    if many == 0:
+        return None
+    dims = tuple(range(1, phase.dim()))
+    peaks = torch.fft.ifftn(phase, dim=dims, norm="forward").reshape(len(phase), -1)
+    size, at = peaks.abs().max(1)
+    if bool(((size - many).abs() > 1e-4 * many).any()):
+        return None
+    at = torch.stack(torch.unravel_index(at.cpu(), grid), -1).tolist()
+    shifts, turns, k = [], [], [torch.arange(n, dtype=torch.float64) for n in grid]
+    for row, p in zip(phase, at, strict=True):
+        line = 0
+        for d, (r, n) in enumerate(zip(p, grid, strict=True)):
+            cycles = (k[d] - n // 2) * r / n
+            line = line + cycles.reshape(-1, *(1,) * (len(grid) - 1 - d))
+        exact = torch.polar(torch.ones_like(line), -2 * math.pi * (line % 1))
+        exact = exact.to(phase.dtype).to(phase.device)
+        turn = (row * exact.conj()).sum() / many
+        exact = exact * turn if taken is None else exact * turn * taken
+        # What an angle of some hundred radians in single precision is off by.
+        if bool((row - exact).abs().max() > 5e-5):
+            return None
+        shifts.append(tuple(p))
+        turns.append(turn)
+    return shifts, turns
+
+
+def _served(by_coil, rank: int, storage) -> Coils:
+    """The coils of ``(sets * rank, *spatial)`` images, ``rank`` of every set one behind
+    the other, from maps ``(coils, sets, *spatial)``."""
+    if rank > 1:
+        return _coils.Served(by_coil, rank, storage)
+    return Coils(by_coil, by_coil.shape[1:], storage=storage)
+
+
+def _grid(shape, spatial: int, transform=None) -> LinearOperator:
+    """The transform of images ``(coils, sets, *spatial)`` to the samples' grid."""
+    if transform is not None:
+        return transform(shape)
+    return FFT(shape, axes=range(len(shape) - spatial, len(shape)))
+
+
+def _phases_and_basis(
+    by_coil, mask, traj, weights, storage, phase, nufft, basis, transform=None
+):
+    """Sets of maps with phases of their own and a basis over the frames.  Set ``s`` and
+    coefficient ``k`` are one image with its own weight at every sample, phase times
+    basis, so the normal has one matrix over all of them.  (bartorch has no such
+    form.)  ``transform``: in place of the Fourier transform (``_wave.Wave``)."""
+    from ._shape import Reshape
+
+    coils, count, *spatial = by_coil.shape
+    rank, frames = basis.shape
+    basis = basis.to(by_coil.device, torch.complex64)
+    lay = Reshape((count * rank, *spatial), (count, rank, *spatial))
+    C = _served(by_coil, rank, storage)
+    weight = basis.reshape(1, rank, frames, *(1,) * (phase.dim() - 2))
+    if traj is not None:
+        weight = (phase.unsqueeze(1) * weight).flatten(0, 1).contiguous()
+        F = NUFFT(traj, C.oshape, weights=weights, basis=weight, **nufft)
+        return F @ C @ lay
+    F = _grid(C.oshape, len(spatial), transform)
+    given = torch.ones((1,) * len(spatial), device=by_coil.device)
+    if mask is not None:
+        given = torch.as_tensor(mask).to(by_coil.device)
+    given = given.reshape(*(1,) * (1 + len(spatial) - given.dim()), *given.shape)
+    E = _sets_to_frames(count, rank, F.oshape, phase, given, basis) @ F @ C @ lay
+
+    def normal():
+        G = _across_sets(phase, given, basis).expand(-1, *F.oshape[2:])
+        return lay.H @ C.H @ F.H @ Mix(G, F.oshape, axis=1, packed=True) @ F @ C @ lay
+
+    if count * rank < 4 * frames and not (
+        recorded(phase, basis) or _asks_gradient(mask)
+    ):
+        E._make_normal = normal
+    return E
+
+
+def _sets_to_frames(count, rank, shape, phase, mask, basis) -> LinearOperator:
+    """The spectra ``(coils, sets * rank, *spatial)`` to those of the frames."""
+    from ._shape import Reshape
+
+    coils, _, *spatial = shape
+    frames = basis.shape[1]
+    grid = [max(a, b) for a, b in zip(phase.shape[2:], mask.shape[1:], strict=True)]
+    whole = (coils, frames, *spatial)
+    basis = basis.contiguous()
+    if math.prod(grid) * spatial[-1] <= math.prod(spatial):  # alike along the readout
+        table = (phase * mask).unsqueeze(1)
+        table = table * basis.reshape(1, rank, frames, *(1,) * len(spatial))
+        table = table.flatten(0, 1).transpose(0, 1)
+        return Mix(table.expand(frames, count * rank, *spatial), shape, axis=1)
+    each = (coils, count, frames, *spatial)
+    # Places in two axes, as no kernel has more.
+    apart = (coils, count, rank, math.prod(spatial[:-1]), spatial[-1])
+    M = Mix(basis.T, apart, axis=2)
+    A = Reshape(each, M.oshape) @ M @ Reshape(apart, shape)
+    return Sampling(mask, whole) @ _sum_of_sets(phase.expand(each[1:]), each) @ A
+
+
+def _sum_of_sets(phase, shape) -> LinearOperator:
+    """``(coils, sets, ...)`` to ``(coils, ...)``: the sets times their phases."""
+    from ._shape import Reshape
+
+    coils, count, *rest = shape
+    lay = Reshape((coils, count, math.prod(rest[:-1]), rest[-1]), shape)
+    add = Mix(phase.reshape(1, *lay.oshape[1:]), lay.oshape, axis=1)
+    return Reshape((coils, *rest), add.oshape) @ add @ lay
+
+
+def _across_sets(phase, mask, basis) -> torch.Tensor:
+    """The packed matrix over sets and coefficients of the normal operator at every
+    sample, ``(entries, *spatial)`` with ones where all is alike."""
+    power = mask.abs().to(torch.float32) ** 2
+    out = 0
+    for f in range(basis.shape[1]):
+        out = out + _pairs(phase, basis, f) * power[min(f, len(power) - 1)]
+    return out
+
+
+def _pairs(phase, basis, frame: int) -> torch.Tensor:
+    """What frame ``frame`` adds to the packed matrix of ``_across_sets``."""
+    p = phase[:, min(frame, phase.shape[1] - 1)]
+    row = p.unsqueeze(1) * basis[:, frame].reshape(1, -1, *(1,) * (p.dim() - 1))
+    row = row.flatten(0, 1)
+    pairs = ((a, b) for b in range(len(row)) for a in range(b + 1))
+    i, j = map(list, zip(*pairs, strict=True))
+    return row[i].conj() * row[j]
+
+
+def _phases_at_positions(
+    by_coil, positions, weights, phase, basis, storage, transform=None
+):
+    """Sets of maps with phases of their own, sampled at places of the grid: the samples
+    of every set, times its phases, added up.  The normal has a matrix over sets and
+    coefficients at every place, summed from the samples once (``Sampled._normal``)."""
+    from ._shape import Reshape
+
+    coils, count, *spatial = by_coil.shape
+    lead = () if basis is None else (basis.shape[0],)
+    rank = math.prod(lead)
+    lay = Reshape((count * rank, *spatial), (count, *lead, *spatial))
+    C = _served(by_coil, rank, storage)
+    F = _grid(C.oshape, len(spatial), transform)
+    spatial = F.oshape[2:]
+    apart = (coils, count, *lead, *spatial)
+    how = dict(ndim=len(spatial), weights=weights, basis=basis)
+    S = Sampled(positions, apart, **how)
+    samples = S.oshape[2:]
+    row = phase.reshape(*phase.shape, *(1,) * (len(samples) - phase.dim() + 1))
+    add = _sum_of_sets(row.expand(count, *samples), S.oshape)
+    E = add @ S @ Reshape(apart, F.oshape)
+
+    def normal():
+        B = torch.ones(1, 1) if basis is None else basis
+        # (sets, frames, shots, *readout) and the same for places and weights.
+        across = phase.reshape(count, *(1,) * (not lead), *phase.shape[1:])
+        at = positions.reshape(B.shape[1], -1, positions.shape[-1])
+        size = None if weights is None else weights.reshape(at.shape[:2])
+        d = at.shape[-1]
+        short = across.shape[2:] or (1,)
+        across = across.reshape(*across.shape[:2], *short)
+        across = across.reshape(
+            *across.shape, *(1,) * (1 + len(spatial) - d - len(short))
+        )
+        B = B.to(by_coil.device, torch.complex64)
+        grid = (*spatial[:d], *across.shape[3:])
+        n = count * rank
+        out = torch.zeros(n * (n + 1) // 2, *grid, dtype=B.dtype, device=B.device)
+        flat = out.reshape(len(out), math.prod(spatial[:d]), *grid[d:])
+        for f, p in enumerate(at):
+            kept = p[:, 0] >= 0
+            place = 0
+            for a in range(d):
+                place = place * spatial[a] + p[:, a]
+            each = _pairs(across, B, f).expand(-1, len(p), *grid[d:])
+            if size is not None:
+                each = each * (size[f].abs() ** 2).reshape(-1, *(1,) * len(grid[d:]))
+            flat.index_add_(1, place[kept].long(), each[:, kept])
+        G = Mix(out.expand(-1, *spatial), F.oshape, axis=1, packed=True)
+        return lay.H @ C.H @ F.H @ G @ F @ C @ lay
+
+    whole = E @ F @ C @ lay
+    if not recorded(phase, *(v for v in (weights, basis) if v is not None)):
+        whole._make_normal = normal
+    return whole
 
 
 def _row(phase: torch.Tensor, image) -> torch.Tensor:

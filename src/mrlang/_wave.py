@@ -175,6 +175,126 @@ def written_out(factors: Sequence[LinearOperator]) -> list[LinearOperator]:
     return out
 
 
+def _spread(psf, readout: int, spatial, wave: dict, device) -> torch.Tensor:
+    """The point-spread function over the phase encodes and the longer readout, with an
+    axis of slices in front where ``psf`` has one."""
+    readout = int(readout)
+    if readout < spatial[-1]:
+        raise ValueError(
+            f"an oversampled readout of {readout} is shorter than "
+            f"the image's {spatial[-1]}"
+        )
+    over = (*spatial[:-1], readout)
+    if psf is None:
+        asked = "max_grad", "max_slew", "cycles", "adc", "resolution"
+        missing = [k for k in asked if k not in wave]
+        if missing:
+            raise ValueError(
+                f"give psf, or the gradient wave: {', '.join(missing)} missing"
+            )
+        psf = wave_psf(readout, spatial[:-1], **wave).to(device)
+    elif wave:
+        raise ValueError(
+            "psf is the point-spread function the gradient wave would make; "
+            "give one or the other"
+        )
+    shape = (*psf.shape[: -len(over)], *over)
+    return torch.broadcast_to(psf, shape).to(torch.complex64).contiguous()
+
+
+def _of_sets(
+    maps,
+    readout,
+    psf,
+    mask,
+    positions,
+    weights,
+    basis,
+    centred,
+    storage,
+    image_shape,
+    kernels,
+    phase,
+    wave,
+) -> LinearOperator:
+    """``Wave`` with several sets of maps (``_encodings._with_sets``)."""
+    from . import _encodings
+    from ._sampled import Sampled
+
+    if kernels is not False or isinstance(maps, _coils.CoilKernels):
+        raise ValueError("kernels go with one set of maps")
+    if maps.dim() not in (4, 5):
+        raise ValueError(
+            f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"
+        )
+    if positions is not None and mask is not None:
+        raise ValueError("give a mask or positions, not both")
+    if weights is not None and positions is None:
+        raise ValueError("weights go with positions")
+    if basis is not None and basis.dim() != 2:
+        raise ValueError(f"a basis is (coefficients, frames), not {tuple(basis.shape)}")
+    count, coils, *spatial = maps.shape
+    d, lead = len(spatial), () if basis is None else (int(basis.shape[0]),)
+    rank, image = math.prod(lead), (count, *lead, *spatial)
+    if image_shape is not None and tuple(image_shape) != image:
+        raise ValueError(f"the image is {image}, not {tuple(image_shape)}")
+    psf = _spread(psf, readout, spatial, wave, maps.device)
+    if psf.dim() not in (d, d + 1) or psf.shape[:-d] not in ((), (1,), (count,)):
+        raise ValueError(
+            f"a point-spread function a slice is ({count}, [z,] y, readout), "
+            f"not {tuple(psf.shape)}"
+        )
+    over = tuple(psf.shape[-d:])
+    if positions is not None:
+        positions = torch.as_tensor(positions).to(maps.device)
+    each = psf if psf.shape[:-d] == (count,) else psf.reshape(over)
+
+    def transform(shape) -> LinearOperator:
+        full, n = (*shape[:-d], *over), len(shape)
+        w = each
+        if w.dim() > d and rank > 1:  # of every coefficient
+            w = w.repeat_interleave(rank, 0)
+        return (
+            FFT(full, axes=range(n - d, n - 1), centred=centred)
+            @ Diagonal(w, full)
+            @ FFT(full, axes=n - 1, centred=centred)
+            @ Resize(full, shape)
+        )
+
+    by_coil = maps.transpose(0, 1).contiguous()
+    if phase is None and each.dim() == d:
+        # The sets add up as images of the coils.
+        full = (coils, *lead, *over)
+        A = transform((coils, *lead, *spatial)) @ Mix(by_coil, image, axis=0)
+        if positions is not None:
+            how = dict(ndim=d, weights=weights, basis=basis)
+            return Sampled(positions, full, **how) @ A
+        if basis is not None:
+            A = Mix(basis.T, full, axis=1) @ A
+        return A if mask is None else Sampling(mask, A.oshape) @ A
+    if phase is None:
+        phase = torch.ones(count, *(1,) * (d if positions is None else 0))
+    sizes = () if basis is None else (int(basis.shape[1]),)
+    sampling = mask if positions is None else positions
+    whole = positions is None
+    phase = _encodings._phase_of(
+        phase, by_coil, sizes, sampling, whole, positions, count, over
+    )
+    if positions is not None:
+        given = by_coil, positions, weights, phase, basis, storage
+        return _encodings._phases_at_positions(*given, transform)
+    from ._shape import Reshape
+
+    B = torch.ones(1, 1) if basis is None else basis
+    phase = phase if basis is not None else phase.unsqueeze(1)
+    given = by_coil, mask, None, None, storage, phase, {}, B, transform
+    E = _encodings._phases_and_basis(*given)
+    if basis is not None:
+        return E
+    out = Reshape((coils, *over), E.oshape) @ E @ Reshape(E.ishape, image)
+    return out
+
+
 def Wave(  # noqa: N802
     maps: torch.Tensor,
     readout: int,
@@ -188,6 +308,8 @@ def Wave(  # noqa: N802
     storage: torch.dtype | None = None,
     image_shape: Sequence[int] | None = None,
     kernels: bool | int | Sequence[int] = False,
+    sets: bool = False,
+    slice_phase: torch.Tensor | None = None,
     **wave,
 ) -> LinearOperator:
     """Wave-CAIPI encoding: image to every coil's oversampled k-space.
@@ -225,37 +347,24 @@ def Wave(  # noqa: N802
     image_shape, kernels
         As for ``mr.Sense``: with ``kernels=True`` the maps are k-space
         kernels and ``image_shape`` gives the size of the image.
+    sets, slice_phase
+        As for ``mr.Sense``: the maps are ``(sets, coils, [z,] y, x)`` and the samples
+        the sum over the sets, each times its phases over the k-space ``([frames,]
+        [z,] y, readout)`` or, with positions, ``([frames,] shots[, readout])``.  The
+        ``psf`` may have an axis of the sets in front: slices excited together lie
+        where the gradient wave has turned them by another phase.
     """
+    if sets or slice_phase is not None:
+        given = maps, readout, psf, mask, positions, weights, basis, centred, storage
+        return _of_sets(*given, image_shape, kernels, slice_phase, wave)
     maps = _coils.read_maps(maps, kernels, image_shape)
     if maps.dim() not in (3, 4):
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
         )
     coils, spatial = maps.shape[0], tuple(maps.shape[1:])
-    readout = int(readout)
-    if readout < spatial[-1]:
-        raise ValueError(
-            f"an oversampled readout of {readout} is shorter than "
-            f"the image's {spatial[-1]}"
-        )
-    over = (*spatial[:-1], readout)
-    if psf is None:
-        missing = [
-            k
-            for k in ("max_grad", "max_slew", "cycles", "adc", "resolution")
-            if k not in wave
-        ]
-        if missing:
-            raise ValueError(
-                f"give psf, or the gradient wave: {', '.join(missing)} missing"
-            )
-        psf = wave_psf(readout, spatial[:-1], **wave).to(maps.device)
-    elif wave:
-        raise ValueError(
-            "psf is the point-spread function the gradient wave would make; "
-            "give one or the other"
-        )
-    psf = torch.broadcast_to(psf, over).to(torch.complex64).contiguous()
+    psf = _spread(psf, readout, spatial, wave, maps.device)
+    over = tuple(psf.shape)
     lead = () if basis is None else (int(basis.shape[0]),)
     image = (*lead, *spatial)
     if image_shape is not None and tuple(image_shape) not in (spatial, image):

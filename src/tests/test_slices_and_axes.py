@@ -1,0 +1,198 @@
+"""Slices excited together (``mr.Sense(sets=True, slice_phase=...)``) beside frames,
+contrasts and bases, against the sum written out.  Drawn cases:
+test_random_encodings."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+
+SETS, COILS = 3, 4
+
+
+@pytest.fixture(autouse=True)
+def _same():
+    torch.manual_seed(1)
+
+
+def cplx(*shape):
+    return torch.randn(*shape, dtype=torch.complex64)
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+def unit(*shape):
+    return torch.polar(torch.ones(shape), 6 * torch.rand(shape))
+
+
+def moving(n, places):
+    """Phases along the first of two axes that move slice ``s`` by ``s * places``."""
+    y = torch.arange(n, dtype=torch.float64)
+    turns = torch.arange(SETS)[:, None] * (places * y / n + 0.05)
+    phase = torch.polar(torch.ones_like(turns), -2 * math.pi * turns)
+    return phase.to(torch.complex64)[..., None]
+
+
+AXES = {
+    "frames": (None,),
+    "coefficients": (2,),
+    "frames, coefficients": (None, 2),
+    "coefficients, frames": (2, None),
+    "coefficients twice": (2, 2),
+}
+
+
+@pytest.mark.parametrize("axes", AXES.values(), ids=AXES)
+@pytest.mark.parametrize("phase", ["alike", "each", "moving"])
+@pytest.mark.parametrize("kind", ["mask", "positions", "traj"])
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+def test_slices_beside_other_axes(spatial, kind, phase, axes):
+    """Every slice, every coefficient a direct sum of what one coil sees."""
+    sizes, d = (5, 4)[: len(axes)], len(spatial)
+    basis = tuple(
+        None if k is None else torch.linalg.qr(cplx(n, n))[0][:k].contiguous()
+        for k, n in zip(axes, sizes, strict=True)
+    )
+    maps, how, close = cplx(SETS, COILS, *spatial), {}, 1e-5
+    shots, along = 4, (4,)
+    if kind == "mask":
+        along = (*spatial[:-1], 1)
+        how["mask"] = (torch.rand(*sizes, *along) < 0.6).float()
+    elif kind == "positions":
+        grid = spatial[:-1]
+        some = [
+            torch.randperm(math.prod(grid))[:shots] for _ in range(math.prod(sizes))
+        ]
+        some = torch.stack(torch.unravel_index(torch.stack(some), grid), -1)
+        how["positions"] = some.reshape(*sizes, shots, d - 1)
+        how["weights"] = torch.rand(*sizes, shots) + 0.5
+    else:
+        long = torch.tensor(spatial).flip(0)
+        how["traj"] = (torch.rand(*sizes, shots, 9, d) - 0.5) * long
+        how |= {"tolerance": 1e-5, "upsampling": 2.0}
+        how |= {"psf_tolerance": 1e-5, "psf_upsampling": 2.0}
+        close = 1e-3
+    if phase == "moving":
+        if kind != "mask":
+            pytest.skip("only the lines of a grid move an image by whole places")
+        given = moving(spatial[-2], 3)
+    else:
+        given = unit(SETS, *(sizes if phase == "each" else ()), *along)
+    A = mr.Sense(maps, slice_phase=given, basis=basis, **how)
+
+    behind = max((i for i, B in enumerate(basis) if B is None), default=-1) + 1
+    lead = [n if B is None else len(B) for B, n in zip(basis, sizes, strict=True)]
+    lead.insert(behind, SETS)
+    assert A.ishape == (*lead, *spatial)
+    x = cplx(*A.ishape)
+    frames = x.movedim(behind, 0)
+    for i, B in enumerate(basis):
+        if B is not None:
+            frames = torch.tensordot(B.T, frames.movedim(i + 1, 0), 1)
+            frames = frames.movedim(0, i + 1)
+    # One slice of one frame alone, which the other tests know.
+    single = {k: v for k, v in how.items() if not isinstance(v, torch.Tensor)}
+    ones = given
+    if phase != "each":
+        ones = given.reshape(SETS, *(1,) * len(sizes), *given.shape[1:])
+    ones = ones.expand(SETS, *sizes, *ones.shape[1 + len(sizes) :])
+    want = torch.empty(A.oshape, dtype=torch.complex64)
+    for at in torch.cartesian_prod(*(torch.arange(n) for n in sizes)).reshape(
+        -1, len(sizes)
+    ):
+        at = tuple(at.tolist())
+        own = {k: v[at] for k, v in how.items() if isinstance(v, torch.Tensor)}
+        total = 0
+        for s in range(SETS):
+            y = mr.Sense(maps[s], **own, **single)(frames[(s, *at)])
+            p = ones[(s, *at)]
+            if kind != "mask":  # over the shots, not from the last axis of the grid
+                p = p.reshape(*p.shape, *(1,) * (y.dim() - 1 - p.dim()))
+            total = total + p * y
+        want[(slice(None), *at)] = total
+    assert rel(A(x), want) < 1e-5
+    y = cplx(*A.oshape)
+    a, b = torch.vdot(y.flatten(), want.flatten()), torch.vdot(
+        A.H(y).flatten(), x.flatten()
+    )
+    assert abs(a - b) < 1e-4 * abs(a)
+    assert rel(A.N(x), A.H(want)) < close
+
+
+def test_phases_that_move_slices_leave_one_transform_a_coil():
+    """What is transformed is as many images as there are coils, not coils times slices;
+    not where the lines are regular, which has shorter transforms."""
+    maps, phase = cplx(SETS, COILS, 24, 16), moving(24, 8)
+    lines = (torch.rand(24, 1) < 0.5).float()
+    lines[:3] = 1
+    A = mr.Sense(maps, mask=lines, slice_phase=phase)
+    assert "Roll" in A.N.plan() or "stack" in A.N.plan()
+    every = torch.zeros(24, 1)
+    every[::4] = 1
+    B = mr.Sense(maps, mask=every, slice_phase=phase)
+    assert "short transforms" in B.N.plan()
+    x = cplx(*A.ishape)
+    for E in (A, B):
+        assert rel(E.N(x), E.H(E(x))) < 1e-5
+    # A phase that is off by a hundredth of a radian is not a move.
+    other = phase * torch.polar(torch.ones(24), 0.01 * torch.rand(24))[:, None]
+    C = mr.Sense(maps, mask=lines, slice_phase=other)
+    one = [mr.Sense(m, mask=lines) for m in maps]
+    want = sum(p * E(v) for p, E, v in zip(other, one, x, strict=True))
+    assert rel(C(x), want) < 1e-5
+
+
+def test_phases_over_the_wrong_axes_are_refused():
+    maps, B = cplx(SETS, COILS, 12, 16), torch.linalg.qr(torch.randn(5, 5))[0][:2]
+    mask = torch.ones(5, 12, 1)
+    with pytest.raises(ValueError, match="phase per set"):
+        mr.Sense(maps, mask=mask, slice_phase=unit(SETS, 4, 12, 1), basis=B)
+    with pytest.raises(ValueError, match="phase per set"):
+        mr.Sense(maps, mask=mask, slice_phase=unit(2, 12, 1), basis=B)
+
+
+@pytest.mark.parametrize("basis", [False, True], ids=["image", "basis"])
+@pytest.mark.parametrize("way", ["sum", "psf", "phase", "both"])
+@pytest.mark.parametrize("kind", ["mask", "positions"])
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+def test_waves_of_several_slices(spatial, kind, way, basis):
+    """Slice by slice, as a wave encodes one alone: ``mr.Wave(sets=True)``."""
+    d, readout, frames = len(spatial), 20, 5
+    over = (*spatial[:-1], readout)
+    maps, lead = cplx(SETS, COILS, *spatial), (frames,) if basis else ()
+    B = torch.linalg.qr(cplx(frames, frames))[0][:2].contiguous() if basis else None
+    psf = unit(*((SETS,) if way in ("psf", "both") else ()), *over)
+    if kind == "mask":
+        along = (*spatial[:-1], 1)
+        how = {"mask": (torch.rand(*lead, *along) < 0.6).float()}
+    else:
+        grid, along = spatial[:-1], (4,)
+        some = [torch.randperm(math.prod(grid))[:4] for _ in range(math.prod(lead))]
+        some = torch.stack(torch.unravel_index(torch.stack(some), grid), -1)
+        how = {"positions": some.reshape(*lead, 4, d - 1)}
+        how["weights"] = torch.rand(*lead, 4) + 0.5
+    phase = None if way in ("sum", "psf") else unit(SETS, *lead, *along)
+    A = mr.Wave(maps, readout, psf, sets=True, slice_phase=phase, basis=B, **how)
+    x = cplx(*A.ishape)
+    assert A.ishape == (SETS, *((2,) if basis else ()), *spatial)
+    want = 0
+    for s in range(SETS):
+        one = psf[s] if psf.dim() > d else psf
+        y = mr.Wave(maps[s], readout, one, basis=B, **how)(x[s])
+        if phase is not None:
+            p = phase[s]
+            y = y * (
+                p
+                if kind == "mask"
+                else p.reshape(*p.shape, *(1,) * (y.dim() - 1 - p.dim()))
+            )
+        want = want + y
+    assert rel(A(x), want) < 1e-5
+    y = cplx(*A.oshape)
+    a = torch.vdot(y.flatten(), want.flatten())
+    b = torch.vdot(A.H(y).flatten(), x.flatten())
+    assert abs(a - b) < 1e-4 * abs(a)
+    assert rel(A.N(x), A.H(want)) < 1e-5

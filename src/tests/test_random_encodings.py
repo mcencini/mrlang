@@ -119,8 +119,8 @@ class Written:
     def sum_of_sets(self, x):
         if not self.at["sets"]:
             return self.one(x, self.maps)
-        phases = self.a.get("slice_phase", [1.0] * len(x))
-        three = zip(x, self.maps, phases, strict=True)
+        phases = self.a.get("slice_phase", [1.0] * len(self.maps))
+        three = zip(x.movedim(self.at["behind"], 0), self.maps, phases, strict=True)
         return sum(p * self.one(v, m) for v, m, p in three)
 
     def adjoint(self, y, shape):
@@ -147,6 +147,15 @@ def descents(N, b, lam):
 
 
 # --- a case ---------------------------------------------------------------------------
+
+
+def moving(shifts, n):
+    """Phases ``(sets, *n)`` that move set ``s`` by ``shifts[axis][s]`` of an axis."""
+    turns = 0
+    for d, (by, v) in enumerate(zip(shifts, n, strict=True)):
+        k = (torch.arange(v, dtype=torch.float64) - v // 2) * by[:, None]
+        turns = turns + k.reshape(len(by), *(1,) * d, v, *(1,) * (len(n) - 1 - d))
+    return torch.polar(torch.ones_like(turns), -2 * torch.pi * turns)
 
 
 def draw(seed):
@@ -184,16 +193,22 @@ def draw(seed):
     at["single"] = len(basis) == 1 and basis[0] is not None
     at["single"] = at["single"] and (kind == "wave" or r.random() < 0.7)
 
-    lone = not basis or at["single"]  # what goes with sets of maps
+    lone = not basis or at["single"]
     lone = lone and kind in ("mask", "traj")
-    at["sets"] = sets = few() if lone and r.random() < 0.3 else 0
+    sets = few() if lone and r.random() < 0.3 else 0
+    more = random.Random(-seed - 1)  # added later: the other cases stay what they were
+    if not lone and kind != "wave" and more.random() < 0.25:
+        sets = more.choice([1, 2, 3])
+    at["sets"] = sets
     at["kernels"] = not sets and r.random() < 0.25
     size = tuple(r.randint(1, v) for v in n) if at["kernels"] else n
     a["maps"] = cplx(*((sets,) if sets else ()), coils, *size)
     lead = tuple(
         len(B) if B is not None else t for B, t in zip(basis, items, strict=False)
     )  # noqa: B905
-    at["image"] = (*((sets,) if sets else ()), *lead, *n)
+    kept = [i for i, B in enumerate(basis) if B is None]
+    at["behind"] = behind = max(kept, default=-1) + 1  # the sets, in the image
+    at["image"] = (*lead[:behind], *((sets,) if sets else ()), *lead[behind:], *n)
     same = r.random() < 0.3
     at["same"] = same
 
@@ -265,6 +280,12 @@ def draw(seed):
     at["samples"] = tuple(samples)
     if sets and not axes and r.random() < 0.6:
         a["slice_phase"] = unit(sets, *samples)
+    elif sets and axes and more.random() < 0.6:
+        each = [more.choice([1, t]) for t in items]
+        a["slice_phase"] = unit(sets, *each, *samples)
+    if "slice_phase" in a and kind == "mask" and more.random() < 0.4:
+        shifts = [torch.arange(sets) * more.randrange(v) / v for v in n]
+        a["slice_phase"] = moving(shifts, n).reshape(sets, *(1,) * axes, *n)
     if not sets and r.random() < 0.15 and kind != "wave":
         a["phase"] = unit(*n)
     if "phase" not in a and r.random() < 0.2:

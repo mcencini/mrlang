@@ -369,11 +369,15 @@ def _plan(
 
 def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
     """A diagonal over more axes than there are kernels for (coils, phases,
-    contrasts and a volume), with those in front of the volume as one; None for
-    anything else.  Nothing is moved."""
+    contrasts and a volume), with those in front of the volume as one; maps that
+    serve several images each without a kernel; None for anything else.  Nothing is
+    moved.
+    """
     adjoint = isinstance(op, _Adjoint)
     f = op.op if adjoint else op
     rank = len(f.ishape)
+    if getattr(f, "_each", False) and hasattr(f, "alone"):
+        return f.alone().H if adjoint else f.alone()
     if type(f) not in (Diagonal, Sampling) or f.pairs or rank < 6:
         return None
     w = as_given(f)

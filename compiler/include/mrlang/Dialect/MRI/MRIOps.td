@@ -63,8 +63,14 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
     With `rounded` a kernel may round complex weights to 32 bits a number
     where it copies them anyway (runtime/cuda/lines/columns.cuh): 2e-4 of the
     product, for less memory traffic.
+
+    With `each`, the weights may be shorter than the codomain along its second
+    axis: every entry then serves as many neighbours, such as the coil maps of a
+    slice all its coefficients.  Kernels that read weights so exist for a few
+    products; there is no plain one.
   }];
-  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded);
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded,
+                       UnitAttr:$each);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;
