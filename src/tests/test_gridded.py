@@ -395,8 +395,11 @@ def test_a_derivatives_transforms(points, built, monkeypatch, adjoint, with_maps
     maps = scan.noise(2, *scan.spatial) if with_maps else None
     w, image = scan.noise(scan.count), images[0] if with_maps else images
     before = image.clone(), samples.clone()
-    given = adjoint, 2, image, samples, maps, w, 0.5, True
-    _gridded.once(Given(), *given)
+    given, kept = (adjoint, 2, image, samples, maps, w, 0.5, True), {}
+    _gridded.once(Given(), *given, kept)
+    image.copy_(before[0]), samples.copy_(before[1])
+    monkeypatch.setattr(_gridded, "_Kernel", None)  # the one that was kept
+    _gridded.once(Given(), *given, kept)
     if adjoint:
         want = scan.exact_back(before[1][:2] * w.conj())
         want = (maps.conj() * want).sum(0) if with_maps else want

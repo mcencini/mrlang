@@ -40,7 +40,7 @@ class Samples(ctypes.Structure):
 
 class Grid(LinearOperator):
     """Samples read off a fine grid, ``(coils, z, y, x)`` to ``(coils, count)``, each
-    times its weight (None: one); with ``rows``, ``(coefficients, parts)``, the sum over
+    times its weight; with ``rows``, ``(coefficients, parts)``, the sum over
     ``(coils, coefficients, z, y, x)``, each times its row, which has a value for
     ``count / parts`` consecutive samples.  Where the samples lie is said when a kernel
     runs, not here."""
@@ -49,14 +49,12 @@ class Grid(LinearOperator):
         self,
         ishape: Sequence[int],
         count: int,
-        weights: torch.Tensor | None = None,
+        weights: torch.Tensor,
         rows: torch.Tensor | None = None,
     ) -> None:
         self.ishape, self.oshape = tuple(ishape), (ishape[0], count)
         if len(self.ishape) != 4 + (rows is not None):
             raise ValueError(f"a fine grid of three axes, not {self.ishape}")
-        if weights is None:  # one number for all of them stands for one
-            weights = torch.ones(1, dtype=torch.complex64).expand(count)
         if weights.shape != (count,):
             raise ValueError(f"{tuple(weights.shape)} weights of {count} samples")
         if rows is not None and (
@@ -98,6 +96,9 @@ def transform(
     scaling), zero-filled to ``fine``, transformed and read at the samples."""
     small, big = (*lead, *spatial), (*lead, *fine)
     axes = tuple(range(len(lead), len(big)))
+    if weights is None:  # one number for all of them stands for one
+        one = torch.ones(1, dtype=torch.complex64, device=correction[0].device)
+        weights = one.expand(count)
     lines = zip(correction, axes, strict=True)
     return [
         Grid(big, count, weights, rows),
@@ -162,7 +163,6 @@ class Gridded(LinearOperator):
         """The product that the kernel computes."""
         n = self.nufft
         fine, kernel = n._points.grid()
-        kernel = [line.to(n.traj.device) for line in kernel]
         scale = n._scale if n.weights is None else 1.0
         lines = correction(kernel, n.spatial, fine, scale)
         weights = rows = None
@@ -244,23 +244,30 @@ def once(
     weights=None,
     scale=1.0,
     add=False,
+    kept: dict | None = None,
 ) -> None:
     """The transforms of the first images, one a coil of ``samples``, or with ``maps``
-    of one image times each, or their adjoint: a derivative's, with its own arrays."""
+    of one image times each, or their adjoint: a derivative's, with its own arrays.
+    ``kept``: where the kernel stays for the next call, which has other images and
+    samples only.  Made anew it took 1.2 ms a coil on an A40, as the correction went
+    over to the card each time and waited for what ran there."""
+    x, out = (samples, image) if adjoint else (image, samples)
+    if kept and kept["coils"] == coils:
+        return kept["kernel"](points, x, out, add)
     spatial, count = points.given[1], points.count
     fine, kernel = points.grid()
-    lines = correction([k.to(points.device) for k in kernel], spatial, fine, scale)
-    if weights is None:
-        weights = torch.ones(1, dtype=torch.complex64, device=points.device)
-        weights = weights.expand(count)
-    weights = weights.resolve_conj().reshape(-1)
+    lines = correction(kernel, spatial, fine, scale)
+    if weights is not None:
+        weights = weights.resolve_conj().reshape(-1)
     whole = transform((coils,), spatial, fine, lines, count, weights)
     if maps is not None:
         whole.append(Coils(maps, spatial))
     if adjoint:
         whole = [f.H for f in reversed(whole)]
-    x, out = (samples, image) if adjoint else (image, samples)
-    _Kernel(product(whole), points.device)(points, x, out, add)
+    run = _Kernel(product(whole), points.device)
+    if kept is not None:
+        kept.update(coils=coils, kernel=run)
+    run(points, x, out, add)
 
 
 def joined(order: list[LinearOperator], device: torch.device) -> list[LinearOperator]:

@@ -174,14 +174,17 @@ class _Points:
         weights: torch.Tensor | None = None,
         scale: float = 1.0,
         add: bool = False,
+        kept: dict | None = None,
     ) -> None:
         """``batch`` transforms times ``scale`` and the ``weights`` of the
         samples; with ``maps``, one a transform, of one image times each (on the
-        CPU always with maps).  ``add``: to what the output holds."""
+        CPU always with maps).  ``add``: to what the output holds.  ``kept``: what a
+        caller who transforms other arrays in the same way hands over each time."""
         if self.grid() is not None:
             from ._gridded import once
 
-            once(self, adjoint, batch, image, samples, maps, weights, scale, add)
+            how = maps, weights, scale, add, kept
+            once(self, adjoint, batch, image, samples, *how)
             return
         how = _Transform(
             int(adjoint),
@@ -250,7 +253,7 @@ class _Points:
                     at = ctypes.c_void_p(line.data_ptr())
                     if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
                         raise RuntimeError("the kernel's transform could not be read")
-                    lines.append(line)
+                    lines.append(line.to(self.device))
                 if gridded_takes(self.given[1], size):
                     self.framed = tuple(size), lines
         return self.framed or None
@@ -2749,13 +2752,12 @@ class _SenseNUFFT(LinearOperator):
         scale = n._scale if n.weights is None else 1.0
         samples = samples.resolve_conj().contiguous()
         for a, weights in n._rows():
-            image = (by if a is None else by[a]).conj()
+            image, kept = (by if a is None else by[a]).conj(), {}
             for c in range(0, coils, some):
                 into = out[c : c + some]
                 made = into if room is None else room[: into.shape[0]]
-                n._points.transform(
-                    True, made.shape[0], made, samples[c:], None, weights, scale
-                )
+                how = None, weights, scale, False, kept
+                n._points.transform(True, made.shape[0], made, samples[c:], *how)
                 if summed:
                     to = total if a is None else total[a]
                     _add_over_coils(to, self.maps[c : c + some], made)
