@@ -251,7 +251,8 @@ def test_as_a_card_runs_it(spatial, few, card, monkeypatch):
     monkeypatch.setattr(_igrog, "_run", run)
     g = tools.igrog(y, traj, spatial, calib)
     assert torch.equal(g.places, host.places)
-    for e, tol in ((0, 2e-5), (1, 1e-3)):
+    # From few nodes the weights cancel in part, and the two add up in another order.
+    for e, tol in ((0, 4e-5 if few else 2e-5), (1, 1e-3)):
         a, b = g.samples[:, e], host.samples[:, e]
         assert (a - b).norm() < tol * b.norm()
     assert (g.noise - host.noise).norm() < 1e-3 * host.noise.norm()
