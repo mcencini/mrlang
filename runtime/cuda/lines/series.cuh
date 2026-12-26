@@ -5,8 +5,8 @@
  * writes for that (compiler/lib/Dialect/MRI/EmitLines.cpp, `emitSeries`).
  *
  * One pass over the image: a block has a few places of the readout of one image, and all
- * coils of them in turn.  Their sum is in shared memory, so no coil's image is an
- * array anywhere, and nothing is held.  Blocks of the same places are launched side by
+ * coils of them in turn.  Their sum is in its registers, so no coil's image is an array
+ * anywhere, and nothing is held.  Blocks of the same places are launched side by
  * side, one for each image: maps that all images share are read from memory once and
  * come from the card's cache for the others.  `columned_block` (columns.cuh) does the
  * same middle for one coil of a volume.
@@ -108,46 +108,70 @@ int series(const Series& f, const Map& map)
 
 #else
 
-/* The tile, and the sum over the coils behind it.  The image is read again for every coil:
- * kept in shared memory too it leaves room for fewer blocks, 0.99 ms for 0.79 (A40, 20 x
- * 384^2, 8 coils); image, maps and sum in registers were 4 to 14 % faster at 192^2 to 384^2
- * and 512^2, 30 % slower at 320^2, and take a kernel for every number of places a thread. */
-inline size_t series_shared(unsigned P, unsigned T)
-{
-	return shared_of(P, T) + sizeof(cplx) * P * T;
-}
+/* The threads of a block, and the most places each has: what a thread keeps of them, map,
+ * image and sum, is in its registers. */
+#define MRLANG_SERIES_THREADS 256
+#define MRLANG_SERIES_HELD 16
 
-template <class L, class Map>
+/* T places of the readout of one image side by side, all coils in turn: the image is read once,
+ * and the maps once a coil.  A40, 8 coils, ms, against the sum in shared memory, with image
+ * and maps read again where they are used and strips half as wide: 20 frames that share their
+ * maps 256^2 0.37 to 0.26, 512^2 1.58 to 1.20; slices with maps of their own 256 x 256^2 8.0
+ * to 3.0, 96 x 384^2 13.8 to 3.6. */
+template <unsigned N, class L, class Map>
 MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, cplx* smem,
-		size_t beside, size_t image, size_t bx, unsigned tid, unsigned nthreads)
+		size_t image, size_t bx, unsigned tid, unsigned nthreads)
 {
 	const unsigned P = l.P;
 	const Row Q = row_across(T);
 	const Roots turns{ smem };
 	const size_t nx = f.n[2], x0 = bx * T, at = image * P * nx + x0, maps = image * f.between + x0;
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
-	cplx* const sums = smem + beside;	/* behind the tile */
 	const float* const row = f.weights + image * f.apart[0];
 	const float scale = 1.f / (float)P;
+	cplx in[N], own[N], sum[N];
 
-	for (unsigned k = tid; k < P * T; k += nthreads)
-		sums[k] = czero();
+	MRLANG_UNROLL
+	for (unsigned i = 0; i < N; i++) {
+
+		const unsigned k = tid + i * nthreads;
+
+		if (k >= P * T)
+			break;
+
+		unsigned c, j;
+		split(k, T, &c, &j);
+		in[i] = (x0 + c < nx) ? f.src[at + j * nx + c] : czero();
+		sum[i] = czero();
+	}
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
 		/* A thread's own places, there and back: no meeting between two coils. */
-		for (unsigned k = tid; k < P * T; k += nthreads) {
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < N; i++) {
+
+			const unsigned k = tid + i * nthreads;
+
+			if (k >= P * T)
+				break;
 
 			unsigned c, j;
 			split(k, T, &c, &j);
-
-			tile[(size_t)j * Q + c] = (x0 + c < nx) ? cmul(map(coil, maps + j * nx + c), f.src[at + j * nx + c]) : czero();
+			own[i] = (x0 + c < nx) ? map(coil, maps + j * nx + c) : czero();
+			tile[(size_t)j * Q + c] = cmul(own[i], in[i]);
 		}
 
 		MRLANG_SYNC();
 		forward(tile, Q, T, l, turns, P, tid, nthreads);
 
-		for (unsigned k = tid; k < P * T; k += nthreads) {
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < N; i++) {
+
+			const unsigned k = tid + i * nthreads;
+
+			if (k >= P * T)
+				break;
 
 			unsigned c, e;
 			split(k, T, &c, &e);
@@ -157,17 +181,27 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 		MRLANG_SYNC();
 		inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
-		for (unsigned k = tid; k < P * T; k += nthreads) {
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < N; i++) {
+
+			const unsigned k = tid + i * nthreads;
+
+			if (k >= P * T)
+				break;
 
 			unsigned c, j;
 			split(k, T, &c, &j);
-
-			if (x0 + c < nx)
-				sums[k] = cadd(sums[k], cmulc(tile[(size_t)j * Q + c], map(coil, maps + j * nx + c)));
+			sum[i] = cadd(sum[i], cmulc(tile[(size_t)j * Q + c], own[i]));
 		}
 	}
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
+	MRLANG_UNROLL
+	for (unsigned i = 0; i < N; i++) {
+
+		const unsigned k = tid + i * nthreads;
+
+		if (k >= P * T)
+			break;
 
 		unsigned c, j;
 		split(k, T, &c, &j);
@@ -177,17 +211,17 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 		cplx* const to = f.dst + at + j * nx + c;
 
-		*to = f.adds ? cadd(*to, sums[k]) : sums[k];
+		*to = f.adds ? cadd(*to, sum[i]) : sum[i];
 	}
 }
 
-/* Places of the readout a block has: whole runs of the cache, of 32 bytes, as far as its
- * shared memory goes; 0 where not one fits. */
+/* Places of the readout a block has: as many as its threads hold and its shared memory
+ * does; 0 where not one fits. */
 inline unsigned series_places(unsigned P)
 {
 	unsigned T = 16;
 
-	while ((T > 0) && (series_shared(P, T) > MRLANG_LINES_SHARED))
+	while ((T > 0) && ((P * T > MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD) || (shared_of(P, T) > MRLANG_LINES_SHARED)))
 		T /= 2;
 
 	return T;
@@ -195,27 +229,37 @@ inline unsigned series_places(unsigned P)
 
 #ifdef __CUDACC__
 
-template <class L, class Map>
-__global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T, size_t beside)
+template <unsigned N, class L, class Map>
+__global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	series_block(f, map, l, table, T, reinterpret_cast<cplx*>(smem), beside, blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	series_block<N>(f, map, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <class Map>
-bool series_pass(const Series& f, const Map& map, Length length, unsigned T)
+template <unsigned N, class Map>
+bool series_held(const Series& f, const Map& map, Length length, unsigned T)
 {
 	return by_length(length, [&](auto l) {
 
-		using L = decltype(l);
-		static const Room room = room_of(series_kernel<L, Map>);
-		/* A40, 20 x 384^2, ms with 128, 192, 256, 384 and 512: 1.08, 0.87, 0.80, 0.89, 1.30. */
-		const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
 		const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + T - 1) / T));
 
-		series_kernel<L, Map><<<grid, threads, series_shared(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T, shared_of(l.P, T) / sizeof(cplx));
+		series_kernel<N, decltype(l), Map><<<grid, MRLANG_SERIES_THREADS, shared_of(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T);
 		return cudaSuccess == cudaGetLastError();
 	});
+}
+
+template <class Map>
+bool series_pass(const Series& f, const Map& map, Length l, unsigned T)
+{
+	const unsigned each = (l.P * T + MRLANG_SERIES_THREADS - 1) / MRLANG_SERIES_THREADS;
+
+	if (each <= 6)
+		return series_held<6>(f, map, l, T);
+
+	if (each <= 8)
+		return series_held<8>(f, map, l, T);
+
+	return (each <= 12) ? series_held<12>(f, map, l, T) : series_held<MRLANG_SERIES_HELD>(f, map, l, T);
 }
 
 #else
@@ -224,17 +268,18 @@ bool series_pass(const Series& f, const Map& map, Length length, unsigned T)
 #define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
 #endif
 
+/* A block may be one thread here, which has all places. */
 template <class Map>
 bool series_pass(const Series& f, const Map& map, Length l, unsigned T)
 {
-	std::vector<cplx> smem(series_shared(l.P, T) / sizeof(cplx));
+	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
 
 	for (size_t bx = 0; bx < (f.n[2] + T - 1) / T; bx++)
 		for (size_t image = 0; image < f.n[0]; image++) {
 
 			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				series_block(f, map, l, twiddles(l.P), T, smem.data(), shared_of(l.P, T) / sizeof(cplx), image, bx, tid, nthreads);
+				series_block<MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD>(f, map, l, twiddles(l.P), T, smem.data(), image, bx, tid, nthreads);
 			};
 
 			MRLANG_FOLD_BLOCK(l.P * T, run);
