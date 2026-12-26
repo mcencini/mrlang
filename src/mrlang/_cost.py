@@ -86,20 +86,20 @@ def shortened(device, together: bool = True) -> bool | None:
     return True if device.type == "cpu" or together else None
 
 
-def columned(coils: int, image) -> bool:
+def columned(coils: int, image, card: bool = False) -> bool:
     """Whether a pattern alike along the readout goes without the transform there:
     on a processor a few places at a time through all coils, on a card a coil at a
     time in three passes for five (``_layout.columns``).
 
     A40, 32 x 432 x 496, random lines: 12 coils 29.1 ms and 105 MiB to 14.9 and 52, 32
-    coils 78.1 and 105 to 39.7 and 52.  Smaller volumes are not timed there and keep to
-    what a processor does.
+    coils 78.1 and 105 to 39.7 and 52.  From 48 MiB of coil images on a card, 256 on a
+    processor.
     ``MRLANG_COLUMNS`` = 0 or 1 decides for all.
     """
     asked = os.environ.get("MRLANG_COLUMNS")
     if asked in ("0", "1"):
         return asked == "1"
-    return extension().columned(coils, tuple(image))
+    return extension().columned(coils, tuple(image), card)
 
 
 def made_inside(coils: int, image) -> bool:

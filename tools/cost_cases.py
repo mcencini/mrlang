@@ -13,7 +13,7 @@ import math
 import pathlib
 
 import torch
-from mrlang import _choices, _cost, _lattice, _layout
+from mrlang import _choices, _lattice, _layout
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
 from mrlang._rewrite import folded
 from patterns import lattice
@@ -96,10 +96,7 @@ def _around(first: list, middle: list):
 
 def columned(r: dict) -> bool:
     """Whether a volume with whole readouts goes a few places of them at a time."""
-    if r["case"] != "readouts" or r["variant"] == "plain":
-        return False
-    large = _cost.columned(r["coils"], tuple(r["shape"]))
-    return large or r["variant"] == "lines-columns"
+    return r["case"] == "readouts" and r["variant"] == "lines-columns"
 
 
 def made(r: dict):

@@ -99,8 +99,12 @@ inline bool accepted(int64_t held, int64_t reference, int64_t budget) {
 /// 62, 8 of 192^3 235 and 55 to 189 and 74, 6 of 24 x 250 x 1024 209 and 49 to 146 and
 /// 49; with smaller coil images there is nothing to gain: 12 of 90 x 128 x 128 52 and 22
 /// to 56 and 13, 8 of 40 x 64 x 64 2.7 and 1 to 3.9 and 2.
-inline bool columned(int64_t coils, const Shape &image) {
-  return COMPLEX * coils * entries(image) >= 256 << 20;
+/// On a card (`card`) smaller ones gain too.  A40, whole transforms to this, ms: 16 coils
+/// of 160 x 96 x 64 3.70 to 2.41, 12 of 96 x 96 x 224 5.40 to 3.55, 2 of 128 x 192 x 384
+/// 4.21 to 3.21, 6 of 96 x 64 x 224 1.86 to 1.60, but one of 224 x 144 x 160 1.21 to 1.46;
+/// the peak is the same within 22 MiB.
+inline bool columned(int64_t coils, const Shape &image, bool card) {
+  return COMPLEX * coils * entries(image) >= (card ? 48 : 256) << 20;
 }
 
 /// Whether maps kept as k-space kernels are made inside the kernel of a regular pattern on

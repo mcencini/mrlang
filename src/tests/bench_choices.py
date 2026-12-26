@@ -241,8 +241,7 @@ def timed(spec: dict, device: str) -> dict:
         E = mr.Sense(maps, mask=pattern(*n).to(device))
     elif case == "readouts":  # whole ones, along the last axis
         E = mr.Sense(maps, mask=pattern(*n[:2], 1).expand(n).contiguous().to(device))
-        if spec["variant"] == "lines-columns":
-            _cost.columned = lambda coils, image: True
+        _cost.columned = lambda *_: spec["variant"] == "lines-columns"
     elif case == "subspace":
         where = (*n[:2], 1) if len(n) == 3 else n
         mask = pattern(frames, *where).expand(frames, *n).contiguous()
