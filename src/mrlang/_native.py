@@ -1639,8 +1639,14 @@ def admm(
 
     device = b.device if device is None else device
     away = set(movable(priors, G, balance, x0, precond, b)[0][:apart])
-    n, x = b.numel(), _room(b, device, apart="x" in away)
-    x = x.zero_() if x0 is None else x.copy_(x0)
+    n, own, started = b.numel(), isinstance(x0, list), x0 is not None
+    x0 = x0.pop() if own else x0
+    if own and x0.device == device and "x" not in away:
+        x = x0.contiguous()  # nobody else holds it
+    else:
+        x = _room(b, device, apart="x" in away)
+        x = x.copy_(x0) if started else x.zero_()
+    x0 = None
     shapes = [tuple(b.shape) if g is None else tuple(g.oshape) for g in G]
     sizes = [math.prod(s) for s in shapes]
     single = [one_array(p, g, balance, x) for p, g in zip(priors, G, strict=True)]
@@ -1694,7 +1700,7 @@ def admm(
         c = pool.add(part(whole)) if whole else -1
         field = type(g) is Strained
         halves = pieces(p, shape) if field else [(0, shape, p)]
-        turns = iters + 1, x0 is None
+        turns = iters + 1, not started
         steps.append([ProxStep(q, part, pool, *turns, c) for _, part, q in halves])
         pairs.append([Program(o, pool) for o in (g, g.H)] if programs[j] else None)
         half = halved(p, g, balance, x, image_only and iters <= ROUGH)
@@ -1747,7 +1753,7 @@ def admm(
         *(_doubles(rhos), len(rhos), alpha, inner["tol"], inner.get("drop", 0.0)),
         inner["iters"],
         *(balance.abstol, balance.reltol, balance.mu, balance.tau_max),
-        *(at_b, at_t, hz, hu, fresh, int(x0 is not None), int(balance.wanted)),
+        *(at_b, at_t, hz, hu, fresh, int(started), int(balance.wanted)),
         *(int(balance.move), int(balance.dynamic_tau), int(balance.relative)),
         *(int(hogwild), int(image_only), int("x" in away), 0, 0.0, 0),
     )

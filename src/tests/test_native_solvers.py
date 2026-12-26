@@ -834,7 +834,7 @@ def test_admm_without_the_step_nobody_reads(device, native, warm, monkeypatch):
 
     denoiser = mr.priors.ImplicitPrior(lambda v: shrink(v, 1.0))
     priors = [denoiser, mr.priors.TotalVariation((-2, -1), 0.05)]
-    how = {"iters": 5, "x0": b if warm else None}
+    how = {"iters": 5, "x0": b if warm else None, "rho": 0.5}
     how["monitor"] = lambda i, x: seen.append(i)
     want = mr.admm(A.N, b, priors, **how)
     # One more finds out whether the prior has something to differentiate.
@@ -1027,6 +1027,34 @@ def test_a_rho_that_fits(name):
     assert _solvers._fitting_rho(A.N, b, nothing, b.device) == 0.5
 
 
+@pytest.mark.parametrize("way", ["whole", "places", "stack", "python", "gradient"])
+def test_admm_starts_from_the_image_that_gave_rho(way, monkeypatch):
+    """The one that a start and a ``rho`` of one's own give, on every path."""
+    P, S = mr.priors, (-2, -1)
+    g = torch.Generator().manual_seed(4)
+    maps = torch.randn(4, 24, 20, dtype=torch.complex64, generator=g) + 2
+    A = mr.Sense(maps, mask=(torch.rand(24, 1, generator=g) < 0.6).float())
+    lead = (3,) if way == "stack" else ()
+    x = torch.randn(*lead, 24, 20, dtype=torch.complex64, generator=g)
+    x[..., 6:18, 5:15] += 4
+    b = A.H(A(x))
+    prior = P.L1(0.05) if way == "places" else P.TotalVariation(S, 0.05)
+    if way == "places":
+        monkeypatch.setenv("MRLANG_PLACES", "4")
+    if way == "python":
+        monkeypatch.setattr(_native, "library", lambda *_: None)
+    kept = b.clone()
+    rho = _solvers._fitting_rho(A.N, b, [prior], b.device)
+    b.requires_grad_(way == "gradient")
+    got = mr.admm(A.N, b, prior, iters=4)
+    start = mr.cg(A.N, kept, iters=5)
+    want = mr.admm(A.N, b, prior, iters=4, rho=rho, x0=start)
+    # The images of a stack share the steps that find it.
+    assert rel(got, want) < (1e-3 if lead else 1e-5) and torch.equal(b, kept)
+    assert rel(mr.admm(A.N, b, prior, iters=4, rho=rho), want) > 2e-3
+    assert not mr.admm(A.N, b, prior, iters=0).any()
+
+
 def test_each_prior_has_a_rho_that_fits_it():
     """Weights thirty times apart: the same solution, sooner, and the same gradients."""
     P, S = mr.priors, (-2, -1)
@@ -1045,7 +1073,7 @@ def test_each_prior_has_a_rho_that_fits_it():
 
     with torch.no_grad():
         priors = [P.L1(0.03), P.TotalVariation(S, 1e-3), P.TotalVariation(S, 0.03)]
-        rho, fitted = _solvers._fit(A.N, b, priors, b.device)
+        rho, fitted, _ = _solvers._fit(A.N, b, priors, b.device)
         first = _solvers._fitting_rho(A.N, b, priors[:1], b.device)
         assert fitted[0] is priors[0] and rho == pytest.approx(first)
         assert float(fitted[1](x)) == pytest.approx(float(priors[1](x)), rel=1e-5)

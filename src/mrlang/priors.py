@@ -173,9 +173,20 @@ class Prior:
         moves = getattr(self, "randshift", False)
         return moves and not getattr(self, "overlapping", False)
 
+    def _over(self, change: Callable[[Prior], Prior]) -> Prior:
+        """This prior with ``change`` made to each of those that it is made of."""
+        return self
+
+    def _counted(self) -> Prior:
+        """The prior of one run of a solver: a network in it counts the steps."""
+        return self._over(lambda p: p._counted() if hasattr(p, "_counted") else p)
+
     def _like(self, change: Callable[[Prior], Prior]) -> Prior:
-        """This prior with ``change`` made to each one in it that draws shifts."""
-        return change(self) if self._draws() else self
+        """This prior for a derivative, with ``change`` made to each one in it that
+        draws shifts, and a network at its last level."""
+        if hasattr(self, "randshift"):
+            return change(self) if self._draws() else self
+        return self._over(lambda p: p._like(change) if hasattr(p, "_like") else p)
 
     def _steady(self) -> Prior:
         """This prior without random shifts, whose steps are the same every time."""
@@ -760,7 +771,9 @@ class LocallyLowRank(_OnBlocks):
         else:
             joint = self.joint_axes
         entries = math.prod(block) * math.prod(shape[a] for a in joint)
-        return float(weight) / entries**0.5
+        # The first singular value of a block is far above the others: with twice the
+        # ``rho`` that entries get, a quarter fewer products (docs/design/solvers.md).
+        return 2**0.5 * float(weight) / entries**0.5
 
     def _window(self) -> int | None:
         """As the compiled shrinkage takes it: 0 for overlapping blocks."""
@@ -1087,8 +1100,8 @@ class Successive(Prior):
     def _draws(self) -> bool:
         return any(p._draws() for p in self.priors)
 
-    def _like(self, change) -> Prior:
-        return Successive(*(p._like(change) for p in self.priors))
+    def _over(self, change) -> Prior:
+        return Successive(*map(change, self.priors))
 
     def _near(self, x):
         return Successive(*(p._near(x) for p in self.priors))
@@ -1154,15 +1167,11 @@ class Average(Prior):
     def _draws(self) -> bool:
         return any(p._draws() for p in self.priors)
 
-    def _like(self, change) -> Prior:
-        return Average(*(p._like(change) for p in self.priors))
+    def _over(self, change) -> Prior:
+        return Average(*map(change, self.priors))
 
     def _near(self, x):
         return Average(*(p._near(x) for p in self.priors))
-
-    def _counted(self) -> Prior:
-        each = (getattr(p, "_counted", lambda p=p: p)() for p in self.priors)
-        return Average(*each)
 
     def moved(self, order):
         other = [p.moved(order) for p in self.priors]
@@ -1216,8 +1225,10 @@ class Normalized(Prior):
     def _draws(self) -> bool:
         return self.prior._draws()
 
-    def _like(self, change) -> Prior:
-        return Normalized(self.prior._like(change), self.axes)
+    def _over(self, change) -> Prior:
+        other = copy.copy(self)  # with the norm that it holds, if it does
+        other.prior = change(self.prior)
+        return other
 
     def _near(self, x):
         other = Normalized(self.prior, self.axes)
@@ -1269,8 +1280,8 @@ class Parts(Prior):
     def _draws(self) -> bool:
         return any(p is not None and p._draws() for _, p in self.parts)
 
-    def _like(self, change) -> Prior:
-        return Parts(*((n, p and p._like(change)) for n, p in self.parts))
+    def _over(self, change) -> Prior:
+        return Parts(*((n, p and change(p)) for n, p in self.parts))
 
     def _near(self, x):
         return Parts(*((len(a), p and p._near(a)) for a, p in self._each(x)))
@@ -1416,6 +1427,9 @@ class ImplicitPrior(Prior):
         if not self._varies:
             return self
         return _Counted(self)
+
+    def _like(self, change):
+        return self._steady()
 
     def _steady(self):
         inner = getattr(self.denoiser, "_steady", None)
