@@ -203,6 +203,22 @@ in memory to stay at 128 registers. With 255 registers, 96 bytes and narrower ti
 on 84 processors) it takes 0.81 at e304bf58, so that was not the main reason; the formula takes whole transforms
 there. The two largest cases took 4.33 and 0.80 in that run, 2 to 8 % more than in the table.
 
+One way alone, samples to image (`A.H`: GRAPPA, exact SENSE, a solve's right-hand side) and image to samples (`A`), by
+the plain kernels as mrlang plans them (`bench/one_way.py`; before at 1aac75ea, PyTorch's transforms agree to 3e-7):
+
+| | `A.H` before | now | `A` before | now |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2 | 11.09 / 1730 | **3.50 / 1892** | 8.34 / 1676 | **4.74 / 1892** |
+| 40 x 270 x 310, 3 x 2 | 6.50 / 1028 | **2.19 / 1142** | 5.31 / 1002 | **2.77 / 1142** |
+| 90 x 128 x 128, 2 x 3 | 0.34 / 398 | **0.14 / 398** | 0.42 / 398 | **0.18 / 398** |
+
+The memory includes the maps and, for `A`, the samples. `A.H` at 32 x 432 x 496, by what changed: 11.09 one coil a call;
+6.41 all 12 in one, which adds 162 MiB; 4.39 with the signs and scales of a transform in the kernel beside it, the coils'
+sum in registers and the transformed axis in front, so that cuFFT takes one launch for 108 points along y instead of 384;
+3.50 where a thread takes four coils at a place and reads the image's entry and its place in the pattern once
+(`ShareReads.cpp`). Of the 3.50, 2.26 are our three launches and 1.22 the three of cuFFT. With less memory free fewer
+coils go together: four take 4.40 / 1790.
+
 With a field map, ten iterations of CG by the exact matrices: 14.5 / 606 at 4 x 240 x 240, 77.5 / 1054 at
 90 x 128 x 128, 374.5 / 2308 at 32 x 432 x 496 (375.7 with 8 GiB free). By 15 time segments one single `A.N` at
 90 x 128 x 128 takes 158.1 / 906 and is 0.2 % off.

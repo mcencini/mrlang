@@ -229,7 +229,17 @@ struct Cut {
     const int64_t one =
         (of.fused ? COMPLEX * held() : (area ? 3 : 2) * per) + staged + of.made;
     // A card runs in slabs that stay small whatever is free.
-    const int64_t small = std::max<int64_t>(1, of.target / per);
+    int64_t small = std::max<int64_t>(1, of.target / per);
+    // Each slab of coils reads the whole image, or writes it and adds it to that of the
+    // others.  Where a kernel's own arrays are much smaller, the transforms of a regular
+    // pattern being short, that is most of the time: it takes as many entries as have
+    // arrays of the size of six images, in fours, which a thread takes at once
+    // (ShareReads.cpp).  A40, 32 x 432 x 496, one line in 8, samples to image by 12, 3
+    // and 1 calls of the 12 coils: 8.0 ms and 1730 MiB, 4.4 and 1790, 3.5 and 1892.
+    if (of.card && !of.gridding && (summed || !sliced) && held() > 0) {
+      const int64_t some = 6 * entries(summed ? core.back().out : core.front().in) / held();
+      small = std::max(small, some < 4 ? some : some / 4 * 4);
+    }
     const int64_t most = of.card && per * count > of.whole ? std::min(count, small) : count;
     s.wanted = of.walks ? of.volumes : one * most;
     const bool whole = of.walks && !of.slab && of.made * count <= ALL_MADE;
