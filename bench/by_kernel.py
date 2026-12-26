@@ -68,9 +68,10 @@ def main():
         print(f"== {name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
         for kernel, blocks, block, times, us in rows:
             if us > 0.005 * total:
+                many, one = times / case.iters, us / times
+                shape = f"up to {blocks:5d} blocks of {'x'.join(map(str, block))}"
                 print(
-                    f"{us * each:8.3f} ms {times / case.iters:7.1f} x {us / times:8.1f} us,"
-                    f" up to {blocks:5d} blocks of {'x'.join(map(str, block))}  {kernel}"
+                    f"{us * each:8.3f} ms {many:7.1f} x {one:8.1f} us, {shape}  {kernel}"
                 )
         sys.stdout.flush()
         del run
