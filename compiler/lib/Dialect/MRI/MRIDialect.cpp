@@ -713,6 +713,23 @@ LogicalResult EPGOp::verify() {
   } else if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
                       failed(check(getJacobian(), 3, real, "jacobian"))))
     return failure();
+  if (!getTotals())
+    return getByShims() || getByExchange()
+               ? emitOpError("`by_shims` and `by_exchange` belong to `back`")
+               : LogicalResult::success();
+  if (getDataRe() || getProjected() || getSpread() || getFormed() || !getB1())
+    return emitOpError("`back` takes the samples themselves and a B1 map, with a "
+                       "thread for each voxel and operators that are given");
+  if (static_cast<bool>(getShims()) != static_cast<bool>(getByShims()) ||
+      static_cast<bool>(getExchange()) != static_cast<bool>(getByExchange()))
+    return emitOpError("`back` needs `by_shims` exactly with `shims`, and "
+                       "`by_exchange` with `pools`");
+  if (failed(check(getTotals(), 2, Float64Type::get(getContext()), "totals")) ||
+      failed(check(getByTissue(), 2, real, "by_tissue")) ||
+      failed(check(getKept(), 2, real, "kept")) ||
+      (getByShims() && failed(check(getByShims(), 2, real, "by_shims"))) ||
+      (getByExchange() && failed(check(getByExchange(), 3, real, "by_exchange"))))
+    return failure();
   return success();
 }
 #endif // MRLANG_OPERATORS_ONLY

@@ -761,7 +761,7 @@ def _tables(
         if shaped:
             ints[-1].append(p.get("shape", 0))
             values[-1].append((BINS - 1) / THETA_MAX)
-        if shims and not pools:
+        if shaped and winds and not pools:  # those that kernels with shims read
             ints[-1].append(p.get("shim", 0))
         if pools:
             shape = p.get("shape")
@@ -849,9 +849,11 @@ def epg_form(
     kind: str = "",
     fit: bool = False,
     spread: int = 0,
+    back: bool = False,
 ) -> str:
     """The MLIR function of one class of simulations; ``fit``: one that keeps
     products of the signal, its derivatives and the misfit instead of them;
+    ``back``: the adjoint of its derivative by the train and the tissue;
     ``spread``: one voxel on as many threads of a card."""
 
     def plain(rank: int, elem: str = "f32") -> str:
@@ -879,7 +881,7 @@ def epg_form(
     pools = kind.split("+")[0]
     several = pools.startswith("pools")
     if "profile" in kind or several:
-        args.append(("pr", plain(4 if averages(kind, capacity) else 3)))
+        args.append(("pr", plain(4 if averages(kind, capacity) and not back else 3)))
     if "shims" in kind:
         args.append(("sh", plain(2)))
     if several:
@@ -895,6 +897,10 @@ def epg_form(
             ("ch", strided(2, "?")),
             ("j", strided(3, "1")),
         ]
+    if back:
+        args += [("to", plain(2, "f64")), ("bt", plain(2)), ("ke", plain(2))]
+        args += [("le", "index")]
+        args += [("bs", plain(2))] * ("shims" in kind) + [("be", plain(3))] * several
     attrs = [f"wrt = array<i64{': ' if wrt else ''}{', '.join(map(str, wrt))}>"]
     attrs += ["phased"] * phased + ["projected"] * projected
     attrs += [f"capacity = {capacity} : i64"]
@@ -916,6 +922,9 @@ def epg_form(
             + " states(%n) signal(%y)"
             + (" jacobian(%ar, %ai, %ch, %j)" if wrt and not fit else "")
             + (" fit(%dr, %di, %gr, %gi)" if fit else "")
+            + (" back(%to, %bt, %ke, %le)" if back else "")
+            + (" by_shims(%bs)" if back and "shims" in kind else "")
+            + (" by_exchange(%be)" if back and several else "")
             + f" {{{', '.join(attrs)}}} : {', '.join(t for _, t in args)}",
             "  return",
             "}",
@@ -924,9 +933,9 @@ def epg_form(
     )
 
 
-def kernel_wrt(wrt: tuple[int, ...], kind: str = "") -> list[tuple[int, ...]]:
+def kernel_wrt(wrt: tuple[int, ...], kind: str = "", sets=None) -> list[tuple]:
     """The kernels' derivative sets that cover ``wrt``: one launch each."""
-    sets = DERIVATIVES[kind]
+    sets = sets or DERIVATIVES[kind]
     whole = [w for w in sets if set(wrt) <= set(w) and len(w) <= len(wrt) + 1]
     if whole:
         return [min(whole, key=len)]
@@ -1197,7 +1206,7 @@ def packed_products(
     return packed, [1 + kwrt.index(CODES[n]) for n in wrt] + [0, columns - 1]
 
 
-def _launches(wrt: tuple[str, ...], kind: str):
+def _launches(wrt: tuple[str, ...], kind: str, outside=((2, 3), (4, 5), (6, 9))):
     """How several pools' kernels cover ``wrt``: for each launch the kernel's
     derivatives and the property each is of, None where it is not asked for.
     Derivatives 7 and 8 are of the intervals' operators, by any property."""
@@ -1211,7 +1220,7 @@ def _launches(wrt: tuple[str, ...], kind: str):
             rest.discard("B1")
         else:
             out.append(((7, 8), pair))
-    for kwrt in ((2, 3), (4, 5), (6, 9)):
+    for kwrt in outside:
         names = tuple(NAMES[k] if NAMES[k] in rest else None for k in kwrt)
         if any(names):
             out.append((kwrt, names))

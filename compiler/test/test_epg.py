@@ -119,6 +119,35 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
                     assert ((got[a, b] - want[a, b]).abs() < 3e-6 * scale).all()
 
 
+@pytest.mark.parametrize("wrt", [(), ("T1", "T2"), ("B1",)])
+@pytest.mark.parametrize("what", ["", "flow and diffusion", "pool B", "bound pool"])
+@pytest.mark.parametrize("name", ["one axis", "mrf", "shaped"])
+def test_the_way_back_agrees(monkeypatch, tmp_path, name, what, wrt):
+    """The card's gradient by the train and the tissue, whose states are dephased in
+    place, against the processor's, where they go from one buffer to the other."""
+    sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src" / "tests"))
+    from mrlang import _adjoint
+    from test_models import design, tissue_with
+
+    make, numbers = design(name)
+    tissue = tissue_with(what, 21)
+    tables = make(*numbers).tables_to_differentiate(tuple(tissue))
+    g = torch.Generator().manual_seed(2)
+    shape = (tables.samples, 1 + len(wrt), 21)
+    cotangent = torch.randn(shape, dtype=torch.complex64, generator=g)
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    train, by = _adjoint._back(tables, tissue, cotangent, wrt)
+    how = "lanes=1 unroll-orders=true threads-as-lanes=true"
+    passes = [f"--mri-lower-epg={how}", *_compile._EPG_CPU[1:]]
+    monkeypatch.setattr(_compile, "_EPG_CPU", passes)
+    monkeypatch.setattr(_adjoint, "ONE_BY_ONE", ("cpu",))
+    train_, by_ = _adjoint._back(tables, tissue, cotangent, wrt)
+    assert (train - train_).norm() < 2e-6 * train.norm()
+    for k in by:
+        assert (by[k] - by_[k]).norm() < 1e-4 * by[k].norm() + 1e-9, k
+
+
 # On the stack, and spread over threads that hold an order each, or two.
 @pytest.mark.parametrize("size", [(12, 0), (40, 0), (16, 16), (64, 32)])
 @pytest.mark.parametrize(
