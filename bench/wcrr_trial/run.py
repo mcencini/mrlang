@@ -1,3 +1,4 @@
+# ruff: noqa: B023
 """WCRR's filters as they are, and with their weights in constant memory: the time of
 each on 16 planes of 256^2, and how far the results are apart.
 
