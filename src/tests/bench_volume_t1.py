@@ -12,6 +12,7 @@ prints its time and the peak memory beyond what it started with::
     python bench_volume_t1.py FOLDER steps [cpu|cuda] [8G]
     python bench_volume_t1.py FOLDER compare
 
+``BETWEEN=1e-3``: the images interpolated between a few times, so closely.
 ``GRIDS=5,1``: 5 Newton steps on half the side, then 1 on the full grid.
 ``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``INNER=5x3`` its iterations,
 ``8x3,5x3`` on each grid, ``5x3+20x3,5x3`` in each Newton step on the first,
@@ -55,7 +56,8 @@ def times() -> torch.Tensor:
 
 
 def model(spatial):
-    return mr.LookLocker(times(), spatial)
+    between = float(os.environ.get("BETWEEN", "0")) or None
+    return mr.LookLocker(times(), spatial, interpolate=between)
 
 
 def truth(n: int):

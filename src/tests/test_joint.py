@@ -494,6 +494,66 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
         assert rel(*solved) < 1e-2
 
 
+@pytest.mark.parametrize("tolerance", [1e-2, 1e-3, 1e-4])
+def test_decays_follow_from_a_few_times(tolerance):
+    """For every rate, those between the ones that they were chosen by too."""
+    from mrlang._joint import _nodes
+
+    t = (0.05 + 0.1 * torch.arange(40)).double()
+    at, C = _nodes(tuple(t.tolist()), tolerance)
+    assert len(at) <= 9 and at == sorted(set(at))
+    rates = torch.cat([torch.zeros(1), torch.logspace(-4, 4, 3001)]).double()
+    e = torch.exp(-t[:, None] * rates)
+    for curves, unit in ((e, 40**0.5), (t[:, None] * e, float(t.norm()))):
+        off = (C.T.double() @ curves[at] - curves).norm(dim=0) / unit
+        assert float(off.max()) < 1.1 * tolerance
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("in_T1", [False, True])
+@pytest.mark.parametrize("toeplitz", [False, True])
+def test_images_between_a_few_times(toeplitz, in_T1, weighted, device, monkeypatch):
+    """A step of a volume whose samples are interpolated between the images at a few
+    times is that by all images."""
+    from mrlang import _joint
+    from mrlang._model import _Problem
+    from mrlang._samples import FewSamples
+
+    monkeypatch.setattr(FewSamples, "MOST", {device: 0})
+    monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: 0})
+    monkeypatch.setattr(_joint._CoilByCoil, "TOGETHER", {device: 3})
+    spatial, t = (20, 18, 16), 0.05 + 0.1 * torch.arange(24, device=device)
+    k = torch.rand(len(t), 200, 3, generator=gen(1)) - 0.5
+    k = (k * torch.tensor(spatial[::-1])).to(device)
+    w = 0.5 + torch.rand(len(t), 200, generator=gen(2)).to(device) if weighted else None
+    how = dict(weights=w, toeplitz=toeplitz, tolerance=1e-5, upsampling=2.0)
+
+    def step(interpolate, about=False):
+        M = mr.LookLocker(t, spatial, interpolate=interpolate)
+        if in_T1:
+            given = dict(tr=0.004, flip=0.1, scale=0.7, interpolate=interpolate)
+            M = mr.LookLockerT1(t, spatial, **given)
+        G = mr.JointCoils(M, COILS)
+        x = 0.2 * cplx(*G.ishape, seed=4, device=device)
+        x[:3] += 1.0
+        x[:2] = x[:2].real
+        F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, **how) @ G)
+        y = cplx(*F.oshape, seed=5, device=device)
+        gradient, normal, _ = _Problem(F, y).step(x, about=about)
+        assert (normal.few is None) == (interpolate is None)
+        return gradient, normal, x, cplx(*G.ishape, seed=6, device=device)
+
+    gradient, normal, x, d = step(None)
+    few_gradient, few, *_ = step(1e-4)
+    assert few.few[0].gridded != toeplitz and len(few.few[0].E.basis) < 10
+    # The convolution of several images is kept in bfloat16.
+    close = 2e-3 if toeplitz else 5e-4
+    assert rel(few_gradient, gradient) < close
+    assert rel(few(d), normal(d)) < close
+    assert rel(step(1e-4, about=True)[0], gradient + normal(x)) < 2 * close
+
+
 def balanced(spatial, smooth=False):
     """T1, T2 and an amplitude behind an inversion and 12 balanced pulses, or a
     smooth map of their flip angle, T1 and an amplitude."""

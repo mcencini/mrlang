@@ -14,6 +14,7 @@ images as hold them, the ``pages`` (one, mostly)::
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import functools
 import math
@@ -34,6 +35,57 @@ from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
 
 
+@functools.lru_cache(maxsize=16)
+def _nodes(
+    times: tuple[float, ...], tolerance: float
+) -> tuple[list[int], torch.Tensor]:
+    """The fewest of ``times`` from whose values ``exp(-t R)`` and ``t exp(-t R)``
+    follow at all of them for every ``R`` from 0 up: which, and the numbers ``(few,
+    times)`` that say how.  The root mean square error over the times is below
+    ``tolerance``, that of the first in units of its value at 0, that of the second in
+    those of its largest."""
+    t = torch.tensor(times, dtype=torch.float64)
+    ends = 1e-2 / float(t.max()), 50 / float(t[t > 0].min())
+    R = torch.logspace(*(math.log10(v) for v in ends), 400, dtype=torch.float64)
+    R = torch.cat([R.new_zeros(1), R])
+    e = torch.exp(-t[:, None] * R)
+    d = t[:, None] * e
+    curves = torch.cat(
+        [e / len(t) ** 0.5, d / torch.linalg.vector_norm(d, dim=0).max()], 1
+    )
+
+    def tried(at: list[int]) -> tuple[float, torch.Tensor]:
+        C = torch.linalg.lstsq(curves[at].T, curves.T, driver="gelsd").solution
+        off = curves - C.T @ curves[at]
+        return float(torch.linalg.vector_norm(off, dim=0).max()), C
+
+    at, left = [], curves
+    while len(at) < len(t):  # the time the ones before say least of
+        size = torch.linalg.vector_norm(left, dim=1)
+        size[at] = -1
+        at.append(int(size.argmax()))
+        way = left[at[-1]] / torch.linalg.vector_norm(left[at[-1]])
+        left = left - torch.outer(left @ way, way)
+        at.sort()
+        error, C = tried(at)
+        if error > 20 * tolerance:
+            continue
+        moved = True
+        while moved and error > tolerance:  # each a place on or back, if that is better
+            moved = False
+            for i, step in ((i, step) for i in range(len(at)) for step in (-1, 1)):
+                other = [*at[:i], at[i] + step, *at[i + 1 :]]
+                if not 0 <= at[i] + step < len(t) or len(set(other)) < len(at):
+                    continue
+                e_, C_ = tried(other)
+                if e_ < error:
+                    at, error, C, moved = other, e_, C_, True
+        if error <= tolerance:
+            break
+        left = curves - curves @ torch.linalg.pinv(curves[at]) @ curves[at]
+    return at, C.to(torch.float32)
+
+
 class LookLocker(NonlinearOperator):
     """Inversion recovery read by a train of small pulses: ``Mss - (Mss + M0)
     exp(-t R1*)`` at ``times``.  (BART ``src/moba/T1fun.c``.)
@@ -42,6 +94,13 @@ class LookLocker(NonlinearOperator):
     others complex), to ``(times, *spatial)``, or with ``basis`` ``(K, times)``
     to that many coefficient images: the signal is projected voxel by voxel
     and its samples are never stored.  :meth:`T1` gives the relaxation time.
+
+    ``interpolate``, for the fit of a volume with unknown coils (:class:`JointCoils`)
+    where every image has samples of its own: only the images at a few of the times
+    are transformed, and the samples of the others interpolated between them, for
+    every ``R1*`` to within this part of the signal.  1e-3, the tolerance of ``NUFFT``,
+    takes 7 of 40 times over 4 s.  Unlike a ``basis`` this keeps nothing out of the
+    solution.
     """
 
     #: Where R1* is: real, never negative.
@@ -52,7 +111,13 @@ class LookLocker(NonlinearOperator):
         times: torch.Tensor | Sequence[float],
         spatial: Sequence[int],
         basis: torch.Tensor | None = None,
+        interpolate: float | None = None,
     ) -> None:
+        if interpolate is not None and not interpolate > 0:
+            raise ValueError(
+                f"interpolate is a tolerance above zero, not {interpolate}"
+            )
+        self.interpolate = interpolate
         self.times = torch.as_tensor(times, dtype=torch.float32).reshape(-1)
         self.basis = basis
         if basis is not None and basis.shape[-1] != len(self.times):
@@ -63,6 +128,19 @@ class LookLocker(NonlinearOperator):
         images = len(self.times) if basis is None else basis.shape[0]
         self.ishape = (3, *spatial)
         self.oshape = (images, *spatial)
+
+    def _few(self) -> tuple[LookLocker, torch.Tensor] | None:
+        """This model at the few times of ``interpolate``, and the numbers that make all
+        images of its own; None where that saves little."""
+        if self.interpolate is None or self.basis is not None:
+            return None
+        at, C = _nodes(tuple(self.times.tolist()), float(self.interpolate))
+        if 2 * len(at) > len(self.times):
+            return None
+        few = copy.copy(self)
+        few.times, few.oshape = self.times[at], (len(at), *self.oshape[1:])
+        few.interpolate = None
+        return few, C
 
     def _curves(self, R1s: torch.Tensor, derivative: bool):
         """Per voxel, on the basis: 1, ``exp(-t R1*)`` and ``t exp(-t R1*)``."""
@@ -168,8 +246,9 @@ class LookLockerT1(LookLocker):
         flip: float,
         scale: float = 1.0,
         basis: torch.Tensor | None = None,
+        interpolate: float | None = None,
     ) -> None:
-        super().__init__(times, spatial, basis)
+        super().__init__(times, spatial, basis, interpolate)
         self.tr, self.scale = float(tr), float(scale)
         self.nominal = -math.log(math.cos(flip)) / self.tr
 
@@ -520,6 +599,9 @@ class FrameByFrame:
         self._groups: list | None = None
         self._series: tuple | None = None
         self._density: list[float] | None = None
+        #: The model at a few times, and the encoding of all images from those.
+        self.between: tuple[NonlinearOperator, Interpolated] | None = None
+        self._between_asked = False
         #: The encodings as tables, where every image has few samples.
         self.few: FewSamples | None = None
         if FewSamples.serves(E.terms, G.ishape[1:], y.device):
@@ -586,6 +668,16 @@ class FrameByFrame:
                 for i, (b, A) in enumerate(terms):
                     self._groups.append((t + i, 1, abs(b) ** 2, A.N))
         return self._groups
+
+    def interpolated(self) -> tuple[NonlinearOperator, Interpolated] | None:
+        """The model at a few times and the encoding that goes with it, where the
+        model asks for that and the coils go one by one."""
+        if not self._between_asked:
+            self._between_asked = True
+            few = getattr(self.G.model, "_few", lambda: None)()
+            if few is not None and self.each_coil() and Interpolated.serves(self.terms):
+                self.between = few[0], Interpolated(self.terms, few[1])
+        return self.between
 
     def by_formula(self) -> bool:
         """Whether the kernels make the signal and its derivative from the maps
@@ -739,6 +831,68 @@ def _series_at(s, w, t: int) -> tuple[tuple, int]:
     if s is None:
         return (None, ctypes.addressof(w.of(t))), Factors.REAL
     return (s.data_ptr(), w[t:].data_ptr()), not w.is_complex()
+
+
+class Interpolated:
+    """The encodings of a series whose images follow from a few: image ``t`` is
+    ``sum_k C[k, t]`` times image ``k``.  Each of these is transformed once a coil and
+    read at the samples of all images, which add up what each gives them."""
+
+    def __init__(self, terms, C: torch.Tensor) -> None:
+        self.scale, A = terms[0]
+        traj = torch.stack([A.traj for _, A in terms])
+        weights = None
+        if A.weights is not None:
+            weights = torch.stack([A.weights for _, A in terms])
+            weights = weights * math.prod(A.spatial) ** 0.5  # they hold the scale
+        how = dict(tolerance=A.tolerance, upsampling=A.upsampling, toeplitz=A.toeplitz)
+        shape, C = (1, len(C), *A.spatial), C.to(traj.device)
+        self.E = NUFFT(traj, shape, weights=weights, basis=C, **how)
+        #: Whether ``E^H E`` goes to the samples and back.
+        self.gridded = _there_and_back(self.E) is not None
+
+    @staticmethod
+    def serves(terms) -> bool:
+        """Whether the terms are transforms of as many samples, made alike."""
+        a, first = terms[0]
+        return all(
+            b == a
+            and type(A) is NUFFT
+            and A.basis is None
+            and A.traj.shape == first.traj.shape
+            and (A.weights is None) == (first.weights is None)
+            for b, A in terms
+        )
+
+    def samples(self) -> torch.Tensor:
+        return self.E.traj.new_empty((1, *self.E.samples), dtype=torch.complex64)
+
+    def each(self, adjoint: bool, v: torch.Tensor):
+        """One function for each image in turn: of the image, which adds to the samples
+        ``v`` (the first writes them) or is made of them."""
+        n = self.E
+        n._take_turn()
+        scale = n._scale if n.weights is None else 1.0
+        for k, w in n._rows():
+            if n._points.kind == "cuda":
+                how = dict(weights=w, scale=scale, add=k > 0 and not adjoint)
+                yield lambda u, how=how: n._points.transform(adjoint, 1, u, v, **how)
+            elif adjoint:
+                yield lambda u, w=w: n._points.run(
+                    True, 1, u, (v * w.conj()).mul_(scale)
+                )
+            else:
+                yield lambda u, w=w, k=k: self._add(u, v, w * scale, k > 0)
+
+    def _add(
+        self, u: torch.Tensor, v: torch.Tensor, w: torch.Tensor, add: bool
+    ) -> None:
+        made = torch.empty_like(v)
+        self.E._points.run(False, 1, u, made)
+        if add:
+            v.addcmul_(made, w)
+        else:
+            torch.mul(made, w, out=v)
 
 
 def _there_and_back(A: LinearOperator):
@@ -955,6 +1109,13 @@ class _CoilByCoil(LinearOperator):
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
         self.density, self.spectrum = step.density, step.spectrum
+        self.few = step.interpolated() if s is None else None
+        if self.few is not None:  # what the passes read; `w` stays that of all images
+            made = self.few[0]._made_of(x[: self.maps])[0]
+            self.few = (
+                self.few[1],
+                Between(None, made, self.at.new_empty((1, *x.shape[1:]))),
+            )
         self.together = self.TOGETHER.get(x.device.type, 1)
         self.ishape = self.oshape = step.shape
 
@@ -983,6 +1144,8 @@ class _CoilByCoil(LinearOperator):
     def _sum(self, z: torch.Tensor, change=None, y=None):
         """``J^H E^H (E J - y)`` for the maps' part of ``z`` and the coils'
         ``change``, their blocks of k-space (None: there is none)."""
+        if self.few is not None:
+            return self._sum_of_few(z, change, y)
         spatial, terms = self.ishape[1:], self.terms
         out = torch.zeros_like(z)
         blocks = torch.empty_like(self.at)
@@ -1033,10 +1196,50 @@ class _CoilByCoil(LinearOperator):
                 scale = abs(terms[t][0]) ** 2
                 self._pass(t, s, S, True, out, room[:count], scale)
             blocks[c : c + 1] = self.back(out[self.maps :])
+        return self._done(z, out), blocks
+
+    def _done(self, z: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         done = z  # its memory
         done[: self.maps] = self.real.H(out[: self.maps].contiguous())
         done[self.maps :] = 0
-        return done, blocks
+        return done
+
+    def _sum_of_few(self, z: torch.Tensor, change, y):
+        """``_sum`` through the images at a few times (`Interpolated`)."""
+        encoding, between = self.few
+        count, spatial = len(encoding.E.basis), self.ishape[1:]
+        gridded = encoding.gridded or y is not None
+        some = min(self.together, count) if gridded else count
+        out, blocks = torch.zeros_like(z), torch.empty_like(self.at)
+        u, scale = z.new_empty((1, some, *spatial)), abs(encoding.scale) ** 2
+        v = encoding.samples() if gridded else None
+        for c in range(len(self.at)):
+            S = self.there(self.at[c : c + 1]).resolve_conj().contiguous()
+            between.S = S.flatten(1)
+            if change is self.at:
+                z[self.maps :] = S
+            elif change is not None:
+                z[self.maps :] = self.there(change[c : c + 1])
+            out[self.maps :] = 0
+            if gridded:
+                for adjoint in (False, True):
+                    if adjoint and y is not None:
+                        v.sub_(y[c : c + 1], alpha=1 / encoding.scale)
+                    each = encoding.each(adjoint, v)
+                    for t in range(0, count, some):
+                        images = u[:, : min(some, count - t)]
+                        if not adjoint:
+                            between(t, False, z, images, 1.0)
+                        for image in images.unbind(1):
+                            next(each)(image)
+                        if adjoint:
+                            between(t, True, out, images, scale)
+            else:
+                between(0, False, z, u, 1.0)
+                r = _run(encoding.E.N, u)
+                between(0, True, out, r.contiguous(), scale)
+            blocks[c : c + 1] = self.back(out[self.maps :])
+        return self._done(z, out), blocks
 
     def within(self, precond: Voxelwise, ridge: float, recorded: bool):
         """See ``_within``."""
