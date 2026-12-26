@@ -1409,7 +1409,7 @@ def cg(
 def noise(like: torch.Tensor, seed: int = 0) -> torch.Tensor:
     """Random numbers where ``like`` is, the same ones on every device."""
     g = torch.Generator().manual_seed(seed)
-    r = torch.randn(like.shape, dtype=torch.float32, generator=g)
+    r = torch.randn(like.shape, dtype=torch.float32, generator=g, device="cpu")
     return r.to(like.device).to(like.dtype)
 
 

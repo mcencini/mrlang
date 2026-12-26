@@ -738,16 +738,20 @@ class _Crossing:
 
 def _locked(shape, dtype, pinned: bool) -> torch.Tensor:
     try:
-        return torch.empty(shape, dtype=dtype, pin_memory=pinned)
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=pinned)
     except RuntimeError:  # no more memory may be page-locked
-        return torch.empty(shape, dtype=dtype)
+        return torch.empty(shape, dtype=dtype, device="cpu")
 
 
 def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
     """Coil maps, as they are stored, times one volume, in a copy or in ``out``.
     Maps in half precision are rounded once more, by as much as when they were
     stored."""
-    out = torch.empty(maps.shape, dtype=maps.dtype) if out is None else out
+    out = (
+        torch.empty_like(maps, memory_format=torch.contiguous_format)
+        if out is None
+        else out
+    )
     for one, into in zip(maps, out, strict=True):  # a coil at a time
         if pairs:
             one = torch.view_as_complex(one.float().contiguous())

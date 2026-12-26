@@ -294,7 +294,8 @@ class RampResampling(LinearOperator):
         else:
             out.zero_()
         every = math.prod(self.ishape[1:-1])
-        first = torch.arange(self.ishape[0])[:, None] * every
+        first = torch.arange(self.ishape[0], device=self._lines.device)
+        first = first[:, None] * every
         at = (first + self._lines).flatten().to(x.device)
         lines = x.reshape(-1, self.ishape[-1])
         into = out.view(-1, self.oshape[-1])

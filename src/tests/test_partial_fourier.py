@@ -554,7 +554,7 @@ def test_gradients_of_real_images_take_the_real_part_of_a_loss(solver, kind):
     """A loss may see an imaginary part, which the solution has none of.  Finite
     differences say nothing of a constant one: the solve for the gradient grew
     without end."""
-    g = torch.Generator().manual_seed(4)
+    g = torch.Generator(torch.get_default_device()).manual_seed(4)
     shape = (4, 12, 10)
 
     def random(*s):
@@ -601,7 +601,7 @@ def test_a_real_image_is_solved_for_in_half_the_memory(phase):
     """As on a card: the same iterates on pairs of neighbours as on complex images."""
     from mrlang import _solvers
 
-    g = torch.Generator().manual_seed(3)
+    g = torch.Generator(torch.get_default_device()).manual_seed(3)
     shape = (4, 16, 24)
     maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
     mask = (torch.arange(16) % 4 < 2)[None, :, None].float().expand(4, 16, 1)
@@ -620,26 +620,24 @@ def test_a_real_image_is_solved_for_in_half_the_memory(phase):
 
 @pytest.mark.parametrize("known", [True, False], ids=["phase", "real"])
 @pytest.mark.parametrize("kind", ["tv", "along x", "apart", "several", "schedule"])
-@pytest.mark.parametrize("device", ["cpu"] + ["cuda"] * torch.cuda.is_available())
-def test_admm_solves_for_a_real_image_in_half_the_memory(
-    device, kind, known, monkeypatch
-):
+def test_admm_solves_for_a_real_image_in_half_the_memory(kind, known, monkeypatch):
     """As on a card: finite differences and shrinkage take two neighbours along the
     readout as one entry, and the iterates are those of the complex image."""
     from mrlang import _real, _solvers
     from mrlang.priors import L1, NonNegative, TotalVariation
 
-    g = torch.Generator().manual_seed(4)
+    device = torch.get_default_device()
+    g = torch.Generator(device).manual_seed(4)
     shape = (4, 10, 14)
-    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g).to(device)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
     mask = (torch.arange(10) % 4 < 2)[None, :, None].float().expand(4, 10, 1)
     turns = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
-    phase = (turns if known else torch.ones(shape) + 0j).to(device)
-    A = mr.Sense(maps, mask=mask.to(device), phase=phase)
+    phase = turns if known else torch.ones(shape) + 0j
+    A = mr.Sense(maps, mask=mask, phase=phase)
     N = A.N
-    if _real.halved(N, torch.device(device)) is None:
+    if _real.halved(N, device) is None:
         pytest.skip("the kernels of pairs are not installed")
-    x = (torch.randn(shape, generator=g) + 0j).to(device)
+    x = torch.randn(shape, generator=g) + 0j
     b = N(x)
     priors = {
         "along x": [TotalVariation((-1,), 0.3)],
@@ -662,10 +660,35 @@ def test_admm_solves_for_a_real_image_in_half_the_memory(
             monkeypatch.setattr(_solvers, "PAIRED", ())
             want = mr.admm(N, b, priors, x0=x0, **how)
             with monkeypatch.context() as m:
-                m.setattr(_solvers, "PAIRED", (device,))
+                m.setattr(_solvers, "PAIRED", (device.type,))
                 m.setattr(_solvers, "_in_pairs", seen)
                 got = mr.admm(N, b, priors, x0=x0, **how)
         assert used[-1] is not None and used[-1][0].ishape == (4, 10, 7)
         assert float((want - x).norm()) > 1e-2 * float(x.norm())
         assert not got.imag.any()
         close(got, want, 1e-5 if halves == "0" else 1e-3)
+
+
+def test_arrays_go_where_the_data_are_whatever_the_default_device(monkeypatch):
+    """In ``with torch.device("cuda")`` data on the host are solved for there: here
+    ``meta``, where an array made without a device has nothing in it."""
+    from mrlang import _solvers
+
+    with torch.device("cpu"):
+        taken, grid = ramps(36, 18)
+        maps, mask, phase = problem()
+        A = mr.Sense(maps, mask=mask)
+        S = mr.RampResampling(grid, taken, 18, A.oshape, regularization=0)
+        R = mr.Sense(maps, mask=mask, phase=phase)
+        x = cplx(*A.ishape)
+        b, c = (S @ A).N(x), R.N(x)
+    monkeypatch.setattr(_solvers, "PAIRED", ("cpu",))
+    prior = mr.priors.TotalVariation((-3, -2, -1), 0.3)
+    with torch.device("meta"):
+        found = [
+            mr.cg((S @ A).N, b, lam=0.1, iters=3),
+            mr.cg(R.N, c, lam=0.1, iters=3),
+            mr.fista(R.N, c, mr.priors.L1(0.1), iters=3),
+            mr.admm(R.N, c, [prior], iters=3, cg_iters=3),
+        ]
+    assert all(v.device.type == "cpu" and v.isfinite().all() for v in found)

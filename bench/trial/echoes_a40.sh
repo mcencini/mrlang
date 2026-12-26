@@ -1,6 +1,6 @@
 #!/bin/bash
 # Total variation with and without a field map, for real images in half the memory.
-# Under a minute of the card. CODE: folder with src of the
+# Now the tests alone: some seconds of the card. CODE: folder with src of the
 # eleventh round and its libraries, only read. NEW: bench and src/mrlang/*.py of the branch.
 CODE=$1 NEW=$2 HERE=$3
 mkdir "$HERE" || exit 1
@@ -35,13 +35,10 @@ T=$HERE/bench/trial
 cp "$NEW"/src/tests/test_{line_times,partial_fourier}.py "$HERE/"
 cat > "$HERE/conftest.py" <<P
 import sys
+exec(open("$NEW/src/tests/conftest.py").read())
 sys.path.insert(0, "$HERE/bench")
 import card_echoes
 card_echoes.beside("3x8-80", "$T")
 P
 PYTHONPATH=$HERE/src:$HERE/src/tests flock ~/a40.lock timeout 120 python -m pytest -q -p no:cacheprovider "$HERE/test_line_times.py" "$HERE/test_partial_fourier.py" -k "card or cuda" --tb=line > "$HERE/out/tests-whole.txt" 2>&1; tail -40 "$HERE/out/tests-whole.txt" > "$HERE/out/tests.txt"
-for s in tv tv-field tv tv-field; do
-  run "$HERE/old" epi_whole.py --step $s
-  run "$HERE" epi_whole.py --step $s --echoes 3x8-80 "$T"
-done
 echo "# done" >> "$OUT"
