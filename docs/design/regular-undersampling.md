@@ -275,6 +275,19 @@ packed entries timed at 20018405, tiles at 34d11c1f, PyTorch at d779f494):
 With 4 sums a thread reads 12 numbers from shared memory for 32 products, with 8 sums 16 for 64. The bold ones are
 chosen: 8 sums forward from 250,000 numbers (`deep`), a bound between the two sizes timed. PyTorch's adjoint is not timed.
 
+A readout sampled symmetrically about the middle of k-space has a matrix that is its own mirror image,
+`W(-k, -s) = W(k, s)`, whatever the gradient's shape (`_ramp.mirrored` looks, to float32's last digit; a measured
+gradient delay breaks it, and the matrix runs as any other). With `e` and `o` the halves of the sum and of the
+difference of the entries at `s` and `-s`, the sum over `s > 0` of `e (y(s) + y(-s))` and of `o (y(s) - y(-s))`, added,
+is the result at `k`, and subtracted the one at `-k`: half the products. `mri.mix {mirrored}` says it, and
+`LowerMatrix.cpp` writes it for both kinds of processor. 4 cores, 7776 readouts, forward / adjoint, ms:
+
+| ramps | as any matrix | by halves |
+|---|---|---|
+| 156 | 4.40 / 5.39 | 3.19 / 3.93 |
+| 310 | 16.7 / 17.1 | 9.7 / 11.3 |
+| 496 | 40.4 / 46.8 | 23.4 / 24.5 |
+
 Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, sizes that are not timed; they need the
 matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count.
 
