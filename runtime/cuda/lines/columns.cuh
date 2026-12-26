@@ -363,111 +363,19 @@ MRLANG_DEVICE void across(cplx* v, const W* w, size_t entry, float scale)
 		v[c] = cscale(o[c], scale);
 }
 
-/* A pass with the lines of R coefficients at T places side by side in one tile: what
- * they share, a map or the matrix, is then read once for all of them. */
+/* `columned_block` with a matrix across coefficients: the lines of all of them at T places
+ * lie side by side in one tile.  The passes around it go a coefficient at a time: four
+ * places of four coefficients there took 13.5 and 35.2 ms for 11.0 and 15.3 on an A40
+ * (192^3, 8 coils), though the maps were read once for all. */
+template <class W>
 struct Across {
 
-	size_t nx, S, O;	/* places in a row, from an element of a line to the next, from a row */
-	Length l;
+	const Columned f;
+	const W* matrix;
+	cplx* work;		/* a coil's volume of each coefficient, one behind the other */
+	Length first, l;
 	const cplx* table;
 	unsigned T;
-};
-
-/* The maps on the image, onto what the coil has between the passes.  There a place's
- * coefficients are neighbours, so that a block reads and writes whole cache lines. */
-template <class Map>
-struct AcrossIn {
-
-	static constexpr bool FORWARD = true, INVERSE = false;
-	const cplx* src;
-	size_t between;
-	cplx* work;
-	Map map;
-	size_t coil;
-
-	template <unsigned R>
-	MRLANG_DEVICE void load(size_t g, cplx* v) const
-	{
-		const cplx m = map(coil, g);
-
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			v[c] = cmul(m, src[c * between + g]);
-	}
-
-	template <unsigned R>
-	MRLANG_DEVICE void store(size_t g, const cplx* v) const
-	{
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			work[g * R + c] = v[c];
-	}
-};
-
-template <class W>
-struct AcrossMiddle {
-
-	static constexpr bool FORWARD = true, INVERSE = true;
-	const W* matrix;
-	size_t rows, places, entry;	/* of the matrix: from a frequency to the next, of either axis */
-	Length first, l;
-	cplx* work;
-
-	template <unsigned R>
-	MRLANG_DEVICE void load(size_t g, cplx* v) const
-	{
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			v[c] = work[g * R + c];
-	}
-
-	template <unsigned R>
-	MRLANG_DEVICE void mix(size_t by, unsigned e, cplx* v) const
-	{
-		across<R>(v, matrix + order(first, (unsigned)by) * rows + order(l, e) * places, entry, 1.f / ((float)l.P * (float)first.P));
-	}
-
-	template <unsigned R>
-	MRLANG_DEVICE void store(size_t g, const cplx* v) const
-	{
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			work[g * R + c] = v[c];
-	}
-};
-
-template <class Map>
-struct AcrossOut {
-
-	static constexpr bool FORWARD = false, INVERSE = true;
-	const cplx* work;
-	cplx* dst;
-	size_t between;
-	Map map;
-	size_t coil;
-	bool adds;
-
-	template <unsigned R>
-	MRLANG_DEVICE void load(size_t g, cplx* v) const
-	{
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			v[c] = work[g * R + c];
-	}
-
-	template <unsigned R>
-	MRLANG_DEVICE void store(size_t g, const cplx* v) const
-	{
-		const cplx m = map(coil, g);
-
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++) {
-
-			const cplx o = cmulc(v[c], m);
-
-			dst[c * between + g] = adds ? cadd(dst[c * between + g], o) : o;
-		}
-	}
 };
 
 /* How such a tile lies.  A warp has a few places of eight neighbours along the lines, for
@@ -477,30 +385,46 @@ MRLANG_BOTH unsigned across_pitch(unsigned R, unsigned T)
 	return (0 == R * T % 8) ? (R + 1) * T : R * T;
 }
 
-template <unsigned R, class Op>
-MRLANG_DEVICE void across_block(const Across& a, const Op& op, cplx* smem, size_t bx, size_t by, unsigned tid, unsigned nthreads)
+template <unsigned R, class W>
+MRLANG_DEVICE void across_block(const Across<W>& a, cplx* smem, size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
 	const Length l = a.l;
 	const unsigned P = l.P, T = a.T;
 	const Row Q(across_pitch(R, T));
 	const Roots turns{ smem };
-	const size_t x0 = bx * T, start = by * a.O + x0;
+	const size_t nx = a.f.n[2], x0 = bx * T, apart = a.f.n[0] * P * nx;
 	cplx* const tile = staged(smem, a.table, l, tid, nthreads);
+	cplx* const lines = a.work + by * P * nx + x0;
 
 	for (unsigned k = tid; k < P * T; k += nthreads) {
 
 		unsigned x, j;
 		split(k, T, &x, &j);
 
-		cplx v[R];
-		cplx* const at = tile + (size_t)j * Q + x;
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < R; c++)
+			tile[(size_t)j * Q + c * T + x] = (x0 + x < nx) ? lines[c * apart + j * nx + x] : czero();
+	}
 
-		if (x0 + x < a.nx)
-			op.template load<R>(start + j * a.S + x, v);
-		else
-			MRLANG_UNROLL
-			for (unsigned c = 0; c < R; c++)
-				v[c] = czero();
+	MRLANG_SYNC();
+	forward(tile, Q, R * T, l, turns, P, tid, nthreads);
+
+	const W* const row = a.matrix + order(a.first, (unsigned)by) * a.f.apart[0];
+	const float scale = 1.f / ((float)P * (float)a.first.P);
+
+	for (unsigned k = tid; k < P * T; k += nthreads) {
+
+		unsigned x, e;
+		split(k, T, &x, &e);
+
+		cplx v[R];
+		cplx* const at = tile + (size_t)e * Q + x;
+
+		MRLANG_UNROLL
+		for (unsigned c = 0; c < R; c++)
+			v[c] = at[c * T];
+
+		across<R>(v, row + order(l, e) * a.f.apart[1], a.f.entry, scale);
 
 		MRLANG_UNROLL
 		for (unsigned c = 0; c < R; c++)
@@ -508,51 +432,19 @@ MRLANG_DEVICE void across_block(const Across& a, const Op& op, cplx* smem, size_
 	}
 
 	MRLANG_SYNC();
-
-	if constexpr (Op::FORWARD)
-		forward(tile, Q, R * T, l, turns, P, tid, nthreads);
-
-	if constexpr (Op::FORWARD && Op::INVERSE) {
-
-		for (unsigned k = tid; k < P * T; k += nthreads) {
-
-			unsigned x, e;
-			split(k, T, &x, &e);
-
-			cplx v[R];
-			cplx* const at = tile + (size_t)e * Q + x;
-
-			MRLANG_UNROLL
-			for (unsigned c = 0; c < R; c++)
-				v[c] = at[c * T];
-
-			op.template mix<R>(by, e, v);
-
-			MRLANG_UNROLL
-			for (unsigned c = 0; c < R; c++)
-				at[c * T] = v[c];
-		}
-
-		MRLANG_SYNC();
-	}
-
-	if constexpr (Op::INVERSE)
-		inverse(tile, Q, R * T, l, turns, P, tid, nthreads);
+	inverse(tile, Q, R * T, l, turns, P, tid, nthreads);
 
 	for (unsigned k = tid; k < P * T; k += nthreads) {
 
 		unsigned x, j;
 		split(k, T, &x, &j);
 
-		cplx v[R];
-		const cplx* const at = tile + (size_t)j * Q + x;
+		if (x0 + x >= nx)
+			continue;
 
 		MRLANG_UNROLL
 		for (unsigned c = 0; c < R; c++)
-			v[c] = at[c * T];
-
-		if (x0 + x < a.nx)
-			op.template store<R>(start + j * a.S + x, v);
+			lines[c * apart + j * nx + x] = tile[(size_t)j * Q + c * T + x];
 	}
 }
 
@@ -612,24 +504,24 @@ inline bool columned_middle(const Columned& f, cplx* work, Length first, Length 
 	return cudaSuccess == cudaGetLastError();
 }
 
-template <unsigned R, class Op>
-__global__ void across_kernel(Across a, Op op)
+template <unsigned R, class W>
+__global__ void across_kernel(Across<W> a)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	across_block<R>(a, op, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	across_block<R>(a, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <class Op>
-bool across_pass(size_t rank, size_t rows, const Across& a, const Op& op)
+template <class W>
+bool across_pass(const Across<W>& a)
 {
-	return by_rank(rank, [&](auto count) {
+	return by_rank(a.f.rank, [&](auto count) {
 
 		constexpr unsigned R = decltype(count)::value;
-		static const Room room = room_of(across_kernel<R, Op>);
+		static const Room room = room_of(across_kernel<R, W>);
 		const unsigned threads = std::min(threads_for(a.l.P), room.most);
-		const dim3 grid((unsigned)((a.nx + a.T - 1) / a.T), (unsigned)rows);
+		const dim3 grid((unsigned)((a.f.n[2] + a.T - 1) / a.T), (unsigned)a.f.n[0]);
 
-		across_kernel<R, Op><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a, op);
+		across_kernel<R, W><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a);
 		return cudaSuccess == cudaGetLastError();
 	});
 }
@@ -666,21 +558,21 @@ inline bool columned_middle(const Columned& f, cplx* work, Length first, Length 
 	return true;
 }
 
-template <class Op>
-bool across_pass(size_t rank, size_t rows, const Across& a, const Op& op)
+template <class W>
+bool across_pass(const Across<W>& a)
 {
-	std::vector<cplx> smem(shared_of(a.l.P, across_pitch((unsigned)rank, a.T)) / sizeof(cplx));
+	std::vector<cplx> smem(shared_of(a.l.P, across_pitch((unsigned)a.f.rank, a.T)) / sizeof(cplx));
 
-	return by_rank(rank, [&](auto count) {
+	return by_rank(a.f.rank, [&](auto count) {
 
 		constexpr unsigned R = decltype(count)::value;
 
-		for (size_t by = 0; by < rows; by++)
-			for (size_t bx = 0; bx < (a.nx + a.T - 1) / a.T; bx++) {
+		for (size_t by = 0; by < a.f.n[0]; by++)
+			for (size_t bx = 0; bx < (a.f.n[2] + a.T - 1) / a.T; bx++) {
 
 				const auto run = [&](unsigned tid, unsigned nthreads) {
 
-					across_block<R>(a, op, smem.data(), bx, by, tid, nthreads);
+					across_block<R>(a, smem.data(), bx, by, tid, nthreads);
 				};
 
 				MRLANG_FOLD_BLOCK(a.l.P * a.T, run);
@@ -840,74 +732,63 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 
 #endif
 
-/* Three passes a coil with a matrix across the coefficients, with one coil's volume
- * of each between them. */
-template <class W, class Map>
-int columned_across(const Columned& f, const W* matrix, const Map& map, Length z, Length y)
-{
-	const size_t rows = f.n[1] * f.n[2], volume = f.n[0] * rows;
-	const Across outer = { rows, rows, 0, z, twiddles(z.P), columned_places(z.P, f.rank) };
-	const Across inner = { f.n[2], f.n[2], rows, y, twiddles(y.P), columned_places(y.P, f.rank) };
-
-	if ((MRLANG_COLUMNS_MOST < f.rank) || (0 == outer.T) || (0 == inner.T) || (nullptr == outer.table) || (nullptr == inner.table))
-		return 1;
-
-	cplx* work = (cplx*)scratch(0, f.rank * volume * sizeof(cplx));
-
-	if (nullptr == work)
-		return 1;
-
-	for (size_t coil = 0; coil < f.coils; coil++) {
-
-		const AcrossIn<Map> in = { f.src, f.between[0], work, map, coil };
-		const AcrossMiddle<W> middle = { matrix, f.apart[0], f.apart[1], f.entry, z, y, work };
-		const AcrossOut<Map> out = { work, f.dst, f.between[1], map, coil, f.adds || (0 < coil) };
-
-		if (!across_pass(f.rank, 1, outer, in) || !across_pass(f.rank, f.n[0], inner, middle) || !across_pass(f.rank, 1, outer, out))
-			return 4;
-	}
-
-	return 0;
-}
-
 /* 1: a length whose transform is not one of these, too many coefficients, or the
  * image is to be written over, which the next coil still reads; nothing is written
- * then. */
+ * then.  With a matrix across coefficients a coil's volume of each is held. */
 template <class Map>
 int columned(const Columned& f, const Map& map)
 {
-	const size_t rows = f.n[1] * f.n[2];
+	const size_t rows = f.n[1] * f.n[2], volume = f.n[0] * rows, count = f.rank ? f.rank : 1;
 	Length z, y;
 
-	if (f.scale || (f.src == f.dst) || !length_of((unsigned)f.n[0], &z) || !length_of((unsigned)f.n[1], &y))
+	if ((MRLANG_COLUMNS_MOST < f.rank) || f.scale || (f.src == f.dst) || !length_of((unsigned)f.n[0], &z) || !length_of((unsigned)f.n[1], &y))
 		return 1;
 
-	if (0 != f.rank)
-		return f.matrix ? columned_across(f, f.matrix, map, z, y) : columned_across(f, f.turned, map, z, y);
-
-	const unsigned over_z = tile_for(z.P, tune().strided), over_y = tile_for(y.P, tune().strided);
+	const unsigned over_z = tile_for(z.P, tune().strided);
+	const unsigned over_y = f.rank ? columned_places(y.P, f.rank) : tile_for(y.P, tune().strided);
 
 	if ((0 == over_z) || (0 == over_y) || (nullptr == twiddles(z.P)) || (nullptr == twiddles(y.P)))
 		return 1;
 
 #if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
 	if constexpr (std::is_same<Map, Maps>::value || std::is_same<Map, PairMaps>::value)
-		if (columned_ahead(f, map, z, y))
+		if ((0 == f.rank) && columned_ahead(f, map, z, y))
 			return 0;
 
 #endif
-	cplx* work = (cplx*)scratch(0, f.n[0] * rows * sizeof(cplx));
+	cplx* work = (cplx*)scratch(0, count * volume * sizeof(cplx));
 
 	if (nullptr == work)
 		return 1;
 
 	const Geom m = { rows, rows, 0, rows, 0, z.P, z.P, 0, 0, 0 };
 
-	for (size_t coil = 0; coil < f.coils; coil++)
-		if (!columned_outer(m, z, ColumnsIn<Map>{ f.src, work, map, coil }, true, over_z)
-				|| !columned_middle(f, work, z, y, over_y)
-				|| !columned_outer(m, z, ColumnsOut<Map>{ work, f.dst, map, coil, f.adds || (0 < coil) }, false, over_z))
+	const auto middle = [&] {
+
+		if (nullptr != f.matrix)
+			return across_pass(Across<float>{ f, f.matrix, work, z, y, twiddles(y.P), over_y });
+
+		if (nullptr != f.turned)
+			return across_pass(Across<cplx>{ f, f.turned, work, z, y, twiddles(y.P), over_y });
+
+		return columned_middle(f, work, z, y, over_y);
+	};
+
+	for (size_t coil = 0; coil < f.coils; coil++) {
+
+		bool done = true;
+
+		for (size_t c = 0; done && (c < count); c++)
+			done = columned_outer(m, z, ColumnsIn<Map>{ f.src + c * f.between[0], work + c * volume, map, coil }, true, over_z);
+
+		done = done && middle();
+
+		for (size_t c = 0; done && (c < count); c++)
+			done = columned_outer(m, z, ColumnsOut<Map>{ work + c * volume, f.dst + c * f.between[1], map, coil, f.adds || (0 < coil) }, false, over_z);
+
+		if (!done)
 			return 4;
+	}
 
 	return 0;
 }
