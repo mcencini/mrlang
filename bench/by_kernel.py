@@ -17,7 +17,6 @@ import tempfile
 
 import torch
 from cases import CASES
-
 from mrlang import _runtime
 
 RUNS = "kernel", "gpu_memcpy", "gpu_memset"
