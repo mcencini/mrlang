@@ -18,6 +18,7 @@
 #define MRLANG_CUBE_CUH
 
 #include "lines.cuh"
+#include "between.h"
 #include "short.h"
 
 #if defined(__CUDACC__) && !defined(MRLANG_LINES_LIBRARY) && !defined(MRLANG_LINES_DX)
@@ -41,8 +42,11 @@ struct Cube {
  * where a block has the room, else one. */
 enum { FEW = mrlang::planes::CUT_COLUMNS, MORE = 2 * FEW };
 
-/* Rows of a plane, W apart by S, with the image.  Its values pass through the tile one a
- * thread: W of them and their weights do not fit a thread's registers. */
+/* Rows of a plane, W apart by S, with the image.  Its values pass through the tile, a few of
+ * them asked for at once (`ahead`): W of them and their weights do not fit a thread's
+ * registers.  A40, this pass alone with a full map, the way there, one by one and by 4,
+ * ms: 192^3 0.353, 0.326; 256^3 0.882, 0.811.  Both ways then go at the memory's speed, 520
+ * to 550 GB/s: only fewer bytes would make them faster. */
 template <unsigned W, bool FORWARD, class Op>
 MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along, const Op& op, cplx* grid, cplx* smem,
 		unsigned plane, unsigned part, unsigned tid, unsigned nthreads)
@@ -111,30 +115,32 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 				tile[(size_t)x * Q + row] = op.load((first + y) * P + x, plane, y, x, map);
 		});
 
-		for (Walk w(P, tid, nthreads); !done && (w.row < W); w.next()) {
+		if (!done)
+			ahead(W, P, tid, nthreads,
+				[&](unsigned row, unsigned x) {
 
-			const unsigned y = part + m.S * w.row;
+					const unsigned y = part + m.S * row;
 
-			tile[(size_t)w.col * Q + w.row] = load_at(op, (first + y) * P + w.col, plane, y, w.col, 0);
-		}
+					return load_at(op, (first + y) * P + x, plane, y, x, 0);
+				},
+				[&](unsigned row, unsigned x, cplx v) { tile[(size_t)x * Q + row] = v; });
 
 		MRLANG_SYNC();
 		beside();
 		forward(tile, Q, W, l, turns, P, tid, nthreads);
 	}
 
-	for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+	const auto there = [&](unsigned row, unsigned x) -> cplx& { return grid[(first + row + W * part) * P + x]; };
+	const auto here = [&](unsigned row, unsigned x) -> cplx& { return tile[(size_t)spot(l, x) * Q + row]; };
 
-		cplx& there = grid[(first + w.row + W * part) * P + w.col];
-		cplx& here = tile[(size_t)spot(l, w.col) * Q + w.row];
+	if constexpr (FORWARD) {
 
-		if (FORWARD)
-			there = here;
-		else
-			here = there;
-	}
+		for (Walk w(P, tid, nthreads); w.row < W; w.next())
+			there(w.row, w.col) = here(w.row, w.col);
 
-	if constexpr (!FORWARD) {
+	} else {
+
+		ahead(W, P, tid, nthreads, there, [&](unsigned row, unsigned x, cplx v) { here(row, x) = v; });
 
 		MRLANG_SYNC();
 		inverse(tile, Q, W, l, turns, P, tid, nthreads);
@@ -162,7 +168,11 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 	}
 }
 
-/* Along the first axis for T places of a row and S rows, the middle, and back. */
+/* Along the first axis for T places of a row and S rows, the middle, and back.  The middle
+ * is done within the last butterflies there and the first back: two trips through
+ * the tile less, and a thread asks for the weights of 16 (or 8) frequencies at once.  One after
+ * the other they were waited for one by one, longer than the transforms took: A40, this
+ * pass alone, ms: 192^3 0.361 to 0.282, 256^3 0.909 to 0.804 (without any transform 0.304 and 0.807). */
 template <unsigned S, unsigned T, class Op>
 MRLANG_DEVICE void cube_turn(const Cube& m, const cplx* table, const Op& op, cplx* grid, cplx* smem,
 		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
@@ -199,24 +209,17 @@ MRLANG_DEVICE void cube_turn(const Cube& m, const cplx* table, const Op& op, cpl
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, all, l, turns, P, tid, nthreads);
 
-	for (Walk w(all, tid, nthreads); w.row < P; w.next()) {
+	const auto start = [&](unsigned c) {
 
-		const unsigned c = w.col % T, y = part + m.W * (w.col / T);
+		const unsigned x = (x0 + c % T < nx) ? x0 + c % T : nx - 1;	/* past the row: values nobody stores */
 
-		if (x0 + c >= nx)
-			continue;
+		return BesideAt{ 0, period(m.P[1], part + m.W * (c / T), m.centred), period(nx, x, m.centred) };
+	};
 
-		const unsigned kz = period(P, w.row, m.centred), ky = period(m.P[1], y, m.centred), kx = period(nx, x0 + c, m.centred);
-		cplx& v = tile[(size_t)spot(l, w.row) * Q + w.col];
+	const auto mid = [&](BesideAt a, cplx v) { return mid_at(op, a.f * plane + (size_t)a.q * nx + a.x, v, a.f, a.q, a.x, 0); };
 
-		v = mid_at(op, kz * plane + (size_t)ky * nx + kx, v, kz, ky, kx, 0);
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, all, l, turns, P, tid, nthreads);
-	MRLANG_SYNC();
+	there_and_back(tile, Q, all, l, turns, P, m.centred, all, tid, nthreads, start, middle_of(mid));
 
 	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
 

@@ -50,12 +50,14 @@ MRLANG_DEVICE void chain_side(const Chain& m, const cplx* table, const cplx* alo
 
 	if constexpr (FORWARD) {
 
-		for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+		ahead(W, P, tid, nthreads,
+			[&](unsigned row, unsigned x) {
 
-			const unsigned q = part + m.S * w.row;
+				const unsigned q = part + m.S * row;
 
-			tile[(size_t)w.col * Q + w.row] = op.load(m.row(o, q) * P + w.col, m.z(o, q), m.y(o, q), w.col);
-		}
+				return op.load(m.row(o, q) * P + x, m.z(o, q), m.y(o, q), x);
+			},
+			[&](unsigned row, unsigned x, cplx v) { tile[(size_t)x * Q + row] = v; });
 
 		MRLANG_SYNC();
 		forward(tile, Q, W, l, turns, P, tid, nthreads);
@@ -112,7 +114,7 @@ MRLANG_DEVICE void chain_turn(const Chain& m, const cplx* table, const Op& op, c
 {
 	constexpr unsigned all = S * T;
 	const Light l = m.other;
-	const unsigned P = l.P, nx = m.P[2], x0 = bx * T, N = m.P[m.axis];
+	const unsigned P = l.P, nx = m.P[2], x0 = bx * T, N = m.axis ? m.P[1] : m.P[0];	/* (an index known only at run time would put `m` on the stack) */
 	const Row Q = row_across(all);
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	const Roots turns{ smem };
@@ -136,25 +138,18 @@ MRLANG_DEVICE void chain_turn(const Chain& m, const cplx* table, const Op& op, c
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, all, l, turns, P, tid, nthreads);
 
-	for (Walk w(all, tid, nthreads); w.row < P; w.next()) {
+	/* As in `cube_turn`. */
+	const auto start = [&](unsigned c) {
 
-		const unsigned c = w.col % T;
+		const unsigned x = (x0 + c % T < nx) ? x0 + c % T : nx - 1;
 
-		if (x0 + c >= nx)
-			continue;
+		return BesideAt{ 0, period(N, part + m.W * (c / T), m.centred), period(nx, x, m.along) };
+	};
 
-		const unsigned o = period(P, w.row, m.centred), q = period(N, part + m.W * (w.col / T), m.centred);
-		const unsigned x = period(nx, x0 + c, m.along);
-		cplx& v = tile[(size_t)spot(l, w.row) * Q + w.col];
+	const auto mid = [&](BesideAt a, cplx v) { return op.mid(m.row(a.f, a.q) * nx + a.x, v, m.z(a.f, a.q), m.y(a.f, a.q), a.x); };
 
-		v = op.mid(m.row(o, q) * nx + x, v, m.z(o, q), m.y(o, q), x);
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, all, l, turns, P, tid, nthreads);
-	MRLANG_SYNC();
+	there_and_back(tile, Q, all, l, turns, P, m.centred, all, tid, nthreads, start, middle_of(mid));
 
 	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
 
