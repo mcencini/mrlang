@@ -36,6 +36,8 @@ void registerMatrixPasses();
 void registerPlacesPasses();
 /// Echo trains with a field map -> one launch on a card (LowerEchoes.cpp).
 void registerEchoesPasses();
+/// One read for the places a fold repeats, or for a few coils, on a card (ShareReads.cpp).
+void registerShareReadsPasses();
 /// Wavelet steps on a buffer -> loops for a processor (LowerWavelet.cpp).
 void registerWaveletPasses();
 

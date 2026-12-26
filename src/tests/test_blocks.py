@@ -16,6 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
+import torch.utils.checkpoint
 from mrlang import _blocks, _native, _parts, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
@@ -158,6 +159,51 @@ def test_a_step_in_double_precision(name):
     want = unrolled(block, A, b, native=False)
     for a, c in zip(unrolled(block, A, b), want, strict=True):
         assert rel(a, c) < 1e-11
+
+
+@pytest.mark.parametrize("held", [lambda t: t, lambda t: (t,)], ids=["array", "tuple"])
+@pytest.mark.parametrize("name", ["tv", "tgv", "tv by pridu", "network", "fista"])
+def test_a_hook_that_holds_what_is_saved_changes_no_gradient(name, held):
+    """``saved_tensors_hooks`` keep an array as an object of Python, which PyTorch does
+    not count: the next step may still not write into it, nor give its memory away."""
+    A, b = well_posed("cpu", (8, 16, 12))
+    net = torch.nn.Conv3d(2, 2, 3, padding=1)
+    # In full precision: in halves the number of patches at a time changes the rounding.
+    how = {"channels": 0, "randshift": False, "scale": None, "dtype": None}
+    D = mr.Denoiser(net, 8, **how)
+    axes = (-3, -2, -1)
+    block = {
+        "tv": lambda: mr.ADMMBlock(P.TotalVariation(axes, 0.1), cg_iters=4),
+        "tgv": lambda: mr.ADMMBlock(P.TotalGeneralizedVariation(axes, 0.1), cg_iters=4),
+        "tv by pridu": lambda: mr.PRIDUBlock(
+            P.TotalVariation(axes, 0.1), eigen=False, step=0.1
+        ),
+        "network": lambda: mr.ADMMBlock(P.ImplicitPrior(D), cg_iters=4),
+        "fista": lambda: mr.FISTABlock(P.L1(0.1), step=0.3),
+    }[name]()
+    layers = mr.Unrolled(block, 4)
+    given = [b.requires_grad_(), *(v.requires_grad_() for v in layers.parameters())]
+
+    def gradients():
+        loss = layers(A.N, b).abs().square().sum()
+        return torch.autograd.grad(loss, given)
+
+    def back(t):
+        return t[0] if isinstance(t, tuple) else t
+
+    want = gradients()
+    with torch.autograd.graph.saved_tensors_hooks(held, back):
+        some = gradients()
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    # What users meet them in.
+    with torch.autograd.graph.save_on_cpu():
+        some = gradients()
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    whole = torch.utils.checkpoint.checkpoint(
+        lambda b: layers(A.N, b).abs().square().sum(), b, use_reentrant=False
+    )
+    some = torch.autograd.grad(whole, given)
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
 
 
 def test_what_a_step_keeps_for_its_gradient():

@@ -12,6 +12,7 @@
 #include "mrlang/Dialect/MRI/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Complex/IR/Complex.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -236,6 +237,44 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
   return Data(generic.getResult(0), sizes);
 }
 
+/// The term of a sum that starts at zero and that nothing uses yet (emitSum with
+/// firstOrSum): a scale of the sum may go to it.  Not of a matrix product, whose
+/// terms LowerMatrix.cpp looks at.
+Value termOf(linalg::GenericOp sum) {
+  if (sum->getNumResults() != 1 || !sum->use_empty() || !sum.getNumReductionLoops() ||
+      !sum.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>() ||
+      !sum.getMatchingIndexingMap(sum.getDpsInitOperand(0)).isProjectedPermutation())
+    return {};
+  bool matrix = false;
+  sum.getBody()->walk([&](Operation *op) { matrix |= op->hasAttr("mri.matrix"); });
+  Value made = sum.getBody()->getTerminator()->getOperand(0);
+  auto pair = made.getDefiningOp<complex::CreateOp>();
+  auto re = (pair ? pair.getReal() : made).getDefiningOp<arith::AddFOp>();
+  auto im = pair ? pair.getImaginary().getDefiningOp<arith::AddFOp>() : re;
+  if (matrix || !re || !im)
+    return {};
+  // `sum so far + term`, the first being what the output holds or zero.
+  auto of = [&](Value part) -> Value {
+    if (!pair)
+      return part;
+    if (auto op = part.getDefiningOp<complex::ReOp>())
+      return op.getComplex();
+    auto op = part.getDefiningOp<complex::ImOp>();
+    return op ? op.getComplex() : Value();
+  };
+  Value so = of(re.getLhs()), term = of(re.getRhs());
+  auto start = so ? so.getDefiningOp<arith::SelectOp>() : arith::SelectOp();
+  if (!start || start.getFalseValue() != sum.getRegionOutputArgs()[0] || !term ||
+      !term.getDefiningOp() || of(im.getLhs()) != so || of(im.getRhs()) != term)
+    return {};
+  // The sum runs along no axis of what it gives (`sequentialAxis`).
+  for (AffineExpr e : sum.getMatchingIndexingMap(sum.getDpsInitOperand(0)).getResults())
+    if (sum.getIteratorTypesArray()[cast<AffineDimExpr>(e).getPosition()] !=
+        utils::IteratorType::parallel)
+      return {};
+  return term;
+}
+
 /// x[i..] * factor * (-1)^(sum of the indices along `axes`): the modulation
 /// that turns a plain FFT into a centered one when every transformed size is
 /// even.  An element-wise pass, so it fuses with its neighbours.  `factor`
@@ -246,36 +285,58 @@ Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
   Type elem = type.getElementType();
   unsigned rank = type.getRank();
   Value negated = b.create<arith::NegFOp>(loc, factor);
+  // `index(axis)` is the place along an axis of x.
+  auto modulated = [&](OpBuilder &nb, Location l, Value v,
+                       function_ref<Value(int64_t)> index) {
+    if (axes.empty()) // a plain scaling
+      return emitProduct(nb, l, factor, v, elem, false);
+    // `indexOffset` shifts the pattern: the tensor is a window of a
+    // larger one that starts at that (summed) offset.
+    Value sum = indexOffset;
+    for (int64_t axis : axes) {
+      Value at = index(axis);
+      sum = sum ? nb.create<arith::AddIOp>(l, sum, at).getResult() : at;
+    }
+    Type i32 = nb.getI32Type();
+    Value bit = nb.create<arith::AndIOp>(
+        l, nb.create<arith::IndexCastOp>(l, i32, sum),
+        nb.create<arith::ConstantOp>(l, nb.getI32IntegerAttr(1)));
+    Value sign = nb.create<arith::SelectOp>(
+        l,
+        nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, bit,
+                                 nb.create<arith::ConstantOp>(l, nb.getI32IntegerAttr(0))),
+        factor, negated);
+    return emitProduct(nb, l, sign, v, elem, false);
+  };
+
+  // A sum does not fuse with a pass behind it: its terms take the modulation.
+  if (auto sum = x.value.getDefiningOp<linalg::GenericOp>())
+    if (Value term = termOf(sum)) {
+      sum->moveBefore(b.getInsertionBlock(), b.getInsertionPoint()); // `factor` first
+      AffineMap out = sum.getMatchingIndexingMap(sum.getDpsInitOperand(0));
+      OpBuilder nb(sum.getContext());
+      nb.setInsertionPointAfterValue(term);
+      SmallPtrSet<Operation *, 8> own;
+      Operation *behind = &*nb.getInsertionPoint();
+      Value made = modulated(nb, loc, term, [&](int64_t axis) -> Value {
+        return nb.create<linalg::IndexOp>(loc, out.getDimPosition(axis));
+      });
+      for (Operation *op = term.getDefiningOp()->getNextNode(); op != behind;
+           op = op->getNextNode())
+        own.insert(op);
+      term.replaceAllUsesExcept(made, own);
+      return x;
+    }
+
   Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
   SmallVector<AffineMap> maps(2, b.getMultiDimIdentityMap(rank));
   SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
   auto generic = b.create<linalg::GenericOp>(
       loc, TypeRange{init.getType()}, ValueRange{x.value}, ValueRange{init},
       maps, iterators, [&](OpBuilder &nb, Location l, ValueRange args) {
-        if (axes.empty()) { // a plain scaling
-          nb.create<linalg::YieldOp>(
-              l, emitProduct(nb, l, factor, args[0], elem, false));
-          return;
-        }
-        // `indexOffset` shifts the pattern: the tensor is a window of a
-        // larger one that starts at that (summed) offset.
-        Value sum = indexOffset;
-        for (int64_t axis : axes) {
-          Value index = nb.create<linalg::IndexOp>(l, axis);
-          sum = sum ? nb.create<arith::AddIOp>(l, sum, index).getResult() : index;
-        }
-        Type i32 = nb.getI32Type();
-        Value bit = nb.create<arith::AndIOp>(
-            l, nb.create<arith::IndexCastOp>(l, i32, sum),
-            nb.create<arith::ConstantOp>(l, nb.getI32IntegerAttr(1)));
-        Value sign = nb.create<arith::SelectOp>(
-            l,
-            nb.create<arith::CmpIOp>(
-                l, arith::CmpIPredicate::eq, bit,
-                nb.create<arith::ConstantOp>(l, nb.getI32IntegerAttr(0))),
-            factor, negated);
-        nb.create<linalg::YieldOp>(
-            l, emitProduct(nb, l, sign, args[0], elem, false));
+        nb.create<linalg::YieldOp>(l, modulated(nb, l, args[0], [&](int64_t axis) -> Value {
+                                     return nb.create<linalg::IndexOp>(l, axis);
+                                   }));
       });
   return Data(generic.getResult(0), x.sizes);
 }
@@ -309,7 +370,6 @@ Value sumOffsets(OpBuilder &b, Location loc, ArrayRef<OpFoldResult> offsets,
 /// at run time).  Otherwise the runtime kernel centers and scales.
 Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
              bool assumeEven) {
-  x = settle(b, loc, x);
   bool inverse = op.getInverse() != adjoint;
   ArrayRef<int64_t> axes = op.getAxes();
   auto type = cast<RankedTensorType>(x.value.getType());
@@ -328,10 +388,35 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
     foldable = false;
 
   if (!foldable) {
+    x = settle(b, loc, x);
     Value y = b.create<FFTKernelOp>(loc, x.value, axes, inverse,
                                     op.getCentered(), /*normalized=*/true);
     return Data(y, x.sizes);
   }
+
+  // Signs along other axes and scales pass through a transform.  So what goes in
+  // front of this one goes in front of those before it as well, into the pass that
+  // fills their input, and what those still owe waits until after this one: a row
+  // of transforms along different axes has no pass over the memory in between.
+  auto apart = [&](ArrayRef<int64_t> others) {
+    return llvm::none_of(others, [&](int64_t a) { return llvm::is_contained(axes, a); });
+  };
+  SmallVector<DictionaryAttr> before;
+  Data owing;
+  if (apart(x.owedAxes)) {
+    auto k = x.value.getDefiningOp<FFTKernelOp>();
+    while (k && k->use_empty() && apart(k.getAxes())) {
+      before.push_back(k->getAttrDictionary());
+      x.value = k.getInput();
+      k.erase();
+      k = x.value.getDefiningOp<FFTKernelOp>();
+    }
+    if (!before.empty()) {
+      std::swap(owing.owedAxes, x.owedAxes);
+      std::swap(owing.owedFactor, x.owedFactor);
+    }
+  }
+  x = settle(b, loc, x);
 
   // Y[k] = (-1)^(sum n/2) (-1)^k FFT((-1)^j x[j]) / sqrt(N).
   Value factor;
@@ -383,10 +468,16 @@ Data emitFFT(OpBuilder &b, Location loc, FFTOp op, Data x, bool adjoint,
   } else {
     x = emitModulation(b, loc, x, centered ? axes : ArrayRef<int64_t>(), factor);
   }
+  for (DictionaryAttr other : llvm::reverse(before))
+    x.value = b.create<FFTKernelOp>(loc, TypeRange{x.value.getType()},
+                                    ValueRange{x.value}, other.getValue());
   x.value = b.create<FFTKernelOp>(loc, x.value, axes, inverse,
                                   /*centered=*/false, /*normalized=*/false);
-  if (centered) {
-    x.owedAxes.assign(axes.begin(), axes.end());
+  x.owedAxes = owing.owedAxes;
+  x.owedFactor = owing.owedFactor;
+  if (centered)
+    x.owedAxes.append(axes.begin(), axes.end());
+  if (centered && !x.owedFactor) {
     x.owedFactor = b.create<arith::ConstantOp>(loc, b.getFloatAttr(real, 1.0));
   }
   return x;
@@ -1172,8 +1263,17 @@ Data emitFold(OpBuilder &b, Location loc, FoldOp op, Data x, bool adjoint) {
           }
           if (adjoint) {
             Value none = nb.create<arith::ConstantIntOp>(l, 0, 32);
-            if (g == 0)
-              absent = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, t, none);
+            if (g == 0) {
+              auto mark = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::slt, t, none);
+              // For ShareReads.cpp: which argument of the kernel has the other table.
+              auto to = op.getTo().getDefiningOp<bufferization::ToTensorOp>();
+              auto arg = to ? dyn_cast<BlockArgument>(to.getMemref()) : BlockArgument();
+              if (arg) {
+                mark->setAttr("mri.fold", nb.getI64IntegerAttr(arg.getArgNumber()));
+                mark->setAttr("mri.grid", nb.getI64IntegerAttr(grid));
+              }
+              absent = mark;
+            }
             t = nb.create<arith::SelectOp>(l, absent, none, t);
           }
           there.push_back(nb.create<arith::IndexCastOp>(l, nb.getIndexType(), t));

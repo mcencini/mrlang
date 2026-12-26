@@ -20,6 +20,8 @@ torch = pytest.importorskip("torch")
 
 RUNTIME = r"""
 #include <barrier>
+#include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +30,7 @@ RUNTIME = r"""
 #include <vector>
 thread_local int32_t host_id[12];  // thread, block, block's threads, grid
 static std::barrier<> *turn;
-int launches[8], largest;
+int launches[8], largest, transforms;
 using Run = void (*)(void **);
 extern Run const runs[];
 extern "C" {
@@ -44,6 +46,37 @@ void mgpuMemFree(void *p, void *) { free(p); }
 void *mgpuModuleLoad(const char *image) { return (void *)(intptr_t)(atoi(image) + 1); }
 void *mgpuModuleGetFunction(void *m, const char *) { return m; }
 void mgpuModuleUnload(void *) {}
+// A plain sum in place of cuFFT.  Flags: 1 inverse, 2 centered, 4 scaled.
+void mrlang_cuda_fft_c2c_f32(int64_t rank, void *at, int64_t axes, int64_t flags) {
+  using C = std::complex<float>;
+  C *x = *((C **)at + 1);
+  const int64_t *n = (int64_t *)at + 3, *step = n + rank;
+  int64_t all = 1;
+  for (int64_t d = 0; d < rank; ++d) all *= n[d];
+  ++transforms;
+  for (int64_t a = 0; a < rank; ++a) {
+    if (!(axes >> a & 1)) continue;
+    const int64_t half = flags & 2 ? n[a] / 2 : 0;
+    std::vector<std::complex<double>> line(n[a]);
+    for (int64_t i = 0; i < all; ++i) {
+      int64_t left = i, from = 0, first = 0;
+      for (int64_t d = rank; d-- > 0; left /= n[d]) {
+        from += left % n[d] * step[d];
+        if (d == a) first = left % n[d];
+      }
+      if (first) continue;
+      for (int64_t k = 0; k < n[a]; ++k) {
+        line[k] = 0;
+        for (int64_t j = 0; j < n[a]; ++j)
+          line[k] += std::complex<double>(x[from + j * step[a]]) *
+                     std::polar(1.0, (flags & 1 ? 2 : -2) * M_PI *
+                                         double((j - half) * (k - half)) / n[a]);
+      }
+      for (int64_t k = 0; k < n[a]; ++k)
+        x[from + k * step[a]] = C(line[k] / (flags & 4 ? std::sqrt(n[a]) : 1.0));
+    }
+  }
+}
 void mrlang_cuda_launch_tiled(void *f, int64_t gx, int64_t gy, int64_t gz, int64_t bx,
                               int64_t by, int64_t bz, int32_t, void *, void **params,
                               void **, size_t) {
@@ -105,7 +138,7 @@ def on_host(code, i):
     code = re.sub(r"^declare .*@(llvm\.nvvm\.|host_).*$", "", code, flags=re.M)
     code += "\ndeclare i32 @host_sreg(i32)\ndeclare void @host_barrier()\n"
     given = re.search(rf"define [^@]*@{kernel}\((.*?)\)", code)[1]
-    kinds = [re.match(r"<[^>]*>|\w+", p)[0] for p in given.split(", ") if p]
+    kinds = re.findall(r"(\{[^}]*\}|<[^>]*>|\w+)[^,]*(?:, |$)", given)
     # A launch hands over the address of every argument.
     lines = [f"define void @run_{i}(ptr %p) {{"]
     for n, kind in enumerate(kinds):
@@ -359,3 +392,47 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
     A.own._normal = (made,)
     for got, right in zip((A.N(x), A(x), A.H(y)), want, strict=True):
         assert float((got - right).norm() / right.norm()) < 3e-6
+
+
+@pytest.mark.parametrize("apart", [2, 3, 6])
+@pytest.mark.parametrize("way", ["there", "back"])
+def test_no_pass_only_scales(way, apart, tmp_path, monkeypatch):
+    """An encoding with a regular pattern is three passes over the arrays and its three
+    transforms: their scales and signs go into the sums and tables before them.  Places
+    that share a value of a short grid are one thread's, a few of them at a time."""
+    import mrlang as mr
+    from mrlang import _cost, _lattice, _runtime
+    from mrlang._apply import form
+
+    g = torch.Generator().manual_seed(1)
+    nz, ny, nx = 4, 24, 6
+    # Coils that fill a thread's group, and some left over.
+    maps = torch.randn(4 + apart % 4, nz, ny, nx, dtype=torch.complex64, generator=g)
+    mask = torch.zeros(nz, ny, 1)
+    for ky in range(0, ny, apart):
+        mask[ky // apart % 2 :: 2, ky] = 1
+    A = mr.Sense(maps, mask=mask)
+    A = A if way == "there" else A.H
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+
+    def centred(transform, x):
+        x = torch.fft.ifftshift(x, dim=(1, 2, 3))
+        return torch.fft.fftshift(transform(x, norm="ortho", dim=(1, 2, 3)), (1, 2, 3))
+
+    if way == "there":
+        want = mask * centred(torch.fft.fftn, maps * x)
+    else:
+        want = (maps.conj() * centred(torch.fft.ifftn, mask * x)).sum(0)
+    monkeypatch.setattr(_cost, "shortened", lambda *a, **k: True)
+    monkeypatch.setattr(_runtime, "has_kernel", lambda *a: (True, True))
+    short = _lattice.stand_in(A, torch.device("cpu"))
+    assert short is not A
+    _, given = form(short, device=torch.device("cpu"), dtype=torch.complex64)
+    lib, name = compiled(short, "", tmp_path)
+    got = torch.full(A.oshape, float("nan"), dtype=x.dtype)
+    call = getattr(lib, name)
+    call.restype = None
+    call(*(v for t in (x, *given, got) for v in descriptor(t)))
+    assert float((got - want).abs().max() / want.abs().max()) < 1e-5
+    launches = (ctypes.c_int * 8).in_dll(lib, "launches")
+    assert sum(launches) == 3 and ctypes.c_int.in_dll(lib, "transforms").value == 3

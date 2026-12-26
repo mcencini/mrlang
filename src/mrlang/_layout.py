@@ -126,13 +126,6 @@ def moved(prior, order: Sequence[int]):
     return None if make is None else make(tuple(order))
 
 
-#: Products from which a card copies the maps for them: one turns as many.
-CARD = 3
-# The copy of the maps may take one part in so many of what is free for speed.  On an
-# A40, 8 coils: FISTA 256^3 18.2 to 13.7 ms with 402 to 1682 MiB, ADMM 192^3 53.5 to
-# 39.0 ms with 298 to 784 MiB; a small card keeps the smaller peak.
-PART = 8
-
 #: Whether the coil maps are read as they lie; None: the rule in ``plan``.
 SCATTERED: bool | None = None
 
@@ -211,9 +204,9 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
     """``plan`` on a card: its kernel keeps a plane in the card's cache where the
     planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
     order every product turns the maps, a few places at a time (columns.cuh); a copy
-    of them in this order, made once, is taken where it is a small part (``PART``)
-    of the memory that may go for speed alone."""
-    if os.environ.get("MRLANG_TURNED") == "0" or applications < CARD:
+    of them in this order, made once, is taken where it is a small part of
+    the memory that may go for speed alone (``_cost.copied_on_card``)."""
+    if os.environ.get("MRLANG_TURNED") == "0":
         return None  # 0: never, for comparisons
     if not isinstance(normal, LinearOperator):
         return None
@@ -234,7 +227,8 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
         if G is not None and type(G) not in (Gradient, Strained):
             return None
     copy = found.maps.numel() * found.maps.element_size()
-    if PART * (copy + 2 * _cost.COMPLEX * b.numel()) > _stream.spare(b.device):
+    spare = _stream.spare(b.device)
+    if not _cost.copied_on_card(applications, copy, b.numel(), spare):
         return None
     made = found.normal()
     if not _runtime.line_kernel(made, b.device):
@@ -334,15 +328,16 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along the readout, without its
     transform there (runtime/cuda/lines/columns.cuh): a processor's kernel then
     takes a few places of the readout through all coils, and no coil's image is an
-    array; a card's holds one coil's volume.  With a temporal basis on a processor
-    alone.  None where it is not one, or that kernel is missing.  Maps kept as
-    k-space kernels are made in the kernel, a piece at a time.  Whole transforms are
+    array; a card's holds one coil's volume, of every coefficient of a temporal
+    basis.  None where it is not one, or that kernel is missing.  Maps kept as
+    k-space kernels are made in a processor's kernel, a piece at a time; on a card
+    they are made for the coils of a slab, beside it.  Whole transforms are
     a circulant whether they are centred or not: the weights move, no sign."""
     card = device.type == "cuda"
     if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
         return None
     found = _flat(normal)
-    if found is None or found.lead > 1 or (card and found.kernels is not None):
+    if found is None or found.lead > 1:
         return None
     lead = found.lead
     if found.order[0] != lead + 2 or found.corner is not None:
@@ -350,7 +345,9 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     C, w = normal._factors()[-1], found.between
     if not _cost.columned(C.oshape[0], C.ishape, card):
         return None
-    if card and (lead or not all(_runtime.transforms(n) for n in C.ishape[:2])):
+    if card and not all(_runtime.transforms(n) for n in C.ishape[lead : lead + 2]):
+        return None
+    if card and lead and C.ishape[0] > 8:  # MRLANG_COLUMNS_MOST
         return None
     w = torch.fft.ifftshift(w, dim=(-2, -1)) if found.centred else w
     w = w[..., None].contiguous()
@@ -360,7 +357,8 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     else:
         K = _Lines(w, C.oshape)
     scale = None
-    if found.kernels is not None:
+    beside = card and found.kernels is not None
+    if found.kernels is not None and not card:
         C, scale = _coils.Made(C), C.scale
     made = C.H @ F.H @ K @ F @ C
     if scale is not None:
@@ -368,7 +366,7 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         made = S @ made @ S
     if not _runtime.line_kernel(made, device):
         return None
-    made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
+    made._in_lines, made._whole = True, not beside  # no coil's volume: no slabs
     return made
 
 
@@ -463,6 +461,8 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
         return None
     inner = [_plain(f)[0] for f in factors[1:-1]]
     if any(getattr(f, "_live", None) is not None for f in (C, *inner)):
+        return None
+    if any(type(f) in (_Lines, _LineMix) for f in inner):  # a slab of `columns`
         return None
     if any(
         getattr(f, "pairs", 0) or getattr(f, "places", None) is not None for f in inner

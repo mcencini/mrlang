@@ -205,7 +205,8 @@ def _matrix(shape, rank, real, seed=5):
     "storage", [None, torch.bfloat16, "kernels"], ids=["full", "pairs", "kernels"]
 )
 @pytest.mark.parametrize("shape", SHAPES[:2])
-def test_with_a_basis(shape, storage, real, tmp_path):
+@pytest.mark.parametrize("way", WAYS)
+def test_with_a_basis(shape, storage, real, way, tmp_path):
     rank, maps = 3, cplx(3, 1, *shape)
     w = _matrix(shape, rank, real)
     if storage == "kernels":
@@ -216,7 +217,9 @@ def test_with_a_basis(shape, storage, real, tmp_path):
         C = mr.Coils(maps, (rank, *shape), storage=storage)
     F = FFT(C.oshape, axes=(2, 3), centred=False)
     A = C.H @ F.H @ _layout._LineMix(w[..., None], C.oshape) @ F @ C
-    made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if way != "processor" and storage is None and type(C) is Made:
+        pytest.skip("a card makes the maps of a coil beside its kernels")
+    made = _host_line_kernel(A, tmp_path, *WAYS[way])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
@@ -235,6 +238,10 @@ def test_with_a_basis(shape, storage, real, tmp_path):
     want = (maps.conj() * torch.fft.ifft2(k, dim=(2, 3))).sum(0)
 
     y = torch.full(x.shape, 7 + 0j)
+    if way != "processor" and shape[0] % 2:  # a length that a card leaves alone
+        assert fn(*_memref(x), *given, *_memref(y)) == 1
+        assert torch.equal(y, torch.full(x.shape, 7 + 0j))
+        return
     assert fn(*_memref(x), *given, *_memref(y)) == 0
     assert _rel(y, want) < 1e-6
     there, tune = cplx(rank, *shape, seed=6), fn.library.mrlang_lines_tune
@@ -245,6 +252,9 @@ def test_with_a_basis(shape, storage, real, tmp_path):
     finally:
         assert tune(KEEP, 0) == 1
     assert _rel(y, there + want) < 1e-6
+    if way != "processor":  # the next coil still reads the image
+        assert fn(*_memref(x), *given, *_memref(x)) == 1
+        return
     assert fn(*_memref(x), *given, *_memref(x)) == 0
     assert _rel(x, want) < 1e-6
 

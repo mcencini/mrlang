@@ -168,10 +168,10 @@ class Card:
         lib = card_on_host.library("potential.cuh", folder)
         ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
         for name, given in (
-            ("filter3", [ptr] * 6 + [f32, num]),
+            ("filter3", [ptr] * 7 + [f32, num]),
             ("weights3", [ptr] * 5 + [num]),
             ("bend_and_sum", [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num]),
-            ("turn_on", [ptr, ptr, ctypes.c_int64, ptr]),
+            ("turn_on", [ptr, ptr, ptr, ctypes.c_int64, ptr]),
         ):
             fn = getattr(lib, f"mrlang_cuda_{name}")
             fn.restype, fn.argtypes = ctypes.c_char_p, [*given, ptr]
@@ -195,6 +195,7 @@ def test_the_kernel_of_a_card(tmp_path, monkeypatch):
     want = recorded_whole(net, x, 0.03)
     card = Card(tmp_path)
     monkeypatch.setattr(_wcrr, "network_library", lambda kind: card)
+    monkeypatch.setattr(_wcrr, "_on_card", lambda device: True)
     for a, b in zip(net.both(x, 0.03), want, strict=True):
         assert rel(a, b) < ROUNDING
     assert rel(net.energy(x, 0.03), want[0]) < ROUNDING
@@ -212,6 +213,11 @@ def test_the_kernel_of_a_card(tmp_path, monkeypatch):
     way = torch.randn_like(x)
     want = second(net, x, sigma, way, exactly)
     assert rel(second(net, x, sigma, way), want) < ROUNDING
+    bend = net.bending(x.detach(), sigma)
+    for _ in range(2):  # the second time from what the first one noted
+        got = torch.zeros_like(x)
+        bend(way, got, 1.0)
+        assert rel(got, want) < ROUNDING
 
 
 def second(net, x, sigma, way, made=None):
@@ -246,6 +252,33 @@ def test_the_second_derivative_of_wcrr(device, sigma, together, compiled, monkey
     here = _Inside.apply(torch.ones(1, device=device, requires_grad=True), lambda: found.append(second(net, x, sigma, way)))  # fmt: skip # noqa: E501
     here.sum().backward()
     assert rel(found[0], want) < ROUNDING
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("noted", [0, 1, 3, 4])
+@pytest.mark.parametrize("together", [1, 5, 40])
+def test_a_solve_filters_its_image_once(device, noted, together, monkeypatch):
+    """Where the potential is curved is noted for as many orientations as there is
+    room for, and every step of the solve is the same as without."""
+    net = mr.nets.WCRR.pretrained().to(device)
+    monkeypatch.setattr(net, "planes", lambda *_: together)
+    x = torch.cat([noise(net, (1, 2, 17, 7, 6), s) for s in (0.03, 0.07)])
+    size = 4 * x[:, 0].numel()
+    room = _wcrr._PASSING + (0 if noted == 0 else 2 * noted * size + 1)
+    monkeypatch.setattr(_wcrr._memory, "spare", lambda device: room)
+    counts, run = [], _wcrr._Filters._kernel
+    monkeypatch.setattr(_wcrr._Filters, "_kernel", lambda self, i, *rest, **more: (counts.append(i), run(self, i, *rest, **more))[1])  # fmt: skip # noqa: E501
+    sigma = torch.tensor([0.03, 0.07])
+    bend, filtered = net.bending(x, sigma), []
+    for way in (torch.randn_like(x), torch.randn_like(x)):
+        want, got = torch.zeros_like(x), torch.zeros_like(x)
+        net.bending(x, sigma)(way, want, 1.0)  # a first step alone
+        counts.clear()
+        bend(way, got, 1.0)
+        assert torch.equal(got, want)
+        filtered.append(counts.count(2))
+    parts = filtered[0] // 8
+    assert filtered == [8 * parts, (8 - noted) * parts]
 
 
 class _Inside(torch.autograd.Function):
@@ -457,7 +490,7 @@ def test_few_planes_even_with_much_memory():
     assert net.planes(area) == 4 and net.planes(area, None, 1, True) == 23
     assert net.planes(area, None, 2, True) == 10
     assert net.planes(area, 100 << 20, 1, True) < 4
-    assert net.planes(432 * 496, None, 1, True) == net.planes(432 * 496) == 2
+    assert net.planes(432 * 496, None, 1, True) == 4 and net.planes(432 * 496) == 2
     # One orientation at a time leaves room for more than all of them do.
     assert net.planes(area, None, 4, True, 3) > net.planes(area, None, 4, True)
 

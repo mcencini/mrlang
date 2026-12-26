@@ -28,7 +28,7 @@ from ._apply import _run
 from ._between import Between
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
-from ._precond import Voxelwise, WithinVoxels
+from ._precond import Voxelwise, WithinVoxels, _Within
 from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
 
@@ -705,54 +705,27 @@ def _within(
             "mr.Voxelwise is for signals that are an amplitude times a real "
             "function of the tissue"
         )
+    if maps > _Within.MOST:
+        raise NotImplementedError(f"mr.Voxelwise is for at most {_Within.MOST} maps")
     # In the order of `WithinVoxels`.
     order = [m for m in (*range(real.count, maps), *range(real.count)) if m != smooth]
-    P, reals = len(order), sum(m < real.count for m in order)
-    one = torch.ones_like(real.scale)
-    z = one.new_zeros((maps + 1, *one.shape))
-    u = z.new_empty((P, *one.shape))
-    B = u.real.new_zeros((P * (P + 1) // 2, *one.shape))
-    pairs = [(i, j) for i in range(P) for j in range(i + 1)]
+    reals = sum(m < real.count for m in order)
     s = getattr(normal.s, "amplitude", normal.s)  # of `Halves`
-    between = Between(s, normal.w, one[None])
-
-    def seen(t: int, p: int, to: torch.Tensor) -> None:
-        """Image ``t`` for a change of one in ``p``, behind a coil of ones."""
-        z[p] = 1
-        between(t, False, z, to)
-        z[p] = 0
-
-    size = real.scale.abs()
-    energy = bend = 0.0
-    for t, density in enumerate(normal.density()):
-        seen(t, maps, u[0])  # the coil: the image itself
-        energy += density * float(u[0].abs().square().mean())
-        if smooth is not None:
-            seen(t, smooth, u[0])
-            bent = u[0].abs() * size if smooth < real.count else u[0].abs()
-            bend += density * float((bent.square() * rss).mean())
-        for c, p in zip(u, order, strict=True):
-            seen(t, p, c)
-        for at, (i, j) in enumerate(pairs):
-            B[at].addcmul_(u[i].real, u[j].real, value=density)
-    z = u = None  # their memory
-    phase = torch.sgn(real.scale)
-    phase[phase == 0] = 1
+    B = Between(s, normal.w, rss[None]).coupled(normal.density())
+    energy, bend = float(B[-1].mean()), 0.0  # of the images themselves
+    if smooth is not None:
+        bent = B[smooth * (smooth + 3) // 2].view_as(rss) * rss
+        if smooth < real.count:
+            bent *= real.scale.abs().square_()
+        bend = float(bent.mean())
     damping = precond.damping
     if damping is None:
         damping = 0.0 if smooth is None else 0.1
     rho, hold = precond.rho * energy, 0.0 if recorded else damping * energy
     shift = rho + hold
-    for b, (i, j) in zip(B, pairs, strict=True):
-        b.mul_(rss)
-        for k in (i, j):
-            if k >= P - reals:
-                b.mul_(size)
-        if i == j:
-            b += shift
     apart = {} if smooth is None else {smooth: bend + shift + ridge}
-    other = energy + shift + ridge
-    M = WithinVoxels(normal.ishape, B, order, reals, phase, other, apart)
+    how = energy + shift + ridge, apart, rss, shift
+    M = WithinVoxels(normal.ishape, B, order, reals, real.scale, *how)
     return M, rho, hold
 
 

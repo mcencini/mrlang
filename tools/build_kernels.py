@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _encodings, _lattice, _layout  # noqa: E402
+from mrlang import _apply, _encodings, _lattice, _layout  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
@@ -1036,6 +1036,9 @@ def main() -> None:
         for kind in kinds:
             build("kernels64", kind, forms, out, target)
         return
+    # Some operators are put together by the kernels there are.  Those installed may be
+    # none, or of an earlier version: here every form counts as one kernel.
+    _apply.kernels = lambda op, device: 1
     # The runtime first: on Windows the kernels link against its import library.
     for kind in kinds:
         build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)

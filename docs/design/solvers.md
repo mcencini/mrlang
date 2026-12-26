@@ -1121,6 +1121,27 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
+### What a system couples within a voxel
+
+`mr.Voxelwise` solves the steps with a prior by ADMM, preconditioned by a small matrix per
+voxel. Its matrices, their factors and their inverses are passes over the voxels
+(`runtime/series.h`, `Within`), and the inverse is a compiled step of the linear solve. 60
+images of 128^3, three maps, 4 threads, against the same in PyTorch before, which made an
+image for every map and image of the series:
+
+| | PyTorch | compiled |
+| --- | --- | --- |
+| the matrices and their factors, once a Newton step | 2.8 s, 212 MiB | 1.0 to 1.3 s, 83 MiB |
+| the preconditioner, once a product | 53 ms | 20 ms |
+
+What is preconditioned is the same to 4e-6.
+
+The loop over these Newton steps is still a few lines of Python (`IRGNMBlock._split`),
+unlike that with `fista`. ADMM and its linear solves run in C++. Around them are the
+model's derivative, which comes from PyTorch either way, two operators put together, and
+four passes over the unknowns. In C++ the loop would call back for the first two, and ADMM's
+arrays would have to be given back while the derivative is made, or the peak would rise.
+
 ### Shorter steps
 
 `search=True`, in `gauss_newton`, `irgnm` and `IRGNMBlock`, tries the full step first and

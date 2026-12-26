@@ -96,13 +96,20 @@ def coarse_to_fine(
     ``prior`` is of the maps alone and ``ridge`` the Tikhonov weight of the coils;
     maps have none under a prior.  ``encoding`` are options of ``DynamicNUFFT``, the
     rest settings of ``irgnm``, whose steps count on from grid to grid.  ``precond``
-    may be a list, one for each grid.
+    may be a list, one for each grid or a list for each of its steps.
 
     A Bloch T1 and T2 fit at 192^3 on an A40: ``(6,)`` 147 s, ``(5, 1)`` 44 s, equally
     far from the truth (within 0.4 points in every tissue), the same 5.0 GiB.  A T1 fit
-    by ``fista``: ``(4,)`` 202 s, ``(3, 1)`` 104 s, the same maps.  Not for
-    objects a few voxels of the smaller grid wide: at 64^3 a T2 of 200 ms in a small
-    ball came out 12 % high.
+    by ``fista``: ``(4,)`` 202 s, ``(3, 1)`` 104 s, the same maps.  Exactness is cheap
+    on the smaller grid, and only its last step needs it, after which one step of
+    little work ends the fit: with ::
+
+        rough, exact = mr.Voxelwise(iters=5), mr.Voxelwise(iters=20)
+        precond = [[rough] * 4 + [exact], mr.Voxelwise(iters=1, cg_iters=4)]
+
+    these take 40 and 37 s, with errors 9 to 25 % smaller than by ``mr.Voxelwise()``
+    alone.  Not for objects a few voxels of the smaller grid wide: at 64^3 a T2 of
+    200 ms in a small ball came out 12 % high.
     """
     steps, spatial = [int(v) for v in steps], tuple(G.ishape[1:])
     if not steps or min(steps) < 0:
@@ -134,11 +141,17 @@ def coarse_to_fine(
             pulls = [0.0] * G.maps + [float(ridge)] * here.pages
             how["ridge"] = torch.tensor(pulls).view(-1, *(1,) * len(spatial))
         F = w * (DynamicNUFFT(ks, here.oshape, **(encoding or {})) @ here)
-        if isinstance(how.get("precond"), list | tuple):
-            how["precond"] = how["precond"][k]
-        if part > 1 and isinstance(how.get("precond"), Voxelwise):
-            how["precond"] = copy.copy(how["precond"])
-            how["precond"].last = 0  # that is for the end of the fit
-        x = irgnm(F, ys, x, iters=iters, first=sum(steps[:k]), **how)
+        ways = how.pop("precond", None)
+        ways = ways[k] if isinstance(ways, list | tuple) else ways
+        # One for all steps on this grid, or one for each.
+        ways = ways if isinstance(ways, list | tuple) else [ways]
+        if len(ways) not in (1, iters):
+            raise ValueError(f"{len(ways)} preconditioners for {iters} steps")
+        for i, way in enumerate(ways):
+            if part > 1 and isinstance(way, Voxelwise):
+                way = copy.copy(way)
+                way.last = 0  # that is for the end of the fit
+            count, first = iters if len(ways) == 1 else 1, sum(steps[:k]) + i
+            x = irgnm(F, ys, x, iters=count, first=first, precond=way, **how)
         del F, ys, ks
     return x
