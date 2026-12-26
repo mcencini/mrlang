@@ -10,7 +10,7 @@
  * them the first axis, there and back, with the middle (`turn`).  Between the trips
  * frequency j of part r lies in row j + W r, so that every trip writes what it read.
  *
- * The same trick as in nufft_trips.cuh.  A40, 8 coils, by five passes and by three, ms:
+ * The same trick as in grid.cuh.  A40, 8 coils, by five passes and by three, ms:
  * 128^3 3.59, 2.76; 160^3 6.96, 5.96; 192^3 12.9, 9.8; 240^3 23.2, 21.4; 256^3 27.0, 23.2;
  * 192 x 256^2 20.4, 17.3; 128 x 256^2 13.7, 11.1; the eight frequency sets of a radial scan at 192^3 105.9, 78.2.
  * The volume between the trips is the same one, and so is the memory. */

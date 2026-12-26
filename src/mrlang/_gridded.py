@@ -12,6 +12,7 @@ import torch
 
 from ._linop import (
     FFT,
+    Coils,
     Emitter,
     LinearOperator,
     Multiply,
@@ -137,9 +138,6 @@ class Gridded(LinearOperator):
     _into = True  # writes where it is told to
     _adds = True  # or adds to what is there
 
-    #: False: ``_SenseNUFFT`` in its place, for comparisons.
-    ON = True
-
     def __init__(self, nufft, parts: list[LinearOperator], both: bool) -> None:
         """``parts``: what it is the product of, in order of application, ``nufft`` one
         of them (with ``both`` the first of the two)."""
@@ -185,26 +183,8 @@ class Gridded(LinearOperator):
                 whole += reversed(core)
         return product(whole[::-1])
 
-    def _ready(self):
-        """The kernel, and its arguments but for the arrays of a call."""
-        if self.kernel is None:
-            from ._apply import Step
-            from ._linop import form
-            from ._runtime import gridded_kernel
-
-            op = self._whole()
-            weights = form(op, device=self.nufft.traj.device)[1]
-            held: list = []
-            words, at = Step(op, None, weights).words(self.nufft.traj.device, held)
-            self.kernel = gridded_kernel(op), list(words), at, (weights, held)
-        return self.kernel
-
     def _apply_native(self, x: torch.Tensor, into=None, add=False) -> torch.Tensor:
         """``add``: to what ``into`` holds, which must then be fit to take it."""
-        import contextlib
-
-        from ._runtime import adding
-
         n = self.nufft
         if x.device != n.traj.device:
             raise ValueError(
@@ -218,18 +198,67 @@ class Gridded(LinearOperator):
             raise ValueError("coils can only be added to complex64 without gaps")
         else:
             out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
-        x = x.resolve_conj().contiguous()
         n._take_turn()
-        kernel, words, at, _ = self._ready()
+        if self.kernel is None:
+            self.kernel = _Kernel(self._whole(), n.traj.device)
+        self.kernel(n._points, x.resolve_conj().contiguous(), out, add, self.both)
+        return out
+
+
+class _Kernel:
+    """The kernel of a product, and its arguments but for the arrays of a call."""
+
+    def __init__(self, op: LinearOperator, device: torch.device) -> None:
+        from ._apply import Step
+        from ._linop import form
+        from ._runtime import gridded_kernel
+
+        weights = form(op, device=device)[1]
+        held: list = []
+        words, self.at = Step(op, None, weights).words(device, held)
+        self.op, self.run, self.words = op, gridded_kernel(op), list(words)
+        self.kept = weights, held
+
+    def __call__(self, points, x, out, add=False, both=False) -> None:
+        import contextlib
+
+        from ._runtime import adding
+
+        words, at = self.words, self.at
         words[0] = words[1] = x.data_ptr()
         words[at] = words[at + 1] = out.data_ptr()
         with torch.cuda.device(x.device):
-            told = n._points.between(self.both)
-            also = adding(x.device) if add else contextlib.nullcontext()
-            with also:
-                if told is None or not kernel(told[0], *words):
-                    raise RuntimeError(f"no card kernel took {self!r}")
-        return out
+            told = points.between(both)
+            with adding(x.device) if add else contextlib.nullcontext():
+                if told is None or not self.run or not self.run(told[0], *words):
+                    raise RuntimeError(f"no card kernel took {self.op!r}")
+
+
+def once(
+    points,
+    adjoint,
+    coils,
+    image,
+    samples,
+    maps=None,
+    weights=None,
+    scale=1.0,
+    add=False,
+) -> None:
+    """The transforms of the first images, one a coil of ``samples``, or with ``maps``
+    of one image times each, or their adjoint: a derivative's, with its own arrays."""
+    spatial, count = points.given[1], points.count
+    fine, kernel = points.grid()
+    lines = correction([k.to(points.device) for k in kernel], spatial, fine, scale)
+    if weights is not None:
+        weights = weights.resolve_conj().reshape(-1)
+    whole = transform((coils,), spatial, fine, lines, count, weights)
+    if maps is not None:
+        whole.append(Coils(maps, spatial))
+    if adjoint:
+        whole = [f.H for f in reversed(whole)]
+    x, out = (samples, image) if adjoint else (image, samples)
+    _Kernel(product(whole), points.device)(points, x, out, add)
 
 
 def joined(order: list[LinearOperator], device: torch.device) -> list[LinearOperator]:
@@ -237,7 +266,7 @@ def joined(order: list[LinearOperator], device: torch.device) -> list[LinearOper
     adjoint behind it if there is one, and the weights around them as one step."""
     from ._nufft import NUFFT
 
-    if device.type != "cuda" or not Gridded.ON:
+    if device.type != "cuda":
         return order
     out: list[LinearOperator] = []
     rest = list(order)
@@ -292,7 +321,7 @@ def whole(op: LinearOperator, device: torch.device) -> LinearOperator | None:
     from ._nufft import NUFFT
 
     given = [f.op if isinstance(f, _Adjoint) else f for f in op._factors()]
-    if device.type != "cuda" or not Gridded.ON or NUFFT not in map(type, given):
+    if device.type != "cuda" or NUFFT not in map(type, given):
         return None
     factors, made_of = [], {}
     for f, C in zip(op._factors(), given, strict=True):
@@ -300,11 +329,10 @@ def whole(op: LinearOperator, device: torch.device) -> LinearOperator | None:
             factors.append(f)
             continue
         if id(C) not in made_of:  # there and back one operand, as in the kernels
-            on = CoilKernels(C.kernels.to(device), C.ishape, C.oversampling)
-            scale = C._scale_on(device)
+            on = C.on(device)
             made_of[id(C)] = [Made(on)]
-            if scale is not None:
-                made_of[id(C)].append(Diagonal(scale, C.ishape))
+            if on.scale is not None:
+                made_of[id(C)].append(Diagonal(on.scale, C.ishape))
         here = made_of[id(C)]
         factors += [g.H for g in here[::-1]] if isinstance(f, _Adjoint) else here
     steps = joined(factors[::-1], device)
