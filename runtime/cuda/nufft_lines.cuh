@@ -6,10 +6,10 @@
 //   adjoint   the same back, adding conj(maps) * scale / kernel into the image
 //
 // cuFFT with callbacks (nufft_fine.cuh) moves the whole grid in every pass, although
-// the image fills 0.8 of an edge at an upsampling of 1.25, and works in a second array
-// of the grid's size: 250 MiB at 320^3.  These need none.  A40, one coil, ms, cuFFT and
-// these: 256^3 on 320^3 forward 3.02 and 2.54, adjoint 3.28 and 2.82, 192^3 on 240^3
-// 1.31 and 1.12, 1.36 and 1.28.
+// the image fills 0.8 of an edge at an upsampling of 1.25 and half of it at 2.  It works
+// in place too, so the peak is the same.  A40, one coil, ms, cuFFT and these: 256^3 on
+// 320^3 forward 3.02 and 2.54, adjoint 3.28 and 2.82, 192^3 on 240^3 1.31 and 1.12,
+// 1.36 and 1.28.  Whole products: 2 to 8 % less at 1.25, 20 to 29 % at 2.
 #pragma once
 
 #include <map>
