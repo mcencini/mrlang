@@ -307,6 +307,11 @@ Tried and gone: packed entries; strips made into squares (0.141, 1.32 and 4.14);
 (2.64 at 496: 97 registers, two blocks a processor for three); two or four elements read at once while a tile is
 copied (up to 40 % slower). Copying without a branch at the matrix's end gained 5 to 12 %.
 
+At 496 by halves, copying the tiles takes about 0.65 ms of the 1.08 and the products 0.34, one after the other. Reading
+the next tile into registers while one is multiplied gained 0 to 9 % (1.055 / 1.235), with 200 registers for 118 and a
+second way through the kernel, and is not used; nor is an order of blocks in which all sums of the same lines run side
+by side (5 % faster to 5 % slower).
+
 An early packed kernel took 13.24 ms at 496: it got the places of the entries in their vector as arguments, not as
 constants, and sent every entry through its stack. `compiler/test/test_device_access.py` looks for a stack, and
 `compiler/test/test_card_matrix_on_host.py` runs the card's code on the processor, a thread for a thread.
@@ -492,14 +497,23 @@ product itself is 3.5, 2.2 and 0.18 ms; what led was new host memory for every i
 images back through two page-locked arrays in turn, one filled while the other is written. It also brings the next
 frame while the card computes, where that takes no more than a 32nd of the free memory (one frame more on the card):
 
-| | on the grid, before | lines alone, before | lines alone, now |
-|---|---|---|---|
-| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 38.4 / 111 | 14.6 / 170 |
-| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 15.7 / 64 | 9.2 / 102 |
-| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 1.82 / 4 | 0.97 / 5 |
+| | grid, before | grid, now | lines alone, before | lines alone, now |
+|---|---|---|---|---|
+| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 9.4 / 131 | 38.4 / 111 | 8.0 / 111 |
+| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 6.6 / 78 | 15.7 / 64 | 4.8 / 64 |
+| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 0.90 / 21 | 1.82 / 4 | 0.68 / 24 |
 
-On the grid, 32 x 432 x 496 now takes 81.0 / 1361, of which bringing 628 MiB is 61. The calibration takes 132, 81 and
-130 ms on the card, once a series, more than half of it the kernels taken into the maps.
+Frames on the full grid go to the card as their acquired lines (`_lattice.from_lines`): 628 MiB took 61 ms to bring,
+the lines are an eighth of it. Frames up to 128 MiB are copied by a thread to page-locked arrays, from which the card
+reads (lines alone, 32 x 432 x 496: 14.2 to 9.3 ms).
+Frames below 8 MiB go to the card and back several at a time, up to 8 (slice GRAPPA, median of five runs in turns, one
+at a time and now: grid 1.37 and 0.90 ms, 5 and 21 MiB; lines alone 1.09 and 0.68, 5 and 24; runs differ by up to
+40 % from the median). The volumes are one run each.
+The calibration takes 132, 81 and 130 ms on the card, once a series, more than half of it the kernels taken into the
+maps.
+
+From a file, only the pieces with acquired lines are kept: on 4 cores a frame on the grid of 32 x 432 x 496 needs 271
+MiB beside the input for 1360 before, one of 40 x 270 x 310 136 for 639, in about the same time.
 
 The calibration is done once a series. Its normal matrix is Hermitian: half of it is
 computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at

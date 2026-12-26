@@ -42,11 +42,12 @@ _PIECE = 4 << 20
 _WHOLE = 16 << 20
 
 #: Frames in memory up to this size are copied to a page-locked array by the reader,
-#: from which a card reads them: 59 MiB, 14.2 ms a frame of GRAPPA without and 9.6 with.
+#: from which a card reads them: 59 MiB, 14.2 ms a frame of GRAPPA without and 9.3 with.
 _LOCKED = 128 << 20
 
 #: Small frames go to a card and back several at a time, up to this much of them, where
-#: an operator makes the images: what a step costs beside its work is 0.8 ms.
+#: an operator makes the images.  Slice GRAPPA of 1.5 MiB a frame on an A40: 1.09 ms a
+#: frame one at a time, 0.86 in groups of 4 MiB, 0.68 in groups of 8.
 _GROUP = 8 << 20
 
 #: Images solved for together at most.  Bringing the maps is a fifth of a short
