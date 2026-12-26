@@ -94,12 +94,23 @@ def _user() -> str:
     return str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
 
 
+def _parts(unit: pathlib.Path, wanted: bool) -> list[pathlib.Path]:
+    if not wanted:
+        return [unit]
+    files = []
+    for k in range(int(re.search(r"/\* parts: (\d+) \*/", unit.read_text())[1])):
+        files.append(unit.with_suffix(f".{k}.cu"))
+        files[-1].write_text(f'#define MRLANG_PART {k}\n#include "{unit.name}"\n')
+    return files
+
+
 def lines(
-    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False
+    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False, parts=False
 ) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
     the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
-    with clang, every load and store of the card's memory added up (count.cpp)."""
+    with clang, every load and store of the card's memory added up (count.cpp).
+    ``parts``: the units compiled in parts, as tools/build_lines.py does."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
     shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
@@ -122,7 +133,7 @@ def lines(
         folder / "blocks.cu",
         folder / "fold.cu",
         folder / "wavelet.cu",
-        *(folder / u.name for u in units),
+        *(part for u in units for part in _parts(folder / u.name, parts)),
     ]
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
     how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
