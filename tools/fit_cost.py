@@ -75,7 +75,8 @@ def told(r: dict, m) -> float:
     """Predicted seconds for a record."""
     if r["variant"] not in SCHEDULES:
         q, k = _kept_passes(json.dumps(r, sort_keys=True))
-        return k * _choices.seconds(q, m)
+        begun = _choices.seconds([], m, not r["variant"].startswith("plain"))
+        return k * _choices.seconds(q, m) + begun
     name = "lines" if r["variant"] == "units" else r["variant"]
     wanted = name, r.get("splits", 0)
     found = [s for s in schedules(r, m) if (s.name, s.splits) == wanted]

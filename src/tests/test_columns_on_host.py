@@ -298,5 +298,9 @@ def test_a_large_volume_takes_it_and_agrees(shape, monkeypatch):
 def test_what_is_worth_it():
     assert _cost.columned(12, (32, 432, 496)) and _cost.columned(8, (192, 192, 192))
     assert not _cost.columned(8, (40, 64, 64)) and not _cost.columned(1, (64, 64, 64))
+    # A card takes it for smaller ones, but not for one coil's volume.
+    assert _cost.columned(4, (160, 384, 64), True)
+    assert not _cost.columned(4, (160, 384, 64))
+    assert not _cost.columned(1, (224, 144, 160), True)
     assert _cost.made_inside(8, (16, 216, 248))
     assert not _cost.made_inside(8, (32, 96, 96))

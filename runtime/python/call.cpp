@@ -524,7 +524,7 @@ PyMethodDef functions[] = {
     answers<mrlang::pieces::cuts>("cuts", "cuts(between, kernels): where a product is cut into "
                                           "pieces that have a kernel"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
-    answers<mrlang::cost::columned>("columned", "columned(coils, image): whether a few places of the "
+    answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
                                                 "readout go through all coils"),
     answers<mrlang::cost::made_inside>("made_inside",
                                        "made_inside(coils, image): whether maps of k-space "
@@ -596,7 +596,7 @@ PyMethodDef functions[] = {
                                         "where none may be measured"),
     answers<machines::near>("near", "near(seconds, runs): the ways worth a trial"),
     answers<machines::taken>("taken", "taken(seconds, held): the way that runs"),
-    python<card_seconds>("card_seconds", "card_seconds(passes, machine)"),
+    python<card_seconds>("card_seconds", "card_seconds(passes, machine, generated)"),
     python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
     python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),
     answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
