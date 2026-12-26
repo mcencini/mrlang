@@ -236,8 +236,12 @@ struct Cut {
     // arrays of the size of six images, in fours, which a thread takes at once
     // (ShareReads.cpp).  A40, 32 x 432 x 496, one line in 8, samples to image by 12, 3
     // and 1 calls of the 12 coils: 8.0 ms and 1730 MiB, 4.4 and 1790, 3.5 and 1892.
-    if (of.card && !of.gridding && (summed || !sliced) && held() > 0) {
-      const int64_t some = 6 * entries(summed ? core.back().out : core.front().in) / held();
+    // Not where an entry holds half an image or more, its map made from a kernel
+    // included: 256^3, 6 coils, rank 4 on the grid, 1024 MiB instead of 525 and no faster.
+    const int64_t image = entries(summed ? core.back().out : core.front().in);
+    if (of.card && !of.gridding && (summed || !sliced) && held() > 0 &&
+        2 * (COMPLEX * held() + of.made) <= COMPLEX * image) {
+      const int64_t some = 6 * image / held();
       small = std::max(small, some < 4 ? some : some / 4 * 4);
     }
     const int64_t most = of.card && per * count > of.whole ? std::min(count, small) : count;
