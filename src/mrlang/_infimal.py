@@ -4,16 +4,66 @@ conjugate gradients look for both)."""
 
 from __future__ import annotations
 
+import ctypes
 import math
 from collections.abc import Sequence
 
 import torch
 
 from ._field import Strained
-from ._linop import Gradient, LinearOperator
+from ._linop import FFT, Gradient, LinearOperator
+from ._runtime import solver_library
 
 #: Entries of a spectrum that are worked out at a time, at least.
 _ENTRIES = 1 << 20
+
+
+KINDS = "a b / (a + b)", "a / (a + b)", "1 / (a + b)"
+
+
+class _Problem(ctypes.Structure):
+    """``Symbol`` in runtime/common/symbol.h."""
+
+    AXES = 8
+
+    _fields_ = [
+        ("tables", ctypes.c_void_p),
+        ("shape", ctypes.c_int64 * AXES),
+        ("size", ctypes.c_int64),
+        ("a", ctypes.c_double),
+        ("b", ctypes.c_double),
+        *[(n, ctypes.c_int32) for n in ("rank", "kind", "threads")],
+    ]
+
+
+def _runs(shape: Sequence[int], axes: Sequence[int]) -> tuple[list[int], list]:
+    """``shape`` without the axes of one entry, those that are not transformed as
+    one where they lie together; and the transforms of neighbouring ``axes``, a shape
+    and its axes for each, as there are kernels for."""
+    sizes, used = [], []
+    for k, n in enumerate(shape):
+        if n == 1:
+            continue
+        if k not in axes and used and not used[-1]:
+            sizes[-1] *= n
+        else:
+            sizes.append(n)
+            used.append(k in axes)
+    runs, at = [], 0
+    while at < len(sizes):
+        if not used[at]:
+            at += 1
+            continue
+        end, most = at + 1, 3
+        while end < len(sizes) and used[end] and end - at < most:
+            end += 1
+        if at and end < len(sizes) and end - at == most:
+            end -= 1
+        before, behind = math.prod(sizes[:at]), math.prod(sizes[end:])
+        each = [before] * (at > 0) + sizes[at:end] + [behind] * (end < len(sizes))
+        runs.append((each, tuple(range(at > 0, (at > 0) + end - at))))
+        at = end
+    return sizes or [1], runs
 
 
 class _Symbol(LinearOperator):
@@ -42,6 +92,54 @@ class _Symbol(LinearOperator):
 
     def _name(self) -> str:
         return f"F.H {self.kind} F"
+
+    def _as_steps(self, program, x: int, y: int) -> None:
+        """In C++: the transforms, between ``y`` and one array more, and what lies
+        between them where that is."""
+        pool, (sizes, runs) = program.pool, _runs(self.ishape, self.axes)
+        problem, tables = self._problem(sizes, pool.device)
+        run = getattr(
+            solver_library(pool.device.type), f"mrlang_{pool.device.type}_symbol"
+        )
+        words = [0, 0, 0, 0, ctypes.addressof(problem)]
+        if pool.device.type == "cuda":
+            words.append(torch.cuda.current_stream(pool.device).cuda_stream)
+        room = pool.temporary(self.ishape) if runs else y
+        steps = [FFT(*r, centred=False) for r in runs]
+        at = x
+        for i, step in enumerate([*steps, *(s.H for s in reversed(steps))]):
+            if i == len(runs):
+                self._between(program, run, words, at, at, (problem, tables))
+            to = y if at == room else room
+            program._add(step, at, to)
+            at = to
+        if not runs:
+            self._between(program, run, words, x, y, (problem, tables))
+        elif room != y:
+            pool.free.append(room)
+
+    @staticmethod
+    def _between(program, run, words, x, y, keep) -> None:
+        run = ctypes.cast(run, ctypes.c_void_p)
+        program.call(run, words, 2, x, y, keep=keep)
+
+    def _problem(self, sizes: list[int], device) -> tuple[_Problem, torch.Tensor]:
+        if len(sizes) > _Problem.AXES:
+            raise ValueError(f"infimal convolution takes {_Problem.AXES} axes at most")
+        left, tables = [k for k, n in enumerate(self.ishape) if n > 1], []
+        ones, scales = zip(*self._scales, strict=True)
+        for n in sizes:
+            k = left.pop(0) if left else 0  # none: one entry in all
+            size = self.ishape[k] if self.ishape else 1
+            while size < n:  # several that are not transformed
+                size *= self.ishape[left.pop(0)]
+            f = torch.arange(n, dtype=torch.float64).mul_(math.pi / n).sin_().square_()
+            tables += [4.0 * squares[k] * f for squares in scales]
+        tables = torch.cat(tables).to(device, torch.float32)
+        problem = _Problem(tables.data_ptr(), size=tables.numel(), a=ones[0], b=ones[1])
+        problem.shape[: len(sizes)], problem.rank = sizes, len(sizes)
+        problem.kind, problem.threads = KINDS.index(self.kind), torch.get_num_threads()
+        return problem, tables
 
     def _tables(self, x: torch.Tensor) -> list:
         """The eigenvalues of both along every axis, to be added up."""

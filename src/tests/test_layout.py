@@ -441,3 +441,17 @@ def test_a_basis_on_a_card_leaves_out_the_transform_along_the_readout(
     x = torch.randn(image, dtype=torch.complex64, generator=g)
     want = N(x)
     assert (made(x) - want).norm() < 1e-6 * want.norm()
+
+
+def test_what_a_solve_found_of_the_encoding_is_kept_until_a_weight_changes():
+    E, b = _problem()
+    N = E.N
+    found = _layout._flat(N)
+    assert found is not None and _layout._flat(N).between is found.between
+    before = mr.cg(N, b, iters=5, lam=0.1)
+    N._factors()[-1].weights.mul_(0.5)  # the maps
+    assert _layout._flat(N) is not found
+    again = mr.cg(N, b, iters=5, lam=0.1)
+    fresh = mr.cg(lambda x: N(x), b, iters=5, lam=0.1)
+    assert float((before - again).norm()) > 1e-2 * float(again.norm())
+    assert float((again - fresh).norm()) < 1e-5 * float(again.norm())

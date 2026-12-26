@@ -20,6 +20,7 @@
 #include "../layers.h"
 #include "../smooth.h"
 #include "../varpro.h"
+#include "../common/symbol.h"
 #include "lines/turned.cuh"
 
 using namespace mrlang_solvers;
@@ -651,6 +652,33 @@ EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol,
                                void *stream) {
   Cuda v(scalars, stream);
   return checked(int64_t(mix(v, *m, now, before, tol)));
+}
+
+template <int KIND>
+__global__ void k_symbol(Symbol<real> s, int64_t count, const cx *in, cx *out) {
+  const int64_t n = s.shape[s.rank - 1];
+  EACH(i, count) {
+    real a, b;
+    const int64_t row = i / n, j = i - row * n;
+    const real *t = s.row(row, a, b);
+    const real d = Symbol<real>::template of<KIND>(a + t[j], b + t[n + j]);
+    const cx x = in[i];
+    out[i] = {d * x.x, d * x.y};
+  }
+}
+
+/// out = d in, for a `Symbol` d.  Called as a kernel is.
+EXPORT int64_t mrlang_cuda_symbol(const cx *in, const cx *, cx *out, cx *, const Symbol<real> *s,
+                                  void *queue) {
+  int64_t count = 1;
+  for (int k = 0; k < s->rank; ++k)
+    count *= s->shape[k];
+  of_kind(*s, [&](auto kind) {
+    k_symbol<decltype(kind)::value>
+        <<<dim3(unsigned(grid(count))), WIDTH, 0, static_cast<cudaStream_t>(queue)>>>(*s, count, in,
+                                                                                      out);
+  });
+  return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
 
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }

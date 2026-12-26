@@ -1094,6 +1094,12 @@ On a processor the image of `mr.admm` now lies in the order that suits the produ
 with other priors (`_layout.plan`): 3 x 384^2, 8 coils, 40 % of the points, one core, 20
 products: 1.8 to 1.0 s, 47 to 50 MiB.
 
+The Fourier step runs in the loop: the compiled transforms, along up to three neighbouring
+axes at a time, and between them one pass that works out the number of every entry
+(`runtime/common/symbol.h`). 32^2, four coils, one core: 126 us an iteration of ADMM for
+1160 to 1960 when each step came back to PyTorch, and 2.6 ms for the start of a solve
+instead of 6.7 and more.
+
 ## Gauss-Newton
 
 `gauss_newton` and `irgnm` are one loop in `runtime/solvers.h`. With damping it refuses

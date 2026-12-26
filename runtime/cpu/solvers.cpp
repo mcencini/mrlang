@@ -9,6 +9,7 @@
 #endif
 
 #include "../adam.h"
+#include "../common/symbol.h"
 #include "../layers.h"
 #include "../lbfgs.h"
 #include "../smooth.h"
@@ -1245,6 +1246,30 @@ EXPORT int64_t mrlang_cpu_varpro_along(mrlang_varpro::Implicit *f, int back, int
 EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
   Cpu v{threads};
   return mix(v, *m, now, before, tol);
+}
+
+/// out = d in, for a `Symbol` d.  Called as a kernel is.
+EXPORT int64_t mrlang_cpu_symbol(const cx *in, const cx *, cx *out, cx *, const Symbol<real> *q) {
+  const Symbol<real> s = *q;
+  int64_t rows = 1;
+  for (int k = 0; k + 1 < s.rank; ++k)
+    rows *= s.shape[k];
+  const int64_t n = s.shape[s.rank - 1];
+  of_kind(s, [&](auto kind) {
+#pragma omp parallel for num_threads(s.threads) schedule(static) if (rows * n > PART)
+    for (int64_t i = 0; i < rows; ++i) {
+      real a, b;
+      const real *t = s.row(i, a, b);
+      const real *x = reinterpret_cast<const real *>(in + i * n);
+      real *y = reinterpret_cast<real *>(out + i * n);
+#pragma omp simd
+      for (int64_t j = 0; j < n; ++j) {
+        const real d = Symbol<real>::template of<decltype(kind)::value>(a + t[j], b + t[n + j]);
+        y[2 * j] = d * x[2 * j], y[2 * j + 1] = d * x[2 * j + 1];
+      }
+    }
+  });
+  return 0;
 }
 
 /// See `Solves`: of linear systems, then of smooth energies.  Asking clears them.

@@ -18,6 +18,7 @@ readout after the other for the same reason.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import math
 import os
@@ -535,11 +536,38 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     ``Flat``; None where it is not one.  The transform may be zero-filled along
     the other axes, and leave out the first: a stack of stars.  The rule is
     VolumeIntoPlanes in NormalRules.cpp.  ``axes``: those of the volume that
-    will do, the first of them first."""
+    will do, the first of them first.  Kept with the operator until a weight is
+    written into, as every solve asks several times."""
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
         return found if found.order[0] - found.lead in axes else None
-    factors = normal._factors()
+    factors, key = normal._factors(), ("flat", *axes)
+    seen = _written(factors)
+    kept = None if seen is None else normal._kept.get(key)
+    if kept is None or kept[0] != seen:
+        kept = seen, _flattened(factors, axes)
+        if seen is not None:
+            normal._kept[key] = kept
+    return copy.copy(kept[1])  # who has it adds arrays of its own
+
+
+def _written(factors) -> tuple | None:
+    """How often each of the weights has been written into; None where nobody counts."""
+    out = []
+    for f in factors:
+        g, _ = _plain(f)
+        if getattr(g, "_refilled", False):
+            return None
+        spread = g.__dict__.get("_spread")  # which nobody needs in full here
+        w = g.__dict__.get("weights", getattr(spread, "compact", None))
+        if isinstance(w, torch.Tensor):
+            if w.is_inference():
+                return None
+            out.append(w._version)
+    return tuple(out)
+
+
+def _flattened(factors, axes: Sequence[int]):
     C = factors[-1]
     kernels = type(C) is _coils.CoilKernels
     if len(factors) < 5 or not (kernels or type(C) is Coils):
