@@ -169,9 +169,10 @@ def plan(
     # conjugate gradients at 32 x 432 x 496, 40 x 270 x 310 and 4 x 240 x 240, ms and
     # MiB by places: 68, 262; 40, 230; 9.1, 31.  Whole, and with samples on ramps
     # besides: 55, 209; 33, 103; 3.6, 7.
-    here = device.type == "cuda" and b.device == device == flat.maps.device
-    if here and asked is None and _layout.folded(normal, device):
-        return None
+    if asked is None and device.type == "cuda":
+        here = b.device == device == flat.maps.device
+        if here and _layout.folded(normal, device):
+            return None
     # Along another axis where the products are faster so and nothing looks across it.
     flats = [f for f in (_layout.places(inner, device), flat) if f is not None]
     card, found = device.type == "cuda", None
