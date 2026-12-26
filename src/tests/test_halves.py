@@ -1,0 +1,212 @@
+"""The splits of total variation in half precision (runtime/common/halves.h): less
+memory for ADMM, and the same image to a ten thousandth."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _native, _stream, _tape
+from test_generalized_variation import problem
+from test_one_array import cards  # noqa: F401
+
+P = mr.priors
+AXES = (0, 1, 2)
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+LITTLE = 4e-4  # these images are noise, and the weights remove most of it
+PRIORS = {
+    "tv": lambda w: P.TotalVariation(AXES, 0.1 * w),
+    "a direction alone": lambda w: P.TotalVariation(AXES, 0.1 * w, isotropic=False),
+    "tgv": lambda w: P.TotalGeneralizedVariation(AXES, 0.1 * w),
+    "tv and l1": lambda w: [P.TotalVariation(AXES, 0.1 * w), P.L1(0.05 * w)],
+}
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+@pytest.fixture
+def solve(monkeypatch):
+    """The image, and how many images the loop holds."""
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    held, own = [], _native._launch
+
+    def launch(name, pool, *rest):
+        if name == "admm":
+            arrays = {t.untyped_storage().data_ptr(): t for t in pool.buffers}
+            held.append(sum(t.untyped_storage().nbytes() for t in arrays.values()))
+        return own(name, pool, *rest)
+
+    monkeypatch.setattr(_native, "_launch", launch)
+
+    def run(name, halves, scale=1.0, **how):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        normal, b = problem((18, 12, 14))
+        given = {"iters": 60, "cg_drop": 0} | how
+        with torch.no_grad():
+            x = mr.admm(normal, scale * b, PRIORS[name](scale), **given)
+        return x, held[-1] / (8 * b.numel())
+
+    return run
+
+
+@pytest.mark.parametrize("name", list(PRIORS))
+def test_halves_change_little_and_save_memory(name, solve):
+    want, more = solve(name, False)
+    got, less = solve(name, True)
+    assert 0 < rel(got, want) < LITTLE
+    assert more - less == pytest.approx(4.5 if name == "tgv" else 1.5, abs=0.01)
+
+
+def test_no_halves_where_digits_are_asked_for(solve):
+    many = solve("tv", True, iters=_native.ROUGH + 1)
+    assert torch.equal(many[0], solve("tv", False, iters=_native.ROUGH + 1)[0])
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1e9])
+def test_halves_know_no_unit(scale, solve):
+    want = solve("tgv", False, scale)[0]
+    assert rel(solve("tgv", True, scale)[0], want) < LITTLE
+
+
+@pytest.mark.parametrize(
+    "how", [{"rho": [0.5, 0.3, 0.2]}, {"hogwild": True, "iters": 30}, {"x0": 0.7}]
+)
+def test_halves_with_other_settings(how, solve):
+    if "x0" in how:
+        how = {"x0": how["x0"] * problem((18, 12, 14))[1]}
+    want = solve("tgv", False, **how)[0]
+    assert rel(solve("tgv", True, **how)[0], want) < LITTLE
+
+
+def test_halves_where_nothing_is_differentiated(solve):
+    """Gradients enabled, but nobody can ask for one: the same as without."""
+    normal, b = problem((18, 12, 14))
+    want, held = solve("tv", True)
+    x = mr.admm(normal, b, PRIORS["tv"](1.0), iters=60, cg_drop=0)
+    assert torch.equal(x, want)
+    prior = P.TotalVariation(AXES, torch.tensor(0.1, requires_grad=True))
+    y = mr.admm(normal, b, prior, iters=60, cg_drop=0)
+    assert y.requires_grad and 0 < rel(y.detach(), want) < LITTLE
+
+
+def test_halves_on_a_card(cards, monkeypatch, solve):  # noqa: F811
+    """The card's code, built for the CPU."""
+    if cards is None:
+        pytest.skip("no g++ or no C++ sources")
+    shape = (5, 4, 6)
+    b, d = problem(shape)[1], torch.rand(shape) + 0.2
+
+    def run(halves):
+        monkeypatch.setenv("MRLANG_HALVES", str(halves))
+        with torch.no_grad():
+            return mr.admm(lambda v: d * v, b, PRIORS["tgv"](1.0), iters=5, cg_iters=3)
+
+    want = run(1)
+    monkeypatch.setattr(_native, "solver_library", lambda _, wide=False: cards[wide])
+    assert rel(run(1), want) < LITTLE
+    assert 0 < rel(run(1), run(0)) < LITTLE
+
+
+BLOCKS = {
+    "ista": lambda: mr.ISTBlock(P.L1(0.1), step=0.3),
+    "tv": lambda: mr.ADMMBlock(P.TotalVariation(AXES, 0.1), cg_iters=4),
+    "tgv": lambda: mr.ADMMBlock(P.TotalGeneralizedVariation(AXES, 0.1), cg_iters=4),
+    "tv by pridu": lambda: mr.PRIDUBlock(
+        P.TotalVariation(AXES, 0.1), eigen=False, step=0.1
+    ),
+}
+
+
+def gradients(name, monkeypatch, halves, learns, device):
+    """Those of six steps, and the images that are kept for them."""
+    monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+    monkeypatch.setattr(_stream, "_LARGE", 0)
+    maps = [problem((12, 9, 10))[1].to(device).roll(k, 0) for k in range(4)]
+    A = mr.Sense(torch.stack(maps[1:]) / maps[0].abs().max())
+    normal, b = A.N, A.N(maps[0])
+    net, kept = mr.Unrolled(BLOCKS[name]().to(device), 6), {}
+    for v in net.parameters():
+        v.requires_grad_(learns)
+    b.requires_grad_()
+
+    def pack(t):
+        kept[t.untyped_storage().data_ptr()] = t.untyped_storage().nbytes()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        loss = net(normal, b).abs().square().sum()
+    given = [b, *(v for v in net.parameters() if v.requires_grad)]
+    twice = [torch.autograd.grad(loss, given, retain_graph=k == 0) for k in range(2)]
+    assert all(map(torch.equal, *twice))
+    scalars = [v.norm().cpu() for v in twice[0][1:]] or [torch.zeros(())]
+    return twice[0][0], torch.stack(scalars), sum(kept.values())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("learns", [True, False])
+@pytest.mark.parametrize("name", list(BLOCKS))
+def test_a_step_keeps_halves_for_its_gradient(name, learns, device, monkeypatch):
+    if name == "tv by pridu" and not learns:
+        pytest.skip("it keeps what is held anyway")
+    g, scalars, more = gradients(name, monkeypatch, False, learns, device)
+    h, some, less = gradients(name, monkeypatch, True, learns, device)
+    assert 0 < rel(h, g) < 3e-3
+    assert not learns or rel(some, scalars) < 3e-3
+    if device == "cuda":
+        return  # they wait on the host, outside of PyTorch's books
+    assert less < (0.85 if name == "tv by pridu" else 0.75) * more
+
+
+def test_a_card_makes_the_same_halves(cards, monkeypatch):  # noqa: F811
+    if cards is None:
+        pytest.skip("no g++ or no C++ sources")
+    x = problem((5, 11, 14))[1]
+    x[0, 0, :9] *= 1e6
+    x[1:3] = 0
+    half = _native.halve(x)
+    back = _native.unhalve(half, x.shape)
+    assert not back[x == 0].any()
+    assert ((back - x).abs() <= 7e-4 * x.abs().max()).all()
+    assert rel(back[3:], x[3:]) < 3e-4  # beside large ones too
+    monkeypatch.setattr(_native, "solver_library", lambda _, wide=False: cards[wide])
+    assert torch.equal(_native.halve(x), half)
+    assert torch.equal(_native.unhalve(half, x.shape), back)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-6, 1e6])
+@pytest.mark.parametrize("name", ["tv", "each", "tgv", "infimal", "infimal tgv"])
+def test_unrolled_steps_hold_their_splits_in_halves(name, scale, monkeypatch):
+    A, b = problem((9, 10, 12))
+    b, axes, P = scale * b, (0, 1, 2), mr.priors
+    kind = P.TotalGeneralizedVariation if "tgv" in name else P.TotalVariation
+    how = {"isotropic": False} if name == "each" else {}
+    prior = kind(axes, 0.02 * scale, **how)
+    if "infimal" in name:
+        other = kind(axes, 0.03 * scale, scales=(1.0, 0.2, 0.2))
+        prior = P.InfimalConvolution(prior, other)
+    net = mr.Unrolled(mr.ADMMBlock(prior, cg_iters=5, cg_tol=0.0), 12)
+    made, repeat = [], _tape.Compiled.repeat
+
+    def spy(self, *args, **more):
+        made.append(sum(math.prod(c) for c in self.cells))
+        return repeat(self, *args, **more)
+
+    monkeypatch.setattr(_tape.Compiled, "repeat", spy)
+    with torch.no_grad():
+        got = net(A.N, b)
+        monkeypatch.setenv("MRLANG_HALVES", "0")
+        want = net(A.N, b)
+    split = (9 if "tgv" in name else 3) * b.numel()
+    assert made[1] - made[0] == split // 2 * (1 + ("infimal" in name))
+    assert 0 < rel(got, want) < LITTLE
+
+
+def test_long_loops_hold_no_halves(monkeypatch):
+    A, b = problem((4, 6, 5))
+    net = mr.Unrolled(mr.ADMMBlock(mr.priors.TotalVariation((0, 1, 2), 0.02)), 201)
+    with torch.no_grad():
+        got = net(A.N, b)
+        monkeypatch.setenv("MRLANG_HALVES", "0")
+        assert torch.equal(got, net(A.N, b))

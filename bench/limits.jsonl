@@ -1,0 +1,10 @@
+{"case": "normal-points-256x256x256-c8", "least_ms": 14.33, "least_mib": 1802}
+{"case": "normal-radial-256x256x256-c4", "least_ms": 13.87, "least_mib": 384}
+{"case": "normal-radial-192x192x192-c4-r4", "least_ms": 23.23, "least_mib": 2490}
+{"case": "normal-epi-32x432x496-c12", "least_ms": 1.82, "least_mib": 52}
+{"case": "cg-lines-256x256x256-c8", "least_ms": 6.15, "least_mib": 128}
+{"case": "cg-stack-128x256x256-c6-r4", "least_ms": 12.62, "least_mib": 256}
+{"case": "normal-cine-20x384x384-c8", "least_ms": 0.6}
+{"case": "normal-wave-64x256x256-c8", "least_ms": 7.19}
+{"case": "ramp-epi-32x432x496-c12", "least_ms": 0.33}
+{"case": "normal-igrog-256x256x256-c6-r4-k24", "least_ms": 33.47}

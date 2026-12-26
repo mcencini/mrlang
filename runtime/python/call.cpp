@@ -1,0 +1,655 @@
+// Calls from Python into compiled kernels, without ctypes.
+//
+// ctypes turns every argument of every call into an object of its own, and a
+// kernel takes a memref (two pointers, an offset, sizes and strides) per
+// array: some thirty objects.  But once an operator is planned only the
+// addresses of the input and the output change.  A `Launch` therefore holds
+// the packed arguments of a plan's kernels, and its methods take PyTorch
+// tensors through METH_FASTCALL, as pypulseqpp's per-block calls do
+// (src/cpp/bindings/module.cpp there).  How a function's arguments are read is
+// generated from its signature.
+//
+// PyTorch is reached through its Python objects: linking to it would tie the
+// build to one version of it.
+
+#include "arguments.h"
+
+#include <algorithm>
+
+#include "list.h"
+#include "planner.h"
+
+#ifdef _WIN32
+#define MRLANG_EXPORT extern "C" __declspec(dllexport)
+#else
+#define MRLANG_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+namespace {
+
+/// What is asked of tensors, by name; made once.
+struct Names {
+  PyObject *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype, *shape, *stride,
+      *level, *plain, *fused;
+} names;
+
+/// Objects of PyTorch, handed over by `setup`.
+struct Torch {
+  PyObject *tensor = nullptr;       // torch.Tensor
+  PyObject *empty = nullptr;        // torch.empty
+  PyObject *grad_enabled = nullptr; // torch.is_grad_enabled
+  PyObject *transforms = nullptr;   // the innermost torch.func transform, or None
+  PyObject *forward = nullptr;      // torch.autograd.forward_ad: its level
+  PyObject *counts = nullptr;       // _runtime.LINE_CALLS, a dict
+} torch;
+
+/// Whether `object.name()` is true; negative for an error.
+int asks(PyObject *object, PyObject *name) {
+  Ref said(PyObject_CallMethodObjArgs(object, name, nullptr));
+  return said ? PyObject_IsTrue(said.get()) : -1;
+}
+
+// --- kernels ------------------------------------------------------------------------
+
+constexpr int MAX_ARGS = 160;
+
+template <std::size_t> using Word = int64_t;
+
+/// Line kernels answer with a number (`answers`), other kernels with nothing.
+template <std::size_t... I>
+int call(void *fn, const int64_t *a, bool answers, std::index_sequence<I...>) {
+  if (answers)
+    return reinterpret_cast<int (*)(Word<I>...)>(fn)(a[I]...);
+  reinterpret_cast<void (*)(Word<I>...)>(fn)(a[I]...);
+  return 0;
+}
+
+template <std::size_t N> int callN(void *fn, const int64_t *a, bool answers) {
+  return call(fn, a, answers, std::make_index_sequence<N>{});
+}
+
+using Caller = int (*)(void *, const int64_t *, bool);
+
+template <std::size_t... N> Caller caller(std::size_t count, std::index_sequence<N...>) {
+  static const Caller table[] = {callN<N>...};
+  return table[count];
+}
+
+/// One kernel: a function of pointers and 64-bit integers.
+struct Stage {
+  void *fn;
+  Caller how;
+  std::vector<int64_t> args; // the first memref is the input's
+  std::size_t output;        // where the output's memref starts
+  Ref shape;                 // of the output
+  void *plain;               // null, or this one runs what `fn` answers 1 or 4 to
+  bool line;                 // `fn` is a line kernel of the CPU, which answers
+  int (*tune)(int, int);     // null, or the settings of a line kernel's library
+                             // (mrlang_lines_tune), whose kernels say what they can
+  bool in_place = false;     // the input's array can be the output's
+  bool adds = false;         // the answer can be added to what is there
+
+  int call(void *with, int64_t in, int64_t out, bool answers) const {
+    int64_t a[MAX_ARGS]; // a copy, as other threads may be in here
+    std::copy(args.begin(), args.end(), a);
+    a[0] = a[1] = in;
+    a[output] = a[output + 1] = out;
+    return how(with, a, answers);
+  }
+
+  /// 0, or the answer of a line kernel.  `spent`: nobody needs the input again.
+  int operator()(int64_t in, int64_t out, bool spent) const {
+    if (tune)
+      tune(SPEND, spent);
+    const int answer = call(fn, in, out, line);
+    if (tune)
+      tune(SPEND, 0);
+    if (plain && (answer == 1 || answer == 4))
+      call(plain, in, out, false);
+    return answer;
+  }
+
+  /// The line kernel alone, into the array it reads (`add` false) or added to
+  /// what `out` holds.
+  int alone(int64_t in, int64_t out, bool spent, bool add) const {
+    tune(SPEND, spent);
+    tune(KEEP, add);
+    const int answer = call(fn, in, out, true);
+    tune(KEEP, 0);
+    tune(SPEND, 0);
+    return answer;
+  }
+
+  /// What the kernel says of itself, given these sizes (`Able`, lines.cuh).
+  void ask(bool same) {
+    if (!tune)
+      return;
+    tune(ASK, 1);
+    const int said = call(fn, 0, 0, true);
+    tune(ASK, 0);
+    const auto can = [said](int what) { return (said & ABLE) && (said & what); };
+    in_place = same && can(IN_PLACE);
+    adds = can(ADDS);
+  }
+
+  enum { KEEP = 6, SPEND = 8, ASK = 9 };           // settings
+  enum { ABLE = 16, IN_PLACE = 1, ADDS = 2 }; // answers
+};
+
+struct Plan {
+  std::vector<Stage> stages;
+  Ref shape, dtype, options; // of the input; and what torch.empty is given
+  long device = -1;          // the card's number, or -1
+  void (*clear)() = nullptr; // a card's error state
+  const char *(*error)() = nullptr;
+  Ref current; // torch.cuda.current_device
+
+  /// One more product of a line kernel, or of the kernel that stands in for it
+  /// (_runtime.LINE_CALLS); an error for any other answer.
+  static bool count(int answer, bool instead) {
+    const bool other = instead && (answer == 1 || answer == 4);
+    if (answer && !other) {
+      PyErr_Format(PyExc_RuntimeError, "mrlang line kernel failed with code %d", answer);
+      return false;
+    }
+    PyObject *name = other ? names.plain : names.fused;
+    Ref was(PyObject_GetItem(torch.counts, name));
+    const long n = was ? PyLong_AsLong(was.get()) : -1;
+    Ref now(n < 0 ? nullptr : PyLong_FromLong(n + 1));
+    return now && PyObject_SetItem(torch.counts, name, now.get()) == 0;
+  }
+
+  /// Every kernel in turn.  `out` is where the last one writes, or null.
+  /// Kernels run on PyTorch's own stream, in order, so an intermediate array
+  /// can go back to PyTorch as soon as the kernel that reads it is launched.
+  ///
+  /// An array nobody needs again is written over where a kernel can do that: what
+  /// a kernel before made, and `x` itself with `spend`.  With `add` the answer is
+  /// added to `out` if the last kernel can; what comes back is another array if
+  /// it cannot.
+  PyObject *run(PyObject *x, PyObject *out, bool spend, bool add) const {
+    Ref at = Ref::borrowed(x);
+    bool failed;
+    int64_t from = address(x, failed);
+    if (failed)
+      return nullptr;
+    if (clear)
+      clear();
+    for (const Stage &s : stages) {
+      const bool last = &s == &stages.back(), spent = spend || &s != &stages.front();
+      const bool adds = last && out && add && s.adds;
+      PyObject *there = last && !(add && !adds) ? out : nullptr; // where it is wanted
+      if (adds || (!there && spent && s.in_place)) {
+        const int64_t to = adds ? address(there, failed) : from;
+        if (failed)
+          return nullptr;
+        int answer;
+        Py_BEGIN_ALLOW_THREADS;
+        answer = s.alone(from, to, spent, adds);
+        Py_END_ALLOW_THREADS;
+        if (!count(answer, false)) // it has said that it takes the product
+          return nullptr;
+        if (adds)
+          at = Ref::borrowed(there);
+        from = to;
+        continue;
+      }
+      Ref y;
+      if (there) {
+        y = Ref::borrowed(there);
+      } else {
+        Ref args(PyTuple_Pack(1, s.shape.get()));
+        if (args)
+          y = Ref(PyObject_Call(torch.empty, args.get(), options.get()));
+      }
+      const int64_t to = y ? address(y.get(), failed) : 0;
+      if (!y || failed)
+        return nullptr;
+      int answer;
+      Py_BEGIN_ALLOW_THREADS;
+      answer = s(from, to, spent);
+      Py_END_ALLOW_THREADS;
+      if (s.line && !count(answer, s.plain != nullptr))
+        return nullptr;
+      at = std::move(y);
+      from = to;
+    }
+    if (error) {
+      const char *said = error();
+      if (said && *said) {
+        PyErr_Format(PyExc_RuntimeError, "mrlang CUDA kernel failed: %s", said);
+        return nullptr;
+      }
+    }
+    return at.release();
+  }
+
+  /// Whether `x` is what the kernels read, as it is, and nothing is to be
+  /// recorded about it: 1, 0, or negative for an error.
+  int plain(PyObject *x) const {
+    if (reinterpret_cast<PyObject *>(Py_TYPE(x)) != torch.tensor)
+      return 0;
+    Ref kind(PyObject_GetAttr(x, names.dtype));
+    if (!kind)
+      return -1;
+    if (kind.get() != dtype.get())
+      return 0;
+    Ref where(PyObject_CallMethodObjArgs(x, names.get_device, nullptr));
+    const long place = where ? PyLong_AsLong(where.get()) : -2;
+    if (PyErr_Occurred())
+      return -1;
+    if (place != device)
+      return 0;
+    Ref size(PyObject_GetAttr(x, names.shape));
+    int yes = size ? PyObject_RichCompareBool(size.get(), shape.get(), Py_EQ) : -1;
+    if (yes <= 0)
+      return yes;
+    if ((yes = asks(x, names.is_contiguous)) <= 0)
+      return yes;
+    for (PyObject *name : {names.is_conj, names.is_neg})
+      if ((yes = asks(x, name)) != 0)
+        return yes < 0 ? yes : 0;
+    Ref wants(PyObject_GetAttr(x, names.requires_grad));
+    if (!wants)
+      return -1;
+    if (wants.get() == Py_True) {
+      Ref on(PyObject_CallNoArgs(torch.grad_enabled));
+      if (!on)
+        return -1;
+      if (on.get() == Py_True)
+        return 0;
+    }
+    Ref level(PyObject_GetAttr(torch.forward, names.level));
+    const long depth = level ? PyLong_AsLong(level.get()) : 0;
+    if (PyErr_Occurred())
+      return -1;
+    if (depth >= 0)
+      return 0;
+    Ref inside(PyObject_CallNoArgs(torch.transforms));
+    if (!inside)
+      return -1;
+    if (inside.get() != Py_None)
+      return 0;
+    if (current) { // kernels go to the current card
+      Ref now(PyObject_CallNoArgs(current.get()));
+      const long card = now ? PyLong_AsLong(now.get()) : -1;
+      if (PyErr_Occurred())
+        return -1;
+      if (card != device)
+        return 0;
+    }
+    return 1;
+  }
+};
+
+/// The C functions Python may call by address, each a line here.  Behind an
+/// array's `Address` Python may give the tensor itself.
+PyMethodDef library[] = {
+    // mrlang_cpu_adam and mrlang_cuda_adam (runtime/solvers.h): x, m, v, g, w,
+    // n, wide, beta1, beta2, step, eps, t, and the threads, or scalars and stream
+    foreign<void(Address, Address, Address, Address, Address, int64_t, int, double, double, double,
+                 double, int64_t, int)>("cpu_adam"),
+    foreign<void(Address, Address, Address, Address, Address, int64_t, int, double, double, double,
+                 double, int64_t, Address, Address)>("cuda_adam"),
+};
+
+/// The function called `name` in the list above, at `at`.
+PyObject *function(PyObject *name, PyObject *at) {
+  for (PyMethodDef &f : library)
+    if (PyUnicode_CompareWithASCIIString(name, f.ml_name) == 0)
+      return PyCFunction_NewEx(&f, at, nullptr);
+  PyErr_SetObject(PyExc_KeyError, name);
+  return nullptr;
+}
+
+// --- a kernel called once -----------------------------------------------------------
+
+/// The words of a call as they are written, at most MAX_ARGS.
+struct Words {
+  int64_t a[MAX_ARGS];
+  int count = 0;
+
+  bool add(int64_t word) {
+    if (count == MAX_ARGS) {
+      PyErr_Format(PyExc_ValueError, "a kernel of more than %d arguments", MAX_ARGS);
+      return false;
+    }
+    a[count++] = word;
+    return true;
+  }
+  /// The numbers of a tuple.
+  bool add(const Ref &numbers) {
+    if (!numbers)
+      return false;
+    const Tuple all{numbers.get()};
+    const Py_ssize_t size = all.size(); // negative, with an exception, if not a tuple
+    for (Py_ssize_t i = 0; i < size; ++i)
+      if (!add(all.at<int64_t>(i)) || PyErr_Occurred())
+        return false;
+    return size >= 0;
+  }
+  /// An integer, or a tensor's memref: its address twice, 0, shape and strides.
+  bool add(PyObject *item) {
+    if (PyLong_Check(item))
+      return add(From<int64_t>::get(item)) && !PyErr_Occurred();
+    bool failed;
+    const int64_t at = address(item, failed);
+    return !failed && add(at) && add(at) && add(int64_t(0)) &&
+           add(Ref(PyObject_GetAttr(item, names.shape))) &&
+           add(Ref(PyObject_CallMethodObjArgs(item, names.stride, nullptr)));
+  }
+};
+
+/// kernel(function, clear, error, ...): a compiled kernel with these tensors
+/// and integers; the second and third are a card's error state, or 0.
+PyObject *kernel(PyObject *, PyObject *const *args, Py_ssize_t count) {
+  if (count < 3) {
+    PyErr_SetString(PyExc_TypeError, "takes a function and a card's error state");
+    return nullptr;
+  }
+  void *at[3];
+  for (int i = 0; i < 3; ++i) {
+    at[i] = PyLong_AsVoidPtr(args[i]);
+    if (PyErr_Occurred())
+      return nullptr;
+  }
+  Words words;
+  for (Py_ssize_t i = 3; i < count; ++i)
+    if (!words.add(args[i]))
+      return nullptr;
+  const Caller how = caller(std::size_t(words.count), std::make_index_sequence<MAX_ARGS + 1>{});
+  Py_BEGIN_ALLOW_THREADS;
+  if (at[1])
+    reinterpret_cast<void (*)()>(at[1])();
+  how(at[0], words.a, false);
+  Py_END_ALLOW_THREADS;
+  const char *said = at[2] ? reinterpret_cast<const char *(*)()>(at[2])() : nullptr;
+  if (said && *said) {
+    PyErr_Format(PyExc_RuntimeError, "mrlang CUDA kernel failed: %s", said);
+    return nullptr;
+  }
+  return none();
+}
+
+// --- the type -----------------------------------------------------------------------
+
+PyObject *run(const Plan &plan, PyObject *x, PyObject *out, bool spend, bool add) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return plan.run(x, out == Py_None ? nullptr : out, spend, add);
+}
+
+PyObject *attempt(const Plan &plan, PyObject *x) {
+  const int yes = plan.plain(x);
+  if (yes < 0)
+    return nullptr;
+  if (!yes)
+    return none();
+  return plan.run(x, nullptr, false, false);
+}
+
+/// (function, arguments, where the output's begin, the output's shape, the
+/// function that stands in for a line kernel or 0, whether it is one, the settings of
+/// the line kernel's library or 0)
+bool add_stage(Plan &plan, Tuple item) {
+  void *fn = item.at<Address>(0).at;
+  if (PyErr_Occurred())
+    return false;
+  const auto words = item.at<Tuple>(1);
+  if (PyErr_Occurred())
+    return false;
+  const auto output = item.at<int64_t>(2);
+  if (PyErr_Occurred())
+    return false;
+  const auto shape = item.at<Tuple>(3);
+  if (PyErr_Occurred())
+    return false;
+  void *plain = item.at<Address>(4).at;
+  if (PyErr_Occurred())
+    return false;
+  const bool line = item.at<bool>(5);
+  void *tune = item.at<Address>(6).at;
+  if (PyErr_Occurred())
+    return false;
+  const Py_ssize_t count = words.size();
+  if (count > MAX_ARGS || output < 2 || output + 2 > count) {
+    PyErr_Format(PyExc_ValueError, "a kernel of %zd arguments, the output's from %zd on", count,
+                 Py_ssize_t(output));
+    return false;
+  }
+  Stage s{fn,
+          caller(std::size_t(count), std::make_index_sequence<MAX_ARGS + 1>{}),
+          {},
+          std::size_t(output),
+          Ref::borrowed(shape.items),
+          plain,
+          line,
+          reinterpret_cast<int (*)(int, int)>(tune)};
+  for (Py_ssize_t i = 0; i < count; ++i) {
+    s.args.push_back(words.at<int64_t>(i));
+    if (PyErr_Occurred())
+      return false;
+  }
+  PyObject *before = plan.stages.empty() ? plan.shape.get() : plan.stages.back().shape.get();
+  const int same = PyObject_RichCompareBool(before, s.shape.get(), Py_EQ);
+  if (same < 0)
+    return false;
+  s.ask(same > 0);
+  plan.stages.push_back(std::move(s));
+  return true;
+}
+
+PyObject *make(PyObject *of, Tuple stages, Tuple shape, PyObject *dtype, int device,
+               PyObject *options, Address clear, Address error, PyObject *current) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (!torch.empty) {
+    PyErr_SetString(PyExc_RuntimeError, "setup has not been called");
+    return nullptr;
+  }
+  auto *type = reinterpret_cast<PyTypeObject *>(of);
+  Plan *plan = new Plan;
+  Ref self = holder(type, plan); // which frees it
+  if (!self)
+    return nullptr;
+  plan->shape = Ref::borrowed(shape.items);
+  plan->dtype = Ref::borrowed(dtype);
+  plan->options = Ref::borrowed(options);
+  plan->device = device;
+  plan->clear = reinterpret_cast<void (*)()>(clear.at);
+  plan->error = reinterpret_cast<const char *(*)()>(error.at);
+  if (current != Py_None)
+    plan->current = Ref::borrowed(current);
+  for (Py_ssize_t i = 0; i < stages.size(); ++i) {
+    const auto item = stages.at<Tuple>(i);
+    if (PyErr_Occurred() || !add_stage(*plan, item))
+      return nullptr;
+  }
+  if (plan->stages.empty()) {
+    PyErr_SetString(PyExc_ValueError, "a plan without kernels");
+    return nullptr;
+  }
+  return self.release();
+}
+
+PyObject *launch_new(PyTypeObject *type, PyObject *args, PyObject *) {
+  std::vector<PyObject *> given{reinterpret_cast<PyObject *>(type)};
+  for (Py_ssize_t i = 0; i < PyTuple_Size(args); ++i)
+    given.push_back(PyTuple_GetItem(args, i));
+  return Method<make>::fast(nullptr, given.data(), Py_ssize_t(given.size()));
+}
+
+PyMethodDef launch_methods[] = {
+    python<run>("run", "run(x, out, spend, add): the kernels on x, contiguous and of the planned "
+                       "kind, which may be written over with spend; into out unless None, added "
+                       "to it with add, or another array comes back"),
+    python<attempt>("attempt", "attempt(x): the same with every condition checked; None if one is "
+                               "not met"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyType_Slot launch_slots[] = {
+    {Py_tp_doc, const_cast<char *>("The kernels of one plan with their arguments packed.")},
+    {Py_tp_new, reinterpret_cast<void *>(launch_new)},
+    {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<Plan>)},
+    {Py_tp_methods, launch_methods},
+    {0, nullptr}};
+
+PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Holder<Plan>), 0, Py_TPFLAGS_DEFAULT,
+                           launch_slots};
+
+PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObject *transforms,
+                PyObject *forward, PyObject *counts) {
+  const std::pair<PyObject **, PyObject *> all[] = {{&torch.tensor, tensor},
+                                                    {&torch.empty, empty},
+                                                    {&torch.grad_enabled, grad_enabled},
+                                                    {&torch.transforms, transforms},
+                                                    {&torch.forward, forward},
+                                                    {&torch.counts, counts}};
+  for (const auto &[to, given] : all)
+    Ref old(std::exchange(*to, Ref::borrowed(given).release()));
+  return none();
+}
+
+PyMethodDef functions[] = {
+    python<setup>("setup", "setup(Tensor, empty, is_grad_enabled, transform, forward_ad, counts)"),
+    python<function>("function", "function(name, address): a function of a loaded library"),
+    {"kernel", method(kernel), METH_FASTCALL,
+     "kernel(address, clear, error, ...): a compiled kernel with these tensors and integers"},
+    // the planner's arithmetic (runtime/common/cost.h)
+    answers<mrlang::cost::between>("between", "between(spatial, lengths, host): bytes"),
+    answers<mrlang::cost::shared>("shared", "shared(spatial, rank, real, storage, host, lengths): "
+                                            "bytes"),
+    answers<mrlang::cost::streamed>("streamed", "streamed(spatial, rank, real, storage, unit, "
+                                                "slots): bytes"),
+    answers<mrlang::pieces::cuts>("cuts", "cuts(between, kernels): where a product is cut into "
+                                          "pieces that have a kernel"),
+    answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
+    answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
+                                                "readout go through all coils"),
+    answers<mrlang::cost::made_inside>("made_inside",
+                                       "made_inside(coils, image): whether maps of k-space "
+                                       "kernels are made in the kernel of a regular pattern"),
+    answers<mrlang::cost::large>("large", "large(bytes): whether a function is kept as bfloat16 "
+                                          "and may stay on the host"),
+    answers<mrlang::cost::narrow>("narrow", "narrow(places, rank)"),
+    answers<mrlang::cost::slots>("slots", "slots(unit, budget)"),
+    answers<mrlang::cost::folds>("folds", "folds(spatial, lengths, whole, up, samples, budget)"),
+    answers<mrlang::cost::divided>("divided", "divided(spatial, rank, real, item, count, maps, "
+                                              "budget, lean): axes"),
+    answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
+    answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
+                                                                "samples, voxels)"),
+    answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
+                                                                  "points)"),
+    answers<mrlang::cost::turned>("turned", "turned(places, plane, coils, count, applications, "
+                                            "threads)"),
+    answers<mrlang::cost::places_at_once>(
+        "places_at_once", "places_at_once(card, places, plane, coils, count, vectors, "
+                          "applications, threads, budget, asked): of a solve; 0 for all"),
+    answers<mrlang::cost::items_at_once>(
+        "items_at_once", "items_at_once(card, items, each, whole, beside, vectors, threads, "
+                         "asked): of a solve; 0 for all"),
+    answers<mrlang::cost::scattered>("scattered", "scattered(count, copy, budget, inside)"),
+    answers<mrlang::cost::copied_on_card>("copied_on_card",
+                                          "copied_on_card(applications, copy, points, spare)"),
+    answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
+    answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
+    answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
+    answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
+                                                "nanoseconds"),
+    answers<mrlang::budget::allowed>("allowed", "allowed(free, own, headroom, asked or -1): bytes"),
+    answers<mrlang::budget::waiting>("waiting", "waiting(vectors, parts, one, room): how many "
+                                                "of a solver's arrays wait on the host"),
+    answers<mrlang::budget::kept>("kept", "kept(memory, calls, later, patches, cost, inside, "
+                                          "image, weights): patches that stay recorded"),
+    answers<patches::room>("room", "room(held, highest): bytes a network takes for speed alone"),
+    answers<patches::small>("small", "small(each, batch): whether a graph may stay"),
+    answers<patches::recording>("recording", "recording(each, batch, patches): whether it pays"),
+    answers<patches::parked>("parked", "parked(size, seconds): whether a network leaves the card"),
+    answers<patches::together>("together", "together(asked, found, limit, each, budget): patches"),
+    answers<patches::recorded>("recorded", "recorded(asked, limit, first, more, room, budget): "
+                                          "patches of a pass with its gradient"),
+    answers<patches::planes>("planes", "planes(area, budget or -1, images, waiting, widths, card): "
+                                       "planes that go through a network together"),
+    python<patches_judged>("judged", "judged(left, now, best, known, rate, load): the same four "
+                                    "after a way of running patches was timed"),
+    python<patches_resumed>("resumed", "resumed(best, known, tried, load): the same four when a "
+                                       "call begins after that has ended"),
+    answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
+                                                         "threads): bytes"),
+    python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
+    python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
+    python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "
+                                         "storage, real, has, fast, slots, kept): "
+                                         "(way, seconds, bytes, splits, slots) of each"),
+    python<gridded_on_card>("gridded_on_card", "gridded_on_card(machine, coils, rank, spatial, "
+                                               "samples, tolerance, upsampling): (seconds, "
+                                               "bytes)"),
+    python<gridded_on_host>("gridded_on_host", "gridded_on_host(processor, reached, coils, rank, "
+                                               "spatial, long, samples, tolerance, upsampling): "
+                                               "whether that is faster than the convolution"),
+    answers<schedules::crossed>("crossed", "crossed(work, unit, units, slots, crossing): seconds"),
+    answers<schedules_best>("best_schedule", "best_schedule(ways, seconds, bytes, splits, slots, "
+                                             "budget, rank, image): which"),
+    python<machines_known>("machines", "machines(): cards by name with their raw speeds, what "
+                                       "operators reach of a card's, and of a processor's"),
+    python<machines_scaled>("scaled", "scaled(machine, reached): what operators do in a second"),
+    python<machines_shipped>("shipped", "shipped(threads, library, wide): the processor taken "
+                                        "where none may be measured"),
+    answers<machines::near>("near", "near(seconds, runs): the ways worth a trial"),
+    answers<machines::taken>("taken", "taken(seconds, held): the way that runs"),
+    python<card_seconds>("card_seconds", "card_seconds(passes, machine, generated)"),
+    python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
+    python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),
+    answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
+                                                  "target)"),
+    answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyModuleDef definition = {PyModuleDef_HEAD_INIT,
+                          "mrlang_call",
+                          nullptr,
+                          -1,
+                          functions,
+                          nullptr,
+                          nullptr,
+                          nullptr,
+                          nullptr};
+
+} // namespace
+
+MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
+  const std::pair<PyObject **, const char *> all[] = {
+      {&data_ptr, "data_ptr"},           {&names.is_contiguous, "is_contiguous"},
+      {&names.is_conj, "is_conj"},       {&names.is_neg, "is_neg"},
+      {&names.get_device, "get_device"}, {&names.requires_grad, "requires_grad"},
+      {&names.dtype, "dtype"},           {&names.shape, "shape"},
+      {&names.stride, "stride"},         {&names.level, "_current_level"},
+      {&names.plain, "plain"},           {&names.fused, "fused"}};
+  for (const auto &[to, name] : all)
+    if (!(*to = PyUnicode_InternFromString(name)))
+      return nullptr;
+  Ref module(PyModule_Create(&definition));
+  if (!module)
+    return nullptr;
+  const std::pair<const char *, PyType_Spec *> types[] = {
+      {"Launch", &launch_spec},
+      {"Step", &step_spec},
+      {"Compiled", &compiled_spec},
+      {"Cut", &cut_spec},
+      {"Counted", &counted_spec}};
+  for (const auto &[name, spec] : types) {
+    PyObject *type = PyType_FromSpec(spec);
+    if (!type || PyModule_AddObject(module.get(), name, type) < 0) {
+      Py_XDECREF(type);
+      return nullptr;
+    }
+    if (spec == &compiled_spec)
+      compiled_type = reinterpret_cast<PyTypeObject *>(type);
+    if (spec == &cut_spec)
+      cut_type = reinterpret_cast<PyTypeObject *>(type);
+    if (spec == &counted_spec)
+      counted_type = reinterpret_cast<PyTypeObject *>(type);
+  }
+  return module.release();
+}

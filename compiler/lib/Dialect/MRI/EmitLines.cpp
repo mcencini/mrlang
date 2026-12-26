@@ -1,0 +1,2821 @@
+//===- EmitLines.cpp - fused line-transform kernels for CUDA ---------------===//
+//
+// A product in which a transform over the last axes of a zero-filled grid
+// sits between factors that act an entry at a time is written out as CUDA
+// C++: the transform is split into passes along one axis each, and every
+// neighbouring factor becomes part of the pass next to it -- what a pass
+// loads (a multiplication by a coil map, the zero-fill), what the innermost
+// pass does between its transform and the transform back (the function), and
+// what the last pass stores (the crop, the conjugate map, the sum over
+// coils).  The templates it instantiates are runtime/cuda/lines/lines.cuh;
+// the schedule is that of bartorch's octet kernels (src/csrc/ops/octet.cu),
+// derived here from the product instead of written for one case.
+//
+// See docs/design/fused-line-transforms.md.
+//
+//===----------------------------------------------------------------------===//
+
+#include "common/rules.h"
+#include "mrlang/Dialect/MRI/MRIOps.h"
+#include "mrlang/Dialect/MRI/Passes.h"
+
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <string>
+
+namespace rules = mrlang::rules;
+using namespace mlir;
+using namespace mrlang::mri;
+
+namespace {
+
+/// A factor that acts on one entry at a time, as the kernels will see it.
+struct Pointwise {
+  unsigned arg = 0;       // which argument of the function holds the weights
+  unsigned rank = 0;      // of the weights
+  bool complex = false;   // complex<f32>, else a real type
+  bool bf16 = false;
+  bool pairs = false;     // complex, stored as pairs of bfloat16
+  bool conj = false;      // the adjoint of a multiplication
+  // For each transformed axis, the weights' own axis along it, or -1 where
+  // they do not vary along it (an axis of length one, or none): a ramp along
+  // one axis is such a weight.
+  int along[3] = {-1, -1, -1};
+  bool partial = false;
+};
+
+/// One factor of the product, in the order of application.
+struct Factor {
+  Operation *op;
+  bool adjoint;
+};
+
+void flatten(Value linop, bool adjoint, SmallVectorImpl<Factor> &out) {
+  Operation *def = linop.getDefiningOp();
+  if (auto a = dyn_cast_or_null<AdjointOp>(def))
+    return flatten(a.getInput(), !adjoint, out);
+  if (auto c = dyn_cast_or_null<ComposeOp>(def)) {
+    SmallVector<Value> order(c.getFactors().begin(), c.getFactors().end());
+    if (!adjoint)
+      std::reverse(order.begin(), order.end());
+    for (Value f : order)
+      flatten(f, adjoint, out);
+    return;
+  }
+  out.push_back({def, adjoint});
+}
+
+/// The position among the function's arguments of the value a tensor or an
+/// index was read from, or -1.
+int argumentOf(Value v) {
+  if (auto t = v.getDefiningOp<bufferization::ToTensorOp>())
+    v = t.getMemref();
+  if (auto arg = dyn_cast<BlockArgument>(v))
+    return static_cast<int>(arg.getArgNumber());
+  return -1;
+}
+
+/// The factors as runtime/common/rules.h has them.
+std::vector<rules::Factor> described(ArrayRef<Factor> factors) {
+  std::vector<rules::Factor> all;
+  for (const Factor &f : factors) {
+    rules::Factor r;
+    r.adjoint = f.adjoint;
+    if (auto p = dyn_cast<PadOp>(f.op)) {
+      r.kind = rules::Kind::Pad;
+      r.corner = p.getCorner();
+    } else if (auto t = dyn_cast<FFTOp>(f.op)) {
+      r.kind = rules::Kind::FFT;
+      r.centred = t.getCentered();
+      r.inverse = t.getInverse();
+      r.axes.assign(t.getAxes().begin(), t.getAxes().end());
+    } else if (auto m = dyn_cast<MixOp>(f.op)) {
+      r.kind = m.getOver() ? rules::Kind::Other : rules::Kind::Mix;
+      r.packed = m.getPacked();
+    } else if (isa<MultiplyOp>(f.op)) {
+      r.kind = rules::Kind::Multiply;
+    } else if (isa<RealPartOp>(f.op)) {
+      r.kind = rules::Kind::RealPart;
+    } else if (isa<JointOp>(f.op)) {
+      r.kind = rules::Kind::Joint;
+    } else if (auto ramp = dyn_cast<RampOp>(f.op)) {
+      r.kind = rules::Kind::Ramp;
+      r.axes = {static_cast<int64_t>(ramp.getAxis())};
+    }
+    all.push_back(std::move(r));
+  }
+  return all;
+}
+
+/// What a product becomes, built by taking its factors one at a time in
+/// the order they are applied.  Each factor is absorbed by a rule, or the
+/// product is not one this pass writes:
+///
+///  - a multiplication before any transform joins what the first pass
+///    loads; after the last transform, what the last pass stores; after a
+///    forward transform it waits, and becomes the middle of one kernel if
+///    the transform back follows, or part of the store if nothing does;
+///  - a zero-fill at the end of the axes joins the forward transform that
+///    follows it (lines are read short), a crop the transform back before it
+///    (lines are written short);
+///  - a transform over several axes is a line transform along each; one
+///    followed by its own adjoint, with only waiting factors between, shares
+///    the pass along the innermost axis with it;
+///  - a packed matrix after a forward transform waits as the multiplications
+///    do, alone.
+///  - a transform along other axes after one that stands alone is a stage
+///    of its own: what waited is stored by the stage before (wave encoding:
+///    along the readout, the wave's phase, along the phase encodes);
+///  - a centred zero-fill before the first transform is part of what the
+///    first pass loads, a centred crop after the last of what the last
+///    stores, and multiplications after the crop follow it there;
+///  - the Jacobian of a signal model before everything else, a full matrix
+///    for every voxel, is part of what the first pass loads, and its adjoint
+///    after a transform and its adjoint part of what the last one stores;
+///    so is the derivative by the parameters and the coil maps together
+///    (mri.joint), which makes the coil axis itself;
+///  - a full matrix onto the samples, weights there and its adjoint are the
+///    middle between a transform and its adjoint, as a packed matrix is.
+struct Stage {
+  mutable FFTOp fft;
+  SmallVector<Factor> after;
+  bool back = false; // the transform's adjoint
+  // The matrix where the chain turns: packed, or one onto the samples and
+  // its adjoint with `after` between.
+  mutable MixOp mix, up;
+};
+
+struct Plan {
+  enum Lines { None, Forward, Inverse, Both };
+
+  SmallVector<Factor> load, waiting, store, tail;
+  SmallVector<Stage> stages;
+  PadOp resize, crop;
+  PadOp fill;
+  FFTOp fft;
+  MixOp mix;
+  MixOp down, up;   // a matrix onto the samples, and its adjoint
+  MixOp into, from; // the matrix loaded through, and its adjoint
+  JointOp joint;    // or a derivative by parameters and coil maps
+  RealPartOp real, realBack;
+  Lines lines = None;
+  bool cropped = false;
+  int scale = -1; // the argument that multiplies the real maps
+
+  /// The rules are those of runtime/common/rules.h, which the run time
+  /// asks too: the factors are described to them, and what they answer by
+  /// place in the product is read back as operations.
+  bool take(ArrayRef<Factor> factors) {
+    const std::vector<rules::Factor> all = described(factors);
+    rules::Lines found;
+    if (!found.take(all))
+      return false;
+
+    auto some = [&](const std::vector<int> &from, SmallVectorImpl<Factor> &to) {
+      for (int i : from)
+        to.push_back(factors[i]);
+    };
+    some(found.load, load);
+    some(found.waiting, waiting);
+    some(found.store, store);
+    some(found.tail, tail);
+    for (const rules::Stage &st : found.stages) {
+      stages.push_back({cast<FFTOp>(factors[st.fft].op), {}, factors[st.fft].adjoint});
+      some(st.after, stages.back().after);
+      if (st.mix >= 0)
+        stages.back().mix = cast<MixOp>(factors[st.mix].op);
+      if (st.down >= 0) {
+        stages.back().mix = cast<MixOp>(factors[st.down].op);
+        stages.back().up = cast<MixOp>(factors[st.up].op);
+      }
+    }
+    if (found.resize >= 0)
+      resize = cast<PadOp>(factors[found.resize].op);
+    if (found.crop >= 0)
+      crop = cast<PadOp>(factors[found.crop].op);
+    if (found.fill >= 0)
+      fill = cast<PadOp>(factors[found.fill].op);
+    if (found.fft >= 0)
+      fft = cast<FFTOp>(factors[found.fft].op);
+    if (found.mix >= 0)
+      mix = cast<MixOp>(factors[found.mix].op);
+    if (found.down >= 0) {
+      down = cast<MixOp>(factors[found.down].op);
+      up = cast<MixOp>(factors[found.up].op);
+    }
+    if (found.into >= 0 && isa<JointOp>(factors[found.into].op)) {
+      joint = cast<JointOp>(factors[found.into].op);
+      auto back = cast<JointOp>(factors[found.from].op);
+      for (auto [a, b] : llvm::zip(joint->getOperands(), back->getOperands()))
+        if (argumentOf(a) < 0 || argumentOf(a) != argumentOf(b))
+          return false;
+    } else if (found.into >= 0) {
+      into = cast<MixOp>(factors[found.into].op);
+      from = cast<MixOp>(factors[found.from].op);
+    }
+    if (found.real_in >= 0) {
+      real = cast<RealPartOp>(factors[found.real_in].op);
+      realBack = cast<RealPartOp>(factors[found.real_out].op);
+      if (argumentOf(real.getCount()) < 0 || argumentOf(realBack.getCount()) < 0)
+        return false;
+      if (real.getScale()) {
+        // The same scale back, and as an adjoint.
+        scale = argumentOf(real.getScale());
+        if (scale < 0 || !realBack.getScale() || argumentOf(realBack.getScale()) != scale ||
+            factors[found.real_in].adjoint || !factors[found.real_out].adjoint)
+          return false;
+        auto c = dyn_cast<ComplexType>(
+            cast<RankedTensorType>(real.getScale().getType()).getElementType());
+        if (!c || !c.getElementType().isF32())
+          return false;
+      } else if (realBack.getScale()) {
+        return false;
+      }
+    }
+    lines = static_cast<Lines>(found.lines);
+    cropped = found.cropped;
+    return true;
+  }
+};
+
+/// A multiplication as the kernels will read it: its weights cover the `d`
+/// transformed axes, or some of them (an axis of static length one is
+/// broadcast), and any of the axes before, of data of rank `rank`.
+bool pointwiseOf(const Factor &f, unsigned d, unsigned rank, Pointwise &p) {
+  auto m = dyn_cast<MultiplyOp>(f.op);
+  if (!m)
+    return false;
+  int arg = argumentOf(m.getWeights());
+  if (arg < 0)
+    return false;
+  auto wtype = cast<RankedTensorType>(m.getWeights().getType());
+  Type elem = wtype.getElementType();
+  p.arg = arg;
+  p.rank = wtype.getRank();
+  p.conj = f.adjoint;
+  if (m.getPairs()) {
+    // (re, im) along one more axis, the innermost (mr.Coils in half
+    // precision).
+    if (!elem.isBF16() || p.rank < 1)
+      return false;
+    p.rank -= 1;
+    p.pairs = p.complex = true;
+  }
+  if (auto c = dyn_cast<ComplexType>(elem)) {
+    p.complex = true;
+    if (!c.getElementType().isF32())
+      return false;
+  } else if (elem.isBF16()) {
+    p.bf16 = !p.pairs;
+  } else if (!elem.isF32()) {
+    return false;
+  }
+  for (unsigned i = 0; i < d; ++i) {
+    int k = static_cast<int>(p.rank) - static_cast<int>(d) + static_cast<int>(i);
+    if (k >= 0 && wtype.isDynamicDim(k))
+      p.along[i] = k;
+    else if (k >= 0 && wtype.getDimSize(k) != 1)
+      return false;
+    else
+      p.partial = true;
+  }
+  return p.rank <= rank;
+}
+
+const char *ctypeOf(const Pointwise &p) {
+  return p.pairs ? "__nv_bfloat16" : p.complex ? "cplx" : p.bf16 ? "__nv_bfloat16" : "float";
+}
+
+/// The coordinates c0.. along the transformed axes of place g in a grid of
+/// the sizes `sizes`.
+void emitCoordinates(raw_ostream &os, unsigned d, const char *sizes) {
+  os << "\t\tconst size_t c" << d - 1 << " = g % " << sizes << "[" << d - 1 << "];\n";
+  if (d == 2)
+    os << "\t\tconst size_t c0 = g / " << sizes << "[1];\n";
+  else if (d == 3)
+    os << "\t\tconst size_t c1 = (g / " << sizes << "[2]) % " << sizes << "[1];\n"
+       << "\t\tconst size_t c0 = g / ((size_t)" << sizes << "[2] * " << sizes << "[1]);\n";
+  for (unsigned i = 0; i < d; ++i)
+    os << "\t\t(void)c" << i << ";\n";
+}
+
+/// v times the weight at place g, or at its coordinates where the weight
+/// does not vary along every transformed axis.
+void emitWeight(raw_ostream &os, unsigned d, const char *sizes, const Pointwise &p) {
+  std::string at = "g";
+  if (p.partial) {
+    at = "0";
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        at = "(" + at + ") * " + sizes + "[" + std::to_string(i) + "] + c" + std::to_string(i);
+  }
+  std::string w = (p.pairs ? "pair_of(r.w" : "r.w") + std::to_string(p.arg) + (p.pairs ? ", " + at + ")" : "[" + at + "]");
+  if (p.complex)
+    os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
+  else
+    os << "\t\tv = cscale(v, widen(" << w << "));\n";
+}
+
+/// The kernel's signature: the arguments of the function it stands for, a
+/// memref as two pointers, an offset, its sizes and its strides.
+void emitSignature(raw_ostream &os, func::FuncOp fn) {
+  os << "extern \"C\" int " << fn.getSymName() << "(";
+  FunctionType type = fn.getFunctionType();
+  for (unsigned a = 0; a < type.getNumInputs(); ++a) {
+    if (a)
+      os << ", ";
+    if (auto mt = dyn_cast<MemRefType>(type.getInput(a))) {
+      os << "void* b" << a << ", void* a" << a << ", int64_t o" << a;
+      for (int64_t k = 0; k < mt.getRank(); ++k)
+        os << ", int64_t z" << a << "_" << k;
+      for (int64_t k = 0; k < mt.getRank(); ++k)
+        os << ", int64_t t" << a << "_" << k;
+    } else {
+      os << "int64_t a" << a;
+    }
+  }
+  os << ")\n";
+}
+
+/// Where a kernel for a processor has seen that it takes the product, and before it
+/// does anything: what it can do beside writing its answer into an array nobody reads,
+/// for a caller that asks (`Tune::ask`, lines.cuh).  `place`: the input and the output may
+/// be one array, as every place of the image is read before it is written and not
+/// after; `adds`: the answer can be added to what the output holds (`keeps`).  `later`:
+/// the passes for a card say so themselves, once they know that they take the lengths.
+void emitAble(raw_ostream &os, bool place, bool adds, bool later = false) {
+  os << (later ? "#ifdef MRLANG_LINES_LIBRARY" : "#ifndef __CUDACC__") << "\n\tif (queried())\n\t\treturn ABLE" << (place ? " | IN_PLACE" : "")
+     << (adds ? " | ADDS" : "") << ";\n\n#endif\n";
+}
+
+/// Transforms that stand alone, forward or adjoint, each a stage: one pass
+/// along each of its axes.  What comes before the first is in what the
+/// first pass loads (through a centred zero-fill, if there is one); what
+/// follows a stage is in what its last pass stores; the last pass of all
+/// scales, crops, and writes the result.  The data is a block of up to
+/// three axes, with a leading axis (coils) looped over on the host that
+/// may be made on the way in or summed on the way out.  Where a chain turns
+/// back, a matrix may take several images together (a subspace, segments):
+/// then every pass is taken for each of them, and between the passes there
+/// and back one more goes over all of them.
+/// Returns false, having written nothing, for a product that is not that.
+bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef output) {
+  FFTOp first = plan.stages.front().fft;
+  unsigned rank = first.getType().getCodomain().getRank();
+
+  int64_t low = rank;
+  for (const Stage &st : plan.stages) {
+    if (st.fft.getType().getCodomain().getRank() != rank || st.fft.getAxes().empty())
+      return false;
+    for (int64_t a : st.fft.getAxes())
+      low = std::min(low, a);
+  }
+  MixOp mix, up;
+  size_t turn = 0; // the stage it follows
+  for (size_t i = 0; i < plan.stages.size(); ++i)
+    if (plan.stages[i].mix) {
+      mix = plan.stages[i].mix;
+      up = plan.stages[i].up;
+      turn = i;
+    }
+  const bool rows = static_cast<bool>(mix), pair = static_cast<bool>(up);
+  unsigned lead = low >= 1 ? 1 : 0;
+  if (rows) {
+    lead = mix.getAxis() + 1;
+    if (lead > 2 || low < static_cast<int64_t>(lead) || mix.getPlaces())
+      return false;
+  }
+  if (rank < 1 + lead || rank > 3 + lead)
+    return false;
+  unsigned d = rank - lead;
+  bool coils = lead == (rows ? 2 : 1);
+  unsigned inRank = cast<RankedTensorType>(apply.getInput().getType()).getRank();
+  unsigned outRank = cast<RankedTensorType>(apply.getType()).getRank();
+  if (inRank < d || inRank > rank || outRank < d || outRank > rank)
+    return false;
+  bool coilsIn = inRank == d + 1, coilsOut = outRank == d + 1;
+  // One image spread over the segments on the way in, and added up again.
+  bool spread = false;
+  if (rows) {
+    spread = pair && coils && inRank == d;
+    if (inRank != outRank || inRank != d + (spread ? 0 : 1))
+      return false;
+    coilsIn = coilsOut = false;
+  }
+  // The passes, in the order they are taken.
+  struct Pass {
+    unsigned axis;
+    bool centred;
+    bool fwd;
+    ArrayRef<Factor> after;
+  };
+  SmallVector<Pass> passes;
+  size_t mixAfter = 0; // the pass the matrix follows
+  for (const Stage &st : plan.stages) {
+    SmallVector<int64_t> axes(st.fft.getAxes().begin(), st.fft.getAxes().end());
+    llvm::sort(axes);
+    for (int64_t a : axes)
+      passes.push_back({static_cast<unsigned>(a - lead), st.fft.getCentered(), !st.back, {}});
+    passes.back().after = st.after;
+    if (rows && &st == &plan.stages[turn])
+      mixAfter = passes.size() - 1;
+  }
+
+  auto changes = [](ArrayRef<Factor> fs) {
+    unsigned n = 0;
+    for (const Factor &f : fs) {
+      auto t = cast<MultiplyOp>(f.op).getType();
+      if (t.getDomain().getRank() != t.getCodomain().getRank())
+        ++n;
+    }
+    return n;
+  };
+  for (size_t i = 0; i + 1 < passes.size(); ++i)
+    if (changes(passes[i].after))
+      return false;
+  const unsigned also = spread ? 1 : 0;
+  if (changes(plan.load) != (coils && !coilsIn ? 1u : 0u) + also ||
+      changes(passes.back().after) + changes(plan.tail) != (coils && !coilsOut ? 1u : 0u) + also)
+    return false;
+
+  auto pointwiseAll = [&](ArrayRef<Factor> fs, SmallVectorImpl<Pointwise> &out) {
+    for (const Factor &f : fs) {
+      Pointwise p;
+      if (!pointwiseOf(f, d, rank, p))
+        return false;
+      out.push_back(p);
+    }
+    return true;
+  };
+  SmallVector<Pointwise> R, Tl;
+  SmallVector<SmallVector<Pointwise>> A(passes.size());
+  if (!pointwiseAll(plan.load, R) || !pointwiseAll(plan.tail, Tl))
+    return false;
+  for (size_t i = 0; i < passes.size(); ++i)
+    if (!pointwiseAll(passes[i].after, A[i]))
+      return false;
+
+  FunctionType type = fn.getFunctionType();
+  int in = argumentOf(apply.getInput());
+  unsigned out = type.getNumInputs() - 1;
+  if (in < 0)
+    return false;
+  // The matrix's weights, and what a matrix onto the samples has between it
+  // and its adjoint, which the pass before then does not store.
+  Pointwise K;
+  SmallVector<Pointwise> Bt;
+  std::string count = "1";
+  if (rows) {
+    auto wtype = cast<RankedTensorType>(mix.getWeights().getType());
+    int arg = argumentOf(mix.getWeights());
+    unsigned first = pair ? 2 : 1, trail = wtype.getRank() - first;
+    if (arg < 0 || trail < 1 || trail > d || (!pair && trail != d) ||
+        (pair && (argumentOf(up.getWeights()) != arg || up.getAxis() != mix.getAxis())))
+      return false;
+    K.arg = arg;
+    K.rank = wtype.getRank();
+    K.partial = trail < d;
+    Type elem = wtype.getElementType();
+    if (auto c = dyn_cast<ComplexType>(elem)) {
+      K.complex = true;
+      if (!c.getElementType().isF32())
+        return false;
+    } else if (elem.isBF16()) {
+      K.bf16 = true;
+    } else if (!elem.isF32()) {
+      return false;
+    }
+    for (unsigned i = d - trail; i < d; ++i) {
+      if (!wtype.isDynamicDim(first + i - (d - trail)))
+        return false;
+      K.along[i] = first + i - (d - trail);
+    }
+    if (pair) {
+      Bt = A[mixAfter];
+      A[mixAfter].clear();
+      count = "(size_t)z" + std::to_string(arg) + "_1";
+    } else {
+      count = "(size_t)z" + std::to_string(in) + "_0";
+    }
+  }
+  // The number of coils: off the data that has the axis, or off the
+  // weights that make it.
+  std::string coilCount = "1";
+  if (coilsOut) {
+    coilCount = "(size_t)z" + std::to_string(out) + "_0";
+  } else if (coilsIn) {
+    coilCount = "(size_t)z" + std::to_string(in) + "_0";
+  } else if (coils) {
+    coilCount.clear();
+    for (const Pointwise &p : R)
+      if (p.rank == rank)
+        coilCount = "(size_t)z" + std::to_string(p.arg) + "_0";
+    if (coilCount.empty())
+      return false;
+  }
+
+  // Zero-filled and cropped again: the block is neither the input nor the
+  // output, and its sizes are read off a weight between the passes that
+  // covers every axis.
+  const Pointwise *between = nullptr;
+  if (plan.resize && plan.crop) {
+    for (auto &a : A)
+      for (const Pointwise &p : a)
+        if (!between && llvm::all_of(ArrayRef<int>(p.along, d), [](int x) { return x >= 0; }))
+          between = &p;
+    if (!between && rows && !K.partial)
+      between = &K;
+    for (const Pointwise &p : Bt)
+      if (!between && llvm::all_of(ArrayRef<int>(p.along, d), [](int x) { return x >= 0; }))
+        between = &p;
+    if (!between)
+      return false;
+  }
+
+  std::error_code ec;
+  llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
+  if (ec)
+    return false;
+
+  std::string name = fn.getSymName().str();
+  bool resized = static_cast<bool>(plan.resize), cropped = static_cast<bool>(plan.crop);
+  bool sums = coils && !coilsOut;
+  bool buffered = rows || passes.size() > 1;
+
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n"
+     << "#include <math.h>\n\n#include \"lines.cuh\"\n\n"
+     << "using namespace mrlang_lines;\n\nnamespace " << name << "_ns MRLANG_LOCAL {\n\n";
+  // n: the block the passes run over; m: the image a zero-fill reads from
+  // or a crop writes to, which lies `off` into the block.
+  os << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tcplx* buf;\n"
+     << "\tsize_t n[3];\n\tsize_t m[3];\n\tsize_t off[3];\n\tLength len[3];\n\tfloat scale;\n";
+  if (rows)
+    os << "\tsize_t block, entry; /* from an image to the next, from an entry of the matrix to the next */\n"
+       << "\tunsigned count;\n";
+  SmallVector<unsigned> seen;
+  auto once = [&](ArrayRef<Pointwise> ps, auto fnc) {
+    for (const Pointwise &p : ps)
+      if (!llvm::is_contained(seen, p.arg)) {
+        seen.push_back(p.arg);
+        fnc(p);
+      }
+  };
+  auto everywhere = [&](auto fnc) {
+    once(R, fnc);
+    for (auto &a : A)
+      once(a, fnc);
+    once(Tl, fnc);
+    once(Bt, fnc);
+    if (rows)
+      once(K, fnc);
+  };
+  everywhere([&](const Pointwise &p) { os << "\tconst " << ctypeOf(p) << "* w" << p.arg << ";\n"; });
+  os << "};\n\n";
+
+  auto partial = [](ArrayRef<Pointwise> ps) {
+    return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
+  };
+  // Place G of the block as place g of the image, with its coordinates
+  // there; `outside` is what a place off the image gives.
+  auto intoImage = [&](const char *outside) {
+    os << "\t\tsize_t g = 0;\n";
+    for (unsigned i = 0; i < d; ++i) {
+      std::string c = "G";
+      if (d == 2)
+        c = i == 0 ? "(G / r.n[1])" : "(G % r.n[1])";
+      else if (d == 3)
+        c = i == 0 ? "(G / (r.n[1] * r.n[2]))" : i == 1 ? "((G / r.n[2]) % r.n[1])" : "(G % r.n[2])";
+      os << "\t\tconst size_t c" << i << " = " << c << " - r.off[" << i << "];\n"
+         << "\t\tif (c" << i << " >= r.m[" << i << "])\n\t\t\t" << outside << ";\n"
+         << "\t\tg = g * r.m[" << i << "] + c" << i << ";\n";
+    }
+  };
+  auto loadSource = [&] {
+    if (resized) {
+      os << "\tMRLANG_DEVICE cplx load(size_t G) const\n\t{\n";
+      intoImage("return cplx{ 0.f, 0.f }");
+      os << "\t\tcplx v = r.src[g];\n";
+      for (const Pointwise &p : R)
+        emitWeight(os, d, "r.m", p);
+    } else {
+      os << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
+      if (partial(R))
+        emitCoordinates(os, d, "r.n");
+      for (const Pointwise &p : R)
+        emitWeight(os, d, "r.n", p);
+    }
+    os << "\t\treturn v;\n\t}\n";
+  };
+  for (size_t i = 0; i < passes.size(); ++i) {
+    bool last = i + 1 == passes.size();
+    os << "struct P" << i << " {\n\tRun r;\n";
+    if (i == 0)
+      loadSource();
+    else
+      os << "\tMRLANG_DEVICE cplx load(size_t g) const { return r.buf[g]; }\n";
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+    if (partial(A[i]))
+      emitCoordinates(os, d, "r.n");
+    for (const Pointwise &p : A[i])
+      emitWeight(os, d, "r.n", p);
+    if (!last) {
+      os << "\t\tr.buf[g] = v;\n\t}\n};\n\n";
+      continue;
+    }
+    os << "\t\tv = cscale(v, r.scale);\n";
+    const char *write = sums ? "\t\tr.dst[g] = cadd(r.dst[g], v);\n" : "\t\tr.dst[g] = v;\n";
+    if (cropped) {
+      os << "\t\tput(g, v);\n\t}\n"
+         << "\tMRLANG_DEVICE void put(size_t G, cplx v) const\n\t{\n";
+      intoImage("return");
+      for (const Pointwise &p : Tl)
+        emitWeight(os, d, "r.m", p);
+      os << write;
+    } else {
+      os << write;
+    }
+    os << "\t}\n};\n\n";
+  }
+  if (rows) {
+    // Every place of all the images in registers at once: loaded through
+    // the matrix, stored where they were.
+    std::string at = "g";
+    if (K.partial) {
+      at = "0";
+      for (unsigned i = 0; i < d; ++i)
+        if (K.along[i] >= 0)
+          at = "(" + at + ") * r.n[" + std::to_string(i) + "] + c" + std::to_string(i);
+    }
+    const std::string w = "r.w" + std::to_string(K.arg);
+    os << "struct Mixing {\n\tRun r;\n";
+    if (pair) {
+      os << "\tMRLANG_DEVICE cplx between(size_t g, cplx v) const\n\t{\n";
+      if (partial(Bt))
+        emitCoordinates(os, d, "r.n");
+      for (const Pointwise &p : Bt)
+        emitWeight(os, d, "r.n", p);
+      os << "\t\t(void)g;\n\t\treturn v;\n\t}\n";
+    }
+    os << "\ttemplate <unsigned R>\n\tMRLANG_DEVICE void mixed(size_t g) const\n\t{\n"
+       << "\t\tconst unsigned count = (0 != R) ? R : r.count;\n"
+       << "\t\tcplx v[(0 != R) ? R : MRLANG_LINES_MOST];\n\n"
+       << "\t\tMRLANG_UNROLL\n\t\tfor (unsigned c = 0; c < count; c++)\n"
+       << "\t\t\tv[c] = r.buf[c * r.block + g];\n\n";
+    if (K.partial)
+      emitCoordinates(os, d, "r.n");
+    os << "\t\tconst size_t at = " << at << ";\n";
+    if (pair) {
+      const std::string m = w + "[c * r.entry + at]";
+      os << "\t\tcplx s = czero();\n\n\t\tMRLANG_UNROLL\n\t\tfor (unsigned c = 0; c < count; c++)\n"
+         << "\t\t\ts = cadd(s, " << (K.complex ? "cmul(v[c], " + m + ")" : "cscale(v[c], widen(" + m + "))")
+         << ");\n\n\t\ts = between(g, s);\n\n\t\tMRLANG_UNROLL\n"
+         << "\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\tr.buf[c * r.block + g] = "
+         << (K.complex ? "cmulc(s, " + m + ")" : "cscale(s, widen(" + m + "))") << ";\n";
+    } else {
+      // The upper triangle, entry (lo, hi) at lo + hi (hi + 1) / 2; the
+      // lower is its conjugate.
+      os << "\t\tcplx o[(0 != R) ? R : MRLANG_LINES_MOST];\n\n"
+         << "\t\tMRLANG_UNROLL\n\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\to[c] = czero();\n\n"
+         << "\t\tMRLANG_UNROLL\n\t\tfor (unsigned hi = 0; hi < count; hi++)\n"
+         << "\t\t\tMRLANG_UNROLL\n\t\t\tfor (unsigned lo = 0; lo <= hi; lo++) {\n\n"
+         << "\t\t\t\tconst " << (K.complex ? "cplx" : "float") << " m = " << (K.complex ? "" : "widen(") << w
+         << "[(size_t)(lo + hi * (hi + 1) / 2) * r.entry + at]" << (K.complex ? "" : ")") << ";\n"
+         << "\t\t\t\to[lo] = cadd(o[lo], " << (K.complex ? "cmul" : "cscale") << "(v[hi], m));\n\n"
+         << "\t\t\t\tif (lo != hi)\n\t\t\t\t\to[hi] = cadd(o[hi], " << (K.complex ? "cmulc" : "cscale")
+         << "(v[lo], m));\n\t\t\t}\n\n"
+         << "\t\tMRLANG_UNROLL\n\t\tfor (unsigned c = 0; c < count; c++)\n"
+         << "\t\t\tr.buf[c * r.block + g] = o[c];\n";
+    }
+    os << "\t}\n\n\tMRLANG_DEVICE char load(size_t) const { return 0; }\n"
+       << "\tMRLANG_DEVICE void store(size_t g, char) const\n\t{\n\t\tswitch (r.count) {\n";
+    for (unsigned k = 2; k <= 8; k++)
+      os << "\t\tcase " << k << ": mixed<" << k << ">(g); return;\n";
+    os << "\t\tdefault: mixed<0>(g);\n\t\t}\n\t}\n};\n\n";
+  }
+  os << "} // namespace\n\n";
+
+  emitSignature(os, fn);
+  os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+  // The block's sizes: the input's, or the output's after a zero-fill.
+  unsigned big = resized ? out : static_cast<unsigned>(in);
+  unsigned bigRank = resized ? outRank : inRank;
+  unsigned small = resized ? static_cast<unsigned>(in) : out;
+  unsigned smallRank = resized ? inRank : outRank;
+  for (unsigned i = 0; i < 3; ++i) {
+    if (i < d) {
+      if (between)
+        os << "\tr.n[" << i << "] = (size_t)z" << between->arg << "_" << between->along[i] << ";\n"
+           << "\tif ((size_t)z" << out << "_" << outRank - d + i << " != (size_t)z" << in << "_" << inRank - d + i
+           << ")\n\t\treturn 1;\n";
+      else
+        os << "\tr.n[" << i << "] = (size_t)z" << big << "_" << bigRank - d + i << ";\n";
+      if (resized || cropped)
+        os << "\tr.m[" << i << "] = (size_t)z" << small << "_" << smallRank - d + i << ";\n";
+      else
+        os << "\tr.m[" << i << "] = r.n[" << i << "];\n";
+    } else {
+      os << "\tr.n[" << i << "] = 1;\n\tr.m[" << i << "] = 1;\n";
+    }
+    os << "\tif (r.m[" << i << "] > r.n[" << i << "])\n\t\treturn 1;\n"
+       << "\tr.off[" << i << "] = r.n[" << i << "] / 2 - r.m[" << i << "] / 2;\n";
+  }
+  os << "\n\tif (";
+  for (size_t i = 0; i < passes.size(); ++i) {
+    unsigned a = passes[i].axis;
+    os << (i ? " || " : "") << "!length_of((unsigned)r.n[" << a << "], &r.len[" << a
+       << "]) || (0 == " << (a + 1 == d ? "row_tile_of" : "tile_of") << "((unsigned)r.n[" << a << "]))";
+    if (passes[i].centred)
+      os << " || (r.n[" << a << "] & 1)";
+  }
+  os << ")\n\t\treturn 1;\n\n";
+  auto whole = [&](const Pointwise &p, const char *sizes) {
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != " << sizes << "[" << i
+           << "])\n\t\treturn 1;\n";
+  };
+  for (const Pointwise &p : R)
+    whole(p, resized ? "r.m" : "r.n");
+  for (auto &a : A)
+    for (const Pointwise &p : a)
+      whole(p, "r.n");
+  for (const Pointwise &p : Tl)
+    whole(p, "r.m");
+  for (const Pointwise &p : Bt)
+    whole(p, "r.n");
+  if (rows) {
+    whole(K, "r.n");
+    os << "\tif (" << count << " > MRLANG_LINES_MOST)\n\t\treturn 1;\n";
+    if (pair)
+      os << "\tif (1 != z" << K.arg << "_0)\n\t\treturn 1;\n";
+  }
+  os << "\tconst size_t V = r.n[0] * r.n[1] * r.n[2];\n"
+     << "\tconst size_t M = r.m[0] * r.m[1] * r.m[2];\n"
+     << "\tconst size_t Vin = " << (resized ? "M" : "V") << ", Vout = " << (cropped ? "M" : "V") << ";\n"
+     << "\t(void)M;\n\t(void)Vin;\n"
+     << "\tconst size_t coils = " << coilCount << ";\n"
+     << "\tconst size_t count = " << count << ";\n";
+  os << "\tcudaStream_t s = stream();\n"
+     << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
+     << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n\n"
+     << "\tr.scale = 1.f / sqrtf((float)(1";
+  for (const Pass &p : passes)
+    os << " * r.n[" << p.axis << "]";
+  os << "));\n";
+  std::string halves;
+  for (const Pass &p : passes)
+    if (p.centred)
+      halves += (halves.empty() ? "" : " + ") + ("r.n[" + std::to_string(p.axis) + "] / 2");
+  if (!halves.empty())
+    os << "\n\tif ((" << halves << ") & 1)\n\t\tr.scale = -r.scale;\n";
+  if (buffered)
+    os << "\n\tcplx* all = (cplx*)scratch(0, sizeof(cplx) * V * count);\n\tr.buf = all;\n\n"
+       << "\tif (nullptr == all)\n\t\treturn 2;\n";
+  else
+    os << "\n\tr.buf = nullptr;\n";
+  if (sums)
+    os << "\n\tif (!keeps() && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * Vout" << (rows && !spread ? " * count" : "") << ", s)))\n\t\treturn 3;\n";
+  os << "\n\tbool ok = true;\n\n\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n"
+     << "\t\tr.src = src + " << (coilsIn ? "c * Vin" : "0") << ";\n"
+     << "\t\tr.dst = dst + " << (coilsOut ? "c * Vout" : "0") << ";\n";
+  // Where the weights of this coil and of this image start.
+  auto point = [&](const Pointwise &p) {
+    os << "\t\tr.w" << p.arg << " = (const " << ctypeOf(p) << "*)a" << p.arg << " + o" << p.arg;
+    unsigned before = p.rank > d ? p.rank - d : 0;
+    for (unsigned k = 0; k < before && !(rows && p.arg == K.arg); ++k) {
+      bool isCoil = coils && lead - before + k == 0;
+      os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : " << (isCoil ? "c" : "b") << ") * t" << p.arg << "_"
+         << k;
+    }
+    os << ";\n";
+  };
+  // The passes from `from` on, for one image after the other.
+  auto images = [&](bool open) {
+    if (!rows)
+      return;
+    if (!open) {
+      os << "\t\t}\n";
+      return;
+    }
+    os << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
+       << "\t\tr.buf = all + b * V;\n";
+    if (!spread)
+      os << "\t\tr.src = src + b * Vin;\n\t\tr.dst = dst + b * Vout;\n";
+  };
+  if (rows)
+    os << "\t\tr.count = (unsigned)count;\n\t\tr.block = V;\n"
+       << "\t\tr.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
+  images(true);
+  seen.clear();
+  everywhere(point);
+  std::string nx = "r.n[" + std::to_string(d - 1) + "]";
+  os << "\n";
+  for (size_t i = 0; i < passes.size(); ++i) {
+    unsigned a = passes[i].axis;
+    if (rows && i == mixAfter + 1) {
+      images(false);
+      os << "\n\t\t{\n\t\t\tconst size_t b = 0;\n\t\t\t(void)b;\n\t\t\tr.buf = all;\n";
+      seen.clear();
+      once(Bt, point);
+      once(K, point);
+      os << "\t\t\tok = ok && pass_each(V, Mixing{ r }, s);\n\t\t}\n\n";
+      images(true);
+      seen.clear();
+      everywhere(point);
+    }
+    const char *centred = passes[i].centred ? "1" : "0";
+    const bool fwd = passes[i].fwd;
+    const char *dir = fwd ? "true" : "false";
+    const char *gather = fwd ? "0" : "1", *scatter = fwd ? "1" : "0";
+    std::string op = "P" + std::to_string(i) + "{ r }";
+    if (a == d - 1) {
+      os << "\t\tok = ok && pass_row(V / " << nx << ", r.len[" << a << "], " << op << ", s, " << dir << ", "
+         << centred << ");\n";
+      continue;
+    }
+    // Lines along an outer axis: `apart` between their places, `rows` of
+    // them side by side in each of the nx columns' planes.
+    std::string apart, offset, rows;
+    if (d == 2) {
+      apart = nx, offset = nx, rows = "(size_t)1";
+    } else if (a == 0) {
+      apart = "r.n[1] * r.n[2]", offset = nx, rows = "r.n[1]";
+    } else {
+      apart = nx, offset = nx + " * r.n[1]", rows = "r.n[0]";
+    }
+    os << "\t\t{\n\t\t\tGeom m = { " << nx << ", " << apart << ", " << offset << ", " << apart << ", " << offset
+       << ", (unsigned)r.n[" << a << "], (unsigned)r.n[" << a << "], " << gather << ", " << scatter << ", "
+       << centred << " };\n"
+       << "\t\t\tok = ok && pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
+  }
+  images(false);
+  os << "\t}\n\n\treturn ran(ok);\n}\n";
+  return true;
+}
+
+/// Whether factor `i` comes back at the end, with the same arguments and as
+/// the adjoint.
+bool undone(ArrayRef<Factor> factors, size_t i) {
+  const Factor &f = factors[i], &g = factors[factors.size() - 1 - i];
+  if (f.op->getName() != g.op->getName() || f.op->getAttrDictionary() != g.op->getAttrDictionary() ||
+      f.adjoint || !g.adjoint)
+    return false;
+  auto given = [](Value x, Value y) { return argumentOf(x) >= 0 && argumentOf(x) == argumentOf(y); };
+  for (auto [x, y] : llvm::zip(f.op->getOperands(), g.op->getOperands())) {
+    // Weights made of the same smaller arrays (mri.expand).
+    auto a = x.getDefiningOp<ExpandOp>(), b = y.getDefiningOp<ExpandOp>();
+    if (!a || !b) {
+      if (!given(x, y))
+        return false;
+      continue;
+    }
+    if (a->getNumOperands() != b->getNumOperands())
+      return false;
+    for (auto [v, w] : llvm::zip(a->getOperands(), b->getOperands()))
+      if (!given(v, w))
+        return false;
+  }
+  return true;
+}
+
+/// Coil maps made of a small array by a matrix along each axis of the volume:
+/// the arguments, the array's first.  `lead` axes of one entry follow the coils.
+bool madeOf(const Factor &f, unsigned d, unsigned lead, SmallVectorImpl<int> &args) {
+  auto m = dyn_cast<MultiplyOp>(f.op);
+  auto made = m ? m.getWeights().getDefiningOp<ExpandOp>() : ExpandOp();
+  if (!made || m.getPairs() || made.getBy().size() != d)
+    return false;
+  auto type = cast<RankedTensorType>(made.getType());
+  auto elem = dyn_cast<ComplexType>(type.getElementType());
+  if (!elem || !elem.getElementType().isF32() || type.getRank() != d + 1 + lead ||
+      (lead && type.getDimSize(1) != 1))
+    return false;
+  for (Value v : made->getOperands())
+    args.push_back(argumentOf(v));
+  return !llvm::is_contained(args, -1);
+}
+
+/// The real image that a product starts and ends with, as an argument, or -1.
+int scaledBy(ArrayRef<Factor> factors, unsigned d, unsigned rank) {
+  Pointwise before, after;
+  if (!pointwiseOf(factors.front(), d, rank, before) || !pointwiseOf(factors.back(), d, rank, after) ||
+      before.arg != after.arg || before.rank != d || before.complex || before.bf16 || before.partial)
+    return -1;
+  return static_cast<int>(before.arg);
+}
+
+/// What `madeOf` found as `maps` (runtime/cuda/lines/made.cuh), each array
+/// without gaps, as the operator hands them over.
+void emitMade(raw_ostream &os, ArrayRef<int> made, int scale, unsigned lead = 0) {
+  auto start = [&](int arg, const char *type) {
+    os << "(" << type << ")a" << arg << " + o" << arg << ";\n";
+  };
+  os << "\tMade maps = {};\n\n\tmaps.core = ";
+  start(made[0], "const cplx*");
+  if (scale >= 0) {
+    os << "\tmaps.scale = ";
+    start(scale, "const float*");
+  }
+  for (unsigned a = 0; a + 1 < made.size(); ++a) {
+    os << "\tmaps.by[" << a << "] = ";
+    start(made[a + 1], "const cplx*");
+    os << "\tmaps.m[" << a << "] = (size_t)z" << made[a + 1] << "_1;\n"
+       << "\tif (z" << made[0] << "_" << lead + 1 + a << " != z" << made[a + 1] << "_1)\n\t\treturn 1;\n";
+  }
+  os << "\n";
+}
+
+/// Maps, a plain transform along the two outer axes of a volume, real weights of
+/// the frequencies, and the way back: nothing mixes the places along the
+/// innermost axis, so a processor takes a few of them through all coils
+/// (runtime/cuda/lines/columns.cuh).  With a temporal basis the image has its
+/// coefficients in front, which share the maps, and a packed matrix across them,
+/// one for all places of the readout, stands where the weights do.
+///
+/// Returns false, having written nothing, for a product that is not that.
+bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  const unsigned d = 3;
+  if (argumentOf(apply.getInput()) != 0)
+    return false;
+  const unsigned rank = cast<RankedTensorType>(apply.getInput().getType()).getRank(), lead = rank - d;
+  if (rank < d || lead > 1)
+    return false;
+  // A real image that the maps are multiplied by, at either end.
+  int scale = -1;
+  if (factors.size() == 7) {
+    scale = scaledBy(factors, d, rank);
+    if (scale < 0)
+      return false;
+    factors = factors.drop_front().drop_back();
+  }
+  if (factors.size() != 5 || !undone(factors, 0) || !undone(factors, 1))
+    return false;
+  Pointwise maps, weights;
+  SmallVector<int> made; // the maps' arrays, where they are not arrays themselves
+  auto fft = dyn_cast<FFTOp>(factors[1].op);
+  const int64_t first = lead + 1;
+  if (!fft || fft.getCentered() || fft.getInverse() || fft.getAxes() != ArrayRef<int64_t>{first, first + 1})
+    return false;
+  if (!madeOf(factors[0], d, lead, made) &&
+      (scale >= 0 || !pointwiseOf(factors[0], d, rank + 1, maps) || maps.rank != rank + 1 || maps.partial ||
+       !maps.complex))
+    return false;
+  if (lead) {
+    auto held = cast<RankedTensorType>(cast<MultiplyOp>(factors[0].op).getWeights().getType());
+    auto mix = dyn_cast<MixOp>(factors[2].op);
+    if (held.getDimSize(1) != 1 || !mix || !mix.getPacked() || mix.getPlaces() || mix.getAxis() != 1)
+      return false;
+    auto type = cast<RankedTensorType>(mix.getWeights().getType());
+    weights.arg = argumentOf(mix.getWeights());
+    weights.complex = isa<ComplexType>(type.getElementType());
+    if (weights.arg < 0 || type.getRank() != d + 1 || type.getDimSize(d) != 1 || !type.isDynamicDim(1) ||
+        !type.isDynamicDim(2) || !(type.getElementType().isF32() || weights.complex))
+      return false;
+    weights.along[0] = 1;
+    weights.along[1] = 2;
+  } else if (!pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16) {
+    return false;
+  }
+
+  std::error_code error;
+  llvm::raw_fd_ostream os(output, error);
+  if (error) {
+    fn.emitError() << "cannot write " << output << ": " << error.message();
+    return true;
+  }
+  const unsigned out = fn.getFunctionType().getNumInputs() - 1;
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"columns.cuh\"\n\n"
+     << "using namespace mrlang_lines;\n\n";
+  // Compiled in parts for a card (MRLANG_FIRST, lines.cuh); made maps are a processor's.
+  const char *entries = !lead ? "void" : weights.complex ? "mrlang_lines::cplx" : "float";
+  const bool rounded = made.empty() && cast<MultiplyOp>(factors[0].op).getRounded();
+  if (made.empty()) {
+    const std::string map = maps.pairs ? "<mrlang_lines::PairMaps>" : "<mrlang_lines::Maps>";
+    for (const char *pass : {"In", "Out"})
+      os << "MRLANG_KINDS(strided, mrlang_lines::Columns" << pass << map << ")\n";
+    if (lead)
+      os << "MRLANG_ACROSS_OF(" << entries << ")\n";
+    else
+      os << "#ifdef MRLANG_LINES_MANY\nMRLANG_PLANES_OF(mrlang_lines::Ahead"
+         << (rounded ? "<mrlang_lines::PackedMaps>" : map) << ", LINES)\n#endif\n";
+    os << "\n/* parts: " << (lead ? 12 : 10) << " */\n";
+  }
+  os << "#if MRLANG_FIRST\n";
+  emitSignature(os, fn);
+  os << "{\n\tColumned f = {};\n\n";
+  auto same = [&](int arg, unsigned axis, unsigned a) {
+    os << "\tif (z" << arg << "_" << axis << " != z0_" << lead + a << ")\n\t\treturn 1;\n";
+  };
+  for (unsigned a = 0; a < d; ++a) {
+    os << "\tf.n[" << a << "] = (size_t)z0_" << lead + a << ";\n";
+    if (made.empty())
+      same(maps.arg, first + a, a);
+    else
+      same(made[a + 1], 0, a);
+    if (weights.along[a] >= 0) {
+      os << "\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << weights.along[a] << ";\n";
+      same(weights.arg, weights.along[a], a);
+    }
+    if (scale >= 0)
+      same(scale, a, a);
+  }
+  auto start = [&](int arg, const char *type = "const cplx*") {
+    os << "(" << type << ")a" << arg << " + o" << arg;
+  };
+  os << "\tf.coils = (size_t)z" << (made.empty() ? maps.arg : made[0]) << "_0;\n\tf.src = ";
+  start(0);
+  os << ";\n\tf.dst = ";
+  start(out, "cplx*");
+  os << ";\n\tf." << (!lead ? "weights" : weights.complex ? "turned" : "matrix") << " = ";
+  start(weights.arg, weights.complex ? "const cplx*" : "const float*");
+  if (lead)
+    os << ";\n\tf.rank = (size_t)z0_0;\n\tf.entry = (size_t)t" << weights.arg << "_0;\n"
+       << "\tf.between[0] = (size_t)t0_0;\n\tf.between[1] = (size_t)t" << out << "_0;\n"
+       << "\tif ((size_t)z" << weights.arg << "_0 != f.rank * (f.rank + 1) / 2)\n\t\treturn 1";
+  os << ";\n\tf.adds = keeps();\n\n";
+  emitAble(os, true, true);
+  if (made.empty()) {
+    os << "\treturn columned<" << entries << (rounded ? ", true" : "") << ">(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
+    start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
+    os << ", (size_t)t" << maps.arg << "_0 });\n}\n#endif\n";
+    return true;
+  }
+  emitMade(os, made, scale, lead);
+  os << "\treturn columned<" << entries << ">(f, maps);\n}\n#endif\n";
+  return true;
+}
+
+/// The normal operator of coil maps and a regular pattern: maps, places that
+/// fall on each other added (mri.fold), at most one transform along one of the
+/// folded axes and weights there, or in their place a second fold, and all of it
+/// back.  One pass over the image (runtime/cuda/lines/fold.cuh): what is
+/// written here is the kernel's arguments put in its terms.  The innermost axis
+/// must not fold: a block takes neighbours along it.
+/// Returns false, having written nothing, for a product that is not that.
+bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  // Maps made where they are used, and a real image they are multiplied by.
+  int scale = -1;
+  SmallVector<int> made;
+  if (factors.size() > 2 && madeOf(factors[1], 3, 0, made)) {
+    scale = scaledBy(factors, 3, 3);
+    if (scale < 0)
+      return false;
+    factors = factors.drop_front().drop_back();
+  } else if (!factors.empty()) {
+    made.clear();
+    if (!madeOf(factors[0], 3, 0, made))
+      made.clear();
+  }
+  const size_t count = factors.size();
+  if (count < 4)
+    return false;
+  auto inputType = cast<RankedTensorType>(apply.getInput().getType());
+  auto resultType = cast<RankedTensorType>(apply.getType());
+  const unsigned d = inputType.getRank(), rank = d + 1;
+  if (d < 2 || d > 3 || resultType.getRank() != d)
+    return false;
+
+  auto mirrored = [&](size_t i) { return undone(factors, i); };
+
+  Pointwise maps;
+  if (!mirrored(0) || !isa<FoldOp>(factors[1].op) || !mirrored(1) || (!made.empty() && d != 3))
+    return false;
+  if (made.empty() && (!pointwiseOf(factors[0], d, rank, maps) || maps.rank != rank || maps.partial || !maps.complex))
+    return false;
+  auto spanOf = [&](FoldOp f, unsigned &axis, unsigned &k) {
+    k = cast<RankedTensorType>(f.getPhases().getType()).getRank();
+    axis = static_cast<unsigned>(f.getAxis()) - 1; // of the image
+    return f.getAxis() >= 1 && axis + k <= d;
+  };
+  FoldOp first = cast<FoldOp>(factors[1].op), second;
+  unsigned axis, k;
+  if (!spanOf(first, axis, k))
+    return false;
+  // Where the innermost axis folds, the places along the readout are in front
+  // of the plane and not behind it (_layout.py, Flat): the kernel of a plane.
+  const unsigned lead = axis + k == d ? 1 : 0;
+  if (lead && (d != 3 || axis < 1 || !made.empty()))
+    return false;
+
+  size_t i = 2;
+  unsigned along = axis + k - 1;
+  FFTOp fft;
+  if (i < count && isa<FFTOp>(factors[i].op)) {
+    fft = cast<FFTOp>(factors[i].op);
+    if (!mirrored(i) || fft.getCentered() || fft.getInverse() || fft.getAxes().size() != 1)
+      return false;
+    along = static_cast<unsigned>(fft.getAxes()[0]) - 1;
+    if (along < axis || along >= axis + k)
+      return false;
+    ++i;
+  }
+  int weights = -1;
+  Pointwise W;
+  if (fft && i < count && isa<FoldOp>(factors[i].op)) {
+    // Lines that fold onto each other after their transform: only the other
+    // axis changes.
+    second = cast<FoldOp>(factors[i].op);
+    unsigned at, both;
+    if (!mirrored(i) || !spanOf(second, at, both) || both != 2 || k != 1 || at != lead)
+      return false;
+    ++i;
+  } else if (i < count && isa<MultiplyOp>(factors[i].op)) {
+    // Once, in the middle.
+    if (count != 2 * i + 1 || factors[i].adjoint)
+      return false;
+    auto type = cast<RankedTensorType>(cast<MultiplyOp>(factors[i].op).getWeights().getType());
+    weights = argumentOf(cast<MultiplyOp>(factors[i].op).getWeights());
+    if (weights < 0 || !type.getElementType().isF32() || type.getRank() > d - lead)
+      return false;
+    W.rank = type.getRank();
+  }
+  if (count != 2 * i + (weights >= 0 ? 1 : 0))
+    return false;
+
+  std::error_code error;
+  llvm::raw_fd_ostream os(output, error);
+  if (error) {
+    fn.emitError() << "cannot write " << output << ": " << error.message();
+    return true;
+  }
+  const unsigned out = fn.getFunctionType().getNumInputs() - 1;
+  // The image's outer axes, two of them: a flat image has one row of one.
+  const int shift = lead ? -1 : 3 - static_cast<int>(d); // axis a of the image is N[a + shift]
+  auto size = [](unsigned arg, unsigned axis) { return "z" + std::to_string(arg) + "_" + std::to_string(axis); };
+  auto table = [&](FoldOp f, const char *name) {
+    const unsigned to = argumentOf(f.getTo()), phases = argumentOf(f.getPhases());
+    const unsigned axes = cast<RankedTensorType>(f.getPhases().getType()).getRank();
+    os << "\tf." << name << " = Table{ (const int32_t*)a" << to << " + o" << to << ", (const cplx*)a" << phases
+       << " + o" << phases << ", (unsigned)" << size(to, 0) << ", " << axes << " };\n";
+  };
+  const unsigned to = argumentOf(first.getTo()), phases = argumentOf(first.getPhases());
+
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \""
+     << (made.empty() ? "fold.cuh" : "made.cuh") << "\"\n\n"
+     << "using namespace mrlang_lines;\n\n";
+  emitSignature(os, fn);
+  os << "{\n\tFolded f = {};\n\n";
+  for (int a = 0; a < 2; ++a)
+    os << "\tf.N[" << a << "] = " << (a < shift ? "1" : "(size_t)" + size(0, a - shift)) << ";\n";
+  os << "\tf.nx = " << (lead ? "1" : "(size_t)" + size(0, d - 1)) << ";\n"
+     << "\tf.along = " << along + shift << ";\n";
+  table(first, "first");
+  // The short sizes.
+  os << "\tf.P = (unsigned)" << size(to, 1 + along - axis) << ";\n";
+  if (second) {
+    const unsigned other = argumentOf(second.getTo());
+    table(second, "second");
+    os << "\tf.rows = (unsigned)" << size(other, 1 + (1 - (along - lead))) << ";\n"
+       << "\n\tif ((" << size(other, 1 + along - lead) << " != f.P) || ((size_t)f.second.many * f.rows != f.N["
+       << 1 - (along - lead) << "]))\n\t\treturn 1;\n\n";
+  } else {
+    os << "\tf.second.many = 1;\n";
+    if (k == 2)
+      os << "\tf.rows = (unsigned)" << size(to, 1 + (1 - (along - axis))) << ";\n";
+    else
+      os << "\tf.rows = (unsigned)f.N[" << 1 - (along + shift) << "];\n";
+  }
+  // Every place of the image falls somewhere, and the maps are of its size.
+  os << "\tif ((size_t)f.first.many * f.P" << (k == 2 ? " * f.rows" : "") << " != "
+     << (k == 2 ? "f.N[0] * f.N[1]" : "f.N[" + std::to_string(along + shift) + "]") << ")\n\t\treturn 1;\n";
+  for (unsigned a = 0; a < k; ++a)
+    os << "\tif (" << size(phases, a) << " != " << size(0, axis + a) << ")\n\t\treturn 1;\n";
+  for (unsigned a = 0; a < d; ++a) {
+    os << "\tif (" << (made.empty() ? size(maps.arg, a + 1) : size(made[a + 1], 0)) << " != " << size(0, a)
+       << ")\n\t\treturn 1;\n";
+    if (scale >= 0)
+      os << "\tif (" << size(scale, a) << " != " << size(0, a) << ")\n\t\treturn 1;\n";
+  }
+  if (weights >= 0) {
+    os << "\n\tf.weights = (const float*)a" << weights << " + o" << weights << ";\n";
+    for (unsigned a = 0; a < W.rank; ++a) {
+      const unsigned of = a + 3 - lead - W.rank;
+      const std::string want = of == 2 ? "f.nx" : static_cast<int>(of) == static_cast<int>(along) + shift ? "f.P" : "f.rows";
+      os << "\tf.apart[" << of << "] = (1 == " << size(weights, a) << ") ? 0 : (size_t)t" << weights << "_" << a << ";\n"
+         << "\tif ((1 != " << size(weights, a) << ") && ((size_t)" << size(weights, a) << " != " << want
+         << "))\n\t\treturn 1;\n";
+    }
+  }
+  os << "\n\tf.transformed = " << (fft ? "true" : "false") << ";\n"
+     << "\tf.scale = " << (fft ? "1.f / (float)f.P" : "1.f") << ";\n"
+     << "\tf.coils = (size_t)" << size(made.empty() ? maps.arg : made[0], 0) << ";\n"
+     << "\tf.src = (const cplx*)a0 + o0;\n\tf.dst = (cplx*)a" << out << " + o" << out << ";\n"
+     << "\tf.adds = keeps();\n\n";
+  emitAble(os, true, true);
+  os << "\tEnds* const ends = ends_for(f.N[0] * f.N[1] * f.nx);\n\n"
+     << "\tf.last = last_of(ends, true, 0);\n\n";
+  if (!made.empty()) {
+    emitMade(os, made, scale);
+    os << "\treturn fold_normal(f, maps);\n}\n";
+    return true;
+  }
+  os << "\tconst int code = " << (lead ? "fold_planes(f, (size_t)" + size(0, 0) + ", " : "fold_normal(f, ")
+     << (maps.pairs ? "PairMaps{ (const __nv_bfloat16*)a" : "Maps{ (const cplx*)a") << maps.arg << " + o" << maps.arg
+     << ", (size_t)t" << maps.arg << "_0 });\n\n"
+     << "\tif ((0 == code) && (nullptr != ends))\n\t\tends->done = 1;\n\n"
+     << "\treturn code;\n}\n";
+  return true;
+}
+
+/// Transforms along one axis each, phases that follow from the place between
+/// them and the way back, one after the other (mri.ramp; a rotation is five):
+/// see `rules::Legs`.  One volume goes through all of them, in the output
+/// itself unless the answer is added to it, a trip through memory for every
+/// run of legs along the outer axes (runtime/cuda/lines/turns.cuh).  Maps in
+/// front are summed as the first trip loads, those behind applied as the last
+/// one stores, so no coil has a volume of its own either way.
+/// Returns false, having written nothing, for a product that is not that.
+bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  rules::Legs found;
+  if (!found.take(described(factors)))
+    return false;
+  const unsigned d = 3;
+  const unsigned rank = cast<FFTOp>(factors[found.legs[0].fft].op).getType().getDomain().getRank();
+  auto inputType = cast<RankedTensorType>(apply.getInput().getType());
+  auto resultType = cast<RankedTensorType>(apply.getType());
+  if ((rank != d && rank != d + 1) || inputType.getRank() < d || inputType.getRank() > d + 1 ||
+      resultType.getRank() < d || resultType.getRank() > d + 1)
+    return false;
+  // Several volumes, one after the other: of one image or of as many, each with
+  // its own numbers and weights where those have the axis.
+  const bool items = rank == d + 1, itemsIn = items && inputType.getRank() == d + 1,
+             itemsOut = items && resultType.getRank() == d + 1;
+  const bool coilsIn = !items && inputType.getRank() == d + 1,
+             coilsOut = !items && resultType.getRank() == d + 1;
+  if (coilsIn && coilsOut)
+    return false;
+  // Maps are the one factor that sees the coils: the first or the last.
+  SmallVector<Pointwise> load, store;
+  for (int i : found.load) {
+    Pointwise p;
+    if (!pointwiseOf(factors[i], d, d + 1, p) ||
+        (p.rank > d && !items && (!coilsIn || i != found.load[0])))
+      return false;
+    load.push_back(p);
+  }
+  for (int i : found.store) {
+    Pointwise p;
+    if (!pointwiseOf(factors[i], d, d + 1, p) ||
+        (p.rank > d && !items && (!coilsOut || i != found.store.back())))
+      return false;
+    store.push_back(p);
+  }
+  if ((coilsIn && (load.empty() || load[0].rank != d + 1)) ||
+      (coilsOut && (store.empty() || store.back().rank != d + 1)))
+    return false;
+  const int in = argumentOf(apply.getInput());
+  const unsigned out = fn.getFunctionType().getNumInputs() - 1;
+  if (in < 0)
+    return false;
+  for (const auto &leg : found.legs)
+    for (int i : leg.ramps)
+      if (argumentOf(cast<RampOp>(factors[i].op).getNumbers()) < 0)
+        return false;
+
+  std::error_code ec;
+  llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
+  if (ec)
+    return false;
+  const std::string name = fn.getSymName().str();
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"turns.cuh\"\n\n"
+     << "using namespace mrlang_lines;\n\nnamespace " << name << "_ns MRLANG_LOCAL {\n\n"
+     << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tsize_t n[3], V, coils;\n\tbool adds, spends;\n";
+  SmallVector<Pointwise> all;
+  for (auto *ps : {&load, &store})
+    for (const Pointwise &p : *ps)
+      if (llvm::none_of(all, [&](const Pointwise &q) { return q.arg == p.arg; }))
+        all.push_back(p);
+  for (const Pointwise &p : all)
+    os << "\tconst " << ctypeOf(p) << "* w" << p.arg << ";\n" << (p.rank > d && !items ? "\tsize_t each;\n" : "");
+
+  // One coil after the other over the same few neighbours: `c` is the coil.
+  auto weights = [&](ArrayRef<Pointwise> ps) {
+    if (llvm::any_of(ps, [](const Pointwise &p) { return p.partial; }))
+      emitCoordinates(os, d, "n");
+    for (const Pointwise &p : ps) {
+      if (p.rank <= d || items) {
+        emitWeight(os, d, "n", p);
+        continue;
+      }
+      const std::string w = "w" + std::to_string(p.arg), at = "c * each + g";
+      os << "\t\tv = " << (p.complex ? (p.conj ? "cmulc" : "cmul") : "cscale") << "(v, "
+         << (p.pairs ? "pair_of(" + w + ", " + at + ")" : p.complex ? w + "[" + at + "]" : "widen(" + w + "[" + at + "])")
+         << ");\n";
+    }
+  };
+  os << "\n\tMRLANG_DEVICE cplx load(size_t c, size_t g) const\n\t{\n\t\tconst Run& r = *this;\n\t\t(void)r;\n"
+     << "\t\tcplx v = src[c * V + g];\n";
+  weights(load);
+  os << "\t\treturn v;\n\t}\n"
+     << "\tMRLANG_DEVICE void store(size_t c, size_t g, cplx v) const\n\t{\n\t\tconst Run& r = *this;\n\t\t(void)r;\n";
+  weights(store);
+  os << "\t\tdst[c * V + g] = adds ? cadd(dst[c * V + g], v) : v;\n\t}\n\n\tenum { Plain = "
+     << (store.empty() ? 1 : 0) << " }; /* the store is one of the values as they are */\n};\n\n} // namespace\n\n";
+
+  emitSignature(os, fn);
+  os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n\tLeg legs[" << found.legs.size() << "] = {};\n\n";
+  for (unsigned i = 0; i < d; ++i) {
+    os << "\tr.n[" << i << "] = (size_t)z" << in << "_" << i + (coilsIn || itemsIn ? 1 : 0) << ";\n";
+    for (const Pointwise &p : all)
+      if (p.along[i] >= 0)
+        os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != r.n[" << i << "])\n\t\treturn 1;\n";
+  }
+  os << "\tr.V = r.n[0] * r.n[1] * r.n[2];\n\tr.src = (const cplx*)a" << in << " + o" << in << ";\n"
+     << "\tr.dst = (cplx*)a" << out << " + o" << out << ";\n\tr.adds = keeps();\n\tr.spends = spends();\n\tr.coils = "
+     << (coilsIn ? "(size_t)z" + std::to_string(in) + "_0" : coilsOut ? "(size_t)z" + std::to_string(out) + "_0" : "1") << ";\n";
+  for (const Pointwise &p : all) {
+    os << "\tr.w" << p.arg << " = (const " << ctypeOf(p) << "*)a" << p.arg << " + o" << p.arg << ";\n";
+    if (p.rank > d && !items)
+      os << "\tr.each = (size_t)t" << p.arg << "_0" << (p.pairs ? " / 2" : "") << ";\n";
+  }
+  // The number of volumes: off the data that has the axis, or the numbers.
+  std::string many = itemsIn ? "(size_t)z" + std::to_string(in) + "_0" : "(size_t)z" + std::to_string(out) + "_0";
+  if (items && !itemsIn && !itemsOut) {
+    many.clear();
+    for (const Pointwise &p : load)
+      if (p.rank > d)
+        many = "(size_t)z" + std::to_string(p.arg) + "_0";
+  }
+  // Not several volumes made of one, or made into one.
+  emitAble(os, !items || (itemsIn && itemsOut), true, true);
+  if (items)
+    os << "\n\tconst Run whole = r;\n\n\tfor (size_t i = 0; i < " << many << "; i++) {\n\n"
+       // One volume that all of them read is free with the last.
+       << (itemsIn ? "\tr.src = whole.src + i * r.V;\n"
+                   : "\tr.spends = whole.spends && (i + 1 == " + many + ");\n")
+       << (itemsOut ? "\tr.dst = whole.dst + i * r.V;\n" : "\tr.adds = whole.adds || (0 < i);\n");
+  for (const Pointwise &p : all)
+    if (items && p.rank > d)
+      os << "\tr.w" << p.arg << " = whole.w" << p.arg << " + i * t" << p.arg << "_0;\n";
+  os << "\n";
+  for (size_t l = 0; l < found.legs.size(); ++l) {
+    if (items) // the one before had its own numbers
+      os << "\tlegs[" << l << "] = Leg{};\n";
+    os << "\tlegs[" << l << "].axis = " << found.legs[l].axis - (items ? 1 : 0) << ";\n";
+    for (int i : found.legs[l].ramps) {
+      auto ramp = cast<RampOp>(factors[i].op);
+      const std::string a = std::to_string(argumentOf(ramp.getNumbers()));
+      const bool each = cast<RankedTensorType>(ramp.getNumbers().getType()).getRank() == 2;
+      os << "\tlegs[" << l << "].add((const double*)a" << a << " + o" << a << (each ? " + i * t" + a + "_0" : "")
+         << ", " << (factors[i].adjoint ? "-1." : "1.")
+         << ");\n";
+    }
+  }
+  const std::string turn = std::string("turn_volume<") + (coilsIn ? "true" : "false") + ", " +
+                           (coilsOut ? "true" : "false") + ">(r, legs, " + std::to_string(found.legs.size()) + ")";
+  if (items)
+    os << "\n\tif (0 != " << turn << ")\n\t\treturn 4;\n\t}\n\n\treturn ran(true);\n}\n";
+  else
+    os << "\n\treturn " << turn << ";\n}\n";
+  return true;
+}
+
+/// A periodic wavelet transform along two or three axes: all axes of a level in
+/// one pass, each level on the low band of the one before
+/// (runtime/cuda/lines/wavelet.cuh).  The sizes are looked at when it runs.  A
+/// processor has the lines of LowerWavelet.cpp instead.
+/// Returns false, having written nothing, for a product that is not that.
+bool emitLevels(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  SmallVector<DwtOp> steps;
+  for (const Factor &f : factors) {
+    auto step = dyn_cast<DwtOp>(f.op);
+    if (!step || f.adjoint != factors[0].adjoint || (steps.size() && step.getFilters() != steps[0].getFilters()))
+      return false;
+    steps.push_back(step);
+  }
+  if (steps.empty())
+    return false;
+  const bool back = factors[0].adjoint; // the coarsest level first
+  if (back)
+    std::reverse(steps.begin(), steps.end());
+
+  SmallVector<int64_t> along;
+  for (DwtOp step : steps) {
+    if (llvm::is_contained(along, step.getAxis()))
+      break;
+    along.push_back(step.getAxis());
+  }
+  const size_t many = along.size();
+  if (many < 2 || many > 3 || steps.size() % many)
+    return false;
+  llvm::sort(along);
+  const unsigned rank = cast<RankedTensorType>(apply.getInput().getType()).getRank();
+  const int in = argumentOf(apply.getInput()), filters = argumentOf(steps[0].getFilters());
+  if (in < 0 || filters < 0)
+    return false;
+  std::string rows;
+  for (size_t l = 0; l < steps.size(); l += many)
+    for (int64_t axis : along) {
+      const auto level = ArrayRef<DwtOp>(steps).slice(l, many);
+      const auto *step = llvm::find_if(level, [&](DwtOp s) { return static_cast<int64_t>(s.getAxis()) == axis; });
+      if (step == level.end())
+        return false;
+      rows += "\t\t";
+      for (Value n : const_cast<DwtOp &>(*step).getExtents()) {
+        const int arg = argumentOf(n);
+        if (arg < 0)
+          return false;
+        rows += "a" + std::to_string(arg) + ", ";
+      }
+      rows += "\n";
+    }
+
+  std::error_code error;
+  llvm::raw_fd_ostream os(output, error);
+  if (error) {
+    fn.emitError() << "cannot write " << output << ": " << error.message();
+    return true;
+  }
+  const unsigned out = fn.getFunctionType().getNumInputs() - 1;
+  const std::string f = std::to_string(filters);
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"wavelet.cuh\"\n\n"
+     << "using namespace mrlang_lines;\n\n";
+  emitSignature(os, fn);
+  os << "{\n\tconst unsigned along[] = { ";
+  llvm::interleaveComma(along, os);
+  os << " };\n\tconst int64_t shape[] = { ";
+  for (unsigned d = 0; d < rank; ++d)
+    os << (d ? ", " : "") << "z" << in << "_" << d;
+  os << " };\n\tconst int64_t extents[] = {\n" << rows << "\t};\n\tWaves w = {};\n\n\tw.rank = " << rank
+     << ";\n\tw.axes = " << many << ";\n\tw.levels = " << steps.size() / many
+     << ";\n\tw.along = along;\n\tw.shape = shape;\n\tw.extents = extents;\n\tw.filters = (const float*)a" << f << " + o"
+     << f << ";\n\tw.taps = z" << f << "_1;\n\tw.apart = t" << f << "_0;\n\tw.src = (const cplx*)a" << in << " + o" << in
+     << ";\n\tw.dst = (cplx*)a" << out << " + o" << out << ";\n\tw.back = " << (back ? "true" : "false")
+     << ";\n\n\treturn waved(w);\n}\n";
+  return true;
+}
+
+struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EmitLinesPass)
+  EmitLinesPass() = default;
+  EmitLinesPass(const EmitLinesPass &other) : PassWrapper(other) {}
+
+  Option<std::string> output{
+      *this, "output",
+      llvm::cl::desc("Where the CUDA C++ of the kernel is written; nothing is "
+                     "written for a function that is not such a product"),
+      llvm::cl::init("")};
+
+  StringRef getArgument() const final { return "mri-emit-lines"; }
+  StringRef getDescription() const final {
+    return "Write a product around a zero-filled transform as fused "
+           "line-transform kernels in CUDA C++";
+  }
+
+  void runOnOperation() override {
+    func::FuncOp fn = getOperation();
+    if (output.empty())
+      return;
+
+    ApplyOp apply;
+    unsigned applies = 0;
+    fn.walk([&](ApplyOp op) {
+      apply = op;
+      ++applies;
+    });
+    if (applies != 1)
+      return;
+
+    SmallVector<Factor> factors;
+    flatten(apply.getOp(), false, factors);
+
+    if (emitFolded(fn, apply, factors, output) || emitTurns(fn, apply, factors, output) ||
+        emitColumns(fn, apply, factors, output) || emitLevels(fn, apply, factors, output))
+      return;
+
+    Plan plan;
+    if (!plan.take(factors))
+      return;
+    if (plan.lines != Plan::Both) {
+      emitChain(fn, apply, plan, output);
+      return;
+    }
+
+    // A transform and its adjoint around a middle: the passes along the
+    // outer axes there, one kernel along the innermost axis that
+    // transforms, applies the middle and transforms back, and the passes
+    // back.  Without a zero-fill the transform is at the image's own size
+    // and may be centred (a Cartesian normal): between a centred transform
+    // and its adjoint the modulations cancel, and what is left is the
+    // function read half a period on (lines.cuh, `Outer::centred`).
+    ArrayRef<Factor> right = plan.load, middle = plan.waiting, left = plan.store;
+    PadOp pad = plan.fill;
+    FFTOp fft = plan.fft;
+    // The matrix: Hermitian by its upper triangle, or a row onto the
+    // samples and its adjoint with the weights of the samples between.
+    const bool pair = static_cast<bool>(plan.down);
+    MixOp mix = pair ? plan.down : plan.mix;
+    bool centred = fft.getCentered();
+
+    // The transform is over the last `spatial` axes of the padded data.
+    // Before them: the coefficients the matrix mixes, where there is one,
+    // and before those the axis a multiplication makes and its adjoint sums
+    // (the coils), where the image has fewer axes than the padded data.
+    unsigned rank = fft.getType().getCodomain().getRank();
+    ArrayRef<int64_t> axes = fft.getAxes();
+    unsigned d = axes.size();
+    if (d < 1 || d > 3 || rank < d)
+      return;
+    for (unsigned i = 0; i < d; ++i)
+      if (axes[i] != static_cast<int64_t>(rank - d + i))
+        return;
+    auto inputType = cast<RankedTensorType>(apply.getInput().getType());
+    auto resultType = cast<RankedTensorType>(apply.getType());
+    unsigned image = inputType.getRank();
+    // One image that a multiplication on the way in takes to the images the
+    // matrix adds up (segments), and its adjoint back to one.
+    const bool spread = pair && image == d && rank == d + 2;
+    if (resultType.getRank() != image || image < d || rank < image ||
+        rank > image + (spread ? 2 : 1))
+      return;
+    bool coils = spread || rank == image + 1;
+    bool rows = static_cast<bool>(mix);
+    // One more axis in front of the image's: items (frames, contrasts)
+    // that go through one after the other, each with its own weights where
+    // a weight has that axis.
+    if (!spread && image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
+      return;
+    bool items = !spread && image == d + (rows ? 1 : 0) + 1;
+    // The items lie in front of the coefficients, or between them and the
+    // grid: then the matrix has an axis for them, a matrix per item.
+    bool inside = rows && items && mix.getAxis() == rank - d - 2;
+    if (rows && !inside && mix.getAxis() != rank - d - 1)
+      return;
+    unsigned lead = rank - d;
+
+    auto pointwise = [&](const Factor &f, Pointwise &p) {
+      return pointwiseOf(f, d, rank, p);
+    };
+
+    SmallVector<Pointwise> R, M, L;
+    for (const Factor &f : right) {
+      Pointwise p;
+      if (!pointwise(f, p) || p.conj)
+        return;
+      R.push_back(p);
+    }
+    for (const Factor &f : middle) {
+      Pointwise p;
+      if (!pointwise(f, p))
+        return;
+      M.push_back(p);
+    }
+    for (const Factor &f : left) {
+      Pointwise p;
+      if (!pointwise(f, p) || !p.conj)
+        return;
+      L.push_back(p);
+    }
+    Pointwise K; // the matrix: one block per entry of the upper triangle
+    int at = -1; // the argument with its table of places, if it has one
+    bool runs = false; // the table has a run for every line, not a place for every entry
+    if (rows) {
+      int arg = argumentOf(mix.getWeights());
+      auto wtype = cast<RankedTensorType>(mix.getWeights().getType());
+      Type elem = wtype.getElementType();
+      // Kept only at some places: (entries, kept) and a table over the
+      // grid, a negative place for a matrix of zeros.
+      if (Value places = mix.getPlaces()) {
+        at = argumentOf(places);
+        if (at < 0 || cast<RankedTensorType>(places.getType()).getRank() != d)
+          return;
+        runs = mix.getRuns();
+        if (runs && (d != 3 || !pad))
+          return;
+      }
+      if (inside && (at >= 0 || pair))
+        return;
+      if (pair) {
+        // (1, images, *the last axes): a readout's worth where the weights
+        // are the same for every line.
+        unsigned trail = wtype.getRank() - 2;
+        if (arg < 0 || argumentOf(plan.up.getWeights()) != arg ||
+            plan.up.getAxis() != mix.getAxis() || trail < 1 || trail > d)
+          return;
+        for (unsigned i = d - trail; i < d; ++i) {
+          if (!wtype.isDynamicDim(2 + i - (d - trail)))
+            return;
+          K.along[i] = 2 + i - (d - trail);
+        }
+        K.partial = trail < d;
+      } else if (arg < 0 || wtype.getRank() != (at >= 0 ? 2 : inside ? d + 2 : d + 1)) {
+        return;
+      }
+      K.arg = arg;
+      K.rank = wtype.getRank();
+      if (auto c = dyn_cast<ComplexType>(elem)) {
+        K.complex = true;
+        if (!c.getElementType().isF32())
+          return;
+      } else if (elem.isBF16()) {
+        K.bf16 = true;
+      } else if (!elem.isF32()) {
+        return;
+      }
+    }
+    // The matrix that the image is loaded through and the answer stored
+    // through: (images, maps, *grid), the same one on both sides.  What the
+    // kernel is given and gives are then maps, and the images are nowhere.
+    Pointwise J;
+    const bool joint = static_cast<bool>(plan.joint);
+    const bool model = joint || static_cast<bool>(plan.into);
+    // Flat images with coils: the model once an image, not once a coil.
+    const bool perImage = model && coils && d == 2;
+    int frames = -1, coilMaps = -1; // the arguments of a joint derivative
+    if (joint) {
+      // (images, parameters, *grid), (images, *grid), (coils, *grid): the
+      // derivative makes both the coils and the images.
+      frames = argumentOf(plan.joint.getImages());
+      coilMaps = argumentOf(plan.joint.getMaps());
+      auto wtype = cast<RankedTensorType>(plan.joint.getJac().getType());
+      if (image != d + 1 || !coils || lead != 2 || wtype.getRank() != d + 2)
+        return;
+      for (Value w : {plan.joint.getImages(), plan.joint.getMaps()}) {
+        auto c = dyn_cast<ComplexType>(cast<RankedTensorType>(w.getType()).getElementType());
+        if (!c || !c.getElementType().isF32())
+          return;
+      }
+      J.arg = argumentOf(plan.joint.getJac());
+      J.rank = wtype.getRank();
+      Type elem = wtype.getElementType();
+      if (auto c = dyn_cast<ComplexType>(elem)) {
+        J.complex = true;
+        if (!c.getElementType().isF32())
+          return;
+      } else if (elem.isBF16()) {
+        J.bf16 = true;
+      } else if (!elem.isF32()) {
+        return;
+      }
+      for (unsigned i = 0; i < d; ++i) {
+        if (!wtype.isDynamicDim(2 + i))
+          return;
+        J.along[i] = 2 + i;
+      }
+    } else if (model) {
+      MixOp j = plan.into;
+      auto wtype = cast<RankedTensorType>(j.getWeights().getType());
+      int arg = argumentOf(j.getWeights());
+      if (arg < 0 || arg != argumentOf(plan.from.getWeights()) || j.getPlaces() ||
+          image != d + 1 || j.getAxis() != 0 || plan.from.getAxis() != 0 ||
+          wtype.getRank() != d + 2 || (coils && lead < 2))
+        return;
+      J.arg = arg;
+      J.rank = wtype.getRank();
+      Type elem = wtype.getElementType();
+      if (auto c = dyn_cast<ComplexType>(elem)) {
+        J.complex = true;
+        if (!c.getElementType().isF32())
+          return;
+      } else if (elem.isBF16()) {
+        J.bf16 = true;
+      } else if (!elem.isF32()) {
+        return;
+      }
+      for (unsigned i = 0; i < d; ++i) {
+        if (!wtype.isDynamicDim(2 + i))
+          return;
+        J.along[i] = 2 + i;
+      }
+    }
+    // The coil axis exists exactly when a multiplication on the way in is
+    // typed to make it and an adjoint on the way out to sum it.
+    auto changes = [&](ArrayRef<Factor> fs) {
+      for (const Factor &f : fs) {
+        auto t = cast<MultiplyOp>(f.op).getType();
+        if (t.getDomain().getRank() != t.getCodomain().getRank())
+          return true;
+      }
+      return false;
+    };
+    const bool made = coils && !joint;
+    if (changes(right) != made || changes(left) != made || changes(middle))
+      return;
+
+    // The sizes: from the pad's operands (index arguments of the function)
+    // where there is one, and otherwise the image's own, read off the
+    // input; the number of coils off the weights that make that axis.
+    unsigned in = argumentOf(apply.getInput());
+    SmallVector<std::string> small(rank), large(rank);
+    for (unsigned k = 0; k < rank; ++k) {
+      if (pad) {
+        int a = argumentOf(pad.getSizes()[k]), b = argumentOf(pad.getSizes()[rank + k]);
+        if (a < 0 || b < 0)
+          return;
+        small[k] = "a" + std::to_string(a);
+        large[k] = "a" + std::to_string(b);
+      } else if (joint && k == 0) {
+        small[k] = large[k] = "z" + std::to_string(coilMaps) + "_0";
+      } else if (coils && k == 0) {
+        for (const Pointwise &p : R)
+          if (p.rank == rank)
+            small[k] = large[k] = "z" + std::to_string(p.arg) + "_0";
+        if (small[k].empty())
+          return;
+      } else if (spread && k == 1) {
+        small[k] = large[k] = "z" + std::to_string(K.arg) + "_1";
+      } else {
+        small[k] = large[k] =
+            "z" + std::to_string(in) + "_" + std::to_string(k - (coils ? 1 : 0) - (spread ? 1 : 0));
+      }
+    }
+
+    if (model && !pad)
+      small[lead - 1] = large[lead - 1] = "z" + std::to_string(J.arg) + "_0";
+
+    std::error_code ec;
+    llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
+    if (ec) {
+      fn.emitError("mri-emit-lines: cannot write ") << output;
+      return signalPassFailure();
+    }
+
+    std::string name = fn.getSymName().str();
+    auto ctype = [](const Pointwise &p) {
+      return p.pairs ? "__nv_bfloat16" : p.complex ? "cplx" : p.bf16 ? "__nv_bfloat16" : "float";
+    };
+
+    // At the image's own size the same load, middle and store also run as
+    // callbacks of cuFFT (callbacks.cuh), where the unit is compiled for that.
+    const bool called = !pad && !model && !pair && d >= 2;
+    os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n"
+       << "#include \"lines.cuh\"\n"
+       << (called ? "#ifdef MRLANG_LINES_CALLBACKS\n#include \"callbacks.cuh\"\n#endif\n" : "")
+       << "\nusing namespace mrlang_lines;\n\nnamespace " << name << "_ns MRLANG_LOCAL {\n\n";
+
+    // What the passes of one coil and one coefficient are handed.
+    os << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tcplx* buf[2];\n"
+       << "\tsize_t n[3];\n\tunsigned P[3];\n\tLength len[3];\n\tunsigned count;\n"
+       << "\tsize_t apart;\n"
+       << "\tsize_t z0;\n\tunsigned zs; /* the slab of the first axis the inner passes are at */\n"
+       << "\tbool adds; /* the answer is added to what the output holds */\n"
+       << "\tfloat scale;\n\tLast last; /* a solver's work in the last store */\n";
+    SmallVector<unsigned> seen;
+    auto each = [&](ArrayRef<Pointwise> ps, auto fnc) {
+      for (const Pointwise &p : ps)
+        fnc(p);
+    };
+    auto once = [&](const Pointwise &p) {
+      if (llvm::is_contained(seen, p.arg))
+        return;
+      seen.push_back(p.arg);
+      os << "\tconst " << ctype(p) << "* w" << p.arg << ";\n";
+    };
+    each(R, once);
+    each(M, once);
+    each(L, once);
+    if (rows)
+      once(K);
+    const SmallVector<unsigned> used = seen;
+    if (model)
+      os << "\tconst " << ctype(J) << "* jac; /* of this image, a map after the other */\n"
+         << "\tsize_t step, V;\n\tunsigned maps, reals;\n"
+         << (plan.scale >= 0 ? "\tconst cplx* amp;\n" : "")
+         << (joint ? "\tconst cplx *coil, *frame; /* this coil's map, this image */\n"
+                     "\tsize_t own; /* where the unknown map of this coil lies */\n"
+                   : "")
+         << (perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx *sum, *back; /* this image from the maps, and back, for all its coils */\n#endif\n" : "");
+    if (at >= 0)
+      os << "\tconst int* at;\n\tsize_t kept;\n";
+    if (inside || pair)
+      os << "\tsize_t entry;\n";
+    os << "};\n\n";
+
+    // The place in a weight that does not vary along every transformed
+    // axis, from the coordinates c0.. of the place in the grid.
+    auto partialAny = [&](ArrayRef<Pointwise> ps) {
+      return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
+    };
+    auto coordinates = [&](const char *sizes) {
+      os << "\t\tconst size_t c" << d - 1 << " = g % " << sizes << "[" << d - 1 << "];\n";
+      if (d == 2)
+        os << "\t\tconst size_t c0 = g / " << sizes << "[1];\n";
+      else
+        os << "\t\tconst size_t c1 = (g / " << sizes << "[2]) % " << sizes << "[1];\n"
+           << "\t\tconst size_t c0 = g / ((size_t)" << sizes << "[2] * " << sizes << "[1]);\n";
+      for (unsigned i = 0; i < d; ++i)
+        os << "\t\t(void)c" << i << ";\n";
+    };
+    // The same from the pass itself, which knows where it is: the place
+    // along its line, its row and its column.  A division of 64 bits for
+    // every value read and written was most of the first and last passes
+    // (A40, 192^3: 31 ms of 39); bartorch's passes are handed the two
+    // (src/csrc/ops/paired.cu, ZIn::load(g, y, z)).
+    auto handed = [&]() {
+      os << "\t\tconst size_t c0 = line;\n";
+      if (d == 3)
+        os << "\t\tconst size_t c1 = row;\n";
+      os << "\t\tconst size_t c" << d - 1 << " = col;\n";
+      for (unsigned i = 0; i < d; ++i)
+        os << "\t\t(void)c" << i << ";\n";
+      os << "\t\t(void)line;\n\t\t(void)row;\n\t\t(void)col;\n";
+    };
+    const char *sizesNow = "r.n";
+    // A complex weight that the first pass multiplies by and the last by its
+    // conjugate, the coil maps, may wait in between in shared memory
+    // (plane.cuh).
+    const bool cached = d == 2 && !model && !spread;
+    int keep = -1;
+    if (cached)
+      for (const Pointwise &p : R)
+        if (keep < 0 && p.complex && !p.partial &&
+            llvm::any_of(L, [&](const Pointwise &q) {
+              return q.arg == p.arg && q.conj != p.conj && !q.partial;
+            }))
+          keep = static_cast<int>(p.arg);
+    const char *kept = nullptr; // where it is, where it waits
+    auto apply1 = [&](const Pointwise &p) {
+      std::string at = "g";
+      if (p.partial) {
+        at = "0";
+        for (unsigned i = 0; i < d; ++i)
+          if (p.along[i] >= 0)
+            at = "(" + at + ") * " + sizesNow + "[" + std::to_string(i) +
+                 "] + c" + std::to_string(i);
+      }
+      std::string w = (p.pairs ? "pair_of(r.w" : "r.w") +
+                      std::to_string(p.arg) +
+                      (p.pairs ? ", " + at + ")" : "[" + at + "]");
+      if (kept && static_cast<int>(p.arg) == keep)
+        w = kept;
+      if (p.complex)
+        os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w
+           << ");\n";
+      else
+        os << "\t\tv = cscale(v, widen(" << w << "));\n";
+    };
+
+    // The first pass loads the image through the factors before the
+    // transform; beyond the image's length a line is zero, which the pass
+    // itself supplies.
+    if (model) {
+      // An image's value from the maps, and what it adds to each of them.
+      // The first `reals` maps are real numbers.
+      auto times = [&](const char *f) {
+        return J.complex ? std::string("cmul") + f : std::string("cscale");
+      };
+      std::string value = J.complex ? "r.jac[k * r.step + g]" : "widen(r.jac[k * r.step + g])";
+      auto choose = [&](const char *kind, const char *args) {
+        for (unsigned k : {2u, 3u, 4u, 5u, 6u, 0u})
+          os << (k ? "\tcase " + std::to_string(k) : std::string("\tdefault")) << ": return " << kind
+             << "<" << k << ">(r, " << args << ");\n";
+      };
+      const bool scaled = plan.scale >= 0;
+      // With a scale the real maps add up apart, and are multiplied once.
+      os << "template <unsigned K>\nMRLANG_DEVICE cplx image_of(const Run& r, size_t g)\n{\n"
+         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n\tcplx v = czero();\n"
+         << (scaled ? "\tcplx u = czero();\n\n" : "\n")
+         << "\tMRLANG_UNROLL\n\tfor (unsigned k = 0; k < maps; k++) {\n\n"
+         << "\t\tcplx x = r.src[k * r.V + g];\n\n\t\tif (k < r.reals)\n\t\t\tx.y = 0.f;\n\n"
+         << "\t\tx = " << times("") << "(x, " << value << ");\n\n"
+         << (scaled ? "\t\tif (k < r.reals)\n\t\t\tu = cadd(u, x);\n\t\telse\n\t\t\tv = cadd(v, x);\n\t}\n\n"
+                      "\treturn cadd(v, cmul(u, r.amp[g]));\n}\n\n"
+             : joint ? "\t\tv = cadd(v, x);\n\t}\n\n"
+                       "\treturn cadd(cmul(v, r.coil[g]), cmul(r.src[r.own + g], r.frame[g]));\n}\n\n"
+                    : "\t\tv = cadd(v, x);\n\t}\n\n\treturn v;\n}\n\n")
+         << "MRLANG_DEVICE cplx image_at(const Run& r, size_t g)\n{\n\tswitch (r.maps) {\n";
+      choose("image_of", "g");
+      os << "\t}\n}\n\n"
+         << "template <unsigned K>\nMRLANG_DEVICE void add_to(const Run& r, size_t g, cplx v)\n{\n"
+         << "\tconst unsigned maps = (0 != K) ? K : r.maps;\n"
+         << (scaled ? "\tconst cplx u = cmulc(v, r.amp[g]);\n\n"
+             : joint ? "\n\tr.dst[r.own + g] = cadd(r.dst[r.own + g], cmulc(v, r.frame[g]));\n"
+                       "\tv = cmulc(v, r.coil[g]);\n\n"
+                     : "\n")
+         << "\tMRLANG_UNROLL\n\tfor (unsigned k = 0; k < maps; k++) {\n\n"
+         << "\t\tcplx x = " << times(J.complex ? "c" : "")
+         << (scaled ? "((k < r.reals) ? u : v, " : "(v, ") << value << ");\n\n"
+         << "\t\tif (k < r.reals)\n\t\t\tx.y = 0.f;\n\n"
+         << "\t\tr.dst[k * r.V + g] = cadd(r.dst[k * r.V + g], x);\n\t}\n}\n\n"
+         << "MRLANG_DEVICE void add_at(const Run& r, size_t g, cplx v)\n{\n\tswitch (r.maps) {\n";
+      choose("add_to", "g, v");
+      os << "\t}\n}\n\n";
+    }
+    // The coils of an image share what the signal model makes of the maps:
+    // on the host that is one volume, made before them and gone back through
+    // after them, a map after the other so that the loops vectorize.  A coil
+    // then reads and writes images, with no choice left for every value.
+    if (perImage) {
+      const bool scaled = plan.scale >= 0;
+      const std::string weight = J.complex ? "j[g]" : "widen(j[g])";
+      const std::string scale = J.complex ? "cmul" : "cscale";
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "inline void maps_to_image(const Run& r, size_t from, size_t to)\n{\n"
+         << "\tcplx* const v = r.sum;\n\n"
+         << "\tfor (size_t g = from; g < to; g++)\n\t\tv[g] = r.back[g] = czero();\n\n"
+         << "\tfor (unsigned k = 0; k < r.maps; k++) {\n\n"
+         << "\t\tconst cplx* x = r.src + k * r.V;\n\t\tconst " << ctype(J) << "* j = r.jac + k * r.step;\n"
+         << "\t\tconst float im = (k < r.reals) ? 0.f : 1.f;\n\n"
+         << "\t\tMRLANG_APART\n\t\tfor (size_t g = from; g < to; g++) {\n\n"
+         << "\t\t\tcplx one = x[g];\n\n\t\t\tone.y *= im;\n"
+         << "\t\t\tv[g] = cadd(v[g], " << scale << "(one, " << weight << "));\n\t\t}\n";
+      if (scaled)
+        os << "\n\t\tif (k + 1 == r.reals) {\n\n\t\t\tMRLANG_APART\n"
+           << "\t\t\tfor (size_t g = from; g < to; g++)\n\t\t\t\tv[g] = cmul(v[g], r.amp[g]);\n\t\t}\n";
+      os << "\t}\n}\n\n"
+         << "inline void image_to_maps(const Run& r, size_t from, size_t to)\n{\n"
+         << "\tconst cplx* const v = r.back;\n\n"
+         << "\tfor (unsigned k = 0; k < r.maps; k++) {\n\n"
+         << "\t\tcplx* x = r.dst + k * r.V;\n\t\tconst " << ctype(J) << "* j = r.jac + k * r.step;\n"
+         << "\t\tconst bool real = k < r.reals;\n\t\tconst float im = real ? 0.f : 1.f;\n\n"
+         << "\t\tMRLANG_APART\n\t\tfor (size_t g = from; g < to; g++) {\n\n"
+         << "\t\t\tcplx one = " << scale << (J.complex ? "c(" : "(")
+         << (scaled ? "real ? cmulc(v[g], r.amp[g]) : v[g]" : "v[g]") << ", " << weight << ");\n\n"
+         << "\t\t\tone.y *= im;\n\t\t\tx[g] = cadd(x[g], one);\n\t\t}\n\t}\n}\n#endif\n\n";
+      // What a coil reads and writes then: the image, not the maps.
+      os << "MRLANG_DEVICE cplx value_at(const Run& r, size_t g)\n{\n"
+         << "#ifdef MRLANG_LINES_LIBRARY\n\treturn "
+         << (joint ? "cadd(cmul(r.sum[g], r.coil[g]), cmul(r.src[r.own + g], r.frame[g]))" : "r.sum[g]")
+         << ";\n#else\n\treturn image_at(r, g);\n#endif\n}\n\n"
+         << "MRLANG_DEVICE void add_value(const Run& r, size_t g, cplx v)\n{\n"
+         << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << (joint ? "\tr.dst[r.own + g] = cadd(r.dst[r.own + g], cmulc(v, r.frame[g]));\n"
+                     "\tr.back[g] = cadd(r.back[g], cmulc(v, r.coil[g]));\n"
+                   : "\tr.back[g] = cadd(r.back[g], v);\n")
+         << "#else\n\tadd_at(r, g, v);\n#endif\n}\n\n";
+    }
+    const char *read = perImage ? "value_at(r, g)" : model ? "image_at(r, g)" : "r.src[g]";
+    std::string write =
+        model ? std::string(perImage ? "add_value" : "add_at") + "(r, g, v);\n\t}\n"
+              : std::string("cplx now = ") +
+                    (coils ? "cadd(r.dst[g], v)" : "r.adds ? cadd(r.dst[g], v) : v") +
+                    ";\n\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : 0.;\n\n"
+                    "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n";
+    // What the store returns is a solver's sum (lines.cuh, `Last`).  With a
+    // signal model a place is written once for every image: not the end.
+    const char *stored = model ? "void" : "double";
+    os << "struct In {\n\tRun r;\n\tcplx* out;\n"
+       << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = " << read << ";\n";
+    if (partialAny(R))
+      coordinates("r.n");
+    each(R, apply1);
+    os << "\t\treturn v;\n\t}\n";
+    if (d >= 2 && partialAny(R)) {
+      os << "\tMRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const\n"
+         << "\t{\n\t\tcplx v = " << read << ";\n";
+      handed();
+      each(R, apply1);
+      os << "\t\treturn v;\n\t}\n";
+    }
+    if (keep >= 0) {
+      const Pointwise &map = *llvm::find_if(R, [&](const Pointwise &p) {
+        return static_cast<int>(p.arg) == keep;
+      });
+      const std::string w = "r.w" + std::to_string(keep);
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tMRLANG_DEVICE cplx load_kept(size_t g, unsigned line, unsigned "
+            "row, unsigned col, cplx* slot) const\n"
+         << "\t{\n\t\tconst cplx map = "
+         << (map.pairs ? "pair_of(" + w + ", g)" : w + "[g]") << ";\n"
+         << "\t\tcplx v = " << read << ";\n\n\t\t*slot = map;\n";
+      handed();
+      kept = "map";
+      each(R, apply1);
+      os << "\t\treturn v;\n\t}\n#endif\n";
+      kept = nullptr;
+    }
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; "
+          "}\n};\n\n";
+
+    if (!rows) {
+      os << "struct Mid {\n\tRun r;\n"
+         << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const\n\t{\n";
+      sizesNow = "r.P";
+      if (partialAny(M))
+        coordinates("r.P");
+      each(M, apply1);
+      sizesNow = "r.n";
+      os << "\t\treturn v;\n\t}\n};\n\n";
+    } else if (pair) {
+      // s = sum_j w[j] v[j] at every sample, weighted there; out[k] =
+      // conj(w[k]) s.  The images' weights are `block` apart.
+      os << "struct Mid {\n\tRun r;\n\tsize_t block;\n"
+         << "\tMRLANG_DEVICE cplx between(size_t g, cplx v) const\n\t{\n";
+      sizesNow = "r.P";
+      if (partialAny(M))
+        coordinates("r.P");
+      each(M, apply1);
+      os << "\t\t(void)g;\n\t\treturn v;\n\t}\n\n"
+         << "\ttemplate <unsigned R>\n"
+         << "\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t{\n"
+         << "\t\tconst unsigned count = (0 != R) ? R : r.count;\n";
+      std::string at = "g";
+      if (K.partial) {
+        coordinates("r.P");
+        at = "0";
+        for (unsigned i = 0; i < d; ++i)
+          if (K.along[i] >= 0)
+            at = "(" + at + ") * r.P[" + std::to_string(i) + "] + c" + std::to_string(i);
+      }
+      sizesNow = "r.n";
+      std::string w = "r.w" + std::to_string(K.arg) + "[c * block + at]";
+      auto times = [&](bool conj, const char *x) {
+        return K.complex ? std::string(conj ? "cmulc(" : "cmul(") + x + ", " + w + ")"
+                         : std::string("cscale(") + x + ", widen(" + w + "))";
+      };
+      os << "\t\tconst size_t at = " << at << ";\n\t\tcplx s = czero();\n\n"
+         << "\t\tMRLANG_UNROLL\n\t\tfor (unsigned c = 0; c < count; c++)\n"
+         << "\t\t\ts = cadd(s, " << times(false, "v[c]") << ");\n\n"
+         << "\t\ts = between(g, s);\n\n"
+         << "\t\tMRLANG_UNROLL\n\t\tfor (unsigned c = 0; c < count; c++)\n"
+         << "\t\t\tv[c] = " << times(true, "s") << ";\n\t}\n\n";
+    } else {
+      // out[k] = sum_j w[k, j] v[j], the upper triangle given: entry (lo,
+      // hi) at lo + hi (hi + 1) / 2, a block of the grid apart, the lower
+      // triangle its conjugate.  Each entry is read once.
+      os << "struct Mid {\n\tRun r;\n\tsize_t block;\n"
+         // The count as a constant for the usual ranks, so that the sums
+         // are unrolled and kept in registers (bartorch compiles a unit a
+         // rank, paired_rank.cu); 0 reads it at run time.
+         << "\ttemplate <unsigned R>\n"
+         << "\tMRLANG_DEVICE void " << (at >= 0 ? "matrix(size_t place" : "mixed(size_t g")
+         << ", cplx* v) const\n\t{\n"
+         << "\t\tconst unsigned count = (0 != R) ? R : r.count;\n"
+         << "\t\tcplx o[(0 != R) ? R : MRLANG_LINES_MOST];\n\n"
+         << "\t\tMRLANG_UNROLL\n"
+         << "\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\to[c] = czero();\n\n"
+         << "\t\tMRLANG_UNROLL\n"
+         << "\t\tfor (unsigned hi = 0; hi < count; hi++)\n"
+         << "\t\t\tMRLANG_UNROLL\n"
+         << "\t\t\tfor (unsigned lo = 0; lo <= hi; lo++) {\n\n";
+      std::string w = "r.w" + std::to_string(K.arg) +
+                      "[(size_t)(lo + hi * (hi + 1) / 2) * block + " +
+                      (at >= 0 ? "place]" : "g]");
+      if (K.complex)
+        os << "\t\t\t\tcplx m = " << w << ";\n"
+           << "\t\t\t\to[lo] = cadd(o[lo], cmul(v[hi], m));\n\n"
+           << "\t\t\t\tif (lo != hi)\n"
+           << "\t\t\t\t\to[hi] = cadd(o[hi], cmulc(v[lo], m));\n";
+      else
+        os << "\t\t\t\tfloat m = widen(" << w << ");\n"
+           << "\t\t\t\to[lo] = cadd(o[lo], cscale(v[hi], m));\n\n"
+           << "\t\t\t\tif (lo != hi)\n"
+           << "\t\t\t\t\to[hi] = cadd(o[hi], cscale(v[lo], m));\n";
+      os << "\t\t\t}\n\n\t\tMRLANG_UNROLL\n"
+         << "\t\tfor (unsigned c = 0; c < count; c++)\n"
+         << "\t\t\tv[c] = o[c];\n\t}\n\n";
+      // Kept only at some places: zero at the others.
+      if (runs)
+        // Of every line of the innermost axis one run, as the lines of a volume meet
+        // the ball or the cylinder of the samples: two numbers a line in place of one
+        // an entry (512^3: 2 MiB for 512).  A pass asks for the line once (`of_row`,
+        // lines.cuh), and leaves out those with nothing.
+        os << "\tstruct Row {\n\t\tconst Mid& m;\n\t\tsize_t from, place;\n\t\tunsigned start, length, P;\n\n"
+           << "\t\tMRLANG_DEVICE bool empty() const { return 0 == length; }\n\n"
+           << "\t\ttemplate <unsigned R>\n"
+           << "\t\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t\t{\n"
+           << "\t\t\tconst unsigned count = (0 != R) ? R : m.r.count, e = (unsigned)(g - from);\n"
+           << "\t\t\tconst unsigned on = (e < start) ? e + P - start : e - start;\n\n"
+           << "\t\t\tif (on < length) {\n\n\t\t\t\tm.template matrix<R>(place + on, v);\n\t\t\t\treturn;\n\t\t\t}\n\n"
+           << "\t\t\tMRLANG_UNROLL\n"
+           << "\t\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\t\tv[c] = czero();\n\t\t}\n\t};\n\n"
+           << "\tMRLANG_DEVICE Row of_row(size_t row) const\n\t{\n"
+           << "\t\tconst unsigned both = (unsigned)r.at[2 * row + 1], P = r.P[" << d - 1 << "];\n\n"
+           << "\t\treturn Row{ *this, row * P, (size_t)(unsigned)r.at[2 * row], both & 0xffffu, both >> 16, P };\n\t}\n\n"
+           << "\ttemplate <unsigned R>\n"
+           << "\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t{\n"
+           << "\t\tof_row(g / r.P[" << d - 1 << "]).template mixed<R>(g, v);\n\t}\n\n";
+      else if (at >= 0)
+        os << "\ttemplate <unsigned R>\n"
+           << "\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t{\n"
+           << "\t\tconst unsigned count = (0 != R) ? R : r.count;\n"
+           << "\t\tconst int place = r.at[g];\n\n"
+           << "\t\tif (0 <= place) {\n\n\t\t\tmatrix<R>((size_t)place, v);\n\t\t\treturn;\n\t\t}\n\n"
+           << "\t\tMRLANG_UNROLL\n"
+           << "\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\tv[c] = czero();\n\t}\n\n";
+    }
+    if (rows) {
+      // The host takes neighbours together (lines.cuh, `middle_run`), an
+      // entry of the matrix at a time, so that the loops over them vectorize.
+      if (!pair && (at < 0 || runs)) {
+        const std::string w = "r.w" + std::to_string(K.arg);
+        const char *times = K.complex ? "cmul" : "cscale", *back = K.complex ? "cmulc" : "cscale";
+        os << "#ifdef MRLANG_LINES_LIBRARY\n"
+           << "\tvoid " << (runs ? "matrix_run" : "mix_run") << "(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
+           << "\t\tcplx o[MRLANG_LINES_MOST][MRLANG_LINES_RUN];\n\n"
+           << "\t\tfor (unsigned hi = 0; hi < r.count; hi++) {\n\n"
+           << "\t\t\tconst cplx* __restrict high = row + hi * S;\n"
+           << "\t\t\tcplx* __restrict to = o[hi];\n"
+           << "\t\t\tconst " << ctype(K) << "* __restrict m = " << w
+           << " + (size_t)(hi + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\tMRLANG_APART\n\t\t\tfor (size_t e = 0; e < n; e++)\n"
+           << "\t\t\t\tto[e] = " << times << "(high[e], " << (K.complex ? "m[e]" : "widen(m[e])") << ");\n\n"
+           << "\t\t\tfor (unsigned lo = 0; lo < hi; lo++) {\n\n"
+           << "\t\t\t\tconst cplx* __restrict low = row + lo * S;\n"
+           << "\t\t\t\tcplx* __restrict up = o[lo];\n\n"
+           << "\t\t\t\tm = " << w << " + (size_t)(lo + hi * (hi + 1) / 2) * block + g;\n\n"
+           << "\t\t\t\tMRLANG_APART\n\t\t\t\tfor (size_t e = 0; e < n; e++) {\n\n"
+           << "\t\t\t\t\tconst " << (K.complex ? "cplx one = m[e]" : "float one = widen(m[e])") << ";\n\n"
+           << "\t\t\t\t\tup[e] = cadd(up[e], " << times << "(high[e], one));\n"
+           << "\t\t\t\t\tto[e] = cadd(to[e], " << back << "(low[e], one));\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n"
+           << "\t\tfor (unsigned c = 0; c < r.count; c++)\n"
+           << "\t\t\tmemcpy(row + c * S, o[c], sizeof(cplx) * n);\n\t}\n";
+        if (runs)
+          // The part of the line's run that these neighbours have, and zeros.
+          os << "\n\tvoid mix_run(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
+             << "\t\tconst Row l = of_row(g / r.P[" << d - 1 << "]);\n"
+             << "\t\tconst size_t e = g - l.from;\n\t\tsize_t done = 0;\n\n"
+             << "\t\tauto zeros = [&](size_t to) {\n\n"
+             << "\t\t\tfor (unsigned c = 0; (done < to) && (c < r.count); c++)\n"
+             << "\t\t\t\tmemset((void*)(row + c * S + done), 0, sizeof(cplx) * (to - done));\n\t\t};\n\n"
+             << "\t\t/* Its part from the line's beginning on, where it goes past the end, is first. */\n"
+             << "\t\tfor (size_t back : { (size_t)l.P, (size_t)0 }) {\n\n"
+             << "\t\t\tconst size_t end = (size_t)l.start + l.length;\n"
+             << "\t\t\tsize_t a = (back > l.start) ? 0 : l.start - back;\n"
+             << "\t\t\tsize_t b = (end > back) ? end - back : 0;\n\n"
+             << "\t\t\ta = (a > e) ? a : e;\n\t\t\tb = (b < e + n) ? b : e + n;\n\n"
+             << "\t\t\tif (a >= b)\n\t\t\t\tcontinue;\n\n"
+             << "\t\t\tzeros(a - e);\n"
+             << "\t\t\tmatrix_run(l.place + (a + back - l.start), row + (a - e), S, b - a);\n"
+             << "\t\t\tdone = b - e;\n\t\t}\n\n\t\tzeros(n);\n\t}\n";
+        os << "#endif\n\n";
+      }
+      os << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
+         << "\t\tswitch (r.count) {\n";
+      for (unsigned k = 2; k <= 8; k++)
+        os << "\t\tcase " << k << ": mixed<" << k << ">(g, v); return;\n";
+      os << "\t\tdefault: mixed<0>(g, v);\n\t\t}\n\t}\n};\n\n";
+    }
+
+    os << "struct Out {\n\tRun r;\n\tconst cplx* in;\n"
+       << "\tMRLANG_DEVICE cplx load(size_t g) const { return in[g]; }\n"
+       << (model ? "" : "\tMRLANG_DEVICE const Last& last() const { return r.last; }\n")
+       << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v) const\n\t{\n";
+    if (partialAny(L))
+      coordinates("r.n");
+    each(L, apply1);
+    os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
+    if (d >= 2 && partialAny(L)) {
+      os << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+      handed();
+      each(L, apply1);
+      os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
+    }
+    // The same in two steps, for a sum that stays in shared memory until the
+    // last coil (plane.cuh).
+    if (cached) {
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tMRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, "
+            "unsigned row, unsigned col) const\n\t{\n";
+      handed();
+      each(L, apply1);
+      os << "\t\treturn cscale(v, r.scale);\n\t}\n";
+      if (keep >= 0) {
+        os << "\tMRLANG_DEVICE cplx part_kept(size_t g, cplx v, unsigned line, "
+              "unsigned row, unsigned col, const cplx* slot) const\n"
+           << "\t{\n";
+        handed();
+        kept = "*slot";
+        each(L, apply1);
+        os << "\t\treturn cscale(v, r.scale);\n\t}\n";
+        kept = nullptr;
+      }
+      os << "\tMRLANG_DEVICE double whole(size_t g, cplx v) const\n\t{\n"
+         << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
+         << "\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : "
+            "0.;\n\n"
+         << "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n#endif\n";
+    }
+    os << "};\n\n";
+
+    // What the callbacks are told of all that (callbacks.cuh).
+    if (called) {
+      const std::string block = at >= 0  ? "r.kept"
+                                : inside ? "r.entry"
+                                         : "(size_t)r.P[0] * r.P[1] * r.P[2]";
+      os << "#ifdef MRLANG_LINES_CALLBACKS\nstruct Calls {\n\n\ttypedef Run "
+            "R;\n"
+         << "\tstatic constexpr bool rows = " << (rows ? "true" : "false")
+         << ", kept = " << (at >= 0 ? "true" : "false")
+         << ", centred = " << (centred ? "true" : "false")
+         << ";\n\tstatic constexpr unsigned axes = " << d
+         << ";\n\n\tMRLANG_DEVICE static Run at(const Run& a, const Run& b, "
+            "size_t k)\n\t{\n"
+         << "\t\tRun r = a;\n\t\tmoved(r.src, a.src, b.src, "
+            "k);\n\t\tmoved(r.dst, a.dst, b.dst, k);\n";
+      for (unsigned arg : seen)
+        os << "\t\tmoved(r.w" << arg << ", a.w" << arg << ", b.w" << arg << ", k);\n";
+      os << "\t\treturn r;\n\t}\n\n"
+         << "\tMRLANG_DEVICE static In in(const Run& r) { return In{ r, nullptr }; }\n"
+         << "\tMRLANG_DEVICE static Out out(const Run& r) { return Out{ r, nullptr }; }\n";
+      if (rows)
+        os << "\ttemplate <unsigned N>\n"
+           << "\tMRLANG_DEVICE static void matrix(const Run& r, size_t g, cplx* v)\n\t{\n"
+           << "\t\tMid{ r, " << block << " }." << (at >= 0 ? "matrix" : "mixed")
+           << "<N>(g, v);\n\t}\n";
+      else
+        os << "\tMRLANG_DEVICE static Mid mid(const Run& r) { return Mid{ r }; }\n";
+      os << "};\n#else\n\n";
+    }
+
+    // A unit is compiled in parts (MRLANG_FIRST, lines.cuh): the kinds of length of its
+    // passes, which are named before their first use, and the kernels of planes.
+    const char *first = "#if MRLANG_FIRST\n", *others = "#endif\n\n";
+    const std::string space = name + "_ns";
+    auto kinds = [&](std::initializer_list<std::pair<const char *, std::string>> passes) {
+      os << "} // namespace\n\n";
+      for (const auto &[pass, op] : passes)
+        os << "MRLANG_KINDS(" << pass << ", " << op << ")\n";
+      os << "\nnamespace " << space << " MRLANG_LOCAL {\n\n";
+    };
+    const std::string within = space + "::";
+    if (d == 1)
+      kinds({{rows ? "mixed" : "inner", within + "Mid"}});
+    else if (d == 2)
+      kinds({{"strided", within + "In"}, {"strided", within + "Out"},
+             {rows ? "mixed" : "inner", within + "Mid"}});
+    else
+      kinds({{"strided", within + "In"}, {"strided", within + "Out"}, {"strided", "mrlang_lines::Plain"},
+             {rows ? "mixed" : "inner", within + "Mid"}});
+    os << first;
+
+    // The passes.  Along axis i the data read is (P0 .. P(i-1), n(i) ..
+    // n(d-1)) and the data written has P(i) there.
+    std::string nx = "r.n[" + std::to_string(d - 1) + "]";
+    for (unsigned i = 0; i + 1 < d; ++i) {
+      std::string S = i + 2 == d ? nx : "r.n[1] * r.n[2]";
+      std::string count, Oin, Oout;
+      if (i == 0) {
+        count = d == 3 ? "r.n[1]" : "(size_t)1";
+        Oin = Oout = nx;
+      } else {
+        // A slab of the first axis at a time: the volume after this pass
+        // is as large as the slab, not as the grid.
+        count = "(size_t)r.zs";
+        Oin = nx + " * r.n[1]";
+        Oout = nx + " * r.P[1]";
+      }
+      std::string from = i == 0 ? "" : "r.buf[" + std::to_string(i - 1) + "] + r.z0 * " + Oin;
+      std::string to = "r.buf[" + std::to_string(i) + "]";
+      std::string len = "r.len[" + std::to_string(i) + "]";
+      std::string P = "r.P[" + std::to_string(i) + "]";
+      os << "bool in" << i << "(const Run& r, cudaStream_t s)\n{\n"
+         << "\tGeom m = { " << nx << ", " << S << ", " << Oin << ", " << S
+         << ", " << Oout << ", (unsigned)r.n[" << i << "], " << P << " };\n";
+      if (i == 0)
+        os << "\treturn pass(m, " << len << ", In{ r, " << to << " }, s, " << count << ", true);\n}\n\n";
+      else
+        os << "\treturn pass(m, " << len << ", Plain{ " << from << ", " << to << " }, s, "
+           << count << ", true);\n}\n\n";
+      os << "bool out" << i << "(const Run& r, cudaStream_t s)\n{\n"
+         << "\tGeom m = { " << nx << ", " << S << ", " << Oout << ", " << S
+         << ", " << Oin << ", " << P << ", (unsigned)r.n[" << i << "] };\n";
+      if (i == 0)
+        os << "\treturn pass(m, " << len << ", Out{ r, " << to << " }, s, " << count << ", false);\n}\n\n";
+      else
+        os << "\treturn pass(m, " << len << ", Plain{ " << to << ", " << from << " }, s, "
+           << count << ", false);\n}\n\n";
+    }
+    // One axis: the line is loaded and stored by passes of their own, and
+    // the innermost pass is the only transform.
+    // Without a matrix the three are one block: the line is the whole of
+    // the data, loaded, transformed, multiplied, transformed back and
+    // stored by the same kernel.
+    const bool oneBlock = d == 1 && !rows;
+    if (oneBlock)
+      os << "struct Whole {\n\tIn in;\n\tMid m;\n\tOut out;\n"
+         << "\tMRLANG_DEVICE cplx load(size_t g) const { return in.load(g); }\n"
+         << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const { return m.mid(g, v); }\n"
+         << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out.store(g, v); }\n};\n\n"
+         << "bool whole(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_whole(r.n[0], r.len[0], " << (centred ? 1 : 0)
+         << ", Whole{ In{ r, nullptr }, Mid{ r }, Out{ r, nullptr } }, s);\n}\n\n";
+    if (d == 1)
+      os << "bool in0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], In{ r, r.buf[0] }, s);\n}\n\n"
+         << "bool out0(const Run& r, cudaStream_t s)\n{\n"
+         << "\treturn pass_each(r.n[0], Out{ r, r.buf[0] }, s);\n}\n\n";
+    const unsigned inner = d > 1 ? d - 2 : 0; // the buffer of the last pass
+    os << "bool mid(const Run& r, cudaStream_t s)\n{\n"
+       << "\tsize_t lines = " << (d == 1 ? "1" : d == 3 ? "(size_t)r.zs" : "(size_t)r.P[0]")
+       << (d == 3 ? " * r.P[1]" : "") << ";\n"
+       << "\tOuter outer = { { r.len[0], r.len[1] }, " << d - 1 << ", "
+       << (centred ? 1 : 0) << ", " << (d == 3 ? "r.z0 * r.P[1]" : "0") << " };\n";
+    std::string last = "r.len[" + std::to_string(d - 1) + "]";
+    // What the middle is told beside the run: how far apart a matrix's
+    // entries lie.
+    const std::string entry = !rows              ? ""
+                              : at >= 0          ? ", r.kept"
+                              : (inside || pair) ? ", r.entry"
+                                                 : ", W";
+    if (rows)
+      os << "\treturn pass_mixed(r.buf[" << inner << "], lines, " << nx
+         << ", r.count, r.apart, " << last << ", outer, Mid{ r, "
+         << (at >= 0 ? std::string("r.kept")
+             : (inside || pair) ? std::string("r.entry")
+                      : d == 3 ? std::string("(size_t)r.P[0] * r.P[1] * r.P[2]")
+                               : "lines * r.P[" + std::to_string(d - 1) + "]")
+         << " }, s);\n}\n\n";
+    else
+      os << "\treturn pass_inner(r.buf[" << inner << "], lines, " << nx << ", "
+         << last << ", outer, Mid{ r }, s);\n}\n\n";
+    // Flat images, of every item, coil and coefficient, one pass in one launch:
+    // what differs from one to the next are pointers, each as far on as from the
+    // first to the second.
+    const bool many = d == 2 && !model && !spread;
+    if (many) {
+      auto pointers = [&](auto each) {
+        for (const char *name : {"src", "dst", "buf[0]", "last.p"})
+          each(std::string(name));
+        for (unsigned arg : used)
+          each("w" + std::to_string(arg));
+      };
+      auto steps = [&](const char *run, const char *k) {
+        pointers([&](const std::string &p) {
+          os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << ");\n";
+        });
+      };
+      const std::string matrix = !rows              ? ""
+                                 : at >= 0          ? ", r.kept"
+                                 : (inside || pair) ? ", r.entry"
+                                                    : ", (size_t)r.P[0] * r.P[1]";
+      os << others << "#ifdef MRLANG_LINES_MANY\nstruct Many {\n\n"
+         << "\tRun a, b, f, c; /* the first image, and one coefficient, item and coil on */\n"
+         << "\tunsigned count, items;\n\n"
+         << "\tMRLANG_DEVICE Run at(size_t i) const\n\t{\n"
+         << "\t\tconst unsigned whole = (unsigned)i / count, kb = (unsigned)i - whole * count;\n"
+         << "\t\tconst unsigned kc = whole / items, kf = whole - kc * items;\n\t\tRun q = a;\n\n";
+      steps("b", "kb");
+      steps("f", "kf");
+      steps("c", "kc");
+      os << "\t\treturn q;\n\t}\n";
+      if (cached)
+        os << "\n\tMRLANG_DEVICE static In in(const Run& r) { return In{ r, nullptr }; }\n"
+           << "\tMRLANG_DEVICE static Mid mid(const Run& r) { return Mid{ r" << matrix << " }; }\n"
+           << "\tMRLANG_DEVICE static Out out(const Run& r) { return Out{ r, nullptr }; }\n"
+           << "\tstatic constexpr bool rows = " << (rows ? "true" : "false") << ";\n";
+      os << "};\n\n"
+         << "struct Ins {\n\tMany m;\n\tMRLANG_DEVICE In item(size_t i, bool = true) const { const Run q = m.at(i); return In{ q, q.buf[0] }; }\n};\n\n"
+         << "/* `ends`: the last that adds to its image. */\nstruct Outs {\n\tMany m;\n\tMRLANG_DEVICE Out item(size_t i, bool ends) const\n\t{\n\t\tRun q = m.at(i);\n\n\t\tif (!ends)\n\t\t\tq.last.p = nullptr;\n\n\t\treturn Out{ q, q.buf[0] };\n\t}\n};\n\n"
+         << "struct Mids {\n\tMany m;\n\tMRLANG_DEVICE Mid item(size_t i) const { const Run r = m.at(i * m.count); return Mid{ r"
+         << matrix
+         << " }; }\n};\n\n";
+      kinds({{"strided_many", within + "Ins"}, {"strided_added", within + "Outs"},
+             {rows ? "mixed_many" : "inner_many", within + "Mids"}});
+      os << first << "bool ins(const Many& m, cudaStream_t s, size_t coils)\n{\n\tconst Run& r = m.a;\n"
+         << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", (unsigned)r.n[0], r.P[0] };\n"
+         << "\treturn pass_many(g, r.len[0], Ins{ m }, s, Images{ m.count, m.items, (unsigned)coils });\n}\n\n"
+         << "bool outs(const Many& m, cudaStream_t s, size_t coils)\n{\n\tconst Run& r = m.a;\n"
+         << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", r.P[0], (unsigned)r.n[0] };\n"
+         << "\treturn pass_added(g, r.len[0], Outs{ m }, s, Images{ m.count, m.items, (unsigned)coils });\n}\n\n"
+         << "bool mids(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
+         << "\tOuter outer = { { r.len[0], r.len[1] }, 1, " << (centred ? 1 : 0) << ", 0 };\n"
+         << "\treturn pass_" << (rows ? "mixed" : "inner") << "_many((size_t)r.P[0], " << nx
+         << (rows ? ", r.count, r.apart, " : ", ") << last << ", outer, Mids{ m }, s, n);\n}\n" << others << "#endif\n\n";
+    } else {
+      os << others;
+    }
+    os << (called ? "#endif\n" : "") << "} // namespace\n\n";
+    if (cached)
+      os << "#ifdef MRLANG_LINES_MANY\nMRLANG_PLANES_OF(" << within << "Many" << (rows ? ", ROWS" : ", LINES")
+         << ")\n#endif\n\n";
+    os << "/* parts: " << (cached ? rows ? 7 : 10 : 4) << " */\n" << first;
+    if (called)
+      os << "#ifdef MRLANG_LINES_LTO\nMRLANG_LINES_CALLED(" << name << "_ns::Calls)\n#else\n\n";
+
+    // The kernel, with the arguments of the function it stands for: a
+    // memref is two pointers, an offset, its sizes and its strides.
+    emitSignature(os, fn);
+    unsigned out = fn.getFunctionType().getNumInputs() - 1;
+    os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+    for (unsigned i = 0; i < d; ++i)
+      os << "\tr.n[" << i << "] = (size_t)" << small[lead + i] << ";\n"
+         << "\tr.P[" << i << "] = (unsigned)" << large[lead + i] << ";\n";
+    for (unsigned i = d; i < 3; ++i)
+      os << "\tr.n[" << i << "] = 1;\n\tr.P[" << i << "] = 1;\n";
+    os << "\n" << (called ? "#ifndef MRLANG_LINES_CALLBACKS\n" : "");
+    os << "\tif (";
+    for (unsigned i = 0; i < d; ++i)
+      os << (i ? " || " : "") << "!length_of(r.P[" << i << "], &r.len[" << i
+         << "]) || (0 == " << (i + 1 == d ? "row_tile_of" : "tile_of") << "(r.P[" << i << "]))";
+    os << ")\n\t\treturn 1;\n\n";
+    for (unsigned i = d; i < 3; ++i)
+      os << "\tr.len[" << i << "] = r.len[0];\n";
+    os << (called ? "#endif\n" : "") << "\n"
+       << "\tconst size_t V = r.n[0] * r.n[1] * r.n[2];\n"
+       << "\tconst size_t W = (size_t)r.P[0] * r.P[1] * r.P[2];\n"
+       << "\tconst size_t A = (size_t)r.P[0] * r.n[1] * r.n[2];\n"
+       << "\tconst size_t B = " << (d == 3 ? "(size_t)r.P[0] * r.P[1] * r.n[2]" : "A") << ";\n"
+       << "\tconst size_t coils = " << (coils ? "(size_t)" + small[0] : std::string("1")) << ";\n"
+       << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - (inside ? 2 : 1)] : std::string("1")) << ";\n"
+       << "\tconst size_t items = "
+       << (items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
+       << "\tcudaStream_t s = stream();\n\n";
+    // The kernels index a weight by the place in the grid: its axes along
+    // the transformed ones must be whole (not of size one, broadcast).
+    auto whole = [&](const Pointwise &p, const char *sizes) {
+      for (unsigned i = 0; i < d; ++i)
+        if (p.along[i] >= 0)
+          os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != (size_t)"
+             << sizes << "[" << i << "])\n\t\treturn 1;\n";
+    };
+    each(R, [&](const Pointwise &p) { whole(p, "r.n"); });
+    each(L, [&](const Pointwise &p) { whole(p, "r.n"); });
+    each(M, [&](const Pointwise &p) { whole(p, "r.P"); });
+    if (rows)
+      whole(K, "r.P");
+    // One row onto the samples: more is a matrix the plain kernel applies.
+    if (pair)
+      os << "\tif (1 != z" << K.arg << "_0)\n\t\treturn 1;\n";
+    if (model)
+      whole(J, "r.n");
+    if (at >= 0) {
+      for (unsigned i = 0; i < d; ++i)
+        os << "\tif ((size_t)z" << at << "_" << i << " != (size_t)"
+           << (runs && i + 1 == d ? std::string("2") : "r.P[" + std::to_string(i) + "]")
+           << ")\n\t\treturn 1;\n";
+      os << "\tr.at = (const int*)a" << at << " + o" << at << ";\n"
+         << "\tr.kept = (size_t)z" << K.arg << "_1;\n";
+    }
+    os << "\n";
+    // Where the weights of one coil and one coefficient start: a weight's
+    // axes before the transformed ones are the last of the data's, and one
+    // of size one serves every entry.
+    auto point = [&](const Pointwise &p, bool perRow, const char *run = "\t\t\tr") {
+      os << run << ".w" << p.arg << " = (const " << ctype(p) << "*)a" << p.arg
+         << " + o" << p.arg;
+      unsigned before = p.rank > d ? p.rank - d : 0;
+      for (unsigned k = 0; k < before; ++k) {
+        unsigned axis = lead - before + k; // of the data
+        bool isCoil = coils && axis == 0;
+        bool isItem = items && axis == (inside ? lead - 1 : coils ? 1u : 0u);
+        if (!isCoil && !isItem && !perRow)
+          continue;
+        os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
+           << (isCoil ? "c" : isItem ? "f" : "b") << ") * t" << p.arg << "_" << k;
+      }
+      os << ";\n";
+    };
+    if (called) {
+      // The callbacks' whole kernel: where each image, coil and coefficient
+      // begins, and the rest is the same for every product.
+      os << "#ifdef MRLANG_LINES_CALLBACKS\n"
+         << (rows ? "\tif (count > MRLANG_LINES_MOST)\n\t\treturn 1;\n\n" : "")
+         << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
+         << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n\n"
+         << "\tr.scale = 1.f / (float)W;\n\tr.count = (unsigned)count;\n"
+         << "\tr.adds = keeps();\n\tr.last = last_of(nullptr, false, 0);\n\n";
+      if (coils)
+        os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * count * items, s)))\n"
+           << "\t\treturn 3;\n\n";
+      const char *image = inside ? "(b * items + f) * V" : "(f * count + b) * V";
+      os << "\tauto to = [=](size_t f, size_t c, size_t b) mutable {\n\n"
+         << "\t\t\t(void)c;\n\t\t\tr.src = src + " << image << ";\n\t\t\tr.dst = dst + " << image << ";\n";
+      seen.clear();
+      for (ArrayRef<Pointwise> ps : {ArrayRef<Pointwise>(R), ArrayRef<Pointwise>(M), ArrayRef<Pointwise>(L)})
+        each(ps, [&](const Pointwise &p) {
+          if (!llvm::is_contained(seen, p.arg)) {
+            seen.push_back(p.arg);
+            point(p, true);
+          }
+        });
+      if (rows)
+        os << "\t\t\tr.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg << " + o" << K.arg
+           << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string()) << ";\n";
+      if (inside)
+        os << "\t\t\tr.entry = (size_t)t" << K.arg << "_0;\n";
+      os << "\t\t\treturn r;\n\t};\n\n"
+         << "\treturn normal_around<Calls>(Image{ \"" << name << "\", MRLANG_LINES_IMAGE, MRLANG_LINES_IMAGE_BYTES }, "
+         << "to, coils, count, items, s);\n#else\n";
+    }
+    if (rows)
+      os << "\tif (!rows_fit(r.P[" << d - 1 << "], count))\n\t\treturn 1;\n\n";
+    // The passes along the inner axes go a slab of the first axis at a
+    // time, so the volume between them is a slab's: the largest of what a
+    // kernel held (A40, 192^3, rank 4: 864 MiB of 3.1 GiB).
+    if (d == 3)
+      os << "#ifdef MRLANG_LINES_LIBRARY\n\tconst unsigned zs = r.P[0];\n#else\n"
+         << "\tconst unsigned zs = (B == A) ? r.P[0] : (r.P[0] + slabs(B * count) - 1) / slabs(B * count);\n#endif\n"
+         << "\tconst size_t Bs = (size_t)zs * r.P[1] * r.n[2];\n";
+    else
+      os << "\tconst unsigned zs = r.P[0];\n\tconst size_t Bs = B;\n";
+    os << "\tr.z0 = 0;\n\tr.zs = zs;\n";
+    if (cached) {
+      // Slices kept in the card's cache (plane.cuh), before anything is allocated.
+      const std::string place = inside ? "(b * items + f) * V" : "(f * count + b) * V";
+      os << "#if defined(MRLANG_LINES_MANY) && defined(__CUDACC__)\n\t{\n"
+         << "\t\tr.scale = 1.f / (float)W;\n\t\tr.count = (unsigned)count;\n\t\tr.adds = keeps();\n\n"
+         << "\t\tEnds* const ends = asked();\n"
+         << "\t\tconst bool solves = (nullptr != ends) && ((size_t)ends->size == V * count * items);\n\n"
+         << "\t\tauto image = [&](size_t f, size_t c, size_t b) {\n\n\t\t\tRun q = r;\n\n"
+         << "\t\t\tq.src = (const cplx*)a" << in << " + o" << in << " + " << place << ";\n"
+         << "\t\t\tq.dst = (cplx*)a" << out << " + o" << out << " + " << place << ";\n"
+         << "\t\t\tq.buf[0] = q.buf[1] = nullptr;\n";
+      seen.clear();
+      for (ArrayRef<Pointwise> ps : {ArrayRef<Pointwise>(R), ArrayRef<Pointwise>(M), ArrayRef<Pointwise>(L)})
+        each(ps, [&](const Pointwise &p) {
+          if (!llvm::is_contained(seen, p.arg)) {
+            seen.push_back(p.arg);
+            point(p, true, "\t\t\tq");
+          }
+        });
+      if (rows)
+        os << "\t\t\tq.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg << " + o" << K.arg
+           << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string()) << ";\n";
+      if (inside || pair)
+        os << "\t\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
+      os << "\t\t\tq.last = last_of(solves ? ends : nullptr, c + 1 == coils, " << place << ");\n\t\t\treturn q;\n\t\t};\n\n"
+         << "\t\tauto from = [&](size_t c) {\n\n"
+         << "\t\t\tconst Run a = image(0, c, 0);\n\n"
+         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items };\n\t\t};\n\n"
+         << "\t\tif (pass_planes_cached(from(0), from(coils - 1), r.n[0], r.n[1], r.len[0], r.len[1], "
+         << (centred ? 1 : 0) << ", count, items, coils, s)) {\n\n"
+         << "\t\t\tasked() = nullptr;\n\n\t\t\tif (solves)\n\t\t\t\tends->done = 1;\n\n"
+         << "\t\t\treturn 0;\n\t\t}\n\t}\n#endif\n";
+    }
+    if (many)
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tconst auto batch = together(A, count, r.n[1], coils, items);\n"
+         << "\tconst size_t C = batch.coils, G = batch.items;\n"
+         << "\tconst size_t held = A * count * G * C;\n#else\n\tconst size_t held = A * count;\n#endif\n";
+    os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * " << (many ? "held" : "A * count") << ");\n"
+       << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
+       << "\tcplx* second = " << (d == 3 ? "(B == A) ? first : (cplx*)scratch(1, sizeof(cplx) * Bs * count) /* in place where the second axis keeps its length, as bartorch's pass along y (paired.cu, run_in) */" : "first") << ";\n"
+       << (d == 3 ? "#endif\n\n" : "\n")
+       << "\tif ((nullptr == first) || (nullptr == second))\n\t\treturn 2;\n\n"
+       << "\tconst cplx* src = (const cplx*)a" << in << " + o" << in << ";\n"
+       << "\tcplx* dst = (cplx*)a" << out << " + o" << out << ";\n"
+       << "\tr.scale = 1.f / (float)W;\n\tr.count = (unsigned)count;\n"
+       << "\tr.apart = Bs;\n\n";
+    // A sum over units adds into one output (bartorch ZOut::store sums into
+    // the answer): the caller asks for it and clears the output itself.
+    os << "\tr.adds = keeps();\n\tr.last = last_of(nullptr, false, 0);\n\n";
+    // Its last pass must be one that adds up what the stores return: `pass`.
+    const bool ends = !model && d > 1;
+    if (ends)
+      os << "\tEnds* const ends = ends_for(" << (spread ? "V" : "V * count * items") << ");\n\n";
+    if (model) {
+      std::string a = std::to_string(J.arg);
+      if (perImage)
+        os << "#ifdef MRLANG_LINES_LIBRARY\n\tr.sum = r.back = nullptr;\n#endif\n";
+      os << "\tr.maps = (unsigned)z" << a << "_1;\n\tr.reals = "
+         << (plan.real ? "(unsigned)a" + std::to_string(argumentOf(plan.real.getCount())) : std::string("0"))
+         << ";\n";
+      if (plan.real)
+        os << "\n\tif ((int64_t)r.reals != a" << argumentOf(plan.realBack.getCount()) << ")\n\t\treturn 1;\n\n";
+      if (plan.scale >= 0) {
+        const std::string w = std::to_string(plan.scale);
+        os << "\tr.amp = (const cplx*)a" << w << " + o" << w << ";\n";
+        for (unsigned i = 0; i < d; ++i)
+          os << "\tif ((size_t)z" << w << "_" << i << " != (size_t)r.n[" << i
+             << "])\n\t\treturn 1;\n";
+      }
+      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n";
+    }
+    if (joint) {
+      const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
+      for (unsigned k = 0; k < d; ++k)
+        os << "\tif (((size_t)z" << i << "_" << k + 1 << " != r.n[" << k << "]) || ((size_t)z" << m << "_"
+           << k + 1 << " != r.n[" << k << "]))\n\t\treturn 1;\n";
+      os << "\tif (((size_t)z" << i << "_0 != items * count) || ((size_t)z" << J.arg
+         << "_0 != items * count) || ((size_t)z" << m << "_0 != coils) || ((size_t)z" << in
+         << "_0 != r.maps + coils))\n\t\treturn 1;\n\n";
+    }
+    // A flat image too large for a core's cache is refused further down.
+    emitAble(os, false, model || d == 3);
+    if (model)
+      os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * "
+         << (joint ? "(r.maps + coils)" : "r.maps") << ", s)))\n\t\treturn 3;\n\n";
+    else if (coils)
+      os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * " << (spread ? "1" : "count * items") << ", s)))\n\t\treturn 3;\n\n";
+
+    const std::string a = std::to_string(J.arg);
+    const std::string jacAt = std::string("(const ") + ctype(J) + "*)a" + a + " + o" + a +
+                              " + (f * count + b) * t" + a + "_0";
+    // What a joint derivative reads besides: this coil's map and this image.
+    std::string jointAt;
+    if (joint) {
+      const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
+      jointAt = "\t\t\tr.frame = (const cplx*)a" + i + " + o" + i + " + (f * count + b) * t" + i +
+                "_0;\n\t\t\tr.coil = (const cplx*)a" + m + " + o" + m + " + c * t" + m +
+                "_0;\n\t\t\tr.own = (r.maps + c) * V;\n";
+    }
+    // One coil of one item, from the first pass to the last.  A flat image
+    // that is not zero-filled is one call of the host's library each way.
+    const bool flats = d == 2;
+    if (many) {
+      // Item f0 + f and coil c0 + c of a launch.
+      const char *image = inside ? "(b * items + f0 + f) * V" : "((f0 + f) * count + b) * V";
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tauto image = [&](size_t f0, size_t c0, size_t f, size_t c, size_t b) {\n\n\t\tRun q = r;\n\n"
+         << "\t\tq.src = src + " << image << ";\n\t\tq.dst = dst + " << image << ";\n"
+         << "\t\tq.buf[0] = q.buf[1] = first + ((c * G + f) * count + b) * A;\n"
+         << "\t\tf += f0;\n\t\tc += c0;\n";
+      seen.clear();
+      for (ArrayRef<Pointwise> ps : {ArrayRef<Pointwise>(R), ArrayRef<Pointwise>(M), ArrayRef<Pointwise>(L)})
+        each(ps, [&](const Pointwise &p) {
+          if (!llvm::is_contained(seen, p.arg)) {
+            seen.push_back(p.arg);
+            point(p, true, "\t\tq");
+          }
+        });
+      if (rows)
+        os << "\t\tq.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg << " + o" << K.arg
+           << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string()) << ";\n";
+      if (inside || pair)
+        os << "\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
+      os << "\t\tq.last = last_of(ends, c0 + C >= coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
+         << "\tbool well = true;\n\n"
+         << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += G)\n"
+         << "\t\tfor (size_t c0 = 0; well && (c0 < coils); c0 += C) {\n\n"
+         << "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
+         << "\t\t\tconst Many from{ image(f0, c0, 0, 0, 0), image(f0, c0, 0, 0, 1), image(f0, c0, 1, 0, 0), "
+            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g };\n\n"
+         << "\t\t\twell = ins(from, s, k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
+         << "\t\t\twell = well && mids(from, s, g * k);\n\n"
+         << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"
+         << "\t\t\twell = well && outs(from, s, k);\n\t\t}\n\n"
+         << "\twell = (0 == ran(well));\n\n\tif (well && (nullptr != ends))\n\t\tends->done = 1;\n\n\treturn well ? 0 : 4;\n#else\n\n";
+    }
+    if (flats)
+      os << "\tbool flat = false; /* a thread has the plane to itself */\n\n\t(void)flat;\n\n";
+    const char *imageAt =
+        perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\t\t\tr.sum = sum + b * V;\n\t\t\tr.back = back + b * V;\n#endif\n" : "";
+    os << "\tauto one = [&](Run r, cplx* dst, cplx* first, cplx* second, size_t f, size_t c) {\n\n"
+       << "\t\tbool ok = true;\n\n\t\t(void)f;\n\t\t(void)c;\n\n"
+       << (perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\t\tcplx *const sum = r.sum, *const back = r.back;\n#endif\n\n" : "")
+       << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
+       << "\t\t\tr.src = src"
+       << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt << imageAt
+       << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
+    seen.clear();
+    each(R, [&](const Pointwise &p) {
+      if (!llvm::is_contained(seen, p.arg)) {
+        seen.push_back(p.arg);
+        point(p, true);
+      }
+    });
+    // On the host a volume's planes each fit the cache: the passes along
+    // the two inner axes, the middle and the way back are taken a plane at
+    // a time (lines.cuh, `pass_planes`), three passes over the volume in
+    // place of five.
+    const bool planes = d == 3;
+    if (!oneBlock) {
+      if (flats)
+        os << "#ifdef MRLANG_LINES_LIBRARY\n\t\t\tif (flat)\n"
+           << "\t\t\t\tok = flat_in(In{ r, nullptr }, first + b * A, r.n);\n\t\t\telse\n#endif\n";
+      os << "\t\t\tok = in0(r, s);\n";
+    }
+    os << "\t\t}\n\n\t\tif (ok) {\n\n\t\t\tsize_t b = 0;\n"
+       << "\t\t\t(void)b;\n"
+       << "\t\t\tr.buf[0] = first;\n\t\t\tr.buf[1] = second;\n";
+    seen.clear();
+    each(M, [&](const Pointwise &p) {
+      if (!llvm::is_contained(seen, p.arg)) {
+        seen.push_back(p.arg);
+        point(p, true);
+      }
+    });
+    if (rows)
+      os << "\t\t\tr.w" << K.arg << " = (const " << ctype(K) << "*)a" << K.arg
+         << " + o" << K.arg
+         << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string())
+         << ";\n";
+    if (inside || pair)
+      os << "\t\t\tr.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
+    if (planes)
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "\t\t\tok = pass_planes(r.buf[0], r.P[0], r.n[1], r.n[2], r.len[0], r.len[1], r.len[2], "
+         << (centred ? 1 : 0) << ", "
+         << (rows ? "r.count, A, Mid{ r, " +
+                        (at >= 0 ? std::string("r.kept")
+                         : (inside || pair) ? std::string("r.entry")
+                                  : std::string("W")) +
+                        " }"
+                  : std::string("1, A, Mid{ r }"))
+         << ", s);\n"
+         << "#else\n"
+         << "\t\t\tfor (size_t z0 = 0; ok && (z0 < r.P[0]); z0 += zs) {\n\n"
+         << "\t\t\t\tr.z0 = z0;\n"
+         << "\t\t\t\tr.zs = (unsigned)((z0 + zs <= r.P[0]) ? zs : r.P[0] - z0);\n\n"
+         << "\t\t\t\tfor (size_t k = 0; ok && (k < count); k++) {\n\n"
+         << "\t\t\t\t\tr.buf[0] = first + k * A;\n\t\t\t\t\tr.buf[1] = second + k * Bs;\n"
+         << "\t\t\t\t\tok = until(2) || in1(r, s);\n\t\t\t\t}\n\n"
+         << "\t\t\t\tr.buf[0] = first;\n\t\t\t\tr.buf[1] = second;\n"
+         << "\t\t\t\tif (ok)\n\t\t\t\t\tbefore_middle(s);\n\n"
+         << "\t\t\t\tok = ok && (until(3) || mid(r, s));\n\n"
+         << "\t\t\t\tif (ok && (f + 1 == items) && (c + 1 == coils) && (z0 + zs >= r.P[0]))\n"
+         << "\t\t\t\t\tafter_middle(s);\n\n"
+         << "\t\t\t\tfor (size_t k = 0; ok && (k < count); k++) {\n\n"
+         << "\t\t\t\t\tr.buf[0] = first + k * A;\n\t\t\t\t\tr.buf[1] = second + k * Bs;\n"
+         << "\t\t\t\t\tok = until(4) || out1(r, s);\n\t\t\t\t}\n\t\t\t}\n\n"
+         << "\t\t\tr.z0 = 0;\n\t\t\tr.zs = zs;\n#endif\n";
+    else if (!oneBlock)
+      os << "\t\t\tbefore_middle(s);\n"
+         << (flats ? "#ifdef MRLANG_LINES_LIBRARY\n\t\t\tif (flat)\n"
+                     "\t\t\t\tmiddle_plane(Mid{ r" + entry + " }, first, A, (unsigned)count, 0, r.len[0], r.P[1], " +
+                         std::string(centred ? "1" : "0") + ");\n\t\t\telse\n#endif\n"
+                   : std::string())
+         << "\t\t\tok = mid(r, s);\n\n"
+         << "\t\t\tif (ok && (f + 1 == items) && (c + 1 == coils))\n\t\t\t\tafter_middle(s);\n";
+    else
+      os << "\t\t\tbefore_middle(s);\n";
+    os << "\t\t}\n\n"
+       << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
+       << "\t\t\tr.dst = dst"
+       << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
+       << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt << imageAt
+       << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
+    seen.clear();
+    each(L, [&](const Pointwise &p) {
+      if (!llvm::is_contained(seen, p.arg)) {
+        seen.push_back(p.arg);
+        point(p, true);
+      }
+    });
+    if (ends)
+      os << "\t\t\tr.last = last_of(ends, (c + 1 == coils)"
+         << (spread ? " && (f + 1 == items) && (b + 1 == count)" : "")
+         << ", (size_t)(r.dst - dst));\n";
+    os << "\t\t\tok = ";
+    if (oneBlock)
+      os << "whole(r, s);\n";
+    else
+      os << (planes  ? "(until(5) || out0(r, s));\n"
+             : flats ? "false;\n#ifdef MRLANG_LINES_LIBRARY\n\t\t\tif (flat)\n"
+                       "\t\t\t\tok = flat_out(Out{ r, nullptr }, first + b * A, r.n);\n\t\t\telse\n#endif\n"
+                       "\t\t\tok = out0(r, s);\n"
+                     : "out0(r, s);\n");
+    os << "\t\t}\n\n\t\treturn ok;\n\t};\n\n\tbool ok = true;\n\n";
+    // Flat images on the host: a thread takes whole ones.  Items that go to
+    // places of their own by the item; otherwise by the coil and the item,
+    // each thread with a sum of its own while that is no more than the
+    // volumes it works in.
+    if (d == 2 && (coils || items)) {
+      const bool apart = items && !model && !spread;
+      const std::string out = model ? (joint ? "V * (r.maps + coils)" : "V * r.maps")
+                                    : spread ? std::string("V") : std::string("V * count * items");
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "\tconst bool same = (r.n[0] == r.P[0]) && (r.n[1] == r.P[1]);\n\n";
+      if (apart)
+        os << "\tif (side_by_side(items, same ? 0 : A, count, same) || (same && (coils == 1) && worth_turns(items))) {\n\n\t\tflat = same;\n"
+           << "\t\treturn planes_apart(items, A * count, dst, 0, false, [&](size_t i, cplx* to, cplx* at) {\n\n"
+           << "\t\t\tbool ok = true;\n\n\t\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
+           << "\t\t\t\tok = one(r, to, at, at, i, c);\n\n\t\t\treturn ok;\n\t\t}) ? 0 : 4;\n\t}\n\n";
+      if (perImage)
+        os << "\t/* Coils c0 to c1 of an image, `images` with room for it and what comes back. */\n"
+           << "\tauto seen = [&](cplx* to, cplx* at, cplx* then, cplx* images, size_t f, size_t c0, size_t c1) {\n\n"
+           << "\t\tRun q = r;\n\t\tbool ok = true;\n\n\t\tq.src = src;\n\t\tq.dst = to;\n\n"
+           << "\t\tauto each = [&](void (*fnc)(const Run&, size_t, size_t)) {\n\n"
+           << "\t\t\tfor (size_t b = 0; b < count; b++) {\n\n"
+           << "\t\t\t\tq.jac = " << jacAt << ";\n"
+           << "\t\t\t\tq.sum = images + b * V;\n\t\t\t\tq.back = images + (count + b) * V;\n"
+           << "\t\t\t\tover_threads(V, [&](size_t begin, size_t end) {\n\n"
+           << "\t\t\t\t\tfor (size_t g = begin; g < end; g += 1024)\n"
+           << "\t\t\t\t\t\tfnc(q, g, (end < g + 1024) ? end : g + 1024);\n\t\t\t\t});\n\t\t\t}\n\t\t};\n\n"
+           << "\t\teach(maps_to_image);\n\n"
+           << "\t\tq.sum = images;\n\t\tq.back = images + count * V;\n\n"
+           << "\t\tfor (size_t c = c0; ok && (c < c1); c++)\n\t\t\tok = one(q, to, at, then, f, c);\n\n"
+           << "\t\teach(image_to_maps);\n\n\t\treturn ok;\n\t};\n\n"
+           << "\tconst size_t held = (A + 2 * V) * count;\n\n"
+           << "\tif (side_by_side(items, A, count, true) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+           << "\t\treturn planes_apart(items, held, dst, " << out << ", true, "
+           << "[&](size_t f, cplx* to, cplx* at) {\n\n"
+           << "\t\t\treturn seen(to, at, at, at + A * count, f, 0, coils);\n\t\t}) ? 0 : 4;\n\t}\n\n"
+           << "\tif (side_by_side(items * coils, A, count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+           << "\t\treturn planes_apart(items * coils, held, dst, " << out << ", true, "
+           << "[&](size_t i, cplx* to, cplx* at) {\n\n"
+           << "\t\t\treturn seen(to, at, at, at + A * count, i / coils, i % coils, i % coils + 1);\n\t\t}) ? 0 : 4;\n\t}\n\n"
+           << "\tstd::vector<cplx> images(2 * V * count);\n\n"
+           << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
+           << "\t\tok = seen(dst, first, second, images.data(), f, 0, coils);\n\n"
+           << "\treturn ran(ok);\n";
+      else if (coils || !apart) {
+        // Into one sum, a coil after the other at every place.  (The segments of
+        // one image add several volumes of a coil into the same places.)
+        if (!model && !spread)
+          os << "\tif (same && worth_turns(items * coils)) {\n\n\t\tflat = true;\n"
+             << "\t\treturn planes_in_turn(items, coils, count, r.n[0], A * count, "
+             << "[&](size_t i, cplx* at) {\n\n"
+             << "\t\t\treturn one(r, dst, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n\t}\n\n";
+        os << "\tif (side_by_side(items * coils, A, count, same) && (" << out << " <= 4 * A * count)) {\n\n\t\tflat = same;\n"
+           << "\t\treturn planes_apart(items * coils, A * count, dst, " << out << ", true, "
+           << "[&](size_t i, cplx* to, cplx* at) {\n\n"
+           << "\t\t\treturn one(r, to, at, at, i / coils, i % coils);\n\t\t}) ? 0 : 4;\n\t}\n";
+      }
+      // The plain kernel is the faster one for a plane no core can hold.
+      if (!model)
+        os << "\n\tif (same)\n\t\treturn 1;\n";
+      os << "#endif\n\n";
+    }
+    os << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
+       << "\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
+       << "\t\t\tok = one(r, dst, first, second, f, c);\n\n"
+       << "\tok = (0 == ran(ok));\n\n"
+       << (ends ? "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n" : "")
+       << "\treturn ok ? 0 : 4;\n" << (many ? "#endif\n" : "") << (called ? "#endif\n" : "") << "}\n"
+       << (called ? "#endif\n" : "")
+       << "#endif\n";
+  }
+};
+
+} // namespace
+
+std::unique_ptr<Pass> mrlang::mri::createEmitLinesPass() {
+  return std::make_unique<EmitLinesPass>();
+}

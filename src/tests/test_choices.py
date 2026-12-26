@@ -1,0 +1,568 @@
+"""The choice between ways to run an operator: counted, measured, remembered."""
+
+import json
+import math
+import os
+import pathlib
+import subprocess
+import sys
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import (
+    _choices,
+    _cost,
+    _counts,
+    _host,
+    _lattice,
+    _layout,
+    _runtime,
+    _stream,
+    _wisdom,
+)
+from mrlang._linop import FFT, Coils, Diagonal, Pad, Sampling, _Compose
+
+HOST = torch.device("cpu")
+
+
+def spread(*shape, dtype=torch.complex64):
+    return torch.ones((), dtype=dtype).expand(shape)
+
+
+def cartesian(coils, *n, over=3):
+    """Transformed ``over`` the last axes, a pattern for all images in front."""
+    shape = (coils, *n)
+    first = max(1, 1 + len(n) - over)
+    C, F = Coils(spread(*shape), n), FFT(shape, axes=range(first, 1 + len(n)))
+    S = Sampling(spread(*shape[first:], dtype=torch.float32), shape)
+    return _Compose([C.H, F.H, S.H, S, F, C])
+
+
+def zero_filled(coils, *n):
+    small, big = (coils, *n), (coils, *(2 * m for m in n))
+    C, Z = Coils(spread(*small), n), Pad(small, big, corner=True)
+    F = FFT(big, axes=range(1, 1 + len(n)), centred=False)
+    D = Diagonal(spread(*big[1:], dtype=torch.float32), big)
+    return _Compose([C.H, Z.H, F.H, D, F, Z, C])
+
+
+def test_the_passes_of_a_plain_kernel():
+    """A transform along each axis, a loop before, between and after them,
+    and the mask read once for ``M^H M``."""
+    coils, n = 2, (8, 16, 4)
+    v = coils * 8 * 16 * 4
+    found = _counts.plain(cartesian(coils, *n))
+    assert [p.library for p in found] == [False, *[True] * 3, False, *[True] * 3, False]
+    assert [p.work for p in found if p.library] == [v * 3, v * 4, v * 2] * 2
+    assert found[4].moved == 2 * 8 * v + 4 * v
+    assert found[0].moved == 8 * (v // coils) + 8 * v + 8 * v
+
+
+def test_the_passes_of_a_line_kernel():
+    """One an axis, but one for the two of the axis where the transforms
+    meet; what is known to be zero is neither read nor written."""
+    coils, n = 1, (8, 16, 4)
+    found = _counts.lines(zero_filled(coils, *n))
+    assert len(found) == 5
+    v = 8 * 16 * 4
+    # Along the first axis: the image and its maps in, twice as many out.
+    assert found[0].moved == 8 * v + 8 * 2 * v + 8 * v
+    assert found[1].moved == 8 * 2 * v + 8 * 4 * v
+    # The middle one: lines of the image's length in and out, the function.
+    assert found[2].moved == 2 * 8 * 4 * v + 4 * 8 * v
+    assert found[2].work == 2 * (8 * v) * 3
+    # Volumes one after the other, the inner passes of a large one in slabs.
+    assert [p.calls for p in found] == [1] * 5
+    assert sum(p.calls for p in _counts.lines(zero_filled(3, *n))) == 3 * 5
+    large = _counts.lines(zero_filled(1, 128, 128, 160))
+    assert [p.calls for p in large] == [1, 4, 4, 4, 1]
+
+
+def test_a_pattern_folded_whole_counts_the_same_in_a_solver(monkeypatch):
+    """There the maps lie with the places in front, in a class of their own, and no
+    transform is left to count instead: a card's solve stopped with an error."""
+    known = next(iter(_choices._known()["MACHINES"].values()))
+    monkeypatch.setattr(_choices, "raw", lambda device: known)
+    mask = (torch.arange(6) % 2 == 0).float()[:, None, None].expand(6, 8, 10)
+    maps = torch.ones(3, 6, 8, 10, dtype=torch.complex64)
+    normal = _lattice.stand_in(mr.Sense(maps, mask=mask).N, HOST, torch.complex64)
+    _, *folds, C = normal._factors()
+    assert [type(f).__name__ for f in (folds[-1], C)] == ["Fold", "Coils"]
+    P = _layout._Placed(maps, C.ishape, False)
+    placed = _Compose([P.H, *folds, P])
+    for way in ("plain", "lines"):
+        card = torch.device("cuda")
+        want = _choices.predicted(normal, way, card)
+        assert _choices.predicted(placed, way, card) == want > 0
+
+
+def test_a_wave_leaves_lines_out_between_its_transforms():
+    """Transforms that do not cancel: axes that are not finished."""
+    coils, z, y, x, long = 2, 8, 8, 16, 48
+    psf = torch.ones(z, y, long, dtype=torch.complex64)
+    maps = torch.ones(coils, z, y, x, dtype=torch.complex64)
+    N = mr.Wave(maps, long, psf, mask=torch.ones(z, y, long)).N
+    plain, lines = _counts.plain(N), _counts.lines(N)
+    assert len(lines) == 5 and sum(p.apart for p in plain) == 4
+    assert sum(p.moved for p in lines) < 0.6 * sum(p.moved for p in plain)
+
+
+def test_calls_against_the_cache():
+    """What the fixed size of 160 x 160 stood for: many small calls cost
+    launches, one large one falls out of the cache."""
+    card = _choices.Machine(4e11, 2e12, 6 * 2**20, 1e13, 1e11, 4e11, 7e-6)
+
+    def seconds(n, frames):
+        op = _choices._items(8, frames, 1, (n, n), False, HOST, _choices._spread)
+        return 20 // frames * _choices.seconds(_counts.plain(op), card)
+
+    assert seconds(96, 20) < seconds(96, 1)
+    assert seconds(256, 20) > seconds(256, 1)
+
+
+def test_a_new_machine_is_asked_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "_name", lambda kind, index: "nobody knows")
+    monkeypatch.setattr(_host, "SIZES", (1, 2))
+    m = _choices.processor()
+    assert m.threads == torch.get_num_threads()
+    assert min(m.along, m.across, m.within, m.along_alone, m.fresh, m.region) > 0
+    assert all(rate > 0 for _, rate in (*m.moving, *m.moving_alone))
+    monkeypatch.setattr(_host, "measured", lambda *_: pytest.fail("again"))
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)  # as another process would
+    assert _choices.processor() == m
+    _wisdom.use(False)
+    assert _choices.processor() == _host.shipped(m.threads, m.library)
+
+
+FOUR = _host.shipped(4, "torch")
+ONCE = dict.fromkeys(_choices.REACHED["cpu"], 1.0)
+
+
+def took(trip, m=FOUR, **of):
+    return _host.seconds([trip], m, dict.fromkeys(ONCE, 0.0) | (of or ONCE))
+
+
+def test_a_rate_between_the_sizes_probed():
+    """From the nearest cache as fast as the smallest probe, from the memory as
+    slow as the largest, and between two probes between their rates."""
+    rates = [FOUR.rate(2.0**k, 4) for k in range(10, 34)]
+    assert rates == sorted(rates, reverse=True)
+    assert rates[0] == FOUR.moving[0][1] and rates[-1] == FOUR.moving[-1][1]
+    (a, x), (b, y) = FOUR.moving[1:3]
+    assert y < FOUR.rate((a + b) / 2, 4) < x
+
+
+def test_threads_that_have_nothing_to_do():
+    """Three coils on four threads, each a piece: as long as four would take.
+    One alone has a core to itself, and one thread can be given anything."""
+    work = {n: _host.Trip(lines=((n * 1e6, 256, 0),), pieces=n) for n in (1, 3, 4, 8)}
+    alone = _host.shipped(1, "torch")
+
+    def by(n, m=FOUR):
+        return took(work[n], m, along=1.0)
+
+    assert by(3) == pytest.approx(by(4))
+    assert by(8) == pytest.approx(2 * by(4))
+    assert by(1) == pytest.approx(by(1, alone), rel=0.02)
+    assert by(3, alone) == pytest.approx(3 * by(1, alone))
+
+
+def test_the_price_of_a_length():
+    """oneMKL has no code of its own for 17 and 31: an EPI matrix of 496 or 310
+    costs it several times what 512 and 320 do.  Our own library, by the
+    largest prime, little more."""
+    ours = _host.shipped(4, "built-in")
+    for n, near in ((496, 512), (310, 320), (136, 128)):
+        a, b = (_host.Trip(lines=((1e6, k, 0),)) for k in (n, near))
+        assert took(a) > 2 * took(b)
+        assert took(a, ours) < 2 * took(b, ours)
+
+
+def test_products_that_do_not_fill_a_register():
+    """In a line kernel three coefficients cost nearly what four do; where
+    registers are narrow, they fill them as well."""
+
+    def by(rank, m=FOUR, panels=True):
+        trip = _host.Trip(mixed=1e6 * rank**2, rank=rank, panels=panels)
+        return took(trip, m, paired=1.0, mixed=1.0)
+
+    assert by(3) == pytest.approx(by(4), rel=0.05)
+    assert by(3, panels=False) == pytest.approx(9 / 16 * by(4, panels=False))
+    narrow = FOUR._replace(wide=False)
+    assert by(3, narrow) == pytest.approx(9 / 16 * by(4, narrow))
+
+
+def test_pages_are_new_where_malloc_gives_them_back():
+    mib = 2.0**20
+
+    def cleared(*sizes):
+        return took(_host.Trip(regions=0, filled=sizes), fresh=1.0) * FOUR.fresh
+
+    assert cleared(20 * mib, 30 * mib) == 0
+    assert cleared(40 * mib, 20 * mib) == pytest.approx(40 * mib)
+    assert cleared(24 * mib, 24 * mib, 24 * mib) == pytest.approx(72 * mib)
+    # Compiled code keeps 256 MiB of its own, in blocks.
+    for sizes, new in (((100, 100), 0), ((100, 100, 100), 100), ((300,), 300)):
+        trip = _host.Trip(regions=0, held=tuple(n * mib for n in sizes))
+        assert took(trip, fresh=1.0) == 0
+        assert took(trip, huge=1.0) * FOUR.fresh == pytest.approx(new * mib)
+
+
+def test_coils_in_uneven_groups():
+    assert _host.groups(6, 4) == [(1, 4), (1, 2)]
+    assert _host.groups(8, 4) == [(2, 4)]
+    assert _host.groups(3, 3) == [(1, 3)]
+
+
+def test_volumes_against_the_slabs_they_would_run_in(monkeypatch):
+    """The plain kernel takes a few coils at a time, the line kernel walks them
+    itself: compared, and tried, as each would run."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    maps = torch.ones(20, 64, 64, 64, dtype=torch.complex64)
+    N = mr.Sense(maps, mask=torch.ones(64, 64, 64)).N
+    parts = _choices.calls(N)
+    assert [n for n, _ in parts] == [2, 1]
+    assert [part._factors()[-1].oshape[0] for _, part in parts] == [8, 4]
+    # The slabs add up to the whole.
+    x = torch.randn(64, 64, 64, dtype=torch.complex64)
+    whole = N(x)
+    assert (sum(n * part(x) for n, part in parts) - whole).norm() < 1e-5 * whole.norm()
+    # Few coils: all of them at once.
+    few = mr.Sense(maps[:3], mask=torch.ones(64, 64, 64)).N
+    assert _choices.calls(few) == [(1, few)]
+
+
+def test_what_a_processor_goes_over(monkeypatch):
+    """The plain kernel leaves the volumes of all images between its passes, a
+    line kernel with an image for each thread only what a thread has at hand."""
+    op = _choices._items(8, 6, 1, (256, 256), False, HOST, _choices._spread)
+    plain, lines = _host.plain(op, 4), _host.lines(op, 4)
+    points = 8 * 6 * 256 * 256
+    for trips in (plain, lines):
+        done = sum(p for t in trips for p, _, _ in t.lines)
+        assert done == 4 * points  # two axes, there and back
+    near = 8 * _host.OWN
+    far = [sum(b for t in ts for b, d in t.moved if d > near) for ts in (plain, lines)]
+    assert far[1] < 0.2 * far[0]
+    assert sum(t.pieces for t in lines if t.lines) == 6
+    # One image for four threads: the line kernel hands it to the plain one,
+    # and there is nothing to choose or to time.
+    one = _choices._items(1, 1, 1, (256, 256), False, HOST, _choices._spread)
+    assert _host.lines(one, 4) == _host.plain(one, 4)
+    # Images beyond a core's cache go a coil a thread as well, into one sum, also
+    # where a thread or two have none; a single one is the plain kernel's.
+    for coils, apart in ((8, True), (5, True), (2, True), (1, False)):
+        large = _choices._items(coils, 1, 4, (512, 512), False, HOST, _choices._spread)
+        assert (_host.lines(large, 4) != _host.plain(large, 4)) == apart
+        assert not apart or len(_host.lines(large, 4)) == 1
+    never = lambda: pytest.fail("not to be tried")  # noqa: E731
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    assert _choices.kernel_of(one, "form", never, HOST, ("plain", "lines")) == "plain"
+
+
+def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    ways = {"a": lambda: time.sleep(4e-3), "b": lambda: time.sleep(1e-3)}
+
+    def pick(costs, runs=lambda: ways, case=(1,)):
+        return _choices.pick("test", case, costs, runs, HOST)
+
+    never = lambda: pytest.fail("not to be tried")  # noqa: E731
+    # Far apart: the formula is enough.  Close: they run, and the formula's
+    # favourite loses.
+    assert pick({"a": 0.1, "b": 0.3}, never) == "a"
+    back = []
+    monkeypatch.setattr(_runtime, "release_scratch", back.append)
+    assert pick({"a": 0.1, "b": 0.11}) == "b"
+    assert back == [HOST, HOST]  # what each one tried would have kept
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert pick({"a": 0.1, "b": 0.11}, never) == "b"
+    (entry,) = json.loads((tmp_path / "w.json").read_text())["winners"].values()
+    assert entry["pick"] == "b" and entry["ms"]["a"] > entry["ms"]["b"] > 0.9
+    # Another case, and a trial that would take minutes.
+    assert pick({"a": 50.0, "b": 51.0}, never, case=(2,)) == "a"
+    # Off: nothing is read, tried or written.
+    _wisdom.use(False)
+    assert pick({"a": 0.1, "b": 0.11}, never) == "a"
+
+
+def test_a_leaner_way_is_worth_a_little_time(monkeypatch):
+    held = {"plain": 384 << 20, "lines": 64 << 20}
+
+    def pick(plain, lines, held=held):
+        costs = {"plain": plain, "lines": lines}
+        return _choices.pick("test", (), costs, None, HOST, held=held)
+
+    assert pick(1.0, 1.04) == "lines"
+    assert pick(1.0, 1.06) == "plain"
+    assert pick(1.0, 1.04, None) == "plain"
+    # Not for the few bytes a small one takes; and never the other way round.
+    assert pick(1.0, 1.04, {"plain": 24 << 20, "lines": 0}) == "plain"
+    assert pick(1.04, 1.0) == "lines"
+    # Volumes go by what each way holds, flat images by their time alone.
+    seen = []
+    monkeypatch.setattr(_choices, "pick", lambda *a, held=None: seen.append(held))
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    for op in (cartesian(8, 32, 32, 32), cartesian(8, 256, 256)):
+        _choices.kernel_of(op, "form", None, HOST)
+    assert seen == [{"lines": 8 * 32**3, "plain": 8 * 8 * 32**3}, None]
+
+
+def test_wisdom_by_hand(tmp_path, monkeypatch):
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "mine.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    _wisdom.put("winners", "k", {"pick": "x", "what": "this", "ms": {"x": 1.0}})
+    assert "this: x" in mr.wisdom.table()
+    given = mr.wisdom.save(tmp_path / "given.json")
+    mr.wisdom.forget()
+    assert not (tmp_path / "mine.json").exists()
+    assert _wisdom.get("winners", "k") is None
+    assert mr.wisdom.load(given) == 1
+    assert _wisdom.get("winners", "k")["pick"] == "x"
+    # A damaged file, one of another format and a missing one.
+    (tmp_path / "mine.json").write_text('{"format": 1, "winners": {"k"')
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert _wisdom.get("winners", "k") is None
+    (tmp_path / "mine.json").write_text('{"format": 99, "winners": {"k": {}}}')
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert _wisdom.get("winners", "k") is None
+    with pytest.raises(FileNotFoundError):
+        mr.wisdom.load(tmp_path / "none.json")
+
+
+def test_processes_write_one_file(tmp_path):
+    """Several at once, as the ranks of ``mr.distribute``: nothing is lost."""
+    file = tmp_path / "w.json"
+    code = (
+        "import sys; from mrlang import _wisdom as w\n"
+        "for i in range(8): w.put('winners', f'{sys.argv[1]}.{i}', {'pick': 'x'})"
+    )
+    paths = [str(pathlib.Path(mr.__file__).parents[1]), os.environ.get("PYTHONPATH")]
+    env = {
+        **os.environ,
+        "MRLANG_WISDOM": str(file),
+        "PYTHONPATH": os.pathsep.join(p for p in paths if p),
+    }
+    running = [
+        subprocess.Popen([sys.executable, "-c", code, str(k)], env=env)
+        for k in range(3)
+    ]
+    assert [p.wait() for p in running] == [0, 0, 0]
+    assert len(json.loads(file.read_text())["winners"]) == 24
+    assert os.listdir(tmp_path) == ["w.json"]
+
+
+def test_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "file" / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    _wisdom.put("winners", "k", {"pick": "x"})
+    assert _wisdom.get("winners", "k")["pick"] == "x"  # for this process
+
+
+def test_both_kernels_of_an_operator_agree(monkeypatch):
+    """The choice is one of speed: the answer is the same."""
+    g = torch.Generator().manual_seed(4)
+    n, frames = (32, 48), 6
+    maps = torch.randn(3, *n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(frames, *n, generator=g) < 0.4).float()
+    x = torch.randn(frames, *n, dtype=torch.complex64, generator=g)
+    found = []
+    for asked in ("0", "1"):
+        monkeypatch.setenv("MRLANG_LINES", asked)
+        found.append(mr.Sense(maps, mask=mask, basis=(None,)).N(x))
+    assert (found[0] - found[1]).norm() < 1e-6 * found[0].norm()
+
+
+def test_a_scaled_normal_of_coefficients_runs():
+    """The number in front is a step of its own, not part of the kernel."""
+    g = torch.Generator().manual_seed(5)
+    traj = 32 * torch.rand(8, 1, 64, 2, generator=g) - 16
+    basis = torch.linalg.qr(torch.randn(8, 3, generator=g))[0].mT.contiguous()
+    N = mr.NUFFT(traj, (2, 3, 32, 32), basis=basis).N
+    x = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
+    wanted = 0.5 * N(x)
+    assert ((0.5 * N)(x) - wanted).norm() < 1e-6 * wanted.norm()
+
+
+def _gridded(coils, rank, shape, places=None, kept=None):
+    """The normal operator of samples on the grid with a basis, its matrix
+    kept where they lie; shapes only."""
+    from mrlang._linop import _Compose, keep_places
+
+    full = (coils, rank, *shape)
+    F = mr.FFT(full, axes=(2, 3, 4), centred=True)
+    if places is None:
+        near = torch.rand(shape, generator=torch.Generator().manual_seed(0)) < 0.3
+        T = torch.zeros((), dtype=torch.bfloat16).expand(rank * (rank + 1) // 2, *shape)
+        weights, places = keep_places(T, near)
+    else:
+        kept = int(places.max()) + 1 if kept is None else kept
+        weights = torch.zeros(()).expand(rank * (rank + 1) // 2, kept)
+    K = mr.Mix(weights, full, axis=1, packed=True, places=places)
+    maps = torch.ones((), dtype=torch.complex64).expand(coils, 1, *shape)
+    C = mr.Coils(maps, (rank, *shape))
+    return _Compose([C.H, F.H, K, F, C])
+
+
+@pytest.mark.parametrize(
+    "n, coils, timed",
+    [(192, 8, (54.78, 61.76, 83.26)), (256, 6, (87.09, 108.86, 150.01))],
+)
+def test_the_library_transform_with_the_rest_inside_it(n, coils, timed):
+    """On a card, gridded samples with a basis: two transforms for a coil and a
+    coefficient, and nothing between them but the matrix where samples lie.
+    Timed on the A40 at 8789f1d0, ms by lines, callbacks and plain kernels; the line
+    kernels have become the fastest."""
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    shape = (n,) * 3
+    places = torch.zeros((), dtype=torch.int32).expand(shape)
+    op = _gridded(1, 4, shape, places, kept=round(0.393 * n**3))
+    took = {
+        way: 1e3 * coils * _choices.seconds(getattr(_counts, way)(op), m)
+        for way in ("lines", "callbacks", "plain")
+    }
+    assert sorted(took, key=took.get) == list(took)
+    assert list(took.values()) == pytest.approx(timed, rel=0.2)
+
+
+def test_what_runs_inside_the_library_transform(monkeypatch):
+    """Two samples that share an entry of the matrix would share one of the
+    gathered spectrum.  Those of a readout may: the transforms along it cancel,
+    and every point of the readout keeps spectra of its own."""
+    shape = (4, 6, 8)
+    own = torch.arange(4 * 6 * 8, dtype=torch.int32).reshape(shape)
+    own = torch.where(own % 3 == 0, own // 3, -1)
+    shared = torch.where(own >= 0, own // 2, own)
+    readouts = torch.arange(4 * 6, dtype=torch.int32).reshape(4, 6, 1)
+    readouts = readouts.expand(shape).contiguous()
+    how = [_choices.inside(_gridded(2, 2, shape, t)) for t in (own, shared, readouts)]
+    assert how == [0, None, 1]
+    # A pattern given in full is found to be one of whole readouts.
+    monkeypatch.setattr(_choices, "ALWAYS_PLANES", True)
+    n = (8, 8, 8)
+    F = FFT((2, *n), axes=(1, 2, 3))
+    for last, alone in ((1, 1), (8, 0)):
+        mask = torch.rand(8, 8, last, generator=torch.Generator().manual_seed(1)) < 0.4
+        S = Sampling(mask.float().expand(n).contiguous(), (2, *n))
+        op = _Compose([F.H, S.H, S, F])
+        assert _choices.inside(op) == alone
+        passes = [p for p in _counts.callbacks(op) if p.library]
+        assert len(passes) == (4 if alone else 6)
+
+
+def test_slices_in_the_cards_cache_as_timed():
+    """A40, 8789f1d0, ms: passes and planes, all coils in one call
+    (bench/plane_in_cache), none of them among the timings the formula is fitted to.
+    It tells the passes a fifth to a third too fast; slices take them only where planes
+    do not fit."""
+    raw = _choices.MACHINES["NVIDIA A40"]
+    m = _choices._reached(raw, "cuda")
+    timed = {
+        (8, 256, 256): (19.3, 10.8),
+        (8, 192, 192): (8.55, 4.41),
+        (32, 256, 256): (76.5, 42.6),
+        (8, 256, 128): (4.74, 2.06),
+        (8, 512, 64): (2.28, 1.63),
+        (8, 64, 384): (12.4, 8.32),
+        (8, 20, 384): (3.44, 2.37),
+        (8, 20, 512): (5.94, 5.16),
+    }
+    for (coils, items, n), (passes, planes) in timed.items():
+        op = cartesian(coils, items, n, n, over=2)
+        many = _counts.lines(op)
+        (one,) = _counts.lines(op, int(raw.processors))
+        assert len(many) == 3 and one.meanwhile
+        assert 0.67 < 1e3 * _choices.seconds(many, m) / passes < 1
+        assert abs(1e3 * _choices.seconds([one], m) / planes - 1) < 0.25
+        ways, numbers = ("plain", "lines", "callbacks"), _choices._numbers(m)
+        counted = _counts.counted(op)
+        took = {w: counted.on_card(_counts.way(op, w), numbers) for w in ways}
+        assert min(took, key=took.get) == "lines"
+
+
+def test_readouts_turned_in_front_of_their_planes_are_counted():
+    """runtime/cuda/lines/columns.cuh, `columned_ahead`: image and maps are read and
+    written once more each, and no coil's volume is moved at all."""
+    coils, n = 8, (256, 256, 256)
+    for storage, item in ((None, 8), (torch.bfloat16, 4)):
+        C = Coils(_choices._spread((coils, *n), torch.complex64, "cpu"), n, storage)
+        F = FFT(C.oshape, axes=(1, 2), centred=False)
+        w = _choices._spread((*n[:2], 1), torch.float32, "cpu")
+        op = _Compose([C.H, F.H, _layout._Lines(w, C.oshape), F, C])
+        assert len(_counts.lines(op)) == 3
+        turns, planes = _counts.lines(op, 84)
+        points, maps = math.prod(n), item * coils * math.prod(n)
+        assert planes.meanwhile and not turns.work
+        assert turns.moved == 4 * 8 * points + 2 * maps
+        assert 0 <= planes.moved - (2 * 8 * points + maps) < 2**20
+        # Too few slices for that many processors: the passes.
+        assert len(_counts.lines(op, 50000)) == 3
+
+
+def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
+    """Inside the library's transform the coils and coefficients take turns
+    in one volume: the planner neither cuts them into slabs nor counts
+    theirs.  Where the card has room for the plain kernel's volumes the two are
+    compared; where it has not, there is no choice."""
+    from mrlang import _runtime, _stream
+
+    n, coils, rank = 128, 6, 4
+    op = _gridded(coils, rank, (n,) * 3)
+    device = torch.device("cuda", 0)
+    split = _stream.find_split(op)
+    assert split.count == coils and split.summed
+    volume = 8 * n**3
+    monkeypatch.setattr(_stream, "_here", lambda take, w: w)
+    monkeypatch.setattr(_stream, "_device", lambda d: device)
+    monkeypatch.setattr(_runtime, "release_scratch", lambda device=None: 0)
+    monkeypatch.setattr(type(split), "weights", [])
+    monkeypatch.setattr(_stream, "_in_one", lambda split, device: True)
+    monkeypatch.setattr(_stream, "free_memory", lambda _: 20 * volume)
+    choice = _stream.choose(split, device, lock=False)
+    assert choice.slab == coils and choice.slabs == 1
+    # Its own volume, cuFFT's, and a third of four coefficients' spectra.
+    assert 3 * volume < choice.working < 3.5 * volume
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda _: m)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    ways = ("plain", "callbacks")
+    trials = []
+
+    def runs():
+        trials.append(1)
+
+    for room in (20, 40, 1000):
+        monkeypatch.setattr(_stream, "available", lambda _, r=room: r * volume)
+        assert _choices.kernel_of(op, "form", runs, device, ways) == "callbacks"
+    assert not trials or _wisdom.on()
+
+
+@pytest.mark.parametrize("places, one_pass", [(3, True), (7, False)])
+def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_pass):
+    """Where the library has one, without a trial and whatever the formula says."""
+    lines, n = 2 * places, 6
+    mask = torch.zeros(1, lines, 1)
+    mask[:, ::places] = 1
+    N = mr.Sense(torch.ones(4, 1, lines, n, dtype=torch.complex64), mask=mask).N
+    monkeypatch.setattr(_cost, "shortened", lambda *a: True)
+    op = _lattice.stand_in(N, HOST)
+    assert op is not N and _choices._folds(op)
+    monkeypatch.setattr(_runtime, "folds", lambda *of: one_pass)
+    monkeypatch.setattr(
+        _choices, "predicted", lambda op, way, _: {"plain": 1}.get(way, 2)
+    )
+    monkeypatch.setattr(_stream, "available", lambda _: 1 << 30)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    way = _choices.kernel_of(op, "form", None, torch.device("cuda"))
+    assert way == ("lines" if one_pass else "plain")

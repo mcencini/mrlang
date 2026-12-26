@@ -1,0 +1,509 @@
+# Regular undersampling: short transforms
+
+Parallel imaging with a regular pattern (every second line, CAIPIRINHA, the multiband and
+3D-EPI protocols) needs no transform as long as the image. Code: `src/mrlang/_lattice.py`,
+`mri.fold` in the compiler.
+
+## What happens to the image
+
+With every fourth line sampled, places a quarter of the field of view apart fall on each other.
+So the four places are added first, each with the phase of where the pattern starts, and a transform a
+quarter as long gives the samples. `Fold` is that sum. Its adjoint copies the short array back to all
+four places.
+
+A shift between the lines (CAIPIRINHA) moves which places fall on each other:
+
+- a shift by whole places is another table of places, and both axes fold at once;
+- a shift by a part of a place, as with 128 lines, every 2nd line and every 3rd partition, cannot be
+  a table. Then the lines fold first and are transformed, and the partitions fold after that with a
+  phase for each line.
+
+The tables and phases are data. One compiled kernel serves every pattern of its kind, and any size:
+the transforms are not centred, the phases do that, so odd lengths are no special case.
+
+## What is left in `A.N`
+
+A transform next to its adjoint disappears where the pattern does not vary between them:
+
+| pattern | transforms left in `A.N` |
+|---|---|
+| regular only | none |
+| and partial Fourier along the lines | one, along the lines, short |
+| and partial Fourier along both axes | both, short |
+| with calibration lines sampled in full, or random | not regular: the whole transform, as before |
+
+## Who decides
+
+The product the user wrote stays as it is. When it is planned, `_lattice.stand_in` reads the pattern
+and gives the product that runs in its place; `plan()` says so. `MRLANG_SHORT=0` turns it off,
+`1` on. On a card it is on where both axes fold at once. Where they fold one after the other it is on if a
+kernel below takes the pattern and the cost formula (`_choices.py`) says that it is faster than the
+whole transforms.
+
+## Kernels on a card
+
+`runtime/cuda/lines/fold.cuh`, called by the code `EmitLines.cpp` writes (`emitFolded`), has a kernel for
+each of three situations. None of them writes a bank of coil images of the full size.
+
+- **One transform is left, all places fall at once** (partial Fourier along the lines, whole shifts):
+  three passes, for half as many coils at a time as places fall on each other (`in_three`). The first
+  reads the image and those coils' maps and writes the sums, the second transforms them there and back
+  with the weights between, the third adds them to the image. The short arrays held are half an image.
+- **The axes fold one after the other** (shift by a part of a place): one pass (`folded`). A block
+  takes a few short lines side by side. Each of its threads keeps the places of the image that fall on
+  one short place, and their maps, in registers and goes over the coils: maps, sum, short transform,
+  phases, sum over the sets, weights, and all of it back.
+- **No transform is left**: one pass, a thread for every short place (`directly`).
+
+They take the normal operator where the weights vary along at most the one axis that is still
+transformed, with the numbers of places listed in `fold.cu`; the one pass up to 256 places on the short
+line. For anything else they answer 1 before writing, and the plain kernel runs. The planner asks
+`mrlang_lines_folds` first. `src/tests/test_fold_on_host.py` runs the same code on the CPU, also with a
+real thread for every place of a block.
+
+A40, 12 coils, `A.N`, ms and MiB on the whole card; the same times with 8 GB free, but for the last row,
+which was not run so:
+
+| matrix, acceleration | whole transforms | short, plain kernels | one pass | three passes |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 26.6 / 1144 | 12.2 / 1170 | 11.1 / 1102 | **8.1 / 1110** |
+| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 18.2 / 726 | 6.8 / 750 | 6.0 / 712 | **4.4 / 718** |
+| 90 x 128 x 128, 2 x 3, shift by a part | 4.3 / 506 | 10.2 / 518 | **1.9 / 486** | |
+| 5 x 136 x 156, 2 x 5, shift by a part | **0.40 / 358** | 0.48 / 360 | 0.53 / 340 | |
+
+What did not help: the one pass reading maps again and not keeping them in registers, so that more lines
+fit side by side, was slower everywhere (14.3, 7.5, 3.7 and 0.64 ms), and leaving out its transforms
+hardly changed it (13.7 for 14.3), so it is not the arithmetic that takes the time.
+
+At 5 x 136 x 156 the one pass is 39 blocks for the 84 processors of the card, which stay idle in part. The
+cost formula counts it so (`_counts.FOLD_FILLS`), and `_lattice._quicker` keeps the whole transforms there.
+
+## Measured
+
+4 cores, 12 coils, `complex64` maps, ms and MiB added while applying (`src/tests/bench_epi.py`, with
+`MRLANG_SHORT=0` for the first column):
+
+| matrix, acceleration | `A.N`, whole transforms | short |
+|---|---|---|
+| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 595 / 314 | 129 / 104 |
+| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 387 / 127 | 59 / under 1 |
+| 90 x 128 x 128, 2 x 3, shift by a part | 69 / 56 | 46 / 63 |
+
+bartorch 0.0.55 on the A40 takes 21.6 / 1370, 14.2 / 906 and 4.0 / 664 for these three (ours above), and
+0.68 ms at 5 x 136 x 156.
+
+### One trip on the CPU
+
+Where the CPU's line library has the form, the plain kernels of the table's last column are not used but
+the other half of `fold.cuh`:
+
+- **A volume** (`folded_piece`): a thread takes the places that fall on some short lines over a piece of the
+  readout that its cache holds, and goes through all coils with them. The image is read and written once
+  and every map read once. The rows of a map that a piece needs lie pages apart, where a processor does
+  not read ahead by itself, so they are asked for eight rows early.
+- **Planes** (`folded_plane`): in a solve that goes through a few places along the readout at a time
+  (`_places.py`), the readout is in front and a thread takes a place: its plane, the maps of a coil there
+  and the short lines all fit the cache of a core.
+
+4 cores, 12 coils. `A.N`, ms and MiB at the peak with the answer in it (two of them alive at the peak):
+
+| matrix | plain kernels, short | one trip |
+|---|---|---|
+| 32 x 432 x 496 | 133 / 157 | 99 / 104 |
+| 40 x 270 x 310 | 56 / 102 | 51 / 51 |
+| 90 x 128 x 128 | 34 / 45 | 14 / 22 |
+| 5 x 136 x 156 | 3.4 / 2 | 3.3 / 1 |
+| 4 x 240 x 240 | 1.8 / 4 | 2.1 / 3 |
+
+An iteration of conjugate gradients (30 of them for the last column, whose first step copies the maps in the
+solve's order; 10 for the others), ms and MiB at the peak:
+
+| matrix | before | one trip, whole volume | one trip, 16 places at a time |
+|---|---|---|---|
+| 32 x 432 x 496 | 139 / 314 | 115 / 261 | **72 / 104** |
+| 40 x 270 x 310 | 59 / 153 | 55 / 153 | **30 / 32** |
+
+With a known phase and real images (partial Fourier) the phase goes into the maps of the places at hand:
+40 x 270 x 310, 10 iterations, 94 / 181 to 53 / 31.
+
+So such a solve goes through a few places at a time (`_places.plan`), where it held the whole volume before.
+With 4 iterations it takes 63 ms for 59, or 164 for 116, and the same small memory. Timings on this machine
+vary by a fifth between runs.
+
+### The plain kernels
+
+The passes over the maps are most of what is left there. They read a line of the image at a time; the
+tables are read once a line (`mri-parallelize-outer-loops` moves those reads in front of it), without
+which LLVM does not vectorize them and the way back takes 336 ms and not 72. In the same pass a parallel
+loop inside another became a plain one. That helps matrices along an axis too: a subspace normal,
+128^3 with 4 coils and rank 4, 328 to 241 ms; a packed matrix alone 1.5 to 1.1 ms; a Cartesian
+normal stays as it was.
+
+## Slices excited together
+
+A multiband sample is the sum of the slices' samples, each with a phase that depends on the line:
+`Mix @ FFT @ Coils`, or the slices taken apart by `mr.SliceGrappa`, whose adjoint of `Mix` is the same
+row. `_lattice._Bands` reads the row off the weights, and the rule `SlicesTogether` (`NormalRules.cpp`)
+puts folds and short transforms in its place. The slices are an axis of the grid along which every
+line has one sample, so the tables and the kernels are those above, with nothing new to compile:
+
+- the readout is transformed once a coil. It was once a coil and slice, although the phase of a slice is
+  the same all along a line;
+- only the lines of the lattice are transformed along the phase encoding, so with an acceleration of 3 a
+  slice has transforms a third as long;
+- in `A.N` the readout's transforms go. A phase that moves a slice by whole places of the short array
+  (a quarter of the field of view at 80 lines) makes slices and lines fold at once. Any other phase, also one
+  that is not even from line to line, is a weight between two folds.
+
+`mr.Sense(maps, mask=mask, slice_phase=phase)` puts the mask into the phases, so that it is seen as well (4 cores,
+8 coils, 3 slices of 324 x 320, every third line: `A.N` 10.1 to 2.8 ms and 19 to 2 MiB). A mask that wants a
+gradient stays a factor of its own.
+
+A phase counts as such a move up to 3e-5, the rounding of single precision after some hundred turns. On a card
+only `A.N` may change, where the cost formula says so (A40, 12 coils, ms / MiB on the card): 4 x 240 x 240 every
+third line 0.76 / 438 to 0.22 / 390, taken; 5 x 136 x 156 every second 0.36 / 368 to 0.47 / 360, not taken.
+
+## The rest of the multiband chain
+
+- **Ramp resampling** (`mr.RampResampling`) is a matrix on every line. Where the factor beside it is a mask
+  or the row above, `_lattice._on_lines` reads which lines have a weight, and the others are left at zero.
+- **Homodyne** (`mrlang.tools.homodyne`) keeps its filters between calls, takes the real part without the
+  phase written out, and works on a few slices at a time (`AT_ONCE`).
+
+4 cores, 12 coils, samples on ramps to a real image, median ms / most MiB added, before and after
+(`bench/multiband.py`, `.jsonl`):
+
+| | 4 x 240 x 240, 3 x 4, 7/8 | 5 x 136 x 156, 2 x 5, 7/8 |
+|---|---|---|
+| ramps and unfolding | 13.9 / 7 to 6.2 / 8 | 7.5 / 3 to 4.5 / 3 |
+| homodyne | 4.1 / 11 to 2.9 / 8 | 3.7 / 4 to 2.5 / 6 |
+| all of it | 18.7 / 13 to 9.6 / 17 | 11.5 / 6 to 7.4 / 7 |
+| `A.N` of multiband SENSE | 8.8 / 14 to 1.4 / 3 | 8.2 / 2 to 3.3 / 1 |
+
+What still makes a full array: the resampled lines (coils x lines x readout, 5 MiB), and the image between
+unfolding and homodyne.
+
+## The A40 on these protocols
+
+12 coils, ms / MiB on the card, short transforms at 3307da73 (`bench/timings.jsonl`). The way in bold is the one the cost
+formula takes by itself, asked without a card in the cloud with the A40's numbers.
+
+| `A.N` | whole transforms | short |
+|---|---|---|
+| 32 x 432 x 496, 4 x 2 | 26.62 / 1144 | **4.26 / 1102** |
+| 40 x 270 x 310, 3 x 2 | 18.20 / 726 | **2.73 / 712** |
+| 90 x 128 x 128, 2 x 3 | 4.30 / 506 | **0.74 / 486** |
+| 5 x 136 x 156, 2 x 5 | **0.40 / 358** | 0.81 / 338 |
+| 4 x 240 x 240, 3 x 4 | 0.75 / 368 | **0.22 / 368** |
+
+Before, 32 x 432 x 496 took 12.26 because the planner gave the kernel one coil at a time, and 90 x 128 x 128 took
+3.12 with 167 registers a thread for 123 now. 5 x 136 x 156 by the short way had got slower, 0.48 (plain kernel)
+and 0.53 (one pass) to 0.88: its lines of 68 = 4 x 17 take the kernel for all factors, which kept 592 bytes a thread
+in memory to stay at 128 registers. With 255 registers, 96 bytes and narrower tiles for small images (78 blocks for 39
+on 84 processors) it takes 0.81 at e304bf58, so that was not the main reason; the formula takes whole transforms
+there. The two largest cases took 4.33 and 0.80 in that run, 2 to 8 % more than in the table.
+
+One way alone, samples to image (`A.H`: GRAPPA, exact SENSE, a solve's right-hand side) and image to samples (`A`), by
+the plain kernels as mrlang plans them (`bench/one_way.py`; before at 1aac75ea, PyTorch's transforms agree to 3e-7):
+
+| | `A.H` before | now | `A` before | now |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2 | 11.09 / 1730 | **3.50 / 1892** | 8.34 / 1676 | **4.74 / 1892** |
+| 40 x 270 x 310, 3 x 2 | 6.50 / 1028 | **2.19 / 1142** | 5.31 / 1002 | **2.77 / 1142** |
+| 4 x 240 x 240, 3 x 4 | 0.34 / 398 | **0.14 / 398** | 0.42 / 398 | **0.18 / 398** |
+
+The memory includes the maps and, for `A`, the samples. `A.H` at 32 x 432 x 496, by what changed: 11.09 one coil a call;
+6.41 all 12 in one, which adds 162 MiB; 4.39 with the signs and scales of a transform in the kernel beside it, the coils'
+sum in registers and the transformed axis in front, so that cuFFT takes one launch for 108 points along y instead of 384;
+3.50 where a thread takes four coils at a place and reads the image's entry and its place in the pattern once
+(`ShareReads.cpp`). Of the 3.50, 2.26 are our three launches and 1.22 the three of cuFFT. With less memory free fewer
+coils go together: four take 4.40 / 1790.
+
+The acquired lines alone, `mr.Sense(maps, positions=...)`, hold an eighth of the k-space at 32 x 432 x 496. They took whole
+transforms, a coil at a time, between a gather or scatter of their own. Now the short transforms read and write the list by
+the same table as the grid (`_listed` in `_lattice.py`), in any order of the lines and with their weights; a line of the
+lattice that was not taken counts as zeros (`partial` of `mri.fold`). Lines taken twice keep whole transforms. Kernels of
+4a3bf7e1 with the listed forms, on 1a210417, all 12 coils in one call, errors 1e-7 to 3e-7:
+
+| lines alone | `A.H` before | now | `A` before | now |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2 | 17.15 / 1242 | **3.51 / 1304** | 11.32 / 1188 | **3.65 / 1304** |
+| 40 x 270 x 310, 3 x 2 | 10.02 / 790 | **2.20 / 854** | 6.81 / 764 | **2.27 / 854** |
+| 90 x 128 x 128, 2 x 3 | 3.80 / 534 | **1.13 / 588** | 2.82 / 534 | **1.18 / 588** |
+| 4 x 240 x 240, 3 x 4 | 0.54 / 410 | **0.18 / 376** | 0.51 / 388 | **0.18 / 376** |
+| 5 x 136 x 156, 2 x 5 | 0.31 / 356 | **0.13 / 352** | 0.27 / 346 | **0.13 / 352** |
+
+`A` is faster than on the grid (4.74) because the grid of 628 MiB is not written. One way alone short transforms win at
+every size, also where the axes fold one after the other and `A.N` keeps whole ones: on the grid 2.45 / 634 to 1.09 / 720
+and 2.36 / 634 to 1.36 / 720 at 90 x 128 x 128 (the planner gives 8 coils a call there, which is not timed), 0.23 / 356 to 0.09 / 352 and 0.24 / 346 to 0.11 / 352 at 5 x 136 x 156.
+
+With a field map, ten iterations of CG by the exact matrices: 14.5 / 606 at 4 x 240 x 240, 77.5 / 1054 at
+90 x 128 x 128, 374.5 / 2308 at 32 x 432 x 496 (375.7 with 8 GiB free). By 15 time segments one single `A.N` at
+90 x 128 x 128 takes 158.1 / 906 and is 0.2 % off.
+
+A matrix along an axis (ramps, coil compression, a basis), ms / MiB added:
+
+| | loops, before | compiled | PyTorch's product |
+|---|---|---|---|
+| ramps, 156 | 5.70 / 0 | 0.076 / 0 | 0.092 / 3 |
+| ramps, 310 | 57.24 / 0 | 0.61 / 0 | 0.71 / 46 |
+| ramps, 400 | 240.22 / 0 | 1.23 / 0 | 1.08 / 64 |
+| ramps, 496 | 459.27 / 0 | 2.08 / 0 | 1.53 / 88 |
+| field map, 136 | 3.43 / 0 | 0.18 / 0 | 0.18 / 10 |
+| field map, 270 | 7.47 / 0 | 0.31 / 0 | 0.35 / 16 |
+| field map, 432 | 13.71 / 0 | 0.28 / 0 | 0.25 / 10 |
+| basis | 1.80 / 0 | 0.50 / 0 | 0.51 / 0 |
+| coil compression | 3.28 / 0 | 0.50 / 0 | 0.50 / 0 |
+
+A field map's matrices, one for every place, are larger than the card's cache, so each pass over them counts: a thread
+keeps 4 sums of 4 coils (`coils=4` of `mri-lower-matrix`, 121 registers). With 2 coils, 72 registers, it took 0.27,
+0.49 and 0.48.
+
+Ramps go by tiles, as in Goto's matrix product. A thread that reads its entries as it needs them waits for the card's
+memory once a term, 992 times at 496 sums. A block of 16 x 16 threads makes 64 sums of 64 lines instead, 4 of 4 a
+thread: it copies the data and the entries of 32 terms into shared memory, 25 KB, waits for them once, and multiplies
+there. No copy of the matrix is made. Forward and adjoint, ms, nothing added on the card but by PyTorch (strips and
+packed entries timed at 20018405, tiles at 34d11c1f, PyTorch at d779f494):
+
+| ramps | strips: four sums of four lines a thread | the same, entries packed | tiles, 4 sums | tiles, 8 sums | PyTorch, forward |
+|---|---|---|---|---|---|
+| 156 | 0.112 / 0.070 | 0.139 / 0.085 | **0.069 / 0.052** | 0.101 / 0.069 | 0.104, 2.5 MiB |
+| 310 | 0.76 / 0.85 | 0.92 / 0.92 | **0.563 / 0.623** | 0.564 / 0.633 | 0.71, 46 MiB |
+| 400 | 2.09 / 1.92 | 1.53 / 1.66 | 1.15 / **1.15** | **1.04** / 1.18 | 1.08, 64 MiB |
+| 496 | 3.55 / 3.08 | 2.57 / 2.66 | 1.81 / **1.76** | **1.62** / 1.81 | 1.53, 88 MiB |
+
+With 4 sums a thread reads 12 numbers from shared memory for 32 products, with 8 sums 16 for 64. The bold ones are
+chosen: 8 sums forward from 250,000 numbers (`deep`), a bound between the two sizes timed. PyTorch's adjoint is not timed.
+
+A readout sampled symmetrically about the middle of k-space has a matrix that is its own mirror image,
+`W(-k, -s) = W(k, s)`, whatever the gradient's shape (`_ramp.mirrored` looks, to float32's last digit; a measured
+gradient delay breaks it, and the matrix runs as any other). With `e` and `o` the halves of the sum and of the
+difference of the entries at `s` and `-s`, the sum over `s > 0` of `e (y(s) + y(-s))` and of `o (y(s) - y(-s))`, added,
+is the result at `k`, and subtracted the one at `-k`: half the products. `mri.mix {mirrored}` says it, and
+`LowerMatrix.cpp` writes it for both kinds of processor. 4 cores, 7776 readouts, forward / adjoint, ms:
+
+| ramps | as any matrix | by halves |
+|---|---|---|
+| 156 | 4.40 / 5.39 | 3.19 / 3.93 |
+| 310 | 16.7 / 17.1 | 9.7 / 11.3 |
+| 496 | 40.4 / 46.8 | 23.4 / 24.5 |
+
+A40, 3b99cf0e, forward / adjoint, ms, nothing added on the card but by PyTorch:
+
+| ramps | as any matrix | by halves, 2 pairs of sums | by halves, 4 pairs | PyTorch, forward |
+|---|---|---|---|---|
+| 156 | 0.069 / 0.052 | **0.061 / 0.047** | 0.077 / 0.055 | 0.098, 2.5 MiB |
+| 310 | 0.563 / 0.623 | 0.497 / 0.587 | **0.402 / 0.504** | 0.708, 46 MiB |
+| 400 | 1.04 / 1.15 | 0.912 / 0.921 | **0.705 / 0.876** | 1.075, 64 MiB |
+| 496 | 1.62 / 1.76 | 1.421 / 1.392 | **1.082 / 1.294** | 1.527, 88 MiB |
+
+All readouts of a frame, 12 coils, ms / MiB on the card, with PyTorch's product as before and now: 32 x 432 x 496
+3.24 / 1226, 2.28 / 1196; 40 x 270 x 310 1.51 / 798, 1.12 / 770.
+
+Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, sizes that are not timed; they need the
+matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count.
+
+Tried and gone: packed entries; strips made into squares (0.141, 1.32 and 4.14); blocks of 128 lines by half the sums
+(2.64 at 496: 97 registers, two blocks a processor for three); two or four elements read at once while a tile is
+copied (up to 40 % slower). Copying without a branch at the matrix's end gained 5 to 12 %.
+
+An early packed kernel took 13.24 ms at 496: it got the places of the entries in their vector as arguments, not as
+constants, and sent every entry through its stack. `compiler/test/test_device_access.py` looks for a stack, and
+`compiler/test/test_card_matrix_on_host.py` runs the card's code on the processor, a thread for a thread.
+
+## Every EPI protocol, one by one
+
+The protocols of pulserver-experiments (`epi/cheap3d`, `epi/cheap2d`) with 12 virtual
+coils, and `mb1mm`, a multiband case at 1 mm.  4 cores, ms / MiB beside the input;
+`bench/protocols.py` and `.jsonl`, which has the plan of each too.  Iterations: 10 of
+CG and FISTA, 5 of ADMM with 2 of CG in each.
+
+| | matrix | acceleration | partial Fourier | `A.N` | CG | wavelet | TV | GRAPPA | exact SENSE | `A.N`, field map | CG, field map |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| hcp | 5 x 136 x 156 | 2, five slices together | 7/8 | 3.9 / 5 | 49.4 / 8 | 68.6 / 8 | 43.6 / 9 | 1.9 / 2 | refused | 17 / 14 | 74 / 12 |
+| mb1mm | 4 x 240 x 240 | 3, four slices together | 7/8 | 2.5 / 8 | 21.4 / 14 | 42.5 / 15 | 26 / 18 | 1.7 / 4 | 0.9 / 4 | 47 / 18 | 172 / 18 |
+| caipi2mm | 90 x 128 x 128 | 2 x 3 | full | 13.5 / 35 | 274 / 69 | 389 / 49 | 362 / 86 | 16.3 / 34 | refused | 241 / 68 | 857 / 77 |
+| lam3d | 40 x 270 x 310 | 3 x 2 | 6/8 | 38.9 / 129 | 314 / 97 | 620 / 186 | 589 / 244 | 49.5 / 77 | 40.8 / 77 | 494 / 116 | 2020 / 115 |
+| col32 | 32 x 432 x 496 | 4 x 2, 3 shots | 6/8 | 96.1 / 158 | 535 / 141 | 1290 / 327 | 1190 / 446 | 96.6 / 157 | 94.2 / 157 | 1205 / 208 | 4518 / 158 |
+
+Without a field map every encoding is one kernel with the short transforms; nothing
+falls back.  Exact SENSE refuses the two patterns that are not regular on their grid.
+
+### Off-resonance
+
+In echo-planar imaging the time of a sample is, but for the short readout, that of its
+phase-encode line.  `mr.FieldCorrected` with such times is exact, without segments
+(`_line_times.py`): for a coil and a place along the readout the encoding with the
+field is one matrix, lines by phase encodes, the same for all coils, times what the
+partitions or the slices excited together do.  The matrices are made for a few places
+along the readout, a solve does all its iterations there (`_places`), and goes on to
+the next.
+
+On the processor `A.N` does not write them out (`_Tables`). Lines that follow each other
+in an echo train differ by one phase per phase encode, so an entry is one number for the
+line in a block of 8, 12 or 16 times one for the block, and the compiled kernel multiplies
+the two as it sums. The tables are made for 16 places along the readout and as many
+partitions as fit the cache; the image keeps its order. A solve without a prior goes on
+with the matrices, as it makes them once for all its iterations.
+
+| a solve, ms / MiB beside the caller's arrays | prior | matrices | two tables | with a budget of 4 images: matrices | two tables |
+|---|---|---|---|---|---|
+| mb1mm, 4 x 240 x 240 | none, 10 iterations of CG | 225 / 21 | 253 / 16 | 241 / 17 | 248 / 18 |
+| mb1mm, 4 x 240 x 240 | wavelet, 10 of FISTA | 708 / 24 | 512 / 28 | 790 / 24 | 479 / 37 |
+| mb1mm, 4 x 240 x 240 | total variation, 5 of ADMM | 868 / 31 | 503 / 38 | 748 / 30 | 517 / 32 |
+| caipi2mm, 90 x 128 x 128 | none, 10 iterations of CG | 1169 / 71 | 1211 / 63 | 1485 / 71 | 1224 / 90 |
+| caipi2mm, 90 x 128 x 128 | wavelet, 10 of FISTA | 2854 / 118 | 2345 / 103 | 3003 / 129 | 2056 / 128 |
+| caipi2mm, 90 x 128 x 128 | total variation, 5 of ADMM | 3634 / 152 | 2318 / 137 | 3496 / 152 | 2301 / 141 |
+| col32, 32 x 432 x 496 | none, 10 iterations of CG | 6423 / 156 | 6183 / 157 | - | - |
+| col32, 32 x 432 x 496 | wavelet, 10 of FISTA | 16761 / 436 | 13172 / 395 | 17924 / 429 | 13130 / 394 |
+| col32, 32 x 432 x 496 | total variation, 5 of ADMM | 18275 / 578 | 13408 / 576 | 18654 / 576 | 12678 / 556 |
+
+(`bench/epi_solves.py`, 4 cores, 12 coils, known phase; the machine varies by up to 1.7,
+so the ways took turns.) ADMM keeps more than ten images of its own and does not fit four:
+the budget holds for the products, not for the solver's vectors.
+
+#### An echo train in one launch on a card
+
+One image of 32 x 432 x 496 with 12 coils, step by step (`bench/epi_whole.py`, A40, ms / MiB on the card):
+
+| | without a field map | with one |
+|---|---|---|
+| ramps onto the grid | 3.25 / 1226 | the same |
+| right-hand side | 11.4 / 1920 | 72.1 / 2272 |
+| `A^H A` | 4.64 / 1272 | 81.5 / 1572 |
+| ten iterations of CG | 58.5 / 1542 | 824 / 1932 |
+| TV, 5 of ADMM with 2 of CG | 101 / 1728 | 1253 / 2130 |
+
+With 8 GB left on the card the times are the same within 0.6 %. Of the 81.5 ms the matrices take 41.5, the maps 5.6, the
+product to the lines 13.2, the fold 1.7 and the way back 18.3: the matrices of a volume are 4.4 GB, and every number of
+them is made, written and read. The arithmetic alone, with the phases turned as a thread sums, is about 3 ms at the
+card's peak.
+
+`mri.echoes` (`LowerEchoes.cpp`) does that. In echo-planar imaging the phase of a voxel goes on evenly from line to line
+of a shot, so a thread needs one sine and cosine for the middle of a run of 8 lines and one for the step. Lines as far
+before the middle as after it share their products. The sums of a thread's coils stay in registers from the image to the
+lines and back, so nothing is kept in the card's memory but the image. `A` and `A^H` are the same kernel, ended at the
+samples or started from them; a transform along the readout and the partitions does the rest. `mr.FieldCorrected` finds
+the trains: one shot or up to 16, a lattice along the partitions, slices excited together. Other masks keep the matrices.
+The phases, which all coils share, are made once a block in shared memory: that alone took 4 coils a thread from 11.5 to
+9.9 ms.
+
+32 x 432 x 496, 12 coils, A40, ms / MiB on the card (`bench/epi_whole.py`, the same within 0.5 % with 8 GiB free):
+
+| with a field map | matrices | one launch |
+|---|---|---|
+| right-hand side | 72.1 / 2272 | 8.2 / 1964 |
+| `A^H A` | 81.5 / 1572 | 9.3 / 1242 |
+| ten iterations of CG | 824 / 1932 | 107 / 1566 |
+| TV, 5 of ADMM with 2 of CG | 1253 / 2130 | 175 / 1752 |
+
+Without a known phase `A^H A` takes 8.8, and the other protocols 4.3 (40 x 270 x 310), 1.70 (90 x 128 x 128), 0.87
+(5 x 136 x 156) and 1.26 (4 x 240 x 240). All agree with the matrices to 2.4e-6 or better, `A` and `A^H` too. Ten
+iterations of CG with a field map now cost 1.8 times those without one. The shape is that of `bench/card_echoes.py`'s
+fastest: 3 coils and 8 lines a thread, 8 places a block, at most 80 registers, so that two blocks fit a processor.
+
+A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
+*shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
+went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
+ms / 253 MiB, now 203 / 41. Ten iterations with a locally low-rank prior over 32 frames
+take 10.0 s / 407 MiB, of which the encoding is 8.7 s.
+
+Before, time segments ran as whole transforms, one after the other: 91 of them at hcp,
+as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an error of
+3e-4; folded with the short transforms they were estimated at 40 to 65 ms (hcp), 230
+(caipi2mm) and 900 (lam3d) in a prototype, against 17, 241 and 494 of the matrices.
+
+Times that change along the readout, or a trajectory, still go by segments:
+`segments=-1` takes as few as stay within `tolerance` (1e-4) of the exact phase.
+
+### Training on them
+
+An unrolled network takes the gradient to the image and the network through the same
+kernels, since `A.N` is its own adjoint. Learned coil maps were the exception: every
+step ran and was kept by itself, and with a field map the maps got no gradient,
+without a word. Both now have a rule of their own.
+
+- `_live_maps.py`: with `N x = sum_c conj(m_c) K (m_c x)` the maps get
+  `conj(x) K (m_c g) + conj(g) K (m_c x)`. That is `N` for one "coil", twice: with
+  `a = x + s g` and `b = x - s g` it is `(conj(a) K (a m_c) - conj(b) K (b m_c)) / 2s`,
+  so the short transforms serve it too. Only the image is kept on the way forward.
+- `_line_times.py`: with a field map the maps' gradient is read off the same matrices, a
+  few places along the readout at a time.
+- Several frames go one by one through both. Second derivatives are recorded
+  step by step, slower and with the coil images.
+
+Four cores, twelve coils, three iterations with three convolutions of 8 channels, loss
+and its gradients (`bench/training_epi.py`, `.jsonl`), ms / MiB. PyTorch is the same
+written with `torch.fft`, its field map as 15 segments. Repeats vary by up to 30 %.
+
+| | mrlang | PyTorch |
+| --- | --- | --- |
+| 5x136x156, multiband 5 | 79 / 63 | 160 / 98 |
+| the same, learned maps | 96 / 75 | 136 / 132 |
+| with a field map | 207 / 59 | 1595 / 165 |
+| with a field map, learned maps | 332 / 82 | 1760 / 804 |
+| four frames, field map, learned maps | 1388 / 194 | 9712 / 2297 |
+| 90x128x128 | 1581 / 665 | 3152 / 1068 |
+| the same, learned maps | 2100 / 785 | 4142 / 1372 |
+| with a field map | 3449 / 666 | 27369 / 1339 |
+| with a field map, learned maps | 5091 / 736 | 38887 / 8035 |
+
+What is left in the memory is the network's own arrays. New maps mean a new `mr.Sense`
+every step, about 10 ms of looking at the pattern, which only small frames notice.
+
+## GRAPPA and exact SENSE
+
+Both are one more product of the same kind, `Coils.H @ FFT.H @ Sampling.H` with other maps, so they
+need no kernel of their own and run with the short transforms.
+
+- `mr.Grappa` (`src/mrlang/_grappa.py`, calibration as in bartorch's `tools/_grappa.py`): on a
+  lattice the kernels of all missing samples are one convolution of k-space, which is a product in the
+  image. In front of a coil combination the compiler takes it into the maps. That convolution goes
+  round the edges of k-space (`edges="wrap"`); with `edges="zero"` the result is bartorch's, and the
+  kernels are applied in k-space. `mr.SliceGrappa` goes into the maps of the slices.
+- `mr.SenseUnfolding` (`src/mrlang/_unfold.py`, after bartorch's `apps/_unfold.py`) solves
+  regularised SENSE for the few places that fall on each other. Of one coil the images at those
+  places are one number times known phases, so the inverse goes into the maps too. Where the shift is by a
+  part of a place the sets are large, and it refuses.
+
+4 cores, 12 coils, ms and MiB added, with the coil combination:
+
+| matrix, acceleration | GRAPPA | bartorch | exact SENSE | bartorch |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2, partial Fourier 6/8 | 166 / 187 | 8396 / 3998 | 151 / 157 | 984 / 209 |
+| 40 x 270 x 310, 3 x 2, partial Fourier 6/8 | 76 / 93 | 5202 / 3094 | 76 / 59 | 374 / 51 |
+
+A40, ms and MiB on the whole card: GRAPPA 11.1 / 3082 (bartorch 160.6 / 7914) and 6.5 / 1766 (95.5 /
+6538), exact SENSE 11.1 / 2524 (17.9 / 4462) and 6.5 / 1488 (9.5 / 2516).
+
+Samples given as the acquired lines alone go through the same kernel: `A @ mr.Sampled(lines,
+shape, ndim=3).H` for `mr.Grappa`, `ndim=2` for the lines of `mr.SliceGrappa`. No grid of
+samples is made. For a series this is what counts: a frame of 32 x 432 x 496 with 12 coils
+is 628 MiB on the grid and about an eighth of that as lines, and bringing it to a card takes
+longer than its image. File to file on 4 cores, ms and MiB a frame (`bench/series.py --lines`):
+
+| | on the grid | lines alone |
+|---|---|---|
+| GRAPPA, 40 x 270 x 310 | 153.7 / 639 | 60.2 / 102 |
+| slice GRAPPA, 4 x 240 x 240 | 5.7 / 12 | 3.4 / 5 |
+
+On an A40, from host memory to an image there, ms a frame / MiB added on the card (`bench/grappa_whole.py`). The
+product itself is 3.5, 2.2 and 0.18 ms; what led was new host memory for every image, and `mr.series` now brings
+images back through two page-locked arrays in turn, one filled while the other is written. It also brings the next
+frame while the card computes, where that takes no more than a 32nd of the free memory (one frame more on the card):
+
+| | on the grid, before | lines alone, before | lines alone, now |
+|---|---|---|---|
+| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 38.4 / 111 | 14.6 / 170 |
+| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 15.7 / 64 | 9.2 / 102 |
+| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 1.82 / 4 | 0.97 / 5 |
+
+On the grid, 32 x 432 x 496 now takes 81.0 / 1361, of which bringing 628 MiB is 61. The calibration takes 132, 81 and
+130 ms on the card, once a series, more than half of it the kernels taken into the maps.
+
+The calibration is done once a series. Its normal matrix is Hermitian: half of it is
+computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at
+4 x 240 x 240: 1378 to 970 ms). The matrix made from the products at each distance of two
+samples (it is nearly Toeplitz) was 2.5 times faster for slices, but 4 times slower for
+volumes, and is not used. Taking the kernels into the maps costs about 500 ms more at 40 x
+270 x 310. `bench/grappa_whole.py` times all steps on a card.

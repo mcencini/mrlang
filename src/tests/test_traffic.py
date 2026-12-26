@@ -1,0 +1,108 @@
+"""The two checks of a card's kernels that run without a card: bytes moved
+(bench/traffic.py) and machine code (tools/machine_code.py)."""
+
+import pathlib
+import sys
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+if not (ROOT / "bench" / "traffic.py").exists():
+    pytest.skip("the benchmarks are in the repository only", allow_module_level=True)
+sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "tools")]
+OPT = ROOT / "build" / "compiler" / "mrlang-opt"
+
+
+@pytest.mark.skipif(
+    not card_on_host.COUNTING or not OPT.exists(), reason="needs clang and mrlang-opt"
+)
+def test_bytes_a_voxel_are_those_of_the_passes():
+    """Radial, 2 coils: the image and the maps once each way for every coil, the
+    function once, the answer added up, and four half-done copies between passes."""
+    import limits
+    import traffic
+
+    coils = 2
+    with traffic.cost_cases.there():
+        op = limits.toeplitz((8, 8, 8), coils)
+    slow, cached = traffic.moved(traffic.kernel_counts(op, 32.0**3))
+    planned = limits.today(op, "lines") / 512
+    assert slow == pytest.approx(planned, rel=0.15)
+    assert cached > 0
+    # What is cleared before the first launch is cleared once, however many calls.
+    launches = [{"answer": (0.0, 8.0)}, {"maps": (16.0, 0.0), "cached": (4.0, 0.0)}]
+    assert traffic.moved(launches, 3) == (56.0, 12.0)
+
+
+def test_calls_that_move_more_than_one_would_are_faults():
+    import traffic
+
+    row = {"case": "a", "calls": 8, "bytes_per_voxel": 640.0, "in_one_call": 584.0}
+    assert len(traffic.faults(row, {})) == 1
+    good = row | {"calls": 1, "in_one_call": 640.0}
+    assert not traffic.faults(good, {"a": {"bytes_per_voxel": 640.0}})
+    assert len(traffic.faults(good, {"a": {"bytes_per_voxel": 600.0}})) == 1
+
+
+def test_the_plan_is_made_as_on_an_a40_and_leaves_no_trace():
+    import limits
+    import traffic
+    from mrlang import _choices
+
+    before = _choices.name
+    if not traffic._runtime.kernel_path("callbacks_cuda.so").exists():
+        pytest.skip("needs the kernel libraries")
+    plan = traffic.plan_of(limits.toeplitz((256,) * 3, 4))
+    assert (plan.way, plan.calls, plan.coils) == ("lines", 1, 4)
+    assert _choices.name is before
+    assert not torch.cuda.is_available() or torch.cuda.memory_allocated() == 0
+
+
+@pytest.mark.parametrize("coils, together", [(12, 12), (32, 12)])
+def test_short_transforms_take_the_coils_together_within_six_images(coils, together):
+    """Else each call reads, or writes and adds, the whole image for one coil."""
+    import traffic
+    from bench_epi import CASES, lattice
+    from mrlang import _lattice
+
+    shape, *steps = CASES["lam3d"]
+    maps = torch.zeros(1, dtype=torch.complex64).expand(coils, *shape)
+    A = mr.Sense(maps, mask=lattice(shape, *steps)[:, :, None].float())
+    for op in (A, A.H):
+        with traffic.an_a40() as device:
+            short = _lattice.stand_in(op, device)
+            assert short is not op
+            if not traffic._runtime.has_kernel(short, device):
+                pytest.skip("needs the kernel libraries")
+        plan = traffic.plan_of(short)
+        assert (plan.way, plan.coils) == ("plain", together)
+
+
+SASS = """
+		Function : pass_kernel
+        /*0000*/                   LDL R1, [R1+0x8] ;
+        /*0010*/                   LDS.64 R4, [R2] ;
+        /*0020*/                   FFMA R0, R4, R5, R6 ;
+        /*0030*/                   LD.E R3, [R8] ;
+        /*0040*/                   LDG.E.64 R8, [R8] ;
+        /*0050*/                   STS [R2], R4 ;
+                                                                /* 0x000fe200 */
+		Function : other
+        /*0000*/                   FADD R0, R4, R5 ;
+"""
+
+
+def test_slow_loads_and_lost_arithmetic_are_faults():
+    import machine_code
+
+    found = machine_code.counted(SASS)
+    kinds = ("shared", "stored", "card", "generic", "stack", "float")
+    assert found["pass_kernel"] == dict.fromkeys(kinds, 1)
+    assert not machine_code.faults(found["other"], None)
+    now = found["pass_kernel"]
+    assert len(machine_code.faults(now, None)) == 2
+    assert not machine_code.faults(now, now)
+    assert len(machine_code.faults(now, now | {"float": 2})) == 1

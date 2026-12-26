@@ -8,25 +8,47 @@ on:
 permissions:
   contents: read
 
+# A push makes the run of the one before it needless; it leaves no files to anybody.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  # One after the other the files take three hours.
+  core:
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install dependencies
+          python-version: "3.12"
+      - name: Install LLVM and MLIR 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmlir-18-dev mlir-18-tools llvm-18-dev clang-18 ninja-build
+      - name: Install Python dependencies
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install "scikit-build-core>=0.10" "pybind11>=2.12"
-          pip install --no-build-isolation -e ".[dev]"
-      - name: Lint with ruff
-        run: ruff check python/ tests/
-      - name: Check formatting with black
-        run: black --check python/ tests/
-      - name: Run tests
-        run: pytest
+          pip install pytest ziglang numpy mri-nufft
+      - name: Build the compiler
+        run: |
+          cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
+          cmake --build build/compiler
+          # The rules, the planner and the runtime of this commit, not of the shipped
+          # libraries: kernels written by its compiler call its runtime.
+          cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
+          python tools/build_modules.py src/mrlang/_kernels --only call networks
+          PYTHONPATH=src python -c "import pathlib, mrlang._compile as c; c.build_runtime('cpu', pathlib.Path('src/mrlang/_kernels/runtime_cpu.so'))"
+      - name: Compiler tests
+        if: matrix.part == 0
+        run: python -m pytest -q compiler/test
+      - name: Frontend tests on the shipped kernels
+        working-directory: src
+        env:
+          PYTHONPATH: .
+        run: python -m pytest -q -rs $(ls tests/test_*.py | awk 'NR % 8 == ${{ matrix.part }}')

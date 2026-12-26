@@ -1,0 +1,420 @@
+# ruff: noqa: B023, E402, E501, F821, UP038
+"""Build lines_cuda.so: the catalog's forms the compiler can write as fused
+line-transform kernels (mrlang-opt --mri-emit-lines, runtime/cuda/lines).
+
+    NVCC=... CXX=... python tools/build_lines.py [out]
+
+The two halves can run on different machines, as the wheels are built: the
+compiler where LLVM 18 is, nvcc where the oldest glibc is.
+
+    python tools/build_lines.py --emit DIR          # the kernels' CUDA C++
+    python tools/build_lines.py --units DIR [out]   # compiled into the library
+
+With --host they build the CPU libraries in its place (--emit DIR --host
+writes only the forms those take).
+
+Needs the compiler (build/compiler/mrlang-opt) and nvcc, nothing else: the
+transform inside the kernels is mrlang's own (runtime/cuda/lines/transform.h)
+and reads its length at run time.  A kernel carries the symbol of the form
+it stands for, and the arguments of the generated kernel of that form, so at
+run time it is taken in its place (mrlang._runtime.kernel).  The code is
+shipped as PTX for any card (compute_60), as the other kernels are.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+import build_kernels
+import build_modules
+from mrlang import _packed, _runtime
+from mrlang._compile import symbol, tool
+from objects import compiled
+
+
+def parts(unit: pathlib.Path, whole) -> list[tuple]:
+    """A unit with each of the parts it says it has (MRLANG_FIRST, lines.cuh): the driver
+    translates a file at a time.  ``whole``: with NVIDIA's transform it has none."""
+    said = None if whole else re.search(r"/\* parts: (\d+) \*/", unit.read_text())
+    return [(unit, k) for k in (range(int(said[1])) if said else (None,))]
+
+
+def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
+    """The CUDA C++ of every catalog form the pass takes (with `only`: of
+    those whose text has it; with `names`: of those symbols)."""
+    opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
+    units = []
+    seen = set()
+    ops = build_kernels.catalog() + build_kernels.model_catalog()
+    for text, even in build_kernels.both_parities(ops):
+        # The pass decides which forms it takes.  A form with a centred
+        # transform is taken in its even spelling (the lengths the kernels
+        # transform are even); one without is the same for either parity.
+        # Every kernel goes under the even form's symbol.
+        lines = any(f"mri.{op}" in text for op in ("fft", "fold", "dwt"))
+        if not even or text in seen or not lines or only not in text:
+            continue
+        seen.add(text)
+        name = symbol(text, True)
+        if names and name not in names:
+            continue
+        src = work / f"{name}.mlir"
+        unit = work / f"{name}.cu"
+        src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
+        pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
+        subprocess.run(
+            [opt, str(src), f"--pass-pipeline={pipeline}", "-o", os.devnull], check=True
+        )
+        if unit.exists():
+            units.append(unit)
+    return units
+
+
+def host_units(work: pathlib.Path) -> list[pathlib.Path]:
+    """What the CPU library holds: the zero-filled forms, those of flat
+    images, which a thread takes whole (lines.cuh, `planes_apart`), and those
+    at the image's own size that callbacks_cuda.so has as well: all threads at
+    work on one coil's volumes (samples on the grid, 160^3, rank 4, 6 coils as
+    kernels, 4 cores: 0.63 s and 431 MiB, where the plain kernel with a coil a
+    thread took 1.23 s and 1474 MiB); and the regular patterns (fold.cuh)."""
+    units = []
+    for unit in emitted(work):
+        form = unit.with_suffix(".mlir").read_text()
+        if "{rounded}" in form:  # processors round nothing
+            unit.unlink()
+            continue
+        corner = "{corner}" in form
+        text = unit.read_text()
+        fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns", "made"))
+        if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
+            units.append(unit)
+        else:
+            unit.unlink()
+    return units
+
+
+#: What the CPU line kernels call in the runtime library.
+RUNTIME_CALLS = (
+    "mrlang_cpu_fft_strided_f32",
+    "mrlang_parallel_for",
+    "mrlang_parallel_items",
+)
+
+
+def runtime_implib(work: pathlib.Path, level: str) -> pathlib.Path:
+    """An import library of runtime_cpu_<level>.dll naming RUNTIME_CALLS
+    alone: the one the runtime is built with also exports its C runtime,
+    which clashes with the one linked into a C++ library."""
+    name = f"runtime_cpu_{level}.dll"
+    listed = work / f"runtime.{level}.def"
+    calls = "".join(f"  {call}\n" for call in RUNTIME_CALLS)
+    listed.write_text(f"LIBRARY {name}\nEXPORTS\n{calls}")
+    lib = work / f"runtime.{level}.lib"
+    dlltool = os.environ.get("DLLTOOL", "llvm-dlltool")
+    run = [dlltool, "-m", "i386:x86-64", "-d", str(listed), "-l", str(lib)]
+    subprocess.run([*run, "-D", name], check=True)
+    return lib
+
+
+def host(
+    out: pathlib.Path, given: pathlib.Path | None, target_name: str | None = None
+) -> None:
+    """lines_cpu_<level>.so (.dylib, .dll): the zero-filled forms with the host
+    as the target of the same generated code (lines.cuh under
+    MRLANG_LINES_LIBRARY: panels of lines, the CPU library's transform,
+    the runtime's threads).  They bind to the runtime library of their level
+    when loaded, as the plain kernels do; on Windows, which has no undefined
+    symbols in a DLL, they are linked against an import library of it."""
+    from toolchain import FOREIGN, TARGETS, _level_flags, host_target, toolchain
+
+    target = TARGETS[target_name] if target_name else host_target()
+    cxx = os.environ.get("CXX", "g++")
+    strip = os.environ.get("STRIP", "strip")
+    lines = ROOT / "runtime" / "cuda" / "lines"
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        units = sorted(given.glob("*.cu")) if given else host_units(work)
+        if not units:
+            sys.exit("no kernels to compile")
+        units.append(lines / "support.cu")
+        if target.name in FOREIGN:
+            cxx = toolchain(target, work)[0]["c++"]
+        elif target != host_target():
+            sys.exit(f"the {target.name} line kernels are built on that platform")
+        for level in target.levels:
+            flags = ["-O3", "-std=c++17", "-DMRLANG_LINES_LIBRARY"]
+            flags += ["-ffp-contract=fast", "-fno-math-errno", "-Wno-psabi"]
+            flags += ["-fopenmp-simd"]  # loops over lanes (turns.cuh)
+            flags += ["-I", str(lines)]
+            flags += _level_flags(level, zig=target.name == "macos-arm64")
+            if target.suffix == ".dll":
+                flags.append("-D_USE_MATH_DEFINES")
+            else:
+                flags.append("-fPIC")
+
+            def compile_(unit: pathlib.Path, flags=flags, level=level) -> pathlib.Path:
+                obj = work / f"{unit.stem}.{level}.o"
+                compiled([str(cxx), *flags, "-x", "c++"], unit, obj)
+                return obj
+
+            with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+                objs = list(pool.map(compile_, units))
+            dst = out / f"lines_cpu_{level}{target.suffix}"
+            tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+            if target.name == "macos-arm64":
+                link = ["-shared", "-s", "-Wl,-undefined,dynamic_lookup"]
+            elif target.suffix == ".dll":
+                link = ["-shared", "-s", "-static", str(runtime_implib(work, level))]
+            else:
+                link = [*build_modules.LINK, "-lm"]
+            subprocess.run(
+                [str(cxx), *map(str, objs), *link, "-o", str(tmp)], check=True
+            )
+            if target.name not in FOREIGN:
+                subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
+            os.replace(tmp, dst)
+            size = dst.stat().st_size / 2**10
+            print(f"{dst.name}: {len(units) - 1} kernels, {size:.0f} KiB")
+
+
+#: The kernels shipped a second time with cuFFTDx as the transform of a line
+#: (lines_fast_cuda.so): the Toeplitz normal with a real subspace function
+#: kept as bfloat16, with all passes shared (`lines`) and in two and four
+#: units by parity (the lean forms), at the lengths of 192^3 and 256^3
+#: images.  Other forms, lengths and ranks run the same kernel with our own
+#: transform from lines_cuda.so.
+FAST = (
+    "mrlang_k_7106e002d483dff470c4",
+    "mrlang_k_9852e3ec380b41bbcc0b",
+    "mrlang_k_e643141d6dcc8293c438",
+    # The same with a run of every line kept (compress=True).
+    "mrlang_k_f2f5af4647de9ed974ae",
+    "mrlang_k_7c93f973bdc4518ed2fc",
+    "mrlang_k_0a42b0a0b33b40a2f830",
+)
+FAST_LENGTHS = sorted(_runtime.FAST_LENGTHS)
+
+
+def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) -> None:
+    """callbacks_cuda.so: the forms at the image's own size, with their load,
+    middle and store as callbacks that cuFFT links into its own kernels
+    (runtime/cuda/lines/callbacks.cuh).  Each unit is compiled first to LTO-IR,
+    which leaves the callbacks, then to the kernel that holds it, as bartorch
+    builds fft_callbacks_lto.cu into its library (CMakeLists.txt)."""
+    units = [u for u in units if "MRLANG_LINES_CALLED" in u.read_text()]
+    if not units:
+        sys.exit("no kernels to compile")
+    nvcc = os.environ.get("NVCC", "nvcc")
+    cxx = os.environ.get("CXX", "g++")
+    strip = os.environ.get("STRIP", "strip")
+    lines = ROOT / "runtime" / "cuda" / "lines"
+    cudart = next(
+        pathlib.Path(nvcc).resolve().parent.parent.glob("**/libcudart_static.a")
+    )
+    common = [nvcc, "-O3", "-std=c++17", "-ccbin", cxx, "-I", str(lines)]
+    # The host's side of a unit leaves some of what the passes use alone.
+    common += ["-diag-suppress", "177", "-DMRLANG_LINES_CALLBACKS"]
+    ptx = ["-Xcompiler", "-fPIC", "-gencode", "arch=compute_60,code=compute_60"]
+
+    def compile_(unit: pathlib.Path) -> pathlib.Path:
+        obj, image = work / f"{unit.stem}.cb.o", work / f"{unit.stem}.fatbin"
+        if unit.parent != lines:
+            lto = ["-dc", "-fatbin", "-gencode=arch=compute_60,code=lto_60"]
+            lto += ["-DMRLANG_LINES_LTO", "-o", str(image), str(unit)]
+            subprocess.run([*common, *lto], check=True)
+            data = image.read_bytes()
+            header = work / f"{unit.stem}.image.h"
+            header.write_text(
+                "__attribute__((aligned(16))) static const unsigned char "
+                f"mrlang_lto_image[] = {{{','.join(map(str, data))}}};\n"
+            )
+            given = ["-include", str(header), "-DMRLANG_LINES_IMAGE=mrlang_lto_image"]
+            given += [f"-DMRLANG_LINES_IMAGE_BYTES={len(data)}"]
+        else:
+            given = []
+        subprocess.run(
+            [*common, *ptx, *given, "-c", str(unit), "-o", str(obj)], check=True
+        )
+        return obj
+
+    units = [*units, *(lines / f"{n}.cu" for n in ("support", "blocks", "callbacks"))]
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        objs = list(pool.map(compile_, units))
+    dst = out / "callbacks_cuda.so"
+    tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+    link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
+    subprocess.run(
+        [cxx, *map(str, objs), str(cudart), *link, "-o", str(tmp)], check=True
+    )
+    subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
+    os.replace(tmp, dst)
+    size = dst.stat().st_size / 2**20
+    print(f"{dst.name}: {len(units) - 2} kernels, {size:.1f} MiB")
+
+
+def too_new(library: bytes) -> str:
+    """An instruction of Volta and later in kernels written for the oldest cards, which
+    nvcc passes on from ``asm`` without a look: the driver refuses the whole file."""
+    if b".target sm_60" not in library:
+        return ""
+    found = re.search(
+        rb"\b(?:ld|st|atom)\.(?:relaxed|acquire|release|acq_rel)\b[.\w]*"
+        rb"|\bfence\.(?:sc|acq_rel)\b[.\w]*",
+        library,
+    )
+    return found[0].decode() if found else ""
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build lines_cuda.so.")
+    parser.add_argument("out", nargs="?", type=pathlib.Path)
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--emit", type=pathlib.Path, help="only write the kernels")
+    stage.add_argument("--units", type=pathlib.Path, help="compile written kernels")
+    parser.add_argument(
+        "--host",
+        action="store_true",
+        help="the CPU libraries (lines_cpu_<level>.so) in place of the card's",
+    )
+    parser.add_argument("--target", help="with --host: macos-arm64 from Linux")
+    parser.add_argument(
+        "--dx",
+        type=lambda v: [int(n) for n in v.split(",")],
+        help="for comparison on a card, not shipped: cuFFTDx as the transform, "
+        "at these lengths, commas between (lines_dx<the largest>_cuda.so; "
+        "without --symbols the zero-filled forms only)",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="lines_fast_cuda.so: the FAST kernels with cuFFTDx (needs "
+        "`pip install nvidia-mathdx`)",
+    )
+    parser.add_argument(
+        "--callbacks",
+        action="store_true",
+        help="callbacks_cuda.so: the forms at the image's own size inside cuFFT",
+    )
+    parser.add_argument("--symbols", default="", help="only these kernels (commas)")
+    parser.add_argument(
+        "--having", default="", help="with --dx: only forms with these texts (commas)"
+    )
+    args = parser.parse_args()
+    if args.emit:
+        args.emit.mkdir(parents=True, exist_ok=True)
+        found = (host_units if args.host else emitted)(args.emit.resolve())
+        print(f"{len(found)} kernels written to {args.emit}")
+        return
+    out = args.out or ROOT / "src" / "mrlang" / "_kernels"
+    out.mkdir(parents=True, exist_ok=True)
+    if args.host:
+        host(out, args.units, args.target)
+        return
+    if args.fast:
+        args.dx = FAST_LENGTHS
+        args.symbols = ",".join(FAST)
+    nvcc = os.environ.get("NVCC", "nvcc")
+    cxx = os.environ.get("CXX", "g++")
+    strip = os.environ.get("STRIP", "strip")
+    toolkit = pathlib.Path(nvcc).resolve().parent.parent
+    cudart = next(toolkit.glob("**/libcudart_static.a"))
+    lines = ROOT / "runtime" / "cuda" / "lines"
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        only = "corner" if args.dx and not args.symbols else ""
+        units = (
+            sorted(args.units.glob("*.cu"))
+            if args.units
+            else emitted(work, only, set(filter(None, args.symbols.split(","))))
+        )
+        if args.units and args.symbols:
+            units = [u for u in units if u.stem in args.symbols.split(",")]
+        for text in filter(None, args.having.split(",")):
+            units = [u for u in units if text in u.read_text()]
+        # The planes of places along the readout are a processor's (fold.cuh), and
+        # so are maps made a piece at a time (made.cuh).
+        theirs = "fold_planes(", "Made maps"
+        units = [u for u in units if not any(t in u.read_text() for t in theirs)]
+        if args.callbacks or args.dx:  # of our own transform as well
+            own = '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
+            units = [u for u in units if not any(t in u.read_text() for t in own)]
+        if args.callbacks:
+            callbacks(out, units, work)
+            return
+        if not units:
+            sys.exit("no kernels to compile")
+        units.append(lines / "support.cu")
+        if not args.dx:  # its passes are of our own transform
+            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "blocks")]
+        flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
+        flags += ["-I", str(lines)]
+        if args.dx:
+            # cuFFTDx is compiled for a card's architecture, not as PTX.
+            import importlib.util
+
+            spec = importlib.util.find_spec("nvidia")
+            mathdx = next(
+                pathlib.Path(r) / "mathdx"
+                for r in (spec.submodule_search_locations if spec else [])
+                if (pathlib.Path(r) / "mathdx" / "include" / "cufftdx.hpp").exists()
+            )
+            cutlass = mathdx / "external" / "cutlass" / "include"
+            sizes = " ".join(f"X({n})" for n in args.dx)
+            flags += [f"-DMRLANG_LINES_DX={max(args.dx)}"]
+            flags += [f"-DMRLANG_LINES_DX_SIZES(X)={sizes}"]
+            flags += ["-I", str(mathdx / "include")]
+            flags += ["-I", str(cutlass)]
+            archs = os.environ.get("MRLANG_LINES_ARCHS", "86 89")
+            flags += [f"-DMRLANG_LINES_ARCHS=_{'_'.join(archs.split())}"]
+            for a in archs.split():
+                flags += ["-gencode", f"arch=compute_{a},code=sm_{a}"]
+        else:
+            flags += ["-gencode", "arch=compute_60,code=compute_60"]
+
+        def compile_(given) -> pathlib.Path:
+            unit, part = given
+            obj = work / f"{unit.stem}.{part}.o"
+            # The passes of short transforms alone take the driver 46 s to compile.
+            ready = build_modules.READY if unit.parent == lines and not args.dx else []
+            alone = [] if part is None else [f"-DMRLANG_PART={part}"]
+            run = [nvcc, *flags, *ready, *alone]
+            compiled(run, unit, obj, given=lines.glob("*.*"))
+            return obj
+
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            objs = list(
+                pool.map(compile_, [p for u in units for p in parts(u, args.dx)])
+            )
+        dst = out / (f"lines_dx{max(args.dx)}_cuda.so" if args.dx else "lines_cuda.so")
+        if args.fast:
+            dst = out / "lines_fast_cuda.so"
+            build_modules.mathdx_notices(mathdx, out)
+        tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+        link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
+        subprocess.run(
+            [cxx, *map(str, objs), str(cudart), *link, "-o", str(tmp)], check=True
+        )
+        subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
+        if found := too_new(tmp.read_bytes()):
+            tmp.unlink()
+            sys.exit(f"text for compute_60 holds {found}: every driver refuses it")
+        os.replace(tmp, dst)
+        _packed.belongs(dst)  # not the older one packed beside it
+        size = dst.stat().st_size / 2**20
+        shared = 1 if args.dx else 4  # support, fold, wavelet, blocks
+        print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
+
+
+if __name__ == "__main__":
+    main()

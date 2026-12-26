@@ -1,0 +1,511 @@
+# Platform wheels: built here, installed and tested on the platform they are
+# for, where no compiler is used.  See docs/design/packaging.md.
+#
+# A full run takes many runners, so on a pull request only the Linux x86-64
+# wheel is built unless the pull request carries the `all-platforms` label.
+#
+# macOS is outside the main matrix, in two jobs of its own at the end that
+# nothing waits for and whose failure does not fail the run: its runners are
+# often slow to be assigned, and it must not hold up the other platforms.
+name: wheels
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - pyproject.toml
+      - tools/**
+      - runtime/**
+      - src/mrlang/_compile.py
+      - src/mrlang/_runtime.py
+      - compiler/lib/Rewriter/**
+      - .github/actions/**
+      - .github/workflows/wheels.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    outputs:
+      all: ${{ steps.pick.outputs.all }}
+      linux: ${{ steps.pick.outputs.linux }}
+      all-platforms: ${{ steps.pick.outputs.all-platforms }}
+    steps:
+      - id: pick
+        env:
+          ALL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'all-platforms') }}
+        run: |
+          linux='{"target":"linux-x86_64","runner":"ubuntu-24.04","arch":"x86_64"}'
+          arm='{"target":"linux-aarch64","runner":"ubuntu-24.04-arm","arch":"aarch64"}'
+          win='{"target":"windows-x86_64","runner":"windows-2025"}'
+          if [ "$ALL" = true ]; then
+            all="$linux,$arm,$win" native="$linux,$arm"
+          else
+            all="$linux" native="$linux"
+          fi
+          echo "all=[$all]" >> "$GITHUB_OUTPUT"
+          echo "linux=[$native]" >> "$GITHUB_OUTPUT"
+          echo "all-platforms=$ALL" >> "$GITHUB_OUTPUT"
+
+  # Everything that can be built from x86-64 Linux: the generated kernels and
+  # the FFT runtime of every platform.
+  kernels:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.all) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - name: Build kernels and runtimes
+        run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
+      - name: Write the line-transform kernels' CUDA C++
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          python tools/build_lines.py --emit build/lines
+          python tools/build_lines.py --emit build/lines-host --host
+          # For bench/card_matrices.py on a machine without the compiler.
+          python bench/card_matrices.py --build build/matrix-kernels
+          python bench/card_echoes.py --build build/matrix-kernels
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'linux-x86_64'
+        with:
+          name: matrix-kernels
+          path: build/matrix-kernels
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'linux-x86_64'
+        with:
+          name: lines-source
+          path: build/lines/*.cu
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'linux-x86_64'
+        with:
+          name: lines-source-host
+          path: build/lines-host/*.cu
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
+  # The Linux NUFFT and hand-written modules, natively in the manylinux images; on x86-64 with
+  # NVIDIA's compiler too (no GPU needed).  Image, toolkit and host compiler
+  # are those of the bartorch and blochsim CUDA 12 wheels.
+  modules-linux:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.linux) }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the CUDA toolkit
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          dnf install -y --disablerepo=epel dnf-plugins-core
+          dnf config-manager --add-repo \
+            https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+          dnf install -y --nogpgcheck --disablerepo=epel cuda-nvcc-12-6 cuda-cudart-devel-12-6 libcufft-devel-12-6 \
+            gcc-toolset-13-gcc-c++
+          echo "NVCC=/usr/local/cuda-12.6/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc" >> "$GITHUB_ENV"
+          echo "CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++" >> "$GITHUB_ENV"
+      - name: Build the OpenMP modules
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install cmake ninja
+          python tools/build_nufft.py build/libs
+          python tools/build_modules.py build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modules-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
+  # The line-transform kernels: the compiler writes them (above), NVIDIA's
+  # compiler builds them where the glibc is old.
+  lines-linux:
+    needs: kernels
+    runs-on: ubuntu-24.04
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the CUDA toolkit
+        run: |
+          dnf install -y --disablerepo=epel dnf-plugins-core
+          dnf config-manager --add-repo \
+            https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+          dnf install -y --nogpgcheck --disablerepo=epel cuda-nvcc-12-6 cuda-cudart-devel-12-6 gcc-toolset-13-gcc-c++
+          echo "NVCC=/usr/local/cuda-12.6/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: lines-source
+          path: build/lines
+      - name: Build lines_cuda.so
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tools/build_lines.py --units build/lines build/libs
+          python tools/build_lines.py --callbacks --units build/lines build/libs
+          test -f build/libs/callbacks_cuda.so
+          # The two rank kernels a second time with cuFFTDx, whose headers come with
+          # MathDx.
+          pip install nvidia-mathdx==25.6.0
+          python tools/build_lines.py --fast --units build/lines build/libs
+          test -f build/libs/lines_fast_cuda.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lines-linux-x86_64
+          path: build/libs
+          retention-days: 7
+
+  # The line-transform kernels' CPU libraries on Linux, from the same sources.
+  lines-host:
+    needs: [platforms, kernels]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.linux) }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lines-source-host
+          path: build/lines-host
+      - name: Build lines_cpu_*.so
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tools/build_lines.py --host --units build/lines-host build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lines-host-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
+  # The compiler's rules for products, with the MLIR of conda-forge: static
+  # libraries, and a compiler for an old glibc beside them.
+  rewriter-linux:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.linux) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MLIR 18
+        run: |
+          case ${{ matrix.arch }} in x86_64) conda=linux-64;; aarch64) conda=linux-aarch64;; esac
+          mkdir -p "$RUNNER_TEMP/mamba"
+          curl -fsSL "https://micro.mamba.pm/api/micromamba/$conda/latest" | tar -xj -C "$RUNNER_TEMP/mamba" bin/micromamba
+          "$RUNNER_TEMP/mamba/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/mlir" \
+            -c conda-forge mlir=18.1.8 llvmdev=18.1.8 zlib cmake ninja "gxx_$conda=13" "sysroot_$conda=2.28"
+      - name: Build rewrite_cpu.so
+        run: python3 tools/build_rewriter.py --mlir "$RUNNER_TEMP/mlir" build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rewriter-${{ matrix.target }}
+          path: build/libs
+          retention-days: 7
+
+  rewriter-windows:
+    needs: platforms
+    if: contains(needs.platforms.outputs.all, 'windows-x86_64')
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install MLIR 18
+        run: |
+          mkdir -p mamba && cd mamba
+          curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o mamba.tar.bz2
+          python -c "import tarfile; tarfile.open('mamba.tar.bz2').extract('Library/bin/micromamba.exe', filter='data')"
+          ./Library/bin/micromamba.exe create -y -q -r "$PWD/root" -p "$PWD/mlir" \
+            -c conda-forge mlir=18.1.8 llvmdev=18.1.8 zlib zstd libxml2-devel cmake
+      - name: Build rewrite_cpu.dll
+        run: python tools/build_rewriter.py --mlir mamba/mlir build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rewriter-windows-x86_64
+          path: build/libs
+          retention-days: 7
+
+  # The Windows modules, with MSYS2's CLANG64 clang as bartorch's wheels.
+  modules-windows:
+    needs: [platforms, kernels]
+    if: contains(needs.platforms.outputs.all, 'windows-x86_64')
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-llvm-openmp
+            mingw-w64-clang-x86_64-llvm-tools
+      - name: Put CLANG64 on the path
+        shell: pwsh
+        run: |
+          "${{ steps.msys2.outputs.msys2-location }}\clang64\bin" >> $env:GITHUB_PATH
+      - name: Build the OpenMP modules
+        shell: bash
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tools/build_nufft.py build/libs
+          python tools/build_modules.py build/libs
+      # The line kernels' sources, written by the compiler on Linux.
+      - uses: actions/download-artifact@v4
+        with:
+          name: lines-source-host
+          path: build/lines-host
+      - name: Build lines_cpu_*.dll
+        shell: bash
+        run: |
+          CXX=clang++ python tools/build_lines.py --host --units build/lines-host build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modules-windows-x86_64
+          path: build/libs
+          retention-days: 7
+
+  wheel:
+    needs: [platforms, kernels, modules-linux, lines-linux, lines-host, rewriter-linux, rewriter-windows, modules-windows]
+    # The Windows jobs are skipped when only Linux is built.
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.all) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-${{ matrix.target }}"
+          path: build/libs
+          merge-multiple: true
+      - run: pip install build wheel
+      - run: python tools/build_wheel.py --target ${{ matrix.target }} build/libs
+      - name: Check that pip brings everything the wheel loads
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18
+          python tools/check_deps.py dist/*.whl
+      - name: Check the glibc the Linux wheels need
+        if: startsWith(matrix.target, 'linux')
+        run: |
+          pip install auditwheel
+          for wheel in dist/*.whl; do auditwheel show "$wheel"; done
+      - name: Check that Linux x86-64 has its CUDA wheels
+        if: matrix.target == 'linux-x86_64'
+        run: ls dist/mrlang_cuda-*.whl dist/mrlang_cuda_lines-*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          retention-days: 14
+
+  # Install the wheel on the platform and run the tests against it.  The
+  # sources are not on the path: the tests are copied aside first.
+  test:
+    needs: [platforms, wheel]
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.all) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src/tests
+            tools
+            runtime
+            third_party
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist
+      - name: Install torch (CPU) and the wheel
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # On Linux x86-64, as mrlang[cuda], the card's wheels beside it.
+          cuda=$(ls dist/mrlang_cuda*.whl 2>/dev/null || true)
+          pip install "$(ls dist/mrlang-*.whl)${cuda:+[cuda]}" $cuda
+      # Before NumPy and pytest are there: the wheel brings all it needs.
+      - name: Check the installed libraries
+        run: |
+          cp tools/check_wheel.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP" && python check_wheel.py
+          pip install numpy pytest
+      - name: Tests
+        run: |
+          # Laid out as in the repository, without the package's sources: some
+          # tests compile the card's kernels from runtime/.
+          mkdir -p "$RUNNER_TEMP/repo/src"
+          cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
+          cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
+          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider .
+
+  # The same wheel in a bare container: no compiler, no system OpenMP.
+  test-bare:
+    needs: [wheel]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    container: python:3.10-slim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-linux-x86_64
+          path: dist
+      - run: |
+          pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu \
+            --extra-index-url https://pypi.org/simple
+          pip install dist/mrlang-*.whl
+      - run: |
+          if command -v gcc g++ clang; then echo "there is a compiler here"; exit 1; fi
+          cp tools/check_wheel.py /tmp/ && mkdir -p /tmp/repo/src
+          cp -r src/tests /tmp/repo/src/tests && cp -r runtime third_party tools /tmp/repo/
+          # The base wheel alone first, then with its CUDA libraries.
+          (cd /tmp && python check_wheel.py)
+          pip install "$(ls dist/mrlang-*.whl)[cuda]" dist/mrlang_cuda*.whl
+          cd /tmp && python check_wheel.py
+          pip install numpy pytest
+          cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider .
+
+  # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
+  # installed and tested on a Mac.
+  rewriter-macos:
+    needs: platforms
+    if: needs.platforms.outputs.all-platforms == 'true'
+    continue-on-error: true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MLIR 18
+        run: |
+          mkdir -p "$RUNNER_TEMP/mamba"
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-arm64/latest | tar -xj -C "$RUNNER_TEMP/mamba" bin/micromamba
+          "$RUNNER_TEMP/mamba/bin/micromamba" create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/mlir" \
+            -c conda-forge mlir=18.1.8 llvmdev=18.1.8 zlib cmake ninja
+      - name: Build rewrite_cpu.dylib
+        run: python3 tools/build_rewriter.py --mlir "$RUNNER_TEMP/mlir" build/libs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rewriter-macos-arm64
+          path: build/libs
+          retention-days: 7
+
+  macos-wheel:
+    needs: [platforms, rewriter-macos]
+    if: needs.platforms.outputs.all-platforms == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - name: Build the libraries (cross)
+        run: |
+          python tools/build_kernels.py --target macos-arm64 build/libs
+          python tools/build_nufft.py --target macos-arm64 build/libs
+          python tools/build_modules.py --target macos-arm64 build/libs
+          python tools/build_lines.py --host --target macos-arm64 build/libs
+      - uses: actions/download-artifact@v4
+        with:
+          name: rewriter-macos-arm64
+          path: build/libs
+      - run: pip install build wheel
+      - run: python tools/build_wheel.py --target macos-arm64 build/libs
+      - name: Check that pip brings everything the wheel loads
+        run: python tools/check_deps.py dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/*.whl
+          retention-days: 14
+
+  macos-test:
+    needs: macos-wheel
+    continue-on-error: true
+    timeout-minutes: 45
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src/tests
+            tools
+            runtime
+            third_party
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist
+      # macOS wheels of torch are on PyPI only.
+      - name: Install torch and the wheel
+        run: pip install torch dist/*.whl
+      - name: Check the installed libraries
+        run: |
+          cp tools/check_wheel.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP" && python check_wheel.py
+          pip install numpy pytest
+      - name: Tests
+        run: |
+          # Laid out as in the repository, without the package's sources: some
+          # tests compile the card's kernels from runtime/.
+          mkdir -p "$RUNNER_TEMP/repo/src"
+          cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
+          cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
+          cd "$RUNNER_TEMP/repo/src/tests" && python -u -m pytest -v -rs -p no:cacheprovider -o faulthandler_timeout=900 .

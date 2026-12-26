@@ -1,0 +1,498 @@
+// One iteration of a proximal solver, or its gradient, as a list of operations.
+//
+// A step of BART's iterative algorithms (src/iter/italgos.c, admm.c), and of
+// bartorch's blocks made of them (src/bartorch/optim/_blocks.py), is a few
+// applications of operators, combinations of vectors, proximal steps and maybe a
+// linear solve.  Its gradient is the transposed list: an operator becomes its
+// adjoint, a combination hands its result to every vector in it, a proximal step
+// becomes its derivative, a solve one more solve.  common/list.h makes both lists;
+// this runs them.  Combinations that belong together arrive as one operation,
+// which is one pass over the arrays, and one that ends in a soft threshold is
+// one pass with it.
+
+#ifndef MRLANG_LAYERS_H
+#define MRLANG_LAYERS_H
+
+#include <algorithm>
+#include <cmath>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "common/ops.h"
+#include "solvers.h"
+
+namespace mrlang_solvers {
+
+/// f(the sum of the operation), with the number of its terms known to the
+/// compiler.
+template <class F> void summed(const Op &o, void **buffers, F f) {
+  auto make = [&](auto n) {
+    Sum<decltype(n)::value> s;
+    for (int k = 0; k < n; ++k) {
+      s.in[k] = static_cast<const cx *>(buffers[o.in[k]]);
+      s.c[k] = static_cast<real>(o.c[k]);
+    }
+    f(s);
+  };
+  switch (o.terms) {
+  case 1:
+    return make(std::integral_constant<int, 1>{});
+  case 2:
+    return make(std::integral_constant<int, 2>{});
+  case 3:
+    return make(std::integral_constant<int, 3>{});
+  default:
+    return make(std::integral_constant<int, 4>{});
+  }
+}
+
+/// A sum in which A x, that nobody else reads, is a term and need not be an array.
+template <int N> struct Fused {
+  static constexpr int In = 0, Out = 0;
+  const cx *made;
+  real c;
+  Sum<N> rest;
+  cx *out;
+  MRLANG_HD void operator()(int64_t i, real *) const { out[i] = rest(i) + c * made[i]; }
+};
+
+/// The product `o` and the sum behind it as one, where the backend can.
+template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers) {
+  auto make = [&](auto n) {
+    Fused<decltype(n)::value> s{};
+    s.out = static_cast<cx *>(buffers[next.out]);
+    for (int k = 0, at = 0; k <= n; ++k) {
+      if (next.in[k] == o.out) {
+        s.c = static_cast<real>(next.c[k]);
+        continue;
+      }
+      s.rest.in[at] = static_cast<const cx *>(buffers[next.in[k]]);
+      s.rest.c[at++] = static_cast<real>(next.c[k]);
+    }
+    return v.through(*o.program, o.in[0], s, &decltype(s)::made, next.size);
+  };
+  if (o.size != next.size)
+    return false;
+  switch (next.terms) {
+  case 2:
+    return make(std::integral_constant<int, 1>{});
+  case 3:
+    return make(std::integral_constant<int, 2>{});
+  default:
+    return make(std::integral_constant<int, 3>{});
+  }
+}
+
+/// Keeps apart what was put off and proximal steps in the same memory: a place of a
+/// transform on a shifted grid is not that of the image.
+class Rooms {
+  std::vector<const void *> touched, rooms;
+  bool others = false; // a solve has put off passes on arrays of its own
+  static bool has(const std::vector<const void *> &all, const void *p) {
+    return p && std::find(all.begin(), all.end(), p) != all.end();
+  }
+
+public:
+  /// Whether what was put off has to run before `o`.
+  bool meets(const Op &o, void *const *buffers) {
+    const bool back = o.kind == BACK, step = o.kind == STEP || back;
+    auto at = [&](int32_t k) { return k < 0 ? nullptr : buffers[k]; };
+    const void *own[] = {at(o.out),   at(o.factors), step ? nullptr : at(o.dual), at(o.in[0]),
+                         at(o.in[1]), at(o.in[2]),   at(o.in[3])};
+    const bool sums = o.kind == RUN || o.kind == SUM || o.kind == SHRINK;
+    const int count = back ? 4 : step ? 1 : 3 + (sums ? std::max(o.terms, 1) : TERMS);
+    const void *room = step ? at(o.dual) : nullptr;
+    bool meet = room && (others || has(touched, room));
+    for (int k = 0; k < count; ++k)
+      meet |= has(rooms, own[k]);
+    const bool solve = o.kind == SOLVE;
+    if (meet || solve) {
+      touched.clear();
+      rooms.clear();
+      others = solve;
+    }
+    for (int k = 0; k < count; ++k)
+      if (own[k] && !has(touched, own[k]))
+        touched.push_back(own[k]);
+    if (room && !has(rooms, room))
+      rooms.push_back(room);
+    return meet || solve;
+  }
+};
+
+/// Runs the list.  Non-zero: a host step failed.
+template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms) {
+  void **buffers = f.buffers;
+  // Scalars wait on the device, so that one read serves several.
+  constexpr int ROOM = S4 - S0 + 1;
+  double *wanted[ROOM], most = 0; // of the thresholds
+  int waiting = 0;
+  auto flush = [&] {
+    double s[ROOM];
+    if (waiting)
+      v.read(S0, waiting, s);
+    for (int k = 0; k < waiting; ++k)
+      *wanted[k] = s[k];
+    waiting = 0;
+  };
+  auto slot = [&](double *result) {
+    if (!result)
+      return -1;
+    if (waiting == ROOM)
+      flush();
+    // A sum over a larger array may have filled more parts of it.
+    v.clear(S0 + waiting, 1);
+    wanted[waiting] = result;
+    return int(S0) + waiting++;
+  };
+  // act(w, the one array of a split)
+  auto held_in = [&](const Op &o, void *w, auto act) {
+    if constexpr (sizeof(real) == 4)
+      if (o.half) {
+        const double u = f.unit > 0 ? f.unit : 1;
+        return act(Halved{static_cast<Half *>(w), float(u), float(1 / u)});
+      }
+    act(Whole{static_cast<cx *>(w)});
+  };
+  // act(the directions, the strains) of c_0 z + c_1 w
+  auto shared = [&](const Op &o, const double *by, void *w, auto act) {
+    const auto *c = static_cast<const real *>(buffers[o.factors]);
+    const real both = real(by[0] + by[1]), less = real(by[0]);
+    held_in(o, w, [&](auto all) {
+      using W = decltype(all);
+      act(Shared<W>{all, c, o.size, o.split, both, less},
+          Shared<W>{all + o.grid->rank * o.size, c + (o.size + 1) / 2 * 2, o.size, o.split, both,
+                    less});
+    });
+  };
+  // The first image says what a half is a multiple of, as in `admm`.
+  auto measure = [&](const Op &o) {
+    if (!o.half || f.unit > 0)
+      return;
+    flush();
+    double size = 0;
+    v.norm(buffers[CG_X], S0, o.size);
+    v.read(S0, 1, &size);
+    v.clear(S0, 1);
+    const double u = std::max(std::sqrt(size / double(o.size)) / 8, most / 4096);
+    f.unit = u > 1e-30 && u < 1e30 ? u : 1;
+  };
+  for (int64_t i = 0; i < f.count; ++i) {
+    Op &o = f.ops[i];
+    void *out = o.out < 0 ? nullptr : buffers[o.out];
+    void *dual = o.dual < 0 ? nullptr : buffers[o.dual];
+    if (o.kind == RUN && o.part) {
+      Op alone = o; // its result is no array
+      alone.out = -1;
+      const bool first = rooms.meets(alone, buffers), second = rooms.meets(f.ops[i + 1], buffers);
+      if (first || second)
+        v.flush();
+      if (fused(v, o, f.ops[i + 1], buffers)) {
+        ++i;
+        continue;
+      }
+    }
+    if (rooms.meets(o, buffers))
+      v.flush();
+    switch (o.kind) {
+    case RUN:
+      if (apply(v, *o.program, o.in[0], o.out))
+        return -1;
+      break;
+    case SUM:
+      if (o.terms == 0)
+        v.combine(false, 0, out, out, o.size);
+      else if (o.terms > 1 || o.c[0] != 1 || o.in[0] != o.out)
+        summed(o, buffers, [&](auto s) { v.assign(s, out, o.size); });
+      break;
+    case SHRINK:
+      if (o.t > 0) {
+        summed(o, buffers, [&](auto s) {
+          if (o.rank > 0 && o.rank <= MAX_RANK)
+            v.shaped(o.rank, o.shape);
+          v.shrink(s, out, dual, o.t, *o.layout);
+          if (!o.second)
+            return;
+          for (auto &in : s.in)
+            in += o.split;
+          v.shrink(s, static_cast<cx *>(out) + o.split,
+                   dual ? static_cast<cx *>(dual) + o.split : nullptr, o.ratio * o.t, *o.second);
+        });
+      } else {
+        summed(o, buffers, [&](auto s) { v.assign(s, out, o.size); });
+        if (dual)
+          v.combine(false, 0, dual, dual, o.size);
+      }
+      break;
+    case CLAMP:
+      if (o.in[0] != o.out)
+        v.combine(false, 1, buffers[o.in[0]], out, o.size);
+      v.clamp(out, o.size);
+      break;
+    case TANGENT:
+      if (o.t > 0)
+        v.tangent(static_cast<cx *>(out) + o.split, static_cast<cx *>(buffers[o.in[0]]) + o.split,
+                  o.t, o.lift, *o.layout, slot(o.result));
+      else if (o.result)
+        *o.result = 0;
+      break;
+    case MASK:
+      v.mask(out, buffers[o.in[0]], o.size);
+      break;
+    case DOT:
+      v.overlap(buffers[o.in[0]], buffers[o.in[1]], slot(o.result), o.size);
+      break;
+    case NORM:
+      summed(o, buffers, [&](auto s) { v.norm_of(s, SIZE, o.size); });
+      break;
+    case SOLVE:
+      flush(); // it has scalars of its own in the same places
+      v.clear(S0, ROOM);
+      o.system->rho = o.c[0];
+      o.system->lam = o.c[1];
+      if (o.terms == READY && f.tol > 0 && o.in[0] >= 0) {
+        const cx *r = static_cast<const cx *>(buffers[CG_R]);
+        const cx *e = static_cast<const cx *>(buffers[o.in[0]]);
+        const cx *b = static_cast<const cx *>(buffers[o.in[1]]);
+        v.norm_of(Sum<3>{{r, e, b}, {1, -1, 1}}, SIZE, o.size);
+      }
+      if (cg(v, *o.system, o.size, o.terms, f.tol, f.iters, f.check) < 0 || v.failed)
+        return -1;
+      break;
+    case FACTORS: {
+      auto *c = static_cast<real *>(out);
+      const int64_t each = (o.size + 1) / 2 * 2;
+      const int64_t all = o.part ? o.terms * o.size : o.second ? 2 * each : o.size;
+      if (o.t <= 0) {
+        v.zero(c, (all + 1) / 2);
+        break;
+      }
+      most = std::max(most, o.t);
+      held_in(o, buffers[o.in[0]], [&](auto w) {
+        v.shrunk(w, o.t, *o.layout, Keep<real>{c, o.part ? 0 : o.size});
+        if (o.second)
+          v.shrunk(w + o.split, o.ratio * o.t, *o.second, Keep<real>{c + each, o.size});
+      });
+      break;
+    }
+    case SETTLE:
+      shared(o, o.c, buffers[o.in[1]], [&](auto z1, auto z2) {
+        Differences<V>{v, *o.grid, o.size}.settle(z1, z2, buffers[o.in[0]], out, dual, o.part);
+      });
+      break;
+    case CURVE:
+      Differences<V>{v, *o.grid, o.size}.curve(buffers[o.in[0]], o.c[0], out);
+      break;
+    case DIVERGE:
+      shared(o, o.c, buffers[o.in[1]], [&](auto z, auto z2) {
+        void *field = o.in[0] < 0 ? nullptr : buffers[o.in[0]];
+        const Differences<V> of{v, *o.grid, o.size};
+        o.part ? of.pull(z, z2, out) : of.diverge(z, field, out);
+      });
+      break;
+    case LIFT: {
+      auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
+      void *in[] = {at(2), at(3)};
+      if (o.factors >= 0) {
+        measure(o);
+        shared(o, o.c + 2, in[0], [&](auto z1, auto z2) {
+          auto to = z1.w;
+          to.p = static_cast<decltype(to.p)>(out);
+          Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], z1, z2, to, o.part);
+        });
+        break;
+      }
+      Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
+                                              out, o.part);
+      break;
+    }
+    case STEP:
+    case BACK: {
+      Prox &g = *o.prox;
+      if (g.kind == PROX_HOST) {
+        v.flush();
+        if (o.kind != STEP || !f.called || f.called(f.turns ? f.done : 0, i, o.in[0], o.out, o.t))
+          return -1;
+        break;
+      }
+      works_in(g, o.dual);
+      const int64_t turn = f.turns ? f.done : 0;
+      if (o.kind == STEP) {
+        if (prox(v, buffers, g, 0, o.out, o.t, turn, Hooks{}))
+          return -1;
+      } else if (o.t > 0) {
+        if (prox_back(v, buffers, g, out, buffers[o.in[0]], o.t, turn, slot(o.result)))
+          return -1;
+      } else if (o.result) {
+        *o.result = 0;
+      }
+      break;
+    }
+    case DROP:
+      Differences<V>{v, *o.grid, o.size}.drop(buffers[o.in[0]], out, o.part);
+      break;
+    case SWEEP:
+      Differences<V>{v, *o.grid, o.size}.sweep(out, o.part);
+      break;
+    default:
+      return -1;
+    }
+  }
+  flush();
+  return 0;
+}
+
+/// The weights, of sum one, that make the mean of `n` residuals smallest: G w = 1 by
+/// Cholesky's method, with a ridge on the scale of the residuals.
+inline void weights(const Mixing &m, int n, double *w) {
+  double g[Mixing::MOST][Mixing::MOST], most = 1e-300;
+  for (int i = 0; i < n; ++i)
+    most = std::max(most, m.gram[i * m.room + i]);
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j <= i; ++j) {
+      double v = m.gram[i * m.room + j] / most + (i == j ? 1e-8 : 0);
+      for (int k = 0; k < j; ++k)
+        v -= g[i][k] * g[j][k];
+      g[i][j] = i == j ? std::sqrt(std::max(v, 1e-16)) : v / g[j][j];
+    }
+    w[i] = 1;
+    for (int k = 0; k < i; ++k)
+      w[i] -= g[i][k] * w[k];
+    w[i] /= g[i][i];
+  }
+  double sum = 0;
+  for (int i = n - 1; i >= 0; --i) {
+    for (int k = i + 1; k < n; ++k)
+      w[i] -= g[k][i] * w[k];
+    w[i] /= g[i][i];
+    sum += w[i];
+  }
+  for (int i = 0; i < n; ++i)
+    w[i] /= sum;
+}
+
+/// Anderson acceleration of a turn that made `now` of `before`: the next one starts
+/// from the mean of the last ones' images with the weights above, which is written to
+/// `before`.  As in the tutorial of Kolter, Duvenaud and Johnson on implicit layers
+/// (http://implicit-layers-tutorial.org, chapter 4).  True, and nothing is mixed,
+/// where the arrays moved by less than `tol` of their norm.
+template <class V> bool mix(V &v, Mixing &m, void *const *now, void *const *before, double tol) {
+  double s[3];
+  v.clear(S0, 3);
+  for (int a = 0; a < m.count; ++a)
+    v.measure(now[a], before[a], m.size[a]);
+  v.read(S0, 3, s);
+  m.far = s[0];
+  m.whole = s[1];
+  if (tol > 0 && m.far <= tol * tol * m.whole)
+    return true;
+  const int at = int(m.turn % m.room), n = int(std::min<int64_t>(m.turn + 1, m.room));
+  ++m.turn;
+  auto in = [](const void *p) { return static_cast<const cx *>(p); };
+  void **const images = m.images + at * m.count, **const residuals = m.residuals + at * m.count;
+  for (int a = 0; a < m.count; ++a) {
+    v.assign(Sum<1>{{in(now[a])}, {1}}, images[a], m.size[a]);
+    v.assign(Sum<2>{{in(now[a]), in(before[a])}, {1, -1}}, before[a], m.size[a]);
+    v.assign(Sum<1>{{in(before[a])}, {1}}, residuals[a], m.size[a]);
+  }
+  // A few inner products to a read
+  constexpr int ROOM = S4 - S0 + 1;
+  double *to[ROOM], some[ROOM];
+  double row[Mixing::MOST] = {};
+  int waiting = 0;
+  auto flush = [&] {
+    if (waiting)
+      v.read(S0, waiting, some);
+    for (int k = 0; k < waiting; ++k)
+      *to[k] += some[k];
+    waiting = 0;
+  };
+  row[at] = m.far;
+  for (int k = 0; k < n; ++k)
+    for (int a = 0; k != at && a < m.count; ++a) {
+      if (waiting == ROOM)
+        flush();
+      v.clear(S0 + waiting, 1); // a larger array may have filled more parts
+      v.overlap(before[a], m.residuals[k * m.count + a], S0 + waiting, m.size[a]);
+      to[waiting++] = &row[k];
+    }
+  flush();
+  for (int k = 0; k < n; ++k)
+    m.gram[at * m.room + k] = m.gram[k * m.room + at] = row[k];
+  double w[Mixing::MOST];
+  weights(m, n, w);
+  for (int a = 0; a < m.count; ++a) {
+    const cx *whole = in(before[a]);
+    for (int k = -1; k < n;) {
+      // The newest image is still at hand, the others are taken three at a time.
+      Sum<4> s;
+      int terms = 0;
+      auto term = [&](const cx *p, double c) {
+        s.in[terms] = p;
+        s.c[terms++] = static_cast<real>(c);
+      };
+      if (k < 0) {
+        term(in(now[a]), w[at]);
+        k = 0;
+      } else {
+        term(whole, 1);
+      }
+      for (; k < n && terms < 4; ++k)
+        if (k != at)
+          term(in(m.images[k * m.count + a]), w[k]);
+      if (terms == 1 && whole == s.in[0])
+        break;
+      for (; terms < 4;)
+        term(s.in[0], 0);
+      v.assign(s, before[a], m.size[a]);
+    }
+  }
+  v.flush();
+  return false;
+}
+
+/// Runs the list as often as it says.  Its passes may wait for others and run a few
+/// places at a time with them, those of the turns that follow too.
+template <class V> int64_t turned(V &v, Layer &f) {
+  Rooms rooms;
+  if (!f.turns)
+    return layer(v, f, rooms);
+  bool still = false;
+  for (f.done = 0; f.done < f.turns && !still; ++f.done) {
+    if (layer(v, f, rooms))
+      return -1;
+    if (f.mixing) {
+      void *now[Mixing::MOST], *before[Mixing::MOST];
+      for (int64_t k = 0; k < f.moved_count; ++k) {
+        now[k] = f.buffers[f.moved[k].now];
+        before[k] = f.buffers[f.moved[k].before];
+      }
+      still = mix(v, *f.mixing, now, before, f.still);
+      for (int64_t k = 0; k < f.moved_count && !still; ++k)
+        std::swap(f.buffers[f.moved[k].now], f.buffers[f.moved[k].before]);
+    } else if (f.moved_count) {
+      v.clear(S0, 3);
+      for (int64_t k = 0; k < f.moved_count; ++k)
+        v.measure(f.buffers[f.moved[k].now], f.buffers[f.moved[k].before], f.moved[k].size);
+      double s[3]; // |new - old|^2, |new|^2, |old|^2
+      v.read(S0, 3, s);
+      still = s[0] <= f.still * f.still * s[1];
+    }
+    // What waits has the arrays' addresses, whatever place `next` gives them.
+    still = f.next(f.context, f.done) || still;
+  }
+  return 0;
+}
+
+template <class V> int64_t layers(V &v, Layer &f) {
+  v.together(true);
+  if (turned(v, f))
+    return -1;
+  v.together(false);
+  return v.failed ? -1 : 0;
+}
+
+} // namespace mrlang_solvers
+
+#endif

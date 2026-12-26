@@ -1,0 +1,12 @@
+{"case": "mb1mm", "way": "llr", "frames": 200, "iters": 20, "allowed_MiB": null, "seconds": 71.7, "peak_MiB": 2822, "images_MiB": 352}
+{"case": "mb1mm", "way": "llr", "frames": 200, "iters": 20, "allowed_MiB": 1024, "seconds": 81.5, "peak_MiB": 739, "images_MiB": 352, "error": 1.3e-05}
+{"case": "mb1mm", "way": "llr", "frames": 200, "iters": 20, "allowed_MiB": 256, "seconds": 80.8, "peak_MiB": 351, "images_MiB": 352, "error": 1.3e-05}
+{"case": "mb1mm", "way": "llr", "frames": 200, "iters": 20, "allowed_MiB": 64, "seconds": 93.3, "peak_MiB": 210, "images_MiB": 352, "error": 1.3e-05}
+{"case": "mb1mm", "way": "tv", "frames": 200, "iters": 20, "allowed_MiB": null, "seconds": 36.6, "peak_MiB": 2287, "images_MiB": 352}
+{"case": "mb1mm", "way": "tv", "frames": 200, "iters": 20, "allowed_MiB": 1024, "seconds": 68.3, "peak_MiB": 156, "images_MiB": 352, "error": 0.0099}
+{"case": "mb1mm", "way": "tv", "frames": 200, "iters": 20, "allowed_MiB": 256, "seconds": 66.6, "peak_MiB": 156, "images_MiB": 352, "error": 0.0099}
+{"case": "mb1mm", "way": "tv", "frames": 200, "iters": 20, "allowed_MiB": 64, "seconds": 71.3, "peak_MiB": 77, "images_MiB": 352, "error": 0.01}
+{"case": "hcp", "way": "llr", "frames": 300, "iters": 20, "allowed_MiB": null, "seconds": 76.1, "peak_MiB": 2116, "images_MiB": 243}
+{"case": "hcp", "way": "llr", "frames": 300, "iters": 20, "allowed_MiB": 256, "seconds": 79.8, "peak_MiB": 360, "images_MiB": 243, "error": 1.3e-05}
+{"case": "hcp", "way": "llr", "frames": 300, "iters": 20, "allowed_MiB": 64, "seconds": 87.1, "peak_MiB": 237, "images_MiB": 243, "error": 1.3e-05}
+{"case": "lam3d", "way": "llr", "frames": 20, "iters": 20, "allowed_MiB": 1024, "seconds": 27.0, "peak_MiB": 730, "images_MiB": 511}
