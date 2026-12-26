@@ -915,12 +915,19 @@ class Pad(LinearOperator):
     """
 
     def __init__(
-        self, ishape: Sequence[int], oshape: Sequence[int], corner: bool = False
+        self,
+        ishape: Sequence[int],
+        oshape: Sequence[int],
+        corner: bool = False,
+        wraps: bool = False,
     ) -> None:
         self.ishape, self.oshape = tuple(ishape), tuple(oshape)
         # corner: the input stays at the start of every axis and the zeros
         # follow it (the zero-fill of a convolution on a longer grid).
         self.corner = bool(corner)
+        # wraps: the middle of the input goes to the start of every axis and what is
+        # before it to the end (``_gridded.Grid``).
+        self.wraps = bool(wraps)
         if len(self.ishape) != len(self.oshape) or any(
             o < i for i, o in zip(self.ishape, self.oshape, strict=False)
         ):
@@ -928,7 +935,7 @@ class Pad(LinearOperator):
 
     def _emit(self, e: Emitter) -> str:
         names = [e.size(n) for n in (*self.ishape, *self.oshape)]
-        attrs = " {corner}" if self.corner else ""
+        attrs = " {corner}" if self.corner else " {wraps}" if self.wraps else ""
         return e.emit(f"mri.pad {', '.join(names)}{attrs} : {self.type}")
 
     def _name(self) -> str:

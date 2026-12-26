@@ -336,6 +336,29 @@ struct mrlang_sense {
     return mrlang_fine::Touched::bytes(p.nf123[0], p.nf123[1], p.nf123[2]);
   }
 
+  static Points points(const Plan &p, const MrlangPlaces &at, const void *row, int64_t each) {
+    Points a = points(p, at);
+    a.row = static_cast<const cx *>(row), a.each = each;
+    return a;
+  }
+
+  static int volume(const Plan &p, const MrlangPlaces &at, int64_t size[3], unsigned *touched,
+                    cudaStream_t s) {
+    if (p.dim != 3 || !ours(p, false) || !ours(p, true))
+      return 0;
+    for (int d = 0; d < 3; ++d)
+      size[d] = p.nf123[2 - d];
+    if (touched) {
+      const size_t bytes = mrlang_fine::Touched::bytes(p.nf123[0], p.nf123[1], p.nf123[2]);
+      if (cudaMemsetAsync(touched, 0, bytes, s) != cudaSuccess ||
+          !mrlang_points::touch(points(p, at), touched, s))
+        return 0;
+    }
+    return 1;
+  }
+
+  static const float *kernel(const Plan &p, int d) { return dethrust(p.fwkerhalf[d]); }
+
   static void trim(Plan &p) {
     if (p.fftplan.get())
       cufftDestroy(p.fftplan.get());
@@ -487,4 +510,34 @@ int mrlang_sense_execute(void *plan, const MrlangPlaces &at, const MrlangTransfo
     return 1;
   }
   return 0;
+}
+
+static const cufinufft_plan_t<float> &plan_of(void *plan) {
+  return *static_cast<cufinufft_plan_t<float> *>(plan);
+}
+
+int mrlang_sense_gather(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *grid, void *samples, int add, void *stream) {
+  const Points p = mrlang_sense::points(plan_of(plan), at, row, each);
+  return !mrlang_points::gather(p, static_cast<const cx *>(weights), static_cast<const cx *>(grid),
+                                static_cast<cx *>(samples), add != 0, 1, (cudaStream_t)stream);
+}
+
+int mrlang_sense_spread(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *samples, void *grid, void *stream) {
+  const Points p = mrlang_sense::points(plan_of(plan), at, row, each);
+  const int threads = mrlang_nufft_tuned[MRLANG_NUFFT_THREADS];
+  return !mrlang_points::spread(p, static_cast<const cx *>(weights),
+                                static_cast<const cx *>(samples), static_cast<cx *>(grid), 1,
+                                (cudaStream_t)stream, threads ? threads : mrlang_points::kThreads);
+}
+
+int mrlang_sense_volume(void *plan, const MrlangPlaces &at, int64_t size[3], unsigned *touched,
+                        void *stream) {
+  return mrlang_sense::volume(plan_of(plan), at, size, touched, (cudaStream_t)stream);
+}
+
+int mrlang_sense_kernel(void *plan, int d, int64_t count, float *out) {
+  return cudaMemcpy(out, mrlang_sense::kernel(plan_of(plan), d), count * sizeof(float),
+                    cudaMemcpyDeviceToHost) != cudaSuccess;
 }

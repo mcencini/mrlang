@@ -1463,7 +1463,7 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitMultiply(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<RampOp>(def))
     return emitRamp(b, loc, op, x, adjoint);
-  if (auto op = dyn_cast_or_null<PadOp>(def))
+  if (auto op = dyn_cast_or_null<PadOp>(def); op && !op.getWraps())
     return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FoldOp>(def))
     return emitFold(b, loc, op, x, adjoint);

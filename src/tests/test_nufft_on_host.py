@@ -30,7 +30,8 @@ class Points(ctypes.Structure):
         *((n, ctypes.c_float) for n in ("sigma", "beta")),
         ("places", ctypes.c_void_p),
         ("turn", ctypes.c_float * 3),
-        *((n, ctypes.c_void_p) for n in "order first held bin_of block_of".split()),
+        *((n, ctypes.c_void_p) for n in "order first held bin_of block_of row".split()),
+        ("each", ctypes.c_int64),
     ]
 
 

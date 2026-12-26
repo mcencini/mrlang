@@ -88,6 +88,7 @@ std::vector<rules::Factor> described(ArrayRef<Factor> factors) {
     if (auto p = dyn_cast<PadOp>(f.op)) {
       r.kind = rules::Kind::Pad;
       r.corner = p.getCorner();
+      r.wraps = p.getWraps();
     } else if (auto t = dyn_cast<FFTOp>(f.op)) {
       r.kind = rules::Kind::FFT;
       r.centred = t.getCentered();
@@ -105,6 +106,8 @@ std::vector<rules::Factor> described(ArrayRef<Factor> factors) {
     } else if (auto ramp = dyn_cast<RampOp>(f.op)) {
       r.kind = rules::Kind::Ramp;
       r.axes = {static_cast<int64_t>(ramp.getAxis())};
+    } else if (isa<GridOp>(f.op)) {
+      r.kind = rules::Kind::Grid;
     }
     all.push_back(std::move(r));
   }
@@ -1490,6 +1493,240 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
   return true;
 }
 
+/// Samples off the grid (mri.grid; `rules::Gridded`): what stands at the image, the
+/// kernel's correction among it, is in the first pass of the transform there and in the
+/// last of the one back, one coil and one coefficient at a time in one fine grid
+/// (runtime/cuda/lines/grid.cuh).  Between them the samples are read off and spread by a
+/// library that the caller names (samples.h).  The product of the two holds the samples of
+/// one coil.
+///
+/// The coefficients are the image's (a basis), or a weight makes them from one image and
+/// their sum is one again (the time segments of a field map).
+/// Returns false, having written nothing, for a product that is not that.
+bool emitGridded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  const unsigned d = 3;
+  rules::Gridded found;
+  if (!found.take(described(factors)))
+    return false;
+  const bool there = found.grid >= 0, back = found.back >= 0;
+  GridOp grids[2];
+  if (there)
+    grids[0] = cast<GridOp>(factors[found.grid].op);
+  if (back)
+    grids[1] = cast<GridOp>(factors[found.back].op);
+  GridOp grid = there ? grids[0] : grids[1];
+  const bool rows = static_cast<bool>(grid.getRows());
+  const unsigned lead = rows ? 2 : 1, rank = d + lead;
+  if (there && back && static_cast<bool>(grids[1].getRows()) != rows)
+    return false;
+  for (const Factor &f : factors)
+    if (auto fft = dyn_cast<FFTOp>(f.op))
+      if (fft.getAxes() != ArrayRef<int64_t>{lead, lead + 1, lead + 2})
+        return false;
+
+  const int in = argumentOf(apply.getInput());
+  const unsigned out = fn.getFunctionType().getNumInputs() - 1;
+  if (in < 0)
+    return false;
+  // Which of the two axes before the image's own an image has: the coils, the coefficients.
+  struct Image {
+    unsigned arg, rank;
+    bool coils, rows;
+  };
+  auto axes = [&](unsigned arg, RankedTensorType type, bool &ok) {
+    const unsigned r = type.getRank();
+    ok = ok && r >= d && r <= rank;
+    // Of one axis before a coil's: coefficients, where there are any.
+    return Image{arg, r, r == rank, rows && r > d};
+  };
+  bool ok = true;
+  Image from{}, to{};
+  if (there)
+    from = axes(in, cast<RankedTensorType>(apply.getInput().getType()), ok);
+  if (back)
+    to = axes(out, cast<RankedTensorType>(apply.getType()), ok);
+  if (!ok)
+    return false;
+  SmallVector<Pointwise> load, store;
+  auto read = [&](ArrayRef<int> which, SmallVectorImpl<Pointwise> &ps) {
+    for (int i : which) {
+      Pointwise p;
+      if (!pointwiseOf(factors[i], d, rank, p))
+        return false;
+      ps.push_back(p);
+    }
+    return true;
+  };
+  if (!read(found.load, load) || !read(found.store, store))
+    return false;
+  int weights[2] = {-1, -1}, basis[2] = {-1, -1};
+  for (int k = 0; k < 2; ++k) {
+    if (!grids[k])
+      continue;
+    weights[k] = argumentOf(grids[k].getWeights());
+    if (rows)
+      basis[k] = argumentOf(grids[k].getRows());
+    auto element = dyn_cast<ComplexType>(cast<RankedTensorType>(grids[k].getWeights().getType()).getElementType());
+    if (weights[k] < 0 || (rows && basis[k] < 0) || !element || !element.getElementType().isF32())
+      return false;
+  }
+  auto size = [](unsigned arg, unsigned axis) {
+    return "(size_t)z" + std::to_string(arg) + "_" + std::to_string(axis);
+  };
+  // The coils: of the samples, of images that have them, or of a weight that makes them.
+  std::string coils;
+  if (!there)
+    coils = size(in, 0);
+  else if (!back)
+    coils = size(out, 0);
+  else if (from.coils)
+    coils = size(in, 0);
+  for (const Pointwise &p : load)
+    if (coils.empty() && p.rank == rank)
+      coils = size(p.arg, 0);
+  if (coils.empty())
+    return false;
+
+  std::error_code ec;
+  llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
+  if (ec) {
+    fn.emitError() << "cannot write " << output << ": " << ec.message();
+    return true;
+  }
+  const std::string name = fn.getSymName().str();
+  SmallVector<Pointwise> all;
+  for (auto *ps : {&load, &store})
+    for (const Pointwise &p : *ps)
+      if (llvm::none_of(all, [&](const Pointwise &q) { return q.arg == p.arg; }))
+        all.push_back(p);
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"grid.cuh\"\n\n"
+     << "#ifdef MRLANG_LINES_CUBE\nusing namespace mrlang_lines;\n\nnamespace " << name << "_ns MRLANG_LOCAL {\n\n"
+     << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tsize_t n[3];\n\tfloat scale;\n\tbool adds;\n\tLast sum;\n";
+  for (const Pointwise &p : all)
+    os << "\tconst " << ctypeOf(p) << "* w" << p.arg << ";\n";
+  os << "};\n\n";
+  auto weighted = [&](ArrayRef<Pointwise> ps) {
+    for (unsigned i = 0; i < d; ++i)
+      os << "\t\tconst size_t c" << i << " = p" << i << ";\n\t\t(void)c" << i << ";\n";
+    for (const Pointwise &p : ps)
+      emitWeight(os, d, "r.n", p);
+  };
+  if (there) {
+    os << "struct In {\n\tRun r;\n\tMRLANG_DEVICE cplx load(size_t g, unsigned p0, unsigned p1, unsigned p2) const\n\t{\n"
+       << "\t\tcplx v = cscale(r.src[g], r.scale);\n";
+    weighted(load);
+    os << "\t\treturn v;\n\t}\n};\n\n";
+  }
+  if (back) {
+    os << "struct Out {\n\tRun r;\n\tMRLANG_DEVICE const Last& last() const { return r.sum; }\n"
+       << "\tMRLANG_DEVICE double store(size_t g, cplx v, unsigned p0, unsigned p1, unsigned p2) const\n\t{\n"
+       << "\t\tv = cscale(v, r.scale);\n";
+    weighted(store);
+    os << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
+       << "\t\tconst double part = (nullptr != r.sum.p) ? r.sum(g, now) : 0.;\n\n"
+       << "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n};\n\n";
+  }
+  os << "} // namespace\n#endif\n\n";
+
+  emitSignature(os, fn);
+  os << "{\n#ifndef MRLANG_LINES_CUBE\n\treturn 1;\n#else\n\tusing namespace " << name << "_ns;\n\n"
+     << "\tconst MrlangSamples* const s = samples_given();\n\n\tif (nullptr == s)\n\t\treturn 1;\n\n\tRun r = {};\n";
+  const Image &image = there ? from : to;
+  for (unsigned i = 0; i < d; ++i)
+    os << "\tr.n[" << i << "] = " << size(image.arg, image.rank - d + i) << ";\n";
+  if (there && back)
+    for (unsigned i = 0; i < d; ++i)
+      os << "\tif (" << size(to.arg, to.rank - d + i) << " != r.n[" << i << "])\n\t\treturn 1;\n";
+  for (const Pointwise &p : all)
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        os << "\tif (" << size(p.arg, p.along[i]) << " != r.n[" << i << "])\n\t\treturn 1;\n";
+  os << "\n\tconst size_t V = r.n[0] * r.n[1] * r.n[2], M = (size_t)s->count, coils = " << coils << ", count = "
+     << (rows ? size(basis[there ? 0 : 1], 0) : std::string("1")) << ";\n\t(void)V;\n";
+  auto refuse = [&](const std::string &when) { os << "\tif (" << when << ")\n\t\treturn 1;\n"; };
+  if (!there || !back)
+    refuse(size(there ? out : in, 1) + " != M");
+  else
+    refuse("nullptr == s->between");
+  for (const Image *i : {&from, &to}) {
+    if (!(i == &from ? there : back))
+      continue;
+    if (i->rows)
+      refuse(size(i->arg, i->rank - d - 1) + " != count");
+    if (i->coils)
+      refuse(size(i->arg, 0) + " != coils");
+  }
+  for (int k = 0; k < 2; ++k)
+    if (grids[k]) {
+      refuse(size(weights[k], 0) + " != M");
+      if (rows)
+        refuse("(" + size(basis[k], 0) + " != count) || (0 == " + size(basis[k], 1) + ") || (0 != M % " + size(basis[k], 1) + ")");
+    }
+  // The weights and rows of the samples, for coefficient b.
+  auto handed = [&](int k) {
+    const std::string w = std::to_string(weights[k]), b = std::to_string(basis[k]);
+    std::string text = "(0 == t" + w + "_0) ? nullptr : (const cplx*)a" + w + " + o" + w + ", ";
+    if (!rows)
+      return text + "nullptr, 1";
+    return text + "(const cplx*)a" + b + " + o" + b + " + b * t" + b + "_0, (int64_t)(M / " + size(basis[k], 1) + ")";
+  };
+  os << "\n\tGrid a;\n\n\tif (!grid_of(r.n, s->size, s->touched, &a))\n\t\treturn 1;\n\n";
+  if (back)
+    os << "\tEnds* const ends = ends_for(V" << (to.rows ? " * count" : "") << (to.coils ? " * coils" : "") << ");\n";
+  os << "\tcudaStream_t stream = mrlang_lines::stream();\n\tcplx* const grid = (cplx*)s->grid;\n"
+     << "\tconst bool adds = keeps();\n\tbool ok = true;\n\n"
+     << "\tr.scale = 1.f / sqrtf((float)((size_t)s->size[0] * s->size[1] * s->size[2]));\n"
+     << "\tr.sum = last_of(nullptr, false, 0);\n\n"
+     << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n\t\tcplx* const samples = "
+     << (there && back ? std::string("(cplx*)s->between")
+                       : "(cplx*)a" + std::to_string(there ? out : in) + " + o" + std::to_string(there ? out : in) +
+                             " + c * M")
+     << ";\n\n";
+  auto place = [&](const Image &i) {
+    std::string at = i.coils ? (i.rows ? "(c * count + b) * V" : "c * V") : i.rows ? "b * V" : "0";
+    return "(cplx*)a" + std::to_string(i.arg) + " + o" + std::to_string(i.arg) + " + " + at;
+  };
+  auto start = [&](ArrayRef<Pointwise> ps) {
+    SmallVector<unsigned> seen;
+    for (const Pointwise &p : ps) {
+      if (llvm::is_contained(seen, static_cast<unsigned>(p.arg)))
+        continue;
+      seen.push_back(p.arg);
+      os << "\t\t\tr.w" << p.arg << " = (const " << ctypeOf(p) << "*)a" << p.arg << " + o" << p.arg;
+      const unsigned before = p.rank > d ? p.rank - d : 0;
+      for (unsigned k = 0; k < before; ++k)
+        os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : " << (lead - before + k == 0 ? "c" : "b") << ") * t"
+           << p.arg << "_" << k;
+      os << ";\n";
+    }
+  };
+  if (there) {
+    os << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n\t\t\tr.src = " << place(from) << ";\n";
+    start(load);
+    os << "\t\t\tok = pass_grid_there(a, In{ r }, grid, stream)\n\t\t\t\t&& (0 == s->gather(s->self, " << handed(0)
+       << ", grid, samples, (0 < b)" << (back ? "" : " || adds") << ", stream));\n\t\t}\n";
+  }
+  if (back) {
+    os << "\n\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n\t\t\tr.dst = " << place(to) << ";\n";
+    start(store);
+    // The first to write a place finds nothing there, and the last sees the answer.
+    std::string first = "true", last = "true";
+    if (!to.coils)
+      first += " && (0 == c)", last += " && (c + 1 == coils)";
+    if (rows && !to.rows)
+      first += " && (0 == b)", last += " && (b + 1 == count)";
+    os << "\t\t\tr.adds = adds || !(" << first << ");\n"
+       << "\t\t\tr.sum = last_of(ends, " << last << ", (size_t)(r.dst - ((cplx*)a" << to.arg << " + o" << to.arg << ")));\n"
+       << "\t\t\tok = grid_clear(a, grid, stream) && (0 == s->spread(s->self, " << handed(1)
+       << ", samples, grid, stream))\n\t\t\t\t&& pass_grid_back(a, Out{ r }, grid, stream);\n\t\t}\n";
+  }
+  os << "\t}\n\n\tok = 0 == ran(ok);\n\n";
+  if (back)
+    os << "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n";
+  os << "\treturn ok ? 0 : 4;\n#endif\n}\n";
+  return true;
+}
+
 /// A periodic wavelet transform along two or three axes: all axes of a level in
 /// one pass, each level on the low band of the one before
 /// (runtime/cuda/lines/wavelet.cuh).  The sizes are looked at when it runs.  A
@@ -1600,7 +1837,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     flatten(apply.getOp(), false, factors);
 
     if (emitFolded(fn, apply, factors, output) || emitTurns(fn, apply, factors, output) ||
-        emitColumns(fn, apply, factors, output) || emitLevels(fn, apply, factors, output))
+        emitColumns(fn, apply, factors, output) || emitLevels(fn, apply, factors, output) ||
+        emitGridded(fn, apply, factors, output))
       return;
 
     Plan plan;

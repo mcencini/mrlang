@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 #include <cufinufft.h>
 
+#include "lines/samples.h"
 #include "nufft_call.h"
 
 namespace {
@@ -247,6 +248,54 @@ int mrlang_cuda_nufft_apply(void *handle, const MrlangTransform *how) {
     return 1;
   }
   return mrlang_sense_execute(h->plan, h->places, *how, last_error);
+}
+
+// For a kernel of the compiler's that holds the transforms itself: who spreads and reads
+// off the samples, and on which grid.  0: not these samples (cuFINUFFT's own kernels, or no
+// volume).  With `touched` the parts of the grid they touch are found, where `known` is 0.
+// The handle and its plan must outlive the kernel's launch.
+static int gathered(void *self, const void *weights, const void *row, int64_t each,
+                    const void *grid, void *samples, int add, void *stream) {
+  auto *h = static_cast<Handle *>(self);
+  return mrlang_sense_gather(h->plan, h->places, weights, row, each, grid, samples, add, stream);
+}
+
+static int spread(void *self, const void *weights, const void *row, int64_t each,
+                  const void *samples, void *grid, void *stream) {
+  auto *h = static_cast<Handle *>(self);
+  return mrlang_sense_spread(h->plan, h->places, weights, row, each, samples, grid, stream);
+}
+
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_samples(void *handle, MrlangSamples *out, unsigned *touched, int known,
+                              void *stream) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+  if (!h->sorted ||
+      !mrlang_sense_volume(h->plan, h->places, out->size, known ? nullptr : touched, stream))
+    return 0;
+  out->self = h;
+  out->gather = gathered;
+  out->spread = spread;
+  out->count = h->count;
+  out->touched = touched;
+  return 1;
+}
+
+// The fine grid of a plan, z, y and x, whether its samples are sorted or not; 0 as above.
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_grid(void *handle, int64_t size[3]) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+  return h->plan && mrlang_sense_volume(h->plan, h->places, size, nullptr, nullptr);
+}
+
+// The kernel's transform along the image's axis d, x first: d's size / 2 + 1 numbers.
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_kernel(void *handle, int d, float *out) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+  return !h->plan || mrlang_sense_kernel(h->plan, d, h->modes[d] / 2 + 1, out);
 }
 
 // For measurements: how plans and transforms are made from now on, and where

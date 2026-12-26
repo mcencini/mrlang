@@ -56,6 +56,8 @@ struct Points {
   const int *order;     // samples sorted by bin
   const int *first, *held; // a bin's first place in `order`, and how many it has
   const int *bin_of, *block_of; // a block's bin; a bin's first block
+  const float2 *row;    // the samples' weights once more, one value for `each` of them, or null
+  int64_t each;
 };
 
 #ifdef __CUDA_ARCH__
@@ -75,6 +77,17 @@ template <class T> __device__ inline T read(const T *p) { return *p; }
 
 __device__ __forceinline__ cx times(cx a, cx b) {
   return {a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
+}
+
+// What sample j is multiplied with, where that is not one.
+__device__ __forceinline__ bool weighted(const Points &p, const cx *weights) {
+  return weights || p.row;
+}
+__device__ __forceinline__ cx weight(const Points &p, const cx *weights, int j) {
+  if (!p.row)
+    return read(weights + j);
+  const cx u = read(p.row + (unsigned)j / (unsigned)p.each);
+  return weights ? times(read(weights + j), u) : u;
 }
 
 // A coordinate in radians per pixel, rounded alike where the samples are sorted
@@ -158,8 +171,8 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
 
   auto sample = [&](int j) {
     cx v = read(samples + j);
-    if (weights) {
-      const cx u = read(weights + j);
+    if (weighted(p, weights)) {
+      const cx u = weight(p, weights, j);
       v = times(v, cx{u.x, -u.y});
     }
     return v;
@@ -283,8 +296,8 @@ __global__ void k_gather(Points p, const cx *weights, const cx *grid,
     sum.x += plane.x * k, sum.y += plane.y * k;
   }
 
-  if (weights)
-    sum = times(sum, read(weights + j));
+  if (weighted(p, weights))
+    sum = times(sum, weight(p, weights, j));
   if (add)
     sum.x += samples[j].x, sum.y += samples[j].y;
   samples[j] = sum;

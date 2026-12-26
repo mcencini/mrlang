@@ -60,3 +60,17 @@ size_t mrlang_sense_bits(void *plan, const MrlangTransform &how);
 size_t mrlang_sense_room(void *plan, const MrlangTransform &how);
 int mrlang_sense_execute(void *plan, const MrlangPlaces &at, const MrlangTransform &how,
                          std::string &error);
+
+// The samples' side alone, for kernels that do the transforms themselves
+// (lines/samples.h), of one image: `row` as in MrlangSamples.
+int mrlang_sense_gather(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *grid, void *samples, int add, void *stream);
+int mrlang_sense_spread(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *samples, void *grid, void *stream);
+// The fine grid, z, y and x, and whether both directions of it are ours; the first `touched`
+// bits where those are asked for.
+int mrlang_sense_volume(void *plan, const MrlangPlaces &at, int64_t size[3], unsigned *touched,
+                        void *stream);
+// The kernel's transform at 0, 1, ... steps from the middle of axis d, x first, into
+// host memory.
+int mrlang_sense_kernel(void *plan, int d, int64_t count, float *out);

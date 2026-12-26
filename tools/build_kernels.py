@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _apply, _encodings, _lattice, _layout  # noqa: E402
+from mrlang import _apply, _encodings, _gridded, _lattice, _layout  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
@@ -862,6 +862,31 @@ def _turned(shape) -> mr.LinearOperator:
         leg = F.H @ Ramp(shape, numbers, 2 - axis) @ F
         T = leg if T is None else leg @ T
     return T
+
+
+def grid_catalog() -> list[mr.LinearOperator]:
+    """Volumes with samples off the grid (``_gridded``): forward, adjoint and normal, of
+    maps, of images of their own, with a temporal basis, and with the time segments of a
+    field map, one image times a phase each.  Kernels of a card's lines library only."""
+    small, fine, count, rank = (4, 4, 4), (6, 6, 6), 8, 3
+    lines = [r(4)] * 3
+    ops = []
+
+    def add(first, rows=None):
+        lead = (2,) if rows is None else (2, rank)
+        core = _gridded.transform(lead, small, fine, lines, count, c(count), rows)
+        there = [*core, *(first._factors() if first is not None else ())]
+        back = [f.H for f in reversed(there)]
+        ops.extend(map(_gridded.product, (there, back, back + there)))
+
+    for storage in (None, torch.bfloat16):
+        add(mr.Coils(c(2, *small), small, storage))
+        C = mr.Coils(c(2, 1, *small), (rank, *small), storage)
+        add(C, c(rank, 4))
+        add(C @ mr.Multiply(c(rank, *small), small), c(rank, 4))
+    add(None)
+    add(None, c(rank, 4))
+    return ops
 
 
 def model_catalog() -> list[mr.LinearOperator]:
