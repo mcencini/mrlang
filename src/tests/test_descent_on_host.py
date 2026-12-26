@@ -257,14 +257,17 @@ def test_a_whole_solve(solver, tol):
         steps, pqr = [(solver.step, 0.01 * solver.step)] * 3, (1.0, 1.0, 4.0)
         given = solver.b, mr.priors.L1(1.0), solver.x0
         x, _ = _loops.fista(None, *given, steps, tol, 2, pqr, None)
-        return x
+        return x.clone(), solver.pool.buffers[_loops.G]
 
-    solver.tells(False)
-    want = solve()
-    assert solver.ends.done == 0
-    solver.tells(True)
-    got = solve()
-    assert solver.ends.done == int(tol == 0)
+    room = torch.Tensor.new_empty
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.Tensor, "new_empty", lambda *a: room(*a).fill_(7))
+        solver.tells(False)
+        want, answers = solve()
+        assert not answers.eq(7).all()
+        solver.tells(True)
+        got, answers = solve()
+    assert bool(answers.eq(7).all()) is (tol == 0)  # no answer was written
     assert _rel(got, want) < 1e-6 and _rel(got, solver.x0) > 1e-2
 
 
