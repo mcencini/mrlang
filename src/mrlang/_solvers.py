@@ -335,7 +335,8 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
         return None
     if _native.library(b, device) is None or (auto and _precond.held(normal, b)):
         return None
-    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
+    given = x0[0] if isinstance(x0, list) else x0  # in a list: ours to use up
+    if any(bool(v.imag.any()) for v in (b, given) if v is not None):
         return None
     N = halved(normal, device)
     if N is None:
@@ -346,7 +347,11 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
     ):
         return None
     pairs = Pairs(b.real)
-    start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
+    start = None
+    if given is not None:
+        start = [pairs.join(given.real).view(N.ishape)]
+        if isinstance(x0, list):
+            x0.clear()
 
     def image(x):
         return _complex_of(pairs, x, b)
