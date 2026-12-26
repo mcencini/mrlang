@@ -415,9 +415,20 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   };
   SmallVector<Pass> passes;
   size_t mixAfter = 0; // the pass the matrix follows
+  size_t joined = 0;   // a pass that is one with the pass before it
   for (const Stage &st : plan.stages) {
     SmallVector<int64_t> axes(st.fft.getAxes().begin(), st.fft.getAxes().end());
     llvm::sort(axes);
+    // Back again along the axis the way there ended with, where that is an outer one:
+    // the order within a transform is free, and the two are one pass.
+    if (!rows && st.back && !passes.empty() && passes.back().fwd && passes.back().axis + 1 < d &&
+        passes.back().centred == st.fft.getCentered()) {
+      auto last = llvm::find(axes, static_cast<int64_t>(passes.back().axis + lead));
+      if (last != axes.end()) {
+        joined = passes.size();
+        std::rotate(axes.begin(), last, last + 1);
+      }
+    }
     for (int64_t a : axes)
       passes.push_back({static_cast<unsigned>(a - lead), st.fft.getCentered(), !st.back, {}});
     passes.back().after = st.after;
@@ -519,20 +530,23 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   }
 
   // Zero-filled and cropped again: the block is neither the input nor the
-  // output, and its sizes are read off a weight between the passes that
-  // covers every axis.
-  const Pointwise *between = nullptr;
-  if (plan.resize && plan.crop) {
+  // output, and its sizes are read off the weights between the passes: one that
+  // covers every axis, or several that do together (the phase of a wave, a
+  // factor for each of its gradients).
+  const bool inner = plan.resize && plan.crop;
+  std::string sizes[3];
+  if (inner) {
+    auto read = [&](const Pointwise &p) {
+      for (unsigned i = 0; i < d; ++i)
+        if (sizes[i].empty() && p.along[i] >= 0)
+          sizes[i] = "(size_t)z" + std::to_string(p.arg) + "_" + std::to_string(p.along[i]);
+    };
     for (auto &a : A)
-      for (const Pointwise &p : a)
-        if (!between && llvm::all_of(ArrayRef<int>(p.along, d), [](int x) { return x >= 0; }))
-          between = &p;
-    if (!between && rows && !K.partial)
-      between = &K;
-    for (const Pointwise &p : Bt)
-      if (!between && llvm::all_of(ArrayRef<int>(p.along, d), [](int x) { return x >= 0; }))
-        between = &p;
-    if (!between)
+      llvm::for_each(a, read);
+    if (rows)
+      read(K);
+    llvm::for_each(Bt, read);
+    if (llvm::any_of(ArrayRef<std::string>(sizes, d), [](const std::string &of) { return of.empty(); }))
       return false;
   }
 
@@ -579,32 +593,71 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   auto partial = [](ArrayRef<Pointwise> ps) {
     return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
   };
-  // Place G of the block as place g of the image, with its coordinates
-  // there; `outside` is what a place off the image gives.
+  // A pass knows where its lines lie, so the place of a value along every axis
+  // of the block is handed to what it loads and stores (`load_at`, `store_at` in
+  // lines.cuh), as p0, p1, ...: found from the place alone it takes four divisions
+  // of 64 bits for every value, and the readout passes of wave encoding spent half of
+  // their time on them.
+  auto handed = [&](unsigned axis) {
+    std::string names[3] = {"p0", "p1", "p2"}; // line, row, column
+    if (d == 1)
+      return std::string("unsigned, unsigned, unsigned p0");
+    if (d == 2)
+      return std::string(axis == 0 ? "unsigned p0, unsigned, unsigned p1" : "unsigned, unsigned p0, unsigned p1");
+    if (axis == 1)
+      std::swap(names[0], names[1]);
+    return "unsigned " + names[0] + ", unsigned " + names[1] + ", unsigned " + names[2];
+  };
+  // The same out of the place `g` alone, for who does not know more.
+  auto divided = [&](unsigned axis) {
+    if (d == 1)
+      return std::string("0, 0, (unsigned)g");
+    const std::string nx = "r.n[" + std::to_string(d - 1) + "]";
+    const std::string x = "(unsigned)(g % " + nx + ")", rest = "(unsigned)(g / " + nx + ")";
+    if (d == 2)
+      return axis == 0 ? rest + ", 0, " + x : "0, " + rest + ", " + x;
+    const std::string z = "(unsigned)(g / " + nx + " / r.n[1])", y = "(unsigned)(g / " + nx + " % r.n[1])";
+    return (axis == 1 ? y + ", " + z : z + ", " + y) + ", " + x;
+  };
+  auto coordinates = [&] {
+    for (unsigned i = 0; i < d; ++i)
+      os << "\t\tconst size_t c" << i << " = p" << i << ";\n\t\t(void)c" << i << ";\n";
+  };
+  auto loads = [&](unsigned axis) {
+    os << "\tMRLANG_DEVICE cplx load(size_t g) const { return load(g, " << divided(axis) << "); }\n"
+       << "\tMRLANG_DEVICE cplx load(size_t g, " << handed(axis) << ") const\n\t{\n";
+  };
+  auto stores = [&](unsigned axis) {
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { store(g, v, " << divided(axis) << "); }\n"
+       << "\tMRLANG_DEVICE void store(size_t g, cplx v, " << handed(axis) << ") const\n\t{\n";
+  };
+  // Place g of the block as a place of the image, with its coordinates there;
+  // `outside` is what a place off the image gives.
   auto intoImage = [&](const char *outside) {
-    os << "\t\tsize_t g = 0;\n";
-    for (unsigned i = 0; i < d; ++i) {
-      std::string c = "G";
-      if (d == 2)
-        c = i == 0 ? "(G / r.n[1])" : "(G % r.n[1])";
-      else if (d == 3)
-        c = i == 0 ? "(G / (r.n[1] * r.n[2]))" : i == 1 ? "((G / r.n[2]) % r.n[1])" : "(G % r.n[2])";
-      os << "\t\tconst size_t c" << i << " = " << c << " - r.off[" << i << "];\n"
-         << "\t\tif (c" << i << " >= r.m[" << i << "])\n\t\t\t" << outside << ";\n"
-         << "\t\tg = g * r.m[" << i << "] + c" << i << ";\n";
-    }
+    for (unsigned i = 0; i < d; ++i)
+      os << "\t\tconst unsigned c" << i << " = p" << i << " - (unsigned)r.off[" << i << "];\n"
+         << "\t\tif (c" << i << " >= (unsigned)r.m[" << i << "])\n\t\t\t" << outside << ";\n";
+    std::string at = "(size_t)c0";
+    for (unsigned i = 1; i < d; ++i)
+      at = "(" + at + ") * r.m[" + std::to_string(i) + "] + c" + std::to_string(i);
+    os << "\t\tg = " << at << ";\n";
   };
   auto loadSource = [&] {
+    const unsigned axis = passes.front().axis;
     if (resized) {
-      os << "\tMRLANG_DEVICE cplx load(size_t G) const\n\t{\n";
+      loads(axis);
       intoImage("return cplx{ 0.f, 0.f }");
       os << "\t\tcplx v = r.src[g];\n";
       for (const Pointwise &p : R)
         emitWeight(os, d, "r.m", p);
     } else {
-      os << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
-      if (partial(R))
-        emitCoordinates(os, d, "r.n");
+      if (partial(R)) {
+        loads(axis);
+        coordinates();
+      } else {
+        os << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n";
+      }
+      os << "\t\tcplx v = r.src[g];\n";
       for (const Pointwise &p : R)
         emitWeight(os, d, "r.n", p);
     }
@@ -617,9 +670,31 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
       loadSource();
     else
       os << "\tMRLANG_DEVICE cplx load(size_t g) const { return r.buf[g]; }\n";
-    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
-    if (partial(A[i]))
-      emitCoordinates(os, d, "r.n");
+    const bool placed = partial(A[i]) || (last && cropped);
+    if (joined == i + 1) {
+      // What lies between is asked for by itself.
+      if (placed)
+        os << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const { return mid(g, v, " << divided(passes[i].axis) << "); }\n"
+           << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v, " << handed(passes[i].axis) << ") const\n\t{\n";
+      else
+        os << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const\n\t{\n\t\t(void)g;\n";
+      if (partial(A[i]))
+        coordinates();
+      for (const Pointwise &p : A[i])
+        emitWeight(os, d, "r.n", p);
+      os << "\t\treturn v;\n\t}\n"
+         << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { r.buf[g] = mid(g, v); }\n};\n\n";
+      continue;
+    }
+    if (placed)
+      stores(passes[i].axis);
+    else
+      os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+    if (partial(A[i])) {
+      if (last && cropped) // the image's coordinates come after the block's
+        os << "\t\t{\n";
+      coordinates();
+    }
     for (const Pointwise &p : A[i])
       emitWeight(os, d, "r.n", p);
     if (!last) {
@@ -629,8 +704,8 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     os << "\t\tv = cscale(v, r.scale);\n";
     const char *write = sums ? "\t\tr.dst[g] = cadd(r.dst[g], v);\n" : "\t\tr.dst[g] = v;\n";
     if (cropped) {
-      os << "\t\tput(g, v);\n\t}\n"
-         << "\tMRLANG_DEVICE void put(size_t G, cplx v) const\n\t{\n";
+      if (partial(A[i]))
+        os << "\t\t}\n";
       intoImage("return");
       for (const Pointwise &p : Tl)
         emitWeight(os, d, "r.m", p);
@@ -697,9 +772,15 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     os << "\t\tdefault: mixed<0>(g);\n\t\t}\n\t}\n};\n\n";
   }
   // Compiled in parts for a card (MRLANG_FIRST, lines.cuh), by the kinds of length.
+  if (joined)
+    os << "using Turn = Both<P" << joined - 1 << ", P" << joined << ">;\n\n";
   os << "} // namespace\n\n";
-  for (size_t i = 0; i < passes.size(); ++i)
-    os << "MRLANG_KINDS(" << (passes[i].axis == d - 1 ? "row" : "strided") << ", " << name << "_ns::P" << i << ")\n";
+  for (size_t i = 0; i < passes.size(); ++i) {
+    const bool one = joined && i + 1 == joined;
+    os << "MRLANG_KINDS(" << (one ? "turned" : passes[i].axis == d - 1 ? "row" : "strided") << ", " << name << "_ns::"
+       << (one ? "Turn" : "P" + std::to_string(i)) << ")\n";
+    i += one;
+  }
   os << "\n/* parts: 4 */\n#if MRLANG_FIRST\n";
 
   emitSignature(os, fn);
@@ -711,8 +792,8 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   unsigned smallRank = resized ? inRank : outRank;
   for (unsigned i = 0; i < 3; ++i) {
     if (i < d) {
-      if (between)
-        os << "\tr.n[" << i << "] = (size_t)z" << between->arg << "_" << between->along[i] << ";\n"
+      if (inner)
+        os << "\tr.n[" << i << "] = " << sizes[i] << ";\n"
            << "\tif ((size_t)z" << out << "_" << outRank - d + i << " != (size_t)z" << in << "_" << inRank - d + i
            << ")\n\t\treturn 1;\n";
       else
@@ -837,7 +918,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     const char *gather = fwd ? "0" : "1", *scatter = fwd ? "1" : "0";
     std::string op = "P" + std::to_string(i) + "{ r }";
     if (a == d - 1) {
-      os << "\t\tok = ok && pass_row(V / " << nx << ", r.len[" << a << "], " << op << ", s, " << dir << ", "
+      os << "\t\tok = ok && pass_row(V / " << nx << ", " << (d == 3 ? "r.n[1]" : "V / " + nx) << ", r.len[" << a << "], " << op << ", s, " << dir << ", "
          << centred << ");\n";
       continue;
     }
@@ -854,7 +935,12 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     os << "\t\t{\n\t\t\tGeom m = { " << nx << ", " << apart << ", " << offset << ", " << apart << ", " << offset
        << ", (unsigned)r.n[" << a << "], (unsigned)r.n[" << a << "], " << gather << ", " << scatter << ", "
        << centred << " };\n"
-       << "\t\t\tok = ok && pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
+       << "\t\t\tok = ok && ";
+    if (0 < joined && i + 1 == joined) {
+      os << "pass_turned(m, r.len[" << a << "], " << op << ", P" << ++i << "{ r }, s, " << rows << ");\n\t\t}\n";
+      continue;
+    }
+    os << "pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
   }
   images(false);
   os << "\t}\n\n\treturn ran(ok);\n}\n#endif\n";
@@ -1541,9 +1627,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // One more axis in front of the image's: items (frames, contrasts)
     // that go through one after the other, each with its own weights where
     // a weight has that axis.
-    if (!spread && image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
+    // Two in front of all, of data that is no image but several coils' of several
+    // items: they go through as items, and an item's weights come round
+    // again with the next coil.  (Without this the plain kernel took them, three
+    // times as long as one item after the other on an A40.)
+    const bool round = !rows && image == d + 2 && rank == image && !plan.into && !plan.joint;
+    if (!spread && !round && image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
       return;
-    bool items = !spread && image == d + (rows ? 1 : 0) + 1;
+    bool items = round || (!spread && image == d + (rows ? 1 : 0) + 1);
     // The items lie in front of the coefficients, or between them and the
     // grid: then the matrix has an axis for them, a matrix per item.
     bool inside = rows && items && mix.getAxis() == rank - d - 2;
@@ -1621,6 +1712,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         return;
       }
     }
+    if (round)
+      for (ArrayRef<Pointwise> ps : {ArrayRef<Pointwise>(R), ArrayRef<Pointwise>(M), ArrayRef<Pointwise>(L)})
+        for (const Pointwise &p : ps)
+          if (p.rank > d + 1)
+            return;
     // The matrix that the image is loaded through and the answer stored
     // through: (images, maps, *grid), the same one on both sides.  What the
     // kernel is given and gives are then maps, and the images are nowhere.
@@ -2330,7 +2426,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       };
       auto steps = [&](const char *run, const char *k) {
         pointers([&](const std::string &p) {
-          os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << ");\n";
+          const bool again = round && p[0] == 'w' && run[0] == 'f';
+          os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << (again ? " % own" : "") << ");\n";
         });
       };
       const std::string matrix = !rows              ? ""
@@ -2339,7 +2436,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                                                     : ", (size_t)r.P[0] * r.P[1]";
       os << others << "#ifdef MRLANG_LINES_MANY\nstruct Many {\n\n"
          << "\tRun a, b, f, c; /* the first image, and one coefficient, item and coil on */\n"
-         << "\tunsigned count, items;\n\n"
+         << "\tunsigned count, items;\n" << (round ? "\tunsigned own; /* items after which the weights come round again */\n" : "") << "\n"
          << "\tMRLANG_DEVICE Run at(size_t i) const\n\t{\n"
          << "\t\tconst unsigned whole = (unsigned)i / count, kb = (unsigned)i - whole * count;\n"
          << "\t\tconst unsigned kc = whole / items, kf = whole - kc * items;\n\t\tRun q = a;\n\n";
@@ -2407,7 +2504,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tconst size_t coils = " << (coils ? "(size_t)" + small[0] : std::string("1")) << ";\n"
        << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - (inside ? 2 : 1)] : std::string("1")) << ";\n"
        << "\tconst size_t items = "
-       << (items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
+       << (round ? "(size_t)" + small[0] + " * (size_t)" + small[1]
+                 : items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
+       << (round ? "\tconst size_t own = (size_t)" + small[1] + "; /* items with weights of their own */\n" : std::string())
        << "\tcudaStream_t s = stream();\n\n";
     // The kernels index a weight by the place in the grid: its axes along
     // the transformed ones must be whole (not of size one, broadcast).
@@ -2446,11 +2545,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       for (unsigned k = 0; k < before; ++k) {
         unsigned axis = lead - before + k; // of the data
         bool isCoil = coils && axis == 0;
-        bool isItem = items && axis == (inside ? lead - 1 : coils ? 1u : 0u);
+        bool isItem = items && axis == (inside ? lead - 1 : coils || round ? 1u : 0u);
         if (!isCoil && !isItem && !perRow)
           continue;
         os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
-           << (isCoil ? "c" : isItem ? "f" : "b") << ") * t" << p.arg << "_" << k;
+           << (isCoil ? "c" : isItem ? (round ? "(f % own)" : "f") : "b") << ") * t" << p.arg << "_" << k;
       }
       os << ";\n";
     };
@@ -2525,7 +2624,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\t\tq.last = last_of(solves ? ends : nullptr, c + 1 == coils, " << place << ");\n\t\t\treturn q;\n\t\t};\n\n"
          << "\t\tauto from = [&](size_t c) {\n\n"
          << "\t\t\tconst Run a = image(0, c, 0);\n\n"
-         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items };\n\t\t};\n\n"
+         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items" << (round ? ", (unsigned)own" : "") << " };\n\t\t};\n\n"
          << "\t\tif (pass_planes_cached(from(0), from(coils - 1), r.n[0], r.n[1], r.len[0], r.len[1], "
          << (centred ? 1 : 0) << ", count, items, coils, s)) {\n\n"
          << "\t\t\tasked() = nullptr;\n\n\t\t\tif (solves)\n\t\t\t\tends->done = 1;\n\n"
@@ -2534,7 +2633,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (many)
       os << "#ifdef MRLANG_LINES_MANY\n"
          << "\tconst auto batch = together(A, count, r.n[1], coils, items);\n"
-         << "\tconst size_t C = batch.coils, G = batch.items;\n"
+         << "\tconst size_t C = batch.coils, G = "
+         << (round ? "(batch.items < own) ? batch.items : batch.items / own * own" : "batch.items") << ";\n"
          << "\tconst size_t held = A * count * G * C;\n#else\n\tconst size_t held = A * count;\n#endif\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * " << (many ? "held" : "A * count") << ");\n"
        << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
@@ -2624,11 +2724,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         os << "\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
       os << "\t\tq.last = last_of(ends, c0 + C >= coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
          << "\tbool well = true;\n\n"
-         << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += G)\n"
+         << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += "
+         << (round ? "(G < own) ? std::min(G, own - f0 % own) : G" : "G") << ")\n"
          << "\t\tfor (size_t c0 = 0; well && (c0 < coils); c0 += C) {\n\n"
-         << "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
+         << (round ? "\t\t\tconst size_t left = (G < own) ? own - f0 % own : items - f0; /* to where the weights begin again */\n"
+                     "\t\t\tconst size_t g = (left < G) ? left : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
+                   : "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n")
          << "\t\t\tconst Many from{ image(f0, c0, 0, 0, 0), image(f0, c0, 0, 0, 1), image(f0, c0, 1, 0, 0), "
-            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g };\n\n"
+            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g" << (round ? ", (unsigned)own" : "") << " };\n\n"
          << "\t\t\twell = ins(from, s, k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
          << "\t\t\twell = well && mids(from, s, g * k);\n\n"
          << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"
