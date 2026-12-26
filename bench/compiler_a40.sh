@@ -11,9 +11,10 @@ one() { flock ~/a40.lock timeout 400 python -u "$@"; }
 echo "== code $(cat COMMIT 2>/dev/null)"
 one -m pytest -q -p no:cacheprovider src/tests/test_igrog.py src/tests/test_low_rank_on_host.py \
   src/tests/test_places.py src/tests/test_items.py src/tests/test_layout.py 2>&1 | tail -n 15
-for kind in plain phase real shots segments starts; do
+for kind in plain phase real shots segments starts weights thin; do
   one bench/around_image.py --device cuda --only $kind
 done
+echo "-- passes in place of planes" && MRLANG_PLANES=0 one bench/around_image.py --device cuda --only thin
 if [ -n "$2" ]; then
   mkdir -p tmp_old && ln -sf "$1"/src/mrlang/_kernels/* tmp_old/ && ln -sf "$2" tmp_old/low_rank_cuda.so
 fi

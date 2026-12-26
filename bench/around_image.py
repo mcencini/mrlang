@@ -159,6 +159,36 @@ def segments(shape, coils, spokes, count, device, iters=10):
     compare(f"segments {size} c{coils} l{count} s{spokes}", found, device, iters)
 
 
+def weighted(shape, coils, device, iters=10):
+    """``A.H @ W @ A``: one weight in the kernel (``WeightsAround``), or three of them,
+    as those stay that somebody writes into."""
+    image, maps = scene(shape, coils)
+    g = torch.Generator().manual_seed(0)
+    A = mr.Sense(maps.to(device), mask=lines(shape, 5).to(device))
+    b = A.N(image.to(device))
+    ways = {}
+    for way in ("apart", "one"):
+        W = mr.Diagonal(0.5 + torch.rand(shape, generator=g).to(device), A.oshape)
+        W._rewritten = way == "apart"
+        N = A.H @ W @ A
+        ways[way] = lambda N=N: mr.cg(N, b, lam=1e-2, iters=iters)
+        g.manual_seed(0)
+    size = "x".join(map(str, shape))
+    compare(f"weights CG {size} c{coils}", ways, device, iters)
+
+
+def thin(device):
+    """Few places along the first axis, all along the readout.  Compare with
+    MRLANG_PLANES=0: passes in place of planes in a card's cache."""
+    for shape in ((40, 256, 256), (56, 256, 256), (72, 256, 256), (96, 256, 256)):
+        image, maps = scene(shape, 8)
+        A, x = mr.Sense(maps.to(device), mask=lines(shape, 5).to(device)), image
+        x = x.to(device)
+        N = A.N
+        size = "x".join(map(str, shape))
+        compare(f"thin {size}", {"product": lambda N=N, x=x: N(x)}, device, 1, 30)
+
+
 def starts(device):
     """A whole solve that is short: planning, and what is made for it, counts."""
     for shape, coils in (((32, 64, 64), 8), ((128, 128, 128), 8)):
@@ -186,12 +216,18 @@ def main():
     p.add_argument("--device", default="cpu")
     p.add_argument("--small", action="store_true", help="sizes for a processor")
     kinds = ["plain", "phase", "real", "shots", "segments", "starts"]
+    kinds += ["weights", "thin"]
     p.add_argument("--only", nargs="+", default=kinds, choices=kinds)
     a = p.parse_args()
     with torch.no_grad():
         for kind in a.only:
             if kind == "starts":
                 starts(a.device)
+            elif kind == "thin":
+                thin(a.device)
+            elif kind == "weights":
+                for shape in SHAPES[: 1 if a.small else None]:
+                    weighted(shape, 8, a.device)
             elif kind == "segments":
                 segments((192, 192), 8, 60, 6, a.device)
                 if not a.small:
