@@ -77,7 +77,7 @@ def run(way, case, device, repeats):
     y = A(x)
     for name, op, v in ("normal", A.N, x), ("there", A, x), ("back", A.H, y):
         got = op(v)
-        A.own._normal = ()  # by matrices
+        A.own._normal = (None,)  # by matrices
         off = op(v).sub_(got).norm() / got.norm()
         A.own._normal = (N,)
         del got

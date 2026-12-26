@@ -1188,8 +1188,7 @@ class Split(ctypes.Structure):
         *[(n, ctypes.c_int32) for n in ("kept", "field")],
         ("each", ctypes.c_int64),
         ("second", ctypes.POINTER(Prox)),
-        ("half", ctypes.c_int64),
-        ("pairs", ctypes.c_int64),
+        *[(n, ctypes.c_int32) for n in ("half", "pairs")],
     ]
 
 

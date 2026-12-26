@@ -886,8 +886,8 @@ struct Split {
   int32_t kept, field; // with a grid: room for the factors of Shorter or
   int64_t each;        // Leaning, and how far apart those of the directions are
   Prox *second;        // null without a field, in buffer `field`
-  int64_t half;        // one array, in half precision: see halves.h
-  int64_t pairs;       // an entry is two real numbers, each shrunk by itself (one array only)
+  int32_t half;        // one array, in half precision: see halves.h
+  int32_t pairs;       // an entry is two real numbers, each shrunk by itself (one array only)
 };
 
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
