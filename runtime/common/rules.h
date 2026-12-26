@@ -22,7 +22,7 @@
 namespace mrlang {
 namespace rules {
 
-enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4, RealPart = 5, Joint = 6, Ramp = 7 };
+enum class Kind : int32_t { Other = 0, Multiply = 1, FFT = 2, Pad = 3, Mix = 4, RealPart = 5, Joint = 6, Ramp = 7, Grid = 8 };
 
 /* What a factor does along one axis of its output.  The three first are
  * the terms of Liberman and Poser (Sci Rep 2019), who describe every
@@ -49,6 +49,7 @@ struct Factor {
 	Kind kind = Kind::Other;
 	bool adjoint = false;
 	bool corner = false;  /* Pad: the zeros follow the data */
+	bool wraps = false;   /* Pad: the data's middle at the start */
 	bool centred = false; /* FFT */
 	bool inverse = false; /* FFT */
 	bool packed = false;  /* Mix: the upper triangle only */
@@ -137,6 +138,9 @@ struct Lines {
 		switch (f.kind) {
 
 		case Kind::Pad:
+			if (f.wraps)
+				return false; /* see `Gridded` */
+
 			if (!f.corner) {
 
 				if (!f.adjoint) {
@@ -351,6 +355,7 @@ struct Lines {
 			return false;
 
 		case Kind::Ramp: /* see `Legs` */
+		case Kind::Grid:
 		case Kind::Other:
 			break;
 		}
@@ -481,6 +486,57 @@ struct Legs {
 
 		out.push_back((int)legs.size());
 		return out;
+	}
+};
+
+/* Samples off the grid: multiplications, a zero-fill that wraps, the transform along
+ * all axes and the samples read off the grid; the same backwards; or the one after
+ * the other, for a coil at a time, whose samples alone lie between them.  The
+ * multiplications are part of what the first pass loads and the last one stores. */
+struct Gridded {
+	std::vector<int> load, store;
+	int grid = -1, back = -1; /* the samples read, and spread */
+
+	bool take(const std::vector<Factor>& all)
+	{
+		const int count = (int)all.size();
+		int i = 0;
+
+		const auto is = [&](int at, Kind kind, bool adjoint) {
+
+			return (at < count) && (kind == all[at].kind) && (adjoint == all[at].adjoint);
+		};
+
+		const auto transform = [&](int at) { return !all[at].inverse && !all[at].centred; };
+
+		for (; (i < count) && (Kind::Multiply == all[i].kind); i++)
+			load.push_back(i);
+
+		if (is(i, Kind::Pad, false)) {
+
+			if (!all[i].wraps || !is(i + 1, Kind::FFT, false) || !transform(i + 1) || !is(i + 2, Kind::Grid, false))
+				return false;
+
+			grid = i + 2;
+			i += 3;
+
+			if (i == count)
+				return true;
+
+		} else if (!load.empty()) {
+
+			return false;
+		}
+
+		if (!is(i, Kind::Grid, true) || !is(i + 1, Kind::FFT, true) || !transform(i + 1) || !is(i + 2, Kind::Pad, true) || !all[i + 2].wraps)
+			return false;
+
+		back = i;
+
+		for (i += 3; (i < count) && (Kind::Multiply == all[i].kind); i++)
+			store.push_back(i);
+
+		return i == count;
 	}
 };
 

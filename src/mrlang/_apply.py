@@ -278,14 +278,10 @@ def _plan(
         # apply the maps inside its own passes (cuFINUFFT), or where a coil image
         # at a time can lie between the two (FINUFFT).
         if dtype == torch.complex64 and device.type in ("cuda", "cpu"):
+            from ._gridded import joined
             from ._nufft import _SenseNUFFT
 
-            i = 0
-            while i + 1 < len(order):
-                fused = _SenseNUFFT.match(order[i], order[i + 1], device)
-                if fused is not None:
-                    order[i : i + 2] = [fused]
-                i += 1
+            order = _SenseNUFFT.joined(joined(order, device), device)
         for f in order:
             if _native(f):
                 flush()
