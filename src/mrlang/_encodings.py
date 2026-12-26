@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _coils, _line_times
+from . import _coils, _line_times, _stream
 from ._autograd import constant, live, recorded, remember
 from ._call import extension
 from ._linop import (
@@ -112,7 +112,8 @@ def Sense(  # noqa: N802
         (ESPIRiT's second map, or the slices of a simultaneous multislice
         scan).  The image is ``(sets, [z,] y, x)`` and a coil's samples are
         the sum over the sets.  With a ``basis`` the image is
-        ``(sets, coefficients, [z,] y, x)``.
+        ``(sets, coefficients, [z,] y, x)``.  With a tuple of bases, of which only
+        the last may be one, ``(*items, sets, [coefficients,] [z,] y, x)``.
     slice_phase : tensor ``(sets, ...)`` broadcasting over one coil's k-space, optional
         Implies ``sets``: each set's samples times its own phase before the
         sets add up (the CAIPI shifts of simultaneous multislice), as
@@ -176,9 +177,12 @@ def Sense(  # noqa: N802
             image_shape = _covered(maps.dim() - 1, mask, basis)
         maps = _coils.read_maps(maps, kernels, image_shape)
     if sets or slice_phase is not None:
-        if positions is not None or isinstance(basis, tuple | list):
-            raise ValueError(
-                "sets of maps go with a mask or a trajectory and at most one basis"
+        if positions is not None:
+            raise ValueError("sets of maps go with a mask or a trajectory")
+        if isinstance(basis, tuple | list):
+            how = dict(storage=storage, slice_phase=slice_phase, sets=True, **nufft)
+            return _sets_by_item(
+                maps, image_shape, mask, traj, weights, tuple(basis), how
             )
         if basis is not None and slice_phase is not None:
             raise ValueError("a phase per set goes without a basis")
@@ -938,7 +942,9 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     if form == "auto":
         if samples is not None:
             sizes = math.prod(samples.samples), math.prod(encoding.ishape)
-            if not extension().segments_stacked(count, *sizes):
+            room = _stream.budget(samples.traj.device)
+            axes = samples.traj.shape[-1]
+            if not extension().segments_stacked(count, *sizes, axes, room):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
@@ -1251,6 +1257,50 @@ def _with_sets(
     # dropping the axis moves nothing.
     inner = _slices(by_coil, image, mask, phase, storage)
     return Reshape(full, inner.oshape) @ inner
+
+
+def _sets_by_item(maps, image_shape, mask, traj, weights, bases, how):
+    """``_with_sets`` for every entry of the axes in front of the sampling, such as the
+    frames of slices excited together, each with lines of its own: an operator an entry,
+    as each has a regular pattern, and so short transforms, that all together have not.
+    """
+    from ._algebra import _Block
+    from ._shape import Permute, Reshape
+
+    if (mask is None) == (traj is None):
+        raise ValueError("sets of maps go with a mask or a trajectory")
+    n = len(bases) - (bases[-1] is not None)
+    if any(B is not None for B in bases[:n]):
+        raise ValueError("with sets of maps only the last axis may have a basis")
+    sampling = traj if mask is None else mask
+    axes = tuple(sampling.shape[:n])
+    if weights is not None:
+        weights = weights.expand(traj.shape[:-1]).flatten(0, n - 1) if n else weights
+    if n == 0:
+        some = [
+            Sense(maps, mask=mask, traj=traj, weights=weights, basis=bases[-1], **how)
+        ]
+    else:
+        name = "traj" if mask is None else "mask"
+        some = [
+            Sense(
+                maps,
+                weights=None if weights is None else weights[i],
+                basis=bases[n] if n < len(bases) else None,
+                **{name: one},
+                **how,
+            )
+            for i, one in enumerate(sampling.flatten(0, n - 1))
+        ]
+    image = (*axes, *some[0].ishape)
+    if image_shape is not None and tuple(image_shape) != image:
+        raise ValueError(f"the image over these axes is {image}, not {image_shape}")
+    if n == 0:
+        return some[0]
+    E = _Block([(1.0, one) for one in some], 0, 0, True, True)
+    laid = (*axes, *some[0].oshape)
+    out = (n, *range(n), *range(n + 1, len(laid)))
+    return Permute(laid, out) @ Reshape(laid, E.oshape) @ E @ Reshape(E.ishape, image)
 
 
 def _row(phase: torch.Tensor, image) -> torch.Tensor:

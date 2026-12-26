@@ -21,6 +21,9 @@ from mrlang import _priors, _stream  # noqa: E402
 CASES = [  # contrasts or coefficients, space, block, overlapping
     (4, (256, 256, 256), 8, False),  # BART's block
     (4, (256, 256, 256), 5, False),  # riesling's
+    (5, (256, 256, 256), 8, False),
+    (6, (256, 256, 256), 8, False),
+    (7, (192, 192, 192), 8, False),
     (8, (256, 256, 256), 8, False),
     (16, (192, 192, 192), 8, False),
     (32, (128, 128, 128), 8, False),
@@ -31,6 +34,8 @@ CASES = [  # contrasts or coefficients, space, block, overlapping
     (200, (256, 256), 8, False),
     (4, (64, 64, 64), 8, True),
     (4, (256, 256, 256), 8, True),
+    (6, (192, 192, 192), 8, True),
+    (8, (192, 192, 192), 8, True),
     (4, (256, 256), 8, True),
     (32, (256, 256), 8, True),
     (32, (256, 256), 16, True),

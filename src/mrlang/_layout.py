@@ -23,12 +23,14 @@ import ctypes
 import math
 import os
 import threading
+import weakref
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
 from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
+from ._autograd import live
 from ._field import Strained
 from ._infimal import Pair
 from ._linop import (
@@ -309,7 +311,7 @@ def plan(
         return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
-    inner, real = _constrained(normal)
+    inner, real, weight = about_image(normal)
     if any(_lattice.stand_in(op, device) is not op for op in (normal, inner)):
         return None  # short transforms: the maps are read as they lie
     normal = inner
@@ -336,13 +338,13 @@ def plan(
     if scattered is None:
         budget = _stream.budget(device)
         scattered = _cost.scattered(count, copy, budget, inside)
-        if real is not None and scattered:  # their phase goes into a copy
+        if weight is not None and scattered:  # it goes into a copy
             if 2 * copy > budget:
                 return None
             scattered = False
-    if real is not None and scattered:
+    if weight is not None and scattered:
         return None
-    made = found.normal(scattered, None if real is None else real.scale)
+    made = found.normal(scattered, weight)
     if not _runtime.line_kernel(made, device):
         return None
     if real is not None:
@@ -426,11 +428,50 @@ def _constrained(normal: LinearOperator):
     inner = factors[ends[0] : ends[1]]
     while len(inner) > 2 and type(inner[0]) is Reshape and type(inner[-1]) is Reshape:
         inner = inner[1:-1]
-    known = "_apart" in inner[0].__dict__ or hasattr(inner[0], "on_pairs")
+    known = "_apart" in inner[0].__dict__
+    known = known or any(hasattr(inner[0], n) for n in ("on_pairs", "terms"))
     alone = len(inner) < 2 and not known
     if alone or inner[-1].ishape != normal.ishape:
         return normal, None
     return _product(inner), real
+
+
+def weighted(normal: LinearOperator):
+    """What is inside weights of the image that an encoding has in front of it, such as
+    the phase of a diffusion shot, ``D.H @ N @ D``, and their product, a volume for all
+    coefficients; ``normal`` itself and None where there are none."""
+    factors, weight, volume = normal._factors(), None, tuple(normal.ishape[-3:])
+    while len(factors) > 2:
+        first, last = factors[0], factors[-1]
+        if type(last) is not Diagonal or last.ishape != last.oshape:
+            break
+        if not adjoint_pair(first, last) or getattr(last, "_live", None) is not None:
+            break
+        w = as_given(last)
+        if w.dim() > len(volume):
+            if any(n != 1 for n in w.shape[: -len(volume)]):
+                break  # another one for every coefficient
+            w = w.reshape(w.shape[-len(volume) :])
+        weight = w if weight is None else weight * w
+        factors = factors[1:-1]
+    if weight is None:
+        return normal, None
+    inner = _product(factors) if len(factors) > 1 else factors[0]
+    return inner, weight.broadcast_to(volume)
+
+
+def about_image(normal: LinearOperator):
+    """``normal`` without what is about the image alone, and that: the ``RealPart``
+    of a constraint to real images or None, and the weight that belongs into the coil
+    maps, the phase of such an image and the encoding's own, or None."""
+    inner, real = _constrained(normal)
+    inner, weight = weighted(inner)
+    if real is not None and real.scale is not None:
+        phase = real.scale
+        if weight is not None:
+            phase = phase.reshape(phase.shape[-weight.dim() :]) * weight
+        weight = phase
+    return inner, real, weight
 
 
 def real_around(made, device) -> LinearOperator:
@@ -450,17 +491,17 @@ def _in_steps(*parts, device) -> LinearOperator:
     plans[device] = _apply.Plan(
         [s for part in steps for s in part],
         fused=False,
-        note="the image is real: its imaginary part is dropped around the kernel",
+        note="what is about the image alone runs around the kernel",
     )
     return whole
 
 
 def shortened(normal: LinearOperator, device) -> LinearOperator | None:
-    """A normal operator on real images whose encoding has short transforms
-    (``_lattice.py``), with the constraint around their kernel; None where it is
-    not one."""
-    inner, real = _constrained(normal)
-    if real is None:
+    """A normal operator on real images, or behind a weight of the image, whose encoding
+    has short transforms or none along the readout (``_lattice.py``), with the
+    constraint and the weight around their kernel; None where it is not one."""
+    inner, real, weight = about_image(normal)
+    if real is None and weight is None:
         return None
     short = _lattice.stand_in(inner, device)
     if short is inner:
@@ -976,7 +1017,25 @@ def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
     return (at,) if known or _same(w, at) else ()
 
 
+#: Bytes that may stay on a card between two solves.
+SMALL = 1 << 20
+
+
 def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
+    """``_flat_now``, kept with the operator: it reads the pattern, which waits for a
+    card.  Not where a weight is learned; read again once one has been written into."""
+    factors = [_plain(f)[0] for f in normal._factors()]
+    given = [v for f in factors for v in vars(f).values() if torch.is_tensor(v)]
+    given += [f._spread.view() for f in factors if "_spread" in vars(f)]
+    if any(map(live, factors)) or any(v.is_inference() for v in given):
+        return _flat_now(normal, axes)
+    kept, key, now = normal._kept, ("flat", tuple(axes)), [v._version for v in given]
+    if key not in kept or kept[key][0] != now:
+        kept[key] = now, _flat_now(normal, axes)
+    return kept[key][1]
+
+
+def _flat_now(normal: LinearOperator, axes: Sequence[int]):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one axis, as a
     ``Flat``; None where it is not one.  The transform may be zero-filled along
@@ -1116,6 +1175,7 @@ class Flat:
         self.coils, self.count = coils, self.image[1] if self.lead else 1
         self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
         self._crossing: _Crossing | None = None
+        self._few: dict = {}
         #: Whether `around` leaves out the transform along the last axis (`places`).
         self.straight = False
 
@@ -1127,6 +1187,35 @@ class Flat:
         maps = self.coils * self.maps.element_size() * (1 + self.pairs) / 8
         whole = vectors * self.count
         return places * (maps + whole) >= self.image[0] * whole
+
+    def lent(self, to, places: int, device) -> tuple:
+        """An array for the maps of so many places, what is alike at all of them and
+        the operator between them (``around``), for as long as ``to`` lives.  The
+        operator waits for the next solve, with its kernels and plans; the memory of the
+        maps does not.  Those plans have addresses in them, so they serve again where
+        the maps come to lie where they were, as an allocator that is asked for the same
+        arrays in the same order nearly always has it."""
+        key = places, str(device)
+        at, found = self._few.pop(key, (0, None))  # nobody else's meanwhile
+        if found is not None:
+            maps, between, _ = found
+            maps.untyped_storage().resize_(maps.numel() * maps.element_size())
+            if maps.data_ptr() != at:
+                found = maps, between, self.around(maps, between)
+        else:
+            maps, between = self.room(places, device), self.between.to(device)
+            found = maps, between, self.around(maps, between)
+        weakref.finalize(to, self._back, key, found).atexit = False
+        return found
+
+    def _back(self, key, found) -> None:
+        maps, between, _ = found
+        at = maps.data_ptr()
+        maps.untyped_storage().resize_(0)
+        self._crossing = None  # it has page-locked memory
+        # A large copy on the card is not to stay there.
+        small = between.numel() * between.element_size() <= SMALL
+        self._few = {key: (at, found)} if between is self.between or small else {}
 
     def room(self, places: int, device) -> torch.Tensor:
         """An array for the maps of so many places."""
@@ -1195,6 +1284,66 @@ class Flat:
             return D.H @ flat.H @ K @ flat @ D
         Z = Pad(full, wide, corner=self.corner)
         return D.H @ Z.H @ flat.H @ K @ flat @ Z @ D
+
+
+def several(normal: LinearOperator) -> Several | None:
+    """The normal operator of encodings of one image that differ in their pattern and in
+    the weight of the image before them, such as shots with a phase each, a sum of
+    ``D.H @ N @ D``; None where a term is no ``Flat`` or their arrays are not alike."""
+    from ._algebra import _Block  # made on top of this
+
+    if type(normal) is not _Block or (normal.iaxis, normal.oaxis) != (None, None):
+        return None
+    terms = []
+    for a, term in normal.terms:
+        inner, real, weight = about_image(term)
+        found = _flat(inner) if real is None else None
+        if found is None or found.kernels is not None:
+            return None
+        terms.append((a, found, weight))
+    kinds = {
+        (f.order, f.coils, f.maps.dtype, f.pairs, *f.maps.shape, f.maps.device)
+        + (f.between.dtype, *f.between.shape, f.centred, f.corner)
+        for _, f, _ in terms
+    }
+    return Several(terms) if len(kinds) == 1 else None
+
+
+class Several:
+    """What ``several`` found, with what ``Places`` asks of a ``Flat``.  The maps of the
+    places at hand, times the weight of each term, lie one term after the other."""
+
+    def __init__(self, terms: list) -> None:
+        self.terms, first = terms, terms[0][1]
+        self.order, self.image, self.lead = first.order, first.image, first.lead
+        self.shape, self.count = first.shape, first.count
+        self.coils = len(terms) * first.coils
+        # The maps of the next places are asked for here, whatever they are.
+        self.kernels = self
+
+    def room(self, places: int, device) -> torch.Tensor:
+        one = self.terms[0][1].room(places, "meta")
+        shape = len(self.terms) * one.shape[0], *one.shape[1:]
+        return torch.empty(shape, dtype=one.dtype, device=device)
+
+    def fill(self, room: torch.Tensor, first: int, phase=None) -> None:
+        each = room.chunk(len(self.terms))
+        for (_, one, weight), into in zip(self.terms, each, strict=True):
+            both = weight is not None and phase is not None
+            alone = weight if phase is None else phase
+            one.fill(into, first, weight * phase if both else alone)
+
+    @property
+    def between(self) -> torch.Tensor:
+        return torch.stack([f.between for _, f, _ in self.terms])
+
+    def around(self, maps: torch.Tensor, between: torch.Tensor) -> LinearOperator:
+        """The sum of the terms.  They are not compared, as sums are when a user writes
+        them: the maps are not there yet."""
+        from ._algebra import _Block
+
+        each = zip(self.terms, maps.chunk(len(self.terms)), between, strict=True)
+        return _Block([(a, f.around(m, w)) for (a, f, _), m, w in each])
 
 
 def _bring(maps: torch.Tensor, into: torch.Tensor) -> None:

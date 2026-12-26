@@ -363,7 +363,7 @@ class Items:
         self._axis = axis
         one = _product(self.at(0)._factors())  # not the one that others may use
         flat = one.__dict__["_apart"] = copy.copy(flat)
-        flat.between = flat.between.clone()
+        flat.between, flat._few = flat.between.clone(), {}
         times = self.applications * self.count
         given = self.like, self.device, times, self.held, self.terms
         few = _places.plan(one, self.priors, *given, items=False)
