@@ -234,16 +234,19 @@ def signal_models() -> list[Case]:
     gridded = 2 * COMPLEX + 4 * COMPLEX * up**2 + 6 * touched
     each = points * coils
 
-    def case(name, times, curves, moves, took, source) -> Case:
+    def case(name, times, curves, moves, took, source, peak=922) -> Case:
         needed = times * curves * each * waits / MIB
         beside = dict(vectors=1, image=needed, moves=times * moves)
-        return Case(name, None, took, 922 if took else "", None, source, **beside)
+        return Case(name, None, took, peak, None, source, **beside)
 
     now = images * each * (model + gridded)
     title = "J^H A^H A J, 40 images, 8 coils, 192^3"
     return [
         case(f"{title} (by hand)", 1, images, now, 1130, "models thread, 2026-12-26"),
-        case(f"{title}, {CURVES} transforms a coil (by hand)", 1, CURVES, 0, 0, ""),
+        case(
+            f"{title}, {CURVES} transforms a coil (by hand)",
+            *(1, CURVES, now * CURVES / images, 434, "runs/few, 2026-12-26", 908),
+        ),
         case(
             "Newton step of it, 5 products (by hand)",
             *(6, images, now, 6800, "models thread, 2026-12-26"),

@@ -98,9 +98,10 @@ class LookLocker(NonlinearOperator):
     ``interpolate``, for the fit of a volume with unknown coils (:class:`JointCoils`)
     where every image has samples of its own: only the images at a few of the times
     are transformed, and the samples of the others interpolated between them, for
-    every ``R1*`` to within this part of the signal.  1e-3, the tolerance of ``NUFFT``,
-    takes 7 of 40 times over 4 s.  Unlike a ``basis`` this keeps nothing out of the
-    solution.
+    every ``R1*`` to within this part of the signal.  3e-4 takes 8 of 40 times over
+    4 s.  A T1 fit at 192^3 on an A40: 19.6 to 14.9 s, 3366 and 3504 MiB, and nine of
+    ten voxels within 0.05 % of the T1 by all images; with 1e-3 and 7 times 14.6 s and
+    within 0.5 %.  Unlike a ``basis`` this keeps nothing out of the solution.
     """
 
     #: Where R1* is: real, never negative.
@@ -836,7 +837,12 @@ def _series_at(s, w, t: int) -> tuple[tuple, int]:
 class Interpolated:
     """The encodings of a series whose images follow from a few: image ``t`` is
     ``sum_k C[k, t]`` times image ``k``.  Each of these is transformed once a coil and
-    read at the samples of all images, which add up what each gives them."""
+    read at the samples of all images, which add up what each gives them.
+
+    A convolution in their place (``toeplitz=True``) is only taken where it was asked
+    for: it holds a function for every pair of images on the doubled grid, and rounds
+    it.  T1 fit at 192^3 on an A40: a product 270 ms for 434, but the whole fit no
+    quicker, 7191 MiB for 3504 and T1 of 1.6 s off by 1.1 % for 0.4."""
 
     def __init__(self, terms, C: torch.Tensor) -> None:
         self.scale, A = terms[0]
@@ -845,7 +851,8 @@ class Interpolated:
         if A.weights is not None:
             weights = torch.stack([A.weights for _, A in terms])
             weights = weights * math.prod(A.spatial) ** 0.5  # they hold the scale
-        how = dict(tolerance=A.tolerance, upsampling=A.upsampling, toeplitz=A.toeplitz)
+        how = dict(tolerance=A.tolerance, upsampling=A.upsampling)
+        how["toeplitz"] = A.toeplitz is True
         shape, C = (1, len(C), *A.spatial), C.to(traj.device)
         self.E = NUFFT(traj, shape, weights=weights, basis=C, **how)
         #: Whether ``E^H E`` goes to the samples and back.

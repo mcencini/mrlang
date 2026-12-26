@@ -41,7 +41,7 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | Low-rank step, one grid of 8^3, 4 x 256^3 | 1.9 | | 5.1 | 2.6 | | 0 | 0 |
 | Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 21.7 | 11 | | 154 | 0 |
 | `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (by hand) | 161 | 570 | 1130 | 7.0 | 1.98 | 922 | |
-| The same through 7 transforms a coil (by hand) | 28 | | | | | | |
+| The same through 7 transforms a coil (by hand) | 28 | 100 | 434 | 15 | 4.35 | 908 | |
 | Its Newton step, 5 products and the right-hand side (by hand) | 965 | 3420 | 6800 | 7.0 | 1.99 | 922 | |
 
 The upper part has the times of the eleventh round (`bench/rounds/12a0943.jsonl`); `ROUND` in the
@@ -102,11 +102,23 @@ Two cases can only be estimated:
    the memory's speed, so tuning them further brings a quarter at most. Taking y and x in
    one trip through the cache (three trips in all) would bring about twice the speed.
 4. **Fits with few samples an image: 7 times, or 40.** A product of the T1 fit moves 140 bytes a voxel
-   for each image and coil: 54 between maps and images, 86 in the gridding. The rest of its time is samples
-   and waiting. But it need not transform 40 images: `exp(-t R)` and `t exp(-t R)` at the 40 times lie
-   within 8.5e-4 of 7 fixed curves for every `R` from 0 up (2.6e-4 with 8), and the gridding itself is
-   off by 1e-3. Each sample then adds up 7 values. That is the same fit to the accuracy of the
-   gridding, not a subspace that the user chose.
+   for each image and coil: 54 between maps and images, 86 in the gridding. But it need not transform
+   40 images. `exp(-t R)` and `t exp(-t R)` at all 40 times follow from their values at 7 of them, for
+   every `R` from 0 up, within 1e-3, which the gridding is off by too, and at 8 within 3e-4. Each image
+   at those times is transformed, and every sample adds up what they give it:
+   `mr.LookLocker(interpolate=3e-4)`. That is the same fit to that accuracy, not a subspace that the
+   user chose. 236 of the 434 ms a product now takes (7 images) are samples, spread and read one grid after
+   the other. A visit that takes all values of a sample at once is what is left to count.
+
+   | whole T1 fit, 192^3, A40 | s | MiB added | T1 of 1.6 s against all images: median, 5 to 95 % of voxels |
+   |---|---|---|---|
+   | 40 images | 19.6 | 3366 | |
+   | 8, 3e-4 | 14.9 | 3504 | -0.002 %, -0.03 to 0.02 |
+   | 7, 1e-3 | 14.6 | 3504 | +0.37 %, 0.15 to 0.51 |
+   | 7, 1e-3, by convolution | 14.6 | 7191 | +1.08 %, 0.73 to 1.43 |
+   | 40 images, more iterations | 38.8 | 3366 | |
+   | 7, 1e-3, as many iterations | 27.0 | 3504 | +0.03 %, -0.12 to 0.20 |
+
 5. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
    37.8 with the sums over blocks in passes of their own (`solvers.md`). The matrices are eight
    times the image and go to the card's memory and back once more, so the limit is not within reach.
