@@ -5,7 +5,7 @@
  * coefficient.  On the way there it reads the image once for all coils, on the way back it
  * adds up in registers and writes once, as series.cuh does for flat images.  With a coil at
  * a time the image was read, and the answer read and written, for each: for 8 coils and 4
- * coefficients 544 bytes a voxel and coefficient, and 304 so.  What waits between the
+ * coefficients 568 bytes a voxel and coefficient, and 304 so.  What waits between the
  * passes are all coils of a piece of the readout, no more than one coil's whole volume.
  */
 #ifndef MRLANG_STRIPS_CUH
@@ -23,14 +23,12 @@ struct Piece {
 	cplx* work;		/* (coils, coefficients, first axis, second, places) */
 };
 
-/* Places in a piece of so many coils that together they are no more than a coil's volume,
- * in whole pieces of memory. */
 inline size_t piece_places(size_t nx, size_t coils)
 {
 #ifdef MRLANG_PIECE /* a test names one */
 	return std::min<size_t>(MRLANG_PIECE, nx);
 #else
-	return std::min(nx, std::max<size_t>(8, nx / coils / 8 * 8));
+	return mrlang::planes::piece(nx, coils);
 #endif
 }
 
