@@ -91,9 +91,10 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def seconds(passes: list[_counts.Pass], m: Machine) -> float:
-    """The time the passes take on a card (runtime/common/card.h)."""
-    return extension().card_seconds(tuple(passes), _numbers(m))
+def seconds(passes: list[_counts.Pass], m: Machine, generated: bool = False) -> float:
+    """The time the passes take on a card (runtime/common/card.h); ``generated``: as
+    one application of a generated kernel."""
+    return extension().card_seconds(tuple(passes), _numbers(m), generated)
 
 
 def _numbers(m: Machine) -> tuple[float, ...]:

@@ -97,8 +97,9 @@ def priors_of(r, shape, solver, scale):
 
 
 def step_of(prior, v, step):
-    """The proximal step by itself, on an array of its own."""
-    return prior.prox(v.to(torch.complex64).contiguous().clone(), step).to(v)
+    """The proximal step by itself, on an array of its own; of a card on the
+    processor, whose code is another."""
+    return prior.prox(v.to("cpu", torch.complex64).contiguous().clone(), step).to(v)
 
 
 def differences_of(prior, x):
@@ -215,13 +216,13 @@ def admm(N, b, priors, rhos, alpha, x0=None):
 # --- a case ---------------------------------------------------------------------------
 
 
-def case(seed):
+def case(seed, draw=draw):
     at, a = draw(seed)
     r = random.Random(seed + 7)
     g = torch.Generator().manual_seed(seed + 1)
     solver = r.choice(["fista", "admm"])
     image = at["image"]
-    x = torch.randn(image, dtype=torch.complex128, generator=g)
+    x = torch.randn(image, dtype=torch.complex128, generator=g).to(a["maps"].device)
     exact = Written(at, a)
     normal = lambda v: exact.adjoint(exact(v), v.shape)  # noqa: E731
     b = normal(x)
@@ -274,9 +275,9 @@ def shifted(prior):
     return bool(getattr(prior, "randshift", False))
 
 
-def gap(seed):
+def gap(seed, draw=draw):
     """How far the image is off, and what is allowed."""
-    at, a, N, b, priors, how = case(seed)
+    at, a, N, b, priors, how = case(seed, draw)
     own, iters, most = copy.deepcopy(priors), how["iters"], how["most"]
     fast = how["solver"] == "fista"
     step, rho = 0.9 / (1.1 * most), 0.5 * most
@@ -334,9 +335,9 @@ def gap(seed):
     return off, close
 
 
-def told(seed):
-    *_, priors, how = case(seed)
-    return f"{said(seed)} {how} {priors}"
+def told(seed, draw=draw):
+    *_, priors, how = case(seed, draw)
+    return f"{said(seed, draw)} {how} {priors}"
 
 
 @pytest.mark.parametrize("some", range(4))

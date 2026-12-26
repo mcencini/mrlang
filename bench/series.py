@@ -86,8 +86,18 @@ def made(case, way):
     return calibrated, y, image
 
 
-def run(case, way, frames, folder, whole):
+def lines_alone(calibrated, y):
+    """The same from the acquired lines alone, in the order of the grid."""
+    axes = y.dim() - 2  # of the grid that lines are taken along
+    at = (y != 0).any(0).any(-1).nonzero()
+    S = mr.Sampled(at, y.shape, ndim=axes + 1)
+    return lambda: calibrated() @ S.H, y[(slice(None), *at.T)].clone()
+
+
+def run(case, way, frames, folder, whole, lines=False):
     calibrated, y, image = made(case, way)
+    if lines:
+        calibrated, y = lines_alone(calibrated, y)
     data, out = (pathlib.Path(folder) / f"series-{n}.npy" for n in ("y", "x"))
     kept = np.lib.format.open_memmap(data, "w+", "c8", (frames, *y.shape))
     for i in range(frames):
@@ -127,6 +137,7 @@ def run(case, way, frames, folder, whole):
     return {
         "case": case,
         "way": way,
+        "lines_alone": lines,
         "frames": frames,
         "whole": whole,
         "ms_a_frame": round(1e3 * took / frames, 1),
@@ -144,10 +155,11 @@ def main():
     parser.add_argument("--frames", type=int, default=20)
     parser.add_argument("--folder", default="/tmp")
     parser.add_argument("--whole", action="store_true")
+    parser.add_argument("--lines", action="store_true", help="the acquired ones alone")
     parser.add_argument("--all", action="store_true")
     a = parser.parse_args()
     if not a.all:
-        print(json.dumps(run(a.case, a.way, a.frames, a.folder, a.whole)))
+        print(json.dumps(run(a.case, a.way, a.frames, a.folder, a.whole, a.lines)))
         return
     for case, way, frames in RUNS:
         for whole in ([], ["--whole"]):

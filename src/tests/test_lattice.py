@@ -270,11 +270,12 @@ def test_moved_to_a_card_the_form_stays_the_same(name):
 
 
 def test_folds_of_both_axes_at_once_are_always_short(monkeypatch):
-    """One after the other, a card asks the cost formula."""
+    """One after the other, a card asks the cost formula, but for one way alone."""
     monkeypatch.delenv("MRLANG_SHORT")
     card, host = torch.device("cuda"), torch.device("cpu")
     asked = [_cost.shortened(d, t) for d in (card, host) for t in (True, False)]
     assert asked == [True, None, True, True]
+    assert _cost.shortened(card, False, False) is True
 
 
 @pytest.mark.parametrize(
@@ -299,6 +300,9 @@ def test_a_card_keeps_whole_transforms_where_they_are_faster(
     A = mr.Sense(maps, mask=lattice(shape, *every, pf)[..., None].float())
     found = _lattice._shortened(A.N, torch.device("cuda"))
     assert (found is not None) is short
+    # Samples to image, or back, alone: 0.23 ms to 0.09, 0.24 to 0.11 at the smaller.
+    for op in (A, A.H):
+        assert _lattice._shortened(op, torch.device("cuda")) is not None
 
 
 def test_dense_weights_are_not_read_as_a_pattern(monkeypatch):
@@ -499,3 +503,77 @@ def test_a_cards_fold_kernel_is_given_all_coils(
     # The sums over the places that fall together, of the coils taken at once.
     sums = 8 * math.prod(shape) // (ry * rz)
     assert _stream._line_volumes(split, card) == coils * sums
+
+
+def on_the_grid(positions, y, shape, w=None):
+    """Listed samples among zeros, as many added up at a place as were listed."""
+    y = y if w is None else y * w.conj()[:, None]
+    grid = torch.zeros(len(y), *shape, dtype=y.dtype, device=y.device)
+    back = grid.movedim(0, 2)
+    return back.index_put(tuple(positions.T), y.movedim(0, 1), accumulate=True).movedim(
+        2, 0
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("name", CASES)
+def test_samples_given_as_a_list_take_short_transforms_too(name, weighted, device):
+    """In any order, and those a partial Fourier scan leaves out are zeros."""
+    shape, mask = CASES[name]
+    maps, x = (v.to(device) for v in problem(shape))
+    positions = mask[:, :, 0].nonzero()
+    positions = positions[torch.randperm(len(positions))].to(device)
+    w = torch.randn(len(positions), device=device) if weighted else None
+    A = mr.Sense(maps, positions=positions, weights=w)
+    F = mr.FFT(maps.shape, axes=(1, 2, 3), centred=True)
+    full = F(maps * x)[(slice(None), *positions.T)]
+    y = full if w is None else full * w[:, None]
+    assert (A(x) - y).norm() < 1e-6 * y.norm()
+    z = torch.randn_like(y)
+    back = (F.H(on_the_grid(positions, z, shape, w)) * maps.conj()).sum(0)
+    assert (A.H(z) - back).norm() < 1e-6 * back.norm()
+    whole = F.oshape[1] * F.oshape[2]
+    for op in (A, A.H):
+        short = _lattice.stand_in(op, torch.device(device))
+        folds = [
+            f
+            for f in map(_lattice._plainly, short._factors())
+            if type(f) is _lattice.Fold
+        ]
+        if not folds:  # the libraries installed are older than the kernel it takes
+            assert "partial" in name or name in ("many places", "odd")
+            continue
+        listed = next(f for f in folds if len(positions) in f.ishape)
+        assert math.prod(listed.oshape[1:3]) < whole
+
+
+@pytest.mark.parametrize("kind", ["one twice", "no lattice", "a gradient"])
+def test_listed_samples_that_are_no_plain_lattice_keep_whole_transforms(kind):
+    shape, mask = CASES["shifted"]
+    maps, x = problem(shape)
+    positions, w = mask[:, :, 0].nonzero(), None
+    if kind == "one twice":
+        positions = torch.cat((positions, positions[:1]))
+    elif kind == "no lattice":
+        positions = torch.cat((positions, positions[:1] + 1))
+    else:
+        w = torch.ones(len(positions), requires_grad=True)
+    A = mr.Sense(maps, positions=positions, weights=w)
+    for op in (A, A.H):
+        assert _lattice.stand_in(op, torch.device("cpu")) is op
+    F = mr.FFT(maps.shape, axes=(1, 2, 3), centred=True)
+    y = F(maps * x)[(slice(None), *positions.T)]
+    assert (A(x) - y).norm() < 1e-6 * y.norm()
+    back = (F.H(on_the_grid(positions, y, shape)) * maps.conj()).sum(0)
+    assert (A.H(y) - back).norm() < 1e-6 * back.norm()
+
+
+def test_lines_of_a_flat_image_given_as_a_list():
+    maps, x = problem((24, 10))
+    y = torch.arange(1, 24, 3)[:, None].flip(0)
+    A = mr.Sense(maps, positions=y)
+    F = mr.FFT(maps.shape, axes=(1, 2), centred=True)
+    want = F(maps * x)[:, y[:, 0]]
+    assert _lattice.stand_in(A, torch.device("cpu")) is not A
+    assert (A(x) - want).norm() < 1e-6 * want.norm()

@@ -21,6 +21,8 @@ A40, ms (fine_grid.jsonl), where the third pass there is also the first back:
 At ff8c06f, before lengths with factors 3 and 5 had short stages, the three passes took
 3.3, 4.5 and 15.4 ms and lost.  cuFFT with callbacks, as cuFINUFFT runs it here, takes
 about 3/4 of these times, so at 1.25 times the size little is won.
+Passes in place that also take the image and the maps in their first and last do pay:
+runtime/cuda/nufft_lines.cuh.
 """
 
 import math

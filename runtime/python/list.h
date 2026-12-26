@@ -409,12 +409,13 @@ PyObject *compiled_steps(const Compiled &list) {
                      n.room[0] == NONE ? NONE : list.cell[n.room[0]]});
   return object(all);
 }
-/// The same steps by number in the list, and the places that hold nothing meanwhile
+/// The same steps by number in the list, the places that hold nothing meanwhile, and
+/// the one that has what the step begins with too, or -1
 PyObject *compiled_unused(const Compiled &list) {
-  std::vector<std::pair<int, std::vector<int>>> all;
+  std::vector<std::pair<int, std::pair<std::vector<int>, int>>> all;
   for (int i = 0; i < int(list.steps.size()); ++i)
     if (mrlang::list::proximal(list.steps[i]))
-      all.push_back({i, list.unused(i)});
+      all.push_back({i, {list.unused(i), list.original(i)}});
   return object(all);
 }
 /// Who takes the steps that are not C++, for the runs to come

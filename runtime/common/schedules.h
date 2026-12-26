@@ -193,8 +193,9 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
   };
   auto volumes = [&](const Shape &shape) { return c.rank * cost::between(n, shape, false, c.rank); };
   auto streamed = [&](Schedule s, double each, int64_t unit, int64_t units, int64_t beside) {
+    const double begun = s.seconds;
     for (int slots : c.slots) {
-      s.seconds = crossed(each, unit, units, slots, m.crossing);
+      s.seconds = begun + crossed(each, unit, units, slots, m.crossing);
       s.held = slots * unit + beside;
       s.slots = slots;
       out.push_back(s);
@@ -234,9 +235,9 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
       const bool fast = splits < int(c.fast.size()) && c.fast[splits];
       const double each = lines(shape, splits > 0, fast ? quick : m, c.storage, kept);
       if (splits)
-        streamed({LINES, 0, 0, splits}, each, unit, int64_t(1) << splits, volumes(shape));
+        streamed({LINES, card::GENERATED, 0, splits}, each, unit, int64_t(1) << splits, volumes(shape));
       else
-        out.push_back({LINES, each, unit + volumes(shape)});
+        out.push_back({LINES, card::GENERATED + each, unit + volumes(shape)});
     }
   }
   return out;
