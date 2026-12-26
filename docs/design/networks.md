@@ -439,6 +439,11 @@ starts, they grow instead. The same steps then peak at 6362 MiB (WCRR, 25.6 s) a
 (U-Net, 9.3 s), and at 6657 for DRUNet, where nothing is gained (one run each, e427b883).
 mrlang does not set it: it is one for the whole program, whatever else runs in it.
 
+With the eleventh round (12a0943d), alone on the card and without that setting, 256^3 with
+8 GB: U-Net 8.8 s / 5070 MiB, WCRR 25.5 s / 6479, DRUNet 75.1 s / 6011 (what CUDA itself
+holds, 318, what is there before the step and its peak). At least 20 % stays free in all
+three.
+
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
