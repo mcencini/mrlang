@@ -125,7 +125,33 @@ MRLANG_DEVICE void grid_trip(const Grid& a, const cplx* table, const cplx* along
 
 			/* One voxel a thread, as on the way back.  A40, 192^3, 8 coils, maps made
 			 * where they are used: all V in the registers took 2.4 ms longer. */
-			for (unsigned k = tid; k < N * lines; k += nthreads) {
+			bool done = false;
+
+			if constexpr (makes_maps<Op>::value) {
+
+				done = op.maps().shared(n);
+
+				for (unsigned k = tid; done && (k < n / 8 * lines); k += nthreads) {
+
+					const unsigned c = k % lines, i = k / lines, x = across + c % T;
+					const unsigned y = a.voxel(1, part + other * (c / T));
+					const bool some = (y < a.n[1]) && (x < wide);
+					cplx map[8];
+
+					if (some)
+						op.maps().eight(i, y, x, map);
+
+					MRLANG_UNROLL
+					for (unsigned j = 0; j < 8; j++) {
+
+						const unsigned z = i + j * (n / 8);
+
+						tile[(size_t)a.lies(0, z) * Q + c] = some ? op.load(((size_t)z * a.n[1] + y) * a.n[2] + x, z, y, x, map[j]) : czero();
+					}
+				}
+			}
+
+			for (unsigned k = tid; !done && (k < N * lines); k += nthreads) {
 
 				const unsigned c = k % lines, e = k / lines;
 				cplx v = czero();
@@ -226,8 +252,33 @@ MRLANG_DEVICE void grid_trip(const Grid& a, const cplx* table, const cplx* along
 			MRLANG_SYNC();
 
 			double sum = 0.;
+			bool done = false;
 
-			for (unsigned k = tid; k < N * V; k += nthreads) {
+			if constexpr (makes_maps<Op>::value) {
+
+				done = op.maps().shared(n);
+
+				for (unsigned k = tid; done && (k < n / 8 * V); k += nthreads) {
+
+					const unsigned m = k / (n / 8), i = k % (n / 8), y = a.voxel(1, part + other * m);
+					cplx map[8];
+
+					if ((y >= a.n[1]) || (across >= wide))
+						continue;
+
+					op.maps().eight(across, y, i, map);
+
+					MRLANG_UNROLL
+					for (unsigned j = 0; j < 8; j++) {
+
+						const unsigned x = i + j * (n / 8);
+
+						sum += op.store(((size_t)across * a.n[1] + y) * a.n[2] + x, tile[(size_t)a.lies(2, x) * Q + m], across, y, x, map[j]);
+					}
+				}
+			}
+
+			for (unsigned k = tid; !done && (k < N * V); k += nthreads) {
 
 				const unsigned m = k / N, e = k % N;
 

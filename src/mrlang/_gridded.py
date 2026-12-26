@@ -250,8 +250,10 @@ def once(
     spatial, count = points.given[1], points.count
     fine, kernel = points.grid()
     lines = correction([k.to(points.device) for k in kernel], spatial, fine, scale)
-    if weights is not None:
-        weights = weights.resolve_conj().reshape(-1)
+    if weights is None:
+        weights = torch.ones(1, dtype=torch.complex64, device=points.device)
+        weights = weights.expand(count)
+    weights = weights.resolve_conj().reshape(-1)
     whole = transform((coils,), spatial, fine, lines, count, weights)
     if maps is not None:
         whole.append(Coils(maps, spatial))
