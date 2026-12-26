@@ -755,6 +755,8 @@ def catalog() -> list[mr.LinearOperator]:
     for matrix in (None, r, c):
         for storage in (None, torch.bfloat16):
             ops.append(_columned((2, 2, 2), storage, matrix))
+        if matrix is None:
+            ops.append(_columned((2, 2, 2), rounded=True))
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
@@ -789,7 +791,7 @@ def _folded_kernels() -> list[mr.LinearOperator]:
 
 
 def _columned(
-    shape, storage=None, matrix=None, kernels=False, scaled=False
+    shape, storage=None, matrix=None, kernels=False, scaled=False, rounded=False
 ) -> mr.LinearOperator:
     """A normal operator whose pattern is alike along the readout, without its
     transform there (runtime/cuda/lines/columns.cuh).  ``matrix``, what makes it:
@@ -803,6 +805,7 @@ def _columned(
         C = Made(CoilKernels(c(2, *shape), (*lead, *shape)))
     else:
         C = mr.Coils(c(2, *ones, *shape), (*lead, *shape), storage=storage)
+        C = C.rounded() if rounded else C
     F = mr.FFT(C.oshape, axes=(len(lead) + 1, len(lead) + 2), centred=False)
     if matrix is None:
         K = _Lines(r(*shape[:2], 1), C.oshape)

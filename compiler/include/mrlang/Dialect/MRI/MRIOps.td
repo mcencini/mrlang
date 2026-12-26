@@ -59,8 +59,12 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
     With `pairs`, complex weights are stored in a real type as (re, im) along
     a trailing dimension of size two, which is how complex weights are kept
     in a narrow type that has no complex form of its own.
+
+    With `rounded` a kernel may round complex weights to 32 bits a number
+    where it copies them anyway (runtime/cuda/lines/columns.cuh): 2e-4 of the
+    product, for less memory traffic.
   }];
-  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs);
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;

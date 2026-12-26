@@ -370,6 +370,53 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     return made
 
 
+def rounded(normal, priors, device):
+    """``normal`` for a solve with ``priors``: on a card, the product that ``columns``
+    makes of it may round the coil maps to 32 bits a number for the few places at
+    hand, where turning them is most of its time (runtime/cuda/lines/columns.cuh).
+
+    Only where a prior settles what the samples leave open.  Against exact maps, on
+    a processor (48^3, 8 coils, 40 % of the lines), FISTA with wavelets and ADMM with
+    total variation end 3e-4 and 6e-4 apart after 40 steps and after 100; plain
+    conjugate gradients drift, 8e-4 after 5 steps, 4e-3 after 20, 1e-2 after 40.
+    A solver that records a gradient does not ask: ADMM's was 7 % off on an A40."""
+    from . import priors as P  # made on top of the solvers
+
+    device = torch.device(device)
+    if device.type != "cuda" or not isinstance(normal, LinearOperator):
+        return normal
+    if not any(_settles(p, P) for p in priors):
+        return normal
+    key = "rounded", device
+    if key not in normal._kept:
+        normal._kept[key] = _with_rounded_maps(
+            _lattice.stand_in(normal, device), device
+        )
+    return normal._kept[key] or normal
+
+
+def _settles(prior, P) -> bool:
+    weight = getattr(prior, "weight", 1.0)
+    return type(prior) is not P.NonNegative and not (
+        isinstance(weight, int | float) and weight == 0
+    )
+
+
+def _with_rounded_maps(made, device) -> LinearOperator | None:
+    factors = made._factors()
+    if len(factors) != 5 or type(factors[2]) is not _Lines:
+        return None
+    C = factors[-1]
+    if type(C) is not Coils or C.pairs or C._asked or not C.weights.is_complex():
+        return None
+    C, F = C.rounded(), factors[-2]
+    new = C.H @ F.H @ factors[2] @ F @ C
+    if not _runtime.line_kernel(new, device):
+        return None
+    new._in_lines = new._whole = True  # as ``made``
+    return new
+
+
 def outermost(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along the image's first axis, without
     its transform there: the places lie one behind the other already, so on a card

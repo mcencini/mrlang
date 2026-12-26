@@ -190,3 +190,32 @@ def test_left_alone_where_blocks_would_wait(tmp_path):
     assert together == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize(
+    "kept, scale",
+    [("rounded", 1), ("rounded", 1e-12), ("rounded", 1e9), ("given", 1), ("half", 1)],
+)
+def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path):
+    """The maps of a few places are packed into 32 bits a number, whatever their
+    size, where the solver allows that (columns.cuh)."""
+    g = torch.Generator().manual_seed(7)
+    shape, coils = (16, 24, 40), 3
+    maps = scale * complexes(coils, *shape, generator=g)
+    maps[:, 3:5] = 0  # outside the object
+    half = torch.bfloat16 if kept == "half" else None
+    C = mr.Coils(maps, shape, storage=half)
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    K = _Lines((torch.rand(*shape[:2], 1, generator=g) < 0.4).float(), C.oshape)
+    R = C.rounded() if kept == "rounded" else C
+    op = R.H @ F.H @ K @ F @ R
+    x = complexes(*shape, generator=g)
+    y, together = ran(op, x, tmp_path)
+    assert together > 0
+    want = (C.H @ F.H @ K @ F @ C)(x) / scale**2
+    y /= scale**2
+    off = (y - want).norm() / want.norm()
+    assert 2e-5 < off < 4e-4 if kept == "rounded" else off < 2e-6
+    assert (y[3:5] == 0).all()
+    # Rounded alike there and back: solvers and implicit gradients need that.
+    assert abs(torch.vdot(x.ravel(), y.ravel()).imag) < 1e-6 * x.norm() * y.norm()

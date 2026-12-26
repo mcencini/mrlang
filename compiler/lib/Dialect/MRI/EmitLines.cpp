@@ -1024,7 +1024,8 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   os << ";\n\tf.adds = keeps();\n\n";
   emitAble(os, true, true);
   if (made.empty()) {
-    os << "\treturn columned(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
+    const bool rounded = cast<MultiplyOp>(factors[0].op).getRounded();
+    os << "\treturn columned" << (rounded ? "<true>" : "") << "(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
     start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
     os << ", (size_t)t" << maps.arg << "_0 });\n}\n";
     return true;
