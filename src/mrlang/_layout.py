@@ -21,12 +21,14 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import weakref
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
 from . import _apply, _coils, _cost, _lattice, _runtime, _stream
+from ._autograd import live
 from ._field import Strained
 from ._linop import (
     FFT,
@@ -491,7 +493,25 @@ def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
     return (at,) if known or _same(w, at) else ()
 
 
+#: Bytes that may stay on a card between two solves.
+SMALL = 1 << 20
+
+
 def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
+    """``_flat_now``, kept with the operator: it reads the pattern, which waits for a
+    card.  Not where a weight is learned; read again once one has been written into."""
+    factors = [_plain(f)[0] for f in normal._factors()]
+    given = [v for f in factors for v in vars(f).values() if torch.is_tensor(v)]
+    given += [f._spread.view() for f in factors if "_spread" in vars(f)]
+    if any(map(live, factors)) or any(v.is_inference() for v in given):
+        return _flat_now(normal, axes)
+    kept, key, now = normal._kept, ("flat", tuple(axes)), [v._version for v in given]
+    if key not in kept or kept[key][0] != now:
+        kept[key] = now, _flat_now(normal, axes)
+    return kept[key][1]
+
+
+def _flat_now(normal: LinearOperator, axes: Sequence[int]):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one axis, as a
     ``Flat``; None where it is not one.  The transform may be zero-filled along
@@ -579,6 +599,36 @@ class Flat:
         self.coils, self.count = coils, self.image[1] if self.lead else 1
         self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
         self._crossing: _Crossing | None = None
+        self._few: dict = {}
+
+    def lent(self, to, places: int, device) -> tuple:
+        """An array for the maps of so many places, what is alike at all of them and
+        the operator between them (``around``), for as long as ``to`` lives.  The
+        operator waits for the next solve, with its kernels and plans; the memory of the
+        maps does not.  Those plans have addresses in them, so they serve again where
+        the maps come to lie where they were, as an allocator that is asked for the same
+        arrays in the same order nearly always has it."""
+        key = places, str(device)
+        at, found = self._few.pop(key, (0, None))  # nobody else's meanwhile
+        if found is not None:
+            maps, between, _ = found
+            maps.untyped_storage().resize_(maps.numel() * maps.element_size())
+            if maps.data_ptr() != at:
+                found = maps, between, self.around(maps, between)
+        else:
+            maps, between = self.room(places, device), self.between.to(device)
+            found = maps, between, self.around(maps, between)
+        weakref.finalize(to, self._back, key, found).atexit = False
+        return found
+
+    def _back(self, key, found) -> None:
+        maps, between, _ = found
+        at = maps.data_ptr()
+        maps.untyped_storage().resize_(0)
+        self._crossing = None  # it has page-locked memory
+        # A large copy on the card is not to stay there.
+        small = between.numel() * between.element_size() <= SMALL
+        self._few = {key: (at, found)} if between is self.between or small else {}
 
     def room(self, places: int, device) -> torch.Tensor:
         """An array for the maps of so many places."""
