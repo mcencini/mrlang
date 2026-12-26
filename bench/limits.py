@@ -34,7 +34,7 @@ import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "tools"))
 import cost_cases  # noqa: E402
-from mrlang import _choices, _counts, _runtime  # noqa: E402
+from mrlang import _choices, _counts, _layout, _runtime  # noqa: E402
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling  # noqa: E402
 
 A40 = _choices.MACHINES["NVIDIA A40"]
@@ -47,6 +47,10 @@ CACHE = 3.2e12
 PROCESSORS = 84  # of an A40
 #: The round (bench/rounds) whose times the table has.
 ROUND = "12a0943"
+#: Cases without a row there, by the same names (regular-undersampling.md).
+TIMED = {
+    "adjoint-lines-4x240x240-c12": dict(ms=0.18, peak_mib=376, held_mib=0, commit="")
+}
 COMPLEX = 8
 MIB = 2**20
 #: Masks, functions and matrices.
@@ -65,7 +69,7 @@ def newest() -> dict[str, dict]:
 class Case:
     name: str
     op: object  # the normal operator, or None
-    took: float  # ms
+    took: float | None  # ms, None if it was never timed
     peak: float | str  # MiB beside the data
     least_memory: float | None  # MiB, counted in the same way
     source: str
@@ -77,6 +81,7 @@ class Case:
     # Its name in the benchmark of every merge (bench/cases.py), whose time and memory
     # (`ROUND`; a call's + what the operator keeps) take the place of those above.
     round: str = ""
+    made: bool = False  # maps are made from their k-space kernels on the way, not read
 
     def __post_init__(self):
         now = newest().get(self.round)
@@ -88,7 +93,9 @@ class Case:
         """Its bytes at full speed, or its arithmetic where that takes longer."""
         if self.op is None:
             return self.vectors * self.image * MIB / A40.memory * 1e3
-        one = least(self.op)[0]
+        one, trips, _ = least(self.op)
+        if self.made:
+            one -= bytes_of(self.op, Coils) * (1 if trips == 1 else 2)
         total = one + self.vectors * COMPLEX * math.prod(self.op.ishape)
         cached = max(0.0, today(self.op, "lines") - one)
         moves = total / A40.memory + cached / CACHE
@@ -154,6 +161,15 @@ def lines_of_a_volume(n, coils):
     return cost_cases._around(first, [Diagonal(of(n[1:], torch.float32), shape)])
 
 
+def shuffled_lines(n, coils, rank):
+    """The same with a temporal basis: a small matrix at every point of the plane."""
+    shape = (coils, rank, *n)
+    maps = cost_cases._of((coils, 1, *n))
+    matrix = cost_cases._of((rank * (rank + 1) // 2, *n[:2], 1), torch.float32)
+    first = [Coils(maps, shape[1:]), FFT(shape, axes=(2, 3), centred=False)]
+    return cost_cases._around(first, [_layout._LineMix(matrix, shape)])
+
+
 def toeplitz(n, coils, rank=1):
     long = tuple(_runtime.line_length(2 * k - 1) for k in n)
     return cost_cases.convolution(coils, rank, n, long, 0, torch.bfloat16)
@@ -165,6 +181,8 @@ def cases() -> list[Case]:
     lines, smaller = lines_of_a_volume(n256, 8), lines_of_a_volume(n192, 8)
     radial, less, four = toeplitz(n256, 4), toeplitz(n192, 4), toeplitz(n192, 4, 4)
     regular = record("regular", epi, 12, every=(4, 2), pf=0.75, variant="short")
+    basis, grid = shuffled_lines(n192, 8, 4), record("igrog", n256, 6, rank=4)
+    six, large = toeplitz(n192, 6, 4), toeplitz(n256, 4, 4)
     volume, small = (COMPLEX * math.prod(n) / MIB for n in (n256, n192))
     log, road, solve = "bench/timings.jsonl ", "compiler-roadmap.md", "solvers.md"
     run = "ca4b9fe0, limits.md"
@@ -203,6 +221,23 @@ def cases() -> list[Case]:
              None, 5.1, 0, 0, solve + " (PR 117)", vectors=2, image=4 * volume),
         Case("low rank step, all blocks of 8^3, 4 x 256^3",
              None, 36.0, 154, 0, solve + " (PR 117)", vectors=2, image=4 * volume),
+        Case("CG iteration, EPI 32x432x496, 4 x 2, 12 coils",
+             regular, 5.8, 314, None, run, vectors=6,
+             round="cg-epi-32x432x496-c12"),
+        # Blocks of 8 places with all coefficients, 9 MiB, leave the cache: the image
+        # waits once more between the product and the prior.
+        Case("FISTA iteration, low rank, lines, rank 4, 192^3, 8 coils as kernels",
+             basis, 35.3, 656, 8 * small, solve, vectors=4, made=True,
+             round="fista-llr-lines-192x192x192-c8-r4-k24"),
+        Case("CG iteration, radial, rank 4, 192^3, 6 coils as kernels, in 1 GiB",
+             six, 169.7, 594, None, solve, vectors=6, made=True,
+             round="cg-radial-192x192x192-c6-r4-k24-in1G"),
+        Case("ADMM iteration, low rank, 6 CG steps, iGROG, rank 4, 256^3, 6 coils "
+             "as kernels", grid, 720, 5776, None, "161d093, whole card", "callbacks",
+             times=6, vectors=6.7, made=True),
+        Case("FISTA iteration, wavelets, radial, rank 4, 256^3, 4 coils",
+             large, None, "", None, "not timed", vectors=4),
+        *shots(),
         *signal_models(),
     ]  # fmt: skip
 
@@ -210,6 +245,31 @@ def cases() -> list[Case]:
 #: Curves that hold exp(-t R) and t exp(-t R) at the 40 times of the T1 fit for every R
 #: from 0 up, within 8.5e-4: less than its gridding is off.
 CURVES = 7
+
+
+def shots() -> list[Case]:
+    """`A.N` with a pose for each of 3 shots, coils at rest, 32 x 432 x 496, 12 coils,
+    by hand.
+
+    The least: a turn is one of planes, (z, y), then (y, x), then (z, y) again, and
+    planes stay in the cache.  The last of them, the coils, the transforms along the
+    phase encodes and the way back to there are one trip.  That makes five trips a
+    shot, with one reading of the image and one writing of the answer for all shots, and
+    the maps read once.  Each coil's planes wait four times in the cache."""
+    image, coils, count = COMPLEX * 32 * 432 * 496, 12, 3
+    slow = image * (coils + 2 + count * 8)
+    cached = image * coils * count * 4
+    needed = (slow + cached * A40.memory / CACHE) / MIB
+
+    def case(lines, took, peak, source) -> Case:
+        name = f"A.N, 3 shots with a pose each, {lines} lines, 32x432x496, 12 coils"
+        beside = dict(vectors=1, image=needed)
+        return Case(f"{name} (by hand)", None, took, peak, None, source, **beside)
+
+    return [
+        case("regular", 24.0, 131, "motion.md"),
+        case("random", 53.0, 157, "motion.md (PR 117)"),
+    ]
 
 
 def signal_models() -> list[Case]:
@@ -284,6 +344,11 @@ def by_bytes() -> dict[str, float]:
     # iGROG with coils as kernels: the maps are made on the way, not read.
     grid = Case("", record("igrog", (256,) * 3, 6, rank=4), 0, 0, None, "")
 
+    # Lines of 4 slices excited together to their images, every third line, 7/8:
+    # the lines, the maps, the images.
+    lines, slices = 12 * 70 * 240 * COMPLEX, 4 * 240 * 240 * COMPLEX
+    together = lines + (12 + 1) * slices
+
     speed = 1e3 / A40.memory
     maps = 2 * bytes_of(grid.op, Coils) * speed
     return {
@@ -291,6 +356,7 @@ def by_bytes() -> dict[str, float]:
         "normal-wave-64x256x256-c8": wave * speed,
         "ramp-epi-32x432x496-c12": ramp * speed,
         "normal-igrog-256x256x256-c6-r4-k24": grid.least_ms() - maps,
+        "adjoint-lines-4x240x240-c12": together * speed,
     }
 
 
@@ -302,7 +368,11 @@ def write():
         for c in cases()
         if c.round
     ]
-    rows += [{"case": k, "least_ms": round(v, 2)} for k, v in by_bytes().items()]
+    rows += [
+        {"case": k, "least_ms": round(v, 2)}
+        for k, v in by_bytes().items()
+        if k not in TIMED
+    ]
     text = "".join(json.dumps(r) + "\n" for r in rows)
     pathlib.Path(__file__).with_suffix(".jsonl").write_text(text)
 
@@ -334,16 +404,16 @@ def main():
             trips,
             "" if now is None else f"{now * ms:.1f}", c.took or "",
             f"{c.took / low:.1f}" if c.took else "",
-            "" if now is None else f"{c.took / (now * ms):.2f}", c.peak,
+            f"{c.took / (now * ms):.2f}" if now and c.took else "", c.peak,
             "" if c.least_memory is None else f"{c.least_memory:.0f}", c.source,
         ))  # fmt: skip
     for name, low in by_bytes().items():
-        now = newest()[name]
+        now = newest().get(name) or TIMED[name]
         rows.append((
             name, f"{low:.1f}", "", "", "", round(now["ms"], 1),
             f"{now['ms'] / low:.1f}", "",
             f"{now['peak_mib']:.0f} + {now['held_mib']:.0f}", "",
-            f"round {now['commit']}",
+            f"round {now['commit']}" if now["commit"] else "whole card",
         ))  # fmt: skip
     if a.markdown:
         print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))

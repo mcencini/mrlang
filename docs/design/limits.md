@@ -36,10 +36,18 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils | 10.1 | 30.3 | 54.7 | 5.4 | 1.80 | 344 + 266 | 256 |
 | FISTA iteration, wavelets in the plane, Cartesian lines, 256^3, 8 coils | 4.6 | 4.9 | 17.2 | 3.7 | 3.5 | 402 + 128 | 128 |
 | ADMM iteration, total variation, 10 CG steps, 192^3, 8 coils | 24.5 | 25.4 | 51.6 | 2.1 | 2.0 | 298 + 54 | 297 |
+| CG iteration, EPI 32 x 432 x 496, 4 x 2, 12 coils | 2.4 | 4.5 | 5.8 | 2.4 | 1.30 | 314 + 108 | |
+| FISTA iteration, low rank, Cartesian lines, rank 4, 192^3, 8 coils as kernels of 24 | 7.1 | 29.5 | 35.3 | 5.0 | 1.20 | 656 + 282 | 432 |
+| CG iteration, radial, rank 4, 192^3, 6 coils as kernels, in a budget of 1 GiB | 35.1 | 83.6 | 169.7 | 4.8 | 2.03 | 594 + 279 | |
 | *Older times:* `A.N`, radial, 192^3, 4 coils | 5.9 | 12.3 | 16.0 | 2.7 | 1.30 | 502 | 162 |
 | Wavelet FISTA step without an encoding, 4 x 256^3 | 3.9 | | 16.0 | 4.1 | | 1604 | 1024 |
 | Low-rank step, one grid of 8^3, 4 x 256^3 | 1.9 | | 5.1 | 2.6 | | 0 | 0 |
 | Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 21.7 | 11 | | 154 | 0 |
+| ADMM iteration, low rank, 6 CG steps, iGROG, rank 4, 256^3, 6 coils as kernels (24 December) | 243 | 535 | 720 | 3.0 | 1.35 | 5776 on the card | |
+| FISTA iteration, wavelets, radial, rank 4, 256^3, 4 coils | 59 | 132 | not timed | | | | |
+| `A.N`, 3 shots with a pose each, regular lines, 32 x 432 x 496, 12 coils (by hand) | 6.2 | | 24.0 | 3.8 | | 131 | |
+| The same, lines at random (by hand) | 6.2 | | 53 | 8.5 | | 157 | |
+| Lines to images, 4 x 240 x 240 excited together, every third line, 12 coils (by hand) | 0.05 | | 0.18 | 3.9 | | 376 on the card | |
 | `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (by hand) | 161 | 570 | 1130 | 7.0 | 1.98 | 922 | |
 | The same through 7 transforms a coil (by hand) | 28 | 100 | 434 | 15 | 4.35 | 908 | |
 | Its Newton step, 5 products and the right-hand side (by hand) | 965 | 3420 | 6800 | 7.0 | 1.99 | 922 | |
@@ -51,7 +59,14 @@ Against the table of 2025-12-25 CG on Cartesian lines went from 25.1 to 15.2 ms,
 and ADMM from 109 to 51.6: their planes stay in the cache now. The passes of these three leave out that the
 volume is turned so that its readout comes first, which is most of what they take beyond that.
 
-Two cases can only be estimated:
+Four cases can only be estimated:
+
+- **Wavelets off the grid**, 256^3, rank 4: the product took 66.1 ms at 192^3, which is 157 at 256^3 by the
+  number of voxels, and the wavelet's step 16. So about 170 ms, 2.9 times the least, all of it the trips of the radial product.
+- **NLINV in 3-D** was never timed by itself on the card (images of 2-D slices took 0.3 s). It works on a grid of
+  24^3 whatever the image is, and all its coils fit the cache nearly whole. A simulated head of 64^3 with 8 coils took about
+  150 products, 1.4 s on four cores. The gap may be large, as such small launches never fill a card, but it is a second
+  or less of a reconstruction that takes many.
 
 - **The Bloch fit**, 192^3, six Newton steps with `mr.Voxelwise`: 160 s, 5067 MiB. At 1.3 s a
   product that is about 120 products, so at least some 25 s. The number of products was not
@@ -122,7 +137,15 @@ Two cases can only be estimated:
    The fit begins on 48^3 and 96^3, where a convolution is taken, as its functions are small there; at 192^3
    they would hold 4 GB. The differences come from that convolution's rounding, not from the interpolation.
 
-5. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
+5. **Cartesian lines with a basis (T2 shuffling): 5 times.** The planes that stay in the cache (1.) are for one
+   image only. With four coefficients every coil's volumes still go to the slow memory and back twice (`columned` in
+   `columns.cuh`): 544 bytes for each voxel and coefficient, where image and answer are 16. A plane of one coil
+   with its four coefficients has 1.1 MiB at 192^2, so two of them would fit.
+6. **A pose for every shot: 4 times, 8 with lines at random.** Its turns, its coils and its transforms are launches of
+   their own. The least here has them share five trips a shot.
+7. **Series of slices excited together**: 0.18 ms a frame for 0.05, but a frame's lines (1.5 MiB) take as long to reach the
+   card, about 0.1 ms, and longer from a disk.
+8. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
    37.8 with the sums over blocks in passes of their own (`solvers.md`). The matrices are eight
    times the image and go to the card's memory and back once more, so the limit is not within reach.
 

@@ -6,6 +6,9 @@
 {"case": "cg-stack-128x256x256-c6-r4", "least_ms": 10.06, "least_mib": 256}
 {"case": "fista-wavelet-lines-256x256x256-c8", "least_ms": 4.63, "least_mib": 128}
 {"case": "admm-tv-lines-192x192x192-c8", "least_ms": 24.46, "least_mib": 297}
+{"case": "cg-epi-32x432x496-c12", "least_ms": 2.42}
+{"case": "fista-llr-lines-192x192x192-c8-r4-k24", "least_ms": 7.13, "least_mib": 432}
+{"case": "cg-radial-192x192x192-c6-r4-k24-in1G", "least_ms": 35.11}
 {"case": "normal-cine-20x384x384-c8", "least_ms": 0.15}
 {"case": "normal-wave-64x256x256-c8", "least_ms": 7.19}
 {"case": "ramp-epi-32x432x496-c12", "least_ms": 0.33}
