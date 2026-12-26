@@ -372,24 +372,6 @@ MRLANG_DEVICE cplx* staged(cplx* smem, const cplx* table, Length l, unsigned tid
 	return smem + Roots::place(P - 1) + 1;
 }
 
-/* How a tile of T lines lies in the shared memory of `shared_of` (`Row`).  Lines
- * along an outer axis are visited across, all T at one place and then the next;
- * sixteen of them are spread as they are. */
-MRLANG_DEVICE Row row_across(unsigned T)
-{
-	return Row(T, (T < 16) ? ((T > 1) ? T / 2 : 1) : 0);
-}
-
-/* Those along the innermost axis are visited along, by all threads of a warp in one
- * line.  Behind them T values more have room (`inner_block`). */
-MRLANG_DEVICE Row row_along(unsigned P, unsigned T)
-{
-	if (T >= 16)
-		return Row(T + 1);
-
-	return Row(T, ((P - 1) / 16 + (P - 1) / 8 * 3 + T <= P) ? 3 : 0);
-}
-
 /* A load or a store that is handed where the pass is -- the place along
  * its line, its row and its column -- where the compiler wrote one, so
  * that a weight along one axis is found without dividing the place. */
