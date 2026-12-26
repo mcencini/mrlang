@@ -2330,6 +2330,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "} // namespace\n\n";
       for (const auto &[pass, op] : passes)
         os << "MRLANG_KINDS(" << pass << ", " << op << ")\n";
+      if (cube)
+        os << "MRLANG_CUBES(" << space << "::In, " << space << "::Mid, " << space << "::Out)\n";
       os << "\nnamespace " << space << " MRLANG_LOCAL {\n\n";
     };
     const std::string within = space + "::";
@@ -2484,7 +2486,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (cached)
       os << "#ifdef MRLANG_LINES_MANY\nMRLANG_PLANES_OF(" << within << "Many" << (rows ? ", ROWS" : ", LINES")
          << ")\n#endif\n\n";
-    os << "/* parts: " << (cached ? rows ? 7 : 10 : 4) << " */\n" << first;
+    os << "/* parts: " << (cached ? rows ? 7 : 10 : cube ? 9 : 4) << " */\n" << first;
     if (called)
       os << "#ifdef MRLANG_LINES_LTO\nMRLANG_LINES_CALLED(" << name << "_ns::Calls)\n#else\n\n";
 
