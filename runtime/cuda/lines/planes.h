@@ -77,6 +77,7 @@ struct Laid {
   size_t room = 0;     // bytes of shared memory
   size_t slices = 0;   // on the card at a time
   size_t rounds = 0;   // until all slices had their turn
+  bool kept = false;   // room for a coil's maps of a block's columns beside the sum
   bool pairs = false;  // two blocks share a processor
   double each = 0;     // a block's steps x points for one coil
 
@@ -87,6 +88,9 @@ struct Laid {
 constexpr size_t table(size_t P) { return P - 1 + (P - 1) / 16 + 1; }
 
 /// The blocks of a slice with T columns each.
+/// Bytes of a coil's maps at a block's columns.
+constexpr size_t maps(const Slices &s, size_t T) { return 8 * s.n0 * T; }
+
 inline Laid laid(const Slices &s, size_t T) {
   Laid a;
   a.T0 = unsigned(T);
@@ -154,6 +158,7 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
     if (idle * s.items * a.K < (idle - 1) * a.rounds * most)
       return {};
     a.pairs = a.slices * a.K > processors;
+    a.kept = held(a.room + maps(s, T)) >= (a.pairs ? TOGETHER : 1);
     return a;
   };
   for (const size_t T : COLUMNS)
