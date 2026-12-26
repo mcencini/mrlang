@@ -291,6 +291,69 @@ inline bool launches_together(void)
 	return false;
 }
 
+/* The launch of one of the kernels above, a function of its own for the parts of a unit. */
+template <class Many, class L, unsigned FIXED>
+bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, const Many& m, const Many& ends, cudaStream_t stream)
+{
+	const auto kernel = plane_kernel<Many, L, FIXED>;
+
+	const auto way = mrlang::planes::best(slices, processors(), [&](size_t room) {
+
+		int each = 0;
+
+		/* More than 48 KiB a block has to be asked for. */
+		if (   (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room))
+		    || (cudaSuccess != cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, MRLANG_PLANE_THREADS, room))) {
+
+			cudaGetLastError();
+			return 0;
+		}
+
+		return each;
+	});
+
+	if (!way)
+		return false;
+
+	a.K = way.K;
+	a.T0 = way.T0;
+	a.T1 = way.T1;
+	a.turns = way.turns;
+	a.room = (unsigned)way.tile;
+
+	a.kept = keeps<Many>(0) ? (unsigned)way.kept : 0;
+
+	/* So many eighths of the rows at most, for comparisons. */
+	if (const char* most = getenv("MRLANG_PLANES_KEPT"))
+		a.kept = std::min(a.kept, (unsigned)atoi(most) * a.n0 / 8);
+
+	const size_t room = way.room + mrlang::planes::maps(a.kept, way.T0);
+
+	if (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room)) {
+
+		cudaGetLastError();
+		return false;
+	}
+
+	const size_t held = sizeof(cplx) * one.P * a.n1 * a.count * way.slices;
+	unsigned char* work = (unsigned char*)scratch(0, held + 128 * way.slices);
+
+	if (nullptr == work)
+		return false;
+
+	a.work = (cplx*)work;
+	a.met = (unsigned*)(work + held);
+
+	if (cudaSuccess != cudaMemsetAsync(a.met, 0, 128 * way.slices, stream))
+		return false;
+
+	if (cudaSuccess == launched_together(kernel, (unsigned)way.slices * a.K, room, stream, a, one, two, m, ends))
+		return true;
+
+	cudaGetLastError();
+	return false;
+}
+
 /* Whether the slices went this way; 0: they do not fit or need not, and nothing was
  * done.  `m`: the runs from the first coil on, `ends` those of the last alone. */
 template <class Many>
@@ -318,81 +381,17 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 
 	const mrlang::planes::Slices slices{ n0, n1, l0.P, l1.P, count, items };
 
-	auto launch = [&](auto one, auto two, auto fixed) {
-
-		using L = decltype(one);
-		const auto kernel = plane_kernel<Many, L, decltype(fixed)::value>;
-
-		const auto way = mrlang::planes::best(slices, processors(), [&](size_t room) {
-
-			int each = 0;
-
-			/* More than 48 KiB a block has to be asked for. */
-			if (   (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room))
-			    || (cudaSuccess != cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, MRLANG_PLANE_THREADS, room))) {
-
-				cudaGetLastError();
-				return 0;
-			}
-
-			return each;
-		});
-
-		if (!way)
-			return false;
-
-		a.K = way.K;
-		a.T0 = way.T0;
-		a.T1 = way.T1;
-		a.turns = way.turns;
-		a.room = (unsigned)way.tile;
-
-		a.kept = keeps<Many>(0) ? (unsigned)way.kept : 0;
-
-		/* So many eighths of the rows at most, for comparisons. */
-		if (const char* most = getenv("MRLANG_PLANES_KEPT"))
-			a.kept = std::min(a.kept, (unsigned)atoi(most) * a.n0 / 8);
-
-		const size_t room = way.room + mrlang::planes::maps(a.kept, way.T0);
-
-		if (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room)) {
-
-			cudaGetLastError();
-			return false;
-		}
-
-		const size_t held = sizeof(cplx) * l0.P * n1 * count * way.slices;
-		unsigned char* work = (unsigned char*)scratch(0, held + 128 * way.slices);
-
-		if (nullptr == work)
-			return false;
-
-		a.work = (cplx*)work;
-		a.met = (unsigned*)(work + held);
-
-		if (cudaSuccess != cudaMemsetAsync(a.met, 0, 128 * way.slices, stream))
-			return false;
-
-		if (cudaSuccess == launched_together(kernel, (unsigned)way.slices * a.K, room, stream, a, one, two, m, ends))
-			return true;
-
-		cudaGetLastError();
-		return false;
-	};
-
 	before_middle(stream);
 
 	const auto general = [&](void) {
 
-		const std::integral_constant<unsigned, 0> any;
-
 		if (is_light(l0) && is_light(l1))
-			return launch(Light{ l0 }, Light{ l1 }, any);
+			return plane_launch<Many, Light, 0>(a, slices, { l0 }, { l1 }, m, ends, stream);
 
 		if (is_wide(l0) && is_wide(l1))
-			return launch(Wide{ l0 }, Wide{ l1 }, any);
+			return plane_launch<Many, Wide, 0>(a, slices, { l0 }, { l1 }, m, ends, stream);
 
-		return launch(Heavy{ l0 }, Heavy{ l1 }, any);
+		return plane_launch<Many, Heavy, 0>(a, slices, { l0 }, { l1 }, m, ends, stream);
 	};
 
 	bool gone = false;
@@ -400,7 +399,7 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 	if constexpr (!Many::rows) {
 
 		switch (((l0.P == l1.P) && !l0.bare) ? l0.P : 0) {
-#define MRLANG_PLANE_CASE(N) case N: gone = launch(Light{ l0 }, Light{ l1 }, std::integral_constant<unsigned, N>()); break;
+#define MRLANG_PLANE_CASE(N) case N: gone = plane_launch<Many, Light, N>(a, slices, { l0 }, { l1 }, m, ends, stream); break;
 		MRLANG_PLANE_LENGTHS(MRLANG_PLANE_CASE)
 #undef MRLANG_PLANE_CASE
 		default: gone = general();
@@ -418,5 +417,32 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 }
 
 } // namespace mrlang_lines
+
+/* The parts of a unit whose runs are `MANY` (MRLANG_FIRST, lines.cuh): part 0 says that the
+ * launches are elsewhere, each other part holds one, with its kernel.  LINES or ROWS: with
+ * or without the lengths that the compiler knows.  tools/build_lines.py counts them. */
+#define MRLANG_PLANE_LAUNCH(MANY, L, N) template bool mrlang_lines::plane_launch<MANY, mrlang_lines::L, N>(mrlang_lines::Planes, const mrlang::planes::Slices&, mrlang_lines::L, mrlang_lines::L, const MANY&, const MANY&, cudaStream_t);
+
+#ifndef MRLANG_PART
+#define MRLANG_PLANES_OF(MANY, KIND)
+#elif 0 == MRLANG_PART
+#define MRLANG_PLANES_OF_ROWS(MANY) extern MRLANG_PLANE_LAUNCH(MANY, Light, 0) extern MRLANG_PLANE_LAUNCH(MANY, Wide, 0) extern MRLANG_PLANE_LAUNCH(MANY, Heavy, 0)
+#define MRLANG_PLANES_OF_LINES(MANY) MRLANG_PLANES_OF_ROWS(MANY) extern MRLANG_PLANE_LAUNCH(MANY, Light, 128) extern MRLANG_PLANE_LAUNCH(MANY, Light, 320) extern MRLANG_PLANE_LAUNCH(MANY, Light, 384)
+#define MRLANG_PLANES_OF(MANY, KIND) MRLANG_PLANES_OF_##KIND(MANY)
+#elif 4 == MRLANG_PART
+#define MRLANG_PLANES_OF(MANY, KIND) MRLANG_PLANE_LAUNCH(MANY, Light, 0)
+#elif 5 == MRLANG_PART
+#define MRLANG_PLANES_OF(MANY, KIND) MRLANG_PLANE_LAUNCH(MANY, Wide, 0)
+#elif 6 == MRLANG_PART
+#define MRLANG_PLANES_OF(MANY, KIND) MRLANG_PLANE_LAUNCH(MANY, Heavy, 0)
+#elif 7 == MRLANG_PART
+#define MRLANG_PLANES_OF(MANY, KIND) MRLANG_PLANE_LAUNCH(MANY, Light, 128)
+#elif 8 == MRLANG_PART
+#define MRLANG_PLANES_OF(MANY, KIND) MRLANG_PLANE_LAUNCH(MANY, Light, 320)
+#elif 9 == MRLANG_PART
+#define MRLANG_PLANES_OF(MANY, KIND) MRLANG_PLANE_LAUNCH(MANY, Light, 384)
+#else
+#define MRLANG_PLANES_OF(MANY, KIND)
+#endif
 
 #endif
