@@ -7,13 +7,26 @@
 __constant__ float TABLE[9288];
 __constant__ int TAPS[4][27];
 
-template <int O> __device__ void put(float *__restrict__ out, int64_t voxel, const float *r) {
+/// Row `row`, voxel `x`: four channels at a time lie side by side along x.
+template <int I>
+__device__ void get(const float *__restrict__ in, int64_t row, int x, int nx, float *v) {
+  if constexpr (I == 2) {
+    take<2>(in, row * nx + x, v);
+  } else {
+#pragma unroll
+    for (int q = 0; q < I / 4; q++)
+      take<4>(in, (row * (I / 4) + q) * nx + x, v + 4 * q);
+  }
+}
+
+template <int O>
+__device__ void put(float *__restrict__ out, int64_t row, int x, int nx, const float *r) {
   if constexpr (O == 2) {
-    reinterpret_cast<float2 *>(out)[voxel] = make_float2(r[0], r[1]);
+    reinterpret_cast<float2 *>(out)[row * nx + x] = make_float2(r[0], r[1]);
   } else {
 #pragma unroll
     for (int q = 0; q < O / 4; q++)
-      reinterpret_cast<float4 *>(out)[voxel * (O / 4) + q] =
+      reinterpret_cast<float4 *>(out)[(row * (O / 4) + q) * nx + x] =
           make_float4(r[4 * q], r[4 * q + 1], r[4 * q + 2], r[4 * q + 3]);
   }
 }
@@ -22,13 +35,13 @@ template <int I, int O, int T, bool FIXED, bool ROLLED>
 __global__ void k(const float *__restrict__ in, float *__restrict__ out,
                   const float4 *__restrict__ weights, int at, int turn, int nz, int ny, int nx,
                   const float *__restrict__ settings) {
-  const int64_t part = (int64_t)blockIdx.x * VOXELS + threadIdx.x, area = (int64_t)ny * nx;
+  const int64_t part = (int64_t)blockIdx.x * VOXELS + threadIdx.x;
   const int parts = (ny + T - 1) / T;
   if (part >= (int64_t)nz * nx * parts)
     return;
   const int64_t line = part / nx;
   const int x = part % nx, y = (line % parts) * T;
-  const int64_t here = (line / parts) * area + (int64_t)y * nx + x;
+  const int64_t here = (line / parts) * ny + y;
   constexpr int Q = (O + 3) / 4, P = 4 * Q;
   float sum[T][P];
 #pragma unroll
@@ -38,13 +51,13 @@ __global__ void k(const float *__restrict__ in, float *__restrict__ out,
       sum[t][o] = 0.f;
   for (int r = 0; r < 9; r++) {
     const int dz = r / 3, dx = r % 3;
-    const int64_t there = here + dz * area - nx + dx - 1;
+    const int64_t there = here + (int64_t)dz * ny - 1;
     const bool inside = x + dx >= 1 && x + dx <= nx;
     float v[T + 2][I];
 #pragma unroll
     for (int t = 0; t < T + 2; t++) {
       if (inside && y - 1 + t >= 0 && y - 1 + t < ny)
-        take<I>(in, there + t * (int64_t)nx, v[t]);
+        get<I>(in, there + t, x + dx - 1, nx, v[t]);
       else
         for (int i = 0; i < I; i++)
           v[t][i] = 0.f;
@@ -95,7 +108,7 @@ __global__ void k(const float *__restrict__ in, float *__restrict__ out,
       continue;
     if (settings)
       mrlang_networks::respond<O>(sum[t], settings);
-    put<O>(out, here + t * (int64_t)nx, sum[t]);
+    put<O>(out, here + t, x, nx, sum[t]);
   }
 }
 
@@ -107,8 +120,7 @@ __global__ void k_w(const float *__restrict__ in, const float *__restrict__ back
   constexpr int Q = O / 4, G = I < 4 ? I : 4, H = I < 4 ? 1 : I / 4;
   const int tap = threadIdx.x % 27, group = threadIdx.x / 27;
   const int dz = tap / 9 - 1, dy = tap / 3 % 3 - 1, dx = tap % 3 - 1;
-  const int64_t area = (int64_t)ny * nx, off = (dz + 1) * area + dy * nx + dx;
-  const int64_t from = count * blockIdx.x / gridDim.x, to = count * (blockIdx.x + 1) / gridDim.x;
+    const int64_t from = count * blockIdx.x / gridDim.x, to = count * (blockIdx.x + 1) / gridDim.x;
   float sum[G][O];
 #pragma unroll
   for (int g = 0; g < G; g++)
@@ -116,13 +128,15 @@ __global__ void k_w(const float *__restrict__ in, const float *__restrict__ back
     for (int o = 0; o < O; o++)
       sum[g][o] = 0.f;
   int x = from % nx, y = from / nx % ny;
+  int64_t row = from / nx;
   for (int64_t here = from; here < to; here += T) {
     float a[T][G], b[T][O];
 #pragma unroll
     for (int t = 0; t < T; t++) {
       int u = x + t, v = y;
+      int64_t w = row;
       if (u >= nx) { // T is at most a row
-        u -= nx;
+        u -= nx, w++;
         v = v + 1 == ny ? 0 : v + 1;
       }
       const bool some = here + t < to && u + dx >= 0 && u + dx < nx && v + dy >= 0 && v + dy < ny;
@@ -131,12 +145,12 @@ __global__ void k_w(const float *__restrict__ in, const float *__restrict__ back
         for (int g = 0; g < G; g++)
           a[t][g] = 0.f;
       } else if constexpr (I == 2) {
-        take<2>(in, here + t + off, a[t]);
+        take<2>(in, (w + (int64_t)(dz + 1) * ny + dy) * nx + u + dx, a[t]);
       } else {
-        take<4>(in, (here + t + off) * H + group, a[t]);
+        take<4>(in, ((w + (int64_t)(dz + 1) * ny + dy) * H + group) * nx + u + dx, a[t]);
       }
       if (here + t < to)
-        take<O>(back, here + t, b[t]);
+        get<O>(back, w, u, nx, b[t]);
       else
 #pragma unroll
         for (int o = 0; o < O; o++)
@@ -151,21 +165,21 @@ __global__ void k_w(const float *__restrict__ in, const float *__restrict__ back
           sum[g][o] = fmaf(a[t][g], b[t][o], sum[g][o]);
     x += T;
     if (x >= nx) {
-      x -= nx;
+      x -= nx, row++;
       if (++y == ny)
         y = 0;
     }
   }
-  float4 *row = reinterpret_cast<float4 *>(
+  float4 *into = reinterpret_cast<float4 *>(
       partial + ((int64_t)blockIdx.x * 27 + turn.to[tap]) * I * O + group * 4 * O);
 #pragma unroll
   for (int g = 0; g < G; g++)
 #pragma unroll
     for (int q = 0; q < Q; q++) {
-      float4 t = row[g * Q + q];
+      float4 t = into[g * Q + q];
       t.x += sum[g][4 * q], t.y += sum[g][4 * q + 1];
       t.z += sum[g][4 * q + 2], t.w += sum[g][4 * q + 3];
-      row[g * Q + q] = t;
+      into[g * Q + q] = t;
     }
 }
 

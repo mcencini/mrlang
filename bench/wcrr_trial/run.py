@@ -48,6 +48,13 @@ def apart(a, b):
     return float((a - b).norm() / b.norm())
 
 
+def rows(a):
+    """The channels as the new kernels have them, four at a time after each other."""
+    if a.shape[-1] < 8:
+        return a
+    return a.unflatten(-1, (-1, 4)).movedim(-2, 2).contiguous()
+
+
 kinds = list(itertools.product((3, 4, 5, 6, 7, 8), (1,), (0, 1)))
 print("ms; T rows a thread, c: weights in constant memory, r: rolled")
 print(
@@ -58,6 +65,7 @@ for i, (cin, cout) in enumerate(itertools.pairwise(widths)):
     at = sum(w.numel() for w in tables[0][:i])
     a = torch.randn(nz + 2, ny, nx, cin, device="cuda") * 0.05
     want, made = (torch.zeros(nz, ny, nx, cout, device="cuda") for _ in range(2))
+    c = rows(a)
     middle = settings.data_ptr() if i == 2 else None
     shape = (ctypes.c_int64 * 5)(cin, cout, nz, ny, nx)
     turn, far = 1, 0.0
@@ -65,10 +73,10 @@ for i, (cin, cout) in enumerate(itertools.pairwise(widths)):
     ends = a.data_ptr(), want.data_ptr(), w, shape, middle, None, 1.0, 0, stream
     row = [timed(lambda: old.mrlang_cuda_filter3(*ends))]
     for T, fixed, rolled in kinds:
-        call = cin, cout, T, fixed, rolled, a.data_ptr(), made.data_ptr(), w, at, turn, nz, ny, nx, middle  # fmt: skip # noqa: E501
+        call = cin, cout, T, fixed, rolled, c.data_ptr(), made.data_ptr(), w, at, turn, nz, ny, nx, middle  # fmt: skip # noqa: E501
         made.zero_()
         row.append(timed(lambda: lib.trial(*call)))
-        far = max(far, apart(made, want))
+        far = max(far, apart(made.view_as(rows(want)), rows(want)))
     best[0], best[1] = best[0] + row[0], best[1] + min(row)
     print(f"| {cin} to {cout} |", " | ".join(f"{t:.3f}" for t in row), f"| {far:.0e}")
 print(f"all: {best[0]:.2f}, {best[1]:.2f}")
@@ -81,15 +89,16 @@ for cin, cout in itertools.pairwise(widths[:4]):
     a = torch.randn(nz + 2, ny, nx, cin, device="cuda")
     b = torch.randn(nz, ny, nx, cout, device="cuda")
     turn, far = taps[1].contiguous(), 0.0
+    c, d = rows(a), rows(b)
     shape = (ctypes.c_int64 * 5)(cin, cout, nz, ny, nx)
     want = torch.zeros(512, 27, cin, cout, device="cuda")
     run = a.data_ptr(), b.data_ptr(), shape, turn.data_ptr(), want.data_ptr(), 512, stream  # fmt: skip # noqa: E501
     row = [timed(lambda: old.mrlang_cuda_weights3(*run))]
     want.zero_()
     old.mrlang_cuda_weights3(*run)
-    for T, rows in kinds:
-        made = torch.zeros(rows, 27, cin, cout, device="cuda")
-        call = cin, cout, T, a.data_ptr(), b.data_ptr(), nz, ny, nx, turn.data_ptr(), made.data_ptr(), rows  # fmt: skip # noqa: E501
+    for T, blocks in kinds:
+        made = torch.zeros(blocks, 27, cin, cout, device="cuda")
+        call = cin, cout, T, c.data_ptr(), d.data_ptr(), nz, ny, nx, turn.data_ptr(), made.data_ptr(), blocks  # fmt: skip # noqa: E501
         row.append(timed(lambda: lib.trial_gradient(*call)))
         made.zero_()
         lib.trial_gradient(*call)
