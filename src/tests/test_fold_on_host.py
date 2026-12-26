@@ -158,14 +158,14 @@ def test_ramps_are_a_convolution_of_the_folded_lines(name, symmetric, tmp_path):
 
 @pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
 def test_the_card_convolves_the_sums_it_keeps(name, passes, tmp_path):
-    """One set of folds: between its first two passes.  Else it says it does not."""
+    """One set of folds: between its first two passes.  Several: on the acquired lines,
+    between two halves of the one pass.  A length it cannot transform: neither."""
     x, short, want = _on_ramps(name)
     made = _host_line_kernel(short, tmp_path, more=(passes,))
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
-    folds = [f for f in short._factors() if type(f) is _lattice.Fold]
-    if len(folds) > 1 or name == "odd":
+    if name == "odd":
         y = torch.full_like(x, 7)
         assert fn(*_memref(x), *_arguments(weights), *_memref(y)) == 1
         assert (y == 7).all()

@@ -550,10 +550,41 @@ The same on an A40 (`bench/epi_whole.py --ramps`), and what the samples cost tha
 
 At 4 x 240 x 240, 10 CG 11.9 / 53 to 4.3 / 9, with a field map 22.8 / 74 to 18.5 / 14.
 
+**The ramps as a convolution.** With samples on ramps along the readout, `F_x^H S^H S F_x` has the same entries along every
+diagonal, whatever the ramps' shape: a convolution of the readout of the image. `_lattice._convolved` takes the readout's
+transforms and the matrix out of `E.N` and puts a padded transform, a spectrum of real numbers and the transform back in
+front of the coil maps. The line kernels hold that form (`convolvedLast` in `EmitLines.cpp`, `fold.cuh`), so the volume is
+no longer read and written for the matrix alone. Where no kernel holds it (a field map) the lists above stay. One `A.N`, 12 coils, 4 cores, ms (`bench/ramps.py`):
+
+| | lists | convolution | no ramps |
+|---|---|---|---|
+| 32 x 432 x 496 | 162 | 97 | 68 |
+| 40 x 270 x 310 | 94 | 47 | 30 |
+| 90 x 128 x 128 | 34 | 26 | 14 |
+| 4 x 240 x 240 | 3.2 | 2.7 | 1.7 |
+| 5 x 136 x 156 | 2.2 | 2.2 | 1.8 |
+
+10 CG, ms / MiB: 2314 / 458 to 1437 / 340 at 32 x 432 x 496, 502 / 116 to 383 / 77 at 90 x 128 x 128, 45.7 / 14 to
+28.8 / 13 at 4 x 240 x 240, equal to 3e-7.
+
+On an A40, 12 coils, ms / MiB added, no real part or phase asked for:
+
+| | `A.N`, lists | convolution | no ramps | 10 CG, lists | convolution |
+|---|---|---|---|---|---|
+| 32 x 432 x 496 | 8.32 / 118 | 4.35 / 52 | 3.94 / 52 | 94.8 / 327 | 55.1 / 209 |
+| 40 x 270 x 310 | 5.13 / 76 | 2.71 / 26 | 2.36 / 26 | 57.5 / 179 | 33.1 / 103 |
+| 4 x 240 x 240 | 0.34 / 3 | 0.27 / 2 | 0.24 / 2 | 4.39 / 10 | 3.57 / 7 |
+
+`A.N` is within 2 to 4e-7 of the encoding and its adjoint one after the other. The convolution is a pass between the
+sums over the places and their short transform; with several sets of folds it goes over the acquired lines, between two
+halves of the block that does both folds (`folded_and_along`).
+
+**Long trains on a card.** Trains of 162 lines (32 x 432 x 496, a field map) have more places than the shared memory of a
+group of threads holds; from 30 runs of 8 lines on a train takes several launches. A40, 4 / 8 / 12 coils: `A.N` 13.7 / 20.5 / 27.4 ms with 52 MiB,
+10 CG 150 / 219 / 288 ms with 262 MiB, equal to the processor to 9e-7.
+
 Tried and not built:
 
-- `F_x^H S^H S F_x` is a real convolution along the readout of the image (to 1e-14), which would drop the transforms along
-  the readout. They are about 8 % of the product, and it needs kernels of its own.
 - Resampling a frame once, outside a solve, with the samples near a point taken as they are and 8 numbers for each group
   far from it: 0.31 of the products at 496 and 0.36 at 400 for an error of 3e-7, where the symmetric matrix has 0.5. In C++
   on 4 cores 24 to 11 ms at 496, but about 1 of the 10 ms of a frame on a card.
@@ -572,11 +603,9 @@ as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an err
 Times that change along the readout, or a trajectory, still go by segments:
 `segments=-1` takes as few as stay within `tolerance` (1e-4) of the exact phase.
 
-What that leaves, against an estimate of the least (bytes moved at the rate the A40 reaches): `A.N` with
+What the lists left, against an estimate of the least (bytes moved at the rate the A40 reaches): `A.N` with
 ramps 9.3 ms for 2.2 (4 times), an iteration of conjugate gradients 3.5 times, without ramps 2.4 times.
-This is the largest gap among the echo planar cases. The matrix of the ramps reads and writes the volume in
-passes of its own; only a readout that is transformed and resampled inside the kernel of the lines would
-save them.
+The convolution above moves 2.3 GB a product at 32 x 432 x 496, against 2.14 without ramps.
 
 ### Training on them
 

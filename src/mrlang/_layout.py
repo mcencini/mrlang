@@ -419,7 +419,7 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     lent = lent and (asked == "2" or _cost.lent_on_card(applications))
     if not (copies or lent) or not isinstance(normal, LinearOperator):
         return None
-    if normal.ishape != tuple(b.shape):
+    if normal.ishape != tuple(b.shape) or folded(normal, b.device):
         return None
     found = _flat(normal)
     if found is None or found.lead or found.kernels is not None or found.order[0] == 0:
@@ -461,6 +461,14 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
         return None
     made._whole = True  # what it holds is a few planes
     return Order(found.order, made, lend), priors
+
+
+def folded(normal, device) -> bool:
+    """Whether a regular pattern takes short transforms: its maps are read as they lie,
+    where an order of its own, or a few places at a time, would do whole ones."""
+    short = _lattice.stand_in(normal, device)
+    kinds = [type(_lattice._plainly(f)) for f in short._factors()]
+    return short is not normal and _lattice.Fold in kinds
 
 
 def _constrained(normal: LinearOperator):
