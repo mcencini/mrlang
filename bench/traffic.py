@@ -275,6 +275,7 @@ def products() -> list[Product]:
         return lambda n, c: limits.toeplitz(n, c, rank)
 
     regular = record("regular", every=(4, 2), pf=0.75, variant="short")
+    basis = lambda n, c: limits.shuffled_lines(n, c, 4)  # noqa: E731
     slices, grid = limits.lines_of_a_volume, record("igrog", rank=4)
     n256, n192 = (256,) * 3, (192,) * 3
     return [
@@ -286,6 +287,7 @@ def products() -> list[Product]:
         Product("normal-epi-32x432x496-c12", regular, epi, 12, (8, 48, 64)),
         Product("normal-lines-256x256x256-c8", slices, n256, 8, lines, True),
         Product("normal-lines-192x192x192-c8", slices, n192, 8, lines, True),
+        Product("normal-lines-192x192x192-c8-r4", basis, n192, 8, (16, 16, 64), True),
         Product("normal-stack-256x256-c6-r4", radial(4), (256, 256), 6, (32, 32)),
     ]  # fmt: skip
 

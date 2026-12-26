@@ -300,6 +300,8 @@ struct Across {
 	Length first, l;
 	const cplx* table;
 	unsigned T;
+	size_t coils;		/* whose volumes lie one behind the other */
+	MRLANG_DEVICE size_t held() const { return f.rank * f.n[0] * f.n[1] * f.n[2]; }
 };
 
 template <unsigned R, class W>
@@ -373,18 +375,19 @@ template <class L>
 __global__ void columned_kernel(Columned f, cplx* work, Length first, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	work += blockIdx.z * (f.n[0] * f.n[1] * f.n[2]);
 	columned_block(f, work, first, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
+inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T, size_t coils = 1)
 {
 	static const Room room = room_of(columned_kernel<Length>);
-	const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room, stream());
+	const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0] * coils, room, stream());
 
 	if (0 != b.lines)
 		T = b.lines;
 
-	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0]);
+	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0], (unsigned)coils);
 	columned_kernel<Length><<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
 	return cudaSuccess == cudaGetLastError();
 }
@@ -393,6 +396,7 @@ template <unsigned R, class W>
 __global__ void across_kernel(Across<W> a)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	a.work += blockIdx.z * a.held();
 	across_block<R>(a, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
@@ -404,7 +408,7 @@ bool launch_across(const Across<W>& a)
 	/* A40, 8 coils, ms of these launches with 64, 128 and 256: 192^3 9.9, 7.8, 6.6;
 	 * 256^3, 4 coils, 12.1, 9.1, 7.8. */
 	const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
-	const dim3 grid((unsigned)((a.f.n[2] + a.T - 1) / a.T), (unsigned)a.f.n[0]);
+	const dim3 grid((unsigned)((a.f.n[2] + a.T - 1) / a.T), (unsigned)a.f.n[0], (unsigned)a.coils);
 
 	across_kernel<R, W><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a);
 	return cudaSuccess == cudaGetLastError();
@@ -430,16 +434,18 @@ bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned)
 #define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
 #endif
 
-inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
+inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T, size_t coils = 1)
 {
 	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
 
-	for (size_t by = 0; by < f.n[0]; by++)
+	for (size_t i = 0; i < f.n[0] * coils; i++)
 		for (size_t bx = 0; bx < (f.n[2] + T - 1) / T; bx++) {
 
+			const size_t by = i % f.n[0];
+			cplx* const own = work + i / f.n[0] * f.n[0] * f.n[1] * f.n[2];
 			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				columned_block(f, work, first, l, twiddles(l.P), T, smem.data(), bx, by, tid, nthreads);
+				columned_block(f, own, first, l, twiddles(l.P), T, smem.data(), bx, by, tid, nthreads);
 			};
 
 			MRLANG_FOLD_BLOCK(l.P * T, run);
@@ -456,13 +462,18 @@ bool across_pass(const Across<W>& a)
 	return by_rank(a.f.rank, [&](auto count) {
 
 		constexpr unsigned R = decltype(count)::value;
+		Across<W> own = a;
 
-		for (size_t by = 0; by < a.f.n[0]; by++)
+		for (size_t i = 0; i < a.f.n[0] * a.coils; i++)
 			for (size_t bx = 0; bx < (a.f.n[2] + a.T - 1) / a.T; bx++) {
+
+				const size_t by = i % a.f.n[0];
+
+				own.work = a.work + i / a.f.n[0] * a.held();
 
 				const auto run = [&](unsigned tid, unsigned nthreads) {
 
-					across_block<R>(a, smem.data(), bx, by, tid, nthreads);
+					across_block<R>(own, smem.data(), bx, by, tid, nthreads);
 				};
 
 				MRLANG_FOLD_BLOCK(a.l.P * a.T, run);
@@ -491,6 +502,12 @@ bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned T)
 }
 
 #endif
+
+} // namespace mrlang_lines
+
+#include "strips.cuh"
+
+namespace mrlang_lines MRLANG_LOCAL {
 
 #if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
 
@@ -674,6 +691,15 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 
 #endif
 
+/* Whether all coils of a few places go together (strips.cuh): with a basis, where a call has
+ * more than one.  MRLANG_STRIPS: 0 never, 1 always, for comparisons. */
+inline bool strips_wanted(bool chosen)
+{
+	const char* asked = getenv("MRLANG_STRIPS");
+
+	return (nullptr == asked) ? chosen : ('0' != asked[0]);
+}
+
 /* 1: a length whose transform is not one of these, too many coefficients, or the
  * image is to be written over, which the next coil still reads; nothing is written
  * then.  With a matrix across coefficients, of entries `W` (else void), a coil's volume
@@ -705,22 +731,30 @@ int columned(const Columned& f, const Map& map)
 	}
 
 #endif
+	const auto middle = [&](const Columned& g, cplx* work, size_t coils) {
+
+		if constexpr (std::is_void<W>::value)
+			return columned_middle(g, work, z, y, over_y, coils);
+		else if constexpr (std::is_same<W, float>::value)
+			return across_pass(Across<W>{ g, g.matrix, work, z, y, twiddles(y.P), over_y, coils });
+		else
+			return across_pass(Across<W>{ g, g.turned, work, z, y, twiddles(y.P), over_y, coils });
+	};
+
+	if (strips_wanted(!std::is_void<W>::value && (1 < f.coils))) {
+
+		const int done = columned_strips<!std::is_void<W>::value>(f, map, z, middle);
+
+		if (1 != done)
+			return done;
+	}
+
 	cplx* work = (cplx*)scratch(0, count * volume * sizeof(cplx));
 
 	if (nullptr == work)
 		return 1;
 
 	const Geom m = { rows, rows, 0, rows, 0, z.P, z.P, 0, 0, 0 };
-
-	const auto middle = [&] {
-
-		if constexpr (std::is_void<W>::value)
-			return columned_middle(f, work, z, y, over_y);
-		else if constexpr (std::is_same<W, float>::value)
-			return across_pass(Across<W>{ f, f.matrix, work, z, y, twiddles(y.P), over_y });
-		else
-			return across_pass(Across<W>{ f, f.turned, work, z, y, twiddles(y.P), over_y });
-	};
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
@@ -729,7 +763,7 @@ int columned(const Columned& f, const Map& map)
 		for (size_t c = 0; done && (c < count); c++)
 			done = columned_outer(m, z, ColumnsIn<Map>{ f.src + c * f.between[0], work + c * volume, map, coil }, true, over_z);
 
-		done = done && middle();
+		done = done && middle(f, work, 1);
 
 		for (size_t c = 0; done && (c < count); c++)
 			done = columned_outer(m, z, ColumnsOut<Map>{ work + c * volume, f.dst + c * f.between[1], map, coil, f.adds || (0 < coil) }, false, over_z);

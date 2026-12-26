@@ -200,6 +200,39 @@ def _matrix(shape, rank, real, seed=5):
     )
 
 
+@pytest.mark.parametrize("rank", [1, 4])
+@pytest.mark.parametrize("way", ["card", "a thread a place"])
+def test_all_coils_of_a_few_places(way, rank, tmp_path, monkeypatch):
+    """strips.cuh, in pieces of 16, 16 and 8 places and of 2 coils and 1, against a
+    coil at a time."""
+    shape, coils = (6, 10, 40), 3
+    C = mr.Coils(cplx(coils, 1, *shape), (rank, *shape))
+    F = FFT(C.oshape, axes=(2, 3), centred=False)
+    mix = _layout._LineMix(_matrix(shape, rank, True)[..., None], C.oshape)
+    A = C.H @ F.H @ mix @ F @ C
+    if rank == 1:
+        C = mr.Coils(cplx(coils, *shape), shape)
+        F = FFT(C.oshape, axes=(1, 2), centred=False)
+        A = C.H @ F.H @ _layout._Lines(0.2 + lines(shape), C.oshape) @ F @ C
+    define, more = WAYS[way]
+    made = _host_line_kernel(A, tmp_path, [*define, "MRLANG_PIECE=16"], more)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = [a for v in weights for a in _memref(resolved(v))]
+    x, got = cplx(*A.ishape, seed=1), []
+    for keep in (0, 1):
+        for strips in "01":
+            monkeypatch.setenv("MRLANG_STRIPS", strips)
+            y = cplx(*A.ishape, seed=6)
+            fn.library.mrlang_lines_tune(KEEP, keep)
+            assert fn(*_memref(x), *given, *_memref(y)) == 0
+            got.append(y)
+    fn.library.mrlang_lines_tune(KEEP, 0)
+    assert _rel(got[1], got[0]) < 1e-6 and _rel(got[3], got[2]) < 1e-6
+    assert _rel(got[2], got[0]) > 1e-2
+
+
 @pytest.mark.parametrize("real", [True, False], ids=["real", "complex"])
 @pytest.mark.parametrize(
     "storage", [None, torch.bfloat16, "kernels"], ids=["full", "pairs", "kernels"]
