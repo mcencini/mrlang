@@ -424,6 +424,14 @@ struct Ahead {
 		Run r;
 
 		MRLANG_DEVICE cplx load(size_t g) const { return cmul(r.map(0, r.at + g), r.src[g]); }
+
+		MRLANG_DEVICE cplx load_kept(size_t g, unsigned, unsigned, unsigned, cplx* slot) const
+		{
+			const cplx map = r.map(0, r.at + g);
+
+			*slot = map;
+			return cmul(map, r.src[g]);
+		}
 	};
 
 	struct Mid {
@@ -439,6 +447,7 @@ struct Ahead {
 
 		MRLANG_DEVICE Last last() const { return Last{ nullptr, nullptr, 0.f, 1 }; }
 		MRLANG_DEVICE cplx part(size_t g, cplx v, unsigned, unsigned, unsigned) const { return cmulc(v, r.map(0, r.at + g)); }
+		MRLANG_DEVICE cplx part_kept(size_t, cplx v, unsigned, unsigned, unsigned, const cplx* slot) const { return cmulc(v, *slot); }
 
 		MRLANG_DEVICE double whole(size_t g, cplx v) const
 		{
