@@ -72,7 +72,7 @@ def cpu_level() -> str:
 def _file(stem: str, kind: str) -> pathlib.Path:
     name = f"{stem}_{kind}{_SUFFIX}"
     if kind == "cpu":
-        return leveled(_KERNEL_DIR / name, cpu_level())
+        return _packed.unpacked(leveled(_KERNEL_DIR / name, cpu_level()))
     return kernel_path(name)
 
 
