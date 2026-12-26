@@ -347,7 +347,7 @@ def test_an_encoding_is_one_step(points, built, forms, monkeypatch, name):
     A = dict(_encodings(scan))[name]
     x, y = scan.noise(*A.ishape), scan.noise(*A.oshape)
     there, back = A._factors(), A.H._factors()
-    cases = (there, x, A(x)), (back, y, A.H(y)), ([*back, *there], x, A.H(A(x)))
+    cases = (there, x, A(x)), (back, y, A.H(y)), ((A.H @ A)._factors(), x, A.H(A(x)))
     kernel = [torch.from_numpy(k) for k in scan.plan.kernel[::-1]]
     frame = scan.fine, kernel
     monkeypatch.setattr(_nufft._Points, "grid", lambda self: frame)
