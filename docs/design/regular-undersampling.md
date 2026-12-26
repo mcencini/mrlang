@@ -450,3 +450,21 @@ need no kernel of their own and run with the short transforms.
 
 A40, ms and MiB on the whole card: GRAPPA 11.1 / 3082 (bartorch 160.6 / 7914) and 6.5 / 1766 (95.5 /
 6538), exact SENSE 11.1 / 2524 (17.9 / 4462) and 6.5 / 1488 (9.5 / 2516).
+
+Samples given as the acquired lines alone go through the same kernel: `A @ mr.Sampled(lines,
+shape, ndim=3).H` for `mr.Grappa`, `ndim=2` for the lines of `mr.SliceGrappa`. No grid of
+samples is made. For a series this is what counts: a frame of 32 x 432 x 496 with 12 coils
+is 628 MiB on the grid and about an eighth of that as lines, and bringing it to a card takes
+longer than its image. File to file on 4 cores, ms and MiB a frame (`bench/series.py --lines`):
+
+| | on the grid | lines alone |
+|---|---|---|
+| GRAPPA, 40 x 270 x 310 | 153.7 / 639 | 60.2 / 102 |
+| slice GRAPPA, 4 x 240 x 240 | 5.7 / 12 | 3.4 / 5 |
+
+The calibration is done once a series. Its normal matrix is Hermitian: half of it is
+computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at
+4 x 240 x 240: 1378 to 970 ms). The matrix made from the products at each distance of two
+samples (it is nearly Toeplitz) was 2.5 times faster for slices, but 4 times slower for
+volumes, and is not used. Taking the kernels into the maps costs about 500 ms more at 40 x
+270 x 310. `bench/grappa_whole.py` times all steps on a card.
