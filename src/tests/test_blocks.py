@@ -16,6 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
+import torch.utils.checkpoint
 from mrlang import _blocks, _native, _parts, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
@@ -193,6 +194,15 @@ def test_a_hook_that_holds_what_is_saved_changes_no_gradient(name, held):
     want = gradients()
     with torch.autograd.graph.saved_tensors_hooks(held, back):
         some = gradients()
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    # What users meet them in.
+    with torch.autograd.graph.save_on_cpu():
+        some = gradients()
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    whole = torch.utils.checkpoint.checkpoint(
+        lambda b: layers(A.N, b).abs().square().sum(), b, use_reentrant=False
+    )
+    some = torch.autograd.grad(whole, given)
     assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
 
 
