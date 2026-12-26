@@ -113,6 +113,11 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
     return env.template read<N>(p.lines + at, p.lines_direction ? p.lines_direction + at : nullptr);
   }
 
+  /// What the semisolid pool absorbs the square of.
+  MRLANG_HD N absorbs(int64_t i) const {
+    return ints(i)[0] & ARRAY ? drive : b1 * drive * r.flip;
+  }
+
   template <Pass PASS> MRLANG_HD void begin(int64_t i) {
     this->template read<PASS>(i);
     need(ints(i)[6]);
@@ -121,7 +126,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
       for (int set = 0; set < 2; ++set)
         for (int64_t k = this->before(i); k < ints(i)[3]; ++k)
           bound(x, set, k) = number(0.0f);
-      const N angle = b1 * drive * r.flip;
+      const N angle = absorbs(i);
       line = absorbed(i, 0);
       kept = exp_(-(angle * angle * line * values(i)[9]));
     }
@@ -224,6 +229,8 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
         if (shaped) {
           this->byAngle.apply(q.f[pool], q.m[pool], z, a, b, c);
           angle = angle + dot(f, a) + dot(m, b) + dot(along, c);
+          if (flags & ARRAY)
+            this->byPair.add(q.f[pool], q.m[pool], z, f, m, along);
           this->byPhase.apply(q.f[pool], q.m[pool], z, a, b, c);
           phase = phase + dot(f, a) + dot(m, b) + dot(along, c);
           this->shape.back(f, m, along, a, b, c);
@@ -332,7 +339,7 @@ struct PooledSweep : Sweep<N, 2, true, Env> {
     env.total(i * PER_ROW + BY_PHASE, phase);
     if (shaped) {
       if constexpr (BOUND) { // the exponent is -deposit (b1 flip)^2 line
-        const N turn = b1 * drive * r.flip, deposited = saturated * values(i)[9];
+        const N turn = absorbs(i), deposited = saturated * values(i)[9];
         if (this->field)
           by[B0] = by[B0] + deposited * turn * turn * absorbed(i, 1);
         angle = angle + deposited * line * turn * 2.0f;

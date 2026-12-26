@@ -26,8 +26,9 @@ import torch
 from ._algebra import _Block, hstack
 from ._apply import _run
 from ._between import Between
-from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
+from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._nufft import NUFFT
 from ._precond import Voxelwise, WithinVoxels, _Within
 from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
@@ -253,7 +254,7 @@ class LookLockerT1(LookLocker):
 def SmoothMaps(  # noqa: N802
     coils: int,
     spatial: Sequence[int],
-    a: float | Sequence[float] = 880.0,
+    a: float | Sequence[float | None] = 880.0,
     b: float = 32.0,
     oversampling: float = 2.0,
     device: torch.device | str = "cpu",
@@ -263,7 +264,9 @@ def SmoothMaps(  # noqa: N802
     ``W = (1 + a |k|^2)^(b/2)``, ``|k|`` one at the width of k-space, then an
     inverse FFT on a grid ``oversampling`` times as wide.  The size of the
     coefficients is then a Sobolev norm of the maps.  ``a`` may be one number
-    an axis.  (BART ``src/noir/utils.c``, ``linop_noir_weights_create``.)
+    an axis, and None along the slices of a simultaneous multislice scan, whose
+    maps have nothing to do with each other.  (BART ``src/noir/utils.c``,
+    ``linop_noir_weights_create``.)
 
     The block holds the frequencies whose weight is above 1e-8 of the largest
     (BART's ``nlinv --ksens-dims``, found here from ``a`` and ``b``).
@@ -278,6 +281,11 @@ def SmoothMaps(  # noqa: N802
     each = (a,) * len(spatial) if isinstance(a, int | float) else tuple(a)
     block, matrices, squares = [], [], 0.0
     for i, (n, w, a) in enumerate(zip(spatial, wide, each, strict=True)):
+        if a is None:  # a block for each place
+            block.append(n)
+            matrices.append(None)
+            squares = squares + torch.zeros(n, *(1,) * (len(spatial) - 1 - i))
+            continue
         reach = math.sqrt((least - 1.0) / a) if a > 0 else math.inf
         half = min(n // 2, math.ceil(min(reach, 1.0) * w))
         k = torch.arange(-half, min(half + 1, n - n // 2), dtype=torch.float64)
@@ -295,20 +303,29 @@ def SmoothMaps(  # noqa: N802
     def on(device: torch.device):
         """The weights and matrices where the coefficients are."""
         if device not in held:
-            held[device] = weights.to(device), [t.to(device) for t in matrices]
+            held[device] = (
+                weights.to(device),
+                [None if t is None else t.to(device) for t in matrices],
+            )
         return held[device]
 
     def forward(c: torch.Tensor) -> torch.Tensor:
         weights, matrices = on(c.device)
         m = c * weights
         for turns in matrices:  # the first axis goes last each time
-            m = torch.tensordot(m, turns, dims=([1], [1]))
+            if turns is None:
+                m = m.movedim(1, -1)
+            else:
+                m = torch.tensordot(m, turns, dims=([1], [1]))
         return m.contiguous()
 
     def adjoint(m: torch.Tensor) -> torch.Tensor:
         weights, matrices = on(m.device)
         for turns in matrices:
-            m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
+            if turns is None:
+                m = m.movedim(1, -1)
+            else:
+                m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
         return m * weights
 
     W = TorchOp(forward, small, (coils, *spatial), adjoint=adjoint, name="SmoothMaps")
@@ -319,7 +336,10 @@ def SmoothMaps(  # noqa: N802
     def on_grid(other: Sequence[int]) -> LinearOperator:
         """As smooth maps on another grid of the same field of view: the same
         coefficients, but for the factor between unitary transforms."""
-        a = [v * (m / n) ** 2 for v, m, n in zip(each, other, spatial, strict=True)]
+        a = [
+            None if v is None else v * (m / n) ** 2
+            for v, m, n in zip(each, other, spatial, strict=True)
+        ]
         return SmoothMaps(coils, other, a, b, oversampling, device)
 
     W.on_grid = on_grid
@@ -327,13 +347,17 @@ def SmoothMaps(  # noqa: N802
 
 
 def SmoothUnknown(
-    shape: Sequence[int], at: int, a: float = 440.0, b: float = 20.0
+    shape: Sequence[int],
+    at: int,
+    a: float | Sequence[float | None] = 440.0,
+    b: float = 20.0,
 ) -> LinearOperator:
     """Unknowns ``(maps, *spatial)`` of which map ``at`` is smooth: it is made
     from a block of its k-space under the weights of :func:`SmoothMaps`, which
     takes the first places of its image.  In front of a model, ``M @
     mr.SmoothUnknown(M.ishape, 2)``, as BART's ``moba`` has fields and flip
-    angles; such a map starts at zero."""
+    angles; such a map starts at zero.  ``a`` as in :func:`SmoothMaps`: None along
+    slices that are excited together."""
     shape = tuple(shape)
     W = SmoothMaps(1, shape[1:], a, b)
     block = tuple(W.ishape)
@@ -362,7 +386,10 @@ class JointCoils(NonlinearOperator):
     ``smooth`` makes the maps from their coefficients: :func:`SmoothMaps` with
     BART's defaults.  Those fill the first places of the last ``pages`` images
     of the unknowns; the places behind them count for nothing and stay as
-    they are.  The operator is bilinear in images and maps, and so are
+    they are.  ``slices``: the first spatial axis is of slices excited together,
+    and each has coil maps of its own (BART's ``moba -M``); the images then go
+    through ``DynamicNUFFT(..., slice_phase=)``.  The operator is bilinear in images
+    and maps, and so are
     its derivatives: ``S J dx + s W dc``.
     """
 
@@ -371,10 +398,14 @@ class JointCoils(NonlinearOperator):
         model: NonlinearOperator,
         coils: int,
         smooth: LinearOperator | None = None,
+        slices: bool = False,
     ) -> None:
-        self.model, self.coils = model, int(coils)
+        self.model, self.coils, self.slices = model, int(coils), bool(slices)
         self.maps, *spatial = model.ishape
-        self.smooth = SmoothMaps(coils, spatial) if smooth is None else smooth
+        if smooth is None:
+            each = [880.0] * len(spatial)
+            smooth = SmoothMaps(coils, spatial, [None, *each[1:]] if slices else each)
+        self.smooth = smooth
         if tuple(self.smooth.oshape) != (coils, *spatial):
             raise ValueError(
                 f"the coil maps are {(coils, *spatial)}, not {self.smooth.oshape}"
@@ -585,6 +616,27 @@ class FrameByFrame:
             self._density = [d / v.numel() for d in self._density]
         return self._density
 
+    def spectrum(self) -> torch.Tensor:
+        """The mean of the images' ``E^H E`` as a number a point of k-space, whose
+        centre is in the middle, and one on average: from the images of a point,
+        faded out towards the edges, which leaves nothing below zero."""
+        spatial = self.shape[1:]
+        if self.few is not None or self.G.slices:
+            raise NotImplementedError(
+                "density= is for encodings of single images, one slice or volume each"
+            )
+        point = self.y.new_zeros((1, *spatial))
+        point[(0, *(n // 2 for n in spatial))] = 1
+        seen = torch.zeros_like(point)
+        for a, A in self.terms:
+            seen.add_(A._slab(1, None).N(point), alpha=abs(a) ** 2)
+        for axis, n in enumerate(spatial, 1):
+            fade = 1 - (torch.arange(n, device=seen.device) - n // 2).abs() * (2 / n)
+            seen *= fade.view(-1, *(1,) * (len(spatial) - axis))
+        axes = tuple(range(1, len(spatial) + 1))
+        d = FFT(seen.shape, axes=axes, centred=True)(seen).real[0].clamp(min=0)
+        return d / d.mean()
+
     def each_coil(self) -> bool:
         """Whether the coils go one by one."""
         room = 8 * self.G.coils * math.prod(self.shape[1:])
@@ -689,6 +741,14 @@ def _series_at(s, w, t: int) -> tuple[tuple, int]:
     return (s.data_ptr(), w[t:].data_ptr()), not w.is_complex()
 
 
+def _there_and_back(A: LinearOperator):
+    """The two transforms that ``A.N`` is, or None where it is a convolution."""
+    ends = A.N._factors()
+    if len(ends) == 2 and all(type(f) is NUFFT for f in ends):
+        return ends[1], ends[0]
+    return None
+
+
 def _within(
     normal, rss: torch.Tensor, precond: Voxelwise, ridge: float, recorded: bool
 ) -> tuple[WithinVoxels, float, float]:
@@ -711,6 +771,12 @@ def _within(
     order = [m for m in (*range(real.count, maps), *range(real.count)) if m != smooth]
     reals = sum(m < real.count for m in order)
     s = getattr(normal.s, "amplitude", normal.s)  # of `Halves`
+    spectrum = None
+    if precond.density:
+        if smooth is not None:
+            raise NotImplementedError("density= is not for models with a smooth map")
+        spectrum = normal.spectrum()
+        order = order[-reals:] + order[:-reals] if reals else order
     B = Between(s, normal.w, rss[None]).coupled(normal.density())
     energy, bend = float(B[-1].mean()), 0.0  # of the images themselves
     if smooth is not None:
@@ -725,7 +791,7 @@ def _within(
     shift = rho + hold
     apart = {} if smooth is None else {smooth: bend + shift + ridge}
     how = energy + shift + ridge, apart, rss, shift
-    M = WithinVoxels(normal.ishape, B, order, reals, real.scale, *how)
+    M = WithinVoxels(normal.ishape, B, order, reals, real.scale, *how, spectrum)
     return M, rho, hold
 
 
@@ -744,6 +810,7 @@ class _FramedNormal(LinearOperator):
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
         self.few, self.density = step.few, step.density
+        self.spectrum = step.spectrum
         known = s is None or self.few
         self.fused = None if known else step.fused(self.w, self.s, self.S)
         self.groups = [] if self.few or self.fused else step.groups()
@@ -887,7 +954,7 @@ class _CoilByCoil(LinearOperator):
         self.at, self.coefficients = G.coefficients(x).detach().clone(), G.coefficients
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
-        self.density = step.density
+        self.density, self.spectrum = step.density, step.spectrum
         self.together = self.TOGETHER.get(x.device.type, 1)
         self.ishape = self.oshape = step.shape
 
@@ -921,8 +988,12 @@ class _CoilByCoil(LinearOperator):
         blocks = torch.empty_like(self.at)
         # What rounding left out of the signals is of the images alone.
         rest = getattr(self.s, "rest", None) if change is None else None
-        # The gradient holds the data's part, too, and is made only once a step.
-        most = 1 if y is not None else self.together
+        # Where a normal operator goes to the samples and back, the data are taken
+        # off there: two transforms an image and not three, and no array for
+        # ``A^H y``.  Elsewhere that is one more, of a pass made once a step.
+        ways = [] if y is None else [_there_and_back(A) for _, A in terms]
+        apart = y is not None and None in ways
+        most = 1 if apart else self.together
         # An image encoded is written where the one before it was.
         room = z.new_empty((most + 1, *spatial))
         groups = []
@@ -941,13 +1012,22 @@ class _CoilByCoil(LinearOperator):
             for t, count in groups:
                 s = begins = self._signals(t, count)
                 if rest is not None:
-                    begins = (rest[t].float() * self.s.amplitude)[None]
+                    begins = rest[t : t + count].float() * self.s.amplitude
                 self._pass(t, begins, S, False, z, room[1 : count + 1])
                 for i, (a, A) in enumerate(terms[t : t + count]):
-                    to = room[i : i + 1]
-                    r = _run(A.N, room[i + 1 : i + 2], out=to)
-                    if y is not None:
-                        r = r - A.H(y[c : c + 1, t].contiguous()) / a.conjugate()
+                    to, u = room[i : i + 1], room[i + 1 : i + 2]
+                    if y is None:
+                        r = _run(A.N, u, out=to)
+                    else:
+                        # The number in front of the encoding is in `scale`.
+                        d = y[c : c + 1, t + i]
+                        if apart:
+                            r = _run(A.N, u, out=to)
+                            r = r - A.H(d.contiguous()) / a
+                        else:
+                            there, back = ways[t + i]
+                            v = _run(there, u)
+                            r = _run(back, v.sub_(d, alpha=1 / a), out=to)
                     if r.data_ptr() != to.data_ptr():
                         to.copy_(r)
                 scale = abs(terms[t][0]) ** 2

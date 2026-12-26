@@ -299,6 +299,7 @@ def DynamicNUFFT(  # noqa: N802
     traj: torch.Tensor,
     image_shape: Sequence[int],
     weights: torch.Tensor | None = None,
+    slice_phase: torch.Tensor | None = None,
     **nufft,
 ) -> LinearOperator:
     """A non-Cartesian transform per frame: image ``t`` along
@@ -310,6 +311,13 @@ def DynamicNUFFT(  # noqa: N802
     ``moba`` and ``nlinv`` encode with.  ``NUFFT(basis=...)`` is the transform
     for a series that the user chose to describe by few images instead.
 
+    ``slice_phase``, ``(frames, slices, ...)`` or for every frame ``(slices,
+    ...)``: the images are of slices excited together, ``(*batch, frames, slices,
+    y, x)``, and what is measured is their sum, each times its own phase over the
+    leading axes of the samples (one a spoke: ``exp(-2j pi p s / slices)`` for
+    slice ``s`` under the phases of partition ``p``).  BART's ``moba -M`` and
+    ``nlinv --sms``, whose k-space has the partitions on an axis of their own.
+
     ``weights`` broadcast over ``(frames, *samples)``; ``nufft`` are further
     options of ``NUFFT``.
     """
@@ -318,8 +326,31 @@ def DynamicNUFFT(  # noqa: N802
 
     frames, ndim = traj.shape[0], traj.shape[-1]
     image_shape = tuple(image_shape)
-    batch, spatial = image_shape[: -ndim - 1], image_shape[-ndim:]
-    if len(image_shape) <= ndim or image_shape[-ndim - 1] != frames:
+    own, phases = ndim, None  # the axes of an image
+    if slice_phase is not None:
+        phases = torch.as_tensor(slice_phase).to(traj.device, torch.complex64)
+        leading = traj.shape[1:-1]
+
+        def fits(p: torch.Tensor) -> bool:
+            along = tuple(p.shape[2:])
+            return (
+                p.dim() > 2
+                and p.shape[0] == frames
+                and along == tuple(leading[: len(along)])
+                and image_shape[-own:-ndim] == (p.shape[1],)
+            )
+
+        own = ndim + 1
+        if not fits(phases):  # of one frame, for all of them
+            phases = phases.expand(frames, *phases.shape)
+        if not fits(phases):
+            raise ValueError(
+                f"a phase per slice is ([{frames}, ]slices, *leading axes of "
+                f"{tuple(leading)}) for images (.., {frames}, slices, *spatial), "
+                f"not {tuple(slice_phase.shape)} for {image_shape}"
+            )
+    batch, spatial = image_shape[: -own - 1], image_shape[-own:]
+    if len(image_shape) <= own or image_shape[-own - 1] != frames:
         raise ValueError(
             f"{frames} frames take an image (.., {frames}, *spatial), not {image_shape}"
         )
@@ -331,14 +362,70 @@ def DynamicNUFFT(  # noqa: N802
             traj[t],
             (*batch, *spatial),
             weights=None if weights is None else weights[t],
+            basis=None if phases is None else phases[t].contiguous(),
             **nufft,
         )
         for t in range(frames)
     ]
+    if phases is not None and len(batch) == 1:
+        for t, A in enumerate(transforms):
+            _give_partitions(A, None if weights is None else weights[t], nufft)
     axis = len(batch)
     E = _Block([(1.0, A) for A in transforms], axis, axis, True, True)
     E._why = share_the_card(transforms, traj.device)
     return E
+
+
+def _give_partitions(A: NUFFT, weights, nufft: dict) -> None:
+    """Where the spokes of slices excited together have no more kinds of phases
+    than there are slices: a transform for the samples of each kind.
+
+    ``A^H A`` is then ``P^H (N_1 + .. ) P``, side by side, with the few phases ``P``
+    in front of the transforms and one real function a partition.  BART keeps as
+    many (``psf`` of ``moba -M``); a function for every pair of slices is complex,
+    ``slices + 1`` times as many numbers."""
+    rows = A.basis.mT.reshape(-1, A.basis.shape[0])  # (phases, slices)
+    # What is meant to be the same phase is so up to rounding.
+    kinds, of = torch.unique(
+        torch.view_as_real(rows * 2.0**16).round().flatten(1),
+        dim=0,
+        return_inverse=True,
+    )
+    if len(kinds) > rows.shape[1] or live(A) or A.toeplitz is not True:
+        return
+    of = of.reshape(A.basis.shape[1:])
+    chosen = [of == p for p in range(len(kinds))]
+    P = torch.stack([A.basis[:, one][:, 0] for one in chosen])
+    A._partitions = (
+        P,
+        [
+            NUFFT(
+                A.traj[one].contiguous(),
+                (A.batch[0], *A.spatial),
+                weights=None if weights is None else weights[one].contiguous(),
+                **nufft,
+            )
+            for one in chosen
+        ],
+    )
+
+
+def partitions_normal(P: torch.Tensor, transforms, coils: int) -> LinearOperator:
+    """See ``_give_partitions``; of the images ``(coils, slices, *spatial)``."""
+    from ._algebra import _Block
+
+    spatial = transforms[0].spatial
+    normals = [A._slab(coils, None).N for A in transforms]
+    # On a card the kernel for functions side by side takes three times as long as
+    # the partitions one by one (A40, 8 coils of 192 x 192: 0.67 ms and 0.22 for
+    # three); with the copies there and back the fit took 14.6 s in place of 26.6.
+    N = None
+    if transforms[0].traj.device.type != "cuda":
+        N = items_normal(normals, coils, spatial)
+    if N is None:
+        N = _Block([(1.0, one) for one in normals], 1, 1, True, True)
+    M = Mix(P, (coils, P.shape[1], *spatial), axis=1)
+    return M.H @ N @ M
 
 
 def items_normal(normals, coils, spatial, maps=None, storage=None):

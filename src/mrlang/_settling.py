@@ -200,7 +200,7 @@ def probes(train: Train) -> list[tuple[Train, Train]]:
         pair = []
         for body in ([], train.events):
             t = Train()
-            t.leaves = train.leaves
+            t.leaves, t.shims, t.arrays = train.leaves, train.shims, train.arrays
             if flip:
                 t.pulse(flip, phase)
             t.events += body

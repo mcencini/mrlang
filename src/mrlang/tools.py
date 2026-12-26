@@ -49,6 +49,7 @@ from ._linop import FFT, Diagonal, LinearOperator, Mix, RealPart, Sampling
 from ._model import irgnm
 from ._nlop import NonlinearOperator
 from ._partial_fourier import RealImage
+from ._shape import Reshape
 
 __all__ = [
     "CoilFit",
@@ -99,9 +100,22 @@ class CoilFit:
     oversampling: float
     #: The image the maps are for.
     spatial: tuple[int, ...]
+    #: Whether the first axis of the image, and the kernels' second, is of slices
+    #: excited together.
+    slices: bool = False
+
+    def of_slice(self, s: int) -> CoilFit:
+        """One of the slices as a fit of its own."""
+        image, kernels = self.image[s : s + 1].flatten(0, 1), self.kernels[:, s]
+        return CoilFit(image, kernels, self.oversampling, self.spatial[1:])
+
+    def _each(self) -> list[CoilFit]:
+        return [self.of_slice(s) for s in range(self.spatial[0])]
 
     def rss(self) -> torch.Tensor:
         """The maps' root sum of squares, made a coil at a time."""
+        if self.slices:
+            return torch.stack([one.rss() for one in self._each()])
         out = torch.zeros(self.spatial, device=self.kernels.device)
         into = torch.empty(self.spatial, dtype=self.kernels.dtype, device=out.device)
         for k in self.kernels:
@@ -113,13 +127,22 @@ class CoilFit:
         self, image_shape: Sequence[int] | None = None, normalized: bool = True
     ) -> CoilKernels:
         """The maps as an operator that keeps the kernels, for ``Sense``;
-        ``normalized`` to a root sum of squares of one, by one real image."""
+        ``normalized`` to a root sum of squares of one, by one real image.
+        Slices excited together have theirs in :meth:`maps`."""
+        if self.slices:
+            raise ValueError(
+                "coils() is of one slice, fit.of_slice(s): several are "
+                "mr.Sense(fit.maps(), sets=True, ...)"
+            )
         scale = self.rss().clamp_(min=1e-12).reciprocal_() if normalized else None
         shape = self.spatial if image_shape is None else tuple(image_shape)
         return CoilKernels(self.kernels, shape, self.oversampling, scale)
 
     def maps(self, normalized: bool = True) -> torch.Tensor:
-        """All of them written out, ``(coils, *spatial)``."""
+        """All of them written out, ``(coils, *spatial)``; of slices excited
+        together ``(slices, coils, y, x)``, as ``Sense(sets=True)`` takes them."""
+        if self.slices:
+            return torch.stack([one.maps(normalized) for one in self._each()])
         scale = self.rss().clamp_(min=1e-12).reciprocal_() if normalized else None
         return kernels_to_maps(
             self.kernels, self.spatial, oversampling=self.oversampling, scale=scale
@@ -132,6 +155,7 @@ def nlinv(
     traj: torch.Tensor | None = None,
     mask: torch.Tensor | None = None,
     *,
+    slice_phase: torch.Tensor | None = None,
     size: int | None = 24,
     radius: float | None = 12.0,
     real: bool = False,
@@ -152,6 +176,14 @@ def nlinv(
     where nothing was measured, or ``(coils, *samples)`` along ``traj``,
     ``(*samples, ndim)`` in grid units as :class:`NUFFT` takes it.
 
+    ``slice_phase``, ``(slices, ...)``: for ``spatial = (slices, ny, nx)``, slices
+    excited together, whose images and coils are found at once from their sums,
+    each under its phases (BART's ``nlinv`` of data with a slice axis).  Those
+    broadcast over the leading axes of the samples along ``traj`` (one a spoke), or
+    over the grid, ``(slices, ny, nx)`` or ``(slices, partitions, 1, 1)`` for ``y``
+    and ``mask`` with the partitions in front of the grid, ``(coils, partitions, ny,
+    nx)``.
+
     The fit takes the ``size`` middle lines of every axis, or the samples
     within ``radius`` of the centre, on a grid as small; ``None`` takes all of
     k-space on the grid of ``spatial``.  The coils are as smooth either way:
@@ -164,9 +196,23 @@ def nlinv(
     goes to ``Sense`` in place of maps.
     """
     spatial, coils = tuple(spatial), y.shape[0]
-    y = y.to(torch.complex64)
+    y, slices = y.to(torch.complex64), 1
+    if slice_phase is not None:
+        slices, *spatial = spatial
+        spatial, phase = tuple(spatial), torch.as_tensor(slice_phase).to(y.device)
+        phase = phase.to(torch.complex64)
+        if len(spatial) != 2 or phase.shape[0] != slices:
+            raise ValueError(
+                "slices excited together are spatial = (slices, ny, nx) and "
+                f"slice_phase (slices, ...), not {(slices, *spatial)} and "
+                f"{tuple(phase.shape)}"
+            )
+        if traj is None and y.dim() == 3:  # one partition
+            y, phase = y[:, None], phase.reshape(slices, 1, *phase.shape[1:])
+            mask = mask if mask is None else mask[None]
     wanted = spatial if traj is None else tuple(traj.shape[:-1])
-    if tuple(y.shape[1:]) != wanted:
+    ahead = () if traj is not None or slice_phase is None else tuple(y.shape[1:-2])
+    if tuple(y.shape[1:]) != (*ahead, *wanted):
         raise ValueError(
             f"k-space of one image is (coils, {', '.join(map(str, wanted))}), not "
             f"{tuple(y.shape)}: call nlinv for each slice or frame"
@@ -175,17 +221,34 @@ def nlinv(
         grid = tuple(n if size is None else min(size, n) for n in spatial)
         if mask is None:
             mask = (y != 0).any(0)
-        mask = mask.expand(spatial).to(torch.float32)
+        mask = mask.expand(*ahead, *spatial).to(torch.float32)
+        if ahead:
+            phase = phase.reshape(*phase.shape, *(1,) * (4 - phase.dim()))
+            phase = phase.expand(slices, *ahead, *spatial)
         for axis, n in enumerate(grid):
-            y = _resize_centre(y, axis + 1, n)
-            mask = _resize_centre(mask, axis, n)
-        y, mask = (y * mask)[:, None], mask.contiguous()
+            at = axis + len(ahead)
+            y = _resize_centre(y, at + 1, n)
+            mask = _resize_centre(mask, at, n)
+            if ahead:
+                phase = _resize_centre(phase, at + 1, n)
+        y, mask = y * mask, mask.contiguous()
+        y = y if ahead else y[:, None]
     else:
         grid = spatial
+        if slice_phase is not None:
+            along = tuple(phase.shape[1:])
+            if along != wanted[: len(along)]:
+                raise ValueError(
+                    f"slice_phase {tuple(phase.shape)} does not go along the "
+                    f"leading axes of the samples {wanted}"
+                )
+            phase = phase.reshape(*phase.shape, *(1,) * (len(wanted) - len(along)))
+            phase = phase.expand(slices, *wanted)
         if radius is not None:
             grid = tuple(min(2 * math.ceil(radius), n) for n in spatial)
             near = traj.square().sum(-1) <= radius**2
             y, traj = y[:, near], traj[near]
+            phase = None if slice_phase is None else phase[:, near]
         y = y.reshape(coils, 1, -1).contiguous()
         traj = traj.reshape(-1, len(grid)).contiguous()
     # As smooth as on the whole grid.  (bartorch's _scaled_sobolev takes the
@@ -193,21 +256,35 @@ def nlinv(
     smooth = [a * (m / n) ** 2 for n, m in zip(spatial, grid, strict=True)]
     if oversampling is None:
         oversampling = 1.0 if traj is None else 2.0
-
-    W = SmoothMaps(coils, grid, smooth, b, oversampling, y.device)
-    G = JointCoils(_Image(grid, real, traj is not None), coils, W)
+    together = slice_phase is not None
+    whole = (slices, *grid) if together else grid
+    W = SmoothMaps(
+        *(coils, whole, [None, *smooth] if together else smooth),
+        *(b, oversampling, y.device),
+    )
+    G = JointCoils(_Image(whole, real, traj is not None), coils, W)
     if traj is None:
-        axes = range(2, 2 + len(grid))
-        F = FFT(G.oshape, axes=axes)
-        E: LinearOperator = Sampling(mask, G.oshape) @ F
+        F = FFT(G.oshape, axes=range(len(G.oshape) - len(grid), len(G.oshape)))
+        if together:  # the image's own axis has length one
+            onto = (coils, slices, *grid)
+            # The samples left out have no phase, and no factor of their own.
+            row = (phase * mask).movedim(0, 1).contiguous()
+            F = FFT(onto, axes=(2, 3)) @ Reshape(onto, G.oshape)
+            E: LinearOperator = Mix(row, onto, axis=1) @ F
+        else:
+            E = Sampling(mask, G.oshape) @ F
         size_of_data = float(torch.view_as_real(y).square().sum().sqrt())
     else:
         # The last steps look for what is left of the data once the image is
         # taken off, with little to hold them: a transform good to 1e-3 left the
         # image 2 % off on a CPU and 20 % on a card.  This one is no slower.
-        E = DynamicNUFFT(traj[None], G.oshape, tolerance=1e-5, upsampling=2.0)
+        fine = dict(tolerance=1e-5, upsampling=2.0)
+        if together:
+            fine["slice_phase"] = phase.reshape(slices, -1)
+        E = DynamicNUFFT(traj[None], G.oshape, **fine)
         # Off the grid BART's data are the gridded images.
         size_of_data = float(torch.view_as_real(E.H(y)).square().sum().sqrt())
+    size_of_data /= math.sqrt(slices)  # as much for each, as BART has it
     if size_of_data == 0:
         raise ValueError("no data at the centre of k-space")
     x = irgnm(
@@ -217,9 +294,10 @@ def nlinv(
     )
     # From the unitary transform of the small grid to that of the large one.
     grown = math.sqrt(math.prod(spatial) / math.prod(grid))
-    found = CoilFit(x[:0], G.kernels(x), oversampling, grid)
+    found = CoilFit(x[:0], G.kernels(x), oversampling, whole, together)
     image = G.model(x[:1])[0] * found.rss() * (size_of_data / 100.0)
-    return CoilFit(image, grown * found.kernels, oversampling, spatial)
+    spatial = (slices, *spatial) if together else spatial
+    return CoilFit(image, grown * found.kernels, oversampling, spatial, together)
 
 
 def partial_fourier_range(mask: torch.Tensor, axis: int) -> tuple[int, int] | None:

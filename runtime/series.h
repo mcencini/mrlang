@@ -214,7 +214,12 @@ struct Within {
   int32_t maps, order[8]; // the map of each unknown
   int32_t at[24]; // of the matrix's lower triangle, for `factor`: which volume it is
   float apart[8]; // what a map that is not in `order` is divided by, or zero
+  // Something stands between M and M^T, mr.Voxelwise(density=True): then the real
+  // unknowns are first and M is told apart for the imaginary parts, behind the other.
+  // For `within` which half: M is THERE and M^T is BACK.  For `factor` either.
+  int32_t part;
 };
+enum Part { WHOLE, THERE, BACK };
 constexpr int MOST = 6; // unknowns that these are compiled for
 
 MRLANG_HD constexpr int lower(int i, int j) { return i * (i + 1) / 2 + j; }
@@ -235,16 +240,8 @@ MRLANG_HD Half half(float f) { // to the nearest, ties to even
 #define MRLANG_UNROLL
 #endif
 
-/// M = L^-1 for that matrix, scaled, = L L^T.  M^T M stays positive whatever bfloat16
-/// rounds.
-template <int P> MRLANG_HD void factor(const Within &q, const float *in, Half *out, int64_t v) {
-  float b[P * (P + 1) / 2];
-  const float rss = q.rss ? q.rss[v] : 1.f, size = std::hypot(q.scale[v].x, q.scale[v].y);
-  const int C = P - q.reals;
-  MRLANG_UNROLL for (int i = 0; i < P; ++i)
-    MRLANG_UNROLL for (int j = 0; j <= i; ++j)
-      b[lower(i, j)] = in[q.at[lower(i, j)] * q.voxels + v] * rss * (i >= C ? size : 1.f) * (j >= C ? size : 1.f) +
-                       (i == j ? q.shift : 0.f);
+/// A symmetric matrix by its lower triangle becomes M = L^-1, with L L^T that matrix.
+template <int P> MRLANG_HD void inverted(float (&b)[P * (P + 1) / 2]) {
   MRLANG_UNROLL for (int j = 0; j < P; ++j) { // Cholesky, in place
     float d = b[lower(j, j)];
     MRLANG_UNROLL for (int k = 0; k < j; ++k) d -= b[lower(j, k)] * b[lower(j, k)];
@@ -262,7 +259,32 @@ template <int P> MRLANG_HD void factor(const Within &q, const float *in, Half *o
       MRLANG_UNROLL for (int k = j + 1; k < i; ++k) a += b[lower(i, k)] * b[lower(k, j)];
       b[lower(i, j)] = -a * b[lower(i, i)];
     }
+}
+
+/// M for that matrix, scaled.  M^T M stays positive whatever bfloat16 rounds.
+template <int P> MRLANG_HD void factor(const Within &q, const float *in, Half *out, int64_t v) {
+  float b[P * (P + 1) / 2];
+  const float rss = q.rss ? q.rss[v] : 1.f, size = std::hypot(q.scale[v].x, q.scale[v].y);
+  const int C = P - q.reals;
+  const auto unit = [&](int i) { return (q.part ? i < q.reals : i >= C) ? size : 1.f; };
+  const auto matrix = [&](int first) { // from that unknown on; one in front
+    MRLANG_UNROLL for (int i = 0; i < P; ++i)
+      MRLANG_UNROLL for (int j = 0; j <= i; ++j)
+        b[lower(i, j)] = j < first ? float(i == j)
+                                   : in[q.at[lower(i, j)] * q.voxels + v] * rss * unit(i) * unit(j) +
+                                         (i == j ? q.shift : 0.f);
+  };
+  matrix(0);
+  inverted<P>(b);
   MRLANG_UNROLL for (int i = 0; i < P * (P + 1) / 2; ++i) out[i * q.voxels + v] = half(b[i]);
+  if (!q.part)
+    return;
+  matrix(q.reals);
+  inverted<P>(b);
+  int to = P * (P + 1) / 2;
+  MRLANG_UNROLL for (int i = 0; i < P; ++i)
+    MRLANG_UNROLL for (int j = 0; j <= i; ++j)
+      if (j >= q.reals) out[to++ * q.voxels + v] = half(b[lower(i, j)]);
 }
 
 /// M^T M r in the first n unknowns.
@@ -303,6 +325,34 @@ template <int P> MRLANG_HD void within(const Within &q, const cx *in, cx *out, i
       const cx a = in[i * q.voxels + v];
       out[i * q.voxels + v] = {a.x / q.apart[i], a.y / q.apart[i]};
     }
+}
+
+/// One half of that, M or M^T, where something stands between them.
+template <int P> MRLANG_HD void halfway(const Within &q, const cx *in, cx *out, int64_t v) {
+  float x[P], y[P];
+  const cx scale = q.scale[v];
+  const float size = std::hypot(scale.x, scale.y);
+  const cx turn = size > 0 ? cx{scale.x / size, scale.y / size} : cx{1.f, 0.f};
+  const bool there = q.part == THERE;
+  MRLANG_UNROLL for (int i = 0; i < P; ++i) {
+    const cx a = in[q.order[i] * q.voxels + v], b = there && i >= q.reals ? a * conj(turn) : a;
+    x[i] = b.x, y[i] = there && i < q.reals ? 0.f : b.y;
+  }
+  float u[P] = {}, w[P] = {};
+  int from = P * (P + 1) / 2;
+  MRLANG_UNROLL for (int i = 0; i < P; ++i)
+    MRLANG_UNROLL for (int k = 0; k <= i; ++k) {
+      const float m = value(q.factor[lower(i, k) * q.voxels + v]);
+      there ? u[i] += m * x[k] : u[k] += m * x[i];
+      if (k < q.reals)
+        continue;
+      const float n = value(q.factor[from++ * q.voxels + v]);
+      there ? w[i] += n * y[k] : w[k] += n * y[i];
+    }
+  MRLANG_UNROLL for (int i = 0; i < P; ++i) {
+    const cx a{u[i], w[i]};
+    out[q.order[i] * q.voxels + v] = !there && i >= q.reals ? a * turn : a;
+  }
 }
 
 /// Entry i of what is behind the maps.
