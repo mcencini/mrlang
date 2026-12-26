@@ -475,6 +475,34 @@ blips do. A phase that a slice has on every line, such as that of its band in th
 (`_slices_apart`). `A.N` at 4 x 240 x 240, 12 coils, 4 cores: 58 to 5 ms with such phases, and 74 to 6 ms without blips,
 which went by time segments. Their solves on a card have images of known phase in half the size as well.
 
+#### Samples on ramps inside a solve
+
+`E = S @ A` has its samples where the ramps of the readout gradient take them (`S`, a matrix along the readout), and in
+`E.N` the product `S^H S` is one `n x n` matrix between the lines' mask and its adjoint. That matrix kept the mask from
+being read with the transforms beside it, so every coil went to its whole grid and back. `_lattice._between_lists` puts
+lists of the acquired lines on both sides of the matrix; each side then takes its short transforms, or the echo train's
+own kernel with a field map (`LineTimes.on_lines`), and only the lines of the coils are held in between. Masks that differ
+from frame to frame, or keep more than three quarters of the lines, stay on the grid; so does the row of phases of slices
+excited together without a field map, whose resampling already skips the lines left out.
+
+Whole solves, 12 coils, known phase, 4 cores, ms / MiB added, before and after (`bench/epi_solves.py --ramps`):
+
+| | 10 CG | total variation, 5 ADMM |
+|---|---|---|
+| 32 x 432 x 496 | 3892 / 791 to 2071 / 458 | 6300 / 871 to 3983 / 543 |
+| the same with a field map | 6136 / 2266 to 2695 / 605 | 9818 / 2397 to 4385 / 726 |
+| 90 x 128 x 128 | 824 / 191 to 465 / 112 | 1286 / 219 to 740 / 133 |
+| 4 x 240 x 240 | 54 / 53 to 40 / 14 | |
+| the same with a field map | 117 / 105 to 77 / 22 | |
+
+Tried and not built:
+
+- `F_x^H S^H S F_x` is a real convolution along the readout of the image (to 1e-14), which would drop the transforms along
+  the readout. They are about 8 % of the product, and it needs kernels of its own.
+- Resampling a frame once, outside a solve, with the samples near a point taken as they are and 8 numbers for each group
+  far from it: 0.31 of the products at 496 and 0.36 at 400 for an error of 3e-7, where the symmetric matrix has 0.5. In C++
+  on 4 cores 24 to 11 ms at 496, but about 1 of the 10 ms of a frame on a card.
+
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
 went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934

@@ -397,6 +397,88 @@ def test_ramps_are_resampled_everywhere_where_every_line_counts():
     assert "lines that were acquired" in (P @ R).plan()
 
 
+def on_ramps(A, symmetric=True):
+    """``A`` with its samples where ramps take them, and what ``A.N`` of it runs."""
+    n = A.oshape[-1]
+    grid = (torch.arange(n) - n // 2).to(torch.float64) / n
+    end = 1.4 if symmetric else 1.3
+    taken = 0.5 * torch.sin(torch.linspace(-1.4, end, 2 * n, dtype=torch.float64))
+    E = mr.RampResampling(grid, taken, n, A.oshape, regularization=0) @ A
+    return E, _lattice.stand_in(E.N, torch.device("cpu"))
+
+
+LISTS = "plain", "phase", "frames", "weights", "partial", "flat", "slices"
+
+
+@pytest.mark.parametrize("field", [False, True])
+@pytest.mark.parametrize("kind", LISTS)
+def test_the_normal_on_ramps_goes_by_lists_of_the_acquired_lines(kind, field):
+    nz, ny, nx = shape = 4, 24, 32
+    g = torch.Generator().manual_seed(4)
+    maps = torch.randn(COILS, *shape, dtype=torch.complex64, generator=g)
+    keep = lines((nz, ny), 3, 2, 1).float()
+    phase = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
+    images = shape
+    if kind == "weights":
+        keep = keep * (0.5 + torch.rand(keep.shape, generator=g))
+    if kind == "partial":
+        keep[:, :6] = 0
+    if kind == "frames":
+        images = (3, *shape)
+    if kind == "flat":
+        A = mr.Sense(maps[:, 0], mask=(torch.arange(ny) % 3 == 1).float()[:, None])
+    elif kind == "slices":
+        turn = torch.arange(nz)[:, None] * torch.arange(ny) / 9
+        turn = torch.polar(torch.ones(nz, ny), 2 * math.pi * turn)
+        A = mr.Sense(
+            maps.transpose(0, 1),
+            sets=True,
+            mask=(torch.arange(ny) % 3 == 1).float()[:, None],
+            slice_phase=turn[:, :, None],
+        )
+    else:
+        A = mr.Sense(maps, images, mask=keep, phase=phase if kind == "phase" else None)
+    if field:
+        y, x = torch.meshgrid(
+            *(torch.linspace(-1, 1, n) for n in (ny, nx)), indexing="ij"
+        )
+        off = 40 * y + 20 * x**2
+        off = off if kind == "flat" else off.expand(shape).contiguous()
+        A = mr.FieldCorrected(A, off, 5e-4 * torch.arange(ny)[:, None])
+    listed = kind != "slices"  # their row of phases keeps the grid
+    if field:  # only where the kernels of echo trains are
+        train = next(f for f in A._factors() if hasattr(f, "on_lines"))
+        listed = train.on_lines() is not None
+        assert listed or kind == "weights" or not _runtime.jit_enabled()
+    for symmetric in (True, False):
+        E, ran = on_ramps(A, symmetric)
+        (R,) = (f for f in ran._factors() if isinstance(f, mr.RampResampling))
+        if listed:
+            assert math.prod(R.ishape) < 0.75 * math.prod(A.oshape)
+        x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+        x = x.real.to(x.dtype) if kind == "phase" else x
+        want = E.H(E(x))
+        assert (E.N(x) - want).norm() < 2e-6 * want.norm()
+
+
+@pytest.mark.parametrize("kind", ["random", "all lines", "frames of their own"])
+def test_the_normal_on_ramps_keeps_the_grid_where_a_list_does_not_pay(kind):
+    shape = 4, 24, 32
+    g = torch.Generator().manual_seed(4)
+    maps = torch.randn(COILS, *shape, dtype=torch.complex64, generator=g)
+    keep, images = torch.ones(4, 24, 1), shape
+    if kind == "random":
+        keep = (torch.rand(4, 24, 1, generator=g) < 0.3).float()
+    if kind == "frames of their own":
+        one = lines((4, 24), 3, 2, 1).float()
+        keep, images = torch.stack([one, one.roll(1, 1)]), (2, *shape)
+    E, ran = on_ramps(mr.Sense(maps, images, mask=keep))
+    assert _lattice._between_lists(E.N, torch.device("cpu")) is None
+    x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
+    want = E.H(E(x))
+    assert (E.N(x) - want).norm() < 2e-6 * want.norm()
+
+
 # --- slices excited together -----------------------------------------------------
 
 

@@ -472,11 +472,12 @@ class _Train:
         z = (self.partitions[None] + self.folds * k) % (self.folds * self.count)
         return z, self.lines
 
-    def to_samples(self, x: torch.Tensor, got: torch.Tensor) -> None:
-        """The samples of an image, into those of all lines."""
+    def to_samples(self, x: torch.Tensor, got: torch.Tensor, place=None) -> None:
+        """The samples of an image, into those of all lines; ``place``: of the acquired
+        lines alone, as ``rows`` has them."""
         from ._apply import _run
 
-        at = self._at()
+        at = self._at() if place is None else place
         for coil, into in zip(_run(self.there, x.contiguous()), got, strict=True):
             some = coil.flatten(1, 2)[:, self.slots]
             some = self.F(some)
@@ -486,7 +487,7 @@ class _Train:
 
     def rows(self) -> tuple[torch.Tensor, torch.Tensor]:
         """The acquired lines of a coil among those of its grid, in order, and where in
-        that list what the transform gives has its own: for ``to_image(place=)``."""
+        that list what the transform gives has its own: ``place`` of the other two."""
         z, line = self._at()
         rows = line if self.partitions is None else z * self.ny + line
         rows, place = rows.view(self.count, -1).flatten().sort()
@@ -742,16 +743,19 @@ class LineTimes(LinearOperator):
     def from_lines(self) -> tuple[LinearOperator, torch.Tensor] | None:
         """The adjoint from the acquired lines alone, ``(coils, lines, x)``, and their
         rows on the grid (``_lattice.from_lines``); None where the grid is needed."""
-        own = self.own
-        single = self.oshape == (own.nz, own.ny, own.nx)[-len(self.oshape) :]
-        train = own.in_one() if self.adjoint and single and own.live is None else None
-        if train is None:
+        found = self.on_lines() if self.adjoint else None
+        if found is None or len(found.ishape) > 3:
             return None
-        rows, place = train.rows()
+        own, rows = self.own, found.rows
         parts = 1 if own.added else own.nz
         coils = torch.arange(own.coils, device=rows.device)[:, None]
-        listed = (rows + coils * parts * own.ny).flatten().cpu()
-        return _FromLines(self, train, place), listed
+        return found, (rows + coils * parts * own.ny).flatten().cpu()
+
+    def on_lines(self) -> _OnLines | None:
+        """The same with the acquired lines alone for the grid, ``(coils, lines, x)``,
+        a series with its frames in front; None where that takes the grid as well."""
+        train = self.own.in_one() if self.own.live is None else None
+        return None if train is None else _OnLines(self, train)
 
     def _frame(self, x: torch.Tensor, got: torch.Tensor, maps_of) -> None:
         """One image of a series, to ``got``, which holds zeros."""
@@ -804,23 +808,41 @@ class LineTimes(LinearOperator):
         return f"LineTimes{'.H' if self.adjoint else ''}"
 
 
-class _FromLines(LinearOperator):
-    """``A^H`` of an echo train on the acquired lines alone, ``(coils, lines, x)``."""
+class _OnLines(LinearOperator):
+    """An echo train to its acquired lines alone, ``(coils, lines, x)`` for every frame,
+    which are the ``rows`` of the grid, and ``A^H`` from them."""
 
     _native = True
 
-    def __init__(self, back: LineTimes, train: _Train, place: torch.Tensor) -> None:
-        self.train, self.place, self.image = train, place, back.own.field.shape
-        self.ishape = back.own.coils, place.numel(), back.own.nx
-        self.oshape = back.oshape
+    def __init__(self, A: LineTimes, train: _Train) -> None:
+        self.train, (self.rows, self.place) = train, train.rows()
+        self.image = tuple(A.own.field.shape)
+        self.ishape, self.oshape = A.ishape, A.oshape
+        frames = math.prod(A.oshape if A.adjoint else A.ishape) // math.prod(self.image)
+        lines = A.own.coils, self.place.numel(), A.own.nx
+        lines = (frames, *lines) if frames > 1 else lines
+        if A.adjoint:
+            self.ishape = lines
+        else:
+            self.oshape = lines
+        self.adjoint = A.adjoint
+
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
 
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         got = x.new_empty(self.oshape) if out is None else out
-        self.train.to_image(x, got.view(self.image), self.place)
+        run = self.train.to_image if self.adjoint else self.train.to_samples
+        lines = -1, *(self.ishape if self.adjoint else self.oshape)[-3:]
+        came, goes = (-1, *self.image), lines
+        if self.adjoint:
+            came, goes = goes, came
+        for some, y in zip(x.view(came), got.view(goes), strict=True):
+            run(some, y, self.place)
         return got
 
     def _name(self) -> str:
-        return "LineTimes.H of the acquired lines"
+        return f"LineTimes{'.H' if self.adjoint else ''} of the acquired lines"
 
 
 class LineTimesNormal(LinearOperator):

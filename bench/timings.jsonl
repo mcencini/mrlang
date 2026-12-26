@@ -1304,3 +1304,19 @@
 {"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv, complex", "ms": 99.5, "added_MiB": 392, "commit": "12a0943d"}
 {"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field, pairs", "ms": 174, "added_MiB": 183, "commit": "7b2ba7ee"}
 {"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field, complex", "ms": 174, "added_MiB": 445, "commit": "12a0943d"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2, grids", "ms": 3891.9, "added_MiB": 791, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2, lists", "ms": 2070.5, "added_MiB": 458, "commit": "after d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2-field, grids", "ms": 6135.5, "added_MiB": 2266, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "l2-field, lists", "ms": 2694.9, "added_MiB": 605, "commit": "after d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv, grids", "ms": 6299.7, "added_MiB": 871, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv, lists", "ms": 3983.2, "added_MiB": 543, "commit": "after d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv-field, grids", "ms": 9817.8, "added_MiB": 2397, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-col32-c12", "variant": "tv-field, lists", "ms": 4384.5, "added_MiB": 726, "commit": "after d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "l2, grids", "ms": 824.2, "added_MiB": 191, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "l2, lists", "ms": 465.4, "added_MiB": 112, "commit": "after d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "tv, grids", "ms": 1285.7, "added_MiB": 219, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-caipi2mm-c12", "variant": "tv, lists", "ms": 740.1, "added_MiB": 133, "commit": "after d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2, grids", "ms": 53.6, "added_MiB": 53, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2, lists", "ms": 39.5, "added_MiB": 14, "commit": "after d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2-field, grids", "ms": 116.5, "added_MiB": 105, "commit": "d3d436ee"}
+{"device": "4 cores", "case": "epi-ramps-mb1mm-c12", "variant": "l2-field, lists", "ms": 77.2, "added_MiB": 22, "commit": "after d3d436ee"}
