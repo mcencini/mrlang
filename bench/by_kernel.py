@@ -52,6 +52,19 @@ def grouped(events: list[dict]) -> tuple[list[tuple], float]:
     return sorted(rows, key=lambda r: -r[-1]), idle
 
 
+def waits(events: list[dict]) -> list[tuple]:
+    """``(us, before, after)``: where nothing ran, the longest first."""
+    ran = sorted((e for e in events if e.get("cat") in RUNS), key=lambda e: e["ts"])
+    found, last = collections.Counter(), None
+    for e in ran:
+        if last and e["ts"] > last["ts"] + last["dur"]:
+            pair = short(last["name"]), short(e["name"])
+            found[pair] += e["ts"] - last["ts"] - last["dur"]
+        if not last or e["ts"] + e["dur"] > last["ts"] + last["dur"]:
+            last = e
+    return [(us, *pair) for pair, us in found.most_common()]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="+", choices=sorted(CASES), metavar="case")
@@ -79,7 +92,8 @@ def main():
         with tempfile.TemporaryDirectory() as work:
             trace = pathlib.Path(work) / "trace.json"
             prof.export_chrome_trace(str(trace))
-            rows, idle = grouped(json.loads(trace.read_text())["traceEvents"])
+            events = json.loads(trace.read_text())["traceEvents"]
+        rows, idle = grouped(events)
         each = 1e-3 / case.iters
         total = sum(r[-1] for r in rows) + idle
         print(f"== {case.name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
@@ -88,6 +102,9 @@ def main():
                 shape = f"up to {blocks:5d} blocks of {'x'.join(map(str, block))}"
                 took = f"{us * each:8.3f} ms {times / case.iters:7.1f} x"
                 print(f"{took} {us / times:8.1f} us, {shape}  {kernel}")
+        for us, before, after in waits(events):
+            if us > 0.005 * total:
+                print(f"{us * each:8.3f} ms idle from {before[:40]} to {after[:40]}")
         sys.stdout.flush()
         del run
         torch.cuda.empty_cache()

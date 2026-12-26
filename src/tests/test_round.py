@@ -132,3 +132,4 @@ def test_kernels_of_a_trace_are_added_up_by_name():
     assert idle == 2
     assert [(r[1], r[3], r[4]) for r in rows] == [(8, 2, 40), (9, 1, 5)]
     assert rows[0][0].startswith("strided_kernel<") and rows[1][0] == "k_axpy"
+    assert by_kernel.waits(events) == [(2, rows[0][0], "k_axpy")]
