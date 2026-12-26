@@ -430,7 +430,7 @@ inline std::vector<Pass> lines(const Operator &op) {
 /// what it does in a pass of a line kernel (A40: 9.7e9 of 1.31e10 steps x points a second).
 constexpr double IN_PLANES = 0.74;
 /// Shared memory a processor gives its blocks (fitted.h; more on some cards).
-constexpr size_t SHARED = 100 << 10;
+constexpr size_t SHARED = planes::ROOM;
 
 /// The one pass of a flat normal operator whose slices stay in the cache of a card with so
 /// many processors (runtime/cuda/lines/plane.cuh), if that is how it runs: `lines` are its

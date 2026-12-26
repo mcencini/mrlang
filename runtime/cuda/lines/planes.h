@@ -50,6 +50,9 @@ constexpr Batch together(size_t held, size_t count, size_t wide, size_t coils, s
 /// What two blocks of 256 threads leave of a processor's registers: no third one.
 constexpr int TOGETHER = 2;
 
+/// Bytes of shared memory a processor gives its blocks, a little less than there are.
+constexpr size_t ROOM = 100 << 10;
+
 /// Values of shared memory of a line kernel's block: its table, spread, and a tile of T
 /// lines, which leaves room for that but with sixteen lines.
 constexpr size_t shared_values(size_t P, size_t T) {
@@ -66,7 +69,7 @@ inline double steps(int64_t n) {
   if (odd == 1)
     return std::max(twos, 1.0);
   int64_t outer = odd;
-  if (odd > 25) // MRLANG_LINES_ONCE
+  if (odd > 7) // MRLANG_LINES_ONCE
     for (int64_t a = 3; a < 32; a += 2)
       if (odd % a == 0 && odd <= a * a) {
         outer = a;
@@ -103,15 +106,10 @@ struct Laid {
 /// A table's values, spread (transform.h, `Roots::place`).
 constexpr size_t table(size_t P) { return P - 1 + (P - 1) / 16 + 1; }
 
-/// Columns of a block: a line of the cache, 64 bytes.  With 7 or 5, where these fill the
-/// card's processors better, planes are slower (A40, 8 coils: 192 x 192^2 4.6 to 5.4 ms, zero-filled
-/// 192 x 256^2 25.4 to 28.7).
-constexpr unsigned COLUMNS = 8;
-
-inline Laid laid(const Slices &s) {
-  const size_t T = COLUMNS;
+/// The blocks of a slice with T columns each.
+inline Laid laid(const Slices &s, size_t T) {
   Laid a;
-  a.T0 = COLUMNS;
+  a.T0 = unsigned(T);
   const size_t K = (s.n1 + T - 1) / T * s.count;
   size_t rows = (s.P0 + K - 1) / K;
   a.turns = 1;
@@ -126,35 +124,63 @@ inline Laid laid(const Slices &s) {
   a.K = unsigned(K);
   const auto lines = [](size_t P, size_t T) { return shared_values(P, T) - (P + P / 16); };
   a.tile = std::max(lines(s.P0, T), lines(s.P1, rows * s.count));
-  a.room = 8 * (table(s.P0) + table(s.P1) + a.tile + s.n0 * T);
+  a.room = 8 * (table(s.P0) + (s.P1 == s.P0 ? 0 : table(s.P1)) + a.tile + s.n0 * T);
   a.each = 2 * (double(T * s.P0) * steps(int64_t(s.P0)) +
                 double(rows * a.turns * s.count * s.P1) * steps(int64_t(s.P1)));
   return a;
 }
+
+/// Columns of a block: the first that lets a processor hold two blocks.  Half as many blocks
+/// wait for each other with 16 as with 8, and a processor with one block idles while it
+/// waits.  A40, 8 coils, ms with 16, 8, 6 and 4 columns, and by passes:
+///
+///     512 x 64^2   2.0    2.4     -      -      2.4
+///     512 x 96^2   4.3    4.0     -      -      5.3
+///     256 x 128^2  2.7    3.1     -      -      4.6
+///     192 x 192^2  6.4 *  4.6     -      -      8.2
+///     256 x 256^2   -    10.9    14.1   16.6   19.2
+///     64 x 384^2    -    14.3 *  9.9     -     12.4
+///     20 x 512^2    -     7.0 *   -      5.6    6.5     (* one block a processor)
+///
+/// 12, 7 and 5 are slower than 8 wherever 8 fits: columns are read in parts of 64 or 32
+/// bytes.
+#ifndef MRLANG_PLANE_COLUMNS /* a test may name one */
+#define MRLANG_PLANE_COLUMNS 16, 8, 6, 4
+#endif
+constexpr size_t COLUMNS[] = {MRLANG_PLANE_COLUMNS};
 
 /// The layout on a card of so many processors, or none.  `held(room)`: the blocks with so
 /// many bytes of shared memory that a processor holds.
 ///
 /// All blocks of a slice wait for each other, so what counts is how evenly the
 /// processors are filled.  None where they stand idle for more than a fifth of what they
-/// could do: passes over all slices are faster then (A40, ms, planes and passes: rank 4, 128 x
-/// 128^2, 128 of 168 blocks 16.4 and 15.1; 64 x 192^2, 96 of them 27.5 and 22.2; zero-filled
-/// 192 x 256^2, 64 of 84 25.4 and 24.4).
+/// could do, or a quarter with two blocks each and no matrix: passes over all slices are
+/// faster then (A40, ms, planes and passes: rank 4, 128 x 128^2, 128 of 168 blocks 16.4 and
+/// 14.8; 64 x 192^2, 96 of them 27.5 and 22.2; zero-filled 192 x 256^2, 64 of 84 25.4 and 23.9,
+/// 129 of 168 23.2).
 template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
   if (s.count * s.n0 * s.n1 > MOST)
     return {};
-  Laid a = laid(s);
-  if (!a)
-    return {};
-  const size_t most = size_t(std::min(held(a.room), TOGETHER)) * processors;
-  a.slices = std::min(most / a.K, s.items);
-  if (a.slices == 0)
-    return {};
-  a.rounds = (s.items + a.slices - 1) / a.slices;
-  if (5 * s.items * a.K < 4 * a.rounds * most)
-    return {};
-  a.pairs = a.slices * a.K > processors;
-  return a;
+  const auto on = [&](size_t T, int blocks) -> Laid {
+    Laid a = laid(s, T);
+    if (!a || held(a.room) < blocks)
+      return {};
+    const size_t most = size_t(blocks) * processors;
+    a.slices = std::min(most / a.K, s.items);
+    if (a.slices == 0)
+      return {};
+    a.rounds = (s.items + a.slices - 1) / a.slices;
+    const size_t idle = blocks == TOGETHER && s.count == 1 ? 4 : 5; // one part in so many
+    if (idle * s.items * a.K < (idle - 1) * a.rounds * most)
+      return {};
+    a.pairs = a.slices * a.K > processors;
+    return a;
+  };
+  for (const size_t T : COLUMNS)
+    if (T < 16 || (s.P0 & (s.P0 - 1)) == 0) // slower with a factor of 3 (96^2)
+      if (const Laid a = on(T, TOGETHER))
+        return a;
+  return on(8, 1);
 }
 
 } // namespace mrlang::planes

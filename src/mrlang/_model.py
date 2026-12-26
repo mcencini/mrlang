@@ -808,10 +808,10 @@ class IRGNMBlock(torch.nn.Module):
             # Its image has not been through the prior: within the bounds here.
             return self.prior.prox(new, 0.0)
 
-    def _last(self) -> IRGNMBlock:
+    def _last(self, iters: int) -> IRGNMBlock:
         """The step that ends a fit whose others are by ``mr.Voxelwise``."""
         other = copy.copy(self)
-        other.cg_iters, other.precond = self.precond.last, None
+        other.cg_iters, other.precond = iters, None
         return other
 
     def _with_prior(self, b, normal, x, k: int, recorded: bool) -> torch.Tensor:
@@ -919,6 +919,7 @@ def irgnm(
     with torch.no_grad():
         for _ in range(iters - 1):
             state = block(state)
-    if isinstance(precond, Voxelwise) and precond.last and iters > 1 and not recorded:
-        block = block._last()
+    if isinstance(precond, Voxelwise) and iters > 1 and not recorded:
+        ending = precond.ending(x0.shape[1:])
+        block = block._last(ending) if ending else block
     return block(state).x if iters > 0 else x0.clone()

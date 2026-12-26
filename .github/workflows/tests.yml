@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A push makes the run of the one before it needless; it leaves no files to anybody.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   core:
     runs-on: ubuntu-24.04

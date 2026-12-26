@@ -191,10 +191,12 @@ def test_the_matrix_of_a_period_gives_all_of_them(shots):
 
 def echo_train(kind, nz, ny, nx):
     """An encoding of whole lines with a time each, in the ways ``_Tables`` knows: a
-    lattice, every line, partitions sampled at random, slices together."""
+    lattice, every line, some shots, partitions sampled at random, slices together."""
     maps, y = cplx(COILS, nz, ny, nx), torch.arange(ny)
     z = torch.arange(nz)[:, None]
     times = (y - ny // 2) * 0.7e-3
+    if kind == "shots":  # three, each a little later than the one before
+        times = 2e-3 * (y // 6) + 1e-4 * (y // 2 % 3)
     if kind == "together":
         phase = torch.polar(torch.ones(nz, ny, 1), torch.rand(nz, ny, 1))
         E = mr.Sense(
@@ -218,7 +220,14 @@ def echo_train(kind, nz, ny, nx):
 @pytest.mark.parametrize("nx", [1, 37])
 @pytest.mark.parametrize(
     ("kind", "nz"),
-    [("lattice", 6), ("lines", 1), ("lines", 4), ("random", 5), ("together", 4)],
+    [
+        ("lattice", 6),
+        ("lines", 1),
+        ("lines", 4),
+        ("shots", 4),
+        ("random", 5),
+        ("together", 4),
+    ],
 )
 def test_two_tables_are_the_matrices(kind, nz, nx, few, monkeypatch):
     """Of all places together, though a few are worked on at a time."""

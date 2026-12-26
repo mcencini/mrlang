@@ -121,6 +121,28 @@ Counted again over 24 kernels: reads and writes of arrays and spills 10,751
 before both changes, 1,825 after. What is left is the matrix of nine or more
 coefficients.
 
+### In the card's cache
+
+The passes over a volume wait for the slow memory, which hides what the transform
+itself costs. In the cache it shows. A transform by itself on an A40, 5 MiB of lines, us a
+launch (an empty one takes 1.9):
+
+| | rows 256 | rows 512 | columns 256 | columns 512 |
+| --- | --- | --- | --- | --- |
+| before | 9.6 | 11.6 | | |
+| the frequencies' order by the card's bit reversal | 7.1 | 8.9 | 7.4 | 9.0 |
+| straight between cache and registers | 5.8 | 8.0 | 5.9 | 7.3 |
+| the same, length known to the compiler | 5.1 | 6.5 | 5.1 | 6.2 |
+| cuFFTDx | 5.5 | 5.4 | 9.5 | 17.6 |
+| cuFFT | 5.0 | 5.2 | | |
+
+The order of the frequencies was found bit by bit, some five instructions a bit. The
+bit reversal is one, and every kernel has it. Straight ends (`straight.h`) and lengths in
+the code are for the planes in the cache only (`planes-in-cache.md`): a volume gains
+nothing from the first (above).
+
+Two blocks that meet at a counter wait 0.8 to 1.05 us each time.
+
 ## Which machine
 
 - **CPU:** every library is built per instruction level (x86-64, -v3 with AVX2,
@@ -141,12 +163,12 @@ How many threads a block has and how many lines lie side by side in it depends o
 the card's registers and shared memory, on the length, and on how many lines
 there are for each processor. The rule in `lines.cuh` (`threads_for`, `tile_of`,
 `spread`) was read off an RTX 4060 and an A40. With `MRLANG_FIND_BLOCKS=1` it is where
-a search starts (off until a card has shown that it never loses):
+a search starts (off by default, see the table):
 
 1. A pass that is about to launch makes a `Launch` (`lines.cuh`), which asks
    `found()` (`support.cu`) for its blocks. The launch is known by its kernel, its
    direction and its sizes. A new one runs by the rule and is noted, and
-   `_choices.blocks` looks it up in the wisdom.
+   `_choices.hear` looks it up in the wisdom.
 2. If nothing is known, the next launches of the solve are the trials. Two marks
    (`cudaEvent`) around each give its time on the card. They are read when they
    have arrived; nothing waits for them, and while the card is behind the best
@@ -165,19 +187,21 @@ it tries, and nothing is run or held besides it. With `MRLANG_WISDOM=0`, in a
 process group without wisdom, and while `tune_lines` has set something by hand,
 the rule holds.
 
-On an A40, before that last comparison, ms by the rule and as found, with the same memory and bits:
+On an A40, median ms by the rule and as found, with the same memory and bits:
 
 | normal operator | rule | found | whole card, MiB |
 |---|---|---|---|
-| Cartesian 192^3, 8 coils, rank 4 | 57.88 | 54.90 | 1912 |
-| Toeplitz 192^3, 4 coils | 16.18 | 15.93 | 990 |
-| the same, rank 4, our transform | 66.84 | 66.17 | 2936 |
+| Cartesian 192^3, 8 coils, rank 4 | 56.80 | 55.16 | 1912 |
+| Cartesian 192^3, 8 coils, two runs | 9.56, 10.10 | 9.40, 9.79 | 966 |
+| Toeplitz 192^3, 4 coils, two runs | 16.16, 16.24 | 15.97, 16.01 | 990 |
+| the same, rank 4, our transform | 66.90 | 66.22 | 2936 |
 | Toeplitz 128^3 and 256^3, rank 1 and 4; 32 x 432 x 496, rank 4; 512^2, 64 coils, rank 4 | | within 0.1 % | |
-| Cartesian 192^3, 8 coils | 8.96 | 8.97 | 966 |
-| Cartesian 32 x 432 x 496, 8 coils | 9.45 | 9.50 | 954 |
+| Cartesian 32 x 432 x 496, 8 coils, two runs | 8.77, 8.78 | 8.84, 8.84 | 954 |
 
-The last two had left the rule for one lucky time. The search takes some 10 to 300
-applications, which are up to 9 % slower meanwhile.
+The last row loses 0.7 %, both times: a pass of length 32 is faster by itself with the
+blocks found (0.38 to 0.30 ms) and the whole is not. Why is not known. One to three
+percent in some cases does not pay for a loss in another, so the search stays off
+unless it is asked for. It takes some 10 to 300 applications, which are slower meanwhile.
 
 Trials on a likeness came first: one pass on zeros in the scratch memory. They
 chose worse than the rule on an A40: 256^3 went from 35.5 to 40.7 ms, 128^3 from 4.28 to

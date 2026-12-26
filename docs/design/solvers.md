@@ -119,25 +119,29 @@ L1 norm are mostly `A.N` and conjugate gradients, which were in C++ before, so
 there the gain is memory. A step costs about 80 us of Python, whatever its size, and
 its lists take 1 to 3 ms to make for a new operator.
 
-Small images, where the host sets the time: `bench/layers.py cuda 96` on an A40
-(8aeb527e), training eight steps, ms and MiB:
+Small images, where the host sets the time: `bench/layers.py cuda 96` and `cuda 192` on
+an A40 (23f5f443), training eight steps, ms and MiB:
 
 | | PyTorch | | C++ | |
 |---|---|---|---|---|
-| 96^3, 4 coils: IST, L1 | 19.4 | 167 | 15.2 | 85 |
-| FISTA, L1 | 20.1 | 173 | 15.9 | 85 |
-| ADMM, total variation | 138 | 318 | 88 | 224 |
-| ADMM, generalized | 811 | 932 | 128 | 416 |
-| 192^2, 8 coils: IST, L1 | 5.9 | 6.9 | 6.9 | 3.5 |
-| FISTA, L1 | 6.4 | 7.2 | 7.0 | 3.5 |
-| ADMM, total variation | 27.8 | 10.3 | 10.1 | 6.8 |
+| 96^3, 4 coils: IST, L1 | 19.2 | 167 | 15.0 | 85 |
+| FISTA, L1 | 19.9 | 173 | 15.7 | 85 |
+| ADMM, total variation | 137 | 318 | 88 | 224 |
+| ADMM, generalized | 812 | 932 | 128 | 416 |
+| 384^2, 8 coils: IST, L1 | 7.4 | 28 | 6.9 | 15 |
+| FISTA, L1 | 8.0 | 30 | 7.2 | 15 |
+| ADMM, total variation | 43.8 | 43 | 26.3 | 28 |
+| 192^2, 8 coils: IST, L1 | 5.4 | 6.9 | 5.9 | 3.5 |
+| FISTA, L1 | 6.0 | 7.2 | 6.8 | 3.5 |
+| ADMM, total variation | 24.0 | 10.3 | 9.9 | 6.8 |
 
 IST and FISTA took 23.5 and 27.6 ms at 96^3 before, for three things the host did at
 every layer: PyTorch's table of all memory statistics, for two of its numbers; a wait
 for the card to read a step size (`read_once` in `_blocks.py`); a new plan of slabs and
-of lists. At 384^2 IST went from 16 to 10.7 ms, against 8.4 in PyTorch: on flat images a
-node of PyTorch's graph costs more in Python than the three or four operations it is
-made of, with half the memory.
+of lists. At 384^2 a fourth took IST from 8.6 to 6.9 ms: the line kernels were
+started through Python, 17 times a step, and now by the lists themselves
+(`runtime/common/lines.h`). At 192^2 the card works for 0.7 of the 5.9 ms; the rest is
+the layers' Python, once a layer in each direction.
 
 On an A40, `bench/layers.py cuda 192`, eight steps; the two ADMM rows with
 differences at 192^3 at 99ad8ee, the rest at be7d988 and the same since; training is milliseconds
@@ -443,6 +447,31 @@ The conversion is one pass, as every 256 entries have a unit of their own (`Stor
 takes no longer than a copy. The gradients by the learned numbers change by 1e-5 to
 2e-4, those by the data by 8e-4: at an entry whose magnitude is just at the threshold the
 derivative jumps.
+
+### What a step does beside its products
+
+Traced on an A40 (23f5f443), Cartesian lines, 8 coils, ms an iteration:
+
+| | products | everything else | of which |
+|---|---|---|---|
+| FISTA, wavelets, 256^3 | 19.2, one | 3.7 | wavelets there and back 2.1, `z -= s (g - b)` 0.92, momentum 0.74 |
+| ADMM, total variation, 192^3 | 51.8, five | 10.8 | conjugate gradients 6.5, the prior and its right-hand side 2.6 |
+
+The products were still by lines there; by planes at 256^3 one takes about 11. The card
+waits for the host 1 to 2 % of the time. The vector passes move their arrays at 545 to
+580 GB/s, all that the memory has, so only fewer trips would help. What is left to join:
+
+- the momentum in the last level of the wavelet, 4 arrays in place of 5: 0.35 ms;
+- the gradient step in the product's last store, 3 arrays in place of 5: 0.45 ms. Or in
+  the first level of the wavelet, but its coefficients then need an array of their own.
+- In conjugate gradients nothing: with one pass for x, r and p the next one has to read r
+  for the two inner products that this needs, 11 arrays either way.
+
+Together 5 to 6 % of a FISTA step, for a change in every line kernel and in the wavelets.
+Not built.
+
+FISTA from a zero start makes one product less than it has iterations: the first is of
+zeros. This holds for the solves behind its gradients too, which start there.
 
 ### A stack of images
 
@@ -867,8 +896,10 @@ exactly a proximal step; `edges="periodic"` is.
 - `Pool`: every array of the solve, by number. All programs share one, and with
   it the intermediate arrays.
 - `Program`: an operator as a list of steps between arrays. Compiled kernels are
-  called directly. The NUFFT, PyTorch functions and operators that run in slabs
-  are callbacks.
+  called directly, on a card also the generated line kernels: which library is tried
+  first, what its answers mean, and which kernel stands in, is written once, in
+  `runtime/common/lines.h`, for the loops and for Python. The NUFFT, PyTorch functions
+  and operators that run in slabs are callbacks.
 - `ProxStep`: a proximal step. The library's own priors run in C++ (soft
   thresholding with joint axes, L2, non-negativity, low rank, wavelets with
   random shifts). Subclasses and functions are callbacks.

@@ -161,6 +161,58 @@ cases. Not taken yet, by number of catalog forms: transforms that are not
 over the last axes (stacks, 28), a matrix that is not packed (14), a matrix
 per item.
 
+## A matrix kept as a run of every line
+
+Radial and spiral samples leave the corners of k-space empty, and the function of
+A^H A is small there.  bartorch leaves those places out (`compress_psf`,
+src/csrc/substitute/nufft_finufft.c) through a table with a number for every
+voxel.  On its frequency sets that is a small part of the function; on the
+zero-filled grid of a 256^3 image it is 512 MiB.  A line through a ball or a
+cylinder meets it in one run, so here the table has two numbers a line, where the
+run lies in what is kept, and its start and length: 2 MiB (`runs` on `mri.mix`).
+
+The innermost pass asks for its line's run once (`Row` in EmitLines.cpp,
+`mixed_row` in lines.cuh); a line with nothing (18 % of them) is not
+transformed at all.  The form exists for 3-D zero-filled volumes with a real
+matrix in bfloat16, whole and in two or four units; kernels of other forms are
+what they were, byte for byte.
+
+It is for the user to ask for (`NUFFT(compress=True)`, `mr.Sense(compress=True)`),
+since it changes A^H A.  The plan says how much is kept and the norm of what is
+not, which bounded the error on noise in every case tried.  Kept are the places
+within four cells of the image's grid of a sample, 57 % at 256^3.  Fifteen steps of
+conjugate gradients against those with the whole function, `|x - x0| / |x0|`:
+
+| samples | one cell | two | four |
+| --- | --- | --- | --- |
+| radial, 64^3, rank 1 | 2.3e-4 | 2.4e-5 | 1.8e-5 |
+| the same, weighted for their density | 3.0e-2 | 3.8e-3 | 1.7e-3 |
+| radial, 64^3, rank 4, weighted | 5.6e-2 | 1.4e-3 | 6.3e-4 |
+| spirals, 32^3, rank 4, weighted | 4.9e-2 | 5.2e-3 | 7.5e-4 |
+| spirals, 32^3, few samples | 1.4e-2 | 1.3e-2 | 6.5e-3 |
+| half a sphere, 32^3 | 0.2 | 1.0 | 3.6 |
+
+**The last row is not to be used.**  Where samples leave part of k-space empty and
+neither a prior nor `lam` settles the image there, A^H A has eigenvalues near
+zero; what is left out makes some of them negative, and conjugate gradients
+diverge.  mrlang warns when far less is kept than samples in all directions need.
+With one coefficient the function is a tenth of rank 4's and is kept whole.
+
+A40, 256^3, 6 coils, rank 4 (`bench_tolerance.py only=kept`), whole and kept, with the
+most the card held.  The image's error is against gridding at a tolerance of 1e-6:
+
+| | normal, ms | MiB | solve, s | MiB | image's error |
+| --- | --- | --- | --- | --- | --- |
+| 0.6 M samples, 20 steps | 208.5, 193.8 | 8491, 6765 | 4.40, 4.10 | 10806, 9592 | 1.8e-3, 1.8e-3 |
+| the same with 8 GB | 388.7, 334.6 | 5547, 5245 | 8.62, 8.21 | 7211, 6536 | 3.6e-3, 3.6e-3 |
+| Deli-CS, 5.0 M samples, 34 steps | 208.6, 194.8 | 8765, 7130 | 9.26, 8.67 | 12104, 10469 | 1.7e-3, 1.7e-3 |
+
+So it is worth 7 % of the time and 20 % of the memory of a normal operator on the whole
+card, 14 % and 5 % with 8 GB, and 5 to 7 % of a solve's time.  A radial training step
+(`bench_whole.py enc=radial`) takes 24.9 s for 26.2 on the whole card and 1.2 GiB less.
+With 8 GB it changes nothing (28.9 s): the plan takes gridding there, which holds no
+function.
+
 ## A matrix per item
 
 With the items between the coefficients and the grid (the normal of a mask

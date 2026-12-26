@@ -64,19 +64,26 @@ def _matrices(field: torch.Tensor, times: torch.Tensor, lines: torch.Tensor):
     return torch.complex(angle.cos().mul_(size), angle.sin().mul_(size))
 
 
+def _goes_on(times: torch.Tensor, lines: torch.Tensor, p: int) -> bool:
+    """Whether the lines and their times go on after ``p`` lines as they began, but for
+    one shift."""
+    times, lines = times.to("cpu", torch.float64)[: len(lines)], lines.cpu()
+    moved, later = lines[p:] - lines[:-p], times[p:] - times[:-p]
+    near = 1e-7 * float(times.abs().max())
+    return bool((moved == moved[0]).all() and ((later - later[0]).abs() <= near).all())
+
+
 def _blocks(times: torch.Tensor, lines: torch.Tensor) -> tuple[int, int] | None:
     """``(lines in a block, blocks)`` where the lines and their times go on in every
     block as in the first, but for a shift: the entry of a matrix is then one of a
     line in its block times one of the block.  A few lines beyond the last are part of
     the last block.  The sizes are those a processor sums in registers."""
-    times, lines = times.to("cpu", torch.float64), lines.cpu()
-    near, best = 1e-7 * float(times.abs().max()), None
+    best = None
     for p in (8, 12, 16):
         many = -(-len(lines) // p)
         if many < 2:
             break
-        moved, later = lines[p:] - lines[:-p], times[p:] - times[:-p]
-        if bool((moved == moved[0]).all() and ((later - later[0]).abs() <= near).all()):
+        if _goes_on(times, lines, p):
             work = many * (p + 1.5)  # the maps are read once for every block
             best = min(best or (work, p, many), (work, p, many))
     return best and best[1:]
@@ -85,15 +92,44 @@ def _blocks(times: torch.Tensor, lines: torch.Tensor) -> tuple[int, int] | None:
 def _period(times: torch.Tensor, lines: torch.Tensor) -> int | None:
     """After how many lines, 8 or a few more, the lines and their times go on as they
     began, but for one shift: with one shot always, with ``s`` after a multiple."""
-    times, lines = times.to("cpu", torch.float64), lines.cpu()
-    near = 1e-7 * float(times.abs().max())
     for p in range(8, 17):
         if len(lines) < 2 * p:
             return None
-        moved, later = lines[p:] - lines[:-p], times[p:] - times[:-p]
-        if bool((moved == moved[0]).all() and ((later - later[0]).abs() <= near).all()):
+        if _goes_on(times, lines, p):
             return p
     return None
+
+
+#: Half of the lines in a run of ``Echoes``, and the runs that a block of a card holds.
+HALF, RUNS = 4, 64
+
+
+def _train(times, lines, kz, size, around: int, ny: int):
+    """``(runs, weights, steps)`` for ``Echoes``, of lines ``lines`` at ``times`` and
+    ``kz``, known but for multiples of ``around``, with weights ``size``: None where
+    the echoes of a shot do not follow each other evenly."""
+    near = 1e-7 * float(times.abs().max())
+    for shots in range(1, min(16, len(lines) - 1) + 1):
+        a, b, c = (v[shots:] - v[:-shots] for v in (lines, times, kz))
+        turns = (c - c[0]) / around
+        off = float((turns - turns.round()).abs().max())
+        if bool((a == a[0]).all()) and float((b - b[0]).abs().max()) <= near:
+            if off < 1e-5:
+                break
+    else:
+        return None
+    line, time, part = float(a[0]), float(b[0]), float(c[0])
+    runs, weights, odd = [], [], 2 * HALF - 1
+    for shot in range(shots):
+        for i in range(shot, len(lines), 2 * HALF * shots):
+            some = size[i::shots][: 2 * HALF]
+            weights.append(torch.nn.functional.pad(some, (0, 2 * HALF - len(some))))
+            ky, z = 2 * (float(lines[i]) - ny // 2) + odd * line, 2 * float(kz[i])
+            runs.append((float(times[i]) + odd / 2 * time, ky, z + odd * part))
+    if len(runs) > RUNS:
+        return None
+    steps = torch.tensor([time / 2, line, part])
+    return torch.tensor(runs), torch.stack(weights).float(), steps
 
 
 class Lines:
@@ -113,7 +149,7 @@ class Lines:
         self.folded = None if added else self._regular()
         self.period = _period(times, lines)
         self.blocks = _blocks(times, lines) if self.device.type == "cpu" else None
-        self._compiled = None
+        self._compiled = self._normal = None
         self.folds = 1 if self.folded is None else self.nz // self.folded[0]
         if self.blocks is not None:
             # (blocks, partitions that fall on each other, which, lines, 1), and none
@@ -151,6 +187,55 @@ class Lines:
         size = (size * spacing**-0.5).expand(turns.shape)
         phases = torch.polar(size, -2 * math.pi * turns.double())
         return count, phases.to(self.device, torch.complex64)
+
+    def in_one(self) -> LinearOperator | None:
+        """``A^H A`` as one launch on a card, where the lines are an echo train and the
+        kernel is installed."""
+        if self._normal is None:
+            self._normal = (self._as_train(),) if self.device.type == "cuda" else ()
+        return self._normal[0] if self._normal else None
+
+    def _as_train(self) -> LinearOperator | None:
+        w = self.weights.cpu().to(torch.complex128)
+        size, folds = w.abs().amax(0), self.nz
+        if self.added:
+            if float((w.abs() - size).abs().max()) > 1e-5 * float(size.max()):
+                return None
+            # Slices excited together: a phase that goes on evenly from one to the next.
+            z = torch.arange(self.nz)[:, None] - self.nz // 2
+            turn = 2 * math.pi / self.nz
+
+            def even(kz):
+                along = -turn * z * kz
+                return w[self.nz // 2] * torch.polar(torch.ones_like(along), along)
+
+            kz = torch.zeros(w.shape[1], dtype=torch.float64)
+            if self.nz > 1:  # from two slices, and then from what all are off by
+                kz = -(w[1] * w[0].conj()).angle() / turn
+                off = (w * even(kz).conj()).angle()
+                off = off - off.mean(0)
+                kz = (
+                    kz
+                    - (z * off).sum(0) / (z - z.double().mean()).square().sum() / turn
+                )
+            if float((even(kz) - w).abs().max()) > 1e-5 * float(size.max()):
+                return None
+        elif self.folded is None:
+            return None
+        else:
+            folds = self.folds
+            kz = (w != 0).int().argmax(0).double() - self.nz // 2
+            size = size * folds**-0.5
+        times, lines = self.times.cpu().double(), self.lines.cpu().double()
+        made = _train(times, lines, kz, size * self.ny**-0.5, folds, self.ny)
+        if made is None:
+            return None
+        runs, weights, steps = (v.to(self.device) for v in made)
+        N = echoes_normal(self.maps, self.field, runs, weights, steps, folds)
+        N._whole = True  # its kernel walks the coils itself, with none of their volumes
+        if _runtime.jit_enabled() or _runtime.has_kernel(N, self.device)[0]:
+            return N
+        return None
 
     def compiled(self) -> bool:
         """Whether the kernels of ``_Tables`` are installed, or may be made here."""
@@ -255,6 +340,36 @@ def by_tables(one, maps, block) -> LinearOperator:
     return E @ Multiply(block, shape[2:])
 
 
+class Echoes(LinearOperator):
+    """The lines of an echo train for every coil and place along the readout, from the
+    phase of each voxel as it goes on from line to line (``mri.echoes``):
+    ``(coils, z, y, x)`` to ``(coils, z that are left, runs, lines of a run, x)``."""
+
+    def __init__(self, field, runs, weights, steps, folds: int, coils: int) -> None:
+        self.given = field, runs, weights, steps
+        self.folds = folds
+        nz, ny, nx = field.shape
+        self.ishape = coils, nz, ny, nx
+        self.oshape = coils, nz // folds, *weights.shape, nx
+
+    def _emit(self, e) -> str:
+        size = self.given[2].shape[1]
+        types = "?x?x?", "?x3", f"?x{size}", "3"
+        types = [f"tensor<{t}xf32>" for t in types]
+        names = [e.weight(w, t) for w, t in zip(self.given, types, strict=True)]
+        return e.emit(
+            f"mri.echoes {', '.join(names)}, {e.size(self.folds)} : "
+            f"{', '.join(types)} as {self.type}"
+        )
+
+
+def echoes_normal(maps, field, runs, weights, steps, folds: int) -> LinearOperator:
+    """``A^H A`` by ``Echoes``: one launch on a card (LowerEchoes.cpp)."""
+    E = Echoes(field, runs, weights, steps, folds, len(maps))
+    C = Coils(maps, field.shape)
+    return C.H @ E.H @ E @ C
+
+
 class _Tables:
     """``A^H A`` for a few places along the readout, with the matrices as products of
     two small tables, which the compiled kernels multiply as they sum: they are never
@@ -267,6 +382,11 @@ class _Tables:
     def __init__(self, own: Lines, places: int, few: int) -> None:
         self.own, self.few = own, few
         size, many = self.size, self.many = own.blocks
+        #: Lines of a block after which they go on as they began, one with one shot.
+        self.shots = next(
+            (p for p in range(1, size) if _goes_on(own.times, own.lines[:size], p)),
+            size,
+        )
         folds = own.folds
         volume = folds * few, own.ny, places
         new = {"dtype": torch.complex64, "device": own.device}
@@ -298,10 +418,9 @@ class _Tables:
             angle = (field * time).add_(whole).mul_(2 * math.pi)
             return torch.complex(angle.cos(), angle.sin())  # polar: 7 times slower
 
-        def grow(table, count, each):
-            """The rest of a table from its first entry: twice as many at a time, by
-            one factor, a multiplication for a sine and a cosine."""
-            done = 1
+        def grow(table, count, each, done=1):
+            """The rest of a table from its first ``done`` entries: twice as many at a
+            time, by one factor, a multiplication for a sine and a cosine."""
             while done < count:
                 more, k = min(done, count - done), done * each
                 step = turn(times[k] - times[0], lines[k] - lines[0])
@@ -309,8 +428,10 @@ class _Tables:
                 done += more
 
         one = self.one.transpose(0, 1)
-        torch.mul(turn(times[0], lines[0] - own.ny // 2), own.ny**-0.5, out=one[0])
-        grow(one, size, 1)
+        for j in range(self.shots):
+            at = turn(times[j], lines[j] - own.ny // 2)
+            torch.mul(at, own.ny**-0.5, out=one[j])
+        grow(one, size, 1, self.shots)
         self.block[0].fill_(1)
         grow(self.block, self.many, size)
 
@@ -535,7 +656,7 @@ class LineTimesNormal(LinearOperator):
         self.own, self.ishape, self.oshape = own, tuple(ishape), tuple(ishape)
         if own.live is not None:
             self._live = own.live
-        if self.ishape == tuple(own.maps.shape[1:]):
+        if self.ishape == tuple(own.maps.shape[1:]) and own.in_one() is None:
             self._apart = Apart(own, self.ishape)
 
     def _reversed(self) -> LinearOperator:
@@ -563,6 +684,16 @@ class LineTimesNormal(LinearOperator):
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         own = self.own
         frames = x.to(own.device).view(-1, own.nz, own.ny, own.nx)
+        N = own.in_one()
+        if N is not None:
+            from ._apply import _run
+
+            into = torch.empty_like(frames) if out is None else out.view(frames.shape)
+            for image, to in zip(frames, into, strict=True):
+                done = _run(N, image, to if to.data_ptr() != image.data_ptr() else None)
+                if done.data_ptr() != to.data_ptr():
+                    to.copy_(done)
+            return into.view(self.oshape).to(x.device) if out is None else out
         got = torch.empty_like(frames)
         if own.blocks is not None and own.compiled():
             for few, places, where in own.pieces():

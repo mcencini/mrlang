@@ -3,7 +3,7 @@ Toeplitz function and a solve, 3-D radial data with a real temporal basis.
 
     python src/tests/bench_tolerance.py [cpu|cuda] [n=192] [coils=8] [rank=4]
         [spokes=32] [iters=30] [budget=8G] [only=A^H|function|none] [bartorch=1]
-        [batch=1]
+        [batch=1] [compress=1]
     python src/tests/bench_tolerance.py cuda case=delics [data=DIR]
     python src/tests/bench_tolerance.py cpu case=delics solve=0
     python src/tests/bench_tolerance.py cuda case=delics card=8G only=none
@@ -19,6 +19,9 @@ up to 15 grid cells apart at 256^3; ``turns=`` sets another number.
 ``card=8G`` fills a larger card until that much is free, and ``only=vectors``
 puts none, one, two ... of the arrays of cg and admm in host memory by hand, then
 what the caller holds too.
+
+``compress=1`` (or ``only=kept`` for nothing else) also keeps the function only where
+the samples reach (``NUFFT(compress=True)``), against the whole one.
 
 Errors are against everything at 1e-6 with an upsampling of 2; the image's is
 that of ``iters`` steps of conjugate gradients with one of the two varied and
@@ -233,17 +236,17 @@ def main():
     samples = traj.shape[0] * traj.shape[1]
     print(f"{device}, {n}^3, {coils} coils, rank {rank}, {samples / 1e6:.1f} M samples")
 
-    def encoding(how):
-        how = dict(tolerance=how[0], upsampling=how[1])
+    def encoding(how, **more):
+        how = dict(tolerance=how[0], upsampling=how[1], **more)
         if "batch" in given:
             how["max_batch"] = int(given["batch"])
         return mr.Sense(maps, traj=traj, basis=basis, weights=weights, **how)
 
-    def normal(how):
+    def normal(how, **more):
         """The normal operator with its function made, by a first use."""
         _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = how
         _nufft._FUNCTIONS.clear()  # or an equal one alive would be shared
-        N = encoding(BEST).N
+        N = encoding(BEST, **more).N
         N(zero)
         return N
 
@@ -327,6 +330,19 @@ def main():
             text = f"{how[0]:g}, {how[1]:g} | {took:.3f} | {taken} | {errors}"
             print(f"| function + one use | {text} |", flush=True)
             del M
+    if "compress" in given or only == "kept":
+        for how, more in ((SETTINGS[0], {}), (SETTINGS[0], {"compress": True})):
+            M = normal(how, **more)
+            print(*(line for line in M.plan(device).splitlines() if "function" in line))
+            once, this, taken = seconds(lambda: M(b), 5)  # noqa: B023
+            took, image, high = seconds(lambda: solve(M, b), 1)  # noqa: B023
+            text = f"{1e3 * once:.1f} ms, {taken}; the solve {took:.2f} s, {high}"
+            errors = f"{off(this, reference):.1e} | {off(image, exact):.1e}"
+            name = "kept where the samples reach" if more else "whole"
+            print(
+                f"| {name} | {how[0]:g}, {how[1]:g} | {text} | {errors} |", flush=True
+            )
+            del M, this, image
 
 
 if __name__ == "__main__":

@@ -7,8 +7,9 @@ far from plain torch.fft.
 KIND: slices (Cartesian lines, maps for every slice), filled (slices of a Toeplitz
 normal, transforms of twice the size), subspace (the same with a real matrix across
 RANK coefficients, 4 unless given behind COILS), volume (that of an image of ITEMS x
-P x P with RANK coefficients: no planes, but the same transforms) or cine (frames of one
-slice, each with lines of its own).
+P x P with RANK coefficients: no planes, but the same transforms) cine (frames of one
+slice, each with lines of its own) or lines (a volume whose readout of ITEMS places lies
+last in memory).
 One case and one way per process, chosen from outside:
 
     MRLANG_WISDOM=0                                    as mrlang chooses
@@ -98,9 +99,27 @@ def cine(items, P, coils, _):
     return N, torch.randn(items, P, P, **new), plain
 
 
+def lines(items, P, coils, _):
+    """bench/cases.py, cg-lines: a volume of P x P phase encodes, its readout of ITEMS
+    places last in memory."""
+    new = dict(dtype=torch.complex64, device="cuda")
+    maps = torch.randn(coils, P, P, items, **new)
+    mask = (torch.rand(P, P, 1, device="cuda") < 0.4).float()
+
+    def plain(x):
+        order = torch.fft.ifftshift(mask, (0, 1))
+        y = torch.zeros_like(x)
+        for m in maps:
+            k = torch.fft.fft2(m * x, dim=(0, 1)) * order
+            y += m.conj() * torch.fft.ifft2(k, dim=(0, 1))
+        return y
+
+    return mr.Sense(maps, mask=mask).N, torch.randn(P, P, items, **new), plain
+
+
 def problem(kind, items, P, coils, rank=4):
     torch.manual_seed(0)
-    if kind in ("subspace", "volume", "cine"):
+    if kind in ("subspace", "volume", "cine", "lines"):
         return globals()[kind](items, P, coils, rank)
     new = dict(dtype=torch.complex64, device="cuda")
     image, N = (items, P, P), 2 * P if kind == "filled" else P

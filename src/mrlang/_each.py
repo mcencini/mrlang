@@ -94,8 +94,7 @@ def _called(prior, shape, device) -> bool:
     from . import priors
 
     if type(prior) is priors.Average:
-        lib = _native.solver_library(device.type)
-        if not hasattr(lib, f"mrlang_{device.type}_averages"):
+        if _native.solver_library(device.type) is None:
             return True
         return any(_called(p, shape, device) for p in prior.priors)
     if type(prior) not in (priors.LocallyLowRank, priors.LocallySparse):

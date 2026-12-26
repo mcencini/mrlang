@@ -38,9 +38,8 @@ def test_every_item_is_done_once(threads, count):
 @pytest.mark.parametrize("dtype", (torch.complex64, torch.complex128))
 @pytest.mark.parametrize("joint", ((), (0,), (-1,), (0, 2), (1, 3), (0, 1, 2, 3)))
 def test_shrinking_in_compiled_code(dtype, joint):
-    lib = solver_library("cpu", dtype == torch.complex128)
-    if not hasattr(lib, "mrlang_cpu_shrink"):
-        pytest.skip("the module is older than its source: tools/build_modules.py")
+    if solver_library("cpu", dtype == torch.complex128) is None:
+        pytest.skip("the solver module is not built")
     x = cplx(3, 4, 5, 37, seed=1).to(dtype)
     x[0, 0, 0, :5] = 0
     size = x.abs()

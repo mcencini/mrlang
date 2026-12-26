@@ -14,8 +14,7 @@ AXES = -2, -1
 
 
 def built() -> bool:
-    lib = solver_library("cpu")
-    return lib is not None and hasattr(lib, "mrlang_cpu_averages")
+    return solver_library("cpu") is not None
 
 
 compiled = pytest.mark.skipif(not built(), reason="the solvers are not built")
