@@ -25,7 +25,7 @@ enum {
   MRLANG_NUFFT_PER,       // samples of a block of threads
   MRLANG_NUFFT_TIMED,     // 1: wait after each stage and add its time up
   MRLANG_NUFFT_THREADS,   // of a block that spreads; 0: 256
-  MRLANG_NUFFT_LINES,     // 0: cuFFT also where our passes take the grid
+  MRLANG_NUFFT_LINES,     // 0: cuFFT also where our passes take the grid; 2: never in two trips
   MRLANG_NUFFT_TUNES
 };
 extern int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES];

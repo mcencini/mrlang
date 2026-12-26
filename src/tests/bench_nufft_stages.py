@@ -17,6 +17,7 @@ Ways, all at the same tolerance:
     default    spreading in fixed point, the transform by our own passes with the
                image's side in them (nufft_lines.cuh), where those take the grid
     cufft      cuFFT's transform, the image's side as its callbacks
+    three      the default held to three trips over the grid (not nufft_trips.cuh)
     passes     cuFFT's, the image's side as passes beside it
     method1, method2, method3    the default, spreading by cuFINUFFT's gpu_method
     before     method 2 (its own choice) and passes
@@ -53,6 +54,7 @@ WAYS = {
     "default": {},
     "cufft": {LINES: 0},
     "passes": {CALLBACKS: 0},
+    "three": {LINES: 2},
     "method1": {SPREADER: 1},
     "method2": {SPREADER: 2},
     "method3": {SPREADER: 3},
