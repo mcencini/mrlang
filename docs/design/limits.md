@@ -40,7 +40,9 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | Wavelet FISTA step without an encoding, 4 x 256^3 | 3.9 | | 16.0 | 4.1 | | 1604 | 1024 |
 | Low-rank step, one grid of 8^3, 4 x 256^3 | 1.9 | | 5.1 | 2.6 | | 0 | 0 |
 | Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 21.7 | 11 | | 154 | 0 |
-| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (estimate) | 230 | 900 | 1330 | 5.8 | 1.5 | 922 | |
+| `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (by hand) | 161 | 570 | 1130 | 7.0 | 1.98 | 922 | |
+| The same through 7 transforms a coil (by hand) | 28 | | | | | | |
+| Its Newton step, 5 products and the right-hand side (by hand) | 965 | 3420 | 6800 | 7.0 | 1.99 | 922 | |
 
 The upper part has the times of the eleventh round (`bench/rounds/12a0943.jsonl`); `ROUND` in the
 script names it. Memory is beside the user's data, what a call takes and what the operator keeps. (*) By the
@@ -99,8 +101,12 @@ Two cases can only be estimated:
 3. **Volumes, radial and iGROG: 2 to 3 times**, nearly all of it trips. The kernels reach 77 to 87 % of
    the memory's speed, so tuning them further brings a quarter at most. Taking y and x in
    one trip through the cache (three trips in all) would bring about twice the speed.
-4. **Fits with few samples an image: 6 times.** Of this 1.5 times is speed that today's passes do
-   not reach; the rest is trips.
+4. **Fits with few samples an image: 7 times, or 40.** A product of the T1 fit moves 140 bytes a voxel
+   for each image and coil: 54 between maps and images, 86 in the gridding. The rest of its time is samples
+   and waiting. But it need not transform 40 images: `exp(-t R)` and `t exp(-t R)` at the 40 times lie
+   within 8.5e-4 of 7 fixed curves for every `R` from 0 up (2.6e-4 with 8), and the gridding itself is
+   off by 1e-3. Each sample then adds up 7 values. That is the same fit to the accuracy of the
+   gridding, not a subspace that the user chose.
 5. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
    37.8 with the sums over blocks in passes of their own (`solvers.md`). The matrices are eight
    times the image and go to the card's memory and back once more, so the limit is not within reach.
