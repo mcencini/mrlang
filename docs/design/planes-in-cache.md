@@ -164,6 +164,19 @@ are images beside each other (`_encodings._slices_in_one_pass`). Two cases stay 
 - **Phases that move slices by whole places** (CAIPIRINHA): maps and images are moved instead, and
   the slices add up before the transform (`_encodings._moved`).
 
+A40, before and now, ms; ten steps of CG and FISTA (wavelets), five of ADMM with two steps
+of CG each (total variation); MiB beside the operands of the CG:
+
+| | product | CG | FISTA | ADMM | MiB |
+|---|---|---|---|---|---|
+| 256^2, 16 coils, 2 slices, 64 frames | 23.2 / 3.5 | 294 / 55 | 258 / 53 | 313 / 65 | 68 / 448 |
+| the same, 4 slices | 43.7 / 9.7 | 509 / 137 | 455 / 131 | 543 / 159 | 136 / 896 |
+| 2 slices, 3 coefficients, 8 contrasts | 11.1 / 2.2 | 123 / 30 | 111 / 29 | 136 / 34 | 78 / 168 |
+| 192^2, 32 coils, 3 slices, 2 coefficients, 8 contrasts | 15.6 / 1.7 | 167 / 21 | 150 / 20 | 180 / 24 | 60 / 98 |
+| 256^2, 16 coils, 4 slices, 2 coefficients | 1.97 / 0.49 | 20.4 / 5.7 | 18.7 / 5.6 | 22.0 / 6.9 | 56 / 16 |
+
+A solve of frames now holds the solver's arrays for all of them, where it went frame by frame.
+
 Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
 and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.
 
