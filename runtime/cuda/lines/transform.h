@@ -170,7 +170,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 
 /* A card gives every thread of a kernel the registers of its hungriest stage,
  * and holds fewer threads the more they are.  So the lengths that come up most,
- * powers of two times 3, 5, 7 or two or three of these, have kernels of their own
+ * powers of two times 3, 5, 7, 11, 13 or two or three of these, have kernels of their own
  * (`Light`), without the stage for any factor up to 31, which `Heavy` has for
  * all the others.  `Length` alone is every length in one kernel. */
 struct Light : Length {};
@@ -178,7 +178,9 @@ struct Heavy : Length {};
 
 MRLANG_BOTH bool is_light(const Length& l)
 {
-	return (l.outer <= 7) && (l.second <= 7);
+	const auto short_one = [](unsigned m) { return (m <= 7) || (11 == m) || (13 == m); };
+
+	return short_one(l.outer) && short_one(l.second);
 }
 
 MRLANG_DEVICE unsigned reversed(unsigned v, unsigned bits)
@@ -759,6 +761,12 @@ struct direct {
 
 			if (5 == m)
 				return odd_forward<5>(tile, Q, T, P, len, m, args...);
+
+			if (11 == m)
+				return odd_forward<11>(tile, Q, T, P, len, m, args...);
+
+			if (13 == m)
+				return odd_forward<13>(tile, Q, T, P, len, m, args...);
 		}
 
 		odd_forward<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
@@ -774,6 +782,12 @@ struct direct {
 
 			if (5 == m)
 				return odd_inverse<5>(tile, Q, T, P, len, m, args...);
+
+			if (11 == m)
+				return odd_inverse<11>(tile, Q, T, P, len, m, args...);
+
+			if (13 == m)
+				return odd_inverse<13>(tile, Q, T, P, len, m, args...);
 		}
 
 		odd_inverse<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
