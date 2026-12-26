@@ -410,3 +410,26 @@ def test_a_derivatives_transforms(points, built, monkeypatch, adjoint, with_maps
         got, there = samples[:2], before[1][:2]
         assert torch.equal(samples[2], before[1][2])
     assert off(got - there, want * 0.5 / scan.scale) < 1e-3
+
+
+def test_a_gradient_by_the_places_makes_its_kernels_once():
+    """One transform a coordinate: on a card their kernel is that of the first."""
+    A = mr.NUFFT(torch.rand(20, 3) * 8 - 4, (8, 8, 8))
+    plain, given = A._points.transform, []
+
+    class Card:
+        kind = "cuda"
+
+        def transform(self, adjoint, batch, image, samples, *, scale, kept):
+            plain(adjoint, batch, image, samples, scale=scale)
+            given.append((adjoint, kept))
+
+    points, A._points = A._points, Card()
+    x = torch.randn(8, 8, 8, dtype=torch.complex64)
+    for _ in range(3):
+        y = A._plain(x, False)
+    A._plain(y, True)
+    A._points = points
+    (_, first), *others, (back, last) = given
+    assert back and all(kept is first for _, kept in others) and last is not first
+    assert "_alone" not in A.H.__dict__

@@ -2347,7 +2347,9 @@ class NUFFT(LinearOperator):
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
         given = (adjoint, batch, *((out, x) if adjoint else (x, out)))
         if self._points.kind == "cuda":
-            self._points.transform(*given, scale=scale)
+            # A gradient by the trajectory takes one for every coordinate.
+            kept = self.__dict__.setdefault("_alone", {}).setdefault(adjoint, {})
+            self._points.transform(*given, scale=scale, kept=kept)
             return out
         self._points.run(*given)
         return out.mul_(scale)
