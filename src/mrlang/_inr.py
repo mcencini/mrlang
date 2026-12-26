@@ -92,6 +92,8 @@ class INR(NonlinearOperator):
             raise ValueError(f"no layer may have more than {WIDEST} units")
         if min(width, channels, coarsest) < 1 or layers < 0 or finest < coarsest:
             raise ValueError("sizes must be positive, and the finest grid the last")
+        if finest > max(shape):
+            raise ValueError("no grid may be finer than the voxels")
         self.shape, self.channels, self.scale = shape, int(channels), float(scale)
         spatial = (1,) * (3 - len(shape)) + shape
         ratio = (finest / coarsest) ** (1 / max(levels - 1, 1))
@@ -145,8 +147,17 @@ class INR(NonlinearOperator):
             theta.data_ptr(), None if grad is None else grad.data_ptr(), x.data_ptr(),
             **self._sizes,
         )  # fmt: skip
-        if getattr(lib, f"mrlang_{kind}_inr")(ctypes.byref(problem)):
-            raise MemoryError("no memory for the network's nodes")
+        given = [ctypes.byref(problem)]
+        if kind == "cuda":
+            given.append(torch.cuda.current_stream(theta.device).cuda_stream)
+        failed = getattr(lib, f"mrlang_{kind}_inr")(*given)
+        if failed == 2:
+            raise ValueError(
+                "on a card a network has one or two hidden layers of 32 units, up to "
+                "32 inputs (levels x features) and up to 4 channels"
+            )
+        if failed:
+            raise MemoryError(f"no memory for the network's nodes on {theta.device}")
 
     def _evaluate(self, theta: torch.Tensor) -> torch.Tensor:
         theta = _real(theta)

@@ -45,16 +45,16 @@ struct Problem {
 };
 
 /// Lines of nodes along x, and in a level.
-inline int64_t along(const int64_t *g) { return (g[2] + TOGETHER) / TOGETHER; }
-inline int64_t lines(const int64_t *g) { return (g[0] + 1) * (g[1] + 1) * along(g); }
-inline int64_t held(const Problem &p, int l) {
+MRLANG_HD int64_t along(const int64_t *g) { return (g[2] + TOGETHER) / TOGETHER; }
+MRLANG_HD int64_t lines(const int64_t *g) { return (g[0] + 1) * (g[1] + 1) * along(g); }
+MRLANG_HD int64_t held(const Problem &p, int l) {
   const int64_t all = lines(p.grid[l]);
   return all < p.slots ? all : p.slots;
 }
 
 /// Where the line of nodes (z, y, 8 x ...) is.  The hash is that of the paper
 /// (Teschner et al., 2003).
-inline int64_t slot(const Problem &p, int l, int64_t z, int64_t y, int64_t x) {
+MRLANG_HD int64_t slot(const Problem &p, int l, int64_t z, int64_t y, int64_t x) {
   const int64_t *g = p.grid[l];
   if (lines(g) <= p.slots)
     return (z * (g[1] + 1) + y) * along(g) + x;

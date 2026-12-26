@@ -1,9 +1,13 @@
 """An image as a small network of the place (``mr.INR``), against PyTorch."""
 
+import ctypes
+
+import card_on_host
 import mrlang as mr
 import pytest
 import torch
 from inr_torch import Reference, close
+from mrlang import _inr
 from mrlang._runtime import inr_library
 
 pytestmark = pytest.mark.skipif(
@@ -75,8 +79,56 @@ def test_a_reconstruction_descends_as_pytorchs_does():
     assert (G(ours) - image(theta)).norm() < 1e-2 * image(theta).norm()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_a_card_makes_the_same():
+    for how in ({}, {"channels": 4, "features": 3}, {"levels": 5, "layers": 1}):
+        G = mr.INR((40, 70, 66), table=2**12, **how)
+        theta, s = G.start(), torch.randn(G.oshape, dtype=torch.complex64)
+        there = theta.cuda()
+        assert close(G(there).cpu(), G(theta)) < 1e-5
+        slope = G.linearize(there).H(s.cuda()).cpu()
+        assert close(slope, G.linearize(theta).H(s)) < 2e-5
+
+
+@pytest.fixture(scope="module")
+def card(tmp_path_factory):
+    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
+        pytest.skip("no g++, or no C++ sources")
+    return card_on_host.build("inr", tmp_path_factory.mktemp("inr"))
+
+
+@pytest.mark.parametrize("case", ["one", "coefficients", "a slice"])
+def test_as_a_card_runs_it(case, card):
+    """The card's kernels, by a thread a lane: tiles that the image does not fill, and
+    more inputs than there are."""
+    shape, how = {
+        "one": ((5, 10, 12), {"levels": 5, "table": 2**7}),
+        "coefficients": ((4, 8, 9), {"channels": 4, "levels": 6, "features": 3}),
+        "a slice": ((13, 17), {"levels": 3, "layers": 1}),
+    }[case]
+    G = mr.INR(shape, coarsest=2, **how)
+    g = torch.Generator().manual_seed(1)
+    theta = G.start() + 0.1 * torch.randn(G.ishape, generator=g)
+    s = torch.randn(G.oshape, dtype=torch.complex64)
+    x, slope = torch.full(G.oshape, 7 + 0j), torch.zeros_like(theta)
+    for to, grad in ((x, None), (s.clone(), slope)):
+        problem = _inr._Problem(
+            theta.data_ptr(), None if grad is None else grad.data_ptr(), to.data_ptr(),
+            **G._sizes,
+        )  # fmt: skip
+        assert card(ctypes.byref(problem), None) == 0
+    assert close(x, G(theta)) < 1e-5
+    assert close(slope, G.linearize(theta).H(s)) < 2e-5
+
+
 def test_what_it_is_asked_for_is_checked():
-    for how in ({"table": 100}, {"levels": 17}, {"width": 500}, {"finest": 2}):
+    for how in (
+        {"table": 100},
+        {"levels": 17},
+        {"width": 500},
+        {"finest": 2},
+        {"finest": 32},
+    ):
         with pytest.raises(ValueError):
             mr.INR((16, 16, 16), **how)
     G = mr.INR((8, 8, 8), levels=2)

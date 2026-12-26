@@ -36,6 +36,20 @@ kernel is best for the scan, and gives that to the gradient.  No step transforms
 samples.  Threads add to the shared tables atomically, so the last digits of a gradient
 depend on their order; the image's do not.
 
+### On a card
+
+`runtime/cuda/inr.cu`: a block takes 8 x 8 x 4 voxels, a thread a voxel.
+
+- The nodes around the tile are read once into shared memory; a thread interpolates its
+  own from there.
+- A voxel's values in all layers stay in its thread's registers, 187 of them.  The weights
+  lie in constant memory, where a multiply-add takes its factor without a load, and the
+  loops over units are written out so that it can.  One network's weights are there at a
+  time; the next launch waits on the card, not the program, for the last that reads them.
+- The gradient of a layer's weights is a sum over voxels: inputs and slopes go through
+  shared memory, 64 KiB, and each thread sums four weights at a time over the tile.
+- Compiled for up to 16 and up to 32 inputs, one or two layers of 32 and 1 to 4 channels.
+
 ## Against PyTorch
 
 `bench/inr.py`, 3-D radial, 6 coils, one volume, 4 cores.  In PyTorch the network is written
@@ -74,9 +88,10 @@ of 5 for total variation; error against the known image, 4 cores.
 
 ## Not done
 
-- A card.  The interpolation along z and y suits a block for a slice, the layers a register
-  file; at 256^3 the layers are some 2e11 operations a step, 10 ms of an A40, and the tables
-  a few trips over the image.
+- Times on a card.  `runtime/cuda/inr.cu` is written and tested on a processor with a
+  thread a lane, not yet run on a card.  By count, 256^3, two layers of 32: 9.6e3 operations
+  a voxel for a step, 1.6e11 in all, 8 ms at an A40's best rate, some 13 with the sums over
+  voxels that go through shared memory, and about 20 bytes a voxel of the tables each way.
 - The image made inside the encoding's first pass, and the gradient taken in its last, so
   that neither lies in memory.
 - Losses other than least squares, and coefficients of a subspace on real cases (`channels`
