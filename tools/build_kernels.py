@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _apply, _encodings, _lattice, _layout  # noqa: E402
+from mrlang import _apply, _coils, _encodings, _lattice, _layout  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
@@ -338,6 +338,9 @@ def catalog() -> list[mr.LinearOperator]:
                         # slice, a function per pair of slices.
                         Cs = mr.Coils(c(2, 2, *small), (2, *small))
                         ops.append(Cs.H @ N @ Cs)
+                        # With a temporal basis beside the slices.
+                        Ce = _coils.Served(c(2, 1, *small), 2)
+                        ops.append(Ce.H @ N @ Ce)
                         # Segments along the readout (mr.Segmented): the
                         # image times each segment's weights goes in, and
                         # their conjugate sum comes out, in the same kernel.
@@ -381,6 +384,8 @@ def catalog() -> list[mr.LinearOperator]:
                         ops.append(C.H @ N @ C)
                         Cb = mr.Coils(maps, (2, *small), storage=torch.bfloat16)
                         ops.append(Cb.H @ N @ Cb)
+                        Ce = _coils.Served(c(2, 1, *small), 2)
+                        ops.append(Ce.H @ N @ Ce)
                     # Both with the function kept only where the samples
                     # reach, read through a table of places (bartorch's
                     # compress_psf): a set, and the image's own grid.
@@ -727,8 +732,11 @@ def catalog() -> list[mr.LinearOperator]:
             # Maps with a value for every coefficient, which is also what a
             # slab of one coil is (Coils shares its maps only when no other
             # size is one).
-            C = mr.Coils(c(2, 2, *small), (2, *small))
-            ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
+            for C in (
+                mr.Coils(c(2, 2, *small), (2, *small)),
+                _coils.Served(c(2, 1, *small), 2),
+            ):
+                ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
     # The same convolution a unit at a time (NUFFT._units): the first
     # `splits` axes by parity, under a ramp each and at the image's own
     # length, the others zero-filled.  Two splits are bartorch's pair of
@@ -799,6 +807,7 @@ def catalog() -> list[mr.LinearOperator]:
     for storage in (None, torch.bfloat16):
         ops += [_series(storage, own, m) for own in (False, True) for m in (None, r, c)]
         ops += [_series(storage, True, m, True) for m in (r, c)]
+        ops.append(_series(storage, matrix=c, each=True))
     for matrix in (None, r, c):
         for storage in (None, torch.bfloat16):
             ops.append(_columned((2, 2, 2), storage, matrix))
@@ -863,19 +872,25 @@ def _columned(
     return S @ N @ S if scaled else N
 
 
-def _series(storage=None, own=False, matrix=None, behind=False) -> mr.LinearOperator:
+def _series(
+    storage=None, own=False, matrix=None, behind=False, each=False
+) -> mr.LinearOperator:
     """Flat images whose patterns are alike along the readout, without the transform
     there (runtime/cuda/lines/series.cuh).  ``own``: each with maps of its own.
     ``matrix``: with coefficients in front and a packed matrix across them, or
-    ``behind`` the images."""
+    ``behind`` the images; ``each``: with a map for so many of them each."""
     from mrlang._layout import _LineMix, _Lines, _Placed
 
     if matrix is not None:
-        maps = c(2, 2, 1, 2, 2) if behind else c(2, 1, 2 if own else 1, 2, 2)
+        if behind or each:
+            maps = c(2, 2, 1, 2, 2)
+        else:
+            maps = c(2, 1, 2 if own else 1, 2, 2)
         if storage is not None:
             maps = torch.view_as_real(maps).to(storage)
-        ones = (2,) if behind else (1,) if own else (1, 2)
+        ones = (2,) if behind or each else (1,) if own else (1, 2)
         C = _Placed(maps, (2, 2, 2, 2), storage is not None, ones)
+        C._each = each
         F = mr.FFT(C.oshape, axes=(3,), centred=False)
         w = matrix(3, 2, 1) if behind else matrix(3, 2, 2, 1)
         return C.H @ F.H @ _LineMix(w, C.oshape, behind) @ F @ C

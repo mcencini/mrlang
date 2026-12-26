@@ -233,11 +233,3 @@ def test_sets_of_maps_go_with_an_entry_of_other_axes_each(how):
     inner = torch.vdot(A(x).flatten(), y.flatten())
     assert abs(inner - torch.vdot(x.flatten(), A.H(y).flatten())) < 1e-4 * abs(inner)
     close(A.N(x), A.H(A(x)), 5e-3)
-
-
-def test_sets_of_maps_take_one_basis_along_the_last_axis():
-    B = torch.linalg.qr(torch.randn(5, 5))[0][:2]
-    with pytest.raises(ValueError, match="only the last"):
-        mr.Sense(
-            cplx(2, 4, 12, 16), sets=True, mask=torch.ones(5, 3, 12, 1), basis=(B, None)
-        )

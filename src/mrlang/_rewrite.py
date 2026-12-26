@@ -39,6 +39,7 @@ from ._runtime import rewrite_library
 ANSWER, ROOM = 3, 16
 OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
+EACH = 2  # of a multiplication
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
 GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
@@ -240,7 +241,7 @@ def _factor(
         kind, flags = TRANSFORM, CENTERED * g.centered
         rank = sum(1 << axis for axis in g.axes)
     elif isinstance(g, Multiply):
-        kind, flags = MULTIPLY, PAIRS * g.pairs
+        kind, flags = MULTIPLY, PAIRS * g.pairs | EACH * g._each
         # Maps may still have to be made (CoilKernels): not asked for.
         rank = as_given(g).dim() if into == onto else onto
     elif isinstance(g, Mix):
@@ -603,7 +604,8 @@ def items(factors: Sequence[LinearOperator]) -> int | None:
 def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
     """A normal operator on volumes as one on planes: the axis of the volume the
     planes lie behind one another along, and the coil maps, the transform, the
-    zero-filling or None, and the factors between.  None where it is not one.
+    zero-filling or None, the factors between, and the other axes that need no
+    transform either.  None where it is not one.
     ``alike(f)``: the axes of the weights of ``f`` they are alike along."""
     names, words = _Names(), []
     for f in factors:
@@ -621,5 +623,6 @@ def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
     if room[1] != FLAT:
         return None
     C, F, *rest = (factors[place] for place in room[5::ANSWER])
-    fill = rest.pop(0) if room[3] else None
-    return room[2], C, F, fill, rest
+    fill = rest.pop(0) if room[3] & 1 else None
+    also = tuple(a for a in range(3) if room[3] >> 1 + a & 1)
+    return room[2], C, F, fill, rest, also

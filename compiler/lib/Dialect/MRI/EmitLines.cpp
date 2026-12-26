@@ -41,6 +41,7 @@ struct Pointwise {
   bool bf16 = false;
   bool pairs = false;     // complex, stored as pairs of bfloat16
   bool conj = false;      // the adjoint of a multiplication
+  bool each = false;      // an entry of its second axis serves several coefficients
   // For each transformed axis, the weights' own axis along it, or -1 where
   // they do not vary along it (an axis of length one, or none): a ramp along
   // one axis is such a weight.
@@ -245,10 +246,11 @@ struct Plan {
 /// A multiplication as the kernels will read it: its weights cover the `d`
 /// transformed axes, or some of them (an axis of static length one is
 /// broadcast), and any of the axes before, of data of rank `rank`.
-bool pointwiseOf(const Factor &f, unsigned d, unsigned rank, Pointwise &p) {
+bool pointwiseOf(const Factor &f, unsigned d, unsigned rank, Pointwise &p, bool served = false) {
   auto m = dyn_cast<MultiplyOp>(f.op);
-  if (!m)
+  if (!m || (m.getEach() && !served))
     return false;
+  p.each = m.getEach();
   int arg = argumentOf(m.getWeights());
   if (arg < 0)
     return false;
@@ -1196,17 +1198,20 @@ bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   if (!fft || fft.getCentered() || fft.getInverse() || fft.getAxes() != ArrayRef<int64_t>{lead + 2})
     return false;
   Pointwise maps, weights;
-  if (!pointwiseOf(factors[0], d, rank + 1, maps) || maps.rank != rank + 1 || !maps.complex || maps.along[1] < 0 ||
+  if (!pointwiseOf(factors[0], d, rank + 1, maps, true) || maps.rank != rank + 1 || !maps.complex || maps.along[1] < 0 ||
       maps.along[2] < 0)
     return false;
   bool behind = false; // the images in front of the coefficients
+  bool sets = false;   // slices excited together: maps for so many coefficients each
   if (lead) {
     auto of = cast<RankedTensorType>(cast<MultiplyOp>(factors[0].op).getWeights().getType());
     auto mix = dyn_cast<MixOp>(factors[2].op);
     if (!mix || !mix.getPacked() || mix.getPlaces() || (mix.getAxis() != 1 && mix.getAxis() != 2))
       return false;
     behind = mix.getAxis() == 2;
-    if (behind ? !of.isDynamicDim(1) || of.getDimSize(2) != 1 : of.getDimSize(1) != 1)
+    sets = cast<MultiplyOp>(factors[0].op).getEach();
+    if (sets ? behind || !of.isDynamicDim(1)
+             : behind ? !of.isDynamicDim(1) || of.getDimSize(2) != 1 : of.getDimSize(1) != 1)
       return false;
     if (behind)
       maps.along[0] = 1;
@@ -1259,9 +1264,13 @@ bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
        << "\tif ((size_t)z" << weights.arg << "_0 != f.rank * (f.rank + 1) / 2)\n\t\treturn 1;\n";
   if (maps.along[0] >= 0)
     os << "\tf.between = f.n[1] * f.n[2];\n";
+  os << "\tf.sets = " << (sets ? "(size_t)z" + std::to_string(maps.arg) + "_1" : std::string("1")) << ";\n";
+  if (sets)
+    os << "\tf.between_sets = (size_t)t" << maps.arg << "_1" << (maps.pairs ? " / 2" : "")
+       << ";\n\tif ((0 == f.sets) || (0 != f.rank % f.sets))\n\t\treturn 1;\n";
   os << "\tf.adds = keeps();\n\n";
   emitAble(os, true, true);
-  os << "\treturn series<" << (!lead ? "void" : weights.complex ? "mrlang_lines::cplx" : "float") << ">(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
+  os << "\treturn series<" << (!lead ? "void" : weights.complex ? "mrlang_lines::cplx" : "float") << (sets ? ", true" : "") << ">(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
   start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
   os << ", (size_t)t" << maps.arg << "_0 });\n}\n";
   return true;
@@ -1771,8 +1780,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       return;
     unsigned lead = rank - d;
 
+    // Maps that serve several coefficients each: of a coil, with a matrix across them.
+    const bool served = rows && !inside && !pair && !items && coils && rank == d + 2;
     auto pointwise = [&](const Factor &f, Pointwise &p) {
-      return pointwiseOf(f, d, rank, p);
+      return pointwiseOf(f, d, rank, p, served) && (!p.each || p.rank == rank);
     };
 
     SmallVector<Pointwise> R, M, L;
@@ -1794,6 +1805,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         return;
       L.push_back(p);
     }
+    const Pointwise *maps = llvm::find_if(R, [](const Pointwise &p) { return p.each; });
+    if (maps == R.end())
+      maps = nullptr;
+    for (const Pointwise &p : L)
+      if (p.each && (!maps || p.arg != maps->arg))
+        return;
     Pointwise K; // the matrix: one block per entry of the upper triangle
     int at = -1; // the argument with its table of places, if it has one
     bool runs = false; // the table has a run for every line, not a place for every entry
@@ -2568,6 +2585,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       };
       auto steps = [&](const char *run, const char *k) {
         pointers([&](const std::string &p) {
+          if (maps && run[0] == 'b' && p == "w" + std::to_string(maps->arg)) {
+            os << "\t\tq." << p << " = a." << p << " + kb / serves * apart;\n";
+            return;
+          }
           const bool again = round && p[0] == 'w' && run[0] == 'f';
           os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << (again ? " % own" : "") << ");\n";
         });
@@ -2578,7 +2599,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                                                     : ", (size_t)r.P[0] * r.P[1]";
       os << others << "#ifdef MRLANG_LINES_MANY\nstruct Many {\n\n"
          << "\tRun a, b, f, c; /* the first image, and one coefficient, item and coil on */\n"
-         << "\tunsigned count, items;\n" << (round ? "\tunsigned own; /* items after which the weights come round again */\n" : "") << "\n"
+         << "\tunsigned count, items;\n" << (round ? "\tunsigned own; /* items after which the weights come round again */\n" : "")
+         << (maps ? "\tunsigned serves; /* coefficients that a map serves */\n\tsize_t apart; /* from one to the next */\n" : "") << "\n"
          << "\tMRLANG_DEVICE Run at(size_t i) const\n\t{\n"
          << "\t\tconst unsigned whole = (unsigned)i / count, kb = (unsigned)i - whole * count;\n"
          << "\t\tconst unsigned kc = whole / items, kf = whole - kc * items;\n\t\tRun q = a;\n\n";
@@ -2648,8 +2670,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tconst size_t items = "
        << (round ? "(size_t)" + small[0] + " * (size_t)" + small[1]
                  : items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
-       << (round ? "\tconst size_t own = (size_t)" + small[1] + "; /* items with weights of their own */\n" : std::string())
-       << "\tcudaStream_t s = stream();\n\n";
+       << (round ? "\tconst size_t own = (size_t)" + small[1] + "; /* items with weights of their own */\n" : std::string());
+    std::string many_more = round ? ", (unsigned)own" : "";
+    if (maps) {
+      const std::string sets = "z" + std::to_string(maps->arg) + "_1";
+      os << "\n\tif ((0 == " << sets << ") || (0 != count % (size_t)" << sets << "))\n\t\treturn 1;\n\n"
+         << "\tconst size_t serves = count / (size_t)" << sets << "; /* coefficients that a map serves */\n";
+      many_more = ", (unsigned)serves, (size_t)t" + std::to_string(maps->arg) + "_1";
+    }
+    os << "\tcudaStream_t s = stream();\n\n";
     // The kernels index a weight by the place in the grid: its axes along
     // the transformed ones must be whole (not of size one, broadcast).
     auto whole = [&](const Pointwise &p, const char *sizes) {
@@ -2691,7 +2720,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         if (!isCoil && !isItem && !perRow)
           continue;
         os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
-           << (isCoil ? "c" : isItem ? (round ? "(f % own)" : "f") : "b") << ") * t" << p.arg << "_" << k;
+           << (isCoil ? "c" : isItem ? (round ? "(f % own)" : "f") : p.each ? "(b / serves)" : "b") << ") * t"
+           << p.arg << "_" << k;
       }
       os << ";\n";
     };
@@ -2766,7 +2796,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\t\tq.last = last_of(solves ? ends : nullptr, c + 1 == coils, " << place << ");\n\t\t\treturn q;\n\t\t};\n\n"
          << "\t\tauto from = [&](size_t c) {\n\n"
          << "\t\t\tconst Run a = image(0, c, 0);\n\n"
-         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items" << (round ? ", (unsigned)own" : "") << " };\n\t\t};\n\n"
+         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items" << many_more << " };\n\t\t};\n\n"
          << "\t\tif (pass_planes_cached(from(0), from(coils - 1), r.n[0], r.n[1], r.len[0], r.len[1], "
          << (centred ? 1 : 0) << ", count, items, coils, s)) {\n\n"
          << "\t\t\tasked() = nullptr;\n\n\t\t\tif (solves)\n\t\t\t\tends->done = 1;\n\n"
@@ -2876,7 +2906,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                      "\t\t\tconst size_t g = (left < G) ? left : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
                    : "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n")
          << "\t\t\tconst Many from{ image(f0, c0, 0, 0, 0), image(f0, c0, 0, 0, 1), image(f0, c0, 1, 0, 0), "
-            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g" << (round ? ", (unsigned)own" : "") << " };\n\n"
+            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g" << many_more << " };\n\n"
          << "\t\t\twell = ins(from, s, k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
          << "\t\t\twell = well && mids(from, s, g * k);\n\n"
          << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"

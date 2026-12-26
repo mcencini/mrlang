@@ -63,8 +63,14 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
     With `rounded` a kernel may round complex weights to 32 bits a number
     where it copies them anyway (runtime/cuda/lines/columns.cuh): 2e-4 of the
     product, for less memory traffic.
+
+    With `each`, the weights may be shorter than the codomain along its second
+    axis: every entry then serves as many neighbours, such as the coil maps of a
+    slice all its coefficients.  Kernels that read weights so exist for a few
+    products; there is no plain one.
   }];
-  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded);
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded,
+                       UnitAttr:$each);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;
@@ -503,11 +509,14 @@ def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
     `C^H Z^H F^H W F Z C`, where `W` (the product of `weights`) is alike along
     `axis` of the volume: the transform along it cancels, and every place along
     it is a problem of its own.  `F` is left with the other two axes, and the
-    axes of the image are free to lie in another order.
+    axes of the image are free to lie in another order.  `also`: the other axes it
+    is alike along, whose transforms cancel as well: with two in all, a volume
+    undersampled along one phase encode only, one transform is left.
   }];
   let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
                        Optional<MRI_LinopType>:$fill,
-                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis);
+                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis,
+                       OptionalAttr<DenseI64ArrayAttr>:$also);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = [{
     $maps `,` $transform (`fill` $fill^)? `weights` $weights `along` $axis

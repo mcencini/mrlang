@@ -428,8 +428,12 @@ func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
 @pytest.mark.parametrize(
     "weights, more, axis",
     [
+        ("1x?x1", {}, "2 {also = array<i64: 0>}"),  # one phase encode undersampled
+        ("?x1x1", {}, "2 {also = array<i64: 1>}"),
+        ("1x1x?", {}, "1 {also = array<i64: 0>}"),
+        ("1x?x1", {"fill": "3"}, "0 :"),  # filled along the readout
         ("?x?x1", {}, 2),  # the readout
-        ("?x?", {}, 0),  # an axis the pattern does not have
+        ("?x?", {}, "0 :"),  # an axis the pattern does not have
         ("1x1x?", {}, 1),
         ("?x?x?", {}, None),
         ("?x?x1", {"axes": "2, 3"}, 2),  # flat images, alike along their readout

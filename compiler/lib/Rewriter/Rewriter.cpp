@@ -118,6 +118,7 @@ enum Asked : int64_t {
 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
+  Serves = 2,     // Multiply
   Packed = 2,     // Mix
   Isometry = 4,   // Opaque: A^H A is the identity
   Coisometry = 8, // Opaque: A A^H is
@@ -240,7 +241,11 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     return say(Given, place(merged.getTransform()), 0);
   }
   if (auto flat = dyn_cast<FlatOp>(plain)) {
-    say(Flat, flat.getAxis(), bool(flat.getFill()));
+    int64_t also = 0; // a bit for each axis, above the one for the filling
+    if (auto axes = flat.getAlso())
+      for (int64_t axis : *axes)
+        also |= 1 << axis;
+    say(Flat, flat.getAxis(), also << 1 | bool(flat.getFill()));
     for (Value part : flat->getOperands())
       say(Given, placeOf(part.getDefiningOp()->getLoc()), 0);
     return;
@@ -446,7 +451,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     Value f;
     switch (kind) {
     case Multiply:
-      f = b.create<MultiplyOp>(loc, type, weight(), flag(Pairs));
+      f = b.create<MultiplyOp>(loc, type, weight(), flag(Pairs), UnitAttr(), flag(Serves));
       break;
     case Mix:
       f = b.create<MixOp>(loc, type, weight(), Value(),

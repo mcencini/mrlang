@@ -155,6 +155,33 @@ On a processor (4 cores, 8 coils, 4 coefficients) 8 contrasts of 256^2 went from
 Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
 and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.
 
+## Volumes undersampled along one phase encode
+
+Where the other phase encode is sampled fully, the transforms along it cancel as those
+along the readout do: `VolumeIntoPlanes` names every such axis, and one transform is left.
+The volume is then slices with maps of their own for `series.cuh` (`_layout.one_axis`):
+undersampled along the second axis, the places of the first are the slices; along the first,
+there is one slice whose readout is the rest.  Nothing is turned over or copied.
+
+Solves of a few places at a time take them along the fully sampled phase encode
+(`_layout.places`) and not along the readout.  With a basis these places lie in front of the
+coefficients, which has forms of its own.  Where so many places with their maps would take
+as much memory as the solve of the whole volume, that one runs.
+
+A40, ms / MiB beside the operands; ten steps of CG, results within 3e-7 of `torch.fft`:
+
+| | product before | now | CG before | now |
+|---|---|---|---|---|
+| 256^3, 8 coils | 16.8 | 3.0 | 142 / 320 | 75 / 320 |
+| the same, maps as k-space kernels | 23.7 | (as before) | 75 / 327 | 40 / 327 |
+| 192x240x256, 32 coils | 58.6 | 12.3 | 414 / 638 | 145 / 360 |
+| 192^3, 8 coils, 4 coefficients | 37 | 5.0 | 337 / 320 | 114 / 318 |
+| 192^3, 8 coils, 6 coefficients | 57 | 6.8 | 551 / 418 | 167 / 414 |
+| 256^3, 12 coils, 4 coefficients | 108 | 17 | 1156 / 627 | 328 / 624 |
+
+The whole volume at once is faster still (256^3 58 ms, 192^3 99) but holds the solver's arrays
+for all of it (512 and 864 MiB): `MRLANG_PLACES=0`.
+
 ## What the tries said
 
 - **All coils in one call.** The planner gave the kernel one coil at a time. The image was

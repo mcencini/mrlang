@@ -13,6 +13,10 @@
  * With a temporal basis an image is its coefficients, `between_ranks` apart.  They share
  * maps, and a packed matrix across them, one for each line, stands where the weights do:
  * a block has the same places of all of them.
+ *
+ * Slices excited together are coefficients too, each with maps of its own (`sets`): what
+ * tells them apart is a phase on every line, so the matrix across them is not diagonal.
+ * With a basis beside them every slice has as many coefficients, which share its map.
  */
 #ifndef MRLANG_SERIES_CUH
 #define MRLANG_SERIES_CUH
@@ -35,6 +39,8 @@ struct Series {
 	const cplx* turned;	/* its entries where they are complex; else they are `weights` */
 	size_t entry;		/* from an entry of the matrix to the next */
 	size_t between_ranks[2];	/* from a coefficient to the next, in and out */
+	size_t sets;		/* maps, each of `rank / sets` coefficients behind each other */
+	size_t between_sets;	/* from the maps of one set to the next one's */
 };
 
 /* What the lines of an image are weighted with: `W` is the type of a matrix's entries, void
@@ -46,6 +52,27 @@ MRLANG_BOTH auto series_row(const Series& f, size_t image)
 		return f.turned + image * f.apart[0];
 	else
 		return f.weights + image * f.apart[0];
+}
+
+/* `run` with the number of coefficients and of sets of maps as constants; false where the
+ * sets do not have as many each, or there are too many. */
+template <class Run>
+bool by_sets(const Series& f, const Run& run)
+{
+	return by_rank(f.rank, [&](auto count) {
+
+		constexpr unsigned R = decltype(count)::value;
+
+		return by_rank(f.sets, [&](auto sets) {
+
+			constexpr unsigned S = decltype(sets)::value;
+
+			if constexpr ((1 < S) && (0 == R % S))
+				return run(std::integral_constant<unsigned, R>(), sets);
+			else
+				return false;
+		});
+	});
 }
 
 #if !defined(__CUDACC__) && defined(MRLANG_LINES_LIBRARY)
@@ -62,6 +89,7 @@ void series_piece(const Series& f, const Map& map, size_t image, size_t x0, size
 	cplx *const tiles = room, *const in = tiles + R * one, *const out = in + R * one, *const sums = out + R * one;
 	const int64_t shape[2] = { (int64_t)P, (int64_t)T }, strides[2] = { (int64_t)T, 1 };
 	const auto row = series_row<W>(f, image);
+	const auto of = [&](size_t c) { return maps + c * f.sets / R * f.between_sets; };
 
 	/* What is beyond the last place stays zero. */
 	memset((void*)room, 0, sizeof(cplx) * 3 * R * one);
@@ -78,7 +106,7 @@ void series_piece(const Series& f, const Map& map, size_t image, size_t x0, size
 		for (size_t c = 0; c < R; c++) {
 
 			for (size_t j = 0; j < P; j++)
-				onto(tiles + c * one + j * T, in + c * one + j * T, map, coil, maps + j * nx, n);
+				onto(tiles + c * one + j * T, in + c * one + j * T, map, coil, of(c) + j * nx, n);
 
 			mrlang_cpu_fft_strided_f32(tiles + c * one, 2, shape, strides, 1, 1, 1., 1);
 		}
@@ -96,7 +124,7 @@ void series_piece(const Series& f, const Map& map, size_t image, size_t x0, size
 			mrlang_cpu_fft_strided_f32(tiles + c * one, 2, shape, strides, 1, 0, 1. / (double)P, 1);
 
 			for (size_t j = 0; j < P; j++)
-				back_from(out + c * one + j * T, tiles + c * one + j * T, map, coil, maps + j * nx, n);
+				back_from(out + c * one + j * T, tiles + c * one + j * T, map, coil, of(c) + j * nx, n);
 		}
 	}
 
@@ -115,7 +143,7 @@ void series_piece(const Series& f, const Map& map, size_t image, size_t x0, size
 }
 
 /* A piece is read before it is written, so the image may be written over. */
-template <class W, class Map>
+template <class W, bool Sets = false, class Map>
 int series(const Series& f, const Map& map)
 {
 	const size_t nx = f.n[2];
@@ -149,8 +177,9 @@ int series(const Series& f, const Map& map)
  * 256 x 256^2 8.0 to 3.0, 96 x 384^2 13.8 to 3.6.
  * A thread has N places of each of R coefficients, whose tiles lie side by side.  `Full`:
  * every thread has as many.  Asking at each place instead was 1.4 to 1.7 times as slow, with
- * the same registers and the same loads, but 190 more branches between them. */
-template <unsigned R, unsigned N, bool Full, class W, class L, class Map>
+ * the same registers and the same loads, but 190 more branches between them.  `S`: the sets
+ * of maps. */
+template <unsigned R, unsigned S, unsigned N, bool Full, class W, class L, class Map>
 MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, unsigned pitch, cplx* smem,
 		size_t image, size_t bx, unsigned tid, unsigned nthreads)
 {
@@ -161,7 +190,7 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	const auto row = series_row<W>(f, image);
 	const float scale = 1.f / (float)P;
-	cplx in[N][R], own[N], sum[N][R];
+	cplx in[N][R], own[N][S], sum[N][R];
 
 	/* Thread `tid`'s places: `c` along the readout, `j` along the lines. */
 	const auto each = [&](const auto& run) {
@@ -196,11 +225,13 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 		/* A thread's own places, there and back: no meeting between two coils. */
 		each([&](unsigned i, unsigned c, unsigned j) {
 
-			own[i] = (x0 + c < nx) ? map(coil, maps + j * nx + c) : czero();
+			MRLANG_UNROLL
+			for (unsigned s = 0; s < S; s++)
+				own[i][s] = (x0 + c < nx) ? map(coil, maps + s * f.between_sets + j * nx + c) : czero();
 
 			MRLANG_UNROLL
 			for (unsigned r = 0; r < R; r++)
-				tile[(size_t)j * Q + r * T + c] = cmul(own[i], in[i][r]);
+				tile[(size_t)j * Q + r * T + c] = cmul(own[i][r / (R / S)], in[i][r]);
 		});
 
 		MRLANG_SYNC();
@@ -238,7 +269,7 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 			MRLANG_UNROLL
 			for (unsigned r = 0; r < R; r++)
-				sum[i][r] = cadd(sum[i][r], cmulc(tile[(size_t)j * Q + r * T + c], own[i]));
+				sum[i][r] = cadd(sum[i][r], cmulc(tile[(size_t)j * Q + r * T + c], own[i][r / (R / S)]));
 		});
 	}
 
@@ -259,14 +290,14 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 #ifdef __CUDACC__
 
-template <unsigned R, unsigned N, class W, class L, class Map>
+template <unsigned R, unsigned S, unsigned N, class W, class L, class Map>
 __global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T, unsigned pitch)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	series_block<R, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.y, blockIdx.x, threadIdx.x, blockDim.x);
+	series_block<R, S, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.y, blockIdx.x, threadIdx.x, blockDim.x);
 }
 
-template <unsigned R, unsigned N, class W, class Map>
+template <unsigned R, unsigned S, unsigned N, class W, class Map>
 bool series_held(const Series& f, const Map& map, Length length, const Strip& s)
 {
 	return by_length(length, [&](auto l) {
@@ -276,7 +307,7 @@ bool series_held(const Series& f, const Map& map, Length length, const Strip& s)
 		 * coils, A40: 2.84 ms with the images side by side, 1.48 so. */
 		const dim3 grid((unsigned)((f.n[2] + s.T - 1) / s.T), (unsigned)f.n[0]);
 
-		series_kernel<R, N, W, decltype(l), Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
+		series_kernel<R, S, N, W, decltype(l), Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
 		return cudaSuccess == cudaGetLastError();
 	});
 }
@@ -292,42 +323,65 @@ bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
 			if constexpr (1 == R)
 				return false;
 			else
-				return series_held<R, series_each_of(R), W>(f, map, l, s);
+				return series_held<R, 1, series_each_of(R), W>(f, map, l, s);
 		});
 	else
 		switch (s.each) {
-		case 6: return series_held<1, 6, W>(f, map, l, s);
-		case 8: return series_held<1, 8, W>(f, map, l, s);
-		case 10: return series_held<1, 10, W>(f, map, l, s);
-		case 12: return series_held<1, 12, W>(f, map, l, s);
-		case MRLANG_SERIES_HELD: return series_held<1, MRLANG_SERIES_HELD, W>(f, map, l, s);
+		case 6: return series_held<1, 1, 6, W>(f, map, l, s);
+		case 8: return series_held<1, 1, 8, W>(f, map, l, s);
+		case 10: return series_held<1, 1, 10, W>(f, map, l, s);
+		case 12: return series_held<1, 1, 12, W>(f, map, l, s);
+		case MRLANG_SERIES_HELD: return series_held<1, 1, MRLANG_SERIES_HELD, W>(f, map, l, s);
 		default: return false;
 		}
+}
+
+/* The same for several sets of maps. */
+template <class W, class Map>
+bool series_sets(const Series& f, const Map& map, Length l, const Strip& s)
+{
+	return by_sets(f, [&](auto count, auto sets) {
+
+		constexpr unsigned R = decltype(count)::value;
+		return series_held<R, decltype(sets)::value, series_each_of(R), W>(f, map, l, s);
+	});
 }
 
 #else
 
 /* A block may be one thread here, which has all places. */
-template <class W, class Map>
-bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
+template <unsigned R, unsigned S, class W, class Map>
+bool series_on_host(const Series& f, const Map& map, Length l, const Strip& s)
 {
 	std::vector<cplx> smem(s.shared / sizeof(cplx));
 
-	return by_rank(f.rank, [&](auto count) {
+	for (size_t bx = 0; bx < (f.n[2] + s.T - 1) / s.T; bx++)
+		for (size_t image = 0; image < f.n[0]; image++) {
 
-		for (size_t bx = 0; bx < (f.n[2] + s.T - 1) / s.T; bx++)
-			for (size_t image = 0; image < f.n[0]; image++) {
+			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				const auto run = [&](unsigned tid, unsigned nthreads) {
+				series_block<R, S, MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD, false, W>(
+						f, map, l, twiddles(l.P), s.T, s.pitch, smem.data(), image, bx, tid, nthreads);
+			};
 
-					series_block<decltype(count)::value, MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD, false, W>(
-							f, map, l, twiddles(l.P), s.T, s.pitch, smem.data(), image, bx, tid, nthreads);
-				};
+			MRLANG_FOLD_BLOCK(l.P * s.T, run);
+		}
 
-				MRLANG_FOLD_BLOCK(l.P * s.T, run);
-			}
+	return true;
+}
 
-		return true;
+template <class W, class Map>
+bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
+{
+	return by_rank(f.rank, [&](auto count) { return series_on_host<decltype(count)::value, 1, W>(f, map, l, s); });
+}
+
+template <class W, class Map>
+bool series_sets(const Series& f, const Map& map, Length l, const Strip& s)
+{
+	return by_sets(f, [&](auto count, auto sets) {
+
+		return series_on_host<decltype(count)::value, decltype(sets)::value, W>(f, map, l, s);
 	});
 }
 
@@ -336,7 +390,7 @@ bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
 /* 1: lines whose transform is not one of these, or are too long for a block, or too many
  * coefficients; nothing is written then.  A block reads its places before it writes them, and
  * no others, so the image may be written over. */
-template <class W, class Map>
+template <class W, bool Sets = false, class Map>
 int series(const Series& f, const Map& map)
 {
 	Length l;
@@ -350,7 +404,10 @@ int series(const Series& f, const Map& map)
 	if ((0 == s.T) || (nullptr == twiddles(l.P)) || (f.n[0] > 65535))
 		return 1;
 
-	return series_pass<W>(f, map, l, s) ? 0 : 4;
+	if constexpr (Sets)
+		return series_sets<W>(f, map, l, s) ? 0 : 1;
+	else
+		return series_pass<W>(f, map, l, s) ? 0 : 4;
 }
 
 #endif

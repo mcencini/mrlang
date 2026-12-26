@@ -867,9 +867,10 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
     factors = normal._factors()
     C = factors[-1]
     kernels = type(C) is _coils.CoilKernels and len(C.spatial) == 2
-    if len(factors) < 5 or not (kernels or type(C) is Coils):
+    served = type(C) is _coils.Served
+    if len(factors) < 5 or not (kernels or served or type(C) is Coils):
         return None
-    if len(C.ishape) not in (3, 4):
+    if len(C.ishape) not in ((3,) if served else (3, 4)):
         return None
     if any(getattr(_plain(f)[0], "_live", None) is not None for f in factors):
         return None
@@ -878,7 +879,7 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
     found = planes(factors, lambda f: _alike(f, 2))
     if found is None or found[0] != 2 or len(found[2].axes) != 2:
         return None
-    _, _, F, _, between = found
+    _, _, F, _, between, _ = found
     matrix = between[0] if type(between[0]) is Mix else None
     if matrix is None and len(C.ishape) != 3:
         return None
@@ -907,17 +908,13 @@ def one_axis(normal: LinearOperator, device) -> LinearOperator | None:
     card = device.type == "cuda"
     if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
         return None
-    found = _flat(normal)
-    if found is None or found.corner is not None or found.kernels is not None:
+    axis = _left(normal)
+    found = None if axis in (None, 2) else _flat(normal)
+    if found is None or found.kernels is not None:
         return None
     lead, C, w = found.lead, normal._factors()[-1], found.between
     maps = as_given(C)
-    if lead > 1 or found.order[0] != lead + 2:
-        return None
-    if _elsewhere(maps, device) or not maps.is_contiguous():
-        return None
-    axis = next((a for a in (1, 0) if _same(w, w.dim() - 1 - a)), None)
-    if axis is None:
+    if lead > 1 or _elsewhere(maps, device) or not maps.is_contiguous():
         return None
     volume, lines = C.ishape[lead:], C.ishape[lead + axis]
     flat = (math.prod(volume[:axis]), lines, math.prod(volume[axis + 1 :]))
@@ -977,9 +974,11 @@ def _with_basis(C: Coils, F: FFT, K: Mix, device) -> LinearOperator | None:
         D = _Kept(C, image)
     else:
         maps = as_given(C)  # (coils, 1 or coefficients, [images,] y, x)[, 2 for pairs]
-        if maps.shape[1] != 1 and maps.stride(1) != 0:
+        # Slices excited together: maps of their own beside a matrix across them.
+        each = maps.shape[1] != 1 and maps.stride(1) != 0
+        if each and (_elsewhere(maps, device) or rank % maps.shape[1]):
             return None
-        maps = maps.narrow(1, 0, 1)
+        maps = maps if each else maps.narrow(1, 0, 1)
         if not images:
             maps = maps.unsqueeze(2)
         elif maps.stride(2) == 0:
@@ -988,7 +987,10 @@ def _with_basis(C: Coils, F: FFT, K: Mix, device) -> LinearOperator | None:
         if 2 not in ones and _elsewhere(maps, device):
             return None
         D = _Placed(contiguous(maps), image, C.pairs, ones)
+        D._each = each
     w = as_given(K)[..., 0]
+    if D._each and not w.is_complex():
+        w = w.to(torch.complex64)  # phases seldom leave it real
     w = w.reshape(w.shape[0], *([1] if not images else []), *w.shape[1:])
     w = w.expand(w.shape[0], image[1], lines)
     w = torch.fft.ifftshift(w, dim=-1) if F.centered else w
@@ -1072,6 +1074,24 @@ def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
 SMALL = 1 << 20
 
 
+def _left(normal: LinearOperator) -> int | None:
+    """The one axis of a volume that needs a transform in ``C.H F.H K F C``, where
+    ``K`` is alike along the two others (VolumeIntoPlanes, NormalRules.cpp)."""
+    factors = normal._factors()
+    if len(factors) < 5 or any(
+        getattr(_plain(f)[0], "_live", None) is not None
+        or type(f) in (_Lines, _LineMix)
+        for f in factors
+    ):
+        return None
+    if len(factors[-1].ishape) < 3:
+        return None
+    found = planes(factors, lambda f: [d for a in range(3) for d in _alike(f, a)])
+    if found is None or len(found[2].axes) != 3 or len(found[5]) != 1:
+        return None
+    return 3 - found[0] - found[5][0]
+
+
 def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one axis, as a
@@ -1134,7 +1154,7 @@ def _flattened(factors, axes: Sequence[int]):
             break
     else:
         return None
-    _, _, F, fill, between = found
+    _, _, F, fill, between, _ = found
     rank = len(C.ishape)
     lead = rank - 3
     if len(F.axes) == 2 and not kernels and C._ones and not lead:
@@ -1178,23 +1198,20 @@ def places(normal: LinearOperator, device) -> Flat | None:
     volume undersampled along one axis alone (`one_axis`) falls apart along either of
     the others: not along the readout then, whose places lie strided in memory, so
     that the kernel of `series` takes whole pieces of it."""
-    card = device.type == "cuda" and _runtime.lines() is not None
-    for axis in (0, 1) if card else ():
-        found = _flat(normal, (axis,))
-        if found is None or found.lead > 1 or found.corner is not None:
-            continue
-        w = found.between
-        if not _same(w, w.dim() - 1) or _same(w, w.dim() - 2):
-            continue
-        lines, rank = w.shape[-2], found.image[1] if found.lead else 1
-        if not _runtime.transforms(lines):
-            continue
-        if found.lead and not _runtime.series_fits(lines, rank):
-            continue
-        found.straight = True
-        if _runtime.line_kernel(found.around(found.room(1, "meta"), w), device):
-            return found
-    return None
+    if device.type != "cuda" or _runtime.lines() is None:
+        return None
+    left = _left(normal)
+    found = None if left in (None, 2) else _flat(normal, (1 - left,))
+    if found is None or found.lead > 1:
+        return None
+    w, lines = found.between, found.image[-2]
+    if not _runtime.transforms(lines):
+        return None
+    if found.lead and not _runtime.series_fits(lines, found.image[1]):
+        return None
+    found.straight = True
+    made = found.around(found.room(1, "meta"), w)
+    return found if _runtime.line_kernel(made, device) else None
 
 
 class _Again:

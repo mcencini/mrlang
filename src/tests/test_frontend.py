@@ -3527,8 +3527,6 @@ def test_sets_of_maps_with_a_basis(spatial, sampling, real):
         assert "not in the kernel catalog" not in op.plan()
     if sampling != "traj":
         assert "1 fused kernel" in A.N.plan()
-    with pytest.raises(ValueError, match="without a basis"):
-        mr.Sense(maps, slice_phase=torch.ones(S, *spatial), basis=B)
 
 
 @pytest.mark.parametrize("spatial", [(16, 16), (8, 12, 12)])

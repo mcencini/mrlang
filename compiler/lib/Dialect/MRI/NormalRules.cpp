@@ -111,7 +111,7 @@ struct CoilEnergy : RunRule {
   LogicalResult replace(OpBuilder &b, ValueRange run,
                         SmallVectorImpl<Value> &out) const override {
     auto coils = run[1].getDefiningOp<MultiplyOp>();
-    if (!coils || !isAdjointOf(run[0], run[1]) ||
+    if (!coils || coils.getEach() || !isAdjointOf(run[0], run[1]) ||
         rankIn(run[1]) >= rankOut(run[1]))
       return failure();
     RankedTensorType image = coils.getType().getDomain();
@@ -507,7 +507,7 @@ struct NufftNormal : RunRule {
                                 b.getI64IntegerAttr(rank - grid - 1),
                                 b.getBoolAttr(true))
                     .getResult()
-              : b.create<MultiplyOp>(loc, type, weights, UnitAttr(), UnitAttr())
+              : b.create<MultiplyOp>(loc, type, weights, false)
                     .getResult();
     for (Value f : llvm::reverse(right))
       out.push_back(b.create<AdjointOp>(loc, f));
@@ -650,7 +650,8 @@ struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
 
 /// `C^H Z^H F^H W F Z C -> flat(C, F, Z, W)`: a volume whose pattern is alike
 /// along an axis, the readout of a Cartesian scan, or a stack whose slices share
-/// one function, falls into planes.  The last such axis is taken.
+/// one function, falls into planes.  The last such axis is taken, and the others are
+/// named: no transform is needed along them either.
 struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -722,8 +723,12 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
     }
     if (apart.empty())
       return failure();
-    rewriter.replaceOpWithNewOp<FlatOp>(op, op.getType(), maps, transform, fill,
-                                        f, *std::max_element(apart.begin(), apart.end()));
+    SmallVector<int64_t> alike(apart.begin(), apart.end());
+    llvm::sort(alike);
+    const int64_t axis = alike.pop_back_val();
+    rewriter.replaceOpWithNewOp<FlatOp>(
+        op, op.getType(), maps, transform, fill, f, axis,
+        alike.empty() ? DenseI64ArrayAttr() : rewriter.getDenseI64ArrayAttr(alike));
     return success();
   }
 };
