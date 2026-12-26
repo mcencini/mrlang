@@ -217,6 +217,9 @@ class _Lean:
         if not torch.is_autocast_enabled(kind):
             return weight
         dtype = torch.get_autocast_dtype(kind)
+        ready = _Ready.of(weight)
+        if ready is not None:
+            return ready.half(weight, dtype)
         half = weight.to(dtype)
         self.note(half, _Again(weight.detach().to, dtype))
         return half
@@ -226,7 +229,7 @@ class _Lean:
         if t.layout == torch.strided:
             found = self.made.get((t.untyped_storage()._cdata, t.storage_offset()))
         if found is None:
-            return self._keep(t)
+            return t if _Ready.now is not None and _Ready.now.holds(t) else self._keep(t)  # fmt: skip # noqa: E501
         held, shape, stride, again = found
         # Memory is used again, and a network may change an array in place.
         if held.expired() or t._version or (t.shape, t.stride()) != (shape, stride):
@@ -249,6 +252,92 @@ def lean():
         _Lean.now = before
 
 
+class _Ready:
+    """Weights as convolutions take them, in half precision or summed for a doubled
+    grid, made once for many passes over the same network.
+
+    With a gradient the passes are recorded from these on, so that each gives its
+    gradient by them, and what leads back to the weights runs once as well."""
+
+    now: _Ready | None = None
+
+    def __init__(self, learned: bool) -> None:
+        self.learned = learned
+        self._made: dict = {}  # (id, kind): the weight, and what was made of it
+        self._own: set[int] = set()  # storages
+        self._sums: dict = {}  # gradients by what is no plain copy of a weight
+        self.add = None  # what takes the gradient of a weight: see ``adding``
+
+    @staticmethod
+    def of(weight) -> _Ready | None:
+        """The one in use, if it can hold something made of ``weight``."""
+        ready = _Ready.now
+        if ready is None or not isinstance(weight, nn.Parameter):
+            return None  # computed in every pass, maybe
+        if ready.learned != torch.is_grad_enabled():
+            return None
+        if weight.is_cuda and torch.cuda.is_current_stream_capturing():
+            return None  # a CUDA graph outlives this
+        return ready
+
+    def holds(self, t) -> bool:
+        return t.untyped_storage()._cdata in self._own
+
+    def leaves(self) -> list:
+        return [made for _, made in self._made.values() if made.requires_grad]
+
+    def _once(self, weight, kind, make):
+        key = id(weight), kind
+        if key not in self._made:
+            with torch.no_grad():
+                made = make(weight)
+            if self.learned and weight.requires_grad:
+                made.requires_grad_()
+                made.register_hook(functools.partial(self._took, weight, kind))
+            self._made[key] = weight, made
+            self._own.add(made.untyped_storage()._cdata)
+        return self._made[key][1]
+
+    def half(self, weight, dtype):
+        return self._once(weight, "half", lambda w: w.detach().to(dtype))
+
+    def doubled(self, weight, dtype):
+        return self._once(weight, "doubled", lambda w: _summed(w.detach(), dtype))
+
+    def _took(self, weight, kind, g):
+        return self.add(self, weight, kind, g)
+
+    def gather(self, weight, g) -> None:
+        """One more gradient by the sums made of ``weight``."""
+        key = id(weight)
+        if key in self._sums:
+            self._sums[key][1].add_(g)
+        else:
+            self._sums[key] = weight, g.float()
+
+    def finish(self):
+        """The gradients that are left, each with its weight."""
+        for weight, g in self._sums.values():
+            with torch.enable_grad():
+                w = weight.detach().requires_grad_()
+                yield weight, torch.autograd.grad(_summed(w, g.dtype), w, g)[0]
+        self._sums = {}
+
+
+@contextlib.contextmanager
+def ready(learned: bool, use: bool = True):
+    """A context whose passes share what they make of a network's weights, which must
+    not change in it."""
+    ours = _Ready(learned) if use else None
+    before, _Ready.now = _Ready.now, ours
+    try:
+        yield ours
+    finally:
+        _Ready.now = before
+        if ours is not None:  # its arrays have hooks that point back at it
+            ours._made.clear()
+
+
 @contextlib.contextmanager
 def adding(weights, totals: list | None, summed: set, homes: list | None = None):
     """Adds the gradient of each of the ``weights`` to ``totals`` as soon as there is
@@ -259,16 +348,42 @@ def adding(weights, totals: list | None, summed: set, homes: list | None = None)
     Without ``totals`` they are dropped.  ``homes``: arrays for the first ones, None
     where a gradient may stay where it was made."""
 
-    def add(g, i):
-        if totals is not None and i not in summed:
-            if totals[i] is not None:
+    zeros: dict = {}  # each would be a launch, for every weight and pass
+    small: tuple[list, list] = [], []  # added in one launch at the end
+
+    def none(g):
+        if g.dtype not in zeros:
+            zeros[g.dtype] = g.new_zeros(())
+        return zeros[g.dtype].expand_as(g)
+
+    def add(g, i, kind=None):
+        if totals is not None and (i, kind) not in summed:
+            if totals[i] is not None and g.numel() < 2**14 and g.dtype == totals[i].dtype:  # fmt: skip # noqa: E501
+                small[0].append(totals[i])
+                small[1].append(g)
+            elif totals[i] is not None:
                 totals[i].add_(g)
             elif homes is not None and homes[i] is not None:
                 totals[i], homes[i] = homes[i].copy_(g), None
             else:
-                totals[i] = g
-            summed.add(i)
-        return g.new_zeros(()).expand_as(g)
+                totals[i] = g.to(weights[i].dtype)
+            summed.add((i, kind))
+        return none(g)
+
+    if _Ready.now is not None and _Ready.now.learned:
+        numbers = {id(w): i for i, w in enumerate(weights)}
+
+        def take(ready, weight, kind, g):
+            i = numbers.get(id(weight))
+            if i is not None and totals is not None:
+                if kind == "half":
+                    add(g, i, kind)
+                elif (i, kind) not in summed:
+                    ready.gather(weight, g)
+                    summed.add((i, kind))
+            return none(g)
+
+        _Ready.now.add = take
 
     hooks = [
         w.register_hook(functools.partial(add, i=i)) for i, w in enumerate(weights)
@@ -278,6 +393,11 @@ def adding(weights, totals: list | None, summed: set, homes: list | None = None)
     finally:
         for hook in hooks:
             hook.remove()
+        if _Ready.now is not None:
+            _Ready.now.add = None
+        if small[0]:
+            with torch.no_grad():
+                torch._foreach_add_(*small)
 
 
 class _GroupNormSilu(Once):
@@ -315,12 +435,12 @@ class _GroupNormSilu(Once):
         weight, bias, scale, *_ = affine
         s0, s1 = sums.unbind(-1)
         needs = ctx.needs_input_grad
-        up = 1.0 if scale is None else 1.0 + scale
+        up = None if scale is None else 1.0 + scale
         out = [dx, None, None, None, None, None]
         if needs[1]:
-            out[1] = (up * s1).sum(0)
+            out[1] = (s1 if up is None else up * s1).sum(0)
         if needs[2]:
-            out[2] = (up * s0).sum(0)
+            out[2] = (s0 if up is None else up * s0).sum(0)
         if needs[3]:
             back = s1 if weight is None else weight * s1
             out[3] = back if bias is None else back + bias * s0
@@ -916,8 +1036,9 @@ def doubled_convolution(x, weight, bias=None, padding=0) -> torch.Tensor:
     dtype = weight.dtype
     if dtype == torch.float32 and torch.is_autocast_enabled(kind):
         dtype = torch.get_autocast_dtype(kind)
-    made = _summed(weight, dtype)
-    if _Lean.now is not None and dtype != weight.dtype:
+    ready = _Ready.of(weight)
+    made = _summed(weight, dtype) if ready is None else ready.doubled(weight, dtype)
+    if ready is None and _Lean.now is not None and dtype != weight.dtype:
         _Lean.now.note(made, _Again(_summed, weight.detach(), dtype))
     return run(x, made, bias, stride=2, padding=over)
 

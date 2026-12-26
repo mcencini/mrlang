@@ -342,6 +342,7 @@ class Denoiser(nn.Module):
                     if last and p.dim() in (4, 5):
                         layout = {4: torch.channels_last, 5: torch.channels_last_3d}
                         p = p.contiguous(memory_format=layout[p.dim()])
+                    p = nn.Parameter(p, requires_grad=False)
                     weights[f"{name}.{own}" if name else own] = p
         return _Cast(self.net, weights)
 
@@ -927,10 +928,11 @@ class _Job:
             owner._on_device(training=False)
             self.pace = owner._open(self.shape, len(self.units))
         net = self._net(len(self.units))
-        if self.flat.device.type == "cpu" and cuda:
-            self._streamed(net, out)
-        else:
-            self._in_place(net, out)
+        with _networks.ready(learned=False):
+            if self.flat.device.type == "cpu" and cuda:
+                self._streamed(net, out)
+            else:
+                self._in_place(net, out)
         for units in _groups(self.wanted, self.together):
             net = owner._on_device(training=True)
             made = self._record(net, units, self.sigma, self.needs)
@@ -1245,7 +1247,20 @@ class _Job:
         if self.chosen and todo:  # what there is now, not when the image was made
             kept, inside, more = self._kept(todo[0])
             self.together = self._recorded_at_once(inside + kept, more)
-        passes += [(units, None, set()) for units in _groups(todo, self.together)]
+        groups = _groups(todo, self.together)
+        passes += [(units, None, set()) for units in groups]
+        with _networks.ready(learned=True, use=len(groups) > 1) as ready:
+            self._passes_back(passes, net, g, sigma, weights, needs, own, totals, homes, dx, dsigma)  # fmt: skip # noqa: E501
+            numbers = {id(w): i for i, w in enumerate(own)}
+            for weight, more in ready.finish() if ready else ():
+                i = numbers[id(weight)]
+                totals[i] = more if totals[i] is None else totals[i].add_(more)
+        return dx, dsigma, totals
+
+    def _passes_back(self, passes, net, g, sigma, weights, needs, own, totals, homes, dx, dsigma) -> None:  # fmt: skip # noqa: E501
+        """The passes of ``pull``, each forward and back, or in parts where the card is
+        too full."""
+        owner = self.owner
         while passes:
             units, kept, summed = passes.pop(0)
             try:
@@ -1276,12 +1291,13 @@ class _Job:
                 part = parts.pop(0)
                 if part is not None:
                     dsigma += part.to(dsigma.device)
-        return dx, dsigma, totals
 
     def _back(self, net, units, kept, g, sigma, weights, needs) -> list:
         """The gradients of one pass, None where there is none."""
         x, level, made = kept or self._record(net, units, sigma, needs)
         wrt = [x] * needs[0] + [level] * needs[1] + list(weights)
+        if _networks._Ready.now is not None:
+            wrt += _networks._Ready.now.leaves()
         if not made.requires_grad:
             return [None] * len(wrt)
         back = torch.zeros(len(units), *self.shape, dtype=self.type, device=g.device)

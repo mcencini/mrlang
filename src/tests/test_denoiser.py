@@ -1408,3 +1408,50 @@ def test_which_patches_are_empty(lead):
         for i in range(2)
     ]
     assert grid.full(x) == want and 0 < sum(want) < len(want)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_weights_are_made_ready_once_for_all_passes(dtype, device, monkeypatch):
+    """The gradients of one weight that is used as it is, for a doubled grid and in a
+    product, over several passes."""
+
+    class Shared(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = nn.Conv3d(2, 2, 3, padding=1)
+            self.other = nn.Conv3d(2, 2, 3, padding=1)
+            self.frozen = nn.Conv3d(2, 2, 3, padding=1).requires_grad_(False)
+
+        def forward(self, x):
+            h = self.first(x)
+            up = F.interpolate(F.silu(h), scale_factor=2, mode="nearest")
+            h = h + F.avg_pool3d(self.first(up), 2) * self.first.weight.square().mean()
+            return self.other(self.frozen(F.silu(h)))
+
+    monkeypatch.setattr(_networks, "_WORTH_SUMMING", 0)
+    torch.manual_seed(0)
+    net = Shared().to(device)
+    x = torch.randn(16, 8, 8, dtype=torch.complex64, device=device)
+    calls = []
+    ours = _networks._summed
+    counted = lambda *a: calls.append(1) or ours(*a)  # noqa: E731
+    monkeypatch.setattr(_networks, "_summed", counted)
+
+    def run():
+        D = mr.Denoiser(net, 8, scale=None, batch=1, device=device, dtype=dtype, randshift=False, graphs=False)  # fmt: skip # noqa: E501
+        given = x.clone().requires_grad_()
+        calls.clear()
+        y = D(given)
+        params = [p for p in net.parameters() if p.requires_grad]
+        g = torch.autograd.grad(y.abs().square().sum(), (given, *params))
+        return y, g, len(calls)
+
+    y, g, few = run()
+    with monkeypatch.context() as m:
+        m.setattr(_networks._Ready, "of", staticmethod(lambda weight: None))
+        want, grads, many = run()
+    assert few == 3 and many == (4 if dtype == torch.float32 else 6)
+    off = 1e-5 if dtype == torch.float32 else 3e-2
+    assert rel(y, want) < off
+    assert all(rel(a, b) < off for a, b in zip(g, grads, strict=True))
