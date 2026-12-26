@@ -262,9 +262,7 @@ def _cg(
     stack = _places.images(normal, [], b)
     if stack is None:
         normal = _fitted(normal, b)
-    elif x0 is not None:
-        x0 = x0.expand(b.shape).reshape(stack.shape)
-    one, count = (b, 1) if stack is None else (stack[0], len(stack))
+    one, count, x0 = _places.first(stack, b, x0)
     card = b.device.type == "cuda" and _where(b) == device == b.device
     if precond is None and stack is None and card:
         x = _cg_of_pairs(normal, b, lam, x0, iters, tol, check, noise)
@@ -278,28 +276,20 @@ def _cg(
             def run(N, b, _, x0, launch):
                 _loops.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
 
-            given = b[None] if stack is None else stack
-            x = _each.solve(parts, "cg", run, given, x0, tol)
-            if x is not None:
-                return x.view(b.shape)
-
             def part(N, b, _, x0, tol):
                 return _cg(N, b, lam, x0, iters, tol, check, noise=noise)
 
-            return parts.solve(part, x0, tol, stack).view(b.shape)
+            return _each.over(parts, "cg", run, part, b, stack, x0, tol)
         laid = _layout.plan(normal, [], one, device, iters * count)
         if laid is not None:
-            order = laid[0]
 
-            def turned(b, x0):
-                given = order.normal, order.there(b), lam, order.there(x0)
-                return order.back(
-                    _cg(*given, iters, tol, check, device=device, noise=noise)
-                )
+            def turned(N, _, b, x0):
+                return _cg(N, b, lam, x0, iters, tol, check, device=device, noise=noise)
 
             if stack is None:
-                return turned(b, x0)
-            return _places.each(turned, [], stack, x0).view(b.shape)
+                return _layout.solved(laid, turned, b, x0)
+            each = functools.partial(_layout.solved, laid, turned)
+            return _places.each(each, [], stack, x0).view(b.shape)
     if stack is not None:
         # Images that have nothing to do with one another, each with the steps
         # that suit it, in the working memory of one.
@@ -650,12 +640,9 @@ def fista(
         raise ValueError('pqr is three numbers or "optimized"')
     recording = torch.is_grad_enabled()
     stack = None if monitor else _places.images(normal, [prior], b)
-    one, start, count = b, x0, 1
-    if stack is not None:
-        one, count = stack[0], len(stack)
-        start = None if x0 is None else x0.expand(b.shape).reshape(stack.shape)
-    else:
+    if stack is None:
         normal = _fitted(normal, b)
+    one, count, start = _places.first(stack, b, x0)
     times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
         parts = _places.plan(normal, [prior], one, _where(b), times, 4)
@@ -688,19 +675,13 @@ def fista(
                 return fista(N, c, priors[0], iters=iters, **more)
             return _run_fista(N, c, _counted(priors[0]), start, steps, tol, **how)
 
-        x = None
         if parts is not None:
 
             def made(N, b, priors, x0, launch):
                 p = _counted(priors[0])
                 _loops.fista(N, b, p, x0, steps, tol, check, pqr, None, launch)
 
-            given = b[None] if stack is None else stack
-            x = _each.solve(parts, "fista", made, given, start, tol)
-        if x is not None:
-            x = x if stack is not None else x[0]
-        elif parts is not None:
-            x = parts.solve(run, start, tol, stack)
+            x = _each.over(parts, "fista", made, run, b, stack, start, tol)
         else:
 
             def whole(b, x0):
@@ -726,10 +707,12 @@ def _run_fista(
     trips = tol == 0 and monitor is None
     laid = _layout.plan(normal, [prior], b, None, len(steps), trips)
     if laid is not None:
-        order, (p,) = laid
-        given = order.normal, order.there(b), p, order.there(x0), steps
-        x = _run_fista(*given, tol, check, pqr, order.watch(monitor), restart)
-        return order.back(x)
+
+        def turned(N, priors, b, x0, watch=None):
+            given = N, b, priors[0], x0, steps, tol, check, pqr
+            return _run_fista(*given, watch, restart)
+
+        return _layout.solved(laid, turned, b, x0, monitor=monitor)
     if _native.library(b) is not None and _call.extension() is not None:
         given = normal, b, prior, x0, steps, tol, check, pqr, monitor
         return _loops.fista(*given, restart=restart)[0]
@@ -1227,13 +1210,7 @@ def admm(
     if not (recording or balance.wanted or monitor):
         how = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
         how |= dict(cg_drop=cg_drop, alpha=alpha, hogwild=hogwild)
-        one, start, count = b, x0, 1
-        if stack is not None:
-            one, count = stack[0], len(stack)
-            if isinstance(x0, list):
-                start = [x0.pop().reshape(stack.shape)]
-            elif x0 is not None:
-                start = x0.expand(b.shape).reshape(stack.shape)
+        one, count, start = _places.first(stack, b, x0)
         parts = None
         if not precond:
             times = count * iters * solve["iters"]
@@ -1252,15 +1229,12 @@ def admm(
 
             shape = tuple(parts.like.shape)
             fields = any(type(p.transform(shape)) is Strained for p in parts.priors)
-            given = b[None] if stack is None else stack
-            x = None if fields else _each.solve(parts, "admm", run, given, start)
-            if x is not None:
-                return x.view(b.shape)
+            run = None if fields else run
 
             def part(N, b, priors, x0, _):
                 return admm(N, b, priors, x0=x0, precond=None, **how)
 
-            return parts.solve(part, start, stack=stack).view(b.shape)
+            return _each.over(parts, "admm", run, part, b, stack, start)
         if stack is not None:
 
             def alone(b, x0):
@@ -1362,9 +1336,11 @@ def _in_steps(normal, b, x0, priors, iters: int, monitor, how: dict) -> torch.Te
         given = how["precond"] is not None  # made for the axes as they are
         laid = None if given else _layout.plan(normal, priors, b, None, turns, True)
         if laid is not None:
-            order, priors = laid
-            turned = Unrolled(ADMMBlock(priors, **how), iters)
-            return order.back(turned(order.normal, order.there(b), order.there(x0)))
+
+            def turned(N, priors, b, x0):
+                return Unrolled(ADMMBlock(priors, **how), iters)(N, b, x0)
+
+            return _layout.solved(laid, turned, b, x0)
         return Unrolled(block, iters)(normal, b, x0)
     state = block.start(normal, b, x0)
     for i in range(iters):

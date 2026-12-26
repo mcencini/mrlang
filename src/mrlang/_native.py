@@ -611,20 +611,6 @@ class Program:
         """Whether the loop runs without coming back to Python."""
         return not self.calls
 
-    def rebind(self, old: torch.Tensor, new: torch.Tensor) -> None:
-        """Use the array ``new`` where a kernel uses ``old``, of the same shape
-        and strides, from the next run on."""
-        if (old.shape, old.stride(), old.dtype) != (new.shape, new.stride(), new.dtype):
-            raise ValueError(
-                "an array can only be replaced by one laid out the same way"
-            )
-        was, now = old.data_ptr(), new.data_ptr()
-        for step in self.steps:
-            for i in range(step.count):
-                if step.args[i] == was:
-                    step.args[i] = now
-        self._kept.append(new)
-
     def struct(self) -> _Program:
         """The C view, valid as long as this object is.  Made once all the
         programs of the pool are."""
