@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """One kernel for any factors, made from the kernel the compiler wrote for one product.
 
     python bench/any_product/make_generic.py UNIT.cu OUT.cu NAME
@@ -121,6 +122,14 @@ def generic(text: str, name: str) -> str:
     )
     text = re.sub(r"\n\t+[rq]\.w\d+ = [^;]*;", "", text)
     text = re.sub(r"\n\t\tmoved\(r\.w\d+[^\n]*", "", text)
+    # Many images in one launch: a coil on is a step in the lists, not in pointers.
+    text = re.sub(r"\n\t\tstepped\(q\.w\d+[^\n]*", "", text)
+    text, n = re.subn(
+        r"(, c\.last\.p, kc\);\n)(\t\treturn q;)",
+        r"\1\t\tq.lists.coil += kc;\n\2",
+        text,
+    )
+    assert n == ("struct Many {" in text), n
     give = f'extern "C" void {name}_lists(const void* l) {{ mrlang_lines::listed() = *(const mrlang_lines::Lists*)l; }}\n\n'
     return text.replace('extern "C" int ', give + 'extern "C" int ', 1)
 

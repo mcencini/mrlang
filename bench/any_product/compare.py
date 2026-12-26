@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Products around a Cartesian normal operator: what is installed, a kernel compiled for
 the product, and one kernel that reads its factors from a list (listed.h).
 
@@ -182,7 +183,11 @@ def main():
         for name, op, around, mask in cases(n, coils, device):
             x = torch.randn(n, dtype=torch.complex64, device=device)
             ys = {}
-            ways = {"installed": lambda x, y, op=op: ys.__setitem__("installed", op(x))}
+            ways = {
+                "installed": lambda x, y, op=op, ys=ys: ys.__setitem__(
+                    "installed", op(x)
+                )
+            }
             e = exact(lib, op, device)
             if e:
                 ways["compiled"] = e
@@ -201,7 +206,6 @@ def main():
                     wait()
                     if i > 1:
                         times[w].append(1e3 * (time.perf_counter() - t))
-            steps = len(op.plan().steps) if hasattr(op.plan(), "steps") else 0
             line = f"  {name:18}"
             for w in ways:
                 v = times[w]
