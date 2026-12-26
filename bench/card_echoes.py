@@ -13,13 +13,11 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / p) for p in ("bench", "src/tests", "tools")]
+sys.path[:0] = [str(ROOT / p) for p in ("src", "bench", "src/tests", "tools")]
 
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
-from bench_epi import CASES, lattice, scene, timed  # noqa: E402
 from mrlang import _line_times  # noqa: E402
-from protocols import SPACING, field_map  # noqa: E402
 
 #: The pass's options, and half the lines of a run.
 WAYS = {
@@ -51,6 +49,10 @@ def build(out):
 
 
 def run(way, case, device, repeats):
+    # Not above: they need numpy, which the machine that builds does not have.
+    from bench_epi import CASES, lattice, scene, timed
+    from protocols import SPACING, field_map
+
     _line_times.HALF = WAYS[way][1]
     shape, ry, rz, pf = CASES[case]
     maps, x = (v.to(device) for v in scene(shape, 12))
@@ -73,7 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--build", type=pathlib.Path)
     parser.add_argument("--one", choices=WAYS)
-    parser.add_argument("--case", choices=CASES, default="col32")
+    parser.add_argument("--case", default="col32", help="of bench_epi.py")
     parser.add_argument("--repeats", type=int, default=20)
     a = parser.parse_args()
     if a.build:
