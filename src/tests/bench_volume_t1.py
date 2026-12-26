@@ -22,7 +22,9 @@ of T1 for 0.4, 0.9 and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %;
 maps of its four; ``voxelwise`` in 5,1 42 s, 3420 MiB, +2.8, +0.9, -4.4 %.  Less than
 5x3 iterations lose accuracy: 5x2 +11.0, +0.5, -12.0 %; more on the small grid gain it:
 ``INNER=10x3,5x3`` 56 s, +0.5, +0.6, -1.2 %, ``10x5,5x3`` 76 s, -0.2, +0.4, +1.0 %, with
-0.7 and 0.4 of the root mean square errors of ``fista``.
+0.7 and 0.4 of the root mean square errors of ``fista``.  Cheapest,
+``INNER=5x3+5x3+5x3+5x3+20x3,1x4``: 37 s, +1.0, +0.6, -2.8 %, errors 0.75 to 0.84 of
+those of 5x3.
 """
 
 import math
