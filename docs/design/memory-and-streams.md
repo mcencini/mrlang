@@ -151,7 +151,8 @@ The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with B
 - The fixed cost of a slab was about 0.15 ms on the RTX 4060 when the loop was Python. The loop is now
   C++ (`runtime/python/walk.h`): copies, events, the order of the slabs, sums. Python plans, makes a slab's
   operator the first time, and is asked again only for coil maps made anew from kernels and for NUFFTs. On
-  4 cores 64 slabs of one 64 x 64 coil take 2.1 ms for 3.3. `src/tests/test_walk.py` gives it a driver
+  4 cores 64 slabs of one 64 x 64 coil take 2.1 ms for 3.3; on an A40 2.55 for 9.1, and 32 slabs of
+  256 x 256 2.2 for 6.5, with the same memory. `src/tests/test_walk.py` gives it a driver
   that puts off all work and does it in random order within what the events allow.
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).

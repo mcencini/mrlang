@@ -1372,3 +1372,28 @@
 {"device": "A40", "case": "slice-grappa-mb1mm", "variant": "a frame of 240, host to host", "ms": 0.678, "added_MiB": 24, "commit": "d1db572b"}
 {"device": "A40", "case": "slice-grappa-hcp", "variant": "a frame, waited for", "ms": 0.1261, "added_MiB": 0, "commit": "d1db572b"}
 {"device": "A40", "case": "slice-grappa-hcp", "variant": "a frame of 240, host to host", "ms": 0.56, "added_MiB": 21, "commit": "d1db572b"}
+{"device": "A40", "case": "epi-field-long-32x432x496-c4", "variant": "A.N, 162 lines a train", "ms": 13.7, "added_MiB": 52, "commit": "0022bc70"}
+{"device": "A40", "case": "epi-field-long-32x432x496-c4", "variant": "10 CG, 162 lines a train", "ms": 150, "added_MiB": 262, "commit": "0022bc70"}
+{"device": "A40", "case": "epi-field-long-32x432x496-c8", "variant": "A.N, 162 lines a train", "ms": 20.5, "added_MiB": 52, "commit": "0022bc70"}
+{"device": "A40", "case": "epi-field-long-32x432x496-c8", "variant": "10 CG, 162 lines a train", "ms": 219, "added_MiB": 262, "commit": "0022bc70"}
+{"device": "A40", "case": "epi-field-long-32x432x496-c12", "variant": "A.N, 162 lines a train", "ms": 27.4, "added_MiB": 52, "commit": "0022bc70"}
+{"device": "A40", "case": "epi-field-long-32x432x496-c12", "variant": "10 CG, 162 lines a train", "ms": 288, "added_MiB": 262, "commit": "0022bc70"}
+{"device": "A40", "case": "slabs-64x64x64", "variant": "loop in Python", "ms": 9.1, "commit": "0022bc70"}
+{"device": "A40", "case": "slabs-64x64x64", "variant": "loop in C++", "ms": 2.55, "commit": "0022bc70"}
+{"device": "A40", "case": "slabs-32x256x256", "variant": "loop in Python", "ms": 6.5, "commit": "0022bc70"}
+{"device": "A40", "case": "slabs-32x256x256", "variant": "loop in C++", "ms": 2.2, "commit": "0022bc70"}
+{"device": "4 cores", "case": "epi-ramps-32x432x496-c12", "variant": "A.N, lists", "ms": 162, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-32x432x496-c12", "variant": "A.N, convolution", "ms": 97, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-32x432x496-c12", "variant": "A.N, no ramps", "ms": 68, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-40x270x310-c12", "variant": "A.N, lists", "ms": 94, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-40x270x310-c12", "variant": "A.N, convolution", "ms": 47, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-40x270x310-c12", "variant": "A.N, no ramps", "ms": 30, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-90x128x128-c12", "variant": "A.N, lists", "ms": 34, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-90x128x128-c12", "variant": "A.N, convolution", "ms": 26, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-90x128x128-c12", "variant": "A.N, no ramps", "ms": 14, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-4x240x240-c12", "variant": "A.N, lists", "ms": 3.2, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-4x240x240-c12", "variant": "A.N, convolution", "ms": 2.7, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-4x240x240-c12", "variant": "A.N, no ramps", "ms": 1.7, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-5x136x156-c12", "variant": "A.N, lists", "ms": 2.2, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-5x136x156-c12", "variant": "A.N, convolution", "ms": 2.2, "commit": "08b94aad"}
+{"device": "4 cores", "case": "epi-ramps-5x136x156-c12", "variant": "A.N, no ramps", "ms": 1.8, "commit": "08b94aad"}
