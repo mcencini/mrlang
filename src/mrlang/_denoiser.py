@@ -1172,6 +1172,8 @@ class _Job:
 
         def fit(limit: int, room: int) -> int:  # the first has to run anyway
             budget = _stream.budget(owner.device)
+            if owner.device.type == "cuda":  # and takes of what there is to spare
+                room = max(min(room, _stream.spare(owner.device) - first), 0)
             return extension().recorded(0, limit, first, more, first + room, budget)
 
         found = fit(limit, _room(owner.device))
@@ -1180,8 +1182,7 @@ class _Job:
             # more: the gradient, of a network that runs twice, has most of the time
             # (A40, DRUNet, 256^3 on 8 GB: a step takes 153 s with 2, 102 with 8).
             held = torch.cuda.memory_allocated(owner.device)
-            room = min(int(_TIMED * held), _stream.spare(owner.device))
-            found = max(found, fit(min(limit, pace.best.batch), room))
+            found = max(found, fit(min(limit, pace.best.batch), int(_TIMED * held)))
         return found
 
     def _kept(self, unit) -> tuple[int, int, int]:

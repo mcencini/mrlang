@@ -1221,11 +1221,12 @@ def test_sums_of_gradients_go_where_they_are_told():
 
 @pytest.mark.parametrize(
     "best, spare, count",
-    [(8, 1200, 8), (8, 420, 5), (1, 1200, 6), (8, 40, 1), (16, 5000, 11)],
+    [(8, 1700, 8), (8, 920, 5), (1, 1700, 6), (8, 540, 1), (8, 0, 1), (16, 5000, 11)],
 )
 def test_patches_together_in_a_gradient(monkeypatch, best, spare, count):
     """A program that holds 5 GB, patches of 100 MiB each; without a timing they take
-    a tenth of what is held, with one a fifth, and never the headroom."""
+    a tenth of what is held, with one a fifth, and never the headroom.  The first patch counts too.
+    """
     from mrlang import _stream
 
     mib = 1 << 20
