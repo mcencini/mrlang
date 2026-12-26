@@ -112,8 +112,8 @@ def lines(
             file.read_text(),
             flags=re.S,
         )
-        # One block runs at a time; 48 KiB is what one may hold (lines.cuh).
-        text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[49152]", text)
+        # One block runs at a time; 99 KiB is the most one may hold (cube.cuh).
+        text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[101376]", text)
         (folder / file.name).write_text(text)
     levels = (RUNTIME / "cuda" / "levels.cuh").read_text()
     levels = _launched(levels.replace('"../', f'"{RUNTIME}/'))
