@@ -125,7 +125,6 @@ template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaS
 // A cooperative launch: all blocks at once, each with shared memory of its own.  Few
 // threads to a block, since there is one of this machine for each.
 #define MRLANG_PLANE_THREADS 8
-#define MRLANG_PLANE_POINTS 0
 enum { cudaDevAttrCooperativeLaunch = 1000, cudaFuncAttributeMaxDynamicSharedMemorySize };
 inline thread_local char *card_own;
 #define MRLANG_OWN(smem) reinterpret_cast<cplx *>(card_own)

@@ -209,13 +209,6 @@ inline Laid laid(const Slices &s, size_t T) {
 #endif
 constexpr size_t COLUMNS[] = {MRLANG_PLANE_COLUMNS};
 
-/// Points along the columns that a block has between two waits, at least: with fewer it
-/// mostly waits.  A40, 8 coils, ms by planes and by passes: 512 x 64^2 with blocks of 8
-/// columns, 512 points, 2.4 and 2.4; 256 x (40 x 256), 320 points, 6.13 and 3.15.
-#ifndef MRLANG_PLANE_POINTS /* a test may ask for small ones */
-#define MRLANG_PLANE_POINTS 512
-#endif
-
 /// The layout on a card of so many processors, or none.  `held(room)`: the blocks with so
 /// many bytes of shared memory that a processor holds.
 ///
@@ -230,7 +223,7 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
     return {};
   const auto on = [&](size_t T, int blocks) -> Laid {
     Laid a = laid(s, T);
-    if (!a || T * s.P0 < MRLANG_PLANE_POINTS || held(a.room) < blocks)
+    if (!a || held(a.room) < blocks)
       return {};
     const size_t most = size_t(blocks) * processors;
     a.slices = std::min(most / a.K, s.items);
