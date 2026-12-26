@@ -1,6 +1,8 @@
 """Many steps of a block as one loop in C++ (``_turns.py``): the same numbers as the
 steps one after another, and nothing of the caller's is written into."""
 
+from functools import partial
+
 import mrlang as mr
 import pytest
 import torch
@@ -306,7 +308,7 @@ def test_a_network_with_mrlang_inside_is_not_read(what, before):
         if before:
             run(A, b)
         given = [b.clone().requires_grad_(gradient)]
-        assert _reading.read(lambda x: run(A, x), given, [], gradient) is None
+        assert _reading.read(partial(run, A), given, [], gradient) is None
         with torch.no_grad():
             assert torch.equal(run(A, b), run(fresh, b))
 
