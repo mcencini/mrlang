@@ -4,10 +4,12 @@
     ... step 128 --torch             # the same network and descent in PyTorch
     ... image 128                    # the image, beside CG and wavelets
     ... image 128 --iters 400 --set levels=6 finest=64
+    ... step 256 --device cuda
 
 ``--torch`` writes the network as one would there (src/tests/inr_torch.py) and takes
 the encoding's normal operator as a multiplication on the grid of twice the size, a
-coil at a time.  Peaks are of host memory, above what the data take.
+coil at a time.  Peaks are what a step adds to the data, on
+the card with ``--device cuda``.
 """
 
 import argparse
@@ -18,7 +20,7 @@ import time
 
 import mrlang as mr
 import torch
-from card_memory import host_peak
+from card_memory import host_peak, peak
 from cases import _spokes
 from inr_torch import Reference
 
@@ -53,8 +55,8 @@ def head(n: int) -> torch.Tensor:
     return image * torch.exp(0.8j * (x + y * z))
 
 
-def scan(n: int, coils: int, spokes: int, noise: float, even: float):
-    x = head(n)
+def scan(n: int, coils: int, spokes: int, noise: float, even: float, device: str):
+    x = head(n).to(device)
     at = torch.linspace(0, 2 * math.pi, coils + 1)[:-1]
     grid = torch.meshgrid(*[torch.linspace(-1, 1, n)] * 3, indexing="ij")
     maps = torch.stack(
@@ -69,14 +71,14 @@ def scan(n: int, coils: int, spokes: int, noise: float, even: float):
             )
             for a in at.tolist()
         ]
-    ).to(torch.complex64)
+    ).to(device, torch.complex64)
     maps /= maps.abs().square().sum(0).sqrt()
-    traj = _spokes(n, spokes)
+    traj = _spokes(n, spokes).to(device)
     A = mr.Sense(maps, traj=traj)
     y = A(x)
     g = torch.Generator().manual_seed(0)
     more = torch.randn(y.shape, dtype=y.dtype, generator=g)
-    y = y + noise * y.abs().square().mean().sqrt() * more
+    y = y + noise * y.abs().square().mean().sqrt() * more.to(device)
     # As a descent sees them: a sample counts by the part of k-space it stands for,
     # which is as the square of its distance from the centre.
     r = traj.square().sum(-1).sqrt() / (n / 2)
@@ -93,9 +95,11 @@ def in_pytorch(A, G, y, theta, step):
         [2 * k for k in G.shape],
         upsampling=2.0,
     )
-    M = torch.fft.fftn(torch.fft.ifftshift(N.H(torch.ones(N.oshape) + 0j))).real
+    M = torch.fft.fftn(
+        torch.fft.ifftshift(N.H(torch.ones(N.oshape, device=y.device) + 0j))
+    ).real
     b, theta = A.H(y), theta.clone().requires_grad_()
-    image, adam = Reference(G), torch.optim.Adam([theta], lr=step)
+    image, adam = Reference(G, y.device), torch.optim.Adam([theta], lr=step)
 
     def normal(x):
         out = 0
@@ -104,7 +108,7 @@ def in_pytorch(A, G, y, theta, step):
             out = out + m.conj() * torch.fft.ifftn(k)[:n, :n, :n]
         return out
 
-    v = torch.randn(b.shape, dtype=b.dtype)  # sets the scale of the transforms
+    v = torch.randn_like(b)  # sets the scale of the transforms
     want, got = A.N(v), normal(v)
     M *= float(torch.vdot(got.flatten(), want.flatten()).real / got.norm() ** 2)
     print(
@@ -123,10 +127,21 @@ def in_pytorch(A, G, y, theta, step):
     return go
 
 
-def added(f) -> float:
+def added(f, device) -> float:
     """MiB; what the setup freed goes back first, or ``f`` would seem to take less."""
+    if device == "cuda":
+        return peak(f)[0]
     ctypes.CDLL(None).malloc_trim(0)
     return host_peak(f)
+
+
+def seconds(f, device) -> float:
+    wait = torch.cuda.synchronize if device == "cuda" else lambda: None
+    wait()
+    begun = time.perf_counter()
+    f()
+    wait()
+    return time.perf_counter() - begun
 
 
 def value(text: str):
@@ -148,10 +163,11 @@ def main():
     p.add_argument("--l2", type=float, default=0.02, help="of the largest eigenvalue")
     p.add_argument("--even", type=float, default=1.0, help="0: samples count alike")
     p.add_argument("--only", nargs="*", help="inr, cg, wavelets, ...")
+    p.add_argument("--device", default="cpu")
     p.add_argument("--torch", action="store_true")
     p.add_argument("--set", nargs="*", type=value, default=[])
     a = p.parse_args()
-    given = a.n, a.coils, a.spokes or a.n**2 // 4, a.noise, a.even
+    given = a.n, a.coils, a.spokes or a.n**2 // 4, a.noise, a.even, a.device
     (E, d), (A, y), x = scan(*given)
     b, c = A.H(y), E.H(d)
     # The size of the image: b by the largest eigenvalue.
@@ -178,29 +194,29 @@ def main():
         misfit = mr.Misfit(A @ G, y)
 
         def ours(k):
-            return lambda: mr.adam(misfit, G.start(), step=a.step, iters=k)
+            return lambda: mr.adam(
+                misfit, G.start(device=a.device), step=a.step, iters=k
+            )
 
         if a.torch:
-            one = in_pytorch(A, G, y, G.start(), a.step)
-            peak, times = added(one), []
-            for _ in range(3):
-                begun = time.perf_counter()
-                one()
-                times.append(time.perf_counter() - begun)
-            each = min(times)
+            one = in_pytorch(A, G, y, G.start(device=a.device), a.step)
+            most = added(one, a.device)
+            each = min(seconds(one, a.device) for _ in range(3))
         else:
-            peak, times = added(ours(2)), {}
-            for k in (2, 7):
-                begun = time.perf_counter()
-                ours(k)()
-                times[k] = time.perf_counter() - begun
-            each = (times[7] - times[2]) / 5
+            most = added(ours(2), a.device)
+            few, more = (seconds(ours(k), a.device) for k in (2, 22))
+            each = (more - few) / 20
         by = "torch" if a.torch else "mrlang"
-        said |= {"by": by, "s_a_step": round(each, 3), "peak_mib": round(peak)}
+        said |= {"by": by, "s_a_step": round(each, 4), "peak_mib": round(most)}
     else:
         ways = {
             "inr": lambda: G(
-                mr.adam(mr.Misfit(A @ G, y), G.start(), step=smaller, iters=a.iters)
+                mr.adam(
+                    mr.Misfit(A @ G, y),
+                    G.start(device=a.device),
+                    step=smaller,
+                    iters=a.iters,
+                )
             ),
             "cg": lambda: mr.cg(E.N, c, lam=a.l2 * mr.max_eig(E.N, c), iters=a.others),
             "wavelets": lambda: wavelets(E, c),
@@ -210,8 +226,8 @@ def main():
         }
         for name in a.only or ways:
             begun = time.perf_counter()
-            z = ways[name]()
-            said[name] = [off(z), round(time.perf_counter() - begun, 1)]
+            error = off(ways[name]())  # a number, so a card has ended by then
+            said[name] = [error, round(time.perf_counter() - begun, 1)]
             print(name, said[name], flush=True)
     print(json.dumps(said))
 
