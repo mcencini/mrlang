@@ -352,3 +352,30 @@ def test_places_that_lie_in_front_lose_their_transform_alone_too(storage):
     other = (torch.rand(6, 16, 1, generator=g) < 0.4).float()
     B = mr.Sense(maps, mask=other.expand(6, 16, 12))
     assert _layout._flat(B.N, axes=(0,)) is None
+
+
+@pytest.mark.parametrize("kernels", [False, True], ids=["maps", "kernels"])
+def test_a_basis_on_a_card_leaves_out_the_transform_along_the_readout(
+    kernels, monkeypatch
+):
+    if _runtime.lines() is None or not _runtime.transforms(16):
+        pytest.skip("needs lines_cuda.so")
+    monkeypatch.setenv("MRLANG_COLUMNS", "1")
+    g = torch.Generator().manual_seed(1)
+    image = (3, 16, 16, 12)
+    if kernels:
+        given = torch.randn(4, 6, 6, 6, dtype=torch.complex64, generator=g)
+        C = mr.CoilKernels(given, image)
+    else:
+        given = torch.randn(4, 1, *image[1:], dtype=torch.complex64, generator=g)
+        C = mr.Coils(given, image)
+    F = mr.FFT(C.oshape, axes=(2, 3, 4), centred=False)
+    w = torch.randn(6, *image[1:3], 1, generator=g).expand(6, *image[1:])
+    N = C.H @ F.H @ mr.Mix(w, C.oshape, axis=1, packed=True) @ F @ C
+    made = _layout.columns(N, torch.device("cuda"))
+    assert [f.axes for f in made._factors() if isinstance(f, mr.FFT)] == [(2, 3)]
+    # Maps kept as kernels are made for the coils of a slab, beside the kernel.
+    assert made._whole is not kernels
+    x = torch.randn(image, dtype=torch.complex64, generator=g)
+    want = N(x)
+    assert (made(x) - want).norm() < 1e-6 * want.norm()
