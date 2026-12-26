@@ -872,6 +872,13 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     derivative by B0 a row per shape follows in `absorption`, the second
     derivative of its lineshape.
 
+    `repeated(start, period, repeats)` says that the pulses `[start, start + period)`
+    come `repeats` times in a row, with their samples, one to four a period: these
+    differ in their factors and rows only.  The train is balanced and of one part.
+    Its magnetization is then taken through one matrix for the whole
+    period, made once per voxel, and not through each pulse.  Samples of one row
+    come one after the other and are added up.
+
     `capacity` bounds the number of orders where they are kept in registers
     (GPU targets); 0 leaves it to run time.  With `spread` that many threads
     of a warp share one voxel, each with `capacity / spread` of its orders.
@@ -904,6 +911,8 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<Index>:$stretch,
                        Optional<AnyMemRef>:$by_shims,
                        Optional<AnyMemRef>:$by_exchange,
+                       Optional<Index>:$start, Optional<Index>:$period,
+                       Optional<Index>:$repeats,
                        DenseI64ArrayAttr:$wrt, UnitAttr:$phased,
                        UnitAttr:$projected, I64Attr:$capacity,
                        DefaultValuedAttr<I64Attr, "0">:$spread,
@@ -925,6 +934,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     (`back` `(` $totals^ `,` $by_tissue `,` $kept `,` $stretch `)`)?
     (`by_shims` `(` $by_shims^ `)`)?
     (`by_exchange` `(` $by_exchange^ `)`)?
+    (`repeated` `(` $start^ `,` $period `,` $repeats `)`)?
     attr-dict `:` type(operands)
   }];
   let hasVerifier = 1;

@@ -25,6 +25,7 @@ import copy
 import dataclasses
 import functools
 import math
+import os
 from contextlib import nullcontext
 
 import torch
@@ -53,7 +54,7 @@ from ._pools import (
     properties,
     uniform_t2,
 )
-from ._repeats import simulated
+from ._repeats import outputs, period_of, simulated
 from ._runtime import kernel
 from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
@@ -73,6 +74,10 @@ AVERAGED = 1 << 16  # voxels at a time, when averaging over the slice
 #: Where the kernels take the mean over the slice themselves, all positions at
 #: once: some thousand voxels alone do not keep a card busy.
 AVERAGING = ("cuda",)
+
+#: Whether the compiler's kernels take trains that repeat, and not
+#: runtime/repeats.h.
+REPEATED = bool(os.environ.get("MRLANG_REPEATS"))
 
 FORMED = True  # the pools' operators inside the kernel where that is possible
 
@@ -134,6 +139,10 @@ DERIVATIVES = {
     "profile+flow+diffusion": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
     "profile+flow+diffusion+shims": ((), (0, 1), (6, 9), (2, 3), (4, 5)),
 }
+
+#: The classes that have kernels for balanced trains, most of which is one period
+#: many times.
+PERIODIC = ("", "field", "profile")
 
 #: The classes whose fits have kernels that add up the products of the signal,
 #: its derivatives and the misfit while they simulate (``products``).
@@ -418,6 +427,7 @@ class Tables:
     def across_slice(self) -> list[Tables]:
         """The same tables at each position across the slice."""
         if "_across" not in self.__dict__:
+            period_of(self)  # looked for once
             self._across = []
             for p in range(self.profile.shape[0]):
                 one = copy.copy(self)  # shares what is already on a device
@@ -850,11 +860,13 @@ def epg_form(
     fit: bool = False,
     spread: int = 0,
     back: bool = False,
+    repeated: bool = False,
 ) -> str:
     """The MLIR function of one class of simulations; ``fit``: one that keeps
     products of the signal, its derivatives and the misfit instead of them;
     ``back``: the adjoint of its derivative by the train and the tissue;
-    ``spread``: one voxel on as many threads of a card."""
+    ``spread``: one voxel on as many threads of a card; ``repeated``: a balanced
+    train, most of which is one period many times."""
 
     def plain(rank: int, elem: str = "f32") -> str:
         return f"memref<{'?x' * rank}{elem}>"
@@ -901,9 +913,10 @@ def epg_form(
         args += [("to", plain(2, "f64")), ("bt", plain(2)), ("ke", plain(2))]
         args += [("le", "index")]
         args += [("bs", plain(2))] * ("shims" in kind) + [("be", plain(3))] * several
+    args += [(n, "index") for n in ("rs", "rp", "rn") if repeated]
     attrs = [f"wrt = array<i64{': ' if wrt else ''}{', '.join(map(str, wrt))}>"]
     attrs += ["phased"] * phased + ["projected"] * projected
-    attrs += [f"capacity = {capacity} : i64"]
+    attrs += [f"capacity = {1 if repeated else capacity} : i64"]
     attrs += [f"spread = {spread} : i64"] * bool(spread)
     if several:
         attrs += [f"pools = {pools.removeprefix('pools')} : i64"]
@@ -925,6 +938,7 @@ def epg_form(
             + (" back(%to, %bt, %ke, %le)" if back else "")
             + (" by_shims(%bs)" if back and "shims" in kind else "")
             + (" by_exchange(%be)" if back and several else "")
+            + (" repeated(%rs, %rp, %rn)" if repeated else "")
             + f" {{{', '.join(attrs)}}} : {', '.join(t for _, t in args)}",
             "  return",
             "}",
@@ -996,8 +1010,9 @@ def simulate(
     if voxels == 0:
         return
     given = (basis, wrt, amplitude, chain, jacobian)
-    if tables.profile is not None and simulated(tables, tissue, signal, *given):
-        return
+    if tables.profile is not None and not REPEATED:
+        if simulated(tables, tissue, signal, *given):
+            return
     several = tables.profile is not None and tables.profile.shape[0] > 1
     # A card's kernels without pools take the mean themselves.
     if several and (device.type not in AVERAGING or tables.lengths is not None):
@@ -1081,6 +1096,12 @@ def _launch(
 ) -> None:
     """One kernel over all voxels, with the tissue it reads complete."""
     device, voxels = signal.device, signal.shape[-1]
+    period = None
+    if REPEATED and not fit and kind in PERIODIC:
+        period = period_of(tables)
+    fixed, projected = tables.on(device, basis), basis is not None
+    if period and projected:
+        fixed, projected = outputs(fixed)
     if device.type == "cpu":
         capacity = spread = 0
     else:
@@ -1092,7 +1113,7 @@ def _launch(
                 f"{sizes[-1][0]}; run on the CPU or keep fewer"
             )
         capacity, spread = layout
-        if basis is not None and basis.shape[1] > COEFFICIENTS:
+        if projected and basis.shape[1] > COEFFICIENTS:
             for r in range(0, basis.shape[1], COEFFICIENTS):
                 part = slice(r, r + COEFFICIENTS)
                 out = slice(r * tables.parts, (r + COEFFICIENTS) * tables.parts)
@@ -1111,9 +1132,10 @@ def _launch(
             return
     b1 = tissue.get("B1")
     text = epg_form(
-        *(kwrt, b1 is not None, tables.phased, basis is not None, capacity, kind),
+        *(kwrt, b1 is not None, tables.phased, projected, capacity, kind),
         fit=bool(fit),
         spread=spread,
+        repeated=period is not None,
     )
     fn = kernel(text, False, device.type)
     if fn is None:
@@ -1121,7 +1143,6 @@ def _launch(
             f"no compiled {device.type} EPG kernel for this train; run "
             "tools/build_kernels.py --models"
         )
-    fixed = tables.on(device, basis)
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
     if tables.profile is not None:
@@ -1144,6 +1165,7 @@ def _launch(
             parts = torch.view_as_real(amplitude)
             one, zero = parts[..., 0], parts[..., 1]
         out += [one, zero, chain, torch.view_as_real(jacobian).flatten(-2)]
+    out += period[:3] if period else ()
     where = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
     with where:
         call(fn, *fixed, *keep, tables.states, *out, kind=device.type)

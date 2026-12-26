@@ -2150,6 +2150,7 @@ def _in_parts(monkeypatch, run):
 
     with monkeypatch.context() as patch:
         patch.setattr(epg, "simulated", lambda *a, **k: False)
+        patch.setattr(epg, "REPEATED", False)
         return run()
 
 

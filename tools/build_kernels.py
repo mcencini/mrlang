@@ -43,6 +43,7 @@ from mrlang._compile import (  # noqa: E402
 from mrlang._epg import (
     DERIVATIVES,
     FITTED,
+    PERIODIC,
     POOL_KERNELS,
     epg_form,
     layouts,
@@ -1031,6 +1032,9 @@ def epg_forms(kind: str) -> list[tuple[str, bool]]:
                 ):
                     sizes = layouts(wrt, phased, group)
                     for projected in (False, True):
+                        if group in PERIODIC:  # a balanced train that repeats
+                            how = (wrt, b1, phased, projected, int(kind != "cpu"))
+                            out.append((epg_form(*how, group, repeated=True), False))
                         for capacity, spread in [(0, 0)] if kind == "cpu" else sizes:
                             form_ = epg_form(
                                 *(wrt, b1, phased, projected, capacity, group),
