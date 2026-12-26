@@ -1,12 +1,14 @@
 """What is won where an encoding's last store does more: all coils of a few places
-together (runtime/cuda/lines/strips.cuh), and FISTA's gradient step in the store.
+together (runtime/cuda/lines/strips.cuh), and FISTA's gradient step in the store.  Also
+the image of slices that is read once for all coils (plane.cuh).
 
     PYTHONPATH=src python bench/last_store.py product RANK N COILS [KERNEL]
     PYTHONPATH=src python bench/last_store.py solve CASE
 
 A product of lines of a volume with and without MRLANG_STRIPS, or an iteration of a case
 of bench/cases.py (or of "frames", FISTA on 64 of 256 x 256) with and without that and
-MRLANG_STEP_INSIDE, in one process and one library.  Maps kept as kernels are made in
+MRLANG_STEP_INSIDE, and both without a basis with and without MRLANG_PLANES_HELD, in one
+process and one library.  Maps kept as kernels are made in
 those blocks alone: compare with the src of an earlier commit.  A line of JSON for each,
 with the time, PyTorch's peak beyond what was held, and the distance from the first.
 Every way is taken twice, in turn, so that a drift shows.
@@ -63,7 +65,10 @@ def product(rank: int, n: int, coils: int, kernel: int) -> None:
     basis = {"basis": cases._basis(rank, cases.FRAMES, device)} if rank > 1 else {}
     N = cases._sense(c, maps, mask=mask, **basis).N
     what = {"rank": rank, "n": n, "coils": coils, "kernel": kernel}
-    compare(what, lambda: N(x), ["MRLANG_STRIPS"] if not kernel else [])
+    switches = ["MRLANG_STRIPS"] if not kernel else []
+    if rank == 1:
+        switches.append("MRLANG_PLANES_HELD")
+    compare(what, lambda: N(x), switches)
     print(N.plan(), flush=True)
 
 
@@ -89,6 +94,8 @@ def solve(case: str) -> None:
     c = cases.CASES[case]
     if c.rank > 1 and not c.kernels:
         switches.insert(0, "MRLANG_STRIPS")
+    if c.rank == 1:
+        switches.append("MRLANG_PLANES_HELD")
     compare(what, c.build(c.data("cuda")).apply, switches, c.iters, 6)
 
 
