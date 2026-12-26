@@ -168,24 +168,3 @@ def test_slabs_that_have_run_run_without_python():
 
     gc.collect()
     assert seen() is None
-
-
-@pytest.mark.parametrize("threads", [1, 3])
-@pytest.mark.parametrize("past", [False, True])
-@pytest.mark.parametrize("n", [1, 7, 33])
-def test_lines_of_frames_come_together(n, past, threads):
-    """At any address, as frames of a file need not begin at a multiple of 16."""
-    y = torch.randn(3, 20, n, 2)
-    rows = torch.tensor([0, 1, 5, 11, 19])
-    into = torch.full((3 * 5 * n * 2 + 3,), 7.0)
-    _call.extension().gather(
-        tuple(part.data_ptr() for part in y),
-        rows,
-        5,
-        8 * n,
-        into.data_ptr() + 4,
-        threads,
-        past,
-    )
-    assert torch.equal(into[1:-2], y[:, rows].flatten())
-    assert (into[0], *into[-2:]) == (7, 7, 7)

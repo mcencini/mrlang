@@ -28,7 +28,6 @@ from functools import partial
 import torch
 
 from . import _lattice
-from ._call import extension
 from ._linop import LinearOperator
 
 #: Part of a card's free memory that the next frame may take, brought while the one at
@@ -50,11 +49,6 @@ _LOCKED = 128 << 20
 #: an operator makes the images.  Slice GRAPPA of 1.5 MiB a frame on an A40: 1.09 ms a
 #: frame one at a time, 0.86 in groups of 4 MiB, 0.68 in groups of 8.
 _GROUP = 8 << 20
-
-#: Threads that copy small frames in host memory, and the least a thread is woken for.
-#: PyTorch's copies wake all cores: on a server of 96 a frame of 1.6 MB took 0.4 ms.
-_TEAM = 8
-_LEAST = 64 << 10
 
 #: Images solved for together at most.  Bringing the maps is a fifth of a short
 #: solve (10 iterations), so that eight images leave little to gain.
@@ -245,12 +239,8 @@ class _Frames:
         into = self._array(new)
         first = i * self.group
         into = into[: min(self.group, self.count - first)]
-        parts = [self.y[first + j] for j in range(len(into))]
-        if any(hasattr(part, "_mmap") for part in parts):
-            for part, one in zip(parts, into, strict=True):
-                self._fill(part, one)
-        else:  # in one go
-            _gather(parts, self.rows, into, _TEAM)
+        for j, one in enumerate(into):
+            self._fill(self.y[first + j], one)
         return into
 
     def way(self, frame: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -338,14 +328,13 @@ class _Frames:
             whole = torch.frombuffer(memory, dtype=torch.complex64)
         if self.few is None:
             if not (hasattr(part, "_mmap") and _read_from_file(part, into.numpy())):
-                _gather([whole], None, into, _TEAM)
+                into.copy_(whole.view(into.shape))
             return
         n = part.shape[-1]
         whole, few = whole.view(-1, n), into.view(-1, n)
-        # On a processor by one thread, the others being at work on the frame before.
-        team = _TEAM if self.pinned else 1
-        if not _lines_from_file(part, whole, self.rows, few, team):
-            _gather([whole], self.rows, few, team)
+        pick = _pick if self.pinned else _pick_alone
+        if not _lines_from_file(part, whole, self.rows, few, pick):
+            pick(whole, self.rows, few)
 
     def _array(self, new: Callable[[], torch.Tensor]) -> torch.Tensor:
         into = self.spare.pop() if self.spare else new()
@@ -401,11 +390,7 @@ def _made(out, count: int, images: torch.Tensor):
 def _write(out, first: int, images: torch.Tensor) -> None:
     last = first + len(images)
     if isinstance(out, torch.Tensor):
-        there, plain = out[first:last], _Frames._plain
-        if plain(images) and plain(there) and images.shape == there.shape:
-            _gather([images], None, there, _TEAM)
-        else:
-            there.copy_(images)
+        out[first:last] = images
         return
     out[first:last] = images.resolve_conj().numpy()
     if hasattr(out, "_mmap"):
@@ -434,23 +419,18 @@ def _offset(part) -> int | None:
     return begin + part.offset - part.offset % mmap.ALLOCATIONGRANULARITY
 
 
-def _gather(parts, rows, into: torch.Tensor, team: int) -> None:
-    """The lines ``rows`` of every part, or all of them, one behind the other in
-    ``into``, by at most ``team`` threads."""
-    size = into.nbytes // len(parts)
-    if not size:
-        return
-    line = 8 * into.shape[-1]
-    if rows is None and size % _LEAST == 0:
-        line = _LEAST
-    at = tuple(
-        p.data_ptr() if isinstance(p, torch.Tensor) else p.ctypes.data for p in parts
-    )
-    team = max(1, min(team, torch.get_num_threads(), into.nbytes // _LEAST))
-    extension().gather(at, rows, size // line, line, into, team, False)
+def _pick(whole, rows, into) -> None:
+    torch.index_select(whole, 0, rows, out=into)
 
 
-def _lines_from_file(part, whole, rows, into, team) -> bool:
+def _pick_alone(whole, rows, into) -> None:
+    """The same by one thread, the others being at work on the frame before."""
+    import numpy as np
+
+    np.take(whole.numpy(), rows.numpy(), 0, out=into.numpy(), mode="clip")
+
+
+def _lines_from_file(part, whole, rows, into, pick) -> bool:
     """``into = whole[rows]``, ``whole`` being ``part`` of a mapped file as a tensor.
     What the system has of the file is taken through the mapping, 13 ms of a frame of
     32 x 432 x 496 and 12 coils.  The rest is read whole, a piece at a time (230 ms):
@@ -476,7 +456,7 @@ def _lines_from_file(part, whole, rows, into, team) -> bool:
                     space = whole.new_empty((piece, whole.shape[1]))
                 held = space[:count]
                 _read(f, at, memoryview(held.numpy()).cast("B"))
-            _gather([held], rows[i:j] - first, into[i:j], team)
+            pick(held, rows[i:j] - first, into[i:j])
     _forget(part)
     return True
 

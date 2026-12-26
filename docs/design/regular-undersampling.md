@@ -668,7 +668,8 @@ at a time and now: grid 1.37 and 0.90 ms, 5 and 21 MiB; lines alone 1.09 and 0.6
 40 % from the median). The volumes are one run each.
 The product for 4 x 240 x 240 is at its end on the A40: 0.18 ms when each is waited for, 0.12 in a series, and its
 kernels run for 117 of 131 us. In such a series the card stood idle for half the time, waiting for copies between
-arrays of the host, 0.4 to 0.6 ms a frame: `runtime/python/gather.h` makes them by a few named threads.
+arrays of the host, 0.4 to 0.6 ms a frame. Copies by 1 to 16 threads of our own were tried on that server: 1.6 MB in
+0.08 to 0.10 ms by eight against 0.085 by PyTorch, 0.05 to 0.08 by sixteen; not kept.
 The calibration takes 132, 81 and 130 ms on the card, once a series, more than half of it the kernels taken into the
 maps.
 
