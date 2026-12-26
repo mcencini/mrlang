@@ -179,7 +179,7 @@ def plan(
         return None
     device = _stream._device(device)
     inner, real = _layout._constrained(normal)
-    flat = _layout._flat(inner)
+    flat = _layout.places(inner, device)
     if flat is None and items:
         return _items.plan(normal, priors, b, device, applications, vectors, terms)
     # Real images on a card: a pass more on either side, not timed yet.
