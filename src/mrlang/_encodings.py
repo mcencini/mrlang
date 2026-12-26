@@ -33,6 +33,7 @@ from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._sampled import Sampled
 from ._shape import Permute
+from ._wave import written_out
 
 
 def Sense(  # noqa: N802
@@ -50,6 +51,7 @@ def Sense(  # noqa: N802
     slice_phase: torch.Tensor | None = None,
     kernels: bool | int | Sequence[int] = False,
     phase: torch.Tensor | None = None,
+    toeplitz_storage: torch.dtype | None = None,
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
@@ -102,8 +104,9 @@ def Sense(  # noqa: N802
         gives ``(K_cardiac, respiratory, K_contrast, [z,] y, x)``.  The
         normal operator holds one function per item, with an entry per pair
         of coefficients of all the bases together.
-    storage : ``torch.bfloat16``, optional
-        Keeps the maps in half the memory; see ``Multiply``.
+    storage : ``torch.bfloat16`` or ``torch.complex64``, optional
+        Keeps the maps in half the memory; ``torch.complex64`` has every kernel
+        read them as they are.  See ``Multiply``.
     sets : bool
         The maps are ``(sets, coils, [z,] y, x)``: several sets of maps
         (ESPIRiT's second map, or the slices of a simultaneous multislice
@@ -128,12 +131,22 @@ def Sense(  # noqa: N802
         The image's phase, of unit magnitude, where it is known: the unknown is
         then the real image under it, for partial Fourier data.  The encoding
         followed by ``mr.RealImage(phase)``; see there.
+    toeplitz_storage : ``torch.float32`` or ``torch.bfloat16``, optional
+        With ``traj``: how the function of the normal operator is kept.  Large
+        ones are rounded to bfloat16 unless told otherwise, which moves the
+        gradient through a long solve by a few per cent; ``torch.float32`` keeps
+        them exact at twice the memory.  Figures under ``storage`` of ``NUFFT``.
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
         ``stack=False`` keeps a stack of stars or spirals as the 3-D
         transform it was given as.
     """
+    if toeplitz_storage is not None:
+        if traj is None:
+            raise ValueError("toeplitz_storage: only for a trajectory")
+        nufft["storage"] = toeplitz_storage
     if phase is not None:
+        nufft.pop("storage", None)
         E = Sense(
             *(maps, image_shape),
             mask=mask,
@@ -146,6 +159,7 @@ def Sense(  # noqa: N802
             sets=sets,
             slice_phase=slice_phase,
             kernels=kernels,
+            toeplitz_storage=toeplitz_storage,
             **nufft,
         )
         return E @ RealImage(phase, E.ishape)
@@ -844,7 +858,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     from ._beside import factors_beside
     from ._shape import Reshape
 
-    count, ndim, chain = int(b.shape[0]), len(encoding.ishape), encoding._factors()
+    count, ndim = int(b.shape[0]), len(encoding.ishape)
+    chain = written_out(encoding._factors())
     if count == 1:  # nothing to put together: every factor counts as shared
         return None
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)

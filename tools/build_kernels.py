@@ -60,6 +60,18 @@ def r(*shape):
     return torch.zeros(shape, dtype=torch.float32)
 
 
+def symmetric_ramps() -> list[mr.LinearOperator]:
+    """Ramp resampling between symmetric readouts (``_ramp.mirrored``): onto an even
+    grid, off it, and its normal operator, with and without the phases of an even
+    support."""
+    ops = []
+    for how in (1, 3, 5, 7):
+        W, x, y = torch.ones(3, 2), torch.ones(2) + 0j, torch.ones(3) + 0j
+        M = mr.Mix(W, (2, 2), axis=1, mirrored=how)
+        ops += [M, mr.Diagonal(y, (2, 3)) @ M @ mr.Diagonal(x, (2, 2))]
+    return ops
+
+
 def echoes(half: int = HALF) -> list[mr.LinearOperator]:
     """``A^H A``, ``A`` and ``A^H`` of an echo train with a field map (``_Train``),
     one launch each: for a card alone."""
@@ -381,6 +393,7 @@ def catalog() -> list[mr.LinearOperator]:
     M = mr.Mix(r(3, 2), (2, 2), axis=1)
     add(M)
     add(mr.Diagonal(c(3), (2, 3)) @ M @ mr.Diagonal(c(2), (2, 2)))
+    ops.extend(symmetric_ramps())
 
     # The lines of an echo train at one place along the readout, off-resonance and all:
     # a matrix that changes with the partition, times two tables (_line_times.py).
@@ -536,6 +549,17 @@ def catalog() -> list[mr.LinearOperator]:
                         # Without the reshape that drops the unit axis.
                         S = functools.reduce(operator.matmul, S._factors()[1:])
                         ops.extend([S, S.H, S.N])
+    # A volume's phase as a factor for z and one for y, and a mask with one value a
+    # readout (mr.Wave finds both); and the two factors alone, for a product
+    # around the encoding that is not in here.
+    encodes, full = (2, 2), (2, 2, 2, 4)
+    phase = mr.wave_psf(4, encodes, 1.0, 1e4, 1, 1.0, 1.0)
+    for storage, mask in itertools.product((None, torch.bfloat16), (None, r(2, 2, 1))):
+        W = mr.Wave(c(2, 2, 2, 2), 4, phase, mask=mask, storage=storage)
+        ops.extend([W, W.H, W.N])
+    for f in mr.Wave(c(2, 2, 2, 2), 4, phase, mask=r(2, 2, 1))._factors():
+        if type(f) in (mr.Diagonal, mr.Sampling):
+            ops.extend([f, f.H])
     # Wave with the acquired phase encodes given as positions: the chain in
     # front of the gather, and the normal with one function on the grid.
     for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):
@@ -765,6 +789,8 @@ def catalog() -> list[mr.LinearOperator]:
     for matrix in (None, r, c):
         for storage in (None, torch.bfloat16):
             ops.append(_columned((2, 2, 2), storage, matrix))
+        if matrix is None:
+            ops.append(_columned((2, 2, 2), rounded=True))
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
@@ -799,7 +825,7 @@ def _folded_kernels() -> list[mr.LinearOperator]:
 
 
 def _columned(
-    shape, storage=None, matrix=None, kernels=False, scaled=False
+    shape, storage=None, matrix=None, kernels=False, scaled=False, rounded=False
 ) -> mr.LinearOperator:
     """A normal operator whose pattern is alike along the readout, without its
     transform there (runtime/cuda/lines/columns.cuh).  ``matrix``, what makes it:
@@ -813,6 +839,7 @@ def _columned(
         C = Made(CoilKernels(c(2, *shape), (*lead, *shape)))
     else:
         C = mr.Coils(c(2, *ones, *shape), (*lead, *shape), storage=storage)
+        C = C.rounded() if rounded else C
     F = mr.FFT(C.oshape, axes=(len(lead) + 1, len(lead) + 2), centred=False)
     if matrix is None:
         K = _Lines(r(*shape[:2], 1), C.oshape)

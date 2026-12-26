@@ -29,13 +29,13 @@ def at_its_own_size(slices, coils, *plane):
     return C.H @ F.H @ K @ F @ C, complexes(slices, *plane, generator=g)
 
 
-def ran(op, x, tmp_path, ends=None, processors=2, define=()):
+def ran(op, x, tmp_path, ends=None, processors=2, define=(), parts=False):
     """The product by the generated kernel, and how many launches of all blocks, on a
     card with so many ``processors``."""
     if _host_line_kernel(op, tmp_path) is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     (unit,) = tmp_path.glob("*.cu")
-    lib = card_on_host.lines(tmp_path, unit, define=define)
+    lib = card_on_host.lines(tmp_path, unit, define=define, parts=parts)
     made = _host_line_kernel(op, tmp_path)
     args = []
     for w in map(resolved, made[1]):
@@ -183,6 +183,27 @@ def test_places_along_the_readout(places, storage, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("planes", [True, False])
+@pytest.mark.parametrize("kind", ["slices", "slices, basis", "volume", "readout"])
+def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
+    """As in the library: every launch is in one of its parts, and in no other."""
+    monkeypatch.setenv("MRLANG_PLANES", str(int(planes)))
+    g = torch.Generator().manual_seed(8)
+    if kind.startswith("slices"):
+        op, x = made_of(kind)
+    else:
+        shape = (16, 12, 8)
+        C = mr.Coils(complexes(2, *shape, generator=g), shape)
+        F = mr.FFT(C.oshape, axes=(1, 2, 3)[: 3 - (kind == "readout")], centred=False)
+        w = torch.rand(*shape[:2], 1 if kind == "readout" else 8, generator=g)
+        K = _Lines(w, C.oshape) if kind == "readout" else mr.Diagonal(w, C.oshape)
+        op, x = C.H @ F.H @ K @ F @ C, complexes(*shape, generator=g)
+    y, together = ran(op, x, tmp_path, processors=3, parts=True)
+    assert (together > 0) == (planes and kind != "volume")
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
 def test_left_alone(tmp_path, monkeypatch):
     """MRLANG_PLANES=0, and one image of one coil."""
     monkeypatch.setenv("MRLANG_PLANES", "0")
@@ -201,3 +222,32 @@ def test_left_alone_where_blocks_would_wait(tmp_path):
     assert together == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize(
+    "kept, scale",
+    [("rounded", 1), ("rounded", 1e-12), ("rounded", 1e9), ("given", 1), ("half", 1)],
+)
+def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path):
+    """The maps of a few places are packed into 32 bits a number, whatever their
+    size, where the solver allows that (columns.cuh)."""
+    g = torch.Generator().manual_seed(7)
+    shape, coils = (16, 24, 40), 3
+    maps = scale * complexes(coils, *shape, generator=g)
+    maps[:, 3:5] = 0  # outside the object
+    half = torch.bfloat16 if kept == "half" else None
+    C = mr.Coils(maps, shape, storage=half)
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    K = _Lines((torch.rand(*shape[:2], 1, generator=g) < 0.4).float(), C.oshape)
+    R = C.rounded() if kept == "rounded" else C
+    op = R.H @ F.H @ K @ F @ R
+    x = complexes(*shape, generator=g)
+    y, together = ran(op, x, tmp_path)
+    assert together > 0
+    want = (C.H @ F.H @ K @ F @ C)(x) / scale**2
+    y /= scale**2
+    off = (y - want).norm() / want.norm()
+    assert 2e-5 < off < 4e-4 if kept == "rounded" else off < 2e-6
+    assert (y[3:5] == 0).all()
+    # Rounded alike there and back: solvers and implicit gradients need that.
+    assert abs(torch.vdot(x.ravel(), y.ravel()).imag) < 1e-6 * x.norm() * y.norm()

@@ -275,6 +275,31 @@ packed entries timed at 20018405, tiles at 34d11c1f, PyTorch at d779f494):
 With 4 sums a thread reads 12 numbers from shared memory for 32 products, with 8 sums 16 for 64. The bold ones are
 chosen: 8 sums forward from 250,000 numbers (`deep`), a bound between the two sizes timed. PyTorch's adjoint is not timed.
 
+A readout sampled symmetrically about the middle of k-space has a matrix that is its own mirror image,
+`W(-k, -s) = W(k, s)`, whatever the gradient's shape (`_ramp.mirrored` looks, to float32's last digit; a measured
+gradient delay breaks it, and the matrix runs as any other). With `e` and `o` the halves of the sum and of the
+difference of the entries at `s` and `-s`, the sum over `s > 0` of `e (y(s) + y(-s))` and of `o (y(s) - y(-s))`, added,
+is the result at `k`, and subtracted the one at `-k`: half the products. `mri.mix {mirrored}` says it, and
+`LowerMatrix.cpp` writes it for both kinds of processor. 4 cores, 7776 readouts, forward / adjoint, ms:
+
+| ramps | as any matrix | by halves |
+|---|---|---|
+| 156 | 4.40 / 5.39 | 3.19 / 3.93 |
+| 310 | 16.7 / 17.1 | 9.7 / 11.3 |
+| 496 | 40.4 / 46.8 | 23.4 / 24.5 |
+
+A40, 3b99cf0e, forward / adjoint, ms, nothing added on the card but by PyTorch:
+
+| ramps | as any matrix | by halves, 2 pairs of sums | by halves, 4 pairs | PyTorch, forward |
+|---|---|---|---|---|
+| 156 | 0.069 / 0.052 | **0.061 / 0.047** | 0.077 / 0.055 | 0.098, 2.5 MiB |
+| 310 | 0.563 / 0.623 | 0.497 / 0.587 | **0.402 / 0.504** | 0.708, 46 MiB |
+| 400 | 1.04 / 1.15 | 0.912 / 0.921 | **0.705 / 0.876** | 1.075, 64 MiB |
+| 496 | 1.62 / 1.76 | 1.421 / 1.392 | **1.082 / 1.294** | 1.527, 88 MiB |
+
+All readouts of a frame, 12 coils, ms / MiB on the card, with PyTorch's product as before and now: 32 x 432 x 496
+3.24 / 1226, 2.28 / 1196; 40 x 270 x 310 1.51 / 798, 1.12 / 770.
+
 Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, sizes that are not timed; they need the
 matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count.
 
@@ -461,6 +486,20 @@ longer than its image. File to file on 4 cores, ms and MiB a frame (`bench/serie
 |---|---|---|
 | GRAPPA, 40 x 270 x 310 | 153.7 / 639 | 60.2 / 102 |
 | slice GRAPPA, 4 x 240 x 240 | 5.7 / 12 | 3.4 / 5 |
+
+On an A40, from host memory to an image there, ms a frame / MiB added on the card (`bench/grappa_whole.py`). The
+product itself is 3.5, 2.2 and 0.18 ms; what led was new host memory for every image, and `mr.series` now brings
+images back through two page-locked arrays in turn, one filled while the other is written. It also brings the next
+frame while the card computes, where that takes no more than a 32nd of the free memory (one frame more on the card):
+
+| | on the grid, before | lines alone, before | lines alone, now |
+|---|---|---|---|
+| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 38.4 / 111 | 14.6 / 170 |
+| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 15.7 / 64 | 9.2 / 102 |
+| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 1.82 / 4 | 0.97 / 5 |
+
+On the grid, 32 x 432 x 496 now takes 81.0 / 1361, of which bringing 628 MiB is 61. The calibration takes 132, 81 and
+130 ms on the card, once a series, more than half of it the kernels taken into the maps.
 
 The calibration is done once a series. Its normal matrix is Hermitian: half of it is
 computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at

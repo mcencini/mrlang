@@ -701,3 +701,44 @@ def test_a_sum_over_the_coils_goes_a_coil_at_a_time(what):
     # Sums that keep the axis, or make it, sum it and make it again, do not.
     assert _stream.find_split(A.N + 0.1 * mr.Identity(n)) is None
     assert _stream.find_split(E @ E.H @ E + E) is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_function_stays_exact_where_asked(device):
+    """A function this large is rounded to bfloat16 by itself.  The operators have
+    the same samples, so they would share one function if its type did not count."""
+    n, frames = 48, 6
+    traj = (
+        torch.rand(frames, 500, 3, generator=torch.Generator().manual_seed(1)) - 0.5
+    ) * n
+    basis = torch.linalg.qr(torch.randn(frames, 4))[0].T.contiguous().to(device)
+    maps, held = cplx(2, n, n, n).to(device), []  # shared as long as it is held
+
+    def function(**how):
+        A = mr.Sense(maps, traj=traj.to(device), basis=basis, toeplitz=True, **how)
+        held.append(A.N)
+        (w,) = (f.weights for f in held[-1]._factors() if type(f) is mr.Mix)
+        return w
+
+    rounded = function()
+    exact = function(toeplitz_storage=torch.float32)
+    assert (rounded.dtype, exact.dtype) == (torch.bfloat16, torch.float32)
+    assert 1e-4 < rel(rounded.float(), exact) < 4e-3  # one rounding, 2^-9 at most
+    assert function(toeplitz_storage=torch.bfloat16).dtype == torch.bfloat16
+
+    x = cplx(4, n, n, n, seed=2).to(device)
+    given = dict(traj=traj.to(device), basis=basis, toeplitz=True)
+    whole = mr.Sense(maps, **given, toeplitz_storage=torch.float32)
+    phased = mr.Sense(
+        maps, **given, toeplitz_storage=torch.float32, phase=torch.ones_like(x)
+    )
+    real = x.real.contiguous()
+    assert rel(phased.N(real), whole.N(real.to(x.dtype)).real) < 1e-6
+
+
+def test_the_type_of_the_function_is_checked():
+    maps, traj = cplx(2, 8, 8), torch.zeros(5, 2)
+    with pytest.raises(ValueError, match="only for a trajectory"):
+        mr.Sense(maps, toeplitz_storage=torch.float32)
+    with pytest.raises(ValueError, match="float32 or torch.bfloat16"):
+        mr.Sense(maps, traj=traj, toeplitz_storage=torch.float16)

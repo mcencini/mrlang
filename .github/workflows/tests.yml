@@ -14,8 +14,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # One after the other the files take three hours.
   core:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,9 +45,10 @@ jobs:
           python tools/build_modules.py src/mrlang/_kernels --only call networks
           PYTHONPATH=src python -c "import pathlib, mrlang._compile as c; c.build_runtime('cpu', pathlib.Path('src/mrlang/_kernels/runtime_cpu.so'))"
       - name: Compiler tests
+        if: matrix.part == 0
         run: python -m pytest -q compiler/test
       - name: Frontend tests on the shipped kernels
         working-directory: src
         env:
           PYTHONPATH: .
-        run: python -m pytest -q -rs tests
+        run: python -m pytest -q -rs $(ls tests/test_*.py | awk 'NR % 8 == ${{ matrix.part }}')

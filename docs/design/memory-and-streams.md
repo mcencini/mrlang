@@ -89,7 +89,7 @@ after a two-stream ordering bug that bartorch's code already guarded against.
 | Coil maps inside each set | `fused_coset`, same file | Present (`_linop._product`). |
 | Upper triangle of a subspace function | `upper_triag` in the same file, `square_basis` in `psf.c`, BART's `upper_triag_idx` | Present: `mri.mix` with `packed`, one pass that fetches the entry. bartorch contracts with dedicated kernels; MLIR's affine maps cannot index a triangle, so the entry is fetched inside the pass. |
 | Real function for a real basis, also after one turn | `basis_is_real`, same file | Present, same test and threshold (`_basis_is_real`). |
-| bfloat16 function | `bf16_enabled`, `to_bf16`, same file | Present as `storage=torch.bfloat16`, default with `low_memory`, and on a card and a processor where the function goes across coefficients and is larger than 16 MiB. bartorch turns it on with its paired kernels. |
+| bfloat16 function | `bf16_enabled`, `to_bf16`, same file | Present as `storage=torch.bfloat16`, default with `low_memory`, and on a card and a processor where the function goes across coefficients and is larger than 16 MiB (what that does to solves and gradients: `storage` in the docstring of `NUFFT`); `torch.float32` rules it out. bartorch turns it on with its paired kernels. |
 | Function in page-locked host memory, a set at a time into two slots | `psf_host`, `psf_slot`, `issue_coset`, `fetch_coset`, same file | Present (`_SetWalk`), default on a card. |
 | Only the places the samples reach | `compress_psf`, `spread_mask`, same file | Missing. |
 | Two and eight sets in one kernel | `ops/paired.cu`, `paired_rank.cu`, `octet.cu` | Present as generated line kernels, all sets or a few at a time (`rules-in-mlir.md`, "Pairs and octet"). |

@@ -1251,3 +1251,26 @@
 {"device": "A40", "case": "epi-one-way-5x136x156-c12", "op": "A.H", "variant": "short, 12 coils a call", "ms": 0.09, "card_MiB": 352, "commit": "ee4fd1c9"}
 {"device": "A40", "case": "epi-one-way-5x136x156-c12", "op": "A", "variant": "whole transforms", "ms": 0.24, "card_MiB": 346, "commit": "ee4fd1c9"}
 {"device": "A40", "case": "epi-one-way-5x136x156-c12", "op": "A", "variant": "short, 12 coils a call", "ms": 0.11, "card_MiB": 352, "commit": "ee4fd1c9"}
+{"device": "A40", "case": "mb1mm-slice-grappa-4x240x240-c12", "variant": "grid, before", "ms": 0.44, "series_ms_a_frame": 2.26, "series_added_MiB": 7, "commit": "3b99cf0e"}
+{"device": "A40", "case": "mb1mm-slice-grappa-4x240x240-c12", "variant": "grid", "ms": 0.18, "series_ms_a_frame": 2.05, "series_added_MiB": 7, "commit": "3b99cf0e"}
+{"device": "A40", "case": "mb1mm-slice-grappa-4x240x240-c12", "variant": "lines alone", "ms": 0.18, "series_ms_a_frame": 1.82, "series_added_MiB": 4, "commit": "3b99cf0e"}
+{"device": "A40", "case": "grappa-32x432x496-c12", "variant": "grid", "ms": 3.5, "series_ms_a_frame": 104.82, "series_added_MiB": 733, "commit": "3b99cf0e"}
+{"device": "A40", "case": "grappa-32x432x496-c12", "variant": "lines alone", "ms": 3.5, "series_ms_a_frame": 38.4, "series_added_MiB": 111, "commit": "3b99cf0e"}
+{"device": "A40", "case": "grappa-40x270x310-c12", "variant": "grid", "ms": 2.19, "series_ms_a_frame": 46.57, "series_added_MiB": 358, "commit": "3b99cf0e"}
+{"device": "A40", "case": "grappa-40x270x310-c12", "variant": "lines alone", "ms": 2.2, "series_ms_a_frame": 15.68, "series_added_MiB": 64, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "halves of a mirrored matrix", "ms": 0.0614, "ms_adjoint": 0.0471, "added_MiB": 0, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-156", "variant": "PyTorch", "ms": 0.098, "added_MiB": 2.5, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "halves of a mirrored matrix", "ms": 0.4024, "ms_adjoint": 0.5038, "added_MiB": 0, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-310", "variant": "PyTorch", "ms": 0.7076, "added_MiB": 46.3, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "halves of a mirrored matrix", "ms": 0.7052, "ms_adjoint": 0.8755, "added_MiB": 0, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-400", "variant": "PyTorch", "ms": 1.0752, "added_MiB": 64.1, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "halves of a mirrored matrix", "ms": 1.0824, "ms_adjoint": 1.2935, "added_MiB": 0, "commit": "3b99cf0e"}
+{"device": "A40", "case": "matrix-ramp-496", "variant": "PyTorch", "ms": 1.5268, "added_MiB": 88.3, "commit": "3b99cf0e"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "ramps, PyTorch's product", "ms": 3.24, "card_MiB": 1226, "commit": "3b99cf0e"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "ramps, halves", "ms": 2.28, "card_MiB": 1196, "commit": "3b99cf0e"}
+{"device": "A40", "case": "epi-whole-40x270x310-c12", "variant": "ramps, PyTorch's product", "ms": 1.51, "card_MiB": 798, "commit": "3b99cf0e"}
+{"device": "A40", "case": "epi-whole-40x270x310-c12", "variant": "ramps, halves", "ms": 1.12, "card_MiB": 770, "commit": "3b99cf0e"}
+{"device": "A40", "case": "grappa-32x432x496-c12", "variant": "lines alone, next frame ahead, two arrays for images", "series_ms_a_frame": 14.56, "series_added_MiB": 170, "commit": "b74fc393"}
+{"device": "A40", "case": "grappa-32x432x496-c12", "variant": "grid, next frame ahead, two arrays for images", "series_ms_a_frame": 81.0, "series_added_MiB": 1361, "commit": "b74fc393"}
+{"device": "A40", "case": "grappa-40x270x310-c12", "variant": "lines alone, next frame ahead, two arrays for images", "series_ms_a_frame": 9.21, "series_added_MiB": 102, "commit": "b74fc393"}
+{"device": "A40", "case": "mb1mm-slice-grappa-4x240x240-c12", "variant": "lines alone, next frame ahead, two arrays for images", "series_ms_a_frame": 0.97, "series_added_MiB": 5, "commit": "b74fc393"}
