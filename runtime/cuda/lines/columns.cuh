@@ -518,7 +518,9 @@ bool across_pass(const Across<W>& a)
 
 		constexpr unsigned R = decltype(count)::value;
 		static const Room room = room_of(across_kernel<R, W>);
-		const unsigned threads = std::min(threads_for(a.l.P), room.most);
+		/* A40, 8 coils, ms of these launches with 64, 128 and 256: 192^3 9.9, 7.8, 6.6;
+		 * 256^3, 4 coils, 12.1, 9.1, 7.8. */
+		const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
 		const dim3 grid((unsigned)((a.f.n[2] + a.T - 1) / a.T), (unsigned)a.f.n[0]);
 
 		across_kernel<R, W><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a);
