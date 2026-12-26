@@ -264,7 +264,6 @@ struct mrlang_sense {
     size_t kept;           // samples in between, for cuFINUFFT's
     Transform *transform;  // cuFFT's; null where the passes of nufft_lines.cuh run
     bool linked;           // the image's side inside the transform
-    size_t bits;           // which parts of the grid samples touch, for our passes
   };
 
   static Way way(const Plan &p, const MrlangTransform &how) {
@@ -282,20 +281,13 @@ struct mrlang_sense {
     const int fine[3] = {(int)p.nf123[0], p.dim > 1 ? (int)p.nf123[1] : 1,
                          p.dim > 2 ? (int)p.nf123[2] : 1};
     const int device = p.opts.gpu_device_id;
-    w.transform = nullptr, w.bits = 0;
+    w.transform = nullptr;
     const int64_t modes[3] = {p.mstu[0], p.dim > 1 ? p.mstu[1] : 1, p.dim > 2 ? p.mstu[2] : 1};
     w.linked = mrlang_nufft_tuned[MRLANG_NUFFT_LINES] &&
                mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS] &&
                mrlang_fine::by_lines(p.dim, fine, modes, device);
-    if (w.linked) {
-      // Finding out costs 1.4 to 2.1 ns a sample, and for each transform the adjoint gains
-      // 0.02 ns a point of the grid by it, the forward a third (A40, 160^3 to 320^3).
-      if (w.ours && p.dim == 3 &&
-          p.M < (int64_t)p.nf * how.transforms / (how.adjoint ? 128 : 384))
-        w.bits = aligned(mrlang_fine::Touched::words(fine[0]) * (size_t)fine[1] * fine[2] *
-                         sizeof(unsigned));
+    if (w.linked)
       return w;
-    }
     if (apart && mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS])
       w.transform = transform(device, how.adjoint ? STORES : LOADS, p.dim, fine, w.batch);
     w.linked = w.transform != nullptr;
@@ -327,8 +319,21 @@ struct mrlang_sense {
     std::lock_guard<std::mutex> guard(transforms_lock);
     DeviceSwitcher switcher(p.opts.gpu_device_id);
     const Way w = way(p, how);
-    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept + w.bits +
+    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept +
            (w.transform ? w.transform->work : 0);
+  }
+
+  // Finding out costs 1.4 to 2.1 ns a sample, and each later transform gains by it 0.02 ns
+  // a point of the grid, the forward a third of that (A40, 160^3 to 320^3).
+  static size_t bits(const Plan &p, const MrlangTransform &how) {
+    if (p.dim != 3 || p.M * 32 > (int64_t)p.nf || !ours(p, false) || !ours(p, true))
+      return 0;
+    std::lock_guard<std::mutex> guard(transforms_lock);
+    DeviceSwitcher switcher(p.opts.gpu_device_id);
+    const Way w = way(p, how);
+    if (!w.linked || w.transform)
+      return 0;
+    return mrlang_fine::Touched::bytes(p.nf123[0], p.nf123[1], p.nf123[2]);
   }
 
   static void trim(Plan &p) {
@@ -353,7 +358,7 @@ struct mrlang_sense {
     char *rest = static_cast<char *>(how.room) + aligned(p.nf * (size_t)w.batch * sizeof(cx));
     cx *const between = reinterpret_cast<cx *>(rest);
     void *const area = rest + w.kept;
-    unsigned *const touched = w.bits ? static_cast<unsigned *>(area) : nullptr; // no `Transform`
+    unsigned *const touched = w.linked && !w.transform ? how.touched : nullptr;
 
     Fine a = {};
     int64_t voxels = 1;
@@ -380,8 +385,9 @@ struct mrlang_sense {
     };
 
     stage(-1);
-    if (touched) {
-      checkCudaErrors(cudaMemsetAsync(touched, 0, w.bits, s));
+    if (touched && !how.known) {
+      const size_t bytes = mrlang_fine::Touched::bytes(at.fine[0], at.fine[1], at.fine[2]);
+      checkCudaErrors(cudaMemsetAsync(touched, 0, bytes, s));
       mrlang_points::touch(at, touched, s);
     }
     stage(2);
@@ -436,6 +442,10 @@ struct mrlang_sense {
     THROW_IF_CUDA_ERROR();
   }
 };
+
+size_t mrlang_sense_bits(void *plan, const MrlangTransform &how) {
+  return mrlang_sense::bits(*static_cast<cufinufft_plan_t<float> *>(plan), how);
+}
 
 void mrlang_sense_trim(void *plan) {
   mrlang_sense::trim(*static_cast<cufinufft_plan_t<float> *>(plan));
