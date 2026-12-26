@@ -76,6 +76,11 @@ _LAST: dict[tuple[int, int], list[weakref.ref]] = {}
 #: goes through again and again: each takes 1/256 of a fine grid (0.4 MiB at 192^3).
 REMEMBERED = 64
 
+#: The gridding kernel's transform along each axis (``_Points.grid``), by card, image,
+#: accuracy and grid: samples that move, as where their gradient is asked for, are new
+#: ones in every step, and to read it back from the card each time took 1 ms.
+_LINES: dict[tuple, list[torch.Tensor]] = {}
+
 
 class _Points:
     """The sample coordinates held by the runtime, with the plans made for
@@ -244,18 +249,24 @@ class _Points:
                 kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, None)
                 if kept < 0:
                     raise RuntimeError(self._error().decode())
-                size, lines = (ctypes.c_int64 * 3)(), []
+                size = (ctypes.c_int64 * 3)()
                 self.framed = False
                 if not self.lib.mrlang_cuda_nufft_grid(self.handle, size):
                     return None
-                for axis, n in enumerate(self.given[1]):
-                    line = torch.empty(n // 2 + 1)
-                    at = ctypes.c_void_p(line.data_ptr())
-                    if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
-                        raise RuntimeError("the kernel's transform could not be read")
-                    lines.append(line.to(self.device))
-                if gridded_takes(self.given[1], size):
-                    self.framed = tuple(size), lines
+                if not gridded_takes(self.given[1], size):
+                    return None
+                same = self.device, *self.given[1:4], *size
+                lines = _LINES.get(same)
+                if lines is None:
+                    lines = _LINES[same] = []
+                    for axis, n in enumerate(self.given[1]):
+                        line = torch.empty(n // 2 + 1)
+                        at = ctypes.c_void_p(line.data_ptr())
+                        if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
+                            del _LINES[same]
+                            raise RuntimeError("no transform of the kernel")
+                        lines.append(line.to(self.device))
+                self.framed = tuple(size), lines
         return self.framed or None
 
     def between(self, both: bool):
