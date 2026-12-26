@@ -301,7 +301,9 @@ class Plain:
         # its size is learned and the network does not depend on it.
         near = None if near is None else near.detach()
         with _native.starting(prior, near):
-            return prox(v if recorded(v) else v.clone(), step)
+            reads = getattr(prior, "_only_reads", None)
+            whole = recorded(v) or reads is not None and reads()
+            return prox(v if whole else v.clone(), step)
 
     def split(self, prior, v, step, near=None):
         """The proximal step, and ``v`` less its result."""
@@ -575,7 +577,8 @@ class Native:
             start = self._early(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
         if isinstance(e, torch.Tensor) and e.requires_grad:
-            e = e.detach()
+            # The same tensor where this step has its memory: ``alone`` counts others.
+            e = e.detach_() if id(e) in self.spent and not e._is_view() else e.detach()
         at = self._in(b)
         x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
         left = self._made(self.step.resume(self._in(e), at), b.shape)

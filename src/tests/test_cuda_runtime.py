@@ -54,9 +54,14 @@ int cufftCreate(int *h) { *h = ++made; alive[made] = 1; return 0; }
 int cufftSetAutoAllocation(int h, int on) { return on; }
 int cufftSetWorkArea(int h, void *p) { area[h] = p; return 0; }
 int cufftMakePlanMany(int h, int r, int *n, int *i, int is, int id, int *o, int os,
-                      int od, int t, int b, size_t *s) { *s = 100 * n[0]; return 0; }
+                      int od, int t, int b, size_t *s) {
+  /* long lines apart from each other: two steps, an area for all of the batch */
+  *s = os > 1 && n[0] > 300 ? 8ull * n[0] * b : 100 * n[0]; return 0; }
 extern void *last;  /* what the driver gave out last: the area in use */
+int runs;
+char *at;
 int cufftExecC2C(int h, void *a, void *b, int d) {
+  runs++; at = a;
   dead_used += !alive[h] || !area[h] || area[h] != last; return 0; }
 int cufftExecZ2Z(int h, void *a, void *b, int d) { dead_used += !alive[h]; return 0; }
 int cufftDestroy(int h) { dead_used += !alive[h]; alive[h] = 0; return 0; }
@@ -140,6 +145,27 @@ rt.mgpuMemFree(third, None)
 rt.mrlang_cuda_release_cache()
 assert memory.value == before - 1
 limit.value = 1000
+
+
+# Transforms along the first axis are one launch, or where they need a large work
+# area as many as keep it small.
+def along_the_first(*n):
+    steps = [n[1] * n[2], n[2], 1]
+    header = (ctypes.c_int64 * 9)(0, 0, 0, *n, *steps)
+    runs = ctypes.c_int.in_dll(cufft, "runs")
+    before = runs.value
+    rt.mrlang_cuda_fft_c2c_f32(
+        ctypes.c_int64(3), header, ctypes.c_int64(1), ctypes.c_int64(0)
+    )
+    assert rt.mrlang_cuda_last_error() == b""
+    return runs.value - before, ctypes.c_void_p.in_dll(cufft, "at").value or 0
+
+
+rt.mrlang_cuda_fft_release()
+assert along_the_first(108, 384, 496) == (1, 0)
+for _ in range(2):  # made, and found again
+    assert along_the_first(432, 40, 496) == (40, 39 * 496 * 8)
+assert rt.mrlang_cuda_fft_held_bytes() == 432 * 496 * 8
 
 # Two cards in one process: each its own modules, blocks and plans.
 rt.mgpuModuleLoadJIT.restype = rt.mgpuModuleGetFunction.restype = ctypes.c_void_p

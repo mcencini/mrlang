@@ -122,6 +122,11 @@ class Prior:
         and return it."""
         raise NotImplementedError
 
+    def _only_reads(self) -> bool:
+        """Whether ``prox``, called now, leaves ``v`` as it is: then nobody has to copy
+        it who needs it again."""
+        return False
+
     #: The attributes that name axes of the image, for ``moved``; None where
     #: another order of the axes is not the same prior, or is not known to be.
     _named: tuple[str, ...] | None = None
@@ -1348,6 +1353,13 @@ class ImplicitPrior(Prior):
             )
         return self._transform
 
+    def _only_reads(self):
+        # What is recorded goes to an array of its own.
+        inner = self.denoiser
+        if not isinstance(inner, Denoiser) or inner._forward_hooks:
+            return False
+        return torch.is_grad_enabled() and any(p.requires_grad for p in inner.net.parameters())  # fmt: skip # noqa: E501
+
     def prox(self, v, step):
         k, sigma = self._k or 0, self.sigma
         if isinstance(sigma, tuple) or getattr(sigma, "ndim", 0):
@@ -1542,6 +1554,9 @@ class SmoothPrior(Prior):
         else:
             value = self.net.energy(self._enter(flat.to(device)), *self._given()).sum()
         return self.weight * self.scale**2 * value
+
+    def _only_reads(self):
+        return True
 
     def prox(self, v, step):
         return proximal(self, v, step)

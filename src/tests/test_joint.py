@@ -435,33 +435,62 @@ def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     assert rel(both, g + N(x)) < 1e-5
 
 
-@pytest.mark.parametrize("reals", [0, 1, 2, 3])
-def test_within_voxels_is_the_inverse(reals):
+@pytest.fixture(params=["host", "card"])
+def voxel_passes(request, tmp_path, monkeypatch):
+    """The passes within the voxels of the module, and of a card on the host."""
+    import ctypes
+
+    import card_on_host
+    from mrlang import _precond
+
+    if request.param == "host":
+        return
+    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
+        pytest.skip("no sources or no compiler")
+    lib = card_on_host.library("series", tmp_path)
+
+    def there(name, device):
+        run = getattr(lib, f"mrlang_cuda_{name}")
+        run.argtypes = [ctypes.c_void_p] * 6
+        return run, (None,)
+
+    monkeypatch.setattr(_precond, "_voxel_pass", there)
+
+
+@pytest.mark.parametrize("P, reals", [(3, 0), (3, 1), (3, 2), (3, 3), (1, 0), (6, 4)])
+def test_within_voxels_is_the_inverse(P, reals, voxel_passes):
     from mrlang._precond import WithinVoxels
 
-    P, spatial = 3, (4, 5)
-    a = torch.randn(P, 5, *spatial, generator=torch.manual_seed(1))
+    spatial = 4, 75  # not a whole number of a card's blocks
+    a = torch.randn(P, 2 * P, *spatial, generator=torch.manual_seed(1))
     whole = torch.einsum("ik...,jk...->ij...", a, a)
-    whole += 0.5 * torch.eye(P)[..., None, None]
-    B = torch.stack([whole[i, j] for i in range(P) for j in range(i + 1)])
-    phase = torch.sgn(cplx(*spatial, seed=2))
-    M = WithinVoxels(
-        (P + 2, *spatial), B, [*range(reals, P), *range(reals)], reals, phase, 4.0
-    )
-    x = cplx(P + 2, *spatial, seed=3)
-    C = P - reals  # complex maps, last in x and first in the matrix
+    scale, C = cplx(*spatial, seed=2), P - reals
+    rss = 1 + torch.rand(spatial, generator=torch.manual_seed(4))
+    size, phase = scale.abs(), torch.sgn(scale)
+    plain = whole.clone()
+    whole[C:] *= size
+    whole[:, C:] *= size
+    whole = rss * whole + 0.5 * torch.eye(P)[..., None, None]
+    # The real maps are first and the complex ones last, then one with a number.
+    order, apart = [*range(reals, P), *range(reals)], {P: 5.0}
+    at = [order.index(m) for m in range(P)]
+    B = torch.stack([plain[at[i], at[j]] for i in range(P) for j in range(i + 1)])
+    shape = (P + 3, *spatial)
+    M = WithinVoxels(shape, B, order, reals, scale, 4.0, apart, rss, 0.5)
+    x = cplx(*shape, seed=3)
     x[:reals] = x[:reals].real
     seen = torch.cat([x[reals:P] * phase.conj(), x[:reals]])
     want = torch.linalg.solve(whole.movedim((0, 1), (-2, -1)), seen.real.movedim(0, -1))
     got = M(x)
     turned = torch.cat([got[reals:P] * phase.conj(), got[:reals]])
-    assert rel(turned.real, want.movedim(-1, 0)) < 2e-2  # in bfloat16
+    assert rel(turned.real, want.movedim(-1, 0)) < 3e-2  # in bfloat16
     assert not reals or float(got[:reals].imag.abs().max()) == 0
     if C:
         block = whole[:C, :C].movedim((0, 1), (-2, -1))
         want = torch.linalg.solve(block, seen[:C].imag.movedim(0, -1))
-        assert rel(turned[:C].imag, want.movedim(-1, 0)) < 2e-2
-    assert rel(got[P:], x[P:] / 4) < 1e-6
+        assert rel(turned[:C].imag, want.movedim(-1, 0)) < 3e-2
+    assert rel(got[P], x[P] / 5) < 1e-6
+    assert rel(got[P + 1 :], x[P + 1 :] / 4) < 1e-6
 
 
 @pytest.mark.parametrize("smooth", [False, True])
@@ -586,6 +615,29 @@ def test_maps_stay_within_their_bounds_between_steps(samples, monkeypatch):
     turns = mr.IRGNMBlock._turns
     monkeypatch.setattr(mr.IRGNMBlock, "_turns", lambda self, k: turns(self, 1))
     assert rel(mr.irgnm(F, y, begun, **how), x) < 1e-3
+
+
+def series_of(kind: str, maps: int, frames: int, voxels: int):
+    """A derivative and signals as the passes over a series take them, and in full."""
+    from mrlang._samples import Factors
+
+    s = cplx(frames, voxels, seed=2)
+    w = cplx(frames, maps, voxels, seed=3)
+    if kind in ("real", "amplitude"):
+        w = w.real.to(torch.bfloat16).contiguous()
+    full, signals, of = w.to(torch.complex64), s, s
+    if kind == "amplitude":
+        of = s[0].contiguous()
+        signals = full[:, -1] * of
+    if kind == "product":
+        x, a, b = cplx(maps, voxels, seed=4), *cplx(2, frames, maps, seed=5)
+        rate, after = torch.rand(1, voxels), torch.rand(3)
+        times = [2, 0, 1, 1, 2]
+        w = Factors(x, a, b, after[times], rate)
+        full = b[..., None] * torch.exp(-after[times][:, None, None] * rate)
+        full = a[..., None] + full
+        signals, of = (full * x)[:, 1:].sum(1), None
+    return w, of, full, signals
 
 
 @pytest.mark.parametrize("device", DEVICES)

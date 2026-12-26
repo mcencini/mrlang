@@ -14,6 +14,10 @@
 //                                they turn into kernels like everything else
 //                                (a memref.copy would be a host memcpy on
 //                                device pointers).
+//   mri-transformed-axis-first   a temporary lies so that each of its transforms
+//                                is one launch.
+//   mri-sums-in-registers        a sum inside a thread is written once, at its
+//                                end, not read and written for every term.
 //   mri-paired-accesses          a complex number moves by one instruction.
 //   mri-blocks-at-launch         the threads of a block are read by the kernel,
 //                                so that the runtime can fit them to the card.
@@ -26,6 +30,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -39,7 +44,9 @@
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
 
@@ -173,6 +180,210 @@ struct NarrowIndexDivisionsPass
         op->erase();
       }
     });
+  }
+};
+
+/// A sum over coils or images runs inside one thread, but as it comes from
+/// linalg it lives in the answer's array: every term reads it from the card's
+/// memory and writes it back.  LLVM leaves it there, and leaves reads of tables
+/// in the loop too, since for all it knows the arrays overlap.  The kernels'
+/// arrays do not (the frontend hands over separate ones), so the sum is held in
+/// registers and written once.
+struct SumsInRegistersPass
+    : PassWrapper<SumsInRegistersPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SumsInRegistersPass)
+  StringRef getArgument() const final { return "mri-sums-in-registers"; }
+  StringRef getDescription() const final {
+    return "Hold what a loop adds up in registers, not in the output array";
+  }
+
+  static Value whole(Value array) {
+    while (auto view = array.getDefiningOp<ViewLikeOpInterface>())
+      array = view.getViewSource();
+    return array;
+  }
+
+  /// What the sum starts from, if `load` only serves every term but the first:
+  /// the value that the first takes instead, made in front of the loop.
+  static Value start(OpBuilder &b, scf::ForOp loop, memref::LoadOp load,
+                     arith::SelectOp &select) {
+    if (!load->hasOneUse())
+      return {};
+    select = dyn_cast<arith::SelectOp>(*load->user_begin());
+    if (!select || select.getFalseValue() != load.getResult())
+      return {};
+    auto first = select.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!first || first.getPredicate() != arith::CmpIPredicate::eq ||
+        first.getLhs() != loop.getInductionVar())
+      return {};
+    APInt from, at;
+    if (first.getRhs() != loop.getLowerBound() &&
+        !(matchPattern(first.getRhs(), m_ConstantInt(&at)) &&
+          matchPattern(loop.getLowerBound(), m_ConstantInt(&from)) && at == from))
+      return {};
+    Value value = select.getTrueValue();
+    if (loop.isDefinedOutsideOfLoop(value))
+      return value;
+    Operation *made = value.getDefiningOp();
+    if (!made || !isPure(made) || made->getNumRegions() ||
+        !llvm::all_of(made->getOperands(),
+                      [&](Value v) { return loop.isDefinedOutsideOfLoop(v); }))
+      return {};
+    return b.clone(*made)->getResult(cast<OpResult>(value).getResultNumber());
+  }
+
+  static scf::ForOp hold(scf::ForOp loop, memref::StoreOp store) {
+    auto outside = [&](Value v) { return loop.isDefinedOutsideOfLoop(v); };
+    Value array = store.getMemRef();
+    if (!outside(array) || !llvm::all_of(store.getIndices(), outside))
+      return {};
+    memref::LoadOp load;
+    bool alone = true;
+    loop.getBody()->walk([&](Operation *op) {
+      if (op == store)
+        return;
+      if (isa<CallOpInterface, gpu::BarrierOp>(op))
+        alone = false;
+      if (!llvm::any_of(op->getOperands(), [&](Value v) {
+            return isa<MemRefType>(v.getType()) && whole(v) == whole(array);
+          }))
+        return;
+      auto read = dyn_cast<memref::LoadOp>(op);
+      if (load || !read || read->getBlock() != loop.getBody() ||
+          read.getMemRef() != array || read.getIndices() != store.getIndices() ||
+          !read->isBeforeInBlock(store))
+        alone = false;
+      load = read;
+    });
+    if (!alone || !load)
+      return {};
+
+    OpBuilder b(loop);
+    Location loc = loop.getLoc();
+    arith::SelectOp select;
+    Value from = start(b, loop, load, select);
+    if (!from) {
+      select = {};
+      from = b.create<memref::LoadOp>(loc, array, load.getIndices());
+    }
+    IRRewriter rewriter(b);
+    Value sum = store.getValueToStore();
+    auto made = cast<scf::ForOp>(*loop.replaceWithAdditionalYields(
+        rewriter, from, /*replaceInitOperandUsesInLoop=*/false,
+        [&](OpBuilder &, Location, ArrayRef<BlockArgument>) {
+          return SmallVector<Value>{sum};
+        }));
+    Value held = made.getRegionIterArgs().back();
+    if (select) {
+      select.getResult().replaceAllUsesWith(held);
+      select.erase();
+    } else {
+      load.getResult().replaceAllUsesWith(held);
+    }
+    load.erase();
+    b.setInsertionPointAfter(made);
+    b.create<memref::StoreOp>(loc, made.getResults().back(), array, store.getIndices());
+    store.erase();
+    return made;
+  }
+
+  void runOnOperation() override {
+    SmallVector<scf::ForOp> loops; // innermost first, so a sum climbs out
+    getOperation().walk([&](scf::ForOp op) {
+      if (op->getParentOfType<gpu::LaunchOp>())
+        loops.push_back(op);
+    });
+    for (scf::ForOp loop : loops) {
+      SmallVector<memref::StoreOp> stores(loop.getBody()->getOps<memref::StoreOp>());
+      for (memref::StoreOp store : stores)
+        if (scf::ForOp made = hold(loop, store))
+          loop = made;
+    }
+  }
+};
+
+/// cuFFT takes many transforms along one axis in one launch if the axis is the last,
+/// or if it is the first: what lies behind it is the batch.  An axis in the middle is a
+/// launch for every place in front of it (32 partitions of 12 coils: 384 launches, 1.7 ms
+/// on an A40 for a transform that one pass over the memory does in 0.3).  An array that
+/// the kernel makes for itself may lie as it likes: such an axis goes to its front,
+/// and those who fill and read the array follow.
+struct TransformedAxisFirstPass
+    : PassWrapper<TransformedAxisFirstPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TransformedAxisFirstPass)
+  StringRef getArgument() const final { return "mri-transformed-axis-first"; }
+  StringRef getDescription() const final {
+    return "Lay temporaries out so that their transforms are one launch each";
+  }
+
+  static void turn(memref::AllocOp alloc) {
+    MemRefType type = alloc.getType();
+    const int64_t rank = type.getRank();
+    if (!type.getLayout().isIdentity() || !alloc.getSymbolOperands().empty())
+      return;
+    SmallVector<Operation *> users;
+    int64_t front = 0;
+    for (OpOperand &use : alloc.getResult().getUses()) {
+      Operation *op = use.getOwner();
+      if (auto fft = dyn_cast<mrlang::mri::FFTKernelBufferOp>(op)) {
+        ArrayRef<int64_t> axes = fft.getAxes();
+        if (axes.size() != 1)
+          return;
+        if (axes[0] != rank - 1) {
+          if (front && front != axes[0])
+            return; // one of them has to stay in the middle
+          front = axes[0];
+        }
+      } else if (auto dim = dyn_cast<memref::DimOp>(op)) {
+        if (!dim.getConstantIndex())
+          return;
+      } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+        if (store.getValueToStore() == alloc.getResult())
+          return;
+      } else if (!isa<memref::LoadOp, memref::DeallocOp>(op)) {
+        return;
+      }
+      users.push_back(op);
+    }
+    if (!front)
+      return;
+
+    // The axis goes to the front, those before it one place back.
+    auto place = [&](int64_t axis) {
+      return axis == front ? 0 : axis < front ? axis + 1 : axis;
+    };
+    auto turned = [&](auto entries) {
+      SmallVector<std::decay_t<decltype(entries[0])>> out(entries.begin(), entries.end());
+      std::rotate(out.begin(), out.begin() + front, out.begin() + front + 1);
+      return out;
+    };
+    OpBuilder b(alloc);
+    SmallVector<OpFoldResult> sizes = alloc.getMixedSizes();
+    auto made = b.create<memref::AllocOp>(alloc.getLoc(), turned(sizes),
+                                          type.getElementType(), type.getMemorySpace());
+    made.setAlignmentAttr(alloc.getAlignmentAttr());
+    for (Operation *op : users) {
+      if (auto load = dyn_cast<memref::LoadOp>(op)) {
+        load.getIndicesMutable().assign(turned(SmallVector<Value>(load.getIndices())));
+      } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+        store.getIndicesMutable().assign(turned(SmallVector<Value>(store.getIndices())));
+      } else if (auto dim = dyn_cast<memref::DimOp>(op)) {
+        b.setInsertionPoint(op);
+        dim.getIndexMutable().assign(b.create<arith::ConstantIndexOp>(
+            op->getLoc(), place(*dim.getConstantIndex())));
+      } else if (auto fft = dyn_cast<mrlang::mri::FFTKernelBufferOp>(op)) {
+        fft.setAxes({place(fft.getAxes()[0])});
+      }
+      op->replaceUsesOfWith(alloc.getResult(), made.getResult());
+    }
+    alloc.erase();
+  }
+
+  void runOnOperation() override {
+    SmallVector<memref::AllocOp> all;
+    getOperation().walk([&](memref::AllocOp op) { all.push_back(op); });
+    for (memref::AllocOp op : all)
+      turn(op);
   }
 };
 
@@ -515,4 +726,6 @@ void mrlang::mri::registerDevicePasses() {
   PassRegistration<CollapseParallelLoopsPass>();
   PassRegistration<AllocOnDevicePass>();
   PassRegistration<NarrowIndexDivisionsPass>();
+  PassRegistration<SumsInRegistersPass>();
+  PassRegistration<TransformedAxisFirstPass>();
 }

@@ -16,7 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _blocks, _native, _parts, _stream, _tape, _turns, _unrolled
+from mrlang import _blocks, _native, _parts, _smooth, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
 from test_native_solvers import Dense, cplx, problem
@@ -201,6 +201,27 @@ class Halved(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         return 0.5 * grad
+
+
+def test_no_image_of_the_last_iteration_stays_beside_a_network(monkeypatch):
+    """What is left of ADMM's equation has no gradient, and its array is free too."""
+    normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
+    run = _smooth._descend
+
+    def counted(*given):
+        size = b.numel() * 8
+        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
+        alive.append(len({t.data_ptr() for t in there}))
+        copies = {t.data_ptr() for t in there if t.shape == b.shape and torch.equal(t, given[1])}  # fmt: skip # noqa: E501
+        assert len(copies) == 1  # the step reads the only one
+        return run(*given)
+
+    monkeypatch.setattr(_smooth, "_descend", counted)
+    net = mr.nets.WCRR.pretrained().requires_grad_()
+    prior = mr.priors.SmoothPrior(net, 0.01, sigma=0.05)
+    mr.Unrolled(mr.ADMMBlock(prior, rho=0.4, cg_iters=5, cg_tol=0.0), 5)(normal, b)
+    # The result of every proximal step stays for the gradient; that array was a third.
+    assert alive[3] <= alive[1] + 2
 
 
 @pytest.mark.parametrize("last", [True, False])

@@ -372,24 +372,6 @@ MRLANG_DEVICE cplx* staged(cplx* smem, const cplx* table, Length l, unsigned tid
 	return smem + Roots::place(P - 1) + 1;
 }
 
-/* How a tile of T lines lies in the shared memory of `shared_of` (`Row`).  Lines
- * along an outer axis are visited across, all T at one place and then the next;
- * sixteen of them are spread as they are. */
-MRLANG_DEVICE Row row_across(unsigned T)
-{
-	return Row(T, (T < 16) ? ((T > 1) ? T / 2 : 1) : 0);
-}
-
-/* Those along the innermost axis are visited along, by all threads of a warp in one
- * line.  Behind them T values more have room (`inner_block`). */
-MRLANG_DEVICE Row row_along(unsigned P, unsigned T)
-{
-	if (T >= 16)
-		return Row(T + 1);
-
-	return Row(T, ((P - 1) / 16 + (P - 1) / 8 * 3 + T <= P) ? 3 : 0);
-}
-
 /* A load or a store that is handed where the pass is -- the place along
  * its line, its row and its column -- where the compiler wrote one, so
  * that a weight along one axis is found without dividing the place. */
@@ -915,7 +897,7 @@ struct Plain {
  * and 0.222, with the same memory.  Without it 64 are enough for everything
  * (ptxas -v, sm_86).  cuFFTDx's kernels take 40 to 72. */
 #ifdef __maxnreg__
-#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 128))
+#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Heavy>::value ? 128 : 64))
 #else
 #define MRLANG_REGISTERS(L)
 #endif
@@ -1125,6 +1107,9 @@ bool by_length(const Length& l, Launch launch)
 {
 	if (is_light(l))
 		return launch(Light{ l });
+
+	if (is_wide(l))
+		return launch(Wide{ l });
 
 	return launch(Heavy{ l });
 }
@@ -1810,7 +1795,16 @@ cudaStream_t stream(void);
 void before_middle(cudaStream_t s);
 void after_middle(cudaStream_t s);
 
+/* What a kernel answers when its passes are on their way: 0, or 4 where the card's driver
+ * refused one.  `<<< >>>` does not say so, the error waits here: a kernel that the driver
+ * cannot translate for this card would otherwise leave an image of zeros. */
+inline int ran(bool ok) { return ((cudaSuccess == cudaGetLastError()) && ok) ? 0 : 4; }
+
 #else /* the host: the same blocks, one after the other, as one thread */
+
+/* What a kernel answers: 0, or 4 where a pass could not be launched. */
+inline int ran(bool ok) { return ok ? 0 : 4; }
+
 
 #ifdef MRLANG_LINES_LIBRARY
 

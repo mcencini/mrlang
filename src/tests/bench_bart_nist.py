@@ -17,6 +17,12 @@ values.  One program per run::
     python bench_bart_nist.py FOLDER bart [cpu|cuda]
     python bench_bart_nist.py FOLDER mrlang [cpu|cuda]
     python bench_bart_nist.py FOLDER compare REGIONS
+
+T2 of tubes 4 to 10 comes out 5 to 30 % low, by BART and in the paper too.  Judge
+by tubes 1 to 10: the spin echoes behind the reference values of the others (TE 15,
+55 ms, ...) end in noise.  With T1 and T2 fixed at the reference, a wait 20 to 30 ms
+longer after the inversion and a field of 20 to 40 Hz explain most of the misfit; so
+would a larger flip angle.  The data hold no map of the field, so the model has none.
 """
 
 import math
