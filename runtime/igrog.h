@@ -23,6 +23,7 @@
 #pragma once
 
 #include "common/complex.h"
+#include "common/team.h"
 
 #include <cmath>
 #include <cstdint>
@@ -55,13 +56,17 @@ struct Problem {
   float spacing; // between sources along the readout, in cells; < 0: neighbours
 };
 
+// Loops over an array of a few numbers are written out, always to its full length: a card
+// has no address for a register, and keeps an array read at a run-time place in memory.
+
 // The table along one axis, and along the first, which starts a node before zero.
 MRLANG_HD int64_t nodes(const Problem &p) { return 2 * p.reach * p.upsample + 1; }
 // Q(0), a C x C matrix.
 MRLANG_HD const cx *at_zero(const Problem &p) {
   int64_t at = 1;
-  for (int a = 1; a < p.axes; ++a)
-    at = at * nodes(p) + p.reach * p.upsample;
+  MRLANG_EACH for (int a = 1; a < 3; ++a)
+    if (a < p.axes)
+      at = at * nodes(p) + p.reach * p.upsample;
   return p.table + at * p.C * p.C;
 }
 // The longest displacement along an axis that the interpolation takes.
@@ -71,7 +76,9 @@ MRLANG_HD float limit(const Problem &p) { return float(p.reach) - 2.f / float(p.
 MRLANG_HD int32_t nearest(const Problem &p, const float *k, float *to) {
   int64_t at = 0;
   bool inside = true;
-  for (int a = int(p.axes) - 1; a >= 0; --a) {
+  MRLANG_EACH for (int a = 2; a >= 0; --a) {
+    if (a >= p.axes)
+      continue;
     to[a] = nearbyintf(k[a]);
     const int64_t n = p.grid[a];
     inside = inside && to[a] >= float(-(n / 2)) && to[a] <= float(n - n / 2 - 1);
@@ -120,7 +127,9 @@ MRLANG_HD Taps locate(const Problem &p, const float *d) {
   Taps t;
   t.base = 0;
   t.turned = d[0] < 0;
-  for (int a = 0; a < p.axes; ++a) {
+  MRLANG_EACH for (int a = 0; a < 3; ++a) {
+    if (a >= p.axes)
+      break;
     const float along = t.turned ? -d[a] : d[a];
     const float u = (a ? along + float(p.reach) : along) * float(p.upsample);
     const float f = floorf(u), r = u - f;

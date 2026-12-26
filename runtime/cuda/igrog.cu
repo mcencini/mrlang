@@ -41,15 +41,17 @@ __device__ cx interpolate(const Problem &p, const Taps &t, int r, int c) {
   const int64_t m = nodes(p), CC = p.C * p.C;
   const cx *from = p.table + (t.turned ? c * p.C + r : r * p.C + c);
   const int planes = p.axes == 3 ? 4 : 1;
-  const float *last = t.w[p.axes - 1];
   cx acc = {0.f, 0.f};
-  for (int i = 0; i < planes; ++i)
-    for (int j = 0; j < 4; ++j) {
+  MRLANG_EACH for (int i = 0; i < 4; ++i) {
+    if (i >= planes)
+      break;
+    MRLANG_EACH for (int j = 0; j < 4; ++j) {
       const float outer = planes == 4 ? t.w[0][i] * t.w[1][j] : t.w[0][j];
-      const int64_t node = t.base + (planes == 4 ? (i * m + j) * m : j * m);
-      for (int l = 0; l < 4; ++l)
-        acc = acc + (outer * last[l]) * from[(node + l) * CC];
+      const cx *row = from + (t.base + (planes == 4 ? (i * m + j) * m : j * m)) * CC;
+      MRLANG_EACH for (int l = 0; l < 4; ++l)
+        acc = acc + (outer * (planes == 4 ? t.w[2][l] : t.w[1][l])) * row[l * CC];
     }
+  }
   return t.turned ? conj(acc) : acc;
 }
 
@@ -63,9 +65,10 @@ __device__ void fail(int lane, int32_t *status, int code) {
     atomicMax(status, code);
 }
 
-// float2s a warp needs: the triangle, one coil's kernel, the displacements.
+// float2s a warp needs: the triangle, one coil's kernel, where the sources are and their
+// displacements.
 inline __host__ __device__ int64_t per_warp(int64_t n, int64_t D) {
-  return n * (n + 1) / 2 + n + (3 * D + 1) / 2;
+  return n * (n + 1) / 2 + n + D + (3 * D + 1) / 2;
 }
 
 } // namespace
@@ -94,13 +97,15 @@ __global__ void k_grid(Problem p, int64_t targets) {
 
   cx *A = reinterpret_cast<cx *>(shared + warp * per_warp(n, D)); // packed triangle
   cx *z = A + n * (n + 1) / 2;                                    // one coil's kernel
-  float *off = reinterpret_cast<float *>(z + n);                  // (D, 3)
+  int64_t *js = reinterpret_cast<int64_t *>(z + n);               // the sources
+  float *off = reinterpret_cast<float *>(js + D);                 // (D, 3)
 
-  int64_t js[MAX_SOURCES];
-  sources(p, p.arc ? p.arc + s * P : nullptr, j, js);
+  if (lane == 0)
+    sources(p, p.arc ? p.arc + s * P : nullptr, j, js);
+  __syncwarp();
   for (int e = lane; e < 3 * D; e += 32) {
     const int i = e / 3, a = e % 3;
-    off[e] = a < nd ? k[js[i] * nd + a] - to[a] : 0.f;
+    off[e] = a < nd ? k[js[i] * nd + a] - (a == 0 ? to[0] : a == 1 ? to[1] : to[2]) : 0.f;
   }
   __syncwarp();
 
@@ -128,7 +133,7 @@ __global__ void k_grid(Problem p, int64_t targets) {
   for (int r = 0; r < D; ++r) {
     for (int l = 0; l < r; ++l) {
       float d[3];
-      for (int a = 0; a < 3; ++a)
+      MRLANG_EACH for (int a = 0; a < 3; ++a)
         d[a] = off[3 * r + a] - off[3 * l + a];
       const Taps t = locate(p, d);
       for (int e = lane; e < C * C; e += 32)
