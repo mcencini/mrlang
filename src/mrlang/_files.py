@@ -85,7 +85,7 @@ def series(
         ThreadPoolExecutor(1, "mrlang-read") as reader,
         ThreadPoolExecutor(1, "mrlang-write") as writer,
     ):
-        source = _Frames(y, device)
+        source, back = _Frames(y, device), _Back()
         ahead = reader.submit(source.bring, 0)
         held, taken, first, written = [], [], 0, None
         for i in range(count):
@@ -124,7 +124,7 @@ def series(
                     "image for every frame, along the first axis"
                 )
             del stack
-            images = images.cpu()
+            images = back.host(images)
             if any(_shared(images, frame) for frame in taken):
                 images = images.clone()
             source.back(*taken)
@@ -206,6 +206,30 @@ class _Frames:
         for frame in frames:
             if frame.untyped_storage().data_ptr() in self.lent:
                 self.spare.append(frame)
+
+
+class _Back:
+    """Images on their way from a card, through two page-locked arrays in turn: one is
+    filled while the other is written.  New memory for every image costs ten times what
+    bringing it does."""
+
+    def __init__(self) -> None:
+        self.arrays: list[torch.Tensor] = []
+
+    def host(self, images: torch.Tensor) -> torch.Tensor:
+        """In host memory, until the call after the next."""
+        if images.device.type != "cuda":
+            return images.cpu()
+        images = images.resolve_conj().resolve_neg()
+        if len(self.arrays) < 2:
+            shape, dtype = images.shape, images.dtype
+            into = torch.empty(shape, dtype=dtype, pin_memory=True)
+        else:
+            into = self.arrays.pop(0)
+            if into.shape[1:] != images.shape[1:] or len(into) < len(images):
+                into = torch.empty(images.shape, dtype=images.dtype, pin_memory=True)
+        self.arrays.append(into)
+        return into[: len(images)].copy_(images)
 
 
 def _made(out, count: int, images: torch.Tensor):

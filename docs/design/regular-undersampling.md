@@ -288,6 +288,18 @@ is the result at `k`, and subtracted the one at `-k`: half the products. `mri.mi
 | 310 | 16.7 / 17.1 | 9.7 / 11.3 |
 | 496 | 40.4 / 46.8 | 23.4 / 24.5 |
 
+A40, 3b99cf0e, forward / adjoint, ms, nothing added on the card but by PyTorch:
+
+| ramps | as any matrix | by halves, 2 pairs of sums | by halves, 4 pairs | PyTorch, forward |
+|---|---|---|---|---|
+| 156 | 0.069 / 0.052 | **0.061 / 0.047** | 0.077 / 0.055 | 0.098, 2.5 MiB |
+| 310 | 0.563 / 0.623 | 0.497 / 0.587 | **0.402 / 0.504** | 0.708, 46 MiB |
+| 400 | 1.04 / 1.15 | 0.912 / 0.921 | **0.705 / 0.876** | 1.075, 64 MiB |
+| 496 | 1.62 / 1.76 | 1.421 / 1.392 | **1.082 / 1.294** | 1.527, 88 MiB |
+
+All readouts of a frame, 12 coils, ms / MiB on the card, with PyTorch's product as before and now: 32 x 432 x 496
+3.24 / 1226, 2.28 / 1196; 40 x 270 x 310 1.51 / 798, 1.12 / 770.
+
 Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, sizes that are not timed; they need the
 matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count.
 

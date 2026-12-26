@@ -1422,10 +1422,16 @@ struct LowerMatrixPass
                                       "thread keeps 8 sums of each line in a tile, not "
                                       "4; 0: never"),
                        llvm::cl::init(250000)};
+  // An A40, ms by 2 and by 4 pairs: 0.061 and 0.077 at 156 sums of 312 terms, 0.50 and
+  // 0.40 at 310 of 620, 0.91 and 0.71 at 400 of 800, 1.42 and 1.08 at 496 of 992.
   Option<int64_t> pairs{*this, "pairs",
                         llvm::cl::desc("Pairs of sums of a card's thread where the matrix "
                                        "is its own mirror image; 0: as any other"),
                         llvm::cl::init(4)};
+  Option<int64_t> many{*this, "many",
+                       llvm::cl::desc("Numbers of such a matrix from which a thread has "
+                                      "`pairs` of them, not 2"),
+                       llvm::cl::init(100000)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1515,7 +1521,12 @@ struct LowerMatrixPass
             b.create<arith::AndIOp>(least(numbers, tiles), least(lines, 32)), true);
         made.b.setInsertionPointToStart(either.thenBlock());
         if (made.mirrored) {
+          auto large = b.create<scf::IfOp>(least(numbers, many), true);
+          made.b.setInsertionPointToStart(large.thenBlock());
           made.tiled(pairs);
+          made.b.setInsertionPointToStart(large.elseBlock());
+          made.tiled(2);
+          made.b.setInsertionPointAfter(large);
         } else if (deep && !adjoint && !made.complexWeights) {
           auto large = b.create<scf::IfOp>(least(numbers, deep), true);
           made.b.setInsertionPointToStart(large.thenBlock());

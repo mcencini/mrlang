@@ -264,8 +264,9 @@ def test_every_way_gives_the_product(way, weights, adjoint, tmp_path):
 
 @pytest.mark.parametrize("sums, terms", [(70, 38), (69, 37), (24, 131)])
 @pytest.mark.parametrize("how", [1, 3, 5, 7])
+@pytest.mark.parametrize("many", [1, 100000])
 @pytest.mark.parametrize("adjoint", [False, True])
-def test_a_matrix_that_is_its_mirror_image(sums, terms, how, adjoint, tmp_path):
+def test_a_matrix_that_is_its_mirror_image(sums, terms, how, many, adjoint, tmp_path):
     """Half the products: the same for middles on a place and between two."""
     from mrlang._linop import Diagonal, Mix
     from mrlang._ramp import mirrored
@@ -287,7 +288,7 @@ def test_a_matrix_that_is_its_mirror_image(sums, terms, how, adjoint, tmp_path):
         A, given = M @ Diagonal(over, (lead, lines, terms)), [W, over]
         x = torch.randn(lead, lines, terms, dtype=torch.complex64, generator=g)
         want = (x * over) @ W.T.to(torch.complex64)
-    lib, name = compiled(A, "tiles=1", tmp_path)
+    lib, name = compiled(A, f"tiles=1 many={many}", tmp_path)
     y = torch.full_like(want, float("nan"))
     call = getattr(lib, name)
     call.restype = None
