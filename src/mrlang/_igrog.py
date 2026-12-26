@@ -57,12 +57,15 @@ class _Problem(ctypes.Structure):
         ("grid", ctypes.c_int64 * 3),
         *[(n, ctypes.c_float) for n in ("lam", "spacing")],
         ("few", ctypes.c_int32),
+        ("at_once", ctypes.c_int32),
     ]
 
 
 #: Read half of the nodes of the correlation's table (``run`` in runtime/igrog.h).  A
 #: trial, for bench/gridding_accuracy.py: its interpolation error is 10 to 15 % larger.
 _FEW = False
+#: Runs of that table a thread of a card asks for at once: 1, 4 or 16; 0 for its choice.
+_AT_ONCE = 0
 
 
 def _table(calib: torch.Tensor, reach: int, upsample: int) -> torch.Tensor:
@@ -299,6 +302,7 @@ def igrog(
         "grid": (ctypes.c_int64 * 3)(*spatial[::-1]),
         "spacing": -1.0 if spacing is None else spacing,
         "few": _FEW,
+        "at_once": _AT_ONCE,
     }
     limit = reach - 2 / upsample
     whole = where.type == "cpu" and y.device.type == "cpu"
