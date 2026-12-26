@@ -65,8 +65,6 @@ class _Transform(ctypes.Structure):
         ("scale", ctypes.c_float),
         ("room", ctypes.c_void_p),
         ("stream", ctypes.c_void_p),
-        ("touched", ctypes.c_void_p),
-        ("known", ctypes.c_int),
     ]
 
 
@@ -180,6 +178,11 @@ class _Points:
         """``batch`` transforms times ``scale`` and the ``weights`` of the
         samples; with ``maps``, one a transform, of one image times each (on the
         CPU always with maps).  ``add``: to what the output holds."""
+        if self.grid() is not None:
+            from ._gridded import once
+
+            once(self, adjoint, batch, image, samples, maps, weights, scale, add)
+            return
         how = _Transform(
             int(adjoint),
             int(add),
@@ -198,19 +201,18 @@ class _Points:
             how.stream = torch.cuda.current_stream().cuda_stream
             # The fine grid, and what cuFFT works in: PyTorch's memory, so that
             # it serves other steps between two transforms and is in its counts.
-            room = self._plan(how)
+            room = self._sorted(how.stream, lambda: self._size(how))
             size = self._size(how)  # more, now that the samples are counted
             if room is None or room.numel() < size:
                 room = torch.empty(size, dtype=torch.uint8, device=self.device)
             how.room = room.data_ptr()
-            self._look(how)
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
 
-    def _look(self, how: _Transform) -> None:
+    def _look(self, stream: int) -> tuple[int | None, bool]:
         """Which parts of the fine grid the samples touch, from the second transform
-        in a row on."""
-        now = (self.device.index or 0, how.stream)
+        in a row on: where that is kept, and whether it was found before."""
+        now = (self.device.index or 0, stream)
         last = [r for r in _LAST.get(now, ()) if r() is not None]
         again = bool(last) and last[-1]() is self
         if not again:
@@ -220,13 +222,13 @@ class _Points:
             _LAST[now] = last[-REMEMBERED:]
         if self.seen_on != now:  # found on another stream, perhaps not yet
             self.touched, self.seen_on = None, now
-        how.known = self.touched is not None
-        if not how.known:
-            size = self.lib.mrlang_cuda_nufft_bits(self.handle, ctypes.byref(how))
+        known = self.touched is not None
+        if not known:
+            size = self.lib.mrlang_cuda_nufft_bits(self.handle)
             if not again or not size:
-                return
+                return None, False
             self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
-        how.touched = self.touched.data_ptr()
+        return self.touched.data_ptr(), known
 
     def grid(self) -> tuple[tuple[int, ...], list[torch.Tensor]] | None:
         """The fine grid of a volume, (z, y, x), and the kernel's transform along each
@@ -257,16 +259,15 @@ class _Points:
         """What a kernel of the compiler's is told of these samples, sorted and with a
         fine grid, and the arrays that must live until it is launched.  ``both``: there
         and back, with the samples of one image between."""
-        how = _Transform(transforms=1)
-        how.stream = torch.cuda.current_stream().cuda_stream
+        stream = torch.cuda.current_stream().cuda_stream
         size = 8 * math.prod(self.grid()[0])
-        room = self._plan(how)
+        room = self._sorted(stream, lambda: size)
         if room is None or room.numel() < size:
             room = torch.empty(size, dtype=torch.uint8, device=self.device)
-        self._look(how)
+        touched, known = self._look(stream)
         told, held = SamplesOfGrid(), [room]
         if not self.lib.mrlang_cuda_nufft_samples(
-            self.handle, ctypes.byref(told), how.touched, how.known, how.stream
+            self.handle, ctypes.byref(told), touched, known, stream
         ):
             return None
         told.grid = room.data_ptr()
@@ -283,9 +284,10 @@ class _Points:
             raise RuntimeError(self._error().decode())
         return size
 
-    def _plan(self, how: _Transform) -> torch.Tensor | None:
+    def _sorted(self, stream: int, size) -> torch.Tensor | None:
         """The samples in order, if they are not or have moved since: the room they
-        were sorted in, where the transform can go on with it."""
+        were sorted in, of ``size()`` bytes or more, where a transform can go on with
+        it."""
         if self.version != self.places._version:
             self.release()
             self.version = self.places._version
@@ -293,7 +295,7 @@ class _Points:
             return None
 
         def plan(room):
-            kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room, how.stream)
+            kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room, stream)
             if kept < 0:
                 raise RuntimeError(self._error().decode())
             return bool(kept)
@@ -305,8 +307,8 @@ class _Points:
         # The coordinates lie where the fine grid comes to lie: beside it they were
         # the peak (12 bytes a sample).
         self.radians = None
-        size = max(self._size(how), 4 * self.places.numel())
-        room = torch.empty(size, dtype=torch.uint8, device=self.device)
+        room = max(size(), 4 * self.places.numel())
+        room = torch.empty(room, dtype=torch.uint8, device=self.device)
         plan(room.data_ptr())
         return room
 

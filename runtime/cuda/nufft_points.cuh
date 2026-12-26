@@ -305,7 +305,11 @@ __global__ void k_gather(Points p, const cx *weights, const cx *grid,
 
 // --- which points of the grid they touch --------------------------------------
 
-// A bit for every four neighbours along x, as `Touched` (nufft_lines.cuh) reads them.
+// A bit for every four neighbours along x, as `Grid::seen` (lines/grid.cuh) reads them.
+inline size_t touched_bytes(size_t x, size_t y, size_t z) {
+  return (x + 127) / 128 * y * z * sizeof(unsigned);
+}
+
 template <int w> __global__ void k_touch(Points p, unsigned *bits) {
   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= p.count)
@@ -418,8 +422,6 @@ inline bool touch(const Points &p, unsigned *bits, cudaStream_t s) {
 // For the tests, with the image's side over every point of a grid, in the
 // place of cuFFT's callbacks.
 #include "nufft_fine.cuh"
-#include "nufft_lines.cuh"
-#include "nufft_trips.cuh"
 
 extern "C" int points_spread(const mrlang_points::Points *p, const float2 *weights,
                              const float2 *samples, float2 *grid, int transforms) {
@@ -443,21 +445,5 @@ extern "C" void fine_load(const mrlang_fine::Fine *a, float2 *grid) {
 extern "C" void fine_store(const mrlang_fine::Fine *a, const float2 *grid) {
   for (unsigned i = 0; i < a->grid * a->batch; ++i)
     mrlang_fine::stored(*a, i, grid[i]);
-}
-
-// One coil's transform by passes along the axes, or 0 where cuFFT has to do it.
-extern "C" int fine_lines(const mrlang_fine::Fine *a, float2 *grid, int forward,
-                          const unsigned *touched) {
-  const int64_t modes[3] = {a->modes[0], a->modes[1], a->modes[2]};
-  if (!mrlang_fine::by_lines(a->fine[2] > 1 ? 3 : 2, a->fine, modes, 0))
-    return 0;
-  mrlang_fine::lines(*a, grid, forward != 0, 0, nullptr, touched);
-  return 1;
-}
-
-// The same in two trips over the grid, or 0 where it takes three.
-extern "C" int fine_trips(const mrlang_fine::Fine *a, float2 *grid, int forward,
-                          const unsigned *touched) {
-  return mrlang_fine::trips(*a, grid, forward != 0, 0, nullptr, touched);
 }
 #endif

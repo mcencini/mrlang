@@ -14,10 +14,8 @@ basis.  A forward or adjoint is then 24 or 6 transforms, a coil at a time.
 of ``2 n`` samples.
 
 Ways, all at the same tolerance:
-    default    spreading in fixed point, the transform by our own passes with the
-               image's side in them (nufft_lines.cuh), where those take the grid
-    cufft      cuFFT's transform, the image's side as its callbacks
-    three      the default held to three trips over the grid (not nufft_trips.cuh)
+    default    spreading in fixed point, a volume's transform by the compiler's kernels
+               (lines/grid.cuh), any other by cuFFT with the image's side as callbacks
     passes     cuFFT's, the image's side as passes beside it
     method1, method2, method3    the default, spreading by cuFINUFFT's gpu_method
     before     method 2 (its own choice) and passes
@@ -49,12 +47,10 @@ from card_memory import Taken, peak
 from mrlang import _stream
 from mrlang._runtime import nufft_library
 
-SPREADER, CALLBACKS, BIN, PER, TIMED, THREADS, LINES = range(7)
+SPREADER, CALLBACKS, BIN, PER, TIMED, THREADS = range(6)
 WAYS = {
     "default": {},
-    "cufft": {LINES: 0},
     "passes": {CALLBACKS: 0},
-    "three": {LINES: 2},
     "method1": {SPREADER: 1},
     "method2": {SPREADER: 2},
     "method3": {SPREADER: 3},
