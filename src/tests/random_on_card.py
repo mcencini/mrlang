@@ -208,6 +208,22 @@ def draw(seed):
 # --- what the numbers do not show -----------------------------------------------------
 
 
+def faults(log: str) -> list[str]:
+    """The errors in the driver's ``log``, each once, without what it says of a healthy
+    run: a thread that asks whether it has a card yet, and the compiler's own routines
+    for 64-bit division, which are looked up as if they were kernels."""
+    said = [line.split("]", 2)[1:] for line in log.splitlines() if line.count("]") > 1]
+    asked, out = "from cuCtxGetDevice", {}
+    for at, (thread, text) in enumerate(said):
+        later = [t for who, t in said[at + 1 :] if who == thread][:1]
+        if asked in text or "Kernel ($__internal_" in text:
+            continue
+        if "No CUDA context is current" in text and later and asked in later[0]:
+            continue
+        out[text.replace("[CUDA][E]", "").strip()] = True
+    return [*out]
+
+
 class Driver:
     """The errors that the card's driver reported since the last look."""
 
@@ -221,7 +237,7 @@ class Driver:
             f.seek(self.read)
             new = f.read()
             self.read = f.tell()
-        return [line for line in new.splitlines() if line.strip()]
+        return faults(new)
 
     def proved(self) -> bool:
         """Whether it reports a kernel that it refuses: one that is no kernel."""

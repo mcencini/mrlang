@@ -49,8 +49,20 @@ def test_the_drivers_errors_are_read_once(monkeypatch, tmp_path):
     monkeypatch.setattr(random_on_card, "LOG", str(log), raising=False)
     driver = random_on_card.Driver()
     assert driver.said() == []
-    log.write_text("[CUDA][E] no kernel image\n")
-    assert len(driver.said()) == 1 and driver.said() == []
+    one, two = "[07:02:01.160][14][CUDA][E] ", "[07:02:01.161][15][CUDA][E] "
+    healthy = [
+        one + "No CUDA context is current to the calling thread",
+        two
+        + "Kernel ($__internal_250_$__cuda_sm20_div_s64) cannot be found in library",
+        one + "Returning 201 (CUDA_ERROR_INVALID_CONTEXT) from cuCtxGetDevice_v2",
+    ]
+    log.write_text("\n".join(healthy) + "\n")
+    assert driver.said() == []
+    refused = "Returning 218 (CUDA_ERROR_INVALID_PTX) from cuModuleLoadDataEx"
+    lost = "No CUDA context is current to the calling thread"
+    with open(log, "a") as f:
+        f.write("\n".join([one + refused, two + refused, two + lost, *healthy]) + "\n")
+    assert driver.said() == [refused, lost] and driver.said() == []
 
 
 def test_the_cases_are_the_same_every_time():
