@@ -1014,6 +1014,49 @@ class Apart:
         return _Few(self.own, *room)
 
 
+def _slices_apart(factors, oshape) -> list:
+    """``factors`` of an encoding of sets of maps ``(sets, y, x)`` that adds the coil
+    images up before the transform, so written that it adds the samples, all sets with
+    the same weight: each has a phase of its own once there is a field map."""
+    *masks, F, M = factors
+    shape = M.ishape
+    plain = M.weights.dim() == 4 and M.axis == 0 and not M.packed
+    if not plain or len(shape) != 3 or type(F) is not FFT or not F.centered:
+        return factors
+    if getattr(M, "_live", None) is not None or F._forward is not None:
+        return factors
+    if tuple(M.weights.shape[1:]) != shape or tuple(F.axes) != (1, 2):
+        return factors
+    if not all(isinstance(f, Multiply) and f.ishape == oshape for f in masks):
+        return factors
+    C = Coils(M.weights, shape)
+    ones = torch.ones((), dtype=torch.complex64, device=M.weights.device)
+    row = Mix(ones.expand(1, *shape), C.oshape, axis=1)
+    apart = []
+    for f in masks:
+        w = as_given(f)
+        apart.append(Multiply(w.unsqueeze(1) if w.dim() == 3 else w, row.oshape))
+    return [*apart, row, FFT(C.oshape, axes=(2, 3)), C]
+
+
+def _own_phases(w: torch.Tensor) -> torch.Tensor | None:
+    """The phase that each slice has on every line, such as that of its band in the
+    pulse, where the phases of ``w`` ``(slices, lines)`` go on evenly from slice to
+    slice but for it; None where there is none."""
+    if len(w) < 3 or bool((w == 0).any()):
+        return None  # two slices always go on evenly
+    v = w.cpu().to(torch.complex128)
+    steps = v[1:] * v[:-1].conj()
+    steps = steps / steps.abs() * (steps[0] / steps[0].abs()).conj()
+    more = steps.mean(1, keepdim=True)
+    if float((steps - more).abs().max()) > 1e-5:
+        return None
+    own = torch.nn.functional.pad(more.angle().flatten().cumsum(0), (1, 0))
+    if float(own.abs().max()) < 1e-5:
+        return None
+    return torch.polar(torch.ones_like(own), own).to(w.device, torch.complex64)
+
+
 def with_line_times(encoding, field, times) -> LinearOperator | None:
     """``encoding`` of an image with the phase ``exp(2 pi i f t)``, for ``times`` that
     depend on the phase-encode line alone; None where it is not a Cartesian encoding of
@@ -1021,7 +1064,11 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
     factors = list(encoding._factors())
     if len(factors) > 1 and getattr(factors[0], "_view", False):
         factors = factors[1:]
-    if type(factors[-1]) is not Coils or not 2 <= len(factors) <= 4:
+    if not 2 <= len(factors) <= 4:
+        return None
+    if type(factors[-1]) is Mix:
+        factors = _slices_apart(factors, encoding.oshape)
+    if type(factors[-1]) is not Coils:
         return None
     *before, F, C = factors
     if type(F) is not FFT or not F.centered or F._forward is not None or C.pairs:
@@ -1084,6 +1131,11 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
     lines = (weights != 0).any(0).nonzero().flatten()
     if not len(lines):
         return None
+    weights, live = weights[:, lines], getattr(C, "_live", None)
+    if row and live is None:
+        own = _own_phases(weights)
+        if own is not None:
+            weights, maps = weights * own.conj()[:, None], maps * own[:, None, None]
     field = torch.broadcast_to(torch.as_tensor(field), (*frames, *shape))
     if frames:
         if bool((field != field[:1]).any()):
@@ -1094,9 +1146,9 @@ def with_line_times(encoding, field, times) -> LinearOperator | None:
         field.to(maps.device, torch.float32).reshape(nz, ny, nx),
         times.to(maps.device, torch.float32)[lines],
         lines,
-        weights[:, lines],
+        weights,
         bool(row),
-        getattr(C, "_live", None),
+        live,
     )
     return LineTimes(own, C.ishape, encoding.oshape)
 

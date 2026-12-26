@@ -469,6 +469,12 @@ take the memory of those lines, here one. The maps, the pattern and the field ma
 plans made of them for the first frame serve all. ADMM
 keeps pairs too: its finite differences and its shrinkage work on real numbers there. FISTA still has complex images.
 
+Slices excited together (`sets=True`) are an echo train too where their phases go on evenly from slice to slice, which
+blips do. A phase that a slice has on every line, such as that of its band in the pulse, goes into its maps first
+(`_own_phases`); and slices without blips, or the two maps of ESPIRiT, are added after the transform and not before
+(`_slices_apart`). `A.N` at 4 x 240 x 240, 12 coils, 4 cores: 58 to 5 ms with such phases, and 74 to 6 ms without blips,
+which went by time segments. Their solves on a card have images of known phase in half the size as well.
+
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
 went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
