@@ -83,7 +83,7 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
 
 
 #: Headers of kernels that a processor has a way of its own for.
-LINED = ("fold", "turns", "columns", "made", "series")
+LINED = ("fold", "turns", "columns", "made", "series", "lined")
 
 
 def host_units(work: pathlib.Path) -> list[pathlib.Path]:
@@ -348,8 +348,9 @@ def main() -> None:
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
         # The planes of places along the readout are a processor's (fold.cuh), and
-        # so are maps made a piece at a time (made.cuh).
-        theirs = "fold_planes(", "Made maps"
+        # so are maps made a piece at a time (made.cuh) and the lines of k-space
+        # that were acquired (lined.cuh).
+        theirs = "fold_planes(", "Made maps", '"lined.cuh"'
         units = [u for u in units if not any(t in u.read_text() for t in theirs)]
         if args.callbacks or args.dx:  # of our own transform as well
             own = '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'

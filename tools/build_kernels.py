@@ -806,6 +806,11 @@ def catalog() -> list[mr.LinearOperator]:
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
+    for across in (False, True):
+        for storage in (None, torch.bfloat16):
+            ops += _lined(storage, across=across)
+        for s in (False, True):
+            ops += _lined(kernels=True, scaled=s, across=across)
     return ops
 
 
@@ -871,6 +876,25 @@ def _series(storage=None, own=False) -> mr.LinearOperator:
     C = mr.Coils(c(2, 2 if own else 1, 2, 2), shape, storage=storage)
     F = mr.FFT(C.oshape, axes=(2,), centred=False)
     return C.H @ F.H @ _Lines(r(2, 2, 1), C.oshape) @ F @ C
+
+
+def _lined(storage=None, kernels=False, scaled=False, across=False) -> list:
+    """The acquired lines of a volume's k-space, back, and both
+    (runtime/cuda/lines/lined.cuh).
+    ``across``: a matrix over the partitions in place of the transform there."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._sampled import Lines
+
+    shape = (2, 2, 2)
+    if kernels:
+        C = Made(CoilKernels(c(2, *shape), shape))
+    else:
+        C = mr.Coils(c(2, *shape), shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(2,) if across else (1, 2), centred=False)
+    A = Lines(torch.zeros(3, dtype=torch.int32), c(3), C.oshape)
+    A = A @ mr.Mix(c(2, 2), C.oshape, axis=1) @ F if across else A @ F
+    A = A @ C @ mr.Diagonal(r(*shape), shape) if scaled else A @ C
+    return [A, A.H, A.H @ A]
 
 
 def _turned(shape) -> mr.LinearOperator:

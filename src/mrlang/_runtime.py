@@ -575,7 +575,7 @@ def igrog_library(kind: str) -> ctypes.CDLL | None:
 
 
 def shots_library(kind: str) -> ctypes.CDLL | None:
-    """The lines that a shot reads of an image (runtime/shots.h)."""
+    """The lines that a shot reads of an image, on a card (runtime/shots.h)."""
     return _module("shots", kind, [ctypes.c_void_p])
 
 

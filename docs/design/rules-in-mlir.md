@@ -142,7 +142,7 @@ gap marked "?" has never been measured.
 | `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`Ends`) | 3 % of CG on Cartesian lines on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |
-| `shots.*` (the lines of a shot) | `Columns`, `Folded` for the normal at rest; none for forward and adjoint | the turns are all the compiler's since 2026-12-26 (`rigid.*` is gone); on a processor the normal of a shot too, on a card where it is the faster one | [below](#motion-by-shots) |
+| `shots.*` (the lines of a shot), on a card only | `Lined` on a processor (`lined.cuh`); on a card `Columns`, `Folded` for the normal at rest | the turns are all the compiler's since 2026-12-26 (`rigid.*` is gone), and so is everything on a processor (`shots.cpp` is gone); a card's encoding and adjoint are next | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
 ### What still runs by hand
@@ -346,7 +346,7 @@ coils are part of its last pass. What the generated way still lacks, in the orde
      the fold has short transforms, a coil's sample q is a sum over k of
      `half_c(z, k, x) S(q - k)`, with `S` the transform of the image's line, made once for all
      coils. Places of the short lines without a sample cost nothing: three quarters of them
-     for a shot of 160^3 (`Meeting`; by hand `meet` and `part` in `shots.cpp`).
+     for a shot of 160^3 (`Meeting`; by hand `shots.cpp` did so then).
 
    One normal operator with kernels of 24 under plain `mr.Sense`, acceleration 4 with partial
    Fourier, 32 coils of 16 x 216 x 248: 48 ms to 15, without the maps in full (219 MiB);
@@ -413,9 +413,46 @@ use, 32 x 432 x 496 with 12 coils on the same four cores, two alternating runs:
 | full maps | 561 to 659 ms, 106 MiB to 541 to 562, 107 | 2364 to 2825 ms, 113 MiB to 1066 to 1625, 107 |
 | kernels of 24 | 419 to 552 ms, 106 MiB to 447 to 536, 109 | 1687 to 1713 ms, 118 MiB to 1073 to 1439, 115 |
 
-By hand remain on a processor: the shears (as fast as the generated ones), small volumes
-with irregular lines or with maps as kernels, slice phases, the lines themselves (encoding and
-adjoint) and the derivatives by the pose; on a card everything, until 3 and 6 are measured.
+These tables are from when a shot's lines were read by hand where no such kernel was the
+faster one. Nothing by hand remains on a processor since 7.
+
+7. **The lines themselves.** Done on a processor. `mri.lines` says which rows of a volume's
+   k-space are acquired, with a weight for each: `out[c, l, x] = w[l] k[c, at[l], x]`.
+   `emitLined` takes it with the transforms, the maps (or their k-space kernels) and a matrix
+   across the partitions, for simultaneous slices, as one kernel: there, back, and there and
+   back (`runtime/cuda/lines/lined.cuh`). Sixteen places of the readout go through all coils
+   before the next ones, and nothing of a coil's size is held. It keeps what `shots.cpp` had
+   from bartorch's `rows.cu`: a line of the image is folded to what the residues of the
+   phase encodes need, and coils kept as kernels meet the image's spectrum at the
+   acquired phase encodes only. New are short transforms in place of matrices, and that
+   the kernels are spread over the partitions once for all places.
+
+   One shot of 432 lines, 32 x 432 x 496, 12 coils, four cores, ms, by hand to the
+   compiler's; both add the same memory (none there, 52 MiB back):
+
+   | | encoding | adjoint |
+   | --- | --- | --- |
+   | full maps, regular lines | 96 to 59 | 114 to 67 |
+   | full maps, random lines | 276 to 91 | 281 to 111 |
+   | kernels of 24, regular lines | 27 to 19 | 51 to 33 |
+   | kernels of 24, random lines | 85 to 49 | 116 to 81 |
+
+   For a normal operator this pays up to one line in eight; with more, whole transforms
+   (3) cost less (`_ShotLines._few`), and regular lines stay with 1.
+
+   At 16 x 216 x 248 they are level, and at 12 x 96 x 96 the compiler's is 0.1 to 0.2 ms a
+   shot behind (0.41 to 0.33, 0.75 to 0.57 ms). What had made it slower, in every kernel of this kind:
+   - *One lock for all plans.* Each thread transforms its short lines itself and asked
+     for the plan under one lock, thousands of times a call: with four threads a third to
+     a half of a small volume's time. A thread now keeps its last four (`planFor`,
+     `runtime/cpu/fft.cpp`).
+   - *Work arrays for every piece.* `over_threads` calls its function for an eighth of
+     a thread's share, which for a readout of 31 pieces is one piece, and each call made its
+     arrays and matrices again. `over_tiles` calls it once a thread.
+   - *Prefetches that were not there.* GCC drops a call of a function that only
+     prefetches, as one without effect. Such functions are now always inlined; `fold.cuh`,
+     `made.cuh` and `columns.cuh` had the same (8 to 25 %).
+   - *Work arrays across two cache lines*, as `std::vector` gives them (`Working`).
 
 ### Wavelets on a processor
 

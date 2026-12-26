@@ -3,8 +3,9 @@
 Ported from bartorch: the five Fourier shears of ``linop/_rigid.py``, the
 encodings with coils that stay (``tools/_motion/_shots.py``, ``ShotSense``) and
 with coils that move with the object (``rigid_encoding``), and their
-conventions.  The passes are kernels that the compiler writes (``turning``), what
-reads the lines of a shot is runtime/shots.h, which says what differs.
+conventions.  The passes are kernels that the compiler writes (``turning``), and so is
+what reads the lines of a shot on a processor (``_line_product``); on a card that is
+runtime/shots.h, which says what differs.
 """
 
 from __future__ import annotations
@@ -31,13 +32,16 @@ from ._coils import (
     _resize_centre,
     _synthesis,
     coils_of,
+    kernels_to_maps,
     read_maps,
 )
+from ._lattice import Fold
 from ._linop import (
     _DERIVED,
     FFT,
     Diagonal,
     LinearOperator,
+    Mix,
     Multiply,
     Ramp,
     _tensor_type,
@@ -45,7 +49,7 @@ from ._linop import (
 )
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
-from ._sampled import Sampled
+from ._sampled import Lines, Sampled
 from ._stream import available
 
 #: The axis of ``(x, y, z)`` each shear moves the grid along, in the order they
@@ -235,8 +239,7 @@ def _at(t):
 
 
 def _entry(device: torch.device):
-    """The module's entry for a device, and whether it works as on a card: with room
-    of its caller's."""
+    """The module's entry for a card."""
     from ._runtime import card_hint, runtime, shots_library
 
     kind = device.type
@@ -247,9 +250,7 @@ def _entry(device: torch.device):
             f"{card_hint(kind)} "
             "(in a source checkout, run tools/build_modules.py --only shots)"
         )
-    if kind == "cpu":
-        return lib.mrlang_cpu_shots, False
-    return _on_card(lib.mrlang_cuda_shots, runtime("cuda").mrlang_cuda_last_error), True
+    return _on_card(lib.mrlang_cuda_shots, runtime("cuda").mrlang_cuda_last_error)
 
 
 def _on_card(entry, last_error):
@@ -265,12 +266,45 @@ def _on_card(entry, last_error):
 
 def _call(device: torch.device, read: _Read, room: int) -> None:
     """``room``: how many complex numbers a card's kernels work in."""
-    run, on_card = _entry(device)
-    if on_card and room:
+    run = _entry(device)
+    if room:
         held = torch.empty(room, dtype=torch.complex64, device=device)
         read.room = held.data_ptr()
     if run(ctypes.byref(read)):
         raise RuntimeError("the card refused the lines of a shot")
+
+
+def _with_tables(device: torch.device) -> bool:
+    """Whether the lines of a shot are read by runtime/shots.h and its tables."""
+    return device.type == "cuda"
+
+
+def _line_product(C, scale, at, weights, across):
+    """The lines ``at`` of the maps ``C`` as one product, for its kernel
+    (runtime/cuda/lines/lined.cuh): along ``x`` they are still positions.  ``across``:
+    a matrix over the partitions in place of the transform there."""
+    F = FFT(C.oshape, axes=(1, 2) if across is None else (2,), centred=False)
+    kept = F if across is None else Mix(across, F.oshape, axis=1) @ F
+    A = Lines(at, weights, kept.oshape) @ kept @ C
+    return A if scale is None else A @ Diagonal(scale, C.ishape)
+
+
+@functools.cache
+def _product_kernel(text: str):
+    return _runtime._panel_kernel(text, None)
+
+
+def _written(A: LinearOperator, x: torch.Tensor, out: torch.Tensor) -> bool:
+    """``A x`` written to where ``out`` lies, by the kernel the compiler wrote for
+    ``A``; False where there is none."""
+    text, weights = form(A, device="cpu")
+    run = _product_kernel(text)
+    if run is None:
+        return False
+    args = []
+    for t in (x, *weights, out):
+        args += _placed(t.data_ptr(), t.shape, t.stride())
+    return bool(run(*(ctypes.c_int64(v) for v in args), instead=False))
 
 
 class _DualRamp(Ramp):
@@ -748,12 +782,40 @@ def _spectrum(k: torch.Tensor, ny: int, my: int, wide: int) -> dict:
     }
 
 
-def _shot_tables(lines, across, ny, weights, kernel=None, plain=False) -> dict:
+def _pattern(lines, grid, weights) -> torch.Tensor:
+    """The lines of a shot as a mask ``(z, y, 1)``, whose square weighs them."""
+    nz, ny, _ = grid
+    power = torch.ones(len(lines), dtype=torch.float64)
+    if weights is not None:
+        power = weights.abs().to(torch.float64) ** 2
+    seen = torch.zeros(nz * ny, dtype=torch.float64)
+    seen.index_add_(0, lines[:, 0] * ny + lines[:, 1], power)
+    return seen.sqrt().float().reshape(nz, ny, 1)
+
+
+def _uncentred(lines, across, grid, weights, plain: bool) -> tuple:
+    """The lines ``(count, 2)`` for transforms without a centre: their places in the
+    grid, a weight for each, and the matrix over the partitions, which is ``across``
+    or, for the transform there (``plain``), None."""
+    p, y = lines[:, 0], lines[:, 1]
+    nz, ny, _ = grid
+    ky = (y - ny // 2) % ny
+    turn = (ky * (ny // 2) % ny).double() / ny
+    if plain:
+        p = (p - nz // 2) % nz
+        turn = turn + (p * (nz // 2) % nz).double() / nz
+    w = torch.polar(torch.ones_like(turn), 2 * math.pi * turn)
+    if weights is not None:
+        w = w * weights
+    across = None if plain else across.to(torch.complex64).contiguous()
+    return (p * ny + ky).to(torch.int32), w.to(torch.complex64), across
+
+
+def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
     """What reading the lines ``(count, 2)``, partition and phase encode, takes.
 
     ``across`` is ``(partitions, z)``; ``weights`` ``(count)`` or None; ``kernel``
-    the frequencies along y of maps kept as kernels and the grid they are of;
-    ``plain`` where ``across`` is the transform along z."""
+    the frequencies along y of maps kept as kernels and the grid they are of."""
     partition, y = lines[:, 0], lines[:, 1]
     rows, row = torch.unique(y, return_inverse=True)
     k = rows - ny // 2
@@ -769,11 +831,6 @@ def _shot_tables(lines, across, ny, weights, kernel=None, plain=False) -> dict:
     power = torch.ones(len(lines), dtype=torch.float64)
     if weights is not None:
         power = weights.abs().to(torch.float64) ** 2
-    pattern = None
-    if plain:  # as a mask, whose square weighs the lines
-        pattern = torch.zeros(nz * ny, dtype=torch.float64)
-        pattern.index_add_(0, partition * ny + y, power)
-        pattern = pattern.sqrt().float().reshape(nz, ny, 1)
     # Rows that read the same partitions share the matrix of the normal.
     kinds: dict = {}
     kind = []
@@ -794,7 +851,6 @@ def _shot_tables(lines, across, ny, weights, kernel=None, plain=False) -> dict:
     first = _starts(row, len(k))
     near = torch.arange(ny // g) - ny // 2
     return {
-        "pattern": pattern,
         "fold": _phases(residues, pieces, g).to(torch.complex64),
         "small": (_phases(k, near, ny) / math.sqrt(ny)).to(torch.complex64),
         **{
@@ -812,6 +868,14 @@ def _shot_tables(lines, across, ny, weights, kernel=None, plain=False) -> dict:
         "g": g,
         **({} if kernel is None else _spectrum(k, ny, *kernel)),
     }
+
+
+def _moved_to(device, name: str, v):
+    if name in ("group", "pattern"):  # read by the host
+        return v
+    if isinstance(v, tuple):
+        return tuple(_moved_to(device, "", t) for t in v)
+    return v.to(device) if isinstance(v, torch.Tensor) else v
 
 
 def _kernel_along_y(maps) -> tuple[int, int] | None:
@@ -856,7 +920,9 @@ class _ShotLines(LinearOperator):
 
     def __init__(self, maps, shots, across, grid, basis, weights, still) -> None:
         self.maps, self.shots, self.across = maps, shots, across
-        self.kernels = _made_in_tiles(maps)
+        self._factor: list = []  # the maps in the shots' products, made once
+        tables = _with_tables(maps.device)
+        self.kernels = _made_in_tiles(maps) if tables else None
         self.grid, self.basis, self.weights = grid, basis, weights
         self.still = still  # the phase that moves with the object, out of the maps
         self.count = sum(s["row"].numel() for s in shots)
@@ -979,10 +1045,11 @@ class _ShotLines(LinearOperator):
         return (nz * rows + places + max(my, half)) * nx
 
     def _by_compiler(self, s: int) -> LinearOperator | None:
-        """The normal operator of shot ``s`` at rest as the kernel that the compiler
-        writes for it, where there is one: on a processor, and with maps as k-space
-        kernels where it makes them itself.  It makes no coil's image either and writes
-        over the volume it reads (docs/design/rules-in-mlir.md, "Motion by shots")."""
+        """The normal operator of shot ``s`` at rest as that of its pattern, where the
+        compiler has a kernel for it: regular lines fold (runtime/cuda/lines/fold.cuh),
+        and with many lines a transform there and back costs less than what they say
+        apart.  It makes no coil's image either and writes over the volume it reads
+        (docs/design/rules-in-mlir.md, "Motion by shots").  None: by the lines."""
         t, device = self.shots[s], self.maps.device
         # A40, three shots, 12 coils: with irregular lines 53.0 ms and 157 MiB for 74.8
         # and 262 by hand; a shot of regular ones 2.8 for 5.2.  With maps as kernels
@@ -1001,9 +1068,24 @@ class _ShotLines(LinearOperator):
                 found = _lattice.stand_in(N, device)
                 parts = found._factors()
                 inside = not kept or any(type(f) is Made for f in parts)
-                if found is not N and inside and _runtime.line_kernel(found, device):
+                few = (
+                    not card
+                    and self._few(t)
+                    and not any(type(f) is Fold for f in parts)
+                )
+                inside = inside and found is not N and not few
+                if inside and _runtime.line_kernel(found, device):
                     t["normal"] = N
         return t["normal"]
+
+    def _few(self, t: dict) -> bool:
+        """Whether a processor's normal operator goes faster by the lines that there are
+        (runtime/cuda/lines/lined.cuh) than by whole transforms (columns.cuh).  4 cores,
+        32 x 432 x 496, 12 coils, random lines, one in 32, 8, 4, ms: maps 211, 245, 339
+        for 303, 318, 336; k-space kernels 246, 377, 442 for 464, 440, 309, on a
+        busier machine."""
+        nz, ny, _ = self.grid
+        return 8 * t["row"].numel() <= nz * ny
 
     def _through(self, s: int, way: int, image, lines=None) -> None:
         """The coils and the transform onto the lines of shot ``s``, or back."""
@@ -1015,6 +1097,22 @@ class _ShotLines(LinearOperator):
             if made.data_ptr() != image.data_ptr():
                 image.copy_(made)
             if self.still is not None:
+                image.mul_(self.still)
+            return
+        if not _with_tables(image.device):
+            if way != SPREAD and self.still is not None:
+                image.mul_(self.still.conj())
+            A = self._products(s)[way]
+            if way == READ:
+                _written(A, image, lines) or self._plainly(s, image, lines)
+            elif way == SPREAD:
+                _written(A, lines, image) or self._plainly(s, None, lines, image)
+            elif not _written(A, image, image):
+                lines = self.maps.shape[0], t["row"].numel(), self.grid[2]
+                held = image.new_empty(lines)
+                self._plainly(s, image, held)
+                self._plainly(s, None, held, image)
+            if way != READ and self.still is not None:
                 image.mul_(self.still)
             return
         if lines is not None:
@@ -1067,6 +1165,50 @@ class _ShotLines(LinearOperator):
                 lines.copy_(packed)
         if way != READ and self.still is not None:
             image.mul_(self.still)
+
+    def _products(self, s: int) -> tuple[LinearOperator, ...]:
+        """Shot ``s``, its adjoint and both (READ, SPREAD, NORMAL) as products that the
+        compiler has kernels for."""
+        t = self.shots[s]
+        if "products" not in t:
+            if not self._factor:
+                C = coils_of(self.maps, self.grid)
+                kept = isinstance(self.maps, KernelMaps)
+                self._factor.append((Made(C), C.scale) if kept else (C, None))
+            A = _line_product(*self._factor[0], *t["uncentred"])
+            t["products"] = A, A.H, A.H @ A
+        return t["products"]
+
+    def _plainly(self, s: int, image, lines, out=None) -> None:
+        """The lines of an image, or with ``out`` the image of lines, step by step,
+        where there is no kernel: a coil's image at a time."""
+        at, w, across = self.shots[s]["uncentred"]
+        nz, ny, nx = self.grid
+        if out is not None:
+            out.zero_()
+        for c in range(self.maps.shape[0]):
+            m = self.maps
+            if isinstance(m, KernelMaps):
+                given = self.grid, None, m.oversampling, m.scale
+                sees = kernels_to_maps(m.kernels[c : c + 1], *given)[0]
+            else:
+                sees = m[c]
+            if out is None:
+                k = torch.fft.fft(sees * image, dim=1, norm="ortho")
+                if across is None:
+                    k = torch.fft.fft(k, dim=0, norm="ortho")
+                else:
+                    k = torch.tensordot(across, k, 1)
+                lines[c] = w[:, None] * k.reshape(-1, nx)[at.long()]
+                continue
+            k = lines.new_zeros((nz if across is None else len(across)) * ny, nx)
+            k.index_add_(0, at.long(), w.conj()[:, None] * lines[c])
+            k = k.view(-1, ny, nx)
+            if across is None:
+                k = torch.fft.ifft(k, dim=0, norm="ortho")
+            else:
+                k = torch.tensordot(across.mH, k, 1)
+            out += sees.conj() * torch.fft.ifft(k, dim=1, norm="ortho")
 
     # -- all of them ------------------------------------------------------------------
 
@@ -1530,23 +1672,18 @@ class ShotSense:
             return
         parts = [None] * self.shots if weights is None else None
         parts = parts or weights.split([len(p) for p in shots])
-        tables = [
-            {
-                k: (
-                    tuple(t.to(device) for t in v)
-                    if isinstance(v, tuple)
-                    else (
-                        v.to(device)
-                        if isinstance(v, torch.Tensor) and k not in ("group", "pattern")
-                        else v
-                    )
-                )
-                for k, v in _shot_tables(
-                    p, across, ny, w, _kernel_along_y(maps), slice_phase is None
-                ).items()
+        plain = slice_phase is None
+        tables = []
+        for p, w in zip(shots, parts, strict=True):
+            t = {
+                "row": p[:, 1],
+                "pattern": _pattern(p, self.grid, w) if plain else None,
             }
-            for p, w in zip(shots, parts, strict=True)
-        ]
+            if _with_tables(device):
+                t |= _shot_tables(p, across, ny, w, _kernel_along_y(maps))
+            else:
+                t["uncentred"] = _uncentred(p, across, self.grid, w, plain)
+            tables.append({k: _moved_to(device, k, v) for k, v in t.items()})
         self._still = _ShotLines(
             self.maps,
             tables,

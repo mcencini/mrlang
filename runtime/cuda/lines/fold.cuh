@@ -29,6 +29,8 @@
 #include "lines.cuh"
 
 #ifndef __CUDACC__
+#include <atomic>
+#include <new>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -818,12 +820,50 @@ int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 inline const void* line_of(const Maps& m, size_t c, size_t g) { return m.w + c * m.apart + g; }
 inline const void* line_of(const PairMaps& m, size_t c, size_t g) { return m.w + c * m.apart + 2 * g; }
 
-inline void ask_for(const void* from, size_t bytes)
+/* Written into its caller at once: a function that only asks has no effect that GCC
+ * knows of, and it drops the calls. */
+__attribute__((always_inline)) inline void ask_for(const void* from, size_t bytes)
 {
 	const uintptr_t end = (uintptr_t)from + bytes;
 
 	for (uintptr_t at = (uintptr_t)from / 64 * 64; at < end; at += 64)
 		__builtin_prefetch((const void*)at, 0, 3);
+}
+
+/* An array that a thread works in, from the border of a cache line on.  A register as wide
+ * as a line would else be read from two of them, every time. */
+template <class T>
+struct AtBorder {
+
+	typedef T value_type;
+
+	AtBorder(void) = default;
+	template <class U>
+	AtBorder(const AtBorder<U>&) {}
+
+	T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+	void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
+
+	bool operator==(const AtBorder&) const { return true; }
+	bool operator!=(const AtBorder&) const { return false; }
+};
+
+template <class T>
+using Working = std::vector<T, AtBorder<T>>;
+
+/* Tiles of a volume, shared out one by one: `f` runs once on a thread, makes what it works
+ * in, and asks for the next tile until there is none.  `over_threads` calls its function
+ * for every eighth of a share, and with the few tiles of a readout that is every tile. */
+template <class F>
+void over_tiles(size_t tiles, F f)
+{
+	std::atomic<size_t> taken(0);
+
+	over_threads(std::min(tiles, (size_t)mrlang_max_threads()), [&](size_t begin, size_t end) {
+
+		if (begin < end)
+			f([&](size_t& tile) { return (tile = taken.fetch_add(1, std::memory_order_relaxed)) < tiles; });
+	}, true);
 }
 
 /* An entry by its two numbers: copied as a whole, clang takes it for one of
@@ -1234,7 +1274,7 @@ int fold_planes(const Folded& f, size_t places, const Map& map)
 
 	over_threads(places, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> room(2 * plane + (f.second.many + 1) * falls.each);
+		Working<cplx> room(2 * plane + (f.second.many + 1) * falls.each);
 
 		for (size_t at = begin; at < end; at++) {
 
