@@ -84,13 +84,16 @@ using Host = int (*)(void *context, int32_t step, int32_t in, int32_t out);
 
 /// What the kernel that applies a normal operator may do in its last store,
 /// to spare the pass behind it (runtime/cuda/lines/lines.cuh, the same
-/// struct): q = K p + lam p and the parts of <p, q>.
+/// struct): q = K p + lam p and the parts of <p, q>.  With `b` instead
+/// p = of_p p + of_answer K p + of_b b, and q nowhere.
 struct Ends {
   const void *p;
   double *parts;
   double lam;
   int64_t size;
   int32_t count, done;
+  const void *b;
+  double of_p, of_answer, of_b;
 };
 
 struct Program {

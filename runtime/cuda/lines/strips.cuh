@@ -224,6 +224,15 @@ MRLANG_DEVICE void strip_block(const Columned& f, const Piece& p, const Map& map
 			for (unsigned r = 0; r < R; r++) {
 
 				held[i][r] = cscale(held[i][r], scale);
+
+				if (nullptr != f.down.b) {
+
+					const size_t g = r * f.between[0] + j * rows + from + c;
+
+					f.down(g, f.down.z[g], held[i][r]);
+					continue;
+				}
+
 				cplx* const to = f.dst + r * f.between[1] + j * rows + from + c;
 
 				*to = p.adds ? cadd(*to, held[i][r]) : held[i][r];
@@ -390,10 +399,12 @@ inline Strung strips_maps(const Columned& f, const Piece& p, const Strip& s, con
 
 /* 0: done; 1: not for this, and nothing was written; 4: a launch was refused.  `middle`: the
  * second axis there and back with the weights between, of a volume of `f.n` for each of so
- * many coils. */
+ * many coils.  A solver's step goes into the last store where all coils are one group: the
+ * image of a piece is read before it is written over, and never again. */
 template <bool Many, class Map, class Middle>
-int columned_strips(const Columned& f, const Map& map, Length z, const Middle& middle)
+int columned_strips(const Columned& whole, const Map& map, Length z, const Middle& middle)
 {
+	Columned f = whole;
 	const size_t rank = f.rank ? f.rank : 1, nx = f.n[2];
 	const size_t places = piece_places(nx, f.coils);
 	size_t some = std::max<size_t>(1, std::min(f.coils, nx / places));
@@ -413,6 +424,11 @@ int columned_strips(const Columned& f, const Map& map, Length z, const Middle& m
 	if (nullptr == work)
 		return 1;
 
+	const size_t volume = f.n[0] * f.n[1] * nx;
+	Ends* const ends = ((some < f.coils) || f.adds || ((1 < rank) && (f.between[0] != volume))) ? nullptr : descent_for(f.src, rank * volume);
+
+	f.down = descent_of(ends);
+
 	for (size_t x = 0; x < nx; x += places)
 		for (size_t coil = 0; coil < f.coils; coil += some) {
 
@@ -426,8 +442,11 @@ int columned_strips(const Columned& f, const Map& map, Length z, const Middle& m
 
 			if (!strips_pass<true, Many>(f, p, maps, z, s) || !middle(g, work, p.coils) ||
 					!strips_pass<false, Many>(f, p, maps, z, s))
-				return 4;
+				return ((nullptr != ends) && (0 < x)) ? MRLANG_HALFWAY : 4;
 		}
+
+	if (nullptr != ends)
+		ends->done = 1;
 
 	return 0;
 }

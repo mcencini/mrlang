@@ -34,6 +34,7 @@ struct Series {
 	const cplx* turned;	/* its entries where they are complex; else they are `weights` */
 	size_t entry;		/* from an entry of the matrix to the next */
 	size_t between_ranks[2];	/* from a coefficient to the next, in and out */
+	Descent down;		/* a solver's step in the last store, or none */
 };
 
 /* What the lines of an image are weighted with: `W` is the type of a matrix's entries, void
@@ -249,6 +250,12 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 		MRLANG_UNROLL
 		for (unsigned r = 0; r < R; r++) {
 
+			if (nullptr != f.down.b) {
+
+				f.down(r * f.between_ranks[0] + at + j * nx + c, in[i][r], sum[i][r]);
+				continue;
+			}
+
 			cplx* const to = f.dst + r * f.between_ranks[1] + at + j * nx + c;
 
 			*to = f.adds ? cadd(*to, sum[i][r]) : sum[i][r];
@@ -349,7 +356,19 @@ int series(const Series& f, const Map& map)
 	if ((0 == s.T) || (nullptr == twiddles(l.P)) || (f.n[0] > 65535))
 		return 1;
 
-	return series_pass<W>(f, map, l, s) ? 0 : 4;
+	const size_t image = f.n[0] * f.n[1] * f.n[2];
+	Ends* const ends = (f.adds || ((1 < f.rank) && (f.between_ranks[0] != image))) ? nullptr : descent_for(f.src, f.rank * image);
+	Series g = f;
+
+	g.down = descent_of(ends);
+
+	if (!series_pass<W>(g, map, l, s))
+		return 4;
+
+	if (nullptr != ends)
+		ends->done = 1;
+
+	return 0;
 }
 
 #endif

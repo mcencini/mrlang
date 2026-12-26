@@ -48,6 +48,7 @@ enum Answer : int {
   LENGTH = 1,  // a length, or a number of coefficients, it was not compiled for
   ROOM = 2,    // no memory for its scratch volumes
   REFUSED = 4, // the card did not take a launch
+  HALFWAY = 5, // nor this one, with a part of the image written over: an error
 };
 
 /// Another kernel has to run.

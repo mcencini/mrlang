@@ -164,7 +164,12 @@ inline bool spends(void) { return 0 != spending(); }
  * pass over p and q (runtime/common/passes.h, `Curvature`; the same struct
  * is in runtime/solvers.h).  `parts` are doubles on the card, cleared, that
  * add up to the sum; `size` the entries of p.  The kernel says in `done`
- * that it did. */
+ * that it did.
+ *
+ * Or, with `b`, a step of the image instead: of_p p + of_answer answer + of_b b,
+ * written over p, and the answer nowhere (a gradient step, `Descend` in
+ * passes.h).  Only a kernel that asks `descent_for` knows of it; the others
+ * leave `done` as it is. */
 struct Ends {
 
 	const cplx* p;
@@ -173,6 +178,8 @@ struct Ends {
 	int64_t size;
 	int32_t count;
 	int32_t done;
+	const cplx* b;
+	double of_p, of_answer, of_b;
 };
 
 inline Ends*& asked(void)
@@ -191,9 +198,53 @@ inline Ends* ends_for(size_t size)
 	Ends* ends = asked();
 
 	asked() = nullptr;
-	return ((nullptr != ends) && ((size_t)ends->size == size)) ? ends : nullptr;
+	return ((nullptr != ends) && (nullptr == ends->b) && ((size_t)ends->size == size)) ? ends : nullptr;
 #endif
 }
+
+/* The step asked of a kernel, by its last store; `b` null: none. */
+struct Descent {
+
+	cplx* z;
+	const cplx* b;
+	float of_z, of_answer, of_b;
+
+	/* z at g, which is `old`, as the answer there is v */
+	MRLANG_DEVICE void operator()(size_t g, cplx old, cplx v) const
+	{
+		z[g] = cadd(cscale(old, of_z), cadd(cscale(v, of_answer), cscale(b[g], of_b)));
+	}
+
+	/* The same from a pointer to the entry of z, for a copy that writes it (turned.cuh). */
+	MRLANG_DEVICE void store(cplx* to, cplx v) const { (*this)((size_t)(to - z), *to, v); }
+};
+
+/* What was asked of a kernel that takes the image `src`, in one piece of `size` entries. */
+inline Ends* descent_for(const cplx* src, size_t size)
+{
+#ifdef MRLANG_LINES_LIBRARY
+	(void)src;
+	(void)size;
+	return nullptr;
+#else
+	Ends* ends = asked();
+
+	asked() = nullptr;
+	return ((nullptr != ends) && (nullptr != ends->b) && (ends->p == src) && ((size_t)ends->size == size)) ? ends : nullptr;
+#endif
+}
+
+inline Descent descent_of(const Ends* ends)
+{
+	if (nullptr == ends)
+		return Descent{ nullptr, nullptr, 0.f, 0.f, 0.f };
+
+	return Descent{ const_cast<cplx*>(ends->p), ends->b, (float)ends->of_p, (float)ends->of_answer, (float)ends->of_b };
+}
+
+/* The answer of a kernel that stopped with a part of the image written over: nothing can
+ * stand in for it then (runtime/common/lines.h). */
+#define MRLANG_HALFWAY 5
 
 /* The same as the last pass is handed it: nothing before the last coil,
  * whose store is the one that sees the finished answer. */

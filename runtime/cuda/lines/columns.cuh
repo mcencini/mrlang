@@ -34,6 +34,7 @@ struct Columned {
 	size_t between[2];	/* from a coefficient to the next: of src, of dst */
 	bool adds;
 	const float* scale;	/* a real image that all maps are multiplied by, or none */
+	Descent down;		/* a solver's step in the last store, or none */
 };
 
 #if !defined(__CUDACC__) && defined(MRLANG_LINES_LIBRARY)
@@ -636,22 +637,26 @@ inline PackedMaps maps_at(const PackedMaps&, void* w) { return PackedMaps{ (cons
 /* The product a few places at a time: brought in front of their planes, taken through the
  * card's cache (plane.cuh), and brought back.  Read where they lie, across memory, they
  * took 31 ms and more for the 19 of the passes below (A40, 8 coils, 256^3).  Never more memory
- * than those passes hold, but for a few places.  false: not for this, and nothing
- * was written.
+ * than those passes hold, but for a few places.  1: not for this, and nothing
+ * was written; 4: a launch was refused, or MRLANG_HALFWAY.
  *
  * `Few`: how the maps of these places are kept.  Turning them is most of what is moved,
  * so entries of 8 bytes may be packed into 4 on the way: 2.2e-4 of the product, and an A40
  * takes 15.8 ms for 18.3 (8 coils, 256^3) and 5.7 for 7.0 (192^3).  Only a solver with a
- * prior asks for that (_layout.rounded). */
+ * prior asks for that (_layout.rounded).
+ *
+ * A solver's step goes into the way back, which writes the image then: the places are
+ * problems of their own, and none is read again but by the last ones, whose answers to
+ * those are left out. */
 template <class Few, class As, class Map>
-bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
+int columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 {
 	const size_t flat = f.n[0] * f.n[1], nx = f.n[2];
 	const mrlang::planes::Slices all{ f.n[0], f.n[1], z.P, y.P, 1, nx };
 	const auto way = mrlang::planes::best(all, processors(), [](size_t room) { return (int)(mrlang::planes::ROOM / room); });
 
 	if (!way || !planes_wanted() || !launches_together() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
-		return false;
+		return 1;
 
 	const size_t each = f.coils * Few::bytes + 2 * sizeof(cplx);
 	const size_t size = mrlang::planes::ahead(nx, way.slices, each);
@@ -659,7 +664,7 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	cplx* const src = (cplx*)scratch(1, size * each * flat);
 
 	if (nullptr == src)
-		return false;
+		return 1;
 
 	cplx* const dst = src + size * flat;
 	auto* const maps = (decltype(entries_of(Few())))(dst + size * flat);
@@ -668,6 +673,9 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	const int64_t shape[4] = { (int64_t)f.coils, (int64_t)size, (int64_t)f.n[0], (int64_t)f.n[1] };
 	const int64_t one[4] = { 1, shape[1], shape[2], shape[3] };
 	const int64_t into[4] = { (int64_t)(size * flat), (int64_t)flat, (int64_t)f.n[1], 1 };
+	Ends* const ends = descent_for(f.src, flat * nx);
+	const Descent down = descent_of(ends);
+	const auto refused = [&](size_t start) { return ((nullptr != ends) && (0 < start)) ? MRLANG_HALFWAY : 4; };
 
 	for (size_t start = 0; start < nx; start += size) {
 
@@ -675,18 +683,31 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 
 		if (!mrlang_turned::turned(entries_of(map) + x, from, maps, into, shape, stream(), As())
 				|| !mrlang_turned::turned(f.src + x, from, src, into, one, stream()))
-			return false;
+			return refused(start);
 
 		const Ahead<Few> m{ { src, dst, f.weights, maps_at(Few(), maps), 0, 1.f / ((float)z.P * (float)y.P) }, (unsigned)size, flat };
 
 		if (!pass_planes_cached(m, m, f.n[0], f.n[1], z, y, 0, 1, size, f.coils, stream()))
-			return false;
+			return refused(start);
 
-		if (!mrlang_turned::turned(dst, into, f.dst + x, from, one, stream()))
-			return false;
+		if (nullptr != ends) {
+
+			const size_t known = start - x;
+			const int64_t fresh[4] = { 1, (int64_t)(size - known), one[2], one[3] };
+
+			if (!mrlang_turned::turned(dst + known * flat, into, down.z + start, from, fresh, stream(), mrlang_turned::Same(), down))
+				return refused(start);
+
+		} else if (!mrlang_turned::turned(dst, into, f.dst + x, from, one, stream())) {
+
+			return 4;
+		}
 	}
 
-	return true;
+	if (nullptr != ends)
+		ends->done = 1;
+
+	return 0;
 }
 
 #endif
@@ -766,8 +787,10 @@ int columned(const Columned& f, const Map& map)
 		using Few = std::conditional_t<pack, PackedMaps, Map>;
 		using As = std::conditional_t<pack, Packing, mrlang_turned::Same>;
 
-		if (columned_ahead<Few, As>(f, map, z, y))
-			return 0;
+		const int done = columned_ahead<Few, As>(f, map, z, y);
+
+		if ((0 == done) || (MRLANG_HALFWAY == done))
+			return done;
 	}
 
 #endif

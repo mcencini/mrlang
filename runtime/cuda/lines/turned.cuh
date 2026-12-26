@@ -26,9 +26,13 @@ constexpr int SQUARE = 32, THREADS = 256;
 struct Same {
   template <class T> __device__ T operator()(T v) const { return v; }
 };
+/// Where an entry is written; `turned` takes one of these to do more there.
+struct There {
+  template <class U> __device__ void store(U *to, U v) const { *to = v; }
+};
 
-template <class T, class U, class As>
-__global__ void turned_kernel(const T *in, U *out, Turned t, As as) {
+template <class T, class U, class As, class Into>
+__global__ void turned_kernel(const T *in, U *out, Turned t, As as, Into onto) {
   // A value more a row: the threads of a warp read down it, each at a bank of its own.
   __shared__ U square[SQUARE * (SQUARE + 1)];
   const int64_t a0 = int64_t(blockIdx.x) * SQUARE, b0 = int64_t(blockIdx.y) * SQUARE;
@@ -44,20 +48,22 @@ __global__ void turned_kernel(const T *in, U *out, Turned t, As as) {
   for (int k = threadIdx.x; k < SQUARE * SQUARE; k += blockDim.x) {
     const int i = k / SQUARE, j = k % SQUARE;
     if (a0 + i < t.na && b0 + j < t.nb)
-      out[i * t.a + j] = square[j * (SQUARE + 1) + i];
+      onto.store(out + i * t.a + j, square[j * (SQUARE + 1) + i]);
   }
 }
 
 /// out = in, arrays of four axes; false, and nothing done, where the fastest axis is the
-/// same in both, or not in one piece.  `as` makes an entry of `out` of one of `in`.
-template <class T, class U, class As = Same>
+/// same in both, or not in one piece.  `as` makes an entry of `out` of one of `in`, and
+/// `onto` writes it.
+template <class T, class U, class As = Same, class Into = There>
 bool turned(const T *in, const int64_t *from, U *out, const int64_t *into, const int64_t *shape,
-            cudaStream_t stream, As as = As()) {
+            cudaStream_t stream, As as = As(), Into onto = Into()) {
   int a = -1, b = -1, rest[4], many = 0;
-  for (int k = 0; k < 4; ++k) {
-    a = shape[k] > 1 && from[k] == 1 ? k : a;
-    b = shape[k] > 1 && into[k] == 1 ? k : b;
-  }
+  for (const int64_t least : {1, 2}) // an axis of one entry only where there is no other
+    for (int k = 0; k < 4; ++k) {
+      a = shape[k] >= least && from[k] == 1 ? k : a;
+      b = shape[k] >= least && into[k] == 1 ? k : b;
+    }
   if (a < 0 || b < 0 || a == b)
     return false;
   for (int k = 0; k < 4; ++k)
@@ -71,7 +77,7 @@ bool turned(const T *in, const int64_t *from, U *out, const int64_t *into, const
     return false;
   const dim3 grid(unsigned((t.na + SQUARE - 1) / SQUARE), unsigned((t.nb + SQUARE - 1) / SQUARE),
                   unsigned(t.nc * t.nd));
-  turned_kernel<T, U, As><<<grid, THREADS, 0, stream>>>(in, out, t, as);
+  turned_kernel<T, U, As, Into><<<grid, THREADS, 0, stream>>>(in, out, t, as, onto);
   return true;
 }
 
