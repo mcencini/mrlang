@@ -172,7 +172,7 @@ def test_a_large_real_function_is_kept_in_half_precision(card):
     A = card(mr.NUFFT(_samples(n), n, psf_tolerance=1e-5))  # as asked
     assert A._narrow(many) is None
     A = card(mr.NUFFT(_samples(n), n, storage=torch.float32))
-    assert A._narrow(many) is torch.float32
+    assert A._narrow(many) is None and A._unrounded
 
 
 def test_the_default_follows_the_budget(card):
