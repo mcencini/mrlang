@@ -37,6 +37,25 @@ def test_bytes_a_voxel_are_those_of_the_passes():
     assert traffic.moved(launches, 3) == (56.0, 12.0)
 
 
+@pytest.mark.skipif(
+    not card_on_host.COUNTING or not OPT.exists(), reason="needs clang and mrlang-opt"
+)
+@pytest.mark.parametrize("size, twice", [(192, 0), (256, 1 / 8)])
+def test_slices_in_the_cache_read_their_maps_once(size, twice):
+    """Or again in the rows that shared memory has no room for (planes.h)."""
+    import limits
+    import traffic
+
+    coils, n = 2, 16
+    with traffic.cost_cases.there():
+        op = limits.lines_of_a_volume((32, n, n), coils)
+    slow, cached = traffic.moved(
+        traffic.kernel_counts(op, (size / n) ** 2, planes=True)
+    )
+    assert slow == pytest.approx(8 * coils * (2 + twice) + 8)
+    assert cached > 0
+
+
 def test_calls_that_move_more_than_one_would_are_faults():
     import traffic
 
