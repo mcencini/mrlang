@@ -398,15 +398,19 @@ struct Cuda : Passes<Cuda> {
   template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
     return false;
   }
-  /// FISTA's gradient step: in the last store of the operator's kernel, over the image,
-  /// where it can, else as the pass behind it.  Of the 40 bytes an entry that the store
-  /// and the pass move, 24 are left at most.
-  bool through(const Program &A, int32_t x, Descend pass, const cx *Descend::*, int64_t n) {
-    void *const made = A.buffers[FISTA_G];
-    const double step = pass.step;
-    const int did = A.buffers[x] == pass.z ? stepped(A, x, made, pass.b, 1, -step, step, n) : NOT;
+  /// A gradient step x + s A x + t b written over x: in the last store of the operator's
+  /// kernel where it can, else as the pass behind it.  Of the 40 bytes an entry that the
+  /// store and the pass move, 24 are left at most.
+  bool through(const Program &A, int32_t x, Fused<2> pass, const cx *Fused<2>::*, int64_t n) {
+    const void *const here = A.buffers[x];
+    const int k = pass.rest.in[0] == here ? 0 : 1;
+    if (pass.out != here || pass.rest.in[k] != here)
+      return false;
+    const auto &by = pass.rest;
+    void *const made = const_cast<cx *>(pass.made);
+    const int did = stepped(A, x, made, by.in[1 - k], by.c[k], pass.c, by.c[1 - k], n);
     if (did == PRODUCT)
-      descend(pass.z, made, const_cast<cx *>(pass.b), step, n);
+      run(pass, n, {}, {}, false);
     return did != NOT;
   }
   /// x = of_x x + of_made A x + of_b b by one kernel.  PRODUCT: it left the answer in
