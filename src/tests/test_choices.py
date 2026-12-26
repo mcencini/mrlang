@@ -507,6 +507,15 @@ def test_slices_in_the_cards_cache_as_timed():
         assert min(took, key=took.get) == "lines"
 
 
+def test_thin_slices_go_by_passes():
+    """Blocks with few points between two waits mostly wait.  A40, 256 places of the
+    readout of 40 x 256, 8 coils: 6.13 ms in the cache and 3.15 by passes."""
+    processors = int(_choices.MACHINES["NVIDIA A40"].processors)
+    for n0, planes in ((40, False), (56, False), (64, True), (128, True)):
+        some = _counts.lines(cartesian(8, 256, n0, 256, over=2), processors)
+        assert any(p.meanwhile for p in some) == planes
+
+
 def test_readouts_turned_in_front_of_their_planes_are_counted():
     """runtime/cuda/lines/columns.cuh, `columned_ahead`: image and maps are read and
     written once more each, and no coil's volume is moved at all."""
