@@ -263,6 +263,39 @@ def test_adjoint_writes_the_exact_sum(lib, modes, sigma, tolerance, error):
     assert off(image - there, (maps.conj() * exact).sum(0)) < error
 
 
+@pytest.mark.parametrize("modes", [(16, 12, 24), (12, 9, 14), (22, 9, 28)], ids=str)
+def test_passes_along_the_axes_are_the_transform_with_callbacks(lib, modes):
+    """runtime/cuda/nufft_lines.cuh, in place in a grid that holds anything."""
+    rng = np.random.default_rng(4)
+    plan, voxels = Plan(modes, positions(rng, 3)), math.prod(modes)
+    image, maps = noise(rng, voxels), noise(rng, 1, voxels)
+    for some in (maps, None):
+        how = plan.around(image, some, items=1, batch=1, scale=0.5)
+        grid, want = noise(rng, plan.grid), noise(rng, plan.grid)
+        lib.fine_load(ctypes.byref(how), ctypes.c_void_p(pointer(want)))
+        want = plan.fft(want, -1).ravel()
+        assert lib.fine_lines(ctypes.byref(how), ctypes.c_void_p(pointer(grid)), 1)
+        assert off(grid, want) < 1e-6
+        for add in (0, 1):
+            grid, got, want = noise(rng, plan.grid), image.copy(), image.copy()
+            how = plan.around(want, some, items=1, batch=1, scale=0.5, add=add)
+            back = plan.fft(grid, 1).ravel().copy()
+            lib.fine_store(ctypes.byref(how), ctypes.c_void_p(pointer(back)))
+            how = plan.around(got, some, items=1, batch=1, scale=0.5, add=add)
+            assert lib.fine_lines(ctypes.byref(how), ctypes.c_void_p(pointer(grid)), 0)
+            assert off(got, want) < 1e-6
+
+
+def test_a_grid_the_passes_do_not_take_is_left_to_cufft(lib):
+    rng = np.random.default_rng(5)
+    for modes in ((18, 13), (12, 9, 26)):  # a plane, and an edge of 34 = 2 x 17
+        plan = Plan(modes, positions(rng, len(modes)))
+        how = plan.around(noise(rng, math.prod(modes)), None, items=1, batch=1)
+        grid = np.zeros(plan.grid, np.complex64)
+        at = ctypes.c_void_p(pointer(grid))
+        assert not lib.fine_lines(ctypes.byref(how), at, 1)
+
+
 def test_the_kernel_in_the_repository_is_the_tools():
     sys.path.insert(0, str(TOOLS))
     import nufft_kernel
