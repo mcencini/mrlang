@@ -79,6 +79,22 @@ def test_the_passes_of_a_line_kernel():
     assert [p.calls for p in large] == [1, 4, 4, 4, 1]
 
 
+def test_a_volume_on_its_own_grid_takes_three_passes():
+    """The second axis goes with the two others (cube.cuh), on a card alone: as much
+    arithmetic, and the volume between the passes twice less."""
+    coils = 2
+    five = _counts.lines(cartesian(coils, 160, 192, 160))
+    three = _counts.lines(cartesian(coils, 160, 192, 160), 84)
+    assert [p.calls for p in three] == [coils] * 3
+    assert sum(p.work for p in three) == pytest.approx(sum(p.work for p in five))
+    v = coils * 160 * 192 * 160
+    left = sum(p.moved for p in five) - sum(p.moved for p in three)
+    assert left == 2 * 16 * v
+    # No such factors, and zero-filled.
+    assert len(_counts.lines(cartesian(coils, 160, 144, 160), 84)) == 5
+    assert len(_counts.lines(zero_filled(coils, 160, 192, 160), 84)) == 5
+
+
 def test_a_pattern_folded_whole_counts_the_same_in_a_solver(monkeypatch):
     """There the maps lie with the places in front, in a class of their own, and no
     transform is left to count instead: a card's solve stopped with an error."""

@@ -290,6 +290,38 @@ __global__ void k_gather(Points p, const cx *weights, const cx *grid,
   samples[j] = sum;
 }
 
+// --- which points of the grid they touch --------------------------------------
+
+// A bit for every four neighbours along x, as `Touched` (nufft_lines.cuh) reads them.
+template <int w> __global__ void k_touch(Points p, unsigned *bits) {
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= p.count)
+    return;
+  const int j = read(p.order + i), row = (p.fine[0] + 127) / 128;
+  int start[3], units[w], count = 0;
+  for (int d = 0; d < 3; ++d) {
+    start[d] = (int)ceilf(placed(radians(p, j, d), p.fine[d]) - w * 0.5f);
+    start[d] += start[d] < 0 ? p.fine[d] : 0;
+  }
+  for (int x = 0; x < w; ++x) {
+    const int at = start[0] + x - (start[0] + x >= p.fine[0] ? p.fine[0] : 0);
+    if (count == 0 || units[count - 1] != at / 4)
+      units[count++] = at / 4;
+  }
+  for (int z = 0; z < w; ++z) {
+    const int iz = start[2] + z - (start[2] + z >= p.fine[2] ? p.fine[2] : 0);
+    for (int y = 0; y < w; ++y) {
+      const int iy = start[1] + y - (start[1] + y >= p.fine[1] ? p.fine[1] : 0);
+      unsigned *line = bits + (iz * p.fine[1] + iy) * row;
+      for (int x = 0; x < count; ++x) {
+        const unsigned bit = 1u << units[x] % 32;
+        if (!(line[units[x] / 32] & bit)) // most are there from a neighbour
+          atomicOr(line + units[x] / 32, bit);
+      }
+    }
+  }
+}
+
 // --- how they are started ----------------------------------------------------
 
 inline size_t shared_bytes(const Points &p) {
@@ -358,6 +390,15 @@ inline bool gather(const Points &p, const cx *weights, const cx *grid,
   });
 }
 
+// The bits of a volume's grid, from zeros.
+inline bool touch(const Points &p, unsigned *bits, cudaStream_t s) {
+  if (p.count == 0)
+    return true;
+  return by_width<3>(p.width, [&](auto, auto w) {
+    k_touch<w()><<<(unsigned)((p.count + kThreads - 1) / kThreads), kThreads, 0, s>>>(p, bits);
+  });
+}
+
 } // namespace mrlang_points
 
 #ifdef MRLANG_CARD_ON_HOST
@@ -365,6 +406,7 @@ inline bool gather(const Points &p, const cx *weights, const cx *grid,
 // place of cuFFT's callbacks.
 #include "nufft_fine.cuh"
 #include "nufft_lines.cuh"
+#include "nufft_trips.cuh"
 
 extern "C" int points_spread(const mrlang_points::Points *p, const float2 *weights,
                              const float2 *samples, float2 *grid, int transforms) {
@@ -374,6 +416,10 @@ extern "C" int points_spread(const mrlang_points::Points *p, const float2 *weigh
 extern "C" int points_gather(const mrlang_points::Points *p, const float2 *weights,
                              const float2 *grid, float2 *samples, int add, int transforms) {
   return mrlang_points::gather(*p, weights, grid, samples, add, transforms, nullptr);
+}
+
+extern "C" int points_touch(const mrlang_points::Points *p, unsigned *bits) {
+  return mrlang_points::touch(*p, bits, nullptr);
 }
 
 extern "C" void fine_load(const mrlang_fine::Fine *a, float2 *grid) {
@@ -387,11 +433,18 @@ extern "C" void fine_store(const mrlang_fine::Fine *a, const float2 *grid) {
 }
 
 // One coil's transform by passes along the axes, or 0 where cuFFT has to do it.
-extern "C" int fine_lines(const mrlang_fine::Fine *a, float2 *grid, int forward) {
+extern "C" int fine_lines(const mrlang_fine::Fine *a, float2 *grid, int forward,
+                          const unsigned *touched) {
   const int64_t modes[3] = {a->modes[0], a->modes[1], a->modes[2]};
   if (!mrlang_fine::by_lines(a->fine[2] > 1 ? 3 : 2, a->fine, modes, 0))
     return 0;
-  mrlang_fine::lines(*a, grid, forward != 0, 0, nullptr);
+  mrlang_fine::lines(*a, grid, forward != 0, 0, nullptr, touched);
   return 1;
+}
+
+// The same in two trips over the grid, or 0 where it takes three.
+extern "C" int fine_trips(const mrlang_fine::Fine *a, float2 *grid, int forward,
+                          const unsigned *touched) {
+  return mrlang_fine::trips(*a, grid, forward != 0, 0, nullptr, touched);
 }
 #endif

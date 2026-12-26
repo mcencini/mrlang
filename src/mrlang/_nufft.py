@@ -64,7 +64,18 @@ class _Transform(ctypes.Structure):
         ("scale", ctypes.c_float),
         ("room", ctypes.c_void_p),
         ("stream", ctypes.c_void_p),
+        ("touched", ctypes.c_void_p),
+        ("known", ctypes.c_int),
     ]
+
+
+#: The samples of the last transforms of each stream of each card, the newest last.  The
+#: second of the same samples in a row, another coil's or the way back, finds out which
+#: parts of the fine grid they touch, and those after it are told.
+_LAST: dict[tuple[int, int], list[weakref.ref]] = {}
+#: So many samples are remembered at a time, such as the images of a series that a fit
+#: goes through again and again: each takes 1/256 of a fine grid (0.4 MiB at 192^3).
+REMEMBERED = 64
 
 
 class _Points:
@@ -104,6 +115,8 @@ class _Points:
             #: Read where it is, in grid units (kx, ky[, kz]); and what cuFINUFFT
             #: goes on reading in a form of its own, if its kernels are used.
             self.places, self.radians = k.contiguous(), None
+            self.touched: torch.Tensor | None = None
+            self.seen_on = None
             self.version = self.places._version
             ptrs = [self.places.data_ptr(), (ctypes.c_float * 3)(*turns)]
         else:  # copied by the library, in radians per pixel
@@ -188,8 +201,30 @@ class _Points:
             if room is None or room.numel() < size:
                 room = torch.empty(size, dtype=torch.uint8, device=self.device)
             how.room = room.data_ptr()
+            self._look(how)
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
+
+    def _look(self, how: _Transform) -> None:
+        """Which parts of the fine grid the samples touch, from the second transform
+        in a row on."""
+        now = (self.device.index or 0, how.stream)
+        last = [r for r in _LAST.get(now, ()) if r() is not None]
+        again = bool(last) and last[-1]() is self
+        if not again:
+            last = [r for r in last if r() is not self] + [weakref.ref(self)]
+            for r in last[:-REMEMBERED]:
+                r().touched = None
+            _LAST[now] = last[-REMEMBERED:]
+        if self.seen_on != now:  # found on another stream, perhaps not yet
+            self.touched, self.seen_on = None, now
+        how.known = self.touched is not None
+        if not how.known:
+            size = self.lib.mrlang_cuda_nufft_bits(self.handle, ctypes.byref(how))
+            if not again or not size:
+                return
+            self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
+        how.touched = self.touched.data_ptr()
 
     def _size(self, how: _Transform) -> int:
         size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
@@ -231,7 +266,7 @@ class _Points:
     def release(self) -> None:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
-            self.radians = None
+            self.radians = self.touched = None
 
     def take(self, other: _Points) -> int:
         """Take the plans of ``other``, pointed at these samples: the number

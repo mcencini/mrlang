@@ -75,6 +75,26 @@ bool turned(const T *in, const int64_t *from, U *out, const int64_t *into, const
   return true;
 }
 
+/// `items` arrays of three axes, one behind the other from `x` on, turned where they lie,
+/// with the memory of one beside them: each goes to the place of the one before, which
+/// has left it, and the first, by way of `spare`, to the last.  `back` undoes that.  `state`
+/// is 1 as long as they are turned, written here so that nothing comes between.
+template <class T>
+bool turned_within(T *x, int64_t items, const int64_t *from, const int64_t *into,
+                   const int64_t *shape, bool back, T *spare, int *state, cudaStream_t stream) {
+  const int64_t one = shape[0] * shape[1] * shape[2] * shape[3];
+  const int64_t *here = back ? into : from, *there = back ? from : into;
+  const int64_t first = back ? items - 1 : 0, last = items - 1 - first, step = back ? -1 : 1;
+  if (!turned(x + first * one, here, spare, there, shape, stream))
+    return false;
+  *state = 1;
+  for (int64_t i = first; i != last; i += step)
+    turned(x + (i + step) * one, here, x + i * one, there, shape, stream);
+  cudaMemcpyAsync(x + last * one, spare, one * sizeof(T), cudaMemcpyDeviceToDevice, stream);
+  *state = !back;
+  return true;
+}
+
 } // namespace
 } // namespace mrlang_turned
 

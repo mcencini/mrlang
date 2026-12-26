@@ -180,7 +180,8 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
                    double kept) {
     const int64_t one = d == 3 ? 1 : c.coils;
     return double(c.coils / one) *
-           card::seconds(counts::lines(convolution(one, c.rank, n, shape, ramp, item, kept)),
+           card::seconds(counts::lines(convolution(one, c.rank, n, shape, ramp, item, kept),
+                                       d == 3 ? int64_t(on.processors) : 0),
                          on);
   };
   // Coils in slabs that stay small (_stream.SLAB_TARGET).

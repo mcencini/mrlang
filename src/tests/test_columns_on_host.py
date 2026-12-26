@@ -349,7 +349,7 @@ def test_a_solve_that_records_a_gradient_keeps_the_maps(solver, monkeypatch):
     N, b = mr.Sense(maps, SHAPES[0], mask=w).N, cplx(*SHAPES[0], seed=1)
     asked = []
     monkeypatch.setattr(_layout, "rounded", lambda N, *_: asked.append(1) or N)
-    monkeypatch.setattr(_layout, "plan", lambda *_: None)
+    monkeypatch.setattr(_layout, "plan", lambda *_, **more: None)
     monkeypatch.setattr(mr._places, "plan", lambda *_: None)
     prior = mr.priors.Wavelet((0, 1, 2), 0.1)
     solve = getattr(mr, solver)

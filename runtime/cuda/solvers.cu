@@ -534,6 +534,22 @@ EXPORT int mrlang_cuda_turned(const void *in, const int64_t *from, void *out, co
   return done ? checked(0) : 1;
 }
 
+// `items` arrays turned where they lie (turned_within).  0: done; 1: not for this.
+EXPORT int mrlang_cuda_turned_within(void *x, int64_t items, const int64_t *from,
+                                     const int64_t *into, const int64_t *shape, int bytes,
+                                     int back, void *spare, int *state, void *stream) {
+  const auto run = [&](auto *of) {
+    using T = std::remove_pointer_t<decltype(of)>;
+    return mrlang_turned::turned_within(static_cast<T *>(x), items, from, into, shape, back != 0,
+                                        static_cast<T *>(spare), state,
+                                        static_cast<cudaStream_t>(stream));
+  };
+  const bool done = bytes == int(sizeof(cx)) ? run((cx *)nullptr)
+                    : bytes == 4             ? run((uint32_t *)nullptr)
+                                             : false;
+  return done ? checked(0) : 1;
+}
+
 EXPORT int64_t mrlang_cuda_each(Each *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(each(v, *f));
