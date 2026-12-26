@@ -401,9 +401,8 @@ of 128 x 256² with a readout of 768 stays with five passes: neither cut fits a 
 
 The trip that turns back reads places of a row beside each other, eight where a block has
 the room, else four: at a first axis of 128, eight take 4 % less for random points and 10 %
-less for wave. That trip is held up by arithmetic and no longer by the memory: it does two
-transforms there and back, at the 2.2 to 2.4 10¹² operations a second that every transform
-of ours reaches in shared memory. Fewer bytes would not make it faster.
+less for wave. It was long thought to be held up by its arithmetic; it was waiting for its
+weights ("Waiting for the card's memory", at the end).
 
 Where it does not apply: a grid twice the image's size (a block would need more shared memory
 than there is from 384 on), a matrix across coefficients (as many lines more), and lengths
@@ -450,3 +449,38 @@ one full weight, a thread therefore loads one voxel into shared memory at a time
 The segments of a field map are 1 to 4 % slower than by hand there and back (forward alone
 up to 10 % with full maps): each coil reads the phase again, where before an image was kept
 for every segment. That is what the memory shows.
+
+### Waiting for the card's memory
+
+A thread that reads one value, uses it and reads the next waits for each of them, several
+hundred cycles. Timed alone on the A40, the pass that turns back in the middle of a volume took
+0.361 ms a coil at 192³, and still 0.304 ms with its transforms left out: it was neither the
+arithmetic nor the bytes. The loop over the weights between the two transforms was one
+value after the other. They are now read within the last butterflies there and the first
+back (`there_and_back`, `lines/between.h`), 16 or 8 a thread at once, and that also saves two
+trips through shared memory. Loads of image, maps and grid go through `ahead`, 4 at once; 8
+gained nothing more.
+
+One pass, 192³ and 256³, a coil, ms:
+
+| | before | now | without the card's memory |
+|---|---|---|---|
+| turning back, weights between | 0.361, 0.909 | 0.282, 0.804 | 0.060, 0.206 |
+| rows, image and full map in | 0.353, 0.882 | 0.326, 0.811 | 0.109, 0.287 |
+| rows, back onto the image | 0.432, 0.975 | 0.422, 0.972 | 0.121, 0.279 |
+
+The passes along rows then move 520 to 550 GB/s, what this card copies at (`bench/card_speed.py`):
+only fewer bytes make them faster. Threads and registers hardly matter any more.
+
+Whole normal products, 8 coils, ms, with the same peaks:
+
+| | before | now |
+|---|---|---|
+| volume, full maps, 128³ | 2.74 | 2.55 |
+| 192³ | 9.86 | 9.42 |
+| 240³ | 21.2 | 19.7 |
+| 256³ | 23.2 | 22.8 |
+| 256³, maps from kernels | 21.1 | 20.1 |
+| gridded, 400 spokes, 192³, maps from kernels | 20.7 | 19.7 |
+| wave encoding, 64 x 256 x 256 | 13.1 | 10.9 |
+| wave encoding, 192³ | 24.6 | 20.6 |
