@@ -51,7 +51,7 @@ int asks(PyObject *object, PyObject *name) {
 
 // --- kernels ------------------------------------------------------------------------
 
-constexpr int MAX_ARGS = 160;
+constexpr int MAX_ARGS = 192; // gradients of the derivatives of pools take 181
 
 template <std::size_t> using Word = int64_t;
 

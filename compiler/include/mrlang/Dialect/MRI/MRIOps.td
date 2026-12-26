@@ -856,6 +856,21 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     the sum of `conj(v_a) v_b` over the samples, for `a <= b`.  Derivatives are
     those of a unit amplitude by the properties themselves.
 
+    `back` makes the kernel the adjoint of the simulation's derivative.
+    `signal` is then read, a cotangent `v`, and with `wrt` `jacobian` as well, that
+    of the derivatives for an amplitude and `chain` of one.  What is written is the
+    gradient of the real part of `sum(conj(v) signal)`: `totals[group, entry]`, added up
+    over the voxels of a group, by seven numbers per pulse (time, flip angle,
+    phase, inversion efficiency, first moment, winding, loss by flow) and then four per
+    sample (time, phase, first moment, loss), and `by_tissue[property, voxel]` by T1, T2, B1, B0, inversion
+    efficiency, diffusion and velocity.  `kept[thread, ...]` has room for the
+    states before every `stretch`th pulse and before each of one such stretch.
+    The gradients by `shims` and `exchange` are added to `by_shims` and
+    `by_exchange`, which are laid out as those; the last row of `exchange` then
+    holds the rates that the operators are the exponentials of.  For a
+    derivative by B0 a row per shape follows in `absorption`, the second
+    derivative of its lineshape.
+
     `capacity` bounds the number of orders where they are kept in registers
     (GPU targets); 0 leaves it to run time.  With `spread` that many threads
     of a warp share one voxel, each with `capacity / spread` of its orders.
@@ -882,6 +897,12 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$data_im,
                        Optional<AnyMemRef>:$guess_re,
                        Optional<AnyMemRef>:$guess_im,
+                       Optional<AnyMemRef>:$totals,
+                       Optional<AnyMemRef>:$by_tissue,
+                       Optional<AnyMemRef>:$kept,
+                       Optional<Index>:$stretch,
+                       Optional<AnyMemRef>:$by_shims,
+                       Optional<AnyMemRef>:$by_exchange,
                        DenseI64ArrayAttr:$wrt, UnitAttr:$phased,
                        UnitAttr:$projected, I64Attr:$capacity,
                        DefaultValuedAttr<I64Attr, "0">:$spread,
@@ -900,6 +921,9 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `signal` `(` $signal `)`
     (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?
     (`fit` `(` $data_re^ `,` $data_im `,` $guess_re `,` $guess_im `)`)?
+    (`back` `(` $totals^ `,` $by_tissue `,` $kept `,` $stretch `)`)?
+    (`by_shims` `(` $by_shims^ `)`)?
+    (`by_exchange` `(` $by_exchange^ `)`)?
     attr-dict `:` type(operands)
   }];
   let hasVerifier = 1;
