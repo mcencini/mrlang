@@ -168,5 +168,25 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
     0.6 % (FISTA) and 7 % (ADMM) from the exact ones, so a solve that records one keeps the maps
     as they are. `storage=torch.complex64` keeps them so everywhere.
 
+  - *Once for a whole solve, where they lie* (`_layout.Lending`, no more memory, the
+    default): each coil is turned into the place of the one before, which has left it, and
+    the first goes by way of the memory of one coil to the last place; the data by the same
+    function. The end of the solve, or a failure, turns them back to the bit. Nobody may
+    look meanwhile, so not with a monitor, a function of the caller as a prior, or another
+    thread that the program would wait for; then the maps are rounded as above. A40, the
+    same images (2e-6 for FISTA, 9e-6 for ADMM, as far as the other ways are from each
+    other), ms an iteration and MiB at the peak:
+
+    | | in every product | where they lie | a second copy |
+    |---|---|---|---|
+    | FISTA 128^3, 8 coils, 10 steps | 2.62, 52 | 2.06, 52 | 1.94, 212 |
+    | FISTA 192^3, 8 coils, 5 steps | 7.53, 170 | 6.46, 170 | 5.76, 710 |
+    | FISTA 256^3, 8 coils, 5 steps | 17.21, 402 | 13.95, 402 | 12.69, 1682 |
+    | FISTA 256^3, 8 coils, 30 steps | 19.98, 402 | 13.47, 402 | 13.26, 1682 |
+    | FISTA 256^3, 24 coils, 5 steps | 48.25, 402 | 32.07, 402 | 29.06, 3730 |
+    | FISTA 320^3, 8 coils, 5 steps | 30.81, 777 | 27.64, 777 | 25.20, 3277 |
+    | ADMM 192^3, 8 coils, 5 steps | 51.30, 298 | 37.47, 298 | 36.72, 784 |
+    | ADMM 256^3, 8 coils, 5 steps | 121.23, 704 | 87.29, 704 | 86.12, 1856 |
+
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.
