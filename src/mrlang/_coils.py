@@ -495,6 +495,20 @@ def read_maps(maps, kernels, spatial) -> torch.Tensor | KernelMaps:
     return KernelMaps(made, maps.shape[1:])
 
 
+def read_sets(maps, kernels, image_shape) -> torch.Tensor:
+    """``read_maps`` for several sets of maps, ``(sets, coils, ...)``: made once, kept,
+    as the sets are added up voxel by voxel."""
+    if isinstance(maps, CoilKernels):
+        raise ValueError("kernels of several sets are a tensor (sets, coils, *size)")
+    if kernels is False or kernels is None:
+        return maps
+    made = []
+    for some in maps:
+        k = read_maps(some, kernels, image_shape)
+        made.append(kernels_to_maps(k.kernels, tuple(k.shape[1:]), None))
+    return torch.stack(made)
+
+
 def coils_of(maps, image_shape: Sequence[int], storage=None) -> Coils:
     """The operator of maps, or of the kernels they are kept as."""
     if not isinstance(maps, KernelMaps):

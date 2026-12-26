@@ -196,3 +196,22 @@ def test_waves_of_several_slices(spatial, kind, way, basis):
     b = torch.vdot(A.H(y).flatten(), x.flatten())
     assert abs(a - b) < 1e-4 * abs(a)
     assert rel(A.N(x), A.H(want)) < 1e-5
+
+
+def test_sets_of_maps_kept_as_kernels():
+    """The maps that each set's kernels stand for, for every encoding."""
+    core, mask = cplx(SETS, COILS, 5, 5), (torch.rand(12, 1) < 0.6).float()
+    maps = torch.stack([mr.kernels_to_maps(k, (12, 16)) for k in core])
+    phase, psf = unit(SETS, 12, 1), unit(12, 20)
+    how = {"slice_phase": phase, "mask": mask}
+    known = {"kernels": True, "image_shape": (12, 16)}
+    pairs = [
+        (mr.Sense(core, **how, **known), mr.Sense(maps, **how)),
+        (mr.Wave(core, 20, psf, **how, **known), mr.Wave(maps, 20, psf, **how)),
+    ]
+    for A, B in pairs:
+        x = cplx(*B.ishape)
+        assert rel(A(x), B(x)) < 1e-6
+        assert rel(A.N(x), B.N(x)) < 1e-6
+    with pytest.raises(ValueError):
+        mr.Sense(core, **how, kernels=True, image_shape=(2, 12, 16))

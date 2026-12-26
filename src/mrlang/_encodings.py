@@ -129,7 +129,8 @@ def Sense(  # noqa: N802
         the next one takes its place.  A number, such as 24: the kernels are
         made from full ``maps``, the centre of each map's spectrum, which
         smooths the maps slightly.  A ``CoilKernels`` as ``maps`` is taken as it
-        is, with its oversampling and scale.  Not with ``sets`` or ``storage``.
+        is, with its oversampling and scale.  Not with ``storage``.  Of several
+        ``sets`` the maps are made once and kept, as the sets add up at every voxel.
     phase : tensor over the image or its last axes, optional
         The image's phase, of unit magnitude, where it is known: the unknown is
         then the real image under it, for partial Fourier data.  The encoding
@@ -172,9 +173,15 @@ def Sense(  # noqa: N802
         if sets or slice_phase is not None or isinstance(basis, tuple | list):
             raise ValueError("places go with one set of maps and at most one basis")
         positions = torch.as_tensor(places)
-    if kernels is not False or isinstance(maps, _coils.CoilKernels):
-        if sets or slice_phase is not None or storage is not None:
-            raise ValueError("kernels go with one set of maps and no storage")
+    if sets or slice_phase is not None:
+        if image_shape is None and mask is not None and kernels is True:
+            image_shape = _covered(maps.dim() - 2, mask, None)
+        maps = _coils.read_sets(maps, kernels, image_shape)
+        if image_shape is not None and tuple(image_shape) == tuple(maps.shape[2:]):
+            image_shape = None  # the size of the maps, not every axis of the image
+    elif kernels is not False or isinstance(maps, _coils.CoilKernels):
+        if storage is not None:
+            raise ValueError("kernels go without a storage")
         if image_shape is None and mask is not None and kernels is True:
             image_shape = _covered(maps.dim() - 1, mask, basis)
         maps = _coils.read_maps(maps, kernels, image_shape)

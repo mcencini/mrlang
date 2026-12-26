@@ -221,8 +221,9 @@ def _of_sets(
     from . import _encodings
     from ._sampled import Sampled
 
-    if kernels is not False or isinstance(maps, _coils.CoilKernels):
-        raise ValueError("kernels go with one set of maps")
+    maps = _coils.read_sets(maps, kernels, image_shape)
+    if image_shape is not None and tuple(image_shape) == tuple(maps.shape[2:]):
+        image_shape = None
     if maps.dim() not in (4, 5):
         raise ValueError(
             f"sets of maps are (sets, coils, [z,] y, x), not {tuple(maps.shape)}"
