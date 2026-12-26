@@ -118,8 +118,8 @@ def main():
 
         from mrlang import _runtime
 
-        here = ctypes.CDLL(str(pathlib.Path(a.kernels).resolve()))
-        _runtime._libraries("cuda", False).insert(0, here)
+        installed = _runtime._libraries("cuda", False)  # and what they all call
+        installed.insert(0, ctypes.CDLL(str(pathlib.Path(a.kernels).resolve())))
     A = encoding(case, a.coils, tuple(a.shape), a.device)
     N = A.N
     x = torch.randn(N.ishape, dtype=torch.complex64, device=a.device)
