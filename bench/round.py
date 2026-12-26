@@ -17,7 +17,11 @@ spread       how far those are apart, or half of a process's calls if that is mo
 peak_mib     what a call takes beside all that is there before it, its result included
 held_mib     what the operator keeps beside the user's data
 setup_mib    the peak of making the operator and of its first call, beside the data
-card_mib     the most the whole process had of the card, plans and CUDA's own included
+reserved_mib the most PyTorch took from the card, the user's data included: grows where
+             an array is taken twice because a freed one was cut up
+own_mib      the most the whole process had of the card, plans and CUDA's own included,
+             by the driver's list of processes (rounds to 8789f1d: ``card_mib``, all
+             programs together, which moved by 270 MiB with a service of the server)
 error        relative, against ``reference``
 sketch       64 random sums of the result: the distance between those of two rounds is
              that of their images, to some 10 %
@@ -32,6 +36,7 @@ earlier code, now, on the same card, and only that decides.
 """
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -46,11 +51,9 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "src" / "tests")]
 MIB = 2**20
 #: Below these a change is not reported: relative, and in ms, MiB or as an error.
 SLOWER, LARGER, WORSE = (0.03, 0.02), (0.03, 4), (0.02, 1e-6)
-#: Of the whole card: it differs by up to 270 MiB between identical processes (A40).
-CARD_LARGER = (0.03, 300)
 MOVED = 1e-4
 OTHER = 1e-2  # for a case without an error; training moves by 1e-3 between rounds
-MEMORY = ("peak_mib", "held_mib", "setup_mib", "card_mib")
+MEMORY = ("peak_mib", "held_mib", "setup_mib", "reserved_mib", "own_mib")
 
 
 # --- one case, in a process of its own ---
@@ -79,25 +82,50 @@ def distance(a: list[float], b: list[float]) -> float:
     return math.dist(a, b) / (math.hypot(*b) or 1.0)
 
 
-class Card:
-    """The most that is gone from the card, read over and over."""
+class _Process(ctypes.Structure):  # nvmlProcessInfo_v2_t
+    _fields_ = [("pid", ctypes.c_uint), ("used", ctypes.c_ulonglong)]
+    _fields_ += [("instance", ctypes.c_uint), ("compute", ctypes.c_uint)]
+
+
+class Own:
+    """The most this process had of the card, asked of the driver over and over.  Not
+    what is gone from the card: other programs come and go there."""
 
     def __init__(self) -> None:
-        import torch
-
-        self.info = torch.cuda.mem_get_info
         self.most, self.done = 0, threading.Event()
         self.thread = threading.Thread(target=self._watch, daemon=True)
+        try:
+            import torch
+
+            self.ml = ctypes.CDLL("libnvidia-ml.so.1")
+            self.at = ctypes.c_void_p()
+            name = f"GPU-{torch.cuda.get_device_properties(0).uuid}".encode()
+            find = self.ml.nvmlDeviceGetHandleByUUID
+            if self.ml.nvmlInit_v2() or find(name, ctypes.byref(self.at)):
+                return
+            self.now()
+        except (AttributeError, OSError):  # no such library, or an old one
+            return
         self.thread.start()
+
+    def now(self) -> int:
+        """Bytes, 0 where the driver does not say."""
+        rows, count = (_Process * 256)(), ctypes.c_uint(256)
+        ask = self.ml.nvmlDeviceGetComputeRunningProcesses_v3
+        if ask(self.at, ctypes.byref(count), rows):
+            return 0
+        mine = [p.used for p in rows[: count.value] if p.pid == os.getpid()]
+        return sum(used for used in mine if used < 2**63)  # all ones: not known
 
     def _watch(self) -> None:
         while not self.done.wait(1e-3):
-            free, whole = self.info()
-            self.most = max(self.most, whole - free)
+            self.most = max(self.most, self.now())
 
     def stop(self) -> float:
+        """MiB, 0 where it is not known."""
         self.done.set()
-        self.thread.join()
+        if self.thread.is_alive():
+            self.thread.join()
         return self.most / MIB
 
 
@@ -119,7 +147,7 @@ def measure(name: str, device: str, small: bool, seconds: float) -> dict:
     if card:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        watch = Card()
+        watch = Own()
     start = held()
     given = mr.memory(budget=case.budget) if case.budget else contextlib.nullcontext()
     with given:
@@ -131,8 +159,14 @@ def measure(name: str, device: str, small: bool, seconds: float) -> dict:
         if card:
             row["setup_mib"] = round((torch.cuda.max_memory_allocated() - start) / MIB)
             row["held_mib"] = round((held() - start) / MIB)
+            pool = torch.cuda.max_memory_reserved()  # ``peak`` counts from zero again
         taken = peak(run.apply)[0] if card else host_peak(run.apply)
         row["peak_mib"] = round(taken, 1)
+        if card:  # before the timed calls: asking the driver could slow them
+            pool = max(pool, torch.cuda.max_memory_reserved())
+            row["reserved_mib"] = round(pool / MIB)
+            own = round(watch.stop())
+            row |= {"own_mib": own} if own else {}
         times: list[float] = []
         while len(times) < 3 or (sum(times) < seconds and len(times) < 50):
             begun = time.perf_counter()
@@ -141,7 +175,6 @@ def measure(name: str, device: str, small: bool, seconds: float) -> dict:
             times.append(time.perf_counter() - begun)
         x = run.apply()
     if card:
-        row["card_mib"] = round(watch.stop())
         clock = asked("--query-gpu=clocks.sm", "--id=0")
         row |= {"clock_mhz": int(clock)} if clock.isdigit() else {}
     times = sorted(1e3 * t / case.iters for t in times)
@@ -214,8 +247,8 @@ def joined(rows: list[dict], commit: str, small: bool) -> dict:
     apart = max(ms) / min(ms) - 1
     out["spread"] = round(max(apart, *(r["within"] for r in good)), 4)
     for key in (*MEMORY, "setup_s", "clock_mhz"):
-        if key in best:
-            out[key] = max(r[key] for r in good)
+        if any(key in r for r in good):
+            out[key] = max(r[key] for r in good if key in r)
     out |= {"error": best["error"], "reference": case.reference}
     out["noise"] = max(distance(r["sketch"], good[0]["sketch"]) for r in good)
     out["sketch"] = good[0]["sketch"]
@@ -404,10 +437,9 @@ def report(old: dict, new: dict) -> int:
         for key in MEMORY:
             if key in was and key in now:
                 text = f"{name}: {key[:-4]} {was[key]:.0f} to {now[key]:.0f} MiB"
-                least = CARD_LARGER if key == "card_mib" else LARGER
-                if beyond(was[key], now[key], least):
+                if beyond(was[key], now[key], LARGER):
                     worse.append("larger  " + text)
-                elif beyond(now[key], was[key], least):
+                elif beyond(now[key], was[key], LARGER):
                     gains.append("smaller " + text)
     for title, lines in (("Worse", worse), ("Better", better), ("Also", other)):
         if lines:
@@ -422,7 +454,7 @@ def table(old: dict, new: dict) -> None:
     limits = HERE / "limits.jsonl"  # counted without a card, by bench/limits.py
     least = read(limits) if limits.exists() else {}
     print("\n| case | ms before | ms | noise | peak, MiB before | peak, MiB "
-          "| whole card, MiB | error | ms / least ms |")  # fmt: skip
+          "| process, MiB | error | ms / least ms |")  # fmt: skip
     print("|---|---|---|---|---|---|---|---|---|")
     for name, now in new.items():
         if "ms" not in now:
@@ -431,7 +463,7 @@ def table(old: dict, new: dict) -> None:
         cells = [name, f"{was['ms']:.2f}" if "ms" in was else "", f"{now['ms']:.2f}"]
         cells += [f"{100 * now['spread']:.1f} %"]
         cells += [f"{was['peak_mib']:.0f}" if "ms" in was else ""]
-        cells += [f"{now['peak_mib']:.0f}", str(now.get("card_mib", ""))]
+        cells += [f"{now['peak_mib']:.0f}", str(now.get("own_mib", ""))]
         if now["error"] is not None:
             cells += [f"{now['error']:.2g}"]
         else:

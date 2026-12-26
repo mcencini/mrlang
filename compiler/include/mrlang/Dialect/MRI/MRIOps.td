@@ -155,7 +155,8 @@ def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
     `out[.., r, i..] = conj(phases[r]) * x[.., from[r], i..]`, zero where the
     first of `from[r]` is negative (a place that nothing falls from).  With
     one place for every `q` the operator picks the samples of a pattern, and
-    its adjoint puts them back among zeros.
+    its adjoint puts them back among zeros.  `partial`: on some `q` no place
+    falls, the first of its `to` being negative, and the sum there is zero.
 
     The tables are data, 32-bit, `to` of `(places, short grid.., k)` and
     `from` of `(long grid.., k)`, so one kernel serves every pattern.  A
@@ -169,7 +170,8 @@ def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
     (EmitLines.cpp, `emitFolded`) build on that.
   }];
   let arguments = (ins AnyRankedTensor:$to, AnyRankedTensor:$from,
-                       AnyRankedTensor:$phases, I64Attr:$axis);
+                       AnyRankedTensor:$phases, I64Attr:$axis,
+                       UnitAttr:$partial);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$to `,` $from `,` $phases attr-dict `:` type($to) `,` type($from) `,` type($phases) `as` type($result)";
   let hasVerifier = 1;

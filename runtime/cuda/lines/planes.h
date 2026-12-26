@@ -101,7 +101,7 @@ struct Laid {
   size_t room = 0;     // bytes of shared memory
   size_t slices = 0;   // on the card at a time
   size_t rounds = 0;   // until all slices had their turn
-  bool kept = false;   // room for a coil's maps of a block's columns beside the sum
+  size_t kept = 0;     // rows of a coil's maps of a block's columns with room beside the sum
   bool pairs = false;  // two blocks share a processor
   double each = 0;     // a block's steps x points for one coil
 
@@ -111,10 +111,10 @@ struct Laid {
 /// A table's values, spread (transform.h, `Roots::place`).
 constexpr size_t table(size_t P) { return P - 1 + (P - 1) / 16 + 1; }
 
-/// The blocks of a slice with T columns each.
-/// Bytes of a coil's maps at a block's columns.
-constexpr size_t maps(const Slices &s, size_t T) { return 8 * s.n0 * T; }
+/// Bytes of a coil's maps in so many rows of a block's T columns.
+constexpr size_t maps(size_t rows, size_t T) { return 8 * rows * T; }
 
+/// The blocks of a slice with T columns each.
 inline Laid laid(const Slices &s, size_t T) {
   Laid a;
   a.T0 = unsigned(T);
@@ -182,7 +182,11 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
     if (idle * s.items * a.K < (idle - 1) * a.rounds * most)
       return {};
     a.pairs = a.slices * a.K > processors;
-    a.kept = held(a.room + maps(s, T)) >= (a.pairs ? TOGETHER : 1);
+    // All rows, or as many eighths of them as fit: 256^2 lacks 3 of 53 KiB.
+    const size_t part = (s.n0 + 7) / 8;
+    for (a.kept = s.n0; a.kept > 0; a.kept -= std::min(a.kept, part))
+      if (held(a.room + maps(a.kept, T)) >= (a.pairs ? TOGETHER : 1))
+        break;
     return a;
   };
   for (const size_t T : COLUMNS)

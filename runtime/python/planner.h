@@ -285,7 +285,10 @@ PyObject *counted_trips(const counts::Operator &op, int way, int64_t threads) {
   return mapped(trips(op, way, threads), [](const host::Trip &t) { return made(t); }).release();
 }
 PyObject *counted_on_card(const counts::Operator &op, int way, card::Machine m) {
-  return PyErr_Occurred() ? nullptr : object(card::seconds(passes(op, way, int64_t(m.processors)), m));
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(card::seconds(passes(op, way, int64_t(m.processors)), m) +
+                (way == 0 ? 0 : card::GENERATED));
 }
 PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m,
                           host::Reached reached) {
@@ -295,8 +298,9 @@ PyObject *counted_volumes(const counts::Operator &op) {
   return object(counts::callback_volumes(op));
 }
 
-PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m) {
-  return PyErr_Occurred() ? nullptr : object(card::seconds(passes, m));
+PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m, bool generated) {
+  return PyErr_Occurred() ? nullptr
+                          : object(card::seconds(passes, m) + (generated ? card::GENERATED : 0));
 }
 PyObject *host_seconds(std::vector<host::Trip> trips, host::Processor m, host::Reached reached) {
   return PyErr_Occurred() ? nullptr : object(host::seconds(trips, m, reached));
