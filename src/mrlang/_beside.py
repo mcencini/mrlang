@@ -170,5 +170,5 @@ def _with_basis(T: NUFFT, basis: torch.Tensor, ndim: int) -> LinearOperator | No
         psf_upsampling=T.psf_upsampling,
         max_batch=T.max_batch,
         basis=basis,
-        storage=T.storage,
+        storage=torch.float32 if T._unrounded else T.storage,
     )

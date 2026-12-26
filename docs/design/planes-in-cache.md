@@ -178,5 +178,25 @@ On a processor the rule holds from the size on that `_cost.columned` asks for: 2
     (`cost.h`, `copied_on_card`). Low memory comes first: four times as much for a quarter of
     the time is no default.
 
+  - *A few places at a time, the maps in 32 bits* (`_layout.rounded`, no more memory). Turned in
+    every product, maps are 128 of the 160 bytes a voxel that the turning moves (8 coils), so
+    `turned.cuh` packs each number on the way: one exponent of 8 bits, two parts of 12. A40,
+    8 coils, five steps, whole solves, ms and MiB at the peak:
+
+    | | maps as they are | in 32 bits | turned once, a second copy |
+    |---|---|---|---|
+    | product 256^3 | 18.0 | 15.6 | |
+    | product 192^3 | 7.1 | 5.8 | |
+    | FISTA, wavelets, 256^3 | 92.4, 1938 | 81.3, 1939 | 69.1, 3219 |
+    | ADMM, total variation, 192^3 | 257.7, 945 | 223.7, 945 | 185.4, 1432 |
+
+    The product is off by 1.9e-4 (1.4e-3 with maps in bfloat16). The images are 3.1e-4 and 4.2e-4
+    from those with exact maps after 5 steps, 1.2e-4 and 3.9e-4 after 40; their distance to the
+    known image after 40 steps is 0.001903 for 0.001899 and 0.00185 for 0.00180. Two things do not
+    get it. Plain conjugate gradients drift with the steps, as nothing settles what the samples
+    leave open: 1e-2 after 40 (48^3, simulated on a processor). And gradients through a solve were
+    0.6 % (FISTA) and 7 % (ADMM) from the exact ones, so a solve that records one keeps the maps
+    as they are. `storage=torch.complex64` keeps them so everywhere.
+
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.
