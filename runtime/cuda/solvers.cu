@@ -101,6 +101,57 @@ __device__ __forceinline__ int64_t place(const Layout &l, int64_t i) {
   return i / l.kept[1] * l.kept_stride[0] + i % l.kept[1] * l.kept_stride[1];
 }
 
+constexpr int64_t CHUNK = 64 * WIDTH; // entries of a group that a block sums
+
+/// Adds a part of a group's sum of squares: that of chunk after chunk of what is joint.
+__global__ void k_sums(const cx *z, double *sums, Layout l) {
+  __shared__ double shared[WIDTH];
+  const int64_t size = l.joint[0] * l.joint[1], chunks = (size + CHUNK - 1) / CHUNK;
+  const int64_t all = l.kept[0] * l.kept[1] * chunks;
+  for (int64_t c = blockIdx.x; c < all; c += gridDim.x) {
+    const int64_t group = c / chunks, from = c % chunks * CHUNK, at = place(l, group);
+    const int64_t end = min(from + CHUNK, size);
+    double sum = 0;
+    for (int64_t j = from + threadIdx.x; j < end; j += WIDTH)
+      sum += square<double>(
+          z[at + j / l.joint[1] * l.joint_stride[0] + j % l.joint[1] * l.joint_stride[1]]);
+    shared[threadIdx.x] = sum;
+    __syncthreads();
+    for (int half = WIDTH / 2; half > 0; half /= 2) {
+      if (threadIdx.x < half)
+        shared[threadIdx.x] += shared[threadIdx.x + half];
+      __syncthreads();
+    }
+    if (threadIdx.x == 0)
+      atomicAdd(sums + group, shared[0]);
+    __syncthreads();
+  }
+}
+
+/// The same for groups of a few entries, a thread for each.
+__global__ void k_few_sums(const cx *z, double *sums, Layout l) {
+  EACH(i, l.kept[0] * l.kept[1]) {
+    const int64_t at = place(l, i);
+    double sum = 0;
+    JOINT(o, l) sum += square<double>(z[at + o]);
+    sums[i] = sum;
+  }
+}
+
+__global__ void k_roots(double *sums, int64_t n) {
+  EACH(i, n) sums[i] = sums[i] > 0 ? sqrt(sums[i]) : 1.0;
+}
+
+__global__ void k_scale(cx *z, const double *norms, Layout l, bool over) {
+  const int64_t size = l.joint[0] * l.joint[1];
+  EACH(i, l.kept[0] * l.kept[1] * size) {
+    const int64_t group = i / size, j = i % size;
+    const int64_t at =
+        place(l, group) + j / l.joint[1] * l.joint_stride[0] + j % l.joint[1] * l.joint_stride[1];
+    z[at] = real(over ? 1.0 / norms[group] : norms[group]) * z[at];
+  }
+}
+
 /// c = t / max(|w|, t): shrinking w by t leaves (1 - c) w.
 __global__ void k_shrink(cx *z, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
@@ -387,6 +438,23 @@ struct Cuda : Passes<Cuda> {
     cudaMemcpyAsync(at(to), at(from), PARTS * sizeof(double), cudaMemcpyDeviceToDevice, stream);
   }
   void zero(void *out, int64_t n) { cudaMemsetAsync(out, 0, n * sizeof(cx), stream); }
+
+  void normalize(cx *z, double *norms, const Layout &l) {
+    const int64_t n = l.kept[0] * l.kept[1], size = l.joint[0] * l.joint[1];
+    if (size <= WIDTH) {
+      k_few_sums<<<blocks(n), WIDTH, 0, stream>>>(z, norms, l);
+    } else {
+      cudaMemsetAsync(norms, 0, n * sizeof(double), stream);
+      const int64_t all = n * ((size + CHUNK - 1) / CHUNK);
+      k_sums<<<dim3(unsigned(std::min<int64_t>(all, PARTS))), WIDTH, 0, stream>>>(z, norms, l);
+    }
+    k_roots<<<blocks(n), WIDTH, 0, stream>>>(norms, n);
+    scale(z, norms, l, true);
+  }
+  void scale(cx *z, const double *norms, const Layout &l, bool over) {
+    k_scale<<<blocks(l.kept[0] * l.kept[1] * l.joint[0] * l.joint[1]), WIDTH, 0, stream>>>(
+        z, norms, l, over);
+  }
 
   void shrink(void *z, double t, const Layout &l) {
     k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l);

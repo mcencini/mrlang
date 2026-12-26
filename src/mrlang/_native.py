@@ -709,7 +709,8 @@ class Prox(ctypes.Structure):
     PROX_ABOVE,
     PROX_LIST,
     PROX_AVERAGE,
-) = range(10)
+    PROX_NORMALIZED,
+) = range(11)
 
 
 def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
@@ -785,6 +786,9 @@ class ProxStep:
         elif found := pieces(prior, self.shape):
             self._list(found, pool, turns, skip, coefficients)
             return
+        elif kind is P.Normalized:
+            self._normalized(pool, turns, skip, coefficients)
+            return
         elif kind is P.Average:
             each = [(0, self.shape, p) for p in prior.priors]
             self._list(each, pool, turns, skip, coefficients, PROX_AVERAGE)
@@ -822,6 +826,25 @@ class ProxStep:
         self.c.kind, self.c.count = kind, len(steps)
         self.c.each = ctypes.addressof(self.each)
         self.c.coefficients = room
+
+    def _normalized(self, pool, turns, skip, room) -> None:
+        prior, c = self.prior, self.c
+        of = ProxStep(prior.prior, self.shape, pool, turns, skip, room)
+        found, self.why = layout(self.shape, prior.axes), of.why
+        if found is None:
+            self.why = "along axes that lie apart"
+        if self.why:
+            return
+        c.kind, c.layout, c.coefficients, c.count = PROX_NORMALIZED, found, room, 1
+        self.steps, self.each = [of], (Prox * 1)(of.c)
+        c.each = ctypes.addressof(self.each)
+        n = math.prod(found.kept)
+        if prior._held is None:
+            self.norms = torch.empty(n, dtype=torch.float64, device=pool.device)
+        else:
+            self.norms = prior._held.double().reshape(-1)
+            c.ahead = 1
+        c.point = self.norms.data_ptr()
 
     def _slope(self, pool, turns, skip, room) -> None:
         """The step that the prior differentiates, at a point, with its own shifts."""
@@ -1504,6 +1527,8 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
         return room and (room,)
     if type(prior) is P.Slope:
         return prior.room(shape) or None
+    if type(prior) is P.Normalized:
+        return coefficients(prior.prior, shape)
     several = pieces(prior, shape)
     average = several is None and type(prior) is P.Average
     if average:
@@ -1755,7 +1780,10 @@ def movable(
     ]
     for j, (g, p) in each:
         inside = pieces(p, like.shape) or [(0, None, p)]
-        called = any(isinstance(q, (*P.STEPS, P.Slope, P.Average)) for *_, q in inside)
+        called = any(
+            isinstance(q, (*P.STEPS, P.Slope, P.Average, P.Normalized))
+            for *_, q in inside
+        )
         if j in single or (g is None and not called):
             found.append(("z", j))
     if all(g is None or j in single for j, g in enumerate(G)):

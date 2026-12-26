@@ -1215,8 +1215,41 @@ def test_a_prior_made_of_others_is_a_list_of_steps(solver):
     assert float(got[0].real.min()) >= 0.1 or solver == "admm"
     assert "stays in C++" in _native.describe(N, [prior(False)], b)
     assert "calls Python" in _native.describe(N, [prior(True)], b)
-    called = mr.priors.Parts((3, mr.priors.Normalized(mr.priors.L1(0.1))), (2, None))
+    called = mr.priors.Parts((3, mr.priors.ImplicitPrior(abs)), (2, None))
     assert "calls Python" in _native.describe(N, [called], b)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("axes", [(-2, -1), (-1,), (0,), (0, 2), (0, 1, 2)])
+@pytest.mark.parametrize("inner", ["wavelet", "l1", "both"])
+def test_a_step_on_normalized_parts_stays_in_cpp(device, held, axes, inner):
+    """Of norms of what comes in and of norms that a joint fit holds."""
+    P = mr.priors
+    b = cplx(5, 40, 72, seed=4).to(device)
+    b *= torch.logspace(-2, 2, 5, device=device)[:, None, None]
+    if axes == (-2, -1) and not held:
+        b[1] = 0  # a part without a norm
+    N = mr.Diagonal(cplx(5, 40, 72, seed=5).real.abs().to(device) + 0.5)
+    waves, l1 = P.Wavelet((-2, -1), 0.02, seed=3), P.L1(0.01)
+    prior = P.Normalized(
+        {"wavelet": waves, "l1": l1, "both": P.Successive(waves, l1)}[inner], axes
+    )
+    if held:
+        prior = prior._near(b)
+        assert prior._held is not None
+    assert "stays in C++" in _native.describe(N, [prior], b)
+
+    class InPython(P.Prior):
+        prox = staticmethod(prior.prox)
+
+    waves._generator.manual_seed(3)
+    got = mr.fista(N, b, prior, iters=7, step=0.5)
+    waves._generator.manual_seed(3)
+    want = mr.fista(N, b, InPython(), iters=7, step=0.5)
+    rel = (got - want).flatten(1).norm(dim=1) / want.flatten(1).norm(dim=1).clamp(1e-9)
+    assert float(rel.max()) < 2e-6
+    assert float((want - b).norm()) > 1e-2 * float(b.norm())
 
 
 @pytest.mark.parametrize("device", DEVICES)

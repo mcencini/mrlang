@@ -542,6 +542,76 @@ struct Cpu : Passes<Cpu> {
       std::memset(static_cast<cx *>(out) + k * PART, 0, std::min(PART, n - k * PART) * sizeof(cx));
   }
 
+  // --- norms of parts of an array -----------------------------------------------------
+
+  /// f(first entry, its group, count, stride of both) for runs of entries, a group and an
+  /// index of l.joint[0] after the other: that of thread `k` of `of`.
+  template <class F> static void groups(const Layout &l, int64_t k, int64_t of, F f) {
+    const int64_t all = l.kept[0] * l.joint[0], many = l.kept[1], few = l.joint[1];
+    // The longer of the two runs is cut among the threads.
+    const int64_t cut = std::max(many, few);
+    for (int64_t i = 0; i < all; ++i) {
+      const int64_t a = i / l.joint[0], b = i % l.joint[0];
+      const int64_t at = a * l.kept_stride[0] + b * l.joint_stride[0];
+      const int64_t from = cut * k / of, to = cut * (k + 1) / of;
+      if (many >= few)
+        for (int64_t j = 0; j < few; ++j)
+          f(at + j * l.joint_stride[1] + from * l.kept_stride[1], a * many + from, to - from,
+            l.kept_stride[1], int64_t(1));
+      else
+        for (int64_t j = 0; j < many; ++j)
+          f(at + j * l.kept_stride[1] + from * l.joint_stride[1], a * many + j, to - from,
+            l.joint_stride[1], int64_t(0));
+    }
+  }
+
+  /// norms = those of the entries of z that are joint, 1 for none; z is divided by them.
+  void normalize(cx *z, double *norms, const Layout &l) {
+    flush();
+    const int64_t n = l.kept[0] * l.kept[1];
+    // Threads that share the groups need no sums of their own.
+    const bool shared = l.kept[1] >= l.joint[1];
+    const int team = shared || n <= PART ? threads : 1;
+    std::vector<double> sums(size_t(shared ? n : n * team));
+#pragma omp parallel for num_threads(team) schedule(static)
+    for (int k = 0; k < team; ++k) {
+      double *const own = sums.data() + (shared ? 0 : k * n);
+      groups(l, k, team, [&](int64_t at, int64_t to, int64_t count, int64_t apart, int64_t next) {
+        double sum = 0;
+        for (int64_t j = 0; j < count; ++j) {
+          const double s = square<double>(z[at + j * apart]);
+          if (next)
+            own[to + j] += s;
+          else
+            sum += s;
+        }
+        if (!next)
+          own[to] += sum;
+      });
+    }
+    for (int64_t i = 0; i < n; ++i) {
+      double sum = 0;
+      for (size_t k = size_t(i); k < sums.size(); k += size_t(n))
+        sum += sums[k];
+      norms[i] = sum > 0 ? std::sqrt(sum) : 1;
+    }
+    scale(z, norms, l, true);
+  }
+
+  /// z times the norms, or over them.
+  void scale(cx *z, const double *norms, const Layout &l, bool over) {
+    flush();
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (int k = 0; k < threads; ++k)
+      groups(l, k, threads,
+             [&](int64_t at, int64_t to, int64_t count, int64_t apart, int64_t next) {
+               for (int64_t j = 0; j < count; ++j) {
+                 const real by = real(over ? 1 / norms[to + j * next] : norms[to + j * next]);
+                 z[at + j * apart] = by * z[at + j * apart];
+               }
+             });
+  }
+
   // --- soft thresholding --------------------------------------------------------------
 
   /// f(first entry, count, stride) on runs of kept indices, in parallel.

@@ -405,11 +405,12 @@ enum ProxKind : int32_t {
   PROX_SCALE = 2, // z / (1 + weight step)
   PROX_CLAMP = 3, // the parts of z are at least zero
   PROX_LOW_RANK = 4,
-  PROX_WAVELET = 5, // soft thresholding of a transform, on a shifted grid
-  PROX_TANGENT = 6, // the derivative of PROX_SOFT, at a point
-  PROX_ABOVE = 7,   // z is real, and at least `weight`
-  PROX_LIST = 8,    // `count` steps one after the other, each on a part of z
-  PROX_AVERAGE = 9, // the mean of `count` steps, each `count` times as long, on one z
+  PROX_WAVELET = 5,     // soft thresholding of a transform, on a shifted grid
+  PROX_TANGENT = 6,     // the derivative of PROX_SOFT, at a point
+  PROX_ABOVE = 7,       // z is real, and at least `weight`
+  PROX_LIST = 8,        // `count` steps one after the other, each on a part of z
+  PROX_AVERAGE = 9,     // the mean of `count` steps, each `count` times as long, on one z
+  PROX_NORMALIZED = 10, // the step each[0] of z over its norms, times these
 };
 
 constexpr int MAX_RANK = 8;
@@ -435,7 +436,9 @@ struct Prox {
                          // PROX_LOW_RANK its working memory, for PROX_AVERAGE see
                          // `average`, else -1
   void *point;           // PROX_TANGENT: where the derivative is taken.  With one,
-                         // PROX_LOW_RANK and PROX_WAVELET are `prox_back` there
+                         // PROX_LOW_RANK and PROX_WAVELET are `prox_back` there.
+                         // PROX_NORMALIZED: a double for every norm,
+                         // given if `ahead`, else the room for them
   Prox *each;            // PROX_LIST, PROX_AVERAGE: none of them PROX_HOST
   int64_t from;          // in such a list, the first entry of its part
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
@@ -531,6 +534,20 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   }
   if (g.kind == PROX_AVERAGE)
     return average(v, buffers, g, index, z, step, turn, hooks);
+  if (g.kind == PROX_NORMALIZED) {
+    void *const whole = buffers[z];
+    cx *const own = static_cast<cx *>(whole) + g.from;
+    double *const norms = static_cast<double *>(g.point);
+    if (g.ahead)
+      v.scale(own, norms, g.layout, true);
+    else
+      v.normalize(own, norms, g.layout);
+    buffers[z] = own;
+    const int bad = prox(v, buffers, g.each[0], index, z, step, turn, hooks);
+    buffers[z] = whole;
+    v.scale(own, norms, g.layout, false);
+    return bad;
+  }
   const double t = g.weight * step;
   const int64_t *shift =
       g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : nullptr;

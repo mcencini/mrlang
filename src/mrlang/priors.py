@@ -1229,7 +1229,11 @@ class Normalized(Prior):
     def moved(self, order):
         inside = self.prior.moved(order)
         axes = tuple(order.index(a % len(order)) for a in self.axes)
-        return None if inside is None else Normalized(inside, axes)
+        if inside is None:
+            return None
+        other = Normalized(inside, axes)
+        other._held = None if self._held is None else self._held.permute(order)
+        return other
 
     def _norm(self, v):
         if self._held is not None:
