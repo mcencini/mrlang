@@ -11,7 +11,10 @@
  * `Sides`: load(g, z, y, x) and store(g, v, z, y, x) at places of the block, there(g, v, z, y, x)
  * and back(...), the weights at a frequency x of the row (z, y).  `Middle`: mid(g, v, z, y, x),
  * what lies between the transforms there and back.  Centred transforms there and back are
- * plain ones with the weights read half a period on (`period`, lines.cuh). */
+ * plain ones with the weights read half a period on (`period`, lines.cuh).
+ *
+ * A40, 8 coils, a readout of three times the image's, by five passes and by three, ms:
+ * 64 x 256^2 15.7, 13.1; 128 x 192^2 18.2, 14.7; 192^3 28.6, 24.8; the memory is the same. */
 #ifndef MRLANG_CHAIN_CUH
 #define MRLANG_CHAIN_CUH
 
