@@ -116,6 +116,11 @@ def lent_on_card(applications: int) -> bool:
     return extension().lent_on_card(applications)
 
 
+def lent_on_card(applications: int) -> bool:
+    """Whether a solve on a card turns the coil maps where they lie, and back."""
+    return extension().lent_on_card(applications)
+
+
 def copied_on_card(applications: int, copy: int, points: int, spare: int) -> bool:
     """Whether a solve on a card copies the coil maps once, into its own order."""
     return extension().copied_on_card(applications, copy, points, spare)

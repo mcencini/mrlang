@@ -335,7 +335,8 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
         return None
     if _native.library(b, device) is None or (auto and _precond.held(normal, b)):
         return None
-    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
+    given = x0[0] if isinstance(x0, list) else x0  # in a list: ours to use up
+    if any(bool(v.imag.any()) for v in (b, given) if v is not None):
         return None
     N = halved(normal, device)
     if N is None:
@@ -346,7 +347,11 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
     ):
         return None
     pairs = Pairs(b.real)
-    start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
+    start = None
+    if given is not None:
+        start = [pairs.join(given.real).view(N.ishape)]
+        if isinstance(x0, list):
+            x0.clear()
 
     def image(x):
         return _complex_of(pairs, x, b)
@@ -1250,11 +1255,8 @@ def admm(
             return _places.each(alone, priors, stack, start).view(b.shape)
     split = None
     if not (recording or balance.wanted or monitor or precond is not None):
-        start = x0[0] if isinstance(x0, list) else x0
-        real = _in_pairs(normal, b, start, priors, balance, auto, device)
-        start = None
+        real = _in_pairs(normal, b, x0, priors, balance, auto, device)
         if real is not None:
-            _own(x0)  # it is not needed any more
             normal, b, x0, split = real
     G = [p.transform(tuple(b.shape)) for p in priors]
     # x, the residual of the linear system, and z and u of every prior or their
@@ -1385,8 +1387,8 @@ def _run_admm(
     device = b.device if device is None else device
     if precond is None and not apart and places is None and not paired:
         products = iters * inner["iters"]
-        own = isinstance(x0, list)  # nobody else holds it: turned, it goes
-        with _layout.Lending(priors, [b] if own else [b, x0], monitor) as lend:
+        own = isinstance(x0, list)  # its only holder, who lets go of it here
+        with _layout.Lending(priors, [b, None if own else x0], monitor) as lend:
             laid = _layout.plan(normal, priors, b, device, products, lend=lend)
             if laid is not None:
                 order, moved = laid

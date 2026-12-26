@@ -297,19 +297,28 @@ __global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigne
 	series_block<R, S, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.y, blockIdx.x, threadIdx.x, blockDim.x);
 }
 
+/* A kernel each: a unit may be compiled in parts (MRLANG_SERIES below), whose first says
+ * nothing of what the others launch. */
+template <unsigned R, unsigned S, unsigned N, class W, class L, class Map>
+bool launch_series(const Series& f, const Map& map, L l, const Strip& s)
+#if defined(MRLANG_PART) && (0 == MRLANG_PART)
+	;
+#else
+{
+	/* Strips next to each other run at the same time, and share what the memory hands
+	 * out at once: strips of 2 places, 32 slices of 256^2 with 4 coefficients and 8
+	 * coils, A40: 2.84 ms with the images side by side, 1.48 so. */
+	const dim3 grid((unsigned)((f.n[2] + s.T - 1) / s.T), (unsigned)f.n[0]);
+
+	series_kernel<R, S, N, W, L, Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
+	return cudaSuccess == cudaGetLastError();
+}
+#endif
+
 template <unsigned R, unsigned S, unsigned N, class W, class Map>
 bool series_held(const Series& f, const Map& map, Length length, const Strip& s)
 {
-	return by_length(length, [&](auto l) {
-
-		/* Strips next to each other run at the same time, and share what the memory hands
-		 * out at once: strips of 2 places, 32 slices of 256^2 with 4 coefficients and 8
-		 * coils, A40: 2.84 ms with the images side by side, 1.48 so. */
-		const dim3 grid((unsigned)((f.n[2] + s.T - 1) / s.T), (unsigned)f.n[0]);
-
-		series_kernel<R, S, N, W, decltype(l), Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
-		return cudaSuccess == cudaGetLastError();
-	});
+	return by_length(length, [&](auto l) { return launch_series<R, S, N, W, decltype(l), Map>(f, map, l, s); });
 }
 
 template <class W, class Map>
@@ -413,5 +422,53 @@ int series(const Series& f, const Map& map)
 #endif
 
 } // namespace mrlang_lines
+
+/* The parts of a unit with such a kernel (MRLANG_FIRST, lines.cuh): part 0 is the host's
+ * side, each of the others has one launch, for a number of coefficients, of sets, of places
+ * a thread, and a kind of length.  The compiler says how many there are (`emitSeries`). */
+#if defined(__CUDACC__) && defined(MRLANG_PART)
+
+namespace mrlang_lines MRLANG_LOCAL {
+
+struct SeriesPart {
+
+	unsigned R, S, N;	/* R is 0 beyond the last */
+};
+
+template <class W, bool Sets>
+constexpr SeriesPart series_part(unsigned at)
+{
+	if (std::is_void<W>::value) {
+
+		constexpr unsigned each[] = { 6, 8, 10, 12, MRLANG_SERIES_HELD };
+		return (at < 5) ? SeriesPart{ 1, 1, each[at] } : SeriesPart{ 0, 0, 0 };
+	}
+
+	for (unsigned R = 2; R <= MRLANG_COLUMNS_MOST; R++)
+		for (unsigned S = Sets ? 2 : 1; S <= (Sets ? R : 1); S++)
+			if ((0 == R % S) && (0 == at--))
+				return SeriesPart{ R, S, series_each_of(R) };
+
+	return SeriesPart{ 0, 0, 0 };
+}
+
+constexpr unsigned SERIES_AT = (0 < MRLANG_PART) ? (MRLANG_PART - 1) / 3 : 0;
+using SeriesL = std::conditional_t<(1 == MRLANG_PART % 3), Light, std::conditional_t<(2 == MRLANG_PART % 3), Wide, Heavy>>;
+
+} // namespace mrlang_lines
+
+#define MRLANG_SERIES_AT(W, SETS) mrlang_lines::series_part<W, SETS>(mrlang_lines::SERIES_AT)
+#if 0 == MRLANG_PART
+#define MRLANG_SERIES(MAP, W, SETS, PARTS) \
+	static_assert((1 == PARTS % 3) && (0 != mrlang_lines::series_part<W, SETS>(PARTS / 3 - 1).R) \
+			&& (0 == mrlang_lines::series_part<W, SETS>(PARTS / 3).R), "a kernel without a part");
+#else
+#define MRLANG_SERIES(MAP, W, SETS, PARTS) \
+	template bool mrlang_lines::launch_series<MRLANG_SERIES_AT(W, SETS).R, MRLANG_SERIES_AT(W, SETS).S, MRLANG_SERIES_AT(W, SETS).N, \
+			W, mrlang_lines::SeriesL, mrlang_lines::MAP>(const mrlang_lines::Series&, const mrlang_lines::MAP&, mrlang_lines::SeriesL, const mrlang_lines::Strip&);
+#endif
+#else
+#define MRLANG_SERIES(MAP, W, SETS, PARTS)
+#endif
 
 #endif

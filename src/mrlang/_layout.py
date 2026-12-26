@@ -425,6 +425,8 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
         return None
     if found.corner is not None or found.maps.device != b.device:
         return None
+    if all(_runtime.transforms(n) for n in b.shape[1:]) and _flat(normal, (0,)):
+        return None  # the planes that lie one behind the other already will do
     if not all(_runtime.transforms(n) for n in found.image[1:]):
         return None
     priors = [moved(p, found.order) for p in priors]
@@ -640,6 +642,10 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     C, w = normal._factors()[-1], found.between
     if not _cost.columned(C.oshape[0], C.ishape, card):
         return None
+    if card and not lead:  # alike along the first axis as well: planes as they lie
+        flat = outermost(normal, device)
+        if flat is not None and flat._whole:  # 40 x 256 x 256, A40: 1.8 ms for 6.1
+            return flat
     if card and not all(_runtime.transforms(n) for n in C.ishape[lead : lead + 2]):
         return None
     if card and lead and C.ishape[0] > 1:

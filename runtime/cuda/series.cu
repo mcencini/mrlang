@@ -281,6 +281,10 @@ template <int P> __global__ void k_within(Within q, const cx *in, cx *out) {
   for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < q.voxels; v += int64_t(gridDim.x) * blockDim.x)
     within<P>(q, in, out, v);
 }
+template <int P> __global__ void k_halfway(Within q, const cx *in, cx *out) {
+  for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < q.voxels; v += int64_t(gridDim.x) * blockDim.x)
+    halfway<P>(q, in, out, v);
+}
 __global__ void k_behind(Within q, int64_t count, const cx *in, cx *out) {
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += int64_t(gridDim.x) * blockDim.x)
     behind(q, in, out, i);
@@ -307,7 +311,10 @@ template <int P> struct Factor {
 };
 template <int P> struct Divided {
   static void run(const Within &q, const cx *in, cx *out, cudaStream_t stream) {
-    k_within<P><<<blocks_of(q.voxels), 256, 0, stream>>>(q, in, out);
+    if (q.part)
+      k_halfway<P><<<blocks_of(q.voxels), 256, 0, stream>>>(q, in, out);
+    else
+      k_within<P><<<blocks_of(q.voxels), 256, 0, stream>>>(q, in, out);
   }
 };
 
@@ -322,7 +329,7 @@ extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cuda_within(const cx *in, const cx *, cx *out, cx *, const Within *q, void *queue) {
   const cudaStream_t stream = static_cast<cudaStream_t>(queue);
   const int64_t maps = q->maps * q->voxels, rest = q->pages * q->voxels - maps;
-  if (rest > 0)
+  if (rest > 0 && q->part != BACK)
     k_behind<<<blocks_of(rest), 256, 0, stream>>>(*q, rest, in + maps, out + maps);
   if (!of_voxels<Divided>(q->count, *q, in, out, stream))
     return 1;
