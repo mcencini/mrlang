@@ -69,6 +69,14 @@ struct Cut {
   constexpr explicit operator bool() const { return W != 0; }
 };
 
+/// Places of a volume's readout that go through all coils together (strips.cuh): so many
+/// that what waits between two passes is no more than one coil's volume, whole pieces of
+/// memory.
+constexpr size_t piece(size_t nx, size_t coils) {
+  const size_t whole = nx / coils / 8 * 8, least = whole < 8 ? 8 : whole;
+  return least < nx ? least : nx;
+}
+
 /// Columns beside each other in the pass along the first axis: a sector of the cache.
 constexpr size_t CUT_COLUMNS = 4;
 

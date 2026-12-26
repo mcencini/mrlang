@@ -174,6 +174,19 @@ class _Bank(Later):
         return self.made
 
 
+class Reshaped(Later):
+    """The maps of a :class:`_Bank` as a tensor of another shape: one set for both."""
+
+    def __init__(self, bank: _Bank, shape: Sequence[int]) -> None:
+        self.bank, self.shape = bank, tuple(shape)
+
+    def _moved(self, move) -> Reshaped:
+        return Reshaped(self.bank._moved(move), self.shape)
+
+    def make(self) -> torch.Tensor:
+        return self.bank.make().view(self.shape)
+
+
 class CoilKernels(Coils):
     """:class:`Coils` with the sensitivities given as k-space kernels
     ``(coils, *size)`` (see :func:`coil_kernels`).

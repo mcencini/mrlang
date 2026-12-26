@@ -703,11 +703,14 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
         w = adjoint.getInput();
       auto matrix = w.getDefiningOp<MixOp>();
       auto weights = w.getDefiningOp<MultiplyOp>();
-      // One matrix across the coefficients, or patterns where there are none.
-      if (rank == 4 ? !matrix || !matrix.getPacked() || matrix.getAxis() != 1 ||
-                          f.size() != 1
-                    : !weights || rankIn(w) != rankOut(w))
+      // One matrix across the coefficients, or patterns where there are none.  Flat
+      // images may have coefficients where a volume has its first axis.
+      if (matrix ? !matrix.getPacked() || matrix.getAxis() != 1 || f.size() != 1 ||
+                       (rank == 3 && axes.size() == 3)
+                 : rank == 4 || !weights || rankIn(w) != rankOut(w))
         return failure();
+      if (matrix && rank == 3)
+        apart.erase(0);
       Value of = matrix ? matrix.getWeights() : weights.getWeights();
       auto type = cast<RankedTensorType>(of.getType());
       const int64_t lead = 3 - (type.getRank() - bool(matrix));
