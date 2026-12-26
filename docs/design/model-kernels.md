@@ -86,6 +86,20 @@ A loop over the voxels by hand takes them one by one, the compiler's as many as 
 has lanes.  A card's thread takes 35 to 48 registers.  With a smooth map its products with the
 others are made too, and not read: two volumes more for a moment.
 
+On an A40 (20a21f2b, `bench/voxel_matrices.py`, 60 images, three maps, 192^3); a call holds
+190 MiB at its peak, of which 189 are the result:
+
+| derivative | read | time | rate |
+| --- | --- | --- | --- |
+| half precision, the signals its last column | 2.4 GiB | 4.8 ms | 544 GB/s |
+| half precision | 5.5 GiB | 11.1 ms | 535 GB/s |
+| complex | 12.7 GiB | 23.3 ms | 583 GB/s |
+| a decay, worked out on the way | 0.2 GiB | 3.2 ms | bound by arithmetic |
+
+The first three are as fast as the card's memory (some 550 GB/s): no kernel could be faster
+without reading less.  The errors against double precision are 1e-7.  `factor` takes 0.6 ms
+(82 MiB, its result) and `within` 1.0 ms (162 MiB, its result).
+
 By hand stay its next steps, `factor` and `within` in `runtime/series.h`: a Cholesky factor
 and its inverse in each voxel.  They see no images and take little of a fit; written as one
 place's arithmetic they could become `mri-share-places`' as well.
@@ -110,4 +124,4 @@ of our own in place of cuFFT's.  These take 2.4 ms there and back on this grid a
 coil maps included, about what cuFFT takes inside the product (2.4 ms); what is left to win
 is a pass over each image, written and read again, twice: 0.4 of 3.8 ms, and perhaps 0.25
 by the ball.  With `tools.coarse_to_fine` a fit has five such products at full size, so it
-would gain a few of its 40 seconds.  Not built.
+would gain a few of its 38 seconds.  Not built.

@@ -581,9 +581,8 @@ class Native:
             start = self._early(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
         if isinstance(e, torch.Tensor) and e.requires_grad:
-            # A tensor of its own: a spent one gives its memory to the sum below, and
-            # ``step.resume`` reads it after that.
-            e = e.detach()
+            # The same tensor where this step has its memory: ``alone`` counts others.
+            e = e.detach_() if id(e) in self.spent and not e._is_view() else e.detach()
         at = self._in(b)
         x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
         left = self._made(self.step.resume(self._in(e), at), b.shape)
@@ -921,7 +920,11 @@ class _Step(Once):
         ctx.aside = list(map(_stream.aside, saved, sizes))
         ctx.early = None
         stay = zip(saved, ctx.aside, strict=True)
-        ctx.save_for_backward(*(t if away is None else None for t, away in stay))
+        # Another tensor of the same memory: a hook of ``saved_tensors_hooks`` may hold
+        # what it gets as an object of Python, which ``alone`` could not count.
+        ctx.save_for_backward(
+            *(t.detach() if away is None else None for t, away in stay)
+        )
         return tuple(made)
 
     @staticmethod
