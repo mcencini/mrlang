@@ -30,6 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
+from every_weight import completed  # noqa: E402
 from mrlang import _apply, _coils, _encodings, _gridded, _lattice, _layout  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
@@ -433,26 +434,23 @@ def catalog() -> list[mr.LinearOperator]:
                 Kb = mr.Diagonal(transfer, (2, *small), storage=storage)
                 Nb = phased(Kb, (2, *small), ndim)
                 ops.append(Nb)
-                for maps in (None, torch.bfloat16):
-                    C = mr.Coils(c(2, *small), small, storage=maps)
-                    ops.append(C.H @ Nb @ C)
+                C = mr.Coils(c(2, *small), small)
+                ops.append(C.H @ Nb @ C)
                 # Items with a function each, side by side under one coil
                 # loop (mrlang._encodings.items_normal).
                 if not transfer.is_complex() and ndim > 1:
                     Ki = mr.Diagonal(r(2, *small), (2, 2, *small), storage=storage)
                     Ni = phased(Ki, (2, 2, *small), ndim)
-                    for maps in (None, torch.bfloat16):
-                        Ci = mr.Coils(c(2, *small), (2, *small), storage=maps)
-                        ops.append(Ci.H @ Ni @ Ci)
+                    Ci = mr.Coils(c(2, *small), (2, *small))
+                    ops.append(Ci.H @ Ni @ Ci)
                 # A stack of stars or spirals decoupled along z: every
                 # slice through the same 2-D function (mr.Sense finds it).
                 if ndim == 2:
                     stack = (2, 2, *small)
                     Ns = phased(mr.Diagonal(transfer, stack, storage=storage), stack, 2)
                     ops.append(Ns)
-                    for maps in (None, torch.bfloat16):
-                        C = mr.Coils(c(*stack), stack[1:], storage=maps)
-                        ops.append(C.H @ Ns @ C)
+                    C = mr.Coils(c(*stack), stack[1:])
+                    ops.append(C.H @ Ns @ C)
     # A volume whose pattern does not vary along the readout, with that axis
     # in front (mrlang._layout): flat images that share a pattern, or a matrix
     # across their coefficients, each place with maps of its own.
@@ -664,9 +662,8 @@ def catalog() -> list[mr.LinearOperator]:
                 N = Z.H @ F.H @ K @ F @ Z
                 ops.append(N)
                 if lead:
-                    for storage in (None, torch.bfloat16):
-                        C = mr.Coils(c(2, *small), small, storage=storage)
-                        ops.append(C.H @ N @ C)
+                    C = mr.Coils(c(2, *small), small)
+                    ops.append(C.H @ N @ C)
                     # Sets of maps, whose images each coil sees added up.
                     M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
                     ops.append(M.H @ N @ M)
@@ -677,17 +674,14 @@ def catalog() -> list[mr.LinearOperator]:
         for kept in (None, torch.bfloat16):
             N = Z.H @ F.H @ mr.Diagonal(r(2, *big), full, storage=kept) @ F @ Z
             ops.append(N)
-            for storage in (None, torch.bfloat16):
-                C = mr.Coils(c(2, *small), (2, *small), storage=storage)
-                ops.append(C.H @ N @ C)
+            C = mr.Coils(c(2, *small), (2, *small))
+            ops.append(C.H @ N @ C)
             # Every slice of a stack through one 2-D function, or several
             # images or volumes along one trajectory.
             N = Z.H @ F.H @ mr.Diagonal(r(*big), full, storage=kept) @ F @ Z
             ops.append(N)
-            for storage in (None, torch.bfloat16):
-                own = (2, 2) if ndim == 2 else (2, 1)
-                C = mr.Coils(c(*own, *small), (2, *small), storage=storage)
-                ops.append(C.H @ N @ C)
+            C = mr.Coils(c(2, 2, *small), (2, *small))
+            ops.append(C.H @ N @ C)
         # With a subspace basis: the packed matrix across coefficients.
         for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
             T = weights(3, *big)
@@ -752,12 +746,11 @@ def catalog() -> list[mr.LinearOperator]:
             K = mr.Diagonal(r(*big), big, storage=kept)
             N = ramped(Z.H @ F.H @ K @ F @ Z, small)
             ops.append(N)
-            for storage in (None, torch.bfloat16):
-                C = mr.Coils(c(2, *small), small, storage=storage)
-                Zl = Pad((2, *small), (2, *big), corner=True)
-                Fl = mr.FFT((2, *big), axes=(1, 2, 3), centred=False)
-                Kl = mr.Diagonal(r(*big), (2, *big), storage=kept)
-                ops.append(C.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ C)
+            C = mr.Coils(c(2, *small), small)
+            Zl = Pad((2, *small), (2, *big), corner=True)
+            Fl = mr.FFT((2, *big), axes=(1, 2, 3), centred=False)
+            Kl = mr.Diagonal(r(*big), (2, *big), storage=kept)
+            ops.append(C.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ C)
         for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
             T = weights(3, *big)
             full = (2, *big)
@@ -806,7 +799,7 @@ def catalog() -> list[mr.LinearOperator]:
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
-    return ops
+    return completed(ops)
 
 
 def _folded_kernels() -> list[mr.LinearOperator]:
@@ -1021,7 +1014,7 @@ def model_catalog() -> list[mr.LinearOperator]:
     # The same for a list of voxels.
     J = mr.Mix(r(2, 3, 2).to(torch.bfloat16), (3, 2), axis=0)
     J = J @ mr.RealPart((3, 2), 2, c(2))
-    return [*ops, J, J.H, J.N]
+    return completed([*ops, J, J.H, J.N])
 
 
 def _around_a_model(J: mr.LinearOperator, ndim: int) -> list[mr.LinearOperator]:
