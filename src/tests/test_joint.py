@@ -311,8 +311,6 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     k = spokes(len(TIMES), 3, device)
     apart = [1] * 16
     if together == 6:  # the encodings an image each, the passes together
-        if not hasattr(series_library(device), f"mrlang_{device}_series_apart"):
-            pytest.skip("the module is not built here")
         monkeypatch.setattr(_encodings, "items_normal", lambda *_: None)
         apart = [6, 6, 4]
     if fused and together == 1:
@@ -355,10 +353,8 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
     time as well."""
     from mrlang import _joint
     from mrlang._model import _Problem
-    from mrlang._samples import Factors, FewSamples
+    from mrlang._samples import FewSamples
 
-    if not Factors.serves(device):
-        pytest.skip("the module is not built here")
     monkeypatch.setattr(FewSamples, "MOST", {device: 0})
     monkeypatch.setattr(_joint.FrameByFrame, "FUSED", ())
     if kind == "held":
@@ -595,110 +591,6 @@ def test_maps_stay_within_their_bounds_between_steps(samples, monkeypatch):
     assert rel(mr.irgnm(F, y, begun, **how), x) < 1e-3
 
 
-@pytest.mark.parametrize("real", [True, False])
-def test_the_pass_of_a_card_on_the_host(real, tmp_path):
-    """runtime/cuda/series.cu against PyTorch, and the host's module with it."""
-    import ctypes
-
-    import card_on_host
-    from mrlang._joint import Seen
-    from mrlang._runtime import series_library
-
-    runs = []
-    if (host := series_library("cpu")) is not None:
-        runs.append((host.mrlang_cpu_series, ()))
-    if card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
-        runs.append((card_on_host.build("series", tmp_path), (None,)))
-    if not runs:
-        pytest.skip("neither the module nor its sources and a compiler")
-    maps, frames, voxels = 3, 5, 700  # not a whole number of blocks
-    S, s = cplx(COILS, voxels, seed=1), cplx(frames, voxels, seed=2)
-    w = cplx(frames, maps, voxels, seed=3)
-    w = w.real.to(torch.bfloat16).contiguous() if real else w
-    z = cplx(maps + COILS, voxels, seed=4)
-    full = w.to(torch.complex64)
-    images = S[:, None] * torch.einsum("tmv,mv->tv", full, z[:maps])
-    images += s * z[maps:, None]
-    v = cplx(COILS, frames, voxels, seed=5)
-    back = torch.einsum("tmv,cv,ctv->mv", full.conj(), S.conj(), v)
-    back = z + 0.5 * torch.cat([back, (s.conj() * v).sum(1)])
-    for run, stream in runs:
-        run.argtypes = [ctypes.c_void_p] * (5 + len(stream))
-        for way, given, want in (
-            (0, z, images),
-            (1, v, back),
-            (2, z, images),
-            (3, v, back),
-        ):
-            gather, apart = way & 1, way & 2  # apart: the coils of an image together
-            if apart and stream == () and not hasattr(host, "mrlang_cpu_series_apart"):
-                continue  # a library of before
-            if apart and gather:
-                given = given.transpose(0, 1).contiguous()
-            elif apart:
-                want = want.transpose(0, 1)
-            out = z.clone() if gather else torch.empty(want.shape) + 0j
-            at = [t.data_ptr() for t in (S, s, w)]
-            p = Seen(*at, 0.5, maps, COILS, frames, voxels, real, way)
-            arrays = (given.data_ptr(), None, out.data_ptr(), None)
-            assert run(*arrays, ctypes.byref(p), *stream) == 0
-            assert rel(out, want) < 1e-5
-
-
-@pytest.mark.parametrize("maps", [2, 3, 4])
-@pytest.mark.parametrize("kind", ["complex", "real", "amplitude", "product"])
-def test_images_of_a_coil_together_on_the_host(kind, maps, tmp_path):
-    """The same for several images of one coil, which a card's kernel for 3 or 4
-    maps takes in one thread: matrices, the signal as the last of them times an
-    amplitude, and both made of the maps."""
-    import ctypes
-
-    import card_on_host
-    from mrlang._joint import Seen, _series_at
-    from mrlang._runtime import series_library
-    from mrlang._samples import Factors
-
-    runs, host = [], series_library("cpu")
-    if hasattr(host, "mrlang_cpu_series_together"):
-        runs.append((host.mrlang_cpu_series, ()))
-    if card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
-        runs.append((card_on_host.build("series", tmp_path), (None,)))
-    if not runs:
-        pytest.skip("neither the module nor its sources and a compiler")
-    frames, voxels = 5, 700
-    S, s = cplx(1, voxels, seed=1), cplx(frames, voxels, seed=2)
-    w = cplx(frames, maps, voxels, seed=3)
-    if kind in ("real", "amplitude"):
-        w = w.real.to(torch.bfloat16).contiguous()
-    full, signals, of = w.to(torch.complex64), s, s
-    if kind == "amplitude":
-        of = s[0].contiguous()
-        signals = full[:, -1] * of
-    if kind == "product":
-        x, a, b = cplx(maps, voxels, seed=4), *cplx(2, frames, maps, seed=5)
-        rate, after = torch.rand(1, voxels), torch.rand(3)
-        times = [2, 0, 1, 1, 2]
-        w = Factors(x, a, b, after[times], rate)
-        full = b[..., None] * torch.exp(-after[times][:, None, None] * rate)
-        full = a[..., None] + full
-        signals, of = (full * x)[:, 1:].sum(1), None
-    z = cplx(maps + 1, voxels, seed=6)
-    images = S * torch.einsum("tmv,mv->tv", full, z[:maps]) + signals * z[maps]
-    v = cplx(frames, voxels, seed=7)
-    back = torch.einsum("tmv,v,tv->mv", full.conj(), S[0].conj(), v)
-    back = z + 0.5 * torch.cat([back, (signals.conj() * v).sum(0, keepdim=True)])
-    at, real = _series_at(of, w, 0)
-    for run, stream in runs:
-        run.argtypes = [ctypes.c_void_p] * (5 + len(stream))
-        for gather, given, want in ((0, z, images), (1, v, back)):
-            way = gather | (4 if kind == "amplitude" else 0)
-            out = z.clone() if gather else torch.empty(want.shape) + 0j
-            p = Seen(S.data_ptr(), *at, 0.5, maps, 1, frames, voxels, real, way)
-            arrays = (given.data_ptr(), None, out.data_ptr(), None)
-            assert run(*arrays, ctypes.byref(p), *stream) == 0
-            assert rel(out, want) < 1e-5
-
-
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("weighted", [False, True])
 def test_few_samples_an_image(weighted, device, monkeypatch):
@@ -706,7 +598,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     they take by convolutions."""
     from mrlang._model import _Problem
     from mrlang._runtime import series_library
-    from mrlang._samples import Factors, FewSamples
+    from mrlang._samples import FewSamples
 
     if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
         pytest.skip("the module is not built here")
@@ -722,8 +614,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     y = cplx(*F.oshape, seed=5, device=device)
     d = cplx(*G.ishape, seed=6, device=device)
     # The kernels make the derivative themselves, not in bfloat16.
-    if Factors.serves(device):
-        G.model._approximate = lambda x, _: G.model._evaluate_and_linearize(x)
+    G.model._approximate = lambda x, _: G.model._evaluate_and_linearize(x)
     found = []
     for most in (16, 0):
         monkeypatch.setattr(FewSamples, "MOST", {device: most})
@@ -755,8 +646,6 @@ def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     if where == "cpu":
         library = series_library("cpu")
         run = getattr(library, "mrlang_cpu_few_samples", None)
-        if kind in ("a product", "decays") and not Factors.serves("cpu"):
-            run = None
     elif card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
         library = card_on_host.library("series", tmp_path)
         run = library.mrlang_cuda_few_samples
@@ -827,17 +716,6 @@ def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     if where == "cpu":
         both = ran(z, z.clone(), True, True, True)
         assert rel(both - z, back(energy * there) - z) < 1e-3
-    # The passes over the voxels, for encodings with more samples.
-    run = getattr(library, f"mrlang_{'cpu' if where == 'cpu' else 'cuda'}_series")
-    run.argtypes, run.restype = [ctypes.c_void_p] * (5 + len(stream)), ctypes.c_int64
-    v, seen.factor = cplx(*images.shape, seed=6), 2.0
-    onto = torch.einsum("tmv,cv,ctv->mv", full.conj(), S.conj(), 2 * v)
-    onto = z + torch.cat([onto, (s.conj() * 2 * v).sum(1)])
-    ways = (0, z, torch.empty_like(v), images), (1, v, z.clone(), onto)
-    for seen.gather, given, out, want in ways:
-        arrays = (given.data_ptr(), None, out.data_ptr(), None)
-        assert run(*arrays, ctypes.byref(seen), *stream) == 0
-        assert rel(out, want) < 1e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -9,7 +9,7 @@ whose maps are unknown too, as kernels of the compiler::
 other in one array.  Forward and adjoint are ``mri.joint``; what makes it one loop over
 the voxels, in which all images share what they read, is ``mri-share-places``
 (compiler/lib/Dialect/MRI/SharePlaces.cpp).  A kernel takes up to four or eight coils,
-whose sums it keeps in registers.  runtime/series.h has the same by hand.
+whose sums it keeps in registers.
 """
 
 from __future__ import annotations
@@ -195,9 +195,6 @@ class Between:
     ``w`` is a tensor or `Factors`; ``s`` the signals of all images, or an amplitude,
     or None with `Factors`."""
 
-    #: Whether these kernels are taken where they are installed.
-    GENERATED = True
-
     def __init__(self, s: torch.Tensor | None, w, S: torch.Tensor) -> None:
         self.S, self.voxels, self.linear = S.flatten(1), S[0].numel(), 0
         self.formula: tuple = ()
@@ -230,6 +227,11 @@ class Between:
             self.pieces.append((c, next(n for n in sizes if n <= len(S) - c)))
             c += self.pieces[-1][1]
 
+    def served(self) -> bool:
+        """Whether there are kernels for such a derivative: for up to six maps, or by
+        one of the formulas, where the models' library is installed."""
+        return None not in (self.kernel(False, 1), self.kernel(True, 1))
+
     def kernel(self, gather: bool, coils: int):
         """The kernel for so many coils, or None."""
         if self.kind is None:
@@ -246,9 +248,7 @@ class Between:
     def calls(self, t: int, count: int, gather: bool, factor, apart: bool, x=0, u=0):
         """The kernels of a pass over ``count`` images from ``t`` on, each with its
         arguments and the place among them of the array it writes; ``x`` and ``u``
-        are the addresses of the maps and of the images.  None: there are none."""
-        if self.kind is None:
-            return None
+        are the addresses of the maps and of the images."""
         given = []
         for (at, _, zero, size, *rest), step in self.words:
             at += t * step
@@ -261,7 +261,10 @@ class Between:
         for c, n in self.pieces:
             fn = self.kernel(gather, n)
             if fn is None:
-                return None
+                raise RuntimeError(
+                    f"the models' library has no kernel for {self.maps} maps, "
+                    f"{self.kind}"
+                )
             images = [u, u, c * steps[0], n, count, voxels, *steps, 1]
             source, target = (images, unknowns) if gather else (unknowns, images)
             at = S + c * voxels * self.S.element_size()
@@ -270,36 +273,27 @@ class Between:
             out.append((fn, words + target, len(words)))
         return out
 
-    def __call__(self, t: int, gather: bool, x, u, factor=1.0, apart=False) -> bool:
+    def __call__(self, t: int, gather: bool, x, u, factor=1.0, apart=False) -> None:
         """Between ``x``, the maps and the coils' changes behind them, and the images
         ``u`` from ``t`` on, ``(coils, images, *spatial)`` or, ``apart``, ``(images,
-        coils, *spatial)``.  False where there is no such kernel: nothing is done."""
+        coils, *spatial)``."""
         x, u = x.view(-1), u.view(-1)  # in one piece: they are given by address
         count = len(u) // (len(self.S) * self.voxels)
         ends = x.data_ptr(), u.data_ptr()
-        calls, device = (
-            self.calls(t, count, gather, factor, apart, *ends),
-            self.S.device,
-        )
-        if calls is None:
-            return False
+        calls = self.calls(t, count, gather, factor, apart, *ends)
+        device = self.S.device
         here = device.type == "cpu" or torch.cuda.current_device() == device.index
         with contextlib.nullcontext() if here else torch.cuda.device(device):
             for fn, words, _ in calls:
                 call(fn, *words, kind=device.type)
-        return True
 
     def add_steps(
         self, program, x: int, u: int, t: int, count: int, gather: bool, factor, apart
-    ) -> bool:
+    ) -> None:
         """The same as steps of a solver, between its arrays ``x`` and ``u``."""
-        calls = self.calls(t, count, gather, factor, apart)
-        if calls is None:
-            return False
-        for fn, words, slot in calls:
+        for fn, words, slot in self.calls(t, count, gather, factor, apart):
             fn, ends = ctypes.cast(fn, ctypes.c_void_p), (u, x) if gather else (x, u)
             program.call(fn, words, slot, *ends, keep=self)
-        return True
 
 
 def bits(factor: float) -> int:

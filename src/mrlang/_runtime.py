@@ -542,8 +542,8 @@ def adjoint_library(kind: str) -> ctypes.CDLL | None:
 _SMALL: dict[tuple[str, str], ctypes.CDLL | None] = {}
 
 
-def _module(name: str, kind: str, arguments: list) -> ctypes.CDLL | None:
-    """A hand-written module with one entry, ``mrlang_{kind}_{name}``, or None
+def _module(name: str, kind: str, arguments: list, entry="") -> ctypes.CDLL | None:
+    """A hand-written module with one entry, ``mrlang_{kind}_{entry or name}``, or None
     where it is not built.  On a card a stream follows its arguments."""
     if (name, kind) not in _SMALL:
         lib = None
@@ -552,7 +552,7 @@ def _module(name: str, kind: str, arguments: list) -> ctypes.CDLL | None:
             if kind == "cpu":
                 _preload_openmp()
             lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
-            fn = getattr(lib, f"mrlang_{kind}_{name}")
+            fn = getattr(lib, f"mrlang_{kind}_{entry or name}")
             fn.restype = ctypes.c_int64
             fn.argtypes = arguments + [ctypes.c_void_p] * (kind == "cuda")
         _SMALL[name, kind] = lib
@@ -585,12 +585,8 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 
 
 def series_library(kind: str) -> ctypes.CDLL | None:
-    """A model's derivative seen by unknown coils (runtime/series.h)."""
-    lib = _module("series", kind, [ctypes.c_void_p] * 5)
-    if (run := getattr(lib, f"mrlang_{kind}_few_samples", None)) is not None:
-        run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
-        run.restype = ctypes.c_int64
-    return lib
+    """Images of few samples, with unknown coils or known ones (runtime/series.h)."""
+    return _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
 
 
 def repeats_library(kind: str) -> ctypes.CDLL | None:

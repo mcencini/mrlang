@@ -29,7 +29,6 @@ from ._between import Between
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._precond import Voxelwise, WithinVoxels
-from ._runtime import series_library
 from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
 
@@ -525,7 +524,6 @@ class FrameByFrame:
             and isinstance(E, _Block)
             and (E.iaxis, E.oaxis, E.inew, E.onew) == (1, 1, True, True)
             and y.dtype == torch.complex64
-            and series_library(y.device.type) is not None
         )
 
     def groups(self) -> list[tuple[int, int, float, LinearOperator]]:
@@ -546,10 +544,7 @@ class FrameByFrame:
                     # Made for this alone, as the group keeps a copy of them.
                     alone = [A._normal() for _, A in terms]
                     N = items_normal(alone, coils, spatial)
-                    if N is None and hasattr(
-                        series_library(self.y.device.type),
-                        f"mrlang_{self.y.device.type}_series_apart",
-                    ):
+                    if N is None:
                         # The passes over the voxels together, not the encodings:
                         # at 6 coils of 160 x 160 on an A40 they are a third of
                         # the time, most of it launches of small kernels.
@@ -566,7 +561,7 @@ class FrameByFrame:
         in every pass, where the model has a formula for it.  Not where a line
         kernel for the whole reads them."""
         model, kind = self.G.model, self.y.device.type
-        if not hasattr(model, "_made_of") or not Factors.serves(kind):
+        if not hasattr(model, "_made_of"):
             return False
         if self.few is not None or len(self.shape) != 3 or kind not in self.FUSED:
             return True
@@ -601,6 +596,11 @@ class FrameByFrame:
             and large
         )
 
+    def _served(self, s: torch.Tensor | None, w) -> bool:
+        """Whether there are kernels for the signals ``s`` and their derivative."""
+        like = self.y.new_empty((1, *self.shape[1:]))
+        return self.few is not None or Between(s, w, like).served()
+
     def step(self, x: torch.Tensor, about: bool = False):
         """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the
         model's derivative is not a matrix per voxel.  ``about``: the first with
@@ -614,7 +614,7 @@ class FrameByFrame:
         p = x[: self.G.maps]
         if made is None and self.each_coil() and hasattr(model, "_halves"):
             images = model._halves(p)
-            if images is not None:
+            if images is not None and self._served(images[0].amplitude, images[0].w):
                 normal = _CoilByCoil(self, x, images[0], images[0].w, images[1])
                 gradient = normal.gradient(self.y, x if about else None)
                 images[0].round()
@@ -631,6 +631,8 @@ class FrameByFrame:
             real = functools.reduce(operator.matmul, factors[1:])
             if w.shape != (*s.shape[:1], *p.shape):
                 return None
+        if not self._served(s, w):
+            return None
         if self.each_coil():
             normal = _CoilByCoil(self, x, s, w, real)
             return normal.gradient(self.y, x if about else None), normal
@@ -679,14 +681,6 @@ class FrameByFrame:
         return normal.after(out, None), normal
 
 
-def _series_pass(device: torch.device) -> tuple:
-    """The pass over the voxels (runtime/series.h), and what follows its arguments."""
-    kind, stream = device.type, ()
-    if kind == "cuda":
-        stream = (torch.cuda.current_stream(device).cuda_stream,)
-    return getattr(series_library(kind), f"mrlang_{kind}_series"), stream
-
-
 def _series_at(s, w, t: int) -> tuple[tuple, int]:
     """Where the images ``s``, from ``t`` on, and their derivative are, and of
     what kind."""
@@ -718,7 +712,6 @@ def _within(
     z = one.new_zeros((maps + 1, *one.shape))
     u = z.new_empty((P, *one.shape))
     B = u.real.new_zeros((P * (P + 1) // 2, *one.shape))
-    run, stream = _series_pass(one.device)
     pairs = [(i, j) for i in range(P) for j in range(i + 1)]
     s = getattr(normal.s, "amplitude", normal.s)  # of `Halves`
     between = Between(s, normal.w, one[None])
@@ -726,14 +719,7 @@ def _within(
     def seen(t: int, p: int, to: torch.Tensor) -> None:
         """Image ``t`` for a change of one in ``p``, behind a coil of ones."""
         z[p] = 1
-        if Between.GENERATED and between(t, False, z, to):
-            z[p] = 0
-            return
-        s = None if normal.s is None else normal.s[t]
-        at, kind = _series_at(s, normal.w, t)
-        problem = Seen(one.data_ptr(), *at, 1.0, maps, 1, 1, one.numel(), kind, 0)
-        if run(z.data_ptr(), None, to.data_ptr(), None, ctypes.byref(problem), *stream):
-            raise RuntimeError("a pass over a series failed or could not be launched")
+        between(t, False, z, to)
         z[p] = 0
 
     size = real.scale.abs()
@@ -794,31 +780,19 @@ class _FramedNormal(LinearOperator):
     def H(self) -> LinearOperator:
         return self
 
-    def _seen(
-        self, t: int, count: int, factor: float, gather: bool, apart: bool = False
-    ) -> Seen:
-        coils, voxels = self.S.shape[0], self.S[0].numel()
-        s = None if self.s is None else self.s[t:]
-        at, real = _series_at(s, self.w, t)
-        way = gather | apart << 1  # GATHER, APART in runtime/series.h
-        numbers = factor, self.maps, coils, count, voxels, real, way
-        return Seen(self.S.data_ptr(), *at, *numbers)
-
     def seen_all(self) -> Seen:
-        return self._seen(0, self.images, 1.0, False)
+        """All images, as the kernels for few samples take them."""
+        at, real = _series_at(self.s, self.w, 0)
+        voxels = self.S[0].numel()
+        numbers = 1.0, self.maps, len(self.S), self.images, voxels, real, 0
+        return Seen(self.S.data_ptr(), *at, *numbers)
 
     def pass_(self, t, count, factor: float, gather: bool, x, y, apart=False) -> None:
         """From ``x`` to ``y``: the unknowns to the images of all coils, ``(coils,
         images, *spatial)`` or, ``apart``, ``(images, coils, *spatial)``, or to
         ``gather`` from these."""
         ends = (y, x) if gather else (x, y)
-        if Between.GENERATED and self.between(t, gather, *ends, factor, apart):
-            return
-        run, stream = _series_pass(self.S.device)
-        seen = self._seen(t, count, factor, gather, apart)
-        at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(seen))
-        if run(*at, *stream):
-            raise RuntimeError("a pass over a series failed or could not be launched")
+        self.between(t, gather, *ends, factor, apart)
 
     @staticmethod
     def encoded(N, u: torch.Tensor) -> torch.Tensor:
@@ -870,8 +844,7 @@ class _FramedNormal(LinearOperator):
     def _as_steps(self, program, x: int, y: int) -> None:
         """The same as steps of a solver, which then come back to Python only
         for the smooth maps."""
-        pool, (run, stream) = program.pool, _series_pass(self.S.device)
-        fn = ctypes.cast(run, ctypes.c_void_p)
+        pool = program.pool
         coils, spatial = self.S.shape[0], self.S.shape[1:]
         z, g = pool.temporary(self.wide), pool.temporary(self.wide)
         there = types.SimpleNamespace(ishape=self.ishape, oshape=self.wide)
@@ -879,14 +852,7 @@ class _FramedNormal(LinearOperator):
 
         def seen(at: int, to: int, t, count, factor, gather, apart=False) -> None:
             ends = (to, at) if gather else (at, to)
-            what = t, count, factor, gather, apart
-            if Between.GENERATED and self.between.add_steps(
-                program, *ends, t, count, gather, factor, apart
-            ):
-                return
-            problem = self._seen(*what)
-            words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
-            program.call(fn, words, 2, at, to, keep=problem)
+            self.between.add_steps(program, *ends, t, count, gather, factor, apart)
 
         program.host(self.before, x, z, "the smooth coil maps", there)
         if self.fused is not None:
@@ -949,9 +915,7 @@ class _CoilByCoil(LinearOperator):
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
         self.density = step.density
-        kind = x.device.type
-        served = hasattr(series_library(kind), f"mrlang_{kind}_series_together")
-        self.together = self.TOGETHER.get(kind, 1) if served else 0
+        self.together = self.TOGETHER.get(x.device.type, 1)
         self.ishape = self.oshape = step.shape
 
     @property
@@ -966,23 +930,13 @@ class _CoilByCoil(LinearOperator):
             between.S, at = S.flatten(1), t
         else:  # of the derivative the images from `t` on, as `s` has them
             between, at = Between(s, self.w[t:], S), 0
-        if Between.GENERATED and between(at, gather, x, u[None], scale):
-            return
-        run, stream = _series_pass(S.device)
-        at, real = _series_at(s, self.w, t)
-        way = gather | (4 if s is not None and s.dim() == len(S.shape) - 1 else 0)
-        numbers = scale, self.maps, 1, len(u), S.numel(), real, way
-        seen = Seen(S.data_ptr(), *at, *numbers)
-        there = (u, x) if gather else (x, u)
-        ends = there[0].data_ptr(), None, there[1].data_ptr(), None
-        if run(*ends, ctypes.byref(seen), *stream):
-            raise RuntimeError("a pass over a series failed or could not be launched")
+        between(at, gather, x, u[None], scale)
 
     def _signals(self, t: int, count: int):
         """What the pass is told of ``count`` signals from ``t`` on."""
         if self.s is None or torch.is_tensor(self.s):
             return None if self.s is None else self.s[t : t + count]
-        if self.s.rest is None and self.together > 0:
+        if self.s.rest is None:
             return self.s.amplitude
         return torch.stack([self.s[i] for i in range(t, t + count)])
 
@@ -995,7 +949,7 @@ class _CoilByCoil(LinearOperator):
         # What rounding left out of the signals is of the images alone.
         rest = getattr(self.s, "rest", None) if change is None else None
         # The gradient holds the data's part, too, and is made only once a step.
-        most = 1 if y is not None else max(self.together, 1)
+        most = 1 if y is not None else self.together
         # An image encoded is written where the one before it was.
         room = z.new_empty((most + 1, *spatial))
         groups = []

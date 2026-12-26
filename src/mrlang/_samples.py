@@ -107,10 +107,6 @@ class Factors:
             self._from[t] = _Product(*pointers, *sizes)
         return self._from[t]
 
-    @staticmethod
-    def serves(kind: str) -> bool:
-        return hasattr(series_library(kind), f"mrlang_{kind}_series_decays")
-
 
 class _Problem(ctypes.Structure):
     """``Samples`` in runtime/series.h."""

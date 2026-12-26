@@ -5,8 +5,7 @@ Kernels leave once a generated one gives the same numbers in no more time and me
 
 | By hand | What it does | By the compiler |
 | --- | --- | --- |
-| `series.*`, several images of one coil (`k_together`) | volumes: between the maps and the images around the encoding | **yes**, `mri-share-places`, below; in use where the models' library has it |
-| `series.*`, some images of all coils (`k_images`, `k_gather`) | the same in 2-D | **yes**, by the same pass, up to four coils at a time on a card and eight on a processor |
+| between the maps and the images around the encoding, in volumes and in 2-D | what BART's `moba` and `nlinv` do there | **only by the compiler** since 2026-12-26: `mri-share-places`, below |
 | `series.*`, few samples an image (`k_there`, `k_back`) | the same with the encoding of a spoke in the kernel | no: a transform along one axis and a sum along the other; on a card they take 0.5 to 0.7 of a convolution's time |
 | `epg_adjoint*` | gradients by the sequence and the tissue, one sweep back | forward and derivatives are `mri.epg`; the sweep back would win no time (measured in rules-in-mlir.md), only code |
 | `pools.h` | what an interval does to exchanging pools | made once for a train, small; held-by-formula kernels are `mri.epg`'s |
@@ -20,9 +19,9 @@ A function marked `mri.places` has no transform in it: every place of the grid i
 out alone.  The pass starts at the outputs and works out each number from those it is
 made of, in one loop over the places.  Arrays given are read once a place and entry,
 before the loop over the images if they are the same for all.  Arrays made on the way
-are never held: `mri.decays` writes a model's derivative as its formula, `mri.echo_signals` what
-is left of it at an echo, `mri.weigh` their product, `mri.series` its images as the
-derivative times the maps in which the model is linear.  Axes of known
+are never held: `mri.decays` writes a model's derivative as its formula,
+`mri.echo_signals` what is left of it at an echo, `mri.weigh` their product, `mri.series`
+its images as the derivative times the maps in which the model is linear.  Axes of known
 size are written out, so sums stay in registers.  A card's thread takes one place, a
 processor as many as its registers have lanes.  The number of images is read when the
 kernel runs; that of the coils is one of a few, and their sums stay in registers.  Of
@@ -32,10 +31,12 @@ Four images share most of what they read: at 192^3, 480 of 700 MB.  This is also
 passes are not joined with the first and last pass of the transform, which takes an image
 at a time: it would read those 480 MB for every image to save 230.
 
-Checked against the kernels by hand: the same numbers to 1.2e-7, for 1 to 6 maps, 1 to 7
+The passes by hand were in runtime/series.h until 2026-12-26 (8789f1d0 has them); models of
+more than six maps, for which there are no kernels, take the general operators.  They were
+checked against them: the same numbers to 1.2e-7, for 1 to 6 maps, 1 to 7
 coils and four kinds of derivative.  Registers of a card's thread for one coil and three
 maps 34 to 40, by hand 40 to 56; for four coils 40 to 56, with six maps 48 to 63.  On a
-processor, against those by hand (`tests/bench_between.py`, four threads, three maps):
+processor, against those by hand (four threads, three maps):
 
 | | one image | four images | 16 images |
 | --- | --- | --- | --- |
