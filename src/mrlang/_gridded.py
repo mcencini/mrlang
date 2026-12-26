@@ -332,17 +332,19 @@ def whole(op: LinearOperator, device: torch.device) -> LinearOperator | None:
     given = [f.op if isinstance(f, _Adjoint) else f for f in op._factors()]
     if device.type != "cuda" or NUFFT not in map(type, given):
         return None
-    factors, made_of = [], {}
+    factors, made_of = [], []
     for f, C in zip(op._factors(), given, strict=True):
         if type(C) is not CoilKernels:
             factors.append(f)
             continue
-        if id(C) not in made_of:  # there and back one operand, as in the kernels
+        # There and back one operand, as in the kernels.
+        here = next((made for of, made in made_of if same(of, C)), None)
+        if here is None:
             on = C.on(device)
-            made_of[id(C)] = [Made(on)]
+            here = [Made(on)]
             if on.scale is not None:
-                made_of[id(C)].append(Diagonal(on.scale, C.ishape))
-        here = made_of[id(C)]
+                here.append(Diagonal(on.scale, C.ishape))
+            made_of.append((C, here))
         factors += [g.H for g in here[::-1]] if isinstance(f, _Adjoint) else here
     steps = joined(factors[::-1], device)
     if made_of:
