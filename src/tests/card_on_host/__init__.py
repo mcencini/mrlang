@@ -66,14 +66,16 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
 
 def _compile(command: list, built: pathlib.Path) -> None:
     """The solvers take a minute and a dozen test files want them, so what was compiled
-    in the last day is kept, by all that the compiler reads after its preprocessor."""
+    in the last day is kept, by all that the compiler reads after its preprocessor.
+    The source comes last."""
     read = subprocess.run([*command, "-E", "-P"], check=True, stdout=subprocess.PIPE)
-    how = repr([str(c) for c in command[:-1]]).encode()
-    key = hashlib.sha256(how + _version() + read.stdout).hexdigest()
+    how = [str(c) for c in command[:-1] if not str(c).startswith("-I")]
+    how = repr(how).encode() + _version(command[0])
+    key = hashlib.sha256(how + read.stdout).hexdigest()
     kept = pathlib.Path(tempfile.gettempdir(), f"mrlang-card-on-host-{_user()}")
     kept.mkdir(mode=0o700, exist_ok=True)
     mine = not hasattr(os, "getuid") or kept.stat().st_uid == os.getuid()
-    found = kept / f"{key}.so"
+    found = kept / f"{key}{built.suffix}"
     if mine and found.exists():
         shutil.copy(found, built)
         return
@@ -88,20 +90,31 @@ def _compile(command: list, built: pathlib.Path) -> None:
     os.replace(part, found)  # whole or not at all, for who looks meanwhile
 
 
-def _version() -> bytes:
-    return subprocess.run([COMPILER, "--version"], stdout=subprocess.PIPE).stdout
+def _version(compiler) -> bytes:
+    return subprocess.run([compiler, "--version"], stdout=subprocess.PIPE).stdout
 
 
 def _user() -> str:
     return str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
 
 
+def _parts(unit: pathlib.Path, wanted: bool) -> list[pathlib.Path]:
+    if not wanted:
+        return [unit]
+    files = []
+    for k in range(int(re.search(r"/\* parts: (\d+) \*/", unit.read_text())[1])):
+        files.append(unit.with_suffix(f".{k}.cu"))
+        files[-1].write_text(f'#define MRLANG_PART {k}\n#include "{unit.name}"\n')
+    return files
+
+
 def lines(
-    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False
+    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False, parts=False
 ) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
     the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
-    with clang, every load and store of the card's memory added up (count.cpp)."""
+    with clang, every load and store of the card's memory added up (count.cpp).
+    ``parts``: the units compiled in parts, as tools/build_lines.py does."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
     shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
@@ -124,20 +137,25 @@ def lines(
         folder / "blocks.cu",
         folder / "fold.cu",
         folder / "wavelet.cu",
-        *(folder / u.name for u in units),
+        *(part for u in units for part in _parts(folder / u.name, parts)),
     ]
-    how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
+    how = "-std=c++20 -O2 -fPIC -pthread -w".split()
     how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
     how += [f"-D{name}" for name in define]
-    compiler = COMPILER
+    compiler, objects = COMPILER, []
     if not counted:
         how.append(OWN)
     else:
         compiler = COUNTING
         counter = out / "count.o"
+        objects.append(counter)
         plain = [compiler, "-std=c++20", "-O2", "-fPIC", "-c", HERE / "count.cpp"]
         subprocess.run([*plain, "-o", counter], check=True)
-        how += ["-DMRLANG_COUNTED", counter]
+        how.append("-DMRLANG_COUNTED")
         how.append("-fsanitize-coverage=func,trace-loads,trace-stores")
-    subprocess.run([compiler, *how, "-x", "c++", *sources, "-o", built], check=True)
+    for source in sources:  # most are the same from one test to the next
+        objects.append(folder / f"{source.stem}.o")
+        _compile([compiler, *how, "-c", "-x", "c++", source], objects[-1])
+    link = [compiler, "-shared", "-pthread", *how[-1:], *objects, "-o", built]
+    subprocess.run(link, check=True)
     return ctypes.CDLL(str(built))
