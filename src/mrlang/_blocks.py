@@ -188,6 +188,14 @@ class ProximalBlock(nn.Module):
         """The image of a state."""
         return state.x
 
+    #: Whether steps may be one list with those before and after them: a list has at
+    #: most one linear solve.
+    _joins = False
+
+    def _ending(self, t, state):
+        """``output`` on the tape that the last step was described to."""
+        return state.x
+
     def _follow(self, state) -> tuple[str, ...]:
         """The fields whose values make a step quicker, and change nothing at the
         fixed point: the others are all that a gradient or an acceleration needs."""
@@ -419,11 +427,16 @@ class ISTBlock(ProximalBlock):
         z = t.prox(self.prior_at(0, s.k), s.x, tau)
         return {"x": t.sum((1.0, z), (-tau, t.normal(z)), (tau, s.b))}
 
+    _joins = True
+
+    def _ending(self, t, state: State):
+        k = max(state.k - 1, 0)
+        return t.prox(self.prior_at(0, k), state.x, self._tau(state, k))
+
     @apart
     def output(self, state: State) -> torch.Tensor:
-        k = max(state.k - 1, 0)
         t = self._tape(state, None)
-        return t.finish(t.prox(self.prior_at(0, k), state.x, self._tau(state, k)))
+        return t.finish(self._ending(t, state))
 
 
 class FISTABlock(ISTBlock):

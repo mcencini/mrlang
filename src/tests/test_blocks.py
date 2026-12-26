@@ -898,6 +898,50 @@ def test_blocks_with_a_rho_each(kind, native):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("each", [False, True])
+@pytest.mark.parametrize("prior", ["l1", "tv", "network"])
+@pytest.mark.parametrize("name", ["IST", "FISTA", "ADMM"])
+def test_a_network_as_one_list_is_its_layers(name, prior, each, device, monkeypatch):
+    """The image and all gradients, whether PyTorch sees one node or one a layer."""
+    A, b = problem(device, (16, 12))
+    P = mr.priors
+    made = {
+        "l1": lambda: P.L1(torch.nn.Parameter(torch.tensor(0.03))),
+        "tv": lambda: P.TotalVariation((-2, -1), 0.03),
+        "network": lambda: types.SimpleNamespace(
+            prox=lambda v, step: Halved.apply(v), transform=lambda shape: None
+        ),
+    }[prior]
+    if (name == "ADMM") == (prior == "tv"):
+        settings = {"ADMM": {"cg_iters": 5}}.get(name, {"step": 0.8})
+        blocks = [getattr(mr, name + "Block")(made(), **settings) for _ in range(4)]
+    else:
+        pytest.skip("another solver's prior")
+    net = (mr.Unrolled(blocks) if each else mr.Unrolled(blocks[0], 4)).to(device)
+    for p in net.parameters():
+        p.requires_grad_()
+    whole, joined, found = [], _turns.joined, []
+
+    def watched(*args):
+        whole.append(joined(*args))
+        return whole[-1]
+
+    for how in (watched, lambda *args: None):
+        monkeypatch.setattr(_turns, "joined", how)
+        image = b.clone().requires_grad_()
+        out = net(A.N, image)
+        given = [image, *net.parameters()]
+        loss = out.abs().square().sum()
+        found.append(
+            (out.detach(), *torch.autograd.grad(loss, given, allow_unused=True))
+        )
+    assert [out is not None for out in whole] == [prior == "l1"]
+    for got, want in zip(*found, strict=True):
+        assert (got is None) == (want is None)
+        assert want is None or (got - want).abs().max() <= 1e-5 * want.abs().max()
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("learned", [False, True, None])
 @pytest.mark.parametrize(
     "name", ["ist", "fista", "ist, network", "admm, several", "pridu, several"]

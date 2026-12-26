@@ -347,6 +347,7 @@ def test_what_waits_elsewhere_comes_back_early(name, monkeypatch):
             taken.append(self)
             return self.t
 
+    monkeypatch.setattr(_stream, "_LARGE", 0)
     monkeypatch.setattr(_stream, "aside", lambda t, size=None: t.clone())
     monkeypatch.setattr(_stream.Early, "start", Early)
     for a, b in zip(unrolled(name, "cpu"), want, strict=True):
