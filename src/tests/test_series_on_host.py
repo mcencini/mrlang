@@ -5,7 +5,8 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _layout, _runtime
-from mrlang._apply import _memref
+from mrlang._apply import _memref, form
+from mrlang._coils import CoilKernels, kernels_to_maps
 from mrlang._linop import FFT, _Compose, resolved
 from mrlang._shape import Permute, Reshape
 from test_columns_on_host import KEEP, WAYS, _rel, cplx, lines
@@ -128,6 +129,7 @@ def kernels_there(monkeypatch):
     monkeypatch.setattr(_runtime, "transforms", lambda n: n % 2 == 0)
     monkeypatch.setattr(_runtime, "series_fits", lambda n, rank: n % 2 == 0)
     monkeypatch.setattr(_runtime, "line_kernel", lambda op, device: True)
+    monkeypatch.setattr(_layout, "_elsewhere", lambda maps, device: False)
 
 
 def encoded(maps, mask, shape, centred=True):
@@ -234,8 +236,44 @@ def test_slices_with_a_temporal_basis(kernels_there):
     assert _rel(series_by_hand(made, maps, x), N(x)) < 1e-6
 
 
+def test_maps_of_every_slice_in_host_memory(kernels_there, monkeypatch):
+    shape, card = (5, 12, 20), torch.device("cuda")
+    monkeypatch.setattr(
+        _layout, "_elsewhere", lambda maps, d: maps.device.type != d.type
+    )
+    own, one = cplx(3, *shape), cplx(3, 1, 12, 20)
+    assert _layout.series(encoded(own, lines(shape), shape).N, card) is None
+    assert _layout.series(encoded(one, lines(shape), shape).N, card) is not None
+
+
 def test_a_matrix_of_every_sample_stays(kernels_there):
     basis = torch.linalg.qr(torch.randn(9, 3))[0].T.contiguous()
     mask = (torch.rand(9, 12, 20) < 0.5).float()
     A = mr.Sense(cplx(4, 12, 20), mask=mask, basis=basis)
     assert _layout.series(A.N, torch.device("cuda")) is None
+
+
+@pytest.mark.parametrize("basis", [False, True], ids=["frames", "basis"])
+def test_maps_kept_as_kernels(basis, kernels_there):
+    kernels, rank = cplx(4, 6, 6), 3 if basis else 9
+    maps = kernels_to_maps(kernels, (12, 20))
+    if basis:
+        basis = torch.linalg.qr(torch.randn(9, 3))[0].T.contiguous()
+    how = dict(mask=lines((9, 12, 20)), basis=basis if rank == 3 else (None,))
+    image = (rank, 12, 20)
+    A = mr.Sense(kernels, kernels=True, image_shape=image, **how)
+    made = _layout.apart(A.N, torch.device("cuda"))
+    assert made._in_lines and made._whole and made.ishape == A.ishape
+    x, B = cplx(*image, seed=1), mr.Sense(maps, **how)
+    by = by_hand if rank == 9 else series_by_hand
+    core = [f for f in made._factors() if not isinstance(f, Reshape | Permute)]
+    y = by(_Compose(core), maps[:, None] if rank == 9 else maps[:, None, None], x)
+    assert _rel(y.reshape(x.shape), B.H(B(x))) < 1e-6
+    # The kernel is handed the maps, once for the whole encoding.
+    C = [f for f in A._factors() if type(f) is CoilKernels][0]
+    given = resolved(core[-1]._argument())
+    assert _rel(given.reshape(maps.shape), maps) < 1e-6
+    assert given.data_ptr() == C.weights.data_ptr()
+    text, _ = form(_Compose(core), device=torch.device("cuda"), dtype=x.dtype)
+    ones = "1x" if rank == 9 else "1x1x"
+    assert f"tensor<?x{ones}?x?xcomplex<f32>>" in text

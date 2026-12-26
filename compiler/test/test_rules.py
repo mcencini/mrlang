@@ -389,13 +389,15 @@ def test_no_transform_along_an_axis_the_pattern_is_alike_along(sizes, axes):
 VOLUME = "tensor<?x?x?xcomplex<f32>>"
 
 
-def volume(weights, *, axes="1, 2, 3", fill=None, between="%d"):
+def volume(weights, *, axes="1, 2, 3", fill=None, between="%d", matrix=False):
     """The normal of a volume with a pattern of the given sizes, as MLIR has it
-    when it is asked for planes."""
+    when it is asked for planes.  ``matrix``: its first axis is that of coefficients,
+    with a matrix across them."""
     factors = ["%ch", "%fh", *between.split(", "), "%f", "%c"]
     if fill is not None:
         factors = ["%ch", "%zh", *factors[1:-1], "%z", "%c"]
     types = ", ".join(["!back", *["!coils"] * (len(factors) - 2), "!maps"])
+    pattern = "mix %m {axis = 1, packed = true}" if matrix else "multiply %m"
     text = f"""
 !image = !mri.linop<{VOLUME} -> {VOLUME}>
 !maps = !mri.linop<{VOLUME} -> tensor<?x?x?x?xcomplex<f32>>>
@@ -406,7 +408,7 @@ func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
   %c = mri.multiply %w : tensor<?x?x?x?xcomplex<f32>> as !maps
   %z = mri.opaque 1 {{along = array<i64: {fill or 1}>}} as !coils
   %f = mri.fft {{axes = array<i64: {axes}>, centered}} : !coils
-  %d = mri.multiply %m : tensor<{weights}xf32> as !coils
+  %d = mri.{pattern} : tensor<{weights}xf32> as !coils
   %ch = mri.adjoint %c : !maps
   %zh = mri.adjoint %z : !coils
   %fh = mri.adjoint %f : !coils
@@ -430,7 +432,11 @@ func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
         ("?x?", {}, 0),  # an axis the pattern does not have
         ("1x1x?", {}, 1),
         ("?x?x?", {}, None),
-        ("?x?x1", {"axes": "2, 3"}, None),  # planes, but not all alike
+        ("?x?x1", {"axes": "2, 3"}, 2),  # flat images, alike along their readout
+        ("?x1x?", {"axes": "2, 3"}, None),
+        ("?x?x1", {"axes": "2, 3", "matrix": True}, 2),  # of a slice's coefficients
+        ("?x?x?", {"axes": "2, 3", "matrix": True}, None),
+        ("?x?x1", {"matrix": True}, None),
         ("1x?x?", {"axes": "2, 3"}, 0),
         ("1x?x1", {"fill": "3"}, 0),  # no longer than the grid along the readout
         ("?x?x1", {"fill": "3"}, None),
