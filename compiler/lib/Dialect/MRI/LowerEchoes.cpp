@@ -440,6 +440,10 @@ struct LowerEchoesPass : PassWrapper<LowerEchoesPass, OperationPass<func::FuncOp
     getOperation().walk([&](EchoesKernelBufferOp op) { found.push_back(op); });
     for (EchoesKernelBufferOp op : found) {
       auto run = cast<MemRefType>(op.getWeights().getType());
+      if (run.isDynamicDim(1)) {
+        op.emitError("a card takes echo trains in runs of a static number of lines");
+        return signalPassFailure();
+      }
       Echoes{ImplicitLocOpBuilder(op.getLoc(), op), op, coils, places,
              run.getDimSize(1) / 2, registers}
           .run();

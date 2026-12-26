@@ -21,6 +21,9 @@ The steps are solved with ``mr.Voxelwise``; ``SOLVER=fista`` leaves it out.
 
 192^3 on an A40, ``GRIDS=5,1``, 5013 MiB: 44 s; ``INNER=5x3+5x3+5x3+5x3+20x3,1x4`` 38 s,
 with 8 GB too, T1 errors 0.80 to 0.84 of those before, T2 0.82 to 0.91.
+Begun on a quarter, ``GRIDS=5,1,1``, ``INNER=5x3+5x3+5x3+5x3+20x3,20x3,1x4`` 28 s and
+``...,8x3,1x4`` 21 s, but a T2 of 200 ms 5 % high instead of 2
+(docs/design/model-kernels.md).
 """
 
 import math
