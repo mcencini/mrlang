@@ -23,6 +23,7 @@ import copy
 import itertools
 import math
 import time
+import weakref
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -893,7 +894,10 @@ class _Job:
         if any(p > n for n, p in zip(self.grid.extent, self.grid.patch, strict=True)):
             into.zero_()
         for image, patch in self.grid.pieces(place):
-            into[patch] = flat[i][image]
+            if flat.dim() > into.dim() + 1:  # as ``_rough`` leaves it
+                torch.view_as_real(into[patch]).copy_(flat[i][(*image, slice(None))])
+            else:
+                into[patch] = flat[i][image]
 
     def _put(self, unit, made, out) -> None:
         i, place = unit
@@ -985,13 +989,34 @@ class _Job:
         """The units whose patches are not all zero; ``out`` is cleared at the rest."""
         if not self.owner.skip_zero:
             return self.units
-        kept = []
-        for unit, full in zip(self.units, self.grid.full(self.flat), strict=True):
+        kept, flat = [], self.flat
+        if flat.dim() > 1 + len(self.shape):  # as ``_rough`` leaves it
+            flat = flat.any(-1)
+        for unit, full in zip(self.units, self.grid.full(flat), strict=True):
             if full:
                 kept.append(unit)
             elif out is not None:
                 self._clear(unit, out)
         return kept
+
+    def _rough(self, flat: torch.Tensor) -> torch.Tensor | None:
+        """The images as the network takes them, real and imaginary parts in bfloat16,
+        or None where it is given more than that.  Its gradient is then taken at the
+        same numbers, and half as much waits for it and crosses."""
+        from . import _native  # which calls denoisers
+
+        whole = self.owner._cast_whole(self.owner._on_device(training=True))
+        half = torch.bfloat16 in (self.owner.dtype, whole)
+        plain = self.type == flat.dtype == torch.complex64
+        plain = plain and _native.halves()
+        if (
+            not half
+            or not plain
+            or not _leaves(flat)
+            or self.scaling.matrix is not None
+        ):
+            return None
+        return torch.view_as_real(flat.resolve_conj()).to(torch.bfloat16)
 
     def _gather(self, units, device) -> torch.Tensor:
         x = torch.empty(len(units), *self.shape, dtype=self.type, device=self.flat.device)  # fmt: skip # noqa: E501
@@ -1220,13 +1245,16 @@ class _Job:
                 parts.append(made[patch].to(home, self.type))
         return _Assembled.apply(whole, places, self.type, home, *parts).to(self.flat.dtype)  # fmt: skip # noqa: E501
 
-    def pull(self, g: torch.Tensor, flat, sigma, weights, needs, totals=None):
+    def pull(self, g: torch.Tensor, flat, sigma, weights, needs, totals=None, spent=False):  # fmt: skip # noqa: E501
         """The gradients for ``g``: every patch runs again, and back.  Those of the
-        weights are added to ``totals``, of the calls behind this one."""
+        weights are added to ``totals``, of the calls behind this one.  If nobody
+        needs ``g`` any more (``spent``) and no patches overlap, those of the images
+        are written into it, a pass at a time."""
         owner = self.owner
         self.flat = flat
         net = owner._on_device(training=True)
-        dx = torch.zeros_like(flat) if needs[0] else None
+        over = spent and needs[0] and self.may_overwrite()
+        dx = (g if over else torch.zeros_like(g)) if needs[0] else None
         dsigma = torch.zeros_like(sigma) if needs[1] else None
         totals = totals or [None] * len(weights)
         own = self.weights[
@@ -1241,7 +1269,7 @@ class _Job:
             homes = [None] * len(own)
         # What is kept goes first, and its memory with it.
         there = {id(unit) for units, _ in self.graphs for unit in units}
-        todo = [unit for unit in self._full() if id(unit) not in there]
+        todo = [unit for unit in self._full(g if over else None) if id(unit) not in there]  # fmt: skip # noqa: E501
         passes = [(units, made, set()) for units, made in self.graphs]
         self.graphs = []
         if self.chosen and todo:  # what there is now, not when the image was made
@@ -1286,7 +1314,13 @@ class _Job:
                 if part is not None:
                     for (i, place), one in zip(units, part.to(dx.device), strict=True):
                         for image, patch in self.grid.pieces(place):
-                            dx[i][image] += one[patch]
+                            if dx is g:
+                                dx[i][image] = one[patch]
+                            else:
+                                dx[i][image] += one[patch]
+                elif dx is g:
+                    for unit in units:
+                        self._clear(unit, dx)
             if needs[1]:
                 part = parts.pop(0)
                 if part is not None:
@@ -1521,6 +1555,15 @@ class _Assembled(torch.autograd.Function):
         return _Assembled.apply(shape, [p for p, _ in some], dtype, device, *(t for _, t in some))  # fmt: skip # noqa: E501
 
 
+#: By network: its last call that has a gradient to give.
+_LAST: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _leaves(t: torch.Tensor) -> bool:
+    """Whether images wait in host memory for their gradient (``_stream.aside``)."""
+    return t.is_cuda and _stream.large(t)
+
+
 class _Patched(Once):
     """All patches of a call.  Only the images are kept for the gradient, which
     runs the network again on one patch after another (checkpointing), or on a few
@@ -1546,15 +1589,21 @@ class _Patched(Once):
             job.owner.batch = batch
         job.flat = job.sigma = None
         ctx.weights, ctx.done = [id(w) for w in weights], False
-        ctx.before = ctx.behind = None
-        if (plan := _keeping.current()) is not None:
-            ctx.before, plan.last = plan.last, ctx
-        ctx.aside = _stream.aside(flat)
+        # Weak, or a training step would hold the images of all before it.
+        net, ctx.behind = job.owner.net, None
+        ctx.before, _LAST[net] = _LAST.get(net), weakref.ref(ctx)
+        ctx.place = flat.device  # another's gradients run in another thread
+        ctx.unseen = _autograd.is_unseen()
+        size = flat.numel() * flat.element_size()
+        rough = job._rough(flat)
+        ctx.aside = _stream.aside(flat if rough is None else rough, size)
         ctx.save_for_backward(None if ctx.aside is not None else flat, sigma, *weights)
         return out
 
     @staticmethod
     def backward(ctx, g):
+        from . import _tape  # which describes solvers that call denoisers
+
         flat, sigma, *weights = ctx.saved_tensors
         if flat is None:
             flat = _stream.fetched(ctx.aside, g.device)
@@ -1572,15 +1621,17 @@ class _Patched(Once):
             with contextlib.nullcontext() if cuda else _runtime.heap_returned():
                 if cuda:  # what a solve left has other sizes than activations
                     _stream.tidy(device)
-                made = ctx.job.pull(g, flat, sigma, wanted, needs, behind)
+                spent = ctx.unseen and _tape.alone(g)
+                made = ctx.job.pull(g, flat, sigma, wanted, needs, behind, spent)
                 if cuda:
                     _stream.tidy(device)
         ctx.job.flat = None
         dx, dsigma, totals = made
         # The iterations of a network share its weights: one sum for all of them goes
         # from call to call, where PyTorch would hold a sum and a term.
-        before, ctx.before = ctx.before, None
+        before = None if ctx.before is None else ctx.before()
         same = before is not None and before.weights == ctx.weights
+        same = same and before.place == ctx.place
         if learns and same and not before.done:
             if torch._C._will_engine_execute_node(before):
                 before.behind, totals = totals, [None] * len(weights)
