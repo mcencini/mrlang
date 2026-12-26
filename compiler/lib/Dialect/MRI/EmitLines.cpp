@@ -321,11 +321,33 @@ void emitWeight(raw_ostream &os, unsigned d, const char *sizes, const Pointwise 
   }
   std::string w = (p.pairs ? "pair_of(r.w" : "r.w") + std::to_string(p.arg) + (p.pairs ? ", " + at + ")" : "[" + at + "]");
   if (!p.made.empty())
-    w = "r.w" + std::to_string(p.arg) + ".at(c0, c1, c2)";
+    w = "map_at(r.w" + std::to_string(p.arg) + ", map, c0, c1, c2)";
   if (p.complex)
     os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
   else
     os << "\t\tv = cscale(v, widen(" << w << "));\n";
+}
+
+/// A map that is made may be handed to a load or a store, which else makes it (`map_at`,
+/// half_made.cuh): what stands in front of the function, and its last argument.
+bool anyMade(ArrayRef<Pointwise> ps) {
+  return llvm::any_of(ps, [](const Pointwise &p) { return !p.made.empty(); });
+}
+const char *mapTemplate(ArrayRef<Pointwise> ps) { return anyMade(ps) ? "\ttemplate <class Map = Here>\n" : ""; }
+const char *mapArgument(ArrayRef<Pointwise> ps) { return anyMade(ps) ? ", Map map = {}" : ""; }
+
+/// The maps that a pass may make for eight voxels at once, where they are the only ones.
+void emitMaps(raw_ostream &os, ArrayRef<Pointwise> ps) {
+  int arg = -1;
+  for (const Pointwise &p : ps) {
+    if (p.made.empty() || arg == static_cast<int>(p.arg))
+      continue;
+    if (arg >= 0)
+      return;
+    arg = p.arg;
+  }
+  if (arg >= 0)
+    os << "\tMRLANG_DEVICE const HalfMade& maps() const { return r.w" << arg << "; }\n";
 }
 
 /// The kernel's signature: the arguments of the function it stands for, a
@@ -1676,14 +1698,19 @@ bool emitGridded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   if (there) {
     // Several voxels of this do not fit a thread's registers (`heavyLoad`).
     os << "struct In {\n\tRun r;\n\tstatic constexpr bool heavy = " << (heavyLoad(load, d) ? "true" : "false")
-       << ";\n\tMRLANG_DEVICE cplx load(size_t g, unsigned p0, unsigned p1, unsigned p2) const\n\t{\n"
+       << ";\n";
+    emitMaps(os, load);
+    os << mapTemplate(load) << "\tMRLANG_DEVICE cplx load(size_t g, unsigned p0, unsigned p1, unsigned p2"
+       << mapArgument(load) << ") const\n\t{\n"
        << "\t\tcplx v = cscale(r.src[g], r.scale);\n";
     weighted(load);
     os << "\t\treturn v;\n\t}\n};\n\n";
   }
   if (back) {
-    os << "struct Out {\n\tRun r;\n\tMRLANG_DEVICE const Last& last() const { return r.sum; }\n"
-       << "\tMRLANG_DEVICE double store(size_t g, cplx v, unsigned p0, unsigned p1, unsigned p2) const\n\t{\n"
+    os << "struct Out {\n\tRun r;\n\tMRLANG_DEVICE const Last& last() const { return r.sum; }\n";
+    emitMaps(os, store);
+    os << mapTemplate(store) << "\tMRLANG_DEVICE double store(size_t g, cplx v, unsigned p0, unsigned p1, unsigned p2"
+       << mapArgument(store) << ") const\n\t{\n"
        << "\t\tv = cscale(v, r.scale);\n";
     weighted(store);
     os << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
@@ -2309,7 +2336,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       if (kept && static_cast<int>(p.arg) == keep)
         w = kept;
       if (!p.made.empty())
-        w = "r.w" + std::to_string(p.arg) + ".at(c0, c1, c2)";
+        w = "map_at(r.w" + std::to_string(p.arg) + ", map, c0, c1, c2)";
       if (p.complex)
         os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w
            << ");\n";
@@ -2420,10 +2447,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = " << read << ";\n";
     if (partialAny(R))
       coordinates("r.n");
+    if (anyMade(R))
+      os << "\t\tconst Here map;\n";
     each(R, apply1);
     os << "\t\treturn v;\n\t}\n";
     if (d >= 2 && partialAny(R)) {
-      os << "\tMRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const\n"
+      emitMaps(os, R);
+      os << mapTemplate(R) << "\tMRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col"
+         << mapArgument(R) << ") const\n"
          << "\t{\n\t\tcplx v = " << read << ";\n";
       handed();
       each(R, apply1);
@@ -2622,10 +2653,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v) const\n\t{\n";
     if (partialAny(L))
       coordinates("r.n");
+    if (anyMade(L))
+      os << "\t\tconst Here map;\n";
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     if (d >= 2 && partialAny(L)) {
-      os << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+      emitMaps(os, L);
+      os << mapTemplate(L) << "\tMRLANG_DEVICE " << stored
+         << " store(size_t g, cplx v, unsigned line, unsigned row, unsigned col" << mapArgument(L) << ") const\n\t{\n";
       handed();
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;

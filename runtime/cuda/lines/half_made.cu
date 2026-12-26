@@ -18,6 +18,24 @@ MRLANG_DEVICE void half_first(const Bank& a, cplx* half, cplx* t, size_t k, size
 
 	MRLANG_SYNC();
 
+	if (in_eighths(a.by[2], a.n[2], a.m[2])) {
+
+		const size_t s = a.n[2] / 8;
+
+		for (size_t x = tid; x < s; x += nthreads) {
+
+			cplx v[8];
+
+			eighths(a.by[2] + x * a.m[2], (unsigned)a.m[2], [&](unsigned l) { return t[l]; }, v);
+
+			MRLANG_UNROLL
+			for (unsigned j = 0; j < 8; j++)
+				half[(k * a.n[1] + y) * a.n[2] + x + j * s] = v[j];
+		}
+
+		return;
+	}
+
 	for (size_t x = tid; x < a.n[2]; x += nthreads) {
 
 		cplx v = czero();
@@ -43,6 +61,25 @@ MRLANG_DEVICE void half_last(const Bank& a, cplx* half, cplx* t, size_t z, unsig
 	}
 
 	MRLANG_SYNC();
+
+	if (in_eighths(a.by[1], a.n[1], a.m[1])) {
+
+		const size_t s = a.n[1] / 8;
+
+		for (size_t i = tid; i < s * a.m[2]; i += nthreads) {
+
+			const size_t y = i / a.m[2], l = i % a.m[2];
+			cplx v[8];
+
+			eighths(a.by[1] + y * a.m[1], (unsigned)a.m[1], [&](unsigned j) { return t[j * a.m[2] + l]; }, v);
+
+			MRLANG_UNROLL
+			for (unsigned j = 0; j < 8; j++)
+				half[z * a.n[1] * a.m[2] + i + j * s * a.m[2]] = v[j];
+		}
+
+		return;
+	}
 
 	for (size_t i = tid; i < a.n[1] * a.m[2]; i += nthreads) {
 

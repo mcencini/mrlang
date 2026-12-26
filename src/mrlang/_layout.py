@@ -39,6 +39,7 @@ from ._linop import (
     Pad,
     RealPart,
     Scattered,
+    _Adjoint,
     _product,
     _real_parts,
     adjoint_pair,
@@ -613,9 +614,12 @@ def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
         return None
     if not adjoint_pair(factors[0], C) or len(C.spatial) != 3:
         return None
+    core = [f.op if type(f) is _Adjoint else f for f in factors[1:-1]]
+    if any(type(f)._emit is LinearOperator._emit for f in core):
+        return None  # samples off the grid: _gridded.py
     if card:
-        for f in map(as_given, factors[1:-1]):
-            w = getattr(f, "weights", None)
+        for f in core:
+            w = as_given(f) if hasattr(f, "weights") else None
             if torch.is_tensor(w) and w.device != device:
                 return None  # streamed in slabs
         C = C.on(device)

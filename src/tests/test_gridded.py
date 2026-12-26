@@ -12,6 +12,7 @@ import pytest
 import torch
 from mrlang import _gridded, _linop, _nufft, _runtime
 from mrlang._apply import _memref, form
+from mrlang._coils import Made
 from mrlang._linop import resolved
 from mrlang._native import Ends
 from test_nufft_on_host import Plan, positions
@@ -181,6 +182,19 @@ def test_coils_there_and_back_and_both(points, built, spatial, storage):
     both = (maps.conj() * scan.exact_back(want * w.conj())).sum(0)
     y, calls = scan.run(built, normal(A), x)
     assert off(y, both) < 5e-4 and calls == ["gather", "spread"] * 2
+
+
+@pytest.mark.parametrize("spatial", [(16, 128, 24), (16, 12, 16)])
+def test_maps_made_for_eight_voxels_at_once(points, built, spatial):
+    """The image in rows of x, and along z on the way back of three trips."""
+    scan = Scan(points, spatial)
+    C = mr.CoilKernels(scan.noise(2, 8, 6, 16), spatial)
+    A = scan.operator(Made(C), 2)
+    x, s = scan.noise(*spatial), scan.noise(2, scan.count)
+    maps = C.weights
+    assert off(scan.run(built, A, x)[0], scan.exact(maps * x)) < 4e-4
+    back = (maps.conj() * scan.exact_back(s)).sum(0)
+    assert off(scan.run(built, A.H, s)[0], back) < 4e-4
 
 
 def test_two_trips_are_the_three(points, built):

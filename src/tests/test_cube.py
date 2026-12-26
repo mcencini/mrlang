@@ -8,6 +8,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _layout, _runtime
 from mrlang._apply import _memref
 from mrlang._coils import Made
 from mrlang._linop import _product, pack_upper, resolved
@@ -105,14 +106,26 @@ def test_a_solvers_sum_in_the_last_store(built):
     assert abs(parts.sum() / dot - 1) < 1e-5
 
 
+#: Volumes, and kernels: the last ones with sums that eight voxels share, in the pass
+#: that takes the image, before it, or in both.
+MADE = [
+    ((12, 128, 18), (6, 8, 4)),
+    ((12, 96, 10), (6, 6, 4)),
+    ((12, 96, 16), (6, 6, 8)),
+    ((16, 128, 24), (4, 24, 16)),
+    ((10, 128, 16), (4, 6, 8)),
+]
+
+
 @pytest.mark.parametrize("scaled", [False, True])
-@pytest.mark.parametrize("volume", [(12, 128, 18), (12, 96, 10)])
-def test_maps_made_in_the_kernel(volume, scaled, built):
+@pytest.mark.parametrize("volume, kernel", MADE)
+def test_maps_made_in_the_kernel(volume, kernel, scaled, built):
     """From their k-space kernels, in three trips and in five."""
     g = torch.Generator().manual_seed(8)
     mask = (torch.rand(*volume, generator=g) < 0.4).float()
     scale = 0.5 + torch.rand(*volume, generator=g) if scaled else None
-    C = mr.CoilKernels(complexes(2, 6, 8, 4, generator=g), volume, 1.0, scale)
+    wide = 2.0 if kernel == (4, 6, 8) else 1.0  # rows of a longer transform: not shared
+    C = mr.CoilKernels(complexes(2, *kernel, generator=g), volume, wide, scale)
     F = mr.FFT(C.oshape, axes=(1, 2, 3))
     K = mr.Diagonal(mask, C.oshape)
     op, x = C.H @ F.H @ K @ F @ C, complexes(*volume, generator=g)
@@ -144,6 +157,29 @@ def between_kernels(op):
     M = Made(last)
     S = [mr.Diagonal(last.scale, last.ishape)] if last.scale is not None else []
     return _product([*S, M.H, *middle, M, *S])
+
+
+def test_who_makes_the_maps_on_a_card(monkeypatch):
+    """The lines' kernel does for a product on the grid, whose transform back is an
+    adjoint; samples off it have their own (_gridded.py)."""
+
+    class Card:  # with everything there already
+        type = "cuda"
+
+        def __eq__(self, other):
+            return True
+
+    volume, asked = (12, 128, 16), []
+    g = torch.Generator().manual_seed(9)
+    C = mr.CoilKernels(complexes(2, 4, 8, 8, generator=g), volume)
+    F = mr.FFT(C.oshape, axes=(1, 2, 3))
+    K = mr.Diagonal(torch.rand(*volume, generator=g), C.oshape)
+    monkeypatch.setattr(_runtime, "line_kernel", lambda op, _: asked.append(op) or True)
+    monkeypatch.setattr(mr.CoilKernels, "on", lambda self, _: self)
+    made = _layout.maps_inside(C.H @ F.H @ K @ F @ C, Card())
+    assert made is asked[0] and type(made._factors()[-1]) is Made
+    A = mr.NUFFT(torch.rand(50, 3, generator=g) - 0.5, C.oshape, toeplitz=False) @ C
+    assert _layout.maps_inside(A.H @ A, Card()) is None and len(asked) == 1
 
 
 def test_weights_of_an_axis_each(built):
