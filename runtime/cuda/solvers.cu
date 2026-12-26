@@ -389,7 +389,7 @@ struct Cuda : Passes<Cuda> {
   void together(bool) {}
   void flush() {}
   void shaped(int, const int64_t *) {}
-  static constexpr bool failed = false;
+  bool failed = false;
   struct Nothing {
     ~Nothing() {}
   };
@@ -400,6 +400,32 @@ struct Cuda : Passes<Cuda> {
   void *queue() const { return stream; }
   template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
     return false;
+  }
+  /// FISTA's gradient step: in the last store of the operator's kernel, over the image,
+  /// where it can, else as the pass behind it.  Of the 40 bytes an entry that the store
+  /// and the pass move, 24 are left at most.
+  bool through(const Program &A, int32_t x, Descend pass, const cx *Descend::*, int64_t n) {
+    void *const made = A.buffers[FISTA_G];
+    const double step = pass.step;
+    const int did = A.buffers[x] == pass.z ? stepped(A, x, made, pass.b, 1, -step, step, n) : NOT;
+    if (did == PRODUCT)
+      descend(pass.z, made, const_cast<cx *>(pass.b), step, n);
+    return did != NOT;
+  }
+  /// x = of_x x + of_made A x + of_b b by one kernel.  PRODUCT: it left the answer in
+  /// `made` instead, and x as it was.  NOT: nothing was done, as A is more than a kernel.
+  enum { NOT, PRODUCT, STEPPED };
+  int stepped(const Program &A, int32_t x, void *made, const void *b, double of_x, double of_made,
+              double of_b, int64_t n) {
+    if (!A.ends || A.count != 1 || A.steps[0].kind != LINES)
+      return NOT;
+    Step &s = A.steps[0];
+    Ends ends = {A.buffers[x], nullptr, 0, 0, 0, 0, b, of_x, of_made, of_b, n, 0, nullptr, 0};
+    s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[x]);
+    s.args[s.output_slot] = s.args[s.output_slot + 1] = reinterpret_cast<int64_t>(made);
+    const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
+    failed |= mrlang_lines_call::run(lines, s.args, s.count, stream, &ends) != 0;
+    return ends.done || failed ? STEPPED : PRODUCT;
   }
 
   dim3 blocks(int64_t n) const { return dim3(static_cast<unsigned>(grid(n))); }

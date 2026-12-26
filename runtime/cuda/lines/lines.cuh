@@ -159,12 +159,28 @@ inline bool keeps(void)
 unsigned& spending(void);
 inline bool spends(void) { return 0 != spending(); }
 
+#define MRLANG_LAST_AXES 4
+
+/* Periodic finite differences G of an image, as total variation has them: `Grid` in
+ * runtime/common/ops.h, the same struct. */
+struct Differences {
+
+	int64_t rank, size[MRLANG_LAST_AXES], stride[MRLANG_LAST_AXES];
+	double times[MRLANG_LAST_AXES];		/* of G^H G along each axis */
+	double scale[MRLANG_LAST_AXES];
+};
+
 /* What a solver has the next kernel do as it writes its answer for the last
  * time: q = answer + lam p and the parts of <p, q>, conjugate gradients'
  * pass over p and q (runtime/common/passes.h, `Curvature`; the same struct
  * is in runtime/solvers.h).  `parts` are doubles on the card, cleared, that
  * add up to the sum; `size` the entries of p.  The kernel says in `done`
- * that it did. */
+ * that it did.
+ *
+ * Or, with `b`, a step of the image instead: of_p p + of_answer answer + of_b b,
+ * written over p, and the answer nowhere (a gradient step, `Descend` in
+ * passes.h).  Only a kernel that asks `descent_for` knows of it; the others
+ * leave `done` as it is. */
 struct Ends {
 
 	const cplx* p;
@@ -173,12 +189,27 @@ struct Ends {
 	int64_t size;
 	int32_t count;
 	int32_t done;
+	const cplx* b;
+	double of_p, of_answer, of_b;
+	int64_t entries;		/* `size`, where there is a `b`: a kernel from before finds 0 there */
+	double rho;
+	const Differences* grid;	/* null, or q = answer + lam p + rho G^H G p */
+	int32_t knows;			/* what this kernel was compiled with the last two of */
 };
 
 inline Ends*& asked(void)
 {
 	static Ends* ends = nullptr;
 	return ends;
+}
+
+/* MRLANG_STEP_INSIDE=0: gradient steps and differences stay passes of their own, for
+ * comparisons. */
+inline bool steps_wanted(void)
+{
+	const char* asked = getenv("MRLANG_STEP_INSIDE");
+
+	return (nullptr == asked) || ('0' != asked[0]);
 }
 
 /* What was asked of a kernel whose answer has `size` entries, once. */
@@ -191,24 +222,101 @@ inline Ends* ends_for(size_t size)
 	Ends* ends = asked();
 
 	asked() = nullptr;
-	return ((nullptr != ends) && ((size_t)ends->size == size)) ? ends : nullptr;
+	return ((nullptr != ends) && (nullptr == ends->b) && ((size_t)ends->size == size)) ? ends : nullptr;
 #endif
 }
+
+/* The step asked of a kernel, by its last store; `b` null: none. */
+struct Descent {
+
+	cplx* z;
+	const cplx* b;
+	float of_z, of_answer, of_b;
+	static constexpr bool SUMS = false;
+
+	/* z at g, which is `old`, as the answer there is v */
+	MRLANG_DEVICE void operator()(size_t g, cplx old, cplx v) const
+	{
+		z[g] = cadd(cscale(old, of_z), cadd(cscale(v, of_answer), cscale(b[g], of_b)));
+	}
+
+	/* The same from a pointer to the entry of z, for a copy that writes it (turned.cuh). */
+	MRLANG_DEVICE void store(cplx* to, cplx v) const { (*this)((size_t)(to - z), *to, v); }
+};
+
+/* What was asked of a kernel that takes the image `src`, in one piece of `size` entries. */
+inline Ends* descent_for(const cplx* src, size_t size)
+{
+#ifdef MRLANG_LINES_LIBRARY
+	(void)src;
+	(void)size;
+	return nullptr;
+#else
+	Ends* ends = asked();
+
+	if ((nullptr == ends) || (nullptr == ends->b)) /* left to `ends_for` */
+		return nullptr;
+
+	asked() = nullptr;
+
+	if (!steps_wanted())
+		return nullptr;
+
+	return ((ends->p == src) && ((size_t)ends->entries == size)) ? ends : nullptr;
+#endif
+}
+
+inline Descent descent_of(const Ends* ends)
+{
+	if (nullptr == ends)
+		return Descent{ nullptr, nullptr, 0.f, 0.f, 0.f };
+
+	return Descent{ const_cast<cplx*>(ends->p), ends->b, (float)ends->of_p, (float)ends->of_answer, (float)ends->of_b };
+}
+
+/* The answer of a kernel that stopped with a part of the image written over: nothing can
+ * stand in for it then (runtime/common/lines.h). */
+#define MRLANG_HALFWAY 5
 
 /* The same as the last pass is handed it: nothing before the last coil,
  * whose store is the one that sees the finished answer. */
 struct Last {
 
-	const cplx* p;
-	double* parts;
-	float lam;
-	unsigned count;
+	const cplx* p = nullptr;
+	double* parts = nullptr;
+	float lam = 0.f;
+	unsigned count = 1;
+	const cplx* whole = nullptr;	/* where the array begins that p is a part of */
+	unsigned rank = 0;		/* axes with differences */
+	unsigned size[MRLANG_LAST_AXES] = {}, stride[MRLANG_LAST_AXES] = {};
+	float times[MRLANG_LAST_AXES] = {};	/* with rho */
+
+	/* v and an entry beside its neighbours along axis K, as `Laplacian` in
+	 * runtime/common/differences.h.  No loop over the axes: an array in a struct that is
+	 * asked at a running place moves to the stack, with the struct. */
+	template <unsigned K>
+	MRLANG_DEVICE cplx near(size_t g, cplx a, cplx v) const
+	{
+		if (K >= rank)
+			return v;
+
+		const unsigned k = K;
+		const unsigned n = size[k], c = (unsigned)(p + g - whole) / stride[k] % n;
+		const int64_t by = stride[k];
+		const cplx ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
+		const cplx behind = p[(int64_t)g + ((0 != c) ? -by : (int64_t)(n - 1) * by)];
+
+		return cadd(v, cscale(csub(cadd(a, a), cadd(ahead, behind)), times[k]));
+	}
 
 	MRLANG_DEVICE double operator()(size_t g, cplx& v) const
 	{
 		const cplx a = p[g];
 
 		v = cadd(v, cscale(a, lam));
+
+		v = near<3>(g, a, near<2>(g, a, near<1>(g, a, near<0>(g, a, v))));
+
 		return (double)(a.x * v.x + a.y * v.y);
 	}
 
@@ -240,12 +348,58 @@ struct Last {
 	}
 };
 
-inline Last last_of(const Ends* ends, bool now, size_t at)
-{
-	if ((nullptr == ends) || !now)
-		return Last{ nullptr, nullptr, 0.f, 1 };
+/* The same as the copy that writes the answer does it (turned.cuh). */
+struct Summed {
 
-	return Last{ ends->p + at, ends->parts, (float)ends->lam, (unsigned)ends->count };
+	cplx* q;
+	Last last;
+	static constexpr bool SUMS = true;
+
+	MRLANG_DEVICE double store(cplx* to, cplx v) const
+	{
+		const double sum = last((size_t)(to - q), v);
+
+		*to = v;
+		return sum;
+	}
+
+	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const
+	{
+		last.total(sum, room, block, tid, nthreads);
+	}
+};
+
+inline Last last_of(Ends* ends, bool now, size_t at)
+{
+	Last last;
+
+	const bool differences = steps_wanted();
+
+	if (nullptr != ends)
+		ends->knows = differences;
+
+	if ((nullptr == ends) || !now)
+		return last;
+
+	last.p = ends->p + at;
+	last.parts = ends->parts;
+	last.lam = (float)ends->lam;
+	last.count = (unsigned)ends->count;
+	last.whole = ends->p;
+
+	if (differences && (nullptr != ends->grid)) {
+
+		last.rank = (unsigned)ends->grid->rank;
+
+		for (unsigned k = 0; k < last.rank; k++) {
+
+			last.size[k] = (unsigned)ends->grid->size[k];
+			last.stride[k] = (unsigned)ends->grid->stride[k];
+			last.times[k] = (float)(ends->rho * ends->grid->times[k]);
+		}
+	}
+
+	return last;
 }
 
 /* Threads to a block: 0 asks for the measured choice (RTX 4060, 2026-12-23:
@@ -623,7 +777,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
  * loads, and gives the value at a frequency (`mid`), and `out` stores.  One trip
  * through the card's memory for the two passes `in` and `out` are otherwise. */
 template <class In, class Out>
-struct Turned {
+struct ThereAndBack {
 
 	In in;
 	Out out;
@@ -649,7 +803,7 @@ MRLANG_DEVICE void turned_block(const Geom& m, L l, const cplx* table, const In&
 	const size_t x0 = bx * T, from = x0 + by * m.O_in, to = x0 + by * m.O_out;
 	const unsigned live = (m.nx - x0 < T) ? (unsigned)(m.nx - x0) : T;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
-	const Turned<In, Out> op = { in, out, from, m.S_in, (unsigned)by, (unsigned)x0 };
+	const ThereAndBack<In, Out> op = { in, out, from, m.S_in, (unsigned)by, (unsigned)x0 };
 
 	ahead(P, T, tid, nthreads,
 		[&](unsigned j, unsigned c) { return (c < live) ? load_at(in, from + j * m.S_in + c, j, (unsigned)by, (unsigned)x0 + c, 0) : czero(); },

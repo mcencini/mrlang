@@ -11,6 +11,7 @@ from mrlang._apply import _memref
 from mrlang._layout import _Lines
 from mrlang._linop import keep_places, resolved
 from mrlang._native import Ends
+from test_descent_on_host import differences
 from test_frontend import _host_line_kernel, ctypes_int
 from test_many_images import complexes, made_of
 
@@ -125,9 +126,11 @@ def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     op, x = at_its_own_size(5, 3, *plane)
     p, parts = complexes(*x.shape, generator=None), torch.zeros(7, dtype=torch.float64)
     ends = Ends(p.data_ptr(), parts.data_ptr(), 0.5, p.numel(), len(parts), 0)
+    grid, curved = differences(p.shape)  # total variation's
+    ends.rho, ends.grid = 0.4, ctypes.addressof(grid)
     y, together = ran(op, x, tmp_path, ends, {16: 2, 40: 3, 52: 7}[plane[1]])
     assert together == 1 and ends.done == 1
-    want = op(x) + 0.5 * p
+    want = op(x) + 0.5 * p + 0.4 * curved(p)
     assert (y - want).norm() / want.norm() < 1e-5
     dot = (p.conj().to(torch.complex128) * want).real.sum()
     assert abs(parts.sum() / dot - 1) < 1e-5

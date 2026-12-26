@@ -548,6 +548,22 @@ def test_planes_of_few_slices_go_by_passes(shape, coils, planes, passes):
     assert (len(_counts.lines(op, 84)) == 2) == (planes < passes)
 
 
+def test_all_coils_of_a_few_places_are_counted():
+    """runtime/cuda/lines/strips.cuh: with a basis the image is read once for all coils
+    and the answer written once, and a map once for all coefficients."""
+    coils, rank, n = 8, 4, (192, 192, 192)
+    shape = (coils, rank, *n)
+    C = Coils(_choices._spread((coils, 1, *n), torch.complex64, "cpu"), shape[1:])
+    F = FFT(shape, axes=(2, 3), centred=False)
+    w = _choices._spread((rank * (rank + 1) // 2, *n[:2], 1), torch.float32, "cpu")
+    op = _Compose([C.H, F.H, _layout._LineMix(w, shape), F, C])
+    apart, together = _counts.lines(op), _counts.lines(op, 84)
+    voxels = rank * math.prod(n)
+    assert [round(p.moved / voxels) for p in apart] == [192, 160, 192]
+    assert [round(p.moved / voxels) for p in together] == [88, 160, 88]
+    assert [p.calls for p in together] == [8, 8, 8]
+
+
 def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
     """Inside the library's transform the coils and coefficients take turns
     in one volume: the planner neither cuts them into slabs nor counts

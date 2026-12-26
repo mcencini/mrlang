@@ -530,6 +530,39 @@ inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &line
   return {turns, p};
 }
 
+/// The three passes of such a volume with a temporal basis, if all its coils go together
+/// (runtime/cuda/lines/strips.cuh): for a piece of the readout the image is read once and
+/// the answer written once, and each coil's map is read once for all coefficients.
+inline std::vector<Pass> strips(const Operator &op, const std::vector<Pass> &lines) {
+  const Factor &maps = op.factors.front();
+  if (op.spatial != 3 || lines.size() != 3 || maps.kind != Kind::Maps ||
+      op.factors.back().kind != Kind::Maps || op.image().size() != 4)
+    return {};
+  for (const Link &s : op.chain)
+    if (s.pads || (s.transform && s.axes != std::vector<int>{-3, -2}))
+      return {};
+  const Shape &image = op.image();
+  const Shape across{image[0] * (image[0] + 1) / 2, image[1], image[2], 1};
+  if (image[0] < 2 || std::none_of(op.factors.begin(), op.factors.end(),
+                                   [&](const Factor &f) { return f.held == across; }))
+    return {}; // no matrix across coefficients, one for all of the readout
+  const int64_t nx = image.back(), coils = op.long_shape().front();
+  if (coils < 2)
+    return {};
+  const double points = double(entries(image)), read = double(coils * maps.item) * points / image[0];
+  const int64_t places = planes::piece(nx, coils), pieces = (nx + places - 1) / places;
+  const int64_t some = std::max<int64_t>(1, std::min(coils, nx / places));
+  const int64_t calls = pieces * ((coils + some - 1) / some);
+  std::vector<Pass> three = lines;
+  for (std::size_t i = 0; i < 3; ++i) {
+    if (i != 1)
+      three[i].moved = COMPLEX * (coils + 1) * points + read;
+    three[i].calls = calls;
+    three[i].flight = three[i].moved / double(calls);
+  }
+  return three;
+}
+
 /// The three passes of a volume that is transformed at the image's own size, for the five of
 /// `lines`, if that is how it runs (runtime/cuda/lines/cube.cuh): the second axis goes with
 /// the two others.
@@ -563,6 +596,8 @@ inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
     return {*one};
   if (auto two = ahead(op, passes, processors); !two.empty())
     return two;
+  if (auto three = strips(op, passes); processors > 0 && !three.empty())
+    return three;
   if (auto three = cube(op, passes); processors > 0 && !three.empty())
     return three;
   return passes;

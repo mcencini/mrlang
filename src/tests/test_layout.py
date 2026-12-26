@@ -5,6 +5,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _cost, _layout, _runtime, _stream
+from mrlang._coils import Made
 
 
 @pytest.fixture(autouse=True)
@@ -427,6 +428,8 @@ def test_a_basis_on_a_card_leaves_out_the_transform_along_the_readout(
     if _runtime.lines() is None or not _runtime.transforms(16):
         pytest.skip("needs lines_cuda.so")
     monkeypatch.setenv("MRLANG_COLUMNS", "1")
+    monkeypatch.setattr(_runtime, "series_fits", lambda *a, **k: False)
+    monkeypatch.setattr(_runtime, "strung_fits", lambda *a: False)
     g = torch.Generator().manual_seed(1)
     image = (3, 16, 16, 12)
     if kernels:
@@ -438,12 +441,20 @@ def test_a_basis_on_a_card_leaves_out_the_transform_along_the_readout(
     F = mr.FFT(C.oshape, axes=(2, 3, 4), centred=False)
     w = torch.randn(6, *image[1:3], 1, generator=g).expand(6, *image[1:])
     N = C.H @ F.H @ mr.Mix(w, C.oshape, axis=1, packed=True) @ F @ C
+    assert _layout.columns(N, torch.device("cuda")) is None  # more than a block holds
+    monkeypatch.setattr(_runtime, "series_fits", lambda *a, **k: True)
     made = _layout.columns(N, torch.device("cuda"))
     assert [f.axes for f in made._factors() if isinstance(f, mr.FFT)] == [(2, 3)]
     # Maps kept as kernels are made for the coils of a slab, beside the kernel.
     assert made._whole is not kernels
     x = torch.randn(image, dtype=torch.complex64, generator=g)
     want = N(x)
+    assert (made(x) - want).norm() < 1e-6 * want.norm()
+    # Or in it, for all coils of a few places, where a block holds that.
+    monkeypatch.setattr(_runtime, "strung_fits", lambda *a: True)
+    monkeypatch.setattr(_runtime, "line_kernel", lambda op, device: True)
+    made = _layout.columns(N, torch.device("cuda"))
+    assert made._whole and (type(made._factors()[-1]) is Made) is kernels
     assert (made(x) - want).norm() < 1e-6 * want.norm()
 
 

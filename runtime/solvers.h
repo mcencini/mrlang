@@ -85,13 +85,20 @@ using Host = int (*)(void *context, int32_t step, int32_t in, int32_t out);
 
 /// What the kernel that applies a normal operator may do in its last store,
 /// to spare the pass behind it (runtime/cuda/lines/lines.cuh, the same
-/// struct): q = K p + lam p and the parts of <p, q>.
+/// struct): q = K p + lam p and the parts of <p, q>.  With `b` instead
+/// p = of_p p + of_answer K p + of_b b, and q nowhere.
 struct Ends {
   const void *p;
   double *parts;
   double lam;
   int64_t size;
   int32_t count, done;
+  const void *b;
+  double of_p, of_answer, of_b;
+  int64_t entries; // `size`, where there is a `b`: a kernel from before finds 0 there
+  double rho;
+  const Grid *grid; // null, or q = K p + lam p + rho G^H G p
+  int32_t knows;    // the kernel was compiled with the last two
 };
 
 struct Program {
@@ -300,17 +307,23 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     v.guarded(K.noise * tol);
   for (int64_t i = 0; i < iters; ++i) {
     // q = K p;  pq = <p, q>: in the operator's own last store where it can.
-    Ends *const ends = K.count || differences ? nullptr : K.normal->ends;
+    Ends *const ends = K.count ? nullptr : K.normal->ends;
     if (ends) {
-      *ends = {p, nullptr, K.lam, n, 0, 0};
+      const Grid *const grid = differences ? K.grid : nullptr;
+      *ends = {p, nullptr, K.lam, n, 0, 0, nullptr, 0, 0, 0, 0, K.rho, grid, 0};
       v.asked(*ends, n);
     }
     if (apply(v, K, CG_P, CG_Q, n, rest))
       return -1;
-    if (differences)
-      Differences<V>{v, *K.grid, n}.curvature(p, q, other(), K.rho, K.lam);
-    else if (!ends || !ends->done)
+    const bool done_there = ends && ends->done;
+    if (differences && !(done_there && ends->knows)) {
+      if (done_there)
+        v.asked(*ends, n); // a kernel from before has seen to lam p: the sum again
+      const double lam = done_there ? 0.0 : K.lam;
+      Differences<V>{v, *K.grid, n}.curvature(p, q, other(), K.rho, lam);
+    } else if (!differences && !done_there) {
       v.curvature(p, q, other(), K.rho, K.lam, n);
+    }
     if (ends)
       ends->parts = nullptr; // asked for this product alone
     v.reduce(r, q, n);       // a = rs / pq;  r -= a q;  rs' = |r|^2

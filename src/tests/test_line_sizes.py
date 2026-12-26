@@ -27,6 +27,36 @@ int main() {
 #endif
 }
 """
+COEFFICIENTS = """
+#include <cstdio>
+#include "fits.h"
+int main() {
+  using namespace mrlang_lines;
+  for (unsigned P : {256u, 384u, 512u, 640u}) {
+    unsigned flat = 1, volume = 1;
+    while (flat < 8 && series_strip(P, flat + 1).T) ++flat;
+    while (volume < 8 && columned_places(P, volume + 1)) ++volume;
+    printf("%u %u ", flat, volume);
+  }
+}
+"""
+
+
+def _said(tmp_path, source: str, flags=()) -> str:
+    cxx = shutil.which(os.environ.get("CXX", "g++"))
+    if cxx is None or not LINES.is_dir():
+        pytest.skip("needs a compiler and the sources")
+    (tmp_path / "ask.cpp").write_text(source)
+    built = [cxx, "-std=c++17", "-I", str(LINES), *flags, "ask.cpp", "-o", "ask"]
+    subprocess.run(built, check=True, cwd=tmp_path)
+    out = subprocess.run([str(tmp_path / "ask")], capture_output=True, text=True)
+    return out.stdout
+
+
+def test_the_most_coefficients_a_block_holds(tmp_path):
+    """Of flat images (series.cuh) and of volumes (columns.cuh): ``_layout`` asks before
+    it chooses these kernels, as no other takes their form."""
+    assert _said(tmp_path, COEFFICIENTS) == "8 8 8 7 8 5 5 3 "
 
 
 @pytest.mark.parametrize(
@@ -43,11 +73,4 @@ int main() {
     ids=["own transform", "cuFFTDx"],
 )
 def test_what_is_not_compiled_is_refused_at_once(tmp_path, flags, takes):
-    cxx = shutil.which(os.environ.get("CXX", "g++"))
-    if cxx is None or not LINES.is_dir():
-        pytest.skip("needs a compiler and the sources")
-    (tmp_path / "ask.cpp").write_text(ASK)
-    built = [cxx, "-std=c++17", "-I", str(LINES), *flags, "ask.cpp", "-o", "ask"]
-    subprocess.run(built, check=True, cwd=tmp_path)
-    out = subprocess.run([str(tmp_path / "ask")], capture_output=True, text=True)
-    assert out.stdout == takes
+    assert _said(tmp_path, ASK, flags) == takes

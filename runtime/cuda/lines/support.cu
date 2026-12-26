@@ -378,6 +378,30 @@ extern "C" int mrlang_lines_takes(int64_t P)
 	return (0 < P) && (P <= 1024) && mrlang_lines::length_of((unsigned)P, &l) && (0 != mrlang_lines::tile_of((unsigned)P));
 }
 
+/* And with R coefficients that a matrix couples, in flat images (series.cuh). */
+extern "C" int mrlang_lines_series(int64_t P, int64_t R)
+{
+	return (0 != mrlang_lines_takes(P)) && (1 < R) && (R <= MRLANG_COLUMNS_MOST) && (0 != mrlang_lines::series_strip((unsigned)P, (unsigned)R).T);
+}
+
+/* And in volumes, along the axis whose pass holds the matrix (columns.cuh). */
+extern "C" int mrlang_lines_columned(int64_t P, int64_t R)
+{
+	return (0 != mrlang_lines_takes(P)) && (1 < R) && (R <= MRLANG_COLUMNS_MOST) && (0 != mrlang_lines::columned_places((unsigned)P, (size_t)R));
+}
+
+/* And whether a block that has all coils (strips.cuh) also holds what makes a coil's map of
+ * a k-space kernel with m places along the first axis, of length P. */
+extern "C" int mrlang_lines_strung(int64_t P, int64_t R, int64_t m)
+{
+	if (!mrlang_lines_takes(P) || (R < 1) || (R > MRLANG_COLUMNS_MOST) || (m < 2) || (m > P))
+		return 0;
+
+	const mrlang_lines::Strip s = mrlang_lines::series_strip((unsigned)P, (unsigned)R);
+
+	return (0 != s.T) && (s.shared + sizeof(mrlang_lines::cplx) * (size_t)m * s.T <= MRLANG_LINES_SHARED);
+}
+
 extern "C" void mrlang_lines_stream(void* s) { mrlang_lines::current = (cudaStream_t)s; }
 
 /* The next kernel's first middle pass waits for this event (a cudaEvent_t). */
