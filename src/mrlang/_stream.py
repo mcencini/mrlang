@@ -973,17 +973,27 @@ def _flat(split: Split) -> bool:
 def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the one line kernel of a split keeps between its passes, whatever
     the number of entries."""
-    if not split.zero_filled:
-        plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
-        folds = [f for f in plain if type(f).__name__ == "Fold"]
+    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    folds = [f for f in plain if type(f).__name__ == "Fold"]
+    if folds or not split.zero_filled:
+        threads = torch.get_num_threads()
+        # A convolution along the readout (``_lattice._convolved``) is of the sums.
+        if folds and split.zero_filled and device.type == "cpu":
+            first, other = folds[0], folds[1] if len(folds) > 2 else None
+            readout, last = first.oshape[-1], first.axis + first.onto.shape[-1] - 1
+            axes = [f.axes[0] for f in plain if isinstance(f, FFT)]
+            along = next((a for a in axes if a + 1 < len(first.oshape)), last)
+            lines = first.oshape[along] * (other.many if other else 1)
+            return extension().fold_sums(lines, readout, split.count, threads)
         if folds and device.type == "cpu":
             spans = [(f.ishape, f.axis, f.axis + f.onto.shape[-1]) for f in folds]
             planes = tuple(shape[a:b] for shape, a, b in spans)
             inside = any(b == len(shape) for shape, _, b in spans)
-            return extension().fold_volumes(planes, inside, torch.get_num_threads())
+            return extension().fold_volumes(planes, inside, threads)
         if folds:  # ``in_three`` of fold.cuh: the sums of a few coils, else nothing
             first = folds[0]  # and its adjoint, or two and theirs
-            if len(folds) > 2 or not any(isinstance(f, FFT) for f in plain):
+            short = split.zero_filled or any(isinstance(f, FFT) for f in plain)
+            if len(folds) > 2 or not short:
                 return 0
             some = first.many // 2 if first.many >= 4 else 1
             return 8 * math.prod(first.oshape) // split.count * min(some, split.count)

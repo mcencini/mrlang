@@ -412,7 +412,11 @@ LISTS = "plain", "phase", "frames", "weights", "partial", "flat", "slices"
 
 @pytest.mark.parametrize("field", [False, True])
 @pytest.mark.parametrize("kind", LISTS)
-def test_the_normal_on_ramps_goes_by_lists_of_the_acquired_lines(kind, field):
+def test_the_normal_on_ramps_goes_by_lists_of_the_acquired_lines(
+    kind, field, monkeypatch
+):
+    """Without the kernel that has the ramps as a convolution (``_convolved``)."""
+    monkeypatch.setattr(_lattice, "_convolved", lambda *_: None)
     nz, ny, nx = shape = 4, 24, 32
     g = torch.Generator().manual_seed(4)
     maps = torch.randn(COILS, *shape, dtype=torch.complex64, generator=g)
@@ -459,6 +463,41 @@ def test_the_normal_on_ramps_goes_by_lists_of_the_acquired_lines(kind, field):
         x = x.real.to(x.dtype) if kind == "phase" else x
         want = E.H(E(x))
         assert (E.N(x) - want).norm() < 2e-6 * want.norm()
+
+
+@pytest.mark.parametrize("kind", ["plain", "partial", "flat", "phase", "2 mm"])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+def test_the_normal_on_ramps_is_one_kernel(kind, storage):
+    """Accelerated lines on ramps: the folded lines go through a convolution."""
+    shape = nz, ny, _ = 6 if kind == "2 mm" else 4, 24, 32
+    g = torch.Generator().manual_seed(4)
+    maps, _ = problem(shape, storage)
+    keep = lines((nz, ny), 3, 2, 1).float()
+    phase = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
+    if kind == "partial":
+        keep[:, :6] = 0
+    if kind == "2 mm":  # shifted by part of a place: two folds
+        keep = lines((nz, ny), 2, 3, 1).float()
+    if kind == "flat":
+        keep = (torch.arange(ny) % 3 == 1).float()[:, None]
+        A = mr.Sense(maps[:, 0], mask=keep, storage=storage)
+    else:
+        given = {"phase": phase} if kind == "phase" else {}
+        A = mr.Sense(maps, mask=keep, storage=storage, **given)
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    x = x.real.to(x.dtype) if kind == "phase" else x
+    for symmetric in (True, False):
+        E, ran = on_ramps(A, symmetric)
+        if any(isinstance(f, mr.RampResampling) for f in ran._factors()):
+            pytest.skip("the kernel is not in this library")
+        assert any(f._name() == "ZeroFill" for f in ran._factors())
+        want = E.H(E(x))
+        assert (E.N(x) - want).norm() < 2e-6 * want.norm()
+        got = mr.cg(E.N, want, lam=0.1, iters=4)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_lattice, "_convolved", lambda *_: None)
+            same = mr.cg(on_ramps(A, symmetric)[0].N, want, lam=0.1, iters=4)
+        assert (got - same).norm() < 1e-5 * same.norm()
 
 
 @pytest.mark.parametrize("kind", ["random", "all lines", "frames of their own"])

@@ -834,6 +834,28 @@ def _folded_kernels() -> list[mr.LinearOperator]:
     return ops
 
 
+def lines_only() -> list[mr.LinearOperator]:
+    """What is asked for only where its line kernel is: regular patterns with a
+    convolution along the readout, for samples on the ramps of its gradient."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._linop import _product
+
+    ops: list[mr.LinearOperator] = []
+    for ndim in (2, 3):
+        for storage in (None, torch.bfloat16):
+            for n in (8, 6):
+                C = mr.Coils(c(2, *(n,) * ndim), (n,) * ndim, storage=storage)
+                ops += _lattice.convolved_forms(C, ndim)
+    for n in (8, 6):
+        C = mr.Coils(c(2, n, n, n), (n, n, n))
+        M = Made(CoilKernels(c(2, 2, 2, 2), (n, n, n)))
+        S = mr.Diagonal(r(n, n, n))
+        for op in _lattice.convolved_forms(C, 3):
+            N = _product([M.H, *op._factors()[1:-1], M])
+            ops += [N, S @ N @ S]
+    return ops
+
+
 def _columned(
     shape, storage=None, matrix=None, kernels=False, scaled=False, rounded=False
 ) -> mr.LinearOperator:

@@ -44,6 +44,7 @@ from ._linop import (
     LinearOperator,
     Mix,
     Multiply,
+    Pad,
     _Adjoint,
     _Compose,
     _once,
@@ -598,7 +599,8 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
 
         with torch.device("cpu"):  # patterns are read there, whatever the default
             made = (
-                _between_lists(op, device)
+                _convolved(op, device)
+                or _between_lists(op, device)
                 or _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
                 or _layout.one_way(op, device)
@@ -829,6 +831,88 @@ def _on_lines(op: LinearOperator) -> LinearOperator | None:
 
 #: A frame is read by its lines where they are at most this part of the grid.
 _FEW = 3 / 4
+
+
+def _along_readout(step: LinearOperator, device: torch.device) -> list | None:
+    """``F^H R F`` for a step ``R`` between a centred transform along the readout and
+    its adjoint, where that is a convolution: its factors, by a transform zero-filled
+    at the end, the last one applied first.  Samples off the grid along the readout alone
+    make it one, exactly (Fessler et al., IEEE Trans Signal Process 53, 3393, 2005)."""
+    n = step.ishape[-1]
+    if n < 2 or step.oshape != step.ishape or not hasattr(step, "matrix"):
+        return None
+    R = step.matrix.to("cpu", torch.complex128)
+    across = (torch.arange(n, dtype=torch.float64) - n // 2) / n**0.5
+    angle = -2 * math.pi * torch.outer(across, across)
+    F = torch.polar(torch.full_like(angle, n**-0.5), angle)
+    T = F.mH @ (R @ F)
+    # By distance, from -(n - 1) on; the mean, as each has the rounding of float32.
+    away = (torch.arange(n)[:, None] - torch.arange(n) + n - 1).flatten()
+    many = torch.zeros(2 * n - 1, dtype=torch.float64)
+    many.index_add_(0, away, torch.ones(n * n, dtype=torch.float64))
+    t = torch.zeros(2 * n - 1, dtype=T.dtype).index_add_(0, away, T.flatten()) / many
+    if float((t[away].view(n, n) - T).abs().max()) > 3e-6 * float(T.abs().max()):
+        return None
+    library = "torch" if device.type != "cpu" else _runtime.fft_library()
+    size = next(
+        (
+            q
+            for q in range(2 * n - 1, 4 * n + 1)
+            if device.type != "cpu" and _runtime.transforms(q)
+        ),
+        _cost.zero_filled(n, library),
+    )
+    d = torch.arange(1 - n, n, dtype=torch.float64)
+    e = torch.arange(size, dtype=torch.float64)
+    turn = -2 * math.pi * torch.outer(e, d) / size
+    seen = (torch.cos(turn) @ t.real - torch.sin(turn) @ t.imag).to(torch.float32)
+    there = step._matrix.device
+    whole = (*step.ishape[:-1], size)
+    fill = Pad(step.ishape, whole, corner=True)
+    fft = FFT(whole, axes=len(whole) - 1, centred=False)
+    return [fill.H, fft.H, Diagonal(seen.to(there), whole), fft, fill]
+
+
+def _convolved(op: LinearOperator, device: torch.device) -> LinearOperator | None:
+    """The normal operator of a regular pattern whose lines are sampled off the grid
+    along the readout, on ramps, as one kernel: the step between the mask and its adjoint
+    becomes a convolution of the folded lines.  None where there is no such step or
+    kernel."""
+    out = list(op._factors())
+    steps = [i for i, f in enumerate(out) if hasattr(f, "_on_shape")]
+    if len(steps) != 1 or not 0 < steps[0] < len(out) - 2:
+        return None
+    (i,) = steps
+    after, step, mask, F = out[i - 1 : i + 3]
+    if type(F) is not FFT or not F.centered or F.axes[-1] != len(F.ishape) - 1:
+        return None
+    found = _pattern(mask)
+    if found is None or len(step.ishape) - 1 in found[1]:
+        return None
+    if not (same(_plainly(after), _plainly(mask)) or adjoint_pair(after, mask)):
+        return None
+    plain = _shortened(_Compose([*out[:i], *out[i + 1 :]]), device)
+    if plain is None:
+        return None
+    short = plain._factors()
+    folds = [k for k, f in enumerate(short) if type(_plainly(f)) is Fold]
+    if not folds or not isinstance(short[folds[0]], _Adjoint):
+        return None
+    made = _along_readout(step._on_shape(short[folds[-1]].oshape), device)
+    if made is None:
+        return None
+    out = [*short[: folds[-1]], *made, *short[folds[-1] :]]
+    # The kernel is from maps to maps; a real part or a phase may be around it.
+    core = _Compose(out[folds[0] - 1 : folds[-1] + len(made) + 2], simple=True)
+    if not _runtime.line_kernel(core, device):
+        return None
+    if device.type != "cpu":  # between the first two of three passes, for one set
+        ffts = [f for f in short if type(f) is FFT]
+        if len(folds) > 2 or not _runtime.transforms(made[3].ishape[-1]):
+            return None
+        if ffts and not _runtime.transforms(ffts[0].ishape[ffts[0].axes[0]]):
+            return None
+    return _Compose(out, simple=True)
 
 
 def _between_lists(op: LinearOperator, device: torch.device) -> LinearOperator | None:
@@ -1092,6 +1176,34 @@ def _lines_alone(near: list, M: Mix, adjoint: bool) -> Sampled | None:
         return None
     _, reached, _, order = S._table
     return S if len(reached) == len(order) else None
+
+
+def convolved_forms(C: LinearOperator, ndim: int) -> list[LinearOperator]:
+    """Those of ``forms`` that are normal operators and leave the readout alone, with a
+    convolution along it (``_convolved``)."""
+    made = []
+    for op in forms(C, ndim):
+        out = op._factors()
+        folds = [k for k, f in enumerate(out) if type(f) is Fold]
+        if op.ishape != op.oshape or not folds or not isinstance(out[1], _Adjoint):
+            continue
+        shape, n = out[folds[-1]].oshape, op.ishape[-1]
+        inner = out[1:-1]
+        if any(type(f) is FFT and len(shape) - 1 in f.axes for f in inner):
+            continue
+        if any(
+            f.axis + f.phases.dim() > len(shape) - 1
+            for f in map(out.__getitem__, folds)
+        ):
+            continue
+        fill = Pad(shape, (*shape[:-1], 2 * n), corner=True)
+        fft = FFT(fill.oshape, axes=len(shape) - 1, centred=False)
+        by = Diagonal(torch.ones(2 * n), fill.oshape)
+        block = [fill.H, fft.H, by, fft, fill]
+        made.append(
+            _Compose([*out[: folds[-1]], *block, *out[folds[-1] :]], simple=True)
+        )
+    return made
 
 
 def forms(C: LinearOperator, ndim: int) -> list[LinearOperator]:

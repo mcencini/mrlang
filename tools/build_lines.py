@@ -57,6 +57,7 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     units = []
     seen = set()
     ops = build_kernels.catalog() + build_kernels.model_catalog()
+    ops += build_kernels.lines_only()
     for text, even in build_kernels.both_parities(ops):
         # The pass decides which forms it takes.  A form with a centred
         # transform is taken in its even spelling (the lengths the kernels

@@ -587,6 +587,7 @@ PyMethodDef functions[] = {
                                        "call begins after that has ended"),
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
                                                          "threads): bytes"),
+    answers<mrlang::slabs::fold_sums>("fold_sums", "fold_sums(lines, readout, coils, threads): bytes"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
     python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "
