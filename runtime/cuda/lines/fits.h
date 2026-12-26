@@ -163,7 +163,10 @@ inline Strip series_strip(unsigned P, unsigned R)
 
 		const unsigned each = series_each_of(R);
 
-		if ((0 != P * T % each) || (P * T / each > MRLANG_SERIES_THREADS))
+		/* Rather strips half as wide than so many threads that a processor has room for
+		 * one block: A40, 32 x 256^2, 3 coefficients, 1.33 ms with 256 threads and 1.08
+		 * with 128.  Strips of one place are slower again. */
+		if ((0 != P * T % each) || (P * T / each > ((T > 2) ? 192 : MRLANG_SERIES_THREADS)))
 			continue;
 
 		for (unsigned pitch : { across_pitch(R, T), R * T + 1 })

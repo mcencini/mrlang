@@ -6,10 +6,9 @@
  *
  * One pass over the image: a block has a few places of the readout of one image, and all
  * coils of them in turn.  Their sum is in its registers, so no coil's image is an array
- * anywhere, and nothing is held.  Blocks of the same places are launched side by
- * side, one for each image: maps that all images share are read from memory once and
- * come from the card's cache for the others.  `columned_block` (columns.cuh) does the
- * same middle for one coil of a volume.
+ * anywhere, and nothing is held.  Maps that all images share come from the card's cache
+ * for most of them.  `columned_block` (columns.cuh) does the same middle for one coil of a
+ * volume.
  *
  * With a temporal basis an image is its coefficients, `between_ranks` apart.  They share
  * maps, and a packed matrix across them, one for each line, stands where the weights do:

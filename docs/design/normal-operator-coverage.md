@@ -23,9 +23,9 @@ Each extra axis is one of three things.
 |---|---|---|
 | sampled item by item (cine without a basis, slices) | yes: a mask per item, fused; one alike along the readout without the transform there, in one pass (`_layout.series`) | yes: `basis=(None,)`, a transform per item, one bank of maps. In 2-D the normal is one kernel per frequency set for all the items, their functions side by side under one coil loop (CPU, 8 coils, 6 items, 128^2: 9.1 to 6.5 ms, 4 kernels for 24); in 3-D item by item (equal on the CPU at 48^3; not measured on a card) |
 | weighted (soft gating) | yes: a mask with values | yes: `weights=` |
-| compressed by a subspace | yes: matrix per k-space place, never the frames | yes: packed upper triangle per frequency, real for a real basis |
+| compressed by a subspace | yes: matrix per k-space place, never the frames; in 2-D, where whole lines are sampled, without the transform along the readout, in one pass (`_layout.series`) | yes: packed upper triangle per frequency, real for a real basis |
 | several subspaces at once (multitasking) | yes: `basis=(B1, B2)`, contracted together | yes |
-| subspace along one axis, items along another | yes: `basis=(B1, None)`. In 2-D one operator for all the items: the image as (coefficients, items, grid), one coil loop, one kernel with a packed matrix per item and sample (CPU: 0.17 against 0.39 ms at 16^2, 32 against 34 ms at 192^2 with 8 coils). In 3-D item by item, which is 25 % faster on the CPU (48x64x64); not measured on a card | yes: a function per item |
+| subspace along one axis, items along another | yes: `basis=(B1, None)`. In 2-D one operator for all the items: the image as (coefficients, items, grid), one coil loop, one kernel with a packed matrix per item and sample (CPU: 0.17 against 0.39 ms at 16^2, 32 against 34 ms at 192^2 with 8 coils). In 3-D item by item, which is 25 % faster on the CPU (48x64x64); not measured on a card. In 2-D with whole lines in one pass (`_layout.series`; A40, 8 contrasts of 256^2, 4 coefficients, 8 coils: 7.7 to 0.41 ms) | yes: a function per item |
 
 The rule (`_encodings._over_axes`, after bartorch's encoding axes): the
 function has one entry per pair of coefficients of all contracted axes
