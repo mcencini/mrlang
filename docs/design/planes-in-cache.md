@@ -105,6 +105,21 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
   | volume 108 x 180^2 | 25.5 | 19.0 |
 
   240^2 and 128^2 take the time they took. Planes do not fit at 360^2.
+
+  11 and 13 have code of their own in a third kernel, `Wide`, at 64 registers; before, they
+  went through the general stage of `Heavy`. The better of planes and passes:
+
+  | | `Heavy` | `Wide` |
+  |---|---|---|
+  | 256 x 176^2 | 10.5 (passes) | 6.2 |
+  | 192 x 208^2 | 10.9 (passes) | 6.4 |
+  | 192 x 220^2 | 15.3 (passes) | 8.6 |
+  | 96 x 352^2 | 17.1 | 15.9 |
+  | 64 x 416^2 | 17.7 (passes) | 11.5 |
+  | volume 88 x 104^2 | 7.2 | 5.8 |
+
+  Inside `Light` they gave the same times, but volumes of 96^3 and 128^3 then took 4 % longer;
+  inside `Heavy` they saved only 5 to 12 %.
 - **The y and x axes of a 3-D volume** in one trip, plane after plane between the passes along z:
   by hand, one coil, ms, for today's three passes: rank 4 192^3 16.0 for 11.4 and 256^3 39.8 for 25.4,
   rank 1 192^3 2.13 for 2.62 and 256^3 6.37 for 5.67. At rank 4 it is slower even without the

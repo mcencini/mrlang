@@ -29,7 +29,8 @@ int check(unsigned fewest)
 		Length any;
 
 		if (!length_of(P, &any) || (std::is_same<L, Light>::value && !is_light(any)) ||
-			(std::is_same<L, Heavy>::value && is_light(any)))
+			(std::is_same<L, Wide>::value && (!is_wide(any) || is_light(any))) ||
+			(std::is_same<L, Heavy>::value && is_wide(any)))
 			continue;
 
 		const L l{ any };
@@ -140,12 +141,17 @@ int check(unsigned fewest)
 		seen++;
 	}
 
-	const bool right = halves == (std::is_same<L, Heavy>::value ? 0 : 4);
+	const bool none = std::is_same<L, Wide>::value || std::is_same<L, Heavy>::value;
+	const bool right = halves == (none ? 0 : 4);
 
 	return ((seen > fewest) && right) ? 0 : (printf("%u, %u\n", seen, halves), 1);
 }
 
-int main(void) { return check<Length>(300) || check<Light>(40) || check<Heavy>(200); }
+int main(void)
+{
+	return check<Length>(300) || check<Light>(40) ||
+		check<Wide>(40) || check<Heavy>(100);
+}
 """
 
 
