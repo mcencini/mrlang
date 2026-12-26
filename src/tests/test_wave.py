@@ -81,3 +81,28 @@ def test_segments_have_the_phase_written_out():
         assert (one(x) - chains(x)).norm() < 1e-6 * chains(x).norm()
     except mr.MissingKernel:
         pytest.skip("the kernels of this form are not built yet")
+
+
+def test_the_gradient_by_the_phase_is_that_of_every_value():
+    """Two factors in its place would give only its edges one."""
+    g = torch.Generator().manual_seed(0)
+    z, y, x, wide = 4, 6, 8, 16
+    maps = torch.randn(2, z, y, x, dtype=torch.complex64, generator=g)
+    image = torch.randn(z, y, x, dtype=torch.complex64, generator=g)
+    t = torch.randn(2, z, y, wide, dtype=torch.complex64, generator=g)
+    psf = mr.wave_psf(wide, (z, y), 4.0, 18000.0, 8, 5.0, 0.1)
+
+    def gradient(forward):
+        leaf = psf.clone().requires_grad_()
+        (forward(leaf) * t.conj()).real.sum().backward()
+        return leaf.grad
+
+    def turned(v, axes):
+        v = torch.fft.fftn(torch.fft.ifftshift(v, axes), dim=axes, norm="ortho")
+        return torch.fft.fftshift(v, axes)
+
+    at = wide // 2 - x // 2
+    lines = turned(torch.nn.functional.pad(maps * image, (at, wide - x - at)), (3,))
+    want = gradient(lambda p: turned(lines * p, (1, 2)))
+    got = gradient(lambda p: mr.Wave(maps, wide, p)(image))
+    assert (got - want).norm() / want.norm() < 1e-5
