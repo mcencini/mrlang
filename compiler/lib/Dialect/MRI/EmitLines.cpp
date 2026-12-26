@@ -579,32 +579,71 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   auto partial = [](ArrayRef<Pointwise> ps) {
     return llvm::any_of(ps, [](const Pointwise &p) { return p.partial; });
   };
-  // Place G of the block as place g of the image, with its coordinates
-  // there; `outside` is what a place off the image gives.
+  // A pass knows where its lines lie, so the place of a value along every axis
+  // of the block is handed to what it loads and stores (`load_at`, `store_at` in
+  // lines.cuh), as p0, p1, ...: found from the place alone it takes four divisions
+  // of 64 bits for every value, and the readout passes of wave encoding spent half of
+  // their time on them.
+  auto handed = [&](unsigned axis) {
+    std::string names[3] = {"p0", "p1", "p2"}; // line, row, column
+    if (d == 1)
+      return std::string("unsigned, unsigned, unsigned p0");
+    if (d == 2)
+      return std::string(axis == 0 ? "unsigned p0, unsigned, unsigned p1" : "unsigned, unsigned p0, unsigned p1");
+    if (axis == 1)
+      std::swap(names[0], names[1]);
+    return "unsigned " + names[0] + ", unsigned " + names[1] + ", unsigned " + names[2];
+  };
+  // The same out of the place `g` alone, for who does not know more.
+  auto divided = [&](unsigned axis) {
+    if (d == 1)
+      return std::string("0, 0, (unsigned)g");
+    const std::string nx = "r.n[" + std::to_string(d - 1) + "]";
+    const std::string x = "(unsigned)(g % " + nx + ")", rest = "(unsigned)(g / " + nx + ")";
+    if (d == 2)
+      return axis == 0 ? rest + ", 0, " + x : "0, " + rest + ", " + x;
+    const std::string z = "(unsigned)(g / " + nx + " / r.n[1])", y = "(unsigned)(g / " + nx + " % r.n[1])";
+    return (axis == 1 ? y + ", " + z : z + ", " + y) + ", " + x;
+  };
+  auto coordinates = [&] {
+    for (unsigned i = 0; i < d; ++i)
+      os << "\t\tconst size_t c" << i << " = p" << i << ";\n\t\t(void)c" << i << ";\n";
+  };
+  auto loads = [&](unsigned axis) {
+    os << "\tMRLANG_DEVICE cplx load(size_t g) const { return load(g, " << divided(axis) << "); }\n"
+       << "\tMRLANG_DEVICE cplx load(size_t g, " << handed(axis) << ") const\n\t{\n";
+  };
+  auto stores = [&](unsigned axis) {
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { store(g, v, " << divided(axis) << "); }\n"
+       << "\tMRLANG_DEVICE void store(size_t g, cplx v, " << handed(axis) << ") const\n\t{\n";
+  };
+  // Place g of the block as a place of the image, with its coordinates there;
+  // `outside` is what a place off the image gives.
   auto intoImage = [&](const char *outside) {
-    os << "\t\tsize_t g = 0;\n";
-    for (unsigned i = 0; i < d; ++i) {
-      std::string c = "G";
-      if (d == 2)
-        c = i == 0 ? "(G / r.n[1])" : "(G % r.n[1])";
-      else if (d == 3)
-        c = i == 0 ? "(G / (r.n[1] * r.n[2]))" : i == 1 ? "((G / r.n[2]) % r.n[1])" : "(G % r.n[2])";
-      os << "\t\tconst size_t c" << i << " = " << c << " - r.off[" << i << "];\n"
-         << "\t\tif (c" << i << " >= r.m[" << i << "])\n\t\t\t" << outside << ";\n"
-         << "\t\tg = g * r.m[" << i << "] + c" << i << ";\n";
-    }
+    for (unsigned i = 0; i < d; ++i)
+      os << "\t\tconst unsigned c" << i << " = p" << i << " - (unsigned)r.off[" << i << "];\n"
+         << "\t\tif (c" << i << " >= (unsigned)r.m[" << i << "])\n\t\t\t" << outside << ";\n";
+    std::string at = "(size_t)c0";
+    for (unsigned i = 1; i < d; ++i)
+      at = "(" + at + ") * r.m[" + std::to_string(i) + "] + c" + std::to_string(i);
+    os << "\t\tg = " << at << ";\n";
   };
   auto loadSource = [&] {
+    const unsigned axis = passes.front().axis;
     if (resized) {
-      os << "\tMRLANG_DEVICE cplx load(size_t G) const\n\t{\n";
+      loads(axis);
       intoImage("return cplx{ 0.f, 0.f }");
       os << "\t\tcplx v = r.src[g];\n";
       for (const Pointwise &p : R)
         emitWeight(os, d, "r.m", p);
     } else {
-      os << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = r.src[g];\n";
-      if (partial(R))
-        emitCoordinates(os, d, "r.n");
+      if (partial(R)) {
+        loads(axis);
+        coordinates();
+      } else {
+        os << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n";
+      }
+      os << "\t\tcplx v = r.src[g];\n";
       for (const Pointwise &p : R)
         emitWeight(os, d, "r.n", p);
     }
@@ -617,9 +656,16 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
       loadSource();
     else
       os << "\tMRLANG_DEVICE cplx load(size_t g) const { return r.buf[g]; }\n";
-    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
-    if (partial(A[i]))
-      emitCoordinates(os, d, "r.n");
+    const bool placed = partial(A[i]) || (last && cropped);
+    if (placed)
+      stores(passes[i].axis);
+    else
+      os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const\n\t{\n";
+    if (partial(A[i])) {
+      if (last && cropped) // the image's coordinates come after the block's
+        os << "\t\t{\n";
+      coordinates();
+    }
     for (const Pointwise &p : A[i])
       emitWeight(os, d, "r.n", p);
     if (!last) {
@@ -629,8 +675,8 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     os << "\t\tv = cscale(v, r.scale);\n";
     const char *write = sums ? "\t\tr.dst[g] = cadd(r.dst[g], v);\n" : "\t\tr.dst[g] = v;\n";
     if (cropped) {
-      os << "\t\tput(g, v);\n\t}\n"
-         << "\tMRLANG_DEVICE void put(size_t G, cplx v) const\n\t{\n";
+      if (partial(A[i]))
+        os << "\t\t}\n";
       intoImage("return");
       for (const Pointwise &p : Tl)
         emitWeight(os, d, "r.m", p);
@@ -833,7 +879,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     const char *gather = fwd ? "0" : "1", *scatter = fwd ? "1" : "0";
     std::string op = "P" + std::to_string(i) + "{ r }";
     if (a == d - 1) {
-      os << "\t\tok = ok && pass_row(V / " << nx << ", r.len[" << a << "], " << op << ", s, " << dir << ", "
+      os << "\t\tok = ok && pass_row(V / " << nx << ", " << (d == 3 ? "r.n[1]" : "V / " + nx) << ", r.len[" << a << "], " << op << ", s, " << dir << ", "
          << centred << ");\n";
       continue;
     }

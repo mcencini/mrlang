@@ -589,11 +589,24 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
 	total_at(op, sum, smem, before + bx + by * ((m.nx + T - 1) / T), tid, nthreads, 0);
 }
 
+/* A row of the volume: which one of all, its plane, and which one of that. */
+struct RowAt {
+
+	size_t row;
+	unsigned z, y;
+
+	MRLANG_DEVICE RowAt(size_t r, size_t plane)
+		: row(r), z((unsigned)r / (unsigned)plane), y((unsigned)r - z * (unsigned)plane) {}
+};
+
 /* A transform alone along the innermost axis: T rows of P to a block,
  * `op.load(g)` and `op.store(g, v)` with g the place in the volume, the
- * frequencies in their natural order on the side that has them. */
+ * frequencies in their natural order on the side that has them.  `plane` rows are
+ * one of the volume's planes: where a row lies is found once for it (`load_at` with
+ * the plane, the row in it and the place along it) and not by dividing for every
+ * value, which took longer than the memory did (docs/design/fitting-the-processor.md). */
 template <class Op, class L>
-MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, bool fwd, unsigned centred, unsigned T, cplx* smem,
+MRLANG_DEVICE void row_block(size_t rows, size_t plane, L l, const cplx* table, const Op& op, bool fwd, unsigned centred, unsigned T, cplx* smem,
 		size_t bx, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_along(l.P, T);
@@ -603,13 +616,17 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
 
 	/* The side of the image is read or written as it lies in memory, that of the
 	 * frequencies as `visited` has them. */
-	for (unsigned k = tid; k < P; k += nthreads) {
+	for (unsigned c = 0; c < T; c++) {
 
-		const unsigned j = fwd ? k : visited(k, P);
-		cplx* at = tile + (size_t)(fwd ? j : spot(l, j)) * Q;
+		const RowAt at(bx * T + c, plane);
+		const bool there = bx * T + c < rows;
 
-		for (unsigned c = 0; c < T; c++)
-			at[c] = (bx * T + c < rows) ? signed_at(op.load((bx * T + c) * P + j), j, centred) : czero();
+		for (unsigned k = tid; k < P; k += nthreads) {
+
+			const unsigned j = fwd ? k : visited(k, P);
+
+			tile[(size_t)(fwd ? j : spot(l, j)) * Q + c] = there ? signed_at(load_at(op, at.row * P + j, at.z, at.y, j, 0), j, centred) : czero();
+		}
 	}
 
 	MRLANG_SYNC();
@@ -619,13 +636,16 @@ MRLANG_DEVICE void row_block(size_t rows, L l, const cplx* table, const Op& op, 
 	else
 		inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
-	for (unsigned k = tid; k < P; k += nthreads) {
+	for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++) {
 
-		const unsigned j = fwd ? visited(k, P) : k;
-		const cplx* at = tile + (size_t)(fwd ? spot(l, j) : j) * Q;
+		const RowAt at(bx * T + c, plane);
 
-		for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++)
-			op.store((bx * T + c) * P + j, signed_at(at[c], j, centred));
+		for (unsigned k = tid; k < P; k += nthreads) {
+
+			const unsigned j = fwd ? visited(k, P) : k;
+
+			(void)store_at(op, at.row * P + j, signed_at(tile[(size_t)(fwd ? spot(l, j) : j) * Q + c], j, centred), at.z, at.y, j, 0);
+		}
 	}
 }
 
@@ -959,10 +979,10 @@ __global__ MRLANG_REGISTERS(L) void mixed_many_kernel(size_t nx, unsigned count,
 }
 
 template <class Op, class L>
-__global__ MRLANG_REGISTERS(L) void row_kernel(size_t rows, L l, const cplx* table, Op op, int fwd, unsigned centred, unsigned T)
+__global__ MRLANG_REGISTERS(L) void row_kernel(size_t rows, size_t plane, L l, const cplx* table, Op op, int fwd, unsigned centred, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	row_block(rows, l, table, op, 0 != fwd, centred, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	row_block(rows, plane, l, table, op, 0 != fwd, centred, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
 }
 
 template <class Op, class L>
@@ -1127,14 +1147,14 @@ bool pass_each(size_t count, Op op, cudaStream_t stream)
 
 #ifdef MRLANG_LINES_DX
 template <class Op>
-bool dx_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred);
+bool dx_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred);
 #endif
 
 template <class Op>
-bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
+bool pass_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
 {
 #ifdef MRLANG_LINES_DX
-	return dx_row(rows, l, op, stream, fwd, centred);
+	return dx_row(rows, plane, l, op, stream, fwd, centred);
 #else
 	return by_length(l, [&] (auto l) {
 
@@ -1148,7 +1168,7 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsig
 			return false;
 
 		l.bare = tune().bare;
-		row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(rows, l, table, op, fwd ? 1 : 0, centred, T);
+		row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(rows, plane, l, table, op, fwd ? 1 : 0, centred, T);
 		return true;
 	});
 #endif
@@ -1293,11 +1313,12 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) strided(Geom m, Op
 
 /* A transform alone along the innermost axis (`row_block`). */
 template <unsigned P, class FFT, class Op>
-__global__ void __launch_bounds__(FFT::max_threads_per_block) row(size_t rows, unsigned centred, Op op)
+__global__ void __launch_bounds__(FFT::max_threads_per_block) row(size_t rows, size_t plane, unsigned centred, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 
 	const size_t at = (size_t)blockIdx.x * rows_per_block + threadIdx.y;
+	const RowAt where(at, plane);
 	const bool live = at < rows;
 
 	value r[FFT::storage_size];
@@ -1311,7 +1332,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) row(size_t rows, u
 
 		if (live && (i < FFT::elements_per_thread) && (e < P)) {
 
-			cplx v = signed_at(op.load(at * P + e), e, centred);
+			cplx v = signed_at(load_at(op, at * P + e, where.z, where.y, e, 0), e, centred);
 			r[i].x = v.x;
 			r[i].y = v.y;
 		}
@@ -1329,7 +1350,7 @@ __global__ void __launch_bounds__(FFT::max_threads_per_block) row(size_t rows, u
 			cplx v;
 			v.x = r[i].x;
 			v.y = r[i].y;
-			op.store(at * P + e, signed_at(v, e, centred));
+			(void)store_at(op, at * P + e, signed_at(v, e, centred), where.z, where.y, e, 0);
 		}
 	}
 }
@@ -1569,7 +1590,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool
 }
 
 template <class Op>
-bool dx_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
+bool dx_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t stream, bool fwd, unsigned centred)
 {
 	switch (l.P) {
 #define MRLANG_LINES_DX_CASE(N) \
@@ -1577,9 +1598,9 @@ bool dx_row(size_t rows, Length l, Op op, cudaStream_t stream, bool fwd, unsigne
 		using S = dx::Shape<N>; \
 		const unsigned blocks = (unsigned)((rows + dx::rows_per_block - 1) / dx::rows_per_block); \
 		if (fwd) \
-			dx::row<N, typename S::RF, Op><<<blocks, S::RF::block_dim, S::rows_smem, stream>>>(rows, centred, op); \
+			dx::row<N, typename S::RF, Op><<<blocks, S::RF::block_dim, S::rows_smem, stream>>>(rows, plane, centred, op); \
 		else \
-			dx::row<N, typename S::RI, Op><<<blocks, S::RI::block_dim, S::rows_smem, stream>>>(rows, centred, op); \
+			dx::row<N, typename S::RI, Op><<<blocks, S::RI::block_dim, S::rows_smem, stream>>>(rows, plane, centred, op); \
 		return true; \
 	}
 	MRLANG_LINES_DX_SIZES(MRLANG_LINES_DX_CASE)
@@ -2449,7 +2470,7 @@ template <class Op>
 bool pass_whole(size_t, Length, unsigned, Op, cudaStream_t) { return false; }
 
 template <class Op>
-bool pass_row(size_t, Length, Op, cudaStream_t, bool, unsigned) { return false; }
+bool pass_row(size_t, size_t, Length, Op, cudaStream_t, bool, unsigned) { return false; }
 
 
 #else /* the card's blocks, one after the other, as one thread: for tests */
@@ -2513,7 +2534,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t)
 }
 
 template <class Op>
-bool pass_row(size_t rows, Length l, Op op, cudaStream_t, bool fwd, unsigned centred)
+bool pass_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t, bool fwd, unsigned centred)
 {
 	const unsigned T = row_tile_of(l.P);
 	const cplx* table = twiddles(l.P);
@@ -2524,7 +2545,7 @@ bool pass_row(size_t rows, Length l, Op op, cudaStream_t, bool fwd, unsigned cen
 	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
 
 	for (size_t bx = 0; bx < (rows + T - 1) / T; bx++)
-		row_block(rows, l, table, op, fwd, centred, T, smem.data(), bx, 0, 1);
+		row_block(rows, plane, l, table, op, fwd, centred, T, smem.data(), bx, 0, 1);
 
 	return true;
 }
