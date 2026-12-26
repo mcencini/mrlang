@@ -375,7 +375,8 @@ def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
     off = (got - want).abs().max() / want.abs().max()
     assert float(off) < 2e-5
     launches = (ctypes.c_int * 8).in_dll(lib, "launches")
-    assert sum(launches) == (2 if most > 1 else 1)
+    # A block has room for 29 of the 42 runs, and with them for half of the coils.
+    assert sum(launches) == (4 if most > 1 else 1)
 
 
 KINDS = ["shots", "lattice", "every partition", "together", "one"]
