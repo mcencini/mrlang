@@ -85,7 +85,8 @@ __device__ welford block_merge(welford w) {
 
 /* Partial statistics of part blockIdx.y of group blockIdx.x (an item's group). */
 template <typename T>
-__global__ void partial_stats(const T *__restrict__ x, int64_t group_size, int parts,
+__global__ void partial_stats(const T *__restrict__ x, int64_t group_size, int64_t voxels,
+                              int groups, int parts, Affine affine,
                               float *__restrict__ partial) {
   const int64_t group = blockIdx.x;
   const int part = blockIdx.y;
@@ -95,8 +96,15 @@ __global__ void partial_stats(const T *__restrict__ x, int64_t group_size, int p
   const T *base = x + group * group_size;
 
   welford w = {0.f, 0.f, 0.f};
+  int64_t c = (lo + threadIdx.x) / voxels, next = (c + 1) * voxels;
+  const int64_t first = group % groups * (group_size / voxels); /* channel of the group */
+  float before = (lo + threadIdx.x < hi) ? affine.before(first + c) : 0.f;
   for (int64_t i = lo + threadIdx.x; i < hi; i += THREADS) {
-    const float v = to_float(base[i]);
+    if (i >= next) {
+      c = i / voxels, next = (c + 1) * voxels;
+      before = affine.before(first + c);
+    }
+    const float v = to_float(base[i]) + before;
     w.count += 1.f;
     const float delta = v - w.mean;
     w.mean += delta / w.count;
@@ -132,21 +140,14 @@ __global__ void finish_stats(const float *__restrict__ partial, int parts, float
 /* y = act(x * a + b), with a and b worked out once for each row (an item's channel, blockIdx.x). */
 template <typename T>
 __global__ void apply(const T *x, T *y, int64_t channels, int64_t voxels, int per_group,
-                      const float *__restrict__ stats, const float *__restrict__ weight,
-                      const float *__restrict__ bias, const float *__restrict__ scale,
-                      const float *__restrict__ shift, int silu) {
+                      const float *__restrict__ stats, Affine affine, int silu) {
   const int64_t row = blockIdx.x; /* item * channels + channel */
   const int64_t c = row % channels;
   const int64_t item = row / channels;
   const int64_t group = item * (channels / per_group) + c / per_group;
 
-  const float mean = stats[2 * group], rstd = stats[2 * group + 1];
-  const float w = weight ? weight[c] : 1.f;
-  const float b = bias ? bias[c] : 0.f;
-  const float s = scale ? 1.f + scale[row] : 1.f;
-  const float t = shift ? shift[row] : 0.f;
-  const float a = rstd * w * s;
-  const float d = (b - mean * rstd * w) * s + t;
+  const Channel k = affine.channel(stats, row, c, group);
+  const float a = k.a(), d = k.d();
 
   const T *in = x + row * voxels;
   T *out = y + row * voxels;
@@ -167,7 +168,8 @@ __global__ void apply(const T *x, T *y, int64_t channels, int64_t voxels, int pe
  */
 template <typename T>
 __global__ void partial_stats_last(const T *__restrict__ x, int64_t voxels, int channels,
-                                   int groups, int parts, float *__restrict__ partial) {
+                                   int groups, int parts, Affine affine,
+                                   float *__restrict__ partial) {
   extern __shared__ welford entries[];
 
   const int64_t item = blockIdx.x;
@@ -211,8 +213,11 @@ __global__ void partial_stats_last(const T *__restrict__ x, int64_t voxels, int 
   for (int g = threadIdx.x; g < groups; g += THREADS) {
     welford w = {0.f, 0.f, 0.f};
     for (int r = 0; r < rows; r++)
-      for (int j = 0; j < per_group; j++)
-        w = merge(w, entries[r * channels + g * per_group + j]);
+      for (int j = 0; j < per_group; j++) {
+        welford e = entries[r * channels + g * per_group + j];
+        e.mean += affine.before(g * per_group + j);
+        w = merge(w, e);
+      }
     float *out = partial + ((item * groups + g) * parts + part) * 3;
     out[0] = w.count;
     out[1] = w.mean;
@@ -222,20 +227,15 @@ __global__ void partial_stats_last(const T *__restrict__ x, int64_t voxels, int 
 
 /* Each item's channel as one multiply-add: y = act(x * ab[0] + ab[1]). */
 __global__ void coefficients(int64_t items, int channels, int per_group,
-                             const float *__restrict__ stats, const float *__restrict__ weight,
-                             const float *__restrict__ bias, const float *__restrict__ scale,
-                             const float *__restrict__ shift, float *__restrict__ ab) {
+                             const float *__restrict__ stats, Affine affine,
+                             float *__restrict__ ab) {
   for (int64_t row = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; row < items * channels;
        row += (int64_t)blockDim.x * gridDim.x) {
     const int64_t c = row % channels, item = row / channels;
     const int64_t group = item * (channels / per_group) + c / per_group;
-    const float mean = stats[2 * group], rstd = stats[2 * group + 1];
-    const float w = weight ? weight[c] : 1.f;
-    const float b = bias ? bias[c] : 0.f;
-    const float s = scale ? 1.f + scale[row] : 1.f;
-    const float t = shift ? shift[row] : 0.f;
-    ab[2 * row] = rstd * w * s;
-    ab[2 * row + 1] = (b - mean * rstd * w) * s + t;
+    const Channel k = affine.channel(stats, row, c, group);
+    ab[2 * row] = k.a();
+    ab[2 * row + 1] = k.d();
   }
 }
 
@@ -256,9 +256,8 @@ __global__ void apply_last(const T *x, T *y, int64_t items, int64_t voxels, int 
 
 template <typename T>
 cudaError_t run_last(const void *x, void *y, int64_t items, int64_t channels, int64_t voxels,
-                     int groups, const float *weight, const float *bias, const float *scale,
-                     const float *shift, float eps, int silu, float *stats, float *workspace,
-                     cudaStream_t stream) {
+                     int groups, Affine affine, float eps, int silu, int known, float *stats,
+                     float *workspace, cudaStream_t stream) {
   const int per_group = (int)(channels / groups);
   const int parts = (int)parts_last(channels, voxels);
   const int64_t n_groups = items * groups;
@@ -266,12 +265,14 @@ cudaError_t run_last(const void *x, void *y, int64_t items, int64_t channels, in
   float *ab = partial + n_groups * parts * 3;
   const int entries = (channels <= THREADS) ? (int)(THREADS / channels * channels) : (int)channels;
 
-  partial_stats_last<T>
-      <<<dim3((unsigned)items, parts), THREADS, entries * sizeof(welford), stream>>>(
-          (const T *)x, voxels, (int)channels, groups, parts, partial);
-  finish_stats<<<(unsigned)n_groups, THREADS, 0, stream>>>(partial, parts, eps, stats);
+  if (!known) {
+    partial_stats_last<T>
+        <<<dim3((unsigned)items, parts), THREADS, entries * sizeof(welford), stream>>>(
+            (const T *)x, voxels, (int)channels, groups, parts, affine, partial);
+    finish_stats<<<(unsigned)n_groups, THREADS, 0, stream>>>(partial, parts, eps, stats);
+  }
   coefficients<<<(unsigned)((items * channels + 127) / 128), 128, 0, stream>>>(
-      items, (int)channels, per_group, stats, weight, bias, scale, shift, ab);
+      items, (int)channels, per_group, stats, affine, ab);
 
   int64_t blocks = (items * voxels * channels + THREADS * 8 - 1) / (THREADS * 8);
   blocks = (blocks < 1) ? 1 : (blocks > 65535 * 16) ? 65535 * 16 : blocks;
@@ -283,22 +284,24 @@ cudaError_t run_last(const void *x, void *y, int64_t items, int64_t channels, in
 
 template <typename T>
 cudaError_t run(const void *x, void *y, int64_t items, int64_t channels, int64_t voxels, int groups,
-                const float *weight, const float *bias, const float *scale, const float *shift,
-                float eps, int silu, float *stats, float *workspace, cudaStream_t stream) {
+                Affine affine, float eps, int silu, int known, float *stats, float *workspace,
+                cudaStream_t stream) {
   const int per_group = (int)(channels / groups);
   const int64_t group_size = per_group * voxels;
   const int parts = (int)parts_of(group_size);
   const int64_t n_groups = items * groups;
   float *partial = workspace;
 
-  partial_stats<T><<<dim3((unsigned)n_groups, parts), THREADS, 0, stream>>>(
-      (const T *)x, group_size, parts, partial);
-  finish_stats<<<(unsigned)n_groups, THREADS, 0, stream>>>(partial, parts, eps, stats);
+  if (!known) {
+    partial_stats<T><<<dim3((unsigned)n_groups, parts), THREADS, 0, stream>>>(
+        (const T *)x, group_size, voxels, groups, parts, affine, partial);
+    finish_stats<<<(unsigned)n_groups, THREADS, 0, stream>>>(partial, parts, eps, stats);
+  }
 
   int64_t ychunks = (voxels + THREADS * 8 - 1) / (THREADS * 8);
   ychunks = (ychunks < 1) ? 1 : (ychunks > 65535) ? 65535 : ychunks;
   apply<T><<<dim3((unsigned)(items * channels), (unsigned)ychunks), THREADS, 0, stream>>>(
-      (const T *)x, (T *)y, channels, voxels, per_group, stats, weight, bias, scale, shift, silu);
+      (const T *)x, (T *)y, channels, voxels, per_group, stats, affine, silu);
 
   return cudaGetLastError();
 }
@@ -541,10 +544,12 @@ MRLANG_API int64_t mrlang_cuda_group_norm_workspace(const int64_t *shape) {
   return (forward > back) ? forward : back;
 }
 
-/* y (which may be x), and the mean and reciprocal deviation of every group. */
+/* y (which may be x), and the mean and reciprocal deviation of every group, unless they are
+ * known. */
 MRLANG_API const char *mrlang_cuda_group_norm(const void *x, void *y, const int64_t *shape,
                                               const float *w, const float *b, const float *s,
-                                              const float *t, float eps, int silu, float *stats,
+                                              const float *t, const float *offset, float eps,
+                                              int silu, int known, float *stats,
                                               int channels_last, int dtype, float *workspace,
                                               void *queue) {
   const cudaStream_t stream = (cudaStream_t)queue;
@@ -552,8 +557,8 @@ MRLANG_API const char *mrlang_cuda_group_norm(const void *x, void *y, const int6
   const int groups = (int)shape[3];
   return element(dtype, [&](auto zero) {
     using T = decltype(zero);
-    return (channels_last ? run_last<T> : run<T>)(x, y, items, channels, voxels, groups, w, b, s, t,
-                                                  eps, silu, stats, workspace, stream);
+    return (channels_last ? run_last<T> : run<T>)(x, y, items, channels, voxels, groups,
+                                                  Affine{w, b, s, t, offset}, eps, silu, known, stats, workspace, stream);
   });
 }
 
@@ -561,13 +566,13 @@ MRLANG_API const char *mrlang_cuda_group_norm(const void *x, void *y, const int6
 MRLANG_API const char *mrlang_cuda_group_norm_vjp(const void *x, const void *g, void *dx,
                                                   const int64_t *shape, const float *w,
                                                   const float *b, const float *s, const float *t,
-                                                  int silu, const float *stats, float *sums,
+                                                  const float *offset, int silu, const float *stats, float *sums,
                                                   int channels_last, int dtype, float *workspace,
                                                   void *queue) {
   return element(dtype, [&](auto zero) {
     using T = decltype(zero);
     return (silu ? run_pull<T, 1> : run_pull<T, 0>)(x, g, dx, shape[0], shape[1], shape[2],
-                                                    (int)shape[3], Affine{w, b, s, t}, stats, sums,
+                                                    (int)shape[3], Affine{w, b, s, t, offset}, stats, sums,
                                                     workspace, channels_last, (cudaStream_t)queue);
   });
 }

@@ -34,7 +34,7 @@ import torch
 from torch.autograd import forward_ad as fwAD
 
 from . import _call, _native, _places, _stream
-from ._autograd import Once, live, recorded
+from ._autograd import Once, live, recorded, unseen
 from ._field import Strained
 from ._infimal import Pair, _Symbol
 from ._linop import (
@@ -539,7 +539,8 @@ class Native:
         what the prior does."""
         w = self.materialize(v)
         near = None if near is None else self.materialize(near)
-        z = Plain.prox(self, prior, w, step, near)
+        with unseen(self.inner):
+            z = Plain.prox(self, prior, w, step, near)
         return z, self.sum((1.0, w), (-1.0, z)) if dual else None
 
     def _stepped(self, prior, shape) -> int | None:

@@ -475,10 +475,10 @@ def network_library(kind: str) -> ctypes.CDLL | None:
                 _preload_openmp()
             lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
-            affine = [ptr] * 4
+            affine = [ptr] * 5
             norm = getattr(lib, f"mrlang_{kind}_group_norm")
             vjp = getattr(lib, f"mrlang_{kind}_group_norm_vjp")
-            norm.argtypes = [ptr, ptr, ptr, *affine, f32, num, ptr]
+            norm.argtypes = [ptr, ptr, ptr, *affine, f32, num, num, ptr]
             vjp.argtypes = [ptr, ptr, ptr, ptr, *affine, num, ptr, ptr]
             if kind == "cpu":
                 norm.restype = vjp.restype = None

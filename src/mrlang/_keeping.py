@@ -38,7 +38,6 @@ class Keeping:
     def __init__(self, calls: int, memory: int) -> None:
         self.calls, self.memory = max(calls, 1), memory
         self.done = 0  # calls so far, this one included
-        self.last = None  # of them, as PyTorch's graph has it
 
     @contextlib.contextmanager
     def active(self):
@@ -47,7 +46,6 @@ class Keeping:
             yield
         finally:
             _NOW.reset(token)
-            self.last = None
 
     def grant(self, patches, cost, inside, image, weights) -> int:
         """How many of the ``patches`` of this call are kept.  In bytes: ``cost`` of

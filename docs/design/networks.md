@@ -62,7 +62,7 @@ Not possible:
 | `A.N` | coils, transforms, weights, subspace: one kernel, or a few with little memory | reads and writes the solver's own vectors |
 | CG in a block | a loop in C++, or on the card | next: its update inside the kernel's ends (`fused-ends.md`) |
 | proximal and dual update | PyTorch operations in `ADMMBlock`, C++ in `mr.admm` | next: blocks in C++ |
-| denoiser | norm, its scale and shift, and SiLU in one kernel; attention in PyTorch's fused form | patches overlap their copies |
+| denoiser | the bias before a norm, the norm, its scale and shift, and SiLU in one kernel; a grid doubled and convolved in one convolution; attention in PyTorch's fused form | patches overlap their copies |
 | convolutions | PyTorch's (cuDNN, oneDNN) | |
 
 With a signal model (Bloch), the steps are Gauss-Newton ones, `mr.IRGNMBlock`, through
@@ -796,6 +796,43 @@ memory, 28 % free.)
   not count that. At 32x432x496 eight patches from a graph took 1.04 s forward in three
   calls, eight without one 0.78 s, with 560 MiB less at the peak; sixteen 0.66 s, 0.5 GB
   more. The time to record counts now (`over_a_call` in runtime/common/patches.h).
+
+### Around the convolutions of a UNet
+
+A step of the U-Net at 256^3 (512 patches of 32, 16 in a pass, three iterations that reach
+the network, each forward, forward again and back) spent 5.6 s in the network. Its arithmetic
+runs at about 55 x 10^12 operations a second, a third of what the data sheet gives the tensor
+cores, and that is cuDNN's to change; what stood around it was ours:
+
+- **A grid doubled and then convolved** is one transposed convolution
+  (`_networks.doubled_convolution`). On the way up a UNet repeats every voxel, 2 x 2 x 2, and
+  convolves with 3 x 3 x 3 weights. Of three weights along an axis two always fall on the same
+  value, so they are added first: 8 products a voxel in place of 27, and the larger grid is
+  never made. It is a fifth of the network's arithmetic. 32^3, 64 to 32 channels, 16 patches on
+  the A40: 1.50 to 0.84 ms, with the gradient 4.87 to 1.79 ms, and 290 to 113 MiB. In float32 the
+  result is the same to 2e-7. Below 2^15 voxels in all the sums of weights cost more than they
+  save, and the grid is made.
+- **The bias of a convolution** is a pass over the whole array on a card, since cuDNN has none.
+  The norm that follows now adds it as it reads (`offset` in `runtime/group_norm.h`); a
+  residual sum or a join in between hands it on (`_networks._Biased`).
+- **Statistics of a norm** are kept, 2 numbers a group, where its result is made again for
+  the gradient of the next convolution.
+- **Weights** are cast, summed for a doubled grid, and given their gradients once for all
+  passes of a call (`_networks._Ready`), and empty patches are found an axis at a time. A pass and
+  its gradient were 484 operations sent to the card, and are 232.
+
+Any network that calls PyTorch's functions gets all four (`fuse=True`). A40, s and MiB of
+the process at its peak, before and after:
+
+| | 256^3, 8 GB | 256^3, whole card | 32x432x496, whole card |
+| --- | --- | --- | --- |
+| the network's part, s | 5.59, 4.42 | 5.61, 4.41 | -, 1.96 |
+| a step, s | 11.1, 9.9 | 11.1, 9.9 | 5.0, 4.4 |
+| peak, MiB | 5736 to 6218, 6220 | 6227, 6218 | 3328 to 3538, 3158 |
+
+(The peak at 256^3 is that of the solves, which take one image more or less from run to run; what the
+network adds to what is held fell from 1934 to 1640 MiB.) What is left of the network at 256^3: 2.3 s of
+convolutions, 0.8 s of norms, 0.8 s of sums, joins and casts. Patches 32 at a time gain nothing more.
 
 ## Inside `torch.compile`
 
