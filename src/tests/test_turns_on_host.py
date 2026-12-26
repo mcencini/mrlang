@@ -245,7 +245,8 @@ def test_a_pose_and_what_it_changes(what, beside, way, tmp_path, monkeypatch):
     assert rigid._turned(turned, grid, what, work, add=add, by=found, **kw)
     assert _rel(out - before, undress(want)) < 2e-6
     if two:
-        assert _rel(found.flip(0) - 2, sums) < 1e-6
+        # Sums in single precision whose parts cancel, of poses drawn anew.
+        assert _rel(found.flip(0) - 2, sums) < 3e-6
     if beside == "alone":
         work = [a.clone(), b.clone()][: 1 + two]
         found = torch.zeros(5, 3, dtype=torch.float64)

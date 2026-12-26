@@ -44,6 +44,14 @@ def test_it_is_unpacked_once(folder):
     assert read() == b"first" and (folder / NAME).stat().st_ino == made.st_ino
 
 
+def test_the_processors_libraries_are_unpacked_too(folder):
+    """The wheels pack them where they are large (tools/build_wheel.py)."""
+    path = folder / _runtime._file("some", "cpu").name
+    path.with_name(f"{path.name}.xz").write_bytes(lzma.compress(b"for a processor"))
+    _packed._FOUND.clear()
+    assert _runtime._file("some", "cpu").read_bytes() == b"for a processor"
+
+
 def test_an_old_library_with_a_newer_time_is_not_used(folder, monkeypatch):
     """A folder copied with ``cp -r`` before the packed library was."""
     pack(folder, b"first")

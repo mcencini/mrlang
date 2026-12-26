@@ -48,10 +48,24 @@ SUFFIXES = {
 #: What PyPI takes in one file unless a project is granted more.
 LIMIT = 100_000_000
 
+#: A library over this goes in as ``.xz``, which finds what its kernels repeat:
+#: a third to a tenth of what the wheel's own packing leaves.
+LARGE = 16 << 20
+
 #: The packages of the libraries for NVIDIA cards, in src/, and what those of the
 #: second are called.
 CARDS = "cuda", "cuda_lines"
 LINES = "lines_", "callbacks_"
+
+
+def put(library: pathlib.Path, folder: pathlib.Path) -> None:
+    """``library`` into ``folder``, packed where it is large."""
+    if library.stat().st_size <= LARGE:
+        shutil.copy(library, folder / library.name)
+        return
+    packed = folder / f"{library.name}.xz"
+    with library.open("rb") as source, lzma.open(packed, "wb") as target:
+        shutil.copyfileobj(source, target)
 
 
 def version(project: pathlib.Path) -> str:
@@ -142,17 +156,12 @@ def main() -> None:
                 packed = path.with_name(path.name + ".xz").is_file()
                 if path.name.endswith("_cuda.so") and not packed:
                     folder = cards[path.name.startswith(LINES)]
-                    if path.stat().st_size > LIMIT // 2:
-                        with path.open("rb") as source:
-                            with lzma.open(folder / f"{path.name}.xz", "wb") as target:
-                                shutil.copyfileobj(source, target)
-                    else:
-                        shutil.copy(path, folder / path.name)
+                    put(path, folder)
                 elif path.name.endswith("_cuda.so.xz"):  # of a checkout
                     # Always the packed one: a library beside it may be older.
                     shutil.copy(path, cards[path.name.startswith(LINES)] / path.name)
                 elif path.suffix == suffix and not packed:
-                    shutil.copy(path, kernels / path.name)
+                    put(path, kernels)
                 elif path.name.startswith("LICENSE"):
                     notices.append(path)
         with_cards = [c for c in cards if any(c.iterdir())]
@@ -169,7 +178,7 @@ def main() -> None:
                 name = f"LICENSE.{notice.parent.name}-{notice.name}"
                 for folder in (kernels, *with_cards):
                     shutil.copy(notice, folder / name)
-        found = {p.name for p in kernels.glob(f"*{suffix}")}
+        found = {p.name.removesuffix(".xz") for p in kernels.glob(f"*{suffix}*")}
         # Every module tools/build_modules.py builds must be there too.
         for stem in ("runtime", "kernels", "models", "nufft", "lines", *modules()):
             stem = f"{stem}_cpu_"

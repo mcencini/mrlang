@@ -79,7 +79,7 @@ def check(wheel: pathlib.Path) -> bool:
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(wheel) as archive:
             archive.extractall(tmp)
-        for packed in pathlib.Path(tmp).rglob("*.so.xz"):  # mrlang/_packed.py
+        for packed in pathlib.Path(tmp).rglob("*.xz"):  # mrlang/_packed.py
             packed.with_suffix("").write_bytes(lzma.decompress(packed.read_bytes()))
         libraries = [
             p
