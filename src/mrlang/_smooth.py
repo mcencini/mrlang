@@ -253,10 +253,10 @@ class _Bowl:
 
 
 def _inverses(bend, c: float, w, iters: int, spatial: int, tol: float = 1e-5):
-    """``_inverse`` where the second derivative takes each image by itself, that of image
-    ``k`` being ``bend(k)``: one after another, in the memory for one.  What is left of
-    all together is within ``tol``, so a faint image takes fewer steps.  The result is on
-    the host where a card has no room for it."""
+    """``_inverse`` where the second derivative takes each image by itself, that of
+    image ``k`` being ``bend(k)``: one after another, in the memory for one.  What is
+    left of all together is within ``tol``, so a faint image takes fewer steps.  The
+    result is on the host where a card has no room for it."""
     tol, w = max(tol, _tape._WITHIN.get()), w.resolve_conj()
     flat = w.reshape(-1, *w.shape[-spatial:])
     if len(flat) == 1:
