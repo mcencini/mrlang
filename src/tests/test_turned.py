@@ -1,8 +1,13 @@
 """Copies that turn the fastest axis (runtime/cuda/lines/turned.cuh), on the CPU."""
 
+import contextlib
 import ctypes
+import math
+import threading
+from types import SimpleNamespace
 
 import card_on_host
+import mrlang as mr
 import pytest
 import torch
 from mrlang import _layout
@@ -32,6 +37,13 @@ def turned(tmp_path_factory):
         return fn(*given, *into, table(x.shape), x.element_size(), None)
 
     run.fn = fn
+    ints = ctypes.POINTER(ctypes.c_int64)
+    lib.mrlang_cuda_turned_within.argtypes = [
+        *(ctypes.c_void_p, ctypes.c_int64, ints, ints, ints),
+        *(ctypes.c_int, ctypes.c_int, ctypes.c_void_p),
+        *(ctypes.POINTER(ctypes.c_int), ctypes.c_void_p),
+    ]
+    run.lib = lib
     return run
 
 
@@ -72,3 +84,76 @@ def test_a_tensor_in_one_piece(turned, dtype):
         else x.permute(3, 0, 1, 2)
     )
     assert _layout.by_squares(fn, y, None) is not None
+
+
+@pytest.fixture
+def lends(turned, monkeypatch):
+    """The parts of ``_layout.Lending`` that need a card, on the CPU."""
+    lib = turned.lib
+    monkeypatch.setattr(_layout._runtime, "solver_library", lambda kind: lib)
+    monkeypatch.setattr(_layout, "_whole", lambda x: x.is_contiguous())
+    here = SimpleNamespace(cuda_stream=None)
+    monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d: here)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *d: None)
+
+
+@pytest.mark.parametrize("coils", [1, 2, 5])
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.bfloat16])
+def test_maps_turned_where_they_lie(lends, coils, dtype):
+    shape = coils, 5, 70, 40
+    maps = torch.arange(math.prod(shape) * 2).to(torch.int32)
+    if dtype == torch.bfloat16:
+        maps = maps.to(torch.int16).view(dtype).view(*shape, 2)
+        image = torch.arange(14000).to(torch.complex64).view(shape[1:])
+    else:
+        maps = maps.view(torch.float32).view(*shape, 2)
+        maps = torch.view_as_complex(maps).contiguous()
+        image = maps[0].clone()
+    bits = {torch.complex64: torch.int64, torch.bfloat16: torch.int16}[dtype]
+    maps, before = maps.clone(), maps.clone().view(bits)
+    b, order = image.clone(), (2, 0, 1)
+    with pytest.raises(KeyboardInterrupt), _layout.Lending((), [b, b]) as lend:
+        got = lend.maps(maps, order)
+        assert got.data_ptr() == maps.data_ptr()
+        want = before.permute(0, 3, 1, 2, *([4] if maps.dim() == 5 else []))
+        # The coils go round by one, which no sum over them sees.
+        assert torch.equal(got.view(bits), want.roll(-1, 0))
+        there = lend.image(b, order)
+        assert there.data_ptr() == b.data_ptr()
+        assert torch.equal(there, image.permute(order))
+        assert lend.image(b, order).data_ptr() == b.data_ptr()  # and not once more
+        assert lend.image(torch.ones(shape[1:]), order) is None  # not given
+        raise KeyboardInterrupt
+    assert torch.equal(maps.view(bits), before) and torch.equal(b, image)
+
+
+def test_nothing_is_lent_that_somebody_may_look_at(lends):
+    maps = torch.randn(3, 4, 50, 40, dtype=torch.complex64)
+    order, b = (2, 0, 1), torch.randn(4, 50, 40, dtype=torch.complex64)
+
+    def asked(*given, maps=maps):
+        with _layout.Lending(*given) as lend:
+            return lend.maps(maps, order) is not None
+
+    wavelet = mr.priors.Wavelet((0, 1, 2), 0.1)
+    assert asked([wavelet], [b])
+    assert not asked([wavelet], [b], print)  # a monitor
+    assert not asked([lambda x, t: x], [b])  # a function of the caller
+    assert not asked([wavelet], [maps[1]])  # the data are among the maps
+    with mr.memory(lend=False):
+        assert not asked([wavelet], [b])
+    stop = threading.Event()
+    other = threading.Thread(target=stop.wait)
+    other.start()
+    assert not asked([wavelet], [b])
+    stop.set()
+    other.join()
+    assert asked([wavelet], [b])
+    # Two images that share some of their memory, but are not one.
+    both = torch.randn(8, 50, 40, dtype=torch.complex64)
+    kept = both.clone()
+    with _layout.Lending((), [both[:4], both[2:6]]) as lend:
+        lend.maps(maps, order)
+        assert lend.image(both[:4], order) is None
+    assert torch.equal(both, kept)
