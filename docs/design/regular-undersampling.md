@@ -495,6 +495,19 @@ Whole solves, 12 coils, known phase, 4 cores, ms / MiB added, before and after (
 | 4 x 240 x 240 | 54 / 53 to 40 / 14 | |
 | the same with a field map | 117 / 105 to 77 / 22 | |
 
+The same on an A40 (`bench/epi_whole.py --ramps`), and what the samples cost that are on the grid already:
+
+| 32 x 432 x 496 | before | now | no ramps |
+|---|---|---|---|
+| `A^H A` | 18.0 / 253 | 9.3 / 118 | 4.5 / 108 |
+| 10 CG | 187 / 359 | 98.8 / 301 | 50.8 / 239 |
+| total variation | 289 / 398 | 157 / 341 | 84.8 / 279 |
+| `A^H A` with a field map | 31.1 / 1256 | 14.5 / 232 | 9.4 / 105 |
+| 10 CG with a field map | 342 / 2147 | 155 / 474 | 110 / 131 |
+| total variation with a field map | 522 / 2186 | 241 / 514 | 174 / 183 |
+
+At 4 x 240 x 240, 10 CG 11.9 / 53 to 4.3 / 9, with a field map 22.8 / 74 to 18.5 / 14.
+
 Tried and not built:
 
 - `F_x^H S^H S F_x` is a real convolution along the readout of the image (to 1e-14), which would drop the transforms along
