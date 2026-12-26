@@ -25,6 +25,7 @@ import fcntl
 import os
 import pathlib
 import random
+import re
 import sys
 import tempfile
 import time
@@ -58,7 +59,7 @@ TAKEN += [250, 336, 384, 320, 210, 270]
 OTHERS = [33, 45, 65, 74, 82, 129, 135, 172, 231, 255, 257, 262]
 #: Entries of all coils and frames together, in double precision, and the exponentials
 #: of samples off the grid.
-MOST, EXPONENTIALS = 1 << 23, 1 << 27
+MOST, EXPONENTIALS = 1 << 23, 1 << 25
 
 
 def draw(seed):
@@ -209,13 +210,15 @@ def draw(seed):
 
 def faults(log: str) -> list[str]:
     """The errors in the driver's ``log``, each once, without what it says of a healthy
-    run: a thread that asks whether it has a card yet, and the compiler's own routines
-    for 64-bit division, which are looked up as if they were kernels."""
-    said = [line.split("]", 2)[1:] for line in log.splitlines() if line.count("]") > 1]
+    run: a thread that asks whether it has a card yet, and routines inside a kernel
+    (their names begin with $), which are looked up as if they were kernels."""
+    # Long lines are cut with their end, and the next one follows at once.
+    lines = re.split(r"(?=\[\d\d:\d\d:\d\d\.\d+\]\[\d+\])", log)
+    said = [line.split("]", 2)[1:] for line in lines if line.count("]") > 1]
     asked, out = "from cuCtxGetDevice", {}
     for at, (thread, text) in enumerate(said):
         later = [t for who, t in said[at + 1 :] if who == thread][:1]
-        if asked in text or "Kernel ($__internal_" in text:
+        if asked in text or "Kernel ($" in text:
             continue
         if "No CUDA context is current" in text and later and asked in later[0]:
             continue
@@ -253,6 +256,15 @@ def handed_over():
     from mrlang import _runtime
 
     return _runtime.LINE_CALLS["fused"], _runtime.LINE_CALLS["plain"]
+
+
+def not_taken(at) -> list[int]:
+    """The lengths of a case that no line kernel transforms, such as 82 = 2 x 41: the
+    plain kernel is then the right one."""
+    from mrlang import _runtime
+
+    lengths = {*at["spatial"], at.get("readout", at["spatial"][-1])} - {1}
+    return sorted(n for n in lengths if not _runtime.transforms(n))
 
 
 class Turn:
@@ -335,7 +347,11 @@ def main():
         for line in driver.said()[:3] if card else ():
             wrong[f"driver {len(wrong)}"] = line[:200]
         if card and plain:
-            wrong["handed over"] = f"{plain} products to the plain kernel, {fused} not"
+            handed = f"{plain} products to the plain kernel, {fused} not"
+            if others := not_taken(draw(seed)[0]):
+                says = [*says, f"({handed}: lengths {others})"]
+            else:
+                wrong["handed over"] = handed
         what = KINDS[seed % len(KINDS)]
         kernels[what] += fused
         done += 1

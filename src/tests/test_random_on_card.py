@@ -54,7 +54,10 @@ def test_the_drivers_errors_are_read_once(monkeypatch, tmp_path):
         one + "No CUDA context is current to the calling thread",
         two
         + "Kernel ($__internal_250_$__cuda_sm20_div_s64) cannot be found in library",
-        one + "Returning 201 (CUDA_ERROR_INVALID_CONTEXT) from cuCtxGetDevice_v2",
+        two
+        + "Kernel ($_ZN12mrlang_lines13folded_kernel$_ZN37_INTERNAL_ea55"  # cut
+        + one
+        + "Returning 201 (CUDA_ERROR_INVALID_CONTEXT) from cuCtxGetDevice_v2",
     ]
     log.write_text("\n".join(healthy) + "\n")
     assert driver.said() == []
