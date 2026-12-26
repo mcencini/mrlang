@@ -75,9 +75,43 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 		MRLANG_SYNC();
 	};
 
+	/* The maps of eight voxels of a row at once, where a pass makes them: what `each` does
+	 * with a place of the row, its row and the map there. */
+	const auto shared = [&](auto each) {
+
+		if constexpr (makes_maps<Op>::value) {
+
+			if (!op.maps().shared(P))
+				return false;
+
+			for (Walk w(P / 8, tid, nthreads); w.row < W; w.next()) {
+
+				cplx map[8];
+
+				op.maps().eight(plane, part + m.S * w.row, w.col, map);
+
+				MRLANG_UNROLL
+				for (unsigned j = 0; j < 8; j++)
+					each(w.col + j * (P / 8), w.row, map[j]);
+			}
+
+			return true;
+		}
+
+		return false;
+	};
+
 	if constexpr (FORWARD) {
 
-		for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+		const bool done = shared([&](unsigned x, unsigned row, cplx map) {
+
+			const unsigned y = part + m.S * row;
+
+			if constexpr (makes_maps<Op>::value)
+				tile[(size_t)x * Q + row] = op.load((first + y) * P + x, plane, y, x, map);
+		});
+
+		for (Walk w(P, tid, nthreads); !done && (w.row < W); w.next()) {
 
 			const unsigned y = part + m.S * w.row;
 
@@ -109,7 +143,15 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 
 		double sum = 0.;
 
-		for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+		const bool done = shared([&](unsigned x, unsigned row, cplx map) {
+
+			const unsigned y = part + m.S * row;
+
+			if constexpr (makes_maps<Op>::value)
+				sum += op.store((first + y) * P + x, tile[(size_t)x * Q + row], plane, y, x, map);
+		});
+
+		for (Walk w(P, tid, nthreads); !done && (w.row < W); w.next()) {
 
 			const unsigned y = part + m.S * w.row;
 
