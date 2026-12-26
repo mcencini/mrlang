@@ -14,10 +14,13 @@ prints its time and the peak memory beyond what it started with::
 
 ``GRIDS=5,1``: 5 Newton steps on half the side, then 1 on the full grid.
 ``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``INNER=5x3`` its iterations,
+``8x3,5x3`` on each grid,
 ``LAST=40`` the last one by so many of ``fista``'s.  192^3 on an A40, and the medians
 of T1 for 0.4, 0.9 and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %;
 ``voxelwise`` in 4 steps 108 s, 3473 MiB, +5.7, +0.9, -5.8 %, in 6 (``6x60``) 144 s,
-+2.0, +0.9, -3.7 %.
++2.0, +0.9, -3.7 %.  With ``GRIDS``: ``fista`` in 3,1 steps 104 s, 3068 MiB and the
+maps of its four; ``voxelwise`` in 5,1 42 s, 3420 MiB, +2.8, +0.9, -4.4 %.  Less than
+5x3 iterations lose accuracy: 5x2 +11.0, +0.5, -12.0 %.
 """
 
 import math
@@ -139,10 +142,12 @@ def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
     return x
 
 
-def voxelwise():
-    inner = [int(v) for v in os.environ.get("INNER", "5x3").split("x")]
-    how = dict(zip(("iters", "cg_iters"), inner, strict=True))
-    return mr.Voxelwise(**how, last=int(os.environ.get("LAST", "0")))
+def voxelwise(grids: int) -> list:
+    given = os.environ.get("INNER", "5x3").split(",")
+    given *= grids if len(given) == 1 else 1
+    inner = [[int(v) for v in each.split("x")] for each in given]
+    last = int(os.environ.get("LAST", "0"))
+    return [mr.Voxelwise(iters=i, cg_iters=c, last=last) for i, c in inner]
 
 
 def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None:
@@ -154,7 +159,7 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
     how = SETTINGS | dict(zip(("iters", "cg_iters"), given, strict=False))
     grids = os.environ.get("GRIDS", str(how.pop("iters")))
     if os.environ.get("SOLVER") == "voxelwise":
-        how["precond"] = voxelwise()
+        how["precond"] = voxelwise(len(grids.split(",")))
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
         x0 = start(y, traj, G, data / psf)

@@ -112,6 +112,18 @@ def test_steps_count_on(scan):
     assert float((x - want).norm() / want.norm()) < 5e-4
 
 
+def test_a_solver_for_each_grid(scan):
+    G, _, y, traj, _, x0 = scan
+    prior = mr.priors.Wavelet((-2, -1), 0.01)
+    each = [mr.Voxelwise(iters=k, last=0) for k in (2, 3)]
+    fit = lambda precond: tools.coarse_to_fine(  # noqa: E731
+        *(G, y, traj, x0, _model, (1, 1)), prior=prior, precond=precond, **SETTINGS
+    )
+    one, other, both = fit(each[0]), fit(each[1]), fit(each)
+    assert both.isfinite().all()
+    assert min(float((both - v).norm() / v.norm()) for v in (one, other)) > 1e-3
+
+
 def test_what_it_cannot_do(scan):
     G, _, y, traj, _, x0 = scan
     with pytest.raises(ValueError, match="halved 4 times"):

@@ -15,8 +15,8 @@ and prints its time and the peak memory beyond what it started with::
 eighth, then 1 on the full grid; ``5,2,1`` begins at a quarter.  By default all are
 on the full grid.  Not for volumes whose tissues are a few voxels of the small grid.
 The steps are solved with ``mr.Voxelwise``; ``SOLVER=fista`` leaves it out.
-``INNER=5x3``: the iterations of ``mr.Voxelwise``.  ``LAST=40``: the last Newton step
-by so many of ``fista``'s iterations.
+``INNER=5x3``: the iterations of ``mr.Voxelwise``, ``8x3,5x3`` on each grid; fewer
+lose accuracy.  ``LAST=40``: the last Newton step by so many of ``fista``'s.
 """
 
 import math
@@ -111,7 +111,7 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
     how = SETTINGS | dict(zip(("iters", "cg_iters"), given, strict=False))
     grids = os.environ.get("GRIDS", str(how.pop("iters")))
     if os.environ.get("SOLVER") != "fista":
-        how["precond"] = voxelwise()
+        how["precond"] = voxelwise(len(grids.split(",")))
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
         x = start(y, traj, G, data / psf)
