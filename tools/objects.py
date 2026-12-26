@@ -54,6 +54,7 @@ def compiled(run: list[str], unit: pathlib.Path, obj: pathlib.Path, given=None) 
                 key.update(file.read_bytes())
         kept = pathlib.Path(folder) / f"{key.hexdigest()}.o"
         if kept.is_file():
+            os.utime(kept)  # so that who clears the folder sees what is in use
             shutil.copy(kept, obj)
             return
     subprocess.run([*run, "-c", str(unit), "-o", str(obj)], check=True)
