@@ -2244,17 +2244,20 @@ class NUFFT(LinearOperator):
 
     def _rows(self):
         """For every coefficient its place and what a sample is multiplied with:
-        its row of the basis times the weights.  Without a basis once, for None."""
+        its row of the basis times the weights.  Without a basis once, for None.
+        One array for all rows: a new one for each was cut out of the fine grid that
+        PyTorch keeps between two transforms, and the next took a second grid from
+        the card (A40, 192^3, upsampling 2: 916 MiB where 481 were in use)."""
         B = self.basis
         if B is None:
             yield None, self.weights
             return
         frames = (*B.shape[1:], *(1,) * (len(self.samples) - B.dim() + 1))
+        w, kind = self.weights, {"dtype": torch.complex64, "device": B.device}
+        times = torch.empty(self.samples, **kind)
         for a in range(B.shape[0]):
-            row = B[a].reshape(frames)
-            w = self.weights
-            row = row.expand(self.samples) if w is None else row * w
-            yield a, row.to(torch.complex64).contiguous()
+            row = B[a].detach().reshape(frames)
+            yield a, times.copy_(row) if w is None else torch.mul(row, w, out=times)
 
     def _expand(self, x: torch.Tensor) -> torch.Tensor:
         """With a basis: one coefficient at a time through the transform."""

@@ -1,9 +1,12 @@
 """The passes between a signal model's unknown maps and some images of some coils,
-whose maps are unknown too, as kernels of the compiler::
+whose maps are unknown too, and what the images say of a voxel's maps together, as
+kernels of the compiler::
 
     images:  u[c, t] = S[c] (w[t] z) + s[t] k[c]
     gather:  z += factor sum_ct conj(w[t] S[c]) u[c, t]
              k[c] += factor sum_t conj(s[t]) u[c, t]
+
+    coupled: B[i, j] = sum_t density[t] Re conj(w[t, i]) w[t, j]
 
 ``z`` are the changes of the maps and ``k`` those of the coils' maps, one after the
 other in one array.  Forward and adjoint are ``mri.joint``; what makes it one loop over
@@ -18,6 +21,7 @@ import contextlib
 import ctypes
 import functools
 import struct
+from collections.abc import Sequence
 
 import torch
 
@@ -34,6 +38,74 @@ KINDS = ("half", "amplitude", "complex", "decay", "echoes")
 COILS = {"cpu": (8, 4, 2, 1), "cuda": (4, 2, 1)}
 
 
+def _given(kind: str, maps: int, linear: int, signals: int, slot) -> dict[str, str]:
+    """The arrays that the derivative and the signals are, or are made of: their types
+    without the word ``tensor`` or ``memref``."""
+    pair = "complex<f32>"
+    if kind not in ("decay", "echoes"):
+        real = "bf16" if kind in ("half", "amplitude") else pair
+        given = {"w": f"<?x{maps}x?x{real}>"}
+        made = 1
+    else:
+        table, tissues = f"<?x{maps}x{pair}>", max(slot, default=0) + 1
+        given = {"a": table, "b": table, "after": "<?xf32>"}
+        given["rates"] = "<?xf32>" if kind == "decay" else f"<{tissues}x?xf32>"
+        if kind == "echoes":
+            given |= {"late": "<?xf32>", "echo": f"<?x{pair}>"}
+        made = maps - linear
+    if kind in ("half", "complex"):
+        return given | {"s": f"<?x?x{pair}>"}
+    return given | {"of": f"<{made}x?x{pair}>"}
+
+
+def _made(kind: str, maps: int, signals: int, slot, given: dict[str, str]) -> list[str]:
+    """The derivative ``%w`` and the signals ``%s`` where formulas make them.  ``%v`` is
+    the number of voxels."""
+    pair = "complex<f32>"
+    s, w = f"<?x?x{pair}>", given.get("w", f"<?x{maps}x?x{pair}>")
+    if "of" not in given:
+        return []
+    series = f"%s = mri.series %w, %of : tensor{w}, tensor{given['of']} -> tensor{s}"
+    if kind == "amplitude":
+        return [series]
+    if kind == "decay":
+        types = [f"tensor{given[n]}" for n in ("a", "b", "after", "rates")]
+        how = f"{', '.join(types)} -> tensor{w}"
+        return [f"%w = mri.decays %a, %b, %after, %rates : {how}", series]
+    rest, few = maps - signals, f"tensor<?x{maps - signals}x{pair}>"
+    head = f"tensor<?x{signals}x{pair}>"
+    lines = [
+        "%zero = arith.constant 0 : index",
+        f"%n = memref.dim %a_m, %zero : memref{given['a']}",
+    ]
+    for n, at, count, t in (
+        *(("a0", 0, signals, head), ("a1", signals, rest, few)),
+        ("b1", signals, rest, few),
+    ):
+        lines.append(
+            f"%{n} = tensor.extract_slice %{n[0]}[0, {at}] [%n, {count}] [1, 1] : "
+            f"tensor{given['a']} to {t}"
+        )
+    part, first = (f"<?x{n}x?x{pair}>" for n in (rest, signals))
+    slots = ", ".join(map(str, slot[signals:]))
+    lines += [
+        f"%decays = mri.decays %a1, %b1, %after, %rates "
+        f"{{slots = array<i64: {slots}>}} : {few}, {few}, tensor<?xf32>, "
+        f"tensor{given['rates']} -> tensor{part}",
+        f"%left = mri.echo_signals %late, %echo : tensor<?xf32>, tensor<?x{pair}> "
+        f"-> tensor{s}",
+        f"%w1 = mri.weigh %decays, %left : tensor{part}, tensor{s} -> tensor{part}",
+        f"%s = mri.series %w1, %of : tensor{part}, tensor{given['of']} -> tensor{s}",
+        f"%w0 = mri.weigh %a0, %s : {head}, tensor{s} -> tensor{first}",
+        f"%w2 = tensor.empty(%n, %v) : tensor{w}",
+        f"%w3 = tensor.insert_slice %w0 into %w2[0, 0, 0] [%n, {signals}, %v] "
+        f"[1, 1, 1] : tensor{first} into tensor{w}",
+        f"%w = tensor.insert_slice %w1 into %w3[0, {signals}, 0] [%n, {rest}, %v] "
+        f"[1, 1, 1] : tensor{part} into tensor{w}",
+    ]
+    return lines
+
+
 @functools.cache
 def between_form(
     kind: str,
@@ -48,22 +120,11 @@ def between_form(
     signal is linear in the maps from ``linear`` on, and the derivatives by those below
     ``signals`` are the signal times a number; ``slot`` is the tissue of each map."""
     pair = "complex<f32>"
-    formula = kind in ("decay", "echoes")
-    made = 1 if kind == "amplitude" else maps - linear if formula else 0
     z, k = f"{maps}x?x{pair}", f"{coils}x?x{pair}"
     x, u = f"{maps + coils}x?x{pair}", f"{coils}x?x?x{pair}"
-    w = f"<?x{maps}x?x{'bf16' if kind in ('half', 'amplitude') else pair}>"
-    s, of = f"<?x?x{pair}>", f"<{made}x?x{pair}>"
-    given = {}
-    if formula:
-        table, tissues = f"<?x{maps}x{pair}>", max(slot, default=0) + 1
-        given |= {"a": table, "b": table, "after": "<?xf32>"}
-        given["rates"] = "<?xf32>" if kind == "decay" else f"<{tissues}x?xf32>"
-    if kind == "echoes":
-        given |= {"late": "<?xf32>", "echo": f"<?x{pair}>"}
-    if not formula:
-        given["w"] = w
-    given |= {"of" if made else "s": of if made else s, "S": f"<{k}>"}
+    given = _given(kind, maps, linear, signals, slot)
+    w, s = given.get("w", f"<?x{maps}x?x{pair}>"), f"<?x?x{pair}>"
+    given["S"] = f"<{k}>"
     # The unknowns, and the images: of one coil after the other, or of one image.
     ends = [
         f"%x_m: memref<?x?x{pair}>",
@@ -86,45 +147,7 @@ def between_form(
         f"%z = bufferization.to_tensor %z_m restrict : {zm}",
         f"%k = bufferization.to_tensor %k_m restrict : {km}",
     ]
-    if kind == "decay":
-        types = [f"tensor{given[n]}" for n in ("a", "b", "after", "rates")]
-        lines.append(
-            f"%w = mri.decays %a, %b, %after, %rates : {', '.join(types)} -> tensor{w}"
-        )
-    if kind == "echoes":
-        rest, few = maps - signals, f"tensor<?x{maps - signals}x{pair}>"
-        head = f"tensor<?x{signals}x{pair}>"
-        lines += [
-            "%zero = arith.constant 0 : index",
-            f"%n = memref.dim %a_m, %zero : memref{given['a']}",
-        ]
-        for n, at, count, t in (
-            *(("a0", 0, signals, head), ("a1", signals, rest, few)),
-            ("b1", signals, rest, few),
-        ):
-            lines.append(
-                f"%{n} = tensor.extract_slice %{n[0]}[0, {at}] [%n, {count}] [1, 1] : "
-                f"tensor{given['a']} to {t}"
-            )
-        part, first = (f"<?x{n}x?x{pair}>" for n in (rest, signals))
-        slots = ", ".join(map(str, slot[signals:]))
-        lines += [
-            f"%decays = mri.decays %a1, %b1, %after, %rates "
-            f"{{slots = array<i64: {slots}>}} : {few}, {few}, tensor<?xf32>, "
-            f"tensor{given['rates']} -> tensor{part}",
-            f"%left = mri.echo_signals %late, %echo : tensor<?xf32>, tensor<?x{pair}> "
-            f"-> tensor{s}",
-            f"%w1 = mri.weigh %decays, %left : tensor{part}, tensor{s} -> tensor{part}",
-            f"%s = mri.series %w1, %of : tensor{part}, tensor{of} -> tensor{s}",
-            f"%w0 = mri.weigh %a0, %s : {head}, tensor{s} -> tensor{first}",
-            f"%w2 = tensor.empty(%n, %v) : tensor{w}",
-            f"%w3 = tensor.insert_slice %w0 into %w2[0, 0, 0] [%n, {signals}, %v] "
-            f"[1, 1, 1] : tensor{first} into tensor{w}",
-            f"%w = tensor.insert_slice %w1 into %w3[0, {signals}, 0] [%n, {rest}, %v] "
-            f"[1, 1, 1] : tensor{part} into tensor{w}",
-        ]
-    elif made:
-        lines.append(f"%s = mri.series %w, %of : tensor{w}, tensor{of} -> tensor{s}")
+    lines += _made(kind, maps, signals, slot, given)
     there = f"!mri.linop<tensor<{x}> -> tensor<{u}>>"
     lines.append(
         f"%J = mri.joint %w, %s, %S : tensor{w}, tensor{s}, tensor<{k}> as {there}"
@@ -165,6 +188,93 @@ def between_form(
     )
 
 
+@functools.cache
+def coupled_form(
+    kind: str,
+    maps: int,
+    linear: int = 0,
+    signals: int = 0,
+    slot: tuple[int, ...] = (),
+) -> str:
+    """The MLIR function for ``sum_t density[t] Re conj(w[t, i]) w[t, j]`` of every
+    voxel, the lower triangle row by row, and behind it that of the signal with itself.
+    The arguments are those of :func:`between_form`."""
+    given = _given(kind, maps, linear, signals, slot)
+    w = given.get("w", f"<?x{maps}x?xcomplex<f32>>")
+    s, count = "<?x?xcomplex<f32>>", maps * (maps + 1) // 2 + 1
+    given["density"], out = "<?xf32>", f"<{count}x?xf32>"
+    args = [f"%{n}_m: memref{t}" for n, t in given.items()] + [f"%out_m: memref{out}"]
+    lines = [
+        f"%{n} = bufferization.to_tensor %{n}_m restrict : memref{t}"
+        for n, t in given.items()
+    ]
+    lines += [
+        "%one = arith.constant 1 : index",
+        f"%v = memref.dim %out_m, %one : memref{out}",
+        "%nought = arith.constant 0.0 : f32",
+        f"%all0 = tensor.empty(%v) : tensor{out}",
+    ]
+    lines += _made(kind, maps, signals, slot, given)
+    real, at = "bf16" in w, 0
+    for i in range(maps + 1):  # a row of the triangle, then the signal
+        last = i == maps
+        n, of, t = (1, "s", s) if last else (i + 1, "w", w)
+        row, elem = f"tensor<{n}x?xf32>", (
+            "bf16" if real and not last else "complex<f32>"
+        )
+        reads = ["(t, v)"] * 2 if last else [f"(t, {i}, v)", "(t, j, v)"]
+        ways = [*reads, "(t)", "(j, v)"]
+        ways = ", ".join(f"affine_map<(j, v, t) -> {m}>" for m in ways)
+        kinds = '"parallel", "parallel", "reduction"'
+        lines += [
+            f"%e{i} = tensor.empty(%v) : {row}",
+            f"%f{i} = linalg.fill ins(%nought : f32) outs(%e{i} : {row}) -> {row}",
+            f"%r{i} = linalg.generic {{indexing_maps = [{ways}], "
+            f"iterator_types = [{kinds}]}} ins(%{of}, %{of}, %density : tensor{t}, "
+            f"tensor{t}, tensor<?xf32>) outs(%f{i} : {row}) {{",
+            f"^bb0(%p: {elem}, %q: {elem}, %d: f32, %sum: f32):",
+        ]
+        if elem == "bf16":
+            lines.append("%half = arith.constant 16 : i32")
+            for c in "pq":  # widened by its bits, as cards before sm_80 can
+                lines += [
+                    f"%{c}16 = arith.bitcast %{c} : bf16 to i16",
+                    f"%{c}32 = arith.extui %{c}16 : i16 to i32",
+                    f"%{c}h = arith.shli %{c}32, %half : i32",
+                    f"%{c}f = arith.bitcast %{c}h : i32 to f32",
+                ]
+            lines.append("%xy = arith.mulf %pf, %qf : f32")
+        else:
+            lines += [
+                f"%{part}{c} = complex.{part} %{c} : {elem}"
+                for c in "pq"
+                for part in ("re", "im")
+            ]
+            lines += [
+                "%x = arith.mulf %rep, %req : f32",
+                "%y = arith.mulf %imp, %imq : f32",
+                "%xy = arith.addf %x, %y : f32",
+            ]
+        lines += [
+            "%dxy = arith.mulf %d, %xy : f32",
+            "%next = arith.addf %sum, %dxy : f32",
+            "linalg.yield %next : f32",
+            f"}} -> {row}",
+            f"%all{i + 1} = tensor.insert_slice %r{i} into %all{i}[{at}, 0] "
+            f"[{n}, %v] [1, 1] : {row} into tensor{out}",
+        ]
+        at += n
+    lines += [
+        f"bufferization.materialize_in_destination %all{maps + 1} in restrict writable "
+        f"%out_m : (tensor{out}, memref{out}) -> ()",
+        "return",
+    ]
+    return (
+        f"func.func @mrlang_kernel({', '.join(args)}) "
+        "attributes {mri.places = 1 : i64} {\n  " + "\n  ".join(lines) + "\n}\n"
+    )
+
+
 def catalog(device: str) -> list[tuple[str, bool]]:
     """What the library of models holds for a kind of device."""
     ways = [(gather, coils) for gather in (False, True) for coils in COILS[device]]
@@ -174,7 +284,9 @@ def catalog(device: str) -> list[tuple[str, bool]]:
         for maps in range(1, 7)
         for gather, coils in ways
     ]
+    forms += [coupled_form(kind, maps) for kind in KINDS[:3] for maps in range(1, 7)]
     forms += [between_form("decay", gather, 3, coils, 1) for gather, coils in ways]
+    forms.append(coupled_form("decay", 3, 1))
     for signals in (1, 2):  # R2*, and the field
         for slot in ((0, 0, 0), (0, 1, 0, 0, 1, 1)):  # water, and fat
             slot = (0,) * signals + slot
@@ -183,6 +295,8 @@ def catalog(device: str) -> list[tuple[str, bool]]:
                 between_form("echoes", gather, len(slot), coils, linear, signals, slot)
                 for gather, coils in ways
             ]
+            if len(slot) <= 6:  # what `mr.Voxelwise` can divide by
+                forms.append(coupled_form("echoes", len(slot), linear, signals, slot))
     return [(text, False) for text in forms]
 
 
@@ -233,26 +347,37 @@ class Between:
         return None not in (self.kernel(False, 1), self.kernel(True, 1))
 
     def kernel(self, gather: bool, coils: int):
-        """The kernel for so many coils, or None."""
+        """The kernel for so many coils, none for :meth:`coupled`; or None."""
         if self.kind is None:
             return None
-        which = self.kind, gather, self.maps, coils, self.linear, *self.formula
+        way = (self.kind, gather, self.maps, coils) if coils else (self.kind, self.maps)
+        which = *way, self.linear, *self.formula
         device = self.S.device.type
         fn = _KERNELS.get((*which, device))
         if fn is None:
-            fn = kernel(between_form(*which), False, device)
+            form = between_form if coils else coupled_form
+            fn = kernel(form(*which), False, device)
             if fn is not None:
                 _KERNELS[(*which, device)] = fn
         return fn
+
+    def missing(self) -> RuntimeError:
+        what = f"{self.maps} maps, {self.kind}"
+        return RuntimeError(f"the models' library has no kernel for {what}")
+
+    def given(self, t: int, count: int) -> list[int]:
+        """What a kernel for ``count`` images from ``t`` on is told of the arrays."""
+        given = []
+        for (at, _, zero, size, *rest), step in self.words:
+            at += t * step
+            given += [at, at, zero, count if step else size, *rest]
+        return given
 
     def calls(self, t: int, count: int, gather: bool, factor, apart: bool, x=0, u=0):
         """The kernels of a pass over ``count`` images from ``t`` on, each with its
         arguments and the place among them of the array it writes; ``x`` and ``u``
         are the addresses of the maps and of the images."""
-        given = []
-        for (at, _, zero, size, *rest), step in self.words:
-            at += t * step
-            given += [at, at, zero, count if step else size, *rest]
+        given = self.given(t, count)
         coils, voxels, S = len(self.S), self.voxels, self.S.data_ptr()
         unknowns = [x, x, *blank((self.maps + coils, voxels))[2:]]
         # From a coil to the next, and from an image to the next.
@@ -261,10 +386,7 @@ class Between:
         for c, n in self.pieces:
             fn = self.kernel(gather, n)
             if fn is None:
-                raise RuntimeError(
-                    f"the models' library has no kernel for {self.maps} maps, "
-                    f"{self.kind}"
-                )
+                raise self.missing()
             images = [u, u, c * steps[0], n, count, voxels, *steps, 1]
             source, target = (images, unknowns) if gather else (unknowns, images)
             at = S + c * voxels * self.S.element_size()
@@ -281,11 +403,29 @@ class Between:
         count = len(u) // (len(self.S) * self.voxels)
         ends = x.data_ptr(), u.data_ptr()
         calls = self.calls(t, count, gather, factor, apart, *ends)
+        self.run([(fn, words) for fn, words, _ in calls])
+
+    def run(self, calls: list[tuple]) -> None:
         device = self.S.device
         here = device.type == "cpu" or torch.cuda.current_device() == device.index
         with contextlib.nullcontext() if here else torch.cuda.device(device):
-            for fn, words, _ in calls:
+            for fn, words in calls:
                 call(fn, *words, kind=device.type)
+
+    def coupled(self, density: Sequence[float]) -> torch.Tensor:
+        """What all images say of a voxel's maps together, behind a coil of ones: the
+        sums over the images, times ``density``, of ``Re conj(w_i) w_j``.  The volumes
+        of the lower triangle, row by row, and behind them that of the signal's
+        square."""
+        fn = self.kernel(False, 0)
+        if fn is None:
+            raise self.missing()
+        weights = torch.tensor(density, dtype=torch.float32, device=self.S.device)
+        count = self.maps * (self.maps + 1) // 2 + 1
+        out = torch.empty((count, self.voxels), device=self.S.device)
+        ends = *memref(weights), *memref(out)
+        self.run([(fn, [*self.given(0, len(density)), *ends])])
+        return out
 
     def add_steps(
         self, program, x: int, u: int, t: int, count: int, gather: bool, factor, apart

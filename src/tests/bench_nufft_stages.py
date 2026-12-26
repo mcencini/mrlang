@@ -14,9 +14,11 @@ basis.  A forward or adjoint is then 24 or 6 transforms, a coil at a time.
 of ``2 n`` samples.
 
 Ways, all at the same tolerance:
-    default    spreading in fixed point, the image's side as cuFFT's callbacks
-    passes     the image's side as passes beside the transform
-    method1, method2, method3    callbacks, spreading by cuFINUFFT's gpu_method
+    default    spreading in fixed point, the transform by our own passes with the
+               image's side in them (nufft_lines.cuh), where those take the grid
+    cufft      cuFFT's transform, the image's side as its callbacks
+    passes     cuFFT's, the image's side as passes beside it
+    method1, method2, method3    the default, spreading by cuFINUFFT's gpu_method
     before     method 2 (its own choice) and passes
     bin8, bin10, bin14, bin16    other edges of the blocks spread at once
     per512, per2048    other numbers of samples for a block of threads
@@ -46,9 +48,10 @@ from card_memory import Taken, peak
 from mrlang import _stream
 from mrlang._runtime import nufft_library
 
-SPREADER, CALLBACKS, BIN, PER, TIMED, THREADS = range(6)
+SPREADER, CALLBACKS, BIN, PER, TIMED, THREADS, LINES = range(7)
 WAYS = {
     "default": {},
+    "cufft": {LINES: 0},
     "passes": {CALLBACKS: 0},
     "method1": {SPREADER: 1},
     "method2": {SPREADER: 2},
@@ -160,7 +163,7 @@ def table(tolerance, exact, first):
     print("| way | direction | whole ms | image | FFT | samples | peak MiB | error |")
     ways = given.get("ways", ",".join(WAYS)).split(",") if tune else ["library"]
     for way in ways:
-        for which, value in enumerate((0, 1, 0, 0, 0, 0)):
+        for which, value in enumerate((0, 1, 0, 0, 0, 0, 1)):
             for part in way.split("+") if tune else ():
                 value = WAYS[part].get(which, value)
             if tune:
@@ -204,4 +207,5 @@ def table(tolerance, exact, first):
     print(f"held between transforms: {held / 2**20:.0f} MiB")
 
 
-main()
+if __name__ == "__main__":
+    main()

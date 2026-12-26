@@ -497,23 +497,16 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             fn = getattr(lib, f"mrlang_{kind}_filter3")  # and the stream, or threads
             fn.restype = num if kind == "cpu" else ctypes.c_char_p
             last = num if kind == "cpu" else ptr
-            fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, last]
+            taps = [ptr] * (kind == "cuda")
+            fn.argtypes = [ptr, ptr, ptr, ptr, *taps, ptr, ptr, f32, num, last]
             pull = getattr(lib, f"mrlang_{kind}_weights3")
             bend = getattr(lib, f"mrlang_{kind}_bend_and_sum")
             pull.restype = bend.restype = fn.restype
             pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
             bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]
             turn = getattr(lib, f"mrlang_{kind}_turn_on")
-            turn.argtypes, turn.restype = (
-                [
-                    ptr,
-                    ptr,
-                    ctypes.c_int64,
-                    ptr,
-                    last,
-                ],
-                fn.restype,
-            )
+            turn.argtypes = [ptr, ptr, ptr, ctypes.c_int64, ptr, last]
+            turn.restype = fn.restype
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 
@@ -585,8 +578,14 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 
 
 def series_library(kind: str) -> ctypes.CDLL | None:
-    """Images of few samples, with unknown coils or known ones (runtime/series.h)."""
-    return _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
+    """Images of few samples, with unknown coils or known ones, and what a system
+    couples within a voxel (runtime/series.h)."""
+    lib = _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
+    for name in ("factor", "within") if lib else ():
+        run = getattr(lib, f"mrlang_{kind}_{name}")
+        run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
+        run.restype = ctypes.c_int64
+    return lib
 
 
 def repeats_library(kind: str) -> ctypes.CDLL | None:

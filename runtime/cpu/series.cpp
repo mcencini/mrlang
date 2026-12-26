@@ -338,3 +338,28 @@ mrlang_cpu_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q
     return run<Product>(*q, in, out);
   return q->p.real ? run<Half>(*q, in, out) : run<cx>(*q, in, out);
 }
+namespace {
+
+template <class Act> void each_voxel(int64_t voxels, Act act) {
+#pragma omp parallel for schedule(static)
+  for (int64_t v = 0; v < voxels; ++v)
+    act(v);
+}
+
+} // namespace
+
+// What a system couples within a voxel (Within): the factor of its matrix, and the
+// inverse, a step of a solver.
+extern "C" __attribute__((visibility("default"))) int64_t
+mrlang_cpu_factor(const float *in, const cx *, Half *out, cx *, const Within *q) {
+  return !known(q->count,
+                [&](auto P) { each_voxel(q->voxels, [&](int64_t v) { factor<P>(*q, in, out, v); }); });
+}
+
+extern "C" __attribute__((visibility("default"))) int64_t
+mrlang_cpu_within(const cx *in, const cx *, cx *out, cx *, const Within *q) {
+  const int64_t maps = q->maps * q->voxels, rest = q->pages * q->voxels - maps;
+  each_voxel(rest, [&](int64_t i) { behind(*q, in + maps, out + maps, i); });
+  return !known(q->count,
+                [&](auto P) { each_voxel(q->voxels, [&](int64_t v) { within<P>(*q, in, out, v); }); });
+}

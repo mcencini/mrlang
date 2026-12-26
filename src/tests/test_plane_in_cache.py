@@ -49,6 +49,26 @@ def ran(op, x, tmp_path, ends=None, processors=2, define=()):
     return y, lib.card_ran_together() - before
 
 
+def test_a_kernel_says_when_the_driver_refuses_it(tmp_path):
+    """Its answer is 4 and the plain kernel runs: not an image of zeros."""
+    op, x = made_of("slices", None)
+    if _host_line_kernel(op, tmp_path) is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    (unit,) = tmp_path.glob("*.cu")
+    lib = card_on_host.lines(tmp_path, unit)
+    name, given = _host_line_kernel(op, tmp_path)
+    args = []
+    for w in map(resolved, given):
+        args += _memref(w) if torch.is_tensor(w) else [ctypes_int(w)]
+    product = getattr(lib, name.__name__)
+    y = torch.ones_like(x)
+    answers = []
+    for refuses in (0, 1, 0):
+        lib.card_refuses(refuses)
+        answers.append(product(*_memref(x), *args, *_memref(y)))
+    assert answers == [0, 4, 0]
+
+
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("kind", ["slices", "frames"])
 def test_zero_filled_slices(kind, storage, tmp_path):

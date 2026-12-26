@@ -715,10 +715,16 @@ MRLANG_API int mrlang_cpu_bend_and_sum(float *u, float *v, int64_t count,
 }
 
 /// As mrlang_cuda_turn_on.
-MRLANG_API int mrlang_cpu_turn_on(float *u, const float *v, int64_t count, const float *settings,
-                                  int threads) {
-#pragma omp parallel for simd num_threads(threads) schedule(static)
-  for (int64_t i = 0; i < count; ++i)
-    turn_on<16>(u + i * 16, v + i * 16, settings);
+MRLANG_API int mrlang_cpu_turn_on(float *u, float *v, uint32_t *noted, int64_t count,
+                                  const float *settings, int threads) {
+#pragma omp parallel for num_threads(threads) schedule(static)
+  for (int64_t i = 0; i < count; ++i) {
+    const uint32_t bits = u ? curved<16>(u + i * 16, settings) : noted[i];
+    if (u && noted)
+      noted[i] = bits;
+    turn_on<16>(v + i * 16, bits, settings);
+    if (u)
+      std::memcpy(u + i * 16, v + i * 16, 16 * sizeof(float));
+  }
   return 1;
 }
