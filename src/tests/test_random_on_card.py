@@ -20,6 +20,12 @@ def test_the_first_of_every_kind():
         assert not wrong, (seed, wrong)
 
 
+def test_admm_as_a_network_with_a_basis_and_slices_in_front():
+    """Its preconditioner met coil maps laid out by place, which it took for kernels."""
+    wrong, *_ = random_on_card.off_by(69)
+    assert not wrong, wrong
+
+
 def test_an_image_of_zeros_is_seen(monkeypatch):
     class Zeros:
         """What the ninth round's kernels gave."""
