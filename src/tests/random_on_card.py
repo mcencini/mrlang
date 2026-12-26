@@ -313,6 +313,12 @@ def off_by(seed):
             if not why.startswith("NotImplementedError"):
                 wrong[f"{name} {k}"] = why[:160]
         seconds[name] = round(time.perf_counter() - t, 1)
+    if seed % 6 == 0:  # an implicit gradient against that of 40 to 150 steps
+        t = time.perf_counter()
+        far, most, how = solves.long_gap(seed, 2, sides=(64, 80, 96), device=DEVICE)
+        if not far < most:
+            wrong["gradient of a long solve"] = f"{far:.2f}, allowed {most:.2f}: {how}"
+        seconds["long"] = round(time.perf_counter() - t, 1)
     return wrong, says, seconds
 
 

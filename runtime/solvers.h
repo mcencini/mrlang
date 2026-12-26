@@ -677,7 +677,10 @@ struct Fista {
   int32_t started; // x is not zero: it gets the first prox
   int32_t result;  // on return, the buffer that holds the image
   int32_t optimized; // see `pogm`; p, q and r are not used then
-  int32_t padding;
+  // The momentum starts again where the image moves by less than in the step before,
+  // after so many steps at the least; 0: never.  W. Su, S. Boyd, E. J. Candes, J. Mach.
+  // Learn. Res. 17 (2016), section 5 ("speed restart").
+  int32_t restart;
 };
 
 /// The momentum of the proximal optimized gradient method: D. Kim, J. A. Fessler,
@@ -808,6 +811,8 @@ template <class V> int64_t fista(V &v, Fista &f) {
   // theirs is not that of the image.
   const bool shares =
       f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
+  double speed = 0;
+  int64_t since = 0;
   for (int64_t i = 0; i < f.iters; ++i) {
     const bool still = i == 0 && !f.started; // N 0 = 0
     const bool look = f.tol > 0 && i % f.check == 0 && !still;
@@ -851,6 +856,16 @@ template <class V> int64_t fista(V &v, Fista &f) {
       v.flush();
       if (f.hooks.monitor(f.hooks.context, i, z))
         return -1;
+    }
+    if (f.restart > 0 && i + 1 < f.iters) {
+      double moved;
+      v.distance(buffers[z], buffers[x], S0, f.n);
+      v.read(S0, 1, &moved);
+      if (++since > f.restart && moved < speed) {
+        t = 1.0;
+        since = 0;
+      }
+      speed = moved;
     }
     const double next = longer(t), m = (t - 1.0) / next;
     t = next;
