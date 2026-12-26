@@ -193,9 +193,7 @@ template <int D, class Z, bool Field> struct Diverge {
   Z z;
   const cx *v;
   cx *out;
-  MRLANG_HD cx at(int64_t i, int k) const {
-    return Field ? z(i, k) - v[i + k * z.n] : z(i, k);
-  }
+  MRLANG_HD cx at(int64_t i, int k) const { return Field ? z(i, k) - v[i + k * z.n] : z(i, k); }
   struct Direction {
     const Diverge &pass;
     int k;
@@ -529,8 +527,8 @@ template <class Backend> struct Differences {
       constexpr int D = d;
       const Together<Z> both{z1, z2};
       if constexpr (Z::Paired)
-        v.near(Lift<D, true, false, Together<Z>, typename Z::Array, false>{
-                   c(x), nullptr, real(a), 0, both, out, n},
+        v.near(Lift<D, true, false, Together<Z>, typename Z::Array, false>{c(x), nullptr, real(a),
+                                                                           0, both, out, n},
                grid, n, -1);
       else
         lift<D>(x, field, a, b, both, out, gradient);

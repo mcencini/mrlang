@@ -82,12 +82,14 @@ class Slanted:
     as a shrinkage: ``priors.Tangent``."""
 
     def __init__(self, parts: Sequence, shapes: Sequence) -> None:
-        layouts = [_native.layout(s, p.joint_axes) for p, s in zip(parts, shapes)]
+        layouts = [
+            _native.layout(s, p.joint_axes) for p, s in zip(parts, shapes, strict=True)
+        ]
         self.first, self.second = (*layouts, None)[:2]
         self.points = [p.point for p in parts]
         self.known = None not in layouts and all(
             tuple(p.shape) == tuple(s) and p.is_contiguous()
-            for p, s in zip(self.points, shapes)
+            for p, s in zip(self.points, shapes, strict=True)
         )
         self.split = math.prod(shapes[0]) if len(parts) > 1 else 0
         #: A weight of zero has no ratio to it.
@@ -1466,9 +1468,7 @@ class Compiled:
 
     def _prepare(self, normal) -> None:
         linear, pool, shape = self.linear, self.pool, self.cells[0]
-        self._grid, self._terms = _native.differences(
-            shape, linear.G, self.pairs
-        )
+        self._grid, self._terms = _native.differences(shape, linear.G, self.pairs)
         self._t = pool.temporary(shape) if self._terms else -1
         self._z = -1 if linear.precond is None else pool.temporary(shape)
         for op in (normal, *self._terms):
@@ -1594,7 +1594,16 @@ class Compiled:
     def system(self):
         return self._solve
 
-    def solver(self, given: dict, turns: int, skip: bool, priors, launch, monitor=None, drawn=None):
+    def solver(
+        self,
+        given: dict,
+        turns: int,
+        skip: bool,
+        priors,
+        launch,
+        monitor=None,
+        drawn=None,
+    ):
         """Runs as a solver, of which ``self.list`` knows all but the arrays ``given``
         by place.  Its priors are applied ``turns`` times, but with ``skip`` for the
         first.  The arrays of its inputs at the end.  ``drawn``: the random shifts of

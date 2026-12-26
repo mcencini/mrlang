@@ -453,8 +453,7 @@ struct Prox {
 };
 
 using Monitor = int (*)(void *context, int64_t iteration, int32_t buffer);
-template <class V>
-int prox(V &v, void **buffers, Prox &g, int32_t z, double step, int64_t turn);
+template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double step, int64_t turn);
 
 /// Steps work in the same memory, each with a layout of its own: one that does so
 /// begins when those before it have ended.
@@ -513,8 +512,7 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
               int slot);
 
 /// The buffer z becomes prox(z).
-template <class V>
-int prox(V &v, void **buffers, Prox &g, int32_t z, double step, int64_t turn) {
+template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double step, int64_t turn) {
   if (g.kind == PROX_LIST) {
     InTurn<V> turns(v, g);
     for (int64_t j = 0; j < g.count; ++j) {

@@ -384,8 +384,9 @@ PyMethodDef step_methods[] = {
     python<step_key>("key", "key(): what was added, as bytes"),
     python<step_near>("near", "near(what, image, result, axes, plain, back, grid): a pass over "
                               "neighbours"),
-    python<step_shrinkage>("shrinkage", "shrinkage(what, first, second, split, ratio, point, beyond): "
-                                        "its layouts, and where it is the derivative of one"),
+    python<step_shrinkage>("shrinkage",
+                           "shrinkage(what, first, second, split, ratio, point, beyond): "
+                           "its layouts, and where it is the derivative of one"),
     python<step_system>("system", "system(what, identities, terms, tol, drop, iters, apart): "
                                   "of a solve"),
     python<step_real>("real", "real(what, real): of a solve whose solutions are real images, "

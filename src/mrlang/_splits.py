@@ -160,11 +160,12 @@ class _Iteration:
 
 def _changes(rhos: Sequence[float], hogwild: bool, iters: int) -> list[float]:
     """The rho of every iteration."""
-    if hogwild:  # doubled after iteration 1, 3, 7, 15, ...
+    if hogwild and len(rhos) == 1:  # doubled after iteration 1, 3, 7, 15, ...
         return [rhos[0] * 2.0 ** (i.bit_length() - 1) for i in range(1, iters + 1)]
     return [rhos[min(i, len(rhos) - 1)] for i in range(iters)]
 
 
+@torch.no_grad()
 def admm(
     normal,
     b,
@@ -292,7 +293,7 @@ def admm(
             del arrays, how
             done += run.list.done()
             drawn = drawn[0] if drawn else run.drawn(), done + 1
-            rho = new
+            rho = each[done - 1]  # of the last turn, which the duals carry
             over, factor = run.list.verdict()
             if factor != 1.0:
                 each[done:] = [rho * factor] * (iters - done)

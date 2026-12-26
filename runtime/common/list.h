@@ -1269,7 +1269,8 @@ private:
         o.result = &numbers[i];
       o.factors = at(s.factors);
       o.half = (s.kind == FACTORS || s.factors != NONE) && halves[s.source.back().v];
-      if (const int from = s.kind == SHRINK || s.kind == FACTORS ? s.what : s.shrunk; from != NONE) {
+      if (const int from = s.kind == SHRINK || s.kind == FACTORS ? s.what : s.shrunk;
+          from != NONE) {
         o.point = whats[from].point;
         o.beyond = whats[from].beyond;
       }

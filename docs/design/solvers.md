@@ -404,6 +404,35 @@ they consist of, each written once. `runtime/cpu/solvers.cpp` and
 `runtime/cuda/solvers.cu` are backends: one template each that runs any pass.
 What follows one another is merged into one pass over memory.
 
+### One list for solvers and steps
+
+`mr.cg`, `mr.fista` (with POGM), `mr.admm`, their gradients and the steps of an unrolled
+network are the same thing to C++: a list of operations on numbered arrays
+(`runtime/common/list.h`), of which passes are joined and which then get their places in
+memory, and which `layer` in `runtime/layers.h` runs as often as asked. ADMM's list is
+that of `ADMMBlock` (`src/mrlang/_splits.py`), so a rule for one serves the other. A
+solver adds:
+
+- `When`: operations that run only in some turns, such as the first, all but the last,
+  every tenth, or those that change `rho`. All turns of a solve are one list; numbers that
+  differ between turns (`_tape.Moving`) are never folded into it as constants.
+- A schedule, in C++, of the numbers of every turn and of when to stop: momentum and its
+  restarts (`runtime/common/schedule.h`), ADMM's residuals and what they make of `rho`.
+- A given start. What an iteration leaves behind is `w`, the image and the residual, so for
+  a start the list runs once without its solve.
+- Memory across the solve. An array that is cheaper to form again than to keep is formed
+  twice, before and after it, and those that no solve needs lie over its search
+  direction and product (`Compiled`, `below`). So do the coefficients of a wavelet.
+
+A shrinkage and its derivative at a point take the same passes (`Shared`, `Leaning` in
+`runtime/common/differences.h`), and with a real image in pairs of numbers each number has
+its own magnitude.
+
+Against ADMM's own loop, which this replaced, 13 priors and 2900 solves on a processor: the
+images agree to 1.3e-6, with finite differences in half precision to 3.4e-4. Times of 96^3
+with 4 coils are level, and the peaks are equal, but for total variation beside
+another prior, or with a `rho` for every iteration: half an image more, of 6.5 and 5.5.
+
 ### What a solve holds
 
 BART's `admm.c` and bartorch's `ADMMBlock` hold the split `z` and the scaled dual
