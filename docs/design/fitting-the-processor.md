@@ -60,6 +60,17 @@ steps (192 = 12 x 16, two trips and not three) was written and works, but with
 its relatives for 384 and 320 it makes a kernel's code half as large again: not
 in.
 
+**Tried and left out: the step of two of a zero-filled line where it is read and
+written** (7bd08652, 2026-12-26). A line of 512 with 256 filled is 2 x 16 x 16, and its
+step of two is a pass of its own from the tile to the tile. Done on the way in and out it
+saves two trips and two synchronisations there and back; the pass that mixes
+coefficients also asked for four values at a time and not for one after the other. A40,
+before / after: the CG iteration on a stack of stars, rank 4, 54.7 / 53.3 ms (the middle
+pass 21.5 / 20.4), radial 256^3 33.2 / 33.2, radial 192^3 rank 4 65.8 / 66.5, CG on
+Cartesian lines 15.2 / 15.4. Not worth 3 % more code. What that middle pass takes beside
+its bytes (336 us a launch; 186 at the memory's full speed, 236 without the transform)
+is neither trips through shared memory nor waiting for one coefficient after another.
+
 ### Odd factors
 
 310, 432 and 496 have a factor of 31 or 27. Its stage kept the values in an

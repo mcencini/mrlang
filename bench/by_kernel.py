@@ -14,6 +14,7 @@ import pathlib
 import re
 import sys
 import tempfile
+from dataclasses import replace
 
 import torch
 from cases import CASES
@@ -56,6 +57,7 @@ def main():
     parser.add_argument("cases", nargs="+", choices=sorted(CASES), metavar="case")
     parser.add_argument("--tune", action="append", default=[], metavar="WHAT=VALUE")
     parser.add_argument("--first", type=int, default=0, help="only so many kernels")
+    parser.add_argument("--coils", type=int, help="so many, and not the case's")
     args = parser.parse_args()
     for asked in args.tune:
         what, value = map(int, asked.split("="))
@@ -64,6 +66,8 @@ def main():
                 parser.error(f"the kernels refuse {asked}")
     for name in args.cases:
         case = CASES[name]
+        if args.coils:
+            case = replace(case, coils=args.coils)
         run = case.build(case.data("cuda"))
         for _ in range(2):
             run.apply()
@@ -78,7 +82,7 @@ def main():
             rows, idle = grouped(json.loads(trace.read_text())["traceEvents"])
         each = 1e-3 / case.iters
         total = sum(r[-1] for r in rows) + idle
-        print(f"== {name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
+        print(f"== {case.name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
         for kernel, blocks, block, times, us in rows[: args.first or None]:
             if us > 0.005 * total:
                 shape = f"up to {blocks:5d} blocks of {'x'.join(map(str, block))}"

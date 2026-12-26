@@ -361,8 +361,6 @@ MRLANG_DEVICE size_t natural(const Outer& o, size_t row)
 	return place(o.l[0], (unsigned)row, o.centred);
 }
 
-MRLANG_DEVICE cplx* behind_table(cplx* smem, Length l) { return smem + Roots::place(l.P - 1) + 1; }
-
 /* The table into shared memory, then the tile after it. */
 MRLANG_DEVICE cplx* staged(cplx* smem, const cplx* table, Length l, unsigned tid, unsigned nthreads)
 {
@@ -371,7 +369,7 @@ MRLANG_DEVICE cplx* staged(cplx* smem, const cplx* table, Length l, unsigned tid
 	for (unsigned k = tid; (k < P) && (2 != l.bare); k += nthreads)
 		smem[Roots::place(k)] = table[k];
 
-	return behind_table(smem, l);
+	return smem + Roots::place(P - 1) + 1;
 }
 
 /* A load or a store that is handed where the pass is -- the place along
@@ -460,14 +458,11 @@ struct Walk {
 #define MRLANG_AHEAD 4
 
 /* get(row, col) of the first `rows` rows of a tile, then put(row, col, value), some
- * ahead.  MEET: with a synchronisation before the first is put, on the way from the
- * card's memory. */
-template <bool MEET = false, class Get, class Put>
+ * ahead. */
+template <class Get, class Put>
 MRLANG_DEVICE void ahead(unsigned rows, unsigned width, unsigned tid, unsigned nthreads, Get get, Put put)
 {
-	bool met = !MEET;
-
-	for (Walk w(width, tid, nthreads); !met || (w.row < rows); ) {
+	for (Walk w(width, tid, nthreads); w.row < rows; ) {
 
 		cplx v[MRLANG_AHEAD];
 		Walk back = w;
@@ -483,12 +478,6 @@ MRLANG_DEVICE void ahead(unsigned rows, unsigned width, unsigned tid, unsigned n
 			w.next();
 		}
 
-		if (!met) {
-
-			MRLANG_SYNC();
-			met = true;
-		}
-
 		MRLANG_UNROLL
 		for (unsigned i = 0; i < MRLANG_AHEAD; i++) {
 
@@ -498,55 +487,6 @@ MRLANG_DEVICE void ahead(unsigned rows, unsigned width, unsigned tid, unsigned n
 			back.next();
 		}
 	}
-}
-
-/* The first `filled` values of T lines into a tile, `get(line, place)`, neighbours
- * ALONG a line or across the lines to neighbouring threads, and a synchronisation.
- * With BUT_HALF in `but` the lines have their step of two behind them. */
-template <bool ALONG, class Get>
-MRLANG_DEVICE void filled_in(cplx* tile, Row Q, unsigned T, unsigned P, Roots turns, unsigned filled, unsigned but, unsigned tid, unsigned nthreads, Get get)
-{
-	const unsigned h = P / 2;
-
-	const auto from = [&](unsigned row, unsigned col) { return ALONG ? get(row, col) : get(col, row); };
-
-	if (0 == (but & BUT_HALF)) {
-
-		ahead(ALONG ? T : filled, ALONG ? filled : T, tid, nthreads, from, [&](unsigned row, unsigned col, cplx v) {
-
-			tile[(size_t)(ALONG ? col : row) * Q + (ALONG ? row : col)] = v;
-		});
-
-		MRLANG_SYNC();
-		return;
-	}
-
-	/* The table is in shared memory only after a synchronisation. */
-	ahead<true>(ALONG ? T : filled, ALONG ? filled : T, tid, nthreads, from, [&](unsigned row, unsigned col, cplx v) {
-
-		const unsigned j = ALONG ? col : row, c = ALONG ? row : col;
-
-		tile[(size_t)j * Q + c] = v;
-		tile[(size_t)(h + j) * Q + c] = cmul(v, turns[j]);
-	});
-
-	for (unsigned k = tid; k < (h - filled) * T; k += nthreads) {
-
-		unsigned c, j;
-		split(k, T, &c, &j);
-		tile[(size_t)(filled + j) * Q + c] = czero();
-		tile[(size_t)(h + filled + j) * Q + c] = czero();
-	}
-
-	MRLANG_SYNC();
-}
-
-/* Value j of line c after `inverse`, with the step of two that BUT_HALF left. */
-MRLANG_DEVICE cplx half_of(const cplx* tile, Row Q, unsigned P, Roots turns, unsigned but, unsigned c, unsigned j)
-{
-	const cplx low = tile[(size_t)j * Q + c];
-
-	return (0 == (but & BUT_HALF)) ? low : cadd(low, cmulc(tile[(size_t)(P / 2 + j) * Q + c], turns[j]));
 }
 
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
@@ -601,18 +541,19 @@ MRLANG_DEVICE double strided_tile(const Geom& m, L l, const Op& op, bool fwd, un
 		}
 	}
 
-	const unsigned but = but_half(l, fwd ? filled : m.n_out);
-
-	filled_in<false>(tile, Q, T, l.P, turns, filled, fwd ? but : 0, tid, nthreads, [&](unsigned c, unsigned j) {
+	ahead(filled, T, tid, nthreads, [&](unsigned j, unsigned c) {
 
 		const unsigned from = m.gather ? order(l, j) : j;
 
 		return (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
-	});
+
+	}, [&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
+
+	MRLANG_SYNC();
 
 	if (fwd) {
 
-		forward(tile, Q, T, l, turns, filled, tid, nthreads, but);
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	} else {
 
@@ -624,7 +565,7 @@ MRLANG_DEVICE double strided_tile(const Geom& m, L l, const Op& op, bool fwd, un
 		}
 
 		MRLANG_SYNC();
-		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads, but);
+		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
 	}
 
 	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
@@ -632,7 +573,7 @@ MRLANG_DEVICE double strided_tile(const Geom& m, L l, const Op& op, bool fwd, un
 		const unsigned c = w.col, j = w.row, to = m.scatter ? order(l, j) : j;
 
 		if (x0 + c < m.nx)
-			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(half_of(tile, Q, l.P, turns, fwd ? 0 : but, c, j), to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
 	}
 
 	return sum;
@@ -640,9 +581,9 @@ MRLANG_DEVICE double strided_tile(const Geom& m, L l, const Op& op, bool fwd, un
 
 template <class Op, class L>
 MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op& op, bool fwd, unsigned T, cplx* smem,
-		size_t bx, size_t by, unsigned tid, unsigned nthreads, size_t before = 0, bool again = false)
+		size_t bx, size_t by, unsigned tid, unsigned nthreads, size_t before = 0)
 {
-	cplx* const tile = again ? behind_table(smem, l) : staged(smem, table, l, tid, nthreads);
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	const double sum = strided_tile(m, l, op, fwd, T, tile, Roots{ smem }, bx, by, tid, nthreads);
 
 	total_at(op, sum, smem, before + bx + by * ((m.nx + T - 1) / T), tid, nthreads, 0);
@@ -731,18 +672,18 @@ MRLANG_DEVICE void inner_tile(cplx* B, size_t rows, size_t nx, L l, const Outer&
 		}
 	}
 
-	const unsigned but = but_half(l, filled);
-
 	/* A line at a time, its neighbours in memory to neighbouring threads. */
-	filled_in<true>(tile, Q, T, P, turns, filled, but, tid, nthreads,
-		[&](unsigned c, unsigned j) { return (bx * T + c < rows) ? B[(bx * T + c) * nx + j] : czero(); });
+	ahead(T, filled, tid, nthreads,
+		[&](unsigned c, unsigned j) { return (bx * T + c < rows) ? B[(bx * T + c) * nx + j] : czero(); },
+		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 
+	MRLANG_SYNC();
 	there_and_back(tile, Q, T, l, turns, filled, outer.centred, live, tid, nthreads,
-		[&](unsigned c) { return starts[c * apart]; }, op, but);
+		[&](unsigned c) { return starts[c * apart]; }, op);
 
 	for (Walk w(filled, tid, nthreads); w.row < T; w.next())
 		if (bx * T + w.row < rows)
-			B[(bx * T + w.row) * nx + w.col] = half_of(tile, Q, P, turns, but, w.row, w.col);
+			B[(bx * T + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
 }
 
 template <class Op, class L>
@@ -837,27 +778,24 @@ MRLANG_DEVICE void mixed_tile(cplx* B, size_t rows, size_t nx, unsigned count, s
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 	const size_t row = bx * T;
 
-	const unsigned but = but_half(l, filled);
+	for (unsigned t = 0; t < T; t++)
+		for (unsigned c = 0; c < count; c++)
+			for (unsigned j = tid; j < filled; j += nthreads)
+				tile[(size_t)j * Q + t * count + c] = (row + t < rows) ? B[c * apart + (row + t) * nx + j] : czero();
 
-	filled_in<true>(tile, Q, all, P, turns, filled, but, tid, nthreads, [&](unsigned at, unsigned j) {
-
-		const unsigned t = at / count, c = at - t * count;
-
-		return (row + t < rows) ? B[c * apart + (row + t) * nx + j] : czero();
-	});
-
-	forward(tile, Q, all, l, turns, filled, tid, nthreads, but);
+	MRLANG_SYNC();
+	forward(tile, Q, all, l, turns, filled, tid, nthreads);
 
 	for (unsigned t = 0; (t < T) && (row + t < rows); t++)
 		middle_of(op, tile + t * count, Q, count, l, natural(outer, row + t) * P, outer.centred, tid, nthreads);
 
 	MRLANG_SYNC();
-	inverse(tile, Q, all, l, turns, filled, tid, nthreads, but);
+	inverse(tile, Q, all, l, turns, filled, tid, nthreads);
 
 	for (unsigned t = 0; (t < T) && (row + t < rows); t++)
 		for (unsigned c = 0; c < count; c++)
 			for (unsigned j = tid; j < filled; j += nthreads)
-				B[c * apart + (row + t) * nx + j] = half_of(tile, Q, P, turns, but, t * count + c, j);
+				B[c * apart + (row + t) * nx + j] = tile[(size_t)j * Q + t * count + c];
 }
 
 template <class Op, class L>
@@ -1000,7 +938,7 @@ __global__ MRLANG_REGISTERS(L) void strided_added_kernel(Geom m, L l, const cplx
 			MRLANG_SYNC();
 
 		strided_block(m, l, table, ops.item(i + (size_t)c * all.items * all.count, c + 1 == all.coils), false, T,
-				reinterpret_cast<cplx*>(smem), blockIdx.y, 0, threadIdx.x, blockDim.x, i * gridDim.y, c > 0);
+				reinterpret_cast<cplx*>(smem), blockIdx.y, 0, threadIdx.x, blockDim.x, i * gridDim.y);
 	}
 }
 
