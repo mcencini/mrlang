@@ -495,8 +495,9 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     takes a few places of the readout through all coils, and no coil's image is an
     array; a card's holds one coil's volume, of every coefficient of a temporal
     basis.  None where it is not one, or that kernel is missing.  Maps kept as
-    k-space kernels are made in a processor's kernel, a piece at a time; on a card
-    they are made for the coils of a slab, beside it.  Whole transforms are
+    k-space kernels are made in a processor's kernel, a piece at a time, and with a
+    basis in a card's, for all coils of a few places (strips.cuh); without one a card
+    has them made for the coils of a slab, beside it.  Whole transforms are
     a circulant whether they are centred or not: the weights move, no sign."""
     card = device.type == "cuda"
     if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
@@ -522,18 +523,31 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         K = _LineMix(w.float() if w.dtype == torch.bfloat16 else w, C.oshape)
     else:
         K = _Lines(w, C.oshape)
-    scale = None
-    beside = card and found.kernels is not None
-    if found.kernels is not None and not card:
-        C, scale = _coils.Made(C), C.scale
+    kept = found.kernels is not None
+    if kept and (not card or _strung(C, lead)):
+        M = _coils.Made(C)
+        made = M.H @ F.H @ K @ F @ M
+        if C.scale is not None:
+            S = Diagonal(C.scale, C.ishape)
+            made = S @ made @ S
+        if _runtime.line_kernel(made, device):
+            made._in_lines = made._whole = True  # no coil's volume: no slabs
+            return made
+        if not card:
+            return None
     made = C.H @ F.H @ K @ F @ C
-    if scale is not None:
-        S = Diagonal(scale, C.ishape)
-        made = S @ made @ S
     if not _runtime.line_kernel(made, device):
         return None
-    made._in_lines, made._whole = True, not beside  # no coil's volume: no slabs
+    made._in_lines, made._whole = True, not kept
     return made
+
+
+def _strung(C, lead: int) -> bool:
+    """Whether a card's kernel makes the maps itself, for all coils of a few places."""
+    kernel = C.kernels.shape[-3:]
+    if not lead or C.oshape[0] < 2 or any(map(int.__lt__, C.spatial, kernel)):
+        return False
+    return _runtime.strung_fits(C.spatial[0], C.ishape[0], kernel[0])
 
 
 def rounded(normal, priors, device):

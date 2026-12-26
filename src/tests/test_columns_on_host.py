@@ -84,9 +84,10 @@ def test_the_kernel_is_the_product(shape, storage, way, tmp_path):
     assert _rel(x, want) < 1e-6
 
 
+@pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("scaled", [False, True], ids=["alone", "scaled"])
 @pytest.mark.parametrize("shape", [(6, 10, 40), (5, 9, 21), (6, 6, 6)])
-def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
+def test_maps_made_where_they_are_used(shape, scaled, way, tmp_path):
     """Of k-space kernels, a piece at a time: against the maps they stand for."""
     kernels, w = cplx(3, 4, 5, 6), 0.2 + lines(shape)
     scale = lines((*shape[:2], 1), seed=5) + 0.5 * torch.ones(shape) if scaled else None
@@ -96,7 +97,7 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     if scaled:
         S = mr.Diagonal(scale)
         A = S @ A @ S
-    made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    made = _host_line_kernel(A, tmp_path, *WAYS[way])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
@@ -105,6 +106,9 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     want = (maps.conj() * torch.fft.ifft2(k, dim=(1, 2))).sum(0)
     given = [a for v in weights for a in _memref(resolved(v))]
     y = torch.full(shape, 7 + 0j)
+    if way != "processor" and shape[0] % 2:  # a length that a card leaves alone
+        assert fn(*_memref(x), *given, *_memref(y)) == 1
+        return
     assert fn(*_memref(x), *given, *_memref(y)) == 0
     assert _rel(y, want) < 1e-6
 
@@ -250,8 +254,6 @@ def test_with_a_basis(shape, storage, real, way, tmp_path):
         C = mr.Coils(maps, (rank, *shape), storage=storage)
     F = FFT(C.oshape, axes=(2, 3), centred=False)
     A = C.H @ F.H @ _layout._LineMix(w[..., None], C.oshape) @ F @ C
-    if way != "processor" and storage is None and type(C) is Made:
-        pytest.skip("a card makes the maps of a coil beside its kernels")
     made = _host_line_kernel(A, tmp_path, *WAYS[way])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")

@@ -700,6 +700,46 @@ inline bool strips_wanted(bool chosen)
 	return (nullptr == asked) ? chosen : ('0' != asked[0]);
 }
 
+/* The second axis of so many coils' volumes there, the weights or the matrix, and back. */
+template <class W>
+bool columned_between(const Columned& f, cplx* work, Length z, Length y, unsigned T, size_t coils)
+{
+	if constexpr (std::is_void<W>::value)
+		return columned_middle(f, work, z, y, T, coils);
+	else if constexpr (std::is_same<W, float>::value)
+		return across_pass(Across<W>{ f, f.matrix, work, z, y, twiddles(y.P), T, coils });
+	else
+		return across_pass(Across<W>{ f, f.turned, work, z, y, twiddles(y.P), T, coils });
+}
+
+/* Maps kept as k-space kernels, made in the blocks (`Strung`): 1 also where a block does not
+ * hold what makes them. */
+template <class W>
+int columned(const Columned& f, const Made& m)
+{
+	Columned scaled = f;
+	Length z, y;
+
+	scaled.scale = m.scale;
+
+	for (int a = 0; a < 3; a++)
+		if ((m.m[a] < 2) || (m.m[a] > f.n[a]))
+			return 1;
+
+	if ((MRLANG_COLUMNS_MOST < f.rank) || (f.src == f.dst) || !length_of((unsigned)f.n[0], &z) || !length_of((unsigned)f.n[1], &y))
+		return 1;
+
+	const unsigned over_y = f.rank ? columned_places(y.P, f.rank) : tile_for(y.P, tune().strided);
+
+	if ((0 == over_y) || (nullptr == twiddles(z.P)) || (nullptr == twiddles(y.P)))
+		return 1;
+
+	return columned_strips<!std::is_void<W>::value>(scaled, m, z, [&](const Columned& g, cplx* work, size_t coils) {
+
+		return columned_between<W>(g, work, z, y, over_y, coils);
+	});
+}
+
 /* 1: a length whose transform is not one of these, too many coefficients, or the
  * image is to be written over, which the next coil still reads; nothing is written
  * then.  With a matrix across coefficients, of entries `W` (else void), a coil's volume
@@ -733,12 +773,7 @@ int columned(const Columned& f, const Map& map)
 #endif
 	const auto middle = [&](const Columned& g, cplx* work, size_t coils) {
 
-		if constexpr (std::is_void<W>::value)
-			return columned_middle(g, work, z, y, over_y, coils);
-		else if constexpr (std::is_same<W, float>::value)
-			return across_pass(Across<W>{ g, g.matrix, work, z, y, twiddles(y.P), over_y, coils });
-		else
-			return across_pass(Across<W>{ g, g.turned, work, z, y, twiddles(y.P), over_y, coils });
+		return columned_between<W>(g, work, z, y, over_y, coils);
 	};
 
 	if (strips_wanted(!std::is_void<W>::value && (1 < f.coils))) {
