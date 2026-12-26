@@ -21,6 +21,15 @@ run() { # tree, script, arguments
     echo "{\"failed\": \"$*\"}" >> "$OUT"
 }
 T=$HERE/bench/trial
+# The card's tests, with the trial's kernels in front of the installed ones.
+cp "$NEW/src/tests/test_line_times.py" "$HERE/test_line_times.py"
+cat > "$HERE/conftest.py" <<P
+import sys
+sys.path.insert(0, "$HERE/bench")
+import card_echoes
+card_echoes.beside("3x8-80", "$T")
+P
+PYTHONPATH=$HERE/src:$HERE/src/tests flock ~/a40.lock timeout 120 python -m pytest -q -p no:cacheprovider "$HERE/test_line_times.py" -k "card or cuda" 2>&1 | tail -15 > "$HERE/out/tests.txt"
 for w in 3x8-80 3x8-104-10 4x8-112-10 4x8-128-10 6x8-168-10 6x8-208-10 6x8-168 3x8-80; do
   run "$HERE" card_echoes.py --one $w --case col32 --kernels "$T"
 done
