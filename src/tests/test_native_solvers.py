@@ -682,15 +682,17 @@ def test_the_plan_says_where_a_solver_calls_python():
 @pytest.mark.parametrize("device", DEVICES)
 def test_the_arrays_of_a_program_can_be_replaced(device):
     A, b = problem(device)
-    first, second = (cplx(*b.shape, seed=s).to(device) for s in (1, 2))
-    D = mr.Diagonal(first, b.shape)
+    # D.H @ D is folded to a real diagonal. Rebind the actual kernel
+    # arguments, not the complex weights from which they would be derived.
+    first, second = (cplx(*b.shape, seed=s).abs().square().to(device) for s in (1, 2))
+    N = mr.Diagonal(first, b.shape)
     pool = Pool([torch.zeros_like(b), b.clone(), b.clone(), b.clone()])
-    program = Program(D.N, pool)
+    program = Program(N, pool)
     assert program.native
     program.rebind(first, second)
     called = ctypes.byref(program.struct())
     largest = _native._launch("lanczos", pool, called, b.numel(), 60)
-    assert largest == pytest.approx(float((second.abs() ** 2).max()), rel=1e-3)
+    assert largest == pytest.approx(float(second.max()), rel=1e-3)
 
 
 # --- what an operator is made of -------------------------------------------------
