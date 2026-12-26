@@ -20,7 +20,6 @@ The exit code is 1 if anything failed.  ``--device cpu`` tries the cases on smal
 
 import argparse
 import collections
-import contextlib
 import ctypes
 import fcntl
 import os
@@ -256,16 +255,24 @@ def handed_over():
     return _runtime.LINE_CALLS["fused"], _runtime.LINE_CALLS["plain"]
 
 
-@contextlib.contextmanager
-def held(lock):
-    """The card for ourselves, given back after every case."""
-    if not lock:
-        yield
-        return
-    with open(os.path.expanduser(lock), "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
-        torch.cuda.empty_cache()
+class Turn:
+    """The card for ourselves, for some cases of a minute together: others wait for it
+    too, and every turn is another wait."""
+
+    def __init__(self, lock):
+        self.lock, self.file, self.since = lock, None, 0.0
+
+    def take(self):
+        if self.lock and self.file is None:
+            self.file = open(os.path.expanduser(self.lock), "a")
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+            self.since = time.time()
+
+    def give(self, least=0.0):
+        if self.file is not None and time.time() - self.since >= least:
+            torch.cuda.empty_cache()
+            self.file.close()
+            self.file = None
 
 
 def off_by(seed):
@@ -298,12 +305,14 @@ def main():
     parser = argparse.ArgumentParser(description="Random cases on a card.")
     parser.add_argument("seeds", nargs="*", type=int, help="one, or the first and end")
     parser.add_argument("--minutes", type=float, help="begin no case after so many")
-    parser.add_argument("--lock", help="a file to lock around each case")
+    parser.add_argument("--lock", help="a file to lock, for a minute at a time")
     parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     args = parser.parse_args()
     DEVICE = args.device
     seeds = range(*args.seeds) if len(args.seeds) == 2 else args.seeds or FIXED
     card, driver = DEVICE == "cuda", Driver()
+    turn = Turn(args.lock if card else None)
+    turn.take()
     if card and not driver.proved():
         sys.exit("the driver's errors cannot be read here: a refusal would go unseen")
     began, busy, done = time.time(), 0.0, 0
@@ -311,16 +320,17 @@ def main():
     for seed in seeds:
         if args.minutes and time.time() - began > 60 * args.minutes:
             break
-        with held(args.lock if card else None):
-            fused, plain = handed_over()
-            t, says, seconds = time.perf_counter(), [], {}
-            try:
-                wrong, says, seconds = off_by(seed)
-            except Exception as e:  # noqa: BLE001
-                last = traceback.extract_tb(e.__traceback__)[-1]
-                where = f"{os.path.basename(last.filename)}:{last.lineno}"
-                wrong = {type(e).__name__: f"{where} {str(e)[:200]}"}
-            now, took = handed_over(), time.perf_counter() - t
+        turn.take()
+        fused, plain = handed_over()
+        t, says, seconds = time.perf_counter(), [], {}
+        try:
+            wrong, says, seconds = off_by(seed)
+        except Exception as e:  # noqa: BLE001
+            last = traceback.extract_tb(e.__traceback__)[-1]
+            where = f"{os.path.basename(last.filename)}:{last.lineno}"
+            wrong = {type(e).__name__: f"{where} {str(e)[:200]}"}
+        now, took = handed_over(), time.perf_counter() - t
+        turn.give(60)
         fused, plain = now[0] - fused, now[1] - plain
         for line in driver.said()[:3] if card else ():
             wrong[f"driver {len(wrong)}"] = line[:200]
@@ -335,6 +345,7 @@ def main():
             failed[seed] = wrong
             print("  FAILED", wrong, "\n  ", solves.told(seed, draw))
         sys.stdout.flush()
+    turn.give()
     never = [k for k in dict.fromkeys(KINDS) if card and done >= 72 and not kernels[k]]
     if never:
         failed["kernels"] = f"no line kernel ran for {', '.join(never)}"
