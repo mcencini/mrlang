@@ -99,6 +99,9 @@ two times 3, 5, 7 or two of these, has no such stage and needs 64 registers with
 nothing kept in the card's memory; `Heavy` takes the other lengths. The library
 doubles (56 to 108 MB, 8 packed with xz).
 
+A third, `Wide`, takes lengths with a factor of 11 or 13 (176, 208, 220, 416), at 64
+registers too, with some 20 trips to the stack. Six units are 9 % larger packed for it.
+
 Two other ways were timed on the A40 (ms, by the rule, the same peak within 20 MiB):
 
 | case | one kernel, 64 registers | two kinds | straight into registers | cuFFTDx |
