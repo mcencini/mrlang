@@ -85,6 +85,26 @@ constexpr Cut cut_of(size_t P0, size_t P1, size_t P2, size_t most, size_t least 
   return {};
 }
 
+/// The same for a chain that turns back in the middle and has weights between the last
+/// axis and the two others: wave encoding, whose readout is several times as long.  So
+/// fewer rows fit a block, and either of the others may be the one that is cut: `axis`.
+struct ChainCut {
+  unsigned W = 0, S = 0, axis = 1;
+  constexpr explicit operator bool() const { return W != 0; }
+};
+
+constexpr ChainCut chain_cut_of(size_t P0, size_t P1, size_t P2, size_t most, size_t least = size_t(1) << 20) {
+  if (P0 * P1 * P2 < least)
+    return {};
+  for (unsigned axis : {1u, 0u})
+    for (unsigned S : {8u, 10u, 12u, 16u})
+      for (unsigned W : {8u, 16u, 24u})
+        if ((axis ? P1 : P0) == size_t(S) * W && 8 * shared_values(axis ? P0 : P1, S * CUT_COLUMNS) <= most &&
+            8 * shared_values(P2, W) <= most)
+          return {W, S, axis};
+  return {};
+}
+
 /// What a line kernel's transform of length `n` costs a point, in steps of a radix of
 /// two (transform.h): log2 of its power of two, and for each stage
 /// of an odd factor m the m multiply-adds and the twiddle's four, where a step of two

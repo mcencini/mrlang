@@ -1,0 +1,266 @@
+/* A chain of transforms that turns back in the middle, with weights between the last axis
+ * and the two others, in three trips through the card's memory for five: wave encoding's
+ * normal product, whose phase lies between the readout and the phase encodes.
+ *
+ * As in cube.cuh one axis has no trip of its own: W values of it go with whole rows, once
+ * these have their transform and their weights, S values beside lines of the third axis.
+ * There that is the last thing a block does before it stores, one thread a column and all W
+ * of it in registers, and on the way back the first.  Which of the two axes is cut follows
+ * from the lengths (`mrlang::planes::chain_cut_of`).
+ *
+ * `Side`: load(g, z, y, x) and store(g, v, z, y, x) at places of the block, there(g, v, z, y, x)
+ * and back(...), the weights at a frequency x of the row (z, y).  `Turn`: mid(g, v, z, y, x),
+ * what lies between the transforms there and back.  Centred transforms there and back are
+ * plain ones with the weights read half a period on (`period`, lines.cuh). */
+#ifndef MRLANG_CHAIN_CUH
+#define MRLANG_CHAIN_CUH
+
+#include "cube.cuh"
+
+#ifdef MRLANG_LINES_CUBE
+
+namespace mrlang_lines MRLANG_LOCAL {
+
+/* The block of values, and the axis that is cut in W and S; the other one is `P[1 - axis]`. */
+struct Chain {
+
+	unsigned P[3];
+	unsigned W, S, axis;
+	unsigned centred, along;	/* the two outer axes, and the rows */
+	Light rows, other;
+
+	/* The row at `o` of the axis that is whole and `q` of the one that is cut. */
+	MRLANG_DEVICE size_t row(unsigned o, unsigned q) const { return axis ? (size_t)o * P[1] + q : (size_t)q * P[1] + o; }
+	MRLANG_DEVICE unsigned z(unsigned o, unsigned q) const { return axis ? o : q; }
+	MRLANG_DEVICE unsigned y(unsigned o, unsigned q) const { return axis ? q : o; }
+};
+
+template <unsigned W, bool FORWARD, class Op>
+MRLANG_DEVICE void chain_side(const Chain& m, const cplx* table, const cplx* along, const Op& op, cplx* grid, cplx* smem,
+		unsigned o, unsigned part, unsigned tid, unsigned nthreads)
+{
+	const Light l = m.rows;
+	const unsigned P = l.P;
+	const Row Q = row_along(P, W);
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const Roots turns{ smem };
+
+	if constexpr (FORWARD) {
+
+		for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+
+			const unsigned q = part + m.S * w.row;
+
+			tile[(size_t)w.col * Q + w.row] = op.load(m.row(o, q) * P + w.col, m.z(o, q), m.y(o, q), w.col);
+		}
+
+		MRLANG_SYNC();
+		forward(tile, Q, W, l, turns, P, tid, nthreads);
+	}
+
+	for (unsigned e = tid; e < P; e += nthreads) {
+
+		cplx* const at = tile + (size_t)spot(l, e) * Q;
+		const unsigned x = period(P, e, m.along);
+		cplx v[W];
+
+		MRLANG_UNROLL
+		for (unsigned j = 0; j < W; j++) {
+
+			const unsigned q = part + m.S * j;
+
+			v[j] = FORWARD ? op.there(m.row(o, q) * P + x, at[j], m.z(o, q), m.y(o, q), x)
+				: cmulc(grid[m.row(o, j + W * part) * P + e], along[part * j]);
+		}
+
+		brief<(int)W, FORWARD ? -1 : 1>::run(v);
+
+		MRLANG_UNROLL
+		for (unsigned j = 0; j < W; j++) {
+
+			const unsigned q = part + m.S * j;
+
+			if (FORWARD)
+				grid[m.row(o, j + W * part) * P + e] = cmul(v[j], along[part * j]);
+			else
+				at[j] = op.back(m.row(o, q) * P + x, v[j], m.z(o, q), m.y(o, q), x);
+		}
+	}
+
+	if constexpr (!FORWARD) {
+
+		MRLANG_SYNC();
+		inverse(tile, Q, W, l, turns, P, tid, nthreads);
+		MRLANG_SYNC();
+
+		for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+
+			const unsigned q = part + m.S * w.row;
+
+			op.store(m.row(o, q) * P + w.col, tile[(size_t)w.col * Q + w.row], m.z(o, q), m.y(o, q), w.col);
+		}
+	}
+}
+
+/* Along the whole axis for CUBE_COLUMNS places of a row and S values of the cut one. */
+template <unsigned S, class Op>
+MRLANG_DEVICE void chain_turn(const Chain& m, const cplx* table, const Op& op, cplx* grid, cplx* smem,
+		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
+{
+	constexpr unsigned T = CUBE_COLUMNS, all = S * T;
+	const Light l = m.other;
+	const unsigned P = l.P, nx = m.P[2], x0 = bx * T, N = m.P[m.axis];
+	const Row Q = row_across(all);
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const Roots turns{ smem };
+
+	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
+
+		if (x0 + w.col >= nx)
+			continue;
+
+		cplx v[S];
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			v[r] = grid[m.row(w.row, part + m.W * r) * nx + x0 + w.col];
+
+		brief<(int)S, -1>::run(v);
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			tile[(size_t)w.row * Q + r * T + w.col] = v[r];
+	}
+
+	MRLANG_SYNC();
+	forward(tile, Q, all, l, turns, P, tid, nthreads);
+
+	for (Walk w(all, tid, nthreads); w.row < P; w.next()) {
+
+		const unsigned c = w.col % T;
+
+		if (x0 + c >= nx)
+			continue;
+
+		const unsigned o = period(P, w.row, m.centred), q = period(N, part + m.W * (w.col / T), m.centred);
+		const unsigned x = period(nx, x0 + c, m.along);
+		cplx& v = tile[(size_t)spot(l, w.row) * Q + w.col];
+
+		v = op.mid(m.row(o, q) * nx + x, v, m.z(o, q), m.y(o, q), x);
+	}
+
+	MRLANG_SYNC();
+	inverse(tile, Q, all, l, turns, P, tid, nthreads);
+	MRLANG_SYNC();
+
+	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
+
+		if (x0 + w.col >= nx)
+			continue;
+
+		cplx v[S];
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			v[r] = tile[(size_t)w.row * Q + r * T + w.col];
+
+		brief<(int)S, 1>::run(v);
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			grid[m.row(w.row, part + m.W * r) * nx + x0 + w.col] = v[r];
+	}
+}
+
+template <unsigned W, bool FORWARD, class Op>
+__global__ MRLANG_REGISTERS(Heavy) void chain_side_kernel(Chain m, const cplx* table, const cplx* along, Op op, cplx* grid)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	chain_side<W, FORWARD>(m, table, along, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+}
+
+template <unsigned S, class Op>
+__global__ MRLANG_REGISTERS(Heavy) void chain_turn_kernel(Chain m, const cplx* table, Op op, cplx* grid)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	chain_turn<S>(m, table, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+}
+
+/* W = 0 where the chain goes by its passes: slabs asked for (`Tune`), or no such cut. */
+inline Chain chain_of(const size_t* n, const Length* len, unsigned centred, unsigned along)
+{
+	Chain m = { { (unsigned)n[0], (unsigned)n[1], (unsigned)n[2] }, 0, 0, 1, centred, along, Light{ len[2] }, Light{ len[0] } };
+
+	if ((0 != tune().slabs) || !is_light(len[2]))
+		return m;
+
+	const auto cut = mrlang::planes::chain_cut_of(n[0], n[1], n[2], cube_most(), MRLANG_CUBE_LEAST);
+
+	if (!cut || !is_light(len[1 - cut.axis]))
+		return m;
+
+	m.other = Light{ len[1 - cut.axis] };
+	m.axis = cut.axis;
+	m.W = cut.W;
+	m.S = cut.S;
+	return m;
+}
+
+template <unsigned W, bool FORWARD, class Op>
+bool launch_chain_side(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	static const Room room = room_of(chain_side_kernel<W, FORWARD, Op>);
+	const size_t shared = shared_of(m.P[2], W);
+	const cplx *table = twiddles(m.P[2]), *along = twiddles(m.P[m.axis]);
+
+	if ((nullptr == table) || (nullptr == along)
+			|| (cudaSuccess != cudaFuncSetAttribute(chain_side_kernel<W, FORWARD, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
+		return false;
+
+	chain_side_kernel<W, FORWARD, Op><<<dim3(m.P[1 - m.axis], m.S), cube_threads(m.P[2] * W, room), shared, stream>>>(m, table, along, op, grid);
+	return true;
+}
+
+template <unsigned S, class Op>
+bool launch_chain_turn(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	static const Room room = room_of(chain_turn_kernel<S, Op>);
+	const unsigned P = m.P[1 - m.axis];
+	const size_t shared = shared_of(P, S * CUBE_COLUMNS);
+	const cplx* table = twiddles(P);
+
+	if ((nullptr == table)
+			|| (cudaSuccess != cudaFuncSetAttribute(chain_turn_kernel<S, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
+		return false;
+
+	chain_turn_kernel<S, Op><<<dim3((m.P[2] + CUBE_COLUMNS - 1) / CUBE_COLUMNS, m.W), cube_threads(P * S * CUBE_COLUMNS, room), shared, stream>>>(m, table, op, grid);
+	return true;
+}
+
+template <bool FORWARD, class Op>
+bool pass_chain_side(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	switch (m.W) {
+	case 8: return launch_chain_side<8, FORWARD>(m, op, grid, stream);
+	case 16: return launch_chain_side<16, FORWARD>(m, op, grid, stream);
+	case 24: return launch_chain_side<24, FORWARD>(m, op, grid, stream);
+	default: return false;
+	}
+}
+
+template <class Op>
+bool pass_chain_turn(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	switch (m.S) {
+	case 8: return launch_chain_turn<8>(m, op, grid, stream);
+	case 10: return launch_chain_turn<10>(m, op, grid, stream);
+	case 12: return launch_chain_turn<12>(m, op, grid, stream);
+	case 16: return launch_chain_turn<16>(m, op, grid, stream);
+	default: return false;
+	}
+}
+
+} // namespace mrlang_lines
+
+#endif
+#endif /* MRLANG_CHAIN_CUH */
