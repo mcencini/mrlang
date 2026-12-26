@@ -657,7 +657,7 @@ class Native:
         if any(learned):
             pairs = zip(self.scalars, learned, strict=True)
             given = _stacked([s for s, on in pairs if on])
-        values = _numbers(self.scalars)
+        values = _numbers(self.scalars, learned, given)
         plan = self._plan(unique, learned)
         needs = tuple(torch.is_grad_enabled() and t.requires_grad for t in self.inputs)
         spent = tuple(id(t) in self.spent and alone(t) for t in self.inputs)
@@ -714,6 +714,16 @@ class Turn(Native):
         its scalars."""
         outputs = [v.at if isinstance(v, Value) else self._in(v) for v in made]
         return self._plan(outputs, [False] * len(self.scalars)), _numbers(self.scalars)
+
+
+class Joined(Native):
+    """Collects all steps of a run as one list, and one node of PyTorch's graph."""
+
+    def _called(self, prior, v, step, dual: bool, near):
+        raise Interrupted
+
+    def materialize(self, v):
+        raise Interrupted
 
 
 def _shared(normal, like):
@@ -785,10 +795,13 @@ def _stacked(scalars) -> torch.Tensor:
     return torch.stack([s.reshape(()).double().to(device) for s in scalars])
 
 
-def _numbers(scalars) -> tuple[float, ...]:
-    """The values of numbers and scalar tensors: one transfer for all."""
-    tensors = [s.detach() for s in scalars if isinstance(s, torch.Tensor)]
-    read = iter(_stacked(tensors).tolist() if tensors else ())
+def _numbers(scalars, learned=(), given=None) -> tuple[float, ...]:
+    """The values of numbers and scalar tensors: one transfer for all.  Those that are
+    ``learned`` may be together in ``given`` already."""
+    asked = [s for s in scalars if isinstance(s, torch.Tensor)]
+    if given is None or len(asked) > sum(learned):
+        given = _stacked([s.detach() for s in asked]) if asked else None
+    read = iter(() if given is None else given.tolist())
     return tuple(
         next(read) if isinstance(s, torch.Tensor) else float(s) for s in scalars
     )

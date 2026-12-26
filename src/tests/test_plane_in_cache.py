@@ -49,6 +49,26 @@ def ran(op, x, tmp_path, ends=None, processors=2, define=()):
     return y, lib.card_ran_together() - before
 
 
+def test_a_kernel_says_when_the_driver_refuses_it(tmp_path):
+    """Its answer is 4 and the plain kernel runs: not an image of zeros."""
+    op, x = made_of("slices", None)
+    if _host_line_kernel(op, tmp_path) is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    (unit,) = tmp_path.glob("*.cu")
+    lib = card_on_host.lines(tmp_path, unit)
+    name, given = _host_line_kernel(op, tmp_path)
+    args = []
+    for w in map(resolved, given):
+        args += _memref(w) if torch.is_tensor(w) else [ctypes_int(w)]
+    product = getattr(lib, name.__name__)
+    y = torch.ones_like(x)
+    answers = []
+    for refuses in (0, 1, 0):
+        lib.card_refuses(refuses)
+        answers.append(product(*_memref(x), *args, *_memref(y)))
+    assert answers == [0, 4, 0]
+
+
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("kind", ["slices", "frames"])
 def test_zero_filled_slices(kind, storage, tmp_path):
@@ -100,12 +120,12 @@ def test_other_orders_of_a_matrix(kind, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
-@pytest.mark.parametrize("plane", [(16, 16), (32, 16), (24, 40)])
+@pytest.mark.parametrize("plane", [(16, 16), (32, 16), (24, 40), (44, 52)])
 def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     op, x = at_its_own_size(5, 3, *plane)
     p, parts = complexes(*x.shape, generator=None), torch.zeros(7, dtype=torch.float64)
     ends = Ends(p.data_ptr(), parts.data_ptr(), 0.5, p.numel(), len(parts), 0)
-    y, together = ran(op, x, tmp_path, ends, processors=3 if plane[1] > 16 else 2)
+    y, together = ran(op, x, tmp_path, ends, {16: 2, 40: 3, 52: 7}[plane[1]])
     assert together == 1 and ends.done == 1
     want = op(x) + 0.5 * p
     assert (y - want).norm() / want.norm() < 1e-5

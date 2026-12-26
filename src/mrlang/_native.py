@@ -621,7 +621,13 @@ class Layout(ctypes.Structure):
 
 def layout(shape: Sequence[int], joint: Sequence[int]) -> Layout | None:
     """How to walk a contiguous array of ``shape`` in groups of the entries
-    along the axes ``joint``; None when that takes more than two loops each."""
+    along the axes ``joint``; None when that takes more than two loops each.  Not to
+    be written into: it is made once."""
+    return _layout_of(tuple(shape), tuple(joint))
+
+
+@functools.lru_cache(256)
+def _layout_of(shape: tuple[int, ...], joint: tuple[int, ...]) -> Layout | None:
     joint = {a % len(shape) for a in joint}
     runs: list[list[int]] = []  # [joint or not, size, stride], innermost first
     stride = 1

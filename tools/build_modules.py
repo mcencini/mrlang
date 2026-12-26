@@ -69,6 +69,11 @@ HOST_ONLY = ("call", "design", "trains", "rules")
 # instruction level, and as pypulseqpp, only if its arithmetic is the same.  The
 # planner, which is in ``call``, is to choose the same everywhere too.
 EXACT = ("design", "trains", "call")
+# Machine code beside the portable one, for A100, A40 and the RTX 30 and 40 series:
+# there the driver has nothing to compile.  On any card without it a user's first call
+# waits for that: 46 s for regular EPI, 41 s for low rank, 63 s for gradients of an echo
+# train.  3 MB more in the wheel.
+READY = ["-gencode", "arch=compute_60,code=sm_80"]
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
 LINK = [
     "-shared",
@@ -140,7 +145,7 @@ def main() -> None:
                 obj = tmp.with_suffix(".o")
                 src = ROOT / "runtime" / "cuda" / f"{source}.cu"
                 host = ["-Xcompiler", "-fPIC", "-Xcompiler", "-fvisibility=hidden"]
-                arch = ["-gencode", "arch=compute_60,code=compute_60"]
+                arch = ["-gencode", "arch=compute_60,code=compute_60", *READY]
                 run([nvcc, "-O3", "-std=c++17", "-ccbin", cxx, *arch, *host, *defines, "-c", src, "-o", obj])  # fmt: skip # noqa: E501
                 run([cxx, obj, cudart, *LINK, "-lpthread", "-ldl", "-lrt", "-o", tmp])
                 obj.unlink()

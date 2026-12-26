@@ -15,6 +15,8 @@ One case and one way per process, chosen from outside:
     MRLANG_WISDOM=0                                    as mrlang chooses
     MRLANG_WISDOM=0 MRLANG_LINES=1 MRLANG_PLANES=0     line kernels, pass after pass
     MRLANG_WISDOM=0 MRLANG_LINES=1                     a plane in the cache
+    MRLANG_PLANES_NO_ROOM=1                            its maps read twice a coil
+    MRLANG_AGAIN=5000                                  so many products, all the same?
 """
 
 import os
@@ -153,6 +155,15 @@ def used():
     return (total - free) / 2**20
 
 
+def again(op, x, times):
+    """So many products in a row, each the same to the last bit: a block that read a
+    plane before its neighbours had written it would show, however rarely."""
+    want, wrong = op(x), torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(times):
+        wrong += (torch.view_as_real(op(x)) != torch.view_as_real(want)).any()
+    print(f"  {int(wrong)} of {times} products differ", flush=True)
+
+
 def main():
     kind, (items, P, coils, *rank) = sys.argv[1], map(int, sys.argv[2:])
     op, x, plain = problem(kind, items, P, coils, *rank)
@@ -173,6 +184,8 @@ def main():
         spent = time.perf_counter() - start
         best, turns = min(best, spent / turns), max(3, min(100, int(0.05 / spent) + 1))
     peak = (torch.cuda.max_memory_allocated() - held) / 2**20 - x.numel() * 8 / 2**20
+    if "MRLANG_AGAIN" in os.environ:
+        again(op, x, int(os.environ["MRLANG_AGAIN"]))
     way = "chosen" if "MRLANG_LINES" not in os.environ else "planes"
     way = "lines" if os.environ.get("MRLANG_PLANES") == "0" else way
     print(

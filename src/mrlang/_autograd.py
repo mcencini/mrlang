@@ -48,15 +48,15 @@ def recorded(*values) -> bool:
 
 
 class _Edge(torch.autograd.Function):
-    """Nothing, made from ``x``: an edge to where ``x`` comes from that does not hold
-    its values."""
+    """Nothing, made from ``each``: edges to where they come from that do not hold
+    their values."""
 
     @staticmethod
-    def forward(ctx, x):
-        return x.new_empty(())
+    def forward(ctx, *each):
+        return each[0].new_empty(())
 
     @staticmethod
-    def backward(ctx, g):
+    def backward(ctx, _):
         raise AssertionError("only _Refuse leads here")
 
 
@@ -90,12 +90,11 @@ class Once(torch.autograd.Function):
 
         @functools.wraps(forward)
         def first(ctx, *given):
-            with torch.enable_grad(), fwAD._set_fwd_grad_enabled(False):
-                ctx.edges = [
-                    _Edge.apply(t)
-                    for t in given
-                    if isinstance(t, torch.Tensor) and t.requires_grad
-                ]
+            asks = [t for t in given if isinstance(t, torch.Tensor) and t.requires_grad]
+            ctx.edges = ()
+            if asks:
+                with torch.enable_grad(), fwAD._set_fwd_grad_enabled(False):
+                    ctx.edges = (_Edge.apply(*asks),)
             return forward(ctx, *given)
 
         @functools.wraps(backward)
@@ -331,11 +330,16 @@ def live(op) -> bool:
     operator was built from a tensor that requires one."""
     if "_live" in op.__dict__ or "_written" in op.__dict__:
         return True
-    if "ready" in op._kept:  # asked before (_apply.apply)
+    kept = op._kept
+    if "ready" in kept or "still" in kept:  # asked before, here or by _apply.apply
         return False
     parts = getattr(op, "factors", None) or [t for _, t in getattr(op, "terms", ())]
     inner = op.__dict__.get("op")
-    return any(live(p) for p in parts) or (inner is not None and live(inner))
+    for p in parts if inner is None else (*parts, inner):
+        if live(p):
+            return True
+    kept["still"] = True
+    return False
 
 
 def remember(op, kind: str, parts: list):

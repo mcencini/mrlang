@@ -368,39 +368,6 @@ class Made(LinearOperator):
         return e.emit(f"mri.multiply {w} : {maps} as {self.type}")
 
 
-class OneByOne:
-    """The maps of a :class:`CoilKernels` for kernels that take one coil at a
-    time: each is made when it is asked for, in one buffer."""
-
-    def __init__(self, maps: CoilKernels, device: torch.device) -> None:
-        self.kernels = maps.kernels.to(device)
-        self.shape = (self.kernels.shape[0], *maps.spatial)
-        self.oversampling, self.scale = maps.oversampling, maps._scale_on(device)
-
-    def opened(self):
-        """For one application: gives the map of a coil, until the next is asked
-        for.  The work is queued in order, so the buffer may be used again."""
-        into = torch.empty(
-            self.shape[1:], dtype=torch.complex64, device=self.kernels.device
-        )
-        there = None
-
-        def take(coil: int) -> torch.Tensor:
-            nonlocal there
-            if coil != there:
-                kernels_to_maps(
-                    self.kernels[coil],
-                    self.shape[1:],
-                    into,
-                    self.oversampling,
-                    self.scale,
-                )
-                there = coil
-            return into
-
-        return take
-
-
 class KernelMaps:
     """The kernels of all the coils where an encoding is built from maps: it
     has the maps' shape and none of their values."""
@@ -462,7 +429,3 @@ def maps_of(C: Coils) -> torch.Tensor | KernelMaps:
     if isinstance(C, CoilKernels):
         return KernelMaps(C.kernels, C.spatial, C.oversampling, C.scale)
     return torch.view_as_complex(C.weights.float()) if C.pairs else C.weights
-
-
-def _is(op: LinearOperator) -> bool:
-    return isinstance(op, CoilKernels)

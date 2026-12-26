@@ -33,6 +33,8 @@ extern "C" {
 inline int card_processors = 2;
 inline int card_launch[3] = {}; // threads, bytes of shared memory, blocks
 inline int card_launches = 0;
+inline bool card_refused = false; // every launch, as a driver does with a file it cannot translate
+__attribute__((used, visibility("default"))) inline void card_refuses(int yes) { card_refused = yes != 0; }
 __attribute__((used, visibility("default"))) inline void card_is(int n) { card_processors = n; }
 __attribute__((used, visibility("default"))) inline int card_ran(int *what) {
   std::copy(card_launch, card_launch + 3, what);
@@ -96,14 +98,18 @@ template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *can, F)
   return can->maxThreadsPerBlock = 384, can->numRegs = 96, cudaSuccess;
 }
 
-// A grid of blocks in two dimensions, with shared memory of a size.
+// A grid of blocks in three dimensions, with shared memory of a size.
 template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaStream_t s, F kernel) {
-  card_launch[0] = width, card_launch[1] = int(shared), card_launch[2] = int(blocks.x * blocks.y * blocks.z);
+  if (card_refused)
+    return apart.store(true); // what cudaGetLastError answers next
+  card_launch[0] = width, card_launch[1] = int(shared);
+  card_launch[2] = int(blocks.x * blocks.y * blocks.z);
   ++card_launches;
   if (card_costs) card_time += card_costs(width, int(shared));
-  for (unsigned k = 0; k < blocks.y * blocks.z; ++k)
-    launch(dim3(blocks.x), width, 0, s, [&, k] {
-      blockIdx.y = k % blocks.y, blockIdx.z = k / blocks.y;
+  for (unsigned i = 0; i < blocks.y * blocks.z; ++i)
+    launch(dim3(blocks.x), width, 0, s, [&, i] {
+      blockIdx.y = i % blocks.y, blockIdx.z = i / blocks.y;
+      gridDim = blocks;
       kernel();
     });
 }
@@ -126,11 +132,10 @@ __attribute__((used, visibility("default"))) inline int card_ran_together() { re
 }
 template <class Kernel, class... Args>
 cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaStream_t, Args... given) {
+  if (card_refused)
+    return cudaErrorInvalidValue;
   std::vector<std::thread> at_once;
   ++card_together;
-#ifdef MRLANG_COUNTED
-  ++card_launches;
-#endif
   for (unsigned block = 0; block < blocks; ++block)
     at_once.emplace_back([=] {
       std::vector<char> own(room + 16);

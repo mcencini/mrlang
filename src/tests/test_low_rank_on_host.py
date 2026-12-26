@@ -44,6 +44,10 @@ def card(tmp_path_factory):
         ((3, 8, 70), (1, 2), None, dict(block=(4, 5), overlapping=True)),
         ((2, 2, 6, 6, 10), (2, 3, 4), (1,), dict(block=(3, 2, 5), overlapping=True)),
         ((9, 4, 8), (1, 2), None, dict(block=(2, 4), overlapping=True)),
+        # two stretches of rows, two of columns
+        ((4, 5, 70, 66), (1, 2, 3), None, dict(block=(2, 5, 8), overlapping=True)),
+        # the planes in several turns
+        ((2, 40, 6, 9), (1, 2, 3), None, dict(block=(3, 2, 4), overlapping=True)),
         ((4, 6, 12), (2,), (0,), dict(block=3, overlapping=True)),
         ((6, 4, 6), (1, 2), None, dict(block=2, overlapping=True)),  # grid by grid
         # sizes that the block does not divide
