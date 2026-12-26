@@ -124,6 +124,26 @@ def test_a_solver_for_each_grid(scan):
     assert min(float((both - v).norm() / v.norm()) for v in (one, other)) > 1e-3
 
 
+def test_a_solver_for_each_step(scan):
+    G, F, y, traj, _, x0 = scan
+    prior = mr.priors.Wavelet((-2, -1), 0.01)
+    few, more = (mr.Voxelwise(iters=k, last=0) for k in (2, 12))
+    fit = lambda first: F(  # noqa: E731
+        tools.coarse_to_fine(
+            *(G, y, traj, x0, _model, (2, 1)),
+            prior=prior,
+            precond=[first, few],
+            **SETTINGS,
+        )
+    )
+    one = fit(few)
+    # Two runs of the same fit are up to 3e-3 apart.
+    assert float((fit([few, few]) - one).norm() / y.norm()) < 6e-3
+    assert float((fit([few, more]) - one).norm() / y.norm()) > 6e-3
+    with pytest.raises(ValueError, match="3 preconditioners for 2 steps"):
+        fit([few] * 3)
+
+
 def test_what_it_cannot_do(scan):
     G, _, y, traj, _, x0 = scan
     with pytest.raises(ValueError, match="halved 4 times"):
