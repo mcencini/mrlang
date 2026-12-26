@@ -60,6 +60,18 @@ def r(*shape):
     return torch.zeros(shape, dtype=torch.float32)
 
 
+def symmetric_ramps() -> list[mr.LinearOperator]:
+    """Ramp resampling between symmetric readouts (``_ramp.mirrored``): onto an even
+    grid, off it, and its normal operator, with and without the phases of an even
+    support."""
+    ops = []
+    for how in (1, 3, 5, 7):
+        W, x, y = torch.ones(3, 2), torch.ones(2) + 0j, torch.ones(3) + 0j
+        M = mr.Mix(W, (2, 2), axis=1, mirrored=how)
+        ops += [M, mr.Diagonal(y, (2, 3)) @ M @ mr.Diagonal(x, (2, 2))]
+    return ops
+
+
 def echoes(half: int = HALF) -> list[mr.LinearOperator]:
     """``A^H A``, ``A`` and ``A^H`` of an echo train with a field map (``_Train``),
     one launch each: for a card alone."""
@@ -1042,7 +1054,9 @@ def main() -> None:
     forms = both_parities(catalog())
     for kind in kinds:
         # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
-        more = [(WAVELET_LINES, False)] if kind == "cpu" else both_parities(echoes())
+        more = [(WAVELET_LINES, False)]
+        if kind != "cpu":
+            more = both_parities(echoes() + symmetric_ramps())
         build("kernels", kind, forms + more, out, target)
 
 

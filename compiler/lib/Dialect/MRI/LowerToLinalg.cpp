@@ -554,6 +554,8 @@ Data emitMix(OpBuilder &b, Location loc, MixOp op, Data x, bool adjoint) {
           j->setAttr("mri.adjoint", nb.getUnitAttr());
         if (over)
           j->setAttr("mri.over", nb.getI64IntegerAttr(over));
+        if (op.getMirrored())
+          j->setAttr("mri.mirrored", nb.getI64IntegerAttr(op.getMirrored()));
         nb.create<linalg::YieldOp>(
             l, emitSum(nb, l, firstOrSum(nb, l, j, args[2], elem), term, elem));
       });

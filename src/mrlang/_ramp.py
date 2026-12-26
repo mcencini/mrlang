@@ -4,7 +4,8 @@
 (src/bartorch/tools/_correct/_epi.py) and ``RampResampling`` its operator
 (src/bartorch/linop/_ramp.py).  Different here: the matrix is real but for a
 phase per sample and per target, so it is kept and applied as a real one.  On the
-host that product is compiled, with the phases in it; on a card it is a library's.
+that product is compiled, with the phases in it (LowerMatrix.cpp), and a card takes half
+of it where the readouts are symmetric.  Small matrices are a library's product there.
 """
 
 from __future__ import annotations
@@ -29,7 +30,11 @@ LINES_AT_ONCE = 512
 #: with 2 MiB less at 12 coils of 240 lines of 480 samples.
 GATHERED = 128
 
-#: Entries of the matrix from which the real one is the faster, although parts
+#: Entries of the matrix from which a card runs the compiled product, by tiles in shared
+#: memory (`tiles` in LowerMatrix.cpp), and the readouts that fill its blocks.
+TILES_FROM, TILES_LINES = 40000, 32
+
+#: Without that kernel, entries from which the real one is the faster, although parts
 #: have to be taken apart and put together.  4 cores, 4000 readouts, real against
 #: complex: 272 x 136 3.2 and 2.2 ms, 992 x 496 21 and 30 ms.  A40, twelve coils
 #: at EPI sizes: 272 x 136 0.23 and 0.09 ms (13 and 9 MiB added), 620 x 310 2.1 and
@@ -95,6 +100,22 @@ def ramp_matrix(
         for k in (wanted, taken)
     )
     return W, left, right
+
+
+def mirrored(W: torch.Tensor) -> int:
+    """How the real matrix ``W`` is its own mirror image, as ``Mix`` takes it, or 0.
+    Readouts sampled symmetrically about the middle of k-space make it one,
+    whatever the gradient's shape: ``W(-k, -s) = W(k, s)`` for positions ``k`` and
+    ``s``.  An even grid reaches -1/2 and not 1/2, so its first place is alone."""
+    near = 1e-7 * float(W.abs().max())  # no more than float32 keeps
+    turned = W.flip(0, 1)
+    for rows, columns in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        if min(W.shape[0] - rows, W.shape[1] - columns) < 1:
+            continue
+        image = turned[: len(W) - rows, : W.shape[1] - columns]
+        if float((W[rows:, columns:] - image).abs().max()) <= near:
+            return 1 + 2 * rows + 4 * columns
+    return 0
 
 
 class RampResampling(LinearOperator):
@@ -185,6 +206,7 @@ class RampResampling(LinearOperator):
 
     def _set(self, shape, W, left, right) -> None:
         self._matrix, self._left, self._right = W, left, right
+        self._mirrored = mirrored(W)
         self.ishape, self.oshape = shape, (*shape[:-1], W.shape[0])
         self.adjoint = False
         self._complex = None
@@ -286,14 +308,20 @@ class RampResampling(LinearOperator):
 
     def _kernel(self, lines: torch.Tensor) -> LinearOperator | None:
         """The phases and the matrix as one compiled product for so many
-        readouts, where it is installed: on the host, whose compiled matrices
-        keep up with a library's (LowerMatrix.cpp)."""
-        if lines.device.type != "cpu" or lines.dtype != torch.complex64:
+        readouts, where it is installed."""
+        if lines.dtype != torch.complex64:
             return None
-        n = lines.shape[0]
+        n, how = lines.shape[0], 0
+        if lines.device.type != "cpu":
+            if self._matrix.numel() < TILES_FROM or n < TILES_LINES:
+                return None
+            how = self._mirrored
+            if self.adjoint:  # rows and columns change places
+                how = how & 1 | (how & 2) << 1 | (how & 4) >> 1
         if n not in self._compiled:
             M, before, after = self._parts(lines.device)
-            made = Mix(M.T.contiguous(), tuple(lines.shape), axis=1)
+            W = M.T.contiguous()
+            made = Mix(W, tuple(lines.shape), axis=1, mirrored=how)
             if before is not None:
                 made = Diagonal(after, made.oshape) @ made
                 made = made @ Diagonal(before.conj().resolve_conj(), made.ishape)

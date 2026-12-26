@@ -25,4 +25,15 @@ for c in mb1mm col32 lam3d; do
   run "$HERE" --case $c --beside "$LIB"
   run "$HERE" --case $c --beside "$LIB" --lines
 done
+# Ramps onto the grid: PyTorch's product before, a compiled one now.
+export PYTHONPATH=$HERE/src:$HERE/src/tests
+ramps() {
+  echo "{\"code\": \"$1\", \"asked\": \"ramps $2 ${*:3}\"}" >> "$OUT"
+  PYTHONPATH=$1/src:$1/src/tests flock ~/a40.lock timeout 90 python -u "$1/bench/epi_whole.py" --step ramps --case "$2" "${@:3}" >> "$OUT" 2>> "$HERE/out/err.txt"
+}
+for c in col32 lam3d; do
+  ramps "$HERE/old" $c
+  ramps "$HERE" $c --echoes new "$NEW/bench/trial"
+done
+python -u "$HERE/bench/card_matrices.py" --kernels "$NEW/bench/trial/ways" --lock ~/a40.lock --ways library,tiles,pairs2 --cases mirror-156,mirror-310,mirror-400,mirror-496 >> "$OUT" 2>> "$HERE/out/err.txt"
 echo "# done" >> "$OUT"

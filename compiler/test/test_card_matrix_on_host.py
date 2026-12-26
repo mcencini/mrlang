@@ -262,6 +262,41 @@ def test_every_way_gives_the_product(way, weights, adjoint, tmp_path):
     assert sum(launches) == (2 if way == "strips" and not adjoint else 1)
 
 
+@pytest.mark.parametrize("sums, terms", [(70, 38), (69, 37), (24, 131)])
+@pytest.mark.parametrize("how", [1, 3, 5, 7])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_a_matrix_that_is_its_mirror_image(sums, terms, how, adjoint, tmp_path):
+    """Half the products: the same for middles on a place and between two."""
+    from mrlang._linop import Diagonal, Mix
+    from mrlang._ramp import mirrored
+
+    g = torch.Generator().manual_seed(1)
+    lead, lines = 2, 67
+    rows, columns = how >> 1 & 1, how >> 2
+    W = torch.randn(sums, terms, dtype=torch.float32, generator=g)
+    part = W[rows:, columns:]
+    part[:] = (part + part.flip(0, 1)) / 2
+    assert mirrored(W) == how
+    over = torch.randn(terms, dtype=torch.complex64, generator=g)
+    M = Mix(W, (lead, lines, terms), axis=2, mirrored=how)
+    if adjoint:
+        A, given = M.H, [W]
+        x = torch.randn(lead, lines, sums, dtype=torch.complex64, generator=g)
+        want = x @ W.to(torch.complex64)
+    else:
+        A, given = M @ Diagonal(over, (lead, lines, terms)), [W, over]
+        x = torch.randn(lead, lines, terms, dtype=torch.complex64, generator=g)
+        want = (x * over) @ W.T.to(torch.complex64)
+    lib, name = compiled(A, "tiles=1", tmp_path)
+    y = torch.full_like(want, float("nan"))
+    call = getattr(lib, name)
+    call.restype = None
+    call(*(v for t in (x, *given, y) for v in descriptor(t)))
+    assert float((y - want).abs().max()) < 1e-4
+    launches = (ctypes.c_int * 8).in_dll(lib, "launches")
+    assert sum(launches) == 1
+
+
 @pytest.mark.parametrize("coils, most", [(6, 1), (3, 1), (6, 7)])
 @pytest.mark.parametrize("way", ["there and back", "there", "back"])
 def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
