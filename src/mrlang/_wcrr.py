@@ -536,8 +536,8 @@ class _Rolling(_Filters):
 class _Curved:
     """Where the potential of each filtered image is curved: all that a second
     derivative needs of the image, 32 bits for the 16 channels of a voxel.  Noted are
-    as many orientations as leave the memory its whole headroom, at 256^3 of 64 MiB
-    each: for those the image itself is not filtered again."""
+    as many orientations as fit half of what is to spare, at 256^3 of 64 MiB each and an
+    image: for those the image itself is not filtered again."""
 
     def __init__(self, job: _Job) -> None:
         self.job, self.known = job, False  # not before a pass over all images
@@ -548,7 +548,7 @@ class _Curved:
         if self.turns is None:
             shape = job.count, job.depth, *job.plane
             room = _memory.spare(job.device) - _PASSING if job.compiled else 0
-            count = min(max(room // (4 * math.prod(shape)), 0), len(job.tables))
+            count = min(max(room // (8 * math.prod(shape)), 0), len(job.tables))
             made = (torch.empty(shape, dtype=torch.int32, device=job.device) for _ in range(count))  # fmt: skip # noqa: E501
             self.turns = [*made]
         return self
@@ -948,7 +948,8 @@ class _Job:
         as ``by_planes``.  ``curved`` is for calls with the same ``x``."""
         beta, scales, depth = *given[:2], self.depth
         noted, known = (curved.ready().turns, curved.known) if curved else ([], False)
-        step = self._step(2)
+        alone = known and len(noted) == len(self.tables)  # without ``x``
+        step = self._step(1 if alone else 2)
         out = torch.empty_like(direction) if into is None else into[0]
         with torch.no_grad():
             for k in range(self.count):
@@ -957,9 +958,7 @@ class _Job:
                 at = 0
                 for start in range(0, depth, step):
                     stop = min(start + step, depth)
-                    part = None
-                    if not known or len(noted) < len(self.tables):
-                        part = self._enter(x[k], start, stop, self.scale)
+                    part = None if alone else self._enter(x[k], start, stop, self.scale)  # fmt: skip # noqa: E501
                     along = self._enter(direction[k], start, stop, 1.0)
                     g = roll.push(part, along, stop == depth)
                     if g.shape[1]:

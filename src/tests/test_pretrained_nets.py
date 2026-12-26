@@ -264,7 +264,7 @@ def test_a_solve_filters_its_image_once(device, noted, together, monkeypatch):
     monkeypatch.setattr(net, "planes", lambda *_: together)
     x = torch.cat([noise(net, (1, 2, 17, 7, 6), s) for s in (0.03, 0.07)])
     size = 4 * x[:, 0].numel()
-    room = _wcrr._PASSING + (0 if noted == 0 else noted * size + 1)
+    room = _wcrr._PASSING + (0 if noted == 0 else 2 * noted * size + 1)
     monkeypatch.setattr(_wcrr._memory, "spare", lambda device: room)
     counts, run = [], _wcrr._Filters._kernel
     monkeypatch.setattr(_wcrr._Filters, "_kernel", lambda self, i, *rest, **more: (counts.append(i), run(self, i, *rest, **more))[1])  # fmt: skip # noqa: E501
@@ -490,7 +490,7 @@ def test_few_planes_even_with_much_memory():
     assert net.planes(area) == 4 and net.planes(area, None, 1, True) == 23
     assert net.planes(area, None, 2, True) == 10
     assert net.planes(area, 100 << 20, 1, True) < 4
-    assert net.planes(432 * 496, None, 1, True) == net.planes(432 * 496) == 2
+    assert net.planes(432 * 496, None, 1, True) == 4 and net.planes(432 * 496) == 2
     # One orientation at a time leaves room for more than all of them do.
     assert net.planes(area, None, 4, True, 3) > net.planes(area, None, 4, True)
 
