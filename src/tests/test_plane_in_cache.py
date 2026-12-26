@@ -185,7 +185,8 @@ def test_places_along_the_readout(places, storage, tmp_path):
 
 @pytest.mark.parametrize("planes", [True, False])
 @pytest.mark.parametrize(
-    "kind", ["slices", "slices, basis", "volume", "readout", "forward", "wave"]
+    "kind",
+    ["slices", "slices, basis", "volume", "readout", "forward", "wave", "cine"],
 )
 def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
     """As in the library: every launch is in one of its parts, and in no other."""
@@ -196,9 +197,10 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
     else:
         shape = (16, 12, 8)
         C = mr.Coils(complexes(2, *shape, generator=g), shape)
-        F = mr.FFT(C.oshape, axes=(1, 2, 3)[: 3 - (kind == "readout")], centred=False)
-        w = torch.rand(*shape[:2], 1 if kind == "readout" else 8, generator=g)
-        K = _Lines(w, C.oshape) if kind == "readout" else mr.Diagonal(w, C.oshape)
+        axes = {"readout": (1, 2), "cine": (2,)}.get(kind, (1, 2, 3))
+        F = mr.FFT(C.oshape, axes=axes, centred=False)
+        w = torch.rand(*shape[:2], 8 if len(axes) == 3 else 1, generator=g)
+        K = mr.Diagonal(w, C.oshape) if len(axes) == 3 else _Lines(w, C.oshape)
         op, x = C.H @ F.H @ K @ F @ C, complexes(*shape, generator=g)
         if kind == "forward":  # its passes one after the other, no planes
             op = F @ C
@@ -206,7 +208,7 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
             psf = mr.wave_psf(24, shape[:2], 4.0, 18000.0, 8, 5.0, 0.1)
             op = mr.Wave(complexes(2, *shape, generator=g), 24, psf).N
     y, together = ran(op, x, tmp_path, processors=3, parts=True)
-    assert (together > 0) == (planes and kind not in ("volume", "forward", "wave"))
+    assert (together > 0) == (planes and kind.startswith(("slices", "readout")))
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
 

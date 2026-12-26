@@ -435,6 +435,11 @@ jobs:
   test-bare:
     needs: [wheel]
     if: ${{ !failure() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    name: test-bare (${{ matrix.part }})
     runs-on: ubuntu-24.04
     container: python:3.10-slim
     steps:
@@ -457,7 +462,8 @@ jobs:
           pip install "$(ls dist/mrlang-*.whl)[cuda]" dist/mrlang_cuda*.whl
           cd /tmp && python check_wheel.py
           pip install numpy pytest
-          cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider .
+          cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider \
+            $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
 
   # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
   # installed and tested on a Mac.

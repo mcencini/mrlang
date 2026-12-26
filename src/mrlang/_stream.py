@@ -78,6 +78,7 @@ class Settings:
     streams: int | None = None  # 1 or 2; None: 2 where transfers can overlap
     device: str | None = None  # where the arithmetic runs; None: where the input is
     copies: bool = False  # large arrays held twice where that is faster
+    lend: bool = True  # a solve may turn what it is given, and turn it back
 
 
 def _bytes(text: str | int | None) -> int | None:
@@ -105,6 +106,7 @@ def memory(
     streams: int | None = None,
     device: str | None = None,
     copies: bool | None = None,
+    lend: bool | None = None,
 ):
     """Manual control of what is otherwise planned automatically.
 
@@ -114,11 +116,13 @@ def memory(
     (default 0.2), on a card of what is free and what the program holds.
     ``slab``: entries of the split axis per slab.  ``streams``: 1 disables the
     overlap of transfers and arithmetic.
-    ``copies``: a solve may hold the coil maps a second time, in the order its
-    kernels read them, where the card has room for that eight times over.  On an
-    A40 with 8 coils an iteration of ``fista`` at 256^3 takes 13.7 ms and 1682 MiB
-    with it, 18.2 ms and 402 MiB without (the default); one of ``admm`` at 192^3
-    39.0 ms and 784 MiB, or 53.5 ms and 298 MiB.
+    ``lend``: a solve on a card may turn the coil maps and the data where they lie, for
+    its own time, and turn them back at its end, to the bit (the default, where no
+    monitor or function of yours is called in between and no other thread runs).  On an
+    A40 with 8 coils five iterations of ``fista`` at 256^3 take 70 ms for 86, both with
+    402 MiB.  False: for a program that reads them meanwhile.
+    ``copies``: a solve may hold the maps a second time instead, where the card has room
+    for that eight times over: 63 ms with 1682 MiB.
     ``device``: run the arithmetic there while inputs stay where they are
     (``"cuda"`` with k-space in host memory); results return to where the
     input is.
@@ -131,6 +135,7 @@ def memory(
         streams=streams if streams is not None else old.streams,
         device=device if device is not None else old.device,
         copies=old.copies if copies is None else bool(copies),
+        lend=old.lend if lend is None else bool(lend),
     )
     token = _SETTINGS.set(new)
     try:
@@ -455,6 +460,11 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
 def copies() -> bool:
     """Whether a solve may hold large arrays twice to be faster (``memory``)."""
     return _SETTINGS.get().copies
+
+
+def lends() -> bool:
+    """Whether a solve may turn its coil maps where they lie (``memory``)."""
+    return _SETTINGS.get().lend
 
 
 def available(device: torch.device) -> int:

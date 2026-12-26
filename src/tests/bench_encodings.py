@@ -58,7 +58,7 @@ parser.add_argument(
     default=0,
     help="time this many steps of regularized conjugate gradients instead of "
     "the operator alone, with their inner product in the operator's last "
-    "store under MRLANG_ENDS=1 MRLANG_LINES=1; ms are of one step",
+    "store where it can; ms are of one step",
 )
 parser.add_argument("--cpu", action="store_true", help="a dry run of this script")
 args = parser.parse_args()
@@ -194,7 +194,7 @@ if dev == "cuda":
     torch.cuda.synchronize()
 out = {"case": args.case, "n": n, "coils": coils}
 out["lines"] = os.environ.get("MRLANG_LINES", "default")
-out["solve"], out["ends"] = args.solve, os.environ.get("MRLANG_ENDS") == "1"
+out["solve"] = args.solve
 out["setup_s"] = round(time.perf_counter() - t0, 2)
 out["setup_MiB"] = round(card())
 times, peak = [], card()

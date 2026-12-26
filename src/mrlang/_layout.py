@@ -18,9 +18,11 @@ readout after the other for the same reason.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import math
 import os
+import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
@@ -28,6 +30,7 @@ import torch
 
 from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
 from ._field import Strained
+from ._infimal import Pair
 from ._linop import (
     FFT,
     Coils,
@@ -51,13 +54,16 @@ from ._shape import Reshape
 class Order:
     """The image's axes in another order, and the normal operator on it."""
 
-    def __init__(self, order: Sequence[int], normal: LinearOperator) -> None:
-        self.order, self.normal = tuple(order), normal
+    def __init__(self, order: Sequence[int], normal, lend: Lending | None = None):
+        self.order, self.normal, self.lend = tuple(order), normal, lend
         self._back = tuple(sorted(range(len(self.order)), key=self.order.__getitem__))
 
     def there(self, x: torch.Tensor | None) -> torch.Tensor | None:
         """``x``, whose last axes are those of the image, in the new order."""
-        return None if x is None else self._turn(x, self.order)
+        if x is None:
+            return None
+        lent = self.lend and self.lend.image(x, self.order)
+        return self._turn(x, self.order) if lent is None else lent
 
     def back(self, x: torch.Tensor) -> torch.Tensor:
         """An array of the solve as the caller has them."""
@@ -120,6 +126,142 @@ def by_squares(turned: Callable, x: torch.Tensor, stream) -> torch.Tensor | None
     return out if turned(*given) == 0 else None
 
 
+class Lent:
+    """Arrays of three axes, one behind the other in ``x`` on a card, turned where they
+    lie into ``order``: ``t`` is ``x`` meanwhile.  The memory of one is needed to turn
+    them, and none after."""
+
+    def __init__(self, turn: Callable, x: torch.Tensor, order, stream) -> None:
+        self.turn, self.x, self.stream = turn, x, stream
+        pair = x.dim() == 5  # both parts of a number, in half precision
+        items, *image = x.shape[:4]
+        shape = [image[a] for a in order]
+        here = [math.prod(image[a + 1 :]) for a in order]
+        there = [math.prod(shape[k + 1 :]) for k in range(3)]
+        table = ctypes.c_int64 * 4
+        self.how = table(1, *here), table(1, *there), table(1, *shape)
+        self.size = x.element_size() * (2 if pair else 1)
+        self.t = x.view(items, *shape, *([2] if pair else []))
+        self.turned = ctypes.c_int(0)  # written by ``turn`` itself
+
+    def go(self, back: bool) -> None:
+        one = self.x[0]
+        try:
+            spare = torch.empty_like(one)
+        except torch.OutOfMemoryError:
+            if not back:
+                return
+            # The caller's arrays come back whatever happened: by way of the host.
+            spare = torch.empty(one.shape, dtype=one.dtype, pin_memory=True)
+        given = self.x.data_ptr(), len(self.x), *self.how, self.size, int(back)
+        self.turn(*given, spare.data_ptr(), ctypes.byref(self.turned), self.stream)
+        if back and not spare.is_cuda:
+            torch.cuda.synchronize(one.device)
+
+
+class Lending:
+    """Lends a solve the coil maps and the data it was given: they are turned into the
+    order of its kernels where they lie, and back at its end, to the bit.  A second copy
+    of the maps is up to four times the memory of the whole solve.
+
+    Nobody may look at them meanwhile.  So only where no ``monitor`` is called, the
+    ``priors`` are those of the library, no other thread of the program runs that it
+    would wait for, and the card is idle before and after (``mr.memory(lend=False)``
+    for a program that knows of someone else)."""
+
+    def __init__(self, priors=(), data=(), monitor: Callable | None = None) -> None:
+        self.data = [t.detach() for t in data if t is not None]
+        self.priors, self.monitor = priors, monitor
+        self.lent: list[Lent] = []
+
+    def __enter__(self) -> Lending:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """What was lent, as it was."""
+        if not self.lent:
+            return
+        device = self.lent[0].x.device
+        torch.cuda.synchronize(device)
+        while self.lent:
+            if self.lent[-1].turned.value:
+                self.lent[-1].go(back=True)
+            self.lent.pop()
+        torch.cuda.synchronize(device)
+
+    def _allowed(self, maps: torch.Tensor) -> bool:
+        from ._solvers import _library_prior
+
+        if self.lent or self.monitor is not None or not _stream.lends():
+            return False
+        if not _whole(maps) or any(_overlap(maps, t) for t in self.data):
+            return False
+        if not all(map(_library_prior, self.priors)):
+            return False
+        me = threading.current_thread()
+        return not any(
+            t is not me and not t.daemon and not t.name.startswith("mrlang")
+            for t in threading.enumerate()
+        )
+
+    def maps(self, maps: torch.Tensor, order) -> torch.Tensor | None:
+        """Coil maps ``(coils, z, y, x)`` in ``order``, or None: not to be lent."""
+        lib = _runtime.solver_library("cuda")
+        if lib is None or not self._allowed(maps):
+            return None
+        torch.cuda.synchronize(maps.device)
+        return self._lend(lib.mrlang_cuda_turned_within, maps, order)
+
+    def _lend(self, turn, x, order) -> torch.Tensor | None:
+        with torch.cuda.device(x.device):
+            stream = torch.cuda.current_stream(x.device).cuda_stream
+            lent = Lent(turn, x, order, stream)
+            self.lent.append(lent)  # before anything is turned
+            lent.go(back=False)
+        if lent.turned.value:
+            return lent.t
+        self.lent.pop()
+        return None
+
+    def image(self, x: torch.Tensor, order) -> torch.Tensor | None:
+        """An image of the solve in ``order``; None where it has to be copied."""
+        x = x.detach()
+        for one in self.lent:
+            if one.x.data_ptr() == x.data_ptr() and one.x[0].shape == x.shape:
+                return one.t[0]
+        if not self.lent or not any(_same_place(x, t) for t in self.data):
+            return None
+        if any(_overlap(x, t) and not _same_place(x, t) for t in self.data):
+            return None
+        if not _whole(x):
+            return None
+        turn = _runtime.solver_library("cuda").mrlang_cuda_turned_within
+        made = self._lend(turn, x[None], order)
+        return None if made is None else made[0]
+
+
+def _whole(x: torch.Tensor) -> bool:
+    return x.is_cuda and x.is_contiguous() and not (x.is_conj() or x.is_neg())
+
+
+def _ends(x: torch.Tensor) -> tuple[int, int]:
+    one = x.element_size()
+    far = sum((n - 1) * s for n, s in zip(x.shape, x.stride(), strict=True))
+    return x.data_ptr(), x.data_ptr() + (far + 1) * one
+
+
+def _overlap(x: torch.Tensor, y: torch.Tensor) -> bool:
+    (a, b), (c, d) = _ends(x), _ends(y)
+    return x.device == y.device and a < d and c < b
+
+
+def _same_place(x: torch.Tensor, y: torch.Tensor) -> bool:
+    return x.data_ptr() == y.data_ptr() and x.shape == y.shape
+
+
 def moved(prior, order: Sequence[int]):
     """``prior`` on an image whose axes are in ``order``; None where it does
     not say how."""
@@ -145,17 +287,24 @@ def _inside(prior, rank: int) -> bool:
 
 
 def plan(
-    normal, priors, b: torch.Tensor, device, applications: int, trips: bool = False
+    normal,
+    priors,
+    b: torch.Tensor,
+    device,
+    applications: int,
+    trips: bool = False,
+    lend: Lending | None = None,
 ):
     """The order for a solve that applies ``normal`` so many times to images
     like ``b``, with the priors for it: ``(Order, priors)``, or None to leave
     everything where it is.  With ``trips`` nothing in the loop asks for a whole
-    image, so that products of one place can follow one another."""
+    image, so that products of one place can follow one another.  ``lend``: where the
+    maps and the data may be turned where they lie."""
     device = b.device if device is None else torch.device(device)
     if device != b.device or b.dtype != torch.complex64:
         return None
     if device.type == "cuda":
-        return _on_card(normal, priors, b, applications)
+        return _on_card(normal, priors, b, applications, lend)
     if device.type != "cpu":
         return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
@@ -176,7 +325,7 @@ def plan(
         return None
     for p in priors:  # finite differences and what works on the image itself
         G = p.transform(tuple(shape))
-        if G is not None and type(G) not in (Gradient, Strained):
+        if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
     # The maps in the new order are a second copy of them, read once a product;
     # or they stay as they are and a few places at a time are gathered, once
@@ -201,17 +350,20 @@ def plan(
     return Order(order, made), priors
 
 
-def _on_card(normal, priors, b: torch.Tensor, applications: int):
+def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     """``plan`` on a card: its kernel keeps a plane in the card's cache where the
     planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
-    order every product turns the maps, a few places at a time (columns.cuh); a copy
-    of them in this order, made once, is up to four times the memory for a quarter of
-    the time, so it has to be asked for (``mr.memory(copies=True)``), and is a small
-    part of the memory that may go for speed alone (``_cost.copied_on_card``)."""
-    asked = os.environ.get("MRLANG_TURNED")  # 0: never, 1: always, for comparisons
-    if asked == "0" or not (asked == "1" or _stream.copies()):
-        return None
-    if not isinstance(normal, LinearOperator):
+    order every product turns the maps, a few places at a time (columns.cuh).  So a
+    solve turns them once: where they lie, if nobody looks (``Lending``); or into a
+    copy, which is up to four times the memory and has to be asked for
+    (``mr.memory(copies=True)``)."""
+    asked = os.environ.get(
+        "MRLANG_TURNED"
+    )  # 0: never, 1: always a copy, 2: always lent
+    copies = asked == "1" or (asked is None and _stream.copies())
+    lent = lend is not None and asked in (None, "2")
+    lent = lent and (asked == "2" or _cost.lent_on_card(applications))
+    if not (copies or lent) or not isinstance(normal, LinearOperator):
         return None
     if normal.ishape != tuple(b.shape):
         return None
@@ -220,6 +372,8 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
         return None
     if found.corner is not None or found.maps.device != b.device:
         return None
+    if all(_runtime.transforms(n) for n in b.shape[1:]) and _flat(normal, (0,)):
+        return None  # the planes that lie one behind the other already will do
     if not all(_runtime.transforms(n) for n in found.image[1:]):
         return None
     priors = [moved(p, found.order) for p in priors]
@@ -227,17 +381,30 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
         return None
     for p in priors:
         G = p.transform(found.image)
-        if G is not None and type(G) not in (Gradient, Strained):
+        if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
     copy = found.maps.numel() * found.maps.element_size()
     spare = _stream.spare(b.device)
-    if not _cost.copied_on_card(applications, copy, b.numel(), spare):
+    if copies and _cost.copied_on_card(applications, copy, b.numel(), spare):
+        made, lend = found.normal(), None
+    elif lent:
+        kernels = found.around(torch.empty_like(found.maps[:, :1]), found.between)
+        if not _runtime.line_kernel(kernels, b.device):
+            return None  # before anything is turned
+        C = normal._factors()[-1]
+        maps = lend.maps(C.weights, found.order)
+        if maps is None:
+            return None
+        made = found.around(maps, found.between)
+        made._in_lines = True
+    else:
         return None
-    made = found.normal()
     if not _runtime.line_kernel(made, b.device):
+        if lend is not None:
+            lend.close()
         return None
     made._whole = True  # what it holds is a few planes
-    return Order(found.order, made), priors
+    return Order(found.order, made, lend), priors
 
 
 def _constrained(normal: LinearOperator):
@@ -379,6 +546,10 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     C, w = normal._factors()[-1], found.between
     if not _cost.columned(C.oshape[0], C.ishape, card):
         return None
+    if card and not lead:  # alike along the first axis as well: planes as they lie
+        flat = outermost(normal, device)
+        if flat is not None and flat._whole:  # 40 x 256 x 256, A40: 1.8 ms for 6.1
+            return flat
     if card and not all(_runtime.transforms(n) for n in C.ishape[lead : lead + 2]):
         return None
     if card and lead and C.ishape[0] > 8:  # MRLANG_COLUMNS_MOST
@@ -589,6 +760,82 @@ def _same(weights: torch.Tensor, axis: int) -> bool:
     return bool((weights == first).all())
 
 
+def series(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator of flat images -- the frames of a cine, which share their
+    maps, or slices with maps of their own -- whose patterns are alike along the
+    readout, without its transform there and back, which undo each other
+    (runtime/cuda/lines/series.cuh): one pass over the image, and no coil's image is
+    an array.  Of a pattern, one number a line is kept.  None where it is not one, or
+    that kernel is missing."""
+    card = device.type == "cuda"
+    if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
+        return None
+    factors = normal._factors()
+    C = factors[-1]
+    if len(factors) < 5 or type(C) is not Coils or len(C.ishape) != 3:
+        return None
+    if any(getattr(_plain(f)[0], "_live", None) is not None for f in factors):
+        return None
+    if any(type(_plain(f)[0]) is _Lines for f in factors):  # this very form
+        return None
+    found = planes(factors, lambda f: _alike(f, 2))
+    if found is None or found[0] != 2 or len(found[2].axes) != 2:
+        return None
+    _, _, F, _, between = found
+    images, lines, _ = C.ishape
+    if not card and not _cost.columned(C.oshape[0], C.ishape):
+        return None  # images a core's cache holds: 30 x 192^2, 8 coils 12.7 ms for 11.3
+    if card and not _runtime.transforms(lines):
+        return None
+    w = _along_lines(between, (images, lines))
+    if w is None:
+        return None
+    w = torch.fft.ifftshift(w, dim=-1) if F.centered else w
+    G = FFT(C.oshape, axes=(2,), centred=False)
+    made = C.H @ G.H @ _Lines(w[..., None].contiguous(), C.oshape) @ G @ C
+    if not _runtime.line_kernel(made, device):
+        return None
+    made._in_lines = made._whole = True  # no coil's image, so nothing for slabs
+    return made
+
+
+def _along_lines(between, shape) -> torch.Tensor | None:
+    """The product of patterns that are alike along the readout, one number a
+    line; None where it is not real."""
+    w = 1.0
+    for f in between:
+        g, adjoint = _plain(f)
+        v = as_given(g)
+        v = v.reshape(*_volume(v.shape))[..., 0].expand(shape)
+        w = w * (v.conj() if adjoint else v)
+    if w.is_complex():
+        if bool((w.imag != 0).any()):
+            return None
+        w = w.real
+    return w.float()
+
+
+def apart(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator whose pattern is alike along an axis, without the transform
+    along it: the first of `columns`, `series` and `outermost` that takes it.  Moves
+    of whole axes around it, such as a series' axes of size one, stay around."""
+    factors = normal._factors()
+    n = 0
+    while len(factors) - 2 * n > 2 and all(
+        type(f) is Reshape for f in (factors[n], factors[-1 - n])
+    ):
+        n += 1
+    inner = _product(factors[n:-n]) if n else normal
+    if inner.ishape != inner.oshape:
+        return None
+    made = columns(inner, device) or series(inner, device) or outermost(inner, device)
+    if made is None or not n:
+        return made
+    whole = _product([*factors[:n], made, *factors[-n:]])
+    whole._in_lines, whole._whole = made._in_lines, made._whole
+    return whole
+
+
 def _volume(space) -> tuple[int, ...]:
     """Sizes over the volume: an axis in front may not be given at all."""
     return (1,) * (3 - len(space)) + tuple(space)
@@ -612,11 +859,38 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     ``Flat``; None where it is not one.  The transform may be zero-filled along
     the other axes, and leave out the first: a stack of stars.  The rule is
     VolumeIntoPlanes in NormalRules.cpp.  ``axes``: those of the volume that
-    will do, the first of them first."""
+    will do, the first of them first.  Kept with the operator until a weight is
+    written into, as every solve asks several times."""
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
         return found if found.order[0] - found.lead in axes else None
-    factors = normal._factors()
+    factors, key = normal._factors(), ("flat", *axes)
+    seen = _written(factors)
+    kept = None if seen is None else normal._kept.get(key)
+    if kept is None or kept[0] != seen:
+        kept = seen, _flattened(factors, axes)
+        if seen is not None:
+            normal._kept[key] = kept
+    return copy.copy(kept[1])  # who has it adds arrays of its own
+
+
+def _written(factors) -> tuple | None:
+    """How often each of the weights has been written into; None where nobody counts."""
+    out = []
+    for f in factors:
+        g, _ = _plain(f)
+        if getattr(g, "_refilled", False):
+            return None
+        spread = g.__dict__.get("_spread")  # which nobody needs in full here
+        w = g.__dict__.get("weights", getattr(spread, "compact", None))
+        if isinstance(w, torch.Tensor):
+            if w.is_inference():
+                return None
+            out.append(w._version)
+    return tuple(out)
+
+
+def _flattened(factors, axes: Sequence[int]):
     C = factors[-1]
     kernels = type(C) is _coils.CoilKernels
     if len(factors) < 5 or not (kernels or type(C) is Coils):
@@ -635,7 +909,8 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     # Read along one axis at a time: the first that will do is taken.
     for axis in axes:
         found = planes(factors, lambda f, axis=axis: _alike(f, axis))
-        if found is not None and found[0] == axis:
+        # Flat images alike along their own readout are for `series`.
+        if found and found[0] == axis and (axis == 0 or len(found[2].axes) == 3):
             break
     else:
         return None

@@ -335,7 +335,8 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
         return None
     if _native.library(b, device) is None or (auto and _precond.held(normal, b)):
         return None
-    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
+    given = x0[0] if isinstance(x0, list) else x0  # in a list: ours to use up
+    if any(bool(v.imag.any()) for v in (b, given) if v is not None):
         return None
     N = halved(normal, device)
     if N is None:
@@ -346,7 +347,11 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
     ):
         return None
     pairs = Pairs(b.real)
-    start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
+    start = None
+    if given is not None:
+        start = [pairs.join(given.real).view(N.ishape)]
+        if isinstance(x0, list):
+            x0.clear()
 
     def image(x):
         return _complex_of(pairs, x, b)
@@ -646,10 +651,11 @@ def fista(
     # x, z, the gradient and the prox's temporary
     like = parts.like if parts else one
     vectors = 4 + _stream.to_come(like, normal)
-    with _stream.reserve(like, vectors), torch.no_grad():
+    lending = _layout.Lending([prior], [b, x0], monitor)
+    with _stream.reserve(like, vectors), torch.no_grad(), lending as lend:
         laid = None
         if parts is None:
-            laid = _layout.plan(normal, [prior], one, None, times)
+            laid = _layout.plan(normal, [prior], one, None, times, lend=lend)
         if laid is None:
             same = normal
             if parts is None and not (recording and _reaches(normal, b, [prior])):
@@ -1091,12 +1097,11 @@ def admm(
     - ``rho``: one value, or one per iteration (the last is repeated).  Any gives
       the same solution, after very different numbers of iterations: often ten
       times as many for one that is thirty times too large.  Without one the
-      thresholds of the priors are made a fifth of the image's size, for one more
-      product with ``A.N``: over total variation, wavelets and low rank, weights
-      a hundredfold apart and four encodings this took 16 to 60 % more iterations than
-      the best value.  Of several priors each behind finite differences has its own,
-      and those on the image share theirs.  It is 0.5, as in BART, for priors without a
-      threshold.
+      thresholds of the priors are made a seventh of the image's size, and for low rank
+      a tenth.  That size is found by five steps of conjugate gradients, and without
+      ``x0`` the solve starts from their image.  Of several priors each behind finite
+      differences has its own, and those on the image share theirs.  It is 0.5, as in
+      BART, for priors without a threshold.
     - ``alpha``: over-relaxation; 1 is plain ADMM.
     - ``abstol``, ``reltol``: stop when the primal and the dual residual are
       both below their tolerance.  Both zero: never.
@@ -1169,8 +1174,12 @@ def admm(
     recording = torch.is_grad_enabled() and _reaches(normal, b, priors)
     device = _stream._device(b.device if device is None else torch.device(device))
     if rho is None:
-        rho, priors = _fit(_fitted(normal, b), b, priors, device)
+        rho, priors, start = _fit(_fitted(normal, b), b, priors, device)
         rhos = [rho]
+        plain = iters and not any(hasattr(p, "convolved") for p in priors)
+        if x0 is None and start and plain:
+            x0 = start  # of nobody else: the image takes its place
+        start = None
     balance = _Balance(
         abstol, reltol, dynamic_rho, dynamic_tau, relative_norm, mu, tau_max
     )
@@ -1199,7 +1208,7 @@ def admm(
         given |= dict(alpha=alpha, abstol=abstol, reltol=reltol, mu=mu)
         given |= dict(dynamic_rho=dynamic_rho, dynamic_tau=dynamic_tau)
         given |= dict(relative_norm=relative_norm, tau_max=tau_max, hogwild=hogwild)
-        given |= dict(x0=_to(x0, device), monitor=monitor, precond=given_precond)
+        given |= dict(x0=_to(_own(x0), device), monitor=monitor, precond=given_precond)
         return admm(normal, b.to(device), priors, **given).to(b.device)
 
     if not (recording or balance.wanted or monitor):
@@ -1208,7 +1217,10 @@ def admm(
         one, start, count = b, x0, 1
         if stack is not None:
             one, count = stack[0], len(stack)
-            start = None if x0 is None else x0.expand(b.shape).reshape(stack.shape)
+            if isinstance(x0, list):
+                start = [x0.pop().reshape(stack.shape)]
+            elif x0 is not None:
+                start = x0.expand(b.shape).reshape(stack.shape)
         parts = None
         if not precond:
             times = count * iters * solve["iters"]
@@ -1277,6 +1289,8 @@ def admm(
     if balance.wanted:  # G^H z and G^H u; and G x, in the shared memory
         vectors += 2 + max(0, max(linear, default=0) / unit - 3)
     vectors += _stream.to_come(b, normal)
+    if isinstance(x0, list) and b.device == device:
+        vectors -= 1  # x is there already
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None
@@ -1326,9 +1340,16 @@ def _in_steps(normal, b, x0, priors, iters: int, monitor, how: dict) -> torch.Te
     if not iters:
         return torch.zeros_like(b) if x0 is None else x0.clone()
     block = ADMMBlock(priors, **how)
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() and _reaches(normal, b, priors):
         return FixedPoint(block, iters, 0.0)(normal, b, x0)
     if monitor is None:
+        turns = iters * how["cg_iters"]
+        given = how["precond"] is not None  # made for the axes as they are
+        laid = None if given else _layout.plan(normal, priors, b, None, turns, True)
+        if laid is not None:
+            order, priors = laid
+            turned = Unrolled(ADMMBlock(priors, **how), iters)
+            return order.back(turned(order.normal, order.there(b), order.there(x0)))
         return Unrolled(block, iters)(normal, b, x0)
     state = block.start(normal, b, x0)
     for i in range(iters):
@@ -1365,20 +1386,25 @@ def _run_admm(
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
     if precond is None and not apart and places is None and not paired:
-        laid = _layout.plan(normal, priors, b, device, iters * inner["iters"])
-        if laid is not None:
-            order, moved = laid
-            there = [p.transform(tuple(b.shape[a] for a in order.order)) for p in moved]
-            x, u, rho = _run_admm(
-                *(order.normal, order.there(b), moved, there, rhos, order.there(x0)),
-                *(balance, hogwild, order.watch(monitor)),
-                **{"iters": iters, "inner": inner, "alpha": alpha},
-                **{"image_only": image_only, "device": device},
-            )
-            if not image_only:
-                pairs = zip(u, G, there, strict=True)
-                u = [order.back_split(v, g, h) for v, g, h in pairs]
-            return order.back(x), u, rho
+        products = iters * inner["iters"]
+        own = isinstance(x0, list)  # its only holder, who lets go of it here
+        with _layout.Lending(priors, [b, None if own else x0], monitor) as lend:
+            laid = _layout.plan(normal, priors, b, device, products, lend=lend)
+            if laid is not None:
+                order, moved = laid
+                image = tuple(b.shape[a] for a in order.order)
+                there = [p.transform(image) for p in moved]
+                start = [order.there(x0.pop())] if own else order.there(x0)
+                x, u, rho = _run_admm(
+                    *(order.normal, order.there(b), moved, there, rhos, start),
+                    *(balance, hogwild, order.watch(monitor)),
+                    **{"iters": iters, "inner": inner, "alpha": alpha},
+                    **{"image_only": image_only, "device": device},
+                )
+                if not image_only:
+                    pairs = zip(u, G, there, strict=True)
+                    u = [order.back_split(v, g, h) for v, g, h in pairs]
+                return order.back(x), u, rho
         if rounds:
             normal = _layout.rounded(normal, priors, device)
     run = _native.admm
@@ -1386,7 +1412,7 @@ def _run_admm(
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)
     if not native or _native.library(b, device) is None:
-        run, more, b, x0 = _admm, {}, b.to(device), _to(x0, device)
+        run, more, b, x0 = _admm, {}, b.to(device), _to(_own(x0), device)
     x, u, rho = run(
         normal,
         b,
@@ -1408,23 +1434,30 @@ def _run_admm(
 
 
 #: Of the image's size, the thresholds of the priors at the ``rho`` of ``_fitting_rho``.
-THRESHOLD = 0.2
+THRESHOLD = 0.14
+
+
+def _own(x0):
+    """A start, out of the list that hands over one that nobody else holds."""
+    return x0.pop() if isinstance(x0, list) else x0
 
 
 def _fit(normal, b, priors, device):
     """ADMM's ``rho`` where nobody gives one, and the ``priors``, of which those behind
     finite differences come with others: ``s G`` with a weight that is ``s`` times
     smaller is the same prior, with a ``rho`` that is ``s^2`` times larger.  So every
-    prior has nearly the one that fits it; those on the image share theirs."""
-    found = _rhos(normal, b, priors, device)
+    prior has nearly the one that fits it; those on the image share theirs.  Last, in a
+    list, the image that was made to find it, if one was: a start for the solve."""
+    found, start = _rhos(normal, b, priors, device)
     several = sum(r is not None for r in found) > 1
     free = [several and hasattr(p, "_rescaled") for p in priors]
     fixed = [r for r, f in zip(found, free, strict=True) if not f]
     rho = _mean(fixed if any(r is not None for r in fixed) else found)
-    return rho, [
+    priors = [
         p._rescaled(math.sqrt(r / rho)) if f and r is not None else p
         for p, r, f in zip(priors, found, free, strict=True)
     ]
+    return rho, priors, start
 
 
 def _mean(rhos) -> float:
@@ -1434,12 +1467,13 @@ def _mean(rhos) -> float:
 
 def _fitting_rho(normal, b, priors, device) -> float:
     """One ``rho`` for all ``priors``."""
-    return _mean(_rhos(normal, b, priors, device))
+    return _mean(_rhos(normal, b, priors, device)[0])
 
 
 @torch.no_grad()
-def _rhos(normal, b, priors, device) -> list[float | None]:
-    """The ``rho`` that fits each prior, or None.  With twice the image and twice the
+def _rhos(normal, b, priors, device) -> tuple[list[float | None], list]:
+    """The ``rho`` that fits each prior, or None, and in a list the image it was found
+    with.  With twice the image and twice the
     weight the iterations are the same ones, and so it follows their ratio.  The size
     is that after five conjugate-gradient steps: with a basis and data off the grid
     the first one is ten times too small.  It is taken there where there is something:
@@ -1450,12 +1484,12 @@ def _rhos(normal, b, priors, device) -> list[float | None]:
     found = [getattr(p, "_strength", lambda _: None)(shape) for p in priors]
     made: list[float | None] = [None] * len(priors)
     if not any(found):
-        return made
+        return made, []
     b = b.detach()
     v = cg(normal, b, iters=5, device=device)
     most = v.abs().max()
     if not most > 0:
-        return made
+        return made, []
     square = (v / most).abs().square_()
     for i, (strength, prior) in enumerate(zip(found, priors, strict=True)):
         if not strength:
@@ -1465,7 +1499,7 @@ def _rhos(normal, b, priors, device) -> list[float | None]:
         image = float(most) * float(sizes.mean())
         if image > 0:
             made[i] = strength / (THRESHOLD * image)
-    return made
+    return made, [v]
 
 
 def _inner(cg_iters: int | None, cg_tol: float | None, cg_drop: float, precond):

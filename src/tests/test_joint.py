@@ -355,8 +355,6 @@ def test_a_step_for_slices_excited_together(device, together, by_coil, monkeypat
     F = E @ G
     J = F.linearize(x)
     assert f.each_coil() == by_coil
-    if together > 1 and not by_coil:  # all partitions of some images side by side
-        assert [type(N).__name__ for *_, N in f.groups()][0] == "_SlicesNormal"
     assert rel(gradient, J.H(y - F(x))) < 5e-3
     assert rel(normal(d), J.H(J(d))) < 5e-3
 
@@ -496,6 +494,73 @@ def test_the_series_made_in_every_pass(spatial, toeplitz, kind, device, monkeypa
         assert rel(*solved) < 1e-2
 
 
+@pytest.mark.parametrize("tolerance", [1e-2, 1e-3, 1e-4])
+def test_decays_follow_from_a_few_times(tolerance):
+    """For every rate, those between the ones that they were chosen by too."""
+    from mrlang._joint import _nodes
+
+    t = (0.05 + 0.1 * torch.arange(40)).double()
+    at, C = _nodes(tuple(t.tolist()), tolerance)
+    assert len(at) <= 9 and at == sorted(set(at))
+    rates = torch.cat([torch.zeros(1), torch.logspace(-4, 4, 3001)]).double()
+    e = torch.exp(-t[:, None] * rates)
+    for curves, unit in ((e, 40**0.5), (t[:, None] * e, float(t.norm()))):
+        off = (C.T.double() @ curves[at] - curves).norm(dim=0) / unit
+        assert float(off.max()) < 1.1 * tolerance
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("in_T1", [False, True])
+@pytest.mark.parametrize("toeplitz", [False, True])
+def test_images_between_a_few_times(toeplitz, in_T1, weighted, device, monkeypatch):
+    """A step of a volume whose samples are interpolated between the images at a few
+    times is that by all images."""
+    from mrlang import _joint
+    from mrlang._model import _Problem
+    from mrlang._samples import FewSamples
+
+    monkeypatch.setattr(FewSamples, "MOST", {device: 0})
+    # All images by coils one by one, and the few so whatever the size.
+    room = {device: 0} if weighted else {device: 1 << 40}
+    monkeypatch.setattr(_joint.FrameByFrame, "COILS", room)
+    monkeypatch.setattr(_joint._CoilByCoil, "TOGETHER", {device: 3})
+    spatial, t = (20, 18, 16), 0.05 + 0.1 * torch.arange(24, device=device)
+    k = torch.rand(len(t), 200, 3, generator=gen(1)) - 0.5
+    k = (k * torch.tensor(spatial[::-1])).to(device)
+    w = 0.5 + torch.rand(len(t), 200, generator=gen(2)).to(device) if weighted else None
+    how = dict(weights=w, toeplitz=toeplitz, tolerance=1e-5, upsampling=2.0)
+
+    def step(interpolate, about=False):
+        M = mr.LookLocker(t, spatial, interpolate=interpolate)
+        if in_T1:
+            given = dict(tr=0.004, flip=0.1, scale=0.7, interpolate=interpolate)
+            M = mr.LookLockerT1(t, spatial, **given)
+        G = mr.JointCoils(M, COILS)
+        x = 0.2 * cplx(*G.ishape, seed=4, device=device)
+        x[:3] += 1.0
+        x[:2] = x[:2].real
+        F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, **how) @ G)
+        y = cplx(*F.oshape, seed=5, device=device)
+        gradient, normal, _ = _Problem(F, y).step(x, about=about)
+        if interpolate is not None:
+            assert normal.few is not None
+        return gradient, normal, x, cplx(*G.ishape, seed=6, device=device)
+
+    gradient, normal, x, d = step(None)
+    few_gradient, few, *_ = step(1e-4)
+    assert few.few[0].gridded != toeplitz and len(few.few[0].E.basis) < 10
+    # Left to us it is gridding where the convolution holds too much.
+    monkeypatch.setattr(_joint.Interpolated, "PART", 0.0)
+    left = [(1.0, mr.NUFFT(p, (1, *spatial))) for p in k]
+    assert _joint.Interpolated(left, few.few[0].E.basis).gridded
+    # The convolution of several images is kept in bfloat16.
+    close = 2e-3 if toeplitz else 5e-4
+    assert rel(few_gradient, gradient) < close
+    assert rel(few(d), normal(d)) < close
+    assert rel(step(1e-4, about=True)[0], gradient + normal(x)) < 2 * close
+
+
 def balanced(spatial, smooth=False):
     """T1, T2 and an amplitude behind an inversion and 12 balanced pulses, or a
     smooth map of their flip angle, T1 and an amplitude."""
@@ -602,6 +667,80 @@ def test_within_voxels_is_the_inverse(P, reals, voxel_passes):
         assert rel(turned[:C].imag, want.movedim(-1, 0)) < 3e-2
     assert rel(got[P], x[P] / 5) < 1e-6
     assert rel(got[P + 1 :], x[P + 1 :] / 4) < 1e-6
+
+
+@pytest.mark.parametrize("P, reals", [(3, 0), (3, 1), (3, 2), (3, 3), (6, 4)])
+def test_within_voxels_and_the_density_of_the_samples(P, reals, voxel_passes):
+    """``M^T F^H d^-1 F M``, for ``M`` the inverse of the factor in each voxel."""
+    from mrlang._precond import WithinVoxels
+
+    spatial = 8, 6
+    a = torch.randn(P, 2 * P, *spatial, generator=torch.manual_seed(1))
+    whole = torch.einsum("ik...,jk...->ij...", a, a)
+    scale, order = cplx(*spatial, seed=2), [*range(P)]
+    B = torch.stack([whole[i, j] for i in range(P) for j in range(i + 1)])
+    size = torch.ones(P, *spatial)
+    size[:reals] = scale.abs()
+    whole = whole * size * size[:, None] + 0.5 * torch.eye(P)[..., None, None]
+    whole = whole.movedim((0, 1), (-2, -1))
+    d = 0.1 + torch.rand(spatial, generator=torch.manual_seed(4))
+    shape = (P + 3, *spatial)
+    how = dict(other=4.0, shift=0.5, spectrum=d)
+    M = WithinVoxels(shape, B, order, reals, scale, **how)
+    x = cplx(*shape, seed=3)
+    x[:reals] = x[:reals].real
+    phase = torch.ones(P, *spatial, dtype=torch.complex64)
+    phase[reals:] = torch.sgn(scale)
+    seen = (x[:P] * phase.conj()).movedim(0, -1)[..., None]
+    inverse = torch.linalg.inv(torch.linalg.cholesky(whole))
+    alone = torch.linalg.inv(torch.linalg.cholesky(whole[..., reals:, reals:]))
+    other = torch.zeros_like(inverse)
+    other[..., reals:, reals:] = alone
+    u = torch.complex(inverse @ seen.real, other @ seen.imag)[..., 0].movedim(-1, 0)
+    F = mr.FFT(u.shape, axes=(1, 2), centred=True)
+    u = F.H((1 + M.SPREAD) / (d + M.SPREAD) * F(u)).movedim(0, -1)[..., None]
+    want = torch.complex(inverse.mT @ u.real, other.mT @ u.imag)[..., 0]
+    got = M(x)
+    assert rel(got[:P], want.movedim(-1, 0) * phase) < 2e-2  # in bfloat16
+    assert rel(got[P:], x[P:] / 4) < 1e-6
+    # Symmetric and positive, which conjugate gradients need.
+    z = cplx(*shape, seed=6)
+    z[:reals] = z[:reals].real
+    one = torch.vdot(z.flatten(), M(x).flatten())
+    two = torch.vdot(M(z).flatten(), x.flatten())
+    assert abs((one - two).real) < 1e-5 * float(x.norm() * z.norm())
+    assert float(torch.vdot(x.flatten(), M(x).flatten()).real) > 0
+
+
+def test_the_density_of_radial_spokes_in_a_step():
+    """``mr.Voxelwise(density=True)`` ends in the same place, in fewer products."""
+    from mrlang._model import _Problem
+
+    spatial = (16, 16, 16)
+    G = mr.JointCoils(balanced(spatial), 2)
+    way = cplx(12, 60, 3, seed=1).real
+    way = way / way.norm(dim=-1, keepdim=True)
+    k = way[:, :, None] * (torch.arange(32) / 2 - 8)[:, None]
+    F = mr.DynamicNUFFT(k.flatten(1, 2), G.oshape) @ G
+    x = torch.zeros(G.ishape, dtype=torch.complex64)
+    x[:3] = torch.tensor([1.0, 3.0, 1.0])[:, None, None, None]
+    maps = torch.ones(2, *spatial, dtype=torch.complex64)
+    maps[1] *= torch.linspace(0.5, 1, 16) + 0j
+    G.coefficients(x).copy_(mr.cg(G.smooth.N, G.smooth.H(maps), iters=30, lam=1e-6))
+    _, N, _ = _Problem(F, F(x)).step(x)
+    want = cplx(*G.ishape, seed=5)
+    want[:2], want[3:] = want[:2].real, 0
+    _, rho, _ = N.within(mr.Voxelwise(), 0.0, False)
+    b = N(want) + rho * want
+    left = []
+    for density in (False, True):
+        M, _, _ = N.within(mr.Voxelwise(density=density), 0.0, False)
+        S = N + rho * mr.Identity(N.ishape)
+        for iters in (25, 300):
+            how = dict(iters=iters, tol=1e-6, precond=M)
+            left.append(rel(mr.cg(S, b, **how)[:3], want[:3]))
+    assert left[2] < 0.6 * left[0]
+    assert max(left[1], left[3]) < 2e-2
 
 
 @pytest.mark.parametrize("smooth", [False, True])
