@@ -1253,6 +1253,66 @@ def test_a_step_on_normalized_parts_stays_in_cpp(device, held, axes, inner):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+@pytest.mark.parametrize("which", ["box", "ball", "ball of channels", "of parts"])
+def test_bounds_stay_in_cpp(device, solver, which):
+    P = mr.priors
+    b = cplx(5, 40, 72, seed=4).to(device)
+    b[0, :3] = 0
+    N = mr.Diagonal(cplx(5, 40, 72, seed=5).real.abs().to(device) + 0.5)
+    prior = {
+        "box": lambda: P.Box(-0.3, torch.tensor(0.5)),
+        "ball": lambda: P.Ball(0.7),
+        "ball of channels": lambda: P.Ball(1.5, joint_axes=0),
+        "of parts": lambda: P.Parts((2, P.Ball(0.4, 0)), (3, P.Box(0.0, 0.2))),
+    }[which]()
+
+    class InPython(P.Prior):
+        prox = staticmethod(prior.prox)
+
+    assert "stays in C++" in _native.describe(N, [prior], b)
+    how = {"step": 0.5} if solver == "fista" else {"rho": 0.3}
+    got = getattr(mr, solver)(N, b, prior, iters=7, **how)
+    want = getattr(mr, solver)(N, b, InPython(), iters=7, **how)
+    assert rel(got, want) < 1e-6 and rel(got, b) > 0.1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("which", ["apart", "nested", "one image", "a function"])
+def test_different_operators_side_by_side(device, which):
+    """Each reads and writes its part of the image, in C++; a function of one's own
+    among them is given its part, too."""
+    size = 24, 20
+    maps = cplx(3, *size, seed=1).to(device)
+    masks = [(cplx(*size, seed=9 + t).real > -0.3).to(device) for t in range(4)]
+    A = [mr.Sense(maps, mask=m) for m in masks]
+    D = mr.Diagonal(cplx(*size, seed=5).to(device))
+    E, D = [a.N for a in A], D.N
+    twice = mr.TorchOp(lambda v: 2 * v, size, size, adjoint=lambda v: 2 * v)
+    series = mr.block_diag([E[0], 0.5 * E[1], D, mr.Identity(size), E[2] + 0.1 * D])
+    whole = mr.Identity(series.ishape)
+    N = {
+        "apart": lambda: series,
+        "nested": lambda: mr.block_diag([series, 2.0 * series + 0.5 * whole]),
+        "one image": lambda: mr.stack(A).N,
+        "a function": lambda: mr.block_diag([E[2], 0.5 * twice, E[3]]),
+    }[which]()
+    b = cplx(*N.ishape, seed=6).to(device)
+    called = "calls Python" in _native.describe(N, [], b)
+    assert called == (which == "a function")
+    got = mr.cg(N, b, lam=0.3, iters=12, tol=0.0)
+    r = b.clone()
+    x, p = torch.zeros_like(b), r
+    for _ in range(12):
+        q = N(p) + 0.3 * p
+        a = r.abs().square().sum() / (p.conj() * q).sum()
+        x, new = x + a * p, r - a * q
+        p = new + new.abs().square().sum() / r.abs().square().sum() * p
+        r = new
+    assert rel(got, x) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("start", ["everywhere", "a corner"])
 def test_the_largest_eigenvalue_of_a_singular_operator(device, start, monkeypatch):
     """Samples that were not measured are no part of it: a projection has the

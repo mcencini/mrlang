@@ -14,6 +14,7 @@ import contextvars
 import ctypes
 import dataclasses
 import functools
+import itertools
 import math
 import os
 from collections.abc import Callable, Sequence
@@ -92,6 +93,7 @@ class Step(ctypes.Structure):
         ("shape", ctypes.POINTER(ctypes.c_int64)),
         ("rank", ctypes.c_int64),
         ("gather", ctypes.POINTER(Gather)),
+        ("begin", ctypes.c_int64 * 2),
     ]
 
 
@@ -305,6 +307,24 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
     return moves
 
 
+def _pieces_of(op: _Block) -> list[tuple[int, int]] | None:
+    """The first entries of what each term reads and writes; None where these do not
+    lie one after the other, or nothing is written."""
+    ends = []
+    of = (op.iaxis, op.ishape, "ishape"), (op.oaxis, op.oshape, "oshape")
+    for axis, shape, name in of:
+        if axis is None:
+            ends.append([0] * len(op.terms))
+            continue
+        if math.prod(shape[: range(len(shape))[axis]]) != 1:
+            return None
+        sizes = [math.prod(getattr(term, name)) for _, term in op.terms]
+        ends.append(list(itertools.accumulate(sizes, initial=0))[:-1])
+    if op.oaxis is not None and any(isinstance(t, Zero) for _, t in op.terms):
+        return None
+    return list(zip(*ends, strict=True))
+
+
 class Program:
     """``op``, an operator or a function of a tensor, as steps between the
     arrays of ``pool``: the solver's own, and the intermediate ones, which are
@@ -323,6 +343,7 @@ class Program:
         self._kept: list = [op]  # what the steps point into
         single = pool.dtype == torch.complex64 and self.device.type == "cpu"
         self._tune = host_settings() if single else None  # of the line kernels
+        self._pieces: set[int] = set()  # steps on parts of arrays
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
@@ -334,9 +355,12 @@ class Program:
     # --- building ---------------------------------------------------------------
 
     def _add(self, op: LinearOperator, x: int, y: int) -> None:
-        if isinstance(op, _Block) and op.iaxis is None and op.oaxis is None:
-            self._sum(op, x, y)
-            return
+        if isinstance(op, _Block):
+            sums = op.iaxis is None and op.oaxis is None
+            found = [(0, 0)] * len(op.terms) if sums else _pieces_of(op)
+            if found is not None:
+                self._blocks(op, found, x, y)
+                return
         if hasattr(op, "_as_steps") and self.pool.dtype == torch.complex64:
             self._closed = True
             op._as_steps(self, x, y)  # it knows its own
@@ -379,36 +403,51 @@ class Program:
         else:
             self._kernel(step, x, y)
 
-    def _sum(self, op: _Block, x: int, y: int) -> None:
-        first = True
-        for factor, term in op.terms:
+    def _blocks(self, op: _Block, found, x: int, y: int) -> None:
+        """The terms, each from and to its part of the arrays: ``found`` has the
+        first entries of these."""
+        first = True  # of those that add up
+        for (factor, term), at in zip(op.terms, found, strict=True):
+            first = first or op.oaxis is not None
             if isinstance(term, Zero):
                 continue
-            if not isinstance(factor, float):
-                # A complex factor: as the operator it makes with its term.
-                self._host(
-                    lambda v, a=factor, t=term: _apply._run(t, v) * a,
-                    x,
-                    to := y if first else self.pool.temporary(op.oshape),
-                    "a complex factor",
-                    term,
-                )
-                factor = 1.0
-            elif isinstance(term, Identity):
-                self._combine(SCALE if first else ADD, factor, x, y, op.oshape)
-                first = False
-                continue
-            else:
-                to = y if first else self.pool.temporary(op.oshape)
-                self._add(term, x, to)
-            if not first:
-                self._combine(ADD, factor, to, y, op.oshape)
-                self.pool.free.append(to)
-            elif factor != 1.0:
-                self._combine(SCALE, factor, y, y, op.oshape)
+            begun = len(self.steps)
+            self._term(op, factor, term, x, y, first)
             first = False
+            if op.iaxis is None and op.oaxis is None:
+                continue
+            for i, step in enumerate(self.steps[begun:], begun):
+                self._pieces.add(i)
+                for end, b in enumerate((step.input, step.output)):
+                    if b in (x, y):
+                        size = self.pool.dtype.itemsize
+                        step.begin[end] += at[b == y] * size
         if first:
             self._combine(SCALE, 0.0, x, y, op.oshape)
+
+    def _term(self, op, factor, term, x: int, y: int, first: bool) -> None:
+        shape = term.oshape
+        if not isinstance(factor, float):
+            # A complex factor: as the operator it makes with its term.
+            self._host(
+                lambda v, a=factor, t=term: _apply._run(t, v) * a,
+                x,
+                to := y if first else self.pool.temporary(shape),
+                "a complex factor",
+                term,
+            )
+            factor = 1.0
+        elif isinstance(term, Identity):
+            self._combine(SCALE if first else ADD, factor, x, y, shape)
+            return
+        else:
+            to = y if first else self.pool.temporary(shape)
+            self._add(term, x, to)
+        if not first:
+            self._combine(ADD, factor, to, y, shape)
+            self.pool.free.append(to)
+        elif factor != 1.0:
+            self._combine(SCALE, factor, y, y, shape)
 
     def _spare(self, first: int) -> None:
         """Arrays between two kernels that need not be there: a kernel writes over an
@@ -430,13 +469,14 @@ class Program:
             return True
 
         for i, s in enumerate(steps):
-            if s.kind != KERNEL or not s.tune:
+            if s.kind != KERNEL or not s.tune or i in self._pieces:
                 continue
             can = _call.able(s.fn, s.args, s.count, s.tune)
             to = steps[i + 1] if i + 1 < len(steps) else None
             if (
                 can & _call.ADDS
                 and to is not None
+                and i + 1 not in self._pieces
                 and (to.kind, to.factor, to.input) == (ADD, 1.0, s.output)
                 and s.output in between
                 and dead(s.output, i + 1)
@@ -579,6 +619,9 @@ class Program:
         calls, direct, pool = self.calls, self.direct, self.pool
         ends = self.ends if len(self.steps) == 1 else None
 
+        size = pool.dtype.itemsize
+        begins = {i: [b // size for b in self.steps[i].begin] for i in calls}
+
         # Not a method: a callback that refers to its owner is a cycle, and the
         # arrays of the solve would wait for Python's garbage collector.
         def host(_context, step: int, x: int, y: int) -> int:
@@ -586,7 +629,12 @@ class Program:
                 run, shapes = calls[step]
                 given, to = pool.at(x), pool.at(y)
                 if shapes is not None:
-                    given, to = given.view(shapes[0]), to.view(shapes[1])
+                    given, to = (
+                        a.view(-1)[at : at + math.prod(s)].view(s)
+                        for a, at, s in zip(
+                            (given, to), begins[step], shapes, strict=True
+                        )
+                    )
                 give = (to,) if step in direct else ()
                 with lines_ends(ends):
                     out = run(given, *give)
@@ -695,6 +743,7 @@ class Prox(ctypes.Structure):
         ("levels", ctypes.c_void_p),
         ("derivative", ctypes.c_void_p),
         ("ahead", ctypes.c_int64),
+        ("high", ctypes.c_double),
     ]
 
 
@@ -710,7 +759,9 @@ class Prox(ctypes.Structure):
     PROX_LIST,
     PROX_AVERAGE,
     PROX_NORMALIZED,
-) = range(11)
+    PROX_BALL,
+    PROX_BOX,
+) = range(13)
 
 
 def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
@@ -782,6 +833,13 @@ class ProxStep:
             c.kind = PROX_CLAMP
         elif kind is P.RealAbove:
             c.kind, c.weight = PROX_ABOVE, prior.minimum
+            return
+        elif kind is P.Box and _number(prior.low) and _number(prior.high):
+            c.kind, c.weight, c.high = PROX_BOX, float(prior.low), float(prior.high)
+            return
+        elif kind is P.Ball and _number(prior.radius) and float(prior.radius) > 0:
+            self._soft(PROX_BALL, prior.joint_axes)
+            c.weight = float(prior.radius)
             return
         elif found := pieces(prior, self.shape):
             self._list(found, pool, turns, skip, coefficients)

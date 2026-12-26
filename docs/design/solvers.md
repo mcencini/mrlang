@@ -489,6 +489,29 @@ takes no longer than a copy. The gradients by the learned numbers change by 1e-5
 2e-4, those by the data by 8e-4: at an entry whose magnitude is just at the threshold the
 derivative jumps.
 
+### What still comes back to Python
+
+`mr.solver_plan` says for a solve what in its loop is Python code. One CPU core, 32 x 32,
+4 coils, us a step:
+
+| | in Python | in C++ |
+|---|---|---|
+| FISTA, wavelets of normalized images | 183 | 30 |
+| ADMM, infimal convolution | 1160 to 1960 | 126 |
+| conjugate gradients, 20 images with a mask each | 390 | 200 |
+| the same, 50 images | 1150 | 550 |
+| the same, 20 images of 128 x 128, 8 coils | 9.9 ms | 7.8 ms |
+
+A series whose images have different operators is one list of steps, each of which reads
+and writes from its place on (`Step::begin`), where the parts lie one behind the other in
+memory. Left as they are, because a call costs little beside what it starts:
+
+- functions, networks and steps of one's own, and bounds that are tensors;
+- gridding without its Toeplitz form, samples at single positions, swapped axes;
+- the smooth coil maps of a joint fit: a third of a fit at 32 x 32, a tenth at 192 x 192,
+  most of which is their arithmetic;
+- the outer steps of a joint fit with `mr.Voxelwise`: about a twentieth at 32 x 32.
+
 ### What a step does beside its products
 
 Traced on an A40 (23f5f443), Cartesian lines, 8 coils, ms an iteration:

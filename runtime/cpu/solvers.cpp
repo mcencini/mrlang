@@ -755,8 +755,8 @@ struct Cpu : Passes<Cpu> {
     strided(l, [&](int64_t at, int64_t count, auto stride) { f(at, count, stride, l); });
   }
 
-  /// z = the shrunk z, in place.
-  void shrink(void *z_, double t, const Layout &l) {
+  /// z = the shrunk z, in place, or what that takes away: z within a ball.
+  void shrink(void *z_, double t, const Layout &l, bool ball = false) {
     auto *z = static_cast<cx *>(z_);
     const real tf = static_cast<real>(t);
     walk(l, true, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
@@ -767,10 +767,11 @@ struct Cpu : Passes<Cpu> {
           m[i] += square<real>(z[at + o + i * stride]);
       });
       kept(m, tf, count);
+      const real whole = ball ? 0 : 1, sign = ball ? 1 : -1;
       joint(l, [&](int64_t o) {
 #pragma omp simd
         for (int64_t i = 0; i < count; ++i)
-          z[at + o + i * stride] = (1 - m[i]) * z[at + o + i * stride];
+          z[at + o + i * stride] = (whole + sign * m[i]) * z[at + o + i * stride];
       });
     });
   }

@@ -153,14 +153,15 @@ __global__ void k_scale(cx *z, const double *norms, Layout l, bool over) {
 }
 
 /// c = t / max(|w|, t): shrinking w by t leaves (1 - c) w.
-__global__ void k_shrink(cx *z, real t, Layout l) {
+/// `ball`: c w, what that takes away.
+__global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
     real m = 0;
     JOINT(o, l) m += square<real>(z[at + o]);
     const real c = t / fmax(sqrt(m), t);
-    JOINT(o, l) z[at + o] = (1 - c) * z[at + o];
+    JOINT(o, l) z[at + o] = (ball ? c : 1 - c) * z[at + o];
   }
 }
 
@@ -456,8 +457,9 @@ struct Cuda : Passes<Cuda> {
         z, norms, l, over);
   }
 
-  void shrink(void *z, double t, const Layout &l) {
-    k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l);
+  void shrink(void *z, double t, const Layout &l, bool ball = false) {
+    k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l,
+                                                                ball);
   }
   void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
     k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
