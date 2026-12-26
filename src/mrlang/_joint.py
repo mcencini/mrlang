@@ -24,6 +24,7 @@ from collections.abc import Sequence
 
 import torch
 
+from . import _stream
 from ._algebra import _Block, hstack
 from ._apply import _run
 from ._between import Between
@@ -839,10 +840,13 @@ class Interpolated:
     ``sum_k C[k, t]`` times image ``k``.  Each of these is transformed once a coil and
     read at the samples of all images, which add up what each gives them.
 
-    A convolution in their place (``toeplitz=True``) is only taken where it was asked
-    for: it holds a function for every pair of images on the doubled grid, and rounds
-    it.  T1 fit at 192^3 on an A40: a product 270 ms for 434, but the whole fit no
-    quicker, 7191 MiB for 3504 and T1 of 1.6 s off by 1.1 % for 0.4."""
+    A convolution in their place holds a function for every pair of images on the
+    doubled grid, and rounds it.  T1 fit at 192^3 on an A40: a product 270 ms for 434,
+    but the whole fit no quicker, 7191 MiB for 3504 and T1 of 1.6 s off by 1.1 % for
+    0.4.  So unless it was asked for, it is taken where those functions are at most
+    `PART` of the memory that is free: on the smaller grids that a fit begins on."""
+
+    PART = 1 / 16
 
     def __init__(self, terms, C: torch.Tensor) -> None:
         self.scale, A = terms[0]
@@ -852,7 +856,12 @@ class Interpolated:
             weights = torch.stack([A.weights for _, A in terms])
             weights = weights * math.prod(A.spatial) ** 0.5  # they hold the scale
         how = dict(tolerance=A.tolerance, upsampling=A.upsampling)
-        how["toeplitz"] = A.asked != "auto" and A.asked
+        how["toeplitz"] = A.asked
+        if A.asked == "auto":
+            pairs = len(C) * (len(C) + 1) // 2
+            held = 2 * pairs * 2 ** len(A.spatial) * math.prod(A.spatial)
+            if held > self.PART * _stream.available(traj.device):
+                how["toeplitz"] = False
         shape, C = (1, len(C), *A.spatial), C.to(traj.device)
         self.E = NUFFT(traj, shape, weights=weights, basis=C, **how)
         #: Whether ``E^H E`` goes to the samples and back.

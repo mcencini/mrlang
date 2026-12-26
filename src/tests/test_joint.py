@@ -550,7 +550,8 @@ def test_images_between_a_few_times(toeplitz, in_T1, weighted, device, monkeypat
     gradient, normal, x, d = step(None)
     few_gradient, few, *_ = step(1e-4)
     assert few.few[0].gridded != toeplitz and len(few.few[0].E.basis) < 10
-    # Left to us it is gridding, as the convolution holds so much.
+    # Left to us it is gridding where the convolution holds too much.
+    monkeypatch.setattr(_joint.Interpolated, "PART", 0.0)
     left = [(1.0, mr.NUFFT(p, (1, *spatial))) for p in k]
     assert _joint.Interpolated(left, few.few[0].E.basis).gridded
     # The convolution of several images is kept in bfloat16.
