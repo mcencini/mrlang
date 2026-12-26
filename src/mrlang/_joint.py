@@ -15,7 +15,6 @@ images as hold them, the ``pages`` (one, mostly)::
 from __future__ import annotations
 
 import copy
-import ctypes
 import functools
 import math
 import operator
@@ -32,7 +31,7 @@ from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
 from ._precond import Voxelwise, WithinVoxels, _Within
-from ._samples import Factors, FewSamples, Seen
+from ._samples import Factors, FewSamples, FewSamplesNormal
 from ._torchop import TorchOp
 
 
@@ -651,6 +650,11 @@ class FrameByFrame:
             count = max(1, min(count, len(self.terms)))
             self._groups = []
             for t in range(0, len(self.terms), count):
+                if self.few is not None:
+                    n = min(count, len(self.terms) - t)
+                    N = FewSamplesNormal(self.few, coils, t, n)
+                    self._groups.append((t, n, 1.0, N))
+                    continue
                 terms = self.terms[t : t + count]
                 a, N = terms[0][0], None
                 if len(terms) > 1 and all(b == a for b, _ in terms):
@@ -745,7 +749,7 @@ class FrameByFrame:
     def _served(self, s: torch.Tensor | None, w) -> bool:
         """Whether there are kernels for the signals ``s`` and their derivative."""
         like = self.y.new_empty((1, *self.shape[1:]))
-        return self.few is not None or Between(s, w, like).served()
+        return Between(s, w, like).served()
 
     def step(self, x: torch.Tensor, about: bool = False):
         """``J^H E^H (y - E F(x))`` and ``J^H E^H E J``, or None where the
@@ -795,20 +799,15 @@ class FrameByFrame:
                 z[normal.maps :] = S
             return z
 
-        if self.few is not None:
-            z = images_of()
-            d = z.new_empty((len(self.terms), self.G.coils, self.few.samples))
-            self.few.encode(normal.seen_all(), z, d, True, False)
-            y = self.y.transpose(0, 1).reshape(d.shape)
-            d.mul_(-self.few.tables["energy"][:, None])
-            d.addcmul_(self.few.weights[:, None].conj(), y)
-            self.few.encode(normal.seen_all(), d, out, False, True)
-            return normal.after(out, None), normal
         if normal.fused is not None:
             out -= normal.fused(images_of())
             for t, (a, A) in enumerate(self.terms):
                 r = A.H(self.y[:, t].contiguous()).mul_(a)
                 normal.pass_(t, 1, 1.0, True, r, out)
+            return normal.after(out, None), normal
+        if normal.few is not None:
+            y = self.y.transpose(0, 1)
+            normal.few.misfit(images_of(), y, out)
             return normal.after(out, None), normal
         for t, count, scale, N in self.groups():
             apart = isinstance(N, list)
@@ -819,20 +818,17 @@ class FrameByFrame:
                 shape = (count, len(S)) if apart else (len(S), count)
                 images = p.new_empty((*shape, *S.shape[1:]))
                 normal.pass_(t, count, 1.0, False, z, images, apart)
+            if self.few is not None:
+                y = self.y[:, t : t + count].transpose(0, 1)
+                N.misfit(images, y, images)
+                normal.pass_(t, count, 1.0, True, images, out)
+                continue
             r = normal.encoded(N, images).mul_(-scale)
             each = r if apart else r.unbind(1)
             for i, (a, A) in enumerate(self.terms[t : t + count]):
                 each[i].add_(A.H(self.y[:, t + i].contiguous()), alpha=a)
             normal.pass_(t, count, 1.0, True, r, out, apart)
         return normal.after(out, None), normal
-
-
-def _series_at(s, w, t: int) -> tuple[tuple, int]:
-    """Where the images ``s``, from ``t`` on, and their derivative are, and of
-    what kind."""
-    if s is None:
-        return (None, ctypes.addressof(w.of(t))), Factors.REAL
-    return (s.data_ptr(), w[t:].data_ptr()), not w.is_complex()
 
 
 class Interpolated:
@@ -979,23 +975,20 @@ class _FramedNormal(LinearOperator):
         self.between = Between(self.s, self.w, self.S)
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
-        self.few, self.density = step.few, step.density
+        self.density = step.density
         self.spectrum = step.spectrum
-        known = s is None or self.few
+        known = s is None or step.few
         self.fused = None if known else step.fused(self.w, self.s, self.S)
-        self.groups = [] if self.few or self.fused else step.groups()
+        self.few = None
+        if step.few and self.S.device.type == "cpu":
+            coils = len(self.S)
+            self.few = FewSamplesNormal(step.few, coils, between=self.between)
+        self.groups = [] if self.fused or self.few else step.groups()
         self.ishape = self.oshape = step.shape
 
     @property
     def H(self) -> LinearOperator:
         return self
-
-    def seen_all(self) -> Seen:
-        """All images, as the kernels for few samples take them."""
-        at, real = _series_at(self.s, self.w, 0)
-        voxels = self.S[0].numel()
-        numbers = 1.0, self.maps, len(self.S), self.images, voxels, real, 0
-        return Seen(self.S.data_ptr(), *at, *numbers)
 
     def pass_(self, t, count, factor: float, gather: bool, x, y, apart=False) -> None:
         """From ``x`` to ``y``: the unknowns to the images of all coils, ``(coils,
@@ -1036,12 +1029,9 @@ class _FramedNormal(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         z = self.before(x, None)
-        if self.few is not None:
-            out = torch.zeros_like(z)
-            self.few.normal(self.seen_all(), z, out)
-            return self.after(out, None)
-        if self.fused is not None:
-            return self.after(self.fused(z), None)
+        whole = self.fused or self.few
+        if whole is not None:
+            return self.after(whole(z), None)
         coils, spatial, out = self.S.shape[0], self.S.shape[1:], torch.zeros_like(z)
         for t, count, scale, N in self.groups:
             u = torch.empty((coils, count, *spatial), dtype=x.dtype, device=x.device)
@@ -1069,8 +1059,8 @@ class _FramedNormal(LinearOperator):
             program._add(self.fused, z, g)
         else:
             program.clear(z, g, self.wide)
-        if self.few is not None:
-            self.few.add_normal(program, self.seen_all(), z, g)
+            if self.few is not None:
+                program._add(self.few, z, g)
         apart = [len(N) for *_, N in self.groups if isinstance(N, list)]
         if apart:  # the images of a group, and each of them
             wide = (max(apart), coils, *spatial)
@@ -1088,10 +1078,12 @@ class _FramedNormal(LinearOperator):
                 continue
             u = pool.temporary((coils, count, *spatial))
             seen(z, u, t, count, 1.0, False)
-            r = pool.temporary((coils, count, *spatial))
+            # The encodings of few samples need no second array.
+            few = isinstance(N, FewSamplesNormal)
+            r = u if few else pool.temporary((coils, count, *spatial))
             program._add(N, u, r)
             seen(r, g, t, count, scale, True)
-            pool.free += [u, r]
+            pool.free += [u] if few else [u, r]
         program.host(self.after, g, y, "the smooth coil maps", back)
         pool.free += [z, g]
 

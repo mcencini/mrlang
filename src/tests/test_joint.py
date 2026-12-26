@@ -917,8 +917,9 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     found = []
     for most in (16, 0):
         monkeypatch.setattr(FewSamples, "MOST", {device: most})
-        gradient, normal, J = _Problem(F, y).step(x)
-        assert J is None and (normal.few is not None) == (most > 0)
+        problem = _Problem(F, y)
+        gradient, normal, J = problem.step(x)
+        assert J is None and (problem.framed.few is not None) == (most > 0)
         solved = mr.cg(normal, d, iters=4, lam=0.1)
         found.append((gradient, normal(d), solved))
     for one, other in zip(*found, strict=True):
@@ -929,9 +930,9 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
 
 
 @pytest.mark.parametrize("shape", [(32, 48), (45, 37)])
-@pytest.mark.parametrize("kind", ["real", "complex", "a product", "decays"])
+@pytest.mark.parametrize("known", [False, True])
 @pytest.mark.parametrize("where", ["cpu", "card on the host"])
-def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
+def test_few_samples_against_the_sum(where, known, shape, tmp_path):
     """runtime/series.h (`Samples`) against the plain sum over the voxels, by
     the host's module and by the card's kernels compiled for the host."""
     import ctypes
@@ -939,82 +940,91 @@ def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
 
     import card_on_host
     from mrlang._runtime import series_library
-    from mrlang._samples import Factors, FewSamples, Seen
+    from mrlang._samples import FewSamples, FewSamplesNormal
 
     stream = () if where == "cpu" else (None,)
     if where == "cpu":
-        library = series_library("cpu")
-        run = getattr(library, "mrlang_cpu_few_samples", None)
+        run = getattr(series_library("cpu"), "mrlang_cpu_samples", None)
     elif card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
-        library = card_on_host.library("series", tmp_path)
-        run = library.mrlang_cuda_few_samples
+        run = card_on_host.library("series", tmp_path).mrlang_cuda_samples
     else:
         run = None
     if run is None:
         pytest.skip("neither the module nor its sources and a compiler")
     run.argtypes, run.restype = [ctypes.c_void_p] * (5 + len(stream)), ctypes.c_int64
-    maps, frames, samples, voxels = 3, 2, 70, math.prod(shape)
-    size = torch.tensor(shape[::-1])
+    frames, samples, first = 4, 70, 1  # three images from the second on
     generator = torch.Generator().manual_seed(8)
-    k = (torch.rand(frames, samples, 2, generator=generator) - 0.5) * size
-    E = mr.DynamicNUFFT(k, (COILS, frames, *shape))
-    few = FewSamples(E.terms)
-    S, s = cplx(COILS, voxels, seed=1), cplx(frames, voxels, seed=2)
-    w = cplx(frames, maps, voxels, seed=3)
-    w = w.real.to(torch.bfloat16).contiguous() if kind == "real" else w
-    seen = Seen(*[t.data_ptr() for t in (S, s, w)], 1.0, maps, COILS, frames, voxels)
-    seen.real = kind == "real"
-    if kind in ("a product", "decays"):  # one map of the signal, two of its parts
-        x, echo, rates = (
-            cplx(3, voxels, seed=10),
-            cplx(voxels, seed=11),
-            cplx(2, voxels),
-        )
-        rates, a, b = rates.real, *cplx(2, frames, maps, seed=9)
-        after, late, slot = (
-            torch.tensor([0.3, 0.02]),
-            torch.tensor([0.4, 0.1]),
-            [0, 1, 0],
-        )
-        how = dict(late=late, echo=echo) if kind == "a product" else {}
-        L = torch.exp(-late[:, None] * echo) if how else torch.ones(frames, voxels)
-        D = torch.exp(-after[:, None, None] * rates)
-        made = Factors(x, a, b, after, rates, slot=slot, linear=1, signals=1, **how)
-        seen.real, seen.s = Factors.REAL, None
-        seen.w = ctypes.addressof(made.of(0))
-        for t in range(frames):
-            w[t] = L[t] * (a[t][:, None] + b[t][:, None] * D[t, slot])
-            s[t] = (w[t, 1:] * x[1:]).sum(0)
-            w[t, 0] = a[t, 0] * s[t]
-
+    k = torch.rand(frames, samples, 2, generator=generator) - 0.5
+    k *= torch.tensor(shape[::-1])
+    few = FewSamples(mr.DynamicNUFFT(k, (COILS, frames, *shape)).terms)
+    S = cplx(COILS, *shape, seed=1)
+    N = FewSamplesNormal(few, S if known else COILS, first, frames - first)
     rows, columns = (torch.arange(n) - n // 2 for n in shape)
-    turns = k[..., 1, None, None] * rows[:, None] / shape[0]
-    turns = (turns + k[..., 0, None, None] * columns / shape[1]).double()
-    A = torch.exp(-2j * math.pi * turns).flatten(2).to(torch.complex64)
-    z, d = cplx(maps + COILS, voxels, seed=4), cplx(frames, COILS, samples, seed=5)
-    full = w.to(torch.complex64)
-    images = S[:, None] * torch.einsum("tmv,mv->tv", full, z[:maps])
-    images += s * z[maps:, None]
-    there = torch.einsum("tjv,ctv->tcj", A, images)
+    turns = k[first:, :, 1, None, None] * rows[:, None] / shape[0]
+    turns = (turns + k[first:, :, 0, None, None] * columns / shape[1]).double()
+    A = torch.exp(-2j * math.pi * turns).to(torch.complex64)
+    u, d = cplx(*N.ishape, seed=4), cplx(*N.samples, seed=5)
+
+    def there(u):
+        images = S[:, None] * u if known else u
+        return torch.einsum("tjyx,ctyx->tcj", A, images)
 
     def back(d):
-        v = torch.einsum("tjv,tcj->ctv", A.conj(), d)
-        onto = torch.einsum("tmv,cv,ctv->mv", full.conj(), S.conj(), v)
-        return z + torch.cat([onto, (s.conj() * v).sum(1)])
+        v = torch.einsum("tjyx,tcj->ctyx", A.conj(), d)
+        return (S.conj()[:, None] * v).sum(0) if known else v
 
     def ran(given, out, *ways):
-        p = few.problem(seen, *ways)
-        arrays = (given.data_ptr(), None, out.data_ptr(), None)
+        p, arrays = N._problem(*ways), (given.data_ptr(), None, out.data_ptr(), None)
         assert run(*arrays, ctypes.byref(p), *stream) == 0
         return out
 
-    energy = few.tables["energy"][:, None]
-    assert rel(ran(z, torch.empty_like(d), True, False, False), there) < 1e-3
-    assert rel(ran(d, z.clone(), False, True, False), back(d)) < 1e-3
-    assert rel(ran(d, z.clone(), False, True, True), back(energy * d)) < 1e-3
-    if where == "cpu":
-        both = ran(z, z.clone(), True, True, True)
-        assert rel(both - z, back(energy * there) - z) < 1e-3
+    energy = few.tables["energy"][first:, None]
+    assert rel(ran(u, torch.empty_like(d), True, False, False), there(u)) < 1e-3
+    assert rel(ran(d, torch.empty_like(u), False, True, False), back(d)) < 1e-3
+    assert rel(ran(d, torch.empty_like(u), False, True, True), back(energy * d)) < 1e-3
+    if where == "cpu":  # in place, too
+        both = back(energy * there(u))
+        assert rel(ran(u, u, True, True, True), both) < 1e-3
+
+
+@pytest.mark.parametrize("shape", [(33, 48), (64, 37)])
+@pytest.mark.parametrize("kind", ["real", "complex", "decays", "echoes"])
+def test_few_samples_with_the_kernels_of_a_model(kind, shape):
+    """The kernels between maps and images in the encodings, on some rows and images
+    at a time, against the passes one after the other."""
+    from mrlang._between import Between
+    from mrlang._runtime import series_library
+    from mrlang._samples import Factors, FewSamples, FewSamplesNormal
+
+    if series_library("cpu") is None:
+        pytest.skip("the module is not built here")
+    maps, frames = 4 if kind == "echoes" else 3, 18  # more than are taken together
+    generator = torch.Generator().manual_seed(8)
+    k = torch.rand(frames, 70, 2, generator=generator) - 0.5
+    k *= torch.tensor(shape[::-1])
+    few = FewSamples(mr.DynamicNUFFT(k, (COILS, frames, *shape)).terms)
+    S, s = cplx(COILS, *shape, seed=1), cplx(frames, *shape, seed=2)
+    w = cplx(frames, maps, *shape, seed=3)
+    w = w.real.to(torch.bfloat16).contiguous() if kind == "real" else w
+    if kind in ("decays", "echoes"):
+        x, a, b = cplx(maps, *shape, seed=10), *cplx(2, frames, maps, seed=9)
+        times, s, how = torch.linspace(0.1, 1, frames), None, {}
+        rates = cplx(1, *shape, seed=12).real.abs()
+        if kind == "echoes":
+            how = {"late": times / 3, "echo": cplx(*shape, seed=11), "signals": 1}
+            how |= {"slot": (0,) * maps, "linear": 2}
+        w = Factors(x, a, b, times, rates, **how)
+    between = Between(s, w, S)
+    if not between.served():
+        pytest.skip("there are no kernels for this derivative")
+    z = cplx(maps + COILS, *shape, seed=4)
+    images = torch.empty((COILS, frames, *shape), dtype=torch.complex64)
+    between(0, False, z, images)
+    given = cplx(*z.shape, seed=6)
+    expected = given.clone()
+    between(0, True, expected, FewSamplesNormal(few, COILS)(images))
+    N = FewSamplesNormal(few, COILS, between=between)
+    assert rel(N.run(z, given, True, True, True), expected) < 1e-5
 
 
 @pytest.mark.parametrize("device", DEVICES)

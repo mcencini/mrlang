@@ -25,7 +25,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._call import blank, call, memref
+from ._call import call, memref
 from ._runtime import kernel
 
 #: The derivative in half precision and the signals; the signals as the derivative's
@@ -300,6 +300,9 @@ def catalog(device: str) -> list[tuple[str, bool]]:
     return [(text, False) for text in forms]
 
 
+#: What may differ between the calls of a kernel (``Told`` in runtime/series.h).
+PARTS = ("first", "places", "t", "count", "u", "x", "room")
+
 #: The kernels found, by the arguments of their forms and the device.
 _KERNELS: dict[tuple, object] = {}
 
@@ -312,18 +315,20 @@ class Between:
     def __init__(self, s: torch.Tensor | None, w, S: torch.Tensor) -> None:
         self.S, self.voxels, self.linear = S.flatten(1), S[0].numel(), 0
         self.formula: tuple = ()
-        # What a kernel is given: arrays with a part for each image, and others.
+        # What a kernel is given: arrays, whether with a part for each image, and
+        # whether for each voxel.
         if s is None:
             self.maps, self.linear = len(w.x), w.linear
-            each = [(v, True) for v in (w.a, w.b, w.after)]
-            of = (w.x[self.linear :].flatten(1), False)
+            each = [(v, True, False) for v in (w.a, w.b, w.after)]
+            of = (w.x[self.linear :].flatten(1), False, True)
             if w.echo is None and not w.signals and len(w.rates) == 1:
                 self.kind = "decay"
-                self.arrays = [*each, (w.rates.reshape(-1), False), of]
+                self.arrays = [*each, (w.rates.reshape(-1), False, True), of]
             elif w.echo is not None:
                 self.kind, self.formula = "echoes", (w.signals, w.slot)
-                self.arrays = [*each, (w.rates.flatten(1), False), (w.late, True)]
-                self.arrays += [(w.echo.reshape(-1), False), of]
+                self.arrays = [*each, (w.rates.flatten(1), False, True)]
+                self.arrays += [(w.late, True, False)]
+                self.arrays += [(w.echo.reshape(-1), False, True), of]
             else:
                 self.kind = None  # no model has it
                 return
@@ -331,10 +336,11 @@ class Between:
             self.maps, one = w.shape[1], s.dim() == S.dim() - 1
             self.kind = "amplitude" if one else "complex" if w.is_complex() else "half"
             signals = s.reshape(1, -1) if one else s.flatten(1)
-            self.arrays = [(w.flatten(2), True), (signals, not one)]
+            self.arrays = [(w.flatten(2), True, True), (signals, not one, True)]
         self.words = [
-            (memref(v), v.stride(0) * v.element_size() * each)
-            for v, each in self.arrays
+            (memref(v), v.stride(0) * size * each, size * wide)
+            for v, each, wide in self.arrays
+            for size in [v.element_size()]
         ]
         sizes, self.pieces, c = COILS[S.device.type], [], 0
         while c < len(S):  # the coils that each kernel takes: from where, how many
@@ -365,35 +371,70 @@ class Between:
         what = f"{self.maps} maps, {self.kind}"
         return RuntimeError(f"the models' library has no kernel for {what}")
 
-    def given(self, t: int, count: int) -> list[int]:
-        """What a kernel for ``count`` images from ``t`` on is told of the arrays."""
+    def given(self, t: int, count: int, first=0, places=None) -> list[int]:
+        """What a kernel for ``count`` images from ``t`` on, and ``places`` voxels from
+        ``first`` on, is told of the arrays."""
         given = []
-        for (at, _, zero, size, *rest), step in self.words:
-            at += t * step
-            given += [at, at, zero, count if step else size, *rest]
+        for (at, _, zero, size, *rest), step, wide in self.words:
+            at += t * step + first * wide
+            words = [at, at, zero, count if step else size, *rest]
+            if wide:  # the voxels are the last axis
+                words[2 + len(rest) // 2 + 1] = (
+                    self.voxels if places is None else places
+                )
+            given += words
         return given
 
-    def calls(self, t: int, count: int, gather: bool, factor, apart: bool, x=0, u=0):
+    def calls(
+        self, t: int, count: int, gather: bool, factor, apart: bool, x=0, u=0, **part
+    ) -> list[tuple]:
         """The kernels of a pass over ``count`` images from ``t`` on, each with its
         arguments and the place among them of the array it writes; ``x`` and ``u``
-        are the addresses of the maps and of the images."""
-        given = self.given(t, count)
-        coils, voxels, S = len(self.S), self.voxels, self.S.data_ptr()
-        unknowns = [x, x, *blank((self.maps + coils, voxels))[2:]]
+        are the addresses of the maps and of the images.  ``part``: only ``places``
+        voxels from ``first`` on, the images being an array of ``steps``, from a coil
+        to the next and from an image to the next, for them alone."""
+        first, places = part.get("first", 0), part.get("places", self.voxels)
+        given = self.given(t, count, first, places)
+        coils, voxels, size = len(self.S), self.voxels, self.S.element_size()
+        S, x = self.S.data_ptr() + first * size, x + first * size
+        unknowns = [x, x, 0, self.maps + coils, places, voxels, 1]
         # From a coil to the next, and from an image to the next.
         steps = (voxels, coils * voxels) if apart else (count * voxels, voxels)
+        steps = part.get("steps", steps)
         number, out = [bits(factor)] * gather, []
         for c, n in self.pieces:
             fn = self.kernel(gather, n)
             if fn is None:
                 raise self.missing()
-            images = [u, u, c * steps[0], n, count, voxels, *steps, 1]
+            images = [u, u, c * steps[0], n, count, places, *steps, 1]
             source, target = (images, unknowns) if gather else (unknowns, images)
-            at = S + c * voxels * self.S.element_size()
-            words = [*source, *given, at, at, 0, n, voxels, voxels, 1]
+            at = S + c * voxels * size
+            words = [*source, *given, at, at, 0, n, places, voxels, 1]
             words += [self.maps + c, *number]
             out.append((fn, words + target, len(words)))
         return out
+
+    def in_parts(self, gather: bool, together: int) -> list[tuple]:
+        """The kernels for code that works on some voxels and images at a time
+        (``Kernel`` in runtime/series.h): each with its arguments where all of ``PARTS``
+        are zero, and what one more of these adds, as the place of the argument, which
+        of them, and how much.  The images are an array for ``together`` of them, each
+        with ``room`` for so many voxels."""
+
+        def calls(**told: int) -> list[tuple]:
+            of = dict.fromkeys(PARTS, 0) | told
+            t, count, x, u, room = (of.pop(n) for n in ("t", "count", "x", "u", "room"))
+            of["steps"] = together * room, room
+            return self.calls(t, count, gather, 1.0, False, x, u, **of)
+
+        kernels = [(fn, words, []) for fn, words, _ in calls()]
+        for which, part in enumerate(PARTS):
+            for (_, words, changes), (_, more, _) in zip(
+                kernels, calls(**{part: 1}), strict=True
+            ):
+                pairs = enumerate(zip(words, more, strict=True))
+                changes += [(i, which, b - a) for i, (a, b) in pairs if a != b]
+        return kernels
 
     def __call__(self, t: int, gather: bool, x, u, factor=1.0, apart=False) -> None:
         """Between ``x``, the maps and the coils' changes behind them, and the images

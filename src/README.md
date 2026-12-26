@@ -322,7 +322,7 @@ maps with any model's parameters. Together, single-shot T1 mapping as BART's
 The steps then take one image at a time (all coils of it), so the images of
 every coil are never held together. Where an image has few samples, such as one
 spoke, they are encoded without any grid of two dimensions: a gridded transform
-along the columns, and a plain sum over the samples along the rows
+along each row, and a plain sum over the samples from row to row
 (`runtime/series.h`, chosen by itself).
 
 The unknown coils are a small block of k-space each, packed into the
