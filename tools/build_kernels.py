@@ -140,6 +140,14 @@ def catalog() -> list[mr.LinearOperator]:
                             storage=torch.bfloat16,
                         )
                     )
+        # Pointwise weights that keep their broadcast axes: the kernel reads
+        # the small array, not a copy expanded over the image. Every singleton
+        # layout for these ranks has the same multiply lowering.
+        for wrank in range(1, rank + 1):
+            for weights in itertools.product((1, 2), repeat=wrank):
+                if 1 in weights:
+                    for make in (c, r):
+                        add(_wave._along(mr.Diagonal, make(*weights), shape))
         for naxes in range(1, min(rank, 3) + 1):
             for centered in (False, True):
                 add(
