@@ -68,6 +68,27 @@ Three rules follow.
   the same trajectory; the slab size divides the coil count so that the
   library's plan is made once.
 
+### Which of a solver's arrays wait on the host
+
+Conjugate gradients hold x, r, p and q on the card, and x, then r, wait in page-locked host
+memory where the four do not fit beside what the operator needs.  That need was taken to be
+two arrays of the solver.  It is far less where samples are gridded back and forth: one
+fine grid, a coil's samples and a coil map, whatever the rank (`_stream.needed`; other
+operators still count as two).  A40, `cg-radial-192x192x192-c6-r4-k24-in1G`, round b8d3a81f,
+arrays of 216 MiB; for the operator 162 MiB were measured, 215 are counted and 432 were:
+
+| arrays on the host | ms an iteration | peak, MiB |
+|---|---|---|
+| 2, as before | 157.9 | 594 |
+| 1, as now | 138.3 | 810 |
+| 0, over the budget of 1024 | 127.9 | 1026 |
+
+Gridding is the right choice there: the convolution, its function in parts, takes 390 ms.
+Of the 158 ms, spreading and gathering take 63, the transforms 51, the solver's passes 31
+(4 where nothing waits on the host).  Spreading all coefficients of a coil together would
+evaluate the kernel once and not four times, a fifth of the arithmetic at most, but needs
+four grids in memory and four boxes in a block's shared memory: not tried.
+
 ## Where each part comes from
 
 Checked against bartorch (`pulserver/bartorch` at f1f90a5) on 2026-12-22,
