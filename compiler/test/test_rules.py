@@ -59,6 +59,32 @@ def test_a_mask_and_a_basis_are_one_matrix_in_a_normal_operator_alone(normal):
     assert ("packed = true" in out) == normal
 
 
+@pytest.mark.parametrize(
+    "masks, one",
+    [
+        ((3, 3), True),
+        ((3, 1), True),
+        ((1, 3), True),
+        ((1, 2), False),
+        ((3, None), False),
+    ],
+)
+def test_weights_around_weights_are_one(masks, one):
+    """Where the axes the product varies along are those of one of them, and both stay
+    what they are."""
+    pattern, middle = (f" {{varies = {v} : i64}}" if v else "" for v in masks)
+    out = simplified(
+        f"""  %s = mri.multiply %w{pattern} : tensor<?x?xf32> as !image
+  %d = mri.multiply %k{middle} : tensor<?x?xf32> as !image
+  %h = mri.adjoint %s : !image
+  %a = mri.compose %h, %d, %s : !image, !image, !image
+{END}""",
+        ", %w: tensor<?x?xf32>, %k: tensor<?x?xf32>",
+    )
+    assert out.count("mri.multiply") == (1 if one else 2)
+    assert ("adjoint = array<i1: true, false, false>" in out) == one
+
+
 def test_a_real_number_goes_to_the_front_and_a_complex_one_waits():
     body = """  %i = mri.scale 0.0, 1.0 as !image
   %two = mri.scale 2.0, 0.0 as !image

@@ -19,6 +19,7 @@ from mrlang._linop import (
     _Compose,
     _fans_out,
     adjoint_pair,
+    as_given,
 )
 from mrlang._rewrite import FILL, FOURIER, PHASE, convolution
 
@@ -110,6 +111,19 @@ def test_a_normal_operator_is_the_encoding_and_its_adjoint(name):
     assert mr.Sampling not in kinds(A.N) or "basis" not in name
 
 
+def apart(factors):
+    """What they are but for numbers, and weights side by side as one: the rules make
+    those one that the loop left (``WeightsAround``)."""
+    some = [
+        Diagonal if isinstance(getattr(f, "op", f), Diagonal) else type(f)
+        for f in factors
+        if type(f) is not _Scale
+    ]
+    return [
+        k for i, k in enumerate(some) if k is not Diagonal or some[i - 1 : i] != [k]
+    ]
+
+
 def test_random_products_are_as_the_loop_made_them():
     rng = random.Random(0)
     F, G = FFT(N, (0, 1)), FFT(N, 1)
@@ -127,8 +141,7 @@ def test_random_products_are_as_the_loop_made_them():
         factors = [f for some in factors for f in some]
         new, x = _Compose(factors), cplx(*N)
         # 5 i against 5 and i: which it is depends on what cancels first.
-        found = [k for k in kinds(new) if k is not _Scale]
-        assert found == [type(f) for f in simplified(factors) if type(f) is not _Scale]
+        assert apart(new._factors()) == apart(simplified(factors))
         want = x
         for f in reversed(factors):
             want = f(want)
@@ -256,6 +269,41 @@ def test_segments_share_one_coil_loop_in_a_product_nobody_named():
     x = rnd(*n, seed=9)
     assert torch.allclose(one(x), chains(x), atol=1e-5)
     assert torch.allclose(one.N(x), chains.N(x), atol=1e-4)
+
+
+@pytest.mark.parametrize("ends", ["mask", "phase"])
+@pytest.mark.parametrize("middle", ["real", "alike", "complex", "normal"])
+def test_weights_around_weights_are_one(ends, middle):
+    """``A.H @ W @ A``: what the samples are weighted with goes into the pattern."""
+    maps, mask = cplx(3, *N), (torch.rand(N[0], 1) < 0.5).float()
+    A = mr.Sense(maps, mask=mask) if ends == "mask" else None
+    if ends == "phase":
+        C = Coils(maps, N)
+        F = FFT(C.oshape, axes=(1, 2), centred=False)
+        A = Diagonal(cplx(*N), F.oshape) @ F @ C
+    w = {"real": torch.rand(N), "alike": torch.rand(N[0], 1)}.get(middle, cplx(*N))
+    D = Diagonal(w, A.oshape)
+    op = A.H @ D.H @ D @ A if middle == "normal" else A.H @ D @ A
+    fused = [f for f in op._factors() if type(f) is Diagonal]
+    assert len(op._factors()) == 5 and len(fused) == 1
+    assert as_given(fused[0]).is_complex() == (middle == "complex")
+    x = cplx(*N)
+    y = A(x)
+    y = D.H(D(y)) if middle == "normal" else D(y)
+    assert rel(op(x), A.H(y)) < 1e-6
+    assert rel(op.H(x), A.H(D.H(D(A(x))) if middle == "normal" else D.H(A(x)))) < 1e-6
+
+
+def test_weights_stay_apart_where_one_changes_or_all_would_be_larger():
+    A = mr.Sense(cplx(3, *N), mask=(torch.rand(N[0], 1) < 0.5).float())
+    across = Diagonal(torch.rand(1, N[1]), A.oshape)
+    w = torch.rand(N).requires_grad_()
+    learned = Diagonal(w, A.oshape)
+    for D in (across, learned):
+        assert len((A.H @ D @ A)._factors()) == 7
+    x = cplx(*N)
+    (A.H @ learned @ A)(x).abs().sum().backward()
+    assert w.grad.norm() > 0
 
 
 def test_only_terms_that_are_alike_lie_side_by_side():

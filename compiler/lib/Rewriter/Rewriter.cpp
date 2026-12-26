@@ -65,6 +65,8 @@
 // pattern at this place, and whether they are one number.  A transform that was
 // made has its axes in the bits above the one for the adjoint.
 // 16: the normal operator of the factor at this place, as it has one of its own.
+// 21: weights that are the product of so many, whose places follow, each with whether its
+// conjugate is meant.
 // Asked for planes (32): 17, the axis of the volume that goes to the front and
 // whether there is a zero-filling; then the places of the coil maps, the
 // transform, the zero-filling and each factor between.
@@ -119,6 +121,8 @@ enum Asked : int64_t {
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
   Serves = 2,     // Multiply
+  Fixed = 4,      // Multiply: may be made one with others; the axes it varies along
+                  // are bits in the place of a number's real part
   Packed = 2,     // Mix
   Isometry = 4,   // Opaque: A^H A is the identity
   Coisometry = 8, // Opaque: A A^H is
@@ -166,6 +170,7 @@ enum Made : int64_t {
   Separate = 18,
   Joined = 19,
   Run = 20,
+  Times = 21,
 };
 
 struct Rewriter {
@@ -326,6 +331,12 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   } else if (auto m = dyn_cast<MultiplyOp>(plain)) {
     if (auto energy = m.getWeights().getDefiningOp<EnergyOp>())
       return say(Energy, from(energy.getWeights()), 0);
+    if (auto times = m.getWeights().getDefiningOp<TimesOp>()) {
+      say(Times, times.getWeights().size(), 0);
+      for (auto [w, turned] : llvm::zip_equal(times.getWeights(), times.getAdjoint()))
+        say(Given, from(w), turned);
+      return;
+    }
     if (m.getWeights().getDefiningOp<TransferOp>())
       return say(Weights, 0, 0);
     if (auto held = m.getWeights().getDefiningOp<HeldOp>())
@@ -452,6 +463,8 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     switch (kind) {
     case Multiply:
       f = b.create<MultiplyOp>(loc, type, weight(), flag(Pairs), UnitAttr(), flag(Serves));
+      if (flags & Fixed)
+        f.getDefiningOp()->setAttr("varies", b.getI64IntegerAttr(in[8]));
       break;
     case Mix:
       f = b.create<MixOp>(loc, type, weight(), Value(),

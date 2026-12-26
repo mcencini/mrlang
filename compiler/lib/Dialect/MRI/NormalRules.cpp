@@ -125,6 +125,67 @@ struct CoilEnergy : RunRule {
   }
 };
 
+/// Fixed weights around others, `S^H D S` of a pattern S and of weights between the
+/// encoding and its adjoint: one weight.  `varies`, on what is known not to change, has a
+/// bit for each axis the weights vary along; the product is not to be larger than the
+/// largest of them.  One operator beside its adjoint alone stays, as the kernels read one
+/// array for both.
+struct WeightsAround : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  static MultiplyOp fixed(Value f) {
+    if (auto adjoint = f.getDefiningOp<AdjointOp>())
+      f = adjoint.getInput();
+    auto op = f.getDefiningOp<MultiplyOp>();
+    return op && op->hasAttr("varies") ? op : MultiplyOp();
+  }
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    OperandRange factors = op.getFactors();
+    for (size_t i = 0; i < factors.size(); ++i) {
+      size_t end = i;
+      while (end < factors.size() && fixed(factors[end]))
+        ++end;
+      // The longest first: weights around weights around a pattern.
+      for (; end >= i + 3; --end) {
+        const Value first = factors[i], last = factors[end - 1];
+        if (!isAdjointOf(first, last) && !isAdjointOf(last, first))
+          continue;
+        SmallVector<Value> weights;
+        SmallVector<bool> adjoint;
+        int64_t all = 0, most = 0;
+        bool complex = false;
+        for (Value f : factors.slice(i, end - i)) {
+          MultiplyOp one = fixed(f);
+          const int64_t varies = one->getAttrOfType<IntegerAttr>("varies").getInt();
+          all |= varies;
+          most = llvm::popcount(uint64_t(varies)) > llvm::popcount(uint64_t(most)) ? varies : most;
+          weights.push_back(one.getWeights());
+          adjoint.push_back(bool(f.getDefiningOp<AdjointOp>()));
+          complex |= isa<ComplexType>(
+              cast<RankedTensorType>(one.getWeights().getType()).getElementType());
+        }
+        if (all != most)
+          continue;
+        RankedTensorType space = fixed(first).getType().getDomain();
+        Type element = rewriter.getF32Type();
+        if (complex)
+          element = ComplexType::get(element);
+        Value made = rewriter.create<TimesOp>(
+            op.getLoc(), RankedTensorType::get(space.getShape(), element), weights,
+            rewriter.getDenseBoolArrayAttr(adjoint));
+        SmallVector<Value> left(factors.begin(), factors.begin() + i);
+        left.push_back(rewriter.create<MultiplyOp>(
+            first.getLoc(), LinopType::get(op.getContext(), space, space), made, UnitAttr()));
+        left.append(factors.begin() + end, factors.end());
+        rewriter.replaceOpWithNewOp<ComposeOp>(op, left);
+        return success();
+      }
+    }
+    return failure();
+  }
+};
+
 /// The number an operator is, if it is one.
 std::optional<std::complex<double>> numberOf(Value f) {
   if (auto scale = f.getDefiningOp<ScaleOp>())
@@ -1240,7 +1301,7 @@ void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   AdjointOp::getCanonicalizationPatterns(patterns, context);
   patterns.add<AlikeAlongAxes, CancelInverses, CoilEnergy, GatherNumbers, IntoUnits,
                KernelsIntoMaps, OwnNormal, ShortTransforms, SlicesTogether, SideBySide,
-               SumIntoSamples, ZeroProduct>(context);
+               SumIntoSamples, WeightsAround, ZeroProduct>(context);
   populateSumRules(patterns);
 }
 

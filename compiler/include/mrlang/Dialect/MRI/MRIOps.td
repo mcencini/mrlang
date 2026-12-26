@@ -551,6 +551,16 @@ def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {
   let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
 }
 
+def MRI_TimesOp : MRI_Op<"times", [Pure]> {
+  let summary = "Weights made once: the product of weights that stand side by side.";
+  let description = [{
+    Each as it is, or its conjugate where `adjoint` says so.
+  }];
+  let arguments = (ins Variadic<AnyRankedTensor>:$weights, DenseBoolArrayAttr:$adjoint);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
+}
+
 def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let summary = "Weights made once: B^H |m|^2 B at every sample.";
   let description = [{

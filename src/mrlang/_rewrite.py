@@ -39,7 +39,7 @@ from ._runtime import rewrite_library
 ANSWER, ROOM = 3, 16
 OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
-EACH = 2  # of a multiplication
+SERVES, FIXED = 2, 4  # of a multiplication
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
 GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
@@ -50,7 +50,7 @@ REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
 BANDS, MOVED, EVEN = 16, 1, 2
 PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
-JOINED = 19
+JOINED, TIMES = 19, 21
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -177,7 +177,14 @@ def _described(
     from ._algebra import Zero, _Scale
 
     names = list(map(_Names(), factors))
-    if not any(a[0] == b[0] for a, b in itertools.pairwise(names)) and not (
+    varies = [_varies(f) for f in factors]
+    around = any(
+        a[0] == b[0] and varies[i] is not None and None not in varies[i + 1 : i + k]
+        for k in range(2, len(names))
+        for i, (a, b) in enumerate(zip(names, names[k:], strict=False))
+    )
+    near = around or any(a[0] == b[0] for a, b in itertools.pairwise(names))
+    if not near and not (
         _linop.SKIP_CONSTANT_AXES
         and len({n[0] for n, f in zip(names, factors, strict=True) if _is_fft(f)})
         < sum(map(_is_fft, factors))
@@ -200,6 +207,8 @@ def _described(
         words = _factor(f, name, closed)
         if words[0] == OPAQUE:
             words[3] |= own.get(name[0], 0)
+        if around and varies[i] is not None:
+            words[3], words[8] = words[3] | FIXED, varies[i]
         if words[0] == MULTIPLY and _linop.SKIP_CONSTANT_AXES:
             words[7] = sum(1 << a for a in getattr(_plain(f)[0], "_constant", ()))
         if words[0] == KERNELS:
@@ -210,6 +219,41 @@ def _described(
             words[7] = names[k][0] if on else len(factors) + i
         out += words
     return out
+
+
+def _varies(f: LinearOperator) -> int | None:
+    """A bit for each axis that pointwise weights vary along, where they stay what they
+    are now and may be made one with others; else None."""
+    g, _ = _plain(f)
+    if not isinstance(g, Multiply) or g.ishape != g.oshape or g.pairs or live(g):
+        return None
+    if getattr(g, "_rewritten", False) or getattr(g, "_refilled", False):
+        return None
+    if as_given(g).dtype in (torch.float64, torch.complex128):
+        return None
+    axes = (d for d, n in enumerate(g.oshape) if n > 1 and d not in g._constant)
+    return sum(1 << d for d in axes)
+
+
+def _times(parts: Sequence[tuple[Multiply, int]]) -> Diagonal:
+    """The product of weights side by side, those at the ends one operator and its
+    adjoint, and so may be the next ones."""
+    shape, parts, out = parts[0][0].oshape, list(parts), None
+
+    def given(g: Multiply) -> torch.Tensor:
+        w = as_given(g)
+        return _once((w if w.is_complex() else w.to(torch.float32)).expand(shape))
+
+    while parts:
+        g, turned = parts.pop(0)
+        w = given(g)
+        if parts and parts[-1][0] is g and parts[-1][1] != turned:
+            parts.pop()
+            w = w.real.square() + w.imag.square() if w.is_complex() else w.square()
+        elif turned and w.is_complex():
+            w = w.conj()
+        out = w if out is None else out * w
+    return Diagonal(out, shape)
 
 
 def _factor(
@@ -241,7 +285,7 @@ def _factor(
         kind, flags = TRANSFORM, CENTERED * g.centered
         rank = sum(1 << axis for axis in g.axes)
     elif isinstance(g, Multiply):
-        kind, flags = MULTIPLY, PAIRS * g.pairs | EACH * g._each
+        kind, flags = MULTIPLY, PAIRS * g.pairs | SERVES * g._each
         # Maps may still have to be made (CoilKernels): not asked for.
         rank = as_given(g).dim() if into == onto else onto
     elif isinstance(g, Mix):
@@ -332,6 +376,10 @@ def rewritten(
                     "along the others the normal has no transform"
                 )
             out.append(transforms[key].H if b & 1 else transforms[key])
+        elif what == TIMES:
+            these = [next(rows) for _ in range(a)]
+            some = [(_plain(factors[k])[0], turned) for _, k, turned in these]
+            out, merged = [*out, _times(some)], True
         elif what == NOTHING:
             out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:
