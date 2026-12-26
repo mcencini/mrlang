@@ -849,6 +849,9 @@ def _over_axes(
     P = Permute(shape, order)
     lead = (count,) if count > 1 else ()
     lay = Reshape((*lead, *inner), P.oshape) @ P
+    if count == 1 and E.__dict__.get("_make_normal") is not None:
+        alone = E
+        together = lambda: alone.N  # noqa: E731
     E = E @ lay
     coils, tail = blocks[0].oshape[0], blocks[0].oshape[1 + bool(kept) :]
     laid = (*(sizes[j] for j in items), coils, *(sizes[j] for j in kept), *tail)
@@ -1293,7 +1296,7 @@ def _with_sets(
         whole = traj is None and positions is None
         given = sampling, whole, positions, count, spatial
         phase = _phase_of(phase, maps, sizes, *given)
-        if whole:
+        if whole and not _lines_on_a_card(maps, mask, phase, basis):
             moved = _moved(maps, mask, phase, basis)
             if moved is not None:
                 maps, there = moved
@@ -1377,6 +1380,21 @@ def _phase_of(
         f"a phase per set along the samples is ({count}, [*{sizes},] ...) over "
         f"{along}, not {tuple(phase.shape)}"
     )
+
+
+def _lines_on_a_card(maps, mask, phase, basis) -> bool:
+    """Whether a card's kernel takes whole lines of slices excited together in one pass:
+    faster than moving them (``_moved``).  A40, 4 slices of 256^2, 2 coefficients, 16
+    coils: 0.49 ms, 4 MiB for 1.06 ms, 9 MiB."""
+    from . import _layout
+
+    if maps.device.type != "cuda" or maps.dim() != 4 or mask is None:
+        return False
+    count, coils, *spatial = maps.shape
+    rank = 1 if basis is None else len(basis)
+    return _layout.takes_with_basis(
+        coils, (count * rank, 1, *spatial), maps.device
+    ) and all(w.shape[-1] == 1 or _layout._same(w, w.dim() - 1) for w in (mask, phase))
 
 
 def _moved(maps, mask, phase, basis):
@@ -1464,12 +1482,13 @@ def _whole_places(phase, taken, spatial):
     return shifts, turns
 
 
-def _served(by_coil, rank: int, storage) -> Coils:
+def _served(by_coil, rank: int, storage, spatial=()) -> Coils:
     """The coils of ``(sets * rank, *spatial)`` images, ``rank`` of every set one behind
     the other, from maps ``(coils, sets, *spatial)``."""
     if rank > 1:
-        return _coils.Served(by_coil, rank, storage)
-    return Coils(by_coil, by_coil.shape[1:], storage=storage)
+        return _coils.Served(by_coil, rank, storage, spatial)
+    spatial = tuple(spatial) or by_coil.shape[2:]
+    return Coils(by_coil, (by_coil.shape[1], *spatial), storage=storage)
 
 
 def _grid(shape, spatial: int, transform=None) -> LinearOperator:
@@ -1553,7 +1572,7 @@ def _slices_in_one_pass(maps, masks, phases, basis, storage) -> LinearOperator |
     G = [_across_sets(p, m, basis) for p, m in zip(phases, masks, strict=True)]
     G = torch.stack([g.expand(-1, ny, 1) for g in G], 1).expand(-1, -1, -1, nx)
     # The items share their maps.
-    C = _served(by_coil.unsqueeze(2).expand(-1, -1, count, -1, -1), len(basis), storage)
+    C = _served(by_coil.unsqueeze(2), len(basis), storage, image[1:])
     F = FFT(C.oshape, axes=(3, 4))
     return C.H @ F.H @ Mix(G, F.oshape, axis=1, packed=True) @ F @ C
 

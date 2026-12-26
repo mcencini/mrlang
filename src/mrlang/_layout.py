@@ -613,7 +613,7 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
     served = type(C) is _coils.Served
     if len(factors) < 5 or not (kernels or served or type(C) is Coils):
         return None
-    if len(C.ishape) not in ((3,) if served else (3, 4)):
+    if len(C.ishape) not in (3, 4):
         return None
     if any(getattr(_plain(f)[0], "_live", None) is not None for f in factors):
         return None

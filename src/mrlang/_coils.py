@@ -352,13 +352,15 @@ class _Slab(Coils):
 class Served(Coils):
     """Coils of images of which ``rank`` one behind the other share a map: the
     coefficients of slices excited together.  Of ``(sets * rank, *spatial)`` images,
-    with maps ``(coils, sets, *spatial)``, which are not repeated.  A few kernels read
+    with maps ``(coils, sets, *spatial)``, which are not repeated; ``spatial``: where
+    the maps have axes of size one that the images do not.  A few kernels read
     them so (``each`` of ``mri.multiply``); alone it is no kernel."""
 
     _each = True
 
-    def __init__(self, maps: torch.Tensor, rank: int, storage=None) -> None:
-        coils, sets, *spatial = maps.shape
+    def __init__(self, maps: torch.Tensor, rank: int, storage=None, spatial=()) -> None:
+        coils, sets = maps.shape[:2]
+        spatial = tuple(spatial) or tuple(maps.shape[2:])
         Multiply.__init__(self, maps, (sets, *spatial), storage)
         self.rank = rank
         self.ishape = (sets * rank, *spatial)

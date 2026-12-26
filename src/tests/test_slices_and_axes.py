@@ -223,7 +223,7 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
     """Frames and contrasts beside each other, where a kernel takes them so."""
     from mrlang import _encodings, _layout
 
-    made, found = [], _encodings._slices_in_one_pass
+    made, found, seen = [], _encodings._slices_in_one_pass, []
     monkeypatch.setattr(_layout, "takes_with_basis", lambda *a: True)
     monkeypatch.setattr(
         _encodings,
@@ -241,6 +241,10 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
     A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
     x = cplx(*A.ishape)
     assert rel(A.N(x), A.H(A(x))) < 1e-6
+    monkeypatch.setattr(_layout, "_one_pass", lambda D, *a: seen.append(D))
+    _layout.apart(A.N, torch.device("cpu"))
+    # One set of maps for all the items, and for all the coefficients.
+    assert [D.weights.shape for D in seen] == [(COILS, SETS, 1, 12, 16)]
     items = axes is None or None in axes
     assert [m is not None for m in made] == [True] * items
     # Regular lines take shorter transforms.
