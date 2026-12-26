@@ -410,13 +410,28 @@ A training step on the A40 (rank 4, 4 iterations, s / our peak in MiB):
 
 | | before | 9982d891 |
 |---|---|---|
-| 256^3 with 8 GB | 36.7 / 6820 | 25.4 / 6820 |
+| 256^3 with 8 GB | 36.7 / 6820 | 25.4 / 6820, 25.5 / 6609 at 73bf2386 |
 | 256^3, whole card | | 23.1 / 7384 |
 | 32x432x496, whole card | 19.6 / 3754 | 11.8 / 4479 |
 | 32x432x496 with 8 GB | | 11.8 / 4483 |
 
 At 256^3 in 8 GB 9.8 s of the 25.4 are the linear solves, 8.0 the gradient of the weights,
 2.6 the minimizations and 4.7 the solves with the encoding.
+
+Around a network ADMM held three images that nobody read (`bench_whole.py held=1` names
+the lines that hold a card's peak):
+
+- the residual of the last iteration: it has no gradient, and the tensor detached for that
+  did not count as one whose memory is free (`Native.resume` in `_tape.py`);
+- in the first iteration a copy of what the network is given, since a proximal step may
+  write there. `Prior._only_reads` says that it does not: `SmoothPrior`, and a `Denoiser`
+  that is being trained;
+- the same copy in loops without a gradient, so in every iteration of deep equilibrium
+  forward (`Compiled::original` in runtime/common/list.h).
+
+A40, 256^3 with 8 GB, our peak in MiB, times unchanged: U-Net unrolled 6220 to 5710
+(9.2 s), WCRR unrolled 6820 to 6609, WCRR in deep equilibrium 6906 to 6661 (21.5 s).
+DRUNet's peak (6655) is inside its gradient.
 
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
