@@ -19,7 +19,6 @@ import torch
 from . import _layout, _native, _stream
 from ._linop import LinearOperator
 from ._misfit import Misfit
-from ._runtime import solver_library
 
 _DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
 
@@ -89,11 +88,7 @@ def adam(
             return None
         return gradients
 
-    kind = xs[0].device.type
-    if kind not in ("cpu", "cuda") or solver_library(kind) is None:
-        _in_python(slope, xs, iters, steps, betas, eps, priors)
-    else:
-        _in_cpp(slope, xs, iters, steps, betas, eps, priors)
+    _descend(slope, xs, iters, steps, betas, eps, priors)
     out = [x.detach() for x in xs]
     return out if several else out[0]
 
@@ -137,7 +132,7 @@ def _own(x: torch.Tensor) -> torch.Tensor:
     return x.detach().resolve_conj().clone(memory_format=torch.contiguous_format)
 
 
-def _in_cpp(slope, xs, iters, steps, betas, eps, priors) -> None:
+def _descend(slope, xs, iters, steps, betas, eps, priors) -> None:
     fixed = [0.0 if callable(h) else float(h) for h in steps]
     table = [(ctypes.c_double * max(iters, 1))(*[h] * iters) for h in fixed]
     moving = [
@@ -201,36 +196,3 @@ def _each(value, count: int, several: bool, name: str) -> list:
     if len(value) != count:
         raise ValueError(f"{len(value)} values of {name} for {count} tensors")
     return list(value)
-
-
-def _in_python(slope, xs, iters, steps, betas, eps, priors) -> None:
-    """The reference, and for devices without the module."""
-    parts = [
-        torch.view_as_real(x.detach()) if x.is_complex() else x.detach() for x in xs
-    ]
-    first = [torch.zeros_like(x) for x in parts]
-    second, count = [torch.zeros_like(x) for x in parts], [0] * len(xs)
-    b1, b2 = betas
-    for i in range(iters):
-        gradients = slope(i)
-        if gradients is None:
-            return
-        for k, (g, h, p) in enumerate(zip(gradients, steps, priors, strict=True)):
-            if g is None:
-                continue
-            count[k] += 1
-            t, h = count[k], float(h(i) if callable(h) else h)
-            size = p.together(g) if hasattr(p, "together") else None
-            g = torch.view_as_real(g.resolve_conj()) if g.is_complex() else g
-            if size is None:
-                size = g
-            elif g.dim() > size.dim():
-                size = size[..., None]
-            x, m, v = parts[k], first[k], second[k]
-            m.lerp_(g, 1 - b1)
-            v.mul_(b2).addcmul_(size, size, value=1 - b2)
-            below = v.sqrt().div_((1 - b2**t) ** 0.5).add_(eps)
-            x.addcdiv_(m, below, value=-h / (1 - b1**t))
-            if p is not None:
-                whole = xs[k].detach()
-                whole.copy_((p.prox if hasattr(p, "prox") else p)(whole, h))
