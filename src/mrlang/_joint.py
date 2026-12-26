@@ -318,6 +318,14 @@ def SmoothMaps(  # noqa: N802
     W.each = forward, adjoint  # of any number of coils
     W.kernels = lambda c: c * on(c.device)[0]
     W.oversampling = oversampling
+
+    def on_grid(other: Sequence[int]) -> LinearOperator:
+        """As smooth maps on another grid of the same field of view: the same
+        coefficients, but for the factor between unitary transforms."""
+        a = [v * (m / n) ** 2 for v, m, n in zip(each, other, spatial, strict=True)]
+        return SmoothMaps(coils, other, a, b, oversampling, device)
+
+    W.on_grid = on_grid
     return W
 
 

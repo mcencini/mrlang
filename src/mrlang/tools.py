@@ -18,6 +18,9 @@ fit sees the centre of k-space alone, on a grid of its size, as bartorch's
 ``nlinv_maps`` has it (src/bartorch/apps/_calibration.py); the blocks then
 stand for maps of any size.
 
+``coarse_to_fine`` fits the parameter maps of a volume and its coils with the
+first steps on a smaller grid, at a fraction of the time.
+
 ``igrog`` moves non-Cartesian samples to the nearest grid points, so that the
 scan can be solved as a Cartesian one: faster, approximate, and only where the
 caller asks for it.
@@ -37,6 +40,7 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import Identity
+from ._coarse import coarse_to_fine
 from ._coils import CoilKernels, _resize_centre, kernels_to_maps
 from ._encodings import DynamicNUFFT
 from ._igrog import Gridded, calibration, igrog
@@ -50,6 +54,7 @@ __all__ = [
     "CoilFit",
     "Gridded",
     "calibration",
+    "coarse_to_fine",
     "homodyne",
     "igrog",
     "nlinv",
