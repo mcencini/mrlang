@@ -444,6 +444,16 @@ With the eleventh round (12a0943d), alone on the card and without that setting, 
 holds, 318, what is there before the step and its peak). At least 20 % stays free in all
 three.
 
+WCRR's linear solves were 9.7 s of its 25.5. They take few steps, 3 to 4, since the matrix
+is a multiple of the identity to within 7 % at this weight; a circulant preconditioner
+takes one more. So the products count. The energy takes each coefficient by itself, and
+now the systems are solved one after another (`_smooth._inverses`), to the same tolerance
+for all together: a quarter of the arrays, and the notes of where the potential is curved
+fit for all four orientations. A40 (fa75dfa9), 256^3 with 8 GB: solves 9.7 to 7.7 s, a step
+25.5 to 23.6 s, our peak 6479 to 5609 MiB, as fast as on the whole card (23.7 s). In deep
+equilibrium 21.3 to 20.1 s, 6481 to 5752 MiB. 32x432x496: 11.8 s as before, 3183 MiB on the
+whole card.
+
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
