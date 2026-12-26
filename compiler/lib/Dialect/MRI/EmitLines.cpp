@@ -696,7 +696,11 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
       os << "\t\tcase " << k << ": mixed<" << k << ">(g); return;\n";
     os << "\t\tdefault: mixed<0>(g);\n\t\t}\n\t}\n};\n\n";
   }
+  // Compiled in parts for a card (MRLANG_FIRST, lines.cuh), by the kinds of length.
   os << "} // namespace\n\n";
+  for (size_t i = 0; i < passes.size(); ++i)
+    os << "MRLANG_KINDS(" << (passes[i].axis == d - 1 ? "row" : "strided") << ", " << name << "_ns::P" << i << ")\n";
+  os << "\n/* parts: 4 */\n#if MRLANG_FIRST\n";
 
   emitSignature(os, fn);
   os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
@@ -853,7 +857,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
        << "\t\t\tok = ok && pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
   }
   images(false);
-  os << "\t}\n\n\treturn ran(ok);\n}\n";
+  os << "\t}\n\n\treturn ran(ok);\n}\n#endif\n";
   return true;
 }
 
