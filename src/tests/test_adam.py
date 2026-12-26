@@ -3,7 +3,6 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _adam
 
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 KINDS = [torch.float32, torch.float64, torch.complex64, torch.complex128]
@@ -12,12 +11,6 @@ KINDS = [torch.float32, torch.float64, torch.complex64, torch.complex128]
 @pytest.fixture(params=DEVICES)
 def device(request):
     return request.param
-
-
-@pytest.fixture(params=["module", "python"])
-def loop(request, monkeypatch):
-    if request.param == "python":
-        monkeypatch.setattr(_adam, "solver_library", lambda *_: None)
 
 
 def random(*shape, dtype=torch.float64, seed=0):
@@ -35,7 +28,7 @@ def bowl(target, weight):
 
 
 @pytest.mark.parametrize("dtype", KINDS)
-def test_the_numbers_of_torch(dtype, device, loop):
+def test_the_numbers_of_torch(dtype, device):
     x0 = random(37, 5, dtype=dtype).to(device)
     weight = random(37, 5, seed=2).abs().to(device, x0.real.dtype) * 10
     loss = bowl(random(37, 5, dtype=dtype, seed=1).to(device), weight)

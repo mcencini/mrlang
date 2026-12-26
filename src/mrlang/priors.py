@@ -1251,10 +1251,6 @@ class Ball(Prior):
         tiny = torch.finfo(size.dtype).tiny
         return v * (self.radius / size.clamp(min=tiny)).clamp(max=1.0)
 
-    def together(self, g: torch.Tensor) -> torch.Tensor:
-        """The size of what is projected as one, for every entry (``adam``)."""
-        return self._size(g).expand(g.shape)
-
     def _size(self, x: torch.Tensor) -> torch.Tensor:
         if self.joint_axes:
             return torch.linalg.vector_norm(x, dim=self.joint_axes, keepdim=True)
