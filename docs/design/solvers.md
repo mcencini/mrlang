@@ -135,9 +135,10 @@ Small images, where the host sets the time: `bench/layers.py cuda 96` on an A40
 IST and FISTA took 23.5 and 27.6 ms at 96^3 before, for three things the host did at
 every layer: PyTorch's table of all memory statistics, for two of its numbers; a wait
 for the card to read a step size (`read_once` in `_blocks.py`); a new plan of slabs and
-of lists. At 384^2 IST went from 16 to 10.7 ms, against 8.4 in PyTorch: on flat images a
-node of PyTorch's graph costs more in Python than the three or four operations it is
-made of, with half the memory.
+of lists. At 384^2 a training step of IST takes 8.6 ms, 7.9 in PyTorch, with half the
+memory; it took 5.4 (the table below) when the product was a kernel that the list calls
+itself. The line kernels that run it since are faster on the card (0.22 ms instead of
+0.27) but are started through Python, 17 times a step at about 0.2 ms each.
 
 On an A40, `bench/layers.py cuda 192`, eight steps; the two ADMM rows with
 differences at 192^3 at 99ad8ee, the rest at be7d988 and the same since; training is milliseconds
@@ -867,8 +868,10 @@ exactly a proximal step; `edges="periodic"` is.
 - `Pool`: every array of the solve, by number. All programs share one, and with
   it the intermediate arrays.
 - `Program`: an operator as a list of steps between arrays. Compiled kernels are
-  called directly. The NUFFT, PyTorch functions and operators that run in slabs
-  are callbacks.
+  called directly, on a card also the generated line kernels: which library is tried
+  first, what its answers mean, and which kernel stands in, is written once, in
+  `runtime/common/lines.h`, for the loops and for Python. The NUFFT, PyTorch functions
+  and operators that run in slabs are callbacks.
 - `ProxStep`: a proximal step. The library's own priors run in C++ (soft
   thresholding with joint axes, L2, non-negativity, low rank, wavelets with
   random shifts). Subclasses and functions are callbacks.

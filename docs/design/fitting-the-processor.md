@@ -124,7 +124,7 @@ coefficients.
 ### In the card's cache
 
 The passes over a volume wait for the slow memory, which hides what the transform
-itself costs. In the cache it shows. `bench/transform_alone`, A40, 5 MiB of lines, us a
+itself costs. In the cache it shows. A transform by itself on an A40, 5 MiB of lines, us a
 launch (an empty one takes 1.9):
 
 | | rows 256 | rows 512 | columns 256 | columns 512 |
@@ -137,9 +137,9 @@ launch (an empty one takes 1.9):
 | cuFFT | 5.0 | 5.2 | | |
 
 The order of the frequencies was found bit by bit, some five instructions a bit. The
-bit reversal is one, and every kernel has it. Straight ends (`straight.h`) are for the
-planes in the cache only: a volume gains nothing from them (above). So are the kernels
-with the length in the code, for 128, 192, 256, 320 and 384.
+bit reversal is one, and every kernel has it. Straight ends (`straight.h`) and lengths in
+the code are for the planes in the cache only (`planes-in-cache.md`): a volume gains
+nothing from the first (above).
 
 Two blocks that meet at a counter wait 0.8 to 1.05 us each time.
 
@@ -168,7 +168,7 @@ a search starts (off by default, see the table):
 1. A pass that is about to launch makes a `Launch` (`lines.cuh`), which asks
    `found()` (`support.cu`) for its blocks. The launch is known by its kernel, its
    direction and its sizes. A new one runs by the rule and is noted, and
-   `_choices.blocks` looks it up in the wisdom.
+   `_choices.hear` looks it up in the wisdom.
 2. If nothing is known, the next launches of the solve are the trials. Two marks
    (`cudaEvent`) around each give its time on the card. They are read when they
    have arrived; nothing waits for them, and while the card is behind the best

@@ -782,7 +782,7 @@ MRLANG_DEVICE void middle_of(const Op& op, cplx* tile, Row Q, unsigned count, Le
  * each frequency, and transforms them back.  The exchange in shared memory
  * is bartorch's (paired_rank.cu, `fused`), with the number of coefficients
  * read at run time. */
-template <bool STRAIGHT = false, class Op, class L>
+template <class Op, class L>
 MRLANG_DEVICE void mixed_tile(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const Op& op,
 		unsigned T, cplx* tile, const Roots& turns, size_t bx, unsigned tid, unsigned nthreads)
 {
@@ -792,42 +792,6 @@ MRLANG_DEVICE void mixed_tile(cplx* B, size_t rows, size_t nx, unsigned count, s
 	const unsigned filled = (nx < P) ? (unsigned)nx : P;
 	const size_t row = bx * T;
 
-	const auto middle = [&](void) {
-
-		for (unsigned t = 0; (t < T) && (row + t < rows); t++)
-			middle_of(op, tile + t * count, Q, count, l, natural(outer, row + t) * P, outer.centred, tid, nthreads);
-
-		MRLANG_SYNC();
-	};
-
-	if constexpr (STRAIGHT) {
-
-		if (goes_straight(l, filled)) {
-
-			const auto line = [&](unsigned c) {
-
-				const unsigned t = c / count;
-
-				return (row + t < rows) ? B + (c - t * count) * apart + (row + t) * nx : nullptr;
-			};
-
-			const auto from = source<true>(line, [](const cplx* at, unsigned j) { return (nullptr != at) ? at[j] : czero(); });
-			const auto to = target<true>(line, [](cplx* at, unsigned j, cplx v) {
-
-				if (nullptr != at)
-					at[j] = v;
-			});
-
-			const InTile tiled = { tile, Q };
-
-			forward_straight<false>(from, tiled, tiled, all, l, turns, filled, tid, nthreads);
-			MRLANG_SYNC();
-			middle();
-			inverse_straight<false>(tiled, to, tiled, all, l, turns, filled, tid, nthreads);
-			return;
-		}
-	}
-
 	for (unsigned t = 0; t < T; t++)
 		for (unsigned c = 0; c < count; c++)
 			for (unsigned j = tid; j < filled; j += nthreads)
@@ -835,7 +799,11 @@ MRLANG_DEVICE void mixed_tile(cplx* B, size_t rows, size_t nx, unsigned count, s
 
 	MRLANG_SYNC();
 	forward(tile, Q, all, l, turns, filled, tid, nthreads);
-	middle();
+
+	for (unsigned t = 0; (t < T) && (row + t < rows); t++)
+		middle_of(op, tile + t * count, Q, count, l, natural(outer, row + t) * P, outer.centred, tid, nthreads);
+
+	MRLANG_SYNC();
 	inverse(tile, Q, all, l, turns, filled, tid, nthreads);
 
 	for (unsigned t = 0; (t < T) && (row + t < rows); t++)
@@ -851,6 +819,32 @@ MRLANG_DEVICE void mixed_block(cplx* B, size_t nx, unsigned count, size_t apart,
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 
 	mixed_tile(B, row + 1, nx, count, apart, l, outer, op, 1, tile, Roots{ smem }, row, tid, nthreads);
+}
+
+/* The same with the middle of that row: where the matrix is kept as a run a line
+ * (`Row` in EmitLines.cpp) it is that line's, and a line with nothing gives zeros. */
+template <class Op, class L>
+MRLANG_DEVICE auto mixed_row(cplx* B, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const cplx* table,
+		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads, int) -> decltype(op.of_row(row), void())
+{
+	const auto line = op.of_row(natural(outer, row));
+
+	if (!line.empty()) {
+
+		mixed_block(B, nx, count, apart, l, outer, table, line, smem, row, tid, nthreads);
+		return;
+	}
+
+	for (unsigned c = 0; c < count; c++)
+		for (size_t j = tid; j < nx; j += nthreads)
+			B[c * apart + row * nx + j] = czero();
+}
+
+template <class Op, class L>
+MRLANG_DEVICE void mixed_row(cplx* B, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const cplx* table,
+		const Op& op, cplx* smem, size_t row, unsigned tid, unsigned nthreads, long)
+{
+	mixed_block(B, nx, count, apart, l, outer, table, op, smem, row, tid, nthreads);
 }
 
 /* A pointer of image k where those of image 0 and 1 are `a` and `b`. */
@@ -869,7 +863,13 @@ MRLANG_DEVICE void stepped(const T*& to, const T* a, const T* b, size_t k)
 /* Flat images of many slices, frames, coils and coefficients go through a pass
  * in one launch, `ops.item(i)` the operation of image i.  With a launch for each
  * a stack of 64 slices of 192^2, 6 coils, rank 4, took 3456 a product: 50 ms on
- * the A40, against 29 as one volume. */
+ * the A40, against 29 as one volume.
+ *
+ * In the middle, blocks that follow one another are at the same rows of every image:
+ * all share the function, which comes from the card's memory once and then from its
+ * cache.  The first and the last pass go through the tiles of an image first; there
+ * the other order was slower on the A40, and so was a block that adds up all coils:
+ * its loop spills registers. */
 #if !defined(MRLANG_LINES_LIBRARY) && !defined(MRLANG_LINES_DX)
 #define MRLANG_LINES_MANY
 
@@ -937,16 +937,16 @@ template <class Ops, class L>
 __global__ MRLANG_REGISTERS(L) void inner_many_kernel(size_t rows, size_t nx, L l, Outer outer, const cplx* table, Ops ops, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const auto op = ops.item(blockIdx.y);
-	inner_block(op.r.buf[0], rows, nx, l, outer, table, op, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	const auto op = ops.item(blockIdx.x);
+	inner_block(op.r.buf[0], rows, nx, l, outer, table, op, T, reinterpret_cast<cplx*>(smem), blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 template <class Ops, class L>
 __global__ MRLANG_REGISTERS(L) void mixed_many_kernel(size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Ops ops)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const auto op = ops.item(blockIdx.y);
-	mixed_block(op.r.buf[0], nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	const auto op = ops.item(blockIdx.x);
+	mixed_block(op.r.buf[0], nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 template <class Op, class L>
@@ -967,7 +967,7 @@ template <class Op, class L>
 __global__ MRLANG_REGISTERS(L) void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	mixed_block(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	mixed_row(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x, 0);
 }
 
 template <class Op>
@@ -1405,12 +1405,11 @@ struct Mixed {
 };
 
 template <unsigned P, class Op>
-__global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+__device__ __forceinline__ void mixed_block(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem)
 {
 	using XF = typename Mixed<P>::XF;
 	using XI = typename Mixed<P>::XI;
 
-	extern __shared__ __align__(16) unsigned char smem[];
 	value* exch = reinterpret_cast<value*>(smem);
 
 	const unsigned f = threadIdx.y;
@@ -1499,6 +1498,39 @@ __global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cpl
 			line[e] = v;
 		}
 	}
+}
+
+/* With the middle of the row, as outside (`mixed_row`). */
+template <unsigned P, class Op>
+__device__ __forceinline__ auto mixed_row(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem, int)
+		-> decltype(op.of_row(nx), void())
+{
+	using XF = typename Mixed<P>::XF;
+
+	const auto line = op.of_row(natural(outer, blockIdx.x));
+
+	if (!line.empty()) {
+
+		mixed_block<P>(B, nx, apart, l, outer, line, smem);
+		return;
+	}
+
+	for (size_t j = threadIdx.x; j < nx; j += XF::block_dim.x)
+		B[threadIdx.y * apart + blockIdx.x * nx + j] = czero();
+}
+
+template <unsigned P, class Op>
+__device__ __forceinline__ void mixed_row(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op, unsigned char* smem, long)
+{
+	mixed_block<P>(B, nx, apart, l, outer, op, smem);
+}
+
+template <unsigned P, class Op>
+__global__ void __launch_bounds__(Mixed<P>::XF::max_threads_per_block) mixed(cplx* B, size_t nx, size_t apart, Length l, Outer outer, Op op)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	mixed_row<P>(B, nx, apart, l, outer, op, smem, 0);
 }
 
 } // namespace dx
@@ -1688,7 +1720,7 @@ bool pass_inner_many(size_t rows, size_t nx, Length l, const Outer& outer, Ops o
 
 		l.bare = tune().bare;
 
-		dim3 grid((unsigned)((rows + T - 1) / T), (unsigned)many);
+		dim3 grid((unsigned)many, (unsigned)((rows + T - 1) / T));
 		inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, nx, l, outer, table, ops, T);
 		return true;
 	});
@@ -1709,7 +1741,7 @@ bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Lengt
 
 		l.bare = tune().bare;
 
-		dim3 grid((unsigned)rows, (unsigned)many);
+		dim3 grid((unsigned)many, (unsigned)rows);
 		const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
 		mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
 		return true;
@@ -2463,7 +2495,7 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 	std::vector<cplx> smem(shared_of(l.P, count) / sizeof(cplx));
 
 	for (size_t row = 0; row < rows; row++)
-		mixed_block(B, nx, count, apart, l, outer, table, op, smem.data(), row, 0, 1);
+		mixed_row(B, nx, count, apart, l, outer, table, op, smem.data(), row, 0, 1, 0);
 
 	return true;
 }

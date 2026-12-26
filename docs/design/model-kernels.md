@@ -43,12 +43,12 @@ processor, against those by hand (`tests/bench_between.py`, four threads, three 
 
 One small image is up to 0.05 ms slower, which is little beside its transforms.
 
-On an A40, against those by hand (962bc50f):
+On an A40, against those by hand (volumes and fits at 962bc50f, 2-D at 8090b0bd):
 
 | | one image | four images | 16 images |
 | --- | --- | --- | --- |
 | 192^3, one coil | 0.92 to 1.02 of the time | 0.94 to 1.01 | |
-| 256^2, 8 coils | 1.34 to 1.53 (0.03 ms, Python's, since cut to a third) | 0.74 to 1.01 | 0.40 to 0.70 |
+| 256^2, 8 coils | 1.05 to 1.19 (3 to 13 us, about what Python spends more on two calls) | 0.66 to 0.89 | 0.40 to 0.70 (962bc50f) |
 
 | | by hand | by the compiler | memory added, both |
 | --- | --- | --- | --- |
@@ -58,3 +58,7 @@ On an A40, against those by hand (962bc50f):
 | the same, `mr.Voxelwise` | 4.0 s | 4.1 s | card's peak 631 MiB |
 
 The same with a budget of 8 GB, and the same T1 maps.
+
+What is left by hand waits: nothing would get quicker or smaller by it.  The kernels for
+few samples an image are a transform and a sum over samples in shared memory, much like
+gridding, which is a building block of the compiler's own kernels too.

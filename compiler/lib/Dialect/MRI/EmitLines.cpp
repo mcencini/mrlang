@@ -1557,6 +1557,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     }
     Pointwise K; // the matrix: one block per entry of the upper triangle
     int at = -1; // the argument with its table of places, if it has one
+    bool runs = false; // the table has a run for every line, not a place for every entry
     if (rows) {
       int arg = argumentOf(mix.getWeights());
       auto wtype = cast<RankedTensorType>(mix.getWeights().getType());
@@ -1566,6 +1567,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       if (Value places = mix.getPlaces()) {
         at = argumentOf(places);
         if (at < 0 || cast<RankedTensorType>(places.getType()).getRank() != d)
+          return;
+        runs = mix.getRuns();
+        if (runs && (d != 3 || !pad))
           return;
       }
       if (inside && (at >= 0 || pair))
@@ -2004,7 +2008,27 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\t\tfor (unsigned c = 0; c < count; c++)\n"
          << "\t\t\tv[c] = o[c];\n\t}\n\n";
       // Kept only at some places: zero at the others.
-      if (at >= 0)
+      if (runs)
+        // Of every line of the innermost axis one run, as the lines of a volume meet
+        // the ball or the cylinder of the samples: two numbers a line in place of one
+        // an entry (512^3: 2 MiB for 512).  A pass asks for the line once (`of_row`,
+        // lines.cuh), and leaves out those with nothing.
+        os << "\tstruct Row {\n\t\tconst Mid& m;\n\t\tsize_t from, place;\n\t\tunsigned start, length, P;\n\n"
+           << "\t\tMRLANG_DEVICE bool empty() const { return 0 == length; }\n\n"
+           << "\t\ttemplate <unsigned R>\n"
+           << "\t\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t\t{\n"
+           << "\t\t\tconst unsigned count = (0 != R) ? R : m.r.count, e = (unsigned)(g - from);\n"
+           << "\t\t\tconst unsigned on = (e < start) ? e + P - start : e - start;\n\n"
+           << "\t\t\tif (on < length) {\n\n\t\t\t\tm.template matrix<R>(place + on, v);\n\t\t\t\treturn;\n\t\t\t}\n\n"
+           << "\t\t\tMRLANG_UNROLL\n"
+           << "\t\t\tfor (unsigned c = 0; c < count; c++)\n\t\t\t\tv[c] = czero();\n\t\t}\n\t};\n\n"
+           << "\tMRLANG_DEVICE Row of_row(size_t row) const\n\t{\n"
+           << "\t\tconst unsigned both = (unsigned)r.at[2 * row + 1], P = r.P[" << d - 1 << "];\n\n"
+           << "\t\treturn Row{ *this, row * P, (size_t)(unsigned)r.at[2 * row], both & 0xffffu, both >> 16, P };\n\t}\n\n"
+           << "\ttemplate <unsigned R>\n"
+           << "\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t{\n"
+           << "\t\tof_row(g / r.P[" << d - 1 << "]).template mixed<R>(g, v);\n\t}\n\n";
+      else if (at >= 0)
         os << "\ttemplate <unsigned R>\n"
            << "\tMRLANG_DEVICE void mixed(size_t g, cplx* v) const\n\t{\n"
            << "\t\tconst unsigned count = (0 != R) ? R : r.count;\n"
@@ -2016,11 +2040,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (rows) {
       // The host takes neighbours together (lines.cuh, `middle_run`), an
       // entry of the matrix at a time, so that the loops over them vectorize.
-      if (!pair && at < 0) {
+      if (!pair && (at < 0 || runs)) {
         const std::string w = "r.w" + std::to_string(K.arg);
         const char *times = K.complex ? "cmul" : "cscale", *back = K.complex ? "cmulc" : "cscale";
         os << "#ifdef MRLANG_LINES_LIBRARY\n"
-           << "\tvoid mix_run(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
+           << "\tvoid " << (runs ? "matrix_run" : "mix_run") << "(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
            << "\t\tcplx o[MRLANG_LINES_MOST][MRLANG_LINES_RUN];\n\n"
            << "\t\tfor (unsigned hi = 0; hi < r.count; hi++) {\n\n"
            << "\t\t\tconst cplx* __restrict high = row + hi * S;\n"
@@ -2038,7 +2062,26 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\t\t\t\t\tup[e] = cadd(up[e], " << times << "(high[e], one));\n"
            << "\t\t\t\t\tto[e] = cadd(to[e], " << back << "(low[e], one));\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n"
            << "\t\tfor (unsigned c = 0; c < r.count; c++)\n"
-           << "\t\t\tmemcpy(row + c * S, o[c], sizeof(cplx) * n);\n\t}\n#endif\n\n";
+           << "\t\t\tmemcpy(row + c * S, o[c], sizeof(cplx) * n);\n\t}\n";
+        if (runs)
+          // The part of the line's run that these neighbours have, and zeros.
+          os << "\n\tvoid mix_run(size_t g, cplx* row, size_t S, size_t n) const\n\t{\n"
+             << "\t\tconst Row l = of_row(g / r.P[" << d - 1 << "]);\n"
+             << "\t\tconst size_t e = g - l.from;\n\t\tsize_t done = 0;\n\n"
+             << "\t\tauto zeros = [&](size_t to) {\n\n"
+             << "\t\t\tfor (unsigned c = 0; (done < to) && (c < r.count); c++)\n"
+             << "\t\t\t\tmemset((void*)(row + c * S + done), 0, sizeof(cplx) * (to - done));\n\t\t};\n\n"
+             << "\t\t/* Its part from the line's beginning on, where it goes past the end, is first. */\n"
+             << "\t\tfor (size_t back : { (size_t)l.P, (size_t)0 }) {\n\n"
+             << "\t\t\tconst size_t end = (size_t)l.start + l.length;\n"
+             << "\t\t\tsize_t a = (back > l.start) ? 0 : l.start - back;\n"
+             << "\t\t\tsize_t b = (end > back) ? end - back : 0;\n\n"
+             << "\t\t\ta = (a > e) ? a : e;\n\t\t\tb = (b < e + n) ? b : e + n;\n\n"
+             << "\t\t\tif (a >= b)\n\t\t\t\tcontinue;\n\n"
+             << "\t\t\tzeros(a - e);\n"
+             << "\t\t\tmatrix_run(l.place + (a + back - l.start), row + (a - e), S, b - a);\n"
+             << "\t\t\tdone = b - e;\n\t\t}\n\n\t\tzeros(n);\n\t}\n";
+        os << "#endif\n\n";
       }
       os << "\tMRLANG_DEVICE void mix(size_t g, cplx* v) const\n\t{\n"
          << "\t\tswitch (r.count) {\n";
@@ -2287,8 +2330,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       whole(J, "r.n");
     if (at >= 0) {
       for (unsigned i = 0; i < d; ++i)
-        os << "\tif ((size_t)z" << at << "_" << i << " != (size_t)r.P[" << i
-           << "])\n\t\treturn 1;\n";
+        os << "\tif ((size_t)z" << at << "_" << i << " != (size_t)"
+           << (runs && i + 1 == d ? std::string("2") : "r.P[" + std::to_string(i) + "]")
+           << ")\n\t\treturn 1;\n";
       os << "\tr.at = (const int*)a" << at << " + o" << at << ";\n"
          << "\tr.kept = (size_t)z" << K.arg << "_1;\n";
     }

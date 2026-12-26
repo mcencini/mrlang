@@ -3,12 +3,11 @@
  * pass takes its values from where the lines lie and the last puts them where they
  * go, without a trip through shared memory at either end.
  *
- * Where the lines lie in the card's cache that trip is a third of a pass.  A40, 5 MiB
- * in the cache, us a launch (1.9 of an empty one), through the tile / straight /
- * cuFFTDx, bench/transform_alone: along columns 256 7.4 / 6.0 / 9.5, 512 9.0 / 7.3 /
- * 17.6; along rows 256 7.1 / 5.8 / 5.5, 512 8.9 / 8.0 / 5.4.  Where they come from the
- * card's memory it gains nothing (docs/design/fitting-the-processor.md), and every end
- * is code of its own in every kernel: so the passes of plane.cuh have it, no others.
+ * It pays where the lines lie in the card's cache and the compiler knows the length:
+ * plane.cuh has the times and the lengths, and bench/transform_alone a transform by
+ * itself.  Where they come from the card's memory it gains nothing
+ * (docs/design/fitting-the-processor.md), and every end is code of its own in every
+ * kernel.
  *
  * An end has `line(c)`, whatever finds line c, and `get(line, e)` or `put(line, e, v)`
  * for element e.  `along`: neighbours in memory are neighbours in a line, and
@@ -216,66 +215,18 @@ MRLANG_DEVICE void odd_to(const InTile& from, const To& to, unsigned T, unsigned
 	}
 }
 
-template <class W, class From>
-MRLANG_DEVICE void twelve_from(const From& from, const InTile& to, unsigned T, unsigned P, W tw, unsigned filled, unsigned tid, unsigned nthreads)
-{
-	const unsigned N = P / 12;
-
-	for (unsigned k = tid; k < N * T; k += nthreads) {
-
-		unsigned c, j;
-		run_of<From::along>(k, T, N, &c, &j);
-
-		const auto in = from.line(c);
-		cplx* const out = to.line(c);
-		cplx r[12];
-
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < 12; i++)
-			r[i] = (j + i * N < filled) ? from.get(in, j + i * N) : czero();
-
-		twelve::down(r, tw, j, [&] (unsigned i, cplx v) { to.put(out, j + i * N, v); });
-	}
-}
-
-template <class W, class To>
-MRLANG_DEVICE void twelve_to(const InTile& from, const To& to, unsigned T, unsigned P, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
-{
-	const unsigned N = P / 12;
-
-	for (unsigned k = tid; k < N * T; k += nthreads) {
-
-		unsigned c, j;
-		run_of<To::along>(k, T, N, &c, &j);
-
-		if (j >= wanted)
-			continue;
-
-		const cplx* const in = from.line(c);
-		const auto out = to.line(c);
-		cplx r[12];
-
-		twelve::up(r, tw, j, [&] (unsigned i) { return from.get(in, j + i * N); });
-
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < 12; i++)
-			if (j + i * N < wanted)
-				to.put(out, j + i * N, r[i]);
-	}
-}
-
 /* Whether a length goes straight: a first and a last pass that are not the same, of
- * kinds there is code for.  64, 96, 128, 192, 256, 320, 384, 512, ... */
+ * kinds there is code for.  64, 128, 256, 320, 384, 512, ... */
 template <class L>
 MRLANG_DEVICE bool goes_straight(L l, unsigned filled)
 {
 	if constexpr (!std::is_same<L, Light>::value)
 		return false;
 
-	if (l.bare || (0 != halved(l, filled)) || ((1 != l.odd) && (3 != l.odd) && (5 != l.odd)))
+	if (l.bare || (0 != l.joined) || (0 != halved(l, filled)) || ((1 != l.odd) && (3 != l.odd) && (5 != l.odd)))
 		return false;
 
-	const Passes passes = passes_of(l.log2 - l.joined);
+	const Passes passes = passes_of(l.log2);
 
 	return (passes.least >= 3) && (passes.count + ((1 == l.odd) ? 0 : 1) >= 2);
 }
@@ -327,15 +278,11 @@ MRLANG_DEVICE void one_inverse(unsigned S, const From& from, const To& to, unsig
 template <bool BUT, class From, class To, class W>
 MRLANG_DEVICE void forward_straight(const From& from, const To& to, const InTile& in, unsigned T, Length l, W tw, unsigned filled, unsigned tid, unsigned nthreads)
 {
-	const Passes passes = passes_of(l.log2 - l.joined);
+	const Passes passes = passes_of(l.log2);
 	const unsigned count = passes.count - (BUT ? 1 : 0);
-	unsigned left = l.log2 - l.joined, i = 0;
+	unsigned left = l.log2, i = 0;
 
-	if (0 != l.joined) {
-
-		twelve_from(from, in, T, l.P, tw, filled, tid, nthreads);
-
-	} else if (3 == l.odd) {
+	if (3 == l.odd) {
 
 		odd_from<3>(from, in, T, l.P, tw, filled, tid, nthreads);
 
@@ -373,7 +320,7 @@ MRLANG_DEVICE void forward_straight(const From& from, const To& to, const InTile
 template <bool BUT, class From, class To, class W>
 MRLANG_DEVICE void inverse_straight(const From& from, const To& to, const InTile& in, unsigned T, Length l, W tw, unsigned wanted, unsigned tid, unsigned nthreads)
 {
-	const Passes passes = passes_of(l.log2 - l.joined);
+	const Passes passes = passes_of(l.log2);
 	const unsigned ends = (1 == l.odd) ? 1 : 0;	/* the pass of the power of two that ends all */
 	unsigned done = 0, i = passes.count;
 
@@ -401,8 +348,6 @@ MRLANG_DEVICE void inverse_straight(const From& from, const To& to, const InTile
 
 	if (0 != ends)
 		one_inverse(passes.steps(0), in, to, T, l.P, done, tw, wanted, tid, nthreads);
-	else if (0 != l.joined)
-		twelve_to(in, to, T, l.P, tw, wanted, tid, nthreads);
 	else if (3 == l.odd)
 		odd_to<3>(in, to, T, l.P, tw, wanted, tid, nthreads);
 	else
@@ -414,7 +359,7 @@ template <class From, class To, class W, class Start, class Op>
 MRLANG_DEVICE void there_and_back_straight(const From& from, const To& to, const InTile& in, unsigned T, Length l, W tw, unsigned filled, unsigned centred,
 		unsigned live, unsigned tid, unsigned nthreads, const Start& start, const Op& op)
 {
-	const Passes passes = passes_of(l.log2 - l.joined);
+	const Passes passes = passes_of(l.log2);
 
 	forward_straight<true>(from, in, in, T, l, tw, filled, tid, nthreads);
 

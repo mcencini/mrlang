@@ -104,7 +104,7 @@ machine, trials, wisdom.
 | slabs, streams, what stays on the host | `slabs.h` | `_stream.py` |
 | passes of an operator over memory | `counts.h` | `_counts.py` |
 | their seconds on a card, on a processor | `card.h`, `host.h` | `_choices.py`, `_host.py` |
-| machines known by name, fitted numbers, which ways a trial compares, and that a leaner one is worth a twentieth more time | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
+| machines known by name, fitted numbers, which ways a trial compares, and that a leaner one is worth a little more time | `machines.h` (numbers by `tools/fit_cost.py --write`) | `_choices.py`, `_host.py` |
 | schedule of the convolution, slots, units | `schedules.h` | `_schedules.py` |
 | what may be planned with, a solver's arrays on the host, patches that stay recorded | `budget.h` | `_stream.py`, `_keeping.py` |
 | patches of a network in a pass, from a CUDA graph or not, planes of WCRR in a pass | `patches.h` | `_denoiser.py`, `_wcrr.py`, which time the passes |
@@ -134,7 +134,7 @@ gap marked "?" has never been measured.
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal, inside the transform; none for forward and adjoint | never timed against a generated one. Iterations use the normal, which does not call them; `A` and `A.H` run once a solve, one pass each beside the transform's | `mri.gather` inside the transform's last or first pass: one pass less, no grid of all places |
-| `series.cu` | passes between maps and images: `mri-share-places`, as fast or faster (model-kernels.md); with few samples an image (`k_there`, `k_back`): none | none on the A40, but for a single 2-D image; the few samples not comparable | a transform along one axis and a sum along the other in one kernel |
+| `series.cu` | passes between maps and images: `mri-share-places`, as fast or faster (model-kernels.md); with few samples an image (`k_there`, `k_back`): none | none on the A40, but for 3 to 13 us with a single 2-D image; the few samples not comparable | a transform along one axis and a sum along the other in one kernel |
 | `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |

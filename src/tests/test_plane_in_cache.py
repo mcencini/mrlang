@@ -8,6 +8,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang._apply import _memref
+from mrlang._layout import _Lines
 from mrlang._linop import keep_places, resolved
 from mrlang._native import Ends
 from test_frontend import _host_line_kernel, ctypes_int
@@ -112,18 +113,10 @@ def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     assert abs(parts.sum() / dot - 1) < 1e-5
 
 
-@pytest.mark.parametrize(
-    "plane, define",
-    [
-        ((64, 96), ()),
-        ((128, 128), ()),  # a kernel of its own
-        ((128, 128), ("MRLANG_PLANE_LENGTHS(X)=",)),
-        ((128, 128), ("MRLANG_PLANE_STRAIGHT=false", "MRLANG_PLANE_LENGTHS(X)=")),
-    ],
-)
-def test_lines_straight_from_the_cache(plane, define, tmp_path):
-    """Lengths whose ends skip shared memory (straight.h), and the ways beside them."""
-    op, x = at_its_own_size(1, 2, *plane)
+@pytest.mark.parametrize("define", [(), ("MRLANG_PLANE_LENGTHS(X)=",)])
+def test_lengths_with_a_kernel_of_their_own(define, tmp_path):
+    """Their lines skip shared memory at the ends (straight.h); and the general way."""
+    op, x = at_its_own_size(1, 2, 128, 128)
     y, together = ran(op, x, tmp_path, processors=8, define=define)
     assert together >= 1
     want = op(x)
@@ -137,6 +130,24 @@ def test_narrow_columns(columns, tmp_path):
     narrow = [f"MRLANG_PLANE_COLUMNS={columns}"]
     y, together = ran(op, x, tmp_path, define=narrow)
     assert together >= 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("places", [5, 40])
+def test_places_along_the_readout(places, storage, tmp_path):
+    """A volume with a pattern alike along its last axis: a few places at a time are
+    brought in front of their planes."""
+    g = torch.Generator().manual_seed(7)
+    shape, coils = (24, 16, places), 3
+    maps, x = complexes(coils, *shape, generator=g), complexes(*shape, generator=g)
+    C = mr.Coils(maps, shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    K = _Lines((torch.rand(24, 16, 1, generator=g) < 0.4).float(), C.oshape)
+    op = C.H @ F.H @ K @ F @ C
+    y, together = ran(op, x, tmp_path)
+    assert together > 1  # rounds
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
 

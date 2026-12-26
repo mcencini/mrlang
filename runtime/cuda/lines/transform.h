@@ -87,13 +87,13 @@ MRLANG_DEVICE cplx czero(void) { cplx z; z.x = 0.f; z.y = 0.f; return z; }
  * directly, m values at a time, so it costs m multiply-adds a value.  An
  * odd part above MRLANG_LINES_ONCE is taken as two such stages where it is
  * a product (45 = 5 9: 14 multiplications, not 45).  Matrices that are not
- * cubes come at such lengths: 180, 216, 230. */
+ * cubes come at such lengths: 180, 216, 230.  At once 9, 15, 21 and 25 would need the
+ * kernel for all factors (`Heavy`), which has too few registers: A40, 256 x 240^2, 8
+ * coils, 33.8 ms with 15 and 11.8 with 3 5. */
 #ifndef MRLANG_LINES_ODD
 #define MRLANG_LINES_ODD 31
 #endif
-#ifndef MRLANG_LINES_ONCE
-#define MRLANG_LINES_ONCE 25
-#endif
+#define MRLANG_LINES_ONCE 7
 
 /* A length: P = odd << log2. */
 struct Length {
@@ -900,86 +900,6 @@ struct twelve {
 		step[3] = cmul(step[1], step[2]);
 	}
 
-	/* The twelve values of place j of N, and `put(i, v)` for what goes to place j + i N. */
-	template <class W, class Put>
-	MRLANG_DEVICE static void down(cplx (&r)[12], W tw, unsigned j, const Put& put)
-	{
-		cplx part[3], step[4];
-
-		MRLANG_UNROLL
-		for (unsigned b = 0; b < 4; b++)
-			three<-1>(r[value(0, b)], r[value(1, b)], r[value(2, b)]);
-
-		turns(part, step, tw, j);
-
-		MRLANG_UNROLL
-		for (unsigned p = 0; p < 3; p++) {
-
-			cplx v[4];
-
-			MRLANG_UNROLL
-			for (unsigned b = 0; b < 4; b++)
-				v[b] = r[value(p, b)];
-
-			butterfly<2>::forward(v);
-
-			MRLANG_UNROLL
-			for (unsigned b = 0; b < 4; b++) {
-
-				const unsigned q = within(p, mirrored(b));
-				cplx o = v[b];
-
-				if (0 != q)
-					o = cmul(o, step[q]);
-
-				if (0 != p)
-					o = cmul(o, part[p]);
-
-				put(p * 4 + mirrored(q), o);
-			}
-		}
-	}
-
-	/* The way back: `get(i)` gives what lies at place j + i N. */
-	template <class W, class Get>
-	MRLANG_DEVICE static void up(cplx (&r)[12], W tw, unsigned j, const Get& get)
-	{
-		cplx part[3], step[4];
-
-		turns(part, step, tw, j);
-
-		MRLANG_UNROLL
-		for (unsigned p = 0; p < 3; p++) {
-
-			cplx v[4];
-
-			MRLANG_UNROLL
-			for (unsigned b = 0; b < 4; b++) {
-
-				const unsigned q = within(p, mirrored(b));
-				cplx o = get(p * 4 + mirrored(q));
-
-				if (0 != q)
-					o = cmulc(o, step[q]);
-
-				if (0 != p)
-					o = cmulc(o, part[p]);
-
-				v[b] = o;
-			}
-
-			butterfly<2>::inverse(v);
-
-			MRLANG_UNROLL
-			for (unsigned b = 0; b < 4; b++)
-				r[value(p, b)] = v[b];
-		}
-
-		MRLANG_UNROLL
-		for (unsigned b = 0; b < 4; b++)
-			three<1>(r[value(0, b)], r[value(1, b)], r[value(2, b)]);
-	}
-
 	template <class W>
 	MRLANG_DEVICE static void forward(cplx* tile, Row Q, unsigned T, unsigned P, W tw, unsigned filled, unsigned tid, unsigned nthreads)
 	{
@@ -991,13 +911,44 @@ struct twelve {
 			split(k, T, &c, &j);
 
 			cplx* const at = tile + (size_t)j * Q + c;
-			cplx r[12];
+			cplx r[12], part[3], step[4];
 
 			MRLANG_UNROLL
 			for (unsigned i = 0; i < 12; i++)
 				r[i] = (j + i * N < filled) ? at[i * by] : czero();
 
-			down(r, tw, j, [&] (unsigned i, cplx v) { at[i * by] = v; });
+			MRLANG_UNROLL
+			for (unsigned b = 0; b < 4; b++)
+				three<-1>(r[value(0, b)], r[value(1, b)], r[value(2, b)]);
+
+			turns(part, step, tw, j);
+
+			MRLANG_UNROLL
+			for (unsigned p = 0; p < 3; p++) {
+
+				cplx v[4];
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++)
+					v[b] = r[value(p, b)];
+
+				butterfly<2>::forward(v);
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++) {
+
+					const unsigned q = within(p, mirrored(b));
+					cplx o = v[b];
+
+					if (0 != q)
+						o = cmul(o, step[q]);
+
+					if (0 != p)
+						o = cmul(o, part[p]);
+
+					at[(p * 4 + mirrored(q)) * by] = o;
+				}
+			}
 		}
 	}
 
@@ -1015,9 +966,40 @@ struct twelve {
 				continue;
 
 			cplx* const at = tile + (size_t)j * Q + c;
-			cplx r[12];
+			cplx r[12], part[3], step[4];
 
-			up(r, tw, j, [&] (unsigned i) { return at[i * by]; });
+			turns(part, step, tw, j);
+
+			MRLANG_UNROLL
+			for (unsigned p = 0; p < 3; p++) {
+
+				cplx v[4];
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++) {
+
+					const unsigned q = within(p, mirrored(b));
+					cplx o = at[(p * 4 + mirrored(q)) * by];
+
+					if (0 != q)
+						o = cmulc(o, step[q]);
+
+					if (0 != p)
+						o = cmulc(o, part[p]);
+
+					v[b] = o;
+				}
+
+				butterfly<2>::inverse(v);
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < 4; b++)
+					r[value(p, b)] = v[b];
+			}
+
+			MRLANG_UNROLL
+			for (unsigned b = 0; b < 4; b++)
+				three<1>(r[value(0, b)], r[value(1, b)], r[value(2, b)]);
 
 			MRLANG_UNROLL
 			for (unsigned i = 0; i < 12; i++)

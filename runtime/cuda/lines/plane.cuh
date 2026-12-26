@@ -25,15 +25,19 @@
 
 namespace mrlang_lines MRLANG_LOCAL {
 
-/* The lines go straight between the plane and a thread's registers (straight.h); 0 for
- * a comparison. */
-#ifndef MRLANG_PLANE_STRAIGHT
-#define MRLANG_PLANE_STRAIGHT true
-#endif
-
-/* The lengths, of both axes, that have a kernel of their own. */
+/* The lengths, of both axes, that have a kernel of their own, whose lines go straight
+ * between the plane and a thread's registers (straight.h).  Either without the other
+ * gains nothing.  A40, 8 coils, ms, before / length in the code / straight / both:
+ *
+ *     256 x 128^2   2.64    2.57    3.79    2.06
+ *     192 x 192^2   4.41    4.29    6.50    4.16    not worth a kernel in every library
+ *     256 x 256^2  10.80   10.68   17.34   11.20
+ *     128 x 320^2   9.86    9.81   10.07    8.02
+ *     96 x 384^2   14.65   14.48   16.47   12.61
+ *
+ * With a matrix across coefficients there are none: planes hardly ever fit then. */
 #ifndef MRLANG_PLANE_LENGTHS
-#define MRLANG_PLANE_LENGTHS(X) X(128) X(192) X(256) X(320) X(384)
+#define MRLANG_PLANE_LENGTHS(X) X(128) X(320) X(384)
 #endif
 
 /* MRLANG_PLANES: 0 never, 1 where they fit (support.cu). */
@@ -195,7 +199,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			if (x0 < a.n1) {
 
 				const auto in = m.in(m.at(anew(image + own)));
-				strided_tile<MRLANG_PLANE_STRAIGHT>(fwd, l0, ToPlane<decltype(in)>{ in, mine }, true, T0, tile, r0, bx, 0, tid, n);
+				strided_tile<(0 != FIXED)>(fwd, l0, ToPlane<decltype(in)>{ in, mine }, true, T0, tile, r0, bx, 0, tid, n);
 			}
 
 			meet(met, a.K);
@@ -203,9 +207,9 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
 
 				if constexpr (Many::rows)
-					mixed_tile<MRLANG_PLANE_STRAIGHT>(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
+					mixed_tile(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 				else
-					inner_tile<MRLANG_PLANE_STRAIGHT>(W, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
+					inner_tile<(0 != FIXED)>(W, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 
 				MRLANG_SYNC();
 			}
@@ -215,7 +219,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			if (x0 < a.n1) {
 
 				const auto out = m.out(m.at(anew(image + own)));
-				strided_tile<MRLANG_PLANE_STRAIGHT>(back, l0, FromPlane<decltype(out)>{ out, mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
+				strided_tile<(0 != FIXED)>(back, l0, FromPlane<decltype(out)>{ out, mine, sum, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
 			}
 		}
 
@@ -327,13 +331,18 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 
 	bool gone = false;
 
-	/* A trip through the cache takes a sixth less with the length in the code (A40, 256,
-	 * bench/transform_alone: 6.0 and 5.1 us). */
-	switch (((l0.P == l1.P) && !l0.bare) ? l0.P : 0) {
+	if constexpr (!Many::rows) {
+
+		switch (((l0.P == l1.P) && !l0.bare) ? l0.P : 0) {
 #define MRLANG_PLANE_CASE(N) case N: gone = launch(Light{ l0 }, Light{ l1 }, std::integral_constant<unsigned, N>()); break;
-	MRLANG_PLANE_LENGTHS(MRLANG_PLANE_CASE)
+		MRLANG_PLANE_LENGTHS(MRLANG_PLANE_CASE)
 #undef MRLANG_PLANE_CASE
-	default: gone = general();
+		default: gone = general();
+		}
+
+	} else {
+
+		gone = general();
 	}
 
 	if (gone)

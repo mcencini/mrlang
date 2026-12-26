@@ -16,8 +16,10 @@ namespace mrlang::planes {
 constexpr size_t MOST = size_t(1) << 19;
 
 /// The places of the working memory that a launch of a pass over flat images fills: some
-/// 10 us have to be little beside it.
-constexpr size_t LAUNCH = size_t(1) << 22;
+/// 10 us have to be little beside it, and the more images the oftener the function of the
+/// middle comes from the cache.  A40, with 2^22, 2^23 and 2^24 places, ms: an iteration of CG,
+/// 128 x 256^2, 6 coils, rank 4 58.7, 56.7, 56.3; 20 x 384^2, 8 coils 3.51, 3.37, 3.29.
+constexpr size_t LAUNCH = size_t(1) << 23;
 
 /// How many of `count` images that hold so many places each go together.
 constexpr size_t together(size_t held, size_t count, size_t places = LAUNCH) {
@@ -27,6 +29,9 @@ constexpr size_t together(size_t held, size_t count, size_t places = LAUNCH) {
 
 /// What two blocks of 256 threads leave of a processor's registers: no third one.
 constexpr int TOGETHER = 2;
+
+/// Bytes of shared memory a processor gives its blocks, a little less than there are.
+constexpr size_t ROOM = 100 << 10;
 
 /// Values of shared memory of a line kernel's block: its table, spread, and a tile of T
 /// lines, which leaves room for that but with sixteen lines.
@@ -44,7 +49,7 @@ inline double steps(int64_t n) {
   if (odd == 1)
     return std::max(twos, 1.0);
   int64_t outer = odd;
-  if (odd > 25) // MRLANG_LINES_ONCE
+  if (odd > 7) // MRLANG_LINES_ONCE
     for (int64_t a = 3; a < 32; a += 2)
       if (odd % a == 0 && odd <= a * a) {
         outer = a;

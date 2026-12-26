@@ -350,8 +350,9 @@ class Voxelwise:
     which is what products alone do soon.  So ``mr.irgnm`` makes its last step with
     ``fista``, of at most ``last`` iterations (0: like the others): in BART's
     IR-FLASH example T1 is then 0.8 % from where long runs end, and 1.9 % without;
-    in its scan of the NIST phantom 150 leave half the noise in T1 that 40 do.  In
-    volumes of a few hundred spokes an image it gained nothing for 40 % more time.
+    in its scan of the NIST phantom 150 leave half the noise in T1 that 40 do.  By
+    default 40 for a series of slices and none for volumes: with the few spokes an
+    image has there, it takes 1.6 times the products and ends further from the truth.
     Where the signal says as much about every parameter, as a Look-Locker train,
     ``fista`` is slower but ends closer to the truth in as many Newton steps.
     A fit that is differentiated ends like it began.
@@ -379,11 +380,17 @@ class Voxelwise:
         iters: int = 5,
         cg_iters: int = 3,
         damping: float | None = None,
-        last: int = 40,
+        last: int | None = None,
     ) -> None:
         self.rho, self.iters, self.cg_iters = float(rho), int(iters), int(cg_iters)
         self.damping = None if damping is None else float(damping)
-        self.last = int(last)
+        self.last = None if last is None else int(last)
+
+    def ending(self, spatial: Sequence[int]) -> int:
+        """Iterations of ``fista`` in the last step for maps of this shape."""
+        if self.last is None:
+            return 40 if len(spatial) < 3 else 0
+        return self.last
 
 
 class WithinVoxels(LinearOperator):

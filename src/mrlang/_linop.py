@@ -1024,6 +1024,11 @@ class Mix(_Weighted):
     number where the matrix is zero.  :func:`keep_places` makes both.  This is
     bartorch's function kept only where the samples reach (``compress_psf``
     in src/csrc/substitute/nufft_finufft.c).
+
+    With ``runs`` one run is kept of every line along the last axis, and
+    ``places`` is ``(*trailing without the last, 2)``: the column of ``weights``
+    where the run lies, and its start and, 16 bits up, its length.  A run may go
+    past the end of the line and on from its beginning.  :func:`keep_runs` cuts one.
     """
 
     def __init__(
@@ -1034,6 +1039,7 @@ class Mix(_Weighted):
         storage: torch.dtype | None = None,
         packed: bool = False,
         places: torch.Tensor | None = None,
+        runs: bool = False,
     ) -> None:
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
@@ -1043,9 +1049,15 @@ class Mix(_Weighted):
                 raise ValueError(
                     "places are an int32 table for a packed matrix of (entries, kept)"
                 )
-            if int(places.max()) >= weights.shape[1]:
+            last = (
+                places[..., 0].long() + places[..., 1].bitwise_right_shift(16) - 1
+                if runs
+                else places
+            )
+            if int(last.max()) >= weights.shape[1]:
                 raise ValueError("a place lies past the entries that are kept")
             self.places = places.contiguous()
+        self.runs = bool(runs)
         self.axis = axis % rank
         weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         self.packed = bool(packed)
@@ -1064,6 +1076,10 @@ class Mix(_Weighted):
         trail = tuple(weights.shape[1 if self.packed else 2 :])
         if self.places is not None:
             trail = tuple(self.places.shape)
+            if runs:
+                if trail[-1] != 2 or self.ishape[-1] >= 1 << 15:
+                    raise ValueError("runs are two numbers for a line of up to 32767")
+                trail = (*trail[:-1], self.ishape[-1])
         if (
             trail
             and trail != self.ishape[rank - len(trail) :]
@@ -1110,6 +1126,7 @@ class Mix(_Weighted):
         w = as_given(self)
         wtype = _tensor_type(w.dim(), w.dtype)
         attrs = f"axis = {self.axis}" + (", packed = true" if self.packed else "")
+        attrs += ", runs = true" if self.runs else ""
         at = types = ""
         if self.places is not None:
             ptype = _tensor_type(self.places.dim(), torch.int32)
@@ -1297,6 +1314,35 @@ def keep_places(
     places[~flat] = -1
     kept = packed.reshape(packed.shape[0], -1)[:, flat].contiguous()
     return kept, places.reshape(mask.shape).contiguous()
+
+
+def run_places(first: torch.Tensor, length: torch.Tensor) -> torch.Tensor:
+    """The table of a :class:`Mix` with ``runs`` whose lines keep ``length`` entries
+    from entry ``first`` on, one line's after the other's."""
+    before = torch.cumsum(length.reshape(-1).long(), 0).reshape(length.shape) - length
+    if int(before[(-1,) * before.dim()]) >= 1 << 31:
+        raise ValueError("a table of runs reaches 2^31 entries")
+    both = first.int() | length.int().bitwise_left_shift(16)
+    return torch.stack((before.int(), both), -1).contiguous()
+
+
+def keep_runs(packed: torch.Tensor, places: torch.Tensor) -> torch.Tensor:
+    """The entries ``(..., *trailing)`` that a table of runs keeps, ``(..., kept)``."""
+    n, d = packed.shape[-1], places.dim() - 1
+    e = torch.arange(n, device=packed.device)
+    both = places[..., 1]
+    start, length = both.bitwise_and(0xFFFF), both.bitwise_right_shift(16)
+    lines = packed.reshape(*packed.shape[: packed.dim() - d - 1], -1, n)
+    kept, size = [], 1 << 16  # lines at a time: an index is four times the entries
+    for i in range(0, start.numel(), size):
+        s = start.reshape(-1)[i : i + size, None]
+        on = e < length.reshape(-1)[i : i + size, None]
+        kept.append(
+            lines[..., i : i + size, :].gather(
+                -1, ((s + e) % n).expand(*lines.shape[:-2], -1, -1)
+            )[..., on]
+        )
+    return torch.cat(kept, -1)
 
 
 class Dwt(LinearOperator):
