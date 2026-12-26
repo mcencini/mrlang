@@ -14,6 +14,7 @@
 
 #include "across.cuh"
 #include "made.cuh"
+#include "middle.cuh"
 #ifdef __CUDACC__
 #include "turned.cuh"
 #endif
@@ -287,84 +288,6 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 	}
 }
 
-/* `columned_block` with a matrix across coefficients: the lines of all of them at T places
- * lie side by side in one tile.  The passes around it go a coefficient at a time: four
- * places of four coefficients there took 13.5 and 35.2 ms for 11.0 and 15.3 on an A40
- * (192^3, 8 coils), though the maps were read once for all. */
-template <class W>
-struct Across {
-
-	const Columned f;
-	const W* matrix;
-	cplx* work;		/* a coil's volume of each coefficient, one behind the other */
-	Length first, l;
-	const cplx* table;
-	unsigned T;
-};
-
-template <unsigned R, class W>
-MRLANG_DEVICE void across_block(const Across<W>& a, cplx* smem, size_t bx, size_t by, unsigned tid, unsigned nthreads)
-{
-	const Length l = a.l;
-	const unsigned P = l.P, T = a.T;
-	const Row Q(across_pitch(R, T));
-	const Roots turns{ smem };
-	const size_t nx = a.f.n[2], x0 = bx * T, apart = a.f.n[0] * P * nx;
-	cplx* const tile = staged(smem, a.table, l, tid, nthreads);
-	cplx* const lines = a.work + by * P * nx + x0;
-
-	for (unsigned k = tid; k < P * T; k += nthreads) {
-
-		unsigned x, j;
-		split(k, T, &x, &j);
-
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			tile[(size_t)j * Q + c * T + x] = (x0 + x < nx) ? lines[c * apart + j * nx + x] : czero();
-	}
-
-	MRLANG_SYNC();
-	forward(tile, Q, R * T, l, turns, P, tid, nthreads);
-
-	const W* const row = a.matrix + order(a.first, (unsigned)by) * a.f.apart[0];
-	const float scale = 1.f / ((float)P * (float)a.first.P);
-
-	for (unsigned k = tid; k < P * T; k += nthreads) {
-
-		unsigned x, e;
-		split(k, T, &x, &e);
-
-		cplx v[R];
-		cplx* const at = tile + (size_t)e * Q + x;
-
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			v[c] = at[c * T];
-
-		across<R>(v, row + order(l, e) * a.f.apart[1], a.f.entry, scale);
-
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			at[c * T] = v[c];
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, R * T, l, turns, P, tid, nthreads);
-
-	for (unsigned k = tid; k < P * T; k += nthreads) {
-
-		unsigned x, j;
-		split(k, T, &x, &j);
-
-		if (x0 + x >= nx)
-			continue;
-
-		MRLANG_UNROLL
-		for (unsigned c = 0; c < R; c++)
-			lines[c * apart + j * nx + x] = tile[(size_t)j * Q + c * T + x];
-	}
-}
-
 #ifdef __CUDACC__
 
 /* Without the other kernels' limit of registers: with 64 and 96 for 124 the normal of
@@ -389,33 +312,6 @@ inline bool columned_middle(const Columned& f, cplx* work, Length first, Length 
 	return cudaSuccess == cudaGetLastError();
 }
 
-template <unsigned R, class W>
-__global__ void across_kernel(Across<W> a)
-{
-	extern __shared__ __align__(16) unsigned char smem[];
-	across_block<R>(a, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
-}
-
-/* For one number of coefficients: a function of its own for the parts of a unit. */
-template <unsigned R, class W>
-bool launch_across(const Across<W>& a)
-{
-	static const Room room = room_of(across_kernel<R, W>);
-	/* A40, 8 coils, ms of these launches with 64, 128 and 256: 192^3 9.9, 7.8, 6.6;
-	 * 256^3, 4 coils, 12.1, 9.1, 7.8. */
-	const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
-	const dim3 grid((unsigned)((a.f.n[2] + a.T - 1) / a.T), (unsigned)a.f.n[0]);
-
-	across_kernel<R, W><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a);
-	return cudaSuccess == cudaGetLastError();
-}
-
-template <class W>
-bool across_pass(const Across<W>& a)
-{
-	return by_rank(a.f.rank, [&](auto count) { return launch_across<decltype(count)::value, W>(a); });
-}
-
 template <class Op>
 bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned)
 {
@@ -423,12 +319,6 @@ bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned)
 }
 
 #else
-
-/* A block as one thread that has every place, or as many as a card has
- * (tests/lanes_on_host.h). */
-#ifndef MRLANG_FOLD_BLOCK
-#define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
-#endif
 
 inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
 {
@@ -446,30 +336,6 @@ inline bool columned_middle(const Columned& f, cplx* work, Length first, Length 
 		}
 
 	return true;
-}
-
-template <class W>
-bool across_pass(const Across<W>& a)
-{
-	std::vector<cplx> smem(shared_of(a.l.P, across_pitch((unsigned)a.f.rank, a.T)) / sizeof(cplx));
-
-	return by_rank(a.f.rank, [&](auto count) {
-
-		constexpr unsigned R = decltype(count)::value;
-
-		for (size_t by = 0; by < a.f.n[0]; by++)
-			for (size_t bx = 0; bx < (a.f.n[2] + a.T - 1) / a.T; bx++) {
-
-				const auto run = [&](unsigned tid, unsigned nthreads) {
-
-					across_block<R>(a, smem.data(), bx, by, tid, nthreads);
-				};
-
-				MRLANG_FOLD_BLOCK(a.l.P * a.T, run);
-			}
-
-		return true;
-	});
 }
 
 template <class Op>
@@ -712,14 +578,21 @@ int columned(const Columned& f, const Map& map)
 
 	const Geom m = { rows, rows, 0, rows, 0, z.P, z.P, 0, 0, 0 };
 
+	const auto across_of = [&](const auto* matrix) {
+
+		using M = std::remove_const_t<std::remove_pointer_t<decltype(matrix)>>;
+		return Across<M>{ matrix, work, z, y, twiddles(y.P), over_y, (unsigned)f.rank, f.n[0], f.n[2],
+				{ f.apart[0], f.apart[1] }, f.entry, 1.f / ((float)y.P * (float)z.P) };
+	};
+
 	const auto middle = [&] {
 
 		if constexpr (std::is_void<W>::value)
 			return columned_middle(f, work, z, y, over_y);
 		else if constexpr (std::is_same<W, float>::value)
-			return across_pass(Across<W>{ f, f.matrix, work, z, y, twiddles(y.P), over_y });
+			return across_pass(across_of(f.matrix));
 		else
-			return across_pass(Across<W>{ f, f.turned, work, z, y, twiddles(y.P), over_y });
+			return across_pass(across_of(f.turned));
 	};
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
@@ -744,19 +617,5 @@ int columned(const Columned& f, const Map& map)
 #endif
 
 } // namespace mrlang_lines
-
-/* The parts of a unit with a matrix of entries `W` (MRLANG_FIRST, lines.cuh): from the
- * fourth on a number of coefficients each. */
-#define MRLANG_ACROSS(R, W) template bool mrlang_lines::launch_across<R, W>(const mrlang_lines::Across<W>&);
-
-#ifndef MRLANG_PART
-#define MRLANG_ACROSS_OF(W)
-#elif 0 == MRLANG_PART
-#define MRLANG_ACROSS_OF(W) extern MRLANG_ACROSS(1, W) extern MRLANG_ACROSS(2, W) extern MRLANG_ACROSS(3, W) extern MRLANG_ACROSS(4, W) extern MRLANG_ACROSS(5, W) extern MRLANG_ACROSS(6, W) extern MRLANG_ACROSS(7, W) extern MRLANG_ACROSS(8, W)
-#elif 4 <= MRLANG_PART
-#define MRLANG_ACROSS_OF(W) MRLANG_ACROSS(MRLANG_PART - 3, W)
-#else
-#define MRLANG_ACROSS_OF(W)
-#endif
 
 #endif

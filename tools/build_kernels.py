@@ -31,7 +31,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _apply, _coils, _encodings, _lattice, _layout  # noqa: E402
+from mrlang import _apply, _coils, _encodings, _lattice, _layout, _wave  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
@@ -576,6 +576,21 @@ def catalog() -> list[mr.LinearOperator]:
     for f in mr.Wave(c(2, 2, 2, 2), 4, phase, mask=r(2, 2, 1))._factors():
         if type(f) in (mr.Diagonal, mr.Sampling):
             ops.extend([f, f.H])
+    # The normal where the pattern has one value a readout, with a matrix there: a
+    # basis, slices excited together (each with a phase of its own along the wave, or
+    # not), and both, when the coefficients of a slice share its map.
+    for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):
+        small, over = (2,) * ndim, (*(2,) * (ndim - 1), 4)
+        lines = (3, *over[:-1], 1)
+        phases = torch.ones(over), torch.ones(2, *over)
+        phases = [p.to(torch.complex64) for p in phases]
+        shared = mr.Coils(c(2, 1, *small), (2, *small), storage=storage)
+        own = mr.Coils(c(2, 2, *small), (2, *small), storage=storage)
+        served = _coils.Served(c(2, 1, *small), 2, storage)
+        ops.append(_wave._line_normal(shared, r(*lines), phases[0], True))
+        for C, some in ((shared, phases[:1]), (own, phases), (served, phases)):
+            for phase in some:
+                ops.append(_wave._line_normal(C, c(*lines), phase, True))
     # Wave with the acquired phase encodes given as positions: the chain in
     # front of the gather, and the normal with one function on the grid.
     for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):

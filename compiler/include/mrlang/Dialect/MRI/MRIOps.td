@@ -66,8 +66,7 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
 
     With `each`, the weights may be shorter than the codomain along its second
     axis: every entry then serves as many neighbours, such as the coil maps of a
-    slice all its coefficients.  Kernels that read weights so exist for a few
-    products; there is no plain one.
+    slice all its coefficients.
   }];
   let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded,
                        UnitAttr:$each);

@@ -164,7 +164,10 @@ def test_waves_of_several_slices(spatial, kind, way, basis):
     over = (*spatial[:-1], readout)
     maps, lead = cplx(SETS, COILS, *spatial), (frames,) if basis else ()
     B = torch.linalg.qr(cplx(frames, frames))[0][:2].contiguous() if basis else None
-    psf = unit(*((SETS,) if way in ("psf", "both") else ()), *over)
+    each = (SETS,) if way in ("psf", "both") else ()
+    psf = unit(*each, *over)
+    if d == 3:  # a factor for each gradient, as the normal's kernels want it
+        psf = unit(*each, over[0], 1, over[2]) * unit(*each, 1, *over[1:])
     if kind == "mask":
         along = (*spatial[:-1], 1)
         how = {"mask": (torch.rand(*lead, *along) < 0.6).float()}
@@ -198,6 +201,38 @@ def test_waves_of_several_slices(spatial, kind, way, basis):
     assert rel(A.N(x), A.H(want)) < 1e-5
 
 
+@pytest.mark.parametrize("basis", [False, True], ids=["image", "basis"])
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+def test_a_wave_keeps_one_weight_a_readout(spatial, basis):
+    """The normal of slices, or of a basis, holds nothing over the longer readout but
+    the phase of a slice, or two factors of it in a volume, and runs as one kernel."""
+    d, readout, frames = len(spatial), 20, 5
+    B = torch.linalg.qr(torch.randn(frames, frames))[0][:2].contiguous()
+    psf = unit(*spatial[:-1], readout)
+    if d == 3:
+        psf = unit(spatial[0], 1, readout) * unit(1, spatial[1], readout)
+    mask = (torch.rand(*((frames,) if basis else ()), *spatial[:-1], 1) < 0.6).float()
+    how = {"mask": mask, "basis": B if basis else None}
+    slices = cplx(SETS, COILS, *spatial), unit(SETS, *spatial[:-1], 1)
+    encodings = [mr.Wave(slices[0], readout, psf, slice_phase=slices[1], **how)]
+    if basis:
+        encodings.append(mr.Wave(slices[0][0], readout, psf, **how))
+    for A in encodings:
+        weights = [getattr(f, "op", f) for f in A.N._factors()]
+        weights = [w.weights for w in weights if hasattr(w, "weights")]
+        long = [w for w in weights if w.shape[-1] == readout]
+        assert max(w.untyped_storage().nbytes() // 8 for w in long) <= (
+            psf.numel() if d == 2 else spatial[1] * readout
+        )
+        whole = [w for w in weights if w.shape[-1] == 1]
+        assert whole and all(
+            w.untyped_storage().nbytes() // w.element_size() == w.numel() for w in whole
+        )
+        x = cplx(*A.ishape)
+        assert rel(A.N(x), A.H(A(x))) < 1e-5
+        assert "1 fused kernel" in A.N.plan() or "1 kernels" in A.N.plan()
+
+
 def test_sets_of_maps_kept_as_kernels():
     """The maps that each set's kernels stand for, for every encoding."""
     core, mask = cplx(SETS, COILS, 5, 5), (torch.rand(12, 1) < 0.6).float()
@@ -223,7 +258,7 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
     """Frames and contrasts beside each other, where a kernel takes them so."""
     from mrlang import _encodings, _layout
 
-    made, found = [], _encodings._slices_in_one_pass
+    made, found, seen = [], _encodings._slices_in_one_pass, []
     monkeypatch.setattr(_layout, "takes_with_basis", lambda *a: True)
     monkeypatch.setattr(
         _encodings,
@@ -241,6 +276,10 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
     A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
     x = cplx(*A.ishape)
     assert rel(A.N(x), A.H(A(x))) < 1e-6
+    monkeypatch.setattr(_layout, "_one_pass", lambda D, *a: seen.append(D))
+    _layout.apart(A.N, torch.device("cpu"))
+    # One set of maps for all the items, and for all the coefficients.
+    assert [D.weights.shape for D in seen] == [(COILS, SETS, 1, 12, 16)]
     items = axes is None or None in axes
     assert [m is not None for m in made] == [True] * items
     # Regular lines take shorter transforms.
@@ -250,3 +289,58 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
             cplx(SETS, COILS, 12, 16), mask=lines, slice_phase=unit(SETS, 12, 1)
         )
         assert rel(A.N(x), A.H(A(x))) < 1e-6 and made[-1] is None
+
+
+@pytest.mark.parametrize("axes", AXES.values(), ids=AXES)
+@pytest.mark.parametrize("sets", [False, True])
+@pytest.mark.parametrize("kind", ["mask", "positions"])
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+def test_waves_beside_other_axes(spatial, kind, sets, axes):
+    """Every entry of the axes as a wave encodes it alone."""
+    sizes, d, readout = (5, 4)[: len(axes)], len(spatial), 20
+    lead, over = (SETS,) if sets else (), (*spatial[:-1], readout)
+    maps, psf = cplx(*lead, COILS, *spatial), unit(*lead, *over)
+    basis = tuple(
+        None if k is None else torch.linalg.qr(cplx(n, n))[0][:k].contiguous()
+        for k, n in zip(axes, sizes, strict=True)
+    )
+    if kind == "mask":
+        along, given = (*spatial[:-1], 1), {}
+        table = {"mask": (torch.rand(*sizes, *along) < 0.6).float()}
+    else:
+        grid, along = spatial[:-1], (4,)
+        some = [torch.randperm(math.prod(grid))[:4] for _ in range(math.prod(sizes))]
+        some = torch.stack(torch.unravel_index(torch.stack(some), grid), -1)
+        table = {"positions": some.reshape(*sizes, 4, d - 1)}
+        table["weights"], given = torch.rand(*sizes, 4) + 0.5, {}
+    if sets:
+        given = {"sets": True, "slice_phase": unit(SETS, *along)}
+    A = mr.Wave(maps, readout, psf, basis=basis, **table, **given)
+    x, n = cplx(*A.ishape), len(sizes)
+    behind = max((i for i, B in enumerate(basis) if B is None), default=-1) + 1
+    v = x.movedim(behind, 0) if sets else x[None]
+    for i, B in enumerate(basis):
+        if B is not None:
+            v = torch.tensordot(B.T, v.movedim(i + 1, 0), 1).movedim(0, i + 1)
+    y = A(x)
+    for at in torch.cartesian_prod(*map(torch.arange, sizes)).reshape(-1, n).tolist():
+        one = {k: w[tuple(at)] for k, w in table.items()}
+        each = v[(slice(None), *at)]
+        want = mr.Wave(maps, readout, psf, **one, **given)(each if sets else each[0])
+        assert rel(y[(slice(None), *at)], want) < 1e-5
+    z = cplx(*A.oshape)
+    a, b = torch.vdot(z.flatten(), y.flatten()), torch.vdot(
+        A.H(z).flatten(), x.flatten()
+    )
+    assert abs(a - b) < 1e-4 * abs(a)
+    assert rel(A.N(x), A.H(y)) < 1e-5
+
+
+def test_wave_of_frames_with_maps_kept_as_kernels():
+    core = cplx(COILS, 4, 5, 5)
+    maps, psf = mr.kernels_to_maps(core, (6, 8, 10)), unit(6, 8, 20)
+    how = {"mask": (torch.rand(3, 6, 8, 1) < 0.6).float(), "basis": (None,)}
+    B = mr.Wave(maps, 20, psf, **how)
+    A = mr.Wave(core, 20, psf, kernels=True, image_shape=B.ishape, **how)
+    x = cplx(*B.ishape)
+    assert rel(A(x), B(x)) < 1e-6 and rel(A.N(x), B.N(x)) < 1e-6

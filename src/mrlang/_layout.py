@@ -604,7 +604,8 @@ class _Lines(Diagonal):
 class _LineMix(Mix):
     """A packed matrix across the coefficients of ``(coils, coefficients, z, y,
     x)``, one for every ``x``: ``weights`` is ``(entries, z, y, 1)``.  Or with the
-    coefficients ``behind`` z, one for every z as well: ``(entries, y, 1)``."""
+    coefficients ``behind`` z, one for every z as well: ``(entries, y, 1)``, as in
+    two dimensions."""
 
     def __init__(self, weights: torch.Tensor, shape, behind: bool = False) -> None:
         self.ishape = self.oshape = tuple(shape)
@@ -615,7 +616,7 @@ class _LineMix(Mix):
 
     def _emit(self, e) -> str:
         elem = "complex<f32>" if self.weights.is_complex() else "f32"
-        w = f"tensor<?x{'' if self.behind else '?x'}?x1x{elem}>"
+        w = f"tensor<{'?x' * (self.weights.dim() - 1)}1x{elem}>"
         return e.emit(
             f"mri.mix {e.weight(self.weights, w)} {{axis = {self.axis}, packed = true}} : {w} as {self.type}"  # noqa: E501
         )
@@ -876,7 +877,7 @@ def series(normal: LinearOperator, device) -> LinearOperator | None:
     served = type(C) is _coils.Served
     if len(factors) < 5 or not (kernels or served or type(C) is Coils):
         return None
-    if len(C.ishape) not in ((3,) if served else (3, 4)):
+    if len(C.ishape) not in (3, 4):
         return None
     if any(getattr(_plain(f)[0], "_live", None) is not None for f in factors):
         return None

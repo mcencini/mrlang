@@ -439,6 +439,18 @@ class Sampled(LinearOperator):
             K[first : first + some] = out.real if real else out
         return K
 
+    def _on_encodes(self) -> torch.Tensor:
+        """The packed matrix of the normal over ``(entries, *phase encodes)``."""
+        from ._nufft import _basis_is_real
+
+        real = self.basis is None or _basis_is_real(self.basis)
+        K = self._energy_at_places(self._made, real)
+        encodes = self.spatial[: self.d]
+        whole = K.new_zeros((K.shape[0], math.prod(encodes)))
+        return whole.index_copy_(1, self._table[1].to(K.device).long(), K).reshape(
+            -1, *encodes
+        )
+
     def _normal(self, between: torch.Tensor | None = None) -> LinearOperator:
         """The function of the grid this reading has as its normal: bartorch's
         ``grid_kernel`` summed from the samples, kept as ``grid_compress``
