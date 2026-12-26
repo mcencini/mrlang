@@ -10,9 +10,10 @@
  * them the first axis, there and back, with the middle (`turn`).  Between the trips
  * frequency j of part r lies in row j + W r, so that every trip writes what it read.
  *
- * The same trick as in nufft_trips.cuh.  A40, 8 coils, by five passes and by this, ms:
- * 128^3 3.6, 2.7; 192^3 12.6, 9.6; 256^3 27.0, 22.3; 240^3 23.2, 20.5; the volume between
- * the trips is the same one.  288^3 (9 x 32) gained 5 %. */
+ * The same trick as in nufft_trips.cuh.  A40, 8 coils, by five passes and by three, ms:
+ * 128^3 3.59, 2.76; 160^3 6.96, 5.96; 192^3 12.9, 9.8; 240^3 23.2, 21.4; 256^3 27.0, 23.2;
+ * 192 x 256^2 20.4, 17.3; the eight frequency sets of a radial scan at 192^3 105.9, 78.2.
+ * The volume between the trips is the same one, and so is the memory. */
 #ifndef MRLANG_CUBE_CUH
 #define MRLANG_CUBE_CUH
 
@@ -36,7 +37,7 @@ struct Cube {
 #define MRLANG_CUBE_LEAST ((size_t)1 << 20)
 #endif
 
-enum { CUBE_COLUMNS = 4 };	/* neighbours of a line: a sector of the card's cache, 32 bytes */
+enum { CUBE_COLUMNS = mrlang::planes::CUT_COLUMNS };
 
 /* Rows of a plane, W apart by S, with the image.  Its values pass through the tile one a
  * thread: W of them and their weights do not fit a thread's registers. */
@@ -251,25 +252,13 @@ inline Cube cube_of(const size_t* n, const unsigned* P, const Length* len, size_
 	Cube m = { { P[0], P[1], P[2] }, 0, 0, centred, Light{ len[2] }, Light{ len[0] } };
 
 	if ((1 != count) || (n[0] != P[0]) || (n[1] != P[1]) || (n[2] != P[2]) || (0 != tune().slabs)
-			|| !is_light(len[0]) || !is_light(len[2]) || (n[0] * n[1] * n[2] < MRLANG_CUBE_LEAST))
+			|| !is_light(len[0]) || !is_light(len[2]))
 		return m;
 
-	const size_t most = cube_most();
+	const auto cut = mrlang::planes::cut_of(P[0], P[1], P[2], cube_most(), MRLANG_CUBE_LEAST);
 
-	for (unsigned S : { 8u, 10u }) {
-
-		const unsigned W = P[1] / S;
-		const auto there = [](auto) { return true; };
-
-		if ((0 == P[1] % S) && cube_rows(W, there)
-				&& (shared_of(P[0], S * CUBE_COLUMNS) <= most) && (shared_of(P[2], W) <= most)) {
-
-			m.W = W;
-			m.S = S;
-			break;
-		}
-	}
-
+	m.W = cut.W;
+	m.S = cut.S;
 	return m;
 }
 

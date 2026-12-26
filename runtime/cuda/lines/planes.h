@@ -53,10 +53,36 @@ constexpr int TOGETHER = 2;
 /// Bytes of shared memory a processor gives its blocks, a little less than there are.
 constexpr size_t ROOM = 100 << 10;
 
+/// Bytes a block may have where a kernel asks for more than 48 KiB: Volta and later.
+constexpr size_t OPT_IN = 99 << 10;
+
 /// Values of shared memory of a line kernel's block: its table, spread, and a tile of T
 /// lines, which leaves room for that but with sixteen lines.
 constexpr size_t shared_values(size_t P, size_t T) {
   return P * (T + 2) + (T < 16 ? 0 : P / 16);
+}
+
+/// The second axis of a volume cut in two, for three trips through the card's memory in
+/// place of five (cube.cuh): W values of it with the rows, S beside the first axis.
+struct Cut {
+  unsigned W = 0, S = 0;
+  constexpr explicit operator bool() const { return W != 0; }
+};
+
+/// Columns beside each other in the pass along the first axis: a sector of the cache.
+constexpr size_t CUT_COLUMNS = 4;
+
+/// None where the second axis has no such factors, a block would need more than the `most`
+/// bytes it may have, or the volume is so small that its launches do not fill a card.
+constexpr Cut cut_of(size_t P0, size_t P1, size_t P2, size_t most, size_t least = size_t(1) << 20) {
+  if (P0 * P1 * P2 < least)
+    return {};
+  for (unsigned S : {8u, 10u})
+    for (unsigned W : {16u, 24u, 32u})
+      if (P1 == size_t(S) * W && 8 * shared_values(P0, S * CUT_COLUMNS) <= most &&
+          8 * shared_values(P2, W) <= most)
+        return {W, S};
+  return {};
 }
 
 /// What a line kernel's transform of length `n` costs a point, in steps of a radix of
