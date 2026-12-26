@@ -48,7 +48,7 @@ SCHEDULES = ("sets", "grid", "units")
 GONE = ("lines-dx", "pairs", "octet", "default")
 #: The ways that are predicted.  Matrices, short transforms and whole solves are on
 #: record in the same file, with names of their own.
-TOLD = (*SCHEDULES, "plain", "plain-each", "lines", "callbacks")
+TOLD = (*SCHEDULES, "plain", "plain-each", "lines", "lines-columns", "callbacks")
 
 
 def schedules(r: dict, m) -> list:
@@ -99,7 +99,7 @@ def passes(r: dict) -> tuple[list, int]:
     if r["variant"] == "plain-each":
         times, r["frames"] = r["frames"], 1
     times *= 2 ** r.get("splits", 0)
-    if len(r["shape"]) == 3 and (r["case"], r["variant"]) != ("readouts", "lines"):
+    if len(r["shape"]) == 3 and not cost_cases.columned(r):
         # A coil at a time, unless said.
         some = r.get("slab", 1)
         times, r["coils"] = times * math.ceil(r["coils"] / some), some

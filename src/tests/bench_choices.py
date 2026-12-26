@@ -50,6 +50,7 @@ WAYS = {
     "cuda": {
         "plain": {"MRLANG_LINES": "0"},
         "lines": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "0"},
+        "lines-columns": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "0"},
         "lines-dx": {"MRLANG_LINES": "1", "MRLANG_LINES_FAST": "1"},
         "callbacks": {"MRLANG_LINES": "callbacks"},
         "plain-each": {"MRLANG_LINES": "0"},
@@ -200,7 +201,9 @@ def ways(spec: dict, device: str) -> list[dict]:
     else:
         found = [{"variant": "plain"}, {"variant": "lines"}]
         if device == "cuda":
-            found += [{"variant": "callbacks"}] if case != "readouts" else []
+            found += [{"variant": "callbacks"}]
+    if case == "readouts":  # not whole, whatever the size
+        found = [*found[:2], {"variant": "lines-columns"}]
     if case == "cine":
         found.append({"variant": "plain-each"})
     return found
@@ -210,7 +213,7 @@ def timed(spec: dict, device: str) -> dict:
     """In this process: make the encoding and time its normal operator."""
     import mrlang as mr
     import torch
-    from mrlang import _encodings, _runtime
+    from mrlang import _cost, _encodings, _runtime
 
     case, n, coils = spec["case"], tuple(spec["shape"]), spec["coils"]
     rank, frames = spec.get("rank", 1), spec.get("frames", 20)
@@ -238,6 +241,8 @@ def timed(spec: dict, device: str) -> dict:
         E = mr.Sense(maps, mask=pattern(*n).to(device))
     elif case == "readouts":  # whole ones, along the last axis
         E = mr.Sense(maps, mask=pattern(*n[:2], 1).expand(n).contiguous().to(device))
+        if spec["variant"] == "lines-columns":
+            _cost.columned = lambda coils, image: True
     elif case == "subspace":
         where = (*n[:2], 1) if len(n) == 3 else n
         mask = pattern(frames, *where).expand(frames, *n).contiguous()
@@ -556,6 +561,7 @@ def main() -> None:
     parser.add_argument("--slabs", action="store_true")
     parser.add_argument("--protocols", action="store_true")
     parser.add_argument("--budget", type=int, default=0, help="MiB, for --schedules")
+    parser.add_argument("--lock", help="a file that whoever uses the card holds")
     parser.add_argument("--child", default=None)
     parser.add_argument("--taken-in-turns", action="store_true")
     parser.add_argument("--threads", default="4")
@@ -608,9 +614,15 @@ def main() -> None:
             env = {**os.environ, **WAYS[args.device][way["variant"]]}
             command = [sys.executable, __file__, "--device", args.device]
             command += ["--child", json.dumps(one)]
+            if args.lock:  # others may have the card between two processes
+                command = ["flock", args.lock, "timeout", "300", *command]
             try:
                 done = subprocess.run(
-                    command, env=env, capture_output=True, text=True, timeout=300
+                    command,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=None if args.lock else 300,
                 )
                 tail = done.stdout.strip().split("\n")[-1]
                 got = json.loads(tail) if done.returncode == 0 else {
