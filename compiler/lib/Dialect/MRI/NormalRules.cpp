@@ -507,7 +507,7 @@ struct NufftNormal : RunRule {
                                 b.getI64IntegerAttr(rank - grid - 1),
                                 b.getBoolAttr(true))
                     .getResult()
-              : b.create<MultiplyOp>(loc, type, weights, UnitAttr())
+              : b.create<MultiplyOp>(loc, type, weights, UnitAttr(), UnitAttr())
                     .getResult();
     for (Value f : llvm::reverse(right))
       out.push_back(b.create<AdjointOp>(loc, f));

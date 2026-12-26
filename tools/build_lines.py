@@ -43,6 +43,13 @@ from mrlang._compile import symbol, tool
 from objects import compiled
 
 
+def parts(unit: pathlib.Path, whole) -> list[tuple]:
+    """A unit with each of the parts it says it has (MRLANG_FIRST, lines.cuh): the driver
+    translates a file at a time.  ``whole``: with NVIDIA's transform it has none."""
+    said = None if whole else re.search(r"/\* parts: (\d+) \*/", unit.read_text())
+    return [(unit, k) for k in (range(int(said[1])) if said else (None,))]
+
+
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     """The CUDA C++ of every catalog form the pass takes (with `only`: of
     those whose text has it; with `names`: of those symbols)."""
@@ -83,7 +90,11 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     thread took 1.23 s and 1474 MiB); and the regular patterns (fold.cuh)."""
     units = []
     for unit in emitted(work):
-        corner = "{corner}" in unit.with_suffix(".mlir").read_text()
+        form = unit.with_suffix(".mlir").read_text()
+        if "{rounded}" in form:  # processors round nothing
+            unit.unlink()
+            continue
+        corner = "{corner}" in form
         text = unit.read_text()
         fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns", "made"))
         if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
@@ -371,15 +382,20 @@ def main() -> None:
         else:
             flags += ["-gencode", "arch=compute_60,code=compute_60"]
 
-        def compile_(unit: pathlib.Path) -> pathlib.Path:
-            obj = work / (unit.stem + ".o")
+        def compile_(given) -> pathlib.Path:
+            unit, part = given
+            obj = work / f"{unit.stem}.{part}.o"
             # The passes of short transforms alone take the driver 46 s to compile.
             ready = build_modules.READY if unit.parent == lines and not args.dx else []
-            compiled([nvcc, *flags, *ready], unit, obj, given=lines.glob("*.*"))
+            alone = [] if part is None else [f"-DMRLANG_PART={part}"]
+            run = [nvcc, *flags, *ready, *alone]
+            compiled(run, unit, obj, given=lines.glob("*.*"))
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-            objs = list(pool.map(compile_, units))
+            objs = list(
+                pool.map(compile_, [p for u in units for p in parts(u, args.dx)])
+            )
         dst = out / (f"lines_dx{max(args.dx)}_cuda.so" if args.dx else "lines_cuda.so")
         if args.fast:
             dst = out / "lines_fast_cuda.so"
