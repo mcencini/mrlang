@@ -30,9 +30,9 @@ import card_echoes
 card_echoes.beside("3x8-80", "$T")
 P
 PYTHONPATH=$HERE/src:$HERE/src/tests flock ~/a40.lock timeout 120 python -m pytest -q -p no:cacheprovider "$HERE/test_line_times.py" -k "card or cuda" 2>&1 | tail -15 > "$HERE/out/tests.txt"
-for s in cg-field series-field series normal-field; do
-  [ $s = cg-field ] || run "$HERE/old" epi_whole.py --step $s
+for s in start series series-field; do
+  run "$HERE/old" epi_whole.py --step $s
   run "$HERE" epi_whole.py --step $s --echoes 3x8-80 "$T"
 done
-run "$HERE" epi_whole.py --step cg-field --echoes 3x8-80 "$T"
+run "$HERE" epi_whole.py --step cg --echoes 3x8-80 "$T"
 echo "# done" >> "$OUT"

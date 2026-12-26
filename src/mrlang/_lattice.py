@@ -598,6 +598,7 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
             made = (
                 _shortened(op, device, _with_bands)
                 or _layout.shortened(op, device)
+                or _layout.one_way(op, device)
                 or _shortened(op, device)
                 or _layout.columns(op, device)
                 or _layout.outermost(op, device)

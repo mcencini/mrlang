@@ -413,6 +413,7 @@ def test_a_known_phase_leaves_the_short_transforms(rank, monkeypatch):
     given = {"mask": mask}
     if rank:
         given = {"mask": mask, "image_shape": (rank, 8, 16, 18)}
+    case = given
     monkeypatch.setenv("MRLANG_SHORT", "0")
     x = cplx(*mr.Sense(maps, **given).ishape)
     want = mr.Sense(maps, **given, phase=phase).N(x)
@@ -423,6 +424,20 @@ def test_a_known_phase_leaves_the_short_transforms(rank, monkeypatch):
         pytest.skip("no kernel with short transforms for this")
     short = _lattice.stand_in(E.N, x.device)
     assert short is not E.N and any(type(f) is _lattice.Fold for f in short._factors())
+    y = A(x)
+    for op, given in ((E, x), (E.H, y)):  # one way alone too, and on a file's lines
+        monkeypatch.setenv("MRLANG_SHORT", "0")
+        written = mr.Sense(maps, **case, phase=phase)
+        want = (written if op is E else written.H)(given)
+        monkeypatch.setenv("MRLANG_SHORT", "1")
+        ran = _lattice.stand_in(op, x.device)
+        assert any(type(getattr(f, "op", f)) is _lattice.Fold for f in ran._factors())
+        close(op(given), want)
+    few = _lattice.from_lines(E.H, x.device)
+    assert few is not None or rank
+    if few is not None:
+        rows = y.reshape(-1, y.shape[-1])[few[1]]
+        close(few[0](rows.reshape(few[0].ishape)), want)
     b = E.H(E(x))
     solved = mr.cg(E.N, b, iters=60, lam=0.1, tol=1e-7)
     close(E.H(E(solved)) + 0.1 * solved, b, 1e-4)

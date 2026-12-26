@@ -65,7 +65,7 @@ def halved(normal, device: torch.device) -> LinearOperator | None:
                 made = own(R)
             elif jit_enabled() or all(has_kernel(f, device)[0] for f in (R, R.H)):
                 made = _layout._in_steps(
-                    R.H, _lattice.stand_in(inner, device), R, device
+                    R.H, _lattice.stand_in(inner, device), R, device=device
                 )
         kept[device] = made
     return kept[device]
