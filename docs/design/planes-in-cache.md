@@ -60,6 +60,16 @@ A first version left the fences out, with a release and loads past the first cac
 for Volta and later, and one such instruction makes a driver refuse the whole file:
 images of zeros. With the maps in shared memory a fence does no harm.
 
+## The image, read once
+
+The image came again for every coil, 64 of the 144 bytes a voxel at 256^2 with 8 coils. Now a
+thread keeps its places of it in registers, 8 at most (`held`, `held_tile` in `plane.cuh`), and
+asks for a coil's maps alone. By count that leaves 88 bytes, and 80 at 192^2, where 80 are the least; what goes
+through the cache stays the same. Lengths whose transform takes all registers (factors of 11, 13
+and more) and those whose lines go straight (128, 320, 384) read it as before.
+`MRLANG_PLANES_HELD=0` turns it off. Not timed yet: part of those readings may have come from the
+card's cache, and then less is won than the count says.
+
 ## Cine: the frames have to arrive together
 
 Frames that share their maps and have a pattern each, 20 of them, 8 coils, ms:

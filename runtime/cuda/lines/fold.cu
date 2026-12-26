@@ -46,6 +46,13 @@ static int among(const Folded& f, const Map& map)
 
 	Length l = {};
 
+	/* The convolution between the first two of three passes, in place. */
+	if ((nullptr != f.along_x) && ((B > 1) || (f.filled < f.nx) || !length_of(f.filled, &l) || (0 == tile_of(f.filled))))
+		return 1;
+
+	if (!f.transformed && (nullptr != f.along_x))
+		return in_three_any(f, l, nullptr, map, stream());
+
 	if (!f.transformed)
 		switch (M) {
 #define X(m) case m: return directly<m>(f, map, stream());

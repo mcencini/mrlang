@@ -1656,6 +1656,12 @@ def _over_grid(flat: list[LinearOperator]) -> list[LinearOperator]:
         near = (m for m in mixes[max(i - 1, 0) : i + 2] if type(m) is Mix)
         beside = [m for m in near if as_given(m).dim() == 2]
         far = max((len(m.ishape) - m.axis for m in beside), default=0)
+        # A convolution has a function of its own axes, whatever is around it.
+        F, fill = (*flat[i + 1 : i + 3], None, None)[:2]
+        if type(F) is FFT and type(fill) is Pad and fill.corner:
+            far = max(far, len(F.ishape) - min(F.axes))
+            out.append(_wide(f, far))
+            continue
         # Samples in a list have fewer axes than the volume they came from.
         out.append(_wide(f, min(max(reach, far), len(f.oshape))))
     return out

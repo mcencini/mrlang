@@ -673,6 +673,46 @@ MRLANG_DEVICE void ahead(unsigned rows, unsigned width, unsigned tid, unsigned n
 	}
 }
 
+/* The rest of `strided_tile` below, once the tile holds what its threads have read. */
+template <class Op, class L>
+MRLANG_DEVICE double strided_filled(const Geom& m, L l, const Op& op, bool fwd, unsigned T, cplx* tile, Roots turns,
+		size_t bx, size_t by, unsigned tid, unsigned nthreads)
+{
+	const Row Q = row_across(T);
+	const size_t x0 = bx * T, out = x0 + by * m.O_out;
+	const unsigned filled = (m.n_in < l.P) ? m.n_in : l.P;
+	double sum = 0.;
+
+	MRLANG_SYNC();
+
+	if (fwd) {
+
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
+
+	} else {
+
+		for (unsigned k = tid; k < (l.P - filled) * T; k += nthreads) {
+
+			unsigned c, j;
+			split(k, T, &c, &j);
+			tile[(size_t)(filled + j) * Q + c] = czero();
+		}
+
+		MRLANG_SYNC();
+		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
+	}
+
+	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
+
+		const unsigned c = w.col, j = w.row, to = m.scatter ? order(l, j) : j;
+
+		if (x0 + c < m.nx)
+			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+	}
+
+	return sum;
+}
+
 /* A tile of lines along an outer axis: read `n_in` -- `op.load(g)` --
  * transform, write the first `n_out` -- `op.store(g, v)`.  STRAIGHT, here and in the
  * tiles below: the ends of the lines do without the tile where the length allows it
@@ -733,34 +773,7 @@ MRLANG_DEVICE double strided_tile(const Geom& m, L l, const Op& op, bool fwd, un
 
 	}, [&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
 
-	MRLANG_SYNC();
-
-	if (fwd) {
-
-		forward(tile, Q, T, l, turns, filled, tid, nthreads);
-
-	} else {
-
-		for (unsigned k = tid; k < (l.P - filled) * T; k += nthreads) {
-
-			unsigned c, j;
-			split(k, T, &c, &j);
-			tile[(size_t)(filled + j) * Q + c] = czero();
-		}
-
-		MRLANG_SYNC();
-		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
-	}
-
-	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
-
-		const unsigned c = w.col, j = w.row, to = m.scatter ? order(l, j) : j;
-
-		if (x0 + c < m.nx)
-			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
-	}
-
-	return sum;
+	return strided_filled(m, l, op, fwd, T, tile, turns, bx, by, tid, nthreads);
 }
 
 template <class Op, class L>
@@ -2138,6 +2151,9 @@ extern "C" MRLANG_SHARED void mrlang_cpu_fft_strided_f32(void* data, int64_t ran
 		int64_t axes_mask, int64_t forward, double scale, int64_t threads);
 extern "C" MRLANG_SHARED void mrlang_parallel_for(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
 extern "C" MRLANG_SHARED void mrlang_parallel_items(void (*body)(void*, int64_t, int64_t), void* context, int64_t count);
+/* Working memory that is kept from call to call (runtime/cpu/scratch.cpp). */
+extern "C" MRLANG_SHARED void* mrlang_take(uint64_t bytes);
+extern "C" MRLANG_SHARED void mrlang_give(void* data);
 
 /* What a panel may take of the cache. */
 #ifndef MRLANG_LINES_PANEL
