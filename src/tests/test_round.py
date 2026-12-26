@@ -32,7 +32,7 @@ def said(capsys, was=None, **now):
     [
         ({"ms": 10.5}, "slower"),
         ({"peak_mib": 110.0}, "larger  a: peak"),
-        ({"card_mib": 1000}, "larger  a: card"),
+        ({"card_mib": 1300}, "larger  a: card"),
         ({"error": 2e-3}, "less accurate"),
         ({"error": float("nan")}, "less accurate"),
         ({"failed": "exit 1"}, "FAILED"),
@@ -50,6 +50,7 @@ def test_worse_is_said(capsys, now, word):
         {"ms": 11.0, "spread": 0.06},  # the processes were as far apart
         {"ms": 11.0, "again": [10.6, 10.7], "again_spread": 0.0},  # as was the old code
         {"peak_mib": 102.0},
+        {"card_mib": 1170},
         {"error": 1e-3 + 1e-7},
     ],
 )
