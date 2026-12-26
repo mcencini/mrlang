@@ -413,3 +413,40 @@ With few samples most of the fine grid stays empty. Which parts of a row samples
 found once for the coils that follow each other (`k_touch`), and the untouched ones are
 neither cleared nor transformed. Finding it takes 1.4 to 2.1 ns a sample: with many samples
 that was 12 to 23 % of the product, so it is done only up to one sample for 32 places.
+
+## Samples off the grid as one kernel, and coil maps that are never written
+
+The compiler writes the whole gridded product of a volume (`mri.grid`, `emitGridded`,
+`src/mrlang/_gridded.py`): weights, maps, the correction for the gridding kernel, the zero
+filling and the transform. Only the spreading and the reading off of the samples are called.
+The transforms by hand that did this before are gone.
+
+Maps that are kept as small k-space kernels (24³ samples a coil, as NLINV gives them) are
+made in the pass that reads or writes the image (`lines/half_made.cuh`). Two axes are taken
+beforehand into 7 to 12 MiB, the third one is a sum over 24 samples at every voxel. Voxels
+n / 8 apart share that sum: their roots differ by eighths of a turn, so there is one sum for
+each remainder of the frequency modulo 8, and then a transform of length 8. For eight voxels
+that is 27 complex multiplications and 32 values read, in place of 200 and 216. It took the
+way there at 192³ from 15 % slower than maps written out beforehand to 15 % faster. A length
+that is no multiple of 8, or maps from an oversampled grid, take the sum voxel by voxel.
+
+A40, 8 coils, maps from kernels, normal product, ms and MiB (PyTorch's peak and the
+library's own scratch memory beside the input):
+
+| | maps written first | made inside |
+|---|---|---|
+| random points, 192³ | 11.4, 124 | 10.4, 61 |
+| random points, 256³ | 26.1, 269 | 21.2, 140 |
+| the same with a sum-of-squares scale | 30.9, 269 | 22.9, 140 |
+| gridded, 400 spokes, 192³ | 21.9, 161 | 20.8, 175 |
+| gridded, 9216 spokes, 192³ | 40.2, 187 | 39.0, 201 |
+| gridded, 1024 spokes, 256³ | 58.2, 382 | 57.8, 396 |
+| gridded, 400 spokes, basis of 4, 192³ | 83.3, 324 | 81.2, 337 |
+| gridded, 400 spokes, 6 time segments, 192³ | 126.8, 765 | 131.5, 182 |
+
+Several maps with their voxels do not fit a thread's registers. Where a voxel has more than
+one full weight, a thread therefore loads one voxel into shared memory at a time (`heavy`).
+
+The segments of a field map are 1 to 4 % slower than by hand there and back (forward alone
+up to 10 % with full maps): each coil reads the phase again, where before an image was kept
+for every segment. That is what the memory shows.
