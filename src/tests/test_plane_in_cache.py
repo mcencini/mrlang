@@ -231,7 +231,8 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
             op = F @ C
         if kind == "wave":  # and with one that goes there and back
             psf = mr.wave_psf(24, shape[:2], 4.0, 18000.0, 8, 5.0, 0.1)
-            op = mr.Wave(complexes(2, *shape, generator=g), 24, psf).N
+            mask = (torch.rand(*shape[:2], 1, generator=g) < 0.5).float()
+            op = mr.Wave(complexes(2, *shape, generator=g), 24, psf, mask=mask).N
     y, together = ran(op, x, tmp_path, processors=3, parts=True)
     assert (together > 0) == (planes and kind.startswith(("slices", "readout")))
     want = op(x)

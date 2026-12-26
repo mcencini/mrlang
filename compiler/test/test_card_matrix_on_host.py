@@ -375,7 +375,7 @@ def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
     off = (got - want).abs().max() / want.abs().max()
     assert float(off) < 2e-5
     launches = (ctypes.c_int * 8).in_dll(lib, "launches")
-    # Shared memory has room for 29 runs with 3 coils: 42 take two launches, for 3 coils each.
+    # Shared memory has room for 29 runs with 3 coils: 42 take two launches per 3 coils.
     assert sum(launches) == (4 if most > 1 else 1)
 
 

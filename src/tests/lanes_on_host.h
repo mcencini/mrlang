@@ -24,7 +24,8 @@ struct Meet {
   }
 };
 
-inline Meet meeting;
+// Each library's own: one that is `inline` would be shared by all of a process.
+static Meet meeting;
 
 template <class F> void lanes(unsigned count, F run) {
   meeting.count = meeting.left = count;
