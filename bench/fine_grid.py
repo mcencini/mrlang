@@ -10,9 +10,11 @@ being the last forward and the first back.  Beside them the library's transform
 of the whole grid, in place, as cuFINUFFT asks for it.  Milliseconds for one coil
 and the peak memory beside image, maps and answer.
 
-A40 (fine_grid.jsonl): no.  To 320^3 the three passes take 4.5 ms and cuFFT 3.9, to
-240^3 3.3 and 1.7, to 400^3 15.4 and 8.1.  At twice the size they do pay: 10.7 ms
-and 514 MiB against 16.5 ms and 1024 MiB from 256^3 to 512^3.
+A40 (fine_grid.jsonl), these passes, which go from one array to another: no.  To
+320^3 the three take 4.5 ms and cuFFT 3.9, to 240^3 3.3 and 1.7, to 400^3 15.4 and
+8.1.  At twice the size they do pay: 10.7 ms and 514 MiB against 16.5 ms and 1024 MiB
+from 256^3 to 512^3.  Passes in place that also take the image and the maps in their
+first and last do pay at 1.25 too: runtime/cuda/nufft_lines.cuh.
 """
 
 import math
