@@ -318,7 +318,8 @@ def _cg(
             args = (normal, b.to(device), lam, _to(x0, device), *args[4:])
             return _cg_in_python(*args, noise=noise).to(b.device)
     # The preconditioner reads r, so r is not apart from it.
-    apart = _stream.apart(b, vectors, device, [1] * (2 if precond is None else 1))
+    parts = [1] * (2 if precond is None else 1)
+    apart = _stream.apart(b, vectors, device, parts, _stream.needed(normal, device))
     with _stream.reserve(b, vectors - apart, device):
         x = _native.cg(*args, device=device, apart=apart, noise=noise)
     return _native.home(x, b.device)

@@ -1173,6 +1173,24 @@ class NUFFT(LinearOperator):
                 pass
         return out
 
+    def _asked(self) -> tuple[tuple, tuple]:
+        """What a prediction for gridding goes by: coils, rank and image, and samples of
+        a coil, tolerance and upsampling."""
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        up = self.upsampling if self.upsampling > 1.0 else 2.0
+        of = math.prod(self.batch), rank, tuple(self.spatial)
+        return of, (math.prod(self.samples), self.tolerance, up)
+
+    @property
+    def gridded(self):
+        """A^H A on a card as a forward and an adjoint transform: its time and memory
+        (``_schedules.Schedule``)."""
+        from . import _choices, _schedules
+
+        of, asked = self._asked()
+        machine = _choices.machine(self.traj.device)
+        return _schedules.gridded(machine, *of, *asked)
+
     def _grids(self) -> bool:
         """Whether A^H A is a forward and an adjoint transform and no convolution:
         where nobody asked for one, and the time predicted for the two
@@ -1194,14 +1212,10 @@ class NUFFT(LinearOperator):
             or self.storage is not None
         ):
             return False
-        rank = 1 if self.basis is None else int(self.basis.shape[0])
-        of = math.prod(self.batch), rank, tuple(self.spatial)
-        up = self.upsampling if self.upsampling > 1.0 else 2.0
-        asked = math.prod(self.samples), self.tolerance, up
+        of, asked = self._asked()
         taken = self._scheduled()
         if device.type == "cuda":
-            way = _schedules.gridded(_choices.machine(device), *of, *asked)
-            both = [way, taken]
+            both = [self.gridded, taken]
             free = _stream.available(device)
             return _schedules.best(both, free, *of[1:]).name == "gridded"
         by_lines = taken.name == "lines"
