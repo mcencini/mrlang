@@ -20,7 +20,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "src/tests"), str(ROOT / "bench")]
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_epi import CASES, MULTIBAND, timed  # noqa: E402
-from mrlang import _grappa, _runtime  # noqa: E402
+from mrlang import _files, _grappa, _runtime  # noqa: E402
 from series import lines_alone, made  # noqa: E402
 
 STEPS = "_blocks_of", "_energy", "_solved", "combined"
@@ -33,6 +33,10 @@ def main():
     parser.add_argument("--frames", type=int, default=12)
     parser.add_argument("--beside", help="a library asked before the installed ones")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--groups",
+        help="MiB of frames that go to the card together, such as 0,2,8: in turns",
+    )
     a = parser.parse_args()
     device = torch.device(a.device)
     card = device.type == "cuda"
@@ -90,18 +94,31 @@ def main():
     y = None
     out = torch.empty((a.frames, *image.shape), dtype=torch.complex64)
     mr.series(A, series[:2], out[:2], device=device)
+
+    def whole_series():
+        if card:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+        start = wait()
+        mr.series(A, series, out, device=device)
+        row = {"ms_a_frame": round(1e3 * (wait() - start) / a.frames, 3)}
+        if card:
+            more = torch.cuda.max_memory_allocated() - before
+            row["added_MiB"] = round(more / 2**20)
+        return row
+
+    for name, value in whole_series().items():
+        row[f"series_{name}"] = value
     if card:
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        before = torch.cuda.memory_allocated()
-    start = wait()
-    mr.series(A, series, out, device=device)
-    row["series_ms_a_frame"] = round(1e3 * (wait() - start) / a.frames, 2)
-    if card:
-        more = torch.cuda.max_memory_allocated() - before
-        row["series_added_MiB"] = round(more / 2**20)
         free, whole = torch.cuda.mem_get_info()
         row["card_MiB"] = round((whole - free) / 2**20)
+    if a.groups:
+        row["groups"] = {size: [] for size in a.groups.split(",")}
+        for _ in range(5):
+            for size, runs in row["groups"].items():
+                _files._GROUP = int(size) << 20
+                runs.append(list(whole_series().values()))
     row["series_error"] = float((out[-1] - out[0]).norm() / out[0].norm())
     print(json.dumps(row), flush=True)
 
