@@ -374,6 +374,7 @@ every trip writes what it read and no memory is added.
 |---|---|---|---|
 | gridding, `nufft_trips.cuh` | 2 for 3 | the transform inside a gridded product | S of 8 to 10, W of 20 to 32 |
 | volumes on their own grid, `lines/cube.cuh` | 3 for 5 | random points, frequency sets | S of 8 or 10, W of 16, 24 or 32 |
+| wave encoding, `lines/chain.cuh` | 3 for 5 | its normal product | S of 8 to 16, W of 8, 16 or 24 |
 
 A40, 8 coils, ms, and the same peak memory in every case:
 
@@ -389,6 +390,20 @@ A40, 8 coils, ms, and the same peak memory in every case:
 | gridded, 9216 spokes, 192³ | 40.6 | 37.9 |
 | gridded, 712 spokes, 256³ | 55.3 | 52.3 |
 | gridded, 16384 spokes, 256³ | 92.5 | 92.5 |
+| wave, readout three times as long, 64 x 256² | 15.7 | 13.1 |
+| the same, 128 x 192² | 18.2 | 14.7 |
+| the same, 192³ | 28.6 | 24.8 |
+
+Wave encoding has its phase between the readout and the two phase encodes, so the rows are
+transformed first, then get the phase, and the cut axis comes last in the block. As the
+readout is long, fewer rows fit and either phase encode may be the one that is cut. A volume
+of 128 x 256² with a readout of 768 stays with five passes: neither cut fits a block.
+
+The trip that turns back reads places of a row beside each other, eight where a block has
+the room, else four: at a first axis of 128, eight take 4 % less for random points and 10 %
+less for wave. That trip is held up by arithmetic and no longer by the memory: it does two
+transforms there and back, at the 2.2 to 2.4 10¹² operations a second that every transform
+of ours reaches in shared memory. Fewer bytes would not make it faster.
 
 Where it does not apply: a grid twice the image's size (a block would need more shared memory
 than there is from 384 on), a matrix across coefficients (as many lines more), and lengths
