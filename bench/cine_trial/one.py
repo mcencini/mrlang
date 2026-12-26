@@ -9,7 +9,7 @@ card = DEV == "cuda"
 new = bool(os.environ.get("TRIAL_NEW"))
 if not new:
     L.one_axis = lambda *a: None
-    P._layout.places = lambda n, d: L._flat(n)
+    L.places = lambda n, d: None
     _runtime.series_fits = lambda length, rank, volume=False: volume  # older library
 took = []
 first = P.Places.__init__
@@ -17,7 +17,7 @@ first = P.Places.__init__
 
 def init(self, flat, *a, **k):
     first(self, flat, *a, **k)
-    took.append((flat.order, flat.lines, self.size))
+    took.append((flat.order, getattr(flat, "straight", None), self.size))
 
 
 P.Places.__init__ = init
@@ -70,7 +70,7 @@ def case(Z, Y, X, C, which, R=0, how="maps"):
         print(f"   off {float((b - want).norm() / want.norm()):.1e}", end="")
         del want, order
     print(f"   N {timed(lambda: N(x)):.2f} ms {peak(lambda: N(x)):.0f} MiB", flush=True)
-    for places in ("", "0", "4", "8", "16", "32", "64"):
+    for places in ("", "0", "8", "32"):
         os.environ["MRLANG_PLACES"] = places
         took.clear()
         solve = lambda: mr.cg(N, b, iters=10, lam=0.1)
@@ -84,9 +84,9 @@ def case(Z, Y, X, C, which, R=0, how="maps"):
     os.environ["MRLANG_PLACES"] = ""
 
 
-todo = [(256, 256, 256, 8, "y"), (256, 256, 256, 8, "z"), (192, 240, 256, 32, "y"),
-        (256, 256, 256, 8, "y", 0, "bf16"), (256, 256, 256, 8, "y", 0, "kernels"),
-        (256, 256, 256, 8, "z", 0, "kernels"), (192, 192, 192, 8, "y", 4), (192, 192, 192, 8, "z", 4)]
+todo = [(192, 240, 256, 32, "y"), (256, 256, 256, 8, "y"), (192, 192, 192, 8, "y", 4), (192, 192, 192, 8, "z", 4),
+        (192, 192, 192, 8, "y", 4, "bf16"), (192, 192, 192, 8, "y", 4, "kernels"), (192, 192, 192, 8, "z", 2),
+        (192, 192, 192, 8, "y", 6), (256, 256, 256, 12, "y", 4)]
 if not card:
     os.environ["MRLANG_COLUMNS"] = "1"
     todo = [(a // 8, b // 8, c // 8, d // 4, *e) for a, b, c, d, *e in todo]

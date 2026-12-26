@@ -179,19 +179,20 @@ def plan(
         return None
     device = _stream._device(device)
     inner, real = _layout._constrained(normal)
-    flat = _layout.places(inner, device)
+    flat = _layout._flat(inner)
     if flat is None and items:
         return _items.plan(normal, priors, b, device, applications, vectors, terms)
     # Real images on a card: a pass more on either side, not timed yet.
     if flat is None or (real is not None and device.type != "cpu"):
         return None
-    priors = [_layout.moved(p, flat.order) for p in priors]
-    priors = [_weighed(p, flat.image) for p in priors]
-    if not all(p is not None and _apart(p, b.dim()) for p in priors):
+    # Along another axis where the products are faster so and nothing looks across it.
+    for flat in (_layout.places(inner, device), flat):
+        found = flat and _along(flat, priors, terms, b)
+        if found:
+            break
+    else:
         return None
-    terms = [_turned(g, flat.order, b.shape) for g in terms]
-    if any(0 in g.axes for g in terms):
-        return None
+    priors, terms = found
     card = device.type == "cuda"
     if getattr(flat, "always", False) and (asked or 0) < 2:
         size = min(flat.at_once, flat.image[0])
@@ -201,12 +202,27 @@ def plan(
             *(float(vectors), applications, torch.get_num_threads()),
             *(_stream.budget(device) if card else 0, _many(asked)),
         )
-    if not size:
+    if not size or (
+        getattr(flat, "straight", False)
+        and not _many(asked)
+        and flat.held(size, vectors)
+    ):
         return None
     few = Places(flat, priors, b, device, size, real)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
+
+
+def _along(flat, priors: Sequence, terms: Sequence[Gradient], b: torch.Tensor):
+    """The priors and finite differences of a solve in the order of ``flat``; None
+    where one of them looks from a place to the next."""
+    priors = [_layout.moved(p, flat.order) for p in priors]
+    priors = [_weighed(p, flat.image) for p in priors]
+    if not all(p is not None and _apart(p, b.dim()) for p in priors):
+        return None
+    terms = [_turned(g, flat.order, b.shape) for g in terms]
+    return None if any(0 in g.axes for g in terms) else (priors, terms)
 
 
 def _turned(g: Gradient, order, shape) -> Gradient:

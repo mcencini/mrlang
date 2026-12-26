@@ -1054,7 +1054,8 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
 /// lines alone, since their weights are alike along the readout
 /// (_layout.series).  One pass over the image (runtime/cuda/lines/series.cuh).
 /// With a temporal basis the coefficients lie in front of the images and share
-/// their maps, and a packed matrix across them stands where the weights do.
+/// their maps, and a packed matrix across them stands where the weights do; or they
+/// lie behind the images, places of a volume then, which share that matrix.
 /// Returns false, having written nothing, for a product that is not that.
 bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
   const unsigned d = 3;
@@ -1072,19 +1073,26 @@ bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   if (!pointwiseOf(factors[0], d, rank + 1, maps) || maps.rank != rank + 1 || !maps.complex || maps.along[1] < 0 ||
       maps.along[2] < 0)
     return false;
+  bool behind = false; // the images in front of the coefficients
   if (lead) {
-    auto held = cast<RankedTensorType>(cast<MultiplyOp>(factors[0].op).getWeights().getType());
+    auto of = cast<RankedTensorType>(cast<MultiplyOp>(factors[0].op).getWeights().getType());
     auto mix = dyn_cast<MixOp>(factors[2].op);
-    if (held.getDimSize(1) != 1 || !mix || !mix.getPacked() || mix.getPlaces() || mix.getAxis() != 1)
+    if (!mix || !mix.getPacked() || mix.getPlaces() || (mix.getAxis() != 1 && mix.getAxis() != 2))
       return false;
+    behind = mix.getAxis() == 2;
+    if (behind ? !of.isDynamicDim(1) || of.getDimSize(2) != 1 : of.getDimSize(1) != 1)
+      return false;
+    if (behind)
+      maps.along[0] = 1;
     auto type = cast<RankedTensorType>(mix.getWeights().getType());
     weights.arg = argumentOf(mix.getWeights());
     weights.complex = isa<ComplexType>(type.getElementType());
-    if (weights.arg < 0 || type.getRank() != d + 1 || type.getDimSize(d) != 1 || !type.isDynamicDim(1) ||
-        !type.isDynamicDim(2) || !(type.getElementType().isF32() || weights.complex))
+    const unsigned held = type.getRank(), lines = held - 2; // the lines' axis
+    if (weights.arg < 0 || held != (behind ? d : d + 1) || type.getDimSize(held - 1) != 1 ||
+        !type.isDynamicDim(1) || !type.isDynamicDim(lines) || !(type.getElementType().isF32() || weights.complex))
       return false;
-    weights.along[0] = 1;
-    weights.along[1] = 2;
+    weights.along[0] = behind ? -1 : 1;
+    weights.along[1] = lines;
   } else if (!pointwiseOf(factors[2], d, d, weights) || weights.rank != d || weights.complex || weights.bf16 ||
       weights.along[0] < 0 || weights.along[1] < 0 || weights.along[2] >= 0) {
     return false;
@@ -1101,11 +1109,12 @@ bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
      << "using namespace mrlang_lines;\n\n";
   emitSignature(os, fn);
   os << "{\n\tSeries f = {};\n\n";
+  auto axis = [&](unsigned a) { return behind && a == 0 ? 0 : lead + a; }; // of the image
   for (unsigned a = 0; a < d; ++a) {
-    os << "\tf.n[" << a << "] = (size_t)z0_" << lead + a << ";\n";
+    os << "\tf.n[" << a << "] = (size_t)z0_" << axis(a) << ";\n";
     for (const Pointwise *p : {&maps, &weights})
       if (p->along[a] >= 0)
-        os << "\tif (z" << p->arg << "_" << p->along[a] << " != z0_" << lead + a << ")\n\t\treturn 1;\n";
+        os << "\tif (z" << p->arg << "_" << p->along[a] << " != z0_" << axis(a) << ")\n\t\treturn 1;\n";
   }
   auto start = [&](int arg, const char *type) { os << "(" << type << ")a" << arg << " + o" << arg; };
   os << "\tf.coils = (size_t)z" << maps.arg << "_0;\n\tf.src = ";
@@ -1114,12 +1123,13 @@ bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   start(out, "cplx*");
   os << ";\n\tf." << (weights.complex ? "turned = " : "weights = ");
   start(weights.arg, weights.complex ? "const cplx*" : "const float*");
-  for (unsigned a = 0; a < 2; ++a)
+  for (unsigned a = behind ? 1 : 0; a < 2; ++a)
     os << ";\n\tf.apart[" << a << "] = (size_t)t" << weights.arg << "_" << weights.along[a];
-  os << ";\n\tf.rank = " << (lead ? "(size_t)z0_0" : "1") << ";\n";
+  os << ";\n\tf.rank = " << (!lead ? "1" : behind ? "(size_t)z0_1" : "(size_t)z0_0") << ";\n"
+     << "\tf.next = " << (behind ? "f.rank * " : "") << "f.n[1] * f.n[2];\n";
   if (lead)
-    os << "\tf.entry = (size_t)t" << weights.arg << "_0;\n\tf.between_ranks[0] = (size_t)t0_0;\n"
-       << "\tf.between_ranks[1] = (size_t)t" << out << "_0;\n"
+    os << "\tf.entry = (size_t)t" << weights.arg << "_0;\n\tf.between_ranks[0] = (size_t)t0_" << (behind ? 1 : 0) << ";\n"
+       << "\tf.between_ranks[1] = (size_t)t" << out << "_" << (behind ? 1 : 0) << ";\n"
        << "\tif ((size_t)z" << weights.arg << "_0 != f.rank * (f.rank + 1) / 2)\n\t\treturn 1;\n";
   if (maps.along[0] >= 0)
     os << "\tf.between = f.n[1] * f.n[2];\n";

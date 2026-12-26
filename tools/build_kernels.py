@@ -777,6 +777,7 @@ def catalog() -> list[mr.LinearOperator]:
     ops.append(_turned((2, 2, 2)))
     for storage in (None, torch.bfloat16):
         ops += [_series(storage, own, m) for own in (False, True) for m in (None, r, c)]
+        ops += [_series(storage, True, m, True) for m in (r, c)]
     for matrix in (None, r, c):
         for storage in (None, torch.bfloat16):
             ops.append(_columned((2, 2, 2), storage, matrix))
@@ -841,20 +842,22 @@ def _columned(
     return S @ N @ S if scaled else N
 
 
-def _series(storage=None, own=False, matrix=None) -> mr.LinearOperator:
+def _series(storage=None, own=False, matrix=None, behind=False) -> mr.LinearOperator:
     """Flat images whose patterns are alike along the readout, without the transform
     there (runtime/cuda/lines/series.cuh).  ``own``: each with maps of its own.
-    ``matrix``: with coefficients in front and a packed matrix across them."""
+    ``matrix``: with coefficients in front and a packed matrix across them, or
+    ``behind`` the images."""
     from mrlang._layout import _LineMix, _Lines, _Placed
 
     if matrix is not None:
-        maps = c(2, 1, 2 if own else 1, 2, 2)
+        maps = c(2, 2, 1, 2, 2) if behind else c(2, 1, 2 if own else 1, 2, 2)
         if storage is not None:
             maps = torch.view_as_real(maps).to(storage)
-        ones = (1,) if own else (1, 2)
+        ones = (2,) if behind else (1,) if own else (1, 2)
         C = _Placed(maps, (2, 2, 2, 2), storage is not None, ones)
         F = mr.FFT(C.oshape, axes=(3,), centred=False)
-        return C.H @ F.H @ _LineMix(matrix(3, 2, 2, 1), C.oshape) @ F @ C
+        w = matrix(3, 2, 1) if behind else matrix(3, 2, 2, 1)
+        return C.H @ F.H @ _LineMix(w, C.oshape, behind) @ F @ C
 
     shape = (2, 2, 2)
     C = mr.Coils(c(2, 2 if own else 1, 2, 2), shape, storage=storage)

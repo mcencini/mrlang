@@ -28,6 +28,7 @@ struct Series {
 	cplx* dst;
 	const float* weights;	/* of the frequencies, as the transform leaves them */
 	size_t apart[2];	/* from an image's weights to the next one's, from line to line */
+	size_t next;		/* from an image to the next one, in and out */
 	size_t between;		/* from an image's maps to the next one's: 0 where they share them */
 	bool adds;
 	size_t rank;		/* coefficients with a matrix across them; 1 without */
@@ -57,7 +58,7 @@ MRLANG_BOTH auto series_row(const Series& f, size_t image)
 template <class W, class Map>
 void series_piece(const Series& f, const Map& map, size_t image, size_t x0, size_t n, size_t T, cplx* room)
 {
-	const size_t P = f.n[1], nx = f.n[2], R = f.rank, one = P * T, at = image * P * nx + x0, maps = image * f.between + x0;
+	const size_t P = f.n[1], nx = f.n[2], R = f.rank, one = P * T, at = image * f.next + x0, maps = image * f.between + x0;
 	cplx *const tiles = room, *const in = tiles + R * one, *const out = in + R * one, *const sums = out + R * one;
 	const int64_t shape[2] = { (int64_t)P, (int64_t)T }, strides[2] = { (int64_t)T, 1 };
 	const auto row = series_row<W>(f, image);
@@ -156,7 +157,7 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 	const unsigned P = l.P;
 	const Row Q = (1 == R) ? row_across(T) : Row(pitch);
 	const Roots turns{ smem };
-	const size_t nx = f.n[2], x0 = bx * T, at = image * P * nx + x0, maps = image * f.between + x0;
+	const size_t nx = f.n[2], x0 = bx * T, at = image * f.next + x0, maps = image * f.between + x0;
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	const auto row = series_row<W>(f, image);
 	const float scale = 1.f / (float)P;

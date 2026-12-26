@@ -228,6 +228,8 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
         G = p.transform(found.image)
         if G is not None and type(G) not in (Gradient, Strained):
             return None
+    if places(normal, b.device) is not None:
+        return None  # one pass over the image in its own order, as in `one_axis`
     copy = found.maps.numel() * found.maps.element_size()
     spare = _stream.spare(b.device)
     if not _cost.copied_on_card(applications, copy, b.numel(), spare):
@@ -310,19 +312,21 @@ class _Lines(Diagonal):
 
 class _LineMix(Mix):
     """A packed matrix across the coefficients of ``(coils, coefficients, z, y,
-    x)``, one for every ``x``: ``weights`` is ``(entries, z, y, 1)``."""
+    x)``, one for every ``x``: ``weights`` is ``(entries, z, y, 1)``.  Or with the
+    coefficients ``behind`` z, one for every z as well: ``(entries, y, 1)``."""
 
-    def __init__(self, weights: torch.Tensor, shape) -> None:
+    def __init__(self, weights: torch.Tensor, shape, behind: bool = False) -> None:
         self.ishape = self.oshape = tuple(shape)
-        self.axis, self.packed, self.places, self.runs = 1, True, None, False
+        self.behind = behind
+        self.axis, self.packed, self.places, self.runs = 1 + behind, True, None, False
         self.weights = weights
         self._keep_live(weights)
 
     def _emit(self, e) -> str:
         elem = "complex<f32>" if self.weights.is_complex() else "f32"
-        w = f"tensor<?x?x?x1x{elem}>"
+        w = f"tensor<?x{'' if self.behind else '?x'}?x1x{elem}>"
         return e.emit(
-            f"mri.mix {e.weight(self.weights, w)} {{axis = 1, packed = true}} : {w} as {self.type}"  # noqa: E501
+            f"mri.mix {e.weight(self.weights, w)} {{axis = {self.axis}, packed = true}} : {w} as {self.type}"  # noqa: E501
         )
 
 
@@ -563,13 +567,14 @@ def one_axis(normal: LinearOperator, device) -> LinearOperator | None:
     return _one_pass(D, w, C.ishape, device)
 
 
-def _one_line(D: Coils, w: torch.Tensor) -> LinearOperator:
+def _one_line(D: Coils, w: torch.Tensor, behind: bool = False) -> LinearOperator:
     """What the kernel of `series` takes, for the images of ``D``: ``w`` is a number
-    for each line, or a packed matrix across the coefficients in front."""
+    for each line, or a packed matrix across the coefficients in front of the images,
+    or ``behind`` them."""
     basis = len(D.ishape) == 4
     G = FFT(D.oshape, axes=(2 + basis,), centred=False)
     if basis:
-        K = _LineMix(w.float() if w.dtype == torch.bfloat16 else w, D.oshape)
+        K = _LineMix(w.float() if w.dtype == torch.bfloat16 else w, D.oshape, behind)
     else:
         K = _Lines(w, D.oshape)
     return D.H @ G.H @ K @ G @ D
@@ -653,8 +658,9 @@ def _along_lines(between, shape) -> torch.Tensor | None:
 
 def apart(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along an axis, without the transform
-    along it: the first of `one_axis`, `columns`, `series` and `outermost` that takes it.  Moves
-    of whole axes around it, such as a series' axes of size one, stay around."""
+    along it: the first of `one_axis`, `columns`, `series` and `outermost` that takes
+    it.  Moves of whole axes around it, such as a series' axes of size one, stay
+    around."""
     factors = normal._factors()
     n = 0
     while len(factors) - 2 * n > 2 and all(
@@ -764,24 +770,27 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
 
 
 def places(normal: LinearOperator, device) -> Flat | None:
-    """``_flat`` for a solve of a few places at a time.  A volume undersampled along
-    one axis alone (`one_axis`) falls apart along either of the others: not along the
-    readout then, whose places lie strided in memory, so that the kernel of `series`
-    takes whole pieces of it."""
+    """Another ``Flat`` for a solve of a few places at a time on a card, or None.  A
+    volume undersampled along one axis alone (`one_axis`) falls apart along either of
+    the others: not along the readout then, whose places lie strided in memory, so
+    that the kernel of `series` takes whole pieces of it."""
     card = device.type == "cuda" and _runtime.lines() is not None
     for axis in (0, 1) if card else ():
         found = _flat(normal, (axis,))
-        if found is None or found.lead or found.corner is not None:
+        if found is None or found.lead > 1 or found.corner is not None:
             continue
         w = found.between
-        if not _same(w, 1) or w.is_complex() or _same(w, 0):
+        if not _same(w, w.dim() - 1) or _same(w, w.dim() - 2):
             continue
-        if not _runtime.transforms(w.shape[0]):
+        lines, rank = w.shape[-2], found.image[1] if found.lead else 1
+        if not _runtime.transforms(lines):
             continue
-        found.lines = True
-        if _runtime.line_kernel(found.around(found.room(1, device), w), device):
+        if found.lead and not _runtime.series_fits(lines, rank):
+            continue
+        found.straight = True
+        if _runtime.line_kernel(found.around(found.room(1, "meta"), w), device):
             return found
-    return _flat(normal)
+    return None
 
 
 class Flat:
@@ -801,7 +810,16 @@ class Flat:
         self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
         self._crossing: _Crossing | None = None
         #: Whether `around` leaves out the transform along the last axis (`places`).
-        self.lines = False
+        self.straight = False
+
+    def held(self, places: int, vectors: float) -> bool:
+        """Whether so many places at a time, with their maps, take as much memory as
+        a solve with so many arrays like the image, which reads the maps in place."""
+        if self.kernels is not None or self.maps.device.type != "cuda":
+            return False
+        maps = self.coils * self.maps.element_size() * (1 + self.pairs) / 8
+        whole = vectors * self.count
+        return places * (maps + whole) >= self.image[0] * whole
 
     def room(self, places: int, device) -> torch.Tensor:
         """An array for the maps of so many places."""
@@ -856,10 +874,10 @@ class Flat:
         image = (maps.shape[1], *self.image[1:])
         full = (self.coils, *image)
         D = _Placed(maps, image, self.pairs)
-        if self.lines:
-            w = between[:, 0].expand(image[0], -1)
+        if self.straight:
+            w = between[..., 0] if self.lead else between[:, 0].expand(image[0], -1)
             w = torch.fft.ifftshift(w, dim=-1) if self.centred else w
-            return _one_line(D, w[..., None].contiguous())
+            return _one_line(D, w[..., None].contiguous(), bool(self.lead))
         wide = (*full[:-2], *between.shape[-2:])
         flat = FFT(wide, axes=(-2, -1), centred=self.centred)
         if self.lead:
