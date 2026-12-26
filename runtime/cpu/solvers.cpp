@@ -9,6 +9,7 @@
 #endif
 
 #include "../adam.h"
+#include "../common/symbol.h"
 #include "../layers.h"
 #include "../lbfgs.h"
 #include "../smooth.h"
@@ -541,6 +542,76 @@ struct Cpu : Passes<Cpu> {
       std::memset(static_cast<cx *>(out) + k * PART, 0, std::min(PART, n - k * PART) * sizeof(cx));
   }
 
+  // --- norms of parts of an array -----------------------------------------------------
+
+  /// f(first entry, its group, count, stride of both) for runs of entries, a group and an
+  /// index of l.joint[0] after the other: that of thread `k` of `of`.
+  template <class F> static void groups(const Layout &l, int64_t k, int64_t of, F f) {
+    const int64_t all = l.kept[0] * l.joint[0], many = l.kept[1], few = l.joint[1];
+    // The longer of the two runs is cut among the threads.
+    const int64_t cut = std::max(many, few);
+    for (int64_t i = 0; i < all; ++i) {
+      const int64_t a = i / l.joint[0], b = i % l.joint[0];
+      const int64_t at = a * l.kept_stride[0] + b * l.joint_stride[0];
+      const int64_t from = cut * k / of, to = cut * (k + 1) / of;
+      if (many >= few)
+        for (int64_t j = 0; j < few; ++j)
+          f(at + j * l.joint_stride[1] + from * l.kept_stride[1], a * many + from, to - from,
+            l.kept_stride[1], int64_t(1));
+      else
+        for (int64_t j = 0; j < many; ++j)
+          f(at + j * l.kept_stride[1] + from * l.joint_stride[1], a * many + j, to - from,
+            l.joint_stride[1], int64_t(0));
+    }
+  }
+
+  /// norms = those of the entries of z that are joint, 1 for none; z is divided by them.
+  void normalize(cx *z, double *norms, const Layout &l) {
+    flush();
+    const int64_t n = l.kept[0] * l.kept[1];
+    // Threads that share the groups need no sums of their own.
+    const bool shared = l.kept[1] >= l.joint[1];
+    const int team = shared || n <= PART ? threads : 1;
+    std::vector<double> sums(size_t(shared ? n : n * team));
+#pragma omp parallel for num_threads(team) schedule(static)
+    for (int k = 0; k < team; ++k) {
+      double *const own = sums.data() + (shared ? 0 : k * n);
+      groups(l, k, team, [&](int64_t at, int64_t to, int64_t count, int64_t apart, int64_t next) {
+        double sum = 0;
+        for (int64_t j = 0; j < count; ++j) {
+          const double s = square<double>(z[at + j * apart]);
+          if (next)
+            own[to + j] += s;
+          else
+            sum += s;
+        }
+        if (!next)
+          own[to] += sum;
+      });
+    }
+    for (int64_t i = 0; i < n; ++i) {
+      double sum = 0;
+      for (size_t k = size_t(i); k < sums.size(); k += size_t(n))
+        sum += sums[k];
+      norms[i] = sum > 0 ? std::sqrt(sum) : 1;
+    }
+    scale(z, norms, l, true);
+  }
+
+  /// z times the norms, or over them.
+  void scale(cx *z, const double *norms, const Layout &l, bool over) {
+    flush();
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (int k = 0; k < threads; ++k)
+      groups(l, k, threads,
+             [&](int64_t at, int64_t to, int64_t count, int64_t apart, int64_t next) {
+               for (int64_t j = 0; j < count; ++j) {
+                 const real by = real(over ? 1 / norms[to + j * next] : norms[to + j * next]);
+                 z[at + j * apart] = by * z[at + j * apart];
+               }
+             });
+  }
+
   // --- soft thresholding --------------------------------------------------------------
 
   /// f(first entry, count, stride) on runs of kept indices, in parallel.
@@ -684,8 +755,8 @@ struct Cpu : Passes<Cpu> {
     strided(l, [&](int64_t at, int64_t count, auto stride) { f(at, count, stride, l); });
   }
 
-  /// z = the shrunk z, in place.
-  void shrink(void *z_, double t, const Layout &l) {
+  /// z = the shrunk z, in place, or what that takes away: z within a ball.
+  void shrink(void *z_, double t, const Layout &l, bool ball = false) {
     auto *z = static_cast<cx *>(z_);
     const real tf = static_cast<real>(t);
     walk(l, true, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
@@ -696,10 +767,11 @@ struct Cpu : Passes<Cpu> {
           m[i] += square<real>(z[at + o + i * stride]);
       });
       kept(m, tf, count);
+      const real whole = ball ? 0 : 1, sign = ball ? 1 : -1;
       joint(l, [&](int64_t o) {
 #pragma omp simd
         for (int64_t i = 0; i < count; ++i)
-          z[at + o + i * stride] = (1 - m[i]) * z[at + o + i * stride];
+          z[at + o + i * stride] = (whole + sign * m[i]) * z[at + o + i * stride];
       });
     });
   }
@@ -1245,6 +1317,30 @@ EXPORT int64_t mrlang_cpu_varpro_along(mrlang_varpro::Implicit *f, int back, int
 EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
   Cpu v{threads};
   return mix(v, *m, now, before, tol);
+}
+
+/// out = d in, for a `Symbol` d.  Called as a kernel is.
+EXPORT int64_t mrlang_cpu_symbol(const cx *in, const cx *, cx *out, cx *, const Symbol<real> *q) {
+  const Symbol<real> s = *q;
+  int64_t rows = 1;
+  for (int k = 0; k + 1 < s.rank; ++k)
+    rows *= s.shape[k];
+  const int64_t n = s.shape[s.rank - 1];
+  of_kind(s, [&](auto kind) {
+#pragma omp parallel for num_threads(s.threads) schedule(static) if (rows * n > PART)
+    for (int64_t i = 0; i < rows; ++i) {
+      real a, b;
+      const real *t = s.row(i, a, b);
+      const real *x = reinterpret_cast<const real *>(in + i * n);
+      real *y = reinterpret_cast<real *>(out + i * n);
+#pragma omp simd
+      for (int64_t j = 0; j < n; ++j) {
+        const real d = Symbol<real>::template of<decltype(kind)::value>(a + t[j], b + t[n + j]);
+        y[2 * j] = d * x[2 * j], y[2 * j + 1] = d * x[2 * j + 1];
+      }
+    }
+  });
+  return 0;
 }
 
 /// See `Solves`: of linear systems, then of smooth energies.  Asking clears them.
