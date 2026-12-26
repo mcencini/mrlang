@@ -355,6 +355,8 @@ def test_a_step_for_slices_excited_together(device, together, by_coil, monkeypat
     F = E @ G
     J = F.linearize(x)
     assert f.each_coil() == by_coil
+    if together > 1 and not by_coil:  # all partitions of some images side by side
+        assert [type(N).__name__ for *_, N in f.groups()][0] == "_SlicesNormal"
     assert rel(gradient, J.H(y - F(x))) < 5e-3
     assert rel(normal(d), J.H(J(d))) < 5e-3
 
