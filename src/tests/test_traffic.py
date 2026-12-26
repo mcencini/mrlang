@@ -129,14 +129,14 @@ def test_slow_loads_and_lost_arithmetic_are_faults():
 
 def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
     """Every place of the first axis is an image of its own then, as it lies: no
-    transform along that axis, and no turning of the maps (1.6 ms for 6.1 on an A40)."""
+    transform along that axis, and no turning of the maps."""
     import traffic
     from mrlang import _lattice, _runtime
 
     if _runtime.lines() is None:
         pytest.skip("no line kernels for a card are installed")
     shape = (40, 256, 256)
-    for partitions, axes in ((1, (2, 3)), (40, (1, 2))):
+    for partitions, axes in ((1, (2,)), (40, (1, 2))):
         some = torch.arange(256)[:, None] % 7 % 3 == 0
         some = some.repeat(partitions, 1, 1)
         some[0, 100] = True  # one line that no other partition has
