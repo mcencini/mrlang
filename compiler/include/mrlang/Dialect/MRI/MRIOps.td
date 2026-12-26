@@ -1004,4 +1004,39 @@ def MRI_EchoesKernelBufferOp : MRI_Op<"echoes_kernel_buffer"> {
   }];
 }
 
+//===----------------------------------------------------------------------===//
+// Derivatives of a product by the numbers of its ramps
+//===----------------------------------------------------------------------===//
+
+def MRI_DualRampOp : MRI_Op<"dual_ramp", [Pure]> {
+  let summary = "A ramp on an array and its change, or on two whose product is differentiated.";
+  let description = [{
+    `mri.ramp` for pairs `(a, b)`, along the axis in front of the last three.  With
+    `w` its weights and `d w` their change when `numbers` change by `by`,
+
+    `(a, b) -> (w a, w b + d w a)`,
+
+    so that a product of transforms and such ramps takes an image and its change to
+    the moved image and the change of that, by the image and by the pose.
+
+    With `gathers` it is `(a, b) -> (w a, w b)`, and `Re <d a, b>` is added to `by`,
+    `d` the derivative of a ramp by each of its numbers at one:
+
+    `by += Re sum conj(b) (-2 pi i f) a (c_lo, c_hi, 1)`.
+
+    Ramps commute, so in a product that goes back from the moved image and what is
+    asked for against it, `(T x, v) -> (x, T^H v)`, these are the derivatives of
+    `Re <T x, v>` by the numbers of the way there.  Nothing of the way there is kept:
+    every step is unitary.
+
+    Written by `mri-emit-lines` alone.  The adjoint has no kernel.
+  }];
+  let arguments = (ins AnyRankedTensor:$numbers, AnyRankedTensor:$by, I64Attr:$axis,
+                       UnitAttr:$gathers);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat =
+      "$numbers `,` $by attr-dict `:` type($numbers) `,` type($by) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 #endif // MRLANG_MRI_OPS

@@ -3,18 +3,21 @@
 Ported from bartorch: the five Fourier shears of ``linop/_rigid.py``, the
 encodings with coils that stay (``tools/_motion/_shots.py``, ``ShotSense``) and
 with coils that move with the object (``rigid_encoding``), and their
-conventions.  The compiled passes are runtime/rigid.h, which says what differs.
+conventions.  The passes are kernels that the compiler writes (``turning``), what
+reads the lines of a shot is runtime/shots.h, which says what differs.
 """
 
 from __future__ import annotations
 
 import ctypes
+import functools
 import itertools
 import math
 import os
 import time
 import weakref
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import torch
 import torch.autograd.forward_ad as fwAD
@@ -30,7 +33,16 @@ from ._coils import (
     coils_of,
     read_maps,
 )
-from ._linop import _DERIVED, FFT, Diagonal, LinearOperator, Ramp
+from ._linop import (
+    _DERIVED,
+    FFT,
+    Diagonal,
+    LinearOperator,
+    Multiply,
+    Ramp,
+    _tensor_type,
+    form,
+)
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
 from ._sampled import Sampled
@@ -49,7 +61,7 @@ SPLIT_STEPS, SPLIT_TOLERANCE = 50, 1e-13
 #: A pass that moves no voxel by more than this is left out.
 STILL = 1e-9
 
-#: Residues and pieces of a folded line together, at most: runtime/cuda/rigid.cu.
+#: Residues and pieces of a folded line together, at most: runtime/cuda/shots.cu.
 MOST_FOLDED = 36
 
 FORWARD, ADJOINT, TANGENT, GRADIENT = range(4)
@@ -140,7 +152,7 @@ def _split(rotation: torch.Tensor) -> torch.Tensor:
 
 def shear_passes(rotations, shifts, grid, voxel_size) -> torch.Tensor:
     """``(..., 5, 3)`` numbers in voxels: along ``SHEAR_AXES[j]``, pass ``j``
-    moves a line by ``lo n_lo + hi n_hi + moved`` (runtime/rigid.h).
+    moves a line by ``lo n_lo + hi n_hi + moved`` (``mri.ramp``).
     Differentiable in ``rotations`` ``(..., 3, 3)`` and ``shifts`` ``(..., 3)``."""
     size = torch.tensor([float(v) for v in reversed(voxel_size)], dtype=torch.float64)
     shears = _matrices(_split(rotations))
@@ -190,26 +202,7 @@ def _rounded(turn: torch.Tensor) -> torch.Tensor:
 # --- the compiled passes ----------------------------------------------------------
 
 
-class _Pass(ctypes.Structure):
-    _fields_ = [
-        ("axis", ctypes.c_int64),
-        *[(n, ctypes.c_double) for n in ("lo", "hi", "moved")],
-    ]
-
-
 _PTR, _INT = ctypes.c_void_p, ctypes.c_int64
-
-
-class _Move(ctypes.Structure):
-    """``Move`` of runtime/rigid.h."""
-
-    _fields_ = [
-        *[(n, _PTR * 2) for n in ("work", "load", "add")],
-        *[(n, _PTR) for n in ("basis", "phase", "passes", "rates", "gradient")],
-        *[(n, _INT) for n in ("count", "K", "nz", "ny", "nx", "what")],
-        ("fft", _PTR),
-        ("room", _PTR),
-    ]
 
 
 class _Table(ctypes.Structure):
@@ -217,7 +210,7 @@ class _Table(ctypes.Structure):
 
 
 class _Read(ctypes.Structure):
-    """``Read`` of runtime/rigid.h."""
+    """``Read`` of runtime/shots.h."""
 
     _fields_ = [
         *[(n, _PTR) for n in ("maps", "image", "lines", "fold", "small", "residue")],
@@ -242,22 +235,21 @@ def _at(t):
 
 
 def _entry(device: torch.device):
-    """The module's entry for a device, the transform it calls, and whether it
-    works as on a card: with room of its caller's."""
-    from ._runtime import card_hint, rigid_library, runtime
+    """The module's entry for a device, and whether it works as on a card: with room
+    of its caller's."""
+    from ._runtime import card_hint, runtime, shots_library
 
     kind = device.type
-    lib = rigid_library(kind)
+    lib = shots_library(kind)
     if lib is None:
         raise RuntimeError(
-            f"the mrlang module for rigid motion on {kind} is missing{card_hint(kind)} "
-            "(in a source checkout, run tools/build_modules.py --only rigid)"
+            f"the mrlang module for the lines of shots on {kind} is missing"
+            f"{card_hint(kind)} "
+            "(in a source checkout, run tools/build_modules.py --only shots)"
         )
     if kind == "cpu":
-        return lib.mrlang_cpu_rigid, runtime("cpu").mrlang_cpu_fft_strided_f32, False
-    card = runtime("cuda")
-    run = _on_card(lib.mrlang_cuda_rigid, card.mrlang_cuda_last_error)
-    return run, card.mrlang_cuda_fft_c2c_f32, True
+        return lib.mrlang_cpu_shots, False
+    return _on_card(lib.mrlang_cuda_shots, runtime("cuda").mrlang_cuda_last_error), True
 
 
 def _on_card(entry, last_error):
@@ -271,91 +263,226 @@ def _on_card(entry, last_error):
     return run
 
 
-def _call(device: torch.device, move=None, read=None, room: int = 0) -> None:
+def _call(device: torch.device, read: _Read, room: int) -> None:
     """``room``: how many complex numbers a card's kernels work in."""
-    run, fft, on_card = _entry(device)
-    given = read if move is None else move
+    run, on_card = _entry(device)
     if on_card and room:
         held = torch.empty(room, dtype=torch.complex64, device=device)
-        given.room = held.data_ptr()
-    if move is not None:
-        move.fft = ctypes.cast(fft, _PTR).value
-    if run(*(None if v is None else ctypes.byref(v) for v in (move, read))):
-        raise RuntimeError("the card refused a pass of a rigid motion")
+        read.room = held.data_ptr()
+    if run(ctypes.byref(read)):
+        raise RuntimeError("the card refused the lines of a shot")
 
 
-def _move(
-    passes: list,  # (5, 3) numbers
-    grid: tuple[int, int, int],
+class _DualRamp(Ramp):
+    """``Ramp`` for pairs ``(2, z, y, x)``, an image and its change where the numbers
+    change by ``by``; or with ``gathers`` for two images whose product is
+    differentiated by the numbers, the derivatives added to ``by`` (``mri.dual_ramp``).
+    """
+
+    def __init__(self, shape, numbers, by, axis: int, gathers: bool) -> None:
+        super().__init__(shape, numbers, axis)
+        self.by, self.gathers = by, gathers
+
+    def _emit(self, e) -> str:
+        t = _tensor_type(1, torch.float64)
+        given = f"{e.weight(self.numbers, t)}, {e.weight(self.by, t)}"
+        gathers = ", gathers" if self.gathers else ""
+        return e.emit(
+            f"mri.dual_ramp {given} {{axis = {self.axis} : i64{gathers}}} "
+            f": {t}, {t} as {self.type}"
+        )
+
+
+class _Row(Multiply):
+    """A number for each of several images."""
+
+    def __init__(self, weights: torch.Tensor, ishape) -> None:
+        self._shared = tuple(range(1, weights.dim()))
+        super().__init__(weights, ishape)
+
+
+def turning(what: int, images: bool) -> LinearOperator:
+    """The passes as one product, for its kernel: any numbers, any sizes, any poses.
+    ``images``: with a row of a basis and a phase between the volume and the images
+    ``([K,] [2,] z, y, x)``, in front of it, or behind it on the way back."""
+    grid = (2, 2, 2) if what in (FORWARD, ADJOINT) else (2, 2, 2, 2)
+    T, lead = None, len(grid) - 3
+    for axis in SHEAR_AXES:
+        numbers, along = torch.zeros(3, dtype=torch.float64), lead + 2 - axis
+        ramp = Ramp(grid, numbers, along)
+        if lead:
+            by = torch.zeros(3, dtype=torch.float64)
+            ramp = _DualRamp(grid, numbers, by, along, what == GRADIENT)
+        F = FFT(grid, axes=(along,), centred=False)
+        leg = F.H @ ramp @ F
+        T = leg if T is None else leg @ T
+    if not images:
+        return T
+    phase = Multiply(torch.ones(2, 2, 2, dtype=torch.complex64), grid)
+    row = torch.ones(2, *[1] * len(grid), dtype=torch.complex64)
+    E = phase @ _Row(row, grid).H
+    return E.H @ T if what in (ADJOINT, GRADIENT) else T @ E
+
+
+def _named(op: LinearOperator, weights: list) -> list:
+    """What each of a kernel's weights stands for: the numbers of a pass or their
+    change, the phase, the row of the basis."""
+    ramps = [f for f in reversed(op._factors()) if isinstance(f, Ramp)]  # as they act
+    order = {id(f.numbers): ("numbers", j) for j, f in enumerate(ramps)}
+    order |= {id(f.by): ("by", j) for j, f in enumerate(ramps) if hasattr(f, "by")}
+    return [order.get(id(w), ("row" if w.dim() > 3 else "phase", 0)) for w in weights]
+
+
+@functools.cache
+def _kernel(what: int, images: bool, kind: str):
+    """The kernel that the compiler writes for them (runtime/cuda/lines/turns.cuh), and
+    where among its arguments the numbers, their change, the phase and the row are;
+    None where there is none."""
+    op = turning(what, images)
+    text, weights = form(op, device=kind)
+    make = _runtime._line_kernel if kind == "cuda" else _runtime._panel_kernel
+    run = make(text, None)
+    return None if run is None else (run, _named(op, weights))
+
+
+def _placed(at: int | None, shape, strides) -> list[int]:
+    """An array as a kernel is handed it."""
+    return [at or 0, at or 0, 0, *shape, *strides]
+
+
+def _stacked(at, grid, K: int | None, pair: tuple | None = None) -> list[int]:
+    """Volumes ``([K,] [2,] z, y, x)`` that lie one after the other; the two of a pair
+    anywhere (``pair``: the address of the second, or None where only one is)."""
+    nz, ny, nx = grid
+    shape, strides = [nz, ny, nx], [ny * nx, nx, 1]
+    if pair is not None:
+        there = pair[0] is not None
+        shape.insert(0, 1 + there)
+        strides.insert(0, (pair[0] - at) // 8 if there else 0)
+    if K is not None:
+        shape.insert(0, K)
+        strides.insert(0, nz * ny * nx)
+    return _placed(at, shape, strides)
+
+
+def _turned(
+    numbers: torch.Tensor,  # (5, 3) in the order the passes act, where the images are
+    grid,
     what: int,
     work: Sequence[torch.Tensor],
-    load: Sequence[torch.Tensor | None] = (None, None),
-    add: Sequence[torch.Tensor | None] = (None, None),
+    load: Sequence[torch.Tensor | None] = (),
+    add: Sequence[torch.Tensor | None] = (),
     basis: torch.Tensor | None = None,
     phase: torch.Tensor | None = None,
-    rates: list | None = None,
-) -> list | None:
-    """The passes over one volume or two (``Move``); for ``GRADIENT`` the
-    derivatives ``(5, 3)`` by their numbers."""
-    nz, ny, nx = grid
-    size = (nx, ny, nz)
-    kept = []
-    for j, (axis, (lo, hi, moved)) in enumerate(zip(SHEAR_AXES, passes, strict=True)):
-        a, b = (size[o] for o in range(3) if o != axis)
-        far = abs(lo) * a + abs(hi) * b + abs(moved)
-        if what >= TANGENT or far > STILL:
-            kept.append((j, axis, lo, hi, moved))
-    given = (_Pass * max(len(kept), 1))(*[_Pass(*k[1:]) for k in kept])
-    changes = gradient = None
-    if rates is not None:
-        changes = (_Pass * len(kept))(*[_Pass(k[1], *rates[k[0]]) for k in kept])
-    if what == GRADIENT:
-        gradient = (ctypes.c_double * (3 * len(kept)))()
-    two = _PTR * 2
-    problem = _Move(
-        *(two(*([_at(t) for t in v] + [None])[:2]) for v in (work, load, add)),
-        *(_at(basis), _at(phase)),
-        *(None if v is None else ctypes.addressof(v) for v in (given, changes)),
-        None if gradient is None else ctypes.addressof(gradient),
-        *(len(kept), 1 if basis is None else basis.numel(), nz, ny, nx, what),
-    )
-    room = 0 if gradient is None else 2 * len(gradient)  # doubles, and some more
-    _call(work[0].device, move=problem, room=room)
-    if gradient is None:
-        return None
-    return [list(gradient[3 * i : 3 * i + 3]) for i in range(len(kept))]
+    by: torch.Tensor | None = None,
+) -> bool:
+    """The passes over one volume, or over two, by the compiler's kernel; False where
+    there is none, or it does not take a length, and nothing was done.
+
+    ``work``: the volumes, moved in place.  ``load``: images they start from;
+    ``add``: images that the result is added to instead.  Of two, ``load`` may lack the
+    second, which is zero, and ``add`` the first, which is then lost.  ``basis``
+    ``(K)`` and ``phase`` lie between these images and the volumes.  ``by``: how the
+    numbers change, or where the derivatives by them are added, ``(5, 3)`` both."""
+    device, two = work[0].device, len(work) == 2
+    ends = load if what in (FORWARD, TANGENT) else add
+    images = any(v is not None for v in ends)
+    dressed = images and (basis is not None or phase is not None)
+    found = _kernel(what, dressed, device.type)
+    if found is None:
+        return False
+    run, named = found
+    at = [v.data_ptr() for v in work]
+    far = [None if v is None else v.data_ptr() for v in ends]
+    volume = _stacked(at[0], grid, None, (at[1],) if two else None)
+    other = volume
+    if images:
+        K = (1 if basis is None else basis.numel()) if dressed else None
+        if not two:
+            other = _stacked(far[0], grid, K)
+        elif what == TANGENT:
+            other = _stacked(far[0], grid, K, (far[1],))
+        else:
+            other = _stacked(far[1], grid, K, (None,))
+    weights = []
+    one = torch.ones(1, dtype=torch.complex64, device=device)
+    row = one if basis is None else basis.conj().resolve_conj()
+    for name, j in named:
+        if name in ("numbers", "by"):
+            t = numbers if name == "numbers" else by
+            weights += _placed(t.data_ptr() + 24 * j, [3], [1])
+        elif name == "phase":
+            weights += _placed(_at(phase), grid, [grid[1] * grid[2], grid[2], 1])
+        else:
+            ones = [1] * (3 + two)
+            weights += _placed(row.data_ptr(), [row.numel(), *ones], [1, *ones])
+    back = what in (ADJOINT, GRADIENT)
+    args = [*volume, *weights, *other] if back else [*other, *weights, *volume]
+    args = [ctypes.c_int64(v) for v in args]
+    adds = _runtime.adding(device, spend=True) if back and images else nullcontext()
+    with adds:
+        return bool(run(*args, instead=False))
 
 
-def _backwards(passes: list) -> list:
+def _backwards(passes: torch.Tensor) -> torch.Tensor:
     """The numbers of the inverse, whose passes act in the same order of axes."""
-    return [[-v for v in p] for p in reversed(passes)]
+    return -passes.flip(-2)
 
 
-def _written(passes: list, grid, device) -> tuple | None:
-    """The rotation of these numbers and its inverse as the kernel that the compiler
-    writes, five transforms along an axis with phases between (runtime/cuda/lines/
-    turns.cuh); None where there is none, or where nothing moves.
-
-    An A40, 32 x 432 x 496, ms by hand and by it: about three axes 2.82 and 2.12, about
-    one 1.78 and 1.58, 192^3 2.91 and 1.41; the same memory.  Level on a processor."""
-    if os.environ.get("MRLANG_SHOTS_BY_HAND") == "1" or not any(map(any, passes)):
-        return None
-    if device.type == "cuda" and not all(map(_runtime.transforms, grid)):
-        return None
-    numbers = torch.tensor(passes, dtype=torch.float64, device=device)
-    T = None
-    for axis, row in zip(SHEAR_AXES, numbers, strict=True):
-        F = FFT(grid, axes=(2 - axis,), centred=False)
-        leg = F.H @ Ramp(grid, row, 2 - axis) @ F
-        T = leg if T is None else leg @ T
-    return (T, T.H) if _runtime.line_kernel(T, device) else None
+def _move(numbers: torch.Tensor, grid, what: int, work, **more) -> None:
+    """``_turned``, or where no kernel takes the product (a length with a prime factor
+    above 31 on a card) the same step by step, with arrays for every step."""
+    if not _turned(numbers, grid, what, work, **more):
+        _stepped(numbers, what, work, **more)
 
 
-def _turn(T: LinearOperator, x: torch.Tensor, out: torch.Tensor, add: bool) -> None:
-    """``T x`` into ``out``; or added to it, and then ``x`` may be written over."""
-    made = _apply._run(T, x, out=out, spend=add, add=add)
-    if made.data_ptr() != out.data_ptr():
-        out.add_(made) if add else out.copy_(made)
+def _stepped(
+    numbers, what: int, work, load=(), add=(), basis=None, phase=None, by=None
+) -> None:
+    def seen(images):
+        if images is None:
+            return torch.zeros_like(work[0])
+        x = images if basis is None else torch.tensordot(basis, images, 1)
+        return x if phase is None else phase * x
+
+    if what in (FORWARD, TANGENT):
+        x = [seen(v) for v in load] if load else list(work)
+        if what == TANGENT:  # d(w a) = w (d a) + (d w) a, a pass after the other
+            a, b = x
+            for j in range(5):
+                dim, f, across, w = _ramps(numbers, j, a)
+                rate = _across(by[j], across)
+                a, b = (torch.fft.fft(v, dim=dim) for v in (a, b))
+                b = b + (-2j * math.pi * f * rate).to(b) * a
+                a, b = (torch.fft.ifft(w * v, dim=dim) for v in (a, b))
+            x = [a, b]
+        else:
+            x = [_moved(x[0], numbers, False)]
+    elif what == ADJOINT:
+        x = [_moved(work[0], numbers, False)]
+    else:
+        there = _backwards(numbers)
+        back, sums = _back(*work, there)
+        by += sums.flip(0)
+        x = [_moved(work[0], numbers, False), back]
+    if not any(v is not None for v in add):
+        for to, v in zip(work, x, strict=True):
+            to.copy_(v)
+        return
+    for to, v in zip(add, x, strict=True):
+        if to is not None:
+            _onto(to, v, basis, phase)
+
+
+def _onto(out: torch.Tensor, v: torch.Tensor, basis, phase) -> None:
+    """A volume, which may be written over, added to the images it is made of."""
+    if phase is not None:
+        v = v.mul_(phase.conj())
+    if basis is None:
+        out += v
+        return
+    for to, b in zip(out, basis.tolist(), strict=True):
+        to.add_(v, alpha=b.conjugate())
 
 
 # --- one pose ---------------------------------------------------------------------
@@ -392,11 +519,10 @@ class RigidTransform(LinearOperator):
             raise ValueError(f"a (..., z, y, x) grid is moved, not {self.ishape}")
         turn, move = _poses(1, rotation, shift)
         passes = shear_passes(turn, move, self.ishape[-3:], voxel_size)
-        self._passes = constant(passes)[0].tolist()
+        self._passes = constant(passes)[0]
         if recorded(passes):
             self._live = passes
         self.adjoint = False
-        self._kernels_of = {}  # by device, for T and T.H
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
@@ -413,17 +539,11 @@ class RigidTransform(LinearOperator):
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         out = torch.empty_like(x) if out is None else out
         grid = self.ishape[-3:]
-        what = ADJOINT if self.adjoint else FORWARD
         flat = x.reshape(-1, *grid), out.reshape(-1, *grid)
-        written = self._kernels_of.setdefault(x.device, ...)
-        if written is ...:
-            written = _written(self._passes, grid, x.device)
-            self._kernels_of[x.device] = written
+        numbers = _backwards(self._passes) if self.adjoint else self._passes
+        numbers = numbers.contiguous().to(x.device)
         for a, b in zip(*flat, strict=True):
-            if written is not None:
-                _turn(written[what], a, b, add=False)
-            else:
-                _move(self._passes, grid, what, [b], [a])
+            _move(numbers, grid, FORWARD, [b], load=[a])
         return out
 
     def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
@@ -439,9 +559,15 @@ class RigidTransform(LinearOperator):
 # what it stood for is missing without a word.
 
 
+def _across(numbers: torch.Tensor, places) -> torch.Tensor:
+    """What the numbers of a pass give for every line."""
+    lo, hi = places
+    return numbers[0] * lo + numbers[1] * hi + numbers[2]
+
+
 def _ramps(passes: torch.Tensor, j: int, like: torch.Tensor):
     """The axis of pass ``j``, its frequencies and the places along the other two
-    axes (runtime/rigid.h)."""
+    axes (``mri.ramp``)."""
     axis, shape = SHEAR_AXES[j], like.shape[-3:]
     along = []
     for a in range(3):
@@ -451,7 +577,7 @@ def _ramps(passes: torch.Tensor, j: int, like: torch.Tensor):
             places = torch.fft.fftfreq(n, dtype=torch.float64, device=like.device)
         along.append(places.view([-1 if d == 2 - a else 1 for d in range(3)]))
     lo, hi = (along[a] for a in range(3) if a != axis)
-    lines = passes[j, 0] * lo + passes[j, 1] * hi + passes[j, 2]
+    lines = _across(passes[j], (lo, hi))
     phase = torch.polar(torch.ones_like(lines), -2 * math.pi * lines * along[axis])
     return -1 - axis, along[axis], (lo, hi), phase.to(like)
 
@@ -511,22 +637,24 @@ class _Moved(torch.autograd.Function):
             # Re <T^H v, g> = Re <v, T g>: the same derivative with g in x's place.
             back = op._turned()._apply_native(g)
         moved, other = (back.clone(), kept) if ctx.adjoint else (kept, g.clone())
-        total = torch.zeros(1, 5, 3, dtype=torch.float64)
-        for a, b in zip(*(t.reshape(-1, *grid) for t in (moved, other)), strict=True):
-            total += torch.tensor(_move(op._passes, grid, GRADIENT, [a, b]))
+        numbers = _backwards(op._passes).to(moved.device)
+        total = torch.zeros_like(numbers)
+        for pair in zip(*(t.reshape(-1, *grid) for t in (moved, other)), strict=True):
+            _move(numbers, grid, GRADIENT, pair, by=total)
         out = back if ctx.adjoint else other
-        return out, total.to(ctx.device), None, None
+        return out, total.flip(0)[None].to(ctx.device), None, None
 
     @staticmethod
     def jvp(ctx, dx, dlive, *_):
         op, grid, (x,) = ctx.op, ctx.op.ishape[-3:], ctx.saved_tensors
-        passes = _backwards(op._passes) if ctx.adjoint else op._passes
-        rates = [[0.0] * 3] * 5 if dlive is None else dlive[0].tolist()
-        rates = _backwards(rates) if ctx.adjoint else rates
+        rates = torch.zeros_like(op._passes) if dlive is None else dlive[0]
+        given = op._passes, rates.to(op._passes)
+        given = map(_backwards, given) if ctx.adjoint else given
+        numbers, rates = (v.contiguous().to(x.device) for v in given)
         a = x.resolve_conj().clone()
         b = torch.zeros_like(a) if dx is None else dx.resolve_conj().clone()
         for u, v in zip(*(t.reshape(-1, *grid) for t in (a, b)), strict=True):
-            _move(passes, grid, TANGENT, [u, v], rates=rates)
+            _move(numbers, grid, TANGENT, [u, v], by=rates)
         return b
 
 
@@ -698,7 +826,7 @@ def _kernel_along_y(maps) -> tuple[int, int] | None:
 def _made_in_tiles(maps) -> tuple:
     """For maps kept as k-space kernels: the kernels taken to the partitions
     ``(coils, z, my, mx)``, still small, the transforms onto x and y and the
-    scale (``Read`` of runtime/rigid.h)."""
+    scale (``Read`` of runtime/shots.h)."""
     if not isinstance(maps, KernelMaps):
         return None, None, None, None
     kernels, across = maps.kernels, []
@@ -745,8 +873,9 @@ class _ShotLines(LinearOperator):
         new.__dict__.update(
             {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
         )
-        new._passes = constant(passes).tolist()
-        new._kernels_of = {}  # by shot
+        new._passes = constant(passes).contiguous()
+        new._there = new._passes.to(self.maps.device)
+        new._back = _backwards(new._there)
         if recorded(passes):
             new._live = passes
         if phase is not None:
@@ -755,7 +884,7 @@ class _ShotLines(LinearOperator):
 
     @property
     def _label(self) -> str:
-        moved = sum(any(any(p) for p in passes) for passes in self._passes)
+        moved = int(self._passes.any(2).any(1).sum())
         what = "normal, " if self.normal else ""
         return f"{what}{len(self.shots)} shots, {moved} moved, one volume at a time"
 
@@ -782,11 +911,8 @@ class _ShotLines(LinearOperator):
         at = sum(t["row"].numel() for t in self.shots[:s])
         return y.narrow(1, at, self.shots[s]["row"].numel())
 
-    def _pass(self, s: int, what: int, work, **more):
+    def _pass(self, s: int, what: int, work, **more) -> None:
         """The passes of shot ``s``, with its row of the basis and the phase."""
-        if self._as_written(s, what, *work, **more):
-            return None
-        passes = more.pop("passes", self._passes[s])
         basis = None if self.basis is None else self.basis[s]
         if basis is not None:  # a frame has shots of its own: the others stay out
             first, last = self._span(s)
@@ -794,25 +920,18 @@ class _ShotLines(LinearOperator):
             for images in ("load", "add"):
                 given = more.get(images, ())
                 more[images] = [v if v is None else v[first:last] for v in given]
-        return _move(
-            passes, self.grid, what, work, basis=basis, phase=self.phase, **more
-        )
+        numbers = self._back if what in (ADJOINT, GRADIENT) else self._there
+        dressed = {"basis": basis, "phase": self.phase}
+        _move(numbers[s], self.grid, what, work, **dressed, **more)
 
-    def _as_written(self, s: int, what: int, work, *more, load=(), add=(), **other):
-        """The same by the compiler's kernel, where one image is turned into a volume
-        or a volume back onto one; False if it is not that, or there is no kernel."""
-        there = what == FORWARD and len(load) == 1 and not add
-        back = what == ADJOINT and len(add) == 1 and not load
-        plain = self.basis is None and self.phase is None
-        if more or other or not plain or not (there or back):
-            return False
-        if s not in self._kernels_of:
-            self._kernels_of[s] = _written(self._passes[s], self.grid, work.device)
-        if self._kernels_of[s] is None:
-            return False
-        T = self._kernels_of[s][what]
-        _turn(T, *((load[0], work) if there else (work, add[0])), add=back)
-        return True
+    def _sums(self) -> torch.Tensor:
+        """Room for the derivatives by the numbers of every pass, in the order of the
+        way back (``_found``)."""
+        return torch.zeros_like(self._back)
+
+    @staticmethod
+    def _found(sums: torch.Tensor) -> torch.Tensor:
+        return sums.flip(-2).cpu()
 
     def _span(self, s: int) -> tuple[int, int]:
         """From the first to the last coefficient that shot ``s`` sees."""
@@ -833,7 +952,7 @@ class _ShotLines(LinearOperator):
         392, random lines 188 and 1507 to 146 and 1531; the encoding, whose answer is
         larger than that, 35 ms to 21 and 195 to 154.  With both, 800 ms to 179 with
         four volumes.  Not where that is more than an eighth of what is free."""
-        size, many = math.prod(self.grid), t["residue"].numel() > 32  # ROWS, rigid.cu
+        size, many = math.prod(self.grid), t["residue"].numel() > 32  # ROWS, shots.cu
         halves = 1
         if way != NORMAL and (many or self.kernels[0] is not None):
             halves = 8 if many and self.kernels[0] is not None else 3
@@ -847,7 +966,7 @@ class _ShotLines(LinearOperator):
         many = int(sets.max()) if way == NORMAL else nz
         if self.kernels[0] is None:
             # More rows than a pass of the card makes go half the way first (ROWS of
-            # rigid.cu, 4 in the tests on the CPU).
+            # shots.cu, 4 in the tests on the CPU).
             half = t["fold"].shape[0] * t["small"].shape[1] if rows > 4 else 0
             if way == NORMAL:
                 return many * (ny + rows + half) * nx
@@ -940,7 +1059,7 @@ class _ShotLines(LinearOperator):
             problem.deep_residues, problem.deep_g = len(t["deep_fold"]), t["deep_g"]
         problem.small_first = _at(t["small_first"])
         problem.space = room = self._room(t, way)
-        _call(image.device, read=problem, room=room)
+        _call(image.device, problem, room)
         if way == READ:
             if w is not None:
                 packed.mul_(w)
@@ -985,39 +1104,35 @@ class _ShotLines(LinearOperator):
         """``Re <dA image, lines>`` by the numbers of every pass, ``(shots, 5, 3)``;
         ``A^H lines`` is added to ``out``.  Two volumes at a time: a pass is
         unitary, so the way back meets again what the way there had."""
-        found = torch.zeros(len(self.shots), 5, 3, dtype=torch.float64)
+        found = self._sums()
         moved, back = self._volume(image), self._volume(image)
         for s, t in enumerate(self.shots):
             if t["row"].numel():
                 self._through(s, SPREAD, back, self._mine(s, lines))
                 self._pass(s, FORWARD, [moved], load=[image])
                 more = {} if out is None else {"add": [None, out]}
-                got = self._pass(s, GRADIENT, [moved, back], **more)
-                found[s] = torch.tensor(got)
-        return found
+                self._pass(s, GRADIENT, [moved, back], by=found[s], **more)
+        return self._found(found)
 
     def _there_and_back(self, image, dimage, rates, out, only=None) -> torch.Tensor:
         """``_by_poses`` of ``_along_poses``, a shot at a time from its lines to
         its lines: no samples, and a posed volume less than one after the other.
         ``dimage`` None: the poses alone.  ``only``: of this shot."""
-        found = torch.zeros(len(self.shots), 5, 3, dtype=torch.float64)
+        found, rates = self._sums(), rates.to(self._there)
         moved, change = self._volume(image), self._volume(image)
         for s, t in enumerate(self.shots):
             if t["row"].numel() and only in (None, s):
-                if dimage is None:
-                    change.zero_()
                 work, load = [moved, change], [image, dimage]
-                self._pass(s, TANGENT, work, load=load, rates=rates[s])
+                self._pass(s, TANGENT, work, load=load, by=rates[s])
                 self._through(s, NORMAL, change)
-                got = self._pass(s, GRADIENT, work, add=[None, out])
-                found[s] = torch.tensor(got)
-        return found
+                self._pass(s, GRADIENT, work, add=[None, out], by=found[s])
+        return self._found(found)
 
     def _normal_by_poses(self, x, g, out) -> torch.Tensor:
         """``Re <dN x, g>`` by the numbers of every pass; ``N g`` is added to
         ``out``.  A shot is ``T^H M T`` with only ``T`` posed, so that this is
         ``Re <dT x, M T g> + Re <dT g, M T x>``: two volumes and no lines."""
-        found = torch.zeros(len(self.shots), 5, 3, dtype=torch.float64)
+        found = self._sums()
         moved, back = self._volume(x), self._volume(x)
         for s, t in enumerate(self.shots):
             if t["row"].numel():
@@ -1026,9 +1141,8 @@ class _ShotLines(LinearOperator):
                     self._through(s, NORMAL, back)
                     self._pass(s, FORWARD, [moved], load=[one])
                     more = {} if into is None else {"add": [None, into]}
-                    got = self._pass(s, GRADIENT, [moved, back], **more)
-                    found[s] += torch.tensor(got)
-        return found
+                    self._pass(s, GRADIENT, [moved, back], by=found[s], **more)
+        return self._found(found)
 
     def _lines_of(self, x) -> torch.Tensor:
         """The shape of all lines, without any."""
@@ -1081,26 +1195,26 @@ class _ShotLines(LinearOperator):
         normal ``N dx + dN x``."""
         out = torch.zeros(self.oshape, dtype=torch.complex64, device=x.device)
         a, b = self._volume(x), self._volume(x)
+        rates = rates.to(self._there).contiguous()
+        turned = _backwards(rates)
         for s, t in enumerate(self.shots):
             if not t["row"].numel():
                 continue
             if self.adjoint or self.normal:
-                b.zero_()
                 if self.normal:
-                    self._pass(s, TANGENT, [a, b], load=[x, dx], rates=rates[s])
+                    self._pass(s, TANGENT, [a, b], load=[x, dx], by=rates[s])
                     self._through(s, NORMAL, a)
                     self._through(s, NORMAL, b)
                 else:
                     self._through(s, SPREAD, a, self._mine(s, x))
-                    if dx is not None:
+                    if dx is None:
+                        b.zero_()
+                    else:
                         self._through(s, SPREAD, b, self._mine(s, dx))
-                turned = _backwards(self._passes[s]), _backwards(rates[s])
-                self._pass(s, TANGENT, [a, b], passes=turned[0], rates=turned[1])
-                self._pass(s, ADJOINT, [b], passes=[[0.0] * 3] * 5, add=[out])
+                _move(self._back[s], self.grid, TANGENT, [a, b], by=turned[s])
+                _onto(out, b, None if self.basis is None else self.basis[s], self.phase)
             else:
-                if dx is None:
-                    b.zero_()
-                self._pass(s, TANGENT, [a, b], load=[x, dx], rates=rates[s])
+                self._pass(s, TANGENT, [a, b], load=[x, dx], by=rates[s])
                 self._through(s, READ, b, self._mine(s, out))
         return out
 
@@ -1242,7 +1356,7 @@ class _Posed(torch.autograd.Function):
         op, (x,) = ctx.op, ctx.saved_tensors
         given = [None if t is None else t.resolve_conj().contiguous() for t in (x, dx)]
         zero = torch.zeros(len(op.shots), 5, 3)
-        return op._along_poses(*given, (zero if dlive is None else dlive).tolist())
+        return op._along_poses(*given, zero if dlive is None else dlive)
 
 
 # --- the encoding -----------------------------------------------------------------
@@ -2067,7 +2181,7 @@ class _PoseJacobian(LinearOperator):
             dimage = x[:size].reshape(self.image.shape)
             rates = x[size:].real.to("cpu", torch.float64).reshape(-1, 1, 1, 6)
             still = torch.zeros(1, 5, 3, dtype=torch.float64)
-            rates = torch.cat([still, (self.by * rates).sum(-1)]).tolist()
+            rates = torch.cat([still, (self.by * rates).sum(-1)])
             if not self.normal:
                 return self.lines._along_poses(self.image, dimage, rates)
         out = torch.zeros(
@@ -2089,18 +2203,16 @@ class _PoseJacobian(LinearOperator):
         is and they never do.  Timed once, on a shot."""
         held = self.columns
         if held.pays is None and held.hold is None:
-            lines, still = self.lines, [[0.0] * 3] * 5
-            s = max(
-                range(1, len(lines.shots)),
-                key=lambda s: any(map(any, lines._passes[s])),
-            )
+            lines = self.lines
+            s = 1 + int(lines._passes[1:].any(2).any(1).int().argmax())
+            still = torch.zeros_like(lines._there[s])
             work = [lines._volume(self.image).zero_() for _ in range(2)]
 
             device = self.image.device
 
             def both() -> None:
-                lines._pass(s, TANGENT, work, rates=still)
-                lines._pass(s, GRADIENT, work)
+                lines._pass(s, TANGENT, work, by=still)
+                lines._pass(s, GRADIENT, work, by=still.clone())
 
             both()
             passes = _seconds(both, device)
@@ -2119,7 +2231,7 @@ class _PoseJacobian(LinearOperator):
         rates = torch.zeros(len(self.lines.shots), 5, 3, dtype=torch.float64)
         rates[shot + 1] = self.by[shot, ..., number]
         found = self.lines._there_and_back(
-            *(self.image, None, rates.tolist(), into.view(self.image.shape)),
+            *(self.image, None, rates, into.view(self.image.shape)),
             only=shot + 1,
         )
         row = torch.zeros(self.by.shape[0], 6, dtype=torch.float64)

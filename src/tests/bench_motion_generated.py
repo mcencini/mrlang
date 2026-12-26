@@ -1,12 +1,12 @@
-"""Motion by the kernels the compiler writes against the handmade ones.
+"""The lines of shots by the kernels the compiler writes against runtime/shots.h.
 
     python bench_motion_generated.py --device cuda
 
-One rotation (alone, with coil maps, and its adjoint), the normal operator of one
-shot with whole transforms and without the readout's (``MRLANG_COLUMNS``), and that
-of three shots written as a sum of ``T.H @ N @ T``.  Every line is a process of its
-own.  ``fused`` counts the line kernels that ran: 1 for a rotation, 0 where the
-library has no such kernel and the plain ones ran instead.
+The normal operator of one shot with whole transforms and without the readout's
+(``MRLANG_COLUMNS``), and that of three shots, also written as a sum of
+``T.H @ N @ T``.  bench_pose_kernels.py has the rotations alone.  Every line is a
+process of its own.  ``fused`` counts the line kernels that ran: 0 where the library
+has none and the plain ones ran instead.
 """
 
 import argparse
@@ -23,9 +23,6 @@ from mrlang import _rigid, _runtime
 from mrlang._linop import FFT, Ramp
 
 CASES = {
-    "rotation": ("hand", "generated"),
-    "rotation, coils": ("hand", "generated"),
-    "its adjoint": ("hand", "generated"),
     "one shot, normal": ("whole", "columns"),
     "one shot of random lines, normal": ("whole", "columns"),
     "three shots, normal": ("hand", "shots", "whole", "columns"),
@@ -55,25 +52,14 @@ def random_lines(masks):
 
 
 def one(case, way, device, coils, repeats):
-    maps, image = (t.to(device) for t in scene(SHAPE, coils))
+    maps, x = (t.to(device) for t in scene(SHAPE, coils))
     turns, shifts = poses(oblique=True)
     numbers = _rigid.shear_passes(turns, shifts, SHAPE, VOXEL).to(device)
     masks = shots()
     if "random" in case:
         masks = random_lines(masks)
     masks = masks.to(device)
-    x = image
-    if "shot" not in case:
-        T = (
-            mr.RigidTransform(SHAPE, VOXEL, turns[0], shifts[0])
-            if way == "hand"
-            else rotation(numbers[0])
-        )
-        C = mr.Coils(maps, SHAPE)
-        A = T if case == "rotation" else C @ T
-        if "adjoint" in case:
-            x, A = C(image), A.H
-    elif way in ("hand", "shots"):  # "shots": what `ShotSense` chooses itself
+    if way in ("hand", "shots"):  # "shots": what `ShotSense` chooses itself
         A = mr.ShotSense(maps, masks, VOXEL).posed(turns, shifts).N
     else:
         parts = [mr.Sense(maps, mask=m[:, :, None].float()).N for m in masks]

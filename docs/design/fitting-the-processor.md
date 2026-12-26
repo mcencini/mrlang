@@ -64,7 +64,7 @@ in.
 
 310, 432 and 496 have a factor of 31 or 27. Its stage kept the values in an
 array indexed at run time, which a card puts into its own slow memory. The
-thread that wrote `rigid.cu` found a pass at 496 took 0.96 ms that way and 0.6
+thread that wrote `rigid.cu` (now `turns.cuh`) found a pass at 496 took 0.96 ms that way and 0.6
 with the values in registers. There every factor is written out by itself, which
 in 700 kernels would be too much code. `odd<0>` writes out the loop over the
 values and leaves it at the factor's half: one piece of code for all, no array.

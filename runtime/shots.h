@@ -1,16 +1,9 @@
-// Rigid motion on a grid: Fourier shears, and the lines a shot reads of the
-// image they pose.  What the host and the card share.
+// The lines that a shot reads of the image it sees.  What the host and the card share.
+// The shot's pose is a rotation by Fourier shears, written by the compiler
+// (cuda/lines/turns.cuh).
 //
 // A port of bartorch's src/csrc/ops/rows.cu and of the torch passes beside it
-// (src/bartorch/linop/_rigid.py, src/bartorch/tools/_motion/_shots.py).
-//
-// A pass moves every line along one axis by
-//
-//   d = moved + lo * n_lo + hi * n_hi     voxels,
-//
-// n counting voxels from the centre of the grid (i - size / 2) along the two
-// other axes, lo before hi in (x, y, z): the line's spectrum times
-// exp(-2 pi i f d), f in cycles a voxel in the order of a plain transform.
+// (src/bartorch/tools/_motion/_shots.py).
 //
 // New here, against the port:
 // - a transform onto the rows of a shot is folded first.  Rows that are equal
@@ -21,51 +14,18 @@
 //   and works on a set of coupled partitions at a time;
 // - coil maps may be k-space kernels.  No map is made of them: along y a coil's
 //   row is a sum over the kernel's few frequencies of the image's own spectrum,
-//   which is made once for all coils;
-// - the derivatives by the passes.  A pass is unitary, so the way back finds
-//   the volume in front of it again and nothing is stored on the way there.
+//   which is made once for all coils.
 
-#ifndef MRLANG_RIGID_H
-#define MRLANG_RIGID_H
+#ifndef MRLANG_SHOTS_H
+#define MRLANG_SHOTS_H
 
 #include "common/complex.h"
 
 #include <cstdint>
 
-namespace mrlang_rigid {
+namespace mrlang_shots {
 
 using mrlang::cx;
-
-/// One shear and shift, in voxels.
-struct Pass {
-  int64_t axis; // 0, 1, 2: x, y, z
-  double lo, hi, moved;
-};
-
-enum What : int64_t {
-  FORWARD = 0,
-  ADJOINT = 1,
-  TANGENT = 2,  // (x, dx) through the passes, whose numbers change by `rates`
-  GRADIENT = 3, // (T x, v) back to (x, T^H v), and Re <dT x, v> by every number
-};
-
-/// The passes over one volume (z, y, x), or over two at once.
-struct Move {
-  cx *work[2];        // the volumes, moved in place
-  const cx *load[2];  // where not null: images (K, z, y, x) that work starts from,
-                      // summed with `basis` and times `phase`
-  cx *add[2];         // where not null: images that the result is added to, by the
-                      // conjugates of the two
-  const cx *basis;    // (K), or null
-  const cx *phase;    // (z, y, x), or null
-  const Pass *passes; // in the order they act going forward
-  const Pass *rates;  // TANGENT
-  double *gradient;   // GRADIENT: (count, 3), lo, hi, moved; added to
-  int64_t count, K, nz, ny, nx, what;
-  void *fft; // the runtime's transform: mrlang_cpu_fft_strided_f32, or
-             // mrlang_cuda_fft_c2c_f32
-  cx *room;  // on the card, for GRADIENT: 3 count doubles
-};
 
 /// Rows of a sparse matrix: entries start[i] .. start[i + 1] of column and value.
 struct Table {
@@ -118,6 +78,6 @@ struct Read {
   const int32_t *small_first; // (residues + 1): the stretches of `residue`, for the card
 };
 
-} // namespace mrlang_rigid
+} // namespace mrlang_shots
 
 #endif

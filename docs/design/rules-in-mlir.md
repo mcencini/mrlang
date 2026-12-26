@@ -142,7 +142,7 @@ gap marked "?" has never been measured.
 | `epg_adjoint*`, `pools.cu` | `mri.epg` for the forward derivatives; none backwards | nothing to win: the handmade sweep with every branch on field, diffusion and flow taken out, which is what a kernel per form would be, takes the same time (500 pulses, 4096 voxels, 4 cores: 23 ms), and with the flips' gradient alone 23 ms, 70 for 77 ms with derivatives | reverse pass of `mri.epg`; last, for less code only |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`MRLANG_ENDS`) | none on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |
-| `rigid.*` (motion by shots) | `mri.ramp`: a rotation as one kernel | on a processor none, and up to twice as fast for random lines. A40: ahead everywhere since 2026-12-25; what turns with a basis or a phase, and derivatives by the pose, are still by hand | [below](#motion-by-shots) |
+| `shots.*` (the lines of a shot) | `Columns`, `Folded` for the normal at rest; none for forward and adjoint | the turns are all the compiler's since 2026-12-26 (`rigid.*` is gone); on a processor the normal of a shot too, on a card where it is the faster one | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
 ### What still runs by hand
@@ -153,7 +153,6 @@ means that a rule can be broken; the others have no counterpart to be compared w
 | Kernel | Runs | The compiler's | Time and memory, by hand / compiler |
 | --- | --- | --- | --- |
 | short matrices along an axis on a card (PyTorch's product: ramps, field maps in EPI) | every iteration of EPI with ramps or field maps | `LowerMatrix.cpp`, `card=true` | 310 points 0.71 ms, 46 MiB / 0.76, 0 on an A40; 496 points 1.5, 88 / 3.5, 0, repaired since and not timed (PR 123) |
-| rotations with a basis or a phase, and derivatives by the pose (`k_shear`) | fits of poses, motion with a subspace | none: the plain rotation of `ShotSense` and `RigidTransform` is the compiler's (`turns.cuh`, `_rigid._written`) | on an A40, 32 x 432 x 496, by hand / compiler: about three axes 2.82 ms / 2.12, about one 1.78 / 1.58, 192^3 2.91 / 1.41, the same memory; a processor, the normal of three shots 692 / 639 ms, 104 MiB both |
 | `sampled.*`: samples in and out of the grid | `A` and `A.H`, once a solve | the normal's mask, inside the transform | on four cores, 160^3, 8 coils, a quarter of the lines: `A` 141 ms and 62 MiB, `A.H` 184 and 94, `A.N` 116 and 62. All of `A` and `A.H` is some three iterations a solve, and the samples one pass of five in them: at most 2 % of 30 iterations, so not worth a kernel of its own |
 | steps of the solvers (`solvers.h`) | every iteration | sums inside a kernel's last store | level where both exist |
 | low rank, networks, iGROG, sweeps of Bloch and extended phase graphs, gridding (cuFINUFFT, FINUFFT) | as asked | none | eigenvalues of small matrices, convolutions by cuDNN, table look-ups and recursions in time: building blocks, not products of operators |
@@ -296,7 +295,7 @@ a batch has its own numbers for every volume.
 Four cores (AVX-512), 32 x 432 x 496, ms / MiB in use at the peak, answer included; times
 vary by 15 % from run to run:
 
-| | By hand (`rigid.cpp`) | Generated |
+| | By hand (`rigid.cpp`, since gone) | Generated |
 | --- | --- | --- |
 | rotation | 115 / 59 | 114 / 59 |
 | rotation and 8 coil maps | 164 / 477 | 168 / 425 |
@@ -347,14 +346,17 @@ coils are part of its last pass. What the generated way still lacks, in the orde
      the fold has short transforms, a coil's sample q is a sum over k of
      `half_c(z, k, x) S(q - k)`, with `S` the transform of the image's line, made once for all
      coils. Places of the short lines without a sample cost nothing: three quarters of them
-     for a shot of 160^3 (`Meeting`; by hand `meet` and `part` in `rigid.cpp`).
+     for a shot of 160^3 (`Meeting`; by hand `meet` and `part` in `shots.cpp`).
 
    One normal operator with kernels of 24 under plain `mr.Sense`, acceleration 4 with partial
    Fourier, 32 coils of 16 x 216 x 248: 48 ms to 15, without the maps in full (219 MiB);
    below 32 MiB of coil images these are made once and kept (`_cost.made_inside`).
-5. **Derivatives by the pose.** The gradient by a pass's three numbers and the change of the
-   answer with them are sums over the same loops; `mri.ramp` has no such form.
-6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu`; since
+5. **Derivatives by the pose.** Done. `mri.dual_ramp` takes a volume and its change through
+   a pass together, `(a, b)` to `(w a, w b + dw a)`, or on the way back adds the derivative by
+   the pass's three numbers to an array, a sum over the same loops. The product around it is
+   that of the volume alone, with one axis more, so `Legs` and `turns.cuh` serve both, with
+   a basis and a phase on either end.
+6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu` then; since
    2026-12-25 every case is ahead of the handmade one on an A40:
 
    | 32 x 432 x 496, ms / MiB beside the operands | By hand | Generated |

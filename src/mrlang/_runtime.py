@@ -567,9 +567,9 @@ def igrog_library(kind: str) -> ctypes.CDLL | None:
     return _module("igrog", kind, [ctypes.c_void_p])
 
 
-def rigid_library(kind: str) -> ctypes.CDLL | None:
-    """Fourier shears, and the lines of a shot (runtime/rigid.h)."""
-    return _module("rigid", kind, [ctypes.c_void_p] * 2)
+def shots_library(kind: str) -> ctypes.CDLL | None:
+    """The lines that a shot reads of an image (runtime/shots.h)."""
+    return _module("shots", kind, [ctypes.c_void_p])
 
 
 def sampled_library(kind: str) -> ctypes.CDLL | None:

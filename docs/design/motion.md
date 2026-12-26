@@ -156,9 +156,12 @@ in the table below are from before.
 
 ## On a card
 
-The kernels are `runtime/cuda/rigid.cu`. A shear is one kernel that reads and writes the
-volume once: transform, phase and transform back are inside it. The first shear reads the
-image and the last adds to the result. The maps are read into registers, eight values along
+The five shears are one kernel that the compiler writes (`runtime/cuda/lines/turns.cuh`),
+also with a basis or a phase, and for the change with a pose or the gradient by it
+(`mri.dual_ramp`). A shear reads and writes the volume once: transform, phase and transform
+back are together. The first reads the image and the last adds to the result.
+
+The lines are read by `runtime/cuda/shots.cu`. The maps are read into registers, eight values along
 y at a time, and never multiplied into an image. Beside the posed volume they hold half a
 volume, or what a single coil needs. `test_rigid_on_host.py` runs them on the CPU.
 
