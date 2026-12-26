@@ -801,7 +801,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
        << "\tMRLANG_DEVICE void store(size_t g, cplx v, unsigned p0, unsigned p1, unsigned p2) const { (void)store_at(P5{ r }, g, v, p0, p1, p2, 0); }\n";
     weighted("there", A[0]);
     weighted("back", A[4]);
-    os << "};\n\nstruct Turn {\n\tRun r;\n";
+    os << "};\n\nstruct Middle {\n\tRun r;\n";
     weighted("mid", A[2]);
     os << "};\n#endif\n\n";
   }
@@ -935,7 +935,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   os << "\n";
   if (three)
     os << "#ifdef MRLANG_LINES_CUBE\n\t\tif (0 != chain.W) {\n\n"
-       << "\t\t\tok = pass_chain_side<true>(chain, Side{ r }, r.buf, s) && pass_chain_turn(chain, Turn{ r }, r.buf, s)\n"
+       << "\t\t\tok = pass_chain_side<true>(chain, Side{ r }, r.buf, s) && pass_chain_turn(chain, Middle{ r }, r.buf, s)\n"
        << "\t\t\t\t&& pass_chain_side<false>(chain, Side{ r }, r.buf, s);\n\t\t\tcontinue;\n\t\t}\n#endif\n";
   for (size_t i = 0; i < passes.size(); ++i) {
     unsigned a = passes[i].axis;
