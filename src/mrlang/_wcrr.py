@@ -43,6 +43,8 @@ __all__ = ["WCRR"]
 #: Rows of partial sums for the gradients of the weights, and for those of the levels.
 #: On a card the first are blocks and the second threads, 128 to a block.
 _ROWS = {"cpu": (64, 64), "cuda": (1024, 1 << 15)}
+#: Bytes left for the planes on their way, beside what ``_Curved`` keeps.
+_PASSING = 1 << 28
 _TURNS = (None, (-3, -2), (-3, -1), (-2, -1))  # planes of a quarter turn each
 
 
@@ -235,11 +237,15 @@ class WCRR(nn.Module):
     def bending(self, x, sigma, *, scale=1.0, device=None):
         """The second derivative of the energies at ``x``, as a function of the image it
         and an array are given to: it adds a multiple of the result to the array, the
-        multiple being the last argument.  ``x`` may be on the host."""
+        multiple being the last argument.  ``x`` may be on the host.
+
+        Its first call notes where the potential is curved (``_Curved``), as far as
+        there is room to spare; the next ones filter ``x`` only for the rest."""
         job = _Job(self, x, sigma, False, True, float(scale), device).ready()
         with torch.no_grad():
             given = self._levels(self.beta, sigma)
-        return lambda direction, *into: job.bent(x, given, direction, into)
+        noted = _Curved(job)
+        return lambda direction, *into: job.bent(x, given, direction, into, noted)
 
     def along(self, x, sigma, direction, *, scale=1.0, device=None):
         """The inner product of the gradient at ``x`` and ``direction``, to be
@@ -527,48 +533,88 @@ class _Rolling(_Filters):
                 into.copy_(b[0].mul_(share) if final else b[0])
 
 
+class _Curved:
+    """Where the potential of each filtered image is curved: all that a second
+    derivative needs of the image, 32 bits for the 16 channels of a voxel.  Noted are
+    as many orientations as leave the memory its whole headroom, at 256^3 of 64 MiB
+    each: for those the image itself is not filtered again."""
+
+    def __init__(self, job: _Job) -> None:
+        self.job, self.known = job, False  # not before a pass over all images
+        self.turns: list | None = None
+
+    def ready(self) -> _Curved:
+        job = self.job
+        if self.turns is None:
+            shape = job.count, job.depth, *job.plane
+            room = _memory.spare(job.device) - _PASSING if job.compiled else 0
+            count = min(max(room // (4 * math.prod(shape)), 0), len(job.tables))
+            made = (torch.empty(shape, dtype=torch.int32, device=job.device) for _ in range(count))  # fmt: skip # noqa: E501
+            self.turns = [*made]
+        return self
+
+
 class _Bent(_Rolling):
     """The second derivative of the energy at an image, applied to a ``direction``:
     ``W^T (phi'(W x) W direction)``, both images through the filters side by side.  It
     is what a linear solve with that derivative asks for, step after step, and no
     plane is filtered twice, as those at the ends of a part are in ``_Pull``."""
 
-    def __init__(self, net: WCRR, tables, beta, scale, plane, device, compiled) -> None:
-        _Filters.__init__(self, net, tables, plane, device, compiled)
+    def __init__(self, job: _Job, beta, scale, noted: Sequence, known: bool) -> None:
+        _Filters.__init__(
+            self, job.net, job.tables, job.plane, job.device, job.compiled
+        )
         self.energy, self.gradient = False, True
         self._start(beta.detach(), scale.detach())
         self.also = self.first.clone()
         self.beside = self._zeros(self.half)
+        # Of the first orientations, and whether it is written there already.
+        self.noted, self.known, self.done = noted, known, 0
 
     def push(self, part, direction, last: bool):
-        both = []
-        for held, planes in ((self.first, part), (self.also, direction)):
-            a, into = self._join(0, held, planes.shape[1], last)
-            into.copy_(planes.movedim(0, -1) if self.compiled else planes)
-            both.append(a)
-        self.first, self.also = (None if last else self._rest(a) for a in both)
+        """``part`` may be None if all orientations are known."""
+        both = [None, None]
+        for k, planes in enumerate((part, direction)):
+            if planes is not None:
+                held = self.also if k else self.first
+                both[k], into = self._join(0, held, planes.shape[1], last)
+                into.copy_(planes.movedim(0, -1) if self.compiled else planes)
+        rest = (None if last or a is None else self._rest(a) for a in both)
+        self.first, self.also = rest
         room: dict = {}
         for turn, filters in enumerate(self.tables):
+            curved = self.noted[turn] if turn < len(self.noted) else None
+            known = self.known and curved is not None
+            waiting, beside = self.waiting[turn], self.beside[turn]
             a, d = both
             for i in range(self.half):
-                new = max(self._count(a) - 2 * self.net._pad, 0)
-                b, into = self._join(i + 1, self.waiting[turn][i], new, last)
-                if i + 1 < self.half:
-                    e, beside = self._join(i + 1, self.beside[turn][i], new, last)
+                new, final = max(self._count(d) - 2 * self.net._pad, 0), i + 1 == self.half  # fmt: skip # noqa: E501
+                b = u = None
+                if not known:
+                    b, u = self._join(i + 1, waiting[i], new, last)
+                if known or not final:
+                    held = waiting if final else beside
+                    e, v = self._join(i + 1, held[i], new, last)
                 else:
-                    e = beside = self._empty(i + 1, new)
+                    e = v = self._empty(i + 1, new)
                 if new:
-                    self._plain(i, filters[i], a, into, new)
-                    self._plain(i, filters[i], d, beside, new)
-                    if i + 1 == self.half:
-                        self._bend(into, beside)
-                self.waiting[turn][i] = None if last else self._rest(b)
-                if i + 1 < self.half:
-                    self.beside[turn][i] = None if last else self._rest(e)
+                    if not known:
+                        self._plain(i, filters[i], a, u, new)
+                    self._plain(i, filters[i], d, v, new)
+                    if final:
+                        at = None if curved is None else curved[self.done :]
+                        self._bend(u, v, at)
+                if not known:
+                    waiting[i] = None if last else self._rest(b)
+                if known or not final:
+                    held[i] = None if last else self._rest(e)
                 a, d = b, e
-            del d, e, beside
+            if known:
+                a = d
+            del b, u, d, e, v
             adjoint = range(self.half, 2 * self.half)
             self._through(adjoint, a, turn, filters, room, last)
+        self.done += new
         g = room["slope"]
         return g.movedim(-1, 0) if self.compiled else g
 
@@ -579,11 +625,12 @@ class _Bent(_Rolling):
             pad = self.net._pad
             into.copy_(F.conv3d(a[None], weights, padding=(0, pad, pad))[0])
 
-    def _bend(self, u, v) -> None:
-        """``u`` becomes ``phi'(u) v``."""
+    def _bend(self, u, v, curved) -> None:
+        """``u`` becomes ``phi'(u) v``; ``v`` does where there is no ``u``, but
+        ``curved`` was written for it before."""
         if self.compiled:
-            count = math.prod(u.shape[:3])
-            at = u.data_ptr(), v.data_ptr()
+            at = (None if t is None else t.data_ptr() for t in (u, v, curved))
+            count = math.prod(v.shape[:3])
             self._run("turn_on", *at, count, self.settings.data_ptr())
         else:
             scale = self.scale.flatten()[:, None, None, None]
@@ -896,20 +943,23 @@ class _Job:
             g = g.to(x.device)
         return (total if self.energy else None), (g if self.gradient else None)
 
-    def bent(self, x, given, direction, into=None):
+    def bent(self, x, given, direction, into=None, curved: _Curved | None = None):
         """The second derivative of the energies at ``x``, times ``direction``; ``into``
-        as ``by_planes``."""
+        as ``by_planes``.  ``curved`` is for calls with the same ``x``."""
         beta, scales, depth = *given[:2], self.depth
+        noted, known = (curved.ready().turns, curved.known) if curved else ([], False)
         step = self._step(2)
         out = torch.empty_like(direction) if into is None else into[0]
         with torch.no_grad():
             for k in range(self.count):
                 levels = beta, scales[k % len(scales)]
-                roll = _Bent(self.net, self.tables, *levels, self.plane, self.device, self.compiled)  # fmt: skip # noqa: E501
+                roll = _Bent(self, *levels, [t[k] for t in noted], known)
                 at = 0
                 for start in range(0, depth, step):
                     stop = min(start + step, depth)
-                    part = self._enter(x[k], start, stop, self.scale)
+                    part = None
+                    if not known or len(noted) < len(self.tables):
+                        part = self._enter(x[k], start, stop, self.scale)
                     along = self._enter(direction[k], start, stop, 1.0)
                     g = roll.push(part, along, stop == depth)
                     if g.shape[1]:
@@ -920,6 +970,8 @@ class _Job:
                         else:
                             there.add_(part, alpha=into[1])
                         at += g.shape[1]
+        if curved:
+            curved.known = True
         return out
 
     def pull(self, x, given, d_total, d_slope, needs):
