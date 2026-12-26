@@ -13,6 +13,7 @@
 //     re(g) cos, im(g) sin, re(g) sin and im(g) cos.  Half the multiplications.
 //   - A thread has a run for a few coils, and keeps its sums in registers, from the
 //     image to the lines and, once weighted, on the way back to the image.
+//   - The phases are the same for all coils: a block makes them once, in shared memory.
 //   - A block has some neighbouring places along the readout, all runs and as many
 //     coils as fit.  It copies tiles of the image times the maps into shared memory,
 //     all threads wait for the card's memory together, and it adds up there what the
@@ -155,7 +156,10 @@ struct Echoes {
     // Shared memory: the data (phase encode, coil, place), what the threads give
     // (phase encode, thread, place), both in pairs, and the field (phase encode, place).
     const Value held = mul(together, TILE * places), given = mul(units, PART * places);
-    const Value there = mul(held, 8), then = add(there, mul(given, 8));
+    // And the phases (run, phase encode, place), behind all runs' the steps.
+    const Value angles = mul(add(many, one), TILE * places);
+    const Value there = mul(held, 8), further = add(there, mul(given, 8));
+    const Value then = add(further, mul(angles, 8));
     const Value bytes = add(then, index(4 * TILE * places));
 
     loop(zero, coils, together, [&](Value first) {
@@ -176,11 +180,10 @@ struct Echoes {
       auto two = VectorType::get({2}, b.getF32Type());
       const Value data = view(room, two, zero, held);
       const Value gives = view(room, two, there, given);
+      const Value phase = view(room, two, further, angles);
       const Value field = view(room, b.getF32Type(), then, index(TILE * places));
 
       auto constant = [&](Value table, int64_t i) { return number(table, index(i)); };
-      auto middle = [&](int64_t i) { return number(op.getRuns(), {which, index(i)}); };
-      const Value time = middle(0), ky = middle(1), kz = middle(2);
       const Value dt = constant(op.getSteps(), 0), dy = constant(op.getSteps(), 1),
                   dz = constant(op.getSteps(), 2);
       const Value n = real(mul(ny, 2)), o = real(mul(nz, 2));
@@ -209,17 +212,29 @@ struct Echoes {
         auto wait = b.create<gpu::BarrierOp>();
         if (registers)
           wait->setAttr("mri.registers", b.getI32IntegerAttr(registers));
+        // The phase in the middle of every run, and half of that from line to line.  The
+        // threads of all coils need the same ones: each makes a few for all.
+        loop(me, angles, threads, [&](Value i) {
+          Value j = div(i, index(places)), t = rem(j, index(TILE));
+          Value k = div(j, index(TILE)), y = add(top, t);
+          Value f = number(field, rem(i, index(TILE * places)));
+          Value run = below(k, many);
+          auto either = [&](int64_t c, Value step) {
+            return m.select(run, number(op.getRuns(), {inside(k, many), index(c)}), step);
+          };
+          Value fromY = real(sub(y, div(ny, index(2))));
+          Value fromZ = real(sub(z, div(nz, index(2))));
+          Value of = m.mul(f, either(0, dt));
+          of = m.sub(of, turns(fromY, either(1, dy), n, byN));
+          put(turned(m.sub(of, turns(fromZ, either(2, dz), o, byO))), phase, i);
+        });
+        b.create<gpu::BarrierOp>();
       };
-      // The phase in the middle of the run, and half of that from line to line.
-      auto phases = [&](Value z, Value y, Value t) -> std::pair<Pair, Pair> {
-        Value f = number(field, add(mul(t, places), x));
-        Value fromY = real(sub(y, div(ny, index(2))));
-        Value fromZ = real(sub(z, div(nz, index(2))));
-        auto phase = [&](Value time, Value ky, Value kz) {
-          return turned(m.sub(m.sub(m.mul(f, time), turns(fromY, ky, n, byN)),
-                              turns(fromZ, kz, o, byO)));
+      auto phases = [&](Value t) -> std::pair<Pair, Pair> {
+        auto at = [&](Value run) {
+          return pair(phase, add(mul(add(mul(run, TILE), t), places), x));
         };
-        return {phase(time, ky, kz), phase(dt, dy, dz)};
+        return {at(which), at(many)};
       };
       auto held_ = [&](Value t, int64_t k) {
         return pair(data, add(mul(add(mul(t, together), add(mine, index(k))), places), x));
@@ -234,7 +249,7 @@ struct Echoes {
         return loop(zero, ny, index(TILE), so, [&](Value top, ValueRange so) {
           tile(z, top, true);
           auto got = loop(zero, index(TILE), one, so, [&](Value t, ValueRange so) {
-            auto [centre, h] = phases(z, add(top, t), t);
+            auto [centre, h] = phases(t);
             Pair step = product(h, h);
             SmallVector<Pair> g;
             for (int64_t k = 0; k < kept; ++k)
@@ -312,7 +327,7 @@ struct Echoes {
           loop(zero, index(TILE), index(PART), [&](Value some) {
             loop(zero, index(PART), one, [&](Value p) {
               Value t = add(some, p);
-              auto [centre, h] = phases(z, add(top, t), t);
+              auto [centre, h] = phases(t);
               Pair step = product(h, h);
               SmallVector<Pair> g(kept, Pair{m.cst(0), m.cst(0)});
               for (int64_t d = 0; d < half; ++d) {
@@ -374,7 +389,7 @@ struct LowerEchoesPass : PassWrapper<LowerEchoesPass, OperationPass<func::FuncOp
                          llvm::cl::init(8)};
   Option<int64_t> registers{*this, "registers",
                             llvm::cl::desc("Registers of a thread at most, 0: any"),
-                            llvm::cl::init(0)};
+                            llvm::cl::init(96)};
   StringRef getArgument() const final { return "mri-lower-echoes"; }
   StringRef getDescription() const final {
     return "Write echo trains with a field map as one launch on a card";

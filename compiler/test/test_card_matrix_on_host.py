@@ -292,14 +292,17 @@ def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
     assert sum(launches) == (2 if most > 1 else 1)
 
 
-@pytest.mark.parametrize("kind", ["shots", "every partition", "together", "one"])
+KINDS = ["shots", "lattice", "every partition", "together", "one"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
     """``FieldCorrected`` finds the trains, and their kernel is `A^H A`."""
     import mrlang as mr
     from mrlang import _line_times
 
     g = torch.Generator().manual_seed(2)
-    coils, nz, ny, nx = 5, 6, 60, 9
+    coils, nz, ny, nx = 5, 10 if kind == "lattice" else 6, 60, 9
     y, z = torch.arange(ny), torch.arange(nz)[:, None]
     mask = (y % 2 == 0) & (y >= 14)
     maps = torch.randn(coils, nz, ny, nx, dtype=torch.complex64, generator=g)
@@ -307,6 +310,8 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
     if kind == "shots":  # three, each with a start of its own, on a shifted lattice
         mask = mask & ((z - y // 2) % 3 == 0)
         times = 7e-4 * (y // 6) + 1e-4 * (y // 2 % 3)
+    if kind == "lattice":  # moved on from line to line, five partitions left
+        mask = mask & ((z - y // 2) % 2 == 0)
     field = 150 * torch.rand(nz, ny, nx, generator=g) - 50
     x = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
     if kind == "together":

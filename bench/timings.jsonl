@@ -930,3 +930,12 @@
 {"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "cg-field", "ms": 824, "card_MiB": 1932, "commit": "ac2784f5"}
 {"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv", "ms": 101, "card_MiB": 1728, "commit": "ac2784f5"}
 {"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field", "ms": 1253, "card_MiB": 2130, "commit": "ac2784f5"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x8", "ms": 15.24, "ms_A": 9.64, "ms_adjoint": 13.24, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x8-112", "ms": 15.45, "ms_A": 9.63, "ms_adjoint": 11.75, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x8-96", "ms": 11.49, "ms_A": 7.68, "ms_adjoint": 9.19, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x4", "ms": 12.6, "ms_A": 8.19, "ms_adjoint": 9.51, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x4-112", "ms": 12.67, "ms_A": 8.22, "ms_adjoint": 9.94, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "3x8", "ms": 13.85, "ms_A": 8.79, "ms_adjoint": 10.77, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "2x8", "ms": 27.13, "ms_A": 14.72, "ms_adjoint": 19.11, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x8-short", "ms": 15.01, "ms_A": 9.5, "ms_adjoint": 11.4, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "2x8-long", "ms": 15.05, "ms_A": 9.67, "ms_adjoint": 11.36, "added_MiB": 52, "commit": "06bc304a"}

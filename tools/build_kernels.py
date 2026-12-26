@@ -1005,7 +1005,7 @@ def main() -> None:
     forms = both_parities(catalog())
     for kind in kinds:
         # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
-        more = [(WAVELET_LINES, False)] if kind == "cpu" else []
+        more = [(WAVELET_LINES, False)] if kind == "cpu" else both_parities(echoes())
         build("kernels", kind, forms + more, out, target)
 
 

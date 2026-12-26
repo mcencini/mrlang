@@ -101,14 +101,15 @@ def _period(times: torch.Tensor, lines: torch.Tensor) -> int | None:
 
 
 #: Half of the lines in a run of ``Echoes``, and the runs that a block of a card holds.
-HALF, RUNS = 4, 64
+HALF, RUNS = 4, 48
 
 
 def _train(times, lines, kz, size, around: int, ny: int):
-    """``(runs, weights, steps, slots)`` for ``Echoes``, of lines ``lines`` at ``times``
-    and ``kz``, known but for multiples of ``around``, with weights ``size``, and where
-    every line is among those of all runs: None where the echoes of a shot do not follow
-    each other evenly."""
+    """``(runs, weights, steps, slots, kz)`` for ``Echoes``, of lines ``lines`` at
+    ``times`` and ``kz``, known but for multiples of ``around``, with weights ``size``.
+    ``slots`` are the places of the lines among those of all runs, ``kz`` is what the
+    runs take it for there.  None where the echoes of a shot do not follow each other
+    evenly."""
     near = 1e-7 * float(times.abs().max())
     for shots in range(1, min(16, len(lines) - 1) + 1):
         a, b, c = (v[shots:] - v[:-shots] for v in (lines, times, kz))
@@ -121,19 +122,21 @@ def _train(times, lines, kz, size, around: int, ny: int):
         return None
     line, time, part = float(a[0]), float(b[0]), float(c[0])
     runs, weights, odd = [], [], 2 * HALF - 1
-    slots = torch.empty(len(lines), dtype=torch.long)
+    slots, taken = torch.empty(len(lines), dtype=torch.long), kz.clone()
     for shot in range(shots):
         for i in range(shot, len(lines), 2 * HALF * shots):
             some = size[i::shots][: 2 * HALF]
             first = 2 * HALF * len(runs)
-            slots[i::shots][: 2 * HALF] = first + torch.arange(len(some))
+            along = torch.arange(len(some))
+            slots[i::shots][: 2 * HALF] = first + along
+            taken[i::shots][: 2 * HALF] = kz[i] + part * along
             weights.append(torch.nn.functional.pad(some, (0, 2 * HALF - len(some))))
             ky, z = 2 * (float(lines[i]) - ny // 2) + odd * line, 2 * float(kz[i])
             runs.append((float(times[i]) + odd / 2 * time, ky, z + odd * part))
     if len(runs) > RUNS:
         return None
     steps = torch.tensor([time / 2, line, part])
-    return torch.tensor(runs), torch.stack(weights).float(), steps, slots
+    return torch.tensor(runs), torch.stack(weights).float(), steps, slots, taken
 
 
 class Lines:
@@ -228,20 +231,19 @@ class Lines:
             return None
         else:
             folds = self.folds
-            first = (w != 0).int().argmax(0)
-            kz = first.double() - self.nz // 2
+            kz = (w != 0).int().argmax(0).double() - self.nz // 2
             size = size * folds**-0.5
         times, lines = self.times.cpu().double(), self.lines.cpu().double()
         made = _train(times, lines, kz, size * self.ny**-0.5, folds, self.ny)
         if made is None:
             return None
-        *made, slots = (v.to(self.device) for v in made)
+        *made, slots, kz = (v.to(self.device) for v in made)
         made = _Train(self, made, folds, slots)
         if self.added:
             turn = w[self.nz // 2]
             made.turn = (turn / size).to(torch.complex64)[None, :, None].to(self.device)
         else:
-            made.partitions = first.to(self.device)
+            made.partitions = kz.round().long() + self.nz // 2
         ways = made.normal, made.there, made.back
         if _runtime.jit_enabled() or all(
             _runtime.has_kernel(A, self.device)[0] for A in ways
@@ -415,9 +417,9 @@ class _Train:
         """Partition and line, in the samples of a coil, of what the transform gives."""
         if self.partitions is None:
             return slice(None), self.lines
-        if self.count == 1:
-            return self.partitions[None], self.lines
-        return self.partitions + self.folds * self.k[:, None], self.lines
+        k = self.k[:, None] if self.count > 1 else 0
+        z = (self.partitions[None] + self.folds * k) % (self.folds * self.count)
+        return z, self.lines
 
     def to_samples(self, x: torch.Tensor, got: torch.Tensor) -> None:
         """The samples of an image, into those of all lines."""
