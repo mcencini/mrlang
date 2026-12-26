@@ -394,15 +394,18 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
         assert float((got - right).norm() / right.norm()) < 3e-6
 
 
+@pytest.mark.parametrize("listed", [False, True])
 @pytest.mark.parametrize("apart", [2, 3, 6])
 @pytest.mark.parametrize("way", ["there", "back"])
-def test_no_pass_only_scales(way, apart, tmp_path, monkeypatch):
+def test_no_pass_only_scales(way, apart, listed, tmp_path, monkeypatch):
     """An encoding with a regular pattern is three passes over the arrays and its three
     transforms: their scales and signs go into the sums and tables before them.  Places
-    that share a value of a short grid are one thread's, a few of them at a time."""
+    that share a value of a short grid are one thread's, a few of them at a time.
+    ``listed``: samples as the lines acquired, one of them left out."""
     import mrlang as mr
     from mrlang import _cost, _lattice, _runtime
     from mrlang._apply import form
+    from mrlang._linop import _Compose
 
     g = torch.Generator().manual_seed(1)
     nz, ny, nx = 4, 24, 6
@@ -411,9 +414,17 @@ def test_no_pass_only_scales(way, apart, tmp_path, monkeypatch):
     mask = torch.zeros(nz, ny, 1)
     for ky in range(0, ny, apart):
         mask[ky // apart % 2 :: 2, ky] = 1
-    A = mr.Sense(maps, mask=mask)
+    if listed:
+        mask[tuple(mask.nonzero()[1])] = 0
+        at = mask[:, :, 0].nonzero().flip(0)
+        A = mr.Sense(maps, positions=at)
+    else:
+        A = mr.Sense(maps, mask=mask)
     A = A if way == "there" else A.H
-    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    x = given = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    if listed and way == "back":
+        given = torch.zeros(maps.shape, dtype=x.dtype)
+        given[:, at[:, 0], at[:, 1]] = x
 
     def centred(transform, x):
         x = torch.fft.ifftshift(x, dim=(1, 2, 3))
@@ -421,18 +432,25 @@ def test_no_pass_only_scales(way, apart, tmp_path, monkeypatch):
 
     if way == "there":
         want = mask * centred(torch.fft.fftn, maps * x)
+        want = want[:, at[:, 0], at[:, 1]] if listed else want
     else:
-        want = (maps.conj() * centred(torch.fft.ifftn, mask * x)).sum(0)
+        want = (maps.conj() * centred(torch.fft.ifftn, mask * given)).sum(0)
     monkeypatch.setattr(_cost, "shortened", lambda *a, **k: True)
     monkeypatch.setattr(_runtime, "has_kernel", lambda *a: (True, True))
     short = _lattice.stand_in(A, torch.device("cpu"))
     assert short is not A
+    if listed:  # the reshape between list and grid moves nothing
+        parts = [f for f in short._factors() if not getattr(f, "_view", False)]
+        assert len(parts) == len(short._factors()) - 1
+        short = _Compose(parts)
+        x = x.reshape(short.ishape)
     _, given = form(short, device=torch.device("cpu"), dtype=torch.complex64)
     lib, name = compiled(short, "", tmp_path)
-    got = torch.full(A.oshape, float("nan"), dtype=x.dtype)
+    got = torch.full(short.oshape, float("nan"), dtype=x.dtype)
     call = getattr(lib, name)
     call.restype = None
     call(*(v for t in (x, *given, got) for v in descriptor(t)))
+    got = got.reshape(want.shape)
     assert float((got - want).abs().max() / want.abs().max()) < 1e-5
     launches = (ctypes.c_int * 8).in_dll(lib, "launches")
     assert sum(launches) == 3 and ctypes.c_int.in_dll(lib, "transforms").value == 3

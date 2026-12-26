@@ -29,6 +29,7 @@ the whole transform as before.
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -50,6 +51,7 @@ from ._linop import (
     as_given,
 )
 from ._rewrite import folded
+from ._sampled import Sampled
 from ._shape import Reshape
 
 
@@ -57,7 +59,8 @@ class Fold(LinearOperator):
     """Places that fall on each other added up, each with a phase: the grid
     axes from ``axis`` on become ``short`` ones.  ``onto`` has for every place
     of the long grid the place of the short one it falls on, ``(*long, k)``,
-    negative where it falls on none; as many fall on one as on any other.
+    negative where it falls on none; as many fall on one as on any other, or
+    one on some and none on the others (samples that were not taken).
     The adjoint repeats the short grid with the conjugate phases.
     """
 
@@ -83,16 +86,24 @@ class Fold(LinearOperator):
         flat, falls = flat.flatten(), math.prod(short)
         places = (flat >= 0).nonzero().flatten()
         order = places[torch.argsort(flat[places], stable=True)]
-        many = order.numel() // falls
-        if many * falls != order.numel() or not torch.equal(
+        many = max(order.numel() // falls, 1)
+        if order.numel() < falls and bool((flat[order].diff() > 0).all()):
+            taken = torch.full((falls,), -1)
+            taken[flat[order]] = order
+            order = taken
+        elif many * falls != order.numel() or not torch.equal(
             flat[order], torch.arange(falls).repeat_interleave(many)
         ):
             raise ValueError("not every place of the short grid gets as many")
         order = order.reshape(falls, many).T.reshape(many, *short)
-        to = torch.stack(torch.unravel_index(order, long), -1)
+        to = torch.stack(torch.unravel_index(order.clamp(min=0), long), -1)
+        to[order < 0] = -1
         self.to_places = to.to(torch.int32).contiguous()
         self.onto = onto.to(torch.int32).contiguous()
         self.phases = phases.to(torch.complex64).contiguous()
+        #: Whether a place of the short grid may get none.  The adjoint does not
+        #: ask: it goes by ``onto``.
+        self.partial = bool((order < 0).any())
 
     @property
     def many(self) -> int:
@@ -112,8 +123,9 @@ class Fold(LinearOperator):
                 (self.to_places, self.onto, self.phases), types, strict=True
             )
         ]
+        flag = ", partial" if self.partial else ""
         return e.emit(
-            f"mri.fold {', '.join(names)} {{axis = {self.axis}}} : "
+            f"mri.fold {', '.join(names)} {{axis = {self.axis}{flag}}} : "
             f"{', '.join(types)} as {self.type}"
         )
 
@@ -351,6 +363,110 @@ class _Regular:
         return Diagonal(w.reshape(*w.shape, *(1,) * behind), shape)
 
 
+class _Listed(_Regular):
+    """A lattice whose samples are given one after the other (``Sampled``), not on
+    the grid: they go from and to the short transforms by a table of their own, so
+    the whole k-space is never held."""
+
+    def __init__(self, found: _Regular, S: Sampled, weights) -> None:
+        super().__init__(found.found, found.shape, found.axes)
+        self.listed, self.weights = S, weights
+
+    def samples(self) -> Fold:
+        f, (a1, a2) = self.found, self.axes
+        # Where on the short grid each place of the whole one is.
+        grid = torch.full(f.grid, -1)
+        grid[f.held()] = torch.arange(math.prod(f.short)).reshape(f.short)
+        if a1 is not None and a1 > a2:
+            grid = grid.T
+        at = _from_list(self.listed, grid)
+        i, j = at.div(f.short[1], rounding_mode="floor"), at % f.short[1]
+        j[at < 0] = -1
+        if a1 is None:
+            onto, short, first = j[:, None], f.short[1:], a2
+        else:
+            onto, short = ((i, j), f.short) if a1 < a2 else ((j, i), f.short[::-1])
+            onto, first = torch.stack(onto, -1)[None], min(self.axes)
+        return _list_fold(self.listed, self.weights, onto, short, self.shape, first)
+
+
+def _from_list(S: Sampled, grid: torch.Tensor) -> torch.Tensor:
+    """What ``grid`` has at each place ``S`` lists; -1 for padding."""
+    place = S._table[0].long().cpu()
+    at = grid.reshape(-1)[place.clamp(min=0)]
+    at[place < 0] = -1
+    return at
+
+
+def _list_fold(S: Sampled, weights, onto, short, shape, first: int) -> Fold:
+    """The fold from the samples ``S`` lists, ``(1, count)`` in place of the two
+    axes of a grid from ``first`` on, or ``(count,)`` of one."""
+    count = len(onto) if onto.dim() == 2 else onto.shape[1]
+    phases = (
+        torch.ones(count)
+        if weights is None
+        else weights.detach().cpu().reshape(-1).conj().resolve_conj()
+    )
+    phases = phases.reshape(onto.shape[:-1])
+    fold = Fold(onto, phases, short, (*shape[:first], *onto.shape[:-1], *S.rest), first)
+    fold.partial &= S.adjoint
+    return fold
+
+
+def _listed(factors: list, i: int) -> tuple[_Listed, range] | None:
+    """The lattice of the samples ``factors[i]`` lists, beside the transform on
+    whose grid they lie, and which factors it stands for: patterns between the two
+    (the mask of ``Grappa``) count as weights of the samples."""
+    S = factors[i]
+    if type(S) is not Sampled or S.basis is not None or hasattr(S, "_live"):
+        return None
+    lead, adjoint = len(S.batch), S.adjoint
+    if S.d > 2 or len(S.spatial) != S.d + 1:
+        return None
+    place, reached, _, order = S._table
+    if len(reached) != len(order):
+        return None  # a place sampled twice
+    step = -1 if adjoint else 1
+    if 0 <= i - step < len(factors) and type(factors[i - step]) is Sampled:
+        return None  # a normal: its function on the grid is made otherwise
+    axes = tuple(range(lead, lead + S.d))
+    weights, inside = S.weights, i + step
+    while 0 <= inside < len(factors) and (w := _pattern(factors[inside])) is not None:
+        if not set(w[1]) <= set(axes):
+            return None
+        full = [n if a in w[1] else 1 for a, n in zip(axes, S.spatial, strict=False)]
+        values = w[0].reshape(full).expand(S.spatial[: S.d]).reshape(-1)
+        values = values[place.long().clamp(min=0).cpu()].reshape(S._entries)
+        if not bool((values == 1).all()):
+            weights = values if weights is None else weights.detach().cpu() * values
+        inside += step
+    if not 0 <= inside < len(factors) or not _whole(_plainly(factors[inside])):
+        return None
+    if isinstance(factors[inside], _Adjoint) != adjoint:
+        return None
+    pattern = torch.zeros(math.prod(S.spatial[: S.d]))
+    pattern[place[order.long()].long().cpu()] = 1
+    found = _on_grid(pattern.reshape(S.spatial[: S.d]), axes, (*S.batch, *S.spatial))
+    if found is None:
+        return None
+    span = range(inside + 1, i + 1) if adjoint else range(i, inside)
+    return _Listed(found, S, weights), span
+
+
+def _listed_runs(factors: list) -> list[tuple] | None:
+    """The factors with each list of samples on a lattice as one, beside those it
+    stands for; None where there is none."""
+    out: list[tuple] = [(f, [f]) for f in factors]
+    some = False
+    for i in reversed(range(len(factors))):
+        found = _listed(factors, i) if type(factors[i]) is Sampled else None
+        if found is not None:
+            regular, span = found
+            out[span.start : span.stop] = [(regular, factors[span.start : span.stop])]
+            some = True
+    return out if some else None
+
+
 def _made(found: list) -> list[LinearOperator]:
     """The operators ``_rewrite.folded`` names; the product is ``found``, with
     the patterns in place of their numbers."""
@@ -375,7 +491,12 @@ def _made(found: list) -> list[LinearOperator]:
         else:
             regular, of, weighted, adjoint = f
             B = regular.part(of, weighted)
+            S = getattr(regular, "listed", None) if of == "samples" else None
+            if S is not None and not adjoint and S.ishape != B.ishape:
+                out.append(Reshape(B.ishape, S.ishape))
             out.append(B.H if adjoint else B)
+            if S is not None and adjoint and S.oshape != B.ishape:
+                out.append(Reshape(S.oshape, B.ishape))
     return out[::-1]
 
 
@@ -430,7 +551,11 @@ def regular(patterns: list[LinearOperator]) -> _Regular | None:
         if found is None or (axes is not None and found[1] != axes):
             return None
         whole, axes = found[0] if whole is None else whole * found[0], found[1]
-    shape = patterns[0].oshape
+    return _on_grid(whole, axes, patterns[0].oshape)
+
+
+def _on_grid(whole: torch.Tensor, axes: tuple[int, ...], shape) -> _Regular | None:
+    """The lattice of a pattern over one or two ``axes`` of ``shape``."""
     if len(axes) == 1:
         got = read(whole[None])
         return None if got is None else _Regular(got, shape, (None, axes[0]))
@@ -586,6 +711,22 @@ class _Bands:
         )
 
 
+class _ListedBands(_Bands):
+    """``_Bands`` whose lines are given one after the other, as in ``_Listed``."""
+
+    def __init__(self, M: _Bands, S: Sampled) -> None:
+        super().__init__(M.w, M.found, M.shape, M.axis)
+        self.listed = S
+
+    def samples(self) -> Fold:
+        grid = torch.full((self.w.shape[1],), -1)
+        grid[self.at] = torch.arange(self.m)
+        j = _from_list(self.listed, grid)
+        onto = torch.stack((j.clamp(max=0), j), -1)[None]
+        S = self.listed
+        return _list_fold(S, S.weights, onto, (1, self.m), self.shape, self.axis)
+
+
 def _bands(M: LinearOperator, F: LinearOperator) -> _Bands | None:
     """What is known of ``M @ F`` where that is slices excited together."""
     if not isinstance(M, Mix) or M.packed or M.places is not None or not _whole(F):
@@ -705,9 +846,10 @@ def _shortened(
     which factors are regular patterns (``known``: ``_runs``) or slices excited
     together (``_with_bands``), and whether it pays."""
     factors = op._factors()
-    if any(getattr(f, "_native", False) for f in factors):
+    runs = known(factors) if known else _listed_runs(factors)
+    if any(getattr(f, "_native", False) for f, _ in runs or [(f, f) for f in factors]):
         return None  # runs in steps: each kernel among them is asked again
-    runs = (known or _runs)(factors)
+    runs = runs or _runs(factors)
     while not all(isinstance(f, LinearOperator) for f, _ in runs):
         given = {id(f): of for f, of in runs}  # what a factor stands for
         found = folded([f for f, _ in runs])
@@ -716,10 +858,16 @@ def _shortened(
         found = [g for f in found for g in given.get(id(f), [f])]
         sites = [f for f in found if type(f) is tuple and type(f[0]) is not tuple]
         used = list({id(f[0]): f[0] for f in sites}.values())
-        where = {id(f[0] if type(f) is tuple else f): of[0] for f, of in runs}
+        where = {
+            id(f[0] if type(f) is tuple else f): next(
+                (g for g in of if type(g) is Sampled), of[0]
+            )
+            for f, of in runs
+        }
         some = _made(found)
         # The tables where the pattern is.
-        there = as_given(_plainly(where[id(used[0])])).device
+        first = _plainly(where[id(used[0])])
+        there = (first._table[0] if type(first) is Sampled else as_given(first)).device
         kept = {id(f) for f in factors}
         if there.type != "cpu":
             new = iter(_together([f for f in some if id(f) not in kept], there))
@@ -727,13 +875,17 @@ def _shortened(
         made = _Compose(some)
         # Without its kernel it would run in pieces, a bank of coil images
         # between them.
-        plain, lines = _runtime.has_kernel(made, device)
+        core = some[
+            isinstance(some[0], Reshape) : len(some) - isinstance(some[-1], Reshape)
+        ]
+        plain, lines = _runtime.has_kernel(_Compose(core), device)
         if not (_runtime.jit_enabled() or plain):
             return None
         one_pass = lines and _in_one_pass([f for f in some if id(f) not in kept])
+        ways = {isinstance(f, _Adjoint) for f in some if type(_plainly(f)) is FFT}
         dear = []
         for r in used:
-            take = _cost.shortened(device, r.together)
+            take = _cost.shortened(device, r.together, len(ways) != 1)
             if take is None:
                 take = one_pass and _quicker(made, op, device)
             if not take:
@@ -790,6 +942,7 @@ def _with_bands(factors: list) -> list[tuple]:
     behind their transform, as what is known of it, beside the factor it is."""
     out: list[tuple] = []
     seen: list[tuple[LinearOperator, _Bands]] = []
+    taken: set[int] = set()
     plain = [_plainly(f) for f in factors]
     for i, f in enumerate(factors):
         adjoint = isinstance(f, _Adjoint)
@@ -805,10 +958,35 @@ def _with_bands(factors: list) -> list[tuple]:
             found = next(same, None) or _bands(plain[i], plain[k])
         if found is None:
             out.append((f, [f]))
-        else:
-            seen.append((plain[i], found))
-            out.append(((found, adjoint), [f]))
-    return out
+            continue
+        seen.append((plain[i], found))
+        of = [f]
+        # The lines of the scan alone, one place in front of them left out.
+        near = factors[i + 1 : i + 3] if adjoint else factors[max(i - 2, 0) : i]
+        S = _lines_alone(near if adjoint else near[::-1], plain[i], adjoint)
+        if S is not None:
+            found, of = _ListedBands(found, S), [f, *near] if adjoint else [*near, f]
+            for g in near:
+                taken.add(id(g))
+            if not adjoint:
+                del out[-2:]
+        out.append(((found, adjoint), of))
+    return [run for run in out if id(run[1][0]) not in taken or len(run[1]) > 1]
+
+
+def _lines_alone(near: list, M: Mix, adjoint: bool) -> Sampled | None:
+    """The list of samples behind slices excited together, there being nothing but a
+    reshape between them."""
+    if len(near) != 2 or not isinstance(_plainly(near[0]), Reshape):
+        return None
+    S = near[1]
+    if type(S) is not Sampled or S.basis is not None or hasattr(S, "_live"):
+        return None
+    batch, spatial = M.oshape[: M.axis], M.oshape[M.axis + 1 :]
+    if S.adjoint != adjoint or S.d != 1 or (S.batch, S.spatial) != (batch, spatial):
+        return None
+    _, reached, _, order = S._table
+    return S if len(reached) == len(order) else None
 
 
 def forms(C: LinearOperator, ndim: int) -> list[LinearOperator]:
@@ -825,7 +1003,10 @@ def forms(C: LinearOperator, ndim: int) -> list[LinearOperator]:
             short = _Regular(read(w), F.oshape, at)
             made.append([C.H, *_made(folded([F.H, short, F])), C])
             made.append([*_made(folded([short, F])), C])
-            made.append([C.H, *_made(folded([F.H, short]))])
+            back = [C.H, *_made(folded([F.H, short]))]
+            some = copy.copy(back[-1])  # samples given as a list, some not taken
+            some.partial = True
+            made.extend([back, [*back[:-1], some]])
 
     for a in range(rank - ndim, rank):
         n = C.oshape[a]

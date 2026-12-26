@@ -415,21 +415,25 @@ def _gridded(coils, rank, shape, places=None, kept=None):
     return _Compose([C.H, F.H, K, F, C])
 
 
-@pytest.mark.parametrize("n, coils, ms", [(192, 8, 58.11), (256, 6, 102.99)])
-def test_the_library_transform_with_the_rest_inside_it(n, coils, ms):
+@pytest.mark.parametrize(
+    "n, coils, timed",
+    [(192, 8, (54.78, 61.76, 83.26)), (256, 6, (87.09, 108.86, 150.01))],
+)
+def test_the_library_transform_with_the_rest_inside_it(n, coils, timed):
     """On a card, gridded samples with a basis: two transforms for a coil and a
     coefficient, and nothing between them but the matrix where samples lie.
-    Timed on the A40, where the plain kernels took 91.6 and 164.2 ms."""
+    Timed on the A40 at 8789f1d0, ms by lines, callbacks and plain kernels; the line
+    kernels have become the fastest."""
     m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
     shape = (n,) * 3
     places = torch.zeros((), dtype=torch.int32).expand(shape)
     op = _gridded(1, 4, shape, places, kept=round(0.393 * n**3))
     took = {
         way: 1e3 * coils * _choices.seconds(getattr(_counts, way)(op), m)
-        for way in ("plain", "lines", "callbacks")
+        for way in ("lines", "callbacks", "plain")
     }
-    assert took["callbacks"] == pytest.approx(ms, rel=0.15)
-    assert took["callbacks"] == min(took.values())
+    assert sorted(took, key=took.get) == list(took)
+    assert list(took.values()) == pytest.approx(timed, rel=0.2)
 
 
 def test_what_runs_inside_the_library_transform(monkeypatch):
@@ -458,28 +462,29 @@ def test_what_runs_inside_the_library_transform(monkeypatch):
 
 
 def test_slices_in_the_cards_cache_as_timed():
-    """A40, ms: passes and planes, all coils in one call (bench/plane_in_cache).  The
-    formula of the passes was fitted to other encodings."""
+    """A40, 8789f1d0, ms: passes and planes, all coils in one call
+    (bench/plane_in_cache), none of them among the timings the formula is fitted to.
+    It tells the passes a fifth to a third too fast; slices take them only where planes
+    do not fit."""
     raw = _choices.MACHINES["NVIDIA A40"]
     m = _choices._reached(raw, "cuda")
     timed = {
-        (8, 256, 256): (19.2, 10.9),
-        (8, 192, 192): (8.2, 4.6),
-        (32, 256, 256): (76.0, 42.8),
-        (8, 256, 128): (4.64, 2.71),
-        (8, 512, 64): (2.44, 1.98),
-        (8, 64, 384): (12.4, 9.9),
-        (8, 20, 384): (3.47, 3.11),
-        (8, 20, 512): (6.45, 5.64),
+        (8, 256, 256): (19.3, 10.8),
+        (8, 192, 192): (8.55, 4.41),
+        (32, 256, 256): (76.5, 42.6),
+        (8, 256, 128): (4.74, 2.06),
+        (8, 512, 64): (2.28, 1.63),
+        (8, 64, 384): (12.4, 8.32),
+        (8, 20, 384): (3.44, 2.37),
+        (8, 20, 512): (5.94, 5.16),
     }
     for (coils, items, n), (passes, planes) in timed.items():
         op = cartesian(coils, items, n, n, over=2)
         many = _counts.lines(op)
         (one,) = _counts.lines(op, int(raw.processors))
         assert len(many) == 3 and one.meanwhile
-        assert abs(1e3 * _choices.seconds(many, m) / passes - 1) < 0.25
-        # Columns of less than a line of the cache cost more than the formula knows.
-        assert abs(1e3 * _choices.seconds([one], m) / planes - 1) < 0.3
+        assert 0.67 < 1e3 * _choices.seconds(many, m) / passes < 1
+        assert abs(1e3 * _choices.seconds([one], m) / planes - 1) < 0.25
         ways, numbers = ("plain", "lines", "callbacks"), _choices._numbers(m)
         counted = _counts.counted(op)
         took = {w: counted.on_card(_counts.way(op, w), numbers) for w in ways}

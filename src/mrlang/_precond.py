@@ -691,7 +691,7 @@ def _of_normal(N: LinearOperator) -> tuple[torch.Tensor, bool, int] | None:
 
 def _between(maps, N: LinearOperator) -> LinearOperator | None:
     """``E^H E`` out of ``S^H E^H E S``, for every frequency set."""
-    name = "weights" if type(maps) is Coils else "kernels"
+    name = "kernels" if isinstance(maps, CoilKernels) else "weights"
     held, terms = getattr(maps, name), []
     for scale, t in _terms(N):
         factors = t._factors()

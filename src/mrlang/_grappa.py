@@ -73,14 +73,30 @@ def _block(size: Sequence[int]) -> torch.Tensor:
     return torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).reshape(-1, len(size))
 
 
-def _solved(sources: torch.Tensor, targets: torch.Tensor, lam: float) -> torch.Tensor:
-    """``W`` of ``W sources = targets``, sources and targets in rows, by ridge
-    regression with ``lam`` relative to the mean energy of a source."""
-    normal = sources @ sources.mH
-    n = normal.shape[0]
-    ridge = lam * normal.diagonal().real.sum() / n
-    normal = normal + ridge * torch.eye(n, dtype=normal.dtype, device=normal.device)
-    return torch.linalg.solve(normal, sources @ targets.mH).mH
+def _solved(normal: torch.Tensor, right: torch.Tensor, lam: float) -> torch.Tensor:
+    """``W`` of ``W normal = right.mH`` by ridge regression, with ``lam`` relative to
+    the mean energy of a source.  ``normal`` is changed."""
+    diagonal = normal.diagonal()
+    diagonal += lam * diagonal.real.mean()
+    L, failed = torch.linalg.cholesky_ex(normal)
+    if bool(failed):  # no ridge, and sources that depend on each other
+        return torch.linalg.solve(normal, right).mH
+    return torch.cholesky_solve(right, L).mH
+
+
+def _energy(S: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    """``S @ S.mH``, added to ``out``.  Hermitian: of the products between groups of
+    rows only one of each two is made, which is little more than half of them."""
+    n = len(S)
+    if out is None:
+        out = S.new_zeros((n, n))
+    step = max(64, -(-n // 8))
+    for i in range(0, n, step):
+        row = S[i : i + step] @ S[i:].mH
+        out[i : i + step, i:] += row
+        rest = row[:, step:]
+        out[i + step :, i : i + step] += rest.mH
+    return out
 
 
 def _blocks_of(k: torch.Tensor, offsets: torch.Tensor, half: Sequence[int]):
@@ -134,7 +150,8 @@ def _calibrated(acs, cell, size, lam: float) -> torch.Tensor:
         if not bool(near.any()):
             raise ValueError(f"a {size} kernel reaches no sample of the lattice")
         seen |= near
-        w = _solved(_blocks_of(acs, offsets[near], half), targets, lam)
+        sources = _blocks_of(acs, offsets[near], half)
+        w = _solved(_energy(sources), sources @ targets.mH, lam)
         W[:, :, near.to(W.device)] = w.reshape(coils, coils, -1)
     W[range(coils), range(coils), centre] = 1
     return W.reshape(coils, coils, *size)
@@ -357,6 +374,8 @@ class Grappa(_KernelsInKspace):
         filled = G(kspace)                      # k-space of every coil
         A = mr.Coils(maps, shape).H @ mr.FFT(G.oshape, axes=(1, 2, 3)).H @ G
         image = A(kspace)                       # one kernel, no filled k-space
+        B = A @ mr.Sampled(lines, G.ishape, ndim=3).H   # (n, 2) places in z, y
+        image = B(acquired)                     # the same from (coils, n, x)
 
     ``acs`` is fully sampled k-space ``(coils, *region)`` and ``mask`` the
     pattern on the grid, ``(*grid)``: a lattice, every ``R``-th line and any
@@ -496,6 +515,8 @@ class SliceGrappa(_KernelsInKspace):
         G = mr.Grappa(acs, mask, kernel_size=(9, 9))        # acs of every slice
         A = mr.Coils(maps, image).H @ mr.FFT(G.oshape, axes=(2, 3)).H @ G @ S
         images = A(kspace)                                  # one kernel
+        B = A @ mr.Sampled(lines, S.ishape, ndim=2).H       # (n, 1) lines
+        images = B(acquired)                                # from (coils, n, x)
 
     ``references`` ``(slices, coils, *grid)`` are the slices scanned one at a
     time on the lines of the multiband scan (zero or anything elsewhere),
@@ -549,13 +570,13 @@ class SliceGrappa(_KernelsInKspace):
         offsets, half = _block(size), [n // 2 for n in size]
         centre = len(offsets) // 2
         # One system for all the slices: the sources are the same.
-        rows = [_blocks_of(e, offsets, half) for e in encoded]
-        n = rows[0].shape[0]
-        normal = sum(r @ r.mH for r in rows)
-        ridge = lambda_ * normal.diagonal().real.sum() / n
-        normal += ridge * torch.eye(n, dtype=normal.dtype, device=normal.device)
-        right = torch.cat([r @ r[centre :: len(offsets)].mH for r in rows], 1)
-        U = torch.linalg.solve(normal, right).mH.reshape(slices, coils, coils, *size)
+        normal, right = None, []
+        for e in encoded:
+            sources = _blocks_of(e, offsets, half)
+            normal = _energy(sources, normal)
+            right.append(sources @ sources[centre :: len(offsets)].mH)
+        U = _solved(normal, torch.cat(right, 1), lambda_)
+        U = U.reshape(slices, coils, coils, *size)
         # Taken in front of the kernels, the phase of a slice changes them by
         # what it advances from the target to the source.
         advance = on_lines[:, 1:] * on_lines[:, :-1].conj()

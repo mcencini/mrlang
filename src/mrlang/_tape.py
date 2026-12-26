@@ -196,6 +196,12 @@ def _less_one(counts):
     return counts[0] - 1, counts[1]
 
 
+def _reads(prior) -> bool:
+    """Whether the proximal step leaves alone what it is given (``_only_reads``)."""
+    reads = getattr(prior, "_only_reads", None)
+    return reads is not None and reads()
+
+
 def alone(t: torch.Tensor) -> bool:
     """Whether nothing but Python's one object refers to ``t`` or its memory: no
     view, no graph that saved it, no other place its gradient goes to."""
@@ -301,9 +307,7 @@ class Plain:
         # its size is learned and the network does not depend on it.
         near = None if near is None else near.detach()
         with _native.starting(prior, near):
-            reads = getattr(prior, "_only_reads", None)
-            whole = recorded(v) or reads is not None and reads()
-            return prox(v if whole else v.clone(), step)
+            return prox(v if recorded(v) or _reads(prior) else v.clone(), step)
 
     def split(self, prior, v, step, near=None):
         """The proximal step, and ``v`` less its result."""
@@ -577,9 +581,8 @@ class Native:
             start = self._early(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
         if isinstance(e, torch.Tensor) and e.requires_grad:
-            # A tensor of its own: a spent one gives its memory to the sum below, and
-            # ``step.resume`` reads it after that.
-            e = e.detach()
+            # The same tensor where this step has its memory: ``alone`` counts others.
+            e = e.detach_() if id(e) in self.spent and not e._is_view() else e.detach()
         at = self._in(b)
         x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
         left = self._made(self.step.resume(self._in(e), at), b.shape)
@@ -1294,11 +1297,11 @@ class Compiled:
             self._solve = self._system(plan.normal)
         solve = None if self._solve is None else ctypes.addressof(self._solve)
         buffers = ctypes.addressof(self.pool.pointers())
-        # By the number of the operation: which step it is, and the places that hold
-        # nothing while it runs.
+        # By the number of the operation: which step it is, the places that hold
+        # nothing while it runs, and that of another copy of what it is given.
         self._called = {
-            i: (at, unused)
-            for at, (i, unused) in zip(self._which, made.unused(), strict=True)
+            i: (at, *places)
+            for at, (i, places) in zip(self._which, made.unused(), strict=True)
         }
         steps = tuple(ctypes.addressof(s.c) for s in self._steps)
         self.layer = ctypes.c_void_p(made.bind(views, solve, buffers, steps))
@@ -1461,11 +1464,17 @@ class Compiled:
 
         def step(turn: int, op: int, near: int, z: int, t: float) -> int:
             def call() -> None:
-                what, unused = self._called[op]
+                what, unused, same = self._called[op]
                 prior = priors[min(turn, len(priors) - 1)][what]
                 x = None if near < 0 else pool.at(near)
-                with pool.lent(unused):
-                    _native.called(prior, pool.at(z), t, x)
+                if same < 0 or not _reads(prior):
+                    with pool.lent(unused):
+                        _native.called(prior, pool.at(z), t, x)
+                    return
+                # A large one gives its memory to the prior, which has no need of it.
+                with pool.lent((*unused, z)), _native.starting(prior, x):
+                    out = prior.prox(pool.at(same), t)
+                pool.at(z).copy_(out)
 
             return pool.guard(call)
 

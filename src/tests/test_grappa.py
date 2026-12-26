@@ -200,3 +200,36 @@ def test_the_adjoint_runs_first_or_second():
     there = torch.vdot(G(k).flatten(), k.flatten())
     back = torch.vdot(k.flatten(), G.H(k).flatten())
     assert abs(there - back) < 1e-3 * abs(back)
+
+
+@pytest.mark.parametrize("shape, ry, rz, first, size", CASES)
+def test_the_acquired_lines_alone_give_the_same_image(shape, ry, rz, first, size):
+    """In any order, and with no grid of samples in between."""
+    maps, image = scene(shape, 4)
+    mask, full = lattice(shape, ry, rz, first), kspace_of(maps, image)
+    G = mr.Grappa(full, mask, size)
+    A = mr.Coils(maps, shape).H @ mr.FFT(maps.shape, axes=(1, 2, 3)).H @ G
+    lines = mask[:, :, 0].nonzero()
+    lines = lines[torch.randperm(len(lines))]
+    B = A @ mr.Sampled(lines, maps.shape, ndim=3).H
+    y = full[(slice(None), *lines.T)]
+    assert off(B(y), A(full * mask)) < 1e-6
+    # A single partition has no short form; lines left out at the start take kernels
+    # that older libraries do not have.
+    assert first or shape[0] == 1 or "Sampled.H(" not in str(B.plan("cpu"))
+    assert dots(B)[0] < 1e-5
+
+
+@pytest.mark.parametrize("first", [0, 4])
+def test_the_lines_of_a_multiband_scan_alone(first):
+    maps, image, full, mask, phase, y = multiband(first=first)
+    S = mr.SliceGrappa(full, phase, mask, (3, 5))
+    G = mr.Grappa(full, mask, (5, 5))
+    C = mr.Coils(maps.transpose(0, 1), image.shape)
+    A = C.H @ mr.FFT(G.oshape, axes=(2, 3)).H @ G @ S
+    lines = mask.any(1).nonzero().flip(0)
+    B = A @ mr.Sampled(lines, S.ishape, ndim=2).H
+    assert off(B(y[:, lines[:, 0]]), A(y)) < 1e-6
+    # Lines left out at the start take kernels that older libraries do not have.
+    assert first or "Sampled.H(" not in str(B.plan("cpu"))
+    assert dots(B)[0] < 1e-5

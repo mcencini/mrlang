@@ -38,12 +38,17 @@ struct Machine {
   }
 };
 
+/// The arithmetic of planes that stay in the cache, against that of lines on their way
+/// through memory: these wait for the memory, those for each other's shared memory.  A40,
+/// 4 coefficients: 32 coils of 384 x 192 told 2.1 ms without, took 3.0.
+constexpr double PLANE = 2;
+
 /// The time the passes take on a card.
 inline double seconds(const std::vector<counts::Pass> &passes, const Machine &m) {
   double total = 0;
   for (const counts::Pass &p : passes) {
     if (p.meanwhile) {
-      total += std::max(p.moved / m.memory, p.work / m.lines) + p.calls * m.launch;
+      total += std::max(p.moved / m.memory, PLANE * p.work / m.lines) + p.calls * m.launch;
       continue;
     }
     // The part of the data that is still in the cache when it is needed again: all of
@@ -61,6 +66,11 @@ inline double seconds(const std::vector<counts::Pass> &passes, const Machine &m)
   }
   return total;
 }
+
+/// What one application takes in a generated kernel beside its passes, once for all
+/// coils.  On 416 timings of the A40 it takes the first pick from the fastest way in 79
+/// of 89 choices to 83: small flat images were told up to 0.09 ms too fast.
+constexpr double GENERATED = 9e-5;
 
 } // namespace mrlang::card
 
