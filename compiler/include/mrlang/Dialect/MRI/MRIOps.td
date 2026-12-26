@@ -253,8 +253,9 @@ def MRI_EchoesOp : MRI_Op<"echoes", [Pure]> {
     so.  From an echo of a shot to its next the time, `ky` and `kz` grow by the same
     steps.  So the lines come in runs of a few, `runs[k]` has the time, twice `ky` and
     twice `kz` in the middle of one, and `steps` half the time, `ky` and `kz` from line
-    to line.  The numbers of lines in a run is static and even: the kernel is written
-    for it.
+    to line.  On a card the number of lines in a run is static and even: the kernel is
+    written for it (LowerEchoes.cpp).  On a processor a run is a whole shot, of any
+    number of lines, and is transformed (LowerTrains.cpp).
   }];
   let arguments = (ins AnyRankedTensor:$field, AnyRankedTensor:$runs,
                        AnyRankedTensor:$weights, AnyRankedTensor:$steps, Index:$folds);

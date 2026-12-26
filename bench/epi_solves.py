@@ -9,7 +9,7 @@ arrays; without it as much as there is.  ``normal`` is what the products with ``
 of a solve take one by one, ``rest`` everything else (the prior, the vectors, the sums).
 A second row for every solve has no field map.  Without a prior a solve takes a few
 places along the readout through all its iterations: the products one by one are then
-more than the solve.  ``--matrices``: with the field map's matrices written out.
+more than the solve.  ``--way``: how the field map is applied.
 """
 
 import argparse
@@ -84,10 +84,13 @@ def main():
     parser.add_argument("--field", type=int, choices=(0, 1))
     parser.add_argument("--images", type=float)
     parser.add_argument("--seconds", type=float, default=8)
-    parser.add_argument("--matrices", action="store_true")
+    # A field map by transforms along the train, two tables, or matrices as they stand.
+    parser.add_argument("--way", choices=("train", "tables", "matrices"))
     a = parser.parse_args()
-    if a.matrices:
+    if a.way == "matrices":
         _line_times.Lines.compiled = lambda self: False
+    if a.way:
+        _line_times.WAY = "train" if a.way == "train" else "tables"
     if a.case and a.prior and a.field is not None:
         print(json.dumps(run(a.case, a.prior, a.field, a.images, a.seconds)))
         return
@@ -98,7 +101,7 @@ def main():
                     how = ["--case", case, "--prior", prior, "--field", str(field)]
                     how += ["--seconds", str(a.seconds)]
                     how += ["--images", str(images)] if images else []
-                    how += ["--matrices"] if a.matrices else []
+                    how += ["--way", a.way] if a.way else []
                     done = subprocess.run(
                         [sys.executable, __file__, *how], capture_output=True, text=True
                     )

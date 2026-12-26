@@ -344,7 +344,39 @@ partitions or the slices excited together do.  The matrices are made for a few p
 along the readout, a solve does all its iterations there (`_places`), and goes on to
 the next.
 
-On the processor `A.N` does not write them out (`_Tables`). Lines that follow each other
+On the processor the lines of a shot are a transform. From an echo to the next the phase
+of a voxel goes on by the same step, `field * spacing - ky y / ny - kz z / nz` turns, so a
+train is the transform of the voxels at places of their own. `mri.echoes` with whole shots is
+lowered so by `mri-lower-trains` (LowerTrains.cpp): a voxel goes to 7 cells of a grid 2.3 times
+as long as the train or longer (`runtime/common/echoes.h`), one transform gives all lines,
+and the same way leads back. `A`, `A.H` and `A.N` are one kernel each, and a solve goes through its
+iterations 16 places along the readout at a time.
+
+| ms / MiB beside the caller's arrays | | two tables | a transform along the train |
+|---|---|---|---|
+| mb1mm, 4 x 240 x 240 | `A.N` | 36 / 20 | 4 / 9 |
+| | none, 10 iterations of CG | 203 / 13 | 57 / 19 |
+| | total variation, 5 of ADMM | 574 / 34 | 86 / 24 |
+| caipi2mm, 90 x 128 x 128 | `A.N` | 158 / 88 | 33 / 56 |
+| | none, 10 iterations of CG | 1103 / 71 | 299 / 64 |
+| | wavelet, 10 of FISTA | 1396 / 109 | 363 / 81 |
+| | total variation, 5 of ADMM | 2533 / 130 | 593 / 134 |
+| col32, 32 x 432 x 496 | `A.N` | 986 / 173 | 160 / 157 |
+| | none, 10 iterations of CG | 5383 / 157 | 1043 / 141 |
+| | wavelet, 10 of FISTA | 9001 / 394 | 1665 / 378 |
+| | total variation, 5 of ADMM | 13704 / 564 | 2599 / 556 |
+
+(`bench/epi_solves.py --way`, 4 cores with AVX-512, 12 coils, known phase, field map.) `A^H A`
+is off by 2e-7 from the sums in double precision, the tables by 6e-7 to 1e-6. Over 8 to 128
+lines a shot, 1 to 4 shots, 4 to 32 coils, 1 and 4 threads (`bench/echo_ways.jsonl`) the transform
+is 2 to 29 times as fast as the tables in every case and takes less memory, so there is nothing
+to choose. Half of its time was waiting for the coil maps: those of 16 places lie a row apart
+for every phase encode, and asking for them a few rows ahead took `A.N` of 32 x 432 x 496 from
+200 to 240 ms down to 100 to 130. A grid of more than 192 cells no longer fits the nearest cache
+with the one it is transformed to, and a line costs up to 1.5 times as much.
+
+Where the echoes are not even (partitions sampled at random), `A.N` does not write the matrices
+out either (`_Tables`). Lines that follow each other
 in an echo train differ by one phase per phase encode, so an entry is one number for the
 line in a block of 8, 12 or 16 times one for the block, and the compiled kernel multiplies
 the two as it sums. The tables are made for 16 places along the readout and as many

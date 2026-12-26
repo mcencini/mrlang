@@ -74,13 +74,21 @@ def symmetric_ramps() -> list[mr.LinearOperator]:
 
 def echoes(half: int = HALF) -> list[mr.LinearOperator]:
     """``A^H A``, ``A`` and ``A^H`` of an echo train with a field map (``_Train``),
-    one launch each: for a card alone."""
+    one launch each: for a card."""
     given = r(2, 2, 2), r(2, 3), r(2, 2 * half), r(3)
     N = echoes_normal(c(2, 2, 2, 2), *given, 2)
     back, turned, E, C = N._factors()
     # And on an image that is real, or but for a phase, in half the memory.
     real = [RealPairs((2, 2, 2), phase) for phase in (None, c(2, 2, 2))]
     return [N, E @ C, back @ turned, *(R.H @ N @ R for R in real)]
+
+
+def echo_trains() -> list[mr.LinearOperator]:
+    """The same for a processor, where a run is a whole shot."""
+    given = r(2, 2, 2), r(2, 3), r(2, 2), r(3)
+    N = echoes_normal(c(2, 2, 2, 2), *given, 2, whole=True)
+    back, turned, E, C = N._factors()
+    return [N, E @ C, back @ turned]
 
 
 def phased(middle, shape, ndim):
@@ -1071,7 +1079,9 @@ def main() -> None:
     forms = both_parities(catalog())
     for kind in kinds:
         # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
-        more = [(WAVELET_LINES, False)] if kind == "cpu" else both_parities(echoes())
+        more = both_parities(echo_trains() if kind == "cpu" else echoes())
+        if kind == "cpu":
+            more.append((WAVELET_LINES, False))
         build("kernels", kind, forms + more, out, target)
 
 

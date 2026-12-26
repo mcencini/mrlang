@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _lattice, _line_times
+from mrlang import _lattice, _line_times, _runtime
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -191,14 +191,18 @@ def test_the_matrix_of_a_period_gives_all_of_them(shots):
 
 def echo_train(kind, nz, ny, nx):
     """An encoding of whole lines with a time each, in the ways ``_Tables`` knows: a
-    lattice, every line, some shots, partitions sampled at random, slices together."""
+    lattice, every line, some shots, partitions sampled at random, slices together with
+    any phases or with those of blips."""
     maps, y = cplx(COILS, nz, ny, nx), torch.arange(ny)
     z = torch.arange(nz)[:, None]
     times = (y - ny // 2) * 0.7e-3
     if kind == "shots":  # three, each a little later than the one before
         times = 2e-3 * (y // 6) + 1e-4 * (y // 2 % 3)
-    if kind == "together":
-        phase = torch.polar(torch.ones(nz, ny, 1), torch.rand(nz, ny, 1))
+    if kind in ("together", "blipped"):
+        phase = 2 * math.pi * torch.rand(nz, ny, 1)
+        if kind == "blipped":  # evenly from slice to slice and from line to line
+            phase = math.pi / 6 * (z * (y // 2 % 12))[..., None]
+        phase = torch.polar(torch.ones(nz, ny, 1), phase.float())
         E = mr.Sense(
             maps.transpose(0, 1),
             sets=True,
@@ -233,6 +237,7 @@ def test_two_tables_are_the_matrices(kind, nz, nx, few, monkeypatch):
     """Of all places together, though a few are worked on at a time."""
     monkeypatch.setattr(_line_times, "FEW", few)
     monkeypatch.setattr(_line_times, "PLACES", 8)
+    monkeypatch.setattr(_line_times, "WAY", "tables")
     N = echo_train(kind, nz, 36, nx).N
     own = N.own
     assert own.blocks is not None
@@ -242,6 +247,86 @@ def test_two_tables_are_the_matrices(kind, nz, nx, few, monkeypatch):
     got = N(x)
     monkeypatch.setattr(own, "blocks", None)
     assert off(got, N(x)) < 1e-6
+
+
+@pytest.mark.parametrize(
+    ("coils", "nz", "ny", "nx", "folds", "shots", "lines"),
+    [
+        (3, 4, 11, 5, 2, 1, 7),
+        (12, 2, 30, 37, 1, 2, 20),
+        (17, 6, 40, 16, 3, 1, 41),
+        (8, 1, 33, 64, 1, 3, 9),
+        (12, 4, 90, 48, 4, 1, 64),
+    ],
+)
+def test_a_train_on_a_processor_is_its_sums(coils, nz, ny, nx, folds, shots, lines):
+    """Both ways and their product, of any number of lines, coils and places."""
+    maps, f = cplx(coils, nz, ny, nx), field(nz, ny, nx)
+    w = 0.2 + torch.rand(shots, lines, generator=torch.Generator().manual_seed(3))
+    dt, dy, dz = 6e-4, 2.0 * shots, 1.0
+    middle, shot = (lines - 1) / 2, torch.arange(shots)
+    time = 1e-3 + dt * (middle + shot / shots)
+    ky, kz = 2 * shot - ny // 2 + dy * middle, shot - 1 + dz * middle
+    runs, steps = torch.stack([time, 2 * ky, 2 * kz], 1), torch.tensor([dt / 2, dy, dz])
+    N = _line_times.echoes_normal(maps, f, runs, w, steps, folds, whole=True)
+    if not _runtime.jit_enabled() and not _runtime.has_kernel(N, maps.device)[0]:
+        pytest.skip("the kernels of echo trains are not built")
+    back, turned, E, C = N._factors()
+
+    y, z = (torch.arange(n).double() - n // 2 for n in (ny, nz))
+    j = torch.arange(lines).double() - middle
+    t, ky, kz = (r[:, None].double() for r in runs.unbind(1))
+    along = f.double()[..., None, None] * (t + 2 * float(steps[0]) * j)
+    along = along - (y / ny)[:, None, None, None] * (ky / 2 + dy * j)
+    along = along - (z / nz)[:, None, None, None, None] * (kz / 2 + dz * j)
+    G = torch.polar(w.double().expand(along.shape), 2 * math.pi * along)
+
+    def there(x):
+        v = torch.einsum("zyxsl,czyx->czslx", G, maps * x.to(torch.complex128))
+        return v.unflatten(1, (folds, -1)).sum(1)
+
+    def again(v):
+        v = v.to(torch.complex128).repeat(1, folds, 1, 1, 1)
+        v = torch.einsum("zyxsl,czslx->czyx", G.conj(), v)
+        return (v * maps.conj()).sum(0)
+
+    x, v = cplx(nz, ny, nx, seed=1), cplx(coils, nz // folds, shots, lines, nx, seed=2)
+    assert off(N(x), again(there(x))) < 4e-7
+    assert off((E @ C)(x), there(x)) < 4e-7
+    assert off((back @ turned)(v), again(v)) < 4e-7
+
+
+def test_a_field_map_alike_in_all_slices_need_not_be_written_out():
+    maps, f = cplx(COILS, 4, 16, 9), field(16, 9).expand(4, -1, -1)
+    rest = torch.zeros(1, 3), torch.ones(1, 8), torch.tensor([3e-4, 2.0, 1.0]), 2
+    N, M = (_line_times.echoes_normal(maps, g, *rest, True) for g in (f, f.clone()))
+    if not _runtime.jit_enabled() and not _runtime.has_kernel(N, maps.device)[0]:
+        pytest.skip("the kernels of echo trains are not built")
+    x = cplx(4, 16, 9, seed=1)
+    assert torch.equal(N(x), M(x))
+
+
+@pytest.mark.parametrize(
+    ("kind", "nz"), [("lattice", 6), ("lines", 1), ("shots", 1), ("blipped", 4)]
+)
+def test_a_train_is_taken_for_one_on_a_processor(kind, nz, monkeypatch):
+    """The encoding both ways, and a solve a few places at a time, are those by tables
+    and matrices."""
+    A = echo_train(kind, nz, 72, 37)
+    if A.own.in_one() is None:
+        assert not _runtime.jit_enabled()
+        pytest.skip("the kernels of echo trains are not built")
+    monkeypatch.setattr(_line_times, "WAY", "tables")
+    B = echo_train(kind, nz, 72, 37)
+    assert B.own.in_one() is None
+    x, v = cplx(*A.ishape, seed=1), cplx(*A.oshape, seed=2)
+    assert off(A(x), B(x)) < 2e-6
+    assert off(A.H(v), B.H(v)) < 2e-6
+    assert off(A.N(x), B.N(x)) < 2e-6
+    assert A.N._apart.train is not None and B.N._apart.train is None
+    b = A.H(A(x))
+    got, want = (mr.cg(M.N, b, lam=1.0, iters=60) for M in (A, B))
+    assert off(got, want) < 1e-5
 
 
 @pytest.mark.parametrize("tables", [True, False])
@@ -259,6 +344,7 @@ def test_a_series_is_its_frames_with_one_field_map(nz, tables, monkeypatch):
     assert type(all_of_them) is type(one) is _line_times.LineTimes
     if not tables:
         monkeypatch.setattr(_line_times.Lines, "compiled", lambda self: False)
+        monkeypatch.setattr(_line_times.Lines, "in_one", lambda self: None)
     x, v = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
     each = torch.stack([one(t) for t in x], 1)
     assert off(all_of_them(x), each) < 1e-6

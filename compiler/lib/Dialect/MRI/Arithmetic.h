@@ -112,6 +112,10 @@ struct Math {
         loc, integer(), add(mul(x, cst(0.636619772367581343)), half));
     Value qf = b.create<arith::SIToFPOp>(loc, number(), q);
     Value r = sub(sub(x, mul(qf, cst(1.5703125))), mul(qf, cst(4.83826794896619e-4)));
+    return quadrant(q, r);
+  }
+  /// Sine and cosine of `r` and `q` quarters of a turn, where `r` is an eighth at most.
+  std::pair<Value, Value> quadrant(Value q, Value r) const {
     Value z = mul(r, r);
     Value s = mad(mad(cst(-1.9515295891e-4), z, cst(8.3321608736e-3)), z,
                   cst(-1.6666654611e-1));

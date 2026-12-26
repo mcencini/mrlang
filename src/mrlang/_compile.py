@@ -76,6 +76,7 @@ _CPU = [
     "--mri-lower-to-runtime=backend=cpu",
     "--mri-copies-to-linalg",
     "--mri-lower-matrix",
+    "--mri-lower-trains",
     "--convert-linalg-to-parallel-loops",
     "--mri-parallelize-outer-loops",
     "--convert-scf-to-openmp",
@@ -311,7 +312,7 @@ def _ir(
         cpu = _DWT_CPU
         how.append("wavelets-in-place")
     if level:
-        wide = "--mri-lower-matrix", "--mri-lower-epg"
+        wide = "--mri-lower-matrix", "--mri-lower-trains", "--mri-lower-epg"
         cpu = [f"{p}=lanes={_LANES[level]}" if p in wide else p for p in cpu]
     lower = "--mri-lower-to-linalg" + ("=" + " ".join(how) if how else "")
     places = "--mri-share-places" + (f"=lanes={_LANES[level]}" if level else "")
@@ -391,8 +392,9 @@ _LANES = {
 
 def _per_level(text: str) -> bool:
     """Whether a form's loops are written for the registers of a level: a matrix along
-    an axis, and a signal model, whose code grows with the voxels in a step."""
-    return any(w in text for w in ("mri.mix", "mri.epg", "mri.places"))
+    an axis, an echo train, and a signal model, whose code grows with the voxels in a
+    step."""
+    return any(w in text for w in ("mri.mix", "mri.epg", "mri.places", "mri.echoes"))
 
 
 #: Levels whose processors read or write a part of a register number by number.
