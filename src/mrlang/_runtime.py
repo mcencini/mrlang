@@ -585,8 +585,14 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 
 
 def series_library(kind: str) -> ctypes.CDLL | None:
-    """Images of few samples, with unknown coils or known ones (runtime/series.h)."""
-    return _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
+    """Images of few samples, with unknown coils or known ones, and what a system
+    couples within a voxel (runtime/series.h)."""
+    lib = _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
+    for name in ("factor", "within") if lib else ():
+        run = getattr(lib, f"mrlang_{kind}_{name}")
+        run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
+        run.restype = ctypes.c_int64
+    return lib
 
 
 def repeats_library(kind: str) -> ctypes.CDLL | None:

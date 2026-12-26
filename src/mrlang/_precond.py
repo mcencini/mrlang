@@ -11,6 +11,7 @@ coefficients per frequency.
 
 from __future__ import annotations
 
+import ctypes
 import itertools
 import math
 from collections.abc import Iterator, Mapping, Sequence
@@ -34,6 +35,7 @@ from ._linop import (
     RealPart,
     _product,
 )
+from ._runtime import series_library
 from ._shape import Permute, Reshape
 from ._stream import _restrict
 
@@ -393,16 +395,49 @@ class Voxelwise:
         return self.last
 
 
+class _Within(ctypes.Structure):
+    """``Within`` in runtime/series.h."""
+
+    MOST = 6  # unknowns that the passes are compiled for
+    _fields_ = [
+        *[(n, ctypes.c_void_p) for n in ("factor", "rss", "scale")],
+        *[(n, ctypes.c_int64) for n in ("voxels", "pages")],
+        *[(n, ctypes.c_float) for n in ("shift", "other")],
+        *[(n, ctypes.c_int32) for n in ("count", "reals", "maps")],
+        ("order", ctypes.c_int32 * 8),
+        ("at", ctypes.c_int32 * 24),
+        ("apart", ctypes.c_float * 8),
+    ]
+
+
+def _voxel_pass(name: str, device: torch.device):
+    """A pass of runtime/series.h within the voxels, and what follows its arguments."""
+    kind, stream = device.type, ()
+    if kind == "cuda":
+        stream = (torch.cuda.current_stream(device).cuda_stream,)
+    return getattr(series_library(kind), f"mrlang_{kind}_{name}"), stream
+
+
+def _run_within(name: str, x, y: torch.Tensor, problem: _Within) -> None:
+    run, stream = _voxel_pass(name, y.device)
+    ends = None if x is None else x.data_ptr(), None, y.data_ptr(), None
+    if run(*ends, ctypes.byref(problem), *stream):
+        raise RuntimeError("a pass within the voxels failed or could not be launched")
+
+
 class WithinVoxels(LinearOperator):
     """``B^-1`` for the maps in ``order``, with ``B`` real, symmetric and of
     every voxel; the others and what is behind the maps are divided by a number
     each, those of ``apart`` and ``other``.
 
-    ``B`` comes as the volumes of its lower triangle, row by row, which become the
-    factor's: ``M^T M`` stays positive whatever bfloat16 rounds.  The complex maps
-    are first in it, seen from the ``phase`` of the amplitude, then ``reals`` real
-    ones, of which there are no imaginary parts: so the factor's first block is
-    that of the imaginary parts alone."""
+    ``B`` comes as `Between.coupled` makes it, the volumes of the lower triangle for
+    all maps in their own order: of it are made
+    ``rss B`` with the real maps times ``|scale|`` and ``shift`` added.  Held is
+    the inverse ``M`` of its factor, in bfloat16: ``M^T M`` stays positive whatever
+    that rounds.  The complex maps are first in it, seen from the phase of
+    ``scale``, the amplitude, then ``reals`` real ones, of which there are no
+    imaginary parts: so the factor's first block is that of the imaginary parts
+    alone.  (runtime/series.h)"""
 
     _native = True
     _label = "within voxels"
@@ -413,65 +448,45 @@ class WithinVoxels(LinearOperator):
         B: torch.Tensor,
         order: Sequence[int],
         reals: int,
-        phase: torch.Tensor,
+        scale: torch.Tensor,
         other: float,
         apart: Mapping[int, float] | None = None,
+        rss: torch.Tensor | None = None,
+        shift: float = 0.0,
     ) -> None:
         self.ishape = self.oshape = tuple(shape)
-        self.order, self.reals, self.phase = tuple(order), reals, phase
-        self.other, self.apart = other, dict(apart or {})
-        P = len(self.order)
-        at = self._at
-        for j in range(P):  # Cholesky, in place
-            for k in range(j):
-                B[at(j, j)].addcmul_(B[at(j, k)], B[at(j, k)], value=-1)
-            B[at(j, j)].clamp_(min=1e-12).sqrt_()
-            for i in range(j + 1, P):
-                for k in range(j):
-                    B[at(i, j)].addcmul_(B[at(i, k)], B[at(j, k)], value=-1)
-                B[at(i, j)].div_(B[at(j, j)])
-        for j in range(P):  # and its inverse
-            B[at(j, j)].reciprocal_()
-            for i in range(j + 1, P):
-                total = B[at(i, j)].mul_(B[at(j, j)])
-                for k in range(j + 1, i):
-                    total.addcmul_(B[at(i, k)], B[at(k, j)])
-                total.div_(B[at(i, i)]).neg_()
-        self.factor = B.to(torch.bfloat16)
-
-    @staticmethod
-    def _at(i: int, j: int) -> int:
-        return i * (i + 1) // 2 + j
+        P, apart = len(order), apart or {}
+        scale = scale.expand(self.ishape[1:]).contiguous()
+        problem = _Within(voxels=scale.numel(), pages=shape[0], count=P, reals=reals)
+        problem.maps, problem.shift, problem.other = P + len(apart), shift, other
+        problem.scale = scale.data_ptr()
+        problem.order[:P] = list(order)
+        pairs = [sorted((order[i], order[j])) for i in range(P) for j in range(i + 1)]
+        for k, (low, high) in enumerate(pairs):
+            problem.at[k] = high * (high + 1) // 2 + low
+        for m, size in apart.items():
+            problem.apart[m] = size
+        if rss is not None:
+            problem.rss = rss.data_ptr()
+        half = {"dtype": torch.bfloat16, "device": B.device}
+        self.factor = torch.empty((P * (P + 1) // 2, *self.ishape[1:]), **half)
+        _run_within("factor", B, self.factor, problem)
+        problem.factor, problem.rss = self.factor.data_ptr(), None
+        self.scale, self.problem = scale, problem
 
     @property
     def H(self) -> LinearOperator:
         return self
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
-        order, P = self.order, len(self.order)
-        C, maps = P - self.reals, P + len(self.apart)
         out = torch.empty_like(x)
-        torch.div(x[maps:], self.other, out=out[maps:])
-        for i, size in self.apart.items():
-            torch.div(x[i], size, out=out[i])
-        for at in range(0, self.factor[0].numel(), 1 << 20):
-            v = slice(at, at + (1 << 20))
-            M = self.factor.flatten(1)[:, v].float()
-            turn = self.phase.reshape(-1)[v]
-            r = [x[i].reshape(-1)[v] for i in order]
-            r = [u * turn.conj() if i < C else u.real for i, u in enumerate(r)]
-            for i in reversed(range(P)):  # M r, from below in its own memory
-                u = M[self._at(i, i)] * r[i]
-                for k in range(i):
-                    w = r[k] if i < C else r[k].real if k < C else r[k]
-                    u += M[self._at(i, k)] * w
-                r[i] = u
-            for i in range(P):  # M^T
-                u = M[self._at(i, i)] * r[i]
-                for k in range(i + 1, P):
-                    u += M[self._at(k, i)] * r[k]
-                out[order[i]].reshape(-1)[v] = u * turn if i < C else u.to(x.dtype)
+        _run_within("within", x, out, self.problem)
         return out
+
+    def _as_steps(self, program, x: int, y: int) -> None:
+        run, stream = _voxel_pass("within", self.factor.device)
+        words = [0, 0, 0, 0, ctypes.addressof(self.problem), *stream]
+        program.call(ctypes.cast(run, ctypes.c_void_p), words, 2, x, y, keep=self)
 
     def _name(self) -> str:
         return "Voxelwise"
