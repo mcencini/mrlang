@@ -307,8 +307,8 @@ inline size_t shared_of(unsigned P, unsigned T) { return 8 * P * (T + 2); }
 struct Length { unsigned P; };
 inline bool length_of(unsigned P, Length* l) { l->P = P; return true; }
 inline unsigned tile_of(unsigned) { return 4; }
-struct Strip { unsigned T; };
-inline Strip series_strip(unsigned, unsigned) { return Strip{ 4 }; }
+struct Strip { unsigned T; size_t shared; };
+inline Strip series_strip(unsigned P, unsigned) { return {4, shared_of(P, 4)}; }
 inline unsigned columned_places(unsigned, size_t) { return 4; }
 struct Ends;
 inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
