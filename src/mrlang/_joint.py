@@ -100,9 +100,9 @@ class LookLocker(NonlinearOperator):
     where every image has samples of its own: only the images at a few of the times
     are transformed, and the samples of the others interpolated between them, for
     every ``R1*`` to within this part of the signal.  3e-4 takes 8 of 40 times over
-    4 s.  A T1 fit at 192^3 on an A40: 19.6 to 14.9 s, 3366 and 3504 MiB, and nine of
-    ten voxels within 0.05 % of the T1 by all images; with 1e-3 and 7 times 14.6 s and
-    within 0.5 %.  Unlike a ``basis`` this keeps nothing out of the solution.
+    4 s.  A T1 fit at 192^3 on an A40, begun on two smaller grids: 18.9 to 7.8 s, 3366
+    and 3504 MiB, T1 of each tissue within 0.4 %.  Unlike a ``basis`` this keeps nothing
+    out of the solution.
     """
 
     #: Where R1* is: real, never negative.

@@ -28,7 +28,7 @@ grid gain it: ``INNER=10x3,5x3`` 56 s, +0.5, +0.6, -1.2 %, ``10x5,5x3`` 76 s, -0
 those of 5x3. Begun on a quarter, ``GRIDS=5,1,1``:
 ``INNER=5x3+5x3+5x3+5x3+20x3,20x3,1x4`` 26 s, +0.1, +0.6, -1.7 %;
 ``INNER=5x3+5x3+5x3+5x3+20x3,8x3,1x4`` 19 s, +0.3, +0.7, -2.6 %,
-with ``BETWEEN=3e-4`` 15 s and the same maps.
+with ``BETWEEN=3e-4`` 7.8 s, +0.7, +1.0, -2.7 %.
 """
 
 import math

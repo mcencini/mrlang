@@ -110,14 +110,17 @@ Two cases can only be estimated:
    user chose. 236 of the 434 ms a product now takes (7 images) are samples, spread and read one grid after
    the other. A visit that takes all values of a sample at once is what is left to count.
 
-   | whole T1 fit, 192^3, A40 | s | MiB added | T1 of 1.6 s against all images: median, 5 to 95 % of voxels |
+   | whole T1 fit, 192^3, A40 | s | MiB added | T1 of 0.4, 0.9 and 1.6 s against all images, medians |
    |---|---|---|---|
-   | 40 images | 19.6 | 3366 | |
-   | 8, 3e-4 | 14.9 | 3504 | -0.002 %, -0.03 to 0.02 |
-   | 7, 1e-3 | 14.6 | 3504 | +0.37 %, 0.15 to 0.51 |
-   | 7, 1e-3, by convolution | 14.6 | 7191 | +1.08 %, 0.73 to 1.43 |
+   | 40 images | 18.9 | 3366 | |
+   | 8, 3e-4 | 7.8 | 3504 | +0.36, +0.29, -0.15 % |
+   | 8, 3e-4, in a budget of 8 GB | 7.9 | 3504 | +0.39, +0.29, -0.14 % |
+   | 8, 3e-4, by gridding on every grid | 17.7 | 3504 | +0.03, -0.02, -0.06 % |
    | 40 images, more iterations | 38.8 | 3366 | |
-   | 7, 1e-3, as many iterations | 27.0 | 3504 | +0.03 %, -0.12 to 0.20 |
+   | 8, 3e-4, as many iterations | 15.1 | 3504 | +0.03, -0.01, +0.55 % |
+
+   The fit begins on 48^3 and 96^3, where a convolution is taken, as its functions are small there; at 192^3
+   they would hold 4 GB. The differences come from that convolution's rounding, not from the interpolation.
 
 5. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
    37.8 with the sums over blocks in passes of their own (`solvers.md`). The matrices are eight
