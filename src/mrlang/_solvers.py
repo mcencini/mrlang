@@ -40,7 +40,7 @@ from ._autograd import (
 )
 from ._field import Strained
 from ._linop import LinearOperator, real_images
-from ._real import Pairs, in_complex, is_real
+from ._real import Pairs, halved, in_complex, is_real
 from ._runtime import solver_library
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
@@ -255,6 +255,11 @@ def _cg(
     elif x0 is not None:
         x0 = x0.expand(b.shape).reshape(stack.shape)
     one, count = (b, 1) if stack is None else (stack[0], len(stack))
+    card = b.device.type == "cuda" and _where(b) == device == b.device
+    if precond is None and stack is None and card:
+        x = _cg_of_pairs(normal, b, lam, x0, iters, tol, check, noise)
+        if x is not None:
+            return x
     if precond is None:
         at = _where(b) if device == b.device else device
         parts = _places.plan(normal, [], one, at, iters * count, 4)
@@ -317,6 +322,26 @@ def _cg(
     with _stream.reserve(b, vectors - apart, device):
         x = _native.cg(*args, device=device, apart=apart, noise=noise)
     return _native.home(x, b.device)
+
+
+def _cg_of_pairs(normal, b, lam, x0, *more) -> torch.Tensor | None:
+    """``_cg`` for an image that is known to be real, with arrays of half the size, on
+    a card; None for others.  Processors go a few places at a time (``_places``)."""
+    if b.dtype != torch.complex64:
+        return None
+    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
+        return None
+    N = halved(normal, b.device)
+    if N is None:
+        return None
+    pairs = Pairs(b.real)
+    start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
+    iters, tol, check, noise = more
+    given = pairs.join(b.real).view(N.ishape), lam, start, iters, tol, check
+    x = _cg(N, *given, noise=noise)
+    out = torch.zeros_like(b, memory_format=torch.contiguous_format)
+    out.real.copy_(pairs.split(x.view(-1)))
+    return out
 
 
 def _where(b: torch.Tensor) -> torch.device:

@@ -579,3 +579,25 @@ def test_gradients_of_real_images_take_the_real_part_of_a_loss(solver, kind):
 
     for whole, real in zip(gradients(loss), gradients(loss.real + 0j), strict=True):
         assert (whole - real).norm() < 1e-3 * real.norm()
+
+
+@pytest.mark.parametrize("phase", [True, False])
+def test_a_real_image_is_solved_for_in_half_the_memory(phase):
+    """As on a card: the same iterates on pairs of neighbours as on complex images."""
+    from mrlang import _solvers
+
+    g = torch.Generator().manual_seed(3)
+    shape = (4, 16, 24)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.arange(16) % 4 < 2)[None, :, None].float().expand(4, 16, 1)
+    turns = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
+    A = mr.Sense(maps, mask=mask, phase=turns if phase else torch.ones(shape) + 0j)
+    x = torch.randn(shape, generator=g) + 0j
+    b, start = A.N(x), 0.5 * x
+    for x0 in (None, start):
+        got = _solvers._cg_of_pairs(A.N, b, 1e-3, x0, 6, 0.0, 1, 0.0)
+        if got is None:
+            pytest.skip("the kernels of pairs are not installed")
+        want = mr.cg(A.N, b, lam=1e-3, x0=x0, iters=6, tol=0.0)
+        assert float((got - want).norm() / want.norm()) < 1e-5
+    assert _solvers._cg_of_pairs(A.N, b + 1j, 1e-3, None, 6, 0.0, 1, 0.0) is None

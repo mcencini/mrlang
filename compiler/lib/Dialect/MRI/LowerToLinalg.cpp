@@ -613,6 +613,67 @@ Data emitRealPart(OpBuilder &b, Location loc, RealPartOp op, Data x, bool adjoin
   return Data(generic.getResult(0), x.sizes);
 }
 
+/// mri.pairs, in both directions.
+Data emitPairs(OpBuilder &b, Location loc, PairsOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  const Type elem = op.getType().getDomain().getElementType();
+  const int64_t rank = op.getType().getDomain().getRank(), last = rank - 1;
+  Value scale = op.getScale(), two = b.create<arith::ConstantIndexOp>(loc, 2);
+  SmallVector<OpFoldResult> sizes = x.sizes;
+  Value many = getValueOrCreateConstantIndexOp(b, loc, sizes[last]);
+  sizes[last] = adjoint ? b.create<arith::DivUIOp>(loc, many, two).getResult()
+                        : b.create<arith::MulIOp>(loc, many, two).getResult();
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      b.getMultiDimIdentityMap(rank), iterators,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        SmallVector<Value> at;
+        for (int64_t d = 0; d < rank; ++d)
+          at.push_back(nb.create<linalg::IndexOp>(l, d));
+        const Value i = at[last];
+        auto parts = [&](Value of, Value k) {
+          at[last] = k;
+          const size_t lead = rank - cast<RankedTensorType>(of.getType()).getRank();
+          Value v = nb.create<tensor::ExtractOp>(l, of, ArrayRef(at).drop_front(lead));
+          return std::pair<Value, Value>(nb.create<complex::ReOp>(l, v),
+                                         nb.create<complex::ImOp>(l, v));
+        };
+        Value re, im;
+        if (adjoint) {
+          Value part[2];
+          for (int64_t odd = 0; odd < 2; ++odd) {
+            Value k = nb.create<arith::MulIOp>(l, i, two);
+            k = nb.create<arith::AddIOp>(l, k, nb.create<arith::ConstantIndexOp>(l, odd));
+            auto [yr, yi] = parts(x.value, k);
+            part[odd] = yr;
+            if (scale) {
+              auto [sr, si] = parts(scale, k);
+              part[odd] = nb.create<arith::AddFOp>(l, nb.create<arith::MulFOp>(l, sr, yr),
+                                                   nb.create<arith::MulFOp>(l, si, yi));
+            }
+          }
+          re = part[0], im = part[1];
+        } else {
+          auto [even, odd] = parts(x.value, nb.create<arith::DivUIOp>(l, i, two));
+          Value which = nb.create<arith::CmpIOp>(
+              l, arith::CmpIPredicate::eq, nb.create<arith::RemUIOp>(l, i, two),
+              nb.create<arith::ConstantIndexOp>(l, 0));
+          re = nb.create<arith::SelectOp>(l, which, even, odd);
+          im = nb.create<arith::ConstantOp>(l, nb.getZeroAttr(re.getType()));
+          if (scale) {
+            auto [sr, si] = parts(scale, i);
+            im = nb.create<arith::MulFOp>(l, si, re);
+            re = nb.create<arith::MulFOp>(l, sr, re);
+          }
+        }
+        nb.create<linalg::YieldOp>(
+            l, nb.create<complex::CreateOp>(l, elem, re, im).getResult());
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
 /// mri.joint, in both directions.  The unknowns are two blocks of one tensor,
 /// parameters and coil maps, read and written as slices of it.  Where nothing made
 /// on the way is held (SharePlaces.cpp), the images of all coils go through one image
@@ -1387,14 +1448,23 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
 
 /// `E C`, `C^H E^H` or `C^H E^H E C` for coil maps `C` and an echo train `E`
 /// (mri.echoes) as one kernel, or an empty Data where the factors are something else.
+/// `C^H E^H E C` may have a real image on either side (mri.pairs).
 Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x,
                 bool adjoint) {
-  if (factors.size() != 2 && factors.size() != 4)
-    return {};
   auto turned = [&](Value v) -> Operation * {
     auto adjoint = v.getDefiningOp<AdjointOp>();
     return adjoint ? adjoint.getInput().getDefiningOp() : nullptr;
   };
+  PairsOp pairs;
+  if (factors.size() == 6) {
+    pairs = factors.back().getDefiningOp<PairsOp>();
+    auto other = dyn_cast_or_null<PairsOp>(turned(factors.front()));
+    if (!pairs || !other || pairs.getScale() != other.getScale())
+      return {};
+    factors = factors.drop_front().drop_back();
+  }
+  if (factors.size() != 2 && factors.size() != 4)
+    return {};
   const bool both = factors.size() == 4;
   auto maps = factors.back().getDefiningOp<MultiplyOp>();
   auto train = factors[factors.size() - 2].getDefiningOp<EchoesOp>();
@@ -1420,7 +1490,9 @@ Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x,
   x = settle(b, loc, x);
   auto size = [&](Value v, int64_t d) { return tensor::getMixedSize(b, loc, v, d); };
   SmallVector<OpFoldResult> sizes;
-  if (both || adjoint) {
+  if (pairs)
+    sizes = x.sizes;
+  else if (both || adjoint) {
     for (int64_t d = 0; d < 3; ++d)
       sizes.push_back(size(train.getField(), d));
   } else {
@@ -1432,7 +1504,8 @@ Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x,
   Value into = b.create<tensor::EmptyOp>(loc, sizes, image.getElementType());
   return Data(b.create<EchoesKernelOp>(loc, x.value, maps.getWeights(), train.getField(),
                                        train.getRuns(), train.getWeights(),
-                                       train.getSteps(), into, train.getFolds()),
+                                       train.getSteps(), into, train.getFolds(),
+                                       pairs ? pairs.getScale() : Value(), bool(pairs)),
               sizes);
 }
 
@@ -1473,6 +1546,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitMix(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<RealPartOp>(def))
     return emitRealPart(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<PairsOp>(def))
+    return emitPairs(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<JointOp>(def))
     return emitJoint(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<DwtOp>(def))

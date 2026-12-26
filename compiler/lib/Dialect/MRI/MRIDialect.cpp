@@ -418,15 +418,21 @@ LogicalResult
 EchoesKernelOp::bufferize(RewriterBase &rewriter,
                           const bufferization::BufferizationOptions &options) {
   SmallVector<Value> buffers;
-  for (Value v : getOperands().drop_back()) {
+  Value into;
+  for (Value v : getOperands()) {
+    if (v == getFolds()) {
+      buffers.push_back(v);
+      continue;
+    }
     FailureOr<Value> buffer = bufferization::getBuffer(rewriter, v, options);
     if (failed(buffer))
       return failure();
     buffers.push_back(*buffer);
+    if (v == getInto())
+      into = *buffer;
   }
-  Value into = buffers.back();
-  buffers.push_back(getFolds());
-  rewriter.create<EchoesKernelBufferOp>(getLoc(), TypeRange(), buffers);
+  rewriter.create<EchoesKernelBufferOp>(getLoc(), TypeRange(), buffers,
+                                        getOperation()->getAttrs());
   bufferization::replaceOpWithBufferizedValues(rewriter, getOperation(), into);
   return success();
 }

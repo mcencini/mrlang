@@ -49,7 +49,7 @@ from mrlang._epg import (
 
 # noqa: E402
 from mrlang._line_times import HALF, by_tables, echoes_normal  # noqa: E402
-from mrlang._linop import form  # noqa: E402
+from mrlang._linop import RealPairs, form  # noqa: E402
 
 
 def c(*shape):
@@ -78,7 +78,9 @@ def echoes(half: int = HALF) -> list[mr.LinearOperator]:
     given = r(2, 2, 2), r(2, 3), r(2, 2 * half), r(3)
     N = echoes_normal(c(2, 2, 2, 2), *given, 2)
     back, turned, E, C = N._factors()
-    return [N, E @ C, back @ turned]
+    # And on an image that is real, or but for a phase, in half the memory.
+    real = [RealPairs((2, 2, 2), phase) for phase in (None, c(2, 2, 2))]
+    return [N, E @ C, back @ turned, *(R.H @ N @ R for R in real)]
 
 
 def phased(middle, shape, ndim):
@@ -861,6 +863,10 @@ def model_catalog() -> list[mr.LinearOperator]:
             real = mr.RealPart((2,) * rank, 1, c(*(2,) * (rank - 1)))
             # The last: the projection onto images of one phase (mr.pocs).
             ops += [real, real.H, real @ real.H]
+        # The same images in half the memory (_real.halved).
+        for phase in (None, c(*(2,) * rank)):
+            R = RealPairs((2,) * rank, phase)
+            ops += [R, R.H]
     for ndim in (2, 3):
         space = (2,) * ndim
         J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)

@@ -4,7 +4,8 @@ Where a loop takes nothing but inner products of its arrays, two real numbers ar
 complex one: ``Re <a, b>`` is the same sum (:class:`Pairs`).  No array is larger, and
 none is copied but where the count is odd.  Priors are called back then.  Behind a
 transform of the image, which takes complex ones, a real image is a complex one
-without imaginary part (:func:`in_complex`).
+without imaginary part (:func:`in_complex`), or, on a card, the pairs that the kernels
+themselves take apart and make again (:func:`halved`).
 """
 
 from __future__ import annotations
@@ -14,8 +15,8 @@ import inspect
 
 import torch
 
-from ._linop import LinearOperator
-from ._runtime import solver_library
+from ._linop import LinearOperator, RealPairs
+from ._runtime import has_kernel, jit_enabled, solver_library
 
 
 class Pairs:
@@ -38,6 +39,36 @@ class Pairs:
     def function(self, f):
         """``f``, of real images, on pairs."""
         return lambda z: self.join(f(self.split(z)))
+
+
+def halved(normal, device: torch.device) -> LinearOperator | None:
+    """``normal`` of an image that is real, but for a phase it takes off again, on the
+    pairs of that image: half the size for each of a solver's arrays, and no volume more
+    where the kernel takes the pairs itself, else two for one of its products.  None
+    where the image is not known to be real, or a kernel is missing."""
+    from . import _lattice, _layout  # they are made on top of this
+
+    if not isinstance(normal, LinearOperator) or normal.ishape[-1] % 2:
+        return None
+    kept = normal._kept.setdefault("halved", {})
+    if device not in kept:
+        inner, real = _layout._constrained(normal)
+        made = None
+        if real is not None:
+            shape = inner.ishape
+            scale = real.scale
+            if scale is not None and scale.dim() > len(shape):
+                scale = scale.view(shape)
+            R = RealPairs(shape, scale)
+            own = getattr(inner, "on_pairs", None)
+            if own is not None:
+                made = own(R)
+            elif jit_enabled() or all(has_kernel(f, device)[0] for f in (R, R.H)):
+                made = _layout._in_steps(
+                    R.H, _lattice.stand_in(inner, device), R, device
+                )
+        kept[device] = made
+    return kept[device]
 
 
 class Smooth:

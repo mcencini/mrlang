@@ -33,6 +33,7 @@ from ._linop import (
     Matrices,
     Mix,
     Multiply,
+    RealPairs,
     _once,
     as_given,
 )
@@ -744,6 +745,16 @@ class LineTimesNormal(LinearOperator):
 
     def _reversed(self) -> LinearOperator:
         return self
+
+    def on_pairs(self, R: RealPairs) -> LinearOperator | None:
+        """``R.H @ self @ R`` in one launch, for ``_real.halved``."""
+        train = self.own.in_one() if self.own.live is None else None
+        if train is None or R.oshape != train.normal.ishape:
+            return None
+        made = R.H @ train.normal @ R
+        made._whole = True
+        known = _runtime.jit_enabled() or _runtime.has_kernel(made, self.own.device)[0]
+        return made if known else None
 
     def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
         return _applied(self, x)

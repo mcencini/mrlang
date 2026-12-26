@@ -299,17 +299,27 @@ def test_a_matrix_that_is_its_mirror_image(sums, terms, how, many, adjoint, tmp_
 
 
 @pytest.mark.parametrize("coils, most", [(6, 1), (3, 1), (6, 7)])
-@pytest.mark.parametrize("way", ["there and back", "there", "back"])
+@pytest.mark.parametrize("way", ["there and back", "there", "back", "real", "phase"])
 def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
     """``A``, ``A^H`` and ``A^H A`` with a field map, one launch or one for some of the
-    coils."""
+    coils; and ``A^H A`` on images that are real, or but for a phase."""
     from mrlang._line_times import echoes_normal
+    from mrlang._linop import RealPairs
 
     g = torch.Generator().manual_seed(1)
     nz, ny, nx, folds, size = 4, 38, 11, 2, 8
+    pairs = way in ("real", "phase")
+    if pairs:
+        nx = 14
     maps = torch.randn(coils, nz, ny, nx, dtype=torch.complex64, generator=g)
     field = 200 * torch.rand(nz, ny, nx, generator=g) - 100
     x = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
+    phase = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
+    phase = phase if way == "phase" else torch.ones_like(phase)
+    if pairs:
+        half, x = torch.view_as_complex(x.real.unflatten(-1, (-1, 2)).contiguous()), (
+            x.real * phase
+        )
     # Three shots of 11 lines, and more of them for a table that fills a block.
     first = torch.arange(3).repeat(most)
     time, ky, kz = 1e-3 * first.double(), 2.0 * first, first % 2
@@ -339,7 +349,12 @@ def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
         "zyxl,czyx,czlx->zyx", E.conj(), maps.to(E).conj(), s.flatten(1, 2)
     )
     A = N._factors()
-    if way != "there and back":
+    if pairs:
+        R = RealPairs((nz, ny, nx), phase if way == "phase" else None)
+        A, x = R.H @ N @ R, half
+        want = (want * phase.conj()).real.unflatten(-1, (-1, 2)).contiguous()
+        want = torch.view_as_complex(want)
+    elif way != "there and back":
         A = A[2] @ A[3] if way == "there" else A[0] @ A[1]
         # One of the partitions that fall on each other, and runs of lines.
         samples = s.flatten(1, 2)[:, : nz // folds].unflatten(-2, w.shape)
@@ -353,7 +368,9 @@ def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
     call.restype = None
     train = field, runs, w, steps
     given = (x, *train, maps) if way == "there" else (x, maps, *train)
-    sizes = [ctypes.c_int64(folds)] * (2 if way == "there and back" else 1)
+    if way == "phase":
+        given = (x, phase, *given[1:])
+    sizes = [ctypes.c_int64(folds)] * (1 if way in ("there", "back") else 2)
     call(*(v for t in given for v in descriptor(t)), *sizes, *descriptor(got))
     off = (got - want).abs().max() / want.abs().max()
     assert float(off) < 2e-5
