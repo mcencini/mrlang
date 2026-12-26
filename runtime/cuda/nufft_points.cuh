@@ -364,6 +364,7 @@ inline bool gather(const Points &p, const cx *weights, const cx *grid,
 // For the tests, with the image's side over every point of a grid, in the
 // place of cuFFT's callbacks.
 #include "nufft_fine.cuh"
+#include "nufft_lines.cuh"
 
 extern "C" int points_spread(const mrlang_points::Points *p, const float2 *weights,
                              const float2 *samples, float2 *grid, int transforms) {
@@ -383,5 +384,14 @@ extern "C" void fine_load(const mrlang_fine::Fine *a, float2 *grid) {
 extern "C" void fine_store(const mrlang_fine::Fine *a, const float2 *grid) {
   for (unsigned i = 0; i < a->grid * a->batch; ++i)
     mrlang_fine::stored(*a, i, grid[i]);
+}
+
+// One coil's transform by passes along the axes, or 0 where cuFFT has to do it.
+extern "C" int fine_lines(const mrlang_fine::Fine *a, float2 *grid, int forward) {
+  const int64_t modes[3] = {a->modes[0], a->modes[1], a->modes[2]};
+  if (!mrlang_fine::by_lines(a->fine[2] > 1 ? 3 : 2, a->fine, modes, 0))
+    return 0;
+  mrlang_fine::lines(*a, grid, forward != 0, 0, nullptr);
+  return 1;
 }
 #endif

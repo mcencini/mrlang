@@ -92,7 +92,7 @@ after a two-stream ordering bug that bartorch's code already guarded against.
 | bfloat16 function | `bf16_enabled`, `to_bf16`, same file | Present as `storage=torch.bfloat16`, default with `low_memory`, and on a card and a processor where the function goes across coefficients and is larger than 16 MiB. bartorch turns it on with its paired kernels. |
 | Function in page-locked host memory, a set at a time into two slots | `psf_host`, `psf_slot`, `issue_coset`, `fetch_coset`, same file | Present (`_SetWalk`), default on a card. |
 | Only the places the samples reach | `compress_psf`, `spread_mask`, same file | Missing. |
-| Two and eight sets in one kernel | `ops/paired.cu`, `paired_rank.cu`, `octet.cu` | Missing. |
+| Two and eight sets in one kernel | `ops/paired.cu`, `paired_rank.cu`, `octet.cu` | Present as generated line kernels, all sets or a few at a time (`rules-in-mlir.md`, "Pairs and octet"). |
 
 On a processor nothing can wait outside the memory, so the frequency sets hold their
 whole function there, as the shared passes do, and take longer.  A subspace volume takes

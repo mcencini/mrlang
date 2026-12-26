@@ -128,6 +128,24 @@ def images_only():
         _IMAGES_ONLY.reset(token)
 
 
+_UNSEEN = contextvars.ContextVar("mrlang_unseen", default=False)
+
+
+@contextlib.contextmanager
+def unseen(on: bool):
+    """Around a function whose result only mrlang's own code sees, so that a gradient
+    on its way back may be written into once it is read."""
+    token = _UNSEEN.set(on)
+    try:
+        yield
+    finally:
+        _UNSEEN.reset(token)
+
+
+def is_unseen() -> bool:
+    return _UNSEEN.get()
+
+
 def learning() -> bool:
     """Whether a backward pass has to give the gradients of weights and settings."""
     return not _IMAGES_ONLY.get()

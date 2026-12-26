@@ -18,6 +18,9 @@ RUNTIME = HERE.parents[2] / "runtime"
 COMPILER = shutil.which("g++")
 #: The one that can call a function at every load and store.
 COUNTING = shutil.which("clang++") or shutil.which("clang++-18")
+#: With g++ a process has one copy of an inline variable, that of the first library
+#: loaded: a launch of one library would wait with the counters of another.
+OWN = "-fno-gnu-unique"
 
 
 def build(name: str, out: pathlib.Path):
@@ -42,7 +45,8 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     """``runtime/cuda/{name}.cu``, or a header there, with everything it exports."""
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
-    for shared in ("levels.cuh", "lines/turned.cuh"):  # they launch too
+    # They launch too.
+    for shared in ("levels.cuh", "lines/turned.cuh", "nufft_lines.cuh"):
         header = (RUNTIME / "cuda" / shared).read_text()
         text = text.replace(f'#include "{shared}"', header)
     text = _launched(text)
@@ -53,7 +57,7 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
     if sys.platform == "win32":
         how.append("-static")  # MinGW's runtime DLLs are not on ctypes' path
-    _compile([COMPILER, *how, *flags, f"-I{HERE}", source], built)
+    _compile([COMPILER, OWN, *how, *flags, f"-I{HERE}", source], built)
     # Loaded from `out`, so that nobody shares its variables.
     return ctypes.CDLL(str(built))
 
@@ -124,7 +128,9 @@ def lines(
     how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
     how += [f"-D{name}" for name in define]
     compiler = COMPILER
-    if counted:
+    if not counted:
+        how.append(OWN)
+    else:
         compiler = COUNTING
         counter = out / "count.o"
         plain = [compiler, "-std=c++20", "-O2", "-fPIC", "-c", HERE / "count.cpp"]

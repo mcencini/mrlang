@@ -47,10 +47,14 @@ static uint64_t calls;
 static struct {
   CUcontext ctx;
   int type, rank, n[3], batch, stride;
+  int launch; /* of the batch, how many one execution takes */
   cufftHandle handle;
   uint64_t used, bytes;
   CUdeviceptr area; /* the one it was last told of */
 } plans[MAX_PLANS];
+/* A transform in two steps writes between them into a work area as large as what it
+ * is given at a time.  Beyond this many bytes a batch goes in parts. */
+#define AREA_LIMIT ((size_t)32 << 20)
 static int n_plans;
 static uint64_t clock_;
 static struct {
@@ -188,7 +192,9 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
    * axes a Cartesian pattern varies along).  In the second case the entries
    * of the dimensions after them are cuFFT's batch, at distance one and with
    * the transform striding over them, once per entry of the dimensions in
-   * front: cufftPlanMany's advanced data layout. */
+   * front: cufftPlanMany's advanced data layout.  An array the compiler lays out
+   * itself has nothing in front (mri-transformed-axis-first), so that this is one
+   * launch. */
   /* Bit d of the mask is dimension d. */
   int64_t trail = 0;
   while (trail < rank && !((axes_mask >> (rank - 1 - trail)) & 1))
@@ -268,15 +274,23 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
     }
     size_t bytes = 0;
     int *embed = stride == 1 ? NULL : n;
-    int rc = cufft_Create(&handle);
-    if (!rc) {
+    int64_t launch = batch;
+    int64_t part = rank - trail; /* the first dimension the parts are cut along */
+    int rc;
+    for (;;) {
+      rc = cufft_Create(&handle);
+      if (rc)
+        break;
       rc = cufft_SetAutoAllocation(handle, 0);
       if (!rc)
         rc = cufft_MakePlanMany(handle, nt, n, embed, (int)stride, stride != 1,
                                 embed, (int)stride, stride != 1, type,
-                                (int)batch, &bytes);
-      if (rc)
+                                (int)launch, &bytes);
+      if (rc || (stride > 1 && bytes > AREA_LIMIT && part < rank - 1))
         cufft_Destroy(handle);
+      if (rc || !(stride > 1 && bytes > AREA_LIMIT && part < rank - 1))
+        break;
+      launch /= shape[part++];
     }
     if (rc) {
       snprintf(message, sizeof message, "making a cuFFT plan failed with code %d", rc);
@@ -292,6 +306,7 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
     plans[slot].n[2] = n[2];
     plans[slot].batch = (int)batch;
     plans[slot].stride = (int)stride;
+    plans[slot].launch = (int)launch;
     plans[slot].handle = handle;
     plans[slot].used = ++clock_;
     plans[slot].bytes = bytes;
@@ -313,11 +328,12 @@ static void fft(int64_t rank, void *descriptor, int64_t axes_mask,
   char *data = h->aligned + h->offset * elem_size;
   int direction = (flags & MRLANG_FFT_INVERSE) ? CUFFT_INVERSE : CUFFT_FORWARD;
   int rc = 0;
-  for (int64_t r = 0; r < repeats && !rc; r++) {
-    void *at = data + r * block * elem_size;
-    rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, at, at, direction)
-                           : cufft_ExecZ2Z(handle, at, at, direction);
-  }
+  for (int64_t r = 0; r < repeats && !rc; r++)
+    for (int64_t part = 0; part < batch && !rc; part += plans[found].launch) {
+      void *at = data + (r * block + part) * elem_size;
+      rc = type == CUFFT_C2C ? cufft_ExecC2C(handle, at, at, direction)
+                             : cufft_ExecZ2Z(handle, at, at, direction);
+    }
   pthread_mutex_unlock(&lock);
   if (rc) {
     snprintf(message, sizeof message, "cuFFT execution failed with code %d", rc);

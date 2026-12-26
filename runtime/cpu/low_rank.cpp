@@ -453,6 +453,11 @@ struct Cpu {
       slope += s.part * sum;
   }
 
+  // A processor's cache holds what the sums go over.
+  bool grams_summed(int64_t, int64_t, float *, const cx *) const { return false; }
+  bool write_summed(int64_t, int64_t, const float *) const { return false; }
+  bool shrink_summed(float *, float *, int64_t, bool) const { return false; }
+
   void write(int64_t first, int64_t planes, const float *F) const {
     const int64_t nx = s.n[2], more = s.side[2] - 1;
     const int k = s.k, fields = s.fields();

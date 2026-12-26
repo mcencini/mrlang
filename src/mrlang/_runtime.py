@@ -245,15 +245,12 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
                 ctypes.cast(shared.mrlang_cpu_fft_strided_f32, ctypes.c_void_p),
                 ctypes.cast(shared.mrlang_cpu_fft_strided_f64, ctypes.c_void_p),
             )
-            # Transforms of an image times coil maps: absent from older builds.
-            lib.mrlang_fused = hasattr(lib, "mrlang_cpu_nufft_sense")
-            if lib.mrlang_fused:
-                sense = lib.mrlang_cpu_nufft_sense
-                sense.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-                lib.mrlang_cpu_nufft_set_memory(
-                    ctypes.cast(shared.mrlang_take, ctypes.c_void_p),
-                    ctypes.cast(shared.mrlang_give, ctypes.c_void_p),
-                )
+            sense = lib.mrlang_cpu_nufft_sense
+            sense.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.mrlang_cpu_nufft_set_memory(
+                ctypes.cast(shared.mrlang_take, ctypes.c_void_p),
+                ctypes.cast(shared.mrlang_give, ctypes.c_void_p),
+            )
         pre = f"mrlang_{kind}_nufft_"
         getattr(lib, pre + "last_error").restype = ctypes.c_char_p
         create = getattr(lib, pre + "create")
@@ -284,10 +281,9 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
         getattr(lib, pre + "destroy").restype = None
-        take = getattr(lib, pre + "take", None)  # absent from older builds
-        if take is not None:
-            take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
-            take.restype = ctypes.c_int
+        take = getattr(lib, pre + "take")
+        take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
+        take.restype = ctypes.c_int
         getattr(lib, pre + "apply").argtypes = (
             [ctypes.c_void_p, ctypes.c_void_p]
             if kind == "cuda"
@@ -363,9 +359,8 @@ def wavelet_library(kind: str) -> ctypes.CDLL | None:
                 ctypes.c_int,
                 ctypes.c_int if kind == "cpu" else ctypes.c_void_p,
             ]
-            # Its lines are compiled with the kernels; a module built before that
-            # has its own.
-            if kind == "cpu" and hasattr(lib, "mrlang_cpu_wavelet_lines"):
+            # Its lines are compiled with the kernels.
+            if kind == "cpu":
                 kernels = next(iter(_libraries("cpu", False)), None)
                 if not hasattr(kernels, WAVELET_NAMES[0]):
                     lib = None
@@ -457,6 +452,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             if kind == "cuda":
                 lib.mrlang_cuda_solver_reads.restype = i64
                 lib.mrlang_cuda_solver_scalars.restype = i64
+                there = [ptr, ctypes.POINTER(i64)]
+                lib.mrlang_cuda_turned.argtypes = [
+                    *(*there, *there, ctypes.POINTER(i64)),
+                    *(ctypes.c_int, ptr),
+                ]
         _SOLVERS[kind, wide] = lib
     return _SOLVERS[kind, wide]
 
@@ -475,10 +475,10 @@ def network_library(kind: str) -> ctypes.CDLL | None:
                 _preload_openmp()
             lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
             ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
-            affine = [ptr] * 4
+            affine = [ptr] * 5
             norm = getattr(lib, f"mrlang_{kind}_group_norm")
             vjp = getattr(lib, f"mrlang_{kind}_group_norm_vjp")
-            norm.argtypes = [ptr, ptr, ptr, *affine, f32, num, ptr]
+            norm.argtypes = [ptr, ptr, ptr, *affine, f32, num, num, ptr]
             vjp.argtypes = [ptr, ptr, ptr, ptr, *affine, num, ptr, ptr]
             if kind == "cpu":
                 norm.restype = vjp.restype = None
@@ -497,23 +497,16 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             fn = getattr(lib, f"mrlang_{kind}_filter3")  # and the stream, or threads
             fn.restype = num if kind == "cpu" else ctypes.c_char_p
             last = num if kind == "cpu" else ptr
-            fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, last]
+            taps = [ptr] * (kind == "cuda")
+            fn.argtypes = [ptr, ptr, ptr, ptr, *taps, ptr, ptr, f32, num, last]
             pull = getattr(lib, f"mrlang_{kind}_weights3")
             bend = getattr(lib, f"mrlang_{kind}_bend_and_sum")
             pull.restype = bend.restype = fn.restype
             pull.argtypes = [ptr, ptr, ptr, ptr, ptr, num, last]
             bend.argtypes = [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num, last]
             turn = getattr(lib, f"mrlang_{kind}_turn_on")
-            turn.argtypes, turn.restype = (
-                [
-                    ptr,
-                    ptr,
-                    ctypes.c_int64,
-                    ptr,
-                    last,
-                ],
-                fn.restype,
-            )
+            turn.argtypes = [ptr, ptr, ptr, ctypes.c_int64, ptr, last]
+            turn.restype = fn.restype
         _NETWORKS[kind] = lib
     return _NETWORKS[kind]
 
@@ -542,8 +535,8 @@ def adjoint_library(kind: str) -> ctypes.CDLL | None:
 _SMALL: dict[tuple[str, str], ctypes.CDLL | None] = {}
 
 
-def _module(name: str, kind: str, arguments: list) -> ctypes.CDLL | None:
-    """A hand-written module with one entry, ``mrlang_{kind}_{name}``, or None
+def _module(name: str, kind: str, arguments: list, entry="") -> ctypes.CDLL | None:
+    """A hand-written module with one entry, ``mrlang_{kind}_{entry or name}``, or None
     where it is not built.  On a card a stream follows its arguments."""
     if (name, kind) not in _SMALL:
         lib = None
@@ -552,7 +545,7 @@ def _module(name: str, kind: str, arguments: list) -> ctypes.CDLL | None:
             if kind == "cpu":
                 _preload_openmp()
             lib = ctypes.CDLL(str(path), mode=getattr(os, "RTLD_NOW", 0))
-            fn = getattr(lib, f"mrlang_{kind}_{name}")
+            fn = getattr(lib, f"mrlang_{kind}_{entry or name}")
             fn.restype = ctypes.c_int64
             fn.argtypes = arguments + [ctypes.c_void_p] * (kind == "cuda")
         _SMALL[name, kind] = lib
@@ -585,9 +578,11 @@ def sampled_library(kind: str) -> ctypes.CDLL | None:
 
 
 def series_library(kind: str) -> ctypes.CDLL | None:
-    """A model's derivative seen by unknown coils (runtime/series.h)."""
-    lib = _module("series", kind, [ctypes.c_void_p] * 5)
-    if (run := getattr(lib, f"mrlang_{kind}_few_samples", None)) is not None:
+    """Images of few samples, with unknown coils or known ones, and what a system
+    couples within a voxel (runtime/series.h)."""
+    lib = _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
+    for name in ("factor", "within") if lib else ():
+        run = getattr(lib, f"mrlang_{kind}_{name}")
         run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
         run.restype = ctypes.c_int64
     return lib
@@ -876,13 +871,10 @@ def _lines_entries(lib):
     lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_marked_wait.restype = ctypes.c_int
     # Blocks are found for the passes with our own transform (climb.h).
-    lib.chooses = hasattr(lib, "mrlang_lines_news")
-    if lib.chooses:
-        lib.mrlang_lines_watch.argtypes = [ctypes.c_ulonglong]
-        lib.mrlang_lines_watch.restype = None
-        both = [ctypes.c_int, ctypes.c_int]
-        lib.mrlang_lines_blocks.argtypes = [ctypes.c_ulonglong, *both]
-        lib.mrlang_lines_blocks_forget.restype = None
+    lib.mrlang_lines_watch.argtypes = [ctypes.c_ulonglong]
+    lib.mrlang_lines_watch.restype = None
+    lib.mrlang_lines_blocks.argtypes = [ctypes.c_ulonglong, ctypes.c_int, ctypes.c_int]
+    lib.mrlang_lines_blocks_forget.restype = None
     return lib
 
 
@@ -907,12 +899,9 @@ def runs_on_card(archs: str, device=None) -> bool:
     return any(int(a) // 10 == major and int(a) % 10 <= minor for a in archs.split())
 
 
-def compiled_for(lib, name: str) -> str:
-    """The architectures a library says it was compiled for.  One from before
-    it said so has these two."""
-    entry = getattr(lib, name, None)
-    if entry is None:
-        return "86 89"
+def compiled_for(lib) -> str:
+    """The architectures a line library says it was compiled for."""
+    entry = lib.mrlang_lines_archs
     entry.restype = ctypes.c_char_p
     return entry().decode().replace("_", " ")
 
@@ -921,7 +910,7 @@ def fast_lines():
     """The line kernels compiled with cuFFTDx (``_fast_lines``), or None where
     they are not for the current card."""
     lib = _fast_lines()
-    if lib is None or not runs_on_card(compiled_for(lib, "mrlang_lines_archs")):
+    if lib is None or not runs_on_card(compiled_for(lib)):
         return None
     return lib
 
@@ -1338,7 +1327,7 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
         way.fn = _address(fused)
         for entry in ("stream", "ends", "tune"):
             setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
-        way.news = _address(lib.mrlang_lines_news) if lib.chooses else None
+        way.news = _address(lib.mrlang_lines_news)
     others = line_libraries()
     forget = (ctypes.c_void_p * len(others))(
         *(_address(lib.mrlang_lines_forget) for lib in others)

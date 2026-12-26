@@ -250,8 +250,9 @@ struct Gridding {
   double place, around;
 };
 /// Against the arithmetic of the line kernels.  A40, 256^3, 6 coils, rank 4 and none,
-/// 0.1 to 3 samples a voxel (77 to 2949 ms, bench/gridded_or_toeplitz.py): within 3 %.
-constexpr Gridding ON_CARD{1 / 0.265, 1.26};
+/// 0.1 to 3 samples a voxel (77 to 2949 ms, bench/gridded_or_toeplitz.py): within 3 %
+/// with 1.26 around cuFFT's transform; our own (cuda/nufft_lines.cuh) takes 0.85 of that.
+constexpr Gridding ON_CARD{1 / 0.265, 1.07};
 /// Against `host::at_hand`.  Four cores, 64^3 to 128^3: 0.24 ns a point; 1.4, 4.3 and
 /// 13.7 ms for the grids of 80, 120 and 160.
 constexpr Gridding ON_HOST{0.55, 1.4};

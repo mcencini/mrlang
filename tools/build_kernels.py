@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _encodings, _lattice, _layout  # noqa: E402
+from mrlang import _apply, _encodings, _lattice, _layout  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
@@ -60,10 +60,13 @@ def r(*shape):
     return torch.zeros(shape, dtype=torch.float32)
 
 
-def echoes(half: int = HALF) -> mr.LinearOperator:
-    """``A^H A`` of an echo train with a field map, one launch: for a card alone."""
+def echoes(half: int = HALF) -> list[mr.LinearOperator]:
+    """``A^H A``, ``A`` and ``A^H`` of an echo train with a field map (``_Train``),
+    one launch each: for a card alone."""
     given = r(2, 2, 2), r(2, 3), r(2, 2 * half), r(3)
-    return echoes_normal(c(2, 2, 2, 2), *given, 2)
+    N = echoes_normal(c(2, 2, 2, 2), *given, 2)
+    back, turned, E, C = N._factors()
+    return [N, E @ C, back @ turned]
 
 
 def phased(middle, shape, ndim):
@@ -1023,6 +1026,9 @@ def main() -> None:
         for kind in kinds:
             build("kernels64", kind, forms, out, target)
         return
+    # Some operators are put together by the kernels there are.  Those installed may be
+    # none, or of an earlier version: here every form counts as one kernel.
+    _apply.kernels = lambda op, device: 1
     # The runtime first: on Windows the kernels link against its import library.
     for kind in kinds:
         build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)
@@ -1036,7 +1042,7 @@ def main() -> None:
     forms = both_parities(catalog())
     for kind in kinds:
         # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
-        more = [(WAVELET_LINES, False)] if kind == "cpu" else []
+        more = [(WAVELET_LINES, False)] if kind == "cpu" else both_parities(echoes())
         build("kernels", kind, forms + more, out, target)
 
 

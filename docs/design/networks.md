@@ -62,7 +62,7 @@ Not possible:
 | `A.N` | coils, transforms, weights, subspace: one kernel, or a few with little memory | reads and writes the solver's own vectors |
 | CG in a block | a loop in C++, or on the card | next: its update inside the kernel's ends (`fused-ends.md`) |
 | proximal and dual update | PyTorch operations in `ADMMBlock`, C++ in `mr.admm` | next: blocks in C++ |
-| denoiser | norm, its scale and shift, and SiLU in one kernel; attention in PyTorch's fused form | patches overlap their copies |
+| denoiser | the bias before a norm, the norm, its scale and shift, and SiLU in one kernel; a grid doubled and convolved in one convolution; attention in PyTorch's fused form | patches overlap their copies |
 | convolutions | PyTorch's (cuDNN, oneDNN) | |
 
 With a signal model (Bloch), the steps are Gauss-Newton ones, `mr.IRGNMBlock`, through
@@ -373,19 +373,50 @@ CPU, with as many planes together as a card takes: 2270 to 750 MiB with planes o
 two runs alike): 19.6 s and 3754 MiB in all, before 19.6 s and 5182.  256^3 with 8 GB is
 as before, 37.1 s and 6808 MiB, in six of seven runs; one had an image less, unexplained.
 
-On a card more planes a pass have less to do at their ends. A40, 256^3, 6985dee, before
-the change above, ms / MiB beside what was there:
+The kernels of a card were a quarter as fast as the arithmetic they do.  What they waited
+for was the memory: a thread went along x, so the 32 threads that run in step read lines
+of voxels far apart.  Now they stand side by side along x and read whole cache lines, each
+makes a few rows of voxels from the same neighbours, and the filters are in the card's
+constant memory (`k_filter3` in runtime/cuda/potential.cuh).  Constant memory alone gained
+2 %, and storing the channels in another order nothing.  The gradient of the weights takes
+eight voxels at a time.  A40, 16 planes of 256^2, one orientation: all six filters 2.8 to
+1.7 ms, the weights' gradients 2.8 to 1.2.
+
+The linear solve in the gradient filtered its image, the same one, in every step.  Of it the
+second derivative needs only whether each of the potential's two parts is still curved: 32
+bits for the 16 channels of a voxel.  The first step notes them (`_Curved` in `_wcrr.py`),
+for as many of the four orientations as fit half of what is to spare beside the whole
+headroom, 256 MiB each at 256^3 with 4 coefficients.  All four in 8 GB took 1.3 s less than
+the two that fit there now, but the peak of the step was 300 MiB higher.
+
+More planes a pass have less to do at their ends.  A40, 256^3 and 32x464x464, one image,
+everything noted, ms / MiB beside what was there:
 
 | planes | gradient | curvature times an image | gradient of the weights |
 |---|---|---|---|
-| 4 | 270 / 143 | 414 / 211 | 1154 / 142 |
-| 8 | 217 / 171 | 345 / 270 | 965 / 230 |
-| 16 | 194 / 235 | 312 / 388 | 866 / 408 |
-| 32 | 182 / 361 | 291 / 618 | 805 / 760 |
+| 256^2: 4 | 209 / 143 | 209 / 156 | 667 / 304 |
+| 10 | 162 / 185 | 163 / 205 | 581 / 397 |
+| 16 | 141 / 235 | 144 / 260 | 525 / 685 |
+| 32 | 123 / 361 | 128 / 402 | 495 / 1198 |
+| 464^2: 2 | 105 / 414 | 103 / 462 | 292 / 739 |
+| 4 | 88 / 463 | 84 / 516 | 262 / 947 |
+| 8 | 78 / 560 | 74 / 625 | 251 / 1367 |
 
 So a card takes as many as fit the 256 MiB that need no asking (`planes` in
-runtime/common/patches.h): 23 for a gradient at 256^2, 10 for a curvature, and as before 2
-at 432x496, where what waits between the parts is as much already.
+runtime/common/patches.h), 23 for a gradient at 256^2, and never fewer than 4 unless its
+budget asks for that.
+
+A training step on the A40 (rank 4, 4 iterations, s / our peak in MiB):
+
+| | before | 9982d891 |
+|---|---|---|
+| 256^3 with 8 GB | 36.7 / 6820 | 25.4 / 6820 |
+| 256^3, whole card | | 23.1 / 7384 |
+| 32x432x496, whole card | 19.6 / 3754 | 11.8 / 4479 |
+| 32x432x496 with 8 GB | | 11.8 / 4483 |
+
+At 256^3 in 8 GB 9.8 s of the 25.4 are the linear solves, 8.0 the gradient of the weights,
+2.6 the minimizations and 4.7 the solves with the encoding.
 
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
@@ -698,7 +729,7 @@ only, with what is set up once):
 | unrolled, DRUNet | out of memory | | 222.3 | 7266 | 98.7 | 7830 |
 | deep equilibrium, WCRR | out of memory | | 67.9 | 7710 | 38.9 | 6624 |
 
-Now: WCRR unrolled 36.3 s / 6808 MiB (8efbc4c), DRUNet unrolled 82.6 s / 6944 MiB
+Now: WCRR unrolled 25.4 s / 6820 MiB (9982d891), DRUNet unrolled 82.6 s / 6944 MiB
 (98a9dd54).
 
 DRUNet spent 178 s of its 222 in the denoiser's gradient, one patch at a time; several go
@@ -796,6 +827,71 @@ memory, 28 % free.)
   not count that. At 32x432x496 eight patches from a graph took 1.04 s forward in three
   calls, eight without one 0.78 s, with 560 MiB less at the peak; sixteen 0.66 s, 0.5 GB
   more. The time to record counts now (`over_a_call` in runtime/common/patches.h).
+
+### Around the convolutions of a UNet
+
+A step of the U-Net at 256^3 (512 patches of 32, 16 in a pass, three iterations that reach
+the network, each forward, forward again and back) spent 5.6 s in the network. Its arithmetic
+runs at about 55 x 10^12 operations a second, a third of what the data sheet gives the tensor
+cores, and that is cuDNN's to change; what stood around it was ours:
+
+- **A grid doubled and then convolved** is one transposed convolution
+  (`_networks.doubled_convolution`). On the way up a UNet repeats every voxel, 2 x 2 x 2, and
+  convolves with 3 x 3 x 3 weights. Of three weights along an axis two always fall on the same
+  value, so they are added first: 8 products a voxel in place of 27, and the larger grid is
+  never made. It is a fifth of the network's arithmetic. 32^3, 64 to 32 channels, 16 patches on
+  the A40: 1.50 to 0.84 ms, with the gradient 4.87 to 1.79 ms, and 290 to 113 MiB. In float32 the
+  result is the same to 2e-7. Below 2^15 voxels in all the sums of weights cost more than they
+  save, and the grid is made.
+- **The bias of a convolution** is a pass over the whole array on a card, since cuDNN has none.
+  The norm that follows now adds it as it reads (`offset` in `runtime/group_norm.h`); a
+  residual sum or a join in between hands it on (`_networks._Biased`).
+- **Statistics of a norm** are kept, 2 numbers a group, where its result is made again for
+  the gradient of the next convolution.
+- **Weights** are cast, summed for a doubled grid, and given their gradients once for all
+  passes of a call (`_networks._Ready`), and empty patches are found an axis at a time. A pass and
+  its gradient were 484 operations sent to the card, and are 232.
+
+Any network that calls PyTorch's functions gets all four (`fuse=True`). A40, s and MiB of
+the process at its peak, before and after:
+
+| | 256^3, 8 GB | 256^3, whole card | 32x432x496, whole card |
+| --- | --- | --- | --- |
+| the network's part, s | 5.59, 4.42 | 5.61, 4.41 | -, 1.96 |
+| a step, s | 11.1, 9.9 | 11.1, 9.9 | 5.0, 4.4 |
+| peak, MiB | 5736 to 6218, 6220 | 6227, 6218 | 3328 to 3538, 3158 |
+
+(The peak at 256^3 is that of the solves, which take one image more or less from run to run; what the
+network adds to what is held fell from 1934 to 1640 MiB.) What is left of the network at 256^3: 2.3 s of
+convolutions, 0.8 s of norms, 0.8 s of sums, joins and casts. Patches 32 at a time gain nothing more.
+
+### What a network's gradient holds
+
+Each of these needs nothing from the user, and holds for any network:
+
+- **An image waits for its gradient as the network reads it**, real and imaginary parts in
+  bfloat16 (`_Job._rough`): half as much in host memory, on the way back and on the card. The
+  gradient is taken at the same numbers.
+- **The gradient by the image is written over the one it is made from**, a pass of patches at a
+  time, where patches do not overlap, only mrlang's own code sees the array
+  (`_autograd.unseen`), and nobody else holds it (`_tape.alone`). One image less.
+- **One sum of the weights' gradients** goes from call to call in any backward pass. It did
+  only with `memory=`; PyTorch holds a sum and a term.
+- **Patches together** are counted with what they take of the card, a third more than their
+  arrays (`_TAKEN`), and what the solves' kernels keep as work space goes before patches do.
+
+A40, 256^3, what the network's gradient takes of the card beside what is there before the step,
+MiB, and the step, s:
+
+| 8 GB | before | now |
+| --- | --- | --- |
+| U-Net | 3090, 9.9 | 1990, 9.9 |
+| radial U-Net | 3145, 27.7 | 2072, 27.7 |
+| DRUNet | 4105, 77.1 | 3353, 74.3 |
+
+The process with DRUNet has 6655 MiB at its peak, 19 % of the card free (it was 7407, 10 %), and
+takes as long as on the whole card. In the other two the solves have the peak: 6220 for the
+U-Net.
 
 ## Inside `torch.compile`
 

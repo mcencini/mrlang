@@ -13,7 +13,7 @@ import math
 import pathlib
 
 import torch
-from mrlang import _choices, _lattice
+from mrlang import _choices, _cost, _lattice, _layout
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling, _Compose
 from mrlang._rewrite import folded
 from patterns import lattice
@@ -94,6 +94,14 @@ def _around(first: list, middle: list):
     return _Compose([*turned, *reversed(middle), *reversed(first)])
 
 
+def columned(r: dict) -> bool:
+    """Whether a volume with whole readouts goes a few places of them at a time."""
+    if r["case"] != "readouts" or r["variant"] == "plain":
+        return False
+    large = _cost.columned(r["coils"], tuple(r["shape"]))
+    return large or r["variant"] == "lines-columns"
+
+
 def made(r: dict):
     """The normal operator of a record."""
     case, n, c = r["case"], tuple(r["shape"]), r["coils"]
@@ -120,6 +128,14 @@ def made(r: dict):
         shape = (c, *n)
         S = Sampling(_of(n, real), shape)
         return _around([Coils(_of(shape), n), transform(shape, axes)], [S, S.H])
+    if case == "readouts":
+        # Alike along the last axis, whose transform cancels but in the library's.
+        shape = (c, *n)
+        if not columned(r):
+            S = Sampling(_of(n, real), shape)
+            return _around([Coils(_of(shape), n), transform(shape, axes)], [S, S.H])
+        first = [Coils(_of(shape), n), transform(shape, (-3, -2))]
+        return _around(first, [_layout._Lines(_of((*n[:2], 1), real), shape)])
     if case == "regular":  # large EPI, by bench_epi.py: whole transforms or short
         shape = (c, *n)
         S = Sampling(lattice(n, *r["every"], r["pf"])[..., None].float(), shape)

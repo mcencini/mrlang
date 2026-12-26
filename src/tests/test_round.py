@@ -32,7 +32,7 @@ def said(capsys, was=None, **now):
     [
         ({"ms": 10.5}, "slower"),
         ({"peak_mib": 110.0}, "larger  a: peak"),
-        ({"card_mib": 1000}, "larger  a: card"),
+        ({"card_mib": 1300}, "larger  a: card"),
         ({"error": 2e-3}, "less accurate"),
         ({"error": float("nan")}, "less accurate"),
         ({"failed": "exit 1"}, "FAILED"),
@@ -50,6 +50,7 @@ def test_worse_is_said(capsys, now, word):
         {"ms": 11.0, "spread": 0.06},  # the processes were as far apart
         {"ms": 11.0, "again": [10.6, 10.7], "again_spread": 0.0},  # as was the old code
         {"peak_mib": 102.0},
+        {"card_mib": 1170},
         {"error": 1e-3 + 1e-7},
     ],
 )
@@ -65,6 +66,22 @@ def test_a_lost_case_is_worse(capsys):
 def test_another_image_is_said(capsys):
     code, text = said(capsys, sketch=[3.0, 4.1])
     assert code == 0 and "differs by 2.0e-02" in text
+
+
+def test_a_result_without_reference_is_held_to_the_last(capsys):
+    none = {"error": None}
+    code, text = said(capsys, none, **none, sketch=[3.0, 4.01])
+    assert code == 0 and "Nothing got worse" in text
+    for sketch in ([3.0, 4.1], [3.0, float("nan")]):
+        code, text = said(capsys, none, **none, sketch=sketch)
+        assert code == 1 and "another result  a: the result differs" in text
+
+
+@pytest.mark.parametrize("error, sketch", [(1.0, [3.0, 4.0]), (None, [30.0, 4.0])])
+def test_a_wrong_result_is_never_better(capsys, error, sketch):
+    now = {"error": error, "sketch": sketch, "ms": 1.0, "peak_mib": 10.0}
+    code, text = said(capsys, {"error": error and 1e-3}, **now)
+    assert code == 1 and "Better" not in text
 
 
 def test_sketches_are_as_far_apart_as_images():

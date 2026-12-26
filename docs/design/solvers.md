@@ -763,6 +763,29 @@ The matrices of 7 and 8 images are more than a thread's 255 registers, so a part
 spills: 1360 and 2096 bytes. Writing the shrinkage matrix down entry by entry, without
 keeping it, made that worse (1624 and 2520) and is not used.
 
+The sums over blocks took half of that time, in passes of their own along y and z. Since then
+they are made in the passes beside them, with a stretch of each column in shared memory:
+Gram matrices with their sums along y; sums along z, shrinkage and the sums after it;
+sums along y with the product into the image. On the A40, blocks of 8 unless said, ms a step,
+the largest difference 1.5e-7:
+
+| | passes of their own | joined | MiB |
+|---|---|---|---|
+| 2 images, 256^3 | 10.8 | 5.6 | 42 |
+| 3 images, 192^3 | 9.6 | 5.9 | 50 |
+| rank 4, 256^3, blocks of 5 | 37.6 | 18.5 | 88 |
+| rank 4, 256^3 | 37.8 | 21.7 | 154 |
+| 5 images, 192^3 | 26.5 | 18.1 | 133 |
+| 6 images, 192^3 | 38.0 | 32.9 | 189 |
+| 8 images, 192^3 | 94.6 | 93.6 | 331 |
+
+Two faults made the first tries slower than before (61 ms at rank 4), both of too few threads
+under way beside so much shared memory. A thread that waits for one number after the other
+waits a microsecond each: now it asks for a whole row at once. And with a thread a column three
+groups of 32 filled a processor, whose arithmetic then stood idle in the eigenvalue
+problems: now 8 or 16 threads share the sums of a column and solve a plane each. Matrices of 8
+images do not fit shared memory that way and keep the separate passes along y.
+
 With more joint entries than voxels in a block, or on a card with matrices beyond
 its shared memory, one grid follows another as before.
 
@@ -1097,6 +1120,27 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
+
+### What a system couples within a voxel
+
+`mr.Voxelwise` solves the steps with a prior by ADMM, preconditioned by a small matrix per
+voxel. Its matrices, their factors and their inverses are passes over the voxels
+(`runtime/series.h`, `Within`), and the inverse is a compiled step of the linear solve. 60
+images of 128^3, three maps, 4 threads, against the same in PyTorch before, which made an
+image for every map and image of the series:
+
+| | PyTorch | compiled |
+| --- | --- | --- |
+| the matrices and their factors, once a Newton step | 2.8 s, 212 MiB | 1.0 to 1.3 s, 83 MiB |
+| the preconditioner, once a product | 53 ms | 20 ms |
+
+What is preconditioned is the same to 4e-6.
+
+The loop over these Newton steps is still a few lines of Python (`IRGNMBlock._split`),
+unlike that with `fista`. ADMM and its linear solves run in C++. Around them are the
+model's derivative, which comes from PyTorch either way, two operators put together, and
+four passes over the unknowns. In C++ the loop would call back for the first two, and ADMM's
+arrays would have to be given back while the derivative is made, or the peak would rise.
 
 ### Shorter steps
 

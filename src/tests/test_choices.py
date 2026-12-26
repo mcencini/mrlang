@@ -1,6 +1,7 @@
 """The choice between ways to run an operator: counted, measured, remembered."""
 
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -483,6 +484,25 @@ def test_slices_in_the_cards_cache_as_timed():
         counted = _counts.counted(op)
         took = {w: counted.on_card(_counts.way(op, w), numbers) for w in ways}
         assert min(took, key=took.get) == "lines"
+
+
+def test_readouts_turned_in_front_of_their_planes_are_counted():
+    """runtime/cuda/lines/columns.cuh, `columned_ahead`: image and maps are read and
+    written once more each, and no coil's volume is moved at all."""
+    coils, n = 8, (256, 256, 256)
+    for storage, item in ((None, 8), (torch.bfloat16, 4)):
+        C = Coils(_choices._spread((coils, *n), torch.complex64, "cpu"), n, storage)
+        F = FFT(C.oshape, axes=(1, 2), centred=False)
+        w = _choices._spread((*n[:2], 1), torch.float32, "cpu")
+        op = _Compose([C.H, F.H, _layout._Lines(w, C.oshape), F, C])
+        assert len(_counts.lines(op)) == 3
+        turns, planes = _counts.lines(op, 84)
+        points, maps = math.prod(n), item * coils * math.prod(n)
+        assert planes.meanwhile and not turns.work
+        assert turns.moved == 4 * 8 * points + 2 * maps
+        assert 0 <= planes.moved - (2 * 8 * points + maps) < 2**20
+        # Too few slices for that many processors: the passes.
+        assert len(_counts.lines(op, 50000)) == 3
 
 
 def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):

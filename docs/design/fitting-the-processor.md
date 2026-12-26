@@ -99,6 +99,9 @@ two times 3, 5, 7 or two of these, has no such stage and needs 64 registers with
 nothing kept in the card's memory; `Heavy` takes the other lengths. The library
 doubles (56 to 108 MB, 8 packed with xz).
 
+A third, `Wide`, takes lengths with a factor of 11 or 13 (176, 208, 220, 416), at 64
+registers too, with some 20 trips to the stack. Six units are 9 % larger packed for it.
+
 Two other ways were timed on the A40 (ms, by the rule, the same peak within 20 MiB):
 
 | case | one kernel, 64 registers | two kinds | straight into registers | cuFFTDx |
@@ -150,10 +153,10 @@ Two blocks that meet at a counter wait 0.8 to 1.05 us each time.
   the first is loaded. ARM has one level, which includes NEON.
 - **Cards:** our own kernels are PTX for sm_60, compiled by the driver for the
   card it finds: any from Pascal on, those not made yet among them. Kernels with
-  cuFFTDx inside (`lines_fast_cuda.so`, `paired_cuda.so`) are machine code for the
-  architectures they were built for, and say which (`mrlang_lines_archs`,
-  `mrlang_cuda_paired_archs`). Such code runs on later members of its generation
-  only. `_runtime.runs_on_card` asks before either library is considered, and
+  cuFFTDx inside (`lines_fast_cuda.so`) are machine code for the
+  architectures they were built for, and say which (`mrlang_lines_archs`).
+  Such code runs on later members of its generation
+  only. `_runtime.runs_on_card` asks before the library is considered, and
   other cards take the generated kernels. Before, a normal operator of
   192^3 ended in an error on an A100 or an H100.
 

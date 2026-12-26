@@ -34,7 +34,7 @@ import torch
 from torch.autograd import forward_ad as fwAD
 
 from . import _call, _native, _places, _stream
-from ._autograd import Once, live, recorded
+from ._autograd import Once, live, recorded, unseen
 from ._field import Strained
 from ._infimal import Pair, _Symbol
 from ._linop import (
@@ -301,7 +301,9 @@ class Plain:
         # its size is learned and the network does not depend on it.
         near = None if near is None else near.detach()
         with _native.starting(prior, near):
-            return prox(v if recorded(v) else v.clone(), step)
+            reads = getattr(prior, "_only_reads", None)
+            whole = recorded(v) or reads is not None and reads()
+            return prox(v if whole else v.clone(), step)
 
     def split(self, prior, v, step, near=None):
         """The proximal step, and ``v`` less its result."""
@@ -539,7 +541,8 @@ class Native:
         what the prior does."""
         w = self.materialize(v)
         near = None if near is None else self.materialize(near)
-        z = Plain.prox(self, prior, w, step, near)
+        with unseen(self.inner):
+            z = Plain.prox(self, prior, w, step, near)
         return z, self.sum((1.0, w), (-1.0, z)) if dual else None
 
     def _stepped(self, prior, shape) -> int | None:
@@ -574,7 +577,8 @@ class Native:
             start = self._early(start)
             return Plain(self._normal).resume(b, terms, rho, linear, start, e)
         if isinstance(e, torch.Tensor) and e.requires_grad:
-            e = e.detach()
+            # The same tensor where this step has its memory: ``alone`` counts others.
+            e = e.detach_() if id(e) in self.spent and not e._is_view() else e.detach()
         at = self._in(b)
         x = self.solve(self.sum((1.0, e), *terms), rho, linear, start)
         left = self._made(self.step.resume(self._in(e), at), b.shape)
