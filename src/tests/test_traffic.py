@@ -9,6 +9,8 @@ import pytest
 import torch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+if not (ROOT / "bench" / "traffic.py").exists():
+    pytest.skip("the benchmarks are in the repository only", allow_module_level=True)
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "tools")]
 OPT = ROOT / "build" / "compiler" / "mrlang-opt"
 
