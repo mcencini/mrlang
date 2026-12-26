@@ -385,8 +385,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.platforms.outputs.all) }}
-    runs-on: ${{ matrix.runner }}
+        platform: ${{ fromJSON(needs.platforms.outputs.all) }}
+        part: [0, 1, 2, 3]
+    name: test ${{ matrix.platform.target }} (${{ matrix.part }})
+    runs-on: ${{ matrix.platform.runner }}
     defaults:
       run:
         shell: bash
@@ -403,7 +405,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: wheel-${{ matrix.target }}
+          name: wheel-${{ matrix.platform.target }}
           path: dist
       - name: Install torch (CPU) and the wheel
         run: |
@@ -424,7 +426,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/repo/src"
           cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
           cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
-          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider .
+          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider \
+            $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
 
   # The same wheel in a bare container: no compiler, no system OpenMP.
   test-bare:
