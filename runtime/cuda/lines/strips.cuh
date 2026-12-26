@@ -368,7 +368,9 @@ MRLANG_DEVICE void strung_block(const Made& made, const Piece& p, size_t ny, cpl
 
 #ifdef __CUDACC__
 
-__global__ void strung_kernel(Made made, Piece p, size_t ny, cplx* half)
+/* A template, as the parts of a unit all have it. */
+template <class M>
+__global__ void strung_kernel(M made, Piece p, size_t ny, cplx* half)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	strung_block(made, p, ny, half, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
