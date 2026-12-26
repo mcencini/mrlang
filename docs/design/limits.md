@@ -29,7 +29,7 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | `A.N`, radial, rank 4, 192^3, 4 coils | 23.2 | 54.1 | 66.1 | 2.8 | 1.22 | 216 + 1080 | 648 |
 | `A.N`, iGROG, rank 4, 256^3, 6 coils as kernels of 24 | 33.5 | | 84.4 | 2.5 | | 525 + 453 | |
 | `A.N`, EPI 32 x 432 x 496, 4 x 2, 12 coils | 1.8 | 3.9 | 3.9 | 2.1 | 1.01 | 52 + 4 | 52 |
-| `A.N`, cine, 20 x 384^2, 8 coils | 0.4 | | 2.3 | 6.0 | | 22 + 12 | |
+| `A.N`, cine, 20 x 384^2, 8 coils | 0.15 | | 2.3 | 15 | | 22 + 12 | |
 | `A.N`, wave, 64 x 256^2, 8 coils | 7.2 | | 22.2 | 3.1 | | 32 + 0 | |
 | Ramps of an EPI, 32 x 432 x 496, 12 coils | 0.3 | | 3.2 | 9.7 | | 83 + 10 | |
 | CG iteration, Cartesian lines, 256^3, 8 coils | 5.6 | 5.8 | 15.2 | 2.7 | 2.6 | 320 + 128 | 128 |
@@ -90,7 +90,9 @@ Two cases can only be estimated:
 1. **Cartesian lines: 2 to 4 times**, 5 to 6 before. A plane of each coil stays in the cache now
    (`planes-in-cache.md`), and its maps are read once: 256 slices of 256^2 with 8 coils take 9.5 ms, where
    passes take 19.2. With the readout last in memory the same product takes 16.5, as maps and image
-   are turned on the way. That, and frames too few to fill the card (cine), is what is left.
+   are turned on the way. That is what is left. Cine
+   takes 0.78 ms and not 2.3 with the transform along the readout, which cancels, left out (pull
+   request 145, after the round in the table).
 2. **Stacks with a matrix across coefficients: 5 times.** Their planes, zero-filled and four at a time, are
    too large for the card to hold enough blocks, so they still go by passes, at 55 % of the
    memory's speed.

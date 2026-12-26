@@ -236,7 +236,8 @@ def by_bytes() -> dict[str, float]:
     the ramps by hand from the bytes they need."""
     of, frames, plane = cost_cases._of, 20, (384, 384)
     image, shape = (frames, *plane), (8, frames, *plane)
-    first = [Coils(of((8, *plane)), image), FFT(shape, axes=(2, 3))]
+    # The pattern is alike along the readout, where the transforms cancel.
+    first = [Coils(of((8, *plane)), image), FFT(shape, axes=(2,))]
     lines = Diagonal(of((frames, plane[0], 1), torch.float32), shape)
     cine = Case("", cost_cases._around(first, [lines]), 0, 0, None, "")
 
