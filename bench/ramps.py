@@ -7,7 +7,8 @@ Each way in a process of its own: *grid*, the same samples on the grid; *lists*,
 ramps' matrix between lists of the acquired lines (``_lattice._between_lists``);
 *kernel*, their convolution within the one line kernel (``_lattice._convolved``).
 ``MiB``: the peak beside the arrays that were there.  ``error``: of a product, against
-the encoding and its adjoint one after the other; ``norm``: of the solution.
+the encoding and its adjoint one after the other; ``norm``, ``residual``: of the
+solution.
 ``taken``: whether that kernel ran.
 """
 
@@ -51,6 +52,7 @@ def run(case, way, coils, device, repeats):
         want = E.H(E(b))
         row["A.N error"] = float(f"{float((N(b) - want).norm() / want.norm()):.1e}")
     row["norm"] = round(float(x.norm()), 4)
+    row["residual"] = float(f"{float((N(x) - b).norm() / b.norm()):.3e}")
     print(json.dumps(row), flush=True)
 
 
