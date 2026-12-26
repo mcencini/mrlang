@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import itertools
+import math
 import struct
 from collections.abc import Sequence
 
@@ -39,6 +40,7 @@ from ._runtime import rewrite_library
 ANSWER, ROOM = 3, 16
 OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
+SERVES, FIXED, ROOMY, TAKEN, COMPLEX = 2, 4, 8, 16, 32  # of a multiplication
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
 GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
@@ -48,8 +50,9 @@ KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
 BANDS, MOVED, EVEN = 16, 1, 2
 PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
+IMAGES = 524288  # of a sum over units: it takes those along the first axis apart
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
-JOINED = 19
+JOINED, TIMES, CARRIED, WEIGHED = 19, 21, 22, 23
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -176,7 +179,15 @@ def _described(
     from ._algebra import Zero, _Scale
 
     names = list(map(_Names(), factors))
-    if not any(a[0] == b[0] for a, b in itertools.pairwise(names)) and not (
+    varies = [_varies(f) for f in factors]
+    # Weights with an operator and its adjoint around them, and other weights at most.
+    around = any(
+        a[0] == b[0] and None not in varies[i + 1 : i + k]
+        for k in range(2, len(names))
+        for i, (a, b) in enumerate(zip(names, names[k:], strict=False))
+    )
+    near = around or any(a[0] == b[0] for a, b in itertools.pairwise(names))
+    if not near and not (
         _linop.SKIP_CONSTANT_AXES
         and len({n[0] for n, f in zip(names, factors, strict=True) if _is_fft(f)})
         < sum(map(_is_fft, factors))
@@ -199,6 +210,13 @@ def _described(
         words = _factor(f, name, closed)
         if words[0] == OPAQUE:
             words[3] |= own.get(name[0], 0)
+        if varies[i] is not None:
+            words[3], words[8] = words[3] | FIXED, varies[i]
+            words[3] |= COMPLEX * as_given(_plain(f)[0]).is_complex()
+            words[3] |= ROOMY * _roomy(f, factors, varies)
+            if 0 < i < len(factors) - 1 and names[i - 1][0] == names[i + 1][0]:
+                if factors[i + 1]._takes(f):
+                    words[3], words[9] = words[3] | TAKEN, names[i + 1][0]
         if words[0] == MULTIPLY and _linop.SKIP_CONSTANT_AXES:
             words[7] = sum(1 << a for a in getattr(_plain(f)[0], "_constant", ()))
         if words[0] == KERNELS:
@@ -209,6 +227,64 @@ def _described(
             words[7] = names[k][0] if on else len(factors) + i
         out += words
     return out
+
+
+def _varies(f: LinearOperator) -> int | None:
+    """A bit for each axis that pointwise weights vary along, where they stay what they
+    are now and may be made one with others; else None."""
+    g, _ = _plain(f)
+    if not isinstance(g, Multiply) or g.ishape != g.oshape or g.pairs or live(g):
+        return None
+    if getattr(g, "_rewritten", False) or getattr(g, "_refilled", False):
+        return None
+    if as_given(g).dtype in (torch.float64, torch.complex128):
+        return None
+    axes = (d for d, n in enumerate(g.oshape) if n > 1 and d not in g._constant)
+    return sum(1 << d for d in axes)
+
+
+def _roomy(f: LinearOperator, factors: Sequence[LinearOperator], varies: list) -> bool:
+    """Whether weights along all axes that ``f`` and those of its shape vary along are
+    small beside an image."""
+    along = 0
+    for g, axes in zip(factors, varies, strict=True):
+        along |= axes if axes is not None and g.oshape == f.oshape else 0
+    size = math.prod(n for d, n in enumerate(f.oshape) if along >> d & 1)
+    return size <= 2 * math.prod(factors[-1].ishape)
+
+
+def _even(w: torch.Tensor) -> torch.Tensor:
+    """``w >= 0`` with one entry along the axes it is alike along but for rounding: the
+    size of a phase is one."""
+    for d, n in enumerate(w.shape):
+        if n > 1:
+            low, high = w.amin(d, keepdim=True), w.amax(d, keepdim=True)
+            w = low if bool((high - low <= 5e-7 * high).all()) else w
+    return w
+
+
+def _times(parts: Sequence[tuple[Multiply, int]]) -> Diagonal:
+    """The product of weights side by side, those at the ends one operator and its
+    adjoint, and so may be the next ones."""
+    shape, parts, out = parts[0][0].oshape, list(parts), None
+
+    def given(g: Multiply) -> torch.Tensor:
+        w = as_given(g)
+        return _once((w if w.is_complex() else w.to(torch.float32)).expand(shape))
+
+    while parts:
+        g, turned = parts.pop(0)
+        w = given(g)
+        if parts and parts[-1][0] is g and parts[-1][1] != turned:
+            parts.pop()
+            if w.is_complex():
+                w = _even(w.real.square() + w.imag.square())
+            else:
+                w = w.square()
+        elif turned and w.is_complex():
+            w = w.conj()
+        out = w if out is None else out * w
+    return Diagonal(out, shape)
 
 
 def _factor(
@@ -240,7 +316,7 @@ def _factor(
         kind, flags = TRANSFORM, CENTERED * g.centered
         rank = sum(1 << axis for axis in g.axes)
     elif isinstance(g, Multiply):
-        kind, flags = MULTIPLY, PAIRS * g.pairs
+        kind, flags = MULTIPLY, PAIRS * g.pairs | SERVES * g._each
         # Maps may still have to be made (CoilKernels): not asked for.
         rank = as_given(g).dim() if into == onto else onto
     elif isinstance(g, Mix):
@@ -252,8 +328,10 @@ def _factor(
     elif getattr(g, "_sets", False):
         state = getattr(g, "state", {})
         kind, flags = UNITS, MAPS * all(g is not c for c in closed)
-        if state.get("matrix"):
-            flags |= MATRIX | FILLED * (g.around is not None)
+        around = getattr(g, "around", None)
+        if state.get("matrix") and not (around and isinstance(around[1], Mix)):
+            flags |= MATRIX | FILLED * (around is not None)
+        flags |= IMAGES * (around is None and getattr(g, "_apart", False))
     elif hasattr(g, "_merged"):
         kind, adjoint, rank = KERNELS, g.adjoint, g.sampled.dim()
         into, onto = (len(shape) for shape in (g.ishape, g.oshape)[:: 1 - 2 * adjoint])
@@ -331,10 +409,17 @@ def rewritten(
                     "along the others the normal has no transform"
                 )
             out.append(transforms[key].H if b & 1 else transforms[key])
+        elif what == TIMES:
+            these = [next(rows) for _ in range(a)]
+            some = [(_plain(factors[k])[0], turned) for _, k, turned in these]
+            out, merged = [*out, _times(some)], True
+        elif what == CARRIED:
+            out, merged = [*out, factors[a + 1]._taken(factors[a])], True
         elif what == NOTHING:
             out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:
-            out.append(_gram(_plain(factors[a])[0], _plain(factors[b])[0]))
+            some = (_plain(factors[k])[0] for k in (a, b))
+            out.append(_gram(*some, once=what == WEIGHED))
     if len(out) == 1 and isinstance(out[0], _Scale) and out[0].value == 1:
         return [Identity(factors[-1].ishape)]
     # What came in may go with its neighbours, as maps with the next kernels.
@@ -603,7 +688,8 @@ def items(factors: Sequence[LinearOperator]) -> int | None:
 def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
     """A normal operator on volumes as one on planes: the axis of the volume the
     planes lie behind one another along, and the coil maps, the transform, the
-    zero-filling or None, and the factors between.  None where it is not one.
+    zero-filling or None, the factors between, and the other axes that need no
+    transform either.  None where it is not one.
     ``alike(f)``: the axes of the weights of ``f`` they are alike along."""
     names, words = _Names(), []
     for f in factors:
@@ -621,5 +707,6 @@ def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
     if room[1] != FLAT:
         return None
     C, F, *rest = (factors[place] for place in room[5::ANSWER])
-    fill = rest.pop(0) if room[3] else None
-    return room[2], C, F, fill, rest
+    fill = rest.pop(0) if room[3] & 1 else None
+    also = tuple(a for a in range(3) if room[3] >> 1 + a & 1)
+    return room[2], C, F, fill, rest, also

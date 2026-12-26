@@ -2387,7 +2387,13 @@ bool pass_each(size_t count, Op op, cudaStream_t)
  * a copy whose address goes nowhere keeps its pointers in registers, so the
  * choices that depend on them alone are made once, before the loop. */
 template <class Op>
-void load_run(const Op op, size_t g, size_t n, cplx* __restrict v)
+auto load_run_of(const Op& op, size_t g, size_t n, cplx* v, int) -> decltype(op.load_many(g, n, v))
+{
+	op.load_many(g, n, v); /* sums over several images, an image at a time */
+}
+
+template <class Op>
+void load_run_of(const Op op, size_t g, size_t n, cplx* __restrict v, long)
 {
 	MRLANG_APART
 	for (size_t c = 0; c < n; c++)
@@ -2395,11 +2401,29 @@ void load_run(const Op op, size_t g, size_t n, cplx* __restrict v)
 }
 
 template <class Op>
-void store_run(const Op op, size_t g, size_t n, const cplx* __restrict v)
+void load_run(const Op& op, size_t g, size_t n, cplx* v)
+{
+	load_run_of(op, g, n, v, 0);
+}
+
+template <class Op>
+auto store_run_of(const Op& op, size_t g, size_t n, const cplx* v, int) -> decltype(op.store_many(g, n, v))
+{
+	op.store_many(g, n, v);
+}
+
+template <class Op>
+void store_run_of(const Op op, size_t g, size_t n, const cplx* __restrict v, long)
 {
 	MRLANG_APART
 	for (size_t c = 0; c < n; c++)
 		op.store(g + c, v[c]);
+}
+
+template <class Op>
+void store_run(const Op& op, size_t g, size_t n, const cplx* v)
+{
+	store_run_of(op, g, n, v, 0);
 }
 
 /* rows x cols (lines `A` and `B` apart) turned over, a few at a time so

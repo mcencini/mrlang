@@ -1033,8 +1033,6 @@ class Apart:
     count, kernels = 1, None
     corner = 0  # not one of the planes that ``_layout.plan`` turns
     pairs = True  # no maps for C++ to copy: ``fill`` brings a part (``_native.py``)
-    #: As the whole volume makes the matrices anew every time.
-    always = True
 
     def __init__(self, own: Lines, shape, series: OfBasis | None = None) -> None:
         self.own, self.shape, self.coils = own, tuple(shape), own.coils
@@ -1045,6 +1043,11 @@ class Apart:
         self.between, self.at_once = own.times, own.at_once
         if self.train is not None:
             self.at_once = min(own.nx, PLACES * _shared(self.train.count))
+
+    def said(self, phased: bool = False) -> tuple:
+        """`Product` of runtime/common/arrange.h: always a few places at a time, as the
+        whole volume makes the matrices anew every time."""
+        return self.order, self.image, self.coils, 1, 0, self.at_once, False, phased
 
     def room(self, places: int, device) -> tuple:
         own = self.own

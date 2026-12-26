@@ -63,8 +63,13 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
     With `rounded` a kernel may round complex weights to 32 bits a number
     where it copies them anyway (runtime/cuda/lines/columns.cuh): 2e-4 of the
     product, for less memory traffic.
+
+    With `each`, the weights may be shorter than the codomain along its second
+    axis: every entry then serves as many neighbours, such as the coil maps of a
+    slice all its coefficients.
   }];
-  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded);
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded,
+                       UnitAttr:$each);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;
@@ -501,17 +506,31 @@ def MRI_NormalOp : MRI_Op<"normal", [Pure]> {
   let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
 }
 
+def MRI_CarriedOp : MRI_Op<"carried", [Pure]> {
+  let summary = "`R^H W R` with pointwise weights `W`, as `R` writes it.";
+  let description = [{
+    Behind a rearrangement they are weights before it; behind samples that are read off
+    a grid, a function on the grid.
+  }];
+  let arguments = (ins MRI_LinopType:$by, MRI_LinopType:$weights);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$weights `by` $by attr-dict `:` type($weights) `,` type($by) `as` type($result)";
+}
+
 def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
   let summary = "A normal operator on volumes as one on planes, one a place.";
   let description = [{
     `C^H Z^H F^H W F Z C`, where `W` (the product of `weights`) is alike along
     `axis` of the volume: the transform along it cancels, and every place along
     it is a problem of its own.  `F` is left with the other two axes, and the
-    axes of the image are free to lie in another order.
+    axes of the image are free to lie in another order.  `also`: the other axes it
+    is alike along, whose transforms cancel as well: with two in all, a volume
+    undersampled along one phase encode only, one transform is left.
   }];
   let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
                        Optional<MRI_LinopType>:$fill,
-                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis);
+                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis,
+                       OptionalAttr<DenseI64ArrayAttr>:$also);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = [{
     $maps `,` $transform (`fill` $fill^)? `weights` $weights `along` $axis
@@ -546,14 +565,26 @@ def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {
   let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
 }
 
+def MRI_TimesOp : MRI_Op<"times", [Pure]> {
+  let summary = "Weights made once: the product of weights that stand side by side.";
+  let description = [{
+    Each as it is, or its conjugate where `adjoint` says so.
+  }];
+  let arguments = (ins Variadic<AnyRankedTensor>:$weights, DenseBoolArrayAttr:$adjoint);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
+}
+
 def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let summary = "Weights made once: B^H |m|^2 B at every sample.";
   let description = [{
     The weights of a packed `mri.mix`: `sum_t conj(B[t, a]) |m[t, i..]|^2
     B[t, b]` for `a <= b`, bartorch's `upper_triag` for a basis `B` of
-    (frames, coefficients) under a sampling mask `m` of (frames, samples).
+    (frames, coefficients) under a sampling mask `m` of (frames, samples).  With
+    `once` real weights `m` stand there themselves, not their squares.
   }];
-  let arguments = (ins AnyRankedTensor:$mask, AnyRankedTensor:$basis);
+  let arguments = (ins AnyRankedTensor:$mask, AnyRankedTensor:$basis,
+                       UnitAttr:$once);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
 }
@@ -612,10 +643,13 @@ def MRI_UnitsOp : MRI_Op<"units", [Pure]> {
     function of one is on a card at a time.  What is on both sides of the sum
     may go into every term.  `maps` says that coil maps may, `matrix` that a
     matrix for every voxel may as well once maps are inside (`filled`): facts
-    about the kernels there are.
+    about the kernels there are.  `apart` says that the terms take the images
+    along the first axis one by one: coil images, which such a matrix may make
+    of several sets of maps in place of `maps`.
   }];
   let arguments = (ins MRI_LinopType:$body, DenseI64ArrayAttr:$parity,
-                       UnitAttr:$maps, UnitAttr:$matrix, UnitAttr:$filled);
+                       UnitAttr:$maps, UnitAttr:$matrix, UnitAttr:$filled,
+                       UnitAttr:$apart);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$body attr-dict `:` type($body)  `as` type($result)";
 }

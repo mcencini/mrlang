@@ -65,6 +65,11 @@
 // pattern at this place, and whether they are one number.  A transform that was
 // made has its axes in the bits above the one for the adjoint.
 // 16: the normal operator of the factor at this place, as it has one of its own.
+// 21: weights that are the product of so many, whose places follow, each with whether its
+// conjugate is meant.
+// 22: the weights at this place between the operator after them and its adjoint, as that
+// operator writes them.
+// 23: as 3, with real weights in place of the mask and its adjoint.
 // Asked for planes (32): 17, the axis of the volume that goes to the front and
 // whether there is a zero-filling; then the places of the coil maps, the
 // transform, the zero-filling and each factor between.
@@ -118,6 +123,13 @@ enum Asked : int64_t {
 };
 enum Flag : int64_t {
   Pairs = 1,      // Multiply
+  Serves = 2,     // Multiply
+  Fixed = 4,      // Multiply: may be made one with others; the axes it varies along
+                  // are bits in the place of a number's real part
+  Roomy = 8,      // Multiply: and may vary along the axes of all of them
+  Taken = 16,     // Multiply: the operator after it, whose name is in the place of a
+                  // number's imaginary part, can take it from between its adjoint
+  Complex = 32,   // Multiply: Fixed, and not real
   Packed = 2,     // Mix
   Isometry = 4,   // Opaque: A^H A is the identity
   Coisometry = 8, // Opaque: A A^H is
@@ -136,6 +148,7 @@ enum Flag : int64_t {
   Conormed = 65536, // Opaque: A A^H has
   AlongAxes = 131072, // Opaque: works along the axes it names alone
   Summable = 262144,  // Opaque: real weights of the form `axis` that may be added up
+  Images = 524288,    // Units: take the images along the first axis one by one
   Shifted = 1,      // Regular: as in the dialect
   Together = 2,
   OtherVaries = 4,
@@ -165,6 +178,9 @@ enum Made : int64_t {
   Separate = 18,
   Joined = 19,
   Run = 20,
+  Times = 21,
+  Carried = 22,
+  Weighed = 23,
 };
 
 struct Rewriter {
@@ -240,7 +256,11 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     return say(Given, place(merged.getTransform()), 0);
   }
   if (auto flat = dyn_cast<FlatOp>(plain)) {
-    say(Flat, flat.getAxis(), bool(flat.getFill()));
+    int64_t also = 0; // a bit for each axis, above the one for the filling
+    if (auto axes = flat.getAlso())
+      for (int64_t axis : *axes)
+        also |= 1 << axis;
+    say(Flat, flat.getAxis(), also << 1 | bool(flat.getFill()));
     for (Value part : flat->getOperands())
       say(Given, placeOf(part.getDefiningOp()->getLoc()), 0);
     return;
@@ -249,6 +269,10 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     return say(Separate, items.getAxis(), 0);
   if (isa<NormalOp>(plain))
     return say(Own, placeOf(plain->getLoc()), 0);
+  if (auto carried = dyn_cast<CarriedOp>(plain)) {
+    // The operator stands beside its weights, on their right.
+    return say(Carried, placeOf(carried.getLoc()), 0);
+  }
   if (isa<ZeroOp>(plain))
     return say(Nothing, 0, 0);
   if (auto sum = dyn_cast<SumOp>(plain)) {
@@ -321,13 +345,19 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   } else if (auto m = dyn_cast<MultiplyOp>(plain)) {
     if (auto energy = m.getWeights().getDefiningOp<EnergyOp>())
       return say(Energy, from(energy.getWeights()), 0);
+    if (auto times = m.getWeights().getDefiningOp<TimesOp>()) {
+      say(Times, times.getWeights().size(), 0);
+      for (auto [w, turned] : llvm::zip_equal(times.getWeights(), times.getAdjoint()))
+        say(Given, from(w), turned);
+      return;
+    }
     if (m.getWeights().getDefiningOp<TransferOp>())
       return say(Weights, 0, 0);
     if (auto held = m.getWeights().getDefiningOp<HeldOp>())
       return say(Held, placeOf(m.getLoc()), held.getOne());
   } else if (auto m = dyn_cast<MixOp>(plain)) {
     if (auto gram = m.getWeights().getDefiningOp<GramOp>())
-      return say(Gram, from(gram.getMask()), from(gram.getBasis()));
+      return say(gram.getOnce() ? Weighed : Gram, from(gram.getMask()), from(gram.getBasis()));
     if (m.getWeights().getDefiningOp<TransferOp>())
       return say(Weights, 1, 0);
   }
@@ -437,7 +467,9 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     auto weight = [&]() {
       Value &w = named[name];
       if (!w)
-        w = weights.addArgument(tensor(in[6], real32, ones), loc);
+        w = weights.addArgument(
+            tensor(in[6], kind == Multiply && (flags & Complex) ? complex64 : real32, ones),
+            loc);
       return w;
     };
     auto flag = [&](int64_t which) {
@@ -446,7 +478,13 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     Value f;
     switch (kind) {
     case Multiply:
-      f = b.create<MultiplyOp>(loc, type, weight(), flag(Pairs));
+      f = b.create<MultiplyOp>(loc, type, weight(), flag(Pairs), UnitAttr(), flag(Serves));
+      if (flags & Fixed)
+        f.getDefiningOp()->setAttr("varies", b.getI64IntegerAttr(in[8]));
+      if (flags & Roomy)
+        f.getDefiningOp()->setAttr("roomy", b.getUnitAttr());
+      if (flags & Taken)
+        f.getDefiningOp()->setAttr("carried", b.getI64IntegerAttr(in[9]));
       break;
     case Mix:
       f = b.create<MixOp>(loc, type, weight(), Value(),
@@ -502,7 +540,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                                         false, false, DenseI64ArrayAttr());
       f = b.create<UnitsOp>(loc, type, body, ArrayRef<int64_t>(),
                             bool(flags & Maps), bool(flags & Matrix),
-                            bool(flags & Filled));
+                            bool(flags & Filled), bool(flags & Images));
       break;
     }
     case Real: {

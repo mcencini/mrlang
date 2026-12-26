@@ -1533,6 +1533,6 @@ def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch
     }[kind]
     with torch.no_grad():
         got = solve()
-        monkeypatch.setattr(mr.Denoiser, "_stacks", lambda *_: False)
+        monkeypatch.setattr(mr.Denoiser, "_looks", lambda _, rank: range(rank))
         denoiser._generator.manual_seed(4)
         assert rel(got, solve()) < 3e-4

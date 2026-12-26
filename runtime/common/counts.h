@@ -477,6 +477,8 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
     if (f.kind == Kind::Matrix)
       count = std::max(count, f.in.at(f.axis()));
   const int64_t items = entries(image) / (n0 * n1 * count);
+  if (items < 1) // the matrix runs over something that is not in the image, as segments are
+    return {};
   const int64_t coils = entries(wide) / (P0 * P1 * count * items);
   if (items * coils < 2)
     return {};

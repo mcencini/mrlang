@@ -59,6 +59,46 @@ def test_a_mask_and_a_basis_are_one_matrix_in_a_normal_operator_alone(normal):
     assert ("packed = true" in out) == normal
 
 
+@pytest.mark.parametrize(
+    "masks, one",
+    [
+        ((3, 3), True),
+        ((3, 1), True),
+        ((1, 3), True),
+        ((1, 2), False),
+        ((3, None), False),
+    ],
+)
+def test_weights_around_weights_are_one(masks, one):
+    """Where the axes the product varies along are those of one of them, and both stay
+    what they are."""
+    pattern, middle = (f" {{varies = {v} : i64}}" if v else "" for v in masks)
+    out = simplified(
+        f"""  %s = mri.multiply %w{pattern} : tensor<?x?xf32> as !image
+  %d = mri.multiply %k{middle} : tensor<?x?xf32> as !image
+  %h = mri.adjoint %s : !image
+  %a = mri.compose %h, %d, %s : !image, !image, !image
+{END}""",
+        ", %w: tensor<?x?xf32>, %k: tensor<?x?xf32>",
+    )
+    assert out.count("mri.multiply") == (1 if one else 2)
+    assert ("adjoint = array<i1: true, false, false>" in out) == one
+
+
+def test_weights_beside_their_adjoint_behind_a_rearrangement_go_through_it():
+    def carried(name):
+        body = f"""  %r = mri.opaque 7 {{isometry, coisometry}} as !image
+  %d = mri.multiply %k {{varies = 1 : i64, carried = {name} : i64}} :
+    tensor<?x?xf32> as !image
+  %g = mri.adjoint %r : !image
+  %a = mri.compose %g, %d, %r : !image, !image, !image
+{END}"""
+        return simplified(body, ", %k: tensor<?x?xf32>")
+
+    assert "mri.carried" in carried(7) and "mri.opaque" in carried(7)
+    assert "mri.carried" not in carried(8)  # it is another that can take them
+
+
 def test_a_real_number_goes_to_the_front_and_a_complex_one_waits():
     body = """  %i = mri.scale 0.0, 1.0 as !image
   %two = mri.scale 2.0, 0.0 as !image
@@ -123,6 +163,23 @@ def test_a_matrix_goes_into_units_that_have_their_maps(filled):
     of = apply.split("mri.apply ")[1].split(",")[0]
     made = next(line for line in out.splitlines() if line.strip().startswith(of + " ="))
     assert ("mri.units" in made) == bool(filled)
+
+
+@pytest.mark.parametrize("facts", ["maps", "maps, apart"])
+def test_sets_of_maps_go_into_units_that_take_the_coils_apart(facts):
+    out = simplified(
+        f"""  %o = mri.opaque 1 as !image
+  %u = mri.units %o {{parity = array<i64: 0>, {facts}}} : !image as !image
+  %j = mri.mix %w {{axis = 0 : i64}} : {COILS} as !image
+  %h = mri.adjoint %j : !image
+  %a = mri.compose %h, %u, %j : !image, !image, !image
+{END}""",
+        f", %w: {COILS}",
+    )
+    apply = next(line for line in out.splitlines() if "mri.apply" in line)
+    of = apply.split("mri.apply ")[1].split(",")[0]
+    made = next(line for line in out.splitlines() if line.strip().startswith(of + " ="))
+    assert ("mri.units" in made) == ("apart" in facts)
 
 
 PLANE = "tensor<?x?xcomplex<f32>>"
@@ -428,8 +485,12 @@ func.func @f(%x: {VOLUME}, %w: tensor<?x?x?x?xcomplex<f32>>,
 @pytest.mark.parametrize(
     "weights, more, axis",
     [
+        ("1x?x1", {}, "2 {also = array<i64: 0>}"),  # one phase encode undersampled
+        ("?x1x1", {}, "2 {also = array<i64: 1>}"),
+        ("1x1x?", {}, "1 {also = array<i64: 0>}"),
+        ("1x?x1", {"fill": "3"}, "0 :"),  # filled along the readout
         ("?x?x1", {}, 2),  # the readout
-        ("?x?", {}, 0),  # an axis the pattern does not have
+        ("?x?", {}, "0 :"),  # an axis the pattern does not have
         ("1x1x?", {}, 1),
         ("?x?x?", {}, None),
         ("?x?x1", {"axes": "2, 3"}, 2),  # flat images, alike along their readout

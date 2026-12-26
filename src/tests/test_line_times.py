@@ -427,6 +427,20 @@ def test_an_image_of_known_phase_goes_into_the_kernel_of_a_train(monkeypatch):
     assert _layout.plan(N, [], b, torch.device("cpu"), 10) is None
 
 
+def test_a_field_map_given_once_for_all_slices_is_written_out(monkeypatch):
+    """The kernel of an echo train reads the map without its strides."""
+    nz, ny, nx = 4, 60, 16
+    y = torch.arange(ny)
+    taken = (y % 2 == 0) & (y >= 14) & ((torch.arange(nz)[:, None] - y // 2) % 2 == 0)
+    E = mr.Sense(cplx(COILS, nz, ny, nx), mask=taken.float()[:, :, None])
+    f = field(1, ny, nx).expand(nz, ny, nx)
+    monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
+    train = mr.FieldCorrected(E, f, 4e-4 * (y // 2).float()[:, None]).N.own._as_train()
+    assert train is not None
+    _, _, E, _ = train.normal._factors()
+    assert all(t.is_contiguous() for t in E.given)
+
+
 @pytest.mark.parametrize("known", [False, True])
 @pytest.mark.parametrize("nz", [2, 3, 4])
 @pytest.mark.parametrize("kind", ["no blips", "bands", "both", "neither goes on"])

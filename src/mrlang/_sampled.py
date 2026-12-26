@@ -15,8 +15,8 @@ from collections.abc import Sequence
 
 import torch
 
-from ._autograd import constant, recorded
-from ._linop import _DERIVED, Diagonal, LinearOperator, Mix
+from ._autograd import constant, live, recorded
+from ._linop import _DERIVED, Diagonal, LinearOperator, Mix, _once, as_given, bare
 
 
 def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
@@ -369,8 +369,30 @@ class Sampled(LinearOperator):
             return sum(out[1:], start=out[0]) * w
         return (out[0] if B is None else torch.stack(out, nb)).reshape(self.oshape)
 
-    def _energy_at_places(self, device: torch.device, real: bool) -> torch.Tensor:
-        """``sum conj(B[i]) B[j] |w|^2`` over the entries of every place the
+    def _between(self, weights: LinearOperator) -> torch.Tensor | None:
+        """Real weights of the samples that are the same for all coils and along the
+        readout, one for each position."""
+        w = as_given(bare(weights))
+        if self.adjoint or w.is_complex():
+            return None
+        w = _once(w.expand(self.oshape))
+        back = len(self.oshape) - len(self.rest)
+        lead = len(self.batch)
+        if any(n > 1 for n in (*w.shape[:lead], *w.shape[back:])):
+            return None
+        return w.reshape(w.shape[lead:back]).expand(self._entries)
+
+    def _takes(self, weights: LinearOperator) -> bool:
+        return not live(self) and self._between(weights) is not None
+
+    def _taken(self, weights: LinearOperator) -> LinearOperator:
+        return self._normal(self._between(weights))
+
+    def _energy_at_places(
+        self, device: torch.device, real: bool, between: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """``sum conj(B[i]) B[j] |w|^2``, times what is ``between``, over the
+        entries of every place the
         table reaches, ``(pairs, reached)``, the pairs i <= j in the order of
         :func:`_linop.pack_upper`.  It is the scatter of the weights
         themselves, with the products of the basis for a basis, on a grid of
@@ -383,6 +405,7 @@ class Sampled(LinearOperator):
         if w is None:
             w = torch.ones(count, dtype=torch.complex64, device=device)
         w = w.reshape(-1)
+        x = w if between is None else w * between.to(device).reshape(-1)
         near = torch.arange(U, dtype=place.dtype, device=device)
         slim = None
         if device.type == "cpu" or lib is None:  # an entry's place among them
@@ -404,19 +427,31 @@ class Sampled(LinearOperator):
             if lib is not None:
                 _launch(
                     lib,
-                    *(w, out, slim, w, G, near, start, entries),
+                    *(x, out, slim, w, G, near, start, entries),
                     **{"coils": 1, "places": U, "readout": 1, "adjoint": 1},
                 )
             else:
                 kept, frame = slim >= 0, count // len(G)
-                energy = (w * w.conj()).reshape(len(G), frame)
+                energy = (x * w.conj()).reshape(len(G), frame)
                 for k, line in enumerate(out):
                     each = (energy * G[:, k, None].conj()).reshape(-1)
                     line.zero_().index_add_(0, slim[kept].long(), each[kept])
             K[first : first + some] = out.real if real else out
         return K
 
-    def _normal(self) -> LinearOperator:
+    def _on_encodes(self) -> torch.Tensor:
+        """The packed matrix of the normal over ``(entries, *phase encodes)``."""
+        from ._nufft import _basis_is_real
+
+        real = self.basis is None or _basis_is_real(self.basis)
+        K = self._energy_at_places(self._made, real)
+        encodes = self.spatial[: self.d]
+        whole = K.new_zeros((K.shape[0], math.prod(encodes)))
+        return whole.index_copy_(1, self._table[1].to(K.device).long(), K).reshape(
+            -1, *encodes
+        )
+
+    def _normal(self, between: torch.Tensor | None = None) -> LinearOperator:
         """The function of the grid this reading has as its normal: bartorch's
         ``grid_kernel`` summed from the samples, kept as ``grid_compress``
         keeps it (the upper triangle, and real where the basis is)."""
@@ -429,7 +464,7 @@ class Sampled(LinearOperator):
         device = self._made
         reached = self._table[1].to(device)
         real = self.basis is None or _basis_is_real(self.basis)
-        K = self._energy_at_places(device, real)
+        K = self._energy_at_places(device, real, between)
         # Only the places that were sampled hold a matrix, and with whole
         # readouts a place stands for its readout: the matrix is kept there
         # alone and read through a table of places (bartorch keeps the plane

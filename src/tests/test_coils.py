@@ -154,12 +154,6 @@ def test_sense_keeps_its_maps_as_kernels_when_asked(case):
         assert "kernels=24" not in A.N.plan("cpu")
 
 
-def test_sense_says_where_kernels_do_not_go():
-    maps = torch.ones(2, 3, 8, 8, dtype=torch.complex64)
-    with pytest.raises(ValueError, match="one set of maps"):
-        mr.Sense(maps, mask=torch.ones(8, 8), sets=True, kernels=4)
-
-
 def _smooth(coils, size, n, seed=3):
     g = torch.Generator().manual_seed(seed)
     k = torch.randn(coils, *(size,) * len(n), dtype=torch.complex64, generator=g)

@@ -15,10 +15,12 @@ from mrlang._linop import (
     Diagonal,
     Mix,
     Multiply,
+    _Adjoint,
     _coil_energy,
     _Compose,
     _fans_out,
     adjoint_pair,
+    as_given,
 )
 from mrlang._rewrite import FILL, FOURIER, PHASE, convolution
 
@@ -110,6 +112,19 @@ def test_a_normal_operator_is_the_encoding_and_its_adjoint(name):
     assert mr.Sampling not in kinds(A.N) or "basis" not in name
 
 
+def apart(factors):
+    """What they are but for numbers, and weights side by side as one: the rules make
+    those one that the loop left (``WeightsAround``)."""
+    some = [
+        Diagonal if isinstance(getattr(f, "op", f), Diagonal) else type(f)
+        for f in factors
+        if type(f) is not _Scale
+    ]
+    return [
+        k for i, k in enumerate(some) if k is not Diagonal or some[i - 1 : i] != [k]
+    ]
+
+
 def test_random_products_are_as_the_loop_made_them():
     rng = random.Random(0)
     F, G = FFT(N, (0, 1)), FFT(N, 1)
@@ -127,8 +142,7 @@ def test_random_products_are_as_the_loop_made_them():
         factors = [f for some in factors for f in some]
         new, x = _Compose(factors), cplx(*N)
         # 5 i against 5 and i: which it is depends on what cancels first.
-        found = [k for k in kinds(new) if k is not _Scale]
-        assert found == [type(f) for f in simplified(factors) if type(f) is not _Scale]
+        assert apart(new._factors()) == apart(simplified(factors))
         want = x
         for f in reversed(factors):
             want = f(want)
@@ -256,6 +270,115 @@ def test_segments_share_one_coil_loop_in_a_product_nobody_named():
     x = rnd(*n, seed=9)
     assert torch.allclose(one(x), chains(x), atol=1e-5)
     assert torch.allclose(one.N(x), chains.N(x), atol=1e-4)
+
+
+@pytest.mark.parametrize("ends", ["mask", "phase"])
+@pytest.mark.parametrize("middle", ["real", "alike", "complex", "normal"])
+def test_weights_around_weights_are_one(ends, middle):
+    """``A.H @ W @ A``: what the samples are weighted with goes into the pattern."""
+    maps, mask = cplx(3, *N), (torch.rand(N[0], 1) < 0.5).float()
+    A = mr.Sense(maps, mask=mask) if ends == "mask" else None
+    if ends == "phase":
+        C = Coils(maps, N)
+        F = FFT(C.oshape, axes=(1, 2), centred=False)
+        A = Diagonal(cplx(*N), F.oshape) @ F @ C
+    w = {"real": torch.rand(N), "alike": torch.rand(N[0], 1)}.get(middle, cplx(*N))
+    D = Diagonal(w, A.oshape)
+    op = A.H @ D.H @ D @ A if middle == "normal" else A.H @ D @ A
+    fused = [f for f in op._factors() if type(f) is Diagonal]
+    assert len(op._factors()) == 5 and len(fused) == 1
+    assert as_given(fused[0]).is_complex() == (middle == "complex")
+    x = cplx(*N)
+    y = A(x)
+    y = D.H(D(y)) if middle == "normal" else D(y)
+    assert rel(op(x), A.H(y)) < 1e-6
+    assert rel(op.H(x), A.H(D.H(D(A(x))) if middle == "normal" else D.H(A(x)))) < 1e-6
+
+
+def test_weights_stay_apart_where_one_changes_or_all_would_be_larger():
+    A = mr.Sense(cplx(3, *N), mask=(torch.rand(N[0], 1) < 0.5).float())
+    across = Diagonal(torch.rand(1, N[1]), A.oshape)
+    assert len((A.H @ across @ A)._factors()) == 5
+    # Nine frames of three coefficients: more than two images of it.
+    B = Mix(torch.randn(9, 1), (3, 1, *N), axis=1)
+    S = Diagonal((torch.rand(9, N[0], 1) < 0.5).float(), B.oshape)
+    E = S @ B
+    D = Diagonal(torch.rand(1, 1, N[1]), B.oshape)
+    x = cplx(*E.ishape)
+    small = E.H @ D @ E @ FFT(E.ishape, (2, 3)) @ Coils(cplx(3, 1, *N), (1, *N))
+    assert len(small._factors()) == 7
+    assert rel((E.H @ D @ E)(x), E.H(D(E(x)))) < 1e-6
+    w = torch.rand(N).requires_grad_()
+    learned = Diagonal(w, A.oshape)
+    assert len((A.H @ learned @ A)._factors()) == 7
+    x = cplx(*N)
+    (A.H @ learned @ A)(x).abs().sum().backward()
+    assert w.grad.norm() > 0
+
+
+def test_a_phase_on_the_samples_leaves_the_normal_as_it_was():
+    A = mr.Sense(cplx(3, *N), mask=(torch.rand(N[0], 1) < 0.5).float())
+    turn = Diagonal(torch.exp(1j * torch.rand(1, N[1])), A.oshape)
+    E, x = turn @ A, cplx(*N)
+    # |phase| is one but for rounding: no transform along the readout comes back.
+    D = next(f for f in E.N._factors() if isinstance(f, Diagonal))
+    assert len(E.N._factors()) == 5
+    assert not D.weights.is_complex() and D._constant == (0, 2)
+    assert rel(E.N(x), A.N(x)) < 1e-6
+    # A complex weight between two others is real only beside its adjoint.
+    D = Diagonal(cplx(*N), A.oshape)
+    for product, middle in ((A.H @ D.H @ D @ A, D.H @ D), (A.H @ D @ D @ A, D @ D)):
+        assert rel(product(x), A.H(middle(A(x)))) < 1e-6
+
+
+@pytest.mark.parametrize("complex", [False, True])
+def test_weights_go_through_a_rearrangement_and_its_reverse(complex):
+    A = mr.Sense(cplx(3, *N), mask=(torch.rand(N[0], 1) < 0.5).float())
+    to = mr.Permute((3, 1, *N), (1, 2, 0, 3)) @ mr.Reshape((3, 1, *N), (3, *N))
+    w = cplx(1, N[0], 1, N[1]) if complex else torch.rand(1, N[0], 1, N[1])
+    E, x = Diagonal(w, to.oshape) @ to @ A, cplx(*N)
+    assert kinds(E.N) == [_Adjoint, _Adjoint, Diagonal, FFT, Coils]
+    assert rel(E.N(x), E.H(E(x))) < 1e-6
+    # Weights that differ along a part of an axis there stay behind it.
+    flat = mr.Reshape((3, N[0] * N[1]), (3, *N))
+    along = Diagonal(torch.rand(3, 1), flat.oshape)
+    E = along @ flat
+    assert rel(E.N(A(x)), E.H(E(A(x)))) < 1e-6
+    apart = mr.Reshape((3 * N[0], N[1]), (3, *N))
+    E = Diagonal(torch.rand(3 * N[0], 1), apart.oshape) @ apart
+    assert rel(E.N(A(x)), E.H(E(A(x)))) < 1e-6
+
+
+@pytest.mark.parametrize("basis", [False, True])
+def test_weights_of_sampled_places_are_a_function_on_the_grid(basis):
+    where = torch.randint(0, 6, (5, 7, 2) if basis else (7, 2))
+    shape = (3, 2, *N) if basis else (3, *N)
+    S = mr.Sampled(where, shape, ndim=2, basis=cplx(2, 5) if basis else None)
+    y = cplx(*S.oshape)
+    x = cplx(*shape)
+    signed = Diagonal(torch.randn(*S.oshape[1:]), S.oshape)
+    phase = Diagonal(cplx(*S.oshape[1:]), S.oshape)
+    by_coil = Diagonal(cplx(3, *(1,) * (y.dim() - 1)), S.oshape)
+    for middle, one in (
+        (signed, True),
+        (phase.H @ phase, True),
+        (by_coil.H @ by_coil, 0),
+    ):
+        product = S.H @ middle @ S
+        assert (len(product._factors()) == 1) == bool(one)
+        assert rel(product(x), S.H(middle(S(x)))) < 1e-6
+
+
+def test_one_real_weight_and_a_basis_become_one_matrix():
+    B = Mix(cplx(5, 2), (3, 2, *N), axis=1)
+    W, x = Diagonal(torch.randn(5, N[0], 1), B.oshape), cplx(3, 2, *N)
+    F = FFT(x.shape, (2, 3))
+    A = B @ F
+    # Only of a normal operator: there the frames never appear.
+    E = Diagonal(cplx(5, N[0], 1), B.oshape) @ A
+    assert [type(f) for f in E.N._factors() if f._name()[:3] != "FFT"] == [Mix]
+    assert rel(E.N(x), E.H(E(x))) < 1e-6
+    assert rel((A.H @ W @ A)(x), A.H(W(A(x)))) < 1e-6
 
 
 def test_only_terms_that_are_alike_lie_side_by_side():

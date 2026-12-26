@@ -70,6 +70,7 @@ MRLANG_TEAM void analysis(const Team &team, T *x, int n, const Bank &bank, int m
   team.sync();
   team.each(band(n, TAPS, mode), [&](int j) {
     T low{}, high{};
+    MRLANG_EACH
     for (int r = 0; r < TAPS; ++r) {
       const T a = x[2 * j + 1 - r];
       low = low + bank.f[r] * a;
@@ -86,6 +87,7 @@ MRLANG_TEAM void synthesis(const Team &team, const T *low, const T *high, int n,
   const int m = band(n, TAPS, mode);
   auto outside = [&](int i) {
     T sum{};
+    MRLANG_EACH
     for (int r = 0; r < TAPS; ++r) { // r = 2 j + 1 - i
       const int j = (i + r - 1) / 2;
       if ((i + r) % 2 && i + r > 0 && j < m)
@@ -96,6 +98,7 @@ MRLANG_TEAM void synthesis(const Team &team, const T *low, const T *high, int n,
   team.each(n, [&](int i) {
     T sum{};
     const int first = i / 2, odd = 1 - i % 2;
+    MRLANG_EACH
     for (int q = 0; q < TAPS / 2; ++q) {
       const int j = first + q < m ? first + q : first + q - m; // m: periodic
       sum = sum + tap(bank, 2 * q, odd) * low[j] + tap(bank, TAPS + 2 * q, odd) * high[j];

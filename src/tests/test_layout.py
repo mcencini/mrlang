@@ -4,7 +4,7 @@ answer as with the arrays left as they are, whatever the solver and prior."""
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _cost, _layout, _runtime, _stream
+from mrlang import _call, _cost, _layout, _runtime, _stream
 from mrlang._coils import Made
 
 
@@ -62,10 +62,10 @@ def _both(monkeypatch, run):
         return plans[-1]
 
     monkeypatch.setattr(_layout, "plan", seen)
-    monkeypatch.setattr(_cost, "turned", lambda *a: False)
+    monkeypatch.setattr(_layout, "ORDERED", False)
     left = run()
     assert not any(plans)
-    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    monkeypatch.setattr(_layout, "ORDERED", True)
     turned = run()
     assert any(plans)
     return left, turned
@@ -212,6 +212,44 @@ def test_cg_in_another_order_of_the_axes(rank, monkeypatch):
         _close(*_both(monkeypatch, run))
 
 
+@pytest.mark.parametrize("alike", [True, False])
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+def test_shots_with_a_phase_each_in_another_order_of_the_axes(
+    solver, alike, monkeypatch
+):
+    """One copy of the maps that the shots share, or one for each shot."""
+    g, shape = torch.Generator().manual_seed(4), (12, 16, 20)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g) / 4
+    turns = 6 * torch.rand(3, *shape, generator=g)
+    masks = (torch.rand(3, *shape[:2], 1, generator=g) < 0.4).float()
+    A = mr.stack(
+        [
+            mr.Sense(maps if alike else (1 + 0.2 * i) * maps, mask=masks[i])
+            @ mr.Diagonal(torch.polar(torch.ones(shape), turns[i]), shape)
+            for i in range(3)
+        ]
+    )
+    b = A.N(torch.randn(shape, dtype=torch.complex64, generator=g))
+    tv, normal, ways = P.TotalVariation((-3, -2, -1), 0.02), _layout.Several.normal, []
+
+    def seen(self, *args):
+        made = normal(self, *args)
+        ways.append(self._once is not None)
+        return made
+
+    monkeypatch.setattr(_layout.Several, "normal", seen)
+
+    def run():
+        if solver == "fista":
+            return mr.fista(A.N, b, P.Wavelet((-3, -2, -1), 0.02), step=0.1, iters=20)
+        return mr.admm(A.N, b, tv, rho=0.5, iters=20, cg_iters=10)
+
+    with torch.no_grad():
+        _close(*_both(monkeypatch, run))
+        assert ways and set(ways) == {alike}
+        _close(run(), run())  # the operator and its plans serve again
+
+
 @pytest.mark.parametrize("solver", ["fista", "admm", "a field"])
 def test_gradients_in_another_order_of_the_axes(solver, monkeypatch):
     E, b = _problem()
@@ -235,7 +273,7 @@ def test_gradients_in_another_order_of_the_axes(solver, monkeypatch):
 
 def test_a_prior_that_cannot_say_leaves_the_axes_alone(monkeypatch):
     E, b = _problem()
-    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    monkeypatch.setattr(_layout, "ORDERED", True)
     plan = _layout.plan
     assert plan(E.N, [lambda v, step: v], b, None, 50) is None
     low = -torch.ones(b.shape[-1], 1)  # another one at every place
@@ -267,11 +305,40 @@ def test_what_a_kernel_says_of_its_places(rank):
 
 
 def test_when_the_maps_are_copied():
-    G = 1 << 30
-    assert not _cost.scattered(1, G // 2, 8 * G, False)  # room, and it costs time
-    assert _cost.scattered(1, 5 * G, 8 * G, False)  # no room
-    assert _cost.scattered(4, G // 2, 8 * G, False)  # lost beside the rest
-    assert _cost.scattered(1, G // 2, 8 * G, True)  # once for all the products
+    G, order, copied, gathered = 1 << 30, (2, 0, 1), 1, 2
+
+    def said(maps, count=1, trips=False, phased=False, across=()):
+        """For so many bytes of maps, 8 GiB, and a prior that looks along ``across``."""
+        image = (256, 256, 256) if count == 1 else (256, count, 256, 256)
+        coils = maps // (8 * 256**3)
+        product = (order, image, coils, count, 0, 0, False, phased)
+        priors = ((sum(1 << a for a in across), False, True),)
+        solve = (False, 4, 50, 0.0, 8 * G)
+        return _call.extension().ordered(product, priors, solve, trips, -1, -1)
+
+    assert said(G // 2) == copied  # room, and it costs time
+    assert said(5 * G) == gathered  # no room
+    assert said(G // 2, count=4) == gathered  # lost beside the rest
+    assert said(G // 2, trips=True, across=(0, 1)) == gathered  # once for all products
+    assert said(G // 2, trips=True, across=(2,)) == copied  # the prior is in between
+    assert said(G // 2, count=4, phased=True) == copied  # what the weight goes into
+    assert said(5 * G, phased=True) == 0
+
+
+def test_the_axes_along_which_a_prior_looks():
+    P, every = mr.priors, _layout.EVERY
+    looks = _layout.looks
+    assert looks(P.L1(0.1), 3) == (0, False, True)
+    assert looks(P.L1(0.1, joint_axes=0), 4) == (1, False, True)
+    assert looks(P.L1(torch.ones(4, 5, 6)), 3) == (0, True, True)
+    assert looks(P.TotalVariation((-2, -1), 0.1), 3) == (0b110, False, False)
+    assert looks(P.Wavelet((-1,), 0.1), 3) == (0b100, False, True)
+    assert looks(lambda v, step: v, 3) == (every, False, False)
+    both = P.Average(P.Wavelet((-1,), 0.1), P.L1(0.1, joint_axes=0))
+    assert looks(both, 4) == (0b1001, False, False)
+    low = P.LocallyLowRank((-2, -1), 0.1, joint_axes=0)
+    assert looks(low, 4) == (0b1101, False, False)
+    assert looks(P.LocallyLowRank((-2, -1), 0.1), 4)[0] == every
 
 
 def test_a_card_copies_the_maps_where_much_more_is_free():
@@ -312,7 +379,7 @@ def test_a_known_phase_goes_into_the_maps_of_that_order(
 def test_a_few_coils_at_a_time_in_another_order_of_the_axes(rank, slab, monkeypatch):
     """Every slab has its own coils' maps, not the first ones or all of them."""
     monkeypatch.setattr(_layout, "SCATTERED", True)
-    monkeypatch.setattr(_cost, "turned", lambda *a: True)
+    monkeypatch.setattr(_layout, "ORDERED", True)
     E, b = _problem(rank)
     order, _ = _layout.plan(E.N, [], b, CPU, 10)
     turned = order.there(b)

@@ -162,8 +162,60 @@ A complex basis takes as long as a real one (1.49 for 1.45 ms). Ten steps of CG 
 On a processor (4 cores, 8 coils, 4 coefficients) 8 contrasts of 256^2 went from 250 to 28 ms and one slice of
 384^2 from 9.4 to 7.1; `_cost.columned_with_basis` says from which size on.
 
+#### Slices excited together
+
+Phases of the slices' own (`slice_phase`) make one matrix a line across slices and
+coefficients, `sets * coefficients` in a row, so this kernel takes them too, for up to 8
+images. The coefficients of a slice share its map: `each` of `mri.multiply` says so, and the
+kernel reads a map once for all of them (`Series.sets`). Frames and contrasts of the slices
+are images beside each other (`_encodings._slices_in_one_pass`). Two cases stay out of it:
+
+- **Regular lines without a basis**, whose transforms are shorter (`_lattice`).
+- **Phases that move slices by whole places** (CAIPIRINHA): maps and images are moved instead, and
+  the slices add up before the transform (`_encodings._moved`).
+
+A40, before and now, ms; ten steps of CG and FISTA (wavelets), five of ADMM with two steps
+of CG each (total variation); MiB beside the operands of the CG:
+
+| | product | CG | FISTA | ADMM | MiB |
+|---|---|---|---|---|---|
+| 256^2, 16 coils, 2 slices, 64 frames | 23.2 / 3.5 | 294 / 55 | 258 / 53 | 313 / 65 | 68 / 448 |
+| the same, 4 slices | 43.7 / 9.7 | 509 / 137 | 455 / 131 | 543 / 159 | 136 / 896 |
+| 2 slices, 3 coefficients, 8 contrasts | 11.1 / 2.2 | 123 / 30 | 111 / 29 | 136 / 34 | 78 / 168 |
+| 192^2, 32 coils, 3 slices, 2 coefficients, 8 contrasts | 15.6 / 1.7 | 167 / 21 | 150 / 20 | 180 / 24 | 60 / 98 |
+| 256^2, 16 coils, 4 slices, 2 coefficients | 1.97 / 0.49 | 20.4 / 5.7 | 18.7 / 5.6 | 22.0 / 6.9 | 56 / 16 |
+
+A solve of frames now holds the solver's arrays for all of them, where it went frame by frame.
+
 Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
 and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.
+
+## Volumes undersampled along one phase encode
+
+Where the other phase encode is sampled fully, the transforms along it cancel as those
+along the readout do: `VolumeIntoPlanes` names every such axis, and one transform is left.
+The volume is then slices with maps of their own for `series.cuh` (`_layout.one_axis`):
+undersampled along the second axis, the places of the first are the slices; along the first,
+there is one slice whose readout is the rest.  Nothing is turned over or copied.
+
+Solves of a few places at a time take them along the fully sampled phase encode
+(`_layout.places`) and not along the readout.  With a basis these places lie in front of the
+coefficients, which has forms of its own.  Where so many places with their maps would take
+as much memory as the solve of the whole volume, that one runs.
+
+A40, ms / MiB beside the operands; ten steps of CG, results within 3e-7 of `torch.fft`:
+
+| | product before | now | CG before | now |
+|---|---|---|---|---|
+| 256^3, 8 coils | 16.8 | 3.0 | 142 / 320 | 75 / 320 |
+| the same, maps as k-space kernels | 23.7 | (as before) | 75 / 327 | 40 / 327 |
+| 192x240x256, 32 coils | 58.6 | 12.3 | 414 / 638 | 145 / 360 |
+| 192^3, 8 coils, 4 coefficients | 37 | 5.0 | 337 / 320 | 114 / 318 |
+| 192^3, 8 coils, 6 coefficients | 57 | 6.8 | 551 / 418 | 167 / 414 |
+| 256^3, 12 coils, 4 coefficients | 108 | 17 | 1156 / 627 | 328 / 624 |
+
+The whole volume at once is faster still (256^3 58 ms, 192^3 99) but holds the solver's arrays
+for all of it (512 and 864 MiB): `MRLANG_PLACES=0`.
 
 ## What the tries said
 

@@ -300,12 +300,16 @@ struct cplx { float x, y; };
 struct Tune { unsigned threads, strided, inner, bare, upto, slabs, keep, heard; };
 enum { PASS_STRIDED, PASS_INNER, PASS_MIXED };
 #define MRLANG_LINES_MOST 16
+#define MRLANG_COLUMNS_MOST 8
 #define MRLANG_LINES_SHARED 49152
 Tune& tune(void);
 inline size_t shared_of(unsigned P, unsigned T) { return 8 * P * (T + 2); }
 struct Length { unsigned P; };
 inline bool length_of(unsigned P, Length* l) { l->P = P; return true; }
 inline unsigned tile_of(unsigned) { return 4; }
+struct Strip { unsigned T; };
+inline Strip series_strip(unsigned, unsigned) { return Strip{ 4 }; }
+inline unsigned columned_places(unsigned, size_t) { return 4; }
 struct Ends;
 inline Ends*& asked() { static Ends* ends = nullptr; return ends; }
 void* scratch(int, size_t); const cplx* twiddles(unsigned);

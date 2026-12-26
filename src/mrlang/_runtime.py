@@ -781,7 +781,7 @@ def cpu_lines():
 
 def has_kernel(op, device) -> tuple[bool, bool]:
     """Whether the plain and the generated line kernel of ``op`` as a whole
-    are installed."""
+    are installed, or the plain one is compiled on this machine."""
     from ._algebra import _unscaled
     from ._linop import form
 
@@ -790,6 +790,7 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     kernel(text, op._even(), device.type)  # opens the libraries
     name = symbol(text, op._even())
     plain = any(hasattr(lib, name) for lib in _CATALOGS[device.type, False])
+    plain = plain or jit_enabled()
     return plain, line_kernel(op, device)
 
 

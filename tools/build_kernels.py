@@ -31,7 +31,15 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
 from every_weight import completed  # noqa: E402
-from mrlang import _apply, _coils, _encodings, _gridded, _lattice, _layout  # noqa: E402
+from mrlang import (  # noqa: E402
+    _apply,
+    _coils,
+    _encodings,
+    _gridded,
+    _lattice,
+    _layout,
+    _wave,
+)
 from mrlang._adjoint import catalog as back_catalog  # noqa: E402
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
@@ -340,6 +348,9 @@ def catalog() -> list[mr.LinearOperator]:
                         # slice, a function per pair of slices.
                         Cs = mr.Coils(c(2, 2, *small), (2, *small))
                         ops.append(Cs.H @ N @ Cs)
+                        # With a temporal basis beside the slices.
+                        Ce = _coils.Served(c(2, 1, *small), 2)
+                        ops.append(Ce.H @ N @ Ce)
                         # Segments along the readout (mr.Segmented): the
                         # image times each segment's weights goes in, and
                         # their conjugate sum comes out, in the same kernel.
@@ -383,6 +394,8 @@ def catalog() -> list[mr.LinearOperator]:
                         ops.append(C.H @ N @ C)
                         Cb = mr.Coils(maps, (2, *small), storage=torch.bfloat16)
                         ops.append(Cb.H @ N @ Cb)
+                        Ce = _coils.Served(c(2, 1, *small), 2)
+                        ops.append(Ce.H @ N @ Ce)
                     # Both with the function kept only where the samples
                     # reach, read through a table of places (bartorch's
                     # compress_psf): a set, and the image's own grid.
@@ -569,6 +582,21 @@ def catalog() -> list[mr.LinearOperator]:
     for f in mr.Wave(c(2, 2, 2, 2), 4, phase, mask=r(2, 2, 1))._factors():
         if type(f) in (mr.Diagonal, mr.Sampling):
             ops.extend([f, f.H])
+    # The normal where the pattern has one value a readout, with a matrix there: a
+    # basis, slices excited together (each with a phase of its own along the wave, or
+    # not), and both, when the coefficients of a slice share its map.
+    for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):
+        small, over = (2,) * ndim, (*(2,) * (ndim - 1), 4)
+        lines = (3, *over[:-1], 1)
+        phases = torch.ones(over), torch.ones(2, *over)
+        phases = [p.to(torch.complex64) for p in phases]
+        shared = mr.Coils(c(2, 1, *small), (2, *small), storage=storage)
+        own = mr.Coils(c(2, 2, *small), (2, *small), storage=storage)
+        served = _coils.Served(c(2, 1, *small), 2, storage)
+        ops.append(_wave._line_normal(shared, r(*lines), phases[0], True))
+        for C, some in ((shared, phases[:1]), (own, phases), (served, phases)):
+            for phase in some:
+                ops.append(_wave._line_normal(C, c(*lines), phase, True))
     # Wave with the acquired phase encodes given as positions: the chain in
     # front of the gather, and the normal with one function on the grid.
     for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):
@@ -722,8 +750,12 @@ def catalog() -> list[mr.LinearOperator]:
             # Maps with a value for every coefficient, which is also what a
             # slab of one coil is (Coils shares its maps only when no other
             # size is one).
-            C = mr.Coils(c(2, 2, *small), (2, *small))
-            ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
+            for C in (
+                mr.Coils(c(2, 2, *small), (2, *small)),
+                _coils.Served(c(2, 1, *small), 2),
+                _several_sets(small),
+            ):
+                ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
     # The same convolution a unit at a time (NUFFT._units): the first
     # `splits` axes by parity, under a ramp each and at the image's own
     # length, the others zero-filled.  Two splits are bartorch's pair of
@@ -747,11 +779,14 @@ def catalog() -> list[mr.LinearOperator]:
             K = mr.Diagonal(r(*big), big, storage=kept)
             N = ramped(Z.H @ F.H @ K @ F @ Z, small)
             ops.append(N)
-            C = mr.Coils(c(2, *small), small)
-            Zl = Pad((2, *small), (2, *big), corner=True)
-            Fl = mr.FFT((2, *big), axes=(1, 2, 3), centred=False)
-            Kl = mr.Diagonal(r(*big), (2, *big), storage=kept)
-            ops.append(C.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ C)
+            for storage in (None, torch.bfloat16):
+                C = mr.Coils(c(2, *small), small, storage=storage)
+                Zl = Pad((2, *small), (2, *big), corner=True)
+                Fl = mr.FFT((2, *big), axes=(1, 2, 3), centred=False)
+                Kl = mr.Diagonal(r(*big), (2, *big), storage=kept)
+                ops.append(C.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ C)
+            M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
+            ops.append(M.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ M)
         for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
             T = weights(3, *big)
             full = (2, *big)
@@ -770,6 +805,7 @@ def catalog() -> list[mr.LinearOperator]:
                 mr.Coils(c(2, 1, *small), (2, *small)),
                 mr.Coils(c(2, 1, *small), (2, *small), storage=torch.bfloat16),
                 mr.Coils(c(2, 2, *small), (2, *small)),
+                _several_sets(small),
             ):
                 ops.append(C.H @ core @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
@@ -792,6 +828,8 @@ def catalog() -> list[mr.LinearOperator]:
     ops.append(_turned((2, 2, 2)))
     for storage in (None, torch.bfloat16):
         ops += [_series(storage, own, m) for own in (False, True) for m in (None, r, c)]
+        ops += [_series(storage, True, m, True) for m in (r, c)]
+        ops.append(_series(storage, matrix=c, each=True))
     for matrix in (None, r, c):
         for storage in (None, torch.bfloat16):
             ops.append(_columned((2, 2, 2), storage, matrix))
@@ -801,6 +839,11 @@ def catalog() -> list[mr.LinearOperator]:
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
     return completed(ops)
+
+
+def _several_sets(small) -> mr.Mix:
+    """What the coils see of several sets of maps, for the coefficients of a basis."""
+    return mr.Mix(c(2, 2, *small), (2, 2, *small), axis=0)
 
 
 def _folded_kernels() -> list[mr.LinearOperator]:
@@ -878,20 +921,28 @@ def _columned(
     return S @ N @ S if scaled else N
 
 
-def _series(storage=None, own=False, matrix=None) -> mr.LinearOperator:
+def _series(
+    storage=None, own=False, matrix=None, behind=False, each=False
+) -> mr.LinearOperator:
     """Flat images whose patterns are alike along the readout, without the transform
     there (runtime/cuda/lines/series.cuh).  ``own``: each with maps of its own.
-    ``matrix``: with coefficients in front and a packed matrix across them."""
+    ``matrix``: with coefficients in front and a packed matrix across them, or
+    ``behind`` the images; ``each``: with a map for so many of them each."""
     from mrlang._layout import _LineMix, _Lines, _Placed
 
     if matrix is not None:
-        maps = c(2, 1, 2 if own else 1, 2, 2)
+        if behind or each:
+            maps = c(2, 2, 1, 2, 2)
+        else:
+            maps = c(2, 1, 2 if own else 1, 2, 2)
         if storage is not None:
             maps = torch.view_as_real(maps).to(storage)
-        ones = (1,) if own else (1, 2)
+        ones = (2,) if behind or each else (1,) if own else (1, 2)
         C = _Placed(maps, (2, 2, 2, 2), storage is not None, ones)
+        C._each = each
         F = mr.FFT(C.oshape, axes=(3,), centred=False)
-        return C.H @ F.H @ _LineMix(matrix(3, 2, 2, 1), C.oshape) @ F @ C
+        w = matrix(3, 2, 1) if behind else matrix(3, 2, 2, 1)
+        return C.H @ F.H @ _LineMix(w, C.oshape, behind) @ F @ C
 
     shape = (2, 2, 2)
     C = mr.Coils(c(2, 2 if own else 1, 2, 2), shape, storage=storage)
