@@ -2,6 +2,10 @@
 
 > **Purpose**: This document is a starting point for collaborative design discussion.
 > Nothing here is final — every section has open questions to resolve together.
+>
+> **Out of date**: it was written in February 2026 for a core on libtorch. That version
+> is gone from the repository (git history has it), and with it the directories of
+> Section 8. What mrlang is now: [src/README.md](src/README.md) and `docs/design/`.
 
 ---
 

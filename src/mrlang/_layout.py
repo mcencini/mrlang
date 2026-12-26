@@ -18,7 +18,9 @@ readout after the other for the same reason.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
@@ -78,7 +80,43 @@ class Order:
     @staticmethod
     def _turn(x: torch.Tensor, order: Sequence[int]) -> torch.Tensor:
         lead = x.dim() - len(order)
-        return x.permute(*range(lead), *(lead + a for a in order)).contiguous()
+        return contiguous(x.permute(*range(lead), *(lead + a for a in order)))
+
+
+def contiguous(x: torch.Tensor) -> torch.Tensor:
+    """``x.contiguous()``.  Where another axis becomes the fastest one on a card, by
+    squares through shared memory (runtime/cuda/lines/turned.cuh): two to five times
+    faster than PyTorch, which reads entry by entry across memory."""
+    if x.is_cuda and not x.is_contiguous() and not x.requires_grad:
+        lib = _runtime.solver_library("cuda")
+        with torch.cuda.device(x.device):
+            stream = torch.cuda.current_stream(x.device).cuda_stream
+            out = None if lib is None else by_squares(lib.mrlang_cuda_turned, x, stream)
+        if out is not None:
+            return out
+    return x.contiguous()
+
+
+def by_squares(turned: Callable, x: torch.Tensor, stream) -> torch.Tensor | None:
+    """``x`` in one piece by a card's function, or None where it is not for this."""
+    axes = [a for a in range(x.dim()) if x.shape[a] > 1]
+    size = one = x.element_size()
+    if axes and x.shape[axes[-1]] == 2 and x.stride(axes[-1]) == 1 and size < 8:
+        axes, size = axes[:-1], 2 * size  # both parts of a number
+    if not axes or len(axes) > 4 or size not in (4, 8):
+        return None
+    out, table = (
+        torch.empty(x.shape, dtype=x.dtype, device=x.device),
+        ctypes.c_int64 * 4,
+    )
+    none = 4 - len(axes)
+    there, here = (
+        table(*([0] * none), *(t.stride(a) * one // size for a in axes))
+        for t in (x, out)
+    )
+    shape = table(*([1] * none), *(x.shape[a] for a in axes))
+    given = x.data_ptr(), there, out.data_ptr(), here, shape, size, stream
+    return out if turned(*given) == 0 else None
 
 
 def moved(prior, order: Sequence[int]):
@@ -87,6 +125,13 @@ def moved(prior, order: Sequence[int]):
     make = getattr(prior, "moved", None)
     return None if make is None else make(tuple(order))
 
+
+#: Products from which a card copies the maps for them: one turns as many.
+CARD = 3
+# The copy of the maps may take one part in so many of what is free for speed.  On an
+# A40, 8 coils: FISTA 256^3 18.2 to 13.7 ms with 402 to 1682 MiB, ADMM 192^3 53.5 to
+# 39.0 ms with 298 to 784 MiB; a small card keeps the smaller peak.
+PART = 8
 
 #: Whether the coil maps are read as they lie; None: the rule in ``plan``.
 SCATTERED: bool | None = None
@@ -113,8 +158,12 @@ def plan(
     everything where it is.  With ``trips`` nothing in the loop asks for a whole
     image, so that products of one place can follow one another."""
     device = b.device if device is None else torch.device(device)
-    if device.type != "cpu" or b.device.type != "cpu" or b.dtype != torch.complex64:
-        return None  # a card's kernels take flat images one launch each: not yet
+    if device != b.device or b.dtype != torch.complex64:
+        return None
+    if device.type == "cuda":
+        return _on_card(normal, priors, b, applications)
+    if device.type != "cpu":
+        return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
     inner, real = _constrained(normal)
@@ -156,6 +205,42 @@ def plan(
     if real is not None:
         made = real_around(made, device)
     return Order(order, made), priors
+
+
+def _on_card(normal, priors, b: torch.Tensor, applications: int):
+    """``plan`` on a card: its kernel keeps a plane in the card's cache where the
+    planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
+    order every product turns the maps, a few places at a time (columns.cuh); a copy
+    of them in this order, made once, is taken where it is a small part (``PART``)
+    of the memory that may go for speed alone."""
+    if os.environ.get("MRLANG_TURNED") == "0" or applications < CARD:
+        return None  # 0: never, for comparisons
+    if not isinstance(normal, LinearOperator):
+        return None
+    if normal.ishape != tuple(b.shape):
+        return None
+    found = _flat(normal)
+    if found is None or found.lead or found.kernels is not None or found.order[0] == 0:
+        return None
+    if found.corner is not None or found.maps.device != b.device:
+        return None
+    if not all(_runtime.transforms(n) for n in found.image[1:]):
+        return None
+    priors = [moved(p, found.order) for p in priors]
+    if any(p is None for p in priors):
+        return None
+    for p in priors:
+        G = p.transform(found.image)
+        if G is not None and type(G) not in (Gradient, Strained):
+            return None
+    copy = found.maps.numel() * found.maps.element_size()
+    if PART * (copy + 2 * _cost.COMPLEX * b.numel()) > _stream.spare(b.device):
+        return None
+    made = found.normal()
+    if not _runtime.line_kernel(made, b.device):
+        return None
+    made._whole = True  # what it holds is a few planes
+    return Order(found.order, made), priors
 
 
 def _constrained(normal: LinearOperator):
@@ -490,7 +575,7 @@ class Flat:
         maps = self.maps
         if phase is not None:
             maps = _times(maps, self._turned(phase), self.pairs)
-        made = self.around(maps if scattered else maps.contiguous(), self.between)
+        made = self.around(maps if scattered else contiguous(maps), self.between)
         made._in_lines = True  # only these kernels join the solver's passes
         return made
 

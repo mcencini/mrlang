@@ -17,8 +17,8 @@ SHAPE = (24, 20, 16)
 
 @pytest.fixture(autouse=True)
 def _built():
-    if not hasattr(_native.solver_library("cpu"), "mrlang_cpu_solves"):
-        pytest.skip("the solver module is not built, or is an older one")
+    if _native.solver_library("cpu") is None:
+        pytest.skip("the solver module is not built")
 
 
 def random(*shape, seed, device):

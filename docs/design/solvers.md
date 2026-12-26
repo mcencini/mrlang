@@ -69,7 +69,8 @@ planning of a whole solve needs. In short:
   operator becomes its adjoint, a combination hands its gradient to every array in
   it, a solve becomes a solve, a shrinkage its derivative. Nobody writes a
   backward pass for a new solver.
-- PyTorch sees one node per step. It keeps only what the transposed list reads.
+- PyTorch sees one node per step, or one for all of a small network ("Many steps"). It
+  keeps only what the transposed list reads.
   A learned scalar's gradient is a sum of inner products of one array with several
   of the step's: the step then keeps their sum, one array. For ADMM around a network
   a learned `rho` keeps `z - u - x`, a learned `alpha` keeps `x - z`, beside what the
@@ -251,6 +252,17 @@ began another, with its arrays, scalars and a wait for the card: six steps of AD
 runs of the C++ code for each part of the image, now 2. The images are the same bit by
 bit. On four CPU cores, 96^3 and 8 coils, a step takes the same 200 ms, 32 places at a
 time in 33 MiB (39 before) and FISTA in 20 (33).
+
+A network that is trained is one list as well, and one node of PyTorch's graph, where its
+images are small (`_turns.joined`): up to 32 steps of IST or FISTA, images below 32 MiB,
+no network among the priors. Only the description of the steps is joined; what is kept
+for the gradient is the same. ADMM stays step by step, since a list has at most one
+linear solve, and so do large images, which wait in half precision or in host memory
+between the steps. Training eight steps of IST with four coils on one CPU core, one
+list, step by step and in PyTorch: 32^2 1.95, 3.3 and 2.7 ms, 192^2 17, 23 and 29 ms,
+768^2 414, 455 and 600 ms; at 256^2 and 512^2 a peak of 21.5, 21.5 and 34.5 images.
+A run is then two calls of the C++ code, forward and back, so a faster way than `ctypes`
+to make them would save some microseconds.
 
 ## Deep equilibrium
 
@@ -750,6 +762,29 @@ A40, blocks of 8, ms; the room beside the image (MiB) did not change:
 The matrices of 7 and 8 images are more than a thread's 255 registers, so a part still
 spills: 1360 and 2096 bytes. Writing the shrinkage matrix down entry by entry, without
 keeping it, made that worse (1624 and 2520) and is not used.
+
+The sums over blocks took half of that time, in passes of their own along y and z. Since then
+they are made in the passes beside them, with a stretch of each column in shared memory:
+Gram matrices with their sums along y; sums along z, shrinkage and the sums after it;
+sums along y with the product into the image. On the A40, blocks of 8 unless said, ms a step,
+the largest difference 1.5e-7:
+
+| | passes of their own | joined | MiB |
+|---|---|---|---|
+| 2 images, 256^3 | 10.8 | 5.6 | 42 |
+| 3 images, 192^3 | 9.6 | 5.9 | 50 |
+| rank 4, 256^3, blocks of 5 | 37.6 | 18.5 | 88 |
+| rank 4, 256^3 | 37.8 | 21.7 | 154 |
+| 5 images, 192^3 | 26.5 | 18.1 | 133 |
+| 6 images, 192^3 | 38.0 | 32.9 | 189 |
+| 8 images, 192^3 | 94.6 | 93.6 | 331 |
+
+Two faults made the first tries slower than before (61 ms at rank 4), both of too few threads
+under way beside so much shared memory. A thread that waits for one number after the other
+waits a microsecond each: now it asks for a whole row at once. And with a thread a column three
+groups of 32 filled a processor, whose arithmetic then stood idle in the eigenvalue
+problems: now 8 or 16 threads share the sums of a column and solve a plane each. Matrices of 8
+images do not fit shared memory that way and keep the separate passes along y.
 
 With more joint entries than voxels in a block, or on a card with matrices beyond
 its shared memory, one grid follows another as before.

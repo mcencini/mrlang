@@ -5,6 +5,7 @@ code, a thread for a thread, on the CPU."""
 import ctypes
 import json
 import subprocess
+import types
 
 import card_on_host
 import pytest
@@ -324,7 +325,6 @@ def three(tmp_path_factory):
         subprocess.run(built, check=True)
         libs.append(ctypes.CDLL(str(to)))
         libs[-1].seen.restype = ctypes.c_int64
-        libs[-1].chooses = i < 2
     return libs
 
 
@@ -332,8 +332,8 @@ def three(tmp_path_factory):
 def started(three, monkeypatch):
     """``run(answers)`` starts the kernel that is in the first two, ``plain`` standing
     in: what came of it, by whom, and what each library was asked."""
-    if not hasattr(_runtime.solver_library("cpu"), "mrlang_lines_run"):
-        pytest.skip("the solvers were built before they started line kernels")
+    if _runtime.solver_library("cpu") is None:
+        pytest.skip("the solvers are not built")
     monkeypatch.setattr(_runtime, "symbol", lambda *_: "form")
     monkeypatch.setattr(_runtime, "line_libraries", lambda: three)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: Stream)
@@ -436,8 +436,8 @@ def test_a_solvers_loop_starts_them_itself(three, monkeypatch):
     import mrlang as mr
     from mrlang import _apply, _native
 
-    if not hasattr(_runtime.solver_library("cpu"), "mrlang_lines_run"):
-        pytest.skip("the solvers were built before they started line kernels")
+    if _runtime.solver_library("cpu") is None:
+        pytest.skip("the solvers are not built")
     monkeypatch.setattr(_runtime, "line_libraries", lambda: three)
     g = torch.Generator().manual_seed(3)
     maps = torch.randn(3, 12, 10, dtype=torch.complex64, generator=g)
@@ -483,7 +483,7 @@ def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
     here = {}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: here["is"])
-    lib = type("Library", (), {})()
+    lib = types.SimpleNamespace(mrlang_lines_archs=lambda: b"86_89")
     monkeypatch.setattr(_runtime, "_fast_lines", lambda: lib)
     cards = {
         (7, 5): False,  # T4

@@ -40,16 +40,6 @@ def _dinf(d1: float, d2: float) -> float:
     )
 
 
-def stopband_edge(
-    tbw: float, pulse_type: str = "st", d1: float = 0.01, d2: float = 0.01
-) -> float:
-    """Where an SLR profile reaches its stopband, as a multiple of its
-    half-width: the transition band spans ``1 -/+ D(d1, d2) / tbw`` half-widths
-    about the nominal edge (Pauly et al., IEEE TMI 1991)."""
-    _, d1, d2 = _calc_ripples(pulse_type, d1, d2)
-    return 1.0 + _dinf(d1, d2) / tbw
-
-
 def _calc_ripples(pulse_type: str, d1: float, d2: float) -> tuple[float, float, float]:
     if pulse_type == "st":
         scale = 1.0

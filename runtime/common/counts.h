@@ -78,7 +78,7 @@ struct Link {
   std::vector<int> axes;
   double beside = 0; // bytes of maps and functions
   double held = 0;   // those there are, each once
-  bool all = false;  // alike for all coils: not maps
+  bool all = false;  // alike for all coils
   bool item = false; // alike for all slices or frames, if there are some
   bool pads = false; // it only fills or crops
   double products = 0;
@@ -164,8 +164,8 @@ inline Operator::Operator(std::vector<Factor> of) : factors(std::move(of)) {
       s.beside = f.weights && f.weights == before ? 0.0 : read_beside(f, points);
       s.held = std::min(s.beside, double(entries(f.held) * f.item + f.places * f.index));
       s.all = f.kind != Kind::Maps;
-      // A matrix lies behind one or two axes of entries.
-      const int64_t lead = f.kind == Kind::Matrix ? 1 : 0;
+      // Maps lie behind an axis of coils, a matrix behind one or two of entries.
+      const int64_t lead = s.all && f.kind != Kind::Matrix ? 0 : 1;
       s.item = true;
       for (int64_t a = lead; a + 2 < int64_t(f.held.size()); ++a)
         s.item = s.item && f.held[a] == 1;
@@ -307,27 +307,29 @@ inline int64_t volumes(const Operator &op) {
 
 /// The launches of a pass over flat images whose first axis has so many places by then,
 /// and how many of them go over the coils of one image: neighbours go together,
-/// slices and frames, then coils (lines.cuh, `together`).
+/// coils, then slices and frames (lines.cuh, `together`).
 struct Launches {
   int64_t coils = 1, items = 1;
   int64_t all() const { return coils * items; }
 };
 inline Launches launches(const Operator &op, int64_t places) {
   const int64_t all = volumes(op);
-  const size_t held = size_t(places * op.image().back() * (entries(op.long_shape()) /
-                             (all * op.long_shape().back() * op.long_shape().end()[-2])));
+  const size_t wide = op.image().back();
+  const size_t mixed = entries(op.long_shape()) /
+                       (all * op.long_shape().back() * op.long_shape().end()[-2]);
   const size_t coils = std::max<int64_t>(op.long_shape().front(), 1);
   const size_t items = std::max<size_t>(size_t(all) / coils, 1);
-  const size_t some = planes::together(held, items), of = planes::together(held * some, coils);
-  return {int64_t((coils + of - 1) / of), int64_t((items + some - 1) / some)};
+  const auto some = planes::together(places * wide, mixed, wide, coils, items);
+  return {int64_t((coils + some.coils - 1) / some.coils),
+          int64_t((items + some.items - 1) / some.items)};
 }
 
 /// The passes of the generated line kernel, a volume at a time.
 inline std::vector<Pass> lines(const Operator &op) {
   if (const auto one = folded(op))
     return {*one};
-  // Flat images: in the middle neighbouring blocks read the same function, which a
-  // launch then takes from the card's memory once.
+  // Flat images: neighbouring blocks read the same image, maps and function, which a
+  // launch then takes from the card's memory once, and so with the sum over the coils.
   const Launches flat =
       op.spatial == 2 ? launches(op, op.long_shape().end()[-2]) : Launches{};
   struct Row {
@@ -348,9 +350,9 @@ inline std::vector<Pass> lines(const Operator &op) {
           if (s.out[rank + a] > s.in[rank + a])
             filled[a] = s.in[rank + a];
       Row &where = found.empty() ? waiting : found.back();
-      where.beside += op.spatial == 2 && s.all
-                          ? std::min(s.beside, s.held * flat.coils * (s.item ? flat.items : 1))
-                          : s.beside;
+      where.beside += op.spatial == 2 ? std::min(s.beside, s.held * (s.all ? flat.coils : 1) *
+                                                               (s.item ? flat.items : 1))
+                                      : s.beside;
       where.products += s.products;
       continue;
     }
@@ -400,6 +402,13 @@ inline std::vector<Pass> lines(const Operator &op) {
     }
   }
   const int64_t all = volumes(op);
+  if (op.spatial == 2) {
+    const double image = double(entries(op.image()) * flat.coils);
+    if (op.factors.front().kind == Kind::Maps)
+      found.front().in = std::min(found.front().in, image);
+    if (op.factors.back().kind == Kind::Maps)
+      found.back().out = std::min(found.back().out, 2 * image);
+  }
   const std::size_t outer = op.spatial > 2 ? found.size() - 1 : 0;
   std::vector<Pass> passes;
   for (std::size_t i = 0; i < found.size(); ++i) {
@@ -470,11 +479,53 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
   return p;
 }
 
+/// The same for a volume whose pattern is alike along its last axis, the readout, if that is
+/// how it runs (runtime/cuda/lines/columns.cuh, `columned_ahead`): a few places at a time,
+/// image and maps, are turned in front of their planes, taken through the cache, and the
+/// result is turned back.
+inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &lines,
+                               int64_t processors) {
+  const Factor &maps = op.factors.front();
+  if (processors <= 0 || op.spatial != 3 || lines.size() != 3 || maps.kind != Kind::Maps ||
+      op.factors.back().kind != Kind::Maps || op.image().size() != 3)
+    return {};
+  double beside = 0; // the weights'
+  for (const Link &s : op.chain) {
+    if (s.pads || (s.transform && s.axes != std::vector<int>{-3, -2}))
+      return {};
+    beside += s.all ? s.beside : 0;
+  }
+  for (const Factor &f : op.factors)
+    if (f.kind == Kind::Matrix)
+      return {};
+  const Shape &image = op.image();
+  const int64_t n0 = image[0], n1 = image[1], nx = image[2], coils = op.long_shape().front();
+  const planes::Slices s{size_t(n0), size_t(n1), size_t(n0), size_t(n1), 1, size_t(nx)};
+  const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
+  if (!a)
+    return {};
+  const double points = double(n0 * n1 * nx), read = double(coils * maps.item) * points;
+  const int64_t size = planes::ahead(nx, a.slices, coils * maps.item + 2 * COMPLEX);
+  const int64_t times = (nx + size - 1) / size;
+  const int64_t rounds = times * ((size + a.slices - 1) / a.slices);
+  Pass turns, p;
+  turns.moved = 4 * COMPLEX * points + 2 * read;
+  turns.flight = turns.moved;
+  turns.calls = 3 * times;
+  p.meanwhile = true;
+  p.moved = 2 * COMPLEX * points + read + beside;
+  p.calls = 2 * rounds * coils;
+  p.work = double(rounds * coils) * a.each * double(processors) / IN_PLANES * (a.pairs ? 2 : 1);
+  return {turns, p};
+}
+
 /// The passes of the line kernel on a card with so many processors.
 inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
   std::vector<Pass> passes = lines(op);
   if (const auto one = plane(op, passes, processors))
     return {*one};
+  if (auto two = ahead(op, passes, processors); !two.empty())
+    return two;
   return passes;
 }
 

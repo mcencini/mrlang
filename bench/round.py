@@ -43,6 +43,8 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "src" / "tests")]
 MIB = 2**20
 #: Below these a change is not reported: relative, and in ms, MiB or as an error.
 SLOWER, LARGER, WORSE = (0.03, 0.02), (0.03, 4), (0.02, 1e-6)
+#: Of the whole card: it differs by up to 270 MiB between identical processes (A40).
+CARD_LARGER = (0.03, 300)
 MOVED = 1e-4
 MEMORY = ("peak_mib", "held_mib", "setup_mib", "card_mib")
 
@@ -376,9 +378,10 @@ def report(old: dict, new: dict) -> int:
         for key in MEMORY:
             if key in was and key in now:
                 text = f"{name}: {key[:-4]} {was[key]:.0f} to {now[key]:.0f} MiB"
-                if beyond(was[key], now[key], LARGER):
+                least = CARD_LARGER if key == "card_mib" else LARGER
+                if beyond(was[key], now[key], least):
                     worse.append("larger  " + text)
-                elif beyond(now[key], was[key], LARGER):
+                elif beyond(now[key], was[key], least):
                     better.append("smaller " + text)
         if was["error"] is not None and now["error"] is not None:
             text = f"{name}: error {was['error']:.3g} to {now['error']:.3g}"

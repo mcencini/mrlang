@@ -1,13 +1,14 @@
 """Shapes of the kernel for echo trains with a field map (LowerEchoes.cpp), on a card.
 
     python bench/card_echoes.py --build DIR           # needs the compiler, not a card
-    MRLANG_KERNELS=... python bench/card_echoes.py --one 4x8 [--case col32]
+    python bench/card_echoes.py --one 4x8-96 --kernels DIR [--case col32]
 
-``--one`` times ``A^H A`` of a protocol (src/tests/bench_epi.py) with the library that
-``--build`` made for this shape, and compares it with the exact matrices.
+``--one`` times ``A^H A``, ``A`` and ``A^H`` of a protocol (src/tests/bench_epi.py) with
+the library that ``--build`` made for this shape, and compares with the exact matrices.
 """
 
 import argparse
+import ctypes
 import json
 import pathlib
 import sys
@@ -17,19 +18,15 @@ sys.path[:0] = [str(ROOT / p) for p in ("src", "bench", "src/tests", "tools")]
 
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
-from mrlang import _line_times  # noqa: E402
+from mrlang import _line_times, _runtime  # noqa: E402
 
 #: The pass's options, and half the lines of a run.
 WAYS = {
-    "4x8": ("coils=4 places=8", 4),
-    "4x8-112": ("coils=4 places=8 registers=112", 4),
     "4x8-96": ("coils=4 places=8 registers=96", 4),
-    "4x4": ("coils=4 places=4", 4),
-    "4x4-112": ("coils=4 places=4 registers=112", 4),
-    "3x8": ("coils=3 places=8", 4),
-    "2x8": ("coils=2 places=8", 4),
-    "4x8-short": ("coils=4 places=8", 2),
-    "2x8-long": ("coils=2 places=8", 7),
+    "4x4-96": ("coils=4 places=4 registers=96", 4),
+    "3x8-80": ("coils=3 places=8 registers=80", 4),
+    "6x4": ("coils=6 places=4 registers=0", 4),
+    "6x4-128": ("coils=6 places=4 registers=128", 4),
 }
 
 
@@ -43,9 +40,15 @@ def build(out):
         _compile._CUDA[0][at] = f"--mri-lower-echoes={how}"
         folder = out / f"echoes-{name}"
         folder.mkdir(parents=True, exist_ok=True)
-        forms = build_kernels.both_parities([build_kernels.echoes(half)])
+        forms = build_kernels.both_parities(build_kernels.echoes(half))
         build_kernels.build("kernels", "cuda", forms, folder, _compile.host_target())
     _compile._CUDA[0][:] = first
+
+
+def beside(way, folder):
+    """The library of a shape, asked before the installed ones."""
+    path = pathlib.Path(folder).resolve() / f"echoes-{way}" / "kernels_cuda.so"
+    _runtime._libraries("cuda", False).insert(0, ctypes.CDLL(str(path)))
 
 
 def run(way, case, device, repeats):
@@ -64,22 +67,30 @@ def run(way, case, device, repeats):
     row = {"case": case, "way": way}
     if N is None:
         return row | {"failed": "no kernel"}
-    row |= timed(lambda: N(x), device, repeats)
-    got = N(x)
-    A.own._normal = ()  # by matrices
-    want = A.N._apply_native(x)
-    return row | {"error": float(f"{float((got - want).norm() / want.norm()):.1e}")}
+    y = A(x)
+    for name, op, v in ("normal", A.N, x), ("there", A, x), ("back", A.H, y):
+        got = op(v)
+        A.own._normal = ()  # by matrices
+        off = op(v).sub_(got).norm() / got.norm()
+        A.own._normal = (N,)
+        del got
+        row[name] = timed(lambda op=op, v=v: op(v), device, repeats)
+        row[name]["error"] = float(f"{float(off):.1e}")
+    return row
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--build", type=pathlib.Path)
     parser.add_argument("--one", choices=WAYS)
+    parser.add_argument("--kernels", type=pathlib.Path, help="what --build made")
     parser.add_argument("--case", default="col32", help="of bench_epi.py")
     parser.add_argument("--repeats", type=int, default=20)
     a = parser.parse_args()
     if a.build:
         return build(a.build)
+    if a.kernels:
+        beside(a.one, a.kernels)
     print(json.dumps(run(a.one, a.case, torch.device("cuda"), a.repeats)), flush=True)
 
 

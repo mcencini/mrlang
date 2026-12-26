@@ -310,6 +310,12 @@ class Unrolled(nn.Module):
                     theirs=(b, x0),
                     less=less,
                 )
+            elif not self.checkpoint and not self.detach:
+                blocks = all(isinstance(b, ProximalBlock) for b in self.blocks)
+                count = self.iterations if blocks else 0
+                x = _turns.joined(self.block, state, normal, count) if count else None
+                if x is not None:
+                    return x
             for k in range(done, self.iterations):
                 if self.detach:
                     state = _with(state, names, [t.detach() for t in _tensors(state, names)])  # fmt: skip # noqa: E501

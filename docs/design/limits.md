@@ -30,13 +30,13 @@ So *took / passes* says how good the kernels are, and *passes / least* what fewe
 | `A.N`, radial, rank 4, 192^3, 4 coils | 23.2 | 54.1 | 67.6 | 2.9 | 1.25 | 2936 card | 2490 |
 | `A.N`, iGROG, rank 4, 256^3, 6 coils | 36.4 | 82.7 | 103.0 | 2.8 | 1.25 | 3560 card | 2886 |
 | `A.N`, EPI 32 x 432 x 496, 4 x 2, 12 coils | 1.8 | 3.9 | 4.26 | 2.3 | 1.10 | 56 | 52 |
-| CG iteration, Cartesian lines, 256^3, 8 coils | 6.1 | 20.9 | 30.5 | 5.0 | 1.46 | 320 | 128 |
-| CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils | 12.6 | 45.1 | 69.6 | 5.5 | 1.54 | 736 | 256 |
+| CG iteration, Cartesian lines, 256^3, 8 coils | 6.1 | 20.9 | 25.1 | 4.1 | 1.20 | 320 | 128 |
+| CG iteration, stack of stars, rank 4, 128 x 256^2, 6 coils | 12.6 | 45.1 | 55.8 | 4.4 | 1.24 | 344 | 256 |
 | FISTA iteration, wavelets in the plane, Cartesian lines, 256^3, 8 coils | 5.2 | 19.9 | 31.3 | 6.0 | 1.57 | 322 | 128 |
 | ADMM iteration, total variation, 10 CG steps, 192^3, 8 coils | 26.8 | 88.9 | 109 | 4.1 | 1.23 | 312 | 297 |
 | Wavelet FISTA step without an encoding, 4 x 256^3 | 3.9 | | 16.0 | 4.1 | | 1604 | 1024 |
 | Low-rank step, one grid of 8^3, 4 x 256^3 | 1.9 | | 5.1 | 2.6 | | 0 | 0 |
-| Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 36.0 | 19 | | 154 | 0 |
+| Low-rank step, all blocks of 8^3, 4 x 256^3 | 1.9 | | 21.7 | 11 | | 154 | 0 |
 | `J^H A^H A J` of a T1 fit, 40 images, 8 coils, 192^3 (estimate) | 230 | 900 | 1330 | 5.8 | 1.5 | 922 | |
 
 Peaks are beside the data, or of the whole card where it says so ("card", with some 330 MiB
@@ -93,8 +93,9 @@ Two cases can only be estimated:
    one trip through the cache (three trips in all) would bring about twice the speed.
 3. **Fits with few samples an image: 6 times.** Of this 1.5 times is speed that today's passes do
    not reach; the rest is trips.
-4. **All-block low rank: 19 times on paper**, 36 ms beside an encoding of 100 and more. Worth a look
-   at the sums (`k_sums`) only where it is the prior in use.
+4. **All-block low rank: 11 times on paper**, 21.7 ms beside an encoding of 100 and more. It was
+   37.8 with the sums over blocks in passes of their own (`solvers.md`). The matrices are eight
+   times the image and go to the card's memory and back once more, so the limit is not within reach.
 
 ## Where to stop
 

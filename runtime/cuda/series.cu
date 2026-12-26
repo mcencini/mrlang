@@ -13,81 +13,12 @@
 
 using namespace mrlang_series;
 
-// A thread per voxel of an image: it reads the maps once for all coils.
-template <class W> __global__ void k_images(Problem p, const cx *in, cx *out) {
-  const int64_t count = p.frames * p.voxels;
-  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-       i += int64_t(gridDim.x) * blockDim.x)
-    images<1, W>(p, in, out, i / p.voxels, i % p.voxels, 1);
-}
-
-// A thread per voxel, which adds over the images.
-template <class W> __global__ void k_gather(Problem p, const cx *in, cx *out) {
-  for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < p.voxels;
-       v += int64_t(gridDim.x) * blockDim.x)
-    for (int64_t t = 0; t < p.frames; ++t)
-      gather<1, W>(p, in, out, t, v, 1);
-}
-
-__global__ void k_images_product(Product f, Problem p, const cx *in, cx *out) {
-  const int64_t count = p.frames * p.voxels;
-  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-       i += int64_t(gridDim.x) * blockDim.x)
-    images(f, p, in, out, i / p.voxels, i % p.voxels, One{}, [](cx *to, cx a) { *to = a; });
-}
-
-__global__ void k_gather_product(Product f, Problem p, const cx *in, cx *out) {
-  for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < p.voxels;
-       v += int64_t(gridDim.x) * blockDim.x)
-    for (int64_t t = 0; t < p.frames; ++t)
-      gather(f, p, in, out, t, v, One{}, [](cx *to, cx a) { add(*to, a); });
-}
-
-// A thread per voxel and one coil, whose images take turns in its registers.
-template <class W, int M> __global__ void k_together(Product f, Problem p, const cx *in, cx *out) {
-  for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < p.voxels;
-       v += int64_t(gridDim.x) * blockDim.x)
-    p.gather & GATHER ? gather_together<W, M>(f, p, in, out, v) : images_together<W, M>(f, p, in, out, v);
-}
-
 /// What a kernel is given of the derivative, by value: the host's `w` of a
 /// Product is a pointer that a card cannot follow.
 template <class W> constexpr bool PRODUCTS = false;
 template <> constexpr bool PRODUCTS<Product> = true;
 static Product product(const Problem &p) {
   return p.real == PRODUCT ? *static_cast<const Product *>(p.w) : Product{};
-}
-
-template <class W, int M> static bool together(const Problem &p, const cx *in, cx *out, cudaStream_t stream) {
-  if (p.coils != 1 || p.maps != M)
-    return false;
-  if constexpr (PRODUCTS<W>)
-    if (!Voxel<W, M>::serves(*static_cast<const Product *>(p.w)))
-      return false;
-  const int threads = 256;
-  const int64_t want = (p.voxels + threads - 1) / threads;
-  const unsigned blocks = unsigned(want < 65535 * 16 ? want : 65535 * 16);
-  k_together<W, M><<<blocks, threads, 0, stream>>>(product(p), p, in, out);
-  return true;
-}
-
-template <class W> static void run(const Problem &p, const cx *in, cx *out, cudaStream_t stream) {
-  if (together<W, 3>(p, in, out, stream) || together<W, 4>(p, in, out, stream))
-    return;
-  const int threads = 256;
-  const int64_t count = p.gather & GATHER ? p.voxels : p.frames * p.voxels;
-  const int64_t want = (count + threads - 1) / threads;
-  const unsigned blocks = unsigned(want < 65535 * 16 ? want : 65535 * 16);
-  if constexpr (PRODUCTS<W>) {
-    if (p.gather & GATHER)
-      k_gather_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
-    else
-      k_images_product<<<blocks, threads, 0, stream>>>(product(p), p, in, out);
-  } else if (p.gather & GATHER) {
-    k_gather<W><<<blocks, threads, 0, stream>>>(p, in, out);
-  } else {
-    k_images<W><<<blocks, threads, 0, stream>>>(p, in, out);
-  }
 }
 
 // Few samples an image: a block takes some columns of one image, for one coil after
@@ -134,7 +65,8 @@ template <class W, int T> struct Block {
   __device__ int place(int y) const { return y -= int(q.rows) / 2, y < 0 ? y + L : y; }
 
   /// f(where, q) for the places in the tile of a sample's width, which the
-  /// transform left in an order of its own (transform.h, `spot`).
+  /// transform left in an order of its own (transform.h, `spot`), of a length whose odd
+  /// factor is one stage (`_grid` in _samples.py: 1, 3 or 5).
   template <class F> __device__ __forceinline__ void around(int first, F f) const {
     int part = first % int(length.odd), k = first / int(length.odd);
 #pragma unroll 1 // the steps of a sample are long already
@@ -340,22 +272,3 @@ mrlang_cuda_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *
     return 1;
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
-
-// The arrays twice, as a compiled kernel takes them: a step of a solver.
-extern "C" __attribute__((visibility("default"))) int64_t
-mrlang_cuda_series(const cx *in, const cx *, cx *out, cx *, const Problem *p, void *queue) {
-  const cudaStream_t stream = static_cast<cudaStream_t>(queue);
-  p->real == PRODUCT ? run<Product>(*p, in, out, stream)
-  : p->real          ? run<Half>(*p, in, out, stream)
-                     : run<cx>(*p, in, out, stream);
-  return cudaSuccess == cudaGetLastError() ? 0 : 2;
-}
-
-/// Tells Python that `Product` is served, with decays that are not held.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_decays() { return 1; }
-
-/// And that `APART` is.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_apart() { return 1; }
-
-/// And that `AMPLITUDE` is, for several images of one coil.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_series_together() { return 1; }

@@ -187,14 +187,27 @@ void finish(const std::vector<Moments> &partial, int64_t groups, int64_t parts, 
 }
 
 template <class E>
-void statistics(const E *x, const Shape &n, float eps, float *stats, int threads) {
+void statistics(const E *x, const Shape &n, const Affine &affine, float eps, float *stats,
+                int threads) {
   const int64_t size = n.per_group() * n.voxels, parts = (size + BLOCK - 1) / BLOCK;
   const int64_t groups = n.items * n.groups;
   std::vector<Moments> partial(groups * parts);
 #pragma omp parallel for num_threads(threads)
   for (int64_t e = 0; e < groups * parts; ++e) {
-    const int64_t from = e % parts * BLOCK;
-    partial[e] = moments(x + e / parts * size + from, std::min(BLOCK, size - from));
+    const int64_t from = e % parts * BLOCK, to = std::min(size, from + BLOCK);
+    const E *in = x + e / parts * size;
+    if (!affine.offset) {
+      partial[e] = moments(in + from, to - from);
+      continue;
+    }
+    const int64_t first = e / parts % n.groups * n.per_group();
+    for (int64_t i = from; i < to;) { // by channel: each has its own
+      const int64_t c = i / n.voxels, end = std::min(to, (c + 1) * n.voxels);
+      Moments one = moments(in + i, end - i);
+      one.mean += affine.before(first + c);
+      partial[e].merge(one);
+      i = end;
+    }
   }
   finish(partial, groups, parts, eps, stats);
 }
@@ -298,7 +311,8 @@ struct Runs {
 };
 
 template <class E>
-void statistics_last(const E *x, const Shape &n, float eps, float *stats, int threads) {
+void statistics_last(const E *x, const Shape &n, const Affine &affine, float eps, float *stats,
+                     int threads) {
   const Runs runs(n);
   std::vector<Moments> partial(n.items * n.groups * runs.parts);
 #pragma omp parallel for num_threads(threads)
@@ -322,7 +336,7 @@ void statistics_last(const E *x, const Shape &n, float eps, float *stats, int th
     const double count = to - from;
     for (int64_t c = 0; c < C; ++c)
       partial[(item * n.groups + c / n.per_group()) * runs.parts + part].merge(
-          {count, near[c] + s[c] / count, q[c] - double(s[c]) * s[c] / count});
+          {count, affine.before(c) + near[c] + s[c] / count, q[c] - double(s[c]) * s[c] / count});
   }
   finish(partial, n.items * n.groups, runs.parts, eps, stats);
 }
@@ -386,7 +400,7 @@ void pull_last(const E *x, const E *g, E *dx, const Shape &n, const Affine &affi
       const int64_t row = item * C + c, group = n.group(row);
       partial[2 * (row * runs.parts + part)] = s0[c];
       partial[2 * (row * runs.parts + part) + 1] =
-          (s1[c] - stats[2 * group] * s0[c]) * stats[2 * group + 1];
+          (s1[c] - (stats[2 * group] - affine.before(c)) * s0[c]) * stats[2 * group + 1];
     }
   }
   const std::vector<float> back = gather(partial, runs.parts, n, affine, stats, sums);
@@ -394,7 +408,7 @@ void pull_last(const E *x, const E *g, E *dx, const Shape &n, const Affine &affi
   std::vector<float> lines(2 * n.rows());
   for (int64_t row = 0; row < n.rows(); ++row) {
     const int64_t item = row / C, c = row % C, group = n.group(row);
-    const float mean = stats[2 * group], rstd = stats[2 * group + 1];
+    const float mean = stats[2 * group] - affine.before(c), rstd = stats[2 * group + 1];
     lines[2 * item * C + c] = rstd * rstd * back[2 * group + 1];
     lines[(2 * item + 1) * C + c] = rstd * back[2 * group] - mean * lines[2 * item * C + c];
   }
@@ -416,10 +430,11 @@ void pull_last(const E *x, const E *g, E *dx, const Shape &n, const Affine &affi
 
 template <class E>
 void norm(const void *in, void *out, const Shape &n, const Affine &affine, float eps, bool silu,
-          float *stats, bool last, int threads) {
+          bool known, float *stats, bool last, int threads) {
   const E *x = static_cast<const E *>(in);
   E *y = static_cast<E *>(out);
-  (last ? statistics_last<E> : statistics<E>)(x, n, eps, stats, threads);
+  if (!known)
+    (last ? statistics_last<E> : statistics<E>)(x, n, affine, eps, stats, threads);
   if (last)
     (silu ? apply_last<true, E> : apply_last<false, E>)(x, y, n, affine, stats, threads);
   else
@@ -644,14 +659,14 @@ struct Filter3 {
 
 #define MRLANG_API extern "C" __attribute__((visibility("default")))
 
-/// y (which may be x), and the mean and reciprocal deviation of every group, for float
-/// (dtype 0) or bfloat16 (2).
+/// y (which may be x), and the mean and reciprocal deviation of every group, unless they
+/// are known, for float (dtype 0) or bfloat16 (2).
 MRLANG_API void mrlang_cpu_group_norm(const void *x, void *y, const int64_t *shape,
                                       const float *weight, const float *bias, const float *scale,
-                                      const float *shift, float eps, int silu, float *stats,
-                                      int channels_last, int dtype, int threads) {
+                                      const float *shift, const float *offset, float eps, int silu,
+                                      int known, float *stats, int channels_last, int dtype, int threads) {
   const Shape n{shape[0], shape[1], shape[2], shape[3]};
-  (dtype ? norm<Bfloat16> : norm<float>)(x, y, n, {weight, bias, scale, shift}, eps, silu, stats,
+  (dtype ? norm<Bfloat16> : norm<float>)(x, y, n, {weight, bias, scale, shift, offset}, eps, silu, known, stats,
                                          channels_last, threads);
 }
 
@@ -659,10 +674,10 @@ MRLANG_API void mrlang_cpu_group_norm(const void *x, void *y, const int64_t *sha
 MRLANG_API void mrlang_cpu_group_norm_vjp(const void *x, const void *g, void *dx,
                                           const int64_t *shape, const float *weight,
                                           const float *bias, const float *scale, const float *shift,
-                                          int silu, const float *stats, float *sums,
+                                          const float *offset, int silu, const float *stats, float *sums,
                                           int channels_last, int dtype, int threads) {
   const Shape n{shape[0], shape[1], shape[2], shape[3]};
-  (dtype ? norm_vjp<Bfloat16> : norm_vjp<float>)(x, g, dx, n, {weight, bias, scale, shift}, silu,
+  (dtype ? norm_vjp<Bfloat16> : norm_vjp<float>)(x, g, dx, n, {weight, bias, scale, shift, offset}, silu,
                                                  stats, sums, channels_last, threads);
 }
 

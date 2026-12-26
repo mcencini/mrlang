@@ -1282,19 +1282,27 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), x.sizes);
 }
 
-/// `C^H E^H E C` for coil maps `C` and an echo train `E` (mri.echoes) as one kernel, or
-/// an empty Data where the factors are something else.
-Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x) {
-  if (factors.size() != 4)
+/// `E C`, `C^H E^H` or `C^H E^H E C` for coil maps `C` and an echo train `E`
+/// (mri.echoes) as one kernel, or an empty Data where the factors are something else.
+Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x,
+                bool adjoint) {
+  if (factors.size() != 2 && factors.size() != 4)
     return {};
   auto turned = [&](Value v) -> Operation * {
     auto adjoint = v.getDefiningOp<AdjointOp>();
     return adjoint ? adjoint.getInput().getDefiningOp() : nullptr;
   };
-  auto maps = factors[3].getDefiningOp<MultiplyOp>();
-  auto train = factors[2].getDefiningOp<EchoesOp>();
+  const bool both = factors.size() == 4;
+  auto maps = factors.back().getDefiningOp<MultiplyOp>();
+  auto train = factors[factors.size() - 2].getDefiningOp<EchoesOp>();
   auto back = dyn_cast_or_null<EchoesOp>(turned(factors[1]));
   auto sum = dyn_cast_or_null<MultiplyOp>(turned(factors[0]));
+  if (!both && !maps && !train) { // C^H E^H, the adjoint of what the next line is
+    adjoint = !adjoint;
+    maps = sum, train = back;
+  }
+  if (!both)
+    sum = maps, back = train;
   if (!maps || !train || !back || !sum || maps.getPairs() || sum.getPairs() ||
       maps.getWeights() != sum.getWeights() ||
       // A size comes to every operator by an argument of its own; with one table of
@@ -1307,11 +1315,22 @@ Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x) {
       coils.getElementType() != image.getElementType())
     return {};
   x = settle(b, loc, x);
-  Value into = b.create<tensor::EmptyOp>(loc, x.sizes, image.getElementType());
+  auto size = [&](Value v, int64_t d) { return tensor::getMixedSize(b, loc, v, d); };
+  SmallVector<OpFoldResult> sizes;
+  if (both || adjoint) {
+    for (int64_t d = 0; d < 3; ++d)
+      sizes.push_back(size(train.getField(), d));
+  } else {
+    Value z = getValueOrCreateConstantIndexOp(b, loc, size(train.getField(), 0));
+    z = b.create<arith::DivUIOp>(loc, z, train.getFolds());
+    sizes = {size(maps.getWeights(), 0), z, size(train.getWeights(), 0),
+             size(train.getWeights(), 1), size(train.getField(), 2)};
+  }
+  Value into = b.create<tensor::EmptyOp>(loc, sizes, image.getElementType());
   return Data(b.create<EchoesKernelOp>(loc, x.value, maps.getWeights(), train.getField(),
                                        train.getRuns(), train.getWeights(),
                                        train.getSteps(), into, train.getFolds()),
-              x.sizes);
+              sizes);
 }
 
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
@@ -1325,7 +1344,7 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
   if (auto op = dyn_cast_or_null<ComposeOp>(def)) {
     // Forward: the last factor acts first.  Adjoint: the first one does.
     SmallVector<Value> order(op.getFactors().begin(), op.getFactors().end());
-    if (Data whole = emitEchoes(b, loc, order, x))
+    if (Data whole = emitEchoes(b, loc, order, x, adjoint))
       return whole;
     if (!adjoint)
       std::reverse(order.begin(), order.end());
@@ -1403,7 +1422,8 @@ Value emitExpand(OpBuilder &b, ExpandOp op) {
   return cur;
 }
 
-/// The arrays made place by place: mri.decays, mri.series, mri.accumulate.
+/// The arrays made place by place: mri.decays, mri.echo_signals, mri.series, mri.weigh,
+/// mri.accumulate.
 Value emitPlaces(OpBuilder &b, Operation *op) {
   Location loc = op->getLoc();
   auto type = cast<RankedTensorType>(op->getResult(0).getType());
@@ -1423,15 +1443,71 @@ Value emitPlaces(OpBuilder &b, Operation *op) {
   std::function<Value(OpBuilder &, Location, ValueRange)> body;
 
   if (auto decays = dyn_cast<DecaysOp>(op)) {
-    inputs = {decays.getA(), decays.getB(), decays.getAfter(), decays.getRates()};
-    maps = {map(rank, 0, 2), map(rank, 0, 2), map(rank, 0, 1), map(rank, 2, rank),
-            map(rank, 0, rank)};
+    inputs = {decays.getA(), decays.getB(), decays.getAfter()};
+    maps = {map(rank, 0, 2), map(rank, 0, 2), map(rank, 0, 1)};
+    // The rate of every tissue there is; which it is, is known once the axis of the
+    // maps is written out, and the others are not read then.
+    const std::optional<ArrayRef<int64_t>> slots = decays.getSlots();
+    const auto given = cast<RankedTensorType>(decays.getRates().getType());
+    const int64_t tissues = slots ? given.getDimSize(0) : 1;
+    if (slots && (given.isDynamicDim(0) || int64_t(slots->size()) != type.getDimSize(1))) {
+      op->emitError("needs to know how many tissues there are, and one for each map");
+      return {};
+    }
+    for (int64_t k = 0; k < tissues; ++k) {
+      SmallVector<AffineExpr> at;
+      if (slots)
+        at.push_back(b.getAffineConstantExpr(k));
+      for (unsigned d = 2; d < rank; ++d)
+        at.push_back(dim(d));
+      inputs.push_back(decays.getRates());
+      maps.push_back(AffineMap::get(rank, 0, at, b.getContext()));
+    }
+    maps.push_back(map(rank, 0, rank));
     sizes = tensor::getMixedSizes(b, loc, decays.getA());
-    llvm::append_range(sizes, tensor::getMixedSizes(b, loc, decays.getRates()));
+    llvm::append_range(sizes, ArrayRef(tensor::getMixedSizes(b, loc, decays.getRates()))
+                                  .drop_front(slots ? 1 : 0));
+    SmallVector<int64_t> of;
+    if (slots)
+      llvm::append_range(of, *slots);
     body = [=](OpBuilder &nb, Location l, ValueRange a) {
       Math math{nb, l, cast<FloatType>(a[3].getType()), 1};
-      Value decay = math.expAndExpm1(math.neg(math.mul(a[2], a[3]))).first;
+      Value rate = a[3];
+      if (tissues > 1) {
+        Value p = nb.create<linalg::IndexOp>(l, 1);
+        for (auto [m, k] : llvm::enumerate(of))
+          if (k)
+            rate = math.select(nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, p,
+                                                        math.index(m)),
+                               a[3 + k], rate);
+      }
+      Value decay = math.expAndExpm1(math.neg(math.mul(a[2], rate))).first;
       return emitSum(nb, l, a[0], emitProduct(nb, l, decay, a[1], elem, false), elem);
+    };
+  } else if (auto echoes = dyn_cast<EchoSignalsOp>(op)) {
+    inputs = {echoes.getTimes(), echoes.getRates()};
+    maps = {map(rank, 0, 1), map(rank, 1, rank), map(rank, 0, rank)};
+    sizes = tensor::getMixedSizes(b, loc, echoes.getTimes());
+    llvm::append_range(sizes, tensor::getMixedSizes(b, loc, echoes.getRates()));
+    body = [=](OpBuilder &nb, Location l, ValueRange a) {
+      Math math{nb, l, cast<FloatType>(a[0].getType()), 1};
+      auto part = [&](Value v) { return math.neg(math.mul(a[0], v)); };
+      Value left = math.expAndExpm1(part(nb.create<complex::ReOp>(l, a[1]))).first;
+      auto [sine, cosine] = math.sincos(part(nb.create<complex::ImOp>(l, a[1])));
+      return nb.create<complex::CreateOp>(l, elem, math.mul(left, cosine), math.mul(left, sine))
+          .getResult();
+    };
+  } else if (auto weigh = dyn_cast<WeighOp>(op)) {
+    inputs = {weigh.getBy(), weigh.getSeries()};
+    SmallVector<AffineExpr> at{dim(0)};
+    for (unsigned d = 2; d < rank; ++d)
+      at.push_back(dim(d));
+    const unsigned axes = cast<RankedTensorType>(inputs[0].getType()).getRank();
+    maps = {map(rank, 0, axes), AffineMap::get(rank, 0, at, b.getContext()), map(rank, 0, rank)};
+    sizes = tensor::getMixedSizes(b, loc, inputs[1]);
+    sizes.insert(sizes.begin() + 1, tensor::getMixedSize(b, loc, inputs[0], 1));
+    body = [=](OpBuilder &nb, Location l, ValueRange a) {
+      return emitProduct(nb, l, a[0], a[1], elem, false);
     };
   } else if (auto series = dyn_cast<SeriesOp>(op)) {
     inputs = {series.getJac(), series.getMaps()};
@@ -1548,7 +1624,7 @@ struct LowerToLinalgPass
 
     SmallVector<Operation *> places;
     getOperation().walk([&](Operation *op) {
-      if (isa<DecaysOp, SeriesOp, AccumulateOp>(op))
+      if (isa<DecaysOp, EchoSignalsOp, SeriesOp, WeighOp, AccumulateOp>(op))
         places.push_back(op);
     });
     for (Operation *op : places) {

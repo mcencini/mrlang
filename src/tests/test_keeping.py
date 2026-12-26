@@ -109,6 +109,105 @@ def test_a_gradient_of_several_patches_at_a_time(device, memory):
             assert rel(a, b) < 1e-5
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("patch", [6, 5])
+@pytest.mark.parametrize("block", [mr.ADMMBlock, mr.ISTBlock])
+def test_a_gradient_is_written_over_the_one_nobody_needs(
+    device, patch, block, monkeypatch
+):
+    pull, over = _denoiser._Job.pull, []
+
+    def seen(job, g, *given):
+        made = pull(job, g, *given)
+        over.append(made[0] is g)
+        return made
+
+    monkeypatch.setattr(_denoiser._Job, "pull", seen)
+    found = trained(block, device, patch)[0]
+    if _tape._ALONE is not None:
+        # ISTA ends with the network, whose gradient there is the user's, and starts
+        # from zeros, which need none.
+        want = {mr.ADMMBlock: [True] * 2, mr.ISTBlock: [False, False, True, False]}[
+            block
+        ]
+        assert over == (want if patch == 6 else [False] * len(want))
+    monkeypatch.setattr(_tape, "alone", lambda t: False)
+    for a, b in zip(found, trained(block, device, patch)[0], strict=True):
+        assert rel(a, b) < 1e-5
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_calls_of_one_network_share_a_sum(device, monkeypatch):
+    """One backward pass has one set of gradients, whoever calls the network, and two
+    graphs that are there at once have one each."""
+    pull, shared = _denoiser._Job.pull, []
+
+    def seen(job, g, flat, sigma, weights, needs, totals=None, spent=False):
+        shared.append(totals is not None)
+        return pull(job, g, flat, sigma, weights, needs, totals, spent)
+
+    monkeypatch.setattr(_denoiser._Job, "pull", seen)
+    torch.manual_seed(0)
+    net = Net().to(device)
+    D = mr.Denoiser(net, 6, device=device, dtype=None, randshift=False)
+    x = cplx(N, N, N, seed=4).to(device)
+
+    def loss(k):
+        return D(D(k * x)).abs().square().sum()
+
+    def grads(*losses):
+        net.zero_grad()
+        for one in losses:
+            one.backward()
+        return [p.grad.clone() for p in net.parameters()]
+
+    want = [a + b for a, b in zip(grads(loss(1)), grads(loss(2)), strict=True)]
+    assert shared == [False, True] * 2
+    one, two = loss(1), loss(2)
+    for a, b in zip(grads(one, two), want, strict=True):
+        assert rel(a, b) < 1e-5
+    assert shared == [False, True] * 4
+    for a, b in zip(grads(loss(1) + loss(2)), want, strict=True):
+        assert rel(a, b) < 1e-5
+    assert shared[8:] == [False, True, True, True]
+    made = D(x)
+    assert _denoiser._LAST[net]() is not None
+    del made  # a graph that is not used is gone at once
+    assert _denoiser._LAST[net]() is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("patch", [6, 5, None])
+def test_images_wait_as_the_network_takes_them(device, patch, monkeypatch):
+    """In half precision: the same numbers as without, up to the summing."""
+    if patch is None:
+        patch = 12
+    monkeypatch.setenv("MRLANG_HALVES", "1")
+    monkeypatch.setattr(_stream, "aside", lambda t, size=None: t.cpu().clone())
+    rough, made = _denoiser._Job._rough, []
+
+    def seen(job, flat):
+        made.append(rough(job, flat))
+        return made[-1]
+
+    monkeypatch.setattr(_denoiser._Job, "_rough", seen)
+    found = []
+    for on in (False, True):
+        monkeypatch.setattr(_denoiser, "_leaves", lambda t, on=on: on)
+        torch.manual_seed(0)
+        net = Net().to(device)
+        D = mr.Denoiser(net, patch, device=device, dtype=torch.bfloat16, seed=3, scale=None)  # fmt: skip # noqa: E501
+        x = cplx(2, N, N, N, seed=4).to(device)
+        x[0, :6] = 0  # patches that are not run
+        x.requires_grad_()
+        D(x).abs().square().sum().backward()
+        found.append([x.grad, *(p.grad for p in net.parameters())])
+        assert (made[-1] is not None) is on
+    assert made[-1].dtype == torch.bfloat16 and made[-1].shape == (*x.shape, 2)
+    for a, b in zip(*found, strict=True):
+        assert rel(a, b) < 1e-3
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("block", [mr.ADMMBlock, mr.FISTABlock])
 def test_images_wait_for_their_gradient_in_host_memory(block, monkeypatch):
@@ -347,6 +446,7 @@ def test_what_waits_elsewhere_comes_back_early(name, monkeypatch):
             taken.append(self)
             return self.t
 
+    monkeypatch.setattr(_stream, "_LARGE", 0)
     monkeypatch.setattr(_stream, "aside", lambda t, size=None: t.clone())
     monkeypatch.setattr(_stream.Early, "start", Early)
     for a, b in zip(unrolled(name, "cpu"), want, strict=True):

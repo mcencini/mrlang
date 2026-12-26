@@ -1,13 +1,12 @@
 # MRLang
 
-A domain-specific language for MRI reconstruction, embedded in Python and MATLAB.
+A domain-specific language for MRI reconstruction, embedded in Python.
 
 Research use only. MRLang is not a medical device.
 
 Kernels are compiled ahead of time with MLIR; see [src/README.md](src/README.md).
 
-> **Status**: Early design phase — see [AGENT.md](AGENT.md) for the full design
-> document, development roadmap (Section 10), and open questions (Section 7).
+The first design document, with the goals of the language, is [AGENT.md](AGENT.md).
 
 ## Installation
 

@@ -5,6 +5,7 @@ import ctypes
 import card_on_host
 import pytest
 import torch
+from mrlang import _layout
 
 pytestmark = pytest.mark.skipif(
     card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir(),
@@ -20,12 +21,17 @@ def table(values):
 def turned(tmp_path_factory):
     lib = card_on_host.library("solvers", tmp_path_factory.mktemp("turned"))
     fn = lib.mrlang_cuda_turned
+    fn.argtypes = [
+        *(ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64)) * 2,
+        *(ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_void_p),
+    ]
 
     def run(x, y):
         given = [ctypes.c_void_p(x.data_ptr()), table(x.stride())]
         into = [ctypes.c_void_p(y.data_ptr()), table(y.stride())]
         return fn(*given, *into, table(x.shape), x.element_size(), None)
 
+    run.fn = fn
     return run
 
 
@@ -47,3 +53,22 @@ def test_what_it_leaves_alone(turned):
     x = torch.zeros(2, 3, 4, 5, dtype=torch.complex64)
     assert turned(x, x.clone()) == 1
     assert turned(x.to(torch.complex128), x.permute(3, 1, 2, 0)) == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.float32, torch.bfloat16])
+def test_a_tensor_in_one_piece(turned, dtype):
+    """``_layout.by_squares``, whatever axis comes last; numbers in two parts too."""
+    fn = turned.fn
+    x = torch.randn(2, 9, 33, 40).to(dtype)
+    pairs = torch.randn(2, 9, 33, 40, 2).to(dtype)
+    for order in [(0, 3, 1, 2), (3, 0, 1, 2), (3, 2, 1, 0)]:
+        given = [x.permute(order), x.permute(order)[1:], x[0].permute(2, 0, 1)]
+        for y in (*given, pairs.permute(*order, 4)):
+            made = _layout.by_squares(fn, y, None)
+            assert made is None or torch.equal(made, y.contiguous())
+    y = (
+        pairs.permute(0, 3, 1, 2, 4)
+        if dtype == torch.bfloat16
+        else x.permute(3, 0, 1, 2)
+    )
+    assert _layout.by_squares(fn, y, None) is not None
