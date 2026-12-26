@@ -9,8 +9,8 @@ the time of every launch, by the name of its kernel.
 
 import argparse
 import contextlib
+import ctypes
 import json
-import os
 import pathlib
 import sys
 
@@ -20,6 +20,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "src/tests")]
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_epi import CASES, lattice, scene, timed, way  # noqa: E402
+from mrlang import _runtime  # noqa: E402
 
 
 def launches(call):
@@ -55,13 +56,15 @@ def main():
     parser.add_argument("--way", choices=("back", "there", "grappa"), default="back")
     parser.add_argument("--case", choices=CASES, default="col32")
     parser.add_argument("--slab", type=int)
+    parser.add_argument("--beside", help="a library asked before the installed ones")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--profile", action="store_true")
     a = parser.parse_args()
     device = torch.device(a.device)
-    new = "MRLANG_KERNELS" in os.environ
-    row = {"way": a.way, "case": a.case, "slab": a.slab, "new": new}
+    if a.beside:
+        _runtime._libraries("cuda", False).insert(0, ctypes.CDLL(a.beside))
+    row = {"way": a.way, "case": a.case, "slab": a.slab, "beside": a.beside}
     held = mr.memory(slab=a.slab) if a.slab else contextlib.nullcontext()
     with held:
         if a.way == "grappa":
