@@ -457,6 +457,8 @@ host memory to host memory, ms / MiB added on the card (`bench/epi_whole.py`):
 |---|---|---|
 | CG | 60.1 / 314 | 50.8 / 239 |
 | CG with a field map | 106 / 366 | 110 / 131 |
+| total variation | 99.5 / 392 | 85.9 / 279 |
+| total variation with a field map | 174 / 445 | 174 / 183 |
 | a frame of a series | 151 / 998 | 61.7 / 403 |
 | a frame of a series with a field map | 205 / 1063 | 125 / 294 |
 
@@ -464,7 +466,8 @@ The images agree to the last figure given. The series gained in two ways more. T
 the short transforms its normal operator had (`_layout.one_way`), and an echo train with a field map reads a list of lines
 (`LineTimes.from_lines`), so that a frame goes to the card as its acquired lines; as many images are solved for together as
 take the memory of those lines, here one. The maps, the pattern and the field map stay on the card, and the tables and
-plans made of them for the first frame serve all. ADMM and FISTA still keep complex images.
+plans made of them for the first frame serve all. ADMM
+keeps pairs too: its finite differences and its shrinkage work on real numbers there. FISTA still has complex images.
 
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
