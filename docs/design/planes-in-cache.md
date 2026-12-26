@@ -152,6 +152,18 @@ A complex basis takes as long as a real one (1.49 for 1.45 ms). Ten steps of CG 
 On a processor (4 cores, 8 coils, 4 coefficients) 8 contrasts of 256^2 went from 250 to 28 ms and one slice of
 384^2 from 9.4 to 7.1; `_cost.columned_with_basis` says from which size on.
 
+#### Slices excited together
+
+Phases of the slices' own (`slice_phase`) make one matrix a line across slices and
+coefficients, `sets * coefficients` in a row, so this kernel takes them too, for up to 8
+images. The coefficients of a slice share its map: `each` of `mri.multiply` says so, and the
+kernel reads a map once for all of them (`Series.sets`). Frames and contrasts of the slices
+are images beside each other (`_encodings._slices_in_one_pass`). Two cases stay out of it:
+
+- **Regular lines without a basis**, whose transforms are shorter (`_lattice`).
+- **Phases that move slices by whole places** (CAIPIRINHA): maps and images are moved instead, and
+  the slices add up before the transform (`_encodings._moved`).
+
 Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
 and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.
 
