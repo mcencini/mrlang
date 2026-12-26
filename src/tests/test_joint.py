@@ -678,8 +678,7 @@ def test_images_of_a_coil_together_on_the_host(kind, maps, tmp_path):
         x, a, b = cplx(maps, voxels, seed=4), *cplx(2, frames, maps, seed=5)
         rate, after = torch.rand(1, voxels), torch.rand(3)
         times = [2, 0, 1, 1, 2]
-        at = torch.tensor([[0, t] for t in times])
-        w = Factors(None, None, x, a, b, at, [0] * maps, 0, 1, rate, after)
+        w = Factors(x, a, b, after[times], rate)
         full = b[..., None] * torch.exp(-after[times][:, None, None] * rate)
         full = a[..., None] + full
         signals, of = (full * x)[:, 1:].sum(1), None
@@ -778,18 +777,25 @@ def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     seen = Seen(*[t.data_ptr() for t in (S, s, w)], 1.0, maps, COILS, frames, voxels)
     seen.real = kind == "real"
     if kind in ("a product", "decays"):  # one map of the signal, two of its parts
-        L, D, x = (cplx(n, voxels, seed=10 + n) for n in (2, 4, 3))
-        D, a, b = D.real.reshape(2, 2, voxels), *cplx(2, frames, maps, seed=9)
-        at, slot = [[1, 0], [0, 1]], [0, 1, 0]
-        made = Factors(L, D, x, a, b, at, slot, 1, 1)
-        if kind == "decays":  # computed there, for one echo that is not given
-            rates, after = 20 * D[0].abs() - 1, torch.tensor([0.3, 0.02])
-            L, D = torch.ones_like(L), torch.exp(-after[:, None, None] * rates)
-            made = Factors(None, None, x, a, b, at, slot, 1, 1, rates, after)
+        x, echo, rates = (
+            cplx(3, voxels, seed=10),
+            cplx(voxels, seed=11),
+            cplx(2, voxels),
+        )
+        rates, a, b = rates.real, *cplx(2, frames, maps, seed=9)
+        after, late, slot = (
+            torch.tensor([0.3, 0.02]),
+            torch.tensor([0.4, 0.1]),
+            [0, 1, 0],
+        )
+        how = dict(late=late, echo=echo) if kind == "a product" else {}
+        L = torch.exp(-late[:, None] * echo) if how else torch.ones(frames, voxels)
+        D = torch.exp(-after[:, None, None] * rates)
+        made = Factors(x, a, b, after, rates, slot=slot, linear=1, signals=1, **how)
         seen.real, seen.s = Factors.REAL, None
         seen.w = ctypes.addressof(made.of(0))
-        for t, (e, i) in enumerate(at):
-            w[t] = L[e] * (a[t][:, None] + b[t][:, None] * D[i, slot])
+        for t in range(frames):
+            w[t] = L[t] * (a[t][:, None] + b[t][:, None] * D[t, slot])
             s[t] = (w[t, 1:] * x[1:]).sum(0)
             w[t, 0] = a[t, 0] * s[t]
 
