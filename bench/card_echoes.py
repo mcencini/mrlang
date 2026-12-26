@@ -14,7 +14,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / p) for p in ("bench", "src/tests", "tools")]
+sys.path[:0] = [str(ROOT / p) for p in ("src", "bench", "src/tests", "tools")]
 
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
