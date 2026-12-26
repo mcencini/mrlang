@@ -1,10 +1,10 @@
-# Factors 11 and 13 in the kernel for short ones (light) or not (three, of the folder beside).  Usage: run.sh CODE_FOLDER
+# Factors 11 and 13 in kernels of their own (wide) or not (three, of the folder beside).  Usage: run.sh CODE_FOLDER
 prlimit --core=1:1 --pid $$; export PYTHONFAULTHANDLER=1
 . ~/mrlang-a40/env.sh; HERE=$(cd "$(dirname "$0")" && pwd)
 export PYTHONPATH=$1/src; cd "$1/src" || exit 1
-O=$HOME/mrlang-a40/runs/planes-light; [ -f "$HERE/three.so" ] || cp "$HERE/../three/three.so" "$HERE/"; mkdir -p "$O"; rm -f "$O"/*.txt
+O=$HOME/mrlang-a40/runs/planes-wide; [ -f "$HERE/three.so" ] || cp "$HERE/../three/three.so" "$HERE/"; mkdir -p "$O"; rm -f "$O"/*.txt
 while read -r CASE; do
-  for N in three light; do
+  for N in three wide; do
     for PLANES in 1 0; do
       printf '%-6s planes=%s ' $N $PLANES >> "$O/times.txt"
       env MRLANG_WISDOM=0 MRLANG_LINES=1 MRLANG_LINES_LIBRARY=$HERE/$N.so $( [ $PLANES = 0 ] && echo MRLANG_PLANES=0 ) flock ~/a40.lock timeout 300 \

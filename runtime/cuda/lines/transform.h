@@ -170,13 +170,22 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 
 /* A card gives every thread of a kernel the registers of its hungriest stage,
  * and holds fewer threads the more they are.  So the lengths that come up most,
- * powers of two times 3, 5, 7, 11, 13 or two or three of these, have kernels of their own
- * (`Light`), without the stage for any factor up to 31, which `Heavy` has for
- * all the others.  `Length` alone is every length in one kernel. */
+ * powers of two times 3, 5, 7 or two or three of these, have kernels of their own
+ * (`Light`).  Those with an 11 or a 13 too (`Wide`): in `Light` these stages cost
+ * volumes of 96^3 and 128^3 4 % on an A40, in `Heavy` they took 256 x 176^2 from 6.2 ms
+ * to 9.6.  `Heavy` has the stage for any factor up to 31, for all the others.
+ * `Length` alone is every length in one kernel. */
 struct Light : Length {};
+struct Wide : Length {};
 struct Heavy : Length {};
 
 MRLANG_BOTH bool is_light(const Length& l)
+{
+	return (l.outer <= 7) && (l.second <= 7);
+}
+
+/* `Wide` takes the lengths of `Light` as well, for two lengths in one kernel. */
+MRLANG_BOTH bool is_wide(const Length& l)
 {
 	const auto short_one = [](unsigned m) { return (m <= 7) || (11 == m) || (13 == m); };
 
@@ -750,6 +759,7 @@ template <class L>
 struct direct {
 
 	static constexpr bool light = std::is_same<L, Light>::value, heavy = std::is_same<L, Heavy>::value;
+	static constexpr bool wide = std::is_same<L, Wide>::value;
 
 	template <class... Args>
 	MRLANG_DEVICE static void forward(cplx* tile, Row Q, unsigned T, unsigned P, unsigned len, unsigned m, Args... args)
@@ -761,6 +771,9 @@ struct direct {
 
 			if (5 == m)
 				return odd_forward<5>(tile, Q, T, P, len, m, args...);
+		}
+
+		if constexpr (wide) {
 
 			if (11 == m)
 				return odd_forward<11>(tile, Q, T, P, len, m, args...);
@@ -769,7 +782,7 @@ struct direct {
 				return odd_forward<13>(tile, Q, T, P, len, m, args...);
 		}
 
-		odd_forward<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
+		odd_forward<(light || wide) ? 7 : 0>(tile, Q, T, P, len, m, args...);
 	}
 
 	template <class... Args>
@@ -782,6 +795,9 @@ struct direct {
 
 			if (5 == m)
 				return odd_inverse<5>(tile, Q, T, P, len, m, args...);
+		}
+
+		if constexpr (wide) {
 
 			if (11 == m)
 				return odd_inverse<11>(tile, Q, T, P, len, m, args...);
@@ -790,7 +806,7 @@ struct direct {
 				return odd_inverse<13>(tile, Q, T, P, len, m, args...);
 		}
 
-		odd_inverse<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
+		odd_inverse<(light || wide) ? 7 : 0>(tile, Q, T, P, len, m, args...);
 	}
 };
 
