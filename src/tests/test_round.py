@@ -17,7 +17,8 @@ import cases  # noqa: E402
 import round as rounds  # noqa: E402
 
 ROW = {"card": "a card", "ms": 10.0, "spread": 0.01, "peak_mib": 100.0, "held_mib": 9}
-ROW |= {"setup_mib": 200, "own_mib": 900, "error": 1e-3, "reference": "the truth"}
+ROW |= {"setup_mib": 200, "own_mib": 900, "reserved_mib": 800}
+ROW |= {"error": 1e-3, "reference": "the truth"}
 ROW |= {"sketch": [3.0, 4.0], "noise": 0.0}
 
 
@@ -32,6 +33,7 @@ def said(capsys, was=None, **now):
     [
         ({"ms": 10.5}, "slower"),
         ({"peak_mib": 110.0}, "larger  a: peak"),
+        ({"reserved_mib": 840}, "larger  a: reserved"),
         ({"own_mib": 940}, "larger  a: own"),
         ({"error": 2e-3}, "less accurate"),
         ({"error": float("nan")}, "less accurate"),
