@@ -146,10 +146,23 @@ inline const cplx *turns_of(int device, unsigned N) {
 #endif
 }
 
+// Whether a small grid that the image fills well is left to cuFFT.  A40, 8 coils, time
+// of these passes over cuFFT's, forward / adjoint, at an upsampling of 1.25: 32^3 1.72 /
+// 1.48, 64^3 1.28 / 1.12, 96^3 1.03 / 0.94, 128^3 0.92 / 0.90, 192^3 0.91 / 0.94; at 2:
+// 32^3 1.02 / 1.01, 64^3 0.60 / 0.68, 192^3 0.56 / 0.56.
+inline bool small_and_full(const int fine[3], const int64_t modes[3]) {
+#ifdef MRLANG_CARD_ON_HOST // tests of these passes are small
+  return false;
+#else
+  const int64_t grid = (int64_t)fine[0] * fine[1] * fine[2];
+  return grid < (1 << 21) && 3 * modes[0] * modes[1] * modes[2] > grid;
+#endif
+}
+
 // Whether a grid is transformed so: three axes of lengths the short kernel takes, and
 // an image no larger.
 inline bool by_lines(int dim, const int fine[3], const int64_t modes[3], int device) {
-  if (dim != 3)
+  if (dim != 3 || small_and_full(fine, modes))
     return false;
   for (int d = 0; d < 3; ++d) {
     mrlang_lines::Length l;
