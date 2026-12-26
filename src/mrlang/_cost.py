@@ -115,7 +115,7 @@ def scattered(count: int, copy: int, budget: int, inside: bool) -> bool:
 
 
 def copied_on_card(applications: int, copy: int, points: int, spare: int) -> bool:
-    """Whether a solve on a card copies the coil maps once into the order it works in."""
+    """Whether a solve on a card copies the coil maps once, into its own order."""
     return extension().copied_on_card(applications, copy, points, spare)
 
 
