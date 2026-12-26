@@ -143,8 +143,12 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
     With `corner` the input keeps its place at the start of every dimension
     and the zeros follow it: the zero-fill of a convolution taken on a longer
     grid, where no origin has to stay centred.
+
+    With `wraps` its index n/2 goes to index 0, and those before it to the end of
+    the axis: a transform of the grid is then centred about the image's middle
+    without being a centred one (the fine grid of `mri.grid`).
   }];
-  let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner);
+  let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner, UnitAttr:$wraps);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$sizes attr-dict `:` type($result)";
   let hasVerifier = 1;
@@ -1034,6 +1038,31 @@ def MRI_EchoesKernelBufferOp : MRI_Op<"echoes_kernel_buffer"> {
     $folds (`scale` $scale^ `:` type($scale))? attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
     `,` type($weights) `,` type($steps) `,` type($into)
   }];
+}
+
+def MRI_GridOp : MRI_Op<"grid", [Pure]> {
+  let summary = "Samples read off a fine grid about them; the adjoint spreads.";
+  let description = [{
+    `(coils, z, y, x)` to `(coils, samples)`: every sample is the sum of the grid
+    about its place, frequency 0 first, times the values of a short kernel there, and
+    times its weight.  A weight that is stored once for all samples (a stride of
+    zero) stands for one.
+
+    With `rows`, `(coefficients, parts)`, the domain is `(coils, coefficients, z, y,
+    x)` and the samples are the sum over the coefficients, each times its row, which
+    has one value for so many consecutive samples as there are samples to a part:
+    a temporal basis, or the time segments of a field map.
+
+    With the transform of a zero-filled image before it (`mri.pad` with `wraps`), and
+    the image divided by the kernel's transform before that, it is a non-uniform
+    Fourier transform.  Where the samples lie is not in the operator: the sums are
+    no code of the compiler's, and a kernel that has this factor calls them
+    (runtime/cuda/lines/samples.h).
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$rows);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$weights (`rows` $rows^)? attr-dict `:` type($weights) (`,` type($rows)^)? `to` type($result)";
+  let hasVerifier = 1;
 }
 
 #endif // MRLANG_MRI_OPS

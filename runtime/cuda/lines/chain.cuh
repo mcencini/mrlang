@@ -8,8 +8,8 @@
  * of it in registers, and on the way back the first.  Which of the two axes is cut follows
  * from the lengths (`mrlang::planes::chain_cut_of`).
  *
- * `Side`: load(g, z, y, x) and store(g, v, z, y, x) at places of the block, there(g, v, z, y, x)
- * and back(...), the weights at a frequency x of the row (z, y).  `Turn`: mid(g, v, z, y, x),
+ * `Sides`: load(g, z, y, x) and store(g, v, z, y, x) at places of the block, there(g, v, z, y, x)
+ * and back(...), the weights at a frequency x of the row (z, y).  `Middle`: mid(g, v, z, y, x),
  * what lies between the transforms there and back.  Centred transforms there and back are
  * plain ones with the weights read half a period on (`period`, lines.cuh).
  *
@@ -225,7 +225,7 @@ bool launch_chain_side(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 }
 
 template <unsigned S, unsigned T, class Op>
-bool launch_chain_turn(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
+bool launch_chain_columns(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 {
 	static const Room room = room_of(chain_turn_kernel<S, T, Op>);
 	const unsigned P = m.P[1 - m.axis];
@@ -251,27 +251,57 @@ bool pass_chain_side(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 	}
 }
 
+template <unsigned S, class Op>
+bool launch_chain_turn(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	return (MORE == cube_columns(m.P[1 - m.axis], S)) ? launch_chain_columns<S, MORE>(m, op, grid, stream)
+							: launch_chain_columns<S, FEW>(m, op, grid, stream);
+}
+
 template <class Op>
 bool pass_chain_turn(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 {
-	const auto go = [&](auto s) {
-
-		constexpr unsigned S = decltype(s)::value;
-
-		return (MORE == cube_columns(m.P[1 - m.axis], S)) ? launch_chain_turn<S, MORE>(m, op, grid, stream)
-								: launch_chain_turn<S, FEW>(m, op, grid, stream);
-	};
-
 	switch (m.S) {
-	case 8: return go(std::integral_constant<unsigned, 8>{});
-	case 10: return go(std::integral_constant<unsigned, 10>{});
-	case 12: return go(std::integral_constant<unsigned, 12>{});
-	case 16: return go(std::integral_constant<unsigned, 16>{});
+	case 8: return launch_chain_turn<8>(m, op, grid, stream);
+	case 10: return launch_chain_turn<10>(m, op, grid, stream);
+	case 12: return launch_chain_turn<12>(m, op, grid, stream);
+	case 16: return launch_chain_turn<16>(m, op, grid, stream);
 	default: return false;
 	}
 }
 
 } // namespace mrlang_lines
 
+/* The parts of a unit with a chain (MRLANG_FIRST, lines.cuh), as those with a cube: 4 to 6
+ * hold the rows by W, 7 and 8 the turn by S. */
+#define MRLANG_CHAIN_ROWS(W, SIDES, HOW) \
+	HOW template bool mrlang_lines::launch_chain_side<W, true, SIDES>(const mrlang_lines::Chain&, SIDES, mrlang_lines::cplx*, cudaStream_t); \
+	HOW template bool mrlang_lines::launch_chain_side<W, false, SIDES>(const mrlang_lines::Chain&, SIDES, mrlang_lines::cplx*, cudaStream_t);
+#define MRLANG_CHAIN_TURN(S, MID, HOW) \
+	HOW template bool mrlang_lines::launch_chain_turn<S, MID>(const mrlang_lines::Chain&, MID, mrlang_lines::cplx*, cudaStream_t);
+
+#ifndef MRLANG_PART
+#define MRLANG_CHAINS(SIDES, MID)
+#elif 0 == MRLANG_PART
+#define MRLANG_CHAINS(SIDES, MID) \
+	MRLANG_CHAIN_ROWS(8, SIDES, extern) MRLANG_CHAIN_ROWS(16, SIDES, extern) MRLANG_CHAIN_ROWS(24, SIDES, extern) \
+	MRLANG_CHAIN_TURN(8, MID, extern) MRLANG_CHAIN_TURN(10, MID, extern) \
+	MRLANG_CHAIN_TURN(12, MID, extern) MRLANG_CHAIN_TURN(16, MID, extern)
+#elif 4 == MRLANG_PART
+#define MRLANG_CHAINS(SIDES, MID) MRLANG_CHAIN_ROWS(8, SIDES, )
+#elif 5 == MRLANG_PART
+#define MRLANG_CHAINS(SIDES, MID) MRLANG_CHAIN_ROWS(16, SIDES, )
+#elif 6 == MRLANG_PART
+#define MRLANG_CHAINS(SIDES, MID) MRLANG_CHAIN_ROWS(24, SIDES, )
+#elif 7 == MRLANG_PART
+#define MRLANG_CHAINS(SIDES, MID) MRLANG_CHAIN_TURN(8, MID, ) MRLANG_CHAIN_TURN(10, MID, )
+#elif 8 == MRLANG_PART
+#define MRLANG_CHAINS(SIDES, MID) MRLANG_CHAIN_TURN(12, MID, ) MRLANG_CHAIN_TURN(16, MID, )
+#endif
+
+#endif
+
+#ifndef MRLANG_CHAINS	/* no such launches here */
+#define MRLANG_CHAINS(SIDES, MID)
 #endif
 #endif /* MRLANG_CHAIN_CUH */

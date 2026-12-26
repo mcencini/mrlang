@@ -30,7 +30,15 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
-from mrlang import _apply, _coils, _encodings, _lattice, _layout, _wave  # noqa: E402
+from mrlang import (  # noqa: E402
+    _apply,
+    _coils,
+    _encodings,
+    _gridded,
+    _lattice,
+    _layout,
+    _wave,
+)
 from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
@@ -928,6 +936,62 @@ def _turned(shape) -> mr.LinearOperator:
         leg = F.H @ Ramp(shape, numbers, 2 - axis) @ F
         T = leg if T is None else leg @ T
     return T
+
+
+def grid_catalog() -> list[mr.LinearOperator]:
+    """Volumes with samples off the grid (``_gridded``): forward, adjoint and normal, of
+    maps, given in full or as k-space kernels, of images of their own, with a temporal
+    basis, and with the time segments of a field map, one image times a phase each.
+    Kernels of a card's lines library only."""
+    small, fine, count, rank = (4, 4, 4), (6, 6, 6), 8, 3
+    lines = [r(4)] * 3
+    ops = []
+
+    def add(first, rows=None):
+        lead = (2,) if rows is None else (2, rank)
+        core = _gridded.transform(lead, small, fine, lines, count, c(count), rows)
+        there = [*core, *(first._factors() if first is not None else ())]
+        back = [f.H for f in reversed(there)]
+        ops.extend(map(_gridded.product, (there, back, back + there)))
+
+    for storage in (None, torch.bfloat16):
+        add(mr.Coils(c(2, *small), small, storage))
+        C = mr.Coils(c(2, 1, *small), (rank, *small), storage)
+        add(C, c(rank, 4))
+        add(C @ mr.Multiply(c(rank, *small), small), c(rank, 4))
+    add(None)
+    add(None, c(rank, 4))
+    phases = mr.Multiply(c(rank, *small), small)
+    for scale in (None, r(*small)):  # one over the root sum of squares (nlinv)
+        for image in (small, (rank, *small)):
+            C = _coils.Made(mr.CoilKernels(c(2, 3, 3, 3), image))
+            if scale is not None:
+                C = C @ mr.Diagonal(scale, image)
+            rows = None if image == small else c(rank, 4)
+            add(C, rows)
+            if rows is not None:
+                add(C @ phases, rows)
+    return ops
+
+
+def made_catalog() -> list[mr.LinearOperator]:
+    """Normal products of a volume on the grid, alone and with a temporal basis, between
+    maps that a card's kernel makes where it reads and writes the image
+    (runtime/cuda/lines/half_made.cuh).  Kernels of a card's lines library only."""
+    small, ops = (2, 2, 2), []
+    for lead, weights in (((), r), ((2,), r), ((2,), c)):
+        image = (*lead, *small)
+        C = _coils.Made(mr.CoilKernels(c(2, 3, 3, 3), image))
+        first = len(C.oshape) - 3
+        F = mr.FFT(C.oshape, axes=(first, first + 1, first + 2))
+        if lead:
+            K = mr.Mix(weights(3, *small), C.oshape, axis=1, packed=True)
+        else:
+            K = mr.Diagonal(weights(*small), C.oshape)
+        N = C.H @ F.H @ K @ F @ C
+        S = mr.Diagonal(r(*small), image)  # one over the root sum of squares (nlinv)
+        ops += [N, S @ N @ S]
+    return ops
 
 
 def model_catalog() -> list[mr.LinearOperator]:

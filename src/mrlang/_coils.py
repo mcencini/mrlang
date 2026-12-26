@@ -265,6 +265,11 @@ class CoilKernels(Coils):
             self._scratch[key] = self.scale.to(device)
         return self._scratch[key]
 
+    def on(self, device: torch.device) -> CoilKernels:
+        """The same with what it keeps on ``device``."""
+        kernels, scale = self.kernels.to(device), self._scale_on(device)
+        return CoilKernels(kernels, self.ishape, self.oversampling, scale)
+
     #: What the memory planner adds per coil of a slab: its maps.
     @property
     def _inflated_bytes(self) -> int:

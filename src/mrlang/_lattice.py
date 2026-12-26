@@ -586,6 +586,12 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     the acquired lines alone, else ``op``."""
     if type(op) is not _Compose or dtype != torch.complex64:
         return op
+    if (gridded := ("gridded", device)) not in op._kept:
+        from . import _gridded
+
+        op._kept[gridded] = _gridded.whole(op, device)
+    if op._kept[gridded] is not None:
+        return op._kept[gridded]
     if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
         return op
     key = "short", device
@@ -605,8 +611,8 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
                 or _shortened(op, device)
                 or _layout.apart(op, device)
             )
-            if made is not None:
-                made = _layout.maps_inside(made, device) or made
+            if made is not None or device.type == "cuda":
+                made = _layout.maps_inside(made or op, device) or made
             some = _on_lines(made or op)
             if some is not None and made is not None:
                 some._short_why = getattr(made, "_short_why", None)

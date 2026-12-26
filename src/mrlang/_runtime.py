@@ -274,11 +274,22 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             room.restype = ctypes.c_int64
             room.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             lib.mrlang_cuda_nufft_bits.restype = ctypes.c_int64
-            lib.mrlang_cuda_nufft_bits.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.mrlang_cuda_nufft_bits.argtypes = [ctypes.c_void_p]
             lib.mrlang_cuda_nufft_tune.argtypes = [ctypes.c_int, ctypes.c_int]
             lib.mrlang_cuda_nufft_tune.restype = None
             lib.mrlang_cuda_nufft_stages.argtypes = [ctypes.c_void_p]
             lib.mrlang_cuda_nufft_stages.restype = None
+            lib.mrlang_cuda_nufft_samples.argtypes = [
+                *[ctypes.c_void_p] * 3,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            lib.mrlang_cuda_nufft_grid.argtypes = [ctypes.c_void_p] * 2
+            lib.mrlang_cuda_nufft_kernel.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
             lib.mrlang_cuda_nufft_release.argtypes = [ctypes.c_void_p]
             lib.mrlang_cuda_nufft_release.restype = None
         getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
@@ -887,6 +898,9 @@ def _lines_entries(lib):
     lib.mrlang_lines_forget.restype = None
     lib.mrlang_lines_ends.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_ends.restype = None
+    if hasattr(lib, "mrlang_lines_samples"):
+        lib.mrlang_lines_samples.argtypes = [ctypes.c_void_p]
+        lib.mrlang_lines_samples.restype = None
     lib.mrlang_lines_marked_wait.argtypes = [ctypes.c_void_p]
     lib.mrlang_lines_marked_wait.restype = ctypes.c_int
     # Blocks are found for the passes with our own transform (climb.h).
@@ -1397,6 +1411,38 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
     run.in_place = in_place if "mri.ramp" in text and knows else None
     return run
+
+
+def gridded_takes(shape, size) -> bool:
+    """Whether the kernels of ``gridded_kernel`` take images of ``shape`` on fine grids
+    of ``size``, both (z, y, x)."""
+    lib = lines()
+    if lib is None or not hasattr(lib, "mrlang_lines_grid_takes"):
+        return False
+    kind = ctypes.c_int64 * 3
+    return bool(lib.mrlang_lines_grid_takes(kind(*shape), kind(*size)))
+
+
+def gridded_kernel(op):
+    """The kernel of a product with ``_gridded.Grid``, as a function of its samples
+    (``_gridded.Samples``) and arguments that says whether it took them, or None where
+    there is none: a card's only, and nothing else computes such a product."""
+    from ._linop import form
+
+    lib = lines()
+    text = form(op, device="cuda")[0]
+    if lib is None or not hasattr(lib, symbol(text, True)):
+        return None
+    run = _line_kernel(text, None, [lib])
+
+    def told(samples, *args) -> bool:
+        lib.mrlang_lines_samples(ctypes.addressof(samples))
+        try:
+            return run(*args, instead=False)
+        finally:
+            lib.mrlang_lines_samples(None)
+
+    return told
 
 
 def counters(kind: str = "cpu") -> dict[str, int]:

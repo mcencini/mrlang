@@ -163,6 +163,30 @@ LogicalResult PadOp::verify() {
     return emitOpError("needs the ")
            << domain.getRank() << " domain sizes followed by the "
            << domain.getRank() << " codomain sizes";
+  if (getCorner() && getWraps())
+    return emitOpError("has its zeros in one place: corner or wraps");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// mri.grid
+//===----------------------------------------------------------------------===//
+
+LogicalResult GridOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  auto weights = cast<RankedTensorType>(getWeights().getType());
+  const int64_t lead = getRows() ? 2 : 1;
+  if (weights.getRank() != 1 || weights.getElementType() != codomain.getElementType() ||
+      codomain.getRank() != 2 || domain.getRank() != 3 + lead ||
+      domain.getElementType() != codomain.getElementType())
+    return emitOpError("needs (coils, z, y, x) to (coils, samples) and weights (samples), with "
+                       "rows (coils, coefficients, z, y, x)");
+  if (getRows()) {
+    auto rows = cast<RankedTensorType>(getRows().getType());
+    if (rows.getRank() != 2 || rows.getElementType() != codomain.getElementType())
+      return emitOpError("needs rows (coefficients, parts) of the data's type");
+  }
   return success();
 }
 

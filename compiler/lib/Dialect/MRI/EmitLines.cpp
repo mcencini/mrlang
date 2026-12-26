@@ -47,6 +47,9 @@ struct Pointwise {
   // one axis is such a weight.
   int along[3] = {-1, -1, -1};
   bool partial = false;
+  // Maps made of their k-space kernels (`madeOf`): `arg` holds those, and these are
+  // the matrices, an axis each.
+  SmallVector<int, 3> made;
 };
 
 /// One factor of the product, in the order of application.
@@ -89,6 +92,7 @@ std::vector<rules::Factor> described(ArrayRef<Factor> factors) {
     if (auto p = dyn_cast<PadOp>(f.op)) {
       r.kind = rules::Kind::Pad;
       r.corner = p.getCorner();
+      r.wraps = p.getWraps();
     } else if (auto t = dyn_cast<FFTOp>(f.op)) {
       r.kind = rules::Kind::FFT;
       r.centred = t.getCentered();
@@ -106,6 +110,8 @@ std::vector<rules::Factor> described(ArrayRef<Factor> factors) {
     } else if (auto ramp = dyn_cast<RampOp>(f.op)) {
       r.kind = rules::Kind::Ramp;
       r.axes = {static_cast<int64_t>(ramp.getAxis())};
+    } else if (isa<GridOp>(f.op)) {
+      r.kind = rules::Kind::Grid;
     }
     all.push_back(std::move(r));
   }
@@ -316,10 +322,34 @@ void emitWeight(raw_ostream &os, unsigned d, const char *sizes, const Pointwise 
         at = "(" + at + ") * " + sizes + "[" + std::to_string(i) + "] + c" + std::to_string(i);
   }
   std::string w = (p.pairs ? "pair_of(r.w" : "r.w") + std::to_string(p.arg) + (p.pairs ? ", " + at + ")" : "[" + at + "]");
+  if (!p.made.empty())
+    w = "map_at(r.w" + std::to_string(p.arg) + ", map, c0, c1, c2)";
   if (p.complex)
     os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
   else
     os << "\t\tv = cscale(v, widen(" << w << "));\n";
+}
+
+/// A map that is made may be handed to a load or a store, which else makes it (`map_at`,
+/// half_made.cuh): what stands in front of the function, and its last argument.
+bool anyMade(ArrayRef<Pointwise> ps) {
+  return llvm::any_of(ps, [](const Pointwise &p) { return !p.made.empty(); });
+}
+const char *mapTemplate(ArrayRef<Pointwise> ps) { return anyMade(ps) ? "\ttemplate <class Map = Here>\n" : ""; }
+const char *mapArgument(ArrayRef<Pointwise> ps) { return anyMade(ps) ? ", Map map = {}" : ""; }
+
+/// The maps that a pass may make for eight voxels at once, where they are the only ones.
+void emitMaps(raw_ostream &os, ArrayRef<Pointwise> ps) {
+  int arg = -1;
+  for (const Pointwise &p : ps) {
+    if (p.made.empty() || arg == static_cast<int>(p.arg))
+      continue;
+    if (arg >= 0)
+      return;
+    arg = p.arg;
+  }
+  if (arg >= 0)
+    os << "\tMRLANG_DEVICE const HalfMade& maps() const { return r.w" << arg << "; }\n";
 }
 
 /// The kernel's signature: the arguments of the function it stands for, a
@@ -837,7 +867,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
         emitWeight(os, d, "r.n", p);
       os << "\t\treturn v;\n\t}\n";
     };
-    os << "#ifdef MRLANG_LINES_CUBE\nstruct Side {\n\tRun r;\n"
+    os << "#ifdef MRLANG_LINES_CUBE\nstruct Sides {\n\tRun r;\n"
        << "\tMRLANG_DEVICE cplx load(size_t g, unsigned p0, unsigned p1, unsigned p2) const { return load_at(P0{ r }, g, p0, p1, p2, 0); }\n"
        << "\tMRLANG_DEVICE void store(size_t g, cplx v, unsigned p0, unsigned p1, unsigned p2) const { (void)store_at(P5{ r }, g, v, p0, p1, p2, 0); }\n";
     weighted("there", A[0]);
@@ -856,7 +886,9 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   const char *entries = K.complex ? "mrlang_lines::cplx" : "float";
   if (middle)
     os << "#if defined(__CUDACC__) || !defined(MRLANG_LINES_LIBRARY)\nMRLANG_ACROSS_OF(" << entries << ")\n#endif\n";
-  os << "\n/* parts: " << (middle ? 12 : 4) << " */\n#if MRLANG_FIRST\n";
+  if (three)
+    os << "MRLANG_CHAINS(" << name << "_ns::Sides, " << name << "_ns::Middle)\n";
+  os << "\n/* parts: " << (middle ? 12 : three ? 9 : 4) << " */\n#if MRLANG_FIRST\n";
 
   emitSignature(os, fn);
   os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
@@ -992,8 +1024,8 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   os << "\n";
   if (three)
     os << "#ifdef MRLANG_LINES_CUBE\n\t\tif (0 != chain.W) {\n\n"
-       << "\t\t\tok = pass_chain_side<true>(chain, Side{ r }, r.buf, s) && pass_chain_turn(chain, Middle{ r }, r.buf, s)\n"
-       << "\t\t\t\t&& pass_chain_side<false>(chain, Side{ r }, r.buf, s);\n\t\t\tcontinue;\n\t\t}\n#endif\n";
+       << "\t\t\tok = pass_chain_side<true>(chain, Sides{ r }, r.buf, s) && pass_chain_turn(chain, Middle{ r }, r.buf, s)\n"
+       << "\t\t\t\t&& pass_chain_side<false>(chain, Sides{ r }, r.buf, s);\n\t\t\tcontinue;\n\t\t}\n#endif\n";
   for (size_t i = 0; i < passes.size(); ++i) {
     unsigned a = passes[i].axis;
     if (rows && i == mixAfter + 1) {
@@ -1090,6 +1122,59 @@ bool madeOf(const Factor &f, unsigned d, unsigned lead, SmallVectorImpl<int> &ar
   for (Value v : made->getOperands())
     args.push_back(argumentOf(v));
   return !llvm::is_contained(args, -1);
+}
+
+/// `pointwiseOf`, or maps made in the pass (runtime/cuda/lines/half_made.cuh).
+bool pointwiseOrMade(const Factor &f, unsigned d, unsigned rank, Pointwise &p) {
+  if (pointwiseOf(f, d, rank, p))
+    return true;
+  SmallVector<int> args;
+  p = Pointwise();
+  if (d != 3 || !madeOf(f, d, rank - d - 1, args))
+    return false;
+  p.arg = args[0];
+  p.rank = rank;
+  p.complex = p.partial = true;
+  p.conj = f.adjoint;
+  p.made.assign(args.begin() + 1, args.end());
+  return true;
+}
+
+/// Whether a voxel takes more than one weight with a value a voxel, or a map that is made
+/// there: a thread then loads one, and not all that its short transform takes.
+bool heavyLoad(ArrayRef<Pointwise> ps, unsigned d) {
+  unsigned full = 0;
+  for (const Pointwise &p : ps) {
+    if (!p.made.empty())
+      return true;
+    full += llvm::all_of(ArrayRef<int>(p.along, d), [](int a) { return a >= 0; });
+  }
+  return full > 1;
+}
+
+/// The matrices of the maps that a kernel makes itself, `bank` and their argument, after
+/// the sizes `r.n`; a kernel with others is refused.
+void emitBanks(raw_ostream &os, unsigned d, ArrayRef<Pointwise> ps) {
+  for (const Pointwise &p : ps) {
+    if (p.made.empty())
+      continue;
+    const std::string n = std::to_string(p.arg);
+    os << "\tBank bank" << n << " = {};\n\n";
+    for (unsigned i = 0; i < d; ++i) {
+      const std::string b = std::to_string(p.made[i]);
+      os << "\tif ((z" << b << "_0 != (int64_t)r.n[" << i << "]) || (z" << b << "_1 != z" << n << "_" << p.rank - d + i
+         << "))\n\t\treturn 1;\n\n\tbank" << n << ".by[" << i << "] = (const cplx*)a" << b << " + o" << b << ";\n\tbank"
+         << n << ".m[" << i << "] = (size_t)z" << b << "_1;\n\tbank" << n << ".n[" << i << "] = r.n[" << i << "];\n";
+    }
+    os << "\n";
+  }
+}
+
+/// The k-space kernel of coil c in it.
+void emitCoil(raw_ostream &os, const Pointwise &p) {
+  const std::string n = std::to_string(p.arg);
+  os << "\t\tbank" << n << ".core = (const cplx*)a" << n << " + o" << n << " + ((1 == z" << n << "_0) ? 0 : c) * t" << n
+     << "_0;\n";
 }
 
 /// The real image that a product starts and ends with, as an argument, or -1.
@@ -1672,6 +1757,273 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
   return true;
 }
 
+/// Samples off the grid (mri.grid; `rules::Gridded`): what stands at the image, the
+/// kernel's correction among it, is in the first pass of the transform there and in the
+/// last of the one back, one coil and one coefficient at a time in one fine grid
+/// (runtime/cuda/lines/grid.cuh).  Between them the samples are read off and spread by a
+/// library that the caller names (samples.h).  The product of the two holds the samples of
+/// one coil.
+///
+/// The coefficients are the image's (a basis), or a weight makes them from one image and
+/// their sum is one again (the time segments of a field map).
+/// Returns false, having written nothing, for a product that is not that.
+bool emitGridded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
+  const unsigned d = 3;
+  rules::Gridded found;
+  if (!found.take(described(factors)))
+    return false;
+  const bool there = found.grid >= 0, back = found.back >= 0;
+  GridOp grids[2];
+  if (there)
+    grids[0] = cast<GridOp>(factors[found.grid].op);
+  if (back)
+    grids[1] = cast<GridOp>(factors[found.back].op);
+  GridOp grid = there ? grids[0] : grids[1];
+  const bool rows = static_cast<bool>(grid.getRows());
+  const unsigned lead = rows ? 2 : 1, rank = d + lead;
+  if (there && back && static_cast<bool>(grids[1].getRows()) != rows)
+    return false;
+  for (const Factor &f : factors)
+    if (auto fft = dyn_cast<FFTOp>(f.op))
+      if (fft.getAxes() != ArrayRef<int64_t>{lead, lead + 1, lead + 2})
+        return false;
+
+  const int in = argumentOf(apply.getInput());
+  const unsigned out = fn.getFunctionType().getNumInputs() - 1;
+  if (in < 0)
+    return false;
+  // Which of the two axes before the image's own an image has: the coils, the coefficients.
+  struct Image {
+    unsigned arg, rank;
+    bool coils, rows;
+  };
+  auto axes = [&](unsigned arg, RankedTensorType type, bool &ok) {
+    const unsigned r = type.getRank();
+    ok = ok && r >= d && r <= rank;
+    // Of one axis before a coil's: coefficients, where there are any.
+    return Image{arg, r, r == rank, rows && r > d};
+  };
+  bool ok = true;
+  Image from{}, to{};
+  if (there)
+    from = axes(in, cast<RankedTensorType>(apply.getInput().getType()), ok);
+  if (back)
+    to = axes(out, cast<RankedTensorType>(apply.getType()), ok);
+  if (!ok)
+    return false;
+  SmallVector<Pointwise> load, store;
+  auto read = [&](ArrayRef<int> which, SmallVectorImpl<Pointwise> &ps) {
+    for (int i : which) {
+      Pointwise p;
+      if (!pointwiseOrMade(factors[i], d, rank, p))
+        return false;
+      ps.push_back(p);
+    }
+    return true;
+  };
+  if (!read(found.load, load) || !read(found.store, store))
+    return false;
+  int weights[2] = {-1, -1}, basis[2] = {-1, -1};
+  for (int k = 0; k < 2; ++k) {
+    if (!grids[k])
+      continue;
+    weights[k] = argumentOf(grids[k].getWeights());
+    if (rows)
+      basis[k] = argumentOf(grids[k].getRows());
+    auto element = dyn_cast<ComplexType>(cast<RankedTensorType>(grids[k].getWeights().getType()).getElementType());
+    if (weights[k] < 0 || (rows && basis[k] < 0) || !element || !element.getElementType().isF32())
+      return false;
+  }
+  auto size = [](unsigned arg, unsigned axis) {
+    return "(size_t)z" + std::to_string(arg) + "_" + std::to_string(axis);
+  };
+  // The coils: of the samples, of images that have them, or of a weight that makes them.
+  std::string coils;
+  if (!there)
+    coils = size(in, 0);
+  else if (!back)
+    coils = size(out, 0);
+  else if (from.coils)
+    coils = size(in, 0);
+  for (const Pointwise &p : load)
+    if (coils.empty() && p.rank == rank)
+      coils = size(p.arg, 0);
+  if (coils.empty())
+    return false;
+
+  std::error_code ec;
+  llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
+  if (ec) {
+    fn.emitError() << "cannot write " << output << ": " << ec.message();
+    return true;
+  }
+  const std::string name = fn.getSymName().str();
+  SmallVector<Pointwise> all;
+  for (auto *ps : {&load, &store})
+    for (const Pointwise &p : *ps)
+      if (llvm::none_of(all, [&](const Pointwise &q) { return q.arg == p.arg; }))
+        all.push_back(p);
+  os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"grid.cuh\"\n"
+     << (llvm::any_of(all, [](const Pointwise &p) { return !p.made.empty(); }) ? "#include \"half_made.cuh\"\n" : "")
+     << "\n#ifdef MRLANG_LINES_CUBE\nusing namespace mrlang_lines;\n\nnamespace " << name << "_ns MRLANG_LOCAL {\n\n"
+     << "struct Run {\n\tconst cplx* src;\n\tcplx* dst;\n\tsize_t n[3];\n\tfloat scale;\n\tbool adds;\n\tLast sum;\n";
+  for (const Pointwise &p : all)
+    if (p.made.empty())
+      os << "\tconst " << ctypeOf(p) << "* w" << p.arg << ";\n";
+    else
+      os << "\tHalfMade w" << p.arg << ";\n";
+  os << "};\n\n";
+  auto weighted = [&](ArrayRef<Pointwise> ps) {
+    for (unsigned i = 0; i < d; ++i)
+      os << "\t\tconst size_t c" << i << " = p" << i << ";\n\t\t(void)c" << i << ";\n";
+    for (const Pointwise &p : ps)
+      emitWeight(os, d, "r.n", p);
+  };
+  if (there) {
+    // Several voxels of this do not fit a thread's registers (`heavyLoad`).
+    os << "struct In {\n\tRun r;\n\tstatic constexpr bool heavy = " << (heavyLoad(load, d) ? "true" : "false")
+       << ";\n";
+    emitMaps(os, load);
+    os << mapTemplate(load) << "\tMRLANG_DEVICE cplx load(size_t g, unsigned p0, unsigned p1, unsigned p2"
+       << mapArgument(load) << ") const\n\t{\n"
+       << "\t\tcplx v = cscale(r.src[g], r.scale);\n";
+    weighted(load);
+    os << "\t\treturn v;\n\t}\n};\n\n";
+  }
+  if (back) {
+    os << "struct Out {\n\tRun r;\n\tMRLANG_DEVICE const Last& last() const { return r.sum; }\n";
+    emitMaps(os, store);
+    os << mapTemplate(store) << "\tMRLANG_DEVICE double store(size_t g, cplx v, unsigned p0, unsigned p1, unsigned p2"
+       << mapArgument(store) << ") const\n\t{\n"
+       << "\t\tv = cscale(v, r.scale);\n";
+    weighted(store);
+    os << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
+       << "\t\tconst double part = (nullptr != r.sum.p) ? r.sum(g, now) : 0.;\n\n"
+       << "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n};\n\n";
+  }
+  os << "} // namespace\n#endif\n\n";
+
+  emitSignature(os, fn);
+  os << "{\n#ifndef MRLANG_LINES_CUBE\n\treturn 1;\n#else\n\tusing namespace " << name << "_ns;\n\n"
+     << "\tconst MrlangSamples* const s = samples_given();\n\n\tif (nullptr == s)\n\t\treturn 1;\n\n\tRun r = {};\n";
+  const Image &image = there ? from : to;
+  for (unsigned i = 0; i < d; ++i)
+    os << "\tr.n[" << i << "] = " << size(image.arg, image.rank - d + i) << ";\n";
+  if (there && back)
+    for (unsigned i = 0; i < d; ++i)
+      os << "\tif (" << size(to.arg, to.rank - d + i) << " != r.n[" << i << "])\n\t\treturn 1;\n";
+  for (const Pointwise &p : all)
+    for (unsigned i = 0; i < d; ++i)
+      if (p.along[i] >= 0)
+        os << "\tif (" << size(p.arg, p.along[i]) << " != r.n[" << i << "])\n\t\treturn 1;\n";
+  os << "\n\tconst size_t V = r.n[0] * r.n[1] * r.n[2], M = (size_t)s->count, coils = " << coils << ", count = "
+     << (rows ? size(basis[there ? 0 : 1], 0) : std::string("1")) << ";\n\t(void)V;\n";
+  auto refuse = [&](const std::string &when) { os << "\tif (" << when << ")\n\t\treturn 1;\n"; };
+  if (!there || !back)
+    refuse(size(there ? out : in, 1) + " != M");
+  else
+    refuse("nullptr == s->between");
+  for (const Image *i : {&from, &to}) {
+    if (!(i == &from ? there : back))
+      continue;
+    if (i->rows)
+      refuse(size(i->arg, i->rank - d - 1) + " != count");
+    if (i->coils)
+      refuse(size(i->arg, 0) + " != coils");
+  }
+  for (int k = 0; k < 2; ++k)
+    if (grids[k]) {
+      refuse(size(weights[k], 0) + " != M");
+      if (rows)
+        refuse("(" + size(basis[k], 0) + " != count) || (0 == " + size(basis[k], 1) + ") || (0 != M % " + size(basis[k], 1) + ")");
+    }
+  // The weights and rows of the samples, for coefficient b.
+  auto handed = [&](int k) {
+    const std::string w = std::to_string(weights[k]), b = std::to_string(basis[k]);
+    std::string text = "(0 == t" + w + "_0) ? nullptr : (const cplx*)a" + w + " + o" + w + ", ";
+    if (!rows)
+      return text + "nullptr, 1";
+    return text + "(const cplx*)a" + b + " + o" + b + " + b * t" + b + "_0, (int64_t)(M / " + size(basis[k], 1) + ")";
+  };
+  os << "\n\tGrid a;\n\n\tif (!grid_of(r.n, s->size, s->touched, &a))\n\t\treturn 1;\n\n";
+  if (back)
+    os << "\tEnds* const ends = ends_for(V" << (to.rows ? " * count" : "") << (to.coils ? " * coils" : "") << ");\n";
+  emitBanks(os, d, all);
+  for (const Pointwise &p : all)
+    if (!p.made.empty())
+      os << "\tHalfMade there" << p.arg << " = {}, back" << p.arg << " = {};\n\n";
+  os << "\tcudaStream_t stream = mrlang_lines::stream();\n\tcplx* const grid = (cplx*)s->grid;\n"
+     << "\tconst bool adds = keeps();\n\tbool ok = true;\n\n"
+     << "\tr.scale = 1.f / sqrtf((float)((size_t)s->size[0] * s->size[1] * s->size[2]));\n"
+     << "\tr.sum = last_of(nullptr, false, 0);\n\n"
+     << "\tfor (size_t c = 0; ok && (c < coils); c++) {\n\n\t\tcplx* const samples = "
+     << (there && back ? std::string("(cplx*)s->between")
+                       : "(cplx*)a" + std::to_string(there ? out : in) + " + o" + std::to_string(there ? out : in) +
+                             " + c * M")
+     << ";\n\n";
+  auto place = [&](const Image &i) {
+    std::string at = i.coils ? (i.rows ? "(c * count + b) * V" : "c * V") : i.rows ? "b * V" : "0";
+    return "(cplx*)a" + std::to_string(i.arg) + " + o" + std::to_string(i.arg) + " + " + at;
+  };
+  // The maps of a coil along two axes, for the pass with the image there and that back.
+  for (const Pointwise &p : all) {
+    if (p.made.empty())
+      continue;
+    const std::string n = std::to_string(p.arg), one = "half_made(bank" + n + ", ";
+    emitCoil(os, p);
+    if (there)
+      os << "\t\tok = ok && " << one << "0, &there" << n << ", stream);\n";
+    if (back && there)
+      os << "\t\tback" << n << " = there" << n << ";\n\n\t\tif (0 != grid_back_axis(a))\n\t";
+    if (back)
+      os << "\t\tok = ok && " << one << "grid_back_axis(a), &back" << n << ", stream);\n";
+    os << "\n";
+  }
+  auto start = [&](ArrayRef<Pointwise> ps, const char *way) {
+    SmallVector<unsigned> seen;
+    for (const Pointwise &p : ps) {
+      if (llvm::is_contained(seen, static_cast<unsigned>(p.arg)))
+        continue;
+      seen.push_back(p.arg);
+      if (!p.made.empty()) {
+        os << "\t\t\tr.w" << p.arg << " = " << way << p.arg << ";\n";
+        continue;
+      }
+      os << "\t\t\tr.w" << p.arg << " = (const " << ctypeOf(p) << "*)a" << p.arg << " + o" << p.arg;
+      const unsigned before = p.rank > d ? p.rank - d : 0;
+      for (unsigned k = 0; k < before; ++k)
+        os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : " << (lead - before + k == 0 ? "c" : "b") << ") * t"
+           << p.arg << "_" << k;
+      os << ";\n";
+    }
+  };
+  if (there) {
+    os << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n\t\t\tr.src = " << place(from) << ";\n";
+    start(load, "there");
+    os << "\t\t\tok = pass_grid_there(a, In{ r }, grid, stream)\n\t\t\t\t&& (0 == s->gather(s->self, " << handed(0)
+       << ", grid, samples, (0 < b)" << (back ? "" : " || adds") << ", stream));\n\t\t}\n";
+  }
+  if (back) {
+    os << "\n\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n\t\t\tr.dst = " << place(to) << ";\n";
+    start(store, "back");
+    // The first to write a place finds nothing there, and the last sees the answer.
+    std::string first = "true", last = "true";
+    if (!to.coils)
+      first += " && (0 == c)", last += " && (c + 1 == coils)";
+    if (rows && !to.rows)
+      first += " && (0 == b)", last += " && (b + 1 == count)";
+    os << "\t\t\tr.adds = adds || !(" << first << ");\n"
+       << "\t\t\tr.sum = last_of(ends, " << last << ", (size_t)(r.dst - ((cplx*)a" << to.arg << " + o" << to.arg << ")));\n"
+       << "\t\t\tok = grid_clear(a, grid, stream) && (0 == s->spread(s->self, " << handed(1)
+       << ", samples, grid, stream))\n\t\t\t\t&& pass_grid_back(a, Out{ r }, grid, stream);\n\t\t}\n";
+  }
+  os << "\t}\n\n\tok = 0 == ran(ok);\n\n";
+  if (back)
+    os << "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n";
+  os << "\treturn ok ? 0 : 4;\n#endif\n}\n";
+  return true;
+}
+
 /// A periodic wavelet transform along two or three axes: all axes of a level in
 /// one pass, each level on the low band of the one before
 /// (runtime/cuda/lines/wavelet.cuh).  The sizes are looked at when it runs.  A
@@ -1783,7 +2135,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
 
     if (emitFolded(fn, apply, factors, output) || emitTurns(fn, apply, factors, output) ||
         emitColumns(fn, apply, factors, output) || emitSeries(fn, apply, factors, output) ||
-        emitLevels(fn, apply, factors, output))
+        emitLevels(fn, apply, factors, output) || emitGridded(fn, apply, factors, output))
       return;
 
     Plan plan;
@@ -1853,7 +2205,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
 
     // Maps that serve several coefficients each: of a coil, with a matrix across them.
     const bool served = rows && !inside && !pair && !items && coils && rank == d + 2;
+    // The maps of a volume's coils may be made in the first and the last pass.
+    const bool making = coils && !round && !plan.into && !plan.joint;
     auto pointwise = [&](const Factor &f, Pointwise &p) {
+      if (making && !served)
+        return pointwiseOrMade(f, d, rank, p) && !p.each;
       return pointwiseOf(f, d, rank, p, served) && (!p.each || p.rank == rank);
     };
 
@@ -1866,13 +2222,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     }
     for (const Factor &f : middle) {
       Pointwise p;
-      if (!pointwise(f, p))
+      if (!pointwise(f, p) || !p.made.empty())
         return;
       M.push_back(p);
     }
     for (const Factor &f : left) {
       Pointwise p;
-      if (!pointwise(f, p) || !p.conj)
+      if (!pointwise(f, p) || (!p.conj && (p.complex || p.pairs))) // real ones are their own adjoints
         return;
       L.push_back(p);
     }
@@ -1881,6 +2237,12 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       maps = nullptr;
     for (const Pointwise &p : L)
       if (p.each && (!maps || p.arg != maps->arg))
+        return;
+    for (const Pointwise &p : L)
+      if (!p.made.empty() && llvm::none_of(R, [&](const Pointwise &q) { return q.arg == p.arg && q.made == p.made; }))
+        return;
+    for (const Pointwise &p : R)
+      if (!p.made.empty() && (d != 3 || items || p.rank != rank))
         return;
     Pointwise K; // the matrix: one block per entry of the upper triangle
     int at = -1; // the argument with its table of places, if it has one
@@ -2058,12 +2420,15 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
 
     // At the image's own size the same load, middle and store also run as
     // callbacks of cuFFT (callbacks.cuh), where the unit is compiled for that.
-    const bool called = !pad && !model && !pair && d >= 2;
+    const bool own = !pad && !model && !pair && d >= 2;
+    const bool banks = llvm::any_of(R, [](const Pointwise &p) { return !p.made.empty(); });
+    const bool called = own && !banks;
     // A volume there goes through the card's memory three times in place of
     // five, where its second axis has the two factors (cube.cuh).
-    const bool cube = called && d == 3 && !rows;
+    const bool cube = own && d == 3 && !rows;
     os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n"
        << (cube ? "#include \"cube.cuh\"\n" : "#include \"lines.cuh\"\n")
+       << (banks ? "#include \"half_made.cuh\"\n" : "")
        << (called ? "#ifdef MRLANG_LINES_CALLBACKS\n#include \"callbacks.cuh\"\n#endif\n" : "")
        << "\nusing namespace mrlang_lines;\n\nnamespace " << name << "_ns MRLANG_LOCAL {\n\n";
 
@@ -2083,7 +2448,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       if (llvm::is_contained(seen, p.arg))
         return;
       seen.push_back(p.arg);
-      os << "\tconst " << ctype(p) << "* w" << p.arg << ";\n";
+      if (p.made.empty())
+        os << "\tconst " << ctype(p) << "* w" << p.arg << ";\n";
+      else
+        os << "\tHalfMade w" << p.arg << ";\n";
     };
     each(R, once);
     each(M, once);
@@ -2162,6 +2530,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                       (p.pairs ? ", " + at + ")" : "[" + at + "]");
       if (kept && static_cast<int>(p.arg) == keep)
         w = kept;
+      if (!p.made.empty())
+        w = "map_at(r.w" + std::to_string(p.arg) + ", map, c0, c1, c2)";
       if (p.complex)
         os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w
            << ");\n";
@@ -2272,10 +2642,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tMRLANG_DEVICE cplx load(size_t g) const\n\t{\n\t\tcplx v = " << read << ";\n";
     if (partialAny(R))
       coordinates("r.n");
+    if (anyMade(R))
+      os << "\t\tconst Here map;\n";
     each(R, apply1);
     os << "\t\treturn v;\n\t}\n";
     if (d >= 2 && partialAny(R)) {
-      os << "\tMRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const\n"
+      emitMaps(os, R);
+      os << mapTemplate(R) << "\tMRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col"
+         << mapArgument(R) << ") const\n"
          << "\t{\n\t\tcplx v = " << read << ";\n";
       handed();
       each(R, apply1);
@@ -2474,10 +2848,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v) const\n\t{\n";
     if (partialAny(L))
       coordinates("r.n");
+    if (anyMade(L))
+      os << "\t\tconst Here map;\n";
     each(L, apply1);
     os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     if (d >= 2 && partialAny(L)) {
-      os << "\tMRLANG_DEVICE " << stored << " store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+      emitMaps(os, L);
+      os << mapTemplate(L) << "\tMRLANG_DEVICE " << stored
+         << " store(size_t g, cplx v, unsigned line, unsigned row, unsigned col" << mapArgument(L) << ") const\n\t{\n";
       handed();
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
@@ -2547,6 +2925,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "} // namespace\n\n";
       for (const auto &[pass, op] : passes)
         os << "MRLANG_KINDS(" << pass << ", " << op << ")\n";
+      if (cube)
+        os << "MRLANG_CUBES(" << space << "::In, " << space << "::Mid, " << space << "::Out)\n";
       os << "\nnamespace " << space << " MRLANG_LOCAL {\n\n";
     };
     const std::string within = space + "::";
@@ -2558,9 +2938,6 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     else
       kinds({{"strided", within + "In"}, {"strided", within + "Out"}, {"strided", "mrlang_lines::Plain"},
              {rows ? "mixed" : "inner", within + "Mid"}});
-    if (cube)
-      os << "} // namespace\n\nMRLANG_CUBE_OF(" << within << "In, " << within << "Mid, " << within
-         << "Out)\n\nnamespace " << space << " MRLANG_LOCAL {\n\n";
     os << first;
 
     // The passes.  Along axis i the data read is (P0 .. P(i-1), n(i) ..
@@ -2709,7 +3086,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (cached)
       os << "#ifdef MRLANG_LINES_MANY\nMRLANG_PLANES_OF(" << within << "Many" << (rows ? ", ROWS" : ", LINES")
          << ")\n#endif\n\n";
-    os << "/* parts: " << (cached ? rows ? 7 : 10 : cube ? 8 : 4) << " */\n" << first;
+    os << "/* parts: " << (cached ? rows ? 7 : 10 : cube ? 9 : 4) << " */\n" << first;
     if (called)
       os << "#ifdef MRLANG_LINES_LTO\nMRLANG_LINES_CALLED(" << name << "_ns::Calls)\n#else\n\n";
 
@@ -2781,6 +3158,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // axes before the transformed ones are the last of the data's, and one
     // of size one serves every entry.
     auto point = [&](const Pointwise &p, bool perRow, const char *run = "\t\t\tr") {
+      if (!p.made.empty()) // `banked`, once a coil
+        return;
       os << run << ".w" << p.arg << " = (const " << ctype(p) << "*)a" << p.arg
          << " + o" << p.arg;
       unsigned before = p.rank > d ? p.rank - d : 0;
@@ -2944,6 +3323,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (cube)
       os << "#ifdef MRLANG_LINES_CUBE\n\tconst Cube cube = cube_of(r.n, r.P, r.len, count, "
          << (centred ? 1 : 0) << ");\n#endif\n\n";
+    emitBanks(os, d, R);
     // One coil of one item, from the first pass to the last.  A flat image
     // that is not zero-filled is one call of the host's library each way.
     const bool flats = d == 2;
@@ -2989,7 +3369,17 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     const char *imageAt =
         perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\t\t\tr.sum = sum + b * V;\n\t\t\tr.back = back + b * V;\n#endif\n" : "";
     os << "\tauto one = [&](Run r, cplx* dst, cplx* first, cplx* second, size_t f, size_t c) {\n\n"
-       << "\t\tbool ok = true;\n\n\t\t(void)f;\n\t\t(void)c;\n\n"
+       << "\t\tbool ok = true;\n\n\t\t(void)f;\n\t\t(void)c;\n\n";
+    for (const Pointwise &p : R)
+      if (!p.made.empty()) {
+        emitCoil(os, p);
+        // Three trips have the image in rows of x, five along z (cube.cuh, lines.cuh).
+        if (cube)
+          os << "#ifdef MRLANG_LINES_CUBE\n\t\tconst unsigned along = (0 != cube.W) ? 2 : 0;\n"
+             << "#else\n\t\tconst unsigned along = 0;\n#endif\n";
+        os << "\t\tok = half_made(bank" << p.arg << ", " << (cube ? "along" : "0") << ", &r.w" << p.arg << ", s);\n\n";
+      }
+    os
        << (perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\t\tcplx *const sum = r.sum, *const back = r.back;\n#endif\n\n" : "")
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.src = src"

@@ -397,6 +397,14 @@ MRLANG_DEVICE cplx load_at(const Op& op, size_t g, unsigned, unsigned, unsigned,
 	return op.load(g);
 }
 
+/* Whether the maps of an operation are made on the spot (half_made.cuh), and the pass may
+ * make those of eight voxels at once and hand them over. */
+template <class Op, class = void>
+struct makes_maps : std::false_type {};
+
+template <class Op>
+struct makes_maps<Op, std::void_t<decltype(std::declval<const Op&>().maps())>> : std::true_type {};
+
 template <class Op>
 MRLANG_DEVICE auto mid_at(const Op& op, size_t g, cplx v, unsigned line, unsigned row, unsigned col, int) -> decltype(op.mid(g, v, line, row, col))
 {
