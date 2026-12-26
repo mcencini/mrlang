@@ -21,6 +21,8 @@ using namespace mrlang_igrog;
 
 namespace {
 
+#define MRLANG_ROLLED _Pragma("unroll 1")
+
 constexpr unsigned FULL = 0xffffffffu;
 constexpr int64_t SHARED = 48 * 1024;
 
@@ -36,21 +38,27 @@ __device__ __forceinline__ cx mulc(cx a, cx b) {
   return {a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y};
 }
 
-// Entry (r, c) of Q at the taps t.
+// Weight i of four: chosen, as an array read at a run-time place lies in the card's memory.
+__device__ __forceinline__ float weight(const float *w, int i) {
+  const float low = i & 1 ? w[1] : w[0], high = i & 1 ? w[3] : w[2];
+  return i & 2 ? high : low;
+}
+
+// Entry (r, c) of Q at the taps t.  Four of the table's nodes at a time: with all 64 reads
+// written out the kernel took 168 registers a thread, and only three blocks fitted a
+// processor.
 __device__ cx interpolate(const Problem &p, const Taps &t, int r, int c) {
   const int64_t m = nodes(p), CC = p.C * p.C;
   const cx *from = p.table + (t.turned ? c * p.C + r : r * p.C + c);
-  const int planes = p.axes == 3 ? 4 : 1;
+  const bool flat = p.axes != 3;
+  const int rows = flat ? 4 : 16;
   cx acc = {0.f, 0.f};
-  MRLANG_EACH for (int i = 0; i < 4; ++i) {
-    if (i >= planes)
-      break;
-    MRLANG_EACH for (int j = 0; j < 4; ++j) {
-      const float outer = planes == 4 ? t.w[0][i] * t.w[1][j] : t.w[0][j];
-      const cx *row = from + (t.base + (planes == 4 ? (i * m + j) * m : j * m)) * CC;
-      MRLANG_EACH for (int l = 0; l < 4; ++l)
-        acc = acc + (outer * (planes == 4 ? t.w[2][l] : t.w[1][l])) * row[l * CC];
-    }
+  MRLANG_ROLLED for (int k = 0; k < rows; ++k) {
+    const int i = k >> 2, j = k & 3;
+    const float outer = flat ? weight(t.w[0], j) : weight(t.w[0], i) * weight(t.w[1], j);
+    const cx *row = from + (t.base + (flat ? j : i * m + j) * m) * CC;
+    MRLANG_EACH for (int l = 0; l < 4; ++l)
+      acc = acc + (outer * (flat ? t.w[1][l] : t.w[2][l])) * row[l * CC];
   }
   return t.turned ? conj(acc) : acc;
 }
