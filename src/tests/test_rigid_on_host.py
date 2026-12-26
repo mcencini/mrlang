@@ -60,25 +60,34 @@ SHAPES = [SHAPE, (6, 9, 10), (6, 12, 7), (6, 4, 62), (22, 18, 26), (2, 54, 34)]
 @pytest.mark.parametrize("shape", SHAPES, ids=str)
 def test_a_volume_moved(shape, both):
     turns, shifts = poses()
+    x, g = cplx(*shape, seed=1), cplx(*shape, seed=2)
+    still = shifts[1]
+
+    def pose(d):
+        return mr.RigidTransform(shape, VOXEL, turns[1], d)
 
     def moved():
-        x = cplx(*shape, seed=1).requires_grad_()
-        d = shifts[1].clone().requires_grad_()
-        T = mr.RigidTransform(shape, VOXEL, turns[1], d)
-        y, z = T(x), T.H(x)
-        g = cplx(*shape, seed=2)
-        found = [
-            t
-            for of in (y, z)
-            for t in torch.autograd.grad(of, (x, d), g, retain_graph=True)
-        ]
-        still = x.detach(), d.detach()
-        along = _rigid._jvp(
-            lambda x, d: mr.RigidTransform(shape, VOXEL, turns[1], d)(x), still, still
+        at, d = x.clone().requires_grad_(), still.clone().requires_grad_()
+        T = pose(d)
+        y, z = T(at), T.H(at)
+        there, back = (
+            torch.autograd.grad(of, (at, d), g, retain_graph=True) for of in (y, z)
         )
-        return [y.detach(), z.detach(), *found, along]
+        along = _rigid._jvp(lambda x, d: pose(d)(x), (x, still), (x, still))
+        return [y.detach(), z.detach(), there[0], back[0], along, there[1], back[1]]
 
-    close(both(moved), 2e-6)
+    host, card = both(moved)
+    close((host[:5], card[:5]), 2e-6)
+    # The gradient by the shift is a sum over all voxels of terms of either sign, whose
+    # rounding goes with the size of the terms: it may come out a fourth of what such a
+    # sum has on average (22 x 18 x 26), and its error stays.
+    for of, a, b in zip((pose, lambda d: pose(d).H), host[5:], card[5:], strict=True):
+        by = [
+            _rigid._jvp(lambda d, of=of: of(d)(x), (still,), (e,))
+            for e in torch.eye(3, dtype=still.dtype)
+        ]
+        terms = (g.conj() * torch.stack(by)).real.norm()
+        assert float((b - a).norm()) < 2e-6 * float(terms)
 
 
 def lines(kind):
