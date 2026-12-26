@@ -151,8 +151,24 @@ what makes a fit faster (`GRIDS`, `INNER` of the two benches; added memory 3366 
 
 With 20x3 the root mean square errors are as low as before or lower, within 3 %, but for
 the T2 of 200 ms: 9.0 instead of 7.3 %.  With 8x3 they are up to 13 % higher in the longer
-T1, and 9.2 % in that T2.  Why a long T2 ends high is not known; solving the
-steps on the half-size grid more exactly has the same effect.
+T1, and 9.2 % in that T2.
+
+What moves the long T1 and T2, which lie in small spots, by a few per cent (192^3, A40):
+
+| | time | T1 of 1.6 s | T2 of 200 ms |
+| --- | --- | --- | --- |
+| 5, 1, 1 (`...,8x3,1x4`) | 21.0 s | -1.8 % | +4.7 % |
+| the same with `mr.Voxelwise(density=True)` in the last two steps | 21.3 s | -3.7 % | -0.7 % |
+| either with a third of the prior's last weight | | the same | the same |
+| 0, 5, 1 (`...,1x4`) | 37.5 s | -2.6 % | +1.8 % |
+| 60 products at full size instead of 4 (`...,20x3`) | 104 s | -0.9 % | +3.8 % |
+| these with `density=True` | 105 s | -2.6 % | +1.4 % |
+
+So it is not the prior's weight.  The last two rows solve the same problem and end 2 points
+apart.  At 64^3 on a processor two such ends differ by 0.3 % in the data's misfit and by
+0.01 % in all that is minimized, but by 6 points in that T2: the data hardly tell it, and
+where a solver stops decides.  `density=True` therefore stays an option, off by default,
+and the settings above stay as they are.
 
 The right-hand side takes the data off at the samples, where the normal operator goes there
 and back: two transforms an image instead of three, 2.34 to 1.15 s for T1 at 192^3.

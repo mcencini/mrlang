@@ -373,10 +373,11 @@ class Voxelwise:
     the first, wrong linear steps too far and end at a T1 without bounds.
     ``density`` takes in how densely the samples cover k-space, too: between the two
     halves of the inverse each map is divided by it, as ``Circulant`` does.  Radial
-    spokes leave the outer k-space to dozens of products without that; with it, 8
-    come closer to the end of a step than 20.  It is for the last steps of a fit: a
-    first one that is solved so well follows a line that is still wrong.  A volume's
-    transforms, a pair a map, cost little beside a product.
+    spokes leave the outer k-space to dozens of products without that; at 48^3, 8
+    with it came closer to the end of a step than 20.  Only for the last steps of a
+    fit: a first one solved so well follows a line that is still wrong.  Whole fits
+    at 192^3 gain in some tissues what they lose in others
+    (docs/design/model-kernels.md), so it is off by default.
     ``damping``, in the units of ``rho``, holds each step back to where it begins,
     which moves no solution.  By default 0.1 with a smooth map, as T1 and the
     flip angle change the signal alike, and none without.
