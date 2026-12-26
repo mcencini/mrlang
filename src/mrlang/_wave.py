@@ -135,10 +135,13 @@ def _along(kind: type, diag: torch.Tensor, shape: Sequence[int]) -> Diagonal:
 def _factors(psf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``psf`` over (z, y, readout) as a factor over (z, 1, readout) times one over
     (1, y, readout), as gradients along two axes make it (``wave_psf``); None
-    where it is not that, to rounding.
+    where it is not that, to rounding, or is being differentiated: every one of its
+    values then has a gradient of its own.
 
     Two small arrays for one of a volume, 96 MiB at 64 x 256 x 256 with three
     times the readout, which a kernel would read twice for every coil."""
+    if psf.requires_grad:
+        return None
     first = psf[:1, :1]
     if bool((first.abs() < 1e-3).any()):
         return None
