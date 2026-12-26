@@ -21,10 +21,9 @@ from ._linop import _DERIVED, Diagonal, LinearOperator, Mix
 
 def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
     """Positions as int64, checked as bartorch's ``_checked_positions`` does."""
-    pos = torch.as_tensor(positions)
-    if pos.is_floating_point() or pos.is_complex():
+    if positions.is_floating_point() or positions.is_complex():
         raise ValueError("positions are integer indices on the grid")
-    pos = pos.to(torch.int64)
+    pos = positions.to(torch.int64)
     if pos.dim() < 2:
         raise ValueError(f"positions are ([frames,] shots, d), not {tuple(pos.shape)}")
     lead = tuple(pos.shape[:-2])
@@ -152,9 +151,12 @@ class Sampled(LinearOperator):
         flat: bool = False,
     ) -> None:
         shape = tuple(int(n) for n in shape)
+        if not isinstance(positions, torch.Tensor):
+            # It would take a tensor to PyTorch's default device.
+            positions = torch.as_tensor(positions)
         if flat and ndim is None:
             raise ValueError("flat places need ndim, the number of spatial axes")
-        d = int(ndim) if flat else int(torch.as_tensor(positions).shape[-1])
+        d = int(ndim) if flat else int(positions.shape[-1])
         ndim = d if ndim is None else int(ndim)
         if basis is not None and basis.dim() != 2:
             raise ValueError(
