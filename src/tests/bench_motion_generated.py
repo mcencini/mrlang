@@ -110,18 +110,24 @@ def main():
     args = parser.parse_args()
     if args.way:
         return one(args.case, args.way, args.device, args.coils, args.repeats)
-    for case, ways in CASES.items():
-        for way in ways:
-            columns = {"columns": "1", "whole": "0"}.get(way)
-            env = {**os.environ, **({"MRLANG_COLUMNS": columns} if columns else {})}
-            if way in ("hand", "shots"):
-                env["MRLANG_SHOTS_BY_HAND"] = "1" if way == "hand" else ""
-            again = [sys.executable, __file__, "--case", case, "--way", way]
-            again += ["--device", args.device, "--coils", str(args.coils)]
-            again += ["--repeats", str(args.repeats)]
-            ran = subprocess.run(again, env=env, capture_output=True, text=True)
-            said = (ran.stdout if ran.returncode == 0 else ran.stderr).strip()
-            print(f"{case} | {way} | {said.splitlines()[-1]}", flush=True)
+    # The answers that the ways are compared by, a volume each, go when this ends.
+    with tempfile.TemporaryDirectory(prefix="bench_generated_") as kept:
+        for case, ways in CASES.items():
+            for way in ways:
+                columns = {"columns": "1", "whole": "0"}.get(way)
+                env = {
+                    **os.environ,
+                    "TMPDIR": kept,
+                    **({"MRLANG_COLUMNS": columns} if columns else {}),
+                }
+                if way in ("hand", "shots"):
+                    env["MRLANG_SHOTS_BY_HAND"] = "1" if way == "hand" else ""
+                again = [sys.executable, __file__, "--case", case, "--way", way]
+                again += ["--device", args.device, "--coils", str(args.coils)]
+                again += ["--repeats", str(args.repeats)]
+                ran = subprocess.run(again, env=env, capture_output=True, text=True)
+                said = (ran.stdout if ran.returncode == 0 else ran.stderr).strip()
+                print(f"{case} | {way} | {said.splitlines()[-1]}", flush=True)
 
 
 if __name__ == "__main__":
