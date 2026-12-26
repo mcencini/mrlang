@@ -31,7 +31,34 @@ A40, one normal, ms. All results are within 3e-7 of plain `torch.fft`.
 
 On the card the first three take 28 MiB less than by lines. The kernel by hand
 (`bench/plane_in_cache/plane.cu`) keeps the maps of a coil in shared memory at 192^2; the
-compiler's reads them twice.
+compiler's read them twice until it kept them too, see below.
+
+## The maps, read once
+
+A coil's maps are needed on the way there and on the way back. In between the blocks meet, and a
+fence there empties the processor's first cache, so they came from the slow memory
+twice: 200 bytes a voxel with 8 coils, where 80 are the least. Now a block keeps the maps of its
+columns in shared memory in as many rows as there is room for beside a second block: all up to
+240^2, 7 in 8 at 256^2, half at 288^2, a quarter at 320^2 (`Laid::kept`). By count
+(`bench/traffic.py`) that leaves 136 bytes a voxel, 144 at 256^2.
+A40, ms, the working memory unchanged; `MRLANG_PLANES_KEPT=0` reads them twice:
+
+| slices | coils | eighth round | maps twice | half the rows | as many as fit |
+|---|---|---|---|---|---|
+| 192 x 128^2 | 8 | 1.58 | 1.68 | 1.48 | 1.34 |
+| 192 x 192^2 | 8 | 4.43 | 4.56 | 4.20 | 4.07 |
+| 256 x 256^2 | 8 | 10.87 | 10.97 | 10.03 | 9.53 |
+| 256 x 256^2 | 32 | 42.6 | 43.3 | 39.5 | 37.3 |
+| 128 x 288^2 | 8 | 9.52 | 9.59 | 9.18 | 9.13 |
+| 96 x 320^2 | 8 | 6.03 | 6.22 | 6.07 | 6.06 |
+| 256^3, readout last | 8 | 17.85 | 18.04 | 17.2 | 16.7 |
+
+A third fewer bytes gave 10 to 20 % less time. None of 5000 products in a row differed in a bit, at 256^2,
+192^2 and 48 x 128^2 with 32 coils.
+
+A first version left the fences out, with a release and loads past the first cache. These need text
+for Volta and later, and one such instruction makes a driver refuse the whole file:
+images of zeros. With the maps in shared memory a fence does no harm.
 
 ## Cine: the frames have to arrive together
 
