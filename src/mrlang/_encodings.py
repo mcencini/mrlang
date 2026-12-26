@@ -1373,9 +1373,12 @@ def _moved(maps, mask, phase, basis):
     if mask is not None:
         taken = torch.as_tensor(mask).to(phase.device) != 0
         taken = taken.reshape(-1, *taken.shape[-len(spatial) :]).any(0)
-        lines = taken.reshape(taken.shape[0], -1)
-        if basis is None and lines.shape[1] == 1 and phase[0].numel() == len(lines):
-            if read(lines.T.float()) is not None:
+        for d in range(taken.dim()):  # a mask written out along whole lines
+            one = taken.narrow(d, 0, 1)
+            taken = one if bool((taken == one).all()) else taken
+        line = [d for d, n in enumerate(taken.shape) if n > 1]
+        if basis is None and len(line) == 1 and phase[0].numel() == taken.numel():
+            if read(taken.reshape(1, -1).float()) is not None:
                 return None
         # Only the samples there are have to have the phase, along the axes it has.
         for d, n in enumerate(phase.shape[1:]):
