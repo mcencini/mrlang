@@ -1796,7 +1796,16 @@ cudaStream_t stream(void);
 void before_middle(cudaStream_t s);
 void after_middle(cudaStream_t s);
 
+/* What a kernel answers when its passes are on their way: 0, or 4 where the card's driver
+ * refused one.  `<<< >>>` does not say so, the error waits here: a kernel that the driver
+ * cannot translate for this card would otherwise leave an image of zeros. */
+inline int ran(bool ok) { return ((cudaSuccess == cudaGetLastError()) && ok) ? 0 : 4; }
+
 #else /* the host: the same blocks, one after the other, as one thread */
+
+/* What a kernel answers: 0, or 4 where a pass could not be launched. */
+inline int ran(bool ok) { return ok ? 0 : 4; }
+
 
 #ifdef MRLANG_LINES_LIBRARY
 

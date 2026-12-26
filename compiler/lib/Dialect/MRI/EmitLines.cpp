@@ -853,7 +853,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
        << "\t\t\tok = ok && pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
   }
   images(false);
-  os << "\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+  os << "\t}\n\n\treturn ran(ok);\n}\n";
   return true;
 }
 
@@ -1353,7 +1353,7 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
   const std::string turn = std::string("turn_volume<") + (coilsIn ? "true" : "false") + ", " +
                            (coilsOut ? "true" : "false") + ">(r, legs, " + std::to_string(found.legs.size()) + ")";
   if (items)
-    os << "\n\tif (0 != " << turn << ")\n\t\treturn 4;\n\t}\n\n\treturn 0;\n}\n";
+    os << "\n\tif (0 != " << turn << ")\n\t\treturn 4;\n\t}\n\n\treturn ran(true);\n}\n";
   else
     os << "\n\treturn " << turn << ";\n}\n";
   return true;
@@ -2585,7 +2585,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\t\t\twell = well && mids(from, s, g * k);\n\n"
          << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"
          << "\t\t\twell = well && outs(from, s, k);\n\t\t}\n\n"
-         << "\tif (well && (nullptr != ends))\n\t\tends->done = 1;\n\n\treturn well ? 0 : 4;\n#else\n\n";
+         << "\twell = (0 == ran(well));\n\n\tif (well && (nullptr != ends))\n\t\tends->done = 1;\n\n\treturn well ? 0 : 4;\n#else\n\n";
     }
     if (flats)
       os << "\tbool flat = false; /* a thread has the plane to itself */\n\n\t(void)flat;\n\n";
@@ -2740,7 +2740,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\tstd::vector<cplx> images(2 * V * count);\n\n"
            << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
            << "\t\tok = seen(dst, first, second, images.data(), f, 0, coils);\n\n"
-           << "\treturn ok ? 0 : 4;\n";
+           << "\treturn ran(ok);\n";
       else if (coils || !apart) {
         // Into one sum, a coil after the other at every place.  (The segments of
         // one image add several volumes of a coil into the same places.)
@@ -2762,6 +2762,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
        << "\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
        << "\t\t\tok = one(r, dst, first, second, f, c);\n\n"
+       << "\tok = (0 == ran(ok));\n\n"
        << (ends ? "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n" : "")
        << "\treturn ok ? 0 : 4;\n" << (many ? "#endif\n" : "") << (called ? "#endif\n" : "") << "}\n"
        << (called ? "#endif\n" : "");

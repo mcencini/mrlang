@@ -2,6 +2,7 @@
 
 import lzma
 import os
+import pathlib
 import shutil
 import warnings
 
@@ -123,3 +124,18 @@ def test_where_nothing_can_be_written_the_old_one_is_not_used(folder, monkeypatc
         assert not _runtime.kernel_path(NAME).is_file()
     with pytest.warns(RuntimeWarning):
         assert _runtime.card_libraries() == []
+
+
+def test_no_kernel_asks_for_a_newer_card_than_it_is_written_for(monkeypatch):
+    """Kernels are shipped as text for the oldest cards. nvcc copies what stands in an
+    ``asm`` without a look, and a driver refuses the whole file for one instruction."""
+    tools = pathlib.Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    build_lines = pytest.importorskip("build_lines")
+    old = b".target sm_60\n ld.relaxed.gpu.global.v2.f32 {a, b}, [c];"
+    assert build_lines.too_new(old) == "ld.relaxed.gpu.global.v2.f32"
+    assert not build_lines.too_new(old.replace(b"sm_60", b"sm_70"))
+    folder = _runtime._KERNEL_DIR
+    for path in [*folder.glob("*_cuda.so"), *folder.glob("*_cuda.so.xz")]:
+        text = lzma.open(path).read() if path.suffix == ".xz" else path.read_bytes()
+        assert not build_lines.too_new(text), path.name

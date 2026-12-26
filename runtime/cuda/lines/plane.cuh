@@ -68,6 +68,14 @@ struct Planes {
 #define MRLANG_PLANES_KEPT 1
 #endif
 
+/* Volta and later have these instructions.  In text for an older card (compute_60, what the
+ * wheels carry) the driver refuses them, and with them every kernel of the file. */
+#if defined(__NVCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700) && MRLANG_PLANES_KEPT
+#define MRLANG_PLANES_RELEASE 1
+#else
+#define MRLANG_PLANES_RELEASE 0
+#endif
+
 /* The plane between the blocks: a load goes to the cache they share. */
 struct Fresh {
 
@@ -79,7 +87,7 @@ struct Fresh {
 
 		MRLANG_DEVICE operator cplx() const
 		{
-#if defined(__NVCC__) && defined(__CUDA_ARCH__) && MRLANG_PLANES_KEPT
+#if MRLANG_PLANES_RELEASE
 			cplx v;
 
 			asm volatile("ld.relaxed.gpu.global.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(at));
@@ -189,7 +197,7 @@ __device__ __forceinline__ size_t anew(unsigned i)
 /* All blocks of a slice have written what the others read next. */
 __device__ __forceinline__ void meet(unsigned* met, unsigned K)
 {
-#if defined(__NVCC__) && defined(__CUDA_ARCH__) && MRLANG_PLANES_KEPT
+#if MRLANG_PLANES_RELEASE
 	__syncthreads();
 
 	if (0 == threadIdx.x) {
@@ -212,7 +220,7 @@ __device__ __forceinline__ void meet(unsigned* met, unsigned K)
 	}
 
 	__syncthreads();
-#if !MRLANG_PLANES_KEPT || !defined(__NVCC__)
+#if !MRLANG_PLANES_RELEASE
 	__threadfence();	/* nothing of the plane as the first cache had it */
 #endif
 }
