@@ -133,6 +133,11 @@ bool planes_wanted(void)
 	return (nullptr == said) || (0 != strcmp(said, "0"));
 }
 
+bool planes_asked(void)
+{
+	return (nullptr != getenv("MRLANG_PLANES")) && planes_wanted();
+}
+
 /* What the caller is to hear (mrlang_lines_news): of a launch that nobody has asked
  * about, or of blocks that were found. */
 struct News {

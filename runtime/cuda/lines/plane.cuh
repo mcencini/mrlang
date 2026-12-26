@@ -40,8 +40,9 @@ namespace mrlang_lines MRLANG_LOCAL {
 #define MRLANG_PLANE_LENGTHS(X) X(128) X(320) X(384)
 #endif
 
-/* MRLANG_PLANES: 0 never, 1 where they fit (support.cu). */
+/* MRLANG_PLANES: 0 never, 1 wherever they fit; else where they pay as well (support.cu). */
 bool planes_wanted(void);
+bool planes_asked(void);
 
 struct Planes {
 

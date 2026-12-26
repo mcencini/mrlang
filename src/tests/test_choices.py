@@ -526,6 +526,28 @@ def test_readouts_turned_in_front_of_their_planes_are_counted():
         assert len(_counts.lines(op, 50000)) == 3
 
 
+@pytest.mark.parametrize(
+    "shape, coils, planes, passes",
+    [  # ms on an A40 (bench/thin.py)
+        ((16, 256, 256), 8, 2.44, 1.34),
+        ((24, 256, 256), 8, 5.38, 1.98),
+        ((40, 256, 256), 32, 24.46, 12.54),
+        ((96, 256, 256), 8, 8.70, 7.39),
+        ((40, 128, 256), 8, 2.77, 1.63),
+        ((64, 256, 256), 8, 4.42, 5.00),
+        ((64, 192, 192), 32, 8.94, 12.15),
+        ((192, 192, 192), 8, 7.4, 10.3),
+    ],
+)
+def test_planes_of_few_slices_go_by_passes(shape, coils, planes, passes):
+    """planes.h, ``pays``, which the kernel asks as well."""
+    C = Coils(_choices._spread((coils, *shape), torch.complex64, "cpu"), shape)
+    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    w = _choices._spread((*shape[:2], 1), torch.float32, "cpu")
+    op = _Compose([C.H, F.H, _layout._Lines(w, C.oshape), F, C])
+    assert (len(_counts.lines(op, 84)) == 2) == (planes < passes)
+
+
 def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
     """Inside the library's transform the coils and coefficients take turns
     in one volume: the planner neither cuts them into slabs nor counts

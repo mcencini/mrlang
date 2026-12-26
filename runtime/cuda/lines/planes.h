@@ -230,6 +230,31 @@ constexpr size_t ahead(size_t nx, size_t slices, size_t each) {
   return std::min(nx, std::max<size_t>(1, rounds) * slices);
 }
 
+/// Whether that takes less time than the passes over all of the volume, with maps of `item`
+/// bytes a point.  Two numbers are fitted: a coil of the slices under way costs 8 us, however
+/// small they are, and a processor does 6900 steps x points in a us; the memory moves 558
+/// bytes a ns, and the passes reach four fifths of that.  A40, 8 coils, ms, planes and
+/// passes (bench/thin.py):
+///
+///     16 x 256 x 256   2.4   1.3        64 x 256 x 256   4.4   5.0
+///     24 x 256 x 256   5.4   2.0        96 x 256 x 256   8.7   7.4
+///     32 x 256 x 256   3.1   2.6       128 x 256 x 256   7.8   9.7
+///     40 x 256 x 256   6.1   3.2        64 x 192 x 192   2.6   3.1
+///     48 x 256 x 256   6.6   3.8       192 x 192 x 192   7.4  10.3
+///
+/// Right in 18 of 19 cases, with up to 32 coils; 256 x 40 x 256 is not, 4.0 for 3.3.
+inline bool pays(const Slices &s, const Laid &a, size_t coils, size_t item) {
+  const double memory = 558, coil = 8.0, work = 6900, launch = 5.2; // bytes a ns, us
+  const double points = double(s.n0 * s.n1 * s.items);
+  const size_t size = ahead(s.items, a.slices, coils * item + 16);
+  const size_t times = (s.items + size - 1) / size;
+  const size_t rounds = times * ((size + a.slices - 1) / a.slices);
+  const double turned = points * double(32 + 2 * coils * item) / memory / 1e3 + 3 * launch * double(times);
+  const double planes = double(rounds * coils) * (coil + a.each * (a.pairs ? 2 : 1) / work);
+  const double passes = points * double(coils * (48 + 2 * item)) / memory / 1e3 + 3 * launch * double(coils);
+  return turned + planes < 1.25 * passes;
+}
+
 } // namespace mrlang::planes
 
 #endif
