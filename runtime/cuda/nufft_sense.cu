@@ -38,6 +38,7 @@
 #include "nufft_fine.cuh"
 #include "nufft_lines.cuh"
 #include "nufft_points.cuh"
+#include "nufft_trips.cuh"
 
 // nufft_callbacks.cu as LTO-IR (tools/build_nufft.py).
 #include MRLANG_FINE_IMAGE
@@ -263,6 +264,7 @@ struct mrlang_sense {
     size_t kept;           // samples in between, for cuFINUFFT's
     Transform *transform;  // cuFFT's; null where the passes of nufft_lines.cuh run
     bool linked;           // the image's side inside the transform
+    size_t bits;           // which parts of the grid samples touch, for our passes
   };
 
   static Way way(const Plan &p, const MrlangTransform &how) {
@@ -280,13 +282,17 @@ struct mrlang_sense {
     const int fine[3] = {(int)p.nf123[0], p.dim > 1 ? (int)p.nf123[1] : 1,
                          p.dim > 2 ? (int)p.nf123[2] : 1};
     const int device = p.opts.gpu_device_id;
-    w.transform = nullptr;
+    w.transform = nullptr, w.bits = 0;
     const int64_t modes[3] = {p.mstu[0], p.dim > 1 ? p.mstu[1] : 1, p.dim > 2 ? p.mstu[2] : 1};
     w.linked = mrlang_nufft_tuned[MRLANG_NUFFT_LINES] &&
                mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS] &&
                mrlang_fine::by_lines(p.dim, fine, modes, device);
-    if (w.linked)
+    if (w.linked) {
+      if (w.ours && p.dim == 3)
+        w.bits = aligned(mrlang_fine::Touched::words(fine[0]) * (size_t)fine[1] * fine[2] *
+                         sizeof(unsigned));
       return w;
+    }
     if (apart && mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS])
       w.transform = transform(device, how.adjoint ? STORES : LOADS, p.dim, fine, w.batch);
     w.linked = w.transform != nullptr;
@@ -299,7 +305,7 @@ struct mrlang_sense {
 
   // A batch, with the image's side inside it if `w.linked`.
   static void transformed(const Way &w, const Fine &a, cx *grid, void *area, bool adjoint,
-                          int device, cudaStream_t s) {
+                          int device, cudaStream_t s, const unsigned *touched) {
     if (w.transform)
       return run(*w.transform, grid, area, adjoint ? +1 : -1, s);
     for (unsigned t = 0; t < a.items; ++t) {
@@ -307,7 +313,9 @@ struct mrlang_sense {
       one.image = a.image + (a.one ? 0 : (size_t)t * a.voxels);
       one.maps = a.maps ? a.maps + (size_t)t * a.voxels : nullptr;
       one.add = a.add || (a.one && t > 0);
-      mrlang_fine::lines(one, grid + (size_t)t * a.grid, !adjoint, device, s);
+      cx *const g = grid + (size_t)t * a.grid;
+      if (!mrlang_fine::trips(one, g, !adjoint, device, s, touched))
+        mrlang_fine::lines(one, g, !adjoint, device, s, touched);
     }
   }
 
@@ -315,7 +323,7 @@ struct mrlang_sense {
     std::lock_guard<std::mutex> guard(transforms_lock);
     DeviceSwitcher switcher(p.opts.gpu_device_id);
     const Way w = way(p, how);
-    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept +
+    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept + w.bits +
            (w.transform ? w.transform->work : 0);
   }
 
@@ -341,6 +349,11 @@ struct mrlang_sense {
     char *rest = static_cast<char *>(how.room) + aligned(p.nf * (size_t)w.batch * sizeof(cx));
     cx *const between = reinterpret_cast<cx *>(rest);
     void *const area = rest + w.kept;
+    unsigned *const touched = w.bits ? static_cast<unsigned *>(area) : nullptr; // no `Transform`
+    if (touched) {
+      checkCudaErrors(cudaMemsetAsync(touched, 0, w.bits, s));
+      mrlang_points::touch(at, touched, s);
+    }
 
     Fine a = {};
     int64_t voxels = 1;
@@ -381,7 +394,7 @@ struct mrlang_sense {
         if (!w.linked)
           load_pass<<<blocks(p.nf * (int64_t)items), 256, 0, s>>>(a, grid);
         stage(0);
-        transformed(w, a, grid, area, false, p.opts.gpu_device_id, s);
+        transformed(w, a, grid, area, false, p.opts.gpu_device_id, s, touched);
         stage(1);
         if (w.ours) {
           mrlang_points::gather(at, weights, grid, c, how.add, items, s);
@@ -394,7 +407,10 @@ struct mrlang_sense {
         continue;
       }
 
-      checkCudaErrors(cudaMemsetAsync(grid, 0, p.nf * (size_t)items * sizeof(cx), s));
+      if (touched)
+        mrlang_fine::clear(a, grid, touched, s);
+      else
+        checkCudaErrors(cudaMemsetAsync(grid, 0, p.nf * (size_t)items * sizeof(cx), s));
       if (w.ours) {
         const int threads = mrlang_nufft_tuned[MRLANG_NUFFT_THREADS];
         mrlang_points::spread(at, weights, c, grid, items, s,
@@ -405,7 +421,7 @@ struct mrlang_sense {
         p.spreadSorted(w.kept ? between : c, grid, items);
       }
       stage(2);
-      transformed(w, a, grid, area, true, p.opts.gpu_device_id, s);
+      transformed(w, a, grid, area, true, p.opts.gpu_device_id, s, touched);
       stage(1);
       if (!w.linked)
         store_pass<<<blocks(voxels), 256, 0, s>>>(a, grid);

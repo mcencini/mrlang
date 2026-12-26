@@ -48,11 +48,26 @@ __device__ __forceinline__ float kernel_at(const Fine &a, int d, unsigned i) {
   return a.kernel[d][i >= half ? i - half : half - i];
 }
 
+// The points of the grid that samples touch, a bit for four neighbours along x: a unit of
+// the card's memory.  The others are neither written before the samples are read off the
+// grid nor read after they were spread.  Null: all.
+struct Touched {
+  const unsigned *bits;
+
+  static unsigned words(unsigned row) { return (row + 127) / 128; }
+  __device__ __forceinline__ bool at(const Fine &a, unsigned x, unsigned y, unsigned z) const {
+    if (!bits)
+      return true;
+    const unsigned row = (a.fine[0] + 127) / 128;
+    return bits[(z * (unsigned)a.fine[1] + y) * row + x / 128] >> (x / 4 % 32) & 1;
+  }
+};
+
 // T lines of `axis` side by side: along the image's x, or T rows.  Block `bx` of those
 // and, in y and z, line `by` of the other axis.
 template <int AXIS, bool FORWARD>
 __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx *grid,
-                                        unsigned T) {
+                                        unsigned T, Touched touched) {
   extern __shared__ __align__(16) unsigned char smem[];
   cplx *const turns = reinterpret_cast<cplx *>(smem);
   const unsigned N = a.fine[AXIS], n = a.modes[AXIS], tid = threadIdx.x;
@@ -73,6 +88,11 @@ __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx
     const unsigned x = lies(a, 0, (unsigned)first + c);
     return AXIS == 1 ? grid[by * plane + e * row + x]
                      : grid[e * plane + lies(a, 1, by) * row + x];
+  };
+  // Whether samples touch a point of a row.
+  const auto seen = [&](unsigned c, unsigned e) {
+    const size_t line = first + c;
+    return touched.at(a, e, (unsigned)(line % a.fine[1]), (unsigned)(line / a.fine[1]));
   };
   const float scale = AXIS == 2 ? a.scale / kernel_at(a, 1, by) : 1.f;
   const auto weight = [&](unsigned c, unsigned i) {
@@ -95,7 +115,7 @@ __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx
       if (maps)
         v = mrlang_lines::cmul(v, maps[place(c, i)]);
       v = mrlang_lines::cscale(v, weight(c, i));
-    } else {
+    } else if (AXIS != 0 || FORWARD || seen(c, e)) {
       v = at(c, e);
     }
     tile[(size_t)(FORWARD ? e : spot(l, e)) * Q + c] = v;
@@ -114,7 +134,8 @@ __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx
       continue;
     cplx v = tile[(size_t)(FORWARD ? spot(l, e) : e) * Q + c];
     if (FORWARD || AXIS != 2) {
-      at(c, e) = v;
+      if (AXIS != 0 || !FORWARD || seen(c, e))
+        at(c, e) = v;
       continue;
     }
     cplx &to = image[place(c, i)];
@@ -123,6 +144,14 @@ __global__ __maxnreg__(64) void k_lines(Fine a, Light l, const cplx *table, cplx
     v = mrlang_lines::cscale(v, weight(c, i));
     to = a.add ? mrlang_lines::cadd(v, to) : v;
   }
+}
+
+// Zeros where samples will be spread, in every grid of a batch.
+__global__ void k_clear(Fine a, cplx *grid, Touched touched) {
+  const unsigned N = a.fine[0], y = blockIdx.x % a.fine[1], z = blockIdx.x / a.fine[1] % a.fine[2];
+  for (unsigned x = threadIdx.x; x < N; x += blockDim.x)
+    if (touched.at(a, x, y, z))
+      grid[(size_t)blockIdx.x * N + x] = mrlang_lines::czero();
 }
 
 // The table of an edge's length on a card, kept for the process.  Null: no memory.
@@ -181,7 +210,8 @@ constexpr int kLineThreads = 256;
 #endif
 
 template <int AXIS, bool FORWARD>
-inline void line_launch(const Fine &a, cplx *grid, int device, cudaStream_t s) {
+inline void line_launch(const Fine &a, cplx *grid, int device, cudaStream_t s,
+                        const unsigned *touched = nullptr) {
   const unsigned N = a.fine[AXIS];
   Light l;
   mrlang_lines::length_of(N, &l);
@@ -194,18 +224,25 @@ inline void line_launch(const Fine &a, cplx *grid, int device, cudaStream_t s) {
   const unsigned down = AXIS == 0 ? 1 : AXIS == 1 ? a.fine[2] : a.modes[1];
   const dim3 blocks((unsigned)((across + T - 1) / T), down);
   const size_t shared = mrlang_lines::shared_of(N, T);
-  k_lines<AXIS, FORWARD><<<blocks, kLineThreads, shared, s>>>(a, l, turns_of(device, N), grid, T);
+  k_lines<AXIS, FORWARD><<<blocks, kLineThreads, shared, s>>>(a, l, turns_of(device, N), grid, T,
+                                                      Touched{touched});
+}
+
+inline void clear(const Fine &a, cx *grid, const unsigned *touched, cudaStream_t s) {
+  k_clear<<<a.items * a.fine[1] * a.fine[2], 128, 0, s>>>(
+      a, reinterpret_cast<cplx *>(grid), Touched{touched});
 }
 
 // One coil: `a` as for the callbacks, of one item.
-inline void lines(const Fine &a, cx *grid, bool forward, int device, cudaStream_t s) {
+inline void lines(const Fine &a, cx *grid, bool forward, int device, cudaStream_t s,
+                  const unsigned *touched = nullptr) {
   cplx *const g = reinterpret_cast<cplx *>(grid);
   if (forward) {
     line_launch<2, true>(a, g, device, s);
     line_launch<1, true>(a, g, device, s);
-    line_launch<0, true>(a, g, device, s);
+    line_launch<0, true>(a, g, device, s, touched);
   } else {
-    line_launch<0, false>(a, g, device, s);
+    line_launch<0, false>(a, g, device, s, touched);
     line_launch<1, false>(a, g, device, s);
     line_launch<2, false>(a, g, device, s);
   }

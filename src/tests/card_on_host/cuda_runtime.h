@@ -156,6 +156,10 @@ template <class T> T atomicAdd(T *to, T x) {
   return before;
 }
 
+inline unsigned atomicOr(unsigned *to, unsigned x) {
+  return std::atomic_ref<unsigned>(*to).fetch_or(x);
+}
+
 inline unsigned __brev(unsigned x) {
   unsigned y = 0;
   for (int bit = 0; bit < 32; ++bit)
