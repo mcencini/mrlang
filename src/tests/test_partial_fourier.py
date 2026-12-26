@@ -616,3 +616,51 @@ def test_a_real_image_is_solved_for_in_half_the_memory(phase):
         want = mr.cg(A.N, b, lam=1e-3, x0=x0, iters=6, tol=0.0)
         assert float((got - want).norm() / want.norm()) < 1e-5
     assert _solvers._cg_of_pairs(A.N, b + 1j, 1e-3, None, 6, 0.0, 1, 0.0) is None
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["phase", "real"])
+@pytest.mark.parametrize("kind", ["tv", "along x", "apart", "several", "schedule"])
+def test_admm_solves_for_a_real_image_in_half_the_memory(kind, known, monkeypatch):
+    """As on a card: finite differences and shrinkage take two neighbours along the
+    readout as one entry, and the iterates are those of the complex image."""
+    from mrlang import _real, _solvers
+    from mrlang.priors import L1, NonNegative, TotalVariation
+
+    g = torch.Generator().manual_seed(4)
+    shape = (4, 10, 14)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.arange(10) % 4 < 2)[None, :, None].float().expand(4, 10, 1)
+    turns = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
+    A = mr.Sense(maps, mask=mask, phase=turns if known else torch.ones(shape) + 0j)
+    N = A.N
+    if _real.halved(N, torch.device("cpu")) is None:
+        pytest.skip("the kernels of pairs are not installed")
+    x = torch.randn(shape, generator=g) + 0j
+    b = N(x)
+    priors = {
+        "along x": [TotalVariation((-1,), 0.3)],
+        "apart": [TotalVariation((-3, -1), 0.2, isotropic=False)],
+        "several": [TotalVariation((-2, -1), 0.2), L1(0.1), NonNegative()],
+    }.get(kind, [TotalVariation((-3, -2, -1), 0.3)])
+    how = {"rho": 0.7, "iters": 12, "cg_iters": 3, "precond": None}
+    if kind == "schedule":
+        how["rho"] = [0.5, 0.7, 1.0, 1.4]
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    used, here = [], _solvers._in_pairs
+
+    def seen(*a):
+        used.append(here(*a))
+        return used[-1]
+
+    for x0, halves in ((None, "0"), (0.5 * x, "0"), (None, "1")):
+        monkeypatch.setenv("MRLANG_HALVES", halves)
+        with torch.no_grad():
+            want = mr.admm(N, b, priors, x0=x0, **how)
+            with monkeypatch.context() as m:
+                m.setattr(_solvers, "PAIRED", ("cpu",))
+                m.setattr(_solvers, "_in_pairs", seen)
+                got = mr.admm(N, b, priors, x0=x0, **how)
+        assert used[-1] is not None and used[-1][0].ishape == (4, 10, 7)
+        assert float((want - x).norm()) > 1e-2 * float(x.norm())
+        assert not got.imag.any()
+        close(got, want, 1e-5 if halves == "0" else 1e-3)

@@ -1018,6 +1018,7 @@ class Grid(ctypes.Structure):
         ("stride", ctypes.c_int64 * MAX_DIFFERENCES),
         ("times", ctypes.c_double * MAX_DIFFERENCES),
         ("scale", ctypes.c_double * MAX_DIFFERENCES),
+        ("pairs", ctypes.c_int64),
     ]
 
 
@@ -1188,6 +1189,7 @@ class Split(ctypes.Structure):
         ("each", ctypes.c_int64),
         ("second", ctypes.POINTER(Prox)),
         ("half", ctypes.c_int64),
+        ("pairs", ctypes.c_int64),
     ]
 
 
@@ -1516,10 +1518,12 @@ def admm(
     device=None,
     apart=0,
     places=None,
+    paired=False,
     launch=_run,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
-    With ``image_only`` the priors are not applied after the last solve.
+    With ``image_only`` the priors are not applied after the last solve.  ``paired``:
+    the image is real, two neighbours along its last axis an entry (``in_pairs``).
 
     Holds x and the residual of the linear system, z and u of every prior or
     their sum (``one_array``), and one block of memory for what is needed at
@@ -1558,7 +1562,7 @@ def admm(
                 parts = [q for *_, q in pieces(p, g.oshape)]
             together = 0 in _joint(parts[0], len(g.oshape))
             each[j] = 0 if together else n
-            real = type(parts[0]) is not P.Tangent
+            real = type(parts[0]) is not P.Tangent and not paired
             size = (n + 1) // 2 if real else n
             factors.append(size * (len(parts) if together else len(g.axes)))
     # The right-hand side in q is formed with them.  A solve for a few ``places`` at
@@ -1599,10 +1603,11 @@ def admm(
         z = pool.add(_room(b, device, there, ("z", j) in away))
         if single[j]:
             splits.append(Split(None, None, None, size, z, -1, -1, 0))
-            splits[-1].half = half
+            splits[-1].half, splits[-1].pairs = half, paired
             duals.append(z)
             if g is not None:
                 own = grid(b.shape, g)
+                own.pairs = paired
                 splits[-1].grid = ctypes.pointer(own)
                 splits[-1].kept, splits[-1].each = CG_P, each[j]
             if field:
@@ -1632,6 +1637,7 @@ def admm(
         ctypes.pointer(c), images, len(terms), 0.0, 0.0, at_t, at_z, inverse
     )
     if near is not None:
+        near.pairs = paired
         system.grid = ctypes.pointer(near)
     if places is not None:
         few = Apart(places, pool)
@@ -1690,6 +1696,23 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
         return False
     joint = _joint(prior, len(g.oshape))
     return grid(like.shape, g) is not None and layout(g.oshape, joint) is not None
+
+
+def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:
+    """Whether ADMM's step for ``prior`` can take two neighbours of a real image along
+    its last axis as one entry of ``like``, each shrunk by itself."""
+    from . import priors as P
+
+    if type(prior) not in (P.TotalVariation, P.L1, P.L2, P.NonNegative):
+        return False
+    if g is not None and type(g) is not Gradient:
+        return False
+    if type(prior) in (P.TotalVariation, P.L1):
+        ndim = like.dim() + (g is not None)
+        joint = prior.joint_axes if g is None else _joint(prior, ndim)
+        if (ndim - 1) in {a % ndim for a in joint}:
+            return False  # both numbers count for one magnitude
+    return one_array(prior, g, balance, like)
 
 
 #: More iterations than this ask for more digits than halves have: in directions that

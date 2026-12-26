@@ -324,6 +324,43 @@ def _cg(
     return _native.home(x, b.device)
 
 
+#: Where ADMM solves for real images in pairs: processors go a few places at a time.
+PAIRED = ("cuda",)
+
+
+def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
+    """ADMM's operator, right-hand side and start on the pairs of an image that is known
+    to be real, on a card, and the way back to that image; None for others."""
+    if device.type not in PAIRED or b.device != device or b.dtype != torch.complex64:
+        return None
+    if _native.library(b, device) is None or (auto and _precond.held(normal, b)):
+        return None
+    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
+        return None
+    N = halved(normal, device)
+    if N is None:
+        return None
+    like = b.new_empty(1).expand(N.ishape)
+    if not all(
+        _native.in_pairs(p, p.transform(N.ishape), balance, like) for p in priors
+    ):
+        return None
+    pairs = Pairs(b.real)
+    start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
+
+    def image(x):
+        return _complex_of(pairs, x, b)
+
+    return N, pairs.join(b.real).view(N.ishape), start, image
+
+
+def _complex_of(pairs: Pairs, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """The image in the pairs ``x``, complex as ``like``."""
+    out = torch.zeros_like(like, memory_format=torch.contiguous_format)
+    out.real.copy_(pairs.split(x.view(-1)))
+    return out
+
+
 def _cg_of_pairs(normal, b, lam, x0, *more) -> torch.Tensor | None:
     """``_cg`` for an image that is known to be real, with arrays of half the size, on
     a card; None for others.  Processors go a few places at a time (``_places``)."""
@@ -338,10 +375,7 @@ def _cg_of_pairs(normal, b, lam, x0, *more) -> torch.Tensor | None:
     start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
     iters, tol, check, noise = more
     given = pairs.join(b.real).view(N.ishape), lam, start, iters, tol, check
-    x = _cg(N, *given, noise=noise)
-    out = torch.zeros_like(b, memory_format=torch.contiguous_format)
-    out.real.copy_(pairs.split(x.view(-1)))
-    return out
+    return _complex_of(pairs, _cg(N, *given, noise=noise), b)
 
 
 def _where(b: torch.Tensor) -> torch.device:
@@ -1096,6 +1130,11 @@ def admm(
                 return admm(normal, b, priors, **more, **how)
 
             return _places.each(alone, priors, stack, start).view(b.shape)
+    split = None
+    if not (recording or balance.wanted or monitor or precond is not None):
+        real = _in_pairs(normal, b, x0, priors, balance, auto, device)
+        if real is not None:
+            normal, b, x0, split = real
     G = [p.transform(tuple(b.shape)) for p in priors]
     # x, the residual of the linear system, and z and u of every prior or their
     # sum; then what the linear solve and the priors take turns to use.
@@ -1130,7 +1169,7 @@ def admm(
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None
-    if native and precond is None and all(g is None for g in G):
+    if native and split is None and precond is None and all(g is None for g in G):
         turns = iters * solve["iters"]
         few = _places.plan(normal, [], b, device, turns, 4)
         if few is None and any(
@@ -1154,8 +1193,11 @@ def admm(
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
+        where["paired"] = split is not None
         x, u, rho = _run_admm(*given, **how, **where, image_only=not recording)
     x = _native.home(x, b.device)
+    if split is not None:
+        return split(x)
     if not recording or not iters:
         return x
     return _admm_solution(x, u, rho, normal, b, priors, G, vectors, how)
@@ -1201,12 +1243,13 @@ def _run_admm(
     device=None,
     apart=0,
     places=None,
+    paired=False,
 ):
     """The image, the scaled duals and the last ``rho``; with ``image_only``
     the duals are those before the last step of the priors, which is left out."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
-    if precond is None and not apart and places is None:
+    if precond is None and not apart and places is None and not paired:
         laid = _layout.plan(normal, priors, b, device, iters * inner["iters"])
         if laid is not None:
             order, moved = laid
@@ -1222,7 +1265,7 @@ def _run_admm(
                 u = [order.back_split(v, g, h) for v, g, h in pairs]
             return order.back(x), u, rho
     run = _native.admm
-    more = {"device": device, "apart": apart, "places": places}
+    more = {"device": device, "apart": apart, "places": places, "paired": paired}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)
     if not native or _native.library(b, device) is None:
