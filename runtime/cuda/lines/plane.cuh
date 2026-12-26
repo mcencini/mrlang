@@ -54,59 +54,15 @@ struct Planes {
 	cplx* work;		/* P0 x n1 for each coefficient of a slice under way */
 	unsigned* met;		/* a counter for each, 32 apart */
 	const cplx *t0, *t1;	/* the tables */
-	bool kept;		/* a coil's maps stay in shared memory, behind the sum */
+	unsigned kept;		/* rows whose maps stay in shared memory, behind the sum */
 	unsigned room;		/* values of shared memory for the lines of either axis */
 
 	/* Shared memory: the tables, a tile for either axis, the sum. */
 	MRLANG_BOTH_MEMBER static size_t table(unsigned P) { return Roots::place(P - 1) + 1; }
 };
 
-/* MRLANG_PLANES_KEPT: the maps of a coil stay in the processor's own cache from the way
- * there to the way back.  A fence empties that cache.  So nothing here is one: the blocks
- * publish with a release, which does not, and read each other's plane past it. */
-#ifndef MRLANG_PLANES_KEPT
-#define MRLANG_PLANES_KEPT 1
-#endif
-
-/* Volta and later have these instructions.  In text for an older card (compute_60, what the
- * wheels carry) the driver refuses them, and with them every kernel of the file. */
-#if defined(__NVCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700) && MRLANG_PLANES_KEPT
-#define MRLANG_PLANES_RELEASE 1
-#else
-#define MRLANG_PLANES_RELEASE 0
-#endif
-
-/* The plane between the blocks: a load goes to the cache they share. */
-struct Fresh {
-
-	cplx* at;
-
-	struct Place {
-
-		cplx* at;
-
-		MRLANG_DEVICE operator cplx() const
-		{
-#if MRLANG_PLANES_RELEASE
-			cplx v;
-
-			asm volatile("ld.relaxed.gpu.global.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(at));
-			return v;
-#else
-			return *at;
-#endif
-		}
-		MRLANG_DEVICE void operator=(cplx v) const { *at = v; }
-	};
-
-	MRLANG_DEVICE explicit Fresh(cplx* p) : at(p) {}
-	MRLANG_DEVICE Place operator[](size_t k) const { return Place{ at + k }; }
-	MRLANG_DEVICE Fresh operator+(size_t k) const { return Fresh(at + k); }
-	MRLANG_DEVICE friend bool operator!=(decltype(nullptr), const Fresh& p) { return nullptr != p.at; }
-};
-
 /* `slot`: where the map of a place stays in shared memory from the way there to the way
- * back, if there is room for it (Planes::kept) and the compiler wrote how. */
+ * back, in the rows that there is room for (Planes::kept), if the compiler wrote how. */
 template <class In>
 MRLANG_DEVICE auto load_keeping(const In& in, size_t g, unsigned line, unsigned row, unsigned col, cplx* slot, int) -> decltype(in.load_kept(g, line, row, col, slot))
 {
@@ -137,12 +93,11 @@ struct ToPlane {
 	In in;
 	cplx* W;
 	cplx* maps;	/* of the block's columns in shared memory */
-	bool kept;
-	unsigned x0, T;
+	unsigned kept, x0, T;
 
 	MRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const
 	{
-		return kept ? load_keeping(in, g, line, row, col, maps + line * T + (col - x0), 0) : load_at(in, g, line, row, col, 0);
+		return (line < kept) ? load_keeping(in, g, line, row, col, maps + line * T + (col - x0), 0) : load_at(in, g, line, row, col, 0);
 	}
 	MRLANG_DEVICE void store(size_t g, cplx v) const { W[g] = v; }
 };
@@ -151,11 +106,10 @@ template <class Out>
 struct FromPlane {
 
 	Out out;
-	Fresh W;
+	const cplx* W;
 	cplx* sum;
 	const cplx* maps;
-	bool kept;
-	unsigned x0, T;
+	unsigned kept, x0, T;
 
 	MRLANG_DEVICE cplx load(size_t g) const { return W[g]; }
 
@@ -163,7 +117,7 @@ struct FromPlane {
 	{
 		const unsigned i = line * T + (col - x0);
 
-		sum[i] = cadd(sum[i], kept ? part_keeping(out, g, v, line, row, col, maps + i, 0) : out.part(g, v, line, row, col));
+		sum[i] = cadd(sum[i], (line < kept) ? part_keeping(out, g, v, line, row, col, maps + i, 0) : out.part(g, v, line, row, col));
 	}
 };
 
@@ -197,32 +151,19 @@ __device__ __forceinline__ size_t anew(unsigned i)
 /* All blocks of a slice have written what the others read next. */
 __device__ __forceinline__ void meet(unsigned* met, unsigned K)
 {
-#if MRLANG_PLANES_RELEASE
-	__syncthreads();
-
-	if (0 == threadIdx.x) {
-
-		unsigned before;
-
-		asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;" : "=r"(before) : "l"(met) : "memory");
-		const unsigned all = (before / K + 1) * K;
-#else
 	__threadfence();
 	__syncthreads();
 
 	if (0 == threadIdx.x) {
 
 		const unsigned all = (atomicAdd(met, 1u) / K + 1) * K;
-#endif
 
 		while ((int)(*(volatile unsigned*)met - all) < 0)
 			MRLANG_WAITED();
 	}
 
 	__syncthreads();
-#if !MRLANG_PLANES_RELEASE
 	__threadfence();	/* nothing of the plane as the first cache had it */
-#endif
 }
 
 /* A length that the compiler knows: its passes, its places and the turns' steps are
@@ -300,9 +241,9 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
 
 				if constexpr (Many::rows)
-					mixed_tile(Fresh{ W }, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
+					mixed_tile(W, l0.P, a.n1, a.count, apart, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 				else
-					inner_tile<(0 != FIXED)>(Fresh{ W }, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
+					inner_tile<(0 != FIXED)>(W, l0.P, a.n1, l1, outer, m.mid(m.at(anew(image))), T1, tile, r1, t, tid, n);
 
 				MRLANG_SYNC();
 			}
@@ -312,7 +253,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			if (x0 < a.n1) {
 
 				const auto out = m.out(m.at(anew(image + own)));
-				strided_tile<(0 != FIXED)>(back, l0, FromPlane<decltype(out)>{ out, Fresh{ mine }, sum, maps, a.kept, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
+				strided_tile<(0 != FIXED)>(back, l0, FromPlane<decltype(out)>{ out, mine, sum, maps, a.kept, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
 			}
 		}
 
@@ -406,10 +347,13 @@ bool pass_planes_cached(const Many& m, const Many& ends, size_t n0, size_t n1, L
 		a.turns = way.turns;
 		a.room = (unsigned)way.tile;
 
-		/* MRLANG_PLANES_NO_ROOM: for comparisons. */
-		a.kept = way.kept && keeps<Many>(0) && (nullptr == getenv("MRLANG_PLANES_NO_ROOM"));
+		a.kept = keeps<Many>(0) ? (unsigned)way.kept : 0;
 
-		const size_t room = way.room + (a.kept ? mrlang::planes::maps(slices, way.T0) : 0);
+		/* So many eighths of the rows at most, for comparisons. */
+		if (const char* most = getenv("MRLANG_PLANES_KEPT"))
+			a.kept = std::min(a.kept, (unsigned)atoi(most) * a.n0 / 8);
+
+		const size_t room = way.room + mrlang::planes::maps(a.kept, way.T0);
 
 		if (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room)) {
 
