@@ -11,7 +11,7 @@ Kernels leave once a generated one gives the same numbers in no more time and me
 | `pools.h` | what an interval does to exchanging pools | made once for a train, small; held-by-formula kernels are `mri.epg`'s |
 | `repeats.*` | balanced trains that repeat: a matrix a period | **written** (2026-12-26): `mri.epg` with `repeated`, [below](#a-train-that-repeats-mriepg-with-repeated); by hand until it is timed on the A40 |
 | `pulse.*`, `trains.*` | design of pulses and trains | no; a solve on the host |
-| `varpro.h` | fits voxel by voxel, between two calls of the model | no; a candidate for `mri-share-places`, as it is one pass over the voxels |
+| `varpro.h` | the steps of a fit voxel by voxel, between two calls of the model | stays, as the steps of the other solvers: the model's kernels, which are the compiler's, take 99.4 to 99.8 % of such a fit, 97 % where it hands over images (16384 voxels, one core, 60 and 500 pulses) |
 
 ## The way back through a train (`mri.epg` with `back`)
 
