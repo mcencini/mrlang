@@ -1,6 +1,6 @@
 #!/bin/bash
 # Echo trains with a field map: runs of 10 lines beside runs of 8, and solves for real
-# images in half the memory. About two minutes of the card. CODE: folder with src of the
+# images in half the memory. About three minutes of the card. CODE: folder with src of the
 # eleventh round and its libraries, only read. NEW: bench and src/mrlang/*.py of the branch.
 CODE=$1 NEW=$2 HERE=$3
 mkdir "$HERE" || exit 1
@@ -27,7 +27,7 @@ done
 for c in lam3d caipi2mm hcp mb1mm; do for w in 3x8-80 3x8-104-10 4x8-112-10; do
   run "$HERE" card_echoes.py --one $w --case $c --kernels "$T"
 done; done
-for s in cg cg-field tv-field; do
+for s in cg cg-field tv-field start-field series-field; do
   run "$HERE/old" epi_whole.py --step $s
   run "$HERE" epi_whole.py --step $s --echoes 3x8-80 "$T"
 done

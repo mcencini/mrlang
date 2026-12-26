@@ -400,7 +400,7 @@ class _Train:
             A._whole = (
                 True  # a kernel walks the coils itself, with none of their volumes
             )
-        self.lines = own.lines
+        self.lines, self.ny = own.lines, own.ny
         shape = self.count, len(slots), own.nx
         self.F = FFT(shape, axes=(2,))
         if self.count > 1:
@@ -434,11 +434,20 @@ class _Train:
                 some.mul_(self.phase)
             into[at] = some if self.turn is None else some * self.turn
 
-    def to_image(self, x: torch.Tensor, got: torch.Tensor) -> None:
-        """What the adjoint makes of samples, to an image."""
+    def rows(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The acquired lines of a coil among those of its grid, in order, and where in
+        that list what the transform gives has its own: for ``to_image(place=)``."""
+        z, line = self._at()
+        rows = line if self.partitions is None else z * self.ny + line
+        rows, place = rows.view(self.count, -1).flatten().sort()
+        return rows, torch.argsort(place).view(self.count, -1)
+
+    def to_image(self, x: torch.Tensor, got: torch.Tensor, place=None) -> None:
+        """What the adjoint makes of samples, to an image; ``place``: of the acquired
+        lines alone, as ``rows`` has them."""
         from ._apply import _run
 
-        at = self._at()
+        at = self._at() if place is None else place
         v = x.new_zeros(self.back.ishape)
         for coil, into in zip(x, v, strict=True):
             some = coil[at]
@@ -680,6 +689,20 @@ class LineTimes(LinearOperator):
             self._frame(some, y, maps_of)
         return got.to(x.device) if out is None else out.copy_(got)
 
+    def from_lines(self) -> tuple[LinearOperator, torch.Tensor] | None:
+        """The adjoint from the acquired lines alone, ``(coils, lines, x)``, and their
+        rows on the grid (``_lattice.from_lines``); None where the grid is needed."""
+        own = self.own
+        single = self.oshape == (own.nz, own.ny, own.nx)[-len(self.oshape) :]
+        train = own.in_one() if self.adjoint and single and own.live is None else None
+        if train is None:
+            return None
+        rows, place = train.rows()
+        parts = 1 if own.added else own.nz
+        coils = torch.arange(own.coils, device=rows.device)[:, None]
+        listed = (rows + coils * parts * own.ny).flatten().cpu()
+        return _FromLines(self, train, place), listed
+
     def _frame(self, x: torch.Tensor, got: torch.Tensor, maps_of) -> None:
         """One image of a series, to ``got``, which holds zeros."""
         own = self.own
@@ -729,6 +752,25 @@ class LineTimes(LinearOperator):
 
     def _name(self) -> str:
         return f"LineTimes{'.H' if self.adjoint else ''}"
+
+
+class _FromLines(LinearOperator):
+    """``A^H`` of an echo train on the acquired lines alone, ``(coils, lines, x)``."""
+
+    _native = True
+
+    def __init__(self, back: LineTimes, train: _Train, place: torch.Tensor) -> None:
+        self.train, self.place, self.image = train, place, back.own.field.shape
+        self.ishape = back.own.coils, place.numel(), back.own.nx
+        self.oshape = back.oshape
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        got = x.new_empty(self.oshape) if out is None else out
+        self.train.to_image(x, got.view(self.image), self.place)
+        return got
+
+    def _name(self) -> str:
+        return "LineTimes.H of the acquired lines"
 
 
 class LineTimesNormal(LinearOperator):

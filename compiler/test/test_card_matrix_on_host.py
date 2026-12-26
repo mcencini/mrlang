@@ -445,6 +445,11 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
     A.own._normal = (made,)
     for got, right in zip((A.N(x), A(x), A.H(y)), want, strict=True):
         assert float((got - right).norm() / right.norm()) < 3e-6
+    # The acquired lines alone, as a series brings them to a card.
+    few, rows = mr._lattice.from_lines(A.H, torch.device("cpu"))
+    assert len(rows) == coils * made.count * len(made.slots)
+    got = few(y.reshape(-1, y.shape[-1])[rows].view(few.ishape))
+    assert float((got - want[2]).norm() / want[2].norm()) < 3e-6
 
 
 @pytest.mark.parametrize("listed", [False, True])
