@@ -69,10 +69,13 @@ class _Transform(ctypes.Structure):
     ]
 
 
-#: The samples of the last transform of each stream of each card.  The next one of the
-#: same samples, another coil's, finds out which parts of the fine grid they touch,
-#: and those after it are told; other samples let go of it (0.4 MiB at 192^3).
-_LAST: dict[tuple[int, int], weakref.ref] = {}
+#: The samples of the last transforms of each stream of each card, the newest last.  The
+#: second of the same samples in a row, another coil's or the way back, finds out which
+#: parts of the fine grid they touch, and those after it are told.
+_LAST: dict[tuple[int, int], list[weakref.ref]] = {}
+#: So many samples are remembered at a time, such as the images of a series that a fit
+#: goes through again and again: each takes 1/256 of a fine grid (0.4 MiB at 192^3).
+REMEMBERED = 64
 
 
 class _Points:
@@ -113,6 +116,7 @@ class _Points:
             #: goes on reading in a form of its own, if its kernels are used.
             self.places, self.radians = k.contiguous(), None
             self.touched: torch.Tensor | None = None
+            self.seen_on = None
             self.version = self.places._version
             ptrs = [self.places.data_ptr(), (ctypes.c_float * 3)(*turns)]
         else:  # copied by the library, in radians per pixel
@@ -205,17 +209,19 @@ class _Points:
         """Which parts of the fine grid the samples touch, from the second transform
         in a row on."""
         now = (self.device.index or 0, how.stream)
-        last = _LAST.get(now, lambda: None)()
-        if last is not self:
-            if last is not None:
-                last.touched = None
-            self.touched = None
-            _LAST[now] = weakref.ref(self)
-            return
+        last = [r for r in _LAST.get(now, ()) if r() is not None]
+        again = bool(last) and last[-1]() is self
+        if not again:
+            last = [r for r in last if r() is not self] + [weakref.ref(self)]
+            for r in last[:-REMEMBERED]:
+                r().touched = None
+            _LAST[now] = last[-REMEMBERED:]
+        if self.seen_on != now:  # found on another stream, perhaps not yet
+            self.touched, self.seen_on = None, now
         how.known = self.touched is not None
         if not how.known:
             size = self.lib.mrlang_cuda_nufft_bits(self.handle, ctypes.byref(how))
-            if not size:
+            if not again or not size:
                 return
             self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
         how.touched = self.touched.data_ptr()
