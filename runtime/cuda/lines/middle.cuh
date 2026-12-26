@@ -26,6 +26,8 @@ struct Across {
 	size_t apart[2];	/* the matrix, from a frequency of either axis to the next, */
 	size_t entry;		/* and from an entry to the next */
 	float scale;
+	size_t coils = 1;	/* whose volumes lie one behind the other, */
+	MRLANG_DEVICE size_t held() const { return (size_t)rank * rows * l.P * nx; }	/* so far apart */
 };
 
 template <unsigned R, class W>
@@ -96,6 +98,7 @@ template <unsigned R, class W>
 __global__ void across_kernel(Across<W> a)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	a.work += blockIdx.z * a.held();
 	across_block<R>(a, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
@@ -107,7 +110,7 @@ bool launch_across(const Across<W>& a)
 	/* A40, 8 coils, ms of these launches with 64, 128 and 256: 192^3 9.9, 7.8, 6.6;
 	 * 256^3, 4 coils, 12.1, 9.1, 7.8. */
 	const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
-	const dim3 grid((unsigned)((a.nx + a.T - 1) / a.T), (unsigned)a.rows);
+	const dim3 grid((unsigned)((a.nx + a.T - 1) / a.T), (unsigned)a.rows, (unsigned)a.coils);
 
 	across_kernel<R, W><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a);
 	return cudaSuccess == cudaGetLastError();
@@ -135,13 +138,18 @@ bool across_pass(const Across<W>& a)
 	return by_rank(a.rank, [&](auto count) {
 
 		constexpr unsigned R = decltype(count)::value;
+		Across<W> own = a;
 
-		for (size_t by = 0; by < a.rows; by++)
+		for (size_t i = 0; i < a.rows * a.coils; i++)
 			for (size_t bx = 0; bx < (a.nx + a.T - 1) / a.T; bx++) {
+
+				const size_t by = i % a.rows;
+
+				own.work = a.work + i / a.rows * a.held();
 
 				const auto run = [&](unsigned tid, unsigned nthreads) {
 
-					across_block<R>(a, smem.data(), bx, by, tid, nthreads);
+					across_block<R>(own, smem.data(), bx, by, tid, nthreads);
 				};
 
 				MRLANG_FOLD_BLOCK(a.l.P * a.T, run);

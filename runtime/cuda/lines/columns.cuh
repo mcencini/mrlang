@@ -35,6 +35,8 @@ struct Columned {
 	size_t between[2];	/* from a coefficient to the next: of src, of dst */
 	bool adds;
 	const float* scale;	/* a real image that all maps are multiplied by, or none */
+	Descent down;		/* a solver's step in the last store, or none */
+	Last last;		/* or its sum */
 };
 
 #if !defined(__CUDACC__) && defined(MRLANG_LINES_LIBRARY)
@@ -296,18 +298,19 @@ template <class L>
 __global__ void columned_kernel(Columned f, cplx* work, Length first, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	work += blockIdx.z * (f.n[0] * f.n[1] * f.n[2]);
 	columned_block(f, work, first, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
+inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T, size_t coils = 1)
 {
 	static const Room room = room_of(columned_kernel<Length>);
-	const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room, stream());
+	const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0] * coils, room, stream());
 
 	if (0 != b.lines)
 		T = b.lines;
 
-	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0]);
+	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0], (unsigned)coils);
 	columned_kernel<Length><<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
 	return cudaSuccess == cudaGetLastError();
 }
@@ -320,16 +323,18 @@ bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned)
 
 #else
 
-inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
+inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T, size_t coils = 1)
 {
 	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
 
-	for (size_t by = 0; by < f.n[0]; by++)
+	for (size_t i = 0; i < f.n[0] * coils; i++)
 		for (size_t bx = 0; bx < (f.n[2] + T - 1) / T; bx++) {
 
+			const size_t by = i % f.n[0];
+			cplx* const own = work + i / f.n[0] * f.n[0] * f.n[1] * f.n[2];
 			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				columned_block(f, work, first, l, twiddles(l.P), T, smem.data(), bx, by, tid, nthreads);
+				columned_block(f, own, first, l, twiddles(l.P), T, smem.data(), bx, by, tid, nthreads);
 			};
 
 			MRLANG_FOLD_BLOCK(l.P * T, run);
@@ -357,6 +362,12 @@ bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned T)
 }
 
 #endif
+
+} // namespace mrlang_lines
+
+#include "strips.cuh"
+
+namespace mrlang_lines MRLANG_LOCAL {
 
 #if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
 
@@ -401,7 +412,7 @@ struct Ahead {
 
 		Run r;
 
-		MRLANG_DEVICE Last last() const { return Last{ nullptr, nullptr, 0.f, 1 }; }
+		MRLANG_DEVICE Last last() const { return Last{}; }
 		MRLANG_DEVICE cplx part(size_t g, cplx v, unsigned, unsigned, unsigned) const { return cmulc(v, r.map(0, r.at + g)); }
 		MRLANG_DEVICE cplx part_kept(size_t, cplx v, unsigned, unsigned, unsigned, const cplx* slot) const { return cmulc(v, *slot); }
 
@@ -485,22 +496,26 @@ inline PackedMaps maps_at(const PackedMaps&, void* w) { return PackedMaps{ (cons
 /* The product a few places at a time: brought in front of their planes, taken through the
  * card's cache (plane.cuh), and brought back.  Read where they lie, across memory, they
  * took 31 ms and more for the 19 of the passes below (A40, 8 coils, 256^3).  Never more memory
- * than those passes hold, but for a few places.  false: not for this, and nothing
- * was written.
+ * than those passes hold, but for a few places.  1: not for this, and nothing
+ * was written; 4: a launch was refused, or MRLANG_HALFWAY.
  *
  * `Few`: how the maps of these places are kept.  Turning them is most of what is moved,
  * so entries of 8 bytes may be packed into 4 on the way: 2.2e-4 of the product, and an A40
  * takes 15.8 ms for 18.3 (8 coils, 256^3) and 5.7 for 7.0 (192^3).  Only a solver with a
- * prior asks for that (_layout.rounded). */
+ * prior asks for that (_layout.rounded).
+ *
+ * A solver's step or sum goes into the way back.  The step writes the image there: the places are
+ * problems of their own, and none is read again but by the last ones, whose answers to
+ * those are left out. */
 template <class Few, class As, class Map>
-bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
+int columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 {
 	const size_t flat = f.n[0] * f.n[1], nx = f.n[2];
 	const mrlang::planes::Slices all{ f.n[0], f.n[1], z.P, y.P, 1, nx };
 	const auto way = mrlang::planes::best(all, processors(), [](size_t room) { return (int)(mrlang::planes::ROOM / room); });
 
 	if (!way || !planes_wanted() || !launches_together() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
-		return false;
+		return 1;
 
 	if (!planes_asked() && !mrlang::planes::pays(all, way, f.coils, Few::bytes))
 		return false;
@@ -511,7 +526,7 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	cplx* const src = (cplx*)scratch(1, size * each * flat);
 
 	if (nullptr == src)
-		return false;
+		return 1;
 
 	cplx* const dst = src + size * flat;
 	auto* const maps = (decltype(entries_of(Few())))(dst + size * flat);
@@ -520,6 +535,11 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	const int64_t shape[4] = { (int64_t)f.coils, (int64_t)size, (int64_t)f.n[0], (int64_t)f.n[1] };
 	const int64_t one[4] = { 1, shape[1], shape[2], shape[3] };
 	const int64_t into[4] = { (int64_t)(size * flat), (int64_t)flat, (int64_t)f.n[1], 1 };
+	Ends* const step = descent_for(f.src, flat * nx);
+	Ends* const ends = (nullptr != step) ? step : ends_for(flat * nx);
+	const Descent down = descent_of(step);
+	const Last last = last_of((nullptr == step) ? ends : nullptr, true, 0);
+	const auto refused = [&](size_t start) { return ((nullptr != step) && (0 < start)) ? MRLANG_HALFWAY : 4; };
 
 	for (size_t start = 0; start < nx; start += size) {
 
@@ -527,21 +547,93 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 
 		if (!mrlang_turned::turned(entries_of(map) + x, from, maps, into, shape, stream(), As())
 				|| !mrlang_turned::turned(f.src + x, from, src, into, one, stream()))
-			return false;
+			return refused(start);
 
 		const Ahead<Few> m{ { src, dst, f.weights, maps_at(Few(), maps), 0, 1.f / ((float)z.P * (float)y.P) }, (unsigned)size, flat };
 
 		if (!pass_planes_cached(m, m, f.n[0], f.n[1], z, y, 0, 1, size, f.coils, stream()))
-			return false;
+			return refused(start);
 
-		if (!mrlang_turned::turned(dst, into, f.dst + x, from, one, stream()))
-			return false;
+		if (nullptr != ends) {
+
+			const mrlang_turned::Same same;
+			const size_t known = start - x;
+			const int64_t fresh[4] = { 1, (int64_t)(size - known), one[2], one[3] };
+			const cplx* const made = dst + known * flat;
+
+			if (!((nullptr != step) ? mrlang_turned::turned(made, into, down.z + start, from, fresh, stream(), same, down)
+						: mrlang_turned::turned(made, into, f.dst + start, from, fresh, stream(), same, Summed{ f.dst, last })))
+				return refused(start);
+
+		} else if (!mrlang_turned::turned(dst, into, f.dst + x, from, one, stream())) {
+
+			return 4;
+		}
 	}
 
-	return true;
+	if (nullptr != ends)
+		ends->done = 1;
+
+	return 0;
 }
 
 #endif
+
+/* Whether all coils of a few places go together (strips.cuh): with a basis, where a call has
+ * more than one.  MRLANG_STRIPS: 0 never, 1 always, for comparisons. */
+inline bool strips_wanted(bool chosen)
+{
+	const char* asked = getenv("MRLANG_STRIPS");
+
+	return (nullptr == asked) ? chosen : ('0' != asked[0]);
+}
+
+template <class W>
+Across<W> across_of(const Columned& f, const W* matrix, cplx* work, Length z, Length y, unsigned T, size_t coils)
+{
+	return Across<W>{ matrix, work, z, y, twiddles(y.P), T, (unsigned)f.rank, f.n[0], f.n[2],
+			{ f.apart[0], f.apart[1] }, f.entry, 1.f / ((float)y.P * (float)z.P), coils };
+}
+
+/* The second axis of so many coils' volumes there, the weights or the matrix, and back. */
+template <class W>
+bool columned_between(const Columned& f, cplx* work, Length z, Length y, unsigned T, size_t coils)
+{
+	if constexpr (std::is_void<W>::value)
+		return columned_middle(f, work, z, y, T, coils);
+	else if constexpr (std::is_same<W, float>::value)
+		return across_pass(across_of(f, f.matrix, work, z, y, T, coils));
+	else
+		return across_pass(across_of(f, f.turned, work, z, y, T, coils));
+}
+
+/* Maps kept as k-space kernels, made in the blocks (`Strung`): 1 also where a block does not
+ * hold what makes them. */
+template <class W>
+int columned(const Columned& f, const Made& m)
+{
+	Columned scaled = f;
+	Length z, y;
+
+	scaled.scale = m.scale;
+
+	for (int a = 0; a < 3; a++)
+		if ((m.m[a] < 2) || (m.m[a] > f.n[a]))
+			return 1;
+
+	if ((MRLANG_COLUMNS_MOST < f.rank) || (f.src == f.dst) || !length_of((unsigned)f.n[0], &z) || !length_of((unsigned)f.n[1], &y))
+		return 1;
+
+	const unsigned over_y = f.rank ? columned_places(y.P, f.rank) : tile_for(y.P, tune().strided);
+
+	if ((0 == over_y) || (nullptr == twiddles(z.P)) || (nullptr == twiddles(y.P)))
+		return 1;
+
+	return columned_strips<!std::is_void<W>::value>(scaled, m, z, [&](const Columned& g, cplx* work, size_t coils) {
+
+		return columned_between<W>(g, work, z, y, over_y, coils);
+	});
+}
 
 /* 1: a length whose transform is not one of these, too many coefficients, or the
  * image is to be written over, which the next coil still reads; nothing is written
@@ -569,34 +661,32 @@ int columned(const Columned& f, const Map& map)
 		using Few = std::conditional_t<pack, PackedMaps, Map>;
 		using As = std::conditional_t<pack, Packing, mrlang_turned::Same>;
 
-		if (columned_ahead<Few, As>(f, map, z, y))
-			return 0;
+		const int done = columned_ahead<Few, As>(f, map, z, y);
+
+		if ((0 == done) || (MRLANG_HALFWAY == done))
+			return done;
 	}
 
 #endif
+	const auto middle = [&](const Columned& g, cplx* work, size_t coils) {
+
+		return columned_between<W>(g, work, z, y, over_y, coils);
+	};
+
+	if (strips_wanted(!std::is_void<W>::value && (1 < f.coils))) {
+
+		const int done = columned_strips<!std::is_void<W>::value>(f, map, z, middle);
+
+		if (1 != done)
+			return done;
+	}
+
 	cplx* work = (cplx*)scratch(0, count * volume * sizeof(cplx));
 
 	if (nullptr == work)
 		return 1;
 
 	const Geom m = { rows, rows, 0, rows, 0, z.P, z.P, 0, 0, 0 };
-
-	const auto across_of = [&](const auto* matrix) {
-
-		using M = std::remove_const_t<std::remove_pointer_t<decltype(matrix)>>;
-		return Across<M>{ matrix, work, z, y, twiddles(y.P), over_y, (unsigned)f.rank, f.n[0], f.n[2],
-				{ f.apart[0], f.apart[1] }, f.entry, 1.f / ((float)y.P * (float)z.P) };
-	};
-
-	const auto middle = [&] {
-
-		if constexpr (std::is_void<W>::value)
-			return columned_middle(f, work, z, y, over_y);
-		else if constexpr (std::is_same<W, float>::value)
-			return across_pass(across_of(f.matrix));
-		else
-			return across_pass(across_of(f.turned));
-	};
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
@@ -605,7 +695,7 @@ int columned(const Columned& f, const Map& map)
 		for (size_t c = 0; done && (c < count); c++)
 			done = columned_outer(m, z, ColumnsIn<Map>{ f.src + c * f.between[0], work + c * volume, map, coil }, true, over_z);
 
-		done = done && middle();
+		done = done && middle(f, work, 1);
 
 		for (size_t c = 0; done && (c < count); c++)
 			done = columned_outer(m, z, ColumnsOut<Map>{ work + c * volume, f.dst + c * f.between[1], map, coil, f.adds || (0 < coil) }, false, over_z);

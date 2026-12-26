@@ -41,6 +41,8 @@ struct Series {
 	size_t between_ranks[2];	/* from a coefficient to the next, in and out */
 	size_t sets;		/* maps, each of `rank / sets` coefficients behind each other */
 	size_t between_sets;	/* from the maps of one set to the next one's */
+	Descent down;		/* a solver's step in the last store, or none */
+	Last last;		/* or its sum */
 };
 
 /* What the lines of an image are weighted with: `W` is the type of a matrix's entries, void
@@ -175,11 +177,13 @@ int series(const Series& f, const Map& map)
  * memory, with image and maps read again where they are used and strips half as wide: 20 frames
  * that share their maps 256^2 0.37 to 0.26, 512^2 1.58 to 1.20; slices with maps of their own
  * 256 x 256^2 8.0 to 3.0, 96 x 384^2 13.8 to 3.6.
+ * `Ends`: with a solver's step or sum in the last store, for which a thread runs out of
+ * registers: a kernel of its own, so that the product alone stays as it was.
  * A thread has N places of each of R coefficients, whose tiles lie side by side.  `Full`:
  * every thread has as many.  Asking at each place instead was 1.4 to 1.7 times as slow, with
  * the same registers and the same loads, but 190 more branches between them.  `S`: the sets
  * of maps. */
-template <unsigned R, unsigned S, unsigned N, bool Full, class W, class L, class Map>
+template <unsigned R, unsigned S, unsigned N, bool Full, bool Ends, class W, class L, class Map>
 MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx* table, unsigned T, unsigned pitch, cplx* smem,
 		size_t image, size_t bx, unsigned tid, unsigned nthreads)
 {
@@ -273,6 +277,8 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 		});
 	}
 
+	double total = 0.;
+
 	each([&](unsigned i, unsigned c, unsigned j) {
 
 		if (x0 + c >= nx)
@@ -281,25 +287,37 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 		MRLANG_UNROLL
 		for (unsigned r = 0; r < R; r++) {
 
+			if (Ends && (nullptr != f.down.b)) {
+
+				f.down(r * f.between_ranks[0] + at + j * nx + c, in[i][r], sum[i][r]);
+				continue;
+			}
+
+			if (Ends && (nullptr != f.last.p))
+				total += f.last(r * f.between_ranks[0] + at + j * nx + c, sum[i][r]);
+
 			cplx* const to = f.dst + r * f.between_ranks[1] + at + j * nx + c;
 
 			*to = f.adds ? cadd(*to, sum[i][r]) : sum[i][r];
 		}
 	});
+
+	if (Ends)
+		f.last.total(total, reinterpret_cast<double*>(smem), image * ((nx + T - 1) / T) + bx, tid, nthreads);
 }
 
 #ifdef __CUDACC__
 
-template <unsigned R, unsigned S, unsigned N, class W, class L, class Map>
+template <unsigned R, unsigned S, unsigned N, bool Ends, class W, class L, class Map>
 __global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigned T, unsigned pitch)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	series_block<R, S, N, true, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.y, blockIdx.x, threadIdx.x, blockDim.x);
+	series_block<R, S, N, true, Ends, W>(f, map, l, table, T, pitch, reinterpret_cast<cplx*>(smem), blockIdx.y, blockIdx.x, threadIdx.x, blockDim.x);
 }
 
 /* A kernel each: a unit may be compiled in parts (MRLANG_SERIES below), whose first says
  * nothing of what the others launch. */
-template <unsigned R, unsigned S, unsigned N, class W, class L, class Map>
+template <unsigned R, unsigned S, unsigned N, bool Ends, class W, class L, class Map>
 bool launch_series(const Series& f, const Map& map, L l, const Strip& s)
 #if defined(MRLANG_PART) && (0 == MRLANG_PART)
 	;
@@ -310,18 +328,18 @@ bool launch_series(const Series& f, const Map& map, L l, const Strip& s)
 	 * coils, A40: 2.84 ms with the images side by side, 1.48 so. */
 	const dim3 grid((unsigned)((f.n[2] + s.T - 1) / s.T), (unsigned)f.n[0]);
 
-	series_kernel<R, S, N, W, L, Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
+	series_kernel<R, S, N, Ends, W, L, Map><<<grid, l.P * s.T / N, s.shared, stream()>>>(f, map, l, twiddles(l.P), s.T, s.pitch);
 	return cudaSuccess == cudaGetLastError();
 }
 #endif
 
-template <unsigned R, unsigned S, unsigned N, class W, class Map>
+template <unsigned R, unsigned S, unsigned N, bool Ends, class W, class Map>
 bool series_held(const Series& f, const Map& map, Length length, const Strip& s)
 {
-	return by_length(length, [&](auto l) { return launch_series<R, S, N, W, decltype(l), Map>(f, map, l, s); });
+	return by_length(length, [&](auto l) { return launch_series<R, S, N, Ends, W, decltype(l), Map>(f, map, l, s); });
 }
 
-template <class W, class Map>
+template <bool Ends, class W, class Map>
 bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
 {
 	if constexpr (!std::is_void<W>::value)
@@ -332,15 +350,15 @@ bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
 			if constexpr (1 == R)
 				return false;
 			else
-				return series_held<R, 1, series_each_of(R), W>(f, map, l, s);
+				return series_held<R, 1, series_each_of(R), Ends, W>(f, map, l, s);
 		});
 	else
 		switch (s.each) {
-		case 6: return series_held<1, 1, 6, W>(f, map, l, s);
-		case 8: return series_held<1, 1, 8, W>(f, map, l, s);
-		case 10: return series_held<1, 1, 10, W>(f, map, l, s);
-		case 12: return series_held<1, 1, 12, W>(f, map, l, s);
-		case MRLANG_SERIES_HELD: return series_held<1, 1, MRLANG_SERIES_HELD, W>(f, map, l, s);
+		case 6: return series_held<1, 1, 6, Ends, W>(f, map, l, s);
+		case 8: return series_held<1, 1, 8, Ends, W>(f, map, l, s);
+		case 10: return series_held<1, 1, 10, Ends, W>(f, map, l, s);
+		case 12: return series_held<1, 1, 12, Ends, W>(f, map, l, s);
+		case MRLANG_SERIES_HELD: return series_held<1, 1, MRLANG_SERIES_HELD, Ends, W>(f, map, l, s);
 		default: return false;
 		}
 }
@@ -352,14 +370,14 @@ bool series_sets(const Series& f, const Map& map, Length l, const Strip& s)
 	return by_sets(f, [&](auto count, auto sets) {
 
 		constexpr unsigned R = decltype(count)::value;
-		return series_held<R, decltype(sets)::value, series_each_of(R), W>(f, map, l, s);
+		return series_held<R, decltype(sets)::value, series_each_of(R), false, W>(f, map, l, s);
 	});
 }
 
 #else
 
 /* A block may be one thread here, which has all places. */
-template <unsigned R, unsigned S, class W, class Map>
+template <unsigned R, unsigned S, bool Ends, class W, class Map>
 bool series_on_host(const Series& f, const Map& map, Length l, const Strip& s)
 {
 	std::vector<cplx> smem(s.shared / sizeof(cplx));
@@ -369,7 +387,7 @@ bool series_on_host(const Series& f, const Map& map, Length l, const Strip& s)
 
 			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				series_block<R, S, MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD, false, W>(
+				series_block<R, S, MRLANG_SERIES_THREADS * MRLANG_SERIES_HELD, false, Ends, W>(
 						f, map, l, twiddles(l.P), s.T, s.pitch, smem.data(), image, bx, tid, nthreads);
 			};
 
@@ -379,10 +397,10 @@ bool series_on_host(const Series& f, const Map& map, Length l, const Strip& s)
 	return true;
 }
 
-template <class W, class Map>
+template <bool Ends, class W, class Map>
 bool series_pass(const Series& f, const Map& map, Length l, const Strip& s)
 {
-	return by_rank(f.rank, [&](auto count) { return series_on_host<decltype(count)::value, 1, W>(f, map, l, s); });
+	return by_rank(f.rank, [&](auto count) { return series_on_host<decltype(count)::value, 1, Ends, W>(f, map, l, s); });
 }
 
 template <class W, class Map>
@@ -390,7 +408,7 @@ bool series_sets(const Series& f, const Map& map, Length l, const Strip& s)
 {
 	return by_sets(f, [&](auto count, auto sets) {
 
-		return series_on_host<decltype(count)::value, decltype(sets)::value, W>(f, map, l, s);
+		return series_on_host<decltype(count)::value, decltype(sets)::value, false, W>(f, map, l, s);
 	});
 }
 
@@ -413,10 +431,30 @@ int series(const Series& f, const Map& map)
 	if ((0 == s.T) || (nullptr == twiddles(l.P)) || (f.n[0] > 65535))
 		return 1;
 
-	if constexpr (Sets)
+	/* Several sets of maps leave a solver's step to its own launch. */
+	if constexpr (Sets) {
+
 		return series_sets<W>(f, map, l, s) ? 0 : 1;
-	else
-		return series_pass<W>(f, map, l, s) ? 0 : 4;
+
+	} else {
+
+		const size_t image = f.n[0] * f.n[1] * f.n[2];
+		const bool alone = !f.adds && ((1 == f.rank) || (f.between_ranks[0] == image));
+		Ends* const step = alone ? descent_for(f.src, f.rank * image) : nullptr;
+		Ends* const ends = (nullptr != step) ? step : alone ? ends_for(f.rank * image) : nullptr;
+		Series g = f;
+
+		g.down = descent_of(step);
+		g.last = last_of((nullptr == step) ? ends : nullptr, true, 0);
+
+		if (!((nullptr != ends) ? series_pass<true, W>(g, map, l, s) : series_pass<false, W>(g, map, l, s)))
+			return 4;
+
+		if (nullptr != ends)
+			ends->done = 1;
+
+		return 0;
+	}
 }
 
 #endif
@@ -425,7 +463,7 @@ int series(const Series& f, const Map& map)
 
 /* The parts of a unit with such a kernel (MRLANG_FIRST, lines.cuh): part 0 is the host's
  * side, each of the others has one launch, for a number of coefficients, of sets, of places
- * a thread, and a kind of length.  The compiler says how many there are (`emitSeries`). */
+ * a thread, and a kind of length, without and with a solver's step.  The compiler says how many there are (`emitSeries`). */
 #if defined(__CUDACC__) && defined(MRLANG_PART)
 
 namespace mrlang_lines MRLANG_LOCAL {
@@ -463,9 +501,12 @@ using SeriesL = std::conditional_t<(1 == MRLANG_PART % 3), Light, std::condition
 	static_assert((1 == PARTS % 3) && (0 != mrlang_lines::series_part<W, SETS>(PARTS / 3 - 1).R) \
 			&& (0 == mrlang_lines::series_part<W, SETS>(PARTS / 3).R), "a kernel without a part");
 #else
-#define MRLANG_SERIES(MAP, W, SETS, PARTS) \
-	template bool mrlang_lines::launch_series<MRLANG_SERIES_AT(W, SETS).R, MRLANG_SERIES_AT(W, SETS).S, MRLANG_SERIES_AT(W, SETS).N, \
+#define MRLANG_SERIES_ONE(MAP, W, SETS, ENDS) \
+	template bool mrlang_lines::launch_series<MRLANG_SERIES_AT(W, SETS).R, MRLANG_SERIES_AT(W, SETS).S, MRLANG_SERIES_AT(W, SETS).N, ENDS, \
 			W, mrlang_lines::SeriesL, mrlang_lines::MAP>(const mrlang_lines::Series&, const mrlang_lines::MAP&, mrlang_lines::SeriesL, const mrlang_lines::Strip&);
+#define MRLANG_SERIES(MAP, W, SETS, PARTS) MRLANG_SERIES_ONE(MAP, W, SETS, false) MRLANG_SERIES_ENDS_##SETS(MAP, W)
+#define MRLANG_SERIES_ENDS_true(MAP, W)
+#define MRLANG_SERIES_ENDS_false(MAP, W) MRLANG_SERIES_ONE(MAP, W, false, true)
 #endif
 #else
 #define MRLANG_SERIES(MAP, W, SETS, PARTS)
