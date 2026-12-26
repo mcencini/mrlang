@@ -189,6 +189,33 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
     return [r[0] if len(r) == 1 else _compose(r) for r in runs]
 
 
+def _product(run: list[LinearOperator]) -> LinearOperator:
+    """Factors in order of application as one operator."""
+    return run[0] if len(run) == 1 else _compose(list(reversed(run)))
+
+
+def _between(order: list, cuts) -> list[list]:
+    places = [0, *cuts, len(order)]
+    return [order[i:j] for i, j in zip(places, places[1:], strict=False)]
+
+
+def _there(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> bool:
+    text, _ = form(op, device=device, dtype=dtype)
+    double = dtype == torch.complex128
+    return kernel(text, op._even(), device.type, double=double) is not None
+
+
+def _runs(order: list, device, dtype) -> tuple[tuple[int, int], ...]:
+    """The runs of consecutive factors, but for all of them, that have a kernel."""
+    count = len(order)
+    return tuple(
+        (i, j)
+        for i in range(count)
+        for j in range(i + 1, count + 1)
+        if j - i < count and _there(_product(order[i:j]), device, dtype)
+    )
+
+
 def _parts(
     op: LinearOperator, device: torch.device, dtype: torch.dtype
 ) -> list[LinearOperator] | None:
@@ -213,28 +240,13 @@ def _parts(
     ):
         return None
 
-    def product(i: int, j: int) -> LinearOperator:
-        return order[i] if j == i + 1 else _compose(list(reversed(order[i:j])))
-
-    def there(sub: LinearOperator) -> bool:
-        text, _ = form(sub, device=device, dtype=dtype)
-        double = dtype == torch.complex128
-        return kernel(text, sub._even(), device.type, double=double) is not None
-
-    count = len(order)
-    if there(product(0, count)):
+    if _there(_product(order), device, dtype):
         return None
-    runs = tuple(
-        (i, j)
-        for i in range(count)
-        for j in range(i + 1, count + 1)
-        if j - i < count and there(product(i, j))
-    )
+    runs = _runs(order, device, dtype)
     cuts = extension().cuts(tuple(between), runs)
     if not cuts or max(between[c - 1] for c in cuts) > ends:
         return None
-    places = [0, *cuts, count]
-    found = [product(i, j) for i, j in zip(places, places[1:], strict=False)] + after
+    found = [_product(run) for run in _between(order, cuts)] + after
     kept[device, dtype] = found
     return found
 
@@ -308,34 +320,28 @@ def _plan(
         elif whole is not None:
             cache[device] = Plan([whole], fused=True)
         else:
-            order = list(reversed(factors))  # order of application
-            fewer = _fewer_axes(op) if len(order) == 1 else None
-            if fewer is not None:
-                missing, steps = None, _plan(fewer, device, dtype).steps
-            elif len(order) == 1:
-                missing = op
-                steps = [None]
+            # Kernels of runs of factors, with the least in memory between them.
+            order, steps, missing = list(reversed(factors)), [], None
+            fewer: dict[int, LinearOperator] = {}
+            runs = _runs(order, device, dtype)
+            for i, f in enumerate(order):
+                if (i, i + 1) not in runs and (other := _fewer_axes(f)) is not None:
+                    fewer[i] = other
+            cuts = extension().cuts(
+                tuple(math.prod(f.oshape) for f in order[:-1]),
+                (*runs, *((i, i + 1) for i in fewer)),
+            )
+            if not cuts and (len(order) > 1 or not fewer):  # no way
+                alone = {i for i, j in runs if j == i + 1} | fewer.keys()
+                missing = next(f for i, f in enumerate(order) if i not in alone)
             else:
-                # The longest runs of consecutive factors the catalog holds
-                # as one kernel, taken greedily from the first factor on.
-                steps, i, missing = [], 0, None
-                while i < len(order):
-                    for j in range(len(order) if i else len(order) - 1, i, -1):
-                        run = order[i:j]
-                        sub = run[0] if len(run) == 1 else _compose(list(reversed(run)))
-                        step = _step(sub, device, dtype)
-                        if step is not None:
-                            steps.append(step)
-                            i = j
-                            break
+                at = 0
+                for run in _between(order, cuts):
+                    if len(run) == 1 and at in fewer:
+                        steps += _plan(fewer[at], device, dtype).steps
                     else:
-                        fewer = _fewer_axes(order[i])
-                        if fewer is None:
-                            missing = order[i]
-                            steps.append(None)
-                            break
-                        steps.extend(_plan(fewer, device, dtype).steps)
-                        i += 1
+                        steps.append(_step(_product(run), device, dtype))
+                    at += len(run)
             if missing is not None:
                 if double:
                     raise MissingKernel(

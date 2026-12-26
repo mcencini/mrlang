@@ -252,6 +252,7 @@ class Turned(_Solve):
 
     def __init__(self, laid, terms, b: torch.Tensor) -> None:
         self.normal, self.terms, self.maps = laid.normal, terms, None
+        self._laid = laid  # the operator's maps last as long as it does
         shape = tuple(b.shape)
         image = tuple(shape[a] for a in laid.order)
         self.flat = types.SimpleNamespace(

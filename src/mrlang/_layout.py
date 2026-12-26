@@ -378,12 +378,14 @@ def plan(
         G = p.transform(tuple(shape))
         if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
-    made = found.normal(maps == GATHERED, weight)
+    laid = Order(order, None)
+    made = found.normal(maps == GATHERED, weight, laid)
     if not _runtime.line_kernel(made, device):
         return None
     if real is not None:
         made = real_around(made, device)
-    return Order(order, made), priors
+    laid.normal = made
+    return laid, priors
 
 
 def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
@@ -431,7 +433,7 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
         maps = lend.maps(C.weights, found.order)
         if maps is None:
             return None
-        made = found.around(maps, found.between)
+        made = found.lying(maps)
         made._in_lines = True
     else:
         return None
@@ -1056,27 +1058,13 @@ SMALL = 1 << 20
 
 
 def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
-    """``_flat_now``, kept with the operator: it reads the pattern, which waits for a
-    card.  Not where a weight is learned; read again once one has been written into."""
-    factors = [_plain(f)[0] for f in normal._factors()]
-    given = [v for f in factors for v in vars(f).values() if torch.is_tensor(v)]
-    given += [f._spread.view() for f in factors if "_spread" in vars(f)]
-    if any(map(live, factors)) or any(v.is_inference() for v in given):
-        return _flat_now(normal, axes)
-    kept, key, now = normal._kept, ("flat", tuple(axes)), [v._version for v in given]
-    if key not in kept or kept[key][0] != now:
-        kept[key] = now, _flat_now(normal, axes)
-    return kept[key][1]
-
-
-def _flat_now(normal: LinearOperator, axes: Sequence[int]):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one axis, as a
     ``Flat``; None where it is not one.  The transform may be zero-filled along
     the other axes, and leave out the first: a stack of stars.  The rule is
     VolumeIntoPlanes in NormalRules.cpp.  ``axes``: those of the volume that
     will do, the first of them first.  Kept with the operator until a weight is
-    written into, as every solve asks several times."""
+    written into, as every solve asks several times and a card has to be waited for."""
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
         return found if found.order[0] - found.lead in axes else None
@@ -1091,18 +1079,19 @@ def _flat_now(normal: LinearOperator, axes: Sequence[int]):
 
 
 def _written(factors) -> tuple | None:
-    """How often each of the weights has been written into; None where nobody counts."""
+    """How often each of the weights has been written into; None where nobody counts,
+    or one is learned."""
     out = []
     for f in factors:
         g, _ = _plain(f)
-        if getattr(g, "_refilled", False):
+        if live(g) or getattr(g, "_refilled", False):
             return None
-        spread = g.__dict__.get("_spread")  # which nobody needs in full here
-        w = g.__dict__.get("weights", getattr(spread, "compact", None))
-        if isinstance(w, torch.Tensor):
-            if w.is_inference():
-                return None
-            out.append(w._version)
+        given = [v for v in vars(g).values() if torch.is_tensor(v)]
+        spread = vars(g).get("_spread")  # which nobody needs in full here
+        given += [] if spread is None else [spread.compact]
+        if any(w.is_inference() for w in given):
+            return None
+        out += [w._version for w in given]
     return tuple(out)
 
 
@@ -1209,7 +1198,7 @@ class Flat:
         self.coils, self.count = coils, self.image[1] if self.lead else 1
         self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
         self._crossing: _Crossing | None = None
-        self._few: dict = {}
+        self._few: dict = {}  # the operator for the next solve, shared by all copies
         #: Whether `around` leaves out the transform along the last axis (`places`).
         self.straight = False
 
@@ -1249,7 +1238,18 @@ class Flat:
         self._crossing = None  # it has page-locked memory
         # A large copy on the card is not to stay there.
         small = between.numel() * between.element_size() <= SMALL
-        self._few = {key: (at, found)} if between is self.between or small else {}
+        self._few.clear()
+        if between is self.between or small:
+            self._few[key] = at, found
+
+    def lying(self, maps: torch.Tensor) -> LinearOperator:
+        """``around`` maps that lie in this order for a while (``Lending``): those of
+        one operator, so in the next solve they are where its plans have them."""
+        key = maps.data_ptr(), str(maps.device)
+        if key not in self._few:
+            self._few.clear()
+            self._few[key] = self.around(maps, self.between)
+        return self._few[key]
 
     def room(self, places: int, device) -> torch.Tensor:
         """An array for the maps of so many places."""
@@ -1289,13 +1289,18 @@ class Flat:
         order = [a - self.lead for a in self.order if a >= self.lead]
         return phase.reshape(self.shape[self.lead :]).permute(order)
 
-    def normal(self, scattered: bool = False, phase: torch.Tensor | None = None):
-        """The operator on the image in this order.  ``phase``: of the image,
-        one volume for all coefficients; it goes into the copy of the maps."""
-        maps = self.maps
-        if phase is not None:
-            maps = _times(maps, self._turned(phase), self.pairs)
-        made = self.around(maps if scattered else contiguous(maps), self.between)
+    def normal(self, gathered: bool = False, phase=None, to=None) -> LinearOperator:
+        """The operator on the image in this order.  ``gathered``: from the maps where
+        they lie.  ``phase``: of the image, one volume for all coefficients; it goes
+        into the copy of the maps.  With ``to`` that copy lasts as long as ``to``."""
+        if to is None or gathered:
+            maps = self.maps
+            if phase is not None:
+                maps = _times(maps, self._turned(phase), self.pairs)
+            made = self.around(maps if gathered else contiguous(maps), self.between)
+        else:
+            room, _, made = self.lent(to, self.image[0], self.maps.device)
+            self.fill(room, 0, phase)
         made._in_lines = True  # only these kernels join the solver's passes
         return made
 
