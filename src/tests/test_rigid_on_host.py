@@ -52,6 +52,16 @@ def close(pair, within=1e-6):
         assert rel(b, a) < within
 
 
+def met(f, d, seed):
+    """What a gradient by the shifts ``d`` of ``f`` is taken with: noise, and the change
+    of ``f`` along them.  With noise alone the gradient is a sum that nearly cancels,
+    and its rounding, 2.4e-6 of it on one processor, says nothing about the kernels."""
+    with torch.no_grad():
+        change = f(d + 0.1) - f(d)
+        noise = cplx(*change.shape, seed=seed)
+        return noise + change * (noise.norm() / change.norm())
+
+
 # The second and third have an axis whose length the kernels leave to the runtime,
 # the others odd factors: 31, 11 with 9 and 13, 17 (by a table) and 3 x 9.
 SHAPES = [SHAPE, (6, 9, 10), (6, 12, 7), (6, 4, 62), (22, 18, 26), (2, 54, 34)]
@@ -66,10 +76,11 @@ def test_a_volume_moved(shape, both):
         d = shifts[1].clone().requires_grad_()
         T = mr.RigidTransform(shape, VOXEL, turns[1], d)
         y, z = T(x), T.H(x)
-        g = cplx(*shape, seed=2)
+        there = met(lambda d: mr.RigidTransform(shape, VOXEL, turns[1], d)(x), d, 2)
+        back = met(lambda d: mr.RigidTransform(shape, VOXEL, turns[1], d).H(x), d, 2)
         found = [
             t
-            for of in (y, z)
+            for of, g in ((y, there), (z, back))
             for t in torch.autograd.grad(of, (x, d), g, retain_graph=True)
         ]
         still = x.detach(), d.detach()
@@ -107,7 +118,7 @@ def test_lines_of_shots(kind, room, kernels, both, monkeypatch):
     maps = cplx(COILS, *SHAPE, seed=1)
     phase = maps[1]
     if kernels:
-        scale = torch.rand(SHAPE)
+        scale = torch.rand(SHAPE, generator=torch.Generator().manual_seed(7))
         maps = mr.CoilKernels(cplx(COILS, 4, 5, 4, seed=4), SHAPE, 2.0, scale)
     E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=phase, **lines(kind))
     if room == "least":  # a coil at a time
@@ -118,7 +129,8 @@ def test_lines_of_shots(kind, room, kernels, both, monkeypatch):
         d = shifts.clone().requires_grad_()
         A = E.posed(turns, shifts)
         x, y = cplx(*A.ishape, seed=2), cplx(*A.oshape, seed=3)
-        (found,) = torch.autograd.grad(E.posed(turns, d)(x), d, y)
+        g = met(lambda d: E.posed(turns, d)(x), d, 3)
+        (found,) = torch.autograd.grad(E.posed(turns, d)(x), d, g)
         return A(x), A.H(y), A.N(x), found
 
     close(both(answers), 2e-6)
