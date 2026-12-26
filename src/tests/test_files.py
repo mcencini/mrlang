@@ -184,7 +184,7 @@ def _on_the_grid(way):
     k = torch.randn(3, 4, *shape, dtype=torch.complex64, generator=g)
     mask = torch.zeros(shape)
     if way == "slice grappa":
-        mask, k = torch.zeros(24, 20), k[:, :, 0]
+        mask, k = torch.zeros(24, 20), k[:, :, 0].contiguous()
         mask[1::2] = 1
         phase = torch.exp(1j * torch.arange(4)[:, None] * torch.arange(24) * torch.pi)
         single = torch.randn(4, *shape, dtype=torch.complex64, generator=g)

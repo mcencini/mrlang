@@ -40,6 +40,10 @@ _PIECE = 4 << 20
 #: take little memory, and the reading is no longer than the choosing.
 _WHOLE = 16 << 20
 
+#: Frames in memory up to this size are copied to a page-locked array by the reader,
+#: from which a card reads them: 59 MiB, 14.2 ms a frame of GRAPPA without and 9.6 with.
+_LOCKED = 128 << 20
+
 #: Images solved for together at most.  Bringing the maps is a fifth of a short
 #: solve (10 iterations), so that eight images leave little to gain.
 _MOST = 8
@@ -221,14 +225,17 @@ class _Frames:
         if (lines := self._lines(part)) is not None:
             return lines
         if isinstance(part, torch.Tensor):
-            if part.device.type != "cpu" or part.untyped_storage().filename is None:
+            if part.device.type != "cpu":
+                return part
+            if part.untyped_storage().filename is None and not self._through(part):
                 return part
             # In a file: read here, and not in the solve.
             new = partial(torch.empty_like, part, pin_memory=self.pinned)
             return self._array(new).copy_(part)
         mapped = isinstance(part, np.memmap)
         if not mapped and part.flags.writeable and part.flags.c_contiguous:
-            return torch.from_numpy(part)
+            if not self._through(part):
+                return torch.from_numpy(part)
         dtype = torch.from_numpy(np.empty(0, part.dtype)).dtype
         into = self._array(
             lambda: torch.empty(part.shape, dtype=dtype, pin_memory=self.pinned)
@@ -237,6 +244,12 @@ class _Frames:
         if not (mapped and _read_from_file(part, target)):
             np.copyto(target, part)
         return into
+
+    def _through(self, part) -> bool:
+        """Whether a frame in memory goes to the card through a page-locked array."""
+        if not self.pinned or part.nbytes > _LOCKED:
+            return False
+        return not (isinstance(part, torch.Tensor) and part.is_pinned())
 
     def _lines(self, part) -> torch.Tensor | None:
         """The lines of a frame that ``few`` takes; None where it is read whole."""
