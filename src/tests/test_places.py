@@ -541,3 +541,44 @@ def test_maps_in_host_memory_cross_ahead(size):
     for at in [0, 3, 6, last, 0, 3, 9, 1] if last else [0, 0]:  # and out of turn
         crossing.fill(room, at)
         assert torch.equal(room, maps[:, at : at + size])
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_the_plan_of_a_solve_serves_the_next(monkeypatch, rank):
+    """The operator of a few places waits for the next solve, without its maps."""
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    E, b, *_ = _problem(rank)
+    made, around = [], _layout.Flat.around
+
+    def seen(self, maps, between):
+        made.append((maps, around(self, maps, between)))
+        return made[-1][1]
+
+    monkeypatch.setattr(_layout.Flat, "around", seen)
+    want = mr.cg(E.N, b, iters=4)
+    for size in (1000, 0):  # what is allocated in between moves the maps, or not
+        gc.collect()
+        assert made[-1][0].untyped_storage().nbytes() == 0
+        other = torch.empty(size)
+        assert torch.equal(mr.cg(E.N, b, iters=4), want)
+        del other
+    # Two at once have maps of their own.
+    flat = _layout._flat(E.N)
+    first, second = (_places.Places(flat, [], b, "cpu", 4) for _ in range(2))
+    assert first.maps.data_ptr() != second.maps.data_ptr()
+    assert first.normal is not second.normal
+
+
+def test_a_pattern_written_into_is_read_again(monkeypatch):
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    maps = torch.randn(3, 11, 16, 20, dtype=torch.complex64)
+    mask = (torch.rand(1, 16, 20) < 0.6).float()
+    b = torch.randn(11, 16, 20, dtype=torch.complex64)
+    E = mr.Sense(maps, mask=mask)
+    mr.cg(E.N, b, iters=3)
+    (w,) = (_linop.as_given(f) for f in E._factors() if isinstance(f, mr.Diagonal))
+    for axis, step in enumerate(w.stride()):
+        w = w if step else w.narrow(axis, 0, 1)
+    w.mul_(2)
+    flat = _layout._flat(E.N)
+    assert float(flat.between.max()) > 1.5

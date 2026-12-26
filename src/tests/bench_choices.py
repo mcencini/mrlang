@@ -167,7 +167,7 @@ def drawn(rng: random.Random, device: str, cases=CASES) -> dict:
     """An encoding at random, not larger than the card or a patience allows."""
     card = device == "cuda"
     case = rng.choice(cases)
-    lengths = [64, 96, 128, 144, 160, 192, 224, 256, 320, 384]
+    lengths = [64, 96, 128, 144, 160, 176, 192, 208, 220, 224, 256, 320, 384, 416]
     flat = case == "cine" or (case.startswith("radial") and rng.random() < 0.3)
     largest = 256**3 if card else 128**3
     if case.startswith("radial"):
@@ -204,6 +204,8 @@ def ways(spec: dict, device: str) -> list[dict]:
             found += [{"variant": "callbacks"}]
     if case == "readouts":  # not whole, whatever the size
         found = [*found[:2], {"variant": "lines-columns"}]
+    if case == "subspace" and device == "cuda" and len(spec["shape"]) == 3:
+        found.append({"variant": "lines-columns"})  # its readouts are whole too
     if case == "cine":
         found.append({"variant": "plain-each"})
     return found
@@ -246,6 +248,8 @@ def timed(spec: dict, device: str) -> dict:
         where = (*n[:2], 1) if len(n) == 3 else n
         mask = pattern(frames, *where).expand(frames, *n).contiguous()
         E, shape = mr.Sense(maps, mask=mask.to(device), basis=basis), (rank, *n)
+        if len(n) == 3 and device == "cuda":
+            _cost.columned = lambda *_: spec["variant"] == "lines-columns"
         del mask
     elif case == "cine":
         E = mr.Sense(maps, mask=pattern(frames, *n).to(device), basis=(None,))

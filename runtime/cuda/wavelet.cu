@@ -22,11 +22,13 @@ template <int W> struct alignas(8 * W) Side {
   cx line[W];
 };
 template <int W> __device__ __forceinline__ Side<W> operator+(Side<W> a, const Side<W> &b) {
+  MRLANG_EACH
   for (int w = 0; w < W; ++w)
     a.line[w] = a.line[w] + b.line[w];
   return a;
 }
 template <int W> __device__ __forceinline__ Side<W> operator*(float f, Side<W> a) {
+  MRLANG_EACH
   for (int w = 0; w < W; ++w)
     a.line[w] = f * a.line[w];
   return a;
@@ -48,14 +50,17 @@ __global__ void k_step(cx *data, int rank, Step s, Step stride, Bank bank, int m
     const int wide = int(inner - from < W ? inner - from : W);
     cx *const at = data + from + line(s, W > 1 ? rank - 1 : rank, stride.extent, b / groups);
     const auto load = [&](int64_t i) {
-      T a{};
-      for (int w = 0; w < wide; ++w)
-        a.line[w] = at[i * by + w];
+      T a;
+      MRLANG_EACH // known numbers of places: an array found at run time is in the card's memory
+      for (int w = 0; w < W; ++w)
+        a.line[w] = w < wide ? at[i * by + w] : cx{};
       return a;
     };
     const auto store = [&](int64_t i, const T &a) {
-      for (int w = 0; w < wide; ++w)
-        at[i * by + w] = a.line[w];
+      MRLANG_EACH
+      for (int w = 0; w < W; ++w)
+        if (w < wide)
+          at[i * by + w] = a.line[w];
     };
     if (mode & SYNTHESIS) {
       T *const low = room, *const high = room + m;

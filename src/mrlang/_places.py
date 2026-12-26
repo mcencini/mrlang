@@ -285,9 +285,11 @@ class Places(_Solve):
     def __init__(self, flat, priors, b, device, size: int, real=None) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
-        self.maps = flat.room(size, device)
-        self.between = flat.between.to(device)
-        self.normal = flat.around(self.maps, self.between)
+        if hasattr(flat, "lent"):
+            self.maps, self.between, self.normal = flat.lent(self, size, device)
+        else:
+            self.maps, self.between = flat.room(size, device), flat.between.to(device)
+            self.normal = flat.around(self.maps, self.between)
         self.phase = None if real is None else real.scale
         if real is not None:
             self.normal = _layout.real_around(self.normal, device)

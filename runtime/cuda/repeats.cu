@@ -38,7 +38,14 @@ struct Lane {
   }
 };
 
+/// The sums for every column of a basis lie in shared memory, a thread's next to those of the
+/// others: how many there are is known when it runs, and an array of its own would then lie
+/// in the card's memory.
 template <int D, int SAMPLES, bool MAPPED> __global__ void k_repeats(Problem p, int64_t from) {
+  extern __shared__ float shared[];
+  const auto mean = [&](int c, int d, int part) -> float & {
+    return shared[((c * (1 + D) + d) * 2 + part) * blockDim.x + threadIdx.x];
+  };
   const int lane = threadIdx.x % WARP;
   const int64_t position = from + lane;
   const bool here = position < p.positions;
@@ -65,7 +72,11 @@ template <int D, int SAMPLES, bool MAPPED> __global__ void k_repeats(Problem p, 
       }
       *to = from ? cx{to->re + re, to->im + im} : cx{re, im};
     };
-    float mean[COLUMNS][1 + D][2] = {};
+    if (p.projected)
+      for (int c = 0; c < p.columns; ++c)
+        MRLANG_UNROLL
+        for (int d = 0; d <= D; ++d)
+          mean(c, d, 0) = mean(c, d, 1) = 0.0f;
     const auto weighted = [&](const float *f, const float(&s)[2], float &re, float &im) {
       re = share * (f[0] * s[0] - f[1] * s[1]), im = share * (f[0] * s[1] + f[1] * s[0]);
     };
@@ -90,7 +101,7 @@ template <int D, int SAMPLES, bool MAPPED> __global__ void k_repeats(Problem p, 
             if (p.projected) {
               for (int c = 0; c < p.columns; ++c) {
                 weighted(f + 2 * c, s[d], re, im);
-                mean[c][d][0] += re, mean[c][d][1] += im;
+                mean(c, d, 0) += re, mean(c, d, 1) += im;
               }
             } else {
               weighted(f, s[d], re, im);
@@ -102,7 +113,7 @@ template <int D, int SAMPLES, bool MAPPED> __global__ void k_repeats(Problem p, 
     else
       for (int c = 0; c < p.columns; ++c)
         for (int d = 0; d <= D; ++d)
-          write(c, d, mean[c][d][0], mean[c][d][1]);
+          write(c, d, mean(c, d, 0), mean(c, d, 1));
   }
 }
 
@@ -114,8 +125,9 @@ struct Card {
     const int threads = 4 * WARP;
     const int64_t want = (p.voxels + 3) / 4;
     const unsigned blocks = unsigned(want < (1 << 20) ? want : (1 << 20));
+    const int64_t sums = p.projected ? p.columns * (1 + D) * 2 : 0;
     for (int64_t from = 0; from < p.positions; from += WARP)
-      k_repeats<D, SAMPLES, MAPPED><<<blocks, threads, 0, stream>>>(p, from);
+      k_repeats<D, SAMPLES, MAPPED><<<blocks, threads, sums * threads * sizeof(float), stream>>>(p, from);
   }
 };
 
