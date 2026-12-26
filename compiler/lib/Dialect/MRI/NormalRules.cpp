@@ -650,7 +650,8 @@ struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
 
 /// `C^H Z^H F^H W F Z C -> flat(C, F, Z, W)`: a volume whose pattern is alike
 /// along an axis, the readout of a Cartesian scan, or a stack whose slices share
-/// one function, falls into planes.  The last such axis is taken.
+/// one function, falls into planes.  The last such axis is taken, and the others are
+/// named: no transform is needed along them either.
 struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -722,8 +723,12 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
     }
     if (apart.empty())
       return failure();
-    rewriter.replaceOpWithNewOp<FlatOp>(op, op.getType(), maps, transform, fill,
-                                        f, *std::max_element(apart.begin(), apart.end()));
+    SmallVector<int64_t> alike(apart.begin(), apart.end());
+    llvm::sort(alike);
+    const int64_t axis = alike.pop_back_val();
+    rewriter.replaceOpWithNewOp<FlatOp>(
+        op, op.getType(), maps, transform, fill, f, axis,
+        alike.empty() ? DenseI64ArrayAttr() : rewriter.getDenseI64ArrayAttr(alike));
     return success();
   }
 };

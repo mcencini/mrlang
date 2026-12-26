@@ -240,7 +240,11 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     return say(Given, place(merged.getTransform()), 0);
   }
   if (auto flat = dyn_cast<FlatOp>(plain)) {
-    say(Flat, flat.getAxis(), bool(flat.getFill()));
+    int64_t also = 0; // a bit for each axis, above the one for the filling
+    if (auto axes = flat.getAlso())
+      for (int64_t axis : *axes)
+        also |= 1 << axis;
+    say(Flat, flat.getAxis(), also << 1 | bool(flat.getFill()));
     for (Value part : flat->getOperands())
       say(Given, placeOf(part.getDefiningOp()->getLoc()), 0);
     return;

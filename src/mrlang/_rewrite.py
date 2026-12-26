@@ -603,7 +603,8 @@ def items(factors: Sequence[LinearOperator]) -> int | None:
 def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
     """A normal operator on volumes as one on planes: the axis of the volume the
     planes lie behind one another along, and the coil maps, the transform, the
-    zero-filling or None, and the factors between.  None where it is not one.
+    zero-filling or None, the factors between, and the other axes that need no
+    transform either.  None where it is not one.
     ``alike(f)``: the axes of the weights of ``f`` they are alike along."""
     names, words = _Names(), []
     for f in factors:
@@ -621,5 +622,6 @@ def planes(factors: Sequence[LinearOperator], alike) -> tuple | None:
     if room[1] != FLAT:
         return None
     C, F, *rest = (factors[place] for place in room[5::ANSWER])
-    fill = rest.pop(0) if room[3] else None
-    return room[2], C, F, fill, rest
+    fill = rest.pop(0) if room[3] & 1 else None
+    also = tuple(a for a in range(3) if room[3] >> 1 + a & 1)
+    return room[2], C, F, fill, rest, also

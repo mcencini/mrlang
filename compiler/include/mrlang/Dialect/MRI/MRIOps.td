@@ -489,11 +489,14 @@ def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
     `C^H Z^H F^H W F Z C`, where `W` (the product of `weights`) is alike along
     `axis` of the volume: the transform along it cancels, and every place along
     it is a problem of its own.  `F` is left with the other two axes, and the
-    axes of the image are free to lie in another order.
+    axes of the image are free to lie in another order.  `also`: the other axes it
+    is alike along, whose transforms cancel as well: with two in all, a volume
+    undersampled along one phase encode only, one transform is left.
   }];
   let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
                        Optional<MRI_LinopType>:$fill,
-                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis);
+                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis,
+                       OptionalAttr<DenseI64ArrayAttr>:$also);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = [{
     $maps `,` $transform (`fill` $fill^)? `weights` $weights `along` $axis

@@ -186,11 +186,11 @@ def plan(
     if flat is None or (real is not None and device.type != "cpu"):
         return None
     # Along another axis where the products are faster so and nothing looks across it.
-    for flat in (_layout.places(inner, device), flat):
-        found = flat and _along(flat, priors, terms, b)
-        if found:
-            break
-    else:
+    other = _layout.places(inner, device)
+    found = other and _along(other, priors, terms, b)
+    flat = other if found else flat
+    found = found or _along(flat, priors, terms, b)
+    if found is None:
         return None
     priors, terms = found
     card = device.type == "cuda"
