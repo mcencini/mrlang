@@ -557,7 +557,7 @@ PyMethodDef functions[] = {
     python<arrange_ordered>("ordered", "ordered(product, priors, solve, trips, order, gathered): 0 "
                                        "as they lie, 1 with a copy of the maps, 2 gathering them"),
     answers<mrlang::cost::items_at_once>(
-        "items_at_once", "items_at_once(card, items, each, whole, beside, vectors, threads, "
+        "items_at_once", "items_at_once(card, items, each, whole, vectors, threads, "
                          "asked): of a solve; 0 for all"),
     answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),
     answers<mrlang::cost::copied_on_card>("copied_on_card",

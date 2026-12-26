@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _items, priors
+from mrlang import _items, _layout, priors
 from mrlang._call import extension
 
 FRAMES = 5
@@ -62,18 +62,26 @@ def _problem(kind, frames=FRAMES):
     if kind == "gridded":
         traj = (rand(frames, 900, 3) - 0.5) * 6
         return mr.Sense(cplx(3, *volume), traj=traj, basis=(None,), toeplitz=False)
+    if kind in ("slices", "slices, basis"):
+        maps, more = cplx(2, 3, *plane), [(None,), (None, basis)][kind != "slices"]
+        times = (frames, 4) if kind != "slices" else (frames,)
+        phase = torch.polar(torch.ones(2, 12, 1), 6 * rand(2, 12, 1))
+        how = {"mask": (rand(*times, 12, 1) < 0.6).float(), "slice_phase": phase}
+        return mr.Sense(maps, basis=more, **how)
     raise ValueError(kind)
 
 
 KINDS = (
     *("planes", "bfloat16", "volumes", "kernels", "contrasts", "contrasts first"),
-    *("radial planes", "radial", "gridded"),
+    *("radial planes", "radial", "gridded", "slices", "slices, basis"),
 )
 
 
 @pytest.fixture(autouse=True)
 def few(monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "2")
+    # Also so small slices excited together in one kernel, frames beside each other.
+    monkeypatch.setattr(_layout, "takes_with_basis", lambda *_: True)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -88,9 +96,9 @@ def test_items_together_are_the_whole(kind, device):
     for i in range(FRAMES):
         found.view(back)[i] = found.one(i, 0)(there[i].contiguous())
     close(back, want)
-    if found.beside:
-        some = found.one(1, 3)(there[1:4].contiguous())
-        close(some, found.view(want)[1:4])
+    if found.whole:
+        few = there[1:4].movedim(0, found.at).contiguous()
+        close(found.one(1, 3)(few).movedim(found.at, 0), found.view(want)[1:4])
 
 
 def test_what_joins_the_frames_has_no_items():
@@ -137,6 +145,7 @@ def test_a_solve_goes_item_by_item(kind, device, monkeypatch):
         return mr.admm(A.N, b, tv, rho=0.5, iters=6, cg_iters=40, cg_tol=1e-7)
 
     close(admm(), whole(admm, monkeypatch), 1e-3)
+    assert [type(p) for p in planned if p is not None] == [_items.Items] * 3
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -196,11 +205,9 @@ def test_the_largest_eigenvalue_over_the_items(kind, device):
 def test_a_card_takes_small_frames_together():
     """Until the solver's vectors are 256 MiB; volumes one by one (cost.h)."""
 
-    def at_once(items, *image, coils_in_front=True):
+    def at_once(items, *image):
         points = math.prod(image)
-        return extension().items_at_once(
-            *(True, items, points, True, coils_in_front, 4.0, 4, -1)
-        )
+        return extension().items_at_once(*(True, items, points, True, 4.0, 4, -1))
 
     assert at_once(200, 192, 192) == 0  # all
     assert at_once(2000, 192, 192) == 223

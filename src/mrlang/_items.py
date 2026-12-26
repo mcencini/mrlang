@@ -49,10 +49,10 @@ class Separate:
     image they are; ``one(first, size)``: the operator of so many of them, of one
     without their axis for ``size`` 0."""
 
-    def __init__(self, view: torch.Tensor, one: Callable, beside: bool, rank: int):
+    def __init__(self, view: torch.Tensor, one: Callable, at: int, rank: int):
         self.shape, self.stride, self.one = tuple(view.shape), view.stride(), one
-        #: Whether several of them make one operator, on images as they lie here.
-        self.beside = beside
+        #: Where the axis of the items lies in the images of an operator of several.
+        self.at = at
         #: Whether they are one operator now, and not one each.
         self.whole = False
         self.count, self.inner = self.shape[0], self.shape[1:]
@@ -60,6 +60,38 @@ class Separate:
         self.axes: tuple[int, ...] = ()
         #: Whether an operator of ``one`` has weights of its own, in a copy.
         self.copies = False
+
+    def apart(self, rest: tuple[int, ...]) -> None:
+        """Images with the axes ``rest`` behind the items, which the operator may have
+        as one: slices excited together and the coefficients of each."""
+        stride = self.stride[1:]
+        if rest == self.inner or list(stride) != sorted(stride, reverse=True):
+            return
+        before = math.prod(self.inner[: self.at])
+        at = [k for k in range(len(rest)) if math.prod(rest[:k]) == before]
+        # Every axis of the operator is one of these or several neighbours.
+        ends = {math.prod(rest[k:]) for k in range(len(rest) + 1)}
+        if not at or any(
+            math.prod(self.inner[k:]) not in ends for k in range(len(self.inner))
+        ):
+            return
+        joined, one, now = self.inner, self.one, self.at
+
+        def split(first: int, size: int) -> LinearOperator:
+            some = (size,) if size else ()
+            into = *joined[:now], *some, *joined[now:]
+            lay = Reshape(into, (*rest[: at[-1]], *some, *rest[at[-1] :]))
+            return lay.H @ one(first, size) @ lay
+
+        self.one, self.at, self.inner = split, at[-1], rest
+        view = torch.empty(rest, device="meta").stride()
+        # The items lie in front of some of the axes, and behind others.
+        step = self.stride[0]
+        near = [
+            s * self.count if s * n > step else s
+            for s, n in zip(view, rest, strict=True)
+        ]
+        self.shape, self.stride = (self.count, *rest), (step, *near)
 
     def view(self, x: torch.Tensor) -> torch.Tensor:
         """``x``, an image in one piece, with the items in front."""
@@ -110,6 +142,7 @@ def _separate(normal: LinearOperator) -> Separate | None:
     if axes != list(range(axes[0], axes[-1] + 1)):
         return None
     found.axes = tuple(axes)
+    found.apart(tuple(n for a, n in enumerate(shape) if a not in axes))
     return found
 
 
@@ -126,7 +159,7 @@ def _of_blocks(op: _Block, view: torch.Tensor, rank: int) -> Separate | None:
             made[first] = term if a == 1 else scaled(a, term)
         return made[first]
 
-    return Separate(view, one, False, rank)
+    return Separate(view, one, 0, rank)
 
 
 def _all(op: LinearOperator):
@@ -152,7 +185,7 @@ def _of_product(core: list, view: torch.Tensor, rank: int) -> Separate | None:
     def one(first: int, size: int) -> LinearOperator:
         return _product(_cut(core, back, first, size, shared))
 
-    found = Separate(view.permute(order), one, axis == 0, rank)
+    found = Separate(view.permute(order), one, axis, rank)
     found.whole = True
     found.copies = any(map(_copied, some, core))
     return found
@@ -217,6 +250,9 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
         return Pad(fewer(f.ishape), fewer(f.oshape), corner=f.corner), False
     if type(f) is _coils.CoilKernels:
         return _coils.coils_of(_coils.maps_of(f), fewer(f.ishape)), False
+    if type(f) is _coils.Served and not f.pairs:
+        w, _ = taken(as_given(f), len(f.weights.shape) - back)
+        return _coils.Served(w, f.rank, None, fewer(f.ishape)[1:]), False
     if type(f) is Coils:
         w = as_given(f)
         for d in f._constant:  # the maps have all of the output's axes
@@ -279,13 +315,13 @@ def without(prior, found: Separate):
     return other
 
 
-def _beside(prior):
-    """A prior on several items in front of the image: ``without`` its axes, on
-    an image with one more."""
+def _beside(prior, at: int):
+    """A prior on several items: ``without`` its axes, on an image with one more,
+    the ``at``-th."""
     other = copy.copy(prior)
     for name in other._named:
         if getattr(other, name) is not None:
-            setattr(other, name, tuple(a + 1 for a in getattr(other, name)))
+            setattr(other, name, tuple(a + (a >= at) for a in getattr(other, name)))
     return other
 
 
@@ -316,7 +352,11 @@ class Items:
         self.applications, self.held = applications, held
         inner = found.inner
         #: One item goes without its axis.
-        self.part = inner if size == 1 else (size, *inner)
+        self.part = (
+            inner if size == 1 else (*inner[: found.at], size, *inner[found.at :])
+        )
+        #: The axis of the items in what ``of`` gives.
+        self.axis = 0 if size == 1 else found.at
         self.like = b.new_empty(1, device=device).expand(self.part)
         self._replay = replay(priors)
         self._own: list | None = None
@@ -325,12 +365,11 @@ class Items:
         first, last = found.axes[0], found.axes[-1]
         shape = tuple(b.shape)
         ahead, behind = math.prod(shape[:first]), math.prod(shape[last + 1 :])
-        self.flat = types.SimpleNamespace(
-            order=(1, 0, 2),
-            shape=(ahead, self.count, behind),
-            image=(self.count, ahead, behind),
-            fill=lambda *_: None,
-        )
+        flat = {"order": (1, 0, 2), "shape": (ahead, self.count, behind)}
+        flat["image"] = self.count, ahead, behind
+        if self.axis:
+            flat = _amid(ahead, self.count, behind, size, math.prod(inner[: self.axis]))
+        self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
 
     def vectors(self) -> list[torch.Tensor]:
         """The vectors of a linear solve, the same for all: x and r, and p and q
@@ -390,8 +429,10 @@ class Items:
         return [*range(0, last, self.size), last]
 
     def of(self, x: torch.Tensor, first: int) -> torch.Tensor:
-        """The items of ``x`` from ``first`` on, as they lie there."""
-        return self.found.view(x).narrow(0, first, self.size)
+        """The items of ``x`` from ``first`` on, as they lie there, in the order of
+        the axes of ``part``."""
+        few = self.found.view(x).narrow(0, first, self.size)
+        return few.movedim(0, self.axis)
 
     def _bring(self, x: torch.Tensor | None, first: int) -> torch.Tensor | None:
         if x is None:
@@ -422,6 +463,20 @@ class Items:
         return out[0] if stack is None else out
 
 
+def _amid(ahead: int, count: int, behind: int, size: int, before: int) -> dict:
+    """For the loop in C++ over parts of ``size`` items: an image ``(ahead, count,
+    behind)`` and parts with the items behind the first ``before`` entries of the rest
+    (frames of slices excited together lie between the slices and the plane)."""
+    cuts = [1, *sorted({ahead, before} - {1}), ahead * behind]
+    rest = [b // a for a, b in zip(cuts, cuts[1:], strict=False)]
+    whole, few = cuts.index(ahead), cuts.index(before)
+    shape = *rest[:whole], count, *rest[whole:]
+    order = whole, *(a for a in range(len(shape)) if a != whole)
+    stride = torch.empty((*rest[:few], size, *rest[few:]), device="meta").stride()
+    near = stride[few], *stride[:few], *stride[few + 1 :]
+    return {"order": order, "shape": shape, "image": (count, *rest), "near": near}
+
+
 def plan(
     normal,
     priors: Sequence,
@@ -450,18 +505,20 @@ def plan(
     device = _stream._device(device)
     size = extension().items_at_once(
         *(device.type == "cuda", found.count, math.prod(found.inner)),
-        *(found.whole, found.beside, float(vectors), torch.get_num_threads()),
+        *(found.whole, float(vectors), torch.get_num_threads()),
         _places._many(_places._asked()),
     )
     if not size:
         return None
     if size > 1:
-        priors = [_beside(p) for p in priors]
-    ahead = 0 if size == 1 else 1
-    part = found.inner if size == 1 else (size, *found.inner)
+        priors = [_beside(p, found.at) for p in priors]
+    inner, at = found.inner, found.at
+    part = inner if size == 1 else (*inner[:at], size, *inner[at:])
     kept = [a for a in range(b.dim()) if a not in found.axes]
     terms = [
-        Gradient(part, [ahead + kept.index(a) for a in g.axes], g.scales) for g in terms
+        Gradient(part, [a + (size > 1 and a >= at) for a in axes], g.scales)
+        for g in terms
+        for axes in ([kept.index(a) for a in g.axes],)
     ]
     return Items(found, priors, b, device, size, applications, vectors, terms)
 
