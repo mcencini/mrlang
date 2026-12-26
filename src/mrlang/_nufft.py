@@ -923,6 +923,22 @@ class NUFFT(LinearOperator):
     low_memory : bool
         CUDA only: the Toeplitz function in 16 bits and only where samples
         reach.
+    storage : ``torch.float32`` or ``torch.bfloat16``, optional
+        How the Toeplitz function is kept.  Left out, a real one above 16 MiB is
+        rounded to bfloat16: on a card always, on a processor with a basis.  That
+        halves its memory, and an iteration takes about a tenth less.  ``A.N``
+        stays symmetric, but long solves amplify the rounding.  On an A40, radial,
+        192^3, 4 coils, rank 4, 5 % noise, 10 and 40 iterations against float32:
+
+        ======================  ==============  ===============  ================
+        change in %             image           gradient, data   gradient, weight
+        ======================  ==============  ===============  ================
+        ``cg``                  0.8 and 1.3     3.8 and 5.9
+        ``fista``, wavelet      0.05 and 0.07   0.3 and 2.9      0.02 and 0.2
+        ``admm``, TV            0.2 and 0.08    2.2 and 2.0      6.2 and 0.5
+        ======================  ==============  ===============  ================
+
+        For gradients closer than that: ``torch.float32``.
     basis : tensor ``(coefficients, frames)`` or ``(coefficients, *samples)``, optional
         The image is then ``(*batch, coefficients, [z,] y, x)`` and the
         trajectory ``(frames, *samples, ndim)``: each frame samples its own
@@ -962,7 +978,15 @@ class NUFFT(LinearOperator):
         #: keeps a streamed function that way: bf16_enabled in
         #: src/csrc/substitute/nufft_finufft.c).  Follows ``low_memory``
         #: unless given.
-        self.storage = storage or (torch.bfloat16 if low_memory else None)
+        if storage not in (None, torch.float32, torch.bfloat16):
+            raise ValueError(
+                "the Toeplitz function is kept in torch.float32 or torch.bfloat16"
+            )
+        #: float32 was asked for, so the function is not rounded, whatever its size.
+        self._unrounded = storage == torch.float32
+        if storage is None and low_memory:
+            storage = torch.bfloat16
+        self.storage = None if self._unrounded else storage
         #: Whether a subspace function is kept only where the samples reach
         #: (bartorch's ``compress_psf``).  What is dropped is small but not
         #: zero: measured here on radial samples it costs 0.3 to 0.9 % of
@@ -1169,6 +1193,8 @@ class NUFFT(LinearOperator):
         float32 to bfloat16: 773 ms and 697 MiB to 739 and 397, and as fast without
         AVX2 and AVX-512."""
         asked = self.psf_tolerance
+        if self._unrounded:
+            return None
         if self.storage is not None or (asked is not None and asked < TOLERANCE):
             return self.storage
         if self.basis is None and self.traj.device.type != "cuda":
@@ -1193,6 +1219,7 @@ class NUFFT(LinearOperator):
             self.upsampling,
             *_psf_settings(self),
             self.storage,
+            self._unrounded,
             self.compress,
             self._by_lines,
             self._stream_sets,
