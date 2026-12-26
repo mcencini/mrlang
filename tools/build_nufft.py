@@ -24,8 +24,9 @@ nufft_cuda.so.  That is the one step of mrlang that needs the CUDA toolkit,
 and only where the module is built: device code is emitted as portable PTX
 (compute_60), which the driver compiles for the card on first use, with machine
 code for A100, A40 and the RTX 30 and 40 series beside it, the CUDA runtime is
-linked statically, and cuFFT is the one PyTorch ships.  The shipped module was built with conda-forge's cuda-nvcc 12.4, cuda-cudart-static
-and libcufft-dev, and GCC 12.
+linked statically, and cuFFT is the one PyTorch ships.  The shipped module was
+built with conda-forge's cuda-nvcc 12.4, cuda-cudart-static and libcufft-dev,
+and GCC 12.
 
 Needs cmake, ninja, git and a GCC.  For a library that runs on old Linux
 distributions, point CC and CXX at a toolchain with an old glibc sysroot
