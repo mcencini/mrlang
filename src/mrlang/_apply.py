@@ -23,6 +23,7 @@ from ._linop import (
     Sampling,
     Spread,
     _Adjoint,
+    _simplest,
     as_given,
     bare,
     form,
@@ -397,7 +398,8 @@ def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
 
     lay = Reshape((*some, *spatial), f.ishape)
     D = type(f)(w, lay.oshape)
-    return lay.H @ (D.H if adjoint else D) @ lay
+    # As it stands: the rules would take the weights through the rearrangement.
+    return _simplest([lay.H, D.H if adjoint else D, lay], simple=True)
 
 
 def _terms(op: LinearOperator) -> list:
