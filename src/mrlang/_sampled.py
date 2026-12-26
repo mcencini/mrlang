@@ -66,6 +66,36 @@ class _Problem(ctypes.Structure):
     ]
 
 
+_GRAM_AXES = 8  # runtime/sampled.h
+
+
+class _GramProblem(ctypes.Structure):
+    """The strided sample weights and the packed output of GramProblem."""
+
+    _fields_ = [
+        *[
+            (n, ctypes.c_void_p)
+            for n in (
+                "weights",
+                "basis",
+                "between",
+                "reached",
+                "start",
+                "entries",
+                "out",
+                "table",
+            )
+        ],
+        *[
+            (n, ctypes.c_int64)
+            for n in ("places", "readout", "frames", "shots", "coefficients", "U")
+        ],
+        ("sizes", ctypes.c_int64 * _GRAM_AXES),
+        ("strides", ctypes.c_int64 * _GRAM_AXES),
+        *[(n, ctypes.c_int32) for n in ("entry_rank", "rank", "real", "wide")],
+    ]
+
+
 def _checked_places(place: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
     """Places given flat, in 32 bits where that is enough."""
     if place.is_floating_point() or place.is_complex():
@@ -370,23 +400,133 @@ class Sampled(LinearOperator):
         return (out[0] if B is None else torch.stack(out, nb)).reshape(self.oshape)
 
     def _between(self, weights: LinearOperator) -> torch.Tensor | None:
-        """Real weights of the samples that are the same for all coils and along the
-        readout, one for each position."""
+        """Real weights of the samples, alike over coils, possibly varying
+        along the readout. Retain the singleton dimensions as given."""
         w = as_given(bare(weights))
         if self.adjoint or w.is_complex():
             return None
         w = _once(w.expand(self.oshape))
         back = len(self.oshape) - len(self.rest)
         lead = len(self.batch)
-        if any(n > 1 for n in (*w.shape[:lead], *w.shape[back:])):
+        if any(n > 1 for n in w.shape[:lead]):
             return None
+        if any(n > 1 for n in w.shape[back:]):
+            w = w.reshape(w.shape[lead:])
+            return w if w.dim() <= _GRAM_AXES else None
         return w.reshape(w.shape[lead:back]).expand(self._entries)
 
+    def _readout_layout(self, between: torch.Tensor, real: bool, room: int) -> int:
+        """The native byte-count decision for the readout-dependent function."""
+        from ._runtime import sampled_library
+
+        lib = sampled_library("cpu")
+        if lib is None or sampled_library(self._made.type) is None:
+            return 0
+        coefficients = 1 if self.basis is None else self.basis.shape[0]
+        converted = (
+            2
+            if real and self.basis is not None and self.storage is torch.bfloat16
+            else 0
+        )
+        return lib.mrlang_cpu_sampled_gram_plan(
+            math.prod(self.batch),
+            coefficients,
+            math.prod(self.spatial[: self.d]),
+            math.prod(self.rest),
+            len(self._table[1]),
+            4 if real else 8,
+            converted,
+            (
+                4 * between.numel()
+                if between.device != self._made or between.dtype != torch.float32
+                else 0
+            ),
+            room,
+        )
+
     def _takes(self, weights: LinearOperator) -> bool:
-        return not live(self) and self._between(weights) is not None
+        if live(self) or (w := self._between(weights)) is None:
+            return False
+        if w.dim() == len(self._entries):
+            return True
+        from ._stream import budget
+
+        # A complex basis may yield real matrices, but counting complex entries
+        # first is conservative and doesn't need to read the basis to plan.
+        real = self.basis is None or not self.basis.is_complex()
+        return bool(self._readout_layout(w, real, budget(self._made)))
 
     def _taken(self, weights: LinearOperator) -> LinearOperator:
         return self._normal(self._between(weights))
+
+    def _readout_normal(self, between: torch.Tensor, real: bool) -> LinearOperator:
+        """The same carried weights with a readout-dependent function on the
+        grid. Let sampled.h sum the packed Gram directly, not the coil images."""
+        from ._runtime import sampled_library
+
+        device = self._made
+        place, reached, start, entries, w, B = self._here(device)
+        places, readout = math.prod(self.spatial[: self.d]), math.prod(self.rest)
+        rank = 1 if B is None else B.shape[1]
+        pairs = rank * (rank + 1) // 2
+        # CarryWeights already admitted the peak under the budget; choose the
+        # actual layout by bytes (a complex basis may have proved real).
+        layout = self._readout_layout(between, real, 2**63 - 1)
+        if not layout:
+            raise RuntimeError("no sampled Gram layout after CarryWeights")
+        dtype = torch.float32 if real else torch.complex64
+        table = None
+        if layout == 2:
+            table = torch.full(self.spatial, -1, dtype=torch.int32, device=device)
+            K = torch.empty((pairs, len(reached) * readout), dtype=dtype, device=device)
+        else:
+            K = torch.zeros((pairs, *self.spatial), dtype=dtype, device=device)
+        # Conversion may copy the compact weight tensor only; expand is a view.
+        weight = between.to(device, torch.float32)
+        weight = weight.expand(*self._entries, *self.rest)
+
+        def at(t):
+            return None if t is None else t.data_ptr()
+
+        frames = 1 if B is None else B.shape[0]
+        problem = _GramProblem(
+            *(at(t) for t in (w, B, weight, reached, start, entries, K, table)),
+            places,
+            readout,
+            frames,
+            place.numel() // frames,
+            rank,
+            len(reached),
+            (ctypes.c_int64 * _GRAM_AXES)(*weight.shape),
+            (ctypes.c_int64 * _GRAM_AXES)(*weight.stride()),
+            len(self._entries),
+            weight.dim(),
+            real,
+            place.dtype == torch.int64,
+        )
+        kind = device.type
+        last = (
+            (ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream),)
+            if kind == "cuda"
+            else ()
+        )
+        if getattr(sampled_library(kind), f"mrlang_{kind}_sampled_gram")(
+            ctypes.byref(problem), *last
+        ):
+            raise RuntimeError("the device refused the sampled Gram function")
+        if self.basis is None:
+            out = Diagonal(K[0], self.ishape)
+        else:
+            out = Mix(
+                K,
+                self.ishape,
+                axis=len(self.batch),
+                packed=True,
+                storage=self.storage if real else None,
+                places=table,
+            )
+        out._why = "readout-dependent sample weights summed once on the grid"
+        return out
 
     def _energy_at_places(
         self, device: torch.device, real: bool, between: torch.Tensor | None = None
@@ -464,6 +604,8 @@ class Sampled(LinearOperator):
         device = self._made
         reached = self._table[1].to(device)
         real = self.basis is None or _basis_is_real(self.basis)
+        if between is not None and between.dim() > len(self._entries):
+            return self._readout_normal(between, real)
         K = self._energy_at_places(device, real, between)
         # Only the places that were sampled hold a matrix, and with whole
         # readouts a place stands for its readout: the matrix is kept there
