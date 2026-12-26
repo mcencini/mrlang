@@ -65,7 +65,9 @@ def run(step, case, device, repeats, small):
         grid = (torch.arange(n) - n // 2) / n
         y = torch.randn(12, lines, 2 * n, dtype=torch.complex64, device=device)
         R = mr.RampResampling(taken.to(device), grid.to(device), n, y.shape)
-        return timed(lambda: R(y), device, repeats)
+        out = timed(lambda: R(y), device, repeats)
+        want = y[:1] @ R.matrix.to(device).T
+        return out | {"error": float((R(y)[:1] - want).norm() / want.norm())}
     # A phase known from the centre of k-space makes the image real.
     turns = torch.linspace(-1, 1, shape[1], device=device)[:, None] * 0.7
     phase = torch.polar(torch.ones(shape, device=device), turns.expand(shape))

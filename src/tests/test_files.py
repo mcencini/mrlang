@@ -150,3 +150,27 @@ def test_the_memory_does_not_grow_with_the_series(tmp_path):
         for count in (20, 200)
     ]
     assert peaks[1] < peaks[0] + 12 and peaks[1] < 60, peaks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("together", [1, 4])
+@pytest.mark.parametrize("ahead", [0.0, 1.0])
+@pytest.mark.parametrize("source", ["tensor", "npy"])
+def test_a_card_is_brought_the_next_frame_while_it_computes(
+    source, ahead, together, tmp_path, monkeypatch
+):
+    from mrlang import _files
+
+    monkeypatch.setattr(_files, "_AHEAD", ahead)
+    A, y = _scan()
+    want = torch.stack([A.H(v) for v in y])
+    B = mr.Sense(A._factors()[-1].weights.cuda(), mask=torch.ones(4, 16, 1).cuda())
+    given = y
+    if source == "npy":
+        np.save(tmp_path / "y.npy", y.numpy())
+        given = np.load(tmp_path / "y.npy", mmap_mode="r")
+    out = mr.series(
+        B.H, given, prepare=lambda v: v * 1, together=together, device="cuda"
+    )
+    assert out.device.type == "cpu"
+    assert float((out - want).norm() / want.norm()) < 1e-6

@@ -562,6 +562,12 @@ class Multiply(_Weighted):
     inside the compiled pass; the arithmetic stays single precision.  The
     weights then carry about three significant digits, so check the image
     error for the use at hand.  Real ``bfloat16`` weights are stored as given.
+
+    Weights stored as given are read as they are, with one exception: inside
+    ``mr.fista`` and ``mr.admm`` on a card, for a Cartesian volume and where no
+    gradient is recorded, complex maps are rounded to 32 bits a number for the
+    few slices at hand.  The image changes by 1e-4 to 4e-4, and the solve takes
+    12 to 15 % less time.  ``storage=torch.complex64`` rules it out.
     """
 
     def __init__(
@@ -570,8 +576,14 @@ class Multiply(_Weighted):
         ishape: Sequence[int] | None = None,
         storage: torch.dtype | None = None,
     ) -> None:
-        if storage not in (None, torch.bfloat16):
-            raise ValueError("weights are stored as given or as torch.bfloat16")
+        if storage not in (None, torch.bfloat16, torch.complex64):
+            raise ValueError(
+                "weights are stored as given, as torch.bfloat16 or as torch.complex64"
+            )
+        if storage == torch.complex64:
+            if not weights.dtype.is_complex:
+                raise ValueError("real weights are not stored as torch.complex64")
+            self._asked, storage = True, None
         weights = weights.resolve_conj().resolve_neg()  # as kernels read them
         if weights.dtype == torch.bfloat16:
             storage = torch.bfloat16
@@ -626,6 +638,16 @@ class Multiply(_Weighted):
     #: Weight dimensions that may stay at size one; only patterns the catalog
     #: has kernels for.
     _shared: tuple[int, ...] = ()
+    #: Whether the user asked for the weights as they are, and whether a kernel may
+    #: round them (``rounded``).
+    _asked = _rounded = False
+
+    def rounded(self) -> Multiply:
+        """The same operator, whose kernel may round the weights."""
+        new = object.__new__(type(self))
+        kept = {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        new.__dict__.update(kept, _rounded=True)
+        return new
 
     def _live_weights(self) -> torch.Tensor:
         """The weights as they were recorded."""
@@ -648,7 +670,7 @@ class Multiply(_Weighted):
         return f"tensor<{''.join(sizes)}{_ELEM[w.dtype]}>"
 
     def _emit(self, e: Emitter) -> str:
-        attr = " {pairs}" if self.pairs else ""
+        attr = " {pairs}" if self.pairs else " {rounded}" if self._rounded else ""
         return e.emit(
             f"mri.multiply {e.weight(self._argument(), self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
         )
@@ -1029,6 +1051,11 @@ class Mix(_Weighted):
     ``places`` is ``(*trailing without the last, 2)``: the column of ``weights``
     where the run lies, and its start and, 16 bits up, its length.  A run may go
     past the end of the line and on from its beginning.  :func:`keep_runs` cuts one.
+
+    ``mirrored`` says that a real matrix ``(K, J)`` is its own mirror image, so that a
+    kernel may take half the products: 1, and 2 more where row ``k`` belongs to
+    ``K - k`` and not to ``K - 1 - k``, and 4 more likewise for the columns
+    (``_ramp.mirrored`` finds it).
     """
 
     def __init__(
@@ -1040,10 +1067,11 @@ class Mix(_Weighted):
         packed: bool = False,
         places: torch.Tensor | None = None,
         runs: bool = False,
+        mirrored: int = 0,
     ) -> None:
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
-        self.places = None
+        self.places, self.mirrored = None, mirrored
         if places is not None:
             if not packed or weights.dim() != 2 or places.dtype != torch.int32:
                 raise ValueError(
@@ -1127,6 +1155,7 @@ class Mix(_Weighted):
         wtype = _tensor_type(w.dim(), w.dtype)
         attrs = f"axis = {self.axis}" + (", packed = true" if self.packed else "")
         attrs += ", runs = true" if self.runs else ""
+        attrs += f", mirrored = {self.mirrored}" if self.mirrored else ""
         at = types = ""
         if self.places is not None:
             ptype = _tensor_type(self.places.dim(), torch.int32)

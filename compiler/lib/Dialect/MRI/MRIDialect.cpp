@@ -227,6 +227,11 @@ LogicalResult MixOp::verify() {
              weights.getRank() - matrix > rank - axis - 1)
     return emitOpError("weights need the matrix dimensions first and at "
                        "most the dimensions after the axis");
+  if (int64_t how = getMirrored();
+      how && ((how & ~6) != 1 || getPacked() || over || weights.getRank() != 2 ||
+              isa<ComplexType>(weights.getElementType())))
+    return emitOpError("a mirrored matrix is one real matrix, and 1 + 2 + 4 say where "
+                       "its middles are");
   if (getPacked() && !domain.isDynamicDim(axis) && !codomain.isDynamicDim(axis) &&
       domain.getDimSize(axis) != codomain.getDimSize(axis))
     return emitOpError("a packed matrix is square");

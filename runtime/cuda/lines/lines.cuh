@@ -34,6 +34,16 @@
 #include <initializer_list>
 #include <type_traits>
 
+/* The driver translates all kernels of a file for its card when the first of them runs, 10 s
+ * and more where planes in the cache are among them.  So such a unit is compiled in parts:
+ * part 0 (MRLANG_PART) is the host's side with what is launched once, the others are the
+ * passes by kind of length (MRLANG_KINDS) and the kernels of planes (plane.cuh). */
+#if !defined(MRLANG_PART) || (0 == MRLANG_PART)
+#define MRLANG_FIRST 1
+#else
+#define MRLANG_FIRST 0
+#endif
+
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -1631,157 +1641,172 @@ bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L
 
 #else /* mrlang's own transform */
 
+/* The launch of a pass for one kind of length: a function of its own, so that a unit can
+ * be compiled in parts (MRLANG_KINDS below). */
+
+template <class Op, class L>
+bool launch_strided(const Geom& m, L l, Op op, cudaStream_t stream, size_t rows, bool fwd)
+{
+	static const Room room = room_of(strided_kernel<Op, L>);
+	const Launch b(MRLANG_WHO, { l.P, m.nx, rows, m.S_in, m.n_in, m.n_out, fwd }, PASS_STRIDED, l.P, 1, m.nx * rows, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
+
+	if ((0 == T) || (nullptr == table))
+		return false;
+
+	l.bare = tune().bare;
+
+	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
+	strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
+	return true;
+}
+
 template <class Op>
 bool pass(const Geom& m, Length l, Op op, cudaStream_t stream, size_t rows, bool fwd)
 {
-	return by_length(l, [&] (auto l) {
+	return by_length(l, [&] (auto l) { return launch_strided<Op>(m, l, op, stream, rows, fwd); });
+}
 
-		using L = decltype(l);
-		static const Room room = room_of(strided_kernel<Op, L>);
-		const Launch b(MRLANG_WHO, { l.P, m.nx, rows, m.S_in, m.n_in, m.n_out, fwd }, PASS_STRIDED, l.P, 1, m.nx * rows, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
+template <class Op, class L>
+bool launch_inner(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, Op op, cudaStream_t stream)
+{
+	static const Room room = room_of(inner_kernel<Op, L>);
+	const Launch b(MRLANG_WHO, { l.P, rows, nx }, PASS_INNER, l.P, 1, rows, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
 
-		if ((0 == T) || (nullptr == table))
-			return false;
+	if ((0 == T) || (nullptr == table))
+		return false;
 
-		l.bare = tune().bare;
-
-		dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-		strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
-		return true;
-	});
+	l.bare = tune().bare;
+	inner_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
+	return true;
 }
 
 template <class Op>
 bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	return by_length(l, [&] (auto l) {
+	return by_length(l, [&] (auto l) { return launch_inner<Op>(B, rows, nx, l, outer, op, stream); });
+}
 
-		using L = decltype(l);
-		static const Room room = room_of(inner_kernel<Op, L>);
-		const Launch b(MRLANG_WHO, { l.P, rows, nx }, PASS_INNER, l.P, 1, rows, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
+template <class Op, class L>
+bool launch_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, Op op, cudaStream_t stream)
+{
+	const cplx* table = twiddles(l.P);
+	static const Room room = room_of(mixed_kernel<Op, L>);
 
-		if ((0 == T) || (nullptr == table))
-			return false;
+	const Launch b(MRLANG_WHO, { l.P, rows, nx, count }, PASS_MIXED, l.P, count, rows * count, room, stream);
 
-		l.bare = tune().bare;
-		inner_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
-		return true;
-	});
+	l.bare = tune().bare;
+	mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+	return true;
 }
 
 template <class Op>
 bool pass_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart, Length l, const Outer& outer, Op op, cudaStream_t stream)
 {
-	const cplx* table = twiddles(l.P);
-
-	if ((nullptr == table) || (count > MRLANG_LINES_MOST) || (shared_of(l.P, count) > MRLANG_LINES_SHARED))
+	if ((nullptr == twiddles(l.P)) || (count > MRLANG_LINES_MOST) || (shared_of(l.P, count) > MRLANG_LINES_SHARED))
 		return false;
 
-	return by_length(l, [&] (auto l) {
+	return by_length(l, [&] (auto l) { return launch_mixed<Op>(B, rows, nx, count, apart, l, outer, op, stream); });
+}
 
-		using L = decltype(l);
-		static const Room room = room_of(mixed_kernel<Op, L>);
+template <class Ops, class L>
+bool launch_strided_many(const Geom& m, L l, Ops ops, cudaStream_t stream, Images all)
+{
+	static const Room room = room_of(strided_many_kernel<Ops, L>);
+	const size_t many = (size_t)all.count * all.items * all.coils;
+	const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, 1 }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
 
-		const Launch b(MRLANG_WHO, { l.P, rows, nx, count }, PASS_MIXED, l.P, count, rows * count, room, stream);
+	if ((0 == T) || (nullptr == table))
+		return false;
 
-		l.bare = tune().bare;
-		mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
-		return true;
-	});
+	l.bare = tune().bare;
+
+	dim3 grid(all.count * all.coils, (unsigned)((m.nx + T - 1) / T), all.items);
+	strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
+	return true;
 }
 
 template <class Ops>
 bool pass_many(const Geom& m, Length l, Ops ops, cudaStream_t stream, Images all)
 {
-	return by_length(l, [&] (auto l) {
+	return by_length(l, [&] (auto l) { return launch_strided_many<Ops>(m, l, ops, stream, all); });
+}
 
-		using L = decltype(l);
-		static const Room room = room_of(strided_many_kernel<Ops, L>);
-		const size_t many = (size_t)all.count * all.items * all.coils;
-		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, 1 }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
+template <class Ops, class L>
+bool launch_strided_added(const Geom& m, L l, Ops ops, cudaStream_t stream, Images all)
+{
+	static const Room room = room_of(strided_added_kernel<Ops, L>);
+	const size_t many = (size_t)all.count * all.items;
+	const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, all.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
 
-		if ((0 == T) || (nullptr == table))
-			return false;
+	if ((0 == T) || (nullptr == table))
+		return false;
 
-		l.bare = tune().bare;
+	l.bare = tune().bare;
 
-		dim3 grid(all.count * all.coils, (unsigned)((m.nx + T - 1) / T), all.items);
-		strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
-		return true;
-	});
+	dim3 grid(all.count, (unsigned)((m.nx + T - 1) / T), all.items);
+	strided_added_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
+	return true;
 }
 
 template <class Ops>
 bool pass_added(const Geom& m, Length l, Ops ops, cudaStream_t stream, Images all)
 {
-	return by_length(l, [&] (auto l) {
+	return by_length(l, [&] (auto l) { return launch_strided_added<Ops>(m, l, ops, stream, all); });
+}
 
-		using L = decltype(l);
-		static const Room room = room_of(strided_added_kernel<Ops, L>);
-		const size_t many = (size_t)all.count * all.items;
-		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, all.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
+template <class Ops, class L>
+bool launch_inner_many(size_t rows, size_t nx, L l, const Outer& outer, Ops ops, cudaStream_t stream, size_t many)
+{
+	static const Room room = room_of(inner_many_kernel<Ops, L>);
+	const Launch b(MRLANG_WHO, { l.P, rows, many, nx }, PASS_INNER, l.P, 1, rows * many, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
 
-		if ((0 == T) || (nullptr == table))
-			return false;
+	if ((0 == T) || (nullptr == table))
+		return false;
 
-		l.bare = tune().bare;
+	l.bare = tune().bare;
 
-		dim3 grid(all.count, (unsigned)((m.nx + T - 1) / T), all.items);
-		strided_added_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
-		return true;
-	});
+	dim3 grid((unsigned)many, (unsigned)((rows + T - 1) / T));
+	inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, nx, l, outer, table, ops, T);
+	return true;
 }
 
 template <class Ops>
 bool pass_inner_many(size_t rows, size_t nx, Length l, const Outer& outer, Ops ops, cudaStream_t stream, size_t many)
 {
-	return by_length(l, [&] (auto l) {
+	return by_length(l, [&] (auto l) { return launch_inner_many<Ops>(rows, nx, l, outer, ops, stream, many); });
+}
 
-		using L = decltype(l);
-		static const Room room = room_of(inner_many_kernel<Ops, L>);
-		const Launch b(MRLANG_WHO, { l.P, rows, many, nx }, PASS_INNER, l.P, 1, rows * many, room, stream);
-		const unsigned T = b.lines;
-		const cplx* table = twiddles(l.P);
+template <class Ops, class L>
+bool launch_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, Ops ops, cudaStream_t stream, size_t many)
+{
+	const cplx* table = twiddles(l.P);
+	static const Room room = room_of(mixed_many_kernel<Ops, L>);
 
-		if ((0 == T) || (nullptr == table))
-			return false;
+	l.bare = tune().bare;
 
-		l.bare = tune().bare;
-
-		dim3 grid((unsigned)many, (unsigned)((rows + T - 1) / T));
-		inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, nx, l, outer, table, ops, T);
-		return true;
-	});
+	dim3 grid((unsigned)many, (unsigned)rows);
+	const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
+	mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
+	return true;
 }
 
 template <class Ops>
 bool pass_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, Length l, const Outer& outer, Ops ops, cudaStream_t stream, size_t many)
 {
-	const cplx* table = twiddles(l.P);
-
-	if ((nullptr == table) || (count > MRLANG_LINES_MOST) || (shared_of(l.P, count) > MRLANG_LINES_SHARED))
+	if ((nullptr == twiddles(l.P)) || (count > MRLANG_LINES_MOST) || (shared_of(l.P, count) > MRLANG_LINES_SHARED))
 		return false;
 
-	return by_length(l, [&] (auto l) {
-
-		using L = decltype(l);
-		static const Room room = room_of(mixed_many_kernel<Ops, L>);
-
-		l.bare = tune().bare;
-
-		dim3 grid((unsigned)many, (unsigned)rows);
-		const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
-		mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
-		return true;
-	});
+	return by_length(l, [&] (auto l) { return launch_mixed_many<Ops>(rows, nx, count, apart, l, outer, ops, stream, many); });
 }
 
 #endif /* MRLANG_LINES_DX */
@@ -2636,4 +2661,33 @@ inline unsigned& query(void)
 
 } // namespace mrlang_lines
 
+/* The parts of a unit that hold a kernel each, or a few that run together: MRLANG_KINDS(pass,
+ * what it runs) for each of its passes, before their first use.  Part 0 says that their
+ * launches are elsewhere, parts 1 to 3 hold those of one kind of length. */
+#define MRLANG_KIND_strided(OP, L) template bool mrlang_lines::launch_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, OP, cudaStream_t, size_t, bool);
+#define MRLANG_KIND_inner(OP, L) template bool mrlang_lines::launch_inner<OP, mrlang_lines::L>(mrlang_lines::cplx*, size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, OP, cudaStream_t);
+#define MRLANG_KIND_mixed(OP, L) template bool mrlang_lines::launch_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, size_t, size_t, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, OP, cudaStream_t);
+#define MRLANG_KIND_strided_many(OP, L) template bool mrlang_lines::launch_strided_many<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, OP, cudaStream_t, mrlang_lines::Images);
+#define MRLANG_KIND_strided_added(OP, L) template bool mrlang_lines::launch_strided_added<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, OP, cudaStream_t, mrlang_lines::Images);
+#define MRLANG_KIND_inner_many(OP, L) template bool mrlang_lines::launch_inner_many<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, OP, cudaStream_t, size_t);
+#define MRLANG_KIND_mixed_many(OP, L) template bool mrlang_lines::launch_mixed_many<OP, mrlang_lines::L>(size_t, size_t, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, OP, cudaStream_t, size_t);
+
+#ifndef MRLANG_PART
+#define MRLANG_KINDS(PASS, OP)
+#elif 0 == MRLANG_PART
+#define MRLANG_KINDS(PASS, OP) extern MRLANG_KIND_##PASS(OP, Light) extern MRLANG_KIND_##PASS(OP, Wide) extern MRLANG_KIND_##PASS(OP, Heavy)
+#elif 1 == MRLANG_PART
+#define MRLANG_KINDS(PASS, OP) MRLANG_KIND_##PASS(OP, Light)
+#elif 2 == MRLANG_PART
+#define MRLANG_KINDS(PASS, OP) MRLANG_KIND_##PASS(OP, Wide)
+#elif 3 == MRLANG_PART
+#define MRLANG_KINDS(PASS, OP) MRLANG_KIND_##PASS(OP, Heavy)
+#else
+#define MRLANG_KINDS(PASS, OP)
+#endif
+
 #include "plane.cuh"
+
+#ifndef MRLANG_PLANES_OF	/* no such launches here */
+#define MRLANG_PLANES_OF(MANY, KIND)
+#endif

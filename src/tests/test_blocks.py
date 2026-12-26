@@ -168,8 +168,10 @@ def test_a_hook_that_holds_what_is_saved_changes_no_gradient(name, held):
     not count: the next step may still not write into it, nor give its memory away."""
     A, b = well_posed("cpu", (8, 16, 12))
     net = torch.nn.Conv3d(2, 2, 3, padding=1)
-    # In full precision: in halves the number of patches at a time changes the rounding.
+    # In full precision and on the processor: in halves, and in a card's convolutions
+    # (PyTorch lets them round to 1e-3), the number of patches at a time tells.
     how = {"channels": 0, "randshift": False, "scale": None, "dtype": None}
+    how["device"] = "cpu"
     D = mr.Denoiser(net, 8, **how)
     axes = (-3, -2, -1)
     block = {
