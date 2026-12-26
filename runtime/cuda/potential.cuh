@@ -1,10 +1,12 @@
-// Convolutions of a learned potential on NVIDIA cards: see ../potential.h.  Channels
-// are read four at a time.
+// Convolutions of a learned potential on NVIDIA cards: see ../potential.h.
+// Channels are read four at a time.
 
 #ifndef MRLANG_CUDA_POTENTIAL_CUH
 #define MRLANG_CUDA_POTENTIAL_CUH
 
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 #include <cuda_runtime.h>
 
@@ -16,158 +18,202 @@ namespace {
 
 constexpr int VOXELS = 128; // a block does
 
-/// Voxels along x that a thread does together.  A weight is the same for all voxels, and
-/// reading it, 16 bytes at a time from the cache, takes four times as long as the four
-/// products it is for: so it is read once for these.  They share neighbours too.
-constexpr int TOGETHER = 4;
+/// The filters of one network, all steps after each other as _wcrr.py makes
+/// them, and where the weight of a tap is found in each of the turns.  In
+/// constant memory a weight is read once for a warp.  Read from the cache, 16
+/// bytes for every thread, it took as long as the four products it was for.
+__constant__ float FILTERS[27 * 2 * (2 * 4 + 4 * 8 + 8 * 16) + 27 * 4 * 2];
+__constant__ int TAPS[4][27];
+
+/// Rows that a thread does together: they share neighbours, and a weight is
+/// there for all.  The threads of a warp are side by side along x, so that they
+/// read and write whole lines of the cache.  As timed on an A40, 16 planes of
+/// 256^2:
+///
+///   channels     2, 4   4, 8   8, 16   16, 8   8, 4   4, 2
+///   before, ms   0.08   0.37   1.04    0.86    0.32   0.09
+///   now          0.06   0.15   0.57    0.64    0.21   0.09
+template <int I, int O>
+constexpr int ROWS = I == 2    ? 7
+                     : I == 4  ? (O == 8 ? 6 : 4)
+                     : I == 16 ? 7
+                     : O == 16 ? 5
+                               : 8;
 
 /// The `I` channels of a voxel.
-template <int I> __device__ void take(const float *__restrict__ in, int64_t voxel, float *v) {
+template <int I>
+__device__ void take(const float *__restrict__ in, int64_t voxel, float *v) {
   if constexpr (I == 2) {
     const float2 t = reinterpret_cast<const float2 *>(in)[voxel];
     v[0] = t.x, v[1] = t.y;
   } else {
     for (int i = 0; i < I / 4; i++) {
-      const float4 t = reinterpret_cast<const float4 *>(in)[voxel * (I / 4) + i];
+      const float4 t =
+          reinterpret_cast<const float4 *>(in)[voxel * (I / 4) + i];
       v[4 * i] = t.x, v[4 * i + 1] = t.y;
       v[4 * i + 2] = t.z, v[4 * i + 3] = t.w;
     }
   }
 }
 
+template <int O>
+__device__ void put(float *__restrict__ out, int64_t voxel, const float *v) {
+  if constexpr (O == 2) {
+    reinterpret_cast<float2 *>(out)[voxel] = make_float2(v[0], v[1]);
+  } else {
+#pragma unroll
+    for (int q = 0; q < O / 4; q++)
+      reinterpret_cast<float4 *>(out)[voxel * (O / 4) + q] =
+          make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
+  }
+}
+
+/// The filter that begins at `at` in FILTERS, in orientation `turn`.
 template <int I, int O>
 __global__ void k_filter3(const float *__restrict__ in, float *__restrict__ out,
-                          const float4 *__restrict__ weights, int nz, int ny, int nx,
-                          const float *__restrict__ settings, float *__restrict__ energy,
-                          float share, int add) {
-  constexpr int Q = (O + 3) / 4, T = TOGETHER;
+                          int at, int turn, int nz, int ny, int nx,
+                          const float *__restrict__ settings,
+                          float *__restrict__ energy, float share, int add) {
+  constexpr int T = ROWS<I, O>,
+                P = (O + 3) / 4 * 4; // weights are filled up to fours
   const int64_t part = (int64_t)blockIdx.x * VOXELS + threadIdx.x;
   const int64_t area = (int64_t)ny * nx;
-  const int parts = (nx + T - 1) / T;
-  if (part >= (int64_t)nz * ny * parts)
+  const int parts = (ny + T - 1) / T;
+  if (part >= (int64_t)nz * nx * parts)
     return;
-  const int64_t row = part / parts;
-  const int y = row % ny, x = (part % parts) * T;
-  const int64_t here = row * nx + x;
+  const int64_t line = part / nx;
+  const int x = part % nx, y = (line % parts) * T;
+  const int64_t here = (line / parts) * area + (int64_t)y * nx + x;
 
-  float4 sum[T][Q];
-  for (int t = 0; t < T; t++)
-    for (int q = 0; q < Q; q++)
-      sum[t][q] = make_float4(0.f, 0.f, 0.f, 0.f);
-
-  for (int dz = -1; dz <= 1; dz++) {
-    for (int dy = -1; dy <= 1; dy++) {
-      if (y + dy < 0 || y + dy >= ny)
-        continue;
-      const int64_t there = here + (dz + 1) * area + dy * nx - 1;
-      float v[T + 2][I];
+  float sum[T][O];
 #pragma unroll
-      for (int t = 0; t < T + 2; t++) {
-        if (x - 1 + t >= 0 && x - 1 + t < nx)
-          take<I>(in, there + t, v[t]);
-        else
-          for (int i = 0; i < I; i++)
-            v[t][i] = 0.f;
-      }
-      const float4 *w = weights + ((dz + 1) * 9 + (dy + 1) * 3) * I * Q;
+  for (int t = 0; t < T; t++)
+#pragma unroll
+    for (int o = 0; o < O; o++)
+      sum[t][o] = 0.f;
+
+  for (int side = 0; side < 9; side++) {
+    const int dz = side / 3, dx = side % 3;
+    const int64_t there = here + dz * area - nx + dx - 1;
+    const bool inside = x + dx >= 1 && x + dx <= nx;
+    float v[T + 2][I];
+#pragma unroll
+    for (int t = 0; t < T + 2; t++) {
+      if (inside && y - 1 + t >= 0 && y - 1 + t < ny)
+        take<I>(in, there + t * (int64_t)nx, v[t]);
+      else
+        for (int i = 0; i < I; i++)
+          v[t][i] = 0.f;
+    }
 // All of it, or the neighbours go to the stack to be indexed.
 #pragma unroll
-      for (int dx = 0; dx < 3; dx++)
+    for (int dy = 0; dy < 3; dy++) {
+      const int w = at + TAPS[turn][dz * 9 + dy * 3 + dx] * I * P;
 #pragma unroll
-        for (int i = 0; i < I; i++)
+      for (int i = 0; i < I; i++)
 #pragma unroll
-          for (int q = 0; q < Q; q++) {
-            const float4 a = w[(dx * I + i) * Q + q];
+        for (int o = 0; o < O; o++) {
+          const float a = FILTERS[w + i * P + o];
 #pragma unroll
-            for (int t = 0; t < T; t++) {
-              const float b = v[t + dx][i];
-              sum[t][q].x = fmaf(b, a.x, sum[t][q].x);
-              sum[t][q].y = fmaf(b, a.y, sum[t][q].y);
-              sum[t][q].z = fmaf(b, a.z, sum[t][q].z);
-              sum[t][q].w = fmaf(b, a.w, sum[t][q].w);
-            }
-          }
+          for (int t = 0; t < T; t++)
+            sum[t][o] = fmaf(v[t + dy][i], a, sum[t][o]);
+        }
     }
   }
 
 #pragma unroll
   for (int t = 0; t < T; t++) {
-    if (x + t >= nx)
+    if (y + t >= ny)
       continue;
-    float r[4 * Q];
-    for (int q = 0; q < Q; q++) {
-      r[4 * q] = sum[t][q].x, r[4 * q + 1] = sum[t][q].y;
-      r[4 * q + 2] = sum[t][q].z, r[4 * q + 3] = sum[t][q].w;
-    }
+    const int64_t to = here + t * (int64_t)nx;
+    float *r = sum[t];
     if (settings) {
       const float e = mrlang_networks::respond<O>(r, settings);
       if (energy)
-        energy[here + t] = (add ? energy[here + t] : 0.f) + share * e;
+        energy[to] = (add ? energy[to] : 0.f) + share * e;
       if (!out)
         continue;
-    }
-    float *to = out + (here + t) * O;
+    } else {
+      float before[O];
+      if (add)
+        take<O>(out, to, before);
 #pragma unroll
-    for (int o = 0; o < O; o++)
-      to[o] = settings ? r[o] : (add ? to[o] : 0.f) + share * r[o];
+      for (int o = 0; o < O; o++)
+        r[o] = share * r[o] + (add ? before[o] : 0.f);
+    }
+    put<O>(out, to, r);
   }
 }
 
-/// Every thread adds up the products of one neighbour and four channels of `in` with all
-/// channels of `back`, over the voxels of the block.
+/// Every thread adds up the products of one neighbour and four channels of `in`
+/// with all channels of `back`, over the voxels of the block, eight at a time:
+/// they are read together, so it waits once for them.  (A40, 16 planes of
+/// 256^2, all three filters: 2.75 ms one at a time with 512 blocks, 1.33 so
+/// with 1024.  With four the compiler reads one after the other again, to need
+/// fewer registers.)
 template <int I, int O>
-__global__ void k_weights3(const float *__restrict__ in, const float *__restrict__ back,
-                           int64_t count, int ny, int nx, mrlang_networks::Turn turn,
+__global__ void k_weights3(const float *__restrict__ in,
+                           const float *__restrict__ back, int64_t count,
+                           int ny, int nx, mrlang_networks::Turn turn,
                            float *__restrict__ partial) {
-  constexpr int Q = O / 4, G = I < 4 ? I : 4;
+  constexpr int G = I < 4 ? I : 4, H = I < 4 ? 1 : I / 4, T = 8;
   const int tap = threadIdx.x % 27, group = threadIdx.x / 27;
   const int dz = tap / 9 - 1, dy = tap / 3 % 3 - 1, dx = tap % 3 - 1;
   const int64_t area = (int64_t)ny * nx, off = (dz + 1) * area + dy * nx + dx;
   const int64_t from = count * blockIdx.x / gridDim.x;
   const int64_t to = count * (blockIdx.x + 1) / gridDim.x;
-  int x = from % nx, y = from / nx % ny;
 
-  float4 sum[G][Q];
+  float sum[G][O];
+#pragma unroll
   for (int g = 0; g < G; g++)
-    for (int q = 0; q < Q; q++)
-      sum[g][q] = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int o = 0; o < O; o++)
+      sum[g][o] = 0.f;
 
-  for (int64_t here = from; here < to; here++) {
-    if (x + dx >= 0 && x + dx < nx && y + dy >= 0 && y + dy < ny) {
-      float a[4];
-      if (I == 2) {
-        const float2 t = reinterpret_cast<const float2 *>(in)[here + off];
-        a[0] = t.x, a[1] = t.y;
-      } else {
-        const float4 t =
-            reinterpret_cast<const float4 *>(in)[(here + off) * (I / 4) + group];
-        a[0] = t.x, a[1] = t.y, a[2] = t.z, a[3] = t.w;
-      }
-      for (int q = 0; q < Q; q++) {
-        const float4 b = reinterpret_cast<const float4 *>(back)[here * Q + q];
-        for (int g = 0; g < G; g++) {
-          sum[g][q].x = fmaf(a[g], b.x, sum[g][q].x);
-          sum[g][q].y = fmaf(a[g], b.y, sum[g][q].y);
-          sum[g][q].z = fmaf(a[g], b.z, sum[g][q].z);
-          sum[g][q].w = fmaf(a[g], b.w, sum[g][q].w);
-        }
-      }
+  int x = from % nx, y = from / nx % ny;
+  for (int64_t here = from; here < to; here += T) {
+    float a[T][G], b[T][O];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+      int u = x + t, v = y;
+      while (u >= nx)
+        u -= nx, v = v + 1 == ny ? 0 : v + 1;
+      const bool there = here + t < to;
+      if (there && u + dx >= 0 && u + dx < nx && v + dy >= 0 && v + dy < ny)
+        take<G>(in, (here + t + off) * H + group, a[t]);
+      else
+#pragma unroll
+        for (int g = 0; g < G; g++)
+          a[t][g] = 0.f;
+      if (there)
+        take<O>(back, here + t, b[t]);
+      else
+#pragma unroll
+        for (int o = 0; o < O; o++)
+          b[t][o] = 0.f;
     }
-    if (++x == nx) {
-      x = 0;
-      if (++y == ny)
-        y = 0;
-    }
+#pragma unroll
+    for (int t = 0; t < T; t++)
+#pragma unroll
+      for (int g = 0; g < G; g++)
+#pragma unroll
+        for (int o = 0; o < O; o++)
+          sum[g][o] = fmaf(a[t][g], b[t][o], sum[g][o]);
+    for (x += T; x >= nx; x -= nx)
+      y = y + 1 == ny ? 0 : y + 1;
   }
 
-  float4 *row = reinterpret_cast<float4 *>(
-      partial + ((int64_t)blockIdx.x * 27 + turn.to[tap]) * I * O + group * 4 * O);
-  for (int g = 0; g < G; g++)
-    for (int q = 0; q < Q; q++) {
-      float4 t = row[g * Q + q];
-      t.x += sum[g][q].x, t.y += sum[g][q].y, t.z += sum[g][q].z, t.w += sum[g][q].w;
-      row[g * Q + q] = t;
-    }
+  float *row = partial + ((int64_t)blockIdx.x * 27 + turn.to[tap]) * I * O +
+               group * 4 * O;
+#pragma unroll
+  for (int g = 0; g < G; g++) {
+    float before[O];
+    take<O>(row, g, before);
+#pragma unroll
+    for (int o = 0; o < O; o++)
+      before[o] += sum[g][o];
+    put<O>(row, g, before);
+  }
 }
 
 struct Weights3 {
@@ -182,16 +228,17 @@ struct Weights3 {
   template <int I, int O> void run() const {
     if constexpr (I < O) { // the adjoint filters have the same weights
       const int width = 27 * (I < 4 ? 1 : I / 4);
-      k_weights3<I, O><<<rows, width, 0, stream>>>(in, back, count, ny, nx, turn, partial);
+      k_weights3<I, O>
+          <<<rows, width, 0, stream>>>(in, back, count, ny, nx, turn, partial);
     }
   }
 };
 
 /// One row of partial sums per thread.
 template <int O>
-__global__ void k_bend(float *__restrict__ u, float *__restrict__ v, int64_t count,
-                       const float *__restrict__ settings, float energy, float share,
-                       float *__restrict__ partial) {
+__global__ void k_bend(float *__restrict__ u, float *__restrict__ v,
+                       int64_t count, const float *__restrict__ settings,
+                       float energy, float share, float *__restrict__ partial) {
   constexpr int Q = O / 4;
   const int64_t row = (int64_t)blockIdx.x * VOXELS + threadIdx.x;
   float known[O + 2], sums[O + 2];
@@ -206,7 +253,8 @@ __global__ void k_bend(float *__restrict__ u, float *__restrict__ v, int64_t cou
       if (v)
         b[q] = reinterpret_cast<const float4 *>(v)[here * Q + q];
     }
-    mrlang_networks::bend<O>(&a[0].x, v ? &b[0].x : nullptr, known, energy, share, sums);
+    mrlang_networks::bend<O>(&a[0].x, v ? &b[0].x : nullptr, known, energy,
+                             share, sums);
     for (int q = 0; q < Q; q++) {
       reinterpret_cast<float4 *>(u)[here * Q + q] = a[q];
       if (v)
@@ -218,8 +266,8 @@ __global__ void k_bend(float *__restrict__ u, float *__restrict__ v, int64_t cou
 }
 
 template <int O>
-__global__ void k_turn_on(float4 *__restrict__ u, const float4 *__restrict__ v, int64_t count,
-                          const float *__restrict__ settings) {
+__global__ void k_turn_on(float4 *__restrict__ u, const float4 *__restrict__ v,
+                          int64_t count, const float *__restrict__ settings) {
   constexpr int Q = O / 4;
   const int64_t here = (int64_t)blockIdx.x * VOXELS + threadIdx.x;
   if (here >= count)
@@ -240,73 +288,127 @@ const char *launched() {
 struct Filter3 {
   const float *in;
   float *out;
-  const float4 *w;
-  int nz, ny, nx;
+  int at, turn, nz, ny, nx;
   const float *settings;
   float *energy;
   float share;
-  int add, blocks;
+  int add;
   cudaStream_t stream;
 
   template <int I, int O> void run() const {
-    k_filter3<I, O><<<blocks, VOXELS, 0, stream>>>(in, out, w, nz, ny, nx, settings, energy,
-                                                   share, add);
+    const int64_t parts = (ny + ROWS<I, O> - 1) / ROWS<I, O>;
+    const int blocks = (nz * nx * parts + VOXELS - 1) / VOXELS;
+    k_filter3<I, O><<<blocks, VOXELS, 0, stream>>>(
+        in, out, at, turn, nz, ny, nx, settings, energy, share, add);
   }
 };
 
+/// Whose filters are in constant memory, on every card.
+std::mutex held;
+std::vector<int64_t> version;
+
+/// Puts those of `wanted` there.  Every kernel that reads the ones before has
+/// to end first, and the copy before the next begins, on whichever stream: a
+/// wait of both sides, when a network has learned something or another one has
+/// its turn.
+const char *place(const float *filters, const int32_t *taps, int64_t wanted,
+                  cudaStream_t stream) {
+  int card = 0;
+  cudaGetDevice(&card);
+  if ((int)version.size() <= card)
+    version.resize(card + 1, 0);
+  if (version[card] == wanted)
+    return nullptr;
+  version[card] = 0;
+  cudaError_t error = cudaDeviceSynchronize();
+  if (error == cudaSuccess)
+    error = cudaMemcpyToSymbolAsync(FILTERS, filters, sizeof(FILTERS), 0,
+                                    cudaMemcpyDeviceToDevice, stream);
+  if (error == cudaSuccess)
+    error = cudaMemcpyToSymbolAsync(TAPS, taps, sizeof(TAPS), 0,
+                                    cudaMemcpyHostToDevice, stream);
+  if (error == cudaSuccess)
+    error = cudaStreamSynchronize(stream);
+  if (error != cudaSuccess)
+    return cudaGetErrorString(error);
+  version[card] = wanted;
+  return nullptr;
+}
+
 } // namespace
 
-/// One of the pairs of channels of the published network; not supported otherwise.
-/// With `settings`, `share` and `add` are of the energy, else of the output.
-extern "C" MRLANG_API const char *
-mrlang_cuda_filter3(const float *in, float *out, const float *weights,
-                    const int64_t *shape /* channels in, out; z of out, y, x */,
-                    const float *settings, float *energy, float share, int add,
-                    cudaStream_t stream) {
-  const int cin = shape[0], cout = shape[1], nz = shape[2], ny = shape[3], nx = shape[4];
-  const int parts = (nx + TOGETHER - 1) / TOGETHER;
-  const int blocks = ((int64_t)nz * ny * parts + VOXELS - 1) / VOXELS;
-  const float4 *w = reinterpret_cast<const float4 *>(weights);
-  const Filter3 launch3{in, out, w, nz, ny, nx, settings, energy, share, add, blocks, stream};
-  if (mrlang_networks::filter_of(cin, cout, launch3))
+/// One of the pairs of channels of the published network; not supported
+/// otherwise. With `settings`, `share` and `add` are of the energy, else of the
+/// output. `filters` are all of the network, on the card, and `shape` says
+/// which one it is.
+extern "C" MRLANG_API const char *mrlang_cuda_filter3(
+    const float *in, float *out, const float *filters,
+    const int64_t *shape /* channels in, out; z of out, y, x; where it begins
+                            in `filters`; the turn; their version, not 0 */
+    ,
+    const int32_t *taps /* 4 x 27 */, const float *settings, float *energy,
+    float share, int add, cudaStream_t stream) {
+  const std::lock_guard<std::mutex> lock(held); // until the kernel is launched
+  if (const char *failed = place(filters, taps, shape[7], stream))
+    return failed;
+  const Filter3 launch3{in,
+                        out,
+                        (int)shape[5],
+                        (int)shape[6],
+                        (int)shape[2],
+                        (int)shape[3],
+                        (int)shape[4],
+                        settings,
+                        energy,
+                        share,
+                        add,
+                        stream};
+  if (mrlang_networks::filter_of(shape[0], shape[1], launch3))
     return launched();
   return cudaGetErrorString(cudaErrorInvalidValue);
 }
 
-/// The gradient of the weights of a filter, `rows` of partial sums, a block each.  `in`
-/// is what entered the filter, as above, and `back` the derivative of what left it.
-extern "C" MRLANG_API const char *
-mrlang_cuda_weights3(const float *in, const float *back,
-                     const int64_t *shape /* channels in, out; z of back, y, x */,
-                     const int32_t *turn, float *partial, int rows, cudaStream_t stream) {
+/// The gradient of the weights of a filter, `rows` of partial sums, a block
+/// each.  `in` is what entered the filter, as above, and `back` the derivative
+/// of what left it.
+extern "C" MRLANG_API const char *mrlang_cuda_weights3(
+    const float *in, const float *back,
+    const int64_t *shape /* channels in, out; z of back, y, x */,
+    const int32_t *turn, float *partial, int rows, cudaStream_t stream) {
   mrlang_networks::Turn to;
   for (int i = 0; i < 27; i++)
     to.to[i] = turn[i];
   const int ny = shape[3], nx = shape[4];
-  const Weights3 step{in, back, shape[2] * ny * nx, ny, nx, to, partial, rows, stream};
-  if (shape[0] < shape[1] && mrlang_networks::filter_of(shape[0], shape[1], step))
+  const Weights3 step{in,   back,  shape[2] * ny * nx, ny, nx, to, partial,
+                      rows, stream};
+  if (shape[0] < shape[1] &&
+      mrlang_networks::filter_of(shape[0], shape[1], step))
     return launched();
   return cudaGetErrorString(cudaErrorInvalidValue);
 }
 
-/// `bend` for `count` voxels of 16 channels; `rows` is a multiple of the block's 128.
-extern "C" MRLANG_API const char *mrlang_cuda_bend_and_sum(float *u, float *v, int64_t count,
-                                                   const float *settings, float energy,
-                                                   float share, float *partial, int rows,
-                                                   cudaStream_t stream) {
+/// `bend` for `count` voxels of 16 channels; `rows` is a multiple of the
+/// block's 128.
+extern "C" MRLANG_API const char *
+mrlang_cuda_bend_and_sum(float *u, float *v, int64_t count,
+                         const float *settings, float energy, float share,
+                         float *partial, int rows, cudaStream_t stream) {
   if (rows % VOXELS)
     return cudaGetErrorString(cudaErrorInvalidValue);
-  k_bend<16><<<rows / VOXELS, VOXELS, 0, stream>>>(u, v, count, settings, energy, share, partial);
+  k_bend<16><<<rows / VOXELS, VOXELS, 0, stream>>>(u, v, count, settings,
+                                                   energy, share, partial);
   return launched();
 }
 
 /// `turn_on` for `count` voxels of 16 channels.
-extern "C" MRLANG_API const char *mrlang_cuda_turn_on(float *u, const float *v, int64_t count,
+extern "C" MRLANG_API const char *mrlang_cuda_turn_on(float *u, const float *v,
+                                                      int64_t count,
                                                       const float *settings,
                                                       cudaStream_t stream) {
   const int blocks = (count + VOXELS - 1) / VOXELS;
   k_turn_on<16><<<blocks, VOXELS, 0, stream>>>(
-      reinterpret_cast<float4 *>(u), reinterpret_cast<const float4 *>(v), count, settings);
+      reinterpret_cast<float4 *>(u), reinterpret_cast<const float4 *>(v), count,
+      settings);
   return launched();
 }
 

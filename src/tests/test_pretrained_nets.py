@@ -168,7 +168,7 @@ class Card:
         lib = card_on_host.library("potential.cuh", folder)
         ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
         for name, given in (
-            ("filter3", [ptr] * 6 + [f32, num]),
+            ("filter3", [ptr] * 7 + [f32, num]),
             ("weights3", [ptr] * 5 + [num]),
             ("bend_and_sum", [ptr, ptr, ctypes.c_int64, ptr, f32, f32, ptr, num]),
             ("turn_on", [ptr, ptr, ctypes.c_int64, ptr]),
@@ -195,6 +195,7 @@ def test_the_kernel_of_a_card(tmp_path, monkeypatch):
     want = recorded_whole(net, x, 0.03)
     card = Card(tmp_path)
     monkeypatch.setattr(_wcrr, "network_library", lambda kind: card)
+    monkeypatch.setattr(_wcrr, "_on_card", lambda device: True)
     for a, b in zip(net.both(x, 0.03), want, strict=True):
         assert rel(a, b) < ROUNDING
     assert rel(net.energy(x, 0.03), want[0]) < ROUNDING

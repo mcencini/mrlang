@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import itertools
 import math
 import pathlib
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 import torch.autograd.forward_ad as fwAD
@@ -40,7 +42,7 @@ __all__ = ["WCRR"]
 
 #: Rows of partial sums for the gradients of the weights, and for those of the levels.
 #: On a card the first are blocks and the second threads, 128 to a block.
-_ROWS = {"cpu": (64, 64), "cuda": (512, 1 << 15)}
+_ROWS = {"cpu": (64, 64), "cuda": (1024, 1 << 15)}
 _TURNS = (None, (-3, -2), (-3, -1), (-2, -1))  # planes of a quarter turn each
 
 
@@ -300,7 +302,8 @@ class WCRR(nn.Module):
 
     def _tables(self, compiled: bool):
         """The filters of every orientation, then their adjoints; for the kernel as it
-        reads them: neighbour, channel in, channel out."""
+        reads them: neighbour, channel in, channel out.  A card's keeps those of the
+        first orientation, and turns them itself (``_Placed``)."""
 
         def table(w):  # (out, in, z, y, x)
             if not compiled:
@@ -309,12 +312,16 @@ class WCRR(nn.Module):
             return w.permute(2, 3, 4, 1, 0).contiguous()
 
         key = [(id(p), p._version, p.data_ptr()) for p in self.parameters()]
-        key.append(compiled)
+        card = compiled and _on_card(self.beta.device)
+        key += [compiled, card]
         if self._made is None or self._made[0] != key:
             tables = []
             for weights in self._oriented(self._weights()):
                 back = [w.transpose(0, 1).flip(2, 3, 4) for w in reversed(weights)]
                 tables.append([table(w) for w in (*weights, *back)])
+                if card:
+                    tables = _placed(tables[0], self._turns)
+                    break
             self._made = key, tables
         return self._made[1]
 
@@ -324,6 +331,35 @@ class WCRR(nn.Module):
     def extra_repr(self) -> str:
         count = sum(math.prod(p.shape) for p in self.parameters())
         return f"{count} parameters, rotations={self.rotations}"
+
+
+def _on_card(device) -> bool:
+    return device.type == "cuda"
+
+
+#: Of the filters that a card has in its constant memory.
+_VERSIONS = itertools.count(1)
+
+
+class _Placed(NamedTuple):
+    """One filter in one orientation, as runtime/cuda/potential.cuh finds it."""
+
+    all: torch.Tensor  # those of the network, one after the other
+    taps: torch.Tensor  # where each of the turns has the 27 neighbours
+    at: tuple[int, int, int]  # the filter's first number, the turn, the version
+
+
+def _placed(tables, turns) -> list[list[_Placed]]:
+    taps = torch.arange(27, dtype=torch.int32).view(3, 3, 3)
+    taps = [taps if t is None else taps.rot90(-1, t) for t in turns]
+    taps = torch.stack((taps * 4)[:4]).contiguous()
+    everything = torch.cat([w.flatten() for w in tables])
+    begins = [0, *itertools.accumulate(w.numel() for w in tables)]
+    version = next(_VERSIONS)
+    return [
+        [_Placed(everything, taps, (at, turn, version)) for at in begins[:-1]]
+        for turn in range(len(turns))
+    ]
 
 
 def _moves(v) -> bool:
@@ -356,14 +392,16 @@ class _Filters:
 
     def _kernel(self, i, weights, a, into, new, settings=None, values=None, share=1.0, add=False):  # fmt: skip # noqa: E501
         """runtime/potential.h: filter ``i`` for ``new`` planes."""
-        shape = (ctypes.c_int64 * 5)(
-            self.widths[i], self.widths[i + 1], new, *self.plane
-        )
+        shape = self.widths[i], self.widths[i + 1], new, *self.plane
+        if isinstance(weights, _Placed):
+            shape = (ctypes.c_int64 * 8)(*shape, *weights.at)
+            where = weights.all.data_ptr(), shape, weights.taps.data_ptr()
+        else:
+            where = weights.data_ptr(), (ctypes.c_int64 * 5)(*shape)
         call = (
             a.data_ptr(),
             None if into is None else into.data_ptr(),
-            weights.data_ptr(),
-            shape,
+            *where,
             None if settings is None else settings.data_ptr(),
             None if values is None else values.data_ptr(),
             share,

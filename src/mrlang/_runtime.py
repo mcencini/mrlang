@@ -497,7 +497,8 @@ def network_library(kind: str) -> ctypes.CDLL | None:
             fn = getattr(lib, f"mrlang_{kind}_filter3")  # and the stream, or threads
             fn.restype = num if kind == "cpu" else ctypes.c_char_p
             last = num if kind == "cpu" else ptr
-            fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, f32, num, last]
+            taps = [ptr] * (kind == "cuda")
+            fn.argtypes = [ptr, ptr, ptr, ptr, *taps, ptr, ptr, f32, num, last]
             pull = getattr(lib, f"mrlang_{kind}_weights3")
             bend = getattr(lib, f"mrlang_{kind}_bend_and_sum")
             pull.restype = bend.restype = fn.restype
