@@ -13,6 +13,10 @@ import sys
 import tempfile
 import time
 
+import pytest
+import torch
+from mrlang._apply import form
+
 HERE = pathlib.Path(__file__).parent
 RUNTIME = HERE.parents[2] / "runtime"
 COMPILER = shutil.which("g++")
@@ -46,7 +50,7 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
     # They launch too.
-    headers = "nufft_trips.cuh", "levels.cuh", "lines/turned.cuh", "nufft_lines.cuh"
+    headers = "levels.cuh", "lines/turned.cuh"
     for shared in headers:
         header = (RUNTIME / "cuda" / shared).read_text()
         text = text.replace(f'#include "{shared}"', header, 1)
@@ -108,6 +112,22 @@ def _parts(unit: pathlib.Path, wanted: bool) -> list[pathlib.Path]:
     return files
 
 
+def emitted(op, folder: pathlib.Path) -> tuple[pathlib.Path, list]:
+    """The unit that ``mri-emit-lines`` writes for ``op`` on a card, its kernel named
+    ``k``, and the weights it takes."""
+    opt = RUNTIME.parent / "build" / "compiler" / "mrlang-opt"
+    if not opt.exists():
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt)")
+    text, weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)
+    source, unit = folder / "k.mlir", folder / "k.cu"
+    source.write_text(text.replace("@mrlang_kernel(", "@k("))
+    how = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
+    run = [opt, source, f"--pass-pipeline={how}", "-o", "/dev/null"]
+    subprocess.run([str(a) for a in run], check=True)
+    assert unit.exists(), "the pass did not take this product"
+    return unit, weights
+
+
 def lines(
     out: pathlib.Path, *units: pathlib.Path, define=(), counted=False, parts=False
 ) -> ctypes.CDLL:
@@ -137,6 +157,8 @@ def lines(
         folder / "blocks.cu",
         folder / "fold.cu",
         folder / "wavelet.cu",
+        folder / "grid.cu",
+        folder / "half_made.cu",
         *(part for u in units for part in _parts(folder / u.name, parts)),
     ]
     how = "-std=c++20 -O2 -fPIC -pthread -w".split()
