@@ -1225,8 +1225,8 @@ def test_sums_of_gradients_go_where_they_are_told():
 )
 def test_patches_together_in_a_gradient(monkeypatch, best, spare, count):
     """A program that holds 5 GB, patches of 100 MiB each; without a timing they take
-    a tenth of what is held, with one a fifth, and never the headroom.  The first patch counts too.
-    """
+    a tenth of what is held, with one a fifth, and never the headroom.
+    The first patch counts too."""
     from mrlang import _stream
 
     mib = 1 << 20
