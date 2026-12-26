@@ -554,8 +554,7 @@ At 4 x 240 x 240, 10 CG 11.9 / 53 to 4.3 / 9, with a field map 22.8 / 74 to 18.5
 diagonal, whatever the ramps' shape: a convolution of the readout of the image. `_lattice._convolved` takes the readout's
 transforms and the matrix out of `E.N` and puts a padded transform, a spectrum of real numbers and the transform back in
 front of the coil maps. The line kernels hold that form (`convolvedLast` in `EmitLines.cpp`, `fold.cuh`), so the volume is
-no longer read and written for the matrix alone. Where no kernel holds it (on a card more than one set of folds, any
-field map) the lists above stay. One `A.N`, 12 coils, 4 cores, ms (`bench/ramps.py`):
+no longer read and written for the matrix alone. Where no kernel holds it (a field map) the lists above stay. One `A.N`, 12 coils, 4 cores, ms (`bench/ramps.py`):
 
 | | lists | convolution | no ramps |
 |---|---|---|---|
@@ -567,6 +566,18 @@ field map) the lists above stay. One `A.N`, 12 coils, 4 cores, ms (`bench/ramps.
 
 10 CG, ms / MiB: 2314 / 458 to 1437 / 340 at 32 x 432 x 496, 502 / 116 to 383 / 77 at 90 x 128 x 128, 45.7 / 14 to
 28.8 / 13 at 4 x 240 x 240, equal to 3e-7.
+
+On an A40, 12 coils, ms / MiB added, no real part or phase asked for:
+
+| | `A.N`, lists | convolution | no ramps | 10 CG, lists | convolution |
+|---|---|---|---|---|---|
+| 32 x 432 x 496 | 8.32 / 118 | 4.35 / 52 | 3.94 / 52 | 94.8 / 327 | 55.1 / 209 |
+| 40 x 270 x 310 | 5.13 / 76 | 2.71 / 26 | 2.36 / 26 | 57.5 / 179 | 33.1 / 103 |
+| 4 x 240 x 240 | 0.34 / 3 | 0.27 / 2 | 0.24 / 2 | 4.39 / 10 | 3.57 / 7 |
+
+`A.N` is within 2 to 4e-7 of the encoding and its adjoint one after the other. The convolution is a pass between the
+sums over the places and their short transform; with several sets of folds it goes over the acquired lines, between two
+halves of the block that does both folds (`folded_and_along`).
 
 **Long trains on a card.** Trains of 162 lines (32 x 432 x 496, a field map) have more places than the shared memory of a
 group of threads holds; from 30 runs of 8 lines on a train takes several launches. A40, 4 / 8 / 12 coils: `A.N` 13.7 / 20.5 / 27.4 ms with 52 MiB,
