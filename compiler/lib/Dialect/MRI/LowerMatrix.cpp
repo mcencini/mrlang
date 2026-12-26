@@ -592,6 +592,15 @@ struct Matrix {
   /// The matrix with neighbours k side by side: panels of width of them, and in
   /// those a register for every j, two where it is complex.
   Value packed() {
+    return packed([&](Value k, Value j) {
+      SmallVector<Value> numbers;
+      for (int64_t part = 0; part < parts(); ++part)
+        numbers.push_back(b.create<LLVM::LoadOp>(real, at(entry({}, k, j), index(part)),
+                                                 bytes()));
+      return numbers;
+    });
+  }
+  Value packed(llvm::function_ref<SmallVector<Value>(Value, Value)> numbers) {
     Value panels = up(sums, width);
     Value size = mul(mul(panels, terms), width * parts());
     Value room = b.create<memref::AllocOp>(
@@ -606,13 +615,9 @@ struct Matrix {
           store(zero(), at(there, index(part * width)));
         loop(index(0), least(index(width), sub(sums, mul(p, width))), 1,
              [&](Value i) {
-               Value from = entry({}, add(mul(p, width), i), j);
-               for (int64_t part = 0; part < parts(); ++part) {
-                 Value v = b.create<LLVM::LoadOp>(
-                     real, at(from, index(part)), bytes());
+               for (auto [part, v] : llvm::enumerate(numbers(add(mul(p, width), i), j)))
                  b.create<LLVM::StoreOp>(
                      v, at(there, add(i, index(part * width))), bytes());
-               }
              });
       });
     });
@@ -706,6 +711,156 @@ struct Matrix {
       b.create<memref::DeallocOp>(own);
     });
     b.create<memref::DeallocOp>(room);
+  }
+
+  /// The terms from `first` to `last` of the lines from `line` to `end`, each with the
+  /// one that lies as far behind the middle: their sums, and after those, their
+  /// differences.  `reach` less a term is its other; without one, or in the middle, a
+  /// term is alone.
+  void gatherMirrored(Value line, Value end, Value first, Value last, Value reach,
+                      Value x) {
+    SmallVector<int64_t> turned;
+    for (int64_t i = width; i-- > 0;)
+      turned.push_back(i);
+    auto put = [&](Pair p, Pair q, Value to, Value mask) {
+      auto of = [&](int64_t part) { return at(to, index(part * LINES * TERMS)); };
+      store(b.create<arith::AddFOp>(p.re, q.re), of(0), mask);
+      store(b.create<arith::AddFOp>(p.im, q.im), of(1), mask);
+      store(b.create<arith::SubFOp>(p.re, q.re), of(2), mask);
+      store(b.create<arith::SubFOp>(p.im, q.im), of(3), mask);
+    };
+    auto below = [&](Value p, Value q) -> Value {
+      return b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, p, q);
+    };
+    loop(line, end, 1, [&](Value l) {
+      SmallVector<Value> where(extents.size());
+      unravel(l, 0, axis, where);
+      loop(first, last, width, [&](Value j) {
+        auto to = [&](Value i) {
+          return at(x, add(mul(sub(l, line), TERMS), sub(i, first)));
+        };
+        Value next = add(j, index(width));
+        // All of a register have another, in front of which they lie.
+        Value good = b.create<arith::AndIOp>(
+            below(mul(next, 2), add(reach, index(2))), below(sub(reach, j), extents[axis]));
+        good = b.create<arith::AndIOp>(good, below(next, add(last, index(1))));
+        when(good,
+             [&] {
+               Pair p = product(where, axis, j, {}, {});
+               Pair q = product(where, axis, sub(add(reach, index(1)), next), {}, {});
+               put(p, {b.create<vector::ShuffleOp>(q.re, q.re, turned),
+                       b.create<vector::ShuffleOp>(q.im, q.im, turned)},
+                   to(j), {});
+             },
+             [&] {
+               loop(j, least(next, last), 1, [&](Value i) {
+                 Value one = lanes(index(1)), other = sub(reach, i);
+                 Value two = b.create<arith::AndIOp>(below(i, other),
+                                                     below(other, extents[axis]));
+                 Pair p = product(where, axis, i, masks(index(1)), one);
+                 Pair q = product(where, axis, b.create<arith::SelectOp>(two, other, i),
+                                  masks(index(1)), one);
+                 q = {b.create<arith::SelectOp>(two, q.re, zero()),
+                      b.create<arith::SelectOp>(two, q.im, zero())};
+                 put(p, q, to(i), one);
+               });
+             });
+      });
+    });
+  }
+
+  /// A matrix that is its own mirror image, as `CardMatrix::tiled` has it: two of half
+  /// the size each way, whose results `half` holds for some lines.
+  void runMirrored(bool sumsOn, bool termsOn) {
+    Value every = sums, all = terms, one = index(1);
+    Value reach = sumsOn ? every : sub(every, one), far = termsOn ? all : sub(all, one);
+    auto half = [&](Value n) { return add(b.create<arith::DivUIOp>(n, index(2)), one); };
+    auto below = [&](Value p, Value q) -> Value {
+      return b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, p, q);
+    };
+    auto number = [&](Value k, Value j) -> Value {
+      Value i = adjoint ? add(mul(j, every), k) : add(mul(k, all), j);
+      return b.create<LLVM::LoadOp>(real, at(w, i), bytes());
+    };
+    sums = half(reach), terms = half(far);
+    Value rooms[2], panels[2];
+    for (int64_t h = 0; h < 2; ++h) {
+      rooms[h] = packed([&](Value k, Value j) -> SmallVector<Value> {
+        // One of the two may be missing at an end.
+        Value r = sub(reach, k), t = sub(far, j), has = below(t, all);
+        r = b.create<arith::SelectOp>(below(r, every), r, k);
+        Value p = number(k, j);
+        Value q = number(b.create<arith::SelectOp>(has, k, r),
+                         b.create<arith::SelectOp>(has, t, j));
+        Value v = h ? b.create<arith::SubFOp>(p, q).getResult()
+                    : b.create<arith::AddFOp>(p, q).getResult();
+        return {b.create<arith::MulFOp>(
+            v, b.create<arith::ConstantOp>(b.getFloatAttr(real, 0.5)))};
+      });
+      panels[h] = pointer(rooms[h]);
+    }
+    threads(up(outer, LINES), [&](Value part) {
+      Value line = mul(part, LINES), result = out;
+      Value end = least(add(line, index(LINES)), outer);
+      Value own = b.create<memref::AllocOp>(MemRefType::get({4 * LINES * TERMS}, real),
+                                            ValueRange(), b.getI64IntegerAttr(64));
+      Value kept = b.create<memref::AllocOp>(MemRefType::get({ShapedType::kDynamic}, real),
+                                             ValueRange{mul(sums, 4 * LINES)},
+                                             b.getI64IntegerAttr(64));
+      Value x = pointer(own), y = pointer(kept);
+      auto of = [&](int64_t h) { return at(y, mul(sums, h * 2 * LINES)); };
+      loop(index(0), terms, TERMS, [&](Value first) {
+        Value last = least(add(first, index(TERMS)), terms), go = later(first);
+        gatherMirrored(line, end, first, last, far, x);
+        for (int64_t h = 0; h < 2; ++h) {
+          Value from = at(x, index(h * 2 * LINES * TERMS));
+          out = of(h);
+          loop(index(0), sums, width, [&](Value k) {
+            Value panel = at(panels[h], mul(k, terms));
+            auto lines = [&](Pair masks) {
+              Value count = sub(end, line), whole = down(count, side);
+              loop(index(0), whole, side, [&](Value l) {
+                along(side, l, index(0), panel, from, first, last, k, masks, go);
+              });
+              loop(whole, count, 1, [&](Value l) {
+                along(1, l, index(0), panel, from, first, last, k, masks, go);
+              });
+            };
+            Value left = sub(sums, k);
+            when(b.create<arith::CmpIOp>(arith::CmpIPredicate::uge, left, index(width)),
+                 [&] { lines({}); }, [&] { lines(masks(left)); });
+          });
+        }
+      });
+      out = result;
+      loop(line, end, 1, [&](Value l) {
+        Value to = at(out, mul(mul(l, every), 2));
+        Value e = at(of(0), mul(mul(sub(l, line), sums), 2));
+        Value o = at(of(1), mul(mul(sub(l, line), sums), 2));
+        auto part = [&](Value p, Value i) -> Value {
+          return b.create<LLVM::LoadOp>(real, at(p, i), bytes());
+        };
+        loop(index(0), mul(sums, 2), 1, [&](Value i) {
+          b.create<LLVM::StoreOp>(b.create<arith::AddFOp>(part(e, i), part(o, i)),
+                                  at(to, i), bytes());
+        });
+        // Those whose other is there, and not themselves.
+        Value half = b.create<arith::DivUIOp>(add(reach, one), index(2));
+        loop(index(sumsOn ? 1 : 0), half, 1, [&](Value k) {
+          for (int64_t im = 0; im < 2; ++im) {
+            Value i = add(mul(k, 2), index(im));
+            Value there = add(mul(sub(reach, k), 2), index(im));
+            b.create<LLVM::StoreOp>(b.create<arith::SubFOp>(part(e, i), part(o, i)),
+                                    at(to, there), bytes());
+          }
+        });
+      });
+      b.create<memref::DeallocOp>(kept);
+      b.create<memref::DeallocOp>(own);
+    });
+    for (Value room : rooms)
+      b.create<memref::DeallocOp>(room);
+    sums = every, terms = all;
   }
 };
 
@@ -1421,6 +1576,10 @@ struct LowerMatrixPass
                                      made.index(std::max<int64_t>(made.width / 2, 4))),
         [&] { made.b.clone(*op); },
         [&] {
+          auto how = mark->getAttrOfType<IntegerAttr>("mri.mirrored");
+          if (axis == rank - 1 && how && !weights)
+            return made.runMirrored(how.getInt() & (adjoint ? 4 : 2),
+                                    how.getInt() & (adjoint ? 2 : 4));
           if (axis == rank - 1)
             return made.runAlong();
           if (!made.varies)

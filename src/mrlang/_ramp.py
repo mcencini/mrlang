@@ -3,9 +3,9 @@
 ``ramp_matrix`` is bartorch's ``epi_ramp_operator``
 (src/bartorch/tools/_correct/_epi.py) and ``RampResampling`` its operator
 (src/bartorch/linop/_ramp.py).  Different here: the matrix is real but for a
-phase per sample and per target, so it is kept and applied as a real one.  On the
-that product is compiled, with the phases in it (LowerMatrix.cpp), and a card takes half
-of it where the readouts are symmetric.  Small matrices are a library's product there.
+phase per sample and per target, so it is kept and applied as a real one.  That
+product is compiled, with the phases in it (LowerMatrix.cpp), and is half the work where
+the readouts are symmetric.  On a card small matrices are a library's product.
 """
 
 from __future__ import annotations
@@ -311,21 +311,25 @@ class RampResampling(LinearOperator):
         readouts, where it is installed."""
         if lines.dtype != torch.complex64:
             return None
-        n, how = lines.shape[0], 0
-        if lines.device.type != "cpu":
-            if self._matrix.numel() < TILES_FROM or n < TILES_LINES:
-                return None
-            how = self._mirrored
-            if self.adjoint:  # rows and columns change places
-                how = how & 1 | (how & 2) << 1 | (how & 4) >> 1
+        n, how = lines.shape[0], self._mirrored
+        if lines.device.type != "cpu" and (
+            self._matrix.numel() < TILES_FROM or n < TILES_LINES
+        ):
+            return None
+        if self.adjoint:  # rows and columns change places
+            how = how & 1 | (how & 2) << 1 | (how & 4) >> 1
         if n not in self._compiled:
             M, before, after = self._parts(lines.device)
             W = M.T.contiguous()
-            made = Mix(W, tuple(lines.shape), axis=1, mirrored=how)
-            if before is not None:
-                made = Diagonal(after, made.oshape) @ made
-                made = made @ Diagonal(before.conj().resolve_conj(), made.ishape)
-            there = _runtime.jit_enabled() or _runtime.has_kernel(made, lines.device)[0]
+            for some in dict.fromkeys((how, 0)):  # else as any other matrix
+                made = Mix(W, tuple(lines.shape), axis=1, mirrored=some)
+                if before is not None:
+                    made = Diagonal(after, made.oshape) @ made
+                    made = made @ Diagonal(before.conj().resolve_conj(), made.ishape)
+                there = _runtime.jit_enabled()
+                there = there or _runtime.has_kernel(made, lines.device)[0]
+                if there:
+                    break
             if len(self._compiled) > 2:  # a block, its rest and the whole
                 self._compiled.clear()
             self._compiled[n] = made if there else None

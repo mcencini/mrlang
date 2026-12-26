@@ -383,6 +383,7 @@ def catalog() -> list[mr.LinearOperator]:
     M = mr.Mix(r(3, 2), (2, 2), axis=1)
     add(M)
     add(mr.Diagonal(c(3), (2, 3)) @ M @ mr.Diagonal(c(2), (2, 2)))
+    ops.extend(symmetric_ramps())
 
     # The lines of an echo train at one place along the readout, off-resonance and all:
     # a matrix that changes with the partition, times two tables (_line_times.py).
@@ -1054,9 +1055,7 @@ def main() -> None:
     forms = both_parities(catalog())
     for kind in kinds:
         # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
-        more = [(WAVELET_LINES, False)]
-        if kind != "cpu":
-            more = both_parities(echoes() + symmetric_ramps())
+        more = [(WAVELET_LINES, False)] if kind == "cpu" else both_parities(echoes())
         build("kernels", kind, forms + more, out, target)
 
 
