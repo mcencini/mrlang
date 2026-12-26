@@ -1403,6 +1403,9 @@ class ImplicitPrior(Prior):
             return self
         return _Counted(self)
 
+    def _like(self, change):
+        return self._steady()
+
     def _steady(self):
         inner = getattr(self.denoiser, "_steady", None)
         other = self._at(1 << 30) if not self.step else self
