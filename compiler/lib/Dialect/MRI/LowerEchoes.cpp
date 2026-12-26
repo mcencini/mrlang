@@ -15,7 +15,10 @@
 //     image to the lines and, once weighted, on the way back to the image.
 //   - The phases are the same for all coils: a block makes them once, in shared memory.
 //   - A block has some neighbouring places along the readout, all runs and as many
-//     coils as fit.  It copies tiles of the image times the maps into shared memory,
+//     coils as fit.  A processor holds two blocks at 80 registers a thread: 32 x 432 x
+//     496 and 12 coils on an A40, ms with 3 coils a thread and 80 registers 8.8, 4 and
+//     96 9.9, 6 and 157 9.6, and before the phases were shared, 4 and 122 15.2.
+//     It copies tiles of the image times the maps into shared memory,
 //     all threads wait for the card's memory together, and it adds up there what the
 //     threads give for the image.
 //
@@ -383,13 +386,13 @@ struct LowerEchoesPass : PassWrapper<LowerEchoesPass, OperationPass<func::FuncOp
   LowerEchoesPass() = default;
   LowerEchoesPass(const LowerEchoesPass &other) : PassWrapper(other) {}
   Option<int64_t> coils{*this, "coils", llvm::cl::desc("Coils of a thread"),
-                        llvm::cl::init(4)};
+                        llvm::cl::init(3)};
   Option<int64_t> places{*this, "places",
                          llvm::cl::desc("Places along the readout of a block"),
                          llvm::cl::init(8)};
   Option<int64_t> registers{*this, "registers",
                             llvm::cl::desc("Registers of a thread at most, 0: any"),
-                            llvm::cl::init(96)};
+                            llvm::cl::init(80)};
   StringRef getArgument() const final { return "mri-lower-echoes"; }
   StringRef getDescription() const final {
     return "Write echo trains with a field map as one launch on a card";

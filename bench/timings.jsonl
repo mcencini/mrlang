@@ -939,3 +939,16 @@
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "2x8", "ms": 27.13, "ms_A": 14.72, "ms_adjoint": 19.11, "added_MiB": 52, "commit": "06bc304a"}
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x8-short", "ms": 15.01, "ms_A": 9.5, "ms_adjoint": 11.4, "added_MiB": 52, "commit": "06bc304a"}
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "2x8-long", "ms": 15.05, "ms_A": 9.67, "ms_adjoint": 11.36, "added_MiB": 52, "commit": "06bc304a"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x8-96", "ms": 9.87, "ms_A": 7.19, "ms_adjoint": 8.47, "added_MiB": 52, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4x4-96", "ms": 10.41, "ms_A": 7.3, "ms_adjoint": 8.73, "added_MiB": 52, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "3x8-80", "ms": 8.78, "ms_A": 6.49, "ms_adjoint": 7.89, "added_MiB": 52, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "6x4", "ms": 9.61, "ms_A": 6.88, "ms_adjoint": 8.29, "added_MiB": 52, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-32x432x496-c12", "variant": "6x4-128", "ms": 9.72, "ms_A": 6.84, "ms_adjoint": 8.48, "added_MiB": 52, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-40x270x310-c12", "variant": "3x8-80", "ms": 4.31, "ms_A": 3.55, "ms_adjoint": 5.35, "added_MiB": 26, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-90x128x128-c12", "variant": "3x8-80", "ms": 1.7, "ms_A": 2.66, "ms_adjoint": 4.29, "added_MiB": 12, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-5x136x156-c12", "variant": "3x8-80", "ms": 0.87, "ms_A": 0.81, "ms_adjoint": 1.25, "added_MiB": 1, "commit": "1aac75ea"}
+{"device": "A40", "case": "echoes-4x240x240-c12", "variant": "3x8-80", "ms": 1.26, "ms_A": 0.83, "ms_adjoint": 1.48, "added_MiB": 2, "commit": "1aac75ea"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "start-field, one launch", "ms": 8.18, "card_MiB": 1964, "commit": "1aac75ea"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "normal-field, one launch", "ms": 9.29, "card_MiB": 1242, "commit": "1aac75ea"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "cg-field, one launch", "ms": 107.23, "card_MiB": 1566, "commit": "1aac75ea"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field, one launch", "ms": 174.78, "card_MiB": 1752, "commit": "1aac75ea"}

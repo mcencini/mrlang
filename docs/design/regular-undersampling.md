@@ -317,7 +317,8 @@ One image of 32 x 432 x 496 with 12 coils, step by step (`bench/epi_whole.py`, A
 
 With 8 GB left on the card the times are the same within 0.6 %. Of the 81.5 ms the matrices take 41.5, the maps 5.6, the
 product to the lines 13.2, the fold 1.7 and the way back 18.3: the matrices of a volume are 4.4 GB, and every number of
-them is made, written and read. The arithmetic alone, with the phases turned as a thread sums, is about 3 ms.
+them is made, written and read. The arithmetic alone, with the phases turned as a thread sums, is about 3 ms at the
+card's peak.
 
 `mri.echoes` (`LowerEchoes.cpp`) does that. In echo-planar imaging the phase of a voxel goes on evenly from line to line
 of a shot, so a thread needs one sine and cosine for the middle of a run of 8 lines and one for the step. Lines as far
@@ -325,7 +326,22 @@ before the middle as after it share their products. The sums of a thread's coils
 lines and back, so nothing is kept in the card's memory but the image. `A` and `A^H` are the same kernel, ended at the
 samples or started from them; a transform along the readout and the partitions does the rest. `mr.FieldCorrected` finds
 the trains: one shot or up to 16, a lattice along the partitions, slices excited together. Other masks keep the matrices.
-It is not in the catalog of kernels until it was timed (`bench/card_echoes.py`).
+The phases, which all coils share, are made once a block in shared memory: that alone took 4 coils a thread from 11.5 to
+9.9 ms.
+
+32 x 432 x 496, 12 coils, A40, ms / MiB on the card (`bench/epi_whole.py`, the same within 0.5 % with 8 GiB free):
+
+| with a field map | matrices | one launch |
+|---|---|---|
+| right-hand side | 72.1 / 2272 | 8.2 / 1964 |
+| `A^H A` | 81.5 / 1572 | 9.3 / 1242 |
+| ten iterations of CG | 824 / 1932 | 107 / 1566 |
+| TV, 5 of ADMM with 2 of CG | 1253 / 2130 | 175 / 1752 |
+
+Without a known phase `A^H A` takes 8.8, and the other protocols 4.3 (40 x 270 x 310), 1.70 (90 x 128 x 128), 0.87
+(5 x 136 x 156) and 1.26 (4 x 240 x 240). All agree with the matrices to 2.4e-6 or better, `A` and `A^H` too. Ten
+iterations of CG with a field map now cost 1.8 times those without one. The shape is that of `bench/card_echoes.py`'s
+fastest: 3 coils and 8 lines a thread, 8 places a block, at most 80 registers, so that two blocks fit a processor.
 
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
