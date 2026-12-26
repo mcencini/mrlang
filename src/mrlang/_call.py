@@ -40,7 +40,7 @@ from ._runtime import (
     runtime,
 )
 
-MAX_ARGS = 160
+MAX_ARGS = 192
 
 
 @functools.cache
