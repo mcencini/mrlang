@@ -592,6 +592,15 @@ struct Matrix {
   /// The matrix with neighbours k side by side: panels of width of them, and in
   /// those a register for every j, two where it is complex.
   Value packed() {
+    return packed([&](Value k, Value j) {
+      SmallVector<Value> numbers;
+      for (int64_t part = 0; part < parts(); ++part)
+        numbers.push_back(b.create<LLVM::LoadOp>(real, at(entry({}, k, j), index(part)),
+                                                 bytes()));
+      return numbers;
+    });
+  }
+  Value packed(llvm::function_ref<SmallVector<Value>(Value, Value)> numbers) {
     Value panels = up(sums, width);
     Value size = mul(mul(panels, terms), width * parts());
     Value room = b.create<memref::AllocOp>(
@@ -606,13 +615,9 @@ struct Matrix {
           store(zero(), at(there, index(part * width)));
         loop(index(0), least(index(width), sub(sums, mul(p, width))), 1,
              [&](Value i) {
-               Value from = entry({}, add(mul(p, width), i), j);
-               for (int64_t part = 0; part < parts(); ++part) {
-                 Value v = b.create<LLVM::LoadOp>(
-                     real, at(from, index(part)), bytes());
+               for (auto [part, v] : llvm::enumerate(numbers(add(mul(p, width), i), j)))
                  b.create<LLVM::StoreOp>(
                      v, at(there, add(i, index(part * width))), bytes());
-               }
              });
       });
     });
@@ -707,6 +712,156 @@ struct Matrix {
     });
     b.create<memref::DeallocOp>(room);
   }
+
+  /// The terms from `first` to `last` of the lines from `line` to `end`, each with the
+  /// one that lies as far behind the middle: their sums, and after those, their
+  /// differences.  `reach` less a term is its other; without one, or in the middle, a
+  /// term is alone.
+  void gatherMirrored(Value line, Value end, Value first, Value last, Value reach,
+                      Value x) {
+    SmallVector<int64_t> turned;
+    for (int64_t i = width; i-- > 0;)
+      turned.push_back(i);
+    auto put = [&](Pair p, Pair q, Value to, Value mask) {
+      auto of = [&](int64_t part) { return at(to, index(part * LINES * TERMS)); };
+      store(b.create<arith::AddFOp>(p.re, q.re), of(0), mask);
+      store(b.create<arith::AddFOp>(p.im, q.im), of(1), mask);
+      store(b.create<arith::SubFOp>(p.re, q.re), of(2), mask);
+      store(b.create<arith::SubFOp>(p.im, q.im), of(3), mask);
+    };
+    auto below = [&](Value p, Value q) -> Value {
+      return b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, p, q);
+    };
+    loop(line, end, 1, [&](Value l) {
+      SmallVector<Value> where(extents.size());
+      unravel(l, 0, axis, where);
+      loop(first, last, width, [&](Value j) {
+        auto to = [&](Value i) {
+          return at(x, add(mul(sub(l, line), TERMS), sub(i, first)));
+        };
+        Value next = add(j, index(width));
+        // All of a register have another, in front of which they lie.
+        Value good = b.create<arith::AndIOp>(
+            below(mul(next, 2), add(reach, index(2))), below(sub(reach, j), extents[axis]));
+        good = b.create<arith::AndIOp>(good, below(next, add(last, index(1))));
+        when(good,
+             [&] {
+               Pair p = product(where, axis, j, {}, {});
+               Pair q = product(where, axis, sub(add(reach, index(1)), next), {}, {});
+               put(p, {b.create<vector::ShuffleOp>(q.re, q.re, turned),
+                       b.create<vector::ShuffleOp>(q.im, q.im, turned)},
+                   to(j), {});
+             },
+             [&] {
+               loop(j, least(next, last), 1, [&](Value i) {
+                 Value one = lanes(index(1)), other = sub(reach, i);
+                 Value two = b.create<arith::AndIOp>(below(i, other),
+                                                     below(other, extents[axis]));
+                 Pair p = product(where, axis, i, masks(index(1)), one);
+                 Pair q = product(where, axis, b.create<arith::SelectOp>(two, other, i),
+                                  masks(index(1)), one);
+                 q = {b.create<arith::SelectOp>(two, q.re, zero()),
+                      b.create<arith::SelectOp>(two, q.im, zero())};
+                 put(p, q, to(i), one);
+               });
+             });
+      });
+    });
+  }
+
+  /// A matrix that is its own mirror image, as `CardMatrix::tiled` has it: two of half
+  /// the size each way, whose results `half` holds for some lines.
+  void runMirrored(bool sumsOn, bool termsOn) {
+    Value every = sums, all = terms, one = index(1);
+    Value reach = sumsOn ? every : sub(every, one), far = termsOn ? all : sub(all, one);
+    auto half = [&](Value n) { return add(b.create<arith::DivUIOp>(n, index(2)), one); };
+    auto below = [&](Value p, Value q) -> Value {
+      return b.create<arith::CmpIOp>(arith::CmpIPredicate::ult, p, q);
+    };
+    auto number = [&](Value k, Value j) -> Value {
+      Value i = adjoint ? add(mul(j, every), k) : add(mul(k, all), j);
+      return b.create<LLVM::LoadOp>(real, at(w, i), bytes());
+    };
+    sums = half(reach), terms = half(far);
+    Value rooms[2], panels[2];
+    for (int64_t h = 0; h < 2; ++h) {
+      rooms[h] = packed([&](Value k, Value j) -> SmallVector<Value> {
+        // One of the two may be missing at an end.
+        Value r = sub(reach, k), t = sub(far, j), has = below(t, all);
+        r = b.create<arith::SelectOp>(below(r, every), r, k);
+        Value p = number(k, j);
+        Value q = number(b.create<arith::SelectOp>(has, k, r),
+                         b.create<arith::SelectOp>(has, t, j));
+        Value v = h ? b.create<arith::SubFOp>(p, q).getResult()
+                    : b.create<arith::AddFOp>(p, q).getResult();
+        return {b.create<arith::MulFOp>(
+            v, b.create<arith::ConstantOp>(b.getFloatAttr(real, 0.5)))};
+      });
+      panels[h] = pointer(rooms[h]);
+    }
+    threads(up(outer, LINES), [&](Value part) {
+      Value line = mul(part, LINES), result = out;
+      Value end = least(add(line, index(LINES)), outer);
+      Value own = b.create<memref::AllocOp>(MemRefType::get({4 * LINES * TERMS}, real),
+                                            ValueRange(), b.getI64IntegerAttr(64));
+      Value kept = b.create<memref::AllocOp>(MemRefType::get({ShapedType::kDynamic}, real),
+                                             ValueRange{mul(sums, 4 * LINES)},
+                                             b.getI64IntegerAttr(64));
+      Value x = pointer(own), y = pointer(kept);
+      auto of = [&](int64_t h) { return at(y, mul(sums, h * 2 * LINES)); };
+      loop(index(0), terms, TERMS, [&](Value first) {
+        Value last = least(add(first, index(TERMS)), terms), go = later(first);
+        gatherMirrored(line, end, first, last, far, x);
+        for (int64_t h = 0; h < 2; ++h) {
+          Value from = at(x, index(h * 2 * LINES * TERMS));
+          out = of(h);
+          loop(index(0), sums, width, [&](Value k) {
+            Value panel = at(panels[h], mul(k, terms));
+            auto lines = [&](Pair masks) {
+              Value count = sub(end, line), whole = down(count, side);
+              loop(index(0), whole, side, [&](Value l) {
+                along(side, l, index(0), panel, from, first, last, k, masks, go);
+              });
+              loop(whole, count, 1, [&](Value l) {
+                along(1, l, index(0), panel, from, first, last, k, masks, go);
+              });
+            };
+            Value left = sub(sums, k);
+            when(b.create<arith::CmpIOp>(arith::CmpIPredicate::uge, left, index(width)),
+                 [&] { lines({}); }, [&] { lines(masks(left)); });
+          });
+        }
+      });
+      out = result;
+      loop(line, end, 1, [&](Value l) {
+        Value to = at(out, mul(mul(l, every), 2));
+        Value e = at(of(0), mul(mul(sub(l, line), sums), 2));
+        Value o = at(of(1), mul(mul(sub(l, line), sums), 2));
+        auto part = [&](Value p, Value i) -> Value {
+          return b.create<LLVM::LoadOp>(real, at(p, i), bytes());
+        };
+        loop(index(0), mul(sums, 2), 1, [&](Value i) {
+          b.create<LLVM::StoreOp>(b.create<arith::AddFOp>(part(e, i), part(o, i)),
+                                  at(to, i), bytes());
+        });
+        // Those whose other is there, and not themselves.
+        Value half = b.create<arith::DivUIOp>(add(reach, one), index(2));
+        loop(index(sumsOn ? 1 : 0), half, 1, [&](Value k) {
+          for (int64_t im = 0; im < 2; ++im) {
+            Value i = add(mul(k, 2), index(im));
+            Value there = add(mul(sub(reach, k), 2), index(im));
+            b.create<LLVM::StoreOp>(b.create<arith::SubFOp>(part(e, i), part(o, i)),
+                                    at(to, there), bytes());
+          }
+        });
+      });
+      b.create<memref::DeallocOp>(kept);
+      b.create<memref::DeallocOp>(own);
+    });
+    for (Value room : rooms)
+      b.create<memref::DeallocOp>(room);
+    sums = every, terms = all;
+  }
 };
 
 /// The same for a card, whose threads have registers and no lanes.  A thread keeps
@@ -724,6 +879,9 @@ struct CardMatrix {
   bool adjoint, complexWeights, varies;
   Value w, out, sums, terms;
   int64_t kept, sharing, along; // see the pass's options
+  /// Whether the matrix is its own mirror image, and where the middles lie: on a place
+  /// (i and n - i belong together) or between two (i and n - 1 - i).
+  bool mirrored = false, sumsOn = false, termsOn = false;
 
   Value index(int64_t n) { return b.create<arith::ConstantIndexOp>(n); }
 
@@ -877,16 +1035,22 @@ struct CardMatrix {
   /// multiplies there, as Goto's matrix product does with a processor's caches.  Read as
   /// they are needed, each term has the threads wait for the card's memory once; here
   /// they wait once for 32 terms.
+  ///
+  /// A matrix that is its own mirror image, w[k, j] = w[K - k, J - j], is two of half the
+  /// size each way: with e and o the halves of w[k, j] + w[k, J - j] and of their
+  /// difference, y[k] = sum_j e (x[j] + x[J - j]) + o (x[j] - x[J - j]), and y[K - k]
+  /// has the second part with the other sign.  `rows` counts such pairs of sums.
   void tiled(int64_t rows) {
     const int64_t across = 16, down = BLOCK / across;
-    const int64_t parts = complexWeights ? 2 : 1;
-    const int64_t some = 32, lines = kept * across;
+    const int64_t halves = mirrored ? 2 : 1;
+    const int64_t parts = complexWeights || mirrored ? 2 : 1;
+    const int64_t some = 32 / halves, lines = kept * across;
     // Neighbouring terms lie a pair, and an entry, further than a power of two, so that
     // the 32 threads that write a line's terms at once meet different banks.
     const int64_t next = lines + 1, nextEntry = down + 1;
     Type real = cast<ComplexType>(cast<MemRefType>(out.getType()).getElementType())
                     .getElementType();
-    auto pair = VectorType::get({2}, real), wide = VectorType::get({rows * parts}, real);
+    auto pair = VectorType::get({2 * halves}, real), wide = VectorType::get({rows * parts}, real);
     auto space = gpu::AddressSpaceAttr::get(b.getContext(), gpu::AddressSpace::Workgroup);
     auto shared = [&](int64_t n, Type of) -> Type {
       return MemRefType::get({n}, of, MemRefLayoutAttrInterface{}, space);
@@ -904,6 +1068,14 @@ struct CardMatrix {
     for (int64_t d = 0; d < rank; ++d)
       to.push_back(b.create<memref::DimOp>(out, d));
     Value one = index(1), zero = index(0);
+    // Pairs that lie on each other have their first place up to the middle.
+    auto last = [&](Value n, bool on) -> Value {
+      return on ? n : b.create<arith::SubIOp>(n, one).getResult();
+    };
+    Value lastSum = last(sums, sumsOn), lastTerm = last(terms, termsOn);
+    auto half = [&](Value n) -> Value { return add(div(n, index(2)), one); };
+    Value sums = mirrored ? half(lastSum) : this->sums;
+    Value terms = mirrored ? half(lastTerm) : this->terms;
     Value lineBlocks = tiles(b, to[axis - 1], lines), blocks = lineBlocks;
     for (int64_t d = 0; d < axis - 1; ++d)
       blocks = b.create<arith::MulIOp>(blocks, to[d]);
@@ -954,7 +1126,14 @@ struct CardMatrix {
     };
     auto both = [&](Value x, Value y) -> Value { return b.create<arith::AndIOp>(x, y); };
 
-    SmallVector<Value> start(2 * rows * kept, nothing);
+    auto other = [&](Value n, Value i) -> Value { return b.create<arith::SubIOp>(n, i); };
+    auto choose = [&](Value good, Value x, Value y) -> Value {
+      return b.create<arith::SelectOp>(good, x, y);
+    };
+    auto plus = [&](Value x, Value y) -> Value { return b.create<arith::AddFOp>(x, y); };
+    auto less = [&](Value x, Value y) -> Value { return b.create<arith::SubFOp>(x, y); };
+
+    SmallVector<Value> start(2 * rows * kept * halves, nothing);
     auto sum = b.create<scf::ForOp>(zero, terms, index(some), start);
     {
       OpBuilder::InsertionGuard guard(b);
@@ -969,6 +1148,17 @@ struct CardMatrix {
         from.push_back(inside(j, terms));
         Pair p = product(from);
         Value v = b.create<arith::ConstantOp>(b.getZeroAttr(pair));
+        if (mirrored) {
+          // A place in the middle, or at an end without its mirror image, is alone.
+          Value first = from.back(), there = other(lastTerm, first);
+          Value two = both(below(first, there), below(there, this->terms));
+          from.back() = choose(two, there, first);
+          Pair q = product(from);
+          q = {choose(two, q.re, nothing), choose(two, q.im, nothing)};
+          v = b.create<vector::InsertOp>(less(p.re, q.re), v, 2);
+          v = b.create<vector::InsertOp>(less(p.im, q.im), v, 3);
+          p = {plus(p.re, q.re), plus(p.im, q.im)};
+        }
         v = b.create<vector::InsertOp>(p.re, v, 0);
         v = b.create<vector::InsertOp>(p.im, v, 1);
         // The lines of a thread are neighbours, those of neighbouring threads side by side.
@@ -984,8 +1174,23 @@ struct CardMatrix {
         Value all = b.create<arith::ConstantOp>(b.getZeroAttr(wide));
         for (int64_t i = 0; i < rows; ++i) {
           Value row = inside(add(k, index(i)), sums);
-          Value e = b.create<memref::LoadOp>(w, adjoint ? ValueRange{term, row}
-                                                        : ValueRange{row, term});
+          auto entry = [&](Value row, Value term) -> Value {
+            return b.create<memref::LoadOp>(w, adjoint ? ValueRange{term, row}
+                                                       : ValueRange{row, term});
+          };
+          Value e = entry(row, term);
+          if (mirrored) {
+            // The entry of the mirrored term, which is that of the mirrored sum: one of
+            // the two may be missing at an end.
+            Value t = other(lastTerm, term), r = other(lastSum, row);
+            Value has = below(t, this->terms), turned = below(r, this->sums);
+            Value f = entry(choose(has, row, choose(turned, r, row)), choose(has, t, term));
+            Value by = b.create<arith::ConstantOp>(b.getFloatAttr(real, 0.5));
+            auto scaled = [&](Value v) -> Value { return b.create<arith::MulFOp>(by, v); };
+            all = b.create<vector::InsertOp>(scaled(plus(e, f)), all, 2 * i);
+            all = b.create<vector::InsertOp>(scaled(less(e, f)), all, 2 * i + 1);
+            continue;
+          }
           if (!complexWeights) {
             all = b.create<vector::InsertOp>(e, all, i);
             continue;
@@ -1012,7 +1217,17 @@ struct CardMatrix {
           Value two = b.create<memref::LoadOp>(data, ValueRange{lies});
           Pair v{part(two, 0), part(two, 1)};
           for (int64_t k = 0; k < rows; ++k) {
-            int64_t i = 2 * (o * rows + k);
+            int64_t i = 2 * halves * (o * rows + k);
+            if (mirrored) {
+              for (int64_t h = 0; h < 2; ++h) {
+                Pair a = accumulate({inner.getRegionIterArg(i + 2 * h),
+                                     inner.getRegionIterArg(i + 2 * h + 1)},
+                                    Pair{part(all, 2 * k + h), Value()},
+                                    Pair{part(two, 2 * h), part(two, 2 * h + 1)});
+                made.append({a.re, a.im});
+              }
+              continue;
+            }
             Pair f = complexWeights ? Pair{part(all, 2 * k), part(all, 2 * k + 1)}
                                     : Pair{part(all, k), Value()};
             Pair a = accumulate(
@@ -1035,9 +1250,24 @@ struct CardMatrix {
             both(below(place[axis - 1], to[axis - 1]), below(place[axis], sums)), false);
         OpBuilder::InsertionGuard guard(b);
         b.setInsertionPointToStart(only.thenBlock());
-        int64_t n = 2 * (o * rows + i);
-        Value v = b.create<complex::CreateOp>(elem, sum.getResult(n), sum.getResult(n + 1));
-        b.create<memref::StoreOp>(v, out, place);
+        int64_t n = 2 * halves * (o * rows + i);
+        auto put = [&](Value re, Value im) {
+          Value v = b.create<complex::CreateOp>(elem, re, im);
+          b.create<memref::StoreOp>(v, out, place);
+        };
+        if (!mirrored) {
+          put(sum.getResult(n), sum.getResult(n + 1));
+          continue;
+        }
+        Value re = sum.getResult(n), im = sum.getResult(n + 1);
+        Value ore = sum.getResult(n + 2), oim = sum.getResult(n + 3);
+        put(plus(re, ore), plus(im, oim));
+        Value here = place[axis], there = other(lastSum, here);
+        auto two = b.create<scf::IfOp>(
+            both(below(here, there), below(there, this->sums)), false);
+        b.setInsertionPointToStart(two.thenBlock());
+        place[axis] = there;
+        put(less(re, ore), less(im, oim));
       }
     b.create<gpu::TerminatorOp>();
   }
@@ -1192,6 +1422,16 @@ struct LowerMatrixPass
                                       "thread keeps 8 sums of each line in a tile, not "
                                       "4; 0: never"),
                        llvm::cl::init(250000)};
+  // An A40, ms by 2 and by 4 pairs: 0.061 and 0.077 at 156 sums of 312 terms, 0.50 and
+  // 0.40 at 310 of 620, 0.91 and 0.71 at 400 of 800, 1.42 and 1.08 at 496 of 992.
+  Option<int64_t> pairs{*this, "pairs",
+                        llvm::cl::desc("Pairs of sums of a card's thread where the matrix "
+                                       "is its own mirror image; 0: as any other"),
+                        llvm::cl::init(4)};
+  Option<int64_t> many{*this, "many",
+                       llvm::cl::desc("Numbers of such a matrix from which a thread has "
+                                      "`pairs` of them, not 2"),
+                       llvm::cl::init(100000)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1262,6 +1502,11 @@ struct LowerMatrixPass
                       w,     out,     {},   {},   sums, coils, along};
       if (!made.possible())
         return;
+      if (auto how = mark->getAttrOfType<IntegerAttr>("mri.mirrored"); how && !weights) {
+        made.mirrored = axis == rank - 1 && axis > 0 && pairs;
+        made.sumsOn = how.getInt() & (adjoint ? 4 : 2);
+        made.termsOn = how.getInt() & (adjoint ? 2 : 4);
+      }
       made.sums = b.create<memref::DimOp>(out, axis);
       made.terms = b.create<memref::DimOp>(w, adjoint ? 0 : 1);
       if (axis == rank - 1 && axis > 0 && tiles) {
@@ -1275,13 +1520,21 @@ struct LowerMatrixPass
         auto either = b.create<scf::IfOp>(
             b.create<arith::AndIOp>(least(numbers, tiles), least(lines, 32)), true);
         made.b.setInsertionPointToStart(either.thenBlock());
-        if (deep && !adjoint && !made.complexWeights) {
+        if (made.mirrored) {
+          auto large = b.create<scf::IfOp>(least(numbers, many), true);
+          made.b.setInsertionPointToStart(large.thenBlock());
+          made.tiled(pairs);
+          made.b.setInsertionPointToStart(large.elseBlock());
+          made.tiled(2);
+          made.b.setInsertionPointAfter(large);
+        } else if (deep && !adjoint && !made.complexWeights) {
           auto large = b.create<scf::IfOp>(least(numbers, deep), true);
           made.b.setInsertionPointToStart(large.thenBlock());
           made.tiled(8);
           made.b.setInsertionPointToStart(large.elseBlock());
         }
-        made.tiled(4);
+        if (!made.mirrored)
+          made.tiled(4);
         made.b.setInsertionPointToStart(either.elseBlock());
       }
       made.run();
@@ -1334,6 +1587,10 @@ struct LowerMatrixPass
                                      made.index(std::max<int64_t>(made.width / 2, 4))),
         [&] { made.b.clone(*op); },
         [&] {
+          auto how = mark->getAttrOfType<IntegerAttr>("mri.mirrored");
+          if (axis == rank - 1 && how && !weights)
+            return made.runMirrored(how.getInt() & (adjoint ? 4 : 2),
+                                    how.getInt() & (adjoint ? 2 : 4));
           if (axis == rank - 1)
             return made.runAlong();
           if (!made.varies)

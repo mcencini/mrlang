@@ -1052,6 +1052,11 @@ class Mix(_Weighted):
     ``places`` is ``(*trailing without the last, 2)``: the column of ``weights``
     where the run lies, and its start and, 16 bits up, its length.  A run may go
     past the end of the line and on from its beginning.  :func:`keep_runs` cuts one.
+
+    ``mirrored`` says that a real matrix ``(K, J)`` is its own mirror image, so that a
+    kernel may take half the products: 1, and 2 more where row ``k`` belongs to
+    ``K - k`` and not to ``K - 1 - k``, and 4 more likewise for the columns
+    (``_ramp.mirrored`` finds it).
     """
 
     def __init__(
@@ -1063,10 +1068,11 @@ class Mix(_Weighted):
         packed: bool = False,
         places: torch.Tensor | None = None,
         runs: bool = False,
+        mirrored: int = 0,
     ) -> None:
         self.ishape = tuple(ishape)
         rank = len(self.ishape)
-        self.places = None
+        self.places, self.mirrored = None, mirrored
         if places is not None:
             if not packed or weights.dim() != 2 or places.dtype != torch.int32:
                 raise ValueError(
@@ -1150,6 +1156,7 @@ class Mix(_Weighted):
         wtype = _tensor_type(w.dim(), w.dtype)
         attrs = f"axis = {self.axis}" + (", packed = true" if self.packed else "")
         attrs += ", runs = true" if self.runs else ""
+        attrs += f", mirrored = {self.mirrored}" if self.mirrored else ""
         at = types = ""
         if self.places is not None:
             ptype = _tensor_type(self.places.dim(), torch.int32)

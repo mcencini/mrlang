@@ -61,6 +61,24 @@ def test_resampling_and_its_adjoint_and_normal(n, samples, delay):
     close(R[:, 1:3](x), R(x)[:, 1:3])
 
 
+@pytest.mark.parametrize("n, how", [(32, 3), (31, 1), (160, 3)])
+@pytest.mark.parametrize("onto", ["grid", "ramps"])
+def test_symmetric_readouts_take_half_the_products(n, how, onto):
+    """The matrix is its own mirror image then, and the product the same."""
+    taken = 0.5 * torch.sin(torch.linspace(-1.4, 1.4, 2 * n, dtype=torch.float64))
+    grid = (torch.arange(n, dtype=torch.float64) - n // 2) / n
+    if onto == "grid":
+        R = mr.RampResampling(taken, grid, n, (3, 40, 2 * n))
+    else:
+        R = mr.RampResampling(grid, taken, n, (3, 40, n), regularization=0)
+        how = 5 if how == 3 else how
+    assert R._mirrored == how
+    x, y = cplx(*R.ishape), cplx(*R.oshape)
+    close(R(x), x @ R.matrix.T)
+    close(R.H(y), y @ R.matrix.conj())
+    close(R.N(x), R.H(R(x)))
+
+
 @pytest.mark.parametrize("n", [32, 31])
 def test_resampling_is_bartorchs(n):
     linop = bartorchs("linop", "RampResampling")

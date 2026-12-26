@@ -8,6 +8,7 @@ GRAPPA for volumes, slice GRAPPA and GRAPPA in plane for ``mb1mm`` and ``hcp``
 """
 
 import argparse
+import ctypes
 import json
 import pathlib
 import sys
@@ -19,7 +20,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "src/tests"), str(ROOT / "bench")]
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_epi import CASES, MULTIBAND, timed  # noqa: E402
-from mrlang import _grappa  # noqa: E402
+from mrlang import _grappa, _runtime  # noqa: E402
 from series import lines_alone, made  # noqa: E402
 
 STEPS = "_blocks_of", "_energy", "_solved", "combined"
@@ -30,10 +31,13 @@ def main():
     parser.add_argument("--case", choices=CASES, default="col32")
     parser.add_argument("--lines", action="store_true")
     parser.add_argument("--frames", type=int, default=12)
+    parser.add_argument("--beside", help="a library asked before the installed ones")
     parser.add_argument("--device", default="cuda")
     a = parser.parse_args()
     device = torch.device(a.device)
     card = device.type == "cuda"
+    if a.beside:
+        _runtime._libraries("cuda", False).insert(0, ctypes.CDLL(a.beside))
     # The encoding is made where its tensors are: the scene is brought to the card.
     way = "slice" if a.case in MULTIBAND else "grappa"
     with device:
@@ -48,7 +52,9 @@ def main():
         return time.perf_counter()
 
     for name in STEPS:
-        step = getattr(_grappa, name)
+        step = getattr(_grappa, name, None)
+        if step is None:  # older code
+            continue
 
         def watched(*given, step=step, name=name):
             start = wait()
@@ -78,6 +84,7 @@ def main():
     row["one_frame"] = timed(lambda: A(y), device, 20)
     host = y.cpu()
     row["frame_MiB"] = round(host.numel() * 8 / 2**20, 1)
+    row["plan"] = str(A.plan(device.type))[:300]
     row["bringing_ms"] = timed(lambda: host.to(device), device, 10)["ms"]
     series = host[None].expand(a.frames, *host.shape).contiguous()
     y = None

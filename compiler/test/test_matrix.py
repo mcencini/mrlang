@@ -26,10 +26,17 @@ DATA = "tensor<?x?x?xcomplex<f32>>"
 
 
 def lowered(
-    axis, weights, factor=False, packed=False, step="--mri-lower-matrix", over=0
+    axis,
+    weights,
+    factor=False,
+    packed=False,
+    step="--mri-lower-matrix",
+    over=0,
+    mirrored=0,
 ):
     """The adjoint of the matrix, or the matrix behind a factor per sample."""
     how = f"{{axis = {axis} : i64{', packed = true' if packed else ''}"
+    how += f", mirrored = {mirrored}" if mirrored else ""
     how += f", over = {over}}}" if over else "}"
     linop = f"!mri.linop<{DATA} -> {DATA}>"
     given = {"x": DATA, "w": weights, "c": DATA}
@@ -142,6 +149,11 @@ def test_a_factor_for_every_sample_goes_into_the_same_loops():
 def test_a_hermitian_matrix_by_its_triangle_is_left_alone():
     out = lowered(0, "tensor<?x?x?xcomplex<f32>>", packed=True)
     assert "vector<16xf32>" not in out and "linalg.generic" in out
+
+
+def test_a_mirrored_matrix_is_one_real_one():
+    said = lowered(2, "tensor<?x?xf32>", factor=True, mirrored=3)
+    assert "arith.subf" in said and said.count("scf.parallel") > 2
 
 
 def test_a_thread_of_a_card_keeps_several_sums():

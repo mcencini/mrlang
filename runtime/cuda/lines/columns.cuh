@@ -210,8 +210,9 @@ void columned_piece(const Columned& f, PieceMaps<Map>& maps, size_t x0, size_t n
 		}
 }
 
-/* A piece is read before it is written, so the image may be written over. */
-template <bool ROUNDED = false, class Map>
+/* A piece is read before it is written, so the image may be written over.  `W`: the
+ * entries of the matrix across coefficients, void without one. */
+template <class W, bool ROUNDED = false, class Map>
 int columned(const Columned& f, const Map& map)
 {
 	const size_t nx = f.n[2], T = columns_of(f, (size_t)mrlang_max_threads());
@@ -234,7 +235,8 @@ int columned(const Columned& f, const Map& map)
 }
 
 /* The maps' matrices once for all threads. */
-inline int columned(const Columned& f, const Made& m)
+template <class W>
+int columned(const Columned& f, const Made& m)
 {
 	if ((0 == m.m[0]) || (0 == m.m[1]) || (0 == m.m[2]))
 		return 1;
@@ -242,7 +244,7 @@ inline int columned(const Columned& f, const Made& m)
 	Columned scaled = f;
 
 	scaled.scale = m.scale;
-	return columned(scaled, MadeOf(m, f.n));
+	return columned<W>(scaled, MadeOf(m, f.n));
 }
 
 #else
@@ -511,21 +513,24 @@ __global__ void across_kernel(Across<W> a)
 	across_block<R>(a, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
+/* For one number of coefficients: a function of its own for the parts of a unit. */
+template <unsigned R, class W>
+bool launch_across(const Across<W>& a)
+{
+	static const Room room = room_of(across_kernel<R, W>);
+	/* A40, 8 coils, ms of these launches with 64, 128 and 256: 192^3 9.9, 7.8, 6.6;
+	 * 256^3, 4 coils, 12.1, 9.1, 7.8. */
+	const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
+	const dim3 grid((unsigned)((a.f.n[2] + a.T - 1) / a.T), (unsigned)a.f.n[0]);
+
+	across_kernel<R, W><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a);
+	return cudaSuccess == cudaGetLastError();
+}
+
 template <class W>
 bool across_pass(const Across<W>& a)
 {
-	return by_rank(a.f.rank, [&](auto count) {
-
-		constexpr unsigned R = decltype(count)::value;
-		static const Room room = room_of(across_kernel<R, W>);
-		/* A40, 8 coils, ms of these launches with 64, 128 and 256: 192^3 9.9, 7.8, 6.6;
-		 * 256^3, 4 coils, 12.1, 9.1, 7.8. */
-		const unsigned threads = std::min((0 != tune().threads) ? tune().threads : 256u, room.most);
-		const dim3 grid((unsigned)((a.f.n[2] + a.T - 1) / a.T), (unsigned)a.f.n[0]);
-
-		across_kernel<R, W><<<grid, threads, shared_of(a.l.P, across_pitch(R, a.T)), stream()>>>(a);
-		return cudaSuccess == cudaGetLastError();
-	});
+	return by_rank(a.f.rank, [&](auto count) { return launch_across<decltype(count)::value, W>(a); });
 }
 
 template <class Op>
@@ -788,8 +793,9 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 
 /* 1: a length whose transform is not one of these, too many coefficients, or the
  * image is to be written over, which the next coil still reads; nothing is written
- * then.  With a matrix across coefficients a coil's volume of each is held. */
-template <bool ROUNDED = false, class Map>
+ * then.  With a matrix across coefficients, of entries `W` (else void), a coil's volume
+ * of each is held. */
+template <class W, bool ROUNDED = false, class Map>
 int columned(const Columned& f, const Map& map)
 {
 	const size_t rows = f.n[1] * f.n[2], volume = f.n[0] * rows, count = f.rank ? f.rank : 1;
@@ -805,16 +811,15 @@ int columned(const Columned& f, const Map& map)
 		return 1;
 
 #if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
-	if constexpr (std::is_same<Map, Maps>::value || std::is_same<Map, PairMaps>::value)
-		if (0 == f.rank) {
+	if constexpr (std::is_void<W>::value && (std::is_same<Map, Maps>::value || std::is_same<Map, PairMaps>::value)) {
 
-			constexpr bool pack = ROUNDED && std::is_same<Map, Maps>::value;
-			using Few = std::conditional_t<pack, PackedMaps, Map>;
-			using As = std::conditional_t<pack, Packing, mrlang_turned::Same>;
+		constexpr bool pack = ROUNDED && std::is_same<Map, Maps>::value;
+		using Few = std::conditional_t<pack, PackedMaps, Map>;
+		using As = std::conditional_t<pack, Packing, mrlang_turned::Same>;
 
-			if (columned_ahead<Few, As>(f, map, z, y))
-				return 0;
-		}
+		if (columned_ahead<Few, As>(f, map, z, y))
+			return 0;
+	}
 
 #endif
 	cplx* work = (cplx*)scratch(0, count * volume * sizeof(cplx));
@@ -826,13 +831,12 @@ int columned(const Columned& f, const Map& map)
 
 	const auto middle = [&] {
 
-		if (nullptr != f.matrix)
-			return across_pass(Across<float>{ f, f.matrix, work, z, y, twiddles(y.P), over_y });
-
-		if (nullptr != f.turned)
-			return across_pass(Across<cplx>{ f, f.turned, work, z, y, twiddles(y.P), over_y });
-
-		return columned_middle(f, work, z, y, over_y);
+		if constexpr (std::is_void<W>::value)
+			return columned_middle(f, work, z, y, over_y);
+		else if constexpr (std::is_same<W, float>::value)
+			return across_pass(Across<W>{ f, f.matrix, work, z, y, twiddles(y.P), over_y });
+		else
+			return across_pass(Across<W>{ f, f.turned, work, z, y, twiddles(y.P), over_y });
 	};
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
@@ -857,5 +861,19 @@ int columned(const Columned& f, const Map& map)
 #endif
 
 } // namespace mrlang_lines
+
+/* The parts of a unit with a matrix of entries `W` (MRLANG_FIRST, lines.cuh): from the
+ * fourth on a number of coefficients each. */
+#define MRLANG_ACROSS(R, W) template bool mrlang_lines::launch_across<R, W>(const mrlang_lines::Across<W>&);
+
+#ifndef MRLANG_PART
+#define MRLANG_ACROSS_OF(W)
+#elif 0 == MRLANG_PART
+#define MRLANG_ACROSS_OF(W) extern MRLANG_ACROSS(1, W) extern MRLANG_ACROSS(2, W) extern MRLANG_ACROSS(3, W) extern MRLANG_ACROSS(4, W) extern MRLANG_ACROSS(5, W) extern MRLANG_ACROSS(6, W) extern MRLANG_ACROSS(7, W) extern MRLANG_ACROSS(8, W)
+#elif 4 <= MRLANG_PART
+#define MRLANG_ACROSS_OF(W) MRLANG_ACROSS(MRLANG_PART - 3, W)
+#else
+#define MRLANG_ACROSS_OF(W)
+#endif
 
 #endif
