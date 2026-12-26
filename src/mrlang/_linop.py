@@ -612,6 +612,7 @@ class Multiply(_Weighted):
         while (
             weights.dim() > 1
             and weights.shape[0] == 1
+            and 0 not in self._shared
             and self.oshape[len(self.oshape) - weights.dim()] != 1
         ):
             weights = weights[0]
@@ -1255,6 +1256,26 @@ class RealPart(LinearOperator):
             stype = _tensor_type(self.scale.dim(), self.scale.dtype)
             scale = f" scale {e.weight(self.scale, stype)} : {stype}"
         return e.emit(f"mri.real_part {e.size(self.count)}{scale} as {self.type}")
+
+
+class RealPairs(LinearOperator):
+    """A real image, kept as half as many complex numbers: from ``(..., n / 2)``, whose
+    parts are two neighbours along the last axis, to the complex ``(..., n)``, times
+    ``scale``, a phase over the trailing axes.  The adjoint is that for ``Re <a, b>``,
+    as in ``RealPart``, whose image it is in half the memory (``mri.pairs``)."""
+
+    def __init__(self, shape: Sequence[int], scale: torch.Tensor | None = None) -> None:
+        *lead, n = shape
+        if n % 2:
+            raise ValueError(f"no pairs along an axis of {n}")
+        self.ishape, self.oshape, self.scale = (*lead, n // 2), (*lead, n), scale
+
+    def _emit(self, e: Emitter) -> str:
+        scale = ""
+        if self.scale is not None:
+            stype = _tensor_type(self.scale.dim(), self.scale.dtype)
+            scale = f" scale {e.weight(self.scale, stype)} : {stype}"
+        return e.emit(f"mri.pairs{scale} as {self.type}")
 
 
 class Joint(LinearOperator):

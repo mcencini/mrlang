@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _line_times
+from mrlang import _lattice, _line_times
 
 COILS = 3
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
@@ -278,3 +278,78 @@ def test_frames_with_fields_of_their_own_are_not_a_series_of_one():
     A = mr.FieldCorrected(E, f, times[:, None])
     x = cplx(*E.ishape, seed=1)
     assert off(A(x), written_out(E, f, times, x)) < 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("known", [False, True])
+def test_a_series_from_its_lines_on_a_card(known):
+    """An echo train's frames come as the lines acquired; an image of known phase is
+    solved for in real numbers.  Both give what the processor does."""
+    nz, ny, nx = 4, 60, 16
+    z, y = torch.arange(nz)[:, None], torch.arange(ny)
+    taken = (y % 2 == 0) & (y >= 14) & ((z - y // 2) % 2 == 0)
+    phase = torch.polar(torch.ones(nz, ny, nx), field(nz, ny, nx) / 90)
+    f, times = field(nz, ny, nx), 4e-4 * (y // 2).float()[:, None]
+    how = {"mask": taken.float()[:, :, None], "phase": phase if known else None}
+    maps, images = cplx(COILS, nz, ny, nx), cplx(3, nz, ny, nx, seed=1)
+    if known:
+        images = images.real + 0j
+    out = []
+    for device in ("cpu", "cuda"):
+        there = {k: None if v is None else v.to(device) for k, v in how.items()}
+        A = mr.FieldCorrected(
+            mr.Sense(maps.to(device), **there), f.to(device), times.to(device)
+        )
+        N = A.N
+
+        def solve(b, N=N):
+            return mr.cg(N, b, lam=1e-2, iters=30, tol=0.0)
+
+        if device == "cuda" and _lattice.from_lines(A.H, torch.device(device)) is None:
+            pytest.skip("the kernels of echo trains are not installed")
+        frames = torch.stack([A(x.to(device)) for x in images]).cpu()
+        got = mr.series(solve, frames, prepare=A.H, device=device)
+        assert off(got[0], solve(A.H(frames[0].to(device)))) < 1e-3
+        out.append(got)
+    assert off(out[1], out[0]) < 1e-3
+
+
+def test_an_image_of_known_phase_goes_into_the_kernel_of_a_train(monkeypatch):
+    """On a card its solve has one launch for ``A^H A`` on real numbers, the phase
+    inside; it is not a problem for each place along the readout."""
+    from mrlang import _layout, _places, _real
+
+    nz, ny, nx = 4, 60, 16
+    y = torch.arange(ny)
+    taken = (y % 2 == 0) & (y >= 14) & ((torch.arange(nz)[:, None] - y // 2) % 2 == 0)
+    E = mr.Sense(
+        cplx(COILS, nz, ny, nx),
+        mask=taken.float()[:, :, None],
+        phase=torch.ones(nz, ny, nx) + 0j,
+    )
+    A = mr.FieldCorrected(E, field(nz, ny, nx), 4e-4 * (y // 2).float()[:, None])
+    monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
+    inner, _ = _layout._constrained(A.N)
+    inner.own._normal = (inner.own._as_train(),)  # as where the kernels are installed
+    del inner.__dict__["_apart"]
+    N = A.N
+    got = _real.halved(N, torch.device("cpu"))
+    assert [type(f).__name__ for f in got._factors()].count("Echoes") == 1
+    assert got.ishape == (nz, ny, nx // 2) and len(got._factors()) == 6
+    b = torch.ones(nz, ny, nx) + 0j
+    assert _places.plan(N, [], b, torch.device("cpu"), 10, 4) is None
+    assert _layout.plan(N, [], b, torch.device("cpu"), 10) is None
+
+
+def test_a_field_map_given_once_for_all_slices_is_written_out(monkeypatch):
+    """The kernel of an echo train reads the map without its strides."""
+    nz, ny, nx = 4, 60, 16
+    y = torch.arange(ny)
+    taken = (y % 2 == 0) & (y >= 14) & ((torch.arange(nz)[:, None] - y // 2) % 2 == 0)
+    E = mr.Sense(cplx(COILS, nz, ny, nx), mask=taken.float()[:, :, None])
+    f = field(1, ny, nx).expand(nz, ny, nx)
+    monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
+    train = mr.FieldCorrected(E, f, 4e-4 * (y // 2).float()[:, None]).N.own._as_train()
+    assert train is not None
+    _, _, E, _ = train.normal._factors()
+    assert all(t.is_contiguous() for t in E.given)

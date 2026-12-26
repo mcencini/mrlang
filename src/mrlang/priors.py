@@ -27,7 +27,7 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 from . import _stream
-from ._autograd import LINEAR, plain, recorded
+from ._autograd import LINEAR, Linearized, plain, recorded
 from ._denoiser import Denoiser
 from ._field import Strained
 from ._infimal import Pair
@@ -168,14 +168,36 @@ class Prior:
         together = math.prod(shape[a] for a in axes)
         return float(self.weight) / together**0.5
 
+    def _draws(self) -> bool:
+        """Whether each proximal step moves its blocks or its transform at random."""
+        moves = getattr(self, "randshift", False)
+        return moves and not getattr(self, "overlapping", False)
+
+    def _like(self, change: Callable[[Prior], Prior]) -> Prior:
+        """This prior with ``change`` made to each one in it that draws shifts."""
+        return change(self) if self._draws() else self
+
     def _steady(self) -> Prior:
-        """This prior without random shifts: the map to differentiate where
-        the solution, not one application, is differentiated."""
-        if not getattr(self, "randshift", False):
-            return self
-        other = copy.copy(self)
-        other.randshift = False
-        return other
+        """This prior without random shifts, whose steps are the same every time."""
+
+        def still(p):
+            other = copy.copy(p)
+            other.randshift = False
+            return other
+
+        return self._like(still)
+
+    def _drawing(self) -> Prior:
+        """This prior with random shifts of its own, so that whoever uses it leaves
+        those of this one as they are."""
+
+        def apart(p):
+            other = copy.copy(p)
+            other._generator = torch.Generator()
+            other._generator.set_state(p._generator.get_state())
+            return other
+
+        return self._like(apart)
 
     def _near(self, x: torch.Tensor) -> Prior:
         """This prior near ``x``: with what it takes from its argument, such as a
@@ -964,6 +986,45 @@ class Tangent(Prior):
         return (1 - c) * v + along * p
 
 
+class Slope(Prior):
+    """The same of a prior in ``STEPS``: the transpose of its step's derivative at
+    ``point``, or with ``ahead`` the derivative itself.  Each application draws a shift
+    of its own where the prior does."""
+
+    def __init__(self, prior: Prior, point: torch.Tensor, ahead: bool = False) -> None:
+        self.prior, self.point, self.ahead = prior, point, ahead
+
+    def room(self, shape) -> tuple[int, ...] | None:
+        """The shape of the array that it works in, or None: there is none in C++."""
+        if type(self.prior) is Wavelet:  # where it is taken, and what it is applied to
+            return 2, *self.prior.wavelet(shape).oshape
+        # Of blocks there is the transpose only.
+        if self.ahead and not self.prior._self_adjoint(shape):
+            return None
+        return self.prior._derived(shape, self.point.device)
+
+    def _draws(self) -> bool:
+        return self.prior._draws()
+
+    def moved(self, order):
+        inside = self.prior.moved(order)
+        if inside is None:
+            return None
+        return Slope(inside, self.point.permute(order).contiguous(), self.ahead)
+
+    def prox(self, v, step):
+        def at(p):
+            return self.prior.prox(p, step)
+
+        if not self.ahead:
+            return Linearized(at, self.point).adjoint(v)
+        token = LINEAR.set(True)
+        try:
+            return Linearized(at, self.point).tangent(v)
+        finally:
+            LINEAR.reset(token)
+
+
 class NonNegative(Prior):
     """The real and the imaginary part are each at least zero."""
 
@@ -1019,8 +1080,11 @@ class Successive(Prior):
         self.priors = priors
         self._symmetric = False
 
-    def _steady(self) -> Prior:
-        return Successive(*(p._steady() for p in self.priors))
+    def _draws(self) -> bool:
+        return any(p._draws() for p in self.priors)
+
+    def _like(self, change) -> Prior:
+        return Successive(*(p._like(change) for p in self.priors))
 
     def _near(self, x):
         return Successive(*(p._near(x) for p in self.priors))
@@ -1083,8 +1147,11 @@ class Average(Prior):
     def _self_adjoint(self, shape):
         return all(p._self_adjoint(shape) for p in self.priors)
 
-    def _steady(self) -> Prior:
-        return Average(*(p._steady() for p in self.priors))
+    def _draws(self) -> bool:
+        return any(p._draws() for p in self.priors)
+
+    def _like(self, change) -> Prior:
+        return Average(*(p._like(change) for p in self.priors))
 
     def _near(self, x):
         return Average(*(p._near(x) for p in self.priors))
@@ -1142,8 +1209,11 @@ class Normalized(Prior):
         self._symmetric = False
         self._held: torch.Tensor | None = None
 
-    def _steady(self) -> Prior:
-        return Normalized(self.prior._steady(), self.axes)
+    def _draws(self) -> bool:
+        return self.prior._draws()
+
+    def _like(self, change) -> Prior:
+        return Normalized(self.prior._like(change), self.axes)
 
     def _near(self, x):
         other = Normalized(self.prior, self.axes)
@@ -1188,8 +1258,11 @@ class Parts(Prior):
     def __init__(self, *parts: tuple[int, Prior | None]) -> None:
         self.parts = parts
 
-    def _steady(self) -> Prior:
-        return Parts(*((n, p and p._steady()) for n, p in self.parts))
+    def _draws(self) -> bool:
+        return any(p is not None and p._draws() for _, p in self.parts)
+
+    def _like(self, change) -> Prior:
+        return Parts(*((n, p and p._like(change)) for n, p in self.parts))
 
     def _near(self, x):
         return Parts(*((len(a), p and p._near(a)) for a, p in self._each(x)))
@@ -1329,6 +1402,9 @@ class ImplicitPrior(Prior):
         if not self._varies:
             return self
         return _Counted(self)
+
+    def _like(self, change):
+        return self._steady()
 
     def _steady(self):
         inner = getattr(self.denoiser, "_steady", None)
@@ -1496,17 +1572,24 @@ class SmoothPrior(Prior):
         return self.net.by_planes(flat, *self._given(), energy, gradient, scale=self.scale, device=device)  # fmt: skip # noqa: E501
 
     def _bending(self, x, device):
-        """The second derivative at ``x``, as a function of an image on ``device`` and
-        of the array to which it adds the result; None where the network has no such
-        function of its own."""
+        """The second derivative at ``x``, which takes each image by itself: for the
+        number of one, a function of such an image on ``device`` and of the array to
+        which it adds the result.  None where the network has no such function."""
         if not hasattr(self.net, "bending"):
             return None
         weight, space = plain(self.weight), x.shape[-self.spatial :]
         on = self._on(x) if self.device is not None else device
         flat = x.reshape(-1, *space)
-        bend = self.net.bending(flat, *self._given(), scale=self.scale, device=on)
+        level = None if self.sigma is None else torch.as_tensor(self.sigma).reshape(-1)
 
-        return lambda p, into: bend(p.view(-1, *space), into.view(-1, *space), weight)
+        def of(k: int):
+            given = () if level is None else (level[k % len(level)],)
+            bend = self.net.bending(
+                flat[k : k + 1], *given, scale=self.scale, device=on
+            )
+            return lambda p, into: bend(p.view(1, *space), into.view(1, *space), weight)
+
+        return of
 
     def _along(self, x, direction, device):
         """The inner product of the gradient at ``x`` and ``direction``, recorded for

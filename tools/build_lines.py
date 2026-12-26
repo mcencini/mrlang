@@ -389,7 +389,7 @@ def main() -> None:
             ready = build_modules.READY if unit.parent == lines and not args.dx else []
             alone = [] if part is None else [f"-DMRLANG_PART={part}"]
             run = [nvcc, *flags, *ready, *alone]
-            compiled(run, unit, obj, given=lines.glob("*.*"))
+            compiled(run, unit, obj, given=lines)
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
