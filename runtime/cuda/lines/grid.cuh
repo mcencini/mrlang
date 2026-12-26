@@ -66,6 +66,8 @@ struct Grid {
 /* Of a pass between two others: no image. */
 struct Between {
 
+	static constexpr bool heavy = false;
+
 	MRLANG_DEVICE cplx load(size_t, unsigned, unsigned, unsigned) const { return czero(); }
 	MRLANG_DEVICE double store(size_t, cplx, unsigned, unsigned, unsigned) const { return 0.; }
 };
@@ -119,6 +121,22 @@ MRLANG_DEVICE void grid_trip(const Grid& a, const cplx* table, const cplx* along
 
 	if constexpr (FORWARD) {
 
+		if constexpr (IMAGE && Op::heavy) {
+
+			/* One voxel a thread, as on the way back.  A40, 192^3, 8 coils, maps made
+			 * where they are used: all V in the registers took 2.4 ms longer. */
+			for (unsigned k = tid; k < N * lines; k += nthreads) {
+
+				const unsigned c = k % lines, e = k / lines;
+				cplx v = czero();
+
+				pixel(c / T, c % T, e, [&](size_t g, unsigned z, unsigned y, unsigned x) { v = op.load(g, z, y, x); });
+				tile[(size_t)e * Q + c] = v;
+			}
+
+			MRLANG_SYNC();
+		}
+
 		for (unsigned k = tid; k < N * T; k += nthreads) {
 
 			const unsigned c = k % T, e = k / T;
@@ -133,7 +151,9 @@ MRLANG_DEVICE void grid_trip(const Grid& a, const cplx* table, const cplx* along
 				MRLANG_UNROLL
 				for (unsigned m = 0; m < V; m++) {
 
-					if constexpr (IMAGE)
+					if constexpr (IMAGE && Op::heavy)
+						v[m] = tile[(size_t)e * Q + m * T + c];
+					else if constexpr (IMAGE)
 						pixel(m, c, e, [&](size_t g, unsigned z, unsigned y, unsigned x) { v[m] = op.load(g, z, y, x); });
 					else
 						v[m] = at(m, c, e);

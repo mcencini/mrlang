@@ -923,6 +923,26 @@ def grid_catalog() -> list[mr.LinearOperator]:
     return ops
 
 
+def made_catalog() -> list[mr.LinearOperator]:
+    """Normal products of a volume on the grid, alone and with a temporal basis, between
+    maps that a card's kernel makes where it reads and writes the image
+    (runtime/cuda/lines/half_made.cuh).  Kernels of a card's lines library only."""
+    small, ops = (2, 2, 2), []
+    for lead, weights in (((), r), ((2,), r), ((2,), c)):
+        image = (*lead, *small)
+        C = _coils.Made(mr.CoilKernels(c(2, 3, 3, 3), image))
+        first = len(C.oshape) - 3
+        F = mr.FFT(C.oshape, axes=(first, first + 1, first + 2))
+        if lead:
+            K = mr.Mix(weights(3, *small), C.oshape, axis=1, packed=True)
+        else:
+            K = mr.Diagonal(weights(*small), C.oshape)
+        N = C.H @ F.H @ K @ F @ C
+        S = mr.Diagonal(r(*small), image)  # one over the root sum of squares (nlinv)
+        ops += [N, S @ N @ S]
+    return ops
+
+
 def model_catalog() -> list[mr.LinearOperator]:
     """The linearized signal models: one small matrix per voxel, alone and
     behind the encodings of an image series.  ``J^H E^H E J`` is what a
