@@ -33,7 +33,7 @@ def solve(monkeypatch):
     held, own = [], _native._launch
 
     def launch(name, pool, *rest):
-        if name == "admm":
+        if name == "layer":
             arrays = {t.untyped_storage().data_ptr(): t for t in pool.buffers}
             held.append(sum(t.untyped_storage().nbytes() for t in arrays.values()))
         return own(name, pool, *rest)

@@ -58,9 +58,9 @@ template <int D, bool Pairs = false> struct Near {
   MRLANG_HD cx step(const cx *x, int64_t i, int k) const { return scale[k] * raw(x, i, k); }
 };
 
-/// Whether a pass can read pairs: it says so by `Paired`.
+/// Whether a pass reads pairs: it says so by `Paired`.
 template <class P, class = void> struct TakesPairs : std::false_type {};
-template <class P> struct TakesPairs<P, std::void_t<decltype(P::Paired)>> : std::true_type {};
+template <class P> struct TakesPairs<P, std::enable_if_t<P::Paired>> : std::true_type {};
 
 /// The largest eigenvalue that the direction L of a field can have in 1 + E^H E.
 inline double steepest(const Grid &grid, int L) {
@@ -148,81 +148,52 @@ template <int D> struct NearCurve {
   }
 };
 
-/// z = (1 - c) w, the shrinkage of a split's w = z + u.  The direction k of w
-/// starts at k n, and its c at k each.  W: how w is held, see halves.h.
-template <class W> struct Shorter {
-  using Array = W;
-  using Factor = real;
-  W w;
-  const real *c;
-  int64_t n, each;
-  MRLANG_HD cx operator()(int64_t i, int k) const { return (1 - c[i + k * each]) * w[i + k * n]; }
-};
-
-/// a and b number by number: what a pair is shrunk by, one factor each.
+/// a and b number by number: what a pair of real numbers is shrunk by, one factor each.
 MRLANG_HD cx each_by(cx a, cx b) { return {a.x * b.x, a.y * b.y}; }
-MRLANG_HD cx shorter(real c, cx w) { return (1 - c) * w; }
-MRLANG_HD cx shorter(cx c, cx w) { return each_by({1 - c.x, 1 - c.y}, w); }
+MRLANG_HD cx each_by(real a, cx b) { return a * b; }
+MRLANG_HD real less(real a, real b, real c) { return a - b * c; }
+MRLANG_HD cx less(real a, real b, cx c) { return {a - b * c.x, a - b * c.y}; }
 
-/// `Shorter` for entries that are pairs of real numbers, each with its c.
-template <class W> struct ShorterPairs {
+/// a z + b w for the shrinkage z = (1 - c) w, what an operation of a layer's list reads
+/// of both (runtime/layers.h).  The direction k of w starts at k n, and its c at k each.
+/// W: how w is held, see halves.h.  C: cx where an entry is a pair of real numbers, each
+/// with its c.
+template <class W, class C = real> struct Shared {
+  static constexpr bool Paired = std::is_same_v<C, cx>;
   using Array = W;
-  using Factor = cx;
   W w;
-  const cx *c;
+  const C *c;
   int64_t n, each;
+  real both, of_z; // a + b and a
   MRLANG_HD cx operator()(int64_t i, int k) const {
-    return shorter(c[i + k * each], w[i + k * n]);
+    return each_by(less(both, of_z, c[i + k * each]), w[i + k * n]);
   }
 };
 
-/// z = m w + e p, the derivative of a shrinkage at p, applied to w: see
+/// The same for the derivative z = m w + e p of a shrinkage at p, applied to w: see
 /// `tangent` of the backends.
 template <class W> struct Leaning {
+  static constexpr bool Paired = false;
   using Array = W;
-  using Factor = cx; // m and e
   W w;
-  const cx *c;
+  const cx *c; // m and e
   int64_t n, each;
+  real both, less;
   const cx *p;
   MRLANG_HD cx operator()(int64_t i, int k) const {
     const cx f = c[i + k * each];
-    return f.x * w[i + k * n] + f.y * p[i + k * n];
+    return (both - less * (1 - f.x)) * w[i + k * n] + (less * f.y) * p[i + k * n];
   }
 };
 
-/// z - u, that is 2 z - w, of a split at entry i of direction k
-template <class Z> MRLANG_HD cx apart(const Z &z, int64_t i, int k) {
-  return real(2) * z(i, k) - z.w[i + k * z.n];
-}
-
-/// a z + b w for the shrinkage z of w: what an operation of a layer's list reads of
-/// both (runtime/layers.h).  With `apart` the same.
-template <class W> struct Shared {
-  using Array = W;
-  W w;
-  const real *c;
-  int64_t n, each;
-  real both, less; // a + b and a
-  MRLANG_HD cx operator()(int64_t i, int k) const {
-    return (both - less * c[i + k * each]) * w[i + k * n];
-  }
-};
-template <class W> MRLANG_HD cx apart(const Shared<W> &z, int64_t i, int k) { return z(i, k); }
-
-/// out = b + f G^H (z - u), or with a field v (below) f G^H (z - u - v); b is zero
-/// without `Based`
-template <int D, class Z, bool Field, bool Based = true> struct Diverge {
+/// out = G^H z, or with a field v (below) G^H (z - v)
+template <int D, class Z, bool Field> struct Diverge {
   static constexpr int Rank = D, Out = 0;
-  static constexpr bool Paired = true;
+  static constexpr bool Paired = !Field;
   Z z;
-  const cx *b, *v;
+  const cx *v;
   cx *out;
-  real f;
-  MRLANG_HD cx at(int64_t i, int k) const {
-    const cx a = apart(z, i, k);
-    return Field ? a - v[i + k * z.n] : a;
-  }
+  MRLANG_HD cx at(int64_t i, int k) const { return Field ? z(i, k) - v[i + k * z.n] : z(i, k); }
   struct Direction {
     const Diverge &pass;
     int k;
@@ -234,25 +205,7 @@ template <int D, class Z, bool Field, bool Based = true> struct Diverge {
     MRLANG_UNROLL
     for (int k = 0; k < D; ++k)
       sum = sum + near.scale[k] * (near.before(Direction{*this, k}, i, k) - at(i, k));
-    out[i] = Based ? b[i] + f * sum : f * sum;
-  }
-};
-
-/// w += a (G x - z): the dual added to the relaxed G x.
-template <int D, class Z> struct Advance {
-  static constexpr int Rank = D, Out = 0;
-  static constexpr bool Paired = true;
-  const cx *x;
-  Z z;
-  typename Z::Array w;
-  real a;
-  template <class S, bool Pairs>
-  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
-    MRLANG_UNROLL
-    for (int k = 0; k < D; ++k) {
-      const int64_t j = i + k * z.n;
-      w.put(j, w[j] + a * (near.step(x, i, k) - z(i, k)));
-    }
+    out[i] = sum;
   }
 };
 
@@ -277,8 +230,8 @@ MRLANG_HD constexpr int pair_at(int D, int k, int l) {
 constexpr real HALF_ROOT = real(0.70710678118654752440);
 
 /// (E v) at entry i of (k, l)
-template <int D>
-MRLANG_HD cx strain(const cx *v, int64_t n, int64_t i, const Near<D> &near, int k, int l) {
+template <int D, bool Pairs>
+MRLANG_HD cx strain(const cx *v, int64_t n, int64_t i, const Near<D, Pairs> &near, int k, int l) {
   const cx *a = v + k * n, *b = v + l * n;
   if (k == l)
     return near.step(b, i, k);
@@ -297,7 +250,7 @@ template <int D, int L, class Z> struct Slope {
     const int64_t n = z1.n;
     const cx *a = v + L * n;
     const cx here = a[i];
-    cx sum = apart(z1, i, L) - near.step(x, i, L) - here;
+    cx sum = z1(i, L) - near.step(x, i, L) - here;
     MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
       const int at = pair_at(D, k, L);
@@ -305,7 +258,7 @@ template <int D, int L, class Z> struct Slope {
       const real s = near.scale[k], half = k == L ? real(1) : real(0.5);
       const real one = (k == L ? real(1) : HALF_ROOT) * s, two = half * s * s;
       const cx second = real(2) * here - (a[i + near.ahead[k]] + a[j]);
-      const cx part = apart(z2, j, at) - apart(z2, i, at);
+      const cx part = z2(j, at) - z2(i, at);
       sum = sum + (one * part - two * second);
       if (k == L)
         continue;
@@ -314,31 +267,6 @@ template <int D, int L, class Z> struct Slope {
       sum = sum - both * (near.raw(b, j, L) - near.raw(b, i, L));
     }
     q[i] = sum;
-  }
-};
-
-/// w += a (G x + v - z1) and a (E v - z2)
-template <int D, class Z> struct AdvanceField {
-  static constexpr int Rank = D, Out = 0;
-  Z z1, z2;
-  const cx *x, *v;
-  typename Z::Array w;
-  real a;
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
-    const int64_t n = z1.n;
-    MRLANG_UNROLL
-    for (int k = 0; k < D; ++k) {
-      const int64_t j = i + k * n;
-      w.put(j, w[j] + a * (near.step(x, i, k) + v[j] - z1(i, k)));
-    }
-    MRLANG_UNROLL
-    for (int k = 0; k < D; ++k)
-      MRLANG_UNROLL
-    for (int l = k; l < D; ++l) {
-      const int at = pair_at(D, k, l);
-      const int64_t j = i + (D + at) * n;
-      w.put(j, w[j] + a * (strain(v, n, i, near, k, l) - z2(i, at)));
-    }
   }
 };
 
@@ -369,12 +297,14 @@ template <class Z> struct Together {
 /// directions of G x.
 template <int D, bool X, bool V, class More, class W, bool Second = true> struct Lift {
   static constexpr int Rank = D, Out = 0;
+  static constexpr bool Paired = !Second;
   const cx *x, *v;
   real a, b;
   More more;
   W out;
   int64_t n;
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
     MRLANG_UNROLL
     for (int k = 0; k < D; ++k) {
       cx s = {0, 0};
@@ -400,14 +330,17 @@ template <int D, bool X, bool V, class More, class W, bool Second = true> struct
 /// The transposes: out = G^H w, or a field w + E^H w
 template <int D, bool Field> struct Drop {
   static constexpr int Rank = D, Out = 0;
+  static constexpr bool Paired = !Field;
   const cx *w;
   cx *out;
   int64_t n;
-  MRLANG_HD cx back(int64_t i, const Near<D> &near, int at, int k) const {
+  template <bool Pairs>
+  MRLANG_HD cx back(int64_t i, const Near<D, Pairs> &near, int at, int k) const {
     const cx *a = w + at * n;
-    return near.scale[k] * (a[i + near.behind[k]] - a[i]);
+    return near.scale[k] * (near.before(a, i, k) - a[i]);
   }
-  template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
+  template <class S, bool Pairs>
+  MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
     if constexpr (Field) {
       MRLANG_UNROLL
       for (int l = 0; l < D; ++l) {
@@ -435,12 +368,12 @@ template <int D, class Z> struct PullField {
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     MRLANG_UNROLL
     for (int l = 0; l < D; ++l) {
-      cx s = apart(z1, i, l);
+      cx s = z1(i, l);
       MRLANG_UNROLL
       for (int k = 0; k < D; ++k) {
         const int at = pair_at(D, k, l);
         s = s + (k == l ? real(1) : HALF_ROOT) * near.scale[k] *
-                    (apart(z2, i + near.behind[k], at) - apart(z2, i, at));
+                    (z2(i + near.behind[k], at) - z2(i, at));
       }
       out[i + l * z1.n] = s;
     }
@@ -465,47 +398,6 @@ template <int D, int L, bool Back> struct Sweep {
     }
     p[i + L * n] = step * s;
   }
-};
-
-/// out = of_g g + of_z z + of_w w for a split's w = z + u, where z, its proximal
-/// step, is (1 - c) w.  g may be null; out may be w or g.
-template <class W, class O> struct Blend {
-  W w;
-  const cx *g;
-  O out;
-  real of_g, of_z, of_w;
-  MRLANG_HD void put(int64_t i, cx z) const {
-    const cx a = of_z * z + of_w * w[i];
-    out.put(i, g ? of_g * g[i] + a : a);
-  }
-};
-
-/// The proximal steps that take each entry alone: a factor, or the parts kept
-/// at zero or above.
-template <bool Clamped, class W, class O> struct Blended {
-  static constexpr int In = 0, Out = 0;
-  Blend<W, O> b;
-  real f;
-  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
-    const cx a = b.w[i];
-    b.put(i, Clamped ? cx{a.x < 0 ? real(0) : a.x, a.y < 0 ? real(0) : a.y} : f * a);
-  }
-};
-
-/// What a shrinkage does with an entry and its c (`shrunk` of a backend).
-template <class W, class O> struct Shrunk {
-  Blend<W, O> b;
-  /// c: one, or with pairs one for each of the two numbers
-  template <class C> MRLANG_HD void operator()(int64_t i, C c) const {
-    b.put(i, shorter(c, b.w[i]));
-  }
-};
-
-/// Likewise with the m and e of the derivative of one at p (`leaning`).
-template <class W, class O> struct Leaned {
-  Blend<W, O> b;
-  const cx *p;
-  MRLANG_HD void operator()(int64_t i, cx f) const { b.put(i, f.x * b.w[i] + f.y * p[i]); }
 };
 
 /// Keeps the factors, once for all the directions that share them: then n is
@@ -591,23 +483,13 @@ template <class Backend> struct Differences {
     });
   }
   /// `field`: v of a total generalized variation, or null
-  template <class Z> void diverge(Z z, void *b, void *field, double f, void *out) const {
-    ranked([&](auto d) {
-      constexpr int D = d;
-      if (field)
-        v.near(Diverge<D, Z, true>{z, c(b), c(field), c(out), real(f)}, grid, n, -1);
-      else
-        v.near(Diverge<D, Z, false>{z, c(b), nullptr, c(out), real(f)}, grid, n, -1);
-    });
-  }
-  /// The same with nothing beside it.
   template <class Z> void diverge(Z z, void *field, void *out) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      if (field)
-        v.near(Diverge<D, Z, true, false>{z, nullptr, c(field), c(out), 1}, grid, n, -1);
-      else
-        v.near(Diverge<D, Z, false, false>{z, nullptr, nullptr, c(out), 1}, grid, n, -1);
+      if constexpr (!Z::Paired)
+        if (field)
+          return v.near(Diverge<D, Z, true>{z, c(field), c(out)}, grid, n, -1);
+      v.near(Diverge<D, Z, false>{z, nullptr, c(out)}, grid, n, -1);
     });
   }
   /// Every direction of the field once, from the last with `back`; q is free.
@@ -643,7 +525,13 @@ template <class Backend> struct Differences {
             bool gradient) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      lift<D>(x, field, a, b, Together<Z>{z1, z2}, out, gradient);
+      const Together<Z> both{z1, z2};
+      if constexpr (Z::Paired)
+        v.near(Lift<D, true, false, Together<Z>, typename Z::Array, false>{c(x), nullptr, real(a),
+                                                                           0, both, out, n},
+               grid, n, -1);
+      else
+        lift<D>(x, field, a, b, both, out, gradient);
     });
   }
   template <int D, class More, class W>
@@ -690,19 +578,6 @@ template <class Backend> struct Differences {
         else
           v.near(Sweep<D, L, false>{c(p), n, step}, grid, n, -1);
       });
-    });
-  }
-  template <class Z>
-  void advance(void *x, Z z1, Z z2, void *field, typename Z::Array w, double a) const {
-    ranked([&](auto d) {
-      constexpr int D = d;
-      v.near(AdvanceField<D, Z>{z1, z2, c(x), c(field), w, real(a)}, grid, n, -1);
-    });
-  }
-  template <class Z> void advance(void *x, Z z, typename Z::Array w, double a) const {
-    ranked([&](auto d) {
-      constexpr int D = d;
-      v.near(Advance<D, Z>{c(x), z, w, real(a)}, grid, n, -1);
     });
   }
 };

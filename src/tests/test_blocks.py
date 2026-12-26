@@ -254,7 +254,7 @@ class Halved(torch.autograd.Function):
 @pytest.mark.parametrize("training", [True, False])
 def test_no_image_of_the_last_iteration_stays_beside_a_network(training, monkeypatch):
     """What is left of ADMM's equation has no gradient, and its array is free too."""
-    monkeypatch.setattr(_tape, "LENT", 0)
+    monkeypatch.setattr(_native, "LENT", 0)
     normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
     run = _smooth._descend
 

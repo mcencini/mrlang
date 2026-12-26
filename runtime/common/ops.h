@@ -36,9 +36,13 @@ struct Grid {
 /// of them.  Strides are in complex entries.
 struct Layout {
   int64_t kept[2], kept_stride[2], joint[2], joint_stride[2];
+  int64_t pairs; // whether an entry is two real numbers, each shrunk with its own magnitude
 };
 
 constexpr int TERMS = 4;
+/// The residual of a linear solve goes from turn to turn, and rounding adds up in it: so
+/// often one is formed.
+constexpr int64_t REFRESH = 10;
 
 enum OpKind : int32_t {
   RUN = 0,     // out = A in
@@ -61,6 +65,22 @@ enum OpKind : int32_t {
   CURVE = 15,   // out = c_0 G^H G in_0
   STEP = 16,    // out = the proximal step `prox` with the length t, applied to out
   BACK = 17,    // out = the transpose of its derivative at in_0, applied to out
+  LEAP = 18,    // two results of x, u, g, b = in and w = x - c_2 (g - b):
+                // out = t w + u + c_0 x;  dual = c_3 w + c_1 out
+  SQUARE = 19,  // |sum_i c_i in_i|^2
+};
+
+/// `Op::when`: in every turn, or in those whose number is a multiple of it, but for a
+/// first one from zero.
+enum When : int32_t {
+  ALWAYS = 0,
+  AHEAD = -1, // before the first turn, where that does not start from zero
+  LATER = -2, // not in the last turn
+  ONCE = -3,  // in the first turn
+  AFTER = -4, // in every turn but a first one from zero
+  ANEW = -5,  // in every `REFRESH`-th turn but the first, whose solve forms its residual
+  KNOWN = -6, // in the others: it goes on from that of the last solve
+  MOVED = -7, // in those with another rho than the last
 };
 
 struct Op {
@@ -83,7 +103,12 @@ struct Op {
   const Layout *second;
   int64_t split;
   double ratio;
-  int32_t part; // RUN: 1 if the next operation, a sum, alone reads the result
+  // Or null.  SHRINK is the derivative of a shrinkage at this array, applied to the sum;
+  // of the second part, at the other.  FACTORS and who reads them alike.
+  const void *point, *beyond;
+  // RUN: how far behind it the operation is, a sum or LEAP, that alone needs the
+  // result, or 0.  Between them there are only SQUAREs.
+  int32_t part;
   // LIFT, SETTLE, DIVERGE: the array of FACTORS, and those of the directions are
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
@@ -92,6 +117,15 @@ struct Op {
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1
                         // STEP by a function of the caller's: in[0], or -1, is near its result
+  int32_t when;         // see `When`
+  // STEP and BACK: `dual` lies over the memory of so many places from `over` on.
+  int32_t over, lies;
+};
+
+/// An array that begins as zero.
+struct Cleared {
+  int32_t buffer;
+  int64_t size;
 };
 
 /// An array of a turn, and the same one of the turn before.
@@ -122,6 +156,7 @@ struct Layer {
   void **buffers;
   int64_t count;
   double tol; // of the linear solves, as are:
+  double drop;
   int64_t iters, check;
   // The list again and again, `turns` times: `next` puts what a turn returns where
   // the following one reads it, and sets that one's coefficients.  It ends when the
@@ -137,6 +172,28 @@ struct Layer {
   // Or null: then it is the arrays `moved` of the last turns that are mixed.
   Mixing *mixing;
   Called called; // or null: every step is C++
+  // Of a solver, or null: before it runs, `begin` says so, with the tolerance `still`,
+  // for `count` steps of this length and threshold or, for 0, those it was made with.
+  // It has the image in buffer 0, from its start on, unless not `started`: from zero.
+  void (*begin)(void *context, int64_t count, double step, double shrink, double tol);
+  int32_t started;
+  int32_t start; // what its product reads, or -1:
+                 // it makes its own zeros
+  int32_t given; // b
+  // Before the first turn there is one without its solves, for the image as it is: with a
+  // relaxation of one that makes the rest of the state from the image.
+  int32_t ahead;
+  int32_t shifts; // this turn has another rho than the last
+  int32_t forms;  // the first turn's solve forms its residual
+  int32_t apart;  // the image is in host memory, see `cg`
+  // An array of the passes lies over q or p, see `Compiled::below`; 2: which are there for
+  // others before the solve
+  int32_t shares;
+  const Cleared *cleared;                                   // the rest of its state, zero
+  int64_t cleared_count;                                    // before the first turn
+  int32_t shown;                                            // the image that a turn makes
+  int (*watch)(void *caller, int64_t turn, int32_t buffer); // or null
+  void *caller;
 };
 
 } // namespace mrlang_solvers

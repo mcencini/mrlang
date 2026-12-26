@@ -1,0 +1,246 @@
+"""The solvers as lists of operations (runtime/common/list.h), as the steps of
+unrolled networks are.
+
+A list says what one iteration does.  C++ finds its passes and the place of every
+array, runs it again and again (runtime/layers.h), and has the scalars of each turn
+from runtime/common/schedule.h.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+
+import torch
+
+from . import _call, _native
+from ._native import Pool, ProxStep, _Program
+
+RUN, SUM, SOLVE, STEP, LEAP = 0, 1, 7, 16, 18
+AHEAD, LATER, ONCE, AFTER = -1, -2, -3, -4  # ``When`` in runtime/common/ops.h
+#: The arrays of proximal gradient steps: the image, the rest of the state, b, what the
+#: product makes and, in the same memory, what the prior works in.
+X, Z, B, G, ROOM = range(5)
+
+
+def _entry(function) -> int:
+    """Where a callback begins.  (``ctypes.cast`` would leave a cycle, and with it the
+    arrays that the callback refers to.)"""
+    return ctypes.c_void_p.from_buffer(function).value
+
+
+class Loop:
+    """A list that is a solver, on the arrays of ``pool``: its places are the first
+    of them."""
+
+    def __init__(
+        self,
+        pool: Pool,
+        made,
+        program: _Program,
+        prox: ProxStep | None = None,
+        system: _native.System | None = None,
+    ) -> None:
+        self.pool, self.list, self.prox, self.system = pool, made, prox, system
+        self._program = ctypes.pointer(program)
+        self._called = None
+        self.bind()
+        if prox is not None and not prox.native:
+            self._call({i: places for i, places in made.unused()})
+
+    @property
+    def normal(self):
+        """The operator: another part of the problem may have one of its own."""
+        return self._program
+
+    @normal.setter
+    def normal(self, program) -> None:
+        self._program = program
+        self.bind()
+
+    def bind(self) -> None:
+        """For the arrays as they are now."""
+        program, system = self._program.contents, self.system
+        program.buffers = self.pool.pointers()
+        address, steps = ctypes.addressof(program), len(self.list.steps())
+        if system is not None:
+            system.normal = self._program
+        self.address = self.list.bind(
+            (address,) * len(self.list.programs()),
+            None if system is None else ctypes.addressof(system),
+            ctypes.addressof(program.buffers.contents),
+            (ctypes.addressof(self.prox.struct()),) * steps if steps else (),
+        )
+
+    def _call(self, unused: dict) -> None:
+        """The prior is called back, and has memory that nobody needs meanwhile."""
+        pool, prior = self.pool, self.prox.prior
+
+        def step(_turn: int, op: int, _near: int, z: int, t: float) -> int:
+            def call() -> None:
+                with pool.lent(unused[op][0]):
+                    _native.called(prior, pool.at(z), t)
+
+            return pool.guard(call)
+
+        self._called = _native.CALLED(step)
+        self.list.calls(_entry(self._called))
+
+    def watch(self, monitor) -> None:
+        pool = self.pool
+
+        def shown(_context, i: int, buffer: int) -> int:
+            return pool.guard(lambda: monitor(i, pool.at(buffer)))
+
+        self._watch = _native.WATCH(shown)
+        self.list.watch(_entry(self._watch))
+
+
+def launched(_name: str, pool: Pool, loop: Loop) -> int:
+    _native._launch("layer", pool, ctypes.c_void_p(loop.address))
+    return loop.list.done()
+
+
+def cg(
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    device=None,
+    apart=0,
+    launch=launched,
+    noise=0.0,
+) -> torch.Tensor:
+    """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
+    into q, which nobody reads between two products.
+
+    ``apart`` of them, x and then r, are kept in page-locked host memory,
+    which the passes of a card read and write where it is.  An operator never
+    sees these two: x is touched once an iteration and r three times, always
+    front to back.  bartorch has all four on one side (``CG(device=)``,
+    src/bartorch/optim/_linear.py; mri2qmap-bartorch's ``--cg host``)."""
+    device, started = b.device if device is None else device, x0 is not None
+    x, r, p, q = (_native._room(b, device, apart=i < apart) for i in range(4))
+    r.copy_(b.detach())
+    x = x.copy_(x0) if started else x
+    pool = Pool([x, r, p, q], device)
+    program = _native._program(normal, pool)
+    system = _native.System(None, None, 0, 0.0, lam, -1, -1)
+    system.noise = noise
+    if precond is not None:
+        precond.set(0.0, lam)
+        inverse = _native.Program(precond.op, pool)
+        system.z = _native.CG_Q
+        system.inverse = ctypes.pointer(inverse.struct())
+
+    shape = tuple(b.shape)
+    step = _call.extension().Step()
+    given = [(1.0, -1, step.array(shape)) for _ in range(1 + started)]
+    step.system(0, 1, (), 0.0, 0.0, iters, False)
+    made = step.add(SOLVE, (given[-1],), 0, (1.0, 0), 0, shape, False)
+    if started:
+        step.start(given[0][-1])
+    inputs = step.finish((made,), (), -1)
+    run = step.forward(None, (True,) * len(inputs))  # b and x0 are r and x already
+    run.linear_solve(lam, max(check, 1), started, bool(apart))
+    loop = Loop(pool, run, program.struct(), system=system)
+    run.begin(tol)
+    try:
+        launch("cg", pool, loop)
+    finally:
+        if apart:
+            _native._settle(device)
+    return x
+
+
+def gradient_steps(
+    pool: Pool,
+    program: _Program,
+    prox: ProxStep,
+    room,
+    steps,
+    check,
+    started,
+    pqr,
+    restart,
+) -> Loop:
+    """FISTA, or POGM with "optimized" as ``pqr``, on the arrays of ``pool``.  An
+    iteration takes the momentum first, whose weights the last one has settled.
+    ``room``: whether the prior has an array to work in."""
+    shape = tuple(pool.buffers[X].shape)
+    step = _call.extension().Step()
+    x, z, b = (step.array(shape) for _ in range(3))
+    length, shrink, first = range(3)  # the scalars
+    step.proximal(0, tuple(pool.buffers[ROOM].shape) if room else (), ())
+
+    def add(kind, terms, what=-1, t=(1.0, -1), dual=False) -> int:
+        return step.add(kind, terms, what, t, 0, shape, dual)
+
+    if started:
+        add(STEP, ((1.0, -1, x),), 0, (1.0, first))
+        step.when(AHEAD, x)
+    leaps = pqr == "optimized"
+    at = x
+    if not leaps:
+        at = add(SUM, ((1.0, 3, x), (1.0, 4, z)))
+        step.when(AFTER, -1)
+    g = add(RUN, ((1.0, -1, at),), 1)
+    if check:
+        step.square(((1.0, -1, g), (-1.0, -1, b)), 0, check)
+        step.square(((1.0, -1, b),), 1, ONCE)
+    if leaps:
+        terms = (1.0, 4, x), (1.0, 6, z), (1.0, length, g), (1.0, 5, b)
+        w = add(LEAP, terms, t=(1.0, 3), dual=True)
+        made = add(STEP, ((1.0, -1, w),), 0, (1.0, shrink)), w + 1
+    else:
+        w = add(SUM, ((1.0, -1, at), (-1.0, length, g), (1.0, length, b)))
+        made = add(STEP, ((1.0, -1, w),), 0, (1.0, shrink)), x
+        if restart:
+            step.square(((1.0, -1, made[0]), (-1.0, -1, x)), 2, LATER)
+    step.finish(made, (), -1)
+    run = step.repeated((x, z), False, (), False, False)
+    lengths, shrinks = (tuple(float(s[k]) for s in steps) for k in (0, 1))
+    momentum = () if leaps else tuple(map(float, pqr))
+    how = max(check, 1), started, momentum, restart
+    run.gradient_steps(lengths, shrinks, *how)
+    pool.moves = 2
+    return Loop(pool, run, program, prox)
+
+
+def fista(
+    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=launched, restart=0
+) -> tuple[torch.Tensor, int]:
+    """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or, in turn,
+    what the prior works in.  A prior that is called back has that block's memory
+    meanwhile.  With "optimized" as ``pqr`` it is POGM.  ``restart``: see
+    ``_solvers._fista``."""
+    started = x0 is not None
+    if not steps:
+        return _native._start(b, x0), 0
+    x = torch.empty(b.shape, dtype=b.dtype, device=b.device)
+    x = x.copy_(x0) if started else x
+    b = b.contiguous()
+    pool = Pool([x, torch.empty_like(x), b, x])
+    room = shares(prior, pool, x)
+    program = _native._program(normal, pool)
+    g = ProxStep(prior, b.shape, pool, len(steps) + 1, not started, room)
+    how = max(check, 1) if tol > 0 else 0, started, pqr, restart
+    loop = gradient_steps(pool, program.struct(), g, room >= 0, steps, *how)
+    if monitor:
+        loop.watch(monitor)
+    loop.list.begin(tol)
+    done = launch("fista", pool, loop)
+    return pool.at(X), done
+
+
+def shares(prior, pool: Pool, like: torch.Tensor) -> int:
+    """Gives ``pool`` the array of the gradient, whose memory a prior has in turn: the
+    number of what that works in, or -1."""
+    whole = _native.coefficients(prior, like.shape)
+    shared = like.new_empty(max(like.numel(), math.prod(whole or (0,))))
+    pool.buffers[G] = shared[: like.numel()].view(like.shape)
+    return pool.add(shared[: math.prod(whole)].view(whole)) if whole else -1

@@ -27,6 +27,7 @@ import dataclasses
 import math
 import threading
 import time
+import types
 import weakref
 from collections.abc import Sequence
 
@@ -49,6 +50,7 @@ from ._solvers import _penalised
 
 RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
 LIFT, DROP, SWEEP, NORM = range(8, 12)
+MOVED = -7  # of ``When`` in runtime/common/ops.h
 STEP = 16
 PROX = -1  # a proximal step that PyTorch runs: in a ``Listing`` only
 IMAGE, FIELD = 1, 2  # what a LIFT starts from
@@ -56,7 +58,6 @@ SMALL = 1 << 21  # entries of an image whose plans its operator keeps
 PLANS = 64  # of one operator, or one run
 ALONE: dict = {}  # the plans of lists without an operator, which hold no arrays
 NORMAL = "normal"  # the mark of ``A^H A``: another handle on it is the same
-LENT = 1 << 20  # bytes of an array whose memory a prior may have while it runs
 ONE = (1.0, -1)  # a coefficient: a number, times a scalar by its number or -1
 
 
@@ -76,9 +77,34 @@ class Halves:
         return bytes(self.first) + bytes(self.second) + rest
 
 
-def compiled(prior, shape) -> tuple[int, object] | None:
+class Slanted:
+    """The derivative of a shrinkage at a point, or of one in two parts (``Halves``),
+    as a shrinkage: ``priors.Tangent``."""
+
+    def __init__(self, parts: Sequence, shapes: Sequence) -> None:
+        layouts = [
+            _native.layout(s, p.joint_axes) for p, s in zip(parts, shapes, strict=True)
+        ]
+        self.first, self.second = (*layouts, None)[:2]
+        self.points = [p.point for p in parts]
+        self.known = None not in layouts and all(
+            tuple(p.shape) == tuple(s) and p.is_contiguous()
+            for p, s in zip(self.points, shapes, strict=True)
+        )
+        self.split = math.prod(shapes[0]) if len(parts) > 1 else 0
+        #: A weight of zero has no ratio to it.
+        self.weight = max(parts[0].weight, 1e-30)
+        self.ratio = parts[-1].weight / self.weight
+
+    def __bytes__(self) -> bytes:
+        places = [(p.data_ptr(), self.ratio) for p in self.points]
+        layouts = [bytes(x) for x in (self.first, self.second) if x is not None]
+        return b"".join(layouts) + repr(places).encode()
+
+
+def compiled(prior, shape, pairs: bool = False) -> tuple[int, object] | None:
     """The kind of a prior's proximal step in C++ and the layout of its
-    magnitudes; None where PyTorch runs it."""
+    magnitudes; None where PyTorch runs it.  ``pairs``: see ``Native.pairs``."""
     from . import priors as P
 
     kind = type(prior)
@@ -88,7 +114,7 @@ def compiled(prior, shape) -> tuple[int, object] | None:
         return CLAMP, None
     if kind in (P.L1, P.TotalVariation):
         joint = prior.joint_axes if kind is P.L1 else prior._joint(len(shape))
-        layout = _native.layout(shape, joint)
+        layout = _native.layout(shape, joint, pairs)
         return None if layout is None else (SHRINK, layout)
     if kind is P.TotalGeneralizedVariation:
         each = _native.pieces(prior, shape)
@@ -97,6 +123,14 @@ def compiled(prior, shape) -> tuple[int, object] | None:
             return None
         a, b = prior.alpha
         return SHRINK, Halves(*layouts, each[1][0], b / a)
+    if kind in (P.Tangent, P.Parts):
+        each = _native.pieces(prior, shape) or [(0, shape, prior)]
+        priors = [p for *_, p in each]
+        whole = sum(math.prod(part) for _, part, _ in each) == math.prod(shape)
+        if len(each) > 2 or not whole or any(type(p) is not P.Tangent for p in priors):
+            return None
+        found = Slanted(priors, [part for _, part, _ in each])
+        return (SHRINK, found) if found.known else None
     return None
 
 
@@ -157,8 +191,12 @@ def _alone(prior) -> bool:
 
 def _facts(prior, shape) -> tuple | None:
     """What tells such a step from others, or None: it is none."""
+    from . import priors as P
+
     if _alone(prior):
         return (id(prior), prior.randshift)
+    if type(prior) is P.Slope:
+        return (id(prior),)
     if (flat := _native.pieces(prior, shape)) is None:
         return None
     return _each_of(p for _, _, p in flat)
@@ -215,11 +253,45 @@ def alone(t: torch.Tensor) -> bool:
     return _counts(t) == _ALONE
 
 
+class Moving(float):
+    """A number that is another one in another turn of the same list: a zero or a one
+    is none to the list."""
+
+    def _with(name):  # noqa: N805
+        def run(self, *others):
+            return Moving(getattr(float, name)(self, *others))
+
+        return run
+
+    __add__, __radd__ = _with("__add__"), _with("__radd__")
+    __sub__, __rsub__ = _with("__sub__"), _with("__rsub__")
+    __mul__, __rmul__ = _with("__mul__"), _with("__rmul__")
+    __truediv__, __rtruediv__ = _with("__truediv__"), _with("__rtruediv__")
+    __neg__ = _with("__neg__")
+    del _with
+
+
+def fixed(c) -> bool:
+    """Whether a coefficient is the same number in every turn."""
+    return isinstance(c, float) and not isinstance(c, Moving)
+
+
 class LinearSolve:
     """The linear system of a step, ``normal + rho sum_j G_j^H G_j``, and how
-    it is solved: ``iters`` conjugate gradient steps, or fewer to ``tol``."""
+    it is solved: ``iters`` conjugate gradient steps, or fewer to ``tol``, or to
+    ``drop`` times the residual that they begin with.  ``few``: a
+    ``_places.Places`` for a few places of the image at a time, False for all at
+    once, or None: whatever suits the operator."""
 
-    def __init__(self, G, iters: int = 10, tol: float = 1e-5, precond=None) -> None:
+    def __init__(
+        self,
+        G,
+        iters: int = 10,
+        tol: float = 1e-5,
+        precond=None,
+        drop: float = 0.0,
+        few=None,
+    ) -> None:
         self.given = tuple(G)
         #: Those of the priors, of an infimal convolution both; G has what the
         #: image sees: of one with a field, or of the two of a ``Pair``.
@@ -231,6 +303,7 @@ class LinearSolve:
         }
         self.G = tuple(g.gradient if type(g) is Strained else g for g in G)
         self.iters, self.tol, self.precond = iters, tol, precond
+        self.drop, self.few = drop, few
         self.terms = [g.N for g in self.G if g is not None]
         self.identities = sum(g is None for g in self.G)
         some = [g for g in self.G if g is not None]
@@ -239,7 +312,7 @@ class LinearSolve:
     def key(self) -> tuple:
         """The same for systems that are, as long as their operators live."""
         parts = tuple(map(id, (*self.given, self.precond)))
-        return parts, self.iters, self.tol
+        return parts, self.iters, self.tol, self.drop, id(self.few)
 
     def __repr__(self) -> str:
         return f"LinearSolve(iters={self.iters}, tol={self.tol:g})"
@@ -287,6 +360,10 @@ class Plain:
     def apply(self, op, v):
         """``op(v)`` for a linear operator."""
         return op(v)
+
+    def pull(self, op, v):
+        """``op.H(op(v))``, for a change of rho."""
+        return op.N(v)
 
     def lift(self, op: Strained, x=None, field=None):
         """``(grad x + v, E v)`` of an image and a field, or of one of them."""
@@ -361,8 +438,19 @@ class Value:
         self.shape, self.tensor, self.at = tuple(shape), tensor, at
 
 
+def _made_shape(op, shape):
+    """The shape of what ``op`` makes of an array of ``shape``: a function keeps it,
+    unless it is the adjoint of an object that says otherwise."""
+    if isinstance(op, types.MethodType) and op.__name__ == "H":
+        return getattr(op.__self__, "ishape", shape)
+    return getattr(op, "oshape", shape)
+
+
 class Native:
     """The operations of a step, collected and then run in C++."""
+
+    #: Whether the image is a real one, two neighbours along its last axis an entry.
+    pairs = False
 
     def __init__(self, normal, like: torch.Tensor, plans: dict) -> None:
         self._normal, self.like, self.plans = normal, like, plans
@@ -396,7 +484,11 @@ class Native:
         return self.marks[mark]
 
     def _operator(self, op) -> int:
-        return self._what(op, NORMAL if op is self._normal else id(op))
+        if op is self._normal:
+            return self._what(op, NORMAL)
+        # A method is another object each time one asks for it.
+        method = isinstance(op, types.MethodType)
+        return self._what(op, op if method else id(op))
 
     def _add(self, kind, terms, shape, *, what=-1, t=ONE, part=0, dual=False) -> int:
         """One operation on numbered arrays: ``terms`` is what goes in, of each a
@@ -420,6 +512,8 @@ class Native:
 
     def _scalar(self, c):
         factor, c = c if isinstance(c, tuple) else (1.0, c)
+        if isinstance(factor, Moving):  # the list has the factor
+            factor, c = 1.0, factor * c
         if isinstance(c, torch.Tensor):
             for k, other in enumerate(self.scalars):
                 if other is c:
@@ -437,12 +531,12 @@ class Native:
     def sum(self, *terms):
         # A fixed zero, as of the last iterate without over-relaxation: not read, so
         # its array is free earlier.
-        zero = [isinstance(c, float) and c == 0.0 for c, _ in terms]
+        zero = [fixed(c) and c == 0.0 for c, _ in terms]
         if not all(zero):
             terms = [term for term, none in zip(terms, zero, strict=True) if not none]
         # A one and minus one belong to the list, which may have a pass for them
         # (``Thin`` in runtime/common/list.h).
-        unit = [isinstance(c, float) and abs(c) == 1.0 for c, _ in terms]
+        unit = [fixed(c) and abs(c) == 1.0 for c, _ in terms]
         source = [
             (*((c, -1) if one else self._scalar(c)), self._in(v))
             for (c, v), one in zip(terms, unit, strict=True)
@@ -472,7 +566,7 @@ class Native:
             made = self._near(LIFT, op, op.oshape, [v], IMAGE)
             if made is not None:
                 return made
-        shape, source = getattr(op, "oshape", v.shape), [(*ONE, self._in(v))]
+        shape, source = _made_shape(op, v.shape), [(*ONE, self._in(v))]
         return self._made(self._add(RUN, source, shape, what=self._operator(op)), shape)
 
     def _near(self, kind, op: Strained | Gradient, shape, given, part):
@@ -482,6 +576,10 @@ class Native:
         source = [(*ONE, self._in(v)) for v in given]
         out = self._add(kind, source, shape, what=self._operator(op), part=int(part))
         return self._made(out, shape)
+
+    def pull(self, op, v):
+        """``op.N`` of ``v``, for a change of rho."""
+        return self._apply(op.N, v)
 
     def lift(self, op: Strained, x=None, field=None):
         given = [v for v in (x, field) if v is not None]
@@ -516,7 +614,7 @@ class Native:
         if type(prior) is P.Average:  # its steps, each with the gradient by its weight
             z = prior.mean(lambda p, t: self._prox(p, v, t, False)[0], step, self.sum)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
-        known = compiled(prior, shape)
+        known = compiled(prior, shape, self.pairs)
         if known is None and (what := self._stepped(prior, shape)) is not None:
             t = self._scalar(self.whats[what].strength() * step)
             source = [(*ONE, self._in(v))]
@@ -534,7 +632,7 @@ class Native:
             what = self._what(None, CLAMP, prior)
             z = self._made(self._add(CLAMP, source, shape, what=what), shape)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
-        t = prior.weight * step
+        t = (layout if isinstance(layout, Slanted) else prior).weight * step
         t = self._scalar(t * prior.alpha[0] if isinstance(layout, Halves) else t)
         what = self._what(layout, bytes(layout), prior)
         z = self._add(SHRINK, source, shape, what=what, t=t, dual=dual)
@@ -628,7 +726,7 @@ class Native:
         key = (
             (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
             _places._asked(),
-            constant,
+            (constant, self.pairs),
             self.step.key(),
             tuple(self.marks),
             tuple(outputs),
@@ -638,7 +736,7 @@ class Native:
         if plan is None:
             whats = [normal if w is self._normal else w for w in self.whats]
             how = tuple(outputs), tuple(learned), constant
-            plan = Plan(normal, self.step, whats, *how, self.like)
+            plan = Plan(normal, self.step, whats, *how, self.like, self.pairs)
             while len(plans) >= PLANS:
                 plans.pop(next(iter(plans)))
             plans[key] = plan
@@ -702,6 +800,24 @@ class Turn(Native):
             self.step.start(self._in(near))
         z = self._made(at, shape)
         return z, self.sum((1.0, v), (-1.0, z)) if dual else None
+
+    #: Whether what is there for a change of rho waits for one, see ``_splits.admm``.
+    waits = False
+
+    def pull(self, op, v):
+        if type(op) is Gradient and _native.grid(op.ishape, op) is not None:
+            both = op, op.H  # one pass, see ``Thin::curve`` in runtime/common/list.h
+        else:
+            both = (op.N,)
+        for part in both:
+            v = self._apply(part, v)
+            if self.waits:
+                self.step.when(MOVED, -1)
+        return v
+
+    def square(self, terms, k: int) -> None:
+        """The number ``k`` that the step measures is the square of this sum's norm."""
+        self.step.square(tuple((*c, self._in(v)) for c, v in terms), k, 0)
 
     def _run(self, wanted) -> None:
         raise Interrupted
@@ -1098,7 +1214,10 @@ class Plan:
     """A step's list in C++ and its transposes: ``whats`` are the operators,
     layouts and systems by number, ``outputs`` the arrays it returns."""
 
-    def __init__(self, normal, step, whats, outputs, learned, constant, like) -> None:
+    def __init__(
+        self, normal, step, whats, outputs, learned, constant, like, pairs=False
+    ) -> None:
+        self.pairs = pairs  # see ``Native.pairs``
         self.normal, self.step, self.whats = normal, step, list(whats)
         self.dtype, self.device = like.dtype, like.device
         self.like = like.new_empty(()).expand(like.shape)
@@ -1116,12 +1235,14 @@ class Plan:
         if isinstance(what, LinearSolve):
             terms = tuple(range(len(self.whats), len(self.whats) + len(what.terms)))
             self.whats += what.terms
-            if what.precond is None:
+            if what.few is not None:
+                self.few = what.few or None
+            elif what.precond is None:
                 # Every place along the readout is a problem of its own there
                 # (runtime/parts.h), whatever comes before and after.
                 like, iters = self.like, what.iters
                 self.few = _places.within(self.normal, what.G, like, self.device, iters)
-            how = what.tol, what.iters, self.few is not None
+            how = what.tol, what.drop, what.iters, self.few is not None
             self.step.system(at, what.identities, terms, *how)
             real = None if what.identities else real_images(self.normal)
             if real is not None:
@@ -1129,9 +1250,15 @@ class Plan:
                 self.whats.append(real)
         elif isinstance(what, Halves):
             first, second = map(ctypes.addressof, (what.first, what.second))
-            self.step.shrinkage(at, first, second, what.split, what.ratio)
+            rest = what.split, what.ratio, None, None
+            self.step.shrinkage(at, first, second, *rest)
+        elif isinstance(what, Slanted):
+            second = None if what.second is None else ctypes.addressof(what.second)
+            points = (*(p.data_ptr() for p in what.points), None)[:2]
+            rest = second, what.split, what.ratio, *points
+            self.step.shrinkage(at, ctypes.addressof(what.first), *rest)
         elif isinstance(what, _native.Layout):
-            self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0)
+            self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0, None, None)
         elif isinstance(what, Stepped):
             self.step.proximal(at, what.room, what.behind(self.device) or ())
         elif (
@@ -1141,7 +1268,7 @@ class Plan:
         ):
             back = type(what) in (_Divergence, _Adjoint)
             what = what.H if back else what
-            grid = _native.grid(what.ishape, what)
+            grid = _native.grid(what.ishape, what, pairs=self.pairs)
             if grid is not None:
                 shapes = tuple(what.ishape), tuple(what.oshape), len(what.axes)
                 how = type(what) is Gradient, back
@@ -1172,6 +1299,7 @@ class Plan:
         mixed=None,
         rough=False,
         priors=(),
+        image=False,
     ):
         """The arrays ``state`` after ``count`` steps, each from what the last one
         made, and how many it took until they moved by less than ``still`` of their
@@ -1179,26 +1307,32 @@ class Plan:
         last ones for all that follow.  ``mixed``: a ``_native.Mixing``, and which of
         the arrays it is for.  None where the memory is short.  ``rough``: see
         ``roughly``.  ``priors``: of every step, like ``values``, those that Python
-        runs, by the number of their ``Called``."""
+        runs, by the number of their ``Called``.  ``image``: only the first of the
+        arrays is wanted."""
         mixing, which = mixed or (None, ())
-        run = self._again(len(state), still > 0, which, rough)
+        run = self._again(len(state), still > 0, which, rough, image)
         inputs, some = (*state, *constants), range(len(state))
         how = {"mixing": mixing, "priors": priors}
         return run.repeat(inputs, some, values, count, still, **how)
 
-    def _again(self, state: int, tested: bool, which=(), rough: bool = False):
-        how = which or tested, rough
-        if how not in self._repeated:
-            made = self.step.repeated(tuple(range(state)), tested, which, rough)
-            self._repeated[how] = Compiled(self, made)
-        return self._repeated[how]
+    def _again(
+        self, state: int, tested: bool, which=(), rough: bool = False, image=False
+    ):
+        key = which or tested, rough, image
+        if key not in self._repeated:
+            how = tested, which, rough, image
+            made = self.step.repeated(tuple(range(state)), *how)
+            self._repeated[key] = Compiled(self, made)
+        return self._repeated[key]
 
     def roughly(self, state: int, count: int) -> bool:
         """Whether ``count`` steps from the start, of which only the image is wanted,
         hold the arrays of finite differences in half precision, as ``mr.admm`` does."""
         if count > _native.ROUGH or self.like.dtype != torch.complex64:
             return False
-        return _native.halves() and bool(self._again(state, False, (), True).halves)
+        return _native.halves() and bool(
+            self._again(state, False, (), True, True).halves
+        )
 
     def backward(
         self, needs, given, values, saved, grads, spent=(), fresh=False, drawn=None
@@ -1217,39 +1351,41 @@ class Plan:
 class _Cells(_native.Pool):
     """The arrays of a list, which have memory only while it runs."""
 
-    moves = 0  # so many of them change places as it runs
-
-    def at(self, i: int) -> torch.Tensor:
-        if i < self.moves:
-            where = self._pointers[i]
-            for b in self.buffers[: self.moves]:
-                if b.data_ptr() == where:
-                    return b
-        return self.buffers[i]
-
-    def __init__(self, shapes, dtype, device) -> None:
+    def __init__(self, shapes, dtype, device, over=()) -> None:
         super().__init__(
             [torch.empty(s, dtype=dtype, device="meta") for s in shapes], device
         )
+        #: (place, first, count): it lies over the memory of so many others.
+        self.over = over
+
+    def filled(self, given: dict) -> list[torch.Tensor]:
+        """The arrays with memory: that ``given`` for some places."""
+        made, blocks = {i: _plain(t) for i, t in given.items()}, {}
+        for k, first, count in self.over:
+            size = max(self.buffers[k].numel(), count * self.buffers[first].numel())
+            blocks[first] = max(blocks.get(first, (0, 0)), (size, count))
+        for first, (size, count) in blocks.items():
+            block = torch.empty(size, dtype=self.dtype, device=self.device)
+            n, shape = self.buffers[first].numel(), self.buffers[first].shape
+            for j in range(count):
+                made[first + j] = block[j * n : (j + 1) * n].view(shape)
+            for k, at, _ in self.over:
+                if at == first:
+                    b = self.buffers[k]
+                    made[k] = block[: b.numel()].view(b.shape)
+        return [
+            (
+                made[i]
+                if i in made
+                else torch.empty(b.shape, dtype=b.dtype, device=self.device)
+            )
+            for i, b in enumerate(self.buffers)
+        ]
 
     def new(self, shape) -> int:
+        if any(b.device.type != "meta" for b in self.buffers):
+            raise RuntimeError("a list has no memory for another array while it runs")
         return self.add(torch.empty(tuple(shape), dtype=self.dtype, device="meta"))
-
-    @contextlib.contextmanager
-    def lent(self, unused):
-        """Within, the arrays at the places ``unused``, and those that operators work
-        in, give their memory back to PyTorch; what is in them is lost."""
-        some = [(i, self.at(i)) for i in (*unused, *self.between)]
-        some = [(i, b) for i, b in some if b.numel() * b.element_size() >= LENT]
-        size = [b.untyped_storage().nbytes() for _, b in some]
-        for _, b in some:
-            b.untyped_storage().resize_(0)
-        try:
-            yield
-        finally:
-            for (i, b), n in zip(some, size, strict=True):
-                b.untyped_storage().resize_(n)
-                self._pointers[i] = b.data_ptr()
 
 
 class Compiled:
@@ -1260,7 +1396,9 @@ class Compiled:
         #: The arrays' shapes; which of them the inputs are, and the outputs, with
         #: the input that is one; the inputs that a solve does not need, and those
         #: whose memory is this list's.
-        self.cells, self.inputs, self.outputs, self.idle, self.spent = made.places()
+        self.cells, self.inputs, self.outputs, self.idle, self.spent, over = (
+            made.places()
+        )
         self.halves = made.halves()
         self._vectors, self._to_come, self._asked = made.vectors(), 0.0, -math.inf
         self._programs, self._views = {}, {}
@@ -1272,12 +1410,13 @@ class Compiled:
         self.like = self.like.expand(made.shape())
         linear = made.system()
         self.linear = None if linear < 0 else plan.whats[linear]
+        self.pairs = plan.pairs
         ops = [
             plan.whats[at].H if adjoint else plan.whats[at]
             for at, adjoint in made.programs()
         ]
         self._takes = [*ops, *([] if self.linear is None else [plan.normal])]
-        self.pool = _Cells(self.cells, plan.dtype, plan.device)
+        self.pool = _Cells(self.cells, plan.dtype, plan.device, over)
         with _stream.reserve(self.like, self.vectors), _stream.sharing():
             for op in ops:
                 self._program(op)
@@ -1318,7 +1457,7 @@ class Compiled:
 
     def _program(self, op) -> _native.Program:
         if id(op) not in self._programs:
-            self._programs[id(op)] = _native.Program(op, self.pool)
+            self._programs[id(op)] = _native._program(op, self.pool)
         return self._programs[id(op)]
 
     def _view(self, op):
@@ -1329,7 +1468,7 @@ class Compiled:
 
     def _prepare(self, normal) -> None:
         linear, pool, shape = self.linear, self.pool, self.cells[0]
-        self._grid, self._terms = _native.differences(shape, linear.G)
+        self._grid, self._terms = _native.differences(shape, linear.G, self.pairs)
         self._t = pool.temporary(shape) if self._terms else -1
         self._z = -1 if linear.precond is None else pool.temporary(shape)
         for op in (normal, *self._terms):
@@ -1392,14 +1531,7 @@ class Compiled:
         else:
             room = _stream.reserve(self.like, self.vectors)
         with room, _stream.sharing():
-            pool.buffers = [
-                (
-                    _plain(given[i])
-                    if i in given
-                    else torch.empty(b.shape, dtype=b.dtype, device=self.device)
-                )
-                for i, b in enumerate(empty)
-            ]
+            pool.buffers = pool.filled(given)
             try:
                 for i, b in enumerate(pool.buffers):
                     pool._pointers[i] = b.data_ptr()
@@ -1454,6 +1586,54 @@ class Compiled:
                     pool.moves = 0
             return made, self.list.done()
 
+    @property
+    def address(self) -> int:
+        return self.layer.value
+
+    @property
+    def system(self):
+        return self._solve
+
+    def solver(
+        self,
+        given: dict,
+        turns: int,
+        skip: bool,
+        priors,
+        launch,
+        monitor=None,
+        drawn=None,
+    ):
+        """Runs as a solver, of which ``self.list`` knows all but the arrays ``given``
+        by place.  Its priors are applied ``turns`` times, but with ``skip`` for the
+        first.  The arrays of its inputs at the end.  ``drawn``: the random shifts of
+        the run that this one goes on from, by step, and how many are used."""
+        pool = self.pool
+        with self._arrays(given):
+            pool.moves = len(self.cells)
+            for k, s in enumerate(self._steps):
+                if drawn is None:
+                    s.shuffle(turns, skip=skip)
+                else:
+                    s.follow(drawn[0][k], drawn[1])
+            if monitor is not None:
+                shown = _native.WATCH(
+                    lambda _context, i, at: pool.guard(lambda: monitor(i, pool.at(at)))
+                )
+                self.list.watch(ctypes.cast(shown, ctypes.c_void_p).value)
+            try:
+                with self._calls(priors):
+                    launch(pool, self)
+                return [pool.at(k) for k in self.inputs]
+            finally:
+                pool.moves = 0
+                if monitor is not None:
+                    self.list.watch(None)
+
+    def drawn(self) -> list:
+        """The random shifts of its steps, for another ``solver``."""
+        return [s.drawn() for s in self._steps]
+
     @contextlib.contextmanager
     def _calls(self, priors):
         """Within, the steps that are not C++ are those of ``priors``."""
@@ -1467,14 +1647,22 @@ class Compiled:
                 what, unused, same = self._called[op]
                 prior = priors[min(turn, len(priors) - 1)][what]
                 x = None if near < 0 else pool.at(near)
-                if same < 0 or not _reads(prior):
+                held = pool.at(z)
+                if same < 0 or not _reads(prior) or held.device != self.device:
                     with pool.lent(unused):
-                        _native.called(prior, pool.at(z), t, x)
+                        at = None
+                        if held.device == self.device:
+                            pass
+                        elif getattr(prior, "from_host", False):
+                            _native._settle(self.device)
+                        else:
+                            at = held.to(self.device)
+                        _native.called(prior, held, t, x, at)
                     return
                 # A large one gives its memory to the prior, which has no need of it.
                 with pool.lent((*unused, z)), _native.starting(prior, x):
                     out = prior.prox(pool.at(same), t)
-                pool.at(z).copy_(out)
+                pool.at(z).data.copy_(out)  # as in ``called``
 
             return pool.guard(call)
 

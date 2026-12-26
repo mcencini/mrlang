@@ -26,7 +26,17 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _each, _items, _layout, _native, _places, _precond, _stream
+from . import (
+    _call,
+    _each,
+    _items,
+    _layout,
+    _loops,
+    _native,
+    _places,
+    _precond,
+    _stream,
+)
 from ._apply import _leading
 from ._autograd import (
     Linearized,
@@ -266,7 +276,7 @@ def _cg(
         if parts is not None:
 
             def run(N, b, _, x0, launch):
-                _native.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
+                _loops.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
 
             given = b[None] if stack is None else stack
             x = _each.solve(parts, "cg", run, given, x0, tol)
@@ -321,7 +331,7 @@ def _cg(
     parts = [1] * (2 if precond is None else 1)
     apart = _stream.apart(b, vectors, device, parts, _stream.needed(normal, device))
     with _stream.reserve(b, vectors - apart, device):
-        x = _native.cg(*args, device=device, apart=apart, noise=noise)
+        x = _loops.cg(*args, device=device, apart=apart, noise=noise)
     return _native.home(x, b.device)
 
 
@@ -683,7 +693,7 @@ def fista(
 
             def made(N, b, priors, x0, launch):
                 p = _counted(priors[0])
-                _native.fista(N, b, p, x0, steps, tol, check, pqr, None, launch)
+                _loops.fista(N, b, p, x0, steps, tol, check, pqr, None, launch)
 
             given = b[None] if stack is None else stack
             x = _each.solve(parts, "fista", made, given, start, tol)
@@ -720,9 +730,9 @@ def _run_fista(
         given = order.normal, order.there(b), p, order.there(x0), steps
         x = _run_fista(*given, tol, check, pqr, order.watch(monitor), restart)
         return order.back(x)
-    if _native.library(b) is not None:
+    if _native.library(b) is not None and _call.extension() is not None:
         given = normal, b, prior, x0, steps, tol, check, pqr, monitor
-        return _native.fista(*given, restart=restart)[0]
+        return _loops.fista(*given, restart=restart)[0]
     prox = getattr(prior, "prox", prior)
     x = torch.zeros_like(b) if x0 is None else x0.clone()
     stop = tol * float(torch.linalg.vector_norm(b)) if tol > 0 else None
@@ -973,16 +983,15 @@ def _leaps(steps):
 
 
 def _pogm(normal, b, prox, x, steps, stop, check, monitor):
-    """``pogm`` in runtime/solvers.h, and its reference."""
+    """``Leaps`` in runtime/common/schedule.h, and its reference."""
     if not steps:
         return x
     leaps, u = list(_leaps(steps)), torch.zeros_like(x)
     for i, (step, _) in enumerate(steps):
         w = normal(x)
         w.sub_(b)
-        if stop is not None and i % check == 0:
-            if float(torch.linalg.vector_norm(w)) < stop:
-                return x
+        close = stop is not None and i % check == 0
+        close = close and float(torch.linalg.vector_norm(w)) < stop
         w.mul_(-step).add_(x)
         of_new, of_x, of_old, stretch = leaps[i]
         x.mul_(-of_x - of_old).add_(u).add_(w, alpha=1 + of_new + of_x)
@@ -992,6 +1001,8 @@ def _pogm(normal, b, prox, x, steps, stop, check, monitor):
         x = prox(x, stretch * steps[min(i + 1, len(steps) - 1)][1])
         if monitor is not None:
             monitor(i, x)
+        if close:
+            break
     return x
 
 
@@ -1015,14 +1026,15 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
         residual.sub_(b)
         # The prox that follows belongs to the next iteration, if there is one.
         shrink = steps[min(i + 1, len(steps) - 1)][1]
-        if stop is not None and i % check == 0:
-            if float(torch.linalg.vector_norm(residual)) < stop:
-                return prox(z, steps[i][1])
+        close = stop is not None and i % check == 0
+        close = close and float(torch.linalg.vector_norm(residual)) < stop
         z.sub_(residual, alpha=step)
         del residual
         new = prox(z, shrink)  # z's storage, updated in place or replaced
         if monitor is not None:
             monitor(i, new)
+        if close:
+            return new
         if restart:
             moved, since = float(torch.linalg.vector_norm(new - x)), since + 1
             if since > restart and moved < speed:
@@ -1230,11 +1242,13 @@ def admm(
             parts = _places.plan(normal, priors, one, at, times, held)
         if parts is not None:
 
+            from . import _splits  # made on top of the solvers
+
             def run(N, b, priors, x0, launch):
                 G = [p.transform(tuple(b.shape)) for p in priors]
                 given = N, b, [_counted(p) for p in priors], G, rhos, iters, solve, x0
                 more = {"image_only": True, "launch": launch}
-                _native.admm(*given, alpha, balance, hogwild, None, **more)
+                _splits.admm(*given, alpha, balance, hogwild, None, **more)
 
             shape = tuple(parts.like.shape)
             fields = any(type(p.transform(shape)) is Strained for p in parts.priors)
@@ -1384,6 +1398,8 @@ def _run_admm(
     """The image, the scaled duals and the last ``rho``; with ``image_only``
     the duals are those before the last step of the priors, which is left out.
     ``rounds``: the coil maps may be rounded (``_layout.rounded``)."""
+    from . import _splits  # made on top of the solvers
+
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
     if precond is None and not apart and places is None and not paired:
@@ -1408,7 +1424,7 @@ def _run_admm(
                 return order.back(x), u, rho
         if rounds:
             normal = _layout.rounded(normal, priors, device)
-    run = _native.admm
+    run = _splits.admm
     more = {"device": device, "apart": apart, "places": places, "paired": paired}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)

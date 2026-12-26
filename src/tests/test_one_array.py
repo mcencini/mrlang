@@ -9,7 +9,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _solvers
+from mrlang import _loops, _native, _solvers, _splits
 from mrlang._runtime import solver_library
 from test_algebra import rel
 from test_native_solvers import in_python
@@ -107,7 +107,7 @@ def cards(tmp_path_factory):
         lib = card_on_host.library("solvers", out, f"-DMRLANG_REAL={real}")
         room = torch.empty(lib.mrlang_cuda_solver_scalars(), dtype=torch.float64)
         made[wide] = types.SimpleNamespace()
-        for name in ("admm", "cg", "halve", "unhalve"):
+        for name in ("layer", "halve", "unhalve"):
             fn = getattr(lib, f"mrlang_cuda_{name}")
             same = getattr(solver_library("cpu", wide), f"mrlang_cpu_{name}")
             fn.restype = same.restype
@@ -181,7 +181,7 @@ def test_the_duals_come_out():
     for hogwild in (False, True):
         rest = *given, balance, hogwild, None
         G = [p.transform(b.shape) for p in priors]
-        x, u, rho = _native.admm(lambda v: d * v, b, priors, G, *rest)
+        x, u, rho = _splits.admm(lambda v: d * v, b, priors, G, *rest)
         G = [p.transform(b.shape) for p in plain]
         y, w, sigma = _solvers._admm(lambda v: d * v, b, plain, G, *rest)
         assert rel(x, y) < 1e-12
@@ -221,28 +221,34 @@ def test_coefficients_lie_where_the_gradient_was():
 
 
 @pytest.mark.parametrize("solver", ["fista", "admm"])
-def test_a_function_has_the_memory_of_idle_arrays(solver):
-    b, d = data((32, 32), torch.complex64)
+def test_a_function_has_the_memory_of_idle_arrays(solver, monkeypatch):
+    shape = (512, 512)  # small arrays stay
+    b, d = data(shape, torch.complex64)
     pools, spare = [], []
-    old = _native._hooks
+    make = _native.Pool.__init__
 
-    def hooks(pool, *rest):
+    def init(pool, *given):
+        make(pool, *given)
         pools.append(pool)
-        return old(pool, *rest)
+
+    def idle(pool):
+        if solver == "fista":
+            return pool.at(_loops.G).untyped_storage().nbytes() == 0
+        sizes = [t.numel() for t in pool.buffers if not t.untyped_storage().nbytes()]
+        return sum(sizes) >= 2 * b.numel()  # of the conjugate gradients
 
     def shrink(v):
-        spare.append(pools[-1].spare.untyped_storage().nbytes())
+        spare.append(idle(pools[-1]))
         return 0.9 * v
 
-    with pytest.MonkeyPatch.context() as m, torch.no_grad():
-        m.setattr(_native, "_hooks", hooks)
-        priors = P.ImplicitPrior(shrink), P.TotalVariation((0, 1), 0.1)
+    monkeypatch.setattr(_native.Pool, "__init__", init)
+    priors = P.ImplicitPrior(shrink), P.TotalVariation((0, 1), 0.1)
+    with torch.no_grad():
         if solver == "fista":
             mr.fista(lambda v: d * v, b, priors[0], step=0.5, iters=3)
         else:
             mr.admm(lambda v: d * v, b, priors, iters=3)
-    assert len(spare) >= 2 and not any(spare)
-    assert pools[-1].spare.untyped_storage().nbytes() >= b.numel() * b.element_size()
+    assert len(spare) >= 2 and all(spare) and not idle(pools[-1])
 
 
 @pytest.mark.parametrize("where", ["cpu", "card"])
@@ -271,7 +277,7 @@ def test_the_derivative_of_a_shrinkage(dtype, where, cards, monkeypatch):
             with monkeypatch.context() as m:
                 if where == "card":
                     m.setattr(_native, "solver_library", lambda _, w=False: cards[w])
-                x, u, _ = _native.admm(
+                x, u, _ = _splits.admm(
                     lambda v: d * v, b, [prior], [g], *rest, False, None
                 )
             y, w, _ = _solvers._admm(

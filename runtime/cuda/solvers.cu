@@ -165,51 +165,48 @@ __global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
   }
 }
 
+/// The square of an entry, and what a shrinkage by t makes of a sum of them: with pairs
+/// of real numbers, each number's.
+template <bool Pairs> MRLANG_HD auto squared(cx a) {
+  if constexpr (Pairs)
+    return each_by(a, a);
+  else
+    return square<real>(a);
+}
+MRLANG_HD real factor(real m, real t) { return t / fmax(sqrt(m), t); }
+MRLANG_HD cx factor(cx m, real t) { return {factor(m.x, t), factor(m.y, t)}; }
+
 /// See Cpu::shrink.
-template <class W> __global__ void k_shrink_split(W w, cx *z, cx *u, real k, real t, Layout l) {
+template <bool Pairs, class W>
+__global__ void k_shrink_split(W w, cx *z, cx *u, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   cx *const to = u ? u : z;
   EACH(i, n) {
     const int64_t at = place(l, i);
-    real m = 0;
+    auto m = squared<Pairs>(cx{0, 0});
     JOINT(o, l) {
       const cx a = w(at + o);
       to[at + o] = a;
-      m += square<real>(a);
+      m = m + squared<Pairs>(a);
     }
-    const real c = t / fmax(sqrt(m), t);
+    const auto c = factor(m, t);
     JOINT(o, l) {
       const cx a = to[at + o];
-      z[at + o] = (1 - k * c) * a;
+      z[at + o] = each_by(less(1, 1, c), a);
       if (u)
-        u[at + o] = c * a;
+        u[at + o] = each_by(c, a);
     }
   }
 }
 
 /// See Cpu::shrunk.
-template <class F, class W> __global__ void k_shrunk(F f, W w, real t, Layout l) {
+template <bool Pairs, class F, class W> __global__ void k_shrunk(F f, W w, real t, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
-    real m = 0;
-    JOINT(o, l) m += square<real>(w[at + o]);
-    const real c = t / fmax(sqrt(m), t);
-    JOINT(o, l) f(at + o, c);
-  }
-}
-
-/// ... for pairs of real numbers, each with a magnitude of its own
-template <class F, class W> __global__ void k_shrunk_pairs(F f, W w, real t, Layout l) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    cx m = {0, 0};
-    JOINT(o, l) {
-      const cx a = w[at + o];
-      m = m + each_by(a, a);
-    }
-    const cx c = {t / fmax(sqrt(m.x), t), t / fmax(sqrt(m.y), t)};
+    auto m = squared<Pairs>(cx{0, 0});
+    JOINT(o, l) m = m + squared<Pairs>(w[at + o]);
+    const auto c = factor(m, t);
     JOINT(o, l) f(at + o, c);
   }
 }
@@ -502,19 +499,18 @@ struct Cuda : Passes<Cuda> {
     k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l,
                                                                 ball);
   }
-  void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
-        w, w.z, w.u, ahead ? real(2) : real(1), real(t), l);
-  }
   template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
-    k_shrink_split<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(w, c(z), c(u), real(1),
-                                                                        real(t), l);
+    const int64_t n = l.kept[0] * l.kept[1];
+    if (l.pairs)
+      k_shrink_split<true, W><<<blocks(n), WIDTH, 0, stream>>>(w, c(z), c(u), real(t), l);
+    else
+      k_shrink_split<false, W><<<blocks(n), WIDTH, 0, stream>>>(w, c(z), c(u), real(t), l);
   }
   template <class W, class F> void shrunk(W w, double t, const Layout &l, F f) {
-    k_shrunk<F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+    k_shrunk<false, F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
   }
   template <class W, class F> void shrunk_pairs(W w, double t, const Layout &l, F f) {
-    k_shrunk_pairs<F, W>
+    k_shrunk<true, F, W>
         <<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
   }
   template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
@@ -619,26 +615,10 @@ EXPORT void mrlang_cuda_adam(void *x, void *m, void *v, const void *g, const voi
     go(float(0));
 }
 
-EXPORT int64_t mrlang_cuda_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
-                              int64_t check, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  return checked(cg(v, *K, n, started, tol, iters, check));
-}
-
 EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, void *scalars,
                                   void *stream) {
   Cuda v(scalars, stream);
   return checked(lanczos(v, *A, n, iters));
-}
-
-EXPORT int64_t mrlang_cuda_fista(Fista *f, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  return checked(fista(v, *f));
-}
-
-EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
-  Cuda v(scalars, stream);
-  return checked(admm(v, *f));
 }
 
 // out = in for arrays of four axes, with entries of so many bytes, where the fastest axis
