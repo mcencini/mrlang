@@ -30,10 +30,20 @@ from mrlang import _lattice  # noqa: E402
 WAYS = "grid", "lists", "kernel"
 
 
-def run(case, way, coils, device, repeats):
+def any_lines(mask):
+    """As many lines at random, and all in the middle."""
+    g = torch.Generator().manual_seed(0)
+    some = torch.rand(mask.shape, generator=g) < mask.float().mean()
+    z, y = (n // 2 for n in mask.shape)
+    some[max(z - 3, 0) : z + 3, y - 12 : y + 12] = True
+    return some
+
+
+def run(case, way, coils, device, repeats, regular=True):
     shape, ry, rz, pf = CASES[case]
     maps, image = (t.to(device) for t in scene(shape, coils))
-    mask = lattice(shape, ry, rz, pf)[:, :, None].float().to(device)
+    mask = lattice(shape, ry, rz, pf)
+    mask = (mask if regular else any_lines(mask))[:, :, None].float().to(device)
     A = mr.Sense(maps, mask=mask)
     E = A if way == "grid" else on_ramps(A, device)
     if way == "lists":
@@ -43,6 +53,7 @@ def run(case, way, coils, device, repeats):
     row = {"case": case, "way": way, "coils": coils, "device": device.type}
     ran = _lattice.stand_in(N, device)._factors()
     row["taken"] = way != "kernel" or any(f._name() == "ZeroFill" for f in ran)
+    row["regular"] = regular
     for name, f in ("A.N", lambda: N(b)), ("10 CG", lambda: mr.cg(N, b, iters=10)):
         f()
         got = timed(f, device, repeats)
@@ -63,15 +74,19 @@ def main():
     parser.add_argument("--ways", nargs="+", choices=WAYS, default=WAYS)
     parser.add_argument("--coils", type=int, default=12)
     parser.add_argument("--repeats", type=int, default=9)
+    parser.add_argument("--any", action="store_true", help="lines at random instead")
     parser.add_argument("--one", action="store_true", help=argparse.SUPPRESS)
     a = parser.parse_args()
     if a.one:
-        run(a.cases[0], a.ways[0], a.coils, torch.device(a.device), a.repeats)
+        run(
+            a.cases[0], a.ways[0], a.coils, torch.device(a.device), a.repeats, not a.any
+        )
         return
     for case in a.cases:
         for way in a.ways:
             given = ["--cases", case, "--ways", way, "--device", a.device, "--one"]
             given += ["--coils", str(a.coils), "--repeats", str(a.repeats)]
+            given += ["--any"] * a.any
             if subprocess.run([sys.executable, __file__, *given]).returncode:
                 print(
                     json.dumps({"case": case, "way": way, "failed": True}), flush=True
