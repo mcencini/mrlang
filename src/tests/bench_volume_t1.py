@@ -13,10 +13,11 @@ prints its time and the peak memory beyond what it started with::
     python bench_volume_t1.py FOLDER compare
 
 ``GRIDS=5,1``: 5 Newton steps on half the side, then 1 on the full grid.
-``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``LAST=40`` the last one by so
-many of ``fista``'s iterations.  192^3 on an A40, and the medians of T1 for 0.4, 0.9
-and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %; ``voxelwise`` in 4 steps
-108 s, 3473 MiB, +5.7, +0.9, -5.8 %, in 6 (``6x60``) 144 s, +2.0, +0.9, -3.7 %.
+``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``INNER=5x3`` its iterations,
+``LAST=40`` the last one by so many of ``fista``'s.  192^3 on an A40, and the medians
+of T1 for 0.4, 0.9 and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %;
+``voxelwise`` in 4 steps 108 s, 3473 MiB, +5.7, +0.9, -5.8 %, in 6 (``6x60``) 144 s,
++2.0, +0.9, -3.7 %.
 """
 
 import math
@@ -138,6 +139,12 @@ def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
     return x
 
 
+def voxelwise():
+    inner = [int(v) for v in os.environ.get("INNER", "5x3").split("x")]
+    how = dict(zip(("iters", "cg_iters"), inner, strict=True))
+    return mr.Voxelwise(**how, last=int(os.environ.get("LAST", "0")))
+
+
 def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None:
     y, traj, spatial, G = problem(device)
     P = mr.priors
@@ -147,7 +154,7 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
     how = SETTINGS | dict(zip(("iters", "cg_iters"), given, strict=False))
     grids = os.environ.get("GRIDS", str(how.pop("iters")))
     if os.environ.get("SOLVER") == "voxelwise":
-        how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
+        how["precond"] = voxelwise()
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
         x0 = start(y, traj, G, data / psf)

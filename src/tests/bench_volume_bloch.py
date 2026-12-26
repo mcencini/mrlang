@@ -15,7 +15,8 @@ and prints its time and the peak memory beyond what it started with::
 eighth, then 1 on the full grid; ``5,2,1`` begins at a quarter.  By default all are
 on the full grid.  Not for volumes whose tissues are a few voxels of the small grid.
 The steps are solved with ``mr.Voxelwise``; ``SOLVER=fista`` leaves it out.
-``LAST=40``: the last Newton step by so many of ``fista``'s iterations.
+``INNER=5x3``: the iterations of ``mr.Voxelwise``.  ``LAST=40``: the last Newton step
+by so many of ``fista``'s iterations.
 """
 
 import math
@@ -26,7 +27,7 @@ import mrlang as mr
 import torch
 from bench_bart_t1 import limited
 from bench_nlinv import Watch, scene
-from bench_volume_t1 import COILS, IMAGES, WAY, begun, scaled, spokes
+from bench_volume_t1 import COILS, IMAGES, WAY, begun, scaled, spokes, voxelwise
 from bench_volume_t1 import SETTINGS as T1_SETTINGS
 from mrlang.tools import coarse_to_fine
 
@@ -110,7 +111,7 @@ def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None
     how = SETTINGS | dict(zip(("iters", "cg_iters"), given, strict=False))
     grids = os.environ.get("GRIDS", str(how.pop("iters")))
     if os.environ.get("SOLVER") != "fista":
-        how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
+        how["precond"] = voxelwise()
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
         x = start(y, traj, G, data / psf)
