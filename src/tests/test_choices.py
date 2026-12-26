@@ -95,6 +95,18 @@ def test_a_volume_on_its_own_grid_takes_three_passes():
     assert len(_counts.lines(zero_filled(coils, 160, 192, 160), 84)) == 5
 
 
+def test_segments_of_a_flat_image_are_counted_on_a_card():
+    """The matrix runs over the segments, which the image does not have."""
+    n = (16, 16)
+
+    def some(*shape):
+        return torch.randn(shape, dtype=torch.complex64)
+
+    E = mr.Sense(some(3, *n), mask=(torch.rand(n[0], 1) < 0.5).float())
+    A = mr.Segmented(E, some(4, n[1]), some(4, *n), form="basis")
+    assert _counts.lines(A.N, 84)
+
+
 def test_a_pattern_folded_whole_counts_the_same_in_a_solver(monkeypatch):
     """There the maps lie with the places in front, in a class of their own, and no
     transform is left to count instead: a card's solve stopped with an error."""
