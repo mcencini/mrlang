@@ -188,6 +188,13 @@ def plan(
     # Real images on a card: a pass more on either side, not timed yet.
     if flat is None or (real is not None and device.type != "cpu"):
         return None
+    # A card's short transforms are of whole volumes.  A40, 12 coils, ten products of
+    # conjugate gradients at 32 x 432 x 496, 40 x 270 x 310 and 4 x 240 x 240, ms and
+    # MiB by places: 68, 262; 40, 230; 9.1, 31.  Whole, and with samples on ramps
+    # besides: 55, 209; 33, 103; 3.6, 7.
+    here = device.type == "cuda" and b.device == device == flat.maps.device
+    if here and asked is None and _layout.folded(normal, device):
+        return None
     priors = [_layout.moved(p, flat.order) for p in priors]
     priors = [_weighed(p, flat.image) for p in priors]
     if not all(p is not None and _apart(p, b.dim()) for p in priors):
