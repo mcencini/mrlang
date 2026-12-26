@@ -77,6 +77,7 @@ class Settings:
     slab: int | None = None  # entries per slab; None: chosen
     streams: int | None = None  # 1 or 2; None: 2 where transfers can overlap
     device: str | None = None  # where the arithmetic runs; None: where the input is
+    copies: bool = False  # large arrays held twice where that is faster
 
 
 def _bytes(text: str | int | None) -> int | None:
@@ -103,6 +104,7 @@ def memory(
     slab: int | None = None,
     streams: int | None = None,
     device: str | None = None,
+    copies: bool | None = None,
 ):
     """Manual control of what is otherwise planned automatically.
 
@@ -112,6 +114,11 @@ def memory(
     (default 0.2), on a card of what is free and what the program holds.
     ``slab``: entries of the split axis per slab.  ``streams``: 1 disables the
     overlap of transfers and arithmetic.
+    ``copies``: a solve may hold the coil maps a second time, in the order its
+    kernels read them, where the card has room for that eight times over.  On an
+    A40 with 8 coils an iteration of ``fista`` at 256^3 takes 13.7 ms and 1682 MiB
+    with it, 18.2 ms and 402 MiB without (the default); one of ``admm`` at 192^3
+    39.0 ms and 784 MiB, or 53.5 ms and 298 MiB.
     ``device``: run the arithmetic there while inputs stay where they are
     (``"cuda"`` with k-space in host memory); results return to where the
     input is.
@@ -123,6 +130,7 @@ def memory(
         slab=slab if slab is not None else old.slab,
         streams=streams if streams is not None else old.streams,
         device=device if device is not None else old.device,
+        copies=old.copies if copies is None else bool(copies),
     )
     token = _SETTINGS.set(new)
     try:
@@ -442,6 +450,11 @@ def pin(t: torch.Tensor, copy: bool = False) -> torch.Tensor:
     if not copy and _lock(t):
         return t
     return t.pin_memory()
+
+
+def copies() -> bool:
+    """Whether a solve may hold large arrays twice to be faster (``memory``)."""
+    return _SETTINGS.get().copies
 
 
 def available(device: torch.device) -> int:
@@ -1167,13 +1180,15 @@ def _takes(acc: torch.Tensor | None) -> bool:
     return acc is not None and acc.dtype == torch.complex64 and acc.is_contiguous()
 
 
-def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
+def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
     ``run_whole(op, x, out=None)`` applies an operator without splitting it.
     ``into``: where a sum over the slabs is made, if it can be.  The answer is
     then that tensor, and no slab has a volume of its own beside it where
     its kernel adds (bartorch's coils add into one image, ``ZOut::store`` in
-    src/csrc/ops/paired.cu)."""
+    src/csrc/ops/paired.cu).
+    ``onto``: what a sum over the slabs is added to, if it can be: then that tensor
+    comes back, else an answer of its own and ``onto`` is as it was."""
     if op.__dict__.get("_whole") or x.dtype != torch.complex64:
         return None
     split = find_split(op)
@@ -1343,6 +1358,9 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
             pin_memory=bool(cuda and home.type == "cpu"),
         )
     acc, sure = None, False
+    if onto is not None and split.summed and not split.post and _takes(onto):
+        acc = onto if onto.device == device else None
+    onto = acc
     from ._apply import add_last, last_adds, one_kernel
     from ._runtime import LINE_CALLS, can_add
 
@@ -1372,6 +1390,9 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None):
             _added(op_k, xin, acc, run_whole)
         elif split.summed and _takes(acc) and last_adds(op_k, xin):
             add_last(op_k, xin, acc)
+        elif onto is not None:
+            piece = run_whole(op_k, xin, out=onto, add=True)
+            piece = None if piece.data_ptr() == onto.data_ptr() else piece
         else:
             can_add(device)  # what earlier kernels said is forgotten
             ran = LINE_CALLS["fused"], LINE_CALLS["plain"]

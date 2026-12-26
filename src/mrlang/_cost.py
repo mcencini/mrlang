@@ -64,9 +64,10 @@ def turned(
     return extension().turned(places, tuple(plane), coils, count, applications, threads)
 
 
-def shortened(device, together: bool = True) -> bool | None:
+def shortened(device, together: bool = True, normal: bool = True) -> bool | None:
     """Whether a regular pattern takes short transforms (``_lattice.py``);
-    ``together``: both axes fold at once.  None where the cost formula has to
+    ``together``: both axes fold at once; ``normal``: transforms there and back, not one
+    way.  None where the cost formula has to
     say (``_lattice._quicker``).
 
     Measured with 12 coils, normal operator, whole transforms to short ones.  4
@@ -77,13 +78,15 @@ def shortened(device, together: bool = True) -> bool | None:
     line 0.75 to 0.22.  Where the axes fold one
     after the other a card gains with a kernel of its own and an image that fills
     it: 4.3 and 506 to 0.74 and 486 at 90 x 128 x 128, 0.40 and 358 to 0.81 and 338
-    at 5 x 136 x 156; the plain kernels take 10.2 and 0.48.  ``MRLANG_SHORT`` = 0
-    or 1 decides for all.
+    at 5 x 136 x 156; the plain kernels take 10.2 and 0.48.  One way alone short ones
+    are faster at every size, ms and MiB on the card, samples to image: 2.45 and 634 to
+    1.09 and 720, 0.23 and 356 to 0.09 and 352 at the last two sizes.
+    ``MRLANG_SHORT`` = 0 or 1 decides for all.
     """
     asked = os.environ.get("MRLANG_SHORT")
     if asked in ("0", "1"):
         return asked == "1"
-    return True if device.type == "cpu" or together else None
+    return True if device.type == "cpu" or together or not normal else None
 
 
 def columned(coils: int, image, card: bool = False) -> bool:

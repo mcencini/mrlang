@@ -219,6 +219,24 @@ sum in registers and the transformed axis in front, so that cuFFT takes one laun
 (`ShareReads.cpp`). Of the 3.50, 2.26 are our three launches and 1.22 the three of cuFFT. With less memory free fewer
 coils go together: four take 4.40 / 1790.
 
+The acquired lines alone, `mr.Sense(maps, positions=...)`, hold an eighth of the k-space at 32 x 432 x 496. They took whole
+transforms, a coil at a time, between a gather or scatter of their own. Now the short transforms read and write the list by
+the same table as the grid (`_listed` in `_lattice.py`), in any order of the lines and with their weights; a line of the
+lattice that was not taken counts as zeros (`partial` of `mri.fold`). Lines taken twice keep whole transforms. Kernels of
+4a3bf7e1 with the listed forms, on 1a210417, all 12 coils in one call, errors 1e-7 to 3e-7:
+
+| lines alone | `A.H` before | now | `A` before | now |
+|---|---|---|---|---|
+| 32 x 432 x 496, 4 x 2 | 17.15 / 1242 | **3.51 / 1304** | 11.32 / 1188 | **3.65 / 1304** |
+| 40 x 270 x 310, 3 x 2 | 10.02 / 790 | **2.20 / 854** | 6.81 / 764 | **2.27 / 854** |
+| 90 x 128 x 128, 2 x 3 | 3.80 / 534 | **1.13 / 588** | 2.82 / 534 | **1.18 / 588** |
+| 4 x 240 x 240, 3 x 4 | 0.54 / 410 | **0.18 / 376** | 0.51 / 388 | **0.18 / 376** |
+| 5 x 136 x 156, 2 x 5 | 0.31 / 356 | **0.13 / 352** | 0.27 / 346 | **0.13 / 352** |
+
+`A` is faster than on the grid (4.74) because the grid of 628 MiB is not written. One way alone short transforms win at
+every size, also where the axes fold one after the other and `A.N` keeps whole ones: on the grid 2.45 / 634 to 1.09 / 720
+and 2.36 / 634 to 1.36 / 720 at 90 x 128 x 128 (the planner gives 8 coils a call there, which is not timed), 0.23 / 356 to 0.09 / 352 and 0.24 / 346 to 0.11 / 352 at 5 x 136 x 156.
+
 With a field map, ten iterations of CG by the exact matrices: 14.5 / 606 at 4 x 240 x 240, 77.5 / 1054 at
 90 x 128 x 128, 374.5 / 2308 at 32 x 432 x 496 (375.7 with 8 GiB free). By 15 time segments one single `A.N` at
 90 x 128 x 128 takes 158.1 / 906 and is 0.2 % off.
@@ -432,3 +450,21 @@ need no kernel of their own and run with the short transforms.
 
 A40, ms and MiB on the whole card: GRAPPA 11.1 / 3082 (bartorch 160.6 / 7914) and 6.5 / 1766 (95.5 /
 6538), exact SENSE 11.1 / 2524 (17.9 / 4462) and 6.5 / 1488 (9.5 / 2516).
+
+Samples given as the acquired lines alone go through the same kernel: `A @ mr.Sampled(lines,
+shape, ndim=3).H` for `mr.Grappa`, `ndim=2` for the lines of `mr.SliceGrappa`. No grid of
+samples is made. For a series this is what counts: a frame of 32 x 432 x 496 with 12 coils
+is 628 MiB on the grid and about an eighth of that as lines, and bringing it to a card takes
+longer than its image. File to file on 4 cores, ms and MiB a frame (`bench/series.py --lines`):
+
+| | on the grid | lines alone |
+|---|---|---|
+| GRAPPA, 40 x 270 x 310 | 153.7 / 639 | 60.2 / 102 |
+| slice GRAPPA, 4 x 240 x 240 | 5.7 / 12 | 3.4 / 5 |
+
+The calibration is done once a series. Its normal matrix is Hermitian: half of it is
+computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at
+4 x 240 x 240: 1378 to 970 ms). The matrix made from the products at each distance of two
+samples (it is nearly Toeplitz) was 2.5 times faster for slices, but 4 times slower for
+volumes, and is not used. Taking the kernels into the maps costs about 500 ms more at 40 x
+270 x 310. `bench/grappa_whole.py` times all steps on a card.
