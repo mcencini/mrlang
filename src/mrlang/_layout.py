@@ -204,10 +204,12 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
     """``plan`` on a card: its kernel keeps a plane in the card's cache where the
     planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
     order every product turns the maps, a few places at a time (columns.cuh); a copy
-    of them in this order, made once, is taken where it is a small part of
-    the memory that may go for speed alone (``_cost.copied_on_card``)."""
-    if os.environ.get("MRLANG_TURNED") == "0":
-        return None  # 0: never, for comparisons
+    of them in this order, made once, is up to four times the memory for a quarter of
+    the time, so it has to be asked for (``mr.memory(copies=True)``), and is a small
+    part of the memory that may go for speed alone (``_cost.copied_on_card``)."""
+    asked = os.environ.get("MRLANG_TURNED")  # 0: never, 1: always, for comparisons
+    if asked == "0" or not (asked == "1" or _stream.copies()):
+        return None
     if not isinstance(normal, LinearOperator):
         return None
     if normal.ishape != tuple(b.shape):
