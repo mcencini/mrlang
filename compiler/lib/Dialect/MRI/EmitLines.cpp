@@ -112,6 +112,9 @@ std::vector<rules::Factor> described(ArrayRef<Factor> factors) {
       r.axes = {static_cast<int64_t>(ramp.getAxis())};
     } else if (isa<GridOp>(f.op)) {
       r.kind = rules::Kind::Grid;
+    } else if (auto ramp = dyn_cast<DualRampOp>(f.op)) {
+      r.kind = rules::Kind::Ramp;
+      r.axes = {static_cast<int64_t>(ramp.getAxis())};
     }
     all.push_back(std::move(r));
   }
@@ -1610,7 +1613,13 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
 /// itself unless the answer is added to it, a trip through memory for every
 /// run of legs along the outer axes (runtime/cuda/lines/turns.cuh).  Maps in
 /// front are summed as the first trip loads, those behind applied as the last
-/// one stores, so no coil has a volume of its own either way.
+/// one stores, so no coil has a volume of its own either way; a weight that the
+/// coils have in common is applied once for all of them, and a row of a basis
+/// (a number for each) is one more kind of map.
+///
+/// With mri.dual_ramp for the ramps two volumes go through the legs together: the
+/// product acts on pairs, whose axis is the one in front of the last three.  How the
+/// two are handed over is said where they are read.
 /// Returns false, having written nothing, for a product that is not that.
 bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringRef output) {
   rules::Legs found;
@@ -1618,37 +1627,61 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
     return false;
   const unsigned d = 3;
   const unsigned rank = cast<FFTOp>(factors[found.legs[0].fft].op).getType().getDomain().getRank();
+  // Every ramp a dual one of the same way, one to a leg, or none.
+  unsigned duals = 0, gathers = 0;
+  for (const auto &leg : found.legs)
+    for (int i : leg.ramps)
+      if (auto dual = dyn_cast<DualRampOp>(factors[i].op)) {
+        if (factors[i].adjoint || leg.ramps.size() != 1 || argumentOf(dual.getBy()) < 0)
+          return false;
+        ++duals;
+        gathers += dual.getGathers() ? 1 : 0;
+      }
+  if (duals && (duals != found.legs.size() || (gathers && gathers != duals)))
+    return false;
   auto inputType = cast<RankedTensorType>(apply.getInput().getType());
   auto resultType = cast<RankedTensorType>(apply.getType());
-  if ((rank != d && rank != d + 1) || inputType.getRank() < d || inputType.getRank() > d + 1 ||
-      resultType.getRank() < d || resultType.getRank() > d + 1)
+  const bool pair = duals != 0;
+  const unsigned whole = pair ? d + 1 : d; // the axes of a volume, or of two
+  if ((rank != whole && rank != d + 1) || inputType.getRank() < whole || inputType.getRank() > whole + 1 ||
+      resultType.getRank() < whole || resultType.getRank() > whole + 1)
     return false;
   // Several volumes, one after the other: of one image or of as many, each with
   // its own numbers and weights where those have the axis.
-  const bool items = rank == d + 1, itemsIn = items && inputType.getRank() == d + 1,
+  const bool items = !pair && rank == d + 1, itemsIn = items && inputType.getRank() == d + 1,
              itemsOut = items && resultType.getRank() == d + 1;
-  const bool coilsIn = !items && inputType.getRank() == d + 1,
-             coilsOut = !items && resultType.getRank() == d + 1;
+  const bool coilsIn = !items && inputType.getRank() == whole + 1,
+             coilsOut = !items && resultType.getRank() == whole + 1;
   if (coilsIn && coilsOut)
     return false;
-  // Maps are the one factor that sees the coils: the first or the last.
+  // Maps are the one factor that sees the coils: the first or the last.  All of a
+  // coil's, or a number for it.
+  auto lone = [](const Pointwise &p) { return llvm::all_of(p.along, [](int k) { return k < 0; }); };
+  auto taken = [&](const Factor &f, bool ofCoils, Pointwise &p) {
+    if (!pointwiseOf(f, d, whole + 1, p))
+      return false;
+    if (p.rank <= d || items)
+      return true;
+    if (!ofCoils || p.rank != whole + 1 || (p.partial && !lone(p)))
+      return false;
+    auto type = cast<RankedTensorType>(cast<MultiplyOp>(f.op).getWeights().getType());
+    return type.isDynamicDim(0) && (!pair || (!type.isDynamicDim(1) && type.getDimSize(1) == 1));
+  };
   SmallVector<Pointwise> load, store;
   for (int i : found.load) {
     Pointwise p;
-    if (!pointwiseOf(factors[i], d, d + 1, p) ||
-        (p.rank > d && !items && (!coilsIn || i != found.load[0])))
+    if (!taken(factors[i], coilsIn && i == found.load[0], p))
       return false;
     load.push_back(p);
   }
   for (int i : found.store) {
     Pointwise p;
-    if (!pointwiseOf(factors[i], d, d + 1, p) ||
-        (p.rank > d && !items && (!coilsOut || i != found.store.back())))
+    if (!taken(factors[i], coilsOut && i == found.store.back(), p))
       return false;
     store.push_back(p);
   }
-  if ((coilsIn && (load.empty() || load[0].rank != d + 1)) ||
-      (coilsOut && (store.empty() || store.back().rank != d + 1)))
+  if ((coilsIn && (load.empty() || load[0].rank != whole + 1)) ||
+      (coilsOut && (store.empty() || store.back().rank != whole + 1)))
     return false;
   const int in = argumentOf(apply.getInput());
   const unsigned out = fn.getFunctionType().getNumInputs() - 1;
@@ -1656,7 +1689,7 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
     return false;
   for (const auto &leg : found.legs)
     for (int i : leg.ramps)
-      if (argumentOf(cast<RampOp>(factors[i].op).getNumbers()) < 0)
+      if (argumentOf(factors[i].op->getOperand(0)) < 0)
         return false;
 
   std::error_code ec;
@@ -1675,34 +1708,48 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
   for (const Pointwise &p : all)
     os << "\tconst " << ctypeOf(p) << "* w" << p.arg << ";\n" << (p.rank > d && !items ? "\tsize_t each;\n" : "");
 
-  // One coil after the other over the same few neighbours: `c` is the coil.
-  auto weights = [&](ArrayRef<Pointwise> ps) {
-    if (llvm::any_of(ps, [](const Pointwise &p) { return p.partial; }))
+  // One coil after the other over the same few neighbours: `c` is the coil.  What the
+  // coils have in common is done once: `taken` and `given`.  A weight without an
+  // array is one, so that a phase needs no form of its own.
+  auto ofCoil = [&](const Pointwise &p) { return p.rank > d && !items; };
+  auto each = [&](const char *name, ArrayRef<Pointwise> ps) {
+    os << "\tMRLANG_DEVICE cplx " << name << "(size_t g, cplx v) const\n\t{\n\t\tconst Run& r = *this;\n\t\t(void)r;\n\t\t(void)g;\n";
+    if (llvm::any_of(ps, [&](const Pointwise &p) { return p.partial && !ofCoil(p); }))
       emitCoordinates(os, d, "n");
     for (const Pointwise &p : ps) {
-      if (p.rank <= d || items) {
-        emitWeight(os, d, "n", p);
+      if (ofCoil(p))
         continue;
-      }
-      const std::string w = "w" + std::to_string(p.arg), at = "c * each + g";
+      if (!items)
+        os << "\t\tif (nullptr != w" << p.arg << ")\n\t";
+      emitWeight(os, d, "n", p);
+    }
+    os << "\t\treturn v;\n\t}\n";
+  };
+  auto coil = [&](ArrayRef<Pointwise> ps) {
+    for (const Pointwise &p : ps) {
+      if (!ofCoil(p))
+        continue;
+      const std::string w = "w" + std::to_string(p.arg), at = lone(p) ? "c" : "c * each + g";
       os << "\t\tv = " << (p.complex ? (p.conj ? "cmulc" : "cmul") : "cscale") << "(v, "
          << (p.pairs ? "pair_of(" + w + ", " + at + ")" : p.complex ? w + "[" + at + "]" : "widen(" + w + "[" + at + "])")
          << ");\n";
     }
   };
-  os << "\n\tMRLANG_DEVICE cplx load(size_t c, size_t g) const\n\t{\n\t\tconst Run& r = *this;\n\t\t(void)r;\n"
-     << "\t\tcplx v = src[c * V + g];\n";
-  weights(load);
+  os << "\n\tMRLANG_DEVICE cplx load(size_t c, size_t g) const\n\t{\n\t\tcplx v = src[c * V + g];\n";
+  coil(load);
   os << "\t\treturn v;\n\t}\n"
-     << "\tMRLANG_DEVICE void store(size_t c, size_t g, cplx v) const\n\t{\n\t\tconst Run& r = *this;\n\t\t(void)r;\n";
-  weights(store);
-  os << "\t\tdst[c * V + g] = adds ? cadd(dst[c * V + g], v) : v;\n\t}\n\n\tenum { Plain = "
-     << (store.empty() ? 1 : 0) << " }; /* the store is one of the values as they are */\n};\n\n} // namespace\n\n";
+     << "\tMRLANG_DEVICE void store(size_t c, size_t g, cplx v) const\n\t{\n";
+  coil(store);
+  os << "\t\tdst[c * V + g] = adds ? cadd(dst[c * V + g], v) : v;\n\t}\n";
+  each("taken", load);
+  each("given", store);
+  os << "\n\tenum { Plain = " << (store.empty() ? 1 : 0) << ", Taken = " << (llvm::all_of(load, ofCoil) ? 0 : 1)
+     << " }; /* the store is one of the values as they are; `taken` does something */\n};\n\n} // namespace\n\n";
 
   emitSignature(os, fn);
   os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n\tLeg legs[" << found.legs.size() << "] = {};\n\n";
   for (unsigned i = 0; i < d; ++i) {
-    os << "\tr.n[" << i << "] = (size_t)z" << in << "_" << i + (coilsIn || itemsIn ? 1 : 0) << ";\n";
+    os << "\tr.n[" << i << "] = (size_t)z" << in << "_" << i + inputType.getRank() - d << ";\n";
     for (const Pointwise &p : all)
       if (p.along[i] >= 0)
         os << "\tif ((size_t)z" << p.arg << "_" << p.along[i] << " != r.n[" << i << "])\n\t\treturn 1;\n";
@@ -1712,8 +1759,22 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
      << (coilsIn ? "(size_t)z" + std::to_string(in) + "_0" : coilsOut ? "(size_t)z" + std::to_string(out) + "_0" : "1") << ";\n";
   for (const Pointwise &p : all) {
     os << "\tr.w" << p.arg << " = (const " << ctypeOf(p) << "*)a" << p.arg << " + o" << p.arg << ";\n";
-    if (p.rank > d && !items)
+    if (ofCoil(p))
       os << "\tr.each = (size_t)t" << p.arg << "_0" << (p.pairs ? " / 2" : "") << ";\n";
+  }
+  // Two volumes lie where the caller has them: the stride from one to the other is
+  // any, and an array may lack one, the change on the way in and the first on the way
+  // out (turns.cuh).
+  if (pair) {
+    os << "\n\tRun two[2] = { r, r };\n\n";
+    for (bool back : {false, true}) {
+      const std::string a = std::to_string(back ? out : static_cast<unsigned>(in));
+      const std::string at = "_" + std::string((back ? coilsOut : coilsIn) ? "1" : "0"), field = back ? "dst" : "src";
+      if (back ? coilsOut : coilsIn)
+        os << "\tif ((1 < r.coils) && ((size_t)t" << a << "_0 != r.V))\n\t\treturn 1;\n";
+      os << "\tif (2 == z" << a << at << ")\n\t\ttwo[1]." << field << " = r." << field << " + t" << a << at
+         << ";\n\telse\n\t\ttwo[" << (back ? 0 : 1) << "]." << field << " = nullptr;\n";
+    }
   }
   // The number of volumes: off the data that has the axis, or the numbers.
   std::string many = itemsIn ? "(size_t)z" + std::to_string(in) + "_0" : "(size_t)z" + std::to_string(out) + "_0";
@@ -1738,18 +1799,24 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
   for (size_t l = 0; l < found.legs.size(); ++l) {
     if (items) // the one before had its own numbers
       os << "\tlegs[" << l << "] = Leg{};\n";
-    os << "\tlegs[" << l << "].axis = " << found.legs[l].axis - (items ? 1 : 0) << ";\n";
+    os << "\tlegs[" << l << "].axis = " << found.legs[l].axis - (rank - d) << ";\n";
     for (int i : found.legs[l].ramps) {
-      auto ramp = cast<RampOp>(factors[i].op);
-      const std::string a = std::to_string(argumentOf(ramp.getNumbers()));
-      const bool each = cast<RankedTensorType>(ramp.getNumbers().getType()).getRank() == 2;
+      Value numbers = factors[i].op->getOperand(0);
+      const std::string a = std::to_string(argumentOf(numbers));
+      const bool each = cast<RankedTensorType>(numbers.getType()).getRank() == 2;
       os << "\tlegs[" << l << "].add((const double*)a" << a << " + o" << a << (each ? " + i * t" + a + "_0" : "")
          << ", " << (factors[i].adjoint ? "-1." : "1.")
          << ");\n";
+      if (auto dual = dyn_cast<DualRampOp>(factors[i].op)) {
+        const std::string by = std::to_string(argumentOf(dual.getBy()));
+        os << "\tlegs[" << l << "].change((double*)a" << by << " + o" << by << ");\n";
+      }
     }
   }
-  const std::string turn = std::string("turn_volume<") + (coilsIn ? "true" : "false") + ", " +
-                           (coilsOut ? "true" : "false") + ">(r, legs, " + std::to_string(found.legs.size()) + ")";
+  const std::string turn = std::string("turn_volumes<") + (coilsIn ? "true" : "false") + ", " +
+                           (coilsOut ? "true" : "false") + ", " +
+                           (gathers ? "TURNS_GATHER" : pair ? "TURNS_CHANGE" : "TURNS_ONE") + ">(" +
+                           (pair ? "two" : "&r") + ", legs, " + std::to_string(found.legs.size()) + ")";
   if (items)
     os << "\n\tif (0 != " << turn << ")\n\t\treturn 4;\n\t}\n\n\treturn ran(true);\n}\n";
   else

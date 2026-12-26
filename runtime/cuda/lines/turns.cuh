@@ -4,9 +4,7 @@
  * (compiler/lib/Dialect/MRI/EmitLines.cpp, `emitTurns`; the rule is
  * `rules::Legs`).  A rotation is five of them.
  *
- * The tiles and the phases that go on from one frequency to the next are those
- * of runtime/cpu/rigid.cpp, itself after bartorch's src/csrc/ops/rows.cu and
- * src/bartorch/linop/_rigid.py.
+ * After bartorch's src/csrc/ops/rows.cu and src/bartorch/linop/_rigid.py.
  */
 #ifndef MRLANG_TURNS_CUH
 #define MRLANG_TURNS_CUH
@@ -14,9 +12,22 @@
 #include <math.h>
 #include <string.h>
 
+#ifdef MRLANG_LINES_LIBRARY
+#include <mutex>
+#endif
+
 #include "lines.cuh"
 
 namespace mrlang_lines MRLANG_LOCAL {
+
+enum { TURNS_ONE = 0, TURNS_CHANGE = 1, TURNS_GATHER = 2 };
+
+/* How many volumes that is. */
+template <unsigned Way>
+struct turns_volumes {
+
+	enum : unsigned { count = (TURNS_ONE == Way) ? 1 : 2 };
+};
 
 #ifndef MRLANG_LINES_LIBRARY
 
@@ -43,6 +54,7 @@ struct Leg {
 
 	unsigned axis;
 	double lo, hi, moved;
+	double* by;	/* of a `mri.dual_ramp`: what the numbers change by, or where the sums go */
 
 	void add(const double* row, double sign)
 	{
@@ -50,6 +62,11 @@ struct Leg {
 		hi += sign * row[1];
 		moved += sign * row[2];
 	}
+
+	void change(double* row) { by = row; }
+
+	/* The change as a leg of its own. */
+	Leg rate(void) const { return Leg{ axis, by[0], by[1], by[2], nullptr }; }
 };
 
 #ifndef MRLANG_TURNS_TILE
@@ -74,6 +91,15 @@ struct Ramp {
 		return -2. * M_PI * (leg.moved + leg.lo * ((double)lo - lo0) + leg.hi * ((double)hi - hi0)) / (double)P;
 	}
 
+	/* The sum over the frequencies of the line at (lo, hi), for each number. */
+	void gathered(double* found, double sum, size_t lo, size_t hi) const
+	{
+		sum *= 2. * M_PI / ((double)P * (double)P);
+		found[0] += sum * ((double)lo - lo0);
+		found[1] += sum * ((double)hi - hi0);
+		found[2] += sum;
+	}
+
 	/* Whether no line moves by more than rounding. */
 	static bool still(const Leg& l, const size_t* n)
 	{
@@ -86,15 +112,18 @@ struct Ramp {
 /* Frequencies between two phases that are worked out afresh. */
 enum { TURNS_FRESH = 16 };
 
-/* W lines side by side, `S` entries from one frequency to the next. */
-template <unsigned W>
-void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
+/* W lines side by side, `S` entries from one frequency to the next.  Of two volumes,
+ * a and b, first what they have to do with each other at a frequency f, in the same
+ * trip: b += i f rate a, or sum += f Re (conj(b) (-i a)); the phases do not change it. */
+template <unsigned W, unsigned Way>
+void ramped_columns(cplx* a, cplx* b, size_t P, size_t S, const double* step, const double* rate, double* sum)
 {
 	alignas(64) double at_re[W], at_im[W], by_re[W], by_im[W];
-	alignas(64) float s_re[W], s_im[W], p_re[W], p_im[W];
+	alignas(64) float s_re[W], s_im[W], p_re[W], p_im[W], r[W], part[W];
 
 	for (unsigned w = 0; w < W; w++) {
 
+		r[w] = (TURNS_CHANGE == Way) ? (float)rate[w] : 0.f;
 		s_re[w] = (float)cos(step[w]);
 		s_im[w] = (float)sin(step[w]);
 		by_re[w] = cos(step[w] * TURNS_FRESH);
@@ -103,9 +132,7 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 		at_im[w] = 0.;
 	}
 
-	const auto times = [&](size_t f, float sign) {
-
-		float* __restrict v = (float*)(a + f * S);
+	const auto turned = [&](float* __restrict v, float sign) {
 
 		MRLANG_LANES
 		for (unsigned w = 0; w < W; w++) {
@@ -115,6 +142,37 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 			v[2 * w] = re * p_re[w] - im * pi;
 			v[2 * w + 1] = re * pi + im * p_re[w];
 		}
+	};
+
+	/* Entry e, which is frequency f, at the phases or their conjugates. */
+	const auto times = [&](size_t e, float f, float sign) {
+
+		float* __restrict x = (float*)(a + e * S);
+		float* __restrict y = (float*)((TURNS_ONE == Way) ? nullptr : b + e * S);
+
+		if constexpr (TURNS_CHANGE == Way) {
+
+			MRLANG_LANES
+			for (unsigned w = 0; w < W; w++) {
+
+				const float c = f * r[w], re = x[2 * w], im = x[2 * w + 1];
+
+				y[2 * w] -= c * im;
+				y[2 * w + 1] += c * re;
+			}
+		}
+
+		if constexpr (TURNS_GATHER == Way) {
+
+			MRLANG_LANES
+			for (unsigned w = 0; w < W; w++)
+				part[w] += f * (y[2 * w] * x[2 * w + 1] - y[2 * w + 1] * x[2 * w]);
+		}
+
+		turned(x, sign);
+
+		if constexpr (TURNS_ONE != Way)
+			turned(y, sign);
 	};
 
 	for (size_t from = 0; from <= P / 2; from += TURNS_FRESH) {
@@ -128,15 +186,16 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 			p_im[w] = (float)at_im[w];
 			at_im[w] = at_re[w] * by_im[w] + at_im[w] * by_re[w];
 			at_re[w] = re;
+			part[w] = 0.f;
 		}
 
 		for (size_t k = from; (k < from + TURNS_FRESH) && (k <= P / 2); k++) {
 
 			if (k < (P + 1) / 2)
-				times(k, 1.f);
+				times(k, (float)k, 1.f);
 
 			if (0 != k)
-				times(P - k, -1.f);
+				times(P - k, -(float)k, -1.f);
 
 			MRLANG_LANES
 			for (unsigned w = 0; w < W; w++) {
@@ -147,12 +206,17 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 				p_re[w] = re;
 			}
 		}
+
+		for (unsigned w = 0; (TURNS_GATHER == Way) && (w < W); w++)
+			sum[w] += (double)part[w];
 	}
 }
 
-/* One line whose frequencies are neighbours. */
-inline void ramped_row(cplx* a, size_t P, double step)
+/* The same for one line whose frequencies are neighbours; gives the sum. */
+template <unsigned Way>
+double ramped_row(cplx* a, cplx* b, size_t P, double step, double rate)
 {
+	double sum = 0.;
 	alignas(64) float b_re[TURNS_FRESH], b_im[TURNS_FRESH];
 	const double one_re = cos(step), one_im = sin(step);
 	double re = 1., im = 0.;
@@ -187,13 +251,35 @@ inline void ramped_row(cplx* a, size_t P, double step)
 
 			const float c = (float)re, s = (float)im;
 			const unsigned many = (end - from < TURNS_FRESH) ? (unsigned)(end - from) : TURNS_FRESH;
+			const float f0 = (float)from - (side ? (float)P : 0.f), r = (float)rate;
 			float* __restrict v = (float*)(a + from);
+			float* __restrict u = (float*)((TURNS_ONE == Way) ? nullptr : b + from);
+
+			if constexpr (TURNS_GATHER == Way) {
+
+				float part = 0.f;
+
+				_Pragma("omp simd reduction(+ : part)")
+				for (unsigned i = 0; i < many; i++)
+					part += (f0 + (float)(int)i) * (u[2 * i] * v[2 * i + 1] - u[2 * i + 1] * v[2 * i]);
+
+				sum += (double)part;
+			}
 
 			MRLANG_LANES
 			for (unsigned i = 0; i < many; i++) {
 
 				const float p = c * b_re[i] - s * b_im[i], q = c * b_im[i] + s * b_re[i];
 				const float x = v[2 * i], y = v[2 * i + 1];
+
+				if constexpr (TURNS_ONE != Way) {
+
+					const float d = (TURNS_CHANGE == Way) ? r * (f0 + (float)(int)i) : 0.f;
+					const float z = u[2 * i] - d * y, t = u[2 * i + 1] + d * x;
+
+					u[2 * i] = z * p - t * q;
+					u[2 * i + 1] = z * q + t * p;
+				}
 
 				v[2 * i] = x * p - y * q;
 				v[2 * i + 1] = x * q + y * p;
@@ -202,6 +288,8 @@ inline void ramped_row(cplx* a, size_t P, double step)
 			on(re, im, far_re, far_im);
 		}
 	}
+
+	return sum;
 }
 
 /* `many` neighbours from place g on, by the kernel's load and store: summed
@@ -219,33 +307,67 @@ void turns_in(const Op op, size_t g, size_t many, cplx* __restrict v)
 		for (size_t i = 0; i < many; i++)
 			v[i] = cadd(v[i], op.load(c, g + i));
 	}
+
+	MRLANG_APART
+	for (size_t i = 0; i < (Op::Taken ? many : 0); i++)
+		v[i] = op.taken(g + i, v[i]);
 }
 
-/* `v` may be the first coil's place in the output, which is written last. */
+/* `v` may be the first coil's place in the output.  What all coils are given is worked
+ * out once for them, a few entries at a time. */
 template <bool Coils, class Op>
 void turns_out(const Op op, size_t g, size_t many, const cplx* v)
 {
-	for (size_t c = Coils ? op.coils : 1; 0 < c--;) {
+	enum { FEW = 256 };
+	cplx held[FEW];
+
+	for (size_t from = 0; from < many; from += FEW) {
+
+		const size_t few = (many - from < FEW) ? (many - from) : FEW, at = g + from;
 
 		MRLANG_APART
-		for (size_t i = 0; i < many; i++)
-			op.store(c, g + i, v[i]);
+		for (size_t i = 0; i < few; i++)
+			held[i] = op.given(at + i, v[from + i]);
+
+		for (size_t c = 0; c < (Coils ? op.coils : 1); c++) {
+
+			MRLANG_APART
+			for (size_t i = 0; i < few; i++)
+				op.store(c, at + i, held[i]);
+		}
 	}
 }
 
-/* The legs over one volume.  Between trips it lies in the output (in the first
- * coil's, where there are several).  Where the answer is added to what the output
- * holds, in the input, if nobody needs that any more, or in a volume of its own. */
-template <bool In, bool Out, class Op>
-int turn_volume(const Op& op, const Leg* legs, unsigned count)
+/* Entries of a volume from one place to another, mostly a tile's width of them: said to
+ * the compiler, that is a few moves and no call (2 of 25 ms for a volume, against 5). */
+inline void turns_copy(cplx* to, const cplx* from, size_t many)
 {
+	if (to == from)
+		return;
+
+	if (MRLANG_TURNS_TILE == many)
+		memcpy((void*)to, from, sizeof(cplx) * MRLANG_TURNS_TILE);
+	else
+		memcpy((void*)to, from, sizeof(cplx) * many);
+}
+
+/* The legs over one volume, or over two.  Between trips a volume lies in the output
+ * (in the first coil's, where there are several).  Where the answer is added to what
+ * the output holds, or there is none, in the input, if nobody needs that any more, or
+ * in memory of its own.  Of two, the input may lack the second, which is zero then,
+ * and the output the first, which nobody wants. */
+template <bool In, bool Out, unsigned Way, class Op>
+int turn_volumes(const Op* op, const Leg* legs, unsigned count)
+{
+	constexpr unsigned N = turns_volumes<Way>::count;
+	constexpr bool Gathers = (TURNS_GATHER == Way), Changes = (TURNS_CHANGE == Way);
 	std::vector<Ramp> kept;
 
 	for (unsigned l = 0; l < count; l++)
-		if (!Ramp::still(legs[l], op.n))
-			kept.push_back(Ramp(legs[l], op.n));
+		if (Gathers || !Ramp::still(legs[l], op[0].n) || (Changes && !Ramp::still(legs[l].rate(), op[0].n)))
+			kept.push_back(Ramp(legs[l], op[0].n));
 
-	const size_t nz = op.n[0], ny = op.n[1], nx = op.n[2];
+	const size_t nz = op[0].n[0], ny = op[0].n[1], nx = op[0].n[2];
 	std::vector<size_t> cuts(1, 0);
 
 	for (size_t l = 1; l < kept.size(); l++)
@@ -255,42 +377,72 @@ int turn_volume(const Op& op, const Leg* legs, unsigned count)
 	cuts.push_back(kept.size());
 
 	const size_t trips = cuts.size() - 1;
-	const bool stays = Op::Plain && !op.adds; /* what the last trip leaves is the answer */
-	std::vector<cplx> own;
-	cplx* work = op.dst;
+	std::vector<cplx> own[N];
+	cplx* work[N];
+	bool there[N], stays[N];	/* what the last trip leaves is the answer */
 
-	if (op.adds && (1 < trips)) {
+	for (unsigned v = 0; v < N; v++) {
 
-		if (!In && op.spends) {
+		there[v] = (nullptr != op[v].dst);
+		stays[v] = there[v] && Op::Plain && !op[v].adds;
+		work[v] = op[v].dst;
 
-			work = const_cast<cplx*>(op.src);
+		if (there[v] && (!op[v].adds || (1 == trips)))
+			continue;
+
+		if (!In && op[v].spends && (nullptr != op[v].src)) {
+
+			work[v] = const_cast<cplx*>(op[v].src);
 
 		} else {
 
-			own.resize(op.V);
-			work = own.data();
+			own[v].resize(op[v].V);
+			work[v] = own[v].data();
 		}
 	}
+
+	std::vector<double> sums(Gathers ? 3 * kept.size() : 0, 0.);
+	std::mutex adding;
+
+	/* What a thread found, of the legs from..to. */
+	const auto found = [&](const double* mine, size_t from, size_t to) {
+
+		if (!Gathers)
+			return;
+
+		const std::lock_guard<std::mutex> lock(adding);
+
+		for (size_t i = 3 * from; i < 3 * to; i++)
+			sums[i] += mine[i - 3 * from];
+	};
 
 	for (size_t t = 0; t < trips; t++) {
 
 		const size_t from = cuts[t], to = cuts[t + 1];
 		const bool first = (0 == t), last = (t + 1 == trips);
 
-		const auto fetch = [&](size_t g, size_t many, cplx* v) {
+		const auto fetch = [&](unsigned v, size_t g, size_t many, cplx* to) {
 
-			if (first)
-				turns_in<In>(op, g, many, v);
+			if (!first)
+				turns_copy(to, work[v] + g, many);
+			else if (nullptr != op[v].src)
+				(In || Op::Taken) ? turns_in<In>(op[v], g, many, to) : turns_copy(to, op[v].src + g, many);
 			else
-				memcpy((void*)v, work + g, sizeof(cplx) * many);
+				memset((void*)to, 0, sizeof(cplx) * many);
 		};
 
-		const auto put = [&](size_t g, size_t many, const cplx* v) {
+		const auto put = [&](unsigned v, size_t g, size_t many, const cplx* from) {
 
-			if (last)
-				turns_out<Out>(op, g, many, v);
-			else
-				memcpy((void*)(work + g), v, sizeof(cplx) * many);
+			if (!last || stays[v])
+				turns_copy(work[v] + g, from, many);
+			else if (there[v])
+				turns_out<Out>(op[v], g, many, from);
+		};
+
+		/* Volumes that a transform has nothing to do for: zero still, or not wanted. */
+		const auto idle = [&](unsigned v, size_t l, bool forward) {
+
+			return forward ? (first && (from == l) && (nullptr == op[v].src)) : (last && (l + 1 == to) && !there[v]);
 		};
 
 		if ((from == to) || (2 == kept[from].leg.axis)) {
@@ -298,35 +450,62 @@ int turn_volume(const Op& op, const Leg* legs, unsigned count)
 			/* Along the innermost axis a few rows at a time, where they lie
 			 * if they have a place. */
 			const size_t rows = nz * ny, T = 8;
-			const bool here = !op.adds || !last;
 			const int64_t strides[2] = { (int64_t)nx, 1 };
 
 			over_threads((rows + T - 1) / T, [&](size_t begin, size_t end) {
 
-				std::vector<cplx> room(here ? 0 : T * nx);
+				std::vector<cplx> room[N];
+				std::vector<double> mine(Gathers ? 3 * (to - from) : 0, 0.);
+				bool here[N];
+
+				for (unsigned v = 0; v < N; v++) {
+
+					here[v] = !last || !there[v] || !op[v].adds;
+					room[v].resize(here[v] ? 0 : T * nx);
+				}
 
 				for (size_t u = begin; u < end; u++) {
 
 					const size_t r0 = u * T, high = (rows - r0 < T) ? (rows - r0) : T;
 					const int64_t shape[2] = { (int64_t)high, (int64_t)nx };
-					cplx* const v = here ? work + r0 * nx : room.data();
+					cplx* x[N];
 
-					if (first || !here)
-						fetch(r0 * nx, high * nx, v);
+					for (unsigned v = 0; v < N; v++) {
+
+						x[v] = here[v] ? work[v] + r0 * nx : room[v].data();
+
+						if (first || !here[v])
+							fetch(v, r0 * nx, high * nx, x[v]);
+					}
 
 					for (size_t l = from; l < to; l++) {
 
-						mrlang_cpu_fft_strided_f32(v, 2, shape, strides, 2, 1, 1.0, 1);
+						for (unsigned v = 0; v < N; v++)
+							if (!idle(v, l, true))
+								mrlang_cpu_fft_strided_f32(x[v], 2, shape, strides, 2, 1, 1.0, 1);
 
-						for (size_t r = 0; r < high; r++)
-							ramped_row(v + r * nx, nx, kept[l].step((r0 + r) % ny, (r0 + r) / ny));
+						for (size_t r = 0; r < high; r++) {
 
-						mrlang_cpu_fft_strided_f32(v, 2, shape, strides, 2, 0, 1.0 / (double)nx, 1);
+							const size_t lo = (r0 + r) % ny, hi = (r0 + r) / ny;
+
+							const double rate = Changes ? Ramp(kept[l].leg.rate(), op[0].n).step(lo, hi) : 0.;
+							const double sum = ramped_row<Way>(x[0] + r * nx, (1 < N) ? x[N - 1] + r * nx : nullptr, nx, kept[l].step(lo, hi), rate);
+
+							if (Gathers)
+								kept[l].gathered(&mine[3 * (l - from)], sum, lo, hi);
+						}
+
+						for (unsigned v = 0; v < N; v++)
+							if (!idle(v, l, false))
+								mrlang_cpu_fft_strided_f32(x[v], 2, shape, strides, 2, 0, 1.0 / (double)nx, 1);
 					}
 
-					if (last && !stays)
-						turns_out<Out>(op, r0 * nx, high * nx, v);
+					for (unsigned v = 0; v < N; v++)
+						if (last && there[v] && !stays[v])
+							turns_out<Out>(op[v], r0 * nx, high * nx, x[v]);
 				}
+
+				found(mine.data(), from, to);
 			});
 
 			continue;
@@ -337,51 +516,75 @@ int turn_volume(const Op& op, const Leg* legs, unsigned count)
 
 		over_threads((nx + T - 1) / T, [&](size_t begin, size_t end) {
 
-			std::vector<cplx> room(nz * ny * T);
+			std::vector<cplx> room[N];
+			std::vector<double> mine(Gathers ? 3 * (to - from) : 0, 0.);
+
+			for (unsigned v = 0; v < N; v++)
+				room[v].resize(nz * ny * T);
 
 			for (size_t u = begin; u < end; u++) {
 
 				const size_t x0 = u * T, wide = (nx - x0 < T) ? (nx - x0) : T;
 
-				for (size_t r = 0; r < nz * ny; r++) {
+				for (unsigned v = 0; v < N; v++) {
 
-					fetch(r * nx + x0, wide, room.data() + r * T);
+					for (size_t r = 0; r < nz * ny; r++) {
 
-					for (size_t w = wide; w < T; w++)
-						room[r * T + w] = czero();
+						fetch(v, r * nx + x0, wide, room[v].data() + r * T);
+
+						for (size_t w = wide; w < T; w++)
+							room[v][r * T + w] = czero();
+					}
 				}
 
 				for (size_t l = from; l < to; l++) {
 
 					const Ramp& ramp = kept[l];
+					const Ramp rate(Changes ? ramp.leg.rate() : ramp.leg, op[0].n);
 					const bool y = (1 == ramp.leg.axis);
 					const int64_t along[2][3] = { { (int64_t)nz, (int64_t)(ny * T), 0 }, { (int64_t)nz, (int64_t)ny, (int64_t)T } };
 					const int64_t apart[2][3] = { { (int64_t)(ny * T), 1, 0 }, { (int64_t)(ny * T), (int64_t)T, 1 } };
 					const auto transform = [&](int64_t forward, double scale) {
 
-						mrlang_cpu_fft_strided_f32(room.data(), y ? 3 : 2, along[y], apart[y], y ? 2 : 1, forward, scale, 1);
+						for (unsigned v = 0; v < N; v++)
+							if (!idle(v, l, 0 != forward))
+								mrlang_cpu_fft_strided_f32(room[v].data(), y ? 3 : 2, along[y], apart[y], y ? 2 : 1, forward, scale, 1);
 					};
 
 					transform(1, 1.);
 
 					for (size_t o = 0; o < (y ? nz : ny); o++) {
 
-						double step[MRLANG_TURNS_TILE];
+						const size_t at = o * (y ? ny * T : T), S = y ? T : ny * T;
+						double step[MRLANG_TURNS_TILE], by[MRLANG_TURNS_TILE], sum[MRLANG_TURNS_TILE] = {};
 
 						for (size_t w = 0; w < T; w++)
 							step[w] = ramp.step(x0 + w, o);
 
-						ramped_columns<MRLANG_TURNS_TILE>(room.data() + o * (y ? ny * T : T), ramp.P, y ? T : ny * T, step);
+						for (size_t w = 0; Changes && (w < T); w++)
+							by[w] = rate.step(x0 + w, o);
+
+						ramped_columns<MRLANG_TURNS_TILE, Way>(room[0].data() + at, (1 < N) ? room[N - 1].data() + at : nullptr, ramp.P, S, step, by, sum);
+
+						for (size_t w = 0; Gathers && (w < wide); w++)
+							ramp.gathered(&mine[3 * (l - from)], sum[w], x0 + w, o);
 					}
 
 					transform(0, 1. / (double)ramp.P);
 				}
 
-				for (size_t r = 0; r < nz * ny; r++)
-					put(r * nx + x0, wide, room.data() + r * T);
+				for (unsigned v = 0; v < N; v++)
+					for (size_t r = 0; r < nz * ny; r++)
+						put(v, r * nx + x0, wide, room[v].data() + r * T);
 			}
+
+			found(mine.data(), from, to);
 		});
 	}
+
+	for (size_t l = 0; Gathers && (l < kept.size()); l++)
+		for (unsigned i = 0; i < 3; i++)
+			kept[l].leg.by[i] += sums[3 * l + i];
 
 	return 0;
 }
@@ -397,6 +600,7 @@ struct Leg {
 	const double* rows[MOST];
 	float signs[MOST];
 	unsigned many;
+	double* by;	/* of a `mri.dual_ramp`: what the numbers change by, or where the sums go */
 
 	void add(const double* row, double sign)
 	{
@@ -408,6 +612,17 @@ struct Leg {
 
 		many++;
 	}
+
+	void change(double* row) { by = row; }
+};
+
+/* The volumes as the kernel takes them: how each is loaded and stored, and where it
+ * lies between the passes. */
+template <unsigned Way, class Op>
+struct Volumes {
+
+	Op op[turns_volumes<Way>::count];
+	cplx* work[turns_volumes<Way>::count];
 };
 
 /* What a pass does at a frequency of a line that moves `by` places: `there_and_back`
@@ -431,21 +646,206 @@ struct MovedLine {
 	}
 };
 
-/* A pass of one leg: a block has T lines side by side, transforms them, turns
- * every frequency, transforms them back and puts them down (`k_shear` in
- * runtime/cuda/rigid.cu).  The first pass takes what the kernel loads, summed over
- * the coils, and the last gives what it stores. */
-template <bool In, bool Out, class Op, class L>
-MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool first, bool last, L l, const cplx* table,
+/* What the numbers of a leg give for the line at (lo, hi), counted from the centre. */
+struct Numbers {
+
+	float lo, hi, moved;
+
+	MRLANG_DEVICE float operator()(float at_lo, float at_hi) const { return moved + lo * at_lo + hi * at_hi; }
+};
+
+/* The two volumes of `mri.dual_ramp` at their frequencies, line c of the first and
+ * line c + W of the second: `there_and_back` for both at once, since what is added to
+ * the second, or summed, needs the first.  `At` as `Numbers`; the sums are the
+ * thread's, still without their scale. */
+struct Pair {
+
+	Numbers by, rate;
+	unsigned P;
+	double lo, hi, sum;
+
+	/* Frequency f of a line, whose sum is `part`. */
+	template <bool Gathers>
+	MRLANG_DEVICE void mid(float moves, float changes, unsigned f, cplx& a, cplx& b, float& part) const
+	{
+		const float k = (float)((f < (P + 1) / 2) ? (int)f : (int)f - (int)P), turns = -2.f * (k / (float)P);
+		const cplx turn = turn_of(turns * moves);
+
+		if (Gathers) {
+
+			part += k * (b.x * a.y - b.y * a.x);
+
+		} else {
+
+			const float c = (float)M_PI * turns * changes;
+
+			b = cplx{ b.x - c * a.y, b.y + c * a.x };
+		}
+
+		a = cmul(a, turn);
+		b = cmul(b, turn);
+	}
+
+	MRLANG_DEVICE void add(float part, float at_lo, float at_hi)
+	{
+		const double p = (double)part;
+
+		lo += p * (double)at_lo;
+		hi += p * (double)at_hi;
+		sum += p;
+	}
+};
+
+/* `turned_round` for both. */
+template <unsigned S, bool Gathers, class L, class Where>
+MRLANG_DEVICE void paired_round(cplx* tile, Row Q, unsigned W, L l, unsigned live, unsigned tid, unsigned nthreads, const Where& where, Pair& pair)
+{
+	constexpr unsigned run = 1u << S;
+	const unsigned items = (l.P >> S) * W, apart = l.P >> S;
+
+	for (unsigned k = tid; k < items; k += nthreads) {
+
+		unsigned c, m;
+		split(k, W, &c, &m);
+
+		if (c >= live)
+			continue;
+
+		const unsigned base = m << S;
+		const auto p = spots_of<(S > 3)>(Q, base, 0, c);
+		cplx* const at = tile + p.first;
+		cplx a[run], b[run];
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++) {
+
+			a[i] = at[p[i]];
+			b[i] = at[p[i] + W];
+		}
+
+		butterfly<S>::forward(a);
+		butterfly<S>::forward(b);
+
+		float at_lo, at_hi, part = 0.f;
+		where(c, at_lo, at_hi);
+
+		const float moves = pair.by(at_lo, at_hi), changes = Gathers ? 0.f : pair.rate(at_lo, at_hi);
+		const unsigned low = order(l, base);
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++)
+			pair.template mid<Gathers>(moves, changes, low + reversed(i, S) * apart, a[i], b[i], part);
+
+		if (Gathers)
+			pair.add(part, at_lo, at_hi);
+
+		butterfly<S>::inverse(a);
+		butterfly<S>::inverse(b);
+
+		const auto back = again(p);
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < run; i++) {
+
+			at[back[i]] = a[i];
+			at[back[i] + W] = b[i];
+		}
+	}
+}
+
+/* `zero`: the first volume alone is there, `alone`: the second alone is wanted. */
+template <bool Gathers, class L, class W2, class Where>
+MRLANG_DEVICE void there_and_back_paired(cplx* tile, Row Q, unsigned W, L l, W2 tw, unsigned live, bool zero, bool alone,
+		unsigned tid, unsigned nthreads, const Where& where, Pair& pair)
+{
+	const Passes passes = passes_of(l.log2 - before(l, l.P));
+	const unsigned last = passes.steps(passes.count - 1);
+	const bool round = !l.bare && (last >= 3) && (l.P > (1u << last));
+
+	forward(tile, Q, zero ? W : 2 * W, l, tw, l.P, tid, nthreads, round ? 1 : 0);
+
+	if (!round) {
+
+		for (unsigned k = tid; k < l.P * W; k += nthreads) {
+
+			unsigned c, e;
+			split(k, W, &c, &e);
+
+			if (c >= live)
+				continue;
+
+			cplx* const at = tile + (size_t)e * Q + c;
+			float at_lo, at_hi, part = 0.f;
+
+			where(c, at_lo, at_hi);
+			pair.template mid<Gathers>(pair.by(at_lo, at_hi), Gathers ? 0.f : pair.rate(at_lo, at_hi), order(l, e), at[0], at[W], part);
+
+			if (Gathers)
+				pair.add(part, at_lo, at_hi);
+		}
+
+	} else if (3 == last) {
+
+		paired_round<3, Gathers>(tile, Q, W, l, live, tid, nthreads, where, pair);
+
+	} else {
+
+		paired_round<4, Gathers>(tile, Q, W, l, live, tid, nthreads, where, pair);
+	}
+
+	MRLANG_SYNC();
+	inverse(alone ? tile + W : tile, Q, alone ? W : 2 * W, l, tw, l.P, tid, nthreads, round ? 1 : 0);
+}
+
+/* A block's sums to the leg's, over shared memory that is free by then. */
+MRLANG_DEVICE void turns_total(double* found, const Pair& pair, double* room, unsigned tid, unsigned nthreads)
+{
+	const double scale = 2. * M_PI / ((double)pair.P * (double)pair.P);
+
+	MRLANG_SYNC();
+	room[3 * tid] = pair.lo * scale;
+	room[3 * tid + 1] = pair.hi * scale;
+	room[3 * tid + 2] = pair.sum * scale;
+
+	for (unsigned n = nthreads; n > 1; n = (n + 1) / 2) {
+
+		MRLANG_SYNC();
+
+		for (unsigned i = 0; (tid < n / 2) && (i < 3); i++)
+			room[3 * tid + i] += room[3 * (tid + (n + 1) / 2) + i];
+	}
+
+	MRLANG_SYNC();
+
+	if (0 != tid)
+		return;
+
+	for (unsigned i = 0; i < 3; i++) {
+#ifdef __CUDA_ARCH__
+		atomicAdd(found + i, room[i]);
+#else
+		found[i] += room[i];
+#endif
+	}
+}
+
+/* A pass of one leg: a block has T lines side by side, of two volumes half of them
+ * each, transforms them, turns every frequency, transforms them back and puts them
+ * down (`shear_ramp` of bartorch's rows.cu).  The first pass takes what the kernel
+ * loads, summed over the coils, and the last gives what it stores. */
+template <bool In, bool Out, unsigned Way, class Op, class L>
+MRLANG_DEVICE void turned_block(const Volumes<Way, Op>& all, const Leg& leg, bool first, bool last, L l, const cplx* table,
 		unsigned T, cplx* smem, size_t block, unsigned tid, unsigned nthreads)
 {
-	const unsigned P = l.P;
+	constexpr unsigned N = turns_volumes<Way>::count;
+	const Op& op = all.op[0];
+	const unsigned P = l.P, W = T / N;
 	const Row Q = row_across(T);
 	const Roots turns{ smem };
 	const unsigned nx = (unsigned)op.n[2], ny = (unsigned)op.n[1], nz = (unsigned)op.n[0];
 	const bool inner = (2 == leg.axis);
 
-	float lo = 0.f, hi = 0.f, moved = 0.f;
+	Numbers by = { 0.f, 0.f, 0.f };
 
 	/* All of them named: an array indexed at run time is the card's memory. */
 	MRLANG_UNROLL
@@ -454,17 +854,17 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 		if (i >= leg.many)
 			continue;
 
-		lo += leg.signs[i] * (float)leg.rows[i][0];
-		hi += leg.signs[i] * (float)leg.rows[i][1];
-		moved += leg.signs[i] * (float)leg.rows[i][2];
+		by.lo += leg.signs[i] * (float)leg.rows[i][0];
+		by.hi += leg.signs[i] * (float)leg.rows[i][1];
+		by.moved += leg.signs[i] * (float)leg.rows[i][2];
 	}
 
 	/* Line c starts at `start` + c `next` and goes on by `step`. */
-	const unsigned tiles = (nx + T - 1) / T, b = (unsigned)block;
-	const unsigned across = inner ? 0 : b % tiles * T, other = inner ? 0 : b / tiles;
+	const unsigned tiles = (nx + W - 1) / W, b = (unsigned)block;
+	const unsigned across = inner ? 0 : b % tiles * W, other = inner ? 0 : b / tiles;
 	const size_t step = inner ? 1 : ((1 == leg.axis) ? nx : (size_t)ny * nx), next = inner ? nx : 1;
-	const size_t start = inner ? block * T * nx : ((1 == leg.axis) ? (size_t)other * ny * nx : (size_t)other * nx) + across;
-	const size_t lines = inner ? (size_t)ny * nz : nx, from = inner ? block * T : across;
+	const size_t start = inner ? block * W * nx : ((1 == leg.axis) ? (size_t)other * ny * nx : (size_t)other * nx) + across;
+	const size_t lines = inner ? (size_t)ny * nz : nx, from = inner ? block * W : across;
 
 	/* Neighbouring threads have neighbours in memory. */
 	const auto place = [&](unsigned k, unsigned& j, unsigned& c) {
@@ -476,38 +876,50 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 
 		} else {
 
-			j = k / T;
-			c = k - j * T;
+			j = k / W;
+			c = k - j * W;
 		}
 	};
 
-	const auto fetched = [&](size_t g) {
+	const auto fetched = [&](unsigned v, size_t g) {
 
-		cplx v = first ? op.load(0, g) : work[g];
+		if (!first)
+			return all.work[v][g];
 
-		for (size_t i = 1; In && first && (i < op.coils); i++)
-			v = cadd(v, op.load(i, g));
+		if ((0 < v) && (nullptr == all.op[v].src))
+			return czero();
 
-		return v;
+		cplx x = all.op[v].load(0, g);
+
+		for (size_t i = 1; In && (i < op.coils); i++)
+			x = cadd(x, all.op[v].load(i, g));
+
+		return all.op[v].taken(g, x);
 	};
 
-	const auto given = [&](size_t g, cplx v) {
+	const auto given = [&](unsigned v, size_t g, cplx x) {
 
-		if (!last)
-			work[g] = v;
-		else
+		if (!last) {
+
+			all.work[v][g] = x;
+
+		} else if ((TURNS_ONE == Way) || (nullptr != all.op[v].dst)) {
+
+			x = all.op[v].given(g, x);
+
 			for (size_t i = Out ? op.coils : 1; 0 < i--;)
-				op.store(i, g, v);
+				all.op[v].store(i, g, x);
+		}
 	};
 
 	/* A leg that moves nothing, as two of a rotation's five about one axis: only
 	 * what comes from elsewhere or goes there has to be touched. */
-	if (fabsf(lo) * (float)(inner ? ny : nx) + fabsf(hi) * (float)((0 == leg.axis) ? ny : nz) + fabsf(moved) <= 1.e-9f) {
+	if ((TURNS_ONE == Way) && (fabsf(by.lo) * (float)(inner ? ny : nx) + fabsf(by.hi) * (float)((0 == leg.axis) ? ny : nz) + fabsf(by.moved) <= 1.e-9f)) {
 
 		if (!first && (!last || (!Out && Op::Plain && !op.adds)))
 			return;
 
-		for (unsigned k = tid; k < P * T; k += nthreads) {
+		for (unsigned k = tid; k < P * W; k += nthreads) {
 
 			unsigned j, c;
 
@@ -517,7 +929,7 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 
 				const size_t g = start + c * next + j * step;
 
-				given(g, fetched(g));
+				given(0, g, fetched(0, g));
 			}
 		}
 
@@ -526,37 +938,62 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 
 	cplx* tile = staged(smem, table, l, tid, nthreads);
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
+	for (unsigned k = tid; k < P * W; k += nthreads) {
 
 		unsigned j, c;
 
 		place(k, j, c);
 
-		cplx v = czero();
+		MRLANG_UNROLL
+		for (unsigned v = 0; v < N; v++) {
 
-		if (from + c < lines)
-			v = fetched(start + c * next + j * step);
+			cplx x = czero();
 
-		tile[(size_t)j * Q + c] = v;
+			if (from + c < lines)
+				x = fetched(v, start + c * next + j * step);
+
+			tile[(size_t)j * Q + v * W + c] = x;
+		}
 	}
 
 	MRLANG_SYNC();
 
 	const int mid_lo = (int)((inner ? ny : nx) / 2), mid_hi = (int)(((0 == leg.axis) ? ny : nz) / 2);
-	const unsigned live = (from >= lines) ? 0 : ((lines - from < T) ? (unsigned)(lines - from) : T);
+	const unsigned live = (from >= lines) ? 0 : ((lines - from < W) ? (unsigned)(lines - from) : W);
 
-	there_and_back(tile, Q, T, l, turns, P, 0, live, tid, nthreads, [&](unsigned c) {
+	const auto where = [&](unsigned c, float& at_lo, float& at_hi) {
 
-		const unsigned row = inner ? b * T + c : 0;
-		const int at_lo = inner ? (int)(row % ny) : (int)(across + c), at_hi = inner ? (int)(row / ny) : (int)other;
+		const unsigned row = inner ? b * W + c : 0;
 
-		return MovedLine::At{ moved + lo * (float)(at_lo - mid_lo) + hi * (float)(at_hi - mid_hi), 0 };
+		at_lo = (float)((inner ? (int)(row % ny) : (int)(across + c)) - mid_lo);
+		at_hi = (float)((inner ? (int)(row / ny) : (int)other) - mid_hi);
+	};
 
-	}, MovedLine{ P });
+	const bool alone = (TURNS_ONE != Way) && last && (nullptr == op.dst);
+	Pair pair = { by, { 0.f, 0.f, 0.f }, P, 0., 0., 0. };
+
+	if constexpr (TURNS_ONE == Way) {
+
+		there_and_back(tile, Q, T, l, turns, P, 0, live, tid, nthreads, [&](unsigned c) {
+
+			float at_lo, at_hi;
+
+			where(c, at_lo, at_hi);
+			return MovedLine::At{ by(at_lo, at_hi), 0 };
+
+		}, MovedLine{ P });
+
+	} else {
+
+		if (TURNS_CHANGE == Way)
+			pair.rate = { (float)leg.by[0], (float)leg.by[1], (float)leg.by[2] };
+
+		there_and_back_paired<TURNS_GATHER == Way>(tile, Q, W, l, turns, live, first && (nullptr == all.op[N - 1].src), alone, tid, nthreads, where, pair);
+	}
 
 	const float scale = 1.f / (float)P;
 
-	for (unsigned k = tid; k < P * T; k += nthreads) {
+	for (unsigned k = tid; k < P * W; k += nthreads) {
 
 		unsigned j, c;
 
@@ -565,31 +1002,52 @@ MRLANG_DEVICE void turned_block(const Op& op, const Leg& leg, cplx* work, bool f
 		if (from + c >= lines)
 			continue;
 
-		given(start + c * next + j * step, cscale(tile[(size_t)j * Q + c], scale));
+		MRLANG_UNROLL
+		for (unsigned v = 0; v < N; v++)
+			if ((0 < v) || !alone)
+				given(v, start + c * next + j * step, cscale(tile[(size_t)j * Q + v * W + c], scale));
 	}
+
+	if (TURNS_GATHER == Way)
+		turns_total(leg.by, pair, reinterpret_cast<double*>(smem), tid, nthreads);
+}
+
+/* The shared memory of a block, with room for `turns_total`. */
+template <unsigned Way>
+size_t turns_shared(unsigned P, unsigned T, unsigned threads)
+{
+	const size_t lines = shared_of(P, T);
+
+	if (TURNS_GATHER != Way)
+		return lines;
+
+	const size_t sums = 3 * sizeof(double) * threads;
+
+	return (lines < sums) ? sums : lines;
 }
 
 #ifdef __CUDACC__
 
-template <bool In, bool Out, class Op, class L>
-__global__ MRLANG_REGISTERS(L) void turned_kernel(Op op, Leg leg, cplx* work, bool first, bool last, L l, const cplx* table, unsigned T)
+/* Two runs of sixteen values at once are 64 registers themselves: with 64 in all some of
+ * them were on the stack. */
+template <bool In, bool Out, unsigned Way, class Op, class L, class As = typename std::conditional<TURNS_ONE == Way, L, Heavy>::type>
+__global__ MRLANG_REGISTERS(As) void turned_kernel(Volumes<Way, Op> all, Leg leg, bool first, bool last, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	turned_block<In, Out>(op, leg, work, first, last, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
+	turned_block<In, Out, Way>(all, leg, first, last, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
 }
 
-template <bool In, bool Out, class Op>
-bool turned_pass(const Op& op, const Leg& leg, cplx* work, bool first, bool last, Length l, const cplx* table, unsigned T, size_t blocks)
+template <bool In, bool Out, unsigned Way, class Op>
+bool turned_pass(const Volumes<Way, Op>& all, const Leg& leg, bool first, bool last, Length l, const cplx* table, unsigned T, size_t blocks)
 {
 	return by_length(l, [&] (auto l) {
 
 		using L = decltype(l);
-		static const Room room = room_of(turned_kernel<In, Out, Op, L>);
-		const size_t shared = shared_of(l.P, T);
-		unsigned threads = ((0 != tune().threads) || (0 == room.registers)) ? threads_for(l.P) : filling(room.registers, shared);
+		static const Room room = room_of(turned_kernel<In, Out, Way, Op, L>);
+		unsigned threads = ((0 != tune().threads) || (0 == room.registers)) ? threads_for(l.P) : filling(room.registers, shared_of(l.P, T));
 
 		threads = (threads > room.most) ? room.most / 32 * 32 : threads;
-		turned_kernel<In, Out, Op, L><<<(unsigned)blocks, threads, shared, stream()>>>(op, leg, work, first, last, l, table, T);
+		turned_kernel<In, Out, Way, Op, L><<<(unsigned)blocks, threads, turns_shared<Way>(l.P, T, threads), stream()>>>(all, leg, first, last, l, table, T);
 		return cudaSuccess == cudaGetLastError();
 	});
 }
@@ -602,16 +1060,16 @@ bool turned_pass(const Op& op, const Leg& leg, cplx* work, bool first, bool last
 #define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
 #endif
 
-template <bool In, bool Out, class Op>
-bool turned_pass(const Op& op, const Leg& leg, cplx* work, bool first, bool last, Length l, const cplx* table, unsigned T, size_t blocks)
+template <bool In, bool Out, unsigned Way, class Op>
+bool turned_pass(const Volumes<Way, Op>& all, const Leg& leg, bool first, bool last, Length l, const cplx* table, unsigned T, size_t blocks)
 {
-	std::vector<cplx> smem(shared_of(l.P, T) / sizeof(cplx));
+	std::vector<cplx> smem(turns_shared<Way>(l.P, T, l.P * T) / sizeof(cplx));
 
 	for (size_t b = 0; b < blocks; b++) {
 
 		const auto run = [&](unsigned tid, unsigned nthreads) {
 
-			turned_block<In, Out>(op, leg, work, first, last, l, table, T, smem.data(), b, tid, nthreads);
+			turned_block<In, Out, Way>(all, leg, first, last, l, table, T, smem.data(), b, tid, nthreads);
 		};
 
 		MRLANG_FOLD_BLOCK(l.P * T, run);
@@ -622,24 +1080,25 @@ bool turned_pass(const Op& op, const Leg& leg, cplx* work, bool first, bool last
 
 #endif
 
-/* The legs over one volume, which lies between them where it does on a
+/* The legs over one volume or two, which lie between them where they do on a
  * processor.  1: a length whose transform is not one of these, or more ramps to a
  * leg than one can have; nothing is written then. */
-template <bool In, bool Out, class Op>
-int turn_volume(const Op& op, const Leg* legs, unsigned count)
+template <bool In, bool Out, unsigned Way, class Op>
+int turn_volumes(const Op* op, const Leg* legs, unsigned count)
 {
+	constexpr unsigned N = turns_volumes<Way>::count;
 	unsigned kept[8], many = 0;
 
 	for (unsigned i = 0; i < count; i++) {
 
-		const unsigned P = (unsigned)op.n[legs[i].axis];
+		const unsigned P = (unsigned)op[0].n[legs[i].axis];
 		Length l;
 
 		if (1 == P)	/* nothing moves along an axis of one place */
 			continue;
 
 		if ((8 == many) || (legs[i].many > Leg::MOST) || !length_of(P, &l) || (nullptr == twiddles(P))
-				|| (0 == ((2 == legs[i].axis) ? row_tile_of(P) : tile_of(P))))
+				|| (N > ((2 == legs[i].axis) ? row_tile_of(P) : tile_of(P))))
 			return 1;
 
 		kept[many++] = i;
@@ -651,29 +1110,38 @@ int turn_volume(const Op& op, const Leg* legs, unsigned count)
 	if (queried())	/* every pass reads its lines before it writes them */
 		return ABLE | IN_PLACE | ADDS;
 
-	cplx* work = op.dst;
+	Volumes<Way, Op> all;
 
-	if (op.adds && (1 < many)) {
+	for (unsigned v = 0; v < N; v++) {
 
-		work = (!In && op.spends) ? const_cast<cplx*>(op.src) : (cplx*)scratch(0, op.V * sizeof(cplx));
+		all.op[v] = op[v];
+		all.work[v] = op[v].dst;
 
-		if (nullptr == work)
+		if ((nullptr != op[v].dst) && (!op[v].adds || (1 == many)))
+			continue;
+
+		if (!In && op[v].spends && (nullptr != op[v].src))
+			all.work[v] = const_cast<cplx*>(op[v].src);
+		else
+			all.work[v] = (cplx*)scratch(v, op[v].V * sizeof(cplx));
+
+		if (nullptr == all.work[v])
 			return 1;
 	}
 
 	for (unsigned i = 0; i < many; i++) {
 
 		const Leg& leg = legs[kept[i]];
-		const unsigned P = (unsigned)op.n[leg.axis];
+		const unsigned P = (unsigned)op[0].n[leg.axis];
 		const bool inner = (2 == leg.axis);
-		const unsigned T = inner ? row_tile_for(P, tune().inner) : tile_for(P, tune().strided);
-		const size_t nx = op.n[2], lines = op.V / P;
-		const size_t blocks = inner ? (lines + T - 1) / T : (nx + T - 1) / T * (lines / nx);
+		const unsigned T = inner ? row_tile_for(P, tune().inner) : tile_for(P, tune().strided), W = T / N;
+		const size_t nx = op[0].n[2], lines = op[0].V / P;
+		const size_t blocks = inner ? (lines + W - 1) / W : (nx + W - 1) / W * (lines / nx);
 		Length l;
 
 		length_of(P, &l);
 
-		if (!turned_pass<In, Out>(op, leg, work, 0 == i, i + 1 == many, l, twiddles(P), T, blocks))
+		if (!turned_pass<In, Out, Way>(all, leg, 0 == i, i + 1 == many, l, twiddles(P), T, blocks))
 			return 4;
 	}
 

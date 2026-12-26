@@ -167,9 +167,10 @@ def test_maps_with_room_for_some_rows(eighths, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("places", [5, 40])
-def test_places_along_the_readout(places, storage, tmp_path):
+def test_places_along_the_readout(places, storage, tmp_path, monkeypatch):
     """A volume with a pattern alike along its last axis: a few places at a time are
-    brought in front of their planes."""
+    brought in front of their planes, here small as they are."""
+    monkeypatch.setenv("MRLANG_PLANES", "1")
     g = torch.Generator().manual_seed(7)
     shape, coils = (24, 16, places), 3
     maps, x = complexes(coils, *shape, generator=g), complexes(*shape, generator=g)

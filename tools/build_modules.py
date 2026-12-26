@@ -4,8 +4,8 @@
 (runtime/solvers.h), steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
-pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), rigid
-motion (runtime/rigid.h), series seen by unknown coils (runtime/series.h),
+pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), the
+lines of shots (runtime/shots.h), series seen by unknown coils (runtime/series.h),
 trains that repeat (runtime/repeats.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
@@ -53,7 +53,7 @@ MODULES = (
     "pools",
     "pulse",
     "igrog",
-    "rigid",
+    "shots",
     "sampled",
     "series",
     "repeats",

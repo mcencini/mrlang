@@ -513,7 +513,7 @@ inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &line
   const int64_t n0 = image[0], n1 = image[1], nx = image[2], coils = op.long_shape().front();
   const planes::Slices s{size_t(n0), size_t(n1), size_t(n0), size_t(n1), 1, size_t(nx)};
   const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
-  if (!a)
+  if (!a || !planes::pays(s, a, size_t(coils), size_t(maps.item)))
     return {};
   const double points = double(n0 * n1 * nx), read = double(coils * maps.item) * points;
   const int64_t size = planes::ahead(nx, a.slices, coils * maps.item + 2 * COMPLEX);

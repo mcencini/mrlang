@@ -502,6 +502,9 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	if (!way || !planes_wanted() || !launches_together() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
 		return false;
 
+	if (!planes_asked() && !mrlang::planes::pays(all, way, f.coils, Few::bytes))
+		return false;
+
 	const size_t each = f.coils * Few::bytes + 2 * sizeof(cplx);
 	const size_t size = mrlang::planes::ahead(nx, way.slices, each);
 
