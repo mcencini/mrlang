@@ -10,7 +10,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _each, _native, _solvers, _stream
+from mrlang import _choices, _each, _native, _solvers, _stream
 from mrlang._native import Pool, Program
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, cplx, matrix, rel
@@ -105,6 +105,29 @@ def test_what_a_short_card_leaves_to_the_host(monkeypatch):
     with mr.memory(budget=5 * one):
         assert _stream.apart(b, 4, card, [1, 1]) == 1
         assert _stream.apart(b, 5, card, [1]) == 1
+
+
+def test_a_card_that_grids_leaves_less_to_the_host(monkeypatch):
+    """Gridding holds one fine grid, whatever the rank, not two arrays of the solver."""
+    n, card = 32, torch.device("cuda", 0)
+    basis = torch.linalg.qr(torch.randn(8, 4))[0].T
+    traj = (torch.rand(8, 500, 3) - 0.5) * n
+    N = mr.Sense(torch.ones(2, n, n, n) + 0j, traj=traj, basis=basis, toeplitz=False).N
+    monkeypatch.setattr(_stream, "_device", lambda d: card)
+    monkeypatch.setattr(
+        _choices, "machine", lambda _: next(iter(_choices.MACHINES.values()))
+    )
+    b = torch.empty((4, n, n, n), dtype=torch.complex64)
+    one, need = 8 * b.numel(), _stream.needed(N, card)
+    assert 8 * (1.25 * n) ** 3 <= need < one
+    assert _stream.needed(N, torch.device("cpu")) == -1
+    flat = mr.Sense(torch.ones(2, n, n) + 0j, traj=traj[..., :2])
+    assert _stream.needed(flat.N, card) == -1  # planes: many at a time
+    monkeypatch.setattr(_stream, "_own", lambda _: 0)
+    monkeypatch.setattr(_stream, "free_memory", lambda _: 100 * one)
+    with mr.memory(budget=5 * one):
+        assert _stream.apart(b, 4, card, [1, 1]) == 1
+        assert _stream.apart(b, 4, card, [1, 1], need) == 0
 
 
 def test_a_function_that_waits_on_the_host_is_counted_until_it_is_there(monkeypatch):

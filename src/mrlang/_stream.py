@@ -43,6 +43,7 @@ from ._call import extension
 from ._linop import (
     _DERIVED,
     FFT,
+    Coils,
     Dwt,
     LinearOperator,
     Mix,
@@ -271,11 +272,35 @@ def to_come(like: torch.Tensor, *ops) -> float:
     return sum(map(of, ops)) / max(like.numel() * like.element_size(), 1)
 
 
-def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> int:
+def needed(op, device: torch.device) -> int:
+    """Bytes that ``op`` takes on a card beside its input and output, where they are
+    counted: samples gridded back and forth, a coil and a coefficient at a time on one
+    fine grid.  Otherwise -1, and two arrays of the solver are assumed.  That is far
+    more than a grid with a basis of rank 4 needs."""
+    from ._nufft import NUFFT
+
+    split = find_split(op) if isinstance(op, LinearOperator) else None
+    if device.type != "cuda" or split is None:
+        return -1
+    core = list(_plain(split.core))
+    grids = [f for f in core if isinstance(f, NUFFT)]
+    maps = [f for f in core if isinstance(f, Coils)]
+    if len(grids) != 2 or len(core) > len(grids) + len(maps):
+        return -1
+    if any(len(f.spatial) < 3 for f in grids):  # planes: many in one call
+        return -1
+    made = max((getattr(f, "_inflated_bytes", 0) for f in maps), default=0)
+    return grids[0].gridded.held + made
+
+
+def apart(
+    like: torch.Tensor, vectors: float, device: torch.device, parts, need: int = -1
+) -> int:
     """How many of a solver's arrays stay in host memory while it runs on the
     card ``device``: none where its ``vectors`` arrays like ``like`` fit beside
-    what the operator needs, else the first of ``parts``, sizes in arrays like
-    ``like``, until the rest does (``waiting`` in runtime/common/budget.h)."""
+    the bytes the operator needs (``needed``), else the first of ``parts``, sizes in
+    arrays like ``like``, until the rest does (``waiting`` in runtime/common/budget.h).
+    """
     if device.type != "cuda":
         return 0
     s, solve = _SETTINGS.get(), _SOLVE.get()
@@ -285,7 +310,7 @@ def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> in
     )
     budget = _allowed(free, own, s) - (solve.state if inside else 0)
     one = max(like.numel() * like.element_size(), 1)
-    return extension().waiting(vectors, tuple(parts), one, budget)
+    return extension().waiting(vectors, tuple(parts), one, budget, need)
 
 
 #: An image of this size does not wait on the card for its gradient.

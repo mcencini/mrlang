@@ -36,10 +36,12 @@ inline int64_t allowed(int64_t free, int64_t own, double headroom, int64_t asked
 
 /// How many of the arrays that a solver can do without on the card wait on the host: the
 /// first of `parts` until the rest of its `vectors` fits in `room` beside what an
-/// operator needs.  Sizes in arrays of `one` byte count, `room` in bytes.
+/// operator needs, `need` bytes where that is known (negative if not).  Sizes in arrays
+/// of `one` byte count, `room` in bytes.
 inline int64_t waiting(double vectors, const std::vector<double> &parts, int64_t one,
-                       int64_t room) {
-  double missing = (vectors + OPERATOR) * double(one) - double(room);
+                       int64_t room, int64_t need) {
+  double missing = vectors * double(one) - double(room);
+  missing += need < 0 ? OPERATOR * double(one) : double(need);
   int64_t count = 0;
   for (double size : parts) {
     if (missing <= 0)
