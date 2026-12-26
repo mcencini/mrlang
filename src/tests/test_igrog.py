@@ -52,10 +52,10 @@ def scene(spatial, readouts=30, step=0.45, seed=0):
     return maps.to(torch.complex64), x, kspace, traj, calib
 
 
-def reference(y, traj, spatial, calib, lam=1e-3, upsample=8, exact=False):
+def reference(y, traj, spatial, calib, lam=1e-3, upsample=8, how="cubic"):
     """The same kernels in double precision, a sample at a time, for three
-    neighbours: the correlation interpolated from a table of all its nodes, or
-    ``exact``, as it is."""
+    neighbours: the correlation interpolated from a table of all its nodes by a
+    ``cubic``, or from a ``few`` of them, or ``exact``, as it is."""
     d, P = traj.shape[-1], traj.shape[-2]
     axes = tuple(range(1, d + 1))
     m = torch.fft.ifftshift(calib.to(torch.complex128), dim=axes)
@@ -66,9 +66,9 @@ def reference(y, traj, spatial, calib, lam=1e-3, upsample=8, exact=False):
     m = m.reshape(COILS, -1)
 
     def Q(where):
-        """At one displacement: a cubic along each axis in turn, a line along the
-        others, less what is counted more than once."""
-        if exact:
+        """At one displacement: a cubic along all axes or, of a few nodes, along each
+        in turn with a line along the others, less what is counted more than once."""
+        if how == "exact":
             return (m * torch.exp(-2j * math.pi * (r @ where) / size)) @ m.mH
         u = where * upsample
         f = u.floor()
@@ -85,6 +85,8 @@ def reference(y, traj, spatial, calib, lam=1e-3, upsample=8, exact=False):
             both = turns @ weights[a].to(turns.dtype).T
             cubic.append(both[:, 0])
             line.append(both[:, 1])
+        if how == "cubic":
+            return (m * math.prod(cubic)) @ m.mH
         out = (1 - d) * math.prod(line)
         for a in range(d):
             out = out + math.prod([*line[:a], cubic[a], *line[a + 1 :]])
@@ -116,10 +118,14 @@ def reference(y, traj, spatial, calib, lam=1e-3, upsample=8, exact=False):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("spatial", [(20, 20), (12, 15, 10)])
-def test_the_kernels_are_those_of_the_formula(device, spatial):
+@pytest.mark.parametrize("few", [False, True])
+def test_the_kernels_are_those_of_the_formula(device, spatial, few, monkeypatch):
+    monkeypatch.setattr(_igrog, "_FEW", few)
     _, _, kspace, traj, calib = scene(spatial, readouts=3)
     y = kspace(traj)
-    values, places, noise = reference(y, traj, spatial, calib)
+    values, places, noise = reference(
+        y, traj, spatial, calib, how="few" if few else "cubic"
+    )
     g = tools.igrog(y, traj, spatial, calib, spacing=None, device=device)
     assert torch.equal(g.places.long(), places)
     assert (places < 0).any() and (places >= 0).any()
@@ -139,35 +145,29 @@ def test_equal_to_bartorch(spatial, spacing):
     g = tools.igrog(torch.stack([y, noise], 1), traj, spatial, calib, **more)
     inside = g.places >= 0
     assert torch.equal(g.places[inside].long(), b.index)
-    # Theirs reads the table at all nodes around a displacement, ours at half of them.
     for ours, other, tol in [
-        (g.samples[:, 0][:, inside], b.values, 5e-5),
+        (g.samples[:, 0][:, inside], b.values, 2e-5),
         (g.samples[:, 1][:, inside], b.also[0], 2e-3),
-        (g.noise[inside], b.noise, 3e-3),
-        (g.weights()[inside], b.weights(), 3e-3),
+        (g.noise[inside], b.noise, 1e-3),
+        (g.weights()[inside], b.weights(), 1e-3),
     ]:
         assert (ours - other).norm() < tol * other.norm()
 
 
 @pytest.mark.parametrize("spatial", [(20, 20), (12, 15, 10)])
-def test_as_near_to_the_correlation_itself_as_bartorch(spatial):
-    """Half of the nodes that a cubic along every axis has are right to the same
-    order: samples of noise, on which the table's spacing shows most."""
-    theirs = pytest.importorskip("bartorch.tools._igrog")
+def test_half_of_the_nodes_are_right_to_the_same_order(spatial, monkeypatch):
+    """Against the kernels made without a table, on samples of noise, where the
+    table's spacing shows most."""
     _, _, _, traj, calib = scene(spatial, readouts=3)
     generator = torch.Generator().manual_seed(4)
     y = torch.randn(COILS, *traj.shape[:-1], dtype=torch.complex64, generator=generator)
-    values, places, _ = reference(y, traj, spatial, calib, exact=True)
-    inside = places >= 0
-    want = values[:, inside]
-    off = [
-        float((v - want).norm() / want.norm())
-        for v in (
-            tools.igrog(y, traj, spatial, calib, spacing=None).samples[:, inside],
-            theirs.igrog(y, traj, spatial, calib, spacing=None).values,
-        )
-    ]
-    assert off[0] < 1.3 * off[1] < 2e-2
+    want, places, _ = reference(y, traj, spatial, calib, how="exact")
+    off = []
+    for few in (False, True):
+        monkeypatch.setattr(_igrog, "_FEW", few)
+        got = tools.igrog(y, traj, spatial, calib, spacing=None).samples
+        off.append(float((got - want).norm() / want.norm()))
+    assert off[0] < 2e-2 and off[1] < 1.3 * off[0]
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -232,7 +232,9 @@ def card(tmp_path_factory):
 
 
 @pytest.mark.parametrize("spatial", [(16, 16), (8, 9, 7)])
-def test_as_a_card_runs_it(spatial, card, monkeypatch):
+@pytest.mark.parametrize("few", [False, True])
+def test_as_a_card_runs_it(spatial, few, card, monkeypatch):
+    monkeypatch.setattr(_igrog, "_FEW", few)
     _, _, kspace, traj, calib = scene(spatial, readouts=2, step=0.8)
     y = torch.stack([kspace(traj), torch.randn(COILS, *traj.shape[:-1]) + 0j], 1)
     host = tools.igrog(y, traj, spatial, calib)

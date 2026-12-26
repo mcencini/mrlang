@@ -45,6 +45,43 @@ inline void less_conj(Z &a, const Z &b, const Z &c) {
 void interpolate(const Problem &p, const Taps &t, float *__restrict q) {
   const int64_t entries = 2 * p.C * p.C, m = nodes(p);
   const float *table = reinterpret_cast<const float *>(p.table) + t.base * entries;
+  const int planes = p.axes == 3 ? 4 : 1;
+  const float *last = t.cubic[p.axes - 1];
+  // The last axis is contiguous: four nodes at once from each run.
+  const float *runs[16];
+  float outer[16];
+  for (int i = 0; i < planes; ++i)
+    for (int j = 0; j < 4; ++j) {
+      runs[4 * i + j] = table + (planes == 4 ? (i * m + j) * m : j * m) * entries;
+      outer[4 * i + j] = planes == 4 ? t.cubic[0][i] * t.cubic[1][j] : t.cubic[0][j];
+    }
+  const int count = 4 * planes;
+  int64_t e = 0;
+  auto sum = [&](auto zero) {
+    using V = decltype(zero);
+    constexpr int64_t W = sizeof(V) / sizeof(float);
+    for (; e + W <= entries; e += W) {
+      V s[4] = {};
+      for (int r = 0; r < count; ++r)
+        for (int l = 0; l < 4; ++l) {
+          V v;
+          std::memcpy(&v, runs[r] + l * entries + e, sizeof v);
+          s[l] += outer[r] * v;
+        }
+      const V v = last[0] * s[0] + last[1] * s[1] + last[2] * s[2] + last[3] * s[3];
+      std::memcpy(q + e, &v, sizeof v);
+    }
+  };
+  sum(Wide{});
+  sum(Lanes<8>{});
+  sum(Lanes<4>{});
+  sum(Lanes<2>{});
+}
+
+/// The same from half of the nodes (`few`).
+void interpolate_few(const Problem &p, const Taps &t, float *__restrict q) {
+  const int64_t entries = 2 * p.C * p.C, m = nodes(p);
+  const float *table = reinterpret_cast<const float *>(p.table) + t.base * entries;
   const bool flat = p.axes != 3;
   const float *cubic = t.cubic[p.axes - 1];
   const float part = t.part[p.axes - 1];
@@ -120,7 +157,7 @@ struct Bench {
   /// Q(d) into the C x C block of `to` whose rows are `stride` apart.
   void block(const float *d, Z *to, int stride, int w) {
     const Taps t = locate(p, d);
-    interpolate(p, t, q.data());
+    p.few ? interpolate_few(p, t, q.data()) : interpolate(p, t, q.data());
     const float *v = q.data(), sign = t.turned ? -1.f : 1.f;
     const int down = t.turned ? stride : 1, along = t.turned ? 1 : stride;
     for (int r = 0; r < C; ++r)

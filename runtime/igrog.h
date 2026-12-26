@@ -54,6 +54,7 @@ struct Problem {
   int64_t grid[3]; // sizes along the trajectory's axes
   float lam;
   float spacing; // between sources along the readout, in cells; < 0: neighbours
+  int32_t few;   // read half of the table's nodes around a displacement: see `run`
 };
 
 // Loops over an array of a few numbers are written out, always to its full length: a card
@@ -151,27 +152,31 @@ MRLANG_HD float weight(const float (&w)[4], int i) {
 }
 MRLANG_HD float line(float r, int i) { return i == 1 ? 1 - r : i == 2 ? r : 0.f; }
 
-// Q is not read at all 4^d nodes.  With C a cubic along an axis and P a line,
+// Q is a cubic along every axis, C C C, from the 4^d nodes around a displacement.  With P a
+// line along an axis,
 //
 //   C P P + P C P + P P C - 2 P P P   (C P + P C - P P in the plane)
 //
-// is right to the fourth order, as C C C is: what is missing are products of two
-// second-order errors.  It has 32 nodes of 64 in space, 12 of 16 in the plane, and reading
-// the table is most of the gridding's time.  For 24^3 calibrations of six coils, against Q
-// itself: the gridded samples 2.0e-4 off and not 1.8e-4, beside an error of 1e-1 of the
-// kernels as such, the same to three digits.
+// is right to the same fourth order from 32 nodes of 64 (12 of 16 in the plane), and reading
+// the table is most of the gridding's time; its error is 10 to 15 % larger.  `few` asks for it.
 //
 // A run along the last axis, at nodes i and j of those before it (i = 0 in the plane), weighs
-// node l by `lines` P_l + `cubics` C_l.  Those with `cubics` = 0 have the middle two only.
+// node l by `lines` P_l + `cubics` C_l.  With `few` those outside have the middle two only,
+// and those at the corners nothing.
 struct Run {
   float lines, cubics;
 };
-MRLANG_HD bool corner(int i, int j) { return (i == 0 || i == 3) && (j == 0 || j == 3); }
+MRLANG_HD bool middle(int i) { return i == 1 || i == 2; }
+MRLANG_HD bool corner(int i, int j) { return !middle(i) && !middle(j); }
 MRLANG_HD Run run(const Taps &t, bool flat, int i, int j) {
   if (flat)
     return {weight(t.cubic[0], j) - line(t.part[0], j), line(t.part[0], j)};
   const float Pi = line(t.part[0], i), Pj = line(t.part[1], j);
   return {weight(t.cubic[0], i) * Pj + Pi * weight(t.cubic[1], j) - 2 * Pi * Pj, Pi * Pj};
+}
+// The same of a cubic along every axis.
+MRLANG_HD Run cubic_run(const Taps &t, bool flat, int i, int j) {
+  return {0.f, flat ? weight(t.cubic[0], j) : weight(t.cubic[0], i) * weight(t.cubic[1], j)};
 }
 
 } // namespace mrlang_igrog

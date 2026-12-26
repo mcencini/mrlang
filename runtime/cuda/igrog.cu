@@ -43,7 +43,7 @@ __device__ __forceinline__ cx mulc(cx a, cx b) {
 __device__ cx interpolate(const Problem &p, const Taps &t, int r, int c) {
   const int64_t m = nodes(p), CC = p.C * p.C;
   const cx *from = p.table + (t.turned ? c * p.C + r : r * p.C + c);
-  const bool flat = p.axes != 3;
+  const bool flat = p.axes != 3, few = p.few;
   const float far = flat ? t.part[1] : t.part[2];
   float along[4];
   MRLANG_EACH for (int l = 0; l < 4; ++l)
@@ -51,14 +51,14 @@ __device__ cx interpolate(const Problem &p, const Taps &t, int r, int c) {
   cx acc = {0.f, 0.f};
   MRLANG_ROLLED for (int k = 0; k < (flat ? 4 : 16); ++k) {
     const int i = k >> 2, j = k & 3;
-    if (!flat && corner(i, j))
+    if (few && !flat && corner(i, j))
       continue;
-    const Run of = run(t, flat, i, j);
+    const Run of = few ? run(t, flat, i, j) : cubic_run(t, flat, i, j);
     const cx *row = from + (t.base + (flat ? j : i * m + j) * m) * CC;
     const cx near = row[CC], next = row[2 * CC];
     acc = acc + (of.lines * (1 - far) + of.cubics * along[1]) * near;
     acc = acc + (of.lines * far + of.cubics * along[2]) * next;
-    if ((j == 1 || j == 2) && (flat || i == 1 || i == 2))
+    if (!few || (middle(j) && (flat || middle(i))))
       acc = acc + (of.cubics * along[0]) * row[0] + (of.cubics * along[3]) * row[3 * CC];
   }
   return t.turned ? conj(acc) : acc;
