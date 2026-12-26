@@ -434,9 +434,9 @@ library's own scratch memory beside the input):
 
 | | maps written first | made inside |
 |---|---|---|
-| random points, 192³ | 11.4, 124 | 10.4, 61 |
-| random points, 256³ | 26.1, 269 | 21.2, 140 |
-| the same with a sum-of-squares scale | 30.9, 269 | 22.9, 140 |
+| random points, 192³ | 11.4, 178 | 10.4, 115 |
+| random points, 256³ | 26.1, 397 | 21.2, 268 |
+| the same with a sum-of-squares scale | 30.9, 397 | 22.9, 268 |
 | gridded, 400 spokes, 192³ | 21.9, 161 | 20.8, 175 |
 | gridded, 9216 spokes, 192³ | 40.2, 187 | 39.0, 201 |
 | gridded, 1024 spokes, 256³ | 58.2, 382 | 57.8, 396 |
