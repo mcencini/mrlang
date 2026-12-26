@@ -1087,6 +1087,14 @@ inline int lined(const Lined& of, const Made& m, LinedWay way)
 	return 0;
 }
 
+#else
+
+/* On a card two passes, compiled once for all kernels (acquired.cu).  0: done; 1: not
+ * for these, and nothing was written; 4: the card refused a launch. */
+int lined(const Lined& f, const Maps& map, LinedWay way);
+int lined(const Lined& f, const PairMaps& map, LinedWay way);
+int lined(const Lined& f, const Made& map, LinedWay way);
+
 #endif
 
 } // namespace mrlang_lines

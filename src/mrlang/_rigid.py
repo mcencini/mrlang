@@ -276,7 +276,9 @@ def _call(device: torch.device, read: _Read, room: int) -> None:
 
 def _with_tables(device: torch.device) -> bool:
     """Whether the lines of a shot are read by runtime/shots.h and its tables."""
-    return device.type == "cuda"
+    # Timed against the kernels of the compiler on the A40 before they go.
+    asked = os.environ.get("MRLANG_SHOTS_BY_HAND")
+    return device.type == "cuda" and asked not in ("0", "lines")
 
 
 def _line_product(C, scale, at, weights, across):
@@ -290,15 +292,16 @@ def _line_product(C, scale, at, weights, across):
 
 
 @functools.cache
-def _product_kernel(text: str):
-    return _runtime._panel_kernel(text, None)
+def _product_kernel(text: str, kind: str):
+    make = _runtime._line_kernel if kind == "cuda" else _runtime._panel_kernel
+    return make(text, None)
 
 
 def _written(A: LinearOperator, x: torch.Tensor, out: torch.Tensor) -> bool:
     """``A x`` written to where ``out`` lies, by the kernel the compiler wrote for
-    ``A``; False where there is none."""
-    text, weights = form(A, device="cpu")
-    run = _product_kernel(text)
+    ``A``; False where there is none, or it does not take a length."""
+    text, weights = form(A, device=x.device.type)
+    run = _product_kernel(text, x.device.type)
     if run is None:
         return False
     args = []
@@ -871,7 +874,7 @@ def _shot_tables(lines, across, ny, weights, kernel=None) -> dict:
 
 
 def _moved_to(device, name: str, v):
-    if name in ("group", "pattern"):  # read by the host
+    if name in ("group", "pattern", "uncentred"):  # read by the host
         return v
     if isinstance(v, tuple):
         return tuple(_moved_to(device, "", t) for t in v)
@@ -1058,6 +1061,8 @@ class _ShotLines(LinearOperator):
         kept = isinstance(self.maps, KernelMaps)
         if asked == "1" or (card and kept and asked != "0"):
             return None
+        if asked == "lines":  # by the acquired lines alone, to time that
+            return None
         if "normal" not in t:
             t["normal"] = None
             if t["pattern"] is not None:
@@ -1174,7 +1179,10 @@ class _ShotLines(LinearOperator):
             if not self._factor:
                 C = coils_of(self.maps, self.grid)
                 kept = isinstance(self.maps, KernelMaps)
-                self._factor.append((Made(C), C.scale) if kept else (C, None))
+                made = (Made(C), C.scale) if kept else (C, None)
+                if kept:  # a card's kernel looks on the host for the frequencies
+                    made[0].by[1] = made[0].by[1].cpu()
+                self._factor.append(made)
             A = _line_product(*self._factor[0], *t["uncentred"])
             t["products"] = A, A.H, A.H @ A
         return t["products"]
@@ -1182,7 +1190,9 @@ class _ShotLines(LinearOperator):
     def _plainly(self, s: int, image, lines, out=None) -> None:
         """The lines of an image, or with ``out`` the image of lines, step by step,
         where there is no kernel: a coil's image at a time."""
-        at, w, across = self.shots[s]["uncentred"]
+        at, w, across = (
+            v if v is None else v.to(lines.device) for v in self.shots[s]["uncentred"]
+        )
         nz, ny, nx = self.grid
         if out is not None:
             out.zero_()

@@ -1,8 +1,10 @@
-"""The acquired lines of a volume's k-space, back, and both, sixteen places of the
-readout at a time through all coils (runtime/cuda/lines/lined.cuh)."""
+"""The acquired lines of a volume's k-space, back, and both: on a processor sixteen
+places of the readout at a time through all coils (runtime/cuda/lines/lined.cuh), and
+the card's passes (acquired.cu), a block's threads as threads."""
 
 import itertools
 
+import card_on_host
 import mrlang as mr
 import pytest
 import torch
@@ -10,9 +12,11 @@ from mrlang._apply import _memref, form
 from mrlang._coils import CoilKernels, Made, kernels_to_maps
 from mrlang._linop import resolved
 from mrlang._sampled import Lines
-from test_frontend import _host_line_kernel
+from test_frontend import _host_line_kernel, _line_unit
 
 COILS, SHAPES = 3, [(8, 18, 37), (4, 48, 20), (5, 30, 9)]
+#: On a card two coils go together, and the third by itself.
+HELD = ["MRLANG_LINED_HELD=100000"]
 
 
 def cplx(*shape, seed=0):
@@ -75,10 +79,21 @@ def product(shape, maps_as, across, kind):
     return A, plain
 
 
+def kernel(op, tmp_path, where):
+    """Of a product, for every size and any lines."""
+    if where == "processor":
+        made = _host_line_kernel(op, tmp_path, ["MRLANG_LINES_LIBRARY"])
+        return None if made is None else made[0]
+    if card_on_host.COMPILER is None or (made := _line_unit(op, tmp_path)) is None:
+        return None
+    return card_on_host.lines(tmp_path, made[0], define=HELD).k
+
+
+@pytest.mark.parametrize("where", ["processor", "card"])
 @pytest.mark.parametrize("way", ["there", "back", "both"])
 @pytest.mark.parametrize("across", [False, True], ids=["transform", "matrix"])
 @pytest.mark.parametrize("maps_as", ["full", "pairs", "kernels", "kernels, scaled"])
-def test_lines_of_a_volume(maps_as, across, way, tmp_path):
+def test_lines_of_a_volume(maps_as, across, way, where, tmp_path):
     fn, card = None, torch.device("cuda")
     for shape, kind in itertools.product(SHAPES, ["few", "many", "every 6th"]):
         A, plain = product(shape, maps_as, across, kind)
@@ -89,11 +104,9 @@ def test_lines_of_a_volume(maps_as, across, way, tmp_path):
             zero = torch.zeros(shape, dtype=torch.complex64, requires_grad=True)
             seen = y if way == "back" else seen
             (want,) = torch.autograd.grad(plain(zero), zero, seen)
-        if fn is None:  # one kernel for every size and any lines
-            made = _host_line_kernel(op, tmp_path, ["MRLANG_LINES_LIBRARY"])
-            if made is None:
-                pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
-            fn = made[0]
+        fn = fn or kernel(op, tmp_path, where)
+        if fn is None:
+            pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
         weights = form(op, device=card, dtype=torch.complex64)[1]
         weights = [a for v in weights for a in _memref(resolved(v))]
         given, out = y if way == "back" else x, torch.full(op.oshape, 7 + 0j)

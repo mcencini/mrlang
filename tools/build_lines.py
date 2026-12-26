@@ -348,12 +348,18 @@ def main() -> None:
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
         # The planes of places along the readout are a processor's (fold.cuh), and
-        # so are maps made a piece at a time (made.cuh) and the lines of k-space
+        # so are maps made a piece at a time (made.cuh), but for those of the lines
         # that were acquired (lined.cuh).
-        theirs = "fold_planes(", "Made maps", '"lined.cuh"'
-        units = [u for u in units if not any(t in u.read_text() for t in theirs)]
+        theirs = "fold_planes(", "Made maps"
+        lined = '"lined.cuh"'
+        texts = {u: u.read_text() for u in units}
+        units = [
+            u
+            for u in units
+            if lined in texts[u] or not any(t in texts[u] for t in theirs)
+        ]
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
+            own = '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"', lined
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)
@@ -362,7 +368,9 @@ def main() -> None:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
-            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "blocks")]
+            units += [
+                lines / f"{n}.cu" for n in ("fold", "wavelet", "blocks", "acquired")
+            ]
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-I", str(lines)]
         if args.dx:
@@ -418,7 +426,7 @@ def main() -> None:
         os.replace(tmp, dst)
         _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
-        shared = 1 if args.dx else 4  # support, fold, wavelet, blocks
+        shared = 1 if args.dx else 5  # support, fold, wavelet, blocks, acquired
         print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
 
 
