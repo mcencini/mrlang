@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _coils, _line_times
+from . import _coils, _line_times, _stream
 from ._autograd import constant, live, recorded, remember
 from ._call import extension
 from ._linop import (
@@ -781,7 +781,9 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     if form == "auto":
         if samples is not None:
             sizes = math.prod(samples.samples), math.prod(encoding.ishape)
-            if not extension().segments_stacked(count, *sizes):
+            room = _stream.budget(samples.traj.device)
+            axes = samples.traj.shape[-1]
+            if not extension().segments_stacked(count, *sizes, axes, room):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)

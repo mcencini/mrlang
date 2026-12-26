@@ -538,7 +538,7 @@ PyMethodDef functions[] = {
                                               "budget, lean): axes"),
     answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
-                                                                "samples, voxels)"),
+                                                                "samples, voxels, axes, budget)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
                                                                   "points)"),
     answers<mrlang::cost::turned>("turned", "turned(places, plane, coils, count, applications, "
