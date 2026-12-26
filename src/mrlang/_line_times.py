@@ -361,7 +361,9 @@ class Echoes(LinearOperator):
     ``(coils, z, y, x)`` to ``(coils, z that are left, runs, lines of a run, x)``."""
 
     def __init__(self, field, runs, weights, steps, folds: int, coils: int) -> None:
-        self.given = field, runs, weights, steps
+        # A field map given once for all slices is an expanded one: the kernel reads
+        # its arrays as if they were written out.
+        self.given = tuple(t.contiguous() for t in (field, runs, weights, steps))
         self.folds = folds
         nz, ny, nx = field.shape
         self.ishape = coils, nz, ny, nx
