@@ -965,31 +965,30 @@ struct Card {
     if (s.along || s.k > FEW || s.side[0] < 2 || planes < s.side[0] - 1)
       return false;
     const int64_t row = s.n[1] * s.n[2], plane = row * s.k * s.k;
-    // Eight columns are 32 bytes of a line of the card's memory, 16 are 64.
-    for (const int rings : {2, 1})
-      for (const int W : {16, 8}) {
-        const size_t bytes = to_shrink(s.k, W, s.side[0], rings);
-        if (bytes > 47 * 1024)
-          continue;
-        if (rings == 1)
-          sums(F, 1, planes, plane, s.side[0], false);
-        const int64_t count = (row + W - 1) / W;
-        const auto go = [&](auto K, auto wide, auto ready) {
-          k_shrink_summed<K, wide, ready><<<blocks(count), SHRINKING, bytes, stream>>>(
+    // Sixteen columns are 64 bytes of a line of the card's memory, eight are 32.  A40, 8^3
+    // blocks, ms a step with sums on both sides, after it alone with 16 and with 8 columns:
+    // 4 x 256^3 21.7, 25.1, 26.6; 5 x 192^3 18.1, 18.7, 19.1; 6 x 192^3 (8 columns) 37.9,
+    // 32.9, 32.7.
+    const auto go = [&](auto wide, auto ready) {
+      constexpr int W = decltype(wide)::value;
+      constexpr bool r = decltype(ready)::value;
+      const size_t bytes = to_shrink(s.k, W, s.side[0], r ? 1 : 2);
+      if (bytes > 47 * 1024)
+        return false;
+      if (r)
+        sums(F, 1, planes, plane, s.side[0], false);
+      const int64_t count = (row + W - 1) / W;
+      with_joint(s.k, [&](auto K) {
+        constexpr int k = decltype(K)::value;
+        if constexpr (k > 0)
+          k_shrink_summed<k, W, r><<<blocks(count), SHRINKING, bytes, stream>>>(
               F, last, row, s.t, s.side[0], int(planes), only, count);
-        };
-        with_joint(s.k, [&](auto K) {
-          if constexpr (K > 0) {
-            const auto wide = [&](auto R) {
-              W == 16 ? go(K, std::integral_constant<int, 16>{}, R)
-                      : go(K, std::integral_constant<int, 8>{}, R);
-            };
-            rings == 2 ? wide(std::false_type{}) : wide(std::true_type{});
-          }
-        });
-        return true;
-      }
-    return false;
+      });
+      return true;
+    };
+    constexpr std::integral_constant<int, 16> sixteen{};
+    return go(sixteen, std::false_type{}) || go(sixteen, std::true_type{}) ||
+           go(std::integral_constant<int, 8>{}, std::true_type{});
   }
   bool write_summed(int64_t z, int64_t planes, const float *F) const {
     const int threads = columns(s, [&](int t) { return to_write(s, t); });
