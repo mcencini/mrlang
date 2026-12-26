@@ -48,7 +48,7 @@ from ._linop import (
     as_given,
 )
 from ._rewrite import _plain, planes
-from ._shape import Reshape
+from ._shape import Permute, Reshape
 
 
 class Order:
@@ -381,6 +381,8 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
         G = p.transform(found.image)
         if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
+    if places(normal, b.device) is not None:
+        return None  # one pass over the image in its own order, as in `one_axis`
     copy = found.maps.numel() * found.maps.element_size()
     spare = _stream.spare(b.device)
     if copies and _cost.copied_on_card(applications, copy, b.numel(), spare):
@@ -507,19 +509,21 @@ class _Lines(Diagonal):
 
 class _LineMix(Mix):
     """A packed matrix across the coefficients of ``(coils, coefficients, z, y,
-    x)``, one for every ``x``: ``weights`` is ``(entries, z, y, 1)``."""
+    x)``, one for every ``x``: ``weights`` is ``(entries, z, y, 1)``.  Or with the
+    coefficients ``behind`` z, one for every z as well: ``(entries, y, 1)``."""
 
-    def __init__(self, weights: torch.Tensor, shape) -> None:
+    def __init__(self, weights: torch.Tensor, shape, behind: bool = False) -> None:
         self.ishape = self.oshape = tuple(shape)
-        self.axis, self.packed, self.places, self.runs = 1, True, None, False
+        self.behind = behind
+        self.axis, self.packed, self.places, self.runs = 1 + behind, True, None, False
         self.weights = weights
         self._keep_live(weights)
 
     def _emit(self, e) -> str:
         elem = "complex<f32>" if self.weights.is_complex() else "f32"
-        w = f"tensor<?x?x?x1x{elem}>"
+        w = f"tensor<?x{'' if self.behind else '?x'}?x1x{elem}>"
         return e.emit(
-            f"mri.mix {e.weight(self.weights, w)} {{axis = 1, packed = true}} : {w} as {self.type}"  # noqa: E501
+            f"mri.mix {e.weight(self.weights, w)} {{axis = {self.axis}, packed = true}} : {w} as {self.type}"  # noqa: E501
         )
 
 
@@ -546,8 +550,9 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         return None
     if card and not all(_runtime.transforms(n) for n in C.ishape[lead : lead + 2]):
         return None
-    if card and lead and C.ishape[0] > 8:  # MRLANG_COLUMNS_MOST
-        return None
+    if card and lead and C.ishape[0] > 1:
+        if not _runtime.series_fits(C.ishape[lead + 1], C.ishape[0], volume=True):
+            return None  # 640 places of 8 coefficients are more than a block holds
     w = torch.fft.ifftshift(w, dim=(-2, -1)) if found.centred else w
     w = w[..., None].contiguous()
     F = FFT(C.oshape, axes=(lead + 1, lead + 2), centred=False)
@@ -754,6 +759,206 @@ def _same(weights: torch.Tensor, axis: int) -> bool:
     return bool((weights == first).all())
 
 
+def series(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator of flat images -- the frames of a cine, which share their
+    maps, or slices with maps of their own -- whose patterns are alike along the
+    readout, without its transform there and back, which undo each other
+    (runtime/cuda/lines/series.cuh): one pass over the image, and no coil's image is
+    an array.  Of a pattern, one number a line is kept.  With a temporal basis the
+    coefficients lie in front of the images, and of the matrix across them one is kept
+    for each line.  Maps kept as k-space kernels are made once and kept, as wherever an
+    operator runs whole: those of a slice are no larger than a few images.  None where
+    it is not one, or that kernel is missing."""
+    card = device.type == "cuda"
+    if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
+        return None
+    factors = normal._factors()
+    C = factors[-1]
+    kernels = type(C) is _coils.CoilKernels and len(C.spatial) == 2
+    if len(factors) < 5 or not (kernels or type(C) is Coils):
+        return None
+    if len(C.ishape) not in (3, 4):
+        return None
+    if any(getattr(_plain(f)[0], "_live", None) is not None for f in factors):
+        return None
+    if any(type(_plain(f)[0]) in (_Lines, _LineMix) for f in factors):  # this very form
+        return None
+    found = planes(factors, lambda f: _alike(f, 2))
+    if found is None or found[0] != 2 or len(found[2].axes) != 2:
+        return None
+    _, _, F, _, between = found
+    matrix = between[0] if type(between[0]) is Mix else None
+    if matrix is None and len(C.ishape) != 3:
+        return None
+    lines = C.ishape[-2]
+    if card and not _runtime.transforms(lines):
+        return None
+    if matrix is not None:
+        return _with_basis(C, F, matrix, device)
+    if not card and not _cost.columned(C.oshape[0], C.ishape):
+        return None  # images a core's cache holds: 30 x 192^2, 8 coils 12.7 ms for 11.3
+    if 1 not in C._ones and _elsewhere(as_given(C), device):
+        return None
+    w = _along_lines(between, C.ishape[:2])
+    if w is None:
+        return None
+    w = torch.fft.ifftshift(w, dim=-1) if F.centered else w
+    return _one_pass(C, w[..., None].contiguous(), C.ishape, device)
+
+
+def one_axis(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator of a volume that is undersampled along one axis alone, the
+    first or the second, without the transforms along the others: `series`, whose
+    kernel sees slices with maps of their own.  Along the second axis the slices are
+    the places of the first; along the first there is one, whose readout is all the
+    other places.  None where it is not one, or that kernel is missing."""
+    card = device.type == "cuda"
+    if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
+        return None
+    found = _flat(normal)
+    if found is None or found.corner is not None or found.kernels is not None:
+        return None
+    lead, C, w = found.lead, normal._factors()[-1], found.between
+    maps = as_given(C)
+    if lead > 1 or found.order[0] != lead + 2:
+        return None
+    if _elsewhere(maps, device) or not maps.is_contiguous():
+        return None
+    axis = next((a for a in (1, 0) if _same(w, w.dim() - 1 - a)), None)
+    if axis is None:
+        return None
+    volume, lines = C.ishape[lead:], C.ishape[lead + axis]
+    flat = (math.prod(volume[:axis]), lines, math.prod(volume[axis + 1 :]))
+    image = (*C.ishape[:lead], *flat)
+    if card and not _runtime.transforms(lines):
+        return None
+    if lead:
+        if not takes_with_basis(C.oshape[0], image, device):
+            return None
+    elif not card and not _cost.columned(C.oshape[0], image):
+        return None
+    w = w.select(w.dim() - 1 - axis, 0)  # alike along the other one
+    w = w.unsqueeze(-2).expand(*w.shape[:-1], *flat[:2])
+    w = torch.fft.ifftshift(w, dim=-1) if found.centred else w
+    w = w[..., None].contiguous()
+    ones = (1,) if lead else ()
+    shape = (maps.shape[0], *(1 for _ in ones), *flat, *([2] if C.pairs else []))
+    D = _Placed(maps.view(shape), image, C.pairs, ones)
+    return _one_pass(D, w, C.ishape, device)
+
+
+def _one_line(D: Coils, w: torch.Tensor, behind: bool = False) -> LinearOperator:
+    """What the kernel of `series` takes, for the images of ``D``: ``w`` is a number
+    for each line, or a packed matrix across the coefficients in front of the images,
+    or ``behind`` them."""
+    basis = len(D.ishape) == 4
+    G = FFT(D.oshape, axes=(2 + basis,), centred=False)
+    if basis:
+        K = _LineMix(w.float() if w.dtype == torch.bfloat16 else w, D.oshape, behind)
+    else:
+        K = _Lines(w, D.oshape)
+    return D.H @ G.H @ K @ G @ D
+
+
+def _one_pass(D: Coils, w: torch.Tensor, shape, device) -> LinearOperator | None:
+    """That for an image of ``shape``, or None where the kernel is missing."""
+    made = _one_line(D, w)
+    if not _runtime.line_kernel(made, device):
+        return None
+    if D.ishape != tuple(shape):
+        R = Reshape(D.ishape, shape)
+        made = R.H @ made @ R
+    made._in_lines = made._whole = True  # no coil's image, so nothing for slabs
+    return made
+
+
+def _with_basis(C: Coils, F: FFT, K: Mix, device) -> LinearOperator | None:
+    """`series` with the matrix ``K`` across coefficients: always of
+    ``(coefficients, images, y, x)``, also where there is one image."""
+    rank, *images, lines, nx = C.ishape
+    image = (rank, *(images or [1]), lines, nx)
+    if not takes_with_basis(C.oshape[0], image, device):
+        return None
+    if K.places is not None or getattr(K, "pairs", 0):
+        return None
+    if type(C) is _coils.CoilKernels:
+        D = _Kept(C, image)
+    else:
+        maps = as_given(C)  # (coils, 1 or coefficients, [images,] y, x)[, 2 for pairs]
+        if maps.shape[1] != 1 and maps.stride(1) != 0:
+            return None
+        maps = maps.narrow(1, 0, 1)
+        if not images:
+            maps = maps.unsqueeze(2)
+        elif maps.stride(2) == 0:
+            maps = maps.narrow(2, 0, 1)
+        ones = tuple(d for d in (1, 2) if maps.shape[d] == 1)
+        if 2 not in ones and _elsewhere(maps, device):
+            return None
+        D = _Placed(contiguous(maps), image, C.pairs, ones)
+    w = as_given(K)[..., 0]
+    w = w.reshape(w.shape[0], *([1] if not images else []), *w.shape[1:])
+    w = w.expand(w.shape[0], image[1], lines)
+    w = torch.fft.ifftshift(w, dim=-1) if F.centered else w
+    return _one_pass(D, w[..., None].contiguous(), C.ishape, device)
+
+
+def takes_with_basis(coils: int, image, device) -> bool:
+    """Whether `series` takes ``image``, (coefficients, images, y, x), here if its
+    pattern is alike along the readout."""
+    if len(image) != 4:
+        return False
+    if device.type == "cuda":
+        lines, rank = image[2], image[0]
+        return _runtime.lines() is not None and _runtime.series_fits(lines, rank)
+    there = device.type == "cpu" and _runtime.cpu_lines() is not None
+    return there and _cost.columned_with_basis(coils, image)
+
+
+def _elsewhere(maps: torch.Tensor, device) -> bool:
+    """Whether maps of every slice are in host memory: they go over a slab at a time."""
+    return maps.device.type != device.type
+
+
+def _along_lines(between, shape) -> torch.Tensor | None:
+    """The product of patterns that are alike along the readout, one number a
+    line; None where it is not real."""
+    w = 1.0
+    for f in between:
+        g, adjoint = _plain(f)
+        v = as_given(g)
+        v = v.reshape(*_volume(v.shape))[..., 0].expand(shape)
+        w = w * (v.conj() if adjoint else v)
+    if w.is_complex():
+        if bool((w.imag != 0).any()):
+            return None
+        w = w.real
+    return w.float()
+
+
+def apart(normal: LinearOperator, device) -> LinearOperator | None:
+    """A normal operator whose pattern is alike along an axis, without the transform
+    along it: the first of `one_axis`, `columns`, `series` and `outermost` that takes
+    it.  Moves of whole axes around it, such as a series' axes of size one, stay
+    around."""
+    factors = normal._factors()
+    n = 0
+    while len(factors) - 2 * n > 2 and all(
+        type(f) in (Reshape, Permute) for f in (factors[n], factors[-1 - n])
+    ):
+        n += 1
+    inner = _product(factors[n:-n]) if n else normal
+    if inner.ishape != inner.oshape:
+        return None
+    ways = one_axis, columns, series, outermost
+    made = next((m for way in ways if (m := way(inner, device)) is not None), None)
+    if made is None or not n:
+        return made
+    whole = _product([*factors[:n], made, *factors[-n:]])
+    whole._in_lines, whole._whole = made._in_lines, made._whole
+    return whole
+
+
 def _volume(space) -> tuple[int, ...]:
     """Sizes over the volume: an axis in front may not be given at all."""
     return (1,) * (3 - len(space)) + tuple(space)
@@ -827,7 +1032,8 @@ def _flattened(factors, axes: Sequence[int]):
     # Read along one axis at a time: the first that will do is taken.
     for axis in axes:
         found = planes(factors, lambda f, axis=axis: _alike(f, axis))
-        if found is not None and found[0] == axis:
+        # Flat images alike along their own readout are for `series`.
+        if found and found[0] == axis and (axis == 0 or len(found[2].axes) == 3):
             break
     else:
         return None
@@ -870,6 +1076,30 @@ def _flattened(factors, axes: Sequence[int]):
     return Flat(C.oshape[0], order, maps, C.pairs, between, how, C.ishape)
 
 
+def places(normal: LinearOperator, device) -> Flat | None:
+    """Another ``Flat`` for a solve of a few places at a time on a card, or None.  A
+    volume undersampled along one axis alone (`one_axis`) falls apart along either of
+    the others: not along the readout then, whose places lie strided in memory, so
+    that the kernel of `series` takes whole pieces of it."""
+    card = device.type == "cuda" and _runtime.lines() is not None
+    for axis in (0, 1) if card else ():
+        found = _flat(normal, (axis,))
+        if found is None or found.lead > 1 or found.corner is not None:
+            continue
+        w = found.between
+        if not _same(w, w.dim() - 1) or _same(w, w.dim() - 2):
+            continue
+        lines, rank = w.shape[-2], found.image[1] if found.lead else 1
+        if not _runtime.transforms(lines):
+            continue
+        if found.lead and not _runtime.series_fits(lines, rank):
+            continue
+        found.straight = True
+        if _runtime.line_kernel(found.around(found.room(1, "meta"), w), device):
+            return found
+    return None
+
+
 class Flat:
     """What ``_flat`` found: the coil maps with the places in front of the
     image's plane, read where they lie, and what is alike at every place.  Maps
@@ -886,6 +1116,17 @@ class Flat:
         self.coils, self.count = coils, self.image[1] if self.lead else 1
         self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
         self._crossing: _Crossing | None = None
+        #: Whether `around` leaves out the transform along the last axis (`places`).
+        self.straight = False
+
+    def held(self, places: int, vectors: float) -> bool:
+        """Whether so many places at a time, with their maps, take as much memory as
+        a solve with so many arrays like the image, which reads the maps in place."""
+        if self.kernels is not None or self.maps.device.type != "cuda":
+            return False
+        maps = self.coils * self.maps.element_size() * (1 + self.pairs) / 8
+        whole = vectors * self.count
+        return places * (maps + whole) >= self.image[0] * whole
 
     def room(self, places: int, device) -> torch.Tensor:
         """An array for the maps of so many places."""
@@ -940,6 +1181,10 @@ class Flat:
         image = (maps.shape[1], *self.image[1:])
         full = (self.coils, *image)
         D = _Placed(maps, image, self.pairs)
+        if self.straight:
+            w = between[..., 0] if self.lead else between[:, 0].expand(image[0], -1)
+            w = torch.fft.ifftshift(w, dim=-1) if self.centred else w
+            return _one_line(D, w[..., None].contiguous(), bool(self.lead))
         wide = (*full[:-2], *between.shape[-2:])
         flat = FFT(wide, axes=(-2, -1), centred=self.centred)
         if self.lead:
@@ -1039,10 +1284,13 @@ def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
 class _Placed(Coils):
     """Coil maps with an axis of places in front of the image's plane, which
     all its coefficients see: ``(coils, places, 1, y, x)``, and the parts last
-    for ``pairs``.  Maps that are not in one piece are read as they lie."""
+    for ``pairs``.  Maps that are not in one piece are read as they lie.  ``ones``:
+    the axes of the maps that all of the image shares, where others than that."""
 
-    def __init__(self, maps: torch.Tensor, image, pairs: bool) -> None:
-        self._shared = self._ones = (2,) if len(image) == 4 else ()
+    def __init__(self, maps: torch.Tensor, image, pairs: bool, ones=None) -> None:
+        if ones is None:
+            ones = (2,) if len(image) == 4 else ()
+        self._shared = self._ones = ones
         self.ishape = tuple(image)
         self.oshape = (maps.shape[0], *self.ishape)
         self.weights, self.pairs = maps, pairs
@@ -1059,3 +1307,28 @@ class _Placed(Coils):
         ):  # an alias: ``w`` does not hold itself
             w.__dict__["_mrlang_scattered"] = Scattered(w.view(w.shape))
         return w.__dict__["_mrlang_scattered"]
+
+
+class _Kept(Coils):
+    """The maps of a slice that are kept as k-space kernels (`CoilKernels`), for the
+    coefficients and images ``(coefficients, images, y, x)`` that share them; made once,
+    for ``C`` as well."""
+
+    _shared = _ones = (1, 2)
+    pairs = False
+
+    def __init__(self, C, image) -> None:
+        coils = C.oshape[0]
+        self.ishape, self.oshape = tuple(image), (coils, *image)
+        self._constant = tuple(range(1, len(image) - 1))
+        self._made = _coils.Reshaped(C._bank, (coils, 1, 1, *C.spatial))
+
+    @property
+    def weights(self) -> torch.Tensor:
+        return self._made.make()
+
+    def _wtype(self) -> str:
+        return "tensor<?x1x1x?x?xcomplex<f32>>"
+
+    def _argument(self):
+        return self._made

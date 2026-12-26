@@ -681,14 +681,15 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
     if (!transform || transform.getInverse())
       return failure();
     ArrayRef<int64_t> axes = transform.getAxes();
-    // Along all three axes of the volume, or every place of the first alone.
+    // Along all three axes of the volume, or every place of the first alone: flat
+    // images, which may be alike along their own readout as well.
     const int64_t first = volume + 3 - static_cast<int64_t>(axes.size());
     if ((axes.size() != 2 && axes.size() != 3) ||
         !llvm::equal(axes, llvm::seq<int64_t>(first, volume + 3)))
       return failure();
     llvm::SmallDenseSet<int64_t> apart;
     for (int64_t axis = 0; axis < 3; ++axis)
-      if (axes.size() == 3 || axis == 0)
+      if (axes.size() == 3 || axis != 1)
         apart.insert(axis);
     if (fill) {
       auto along = fill.getDefiningOp<OpaqueOp>().getAlong();
@@ -702,11 +703,14 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
         w = adjoint.getInput();
       auto matrix = w.getDefiningOp<MixOp>();
       auto weights = w.getDefiningOp<MultiplyOp>();
-      // One matrix across the coefficients, or patterns where there are none.
-      if (rank == 4 ? !matrix || !matrix.getPacked() || matrix.getAxis() != 1 ||
-                          f.size() != 1
-                    : !weights || rankIn(w) != rankOut(w))
+      // One matrix across the coefficients, or patterns where there are none.  Flat
+      // images may have coefficients where a volume has its first axis.
+      if (matrix ? !matrix.getPacked() || matrix.getAxis() != 1 || f.size() != 1 ||
+                       (rank == 3 && axes.size() == 3)
+                 : rank == 4 || !weights || rankIn(w) != rankOut(w))
         return failure();
+      if (matrix && rank == 3)
+        apart.erase(0);
       Value of = matrix ? matrix.getWeights() : weights.getWeights();
       auto type = cast<RankedTensorType>(of.getType());
       const int64_t lead = 3 - (type.getRank() - bool(matrix));
