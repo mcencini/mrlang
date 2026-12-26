@@ -254,16 +254,20 @@ __global__ void series_kernel(Series f, Map map, L l, const cplx* table, unsigne
 	series_block<N, true>(f, map, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
+/* A kernel each: a unit may be compiled in parts (MRLANG_SERIES below). */
+template <unsigned N, class L, class Map>
+bool launch_series(const Series& f, const Map& map, L l, unsigned T)
+{
+	const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + T - 1) / T));
+
+	series_kernel<N, L, Map><<<grid, l.P * T / N, shared_of(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T);
+	return cudaSuccess == cudaGetLastError();
+}
+
 template <unsigned N, class Map>
 bool series_held(const Series& f, const Map& map, Length length, unsigned T)
 {
-	return by_length(length, [&](auto l) {
-
-		const dim3 grid((unsigned)f.n[0], (unsigned)((f.n[2] + T - 1) / T));
-
-		series_kernel<N, decltype(l), Map><<<grid, l.P * T / N, shared_of(l.P, T), stream()>>>(f, map, l, twiddles(l.P), T);
-		return cudaSuccess == cudaGetLastError();
-	});
+	return by_length(length, [&](auto l) { return launch_series<N, decltype(l), Map>(f, map, l, T); });
 }
 
 template <class Map>
@@ -329,5 +333,35 @@ int series(const Series& f, const Map& map)
 #endif
 
 } // namespace mrlang_lines
+
+/* The parts of a unit with such a kernel (MRLANG_FIRST, lines.cuh), before the first use:
+ * part 0 says that its launches are elsewhere, parts 1 to 15 hold one each. */
+#ifdef __CUDACC__
+#define MRLANG_SERIES_ONE(N, L, MAP) template bool mrlang_lines::launch_series<N, L, mrlang_lines::MAP>(const mrlang_lines::Series&, const mrlang_lines::MAP&, L, unsigned);
+#define MRLANG_SERIES_ALL(N, MAP) \
+	extern MRLANG_SERIES_ONE(N, mrlang_lines::Light, MAP) extern MRLANG_SERIES_ONE(N, mrlang_lines::Wide, MAP) \
+	extern MRLANG_SERIES_ONE(N, mrlang_lines::Heavy, MAP)
+
+#ifndef MRLANG_PART
+#define MRLANG_SERIES(MAP)
+#elif 0 == MRLANG_PART
+#define MRLANG_SERIES(MAP) \
+	MRLANG_SERIES_ALL(6, MAP) MRLANG_SERIES_ALL(8, MAP) MRLANG_SERIES_ALL(10, MAP) MRLANG_SERIES_ALL(12, MAP) \
+	MRLANG_SERIES_ALL(MRLANG_SERIES_HELD, MAP)
+#else
+
+namespace mrlang_lines MRLANG_LOCAL {
+
+constexpr unsigned SERIES_EACH[] = { 6, 8, 10, 12, MRLANG_SERIES_HELD };
+constexpr unsigned SERIES_N = SERIES_EACH[(MRLANG_PART - 1) / 3];
+using SeriesL = std::conditional_t<(1 == MRLANG_PART % 3), Light, std::conditional_t<(2 == MRLANG_PART % 3), Wide, Heavy>>;
+
+} // namespace mrlang_lines
+
+#define MRLANG_SERIES(MAP) MRLANG_SERIES_ONE(mrlang_lines::SERIES_N, mrlang_lines::SeriesL, MAP)
+#endif
+#else
+#define MRLANG_SERIES(MAP)
+#endif
 
 #endif
