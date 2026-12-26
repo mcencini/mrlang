@@ -906,7 +906,7 @@ struct Plain {
  * and 0.222, with the same memory.  Without it 64 are enough for everything
  * (ptxas -v, sm_86).  cuFFTDx's kernels take 40 to 72. */
 #ifdef __maxnreg__
-#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Light>::value ? 64 : 128))
+#define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Heavy>::value ? 128 : 64))
 #else
 #define MRLANG_REGISTERS(L)
 #endif
@@ -1098,6 +1098,9 @@ bool by_length(const Length& l, Launch launch)
 {
 	if (is_light(l))
 		return launch(Light{ l });
+
+	if (is_wide(l))
+		return launch(Wide{ l });
 
 	return launch(Heavy{ l });
 }
