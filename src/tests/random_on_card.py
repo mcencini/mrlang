@@ -290,7 +290,8 @@ def main():
     card, driver = DEVICE == "cuda", Driver()
     if card and not driver.proved():
         sys.exit("the driver's errors cannot be read here: a refusal would go unseen")
-    began, failed, kernels, done = time.time(), {}, collections.Counter(), 0
+    began, busy, done = time.time(), 0.0, 0
+    failed, kernels = {}, collections.Counter()
     for seed in seeds:
         if args.minutes and time.time() - began > 60 * args.minutes:
             break
@@ -303,7 +304,7 @@ def main():
                 last = traceback.extract_tb(e.__traceback__)[-1]
                 where = f"{os.path.basename(last.filename)}:{last.lineno}"
                 wrong = {type(e).__name__: f"{where} {str(e)[:200]}"}
-            now = handed_over()
+            now, took = handed_over(), time.perf_counter() - t
         fused, plain = now[0] - fused, now[1] - plain
         for line in driver.said()[:3] if card else ():
             wrong[f"driver {len(wrong)}"] = line[:200]
@@ -312,8 +313,8 @@ def main():
         what = KINDS[seed % len(KINDS)]
         kernels[what] += fused
         done += 1
-        t = time.perf_counter() - t
-        print(f"{seed} {what} {t:.1f} s {seconds} {fused} by line kernels", *says)
+        busy += took
+        print(f"{seed} {what} {took:.1f} s {seconds} {fused} by line kernels", *says)
         if wrong:
             failed[seed] = wrong
             print("  FAILED", wrong, "\n  ", solves.told(seed, draw))
@@ -322,8 +323,9 @@ def main():
     if never:
         failed["kernels"] = f"no line kernel ran for {', '.join(never)}"
         print("FAILED", failed["kernels"])
-    minutes = (time.time() - began) / 60
-    print(f"{done} cases in {minutes:.1f} minutes, {len(failed)} failed: {[*failed]}")
+    if card:
+        print(f"{torch.cuda.max_memory_allocated() >> 20} MiB at most")
+    print(f"{done} cases in {busy / 60:.1f} minutes, {len(failed)} failed: {[*failed]}")
     sys.exit(bool(failed))
 
 
