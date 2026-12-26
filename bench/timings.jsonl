@@ -1093,3 +1093,7 @@
 {"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "ramps, halves", "ms": 2.28, "card_MiB": 1196, "commit": "3b99cf0e"}
 {"device": "A40", "case": "epi-whole-40x270x310-c12", "variant": "ramps, PyTorch's product", "ms": 1.51, "card_MiB": 798, "commit": "3b99cf0e"}
 {"device": "A40", "case": "epi-whole-40x270x310-c12", "variant": "ramps, halves", "ms": 1.12, "card_MiB": 770, "commit": "3b99cf0e"}
+{"device": "A40", "case": "grappa-32x432x496-c12", "variant": "lines alone, next frame ahead, two arrays for images", "series_ms_a_frame": 14.56, "series_added_MiB": 170, "commit": "b74fc393"}
+{"device": "A40", "case": "grappa-32x432x496-c12", "variant": "grid, next frame ahead, two arrays for images", "series_ms_a_frame": 81.0, "series_added_MiB": 1361, "commit": "b74fc393"}
+{"device": "A40", "case": "grappa-40x270x310-c12", "variant": "lines alone, next frame ahead, two arrays for images", "series_ms_a_frame": 9.21, "series_added_MiB": 102, "commit": "b74fc393"}
+{"device": "A40", "case": "mb1mm-slice-grappa-4x240x240-c12", "variant": "lines alone, next frame ahead, two arrays for images", "series_ms_a_frame": 0.97, "series_added_MiB": 5, "commit": "b74fc393"}

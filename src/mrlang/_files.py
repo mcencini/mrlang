@@ -22,7 +22,7 @@ import torch
 
 #: Part of a card's free memory that the next frame may take, brought while the one at
 #: hand is computed.
-_AHEAD = 1 / 8
+_AHEAD = 1 / 32
 
 #: Images solved for together at most.  Bringing the maps is a fifth of a short
 #: solve (10 iterations), so that eight images leave little to gain.
@@ -67,7 +67,7 @@ def series(
     device : optional
         Where the frames go before ``prepare`` or ``solve``.  Images come back.  A
         card is brought the next frame while it computes, where that takes no more
-        than an eighth of its free memory.
+        than a 32nd of its free memory.
 
     The arrays ``prepare`` and ``solve`` are given are used again for later frames: to
     keep one, copy it.

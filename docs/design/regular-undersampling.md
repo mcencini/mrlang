@@ -487,6 +487,20 @@ longer than its image. File to file on 4 cores, ms and MiB a frame (`bench/serie
 | GRAPPA, 40 x 270 x 310 | 153.7 / 639 | 60.2 / 102 |
 | slice GRAPPA, 4 x 240 x 240 | 5.7 / 12 | 3.4 / 5 |
 
+On an A40, from host memory to an image there, ms a frame / MiB added on the card (`bench/grappa_whole.py`). The
+product itself is 3.5, 2.2 and 0.18 ms; what led was new host memory for every image, and `mr.series` now brings
+images back through two page-locked arrays in turn, one filled while the other is written. It also brings the next
+frame while the card computes, where that takes no more than a 32nd of the free memory (one frame more on the card):
+
+| | on the grid, before | lines alone, before | lines alone, now |
+|---|---|---|---|
+| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 38.4 / 111 | 14.6 / 170 |
+| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 15.7 / 64 | 9.2 / 102 |
+| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 1.82 / 4 | 0.97 / 5 |
+
+On the grid, 32 x 432 x 496 now takes 81.0 / 1361, of which bringing 628 MiB is 61. The calibration takes 132, 81 and
+130 ms on the card, once a series, more than half of it the kernels taken into the maps.
+
 The calibration is done once a series. Its normal matrix is Hermitian: half of it is
 computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at
 4 x 240 x 240: 1378 to 970 ms). The matrix made from the products at each distance of two
