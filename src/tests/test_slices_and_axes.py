@@ -7,7 +7,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _runtime
+from mrlang import _apply, _runtime, _stream
 from mrlang._linop import _product
 from mrlang._shape import Reshape
 
@@ -385,3 +385,24 @@ def test_several_sets_of_maps_go_into_the_convolution(on_grid, basis, toeplitz):
     assert all(torch.equal(t._factors()[-1].weights, M.weights) for t in terms)
     want = M.H(F.N(M(x)))
     assert rel(N(x), want) < 2e-6
+
+
+@pytest.mark.parametrize("filled", [False, True], ids=["samples", "spokes"])
+def test_sets_of_maps_stay_outside_while_their_images_fit(filled, monkeypatch):
+    """On a card: the rule alone, with the free memory stood in for."""
+    maps, B = cplx(2, 5, 12, 16), torch.linalg.qr(torch.randn(6, 3))[0].T
+    if filled:
+        how = {"traj": (torch.rand(6, 9, 40, 2) - 0.5) * 16, "toeplitz": True}
+    else:
+        how = {"mask": (torch.rand(6, 12, 16) < 0.5).float()}
+    N = mr.Sense(maps, sets=True, basis=B, **how).N
+    images = 2 * 8 * 5 * 3 * 12 * 16
+    cuda, factors = torch.device("cuda"), N._factors()
+    monkeypatch.setattr(_stream, "available", lambda device: 8 * images)
+    parts = _apply._sets_apart(factors, cuda)
+    assert [len(p._factors()) for p in parts] == [1, 5 if filled else 3, 1]
+    x = cplx(*N.ishape)
+    assert rel(parts[2](parts[1](parts[0](x))), N(x)) < 2e-6
+    assert _apply._sets_apart(factors, torch.device("cpu")) is None
+    monkeypatch.setattr(_stream, "available", lambda device: 8 * images - 1)
+    assert _apply._sets_apart(factors, cuda) is None
