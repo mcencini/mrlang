@@ -39,7 +39,7 @@ sys.path.insert(0, "$HERE/bench")
 import card_echoes
 card_echoes.beside("3x8-80", "$T")
 P
-PYTHONPATH=$HERE/src:$HERE/src/tests flock ~/a40.lock timeout 120 python -m pytest -q -p no:cacheprovider "$HERE/test_line_times.py" "$HERE/test_partial_fourier.py" -k "card or cuda" 2>&1 | tail -15 > "$HERE/out/tests.txt"
+PYTHONPATH=$HERE/src:$HERE/src/tests flock ~/a40.lock timeout 120 python -m pytest -q -p no:cacheprovider "$HERE/test_line_times.py" "$HERE/test_partial_fourier.py" -k "card or cuda" --tb=line > "$HERE/out/tests-whole.txt" 2>&1; tail -40 "$HERE/out/tests-whole.txt" > "$HERE/out/tests.txt"
 for s in tv tv-field tv tv-field; do
   run "$HERE/old" epi_whole.py --step $s
   run "$HERE" epi_whole.py --step $s --echoes 3x8-80 "$T"
