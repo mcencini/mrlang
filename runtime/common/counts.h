@@ -519,6 +519,32 @@ inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &line
   return {turns, p};
 }
 
+/// The three passes of a volume that is transformed at the image's own size, for the five of
+/// `lines`, if that is how it runs (runtime/cuda/lines/cube.cuh): the second axis goes with
+/// the two others.
+inline std::vector<Pass> cube(const Operator &op, const std::vector<Pass> &lines) {
+  if (op.spatial != 3 || lines.size() != 5)
+    return {};
+  const Shape &wide = op.long_shape();
+  for (const Link &s : op.chain)
+    if (s.pads)
+      return {};
+  for (const Factor &f : op.factors)
+    if (f.kind == Kind::Matrix)
+      return {};
+  const auto n = wide.end() - 3;
+  if (!planes::cut_of(size_t(n[0]), size_t(n[1]), size_t(n[2]), planes::OPT_IN))
+    return {};
+  // The ends as they are, and the middle one, whose slabs are whole volumes; each takes a
+  // part of the work of the passes left out.
+  std::vector<Pass> three = {lines[0], lines[2], lines[4]};
+  three[1].calls = lines[0].calls;
+  three[1].flight = three[1].moved / double(three[1].calls);
+  three[1].work = lines[0].work + lines[4].work;
+  three[0].work = three[2].work = (lines[2].work + lines[1].work + lines[3].work) / 2;
+  return three;
+}
+
 /// The passes of the line kernel on a card with so many processors.
 inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
   std::vector<Pass> passes = lines(op);
@@ -526,6 +552,8 @@ inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
     return {*one};
   if (auto two = ahead(op, passes, processors); !two.empty())
     return two;
+  if (auto three = cube(op, passes); processors > 0 && !three.empty())
+    return three;
   return passes;
 }
 
