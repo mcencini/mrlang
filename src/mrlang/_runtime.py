@@ -1201,7 +1201,8 @@ def tune_lines(**settings: int) -> dict[str, int]:
     too), and ``upto``, the pass after which a
     kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass),
     and ``slabs``, how many slabs of the first axis the passes along the
-    inner axes are taken in (0: the default of 4; 1: the whole volume), and
+    inner axes are taken in (0: the default of 4; 1: the whole volume; asked for,
+    a volume is never taken in the three passes of cube.cuh), and
     ``keep``, with which a kernel adds its answer to what the output holds.
     ``threads`` 0 is the measured choice by length."""
     libs = line_libraries()
