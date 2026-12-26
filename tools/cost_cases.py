@@ -95,8 +95,8 @@ def _around(first: list, middle: list):
 
 
 def columned(r: dict) -> bool:
-    """Whether a volume with whole readouts goes a few places of them at a time."""
-    return r["case"] == "readouts" and r["variant"] == "lines-columns"
+    """Whether a volume with whole readouts goes without the transform along them."""
+    return r["variant"] == "lines-columns"
 
 
 def made(r: dict):
@@ -157,7 +157,11 @@ def made(r: dict):
             )
         else:
             M = Mix(_of((entries, *n), real), shape, axis=1, packed=True)
-        return _around([Coils(_of((c, 1, *n)), shape[1:]), transform(shape, axes)], [M])
+        first = [Coils(_of((c, 1, *n)), shape[1:]), transform(shape, axes)]
+        if columned(r):
+            first[1] = transform(shape, (-3, -2))
+            M = _layout._LineMix(_of((entries, *n[:2], 1), real), shape)
+        return _around(first, [M])
     if case in ("wave", "shuffling"):
         lead = (c,) if case == "wave" else (c, rank)
         big = (*n[:2], 3 * n[2])
