@@ -338,7 +338,7 @@ def gap(seed, draw=draw):
     return off, close
 
 
-# --- long solves with a gradient --------------------------------------------------------
+# --- long solves with a gradient ------------------------------------------------------
 
 
 def moving(r, shape, weight):
