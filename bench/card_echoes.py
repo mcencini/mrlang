@@ -20,13 +20,15 @@ import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from mrlang import _line_times, _runtime  # noqa: E402
 
-#: The pass's options, and half the lines of a run.
+#: The pass's options, and half the lines of a run (``-10``: runs of 10, not 8).
 WAYS = {
-    "4x8-96": ("coils=4 places=8 registers=96", 4),
-    "4x4-96": ("coils=4 places=4 registers=96", 4),
     "3x8-80": ("coils=3 places=8 registers=80", 4),
-    "6x4": ("coils=6 places=4 registers=0", 4),
-    "6x4-128": ("coils=6 places=4 registers=128", 4),
+    "3x8-104-10": ("coils=3 places=8 registers=104", 5),
+    "4x8-112-10": ("coils=4 places=8 registers=112", 5),
+    "4x8-128-10": ("coils=4 places=8 registers=128", 5),
+    "6x8-168-10": ("coils=6 places=8 registers=168", 5),
+    "6x8-208-10": ("coils=6 places=8 registers=208", 5),
+    "6x8-168": ("coils=6 places=8 registers=168", 4),
 }
 
 
