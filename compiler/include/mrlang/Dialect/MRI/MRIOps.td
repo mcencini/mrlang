@@ -290,6 +290,19 @@ def MRI_RealPartOp : MRI_Op<"real_part", [Pure]> {
   let assemblyFormat = "$count (`scale` $scale^ `:` type($scale))? attr-dict `as` type($result)";
 }
 
+def MRI_PairsOp : MRI_Op<"pairs", [Pure]> {
+  let summary = "A real image, kept as half as many complex numbers.";
+  let description = [{
+    `out[.., i] = scale[.., i] r[.., i]` for the real image `r` whose neighbours `2 i`
+    and `2 i + 1` along the last axis are the parts of `x[.., i]`.  The adjoint, for the
+    inner product `Re <a, b>`, keeps `re(conj(scale) y)` in the same way.  Solvers that
+    know an image to be real, but for a phase, hold half as much for it.
+  }];
+  let arguments = (ins Optional<AnyRankedTensor>:$scale);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "(`scale` $scale^ `:` type($scale))? attr-dict `as` type($result)";
+}
+
 def MRI_JointOp : MRI_Op<"joint", [Pure]> {
   let summary = "The derivative of coil images whose coil maps are unknown too.";
   let description = [{
@@ -804,6 +817,11 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `shims[3 * shim + (0:3), voxel]` is what the pulse's flip is multiplied by
     and the cos and sin of what its phase gains, for the shim in
     `pulse_ints[i, 6]`; with `pools` in column 7.
+    A pulse flagged as one of an array, each channel of which plays a waveform, has a
+    rotation of its own in every voxel.  Two rows of three hold it: the
+    Cayley-Klein pair `(a, b)`, real before imaginary, at a phase of zero, and the
+    root of the squared field's integral, which is what a semisolid pool absorbs
+    of in the place of the flip.
 
     `pools` replaces T1 and T2 by what an interval does to several pools of
     one voxel that exchange magnetization: `pools` of them precess and are
@@ -954,16 +972,18 @@ def MRI_EchoesKernelOp : MRI_Op<"echoes_kernel", [
   let summary = "`C^H E^H E C` for coil maps `C` and `mri.echoes` `E`, in one pass.";
   let description = [{
     Images are `(z, y, x)`, samples `(coil, r, k, l, x)`.  Which of the two come in and
-    go out says what is computed: `C^H E^H E C`, `E C` or `C^H E^H`.
+    go out says what is computed: `C^H E^H E C`, `E C` or `C^H E^H`.  With `pairs` both
+    images are real and kept as `mri.pairs` has them, with its `scale`.
   }];
   let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$maps,
                        AnyRankedTensor:$field, AnyRankedTensor:$runs,
                        AnyRankedTensor:$weights, AnyRankedTensor:$steps,
-                       AnyRankedTensor:$into, Index:$folds);
+                       AnyRankedTensor:$into, Index:$folds,
+                       Optional<AnyRankedTensor>:$scale, UnitAttr:$pairs);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = [{
     $input `,` $maps `,` $field `,` $runs `,` $weights `,` $steps `into` $into `,`
-    $folds attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
+    $folds (`scale` $scale^ `:` type($scale))? attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
     `,` type($weights) `,` type($steps) `,` type($into)
   }];
 }
@@ -977,10 +997,12 @@ def MRI_EchoesKernelBufferOp : MRI_Op<"echoes_kernel_buffer"> {
                        Arg<AnyStridedMemRef, "of the lines", [MemRead]>:$weights,
                        Arg<AnyStridedMemRef, "from line to line", [MemRead]>:$steps,
                        Arg<AnyStridedMemRef, "the result", [MemWrite]>:$into,
-                       Index:$folds);
+                       Index:$folds,
+                       Arg<Optional<AnyStridedMemRef>, "of real images", [MemRead]>:$scale,
+                       UnitAttr:$pairs);
   let assemblyFormat = [{
     $input `,` $maps `,` $field `,` $runs `,` $weights `,` $steps `into` $into `,`
-    $folds attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
+    $folds (`scale` $scale^ `:` type($scale))? attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
     `,` type($weights) `,` type($steps) `,` type($into)
   }];
 }

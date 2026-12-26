@@ -498,6 +498,16 @@ def _volumes(op) -> bool:
     return any(len(getattr(f, "axes", ())) > 2 for f in factors)
 
 
+def taken(op) -> bool:
+    """Whether a card's line kernels transform every length of ``op`` themselves; they
+    hand it to the plain kernel otherwise, which then holds every coil's volume."""
+    from ._runtime import transforms
+
+    factors = [getattr(f, "op", f) for f in op._factors()]
+    long = {f.oshape[a] for f in factors for a in getattr(f, "axes", ())}
+    return all(n == 1 or transforms(n) for n in long)
+
+
 def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
     """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
     ``"callbacks"``, the library's transform with the rest inside it."""
@@ -512,6 +522,10 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
         # formula had the plain kernels ahead: it does not see that their folds read
         # the maps by indices.
         return "lines"
+    if device.type != "cpu" and "lines" in ways and not taken(op):
+        ways = [w for w in ways if w != "lines"]
+        if len(ways) == 1:
+            return ways[0]
     if device.type == "cpu":
         threads = torch.get_num_threads()
         if "lines" in ways and _host.lines(op, threads) == _host.plain(op, threads):

@@ -49,7 +49,7 @@ from mrlang._epg import (
 
 # noqa: E402
 from mrlang._line_times import HALF, by_tables, echoes_normal  # noqa: E402
-from mrlang._linop import form  # noqa: E402
+from mrlang._linop import RealPairs, form  # noqa: E402
 
 
 def c(*shape):
@@ -78,7 +78,9 @@ def echoes(half: int = HALF) -> list[mr.LinearOperator]:
     given = r(2, 2, 2), r(2, 3), r(2, 2 * half), r(3)
     N = echoes_normal(c(2, 2, 2, 2), *given, 2)
     back, turned, E, C = N._factors()
-    return [N, E @ C, back @ turned]
+    # And on an image that is real, or but for a phase, in half the memory.
+    real = [RealPairs((2, 2, 2), phase) for phase in (None, c(2, 2, 2))]
+    return [N, E @ C, back @ turned, *(R.H @ N @ R for R in real)]
 
 
 def phased(middle, shape, ndim):
@@ -549,6 +551,17 @@ def catalog() -> list[mr.LinearOperator]:
                         # Without the reshape that drops the unit axis.
                         S = functools.reduce(operator.matmul, S._factors()[1:])
                         ops.extend([S, S.H, S.N])
+    # A volume's phase as a factor for z and one for y, and a mask with one value a
+    # readout (mr.Wave finds both); and the two factors alone, for a product
+    # around the encoding that is not in here.
+    encodes, full = (2, 2), (2, 2, 2, 4)
+    phase = mr.wave_psf(4, encodes, 1.0, 1e4, 1, 1.0, 1.0)
+    for storage, mask in itertools.product((None, torch.bfloat16), (None, r(2, 2, 1))):
+        W = mr.Wave(c(2, 2, 2, 2), 4, phase, mask=mask, storage=storage)
+        ops.extend([W, W.H, W.N])
+    for f in mr.Wave(c(2, 2, 2, 2), 4, phase, mask=r(2, 2, 1))._factors():
+        if type(f) in (mr.Diagonal, mr.Sampling):
+            ops.extend([f, f.H])
     # Wave with the acquired phase encodes given as positions: the chain in
     # front of the gather, and the normal with one function on the grid.
     for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):
@@ -890,6 +903,10 @@ def model_catalog() -> list[mr.LinearOperator]:
             real = mr.RealPart((2,) * rank, 1, c(*(2,) * (rank - 1)))
             # The last: the projection onto images of one phase (mr.pocs).
             ops += [real, real.H, real @ real.H]
+        # The same images in half the memory (_real.halved).
+        for phase in (None, c(*(2,) * rank)):
+            R = RealPairs((2,) * rank, phase)
+            ops += [R, R.H]
     for ndim in (2, 3):
         space = (2,) * ndim
         J = mr.Mix(c(2, 3, *space), (3, *space), axis=0) @ mr.RealPart((3, *space), 2)
