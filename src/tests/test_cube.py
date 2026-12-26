@@ -10,6 +10,7 @@ import torch
 from mrlang._apply import _memref
 from mrlang._linop import resolved
 from mrlang._native import Ends
+from test_descent_on_host import differences
 from test_frontend import _host_line_kernel, ctypes_int
 from test_many_images import complexes
 
@@ -98,9 +99,11 @@ def test_a_solvers_sum_in_the_last_store(built):
     op, x = points(2, 12, 128, 10, storage=torch.bfloat16)
     p, parts = complexes(*x.shape, generator=None), torch.zeros(7, dtype=torch.float64)
     ends = Ends(p.data_ptr(), parts.data_ptr(), 0.5, p.numel(), len(parts), 0)
+    grid, curved = differences(p.shape)  # total variation's
+    ends.rho, ends.grid = 0.4, ctypes.addressof(grid)
     y, launches = ran(built, op, x, ends)
     assert launches == 3 * 2 and ends.done == 1
-    want = op(x) + 0.5 * p
+    want = op(x) + 0.5 * p + 0.4 * curved(p)
     assert off(y, want) < 1e-5
     dot = (p.conj().to(torch.complex128) * want).real.sum()
     assert abs(parts.sum() / dot - 1) < 1e-5

@@ -28,6 +28,7 @@ struct Same {
 };
 /// Where an entry is written; `turned` takes one of these to do more there.
 struct There {
+  static constexpr bool SUMS = false; // `store` returns what `total` then adds up
   template <class U> __device__ void store(U *to, U v) const { *to = v; }
 };
 
@@ -45,10 +46,19 @@ __global__ void turned_kernel(const T *in, U *out, Turned t, As as, Into onto) {
       square[j * (SQUARE + 1) + i] = as(in[j * t.b + i]);
   }
   __syncthreads();
+  double sum = 0;
   for (int k = threadIdx.x; k < SQUARE * SQUARE; k += blockDim.x) {
     const int i = k / SQUARE, j = k % SQUARE;
-    if (a0 + i < t.na && b0 + j < t.nb)
+    if (a0 + i >= t.na || b0 + j >= t.nb)
+      continue;
+    if constexpr (Into::SUMS)
+      sum += onto.store(out + i * t.a + j, square[j * (SQUARE + 1) + i]);
+    else
       onto.store(out + i * t.a + j, square[j * (SQUARE + 1) + i]);
+  }
+  if constexpr (Into::SUMS) {
+    const size_t block = (size_t(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+    onto.total(sum, reinterpret_cast<double *>(square), block, threadIdx.x, blockDim.x);
   }
 }
 

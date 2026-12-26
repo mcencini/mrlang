@@ -6,7 +6,7 @@ together (runtime/cuda/lines/strips.cuh), and FISTA's gradient step in the store
 
 A product of lines of a volume with and without MRLANG_STRIPS, or an iteration of a case
 of bench/cases.py (or of "frames", FISTA on 64 of 256 x 256) with and without that and
-MRLANG_STEP_INSIDE, within one process and one library.  Maps kept as kernels are made in
+MRLANG_STEP_INSIDE, in one process and one library.  Maps kept as kernels are made in
 those blocks alone: compare with the src of an earlier commit.  A line of JSON for each,
 with the time, PyTorch's peak beyond what was held, and the distance from the first.
 Every way is taken twice, in turn, so that a drift shows.

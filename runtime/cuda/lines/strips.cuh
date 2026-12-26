@@ -212,7 +212,10 @@ MRLANG_DEVICE void strip_block(const Columned& f, const Piece& p, const Map& map
 		}
 	}
 
-	if constexpr (!Fwd)
+	if constexpr (!Fwd) {
+
+		double sum = 0.;
+
 		each([&](unsigned i, unsigned c, unsigned j) {
 
 			if (x0 + c >= p.places)
@@ -235,9 +238,18 @@ MRLANG_DEVICE void strip_block(const Columned& f, const Piece& p, const Map& map
 
 				cplx* const to = f.dst + r * f.between[1] + j * rows + from + c;
 
-				*to = p.adds ? cadd(*to, held[i][r]) : held[i][r];
+				if (p.adds)
+					held[i][r] = cadd(*to, held[i][r]);
+
+				if (nullptr != f.last.p)
+					sum += f.last(r * f.between[0] + j * rows + from + c, held[i][r]);
+
+				*to = held[i][r];
 			}
 		});
+
+		f.last.total(sum, reinterpret_cast<double*>(smem), y * ((p.places + T - 1) / T) + bx, tid, nthreads);
+	}
 }
 
 #ifdef __CUDACC__
@@ -425,9 +437,11 @@ int columned_strips(const Columned& whole, const Map& map, Length z, const Middl
 		return 1;
 
 	const size_t volume = f.n[0] * f.n[1] * nx;
-	Ends* const ends = ((some < f.coils) || f.adds || ((1 < rank) && (f.between[0] != volume))) ? nullptr : descent_for(f.src, rank * volume);
+	const bool alone = !f.adds && ((1 == rank) || (f.between[0] == volume));
+	Ends* const step = (alone && (some >= f.coils)) ? descent_for(f.src, rank * volume) : nullptr;
+	Ends* const ends = (nullptr != step) ? step : alone ? ends_for(rank * volume) : nullptr;
 
-	f.down = descent_of(ends);
+	f.down = descent_of(step);
 
 	for (size_t x = 0; x < nx; x += places)
 		for (size_t coil = 0; coil < f.coils; coil += some) {
@@ -436,13 +450,14 @@ int columned_strips(const Columned& whole, const Map& map, Length z, const Middl
 			Columned g = f;
 
 			g.n[2] = p.places;
+			f.last = last_of((nullptr == step) ? ends : nullptr, coil + some >= f.coils, 0);
 			g.weights = (nullptr == f.weights) ? nullptr : f.weights + x * f.apart[2];
 
 			const auto maps = strips_maps(f, p, s, map);
 
 			if (!strips_pass<true, Many>(f, p, maps, z, s) || !middle(g, work, p.coils) ||
 					!strips_pass<false, Many>(f, p, maps, z, s))
-				return ((nullptr != ends) && (0 < x)) ? MRLANG_HALFWAY : 4;
+				return ((nullptr != step) && (0 < x)) ? MRLANG_HALFWAY : 4;
 		}
 
 	if (nullptr != ends)

@@ -35,6 +35,7 @@ struct Columned {
 	bool adds;
 	const float* scale;	/* a real image that all maps are multiplied by, or none */
 	Descent down;		/* a solver's step in the last store, or none */
+	Last last;		/* or its sum */
 };
 
 #if !defined(__CUDACC__) && defined(MRLANG_LINES_LIBRARY)
@@ -553,7 +554,7 @@ struct Ahead {
 
 		Run r;
 
-		MRLANG_DEVICE Last last() const { return Last{ nullptr, nullptr, 0.f, 1 }; }
+		MRLANG_DEVICE Last last() const { return Last{}; }
 		MRLANG_DEVICE cplx part(size_t g, cplx v, unsigned, unsigned, unsigned) const { return cmulc(v, r.map(0, r.at + g)); }
 		MRLANG_DEVICE cplx part_kept(size_t, cplx v, unsigned, unsigned, unsigned, const cplx* slot) const { return cmulc(v, *slot); }
 
@@ -645,7 +646,7 @@ inline PackedMaps maps_at(const PackedMaps&, void* w) { return PackedMaps{ (cons
  * takes 15.8 ms for 18.3 (8 coils, 256^3) and 5.7 for 7.0 (192^3).  Only a solver with a
  * prior asks for that (_layout.rounded).
  *
- * A solver's step goes into the way back, which writes the image then: the places are
+ * A solver's step or sum goes into the way back.  The step writes the image there: the places are
  * problems of their own, and none is read again but by the last ones, whose answers to
  * those are left out. */
 template <class Few, class As, class Map>
@@ -673,9 +674,11 @@ int columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 	const int64_t shape[4] = { (int64_t)f.coils, (int64_t)size, (int64_t)f.n[0], (int64_t)f.n[1] };
 	const int64_t one[4] = { 1, shape[1], shape[2], shape[3] };
 	const int64_t into[4] = { (int64_t)(size * flat), (int64_t)flat, (int64_t)f.n[1], 1 };
-	Ends* const ends = descent_for(f.src, flat * nx);
-	const Descent down = descent_of(ends);
-	const auto refused = [&](size_t start) { return ((nullptr != ends) && (0 < start)) ? MRLANG_HALFWAY : 4; };
+	Ends* const step = descent_for(f.src, flat * nx);
+	Ends* const ends = (nullptr != step) ? step : ends_for(flat * nx);
+	const Descent down = descent_of(step);
+	const Last last = last_of((nullptr == step) ? ends : nullptr, true, 0);
+	const auto refused = [&](size_t start) { return ((nullptr != step) && (0 < start)) ? MRLANG_HALFWAY : 4; };
 
 	for (size_t start = 0; start < nx; start += size) {
 
@@ -692,10 +695,13 @@ int columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 
 		if (nullptr != ends) {
 
+			const mrlang_turned::Same same;
 			const size_t known = start - x;
 			const int64_t fresh[4] = { 1, (int64_t)(size - known), one[2], one[3] };
+			const cplx* const made = dst + known * flat;
 
-			if (!mrlang_turned::turned(dst + known * flat, into, down.z + start, from, fresh, stream(), mrlang_turned::Same(), down))
+			if (!((nullptr != step) ? mrlang_turned::turned(made, into, down.z + start, from, fresh, stream(), same, down)
+						: mrlang_turned::turned(made, into, f.dst + start, from, fresh, stream(), same, Summed{ f.dst, last })))
 				return refused(start);
 
 		} else if (!mrlang_turned::turned(dst, into, f.dst + x, from, one, stream())) {

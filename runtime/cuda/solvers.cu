@@ -352,7 +352,7 @@ struct Cuda : Passes<Cuda> {
     if (!A.ends || A.count != 1 || A.steps[0].kind != LINES)
       return NOT;
     Step &s = A.steps[0];
-    Ends ends = {A.buffers[x], nullptr, 0, n, 0, 0, b, of_x, of_made, of_b};
+    Ends ends = {A.buffers[x], nullptr, 0, 0, 0, 0, b, of_x, of_made, of_b, n, 0, nullptr, 0};
     s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[x]);
     s.args[s.output_slot] = s.args[s.output_slot + 1] = reinterpret_cast<int64_t>(made);
     const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);

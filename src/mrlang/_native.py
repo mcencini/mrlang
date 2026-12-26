@@ -109,6 +109,10 @@ class Ends(ctypes.Structure):
         ("done", ctypes.c_int32),
         ("b", ctypes.c_void_p),
         *[(n, ctypes.c_double) for n in ("of_p", "of_answer", "of_b")],
+        ("entries", ctypes.c_int64),
+        ("rho", ctypes.c_double),
+        ("grid", ctypes.c_void_p),
+        ("knows", ctypes.c_int32),
     ]
 
 

@@ -717,7 +717,7 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 		const size_t some = (f.coils - from < held) ? f.coils - from : held;
 		dim3 grid((unsigned)((f.nx + T - 1) / T), (unsigned)(some * f.rows));
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		gather_kernel<M><<<blocks, threads, 0, s>>>(f, map, sums, from, some);
 		by_length(l, [&](auto as) {
@@ -776,7 +776,7 @@ int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 		const unsigned some = (unsigned)((f.coils - from < held) ? f.coils - from : held);
 		dim3 grid((unsigned)((f.nx + T - 1) / T), some * f.rows);
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		gather_any_kernel<<<blocks, threads, 0, s>>>(f, map, sums, from, some);
 
@@ -1307,7 +1307,7 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 
 		const size_t some = (f.coils - from < held) ? f.coils - from : held;
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		for (size_t at = 0; at < each; at++)
 			gather_at<M>(f, map, sums.data(), from, some, at);
@@ -1344,7 +1344,7 @@ int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 
 		const unsigned some = (unsigned)((f.coils - from < held) ? f.coils - from : held);
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		for (size_t at = 0; at < each; at++)
 			gather_any(f, map, sums.data(), from, some, at);
