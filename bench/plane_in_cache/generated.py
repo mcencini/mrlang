@@ -8,7 +8,9 @@ KIND: slices (Cartesian lines, maps for every slice), filled (slices of a Toepli
 normal, transforms of twice the size), subspace (the same with a real matrix across
 RANK coefficients, 4 unless given behind COILS), volume (that of an image of ITEMS x
 P x P with RANK coefficients: no planes, but the same transforms) cine (frames of one
-slice, each with lines of its own) or lines (a volume whose readout of ITEMS places lies
+slice, each with lines of its own), basis (ITEMS contrasts of a slice in RANK
+coefficients of a temporal basis, whole lines), stacked (the same with maps for each, as
+slices have) or lines (a volume whose readout of ITEMS places lies
 last in memory).
 One case and one way per process, chosen from outside:
 
@@ -102,6 +104,43 @@ def cine(items, P, coils, _):
     return N, torch.randn(items, P, P, **new), plain
 
 
+def basis(items, P, coils, rank, own=False):
+    """Images in the coefficients of a temporal basis of 32 times, each time with lines
+    of its own.  ``own``: slices with a set of maps each, else contrasts of one slice.
+    """
+    new = dict(dtype=torch.complex64, device="cuda")
+    maps = torch.randn(coils, items if own else 1, P, P, **new)
+    B = torch.linalg.qr(torch.randn(32, rank, device="cuda"))[0].T.contiguous()
+    mask = (torch.rand(32, items, P, 1, device="cuda") < 0.2).float()
+    wide = (coils, rank, items, P, P)
+    table = torch.einsum("it,jt,t...->ij...", B, B, mask)
+
+    def plain(x):
+        y = torch.zeros_like(x)
+        for m in maps:
+            k = torch.fft.fft2(m * x)
+            k = torch.einsum("ij...,j...->i...", order, k)
+            y += m.conj() * torch.fft.ifft2(k)
+        return y
+
+    order = torch.fft.ifftshift(table, -2).to(torch.complex64)
+    x = torch.randn(rank, items, P, P, **new)
+    if not own and items == 1:  # as `mr.Sense` makes it
+        N = mr.Sense(maps[:, 0], mask=mask[:, 0], basis=B).N
+        return N, x[:, 0], lambda x: plain(x[:, None])[:, 0]
+    if not own:
+        return mr.Sense(maps[:, 0], mask=mask, basis=(B, None)).N, x, plain
+    C = mr.Coils(maps[:, None], wide[1:])
+    F = mr.FFT(wide, axes=(3, 4))
+    packed = torch.stack([table[i, j] for j in range(rank) for i in range(j + 1)])
+    K = mr.Mix(packed.expand(-1, *wide[2:]), wide, axis=1, packed=True)
+    return C.H @ F.H @ K @ F @ C, x, plain
+
+
+def stacked(items, P, coils, rank):
+    return basis(items, P, coils, rank, own=True)
+
+
 def lines(items, P, coils, _):
     """bench/cases.py, cg-lines: a volume of P x P phase encodes, its readout of ITEMS
     places last in memory."""
@@ -122,7 +161,7 @@ def lines(items, P, coils, _):
 
 def problem(kind, items, P, coils, rank=4):
     torch.manual_seed(0)
-    if kind in ("subspace", "volume", "cine", "lines"):
+    if kind in ("subspace", "volume", "cine", "lines", "basis", "stacked"):
         return globals()[kind](items, P, coils, rank)
     new = dict(dtype=torch.complex64, device="cuda")
     image, N = (items, P, P), 2 * P if kind == "filled" else P

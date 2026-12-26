@@ -46,6 +46,88 @@ Frames that share their maps and have a pattern each, 20 of them, 8 coils, ms:
 The planner made an operator of each frame, as it counted a launch for every image, so no
 kernel saw two frames. With the launches counted right (`counts.h`) it joins them.
 
+### Where the readout is fully sampled: no plane at all
+
+A cine acquires whole lines, so a frame's pattern is alike along the readout, and in the
+normal operator the transform along the readout and the one back undo each other. The
+kernel above did both. `_layout.series` (the rule is `VolumeIntoPlanes` in
+`NormalRules.cpp`) leaves them out, for frames that share their maps and for slices with
+maps of their own, and `runtime/cuda/lines/series.cuh` does what is left in one pass: a
+block has 1 to 16 places of the readout of one frame, takes all coils of them in turn and keeps
+image, map and sum of them in its threads' registers. Nothing waits outside a block, and of
+the pattern one number a line is kept. Blocks next to each other along the
+readout are launched side by side (the frames side by side are as fast, within 3 %).
+
+A40, 20 frames, 8 coils, ms (`bench/plane_in_cache/generated.py cine`):
+
+| frames | a plane in the cache | one pass |
+|---|---|---|
+| 128^2 | 0.20 | 0.08 |
+| 192^2 | 0.43 | 0.16 |
+| 256^2 | 0.75 | 0.26 |
+| 320^2 | 1.22 | 0.59 |
+| 384^2 | 2.29, and 12 MiB held | 0.78, nothing held |
+| 512^2 | 4.73 | 1.21 |
+
+Slices with maps of their own, 8 coils (the first table is another problem: random points,
+which need both transforms): 256 x 256^2 2.9 ms, 192 x 192^2 1.3, 96 x 384^2 3.6. They hold
+nothing beside the answer. Ten steps of CG on 20 x 256^2 take 5.4 ms.
+
+What the tries said:
+
+- **The sum in shared memory**, image and maps read again where they are used: strips half as
+  wide, 20 x 512^2 1.58 ms, 96 x 384^2 with maps of their own 13.8. With strips of 4 places
+  every size with maps of its own took 105 to 125 ps a point and coil, with 8 some 60, with 16
+  and the maps read once 22: few values at a time make poor use of the slow memory.
+- **A question at every place a thread keeps** (whether it exists) in the unrolled loops: 1.4 to
+  1.7 times as slow. The number of threads is now such that all have as many.
+
+On a processor the rule holds from the size on that `_cost.columned` asks for: 20 x 256^2 with
+32 coils 60 to 51 ms (4 cores), but 30 x 192^2 with 8 coils 11.3 to 12.7.
+
+#### With a temporal basis
+
+The matrix across the coefficients of a basis is alike along the readout as well: of a mask of
+whole lines it is one small matrix a line. So the same rule holds for a slice in its
+coefficients, for several contrasts of it, and for slices with maps of their own. A block has
+the same places of all coefficients side by side in one tile, reads the maps once for all of
+them, and multiplies by the matrix between the two transforms (`across.cuh`, which the
+kernel for volumes, `columns.cuh`, uses too).
+
+A40, 8 coils, ms and MiB held beside the operands (`generated.py basis` and `stacked`):
+
+| images | coefficients | both transforms | one pass |
+|---|---|---|---|
+| a slice, 256^2 | 4 | 0.28 / 2.5 | 0.09 / 0 |
+| a slice, 384^2 | 4 | 0.88 / 6.5 | 0.24 / 0 |
+| 8 contrasts, 256^2 | 4 | 7.73 / 100 | 0.41 / 0 |
+| 32 slices, 128^2 | 4 | 1.69 / 20 | 0.32 / 0 |
+| 32 slices, 256^2 | 2 | 3.83 / 24 | 0.72 / 0 |
+| 32 slices, 256^2 | 3 | 5.80 / 48 | 1.08 / 0 |
+| 32 slices, 256^2 | 4 | 7.35 / 80 | 1.45 / 0 |
+| 24 slices, 256^2 | 5 | 7.00 / 90 | 1.58 / 0 |
+| 16 slices, 256^2 | 8 | 8.14 / 143 | 1.87 / 1 |
+| 24 slices, 320^2 | 4 | 9.44 / 94 | 3.20 / 0 |
+| 16 slices, 384^2 | 4 | 10.39 / 90 | 2.81 / 0 |
+
+A complex basis takes as long as a real one (1.49 for 1.45 ms). Ten steps of CG for 8 contrasts of
+256^2 went from 82 to 8.5 ms and from 176 to 100 MiB; the images are 2e-7 apart. That is some
+22 ps a point, coil and coefficient, as for slices without a basis.
+
+- **Narrow strips cost nothing if their neighbours run at the same time.** With 4 coefficients
+  a block's shared memory holds strips of 2 or 4 places. Launched with the images side by side,
+  2 places took 2.84 ms where 4 took 1.56; with the strips side by side 1.48 and 1.45. One place
+  is 10 to 60 % slower.
+- **More than 256 threads a block** do not start: the registers of a processor do not hold them.
+  From 192 on there is room for one block at a time, and half as wide a strip is as fast or
+  faster (3 coefficients: 1.33 to 1.08 ms).
+
+On a processor (4 cores, 8 coils, 4 coefficients) 8 contrasts of 256^2 went from 250 to 28 ms and one slice of
+384^2 from 9.4 to 7.1; `_cost.columned_with_basis` says from which size on.
+
+Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
+and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.
+
 ## What the tries said
 
 - **All coils in one call.** The planner gave the kernel one coil at a time. The image was

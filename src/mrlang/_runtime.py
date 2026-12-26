@@ -808,6 +808,17 @@ def transforms(length: int) -> bool:
     return bool(ask(length))
 
 
+def series_fits(length: int, rank: int, volume: bool = False) -> bool:
+    """Whether a block of a card's kernel for flat images, or for a ``volume``, holds
+    lines of this length of ``rank`` coefficients (runtime/cuda/lines/fits.h)."""
+    name = "mrlang_lines_columned" if volume else "mrlang_lines_series"
+    ask = getattr(lines(), name, None)
+    if ask is None:
+        return False
+    ask.argtypes, ask.restype = [ctypes.c_int64] * 2, ctypes.c_int
+    return bool(ask(length, rank))
+
+
 def _panel_kernel(text: str, plain):
     """The line kernel of a form with the host as its target, where one was
     built: the plain kernel's arguments, and 1 or 4 where it does not take
