@@ -16,7 +16,6 @@
 
 #include "../igrog.h"
 
-#include <type_traits>
 
 using namespace mrlang;
 using namespace mrlang_igrog;
@@ -38,18 +37,18 @@ __device__ __forceinline__ cx mulc(cx a, cx b) {
   return {a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y};
 }
 
-// Entry (r, c) of Q at the taps t (`run`), AT_ONCE runs of the table at a time.  Reading it
-// is most of the work, and what a processor waits for.  With one run at a time a thread takes
-// fewer registers (84, with four 102, with all sixteen 168) and more blocks fit a processor;
-// where few fit anyway, for their shared memory, a thread asks for more (`runs_at_once`).
-template <int AT_ONCE, bool FEW, bool FLAT>
+// Entry (r, c) of Q at the taps t (`run`).  Reading the table is most of the work.  A run at
+// a time takes 84 registers and lets the most blocks fit a processor.  A40, half of the nodes,
+// one run | four at a time, ms: 6 coils 503 | 697, 8 coils 754 | 1068, 12 coils 2085 | 2433, 16
+// coils and half the samples 3198 | 3243, 32 coils and a tenth 10970 | 11145.
+template <bool FEW, bool FLAT>
 __device__ __forceinline__ cx interpolate(const Problem &p, const Taps &t, int r, int c) {
   const int64_t m = nodes(p), CC = p.C * p.C;
   const cx *from = p.table + (t.turned ? c * p.C + r : r * p.C + c);
   const float far = t.part[FLAT ? 1 : 2];
   const float *along = t.cubic[FLAT ? 1 : 2];
   cx acc = {0.f, 0.f};
-#pragma unroll AT_ONCE
+#pragma unroll 1
   for (int k = 0; k < (FLAT ? 4 : 16); ++k) {
     const int i = k >> 2, j = k & 3;
     if (FEW && !FLAT && corner(i, j))
@@ -64,10 +63,10 @@ __device__ __forceinline__ cx interpolate(const Problem &p, const Taps &t, int r
   }
   return t.turned ? conj(acc) : acc;
 }
-template <int AT_ONCE, bool FEW>
+template <bool FEW>
 __device__ cx interpolate(const Problem &p, const Taps &t, int r, int c) {
-  return p.axes == 3 ? interpolate<AT_ONCE, FEW, false>(p, t, r, c)
-                     : interpolate<AT_ONCE, FEW, true>(p, t, r, c);
+  return p.axes == 3 ? interpolate<FEW, false>(p, t, r, c)
+                     : interpolate<FEW, true>(p, t, r, c);
 }
 
 // Packed lower triangle: entry (i, k), k <= i.
@@ -86,15 +85,10 @@ inline __host__ __device__ int64_t per_warp(int64_t n, int64_t D) {
   return n * (n + 1) / 2 + n + D + (3 * D + 1) / 2;
 }
 
-// How many runs of the table a thread asks for at once, blocks taking so many bytes of shared
-// memory each.  A40, 5 M samples, one run | four | sixteen, ms: 6 coils 576 | 590 | 972, 8 coils
-// 882 | 921 | 1490, 12 coils 2491 | 2410 | 3354; 16 coils, half the samples, 3775 | 3640 | 3947.
-int runs_at_once(int64_t block) { return block > SHARED / 4 ? 4 : 1; }
-template <int N> using AtOnce = std::integral_constant<int, N>;
-
 } // namespace
 
-template <int AT_ONCE, bool FEW> __global__ void k_grid(Problem p, int64_t targets) {
+template <bool FEW>
+__global__ void k_grid(Problem p, int64_t targets) {
   extern __shared__ float2 shared[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int64_t m = int64_t(blockIdx.x) * (blockDim.x >> 5) + warp;
@@ -158,7 +152,7 @@ template <int AT_ONCE, bool FEW> __global__ void k_grid(Problem p, int64_t targe
         d[a] = off[3 * r + a] - off[3 * l + a];
       const Taps t = locate(p, d);
       for (int e = lane; e < C * C; e += 32)
-        A[tri(r * C + e / C, l * C + e % C)] = interpolate<AT_ONCE, FEW>(p, t, e / C, e % C);
+        A[tri(r * C + e / C, l * C + e % C)] = interpolate<FEW>(p, t, e / C, e % C);
     }
     for (int e = lane; e < C * C; e += 32) {
       const int c = e / C, c2 = e % C;
@@ -197,7 +191,7 @@ template <int AT_ONCE, bool FEW> __global__ void k_grid(Problem p, int64_t targe
   float gain = 0;
   for (int c = 0; c < C; ++c) {
     for (int e = lane; e < n; e += 32)
-      z[e] = interpolate<AT_ONCE, FEW>(p, locate(p, off + 3 * (e / C)), e % C, c);
+      z[e] = interpolate<FEW>(p, locate(p, off + 3 * (e / C)), e % C, c);
     __syncwarp();
     for (int i = 0; i < n; ++i) { // L y = z, a column at a time
       const cx zi = (1.f / A[tri(i, i)].x) * z[i];
@@ -251,13 +245,11 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_igrog(cons
   if (targets < 1)
     return FINE;
   const unsigned blocks = unsigned((targets + warps - 1) / warps);
-  const auto run = [&](auto at_once, auto few) {
-    k_grid<decltype(at_once)::value, decltype(few)::value>
-        <<<blocks, warps * 32, int(warps * each), stream>>>(p, targets);
-  };
-  const bool one = (p.at_once ? p.at_once : runs_at_once(warps * each)) == 1;
-  const auto pick = [&](auto few) { one ? run(AtOnce<1>{}, few) : run(AtOnce<4>{}, few); };
-  p.few ? pick(std::true_type{}) : pick(std::false_type{});
+  const int threads = warps * 32, bytes = int(warps * each);
+  if (p.few)
+    k_grid<true><<<blocks, threads, bytes, stream>>>(p, targets);
+  else
+    k_grid<false><<<blocks, threads, bytes, stream>>>(p, targets);
   // What the targets met is in `status`, for the caller to read later.
   return cudaSuccess == cudaGetLastError() ? FINE : -1;
 }
