@@ -1569,9 +1569,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // One more axis in front of the image's: items (frames, contrasts)
     // that go through one after the other, each with its own weights where
     // a weight has that axis.
-    if (!spread && image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
+    // Two in front of all, of data that is no image but several coils' of several
+    // items: they go through as items, and an item's weights come round
+    // again with the next coil.  (Without this the plain kernel took them, three
+    // times as long as one item after the other on an A40.)
+    const bool round = !rows && image == d + 2 && rank == image && !plan.into && !plan.joint;
+    if (!spread && !round && image != d + (rows ? 1 : 0) && image != d + (rows ? 1 : 0) + 1)
       return;
-    bool items = !spread && image == d + (rows ? 1 : 0) + 1;
+    bool items = round || (!spread && image == d + (rows ? 1 : 0) + 1);
     // The items lie in front of the coefficients, or between them and the
     // grid: then the matrix has an axis for them, a matrix per item.
     bool inside = rows && items && mix.getAxis() == rank - d - 2;
@@ -1649,6 +1654,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         return;
       }
     }
+    if (round)
+      for (ArrayRef<Pointwise> ps : {ArrayRef<Pointwise>(R), ArrayRef<Pointwise>(M), ArrayRef<Pointwise>(L)})
+        for (const Pointwise &p : ps)
+          if (p.rank > d + 1)
+            return;
     // The matrix that the image is loaded through and the answer stored
     // through: (images, maps, *grid), the same one on both sides.  What the
     // kernel is given and gives are then maps, and the images are nowhere.
@@ -2337,7 +2347,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       };
       auto steps = [&](const char *run, const char *k) {
         pointers([&](const std::string &p) {
-          os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << ");\n";
+          const bool again = round && p[0] == 'w' && run[0] == 'f';
+          os << "\t\tstepped(q." << p << ", a." << p << ", " << run << "." << p << ", " << k << (again ? " % own" : "") << ");\n";
         });
       };
       const std::string matrix = !rows              ? ""
@@ -2346,7 +2357,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
                                                     : ", (size_t)r.P[0] * r.P[1]";
       os << "#ifdef MRLANG_LINES_MANY\nstruct Many {\n\n"
          << "\tRun a, b, f, c; /* the first image, and one coefficient, item and coil on */\n"
-         << "\tunsigned count, items;\n\n"
+         << "\tunsigned count, items;\n" << (round ? "\tunsigned own; /* items after which the weights come round again */\n" : "") << "\n"
          << "\tMRLANG_DEVICE Run at(size_t i) const\n\t{\n"
          << "\t\tconst unsigned whole = (unsigned)i / count, kb = (unsigned)i - whole * count;\n"
          << "\t\tconst unsigned kc = whole / items, kf = whole - kc * items;\n\t\tRun q = a;\n\n";
@@ -2406,7 +2417,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << "\tconst size_t coils = " << (coils ? "(size_t)" + small[0] : std::string("1")) << ";\n"
        << "\tconst size_t count = " << (rows ? "(size_t)" + small[lead - (inside ? 2 : 1)] : std::string("1")) << ";\n"
        << "\tconst size_t items = "
-       << (items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
+       << (round ? "(size_t)" + small[0] + " * (size_t)" + small[1]
+                 : items ? "(size_t)" + small[inside ? lead - 1 : coils ? 1 : 0] : std::string("1")) << ";\n"
+       << (round ? "\tconst size_t own = (size_t)" + small[1] + "; /* items with weights of their own */\n" : std::string())
        << "\tcudaStream_t s = stream();\n\n";
     // The kernels index a weight by the place in the grid: its axes along
     // the transformed ones must be whole (not of size one, broadcast).
@@ -2445,11 +2458,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       for (unsigned k = 0; k < before; ++k) {
         unsigned axis = lead - before + k; // of the data
         bool isCoil = coils && axis == 0;
-        bool isItem = items && axis == (inside ? lead - 1 : coils ? 1u : 0u);
+        bool isItem = items && axis == (inside ? lead - 1 : coils || round ? 1u : 0u);
         if (!isCoil && !isItem && !perRow)
           continue;
         os << " + ((1 == z" << p.arg << "_" << k << ") ? 0 : "
-           << (isCoil ? "c" : isItem ? "f" : "b") << ") * t" << p.arg << "_" << k;
+           << (isCoil ? "c" : isItem ? (round ? "(f % own)" : "f") : "b") << ") * t" << p.arg << "_" << k;
       }
       os << ";\n";
     };
@@ -2524,7 +2537,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\t\tq.last = last_of(solves ? ends : nullptr, c + 1 == coils, " << place << ");\n\t\t\treturn q;\n\t\t};\n\n"
          << "\t\tauto from = [&](size_t c) {\n\n"
          << "\t\t\tconst Run a = image(0, c, 0);\n\n"
-         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items };\n\t\t};\n\n"
+         << "\t\t\treturn Many{ a, image(0, c, 1), image(1, c, 0), image(0, c + 1, 0), (unsigned)count, (unsigned)items" << (round ? ", (unsigned)own" : "") << " };\n\t\t};\n\n"
          << "\t\tif (pass_planes_cached(from(0), from(coils - 1), r.n[0], r.n[1], r.len[0], r.len[1], "
          << (centred ? 1 : 0) << ", count, items, coils, s)) {\n\n"
          << "\t\t\tasked() = nullptr;\n\n\t\t\tif (solves)\n\t\t\t\tends->done = 1;\n\n"
@@ -2533,7 +2546,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     if (many)
       os << "#ifdef MRLANG_LINES_MANY\n"
          << "\tconst auto batch = together(A, count, r.n[1], coils, items);\n"
-         << "\tconst size_t C = batch.coils, G = batch.items;\n"
+         << "\tconst size_t C = batch.coils, G = "
+         << (round ? "(batch.items < own) ? batch.items : batch.items / own * own" : "batch.items") << ";\n"
          << "\tconst size_t held = A * count * G * C;\n#else\n\tconst size_t held = A * count;\n#endif\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * " << (many ? "held" : "A * count") << ");\n"
        << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
@@ -2623,11 +2637,14 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         os << "\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
       os << "\t\tq.last = last_of(ends, c0 + C >= coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
          << "\tbool well = true;\n\n"
-         << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += G)\n"
+         << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += "
+         << (round ? "(G < own) ? std::min(G, own - f0 % own) : G" : "G") << ")\n"
          << "\t\tfor (size_t c0 = 0; well && (c0 < coils); c0 += C) {\n\n"
-         << "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
+         << (round ? "\t\t\tconst size_t left = (G < own) ? own - f0 % own : items - f0; /* to where the weights begin again */\n"
+                     "\t\t\tconst size_t g = (left < G) ? left : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
+                   : "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n")
          << "\t\t\tconst Many from{ image(f0, c0, 0, 0, 0), image(f0, c0, 0, 0, 1), image(f0, c0, 1, 0, 0), "
-            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g };\n\n"
+            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g" << (round ? ", (unsigned)own" : "") << " };\n\n"
          << "\t\t\twell = ins(from, s, k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
          << "\t\t\twell = well && mids(from, s, g * k);\n\n"
          << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"
