@@ -1294,3 +1294,26 @@ def test_optimized_momentum_takes_fewer_steps_to_the_same_image(device):
     assert rel(found, end) < 1e-4
     with pytest.raises(ValueError, match="optimized"):
         solve(2, pqr="fastest")
+
+
+@pytest.mark.parametrize("pqr", [None, "optimized"])
+@pytest.mark.parametrize("tol", [0.0, 1e-9])
+def test_fista_from_zero_starts_without_a_product(pqr, tol, monkeypatch):
+    """The normal operator of zeros is zero, and nobody computes it."""
+    A, b = problem("cpu")
+    calls = []
+
+    def normal(x):
+        calls.append(1)
+        return A.N(x)
+
+    prior, how = mr.priors.L1(0.05), {"step": 0.2, "iters": 4, "tol": tol}
+    if pqr:
+        how["pqr"] = pqr
+    with torch.no_grad():
+        got = mr.fista(normal, b, prior, **how)
+        assert len(calls) == 3
+        mr.fista(normal, b, prior, x0=b, **how)
+        assert len(calls) == 7
+        monkeypatch.setattr(_native, "library", lambda *_: None)
+        assert rel(got, mr.fista(A.N, b, prior, **how)) < 1e-6

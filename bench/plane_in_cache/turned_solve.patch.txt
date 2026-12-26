@@ -1,0 +1,256 @@
+diff --git a/src/mrlang/_layout.py b/src/mrlang/_layout.py
+index fdd4d0d..76d8f81 100644
+--- a/src/mrlang/_layout.py
++++ b/src/mrlang/_layout.py
+@@ -18,7 +18,9 @@ readout after the other for the same reason.
+ 
+ from __future__ import annotations
+ 
++import ctypes
+ import math
++import os
+ from collections.abc import Callable, Sequence
+ from concurrent.futures import ThreadPoolExecutor
+ 
+@@ -78,7 +80,43 @@ class Order:
+     @staticmethod
+     def _turn(x: torch.Tensor, order: Sequence[int]) -> torch.Tensor:
+         lead = x.dim() - len(order)
+-        return x.permute(*range(lead), *(lead + a for a in order)).contiguous()
++        return contiguous(x.permute(*range(lead), *(lead + a for a in order)))
++
++
++def contiguous(x: torch.Tensor) -> torch.Tensor:
++    """``x.contiguous()``.  Where another axis becomes the fastest one on a card, by
++    squares through shared memory (runtime/cuda/lines/turned.cuh): two to five times
++    faster than PyTorch, which reads entry by entry across memory."""
++    if x.is_cuda and not x.is_contiguous() and not x.requires_grad:
++        lib = _runtime.solver_library("cuda")
++        with torch.cuda.device(x.device):
++            stream = torch.cuda.current_stream(x.device).cuda_stream
++            out = None if lib is None else by_squares(lib.mrlang_cuda_turned, x, stream)
++        if out is not None:
++            return out
++    return x.contiguous()
++
++
++def by_squares(turned: Callable, x: torch.Tensor, stream) -> torch.Tensor | None:
++    """``x`` in one piece by a card's function, or None where it is not for this."""
++    axes = [a for a in range(x.dim()) if x.shape[a] > 1]
++    size = one = x.element_size()
++    if axes and x.shape[axes[-1]] == 2 and x.stride(axes[-1]) == 1 and size < 8:
++        axes, size = axes[:-1], 2 * size  # both parts of a number
++    if not axes or len(axes) > 4 or size not in (4, 8):
++        return None
++    out, table = (
++        torch.empty(x.shape, dtype=x.dtype, device=x.device),
++        ctypes.c_int64 * 4,
++    )
++    none = 4 - len(axes)
++    there, here = (
++        table(*([0] * none), *(t.stride(a) * one // size for a in axes))
++        for t in (x, out)
++    )
++    shape = table(*([1] * none), *(x.shape[a] for a in axes))
++    given = x.data_ptr(), there, out.data_ptr(), here, shape, size, stream
++    return out if turned(*given) == 0 else None
+ 
+ 
+ def moved(prior, order: Sequence[int]):
+@@ -88,6 +126,9 @@ def moved(prior, order: Sequence[int]):
+     return None if make is None else make(tuple(order))
+ 
+ 
++#: Products from which a card copies the maps for them: one turns as many.
++CARD = 3
++
+ #: Whether the coil maps are read as they lie; None: the rule in ``plan``.
+ SCATTERED: bool | None = None
+ 
+@@ -113,8 +154,12 @@ def plan(
+     everything where it is.  With ``trips`` nothing in the loop asks for a whole
+     image, so that products of one place can follow one another."""
+     device = b.device if device is None else torch.device(device)
+-    if device.type != "cpu" or b.device.type != "cpu" or b.dtype != torch.complex64:
+-        return None  # a card's kernels take flat images one launch each: not yet
++    if device != b.device or b.dtype != torch.complex64:
++        return None
++    if device.type == "cuda":
++        return _on_card(normal, priors, b, applications)
++    if device.type != "cpu":
++        return None
+     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
+         return None
+     inner, real = _constrained(normal)
+@@ -158,6 +203,42 @@ def plan(
+     return Order(order, made), priors
+ 
+ 
++def _on_card(normal, priors, b: torch.Tensor, applications: int):
++    """``plan`` on a card: its kernel keeps a plane in the card's cache where the
++    planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
++    order every product turns the maps, a few places at a time (columns.cuh); a copy
++    of them in this order, made once, is taken where that much memory may go for
++    speed alone."""
++    if os.environ.get("MRLANG_TURNED") == "0" or applications < CARD:
++        return None  # 0: never, for comparisons
++    if not isinstance(normal, LinearOperator):
++        return None
++    if normal.ishape != tuple(b.shape):
++        return None
++    found = _flat(normal)
++    if found is None or found.lead or found.kernels is not None or found.order[0] == 0:
++        return None
++    if found.corner is not None or found.maps.device != b.device:
++        return None
++    if not all(_runtime.transforms(n) for n in found.image[1:]):
++        return None
++    priors = [moved(p, found.order) for p in priors]
++    if any(p is None for p in priors):
++        return None
++    for p in priors:
++        G = p.transform(found.image)
++        if G is not None and type(G) not in (Gradient, Strained):
++            return None
++    copy = found.maps.numel() * found.maps.element_size()
++    if copy + 2 * _cost.COMPLEX * b.numel() > _stream.spare(b.device):
++        return None
++    made = found.normal()
++    if not _runtime.line_kernel(made, b.device):
++        return None
++    made._whole = True  # what it holds is a few planes
++    return Order(found.order, made), priors
++
++
+ def _constrained(normal: LinearOperator):
+     """What is inside a constraint to real images (``mr.RealImage``), and its
+     ``RealPart``; ``normal`` itself and None where there is none."""
+@@ -490,7 +571,7 @@ class Flat:
+         maps = self.maps
+         if phase is not None:
+             maps = _times(maps, self._turned(phase), self.pairs)
+-        made = self.around(maps if scattered else maps.contiguous(), self.between)
++        made = self.around(maps if scattered else contiguous(maps), self.between)
+         made._in_lines = True  # only these kernels join the solver's passes
+         return made
+ 
+diff --git a/src/mrlang/_runtime.py b/src/mrlang/_runtime.py
+index a9e1205..03c3ff5 100644
+--- a/src/mrlang/_runtime.py
++++ b/src/mrlang/_runtime.py
+@@ -457,6 +457,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
+             if kind == "cuda":
+                 lib.mrlang_cuda_solver_reads.restype = i64
+                 lib.mrlang_cuda_solver_scalars.restype = i64
++                there = [ptr, ctypes.POINTER(i64)]
++                lib.mrlang_cuda_turned.argtypes = [
++                    *(*there, *there, ctypes.POINTER(i64)),
++                    *(ctypes.c_int, ptr),
++                ]
+         _SOLVERS[kind, wide] = lib
+     return _SOLVERS[kind, wide]
+ 
+diff --git a/src/tests/test_layout.py b/src/tests/test_layout.py
+index 97838d2..82f8f33 100644
+--- a/src/tests/test_layout.py
++++ b/src/tests/test_layout.py
+@@ -352,3 +352,46 @@ def test_places_that_lie_in_front_lose_their_transform_alone_too(storage):
+     other = (torch.rand(6, 16, 1, generator=g) < 0.4).float()
+     B = mr.Sense(maps, mask=other.expand(6, 16, 12))
+     assert _layout._flat(B.N, axes=(0,)) is None
++
++
++card = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
++
++
++@card
++@pytest.mark.parametrize("dtype", [torch.complex64, torch.float32, torch.bfloat16])
++def test_a_card_turns_arrays_by_squares(dtype):
++    """``_layout.contiguous`` is ``contiguous``, whatever axis comes last."""
++    x = torch.randn(3, 40, 33, 70, device="cuda").to(dtype)
++    pairs = torch.randn(3, 40, 33, 70, 2, device="cuda").to(dtype)
++    for order in [(0, 3, 1, 2), (3, 0, 1, 2), (0, 2, 1, 3), (3, 2, 1, 0)]:
++        for y in (x.permute(order), x.permute(order)[:, 3:30], x[0].permute(2, 0, 1)):
++            assert torch.equal(_layout.contiguous(y), y.contiguous())
++        y = pairs.permute(*order, 4)
++        assert torch.equal(_layout.contiguous(y), y.contiguous())
++
++
++@card
++@pytest.mark.parametrize("storage", [None, torch.bfloat16])
++@pytest.mark.parametrize("prior", ["wavelet", "tv"])
++def test_a_solve_in_slice_order_on_a_card(prior, storage, monkeypatch):
++    """With the maps copied in the order of the planes the iterates are the same."""
++    g = torch.Generator().manual_seed(3)
++    shape = (32, 48, 40)
++    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
++    maps = (maps / maps.abs().square().sum(0).sqrt()).cuda()
++    mask = (torch.rand(32, 48, 1, generator=g) < 0.5).float().cuda()
++    A = mr.Sense(maps, mask=mask, storage=storage)
++    b = A.H(A(torch.randn(shape, dtype=torch.complex64, generator=g).cuda()))
++    found = {}
++    for asked in ("0", "1"):
++        monkeypatch.setenv("MRLANG_TURNED", asked)
++        laid = _layout.plan(A.N, [], b, None, 10)
++        assert (laid is not None) == (asked == "1")
++        if prior == "wavelet":
++            P = mr.priors.Wavelet((0, 1, 2), 0.01, randshift=False)
++            found[asked] = mr.fista(A.N, b, P, step=0.9, iters=8)
++        else:
++            P = mr.priors.TotalVariation((0, 1, 2), 0.01)
++            found[asked] = mr.admm(A.N, b, P, rho=0.3, iters=6, cg_iters=4)
++    off = (found["1"] - found["0"]).norm() / found["0"].norm()
++    assert off < 1e-4
+diff --git a/src/tests/test_turned.py b/src/tests/test_turned.py
+index 9b78ce8..490b2b7 100644
+--- a/src/tests/test_turned.py
++++ b/src/tests/test_turned.py
+@@ -5,6 +5,7 @@ import ctypes
+ import card_on_host
+ import pytest
+ import torch
++from mrlang import _layout
+ 
+ pytestmark = pytest.mark.skipif(
+     card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir(),
+@@ -20,12 +21,17 @@ def table(values):
+ def turned(tmp_path_factory):
+     lib = card_on_host.library("solvers", tmp_path_factory.mktemp("turned"))
+     fn = lib.mrlang_cuda_turned
++    fn.argtypes = [
++        *(ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64)) * 2,
++        *(ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_void_p),
++    ]
+ 
+     def run(x, y):
+         given = [ctypes.c_void_p(x.data_ptr()), table(x.stride())]
+         into = [ctypes.c_void_p(y.data_ptr()), table(y.stride())]
+         return fn(*given, *into, table(x.shape), x.element_size(), None)
+ 
++    run.fn = fn
+     return run
+ 
+ 
+@@ -47,3 +53,22 @@ def test_what_it_leaves_alone(turned):
+     x = torch.zeros(2, 3, 4, 5, dtype=torch.complex64)
+     assert turned(x, x.clone()) == 1
+     assert turned(x.to(torch.complex128), x.permute(3, 1, 2, 0)) == 1
++
++
++@pytest.mark.parametrize("dtype", [torch.complex64, torch.float32, torch.bfloat16])
++def test_a_tensor_in_one_piece(turned, dtype):
++    """``_layout.by_squares``, whatever axis comes last; numbers in two parts too."""
++    fn = turned.fn
++    x = torch.randn(2, 9, 33, 40).to(dtype)
++    pairs = torch.randn(2, 9, 33, 40, 2).to(dtype)
++    for order in [(0, 3, 1, 2), (3, 0, 1, 2), (3, 2, 1, 0)]:
++        given = [x.permute(order), x.permute(order)[1:], x[0].permute(2, 0, 1)]
++        for y in (*given, pairs.permute(*order, 4)):
++            made = _layout.by_squares(fn, y, None)
++            assert made is None or torch.equal(made, y.contiguous())
++    y = (
++        pairs.permute(0, 3, 1, 2, 4)
++        if dtype == torch.bfloat16
++        else x.permute(3, 0, 1, 2)
++    )
++    assert _layout.by_squares(fn, y, None) is not None
