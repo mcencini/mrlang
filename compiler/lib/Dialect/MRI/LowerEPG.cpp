@@ -67,6 +67,7 @@ enum : int32_t {
   NEW_PHASE = 8,    // the pulse phase differs from the previous pulse's
   SPOIL = 16,       // the transverse states are lost before this pulse
   INVERT = 32,      // the table's cosine is times the inversion efficiency
+  ARRAY = 64,       // `shims` holds the voxel's rotation itself
   NEW_TIME = 1,     // (samples) the time is not the previous sample's
   NEW_LAPSE = 2,    // (samples) nor is the unrefocused time
 };
@@ -378,6 +379,7 @@ private:
   void rotateShaped(const Pulse &q, ArrayRef<Triple> before,
                     SmallVectorImpl<Triple> &x);
   void readShape(Value i, Value flags);
+  void keepPair(ArrayRef<Value> v, ArrayRef<Value> d, Value across, Value along);
   std::pair<Value, Value> precession(Value t, Value moment = {}) {
     Value turns = m.mul(b0, t);
     return turned(velocity ? m.mad(velocity, moment, turns) : turns);
@@ -724,6 +726,33 @@ void Emitter::rotateShaped(const Pulse &q, ArrayRef<Triple> before,
   }
 }
 
+/// Keeps what the pair `v` = (a, b), at a phase of zero, does to an order for a pulse
+/// whose phase has the cos `across` and the sin `along`, and the same by its angle.
+void Emitter::keepPair(ArrayRef<Value> v, ArrayRef<Value> d, Value across, Value along) {
+  auto times = [&](Pair u, Pair w) -> Pair {
+    return {m.sub(m.mul(u.first, w.first), m.mul(u.second, w.second)),
+            m.mad(u.first, w.second, m.mul(u.second, w.first))};
+  };
+  Pair phase{across, m.neg(along)};
+  Pair a{v[0], v[1]}, da{d[0], d[1]};
+  Pair s = times({v[2], v[3]}, phase), ds = times({d[2], d[3]}, phase);
+  auto put = [&](int64_t at, Pair x) { set(shaped, x.first, at), set(shaped, x.second, at + 1); };
+  auto conj = [&](Pair x) -> Pair { return {x.first, m.neg(x.second)}; };
+  auto twice = [&](Pair x) -> Pair { return {m.add(x.first, x.first), m.add(x.second, x.second)}; };
+  auto sum = [&](Pair x, Pair y) -> Pair {
+    return {m.add(x.first, y.first), m.add(x.second, y.second)};
+  };
+  auto dot = [&](Pair x, Pair y) { return m.mad(x.first, y.first, m.mul(x.second, y.second)); };
+  put(AA, times(a, a)), put(BB, times(s, s)), put(AB, times(a, s));
+  put(CROSS, times(conj(a), s));
+  set(shaped, m.sub(dot(a, a), dot(s, s)), KEEP);
+  put(SHAPED + AA, twice(times(a, da))), put(SHAPED + BB, twice(times(s, ds)));
+  put(SHAPED + AB, sum(times(da, s), times(a, ds)));
+  put(SHAPED + CROSS, sum(times(conj(da), s), times(conj(a), ds)));
+  Value slope = m.sub(dot(a, da), dot(s, ds));
+  set(shaped, m.add(slope, slope), SHAPED + KEEP);
+}
+
 /// The rotation of pulse `i` at the voxel's flip, by cubic Hermite between
 /// the knots of its shape's table.
 void Emitter::readShape(Value i, Value flags) {
@@ -746,6 +775,14 @@ void Emitter::readShape(Value i, Value flags) {
   Value across = value(5), along = value(6); // of the pulse's phase
   if (op.getShims()) { // the voxel's own drive (BlochSim's transmit rows)
     Value row = m.imul(asIndex(table(op.getPulseInts(), i, mix ? 7 : 6)), m.index(3));
+    // Or its rotation, where every channel played a waveform (its dynamic pairs).
+    auto array = b.create<scf::IfOp>(loc, flag(flags, ARRAY), true);
+    b.setInsertionPointToStart(array.thenBlock());
+    SmallVector<Value> pair, still(4, m.cst(0.0));
+    for (int64_t c = 0; c < 4; ++c)
+      pair.push_back(gather(op.getShims(), {m.iadd(row, m.index(c))}));
+    keepPair(pair, still, across, along);
+    b.setInsertionPointToStart(array.elseBlock());
     flip = m.mul(flip, gather(op.getShims(), {row}));
     Value c = gather(op.getShims(), {m.iadd(row, m.index(1))});
     Value s = gather(op.getShims(), {m.iadd(row, m.index(2))});
@@ -804,28 +841,7 @@ void Emitter::readShape(Value i, Value flags) {
     // Times the nominal flip: the derivative by B1.
     d.push_back(m.select(outside, m.cst(0.0), m.mul(dv, flip)));
   }
-  auto times = [&](Pair u, Pair w) -> Pair {
-    return {m.sub(m.mul(u.first, w.first), m.mul(u.second, w.second)),
-            m.mad(u.first, w.second, m.mul(u.second, w.first))};
-  };
-  Pair phase{across, m.neg(along)};
-  Pair a{v[0], v[1]}, da{d[0], d[1]};
-  Pair s = times({v[2], v[3]}, phase), ds = times({d[2], d[3]}, phase);
-  auto put = [&](int64_t at, Pair x) { set(shaped, x.first, at), set(shaped, x.second, at + 1); };
-  auto conj = [&](Pair x) -> Pair { return {x.first, m.neg(x.second)}; };
-  auto twice = [&](Pair x) -> Pair { return {m.add(x.first, x.first), m.add(x.second, x.second)}; };
-  auto sum = [&](Pair x, Pair y) -> Pair {
-    return {m.add(x.first, y.first), m.add(x.second, y.second)};
-  };
-  auto dot = [&](Pair x, Pair y) { return m.mad(x.first, y.first, m.mul(x.second, y.second)); };
-  put(AA, times(a, a)), put(BB, times(s, s)), put(AB, times(a, s));
-  put(CROSS, times(conj(a), s));
-  set(shaped, m.sub(dot(a, a), dot(s, s)), KEEP);
-  put(SHAPED + AA, twice(times(a, da))), put(SHAPED + BB, twice(times(s, ds)));
-  put(SHAPED + AB, sum(times(da, s), times(a, ds)));
-  put(SHAPED + CROSS, sum(times(conj(da), s), times(conj(a), ds)));
-  Value slope = m.sub(dot(a, da), dot(s, ds));
-  set(shaped, m.add(slope, slope), SHAPED + KEEP);
+  keepPair(v, d, across, along);
 }
 
 /// An entry of the pools' operators for these voxels.
@@ -1927,9 +1943,14 @@ void Emitter::run(Value voxelStart) {
         Value flip = m.splat(value(1));
         if (op.getShims()) {
           Value shim = asIndex(table(op.getPulseInts(), i, 7));
-          flip = m.mul(flip, gather(op.getShims(), {m.imul(shim, m.index(3))}));
+          // Of a rotation, what its power amounts to is behind the pair.
+          Value array = flag(flags, ARRAY), row = m.imul(shim, m.index(3));
+          Value behind = b.create<arith::SelectOp>(loc, array, m.index(4), m.index(0));
+          flip = m.mul(flip, gather(op.getShims(), {m.iadd(row, behind)}));
         }
         Value angle = m.mul(flip, b1);
+        if (op.getShims())
+          angle = m.select(flag(flags, ARRAY), flip, angle);
         // Where on the lineshape a pulse is played goes with its shape.
         Value at = m.imul(asIndex(table(op.getPulseInts(), i, 5)), m.index(2));
         Value line = gather(op.getAbsorption(), {at});

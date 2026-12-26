@@ -275,12 +275,42 @@ packed entries timed at 20018405, tiles at 34d11c1f, PyTorch at d779f494):
 With 4 sums a thread reads 12 numbers from shared memory for 32 products, with 8 sums 16 for 64. The bold ones are
 chosen: 8 sums forward from 250,000 numbers (`deep`), a bound between the two sizes timed. PyTorch's adjoint is not timed.
 
+A readout sampled symmetrically about the middle of k-space has a matrix that is its own mirror image,
+`W(-k, -s) = W(k, s)`, whatever the gradient's shape (`_ramp.mirrored` looks, to float32's last digit; a measured
+gradient delay breaks it, and the matrix runs as any other). With `e` and `o` the halves of the sum and of the
+difference of the entries at `s` and `-s`, the sum over `s > 0` of `e (y(s) + y(-s))` and of `o (y(s) - y(-s))`, added,
+is the result at `k`, and subtracted the one at `-k`: half the products. `mri.mix {mirrored}` says it, and
+`LowerMatrix.cpp` writes it for both kinds of processor. 4 cores, 7776 readouts, forward / adjoint, ms:
+
+| ramps | as any matrix | by halves |
+|---|---|---|
+| 156 | 4.40 / 5.39 | 3.19 / 3.93 |
+| 310 | 16.7 / 17.1 | 9.7 / 11.3 |
+| 496 | 40.4 / 46.8 | 23.4 / 24.5 |
+
+A40, 3b99cf0e, forward / adjoint, ms, nothing added on the card but by PyTorch:
+
+| ramps | as any matrix | by halves, 2 pairs of sums | by halves, 4 pairs | PyTorch, forward |
+|---|---|---|---|---|
+| 156 | 0.069 / 0.052 | **0.061 / 0.047** | 0.077 / 0.055 | 0.098, 2.5 MiB |
+| 310 | 0.563 / 0.623 | 0.497 / 0.587 | **0.402 / 0.504** | 0.708, 46 MiB |
+| 400 | 1.04 / 1.15 | 0.912 / 0.921 | **0.705 / 0.876** | 1.075, 64 MiB |
+| 496 | 1.62 / 1.76 | 1.421 / 1.392 | **1.082 / 1.294** | 1.527, 88 MiB |
+
+All readouts of a frame, 12 coils, ms / MiB on the card, with PyTorch's product as before and now: 32 x 432 x 496
+3.24 / 1226, 2.28 / 1196; 40 x 270 x 310 1.51 / 798, 1.12 / 770.
+
 Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, sizes that are not timed; they need the
 matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count.
 
 Tried and gone: packed entries; strips made into squares (0.141, 1.32 and 4.14); blocks of 128 lines by half the sums
 (2.64 at 496: 97 registers, two blocks a processor for three); two or four elements read at once while a tile is
 copied (up to 40 % slower). Copying without a branch at the matrix's end gained 5 to 12 %.
+
+At 496 by halves, copying the tiles takes about 0.65 ms of the 1.08 and the products 0.34, one after the other. Reading
+the next tile into registers while one is multiplied gained 0 to 9 % (1.055 / 1.235), with 200 registers for 118 and a
+second way through the kernel, and is not used; nor is an order of blocks in which all sums of the same lines run side
+by side (5 % faster to 5 % slower).
 
 An early packed kernel took 13.24 ms at 496: it got the places of the entries in their vector as arguments, not as
 constants, and sent every entry through its stack. `compiler/test/test_device_access.py` looks for a stack, and
@@ -377,6 +407,33 @@ Without a known phase `A^H A` takes 8.8, and the other protocols 4.3 (40 x 270 x
 iterations of CG with a field map now cost 1.8 times those without one. The shape is that of `bench/card_echoes.py`'s
 fastest: 3 coils and 8 lines a thread, 8 places a block, at most 80 registers, so that two blocks fit a processor.
 
+Of the 9.3 ms of `A^H A`, reading the maps twice takes 2.4 at least, the products about 2.6, shared memory 1.5 and the
+sines 0.7. Runs of 10 lines with 3, 4 or 6 coils a thread, tried on the A40, took 8.8 to 16.9 ms for the 8.65 of the
+present shape without a known phase, and gained at most 10 % at the smaller protocols: they are not built. A transform
+along the train in place of the sums keeps its grid in shared memory, which is the limit already.
+
+#### Images known to be real
+
+With a known phase the image is real, and a complex solver carries zeros. On a card `mr.cg` keeps two neighbours along the
+readout as one complex number (`mri.pairs`, `RealPairs`): each of its arrays has half the size. The kernel of an echo
+train reads and writes the pairs itself, with the phase inside; other kernels have a pass on either side.
+
+32 x 432 x 496, 12 coils, ten iterations of CG from images to images, A40, and series of 8 frames on the full grid from
+host memory to host memory, ms / MiB added on the card (`bench/epi_whole.py`):
+
+| | complex | pairs |
+|---|---|---|
+| CG | 60.1 / 314 | 50.8 / 239 |
+| CG with a field map | 106 / 366 | 110 / 131 |
+| a frame of a series | 151 / 998 | 61.7 / 403 |
+| a frame of a series with a field map | 205 / 1063 | 125 / 294 |
+
+The images agree to the last figure given. The series gained in two ways more. The encoding of real images alone now takes
+the short transforms its normal operator had (`_layout.one_way`), and an echo train with a field map reads a list of lines
+(`LineTimes.from_lines`), so that a frame goes to the card as its acquired lines; as many images are solved for together as
+take the memory of those lines, here one. The maps, the pattern and the field map stay on the card, and the tables and
+plans made of them for the first frame serve all. ADMM and FISTA still keep complex images.
+
 A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
 went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
@@ -461,6 +518,29 @@ longer than its image. File to file on 4 cores, ms and MiB a frame (`bench/serie
 |---|---|---|
 | GRAPPA, 40 x 270 x 310 | 153.7 / 639 | 60.2 / 102 |
 | slice GRAPPA, 4 x 240 x 240 | 5.7 / 12 | 3.4 / 5 |
+
+On an A40, from host memory to an image there, ms a frame / MiB added on the card (`bench/grappa_whole.py`). The
+product itself is 3.5, 2.2 and 0.18 ms; what led was new host memory for every image, and `mr.series` now brings
+images back through two page-locked arrays in turn, one filled while the other is written. It also brings the next
+frame while the card computes, where that takes no more than a 32nd of the free memory (one frame more on the card):
+
+| | grid, before | grid, now | lines alone, before | lines alone, now |
+|---|---|---|---|---|
+| GRAPPA, 32 x 432 x 496 | 104.8 / 733 | 9.4 / 131 | 38.4 / 111 | 8.0 / 111 |
+| GRAPPA, 40 x 270 x 310 | 46.6 / 358 | 6.6 / 78 | 15.7 / 64 | 4.8 / 64 |
+| slice GRAPPA, 4 x 240 x 240 | 2.05 / 7 | 0.90 / 21 | 1.82 / 4 | 0.68 / 24 |
+
+Frames on the full grid go to the card as their acquired lines (`_lattice.from_lines`): 628 MiB took 61 ms to bring,
+the lines are an eighth of it. Frames up to 128 MiB are copied by a thread to page-locked arrays, from which the card
+reads (lines alone, 32 x 432 x 496: 14.2 to 9.3 ms).
+Frames below 8 MiB go to the card and back several at a time, up to 8 (slice GRAPPA, median of five runs in turns, one
+at a time and now: grid 1.37 and 0.90 ms, 5 and 21 MiB; lines alone 1.09 and 0.68, 5 and 24; runs differ by up to
+40 % from the median). The volumes are one run each.
+The calibration takes 132, 81 and 130 ms on the card, once a series, more than half of it the kernels taken into the
+maps.
+
+From a file, only the pieces with acquired lines are kept: on 4 cores a frame on the grid of 32 x 432 x 496 needs 271
+MiB beside the input for 1360 before, one of 40 x 270 x 310 136 for 639, in about the same time.
 
 The calibration is done once a series. Its normal matrix is Hermitian: half of it is
 computed, in blocks, and solved by Cholesky (40 x 270 x 310: 425 to 260 ms; slice GRAPPA at

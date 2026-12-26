@@ -261,7 +261,8 @@ def _constrained(normal: LinearOperator):
     inner = factors[ends[0] : ends[1]]
     while len(inner) > 2 and type(inner[0]) is Reshape and type(inner[-1]) is Reshape:
         inner = inner[1:-1]
-    alone = len(inner) < 2 and "_apart" not in inner[0].__dict__
+    known = "_apart" in inner[0].__dict__ or hasattr(inner[0], "on_pairs")
+    alone = len(inner) < 2 and not known
     if alone or inner[-1].ishape != normal.ishape:
         return normal, None
     return _product(inner), real
@@ -271,13 +272,15 @@ def real_around(made, device) -> LinearOperator:
     """``made`` on real images.  Dropping the imaginary part is a pass on either
     side, not a part of the kernel."""
     R = RealPart(made.ishape, made.ishape[0])
-    return _in_steps(R, _lattice.stand_in(made, device), R, device)
+    return _in_steps(R, _lattice.stand_in(made, device), R, device=device)
 
 
-def _in_steps(left, made, right, device) -> LinearOperator:
-    """``left @ made @ right``, one after the other: ``right`` runs first."""
-    whole = left @ made @ right
-    steps = [_apply._plan(op, device).steps for op in (right, made, left)]
+def _in_steps(*parts, device) -> LinearOperator:
+    """The product of ``parts``, one after the other: the last runs first."""
+    whole = parts[0]
+    for part in parts[1:]:
+        whole = whole @ part
+    steps = [_apply._plan(op, device).steps for op in parts[::-1]]
     plans = whole._kept.setdefault("plans", {}).setdefault(torch.complex64, {})
     plans[device] = _apply.Plan(
         [s for part in steps for s in part],
@@ -300,7 +303,35 @@ def shortened(normal: LinearOperator, device) -> LinearOperator | None:
     factors = normal._factors()
     ends = (len(factors) - len(inner._factors())) // 2
     left, right = _product(factors[:ends]), _product(factors[-ends:])
-    made = _in_steps(left, short, right, device)
+    made = _in_steps(left, short, right, device=device)
+    made._short_why = getattr(short, "_short_why", None)
+    return made
+
+
+def one_way(op: LinearOperator, device) -> LinearOperator | None:
+    """``shortened`` for an encoding of real images, or its adjoint, alone."""
+    factors = op._factors()
+
+    def ends(some: list) -> int:
+        """How many of the first of ``some`` are the constraint."""
+        at = 1 if type(some[0]) is Reshape else 0
+        real = getattr(some[at], "op", some[at]) if at < len(some) else None
+        if type(real) is not RealPart or real.count != real.ishape[0]:
+            return 0
+        at += 1
+        return at + (at < len(some) and type(some[at]) is Reshape)
+
+    left, right = ends(factors), ends(factors[::-1])
+    if bool(left) == bool(right) or left + right >= len(factors):
+        return None
+    cut = left or len(factors) - right
+    parts = [_product(factors[:cut]), _product(factors[cut:])]
+    inner = parts[1 if left else 0]
+    short = _lattice.stand_in(inner, device)
+    if short is inner:
+        return None
+    parts[1 if left else 0] = short
+    made = _in_steps(*parts, device=device)
     made._short_why = getattr(short, "_short_why", None)
     return made
 
@@ -373,6 +404,53 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         return None
     made._in_lines, made._whole = True, not beside  # no coil's volume: no slabs
     return made
+
+
+def rounded(normal, priors, device):
+    """``normal`` for a solve with ``priors``: on a card, the product that ``columns``
+    makes of it may round the coil maps to 32 bits a number for the few places at
+    hand, where turning them is most of its time (runtime/cuda/lines/columns.cuh).
+
+    Only where a prior settles what the samples leave open.  Against exact maps, on
+    a processor (48^3, 8 coils, 40 % of the lines), FISTA with wavelets and ADMM with
+    total variation end 3e-4 and 6e-4 apart after 40 steps and after 100; plain
+    conjugate gradients drift, 8e-4 after 5 steps, 4e-3 after 20, 1e-2 after 40.
+    A solver that records a gradient does not ask: ADMM's was 7 % off on an A40."""
+    from . import priors as P  # made on top of the solvers
+
+    device = torch.device(device)
+    if device.type != "cuda" or not isinstance(normal, LinearOperator):
+        return normal
+    if not any(_settles(p, P) for p in priors):
+        return normal
+    key = "rounded", device
+    if key not in normal._kept:
+        normal._kept[key] = _with_rounded_maps(
+            _lattice.stand_in(normal, device), device
+        )
+    return normal._kept[key] or normal
+
+
+def _settles(prior, P) -> bool:
+    weight = getattr(prior, "weight", 1.0)
+    return type(prior) is not P.NonNegative and not (
+        isinstance(weight, int | float) and weight == 0
+    )
+
+
+def _with_rounded_maps(made, device) -> LinearOperator | None:
+    factors = made._factors()
+    if len(factors) != 5 or type(factors[2]) is not _Lines:
+        return None
+    C = factors[-1]
+    if type(C) is not Coils or C.pairs or C._asked or not C.weights.is_complex():
+        return None
+    C, F = C.rounded(), factors[-2]
+    new = C.H @ F.H @ factors[2] @ F @ C
+    if not _runtime.line_kernel(new, device):
+        return None
+    new._in_lines = new._whole = True  # as ``made``
+    return new
 
 
 def outermost(normal: LinearOperator, device) -> LinearOperator | None:

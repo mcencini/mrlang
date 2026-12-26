@@ -31,7 +31,34 @@ A40, one normal, ms. All results are within 3e-7 of plain `torch.fft`.
 
 On the card the first three take 28 MiB less than by lines. The kernel by hand
 (`bench/plane_in_cache/plane.cu`) keeps the maps of a coil in shared memory at 192^2; the
-compiler's reads them twice.
+compiler's read them twice until it kept them too, see below.
+
+## The maps, read once
+
+A coil's maps are needed on the way there and on the way back. In between the blocks meet, and a
+fence there empties the processor's first cache, so they came from the slow memory
+twice: 200 bytes a voxel with 8 coils, where 80 are the least. Now a block keeps the maps of its
+columns in shared memory in as many rows as there is room for beside a second block: all up to
+240^2, 7 in 8 at 256^2, half at 288^2, a quarter at 320^2 (`Laid::kept`). By count
+(`bench/traffic.py`) that leaves 136 bytes a voxel, 144 at 256^2.
+A40, ms, the working memory unchanged; `MRLANG_PLANES_KEPT=0` reads them twice:
+
+| slices | coils | eighth round | maps twice | half the rows | as many as fit |
+|---|---|---|---|---|---|
+| 192 x 128^2 | 8 | 1.58 | 1.68 | 1.48 | 1.34 |
+| 192 x 192^2 | 8 | 4.43 | 4.56 | 4.20 | 4.07 |
+| 256 x 256^2 | 8 | 10.87 | 10.97 | 10.03 | 9.53 |
+| 256 x 256^2 | 32 | 42.6 | 43.3 | 39.5 | 37.3 |
+| 128 x 288^2 | 8 | 9.52 | 9.59 | 9.18 | 9.13 |
+| 96 x 320^2 | 8 | 6.03 | 6.22 | 6.07 | 6.06 |
+| 256^3, readout last | 8 | 17.85 | 18.04 | 17.2 | 16.7 |
+
+A third fewer bytes gave 10 to 20 % less time. None of 5000 products in a row differed in a bit, at 256^2,
+192^2 and 48 x 128^2 with 32 coils.
+
+A first version left the fences out, with a release and loads past the first cache. These need text
+for Volta and later, and one such instruction makes a driver refuse the whole file:
+images of zeros. With the maps in shared memory a fence does no harm.
 
 ## Cine: the frames have to arrive together
 
@@ -147,6 +174,26 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
     `mr.memory(copies=True)`, and the copy is an eighth at most of what is free for speed
     (`cost.h`, `copied_on_card`). Low memory comes first: four times as much for a quarter of
     the time is no default.
+
+  - *A few places at a time, the maps in 32 bits* (`_layout.rounded`, no more memory). Turned in
+    every product, maps are 128 of the 160 bytes a voxel that the turning moves (8 coils), so
+    `turned.cuh` packs each number on the way: one exponent of 8 bits, two parts of 12. A40,
+    8 coils, five steps, whole solves, ms and MiB at the peak:
+
+    | | maps as they are | in 32 bits | turned once, a second copy |
+    |---|---|---|---|
+    | product 256^3 | 18.0 | 15.6 | |
+    | product 192^3 | 7.1 | 5.8 | |
+    | FISTA, wavelets, 256^3 | 92.4, 1938 | 81.3, 1939 | 69.1, 3219 |
+    | ADMM, total variation, 192^3 | 257.7, 945 | 223.7, 945 | 185.4, 1432 |
+
+    The product is off by 1.9e-4 (1.4e-3 with maps in bfloat16). The images are 3.1e-4 and 4.2e-4
+    from those with exact maps after 5 steps, 1.2e-4 and 3.9e-4 after 40; their distance to the
+    known image after 40 steps is 0.001903 for 0.001899 and 0.00185 for 0.00180. Two things do not
+    get it. Plain conjugate gradients drift with the steps, as nothing settles what the samples
+    leave open: 1e-2 after 40 (48^3, simulated on a processor). And gradients through a solve were
+    0.6 % (FISTA) and 7 % (ADMM) from the exact ones, so a solve that records one keeps the maps
+    as they are. `storage=torch.complex64` keeps them so everywhere.
 
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.

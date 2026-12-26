@@ -33,6 +33,7 @@ from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._sampled import Sampled
 from ._shape import Permute
+from ._wave import written_out
 
 
 def Sense(  # noqa: N802
@@ -50,6 +51,7 @@ def Sense(  # noqa: N802
     slice_phase: torch.Tensor | None = None,
     kernels: bool | int | Sequence[int] = False,
     phase: torch.Tensor | None = None,
+    toeplitz_storage: torch.dtype | None = None,
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
@@ -102,8 +104,9 @@ def Sense(  # noqa: N802
         gives ``(K_cardiac, respiratory, K_contrast, [z,] y, x)``.  The
         normal operator holds one function per item, with an entry per pair
         of coefficients of all the bases together.
-    storage : ``torch.bfloat16``, optional
-        Keeps the maps in half the memory; see ``Multiply``.
+    storage : ``torch.bfloat16`` or ``torch.complex64``, optional
+        Keeps the maps in half the memory; ``torch.complex64`` has every kernel
+        read them as they are.  See ``Multiply``.
     sets : bool
         The maps are ``(sets, coils, [z,] y, x)``: several sets of maps
         (ESPIRiT's second map, or the slices of a simultaneous multislice
@@ -128,12 +131,22 @@ def Sense(  # noqa: N802
         The image's phase, of unit magnitude, where it is known: the unknown is
         then the real image under it, for partial Fourier data.  The encoding
         followed by ``mr.RealImage(phase)``; see there.
+    toeplitz_storage : ``torch.float32`` or ``torch.bfloat16``, optional
+        With ``traj``: how the function of the normal operator is kept.  Large
+        ones are rounded to bfloat16 unless told otherwise, which moves the
+        gradient through a long solve by a few per cent; ``torch.float32`` keeps
+        them exact at twice the memory.  Figures under ``storage`` of ``NUFFT``.
     **nufft
         Further options of ``NUFFT`` (``tolerance``, ``toeplitz``, ...).
         ``stack=False`` keeps a stack of stars or spirals as the 3-D
         transform it was given as.
     """
+    if toeplitz_storage is not None:
+        if traj is None:
+            raise ValueError("toeplitz_storage: only for a trajectory")
+        nufft["storage"] = toeplitz_storage
     if phase is not None:
+        nufft.pop("storage", None)
         E = Sense(
             *(maps, image_shape),
             mask=mask,
@@ -146,6 +159,7 @@ def Sense(  # noqa: N802
             sets=sets,
             slice_phase=slice_phase,
             kernels=kernels,
+            toeplitz_storage=toeplitz_storage,
             **nufft,
         )
         return E @ RealImage(phase, E.ishape)
@@ -299,6 +313,7 @@ def DynamicNUFFT(  # noqa: N802
     traj: torch.Tensor,
     image_shape: Sequence[int],
     weights: torch.Tensor | None = None,
+    slice_phase: torch.Tensor | None = None,
     **nufft,
 ) -> LinearOperator:
     """A non-Cartesian transform per frame: image ``t`` along
@@ -310,6 +325,13 @@ def DynamicNUFFT(  # noqa: N802
     ``moba`` and ``nlinv`` encode with.  ``NUFFT(basis=...)`` is the transform
     for a series that the user chose to describe by few images instead.
 
+    ``slice_phase``, ``(frames, slices, ...)`` or for every frame ``(slices,
+    ...)``: the images are of slices excited together, ``(*batch, frames, slices,
+    y, x)``, and what is measured is their sum, each times its own phase over the
+    leading axes of the samples (one a spoke: ``exp(-2j pi p s / slices)`` for
+    slice ``s`` under the phases of partition ``p``).  BART's ``moba -M`` and
+    ``nlinv --sms``, whose k-space has the partitions on an axis of their own.
+
     ``weights`` broadcast over ``(frames, *samples)``; ``nufft`` are further
     options of ``NUFFT``.
     """
@@ -318,8 +340,31 @@ def DynamicNUFFT(  # noqa: N802
 
     frames, ndim = traj.shape[0], traj.shape[-1]
     image_shape = tuple(image_shape)
-    batch, spatial = image_shape[: -ndim - 1], image_shape[-ndim:]
-    if len(image_shape) <= ndim or image_shape[-ndim - 1] != frames:
+    own, phases = ndim, None  # the axes of an image
+    if slice_phase is not None:
+        phases = torch.as_tensor(slice_phase).to(traj.device, torch.complex64)
+        leading = traj.shape[1:-1]
+
+        def fits(p: torch.Tensor) -> bool:
+            along = tuple(p.shape[2:])
+            return (
+                p.dim() > 2
+                and p.shape[0] == frames
+                and along == tuple(leading[: len(along)])
+                and image_shape[-own:-ndim] == (p.shape[1],)
+            )
+
+        own = ndim + 1
+        if not fits(phases):  # of one frame, for all of them
+            phases = phases.expand(frames, *phases.shape)
+        if not fits(phases):
+            raise ValueError(
+                f"a phase per slice is ([{frames}, ]slices, *leading axes of "
+                f"{tuple(leading)}) for images (.., {frames}, slices, *spatial), "
+                f"not {tuple(slice_phase.shape)} for {image_shape}"
+            )
+    batch, spatial = image_shape[: -own - 1], image_shape[-own:]
+    if len(image_shape) <= own or image_shape[-own - 1] != frames:
         raise ValueError(
             f"{frames} frames take an image (.., {frames}, *spatial), not {image_shape}"
         )
@@ -331,14 +376,114 @@ def DynamicNUFFT(  # noqa: N802
             traj[t],
             (*batch, *spatial),
             weights=None if weights is None else weights[t],
+            basis=None if phases is None else phases[t].contiguous(),
             **nufft,
         )
         for t in range(frames)
     ]
+    if phases is not None and len(batch) == 1:
+        for t, A in enumerate(transforms):
+            _give_partitions(A, None if weights is None else weights[t], nufft)
     axis = len(batch)
     E = _Block([(1.0, A) for A in transforms], axis, axis, True, True)
     E._why = share_the_card(transforms, traj.device)
     return E
+
+
+def _give_partitions(A: NUFFT, weights, nufft: dict) -> None:
+    """Where the spokes of slices excited together have no more kinds of phases
+    than there are slices: a transform for the samples of each kind.
+
+    ``A^H A`` is then ``P^H (N_1 + .. ) P``, side by side, with the few phases ``P``
+    in front of the transforms and one real function a partition.  BART keeps as
+    many (``psf`` of ``moba -M``); a function for every pair of slices is complex,
+    ``slices + 1`` times as many numbers."""
+    rows = A.basis.mT.reshape(-1, A.basis.shape[0])  # (phases, slices)
+    # What is meant to be the same phase is so up to rounding.
+    kinds, of = torch.unique(
+        torch.view_as_real(rows * 2.0**16).round().flatten(1),
+        dim=0,
+        return_inverse=True,
+    )
+    if len(kinds) > rows.shape[1] or live(A) or A.toeplitz is not True:
+        return
+    of = of.reshape(A.basis.shape[1:])
+    chosen = [of == p for p in range(len(kinds))]
+    P = torch.stack([A.basis[:, one][:, 0] for one in chosen])
+    A._partitions = (
+        P,
+        [
+            NUFFT(
+                A.traj[one].contiguous(),
+                (A.batch[0], *A.spatial),
+                weights=None if weights is None else weights[one].contiguous(),
+                **nufft,
+            )
+            for one in chosen
+        ],
+    )
+
+
+def partitions_normal(P: torch.Tensor, transforms, coils: int) -> LinearOperator:
+    """See ``_give_partitions``; of the images ``(coils, slices, *spatial)``."""
+    from ._algebra import _Block
+
+    spatial = transforms[0].spatial
+    normals = [A._slab(coils, None).N for A in transforms]
+    N = items_normal(normals, coils, spatial)
+    if N is None:
+        N = _Block([(1.0, one) for one in normals], 1, 1, True, True)
+    M = Mix(P, (coils, P.shape[1], *spatial), axis=1)
+    return M.H @ N @ M
+
+
+def slices_normal(transforms, coils: int) -> LinearOperator | None:
+    """The normal operator of several images of slices excited together, of
+    ``(coils, images, slices, *spatial)``: all partitions of all images side by side.
+    None where the images have not the same phases in partitions."""
+    if not all("_partitions" in A.__dict__ for A in transforms):
+        return None
+    P, first = transforms[0]._partitions
+    if any(not torch.equal(A._partitions[0], P) for A in transforms):
+        return None
+    each = [one for A in transforms for one in A._partitions[1]]
+    spatial, count = first[0].spatial, len(transforms)
+    N = items_normal([A._normal() for A in each], coils, spatial)
+    if N is None:
+        return None
+    return _SlicesNormal(Mix(P, (coils, count, P.shape[1], *spatial), axis=2), N)
+
+
+class _SlicesNormal(LinearOperator):
+    """``M.H @ N @ M`` for :func:`slices_normal`, where ``N`` counts the partitions
+    of all images along one axis: the same memory."""
+
+    _native = True
+    _label = "phases, some images at a time"
+
+    def __init__(self, M: Mix, N: LinearOperator) -> None:
+        self.M, self.middle = M, N
+        self.ishape = self.oshape = M.ishape
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        u = self.M(x)
+        u = self.middle(u.view(self.middle.ishape))
+        return self.M.H(u.view(self.M.oshape))
+
+    def _as_steps(self, program, x: int, y: int) -> None:
+        pool = program.pool
+        u, v = pool.temporary(self.M.oshape), pool.temporary(self.M.oshape)
+        program._add(self.M, x, u)
+        program._add(self.middle, u, v)
+        program._add(self.M.H, v, y)
+        pool.free += [u, v]
+
+    def _name(self) -> str:
+        return "M.H @ N @ M"
 
 
 def items_normal(normals, coils, spatial, maps=None, storage=None):
@@ -757,7 +902,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     from ._beside import factors_beside
     from ._shape import Reshape
 
-    count, ndim, chain = int(b.shape[0]), len(encoding.ishape), encoding._factors()
+    count, ndim = int(b.shape[0]), len(encoding.ishape)
+    chain = written_out(encoding._factors())
     if count == 1:  # nothing to put together: every factor counts as shared
         return None
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)

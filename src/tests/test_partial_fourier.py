@@ -61,6 +61,24 @@ def test_resampling_and_its_adjoint_and_normal(n, samples, delay):
     close(R[:, 1:3](x), R(x)[:, 1:3])
 
 
+@pytest.mark.parametrize("n, how", [(32, 3), (31, 1), (160, 3)])
+@pytest.mark.parametrize("onto", ["grid", "ramps"])
+def test_symmetric_readouts_take_half_the_products(n, how, onto):
+    """The matrix is its own mirror image then, and the product the same."""
+    taken = 0.5 * torch.sin(torch.linspace(-1.4, 1.4, 2 * n, dtype=torch.float64))
+    grid = (torch.arange(n, dtype=torch.float64) - n // 2) / n
+    if onto == "grid":
+        R = mr.RampResampling(taken, grid, n, (3, 40, 2 * n))
+    else:
+        R = mr.RampResampling(grid, taken, n, (3, 40, n), regularization=0)
+        how = 5 if how == 3 else how
+    assert R._mirrored == how
+    x, y = cplx(*R.ishape), cplx(*R.oshape)
+    close(R(x), x @ R.matrix.T)
+    close(R.H(y), y @ R.matrix.conj())
+    close(R.N(x), R.H(R(x)))
+
+
 @pytest.mark.parametrize("n", [32, 31])
 def test_resampling_is_bartorchs(n):
     linop = bartorchs("linop", "RampResampling")
@@ -395,6 +413,7 @@ def test_a_known_phase_leaves_the_short_transforms(rank, monkeypatch):
     given = {"mask": mask}
     if rank:
         given = {"mask": mask, "image_shape": (rank, 8, 16, 18)}
+    case = given
     monkeypatch.setenv("MRLANG_SHORT", "0")
     x = cplx(*mr.Sense(maps, **given).ishape)
     want = mr.Sense(maps, **given, phase=phase).N(x)
@@ -405,6 +424,20 @@ def test_a_known_phase_leaves_the_short_transforms(rank, monkeypatch):
         pytest.skip("no kernel with short transforms for this")
     short = _lattice.stand_in(E.N, x.device)
     assert short is not E.N and any(type(f) is _lattice.Fold for f in short._factors())
+    y = A(x)
+    for op, given in ((E, x), (E.H, y)):  # one way alone too, and on a file's lines
+        monkeypatch.setenv("MRLANG_SHORT", "0")
+        written = mr.Sense(maps, **case, phase=phase)
+        want = (written if op is E else written.H)(given)
+        monkeypatch.setenv("MRLANG_SHORT", "1")
+        ran = _lattice.stand_in(op, x.device)
+        assert any(type(getattr(f, "op", f)) is _lattice.Fold for f in ran._factors())
+        close(op(given), want)
+    few = _lattice.from_lines(E.H, x.device)
+    assert few is not None or rank
+    if few is not None:
+        rows = y.reshape(-1, y.shape[-1])[few[1]]
+        close(few[0](rows.reshape(few[0].ishape)), want)
     b = E.H(E(x))
     solved = mr.cg(E.N, b, iters=60, lam=0.1, tol=1e-7)
     close(E.H(E(solved)) + 0.1 * solved, b, 1e-4)
@@ -561,3 +594,25 @@ def test_gradients_of_real_images_take_the_real_part_of_a_loss(solver, kind):
 
     for whole, real in zip(gradients(loss), gradients(loss.real + 0j), strict=True):
         assert (whole - real).norm() < 1e-3 * real.norm()
+
+
+@pytest.mark.parametrize("phase", [True, False])
+def test_a_real_image_is_solved_for_in_half_the_memory(phase):
+    """As on a card: the same iterates on pairs of neighbours as on complex images."""
+    from mrlang import _solvers
+
+    g = torch.Generator().manual_seed(3)
+    shape = (4, 16, 24)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.arange(16) % 4 < 2)[None, :, None].float().expand(4, 16, 1)
+    turns = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
+    A = mr.Sense(maps, mask=mask, phase=turns if phase else torch.ones(shape) + 0j)
+    x = torch.randn(shape, generator=g) + 0j
+    b, start = A.N(x), 0.5 * x
+    for x0 in (None, start):
+        got = _solvers._cg_of_pairs(A.N, b, 1e-3, x0, 6, 0.0, 1, 0.0)
+        if got is None:
+            pytest.skip("the kernels of pairs are not installed")
+        want = mr.cg(A.N, b, lam=1e-3, x0=x0, iters=6, tol=0.0)
+        assert float((got - want).norm() / want.norm()) < 1e-5
+    assert _solvers._cg_of_pairs(A.N, b + 1j, 1e-3, None, 6, 0.0, 1, 0.0) is None

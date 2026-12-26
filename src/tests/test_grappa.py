@@ -233,3 +233,12 @@ def test_the_lines_of_a_multiband_scan_alone(first):
     # Lines left out at the start take kernels that older libraries do not have.
     assert first or "Sampled.H(" not in str(B.plan("cpu"))
     assert dots(B)[0] < 1e-5
+
+
+def test_a_list_of_lines_stays_where_it_is():
+    """Whatever PyTorch's default device is."""
+    lines = torch.arange(0, 12, 3)[:, None]
+    with torch.device("meta"):
+        S = mr.Sampled(lines, (2, 12, 8), ndim=2)
+    x = torch.randn(2, 12, 8, dtype=torch.complex64)
+    assert torch.equal(S(x), x[:, ::3])

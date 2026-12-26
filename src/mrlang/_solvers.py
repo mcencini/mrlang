@@ -40,7 +40,7 @@ from ._autograd import (
 )
 from ._field import Strained
 from ._linop import LinearOperator, real_images
-from ._real import Pairs, in_complex, is_real
+from ._real import Pairs, halved, in_complex, is_real
 from ._runtime import solver_library
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
@@ -255,6 +255,11 @@ def _cg(
     elif x0 is not None:
         x0 = x0.expand(b.shape).reshape(stack.shape)
     one, count = (b, 1) if stack is None else (stack[0], len(stack))
+    card = b.device.type == "cuda" and _where(b) == device == b.device
+    if precond is None and stack is None and card:
+        x = _cg_of_pairs(normal, b, lam, x0, iters, tol, check, noise)
+        if x is not None:
+            return x
     if precond is None:
         at = _where(b) if device == b.device else device
         parts = _places.plan(normal, [], one, at, iters * count, 4)
@@ -317,6 +322,26 @@ def _cg(
     with _stream.reserve(b, vectors - apart, device):
         x = _native.cg(*args, device=device, apart=apart, noise=noise)
     return _native.home(x, b.device)
+
+
+def _cg_of_pairs(normal, b, lam, x0, *more) -> torch.Tensor | None:
+    """``_cg`` for an image that is known to be real, with arrays of half the size, on
+    a card; None for others.  Processors go a few places at a time (``_places``)."""
+    if b.dtype != torch.complex64:
+        return None
+    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
+        return None
+    N = halved(normal, b.device)
+    if N is None:
+        return None
+    pairs = Pairs(b.real)
+    start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
+    iters, tol, check, noise = more
+    given = pairs.join(b.real).view(N.ishape), lam, start, iters, tol, check
+    x = _cg(N, *given, noise=noise)
+    out = torch.zeros_like(b, memory_format=torch.contiguous_format)
+    out.real.copy_(pairs.split(x.view(-1)))
+    return out
 
 
 def _where(b: torch.Tensor) -> torch.device:
@@ -592,7 +617,10 @@ def fista(
         if parts is None:
             laid = _layout.plan(normal, [prior], one, None, times)
         if laid is None:
-            order, given = None, (normal, one, prior, monitor)
+            same = normal
+            if parts is None and not (recording and _reaches(normal, b, [prior])):
+                same = _layout.rounded(normal, [prior], one.device)
+            order, given = None, (same, one, prior, monitor)
         else:
             order, (p,) = laid
             given = order.normal, order.there(one), p, order.watch(monitor)
@@ -1245,7 +1273,9 @@ def admm(
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
-        x, u, rho = _run_admm(*given, **how, **where, image_only=not recording)
+        x, u, rho = _run_admm(
+            *given, **how, **where, image_only=not recording, rounds=not recording
+        )
     x = _native.home(x, b.device)
     if not recording or not iters:
         return x
@@ -1299,9 +1329,11 @@ def _run_admm(
     device=None,
     apart=0,
     places=None,
+    rounds=False,
 ):
     """The image, the scaled duals and the last ``rho``; with ``image_only``
-    the duals are those before the last step of the priors, which is left out."""
+    the duals are those before the last step of the priors, which is left out.
+    ``rounds``: the coil maps may be rounded (``_layout.rounded``)."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
     if precond is None and not apart and places is None:
@@ -1321,6 +1353,8 @@ def _run_admm(
                 pairs = zip(u, G, there, strict=True)
                 u = [order.back_split(v, g, h) for v, g, h in pairs]
             return order.back(x), u, rho
+        if rounds:
+            normal = _layout.rounded(normal, priors, device)
     run = _native.admm
     more = {"device": device, "apart": apart, "places": places}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]

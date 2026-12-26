@@ -453,7 +453,8 @@ def test_memory_of_training_does_not_grow_with_the_volume():
         torch.cuda.reset_peak_memory_stats()
         prior.gradient(x).abs().square().sum().backward()
         peaks.append(torch.cuda.max_memory_allocated() - before)
-    assert peaks[2] <= 1.02 * peaks[1] and peaks[2] < 400 << 20
+    # `planes` in runtime/common/patches.h may take 512 MiB for the weights' gradient
+    assert peaks[2] <= 1.02 * peaks[1] and peaks[2] < 700 << 20
 
 
 @pytest.mark.parametrize("compiled", [True, False])
@@ -493,6 +494,8 @@ def test_few_planes_even_with_much_memory():
     assert net.planes(432 * 496, None, 1, True) == 4 and net.planes(432 * 496) == 2
     # One orientation at a time leaves room for more than all of them do.
     assert net.planes(area, None, 4, True, 3) > net.planes(area, None, 4, True)
+    assert net.planes(area, None, 4, True, 3) == 16  # may take twice as much
+    assert net.planes(432 * 496, None, 4, True, 3) == 4
 
 
 @CUDA

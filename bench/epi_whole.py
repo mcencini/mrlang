@@ -6,9 +6,11 @@ partial Fourier by a known phase, a field map, 12 coils.
 
 ``ramps``: the readouts onto the grid.  ``start``: the coils' samples to the solve's
 right-hand side.  ``cg``, ``tv``: ten iterations, or five of ADMM with two of CG each;
-``normal``: one ``A^H A``; ``-field`` with the field map.  ``part-*``: what
-``A^H A`` with a field map does for all places along the readout in turn: the matrices
-made, the maps brought, a product to the lines, their fold, the way back.
+``normal``: one ``A^H A``; ``series``: eight frames on the full grid in host memory to
+images there, ten iterations each, ms a frame; ``-field`` with the field map.
+``part-*``: what ``A^H A`` with a field map does for all places along the readout in
+turn: the matrices made, the maps brought, a product to the lines, their fold, the way
+back.
 """
 
 import argparse
@@ -30,7 +32,11 @@ from protocols import SPACING, field_map  # noqa: E402
 PARTS = ("matrices", "maps", "to-lines", "fold", "from-lines")
 STEPS = (
     "ramps",
-    *(f"{s}{f}" for s in ("start", "normal", "cg", "tv") for f in ("", "-field")),
+    *(
+        f"{s}{f}"
+        for s in ("start", "normal", "cg", "tv", "series")
+        for f in ("", "-field")
+    ),
     *(f"part-{p}" for p in PARTS),
 )
 
@@ -65,7 +71,9 @@ def run(step, case, device, repeats, small):
         grid = (torch.arange(n) - n // 2) / n
         y = torch.randn(12, lines, 2 * n, dtype=torch.complex64, device=device)
         R = mr.RampResampling(taken.to(device), grid.to(device), n, y.shape)
-        return timed(lambda: R(y), device, repeats)
+        out = timed(lambda: R(y), device, repeats)
+        want = y[:1] @ R.matrix.to(device).T
+        return out | {"error": float((R(y)[:1] - want).norm() / want.norm())}
     # A phase known from the centre of k-space makes the image real.
     turns = torch.linspace(-1, 1, shape[1], device=device)[:, None] * 0.7
     phase = torch.polar(torch.ones(shape, device=device), turns.expand(shape))
@@ -88,6 +96,18 @@ def run(step, case, device, repeats, small):
         return timed(lambda: A.H(y), device, repeats)
     if what == "normal":
         return timed(lambda: N(x), device, repeats)
+    if what == "series":
+        frames, y = 2 if small else 8, A(x).cpu()
+        given = y[None].expand(frames, *y.shape)
+        images = torch.empty((frames, *shape), dtype=torch.complex64)
+
+        def solve():
+            solved = lambda b: mr.cg(N, b, lam=1e-3, iters=10, tol=0.0)  # noqa: E731
+            mr.series(solved, given, images, prepare=A.H, device=device)
+
+        out = timed(solve, device, min(repeats, 3))
+        off = float((images[-1].to(x) - x).norm() / x.norm())
+        return out | {"ms": round(out["ms"] / frames, 2), "error": float(f"{off:.2e}")}
     b = N(x)
     if what == "cg":
         solve = lambda: mr.cg(N, b, lam=1e-3, iters=10, tol=0.0)  # noqa: E731

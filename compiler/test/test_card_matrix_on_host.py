@@ -262,18 +262,64 @@ def test_every_way_gives_the_product(way, weights, adjoint, tmp_path):
     assert sum(launches) == (2 if way == "strips" and not adjoint else 1)
 
 
+@pytest.mark.parametrize("sums, terms", [(70, 38), (69, 37), (24, 131)])
+@pytest.mark.parametrize("how", [1, 3, 5, 7])
+@pytest.mark.parametrize("many", [1, 100000])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_a_matrix_that_is_its_mirror_image(sums, terms, how, many, adjoint, tmp_path):
+    """Half the products: the same for middles on a place and between two."""
+    from mrlang._linop import Diagonal, Mix
+    from mrlang._ramp import mirrored
+
+    g = torch.Generator().manual_seed(1)
+    lead, lines = 2, 67
+    rows, columns = how >> 1 & 1, how >> 2
+    W = torch.randn(sums, terms, dtype=torch.float32, generator=g)
+    part = W[rows:, columns:]
+    part[:] = (part + part.flip(0, 1)) / 2
+    assert mirrored(W) == how
+    over = torch.randn(terms, dtype=torch.complex64, generator=g)
+    M = Mix(W, (lead, lines, terms), axis=2, mirrored=how)
+    if adjoint:
+        A, given = M.H, [W]
+        x = torch.randn(lead, lines, sums, dtype=torch.complex64, generator=g)
+        want = x @ W.to(torch.complex64)
+    else:
+        A, given = M @ Diagonal(over, (lead, lines, terms)), [W, over]
+        x = torch.randn(lead, lines, terms, dtype=torch.complex64, generator=g)
+        want = (x * over) @ W.T.to(torch.complex64)
+    lib, name = compiled(A, f"tiles=1 many={many}", tmp_path)
+    y = torch.full_like(want, float("nan"))
+    call = getattr(lib, name)
+    call.restype = None
+    call(*(v for t in (x, *given, y) for v in descriptor(t)))
+    assert float((y - want).abs().max()) < 1e-4
+    launches = (ctypes.c_int * 8).in_dll(lib, "launches")
+    assert sum(launches) == 1
+
+
 @pytest.mark.parametrize("coils, most", [(6, 1), (3, 1), (6, 7)])
-@pytest.mark.parametrize("way", ["there and back", "there", "back"])
+@pytest.mark.parametrize("way", ["there and back", "there", "back", "real", "phase"])
 def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
     """``A``, ``A^H`` and ``A^H A`` with a field map, one launch or one for some of the
-    coils."""
+    coils; and ``A^H A`` on images that are real, or but for a phase."""
     from mrlang._line_times import echoes_normal
+    from mrlang._linop import RealPairs
 
     g = torch.Generator().manual_seed(1)
     nz, ny, nx, folds, size = 4, 38, 11, 2, 8
+    pairs = way in ("real", "phase")
+    if pairs:
+        nx = 14
     maps = torch.randn(coils, nz, ny, nx, dtype=torch.complex64, generator=g)
     field = 200 * torch.rand(nz, ny, nx, generator=g) - 100
     x = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
+    phase = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
+    phase = phase if way == "phase" else torch.ones_like(phase)
+    if pairs:
+        half, x = torch.view_as_complex(x.real.unflatten(-1, (-1, 2)).contiguous()), (
+            x.real * phase
+        )
     # Three shots of 11 lines, and more of them for a table that fills a block.
     first = torch.arange(3).repeat(most)
     time, ky, kz = 1e-3 * first.double(), 2.0 * first, first % 2
@@ -303,7 +349,12 @@ def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
         "zyxl,czyx,czlx->zyx", E.conj(), maps.to(E).conj(), s.flatten(1, 2)
     )
     A = N._factors()
-    if way != "there and back":
+    if pairs:
+        R = RealPairs((nz, ny, nx), phase if way == "phase" else None)
+        A, x = R.H @ N @ R, half
+        want = (want * phase.conj()).real.unflatten(-1, (-1, 2)).contiguous()
+        want = torch.view_as_complex(want)
+    elif way != "there and back":
         A = A[2] @ A[3] if way == "there" else A[0] @ A[1]
         # One of the partitions that fall on each other, and runs of lines.
         samples = s.flatten(1, 2)[:, : nz // folds].unflatten(-2, w.shape)
@@ -317,7 +368,9 @@ def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
     call.restype = None
     train = field, runs, w, steps
     given = (x, *train, maps) if way == "there" else (x, maps, *train)
-    sizes = [ctypes.c_int64(folds)] * (2 if way == "there and back" else 1)
+    if way == "phase":
+        given = (x, phase, *given[1:])
+    sizes = [ctypes.c_int64(folds)] * (1 if way in ("there", "back") else 2)
     call(*(v for t in given for v in descriptor(t)), *sizes, *descriptor(got))
     off = (got - want).abs().max() / want.abs().max()
     assert float(off) < 2e-5
@@ -392,6 +445,11 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
     A.own._normal = (made,)
     for got, right in zip((A.N(x), A(x), A.H(y)), want, strict=True):
         assert float((got - right).norm() / right.norm()) < 3e-6
+    # The acquired lines alone, as a series brings them to a card.
+    few, rows = mr._lattice.from_lines(A.H, torch.device("cpu"))
+    assert len(rows) == coils * made.count * len(made.slots)
+    got = few(y.reshape(-1, y.shape[-1])[rows].view(few.ishape))
+    assert float((got - want[2]).norm() / want[2].norm()) < 3e-6
 
 
 @pytest.mark.parametrize("listed", [False, True])

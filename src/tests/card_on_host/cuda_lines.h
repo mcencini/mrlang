@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -25,6 +26,12 @@ inline float __uint_as_float(unsigned u) {
   std::memcpy(&f, &u, sizeof f);
   return f;
 }
+inline unsigned __float_as_uint(float f) {
+  unsigned u;
+  std::memcpy(&u, &f, sizeof u);
+  return u;
+}
+inline int __float2int_rn(float v) { return int(std::lrintf(v)); }
 inline float __bfloat162float(__nv_bfloat16 w) { return __uint_as_float(unsigned(w.bits) << 16); }
 inline int __clz(int v) { return v ? __builtin_clz(unsigned(v)) : 32; }
 
@@ -136,6 +143,9 @@ cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaS
     return cudaErrorInvalidValue;
   std::vector<std::thread> at_once;
   ++card_together;
+#ifdef MRLANG_COUNTED // count.cpp keeps the bytes launch by launch
+  ++card_launches;
+#endif
   for (unsigned block = 0; block < blocks; ++block)
     at_once.emplace_back([=] {
       std::vector<char> own(room + 16);
