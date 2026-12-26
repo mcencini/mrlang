@@ -15,6 +15,8 @@ def shim(factors, alike):  # the compiler's rule, not built for this machine yet
     if found is None and type(F) is FFT and len(F.axes) == 2 and type(factors[-1]) is Coils:
         if len(between) == 1 and type(between[0]) is Mix and between[0].axis == 1 and alike(between[0]):
             return 2, factors[-1], F, None, between
+        if len(factors[-1].ishape) == 3 and all(alike(_plain(f)[0]) for f in between):
+            return 2, factors[-1], F, None, between
     return found
 L.planes = shim
 series = L.series
@@ -74,30 +76,7 @@ def tried(*a):
         print(a, "FAILED", repr(e)[:200], flush=True)
         torch.cuda.empty_cache()
 
-for case in [("stacked", 24, 320, 8, 4), ("stacked", 16, 384, 8, 4), ("stacked", 32, 256, 8, 2), ("stacked", 32, 256, 8, 3),
-             ("stacked", 24, 256, 8, 5), ("stacked", 16, 256, 8, 8), ("stacked", 16, 384, 8, 6), ("stacked", 32, 128, 8, 4), ("stacked", 32, 160, 8, 3)]:
-    tried(*case, "today")
-    for most in ("16", "4", "2", "1"):
-        tried(*case, "new", "1", most)
-for case in [("half", 32, 256, 8, 4), ("complex", 32, 256, 8, 4), ("basis", 8, 256, 32, 4)]:
-    tried(*case, "new")
-for case in [("cine", 20, 256, 8, 1), ("cine", 20, 384, 8, 1), ("cine", 20, 512, 8, 1), ("whole", 256, 256, 8, 1), ("whole", 96, 384, 8, 1), ("whole", 192, 192, 8, 1)]:
+for case in [("cine", 20, 256, 8, 1), ("cine", 20, 384, 8, 1), ("cine", 20, 512, 8, 1), ("cine", 20, 192, 8, 1), ("whole", 256, 256, 8, 1), ("whole", 96, 384, 8, 1), ("whole", 192, 192, 8, 1)]:
     for order in "01":
-        tried(*case, "new", order)
-
-import mrlang as mr
-def solve(way):
-    L.series = series if way == "new" else (lambda *a: None)
-    op, x, _ = made("basis", 8, 256, 8, 4)
-    b = op(x)
-    torch.cuda.empty_cache()
-    held = torch.cuda.memory_allocated()
-    for _ in range(4):
-        torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats(); start = time.perf_counter()
-        y = mr.cg(op, b, iters=10, lam=0.1)
-        torch.cuda.synchronize(); spent = time.perf_counter() - start
-    print(f"cg, 10 steps, basis 8 x 256^2 {way} {1e3 * spent:.2f} ms, {(torch.cuda.max_memory_allocated() - held) / 2**20:.0f} MiB", flush=True)
-    return y
-os.environ["TRIAL_ORDER"], os.environ["TRIAL_T"] = "1", "16"
-a, b = solve("today"), solve("new")
-print("apart", float((a - b).norm() / a.norm()))
+        for most in ("16", "8", "4"):
+            tried(*case, "new", order, most)
