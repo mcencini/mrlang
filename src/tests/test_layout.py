@@ -237,7 +237,8 @@ def test_a_prior_that_cannot_say_leaves_the_axes_alone(monkeypatch):
     monkeypatch.setattr(_cost, "turned", lambda *a: True)
     plan = _layout.plan
     assert plan(E.N, [lambda v, step: v], b, None, 50) is None
-    assert plan(E.N, [P.Box(-1.0, 1.0)], b, None, 50) is None
+    low = -torch.ones(b.shape[-1], 1)  # another one at every place
+    assert plan(E.N, [P.Box(low, -low)], b, None, 50) is None
 
 
 @pytest.mark.parametrize("rank", [0, 3])

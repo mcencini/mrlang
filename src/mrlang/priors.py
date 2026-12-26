@@ -495,6 +495,10 @@ class InfimalConvolution(Prior):
     def __init__(self, first: Prior, second: Prior) -> None:
         self.convolved = first, second
 
+    def moved(self, order):
+        both = [p.moved(order) for p in self.convolved]
+        return None if any(p is None for p in both) else InfimalConvolution(*both)
+
     def transform(self, shape):
         G = [p.transform(shape) for p in self.convolved]
         made = self.__dict__.get("_pair")
@@ -1298,6 +1302,12 @@ class Box(Prior):
 
     def __init__(self, low, high) -> None:
         self.low, self.high = low, high
+
+    def moved(self, order):
+        limits = self.low, self.high
+        if any(isinstance(v, torch.Tensor) and v.dim() for v in limits):
+            return None
+        return Box(*limits)
 
     def prox(self, v, step):
         parts = torch.view_as_real(v) if v.is_complex() else v

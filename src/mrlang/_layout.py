@@ -28,6 +28,7 @@ import torch
 
 from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
 from ._field import Strained
+from ._infimal import Pair
 from ._linop import (
     FFT,
     Coils,
@@ -176,7 +177,7 @@ def plan(
         return None
     for p in priors:  # finite differences and what works on the image itself
         G = p.transform(tuple(shape))
-        if G is not None and type(G) not in (Gradient, Strained):
+        if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
     # The maps in the new order are a second copy of them, read once a product;
     # or they stay as they are and a few places at a time are gathered, once
@@ -227,7 +228,7 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int):
         return None
     for p in priors:
         G = p.transform(found.image)
-        if G is not None and type(G) not in (Gradient, Strained):
+        if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
     copy = found.maps.numel() * found.maps.element_size()
     spare = _stream.spare(b.device)

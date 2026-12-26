@@ -1090,6 +1090,10 @@ On an A40, 200 steps, one solve, before that (d35af46) and with it (99ad8ee):
 The one with halves at 40 x 320^2 took 2.50 s, the first run after a pause of the card,
 and was not repeated.
 
+On a processor the image of `mr.admm` now lies in the order that suits the products, as
+with other priors (`_layout.plan`): 3 x 384^2, 8 coils, 40 % of the points, one core, 20
+products: 1.8 to 1.0 s, 47 to 50 MiB.
+
 ## Gauss-Newton
 
 `gauss_newton` and `irgnm` are one loop in `runtime/solvers.h`. With damping it refuses

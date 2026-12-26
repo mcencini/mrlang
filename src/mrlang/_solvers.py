@@ -1254,9 +1254,16 @@ def _in_steps(normal, b, x0, priors, iters: int, monitor, how: dict) -> torch.Te
     if not iters:
         return torch.zeros_like(b) if x0 is None else x0.clone()
     block = ADMMBlock(priors, **how)
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() and _reaches(normal, b, priors):
         return FixedPoint(block, iters, 0.0)(normal, b, x0)
     if monitor is None:
+        turns = iters * how["cg_iters"]
+        given = how["precond"] is not None  # made for the axes as they are
+        laid = None if given else _layout.plan(normal, priors, b, None, turns, True)
+        if laid is not None:
+            order, priors = laid
+            turned = Unrolled(ADMMBlock(priors, **how), iters)
+            return order.back(turned(order.normal, order.there(b), order.there(x0)))
         return Unrolled(block, iters)(normal, b, x0)
     state = block.start(normal, b, x0)
     for i in range(iters):
