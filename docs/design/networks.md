@@ -103,10 +103,10 @@ scale and shift and the SiLU in three passes over the data.
 ### On a card
 
 Measured on the A40: a patch takes 37 ms through the teacher and 23 ms through DRUNet,
-so 53 and 75 x 10^12 operations a second. An A40 does 37 x 10^12 in ordinary code and 150
-x 10^12 in its tensor cores, which only NVIDIA's libraries reach. So a convolution of our
-own, written or generated, cannot be faster than half the speed DRUNet has now, whatever
-it is fused with. The exception is a layer with few channels, which waits for memory and
+so 53 and 75 x 10^12 operations a second. An A40 does 37 x 10^12 in ordinary code; its
+data sheet gives 150 x 10^12 for the tensor cores, which only NVIDIA's libraries use, and
+large matrix products reach 108 (next section). So a convolution of our own, written or
+generated, cannot be faster than half the speed DRUNet has now, whatever it is fused with. The exception is a layer with few channels, which waits for memory and
 not for arithmetic: there our own kernels won (WCRR, twice as fast as PyTorch).
 
 What is left is what lies between the convolutions. For a residual block (convolution,
@@ -140,12 +140,38 @@ such pair in every two convolutions: 3 to 7 % of its time. In float32 the fused 
 is up to twice as slow. That is too little for a special case, so it is not used.
 
 - Winograd's shortcut needs a third of the products for 3^3 filters but moves eight values
-  per voxel in and out of memory twice. By the same numbers it breaks even near 256
-  channels and could gain at 512, where DRUNet spends 7 % of its arithmetic.
+  per voxel in and out of memory twice. It was measured since: see the next section.
 - A residual sum before a norm cannot be left out: the next sum reads it again. The norm
   could make it on its way, which saves one of about seven passes, 2 to 3 % of the traffic.
 - Planes instead of whole volumes save memory, as in WCRR, but in a deep UNet or DRUNet
   every level needs neighbours of the one before; patches do the same for less.
+
+#### DRUNet's convolutions against the card's limit
+
+`bench/convolutions.py` on the A40: every convolution of DRUNet for eight patches of 32^3,
+bfloat16, channels last, by itself in cuDNN, in 10^12 operations a second. Products of
+matrices of 8192^2 reach 108, which is taken as the most the tensor cores do (the card is
+at its 300 W then).
+
+| channels, grid | share of the arithmetic | forward | gradient of the input | of the weights |
+|---|---|---|---|---|
+| 64, 32^3 | 55 % | 107 | 97 | 73 |
+| 128, 16^3 | 27 % | 97 | 97 | 94 |
+| 256, 8^3 | 14 % | 86 | 76 | 76 |
+| 512, 4^3 | 3 % | 96 | 66 | 79 |
+| all layers | | 94 | 87 | 75 |
+| all layers, 16 patches | | 101 | 93 | 78 |
+
+A training step at 256^3 in 8 GB (75 s) holds 5.2 x 10^15 operations: at least 48 s at 108 x
+10^12. Its convolutions take 57 s, **1.2 times the least**. That is a limit, not a gap:
+
+- float16 is no faster than bfloat16, channels first is a quarter to a third slower, and
+  cuDNN's search for a better algorithm finds none.
+- Winograd's matrix products alone, without its transforms, take twice the time of cuDNN's whole
+  forward convolution at 64 channels (1.15 and 0.54 ms). At 128 and 256 channels they take 0.8 and
+  0.5 of it, which leaves the transforms 0.05 and 0.08 ms for two trips over the memory each.
+- The other 18 s of the step: 12 s in the network around the convolutions (sums of residual
+  blocks, ReLU and its gradient, copies of weights), 4 s in encodings, solves and patches, 2 s idle.
 
 ### On a processor: measured
 

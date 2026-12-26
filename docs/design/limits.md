@@ -48,9 +48,10 @@ Two cases can only be estimated:
   product that is about 120 products, so at least some 25 s. The number of products was not
   recorded; the simulation itself is left out (under 0.1 s a step, by a rough count of its arithmetic).
 - **A training step with DRUNet**, 32 x 432 x 496, rank 4: 38.8 s, 4340 MiB. Here arithmetic is the
-  limit. Convolutions were 78 % of an earlier step of 45.2 s and ran at half of what the data
-  sheet gives the tensor cores (75 of 150 x 10^12 operations a second, `networks.md`). So the
-  least is about 13 to 18 s, and only NVIDIA's library could come closer.
+  limit. Convolutions were 78 % of an earlier step of 45.2 s. The tensor cores reach 108 x 10^12
+  operations a second in large matrix products, not the data sheet's 150. At 256^3 the
+  convolutions take 57 s of a step of 75, at least 48 at that speed: 1.2 times the least
+  (`bench/convolutions.py`, `networks.md`). For this size that makes the least some 30 s.
 
 ## What it assumes
 
@@ -101,7 +102,7 @@ Two cases can only be estimated:
 
 - **Regular EPI**: 4.3 ms, at 90 % of what its three passes allow, 56 MiB of at least 52.
 - **One-grid low rank** (5 ms) and **wavelets** (16 ms for four volumes): small beside any encoding.
-- **Convolutions of large networks**: NVIDIA's.
+- **Convolutions of large networks**: NVIDIA's, within 1.2 times of the least.
 - **Tuning kernels of volumes by blocks and registers**: a quarter at most is left.
 
 ## Before asking for time on the A40
