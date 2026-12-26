@@ -70,7 +70,7 @@ def lbfgs(
     kind = starts[0].device.type
     wide = any(x.dtype in (torch.float64, torch.complex128) for x in starts)
     lib = solver_library(kind, wide)
-    if lib is None or not hasattr(lib, f"mrlang_{kind}_lbfgs"):
+    if lib is None:
         raise RuntimeError(f"mrlang's solvers are not built for {kind}")
     xs = [_own(x).requires_grad_() for x in starts]
     given = xs if several else xs[0]

@@ -228,22 +228,25 @@ keeps 4 sums of 4 coils (`coils=4` of `mri-lower-matrix`, 121 registers). With 2
 Ramps go by tiles, as in Goto's matrix product. A thread that reads its entries as it needs them waits for the card's
 memory once a term, 992 times at 496 sums. A block of 16 x 16 threads makes 64 sums of 64 lines instead, 4 of 4 a
 thread: it copies the data and the entries of 32 terms into shared memory, 25 KB, waits for them once, and multiplies
-there. No copy of the matrix is made, and a thread takes 79 registers. Forward and adjoint, ms, at 20018405:
+there. No copy of the matrix is made. Forward and adjoint, ms, nothing added on the card but by PyTorch (strips and
+packed entries timed at 20018405, tiles at 34d11c1f, PyTorch at d779f494):
 
-| ramps | strips: four sums of four lines a thread | the same, entries packed | tiles | PyTorch, forward |
-|---|---|---|---|---|
-| 156 | 0.112 / 0.070 | 0.139 / 0.085 | 0.076 / 0.056 | 0.092 |
-| 310 | 0.76 / 0.85 | 0.92 / 0.92 | 0.61 / 0.65 | 0.71 |
-| 400 | 2.09 / 1.92 | 1.53 / 1.66 | 1.23 / 1.27 | 1.08 |
-| 496 | 3.55 / 3.08 | 2.57 / 2.66 | 2.08 / 1.92 | 1.52 |
+| ramps | strips: four sums of four lines a thread | the same, entries packed | tiles, 4 sums | tiles, 8 sums | PyTorch, forward |
+|---|---|---|---|---|---|
+| 156 | 0.112 / 0.070 | 0.139 / 0.085 | **0.069 / 0.052** | 0.101 / 0.069 | 0.104, 2.5 MiB |
+| 310 | 0.76 / 0.85 | 0.92 / 0.92 | **0.563 / 0.623** | 0.564 / 0.633 | 0.71, 46 MiB |
+| 400 | 2.09 / 1.92 | 1.53 / 1.66 | 1.15 / **1.15** | **1.04** / 1.18 | 1.08, 64 MiB |
+| 496 | 3.55 / 3.08 | 2.57 / 2.66 | 1.81 / **1.76** | **1.62** / 1.81 | 1.53, 88 MiB |
+
+With 4 sums a thread reads 12 numbers from shared memory for 32 products, with 8 sums 16 for 64. The bold ones are
+chosen: 8 sums forward from 250,000 numbers (`deep`), a bound between the two sizes timed. PyTorch's adjoint is not timed.
 
 Strips are left for matrices below 40,000 numbers and for fewer than 32 lines, sizes that are not timed; they need the
-matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count. Packed entries
-are gone, and so are strips made into squares, which were slower still (0.141, 1.32 and 4.14).
+matrix turned first in the forward direction, a copy that is the runtime's own and not in PyTorch's count.
 
-What is left at 400 and 496, by count and not timed: a thread reads 12 numbers from shared memory for 32 products. With
-8 sums of 4 lines (`deep=8`) it reads 16 for 64; `broad=32` gives a block 128 lines, so that it does not grow along the
-sums. `bench/card_matrices.py` has both.
+Tried and gone: packed entries; strips made into squares (0.141, 1.32 and 4.14); blocks of 128 lines by half the sums
+(2.64 at 496: 97 registers, two blocks a processor for three); two or four elements read at once while a tile is
+copied (up to 40 % slower). Copying without a branch at the matrix's end gained 5 to 12 %.
 
 An early packed kernel took 13.24 ms at 496: it got the places of the entries in their vector as arguments, not as
 constants, and sent every entry through its stack. `compiler/test/test_device_access.py` looks for a stack, and

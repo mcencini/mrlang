@@ -176,7 +176,7 @@ inline int atomicMax(int *to, int value) {
 }
 
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
-  for (unsigned block = 0; block < blocks.x; ++block) {
+  for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
     Barrier all(width);
     std::deque<Barrier> meet;
     std::vector<double> shared(width);
@@ -186,7 +186,8 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
       meet.emplace_back(32);
     for (int i = 0; i < width; ++i)
       threads.emplace_back([&, i] {
-        blockIdx = dim3(block, 0, 0), threadIdx = dim3(i, 0, 0), gridDim = blocks;
+        blockIdx = dim3(block % blocks.x, block / blocks.x % blocks.y, block / blocks.x / blocks.y);
+        threadIdx = dim3(i, 0, 0), gridDim = blocks;
         blockDim = dim3(width, 1, 1);
         whole = &all, warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
         places = where.data(), met = 0;

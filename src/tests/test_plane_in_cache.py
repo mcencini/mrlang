@@ -8,6 +8,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang._apply import _memref
+from mrlang._layout import _Lines
 from mrlang._linop import keep_places, resolved
 from mrlang._native import Ends
 from test_frontend import _host_line_kernel, ctypes_int
@@ -28,13 +29,13 @@ def at_its_own_size(slices, coils, *plane):
     return C.H @ F.H @ K @ F @ C, complexes(slices, *plane, generator=g)
 
 
-def ran(op, x, tmp_path, ends=None, processors=2):
+def ran(op, x, tmp_path, ends=None, processors=2, define=()):
     """The product by the generated kernel, and how many launches of all blocks, on a
     card with so many ``processors``."""
     if _host_line_kernel(op, tmp_path) is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     (unit,) = tmp_path.glob("*.cu")
-    lib = card_on_host.lines(tmp_path, unit)
+    lib = card_on_host.lines(tmp_path, unit, define=define)
     made = _host_line_kernel(op, tmp_path)
     args = []
     for w in map(resolved, made[1]):
@@ -110,6 +111,45 @@ def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     assert (y - want).norm() / want.norm() < 1e-5
     dot = (p.conj().to(torch.complex128) * want).real.sum()
     assert abs(parts.sum() / dot - 1) < 1e-5
+
+
+@pytest.mark.parametrize("define", [(), ("MRLANG_PLANE_LENGTHS(X)=",)])
+def test_lengths_with_a_kernel_of_their_own(define, tmp_path):
+    """Their lines skip shared memory at the ends (straight.h); and the general way."""
+    op, x = at_its_own_size(1, 2, 128, 128)
+    y, together = ran(op, x, tmp_path, processors=8, define=define)
+    assert together >= 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("columns", [4, 6])
+def test_narrow_columns(columns, tmp_path):
+    """As large images have them: the rest of an image's columns in the last block."""
+    op, x = at_its_own_size(4, 2, 24, 16)
+    narrow = [f"MRLANG_PLANE_COLUMNS={columns}"]
+    y, together = ran(op, x, tmp_path, define=narrow)
+    assert together >= 1
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("places", [5, 40])
+def test_places_along_the_readout(places, storage, tmp_path):
+    """A volume with a pattern alike along its last axis: a few places at a time are
+    brought in front of their planes."""
+    g = torch.Generator().manual_seed(7)
+    shape, coils = (24, 16, places), 3
+    maps, x = complexes(coils, *shape, generator=g), complexes(*shape, generator=g)
+    C = mr.Coils(maps, shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    K = _Lines((torch.rand(24, 16, 1, generator=g) < 0.4).float(), C.oshape)
+    op = C.H @ F.H @ K @ F @ C
+    y, together = ran(op, x, tmp_path)
+    assert together > 1  # rounds
+    want = op(x)
+    assert (y - want).norm() / want.norm() < 1e-5
 
 
 def test_left_alone(tmp_path, monkeypatch):

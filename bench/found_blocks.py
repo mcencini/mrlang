@@ -10,7 +10,6 @@ answers must agree to the last bit.  The peak is the whole card's.
 
 import argparse
 import contextlib
-import ctypes
 import json
 import statistics
 import threading
@@ -51,20 +50,17 @@ else:
     more["toeplitz"] = "lines"
 
 _choices.FIND_BLOCKS = True
-finds, known = _choices.blocks, set()
+finds, known = _choices.hear, set()
 
 
-def by_rule(lib, device):
-    """In the place of ``_choices.blocks``: every launch keeps the rule."""
-    launch = ctypes.c_ulonglong()
-    what, us = (ctypes.c_int * 8)(), (ctypes.c_double * 2)()
-    while lib.mrlang_lines_news(ctypes.byref(launch), what, us):
-        known.add(launch.value)
-        lib.mrlang_lines_blocks(launch, 0, 0)
+def by_rule(lib, device, said, launch, what, us):
+    """In the place of ``_choices.hear``: every launch keeps the rule."""
+    known.add(launch)
+    lib.mrlang_lines_blocks(launch, 0, 0)
 
 
 def use(way):
-    _choices.blocks = way
+    _choices.hear = way
     for lib in _runtime.line_libraries():
         if lib.chooses:
             lib.mrlang_lines_blocks_forget()
