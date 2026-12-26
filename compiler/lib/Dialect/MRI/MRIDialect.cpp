@@ -166,6 +166,19 @@ LogicalResult DualRampOp::verify() {
   }
   return success();
 }
+
+LogicalResult LinesOp::verify() {
+  RankedTensorType domain = getType().getDomain(), codomain = getType().getCodomain();
+  if (domain.getRank() < 3 || codomain.getRank() != domain.getRank() - 1 ||
+      domain.getElementType() != codomain.getElementType() || !isa<ComplexType>(domain.getElementType()))
+    return emitOpError("needs complex data (.., partitions, ny, x) as (.., lines, x), not ") << getType();
+  auto at = cast<RankedTensorType>(getAt().getType()), weights = cast<RankedTensorType>(getWeights().getType());
+  if (at.getRank() != 1 || !at.getElementType().isInteger(32))
+    return emitOpError("needs an i32 place for each line, not ") << at;
+  if (weights.getRank() != 1 || weights.getElementType() != domain.getElementType())
+    return emitOpError("needs a complex weight for each line, not ") << weights;
+  return success();
+}
 #endif
 
 //===----------------------------------------------------------------------===//

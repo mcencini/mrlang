@@ -544,7 +544,7 @@ template <typename R> struct PrimePlan : Plan {
 };
 
 /// The plan of a leaf, from the last few made for this precision.
-template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
+template <typename R> std::shared_ptr<Plan> planOfAll(const Leaf &leaf, int library) {
   struct Entry {
     int library;
     Leaf leaf;
@@ -556,7 +556,6 @@ template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
   static auto &entries = *new std::vector<Entry>;
   static auto &lock = *new std::mutex;
   static uint64_t clock = 0;
-  int library = leaf.builtin ? BUILTIN : g_library.load();
   std::lock_guard<std::mutex> guard(lock);
   for (Entry &e : entries)
     if (e.library == library && e.leaf == leaf) {
@@ -584,6 +583,33 @@ template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
     }));
   entries.push_back({library, leaf, plan, ++clock});
   return plan;
+}
+
+/// The same, from the last few this thread had.  A kernel whose threads each transform short
+/// lines asks thousands of times, and with one lock for all they wait for one another: four
+/// threads spent a third of the time of a small volume there.
+template <typename R> std::shared_ptr<Plan> planFor(const Leaf &leaf) {
+  struct Entry {
+    int library;
+    Leaf leaf;
+    std::shared_ptr<Plan> plan;
+  };
+  constexpr size_t KEEP = 4;
+  // Never destroyed either.
+  static thread_local auto &entries = *new std::vector<Entry>;
+  static thread_local size_t oldest = 0;
+  const int library = leaf.builtin ? BUILTIN : g_library.load();
+  for (const Entry &e : entries)
+    if (e.library == library && e.leaf == leaf)
+      return e.plan;
+  // Counted by itself: threads that count one number wait for one another as well.
+  const std::shared_ptr<Plan> of = planOfAll<R>(leaf, library);
+  Entry found{library, leaf, std::shared_ptr<Plan>(of.get(), [of](Plan *) {})};
+  if (entries.size() < KEEP)
+    entries.push_back(found);
+  else
+    entries[oldest++ % KEEP] = found;
+  return found.plan;
 }
 
 // ---------------------------------------------------------------- the split

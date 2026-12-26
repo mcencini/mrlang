@@ -51,7 +51,7 @@ def parts(unit: pathlib.Path, whole) -> list[tuple]:
 
 
 #: Passes of our own transform that all units share (runtime/cuda/lines).
-OWN = "fold", "wavelet", "blocks", "grid", "half_made"
+OWN = "fold", "wavelet", "blocks", "grid", "half_made", "acquired"
 
 
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
@@ -88,7 +88,7 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
 
 
 #: Headers of kernels that a processor has a way of its own for.
-LINED = ("fold", "turns", "columns", "made", "series")
+LINED = ("fold", "turns", "columns", "made", "series", "lined")
 
 
 def host_units(work: pathlib.Path) -> list[pathlib.Path]:
@@ -356,14 +356,15 @@ def main() -> None:
             units = [u for u in units if text in u.read_text()]
 
         # The planes of places along the readout are a processor's (fold.cuh), and
-        # so are maps made a piece at a time (made.cuh) but in columns.cuh.
+        # Maps made in columns and acquired lines have card kernels too.
+        lined = '"lined.cuh"'
         def theirs(text):
-            made = "Made maps" in text and '"columns.cuh"' not in text
+            made = "Made maps" in text and '"columns.cuh"' not in text and lined not in text
             return made or "fold_planes(" in text
 
         units = [u for u in units if not theirs(u.read_text())]
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
+            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"', lined
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)

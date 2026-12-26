@@ -1,5 +1,5 @@
 """The card's kernels for the lines of shots (runtime/cuda/shots.cu), run on the CPU
-against the CPU's own code, which test_rigid.py checks."""
+against what the CPU itself does, which test_rigid.py checks."""
 
 import ctypes
 
@@ -8,14 +8,12 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _rigid
-from mrlang._runtime import shots_library
 from test_algebra import cplx, rel
 from test_rigid import SHOTS, VOXEL, masks, poses
 
 pytestmark = [
     pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++"),
     pytest.mark.skipif(not card_on_host.RUNTIME.is_dir(), reason="no C++ sources"),
-    pytest.mark.skipif(shots_library("cpu") is None, reason="no shots module"),
 ]
 SHAPE, COILS = (6, 12, 10), 3
 
@@ -23,14 +21,11 @@ SHAPE, COILS = (6, 12, 10), 3
 @pytest.fixture(scope="module")
 def entry(tmp_path_factory):
     lib = card_on_host.library("shots", tmp_path_factory.mktemp("shots"))
-    # Declared as `_runtime._module` declares a card's: the host's and a stream.
-    lib.mrlang_cuda_shots.argtypes = [
-        *shots_library("cpu").mrlang_cpu_shots.argtypes,
-        ctypes.c_void_p,
-    ]
+    # Declared as `_runtime._module` declares a card's: with a stream.
+    lib.mrlang_cuda_shots.argtypes = [ctypes.c_void_p] * 2
     lib.mrlang_cuda_shots.restype = ctypes.c_int64
     run = _rigid._on_card(lib.mrlang_cuda_shots, lambda: b"")
-    return lambda device: (run, True)
+    return lambda device: run
 
 
 @pytest.fixture
@@ -41,6 +36,7 @@ def both(entry, monkeypatch):
         host = function()
         with monkeypatch.context() as m:
             m.setattr(_rigid, "_entry", entry)
+            m.setattr(_rigid, "_with_tables", lambda device: True)
             return host, function()
 
     return run
@@ -89,11 +85,11 @@ def test_lines_of_shots(kind, room, kernels, both, monkeypatch):
     if kernels:
         scale = torch.rand(SHAPE, generator=torch.Generator().manual_seed(7))
         maps = mr.CoilKernels(cplx(COILS, 4, 5, 4, seed=4), SHAPE, 2.0, scale)
-    E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=phase, **lines(kind))
     if room == "least":  # a coil at a time
         monkeypatch.setattr(_rigid._ShotLines, "_room", _rigid._ShotLines._least)
 
     def answers():
+        E = mr.ShotSense(maps, voxel_size=VOXEL, moving_phase=phase, **lines(kind))
         turns, shifts = poses()
         d = shifts.clone().requires_grad_()
         A = E.posed(turns, shifts)

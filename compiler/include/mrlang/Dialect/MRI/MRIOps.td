@@ -1137,4 +1137,29 @@ def MRI_DualRampOp : MRI_Op<"dual_ramp", [Pure]> {
   let hasVerifier = 1;
 }
 
+//===----------------------------------------------------------------------===//
+// The lines that were acquired
+//===----------------------------------------------------------------------===//
+
+def MRI_LinesOp : MRI_Op<"lines", [Pure]> {
+  let summary = "Lines of k-space along its last axis, at places of the two axes before.";
+  let description = [{
+    `out[.., l, x] = weights[l] * in[.., at[l] / ny, at[l] % ny, x]` for an input
+    `(.., partitions, ny, x)`; zero where `at[l]` is negative, which is padding.  The
+    adjoint adds up what lines of one place have.
+
+    What is alike along the readout, maps and transforms along the other axes, is
+    computed a few places of it at a time and only where there are lines, through all
+    coils: no coil's image is an array.  A transform along the readout commutes with
+    this operator and is taken on the lines.
+
+    Written by `mri-emit-lines` alone (runtime/cuda/lines/lined.cuh).
+  }];
+  let arguments = (ins AnyRankedTensor:$at, AnyRankedTensor:$weights);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat =
+      "$at `,` $weights attr-dict `:` type($at) `,` type($weights) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 #endif // MRLANG_MRI_OPS

@@ -59,6 +59,15 @@ struct PieceMaps {
 	void take(size_t, size_t from, size_t) { x0 = from; }
 	const Map& maps(void) const { return map; }
 	size_t row(size_t r) const { return r * nx + x0; }
+
+	/* A map's rows lie pages apart, where a processor does not read ahead by itself. */
+	__attribute__((always_inline)) void ahead(size_t coil, size_t r, size_t rows, size_t coils, size_t n) const
+	{
+		const size_t next = r + MRLANG_FOLD_AHEAD;
+
+		if (MRLANG_FOLD_AHEAD && ((next < rows) || (coil + 1 < coils)))
+			ask_for(line_of(map, coil + next / rows, row(next % rows)), n * Map::bytes);
+	}
 };
 
 template <>
@@ -72,6 +81,7 @@ struct PieceMaps<MadeOf> {
 	void take(size_t coil, size_t x0, size_t) { maker.make(coil, x0, made); }
 	Maps maps(void) const { return Maps{ made, 0 }; }
 	size_t row(size_t r) const { return r * maker.T; }
+	void ahead(size_t, size_t, size_t, size_t, size_t) const {}
 };
 
 /* Places along the readout in a piece. */
@@ -124,8 +134,11 @@ void columned_piece(const Columned& f, PieceMaps<Map>& maps, size_t x0, size_t n
 
 			cplx* const tile = tiles + c * one;
 
-			for (size_t r = 0; r < rows; r++)
+			for (size_t r = 0; r < rows; r++) {
+
+				maps.ahead(coil, r, rows, f.coils, n);
 				onto(tile + r * T, in + c * one + r * T, maps.maps(), coil, maps.row(r), n);
+			}
 
 			mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 1, 1, 1., 1);
 			mrlang_cpu_fft_strided_f32(tile, 3, shape, strides, 2, 1, 1., 1);
@@ -179,13 +192,13 @@ int columned(const Columned& f, const Map& map)
 {
 	const size_t nx = f.n[2], T = columns_of(f, (size_t)mrlang_max_threads());
 
-	over_threads((nx + T - 1) / T, [&](size_t begin, size_t end) {
+	over_tiles((nx + T - 1) / T, [&](auto next) {
 
 		const size_t mine = columned_room(f, T);
-		std::vector<cplx> room(mine + PieceMaps<Map>::room(f.n[0] * f.n[1] * T));
+		Working<cplx> room(mine + PieceMaps<Map>::room(f.n[0] * f.n[1] * T));
 		PieceMaps<Map> maps(f, map, T, room.data() + mine);
 
-		for (size_t at = begin; at < end; at++) {
+		for (size_t at; next(at);) {
 
 			const size_t x0 = at * T;
 

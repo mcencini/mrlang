@@ -192,7 +192,7 @@ MRLANG_BOTH bool is_wide(const Length& l)
 	return short_one(l.outer) && short_one(l.second);
 }
 
-MRLANG_DEVICE unsigned reversed(unsigned v, unsigned bits)
+MRLANG_BOTH unsigned reversed(unsigned v, unsigned bits)
 {
 #if defined(__CUDA_ARCH__) && !defined(MRLANG_BIT_BY_BIT)
 	return (0 == bits) ? 0 : (__brev(v) >> (32 - bits));	/* one instruction, the loop some five a bit */
@@ -224,7 +224,7 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 }
 
 /* The part of the odd factor's m that holds the frequencies m q + r. */
-MRLANG_DEVICE unsigned part_of(Length l, unsigned r)
+MRLANG_BOTH unsigned part_of(Length l, unsigned r)
 {
 	const unsigned inner = l.odd / l.outer, at = r / l.outer;
 
@@ -239,7 +239,7 @@ MRLANG_DEVICE unsigned part_of(Length l, unsigned r)
  * memory in ITS order and through the tile (shared memory, where order
  * costs nothing) in this one, so that the threads of a warp read and write
  * neighbours: one 128-byte line a warp, not a scattered element a thread. */
-MRLANG_DEVICE unsigned spot(Length l, unsigned k)
+MRLANG_BOTH unsigned spot(Length l, unsigned k)
 {
 #if defined(MRLANG_LINES_DX) || defined(MRLANG_LINES_LIBRARY)
 	return k;

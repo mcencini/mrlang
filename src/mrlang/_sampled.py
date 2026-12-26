@@ -16,7 +16,7 @@ from collections.abc import Sequence
 import torch
 
 from ._autograd import constant, live, recorded
-from ._linop import _DERIVED, Diagonal, LinearOperator, Mix, _once, as_given, bare
+from ._linop import _DERIVED, Diagonal, LinearOperator, Mix, _once, _tensor_type, as_given, bare
 
 
 def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
@@ -100,6 +100,24 @@ def _launch(lib, x, out, place, w, B, reached, start, entries, **sizes) -> None:
         last = (ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),)
     if getattr(lib, f"mrlang_{kind}_sampled")(ctypes.byref(problem), *last):
         raise RuntimeError("the card refused the gather or scatter of the samples")
+
+
+class Lines(LinearOperator):
+    """Whole readouts of k-space ``(coils, partitions, y, x)`` as ``(coils, lines, x)``,
+    line ``l`` the row ``at[l]`` of ``partitions * y`` times ``weights[l]``; -1 is
+    padding.  For a kernel of maps, transforms along the two outer axes and this
+    (``mri.lines``, runtime/cuda/lines/lined.cuh); a transform along the readout is
+    taken on the lines."""
+
+    def __init__(self, at: torch.Tensor, weights: torch.Tensor, ishape) -> None:
+        self.at, self.weights = at.to(torch.int32), weights.to(torch.complex64)
+        self.ishape = tuple(ishape)
+        self.oshape = (*self.ishape[:-3], at.numel(), self.ishape[-1])
+
+    def _emit(self, e) -> str:
+        i, w = _tensor_type(1, torch.int32), _tensor_type(1, torch.complex64)
+        given = f"{e.weight(self.at, i)}, {e.weight(self.weights, w)}"
+        return e.emit(f"mri.lines {given} : {i}, {w} as {self.type}")
 
 
 class Sampled(LinearOperator):
