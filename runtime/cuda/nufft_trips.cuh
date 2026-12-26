@@ -181,8 +181,10 @@ inline void trip(const Fine &a, cplx *grid, int device, cudaStream_t s, const un
   cudaFuncSetAttribute(k_trip<V, T, Z, FORWARD>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                        (int)shared);
 #endif
-  // The rows of the forward skip most of their writes, and gain nothing from 512.
-  const int threads = FORWARD && !Z && touched ? kFewerThreads : kTripThreads;
+  // Short rows of the forward that leave most of their writes out gain nothing from 512
+  // (A40: 24 rows of 240 0.36 ms for 0.43, 36 of 320 1.37 for 0.98).
+  const bool few = FORWARD && !Z && touched && a.fine[0] * V < 8192;
+  const int threads = few ? kFewerThreads : kTripThreads;
   const unsigned wide = Z == FORWARD ? a.modes[2 - axis] : a.fine[2 - axis];
   const dim3 blocks((wide + T - 1) / T, a.fine[1] / V);
   k_trip<V, T, Z, FORWARD> <<<blocks, threads, shared, s>>>(
