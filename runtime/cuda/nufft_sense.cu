@@ -6,8 +6,8 @@
 //   adjoint   grid = the samples * conj(weights), spread (nufft_points.cuh)
 //             transform, adding conj(maps) * scale / kernel to the image
 //
-// so a coil takes two launches of kernels and no array but the grid and what
-// cuFFT works in: no stack of coil images, no weighted samples, no pass over
+// so a coil takes no array but the grid, and what cuFFT works in where the transform
+// is cuFFT's and not ours (nufft_lines.cuh): no stack of coil images, no weighted samples, no pass over
 // the image or the samples beside the two.
 //
 // The sorting of the samples, the kernel and its transform are cuFINUFFT's
@@ -36,12 +36,13 @@
 #include "cufft_link.h"
 #include "nufft_call.h"
 #include "nufft_fine.cuh"
+#include "nufft_lines.cuh"
 #include "nufft_points.cuh"
 
 // nufft_callbacks.cu as LTO-IR (tools/build_nufft.py).
 #include MRLANG_FINE_IMAGE
 
-int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES] = {0, 1, 0, 0, 0, 0};
+int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES] = {0, 1, 0, 0, 0, 0, 1};
 double mrlang_nufft_stages[3] = {0., 0., 0.};
 
 namespace {
@@ -260,8 +261,8 @@ struct mrlang_sense {
     int batch;             // transforms at once
     bool ours;             // the samples' side in our kernels
     size_t kept;           // samples in between, for cuFINUFFT's
-    Transform *transform;
-    bool linked;           // the image's side inside it
+    Transform *transform;  // cuFFT's; null where the passes of nufft_lines.cuh run
+    bool linked;           // the image's side inside the transform
   };
 
   static Way way(const Plan &p, const MrlangTransform &how) {
@@ -280,6 +281,12 @@ struct mrlang_sense {
                          p.dim > 2 ? (int)p.nf123[2] : 1};
     const int device = p.opts.gpu_device_id;
     w.transform = nullptr;
+    const int64_t modes[3] = {p.mstu[0], p.dim > 1 ? p.mstu[1] : 1, p.dim > 2 ? p.mstu[2] : 1};
+    w.linked = mrlang_nufft_tuned[MRLANG_NUFFT_LINES] &&
+               mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS] &&
+               mrlang_fine::by_lines(p.dim, fine, modes, device);
+    if (w.linked)
+      return w;
     if (apart && mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS])
       w.transform = transform(device, how.adjoint ? STORES : LOADS, p.dim, fine, w.batch);
     w.linked = w.transform != nullptr;
@@ -290,11 +297,26 @@ struct mrlang_sense {
     return w;
   }
 
+  // A batch, with the image's side inside it if `w.linked`.
+  static void transformed(const Way &w, const Fine &a, cx *grid, void *area, bool adjoint,
+                          int device, cudaStream_t s) {
+    if (w.transform)
+      return run(*w.transform, grid, area, adjoint ? +1 : -1, s);
+    for (unsigned t = 0; t < a.items; ++t) {
+      Fine one = a;
+      one.image = a.image + (a.one ? 0 : (size_t)t * a.voxels);
+      one.maps = a.maps ? a.maps + (size_t)t * a.voxels : nullptr;
+      one.add = a.add || (a.one && t > 0);
+      mrlang_fine::lines(one, grid + (size_t)t * a.grid, !adjoint, device, s);
+    }
+  }
+
   static size_t room(const Plan &p, const MrlangTransform &how) {
     std::lock_guard<std::mutex> guard(transforms_lock);
     DeviceSwitcher switcher(p.opts.gpu_device_id);
     const Way w = way(p, how);
-    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept + w.transform->work;
+    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept +
+           (w.transform ? w.transform->work : 0);
   }
 
   static void trim(Plan &p) {
@@ -352,14 +374,14 @@ struct mrlang_sense {
       a.maps = how.maps ? static_cast<const cx *>(how.maps) + first * voxels : nullptr;
       a.add = how.add || (a.one && how.adjoint && first > 0);
       stage(-1);
-      if (w.linked)
+      if (w.linked && w.transform)
         put<<<1, 1, 0, s>>>(w.transform->info, a);
 
       if (!how.adjoint) {
         if (!w.linked)
           load_pass<<<blocks(p.nf * (int64_t)items), 256, 0, s>>>(a, grid);
         stage(0);
-        run(*w.transform, grid, area, -1, s);
+        transformed(w, a, grid, area, false, p.opts.gpu_device_id, s);
         stage(1);
         if (w.ours) {
           mrlang_points::gather(at, weights, grid, c, how.add, items, s);
@@ -383,7 +405,7 @@ struct mrlang_sense {
         p.spreadSorted(w.kept ? between : c, grid, items);
       }
       stage(2);
-      run(*w.transform, grid, area, +1, s);
+      transformed(w, a, grid, area, true, p.opts.gpu_device_id, s);
       stage(1);
       if (!w.linked)
         store_pass<<<blocks(voxels), 256, 0, s>>>(a, grid);
