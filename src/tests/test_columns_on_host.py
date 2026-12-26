@@ -205,7 +205,8 @@ def _matrix(shape, rank, real, seed=5):
     "storage", [None, torch.bfloat16, "kernels"], ids=["full", "pairs", "kernels"]
 )
 @pytest.mark.parametrize("shape", SHAPES[:2])
-def test_with_a_basis(shape, storage, real, tmp_path):
+@pytest.mark.parametrize("way", WAYS)
+def test_with_a_basis(shape, storage, real, way, tmp_path):
     rank, maps = 3, cplx(3, 1, *shape)
     w = _matrix(shape, rank, real)
     if storage == "kernels":
@@ -216,7 +217,9 @@ def test_with_a_basis(shape, storage, real, tmp_path):
         C = mr.Coils(maps, (rank, *shape), storage=storage)
     F = FFT(C.oshape, axes=(2, 3), centred=False)
     A = C.H @ F.H @ _layout._LineMix(w[..., None], C.oshape) @ F @ C
-    made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    if way != "processor" and storage is None and type(C) is Made:
+        pytest.skip("a card makes the maps of a coil beside its kernels")
+    made = _host_line_kernel(A, tmp_path, *WAYS[way])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
@@ -235,6 +238,10 @@ def test_with_a_basis(shape, storage, real, tmp_path):
     want = (maps.conj() * torch.fft.ifft2(k, dim=(2, 3))).sum(0)
 
     y = torch.full(x.shape, 7 + 0j)
+    if way != "processor" and shape[0] % 2:  # a length that a card leaves alone
+        assert fn(*_memref(x), *given, *_memref(y)) == 1
+        assert torch.equal(y, torch.full(x.shape, 7 + 0j))
+        return
     assert fn(*_memref(x), *given, *_memref(y)) == 0
     assert _rel(y, want) < 1e-6
     there, tune = cplx(rank, *shape, seed=6), fn.library.mrlang_lines_tune
@@ -245,6 +252,9 @@ def test_with_a_basis(shape, storage, real, tmp_path):
     finally:
         assert tune(KEEP, 0) == 1
     assert _rel(y, there + want) < 1e-6
+    if way != "processor":  # the next coil still reads the image
+        assert fn(*_memref(x), *given, *_memref(x)) == 1
+        return
     assert fn(*_memref(x), *given, *_memref(x)) == 0
     assert _rel(x, want) < 1e-6
 
@@ -300,3 +310,50 @@ def test_what_is_worth_it():
     assert not _cost.columned(8, (40, 64, 64)) and not _cost.columned(1, (64, 64, 64))
     assert _cost.made_inside(8, (16, 216, 248))
     assert not _cost.made_inside(8, (32, 96, 96))
+
+
+def test_only_a_solve_with_a_prior_rounds_the_maps(monkeypatch):
+    """The text of its kernel says so; a product alone, plain conjugate gradients and
+    whoever asks for ``storage=torch.complex64`` get the maps as they are."""
+    maps, w = cplx(3, *SHAPES[0]), lines(SHAPES[0])
+    card, wavelet = torch.device("cuda"), mr.priors.Wavelet((0, 1, 2), 0.1)
+    monkeypatch.setattr(_layout._runtime, "line_kernel", lambda op, device: True)
+    monkeypatch.setattr(_layout._runtime, "lines", lambda: object())
+    monkeypatch.setattr(_layout._runtime, "transforms", lambda n: True)
+    monkeypatch.setattr(_layout._cost, "columned", lambda *_: True)
+
+    def rounds(priors, storage=None, device=card):
+        N = mr.Sense(maps, SHAPES[0], mask=w, storage=storage).N
+        op = _layout.rounded(N, priors, device)
+        assert op is _layout.rounded(N, priors, device)
+        assert (op is not N) == ("{rounded}" in mr._linop.form(op)[0])
+        return op is not N
+
+    assert rounds([wavelet]) and rounds([mr.priors.NonNegative(), wavelet])
+    assert not rounds([]) and not rounds([mr.priors.NonNegative()])
+    assert not rounds([mr.priors.Wavelet((0, 1, 2), 0.0)])
+    assert not rounds([wavelet], torch.complex64)
+    assert not rounds([wavelet], torch.bfloat16)
+    assert not rounds([wavelet], device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="real weights"):
+        mr.Diagonal(w, storage=torch.complex64)
+
+
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+def test_a_solve_that_records_a_gradient_keeps_the_maps(solver, monkeypatch):
+    maps, w = cplx(3, *SHAPES[0]), lines(SHAPES[0])
+    N, b = mr.Sense(maps, SHAPES[0], mask=w).N, cplx(*SHAPES[0], seed=1)
+    asked = []
+    monkeypatch.setattr(_layout, "rounded", lambda N, *_: asked.append(1) or N)
+    monkeypatch.setattr(_layout, "plan", lambda *_: None)
+    monkeypatch.setattr(mr._places, "plan", lambda *_: None)
+    prior = mr.priors.Wavelet((0, 1, 2), 0.1)
+    solve = getattr(mr, solver)
+    x = solve(N, b.clone().requires_grad_(), prior, iters=2)
+    x.abs().sum().backward()
+    assert not asked
+    solve(N, b, prior, iters=2)
+    assert asked
+    asked.clear()
+    mr.cg(N, b, iters=2)
+    assert not asked

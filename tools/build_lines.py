@@ -27,6 +27,7 @@ import argparse
 import concurrent.futures
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,11 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     thread took 1.23 s and 1474 MiB); and the regular patterns (fold.cuh)."""
     units = []
     for unit in emitted(work):
-        corner = "{corner}" in unit.with_suffix(".mlir").read_text()
+        form = unit.with_suffix(".mlir").read_text()
+        if "{rounded}" in form:  # processors round nothing
+            unit.unlink()
+            continue
+        corner = "{corner}" in form
         text = unit.read_text()
         fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns", "made"))
         if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
@@ -251,6 +256,19 @@ def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) 
     print(f"{dst.name}: {len(units) - 2} kernels, {size:.1f} MiB")
 
 
+def too_new(library: bytes) -> str:
+    """An instruction of Volta and later in kernels written for the oldest cards, which
+    nvcc passes on from ``asm`` without a look: the driver refuses the whole file."""
+    if b".target sm_60" not in library:
+        return ""
+    found = re.search(
+        rb"\b(?:ld|st|atom)\.(?:relaxed|acquire|release|acq_rel)\b[.\w]*"
+        rb"|\bfence\.(?:sc|acq_rel)\b[.\w]*",
+        library,
+    )
+    return found[0].decode() if found else ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build lines_cuda.so.")
     parser.add_argument("out", nargs="?", type=pathlib.Path)
@@ -359,7 +377,9 @@ def main() -> None:
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
-            compiled([nvcc, *flags], unit, obj, given=lines.glob("*.*"))
+            # The passes of short transforms alone take the driver 46 s to compile.
+            ready = build_modules.READY if unit.parent == lines and not args.dx else []
+            compiled([nvcc, *flags, *ready], unit, obj, given=lines.glob("*.*"))
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -374,6 +394,9 @@ def main() -> None:
             [cxx, *map(str, objs), str(cudart), *link, "-o", str(tmp)], check=True
         )
         subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
+        if found := too_new(tmp.read_bytes()):
+            tmp.unlink()
+            sys.exit(f"text for compute_60 holds {found}: every driver refuses it")
         os.replace(tmp, dst)
         _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20

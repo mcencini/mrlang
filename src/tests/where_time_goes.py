@@ -19,6 +19,7 @@ CONVOLUTIONS = re.compile(r"conv|mkldnn|xmma|fprop|bprop|bpropi|wgrad|dgrad", re
 NORMS = re.compile(r"norm|pull_groups|moments", re.I)
 OURS = re.compile(r"_[A-Z]|mrlang")  # autograd functions of ours, around our kernels
 OPERATORS = 14  # as many lines as are worth reading
+SHORT = 20  # microseconds between two kernels that say nothing
 
 
 def kind(name: str, op: str) -> str:
@@ -33,15 +34,18 @@ def kind(name: str, op: str) -> str:
 
 
 class Where:
-    """Synchronizes the card at both ends.  A trace is large: take one step of it."""
+    """Synchronizes the card at both ends.  A trace is large: take one step of it.
 
-    def __init__(self) -> None:
+    ``shapes``: that many lines, each for one operator and one size of its arrays."""
+
+    def __init__(self, shapes: int = 0) -> None:
+        self.shapes = shapes
         self.card = torch.cuda.is_available() and torch.cuda.is_initialized()
 
     def __enter__(self):
         kinds = torch.profiler.ProfilerActivity
         which = [kinds.CPU, kinds.CUDA] if self.card else [kinds.CPU]
-        self.record = torch.profiler.profile(activities=which)
+        self.record = torch.profiler.profile(activities=which, record_shapes=self.shapes > 0)  # fmt: skip # noqa: E501
         if self.card:
             torch.cuda.synchronize()
         self.record.__enter__()
@@ -59,11 +63,12 @@ class Where:
     def _of_processor(self) -> None:
         self.kinds, self.names = collections.Counter(), collections.Counter()
         self.calls = collections.Counter()
-        for e in self.record.key_averages():
+        for e in self.record.key_averages(group_by_input_shape=self.shapes > 0):
             s = e.self_cpu_time_total / 1e6
             self.kinds[kind("", e.key)] += s
-            self.names[e.key] += s
-            self.calls[e.key] += e.count
+            name = e.key + (f" {sizes(e.input_shapes)}" if self.shapes else "")
+            self.names[name] += s
+            self.calls[name] += e.count
         self.kinds["outside of any operator"] = self.took - self.kinds.total()
 
     def _of_card(self) -> None:
@@ -76,12 +81,13 @@ class Where:
 
     def read(self, events: list[dict]) -> None:
         """Sums over the events of a trace of PyTorch's profiler (times in us)."""
-        ops, spans = {}, []
+        ops, spans, given, starts = {}, [], {}, []
         self.kinds, self.names = collections.Counter(), collections.Counter()
         self.calls = collections.Counter()
         for e in events:
             if e.get("cat") == "cpu_op":
                 ops[e["args"].get("External id")] = e["name"]
+                given[e["args"].get("External id")] = e["args"].get("Input Dims")
         for e in events:
             what = e.get("cat")
             if what not in ("kernel", "gpu_memcpy", "gpu_memset"):
@@ -92,8 +98,18 @@ class Where:
             name = re.sub(r"\(.*|<.*", "", name.replace("(anonymous namespace)::", ""))
             self.kinds[kind(name, op) if what == "kernel" else "copies"] += s
             line = f"{op or 'mrlang'}: {name}"
+            if self.shapes:
+                line = f"{line[:70]} {sizes(given.get(e['args'].get('External id')))}"
             self.names[line] += s
             self.calls[line] += 1
+            starts.append((e["ts"], e["ts"] + e["dur"], line))
+        end = None  # what the card had to wait for, longest in sum first
+        self.waits, self.often = collections.Counter(), collections.Counter()
+        for a, b, line in sorted(starts):
+            if end is not None and a - end > SHORT:
+                self.waits[line] += (a - end) / 1e6
+                self.often[line] += 1
+            end = b if end is None else max(end, b)
         # Copies run beside kernels, and kernels of two streams side by side.
         busy = covered((a, b) for a, b, runs in spans if runs) / 1e6
         either = covered((a, b) for a, b, _ in spans) / 1e6
@@ -105,9 +121,21 @@ class Where:
         for name, s in self.kinds.most_common():
             lines.append(f"| {name} | {s:.2f} | {100 * s / self.took:.0f} % |")
         lines += ["| the longest | times | s |", "|---|---|---|"]
-        for name, s in self.names.most_common(OPERATORS):
-            lines.append(f"| {name[:90]} | {self.calls[name]} | {s:.2f} |")
+        for name, s in self.names.most_common(self.shapes or OPERATORS):
+            lines.append(f"| {name[:150]} | {self.calls[name]} | {s:.2f} |")
+        waits = getattr(self, "waits", None)
+        if waits:
+            lines += [f"| idle for more than {SHORT} us before | times | s |", "|---|---|---|"]  # fmt: skip # noqa: E501
+            for name, s in waits.most_common(self.shapes // 2 or OPERATORS):
+                lines.append(f"| {name[:150]} | {self.often[name]} | {s:.3f} |")
         return "\n".join(lines)
+
+
+def sizes(shapes) -> str:
+    """The arrays among an operator's arguments, as 16x32x8x8x8."""
+    return ", ".join(
+        "x".join(map(str, s)) for s in shapes or () if s and not isinstance(s[0], list)
+    )
 
 
 def covered(spans) -> float:

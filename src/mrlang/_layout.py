@@ -18,7 +18,9 @@ readout after the other for the same reason.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
@@ -78,7 +80,43 @@ class Order:
     @staticmethod
     def _turn(x: torch.Tensor, order: Sequence[int]) -> torch.Tensor:
         lead = x.dim() - len(order)
-        return x.permute(*range(lead), *(lead + a for a in order)).contiguous()
+        return contiguous(x.permute(*range(lead), *(lead + a for a in order)))
+
+
+def contiguous(x: torch.Tensor) -> torch.Tensor:
+    """``x.contiguous()``.  Where another axis becomes the fastest one on a card, by
+    squares through shared memory (runtime/cuda/lines/turned.cuh): two to five times
+    faster than PyTorch, which reads entry by entry across memory."""
+    if x.is_cuda and not x.is_contiguous() and not x.requires_grad:
+        lib = _runtime.solver_library("cuda")
+        with torch.cuda.device(x.device):
+            stream = torch.cuda.current_stream(x.device).cuda_stream
+            out = None if lib is None else by_squares(lib.mrlang_cuda_turned, x, stream)
+        if out is not None:
+            return out
+    return x.contiguous()
+
+
+def by_squares(turned: Callable, x: torch.Tensor, stream) -> torch.Tensor | None:
+    """``x`` in one piece by a card's function, or None where it is not for this."""
+    axes = [a for a in range(x.dim()) if x.shape[a] > 1]
+    size = one = x.element_size()
+    if axes and x.shape[axes[-1]] == 2 and x.stride(axes[-1]) == 1 and size < 8:
+        axes, size = axes[:-1], 2 * size  # both parts of a number
+    if not axes or len(axes) > 4 or size not in (4, 8):
+        return None
+    out, table = (
+        torch.empty(x.shape, dtype=x.dtype, device=x.device),
+        ctypes.c_int64 * 4,
+    )
+    none = 4 - len(axes)
+    there, here = (
+        table(*([0] * none), *(t.stride(a) * one // size for a in axes))
+        for t in (x, out)
+    )
+    shape = table(*([1] * none), *(x.shape[a] for a in axes))
+    given = x.data_ptr(), there, out.data_ptr(), here, shape, size, stream
+    return out if turned(*given) == 0 else None
 
 
 def moved(prior, order: Sequence[int]):
@@ -113,8 +151,12 @@ def plan(
     everything where it is.  With ``trips`` nothing in the loop asks for a whole
     image, so that products of one place can follow one another."""
     device = b.device if device is None else torch.device(device)
-    if device.type != "cpu" or b.device.type != "cpu" or b.dtype != torch.complex64:
-        return None  # a card's kernels take flat images one launch each: not yet
+    if device != b.device or b.dtype != torch.complex64:
+        return None
+    if device.type == "cuda":
+        return _on_card(normal, priors, b, applications)
+    if device.type != "cpu":
+        return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
     inner, real = _constrained(normal)
@@ -156,6 +198,43 @@ def plan(
     if real is not None:
         made = real_around(made, device)
     return Order(order, made), priors
+
+
+def _on_card(normal, priors, b: torch.Tensor, applications: int):
+    """``plan`` on a card: its kernel keeps a plane in the card's cache where the
+    planes lie one behind the other (runtime/cuda/lines/plane.cuh).  In the caller's
+    order every product turns the maps, a few places at a time (columns.cuh); a copy
+    of them in this order, made once, is taken where it is a small part of
+    the memory that may go for speed alone (``_cost.copied_on_card``)."""
+    if os.environ.get("MRLANG_TURNED") == "0":
+        return None  # 0: never, for comparisons
+    if not isinstance(normal, LinearOperator):
+        return None
+    if normal.ishape != tuple(b.shape):
+        return None
+    found = _flat(normal)
+    if found is None or found.lead or found.kernels is not None or found.order[0] == 0:
+        return None
+    if found.corner is not None or found.maps.device != b.device:
+        return None
+    if not all(_runtime.transforms(n) for n in found.image[1:]):
+        return None
+    priors = [moved(p, found.order) for p in priors]
+    if any(p is None for p in priors):
+        return None
+    for p in priors:
+        G = p.transform(found.image)
+        if G is not None and type(G) not in (Gradient, Strained):
+            return None
+    copy = found.maps.numel() * found.maps.element_size()
+    spare = _stream.spare(b.device)
+    if not _cost.copied_on_card(applications, copy, b.numel(), spare):
+        return None
+    made = found.normal()
+    if not _runtime.line_kernel(made, b.device):
+        return None
+    made._whole = True  # what it holds is a few planes
+    return Order(found.order, made), priors
 
 
 def _constrained(normal: LinearOperator):
@@ -249,15 +328,16 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along the readout, without its
     transform there (runtime/cuda/lines/columns.cuh): a processor's kernel then
     takes a few places of the readout through all coils, and no coil's image is an
-    array; a card's holds one coil's volume.  With a temporal basis on a processor
-    alone.  None where it is not one, or that kernel is missing.  Maps kept as
-    k-space kernels are made in the kernel, a piece at a time.  Whole transforms are
+    array; a card's holds one coil's volume, of every coefficient of a temporal
+    basis.  None where it is not one, or that kernel is missing.  Maps kept as
+    k-space kernels are made in a processor's kernel, a piece at a time; on a card
+    they are made for the coils of a slab, beside it.  Whole transforms are
     a circulant whether they are centred or not: the weights move, no sign."""
     card = device.type == "cuda"
     if (_runtime.lines() if card else _runtime.cpu_lines()) is None:
         return None
     found = _flat(normal)
-    if found is None or found.lead > 1 or (card and found.kernels is not None):
+    if found is None or found.lead > 1:
         return None
     lead = found.lead
     if found.order[0] != lead + 2 or found.corner is not None:
@@ -265,7 +345,9 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     C, w = normal._factors()[-1], found.between
     if not _cost.columned(C.oshape[0], C.ishape):
         return None
-    if card and (lead or not all(_runtime.transforms(n) for n in C.ishape[:2])):
+    if card and not all(_runtime.transforms(n) for n in C.ishape[lead : lead + 2]):
+        return None
+    if card and lead and C.ishape[0] > 8:  # MRLANG_COLUMNS_MOST
         return None
     w = torch.fft.ifftshift(w, dim=(-2, -1)) if found.centred else w
     w = w[..., None].contiguous()
@@ -275,7 +357,8 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
     else:
         K = _Lines(w, C.oshape)
     scale = None
-    if found.kernels is not None:
+    beside = card and found.kernels is not None
+    if found.kernels is not None and not card:
         C, scale = _coils.Made(C), C.scale
     made = C.H @ F.H @ K @ F @ C
     if scale is not None:
@@ -283,8 +366,55 @@ def columns(normal: LinearOperator, device) -> LinearOperator | None:
         made = S @ made @ S
     if not _runtime.line_kernel(made, device):
         return None
-    made._in_lines = made._whole = True  # no coil's volume, so nothing for slabs
+    made._in_lines, made._whole = True, not beside  # no coil's volume: no slabs
     return made
+
+
+def rounded(normal, priors, device):
+    """``normal`` for a solve with ``priors``: on a card, the product that ``columns``
+    makes of it may round the coil maps to 32 bits a number for the few places at
+    hand, where turning them is most of its time (runtime/cuda/lines/columns.cuh).
+
+    Only where a prior settles what the samples leave open.  Against exact maps, on
+    a processor (48^3, 8 coils, 40 % of the lines), FISTA with wavelets and ADMM with
+    total variation end 3e-4 and 6e-4 apart after 40 steps and after 100; plain
+    conjugate gradients drift, 8e-4 after 5 steps, 4e-3 after 20, 1e-2 after 40.
+    A solver that records a gradient does not ask: ADMM's was 7 % off on an A40."""
+    from . import priors as P  # made on top of the solvers
+
+    device = torch.device(device)
+    if device.type != "cuda" or not isinstance(normal, LinearOperator):
+        return normal
+    if not any(_settles(p, P) for p in priors):
+        return normal
+    key = "rounded", device
+    if key not in normal._kept:
+        normal._kept[key] = _with_rounded_maps(
+            _lattice.stand_in(normal, device), device
+        )
+    return normal._kept[key] or normal
+
+
+def _settles(prior, P) -> bool:
+    weight = getattr(prior, "weight", 1.0)
+    return type(prior) is not P.NonNegative and not (
+        isinstance(weight, int | float) and weight == 0
+    )
+
+
+def _with_rounded_maps(made, device) -> LinearOperator | None:
+    factors = made._factors()
+    if len(factors) != 5 or type(factors[2]) is not _Lines:
+        return None
+    C = factors[-1]
+    if type(C) is not Coils or C.pairs or C._asked or not C.weights.is_complex():
+        return None
+    C, F = C.rounded(), factors[-2]
+    new = C.H @ F.H @ factors[2] @ F @ C
+    if not _runtime.line_kernel(new, device):
+        return None
+    new._in_lines = new._whole = True  # as ``made``
+    return new
 
 
 def outermost(normal: LinearOperator, device) -> LinearOperator | None:
@@ -378,6 +508,8 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
         return None
     inner = [_plain(f)[0] for f in factors[1:-1]]
     if any(getattr(f, "_live", None) is not None for f in (C, *inner)):
+        return None
+    if any(type(f) in (_Lines, _LineMix) for f in inner):  # a slab of `columns`
         return None
     if any(
         getattr(f, "pairs", 0) or getattr(f, "places", None) is not None for f in inner
@@ -490,7 +622,7 @@ class Flat:
         maps = self.maps
         if phase is not None:
             maps = _times(maps, self._turned(phase), self.pairs)
-        made = self.around(maps if scattered else maps.contiguous(), self.between)
+        made = self.around(maps if scattered else contiguous(maps), self.between)
         made._in_lines = True  # only these kernels join the solver's passes
         return made
 

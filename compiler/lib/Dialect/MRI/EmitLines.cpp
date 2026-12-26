@@ -853,7 +853,7 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
        << "\t\t\tok = ok && pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
   }
   images(false);
-  os << "\t}\n\n\treturn ok ? 0 : 4;\n}\n";
+  os << "\t}\n\n\treturn ran(ok);\n}\n";
   return true;
 }
 
@@ -1024,7 +1024,8 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   os << ";\n\tf.adds = keeps();\n\n";
   emitAble(os, true, true);
   if (made.empty()) {
-    os << "\treturn columned(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
+    const bool rounded = cast<MultiplyOp>(factors[0].op).getRounded();
+    os << "\treturn columned" << (rounded ? "<true>" : "") << "(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
     start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
     os << ", (size_t)t" << maps.arg << "_0 });\n}\n";
     return true;
@@ -1353,7 +1354,7 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
   const std::string turn = std::string("turn_volume<") + (coilsIn ? "true" : "false") + ", " +
                            (coilsOut ? "true" : "false") + ">(r, legs, " + std::to_string(found.legs.size()) + ")";
   if (items)
-    os << "\n\tif (0 != " << turn << ")\n\t\treturn 4;\n\t}\n\n\treturn 0;\n}\n";
+    os << "\n\tif (0 != " << turn << ")\n\t\treturn 4;\n\t}\n\n\treturn ran(true);\n}\n";
   else
     os << "\n\treturn " << turn << ";\n}\n";
   return true;
@@ -1800,18 +1801,36 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\t(void)line;\n\t\t(void)row;\n\t\t(void)col;\n";
     };
     const char *sizesNow = "r.n";
+    // A complex weight that the first pass multiplies by and the last by its
+    // conjugate, the coil maps, may wait in between in shared memory
+    // (plane.cuh).
+    const bool cached = d == 2 && !model && !spread;
+    int keep = -1;
+    if (cached)
+      for (const Pointwise &p : R)
+        if (keep < 0 && p.complex && !p.partial &&
+            llvm::any_of(L, [&](const Pointwise &q) {
+              return q.arg == p.arg && q.conj != p.conj && !q.partial;
+            }))
+          keep = static_cast<int>(p.arg);
+    const char *kept = nullptr; // where it is, where it waits
     auto apply1 = [&](const Pointwise &p) {
       std::string at = "g";
       if (p.partial) {
         at = "0";
         for (unsigned i = 0; i < d; ++i)
           if (p.along[i] >= 0)
-            at = "(" + at + ") * " + sizesNow + "[" + std::to_string(i) + "] + c" +
-                 std::to_string(i);
+            at = "(" + at + ") * " + sizesNow + "[" + std::to_string(i) +
+                 "] + c" + std::to_string(i);
       }
-      std::string w = (p.pairs ? "pair_of(r.w" : "r.w") + std::to_string(p.arg) + (p.pairs ? ", " + at + ")" : "[" + at + "]");
+      std::string w = (p.pairs ? "pair_of(r.w" : "r.w") +
+                      std::to_string(p.arg) +
+                      (p.pairs ? ", " + at + ")" : "[" + at + "]");
+      if (kept && static_cast<int>(p.arg) == keep)
+        w = kept;
       if (p.complex)
-        os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
+        os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w
+           << ");\n";
       else
         os << "\t\tv = cscale(v, widen(" << w << "));\n";
     };
@@ -1928,7 +1947,25 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       each(R, apply1);
       os << "\t\treturn v;\n\t}\n";
     }
-    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
+    if (keep >= 0) {
+      const Pointwise &map = *llvm::find_if(R, [&](const Pointwise &p) {
+        return static_cast<int>(p.arg) == keep;
+      });
+      const std::string w = "r.w" + std::to_string(keep);
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tMRLANG_DEVICE cplx load_kept(size_t g, unsigned line, unsigned "
+            "row, unsigned col, cplx* slot) const\n"
+         << "\t{\n\t\tconst cplx map = "
+         << (map.pairs ? "pair_of(" + w + ", g)" : w + "[g]") << ";\n"
+         << "\t\tcplx v = " << read << ";\n\n\t\t*slot = map;\n";
+      handed();
+      kept = "map";
+      each(R, apply1);
+      os << "\t\treturn v;\n\t}\n#endif\n";
+      kept = nullptr;
+    }
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; "
+          "}\n};\n\n";
 
     if (!rows) {
       os << "struct Mid {\n\tRun r;\n"
@@ -2104,18 +2141,29 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     }
-    // The same in two steps, for a sum that stays in shared memory until the last
-    // coil (plane.cuh).
-    const bool cached = d == 2 && !model && !spread;
+    // The same in two steps, for a sum that stays in shared memory until the
+    // last coil (plane.cuh).
     if (cached) {
       os << "#ifdef MRLANG_LINES_MANY\n"
-         << "\tMRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+         << "\tMRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, "
+            "unsigned row, unsigned col) const\n\t{\n";
       handed();
       each(L, apply1);
-      os << "\t\treturn cscale(v, r.scale);\n\t}\n"
-         << "\tMRLANG_DEVICE double whole(size_t g, cplx v) const\n\t{\n"
+      os << "\t\treturn cscale(v, r.scale);\n\t}\n";
+      if (keep >= 0) {
+        os << "\tMRLANG_DEVICE cplx part_kept(size_t g, cplx v, unsigned line, "
+              "unsigned row, unsigned col, const cplx* slot) const\n"
+           << "\t{\n";
+        handed();
+        kept = "*slot";
+        each(L, apply1);
+        os << "\t\treturn cscale(v, r.scale);\n\t}\n";
+        kept = nullptr;
+      }
+      os << "\tMRLANG_DEVICE double whole(size_t g, cplx v) const\n\t{\n"
          << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
-         << "\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : 0.;\n\n"
+         << "\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : "
+            "0.;\n\n"
          << "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n#endif\n";
     }
     os << "};\n\n";
@@ -2125,12 +2173,16 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       const std::string block = at >= 0  ? "r.kept"
                                 : inside ? "r.entry"
                                          : "(size_t)r.P[0] * r.P[1] * r.P[2]";
-      os << "#ifdef MRLANG_LINES_CALLBACKS\nstruct Calls {\n\n\ttypedef Run R;\n"
+      os << "#ifdef MRLANG_LINES_CALLBACKS\nstruct Calls {\n\n\ttypedef Run "
+            "R;\n"
          << "\tstatic constexpr bool rows = " << (rows ? "true" : "false")
-         << ", kept = " << (at >= 0 ? "true" : "false") << ", centred = "
-         << (centred ? "true" : "false") << ";\n\tstatic constexpr unsigned axes = " << d
-         << ";\n\n\tMRLANG_DEVICE static Run at(const Run& a, const Run& b, size_t k)\n\t{\n"
-         << "\t\tRun r = a;\n\t\tmoved(r.src, a.src, b.src, k);\n\t\tmoved(r.dst, a.dst, b.dst, k);\n";
+         << ", kept = " << (at >= 0 ? "true" : "false")
+         << ", centred = " << (centred ? "true" : "false")
+         << ";\n\tstatic constexpr unsigned axes = " << d
+         << ";\n\n\tMRLANG_DEVICE static Run at(const Run& a, const Run& b, "
+            "size_t k)\n\t{\n"
+         << "\t\tRun r = a;\n\t\tmoved(r.src, a.src, b.src, "
+            "k);\n\t\tmoved(r.dst, a.dst, b.dst, k);\n";
       for (unsigned arg : seen)
         os << "\t\tmoved(r.w" << arg << ", a.w" << arg << ", b.w" << arg << ", k);\n";
       os << "\t\treturn r;\n\t}\n\n"
@@ -2262,17 +2314,17 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\tMRLANG_DEVICE static Out out(const Run& r) { return Out{ r, nullptr }; }\n"
            << "\tstatic constexpr bool rows = " << (rows ? "true" : "false") << ";\n";
       os << "};\n\n"
-         << "struct Ins {\n\tMany m;\n\tMRLANG_DEVICE In item(size_t i) const { const Run q = m.at(i); return In{ q, q.buf[0] }; }\n};\n\n"
-         << "struct Outs {\n\tMany m;\n\tMRLANG_DEVICE Out item(size_t i) const { const Run q = m.at(i); return Out{ q, q.buf[0] }; }\n};\n\n"
+         << "struct Ins {\n\tMany m;\n\tMRLANG_DEVICE In item(size_t i, bool = true) const { const Run q = m.at(i); return In{ q, q.buf[0] }; }\n};\n\n"
+         << "/* `ends`: the last that adds to its image. */\nstruct Outs {\n\tMany m;\n\tMRLANG_DEVICE Out item(size_t i, bool ends) const\n\t{\n\t\tRun q = m.at(i);\n\n\t\tif (!ends)\n\t\t\tq.last.p = nullptr;\n\n\t\treturn Out{ q, q.buf[0] };\n\t}\n};\n\n"
          << "struct Mids {\n\tMany m;\n\tMRLANG_DEVICE Mid item(size_t i) const { const Run r = m.at(i * m.count); return Mid{ r"
          << matrix
          << " }; }\n};\n\n"
-         << "bool ins(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
+         << "bool ins(const Many& m, cudaStream_t s, size_t coils)\n{\n\tconst Run& r = m.a;\n"
          << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", (unsigned)r.n[0], r.P[0] };\n"
-         << "\treturn pass_many(g, r.len[0], Ins{ m }, s, n * m.count, true);\n}\n\n"
-         << "bool outs(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
+         << "\treturn pass_many(g, r.len[0], Ins{ m }, s, Images{ m.count, m.items, (unsigned)coils });\n}\n\n"
+         << "bool outs(const Many& m, cudaStream_t s, size_t coils)\n{\n\tconst Run& r = m.a;\n"
          << "\tGeom g = { " << nx << ", " << nx << ", " << nx << ", " << nx << ", " << nx << ", r.P[0], (unsigned)r.n[0] };\n"
-         << "\treturn pass_many(g, r.len[0], Outs{ m }, s, n * m.count, false);\n}\n\n"
+         << "\treturn pass_added(g, r.len[0], Outs{ m }, s, Images{ m.count, m.items, (unsigned)coils });\n}\n\n"
          << "bool mids(const Many& m, cudaStream_t s, size_t n)\n{\n\tconst Run& r = m.a;\n"
          << "\tOuter outer = { { r.len[0], r.len[1] }, 1, " << (centred ? 1 : 0) << ", 0 };\n"
          << "\treturn pass_" << (rows ? "mixed" : "inner") << "_many((size_t)r.P[0], " << nx
@@ -2434,7 +2486,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     }
     if (many)
       os << "#ifdef MRLANG_LINES_MANY\n"
-         << "\tconst size_t G = together(A * count, items), C = together(A * count * G, coils);\n"
+         << "\tconst auto batch = together(A, count, r.n[1], coils, items);\n"
+         << "\tconst size_t C = batch.coils, G = batch.items;\n"
          << "\tconst size_t held = A * count * G * C;\n#else\n\tconst size_t held = A * count;\n#endif\n";
     os << "\tcplx* first = (cplx*)scratch(0, sizeof(cplx) * " << (many ? "held" : "A * count") << ");\n"
        << (d == 3 ? "#ifdef MRLANG_LINES_LIBRARY\n\tcplx* second = first; /* planes go through buffers of their own */\n#else\n" : "")
@@ -2522,20 +2575,18 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << (inside ? " + f * t" + std::to_string(K.arg) + "_1" : std::string()) << ";\n";
       if (inside || pair)
         os << "\t\tq.entry = (size_t)t" << K.arg << (pair ? "_1" : "_0") << ";\n";
-      os << "\t\tq.last = last_of(ends, c + 1 == coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
+      os << "\t\tq.last = last_of(ends, c0 + C >= coils, (size_t)(q.dst - dst));\n\t\treturn q;\n\t};\n\n"
          << "\tbool well = true;\n\n"
          << "\tfor (size_t f0 = 0; well && (f0 < items); f0 += G)\n"
          << "\t\tfor (size_t c0 = 0; well && (c0 < coils); c0 += C) {\n\n"
          << "\t\t\tconst size_t g = (items - f0 < G) ? items - f0 : G, k = (coils - c0 < C) ? coils - c0 : C;\n"
-         << "\t\t\tauto from = [&](size_t c) {\n\n"
-         << "\t\t\t\treturn Many{ image(f0, c0, 0, c, 0), image(f0, c0, 0, c, 1), image(f0, c0, 1, c, 0), "
-            "image(f0, c0, 0, c + 1, 0), (unsigned)count, (unsigned)g };\n\t\t\t};\n\n"
-         << "\t\t\twell = ins(from(0), s, g * k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
-         << "\t\t\twell = well && mids(from(0), s, g * k);\n\n"
+         << "\t\t\tconst Many from{ image(f0, c0, 0, 0, 0), image(f0, c0, 0, 0, 1), image(f0, c0, 1, 0, 0), "
+            "image(f0, c0, 0, 1, 0), (unsigned)count, (unsigned)g };\n\n"
+         << "\t\t\twell = ins(from, s, k);\n\n\t\t\tif (well)\n\t\t\t\tbefore_middle(s);\n\n"
+         << "\t\t\twell = well && mids(from, s, g * k);\n\n"
          << "\t\t\tif (well && (f0 + g == items) && (c0 + k == coils))\n\t\t\t\tafter_middle(s);\n\n"
-         << "\t\t\t/* The coils of an image add up in one place, one after the other. */\n"
-         << "\t\t\tfor (size_t c = 0; well && (c < k); c++)\n\t\t\t\twell = outs(from(c), s, g);\n\t\t}\n\n"
-         << "\tif (well && (nullptr != ends))\n\t\tends->done = 1;\n\n\treturn well ? 0 : 4;\n#else\n\n";
+         << "\t\t\twell = well && outs(from, s, k);\n\t\t}\n\n"
+         << "\twell = (0 == ran(well));\n\n\tif (well && (nullptr != ends))\n\t\tends->done = 1;\n\n\treturn well ? 0 : 4;\n#else\n\n";
     }
     if (flats)
       os << "\tbool flat = false; /* a thread has the plane to itself */\n\n\t(void)flat;\n\n";
@@ -2690,7 +2741,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
            << "\tstd::vector<cplx> images(2 * V * count);\n\n"
            << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
            << "\t\tok = seen(dst, first, second, images.data(), f, 0, coils);\n\n"
-           << "\treturn ok ? 0 : 4;\n";
+           << "\treturn ran(ok);\n";
       else if (coils || !apart) {
         // Into one sum, a coil after the other at every place.  (The segments of
         // one image add several volumes of a coil into the same places.)
@@ -2712,6 +2763,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "\tfor (size_t f = 0; ok && (f < items); f++)\n"
        << "\t\tfor (size_t c = 0; ok && (c < coils); c++)\n"
        << "\t\t\tok = one(r, dst, first, second, f, c);\n\n"
+       << "\tok = (0 == ran(ok));\n\n"
        << (ends ? "\tif (ok && (nullptr != ends))\n\t\tends->done = 1;\n\n" : "")
        << "\treturn ok ? 0 : 4;\n" << (many ? "#endif\n" : "") << (called ? "#endif\n" : "") << "}\n"
        << (called ? "#endif\n" : "");

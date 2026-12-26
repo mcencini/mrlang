@@ -9,6 +9,10 @@
 // be null, and the activation may be left out.  Arrays are (items, channels,
 // voxels), voxels fastest.
 //
+// x may still lack a value per channel, the bias of the convolution before the norm
+// (`offset`): the statistics count it in, and z = (x - (mean - offset)) rstd takes no
+// pass of its own.
+//
 // For the gradient g of a loss by y, with h = g silu'(.), everything follows
 // from two sums per item and channel, S0 = sum h and S1 = sum h z:
 //
@@ -33,17 +37,22 @@ namespace mrlang_networks {
 
 /// The norm of one channel of one item: y = act(a x + d).
 struct Channel {
-  float mean, rstd; // of its group
+  float mean, rstd; // of its group, the mean without what is still to be added to x
   float w, b, s, t; // s is 1 + the scale
   MRLANG_HD float a() const { return rstd * w * s; }
   MRLANG_HD float d() const { return (b - mean * rstd * w) * s + t; }
 };
 
 struct Affine {
-  const float *weight, *bias, *scale, *shift; // or null
+  const float *weight, *bias, *scale, *shift, *offset; // or null
+  MRLANG_HD float before(int64_t c) const { return offset ? offset[c] : 0.f; }
   MRLANG_HD Channel channel(const float *stats, int64_t row, int64_t c, int64_t group) const {
-    return {stats[2 * group],     stats[2 * group + 1],           weight ? weight[c] : 1.f,
-            bias ? bias[c] : 0.f, scale ? 1.f + scale[row] : 1.f, shift ? shift[row] : 0.f};
+    return {stats[2 * group] - before(c),
+            stats[2 * group + 1],
+            weight ? weight[c] : 1.f,
+            bias ? bias[c] : 0.f,
+            scale ? 1.f + scale[row] : 1.f,
+            shift ? shift[row] : 0.f};
   }
 };
 

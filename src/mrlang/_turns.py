@@ -14,7 +14,7 @@ import dataclasses
 
 import torch
 
-from . import _tape
+from . import _stream, _tape
 from ._autograd import live
 from ._linop import LinearOperator
 
@@ -220,4 +220,30 @@ def run(
     return state, done, False
 
 
-__all__ = ["learns", "run"]
+#: Steps in one list at most: the first run takes time to make it.
+_JOINED = 32
+
+
+def joined(block, state, normal, count: int) -> torch.Tensor | None:
+    """The image after ``count`` steps from ``state`` with its gradient, as one list and
+    one node of PyTorch's graph: for small images Python would take longer between the
+    steps than they do.  Large ones are kept step by step, where each may wait in half
+    precision or in host memory.  None where that is not for these."""
+    each = [block(k) for k in range(count)]
+    if count > _JOINED or not isinstance(normal, LinearOperator):
+        return None
+    if _stream.large(state.b) or not all(b._joins and b._spends() for b in each):
+        return None
+    if not all(type(b._tape(state, normal)) is _tape.Native for b in each):
+        return None
+    t = _tape.Joined(normal, state.b, getattr(state, "plans", {}))
+    try:
+        for b in each:
+            made = b.iterate(t, state)
+            state = dataclasses.replace(state, **{"k": state.k + 1, **made})
+        return t.finish(b._ending(t, state))
+    except _tape.Interrupted:
+        return None
+
+
+__all__ = ["joined", "learns", "run"]

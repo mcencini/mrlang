@@ -1240,7 +1240,3 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_rigid(cons
     return error;
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
-
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_rigid_version() {
-  return VERSION;
-}

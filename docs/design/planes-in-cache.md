@@ -137,7 +137,34 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
   volume): the same kernel reading across memory took 31 to 71 ms at 256^3 where the passes of
   `columns.cuh` take 19, though the values of neighbouring planes shared their lines of memory in
   the cache: each piece of 64 bytes lies 2 KiB from the next, and the card's memory is
-  slow at that. Places have to be brought into order first.
+  slow at that. Places have to be brought into order first, and there are two ways:
+  - *A few places at a time in every product* (`columned_ahead`, no more memory): 19.0 to 17.9 ms
+    at 256^3, 10.3 to 7.4 at 192^3, 8 coils. Most of what is left is turning the maps.
+  - *Once for a whole solve* (`_layout.plan`): image, priors and maps in slice order from the
+    first step to the last. FISTA with wavelets at 256^3 18.2 to 13.7 ms an iteration, ADMM with
+    total variation at 192^3 53.5 to 39.0, the same images. The maps are there twice then, 402 to
+    1682 MiB and 298 to 784, so it is done only where the copy is an eighth at most of what is
+    free for speed (`cost.h`, `copied_on_card`).
+
+  - *A few places at a time, the maps in 32 bits* (`_layout.rounded`, no more memory). Turned in
+    every product, maps are 128 of the 160 bytes a voxel that the turning moves (8 coils), so
+    `turned.cuh` packs each number on the way: one exponent of 8 bits, two parts of 12. A40,
+    8 coils, five steps, whole solves, ms and MiB at the peak:
+
+    | | maps as they are | in 32 bits | turned once, a second copy |
+    |---|---|---|---|
+    | product 256^3 | 18.0 | 15.6 | |
+    | product 192^3 | 7.1 | 5.8 | |
+    | FISTA, wavelets, 256^3 | 92.4, 1938 | 81.3, 1939 | 69.1, 3219 |
+    | ADMM, total variation, 192^3 | 257.7, 945 | 223.7, 945 | 185.4, 1432 |
+
+    The product is off by 1.9e-4 (1.4e-3 with maps in bfloat16). The images are 3.1e-4 and 4.2e-4
+    from those with exact maps after 5 steps, 1.2e-4 and 3.9e-4 after 40; their distance to the
+    known image after 40 steps is 0.001903 for 0.001899 and 0.00185 for 0.00180. Two things do not
+    get it. Plain conjugate gradients drift with the steps, as nothing settles what the samples
+    leave open: 1e-2 after 40 (48^3, simulated on a processor). And gradients through a solve were
+    0.6 % (FISTA) and 7 % (ADMM) from the exact ones, so a solve that records one keeps the maps
+    as they are. `storage=torch.complex64` keeps them so everywhere.
 
 Open: maps in shared memory where there is room (by hand 3.9 to 3.4 ms at 192^2). Not run
 on any card but the A40.

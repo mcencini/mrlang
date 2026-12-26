@@ -272,6 +272,13 @@ def test_when_the_maps_are_copied():
     assert _cost.scattered(1, G // 2, 8 * G, True)  # once for all the products
 
 
+def test_a_card_copies_the_maps_where_much_more_is_free():
+    maps, points = 1 << 30, 256**3  # 8 coils: 1 GiB, and two images of 128 MiB
+    assert _cost.copied_on_card(10, maps, points, 10 << 30)
+    assert not _cost.copied_on_card(10, maps, points, 9 << 30)
+    assert not _cost.copied_on_card(2, maps, points, 40 << 30)  # few products
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.parametrize("rank", [0, 3])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
@@ -352,3 +359,73 @@ def test_places_that_lie_in_front_lose_their_transform_alone_too(storage):
     other = (torch.rand(6, 16, 1, generator=g) < 0.4).float()
     B = mr.Sense(maps, mask=other.expand(6, 16, 12))
     assert _layout._flat(B.N, axes=(0,)) is None
+
+
+card = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+
+
+@card
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.float32, torch.bfloat16])
+def test_a_card_turns_arrays_by_squares(dtype):
+    """``_layout.contiguous`` is ``contiguous``, whatever axis comes last."""
+    x = torch.randn(3, 40, 33, 70, device="cuda").to(dtype)
+    pairs = torch.randn(3, 40, 33, 70, 2, device="cuda").to(dtype)
+    for order in [(0, 3, 1, 2), (3, 0, 1, 2), (0, 2, 1, 3), (3, 2, 1, 0)]:
+        for y in (x.permute(order), x.permute(order)[:, 3:30], x[0].permute(2, 0, 1)):
+            assert torch.equal(_layout.contiguous(y), y.contiguous())
+        y = pairs.permute(*order, 4)
+        assert torch.equal(_layout.contiguous(y), y.contiguous())
+
+
+@card
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("prior", ["wavelet", "tv"])
+def test_a_solve_in_slice_order_on_a_card(prior, storage, monkeypatch):
+    """With the maps copied in the order of the planes the iterates are the same."""
+    g = torch.Generator().manual_seed(3)
+    shape = (32, 48, 40)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g)
+    maps = (maps / maps.abs().square().sum(0).sqrt()).cuda()
+    mask = (torch.rand(32, 48, 1, generator=g) < 0.5).float().cuda()
+    A = mr.Sense(maps, mask=mask, storage=storage)
+    b = A.H(A(torch.randn(shape, dtype=torch.complex64, generator=g).cuda()))
+    found = {}
+    for asked in ("0", "1"):
+        monkeypatch.setenv("MRLANG_TURNED", asked)
+        laid = _layout.plan(A.N, [], b, None, 10)
+        assert (laid is not None) == (asked == "1")
+        if prior == "wavelet":
+            P = mr.priors.Wavelet((0, 1, 2), 0.01, randshift=False)
+            found[asked] = mr.fista(A.N, b, P, step=0.9, iters=8)
+        else:
+            P = mr.priors.TotalVariation((0, 1, 2), 0.01)
+            found[asked] = mr.admm(A.N, b, P, rho=0.3, iters=6, cg_iters=4)
+    off = (found["1"] - found["0"]).norm() / found["0"].norm()
+    assert off < 1e-4
+
+
+@pytest.mark.parametrize("kernels", [False, True], ids=["maps", "kernels"])
+def test_a_basis_on_a_card_leaves_out_the_transform_along_the_readout(
+    kernels, monkeypatch
+):
+    if _runtime.lines() is None or not _runtime.transforms(16):
+        pytest.skip("needs lines_cuda.so")
+    monkeypatch.setenv("MRLANG_COLUMNS", "1")
+    g = torch.Generator().manual_seed(1)
+    image = (3, 16, 16, 12)
+    if kernels:
+        given = torch.randn(4, 6, 6, 6, dtype=torch.complex64, generator=g)
+        C = mr.CoilKernels(given, image)
+    else:
+        given = torch.randn(4, 1, *image[1:], dtype=torch.complex64, generator=g)
+        C = mr.Coils(given, image)
+    F = mr.FFT(C.oshape, axes=(2, 3, 4), centred=False)
+    w = torch.randn(6, *image[1:3], 1, generator=g).expand(6, *image[1:])
+    N = C.H @ F.H @ mr.Mix(w, C.oshape, axis=1, packed=True) @ F @ C
+    made = _layout.columns(N, torch.device("cuda"))
+    assert [f.axes for f in made._factors() if isinstance(f, mr.FFT)] == [(2, 3)]
+    # Maps kept as kernels are made for the coils of a slab, beside the kernel.
+    assert made._whole is not kernels
+    x = torch.randn(image, dtype=torch.complex64, generator=g)
+    want = N(x)
+    assert (made(x) - want).norm() < 1e-6 * want.norm()

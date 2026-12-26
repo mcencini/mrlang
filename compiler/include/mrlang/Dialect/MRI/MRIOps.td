@@ -59,8 +59,12 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
     With `pairs`, complex weights are stored in a real type as (re, im) along
     a trailing dimension of size two, which is how complex weights are kept
     in a narrow type that has no complex form of its own.
+
+    With `rounded` a kernel may round complex weights to 32 bits a number
+    where it copies them anyway (runtime/cuda/lines/columns.cuh): 2e-4 of the
+    product, for less memory traffic.
   }];
-  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs);
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;
@@ -307,9 +311,13 @@ def MRI_DecaysOp : MRI_Op<"decays", [Pure]> {
 
     Like `mri.expand` not an operator but the weights of one, for `mri.joint`:
     a kernel that takes them a place at a time never holds them.
+
+    With `slots`, a tissue for each `p`, the rates have an axis of the tissues in
+    front: `rates[slots[p], i..]`.
   }];
   let arguments = (ins AnyRankedTensor:$a, AnyRankedTensor:$b,
-                       AnyRankedTensor:$after, AnyRankedTensor:$rates);
+                       AnyRankedTensor:$after, AnyRankedTensor:$rates,
+                       OptionalAttr<DenseI64ArrayAttr>:$slots);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$a `,` $b `,` $after `,` $rates attr-dict `:` type($a) `,` type($b) `,` type($after) `,` type($rates) `->` type($result)";
 }
@@ -324,6 +332,28 @@ def MRI_SeriesOp : MRI_Op<"series", [Pure]> {
   let arguments = (ins AnyRankedTensor:$jac, AnyRankedTensor:$maps);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$jac `,` $maps attr-dict `:` type($jac) `,` type($maps) `->` type($result)";
+}
+
+def MRI_EchoSignalsOp : MRI_Op<"echo_signals", [Pure]> {
+  let summary = "What is left of a signal at some times: a decay and a phase.";
+  let description = [{
+    `out[t, i..] = exp(-times[t] rates[i..])` with complex rates, as `mri.decays`
+    never held.
+  }];
+  let arguments = (ins AnyRankedTensor:$times, AnyRankedTensor:$rates);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$times `,` $rates attr-dict `:` type($times) `,` type($rates) `->` type($result)";
+}
+
+def MRI_WeighOp : MRI_Op<"weigh", [Pure]> {
+  let summary = "A series times numbers of its images and maps.";
+  let description = [{
+    `out[t, p, i..] = by[t, p, i..] series[t, i..]`, where `by` may be the same at
+    every place, `by[t, p]`.
+  }];
+  let arguments = (ins AnyRankedTensor:$by, AnyRankedTensor:$series);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$by `,` $series attr-dict `:` type($by) `,` type($series) `->` type($result)";
 }
 
 def MRI_AccumulateOp : MRI_Op<"accumulate", [Pure, AllTypesMatch<["input", "given", "result"]>]> {
@@ -911,6 +941,10 @@ def MRI_EchoesKernelOp : MRI_Op<"echoes_kernel", [
         "bufferizesToMemoryRead", "bufferizesToMemoryWrite",
         "getAliasingValues", "bufferize"]>]> {
   let summary = "`C^H E^H E C` for coil maps `C` and `mri.echoes` `E`, in one pass.";
+  let description = [{
+    Images are `(z, y, x)`, samples `(coil, r, k, l, x)`.  Which of the two come in and
+    go out says what is computed: `C^H E^H E C`, `E C` or `C^H E^H`.
+  }];
   let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$maps,
                        AnyRankedTensor:$field, AnyRankedTensor:$runs,
                        AnyRankedTensor:$weights, AnyRankedTensor:$steps,
@@ -925,7 +959,7 @@ def MRI_EchoesKernelOp : MRI_Op<"echoes_kernel", [
 
 def MRI_EchoesKernelBufferOp : MRI_Op<"echoes_kernel_buffer"> {
   let summary = "echoes_kernel after bufferization.";
-  let arguments = (ins Arg<AnyStridedMemRef, "the image", [MemRead]>:$input,
+  let arguments = (ins Arg<AnyStridedMemRef, "image or samples", [MemRead]>:$input,
                        Arg<AnyStridedMemRef, "the coil maps", [MemRead]>:$maps,
                        Arg<AnyStridedMemRef, "Hz", [MemRead]>:$field,
                        Arg<AnyStridedMemRef, "the runs", [MemRead]>:$runs,

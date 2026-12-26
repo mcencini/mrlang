@@ -49,6 +49,26 @@ def ran(op, x, tmp_path, ends=None, processors=2, define=()):
     return y, lib.card_ran_together() - before
 
 
+def test_a_kernel_says_when_the_driver_refuses_it(tmp_path):
+    """Its answer is 4 and the plain kernel runs: not an image of zeros."""
+    op, x = made_of("slices", None)
+    if _host_line_kernel(op, tmp_path) is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    (unit,) = tmp_path.glob("*.cu")
+    lib = card_on_host.lines(tmp_path, unit)
+    name, given = _host_line_kernel(op, tmp_path)
+    args = []
+    for w in map(resolved, given):
+        args += _memref(w) if torch.is_tensor(w) else [ctypes_int(w)]
+    product = getattr(lib, name.__name__)
+    y = torch.ones_like(x)
+    answers = []
+    for refuses in (0, 1, 0):
+        lib.card_refuses(refuses)
+        answers.append(product(*_memref(x), *args, *_memref(y)))
+    assert answers == [0, 4, 0]
+
+
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("kind", ["slices", "frames"])
 def test_zero_filled_slices(kind, storage, tmp_path):
@@ -170,3 +190,32 @@ def test_left_alone_where_blocks_would_wait(tmp_path):
     assert together == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize(
+    "kept, scale",
+    [("rounded", 1), ("rounded", 1e-12), ("rounded", 1e9), ("given", 1), ("half", 1)],
+)
+def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path):
+    """The maps of a few places are packed into 32 bits a number, whatever their
+    size, where the solver allows that (columns.cuh)."""
+    g = torch.Generator().manual_seed(7)
+    shape, coils = (16, 24, 40), 3
+    maps = scale * complexes(coils, *shape, generator=g)
+    maps[:, 3:5] = 0  # outside the object
+    half = torch.bfloat16 if kept == "half" else None
+    C = mr.Coils(maps, shape, storage=half)
+    F = mr.FFT(C.oshape, axes=(1, 2), centred=False)
+    K = _Lines((torch.rand(*shape[:2], 1, generator=g) < 0.4).float(), C.oshape)
+    R = C.rounded() if kept == "rounded" else C
+    op = R.H @ F.H @ K @ F @ R
+    x = complexes(*shape, generator=g)
+    y, together = ran(op, x, tmp_path)
+    assert together > 0
+    want = (C.H @ F.H @ K @ F @ C)(x) / scale**2
+    y /= scale**2
+    off = (y - want).norm() / want.norm()
+    assert 2e-5 < off < 4e-4 if kept == "rounded" else off < 2e-6
+    assert (y[3:5] == 0).all()
+    # Rounded alike there and back: solvers and implicit gradients need that.
+    assert abs(torch.vdot(x.ravel(), y.ravel()).imag) < 1e-6 * x.norm() * y.norm()

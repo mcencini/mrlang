@@ -100,13 +100,16 @@ _CUDA = [
         "--mri-lower-matrix=card=true",
         "--mri-lower-echoes",
         "--mri-reductions-innermost",
+        "--mri-share-reads",
         "--convert-linalg-to-parallel-loops",
+        "--mri-transformed-axis-first",
         "--mri-collapse-parallel-loops",
         "--mri-alloc-on-device",
         "--mri-lower-to-runtime=backend=cuda",
         "--scf-parallel-loop-tiling=parallel-loop-tile-sizes=256 no-min-max-bounds=true",  # noqa: E501
         "--gpu-map-parallel-loops",
         "--convert-parallel-loops-to-gpu",
+        "--mri-sums-in-registers",
         "--gpu-kernel-outlining",
         # 256 is where the runtime starts from: it chooses a block's threads.
         "--mri-blocks-at-launch",

@@ -122,6 +122,11 @@ class Prior:
         and return it."""
         raise NotImplementedError
 
+    def _only_reads(self) -> bool:
+        """Whether ``prox``, called now, leaves ``v`` as it is: then nobody has to copy
+        it who needs it again."""
+        return False
+
     #: The attributes that name axes of the image, for ``moved``; None where
     #: another order of the axes is not the same prior, or is not known to be.
     _named: tuple[str, ...] | None = None
@@ -1251,10 +1256,6 @@ class Ball(Prior):
         tiny = torch.finfo(size.dtype).tiny
         return v * (self.radius / size.clamp(min=tiny)).clamp(max=1.0)
 
-    def together(self, g: torch.Tensor) -> torch.Tensor:
-        """The size of what is projected as one, for every entry (``adam``)."""
-        return self._size(g).expand(g.shape)
-
     def _size(self, x: torch.Tensor) -> torch.Tensor:
         if self.joint_axes:
             return torch.linalg.vector_norm(x, dim=self.joint_axes, keepdim=True)
@@ -1351,6 +1352,13 @@ class ImplicitPrior(Prior):
                 f"the prior's transform takes {self._transform.ishape}, not {tuple(shape)}"  # noqa: E501
             )
         return self._transform
+
+    def _only_reads(self):
+        # What is recorded goes to an array of its own.
+        inner = self.denoiser
+        if not isinstance(inner, Denoiser) or inner._forward_hooks:
+            return False
+        return torch.is_grad_enabled() and any(p.requires_grad for p in inner.net.parameters())  # fmt: skip # noqa: E501
 
     def prox(self, v, step):
         k, sigma = self._k or 0, self.sigma
@@ -1546,6 +1554,9 @@ class SmoothPrior(Prior):
         else:
             value = self.net.energy(self._enter(flat.to(device)), *self._given()).sum()
         return self.weight * self.scale**2 * value
+
+    def _only_reads(self):
+        return True
 
     def prox(self, v, step):
         return proximal(self, v, step)

@@ -98,14 +98,24 @@ MRLANG_HD void bend(float *u, float *v, const float *settings, float energy, flo
   sums[0] += all_beta, sums[1 + O] += all;
 }
 
-/// The derivative of `respond` at `u` times `v`, instead of `u`: what a solve with the
-/// second derivative of the energy asks for, which wants nothing of beta or the scales.
-template <int O> MRLANG_HD void turn_on(float *u, const float *v, const float *settings) {
-  const float beta = settings[0], weak = settings[1];
+/// Whether each of the two parts of the potential is still curved at `u`: a bit a
+/// channel for the first, and 16 further on for the second.  All that `turn_on` needs
+/// of `u`, so a solve can keep it for its next steps.
+template <int O> MRLANG_HD uint32_t curved(const float *u, const float *settings) {
+  uint32_t bits = 0;
   for (int o = 0; o < O; o++) {
     const float t = std::fabs(u[o] * settings[2 + o]);
-    u[o] = v[o] * ((beta * t < 1.f ? beta : 0.f) - (t < 1.f ? weak : 0.f));
+    bits |= (uint32_t)(settings[0] * t < 1.f) << o | (uint32_t)(t < 1.f) << (16 + o);
   }
+  return bits;
+}
+
+/// The derivative of `respond` where it is `curved` so, times `v`, in its place: what a
+/// solve with the second derivative of the energy asks for, which wants nothing of beta
+/// or the scales.
+template <int O> MRLANG_HD void turn_on(float *v, uint32_t bits, const float *settings) {
+  for (int o = 0; o < O; o++)
+    v[o] *= (bits >> o & 1u ? settings[0] : 0.f) - (bits >> (16 + o) & 1u ? settings[1] : 0.f);
 }
 
 /// Where the gradient of each of the 27 weights of a turned filter belongs.

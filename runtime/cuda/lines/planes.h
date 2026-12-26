@@ -16,15 +16,35 @@ namespace mrlang::planes {
 constexpr size_t MOST = size_t(1) << 19;
 
 /// The places of the working memory that a launch of a pass over flat images fills: some
-/// 10 us have to be little beside it, and the more images the oftener the function of the
-/// middle comes from the cache.  A40, with 2^22, 2^23 and 2^24 places, ms: an iteration of CG,
-/// 128 x 256^2, 6 coils, rank 4 58.7, 56.7, 56.3; 20 x 384^2, 8 coils 3.51, 3.37, 3.29.
+/// 10 us have to be little beside it, and the more images the oftener maps, image and function
+/// come from the cache.  A40, with 2^23 and 2^24 places, ms: an iteration of CG, 128 x 256^2,
+/// 6 coils, rank 4 55.8 and 55.4, 256 x 256^2, 8 coils 25.1 and 25.4; 20 x 384^2, 8 coils
+/// 3.39 and 3.29.  2^22 took 2 to 4 % longer than 2^23, with slices ahead of coils.
 constexpr size_t LAUNCH = size_t(1) << 23;
 
-/// How many of `count` images that hold so many places each go together.
-constexpr size_t together(size_t held, size_t count, size_t places = LAUNCH) {
-  const size_t fit = places / held;
-  return fit < 1 ? 1 : fit < count ? fit : count;
+/// The coils and the items (slices or frames) of a launch.
+struct Batch {
+  size_t coils, items;
+};
+
+/// Blocks that a launch of the last pass should have at least, each with a few columns of
+/// one image and all its coils: a card holds some 170 to 260 at a time, and stands half
+/// idle with fewer.
+constexpr size_t BLOCKS = 256;
+
+/// How the images of `count` coefficients go together, each `wide` columns and `held`
+/// places between the passes: all coils, which then read an image once and add up in the
+/// cache, but only beside items enough for the blocks; then as many items as fit.
+constexpr Batch together(size_t held, size_t count, size_t wide, size_t coils, size_t items,
+                         size_t places = LAUNCH) {
+  const auto fit = [places](size_t held, size_t of) {
+    const size_t n = places / held;
+    return n < 1 ? size_t(1) : n < of ? n : of;
+  };
+  const size_t blocks = count * ((wide + 7) / 8);
+  const size_t wanted = (BLOCKS + blocks - 1) / blocks;
+  const size_t some = fit(held * count * (wanted < items ? wanted : items), coils);
+  return {some, fit(held * count * some, items)};
 }
 
 /// What two blocks of 256 threads leave of a processor's registers: no third one.
@@ -81,6 +101,7 @@ struct Laid {
   size_t room = 0;     // bytes of shared memory
   size_t slices = 0;   // on the card at a time
   size_t rounds = 0;   // until all slices had their turn
+  bool kept = false;   // room for a coil's maps of a block's columns beside the sum
   bool pairs = false;  // two blocks share a processor
   double each = 0;     // a block's steps x points for one coil
 
@@ -91,6 +112,9 @@ struct Laid {
 constexpr size_t table(size_t P) { return P - 1 + (P - 1) / 16 + 1; }
 
 /// The blocks of a slice with T columns each.
+/// Bytes of a coil's maps at a block's columns.
+constexpr size_t maps(const Slices &s, size_t T) { return 8 * s.n0 * T; }
+
 inline Laid laid(const Slices &s, size_t T) {
   Laid a;
   a.T0 = unsigned(T);
@@ -158,6 +182,7 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
     if (idle * s.items * a.K < (idle - 1) * a.rounds * most)
       return {};
     a.pairs = a.slices * a.K > processors;
+    a.kept = held(a.room + maps(s, T)) >= (a.pairs ? TOGETHER : 1);
     return a;
   };
   for (const size_t T : COLUMNS)
@@ -165,6 +190,14 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
       if (const Laid a = on(T, TOGETHER))
         return a;
   return on(8, 1);
+}
+
+/// Places of a readout of `nx` that are turned in front of their planes at a time
+/// (columns.cuh): as many rounds of slices as one coil's volume has room for, `each` bytes
+/// a point of a plane.
+constexpr size_t ahead(size_t nx, size_t slices, size_t each) {
+  const size_t rounds = 8 * nx / each / slices;
+  return std::min(nx, std::max<size_t>(1, rounds) * slices);
 }
 
 } // namespace mrlang::planes

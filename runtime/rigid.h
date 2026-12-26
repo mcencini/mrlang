@@ -118,9 +118,6 @@ struct Read {
   const int32_t *small_first; // (residues + 1): the stretches of `residue`, for the card
 };
 
-/// What `Read` ends with, for a caller newer than the library: 3 has spectra.
-constexpr int64_t VERSION = 3;
-
 } // namespace mrlang_rigid
 
 #endif

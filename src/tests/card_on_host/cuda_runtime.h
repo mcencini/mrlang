@@ -26,6 +26,7 @@
 #define __launch_bounds__(...)
 #define __forceinline__ inline
 #define __shared__ static
+#define __constant__ static
 #define __align__(n) __attribute__((aligned(n)))
 
 using std::min;
@@ -39,6 +40,7 @@ struct float2 {
 struct float4 {
   float x, y, z, w;
 };
+inline float2 make_float2(float x, float y) { return {x, y}; }
 inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 using cudaStream_t = void *;
 enum cudaError_t { cudaSuccess = 0, cudaErrorInvalidValue = 1 };
@@ -67,6 +69,12 @@ inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {
   *value = what == cudaDevAttrMultiProcessorCount ? 84 : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
   return cudaSuccess;
 }
+enum { cudaMemcpyHostToDevice = 2 };
+template <class T>
+cudaError_t cudaMemcpyToSymbolAsync(T &to, const void *from, size_t n, size_t, int, cudaStream_t) {
+  return std::memcpy(&to, from, n), cudaSuccess;
+}
+inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
 #endif
 enum { cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 inline void cudaMemcpyAsync(void *to, const void *from, size_t n, int, cudaStream_t) {
@@ -83,7 +91,7 @@ inline cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *at, const voi
   at->type = cudaMemoryTypeDevice;
   return cudaSuccess;
 }
-inline void cudaStreamSynchronize(cudaStream_t) {}
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 
 // Apple's std::barrier polls, and with far more lanes than cores a test that
 // takes a second on Linux took three quarters of an hour. Waiting on a condition

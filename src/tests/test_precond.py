@@ -63,6 +63,11 @@ def stack_of_stars():
     return torch.cat([plane, kz[:, None, None].expand(12, 20, 1)], -1)
 
 
+def turned(*shape):
+    """What gradients across the slices do to the samples of each."""
+    return torch.exp(1j * random(*shape, seed=4).real)
+
+
 MAPS = random(3, 6, 5)
 B, B2 = random(2, 5, seed=1).real, random(2, 4, seed=2)
 GRIDDED = torch.stack(
@@ -82,6 +87,12 @@ ENCODINGS = {
     "two bases": lambda: mr.Sense(MAPS, traj=points(5, 4), basis=(B, B2)),
     "stack": lambda: mr.Sense(random(3, 4, 6, 5), traj=stack_of_stars()),
     "3-D": lambda: mr.Sense(random(3, 4, 6, 5), traj=stack_of_stars(), stack=False),
+    "slices": lambda: mr.Sense(
+        random(3, 4, 6, 5), traj=points(3), slice_phase=turned(3, 3, 20), sets=True
+    ),
+    "slices, one coil": lambda: mr.Sense(
+        random(3, 1, 6, 5), traj=points(3), slice_phase=turned(3, 3, 20), sets=True
+    ),
 }
 
 
@@ -517,6 +528,8 @@ CHOSEN = [
     "items",
     "items basis",
     "two bases",
+    "slices",
+    "slices, one coil",
 ]
 
 

@@ -16,6 +16,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
+import torch.utils.checkpoint
 from mrlang import _blocks, _native, _parts, _stream, _tape, _turns, _unrolled
 from mrlang._runtime import solver_library
 from test_algebra import DEVICES, rel
@@ -158,6 +159,51 @@ def test_a_step_in_double_precision(name):
     want = unrolled(block, A, b, native=False)
     for a, c in zip(unrolled(block, A, b), want, strict=True):
         assert rel(a, c) < 1e-11
+
+
+@pytest.mark.parametrize("held", [lambda t: t, lambda t: (t,)], ids=["array", "tuple"])
+@pytest.mark.parametrize("name", ["tv", "tgv", "tv by pridu", "network", "fista"])
+def test_a_hook_that_holds_what_is_saved_changes_no_gradient(name, held):
+    """``saved_tensors_hooks`` keep an array as an object of Python, which PyTorch does
+    not count: the next step may still not write into it, nor give its memory away."""
+    A, b = well_posed("cpu", (8, 16, 12))
+    net = torch.nn.Conv3d(2, 2, 3, padding=1)
+    # In full precision: in halves the number of patches at a time changes the rounding.
+    how = {"channels": 0, "randshift": False, "scale": None, "dtype": None}
+    D = mr.Denoiser(net, 8, **how)
+    axes = (-3, -2, -1)
+    block = {
+        "tv": lambda: mr.ADMMBlock(P.TotalVariation(axes, 0.1), cg_iters=4),
+        "tgv": lambda: mr.ADMMBlock(P.TotalGeneralizedVariation(axes, 0.1), cg_iters=4),
+        "tv by pridu": lambda: mr.PRIDUBlock(
+            P.TotalVariation(axes, 0.1), eigen=False, step=0.1
+        ),
+        "network": lambda: mr.ADMMBlock(P.ImplicitPrior(D), cg_iters=4),
+        "fista": lambda: mr.FISTABlock(P.L1(0.1), step=0.3),
+    }[name]()
+    layers = mr.Unrolled(block, 4)
+    given = [b.requires_grad_(), *(v.requires_grad_() for v in layers.parameters())]
+
+    def gradients():
+        loss = layers(A.N, b).abs().square().sum()
+        return torch.autograd.grad(loss, given)
+
+    def back(t):
+        return t[0] if isinstance(t, tuple) else t
+
+    want = gradients()
+    with torch.autograd.graph.saved_tensors_hooks(held, back):
+        some = gradients()
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    # What users meet them in.
+    with torch.autograd.graph.save_on_cpu():
+        some = gradients()
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
+    whole = torch.utils.checkpoint.checkpoint(
+        lambda b: layers(A.N, b).abs().square().sum(), b, use_reentrant=False
+    )
+    some = torch.autograd.grad(whole, given)
+    assert all(rel(a, c) < 1e-5 for a, c in zip(some, want, strict=True))
 
 
 def test_what_a_step_keeps_for_its_gradient():
@@ -895,6 +941,50 @@ def test_blocks_with_a_rho_each(kind, native):
         for g in G:
             left = left - rho * (state.x if g is None else g.N(state.x))
         assert (state.e - left).norm() < 1e-5 * b.norm()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("each", [False, True])
+@pytest.mark.parametrize("prior", ["l1", "tv", "network"])
+@pytest.mark.parametrize("name", ["IST", "FISTA", "ADMM"])
+def test_a_network_as_one_list_is_its_layers(name, prior, each, device, monkeypatch):
+    """The image and all gradients, whether PyTorch sees one node or one a layer."""
+    A, b = problem(device, (16, 12))
+    P = mr.priors
+    made = {
+        "l1": lambda: P.L1(torch.nn.Parameter(torch.tensor(0.03))),
+        "tv": lambda: P.TotalVariation((-2, -1), 0.03),
+        "network": lambda: types.SimpleNamespace(
+            prox=lambda v, step: Halved.apply(v), transform=lambda shape: None
+        ),
+    }[prior]
+    if (name == "ADMM") == (prior == "tv"):
+        settings = {"ADMM": {"cg_iters": 5}}.get(name, {"step": 0.8})
+        blocks = [getattr(mr, name + "Block")(made(), **settings) for _ in range(4)]
+    else:
+        pytest.skip("another solver's prior")
+    net = (mr.Unrolled(blocks) if each else mr.Unrolled(blocks[0], 4)).to(device)
+    for p in net.parameters():
+        p.requires_grad_()
+    whole, joined, found = [], _turns.joined, []
+
+    def watched(*args):
+        whole.append(joined(*args))
+        return whole[-1]
+
+    for how in (watched, lambda *args: None):
+        monkeypatch.setattr(_turns, "joined", how)
+        image = b.clone().requires_grad_()
+        out = net(A.N, image)
+        given = [image, *net.parameters()]
+        loss = out.abs().square().sum()
+        found.append(
+            (out.detach(), *torch.autograd.grad(loss, given, allow_unused=True))
+        )
+    assert [out is not None for out in whole] == [prior == "l1"]
+    for got, want in zip(*found, strict=True):
+        assert (got is None) == (want is None)
+        assert want is None or (got - want).abs().max() <= 1e-5 * want.abs().max()
 
 
 @pytest.mark.parametrize("device", DEVICES)
