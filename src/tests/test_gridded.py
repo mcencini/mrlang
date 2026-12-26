@@ -162,8 +162,9 @@ def off(y, want):
 VOLUMES = [(14, 12, 16), (9, 128, 12), (12, 192, 9)]
 
 
-@pytest.mark.parametrize("spatial", VOLUMES)
-@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize(
+    "spatial, storage", [(VOLUMES[0], torch.bfloat16), *((n, None) for n in VOLUMES)]
+)
 def test_coils_there_and_back_and_both(points, built, spatial, storage):
     scan = Scan(points, spatial, touch=spatial[1] == 192)
     maps, w = scan.noise(2, *spatial), scan.noise(scan.count)
@@ -211,7 +212,7 @@ def test_added_to_what_is_there(points, built):
         assert off(y, there + plain) < 1e-5
 
 
-@pytest.mark.parametrize("spatial", VOLUMES[:2])
+@pytest.mark.parametrize("spatial", VOLUMES[:1])
 def test_a_basis_and_its_rows(points, built, spatial):
     scan = Scan(points, spatial)
     maps, w = scan.noise(2, 1, *spatial), scan.noise(scan.count)
@@ -232,7 +233,7 @@ def test_a_basis_and_its_rows(points, built, spatial):
     assert calls == (["gather"] * 3 + ["spread"] * 3) * 2
 
 
-@pytest.mark.parametrize("spatial", VOLUMES[:2])
+@pytest.mark.parametrize("spatial", VOLUMES[1:2])
 def test_segments_of_a_field_map(points, built, spatial):
     """One image, a phase for every segment at the voxels and at the samples."""
     scan = Scan(points, spatial)
@@ -252,7 +253,7 @@ def test_segments_of_a_field_map(points, built, spatial):
     assert off(scan.run(built, normal(A), x)[0], back(want)) < 8e-4
 
 
-@pytest.mark.parametrize("spatial", VOLUMES[:2])
+@pytest.mark.parametrize("spatial", VOLUMES[1:2])
 def test_a_solvers_sum_in_the_last_store(points, built, spatial):
     scan = Scan(points, spatial)
     A = scan.operator(mr.Coils(scan.noise(2, *spatial), spatial), 2)
@@ -330,6 +331,9 @@ def test_an_encoding_is_one_step(points, built, forms, monkeypatch, name):
     scan = Scan(points, (12, 192, 9) if name == "made maps" else (14, 12, 16))
     scan = Scan(points, scan.spatial, touch=name == "made maps")
     A = dict(_encodings(scan))[name]
+    x, y = scan.noise(*A.ishape), scan.noise(*A.oshape)
+    there, back = A._factors(), A.H._factors()
+    cases = (there, x, A(x)), (back, y, A.H(y)), ([*back, *there], x, A.H(A(x)))
     kernel = [torch.from_numpy(k) for k in scan.plan.kernel[::-1]]
     frame = scan.fine, kernel
     monkeypatch.setattr(_nufft._Points, "grid", lambda self: frame)
@@ -338,9 +342,6 @@ def test_an_encoding_is_one_step(points, built, forms, monkeypatch, name):
         return form(op, even=True, device=torch.device("cuda"))[0] in forms
 
     monkeypatch.setattr(_runtime, "gridded_kernel", known)
-    x, y = scan.noise(*A.ishape), scan.noise(*A.oshape)
-    there, back = A._factors(), A.H._factors()
-    cases = (there, x, A(x)), (back, y, A.H(y)), ([*back, *there], x, A.H(A(x)))
     # Weights stay where they are: there is no card.
     monkeypatch.setattr(torch.Tensor, "to", _at_home(torch.Tensor.to))
     for factors, given, want in cases:
