@@ -857,6 +857,7 @@ def irgnm(
     relax: tuple[int, float] = (0, 1.0),
     precond=None,
     search: bool = False,
+    first: int = 0,
 ) -> torch.Tensor:
     """Solve ``F(x) = y`` by iteratively regularized Gauss-Newton: full steps
     under a Tikhonov weight that starts at ``alpha`` and falls by ``redu`` per
@@ -867,7 +868,8 @@ def irgnm(
     ``precond=mr.Circulant(E)`` preconditions the linear solves, as for
     ``gauss_newton``; ``mr.Voxelwise()`` those with a ``prior``.  ``search=True``
     shortens steps that go too far, for starts or settings that make the full ones
-    diverge.
+    diverge.  ``first`` is the number of steps done before, for a fit that goes on
+    from ``x0``: the weight and what else changes from step to step begin there.
 
     A series, the same axes in front of ``y`` and ``x0``, is one fit after another.
 
@@ -900,14 +902,14 @@ def irgnm(
         settings = dict(iters=iters, alpha=alpha, alpha_min=alpha_min, redu=redu)
         settings |= dict(cg_iters=cg_iters, cg_tol=cg_tol, inner=inner, prior=prior)
         settings |= dict(ridge=ridge, step=step, relax=relax, precond=precond)
-        settings |= dict(search=search)
+        settings |= dict(search=search, first=first)
 
         def solve(y, x0, xref):
             return irgnm(F, y, x0, xref, **settings)
 
         xref = None if xref is None else xref.expand(x0.shape)
         return _each_fit(solve, lead, y, x0, xref)
-    state = block.start(F, y, x0, xref)
+    state = dataclasses.replace(block.start(F, y, x0, xref), k=first)
     learned = _asks(F) and iters > 0
     recorded = torch.is_grad_enabled() and (tracked(y) or tracked(xref)) or learned
     recorded = recorded or block._recorded(y)
@@ -919,7 +921,7 @@ def irgnm(
     with torch.no_grad():
         for _ in range(iters - 1):
             state = block(state)
-    if isinstance(precond, Voxelwise) and iters > 1 and not recorded:
+    if isinstance(precond, Voxelwise) and first + iters > 1 and not recorded:
         ending = precond.ending(x0.shape[1:])
         block = block._last(ending) if ending else block
     return block(state).x if iters > 0 else x0.clone()

@@ -106,7 +106,7 @@ pass. A factor that cannot be folded becomes one fused element-wise kernel
 (`kernels.cu`, `paired.cu`, `octet.cu`), never a separate step.
 
 Needs: this is the main job for generated code. Element-wise chains should
-be fused by the compiler (the MLIR spike in `spike/` shows linalg doing
+be fused by the compiler (MLIR's linalg does
 this), and transforms need load/store hooks the generated code can fill.
 
 ## 7. Streaming and placement
@@ -229,7 +229,7 @@ Needs: learned operators are mostly opaque external calls (cuDNN, a torch
 module) with declared workspace and precision. Generated code covers what
 sits between them: a reduction followed by an element-wise map (group norm
 plus activation) is the pattern, which is more than the element-wise fusion
-the spike shows. The fused group norm has no backward and falls back to
+linalg does. The fused group norm has no backward and falls back to
 PyTorch when autograd is on, so an op needs separate inference and training
 lowerings, or a VJP.
 
@@ -349,9 +349,7 @@ operators a user writes for quick prototyping, everywhere.
    operator with declared shapes. For a linear one the adjoint is either
    supplied or derived by autograd, and `check_adjoint` is the test that the
    declaration is true. In the IR it is an `external` op: the compiler
-   assumes nothing beyond what is declared and never looks inside. The
-   reference prototype's `linop.Custom` and `nlop.Function` have these
-   semantics.
+   assumes nothing beyond what is declared and never looks inside.
 2. **Registered.** The same operator name gets a compiled kernel through the
    kernel registry. User code does not change; the plan changes.
 3. **Captured (to investigate).** An operator written in a restricted torch
@@ -364,7 +362,7 @@ callback between them. Tensors are PyTorch's on both sides, so the boundary
 costs a call, not a copy. A solver whose model is fully native iterates
 natively; one opaque op in the loop means the loop is driven with a callback
 per iteration. Gradients need nothing special: native segments are
-`torch.autograd.Function`s (as in the spike) and the user's operator is
+`torch.autograd.Function`s and the user's operator is
 ordinary torch, so the autograd tape joins them.
 
 The plan report must show each opaque op, what fusion it interrupts

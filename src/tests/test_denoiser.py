@@ -1,5 +1,6 @@
 """Networks as denoisers: patches, half precision, fused norms, unrolling."""
 
+import contextlib
 import copy
 import gc
 import math
@@ -110,7 +111,7 @@ def test_fused_norm_in_half_precision(device, dtype, last, channels):
     s, t = seeded(torch.randn, 2, 2, channels).to(device)
     x.requires_grad_()
     y = mr.nets.group_norm_silu(x, 4, None, None, s, t)
-    want = _networks._in_torch(x.float(), 4, None, None, s, t, 1e-5, True)
+    want = _networks._in_torch(x.float(), 4, None, None, s, t, None, 1e-5, True)
     (a,) = torch.autograd.grad(y.float().square().sum(), x)
     (b,) = torch.autograd.grad(want.square().sum(), x)
     off = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
@@ -1220,11 +1221,12 @@ def test_sums_of_gradients_go_where_they_are_told():
 
 @pytest.mark.parametrize(
     "best, spare, count",
-    [(8, 1200, 8), (8, 420, 5), (1, 1200, 6), (8, 40, 1), (16, 5000, 11)],
+    [(8, 2400, 8), (8, 1230, 5), (1, 2400, 6), (8, 700, 1), (8, 0, 1), (16, 9000, 11)],
 )
 def test_patches_together_in_a_gradient(monkeypatch, best, spare, count):
     """A program that holds 5 GB, patches of 100 MiB each; without a timing they take
-    a tenth of what is held, with one a fifth, and never the headroom."""
+    a tenth of what is held, with one a fifth, and never the headroom.
+    The first patch counts too, and what PyTorch and cuDNN take beside the arrays."""
     from mrlang import _stream
 
     mib = 1 << 20
@@ -1238,6 +1240,7 @@ def test_patches_together_in_a_gradient(monkeypatch, best, spare, count):
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _: 5120 * mib)
     monkeypatch.setattr(_stream, "spare", lambda _: spare * mib)
     monkeypatch.setattr(_stream, "budget", lambda _: 6000 * mib)
+    monkeypatch.setattr(_denoiser._runtime, "release_scratch", lambda _: 0)
     assert job._recorded_at_once(500 * mib, 100 * mib) == count
 
 
@@ -1278,3 +1281,179 @@ def test_more_patches_are_tried_once_there_is_room():
     rounds = pace.rate
     pace.resume()  # what was tried is not tried again
     assert not pace.kinds and pace.rate == rounds
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("axes", (2, 3))
+@pytest.mark.parametrize("kernel, padding", ((3, 1), (5, 2), (3, 0), (1, 0), (4, 3)))
+def test_a_grid_doubled_and_convolved_at_once(axes, kernel, padding, device):
+    how = {"dtype": torch.float64, "device": device}
+    x = torch.randn(2, 5, *range(3, 3 + axes), **how).requires_grad_()
+    w = torch.randn(4, 5, *[kernel] * axes, **how).requires_grad_()
+    b = torch.randn(4, **how)
+    conv = F.conv2d if axes == 2 else F.conv3d
+    want = conv(F.interpolate(x, scale_factor=2, mode="nearest"), w, b, padding=padding)
+    got = _networks.doubled_convolution(x, w, b, padding)
+    assert rel(got, want) < 1e-12
+    g = torch.randn_like(want)
+    ours, theirs = (torch.autograd.grad(y, (x, w), g) for y in (got, want))
+    assert all(rel(a, b) < 1e-12 for a, b in zip(ours, theirs, strict=True))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_doubled_grids_are_only_made_where_something_else_reads_them(
+    device, monkeypatch
+):
+    monkeypatch.setattr(_networks, "_WORTH_SUMMING", 0)
+    calls = []
+    ours = _networks.doubled_convolution
+    counted = lambda *a: calls.append(1) or ours(*a)  # noqa: E731
+    monkeypatch.setattr(_networks, "doubled_convolution", counted)
+    x = torch.randn(2, 4, 6, 8, 6, device=device)
+    w = torch.randn(4, 4, 3, 3, 3, device=device)
+    split = w[:, :2]
+
+    def up(**how):
+        return F.interpolate(x, mode="nearest", **how)
+
+    def net():
+        yield F.conv3d(up(scale_factor=2), w, padding=1)
+        yield F.conv3d(up(size=(12, 16, 12)), w, None, 1, 1)
+        yield F.conv3d(up(scale_factor=2), w, padding=1, stride=2)
+        yield F.conv3d(up(scale_factor=2), split, padding=1, groups=2)
+        yield F.conv3d(up(scale_factor=(1, 2, 2)), w, padding=1)
+        yield F.conv3d(up(scale_factor=2) + 1.0, w, padding=1)
+        yield F.group_norm(up(scale_factor=2), 2)
+        yield F.silu(up(scale_factor=2))
+        yield torch.cat([up(scale_factor=2), up(scale_factor=2)], 1)
+
+    plain = list(net())
+    with _networks.fused():
+        fused = [_networks.computed(y) for y in net()]
+    assert all(rel(a, b) < 1e-5 for a, b in zip(fused, plain, strict=True))
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("last", (False, True))
+@pytest.mark.parametrize("channels, groups, size", ((8, 2, 4), (6, 6, 9), (512, 4, 3)))
+def test_a_norm_takes_the_bias_before_it(channels, groups, size, last, device):
+    x = 3 * torch.randn(2, channels, size, size, size, device=device) + 1
+    x = x.contiguous(memory_format=torch.channels_last_3d) if last else x
+    w, b, o = (5 * torch.randn(channels, device=device) for _ in range(3))
+    s, t = torch.randn(2, 2, channels, device=device)
+    leaves = [v.requires_grad_() for v in (x, w, b, s, t, o)]
+    got = mr.nets.group_norm_silu(x, groups, *leaves[1:])
+    y = x + o[:, None, None, None]
+    want = mr.nets.group_norm_silu(y, groups, *leaves[1:5])
+    assert rel(got, want) < 1e-5
+    g = torch.randn_like(want)
+    ours, theirs = (torch.autograd.grad(v, leaves, g) for v in (got, want))
+    for a, b in zip(ours[:5], theirs[:5], strict=True):
+        assert rel(a, b) < 1e-4
+    # A norm of all channels takes no part of a common shift: its gradient is small.
+    assert (ours[5] - theirs[5]).abs().max() < 1e-3 * g.norm()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+@pytest.mark.parametrize("lean", (False, True))
+def test_biases_wait_for_the_norm(lean, dtype, device, monkeypatch):
+    """A UNet gives the same whether its biases are added at once or not, and does so
+    for only those convolutions that another reads."""
+    torch.manual_seed(1)
+    net = mr.nets.UNet(4, widths=(8, 16, 32), groups=2).to(device)
+    nn.init.normal_(net.tail.space.weight, std=0.1)
+    for m in net.modules():
+        if isinstance(m, nn.Conv3d):
+            nn.init.normal_(m.bias)
+    x = torch.randn(2, 4, 16, 16, 8, device=device)
+    passes = []
+    ours = _networks._Biased._compute
+
+    def counted(biased, silu=False):
+        passes.append(biased._value is None)
+        return ours(biased, silu)
+
+    monkeypatch.setattr(_networks._Biased, "_compute", counted)
+
+    def run(apart):
+        monkeypatch.setattr(_networks, "_apart_there", lambda x: apart)
+        passes.clear()
+        given = x.clone().requires_grad_()
+        keep = _networks.lean() if lean else contextlib.nullcontext()
+        with keep, _networks.fused(), torch.autocast(given.device.type, dtype, enabled=dtype != torch.float32):  # fmt: skip # noqa: E501
+            y = _networks.computed(net(given))
+        g = torch.autograd.grad(y.float().square().sum(), (given, *net.parameters()))
+        return y, g, sum(passes)
+
+    (y, g, few), (want, grads, none) = run(True), run(False)
+    # Two strided convolutions, two that a doubled grid goes to, and the last.
+    assert (few, none) == (5, 0)
+    off = 1e-4 if dtype == torch.float32 else 3e-2
+    assert rel(y.float(), want.float()) < off
+    names = "x", *(name for name, _ in net.named_parameters())
+    far = {n: rel(a, b) for n, a, b in zip(names, g, grads, strict=True)}
+    assert max(far.values()) < 3 * off, far
+
+
+@pytest.mark.parametrize("lead", ((), (3,), (2, 3)))
+def test_which_patches_are_empty(lead):
+    grid = _denoiser._Grid((7, 8, 5), (3, 4, 6), (1, 2, 0))
+    x = torch.zeros(2, *lead, 7, 8, 5, dtype=torch.complex64)
+    for _ in range(6):
+        at = [int(torch.randint(n, ())) for n in x.shape]
+        x[tuple(at)] = 1j
+    want = [
+        any(bool(x[i][image].any()) for image, _ in grid.pieces(place))
+        for place in grid.places
+        for i in range(2)
+    ]
+    assert grid.full(x) == want and 0 < sum(want) < len(want)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_weights_are_made_ready_once_for_all_passes(dtype, device, monkeypatch):
+    """The gradients of one weight that is used as it is, for a doubled grid and in a
+    product, over several passes."""
+
+    class Shared(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = nn.Conv3d(2, 2, 3, padding=1)
+            self.other = nn.Conv3d(2, 2, 3, padding=1)
+            self.frozen = nn.Conv3d(2, 2, 3, padding=1).requires_grad_(False)
+
+        def forward(self, x):
+            h = self.first(x)
+            up = F.interpolate(F.silu(h), scale_factor=2, mode="nearest")
+            h = h + F.avg_pool3d(self.first(up), 2) * self.first.weight.square().mean()
+            return self.other(self.frozen(F.silu(h)))
+
+    monkeypatch.setattr(_networks, "_WORTH_SUMMING", 0)
+    torch.manual_seed(0)
+    net = Shared().to(device)
+    x = torch.randn(16, 8, 8, dtype=torch.complex64, device=device)
+    calls = []
+    ours = _networks._summed
+    counted = lambda *a: calls.append(1) or ours(*a)  # noqa: E731
+    monkeypatch.setattr(_networks, "_summed", counted)
+
+    def run():
+        D = mr.Denoiser(net, 8, scale=None, batch=1, device=device, dtype=dtype, randshift=False, graphs=False)  # fmt: skip # noqa: E501
+        given = x.clone().requires_grad_()
+        calls.clear()
+        y = D(given)
+        params = [p for p in net.parameters() if p.requires_grad]
+        g = torch.autograd.grad(y.abs().square().sum(), (given, *params))
+        return y, g, len(calls)
+
+    y, g, few = run()
+    with monkeypatch.context() as m:
+        m.setattr(_networks._Ready, "of", staticmethod(lambda weight: None))
+        want, grads, many = run()
+    assert few == 3 and many == (4 if dtype == torch.float32 else 6)
+    off = 1e-5 if dtype == torch.float32 else 3e-2
+    assert rel(y, want) < off
+    assert all(rel(a, b) < off for a, b in zip(g, grads, strict=True))

@@ -346,11 +346,23 @@ def _cg(c, maps, x, mask):
     return _solve(c, (A, x), lambda N, b, *_: mr.cg(N, b, iters=c.iters, tol=0.0))
 
 
-def _cg_known_phase(c, maps, x, mask):
+def _off_resonance(c, device):
+    """Echo planar with a field map and the time of every line (epi_whole.py)."""
+    from protocols import SPACING, field_map
+
+    maps, x, mask = _echo_planar(c, device)
+    ny = c.shape[1]
+    times = SPACING["col32"] * ((torch.arange(ny) - ny // 2) / 4)[:, None]
+    return maps, x, mask, (field_map(c.shape).to(device), times)
+
+
+def _cg_known_phase(c, maps, x, mask, field=None):
     import mrlang as mr
 
     phase = torch.polar(torch.ones_like(x.real), torch.zeros_like(x.real))
     A = _sense(c, maps, mask=mask, phase=phase)
+    if field is not None:
+        A = mr.FieldCorrected(A, *field)
     return _solve(
         c, (A, x), lambda N, b, *_: mr.cg(N, b, lam=1e-3, iters=c.iters, tol=0.0)
     )
@@ -514,6 +526,7 @@ KINDS = {
     "ramp-epi": (_ramp, _ramp_resampling),
     "cg-lines": (_lines, _cg),
     "cg-epi": (_echo_planar, _cg_known_phase),
+    "cg-epi-field": (_off_resonance, _cg_known_phase),
     "cg-radial": (_radial, _cg_off_grid),
     "cg-stack": (_stack, _cg_off_grid),
     "fista-wavelet-lines": (_lines, _wavelet),
@@ -538,6 +551,8 @@ _ALL = (
     # Solves end early once they are solved: few iterations, so that ms are of all.
     Case("cg-lines", (256, 256, 256), 8, iters=5, reference=TRUTH, whole=EACH),
     Case("cg-epi", (32, 432, 496), 12, iters=5, reference=TRUTH, whole=EACH),
+    # Kernels of its own; without them it would be 8 times slower and nothing else.
+    Case("cg-epi-field", (32, 432, 496), 12, iters=5, reference=TRUTH, whole=EACH),
     Case("cg-stack", (128, 256, 256), 6, 4, 5, reference=TRUTH, whole=EACH),
     Case("cg-radial", (192, 192, 192), 6, 4, 5, KERNEL, "1G", TRUTH, EACH),
     Case("fista-wavelet-lines", (256, 256, 256), 8, iters=5, reference=TRUTH,

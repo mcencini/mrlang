@@ -14,19 +14,7 @@ using namespace mrlang_series;
 
 namespace {
 
-constexpr int N = 256; // voxels at a time
-
 const Product &product(const Problem &p) { return *static_cast<const Product *>(p.w); }
-
-template <class W> void run(const Problem &p, const cx *in, cx *out) {
-  // By voxels and not by images, as what is gathered is a sum over those.
-#pragma omp parallel for schedule(static)
-  for (int64_t b = 0; b < (p.voxels + N - 1) / N; ++b) {
-    const int n = int(std::min<int64_t>(N, p.voxels - b * N));
-    for (int64_t t = 0; t < p.frames; ++t)
-      p.gather & GATHER ? gather<N, W>(p, in, out, t, b * N, n) : images<N, W>(p, in, out, t, b * N, n);
-  }
-}
 
 // Few samples an image: columns side by side in the lanes of a register.
 using mrlang::LANES;
@@ -89,29 +77,6 @@ void onto(cx *to, Lane a, int skip) {
   }
   for (int i = 0; i < LANES; ++i)
     to[i].x += a.x[i], to[i].y += a.y[i];
-}
-
-/// The pass of a Product, by voxels as `run`.
-void run_product(const Problem &p, const cx *in, cx *out) {
-  const Product &f = product(p);
-  const auto store = [](cx *to, Lane a) {
-    for (int i = 0; i < LANES; ++i)
-      to[i] = {a.x[i], a.y[i]};
-  };
-  const auto more = [](cx *to, Lane a) { onto(to, a, 0); };
-  const auto one = [](cx *to, cx a) { *to = a; };
-  const auto one_more = [](cx *to, cx a) { add(*to, a); };
-#pragma omp parallel for schedule(static)
-  for (int64_t b = 0; b < (p.voxels + N - 1) / N; ++b) {
-    const int64_t end = std::min<int64_t>((b + 1) * N, p.voxels);
-    for (int64_t t = 0; t < p.frames; ++t) {
-      int64_t v = b * N;
-      for (; v + LANES <= end; v += LANES)
-        p.gather & GATHER ? gather(f, p, in, out, t, v, Side{}, more) : images(f, p, in, out, t, v, Side{}, store);
-      for (; v < end; ++v)
-        p.gather & GATHER ? gather(f, p, in, out, t, v, One{}, one_more) : images(f, p, in, out, t, v, One{}, one);
-    }
-  }
 }
 
 /// The sum over the lanes, by halves.
@@ -373,21 +338,3 @@ mrlang_cpu_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q
     return run<Product>(*q, in, out);
   return q->p.real ? run<Half>(*q, in, out) : run<cx>(*q, in, out);
 }
-
-// The arrays twice, as a compiled kernel takes them: a step of a solver.
-extern "C" __attribute__((visibility("default"))) int64_t
-mrlang_cpu_series(const cx *in, const cx *, cx *out, cx *, const Problem *p) {
-  if (p->real == PRODUCT)
-    return run_product(*p, in, out), 0;
-  p->real ? run<Half>(*p, in, out) : run<cx>(*p, in, out);
-  return 0;
-}
-
-/// Tells Python that `Product` is served, with decays that are not held.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_decays() { return 1; }
-
-/// And that `APART` is.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_apart() { return 1; }
-
-/// And that `AMPLITUDE` is, for several images of one coil.
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_series_together() { return 1; }

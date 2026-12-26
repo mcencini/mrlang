@@ -150,10 +150,10 @@ Two blocks that meet at a counter wait 0.8 to 1.05 us each time.
   the first is loaded. ARM has one level, which includes NEON.
 - **Cards:** our own kernels are PTX for sm_60, compiled by the driver for the
   card it finds: any from Pascal on, those not made yet among them. Kernels with
-  cuFFTDx inside (`lines_fast_cuda.so`, `paired_cuda.so`) are machine code for the
-  architectures they were built for, and say which (`mrlang_lines_archs`,
-  `mrlang_cuda_paired_archs`). Such code runs on later members of its generation
-  only. `_runtime.runs_on_card` asks before either library is considered, and
+  cuFFTDx inside (`lines_fast_cuda.so`) are machine code for the
+  architectures they were built for, and say which (`mrlang_lines_archs`).
+  Such code runs on later members of its generation
+  only. `_runtime.runs_on_card` asks before the library is considered, and
   other cards take the generated kernels. Before, a normal operator of
   192^3 ended in an error on an A100 or an H100.
 

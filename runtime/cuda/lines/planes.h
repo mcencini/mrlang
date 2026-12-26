@@ -68,16 +68,20 @@ inline double steps(int64_t n) {
   const double twos = std::log2(double(n / odd));
   if (odd == 1)
     return std::max(twos, 1.0);
-  int64_t outer = odd;
-  if (odd > 7) // MRLANG_LINES_ONCE
-    for (int64_t a = 3; a < 32; a += 2)
-      if (odd % a == 0 && odd <= a * a) {
-        outer = a;
-        break;
-      }
-  double all = (outer + 4) / 4.0;
-  if (outer != odd)
-    all += (odd / outer + 4) / 4.0;
+  // The stages of `length_of`: one up to 7, three of at most 7 each, the two nearest each other.
+  int64_t outer = odd, second = 1;
+  if (odd > 7) {
+    for (int64_t a = 7; outer == odd && a >= 3; a -= 2)
+      for (int64_t b = a; outer == odd && b >= 3; b -= 2)
+        if (odd % (a * b) == 0 && odd > a * b && odd <= a * b * b)
+          outer = a, second = b;
+    for (int64_t a = 3; outer == odd && a < 32; a += 2)
+      if (odd % a == 0 && odd <= a * a)
+        outer = a, second = odd / a;
+  }
+  double all = 0;
+  for (const int64_t m : {outer, second, odd / (outer * second)})
+    all += m > 1 ? (m + 4) / 4.0 : 0;
   return twos + all;
 }
 
@@ -97,6 +101,7 @@ struct Laid {
   size_t room = 0;     // bytes of shared memory
   size_t slices = 0;   // on the card at a time
   size_t rounds = 0;   // until all slices had their turn
+  bool kept = false;   // room for a coil's maps of a block's columns beside the sum
   bool pairs = false;  // two blocks share a processor
   double each = 0;     // a block's steps x points for one coil
 
@@ -107,6 +112,9 @@ struct Laid {
 constexpr size_t table(size_t P) { return P - 1 + (P - 1) / 16 + 1; }
 
 /// The blocks of a slice with T columns each.
+/// Bytes of a coil's maps at a block's columns.
+constexpr size_t maps(const Slices &s, size_t T) { return 8 * s.n0 * T; }
+
 inline Laid laid(const Slices &s, size_t T) {
   Laid a;
   a.T0 = unsigned(T);
@@ -174,6 +182,7 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
     if (idle * s.items * a.K < (idle - 1) * a.rounds * most)
       return {};
     a.pairs = a.slices * a.K > processors;
+    a.kept = held(a.room + maps(s, T)) >= (a.pairs ? TOGETHER : 1);
     return a;
   };
   for (const size_t T : COLUMNS)

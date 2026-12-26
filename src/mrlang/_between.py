@@ -9,7 +9,7 @@ whose maps are unknown too, as kernels of the compiler::
 other in one array.  Forward and adjoint are ``mri.joint``; what makes it one loop over
 the voxels, in which all images share what they read, is ``mri-share-places``
 (compiler/lib/Dialect/MRI/SharePlaces.cpp).  A kernel takes up to four or eight coils,
-whose sums it keeps in registers.  runtime/series.h has the same by hand.
+whose sums it keeps in registers.
 """
 
 from __future__ import annotations
@@ -25,9 +25,9 @@ from ._call import blank, call, memref
 from ._runtime import kernel
 
 #: The derivative in half precision and the signals; the signals as the derivative's
-#: last column times an amplitude; both complex; both made of a decay
-#: (``_samples.Factors``).
-KINDS = ("half", "amplitude", "complex", "decay")
+#: last column times an amplitude; both complex; both made of a decay; and of echoes
+#: that decay in time (``_samples.Factors``).
+KINDS = ("half", "amplitude", "complex", "decay", "echoes")
 
 #: Coils that a kernel takes, the most first.  Eight at once take up to 128 registers
 #: of a card's thread, four 64 at most.
@@ -36,21 +36,32 @@ COILS = {"cpu": (8, 4, 2, 1), "cuda": (4, 2, 1)}
 
 @functools.cache
 def between_form(
-    kind: str, gather: bool, maps: int, coils: int = 1, linear: int = 0
+    kind: str,
+    gather: bool,
+    maps: int,
+    coils: int = 1,
+    linear: int = 0,
+    signals: int = 0,
+    slot: tuple[int, ...] = (),
 ) -> str:
-    """The MLIR function for that many ``maps`` and ``coils``.  Of a decay the signal is
-    linear in the maps from ``linear`` on."""
+    """The MLIR function for that many ``maps`` and ``coils``.  Of decays and echoes the
+    signal is linear in the maps from ``linear`` on, and the derivatives by those below
+    ``signals`` are the signal times a number; ``slot`` is the tissue of each map."""
     pair = "complex<f32>"
-    made = {"amplitude": 1, "decay": maps - linear}.get(kind, 0)
+    formula = kind in ("decay", "echoes")
+    made = 1 if kind == "amplitude" else maps - linear if formula else 0
     z, k = f"{maps}x?x{pair}", f"{coils}x?x{pair}"
     x, u = f"{maps + coils}x?x{pair}", f"{coils}x?x?x{pair}"
     w = f"<?x{maps}x?x{'bf16' if kind in ('half', 'amplitude') else pair}>"
     s, of = f"<?x?x{pair}>", f"<{made}x?x{pair}>"
     given = {}
-    if kind == "decay":
-        table = f"<?x{maps}x{pair}>"
-        given |= {"a": table, "b": table, "after": "<?xf32>", "rates": "<?xf32>"}
-    else:
+    if formula:
+        table, tissues = f"<?x{maps}x{pair}>", max(slot, default=0) + 1
+        given |= {"a": table, "b": table, "after": "<?xf32>"}
+        given["rates"] = "<?xf32>" if kind == "decay" else f"<{tissues}x?xf32>"
+    if kind == "echoes":
+        given |= {"late": "<?xf32>", "echo": f"<?x{pair}>"}
+    if not formula:
         given["w"] = w
     given |= {"of" if made else "s": of if made else s, "S": f"<{k}>"}
     # The unknowns, and the images: of one coil after the other, or of one image.
@@ -80,7 +91,39 @@ def between_form(
         lines.append(
             f"%w = mri.decays %a, %b, %after, %rates : {', '.join(types)} -> tensor{w}"
         )
-    if made:
+    if kind == "echoes":
+        rest, few = maps - signals, f"tensor<?x{maps - signals}x{pair}>"
+        head = f"tensor<?x{signals}x{pair}>"
+        lines += [
+            "%zero = arith.constant 0 : index",
+            f"%n = memref.dim %a_m, %zero : memref{given['a']}",
+        ]
+        for n, at, count, t in (
+            *(("a0", 0, signals, head), ("a1", signals, rest, few)),
+            ("b1", signals, rest, few),
+        ):
+            lines.append(
+                f"%{n} = tensor.extract_slice %{n[0]}[0, {at}] [%n, {count}] [1, 1] : "
+                f"tensor{given['a']} to {t}"
+            )
+        part, first = (f"<?x{n}x?x{pair}>" for n in (rest, signals))
+        slots = ", ".join(map(str, slot[signals:]))
+        lines += [
+            f"%decays = mri.decays %a1, %b1, %after, %rates "
+            f"{{slots = array<i64: {slots}>}} : {few}, {few}, tensor<?xf32>, "
+            f"tensor{given['rates']} -> tensor{part}",
+            f"%left = mri.echo_signals %late, %echo : tensor<?xf32>, tensor<?x{pair}> "
+            f"-> tensor{s}",
+            f"%w1 = mri.weigh %decays, %left : tensor{part}, tensor{s} -> tensor{part}",
+            f"%s = mri.series %w1, %of : tensor{part}, tensor{of} -> tensor{s}",
+            f"%w0 = mri.weigh %a0, %s : {head}, tensor{s} -> tensor{first}",
+            f"%w2 = tensor.empty(%n, %v) : tensor{w}",
+            f"%w3 = tensor.insert_slice %w0 into %w2[0, 0, 0] [%n, {signals}, %v] "
+            f"[1, 1, 1] : tensor{first} into tensor{w}",
+            f"%w = tensor.insert_slice %w1 into %w3[0, {signals}, 0] [%n, {rest}, %v] "
+            f"[1, 1, 1] : tensor{part} into tensor{w}",
+        ]
+    elif made:
         lines.append(f"%s = mri.series %w, %of : tensor{w}, tensor{of} -> tensor{s}")
     there = f"!mri.linop<tensor<{x}> -> tensor<{u}>>"
     lines.append(
@@ -132,6 +175,14 @@ def catalog(device: str) -> list[tuple[str, bool]]:
         for gather, coils in ways
     ]
     forms += [between_form("decay", gather, 3, coils, 1) for gather, coils in ways]
+    for signals in (1, 2):  # R2*, and the field
+        for slot in ((0, 0, 0), (0, 1, 0, 0, 1, 1)):  # water, and fat
+            slot = (0,) * signals + slot
+            linear = signals + max(slot) + 1
+            forms += [
+                between_form("echoes", gather, len(slot), coils, linear, signals, slot)
+                for gather, coils in ways
+            ]
     return [(text, False) for text in forms]
 
 
@@ -144,22 +195,24 @@ class Between:
     ``w`` is a tensor or `Factors`; ``s`` the signals of all images, or an amplitude,
     or None with `Factors`."""
 
-    #: Whether these kernels are taken where they are installed.
-    GENERATED = True
-
     def __init__(self, s: torch.Tensor | None, w, S: torch.Tensor) -> None:
         self.S, self.voxels, self.linear = S.flatten(1), S[0].numel(), 0
+        self.formula: tuple = ()
         # What a kernel is given: arrays with a part for each image, and others.
         if s is None:
-            L, D, of, a, b, at, _, rates, after = w.arrays
-            slots, signals, self.linear = w.sizes
-            self.kind, self.maps = "decay", len(of)
-            if L is not None or D is not None or slots != 1 or signals:
-                self.kind = None  # more than the formula of `mri.decays`
+            self.maps, self.linear = len(w.x), w.linear
+            each = [(v, True) for v in (w.a, w.b, w.after)]
+            of = (w.x[self.linear :].flatten(1), False)
+            if w.echo is None and not w.signals and len(w.rates) == 1:
+                self.kind = "decay"
+                self.arrays = [*each, (w.rates.reshape(-1), False), of]
+            elif w.echo is not None:
+                self.kind, self.formula = "echoes", (w.signals, w.slot)
+                self.arrays = [*each, (w.rates.flatten(1), False), (w.late, True)]
+                self.arrays += [(w.echo.reshape(-1), False), of]
+            else:
+                self.kind = None  # no model has it
                 return
-            each = [(v, True) for v in (a, b, after[at[:, 1].long()])]
-            same = [(rates.reshape(-1), False), (of[self.linear :].flatten(1), False)]
-            self.arrays = each + same
         else:
             self.maps, one = w.shape[1], s.dim() == S.dim() - 1
             self.kind = "amplitude" if one else "complex" if w.is_complex() else "half"
@@ -174,11 +227,16 @@ class Between:
             self.pieces.append((c, next(n for n in sizes if n <= len(S) - c)))
             c += self.pieces[-1][1]
 
+    def served(self) -> bool:
+        """Whether there are kernels for such a derivative: for up to six maps, or by
+        one of the formulas, where the models' library is installed."""
+        return None not in (self.kernel(False, 1), self.kernel(True, 1))
+
     def kernel(self, gather: bool, coils: int):
         """The kernel for so many coils, or None."""
         if self.kind is None:
             return None
-        which = self.kind, gather, self.maps, coils, self.linear
+        which = self.kind, gather, self.maps, coils, self.linear, *self.formula
         device = self.S.device.type
         fn = _KERNELS.get((*which, device))
         if fn is None:
@@ -190,9 +248,7 @@ class Between:
     def calls(self, t: int, count: int, gather: bool, factor, apart: bool, x=0, u=0):
         """The kernels of a pass over ``count`` images from ``t`` on, each with its
         arguments and the place among them of the array it writes; ``x`` and ``u``
-        are the addresses of the maps and of the images.  None: there are none."""
-        if self.kind is None:
-            return None
+        are the addresses of the maps and of the images."""
         given = []
         for (at, _, zero, size, *rest), step in self.words:
             at += t * step
@@ -205,7 +261,10 @@ class Between:
         for c, n in self.pieces:
             fn = self.kernel(gather, n)
             if fn is None:
-                return None
+                raise RuntimeError(
+                    f"the models' library has no kernel for {self.maps} maps, "
+                    f"{self.kind}"
+                )
             images = [u, u, c * steps[0], n, count, voxels, *steps, 1]
             source, target = (images, unknowns) if gather else (unknowns, images)
             at = S + c * voxels * self.S.element_size()
@@ -214,36 +273,27 @@ class Between:
             out.append((fn, words + target, len(words)))
         return out
 
-    def __call__(self, t: int, gather: bool, x, u, factor=1.0, apart=False) -> bool:
+    def __call__(self, t: int, gather: bool, x, u, factor=1.0, apart=False) -> None:
         """Between ``x``, the maps and the coils' changes behind them, and the images
         ``u`` from ``t`` on, ``(coils, images, *spatial)`` or, ``apart``, ``(images,
-        coils, *spatial)``.  False where there is no such kernel: nothing is done."""
+        coils, *spatial)``."""
         x, u = x.view(-1), u.view(-1)  # in one piece: they are given by address
         count = len(u) // (len(self.S) * self.voxels)
         ends = x.data_ptr(), u.data_ptr()
-        calls, device = (
-            self.calls(t, count, gather, factor, apart, *ends),
-            self.S.device,
-        )
-        if calls is None:
-            return False
+        calls = self.calls(t, count, gather, factor, apart, *ends)
+        device = self.S.device
         here = device.type == "cpu" or torch.cuda.current_device() == device.index
         with contextlib.nullcontext() if here else torch.cuda.device(device):
             for fn, words, _ in calls:
                 call(fn, *words, kind=device.type)
-        return True
 
     def add_steps(
         self, program, x: int, u: int, t: int, count: int, gather: bool, factor, apart
-    ) -> bool:
+    ) -> None:
         """The same as steps of a solver, between its arrays ``x`` and ``u``."""
-        calls = self.calls(t, count, gather, factor, apart)
-        if calls is None:
-            return False
-        for fn, words, slot in calls:
+        for fn, words, slot in self.calls(t, count, gather, factor, apart):
             fn, ends = ctypes.cast(fn, ctypes.c_void_p), (u, x) if gather else (x, u)
             program.call(fn, words, slot, *ends, keep=self)
-        return True
 
 
 def bits(factor: float) -> int:

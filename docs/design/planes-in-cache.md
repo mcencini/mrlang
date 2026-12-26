@@ -91,7 +91,20 @@ kernel saw two frames. With the launches counted right (`counts.h`) it joins the
   | volume 120^3 | | 11.2 | | 9.4 |
   | volume 144^3 | | 17.5 | | 15.8 |
 
-  27 and 45 (216, 360, 432) still have a stage of 9: 96 x 360^2 takes 19.4 either way.
+  27, 45, 63 and their like are three stages of at most 7. The best way with 9 as one of two stages,
+  and with three, ms, the volumes again of rank 4 with 2 coils:
+
+  | | 9 and another | three stages |
+  |---|---|---|
+  | 256 x 180^2 | 13.0 | 9.1 |
+  | 256 x 216^2 | 17.3 | 10.9 |
+  | 128 x 252^2 | 12.2 | 8.3 |
+  | 96 x 360^2 | 18.8 | 15.7 |
+  | 64 x 432^2 | 17.7 | 13.3 |
+  | volume 180 x 108^2 | 15.5 | 12.1 |
+  | volume 108 x 180^2 | 25.5 | 19.0 |
+
+  240^2 and 128^2 take the time they took. Planes do not fit at 360^2.
 - **The y and x axes of a 3-D volume** in one trip, plane after plane between the passes along z:
   by hand, one coil, ms, for today's three passes: rank 4 192^3 16.0 for 11.4 and 256^3 39.8 for 25.4,
   rank 1 192^3 2.13 for 2.62 and 256^3 6.37 for 5.67. At rank 4 it is slower even without the

@@ -857,26 +857,36 @@ __device__ void odd_any(cx *tile, int Q, int P, int L, int M, const cx *tw, int 
 /// `forward` and `inverse` of lines/transform.h, with these stages.
 ONCE void forward(cx *tile, int Q, Length l, const cx *tw, int tid, int threads) {
   const int P = int(l.P), outer = int(l.outer), odd = int(l.odd);
+  const int both = outer * int(l.second);
   cplx *const lines = reinterpret_cast<cplx *>(tile);
   const cplx *const table = reinterpret_cast<const cplx *>(tw);
   if (odd > 1) {
     odd_any<-1>(tile, Q, P, P, outer, tw, tid, threads);
     MRLANG_SYNC();
     if (outer != odd) {
-      odd_any<-1>(tile, Q, P, P / outer, odd / outer, tw, tid, threads);
+      odd_any<-1>(tile, Q, P, P / outer, both / outer, tw, tid, threads);
       MRLANG_SYNC();
+      if (both != odd) {
+        odd_any<-1>(tile, Q, P, P / both, odd / both, tw, tid, threads);
+        MRLANG_SYNC();
+      }
     }
   }
   mrlang_lines::power_forward(lines, Q, Q, P, l.log2, table, P, tid, threads);
 }
 ONCE void inverse(cx *tile, int Q, Length l, const cx *tw, int tid, int threads) {
   const int P = int(l.P), outer = int(l.outer), odd = int(l.odd);
+  const int both = outer * int(l.second);
   cplx *const lines = reinterpret_cast<cplx *>(tile);
   const cplx *const table = reinterpret_cast<const cplx *>(tw);
   mrlang_lines::power_inverse(lines, Q, Q, P, l.log2, table, P, tid, threads);
   if (odd > 1) {
     if (outer != odd) {
-      odd_any<1>(tile, Q, P, P / outer, odd / outer, tw, tid, threads);
+      if (both != odd) {
+        odd_any<1>(tile, Q, P, P / both, odd / both, tw, tid, threads);
+        MRLANG_SYNC();
+      }
+      odd_any<1>(tile, Q, P, P / outer, both / outer, tw, tid, threads);
       MRLANG_SYNC();
     }
     odd_any<1>(tile, Q, P, P, outer, tw, tid, threads);
@@ -1229,8 +1239,4 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_rigid(cons
   else if (const int64_t error = p->way == NORMAL ? normal(*p) : there_or_back(*p))
     return error;
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
-}
-
-extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_rigid_version() {
-  return VERSION;
 }

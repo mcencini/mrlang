@@ -210,23 +210,3 @@ __all__ = [
     "release",
     "reserve",
 ]
-
-# Names from before the operators took bartorch's; remove once no branch uses them.
-_RENAMED = {"Linop": "LinearOperator", "Grad": "Gradient"}
-
-
-def __getattr__(name: str):
-    if name in _RENAMED or name == "Pad":
-        import warnings
-
-        from ._linop import Pad
-
-        new = _RENAMED.get(name, "Resize")
-        warnings.warn(
-            f"mrlang.{name} is now mrlang.{new}"
-            + (" (output shape first)" if name == "Pad" else ""),
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return Pad if name == "Pad" else globals()[new]
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1800,18 +1800,36 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\t(void)line;\n\t\t(void)row;\n\t\t(void)col;\n";
     };
     const char *sizesNow = "r.n";
+    // A complex weight that the first pass multiplies by and the last by its
+    // conjugate, the coil maps, may wait in between in shared memory
+    // (plane.cuh).
+    const bool cached = d == 2 && !model && !spread;
+    int keep = -1;
+    if (cached)
+      for (const Pointwise &p : R)
+        if (keep < 0 && p.complex && !p.partial &&
+            llvm::any_of(L, [&](const Pointwise &q) {
+              return q.arg == p.arg && q.conj != p.conj && !q.partial;
+            }))
+          keep = static_cast<int>(p.arg);
+    const char *kept = nullptr; // where it is, where it waits
     auto apply1 = [&](const Pointwise &p) {
       std::string at = "g";
       if (p.partial) {
         at = "0";
         for (unsigned i = 0; i < d; ++i)
           if (p.along[i] >= 0)
-            at = "(" + at + ") * " + sizesNow + "[" + std::to_string(i) + "] + c" +
-                 std::to_string(i);
+            at = "(" + at + ") * " + sizesNow + "[" + std::to_string(i) +
+                 "] + c" + std::to_string(i);
       }
-      std::string w = (p.pairs ? "pair_of(r.w" : "r.w") + std::to_string(p.arg) + (p.pairs ? ", " + at + ")" : "[" + at + "]");
+      std::string w = (p.pairs ? "pair_of(r.w" : "r.w") +
+                      std::to_string(p.arg) +
+                      (p.pairs ? ", " + at + ")" : "[" + at + "]");
+      if (kept && static_cast<int>(p.arg) == keep)
+        w = kept;
       if (p.complex)
-        os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w << ");\n";
+        os << "\t\tv = " << (p.conj ? "cmulc" : "cmul") << "(v, " << w
+           << ");\n";
       else
         os << "\t\tv = cscale(v, widen(" << w << "));\n";
     };
@@ -1928,7 +1946,25 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       each(R, apply1);
       os << "\t\treturn v;\n\t}\n";
     }
-    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; }\n};\n\n";
+    if (keep >= 0) {
+      const Pointwise &map = *llvm::find_if(R, [&](const Pointwise &p) {
+        return static_cast<int>(p.arg) == keep;
+      });
+      const std::string w = "r.w" + std::to_string(keep);
+      os << "#ifdef MRLANG_LINES_MANY\n"
+         << "\tMRLANG_DEVICE cplx load_kept(size_t g, unsigned line, unsigned "
+            "row, unsigned col, cplx* slot) const\n"
+         << "\t{\n\t\tconst cplx map = "
+         << (map.pairs ? "pair_of(" + w + ", g)" : w + "[g]") << ";\n"
+         << "\t\tcplx v = " << read << ";\n\n\t\t*slot = map;\n";
+      handed();
+      kept = "map";
+      each(R, apply1);
+      os << "\t\treturn v;\n\t}\n#endif\n";
+      kept = nullptr;
+    }
+    os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; "
+          "}\n};\n\n";
 
     if (!rows) {
       os << "struct Mid {\n\tRun r;\n"
@@ -2104,18 +2140,29 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
     }
-    // The same in two steps, for a sum that stays in shared memory until the last
-    // coil (plane.cuh).
-    const bool cached = d == 2 && !model && !spread;
+    // The same in two steps, for a sum that stays in shared memory until the
+    // last coil (plane.cuh).
     if (cached) {
       os << "#ifdef MRLANG_LINES_MANY\n"
-         << "\tMRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const\n\t{\n";
+         << "\tMRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, "
+            "unsigned row, unsigned col) const\n\t{\n";
       handed();
       each(L, apply1);
-      os << "\t\treturn cscale(v, r.scale);\n\t}\n"
-         << "\tMRLANG_DEVICE double whole(size_t g, cplx v) const\n\t{\n"
+      os << "\t\treturn cscale(v, r.scale);\n\t}\n";
+      if (keep >= 0) {
+        os << "\tMRLANG_DEVICE cplx part_kept(size_t g, cplx v, unsigned line, "
+              "unsigned row, unsigned col, const cplx* slot) const\n"
+           << "\t{\n";
+        handed();
+        kept = "*slot";
+        each(L, apply1);
+        os << "\t\treturn cscale(v, r.scale);\n\t}\n";
+        kept = nullptr;
+      }
+      os << "\tMRLANG_DEVICE double whole(size_t g, cplx v) const\n\t{\n"
          << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
-         << "\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : 0.;\n\n"
+         << "\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : "
+            "0.;\n\n"
          << "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n#endif\n";
     }
     os << "};\n\n";
@@ -2125,12 +2172,16 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       const std::string block = at >= 0  ? "r.kept"
                                 : inside ? "r.entry"
                                          : "(size_t)r.P[0] * r.P[1] * r.P[2]";
-      os << "#ifdef MRLANG_LINES_CALLBACKS\nstruct Calls {\n\n\ttypedef Run R;\n"
+      os << "#ifdef MRLANG_LINES_CALLBACKS\nstruct Calls {\n\n\ttypedef Run "
+            "R;\n"
          << "\tstatic constexpr bool rows = " << (rows ? "true" : "false")
-         << ", kept = " << (at >= 0 ? "true" : "false") << ", centred = "
-         << (centred ? "true" : "false") << ";\n\tstatic constexpr unsigned axes = " << d
-         << ";\n\n\tMRLANG_DEVICE static Run at(const Run& a, const Run& b, size_t k)\n\t{\n"
-         << "\t\tRun r = a;\n\t\tmoved(r.src, a.src, b.src, k);\n\t\tmoved(r.dst, a.dst, b.dst, k);\n";
+         << ", kept = " << (at >= 0 ? "true" : "false")
+         << ", centred = " << (centred ? "true" : "false")
+         << ";\n\tstatic constexpr unsigned axes = " << d
+         << ";\n\n\tMRLANG_DEVICE static Run at(const Run& a, const Run& b, "
+            "size_t k)\n\t{\n"
+         << "\t\tRun r = a;\n\t\tmoved(r.src, a.src, b.src, "
+            "k);\n\t\tmoved(r.dst, a.dst, b.dst, k);\n";
       for (unsigned arg : seen)
         os << "\t\tmoved(r.w" << arg << ", a.w" << arg << ", b.w" << arg << ", k);\n";
       os << "\t\treturn r;\n\t}\n\n"

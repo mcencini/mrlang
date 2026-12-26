@@ -20,6 +20,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / p) for p in ("bench", "src/tests", "tools")]
 
+import card_echoes  # noqa: E402
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from bench_epi import CASES, lattice, leave_free, scene, timed  # noqa: E402
@@ -104,6 +105,9 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--free", type=float, help="GiB of the card left free")
+    parser.add_argument(
+        "--echoes", nargs=2, metavar=("WAY", "DIR"), help="of bench/card_echoes.py"
+    )
     parser.add_argument("--small", action="store_true", help="to try the script")
     parser.add_argument("--all", action="store_true")
     a = parser.parse_args()
@@ -120,6 +124,8 @@ def main():
     device = torch.device(a.device)
     if a.free:
         leave_free(a.free)
+    if a.echoes:
+        card_echoes.beside(*a.echoes)
     out = run(a.step, a.case, device, a.repeats, a.small)
     print(json.dumps({"step": a.step, "case": a.case, "free": a.free, **out}))
 
