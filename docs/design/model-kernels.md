@@ -70,3 +70,21 @@ The same with a budget of 8 GB, and the same T1 maps.
 What is left by hand waits: nothing would get quicker or smaller by it.  The kernels for
 few samples an image are a transform and a sum over samples in shared memory, much like
 gridding, which is a building block of the compiler's own kernels too.
+
+## The product of a volume's fit
+
+`J^H E^H E J` at 192^3 (40 images, 8 coils unknown, 400 radial spokes an image, gridded on
+240^3) takes 1.2 s on an A40.  What one image of one coil moves through the card's slow
+memory, counted on paper in volumes of 57 MB:
+
+| | volumes | why |
+| --- | --- | --- |
+| transforms, there and back | 25 | six passes over the grid, twice the image's points |
+| from the maps to the images and back | 7 | four images share the maps and the coil |
+| gridding | about 4 | the grid is cleared, added to and read (a rough count) |
+
+Transforms take 63 % of the time and run at the memory's speed.  The least of
+[limits.md](limits.md), 0.23 s, would have a transform in two trips, which no kernel does
+for a volume.  Reading the maps inside the first pass, and leaving out the lines outside
+the ball of the samples, would save about a third of the bytes, but only in line kernels
+of our own in place of cuFFT's.
