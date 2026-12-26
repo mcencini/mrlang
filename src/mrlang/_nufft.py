@@ -712,7 +712,10 @@ class _SetWalk(LinearOperator):
                 sure = self.state[self._adds] = False
                 before = (calls["fused"], calls["plain"])
             wait()
-            y = _run(terms[i][1], x, out=into if out is None else None)
+            if out is None:
+                y = _run(terms[i][1], x, out=into)
+            else:  # in slabs of the coils, each adds into the answer where it can
+                y = _run(terms[i][1], x, out=out, add=True)
             if sure is None:
                 one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
                 # On a card: the switch is the card library's.
@@ -722,7 +725,10 @@ class _SetWalk(LinearOperator):
                     and y.is_contiguous()
                     and one_kernel(terms[i][1], x)
                 )
-            out = y if out is None else out.add_(y)
+            if out is None:
+                out = y
+            elif y is not out:
+                out.add_(y)
             del y
         return out
 

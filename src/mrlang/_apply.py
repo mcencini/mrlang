@@ -558,7 +558,8 @@ def _run(
         )
     op = _lattice.stand_in(op, x.device, dtype)
     if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
-        streamed = _stream.run(op, x, _run, None if add else out)
+        onto, into = (out, None) if add else (None, out)
+        streamed = _stream.run(op, x, _run, into, onto)
         if streamed is not None:
             return streamed
     plan = _plan(op, x.device, dtype)
