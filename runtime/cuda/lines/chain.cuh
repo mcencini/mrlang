@@ -102,12 +102,12 @@ MRLANG_DEVICE void chain_side(const Chain& m, const cplx* table, const cplx* alo
 	}
 }
 
-/* Along the whole axis for CUBE_COLUMNS places of a row and S values of the cut one. */
-template <unsigned S, class Op>
+/* Along the whole axis for T places of a row and S values of the cut one. */
+template <unsigned S, unsigned T, class Op>
 MRLANG_DEVICE void chain_turn(const Chain& m, const cplx* table, const Op& op, cplx* grid, cplx* smem,
 		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
 {
-	constexpr unsigned T = CUBE_COLUMNS, all = S * T;
+	constexpr unsigned all = S * T;
 	const Light l = m.other;
 	const unsigned P = l.P, nx = m.P[2], x0 = bx * T, N = m.P[m.axis];
 	const Row Q = row_across(all);
@@ -179,11 +179,11 @@ __global__ MRLANG_REGISTERS(Heavy) void chain_side_kernel(Chain m, const cplx* t
 	chain_side<W, FORWARD>(m, table, along, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <unsigned S, class Op>
+template <unsigned S, unsigned T, class Op>
 __global__ MRLANG_REGISTERS(Heavy) void chain_turn_kernel(Chain m, const cplx* table, Op op, cplx* grid)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	chain_turn<S>(m, table, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	chain_turn<S, T>(m, table, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 /* W = 0 where the chain goes by its passes: slabs asked for (`Tune`), or no such cut. */
@@ -221,19 +221,19 @@ bool launch_chain_side(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 	return true;
 }
 
-template <unsigned S, class Op>
+template <unsigned S, unsigned T, class Op>
 bool launch_chain_turn(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 {
-	static const Room room = room_of(chain_turn_kernel<S, Op>);
+	static const Room room = room_of(chain_turn_kernel<S, T, Op>);
 	const unsigned P = m.P[1 - m.axis];
-	const size_t shared = shared_of(P, S * CUBE_COLUMNS);
+	const size_t shared = shared_of(P, S * T);
 	const cplx* table = twiddles(P);
 
 	if ((nullptr == table)
-			|| (cudaSuccess != cudaFuncSetAttribute(chain_turn_kernel<S, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
+			|| (cudaSuccess != cudaFuncSetAttribute(chain_turn_kernel<S, T, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 		return false;
 
-	chain_turn_kernel<S, Op><<<dim3((m.P[2] + CUBE_COLUMNS - 1) / CUBE_COLUMNS, m.W), cube_threads(P * S * CUBE_COLUMNS, room), shared, stream>>>(m, table, op, grid);
+	chain_turn_kernel<S, T, Op><<<dim3((m.P[2] + T - 1) / T, m.W), cube_threads(P * S * T, room), shared, stream>>>(m, table, op, grid);
 	return true;
 }
 
@@ -251,11 +251,19 @@ bool pass_chain_side(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 template <class Op>
 bool pass_chain_turn(const Chain& m, Op op, cplx* grid, cudaStream_t stream)
 {
+	const auto go = [&](auto s) {
+
+		constexpr unsigned S = decltype(s)::value;
+
+		return (MORE == cube_columns(m.P[1 - m.axis], S)) ? launch_chain_turn<S, MORE>(m, op, grid, stream)
+								: launch_chain_turn<S, FEW>(m, op, grid, stream);
+	};
+
 	switch (m.S) {
-	case 8: return launch_chain_turn<8>(m, op, grid, stream);
-	case 10: return launch_chain_turn<10>(m, op, grid, stream);
-	case 12: return launch_chain_turn<12>(m, op, grid, stream);
-	case 16: return launch_chain_turn<16>(m, op, grid, stream);
+	case 8: return go(std::integral_constant<unsigned, 8>{});
+	case 10: return go(std::integral_constant<unsigned, 10>{});
+	case 12: return go(std::integral_constant<unsigned, 12>{});
+	case 16: return go(std::integral_constant<unsigned, 16>{});
 	default: return false;
 	}
 }
