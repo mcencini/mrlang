@@ -10,7 +10,8 @@ coil maps, the pattern, the vectors of the solver and the axes its priors work
 along, which is why no single operator can take it by itself.
 
 The rule reads what the operators say about their axes (``rules.h``, ``along``)
-and names no kind of scan; the cost model says whether it pays (runtime/common/arrange.h).
+and names no kind of scan; the cost model says whether it pays
+(runtime/common/arrange.h).
 
 Anderson, Tamir et al., arXiv 1809.04195, section IV, solve one place along the
 readout after the other for the same reason.
@@ -294,9 +295,9 @@ def _bits(axes: Sequence[int], rank: int) -> int:
 
 
 def looks(prior, rank: int) -> tuple[int, bool, bool]:
-    """What runtime/common/arrange.h asks about a prior on images of ``rank`` axes: those
-    along which it looks from one voxel to another, as bits, whether it has arrays for
-    the whole image, and whether C++ may run its step a place at a time (sweep.h)."""
+    """What runtime/common/arrange.h asks about a prior on images of ``rank`` axes: as
+    bits, those along which it looks from one voxel to another; whether it has arrays
+    for the whole image; whether C++ may run its step a place at a time (sweep.h)."""
     from . import priors  # made on top of the solvers
     from ._denoiser import Denoiser
 
@@ -314,15 +315,25 @@ def looks(prior, rank: int) -> tuple[int, bool, bool]:
         if any(type(p) not in known for p in prior.priors):
             return EVERY, False, False
         each = [looks(p, rank) for p in prior.priors]
-        return functools.reduce(int.__or__, (e[0] for e in each)), any(e[1] for e in each), False
+        return (
+            functools.reduce(int.__or__, (e[0] for e in each)),
+            any(e[1] for e in each),
+            False,
+        )
     follows = kind in (priors.L1, priors.L2, priors.NonNegative, priors.Wavelet)
-    axes = *(getattr(prior, "axes", None) or ()), *(getattr(prior, "joint_axes", None) or ())
+    axes = *(getattr(prior, "axes", None) or ()), *(
+        getattr(prior, "joint_axes", None) or ()
+    )
     if kind is priors.LocallyLowRank:
         # Without joint axes every other one is.  A weight by the number of blocks is
         # that of the whole image (`_places._weighed`), if it is a number.
         whole = prior.scaled and torch.is_tensor(prior.weight)
         return EVERY if prior.joint_axes is None else _bits(axes, rank), whole, False
-    known = priors.TotalVariation, priors.TotalGeneralizedVariation, priors.LocallySparse
+    known = (
+        priors.TotalVariation,
+        priors.TotalGeneralizedVariation,
+        priors.LocallySparse,
+    )
     if follows or kind in known:
         arrays = kind is not priors.LocallySparse and any(
             torch.is_tensor(v) and v.numel() != 1 for v in vars(prior).values()

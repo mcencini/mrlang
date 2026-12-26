@@ -995,6 +995,7 @@ class Apart:
     corner = 0  # not one of the planes that ``_layout.plan`` turns
     pairs = True  # no maps for C++ to copy: ``fill`` brings a part (``_native.py``)
     order = (2, 0, 1)
+
     def __init__(self, own: Lines, shape) -> None:
         self.own, self.shape, self.coils = own, tuple(shape), own.coils
         self.image = (own.nx, own.nz, own.ny)

@@ -10,8 +10,6 @@ from __future__ import annotations
 import math
 import os
 
-import torch
-
 from ._call import extension
 
 COMPLEX = 8  # bytes of a complex64 value
