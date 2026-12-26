@@ -184,10 +184,10 @@ def _line_normal(C, G, psf: torch.Tensor, centred: bool) -> LinearOperator | Non
     d = len(spatial)
     over = (*spatial[:-1], psf.shape[-1])
     full, n = (*C.oshape[:2], *over), d + 2
-    if not centred:
+    if centred:
         # Between the transforms there and back only frequencies count, not signs.
-        psf = torch.fft.fftshift(psf, -1)
-        G = torch.fft.fftshift(G, tuple(range(1, d)))
+        psf = torch.fft.ifftshift(psf, -1)
+        G = torch.fft.ifftshift(G, tuple(range(1, d)))
     parts = [psf]
     if d == 3:
         each = [_factors(p) for p in psf.reshape(-1, *over)]
@@ -199,9 +199,9 @@ def _line_normal(C, G, psf: torch.Tensor, centred: bool) -> LinearOperator | Non
     phase = [_along(Diagonal, p.contiguous(), full) for p in parts]
     G = G.expand(-1, *over[:-1], 1).contiguous()
     A = (
-        FFT(full, axes=range(2, n - 1), centred=True)
+        FFT(full, axes=range(2, n - 1), centred=False)
         @ functools.reduce(operator.matmul, phase)
-        @ FFT(full, axes=n - 1, centred=True)
+        @ FFT(full, axes=n - 1, centred=False)
         @ Resize(full, C.oshape)
         @ C
     )
