@@ -741,11 +741,14 @@ template <class V> int64_t pogm(V &v, Fista &f) {
                     real(-now.of_x - now.of_old),
                     real(-then.of_new),
                     real(then.of_old)};
-    const bool look = f.tol > 0 && i % f.check == 0;
-    if (look || !v.through(*f.normal, x, leap, &Leap::g, f.n)) {
+    const bool still = i == 0 && !f.started; // N 0 = 0
+    const bool look = f.tol > 0 && i % f.check == 0 && !still;
+    if (look || still || !v.through(*f.normal, x, leap, &Leap::g, f.n)) {
       if (shares)
         v.flush();
-      if (apply(v, *f.normal, x, FISTA_G))
+      if (still)
+        v.combine(false, 0.0, buffers[x], buffers[FISTA_G], f.n);
+      else if (apply(v, *f.normal, x, FISTA_G))
         return -1;
       if (look) {
         v.distance(buffers[FISTA_G], b, S0, f.n);
@@ -793,7 +796,8 @@ template <class V> int64_t fista(V &v, Fista &f) {
     return 0;
   if (f.started && prox(v, buffers, *f.prior, 0, x, f.shrinks[0], 0, f.hooks))
     return -1;
-  v.combine(false, 1.0, buffers[x], buffers[z], f.n);
+  if (f.started)
+    v.combine(false, 1.0, buffers[x], buffers[z], f.n);
   if (f.tol > 0)
     v.norm(b, S1, f.n);
   double t = longer(1.0);
@@ -805,13 +809,15 @@ template <class V> int64_t fista(V &v, Fista &f) {
   const bool shares =
       f.prior->coefficients >= 0 && buffers[f.prior->coefficients] == buffers[FISTA_G];
   for (int64_t i = 0; i < f.iters; ++i) {
-    const bool look = f.tol > 0 && i % f.check == 0;
+    const bool still = i == 0 && !f.started; // N 0 = 0
+    const bool look = f.tol > 0 && i % f.check == 0 && !still;
     // z -= step (N z - b), where N z need not be an array.
-    const bool through = !look && v.through(*f.normal, z,
-                                            Descend{static_cast<cx *>(buffers[z]), nullptr,
-                                                    static_cast<cx *>(b), real(f.steps[i])},
-                                            &Descend::g, f.n);
-    if (!through) {
+    const bool through = !look && !still &&
+                         v.through(*f.normal, z,
+                                   Descend{static_cast<cx *>(buffers[z]), nullptr,
+                                           static_cast<cx *>(b), real(f.steps[i])},
+                                   &Descend::g, f.n);
+    if (!through && !still) {
       if (shares)
         v.flush();
       if (apply(v, *f.normal, z, FISTA_G))
@@ -830,7 +836,10 @@ template <class V> int64_t fista(V &v, Fista &f) {
       }
     }
     if (!through) {
-      v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n);
+      if (still)
+        v.combine(false, f.steps[0], b, buffers[z], f.n);
+      else
+        v.descend(buffers[z], buffers[FISTA_G], b, f.steps[i], f.n);
       if (shares)
         v.flush();
     }

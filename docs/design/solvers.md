@@ -448,6 +448,31 @@ takes no longer than a copy. The gradients by the learned numbers change by 1e-5
 2e-4, those by the data by 8e-4: at an entry whose magnitude is just at the threshold the
 derivative jumps.
 
+### What a step does beside its products
+
+Traced on an A40 (23f5f443), Cartesian lines, 8 coils, ms an iteration:
+
+| | products | everything else | of which |
+|---|---|---|---|
+| FISTA, wavelets, 256^3 | 19.2, one | 3.7 | wavelets there and back 2.1, `z -= s (g - b)` 0.92, momentum 0.74 |
+| ADMM, total variation, 192^3 | 51.8, five | 10.8 | conjugate gradients 6.5, the prior and its right-hand side 2.6 |
+
+The products were still by lines there; by planes at 256^3 one takes about 11. The card
+waits for the host 1 to 2 % of the time. The vector passes move their arrays at 545 to
+580 GB/s, all that the memory has, so only fewer trips would help. What is left to join:
+
+- the momentum in the last level of the wavelet, 4 arrays in place of 5: 0.35 ms;
+- the gradient step in the product's last store, 3 arrays in place of 5: 0.45 ms. Or in
+  the first level of the wavelet, but its coefficients then need an array of their own.
+- In conjugate gradients nothing: with one pass for x, r and p the next one has to read r
+  for the two inner products that this needs, 11 arrays either way.
+
+Together 5 to 6 % of a FISTA step, for a change in every line kernel and in the wavelets.
+Not built.
+
+FISTA from a zero start makes one product less than it has iterations: the first is of
+zeros. This holds for the solves behind its gradients too, which start there.
+
 ### A stack of images
 
 The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior
