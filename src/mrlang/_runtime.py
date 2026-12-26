@@ -273,6 +273,8 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             room = lib.mrlang_cuda_nufft_room
             room.restype = ctypes.c_int64
             room.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.mrlang_cuda_nufft_bits.restype = ctypes.c_int64
+            lib.mrlang_cuda_nufft_bits.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             lib.mrlang_cuda_nufft_tune.argtypes = [ctypes.c_int, ctypes.c_int]
             lib.mrlang_cuda_nufft_tune.restype = None
             lib.mrlang_cuda_nufft_stages.argtypes = [ctypes.c_void_p]
@@ -456,6 +458,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 lib.mrlang_cuda_turned.argtypes = [
                     *(*there, *there, ctypes.POINTER(i64)),
                     *(ctypes.c_int, ptr),
+                ]
+                table, num = ctypes.POINTER(i64), ctypes.c_int
+                lib.mrlang_cuda_turned_within.argtypes = [
+                    *(ptr, i64, table, table, table, num, num, ptr),
+                    *(ctypes.POINTER(num), ptr),
                 ]
         _SOLVERS[kind, wide] = lib
     return _SOLVERS[kind, wide]
@@ -1199,7 +1206,8 @@ def tune_lines(**settings: int) -> dict[str, int]:
     too), and ``upto``, the pass after which a
     kernel stops (1 to 5, 0 for all; wrong answers, for timing each pass),
     and ``slabs``, how many slabs of the first axis the passes along the
-    inner axes are taken in (0: the default of 4; 1: the whole volume), and
+    inner axes are taken in (0: the default of 4; 1: the whole volume; asked for,
+    a volume is never taken in the three passes of cube.cuh), and
     ``keep``, with which a kernel adds its answer to what the output holds.
     ``threads`` 0 is the measured choice by length."""
     libs = line_libraries()

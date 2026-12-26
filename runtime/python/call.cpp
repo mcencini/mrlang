@@ -550,6 +550,7 @@ PyMethodDef functions[] = {
         "items_at_once", "items_at_once(card, items, each, whole, beside, vectors, threads, "
                          "asked): of a solve; 0 for all"),
     answers<mrlang::cost::scattered>("scattered", "scattered(count, copy, budget, inside)"),
+    answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),
     answers<mrlang::cost::copied_on_card>("copied_on_card",
                                           "copied_on_card(applications, copy, points, spare)"),
     answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),

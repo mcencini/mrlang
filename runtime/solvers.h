@@ -72,6 +72,7 @@ struct Step {
   // Null, or a weight (coils, places, ...) that lies in memory in another
   // order of its axes, and is brought into this one a few places at a time.
   const Gather *gather;
+  int64_t begin[2]; // of what it reads and writes, in bytes from their buffers' start
 };
 
 /// The input may be written over, and may be the output; the answer is added to what
@@ -133,13 +134,15 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
   for (int64_t i = 0; i < A.count; ++i) {
     Step &s = A.steps[i];
     const int32_t in = named(s.in), out = named(s.out);
+    void *const from = static_cast<char *>(A.buffers[in]) + s.begin[0];
+    void *const to = static_cast<char *>(A.buffers[out]) + s.begin[1];
     switch (s.kind) {
     case LINES:
     case KERNEL: {
       // A memref starts with two pointers to its data.
-      s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[in]);
+      s.args[0] = s.args[1] = reinterpret_cast<int64_t>(from);
       int64_t *o = s.args + s.output_slot;
-      o[0] = o[1] = reinterpret_cast<int64_t>(A.buffers[out]);
+      o[0] = o[1] = reinterpret_cast<int64_t>(to);
       if (s.kind == LINES) {
         const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
         Ends *const ends = A.ends && A.ends->parts ? A.ends : nullptr;
@@ -147,7 +150,7 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
           return bad;
         break;
       }
-      if (int bad = s.gather ? v.spread(s, A.buffers[in], A.buffers[out]) : launch(s, s.args))
+      if (int bad = s.gather ? v.spread(s, from, to) : launch(s, s.args))
         return bad;
       break;
     }
@@ -156,7 +159,7 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
         return bad;
       break;
     default:
-      v.combine(s.kind == ADD, s.factor, A.buffers[in], A.buffers[out], s.size);
+      v.combine(s.kind == ADD, s.factor, from, to, s.size);
     }
   }
   return 0;
@@ -405,11 +408,14 @@ enum ProxKind : int32_t {
   PROX_SCALE = 2, // z / (1 + weight step)
   PROX_CLAMP = 3, // the parts of z are at least zero
   PROX_LOW_RANK = 4,
-  PROX_WAVELET = 5, // soft thresholding of a transform, on a shifted grid
-  PROX_TANGENT = 6, // the derivative of PROX_SOFT, at a point
-  PROX_ABOVE = 7,   // z is real, and at least `weight`
-  PROX_LIST = 8,    // `count` steps one after the other, each on a part of z
-  PROX_AVERAGE = 9, // the mean of `count` steps, each `count` times as long, on one z
+  PROX_WAVELET = 5,     // soft thresholding of a transform, on a shifted grid
+  PROX_TANGENT = 6,     // the derivative of PROX_SOFT, at a point
+  PROX_ABOVE = 7,       // z is real, and at least `weight`
+  PROX_LIST = 8,        // `count` steps one after the other, each on a part of z
+  PROX_AVERAGE = 9,     // the mean of `count` steps, each `count` times as long, on one z
+  PROX_NORMALIZED = 10, // the step each[0] of z over its norms, times these
+  PROX_BALL = 11,       // sizes of at most `weight`, over the joint entries of `layout`
+  PROX_BOX = 12,        // both parts of z between `weight` and `high`
 };
 
 constexpr int MAX_RANK = 8;
@@ -435,12 +441,15 @@ struct Prox {
                          // PROX_LOW_RANK its working memory, for PROX_AVERAGE see
                          // `average`, else -1
   void *point;           // PROX_TANGENT: where the derivative is taken.  With one,
-                         // PROX_LOW_RANK and PROX_WAVELET are `prox_back` there
+                         // PROX_LOW_RANK and PROX_WAVELET are `prox_back` there.
+                         // PROX_NORMALIZED: a double for every norm,
+                         // given if `ahead`, else the room for them
   Prox *each;            // PROX_LIST, PROX_AVERAGE: none of them PROX_HOST
   int64_t from;          // in such a list, the first entry of its part
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
   void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
   int64_t ahead;         // PROX_WAVELET at a point: the derivative, not its transpose
+  double high;           // PROX_BOX
 };
 
 using HostProx = int (*)(void *context, int32_t prior, int32_t buffer, double step);
@@ -531,6 +540,20 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
   }
   if (g.kind == PROX_AVERAGE)
     return average(v, buffers, g, index, z, step, turn, hooks);
+  if (g.kind == PROX_NORMALIZED) {
+    void *const whole = buffers[z];
+    cx *const own = static_cast<cx *>(whole) + g.from;
+    double *const norms = static_cast<double *>(g.point);
+    if (g.ahead)
+      v.scale(own, norms, g.layout, true);
+    else
+      v.normalize(own, norms, g.layout);
+    buffers[z] = own;
+    const int bad = prox(v, buffers, g.each[0], index, z, step, turn, hooks);
+    buffers[z] = whole;
+    v.scale(own, norms, g.layout, false);
+    return bad;
+  }
   const double t = g.weight * step;
   const int64_t *shift =
       g.shifts ? g.shifts + (turn < g.shift_count ? turn : g.shift_count - 1) * g.rank : nullptr;
@@ -556,6 +579,12 @@ int prox(V &v, void **buffers, Prox &g, int32_t index, int32_t z, double step, i
     return 0;
   case PROX_ABOVE:
     v.above(a, g.weight, g.size);
+    return 0;
+  case PROX_BALL:
+    v.shrink(a, g.weight, g.layout, true);
+    return 0;
+  case PROX_BOX:
+    v.boxed(a, g.weight, g.high, g.size);
     return 0;
   case PROX_TANGENT:
     if (t > 0)
@@ -911,12 +940,13 @@ struct Split {
   int32_t kept, field; // with a grid: room for the factors of Shorter or
   int64_t each;        // Leaning, and how far apart those of the directions are
   Prox *second;        // null without a field, in buffer `field`
-  int64_t half;        // one array, in half precision: see halves.h
+  int32_t half;        // one array, in half precision: see halves.h
+  int32_t pairs;       // an entry is two real numbers, each shrunk by itself (one array only)
 };
 
 /// out = of_g g + of_z z + of_w w, for z = prox(w)
 template <class V, class W, class O>
-void blend(V &v, const Prox &g, double t, const Blend<W, O> &b) {
+void blend(V &v, const Prox &g, double t, const Blend<W, O> &b, bool pairs = false) {
   if (g.kind == PROX_CLAMP)
     v.run(Blended<true, W, O>{b, 0}, g.size, {}, {}, false);
   else if (g.kind == PROX_SCALE || t <= 0)
@@ -928,7 +958,10 @@ void blend(V &v, const Prox &g, double t, const Blend<W, O> &b) {
   else {
     if (g.rank <= MAX_RANK && g.shape[0] > 0)
       v.shaped(g.rank, g.shape); // for the very next one, which takes it
-    v.shrunk(b.w, t, g.layout, Shrunk<W, O>{b});
+    if (pairs)
+      v.shrunk_pairs(b.w, t, g.layout, Shrunk<W, O>{b});
+    else
+      v.shrunk(b.w, t, g.layout, Shrunk<W, O>{b});
   }
 }
 
@@ -1014,7 +1047,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
                                       {static_cast<cx *>(out)},
                                       real(of_g),
                                       real(of_z),
-                                      real(of_w)});
+                                      real(of_w)},
+            s.pairs != 0);
     });
   };
   // w = of_g g + of_z z + of_w w, all of it
@@ -1022,7 +1056,8 @@ template <class V> int64_t admm(V &v, Admm &f) {
     held_in(s, [&](auto w) {
       using W = decltype(w);
       const real a = real(of_g), b = real(of_z), c = real(of_w);
-      blend(v, *s.prox, s.prox->weight / rho, Blend<W, W>{w, static_cast<cx *>(g), w, a, b, c});
+      blend(v, *s.prox, s.prox->weight / rho, Blend<W, W>{w, static_cast<cx *>(g), w, a, b, c},
+            s.pairs != 0);
       if (!s.second)
         return;
       w = w + s.grid->rank * f.n; // the part for E v
@@ -1051,6 +1086,16 @@ template <class V> int64_t admm(V &v, Admm &f) {
       return Shorter<decltype(w)>{w, c, f.n, s.each};
     };
     held_in(s, [&](auto w) {
+      if (s.pairs) { // total variation alone: no point and no field
+        auto *c = static_cast<cx *>(room);
+        const double t = s.prox->weight / rho;
+        if (!there && t > 0)
+          v.shrunk_pairs(w, t, s.prox->layout, Keep<cx>{c, shared});
+        else if (!there)
+          v.zero(c, f.n * (s.each ? s.grid->rank : 1));
+        const ShorterPairs<decltype(w)> z{w, c, f.n, s.each};
+        return act(z, z);
+      }
       auto both = [&](auto make, auto *c, int64_t apart) {
         const auto z = make(*s.prox, w, c);
         act(z, s.second ? make(*s.second, w + s.grid->rank * f.n, c + apart) : z);

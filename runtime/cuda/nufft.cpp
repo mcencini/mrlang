@@ -230,6 +230,14 @@ int64_t mrlang_cuda_nufft_room(void *handle, const MrlangTransform *how) {
   }
 }
 
+// Bytes for `touched` of a transform, 0 for none.
+__attribute__((visibility("default")))
+int64_t mrlang_cuda_nufft_bits(void *handle, const MrlangTransform *how) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+  return h->sorted ? (int64_t)mrlang_sense_bits(h->plan, *how) : 0;
+}
+
 __attribute__((visibility("default")))
 int mrlang_cuda_nufft_apply(void *handle, const MrlangTransform *how) {
   auto *h = static_cast<Handle *>(handle);

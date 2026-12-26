@@ -12,6 +12,7 @@ prints its time and the peak memory beyond what it started with::
     python bench_volume_t1.py FOLDER steps [cpu|cuda] [8G]
     python bench_volume_t1.py FOLDER compare
 
+``BETWEEN=3e-4``: the images interpolated between a few times, so closely.
 ``GRIDS=5,1``: 5 Newton steps on half the side, then 1 on the full grid.
 ``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``INNER=5x3`` its iterations,
 ``8x3,5x3`` on each grid, ``5x3+20x3,5x3`` in each Newton step on the first,
@@ -26,7 +27,8 @@ grid gain it: ``INNER=10x3,5x3`` 56 s, +0.5, +0.6, -1.2 %, ``10x5,5x3`` 76 s, -0
 ``INNER=5x3+5x3+5x3+5x3+20x3,1x4``: 35 s, +1.0, +0.6, -2.8 %, errors 0.75 to 0.84 of
 those of 5x3. Begun on a quarter, ``GRIDS=5,1,1``:
 ``INNER=5x3+5x3+5x3+5x3+20x3,20x3,1x4`` 26 s, +0.1, +0.6, -1.7 %;
-``INNER=5x3+5x3+5x3+5x3+20x3,8x3,1x4`` 19 s, +0.3, +0.7, -2.6 %.
+``INNER=5x3+5x3+5x3+5x3+20x3,8x3,1x4`` 19 s, +0.3, +0.7, -2.6 %,
+with ``BETWEEN=3e-4`` 7.8 s, +0.7, +1.0, -2.7 %.
 """
 
 import math
@@ -55,7 +57,8 @@ def times() -> torch.Tensor:
 
 
 def model(spatial):
-    return mr.LookLocker(times(), spatial)
+    between = float(os.environ.get("BETWEEN", "0")) or None
+    return mr.LookLocker(times(), spatial, interpolate=between)
 
 
 def truth(n: int):

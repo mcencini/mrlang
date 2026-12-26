@@ -416,7 +416,7 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
         E = mr.Sense(maps, mask=mask.expand(nz, ny)[:, :, None].float())
     A = mr.FieldCorrected(E, field, times[:, None].float())
     monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
-    made = A.own._as_train()
+    made = A.own._as_train(whole=False)
     y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
     want = A.N(x), A(x), A.H(y)
 
