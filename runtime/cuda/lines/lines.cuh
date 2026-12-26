@@ -605,7 +605,7 @@ MRLANG_DEVICE void strided_block(const Geom& m, L l, const cplx* table, const Op
  * loads, and gives the value at a frequency (`mid`), and `out` stores.  One trip
  * through the card's memory for the two passes `in` and `out` are otherwise. */
 template <class In, class Out>
-struct Turned {
+struct ThereAndBack {
 
 	In in;
 	Out out;
@@ -631,7 +631,7 @@ MRLANG_DEVICE void turned_block(const Geom& m, L l, const cplx* table, const In&
 	const size_t x0 = bx * T, from = x0 + by * m.O_in, to = x0 + by * m.O_out;
 	const unsigned live = (m.nx - x0 < T) ? (unsigned)(m.nx - x0) : T;
 	cplx* tile = staged(smem, table, l, tid, nthreads);
-	const Turned<In, Out> op = { in, out, from, m.S_in, (unsigned)by, (unsigned)x0 };
+	const ThereAndBack<In, Out> op = { in, out, from, m.S_in, (unsigned)by, (unsigned)x0 };
 
 	ahead(P, T, tid, nthreads,
 		[&](unsigned j, unsigned c) { return (c < live) ? load_at(in, from + j * m.S_in + c, j, (unsigned)by, (unsigned)x0 + c, 0) : czero(); },
