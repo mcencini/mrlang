@@ -296,6 +296,48 @@ def _of_sets(
     return out
 
 
+def _over_axes(
+    maps,
+    readout,
+    psf,
+    mask,
+    positions,
+    weights,
+    bases,
+    centred,
+    storage,
+    image_shape,
+    kernels,
+    sets,
+    phase,
+    wave,
+) -> LinearOperator:
+    """``Wave`` over several extra axes, one operator an item
+    (``_encodings._over_axes``)."""
+    from . import _encodings
+
+    if weights is not None and positions is None:
+        raise ValueError("weights go with positions")
+    read = _coils.read_sets if sets else _coils.read_maps
+    maps = read(maps, kernels, image_shape)
+    spatial = tuple(maps.shape[1 + sets :])
+    if image_shape is not None and tuple(image_shape) == spatial:
+        image_shape = None
+    psf = _spread(psf, readout, spatial, wave, maps.device)
+
+    def encode(maps, traj=None, **how):
+        return Wave(maps, readout, psf, centred=centred, **how)
+
+    if mask is not None:
+        mask = torch.as_tensor(mask).to(maps.device)
+    if positions is not None:
+        positions = torch.as_tensor(positions).to(maps.device)
+    given = maps, image_shape, mask, None, weights, bases, storage, positions, {}
+    over = tuple(psf.shape[-len(spatial) :])
+    how = {"sets": sets, "phase": phase, "encode": encode, "over": over}
+    return _encodings._over_axes(*given, **how)
+
+
 def Wave(  # noqa: N802
     maps: torch.Tensor,
     readout: int,
@@ -304,7 +346,7 @@ def Wave(  # noqa: N802
     mask: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
     weights: torch.Tensor | None = None,
-    basis: torch.Tensor | None = None,
+    basis: torch.Tensor | Sequence[torch.Tensor | None] | None = None,
     centred: bool = True,
     storage: torch.dtype | None = None,
     image_shape: Sequence[int] | None = None,
@@ -340,7 +382,9 @@ def Wave(  # noqa: N802
         With positions.
     basis : tensor ``(coefficients, frames)``, optional
         Temporal basis (wave shuffling): the image is then
-        ``(coefficients, [z,] y, x)`` and the samples have frames.
+        ``(coefficients, [z,] y, x)`` and the samples have frames.  A tuple, one
+        entry an axis in front of the samples', as for ``mr.Sense``: ``None`` for
+        frames or contrasts of their own.
     centred : bool
         Centred transforms.  They are unitary either way, as every FFT of
         mrlang (BART's ``wave`` is uncentred and unnormalised, ``wshfl``
@@ -355,6 +399,23 @@ def Wave(  # noqa: N802
         ``psf`` may have an axis of the sets in front: slices excited together lie
         where the gradient wave has turned them by another phase.
     """
+    if isinstance(basis, tuple | list):
+        return _over_axes(
+            maps,
+            readout,
+            psf,
+            mask,
+            positions,
+            weights,
+            tuple(basis),
+            centred,
+            storage,
+            image_shape,
+            kernels,
+            sets or slice_phase is not None,
+            slice_phase,
+            wave,
+        )
     if sets or slice_phase is not None:
         given = maps, readout, psf, mask, positions, weights, basis, centred, storage
         return _of_sets(*given, image_shape, kernels, slice_phase, wave)

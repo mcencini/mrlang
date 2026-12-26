@@ -660,8 +660,11 @@ def _over_axes(
     each=False,
     sets=False,
     phase=None,
+    encode=None,
+    over=None,
 ):
-    """``Sense`` over several extra axes: see ``basis`` there.
+    """``Sense`` over several extra axes: see ``basis`` there.  ``encode``: another
+    encoding with its arguments (``mr.Wave``), whose k-space is ``over`` such sizes.
 
     bartorch's encoding axes (src/bartorch/linop/_sense.py, ``_item_vector``
     and ``_encoding_placement``): an axis the image and the sampling both
@@ -705,7 +708,7 @@ def _over_axes(
     if sets:
         inner = (maps.shape[0], *inner)
     if phase is not None:
-        given = sampling, mask is not None, positions, maps.shape[0], spatial
+        given = sampling, mask is not None, positions, maps.shape[0], over or spatial
         phase = _phase_of(phase, maps, sizes, *given)
         phase = phase.movedim(0, n)  # an item's are (sets, [frames,] ...)
         for j in items:
@@ -724,7 +727,8 @@ def _over_axes(
         return a.reshape(count, *((frames,) if kept else ()), *a.shape[n:])
 
     if (
-        mask is not None
+        encode is None
+        and mask is not None
         and kept
         and items
         and not each
@@ -766,7 +770,8 @@ def _over_axes(
         whole._make_normal = normal
         return whole
     if (
-        mask is not None
+        encode is None
+        and mask is not None
         and items
         and not kept
         and weights is None
@@ -802,7 +807,7 @@ def _over_axes(
             table[i]
         )
         blocks.append(
-            Sense(
+            (encode or Sense)(
                 maps,
                 weights=None if weights is None else weights[i],
                 basis=B,
@@ -855,7 +860,8 @@ def _over_axes(
         back[j] = len(items) + 1 + place
     out = (len(items), *back, *range(n + 1, len(laid)))
     whole = Permute(laid, out) @ R @ E
-    if count > 1 and mask is not None and phase is not None and maps.dim() == 4:
+    lines = encode is None and mask is not None and maps.dim() == 4
+    if lines and count > 1 and phase is not None:
         # Whole lines of slices excited together: frames, contrasts and repetitions
         # beside each other in one kernel, as those of one slice are.
         P = Permute(shape, (behind, *(at[j] for j in (*kept, *items)), n + 1, n + 2))

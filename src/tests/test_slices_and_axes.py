@@ -250,3 +250,58 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
             cplx(SETS, COILS, 12, 16), mask=lines, slice_phase=unit(SETS, 12, 1)
         )
         assert rel(A.N(x), A.H(A(x))) < 1e-6 and made[-1] is None
+
+
+@pytest.mark.parametrize("axes", AXES.values(), ids=AXES)
+@pytest.mark.parametrize("sets", [False, True])
+@pytest.mark.parametrize("kind", ["mask", "positions"])
+@pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
+def test_waves_beside_other_axes(spatial, kind, sets, axes):
+    """Every entry of the axes as a wave encodes it alone."""
+    sizes, d, readout = (5, 4)[: len(axes)], len(spatial), 20
+    lead, over = (SETS,) if sets else (), (*spatial[:-1], readout)
+    maps, psf = cplx(*lead, COILS, *spatial), unit(*lead, *over)
+    basis = tuple(
+        None if k is None else torch.linalg.qr(cplx(n, n))[0][:k].contiguous()
+        for k, n in zip(axes, sizes, strict=True)
+    )
+    if kind == "mask":
+        along, given = (*spatial[:-1], 1), {}
+        table = {"mask": (torch.rand(*sizes, *along) < 0.6).float()}
+    else:
+        grid, along = spatial[:-1], (4,)
+        some = [torch.randperm(math.prod(grid))[:4] for _ in range(math.prod(sizes))]
+        some = torch.stack(torch.unravel_index(torch.stack(some), grid), -1)
+        table = {"positions": some.reshape(*sizes, 4, d - 1)}
+        table["weights"], given = torch.rand(*sizes, 4) + 0.5, {}
+    if sets:
+        given = {"sets": True, "slice_phase": unit(SETS, *along)}
+    A = mr.Wave(maps, readout, psf, basis=basis, **table, **given)
+    x, n = cplx(*A.ishape), len(sizes)
+    behind = max((i for i, B in enumerate(basis) if B is None), default=-1) + 1
+    v = x.movedim(behind, 0) if sets else x[None]
+    for i, B in enumerate(basis):
+        if B is not None:
+            v = torch.tensordot(B.T, v.movedim(i + 1, 0), 1).movedim(0, i + 1)
+    y = A(x)
+    for at in torch.cartesian_prod(*map(torch.arange, sizes)).reshape(-1, n).tolist():
+        one = {k: w[tuple(at)] for k, w in table.items()}
+        each = v[(slice(None), *at)]
+        want = mr.Wave(maps, readout, psf, **one, **given)(each if sets else each[0])
+        assert rel(y[(slice(None), *at)], want) < 1e-5
+    z = cplx(*A.oshape)
+    a, b = torch.vdot(z.flatten(), y.flatten()), torch.vdot(
+        A.H(z).flatten(), x.flatten()
+    )
+    assert abs(a - b) < 1e-4 * abs(a)
+    assert rel(A.N(x), A.H(y)) < 1e-5
+
+
+def test_wave_of_frames_with_maps_kept_as_kernels():
+    core = cplx(COILS, 4, 5, 5)
+    maps, psf = mr.kernels_to_maps(core, (6, 8, 10)), unit(6, 8, 20)
+    how = {"mask": (torch.rand(3, 6, 8, 1) < 0.6).float(), "basis": (None,)}
+    B = mr.Wave(maps, 20, psf, **how)
+    A = mr.Wave(core, 20, psf, kernels=True, image_shape=B.ishape, **how)
+    x = cplx(*B.ishape)
+    assert rel(A(x), B(x)) < 1e-6 and rel(A.N(x), B.N(x)) < 1e-6
