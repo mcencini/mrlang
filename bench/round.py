@@ -23,6 +23,9 @@ sketch       64 random sums of the result: the distance between those of two rou
              that of their images, to some 10 %
 noise        the same distance between two processes of one round
 
+A case without a reference (training) has got worse if its result moved by more than
+1e-2.  Where the result got worse, less time or memory is not listed as better.
+
 A time counts as slower beyond 3 % and beyond twice the spread of either round.  With
 ``--before`` (the ``src`` of the earlier code) such a case then runs in turns with the
 earlier code, now, on the same card, and only that decides.
@@ -46,6 +49,7 @@ SLOWER, LARGER, WORSE = (0.03, 0.02), (0.03, 4), (0.02, 1e-6)
 #: Of the whole card: it differs by up to 270 MiB between identical processes (A40).
 CARD_LARGER = (0.03, 300)
 MOVED = 1e-4
+OTHER = 1e-2  # for a case without an error; training moves by 1e-3 between rounds
 MEMORY = ("peak_mib", "held_mib", "setup_mib", "card_mib")
 
 
@@ -366,6 +370,28 @@ def report(old: dict, new: dict) -> int:
     worse += [f"{name}: no longer there" for name in old if name not in new]
     for name in both(old, new):
         was, now = old[name], new[name]
+        # The result first: how fast a worse one comes is no gain.
+        far = distance(now["sketch"], was["sketch"])
+        differs = f"{name}: the result differs by {far:.1e}"
+        wrong = False
+        known = was["error"] is not None and now["error"] is not None
+        if known:
+            text = f"{name}: error {was['error']:.3g} to {now['error']:.3g}"
+            text += f" (against {now['reference']})"
+            # Not a number is worse than any number.
+            wrong = not now["error"] <= was["error"] + max(
+                WORSE[0] * was["error"], WORSE[1]
+            )
+            if wrong:
+                worse.append("less accurate  " + text)
+            elif beyond(now["error"], was["error"], WORSE):
+                better.append("more accurate  " + text)
+        if not known and not far <= OTHER:
+            wrong = True
+            worse.append(f"another result  {differs}, and nothing tells which is right")
+        elif not far <= max(MOVED, 5 * was["noise"], 5 * now["noise"]):
+            other.append(differs)
+        gains = [] if wrong else better
         before, after, noise = times(was, now)
         text = f"{name}: {before:.2f} to {after:.2f} ms"
         text += f" ({100 * (after / before - 1):+.0f} %, noise {100 * noise:.0f} %)"
@@ -374,7 +400,7 @@ def report(old: dict, new: dict) -> int:
         if beyond(before, after, (noise, SLOWER[1])):
             worse.append("slower  " + text + peaks)
         elif beyond(after, before, (noise, SLOWER[1])):
-            better.append("faster  " + text + peaks)
+            gains.append("faster  " + text + peaks)
         for key in MEMORY:
             if key in was and key in now:
                 text = f"{name}: {key[:-4]} {was[key]:.0f} to {now[key]:.0f} MiB"
@@ -382,20 +408,7 @@ def report(old: dict, new: dict) -> int:
                 if beyond(was[key], now[key], least):
                     worse.append("larger  " + text)
                 elif beyond(now[key], was[key], least):
-                    better.append("smaller " + text)
-        if was["error"] is not None and now["error"] is not None:
-            text = f"{name}: error {was['error']:.3g} to {now['error']:.3g}"
-            text += f" (against {now['reference']})"
-            # Not a number is worse than any number.
-            if not now["error"] <= was["error"] + max(
-                WORSE[0] * was["error"], WORSE[1]
-            ):
-                worse.append("less accurate  " + text)
-            elif beyond(now["error"], was["error"], WORSE):
-                better.append("more accurate  " + text)
-        far = distance(now["sketch"], was["sketch"])
-        if not far <= max(MOVED, 5 * was["noise"], 5 * now["noise"]):
-            other.append(f"{name}: the result differs by {far:.1e}")
+                    gains.append("smaller " + text)
     for title, lines in (("Worse", worse), ("Better", better), ("Also", other)):
         if lines:
             print(f"{title}:", *lines, sep="\n  ")
@@ -419,7 +432,11 @@ def table(old: dict, new: dict) -> None:
         cells += [f"{100 * now['spread']:.1f} %"]
         cells += [f"{was['peak_mib']:.0f}" if "ms" in was else ""]
         cells += [f"{now['peak_mib']:.0f}", str(now.get("card_mib", ""))]
-        cells += ["" if now["error"] is None else f"{now['error']:.2g}"]
+        if now["error"] is not None:
+            cells += [f"{now['error']:.2g}"]
+        else:
+            far = distance(now["sketch"], was["sketch"]) if "ms" in was else None
+            cells += ["" if far is None else f"({far:.1e} from before)"]
         cells += [f"{now['ms'] / bound:.1f}" if bound else ""]
         print("| " + " | ".join(cells) + " |")
 
