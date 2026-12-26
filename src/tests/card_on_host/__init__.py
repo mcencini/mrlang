@@ -46,9 +46,11 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
     # They launch too.
-    for shared in ("levels.cuh", "lines/turned.cuh", "nufft_lines.cuh"):
+    headers = "nufft_trips.cuh", "levels.cuh", "lines/turned.cuh", "nufft_lines.cuh"
+    for shared in headers:
         header = (RUNTIME / "cuda" / shared).read_text()
-        text = text.replace(f'#include "{shared}"', header)
+        text = text.replace(f'#include "{shared}"', header, 1)
+        text = text.replace(f'#include "{shared}"', "")
     text = _launched(text)
     text = text.replace('#include "../', f'#include "{RUNTIME}/')
     text = text.replace('#include "fitted.h"', f'#include "{RUNTIME}/cuda/fitted.h"')
