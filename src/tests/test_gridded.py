@@ -3,7 +3,6 @@ around the spreading of nufft_points.cuh, on the CPU, against direct sums."""
 
 import ctypes
 import math
-import subprocess
 import sys
 
 import card_on_host
@@ -49,20 +48,13 @@ def points(tmp_path_factory):
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):
     """A form's kernel, compiled once."""
-    opt, libraries = ROOT / "build" / "compiler" / "mrlang-opt", {}
-    if not opt.exists():
-        pytest.skip("needs the compiler (build/compiler/mrlang-opt)")
+    libraries = {}
 
     def of(op):
         text, weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)
         if text not in libraries:
             folder = tmp_path_factory.mktemp("gridded")
-            source, unit = folder / "k.mlir", folder / "k.cu"
-            source.write_text(text.replace("@mrlang_kernel(", "@k("))
-            how = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
-            run = [opt, source, f"--pass-pipeline={how}", "-o", "/dev/null"]
-            subprocess.run([str(a) for a in run], check=True)
-            assert unit.exists(), "the pass did not take this product"
+            unit, _ = card_on_host.emitted(op, folder)
             small = ("MRLANG_GRID_LEAST=1",)
             libraries[text] = card_on_host.lines(folder, unit, define=small)
         return libraries[text], weights
@@ -361,3 +353,42 @@ def test_an_encoding_is_one_step(points, built, forms, monkeypatch, name):
         got, _ = scan.run(built, op, given.reshape(op.ishape))
         assert steps[0].oshape == want.shape
         assert off(got.reshape(want.shape), want) < 1e-3
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("with_maps", [False, True])
+def test_a_derivatives_transforms(points, built, monkeypatch, adjoint, with_maps):
+    """With arrays of their own (``_nufft._Points.transform``), two of three coils."""
+    scan = Scan(points, (14, 12, 16))
+
+    class Given:
+        given, count, device = (None, scan.spatial), scan.count, torch.device("cpu")
+
+        def grid(self):
+            return scan.fine, [torch.from_numpy(k) for k in scan.plan.kernel[::-1]]
+
+    def kernel(op, device):
+        def run(_, x, out, add):
+            x = x.reshape(-1)[: math.prod(op.ishape)].reshape(op.ishape)
+            y = out.reshape(-1)[: math.prod(op.oshape)].reshape(op.oshape)
+            y.copy_(scan.run(built, op, x, add=y if add else None)[0])
+
+        return run
+
+    monkeypatch.setattr(_gridded, "_Kernel", kernel)
+    images, samples = scan.noise(3, *scan.spatial), scan.noise(3, scan.count)
+    maps = scan.noise(2, *scan.spatial) if with_maps else None
+    w, image = scan.noise(scan.count), images[0] if with_maps else images
+    before = image.clone(), samples.clone()
+    given = adjoint, 2, image, samples, maps, w, 0.5, True
+    _gridded.once(Given(), *given)
+    if adjoint:
+        want = scan.exact_back(before[1][:2] * w.conj())
+        want = (maps.conj() * want).sum(0) if with_maps else want
+        got = image if with_maps else image[:2]
+        there = before[0] if with_maps else before[0][:2]
+    else:
+        want = scan.exact(maps * image if with_maps else image[:2]) * w
+        got, there = samples[:2], before[1][:2]
+        assert torch.equal(samples[2], before[1][2])
+    assert off(got - there, want * 0.5 / scan.scale) < 1e-3

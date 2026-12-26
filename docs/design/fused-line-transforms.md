@@ -372,7 +372,7 @@ every trip writes what it read and no memory is added.
 
 | | trips | where | needs |
 |---|---|---|---|
-| gridding, `nufft_trips.cuh` | 2 for 3 | the transform inside a gridded product | S of 8 to 10, W of 20 to 32 |
+| gridding, `lines/grid.cuh` | 2 for 3 | the transform inside a gridded product | S of 8 to 10, W of 20 to 32 |
 | volumes on their own grid, `lines/cube.cuh` | 3 for 5 | random points, frequency sets | S of 8 or 10, W of 16, 24 or 32 |
 | wave encoding, `lines/chain.cuh` | 3 for 5 | its normal product | S of 8 to 16, W of 8, 16 or 24 |
 
