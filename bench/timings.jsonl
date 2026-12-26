@@ -1300,3 +1300,7 @@
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "3 coils, 10 lines (not used)", "ms": 12.69, "commit": "10858573"}
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "4 coils, 10 lines (not used)", "ms": 8.83, "commit": "10858573"}
 {"device": "A40", "case": "echoes-32x432x496-c12", "variant": "6 coils, 10 lines (not used)", "ms": 10.59, "commit": "10858573"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv, pairs", "ms": 85.9, "added_MiB": 279, "commit": "7b2ba7ee"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv, complex", "ms": 99.5, "added_MiB": 392, "commit": "12a0943d"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field, pairs", "ms": 174, "added_MiB": 183, "commit": "7b2ba7ee"}
+{"device": "A40", "case": "epi-whole-32x432x496-c12", "variant": "tv-field, complex", "ms": 174, "added_MiB": 445, "commit": "12a0943d"}

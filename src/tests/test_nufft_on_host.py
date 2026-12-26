@@ -517,6 +517,7 @@ def test_what_the_card_is_asked_for(rank, weighted, monkeypatch):
     monkeypatch.setattr(A._points, "places", traj.clone(), raising=False)
     monkeypatch.setattr(A._points, "version", A._points.places._version, raising=False)
     monkeypatch.setattr(A._points, "touched", None, raising=False)
+    monkeypatch.setattr(A._points, "seen_on", None, raising=False)
     monkeypatch.setattr(A._points, "_apply", lib.mrlang_cuda_nufft_apply)
     monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
     stream = types.SimpleNamespace(cuda_stream=0)
@@ -538,3 +539,38 @@ def test_what_the_card_is_asked_for(rank, weighted, monkeypatch):
     A._points.places.mul_(1.0)
     A._apply_native(C(x))
     assert lib.plans == 2
+
+
+def test_the_samples_of_a_series_are_remembered(monkeypatch):
+    """One image after the other, there and back: what each touches is found once,
+    unless there are more images than are remembered."""
+    import types
+
+    from mrlang import _nufft
+
+    class Image(_nufft._Points):
+        def __init__(self):
+            self.device, self.handle = types.SimpleNamespace(index=0), None
+            self.lib = Library(types.SimpleNamespace(exact=lambda: None))
+            self.touched = self.seen_on = None
+
+        def __del__(self):
+            pass
+
+        def run(self, stream=1):
+            how = _nufft._Transform(stream=stream)
+            self._look(how)
+            return how.touched is not None, how.known
+
+    monkeypatch.setattr(_nufft, "_LAST", {})
+    monkeypatch.setattr(_nufft, "REMEMBERED", 3)
+    empty = _nufft.torch.empty
+    monkeypatch.setattr(_nufft.torch, "empty", lambda n, dtype, device: empty(n))
+    series = [Image() for _ in range(3)]
+    first = [(a.run(), a.run()) for a in series]
+    assert first == [((False, 0), (True, 0))] * 3
+    assert {a.run() for a in series for _ in range(2)} == {(True, 1)}
+    assert series[0].run(stream=2) == (False, 0)  # not in order with the first
+    more = [Image() for _ in range(3)]
+    assert [(a.run(), a.run()) for a in more] == first
+    assert all(a.touched is None for a in series)
