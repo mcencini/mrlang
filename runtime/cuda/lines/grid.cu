@@ -108,6 +108,15 @@ const MrlangSamples* samples_given(void)
 
 } // namespace mrlang_lines
 
+/* Whether kernels take images of n on grids of N, (z, y, x) both. */
+extern "C" int mrlang_lines_grid_takes(const int64_t* n, const int64_t* N)
+{
+	const size_t image[3] = { (size_t)n[0], (size_t)n[1], (size_t)n[2] };
+	mrlang_lines::Grid a;
+
+	return mrlang_lines::grid_of(image, N, nullptr, &a);
+}
+
 /* The samples between the transforms of the next kernel, which must have some. */
 extern "C" void mrlang_lines_samples(const void* samples) { mrlang_lines::given = (const MrlangSamples*)samples; }
 

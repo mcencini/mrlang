@@ -138,6 +138,7 @@ def lines(
         folder / "fold.cu",
         folder / "wavelet.cu",
         folder / "grid.cu",
+        folder / "half_made.cu",
         *(part for u in units for part in _parts(folder / u.name, parts)),
     ]
     how = "-std=c++20 -O2 -fPIC -pthread -w".split()
