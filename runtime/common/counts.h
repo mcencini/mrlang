@@ -257,15 +257,19 @@ inline std::vector<Pass> plain(const Operator &op) {
 /// every few coils: the image and their maps read and the sums written, the sums
 /// transformed there and back, and the image added to.  So it is for the numbers of
 /// places that a thread does not hold together (`in_three_any`), transform or none,
-/// and where a convolution along the readout goes over the sums, one pass more.
+/// and where a convolution along the readout goes over the sums, one pass more.  With
+/// several sets of folds the convolution goes over the acquired lines, which are fewer
+/// yet, between two halves of the one pass (`folded_and_along`).
 inline std::optional<Pass> folded(const Operator &op) {
   const Factor &last = op.factors.back();
-  int64_t folds = 0, places = 0, sums = 0;
+  int64_t folds = 0, places = 0, sums = 0, sets = 0, acquired = 0;
   double work = 0;
   bool transforms = false, convolved = false;
   for (auto f = op.factors.rbegin(); f != op.factors.rend(); ++f) {
     if (f->kind == Kind::Fold && ++folds == 1)
       places = f->many, sums = entries(f->out);
+    else if (f->kind == Kind::Fold && folds == 2)
+      sets = f->many, acquired = entries(f->out);
     convolved |= f->kind == Kind::Pad;
     if (f->kind == Kind::Transform) {
       transforms |= f->axes.front() + 1 < int(f->out.size()); // else the convolution's own
@@ -291,6 +295,14 @@ inline std::optional<Pass> folded(const Operator &op) {
       p.points += 2.0 * sums;
     p.moved = double(2 * COMPLEX * image) + maps;
     p.folds = p.points * std::max(1.0, FOLD_FILLS / image);
+  } else if (folds > 2) {
+    const int64_t coils = held / image;
+    const int64_t some = std::min(coils, std::max<int64_t>(places * sets, 4));
+    const int64_t times = (coils + some - 1) / some;
+    p.points += 2.0 * sums + double(acquired);
+    p.moved = double(3 * COMPLEX * image * times) + 2 * maps + 4 * double(COMPLEX * acquired);
+    p.calls = 3 * times;
+    p.folds = p.points;
   } else {
     const int64_t coils = held / image;
     int64_t some = std::max<int64_t>(places / 2, 1); // fold.cuh, at_a_time

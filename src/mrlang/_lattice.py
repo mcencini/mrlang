@@ -899,9 +899,9 @@ def _convolved(op: LinearOperator, device: torch.device) -> LinearOperator | Non
     core = _Compose(out[folds[0] - 1 : folds[-1] + len(made) + 2], simple=True)
     if not _runtime.line_kernel(core, device):
         return None
-    if device.type != "cpu":  # between the first two of three passes, for one set
+    if device.type != "cpu":  # a pass of its own, on the sums or the acquired lines
         ffts = [f for f in short if type(f) is FFT]
-        if len(folds) > 2 or not _runtime.transforms(made[3].ishape[-1]):
+        if not _runtime.transforms(made[3].ishape[-1]):
             return None
         if ffts and not _runtime.transforms(ffts[0].ishape[ffts[0].axes[0]]):
             return None
