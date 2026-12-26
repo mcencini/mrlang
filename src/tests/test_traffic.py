@@ -5,6 +5,7 @@ import pathlib
 import sys
 
 import card_on_host
+import mrlang as mr
 import pytest
 import torch
 
@@ -58,6 +59,26 @@ def test_the_plan_is_made_as_on_an_a40_and_leaves_no_trace():
     assert (plan.way, plan.calls, plan.coils) == ("lines", 1, 4)
     assert _choices.name is before
     assert not torch.cuda.is_available() or torch.cuda.memory_allocated() == 0
+
+
+@pytest.mark.parametrize("coils, together", [(12, 12), (32, 12)])
+def test_short_transforms_take_the_coils_together_within_six_images(coils, together):
+    """Else each call reads, or writes and adds, the whole image for one coil."""
+    import traffic
+    from bench_epi import CASES, lattice
+    from mrlang import _lattice
+
+    shape, *steps = CASES["lam3d"]
+    maps = torch.zeros(1, dtype=torch.complex64).expand(coils, *shape)
+    A = mr.Sense(maps, mask=lattice(shape, *steps)[:, :, None].float())
+    for op in (A, A.H):
+        with traffic.an_a40() as device:
+            short = _lattice.stand_in(op, device)
+            assert short is not op
+            if not traffic._runtime.has_kernel(short, device):
+                pytest.skip("needs the kernel libraries")
+        plan = traffic.plan_of(short)
+        assert (plan.way, plan.coils) == ("plain", together)
 
 
 SASS = """
