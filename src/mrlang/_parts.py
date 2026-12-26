@@ -62,11 +62,14 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
         if any(getattr(p, "eigen", False) for p in blocks):
             divisor = max_eig(normal, b)
         if laid is not None:
-            order, priors = laid
-            few = module._with(priors, divisor, tol)
-            x = few._run(order.normal, order.there(b), order.there(x0))
-            module._seen(few)
-            return order.back(x)
+
+            def turned(normal, priors, b, x0):
+                few = module._with(priors, divisor, tol)
+                x = few._run(normal, b, x0)
+                module._seen(few)
+                return x
+
+            return _layout.solved(laid, turned, b, x0)
     inputs = b, x0, *module.parameters()
     needs = [x is not None and x.requires_grad for x in inputs]
     run = Parts(module, parts, divisor, vectors, needs, tol)

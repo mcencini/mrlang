@@ -99,6 +99,19 @@ def _called(prior, shape, device) -> bool:
     return prior._table(tuple(shape), device.type) is None
 
 
+def over(
+    parts, solver: str, made, run: Callable, b: torch.Tensor, stack, x0, tol=0.0
+) -> torch.Tensor:
+    """The image of ``b``, or those of a ``stack``, over the parts of a plan: with
+    ``made`` in one launch (``solve``), else with ``run`` part after part."""
+    given, x = b[None] if stack is None else stack, None
+    if made is not None:
+        x = solve(parts, solver, made, given, x0, tol)
+    if x is None:
+        x = parts.solve(run, x0, tol, stack)
+    return x.view(b.shape)
+
+
 def solve(
     parts, solver: str, run: Callable, b: torch.Tensor, x0, tol: float = 0.0
 ) -> torch.Tensor | None:

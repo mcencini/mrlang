@@ -410,8 +410,13 @@ What follows one another is merged into one pass over memory.
 network are the same thing to C++: a list of operations on numbered arrays
 (`runtime/common/list.h`), of which passes are joined and which then get their places in
 memory, and which `layer` in `runtime/layers.h` runs as often as asked. ADMM's list is
-that of `ADMMBlock` (`src/mrlang/_splits.py`), so a rule for one serves the other. A
-solver adds:
+that of `ADMMBlock` (`src/mrlang/_splits.py`), so a rule for one serves the other.
+The front-end now shares the same layout entry points for CG, FISTA, ADMM,
+POCS and unrolled steps: `_layout.solved` chooses the order of the axes,
+`_places.first` separates independent images, and `_each.over` applies
+the solve to its places or frames. These are the existing front-end
+operations; moving their application into a pass on the C++ list is still
+Part 2 of the roadmap. A solver adds:
 
 - `When`: operations that run only in some turns, such as the first, all but the last,
   every tenth, or those that change `rho`. All turns of a solve are one list; numbers that

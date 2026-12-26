@@ -97,6 +97,18 @@ def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
     return b.reshape(-1, *normal.ishape)
 
 
+def first(stack, b: torch.Tensor, x0):
+    """What a solve of ``images`` is planned for: one of them, how many there are, and
+    the starts of all; or ``b`` alone, where there is no stack."""
+    if stack is None:
+        return b, 1, x0
+    if isinstance(x0, list):
+        x0 = [x0.pop().reshape(stack.shape)]
+    elif x0 is not None:
+        x0 = x0.expand(b.shape).reshape(stack.shape)
+    return stack[0], len(stack), x0
+
+
 def generators(priors: Sequence) -> list[torch.Generator]:
     """Those that the priors draw their random shifts from."""
     from .priors import Average
