@@ -279,9 +279,10 @@ def test_left_alone_where_blocks_would_wait(tmp_path):
     "kept, scale",
     [("rounded", 1), ("rounded", 1e-12), ("rounded", 1e9), ("given", 1), ("half", 1)],
 )
-def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path):
+def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path, monkeypatch):
     """The maps of a few places are packed into 32 bits a number, whatever their
-    size, where the solver allows that (columns.cuh)."""
+    size, where the solver allows that (columns.cuh); planes, small as they are."""
+    monkeypatch.setenv("MRLANG_PLANES", "1")
     g = torch.Generator().manual_seed(7)
     shape, coils = (16, 24, 40), 3
     maps = scale * complexes(coils, *shape, generator=g)

@@ -40,6 +40,9 @@ def slices(rank):
     return with_matrix(cplx(3, 1, 1, *SLICES[1:]), packed, (rank, *SLICES))
 
 
+PLANES = {"MRLANG_PLANES": "1"}  # small as they are
+TOGETHER = PLANES | {"MRLANG_STRIPS": "1"}
+
 # What it is: the operator, and the settings under which its kernel can.
 CASES = {
     "lines, a basis": (lambda: volume(3), {}),
@@ -47,8 +50,8 @@ CASES = {
         lambda: volume(3, Made(CoilKernels(cplx(3, 4, 5, 6), (3, *VOLUME), 2.0))),
         {},
     ),
-    "lines, coils together": (lambda: volume(1), {"MRLANG_STRIPS": "1"}),
-    "lines, places in front": (lambda: volume(1, shape=(16, 16, 45)), {}),
+    "lines, coils together": (lambda: volume(1), TOGETHER),
+    "lines, places in front": (lambda: volume(1, shape=(16, 16, 45)), PLANES),
     "slices": (lambda: slices(1), {}),
     "slices, a basis": (lambda: slices(3), {}),
 }
