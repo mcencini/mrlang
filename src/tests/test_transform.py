@@ -149,7 +149,8 @@ int check(unsigned fewest)
 
 int main(void)
 {
-	return check<Length>(300) || check<Light>(40) || check<Wide>(40) || check<Heavy>(100);
+	return check<Length>(300) || check<Light>(40) ||
+		check<Wide>(40) || check<Heavy>(100);
 }
 """
 
