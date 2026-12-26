@@ -151,14 +151,16 @@ MRLANG_DEVICE void grid_trip(const Grid& a, const cplx* table, const cplx* along
 				}
 			}
 
-			for (unsigned k = tid; !done && (k < N * lines); k += nthreads) {
+			if (!done)
+				ahead(N, lines, tid, nthreads,
+					[&](unsigned e, unsigned c) {
 
-				const unsigned c = k % lines, e = k / lines;
-				cplx v = czero();
+						cplx v = czero();
 
-				pixel(c / T, c % T, e, [&](size_t g, unsigned z, unsigned y, unsigned x) { v = op.load(g, z, y, x); });
-				tile[(size_t)e * Q + c] = v;
-			}
+						pixel(c / T, c % T, e, [&](size_t g, unsigned z, unsigned y, unsigned x) { v = op.load(g, z, y, x); });
+						return v;
+					},
+					[&](unsigned e, unsigned c, cplx v) { tile[(size_t)e * Q + c] = v; });
 
 			MRLANG_SYNC();
 		}
@@ -198,23 +200,28 @@ MRLANG_DEVICE void grid_trip(const Grid& a, const cplx* table, const cplx* along
 	}
 
 	/* The frequencies, neighbours in the grid by neighbouring threads. */
-	for (unsigned k = tid; k < N * lines; k += nthreads) {
+	const auto inside = [&](unsigned c, unsigned e) { return (across + c % T < wide) && seen(c / T, c % T, e); };
 
-		const unsigned c = Z ? k % lines : k / N, e = Z ? k / lines : k % N;
+	if constexpr (FORWARD) {
 
-		if (across + c % T >= wide)
-			continue;
+		for (Walk w(Z ? lines : N, tid, nthreads); w.row < (Z ? N : lines); w.next()) {
 
-		cplx &there = at(c / T, c % T, e), &here = tile[(size_t)spot(l, e) * Q + c];
-		const bool some = seen(c / T, c % T, e);
+			const unsigned c = Z ? w.col : w.row, e = Z ? w.row : w.col;
 
-		if (!FORWARD)
-			here = some ? there : czero();
-		else if (some)
-			there = here;
-	}
+			if (inside(c, e))
+				at(c / T, c % T, e) = tile[(size_t)spot(l, e) * Q + c];
+		}
 
-	if constexpr (!FORWARD) {
+	} else {
+
+		ahead(Z ? N : lines, Z ? lines : N, tid, nthreads,
+			[&](unsigned row, unsigned col) {
+
+				const unsigned c = Z ? col : row, e = Z ? row : col;
+
+				return inside(c, e) ? at(c / T, c % T, e) : czero();
+			},
+			[&](unsigned row, unsigned col, cplx v) { tile[(size_t)spot(l, Z ? row : col) * Q + (Z ? col : row)] = v; });
 
 		MRLANG_SYNC();
 		inverse(tile, Q, lines, l, turns, N, tid, nthreads);
@@ -327,21 +334,28 @@ MRLANG_DEVICE void grid_lines(const Grid& a, const cplx* table, const Op& op, cp
 
 	const auto place = [&](unsigned c, unsigned i) { return ((size_t)i * a.n[1] + by) * a.n[2] + first + c; };
 
-	for (unsigned k = tid; k < N * T; k += nthreads) {
+	ahead(ROWS ? T : N, ROWS ? N : T, tid, nthreads,
+		[&](unsigned one, unsigned two) {
 
-		const unsigned c = ROWS ? k / N : k % T, e = ROWS ? k % N : k / T;
-		const unsigned i = a.voxel(AXIS, e);
-		cplx v = czero();
+			const unsigned c = ROWS ? one : two, e = ROWS ? two : one;
+			const unsigned i = a.voxel(AXIS, e);
+			cplx v = czero();
 
-		if ((first + c >= lines) || (FORWARD && (i >= n)))
-			;	/* no line there, or nothing on it yet */
-		else if constexpr (FORWARD && IMAGE)
-			v = op.load(place(c, i), i, by, (unsigned)first + c);
-		else if (FORWARD || !ROWS || seen(c, e))
-			v = at(c, e);
+			if ((first + c >= lines) || (FORWARD && (i >= n)))
+				;	/* no line there, or nothing on it yet */
+			else if constexpr (FORWARD && IMAGE)
+				v = op.load(place(c, i), i, by, (unsigned)first + c);
+			else if (FORWARD || !ROWS || seen(c, e))
+				v = at(c, e);
 
-		tile[(size_t)(FORWARD ? e : spot(l, e)) * Q + c] = v;
-	}
+			return v;
+		},
+		[&](unsigned one, unsigned two, cplx v) {
+
+			const unsigned c = ROWS ? one : two, e = ROWS ? two : one;
+
+			tile[(size_t)(FORWARD ? e : spot(l, e)) * Q + c] = v;
+		});
 
 	MRLANG_SYNC();
 

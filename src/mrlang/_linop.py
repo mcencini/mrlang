@@ -121,6 +121,7 @@ _DERIVED = (
     "_apart",
     "_with_kernels",
     "_wide",
+    "_alone",
 )
 
 
