@@ -60,8 +60,8 @@ def by_hand(s, w, S, t, gather, x, u, factor=1.0, apart=False) -> None:
 def test_same_as_by_hand(kind, maps, coils, gather, apart, device):
     images, t, count = 9, 2, 4
     library = series_library(device)
-    if library is None or not hasattr(library, f"mrlang_{device}_series_together"):
-        pytest.skip("series from before the amplitude")
+    if library is None:
+        pytest.skip("the module is not built here")
     s, w = made(kind, maps, images, device=device)
     S = cplx(coils, *GRID, seed=6, device=device)
     x = cplx(maps + coils, *GRID, device=device)

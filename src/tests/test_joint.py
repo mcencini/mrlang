@@ -311,8 +311,6 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     k = spokes(len(TIMES), 3, device)
     apart = [1] * 16
     if together == 6:  # the encodings an image each, the passes together
-        if not hasattr(series_library(device), f"mrlang_{device}_series_apart"):
-            pytest.skip("the module is not built here")
         monkeypatch.setattr(_encodings, "items_normal", lambda *_: None)
         apart = [6, 6, 4]
     if fused and together == 1:
@@ -325,12 +323,9 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     gradient, normal, J = problem.step(x)
     assert J is None  # some images at a time
     assert (normal.fused is not None) == fused  # all of them in one kernel
-    # Images whose own normal operators are of a form that joins go together.  On
-    # a card those of this size may be pair kernels, and go one by one.
+    # Images whose own normal operators are of a form that joins go together.
     counts = [n for _, n, _, _ in problem.framed.groups()]
-    assert counts == (apart if together != 5 else [5, 5, 5, 1]) or (
-        device == "cuda" and counts == [1] * 16  # an older library
-    )
+    assert counts == (apart if together != 5 else [5, 5, 5, 1])
     expected, whole, J = problem.step(x, whole=True)
     assert J is not None
     # In bfloat16 the functions of the two grids are rounded each on its own.
@@ -631,8 +626,6 @@ def test_the_pass_of_a_card_on_the_host(real, tmp_path):
             (3, v, back),
         ):
             gather, apart = way & 1, way & 2  # apart: the coils of an image together
-            if apart and stream == () and not hasattr(host, "mrlang_cpu_series_apart"):
-                continue  # a library of before
             if apart and gather:
                 given = given.transpose(0, 1).contiguous()
             elif apart:
@@ -658,8 +651,8 @@ def test_images_of_a_coil_together_on_the_host(kind, maps, tmp_path):
     from mrlang._runtime import series_library
     from mrlang._samples import Factors
 
-    runs, host = [], series_library("cpu")
-    if hasattr(host, "mrlang_cpu_series_together"):
+    runs = []
+    if (host := series_library("cpu")) is not None:
         runs.append((host.mrlang_cpu_series, ()))
     if card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
         runs.append((card_on_host.build("series", tmp_path), (None,)))
@@ -709,7 +702,7 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
     from mrlang._runtime import series_library
     from mrlang._samples import Factors, FewSamples
 
-    if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
+    if series_library(device) is None:
         pytest.skip("the module is not built here")
     G = mr.JointCoils(mr.LookLocker(TIMES.to(device), SPATIAL), COILS)
     k = spokes(len(TIMES), 1, device)
@@ -756,8 +749,6 @@ def test_few_samples_against_the_sum(where, kind, shape, tmp_path):
     if where == "cpu":
         library = series_library("cpu")
         run = getattr(library, "mrlang_cpu_few_samples", None)
-        if kind in ("a product", "decays") and not Factors.serves("cpu"):
-            run = None
     elif card_on_host.COMPILER is not None and card_on_host.RUNTIME.is_dir():
         library = card_on_host.library("series", tmp_path)
         run = library.mrlang_cuda_few_samples
@@ -840,7 +831,7 @@ def test_few_samples_seen_by_known_coils(device, monkeypatch):
     from mrlang._runtime import series_library
     from mrlang._samples import FewSamples, FewSamplesNormal
 
-    if not hasattr(series_library(device), f"mrlang_{device}_few_samples"):
+    if series_library(device) is None:
         pytest.skip("the module is not built here")
     maps, shape = cplx(COILS, *SPATIAL, seed=1, device=device), (7, *SPATIAL)
     k = spokes(7, 1, device)

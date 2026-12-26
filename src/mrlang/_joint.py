@@ -540,10 +540,7 @@ class FrameByFrame:
                     # Made for this alone, as the group keeps a copy of them.
                     alone = [A._normal() for _, A in terms]
                     N = items_normal(alone, coils, spatial)
-                    if N is None and hasattr(
-                        series_library(self.y.device.type),
-                        f"mrlang_{self.y.device.type}_series_apart",
-                    ):
+                    if N is None and series_library(self.y.device.type) is not None:
                         # The passes over the voxels together, not the encodings:
                         # at 6 coils of 160 x 160 on an A40 they are a third of
                         # the time, most of it launches of small kernels.
@@ -939,7 +936,7 @@ class _CoilByCoil(LinearOperator):
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
         self.density = step.density
         kind = x.device.type
-        served = hasattr(series_library(kind), f"mrlang_{kind}_series_together")
+        served = series_library(kind) is not None
         self.together = self.TOGETHER.get(kind, 1) if served else 0
         self.ishape = self.oshape = step.shape
 
