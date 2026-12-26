@@ -15,6 +15,8 @@ struct MrlangTransform {
   float scale;
   void *room;          // `mrlang_sense_room` bytes on the card, for this call
   void *stream;
+  unsigned *touched;   // `mrlang_sense_bits` bytes on the card, or null
+  int known;           // whether an earlier transform of the same samples filled them
 };
 
 // How a transform is made, for measurements (`mrlang_cuda_nufft_tune`).
@@ -50,6 +52,10 @@ int mrlang_sense_radians(const MrlangPlaces &at, int dim, int64_t count, float *
                          std::string &error);
 // Whether a plan goes on reading those arrays: where cuFINUFFT's own kernels run.
 bool mrlang_sense_keeps(void *plan);
+
+// Bytes that say which parts of the fine grid the samples touch, so that the others are
+// left out; 0 where that does not pay.
+size_t mrlang_sense_bits(void *plan, const MrlangTransform &how);
 
 size_t mrlang_sense_room(void *plan, const MrlangTransform &how);
 int mrlang_sense_execute(void *plan, const MrlangPlaces &at, const MrlangTransform &how,

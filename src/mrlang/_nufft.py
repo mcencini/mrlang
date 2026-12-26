@@ -64,7 +64,15 @@ class _Transform(ctypes.Structure):
         ("scale", ctypes.c_float),
         ("room", ctypes.c_void_p),
         ("stream", ctypes.c_void_p),
+        ("touched", ctypes.c_void_p),
+        ("known", ctypes.c_int),
     ]
+
+
+#: The samples of the last transform of each stream of each card.  The next one of the
+#: same samples, another coil's, finds out which parts of the fine grid they touch,
+#: and those after it are told; other samples let go of it (0.4 MiB at 192^3).
+_LAST: dict[tuple[int, int], weakref.ref] = {}
 
 
 class _Points:
@@ -104,6 +112,7 @@ class _Points:
             #: Read where it is, in grid units (kx, ky[, kz]); and what cuFINUFFT
             #: goes on reading in a form of its own, if its kernels are used.
             self.places, self.radians = k.contiguous(), None
+            self.touched: torch.Tensor | None = None
             self.version = self.places._version
             ptrs = [self.places.data_ptr(), (ctypes.c_float * 3)(*turns)]
         else:  # copied by the library, in radians per pixel
@@ -188,8 +197,28 @@ class _Points:
             if room is None or room.numel() < size:
                 room = torch.empty(size, dtype=torch.uint8, device=self.device)
             how.room = room.data_ptr()
+            self._look(how)
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
+
+    def _look(self, how: _Transform) -> None:
+        """Which parts of the fine grid the samples touch, from the second transform
+        in a row on."""
+        now = (self.device.index or 0, how.stream)
+        last = _LAST.get(now, lambda: None)()
+        if last is not self:
+            if last is not None:
+                last.touched = None
+            self.touched = None
+            _LAST[now] = weakref.ref(self)
+            return
+        how.known = self.touched is not None
+        if not how.known:
+            size = self.lib.mrlang_cuda_nufft_bits(self.handle, ctypes.byref(how))
+            if not size:
+                return
+            self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
+        how.touched = self.touched.data_ptr()
 
     def _size(self, how: _Transform) -> int:
         size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
@@ -231,7 +260,7 @@ class _Points:
     def release(self) -> None:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
-            self.radians = None
+            self.radians = self.touched = None
 
     def take(self, other: _Points) -> int:
         """Take the plans of ``other``, pointed at these samples: the number
