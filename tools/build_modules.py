@@ -69,8 +69,8 @@ HOST_ONLY = ("call", "design", "trains", "rules")
 # instruction level, and as pypulseqpp, only if its arithmetic is the same.  The
 # planner, which is in ``call``, is to choose the same everywhere too.
 EXACT = ("design", "trains", "call")
-# Machine code beside the portable one, for A100, A40 and the RTX 30 and 40 series: there
-# the driver has nothing to compile.  On any card without it a user's first call
+# Machine code beside the portable one, for A100, A40 and the RTX 30 and 40 series:
+# there the driver has nothing to compile.  On any card without it a user's first call
 # waits for that: 46 s for regular EPI, 41 s for low rank, 63 s for gradients of an echo
 # train.  3 MB more in the wheel.
 READY = ["-gencode", "arch=compute_60,code=sm_80"]
