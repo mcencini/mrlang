@@ -912,7 +912,9 @@ def _filled(out, i: int, found, device) -> LinearOperator | None:
     """``_convolved`` for any pattern ``found`` around the step ``out[i]``: whole
     transforms, zero-filled along the readout, and one function between them.  4 cores,
     12 coils, on the grids of all coils and so, ms and MiB: 32 x 432 x 496 719, 472 and
-    647, 52; 90 x 128 x 128 110, 113 and 67, 0; 4 x 240 x 240 21, 61 and 17, 0."""
+    647, 52; 90 x 128 x 128 110, 113 and 67, 0; 4 x 240 x 240 21, 61 and 17, 0.  An A40, ten
+    products of conjugate gradients: 288, 325 and 191, 209; 89, 73 and 45, 45; 12.2, 56
+    and 9.8, 7; but 5 x 136 x 156 7.2, 28 and 8.3, 3."""
     (w, axes), F = found, out[i + 2]
     if i < 3 or len(out) < i + 4 or not adjoint_pair(out[i - 2], F):
         return None

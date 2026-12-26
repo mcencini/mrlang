@@ -1415,3 +1415,25 @@
 {"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "10 CG, convolution", "ms": 3.57, "added_MiB": 7, "commit": "08b94aad"}
 {"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "A.N, no ramps", "ms": 0.24, "added_MiB": 2, "commit": "08b94aad"}
 {"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "10 CG, no ramps, a few places at a time", "ms": 9.1, "added_MiB": 31, "commit": "08b94aad"}
+{"device": "A40", "case": "epi-ramps-90x128x128-c12", "variant": "A.N, lists", "ms": 3.52, "added_MiB": 26, "commit": "41d4fc08"}
+{"device": "A40", "case": "epi-ramps-90x128x128-c12", "variant": "10 CG, lists", "ms": 37.5, "added_MiB": 60, "commit": "41d4fc08"}
+{"device": "A40", "case": "epi-ramps-90x128x128-c12", "variant": "A.N, convolution", "ms": 1.22, "added_MiB": 12, "commit": "41d4fc08"}
+{"device": "A40", "case": "epi-ramps-90x128x128-c12", "variant": "10 CG, convolution", "ms": 15.0, "added_MiB": 47, "commit": "41d4fc08"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "10 CG, no ramps, a few places at a time", "ms": 68.0, "added_MiB": 262, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-32x432x496-c12", "variant": "10 CG, no ramps, whole", "ms": 50.6, "added_MiB": 209, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-40x270x310-c12", "variant": "10 CG, no ramps, a few places at a time", "ms": 40.1, "added_MiB": 230, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-40x270x310-c12", "variant": "10 CG, no ramps, whole", "ms": 29.3, "added_MiB": 102, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-90x128x128-c12", "variant": "10 CG, no ramps, a few places at a time", "ms": 39.5, "added_MiB": 196, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-90x128x128-c12", "variant": "10 CG, no ramps, whole", "ms": 10.3, "added_MiB": 46, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "10 CG, no ramps, a few places at a time", "ms": 9.9, "added_MiB": 31, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-4x240x240-c12", "variant": "10 CG, no ramps, whole", "ms": 3.1, "added_MiB": 7, "commit": "4295c544"}
+{"device": "A40", "case": "epi-ramps-any-32x432x496-c12", "variant": "10 CG, the grids of all coils", "ms": 288.0, "added_MiB": 325, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-32x432x496-c12", "variant": "10 CG, convolution", "ms": 190.8, "added_MiB": 209, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-40x270x310-c12", "variant": "10 CG, the grids of all coils", "ms": 183.4, "added_MiB": 161, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-40x270x310-c12", "variant": "10 CG, convolution", "ms": 112.7, "added_MiB": 103, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-90x128x128-c12", "variant": "10 CG, the grids of all coils", "ms": 89.2, "added_MiB": 73, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-90x128x128-c12", "variant": "10 CG, convolution", "ms": 45.2, "added_MiB": 45, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-5x136x156-c12", "variant": "10 CG, the grids of all coils", "ms": 7.2, "added_MiB": 28, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-5x136x156-c12", "variant": "10 CG, convolution", "ms": 8.33, "added_MiB": 3, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-4x240x240-c12", "variant": "10 CG, the grids of all coils", "ms": 12.2, "added_MiB": 56, "commit": "3527c420"}
+{"device": "A40", "case": "epi-ramps-any-4x240x240-c12", "variant": "10 CG, convolution", "ms": 9.8, "added_MiB": 7, "commit": "3527c420"}
