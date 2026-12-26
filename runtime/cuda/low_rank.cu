@@ -413,6 +413,205 @@ __global__ void k_grams(Everywhere s, int64_t first, float *F, const cx *saved, 
   }
 }
 
+/// Sums of `side` entries that follow one another (see ../low_rank_everywhere.h), of
+/// `E` numbers at once for each thread of a block: `ring` in shared memory holds the
+/// stretch under way, each entry the sum from it on to the stretch's end.
+///
+///   fill(j, value) for j < side;  now(out), next(value), now(out), next(value), ...
+template <int E> struct Sliding {
+  float *const held;
+  const int threads, me, side;
+  float before[E];
+  int j = 0;
+  static constexpr size_t bytes(int side, int threads) { return sizeof(float) * E * side * threads; }
+  __device__ __forceinline__ Sliding(float *held, int side)
+      : held(held), threads(blockDim.x), me(threadIdx.x), side(side) {
+    EVERY(c, 0, E) before[c] = 0.f;
+  }
+  __device__ __forceinline__ float &ring(int j, int c) const {
+    return held[(j * E + c) * threads + me];
+  }
+  template <class F> __device__ __forceinline__ void fill(int j, const F &value) const {
+    EVERY(c, 0, E) ring(j, c) = value(c);
+  }
+  __device__ __forceinline__ void now(float *out) {
+    if (j == 0) {
+      for (int r = side - 2; r >= 0; --r)
+        EVERY(c, 0, E) ring(r, c) += ring(r + 1, c);
+      EVERY(c, 0, E) before[c] = 0.f;
+    }
+    EVERY(c, 0, E) out[c] = ring(j, c) + before[c];
+  }
+  template <class F> __device__ __forceinline__ void next(const F &value) {
+    EVERY(c, 0, E) {
+      const float v = value(c);
+      ring(j, c) = v;
+      before[c] += v;
+    }
+    j = j == side - 1 ? 0 : j + 1;
+  }
+};
+
+/// Rows that a thread block takes one after the other in `k_grams_summed` and
+/// `k_write_summed`, beside side - 1 more that it only reads.
+constexpr int64_t STRETCH = 64;
+
+/// Where such a block works: columns of `STRETCH` rows.
+struct Tile {
+  int64_t plane, y, x;
+  __device__ __forceinline__ Tile(const Everywhere &s, int64_t b) {
+    const int64_t spans = (s.n[2] + blockDim.x - 1) / blockDim.x;
+    const int64_t stretches = (s.n[1] + STRETCH - 1) / STRETCH;
+    x = b % spans * blockDim.x;
+    y = b / spans % stretches * STRETCH;
+    plane = b / spans / stretches;
+  }
+  __device__ __forceinline__ int count(const Everywhere &s) const {
+    return s.n[2] - x < blockDim.x ? int(s.n[2] - x) : int(blockDim.x);
+  }
+  __device__ __forceinline__ int rows(const Everywhere &s) const {
+    return s.n[1] - y < STRETCH ? int(s.n[1] - y) : int(STRETCH);
+  }
+};
+
+/// Puts a row of the image or of the matrices into shared memory: entry(c, x), c < E, at
+/// `x0` + 0 .. here + more, cyclic in `nx`.  A thread asks for all entries of its column,
+/// and then of one behind the block's, before it waits for the first: one after the other
+/// the card's memory takes a microsecond each.
+template <int E, class T, class F>
+__device__ __forceinline__ void row_of(T *line, int wide, int here, int more, int64_t x0,
+                                       int64_t nx, const F &entry) {
+  const auto put = [&](int to) {
+    const int64_t x = (x0 + to) % nx;
+    T held[E];
+    EVERY(c, 0, E) held[c] = entry(c, x);
+    EVERY(c, 0, E) line[c * wide + to] = held[c];
+  };
+  const int me = threadIdx.x;
+  if (me < here)
+    put(me);
+  if (me < more)
+    put(here + me);
+}
+
+/// `k_grams` and its sums along y in one pass over the card's memory: a block goes down
+/// its columns with the matrices of the last rows in shared memory.
+template <int K>
+__global__ void k_grams_summed(Everywhere s, int64_t first, float *F, const cx *saved,
+                               int64_t count) {
+  constexpr int E = K * K;
+  const Threads team;
+  const int more = s.side[2] - 1, wide = int(blockDim.x) + more, me = threadIdx.x;
+  cx *const line = reinterpret_cast<cx *>(scratch);
+  float *const ring = reinterpret_cast<float *>(line + K * wide);
+  const int64_t nx = s.n[2], row = s.n[1] * nx;
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const Tile at(s, b);
+    const int here = at.count(s), rows = at.rows(s);
+    const int64_t z = first + at.plane;
+    const bool past = z >= s.n[0];
+    const int64_t step = past ? 1 : s.stride[2], down = past ? nx : s.stride[1];
+    const cx *const image = past ? saved + (z - s.n[0]) * K * row : s.data + z * s.stride[0];
+    int64_t apart[K];
+    EVERY(i, 0, K) apart[i] = past ? i * row : place(s.joints, i);
+    float value[E], sum[E];
+    // The matrices of one row, summed along x.
+    const auto gram = [&](int64_t y) {
+      const cx *const in = image + y % s.n[1] * down;
+      team.sync();
+      row_of<K>(line, wide, here, more, at.x, nx,
+                [&](int i, int64_t x) { return in[apart[i] + x * step]; });
+      team.sync();
+      EVERY(c, 0, E) value[c] = 0.f;
+      if (me < here)
+        for (int e = 0; e <= more; ++e) {
+          cx v[K];
+          EVERY(i, 0, K) v[i] = line[i * wide + me + e];
+          EVERY(i, 0, K)
+            EVERY(j, i, K) {
+              const cx one = v[i] * conj(v[j]);
+              value[i * K + j] += one.x;
+              if (j > i)
+                value[j * K + i] += one.y;
+            }
+        }
+    };
+    const auto of = [&](int c) { return value[c]; };
+    Sliding<E> window(ring, s.side[1]);
+    for (int j = 0; j < s.side[1]; ++j) {
+      gram(at.y + j);
+      window.fill(j, of);
+    }
+    float *const out = F + (at.plane * E * s.n[1] + at.y) * nx + at.x + me;
+    for (int i = 0; i < rows; ++i) {
+      window.now(sum);
+      if (me < here)
+        EVERY(c, 0, E) out[c * row + i * nx] = sum[c];
+      if (i + 1 < rows) {
+        gram(at.y + i + s.side[1]);
+        window.next(of);
+      }
+    }
+    team.sync();
+  }
+}
+
+/// `k_write` and the sums along y before it, in the same way.
+template <int K>
+__global__ void k_write_summed(Everywhere s, int64_t first, const float *F, int64_t count) {
+  constexpr int E = K * K;
+  const Threads team;
+  const int more = s.side[2] - 1, wide = int(blockDim.x) + more, me = threadIdx.x;
+  float *const line = reinterpret_cast<float *>(scratch), *const ring = line + E * wide;
+  const int64_t nx = s.n[2], row = s.n[1] * nx;
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const Tile at(s, b);
+    const int here = at.count(s), rows = at.rows(s);
+    const float *const f = F + at.plane * E * row;
+    int64_t apart[K];
+    EVERY(i, 0, K) apart[i] = place(s.joints, i);
+    float value[E], sum[E];
+    // One row's matrices, summed along x.
+    const auto read = [&](int64_t y) {
+      const float *const in = f + (y + s.n[1]) % s.n[1] * nx;
+      team.sync();
+      row_of<E>(line, wide, here, more, at.x - more + nx, nx,
+                [&](int c, int64_t x) { return in[c * row + x]; });
+      team.sync();
+      EVERY(c, 0, E) value[c] = 0.f;
+      if (me < here)
+        for (int e = 0; e <= more; ++e)
+          EVERY(c, 0, E) value[c] += line[c * wide + me + e];
+    };
+    const auto of = [&](int c) { return value[c]; };
+    Sliding<E> window(ring, s.side[1]);
+    for (int j = 0; j < s.side[1]; ++j) {
+      read(at.y + j - (s.side[1] - 1));
+      window.fill(j, of);
+    }
+    cx *const out =
+        s.data + (first + at.plane) * s.stride[0] + at.y * s.stride[1] + (at.x + me) * s.stride[2];
+    for (int i = 0; i < rows; ++i) {
+      window.now(sum);
+      if (me < here) {
+        cx x[K];
+        cx *const to = out + i * s.stride[1];
+        EVERY(j, 0, K) x[j] = s.part * to[apart[j]];
+        EVERY(l, 0, K) {
+          cx all{0.f, 0.f};
+          EVERY(j, 0, K) all = all + hermitian<float>([&](int c) { return sum[c]; }, K, l, j) * x[j];
+          to[apart[l]] = all;
+        }
+      }
+      if (i + 1 < rows) {
+        read(at.y + i + 1);
+        window.next(of);
+      }
+    }
+    team.sync();
+  }
+}
+
 /// Each thread walks along one line, with the last `side` entries of it.
 __global__ void k_sums(float *F, int64_t n, int64_t inner, int side, bool around, int64_t count) {
   const int more = side - 1;
@@ -495,6 +694,108 @@ __global__ void k_shrink(float *F, int64_t row, float t, int64_t count, bool two
   }
   if (total)
     collect(total, slope * part);
+}
+
+/// Threads of a block of `k_shrink_summed`.
+constexpr int SHRINKING = 128;
+
+/// Its shared memory for sums over `side` planes, `rings` of them, of k x k entries in W columns.
+constexpr size_t to_shrink(int k, int W, int side, int rings) {
+  const int P = SHRINKING / W, own = (k * k + P - 1) / P;
+  return sizeof(float) * (size_t(P) * k * k * W + size_t(rings) * side * own * SHRINKING);
+}
+
+/// `k_shrink` with the sums along z after it, and with those before it where not
+/// `ready`, in one pass over the card's memory.  F: the matrices of `count` blocks, for
+/// the sums before them of side - 1 more, become the sums; `last`: the shrunk ones of the
+/// side - 1 blocks in front, and then of the last ones here.  `only`: just those.
+///
+/// A block has W columns and takes P planes at a time.  The P threads of a column share the
+/// entries of its matrices for the sums, and then have a matrix of a plane each.  With a
+/// thread a column three warps fill a processor's shared memory, and their arithmetic leaves
+/// it idle most of the time.
+template <int K, int W, bool ready>
+__global__ void k_shrink_summed(float *F, float *last, int64_t row, float t, int side, int planes,
+                                bool only, int64_t count) {
+  constexpr int N = (K + 1) & ~1, E = K * K, P = SHRINKING / W, Q = (E + P - 1) / P;
+  const Threads team;
+  const int more = side - 1, x = threadIdx.x % W, p = threadIdx.x / W;
+  float *const tile = reinterpret_cast<float *>(scratch), *const rings = tile + P * E * W;
+  const auto matrix = [&](int plane, int c) -> float & { return tile[(plane * E + c) * W + x]; };
+  for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
+    const int64_t v = b * W + x;
+    const bool here = v < row;
+    float *const f = F + v, *const kept = last + v;
+    Sliding<Q> after(rings, side);
+    Sliding<Q> before(ready ? rings : rings + size_t(side) * Q * SHRINKING, side);
+    // Of the entries that are this thread's own, the c-th.
+    const auto own = [&](int c) { return here && c * P + p < E; };
+    const auto plane = [&](const float *from, int64_t z) {
+      return [=](int c) { return own(c) ? from[(z * E + c * P + p) * row] : 0.f; };
+    };
+    if (!ready)
+      for (int j = 0; j < side; ++j)
+        before.fill(j, plane(f, j));
+    if (!only)
+      for (int j = 0; j < more; ++j)
+        after.fill(j, plane(kept, j));
+    for (int first = 0; first < planes; first += P) {
+      const int some = planes - first < P ? planes - first : P;
+      float value[Q], read[P][Q];
+      // All at once: the card's memory takes a microsecond for each that is waited for.
+      EVERY(i, 0, P) {
+        const int z = first + i + (ready ? 0 : side);
+        const bool there = z < planes + (ready ? 0 : more);
+        EVERY(c, 0, Q) read[i][c] = there ? plane(f, z)(c) : 0.f;
+      }
+      EVERY(i, 0, P) if (i < some) {
+        if constexpr (ready)
+          EVERY(c, 0, Q) value[c] = read[i][c];
+        else {
+          before.now(value);
+          if (first + i + 1 < planes)
+            before.next([&](int c) { return read[i][c]; });
+        }
+        EVERY(c, 0, Q) if (own(c)) matrix(i, c * P + p) = value[c];
+      }
+      team.sync();
+      if (here && p < some) {
+        cx G[N * N], V[N * N];
+        alignas(8) float line[5 * N];
+        float sums[N], bound[2];
+        int far;
+        const Work<float> w{G, V, sums, bound, &far, line};
+        const auto of = [&](int c) { return matrix(p, c); };
+        EVERY(l, 0, K)
+          EVERY(j, 0, K) G[l * N + j] = hermitian<float>(of, K, l, j);
+        shrinkage(Single{}, K, t, w);
+        EVERY(l, 0, K)
+          EVERY(j, l, K) {
+            matrix(p, l * K + j) = G[l * N + j].x;
+            if (j > l)
+              matrix(p, j * K + l) = G[l * N + j].y;
+          }
+      }
+      team.sync();
+      for (int i = 0; i < some; ++i) {
+        const int z = first + i;
+        EVERY(c, 0, Q) value[c] = own(c) ? matrix(i, c * P + p) : 0.f;
+        if (z >= planes - more)
+          EVERY(c, 0, Q) if (own(c))
+            kept[(int64_t(z - (planes - more)) * E + c * P + p) * row] = value[c];
+        if (only)
+          continue;
+        const auto of = [&](int c) { return value[c]; };
+        if (z)
+          after.next(of);
+        else
+          after.fill(more, of);
+        after.now(value);
+        EVERY(c, 0, Q) if (own(c)) f[(int64_t(z) * E + c * P + p) * row] = value[c];
+      }
+    }
+    team.sync();
+  }
 }
 
 /// One matrix a thread block, or two.
@@ -623,6 +924,84 @@ struct Card {
   /// SPAN threads to a block or twice that, whichever keeps more entries under way.
   template <class F> int span(const mrlang::Fitted &fitted, F bytes) const {
     return bytes(2 * SPAN) > 47 * 1024 ? SPAN : fitted.span(s.n[2], SPAN, 2 * SPAN, bytes);
+  }
+
+  /// Threads to a block that goes down columns with `numbers(threads)` floats of shared
+  /// memory, or 0 where they are too many: matrices of many entries take their sums
+  /// along y in passes of their own.
+  template <class F> static int columns(const Everywhere &s, F numbers) {
+    if (s.along || s.k > FEW || s.side[1] < 2)
+      return 0;
+    for (int threads = SPAN; threads >= 32; threads /= 2)
+      if (numbers(threads) * sizeof(float) <= 47 * 1024)
+        return threads;
+    return 0;
+  }
+  static size_t to_gram(const Everywhere &s, int threads) {
+    return size_t(s.k) * (2 * (threads + s.side[2] - 1) + s.k * s.side[1] * threads);
+  }
+  static size_t to_write(const Everywhere &s, int threads) {
+    return size_t(s.k) * s.k * (threads + s.side[2] - 1 + s.side[1] * threads);
+  }
+  int64_t tiles(int threads) const {
+    return (s.n[1] + STRETCH - 1) / STRETCH * ((s.n[2] + threads - 1) / threads);
+  }
+  /// `grams` or `write` with the sums along y; false where that is not a way.
+  bool grams_summed(int64_t z, int64_t planes, float *F, const cx *saved) const {
+    const int threads = columns(s, [&](int t) { return to_gram(s, t); });
+    if (threads)
+      with_joint(s.k, [&](auto K) {
+        constexpr int k = decltype(K)::value;
+        if constexpr (k > 0) {
+          const int64_t count = planes * tiles(threads);
+          const size_t bytes = to_gram(s, threads) * sizeof(float);
+          k_grams_summed<k><<<blocks(count), threads, bytes, stream>>>(s, z, F, saved, count);
+        }
+      });
+    return threads;
+  }
+  /// `shrink` with the sums along z about it, for N and the shrunk matrices before it.
+  bool shrink_summed(float *F, float *last, int64_t planes, bool only) const {
+    if (s.along || s.k > FEW || s.side[0] < 2 || planes < s.side[0] - 1)
+      return false;
+    const int64_t row = s.n[1] * s.n[2], plane = row * s.k * s.k;
+    // Sixteen columns are 64 bytes of a line of the card's memory, eight are 32.  A40, 8^3
+    // blocks, ms a step with sums on both sides, after it alone with 16 and with 8 columns:
+    // 4 x 256^3 21.7, 25.1, 26.6; 5 x 192^3 18.1, 18.7, 19.1; 6 x 192^3 (8 columns) 37.9,
+    // 32.9, 32.7.
+    const auto go = [&](auto wide, auto ready) {
+      constexpr int W = decltype(wide)::value;
+      constexpr bool r = decltype(ready)::value;
+      const size_t bytes = to_shrink(s.k, W, s.side[0], r ? 1 : 2);
+      if (bytes > 47 * 1024)
+        return false;
+      if (r)
+        sums(F, 1, planes, plane, s.side[0], false);
+      const int64_t count = (row + W - 1) / W;
+      with_joint(s.k, [&](auto K) {
+        constexpr int k = decltype(K)::value;
+        if constexpr (k > 0)
+          k_shrink_summed<k, W, r><<<blocks(count), SHRINKING, bytes, stream>>>(
+              F, last, row, s.t, s.side[0], int(planes), only, count);
+      });
+      return true;
+    };
+    constexpr std::integral_constant<int, 16> sixteen{};
+    return go(sixteen, std::false_type{}) || go(sixteen, std::true_type{}) ||
+           go(std::integral_constant<int, 8>{}, std::true_type{});
+  }
+  bool write_summed(int64_t z, int64_t planes, const float *F) const {
+    const int threads = columns(s, [&](int t) { return to_write(s, t); });
+    if (threads)
+      with_joint(s.k, [&](auto K) {
+        constexpr int k = decltype(K)::value;
+        if constexpr (k > 0) {
+          const int64_t count = planes * tiles(threads);
+          const size_t bytes = to_write(s, threads) * sizeof(float);
+          k_write_summed<k><<<blocks(count), threads, bytes, stream>>>(s, z, F, count);
+        }
+      });
+    return threads;
   }
 
   void save(cx *at) const {
