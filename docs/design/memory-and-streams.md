@@ -188,6 +188,11 @@ smaller (`grid_compress`).
   41 MB for 6 coils, one group's at a time.
 - On the host, as many samples are solved side by side as a vector register has
   lanes.  A readout is copied before it is overwritten, so `out=y` works.
+- An entry of the correlation is read from the table at 32 nodes, not at all 64 around a
+  displacement (12 of 16 in the plane).  Reading them is most of the time.  A cubic along
+  each axis in turn with a line along the others is right to the same fourth order; it is
+  10 to 15 % further from the correlation itself, and the gridded samples are as far from
+  the truth as before, to three digits (`run` in `runtime/igrog.h`).
 - A card gets `batch` samples at a time.  Its kernel takes 36 coils with 3
   sources, where bartorch stops at 16.
 
@@ -201,8 +206,10 @@ bartorch 0.0.63):
 | mrlang | 3.8 s | 348 MiB, 230 of them the result |
 | mrlang, `out=y` | 3.8 s | 174 MiB |
 
-The two differ by 8e-5 on samples that are pure noise and by 3e-6 on those of an
-object; mrlang is the nearer of the two to the kernels in double precision.
+With all 64 nodes the two differed by 8e-5 on samples that are pure noise and by 3e-6 on
+those of an object, and mrlang was the nearer of the two to the kernels in double
+precision.  With 32 (2026-12-26) ours moves by 1.1e-3 on noise, about what the table's
+spacing costs either of them, and takes 14 % less time on such a processor.
 
 The same on an A40, from samples in host memory (556ed67, bartorch 0.0.55;
 2026-12-24):

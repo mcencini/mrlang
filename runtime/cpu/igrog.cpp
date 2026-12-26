@@ -45,30 +45,47 @@ inline void less_conj(Z &a, const Z &b, const Z &c) {
 void interpolate(const Problem &p, const Taps &t, float *__restrict q) {
   const int64_t entries = 2 * p.C * p.C, m = nodes(p);
   const float *table = reinterpret_cast<const float *>(p.table) + t.base * entries;
-  const int planes = p.axes == 3 ? 4 : 1;
-  const float *last = t.w[p.axes - 1];
-  // The last axis is contiguous: four nodes at once from each run.
-  const float *runs[16];
-  float outer[16];
-  for (int i = 0; i < planes; ++i)
-    for (int j = 0; j < 4; ++j) {
-      runs[4 * i + j] = table + (planes == 4 ? (i * m + j) * m : j * m) * entries;
-      outer[4 * i + j] = planes == 4 ? t.w[0][i] * t.w[1][j] : t.w[0][j];
+  const bool flat = p.axes != 3;
+  const float *cubic = t.cubic[p.axes - 1];
+  const float part = t.part[p.axes - 1];
+  // The last axis is contiguous: two nodes at once from each run, and from the middle
+  // ones the two beside them.
+  const float *runs[12], *ends[4];
+  float weights[12][2], beside[4];
+  int count = 0, whole = 0;
+  for (int k = 0; k < (flat ? 4 : 16); ++k) {
+    const int i = k >> 2, j = k & 3;
+    if (!flat && corner(i, j))
+      continue;
+    const Run of = run(t, flat, i, j);
+    runs[count] = table + ((flat ? j : i * m + j) * m + 1) * entries;
+    if ((j == 1 || j == 2) && (flat || i == 1 || i == 2)) {
+      ends[whole] = runs[count] - entries;
+      beside[whole++] = of.cubics;
     }
-  const int count = 4 * planes;
+    weights[count][0] = of.lines * (1 - part) + of.cubics * cubic[1];
+    weights[count++][1] = of.lines * part + of.cubics * cubic[2];
+  }
   int64_t e = 0;
   auto sum = [&](auto zero) {
     using V = decltype(zero);
     constexpr int64_t W = sizeof(V) / sizeof(float);
+    const auto at = [&](const float *from) {
+      V v;
+      std::memcpy(&v, from + e, sizeof v);
+      return v;
+    };
     for (; e + W <= entries; e += W) {
       V s[4] = {};
-      for (int r = 0; r < count; ++r)
-        for (int l = 0; l < 4; ++l) {
-          V v;
-          std::memcpy(&v, runs[r] + l * entries + e, sizeof v);
-          s[l] += outer[r] * v;
-        }
-      const V v = last[0] * s[0] + last[1] * s[1] + last[2] * s[2] + last[3] * s[3];
+      for (int r = 0; r < count; ++r) {
+        s[0] += weights[r][0] * at(runs[r]);
+        s[1] += weights[r][1] * at(runs[r] + entries);
+      }
+      for (int r = 0; r < whole; ++r) {
+        s[2] += beside[r] * at(ends[r]);
+        s[3] += beside[r] * at(ends[r] + 3 * entries);
+      }
+      const V v = s[0] + s[1] + cubic[0] * s[2] + cubic[3] * s[3];
       std::memcpy(q + e, &v, sizeof v);
     }
   };

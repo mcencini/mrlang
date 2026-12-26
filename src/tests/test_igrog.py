@@ -52,9 +52,10 @@ def scene(spatial, readouts=30, step=0.45, seed=0):
     return maps.to(torch.complex64), x, kspace, traj, calib
 
 
-def reference(y, traj, spatial, calib, lam=1e-3, reach=4, upsample=8):
+def reference(y, traj, spatial, calib, lam=1e-3, upsample=8, exact=False):
     """The same kernels in double precision, a sample at a time, for three
-    neighbours: the correlation interpolated from a table of all its nodes."""
+    neighbours: the correlation interpolated from a table of all its nodes, or
+    ``exact``, as it is."""
     d, P = traj.shape[-1], traj.shape[-2]
     axes = tuple(range(1, d + 1))
     m = torch.fft.ifftshift(calib.to(torch.complex128), dim=axes)
@@ -65,20 +66,28 @@ def reference(y, traj, spatial, calib, lam=1e-3, reach=4, upsample=8):
     m = m.reshape(COILS, -1)
 
     def Q(where):
-        """At one displacement, by cubic Lagrange interpolation."""
+        """At one displacement: a cubic along each axis in turn, a line along the
+        others, less what is counted more than once."""
+        if exact:
+            return (m * torch.exp(-2j * math.pi * (r @ where) / size)) @ m.mH
         u = where * upsample
-        f, out = u.floor(), 0
+        f = u.floor()
         nodes, weights = [], []
         for t, base in zip(u - f, f, strict=True):
             w = [-t * (t - 1) * (t - 2) / 6, (t + 1) * (t - 1) * (t - 2) / 2]
             w += [-(t + 1) * t * (t - 2) / 2, (t + 1) * t * (t - 1) / 6]
             nodes.append((base + torch.arange(-1, 3)) / upsample)
-            weights.append(torch.stack(w))
-        # The interpolation is a product over the axes, and so is a phase.
-        out = torch.ones(len(r), dtype=torch.complex128)
+            weights.append(torch.stack([*w, 0 * t, 1 - t, t, 0 * t]).view(2, 4))
+        # Each is a product over the axes, and so is a phase.
+        cubic, line = [], []
         for a in range(d):
             turns = torch.exp(-2j * math.pi * torch.outer(r[:, a], nodes[a]) / size)
-            out = out * (turns @ weights[a].to(turns.dtype))
+            both = turns @ weights[a].to(turns.dtype).T
+            cubic.append(both[:, 0])
+            line.append(both[:, 1])
+        out = (1 - d) * math.prod(line)
+        for a in range(d):
+            out = out + math.prod([*line[:a], cubic[a], *line[a + 1 :]])
         return (m * out) @ m.mH
 
     k = traj.double()
@@ -130,13 +139,35 @@ def test_equal_to_bartorch(spatial, spacing):
     g = tools.igrog(torch.stack([y, noise], 1), traj, spatial, calib, **more)
     inside = g.places >= 0
     assert torch.equal(g.places[inside].long(), b.index)
+    # Theirs reads the table at all nodes around a displacement, ours at half of them.
     for ours, other, tol in [
-        (g.samples[:, 0][:, inside], b.values, 2e-5),
+        (g.samples[:, 0][:, inside], b.values, 5e-5),
         (g.samples[:, 1][:, inside], b.also[0], 2e-3),
-        (g.noise[inside], b.noise, 1e-3),
-        (g.weights()[inside], b.weights(), 1e-3),
+        (g.noise[inside], b.noise, 3e-3),
+        (g.weights()[inside], b.weights(), 3e-3),
     ]:
         assert (ours - other).norm() < tol * other.norm()
+
+
+@pytest.mark.parametrize("spatial", [(20, 20), (12, 15, 10)])
+def test_as_near_to_the_correlation_itself_as_bartorch(spatial):
+    """Half of the nodes that a cubic along every axis has are right to the same
+    order: samples of noise, on which the table's spacing shows most."""
+    theirs = pytest.importorskip("bartorch.tools._igrog")
+    _, _, _, traj, calib = scene(spatial, readouts=3)
+    generator = torch.Generator().manual_seed(4)
+    y = torch.randn(COILS, *traj.shape[:-1], dtype=torch.complex64, generator=generator)
+    values, places, _ = reference(y, traj, spatial, calib, exact=True)
+    inside = places >= 0
+    want = values[:, inside]
+    off = [
+        float((v - want).norm() / want.norm())
+        for v in (
+            tools.igrog(y, traj, spatial, calib, spacing=None).samples[:, inside],
+            theirs.igrog(y, traj, spatial, calib, spacing=None).values,
+        )
+    ]
+    assert off[0] < 1.3 * off[1] < 2e-2
 
 
 @pytest.mark.parametrize("device", DEVICES)
