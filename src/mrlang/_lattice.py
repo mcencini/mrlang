@@ -873,10 +873,10 @@ def _along_readout(step: LinearOperator, device: torch.device) -> list | None:
 
 
 def _convolved(op: LinearOperator, device: torch.device) -> LinearOperator | None:
-    """The normal operator of a regular pattern whose lines are sampled off the grid
-    along the readout, on ramps, as one kernel: the step between the mask and its
-    adjoint becomes a convolution of the folded lines.  None where there is no such
-    step or kernel."""
+    """The normal operator of Cartesian lines that are sampled off the grid along the
+    readout, on ramps, as one kernel: the step between the mask and its adjoint becomes
+    a convolution, of the folded lines where the pattern is regular.  None where there
+    is no such step or kernel."""
     out = list(op._factors())
     steps = [i for i, f in enumerate(out) if hasattr(f, "_on_shape")]
     if len(steps) != 1 or not 0 < steps[0] < len(out) - 2:
@@ -892,7 +892,7 @@ def _convolved(op: LinearOperator, device: torch.device) -> LinearOperator | Non
         return None
     plain = _shortened(_Compose([*out[:i], *out[i + 1 :]]), device)
     if plain is None:
-        return None
+        return _filled(out, i, found, device)
     short = plain._factors()
     folds = [k for k, f in enumerate(short) if type(_plainly(f)) is Fold]
     if not folds or not isinstance(short[folds[0]], _Adjoint):
@@ -912,6 +912,37 @@ def _convolved(op: LinearOperator, device: torch.device) -> LinearOperator | Non
         if ffts and not _runtime.transforms(ffts[0].ishape[ffts[0].axes[0]]):
             return None
     return _Compose(out, simple=True)
+
+
+def _filled(out, i: int, found, device) -> LinearOperator | None:
+    """``_convolved`` for any pattern ``found`` around the step ``out[i]``: whole
+    transforms, zero-filled along the readout, and one function between them.  4 cores,
+    12 coils, on the grids of all coils and so, ms and MiB: 32 x 432 x 496 719, 472 and
+    647, 52; 90 x 128 x 128 110, 113 and 67, 0; 4 x 240 x 240 21, 61 and 17, 0.
+    An A40, ten products of conjugate gradients: 288, 325 and 191, 209; 89, 73 and 45,
+    45; 12.2, 56 and 9.8, 7; but 5 x 136 x 156 7.2, 28 and 8.3, 3."""
+    (w, axes), F = found, out[i + 2]
+    if i < 3 or len(out) < i + 4 or not adjoint_pair(out[i - 2], F):
+        return None
+    if regular([out[i + 1]]) is not None:  # one way after the other has short ones
+        return None
+    if not set(axes) <= set(F.axes[:-1]):
+        return None
+    made = _along_readout(out[i], device)
+    if made is None:
+        return None
+    *_, along, _, fill = made
+    shape = fill.oshape
+    seen = torch.fft.ifftshift(w.square())
+    seen = seen.reshape([n if a in axes else 1 for a, n in enumerate(shape)])
+    seen = seen[(0,) * F.axes[0]][..., :1].to(along.weights.device)
+    fft = FFT(shape, axes=F.axes, centred=False)
+    block = [fill.H, fft.H, Diagonal(seen * along.weights, shape), fft, fill]
+    # The kernel is from maps to maps; a real part or a phase may be around it.
+    core = _Compose([out[i - 3], *block, out[i + 3]], simple=True)
+    if not _runtime.line_kernel(core, device):
+        return None
+    return _Compose([*out[: i - 2], *block, *out[i + 3 :]], simple=True)
 
 
 def _between_lists(op: LinearOperator, device: torch.device) -> LinearOperator | None:

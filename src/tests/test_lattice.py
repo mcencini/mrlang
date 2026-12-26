@@ -465,10 +465,14 @@ def test_the_normal_on_ramps_goes_by_lists_of_the_acquired_lines(
         assert (E.N(x) - want).norm() < 2e-6 * want.norm()
 
 
-@pytest.mark.parametrize("kind", ["plain", "partial", "flat", "phase", "2 mm"])
+ONE_KERNEL = "plain", "partial", "flat", "phase", "2 mm", "any", "any flat"
+
+
+@pytest.mark.parametrize("kind", ONE_KERNEL)
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 def test_the_normal_on_ramps_is_one_kernel(kind, storage):
-    """Accelerated lines on ramps: the folded lines go through a convolution."""
+    """Lines on ramps: the folded ones go through a convolution, or, where they lie
+    anyhow, those of the grid, with whole transforms."""
     shape = nz, ny, _ = 6 if kind == "2 mm" else 4, 24, 32
     g = torch.Generator().manual_seed(4)
     maps, _ = problem(shape, storage)
@@ -478,9 +482,11 @@ def test_the_normal_on_ramps_is_one_kernel(kind, storage):
         keep[:, :6] = 0
     if kind == "2 mm":  # shifted by part of a place: two folds
         keep = lines((nz, ny), 2, 3, 1).float()
-    if kind == "flat":
-        keep = (torch.arange(ny) % 3 == 1).float()[:, None]
-        A = mr.Sense(maps[:, 0], mask=keep, storage=storage)
+    if kind.startswith("any"):
+        keep = (torch.rand(nz, ny, 1, generator=g) < 0.3) * torch.rand(nz, ny, 1)
+    if kind.endswith("flat"):
+        keep = keep[0] if kind != "flat" else torch.arange(ny)[:, None] % 3 == 1
+        A = mr.Sense(maps[:, 0], mask=keep.float(), storage=storage)
     else:
         given = {"phase": phase} if kind == "phase" else {}
         A = mr.Sense(maps, mask=keep, storage=storage, **given)

@@ -166,9 +166,9 @@ def plan(
     if flat is None or (around and not asked and device.type != "cpu"):
         return None
     # A card's short transforms are of whole volumes.  A40, 12 coils, ten products of
-    # conjugate gradients at 32 x 432 x 496, 40 x 270 x 310 and 4 x 240 x 240, ms and
-    # MiB by places: 68, 262; 40, 230; 9.1, 31.  Whole, and with samples on ramps
-    # besides: 55, 209; 33, 103; 3.6, 7.
+    # conjugate gradients, ms and MiB by places and whole: 32 x 432 x 496 68.0, 262
+    # and 50.6, 209; 90 x 128 x 128 39.5, 196 and 10.3, 46; 4 x 240 x 240 9.9, 31 and
+    # 3.1, 7.
     if asked is None and device.type == "cuda":
         here = b.device == device == flat.maps.device
         if here and _layout.folded(normal, device):

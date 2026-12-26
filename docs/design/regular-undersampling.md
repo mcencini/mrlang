@@ -574,10 +574,31 @@ On an A40, 12 coils, ms / MiB added, no real part or phase asked for:
 | 32 x 432 x 496 | 8.32 / 118 | 4.35 / 52 | 3.94 / 52 | 94.8 / 327 | 55.1 / 209 |
 | 40 x 270 x 310 | 5.13 / 76 | 2.71 / 26 | 2.36 / 26 | 57.5 / 179 | 33.1 / 103 |
 | 4 x 240 x 240 | 0.34 / 3 | 0.27 / 2 | 0.24 / 2 | 4.39 / 10 | 3.57 / 7 |
+| 90 x 128 x 128 | 3.52 / 26 | 1.22 / 12 | 0.77 / 12 | 37.5 / 60 | 15.0 / 47 |
 
 `A.N` is within 2 to 4e-7 of the encoding and its adjoint one after the other. The convolution is a pass between the
 sums over the places and their short transform; with several sets of folds it goes over the acquired lines, between two
 halves of the block that does both folds (`folded_and_along`).
+At 5 x 136 x 156 the lists stay on a card, 0.23 ms and 3.1 for 10 CG.
+
+A pattern without folds (lines at random, a denser middle) takes the same convolution with whole transforms, zero-filled
+along the readout, and one function between them (`_lattice._filled`): the kernel that radial Toeplitz functions have.
+4 cores, 12 coils, `A.N` on the grids of all coils and so: 32 x 432 x 496 719 / 472 to 647 / 52, 90 x 128 x 128 110 / 113
+to 67 / 0, 4 x 240 x 240 21 / 61 to 17 / 0. An A40, 10 CG: 288 / 325 to 191 / 209, 89 / 73 to 45 / 45,
+12.2 / 56 to 9.8 / 7, 40 x 270 x 310 183 / 161 to 113 / 103; 5 x 136 x 156 7.2 / 28 to 8.3 / 3, taken for the memory.
+
+**Solves of complex images** went a few places of the readout at a time on a card (`_places.py`), with whole transforms;
+they now keep the short ones (`_layout.folded`). A40, 12 coils, 10 CG without ramps, ms / MiB:
+
+| | a few places | whole volume, short transforms |
+|---|---|---|
+| 32 x 432 x 496 | 68.0 / 262 | 50.6 / 209 |
+| 40 x 270 x 310 | 40.1 / 230 | 29.3 / 102 |
+| 90 x 128 x 128 | 39.5 / 196 | 10.3 / 46 |
+| 4 x 240 x 240 | 9.9 / 31 | 3.1 / 7 |
+
+Every group of places has steps of its own, so that at 32 x 432 x 496 they leave 0.0057 of the right-hand side after ten
+where the whole volume leaves 0.0067; in the others the residuals are the same to three digits.
 
 **Long trains on a card.** Trains of 162 lines (32 x 432 x 496, a field map) have more places than the shared memory of a
 group of threads holds; from 30 runs of 8 lines on a train takes several launches. A40, 4 / 8 / 12 coils: `A.N` 13.7 / 20.5 / 27.4 ms with 52 MiB,
