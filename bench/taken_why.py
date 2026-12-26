@@ -3,6 +3,7 @@ growing blocks (expandable_segments) change.   taken_why.py why LEFT | time NAME
 
 import contextlib
 import json
+import pathlib
 import sys
 import time
 
@@ -84,16 +85,24 @@ def timed(name, left):
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        times = []
+        times, x = [], None
         for _ in range(12):
             begun = time.perf_counter()
-            run.apply()
+            x = run.apply()
             torch.cuda.synchronize()
             times.append(1e3 * (time.perf_counter() - begun))
     row = {"case": name, "left": left, "first_ms": round(times[0], 1)}
     row |= {"ms": round(min(times), 1), "middle_ms": round(sorted(times)[6], 1)}
     row["used"] = torch.cuda.max_memory_allocated() // MIB
     row["taken"] = torch.cuda.max_memory_reserved() // MIB
+    if len(sys.argv) > 4:  # the image of the code before
+        kept = pathlib.Path(sys.argv[4]) / f"{name}-{left:g}.pt"
+        if kept.exists():
+            was = torch.load(kept).to(x.device)
+            row["apart"] = float((x - was).norm() / was.norm())
+        else:
+            torch.save(x.cpu(), kept)
+    row["error"] = run.error(x) if run.error else None
     print(json.dumps(row), flush=True)
 
 
