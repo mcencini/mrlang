@@ -454,6 +454,18 @@ fit for all four orientations. A40 (fa75dfa9), 256^3 with 8 GB: solves 9.7 to 7.
 equilibrium 21.3 to 20.1 s, 6481 to 5752 MiB. 32x432x496: 11.8 s as before, 3183 MiB on the
 whole card.
 
+The gradient of its weights then took 7 planes a pass at 256^2, as many as fit 256 MiB. It
+may have 512 now, which its peak leaves room for: 16 planes at 256^2, and still 4 at
+432x496, where more only cost memory. A40, 256^3 with 8 GB, by planes:
+
+| planes | weights' gradient, s | its peak, MiB | a step, s | peak of the step |
+|---|---|---|---|---|
+| 7 | 8.1 | 2061 | 23.6 | 3198 |
+| 12 | 7.2 | 2275 | 22.7 | 3198 |
+| 16 | 6.8 | 2618 | 22.5 | 3198 |
+| 24 | 6.8 | 2730 | 22.4 | 3198 |
+| 32 | 6.4 | 4033 | 22.0 | 4033 |
+
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 

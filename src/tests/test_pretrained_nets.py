@@ -493,6 +493,8 @@ def test_few_planes_even_with_much_memory():
     assert net.planes(432 * 496, None, 1, True) == 4 and net.planes(432 * 496) == 2
     # One orientation at a time leaves room for more than all of them do.
     assert net.planes(area, None, 4, True, 3) > net.planes(area, None, 4, True)
+    assert net.planes(area, None, 4, True, 3) == 16  # may take twice as much
+    assert net.planes(432 * 496, None, 4, True, 3) == 4
 
 
 @CUDA

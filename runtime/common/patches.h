@@ -108,7 +108,8 @@ inline int64_t recorded(int64_t asked, int64_t limit, int64_t first,
 /// enough for launches not to matter on a card, there (`card`) as many more as
 /// need no asking, since each launch has less to do at its ends (A40, 256^2:
 /// a gradient takes 209 ms with 4 planes, 162 with 10, 123 with 32; 32 planes of
-/// 464^2: 105 ms with 2 together, 88 with 4, which hold 50 MiB more, 78 with 8),
+/// 464^2: 105 ms with 2 together, 88 with 4, which hold 50 MiB more, 78 with 8;
+/// the gradient of the weights, 12 images of 256^3: 8.1 s with 7, 6.8 with 16),
 /// and no more than fit in `budget` bytes of float32 (negative: any).
 /// `widths`: the channels before every filter, there and back, of which
 /// `waiting` planes stay for the next; `images` run side by side up to the
@@ -131,8 +132,10 @@ inline int64_t planes(int64_t area, int64_t budget, int64_t images,
   auto within = [&](int64_t bytes) {
     return int64_t(double(bytes) / double(4 * area) - double(kept)) / one;
   };
+  // The gradient of the weights has four images: twice as much a plane.
+  const int64_t easy = images > 2 ? 2 * COMFORTABLE : COMFORTABLE;
   if (card)
-    count = std::max(count, std::min<int64_t>(within(COMFORTABLE), 32));
+    count = std::max(count, std::min<int64_t>(within(easy), 32));
   if (budget >= 0)
     count = std::min(count, within(budget));
   return std::max<int64_t>(count, 1);
