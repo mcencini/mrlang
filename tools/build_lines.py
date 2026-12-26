@@ -358,8 +358,13 @@ def main() -> None:
         # The planes of places along the readout are a processor's (fold.cuh), and
         # Maps made in columns and acquired lines have card kernels too.
         lined = '"lined.cuh"'
+
         def theirs(text):
-            made = "Made maps" in text and '"columns.cuh"' not in text and lined not in text
+            made = (
+                "Made maps" in text
+                and '"columns.cuh"' not in text
+                and lined not in text
+            )
             return made or "fold_planes(" in text
 
         units = [u for u in units if not theirs(u.read_text())]

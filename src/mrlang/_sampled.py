@@ -16,7 +16,16 @@ from collections.abc import Sequence
 import torch
 
 from ._autograd import constant, live, recorded
-from ._linop import _DERIVED, Diagonal, LinearOperator, Mix, _once, _tensor_type, as_given, bare
+from ._linop import (
+    _DERIVED,
+    Diagonal,
+    LinearOperator,
+    Mix,
+    _once,
+    _tensor_type,
+    as_given,
+    bare,
+)
 
 
 def _checked(positions: torch.Tensor, frames: int | None, spatial: tuple[int, ...]):
