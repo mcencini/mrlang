@@ -28,6 +28,7 @@ from ._apply import _run
 from ._between import Between
 from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._nufft import NUFFT
 from ._precond import Voxelwise, WithinVoxels, _Within
 from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
@@ -719,6 +720,14 @@ def _series_at(s, w, t: int) -> tuple[tuple, int]:
     return (s.data_ptr(), w[t:].data_ptr()), not w.is_complex()
 
 
+def _there_and_back(A: LinearOperator):
+    """The two transforms that ``A.N`` is, or None where it is a convolution."""
+    ends = A.N._factors()
+    if len(ends) == 2 and all(type(f) is NUFFT for f in ends):
+        return ends[1], ends[0]
+    return None
+
+
 def _within(
     normal, rss: torch.Tensor, precond: Voxelwise, ridge: float, recorded: bool
 ) -> tuple[WithinVoxels, float, float]:
@@ -951,8 +960,12 @@ class _CoilByCoil(LinearOperator):
         blocks = torch.empty_like(self.at)
         # What rounding left out of the signals is of the images alone.
         rest = getattr(self.s, "rest", None) if change is None else None
-        # The gradient holds the data's part, too, and is made only once a step.
-        most = 1 if y is not None else self.together
+        # Where a normal operator goes to the samples and back, the data are taken
+        # off there: two transforms an image and not three, and no array for
+        # ``A^H y``.  Elsewhere that is one more, of a pass made once a step.
+        ways = [] if y is None else [_there_and_back(A) for _, A in terms]
+        apart = y is not None and None in ways
+        most = 1 if apart else self.together
         # An image encoded is written where the one before it was.
         room = z.new_empty((most + 1, *spatial))
         groups = []
@@ -971,13 +984,22 @@ class _CoilByCoil(LinearOperator):
             for t, count in groups:
                 s = begins = self._signals(t, count)
                 if rest is not None:
-                    begins = (rest[t].float() * self.s.amplitude)[None]
+                    begins = rest[t : t + count].float() * self.s.amplitude
                 self._pass(t, begins, S, False, z, room[1 : count + 1])
                 for i, (a, A) in enumerate(terms[t : t + count]):
-                    to = room[i : i + 1]
-                    r = _run(A.N, room[i + 1 : i + 2], out=to)
-                    if y is not None:
-                        r = r - A.H(y[c : c + 1, t].contiguous()) / a.conjugate()
+                    to, u = room[i : i + 1], room[i + 1 : i + 2]
+                    if y is None:
+                        r = _run(A.N, u, out=to)
+                    else:
+                        # The number in front of the encoding is in `scale`.
+                        d = y[c : c + 1, t + i]
+                        if apart:
+                            r = _run(A.N, u, out=to)
+                            r = r - A.H(d.contiguous()) / a
+                        else:
+                            there, back = ways[t + i]
+                            v = _run(there, u)
+                            r = _run(back, v.sub_(d, alpha=1 / a), out=to)
                     if r.data_ptr() != to.data_ptr():
                         to.copy_(r)
                 scale = abs(terms[t][0]) ** 2
