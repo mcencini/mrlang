@@ -378,7 +378,8 @@ def rounded(normal, priors, device):
     Only where a prior settles what the samples leave open.  Against exact maps, on
     a processor (48^3, 8 coils, 40 % of the lines), FISTA with wavelets and ADMM with
     total variation end 3e-4 and 6e-4 apart after 40 steps and after 100; plain
-    conjugate gradients drift, 8e-4 after 5 steps, 4e-3 after 20, 1e-2 after 40."""
+    conjugate gradients drift, 8e-4 after 5 steps, 4e-3 after 20, 1e-2 after 40.
+    A solver that records a gradient does not ask: ADMM's was 7 % off on an A40."""
     from . import priors as P  # made on top of the solvers
 
     device = torch.device(device)

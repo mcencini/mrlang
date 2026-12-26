@@ -564,10 +564,10 @@ class Multiply(_Weighted):
     error for the use at hand.  Real ``bfloat16`` weights are stored as given.
 
     Weights stored as given are read as they are, with one exception: inside
-    ``mr.fista`` and ``mr.admm`` on a card, for a Cartesian volume, complex maps
-    are rounded to 32 bits a number for the few slices at hand.  That changes a
-    product by 2e-4 and takes about a tenth less time.
-    ``storage=torch.complex64`` rules it out.
+    ``mr.fista`` and ``mr.admm`` on a card, for a Cartesian volume and where no
+    gradient is recorded, complex maps are rounded to 32 bits a number for the
+    few slices at hand.  The image changes by 1e-4 to 4e-4, and the solve takes
+    12 to 15 % less time.  ``storage=torch.complex64`` rules it out.
     """
 
     def __init__(

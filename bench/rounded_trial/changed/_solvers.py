@@ -590,7 +590,10 @@ def fista(
         if parts is None:
             laid = _layout.plan(normal, [prior], one, None, times)
         if laid is None:
-            order, given = None, (normal, one, prior, monitor)
+            same = normal
+            if parts is None and not (recording and _reaches(normal, b, [prior])):
+                same = _layout.rounded(normal, [prior], one.device)
+            order, given = None, (same, one, prior, monitor)
         else:
             order, (p,) = laid
             given = order.normal, order.there(one), p, order.watch(monitor)
@@ -647,7 +650,6 @@ def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=
         given = order.normal, order.there(b), p, order.there(x0), steps
         x = _run_fista(*given, tol, check, pqr, order.watch(monitor))
         return order.back(x)
-    normal = _layout.rounded(normal, [prior], b.device)
     if _native.library(b) is not None:
         return _native.fista(normal, b, prior, x0, steps, tol, check, pqr, monitor)[0]
     prox = getattr(prior, "prox", prior)
@@ -1130,7 +1132,9 @@ def admm(
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
-        x, u, rho = _run_admm(*given, **how, **where, image_only=not recording)
+        x, u, rho = _run_admm(
+            *given, **how, **where, image_only=not recording, rounds=not recording
+        )
     x = _native.home(x, b.device)
     if not recording or not iters:
         return x
@@ -1177,9 +1181,11 @@ def _run_admm(
     device=None,
     apart=0,
     places=None,
+    rounds=False,
 ):
     """The image, the scaled duals and the last ``rho``; with ``image_only``
-    the duals are those before the last step of the priors, which is left out."""
+    the duals are those before the last step of the priors, which is left out.
+    ``rounds``: the coil maps may be rounded (``_layout.rounded``)."""
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
     if precond is None and not apart and places is None:
@@ -1197,7 +1203,8 @@ def _run_admm(
                 pairs = zip(u, G, there, strict=True)
                 u = [order.back_split(v, g, h) for v, g, h in pairs]
             return order.back(x), u, rho
-        normal = _layout.rounded(normal, priors, device)
+        if rounds:
+            normal = _layout.rounded(normal, priors, device)
     run = _native.admm
     more = {"device": device, "apart": apart, "places": places}
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
