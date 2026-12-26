@@ -536,6 +536,17 @@ def catalog() -> list[mr.LinearOperator]:
                         # Without the reshape that drops the unit axis.
                         S = functools.reduce(operator.matmul, S._factors()[1:])
                         ops.extend([S, S.H, S.N])
+    # A volume's phase as a factor for z and one for y, and a mask with one value a
+    # readout (mr.Wave finds both); and the two factors alone, for a product
+    # around the encoding that is not in here.
+    encodes, full = (2, 2), (2, 2, 2, 4)
+    phase = mr.wave_psf(4, encodes, 1.0, 1e4, 1, 1.0, 1.0)
+    for storage, mask in itertools.product((None, torch.bfloat16), (None, r(2, 2, 1))):
+        W = mr.Wave(c(2, 2, 2, 2), 4, phase, mask=mask, storage=storage)
+        ops.extend([W, W.H, W.N])
+    for f in mr.Wave(c(2, 2, 2, 2), 4, phase, mask=r(2, 2, 1))._factors():
+        if type(f) in (mr.Diagonal, mr.Sampling):
+            ops.extend([f, f.H])
     # Wave with the acquired phase encodes given as positions: the chain in
     # front of the gather, and the normal with one function on the grid.
     for ndim, storage in itertools.product((2, 3), (None, torch.bfloat16)):

@@ -11,13 +11,15 @@ has, and the kernels are generated from it::
 
 from __future__ import annotations
 
+import functools
 import math
+import operator
 from collections.abc import Sequence
 
 import torch
 
 from . import _coils
-from ._linop import FFT, Diagonal, LinearOperator, Mix, Resize, Sampling
+from ._linop import FFT, Diagonal, LinearOperator, Mix, Resize, Sampling, as_given
 
 #: The gyromagnetic ratio of hydrogen, in Hz per Gauss, as BART's ``wavepsf`` has it.
 _LARMOR = 4257.56
@@ -122,6 +124,54 @@ def wave_psf(
     return out.to(torch.complex64)
 
 
+def _along(kind: type, diag: torch.Tensor, shape: Sequence[int]) -> Diagonal:
+    """A diagonal of that kind whose size-one axes stay so in the kernel."""
+    op = object.__new__(kind)
+    op._shared = tuple(d for d, n in enumerate(diag.shape) if n == 1)
+    op.__init__(diag, shape)
+    return op
+
+
+def _factors(psf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``psf`` over (z, y, readout) as a factor over (z, 1, readout) times one over
+    (1, y, readout), as gradients along two axes make it (``wave_psf``); None
+    where it is not that, to rounding.
+
+    Two small arrays for one of a volume, 96 MiB at 64 x 256 x 256 with three
+    times the readout, which a kernel would read twice for every coil."""
+    first = psf[:1, :1]
+    if bool((first.abs() < 1e-3).any()):
+        return None
+    z, y = psf[:, :1] / first, psf[:1].clone()
+    worst = max(float((z[i] * y[0] - psf[i]).abs().max()) for i in range(len(psf)))
+    return (z, y) if worst <= 2e-6 * float(psf.abs().max()) else None
+
+
+def _alike(mask: torch.Tensor, over: Sequence[int]) -> torch.Tensor | None:
+    """``mask`` over (z, y, 1), if it does not vary along the readout."""
+    whole = mask.reshape((1,) * (len(over) - mask.dim()) + tuple(mask.shape))
+    one = whole[..., :1]
+    if whole.shape[-1] > 1 and not bool((whole == one).all()):
+        return None
+    return one.expand(*over[:-1], 1).contiguous()
+
+
+def written_out(factors: Sequence[LinearOperator]) -> list[LinearOperator]:
+    """The factors of an encoding with the phase of a wave as one array and its mask
+    in full, for a rule that knows a volume's weights only so."""
+    if not any(type(f) in (Diagonal, Sampling) and f._ones for f in factors):
+        return list(factors)
+    out: list[LinearOperator] = []
+    for f in factors:
+        if type(f) in (Diagonal, Sampling) and f._ones:
+            w = as_given(f)
+            f = type(f)(w.expand(f.oshape[-w.dim() :]).contiguous(), f.ishape)
+        if type(f) is Diagonal and out and type(out[-1]) is Diagonal:
+            f = Diagonal(as_given(out.pop()) * as_given(f), f.ishape)
+        out.append(f)
+    return out
+
+
 def Wave(  # noqa: N802
     maps: torch.Tensor,
     readout: int,
@@ -210,9 +260,21 @@ def Wave(  # noqa: N802
     C = _coils.coils_of(maps, image, storage)
     full = (coils, *lead, *over)
     rank = len(full)
+    # A volume's phase is two factors, and its mask one value a readout, where
+    # there are kernels for that; those for a basis, for positions and for a mask
+    # that varies along the readout have both written out.
+    apart = along = None
+    if len(over) == 3 and centred and basis is None and positions is None:
+        if mask is None or mask.dim() <= 3:
+            along = None if mask is None else _alike(mask, over)
+            apart = _factors(psf) if mask is None or along is not None else None
+    if apart is None:
+        phase, along = [Diagonal(psf, full)], None
+    else:
+        phase = [_along(Diagonal, f, full) for f in apart]
     A = (
         FFT(full, axes=range(rank - len(over), rank - 1), centred=centred)
-        @ Diagonal(psf, full)
+        @ functools.reduce(operator.matmul, phase)
         @ FFT(full, axes=rank - 1, centred=centred)
         @ Resize(full, C.oshape)
         @ C
@@ -238,4 +300,6 @@ def Wave(  # noqa: N802
                 f"a basis is (coefficients, frames), not {tuple(basis.shape)}"
             )
         A = Mix(basis.T, full, axis=1) @ A
+    if along is not None:
+        return _along(Sampling, along, A.oshape) @ A
     return A if mask is None else Sampling(mask, A.oshape) @ A

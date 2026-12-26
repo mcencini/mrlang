@@ -530,20 +530,23 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   }
 
   // Zero-filled and cropped again: the block is neither the input nor the
-  // output, and its sizes are read off a weight between the passes that
-  // covers every axis.
-  const Pointwise *between = nullptr;
-  if (plan.resize && plan.crop) {
+  // output, and its sizes are read off the weights between the passes: one that
+  // covers every axis, or several that do together (the phase of a wave, a
+  // factor for each of its gradients).
+  const bool inner = plan.resize && plan.crop;
+  std::string sizes[3];
+  if (inner) {
+    auto read = [&](const Pointwise &p) {
+      for (unsigned i = 0; i < d; ++i)
+        if (sizes[i].empty() && p.along[i] >= 0)
+          sizes[i] = "(size_t)z" + std::to_string(p.arg) + "_" + std::to_string(p.along[i]);
+    };
     for (auto &a : A)
-      for (const Pointwise &p : a)
-        if (!between && llvm::all_of(ArrayRef<int>(p.along, d), [](int x) { return x >= 0; }))
-          between = &p;
-    if (!between && rows && !K.partial)
-      between = &K;
-    for (const Pointwise &p : Bt)
-      if (!between && llvm::all_of(ArrayRef<int>(p.along, d), [](int x) { return x >= 0; }))
-        between = &p;
-    if (!between)
+      llvm::for_each(a, read);
+    if (rows)
+      read(K);
+    llvm::for_each(Bt, read);
+    if (llvm::any_of(ArrayRef<std::string>(sizes, d), [](const std::string &of) { return of.empty(); }))
       return false;
   }
 
@@ -779,8 +782,8 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   unsigned smallRank = resized ? inRank : outRank;
   for (unsigned i = 0; i < 3; ++i) {
     if (i < d) {
-      if (between)
-        os << "\tr.n[" << i << "] = (size_t)z" << between->arg << "_" << between->along[i] << ";\n"
+      if (inner)
+        os << "\tr.n[" << i << "] = " << sizes[i] << ";\n"
            << "\tif ((size_t)z" << out << "_" << outRank - d + i << " != (size_t)z" << in << "_" << inRank - d + i
            << ")\n\t\treturn 1;\n";
       else

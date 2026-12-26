@@ -33,6 +33,7 @@ from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._sampled import Sampled
 from ._shape import Permute
+from ._wave import written_out
 
 
 def Sense(  # noqa: N802
@@ -770,7 +771,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     from ._beside import factors_beside
     from ._shape import Reshape
 
-    count, ndim, chain = int(b.shape[0]), len(encoding.ishape), encoding._factors()
+    count, ndim = int(b.shape[0]), len(encoding.ishape)
+    chain = written_out(encoding._factors())
     if count == 1:  # nothing to put together: every factor counts as shared
         return None
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
