@@ -824,7 +824,7 @@ class ProxStep:
         self.c.coefficients = room
 
     def _slope(self, pool, turns, skip, room) -> None:
-        """The step that the prior differentiates, at a point, with shifts of its own."""
+        """The step that the prior differentiates, at a point, with its own shifts."""
         prior = self.prior
         of = ProxStep(prior.prior, self.shape, pool, turns, skip, room)
         self.why = of.why
