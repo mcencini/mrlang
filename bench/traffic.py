@@ -54,7 +54,7 @@ from mrlang._linop import resolved  # noqa: E402
 
 RECORD = pathlib.Path(__file__).with_suffix(".jsonl")
 OPT = ROOT / "build" / "compiler" / "mrlang-opt"
-PROCESSORS = 84  # of an A40
+PROCESSORS = limits.PROCESSORS
 #: More than this over the record, or over all coils in one call, is a fault.
 MORE = 1.02
 
@@ -215,6 +215,8 @@ def kernel_counts(op, larger: float, keep=None, planes=False) -> list[dict]:
             raise ArithmeticError(f"the kernel's answer is {off:.1e} off")
         many, n = lib.count_arrays(), x.numel()
         launches = lib.card_ran((ctypes.c_int * 3)())
+        if not launches:
+            raise RuntimeError("no launch was counted")
         for a in range(len(names), many):  # what the kernel allocated
             names.append("cached" if stays(lib.count_bytes(a)) else "work")
         out = []

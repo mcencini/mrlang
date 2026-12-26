@@ -14,6 +14,7 @@ images as hold them, the ``pages`` (one, mostly)::
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import functools
 import math
@@ -23,14 +24,67 @@ from collections.abc import Sequence
 
 import torch
 
+from . import _stream
 from ._algebra import _Block, hstack
 from ._apply import _run
 from ._between import Between
-from ._linop import Coils, Joint, LinearOperator, Mix, RealPart
+from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
+from ._nufft import NUFFT
 from ._precond import Voxelwise, WithinVoxels, _Within
 from ._samples import Factors, FewSamples, Seen
 from ._torchop import TorchOp
+
+
+@functools.lru_cache(maxsize=16)
+def _nodes(
+    times: tuple[float, ...], tolerance: float
+) -> tuple[list[int], torch.Tensor]:
+    """The fewest of ``times`` from whose values ``exp(-t R)`` and ``t exp(-t R)``
+    follow at all of them for every ``R`` from 0 up: which, and the numbers ``(few,
+    times)`` that say how.  The root mean square error over the times is below
+    ``tolerance``, that of the first in units of its value at 0, that of the second in
+    those of its largest."""
+    t = torch.tensor(times, dtype=torch.float64)
+    ends = 1e-2 / float(t.max()), 50 / float(t[t > 0].min())
+    R = torch.logspace(*(math.log10(v) for v in ends), 400, dtype=torch.float64)
+    R = torch.cat([R.new_zeros(1), R])
+    e = torch.exp(-t[:, None] * R)
+    d = t[:, None] * e
+    curves = torch.cat(
+        [e / len(t) ** 0.5, d / torch.linalg.vector_norm(d, dim=0).max()], 1
+    )
+
+    def tried(at: list[int]) -> tuple[float, torch.Tensor]:
+        C = torch.linalg.lstsq(curves[at].T, curves.T, driver="gelsd").solution
+        off = curves - C.T @ curves[at]
+        return float(torch.linalg.vector_norm(off, dim=0).max()), C
+
+    at, left = [], curves
+    while len(at) < len(t):  # the time the ones before say least of
+        size = torch.linalg.vector_norm(left, dim=1)
+        size[at] = -1
+        at.append(int(size.argmax()))
+        way = left[at[-1]] / torch.linalg.vector_norm(left[at[-1]])
+        left = left - torch.outer(left @ way, way)
+        at.sort()
+        error, C = tried(at)
+        if error > 20 * tolerance:
+            continue
+        moved = True
+        while moved and error > tolerance:  # each a place on or back, if that is better
+            moved = False
+            for i, step in ((i, step) for i in range(len(at)) for step in (-1, 1)):
+                other = [*at[:i], at[i] + step, *at[i + 1 :]]
+                if not 0 <= at[i] + step < len(t) or len(set(other)) < len(at):
+                    continue
+                e_, C_ = tried(other)
+                if e_ < error:
+                    at, error, C, moved = other, e_, C_, True
+        if error <= tolerance:
+            break
+        left = curves - curves @ torch.linalg.pinv(curves[at]) @ curves[at]
+    return at, C.to(torch.float32)
 
 
 class LookLocker(NonlinearOperator):
@@ -41,6 +95,14 @@ class LookLocker(NonlinearOperator):
     others complex), to ``(times, *spatial)``, or with ``basis`` ``(K, times)``
     to that many coefficient images: the signal is projected voxel by voxel
     and its samples are never stored.  :meth:`T1` gives the relaxation time.
+
+    ``interpolate``, for the fit of a volume with unknown coils (:class:`JointCoils`)
+    where every image has samples of its own: only the images at a few of the times
+    are transformed, and the samples of the others interpolated between them, for
+    every ``R1*`` to within this part of the signal.  3e-4 takes 8 of 40 times over
+    4 s.  A T1 fit at 192^3 on an A40, begun on two smaller grids: 18.9 to 7.8 s, 3366
+    and 3504 MiB, T1 of each tissue within 0.4 %.  Unlike a ``basis`` this keeps nothing
+    out of the solution.
     """
 
     #: Where R1* is: real, never negative.
@@ -51,7 +113,13 @@ class LookLocker(NonlinearOperator):
         times: torch.Tensor | Sequence[float],
         spatial: Sequence[int],
         basis: torch.Tensor | None = None,
+        interpolate: float | None = None,
     ) -> None:
+        if interpolate is not None and not interpolate > 0:
+            raise ValueError(
+                f"interpolate is a tolerance above zero, not {interpolate}"
+            )
+        self.interpolate = interpolate
         self.times = torch.as_tensor(times, dtype=torch.float32).reshape(-1)
         self.basis = basis
         if basis is not None and basis.shape[-1] != len(self.times):
@@ -62,6 +130,19 @@ class LookLocker(NonlinearOperator):
         images = len(self.times) if basis is None else basis.shape[0]
         self.ishape = (3, *spatial)
         self.oshape = (images, *spatial)
+
+    def _few(self) -> tuple[LookLocker, torch.Tensor] | None:
+        """This model at the few times of ``interpolate``, and the numbers that make all
+        images of its own; None where that saves little."""
+        if self.interpolate is None or self.basis is not None:
+            return None
+        at, C = _nodes(tuple(self.times.tolist()), float(self.interpolate))
+        if 2 * len(at) > len(self.times):
+            return None
+        few = copy.copy(self)
+        few.times, few.oshape = self.times[at], (len(at), *self.oshape[1:])
+        few.interpolate = None
+        return few, C
 
     def _curves(self, R1s: torch.Tensor, derivative: bool):
         """Per voxel, on the basis: 1, ``exp(-t R1*)`` and ``t exp(-t R1*)``."""
@@ -167,8 +248,9 @@ class LookLockerT1(LookLocker):
         flip: float,
         scale: float = 1.0,
         basis: torch.Tensor | None = None,
+        interpolate: float | None = None,
     ) -> None:
-        super().__init__(times, spatial, basis)
+        super().__init__(times, spatial, basis, interpolate)
         self.tr, self.scale = float(tr), float(scale)
         self.nominal = -math.log(math.cos(flip)) / self.tr
 
@@ -253,7 +335,7 @@ class LookLockerT1(LookLocker):
 def SmoothMaps(  # noqa: N802
     coils: int,
     spatial: Sequence[int],
-    a: float | Sequence[float] = 880.0,
+    a: float | Sequence[float | None] = 880.0,
     b: float = 32.0,
     oversampling: float = 2.0,
     device: torch.device | str = "cpu",
@@ -263,7 +345,9 @@ def SmoothMaps(  # noqa: N802
     ``W = (1 + a |k|^2)^(b/2)``, ``|k|`` one at the width of k-space, then an
     inverse FFT on a grid ``oversampling`` times as wide.  The size of the
     coefficients is then a Sobolev norm of the maps.  ``a`` may be one number
-    an axis.  (BART ``src/noir/utils.c``, ``linop_noir_weights_create``.)
+    an axis, and None along the slices of a simultaneous multislice scan, whose
+    maps have nothing to do with each other.  (BART ``src/noir/utils.c``,
+    ``linop_noir_weights_create``.)
 
     The block holds the frequencies whose weight is above 1e-8 of the largest
     (BART's ``nlinv --ksens-dims``, found here from ``a`` and ``b``).
@@ -278,6 +362,11 @@ def SmoothMaps(  # noqa: N802
     each = (a,) * len(spatial) if isinstance(a, int | float) else tuple(a)
     block, matrices, squares = [], [], 0.0
     for i, (n, w, a) in enumerate(zip(spatial, wide, each, strict=True)):
+        if a is None:  # a block for each place
+            block.append(n)
+            matrices.append(None)
+            squares = squares + torch.zeros(n, *(1,) * (len(spatial) - 1 - i))
+            continue
         reach = math.sqrt((least - 1.0) / a) if a > 0 else math.inf
         half = min(n // 2, math.ceil(min(reach, 1.0) * w))
         k = torch.arange(-half, min(half + 1, n - n // 2), dtype=torch.float64)
@@ -295,20 +384,29 @@ def SmoothMaps(  # noqa: N802
     def on(device: torch.device):
         """The weights and matrices where the coefficients are."""
         if device not in held:
-            held[device] = weights.to(device), [t.to(device) for t in matrices]
+            held[device] = (
+                weights.to(device),
+                [None if t is None else t.to(device) for t in matrices],
+            )
         return held[device]
 
     def forward(c: torch.Tensor) -> torch.Tensor:
         weights, matrices = on(c.device)
         m = c * weights
         for turns in matrices:  # the first axis goes last each time
-            m = torch.tensordot(m, turns, dims=([1], [1]))
+            if turns is None:
+                m = m.movedim(1, -1)
+            else:
+                m = torch.tensordot(m, turns, dims=([1], [1]))
         return m.contiguous()
 
     def adjoint(m: torch.Tensor) -> torch.Tensor:
         weights, matrices = on(m.device)
         for turns in matrices:
-            m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
+            if turns is None:
+                m = m.movedim(1, -1)
+            else:
+                m = torch.tensordot(m, turns.conj(), dims=([1], [0]))
         return m * weights
 
     W = TorchOp(forward, small, (coils, *spatial), adjoint=adjoint, name="SmoothMaps")
@@ -319,7 +417,10 @@ def SmoothMaps(  # noqa: N802
     def on_grid(other: Sequence[int]) -> LinearOperator:
         """As smooth maps on another grid of the same field of view: the same
         coefficients, but for the factor between unitary transforms."""
-        a = [v * (m / n) ** 2 for v, m, n in zip(each, other, spatial, strict=True)]
+        a = [
+            None if v is None else v * (m / n) ** 2
+            for v, m, n in zip(each, other, spatial, strict=True)
+        ]
         return SmoothMaps(coils, other, a, b, oversampling, device)
 
     W.on_grid = on_grid
@@ -327,13 +428,17 @@ def SmoothMaps(  # noqa: N802
 
 
 def SmoothUnknown(
-    shape: Sequence[int], at: int, a: float = 440.0, b: float = 20.0
+    shape: Sequence[int],
+    at: int,
+    a: float | Sequence[float | None] = 440.0,
+    b: float = 20.0,
 ) -> LinearOperator:
     """Unknowns ``(maps, *spatial)`` of which map ``at`` is smooth: it is made
     from a block of its k-space under the weights of :func:`SmoothMaps`, which
     takes the first places of its image.  In front of a model, ``M @
     mr.SmoothUnknown(M.ishape, 2)``, as BART's ``moba`` has fields and flip
-    angles; such a map starts at zero."""
+    angles; such a map starts at zero.  ``a`` as in :func:`SmoothMaps`: None along
+    slices that are excited together."""
     shape = tuple(shape)
     W = SmoothMaps(1, shape[1:], a, b)
     block = tuple(W.ishape)
@@ -362,7 +467,10 @@ class JointCoils(NonlinearOperator):
     ``smooth`` makes the maps from their coefficients: :func:`SmoothMaps` with
     BART's defaults.  Those fill the first places of the last ``pages`` images
     of the unknowns; the places behind them count for nothing and stay as
-    they are.  The operator is bilinear in images and maps, and so are
+    they are.  ``slices``: the first spatial axis is of slices excited together,
+    and each has coil maps of its own (BART's ``moba -M``); the images then go
+    through ``DynamicNUFFT(..., slice_phase=)``.  The operator is bilinear in images
+    and maps, and so are
     its derivatives: ``S J dx + s W dc``.
     """
 
@@ -371,10 +479,14 @@ class JointCoils(NonlinearOperator):
         model: NonlinearOperator,
         coils: int,
         smooth: LinearOperator | None = None,
+        slices: bool = False,
     ) -> None:
-        self.model, self.coils = model, int(coils)
+        self.model, self.coils, self.slices = model, int(coils), bool(slices)
         self.maps, *spatial = model.ishape
-        self.smooth = SmoothMaps(coils, spatial) if smooth is None else smooth
+        if smooth is None:
+            each = [880.0] * len(spatial)
+            smooth = SmoothMaps(coils, spatial, [None, *each[1:]] if slices else each)
+        self.smooth = smooth
         if tuple(self.smooth.oshape) != (coils, *spatial):
             raise ValueError(
                 f"the coil maps are {(coils, *spatial)}, not {self.smooth.oshape}"
@@ -489,6 +601,9 @@ class FrameByFrame:
         self._groups: list | None = None
         self._series: tuple | None = None
         self._density: list[float] | None = None
+        #: The model at a few times, and the encoding of all images from those.
+        self.between: tuple[NonlinearOperator, Interpolated] | None = None
+        self._between_asked = False
         #: The encodings as tables, where every image has few samples.
         self.few: FewSamples | None = None
         if FewSamples.serves(E.terms, G.ishape[1:], y.device):
@@ -556,6 +671,16 @@ class FrameByFrame:
                     self._groups.append((t + i, 1, abs(b) ** 2, A.N))
         return self._groups
 
+    def interpolated(self) -> tuple[NonlinearOperator, Interpolated] | None:
+        """The model at a few times and the encoding that goes with it, where the
+        model asks for that and the coils can go one by one."""
+        if not self._between_asked:
+            self._between_asked = True
+            few = getattr(self.G.model, "_few", lambda: None)()
+            if few is not None and self._apart() and Interpolated.serves(self.terms):
+                self.between = few[0], Interpolated(self.terms, few[1])
+        return self.between
+
     def by_formula(self) -> bool:
         """Whether the kernels make the signal and its derivative from the maps
         in every pass, where the model has a formula for it.  Not where a line
@@ -585,16 +710,37 @@ class FrameByFrame:
             self._density = [d / v.numel() for d in self._density]
         return self._density
 
+    def spectrum(self) -> torch.Tensor:
+        """The mean of the images' ``E^H E`` as a number a point of k-space, whose
+        centre is in the middle, and one on average: from the images of a point,
+        faded out towards the edges, which leaves nothing below zero."""
+        spatial = self.shape[1:]
+        if self.few is not None or self.G.slices:
+            raise NotImplementedError(
+                "density= is for encodings of single images, one slice or volume each"
+            )
+        point = self.y.new_zeros((1, *spatial))
+        point[(0, *(n // 2 for n in spatial))] = 1
+        seen = torch.zeros_like(point)
+        for a, A in self.terms:
+            seen.add_(A._slab(1, None).N(point), alpha=abs(a) ** 2)
+        for axis, n in enumerate(spatial, 1):
+            fade = 1 - (torch.arange(n, device=seen.device) - n // 2).abs() * (2 / n)
+            seen *= fade.view(-1, *(1,) * (len(spatial) - axis))
+        axes = tuple(range(1, len(spatial) + 1))
+        d = FFT(seen.shape, axes=axes, centred=True)(seen).real[0].clamp(min=0)
+        return d / d.mean()
+
+    def _apart(self) -> bool:
+        """Whether the coils can go one by one."""
+        volume = self.few is None and len(self.shape) == 4
+        return volume and hasattr(self.G.smooth, "each")
+
     def each_coil(self) -> bool:
-        """Whether the coils go one by one."""
+        """Whether they do: in large volumes, and where few images stand for all."""
         room = 8 * self.G.coils * math.prod(self.shape[1:])
         large = room >= self.COILS.get(self.y.device.type, math.inf)
-        return (
-            self.few is None
-            and len(self.shape) == 4
-            and hasattr(self.G.smooth, "each")
-            and large
-        )
+        return self._apart() and (large or self.interpolated() is not None)
 
     def _served(self, s: torch.Tensor | None, w) -> bool:
         """Whether there are kernels for the signals ``s`` and their derivative."""
@@ -689,6 +835,90 @@ def _series_at(s, w, t: int) -> tuple[tuple, int]:
     return (s.data_ptr(), w[t:].data_ptr()), not w.is_complex()
 
 
+class Interpolated:
+    """The encodings of a series whose images follow from a few: image ``t`` is
+    ``sum_k C[k, t]`` times image ``k``.  Each of these is transformed once a coil and
+    read at the samples of all images, which add up what each gives them.
+
+    A convolution in their place holds a function for every pair of images on the
+    doubled grid, and rounds it.  T1 fit at 192^3 on an A40: a product 270 ms for 434,
+    but the whole fit no quicker, 7191 MiB for 3504 and T1 of 1.6 s off by 1.1 % for
+    0.4.  So unless it was asked for, it is taken where those functions are at most
+    `PART` of the memory that is free: on the smaller grids that a fit begins on."""
+
+    PART = 1 / 16
+
+    def __init__(self, terms, C: torch.Tensor) -> None:
+        self.scale, A = terms[0]
+        traj = torch.stack([A.traj for _, A in terms])
+        weights = None
+        if A.weights is not None:
+            weights = torch.stack([A.weights for _, A in terms])
+            weights = weights * math.prod(A.spatial) ** 0.5  # they hold the scale
+        how = dict(tolerance=A.tolerance, upsampling=A.upsampling)
+        how["toeplitz"] = A.asked
+        if A.asked == "auto":
+            pairs = len(C) * (len(C) + 1) // 2
+            held = 2 * pairs * 2 ** len(A.spatial) * math.prod(A.spatial)
+            if held > self.PART * _stream.available(traj.device):
+                how["toeplitz"] = False
+        shape, C = (1, len(C), *A.spatial), C.to(traj.device)
+        self.E = NUFFT(traj, shape, weights=weights, basis=C, **how)
+        #: Whether ``E^H E`` goes to the samples and back.
+        self.gridded = _there_and_back(self.E) is not None
+
+    @staticmethod
+    def serves(terms) -> bool:
+        """Whether the terms are transforms of as many samples, made alike."""
+        a, first = terms[0]
+        return all(
+            b == a
+            and type(A) is NUFFT
+            and A.basis is None
+            and A.traj.shape == first.traj.shape
+            and (A.weights is None) == (first.weights is None)
+            for b, A in terms
+        )
+
+    def samples(self) -> torch.Tensor:
+        return self.E.traj.new_empty((1, *self.E.samples), dtype=torch.complex64)
+
+    def each(self, adjoint: bool, v: torch.Tensor):
+        """One function for each image in turn: of the image, which adds to the samples
+        ``v`` (the first writes them) or is made of them."""
+        n = self.E
+        n._take_turn()
+        scale = n._scale if n.weights is None else 1.0
+        for k, w in n._rows():
+            if n._points.kind == "cuda":
+                how = dict(weights=w, scale=scale, add=k > 0 and not adjoint)
+                yield lambda u, how=how: n._points.transform(adjoint, 1, u, v, **how)
+            elif adjoint:
+                yield lambda u, w=w: n._points.run(
+                    True, 1, u, (v * w.conj()).mul_(scale)
+                )
+            else:
+                yield lambda u, w=w, k=k: self._add(u, v, w * scale, k > 0)
+
+    def _add(
+        self, u: torch.Tensor, v: torch.Tensor, w: torch.Tensor, add: bool
+    ) -> None:
+        made = torch.empty_like(v)
+        self.E._points.run(False, 1, u, made)
+        if add:
+            v.addcmul_(made, w)
+        else:
+            torch.mul(made, w, out=v)
+
+
+def _there_and_back(A: LinearOperator):
+    """The two transforms that ``A.N`` is, or None where it is a convolution."""
+    ends = A.N._factors()
+    if len(ends) == 2 and all(type(f) is NUFFT for f in ends):
+        return ends[1], ends[0]
+    return None
+
+
 def _within(
     normal, rss: torch.Tensor, precond: Voxelwise, ridge: float, recorded: bool
 ) -> tuple[WithinVoxels, float, float]:
@@ -711,6 +941,12 @@ def _within(
     order = [m for m in (*range(real.count, maps), *range(real.count)) if m != smooth]
     reals = sum(m < real.count for m in order)
     s = getattr(normal.s, "amplitude", normal.s)  # of `Halves`
+    spectrum = None
+    if precond.density:
+        if smooth is not None:
+            raise NotImplementedError("density= is not for models with a smooth map")
+        spectrum = normal.spectrum()
+        order = order[-reals:] + order[:-reals] if reals else order
     B = Between(s, normal.w, rss[None]).coupled(normal.density())
     energy, bend = float(B[-1].mean()), 0.0  # of the images themselves
     if smooth is not None:
@@ -725,7 +961,7 @@ def _within(
     shift = rho + hold
     apart = {} if smooth is None else {smooth: bend + shift + ridge}
     how = energy + shift + ridge, apart, rss, shift
-    M = WithinVoxels(normal.ishape, B, order, reals, real.scale, *how)
+    M = WithinVoxels(normal.ishape, B, order, reals, real.scale, *how, spectrum)
     return M, rho, hold
 
 
@@ -744,6 +980,7 @@ class _FramedNormal(LinearOperator):
         self.real, self.maps, self.smooth = real, step.G.maps, step.G.smooth
         self.coefficients, self.wide = step.G.coefficients, step.wide
         self.few, self.density = step.few, step.density
+        self.spectrum = step.spectrum
         known = s is None or self.few
         self.fused = None if known else step.fused(self.w, self.s, self.S)
         self.groups = [] if self.few or self.fused else step.groups()
@@ -887,7 +1124,14 @@ class _CoilByCoil(LinearOperator):
         self.at, self.coefficients = G.coefficients(x).detach().clone(), G.coefficients
         self.there, self.back = G.smooth.each
         self.terms = [(a, A._slab(1, None)) for a, A in step.terms]
-        self.density = step.density
+        self.density, self.spectrum = step.density, step.spectrum
+        self.few = step.interpolated() if s is None else None
+        if self.few is not None:  # what the passes read; `w` stays that of all images
+            made = self.few[0]._made_of(x[: self.maps])[0]
+            self.few = (
+                self.few[1],
+                Between(None, made, self.at.new_empty((1, *x.shape[1:]))),
+            )
         self.together = self.TOGETHER.get(x.device.type, 1)
         self.ishape = self.oshape = step.shape
 
@@ -916,13 +1160,19 @@ class _CoilByCoil(LinearOperator):
     def _sum(self, z: torch.Tensor, change=None, y=None):
         """``J^H E^H (E J - y)`` for the maps' part of ``z`` and the coils'
         ``change``, their blocks of k-space (None: there is none)."""
+        if self.few is not None:
+            return self._sum_of_few(z, change, y)
         spatial, terms = self.ishape[1:], self.terms
         out = torch.zeros_like(z)
         blocks = torch.empty_like(self.at)
         # What rounding left out of the signals is of the images alone.
         rest = getattr(self.s, "rest", None) if change is None else None
-        # The gradient holds the data's part, too, and is made only once a step.
-        most = 1 if y is not None else self.together
+        # Where a normal operator goes to the samples and back, the data are taken
+        # off there: two transforms an image and not three, and no array for
+        # ``A^H y``.  Elsewhere that is one more, of a pass made once a step.
+        ways = [] if y is None else [_there_and_back(A) for _, A in terms]
+        apart = y is not None and None in ways
+        most = 1 if apart else self.together
         # An image encoded is written where the one before it was.
         room = z.new_empty((most + 1, *spatial))
         groups = []
@@ -941,22 +1191,71 @@ class _CoilByCoil(LinearOperator):
             for t, count in groups:
                 s = begins = self._signals(t, count)
                 if rest is not None:
-                    begins = (rest[t].float() * self.s.amplitude)[None]
+                    begins = rest[t : t + count].float() * self.s.amplitude
                 self._pass(t, begins, S, False, z, room[1 : count + 1])
                 for i, (a, A) in enumerate(terms[t : t + count]):
-                    to = room[i : i + 1]
-                    r = _run(A.N, room[i + 1 : i + 2], out=to)
-                    if y is not None:
-                        r = r - A.H(y[c : c + 1, t].contiguous()) / a.conjugate()
+                    to, u = room[i : i + 1], room[i + 1 : i + 2]
+                    if y is None:
+                        r = _run(A.N, u, out=to)
+                    else:
+                        # The number in front of the encoding is in `scale`.
+                        d = y[c : c + 1, t + i]
+                        if apart:
+                            r = _run(A.N, u, out=to)
+                            r = r - A.H(d.contiguous()) / a
+                        else:
+                            there, back = ways[t + i]
+                            v = _run(there, u)
+                            r = _run(back, v.sub_(d, alpha=1 / a), out=to)
                     if r.data_ptr() != to.data_ptr():
                         to.copy_(r)
                 scale = abs(terms[t][0]) ** 2
                 self._pass(t, s, S, True, out, room[:count], scale)
             blocks[c : c + 1] = self.back(out[self.maps :])
+        return self._done(z, out), blocks
+
+    def _done(self, z: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         done = z  # its memory
         done[: self.maps] = self.real.H(out[: self.maps].contiguous())
         done[self.maps :] = 0
-        return done, blocks
+        return done
+
+    def _sum_of_few(self, z: torch.Tensor, change, y):
+        """``_sum`` through the images at a few times (`Interpolated`)."""
+        encoding, between = self.few
+        count, spatial = len(encoding.E.basis), self.ishape[1:]
+        gridded = encoding.gridded or y is not None
+        some = min(self.together, count) if gridded else count
+        out, blocks = torch.zeros_like(z), torch.empty_like(self.at)
+        u, scale = z.new_empty((1, some, *spatial)), abs(encoding.scale) ** 2
+        v = encoding.samples() if gridded else None
+        for c in range(len(self.at)):
+            S = self.there(self.at[c : c + 1]).resolve_conj().contiguous()
+            between.S = S.flatten(1)
+            if change is self.at:
+                z[self.maps :] = S
+            elif change is not None:
+                z[self.maps :] = self.there(change[c : c + 1])
+            out[self.maps :] = 0
+            if gridded:
+                for adjoint in (False, True):
+                    if adjoint and y is not None:
+                        v.sub_(y[c : c + 1], alpha=1 / encoding.scale)
+                    each = encoding.each(adjoint, v)
+                    for t in range(0, count, some):
+                        images = u[:, : min(some, count - t)]
+                        if not adjoint:
+                            between(t, False, z, images, 1.0)
+                        for image in images.unbind(1):
+                            next(each)(image)
+                        if adjoint:
+                            between(t, True, out, images, scale)
+            else:
+                between(0, False, z, u, 1.0)
+                r = _run(encoding.E.N, u)
+                between(0, True, out, r.contiguous(), scale)
+            blocks[c : c + 1] = self.back(out[self.maps :])
+        return self._done(z, out), blocks
 
     def within(self, precond: Voxelwise, ridge: float, recorded: bool):
         """See ``_within``."""

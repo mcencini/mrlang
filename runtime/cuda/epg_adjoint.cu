@@ -19,9 +19,9 @@ constexpr int WIDTH = 128; // threads per block, at most: fewer where the card h
 
 template <class N> struct Card {
   static constexpr bool REMEMBERS = false; // a look-up costs less than the memory
-  int64_t voxel, slot, stride; // of the tissue; in the launch; voxels of it
-  bool live;                   // not a repetition of the last voxel
-  double *totals;              // this warp's
+  int64_t voxel, slot, stride;             // of the tissue; in the launch; voxels of it
+  bool live;                               // not a repetition of the last voxel
+  double *totals;                          // this warp's
   float *kept;
 
   template <class>
@@ -84,6 +84,18 @@ template <class N> struct Card {
         x[c * states + k] = Traits<N>::make(at[0], PARTS > 1 ? at[stride] : 0.0f);
     }
   }
+  /// The same for one number, order k of component c.
+  __device__ __forceinline__ void keep(int64_t to, int c, int components, int64_t states, int64_t k,
+                                       const N &v) {
+    float *at = place(to, c, components, states) + k * PARTS * stride;
+    for (int part = 0; part < PARTS; ++part)
+      at[part * stride] = Traits<N>::part(v, part);
+  }
+  __device__ __forceinline__ void fetch(int64_t from, int c, int components, int64_t states,
+                                        int64_t k, N &v) {
+    const float *at = place(from, c, components, states) + k * PARTS * stride;
+    v = Traits<N>::make(at[0], PARTS > 1 ? at[stride] : 0.0f);
+  }
   __device__ __forceinline__ void total(int64_t at, N v) {
     for (int part = 0; part < PARTS; ++part) {
       float f = Traits<N>::part(v, part);
@@ -93,8 +105,7 @@ template <class N> struct Card {
         totals[at * PARTS + part] += f;
     }
   }
-  template <class>
-  __device__ __forceinline__ N exchange(const Problem &p, int64_t entry) const {
+  template <class> __device__ __forceinline__ N exchange(const Problem &p, int64_t entry) const {
     const int64_t at = entry * p.wide + voxel;
     return Traits<N>::make(p.exchange[at], p.exchange_direction ? p.exchange_direction[at] : 0.0f);
   }
@@ -126,7 +137,13 @@ __global__ void k_adjoint(Problem p, int64_t first, int64_t count, int64_t strid
               p.by_train + slot / 32 * numbers,          p.trajectory};
   N x[COMPONENTS * CAPACITY], y[COMPONENTS * CAPACITY], damp[4 * CAPACITY];
   N cotangent[2 * 8];
-  S sweep{p, env, x, y, damp, cotangent, nullptr};
+  // Its values, which few trains need, stay on the stack: the registers are the
+  // states'.
+  N *slow = damp;
+#ifdef __CUDA_ARCH__
+  asm volatile("" : "+l"(slow));
+#endif
+  S sweep{p, env, x, y, slow, cotangent, nullptr};
   run(sweep);
 }
 
@@ -146,34 +163,51 @@ void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
   }
 }
 
-template <class N, class S, int COMPONENTS>
-void launch(const Problem &p, int64_t at_once, cudaStream_t stream) {
-  if (p.states <= 12)
-    launch<N, S, COMPONENTS, 12>(p, at_once, stream);
-  else if (p.states <= 24)
-    launch<N, S, COMPONENTS, 24>(p, at_once, stream);
-  else
-    launch<N, S, COMPONENTS, 64>(p, at_once, stream);
+/// DONE: the orders that are served elsewhere.
+template <class N, class S, int COMPONENTS, int DONE = 0>
+void sized(const Problem &p, int64_t at_once, cudaStream_t stream) {
+  if constexpr (DONE < 12)
+    if (p.states <= 12)
+      return launch<N, S, COMPONENTS, 12>(p, at_once, stream);
+  if constexpr (DONE < 24)
+    if (p.states <= 24)
+      return launch<N, S, COMPONENTS, 24>(p, at_once, stream);
+  launch<N, S, COMPONENTS, 64>(p, at_once, stream);
+}
+
+/// One pool: its states in registers where there are enough, for x and y 144 numbers.
+template <class N, int SETS, bool SHAPED>
+void held(const Problem &p, int64_t at_once, cudaStream_t stream) {
+  constexpr int WIDE = SETS * WHICH;
+  if constexpr (Traits<N>::PARTS == 1) {
+    if (p.states <= 12)
+      return launch<N, Sweep<N, SETS, SHAPED, Card<N>, 12>, WIDE, 12>(p, at_once, stream);
+    if constexpr (SETS == 1)
+      if (p.states <= 24)
+        return launch<N, Sweep<N, SETS, SHAPED, Card<N>, 24>, WIDE, 24>(p, at_once, stream);
+  }
+  constexpr int DONE = Traits<N>::PARTS > 1 ? 0 : SETS == 1 ? 24 : 12;
+  sized<N, Sweep<N, SETS, SHAPED, Card<N>>, WIDE, DONE>(p, at_once, stream);
 }
 
 template <class N> void pick(const Problem &p, int64_t at_once, cudaStream_t stream) {
   using Env = Card<N>;
   if (p.pools == 5) // these two always with a semisolid pool
-    launch<N, PooledSweep<N, 5, true, Env>, 32>(p, at_once, stream);
+    sized<N, PooledSweep<N, 5, true, Env>, 32>(p, at_once, stream);
   else if (p.pools == 3)
-    launch<N, PooledSweep<N, 3, true, Env>, 20>(p, at_once, stream);
+    sized<N, PooledSweep<N, 3, true, Env>, 20>(p, at_once, stream);
   else if (p.pools == 2 && p.semisolid)
-    launch<N, PooledSweep<N, 2, true, Env>, 14>(p, at_once, stream);
+    sized<N, PooledSweep<N, 2, true, Env>, 14>(p, at_once, stream);
   else if (p.pools == 2)
-    launch<N, PooledSweep<N, 2, false, Env>, 12>(p, at_once, stream);
+    sized<N, PooledSweep<N, 2, false, Env>, 12>(p, at_once, stream);
   else if (p.pools == 1)
-    launch<N, PooledSweep<N, 1, true, Env>, 8>(p, at_once, stream);
+    sized<N, PooledSweep<N, 1, true, Env>, 8>(p, at_once, stream);
   else if (p.sets == 1)
-    launch<N, Sweep<N, 1, false, Env>, 3>(p, at_once, stream);
+    held<N, 1, false>(p, at_once, stream);
   else if (p.profile)
-    launch<N, Sweep<N, 2, true, Env>, 6>(p, at_once, stream);
+    held<N, 2, true>(p, at_once, stream);
   else
-    launch<N, Sweep<N, 2, false, Env>, 6>(p, at_once, stream);
+    held<N, 2, false>(p, at_once, stream);
 }
 
 } // namespace

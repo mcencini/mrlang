@@ -48,10 +48,6 @@ from ._runtime import (
     wavelet_library,
 )
 
-#: Conjugate gradients' inner product inside the operator's kernel.  To be the
-#: default once a card has shown that it pays (tests/bench_encodings.py --solve).
-_ENDS = os.environ.get("MRLANG_ENDS") == "1"
-
 KERNEL, HOST, SCALE, ADD, LINES = range(5)
 SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
@@ -493,13 +489,13 @@ class Program:
             # A generated kernel of a card: the loop starts it as Python does.
             self.call(ctypes.addressof(lines), words, slot, x, y, keep=step)
             self.steps[-1].kind = LINES
-            if alone and _ENDS:
+            if alone:
                 self.ends = Ends()
             return
         if not isinstance(step.fn, ctypes._CFuncPtr):
             # A kernel behind a Python wrapper has no address to call from the loop.
             self._through(op, x, y, "is called through Python")
-            if alone and getattr(step.fn, "fused", False) and _ENDS:
+            if alone and getattr(step.fn, "fused", False):
                 self.ends = Ends()
             return
         self.call(ctypes.cast(step.fn, ctypes.c_void_p), words, slot, x, y, keep=step)

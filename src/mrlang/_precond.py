@@ -18,7 +18,7 @@ from collections.abc import Iterator, Mapping, Sequence
 
 import torch
 
-from . import _stream
+from . import _apply, _stream
 from ._algebra import _Block, _Scale
 from ._algebra import total as added
 from ._autograd import live, outside_transforms
@@ -371,6 +371,13 @@ class Voxelwise:
 
     More ``iters`` are not always better: from a start far away they can follow
     the first, wrong linear steps too far and end at a T1 without bounds.
+    ``density`` takes in how densely the samples cover k-space, too: between the two
+    halves of the inverse each map is divided by it, as ``Circulant`` does.  Radial
+    spokes leave the outer k-space to dozens of products without that; at 48^3, 8
+    with it came closer to the end of a step than 20.  Only for the last steps of a
+    fit: a first one solved so well follows a line that is still wrong.  Whole fits
+    at 192^3 gain in some tissues what they lose in others
+    (docs/design/model-kernels.md), so it is off by default.
     ``damping``, in the units of ``rho``, holds each step back to where it begins,
     which moves no solution.  By default 0.1 with a smooth map, as T1 and the
     flip angle change the signal alike, and none without.
@@ -383,10 +390,12 @@ class Voxelwise:
         cg_iters: int = 3,
         damping: float | None = None,
         last: int | None = None,
+        density: bool = False,
     ) -> None:
         self.rho, self.iters, self.cg_iters = float(rho), int(iters), int(cg_iters)
         self.damping = None if damping is None else float(damping)
         self.last = None if last is None else int(last)
+        self.density = bool(density)
 
     def ending(self, spatial: Sequence[int]) -> int:
         """Iterations of ``fista`` in the last step for maps of this shape."""
@@ -407,7 +416,9 @@ class _Within(ctypes.Structure):
         ("order", ctypes.c_int32 * 8),
         ("at", ctypes.c_int32 * 24),
         ("apart", ctypes.c_float * 8),
+        ("part", ctypes.c_int32),
     ]
+    WHOLE, THERE, BACK = range(3)
 
 
 def _voxel_pass(name: str, device: torch.device):
@@ -437,7 +448,15 @@ class WithinVoxels(LinearOperator):
     that rounds.  The complex maps are first in it, seen from the phase of
     ``scale``, the amplitude, then ``reals`` real ones, of which there are no
     imaginary parts: so the factor's first block is that of the imaginary parts
-    alone.  (runtime/series.h)"""
+    alone.  (runtime/series.h)
+
+    With ``spectrum``, of k-space from its centre in the middle and one on average,
+    it is ``M^T F^H (1 + SPREAD) / (spectrum + SPREAD) F M``.  Then the real maps are
+    first in ``order``, as with the amplitude there the maps between the halves are
+    rougher, and ``M`` is held for the imaginary parts besides."""
+
+    #: In units of the mean density.  0.3 to 3 end the same fit within 0.1 points.
+    SPREAD = 1.0
 
     _native = True
     _label = "within voxels"
@@ -453,6 +472,7 @@ class WithinVoxels(LinearOperator):
         apart: Mapping[int, float] | None = None,
         rss: torch.Tensor | None = None,
         shift: float = 0.0,
+        spectrum: torch.Tensor | None = None,
     ) -> None:
         self.ishape = self.oshape = tuple(shape)
         P, apart = len(order), apart or {}
@@ -469,10 +489,23 @@ class WithinVoxels(LinearOperator):
         if rss is not None:
             problem.rss = rss.data_ptr()
         half = {"dtype": torch.bfloat16, "device": B.device}
-        self.factor = torch.empty((P * (P + 1) // 2, *self.ishape[1:]), **half)
+        self.filter, held = None, P * (P + 1) // 2
+        if spectrum is not None:
+            alone = (1, *self.ishape[1:])
+            weight = (1 + self.SPREAD) / (spectrum + self.SPREAD)
+            F = _centred(alone, len(alone) - 1)
+            self.filter = F.H @ Diagonal(weight.view(alone), alone) @ F
+            problem.part, held = (
+                _Within.THERE,
+                held + (P - reals) * (P - reals + 1) // 2,
+            )
+        self.factor = torch.empty((held, *self.ishape[1:]), **half)
         _run_within("factor", B, self.factor, problem)
         problem.factor, problem.rss = self.factor.data_ptr(), None
         self.scale, self.problem = scale, problem
+        if self.filter is not None:
+            self.back = _Within.from_buffer_copy(problem)
+            self.back.part = _Within.BACK
 
     @property
     def H(self) -> LinearOperator:
@@ -481,11 +514,28 @@ class WithinVoxels(LinearOperator):
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(x)
         _run_within("within", x, out, self.problem)
+        if self.filter is not None:
+            self._filtered(out, out)
+            _run_within("within", out, out, self.back)
+        return out
+
+    def _filtered(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        for m in self.problem.order[: self.problem.count]:
+            to = out[m : m + 1]
+            y = _apply._run(self.filter, x[m : m + 1], out=to)
+            if y.data_ptr() != to.data_ptr():
+                to.copy_(y)
         return out
 
     def _as_steps(self, program, x: int, y: int) -> None:
+        self._half(program, self.problem, x, y)
+        if self.filter is not None:
+            program.host(self._filtered, y, y, "transforms of single maps", self)
+            self._half(program, self.back, y, y)
+
+    def _half(self, program, problem: _Within, x: int, y: int) -> None:
         run, stream = _voxel_pass("within", self.factor.device)
-        words = [0, 0, 0, 0, ctypes.addressof(self.problem), *stream]
+        words = [0, 0, 0, 0, ctypes.addressof(problem), *stream]
         program.call(ctypes.cast(run, ctypes.c_void_p), words, 2, x, y, keep=self)
 
     def _name(self) -> str:

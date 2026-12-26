@@ -22,6 +22,8 @@ import torch
 from ._autograd import Once
 from ._epg import (
     DRIVEN,
+    PAIRS,
+    PER_PULSE,
     POOLED,
     PROPERTIES,
     Tables,
@@ -128,7 +130,7 @@ def _pooled(tables, tissue, cotangent, direction, change):
         value, slope = operators_and_rates(full, lengths, letters, semisolid, moved)
         width = 1 + (direction is not None)
         by_exchange = torch.zeros((width, *value.shape), device=value.device)
-        maps = {k: t for k, t in some.items() if k in (*TISSUE[2:], *DRIVEN)}
+        maps = {k: t for k, t in some.items() if k in (*TISSUE[2:], *PER_PULSE)}
         ways = {k: t for k, t in (moved or {}).items() if k in TISSUE[2:]}
         lines = None
         if bound:
@@ -181,7 +183,7 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     def flat(t: torch.Tensor) -> torch.Tensor:
         return t.detach().to(torch.float32).contiguous()
 
-    held = {n: flat(t) for n, t in tissue.items() if n not in DRIVEN}
+    held = {n: flat(t) for n, t in tissue.items() if n not in PER_PULSE}
     moved = {n: flat(t) for n, t in (direction or {}).items()}
     v = cotangent.detach().resolve_conj().resolve_neg().contiguous()
     dv = (
@@ -207,8 +209,9 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     p.time_width, p.winding = st.shape[1], tables.winding
     p.washout = tables.washout
     if DRIVEN[0] in tissue:
-        shims, p.driven = driven_rows(tissue), tissue[DRIVEN[0]].shape[1]
-        by_shims = torch.zeros((parts, 2 * p.driven, voxels), device=device)
+        shims, alone = driven_rows(tissue), tissue[DRIVEN[0]].shape[1]
+        p.driven = shims.shape[0] // 3
+        by_shims = torch.zeros((parts, 3 * p.driven, voxels), device=device)
         p.shims, p.by_shims = shims.data_ptr(), by_shims.data_ptr()
     numbers = 3 * p.sets
     if pools is not None:
@@ -256,7 +259,10 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     by = {n: by_tissue[-1, i] for i, n in enumerate(TISSUE) if n in held}
     if p.driven:
         for i, name in enumerate(DRIVEN):
-            by[name] = by_shims[-1, i::2].mT
+            by[name] = by_shims[-1, i : 3 * alone : 3].mT
+        if PAIRS in tissue:
+            pairs = by_shims[-1, 3 * alone :].unflatten(0, (-1, 6))
+            by[PAIRS] = pairs[:, :5].flatten(0, 1).mT
     return sums.sum(0)[:, -1], by
 
 
@@ -402,14 +408,15 @@ def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:
     for unit amplitude.  ``tissue`` holds tensors ``(V,)`` in mrlang's units."""
     if "T2prime" in tissue:
         return _spread(sequence, dict(tissue), tuple(names))
-    others = sorted(set(tissue) - {*TISSUE, *POOL_PROPERTIES, *DRIVEN})
+    others = sorted(set(tissue) - {*TISSUE, *POOL_PROPERTIES, *PER_PULSE})
     if others:
         raise NotImplementedError(
             f"no derivatives by the sequence for tissue with {', '.join(others)}"
         )
     if "bound_T2" in names:
         raise ValueError("bound_T2 sizes one lineshape for all voxels: no derivative")
-    properties = tuple(n for n in (*TISSUE, *POOL_PROPERTIES, *DRIVEN) if n in tissue)
+    properties = (*TISSUE, *POOL_PROPERTIES, *PER_PULSE)
+    properties = tuple(n for n in properties if n in tissue)
     maps = [tissue[n].contiguous() for n in properties]
     if sequence.settles:
         numbers = Links(sequence.train().leaves).values()
