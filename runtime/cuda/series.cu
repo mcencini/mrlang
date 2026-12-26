@@ -134,7 +134,8 @@ template <class W, int T> struct Block {
   __device__ int place(int y) const { return y -= int(q.rows) / 2, y < 0 ? y + L : y; }
 
   /// f(where, q) for the places in the tile of a sample's width, which the
-  /// transform left in an order of its own (transform.h, `spot`).
+  /// transform left in an order of its own (transform.h, `spot`), of a length whose odd
+  /// factor is one stage (`_grid` in _samples.py: 1, 3 or 5).
   template <class F> __device__ __forceinline__ void around(int first, F f) const {
     int part = first % int(length.odd), k = first / int(length.odd);
 #pragma unroll 1 // the steps of a sample are long already

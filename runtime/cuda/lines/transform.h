@@ -85,8 +85,8 @@ MRLANG_DEVICE cplx czero(void) { cplx z; z.x = 0.f; z.y = 0.f; return z; }
 
 /* The largest odd factor of a length: its part of the transform is done
  * directly, m values at a time, so it costs m multiply-adds a value.  An
- * odd part above MRLANG_LINES_ONCE is taken as two such stages where it is
- * a product (45 = 5 9: 14 multiplications, not 45).  Matrices that are not
+ * odd part above MRLANG_LINES_ONCE is taken as two or three such stages where it is
+ * a product (45 = 5 3 3: 11 multiplications, not 45).  Matrices that are not
  * cubes come at such lengths: 180, 216, 230.  At once 9, 15, 21 and 25 would need the
  * kernel for all factors (`Heavy`), which has too few registers: A40, 256 x 240^2, 8
  * coils, 33.8 ms with 15 and 11.8 with 3 5. */
@@ -101,7 +101,8 @@ struct Length {
 	unsigned P;
 	unsigned log2;
 	unsigned odd;
-	unsigned outer;	/* the odd part's first stage; odd / outer is the second, 1 if none */
+	unsigned outer;	/* the odd part's first stage */
+	unsigned second;	/* its second, 1 if none; odd / (outer second) is the third */
 	unsigned joined;	/* steps of two taken in one pass with the factor 3 (`twelve`), 0 if none */
 	unsigned bare;	/* timing only: the passes without their transforms */
 };
@@ -115,6 +116,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	l->log2 = 0;
 	l->odd = P;
 	l->outer = P;
+	l->second = 1;
 	l->joined = 0;
 	l->bare = 0;
 	return P >= 1;
@@ -130,12 +132,25 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	if (log2 < 1)
 		return false;
 
-	unsigned outer = (rest <= MRLANG_LINES_ONCE) ? rest : 0;
+	unsigned outer = (rest <= MRLANG_LINES_ONCE) ? rest : 0, second = 1;
 
-	/* The two factors nearest each other: the fewest multiplications. */
+	/* Three factors where all are short, 27, 45, 63, 75, 105, 125, ...: they stay with the
+	 * kernel for short ones. */
+	for (unsigned a = 7; (0 == outer) && (a >= 3); a -= 2)
+		for (unsigned b = a; (0 == outer) && (b >= 3); b -= 2)
+			if ((0 == rest % (a * b)) && (1 < rest / (a * b)) && (rest / (a * b) <= b)) {
+
+				outer = a;
+				second = b;
+			}
+
+	/* Else the two nearest each other: the fewest multiplications. */
 	for (unsigned a = 3; (0 == outer) && (a <= MRLANG_LINES_ODD); a += 2)
-		if ((0 == rest % a) && (rest / a <= a))
+		if ((0 == rest % a) && (rest / a <= a)) {
+
 			outer = a;
+			second = rest / a;
+		}
 
 	if ((0 == outer) || (outer > MRLANG_LINES_ODD))
 		return false;
@@ -144,6 +159,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	l->log2 = log2;
 	l->odd = rest;
 	l->outer = outer;
+	l->second = second;
 
 	/* 96 is 12 x 8 and not 3 x 4 x 8, 192 is 12 x 16 and not 3 x 8 x 8, as are
 	 * their multiples by 16.  384 has three passes either way. */
@@ -154,7 +170,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 
 /* A card gives every thread of a kernel the registers of its hungriest stage,
  * and holds fewer threads the more they are.  So the lengths that come up most,
- * powers of two times 3, 5, 7 or two of these, have kernels of their own
+ * powers of two times 3, 5, 7 or two or three of these, have kernels of their own
  * (`Light`), without the stage for any factor up to 31, which `Heavy` has for
  * all the others.  `Length` alone is every length in one kernel. */
 struct Light : Length {};
@@ -162,9 +178,7 @@ struct Heavy : Length {};
 
 MRLANG_BOTH bool is_light(const Length& l)
 {
-	const unsigned second = l.odd / l.outer;
-
-	return (l.outer <= 7) && (second <= 7);
+	return (l.outer <= 7) && (l.second <= 7);
 }
 
 MRLANG_DEVICE unsigned reversed(unsigned v, unsigned bits)
@@ -190,11 +204,23 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 #else
 	/* Part r of the odd factor's m holds the frequencies m q + r, q
 	 * bit-reversed; with two stages, part r of the first's holds a r' + r,
-	 * r' the part of the second's. */
-	const unsigned part = e / N, second = l.odd / l.outer;
+	 * r' the part of the second's, and so on with three. */
+	const unsigned part = e / N, inner = l.odd / l.outer, at = part % inner;
+	const unsigned later = (inner == l.second) ? at : at / (inner / l.second) + l.second * (at % (inner / l.second));
 
-	return l.odd * reversed(e % N, l.log2) + l.outer * (part % second) + part / second;
+	return l.odd * reversed(e % N, l.log2) + l.outer * later + part / inner;
 #endif
+}
+
+/* The part of the odd factor's m that holds the frequencies m q + r. */
+MRLANG_DEVICE unsigned part_of(Length l, unsigned r)
+{
+	const unsigned inner = l.odd / l.outer, at = r / l.outer;
+
+	if (1 == inner)
+		return r;
+
+	return (r % l.outer) * inner + ((inner == l.second) ? at : (at % l.second) * (inner / l.second) + at / l.second);
 }
 
 /* The place at which the forward transform leaves the frequency `k`: the
@@ -210,9 +236,7 @@ MRLANG_DEVICE unsigned spot(Length l, unsigned k)
 	if (1 == l.odd)
 		return reversed(k, l.log2);
 
-	const unsigned r = k % l.odd, second = l.odd / l.outer;
-
-	return ((r % l.outer) * second + r / l.outer) * (1u << l.log2) + reversed(k / l.odd, l.log2);
+	return (part_of(l, k % l.odd) << l.log2) + reversed(k / l.odd, l.log2);
 #endif
 }
 
@@ -1079,7 +1103,15 @@ MRLANG_ONCE void forward_once(cplx* tile, Row Q, unsigned T, L l, const cplx* ta
 		if (l.outer != l.odd) {
 
 			MRLANG_SYNC();
-			direct<L>::forward(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
+			direct<L>::forward(tile, Q, T, P, P / l.outer, l.second, tw, P, tid, nthreads);
+
+			const unsigned both = l.outer * l.second;
+
+			if (both != l.odd) {
+
+				MRLANG_SYNC();
+				direct<L>::forward(tile, Q, T, P, P / both, l.odd / both, tw, P, tid, nthreads);
+			}
 		}
 
 		MRLANG_SYNC();
@@ -1119,7 +1151,15 @@ MRLANG_ONCE void inverse_once(cplx* tile, Row Q, unsigned T, L l, const cplx* ta
 
 		if (l.outer != l.odd) {
 
-			direct<L>::inverse(tile, Q, T, P, P / l.outer, l.odd / l.outer, tw, P, tid, nthreads);
+			const unsigned both = l.outer * l.second;
+
+			if (both != l.odd) {
+
+				direct<L>::inverse(tile, Q, T, P, P / both, l.odd / both, tw, P, tid, nthreads);
+				MRLANG_SYNC();
+			}
+
+			direct<L>::inverse(tile, Q, T, P, P / l.outer, l.second, tw, P, tid, nthreads);
 			MRLANG_SYNC();
 		}
 
