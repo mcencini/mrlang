@@ -107,6 +107,7 @@ void mrlang::mri::registerPasses() {
   registerDevicePasses();
   registerEPGPasses();
   registerMatrixPasses();
+  registerPlacesPasses();
   registerEchoesPasses();
   registerWaveletPasses();
 }

@@ -217,11 +217,18 @@ def MRI_MixOp : MRI_Op<"mix", [Pure]> {
     the weights' second dimension, or a negative number where the matrix is
     zero.  The weights are then `(n (n + 1) / 2, kept)`.  This is bartorch's
     function kept only where the samples reach (`compress_psf`, same file).
+
+    With `runs`, what is kept of every line along the last dimension is one
+    run, and `places` has two numbers a line, `(lines.., 2)`: where the run
+    lies in the weights' second dimension, and the entry it starts at with
+    its length 16 bits up.  It may go past the end of the line and on from
+    its beginning.
   }];
   let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$places,
                        I64Attr:$axis,
                        DefaultValuedAttr<BoolAttr, "false">:$packed,
-                       DefaultValuedAttr<I64Attr, "0">:$over);
+                       DefaultValuedAttr<I64Attr, "0">:$over,
+                       DefaultValuedAttr<BoolAttr, "false">:$runs);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights (`at` $places^)? attr-dict `:` type($weights) (`,` type($places)^)? `as` type($result)";
   let hasVerifier = 1;
@@ -291,6 +298,39 @@ def MRI_JointOp : MRI_Op<"joint", [Pure]> {
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$jac `,` $images `,` $maps attr-dict `:` type($jac) `,` type($images) `,` type($maps) `as` type($result)";
   let hasVerifier = 1;
+}
+
+def MRI_DecaysOp : MRI_Op<"decays", [Pure]> {
+  let summary = "A model's derivative made of its formula, a decay at every place.";
+  let description = [{
+    `out[t, p, i..] = a[t, p] + b[t, p] exp(-after[t] rates[i..])`
+
+    Like `mri.expand` not an operator but the weights of one, for `mri.joint`:
+    a kernel that takes them a place at a time never holds them.
+  }];
+  let arguments = (ins AnyRankedTensor:$a, AnyRankedTensor:$b,
+                       AnyRankedTensor:$after, AnyRankedTensor:$rates);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$a `,` $b `,` $after `,` $rates attr-dict `:` type($a) `,` type($b) `,` type($after) `,` type($rates) `->` type($result)";
+}
+
+def MRI_SeriesOp : MRI_Op<"series", [Pure]> {
+  let summary = "The images of a model that is linear in its last maps.";
+  let description = [{
+    `out[t, i..] = sum_j jac[t, P - K + j, i..] maps[j, i..]`, with the `K` maps
+    that the model is linear in: by its derivative its images need not be held.
+    `P` and `K` are known.
+  }];
+  let arguments = (ins AnyRankedTensor:$jac, AnyRankedTensor:$maps);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$jac `,` $maps attr-dict `:` type($jac) `,` type($maps) `->` type($result)";
+}
+
+def MRI_AccumulateOp : MRI_Op<"accumulate", [Pure, AllTypesMatch<["input", "given", "result"]>]> {
+  let summary = "given + factor * input";
+  let arguments = (ins AnyRankedTensor:$input, AnyFloat:$factor, AnyRankedTensor:$given);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input `,` $factor `,` $given attr-dict `:` type($input) `,` type($factor)";
 }
 
 def MRI_DwtOp : MRI_Op<"dwt", [Pure]> {

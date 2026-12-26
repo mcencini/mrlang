@@ -36,8 +36,10 @@ from mrlang import _choices, _counts, _runtime  # noqa: E402
 from mrlang._linop import FFT, Coils, Diagonal, Mix, Pad, Sampling  # noqa: E402
 
 A40 = _choices.MACHINES["NVIDIA A40"]
-#: Operations a second: the data sheet's, in ordinary code.
-ARITHMETIC = 37.4e12
+#: Operations a second of transforms that stay in registers: 4000e9 points x log2 n at
+#: length 256, of 5 each (3277e9 at 512; bench/transform_alone, 6489494a).  The data
+#: sheet has 37.4e12.
+ARITHMETIC = 20e12
 #: Bytes a second of the last cache, copied (bench/card_speed.py, 3 to 6 MiB).
 CACHE = 3.2e12
 COMPLEX = 8
@@ -217,6 +219,39 @@ def card(op, coils) -> float:
     return CONTEXT + held / MIB + added(op, coils)
 
 
+def by_bytes() -> dict[str, float]:
+    """Least ms of cases of bench/cases.py that the table does not have, wave and
+    the ramps by hand from the bytes they need."""
+    of, frames, plane = cost_cases._of, 20, (384, 384)
+    image, shape = (frames, *plane), (8, frames, *plane)
+    first = [Coils(of((8, *plane)), image), FFT(shape, axes=(2, 3))]
+    lines = Diagonal(of((frames, plane[0], 1), torch.float32), shape)
+    cine = Case("", cost_cases._around(first, [lines]), 0, 0, None, "")
+
+    # Wave: a readout three times as long, and the PSF, which has to come between its
+    # transform and the others.  So all of that length waits, there and back.  What
+    # stays in the cache is not counted.
+    points, coils = 64 * 256 * 256, 8
+    held = COMPLEX * (2 + 2 * coils + 3) + 3 * 4  # x and y, maps twice, PSF, mask
+    wave = points * (held + 2 * 2 * coils * 3 * COMPLEX)
+
+    # Ramp: twice the samples in, a line out, 1296 lines, 12 coils.  The matrix, 0.8 ms
+    # of arithmetic if it is applied as such, is not a limit: a transform could do it.
+    ramp = 12 * 1296 * 496 * 3 * COMPLEX
+
+    # iGROG with coils as kernels: the maps are made on the way, not read.
+    grid = Case("", record("igrog", (256,) * 3, 6, rank=4), 0, 0, None, "")
+
+    speed = 1e3 / A40.memory
+    maps = 2 * bytes_of(grid.op, Coils) * speed
+    return {
+        "normal-cine-20x384x384-c8": cine.least_ms(),
+        "normal-wave-64x256x256-c8": wave * speed,
+        "ramp-epi-32x432x496-c12": ramp * speed,
+        "normal-igrog-256x256x256-c6-r4-k24": grid.least_ms() - maps,
+    }
+
+
 def write():
     """The least of the cases that every merge is timed on, for bench/round.py."""
     rows = [
@@ -225,6 +260,7 @@ def write():
         for c in cases()
         if c.round
     ]
+    rows += [{"case": k, "least_ms": round(v, 2)} for k, v in by_bytes().items()]
     text = "".join(json.dumps(r) + "\n" for r in rows)
     pathlib.Path(__file__).with_suffix(".jsonl").write_text(text)
 

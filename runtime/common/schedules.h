@@ -39,8 +39,11 @@ using cost::COMPLEX;
 using cost::entries;
 using cost::Shape;
 
-/// A leaner schedule is worth this much time.
-constexpr double SLOWER = 1.05;
+/// A leaner schedule is worth this much time, by the formula.  A40, 41 encodings, real
+/// matrix sizes among them: with 1.05 the choices took 1.5 % more time than the fastest
+/// and 1 % less memory in all, since a formula that is off by a few per cent
+/// halves volumes that run a tenth faster whole; with 1.02 it is 0.4 % and 0.
+constexpr double SLOWER = 1.02;
 /// The part of a turn in which the function is not read (the passes along the outer
 /// axes), and may cross into the only slot there is.  A40, pairs, 256^3, rank 4: 404 ms
 /// with one slot, 357 with two, 12 ms a crossing of 27.
@@ -72,12 +75,14 @@ struct Case {
                             // with the vendor's transform inside take that form
   std::vector<int> slots{2, 1}; // units of a function in host memory that the card may
                                 // hold at a time
+  double kept = 1;              // of a line kernel's function: a run of every line
 };
 
 /// The product a convolution is, in order of application: maps, a ramp for the axes
 /// taken by parity, zero-filling from `small` to `big`, transform, function, and back.
 inline counts::Operator convolution(int64_t coils, int64_t rank, const Shape &small,
-                                    const Shape &big, bool ramp, int64_t item) {
+                                    const Shape &big, bool ramp, int64_t item,
+                                    double kept = 1) {
   using counts::Factor;
   using counts::Kind;
   Shape one{coils}, whole{coils}; // the axes in front, of the maps and of the images
@@ -131,6 +136,10 @@ inline counts::Operator convolution(int64_t coils, int64_t rank, const Shape &sm
     function.axes = {1};
     function.packed = true;
     function.held = with({cost::triangle(rank)}, big);
+    if (kept < 1) { // the table of runs is nothing beside it
+      function.places = entries(big);
+      function.held = {cost::triangle(rank), int64_t(std::ceil(kept * double(entries(big))))};
+    }
   }
   chain.push_back(function);
   for (std::size_t i = there; i-- > 0;) {
@@ -167,10 +176,12 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
   std::vector<Schedule> out;
 
   // One unit for all coils: a coil at a time in 3-D.
-  auto lines = [&](const Shape &shape, bool ramp, const card::Machine &on, int64_t item) {
+  auto lines = [&](const Shape &shape, bool ramp, const card::Machine &on, int64_t item,
+                   double kept) {
     const int64_t one = d == 3 ? 1 : c.coils;
     return double(c.coils / one) *
-           card::seconds(counts::lines(convolution(one, c.rank, n, shape, ramp, item)), on);
+           card::seconds(counts::lines(convolution(one, c.rank, n, shape, ramp, item, kept)),
+                         on);
   };
   // Coils in slabs that stay small (_stream.SLAB_TARGET).
   auto plain = [&](const Shape &shape, bool ramp, int64_t some) {
@@ -218,9 +229,10 @@ inline std::vector<Schedule> found(const Case &c, const card::Machine &given) {
     for (int splits = 0; splits <= (gridded ? 0 : d); ++splits) {
       Shape shape = c.longer;
       std::copy(n.begin(), n.begin() + splits, shape.begin());
-      const int64_t unit = c.storage * triangle * entries(shape);
+      const double kept = splits < d ? c.kept : 1; // where lines are zero-filled
+      const auto unit = int64_t(kept * double(c.storage * triangle * entries(shape)));
       const bool fast = splits < int(c.fast.size()) && c.fast[splits];
-      const double each = lines(shape, splits > 0, fast ? quick : m, c.storage);
+      const double each = lines(shape, splits > 0, fast ? quick : m, c.storage, kept);
       if (splits)
         streamed({LINES, 0, 0, splits}, each, unit, int64_t(1) << splits, volumes(shape));
       else
@@ -318,7 +330,7 @@ inline int64_t beside(int64_t rank, const Shape &image) {
 }
 
 /// The rule: of the schedules that leave a solve what it needs the fastest is taken, and
-/// among those within a twentieth of it the leanest.  Where none does, the leanest.
+/// among those within a fiftieth of it the leanest.  Where none does, the leanest.
 ///
 /// For conjugate gradients this is all but the best choice of schedule and vectors in
 /// host memory together (by the cost model, 1872 cases of 160^3 to 320^3, 1 to 8

@@ -31,6 +31,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 import mrlang as mr  # noqa: E402
 from mrlang import _encodings, _lattice, _layout  # noqa: E402
+from mrlang._between import catalog as between_catalog  # noqa: E402
 from mrlang._compile import (  # noqa: E402
     TARGETS,
     WAVELET_LINES,
@@ -577,6 +578,34 @@ def catalog() -> list[mr.LinearOperator]:
     # kernels are generated from; this is its plain lowering.
     from mrlang._linop import Pad
 
+    def cut(small, big, around):
+        """With a basis, the function kept as a run of every line (compress=True)."""
+        found = []
+        for lead in ((), (2,)):
+            full, d = (*lead, 2, *big), len(lead)
+            Z = Pad((*lead, 2, *small), full, corner=True)
+            F = mr.FFT(full, axes=tuple(range(d + 1, d + 4)), centred=False)
+            K = mr.Mix(
+                r(3, 1),
+                full,
+                axis=d,
+                storage=torch.bfloat16,
+                packed=True,
+                places=torch.zeros(*big[:2], 2, dtype=torch.int32),
+                runs=True,
+            )
+            core = around(Z.H @ F.H @ K @ F @ Z, (*lead, 2, *small))
+            if not lead:
+                found.append(core)
+                continue
+            for C in (
+                mr.Coils(c(2, 1, *small), (2, *small)),
+                mr.Coils(c(2, 1, *small), (2, *small), storage=torch.bfloat16),
+                mr.Coils(c(2, 2, *small), (2, *small)),
+            ):
+                found.append(C.H @ core @ C)
+        return found
+
     for ndim in (2, 3):
         small, big = (2,) * ndim, (4,) * ndim
         for lead in ((), (2,)):
@@ -634,6 +663,8 @@ def catalog() -> list[mr.LinearOperator]:
             Kc = mr.Mix(T, full, axis=1, storage=kept, packed=True)
             # Several images without maps, as a preconditioner asks for.
             ops.append(Zc.H @ Fc.H @ Kc @ Fc @ Zc)
+            if ndim == 3 and kept:
+                ops += cut(small, big, lambda core, _: core)
             for storage in (None, torch.bfloat16):
                 C = mr.Coils(c(2, 1, *small), (2, *small), storage=storage)
                 ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
@@ -695,6 +726,8 @@ def catalog() -> list[mr.LinearOperator]:
             Fc = mr.FFT(full, axes=(2, 3, 4), centred=False)
             Kc = mr.Mix(T, full, axis=1, storage=kept, packed=True)
             core = ramped(Zc.H @ Fc.H @ Kc @ Fc @ Zc, (2, 2, *small))
+            if kept and splits < 3:
+                ops += cut(small, big, ramped)
             for C in (
                 mr.Coils(c(2, 1, *small), (2, *small)),
                 mr.Coils(c(2, 1, *small), (2, *small), storage=torch.bfloat16),
@@ -999,7 +1032,8 @@ def main() -> None:
     if not args.kernels:
         linear = both_parities(model_catalog())
         for kind in kinds:
-            build("models", kind, linear + epg_forms(kind), out, target)
+            forms = linear + between_catalog(kind) + epg_forms(kind)
+            build("models", kind, forms, out, target)
     if args.models:
         return
     forms = both_parities(catalog())

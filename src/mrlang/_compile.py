@@ -311,7 +311,8 @@ def _ir(
         wide = "--mri-lower-matrix", "--mri-lower-epg"
         cpu = [f"{p}=lanes={_LANES[level]}" if p in wide else p for p in cpu]
     lower = "--mri-lower-to-linalg" + ("=" + " ".join(how) if how else "")
-    front = ["--canonicalize", lower, *_FRONT]
+    places = "--mri-share-places" + (f"=lanes={_LANES[level]}" if level else "")
+    front = ["--canonicalize", lower, places, *_FRONT]
     if text == WAVELET_LINES:  # functions and nothing around them
         front = ["--mri-lower-wavelet=library"]
         cpu = _DWT_CPU[_DWT_CPU.index("--convert-scf-to-openmp") :]
@@ -388,7 +389,7 @@ _LANES = {
 def _per_level(text: str) -> bool:
     """Whether a form's loops are written for the registers of a level: a matrix along
     an axis, and a signal model, whose code grows with the voxels in a step."""
-    return "mri.mix" in text or "mri.epg" in text
+    return any(w in text for w in ("mri.mix", "mri.epg", "mri.places"))
 
 
 #: Levels whose processors read or write a part of a register number by number.

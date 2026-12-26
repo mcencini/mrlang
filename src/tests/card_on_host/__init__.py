@@ -27,7 +27,7 @@ def build(name: str, out: pathlib.Path):
 
 def _launched(text: str) -> str:
     text, launches = re.subn(
-        r"(k_\w+(?:<[^;]*?>)?)\s*<<<(.*?)>>>\((.*?)\);",
+        r"((?:k_\w+|turned_kernel)(?:<[^;]*?>)?)\s*<<<(.*?)>>>\((.*?)\);",
         r"launch(\2, [&] { \1(\3); });",
         text,
         flags=re.S,
@@ -42,8 +42,9 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     """``runtime/cuda/{name}.cu``, or a header there, with everything it exports."""
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
-    shared = RUNTIME / "cuda" / "levels.cuh"  # it launches too
-    text = text.replace('#include "levels.cuh"', shared.read_text())
+    for shared in ("levels.cuh", "lines/turned.cuh"):  # they launch too
+        header = (RUNTIME / "cuda" / shared).read_text()
+        text = text.replace(f'#include "{shared}"', header)
     text = _launched(text)
     text = text.replace('#include "../', f'#include "{RUNTIME}/')
     text = text.replace('#include "fitted.h"', f'#include "{RUNTIME}/cuda/fitted.h"')

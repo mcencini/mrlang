@@ -52,7 +52,7 @@ from ._runtime import (
 #: default once a card has shown that it pays (tests/bench_encodings.py --solve).
 _ENDS = os.environ.get("MRLANG_ENDS") == "1"
 
-KERNEL, HOST, SCALE, ADD = range(4)
+KERNEL, HOST, SCALE, ADD, LINES = range(5)
 SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
@@ -322,8 +322,7 @@ class Program:
         self.ends: Ends | None = None
         self._kept: list = [op]  # what the steps point into
         single = pool.dtype == torch.complex64 and self.device.type == "cpu"
-        tells = single and hasattr(solver_library("cpu"), "mrlang_cpu_tells")
-        self._tune = host_settings() if tells else None  # of the line kernels
+        self._tune = host_settings() if single else None  # of the line kernels
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
@@ -467,7 +466,10 @@ class Program:
         self.steps.append(Step(None, None, (factor,), size, kind, 0, 0, x, y, 0))
 
     def _kernel(self, step, x: int, y: int) -> None:
-        op = step.op
+        op, lines = step.op, getattr(step.fn, "lines", None)
+        if lines is not None and step.fleeting:
+            self._through(op, x, y, "has a weight written out for each run")
+            return
         scattered = _scattered(step, self._kept)
         moves = scattered and _moves(step, *scattered)
         if moves is None:  # not a place at a time: a scattered weight is copied
@@ -486,12 +488,17 @@ class Program:
             self.steps[-1].tune = tune and ctypes.cast(tune, ctypes.c_void_p)
             self._apart(step, moves or _moves(step, words, slot), bool(scattered))
             return
+        alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
+        if lines is not None and not scattered:
+            # A generated kernel of a card: the loop starts it as Python does.
+            self.call(ctypes.addressof(lines), words, slot, x, y, keep=step)
+            self.steps[-1].kind = LINES
+            if alone and _ENDS:
+                self.ends = Ends()
+            return
         if not isinstance(step.fn, ctypes._CFuncPtr):
-            # A kernel behind a Python wrapper (the line kernels set their
-            # stream and hand over to the plain kernel for a length they
-            # do not take): it has no address to call from the loop.
+            # A kernel behind a Python wrapper has no address to call from the loop.
             self._through(op, x, y, "is called through Python")
-            alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
             if alone and getattr(step.fn, "fused", False) and _ENDS:
                 self.ends = Ends()
             return
@@ -647,7 +654,7 @@ def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
     if wrapped or x.is_conj() or not x.is_contiguous():
         return False
     lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
-    if not hasattr(lib, "mrlang_cpu_shrink") or how is None:
+    if lib is None or how is None:
         return False
     if x.numel():
         at, threads = x.data_ptr(), torch.get_num_threads()
@@ -769,10 +776,6 @@ class ProxStep:
             self._list(found, pool, turns, skip, coefficients)
             return
         elif kind is P.Average:
-            lib = solver_library(self.kind, pool.dtype == torch.complex128)
-            if not hasattr(lib, f"mrlang_{self.kind}_averages"):
-                self.why = "the solvers were built before they had averages"
-                return
             each = [(0, self.shape, p) for p in prior.priors]
             self._list(each, pool, turns, skip, coefficients, PROX_AVERAGE)
             return

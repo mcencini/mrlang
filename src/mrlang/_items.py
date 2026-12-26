@@ -235,7 +235,7 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
         w, own = taken(w, w.dim() - back)
         half = torch.bfloat16 if w.dtype == torch.bfloat16 else None
         return type(f)(w, fewer(f.ishape), storage=half), own
-    if type(f) is Mix:
+    if type(f) is Mix and not f.runs:
         w, places = f.weights, f.places
         if places is not None:
             places, own = taken(places, places.dim() - back)

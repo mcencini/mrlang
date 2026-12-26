@@ -218,6 +218,11 @@ LogicalResult MixOp::verify() {
         places.getRank() > rank - axis - 1)
       return emitOpError("places are 32-bit integers over at most the "
                          "dimensions after the axis");
+    if (getRuns() && !places.isDynamicDim(places.getRank() - 1) &&
+        places.getDimSize(places.getRank() - 1) != 2)
+      return emitOpError("runs are two numbers a line");
+  } else if (getRuns()) {
+    return emitOpError("runs are a table of places");
   } else if (weights.getRank() < matrix ||
              weights.getRank() - matrix > rank - axis - 1)
     return emitOpError("weights need the matrix dimensions first and at "

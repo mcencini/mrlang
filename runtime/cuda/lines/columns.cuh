@@ -14,6 +14,9 @@
 
 #include "fold.cuh"
 #include "made.cuh"
+#ifdef __CUDACC__
+#include "turned.cuh"
+#endif
 
 namespace mrlang_lines MRLANG_LOCAL {
 
@@ -327,7 +330,8 @@ MRLANG_DEVICE void columned_block(const Columned& f, cplx* work, Length first, L
 
 /* Without the other kernels' limit of registers: with 64 and 96 for 124 the normal of
  * a shot of random lines took 14.2 ms for 13.1 on an A40. */
-static __global__ void columned_kernel(Columned f, cplx* work, Length first, Length l, const cplx* table, unsigned T)
+template <class L>
+__global__ void columned_kernel(Columned f, cplx* work, Length first, L l, const cplx* table, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	columned_block(f, work, first, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -335,14 +339,14 @@ static __global__ void columned_kernel(Columned f, cplx* work, Length first, Len
 
 inline bool columned_middle(const Columned& f, cplx* work, Length first, Length l, unsigned T)
 {
-	static const Room room = room_of(columned_kernel);
+	static const Room room = room_of(columned_kernel<Length>);
 	const Launch b(MRLANG_WHO, { l.P, f.n[2], f.n[0] }, PASS_STRIDED, l.P, 1, f.n[2] * f.n[0], room, stream());
 
 	if (0 != b.lines)
 		T = b.lines;
 
 	dim3 grid((unsigned)((f.n[2] + T - 1) / T), (unsigned)f.n[0]);
-	columned_kernel<<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
+	columned_kernel<Length><<<grid, b.threads, shared_of(l.P, T), stream()>>>(f, work, first, l, twiddles(l.P), T);
 	return cudaSuccess == cudaGetLastError();
 }
 
@@ -398,6 +402,136 @@ bool columned_outer(const Geom& m, Length l, const Op& op, bool fwd, unsigned T)
 
 #endif
 
+#if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
+
+/* A few places of the readout in front of their planes, as plane.cuh takes them: the
+ * image, the answer and the maps in arrays of their own, the weights where they lie. */
+template <class Map>
+struct Ahead {
+
+	struct Run {
+
+		const cplx* src;
+		cplx* dst;
+		const float* weights;
+		Map map;
+		size_t at;		/* of the maps, in entries */
+		float scale;
+	};
+
+	struct In {
+
+		Run r;
+
+		MRLANG_DEVICE cplx load(size_t g) const { return cmul(r.map(0, r.at + g), r.src[g]); }
+	};
+
+	struct Mid {
+
+		Run r;
+
+		MRLANG_DEVICE cplx mid(size_t g, cplx v) const { return cscale(v, r.scale * r.weights[g]); }
+	};
+
+	struct Out {
+
+		Run r;
+
+		MRLANG_DEVICE Last last() const { return Last{ nullptr, nullptr, 0.f, 1 }; }
+		MRLANG_DEVICE cplx part(size_t g, cplx v, unsigned, unsigned, unsigned) const { return cmulc(v, r.map(0, r.at + g)); }
+
+		MRLANG_DEVICE double whole(size_t g, cplx v) const
+		{
+			r.dst[g] = v;
+			return 0.;
+		}
+	};
+
+	Run a;
+	unsigned places;
+	size_t flat;		/* entries of a plane */
+
+	static constexpr bool rows = false;
+
+	MRLANG_DEVICE Run at(size_t i) const
+	{
+		const unsigned place = (unsigned)i % places;
+		Run r = a;
+
+		r.src += place * flat;
+		r.dst += place * flat;
+		r.at = i * flat;
+		return r;
+	}
+
+	MRLANG_DEVICE static In in(const Run& r) { return In{ r }; }
+	MRLANG_DEVICE static Mid mid(const Run& r) { return Mid{ r }; }
+	MRLANG_DEVICE static Out out(const Run& r) { return Out{ r }; }
+};
+
+/* What a slice kernel wants of the maps: an array of entries of so many bytes. */
+inline uint32_t* entries_of(const PairMaps& m) { return (uint32_t*)m.w; }
+inline cplx* entries_of(const Maps& m) { return (cplx*)m.w; }
+inline size_t entries_apart(const PairMaps& m) { return m.apart / 2; }
+inline size_t entries_apart(const Maps& m) { return m.apart; }
+inline PairMaps maps_at(const PairMaps&, void* w) { return PairMaps{ (const __nv_bfloat16*)w, 0 }; }
+inline Maps maps_at(const Maps&, void* w) { return Maps{ (const cplx*)w, 0 }; }
+
+/* The product a few places at a time: brought in front of their planes, taken through the
+ * card's cache (plane.cuh), and brought back.  Read where they lie, across memory, they
+ * took 31 ms and more for the 19 of the passes below (A40, 8 coils, 256^3).  Never more memory
+ * than those passes hold, but for a few places.  false: not for this, and nothing
+ * was written. */
+template <class Map>
+bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
+{
+	const size_t flat = f.n[0] * f.n[1], nx = f.n[2];
+	const mrlang::planes::Slices all{ f.n[0], f.n[1], z.P, y.P, 1, nx };
+	const auto way = mrlang::planes::best(all, processors(), [](size_t room) { return (int)(mrlang::planes::ROOM / room); });
+
+	if (!way || !planes_wanted() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
+		return false;
+
+	/* As many rounds of slices as one coil's volume has room for. */
+	const size_t each = (f.coils * Map::bytes + 2 * sizeof(cplx)) * flat;
+	const size_t rounds = std::max<size_t>(1, nx * flat * sizeof(cplx) / each / way.slices);
+	const size_t size = std::min(nx, rounds * way.slices);
+
+	cplx* const src = (cplx*)scratch(1, size * each);
+
+	if (nullptr == src)
+		return false;
+
+	cplx* const dst = src + size * flat;
+	auto* const maps = (decltype(entries_of(map)))(dst + size * flat);
+	const int64_t from[4] = { (int64_t)entries_apart(map), 1, (int64_t)(f.n[1] * nx), (int64_t)nx };
+
+	const int64_t shape[4] = { (int64_t)f.coils, (int64_t)size, (int64_t)f.n[0], (int64_t)f.n[1] };
+	const int64_t one[4] = { 1, shape[1], shape[2], shape[3] };
+	const int64_t into[4] = { (int64_t)(size * flat), (int64_t)flat, (int64_t)f.n[1], 1 };
+
+	for (size_t start = 0; start < nx; start += size) {
+
+		const size_t x = std::min(start, nx - size);	/* the last ones begin earlier */
+
+		if (!mrlang_turned::turned(entries_of(map) + x, from, maps, into, shape, stream())
+				|| !mrlang_turned::turned(f.src + x, from, src, into, one, stream()))
+			return false;
+
+		const Ahead<Map> m{ { src, dst, f.weights, maps_at(map, maps), 0, 1.f / ((float)z.P * (float)y.P) }, (unsigned)size, flat };
+
+		if (!pass_planes_cached(m, m, f.n[0], f.n[1], z, y, 0, 1, size, f.coils, stream()))
+			return false;
+
+		if (!mrlang_turned::turned(dst, into, f.dst + x, from, one, stream()))
+			return false;
+	}
+
+	return true;
+}
+
+#endif
+
 /* 1: a length whose transform is not one of these, a matrix across coefficients, or
  * the image is to be written over, which the next coil still reads; nothing is
  * written then. */
@@ -415,6 +549,12 @@ int columned(const Columned& f, const Map& map)
 	if ((0 == over_z) || (0 == over_y) || (nullptr == twiddles(z.P)) || (nullptr == twiddles(y.P)))
 		return 1;
 
+#if defined(__CUDACC__) && defined(MRLANG_LINES_MANY)
+	if constexpr (std::is_same<Map, Maps>::value || std::is_same<Map, PairMaps>::value)
+		if (columned_ahead(f, map, z, y))
+			return 0;
+
+#endif
 	cplx* work = (cplx*)scratch(0, f.n[0] * rows * sizeof(cplx));
 
 	if (nullptr == work)
