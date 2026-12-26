@@ -130,9 +130,7 @@ class LookLocker(NonlinearOperator):
         a = torch.tensor([0.0, 1.0, 0.0]).expand(len(self.times), 3)
         b = torch.tensor([0.0, -1.0, -1.0]).repeat(len(self.times), 1)
         b[:, 0] = self.times
-        t = torch.arange(len(self.times))
-        at, rates = torch.stack([0 * t, t], 1), x[:1].real.contiguous()
-        w = Factors(None, None, x, a, b, at, [0] * 3, 0, 1, rates, self.times)
+        w = Factors(x, a, b, self.times, x[:1].real)
         return w, RealPart(self.ishape, 1, x[1] + x[2])
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
@@ -722,13 +720,18 @@ def _within(
     B = u.real.new_zeros((P * (P + 1) // 2, *one.shape))
     run, stream = _series_pass(one.device)
     pairs = [(i, j) for i in range(P) for j in range(i + 1)]
+    s = getattr(normal.s, "amplitude", normal.s)  # of `Halves`
+    between = Between(s, normal.w, one[None])
 
     def seen(t: int, p: int, to: torch.Tensor) -> None:
         """Image ``t`` for a change of one in ``p``, behind a coil of ones."""
+        z[p] = 1
+        if Between.GENERATED and between(t, False, z, to):
+            z[p] = 0
+            return
         s = None if normal.s is None else normal.s[t]
         at, kind = _series_at(s, normal.w, t)
         problem = Seen(one.data_ptr(), *at, 1.0, maps, 1, 1, one.numel(), kind, 0)
-        z[p] = 1
         if run(z.data_ptr(), None, to.data_ptr(), None, ctypes.byref(problem), *stream):
             raise RuntimeError("a pass over a series failed or could not be launched")
         z[p] = 0

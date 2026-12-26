@@ -2,7 +2,8 @@
 
     python bench_between.py [cpu|cuda] [volume side]
 
-Three maps.  Each line: milliseconds by hand and by the compiler, the medians.
+Three maps, but for echoes of water, fat, R2* and the field, which have eight.
+Each line: milliseconds by hand and by the compiler, the medians.
 """
 
 import statistics
@@ -27,11 +28,12 @@ def timed(run, device: str) -> float:
 
 def compare(grid, coils: int, images: int, device: str) -> None:
     S = cplx(coils, *grid, device=device)
-    x = cplx(3 + coils, *grid, device=device)
     u = cplx(coils, images, *grid, device=device)
     print(f"{grid}, {coils} coils, {images} images")
     for kind in KINDS:
-        s, w = made(kind, 3, images, grid, device)
+        maps = 8 if kind == "echoes" else 3
+        x = cplx(maps + coils, *grid, device=device)
+        s, w = made(kind, maps, images, grid, device)
         ours = Between(s, w, S)
         for gather in (False, True):
             hand, own = [], []

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+from collections.abc import Sequence
 
 import torch
 
@@ -40,40 +41,70 @@ class _Product(ctypes.Structure):
 
 
 class Factors:
-    """A model's signal and derivative as the few arrays that they are made of
-    (``Product`` in runtime/series.h, where the names are explained), in the
-    place of a matrix for each voxel.  ``L`` is ``(echoes, *spatial)``, ``D``
-    ``(times, slots, *spatial)``, ``x`` ``(maps, *spatial)``, ``a`` and ``b``
-    ``(images, maps)``.  ``L`` may be None, for ones, and ``D`` None with ``rates``
-    ``(slots, *spatial)`` and the times ``after``: then nothing of the size of the
-    series is held."""
+    """A model's signal and derivative as the few arrays that they are made of, in the
+    place of a matrix for each voxel; nothing of the size of the series is held.  Of
+    image ``t`` and the unknown ``m``, the maps ``x`` being ``(maps, *spatial)``::
+
+        w[t, m] = L[t] (a[t, m] + b[t, m] exp(-after[t] rates[slot[m]]))
+        s[t]    = sum_m w[t, m] x[m]      over m from `linear` on
+        w[t, m] = a[t, m] s[t]            for m below `signals`
+        L[t]    = exp(-late[t] echo)      or one, without `echo`
+
+    ``rates`` is ``(tissues, *spatial)`` and real, ``echo`` ``(*spatial)`` and
+    complex: a decay and a phase."""
 
     REAL = 2  # what `Seen.real` says of it
 
     def __init__(
-        self, L, D, x, a, b, at, slot, signals: int, linear: int, rates=None, after=None
+        self,
+        x: torch.Tensor,
+        a,
+        b,
+        after,
+        rates: torch.Tensor,
+        *,
+        slot: Sequence[int] | None = None,
+        linear: int = 1,
+        signals: int = 0,
+        late=None,
+        echo: torch.Tensor | None = None,
     ) -> None:
-        device, dtype = x.device, torch.complex64
-        a, b = (torch.as_tensor(v, dtype=dtype, device=device) for v in (a, b))
-        at, slot = (
-            torch.as_tensor(v, dtype=torch.int32, device=device) for v in (at, slot)
-        )
-        if after is not None:
-            after = torch.as_tensor(after, dtype=torch.float32, device=device)
-        self.arrays = [
-            v if v is None else v.resolve_conj().contiguous()
-            for v in (L, D, x, a, b, at, slot, rates, after)
-        ]
-        self.sizes = len(rates) if D is None else D.shape[1], signals, linear
+        def each(v, dtype=torch.float32):
+            return torch.as_tensor(v, dtype=dtype, device=x.device).contiguous()
+
+        self.x, self.rates = (v.resolve_conj().contiguous() for v in (x, rates))
+        self.a, self.b = each(a, torch.complex64), each(b, torch.complex64)
+        self.after, self.slot = each(after), tuple(slot or [0] * len(x))
+        self.linear, self.signals = linear, signals
+        self.echo = None if echo is None else echo.resolve_conj().contiguous()
+        self.late = None if echo is None else each(late)
+        self._by_hand: tuple | None = None
         self._from: dict[int, _Product] = {}
 
     def of(self, t: int) -> _Product:
-        """The images from ``t`` on; kept, as kernels are given its address."""
+        """The images from ``t`` on, as runtime/series.h has them, with the echoes
+        written out; kept, as kernels are given its address."""
+        if self._by_hand is None:
+            device, L = self.x.device, None
+            which = torch.zeros(len(self.after), dtype=torch.long, device=device)
+            if self.echo is not None:
+                times, which = self.late.unique(return_inverse=True)
+                L = torch.empty(
+                    (len(times), *self.echo.shape), dtype=self.x.dtype, device=device
+                )
+                for out, s in zip(L, times.tolist(), strict=True):
+                    torch.exp(-s * self.echo, out=out)
+            images = torch.arange(len(which), device=device)
+            at = torch.stack([which, images], 1).to(torch.int32)
+            slot = torch.tensor(self.slot, dtype=torch.int32, device=device)
+            self._by_hand = L, at, slot
         if t not in self._from:
-            L, D, x, a, b, at, *rest = self.arrays
-            each = L, D, x, a[t:], b[t:], at[t:], *rest
-            at = (v if v is None else v.data_ptr() for v in each)
-            self._from[t] = _Product(*at, *self.sizes)
+            L, at, slot = self._by_hand
+            each = L, None, self.x, self.a[t:], self.b[t:], at[t:], slot
+            each = (*each, self.rates, self.after)
+            pointers = (v if v is None else v.data_ptr() for v in each)
+            sizes = len(self.rates), self.signals, self.linear
+            self._from[t] = _Product(*pointers, *sizes)
         return self._from[t]
 
     @staticmethod

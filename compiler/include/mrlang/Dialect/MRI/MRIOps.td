@@ -276,9 +276,13 @@ def MRI_DecaysOp : MRI_Op<"decays", [Pure]> {
 
     Like `mri.expand` not an operator but the weights of one, for `mri.joint`:
     a kernel that takes them a place at a time never holds them.
+
+    With `slots`, a tissue for each `p`, the rates have an axis of the tissues in
+    front: `rates[slots[p], i..]`.
   }];
   let arguments = (ins AnyRankedTensor:$a, AnyRankedTensor:$b,
-                       AnyRankedTensor:$after, AnyRankedTensor:$rates);
+                       AnyRankedTensor:$after, AnyRankedTensor:$rates,
+                       OptionalAttr<DenseI64ArrayAttr>:$slots);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$a `,` $b `,` $after `,` $rates attr-dict `:` type($a) `,` type($b) `,` type($after) `,` type($rates) `->` type($result)";
 }
@@ -293,6 +297,28 @@ def MRI_SeriesOp : MRI_Op<"series", [Pure]> {
   let arguments = (ins AnyRankedTensor:$jac, AnyRankedTensor:$maps);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$jac `,` $maps attr-dict `:` type($jac) `,` type($maps) `->` type($result)";
+}
+
+def MRI_EchoesOp : MRI_Op<"echoes", [Pure]> {
+  let summary = "What is left of a signal at some times: a decay and a phase.";
+  let description = [{
+    `out[t, i..] = exp(-times[t] rates[i..])` with complex rates, as `mri.decays`
+    never held.
+  }];
+  let arguments = (ins AnyRankedTensor:$times, AnyRankedTensor:$rates);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$times `,` $rates attr-dict `:` type($times) `,` type($rates) `->` type($result)";
+}
+
+def MRI_WeighOp : MRI_Op<"weigh", [Pure]> {
+  let summary = "A series times numbers of its images and maps.";
+  let description = [{
+    `out[t, p, i..] = by[t, p, i..] series[t, i..]`, where `by` may be the same at
+    every place, `by[t, p]`.
+  }];
+  let arguments = (ins AnyRankedTensor:$by, AnyRankedTensor:$series);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$by `,` $series attr-dict `:` type($by) `,` type($series) `->` type($result)";
 }
 
 def MRI_AccumulateOp : MRI_Op<"accumulate", [Pure, AllTypesMatch<["input", "given", "result"]>]> {

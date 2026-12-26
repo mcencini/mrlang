@@ -23,13 +23,20 @@ def cplx(*shape, seed=0, device="cpu"):
 def made(kind, maps, images, grid=GRID, device="cpu"):
     """Signals, or their amplitude, and derivative."""
     c = functools.partial(cplx, device=device)
-    if kind == "decay":
-        at = torch.stack([torch.zeros(images), torch.arange(images).flip(0)], 1)
+    if kind in ("decay", "echoes"):
         a, b = c(images, maps, seed=1), c(images, maps, seed=2)
-        rates, x = c(1, *grid, seed=3).abs(), c(maps, *grid, seed=4)
-        after = torch.linspace(0, 5, images, device=device)
-        at = at.to(device)
-        return None, Factors(None, None, x, a, b, at, [0] * maps, 0, 1, rates, after)
+        x = c(maps, *grid, seed=4)
+        after = torch.linspace(0, 5, images).flip(0)
+        if kind == "decay":
+            return None, Factors(x, a, b, after, c(1, *grid, seed=3).abs())
+        tissues = 1 + (maps > 5)  # water, and fat; R2* without and with the field
+        signals = maps - 3 * tissues
+        slot = [0] * signals + [[0, 0, 0], [0, 1, 0, 0, 1, 1]][tissues - 1]
+        rates, echo = c(tissues, *grid, seed=3).abs(), c(*grid, seed=5)
+        echo.real.abs_()
+        how = dict(slot=slot, linear=signals + tissues, signals=signals)
+        how |= dict(late=torch.arange(images) % 3 * 0.7, echo=echo)
+        return None, Factors(x, a, b, after, rates, **how)
     w = c(images, maps, *grid, seed=1)
     w = w if kind == "complex" else w.real.to(torch.bfloat16)
     return c(*([images] * (kind != "amplitude")), *grid, seed=5), w
@@ -55,7 +62,8 @@ def by_hand(s, w, S, t, gather, x, u, factor=1.0, apart=False) -> None:
 @pytest.mark.parametrize(
     "kind, maps, coils",
     [(k, *n) for k in KINDS[:3] for n in ((1, 1), (3, 7), (6, 13))]
-    + [("decay", 3, 1), ("decay", 3, 7)],
+    + [("decay", 3, 1), ("decay", 3, 7)]
+    + [("echoes", m, n) for m, n in ((4, 1), (5, 7), (7, 1), (8, 7))],
 )
 def test_same_as_by_hand(kind, maps, coils, gather, apart, device):
     images, t, count = 9, 2, 4

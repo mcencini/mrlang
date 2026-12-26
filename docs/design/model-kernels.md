@@ -20,8 +20,9 @@ A function marked `mri.places` has no transform in it: every place of the grid i
 out alone.  The pass starts at the outputs and works out each number from those it is
 made of, in one loop over the places.  Arrays given are read once a place and entry,
 before the loop over the images if they are the same for all.  Arrays made on the way
-are never held: `mri.decays` writes a model's derivative as its formula, `mri.series`
-its images as the derivative times the maps in which the model is linear.  Axes of known
+are never held: `mri.decays` writes a model's derivative as its formula, `mri.echoes` what
+is left of it at an echo, `mri.weigh` their product, `mri.series` its images as the
+derivative times the maps in which the model is linear.  Axes of known
 size are written out, so sums stay in registers.  A card's thread takes one place, a
 processor as many as its registers have lanes.  The number of images is read when the
 kernel runs; that of the coils is one of a few, and their sums stay in registers.  Of
@@ -40,6 +41,12 @@ processor, against those by hand (`tests/bench_between.py`, four threads, three 
 | --- | --- | --- | --- |
 | 96^3, one coil | 0.86 to 1.17 of the time, mostly 1.02 | 0.49 to 0.77 | |
 | 256^2, 8 coils | 1.05 to 1.23 | 0.78 to 0.96 | 0.69 to 0.92 |
+
+Echo trains after an inversion (`mr.InversionMultiEcho`: water, fat, R2* and the field,
+eight maps) on two threads: from the images 0.33 to 0.82 of the time by hand, to them 0.74
+to 1.17.  By hand the images at every echo are held, seven a voxel in BART's example, and
+the decays while they are small; here both are worked out from the maps.  A card's thread
+takes 40 to 94 registers.  (All other numbers here are from before these kernels.)
 
 One small image is up to 0.05 ms slower, which is little beside its transforms.
 
