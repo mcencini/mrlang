@@ -112,15 +112,18 @@ struct Ramp {
 /* Frequencies between two phases that are worked out afresh. */
 enum { TURNS_FRESH = 16 };
 
-/* W lines side by side, `S` entries from one frequency to the next. */
-template <unsigned W>
-void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
+/* W lines side by side, `S` entries from one frequency to the next.  Of two volumes,
+ * a and b, first what they have to do with each other at a frequency f, in the same
+ * trip: b += i f rate a, or sum += f Re (conj(b) (-i a)); the phases do not change it. */
+template <unsigned W, unsigned Way>
+void ramped_columns(cplx* a, cplx* b, size_t P, size_t S, const double* step, const double* rate, double* sum)
 {
 	alignas(64) double at_re[W], at_im[W], by_re[W], by_im[W];
-	alignas(64) float s_re[W], s_im[W], p_re[W], p_im[W];
+	alignas(64) float s_re[W], s_im[W], p_re[W], p_im[W], r[W], part[W];
 
 	for (unsigned w = 0; w < W; w++) {
 
+		r[w] = (TURNS_CHANGE == Way) ? (float)rate[w] : 0.f;
 		s_re[w] = (float)cos(step[w]);
 		s_im[w] = (float)sin(step[w]);
 		by_re[w] = cos(step[w] * TURNS_FRESH);
@@ -129,9 +132,7 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 		at_im[w] = 0.;
 	}
 
-	const auto times = [&](size_t f, float sign) {
-
-		float* __restrict v = (float*)(a + f * S);
+	const auto turned = [&](float* __restrict v, float sign) {
 
 		MRLANG_LANES
 		for (unsigned w = 0; w < W; w++) {
@@ -141,6 +142,37 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 			v[2 * w] = re * p_re[w] - im * pi;
 			v[2 * w + 1] = re * pi + im * p_re[w];
 		}
+	};
+
+	/* Entry e, which is frequency f, at the phases or their conjugates. */
+	const auto times = [&](size_t e, float f, float sign) {
+
+		float* __restrict x = (float*)(a + e * S);
+		float* __restrict y = (float*)((TURNS_ONE == Way) ? nullptr : b + e * S);
+
+		if constexpr (TURNS_CHANGE == Way) {
+
+			MRLANG_LANES
+			for (unsigned w = 0; w < W; w++) {
+
+				const float c = f * r[w], re = x[2 * w], im = x[2 * w + 1];
+
+				y[2 * w] -= c * im;
+				y[2 * w + 1] += c * re;
+			}
+		}
+
+		if constexpr (TURNS_GATHER == Way) {
+
+			MRLANG_LANES
+			for (unsigned w = 0; w < W; w++)
+				part[w] += f * (y[2 * w] * x[2 * w + 1] - y[2 * w + 1] * x[2 * w]);
+		}
+
+		turned(x, sign);
+
+		if constexpr (TURNS_ONE != Way)
+			turned(y, sign);
 	};
 
 	for (size_t from = 0; from <= P / 2; from += TURNS_FRESH) {
@@ -154,15 +186,16 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 			p_im[w] = (float)at_im[w];
 			at_im[w] = at_re[w] * by_im[w] + at_im[w] * by_re[w];
 			at_re[w] = re;
+			part[w] = 0.f;
 		}
 
 		for (size_t k = from; (k < from + TURNS_FRESH) && (k <= P / 2); k++) {
 
 			if (k < (P + 1) / 2)
-				times(k, 1.f);
+				times(k, (float)k, 1.f);
 
 			if (0 != k)
-				times(P - k, -1.f);
+				times(P - k, -(float)k, -1.f);
 
 			MRLANG_LANES
 			for (unsigned w = 0; w < W; w++) {
@@ -173,12 +206,17 @@ void ramped_columns(cplx* a, size_t P, size_t S, const double* step)
 				p_re[w] = re;
 			}
 		}
+
+		for (unsigned w = 0; (TURNS_GATHER == Way) && (w < W); w++)
+			sum[w] += (double)part[w];
 	}
 }
 
-/* One line whose frequencies are neighbours. */
-inline void ramped_row(cplx* a, size_t P, double step)
+/* The same for one line whose frequencies are neighbours; gives the sum. */
+template <unsigned Way>
+double ramped_row(cplx* a, cplx* b, size_t P, double step, double rate)
 {
+	double sum = 0.;
 	alignas(64) float b_re[TURNS_FRESH], b_im[TURNS_FRESH];
 	const double one_re = cos(step), one_im = sin(step);
 	double re = 1., im = 0.;
@@ -213,7 +251,20 @@ inline void ramped_row(cplx* a, size_t P, double step)
 
 			const float c = (float)re, s = (float)im;
 			const unsigned many = (end - from < TURNS_FRESH) ? (unsigned)(end - from) : TURNS_FRESH;
+			const float f0 = (float)from - (side ? (float)P : 0.f), r = (float)rate;
 			float* __restrict v = (float*)(a + from);
+			float* __restrict u = (float*)((TURNS_ONE == Way) ? nullptr : b + from);
+
+			if constexpr (TURNS_GATHER == Way) {
+
+				float part = 0.f;
+
+				_Pragma("omp simd reduction(+ : part)")
+				for (unsigned i = 0; i < many; i++)
+					part += (f0 + (float)(int)i) * (u[2 * i] * v[2 * i + 1] - u[2 * i + 1] * v[2 * i]);
+
+				sum += (double)part;
+			}
 
 			MRLANG_LANES
 			for (unsigned i = 0; i < many; i++) {
@@ -221,91 +272,21 @@ inline void ramped_row(cplx* a, size_t P, double step)
 				const float p = c * b_re[i] - s * b_im[i], q = c * b_im[i] + s * b_re[i];
 				const float x = v[2 * i], y = v[2 * i + 1];
 
+				if constexpr (TURNS_ONE != Way) {
+
+					const float d = (TURNS_CHANGE == Way) ? r * (f0 + (float)(int)i) : 0.f;
+					const float z = u[2 * i] - d * y, t = u[2 * i + 1] + d * x;
+
+					u[2 * i] = z * p - t * q;
+					u[2 * i + 1] = z * q + t * p;
+				}
+
 				v[2 * i] = x * p - y * q;
 				v[2 * i + 1] = x * q + y * p;
 			}
 
 			on(re, im, far_re, far_im);
 		}
-	}
-}
-
-/* What two volumes have to do with each other at the frequencies f of W lines,
- * `S` entries from one to the next: b += i f rate a, or sum += f Re (conj(b) (-i a)).
- * Both before the phases, which do not change the sum. */
-template <unsigned W, bool Gathers>
-void crossed_columns(const cplx* a, cplx* b, size_t P, size_t S, const double* rate, double* sum)
-{
-	alignas(64) float r[W];
-
-	for (unsigned w = 0; w < W; w++)
-		r[w] = Gathers ? 0.f : (float)rate[w];
-
-	for (size_t from = 0; from < P; from += TURNS_FRESH) {
-
-		alignas(64) float part[W] = {};
-
-		for (size_t k = from; (k < from + TURNS_FRESH) && (k < P); k++) {
-
-			const float f = (float)((k < (P + 1) / 2) ? (int64_t)k : (int64_t)k - (int64_t)P);
-			const float* __restrict x = (const float*)(a + k * S);
-			float* __restrict y = (float*)(b + k * S);
-
-			if (Gathers) {
-
-				MRLANG_LANES
-				for (unsigned w = 0; w < W; w++)
-					part[w] += f * (y[2 * w] * x[2 * w + 1] - y[2 * w + 1] * x[2 * w]);
-
-			} else {
-
-				MRLANG_LANES
-				for (unsigned w = 0; w < W; w++) {
-
-					const float c = f * r[w], re = x[2 * w], im = x[2 * w + 1];
-
-					y[2 * w] -= c * im;
-					y[2 * w + 1] += c * re;
-				}
-			}
-		}
-
-		for (unsigned w = 0; Gathers && (w < W); w++)
-			sum[w] += (double)part[w];
-	}
-}
-
-/* The same for one line whose frequencies are neighbours. */
-template <bool Gathers>
-double crossed_row(const cplx* a, cplx* b, size_t P, double rate)
-{
-	const float r = (float)rate;
-	double sum = 0.;
-
-	for (size_t from = 0; from < P; from += TURNS_FRESH) {
-
-		const unsigned many = (P - from < TURNS_FRESH) ? (unsigned)(P - from) : TURNS_FRESH;
-		const float* __restrict x = (const float*)(a + from);
-		float* __restrict y = (float*)(b + from);
-		alignas(64) float f[TURNS_FRESH];
-		float part = 0.f;
-
-		for (unsigned i = 0; i < many; i++)
-			f[i] = (float)((from + i < (P + 1) / 2) ? (int64_t)(from + i) : (int64_t)(from + i) - (int64_t)P);
-
-		for (unsigned i = 0; Gathers && (i < many); i++)
-			part += f[i] * (y[2 * i] * x[2 * i + 1] - y[2 * i + 1] * x[2 * i]);
-
-		MRLANG_LANES
-		for (unsigned i = 0; i < (Gathers ? 0 : many); i++) {
-
-			const float c = f[i] * r, re = x[2 * i], im = x[2 * i + 1];
-
-			y[2 * i] -= c * im;
-			y[2 * i + 1] += c * re;
-		}
-
-		sum += (double)part;
 	}
 
 	return sum;
@@ -332,16 +313,42 @@ void turns_in(const Op op, size_t g, size_t many, cplx* __restrict v)
 		v[i] = op.taken(g + i, v[i]);
 }
 
-/* `v` may be the first coil's place in the output, which is written last. */
+/* `v` may be the first coil's place in the output.  What all coils are given is worked
+ * out once for them, a few entries at a time. */
 template <bool Coils, class Op>
 void turns_out(const Op op, size_t g, size_t many, const cplx* v)
 {
-	for (size_t c = Coils ? op.coils : 1; 0 < c--;) {
+	enum { FEW = 256 };
+	cplx held[FEW];
+
+	for (size_t from = 0; from < many; from += FEW) {
+
+		const size_t few = (many - from < FEW) ? (many - from) : FEW, at = g + from;
 
 		MRLANG_APART
-		for (size_t i = 0; i < many; i++)
-			op.store(c, g + i, op.given(g + i, v[i]));
+		for (size_t i = 0; i < few; i++)
+			held[i] = op.given(at + i, v[from + i]);
+
+		for (size_t c = 0; c < (Coils ? op.coils : 1); c++) {
+
+			MRLANG_APART
+			for (size_t i = 0; i < few; i++)
+				op.store(c, at + i, held[i]);
+		}
 	}
+}
+
+/* Entries of a volume from one place to another, mostly a tile's width of them: said to
+ * the compiler, that is a few moves and no call (2 of 25 ms for a volume, against 5). */
+inline void turns_copy(cplx* to, const cplx* from, size_t many)
+{
+	if (to == from)
+		return;
+
+	if (MRLANG_TURNS_TILE == many)
+		memcpy((void*)to, from, sizeof(cplx) * MRLANG_TURNS_TILE);
+	else
+		memcpy((void*)to, from, sizeof(cplx) * many);
 }
 
 /* The legs over one volume, or over two.  Between trips a volume lies in the output
@@ -417,17 +424,17 @@ int turn_volumes(const Op* op, const Leg* legs, unsigned count)
 		const auto fetch = [&](unsigned v, size_t g, size_t many, cplx* to) {
 
 			if (!first)
-				memcpy((void*)to, work[v] + g, sizeof(cplx) * many);
+				turns_copy(to, work[v] + g, many);
 			else if (nullptr != op[v].src)
-				turns_in<In>(op[v], g, many, to);
+				(In || Op::Taken) ? turns_in<In>(op[v], g, many, to) : turns_copy(to, op[v].src + g, many);
 			else
 				memset((void*)to, 0, sizeof(cplx) * many);
 		};
 
 		const auto put = [&](unsigned v, size_t g, size_t many, const cplx* from) {
 
-			if (!last)
-				memcpy((void*)(work[v] + g), from, sizeof(cplx) * many);
+			if (!last || stays[v])
+				turns_copy(work[v] + g, from, many);
 			else if (there[v])
 				turns_out<Out>(op[v], g, many, from);
 		};
@@ -481,14 +488,11 @@ int turn_volumes(const Op* op, const Leg* legs, unsigned count)
 
 							const size_t lo = (r0 + r) % ny, hi = (r0 + r) / ny;
 
-							if constexpr (Changes)
-								(void)crossed_row<false>(x[0] + r * nx, x[1] + r * nx, nx, Ramp(kept[l].leg.rate(), op[0].n).step(lo, hi));
+							const double rate = Changes ? Ramp(kept[l].leg.rate(), op[0].n).step(lo, hi) : 0.;
+							const double sum = ramped_row<Way>(x[0] + r * nx, (1 < N) ? x[N - 1] + r * nx : nullptr, nx, kept[l].step(lo, hi), rate);
 
-							if constexpr (Gathers)
-								kept[l].gathered(&mine[3 * (l - from)], crossed_row<true>(x[0] + r * nx, x[1] + r * nx, nx, 0.), lo, hi);
-
-							for (unsigned v = 0; v < N; v++)
-								ramped_row(x[v] + r * nx, nx, kept[l].step(lo, hi));
+							if (Gathers)
+								kept[l].gathered(&mine[3 * (l - from)], sum, lo, hi);
 						}
 
 						for (unsigned v = 0; v < N; v++)
@@ -536,6 +540,7 @@ int turn_volumes(const Op* op, const Leg* legs, unsigned count)
 				for (size_t l = from; l < to; l++) {
 
 					const Ramp& ramp = kept[l];
+					const Ramp rate(Changes ? ramp.leg.rate() : ramp.leg, op[0].n);
 					const bool y = (1 == ramp.leg.axis);
 					const int64_t along[2][3] = { { (int64_t)nz, (int64_t)(ny * T), 0 }, { (int64_t)nz, (int64_t)ny, (int64_t)T } };
 					const int64_t apart[2][3] = { { (int64_t)(ny * T), 1, 0 }, { (int64_t)(ny * T), (int64_t)T, 1 } };
@@ -551,34 +556,18 @@ int turn_volumes(const Op* op, const Leg* legs, unsigned count)
 					for (size_t o = 0; o < (y ? nz : ny); o++) {
 
 						const size_t at = o * (y ? ny * T : T), S = y ? T : ny * T;
-						double step[MRLANG_TURNS_TILE];
+						double step[MRLANG_TURNS_TILE], by[MRLANG_TURNS_TILE], sum[MRLANG_TURNS_TILE] = {};
 
 						for (size_t w = 0; w < T; w++)
 							step[w] = ramp.step(x0 + w, o);
 
-						if constexpr (Changes) {
+						for (size_t w = 0; Changes && (w < T); w++)
+							by[w] = rate.step(x0 + w, o);
 
-							const Ramp rate(ramp.leg.rate(), op[0].n);
-							double by[MRLANG_TURNS_TILE];
+						ramped_columns<MRLANG_TURNS_TILE, Way>(room[0].data() + at, (1 < N) ? room[N - 1].data() + at : nullptr, ramp.P, S, step, by, sum);
 
-							for (size_t w = 0; w < T; w++)
-								by[w] = rate.step(x0 + w, o);
-
-							crossed_columns<MRLANG_TURNS_TILE, false>(room[0].data() + at, room[1].data() + at, ramp.P, S, by, nullptr);
-						}
-
-						if constexpr (Gathers) {
-
-							double sum[MRLANG_TURNS_TILE] = {};
-
-							crossed_columns<MRLANG_TURNS_TILE, true>(room[0].data() + at, room[1].data() + at, ramp.P, S, nullptr, sum);
-
-							for (size_t w = 0; w < wide; w++)
-								ramp.gathered(&mine[3 * (l - from)], sum[w], x0 + w, o);
-						}
-
-						for (unsigned v = 0; v < N; v++)
-							ramped_columns<MRLANG_TURNS_TILE>(room[v].data() + at, ramp.P, S, step);
+						for (size_t w = 0; Gathers && (w < wide); w++)
+							ramp.gathered(&mine[3 * (l - from)], sum[w], x0 + w, o);
 					}
 
 					transform(0, 1. / (double)ramp.P);
@@ -1027,7 +1016,12 @@ MRLANG_DEVICE void turned_block(const Volumes<Way, Op>& all, const Leg& leg, boo
 template <unsigned Way>
 size_t turns_shared(unsigned P, unsigned T, unsigned threads)
 {
-	const size_t lines = shared_of(P, T), sums = (TURNS_GATHER == Way) ? 3 * sizeof(double) * threads : 0;
+	const size_t lines = shared_of(P, T);
+
+	if (TURNS_GATHER != Way)
+		return lines;
+
+	const size_t sums = 3 * sizeof(double) * threads;
 
 	return (lines < sums) ? sums : lines;
 }

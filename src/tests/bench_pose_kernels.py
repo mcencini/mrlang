@@ -67,7 +67,7 @@ def case_of(name, shape, coils, device):
     E = mr.ShotSense(maps, voxel_size=VOXEL, **lines, **more)
     if "joint" in name:
         F = E.joint(turns, shifts)
-        x0 = F.join(x, turns, shifts)
+        x0 = F.join(x)
         J = F.linearize(x0)
         u = x0 + 0.1 * x0.roll(1)
         N = J.N
