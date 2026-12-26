@@ -98,12 +98,12 @@ template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *can, F)
 
 // A grid of blocks in two dimensions, with shared memory of a size.
 template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaStream_t s, F kernel) {
-  card_launch[0] = width, card_launch[1] = int(shared), card_launch[2] = int(blocks.x * blocks.y);
+  card_launch[0] = width, card_launch[1] = int(shared), card_launch[2] = int(blocks.x * blocks.y * blocks.z);
   ++card_launches;
   if (card_costs) card_time += card_costs(width, int(shared));
-  for (unsigned y = 0; y < blocks.y; ++y)
-    launch(dim3(blocks.x), width, 0, s, [&, y] {
-      blockIdx.y = y;
+  for (unsigned k = 0; k < blocks.y * blocks.z; ++k)
+    launch(dim3(blocks.x), width, 0, s, [&, k] {
+      blockIdx.y = k % blocks.y, blockIdx.z = k / blocks.y;
       kernel();
     });
 }
@@ -128,6 +128,9 @@ template <class Kernel, class... Args>
 cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaStream_t, Args... given) {
   std::vector<std::thread> at_once;
   ++card_together;
+#ifdef MRLANG_COUNTED
+  ++card_launches;
+#endif
   for (unsigned block = 0; block < blocks; ++block)
     at_once.emplace_back([=] {
       std::vector<char> own(room + 16);

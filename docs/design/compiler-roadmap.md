@@ -343,7 +343,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
 | lines to a tile where a launch has few blocks | `spread` in lines.cuh: at least 2.5 blocks a processor |
 | zero-filled length on a card | 2^k or 3 2^k within an eighth, else an odd factor |
-| compressing the function to where samples reach | follows `low_memory` |
+| compressing the function to where samples reach | frequency sets: follows `low_memory`; line kernels: `compress=True` only |
 
 One model can replace them. For each candidate schedule it counts what
 the measurements keep pointing at: passes over a volume and the bytes each

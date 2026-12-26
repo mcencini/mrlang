@@ -578,7 +578,7 @@ PyMethodDef functions[] = {
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
     python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "
-                                         "storage, real, has, fast, slots): "
+                                         "storage, real, has, fast, slots, kept): "
                                          "(way, seconds, bytes, splits, slots) of each"),
     python<gridded_on_card>("gridded_on_card", "gridded_on_card(machine, coils, rank, spatial, "
                                                "samples, tolerance, upsampling): (seconds, "

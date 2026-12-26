@@ -396,6 +396,11 @@ struct BlocksAtLaunchPass
         for (auto [i, given] : llvm::enumerate(launch.getKernelOperands()))
           if (Operation *made = given.getDefiningOp<arith::ConstantOp>())
             f.getArgument(i).replaceAllUsesWith(b.clone(*made)->getResult(0));
+        // As many registers as let one more block on a processor (LowerEchoes.cpp).
+        f.walk([&](gpu::BarrierOp op) {
+          if (Attribute most = op->getAttr("mri.registers"))
+            f->setAttr("nvvm.maxnreg", most);
+        });
         return WalkResult::advance();
       }
       auto block = placed<gpu::BlockIdOp>(f);

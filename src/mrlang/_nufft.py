@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import itertools
 import math
+import warnings
 import weakref
 from collections.abc import Sequence
 
@@ -40,6 +41,8 @@ from ._linop import (
     _Adjoint,
     _product,
     bare,
+    keep_runs,
+    run_places,
 )
 from ._runtime import nufft_library
 
@@ -336,6 +339,84 @@ def _into(dst: torch.Tensor, value: torch.Tensor) -> None:
     if value.device != dst.device and value.dtype != dst.dtype:
         value = value.to(dst.dtype)
     dst.copy_(value)
+
+
+#: With ``compress=True``: how far beyond the samples the function of A^H A on the
+#: zero-filled grid is kept, in cells of the image's grid.  Radial and spiral samples,
+#: 32^3 and 64^3, one and four coefficients, 15 steps of conjugate gradients against
+#: those with the whole function: 5e-4 to 2e-3 off with samples weighted for their
+#: density, 2e-5 without weights (6e-3 for a spiral with few samples); with 2 cells up
+#: to 1e-2, with one 6e-2.  Four are 57 % of the function at 256^3, two 55 %.
+REACH = 4.0
+
+
+class _Cut:
+    """What ``compress=True`` keeps of the function on the zero-filled grid
+    ``long``, a run of every line for each of its units (``every``: their parities along
+    the first axes).  False where the function is kept whole."""
+
+    def __init__(self, op: NUFFT, long, every=((),)) -> None:
+        splits = len(every[0])
+        self.part, self.tables = op._kept_of_lines(long), {}
+        if not self or splits == len(op.spatial):  # no axis is zero-filled
+            self.part = 1.0
+            return
+        first, length = op._reached_lines(tuple(long))
+        for bits in every:
+            own = first, length
+            for axis, bit in enumerate(bits):
+                own = tuple(
+                    t[(slice(None),) * axis + (slice(bit, None, 2),)] for t in own
+                )
+            self.tables[bits] = run_places(*own)
+        self.size = max(int(self._kept(t)) for t in self.tables.values())
+        ball = math.pi / 6 * math.prod(1 + 2 * REACH / n for n in op.spatial)
+        if self.part < 0.8 * ball:
+            warnings.warn(
+                f"compress=True keeps {100 * self.part:.0f} % of the function; "
+                f"samples in all directions would need {100 * ball:.0f} %. Where they "
+                "leave part of k-space empty, A^H A is no longer positive without what "
+                "is left out, and a solve without a prior or lam can diverge",
+                stacklevel=2,
+            )
+        self.all = self.left = 0.0
+
+    def __bool__(self) -> bool:
+        return self.part < 1.0
+
+    @staticmethod
+    def _kept(table: torch.Tensor) -> torch.Tensor:
+        return table[..., 1].bitwise_right_shift(16).sum()
+
+    def shape(self) -> tuple[int, ...]:
+        return (self.size,) if self else ()
+
+    def table(self, bits=()) -> dict:
+        return dict(places=self.tables[tuple(bits)], runs=True) if self else {}
+
+    def __call__(self, whole: torch.Tensor, entry: int, bits=()) -> torch.Tensor:
+        """An entry of the packed matrix, what is kept of it."""
+        kept = keep_runs(whole, self.tables[tuple(bits)])
+        # The lower triangle is not there: entry e is (i, j), i + j (j + 1) / 2.
+        j = (math.isqrt(8 * entry + 1) - 1) // 2
+        twice = 1 if entry == j + j * (j + 1) // 2 else 2
+        energy = [
+            twice * sum(float(p.abs().float().square().sum()) for p in t.split(1 << 24))
+            for t in (whole.reshape(-1), kept)
+        ]
+        self.all += energy[0]
+        self.left += max(energy[0] - energy[1], 0.0)
+        return kept
+
+    def why(self) -> str:
+        if not self:
+            return ""
+        return (
+            f"; {100 * self.part:.0f} % of the function is kept, of each line what the "
+            f"samples reach and {REACH:g} cells more: what is left out has "
+            f"{100 * math.sqrt(self.left / self.all):.2g} % of its norm, the most "
+            "A^H A is off by, on noise"
+        )
 
 
 class _LaterPoints:
@@ -883,6 +964,12 @@ class NUFFT(LinearOperator):
         #: 1e-8 on one that does not.  So it follows ``low_memory`` unless
         #: given, where bartorch has it on throughout.
         self.compress = bool(low_memory) if compress is None else bool(compress)
+        #: The same for the function on the zero-filled grid, a run of every line
+        #: (``_reached_lines``): only where it is asked for by name.
+        #: Not for a solve that nothing regularizes with samples that miss part of
+        #: k-space: without what is left out A^H A has negative eigenvalues there, and
+        #: conjugate gradients can diverge (32^3, a half sphere: the image was lost).
+        self._by_lines = bool(compress)
         ndim = traj.shape[-1]
         if ndim not in (1, 2, 3) or len(image_shape) < ndim:
             raise ValueError(
@@ -1101,6 +1188,7 @@ class NUFFT(LinearOperator):
             *_psf_settings(self),
             self.storage,
             self.compress,
+            self._by_lines,
             self._stream_sets,
             self._splits,
             self._part,
@@ -1623,7 +1711,67 @@ class NUFFT(LinearOperator):
             has=tuple(has),
             fast=fast,
             slots=(2, 1) if SLOTS is None else (SLOTS,),
+            kept=self._kept_of_lines(long),
         )
+
+    def _reached_lines(self, long) -> tuple[torch.Tensor, torch.Tensor]:
+        """What the samples reach of every line along the last axis of the grid
+        ``long``, in the transform's order: the first entry, and how many.
+
+        bartorch's ``spread_mask`` (src/csrc/substitute/nufft_finufft.c) with
+        the samples' first and last place on a line in place of a mask, which
+        would be as large as an entry of the function.  Its footprint, the
+        gridding kernel's width, is a cell or two around a sample; here it is
+        ``REACH`` cells of the image's grid, because the function of samples
+        weighted for their density falls off slowly where the weights are
+        largest."""
+        n, k = self.spatial, self.traj.detach().reshape(-1, 3)
+        per_cell = [p / m for p, m in zip(long, n, strict=True)]
+        far = float("inf")
+        lo = torch.full((long[0] * long[1],), far, device=k.device)
+        hi = torch.full_like(lo, -far)
+        for part in k.split(1 << 22):
+            z, y, x = (part[:, 2 - a] * per_cell[a] for a in range(3))
+            line = (z.round().long() % long[0]) * long[1] + y.round().long() % long[1]
+            lo.scatter_reduce_(0, line, x.to(lo.dtype), "amin")
+            hi.scatter_reduce_(0, line, x.to(lo.dtype), "amax")
+        lo, hi = (t.reshape(long[:2]) for t in (lo, hi))
+        # A ball around every sample.
+        rz, ry, rx = (REACH * c for c in per_cell)
+        first, last = lo.clone(), hi.clone()
+        for dz in range(-int(rz), int(rz) + 1):
+            for dy in range(-int(ry), int(ry) + 1):
+                left = 1 - (dz / rz) ** 2 - (dy / ry) ** 2
+                if left < 0:
+                    continue
+                by = rx * math.sqrt(left) + 0.5
+                first = torch.minimum(first, torch.roll(lo, (dz, dy), (0, 1)) - by)
+                last = torch.maximum(last, torch.roll(hi, (dz, dy), (0, 1)) + by)
+        some = first <= last
+        first = torch.where(some, first, 0.0).ceil().long()
+        last = torch.where(some, last, -1.0).floor().long()
+        return first % long[2], (last - first + 1).clamp(0, long[2])
+
+    def _kept_of_lines(self, long) -> float:
+        """The part of the function on the grid ``long`` that ``compress=True``
+        keeps; 1 where it is kept whole."""
+        long = tuple(long)
+        # Kernels are there for a real matrix in bfloat16.  Without a basis the
+        # function is a tenth of that with four coefficients.
+        if (
+            not self._by_lines
+            or self.basis is None
+            or not _basis_is_real(self.basis)
+            or len(self.spatial) != 3
+            or any(self._whole_axes())
+            or self._narrow(math.prod(long) // 4) is not torch.bfloat16  # a unit's
+        ):
+            return 1.0
+        if self.__dict__.get("_lines_kept", (None,))[0] != long:
+            length = self._reached_lines(long)[1]
+            part = float(length.sum()) / math.prod(long)
+            self._lines_kept = (long, part if part < 0.9 else 1.0)
+        return self._lines_kept[1]
 
     def _zero_filled(self, psf_points, energy, big, whole) -> LinearOperator:
         """The normal as one convolution: the image zero-filled along each
@@ -1692,26 +1840,39 @@ class NUFFT(LinearOperator):
         # Made in the type it is kept in, a set at a time into its places
         # (bartorch ``to_bf16``): a whole function in float32 beside its bfloat16
         # copy was the peak of the setup (A40, 192^3, rank 4: 5202 MiB).
+        cut = _Cut(self, long)
+        dtype = kept or (torch.float32 if real else torch.complex64)
         T = torch.empty(
-            (count * (count + 1) // 2, *long),
-            dtype=kept or (torch.float32 if real else torch.complex64),
+            (count * (count + 1) // 2, *(cut.shape() or long)),
+            dtype=dtype,
             device=device,
         )
         for w, entries in _entries(B, energy):
+            made = T
+            if cut:  # an entry or two whole, and what is kept of them
+                made = {
+                    e: torch.empty(long, dtype=dtype, device=device) for e, _ in entries
+                }
             for bits in itertools.product((0, 1), repeat=folds if one_set else 0):
                 places = tuple(slice(bit, None, 2) for bit in bits)
                 t = one_set(w, bits) * 2 ** folds if one_set else function(w)
                 for e, read in entries:
-                    T[e][places] = read(t)
+                    made[e][places] = read(t)
                 del t
+            if cut:
+                for e, whole_one in made.items():
+                    T[e] = cut(whole_one, e)
+            del made
         if B is None:
             middle = Diagonal(T[0], full, storage=kept)
         else:
-            middle = Mix(T, full, axis=lead - 1, storage=kept, packed=True)
+            middle = Mix(
+                T, full, axis=lead - 1, storage=kept, packed=True, **cut.table()
+            )
         middle._why = (
             f"one convolution on the grid zero-filled to {long}: the passes "
             "along all axes but one are shared"
-        )
+        ) + cut.why()
         if any(whole):
             on = ", ".join(
                 n for n, w in zip("zyx"[3 - ndim :], whole, strict=True) if w
@@ -1797,8 +1958,9 @@ class NUFFT(LinearOperator):
             count = ()
         else:
             count = (self.basis.shape[0] * (self.basis.shape[0] + 1) // 2,)
+        cut = _Cut(self, long, every)
         host = torch.empty(
-            (len(every), *count, *size),
+            (len(every), *count, *(cut.shape() or size)),
             dtype=kept or (torch.float32 if real else torch.complex64),
             # A device's own unit stays on it: nothing takes turns.
             device=None if self._part is None else device,
@@ -1822,7 +1984,11 @@ class NUFFT(LinearOperator):
                         index = torch.arange(bit, part.shape[axis], 2, device=device)
                         part = part.index_select(axis, index)
                 for e, read in entries:
-                    _into(host[u, e] if count else host[u], read(part))
+                    if cut:
+                        own = cut(read(part), e, bits)
+                        _into(host[u, e, : own.numel()], own)
+                    else:
+                        _into(host[u, e] if count else host[u], read(part))
                 del part
             del t
         parity = [a < splits for a in range(ndim)]
@@ -1832,13 +1998,20 @@ class NUFFT(LinearOperator):
             if self.basis is None:
                 K = Diagonal(w, full, storage=kept)
             else:
-                K = Mix(w, full, axis=lead - 1, storage=kept, packed=True)
+                K = Mix(
+                    w,
+                    full,
+                    axis=lead - 1,
+                    storage=kept,
+                    packed=True,
+                    **cut.table(bits),
+                )
             if self._part is not None:
                 K._why = (
                     f"one of {2**splits} parts of the grid zero-filled to {long}, by "
                     f"parity along the first {splits} axes; the others are on "
                     "other devices"
-                )
+                ) + cut.why()
             return phased(bits, K)
 
         if self._part is not None:
@@ -1846,11 +2019,11 @@ class NUFFT(LinearOperator):
         makers = [lambda w, bits=bits: unit(w, bits) for bits in every]
         walk = _SetWalk(self.ishape, host, makers, device)
         # Each unit has a kernel that loads through a model's Jacobian.
-        walk.state["matrix"] = self.basis is not None and ndim == 3
+        walk.state["matrix"] = self.basis is not None and ndim == 3 and not cut
         walk.state["why"] = (
             f"{len(every)} units of the grid zero-filled to {long}: the first "
             f"{splits} axes by parity at the image's length, the others shared"
-        )
+        ) + cut.why()
         return walk
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:

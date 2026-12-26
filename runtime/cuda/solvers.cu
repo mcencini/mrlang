@@ -20,6 +20,7 @@
 #include "../layers.h"
 #include "../smooth.h"
 #include "../varpro.h"
+#include "lines/turned.cuh"
 
 using namespace mrlang_solvers;
 
@@ -328,6 +329,7 @@ struct Cuda : Passes<Cuda> {
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
+  void *queue() const { return stream; }
   template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
     return false;
   }
@@ -446,6 +448,8 @@ struct Cuda : Passes<Cuda> {
   /// out = in, arrays of one shape and strides of their own.
   void carry(const cx *in, const int64_t *from, void *out, const int64_t *into,
              const int64_t *shape) {
+    if (mrlang_turned::turned(in, from, static_cast<cx *>(out), into, shape, stream))
+      return;
     const int64_t none[4] = {};
     roll(in, from, out, into, 4, shape, none, 1);
   }
@@ -513,6 +517,21 @@ EXPORT int64_t mrlang_cuda_fista(Fista *f, void *scalars, void *stream) {
 EXPORT int64_t mrlang_cuda_admm(Admm *f, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(admm(v, *f));
+}
+
+// out = in for arrays of four axes, with entries of so many bytes, where the fastest axis
+// of the one is not that of the other.  0: done; 1: not for this.
+EXPORT int mrlang_cuda_turned(const void *in, const int64_t *from, void *out, const int64_t *into,
+                              const int64_t *shape, int bytes, void *stream) {
+  const auto s = static_cast<cudaStream_t>(stream);
+  const bool done =
+      bytes == int(sizeof(cx))
+          ? mrlang_turned::turned(static_cast<const cx *>(in), from, static_cast<cx *>(out), into,
+                                  shape, s)
+      : bytes == 4 ? mrlang_turned::turned(static_cast<const uint32_t *>(in), from, static_cast<uint32_t *>(out),
+                            into, shape, s)
+                   : false;
+  return done ? checked(0) : 1;
 }
 
 EXPORT int64_t mrlang_cuda_each(Each *f, void *scalars, void *stream) {
@@ -637,6 +656,3 @@ EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol,
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }
-
-/// Whether they know PROX_AVERAGE.
-EXPORT int mrlang_cuda_averages(void) { return 1; }

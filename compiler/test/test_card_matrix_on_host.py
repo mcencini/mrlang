@@ -85,6 +85,12 @@ def on_host(code, i):
     code = re.sub(r"@mrlang_k_\w+_kernel\b", f"@{kernel}", code)
     code = re.sub(r"^!nvvm.*$|^target .*$", "", code, flags=re.M)
     code = re.sub(r" ?addrspace\(3\)", "", code)
+    # Shared memory of a size that the launch says.
+    code = re.sub(
+        r"@(__dynamic_shmem__\w*) = .*\[0 x i8\]( undef)?",
+        r"@\1 = internal global [1048576 x i8] zeroinitializer",
+        code,
+    )
     code = re.sub(r"^attributes #\d+ = .*$", "", code, flags=re.M)
     code = re.sub(r"(\)|\]) #\d+", r"\1", code)
     places = [
@@ -121,7 +127,7 @@ def compiled(A, how, folder):
     clang, dis = tool("clang++"), tool("llvm-dis")
     cuda = [
         [
-            f"{p} {how}" if p.startswith("--mri-lower-matrix") else p
+            f"{p} {how}" if p.startswith("--mri-lower-matrix") and how else p
             for p in _compile._CUDA[0]
         ],
         [
@@ -187,9 +193,7 @@ def descriptor(x):
 
 WAYS = {
     "tiles": "tiles=1",
-    "deep": "tiles=1 deep=8",
-    "broad": "tiles=1 broad=32",
-    "deep and broad": "tiles=1 deep=8 broad=32",
+    "deep": "tiles=1 deep=1",
     "strips": "tiles=0",
 }
 
@@ -223,3 +227,100 @@ def test_every_way_gives_the_product(way, weights, adjoint, tmp_path):
     launches = (ctypes.c_int * 8).in_dll(lib, "launches")
     # Strips have the matrix turned first, where it does not lie that way.
     assert sum(launches) == (2 if way == "strips" and not adjoint else 1)
+
+
+@pytest.mark.parametrize("coils, most", [(6, 1), (3, 1), (6, 7)])
+def test_an_echo_train_by_its_phases(coils, most, tmp_path):
+    """``A^H A`` with a field map in one launch, or one for some of the coils."""
+    from mrlang._line_times import echoes_normal
+
+    g = torch.Generator().manual_seed(1)
+    nz, ny, nx, folds, size = 4, 38, 11, 2, 8
+    maps = torch.randn(coils, nz, ny, nx, dtype=torch.complex64, generator=g)
+    field = 200 * torch.rand(nz, ny, nx, generator=g) - 100
+    x = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
+    # Three shots of 11 lines, and more of them for a table that fills a block.
+    first = torch.arange(3).repeat(most)
+    time, ky, kz = 1e-3 * first.double(), 2.0 * first, first % 2
+    step, up, over = 4e-4, 3, 1
+    k = torch.arange(16)
+    lines = first[:, None], k[None]
+    turns = [
+        (time[:, None] + step * k),
+        ky[:, None] - ny // 2 + up * lines[1],
+        kz[:, None] + over * lines[1],
+    ]
+    weights = torch.rand(len(first), 16, generator=g) * (k < 11)
+    middle = [v.unflatten(1, (2, size)).double().mean(-1).flatten() for v in turns]
+    runs = torch.stack([middle[0], 2 * middle[1], 2 * middle[2]], -1).float()
+    steps = torch.tensor([step / 2, up, over])
+    w = weights.unflatten(1, (2, size)).flatten(0, 1)
+    N = echoes_normal(maps, field, runs, w, steps, folds)
+
+    z, y = torch.arange(nz) - nz // 2, torch.arange(ny) - ny // 2
+    t, a, b = (v.flatten().double() for v in turns)
+    angle = field.double()[..., None] * t - (y[:, None] * a / ny)[:, None]
+    angle = angle - (z[:, None] * b / nz)[:, None, None]
+    E = torch.polar(torch.ones_like(angle), 2 * torch.pi * angle) * weights.flatten()
+    s = torch.einsum("zyxl,czyx,zyx->czlx", E, maps.to(E), x.to(E))
+    s = s.unflatten(1, (folds, -1)).sum(1, keepdim=True).expand(-1, folds, -1, -1, -1)
+    want = torch.einsum(
+        "zyxl,czyx,czlx->zyx", E.conj(), maps.to(E).conj(), s.flatten(1, 2)
+    )
+    lib, name = compiled(N, "", tmp_path)
+    got = torch.full_like(x, float("nan"))
+    call = getattr(lib, name)
+    call.restype = None
+    given = (v for t in (x, maps, field, runs, w, steps) for v in descriptor(t))
+    call(*given, *[ctypes.c_int64(folds)] * 2, *descriptor(got))
+    off = (got - want).abs().max() / want.abs().max()
+    assert float(off) < 2e-5
+    launches = (ctypes.c_int * 8).in_dll(lib, "launches")
+    assert sum(launches) == (2 if most > 1 else 1)
+
+
+@pytest.mark.parametrize("kind", ["shots", "every partition", "together", "one"])
+def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
+    """``FieldCorrected`` finds the trains, and their kernel is `A^H A`."""
+    import mrlang as mr
+    from mrlang import _line_times
+
+    g = torch.Generator().manual_seed(2)
+    coils, nz, ny, nx = 5, 6, 60, 9
+    y, z = torch.arange(ny), torch.arange(nz)[:, None]
+    mask = (y % 2 == 0) & (y >= 14)
+    maps = torch.randn(coils, nz, ny, nx, dtype=torch.complex64, generator=g)
+    times = 4e-4 * (y // 2).double()
+    if kind == "shots":  # three, each with a start of its own, on a shifted lattice
+        mask = mask & ((z - y // 2) % 3 == 0)
+        times = 7e-4 * (y // 6) + 1e-4 * (y // 2 % 3)
+    field = 150 * torch.rand(nz, ny, nx, generator=g) - 50
+    x = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
+    if kind == "together":
+        turns = (z - nz // 2) * (y // 2 % 3) / 3 + 0.2 * y.double()
+        phase = torch.polar(torch.ones_like(turns), -2 * torch.pi * turns)[..., None]
+        E = mr.Sense(
+            maps.transpose(0, 1),
+            sets=True,
+            mask=mask[:, None].float(),
+            slice_phase=phase.to(torch.complex64),
+        )
+    elif kind == "one":
+        maps, field, x = maps[:, 0], field[0], x[0]
+        E = mr.Sense(maps, mask=mask[:, None].float())
+    else:
+        E = mr.Sense(maps, mask=mask.expand(nz, ny)[:, :, None].float())
+    A = mr.FieldCorrected(E, field, times[:, None].float())
+    monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
+    N = A.own._as_train()
+    want = A.N(x)
+    assert N is not None
+    lib, name = compiled(N, "", tmp_path)
+    x = x.view(N.ishape)
+    got = torch.full_like(x, float("nan"))
+    E = N._factors()[2]
+    arrays = (v for t in (x, A.own.maps, *E.given) for v in descriptor(t))
+    call = getattr(lib, name)
+    call.restype = None
+    call(*arrays, *[ctypes.c_int64(E.folds)] * 2, *descriptor(got))
+    assert float((got.view_as(want) - want).norm() / want.norm()) < 3e-6

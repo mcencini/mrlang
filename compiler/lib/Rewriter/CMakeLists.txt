@@ -12,7 +12,7 @@ set(LLVM_TARGET_DEFINITIONS
 set(_out mrlang/Dialect/MRI)
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${_out})
 # In quotes of its own: the command goes through a shell, or cmd.exe.
-set(_only "\"--op-exclude-regex=mri.(epg|fft_kernel|dwt_kernel)\"")
+set(_only "\"--op-exclude-regex=mri.(epg|decays|series|accumulate|fft_kernel|dwt_kernel|echoes_kernel)\"")
 mlir_tablegen(${_out}/MRIOps.h.inc -gen-op-decls ${_only})
 mlir_tablegen(${_out}/MRIOps.cpp.inc -gen-op-defs ${_only})
 mlir_tablegen(${_out}/MRIOpsTypes.h.inc -gen-typedef-decls

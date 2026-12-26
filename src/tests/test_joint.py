@@ -852,3 +852,10 @@ def test_few_samples_seen_by_known_coils(device, monkeypatch):
     # image may be, in steps of its own.
     whole = mr.cg(lambda v: exact.H(exact(v)), x, iters=4, lam=0.1)
     assert rel(solved, whole) < 1e-3
+
+
+def test_a_last_step_of_fista_is_for_slices():
+    """In volumes it costs products and ends further from the truth."""
+    assert mr.Voxelwise().ending((64, 64)) == 40
+    assert mr.Voxelwise().ending((64, 64, 64)) == 0
+    assert mr.Voxelwise(last=7).ending((64, 64, 64)) == 7

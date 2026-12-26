@@ -138,5 +138,5 @@ def test_a_matrix_along_the_last_axis_stays_in_registers(tmp_path):
         code = _compile._ir(text, True, "cuda", tmp_path).read_text()
     finally:
         patch.undo()
-    # By tiles; and by strips, for which the matrix is turned first.
-    assert code.count(".visible .entry") == 3 and "__local_depot" not in code
+    # By tiles of two sizes; and by strips, for which the matrix is turned first.
+    assert code.count(".visible .entry") == 4 and "__local_depot" not in code

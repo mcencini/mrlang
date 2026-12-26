@@ -70,6 +70,8 @@ def encoding():
         how = {"traj": traj.to(device), "basis": basis.to(device)}
         if weights is not None:
             how["weights"] = weights.to(device)
+        if given.get("compress") == "1":
+            how["compress"] = True
     else:
         g = torch.Generator().manual_seed(0)
         axes = [torch.linspace(-1, 1, m) for m in SHAPE]

@@ -1,9 +1,10 @@
 """The blocks of the line kernels, found on the card while they work
-(``_choices.blocks``, runtime/cuda/lines/climb.h and support.cu): the card's own
+(``_choices.hear``, runtime/cuda/lines/climb.h and support.cu): the card's own
 code, a thread for a thread, on the CPU."""
 
 import ctypes
 import json
+import subprocess
 import types
 
 import card_on_host
@@ -89,11 +90,13 @@ def drive(card, kind, rows, length, x, w, forward=True):
     return v
 
 
-def news(card):
+def news(card, heard=None):
     launch, found = ctypes.c_ulonglong(), []
     what, us = (ctypes.c_int * 8)(), (ctypes.c_double * 2)()
     while said := card.mrlang_lines_news(ctypes.byref(launch), what, us):
         found.append((said, launch.value, *what))
+        if heard is not None:
+            heard(card, CARD, said, launch.value, what[:], us[:])
     return found
 
 
@@ -170,11 +173,11 @@ def solve(card):
         card.card_takes(kept)
         x, w = torch.randn(rows * 32, dtype=torch.complex64), torch.ones(rows * 32)
         first = drive(card, STRIDED, rows, 32, x, w)
-        _choices.blocks(card, CARD)
+        news(card, _choices.hear)
         for n in range(times):
             card.card_is_behind(int(n < behind))
             assert torch.equal(drive(card, STRIDED, rows, 32, x, w), first)
-            _choices.blocks(card, CARD)
+            news(card, _choices.hear)
         card.card_takes(COSTS())
         return made
 
@@ -275,27 +278,202 @@ def test_nothing_is_tried_without_wisdom_or_by_hand(card, solve, monkeypatch):
     assert news(card) == []
 
 
-@pytest.mark.parametrize("takes", ["first", "second"])
-def test_the_library_that_ran_is_the_one_heard(takes, monkeypatch):
-    """Not the last of all the libraries that are told to forget an event."""
+# --- how a kernel is started (runtime/common/lines.h) ------------------------------
 
-    class Library:
-        def __init__(self, code):
-            self.form = lambda *_: code
+STARTED = """
+#include <cstdint>
+#include <vector>
+static std::vector<int64_t> log_;
+static int answers[2], news_left;
+#define SHARED extern "C" __attribute__((visibility("default")))
+SHARED void set(int first, int again, int news) {
+  answers[0] = first; answers[1] = again; news_left = news; log_.clear();
+}
+SHARED int64_t seen(int i) { return i < (int)log_.size() ? log_[i] : -1; }
+SHARED int form(int64_t *x, int64_t a, int64_t b) {
+  log_.push_back(1); log_.push_back(a + b);
+  const int now = answers[0];
+  answers[0] = answers[1];
+  if (now == 0) *x = a * b;
+  return now;
+}
+SHARED void mrlang_lines_stream(void *s) {
+  log_.push_back(2); log_.push_back((int64_t)s);
+}
+SHARED void mrlang_lines_ends(void *) { log_.push_back(3); }
+SHARED void mrlang_lines_forget() { log_.push_back(4); }
+SHARED int mrlang_lines_tune(int, int) { return 0; }
+SHARED int mrlang_lines_news(unsigned long long *launch, int *what, double *us) {
+  if (!news_left) return 0;
+  *launch = (1ull << 63) + news_left--;
+  what[0] = 5; us[1] = 2.5;
+  return 1;
+}
+"""
 
-        def __getattr__(self, name):
-            return lambda *_: 0
 
-    first, second = Library(0 if takes == "first" else 1), Library(0)
-    callbacks = Library(0)
+@pytest.fixture(scope="module")
+def three(tmp_path_factory):
+    """Three libraries with a kernel that answers what it is told to."""
+    out = tmp_path_factory.mktemp("started")
+    (out / "started.cpp").write_text(STARTED)
+    libs = []
+    for i in range(3):
+        to = out / f"started{i}.so"
+        flags = ["-shared", "-fPIC", "-fvisibility=hidden", "-o", str(to)]
+        built = [card_on_host.COMPILER, str(out / "started.cpp"), *flags]
+        subprocess.run(built, check=True)
+        libs.append(ctypes.CDLL(str(to)))
+        libs[-1].seen.restype = ctypes.c_int64
+    return libs
+
+
+@pytest.fixture
+def started(three, monkeypatch):
+    """``run(answers)`` starts the kernel that is in the first two, ``plain`` standing
+    in: what came of it, by whom, and what each library was asked."""
+    if _runtime.solver_library("cpu") is None:
+        pytest.skip("the solvers are not built")
     monkeypatch.setattr(_runtime, "symbol", lambda *_: "form")
-    monkeypatch.setattr(_runtime, "line_libraries", lambda: [first, second, callbacks])
+    monkeypatch.setattr(_runtime, "line_libraries", lambda: three)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: Stream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    asked = []
-    monkeypatch.setattr(_choices, "blocks", lambda lib, _: asked.append(lib))
-    _runtime._line_kernel("", None, [first, second])()
-    assert asked == [first if takes == "first" else second]
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    gave, told = [], []
+    monkeypatch.setattr(_runtime, "release_scratch", lambda: gave.append(1))
+    monkeypatch.setattr(_choices, "hear", lambda *a: told.append(a))
+
+    @ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+    def plain(x, a, b):
+        ctypes.c_int64.from_address(x).value = -a * b
+
+    def run(first, second=(0, 0), news=0, stand_in=plain, **how):
+        three[0].set(*first, news)
+        three[1].set(*second, news)
+        three[2].set(0, 0, news)
+        gave.clear(), told.clear()
+        fn, x = _runtime._line_kernel("", stand_in, three[:2]), ctypes.c_int64(0)
+        before = dict(_runtime.LINE_CALLS)
+        given = ctypes.c_void_p(ctypes.addressof(x)), ctypes.c_int64(6), 7
+        took = fn(*given, **how)
+        ran = {k: n - before[k] for k, n in _runtime.LINE_CALLS.items()}
+        logs = [[n for i in range(20) if (n := lib.seen(i)) >= 0] for lib in three]
+        return took, x.value, ran, logs, len(gave), list(told)
+
+    run.plain = plain
+    return run
+
+
+STREAM = [2, 0]
+KERNEL = [1, 13]
+
+
+@pytest.mark.parametrize("refused", [1, 4])
+def test_the_kernels_are_tried_in_order(refused, started):
+    ask, forget = STREAM + KERNEL, [4]
+    fused, plain = {"fused": 1, "plain": 0}, {"fused": 0, "plain": 1}
+    assert started((0, 0))[:4] == (True, 42, fused, [ask + forget, forget, forget])
+    both = [ask + forget, ask + forget, forget]
+    assert started((refused, 0))[:4] == (True, 42, fused, both)
+    assert started((refused, 0), (refused, 0))[:4] == (True, -42, plain, both)
+    # Asked for this kernel or none (a sum into what the output holds).
+    none = {"fused": 0, "plain": 0}
+    got = started((refused, 0), (refused, 0), instead=False)
+    assert got[:4] == (False, 0, none, both)
+
+
+def test_a_kernel_without_room_runs_again(started):
+    took, x, _, logs, gave, _ = started((2, 0))
+    assert took and x == 42 and gave == 1
+    assert logs[0] == 2 * (STREAM + KERNEL) + [4]
+    with pytest.raises(RuntimeError, match="code 2"):
+        started((2, 2))
+    with pytest.raises(RuntimeError, match="code 3"):
+        started((3, 0))
+    with pytest.raises(RuntimeError, match="code 1"):
+        started((1, 0), (1, 0), stand_in=None)
+
+
+def test_what_a_kernel_is_asked_besides_goes_to_each_that_is_tried(started):
+    from mrlang import _native
+
+    ends = _native.Ends(parts=1)
+    with _runtime.lines_ends(ends):
+        logs = started((2, 1))[3]
+    asked = STREAM + [3] + KERNEL
+    assert logs == [2 * asked + [4], asked + [4], [4]]
+
+
+def test_the_library_that_ran_is_the_one_heard(three, started):
+    """Not the last of all the libraries that are told to forget an event."""
+    for first, lib in ((0, three[0]), (1, three[1])):
+        told = started((first, 0), news=2)[5]
+        assert [t[0] for t in told] == [lib, lib]
+        assert [t[3] for t in told] == [(1 << 63) + 2, (1 << 63) + 1]
+        assert told[0][2] == 1 and told[0][4][0] == 5 and told[0][5][1] == 2.5
+    assert started((1, 0), (1, 0), news=2)[5] == []
+
+
+def test_one_line_kernel_stands_in_for_another(three, started):
+    """The transform inside cuFFT, then the generated ones, then the plain kernel."""
+    set_ = three[2].set
+    behind = _runtime._line_kernel("", started.plain, three[2:])
+    three[2].set = lambda *_: None
+    try:
+        set_(1, 1, 0)
+        took, x, ran, logs, *_ = started((1, 0), (1, 0), stand_in=behind)
+        assert took and x == -42 and ran == {"fused": 0, "plain": 2}
+        set_(0, 0, 0)
+        took, x, ran, logs, *_ = started((1, 0), (1, 0), stand_in=behind)
+        assert took and x == 42 and ran == {"fused": 1, "plain": 1}
+        assert logs[2] == [4] + STREAM + KERNEL + [4]
+    finally:
+        three[2].set = set_
+
+
+def test_a_solvers_loop_starts_them_itself(three, monkeypatch):
+    """Without Python, with the same iterates, whoever stands in."""
+    import mrlang as mr
+    from mrlang import _apply, _native
+
+    if _runtime.solver_library("cpu") is None:
+        pytest.skip("the solvers are not built")
+    monkeypatch.setattr(_runtime, "line_libraries", lambda: three)
+    g = torch.Generator().manual_seed(3)
+    maps = torch.randn(3, 12, 10, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(12, 10, generator=g) < 0.5).float()
+
+    def normal():
+        return mr.Sense(maps.clone(), mask=mask.clone()).N
+
+    b = torch.randn(12, 10, dtype=torch.complex64, generator=g)
+    want = mr.cg(normal(), b, lam=0.1, iters=6, tol=0.0)
+    kernel, taken, seen = _apply.kernel, [], []
+
+    def as_on_a_card(text, *args, **how):
+        fn = kernel(text, *args, **how)
+        plain = getattr(fn, "plain", None) or fn
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_runtime, "symbol", lambda *_: "form")
+            taken.append(_runtime._line_kernel(text, plain, three[:2]))
+        return taken[-1]
+
+    class Seen(_native.Program):
+        def struct(self):
+            seen.append([s.kind for s in self.steps])
+            assert self.native
+            return super().struct()
+
+    for lib in three:
+        lib.set(1, 1, 0)
+    monkeypatch.setattr(_apply, "kernel", as_on_a_card)
+    monkeypatch.setattr(_native, "Program", Seen)
+    before = _runtime.LINE_CALLS["plain"]
+    got = mr.cg(normal(), b, lam=0.1, iters=6, tol=0.0)
+    assert taken and seen == [[_native.LINES]]
+    assert _runtime.LINE_CALLS["plain"] - before == 6
+    assert three[1].seen(0) == 2 and three[2].seen(0) == 4
+    assert (got - want).norm() <= 1e-6 * want.norm()
 
 
 def test_machine_code_is_used_on_the_cards_it_is_for(monkeypatch):
