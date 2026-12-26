@@ -612,6 +612,7 @@ class Multiply(_Weighted):
         while (
             weights.dim() > 1
             and weights.shape[0] == 1
+            and 0 not in self._shared
             and self.oshape[len(self.oshape) - weights.dim()] != 1
         ):
             weights = weights[0]
