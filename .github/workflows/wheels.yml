@@ -161,8 +161,17 @@ jobs:
         with:
           name: lines-source
           path: build/lines
+      # Units that read no changed file are not compiled again (tools/objects.py);
+      # what a stopped run has compiled is kept as well.
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/objects
+          key: lines-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lines-linux-
       - name: Build lines_cuda.so
         run: |
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
+          mkdir -p build && touch build/started
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_lines.py --units build/lines build/libs
@@ -173,6 +182,13 @@ jobs:
           pip install nvidia-mathdx==25.6.0
           python tools/build_lines.py --fast --units build/lines build/libs
           test -f build/libs/lines_fast_cuda.so
+      - name: Forget the units that this build did not use
+        run: find build/objects -type f ! -newer build/started -delete
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: build/objects
+          key: lines-linux-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
           name: lines-linux-x86_64
@@ -195,11 +211,27 @@ jobs:
         with:
           name: lines-source-host
           path: build/lines-host
+      # Units that read no changed file are not compiled again (tools/objects.py);
+      # what a stopped run has compiled is kept as well.
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/objects
+          key: lines-host-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lines-host-${{ matrix.target }}-
       - name: Build lines_cpu_*.so
         run: |
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
+          mkdir -p build && touch build/started
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tools/build_lines.py --host --units build/lines-host build/libs
+      - name: Forget the units that this build did not use
+        run: find build/objects -type f ! -newer build/started -delete
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: build/objects
+          key: lines-host-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
           name: lines-host-${{ matrix.target }}
