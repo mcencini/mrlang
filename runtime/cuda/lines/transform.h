@@ -759,6 +759,14 @@ struct direct {
 
 			if (5 == m)
 				return odd_forward<5>(tile, Q, T, P, len, m, args...);
+
+		} else {
+
+			if (11 == m)
+				return odd_forward<11>(tile, Q, T, P, len, m, args...);
+
+			if (13 == m)
+				return odd_forward<13>(tile, Q, T, P, len, m, args...);
 		}
 
 		odd_forward<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
@@ -774,6 +782,14 @@ struct direct {
 
 			if (5 == m)
 				return odd_inverse<5>(tile, Q, T, P, len, m, args...);
+
+		} else {
+
+			if (11 == m)
+				return odd_inverse<11>(tile, Q, T, P, len, m, args...);
+
+			if (13 == m)
+				return odd_inverse<13>(tile, Q, T, P, len, m, args...);
 		}
 
 		odd_inverse<light ? 7 : 0>(tile, Q, T, P, len, m, args...);
