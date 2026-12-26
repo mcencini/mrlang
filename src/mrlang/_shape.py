@@ -18,7 +18,7 @@ from collections.abc import Sequence
 
 import torch
 
-from ._linop import FFT, Diagonal, LinearOperator
+from ._linop import FFT, Diagonal, LinearOperator, _Adjoint, _once, as_given, bare
 
 
 class _Moves(LinearOperator):
@@ -40,7 +40,29 @@ class _Moves(LinearOperator):
         return type(self).__name__ + (".H" if self.adjoint else "")
 
 
-class Permute(_Moves):
+class _Rearranges(_Moves):
+    """Every entry at a place of its own."""
+
+    def _looked_at(self, w: torch.Tensor) -> torch.Tensor:
+        """``w`` of the output's shape as the input has it, without a copy."""
+        raise NotImplementedError
+
+    def _before(self, weights: LinearOperator) -> torch.Tensor | None:
+        w = as_given(bare(weights)).expand(self.oshape)
+        w = w.conj() if isinstance(weights, _Adjoint) else w
+        try:
+            return self._looked_at(w)
+        except RuntimeError:  # they vary along a part of an axis there
+            return None
+
+    def _takes(self, weights: LinearOperator) -> bool:
+        return self._before(weights) is not None
+
+    def _taken(self, weights: LinearOperator) -> LinearOperator:
+        return Diagonal(_once(self._before(weights)), self.ishape)
+
+
+class Permute(_Rearranges):
     """Rearrange the axes: axis ``i`` of the output is axis ``order[i]`` of
     the input, as in ``torch.permute``."""
 
@@ -71,11 +93,14 @@ class Permute(_Moves):
             return None
         return True, lambda n, take: Permute((n, *self.ishape[1:]), self.order)
 
+    def _looked_at(self, w: torch.Tensor) -> torch.Tensor:
+        return w.permute(sorted(range(len(self.order)), key=self.order.__getitem__))
+
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         return x.permute(self.order).clone(memory_format=torch.contiguous_format)
 
 
-class Reshape(_Moves):
+class Reshape(_Rearranges):
     """The same entries, in C order, as a tensor of ``oshape``."""
 
     _view = True
@@ -100,6 +125,9 @@ class Reshape(_Moves):
             return None
         shapes = self.oshape[1:], self.ishape[1:]
         return True, lambda n, take: Reshape(*((n, *shape) for shape in shapes))
+
+    def _looked_at(self, w: torch.Tensor) -> torch.Tensor:
+        return w.view(self.ishape)
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
         return x.clone().reshape(self.oshape)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import itertools
+import math
 import struct
 from collections.abc import Sequence
 
@@ -39,7 +40,7 @@ from ._runtime import rewrite_library
 ANSWER, ROOM = 3, 16
 OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
-SERVES, FIXED = 2, 4  # of a multiplication
+SERVES, FIXED, ROOMY, TAKEN, COMPLEX = 2, 4, 8, 16, 32  # of a multiplication
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
 GIVEN, NUMBER, ENERGY, GRAM, FILL, FOURIER, PHASE, WEIGHTS, SUM = range(9)
@@ -50,7 +51,7 @@ REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
 BANDS, MOVED, EVEN = 16, 1, 2
 PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
-JOINED, TIMES = 19, 21
+JOINED, TIMES, CARRIED, WEIGHED = 19, 21, 22, 23
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -178,8 +179,9 @@ def _described(
 
     names = list(map(_Names(), factors))
     varies = [_varies(f) for f in factors]
+    # Weights with an operator and its adjoint around them, and other weights at most.
     around = any(
-        a[0] == b[0] and varies[i] is not None and None not in varies[i + 1 : i + k]
+        a[0] == b[0] and None not in varies[i + 1 : i + k]
         for k in range(2, len(names))
         for i, (a, b) in enumerate(zip(names, names[k:], strict=False))
     )
@@ -207,8 +209,13 @@ def _described(
         words = _factor(f, name, closed)
         if words[0] == OPAQUE:
             words[3] |= own.get(name[0], 0)
-        if around and varies[i] is not None:
+        if varies[i] is not None:
             words[3], words[8] = words[3] | FIXED, varies[i]
+            words[3] |= COMPLEX * as_given(_plain(f)[0]).is_complex()
+            words[3] |= ROOMY * _roomy(f, factors, varies)
+            if 0 < i < len(factors) - 1 and names[i - 1][0] == names[i + 1][0]:
+                if factors[i + 1]._takes(f):
+                    words[3], words[9] = words[3] | TAKEN, names[i + 1][0]
         if words[0] == MULTIPLY and _linop.SKIP_CONSTANT_AXES:
             words[7] = sum(1 << a for a in getattr(_plain(f)[0], "_constant", ()))
         if words[0] == KERNELS:
@@ -235,6 +242,26 @@ def _varies(f: LinearOperator) -> int | None:
     return sum(1 << d for d in axes)
 
 
+def _roomy(f: LinearOperator, factors: Sequence[LinearOperator], varies: list) -> bool:
+    """Whether weights along all axes that ``f`` and those of its shape vary along are
+    small beside an image."""
+    along = 0
+    for g, axes in zip(factors, varies, strict=True):
+        along |= axes if axes is not None and g.oshape == f.oshape else 0
+    size = math.prod(n for d, n in enumerate(f.oshape) if along >> d & 1)
+    return size <= 2 * math.prod(factors[-1].ishape)
+
+
+def _even(w: torch.Tensor) -> torch.Tensor:
+    """``w >= 0`` with one entry along the axes it is alike along but for rounding: the
+    size of a phase is one."""
+    for d, n in enumerate(w.shape):
+        if n > 1:
+            low, high = w.amin(d, keepdim=True), w.amax(d, keepdim=True)
+            w = low if bool((high - low <= 5e-7 * high).all()) else w
+    return w
+
+
 def _times(parts: Sequence[tuple[Multiply, int]]) -> Diagonal:
     """The product of weights side by side, those at the ends one operator and its
     adjoint, and so may be the next ones."""
@@ -249,7 +276,10 @@ def _times(parts: Sequence[tuple[Multiply, int]]) -> Diagonal:
         w = given(g)
         if parts and parts[-1][0] is g and parts[-1][1] != turned:
             parts.pop()
-            w = w.real.square() + w.imag.square() if w.is_complex() else w.square()
+            if w.is_complex():
+                w = _even(w.real.square() + w.imag.square())
+            else:
+                w = w.square()
         elif turned and w.is_complex():
             w = w.conj()
         out = w if out is None else out * w
@@ -380,10 +410,13 @@ def rewritten(
             these = [next(rows) for _ in range(a)]
             some = [(_plain(factors[k])[0], turned) for _, k, turned in these]
             out, merged = [*out, _times(some)], True
+        elif what == CARRIED:
+            out, merged = [*out, factors[a + 1]._taken(factors[a])], True
         elif what == NOTHING:
             out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:
-            out.append(_gram(_plain(factors[a])[0], _plain(factors[b])[0]))
+            some = (_plain(factors[k])[0] for k in (a, b))
+            out.append(_gram(*some, once=what == WEIGHED))
     if len(out) == 1 and isinstance(out[0], _Scale) and out[0].value == 1:
         return [Identity(factors[-1].ishape)]
     # What came in may go with its neighbours, as maps with the next kernels.

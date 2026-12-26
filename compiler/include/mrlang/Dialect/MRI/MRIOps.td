@@ -503,6 +503,17 @@ def MRI_NormalOp : MRI_Op<"normal", [Pure]> {
   let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
 }
 
+def MRI_CarriedOp : MRI_Op<"carried", [Pure]> {
+  let summary = "`R^H W R` with pointwise weights `W`, as `R` writes it.";
+  let description = [{
+    Behind a rearrangement they are weights before it; behind samples that are read off
+    a grid, a function on the grid.
+  }];
+  let arguments = (ins MRI_LinopType:$by, MRI_LinopType:$weights);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$weights `by` $by attr-dict `:` type($weights) `,` type($by) `as` type($result)";
+}
+
 def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
   let summary = "A normal operator on volumes as one on planes, one a place.";
   let description = [{
@@ -566,9 +577,11 @@ def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let description = [{
     The weights of a packed `mri.mix`: `sum_t conj(B[t, a]) |m[t, i..]|^2
     B[t, b]` for `a <= b`, bartorch's `upper_triag` for a basis `B` of
-    (frames, coefficients) under a sampling mask `m` of (frames, samples).
+    (frames, coefficients) under a sampling mask `m` of (frames, samples).  With
+    `once` real weights `m` stand there themselves, not their squares.
   }];
-  let arguments = (ins AnyRankedTensor:$mask, AnyRankedTensor:$basis);
+  let arguments = (ins AnyRankedTensor:$mask, AnyRankedTensor:$basis,
+                       UnitAttr:$once);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
 }

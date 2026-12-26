@@ -270,6 +270,14 @@ class LinearOperator:
         the same, and whether ``A^H A`` and ``A A^H`` are the identity."""
         return None
 
+    def _takes(self, weights: LinearOperator) -> bool:
+        """Whether ``A^H W A`` has a form without ``A`` for these pointwise weights."""
+        return False
+
+    def _taken(self, weights: LinearOperator) -> LinearOperator:
+        """``A^H W A`` in that form."""
+        raise NotImplementedError
+
     def _turned(self) -> LinearOperator:
         """The adjoint of an operator that has a flag for its direction."""
         other = object.__new__(type(self))
@@ -1691,9 +1699,10 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
     return rewritten(left)
 
 
-def _gram(mask: Multiply, basis: Mix) -> Mix:
+def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     """``B^H |m|^2 B`` as a per-sample matrix, for a mask over (frames,
-    samples) and a basis along the frame axis."""
+    samples) and a basis along the frame axis.  With ``once`` ``B^H m B``, ``m`` real.
+    """
     m, B = as_given(mask), basis.weights
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
         m, B = m.to(torch.float32), B.to(torch.float32)
@@ -1701,7 +1710,9 @@ def _gram(mask: Multiply, basis: Mix) -> Mix:
     whole = basis.oshape[axis + 1 :]
     # (frames, *samples), once along an axis the mask is alike.
     m = _once(m.expand(basis.oshape[axis:]), 1)
-    energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
+    energy = (m if once else m.abs() ** 2).to(
+        B.dtype if B.dtype.is_complex else torch.float32
+    )
     # Hermitian at every sample, so the upper triangle is the whole of it,
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).

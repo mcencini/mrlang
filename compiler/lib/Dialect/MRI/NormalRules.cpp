@@ -126,10 +126,11 @@ struct CoilEnergy : RunRule {
 };
 
 /// Fixed weights around others, `S^H D S` of a pattern S and of weights between the
-/// encoding and its adjoint: one weight.  `varies`, on what is known not to change, has a
-/// bit for each axis the weights vary along; the product is not to be larger than the
-/// largest of them.  One operator beside its adjoint alone stays, as the kernels read one
-/// array for both.
+/// encoding and its adjoint: one weight, and so are complex ones beside their adjoint,
+/// `D^H D`, which is real.  `varies`, on what is known not to change, has a bit for each
+/// axis the weights vary along; the product is not to be larger than the largest of them,
+/// but where they are `roomy`: small beside the image.  A real pattern beside itself
+/// stays between transforms, as the kernels read one array for both.
 struct WeightsAround : OpRewritePattern<ComposeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -139,6 +140,17 @@ struct WeightsAround : OpRewritePattern<ComposeOp> {
     auto op = f.getDefiningOp<MultiplyOp>();
     return op && op->hasAttr("varies") ? op : MultiplyOp();
   }
+  static bool isComplex(Value f) {
+    auto weights = cast<RankedTensorType>(fixed(f).getWeights().getType());
+    return isa<ComplexType>(weights.getElementType());
+  }
+  static bool areAdjoint(Value a, Value b) { return isAdjointOf(a, b) || isAdjointOf(b, a); }
+  static OpaqueOp opaque(Value f) {
+    if (auto adjoint = f.getDefiningOp<AdjointOp>())
+      f = adjoint.getInput();
+    return f.getDefiningOp<OpaqueOp>();
+  }
+
   LogicalResult matchAndRewrite(ComposeOp op,
                                 PatternRewriter &rewriter) const override {
     OperandRange factors = op.getFactors();
@@ -147,42 +159,70 @@ struct WeightsAround : OpRewritePattern<ComposeOp> {
       while (end < factors.size() && fixed(factors[end]))
         ++end;
       // The longest first: weights around weights around a pattern.
-      for (; end >= i + 3; --end) {
-        const Value first = factors[i], last = factors[end - 1];
-        if (!isAdjointOf(first, last) && !isAdjointOf(last, first))
+      for (; end >= i + 2; --end) {
+        const auto run = factors.slice(i, end - i);
+        if (!areAdjoint(run.front(), run.back()))
+          continue;
+        const bool behind = i > 0 && end < factors.size() && opaque(factors[end]) &&
+                            areAdjoint(factors[i - 1], factors[end]);
+        if (run.size() == 2 && !isComplex(run[0]) && !behind)
           continue;
         SmallVector<Value> weights;
         SmallVector<bool> adjoint;
         int64_t all = 0, most = 0;
-        bool complex = false;
-        for (Value f : factors.slice(i, end - i)) {
+        bool roomy = true;
+        for (Value f : run) {
           MultiplyOp one = fixed(f);
           const int64_t varies = one->getAttrOfType<IntegerAttr>("varies").getInt();
           all |= varies;
           most = llvm::popcount(uint64_t(varies)) > llvm::popcount(uint64_t(most)) ? varies : most;
+          roomy &= one->hasAttr("roomy");
           weights.push_back(one.getWeights());
           adjoint.push_back(bool(f.getDefiningOp<AdjointOp>()));
-          complex |= isa<ComplexType>(
-              cast<RankedTensorType>(one.getWeights().getType()).getElementType());
         }
-        if (all != most)
+        if (all != most && !roomy)
           continue;
-        RankedTensorType space = fixed(first).getType().getDomain();
+        // Pairs from the outside in are real, whatever they are.
+        auto inner = run;
+        while (inner.size() > 1 && areAdjoint(inner.front(), inner.back()))
+          inner = inner.drop_front().drop_back();
+        RankedTensorType space = fixed(run[0]).getType().getDomain();
         Type element = rewriter.getF32Type();
-        if (complex)
+        if (llvm::any_of(inner, isComplex))
           element = ComplexType::get(element);
         Value made = rewriter.create<TimesOp>(
             op.getLoc(), RankedTensorType::get(space.getShape(), element), weights,
             rewriter.getDenseBoolArrayAttr(adjoint));
         SmallVector<Value> left(factors.begin(), factors.begin() + i);
         left.push_back(rewriter.create<MultiplyOp>(
-            first.getLoc(), LinopType::get(op.getContext(), space, space), made, UnitAttr()));
+            run[0].getLoc(), LinopType::get(op.getContext(), space, space), made, UnitAttr()));
         left.append(factors.begin() + end, factors.end());
         rewriter.replaceOpWithNewOp<ComposeOp>(op, left);
         return success();
       }
     }
     return failure();
+  }
+};
+
+/// `R^H W R -> carried(R, W)`: weights behind a rearrangement are weights before it, and
+/// those of samples read off a grid are a function on that grid.  `carried` on the
+/// weights is the name of the operator beside them that can take them.
+struct CarryWeights : RunRule {
+  CarryWeights(MLIRContext *context) : RunRule(context, 3) {}
+
+  LogicalResult replace(OpBuilder &b, ValueRange run,
+                        SmallVectorImpl<Value> &out) const override {
+    auto W = run[1].getDefiningOp<MultiplyOp>();
+    auto by = W ? W->getAttrOfType<IntegerAttr>("carried") : IntegerAttr();
+    OpaqueOp R = WeightsAround::opaque(run[2]);
+    if (!by || !R || R.getIdAttr().getInt() != by.getInt() ||
+        !WeightsAround::areAdjoint(run[0], run[2]))
+      return failure();
+    RankedTensorType space = cast<LinopType>(run[2].getType()).getDomain();
+    out.push_back(b.create<CarriedOp>(
+        W.getLoc(), LinopType::get(b.getContext(), space, space), run[2], run[1]));
+    return success();
   }
 };
 
@@ -494,19 +534,26 @@ struct GatherNumbers : OpRewritePattern<ComposeOp> {
 
 /// `B^H M^H M B`, a mask over (frames, samples) and a basis along the frames:
 /// one matrix a sample, on the coefficients.  The frames never appear.
+/// With `once`, `B^H W B` with one real weight that stays as it is.
 struct SubspaceGram : RunRule {
-  SubspaceGram(MLIRContext *context) : RunRule(context, 4) {}
+  bool once;
+  SubspaceGram(MLIRContext *context, bool once)
+      : RunRule(context, once ? 3 : 4), once(once) {}
   LogicalResult replace(OpBuilder &b, ValueRange run,
                         SmallVectorImpl<Value> &out) const override {
-    auto mask = run[2].getDefiningOp<MultiplyOp>();
-    auto basis = run[3].getDefiningOp<MixOp>();
+    const Value M = run[width - 2], B = run.back();
+    auto mask = M.getDefiningOp<MultiplyOp>();
+    auto basis = B.getDefiningOp<MixOp>();
     if (!mask || !basis || mask.getPairs() || basis.getPacked() ||
-        !isAdjointOf(run[1], run[2]) || !isAdjointOf(run[0], run[3]) ||
-        rankIn(run[2]) != rankOut(run[2]))
+        !isAdjointOf(run[0], B) || rankIn(M) != rankOut(M))
+      return failure();
+    if (once ? !mask->hasAttr("varies") || WeightsAround::isComplex(M) ||
+                   !isa<BlockArgument>(mask.getWeights())
+             : !isAdjointOf(run[1], M))
       return failure();
     auto along = cast<RankedTensorType>(basis.getWeights().getType());
     auto pattern = cast<RankedTensorType>(mask.getWeights().getType());
-    int64_t rest = rankOut(run[3]) - static_cast<int64_t>(basis.getAxis());
+    int64_t rest = rankOut(B) - static_cast<int64_t>(basis.getAxis());
     // The mask may not vary along the axes before the frames.
     if (along.getRank() != 2 || pattern.getRank() > rest)
       return failure();
@@ -514,7 +561,7 @@ struct SubspaceGram : RunRule {
     SmallVector<int64_t> shape(rest, ShapedType::kDynamic);
     Value weights = b.create<GramOp>(
         basis.getLoc(), RankedTensorType::get(shape, along.getElementType()),
-        mask.getWeights(), basis.getWeights());
+        mask.getWeights(), basis.getWeights(), once ? b.getUnitAttr() : UnitAttr());
     out.push_back(b.create<MixOp>(
         basis.getLoc(), LinopType::get(b.getContext(), space, space), weights,
         Value(), basis.getAxisAttr(), b.getBoolAttr(true)));
@@ -1301,7 +1348,7 @@ void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   AdjointOp::getCanonicalizationPatterns(patterns, context);
   patterns.add<AlikeAlongAxes, CancelInverses, CoilEnergy, GatherNumbers, IntoUnits,
                KernelsIntoMaps, OwnNormal, ShortTransforms, SlicesTogether, SideBySide,
-               SumIntoSamples, WeightsAround, ZeroProduct>(context);
+               SumIntoSamples, WeightsAround, CarryWeights, ZeroProduct>(context);
   populateSumRules(patterns);
 }
 
@@ -1311,7 +1358,9 @@ void mrlang::mri::populateSumRules(RewritePatternSet &patterns) {
 
 void mrlang::mri::populateNormalRules(RewritePatternSet &patterns) {
   populateProductRules(patterns);
-  patterns.add<SubspaceGram, NufftNormal>(patterns.getContext());
+  patterns.add<SubspaceGram>(patterns.getContext(), /*once=*/false);
+  patterns.add<SubspaceGram>(patterns.getContext(), /*once=*/true);
+  patterns.add<NufftNormal>(patterns.getContext());
 }
 
 void mrlang::mri::populatePlaceRules(RewritePatternSet &patterns) {

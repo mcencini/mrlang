@@ -85,6 +85,20 @@ def test_weights_around_weights_are_one(masks, one):
     assert ("adjoint = array<i1: true, false, false>" in out) == one
 
 
+def test_weights_beside_their_adjoint_behind_a_rearrangement_go_through_it():
+    def carried(name):
+        body = f"""  %r = mri.opaque 7 {{isometry, coisometry}} as !image
+  %d = mri.multiply %k {{varies = 1 : i64, carried = {name} : i64}} :
+    tensor<?x?xf32> as !image
+  %g = mri.adjoint %r : !image
+  %a = mri.compose %g, %d, %r : !image, !image, !image
+{END}"""
+        return simplified(body, ", %k: tensor<?x?xf32>")
+
+    assert "mri.carried" in carried(7) and "mri.opaque" in carried(7)
+    assert "mri.carried" not in carried(8)  # it is another that can take them
+
+
 def test_a_real_number_goes_to_the_front_and_a_complex_one_waits():
     body = """  %i = mri.scale 0.0, 1.0 as !image
   %two = mri.scale 2.0, 0.0 as !image
