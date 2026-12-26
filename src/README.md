@@ -228,6 +228,14 @@ differentiated by PyTorch:
 One shim for the whole train is a B1 and a phase of the voxel, and costs
 nothing. Pulses that differ in their shims have kernels of their own.
 
+A pulse whose channels play a waveform each (kT points, spokes, `mr.design`'s
+array pulses) is `array_pulse`. The Bloch equation is solved once per voxel for
+each distinct pulse, with its B1+ maps, B0 and gradient, and the train takes the
+rotation; waveforms, gradients and maps are inputs that PyTorch differentiates by:
+
+    train.array_pulse(b1, dt, phase, gradient=g)    # b1 (channels, samples), tesla
+    y = mr.EPGSequence(train)(T1, T2, B0=b0, transmit=fields, positions=r)
+
 A pulse with an envelope is simulated as what that envelope does across the
 slice, at the voxel's own B1, and the signal is the mean over the slice:
 

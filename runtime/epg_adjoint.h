@@ -22,7 +22,7 @@ namespace mrlang_epg {
 
 using namespace mrlang;
 
-enum : int32_t { FIXED = 4, SPOIL = 16, INVERT = 32 };
+enum : int32_t { FIXED = 4, SPOIL = 16, INVERT = 32, ARRAY = 64 };
 enum { T1, T2, B1, B0, EFFICIENCY, DIFFUSION, VELOCITY, TISSUE };
 enum { BY_TIME, BY_FLIP, BY_PHASE, BY_EFFICIENCY, BY_MOMENT, PER_ROW };
 enum { BY_DELAY, BY_TURN, BY_SWAY, PER_SAMPLE };
@@ -54,8 +54,10 @@ struct Problem {
   float *by_exchange; // (parts, intervals, entries, wide)
   // With shims, for shaped pulses: (3 shims, voxels), of each its drive and the
   // cos and sin of its phase; and the gradient by drive and phase, from zero.
+  // A pulse of an ARRAY takes two shims' places, for its pair (a, b) and the root
+  // of its squared field's integral, and its gradient is by those.
   const float *shims;
-  float *by_shims; // (parts, 2 shims, voxels)
+  float *by_shims; // (parts, 3 shims, voxels)
   // With a semisolid pool: (2 shapes, voxels), what it absorbs of each shape of
   // pulse and the derivative of that by the field.
   const float *lines, *lines_direction;
@@ -107,6 +109,32 @@ template <class N> struct Spinor {
   }
 };
 
+/// The gradient by a pair (a, b), summed over the orders it turned: from the states
+/// before and the cotangents after.
+template <class N> struct PairGradient {
+  using C = Complex<N>;
+  C aa, bb, ab, cross; // by the entries of Spinor
+  N keep;
+
+  MRLANG_HD void start() {
+    keep = constant<N>(0.0f);
+    aa = bb = ab = cross = C{keep, keep};
+  }
+  MRLANG_HD void add(C p, C m, C z, C cp, C cm, C cz) {
+    const C twice = z + z;
+    aa = aa + conj(cp) * p + cm * conj(m);
+    bb = bb - conj(cp) * m - cm * conj(p);
+    ab = ab - conj(cp) * twice - cm * conj(twice);
+    cross = cross + cz * conj(p) + conj(cz) * m;
+    keep = keep + dot(cz, z);
+  }
+  MRLANG_HD void by(C a, C b, C &ga, C &gb) const {
+    const N twice = keep + keep;
+    ga = conj(a + a) * aa + conj(b) * ab + b * conj(cross) + twice * a;
+    gb = conj(b + b) * bb + conj(a) * ab + a * cross - twice * b;
+  }
+};
+
 /// What a row does to the states.  Kept while interval and flip repeat.
 template <class N> struct Row {
   float dt = -1, flip = 0;
@@ -137,6 +165,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
   Row<N> r;
   Spinor<N> shape, byAngle, byPhase; // of a shaped pulse; its derivatives
   N drive;                           // what its shim multiplies the flip by
+  Complex<N> pairA, pairB, pairTurn;  // of an ARRAY: its pair, and what turned b
+  PairGradient<N> byPair;
   bool field, diffuses, flows;
   /// Flow's two columns of values, and that of ints for a shim.
   MRLANG_HD int wound() const { return p.pools ? 10 : SHAPED ? 9 : 8; }
@@ -266,6 +296,20 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     if constexpr (Env::REMEMBERS)
       w = known + 8 * i;
     C phase{number(v[5]), number(-v[6])};
+    if (ints(i)[0] & ARRAY) {
+      const float *own = p.shims + 3 * ints(i)[shim()] * p.voxels;
+      const auto entry = [&](int c) { return env.template read<N>(own + c * p.voxels, nullptr); };
+      pairA = C{entry(0), entry(1)}, pairTurn = phase;
+      pairB = C{entry(2), entry(3)} * phase, drive = entry(4);
+      const C a = pairA, b = pairB, none{number(0.0f), number(0.0f)};
+      shape = {a * a, b * b, a * b, conj(a) * b, dot(a, a) - dot(b, b)};
+      if constexpr (PASS == BACK) {
+        byAngle = {none, none, none, none, none.re};
+        phaseSlopes();
+        byPair.start();
+      }
+      return;
+    }
     if (p.shims) {
       const float *own = p.shims + 3 * ints(i)[shim()] * p.voxels;
       drive = env.template read<N>(own, nullptr);
@@ -283,6 +327,10 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     const C ada = a * da, bdb = b * db;
     const N slope = dot(a, da) - dot(b, db);
     byAngle = {ada + ada, bdb + bdb, da * b + a * db, conj(da) * b + conj(a) * db, slope + slope};
+    phaseSlopes();
+  }
+  MRLANG_HD void phaseSlopes() {
+    using C = Complex<N>;
     const auto behind = [](C x) { return C{x.im, -x.re}; }; // -i x, as b turns
     const C none{number(0.0f), number(0.0f)}, quarter = behind(shape.bb);
     byPhase = {none, quarter + quarter, behind(shape.ab), behind(shape.cross), number(0.0f)};
@@ -440,6 +488,8 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
           join(w, c[P], c[M], c[Z]);
           byAngle.apply(s[P], s[M], s[Z], d[P], d[M], d[Z]);
           angle = angle + dot(c[P], d[P]) + dot(c[M], d[M]) + dot(c[Z], d[Z]);
+          if (flags & ARRAY)
+            byPair.add(s[P], s[M], s[Z], c[P], c[M], c[Z]);
           byPhase.apply(s[P], s[M], s[Z], d[P], d[M], d[Z]);
           phase = phase + dot(c[P], d[P]) + dot(c[M], d[M]) + dot(c[Z], d[Z]);
           shape.back(c[P], c[M], c[Z], d[P], d[M], d[Z]);
@@ -528,12 +578,22 @@ template <class N, int SETS, bool SHAPED, class Env> struct Sweep {
     by[VELOCITY] = by[VELOCITY] + (winding * v[0] + turned * v[1]) * TWO_PI;
     env.total(i * PER_ROW + BY_MOMENT, turned * velocity);
   }
-  /// The gradient by a shaped pulse's `angle`, which is b1 drive flip.
+  /// The gradient by a shaped pulse's `angle`, which is b1 drive flip; for an ARRAY by
+  /// its pair, and `angle` is by the root behind that.
   MRLANG_HD void rotated(int64_t i, N angle, const N &phase) {
+    const int64_t to = 3 * ints(i)[p.shims ? shim() : 0], all = 3 * p.driven;
+    if (ints(i)[0] & ARRAY) {
+      Complex<N> a, b;
+      byPair.by(pairA, pairB, a, b);
+      b = conj(pairTurn) * b;
+      const N given[5] = {a.re, a.im, b.re, b.im, angle};
+      for (int c = 0; c < 5; ++c)
+        env.gain(p.by_shims, all, p.voxels, to + c, given[c]);
+      return;
+    }
     if (p.shims) {
-      const int64_t to = 2 * ints(i)[shim()];
-      env.gain(p.by_shims, 2 * p.driven, p.voxels, to, angle * b1 * r.flip);
-      env.gain(p.by_shims, 2 * p.driven, p.voxels, to + 1, phase);
+      env.gain(p.by_shims, all, p.voxels, to, angle * b1 * r.flip);
+      env.gain(p.by_shims, all, p.voxels, to + 1, phase);
       angle = angle * drive;
     }
     env.total(i * PER_ROW + BY_FLIP, angle * b1);
