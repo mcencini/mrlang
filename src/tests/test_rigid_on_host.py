@@ -78,7 +78,9 @@ def test_a_volume_moved(shape, both):
         )
         return [y.detach(), z.detach(), *found, along]
 
-    close(both(moved), 2e-6)
+    # The gradient by the shift is a sum over the volume in single precision, of which
+    # much cancels: 2.4e-6 apart on one processor, 1.5e-6 on another.
+    close(both(moved), 5e-6)
 
 
 def lines(kind):
