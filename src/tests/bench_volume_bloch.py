@@ -18,6 +18,9 @@ The steps are solved with ``mr.Voxelwise``; ``SOLVER=fista`` leaves it out.
 ``INNER=5x3``: the iterations of ``mr.Voxelwise``, ``8x3,5x3`` on each grid,
 ``5x3+20x3,5x3`` in each Newton step on the first; fewer lose accuracy.
 ``LAST=40``: the last Newton step by so many of ``fista``'s.
+
+192^3 on an A40, ``GRIDS=5,1``, 5013 MiB: 44 s; ``INNER=5x3+5x3+5x3+5x3+20x3,1x4`` 40 s,
+with 8 GB too, T1 errors 0.80 to 0.84 of those before, T2 0.82 to 0.91.
 """
 
 import math

@@ -106,4 +106,8 @@ Transforms take 63 % of the time and run at the memory's speed.  The least of
 [limits.md](limits.md), 0.23 s, would have a transform in two trips, which no kernel does
 for a volume.  Reading the maps inside the first pass, and leaving out the lines outside
 the ball of the samples, would save about a third of the bytes, but only in line kernels
-of our own in place of cuFFT's.
+of our own in place of cuFFT's.  These take 2.4 ms there and back on this grid at d5b99081,
+coil maps included, about what cuFFT takes inside the product (2.4 ms); what is left to win
+is a pass over each image, written and read again, twice: 0.4 of 3.8 ms, and perhaps 0.25
+by the ball.  With `tools.coarse_to_fine` a fit has five such products at full size, so it
+would gain a few of its 40 seconds.  Not built.
