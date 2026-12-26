@@ -1662,6 +1662,18 @@ below a half where it is too large. It tells the direction in nearly all of 22 c
 at after 5, 10, 20, 40 and 80 iterations it rescues a `rho` that is four times off. In the
 form that holds no more arrays it was no better than the constant above.
 
+What is known before a solve does not tell the losing cases apart. In 89 more cases, with
+six values of `rho` each, the choice above took 1.2 times the products of the best of the
+six in the mean and 2.2 times at worst. For low rank neither the weight against the
+operator's largest eigenvalue nor what five steps of conjugate gradients leave of the
+residual goes with the best `rho`: with the strongest weight it was a third of the chosen
+one on a radial plane, and twice as large or more on radial and spiral volumes. For total
+variation the operator's strength on the image, `c = <x, b> / <x, x>` after those five
+steps, seemed to: `rho / (1 + rho / c)` took 1.10 times the best for 1.23 on 24 cases
+that had not chosen it. On other ones it did not last: the same products over 32 cases in
+planes (0.96 to 1 %, 1.00 to 0.3 and 0.1 %), and among five volumes one that took 2.5
+times as many. Not built.
+
 In `_rhos` the size of the image
 is that after five steps of conjugate gradients, there where the image is not
 empty. For data off the grid with a basis the
