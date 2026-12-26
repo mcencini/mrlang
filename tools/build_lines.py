@@ -359,7 +359,9 @@ def main() -> None:
 
         def compile_(unit: pathlib.Path) -> pathlib.Path:
             obj = work / (unit.stem + ".o")
-            compiled([nvcc, *flags], unit, obj, given=lines.glob("*.*"))
+            # The passes of short transforms alone take the driver 46 s to compile.
+            ready = build_modules.READY if unit.parent == lines and not args.dx else []
+            compiled([nvcc, *flags, *ready], unit, obj, given=lines.glob("*.*"))
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
