@@ -203,8 +203,10 @@ class Halved(torch.autograd.Function):
         return 0.5 * grad
 
 
-def test_no_image_of_the_last_iteration_stays_beside_a_network(monkeypatch):
+@pytest.mark.parametrize("training", [True, False])
+def test_no_image_of_the_last_iteration_stays_beside_a_network(training, monkeypatch):
     """What is left of ADMM's equation has no gradient, and its array is free too."""
+    monkeypatch.setattr(_tape, "LENT", 0)
     normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
     run = _smooth._descend
 
@@ -219,9 +221,14 @@ def test_no_image_of_the_last_iteration_stays_beside_a_network(monkeypatch):
     monkeypatch.setattr(_smooth, "_descend", counted)
     net = mr.nets.WCRR.pretrained().requires_grad_()
     prior = mr.priors.SmoothPrior(net, 0.01, sigma=0.05)
-    mr.Unrolled(mr.ADMMBlock(prior, rho=0.4, cg_iters=5, cg_tol=0.0), 5)(normal, b)
+    block = mr.ADMMBlock(prior, rho=0.4, cg_iters=5, cg_tol=0.0)
+    with torch.set_grad_enabled(training):
+        x = mr.Unrolled(block, 5)(normal, b)
+    block.native = False
+    monkeypatch.setattr(_smooth, "_descend", run)
+    assert rel(x, mr.Unrolled(block, 5)(normal, b)) < 1e-5
     # The result of every proximal step stays for the gradient; that array was a third.
-    assert alive[3] <= alive[1] + 2
+    assert alive[3] <= alive[1] + 2 * training
 
 
 @pytest.mark.parametrize("last", [True, False])
