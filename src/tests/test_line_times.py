@@ -425,3 +425,149 @@ def test_an_image_of_known_phase_goes_into_the_kernel_of_a_train(monkeypatch):
     b = torch.ones(nz, ny, nx) + 0j
     assert _places.plan(N, [], b, torch.device("cpu"), 10, 4) is None
     assert _layout.plan(N, [], b, torch.device("cpu"), 10) is None
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("nz", [2, 3, 4])
+@pytest.mark.parametrize("kind", ["no blips", "bands", "both", "neither goes on"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_slices_excited_together_are_an_echo_train(device, kind, nz, known):
+    """Without blips, and with a phase of its own for the band of every slice, one
+    transform of the train gives all lines as well; and only what goes on is one."""
+    ny, nx, y = 24, 10, torch.arange(24)
+    times = (y - 11) * 0.7e-3
+    given = {"mask": (y % 2 == 1).float()[:, None], "sets": True}
+    if kind != "no blips":
+        z = torch.arange(nz)[:, None]
+        phase = 2 * math.pi / 3 * (z + 0.3) * (y // 2 % 3) * (kind != "bands")
+        phase = phase + torch.tensor([0.4, 2.0, -1.0, 2.9])[:nz, None]
+        if kind == "neither goes on":
+            phase = phase + (z == nz - 1) * (y % 4 == 1)
+        phase = torch.polar(torch.ones(nz, ny), phase.float())
+        given["slice_phase"] = phase[..., None]
+    E, f = mr.Sense(cplx(nz, COILS, ny, nx), **given), field(nz, ny, nx)
+    A = mr.FieldCorrected(E.to(device), f, times[:, None])
+    assert type(A) is _line_times.LineTimes
+    if _runtime.jit_enabled():
+        # Two slices go on evenly whatever their phases are.
+        assert (A.own.in_one() is None) == (kind == "neither goes on" and nz > 2)
+    x, v = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
+    want = written_out(E, f, times, x)
+    assert off(A(x.to(device)), want) < 2e-6
+    a = torch.vdot(want.flatten(), v.flatten())
+    b = torch.vdot(x.flatten(), A.H(v.to(device)).cpu().flatten())
+    assert abs(a - b) < 1e-5 * want.norm() * v.norm()
+    if known:
+        A = A @ mr.RealImage(torch.polar(torch.ones(E.ishape), f / 60).to(device))
+    assert off(A.N(x.to(device)), A.H(A(x.to(device)))) < 1e-6
+
+
+def test_the_two_maps_of_a_coil_go_by_the_lines_too():
+    """Two sets of maps of one slice (ESPIRiT) see the same field map."""
+    E = mr.Sense(cplx(2, COILS, 24, 10), sets=True, mask=torch.ones(24, 1))
+    f, times = field(24, 10), torch.linspace(-9e-3, 9e-3, 24)
+    A, x = mr.FieldCorrected(E, f, times[:, None]), cplx(2, 24, 10)
+    assert type(A) is _line_times.LineTimes
+    assert off(A(x), written_out(E, f, times, x)) < 2e-6
+
+
+def several(kind, nz, sparse):
+    """A series or an image with more than one map a coil, its field map and times, all
+    of lines that go on evenly."""
+    ny, nx, frames = 24, 10, 5
+    shape = (nz, ny, nx)[nz == 1 :]
+    z, y = torch.arange(nz)[:, None], torch.arange(ny)
+    lines = ((z - y // 2) % 2 == 0) & (y % 2 == 0) if nz > 1 else (y % 2 == 0)[None]
+    if not sparse:
+        lines = torch.ones(nz, ny, dtype=torch.bool)
+    # Shots that start a line later, and come back.
+    of = [lines & (y > 3), (lines.roll(1, 1)) & (y > 4)]
+    masks = torch.stack([of[t % 2] for t in range(frames)]).float()[..., None]
+    masks = masks[:, 0] if nz == 1 else masks
+    times = ((y - 11) * 0.7e-3)[:, None]
+    basis = cplx(3, frames, seed=7)
+    maps, two = cplx(COILS, *shape), cplx(2, COILS, *shape)
+    if kind == "echoes":  # each some time after the one before
+        times = times + 9e-3 * torch.arange(frames).view(-1, *(1,) * (len(shape)))
+    if kind in ("frames", "echoes"):
+        E = mr.Sense(maps, (frames, *shape), mask=masks)
+    elif kind == "basis":
+        E = mr.Sense(maps, mask=masks, basis=basis)
+    elif kind == "short basis":  # more images than frames with the same lines
+        E = mr.Sense(maps, mask=masks, basis=cplx(4, frames, seed=7))
+    elif kind == "sets":
+        E = mr.Sense(two, sets=True, mask=masks[0])
+    elif kind == "sets and basis":
+        E = mr.Sense(two, sets=True, mask=masks, basis=basis)
+    elif kind == "kernels":
+        some = cplx(COILS, *(3, 5, 5)[nz == 1 :])
+        E = mr.Sense(some, shape, kernels=True, mask=masks[0])
+    return E, field(*shape), times
+
+
+def each_line(E, f, times, x):
+    """``written_out``, with other times in every frame."""
+    if times.dim() == 2:
+        return written_out(E, f, times[:, 0], x)
+    out = torch.zeros(E.oshape, dtype=torch.complex64)
+    for t, own in enumerate(times.flatten(1)):
+        out[:, t] = written_out(E, f, own, x)[:, t]
+    return out
+
+
+SEVERAL = "frames, echoes, basis, short basis, sets, sets and basis, kernels".split(
+    ", "
+)
+
+
+@pytest.mark.skipif(not _runtime.jit_enabled(), reason="trains are not installed")
+@pytest.mark.parametrize("sparse", [True, False])
+@pytest.mark.parametrize("nz", [1, 3, 4])
+@pytest.mark.parametrize("kind", SEVERAL)
+@pytest.mark.parametrize("device", DEVICES)
+def test_whatever_is_beside_the_lines_stays_a_train(device, kind, nz, sparse):
+    """Frames with other lines or times, a basis, two sets of maps and maps kept as
+    kernels: exact as one image is, and one kernel for every frame."""
+    if sparse and nz == 3:
+        pytest.skip("a lattice of two does not fit three partitions")
+    E, f, times = several(kind, nz, sparse)
+    A = mr.FieldCorrected(E.to(device), f, times)
+    trains = {
+        "LineTimes": lambda: [A.own],
+        "_Block": lambda: [E.own for _, E in A.terms],
+        "OfBasis": lambda: [E.own for E, *_ in A.trains],
+    }[type(A).__name__]()
+    assert all(own.in_one() is not None for own in trains)
+    if "basis" in kind:
+        assert len(trains) == 2  # as many as there are kinds of frames
+    x, v = cplx(*E.ishape, seed=1), cplx(*E.oshape, seed=2)
+    want = each_line(E, f, times, x)
+    assert off(A(x.to(device)), want) < 2e-6
+    a = torch.vdot(want.flatten(), v.flatten())
+    b = torch.vdot(x.flatten(), A.H(v.to(device)).cpu().flatten())
+    assert abs(a - b) < 1e-5 * want.norm() * v.norm()
+    assert off(A.N(x.to(device)), A.H(want.to(device))) < 3e-6
+
+
+@pytest.mark.skipif(not _runtime.jit_enabled(), reason="trains are not installed")
+@pytest.mark.parametrize("nz", [1, 4])
+@pytest.mark.parametrize("kind", SEVERAL)
+def test_solves_of_several_images_a_few_places_at_a_time(kind, nz, monkeypatch):
+    E, f, times = several(kind, nz, True)
+    A = mr.FieldCorrected(E, f, times)
+    b = A.H(A(cplx(*E.ishape, seed=1)))
+    got = mr.cg(A.N, b, lam=1.0, iters=80)
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    assert off(got, mr.cg(A.N, b, lam=1.0, iters=80)) < 1e-4
+    assert off(A.N(got) + got, b) < 1e-4
+
+
+@pytest.mark.skipif(not _runtime.jit_enabled(), reason="trains are not installed")
+def test_maps_kept_as_kernels_are_made_a_coil_at_a_time():
+    E, f, times = several("kernels", 4, True)
+    A = mr.FieldCorrected(E, f, times)
+    x = cplx(*E.ishape, seed=1)
+    want = A.N(x)
+    with mr.memory(slab=1):
+        assert off(A.N(x), want) < 1e-6
+        assert "slab(s) of 1" in A.own.in_one().normal.plan("cpu")

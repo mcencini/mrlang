@@ -1266,6 +1266,28 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   return true;
 }
 
+/// Lines along the last axis zero-filled at their end, transformed, multiplied by one real
+/// function of the frequency, and all of that back: the argument that has the function,
+/// or -1 for anything else.
+int convolvedLast(ArrayRef<Factor> factors) {
+  if (factors.size() != 5 || !undone(factors, 1) || factors[2].adjoint)
+    return -1;
+  // The sizes of the two are arguments of their own, alike as the product goes together.
+  auto pad = dyn_cast<PadOp>(factors[0].op), back = dyn_cast<PadOp>(factors[4].op);
+  if (!back || !back.getCorner() || factors[0].adjoint || !factors[4].adjoint)
+    return -1;
+  auto fft = dyn_cast<FFTOp>(factors[1].op);
+  auto by = dyn_cast<MultiplyOp>(factors[2].op);
+  if (!pad || !pad.getCorner() || !fft || fft.getCentered() || fft.getInverse() || !by)
+    return -1;
+  const int64_t rank = fft.getType().getDomain().getRank();
+  auto type = cast<RankedTensorType>(by.getWeights().getType());
+  if (fft.getAxes().size() != 1 || fft.getAxes()[0] != rank - 1 || type.getRank() != 1 ||
+      !type.getElementType().isF32())
+    return -1;
+  return argumentOf(by.getWeights());
+}
+
 /// The normal operator of flat images one behind the other -- frames that share
 /// their maps, or slices with maps of their own -- with a transform along the
 /// lines alone, since their weights are alike along the readout
@@ -1371,6 +1393,17 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
     if (!madeOf(factors[0], 3, 0, made))
       made.clear();
   }
+  // A convolution along the readout of the sums over the places.
+  int alongReadout = -1;
+  SmallVector<Factor> others;
+  if (factors.size() > 7) {
+    alongReadout = convolvedLast(factors.slice(2, 5));
+    if (alongReadout >= 0) {
+      others.assign(factors.begin(), factors.begin() + 2);
+      others.append(factors.begin() + 7, factors.end());
+      factors = others;
+    }
+  }
   const size_t count = factors.size();
   if (count < 4)
     return false;
@@ -1400,6 +1433,8 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   // of the plane and not behind it (_layout.py, Flat): the kernel of a plane.
   const unsigned lead = axis + k == d ? 1 : 0;
   if (lead && (d != 3 || axis < 1 || !made.empty()))
+    return false;
+  if (alongReadout >= 0 && lead)
     return false;
 
   size_t i = 2;
@@ -1501,6 +1536,10 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
          << "))\n\t\treturn 1;\n";
     }
   }
+  if (alongReadout >= 0)
+    os << "\n\tf.along_x = (const float*)a" << alongReadout << " + o" << alongReadout << ";\n"
+       << "\tf.filled = (unsigned)" << size(alongReadout, 0) << ";\n"
+       << "\tif (f.filled < f.nx)\n\t\treturn 1;\n";
   os << "\n\tf.transformed = " << (fft ? "true" : "false") << ";\n"
      << "\tf.scale = " << (fft ? "1.f / (float)f.P" : "1.f") << ";\n"
      << "\tf.coils = (size_t)" << size(made.empty() ? maps.arg : made[0], 0) << ";\n"

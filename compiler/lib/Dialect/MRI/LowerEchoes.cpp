@@ -55,6 +55,8 @@ struct Echoes {
   static constexpr int64_t TILE = 16, PART = 8;
   /// Threads a block may have: a card has 128 registers for each of so many.
   static constexpr int64_t MOST = 512;
+  /// Bytes of shared memory a block may have on any card.
+  static constexpr int64_t ROOM = 48 << 10;
 
   ImplicitLocOpBuilder b;
   EchoesKernelBufferOp op;
@@ -70,6 +72,7 @@ struct Echoes {
   Value div(Value x, Value y) { return b.create<arith::DivUIOp>(x, y); }
   Value rem(Value x, Value y) { return b.create<arith::RemUIOp>(x, y); }
   Value up(Value x, int64_t y) { return div(add(x, index(y - 1)), index(y)); }
+  Value up(Value x, Value y) { return div(add(x, sub(y, index(1))), y); }
   Value least(Value x, Value y) { return b.create<arith::MinUIOp>(x, y); }
   Value most(Value x, Value y) { return b.create<arith::MaxUIOp>(x, y); }
   Value below(Value x, Value y) {
@@ -153,22 +156,35 @@ struct Echoes {
     auto number = [&](Value table, ValueRange at) -> Value {
       return b.create<memref::LoadOp>(table, at);
     };
-    // As many coils a launch as a block has threads for, times all the runs.
-    Value groups = least(up(coils, kept), most(div(index(MOST / places), many), one));
-    // The runtime takes a block with one row of threads for a kernel of another kind.
-    groups = b.create<arith::SelectOp>(below(one, many), groups, most(groups, index(2)));
-    const Value together = mul(groups, kept), units = mul(groups, many);
-    const Value threads = mul(units, places);
     // Shared memory: the data (phase encode, coil, place), what the threads give
     // (phase encode, thread, place), both in pairs, and the field (phase encode, place).
+    // And the phases (run, phase encode, place), behind all runs' the steps.  In pairs a
+    // place there is room for `pairs`, of which a run for some coils takes PART, some
+    // coils' data TILE each, and the phases TILE a run, with the steps and the field.
+    const int64_t pairs = ROOM / 8 / places - TILE - TILE / 2;
+    // The runs that fit with one group of coils are a launch, or all of them do: 29 runs
+    // of 8 lines with 3 coils and 8 places.  A longer train takes several launches.
+    const int64_t fit = std::min((pairs - kept * TILE) / (TILE + PART), MOST / places);
+    const Value runs = up(many, up(many, fit));
+    // And as many coils as there are threads and room for.
+    Value groups = least(up(coils, kept), most(div(index(MOST / places), runs), one));
+    groups = least(groups, div(sub(index(pairs), mul(runs, TILE)),
+                               add(mul(runs, PART), index(kept * TILE))));
+    // The runtime takes a block with one row of threads for a kernel of another kind.
+    groups = b.create<arith::SelectOp>(below(one, runs), groups, most(groups, index(2)));
+    const Value together = mul(groups, kept), units = mul(groups, runs);
+    const Value threads = mul(units, places);
     const Value held = mul(together, TILE * places), given = mul(units, PART * places);
-    // And the phases (run, phase encode, place), behind all runs' the steps.
-    const Value angles = mul(add(many, one), TILE * places);
+    const Value angles = mul(add(runs, one), TILE * places);
     const Value there = mul(held, 8), further = add(there, mul(given, 8));
     const Value then = add(further, mul(angles, 8));
     const Value bytes = add(then, index(4 * TILE * places));
 
-    loop(zero, coils, together, [&](Value first) {
+    // Beyond an end the last entry is read again and zeros taken: no branch, which
+    // would wait for the entry.
+    auto inside = [&](Value i, Value end) { return least(i, sub(end, one)); };
+    loop(zero, many, runs, [&](Value begin) {
+      loop(zero, coils, together, [&](Value first) {
       auto launch = b.create<gpu::LaunchOp>(
           up(nx, places), alike, one, index(places), units, one,
           b.create<arith::IndexCastOp>(b.getI32Type(), bytes));
@@ -177,7 +193,9 @@ struct Echoes {
       const Value x = launch.getThreadIds().x, u = launch.getThreadIds().y;
       const Value me = add(mul(u, places), x);
       const Value left = mul(launch.getBlockIds().x, places), r = launch.getBlockIds().y;
-      const Value which = rem(u, many), mine = mul(div(u, many), kept);
+      // Among the runs of the launch and among all; the last launch may have fewer.
+      const Value here = rem(u, runs), mine = mul(div(u, runs), kept);
+      const Value which = inside(add(begin, here), many), is = below(add(begin, here), many);
       auto space = gpu::AddressSpaceAttr::get(b.getContext(),
                                               gpu::AddressSpace::Workgroup);
       Value room = b.create<gpu::DynamicSharedMemoryOp>(
@@ -196,9 +214,6 @@ struct Echoes {
       const Value byN = b.create<arith::DivFOp>(m.cst(1), n);
       const Value byO = b.create<arith::DivFOp>(m.cst(1), o);
 
-      // Beyond an end the last entry is read again and zeros taken: no branch, which
-      // would wait for the entry.
-      auto inside = [&](Value i, Value end) { return least(i, sub(end, one)); };
       const Value scale = op.getScale(), even = index(2);
       auto voxel = [&](Value z, Value y, Value x) -> Pair {
         if (!op.getPairs())
@@ -236,9 +251,9 @@ struct Echoes {
           Value j = div(i, index(places)), t = rem(j, index(TILE));
           Value k = div(j, index(TILE)), y = add(top, t);
           Value f = number(field, rem(i, index(TILE * places)));
-          Value run = below(k, many);
+          Value run = below(k, runs), of_ = inside(add(begin, k), many);
           auto either = [&](int64_t c, Value step) {
-            return m.select(run, number(op.getRuns(), {inside(k, many), index(c)}), step);
+            return m.select(run, number(op.getRuns(), {of_, index(c)}), step);
           };
           Value fromY = real(sub(y, div(ny, index(2))));
           Value fromZ = real(sub(z, div(nz, index(2))));
@@ -252,7 +267,7 @@ struct Echoes {
         auto at = [&](Value run) {
           return pair(phase, add(mul(add(mul(run, TILE), t), places), x));
         };
-        return {at(which), at(many)};
+        return {at(here), at(runs)};
       };
       auto held_ = [&](Value t, int64_t k) {
         return pair(data, add(mul(add(mul(t, together), add(mine, index(k))), places), x));
@@ -296,6 +311,7 @@ struct Echoes {
       for (int64_t d = 0; d < half; ++d) {
         auto weight = [&](int64_t i) {
           Value w = number(op.getWeights(), {which, index(i)});
+          w = m.select(is, w, m.cst(0));
           return there_ && back ? m.mul(w, w) : w;
         };
         Value after = weight(half + d), before = weight(half - 1 - d);
@@ -305,7 +321,7 @@ struct Echoes {
         for (int64_t k = 0; k < kept; ++k) {
           Value *v = &sums[s(k, d, 0)];
           Value c = add(add(first, mine), index(k));
-          Value good = both(below(c, coils), below(at, nx));
+          Value good = both(both(below(c, coils), is), below(at, nx));
           auto place = [&](Value c, int64_t line, Value at) {
             return SmallVector<Value>{c, r, which, index(line), at};
           };
@@ -396,8 +412,8 @@ struct Echoes {
               auto only = b.create<scf::IfOp>(both(below(y, ny), below(at, end)), false);
               OpBuilder::InsertionGuard guard(b);
               b.setInsertionPointToStart(only.thenBlock());
-              // What the coils before these gave is there already.
-              Value more = below(zero, first);
+              // What the coils and runs before these gave is there already.
+              Value more = below(zero, add(first, begin));
               Pair had = parts(number(out, {z, y, at}));
               Value re = m.add(all[0], m.select(more, had.re, m.cst(0)));
               Value im = m.add(all[1], m.select(more, had.im, m.cst(0)));
@@ -410,6 +426,7 @@ struct Echoes {
         });
       });
       b.create<gpu::TerminatorOp>();
+      });
     });
   }
 };

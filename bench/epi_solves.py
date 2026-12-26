@@ -25,7 +25,7 @@ sys.path[:0] = [
 
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
-from bench_epi import CASES, lattice, scene  # noqa: E402
+from bench_epi import CASES, lattice, on_ramps, scene  # noqa: E402
 from mrlang import _line_times  # noqa: E402
 from protocols import SPACING, field_map, measured  # noqa: E402
 
@@ -34,7 +34,7 @@ ITERS = {"l2": 10, "wavelet": 10, "tv": 5, "llr": 10}
 FRAMES = {"col32": 4, "caipi2mm": 16, "mb1mm": 32}
 
 
-def run(case, prior, field, images, seconds):
+def run(case, prior, field, images, seconds, ramps=False):
     shape, ry, rz, pf = CASES[case]
     maps, image = scene(shape, 12)
     mask = lattice(shape, ry, rz, pf)[:, :, None].float()
@@ -47,6 +47,8 @@ def run(case, prior, field, images, seconds):
         steps = (torch.arange(shape[1]) - shape[1] // 2) / ry
         times = SPACING[case] * steps[:, None]
         A = mr.FieldCorrected(A, field_map(shape), times)
+    if ramps:
+        A = on_ramps(A)
     b, N, iters = A.H(A(image)), A.N, ITERS[prior]
     w, step = 1e-3 * float(b.abs().max()), 1 / float(mr.max_eig(N, b))
     size, products = b.numel() * b.element_size(), iters
@@ -68,6 +70,7 @@ def run(case, prior, field, images, seconds):
     if images:
         memory = mr.memory(budget=int(images * size))
     row = {"case": case, "prior": prior, "field": field, "images": images}
+    row |= {"ramps": True} if ramps else {}
     with memory:
         _, one, row["normal MiB"] = measured(lambda: N(b), seconds / 3)
         x, row["ms"], row["MiB"] = measured(solve, seconds)
@@ -86,13 +89,14 @@ def main():
     parser.add_argument("--seconds", type=float, default=8)
     # A field map by transforms along the train, two tables, or matrices as they stand.
     parser.add_argument("--way", choices=("train", "tables", "matrices"))
+    parser.add_argument("--ramps", action="store_true", help="samples on ramps")
     a = parser.parse_args()
     if a.way == "matrices":
         _line_times.Lines.compiled = lambda self: False
     if a.way:
         _line_times.WAY = "train" if a.way == "train" else "tables"
     if a.case and a.prior and a.field is not None:
-        print(json.dumps(run(a.case, a.prior, a.field, a.images, a.seconds)))
+        print(json.dumps(run(a.case, a.prior, a.field, a.images, a.seconds, a.ramps)))
         return
     for case in [a.case] if a.case else FRAMES:
         for prior in [a.prior] if a.prior else PRIORS:
@@ -102,6 +106,7 @@ def main():
                     how += ["--seconds", str(a.seconds)]
                     how += ["--images", str(images)] if images else []
                     how += ["--way", a.way] if a.way else []
+                    how += ["--ramps"] if a.ramps else []
                     done = subprocess.run(
                         [sys.executable, __file__, *how], capture_output=True, text=True
                     )

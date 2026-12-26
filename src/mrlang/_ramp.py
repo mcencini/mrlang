@@ -261,6 +261,16 @@ class RampResampling(LinearOperator):
         new._lines = used.flatten().nonzero().flatten()
         return new
 
+    def _on_shape(self, shape: tuple[int, ...]) -> RampResampling:
+        """The same step on data of another shape, which ends in as many samples."""
+        new = object.__new__(RampResampling)
+        new.__dict__.update(
+            {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
+        )
+        new.ishape = shape
+        new.oshape = (*shape[:-1], self.oshape[-1])
+        return new
+
     def _at_once(self, device: torch.device) -> int:
         """Readouts taken at a time: on a card 64 MiB of them."""
         if device.type == "cpu":

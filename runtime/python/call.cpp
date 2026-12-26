@@ -30,7 +30,8 @@ namespace {
 /// What is asked of tensors, by name; made once.
 struct Names {
   PyObject *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype, *shape, *stride,
-      *level, *plain, *fused;
+      *level, *plain, *fused, *nbytes, *narrow, *contiguous, *resolve_conj, *resolve_neg, *copy_,
+      *add_;
 } names;
 
 /// Objects of PyTorch, handed over by `setup`.
@@ -472,12 +473,15 @@ PyObject *make(PyObject *of, Tuple stages, Tuple shape, PyObject *dtype, int dev
   return self.release();
 }
 
-PyObject *launch_new(PyTypeObject *type, PyObject *args, PyObject *) {
+/// A type's `tp_new` from a function whose first parameter is the type.
+template <auto F> PyObject *made(PyTypeObject *type, PyObject *args, PyObject *) {
   std::vector<PyObject *> given{reinterpret_cast<PyObject *>(type)};
   for (Py_ssize_t i = 0; i < PyTuple_Size(args); ++i)
     given.push_back(PyTuple_GetItem(args, i));
-  return Method<make>::fast(nullptr, given.data(), Py_ssize_t(given.size()));
+  return Method<F>::fast(nullptr, given.data(), Py_ssize_t(given.size()));
 }
+
+PyTypeObject *launch_type; // set when the module is made
 
 PyMethodDef launch_methods[] = {
     python<run>("run", "run(x, out, spend, add): the kernels on x, contiguous and of the planned "
@@ -489,13 +493,19 @@ PyMethodDef launch_methods[] = {
 
 PyType_Slot launch_slots[] = {
     {Py_tp_doc, const_cast<char *>("The kernels of one plan with their arguments packed.")},
-    {Py_tp_new, reinterpret_cast<void *>(launch_new)},
+    {Py_tp_new, reinterpret_cast<void *>(made<make>)},
     {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<Plan>)},
     {Py_tp_methods, launch_methods},
     {0, nullptr}};
 
 PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Holder<Plan>), 0, Py_TPFLAGS_DEFAULT,
                            launch_slots};
+
+} // namespace
+
+#include "walk.h"
+
+namespace {
 
 PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObject *transforms,
                 PyObject *forward, PyObject *counts) {
@@ -578,6 +588,7 @@ PyMethodDef functions[] = {
                                        "call begins after that has ended"),
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
                                                          "threads): bytes"),
+    answers<mrlang::slabs::fold_sums>("fold_sums", "fold_sums(lines, readout, coils, threads): bytes"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
     python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "
@@ -626,7 +637,11 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
       {&names.get_device, "get_device"}, {&names.requires_grad, "requires_grad"},
       {&names.dtype, "dtype"},           {&names.shape, "shape"},
       {&names.stride, "stride"},         {&names.level, "_current_level"},
-      {&names.plain, "plain"},           {&names.fused, "fused"}};
+      {&names.plain, "plain"},           {&names.fused, "fused"},
+      {&names.nbytes, "nbytes"},         {&names.narrow, "narrow"},
+      {&names.contiguous, "contiguous"}, {&names.resolve_conj, "resolve_conj"},
+      {&names.resolve_neg, "resolve_neg"}, {&names.copy_, "copy_"},
+      {&names.add_, "add_"}};
   for (const auto &[to, name] : all)
     if (!(*to = PyUnicode_InternFromString(name)))
       return nullptr;
@@ -635,6 +650,7 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
     return nullptr;
   const std::pair<const char *, PyType_Spec *> types[] = {
       {"Launch", &launch_spec},
+      {"Walk", &walk_spec},
       {"Step", &step_spec},
       {"Compiled", &compiled_spec},
       {"Cut", &cut_spec},
@@ -645,6 +661,8 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
       Py_XDECREF(type);
       return nullptr;
     }
+    if (spec == &launch_spec)
+      launch_type = reinterpret_cast<PyTypeObject *>(type);
     if (spec == &compiled_spec)
       compiled_type = reinterpret_cast<PyTypeObject *>(type);
     if (spec == &cut_spec)

@@ -444,6 +444,12 @@ sines 0.7. Runs of 10 lines with 3, 4 or 6 coils a thread, tried on the A40, too
 present shape without a known phase, and gained at most 10 % at the smaller protocols: they are not built. A transform
 along the train in place of the sums keeps its grid in shared memory, which is the limit already.
 
+A block has all runs of the train and as many coils as there is shared memory for, 48 KiB on every card. With 3 coils a
+thread that is 29 runs of 8 lines; a longer train takes several launches, each with a part of the runs, and adds up their
+images. Before, a block had all runs and as many coils as it had threads for, too much from 12 runs with 10 coils and 21 with 4 on (162
+lines, 4 coils): the driver refused the launch. `src/tests/blocks_on_host.py` runs what the compiler writes for a card
+with NumPy, all threads in step, and checks sums, bounds and shared memory for 1 to 128 runs and 1 to 64 coils.
+
 #### Images known to be real
 
 With a known phase the image is real, and a complex solver carries zeros. On a card `mr.cg` keeps two neighbours along the
@@ -469,7 +475,90 @@ take the memory of those lines, here one. The maps, the pattern and the field ma
 plans made of them for the first frame serve all. ADMM
 keeps pairs too: its finite differences and its shrinkage work on real numbers there. FISTA still has complex images.
 
-A series of images shares the maps, the mask and the field map: `mr.Sense(maps, (frames,
+Slices excited together (`sets=True`) are an echo train too where their phases go on evenly from slice to slice, which
+blips do. A phase that a slice has on every line, such as that of its band in the pulse, goes into its maps first
+(`_own_phases`); and slices without blips, or the two maps of ESPIRiT, are added after the transform and not before
+(`_slices_apart`). `A.N` at 4 x 240 x 240, 12 coils, 4 cores: 58 to 5 ms with such phases, and 74 to 6 ms without blips,
+which went by time segments. Their solves on a card have images of known phase in half the size as well.
+
+#### Beside one image: frames, a basis, sets of maps, maps kept as kernels
+
+`FieldCorrected` took the echo train for one image, or for frames with the same lines, and time segments for the rest: 36
+to 200 small kernels. All of them are trains now (`_line_times.with_line_times`), exact, and one kernel for every frame:
+
+- Frames with other lines, other times or a field map of their own: one encoding for each kind, the frames laid beside
+  one another by `Block`. A solve goes a frame at a time where nothing couples them.
+- A basis over the frames (`OfBasis`): the image of a frame is made of the coefficients, encoded and added back, one frame
+  at a time. Frames with the same lines and times are encoded only as often as there are coefficients: with `Phi = Q R`
+  for these frames, `Q^H Q` cancels in `A^H A`, so 40 repeats with 5 coefficients are 5 encodings.
+- Sets of maps are more partitions. Those of a second set fall on the same ones of the first, as folded partitions do, so
+  the kernel is the same and only the place of a partition among the samples is another.
+- Maps kept as k-space kernels: the planner of slabs makes the maps of some coils at a time, for any budget, as it does
+  without a field map.
+
+16 x 128 x 128, 8 coils, 4 cores, ms / MiB added (`bench/epi_beside.py`), with six frames and four coefficients:
+
+| | `A^H A` before | now | 10 CG before | now |
+|---|---|---|---|---|
+| one image | 6 / 2 | 5 / 2 | 80 / 0 | 68 / 1 |
+| frames of two shots | 642 / 108 | 28 / 11 | 5442 / 156 | 291 / 49 |
+| the same as six echoes, each with times of its own | 2385 / 96 | 32 / 11 | 21181 / 144 | 285 / 50 |
+| a basis over frames of two shots | 941 / 104 | 32 / 8 | 8974 / 136 | 353 / 0 |
+| a basis over frames with the same lines | 868 / 104 | 23 / 8 | 8452 / 136 | 270 / 1 |
+| two sets of maps | 123 / 21 | 8 / 4 | 1196 / 35 | 99 / 1 |
+| two sets and a basis | 830 / 111 | 56 / 16 | 9701 / 176 | 741 / 4 |
+| maps kept as kernels | 85 / 19 | 4 / 2 | 811 / 33 | 47 / 5 |
+
+A solve with a basis or two sets goes a few places along the readout at a time, as one of an image does (`Apart`). At 32
+x 256 x 256 with 12 coils that takes 2.6 s and 80 MiB for ten steps with a basis, and the whole volume 3.6 s and 400 MiB;
+at 16 x 128 x 128 it is up to 20 % slower than the whole volume, for a tenth of the memory.
+
+Time segments are left to what is no train: lines that do not go on evenly beside frames, a basis, sets or kernels, and
+maps that are learned beside them. With hundreds of frames, all with lines of their own, and few coefficients, segments
+would do fewer transforms; the trains are taken all the same, as they are exact and hold one frame.
+
+#### Samples on ramps inside a solve
+
+`E = S @ A` has its samples where the ramps of the readout gradient take them (`S`, a matrix along the readout), and in
+`E.N` the product `S^H S` is one `n x n` matrix between the lines' mask and its adjoint. That matrix kept the mask from
+being read with the transforms beside it, so every coil went to its whole grid and back. `_lattice._between_lists` puts
+lists of the acquired lines on both sides of the matrix; each side then takes its short transforms, or the echo train's
+own kernel with a field map (`LineTimes.on_lines`), and only the lines of the coils are held in between. Masks that differ
+from frame to frame, or keep more than three quarters of the lines, stay on the grid; so does the row of phases of slices
+excited together without a field map, whose resampling already skips the lines left out.
+
+Whole solves, 12 coils, known phase, 4 cores, ms / MiB added, before and after (`bench/epi_solves.py --ramps`):
+
+| | 10 CG | total variation, 5 ADMM |
+|---|---|---|
+| 32 x 432 x 496 | 3892 / 791 to 2071 / 458 | 6300 / 871 to 3983 / 543 |
+| the same with a field map | 6136 / 2266 to 2695 / 605 | 9818 / 2397 to 4385 / 726 |
+| 90 x 128 x 128 | 824 / 191 to 465 / 112 | 1286 / 219 to 740 / 133 |
+| 4 x 240 x 240 | 54 / 53 to 40 / 14 | |
+| the same with a field map | 117 / 105 to 77 / 22 | |
+
+The same on an A40 (`bench/epi_whole.py --ramps`), and what the samples cost that are on the grid already:
+
+| 32 x 432 x 496 | before | now | no ramps |
+|---|---|---|---|
+| `A^H A` | 18.0 / 253 | 9.3 / 118 | 4.5 / 108 |
+| 10 CG | 187 / 359 | 98.8 / 301 | 50.8 / 239 |
+| total variation | 289 / 398 | 157 / 341 | 84.8 / 279 |
+| `A^H A` with a field map | 31.1 / 1256 | 14.5 / 232 | 9.4 / 105 |
+| 10 CG with a field map | 342 / 2147 | 155 / 474 | 110 / 131 |
+| total variation with a field map | 522 / 2186 | 241 / 514 | 174 / 183 |
+
+At 4 x 240 x 240, 10 CG 11.9 / 53 to 4.3 / 9, with a field map 22.8 / 74 to 18.5 / 14.
+
+Tried and not built:
+
+- `F_x^H S^H S F_x` is a real convolution along the readout of the image (to 1e-14), which would drop the transforms along
+  the readout. They are about 8 % of the product, and it needs kernels of its own.
+- Resampling a frame once, outside a solve, with the samples near a point taken as they are and 8 numbers for each group
+  far from it: 0.31 of the products at 496 and 0.36 at 400 for an error of 3e-7, where the symmetric matrix has 0.5. In C++
+  on 4 cores 24 to 11 ms at 496, but about 1 of the 10 ms of a frame on a card.
+
+Where a series of images shares the mask and the field map as well as the maps, `mr.Sense(maps, (frames,
 *shape))` under `mr.FieldCorrected` makes the tables once for all frames. Before, a series
 went by time segments, 20 whole transforms a frame: 8 frames of 4 x 240 x 240, `A.N` 4934
 ms / 253 MiB, now 203 / 41. Ten iterations with a locally low-rank prior over 32 frames
@@ -482,6 +571,12 @@ as mri-nufft chooses, 746 ms for `A.N`.  15 segments are enough there for an err
 
 Times that change along the readout, or a trajectory, still go by segments:
 `segments=-1` takes as few as stay within `tolerance` (1e-4) of the exact phase.
+
+What that leaves, against an estimate of the least (bytes moved at the rate the A40 reaches): `A.N` with
+ramps 9.3 ms for 2.2 (4 times), an iteration of conjugate gradients 3.5 times, without ramps 2.4 times.
+This is the largest gap among the echo planar cases. The matrix of the ramps reads and writes the volume in
+passes of its own; only a readout that is transformed and resampled inside the kernel of the lines would
+save them.
 
 ### Training on them
 
@@ -571,6 +666,10 @@ reads (lines alone, 32 x 432 x 496: 14.2 to 9.3 ms).
 Frames below 8 MiB go to the card and back several at a time, up to 8 (slice GRAPPA, median of five runs in turns, one
 at a time and now: grid 1.37 and 0.90 ms, 5 and 21 MiB; lines alone 1.09 and 0.68, 5 and 24; runs differ by up to
 40 % from the median). The volumes are one run each.
+The product for 4 x 240 x 240 is at its end on the A40: 0.18 ms when each is waited for, 0.12 in a series, and its
+kernels run for 117 of 131 us. In such a series the card stood idle for half the time, waiting for copies between
+arrays of the host, 0.4 to 0.6 ms a frame. Copies by 1 to 16 threads of our own were tried on that server: 1.6 MB in
+0.08 to 0.10 ms by eight against 0.085 by PyTorch, 0.05 to 0.08 by sixteen; not kept.
 The calibration takes 132, 81 and 130 ms on the card, once a series, more than half of it the kernels taken into the
 maps.
 
