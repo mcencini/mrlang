@@ -878,7 +878,7 @@ struct CardMatrix {
   int64_t axis, rank;
   bool adjoint, complexWeights, varies;
   Value w, out, sums, terms;
-  int64_t kept, sharing, along, held; // see the pass's options
+  int64_t kept, sharing, along; // see the pass's options
   /// Whether the matrix is its own mirror image, and where the middles lie: on a place
   /// (i and n - i belong together) or between two (i and n - 1 - i).
   bool mirrored = false, sumsOn = false, termsOn = false;
@@ -1034,7 +1034,7 @@ struct CardMatrix {
   /// thread.  It copies the data and the entries of some terms into shared memory, and
   /// multiplies there, as Goto's matrix product does with a processor's caches.  Read as
   /// they are needed, each term has the threads wait for the card's memory once; here
-  /// they wait once for `held` terms, 32.
+  /// they wait once for 32 terms.
   ///
   /// A matrix that is its own mirror image, w[k, j] = w[K - k, J - j], is two of half the
   /// size each way: with e and o the halves of w[k, j] + w[k, J - j] and of their
@@ -1044,7 +1044,7 @@ struct CardMatrix {
     const int64_t across = 16, down = BLOCK / across;
     const int64_t halves = mirrored ? 2 : 1;
     const int64_t parts = complexWeights || mirrored ? 2 : 1;
-    const int64_t some = held / halves, lines = kept * across;
+    const int64_t some = 32 / halves, lines = kept * across;
     // Neighbouring terms lie a pair, and an entry, further than a power of two, so that
     // the 32 threads that write a line's terms at once meet different banks.
     const int64_t next = lines + 1, nextEntry = down + 1;
@@ -1079,17 +1079,15 @@ struct CardMatrix {
     Value lineBlocks = tiles(b, to[axis - 1], lines), blocks = lineBlocks;
     for (int64_t d = 0; d < axis - 1; ++d)
       blocks = b.create<arith::MulIOp>(blocks, to[d]);
-    // The card starts the blocks of all sums of some lines side by side, so that they
-    // find those lines in its cache; it would read them for each tile of sums otherwise.
     auto launch = b.create<gpu::LaunchOp>(
-        tiles(b, sums, down * rows), blocks, one, index(across), index(down), one, Value(),
+        blocks, tiles(b, sums, down * rows), one, index(across), index(down), one, Value(),
         Type(), ValueRange(), TypeRange{shared(some * next, pair), shared(some * nextEntry, wide)});
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPointToStart(&launch.getBody().front());
     Value data = launch.getWorkgroupAttributions()[0];
     Value entries = launch.getWorkgroupAttributions()[1];
     Value ofLines = launch.getThreadIds().x, ofSums = launch.getThreadIds().y;
-    Value place = launch.getBlockIds().y;
+    Value place = launch.getBlockIds().x;
     SmallVector<Value> at(rank);
     Value firstLine = mul(rem(place, lineBlocks), lines);
     place = div(place, lineBlocks);
@@ -1098,7 +1096,7 @@ struct CardMatrix {
       if (d)
         place = div(place, to[d]);
     }
-    Value firstSum = mul(launch.getBlockIds().x, down * rows);
+    Value firstSum = mul(launch.getBlockIds().y, down * rows);
     Value thread = add(mul(ofSums, across), ofLines);
     Value nothing = b.create<arith::ConstantOp>(b.getFloatAttr(real, 0.0));
 
@@ -1141,7 +1139,7 @@ struct CardMatrix {
       OpBuilder::InsertionGuard guard(b);
       b.setInsertionPointToStart(sum.getBody());
       Value first = sum.getInductionVar();
-      // The data, `held` terms of a line at once.
+      // The data, 32 terms of a line at once.
       each(some * lines / BLOCK, data, [&](Value n) -> Element {
         Value t = rem(n, index(some)), l = div(n, index(some));
         Value line = add(firstLine, l), j = add(first, t);
@@ -1434,10 +1432,6 @@ struct LowerMatrixPass
                        llvm::cl::desc("Numbers of such a matrix from which a thread has "
                                       "`pairs` of them, not 2"),
                        llvm::cl::init(100000)};
-  Option<int64_t> held{*this, "held",
-                       llvm::cl::desc("Terms of a tile a block copies into shared "
-                                      "memory at once, a power of two"),
-                       llvm::cl::init(32)};
   StringRef getArgument() const final { return "mri-lower-matrix"; }
   StringRef getDescription() const final {
     return "Write products with a matrix along one axis as loops over registers";
@@ -1505,7 +1499,7 @@ struct LowerMatrixPass
                         bool(weights)))
         return;
       CardMatrix made{b,     factors, axis, rank, adjoint, bool(weights), trail > 0,
-                      w,     out,     {},   {},   sums, coils, along, held};
+                      w,     out,     {},   {},   sums, coils, along};
       if (!made.possible())
         return;
       if (auto how = mark->getAttrOfType<IntegerAttr>("mri.mirrored"); how && !weights) {
