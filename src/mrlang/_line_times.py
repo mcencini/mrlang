@@ -108,8 +108,8 @@ def _period(times: torch.Tensor, lines: torch.Tensor) -> int | None:
     return None
 
 
-#: Half of the lines in a run of ``Echoes``, and the runs that a block of a card holds.
-HALF, RUNS = 4, 48
+#: Half of the lines in a run of ``Echoes`` on a card.
+HALF = 4
 #: The lines of a shot that a processor's kernel has a grid for (common/echoes.h).
 LONGEST = 890
 #: How a processor applies ``A^H A``, by name, for comparisons: "train" (``_Train``) or
@@ -157,7 +157,7 @@ def _train(times, lines, kz, size, around: int, ny: int, whole: bool = False):
             middle = (times[i::shots][:long] - time * along).mean() + odd / 2 * time
             ky, z = 2 * (float(lines[i]) - ny // 2) + odd * line, 2 * begin
             runs.append((float(middle), ky, z + odd * part))
-    if len(runs) > RUNS or (whole and long > LONGEST):
+    if whole and long > LONGEST:
         return None
     steps = torch.tensor([time / 2, line, part])
     return torch.tensor(runs), torch.stack(weights).float(), steps, slots, taken
