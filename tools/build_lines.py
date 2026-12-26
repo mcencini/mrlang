@@ -57,6 +57,7 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     units = []
     seen = set()
     ops = build_kernels.catalog() + build_kernels.model_catalog()
+    ops += build_kernels.grid_catalog()
     for text, even in build_kernels.both_parities(ops):
         # The pass decides which forms it takes.  A form with a centred
         # transform is taken in its even spelling (the lengths the kernels
@@ -351,7 +352,7 @@ def main() -> None:
         theirs = "fold_planes(", "Made maps"
         units = [u for u in units if not any(t in u.read_text() for t in theirs)]
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
+            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)
@@ -360,7 +361,7 @@ def main() -> None:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
-            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "blocks")]
+            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "blocks", "grid")]
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-I", str(lines)]
         if args.dx:
@@ -416,7 +417,7 @@ def main() -> None:
         os.replace(tmp, dst)
         _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
-        shared = 1 if args.dx else 4  # support, fold, wavelet, blocks
+        shared = 1 if args.dx else 5  # support, fold, wavelet, blocks, grid
         print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
 
 

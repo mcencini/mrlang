@@ -30,6 +30,7 @@ from ._autograd import (
     remember,
 )
 from ._call import extension
+from ._gridded import Samples as SamplesOfGrid
 from ._linop import (
     _DERIVED,
     FFT,
@@ -116,6 +117,7 @@ class _Points:
             #: goes on reading in a form of its own, if its kernels are used.
             self.places, self.radians = k.contiguous(), None
             self.touched: torch.Tensor | None = None
+            self.framed = None  # ``grid``
             self.seen_on = None
             self.version = self.places._version
             ptrs = [self.places.data_ptr(), (ctypes.c_float * 3)(*turns)]
@@ -225,6 +227,54 @@ class _Points:
                 return
             self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
         how.touched = self.touched.data_ptr()
+
+    def grid(self) -> tuple[tuple[int, ...], list[torch.Tensor]] | None:
+        """The fine grid of a volume, (z, y, x), and the kernel's transform along each
+        axis at 0, 1, ... steps from the middle; None where the compiler's kernels do
+        not take these samples (``_gridded``)."""
+        if self.kind != "cuda" or len(self.given[1]) != 3:
+            return None
+        if self.framed is None:
+            with torch.cuda.device(self.device):
+                kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, None)
+                if kept < 0:
+                    raise RuntimeError(self._error().decode())
+                size, lines = (ctypes.c_int64 * 3)(), []
+                self.framed = False
+                if not self.lib.mrlang_cuda_nufft_grid(self.handle, size):
+                    return None
+                for axis, n in enumerate(self.given[1]):
+                    line = torch.empty(n // 2 + 1)
+                    at = ctypes.c_void_p(line.data_ptr())
+                    if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
+                        raise RuntimeError("the kernel's transform could not be read")
+                    lines.append(line)
+                self.framed = tuple(size), lines
+        return self.framed or None
+
+    def between(self, both: bool):
+        """What a kernel of the compiler's is told of these samples, sorted and with a
+        fine grid, and the arrays that must live until it is launched.  ``both``: there
+        and back, with the samples of one image between."""
+        how = _Transform(transforms=1)
+        how.stream = torch.cuda.current_stream().cuda_stream
+        size = 8 * math.prod(self.grid()[0])
+        room = self._plan(how)
+        if room is None or room.numel() < size:
+            room = torch.empty(size, dtype=torch.uint8, device=self.device)
+        self._look(how)
+        told, held = SamplesOfGrid(), [room]
+        if not self.lib.mrlang_cuda_nufft_samples(
+            self.handle, ctypes.byref(told), how.touched, how.known, how.stream
+        ):
+            return None
+        told.grid = room.data_ptr()
+        if both:
+            held.append(
+                torch.empty(8 * self.count, dtype=torch.uint8, device=self.device)
+            )
+            told.between = held[-1].data_ptr()
+        return told, held
 
     def _size(self, how: _Transform) -> int:
         size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
@@ -2599,6 +2649,17 @@ class _SenseNUFFT(LinearOperator):
         ):
             return None
         return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
+
+    @staticmethod
+    def joined(order: list, device: torch.device) -> list:
+        """``order``, in order of application, with its pairs as one step each."""
+        order, i = list(order), 0
+        while i + 1 < len(order):
+            fused = _SenseNUFFT.match(order[i], order[i + 1], device)
+            if fused is not None:
+                order[i : i + 2] = [fused]
+            i += 1
+        return order
 
     def _apply_native(self, x: torch.Tensor, into=None, add=False) -> torch.Tensor:
         """``add``: to what ``into`` holds, which must then be fit to take it."""
