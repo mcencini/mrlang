@@ -15,8 +15,8 @@ Of 200 random encodings, the normal operator of 115 is one kernel. The other 85:
 
 These products, with 35 protocols and with A and its adjoint, lack 60 different kernels:
 
-- 40 have the transforms, axes and zero-filling of a kernel that exists. Only the weights
-  beside them differ (maps, phases, patterns, real parts).
+- 40 have the transforms and zero-filling, in the same order, of a kernel that exists. The
+  weights beside them differ (maps, phases, patterns, real parts), or an axis.
 - 19 have no transform at all, such as a phase times the maps.
 - 1 needs passes that no kernel has (zero-filling around a centred 2-D transform with a basis
   on both sides).
@@ -58,7 +58,47 @@ So on a processor:
   as three kernels: the table was up to half slower there (two weights on 192^3: 253 against 381 ms).
 - The table is 0 to 13 % behind a compiled kernel on flat images and 4 to 17 % on volumes.
 
-On a card: CARD
+On an A40 (run any-product-3, commit 30889241, one round of 15 runs, smallest in ms; images
+agree to 5e-7):
+
+| | today | compiled | table |
+|---|---|---|---|
+| 256^2, 12 coils, normal operator | 0.15 | 0.21 | 0.32 |
+| 320^2, 32 coils, normal operator | 0.68 | 0.63 | 0.80 |
+| with a weight at the samples | 0.93 | 0.64 | 0.83 |
+| 192^3, 8 coils, normal operator | 13.5 | 13.7 | 16.1 |
+| with a phase | 14.2 | 15.7 | 18.5 |
+| with two weights at the image | 14.9 | 18.2 | 20.9 |
+| with a real part and a phase | 14.5 | no rule | 18.6 |
+| with a phase, pattern of whole lines | 7.9 | 15.8 | 19.1 |
+| with a weight at the samples | 20.6 | 14.5 | 16.4 |
+| with a phase and a weight there | 21.0 | 16.3 | 19.5 |
+
+PyTorch's peak of "today" at 192^3 goes from 54 MiB (normal operator) to 162 and 216 MiB with
+a weight at the samples. What "compiled" and "table" hold there was not measured. The same
+picture as on a processor, and clearer:
+
+- The table costs 13 to 39 % against a compiled kernel (more on 256^2): it is no general
+  replacement for the compiled kernels.
+- Weights at the image are better in kernels of their own than in the product's kernel.
+- Only a cut between the coils' images is worth a repair.
+
+## The cheaper repair: multiply neighbouring weights once
+
+Three weights that stand side by side at the samples (pattern, weight, pattern) are one
+weight. Multiplied before the first call, the product is one that the list has. Four cores,
+a real weight at the samples, smallest in ms, same images bit for bit:
+
+| | today | multiplied before |
+|---|---|---|
+| 256^2, 12 coils | 1.65 | 1.19 |
+| 128^3, 8 coils | 88.9 | 47.8 |
+| 192^3, 8 coils | 322 | 206 |
+| 192^3 with a phase | 334 | 211 |
+
+It costs one array of the image's size (27 MiB at 192^3) and 27 ms once, and saves the
+images of all coils. It must not be done for weights that are learned, or it has to be
+done again after each change. A complex weight needs one more entry in the list.
 
 ## Size
 
@@ -80,18 +120,32 @@ would take 6 to 22 MB, an estimate. On a processor one is 640 KB before packing 
   39 MB packed, for every platform. The fast line kernels are C++ and would need a C++
   compiler as well.
 
+## What the 41 missing products with a transform need
+
+| | products |
+|---|---|
+| weights and real parts at the outer ends in kernels of their own; the rest is on the list | 30 |
+| a kernel with the same factors in the same places, other types or axes | 4 |
+| new passes or places: wave encoding with a basis (6), zero-filling with bases (1) | 7 |
+
+At the image such an end costs one short pass (5 % on the A40 at 192^3). At the samples of A
+or its adjoint it runs over the coils' data, which are in memory anyway there.
+
 ## Proposal
 
-1. `mri-emit-lines` writes one table kernel for each of the 131 ways through the transforms
-   instead of one kernel for each product. The run time fills the table from the product
-   that the rules leave.
-2. The planner takes it wherever a product would otherwise be cut between the coils' images.
-   Factors at the image alone stay kernels of their own on a processor.
-3. The kernels compiled for the most common products stay, where they are faster.
-4. One more table kernel without a transform, for products of weights alone.
-5. No compiler on the user's machine.
+1. A rule in `NormalRules.cpp`: fixed weights side by side become one weight.
+2. A rule or the planner: weights and real parts at the image's end stay outside the
+   kernel. After both, a product is one of a finite set, whatever the user writes: a way
+   through the transforms (131 today) with at most one weight in each place.
+3. The list of `tools/build_kernels.py` is made from that set, not written by hand: every
+   way with every type of weight in each place. The 11 products of the last two rows
+   are the first to add.
+4. The random encodings test it: none may be cut between the coils' images, unless the
+   cost model chose so. New ones each time.
+5. The table kernels only as a net below that, if the random encodings still find gaps.
+6. No compiler on the user's machine.
 
 ## Not done
 
-Matrices (a basis, segments) as entries of the table: they are part of the 131 ways here.
-Wavelets, wave encoding and shears beside new weights are counted but were not timed.
+The two rules. The multiplied weight on a card. Memory of the trial's kernels on a card.
+Wavelets and shears beside new weights are counted but were not timed.
