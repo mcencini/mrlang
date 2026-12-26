@@ -12,6 +12,7 @@ prints its time and the peak memory beyond what it started with::
     python bench_volume_t1.py FOLDER steps [cpu|cuda] [8G]
     python bench_volume_t1.py FOLDER compare
 
+``GRIDS=5,1``: 5 Newton steps on half the side, then 1 on the full grid.
 ``SOLVER=voxelwise``: the steps by ``mr.Voxelwise``, ``LAST=40`` the last one by so
 many of ``fista``'s iterations.  192^3 on an A40, and the medians of T1 for 0.4, 0.9
 and 1.6 s: ``fista`` 234 s, 2852 MiB, +1.6, -0.8, -0.1 %; ``voxelwise`` in 4 steps
@@ -26,7 +27,7 @@ import mrlang as mr
 import torch
 from bench_bart_t1 import limited
 from bench_nlinv import Watch, scene
-from mrlang.tools import nlinv
+from mrlang.tools import coarse_to_fine, nlinv
 
 IMAGES, COILS, GAP = 40, 8, 0.1  # s between images
 #: T1 (s), what the readout leaves of it (R1* / R1), and the amplitude.
@@ -41,6 +42,10 @@ WAY = {"toeplitz": {"gridded": False}.get(os.environ.get("WAY"), "auto")}
 
 def times() -> torch.Tensor:
     return GAP * (torch.arange(IMAGES) + 0.5)
+
+
+def model(spatial):
+    return mr.LookLocker(times(), spatial)
 
 
 def truth(n: int):
@@ -82,7 +87,7 @@ def data(n: str = "48") -> None:
 def problem(device: str):
     scan = torch.load("scan.pt")
     y, traj, spatial = scan["y"].to(device), scan["traj"].to(device), (scan["n"],) * 3
-    G = mr.JointCoils(mr.LookLocker(times(), spatial), COILS)
+    G = mr.JointCoils(model(spatial), COILS)
     return y, traj, spatial, G
 
 
@@ -136,21 +141,23 @@ def start(y: torch.Tensor, traj: torch.Tensor, G, unit: float) -> torch.Tensor:
 def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None:
     y, traj, spatial, G = problem(device)
     P = mr.priors
-    maps = P.Parts((1, P.RealAbove()), (2, None))
-    maps = P.Successive(P.Wavelet((-3, -2, -1), 1.0, joint_axes=0), maps)
-    prior = P.Parts((3, maps), (G.pages, None))
-    ridge = torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1, 1)
+    prior = P.Parts((1, P.RealAbove()), (2, None))
+    prior = P.Successive(P.Wavelet((-3, -2, -1), 1.0, joint_axes=0), prior)
     given = [int(v) for v in steps.split("x") if v]
-    short = dict(zip(("iters", "cg_iters"), given, strict=False))
+    how = SETTINGS | dict(zip(("iters", "cg_iters"), given, strict=False))
+    grids = os.environ.get("GRIDS", str(how.pop("iters")))
+    if os.environ.get("SOLVER") == "voxelwise":
+        how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
         x0 = start(y, traj, G, data / psf)
-        F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
-        how = {"prior": prior, "ridge": ridge} | SETTINGS | short
-        if os.environ.get("SOLVER") == "voxelwise":
-            how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
-        x = mr.irgnm(F, y.mul_(data), x0, **how)
+        x = coarse_to_fine(
+            *(G, y.mul_(data), traj, x0, model, [int(v) for v in grids.split(",")]),
+            **dict(weight=psf, encoding=WAY, prior=prior),
+            **how,
+        )
     if spatial[0] <= 48:  # holds the images of all coils
+        F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
         print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
     p = x[: G.maps]
     torch.save(G.model.T1(p).cpu(), "T1.pt")

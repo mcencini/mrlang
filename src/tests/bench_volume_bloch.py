@@ -28,6 +28,7 @@ from bench_bart_t1 import limited
 from bench_nlinv import Watch, scene
 from bench_volume_t1 import COILS, IMAGES, WAY, begun, scaled, spokes
 from bench_volume_t1 import SETTINGS as T1_SETTINGS
+from mrlang.tools import coarse_to_fine
 
 PULSES, TR, FLIP = 20, 5e-3, math.radians(45)  # pulses an image
 #: T1 (ms), T2 (ms), M0
@@ -100,85 +101,24 @@ def start(y, traj, G, unit: float) -> torch.Tensor:
     return x
 
 
-def coarser(y, traj, G, side: int):
-    """The data and the unknowns on a grid of ``side``: the centre of k-space.  The
-    coils' maps are as smooth as on the full grid, so that their coefficients are the
-    same but for a factor."""
-    n = G.ishape[-1]
-    spatial = (side,) * 3
-    smooth = mr.SmoothMaps(COILS, spatial, 880.0 * (side / n) ** 2)
-    spoke = traj[0, : 2 * n].norm(dim=-1) < side / 2  # the same of every spoke
-    y, traj = (v.unflatten(-1 - k, (-1, 2 * n)) for k, v in enumerate((y, traj)))
-    y, traj = y[..., spoke].flatten(-2), traj[..., spoke, :].flatten(-3, -2)
-    small = mr.JointCoils(model(spatial), COILS, smooth)
-    return y.contiguous(), traj.contiguous(), small
-
-
-def between(x, G, to) -> torch.Tensor:
-    """The unknowns ``x`` of ``G`` for another grid: only the centre of k-space of
-    the maps on a smaller one, their linear interpolation on a larger one."""
-    n, m = G.ishape[-1], to.ishape[-1]
-    out = torch.zeros(to.ishape, dtype=x.dtype, device=x.device)
-    to.coefficients(out).copy_(G.coefficients(x) * (m / n) ** 1.5)
-    if m < n:
-        middle = (slice(n // 2 - m // 2, n // 2 - m // 2 + m),) * 3
-        for k in range(3):
-            v = torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(x[k])))[middle]
-            v = torch.fft.fftshift(torch.fft.ifftn(torch.fft.ifftshift(v)))
-            out[k] = v * (m / n) ** 3
-        return out
-    at = (torch.arange(m, device=x.device) - m // 2) * (n / m) + n // 2
-    low = at.floor().long().clamp(0, n - 1)
-    high, part = (low + 1).clamp(max=n - 1), at - low
-    for k in range(3):
-        v = x[k]
-        for axis in range(3):
-            weight = part.view(-1, *(1,) * (2 - axis))
-            v = torch.lerp(
-                v.index_select(axis, low), v.index_select(axis, high), weight.to(v)
-            )
-        out[k] = v
-    return out
-
-
-def solve(y, traj, G, x, first: int, how) -> torch.Tensor:
-    """Newton steps from ``x``, with the prior's weight as in step ``first`` of a
-    fit.  Scales ``y``."""
-    P = mr.priors
-    maps = P.Parts((2, P.RealAbove(1e-3)), (1, None))
-    maps = P.Successive(P.Wavelet((-3, -2, -1), 1.0, joint_axes=0), maps)
-    prior = P.Parts((3, maps), (G.pages, None))
-    ridge = torch.tensor([0.0] * 3 + [1.0] * G.pages).reshape(-1, 1, 1, 1)
-    how = {"prior": prior, "ridge": ridge} | SETTINGS | how
-    for _ in range(first):
-        left = how["alpha"] - how["alpha_min"]
-        how["alpha"] = left / how["redu"] + how["alpha_min"]
-    if os.environ.get("SOLVER") != "fista":
-        how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
-    data, psf = scaled(y, traj, G.ishape[1:])
-    F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
-    return mr.irgnm(F, y.mul_(data), x, **how)
-
-
 def fit(device: str = "cpu", budget: str | None = None, steps: str = "") -> None:
     y, traj, spatial, G = problem(device)
+    P = mr.priors
+    prior = P.Parts((2, P.RealAbove(1e-3)), (1, None))
+    prior = P.Successive(P.Wavelet((-3, -2, -1), 1.0, joint_axes=0), prior)
     given = [int(v) for v in steps.split("x") if v]
-    how = dict(zip(("iters", "cg_iters"), given, strict=False))
-    grids = [int(v) for v in os.environ.get("GRIDS", "").split(",") if v]
+    how = SETTINGS | dict(zip(("iters", "cg_iters"), given, strict=False))
+    grids = os.environ.get("GRIDS", str(how.pop("iters")))
+    if os.environ.get("SOLVER") != "fista":
+        how["precond"] = mr.Voxelwise(last=int(os.environ.get("LAST", "0")))
     with limited(budget or None), Watch("fit", device):
         data, psf = scaled(y, traj, spatial)
-        x, done, last = start(y, traj, G, data / psf), 0, G
-        for k, iters in enumerate(grids[:-1]):
-            side = spatial[0] >> (len(grids) - 1 - k)
-            ys, ks, small = coarser(y, traj, G, side)
-            x = between(x, last, small)
-            x, last = solve(ys, ks, small, x, done, how | {"iters": iters}), small
-            done += iters
-        if last is not G:
-            x = between(x, last, G)
-        if grids:
-            how["iters"] = grids[-1]
-        x = solve(y, traj, G, x, done, how)
+        x = start(y, traj, G, data / psf)
+        x = coarse_to_fine(
+            *(G, y.mul_(data), traj, x, model, [int(v) for v in grids.split(",")]),
+            **dict(weight=psf, encoding=WAY, prior=prior),
+            **how,
+        )
     if spatial[0] <= 48:  # holds the images of all coils
         F = psf * (mr.DynamicNUFFT(traj, G.oshape, **WAY) @ G)
         print(f"misfit {float((F(x) - y).norm() / y.norm()):.4f}")
