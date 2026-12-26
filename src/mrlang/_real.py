@@ -72,6 +72,9 @@ class _Seen:
             self._counted = lambda: _Seen(prior._counted(), split, join)
         if hasattr(prior, "_steady"):
             self._steady = lambda: _Seen(prior._steady(), split, join)
+        if hasattr(prior, "_drawing"):
+            self._draws = prior._draws
+            self._drawing = lambda: _Seen(prior._drawing(), split, join)
 
     def prox(self, z, step):
         v = self.split(z)

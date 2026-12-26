@@ -554,7 +554,9 @@ def fista(
     prior's weight, and in what ``normal`` (coil maps, a trajectory, ...) or a
     prior of one's own depends on.  The gradient is that of the converged
     solution and takes one more run of as many iterations; no iterates are
-    stored.  For the gradient
+    stored.  A prior with random shifts draws new ones for that run, and the
+    gradient varies with them as the image does.  Where the run does not converge
+    the backward pass raises an error.  For the gradient
     of a few iterations as they were run, use ``mr.FISTABlock``.  While
     gradients are enabled, a function is applied once more at the solution, to
     see whether it depends on something that needs one.
@@ -642,22 +644,25 @@ def fista(
     return _fista_solution(x, normal, b, prior, step, step * last, iters, pqr)
 
 
-def _run_fista(normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None):
+def _run_fista(
+    normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None, restart=0
+):
     trips = tol == 0 and monitor is None
     laid = _layout.plan(normal, [prior], b, None, len(steps), trips)
     if laid is not None:
         order, (p,) = laid
         given = order.normal, order.there(b), p, order.there(x0), steps
-        x = _run_fista(*given, tol, check, pqr, order.watch(monitor))
+        x = _run_fista(*given, tol, check, pqr, order.watch(monitor), restart)
         return order.back(x)
     if _native.library(b) is not None:
-        return _native.fista(normal, b, prior, x0, steps, tol, check, pqr, monitor)[0]
+        given = normal, b, prior, x0, steps, tol, check, pqr, monitor
+        return _native.fista(*given, restart=restart)[0]
     prox = getattr(prior, "prox", prior)
     x = torch.zeros_like(b) if x0 is None else x0.clone()
     stop = tol * float(torch.linalg.vector_norm(b)) if tol > 0 else None
     if steps and x0 is not None:  # BART's first prox; a zero start stays zero
         x = prox(x, steps[0][1])
-    return _fista(normal, b, prox, x, steps, stop, check, pqr, monitor)
+    return _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart)
 
 
 def _proximal(prior) -> bool:
@@ -707,7 +712,7 @@ def _linear_prox(prior, prox, point, joint_axes=None):
         if type(prior) is P.TotalVariation:
             joint = prior._joint(point.dim())
         native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
-        return native, native.prox
+        return native, native
     if type(prior) is P.TotalGeneralizedVariation:
         point = point.detach().contiguous()
         steps = [
@@ -715,11 +720,87 @@ def _linear_prox(prior, prox, point, joint_axes=None):
             for v, p in prior._parts(point.shape)._each(point)
         ]
         native = P.Parts(*steps)
-        return native, native.prox
+        return native, native
+    single = point.dtype == torch.complex64
+    slopes = (*P.STEPS, P.L1)
+    if single and type(prior) is P.Average and {*map(type, prior.priors)} <= {*slopes}:
+        # At one point, all of them: each step is as much longer in its derivative.
+        point = point.detach().contiguous()
+        each = [_linear_prox(p, None, point) for p in prior.priors]
+        return tuple(P.Average(*(pair[k] for pair in each)) for k in (0, 1))
+    if single and type(prior) in P.STEPS:
+        point = point.detach().contiguous()
+        back = P.Slope(prior, point)
+        same = prior._self_adjoint(point.shape)
+        return back, back if same else P.Slope(prior, point, ahead=True)
     known = _library_prior(prior)
     symmetric = known and prior._self_adjoint(point.shape)
-    found = Linearized(prox, point, symmetric=symmetric, again=known)
-    return found.adjoint, found.tangent
+
+    def found():
+        return Linearized(prox, point, symmetric=symmetric, again=known)
+
+    if _draws(prior):  # another shift each time, as in the solve
+        return (
+            lambda w, _=None: found().adjoint(w)
+        ), lambda v, _=None: found().tangent(v)
+    once = found()
+    return once.adjoint, once.tangent
+
+
+def _applied(prox) -> Callable:
+    """A proximal step, a prior or a function, as a function."""
+    return getattr(prox, "prox", prox)
+
+
+def _draws(prior) -> bool:
+    return hasattr(prior, "_draws") and prior._draws()
+
+
+def _differentiated(prior, shape):
+    """The prior whose proximal step is differentiated at the solution, and whether
+    its steps, not being those of one convex function, may keep the linear solve from
+    converging.
+
+    A prior that draws shifts does so in the linear solve too.  What the solver
+    approaches is a fixed point of the mean over all shifts.  At one shift the image is
+    no fixed point, and there ``D (I - s N)`` has eigenvalues above 1: the gradient of
+    40 steps with a wavelet was 1.3 times its own size off, that of 150 up to 400 times
+    (docs/design/solvers.md)."""
+    if _draws(prior):
+        return prior._drawing(), True
+    if hasattr(prior, "_steady"):
+        prior = prior._steady()
+    return prior, not (_library_prior(prior) and prior._self_adjoint(shape))
+
+
+#: Steps between two restarts of the momentum in a solve whose steps are drawn.
+RESTART = 5
+#: A linear solve has not converged where of its right-hand side more is left than this,
+#: with 1 at the start.  Where the steps are drawn the last one's shift stays in what is
+#: left: up to 4.4 in 487 solves with right gradients.
+LEFT, LEFT_DRAWN = 2.0, 10.0
+
+
+def _solved(runs, left, drawn):
+    """The first of ``runs`` that converges by what is ``left`` of its right-hand side,
+    or the best of them."""
+    best, least = None, math.inf
+    for run in runs:
+        y = run()
+        now = left(y)
+        if now < least:  # not a number is not
+            best, least = y, now
+        if now <= (LEFT_DRAWN if drawn else 1.0):
+            break
+    if least > (LEFT_DRAWN if drawn else LEFT):
+        raise RuntimeError(
+            "the gradient of this solve cannot be found: its linear system does not "
+            f"converge ({least:.1e} times the right-hand side is left).  The solve "
+            "itself may not have converged: take more steps or a smaller one, a prior "
+            "whose proximal step is that of a convex function (for mr.priors.Wavelet "
+            'edges="periodic"), or an unrolled network (mr.Unrolled)'
+        )
+    return best
 
 
 def _parameters(prior, prox, point):
@@ -737,8 +818,7 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
         # Its proximal steps are of another length each, and the derivative of one
         # is known for one length.
         pqr = (1.0, 1.0, 4.0)
-    if hasattr(prior, "_steady"):
-        prior = prior._steady()
+    prior, watched = _differentiated(prior, tuple(x.shape))
     prox = getattr(prior, "prox", prior)
     moves = _moves(normal)
     source = _source(normal, b, x, moves)
@@ -756,13 +836,33 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
         return x
     back, ahead = _linear_prox(prior, at, point())
     steps = [(step, shrink)] * iters
+    slow = 1.0, 1.0, 0.0  # no momentum
+
+    def solve(b, linear):
+        """``y = linear(y - step (N y - b))``."""
+        if not watched:
+            return _run_fista(normal, b, linear, None, steps, pqr=pqr)
+
+        def run(pqr):
+            restart = RESTART if _draws(prior) else 0
+            return _run_fista(normal, b, linear, None, steps, pqr=pqr, restart=restart)
+
+        at = _applied(linear)
+        size = float(torch.linalg.vector_norm(at(step * b, shrink)))
+
+        def left(y):
+            v = normal(y).sub_(b).mul_(-step).add_(y)
+            off = float(torch.linalg.vector_norm(at(v, shrink) - y))
+            return off / size if size > 0 else 0.0 if off == 0 else math.inf
+
+        return _solved([lambda: run(pqr), lambda: run(slow)], left, _draws(prior))
 
     @torch.no_grad()
     def adjoint(g):
         # y = D^T (y - s (N y - g / s)), and w = g + y - s N y is the gradient
         # of the proximal step's value.
         with _stream.reserve(g, 4):
-            y = _run_fista(normal, g / step, back, None, steps, pqr=pqr)
+            y = solve(g / step, back)
         w = None if p is None else g + y - step * normal(y)
         return step * y, () if p is None else (w,)
 
@@ -771,12 +871,11 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
         moved = dp[0] if dp else None
 
         def linear(v, t):
-            v = ahead(v, t)
-            return v if moved is None else v + moved
+            return _applied(ahead)(v, t) + moved
 
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, 4):
-            return _run_fista(normal, db, linear, None, steps, pqr=pqr)
+            return solve(db, ahead if moved is None else linear)
 
     return ProximalSolution.apply(
         x, adjoint, tangent, source, *([] if p is None else [p])
@@ -830,7 +929,9 @@ def _pogm(normal, b, prox, x, steps, stop, check, monitor):
     return x
 
 
-def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
+def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
+    """``restart``: the momentum starts again where the image moves by less than in the
+    step before, after so many steps at the least; 0: never."""
     if pqr == "optimized":
         return _pogm(normal, b, prox, x, steps, stop, check, monitor)
     p, q, r = pqr
@@ -842,7 +943,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
     # This is the same sequence, cut before the gradient: the first prox has
     # acted on the start, and the first momentum has the weight zero.
     z = x.clone()
-    t = longer(1.0)
+    t, speed, since = longer(1.0), 0.0, 0
     for i, (step, _) in enumerate(steps):
         residual = normal(z)
         residual.sub_(b)
@@ -856,6 +957,11 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor):
         new = prox(z, shrink)  # z's storage, updated in place or replaced
         if monitor is not None:
             monitor(i, new)
+        if restart:
+            moved, since = float(torch.linalg.vector_norm(new - x)), since + 1
+            if since > restart and moved < speed:
+                t, since = 1.0, 0
+            speed = moved
         t_next = longer(t)
         momentum = (t - 1.0) / t_next
         # z <- new + momentum (new - x);  x <- new, with two vectors in play.
@@ -969,7 +1075,9 @@ def admm(
     prior's weight, and in what ``normal`` (coil maps, a trajectory, ...) or a
     prior of one's own depends on.  The gradient is that of the converged
     solution and takes one more run of as many iterations; no iterates are
-    stored.  For the gradient
+    stored.  A prior with random shifts draws new ones for that run, and the
+    gradient varies with them as the image does.  Where the run does not converge
+    the backward pass raises an error.  For the gradient
     of a few iterations as they were run, use ``mr.ADMMBlock``.  Under
     ``torch.no_grad()`` a prior is applied once less, since the image does not
     depend on its last step: that counts when it is a network.
@@ -1307,9 +1415,11 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     moves = _moves(normal)
     source = _source(normal, b, x, moves)
     x = x.detach()
-    parts, p = [], []
+    parts, p, watched = [], [], False
     for g, prior, dual in zip(G, priors, u, strict=True):
-        prior = prior._steady() if hasattr(prior, "_steady") else prior
+        shape = tuple(x.shape) if g is None else tuple(g.oshape)
+        prior, may_not = _differentiated(prior, shape)
+        watched = watched or may_not
 
         def at(v, prox=prior.prox):
             return prox(v, 1.0 / rho)
@@ -1332,6 +1442,15 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     linear = [_linear_prox(prior, at, point()) for prior, at, point in parts]
     real = None if any(g is None for g in G) else real_images(normal)
 
+    def checked(b, w, duals, size):
+        """Whether ``N w + rho sum_j G_j^H u_j = b``, as at the end of ADMM."""
+        off = normal(w).sub_(b)
+        for g, u in zip(G, duals, strict=True):
+            off.add_(u if g is None else g.H(u), alpha=rho)
+        off = float(torch.linalg.vector_norm(off))
+        drawn = any(_draws(prior) for prior, *_ in parts)
+        _solved([lambda: w], lambda _: off / size if size > 0 else 0.0, drawn)
+
     @torch.no_grad()
     def adjoint(g):
         if real is not None:
@@ -1339,6 +1458,8 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         with _stream.reserve(g, vectors):
             back = [pair[0] for pair in linear]
             w, duals, _ = _run_admm(normal, g, back, G, [rho], **how)
+            if watched:
+                checked(g, w, duals, float(torch.linalg.vector_norm(g)))
         # The gradient of prox j's value is rho (G_j w + u_j), its argument.
         return w, [
             (duals[i] + (w if G[i] is None else G[i](w))).mul_(rho) for i in given
@@ -1349,16 +1470,24 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         moved = dict(zip(given, dp, strict=True))
 
         def ahead(i):
-            def prox(v, t):
-                v = linear[i][1](v, t)
-                return v if moved.get(i) is None else v + moved[i]
-
-            return prox
+            step = linear[i][1]
+            if moved.get(i) is None:
+                return step
+            return lambda v, t: _applied(step)(v, t) + moved[i]
 
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, vectors):
             steps = [ahead(i) for i in range(len(G))]
-            return _run_admm(normal, db, steps, G, [rho], **how, image_only=True)[0]
+            only = {"image_only": not watched}
+            w, duals, _ = _run_admm(normal, db, steps, G, [rho], **how, **only)
+            if watched:
+                size = float(torch.linalg.vector_norm(db))
+                for i, v in moved.items():
+                    if v is not None:
+                        v = v if G[i] is None else G[i].H(v)
+                        size += rho * float(torch.linalg.vector_norm(v))
+                checked(db, w, duals, size)
+            return w
 
     return ProximalSolution.apply(x, adjoint, tangent, source, *[p[i] for i in given])
 
