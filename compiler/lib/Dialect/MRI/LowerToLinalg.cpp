@@ -1282,19 +1282,27 @@ Data emitRamp(OpBuilder &b, Location loc, RampOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), x.sizes);
 }
 
-/// `C^H E^H E C` for coil maps `C` and an echo train `E` (mri.echoes) as one kernel, or
-/// an empty Data where the factors are something else.
-Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x) {
-  if (factors.size() != 4)
+/// `E C`, `C^H E^H` or `C^H E^H E C` for coil maps `C` and an echo train `E`
+/// (mri.echoes) as one kernel, or an empty Data where the factors are something else.
+Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x,
+                bool adjoint) {
+  if (factors.size() != 2 && factors.size() != 4)
     return {};
   auto turned = [&](Value v) -> Operation * {
     auto adjoint = v.getDefiningOp<AdjointOp>();
     return adjoint ? adjoint.getInput().getDefiningOp() : nullptr;
   };
-  auto maps = factors[3].getDefiningOp<MultiplyOp>();
-  auto train = factors[2].getDefiningOp<EchoesOp>();
+  const bool both = factors.size() == 4;
+  auto maps = factors.back().getDefiningOp<MultiplyOp>();
+  auto train = factors[factors.size() - 2].getDefiningOp<EchoesOp>();
   auto back = dyn_cast_or_null<EchoesOp>(turned(factors[1]));
   auto sum = dyn_cast_or_null<MultiplyOp>(turned(factors[0]));
+  if (!both && !maps && !train) { // C^H E^H, the adjoint of what the next line is
+    adjoint = !adjoint;
+    maps = sum, train = back;
+  }
+  if (!both)
+    sum = maps, back = train;
   if (!maps || !train || !back || !sum || maps.getPairs() || sum.getPairs() ||
       maps.getWeights() != sum.getWeights() ||
       // A size comes to every operator by an argument of its own; with one table of
@@ -1307,11 +1315,22 @@ Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x) {
       coils.getElementType() != image.getElementType())
     return {};
   x = settle(b, loc, x);
-  Value into = b.create<tensor::EmptyOp>(loc, x.sizes, image.getElementType());
+  auto size = [&](Value v, int64_t d) { return tensor::getMixedSize(b, loc, v, d); };
+  SmallVector<OpFoldResult> sizes;
+  if (both || adjoint) {
+    for (int64_t d = 0; d < 3; ++d)
+      sizes.push_back(size(train.getField(), d));
+  } else {
+    Value z = getValueOrCreateConstantIndexOp(b, loc, size(train.getField(), 0));
+    z = b.create<arith::DivUIOp>(loc, z, train.getFolds());
+    sizes = {size(maps.getWeights(), 0), z, size(train.getWeights(), 0),
+             size(train.getWeights(), 1), size(train.getField(), 2)};
+  }
+  Value into = b.create<tensor::EmptyOp>(loc, sizes, image.getElementType());
   return Data(b.create<EchoesKernelOp>(loc, x.value, maps.getWeights(), train.getField(),
                                        train.getRuns(), train.getWeights(),
                                        train.getSteps(), into, train.getFolds()),
-              x.sizes);
+              sizes);
 }
 
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
@@ -1325,7 +1344,7 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
   if (auto op = dyn_cast_or_null<ComposeOp>(def)) {
     // Forward: the last factor acts first.  Adjoint: the first one does.
     SmallVector<Value> order(op.getFactors().begin(), op.getFactors().end());
-    if (Data whole = emitEchoes(b, loc, order, x))
+    if (Data whole = emitEchoes(b, loc, order, x, adjoint))
       return whole;
     if (!adjoint)
       std::reverse(order.begin(), order.end());

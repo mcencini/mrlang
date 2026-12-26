@@ -937,6 +937,10 @@ def MRI_EchoesKernelOp : MRI_Op<"echoes_kernel", [
         "bufferizesToMemoryRead", "bufferizesToMemoryWrite",
         "getAliasingValues", "bufferize"]>]> {
   let summary = "`C^H E^H E C` for coil maps `C` and `mri.echoes` `E`, in one pass.";
+  let description = [{
+    Images are `(z, y, x)`, samples `(coil, r, k, l, x)`.  Which of the two come in and
+    go out says what is computed: `C^H E^H E C`, `E C` or `C^H E^H`.
+  }];
   let arguments = (ins AnyRankedTensor:$input, AnyRankedTensor:$maps,
                        AnyRankedTensor:$field, AnyRankedTensor:$runs,
                        AnyRankedTensor:$weights, AnyRankedTensor:$steps,
@@ -951,7 +955,7 @@ def MRI_EchoesKernelOp : MRI_Op<"echoes_kernel", [
 
 def MRI_EchoesKernelBufferOp : MRI_Op<"echoes_kernel_buffer"> {
   let summary = "echoes_kernel after bufferization.";
-  let arguments = (ins Arg<AnyStridedMemRef, "the image", [MemRead]>:$input,
+  let arguments = (ins Arg<AnyStridedMemRef, "image or samples", [MemRead]>:$input,
                        Arg<AnyStridedMemRef, "the coil maps", [MemRead]>:$maps,
                        Arg<AnyStridedMemRef, "Hz", [MemRead]>:$field,
                        Arg<AnyStridedMemRef, "the runs", [MemRead]>:$runs,

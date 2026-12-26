@@ -230,8 +230,10 @@ def test_every_way_gives_the_product(way, weights, adjoint, tmp_path):
 
 
 @pytest.mark.parametrize("coils, most", [(6, 1), (3, 1), (6, 7)])
-def test_an_echo_train_by_its_phases(coils, most, tmp_path):
-    """``A^H A`` with a field map in one launch, or one for some of the coils."""
+@pytest.mark.parametrize("way", ["there and back", "there", "back"])
+def test_an_echo_train_by_its_phases(way, coils, most, tmp_path):
+    """``A``, ``A^H`` and ``A^H A`` with a field map, one launch or one for some of the
+    coils."""
     from mrlang._line_times import echoes_normal
 
     g = torch.Generator().manual_seed(1)
@@ -267,26 +269,40 @@ def test_an_echo_train_by_its_phases(coils, most, tmp_path):
     want = torch.einsum(
         "zyxl,czyx,czlx->zyx", E.conj(), maps.to(E).conj(), s.flatten(1, 2)
     )
-    lib, name = compiled(N, "", tmp_path)
-    got = torch.full_like(x, float("nan"))
+    A = N._factors()
+    if way != "there and back":
+        A = A[2] @ A[3] if way == "there" else A[0] @ A[1]
+        # One of the partitions that fall on each other, and runs of lines.
+        samples = s.flatten(1, 2)[:, : nz // folds].unflatten(-2, w.shape)
+        samples = samples.to(torch.complex64).contiguous()
+        x, want = (x, samples) if way == "there" else (samples, want)
+    else:
+        A = N
+    lib, name = compiled(A, "", tmp_path)
+    got = torch.full(A.oshape, float("nan"), dtype=x.dtype)
     call = getattr(lib, name)
     call.restype = None
-    given = (v for t in (x, maps, field, runs, w, steps) for v in descriptor(t))
-    call(*given, *[ctypes.c_int64(folds)] * 2, *descriptor(got))
+    train = field, runs, w, steps
+    given = (x, *train, maps) if way == "there" else (x, maps, *train)
+    sizes = [ctypes.c_int64(folds)] * (2 if way == "there and back" else 1)
+    call(*(v for t in given for v in descriptor(t)), *sizes, *descriptor(got))
     off = (got - want).abs().max() / want.abs().max()
     assert float(off) < 2e-5
     launches = (ctypes.c_int * 8).in_dll(lib, "launches")
     assert sum(launches) == (2 if most > 1 else 1)
 
 
-@pytest.mark.parametrize("kind", ["shots", "every partition", "together", "one"])
+KINDS = ["shots", "lattice", "every partition", "together", "one"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
     """``FieldCorrected`` finds the trains, and their kernel is `A^H A`."""
     import mrlang as mr
     from mrlang import _line_times
 
     g = torch.Generator().manual_seed(2)
-    coils, nz, ny, nx = 5, 6, 60, 9
+    coils, nz, ny, nx = 5, 10 if kind == "lattice" else 6, 60, 9
     y, z = torch.arange(ny), torch.arange(nz)[:, None]
     mask = (y % 2 == 0) & (y >= 14)
     maps = torch.randn(coils, nz, ny, nx, dtype=torch.complex64, generator=g)
@@ -294,6 +310,8 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
     if kind == "shots":  # three, each with a start of its own, on a shifted lattice
         mask = mask & ((z - y // 2) % 3 == 0)
         times = 7e-4 * (y // 6) + 1e-4 * (y // 2 % 3)
+    if kind == "lattice":  # moved on from line to line, five partitions left
+        mask = mask & ((z - y // 2) % 2 == 0)
     field = 150 * torch.rand(nz, ny, nx, generator=g) - 50
     x = torch.randn(nz, ny, nx, dtype=torch.complex64, generator=g)
     if kind == "together":
@@ -312,15 +330,32 @@ def test_encodings_that_are_echo_trains(kind, tmp_path, monkeypatch):
         E = mr.Sense(maps, mask=mask.expand(nz, ny)[:, :, None].float())
     A = mr.FieldCorrected(E, field, times[:, None].float())
     monkeypatch.setattr(_line_times._runtime, "jit_enabled", lambda: True)
-    N = A.own._as_train()
-    want = A.N(x)
-    assert N is not None
-    lib, name = compiled(N, "", tmp_path)
-    x = x.view(N.ishape)
-    got = torch.full_like(x, float("nan"))
-    E = N._factors()[2]
-    arrays = (v for t in (x, A.own.maps, *E.given) for v in descriptor(t))
-    call = getattr(lib, name)
-    call.restype = None
-    call(*arrays, *[ctypes.c_int64(E.folds)] * 2, *descriptor(got))
-    assert float((got.view_as(want) - want).norm() / want.norm()) < 3e-6
+    made = A.own._as_train()
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    want = A.N(x), A(x), A.H(y)
+
+    usual = mr._apply._run
+
+    def on_card(op, x, into=None, **how):
+        """The library's function for one of the train's three operators."""
+        if not any(op is A for A in (made.normal, made.there, made.back)):
+            return usual(op, x, into, **how)
+        folder = tmp_path / str(len(list(tmp_path.iterdir())))
+        folder.mkdir()
+        lib, name = compiled(op, "", folder)
+        N = made.normal._factors()
+        given = [A.own.maps, *N[2].given]
+        given = given[1:] + given[:1] if op is made.there else given
+        got = torch.full(op.oshape, float("nan"), dtype=x.dtype)
+        arrays = (v for t in (x, *given) for v in descriptor(t))
+        sizes = [ctypes.c_int64(made.folds)] * (2 if op is made.normal else 1)
+        call = getattr(lib, name)
+        call.restype = None
+        call(*arrays, *sizes, *descriptor(got))
+        return got if into is None else into.copy_(got)
+
+    monkeypatch.setattr(mr._apply, "_run", on_card)
+    assert made is not None
+    A.own._normal = (made,)
+    for got, right in zip((A.N(x), A(x), A.H(y)), want, strict=True):
+        assert float((got - right).norm() / right.norm()) < 3e-6
