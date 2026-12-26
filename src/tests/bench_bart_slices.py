@@ -12,8 +12,8 @@ At 96 x 96 on 4 CPU cores (2026-12-26) the T1 maps of the two are 0.16 % apart
 (median) and both 1.2 to 1.4 % off the truth, the images of ``nlinv`` 0.15 %: ``moba``
 344 s, mrlang 39 s; ``nlinv`` 15 s, beside ``moba``, and 0.4 s.
 
-At 192 x 192 on an A40 (2026-12-26, d493685a), BART / mrlang: fit 45.4 / 27.3 s, 6624 /
-1139 MiB of the card at its peak, as quick with 8 GB; ``nlinv`` 2.6 / 0.3 s.  BART's
+At 192 x 192 on an A40 (2026-12-26), BART / mrlang: fit 45.4 / 14.6 s, 6624 / 1237 MiB
+of the card at its peak; ``nlinv`` 2.6 / 0.3 s.  BART's
 times hold its start and its files.  T1 is 0.23 % apart, both 0.9 to 1.0 % off.
 
 One program per run::

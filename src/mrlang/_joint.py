@@ -569,12 +569,11 @@ class FrameByFrame:
                 terms = self.terms[t : t + count]
                 a, N = terms[0][0], None
                 if len(terms) > 1 and all(b == a for b, _ in terms):
-                    from ._encodings import items_normal, slices_normal
+                    from ._encodings import items_normal
 
                     # Made for this alone, as the group keeps a copy of them.
-                    N = slices_normal([A for _, A in terms], coils)
-                    alone = None if N is not None else [A._normal() for _, A in terms]
-                    N = N or items_normal(alone, coils, spatial)
+                    alone = [A._normal() for _, A in terms]
+                    N = items_normal(alone, coils, spatial)
                     if N is None:
                         # The passes over the voxels together, not the encodings:
                         # at 6 coils of 160 x 160 on an A40 they are a third of

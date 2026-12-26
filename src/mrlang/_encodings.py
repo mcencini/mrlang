@@ -416,60 +416,16 @@ def partitions_normal(P: torch.Tensor, transforms, coils: int) -> LinearOperator
 
     spatial = transforms[0].spatial
     normals = [A._slab(coils, None).N for A in transforms]
-    N = items_normal(normals, coils, spatial)
+    # On a card the kernel for functions side by side takes three times as long as
+    # the partitions one by one (A40, 8 coils of 192 x 192: 0.67 ms and 0.22 for
+    # three); with the copies there and back the fit took 14.6 s in place of 26.6.
+    N = None
+    if transforms[0].traj.device.type != "cuda":
+        N = items_normal(normals, coils, spatial)
     if N is None:
         N = _Block([(1.0, one) for one in normals], 1, 1, True, True)
     M = Mix(P, (coils, P.shape[1], *spatial), axis=1)
     return M.H @ N @ M
-
-
-def slices_normal(transforms, coils: int) -> LinearOperator | None:
-    """The normal operator of several images of slices excited together, of
-    ``(coils, images, slices, *spatial)``: all partitions of all images side by side.
-    None where the images have not the same phases in partitions."""
-    if not all("_partitions" in A.__dict__ for A in transforms):
-        return None
-    P, first = transforms[0]._partitions
-    if any(not torch.equal(A._partitions[0], P) for A in transforms):
-        return None
-    each = [one for A in transforms for one in A._partitions[1]]
-    spatial, count = first[0].spatial, len(transforms)
-    N = items_normal([A._normal() for A in each], coils, spatial)
-    if N is None:
-        return None
-    return _SlicesNormal(Mix(P, (coils, count, P.shape[1], *spatial), axis=2), N)
-
-
-class _SlicesNormal(LinearOperator):
-    """``M.H @ N @ M`` for :func:`slices_normal`, where ``N`` counts the partitions
-    of all images along one axis: the same memory."""
-
-    _native = True
-    _label = "phases, some images at a time"
-
-    def __init__(self, M: Mix, N: LinearOperator) -> None:
-        self.M, self.middle = M, N
-        self.ishape = self.oshape = M.ishape
-
-    @property
-    def H(self) -> LinearOperator:
-        return self
-
-    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
-        u = self.M(x)
-        u = self.middle(u.view(self.middle.ishape))
-        return self.M.H(u.view(self.M.oshape))
-
-    def _as_steps(self, program, x: int, y: int) -> None:
-        pool = program.pool
-        u, v = pool.temporary(self.M.oshape), pool.temporary(self.M.oshape)
-        program._add(self.M, x, u)
-        program._add(self.middle, u, v)
-        program._add(self.M.H, v, y)
-        pool.free += [u, v]
-
-    def _name(self) -> str:
-        return "M.H @ N @ M"
 
 
 def items_normal(normals, coils, spatial, maps=None, storage=None):
