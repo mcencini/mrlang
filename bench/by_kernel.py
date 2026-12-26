@@ -1,11 +1,13 @@
 """Where a case of the benchmark spends its time on a card: every kernel, and the gaps.
 
     PYTHONPATH=src python bench/by_kernel.py cg-stack-128x256x256-c6-r4 ...
+    ... --tune 3=1 --tune 0=256    # mrlang_lines_tune: without transforms, 256 threads
 
 ``ms`` are of one iteration, as in bench/round.py; ``idle`` is what lies between the
 kernels.  Profiling adds a little to each launch: compare the sum with the round's time.
 """
 
+import argparse
 import collections
 import json
 import pathlib
@@ -15,6 +17,8 @@ import tempfile
 
 import torch
 from cases import CASES
+
+from mrlang import _runtime
 
 RUNS = "kernel", "gpu_memcpy", "gpu_memset"
 
@@ -49,7 +53,17 @@ def grouped(events: list[dict]) -> tuple[list[tuple], float]:
 
 
 def main():
-    for name in sys.argv[1:]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cases", nargs="+", choices=sorted(CASES), metavar="case")
+    parser.add_argument("--tune", action="append", default=[], metavar="WHAT=VALUE")
+    parser.add_argument("--first", type=int, default=0, help="only so many kernels")
+    args = parser.parse_args()
+    for asked in args.tune:
+        what, value = map(int, asked.split("="))
+        for lib in _runtime.line_libraries():
+            if lib.mrlang_lines_tune(what, value) < 0:
+                parser.error(f"the kernels refuse {asked}")
+    for name in args.cases:
         case = CASES[name]
         run = case.build(case.data("cuda"))
         for _ in range(2):
@@ -66,7 +80,7 @@ def main():
         each = 1e-3 / case.iters
         total = sum(r[-1] for r in rows) + idle
         print(f"== {name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
-        for kernel, blocks, block, times, us in rows:
+        for kernel, blocks, block, times, us in rows[: args.first or None]:
             if us > 0.005 * total:
                 shape = f"up to {blocks:5d} blocks of {'x'.join(map(str, block))}"
                 took = f"{us * each:8.3f} ms {times / case.iters:7.1f} x"
