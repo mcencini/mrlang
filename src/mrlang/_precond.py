@@ -795,9 +795,10 @@ def _coarse(spatial) -> int:
     return fits[0] if fits else 1
 
 
-def _correlation(maps, spatial, device, coarse: int):
+def _correlation(maps, spatial, device, coarse: int, against: int | None = None):
     """The autocorrelation of the coil maps, as a function that gives the part for
-    some planes and one corner (``_spectrum``).
+    some planes and one corner (``_spectrum``).  ``against``: that of the maps of
+    the coefficients up to this one with its own.
 
     In full it comes from the maps' power on the even and odd frequencies of the
     doubled grid, a set at a time, and these take ``2^d`` images.  Maps are smooth,
@@ -805,6 +806,13 @@ def _correlation(maps, spatial, device, coarse: int):
     are taken as one, and it is interpolated between, with zero on its own grid."""
     ndim, voxels = len(spatial), math.prod(spatial)
     corners = list(itertools.product((0, 1), repeat=ndim))
+
+    def powers(f: torch.Tensor) -> torch.Tensor:
+        """Of transformed maps, which it may write over."""
+        if against is None:
+            return f.abs().square_()
+        return f[: against + 1].conj() * f[against]
+
     if coarse == 1:
         ramps = [
             torch.arange(n, device=device, dtype=torch.float32) / n for n in spatial
@@ -824,7 +832,7 @@ def _correlation(maps, spatial, device, coarse: int):
             turn = phase(bits)
             power = 0.0
             for c in _each_map(maps, spatial, device):
-                power = power + _transform(c * turn, ndim).abs().square_()
+                power = power + powers(_transform(c * turn, ndim))
             power = _transform(power.to(torch.complex64), ndim)
             sets.append(power.mul_(turn / (len(corners) * voxels**2)))
         del power
@@ -845,10 +853,10 @@ def _correlation(maps, spatial, device, coarse: int):
         for d, n in zip(dims, small, strict=True):
             c = c.unflatten(d, (n, coarse)).mean(d % c.dim() + 1)
         seen += float(torch.linalg.vector_norm(c)) ** 2 * coarse**ndim
-        power = power + torch.fft.fftn(c, s=twice, dim=dims).abs().square_()
+        power = power + powers(torch.fft.fftn(c, s=twice, dim=dims))
     if seen < 0.95 * there:  # not smooth after all
         del power
-        return _correlation(maps, spatial, device, 1)
+        return _correlation(maps, spatial, device, 1, against)
     whole = torch.fft.fftn(power, dim=dims).div_(math.prod(twice) * math.prod(small))
     del power
 
@@ -906,7 +914,9 @@ def _spectrum(
                 h = y[s] if maps is not None else y
                 yield h[: b + 1] if coupled else h
 
-    near = _correlation(maps, spatial, device, coarse)
+    # Maps that differ from one coefficient to the next, such as those of slices.
+    apart = coupled and maps is not None and _lead(maps, ndim) > 1
+    near = None if apart else _correlation(maps, spatial, device, coarse)
 
     # Coefficients one at a time: only the answer itself holds all of them.
     entries, volume = k * (k + 1) // 2, (-1, *spatial)
@@ -914,6 +924,8 @@ def _spectrum(
     out, size = None, 0.0
     for b in range(k):
         wrapped = None
+        if apart:
+            near = _correlation(maps, spatial, device, coarse, b)
         for corner, h in zip(corners, answers(b), strict=True):
             for at in range(0, spatial[0], _PLANES):
                 # h is of displacements less one where the corner is at the end;
@@ -961,6 +973,13 @@ def _device(N, maps) -> torch.device:
             if isinstance(v, torch.Tensor):
                 return v.device
     return torch.device("cpu")
+
+
+def _lead(maps, ndim: int) -> int:
+    """How many images in front of the spatial axes have maps of their own."""
+    if type(maps) is not Coils:
+        return 1
+    return math.prod(maps.weights.shape[1 : -ndim - bool(maps.pairs)])
 
 
 def _each_map(maps, spatial, device):
