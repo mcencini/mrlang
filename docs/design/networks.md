@@ -433,6 +433,12 @@ A40, 256^3 with 8 GB, our peak in MiB, times unchanged: U-Net unrolled 6220 to 5
 (9.2 s), WCRR unrolled 6820 to 6609, WCRR in deep equilibrium 6906 to 6661 (21.5 s).
 DRUNet's peak (6655) is inside its gradient.
 
+PyTorch keeps freed memory in blocks that the next array may not fit. With
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in the environment, set before Python
+starts, they grow instead. The same steps then peak at 6362 MiB (WCRR, 25.6 s) and 5537
+(U-Net, 9.3 s), and at 6657 for DRUNet, where nothing is gained (one run each, e427b883).
+mrlang does not set it: it is one for the whole program, whatever else runs in it.
+
 A fourth image is gone from the forward pass: the minimizer in C++ adds the energy's gradient
 to an array of its own, and the planes now go straight there (`SmoothPrior._climb`).
 
