@@ -30,6 +30,7 @@ struct Parts {
   int64_t count, size;  // places of the image, and at a time
   int64_t shape[4];     // of an image of so many places; ones first
   int64_t stride[4];    // of its axes in the whole image
+  int64_t near[4];      // of its axes in an array of so few places
   // The coil maps: complex, or `fill` brings those of the places from `first` on.
   const void *maps;
   void *room;
@@ -45,12 +46,11 @@ template <class V> struct Cut {
   V &v;
   const Parts &f;
   int64_t at, first, done, each;
-  int64_t near[4], fresh[4];
+  int64_t fresh[4];
 
   Cut(V &v, const Parts &f, int64_t at)
       : v(v), f(f), at(at), first(std::min(at, f.count - f.size)), done(at - first),
-        each(f.shape[1] * f.shape[2] * f.shape[3]), near{each, f.shape[2] * f.shape[3], f.shape[3],
-                                                         1},
+        each(f.shape[1] * f.shape[2] * f.shape[3]),
         fresh{f.size - done, f.shape[1], f.shape[2], f.shape[3]} {}
 
   int64_t few() const { return f.size * each; }
@@ -68,11 +68,11 @@ template <class V> struct Cut {
   }
   void bring(const cx *whole, cx *own) {
     if (done)
-      v.zero(own, done * each);
-    v.carry(whole + at * f.stride[0], f.stride, own + done * each, near, fresh);
+      v.zero(own, few());
+    v.carry(whole + at * f.stride[0], f.stride, own + done * f.near[0], f.near, fresh);
   }
   void back(const cx *own, cx *whole) {
-    v.carry(own + done * each, near, whole + at * f.stride[0], f.stride, fresh);
+    v.carry(own + done * f.near[0], f.near, whole + at * f.stride[0], f.stride, fresh);
   }
   /// `tol` for a part whose right-hand side is `b`, so that the parts together meet
   /// it, where that of the whole has the square `all`.

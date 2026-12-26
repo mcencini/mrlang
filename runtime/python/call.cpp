@@ -547,7 +547,7 @@ PyMethodDef functions[] = {
         "places_at_once", "places_at_once(card, places, plane, coils, count, vectors, "
                           "applications, threads, budget, asked): of a solve; 0 for all"),
     answers<mrlang::cost::items_at_once>(
-        "items_at_once", "items_at_once(card, items, each, whole, beside, vectors, threads, "
+        "items_at_once", "items_at_once(card, items, each, whole, vectors, threads, "
                          "asked): of a solve; 0 for all"),
     answers<mrlang::cost::scattered>("scattered", "scattered(count, copy, budget, inside)"),
     answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),

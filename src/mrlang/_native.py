@@ -1169,7 +1169,7 @@ class System(ctypes.Structure):
 Parts._fields_ = [
     ("system", ctypes.POINTER(System)),
     *[(n, ctypes.c_int64) for n in ("count", "size")],
-    *[(n, ctypes.c_int64 * 4) for n in ("shape", "stride")],
+    *[(n, ctypes.c_int64 * 4) for n in ("shape", "stride", "near")],
     *[(n, ctypes.c_void_p) for n in ("maps", "room")],
     *[(n, ctypes.c_int64 * 4) for n in ("maps_shape", "maps_stride")],
     ("fill", _FILL),
@@ -1225,6 +1225,8 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     c.shape[:] = (size[0], *(1,) * ones, *size[1:])
     far = [stride[a] for a in flat.order]
     c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+    near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
+    c.near[:] = (near[0], *(0,) * ones, *near[1:])
     plain = room is not None and places.phase is None and flat.kernels is None
     # C++ copies single precision, and leaves maps in another to PyTorch.
     single = plain and not flat.pairs and flat.maps.dtype == torch.complex64

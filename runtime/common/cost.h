@@ -342,9 +342,9 @@ inline int64_t places_at_once(bool card, int64_t places, const Shape &plane, int
 
 /// How many frames, phases or contrasts of so many entries (_items.py); 0: all of them.
 /// `whole`: several are one product too; small ones fill a kernel, or a processor's
-/// threads, together.  `beside`: they lie in front of the coefficients there.
-inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole, bool beside,
-                             double vectors, int64_t threads, int64_t asked) {
+/// threads, together.
+inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole, double vectors,
+                             int64_t threads, int64_t asked) {
   if (!card && asked <= 0 && vectors * COMPLEX * items * each < SMALL)
     return 0;
   if (!whole)
@@ -353,11 +353,6 @@ inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole,
   int64_t size = asked > 0 ? asked : (full + each - 1) / each;
   if (card && asked <= 0)
     size = std::max(size, int64_t(MODEST / (vectors * COMPLEX * each)));
-  if (!beside) {
-    if (size > 1 && asked <= 0)
-      return 0;
-    size = 1;
-  }
   size = even(items, size);
   return size < items ? size : 0;
 }
