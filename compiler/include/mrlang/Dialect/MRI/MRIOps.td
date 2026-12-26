@@ -615,10 +615,13 @@ def MRI_UnitsOp : MRI_Op<"units", [Pure]> {
     function of one is on a card at a time.  What is on both sides of the sum
     may go into every term.  `maps` says that coil maps may, `matrix` that a
     matrix for every voxel may as well once maps are inside (`filled`): facts
-    about the kernels there are.
+    about the kernels there are.  `apart` says that the terms take the images
+    along the first axis one by one: coil images, which such a matrix may make
+    of several sets of maps in place of `maps`.
   }];
   let arguments = (ins MRI_LinopType:$body, DenseI64ArrayAttr:$parity,
-                       UnitAttr:$maps, UnitAttr:$matrix, UnitAttr:$filled);
+                       UnitAttr:$maps, UnitAttr:$matrix, UnitAttr:$filled,
+                       UnitAttr:$apart);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$body attr-dict `:` type($body)  `as` type($result)";
 }

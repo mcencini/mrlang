@@ -137,6 +137,7 @@ enum Flag : int64_t {
   Conormed = 65536, // Opaque: A A^H has
   AlongAxes = 131072, // Opaque: works along the axes it names alone
   Summable = 262144,  // Opaque: real weights of the form `axis` that may be added up
+  Images = 524288,    // Units: take the images along the first axis one by one
   Shifted = 1,      // Regular: as in the dialect
   Together = 2,
   OtherVaries = 4,
@@ -507,7 +508,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                                         false, false, DenseI64ArrayAttr());
       f = b.create<UnitsOp>(loc, type, body, ArrayRef<int64_t>(),
                             bool(flags & Maps), bool(flags & Matrix),
-                            bool(flags & Filled));
+                            bool(flags & Filled), bool(flags & Images));
       break;
     }
     case Real: {

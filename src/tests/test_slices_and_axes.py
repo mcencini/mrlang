@@ -7,6 +7,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _apply
 
 SETS, COILS = 3, 4
 
@@ -344,3 +345,28 @@ def test_wave_of_frames_with_maps_kept_as_kernels():
     A = mr.Wave(core, 20, psf, kernels=True, image_shape=B.ishape, **how)
     x = cplx(*B.ishape)
     assert rel(A(x), B(x)) < 1e-6 and rel(A.N(x), B.N(x)) < 1e-6
+
+
+@pytest.mark.parametrize("toeplitz", [True, "sets"])
+@pytest.mark.parametrize("basis", [None, torch.float32, torch.complex64])
+@pytest.mark.parametrize("on_grid", [0, 1, 2])
+def test_several_sets_of_maps_go_into_the_convolution(on_grid, basis, toeplitz):
+    """A coil sees the sets of maps added up, coefficient by coefficient, within the
+    kernel: no images of all coils are kept, in 2-D (``on_grid`` 2), in 3-D and in
+    a stack with one axis on the grid."""
+    n = (24, 20) if on_grid == 2 else (12, 16, 20)
+    k = (torch.rand(6, 9, 40, len(n)) - 0.5) * torch.tensor(n[::-1])
+    if on_grid == 1:
+        k[..., -1] = k[..., -1].round()
+    B = None if basis is None else torch.linalg.qr(torch.randn(6, 3, dtype=basis))[0].T
+    if B is None:
+        k = k[0]
+    maps = cplx(2, 5, *n)
+    A = mr.Sense(maps, traj=k, sets=True, basis=B, toeplitz=toeplitz)
+    F, M = A._factors()
+    x = cplx(*A.ishape)
+    N = A.N
+    terms = [t for _, t in N.terms] if hasattr(N, "terms") else [N]
+    assert all(_apply.kernels(t, x.device) == 1 for t in terms)
+    want = M.H(F.N(M(x)))
+    assert rel(N(x), want) < 2e-6

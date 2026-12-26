@@ -1899,6 +1899,10 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     const bool model = joint || static_cast<bool>(plan.into);
     // Flat images with coils: the model once an image, not once a coil.
     const bool perImage = model && coils && d == 2;
+    // With coefficients beside the maps the matrix is one from sets of maps to the
+    // coils, the same for every coefficient: (sets, coefficients, *grid) in and out.
+    // The images it makes are the coils, which go through as items.
+    const bool sets = model && !joint && rows && !inside && !coils && image == d + 2;
     int frames = -1, coilMaps = -1; // the arguments of a joint derivative
     if (joint) {
       // (images, parameters, *grid), (images, *grid), (coils, *grid): the
@@ -1935,7 +1939,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       auto wtype = cast<RankedTensorType>(j.getWeights().getType());
       int arg = argumentOf(j.getWeights());
       if (arg < 0 || arg != argumentOf(plan.from.getWeights()) || j.getPlaces() ||
-          image != d + 1 || j.getAxis() != 0 || plan.from.getAxis() != 0 ||
+          (image != d + 1 && !sets) || j.getAxis() != 0 || plan.from.getAxis() != 0 ||
           wtype.getRank() != d + 2 || (coils && lead < 2))
         return;
       J.arg = arg;
@@ -1999,7 +2003,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     }
 
     if (model && !pad)
-      small[lead - 1] = large[lead - 1] = "z" + std::to_string(J.arg) + "_0";
+      small[sets ? 0 : lead - 1] = large[sets ? 0 : lead - 1] = "z" + std::to_string(J.arg) + "_0";
 
     std::error_code ec;
     llvm::raw_fd_ostream os(output, ec, llvm::sys::fs::OF_Text);
@@ -2252,6 +2256,32 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       os << "\t\treturn v;\n\t}\n#endif\n";
       kept = nullptr;
     }
+    // Neighbours together on the host, an image of the sum after the other, so
+    // that the loops over them vectorize.
+    const bool many_maps = model && !joint && !perImage && !plan.real && plan.scale < 0;
+    const std::string weightAt = J.complex ? "j[c]" : "widen(j[c])";
+    auto runs_of = [&](ArrayRef<Pointwise> ps) {
+      if (partialAny(ps))
+        coordinates("r.n");
+      each(ps, apply1);
+    };
+    if (many_maps) {
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "\tvoid load_many(size_t from, size_t n, cplx* __restrict to) const\n\t{\n"
+         << "\t\tfor (unsigned k = 0; k < r.maps; k++) {\n\n"
+         << "\t\t\tconst cplx* const x = r.src + k * r.V + from;\n"
+         << "\t\t\tconst " << ctype(J) << "* const j = r.jac + k * r.step + from;\n\n"
+         << "\t\t\tMRLANG_APART\n\t\t\tfor (size_t c = 0; c < n; c++) {\n\n"
+         << "\t\t\t\tconst cplx one = " << (J.complex ? "cmul" : "cscale") << "(x[c], " << weightAt << ");\n\n"
+         << "\t\t\t\tto[c] = (0 == k) ? one : cadd(to[c], one);\n\t\t\t}\n\t\t}\n";
+      if (!R.empty()) {
+        os << "\n\t\tMRLANG_APART\n\t\tfor (size_t c = 0; c < n; c++) {\n\n"
+           << "\t\tconst size_t g = from + c;\n\t\tcplx v = to[c];\n\n";
+        runs_of(R);
+        os << "\t\tto[c] = v;\n\t\t}\n";
+      }
+      os << "\t}\n#endif\n";
+    }
     os << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { out[g] = v; "
           "}\n};\n\n";
 
@@ -2428,6 +2458,23 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
       handed();
       each(L, apply1);
       os << "\t\tv = cscale(v, r.scale);\n\t\t" << write;
+    }
+    if (many_maps) {
+      os << "#ifdef MRLANG_LINES_LIBRARY\n"
+         << "\tvoid store_many(size_t from, size_t n, const cplx* v0) const\n\t{\n"
+         << "\t\tcplx part[64];\n\n"
+         << "\t\tfor (size_t done = 0; done < n; done += 64) {\n\n"
+         << "\t\tconst size_t few = (n - done < 64) ? n - done : 64;\n\n"
+         << "\t\tMRLANG_APART\n\t\tfor (size_t c = 0; c < few; c++) {\n\n"
+         << "\t\tconst size_t g = from + done + c;\n\t\tcplx v = v0[done + c];\n\n\t\t(void)g;\n";
+      runs_of(L);
+      os << "\t\tpart[c] = cscale(v, r.scale);\n\t\t}\n\n"
+         << "\t\tfor (unsigned k = 0; k < r.maps; k++) {\n\n"
+         << "\t\t\tcplx* const x = r.dst + k * r.V + from + done;\n"
+         << "\t\t\tconst " << ctype(J) << "* const j = r.jac + k * r.step + from + done;\n\n"
+         << "\t\t\tMRLANG_APART\n\t\t\tfor (size_t c = 0; c < few; c++)\n"
+         << "\t\t\t\tx[c] = cadd(x[c], " << (J.complex ? "cmulc" : "cscale") << "(part[c], " << weightAt << "));\n"
+         << "\t\t}\n\t\t}\n\t}\n#endif\n";
     }
     // The same in two steps, for a sum that stays in shared memory until the
     // last coil (plane.cuh).
@@ -2855,7 +2902,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
           os << "\tif ((size_t)z" << w << "_" << i << " != (size_t)r.n[" << i
              << "])\n\t\treturn 1;\n";
       }
-      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V;\n\n";
+      os << "\tr.step = (size_t)t" << a << "_1;\n\tr.V = V" << (sets ? " * count" : "") << ";\n\n";
     }
     if (joint) {
       const std::string i = std::to_string(frames), m = std::to_string(coilMaps);
@@ -2870,13 +2917,13 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     emitAble(os, false, model || d == 3);
     if (model)
       os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * "
-         << (joint ? "(r.maps + coils)" : "r.maps") << ", s)))\n\t\treturn 3;\n\n";
+         << (joint ? "(r.maps + coils)" : sets ? "count * r.maps" : "r.maps") << ", s)))\n\t\treturn 3;\n\n";
     else if (coils)
       os << "\tif (!r.adds && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * V * " << (spread ? "1" : "count * items") << ", s)))\n\t\treturn 3;\n\n";
 
     const std::string a = std::to_string(J.arg);
     const std::string jacAt = std::string("(const ") + ctype(J) + "*)a" + a + " + o" + a +
-                              " + (f * count + b) * t" + a + "_0";
+                              (sets ? " + f * t" : " + (f * count + b) * t") + a + "_0";
     // What a joint derivative reads besides: this coil's map and this image.
     std::string jointAt;
     if (joint) {
@@ -2934,7 +2981,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
        << (perImage ? "#ifdef MRLANG_LINES_LIBRARY\n\t\tcplx *const sum = r.sum, *const back = r.back;\n#endif\n\n" : "")
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.src = src"
-       << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
+       << (sets ? " + b * V" : model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
        << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt << imageAt
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
@@ -3012,7 +3059,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     os << "\t\t}\n\n"
        << "\t\tfor (size_t b = 0; ok && (b < count); b++) {\n\n"
        << "\t\t\tr.dst = dst"
-       << (model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
+       << (sets ? " + b * V" : model || spread ? "" : inside ? " + (b * items + f) * V" : " + (f * count + b) * V") << ";\n"
        << (model ? "\t\t\tr.jac = " + jacAt + ";\n" : std::string()) << jointAt << imageAt
        << "\t\t\tr.buf[0] = first + b * A;\n\t\t\tr.buf[1] = second + b * Bs;\n";
     seen.clear();
@@ -3042,7 +3089,7 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // volumes it works in.
     if (d == 2 && (coils || items)) {
       const bool apart = items && !model && !spread;
-      const std::string out = model ? (joint ? "V * (r.maps + coils)" : "V * r.maps")
+      const std::string out = model ? (joint ? "V * (r.maps + coils)" : sets ? "V * count * r.maps" : "V * r.maps")
                                     : spread ? std::string("V") : std::string("V * count * items");
       os << "#ifdef MRLANG_LINES_LIBRARY\n"
          << "\tconst bool same = (r.n[0] == r.P[0]) && (r.n[1] == r.P[1]);\n\n";

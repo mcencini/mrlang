@@ -125,6 +125,23 @@ def test_a_matrix_goes_into_units_that_have_their_maps(filled):
     assert ("mri.units" in made) == bool(filled)
 
 
+@pytest.mark.parametrize("facts", ["maps", "maps, apart"])
+def test_sets_of_maps_go_into_units_that_take_the_coils_apart(facts):
+    out = simplified(
+        f"""  %o = mri.opaque 1 as !image
+  %u = mri.units %o {{parity = array<i64: 0>, {facts}}} : !image as !image
+  %j = mri.mix %w {{axis = 0 : i64}} : {COILS} as !image
+  %h = mri.adjoint %j : !image
+  %a = mri.compose %h, %u, %j : !image, !image, !image
+{END}""",
+        f", %w: {COILS}",
+    )
+    apply = next(line for line in out.splitlines() if "mri.apply" in line)
+    of = apply.split("mri.apply ")[1].split(",")[0]
+    made = next(line for line in out.splitlines() if line.strip().startswith(of + " ="))
+    assert ("mri.units" in made) == ("apart" in facts)
+
+
 PLANE = "tensor<?x?xcomplex<f32>>"
 
 

@@ -1464,6 +1464,7 @@ class NUFFT(LinearOperator):
                 ]
                 walk = _SetWalk(self.ishape, host, makers, device)
                 walk.state["why"] = why
+                walk._apart = lead > 0
                 return walk
             for bits in every:
                 K = Diagonal(restricted(T, bits), self.ishape, storage=self.storage)
@@ -1545,6 +1546,7 @@ class NUFFT(LinearOperator):
                 ]
                 walk = _SetWalk(self.ishape, parts, makers, device)
                 walk.state["why"] = why
+                walk._apart = lead > (self.basis is not None)
                 return walk
             for part, bits in zip(parts, every, strict=True):
                 K = Mix(
@@ -1559,6 +1561,7 @@ class NUFFT(LinearOperator):
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
+        out._apart = lead > (self.basis is not None)
         return out
 
     def _reach(self, whole: tuple[bool, ...]) -> torch.Tensor:
@@ -1644,7 +1647,6 @@ class NUFFT(LinearOperator):
             self.toeplitz is not True
             or len(self.spatial) not in (2, 3)
             or all(whole)
-            or getattr(self, "_sets_only", False)
             or self._stream_sets is not None
             or _runtime.cpu_lines() is None
         ):
@@ -1716,7 +1718,6 @@ class NUFFT(LinearOperator):
             real
             and rank <= 8
             and not all(whole)
-            and not getattr(self, "_sets_only", False)
             and not by_hand
             and _runtime.lines() is not None
             and all(
@@ -2061,6 +2062,7 @@ class NUFFT(LinearOperator):
             f"{len(every)} units of the grid zero-filled to {long}: the first "
             f"{splits} axes by parity at the image's length, the others shared"
         ) + cut.why()
+        walk._apart = lead > (self.basis is not None)
         return walk
 
     def _on_the_doubled_grid(self, transfer, energy, big) -> LinearOperator:
@@ -2131,7 +2133,6 @@ class NUFFT(LinearOperator):
             or len(n) != 3
             or len(self.batch) != 1
             or "_stack_plane" in self.__dict__
-            or getattr(self, "_sets_only", False)
             or any(self._whole_axes())
             or self._stream_sets is not None
             or self._splits
