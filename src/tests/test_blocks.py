@@ -209,8 +209,11 @@ def test_no_image_of_the_last_iteration_stays_beside_a_network(monkeypatch):
     run = _smooth._descend
 
     def counted(*given):
-        places = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in gc.get_objects() if isinstance(t, torch.Tensor)}  # fmt: skip # noqa: E501
-        alive.append(sum(n == b.numel() * 8 for n in places.values()))
+        size = b.numel() * 8
+        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
+        alive.append(len({t.data_ptr() for t in there}))
+        copies = {t.data_ptr() for t in there if t.shape == b.shape and torch.equal(t, given[1])}  # fmt: skip # noqa: E501
+        assert len(copies) == 1  # the step reads the only one
         return run(*given)
 
     monkeypatch.setattr(_smooth, "_descend", counted)

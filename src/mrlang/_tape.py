@@ -301,7 +301,9 @@ class Plain:
         # its size is learned and the network does not depend on it.
         near = None if near is None else near.detach()
         with _native.starting(prior, near):
-            return prox(v if recorded(v) else v.clone(), step)
+            reads = getattr(prior, "_only_reads", None)
+            whole = recorded(v) or reads is not None and reads()
+            return prox(v if whole else v.clone(), step)
 
     def split(self, prior, v, step, near=None):
         """The proximal step, and ``v`` less its result."""
