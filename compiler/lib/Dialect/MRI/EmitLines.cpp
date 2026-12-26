@@ -2317,8 +2317,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // The maps of a volume's coils may be made in the first and the last pass.
     const bool making = coils && !round && !plan.into && !plan.joint;
     auto pointwise = [&](const Factor &f, Pointwise &p) {
+      if (making && pointwiseOrMade(f, d, rank, p) && !p.each)
+        return true;
       if (making && !served)
-        return pointwiseOrMade(f, d, rank, p) && !p.each;
+        return false;
+      p = {};
       return pointwiseOf(f, d, rank, p, served) && (!p.each || p.rank == rank);
     };
 
