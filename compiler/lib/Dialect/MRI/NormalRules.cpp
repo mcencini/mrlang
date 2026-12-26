@@ -625,7 +625,8 @@ struct NufftNormal : RunRule {
       return success();
     Value unit = b.create<ComposeOp>(loc, out);
     out.assign(1, b.create<UnitsOp>(loc, type, unit, parity, /*maps=*/true,
-                                    /*matrix=*/false, /*filled=*/false));
+                                    /*matrix=*/false, /*filled=*/false,
+                                    /*apart=*/false));
     return success();
   }
 };
@@ -638,10 +639,20 @@ bool isVoxelwise(Value v) {
              rankIn(v) + 1;
 }
 
+/// A matrix along the first axis with values of its own over the image: the coil
+/// images of several sets of maps.  Axes in between, such as coefficients, share it.
+bool isAcrossSets(Value v) {
+  auto mix = v.getDefiningOp<MixOp>();
+  return mix && !mix.getPacked() && mix.getAxis() == 0 &&
+         cast<RankedTensorType>(mix.getWeights().getType()).getRank() > 2;
+}
+
 /// `B^H (sum_u T_u) B` as `sum_u B^H T_u B`, for coil maps, so that a unit is
 /// one kernel from image to image and no bank of coil images is kept between
 /// units (bartorch fused_coset, src/csrc/substitute/nufft_finufft.c), and
-/// then for a matrix for every voxel, with the real part before it.
+/// then for a matrix for every voxel, with the real part before it.  Such a
+/// matrix goes in as maps do where it makes the coil images themselves, from
+/// several sets of maps (soft SENSE).
 struct IntoUnits : OpRewritePattern<ComposeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -655,9 +666,11 @@ struct IntoUnits : OpRewritePattern<ComposeOp> {
       Value inner = factors[i + 1];
       const bool maps = units.getMaps() && inner.getDefiningOp<MultiplyOp>() &&
                         rankIn(inner) < rankOut(inner);
+      const bool sets =
+          units.getMaps() && units.getApart() && isAcrossSets(inner);
       const bool matrix =
           units.getMatrix() && units.getFilled() && isVoxelwise(inner);
-      if (!maps && !matrix)
+      if (!maps && !sets && !matrix)
         continue;
       size_t taken = 1;
       if (matrix && i > 1 && i + 2 < factors.size() &&
@@ -672,7 +685,8 @@ struct IntoUnits : OpRewritePattern<ComposeOp> {
       SmallVector<Value> all(factors.begin(), factors.begin() + (i - taken));
       all.push_back(rewriter.create<UnitsOp>(
           units.getLoc(), unit.getType(), unit, units.getParity(),
-          units.getMaps(), units.getMatrix(), /*filled=*/true));
+          units.getMaps(), units.getMatrix() && !sets, /*filled=*/true,
+          /*apart=*/false));
       all.append(factors.begin() + (i + taken + 1), factors.end());
       rewriter.replaceOpWithNewOp<ComposeOp>(op, all);
       return success();

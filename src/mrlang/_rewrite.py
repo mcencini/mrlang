@@ -50,6 +50,7 @@ KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
 BANDS, MOVED, EVEN = 16, 1, 2
 PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
+IMAGES = 524288  # of a sum over units: it takes those along the first axis apart
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
 JOINED, TIMES, CARRIED, WEIGHED = 19, 21, 22, 23
 #: Of an operator: A^H A, or A A^H, has a form of its own.
@@ -327,8 +328,10 @@ def _factor(
     elif getattr(g, "_sets", False):
         state = getattr(g, "state", {})
         kind, flags = UNITS, MAPS * all(g is not c for c in closed)
-        if state.get("matrix"):
-            flags |= MATRIX | FILLED * (g.around is not None)
+        around = getattr(g, "around", None)
+        if state.get("matrix") and not (around and isinstance(around[1], Mix)):
+            flags |= MATRIX | FILLED * (around is not None)
+        flags |= IMAGES * (around is None and getattr(g, "_apart", False))
     elif hasattr(g, "_merged"):
         kind, adjoint, rank = KERNELS, g.adjoint, g.sampled.dim()
         into, onto = (len(shape) for shape in (g.ishape, g.oshape)[:: 1 - 2 * adjoint])

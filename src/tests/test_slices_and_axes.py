@@ -7,6 +7,9 @@ import math
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _runtime
+from mrlang._linop import _product
+from mrlang._shape import Reshape
 
 SETS, COILS = 3, 4
 
@@ -18,6 +21,11 @@ def _same():
 
 def cplx(*shape):
     return torch.randn(*shape, dtype=torch.complex64)
+
+
+def there(op):
+    """Whether the libraries have a kernel of ``op`` as a whole."""
+    return any(_runtime.has_kernel(op, torch.device("cpu")))
 
 
 def rel(a, b):
@@ -203,7 +211,7 @@ def test_waves_of_several_slices(spatial, kind, way, basis):
 
 @pytest.mark.parametrize("basis", [False, True], ids=["image", "basis"])
 @pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
-def test_a_wave_keeps_one_weight_a_readout(spatial, basis):
+def test_a_wave_keeps_one_weight_a_readout(spatial, basis, monkeypatch):
     """The normal of slices, or of a basis, holds nothing over the longer readout but
     the phase of a slice, or two factors of it in a volume, and runs as one kernel."""
     d, readout, frames = len(spatial), 20, 5
@@ -218,7 +226,10 @@ def test_a_wave_keeps_one_weight_a_readout(spatial, basis):
     if basis:
         encodings.append(mr.Wave(slices[0][0], readout, psf, **how))
     for A in encodings:
-        weights = [getattr(f, "op", f) for f in A.N._factors()]
+        with monkeypatch.context() as as_with_all:
+            as_with_all.setattr(_runtime, "has_kernel", lambda *a: (True, True))
+            N = A.N
+        weights = [getattr(f, "op", f) for f in N._factors()]
         weights = [w.weights for w in weights if hasattr(w, "weights")]
         long = [w for w in weights if w.shape[-1] == readout]
         assert max(w.untyped_storage().nbytes() // 8 for w in long) <= (
@@ -228,9 +239,12 @@ def test_a_wave_keeps_one_weight_a_readout(spatial, basis):
         assert whole and all(
             w.untyped_storage().nbytes() // w.element_size() == w.numel() for w in whole
         )
+        core = [f for f in N._factors() if type(f) is not Reshape]
+        if not there(_product(core)):
+            pytest.skip("libraries without this kernel")
         x = cplx(*A.ishape)
-        assert rel(A.N(x), A.H(A(x))) < 1e-5
-        assert "1 fused kernel" in A.N.plan() or "1 kernels" in A.N.plan()
+        assert rel(N(x), A.H(A(x))) < 1e-5
+        assert "1 fused kernel" in N.plan() or "1 kernels" in N.plan()
 
 
 def test_sets_of_maps_kept_as_kernels():
@@ -276,12 +290,14 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
     A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
     x = cplx(*A.ishape)
     assert rel(A.N(x), A.H(A(x))) < 1e-6
+    # Another: without a kernel for shared maps those of the first are written out now.
+    A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
     monkeypatch.setattr(_layout, "_one_pass", lambda D, *a: seen.append(D))
     _layout.apart(A.N, torch.device("cpu"))
     # One set of maps for all the items, and for all the coefficients.
     assert [D.weights.shape for D in seen] == [(COILS, SETS, 1, 12, 16)]
     items = axes is None or None in axes
-    assert [m is not None for m in made] == [True] * items
+    assert [m is not None for m in made] == [True] * (2 * items)
     # Regular lines take shorter transforms.
     if axes is None:
         lines = (torch.arange(12) % 3 == 1).float()[:, None]
@@ -344,3 +360,28 @@ def test_wave_of_frames_with_maps_kept_as_kernels():
     A = mr.Wave(core, 20, psf, kernels=True, image_shape=B.ishape, **how)
     x = cplx(*B.ishape)
     assert rel(A(x), B(x)) < 1e-6 and rel(A.N(x), B.N(x)) < 1e-6
+
+
+@pytest.mark.parametrize("toeplitz", [True, "sets"])
+@pytest.mark.parametrize("basis", [None, torch.float32, torch.complex64])
+@pytest.mark.parametrize("on_grid", [0, 1, 2])
+def test_several_sets_of_maps_go_into_the_convolution(on_grid, basis, toeplitz):
+    """A coil sees the sets of maps added up, coefficient by coefficient, within the
+    kernel: no images of all coils are kept, in 2-D (``on_grid`` 2), in 3-D and in
+    a stack with one axis on the grid."""
+    n = (24, 20) if on_grid == 2 else (12, 16, 20)
+    k = (torch.rand(6, 9, 40, len(n)) - 0.5) * torch.tensor(n[::-1])
+    if on_grid == 1:
+        k[..., -1] = k[..., -1].round()
+    B = None if basis is None else torch.linalg.qr(torch.randn(6, 3, dtype=basis))[0].T
+    if B is None:
+        k = k[0]
+    maps = cplx(2, 5, *n)
+    A = mr.Sense(maps, traj=k, sets=True, basis=B, toeplitz=toeplitz)
+    F, M = A._factors()
+    x = cplx(*A.ishape)
+    N = A.N
+    terms = [t for _, t in N.terms] if hasattr(N, "terms") else [N]
+    assert all(torch.equal(t._factors()[-1].weights, M.weights) for t in terms)
+    want = M.H(F.N(M(x)))
+    assert rel(N(x), want) < 2e-6

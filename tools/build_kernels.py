@@ -758,6 +758,7 @@ def catalog() -> list[mr.LinearOperator]:
             for C in (
                 mr.Coils(c(2, 2, *small), (2, *small)),
                 _coils.Served(c(2, 1, *small), 2),
+                _several_sets(small),
             ):
                 ops.append(C.H @ Zc.H @ Fc.H @ Kc @ Fc @ Zc @ C)
     # The same convolution a unit at a time (NUFFT._units): the first
@@ -789,6 +790,8 @@ def catalog() -> list[mr.LinearOperator]:
                 Fl = mr.FFT((2, *big), axes=(1, 2, 3), centred=False)
                 Kl = mr.Diagonal(r(*big), (2, *big), storage=kept)
                 ops.append(C.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ C)
+            M = mr.Mix(c(2, 2, *small), (2, *small), axis=0)
+            ops.append(M.H @ ramped(Zl.H @ Fl.H @ Kl @ Fl @ Zl, (2, *small)) @ M)
         for kept, weights in ((None, r), (torch.bfloat16, r), (None, c)):
             T = weights(3, *big)
             full = (2, *big)
@@ -807,6 +810,7 @@ def catalog() -> list[mr.LinearOperator]:
                 mr.Coils(c(2, 1, *small), (2, *small)),
                 mr.Coils(c(2, 1, *small), (2, *small), storage=torch.bfloat16),
                 mr.Coils(c(2, 2, *small), (2, *small)),
+                _several_sets(small),
             ):
                 ops.append(C.H @ core @ C)
     # Circular convolutions (mr.Convolve): an FFT that is not centred, the
@@ -840,6 +844,11 @@ def catalog() -> list[mr.LinearOperator]:
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
     return ops
+
+
+def _several_sets(small) -> mr.Mix:
+    """What the coils see of several sets of maps, for the coefficients of a basis."""
+    return mr.Mix(c(2, 2, *small), (2, 2, *small), axis=0)
 
 
 def _folded_kernels() -> list[mr.LinearOperator]:

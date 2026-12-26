@@ -1264,10 +1264,7 @@ def _with_sets(
     if phase is None:
         M = Mix(by_coil, image, axis=0)
         if traj is not None:
-            F = NUFFT(traj, full, weights=weights, basis=basis, **nufft)
-            # No catalog form of the convolution with coefficients here yet.
-            F._sets_only = basis is not None
-            return F @ M
+            return NUFFT(traj, full, weights=weights, basis=basis, **nufft) @ M
         A = FFT(full, axes=axes) @ M
         if positions is not None:
             how = dict(ndim=len(spatial), weights=weights, basis=basis)
