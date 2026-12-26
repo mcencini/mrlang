@@ -190,6 +190,40 @@ A solve of frames now holds the solver's arrays for all of them, where it went f
 Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
 and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.
 
+#### Wave with slices and a basis
+
+A wave encoding whose readouts are acquired whole has one matrix a readout as well, across
+slices and coefficients (`_wave._line_normal`); `middle.cuh` does the last transform there,
+the matrix and the transform back in one pass. A40, before and now, ms; ten steps of CG
+(FISTA and ADMM gain alike):
+
+| | product | CG |
+|---|---|---|
+| 256^2, 16 coils, 2 slices | 2.00 / 0.99 | |
+| the same, 3 slices, 8 frames | 24.8 / 11.9 | |
+| the same, 2 slices, 3 coefficients | 8.05 / 3.31 | |
+| 256^2, 32 coils, 3 slices, 2 coefficients | 16.1 / 6.55 | 160 / 66 |
+| 64 x 256^2, 8 coils, 4 coefficients | 71.2 / 44.6 | 743 / 475 |
+| 2 slabs of 32 x 256^2 | 69.5 / 11.5 | 703 / 122 |
+| 2 slabs of 32 x 192^2, 2 coefficients | 71.9 / 13.3 | 730 / 141 |
+
+#### Several sets of maps with a basis
+
+One matrix from sets to coils serves all coefficients. A kernel with it inside takes a coil at
+a time. A40, 2 sets, 4 coefficients, ms and, where measured, MiB:
+
+| | maps apart | maps inside |
+|---|---|---|
+| random points, 256^2, 16 coils | 1.29 | 2.48 |
+| spokes, 256^2 | 1.11, 64 | 3.01, 4 |
+| spokes, 128^3, 8 coils | 38.1, 1024 | 42.2, 128 |
+| spokes, 192^3 | 131, 3456 | 157, 432 |
+| the same, streamed from the processor's memory | 396, 3456 | 540, 3888 |
+| random points, 192^3 | 84.9 | 80.5 |
+
+So the maps stay apart while the coils' images take up to 256 MiB (`cost::sets_apart`), and
+in a sum that is streamed; larger volumes take the one kernel.
+
 ## Volumes undersampled along one phase encode
 
 Where the other phase encode is sampled fully, the transforms along it cancel as those
