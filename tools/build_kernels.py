@@ -22,7 +22,6 @@ import functools
 import itertools
 import operator
 import pathlib
-import re
 import sys
 import time
 
@@ -1147,10 +1146,7 @@ def main() -> None:
             build("models", kind, forms, out, target)
     if args.models:
         return
-    # Maps that serve several neighbours each are for the line kernels alone.
-    forms = [
-        f for f in both_parities(catalog()) if not re.search(r"\{[^}]*\beach\b", f[0])
-    ]
+    forms = both_parities(catalog())
     for kind in kinds:
         # The processor's library also has the lines of runtime/cpu/wavelet.cpp.
         more = both_parities(echo_trains() if kind == "cpu" else echoes())
