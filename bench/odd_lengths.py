@@ -105,7 +105,7 @@ def timed(kind, spatial, coils, rank, way, device="cuda"):
     from mrlang import _cost, _runtime
 
     if way == "columns":
-        _cost.columned = lambda coils, image: True
+        _cost.columned = lambda *_: True
     g = torch.Generator().manual_seed(1)
     torch.zeros(1, device=device)
 
