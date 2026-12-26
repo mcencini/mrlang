@@ -42,17 +42,17 @@ inline const std::vector<Card> CARDS = {
 /// speed is multiplied by it, a launch goes so many times as fast.  From
 /// bench/timings.jsonl.
 constexpr Machine CARD_REACHED{
-    /* memory */ 0.94,
-    /* cache */ 1.73,
+    /* memory */ 1.01,
+    /* cache */ 2.03,
     /* holds */ 1,
-    /* library */ 26.6,
-    /* apart */ 0.151,
-    /* lines */ 8.02,
-    /* launch */ 1.05,
-    /* products */ 31.6,
-    /* fast */ 71.6,
+    /* library */ 9.63,
+    /* apart */ 0.145,
+    /* lines */ 13.6,
+    /* launch */ 1.22,
+    /* products */ 52.6,
+    /* fast */ 30.6,
     /* folds */ 0.35,
-    /* crossing */ 0.963,
+    /* crossing */ 1.03,
     /* processors */ 1,
 };
 

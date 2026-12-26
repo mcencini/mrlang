@@ -107,7 +107,7 @@ def coarse_to_fine(
         rough, exact = mr.Voxelwise(iters=5), mr.Voxelwise(iters=20)
         precond = [[rough] * 4 + [exact], mr.Voxelwise(iters=1, cg_iters=4)]
 
-    these take 40 and 37 s, with errors 9 to 25 % smaller than by ``mr.Voxelwise()``
+    these take 38 and 35 s, with errors 9 to 25 % smaller than by ``mr.Voxelwise()``
     alone.  Not for objects a few voxels of the smaller grid wide: at 64^3 a T2 of
     200 ms in a small ball came out 12 % high.
     """

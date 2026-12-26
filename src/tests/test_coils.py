@@ -91,6 +91,41 @@ def test_slabs_add_into_one_answer(coils, monkeypatch):
     assert (b - c).norm() <= 1e-5 * b.norm()
 
 
+@pytest.mark.parametrize("adds", [True, False])
+@pytest.mark.parametrize("coils", [4, 5])
+def test_an_answer_in_slabs_is_added_to_what_is_there(coils, adds, monkeypatch):
+    """The second unit of a function, or term of a sum, in slabs of the coils: each
+    goes into the sum so far, the last and smaller one too, and none has an array
+    of its own where its kernel can add."""
+    from mrlang import _apply, _stream
+
+    g = torch.Generator().manual_seed(5)
+    n = (8, 10, 12)
+    maps = torch.randn(coils, *n, dtype=torch.complex64, generator=g)
+    traj = (torch.rand(300, 3, generator=g) - 0.5) * 7
+    kernels = mr.coil_kernels(maps, 4)
+    N = mr.Sense(kernels, n, kernels=True, traj=traj, toeplitz=True).N
+    x = torch.randn(n, dtype=torch.complex64, generator=g)
+    first = torch.randn(n, dtype=torch.complex64, generator=g)
+    into, own, run = first.clone(), [], _stream.run
+
+    def told(op, v, whole, *where):
+        def slab(o, w, out=None, add=False):
+            y = whole(o, w, out=out, add=add) if adds else whole(o, w)
+            own.append(y.data_ptr() != into.data_ptr())
+            return y
+
+        return run(op, v, slab, *where)
+
+    with mr.memory(slab=2):
+        want = N(x)
+        monkeypatch.setattr(_stream, "run", told)
+        got = _apply._run(N, x, out=into, add=True)
+    assert got is into
+    assert (got - first - want).norm() <= 1e-6 * want.norm()
+    assert own == [not adds] * ((coils + 1) // 2)
+
+
 @pytest.mark.parametrize("case", ["mask", "basis", "positions", "traj", "traj basis"])
 def test_sense_keeps_its_maps_as_kernels_when_asked(case):
     """``kernels``: the operator of the maps that the kernels stand for."""
