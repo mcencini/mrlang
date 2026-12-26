@@ -288,7 +288,10 @@ struct mrlang_sense {
                mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS] &&
                mrlang_fine::by_lines(p.dim, fine, modes, device);
     if (w.linked) {
-      if (w.ours && p.dim == 3)
+      // Finding out costs 1.4 to 2.1 ns a sample, and for each transform the adjoint gains
+      // 0.02 ns a point of the grid by it, the forward a third (A40, 160^3 to 320^3).
+      if (w.ours && p.dim == 3 &&
+          p.M < (int64_t)p.nf * how.transforms / (how.adjoint ? 128 : 384))
         w.bits = aligned(mrlang_fine::Touched::words(fine[0]) * (size_t)fine[1] * fine[2] *
                          sizeof(unsigned));
       return w;
@@ -314,7 +317,8 @@ struct mrlang_sense {
       one.maps = a.maps ? a.maps + (size_t)t * a.voxels : nullptr;
       one.add = a.add || (a.one && t > 0);
       cx *const g = grid + (size_t)t * a.grid;
-      if (!mrlang_fine::trips(one, g, !adjoint, device, s, touched))
+      if (mrlang_nufft_tuned[MRLANG_NUFFT_LINES] == 2 ||
+          !mrlang_fine::trips(one, g, !adjoint, device, s, touched))
         mrlang_fine::lines(one, g, !adjoint, device, s, touched);
     }
   }
@@ -350,10 +354,6 @@ struct mrlang_sense {
     cx *const between = reinterpret_cast<cx *>(rest);
     void *const area = rest + w.kept;
     unsigned *const touched = w.bits ? static_cast<unsigned *>(area) : nullptr; // no `Transform`
-    if (touched) {
-      checkCudaErrors(cudaMemsetAsync(touched, 0, w.bits, s));
-      mrlang_points::touch(at, touched, s);
-    }
 
     Fine a = {};
     int64_t voxels = 1;
@@ -379,6 +379,12 @@ struct mrlang_sense {
       last = now;
     };
 
+    stage(-1);
+    if (touched) {
+      checkCudaErrors(cudaMemsetAsync(touched, 0, w.bits, s));
+      mrlang_points::touch(at, touched, s);
+    }
+    stage(2);
     for (int first = 0; first < how.transforms; first += w.batch) {
       const int items = std::min(how.transforms - first, w.batch);
       cx *const c = static_cast<cx *>(how.samples) + (int64_t)first * p.M;
