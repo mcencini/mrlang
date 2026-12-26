@@ -31,8 +31,37 @@ the solution:
   `j`'s value is `rho (G_j w + u_j)` for the final `w` and `u_j` of that run.
 
 The adjoint of each is the same solve with `D^T`, and `D^T = D` for the proximal
-step of a convex function. Random shifts (wavelet, low rank) are left out of
-`D`, since the map to differentiate is not a different one in every iteration.
+step of a convex function.
+
+**Random shifts** (wavelets, blocks). The solver approaches a fixed point of the
+*mean* step over all shifts. At any one shift the image is no fixed point, and
+`D (1 - s N)` there has eigenvalues above 1. Taking `D` at shift zero, as we did
+first, gave gradients about right after 10 steps, their own size off after 40, and up
+to 400 times off after 150, with either edges, for blocks as for wavelets, in FISTA as
+in ADMM. So the linear solve draws a new shift for every step too, from a generator of
+its own, and is a stochastic iteration as the solve itself is. FISTA's momentum then
+starts again whenever the image moves by less than in the step before, at the earliest
+after five steps (the speed restart of Su, Boyd and Candès, JMLR 17, 2016, section 5).
+The error is that between two unrolled runs with other shifts, 0.1 to 0.5 of the
+gradient after 40 to 150 steps of an undersampled image. Who needs an exact derivative
+of the program takes `randshift=False` or an unrolled network.
+
+**`D` in C++.** For wavelets, both kinds of blocks and averages of them (`priors.Slope`)
+the solver takes `D` or its transpose at the solution itself, by the functions that the
+layers use for their gradients (`prox_back`), with the solver's random shifts: nothing
+is recorded and no step goes through Python. A gradient of 40 steps then takes about as
+long as its solve. 384 x 384, eight coils, one CPU core, gradient by PyTorch's record of
+the step / by C++ / the solve, in ms: wavelets in FISTA 592 / 349 / 305, in ADMM
+1490 / 1164 / 1114; blocks 374 / 300 / 257 and 1271 / 1051 / 1116. A step of the user's
+own, or one on real or double numbers, is still recorded once for each step.
+
+**A solve that does not converge** is an error, not a wrong gradient. Where a step is
+not known to be that of a convex function (mirrored edges, blocks cut at an edge, a
+function of the user's) or its shifts are drawn, what is left of the linear system is
+computed at the end, for one product with `N` more. FISTA tries once more without
+momentum, then a `RuntimeError` says what to change. In 487 random solves with right
+gradients at most 4.4 times the right-hand side was left with shifts; the limit is 10
+there and 2 elsewhere (`LEFT`).
 
 ## Steps as layers
 
@@ -481,6 +510,11 @@ waits for the host 1 to 2 % of the time. The vector passes move their arrays at 
 
 Together 5 to 6 % of a FISTA step, for a change in every line kernel and in the wavelets.
 Not built.
+
+With products by planes the same ADMM is about 46 ms an iteration: products 37, conjugate
+gradients 6.2, the prior 2.3. A step of conjugate gradients moves 11 to 12 images at 0.10
+ms each. Joining any two of its passes, or the prior's with the first of them, saves 1 to
+2 % of an iteration at most. Not built either: what is left there is the product's.
 
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.

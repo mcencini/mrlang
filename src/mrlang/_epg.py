@@ -59,6 +59,7 @@ from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
 
 # Keep in step with compiler/lib/Dialect/MRI/LowerEPG.cpp.
 NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
+ARRAY = 64
 NEW_TIME, NEW_LAPSE = 1, 2
 COEFFICIENTS = 8  # of a temporal basis, per launch on a card
 MAX_SHIFT = 2  # orders of dephasing per table row
@@ -148,6 +149,33 @@ POOL_KERNELS = {
 #: What the shims of a transmit array do to every voxel, ``(V, 1 + shims)``: a
 #: factor of the flip, and what the phase gains.  The first is no shim.
 DRIVEN = ("drive", "drive_phase")
+#: What pulses do whose channels play a waveform each, ``(V, 5 pulses)``: of each the
+#: pair ``(a, b)`` as BlochSim's ``DynamicPairs`` and the root of its squared field's
+#: integral.
+PAIRS = "rotations"
+PER_PULSE = (*DRIVEN, PAIRS)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Waveforms:
+    """What the channels of a transmit array play in one pulse (``array_pulse``)."""
+
+    b1: torch.Tensor
+    dt: object
+    gradient: torch.Tensor | None
+    scale: object
+
+    def same(self, other: Waveforms) -> bool:
+        mine, theirs = ((w.b1, w.dt, w.gradient, w.scale) for w in (self, other))
+        return all(
+            a is b or (isinstance(a, float) and isinstance(b, float) and a == b)
+            for a, b in zip(mine, theirs, strict=True)
+        )
+
+    @property
+    def seconds(self):
+        dt = torch.as_tensor(self.dt)
+        return dt.sum() if dt.numel() > 1 else dt.reshape(()) * self.b1.shape[-1]
 
 
 class Train:
@@ -161,6 +189,7 @@ class Train:
         self.events: list[tuple] = []
         self.leaves: list[torch.Tensor] = []
         self.shims: list[torch.Tensor] = []
+        self.arrays: list[Waveforms] = []
 
     def _leaf(self, value) -> int | None:
         if not (isinstance(value, torch.Tensor) and value.requires_grad):
@@ -222,6 +251,39 @@ class Train:
             raise ValueError("a shaped pulse is tabulated up to a full turn")
         leaves = self._leaf(flip), self._leaf(phase), self._shim(shim)
         self.events.append(("pulse", plain(flip), plain(phase), shape, *leaves))
+        return self
+
+    def array_pulse(self, b1, dt, phase=0.0, *, gradient=None, scale=1.0) -> Train:
+        """A pulse whose channels each play a waveform, such as kT points, spokes or
+        any other of ``mr.design``, as ``mr.spinors`` takes it: ``b1 (channels,
+        samples)`` in tesla, ``dt`` in seconds, one or a sample's each, and the
+        ``gradient (samples, 3)`` in T/m played with it, rephasing included.  What
+        each channel reaches is the ``transmit`` of ``EPGSequence``, and with a
+        gradient the voxels need their ``positions``.
+
+        Every voxel is turned about an axis of its own, which no flip angle and phase
+        can say (BlochSim, ``dynamic_pair``): the pulse is integrated in each once,
+        however often the train plays it with another ``phase``.  Another ``scale``,
+        which multiplies ``b1``, is another pulse; to share one, pass the same tensors.
+
+        It takes no time, as others: wait for half its duration before and after.  The
+        field's precession is that of the waits; what it changes in the pulse is in."""
+        b1 = torch.as_tensor(b1)
+        if b1.dim() != 2:
+            raise ValueError("b1 is (channels, samples)")
+        if not isinstance(dt, torch.Tensor):
+            dt = float(dt)
+        if not isinstance(scale, torch.Tensor):
+            scale = float(scale)
+        if gradient is not None:
+            gradient = torch.as_tensor(gradient)
+        made = Waveforms(b1, dt, gradient, scale)
+        at = next((i for i, w in enumerate(self.arrays) if w.same(made)), None)
+        if at is None:
+            at = len(self.arrays)
+            self.arrays.append(made)
+        event = "pulse", 1.0, plain(phase), None, None, self._leaf(phase), (at,)
+        self.events.append(event)
         return self
 
     def invert(self, efficiency: float = 1.0) -> Train:
@@ -315,6 +377,7 @@ class Train:
             flow,
             washout,
             shims,
+            1 + len(self.shims),
         )
 
     @property
@@ -497,6 +560,7 @@ def _tables(
     flow: float | None = None,
     washout: float = 0.0,
     shims: bool = False,
+    arrays: int = 1,  # where these start among the shims
 ) -> Tables:
     if states < 1:
         raise ValueError("at least one order is needed")
@@ -575,7 +639,11 @@ def _tables(
             link(links and links.rows, e[2], len(pulses) - 1, BY_EFFICIENCY, 1.0)
         elif e[0] == "pulse":
             flip, phase = e[1], e[2]
-            shape = 0
+            shape, array = 0, isinstance(e[6], tuple)
+            if array:  # two places each, behind the shims
+                shim = arrays + 2 * e[6][0]
+            else:
+                shim = 0 if e[6] is None or not shims else 1 + e[6]
             if shaped:
                 if flip < 0:  # the table starts at zero
                     flip, phase = -flip, phase + math.pi
@@ -596,7 +664,8 @@ def _tables(
                 sh=0.5 * (1 - math.cos(flip)),
                 turn=turn,
                 shape=shape,
-                shim=0 if e[6] is None or not shims else 1 + e[6],
+                shim=shim,
+                array=array,
             )
             if links is not None:
                 at = len(pulses) - 1
@@ -672,6 +741,7 @@ def _tables(
                 else 0
             )
             | (INVERT if p.get("invert") else 0)
+            | (ARRAY if p.get("array") else 0)
             | (SPOIL if p["spoil"] else 0)
         )
         keep = max(1, min(states, reached + 1, p["ahead"] + 1))
@@ -695,7 +765,8 @@ def _tables(
             ints[-1].append(p.get("shim", 0))
         if pools:
             shape = p.get("shape")
-            values[-1].append(0.0 if shape is None else shapes[shape].deposit)
+            deposit = 0.0 if shape is None else shapes[shape].deposit
+            values[-1].append(math.pi if p.get("array") else deposit)
         if winds:
             turns = (flow or 0.0) * p["dt"], p.get("moment", 0.0)
             values[-1] += [v / (2 * math.pi) for v in turns] + [washout * p["dt"]]
@@ -868,10 +939,15 @@ def kernel_wrt(wrt: tuple[int, ...], kind: str = "") -> list[tuple[int, ...]]:
 
 def driven_rows(tissue: dict[str, torch.Tensor]) -> torch.Tensor:
     """What a kernel reads of the shims: for each its drive and the cos and
-    sin of its phase, ``(3 shims, V)``."""
+    sin of its phase, ``(3 shims, V)``, and behind them two shims' places for each
+    of the ``PAIRS``."""
     size, phase = (tissue[name] for name in DRIVEN)
-    rows = torch.stack([size, phase.cos(), phase.sin()], 2)
-    return rows.flatten(1).mT.to(torch.float32).contiguous()
+    rows = torch.stack([size, phase.cos(), phase.sin()], 2).flatten(1)
+    if PAIRS in tissue:
+        pairs = tissue[PAIRS].unflatten(1, (-1, 5))
+        pairs = torch.nn.functional.pad(pairs, (0, 1)).flatten(1)
+        rows = torch.cat([rows, pairs], 1)
+    return rows.mT.to(torch.float32).contiguous()
 
 
 def simulation_kind(names) -> str:

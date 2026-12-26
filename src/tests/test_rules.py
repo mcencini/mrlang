@@ -39,6 +39,7 @@ def test_wave_encoding_is_two_stages():
         ("load", 0),
         ("fill", 0),
         ("transform", 0),
+        ("store", 0),  # the wave's phase along y, and along z
         ("store", 0),
         ("transform", 1),
     )
@@ -46,6 +47,7 @@ def test_wave_encoding_is_two_stages():
     assert found.state == "adjoint" and found.stages == 2
     assert [p for p, _ in found.parts] == [
         "transform",
+        "store",
         "store",
         "transform",
         "crop",

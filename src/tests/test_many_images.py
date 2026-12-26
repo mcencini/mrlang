@@ -32,7 +32,7 @@ def made_of(kind, storage=None):
         maps = complexes(COILS, *image, generator=g)
         maps = torch.view_as_real(maps).to(storage) if pairs else maps
         C = _layout._Placed(maps, image, pairs)
-    elif kind == "frames":  # the maps shared, a pattern for each
+    elif kind.startswith("frames"):  # the maps shared, a pattern for each
         image = (ITEMS, *SMALL)
         C = mr.Coils(complexes(COILS, *SMALL, generator=g), image, storage=storage)
     else:  # "basis": one slice
@@ -45,12 +45,15 @@ def made_of(kind, storage=None):
         T = torch.rand(rank * (rank + 1) // 2, *BIG, generator=g)
         K = mr.Mix(T, wide, axis=len(wide) - 3, storage=storage, packed=True)
     else:
-        shape = (ITEMS, *BIG) if kind == "frames" else BIG
+        shape = (ITEMS, *BIG) if kind.startswith("frames") else BIG
         K = mr.Diagonal(torch.rand(shape, generator=g), wide, storage=storage)
-    return C.H @ Z.H @ F.H @ K @ F @ Z @ C, complexes(*image, generator=g)
+    N = Z.H @ F.H @ K @ F @ Z
+    if kind == "frames of coils":  # no maps: the coils' own images go in and come out
+        return N, complexes(COILS, *image, generator=g)
+    return C.H @ N @ C, complexes(*image, generator=g)
 
 
-KINDS = ["slices, basis", "slices", "frames", "basis"]
+KINDS = ["slices, basis", "slices", "frames", "frames of coils", "basis"]
 
 
 @pytest.mark.parametrize("kind", KINDS)

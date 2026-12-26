@@ -694,6 +694,7 @@ class Prox(ctypes.Structure):
         ("begin", ctypes.c_int64),
         ("levels", ctypes.c_void_p),
         ("derivative", ctypes.c_void_p),
+        ("ahead", ctypes.c_int64),
     ]
 
 
@@ -771,6 +772,9 @@ class ProxStep:
         elif kind is P.Tangent:
             self._soft(PROX_TANGENT, prior.joint_axes)
             c.point = prior.point.data_ptr()
+        elif kind is P.Slope:
+            self._slope(pool, turns, skip, coefficients)
+            return
         elif kind is P.L2:
             c.kind = PROX_SCALE
         elif kind is P.NonNegative:
@@ -818,6 +822,19 @@ class ProxStep:
         self.c.kind, self.c.count = kind, len(steps)
         self.c.each = ctypes.addressof(self.each)
         self.c.coefficients = room
+
+    def _slope(self, pool, turns, skip, room) -> None:
+        """The step that the prior differentiates, at a point, with its own shifts."""
+        prior = self.prior
+        of = ProxStep(prior.prior, self.shape, pool, turns, skip, room)
+        self.why = of.why
+        if not of.why and prior.room(self.shape) is None:
+            self.why = "its derivative is not compiled for this size"
+        if not self.why:
+            self.steps, self.c = [of], of.c  # which refers to what `of` has made
+            self.c.point = prior.point.data_ptr()
+            self.c.ahead = prior.ahead
+            self.c.coefficients = room
 
     def _soft(self, kind: int, joint, shape=None) -> None:
         found = layout(shape or self.shape, joint)
@@ -1156,7 +1173,7 @@ class Fista(ctypes.Structure):
         ("steps", ctypes.POINTER(ctypes.c_double)),
         ("shrinks", ctypes.POINTER(ctypes.c_double)),
         *[(n, ctypes.c_double) for n in ("p", "q", "r", "tol")],
-        *[(n, ctypes.c_int32) for n in ("started", "result", "optimized", "padding")],
+        *[(n, ctypes.c_int32) for n in ("started", "result", "optimized", "restart")],
     ]
 
 
@@ -1428,11 +1445,12 @@ def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
 
 
 def fista(
-    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=_run
+    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=_run, restart=0
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or,
     in turn, the coefficients of a wavelet prior.  A prior that is called back
-    has that block's memory meanwhile.  With "optimized" as ``pqr`` it is ``pogm``."""
+    has that block's memory meanwhile.  With "optimized" as ``pqr`` it is ``pogm``.
+    ``restart``: see ``_solvers._fista``."""
     x = _start(b, x0)
     b = b.contiguous()
     pool = Pool([x, torch.empty_like(x), x, b])
@@ -1450,7 +1468,7 @@ def fista(
         *(_doubles([s[k] for s in steps]) for k in (0, 1)),
         *((0.0, 0.0, 0.0) if pqr == "optimized" else pqr),
         tol,
-        *(int(started), 0, int(pqr == "optimized")),
+        *(int(started), 0, int(pqr == "optimized"), restart),
     )
     done = launch("fista", pool, run)
     return pool.buffers[run.result], done
@@ -1485,6 +1503,8 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
     if type(prior) is P.LocallySparse:
         room = prior._room(shape)
         return room and (room,)
+    if type(prior) is P.Slope:
+        return prior.room(shape) or None
     several = pieces(prior, shape)
     average = several is None and type(prior) is P.Average
     if average:
@@ -1757,7 +1777,7 @@ def movable(
     ]
     for j, (g, p) in each:
         inside = pieces(p, like.shape) or [(0, None, p)]
-        called = any(isinstance(q, (*P.STEPS, P.Average)) for *_, q in inside)
+        called = any(isinstance(q, (*P.STEPS, P.Slope, P.Average)) for *_, q in inside)
         if j in single or (g is None and not called):
             found.append(("z", j))
     if all(g is None or j in single for j, g in enumerate(G)):
