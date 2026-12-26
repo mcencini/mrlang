@@ -373,7 +373,8 @@ struct Across {
 	unsigned T;
 };
 
-/* The maps on the image, onto the volumes that the coil has between the passes. */
+/* The maps on the image, onto what the coil has between the passes.  There a place's
+ * coefficients are neighbours, so that a block reads and writes whole cache lines. */
 template <class Map>
 struct AcrossIn {
 
@@ -381,7 +382,6 @@ struct AcrossIn {
 	const cplx* src;
 	size_t between;
 	cplx* work;
-	size_t apart;
 	Map map;
 	size_t coil;
 
@@ -400,7 +400,7 @@ struct AcrossIn {
 	{
 		MRLANG_UNROLL
 		for (unsigned c = 0; c < R; c++)
-			work[c * apart + g] = v[c];
+			work[g * R + c] = v[c];
 	}
 };
 
@@ -412,14 +412,13 @@ struct AcrossMiddle {
 	size_t rows, places, entry;	/* of the matrix: from a frequency to the next, of either axis */
 	Length first, l;
 	cplx* work;
-	size_t apart;
 
 	template <unsigned R>
 	MRLANG_DEVICE void load(size_t g, cplx* v) const
 	{
 		MRLANG_UNROLL
 		for (unsigned c = 0; c < R; c++)
-			v[c] = work[c * apart + g];
+			v[c] = work[g * R + c];
 	}
 
 	template <unsigned R>
@@ -433,7 +432,7 @@ struct AcrossMiddle {
 	{
 		MRLANG_UNROLL
 		for (unsigned c = 0; c < R; c++)
-			work[c * apart + g] = v[c];
+			work[g * R + c] = v[c];
 	}
 };
 
@@ -442,7 +441,6 @@ struct AcrossOut {
 
 	static constexpr bool FORWARD = false, INVERSE = true;
 	const cplx* work;
-	size_t apart;
 	cplx* dst;
 	size_t between;
 	Map map;
@@ -454,7 +452,7 @@ struct AcrossOut {
 	{
 		MRLANG_UNROLL
 		for (unsigned c = 0; c < R; c++)
-			v[c] = work[c * apart + g];
+			v[c] = work[g * R + c];
 	}
 
 	template <unsigned R>
@@ -842,8 +840,8 @@ bool columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 
 #endif
 
-/* Three passes a coil with a matrix across the coefficients, of each of which one
- * coil's volume lies between them. */
+/* Three passes a coil with a matrix across the coefficients, with one coil's volume
+ * of each between them. */
 template <class W, class Map>
 int columned_across(const Columned& f, const W* matrix, const Map& map, Length z, Length y)
 {
@@ -861,9 +859,9 @@ int columned_across(const Columned& f, const W* matrix, const Map& map, Length z
 
 	for (size_t coil = 0; coil < f.coils; coil++) {
 
-		const AcrossIn<Map> in = { f.src, f.between[0], work, volume, map, coil };
-		const AcrossMiddle<W> middle = { matrix, f.apart[0], f.apart[1], f.entry, z, y, work, volume };
-		const AcrossOut<Map> out = { work, volume, f.dst, f.between[1], map, coil, f.adds || (0 < coil) };
+		const AcrossIn<Map> in = { f.src, f.between[0], work, map, coil };
+		const AcrossMiddle<W> middle = { matrix, f.apart[0], f.apart[1], f.entry, z, y, work };
+		const AcrossOut<Map> out = { work, f.dst, f.between[1], map, coil, f.adds || (0 < coil) };
 
 		if (!across_pass(f.rank, 1, outer, in) || !across_pass(f.rank, f.n[0], inner, middle) || !across_pass(f.rank, 1, outer, out))
 			return 4;
