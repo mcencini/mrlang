@@ -28,6 +28,14 @@
 //   shrink(F, planes, again)    N -> S; `again`: not to be counted in a slope
 //   write(z, planes, F)         sum of S along x, times x, into the image
 //   move(F, to, from, count)    planes, to < from
+//   grams_summed(z, planes, F, saved), write_summed(z, planes, F)
+//                               `grams` with the sums along y after it and `write` with
+//                               those before it, or false: the device leaves them apart
+//   shrink_summed(N, last, planes, only)
+//                               the same for `shrink` with the sums along z about it:
+//                               N -> sums of S, with S of the side - 1 planes in front
+//                               in `last`, which then has those of the last ones here;
+//                               `only`: just these
 //
 // The derivative goes the same way with two matrices a block: from sums of x x^H
 // and of g x^H + x g^H come S and B (`derivative` in low_rank.h), and their means
@@ -149,11 +157,17 @@ template <class D> void all_blocks(const Everywhere &s, D &d, cx *room, int64_t 
                                                                                         F +
                                                                                         more *
                                                                                             plane;
-  // S for the blocks that begin at planes z .. z + count, at N.
-  const auto matrices = [&](int64_t z, int64_t count, bool again) {
-    d.grams(z, count + more, N, saved);
-    if (s.side[1] > 1)
-      d.sums(N, (count + more) * entries, s.n[1], s.n[2], s.side[1], true);
+  // The products of voxels for the blocks that begin at planes z .. z + count, at N,
+  // not yet summed along z.
+  const auto products = [&](int64_t z, int64_t count) {
+    if (!d.grams_summed(z, count + more, N, saved)) {
+      d.grams(z, count + more, N, saved);
+      if (s.side[1] > 1)
+        d.sums(N, (count + more) * entries, s.n[1], s.n[2], s.side[1], true);
+    }
+  };
+  // S from them.
+  const auto matrices = [&](int64_t count, bool again) {
     if (more)
       d.sums(N, 1, count, plane, s.side[0], false);
     d.shrink(N, count, again);
@@ -161,18 +175,28 @@ template <class D> void all_blocks(const Everywhere &s, D &d, cx *room, int64_t 
   // F holds the matrices of the blocks from z - more on.
   if (more) {
     d.save(saved);
-    matrices(n - more, more, true); // they come once more at the end
-    d.move(F, 0, more, more);
+    products(n - more, more);
+    if (!d.shrink_summed(N, F, more, true)) {
+      matrices(more, true); // they come once more at the end
+      d.move(F, 0, more, more);
+    }
   }
   for (int64_t z = 0; z < n; z += at_once) {
     const int64_t count = std::min(at_once, n - z);
-    matrices(z, count, false);
-    if (more)
-      d.sums(F, 1, count, plane, s.side[0], false);
-    if (s.side[1] > 1)
-      d.sums(F, count * entries, s.n[1], s.n[2], s.side[1], true);
-    d.write(z, count, F);
-    if (more)
+    products(z, count);
+    const bool summed = d.shrink_summed(N, F, count, false);
+    float *const S = summed ? N : F; // the sums along z of the matrices of all blocks of a voxel
+    if (!summed) {
+      matrices(count, false);
+      if (more)
+        d.sums(S, 1, count, plane, s.side[0], false);
+    }
+    if (!d.write_summed(z, count, S)) {
+      if (s.side[1] > 1)
+        d.sums(S, count * entries, s.n[1], s.n[2], s.side[1], true);
+      d.write(z, count, S);
+    }
+    if (more && !summed)
       d.move(F, 0, count, more);
   }
 }
