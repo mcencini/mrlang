@@ -726,7 +726,7 @@ def _stack(traj, weights, spatial):
         return None
     kz = traj[..., 2]
     per_shot = kz[:, :1]
-    if float((kz - per_shot).abs().max()) > _ON_GRID:
+    if float((kz - per_shot).detach().abs().max()) > _ON_GRID:
         return None
     whole = per_shot[:, 0].round()
     if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
