@@ -521,7 +521,9 @@ def test_images_between_a_few_times(toeplitz, in_T1, weighted, device, monkeypat
     from mrlang._samples import FewSamples
 
     monkeypatch.setattr(FewSamples, "MOST", {device: 0})
-    monkeypatch.setattr(_joint.FrameByFrame, "COILS", {device: 0})
+    # All images by coils one by one, and the few so whatever the size.
+    room = {device: 0} if weighted else {device: 1 << 40}
+    monkeypatch.setattr(_joint.FrameByFrame, "COILS", room)
     monkeypatch.setattr(_joint._CoilByCoil, "TOGETHER", {device: 3})
     spatial, t = (20, 18, 16), 0.05 + 0.1 * torch.arange(24, device=device)
     k = torch.rand(len(t), 200, 3, generator=gen(1)) - 0.5
@@ -541,12 +543,16 @@ def test_images_between_a_few_times(toeplitz, in_T1, weighted, device, monkeypat
         F = 0.3 * (mr.DynamicNUFFT(k, G.oshape, **how) @ G)
         y = cplx(*F.oshape, seed=5, device=device)
         gradient, normal, _ = _Problem(F, y).step(x, about=about)
-        assert (normal.few is None) == (interpolate is None)
+        if interpolate is not None:
+            assert normal.few is not None
         return gradient, normal, x, cplx(*G.ishape, seed=6, device=device)
 
     gradient, normal, x, d = step(None)
     few_gradient, few, *_ = step(1e-4)
     assert few.few[0].gridded != toeplitz and len(few.few[0].E.basis) < 10
+    # Left to us it is gridding, as the convolution holds so much.
+    left = [(1.0, mr.NUFFT(p, (1, *spatial))) for p in k]
+    assert _joint.Interpolated(left, few.few[0].E.basis).gridded
     # The convolution of several images is kept in bfloat16.
     close = 2e-3 if toeplitz else 5e-4
     assert rel(few_gradient, gradient) < close

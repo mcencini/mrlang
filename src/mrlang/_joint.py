@@ -672,11 +672,11 @@ class FrameByFrame:
 
     def interpolated(self) -> tuple[NonlinearOperator, Interpolated] | None:
         """The model at a few times and the encoding that goes with it, where the
-        model asks for that and the coils go one by one."""
+        model asks for that and the coils can go one by one."""
         if not self._between_asked:
             self._between_asked = True
             few = getattr(self.G.model, "_few", lambda: None)()
-            if few is not None and self.each_coil() and Interpolated.serves(self.terms):
+            if few is not None and self._apart() and Interpolated.serves(self.terms):
                 self.between = few[0], Interpolated(self.terms, few[1])
         return self.between
 
@@ -730,16 +730,16 @@ class FrameByFrame:
         d = FFT(seen.shape, axes=axes, centred=True)(seen).real[0].clamp(min=0)
         return d / d.mean()
 
+    def _apart(self) -> bool:
+        """Whether the coils can go one by one."""
+        volume = self.few is None and len(self.shape) == 4
+        return volume and hasattr(self.G.smooth, "each")
+
     def each_coil(self) -> bool:
-        """Whether the coils go one by one."""
+        """Whether they do: in large volumes, and where few images stand for all."""
         room = 8 * self.G.coils * math.prod(self.shape[1:])
         large = room >= self.COILS.get(self.y.device.type, math.inf)
-        return (
-            self.few is None
-            and len(self.shape) == 4
-            and hasattr(self.G.smooth, "each")
-            and large
-        )
+        return self._apart() and (large or self.interpolated() is not None)
 
     def _served(self, s: torch.Tensor | None, w) -> bool:
         """Whether there are kernels for the signals ``s`` and their derivative."""
@@ -852,7 +852,7 @@ class Interpolated:
             weights = torch.stack([A.weights for _, A in terms])
             weights = weights * math.prod(A.spatial) ** 0.5  # they hold the scale
         how = dict(tolerance=A.tolerance, upsampling=A.upsampling)
-        how["toeplitz"] = A.toeplitz is True
+        how["toeplitz"] = A.asked != "auto" and A.asked
         shape, C = (1, len(C), *A.spatial), C.to(traj.device)
         self.E = NUFFT(traj, shape, weights=weights, basis=C, **how)
         #: Whether ``E^H E`` goes to the samples and back.
