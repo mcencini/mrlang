@@ -211,6 +211,44 @@ def test_cg_in_another_order_of_the_axes(rank, monkeypatch):
         _close(*_both(monkeypatch, run))
 
 
+@pytest.mark.parametrize("alike", [True, False])
+@pytest.mark.parametrize("solver", ["fista", "admm"])
+def test_shots_with_a_phase_each_in_another_order_of_the_axes(
+    solver, alike, monkeypatch
+):
+    """One copy of the maps that the shots share, or one for each shot."""
+    g, shape = torch.Generator().manual_seed(4), (12, 16, 20)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g) / 4
+    turns = 6 * torch.rand(3, *shape, generator=g)
+    masks = (torch.rand(3, *shape[:2], 1, generator=g) < 0.4).float()
+    A = mr.stack(
+        [
+            mr.Sense(maps if alike else (1 + 0.2 * i) * maps, mask=masks[i])
+            @ mr.Diagonal(torch.polar(torch.ones(shape), turns[i]), shape)
+            for i in range(3)
+        ]
+    )
+    b = A.N(torch.randn(shape, dtype=torch.complex64, generator=g))
+    tv, normal, ways = P.TotalVariation((-3, -2, -1), 0.02), _layout.Several.normal, []
+
+    def seen(self, *args):
+        made = normal(self, *args)
+        ways.append(self._once is not None)
+        return made
+
+    monkeypatch.setattr(_layout.Several, "normal", seen)
+
+    def run():
+        if solver == "fista":
+            return mr.fista(A.N, b, P.Wavelet((-3, -2, -1), 0.02), step=0.1, iters=20)
+        return mr.admm(A.N, b, tv, rho=0.5, iters=20, cg_iters=10)
+
+    with torch.no_grad():
+        _close(*_both(monkeypatch, run))
+        assert ways and set(ways) == {alike}
+        _close(run(), run())  # the operator and its plans serve again
+
+
 @pytest.mark.parametrize("solver", ["fista", "admm", "a field"])
 def test_gradients_in_another_order_of_the_axes(solver, monkeypatch):
     E, b = _problem()

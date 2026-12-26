@@ -116,6 +116,11 @@ def around(kind, shape, coils, device, iters=10):
             A.N, b, mr.priors.Wavelet((-3, -2), 1e-3), step=0.5, iters=iters
         ),
     }
+    if kind == "shots":  # a prior that looks along every axis: no places apart
+        tv = mr.priors.TotalVariation((-3, -2, -1), 1e-3)
+        solvers["TV of all axes"] = lambda: mr.admm(
+            A.N, b, tv, rho=0.1, iters=iters, cg_iters=3
+        )
     for solver, run in solvers.items():
         size = "x".join(map(str, shape))
         ways = {k: placed(run, v) for k, v in WAYS.items()}

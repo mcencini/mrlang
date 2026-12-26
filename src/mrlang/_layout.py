@@ -368,10 +368,12 @@ def plan(
     inner, real, weight = about_image(normal)
     if any(_lattice.stand_in(op, device) is not op for op in (normal, inner)):
         return None  # short transforms: the maps are read as they lie
-    normal = inner
-    found = _flat(normal)
-    if found is None or found.kernels is not None or found.corner is not None:
-        return None  # kernels: made for a few places at a time (_places.py)
+    found = _flat(inner)
+    if found is not None and found.kernels is not None:
+        return None  # made for a few places at a time (_places.py)
+    found = found or several(inner)
+    if found is None or found.corner is not None:
+        return None
     order = found.order
     shape = [b.shape[a] for a in order]
     maps = extension().ordered(
@@ -391,7 +393,9 @@ def plan(
             return None
     laid = Order(order, None)
     made = found.normal(maps == GATHERED, weight, laid)
-    if not _runtime.line_kernel(made, device):
+    one = made.terms[0][1] if type(found) is Several else made
+    one = weighted(one)[0]
+    if not _runtime.line_kernel(one, device):
         return None
     if real is not None:
         made = real_around(made, device)
@@ -1193,34 +1197,10 @@ def places(normal: LinearOperator, device) -> Flat | None:
     return None
 
 
-class Flat:
-    """What ``_flat`` found: the coil maps with the places in front of the
-    image's plane, read where they lie, and what is alike at every place.  Maps
-    kept as k-space kernels stay the ``CoilKernels`` they are."""
+class _Again:
+    """Something with ``room``, ``around`` and ``between`` whose operator is kept."""
 
-    def __init__(self, coils, order, maps, pairs, between, how, shape) -> None:
-        self.order, self.maps, self.pairs = order, maps, pairs
-        self.between, self.shape = between, shape
-        #: Whether the transform is centred; and whether the zeros follow the
-        #: image, or lie around it, where it is zero-filled (else None).
-        self.centred, self.corner = how
-        self.image = tuple(shape[a] for a in order)
-        self.lead = len(shape) - 3
-        self.coils, self.count = coils, self.image[1] if self.lead else 1
-        self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
-        self._crossing: _Crossing | None = None
-        self._few: dict = {}  # the operator for the next solve, shared by all copies
-        #: Whether `around` leaves out the transform along the last axis (`places`).
-        self.straight = False
-
-    def said(self, phased: bool = False) -> tuple:
-        """What runtime/common/arrange.h asks about it (`Product`)."""
-        shape = self.coils, self.count
-        maps = 0  # of a place, where a whole solve reads them as they lie
-        if self.straight and self.kernels is None and self.maps.device.type == "cuda":
-            maps = self.coils * self.maps.element_size() * (1 + self.pairs)
-            maps *= math.prod(self.image[-2:])
-        return self.order, self.image, *shape, maps, 0, False, phased
+    _few: dict  # that of the last solve, shared by all copies
 
     def lent(self, to, places: int, device) -> tuple:
         """An array for the maps of so many places, what is alike at all of them and
@@ -1246,12 +1226,48 @@ class Flat:
         maps, between, _ = found
         at = maps.data_ptr()
         maps.untyped_storage().resize_(0)
-        self._crossing = None  # it has page-locked memory
+        self._done()
         # A large copy on the card is not to stay there.
         small = between.numel() * between.element_size() <= SMALL
         self._few.clear()
         if between is self.between or small:
             self._few[key] = at, found
+
+    def _done(self) -> None:
+        """A solve is over."""
+
+
+class Flat(_Again):
+    """What ``_flat`` found: the coil maps with the places in front of the
+    image's plane, read where they lie, and what is alike at every place.  Maps
+    kept as k-space kernels stay the ``CoilKernels`` they are."""
+
+    def __init__(self, coils, order, maps, pairs, between, how, shape) -> None:
+        self.order, self.maps, self.pairs = order, maps, pairs
+        self.between, self.shape = between, shape
+        #: Whether the transform is centred; and whether the zeros follow the
+        #: image, or lie around it, where it is zero-filled (else None).
+        self.centred, self.corner = how
+        self.image = tuple(shape[a] for a in order)
+        self.lead = len(shape) - 3
+        self.coils, self.count = coils, self.image[1] if self.lead else 1
+        self.kernels = maps if isinstance(maps, _coils.CoilKernels) else None
+        self._crossing: _Crossing | None = None
+        self._few = {}
+        #: Whether `around` leaves out the transform along the last axis (`places`).
+        self.straight = False
+
+    def said(self, phased: bool = False) -> tuple:
+        """What runtime/common/arrange.h asks about it (`Product`)."""
+        shape = self.coils, self.count
+        maps = 0  # of a place, where a whole solve reads them as they lie
+        if self.straight and self.kernels is None and self.maps.device.type == "cuda":
+            maps = self.coils * self.maps.element_size() * (1 + self.pairs)
+            maps *= math.prod(self.image[-2:])
+        return self.order, self.image, *shape, maps, 0, False, phased
+
+    def _done(self) -> None:
+        self._crossing = None  # it has page-locked memory
 
     def lying(self, maps: torch.Tensor) -> LinearOperator:
         """``around`` maps that lie in this order for a while (``Lending``): those of
@@ -1356,10 +1372,19 @@ def several(normal: LinearOperator) -> Several | None:
         + (f.between.dtype, *f.between.shape, f.centred, f.corner)
         for _, f, _ in terms
     }
-    return Several(terms) if len(kinds) == 1 else None
+    if len(kinds) != 1:
+        return None
+    now = [
+        (id(f._few), a, w if w is None else (w.data_ptr(), w._version))
+        for a, f, w in terms
+    ]
+    kept = normal._kept.get("several")
+    if kept is None or kept[0] != now:
+        kept = normal._kept["several"] = now, Several(terms)
+    return kept[1]
 
 
-class Several:
+class Several(_Again):
     """What ``several`` found, with what ``Places`` asks of a ``Flat``.  The maps of the
     places at hand, times the weight of each term, lie one term after the other."""
 
@@ -1370,9 +1395,23 @@ class Several:
         self.coils = len(terms) * first.coils
         # The maps of the next places are asked for here, whatever they are.
         self.kernels = self
+        self.corner, self._few = first.corner, {}
+        self._once: _Shared | None = None
 
-    def said(self, phased: bool = False) -> tuple:
-        return self.order, self.image, self.coils, self.count, 0, 0, True, phased
+    def said(self, _phased: bool = False) -> tuple:
+        return self.order, self.image, self.coils, self.count, 0, 0, True, True
+
+    def normal(self, _gathered, phase, to) -> LinearOperator:
+        """See ``Flat.normal``: always with a copy of the maps.  Those that the terms
+        share are copied once, with the weights around the products."""
+        maps = [f.maps for _, f, _ in self.terms]
+        if self._once is None and maps[0].dtype == torch.complex64:
+            if all(_seen(m) == _seen(maps[0]) for m in maps):
+                self._once = _Shared(self.terms)
+        way = self._once or self
+        room, _, made = way.lent(to, self.image[0], maps[0].device)
+        way.fill(room, 0, phase)
+        return made
 
     def room(self, places: int, device) -> torch.Tensor:
         one = self.terms[0][1].room(places, "meta")
@@ -1386,7 +1425,7 @@ class Several:
             alone = weight if phase is None else phase
             one.fill(into, first, weight * phase if both else alone)
 
-    @property
+    @functools.cached_property
     def between(self) -> torch.Tensor:
         return torch.stack([f.between for _, f, _ in self.terms])
 
@@ -1397,6 +1436,51 @@ class Several:
 
         each = zip(self.terms, maps.chunk(len(self.terms)), between, strict=True)
         return _Block([(a, f.around(m, w)) for (a, f, _), m, w in each])
+
+
+class _Shared(Several):
+    """The same terms with one copy of their maps, and a weight of the image each."""
+
+    def room(self, places: int, device) -> torch.Tensor:
+        volume = places * math.prod(self.image[self.lead + 1 :])
+        coils = self.terms[0][1].coils
+        count = (coils + len(self.terms)) * volume
+        return torch.empty(count, dtype=torch.complex64, device=device)
+
+    def _apart(self, room: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The maps, and a volume of weights for each term."""
+        one = self.terms[0][1]
+        volume = room.numel() // (one.coils + len(self.terms))
+        places = volume // math.prod(self.image[self.lead + 1 :])
+        maps, weights = room.split([one.coils * volume, len(self.terms) * volume])
+        plane = self.image[self.lead + 1 :]
+        maps = maps.view(one.coils, places, *(1,) * self.lead, *plane)
+        return maps, weights.view(len(self.terms), places, *(1,) * self.lead, *plane)
+
+    def fill(self, room: torch.Tensor, first: int, phase=None) -> None:
+        maps, weights = self._apart(room)
+        one = self.terms[0][1]
+        one.fill(maps, first)
+        for (_, f, weight), into in zip(self.terms, weights, strict=True):
+            given = [f._turned(w) for w in (weight, phase) if w is not None]
+            some = [w.narrow(0, first, len(into)) for w in given]
+            into.fill_(1)
+            for w in some:
+                into.mul_(w.reshape(into.shape))
+
+    def around(self, room: torch.Tensor, between: torch.Tensor) -> LinearOperator:
+        from ._algebra import _Block
+
+        (maps, weights), terms = self._apart(room), []
+        for (a, f, _), weight, w in zip(self.terms, weights, between, strict=True):
+            N = f.around(maps, w)
+            D = Diagonal(weight, N.ishape)
+            terms.append((a, D.H @ N @ D))
+        return _Block(terms)
+
+
+def _seen(maps: torch.Tensor) -> tuple:
+    return maps.data_ptr(), maps.shape, maps.stride(), maps.dtype
 
 
 def _bring(maps: torch.Tensor, into: torch.Tensor) -> None:
