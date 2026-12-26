@@ -917,7 +917,11 @@ class _Step(Once):
         ctx.aside = list(map(_stream.aside, saved, sizes))
         ctx.early = None
         stay = zip(saved, ctx.aside, strict=True)
-        ctx.save_for_backward(*(t if away is None else None for t, away in stay))
+        # Another tensor of the same memory: a hook of ``saved_tensors_hooks`` may hold
+        # what it gets as an object of Python, which ``alone`` could not count.
+        ctx.save_for_backward(
+            *(t.detach() if away is None else None for t, away in stay)
+        )
         return tuple(made)
 
     @staticmethod
