@@ -992,6 +992,7 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
      << "using namespace mrlang_lines;\n\n";
   // Compiled in parts for a card (MRLANG_FIRST, lines.cuh); made maps are a processor's.
   const char *entries = !lead ? "void" : weights.complex ? "mrlang_lines::cplx" : "float";
+  const bool rounded = made.empty() && cast<MultiplyOp>(factors[0].op).getRounded();
   if (made.empty()) {
     const std::string map = maps.pairs ? "<mrlang_lines::PairMaps>" : "<mrlang_lines::Maps>";
     for (const char *pass : {"In", "Out"})
@@ -999,7 +1000,8 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
     if (lead)
       os << "MRLANG_ACROSS_OF(" << entries << ")\n";
     else
-      os << "#ifdef MRLANG_LINES_MANY\nMRLANG_PLANES_OF(mrlang_lines::Ahead" << map << ", LINES)\n#endif\n";
+      os << "#ifdef MRLANG_LINES_MANY\nMRLANG_PLANES_OF(mrlang_lines::Ahead"
+         << (rounded ? "<mrlang_lines::PackedMaps>" : map) << ", LINES)\n#endif\n";
     os << "\n/* parts: " << (lead ? 12 : 10) << " */\n";
   }
   os << "#if MRLANG_FIRST\n";
@@ -1037,7 +1039,7 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   os << ";\n\tf.adds = keeps();\n\n";
   emitAble(os, true, true);
   if (made.empty()) {
-    os << "\treturn columned<" << entries << ">(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
+    os << "\treturn columned<" << entries << (rounded ? ", true" : "") << ">(f, " << (maps.pairs ? "PairMaps{ " : "Maps{ ");
     start(maps.arg, maps.pairs ? "const __nv_bfloat16*" : "const cplx*");
     os << ", (size_t)t" << maps.arg << "_0 });\n}\n#endif\n";
     return true;

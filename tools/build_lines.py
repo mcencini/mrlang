@@ -90,7 +90,11 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     thread took 1.23 s and 1474 MiB); and the regular patterns (fold.cuh)."""
     units = []
     for unit in emitted(work):
-        corner = "{corner}" in unit.with_suffix(".mlir").read_text()
+        form = unit.with_suffix(".mlir").read_text()
+        if "{rounded}" in form:  # processors round nothing
+            unit.unlink()
+            continue
+        corner = "{corner}" in form
         text = unit.read_text()
         fold = any(f'"{n}.cuh"' in text for n in ("fold", "turns", "columns", "made"))
         if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:

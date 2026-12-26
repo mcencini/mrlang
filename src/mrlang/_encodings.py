@@ -102,8 +102,9 @@ def Sense(  # noqa: N802
         gives ``(K_cardiac, respiratory, K_contrast, [z,] y, x)``.  The
         normal operator holds one function per item, with an entry per pair
         of coefficients of all the bases together.
-    storage : ``torch.bfloat16``, optional
-        Keeps the maps in half the memory; see ``Multiply``.
+    storage : ``torch.bfloat16`` or ``torch.complex64``, optional
+        Keeps the maps in half the memory; ``torch.complex64`` has every kernel
+        read them as they are.  See ``Multiply``.
     sets : bool
         The maps are ``(sets, coils, [z,] y, x)``: several sets of maps
         (ESPIRiT's second map, or the slices of a simultaneous multislice

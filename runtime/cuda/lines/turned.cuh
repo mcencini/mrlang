@@ -22,9 +22,15 @@ struct Turned {
 };
 constexpr int SQUARE = 32, THREADS = 256;
 
-template <class T> __global__ void turned_kernel(const T *in, T *out, Turned t) {
+/// An entry as it is; `turned` takes one of these to write another kind.
+struct Same {
+  template <class T> __device__ T operator()(T v) const { return v; }
+};
+
+template <class T, class U, class As>
+__global__ void turned_kernel(const T *in, U *out, Turned t, As as) {
   // A value more a row: the threads of a warp read down it, each at a bank of its own.
-  __shared__ T square[SQUARE * (SQUARE + 1)];
+  __shared__ U square[SQUARE * (SQUARE + 1)];
   const int64_t a0 = int64_t(blockIdx.x) * SQUARE, b0 = int64_t(blockIdx.y) * SQUARE;
   const int64_t c = blockIdx.z % t.nc, d = blockIdx.z / t.nc;
   in += a0 + b0 * t.b + c * t.c[0] + d * t.d[0];
@@ -32,7 +38,7 @@ template <class T> __global__ void turned_kernel(const T *in, T *out, Turned t) 
   for (int k = threadIdx.x; k < SQUARE * SQUARE; k += blockDim.x) {
     const int i = k % SQUARE, j = k / SQUARE;
     if (a0 + i < t.na && b0 + j < t.nb)
-      square[j * (SQUARE + 1) + i] = in[j * t.b + i];
+      square[j * (SQUARE + 1) + i] = as(in[j * t.b + i]);
   }
   __syncthreads();
   for (int k = threadIdx.x; k < SQUARE * SQUARE; k += blockDim.x) {
@@ -43,10 +49,10 @@ template <class T> __global__ void turned_kernel(const T *in, T *out, Turned t) 
 }
 
 /// out = in, arrays of four axes; false, and nothing done, where the fastest axis is the
-/// same in both, or not in one piece.
-template <class T>
-bool turned(const T *in, const int64_t *from, T *out, const int64_t *into, const int64_t *shape,
-            cudaStream_t stream) {
+/// same in both, or not in one piece.  `as` makes an entry of `out` of one of `in`.
+template <class T, class U, class As = Same>
+bool turned(const T *in, const int64_t *from, U *out, const int64_t *into, const int64_t *shape,
+            cudaStream_t stream, As as = As()) {
   int a = -1, b = -1, rest[4], many = 0;
   for (int k = 0; k < 4; ++k) {
     a = shape[k] > 1 && from[k] == 1 ? k : a;
@@ -65,7 +71,7 @@ bool turned(const T *in, const int64_t *from, T *out, const int64_t *into, const
     return false;
   const dim3 grid(unsigned((t.na + SQUARE - 1) / SQUARE), unsigned((t.nb + SQUARE - 1) / SQUARE),
                   unsigned(t.nc * t.nd));
-  turned_kernel<T><<<grid, THREADS, 0, stream>>>(in, out, t);
+  turned_kernel<T, U, As><<<grid, THREADS, 0, stream>>>(in, out, t, as);
   return true;
 }
 
