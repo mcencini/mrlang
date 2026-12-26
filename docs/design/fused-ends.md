@@ -15,9 +15,11 @@ Written 2026-12-23 as a proposal; state on 2026-12-24:
   is equal or a little lower. On a card it is off until measured there.
 - Of the run-time ends (step 1) the store end of conjugate gradients is in:
   `q = A p + lam p` and `<p, q>` (`Ends` in runtime/solvers.h and lines.cuh).
-  On an A40 it gains nothing (256^3, 8 coils, two runs each: 30.7 and 29.9 ms an
-  iteration without, 29.9 and 29.9 with, 336 MiB both), so it is off unless
-  `MRLANG_ENDS=1`.
+  On since 2026-12-26: with planes in the cache a CG iteration on Cartesian lines
+  (256^3, 8 coils, A40) takes 14.8 ms and 15.2 without, 320 MiB both, the same image
+  to the bit. The stack of stars with a basis takes 54.5 and 54.7, echo planar and
+  radial solves are unchanged: their kernels do not take it, and the loop does its
+  own pass. When the encoding took 30 ms there was no gain to be seen.
 - The load end is not written and will not be: the store end was to decide.
 
 ## What it is
