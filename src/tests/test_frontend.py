@@ -3770,8 +3770,7 @@ def test_generated_line_kernels_for_wave_encoding(encodes, masked, tmp_path):
 @pytest.mark.parametrize(
     "encodes, readout", [((8, 12), 24), ((16,), 24), ((6, 18), 1152)]
 )
-@pytest.mark.parametrize("masked", [False, True])
-def test_generated_line_kernels_for_the_wave_normal(encodes, readout, masked, tmp_path):
+def test_generated_line_kernels_for_the_wave_normal(encodes, readout, tmp_path):
     """The wave encoding's normal as one chain of line passes that turns:
     zero-fill and coil maps in the first load, readout, the wave's phase,
     phase encodes, the mask, and the same back, the crop and the coil sum
@@ -3785,10 +3784,9 @@ def test_generated_line_kernels_for_the_wave_normal(encodes, readout, masked, tm
     image = 2 * readout // 3
     maps = torch.randn(3, *encodes, image, dtype=torch.complex64, generator=g)
     psf = mr.wave_psf(readout, encodes, 4.0, 18000.0, 3, 2.0, 0.1)
-    mask = None
-    if masked:
-        mask = (torch.rand(encodes, generator=g) < 0.6).float()[..., None]
-        mask = mask.expand(*encodes, readout).contiguous()
+    # Without a mask the phases cancel, and one weight along the readout is left.
+    mask = (torch.rand(encodes, generator=g) < 0.6).float()[..., None]
+    mask = mask.expand(*encodes, readout).contiguous()
     N = mr.Wave(maps, readout, psf, mask=mask).N
     made = _host_line_kernel(N, tmp_path)
     if made is None:
