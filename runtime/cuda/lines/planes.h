@@ -72,6 +72,12 @@ struct Cut {
 /// Columns beside each other in the pass along the first axis: a sector of the cache.
 constexpr size_t CUT_COLUMNS = 4;
 
+/// How many where a block's shared memory allows it: with P points along its axis and S
+/// lines beside, two sectors for one.
+constexpr size_t cut_columns(size_t P, size_t S, size_t most) {
+  return 8 * shared_values(P, S * 2 * CUT_COLUMNS) <= most ? 2 * CUT_COLUMNS : CUT_COLUMNS;
+}
+
 /// None where the second axis has no such factors, a block would need more than the `most`
 /// bytes it may have, or the volume is so small that its launches do not fill a card.
 constexpr Cut cut_of(size_t P0, size_t P1, size_t P2, size_t most, size_t least = size_t(1) << 20) {
