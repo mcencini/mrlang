@@ -415,9 +415,20 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   };
   SmallVector<Pass> passes;
   size_t mixAfter = 0; // the pass the matrix follows
+  size_t joined = 0;   // a pass that is one with the pass before it
   for (const Stage &st : plan.stages) {
     SmallVector<int64_t> axes(st.fft.getAxes().begin(), st.fft.getAxes().end());
     llvm::sort(axes);
+    // Back again along the axis the way there ended with, where that is an outer one:
+    // the order within a transform is free, and the two are one pass.
+    if (!rows && st.back && !passes.empty() && passes.back().fwd && passes.back().axis + 1 < d &&
+        passes.back().centred == st.fft.getCentered()) {
+      auto last = llvm::find(axes, static_cast<int64_t>(passes.back().axis + lead));
+      if (last != axes.end()) {
+        joined = passes.size();
+        std::rotate(axes.begin(), last, last + 1);
+      }
+    }
     for (int64_t a : axes)
       passes.push_back({static_cast<unsigned>(a - lead), st.fft.getCentered(), !st.back, {}});
     passes.back().after = st.after;
@@ -657,6 +668,21 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     else
       os << "\tMRLANG_DEVICE cplx load(size_t g) const { return r.buf[g]; }\n";
     const bool placed = partial(A[i]) || (last && cropped);
+    if (joined == i + 1) {
+      // What lies between is asked for by itself.
+      if (placed)
+        os << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const { return mid(g, v, " << divided(passes[i].axis) << "); }\n"
+           << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v, " << handed(passes[i].axis) << ") const\n\t{\n";
+      else
+        os << "\tMRLANG_DEVICE cplx mid(size_t g, cplx v) const\n\t{\n\t\t(void)g;\n";
+      if (partial(A[i]))
+        coordinates();
+      for (const Pointwise &p : A[i])
+        emitWeight(os, d, "r.n", p);
+      os << "\t\treturn v;\n\t}\n"
+         << "\tMRLANG_DEVICE void store(size_t g, cplx v) const { r.buf[g] = mid(g, v); }\n};\n\n";
+      continue;
+    }
     if (placed)
       stores(passes[i].axis);
     else
@@ -896,7 +922,12 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
     os << "\t\t{\n\t\t\tGeom m = { " << nx << ", " << apart << ", " << offset << ", " << apart << ", " << offset
        << ", (unsigned)r.n[" << a << "], (unsigned)r.n[" << a << "], " << gather << ", " << scatter << ", "
        << centred << " };\n"
-       << "\t\t\tok = ok && pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
+       << "\t\t\tok = ok && ";
+    if (0 < joined && i + 1 == joined) {
+      os << "pass_turned(m, r.len[" << a << "], " << op << ", P" << ++i << "{ r }, s, " << rows << ");\n\t\t}\n";
+      continue;
+    }
+    os << "pass(m, r.len[" << a << "], " << op << ", s, " << rows << ", " << dir << ");\n\t\t}\n";
   }
   images(false);
   os << "\t}\n\n\treturn ran(ok);\n}\n";
