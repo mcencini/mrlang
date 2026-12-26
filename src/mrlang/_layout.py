@@ -697,7 +697,10 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
             return None
     except NotImplementedError:
         return None
-    ways = ("plain", "callbacks") if normal._even() else ("plain",)
+    # Odd lengths go inside cuFFT too (`_runtime.odd_kernel`), but with a prime above 13
+    # its time is told too short: 40 x 255 x 255 takes 11.1 ms, not 7.6.
+    inside = normal._even() or all(pow(30030, 64, n) == 0 for n in small)
+    ways = ("plain", "callbacks") if inside else ("plain",)
     now = min(_choices.predicted(normal, way, device) for way in ways)
     if _choices.predicted(planned, "lines", device) > LONGER * now:
         return None
