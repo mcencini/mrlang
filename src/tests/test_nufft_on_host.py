@@ -263,9 +263,22 @@ def test_adjoint_writes_the_exact_sum(lib, modes, sigma, tolerance, error):
     assert off(image - there, (maps.conj() * exact).sum(0)) < error
 
 
-@pytest.mark.parametrize("modes", [(16, 12, 24), (12, 9, 14), (22, 9, 28)], ids=str)
-def test_passes_along_the_axes_are_the_transform_with_callbacks(lib, modes):
-    """runtime/cuda/nufft_lines.cuh, in place in a grid that holds anything."""
+def transformed(lib, trips, how, grid, forward, bits=None):
+    """In place, by nufft_lines.cuh or in the two ``trips`` of nufft_trips.cuh."""
+    run = lib.fine_trips if trips else lib.fine_lines
+    at = [None if a is None else ctypes.c_void_p(pointer(a)) for a in (grid, bits)]
+    return run(ctypes.byref(how), at[0], forward, at[1])
+
+
+@pytest.mark.parametrize(
+    "trips, modes",
+    [
+        *((False, m) for m in ((16, 12, 24), (12, 9, 14), (22, 9, 28))),
+        *((True, (x, y, 14)) for x, y in ((12, 128), (15, 192), (10, 200), (9, 256))),
+    ],
+)
+def test_passes_along_the_axes_are_the_transform_with_callbacks(lib, trips, modes):
+    """In a grid that holds anything."""
     rng = np.random.default_rng(4)
     plan, voxels = Plan(modes, positions(rng, 3)), math.prod(modes)
     image, maps = noise(rng, voxels), noise(rng, 1, voxels)
@@ -274,7 +287,7 @@ def test_passes_along_the_axes_are_the_transform_with_callbacks(lib, modes):
         grid, want = noise(rng, plan.grid), noise(rng, plan.grid)
         lib.fine_load(ctypes.byref(how), ctypes.c_void_p(pointer(want)))
         want = plan.fft(want, -1).ravel()
-        assert lib.fine_lines(ctypes.byref(how), ctypes.c_void_p(pointer(grid)), 1)
+        assert transformed(lib, trips, how, grid, 1)
         assert off(grid, want) < 1e-6
         for add in (0, 1):
             grid, got, want = noise(rng, plan.grid), image.copy(), image.copy()
@@ -282,8 +295,54 @@ def test_passes_along_the_axes_are_the_transform_with_callbacks(lib, modes):
             back = plan.fft(grid, 1).ravel().copy()
             lib.fine_store(ctypes.byref(how), ctypes.c_void_p(pointer(back)))
             how = plan.around(got, some, items=1, batch=1, scale=0.5, add=add)
-            assert lib.fine_lines(ctypes.byref(how), ctypes.c_void_p(pointer(grid)), 0)
+            assert transformed(lib, trips, how, grid, 0)
             assert off(got, want) < 1e-6
+
+
+def touched(lib, plan):
+    """The bits of nufft_points.cuh, and the same a point of the grid."""
+    x, y, z = plan.fine
+    bits = np.zeros((z, y, -(-x // 128)), np.uint32)
+    assert lib.points_touch(ctypes.byref(plan.points), ctypes.c_void_p(pointer(bits)))
+    k = np.arange(x) // 4
+    return bits, (bits[..., k // 32] >> (k % 32).astype(np.uint32) & 1).astype(bool)
+
+
+@pytest.mark.parametrize("trips", [False, True])
+@pytest.mark.parametrize("tolerance", [1e-2, 1e-3])
+def test_what_no_sample_touches_is_neither_written_nor_read(lib, trips, tolerance):
+    rng = np.random.default_rng(6)
+    modes = (32, 128 if trips else 12, 14)
+    plan = Plan(modes, positions(rng, 3, 260)[:, 190:], tolerance=tolerance)
+    bits, seen = touched(lib, plan)
+    assert 0.005 < seen.mean() < 0.9
+    image, voxels = noise(rng, math.prod(modes)), math.prod(modes)
+    count = plan.k.shape[1]
+    # Spread lands inside, and nowhere are four neighbours marked for nothing.
+    grid = np.zeros(plan.grid, np.complex64)
+    given = [None, noise(rng, count), grid]
+    given = [ctypes.c_void_p(pointer(a)) for a in given]
+    assert lib.points_spread(ctypes.byref(plan.points), *given, 1)
+    landed = grid.reshape(seen.shape) != 0
+    assert not landed[~seen].any()
+    assert (np.add.reduceat(landed, np.arange(0, plan.fine[0], 4), -1) > 0).sum() == (
+        seen[..., ::4].sum()
+    )
+    # Forward: the samples are the same, and the rest of the grid is left as it was.
+    how = plan.around(image, None, items=1, batch=1)
+    there = noise(rng, plan.grid)
+    whole, part = there.copy(), there.copy()
+    assert transformed(lib, trips, how, whole, 1)
+    assert transformed(lib, trips, how, part, 1, bits)
+    assert np.array_equal(whole[seen.ravel()], part[seen.ravel()])
+    # Adjoint: what is there does not count.
+    clean = np.where(seen.ravel(), there, 0).astype(np.complex64)
+    answers = []
+    for grid, known in ((clean, None), (there.copy(), bits)):
+        answers.append(np.zeros(voxels, np.complex64))
+        how = plan.around(answers[-1], None, items=1, batch=1)
+        assert transformed(lib, trips, how, grid, 0, known)
+    assert np.array_equal(*answers)
 
 
 def test_a_grid_the_passes_do_not_take_is_left_to_cufft(lib):
@@ -292,8 +351,7 @@ def test_a_grid_the_passes_do_not_take_is_left_to_cufft(lib):
         plan = Plan(modes, positions(rng, len(modes)))
         how = plan.around(noise(rng, math.prod(modes)), None, items=1, batch=1)
         grid = np.zeros(plan.grid, np.complex64)
-        at = ctypes.c_void_p(pointer(grid))
-        assert not lib.fine_lines(ctypes.byref(how), at, 1)
+        assert not transformed(lib, False, how, grid, 1)
 
 
 def test_the_kernel_in_the_repository_is_the_tools():
