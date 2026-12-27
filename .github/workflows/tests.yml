@@ -53,6 +53,48 @@ jobs:
             # Test the changed ABI, not the binaries carried on the branch.
             CMAKE_BUILD_PARALLEL_LEVEL=2 python tools/build_nufft.py src/mrlang/_kernels
           fi
+      - name: Fresh whole encodings and gradients with the rebuilt NUFFT
+        if: matrix.part == 0
+        env:
+          PYTHONPATH: src:src/tests
+          OMP_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          if git diff --name-only HEAD^1 HEAD | grep -Eq '^runtime/(cpu/nufft\.cpp|cuda/nufft[^/]*|common/nufft_maps\.h)$'; then
+            python - <<'PYTHON'
+          import resource
+          import time
+          import test_random_encodings as cases
+
+          began = time.monotonic()
+          passed, gradients, skipped, wrong = 0, 0, [], []
+          for seed in range(918300, 918500):
+              try:
+                  off, close = cases.differences(seed)
+                  if not max(off.values()) < close:
+                      wrong.append((seed, off, close))
+                  else:
+                      passed += 1
+              except NotImplementedError as e:
+                  skipped.append((seed, str(e)))
+              except Exception as e:
+                  wrong.append((seed, type(e).__name__, str(e)))
+          for seed in range(918500, 918550):
+              try:
+                  off, close, says = cases.gradients(seed)
+                  if not max(off.values()) < close or any(not why.startswith("NotImplementedError") for why in says.values()):
+                      wrong.append((seed, off, close, says))
+                  else:
+                      gradients += 1
+              except NotImplementedError as e:
+                  skipped.append((seed, str(e)))
+              except Exception as e:
+                  wrong.append((seed, type(e).__name__, str(e)))
+          print(f"{passed} whole encodings and {gradients} gradients passed; skipped {skipped}; wrong {wrong}")
+          print(f"{time.monotonic() - began:.1f} s / peak host RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.1f} MiB")
+          assert passed >= 100 and gradients >= 25 and not wrong, wrong
+          PYTHON
+          fi
       - name: Compiler tests
         if: matrix.part == 0
         run: python -m pytest -q compiler/test
