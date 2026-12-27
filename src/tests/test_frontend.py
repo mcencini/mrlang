@@ -2025,6 +2025,28 @@ AROUND = pytest.mark.parametrize(
 )
 
 
+def _line_unit(op, tmp_path):
+    """What mri-emit-lines writes for ``op``, a file with the kernel ``k``, and its
+    weights.  None where there is no compiler."""
+    import pathlib
+    import subprocess
+
+    from mrlang._apply import form
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    opt = root / "build" / "compiler" / "mrlang-opt"
+    if not opt.exists():
+        return None
+    text, weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)
+    (tmp_path / "k.mlir").write_text(text.replace("@mrlang_kernel(", "@k("))
+    unit = tmp_path / "k.cu"
+    pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
+    run = [str(opt), str(tmp_path / "k.mlir"), f"--pass-pipeline={pipeline}"]
+    subprocess.run([*run, "-o", "/dev/null"], check=True)
+    assert unit.exists(), "the pass did not take this product"
+    return unit, weights
+
+
 def _host_line_kernel(op, tmp_path, define=(), more=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
@@ -2034,20 +2056,12 @@ def _host_line_kernel(op, tmp_path, define=(), more=()):
     import shutil
     import subprocess
 
-    from mrlang._apply import form
-
     root = pathlib.Path(__file__).resolve().parents[2]
-    opt = root / "build" / "compiler" / "mrlang-opt"
     cxx = shutil.which("c++") or shutil.which("g++")
-    if not opt.exists() or cxx is None:
+    made = None if cxx is None else _line_unit(op, tmp_path)
+    if made is None:
         return None
-    text, weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)
-    (tmp_path / "k.mlir").write_text(text.replace("@mrlang_kernel(", "@k("))
-    unit = tmp_path / "k.cu"
-    pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
-    run = [str(opt), str(tmp_path / "k.mlir"), f"--pass-pipeline={pipeline}"]
-    subprocess.run([*run, "-o", "/dev/null"], check=True)
-    assert unit.exists(), "the pass did not take this product"
+    unit, weights = made
     # The same sources nvcc compiles for a card, as plain C++.
     lines = root / "runtime" / "cuda" / "lines"
     lib = tmp_path / "k.so"

@@ -161,7 +161,29 @@ also with a basis or a phase, and for the change with a pose or the gradient by 
 (`mri.dual_ramp`). A shear reads and writes the volume once: transform, phase and transform
 back are together. The first reads the image and the last adds to the result.
 
-The lines are read by `runtime/cuda/shots.cu`. The maps are read into registers, eight values along
+Those with a basis, a phase or a derivative were by hand before (`rigid.cu`). NVIDIA A40, 12
+coils, by hand to the compiler's, ms; the memory
+added is the same in every row, and the answers agree to 1e-6:
+
+| | 32 x 432 x 496 | 192^3 |
+|---|---|---|
+| a rotation, 52 MiB added | 1.98 to 2.03 | 1.42 to 1.47 |
+| its change with the pose, 157 MiB | 13.9 to 11.0 | 13.2 to 9.5 |
+| the gradient by the pose, 209 MiB | 19.1 to 10.4 | 17.5 to 8.8 |
+| three shots, normal, 157 MiB | 20.3 to 20.4 | 17.1 to 17.2 |
+| with a basis, 315 MiB | 115 to 92 | 113 to 79 |
+| with a phase, 157 MiB | 28.9 to 23.3 | 28.4 to 20.2 |
+| with both, 315 MiB | 128 to 103 | 127 to 91 |
+| with the gradient by the poses, 1518 MiB | 107 to 74 | 154 to 118 |
+| the joint fit's normal, 209 MiB | 53.2 to 32.4 | 50.6 to 26.5 |
+| the same with a basis, 367 MiB | 230 to 142 | 218 to 115 |
+
+A whole joint fit went from 10.6 to 9.7 s, with 2435 MiB added and the same misfit
+(`src/tests/bench_pose_kernels.py`).
+
+On a processor what reads the lines is a kernel that the compiler writes too
+(`runtime/cuda/lines/lined.cuh`; [rules-in-mlir.md](rules-in-mlir.md), "The lines themselves").
+On a card it is `runtime/cuda/shots.cu`. The maps are read into registers, eight values along
 y at a time, and never multiplied into an image. Beside the posed volume they hold half a
 volume, or what a single coil needs. `test_rigid_on_host.py` runs them on the CPU.
 

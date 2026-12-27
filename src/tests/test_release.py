@@ -126,7 +126,7 @@ def posed(device, live=False, **more):
 
 
 # As every other module that is not built yet: without its tests.
-if shots_library("cuda" if torch.cuda.is_available() else "cpu") is not None:
+if not torch.cuda.is_available() or shots_library("cuda") is not None:
     OPERATORS |= {
         "rigid transform": lambda d: mr.RigidTransform(
             (N, N, N), (1, 1, 1), shift=torch.ones(3)
