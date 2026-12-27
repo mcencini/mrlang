@@ -1,9 +1,8 @@
 """The catalog's singleton broadcast marker means a real broadcast."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang._linop import form
 
 
@@ -58,10 +57,9 @@ def test_actual_shared_map_is_stored_once():
 
 
 def test_generated_card_kernel_of_one_frame_on_host(tmp_path):
-    from test_frontend import _host_line_kernel
-
     from mrlang._apply import _memref
     from mrlang._linop import resolved
+    from test_frontend import _host_line_kernel
 
     g = torch.Generator().manual_seed(887103)
     shape = (1, 8, 10)
@@ -82,10 +80,9 @@ def test_generated_card_kernel_of_one_frame_on_host(tmp_path):
 
 
 def test_generated_callback_of_a_singleton_spatial_axis(tmp_path, monkeypatch):
-    from test_frontend import _host_line_kernel
-
     from mrlang import _apply, _runtime
     from mrlang._linop import resolved
+    from test_frontend import _host_line_kernel
 
     shape = (1, 7, 6)
     g = torch.Generator().manual_seed(887104)
