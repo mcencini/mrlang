@@ -156,18 +156,31 @@ class Pool:
     def lent(self, unused):
         """Within, the arrays at the places ``unused``, and those that operators work
         in, give their memory back to PyTorch; what is in them is lost."""
-        some = [(i, self.at(i)) for i in (*unused, *self.between)]
-        size = [b.untyped_storage().nbytes() for _, b in some]  # some share theirs
-        some = [one for one, n in zip(some, size, strict=True) if n >= LENT]
-        size = [n for n in size if n >= LENT]
-        for _, b in some:
-            b.untyped_storage().resize_(0)
+        # The list may place a prior's room over several of the solver's
+        # vectors.  Lending a view would resize their common storage; even a
+        # second resize to the same size may move it again.  Lend it once, only
+        # if all of its current views are idle, and refresh every pointer.
+        idle = set(unused) | self.between
+        groups = {}
+        for i in range(len(self.buffers)):
+            b = self.at(i)
+            storage = b.untyped_storage()
+            if storage.nbytes() >= LENT:
+                _, views = groups.setdefault(storage._cdata, (storage, []))
+                views.append((i, b))
+        held = []
         try:
+            for storage, views in groups.values():
+                if all(i in idle for i, _ in views):
+                    size = storage.nbytes()
+                    storage.resize_(0)
+                    held.append((storage, size, views))
             yield
         finally:
-            for (i, b), n in zip(some, size, strict=True):
-                b.untyped_storage().resize_(n)
-                self._pointers[i] = b.data_ptr()
+            for storage, size, views in held:
+                storage.resize_(size)
+                for i, b in views:
+                    self._pointers[i] = b.data_ptr()
 
     def at(self, i: int) -> torch.Tensor:
         """The array that is number ``i`` now."""
