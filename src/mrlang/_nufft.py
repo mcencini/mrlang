@@ -2695,7 +2695,7 @@ class _SenseNUFFT(LinearOperator):
             nufft, mult = first, second.op
         else:
             return None
-        if not isinstance(mult, (Multiply, Mix)) or len(nufft.batch) != 1:
+        if not isinstance(mult, Multiply | Mix) or len(nufft.batch) != 1:
             return None
         spatial = tuple(nufft.spatial)
         image = spatial if nufft.basis is None else (nufft.basis.shape[0], *spatial)
