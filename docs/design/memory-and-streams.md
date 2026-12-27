@@ -64,6 +64,13 @@ Three rules follow.
   memory is read once when the outermost solver starts and each operator is
   planned once for the iteration, so the plan cannot drift between
   iterations and planning costs nothing per application.
+- **Lending a solver's working memory.** The list of operations marks the
+  places that hold nothing while a prior is called back to Python
+  (`runtime/common/list.h`). Since a prior's scratch can lie over the solver's
+  vectors, `Pool.lent` in `_native.py` lends the backing allocation only when
+  every view of it is idle, makes its memory once again at the end, and
+  refreshes all the current pointers, including offsets into that allocation.
+  Resizing separate views would resize the same allocation multiple times.
 - **The NUFFT splits over coils.** A slab is a transform of fewer coils with
   the same trajectory; the slab size divides the coil count so that the
   library's plan is made once.

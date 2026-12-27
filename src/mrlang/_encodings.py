@@ -232,7 +232,7 @@ def Sense(  # noqa: N802
     several = len(image_shape) > len(spatial) + 1 and basis is None
     if several and traj is None and positions is None and weights is None and not nufft:
         return _flattened(maps, image_shape, mask, storage)
-    C = _coils.coils_of(maps, image_shape, storage)
+    C = _coils.coils_of(maps, image_shape, storage, spatial_ndim=len(spatial))
     if traj is not None:
         if mask is not None:
             raise ValueError("a trajectory takes weights, not a mask")
