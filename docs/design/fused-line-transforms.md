@@ -288,6 +288,16 @@ and go once the measurement is in. `MRLANG_LINES_LIBRARY` points the
 runtime at such a build. `bare` separates the schedule's loads and stores
 from either transform.
 
+## Odd lengths inside the library transform
+
+For a centred transform followed by its adjoint, centring is a cyclic shift
+of the middle frequency function, also at odd lengths (`rolled` in
+`runtime/cuda/lines/callbacks.cuh`). The planner can therefore select the
+callback kernel without materializing the two phase arrays. The existing
+cost comparison with the plain kernel still applies; the generated callback
+limit of 16 coefficients is unchanged. The host tests exercise the same
+load, middle and store at odd lengths.
+
 ## A transform on its own
 
 First of the rules of `docs/design/compiler-roadmap.md`: `post* fft pre*`
