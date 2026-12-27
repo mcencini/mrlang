@@ -861,8 +861,13 @@ def _lasting(what, normal) -> bool:
     """Whether what an operation refers to may be kept with ``normal``: that itself,
     or something small that the prior keeps."""
     if isinstance(what, LinearSolve):
-        return what.precond is None and all(
-            g is None or type(g) in (Gradient, Strained, Pair) for g in what.given
+        # ``few`` holds the maps of a solve and its arrays (``_places.Places``).
+        return (
+            what.precond is None
+            and not what.few
+            and all(
+                g is None or type(g) in (Gradient, Strained, Pair) for g in what.given
+            )
         )
     small = Halves | _native.Layout | Stepped | Called
     if what is normal or what is None or isinstance(what, small):
