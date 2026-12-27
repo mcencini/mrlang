@@ -2695,7 +2695,9 @@ def test_gradients_by_waveforms_fields_and_shims(repetitions, device, pools):
         "B1": B1,
         "T1": T1,
     }
-    size = {"waveforms": 1e-6, "gradient": 1e-3, "B0": 10.0, "T1": 100.0}
+    # B0 needs a larger step: the single-precision signal loses the change at
+    # the smaller step, especially for one repetition. Keep the same tolerance.
+    size = {"waveforms": 1e-6, "gradient": 1e-3, "B0": 40.0, "T1": 100.0}
 
     def loss(**new):
         v = given | new
