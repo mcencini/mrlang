@@ -38,10 +38,10 @@ def test_generated_dense_boundary(tmp_path, where, way, ndim, centred):
     import torch
     from mrlang._apply import _memref, form
     from mrlang._linop import resolved
+    from test_frontend import ctypes_int
     from test_lined_on_host import kernel
 
-    fn = None
-    for seed in range(927000, 927008):
+    def case(seed):
         rng = torch.Generator().manual_seed(seed)
         shape = (8,) * (ndim - 1) + (8 + 4 * (seed % 2),)
         over = (*shape[:-1], shape[-1] + 4)
@@ -87,20 +87,28 @@ def test_generated_dense_boundary(tmp_path, where, way, ndim, centred):
 
         x, y = sample(*A.ishape), sample(*A.oshape)
         given = y if way == "back" else x
-        want = {"there": there, "back": back, "both": lambda v: back(there(v))}[
-            way
-        ](given)
+        want = {"there": there, "back": back, "both": lambda v: back(there(v))}[way](
+            given
+        )
+        return op, given, want
+
+    fn = None
+    for seed in range(927000, 927012):
+        op, given, want = case(seed)
         fn = fn or kernel(op, tmp_path, where)
         if fn is None:
             pytest.skip("needs mrlang-opt and the host C++ compiler")
         weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)[1]
-        weights = [a for v in weights for a in _memref(resolved(v))]
+        weights = list(map(resolved, weights))
+        args = []
+        for w in weights:
+            args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
         out = torch.full(op.oshape, 7 + 0j)
-        assert fn(*_memref(given), *weights, *_memref(out)) == 0
+        assert fn(*_memref(given), *args, *_memref(out)) == 0, seed
         assert float((out.cdouble() - want).norm() / want.norm()) < 2e-5
         if way == "both":
             # Decline before the first write: an intermediate row may not
             # overwrite a source needed by a later row.
             saved = given.clone()
-            assert fn(*_memref(given), *weights, *_memref(given)) == 1
+            assert fn(*_memref(given), *args, *_memref(given)) == 1, seed
             assert torch.equal(given, saved)
