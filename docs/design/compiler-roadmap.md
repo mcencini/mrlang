@@ -323,6 +323,12 @@ beside point, were slower on that card and are off (`MRLANG_PLANES`): it
 fetches 64 bytes at a time, and either layout jumps from line to line in the
 image.
 
+The full-transform callback requires a distinct packed entry at each sampled
+point. Where entries are shared along a whole readout, only the plane callback
+can gather the spectra without two points overwriting one another.
+`MRLANG_PLANES=0` disables the plane callback; it does not admit a full-volume
+callback for those shared entries. The other legal kernels remain candidates.
+
 With the coils as k-space kernels (`mr.Sense(kernels, shape, kernels=True)`,
 bartorch's `kernels=True`, or a number to make them from full maps) the map of
 one coil at a time is made in one buffer, the transforms add into the

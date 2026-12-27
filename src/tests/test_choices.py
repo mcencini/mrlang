@@ -489,6 +489,29 @@ def test_what_runs_inside_the_library_transform(monkeypatch):
         assert len(passes) == (4 if alone else 6)
 
 
+@pytest.mark.parametrize("planes", [0, 1, 2])
+def test_callback_plane_switch_preserves_legality(monkeypatch, planes):
+    """A full transform cannot gather the same packed entry for every point
+    of a readout. Disabling plane callbacks must not enable that transform."""
+    monkeypatch.setattr(_choices, "PLANES", planes)
+    monkeypatch.setattr(_choices, "ALWAYS_PLANES", True)
+    shape = (4, 6, 74)
+    own = torch.arange(math.prod(shape), dtype=torch.int32).reshape(shape)
+    own = torch.where(own % 3 == 0, own // 3, -1)
+    shared = torch.where(own >= 0, own // 2, own)
+    rows = torch.arange(math.prod(shape[:-1]), dtype=torch.int32).reshape(
+        *shape[:-1], 1
+    )
+    readouts = rows.expand(shape).contiguous()
+    for table, expected in ((own, 0), (shared, None), (readouts, planes or None)):
+        assert _choices.inside(_gridded(1, 6, shape, table)) == expected
+
+    # Both modes are legal for an unpacked pattern constant along the readout.
+    F = FFT((1, *shape), axes=(1, 2, 3))
+    S = Sampling(torch.ones(shape), F.ishape)
+    assert _choices.inside(_Compose([F.H, S.H, S, F])) == planes
+
+
 def test_slices_in_the_cards_cache_as_timed():
     """A40, 8789f1d0, ms: passes and planes, all coils in one call
     (bench/plane_in_cache), none of them among the timings the formula is fitted to.
