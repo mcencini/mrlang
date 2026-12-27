@@ -847,11 +847,6 @@ def catalog() -> list[mr.LinearOperator]:
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
-    for across in (False, True):
-        for storage in (None, torch.bfloat16):
-            ops += _lined(storage, across=across)
-        for s in (False, True):
-            ops += _lined(kernels=True, scaled=s, across=across)
     return completed(ops)
 
 
@@ -1061,7 +1056,14 @@ def line_catalog() -> list[mr.LinearOperator]:
     # and what both change by, or give against a second one, by the pose.
     pairs = (_rigid.TANGENT, _rigid.GRADIENT)
     ops = [_rigid.turning(way, True) for way in (_rigid.FORWARD, _rigid.ADJOINT)]
-    return ops + [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+    ops += [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+    # The lines a scan acquired, of maps and transforms taken along the others alone.
+    for across in (False, True):
+        for storage in (None, torch.bfloat16):
+            ops += _lined(storage, across=across)
+        for s in (False, True):
+            ops += _lined(kernels=True, scaled=s, across=across)
+    return ops
 
 
 def model_catalog() -> list[mr.LinearOperator]:
