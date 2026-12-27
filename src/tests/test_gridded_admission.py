@@ -1,9 +1,8 @@
 """Card gridded products must be admitted only for the geometry they emit."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _coils, _gridded
 
 
