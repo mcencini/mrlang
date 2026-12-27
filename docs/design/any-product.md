@@ -170,3 +170,13 @@ keeps for itself is not in it); two rounds agree within 0.03 ms, images to 4e-7:
 | 4 volumes, maps each, one pattern | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 4 volumes, maps each, a pattern each | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 32 planes, maps each, complex weight | 0.93 ms, 64 MiB | 0.37 ms, 4 MiB |
+
+### A size-one spatial extent versus a series axis
+
+The encoding interface knows which axes make up the spatial grid and passes
+that fact to the coil-map descriptor. The shared-map ABI has a static `1`
+along a series axis, even for one frame, but an ordinary dynamic extent along
+a spatial axis, even for one plane. Inferring the distinction from a size of
+one alone misses kernels in both directions. The original catalogs handle
+these shapes without a new product entry: no maps need to be copied or
+expanded where the geometry and weight layout are unchanged.
