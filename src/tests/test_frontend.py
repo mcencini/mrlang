@@ -2037,7 +2037,8 @@ def _line_unit(op, tmp_path):
     opt = root / "build" / "compiler" / "mrlang-opt"
     if not opt.exists():
         return None
-    text, weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)
+    # Lengths that are not even too: the kernels here say what they do not take.
+    text, weights = form(op, True, device=torch.device("cuda"), dtype=torch.complex64)
     (tmp_path / "k.mlir").write_text(text.replace("@mrlang_kernel(", "@k("))
     unit = tmp_path / "k.cu"
     pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
@@ -4017,7 +4018,7 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     from mrlang._apply import _memref
     from mrlang._linop import Pad, resolved
 
-    if kind != "zero-filled" and any(n % 2 for n in shape):
+    if kind == "cartesian" and any(n % 2 for n in shape):
         pytest.skip("a centred transform is taken at even lengths")
     _runtime.runtime("cpu")  # the kernel binds to its transform and threads
     g = torch.Generator().manual_seed(31)
@@ -4049,6 +4050,37 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     assert fn(*_memref(x), *args, *_memref(y)) == 0
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("rank", [None, 3])
+def test_odd_lengths_run_inside_the_library_transform(rank, monkeypatch):
+    """A normal operator of odd lengths needs no phases for its centre: the function
+    is read half a period on (`_runtime.odd_kernel`)."""
+    from mrlang import _apply, _choices, _runtime
+
+    if _runtime.callback_lines() is None:
+        pytest.skip("cuFFT takes no callbacks here")
+    g = torch.Generator().manual_seed(36)
+    shape, how = (45, 63, 75), {}
+    mask = torch.rand(*(() if rank is None else (12,)), *shape, generator=g) < 0.3
+    if rank:
+        how["basis"] = torch.linalg.qr(torch.randn(12, rank, generator=g))[0].T
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    x = torch.randn(*(() if rank is None else (rank,)), *shape, dtype=torch.complex64)
+    want = mr.Sense(maps, mask=mask.float(), **how).N(x)
+    card = {k: v.cuda() for k, v in how.items()}
+    for way in ("callbacks", "0", None):
+        if way is None:
+            monkeypatch.delenv("MRLANG_LINES")
+        else:
+            monkeypatch.setenv("MRLANG_LINES", way)
+        N = mr.Sense(maps.cuda(), mask=mask.float().cuda(), **card).N
+        assert rel(N(x.cuda()).cpu(), want) < 1e-6
+        step = _apply._step(N, torch.device("cuda"), torch.complex64)
+        if way is not None:
+            assert getattr(step.fn, "inside", False) == (way == "callbacks")
+    assert _choices.mixed(N) == (rank or 1)
 
 
 @pytest.mark.parametrize("shape", [(6, 5, 75), (9, 75)])

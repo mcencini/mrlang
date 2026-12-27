@@ -420,6 +420,14 @@ def inside(op) -> int | None:
     return op._kept["inside"]
 
 
+def mixed(op) -> int:
+    """How many coefficients a matrix of the operator mixes, 1 without one."""
+    factors = (_counts._inner(f)[0] for f in op._factors())
+    return max(
+        (f.ishape[f.axis] for f in factors if type(f).__name__ == "Mix"), default=1
+    )
+
+
 def _inside(op) -> int | None:
     factors = [_counts._inner(f)[0] for f in op._factors()]
     at = [i for i, f in enumerate(factors) if type(f).__name__ == "FFT"]
