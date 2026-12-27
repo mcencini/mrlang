@@ -4348,8 +4348,12 @@ def test_the_line_libraries_are_here():
     assert _runtime._passes_libraries() == [_runtime.fast_lines(), _runtime.lines()]
 
 
-def _as_on_card(points, adjoint, batch, image, samples, maps, weights, scale, add):
-    """``_Points.transform`` made of plain transforms."""
+def _as_on_card(
+    points, adjoint, batch, image, samples, maps, weights, scale, add, *, layout=None
+):
+    """``_Points.transform`` made of plain transforms for shared maps."""
+    # The bank layouts have their own explicit-sum references in test_nufft_on_host.
+    assert layout is None
     w = 1.0 if weights is None else weights
     if adjoint:
         each = torch.empty_like(maps)
@@ -4426,9 +4430,9 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
     want = C.H(nufft.H(y)), C.H(nufft.H(nufft(C(x))))
     told, real = [], _Points.transform
 
-    def transform(self, adjoint, *given):
+    def transform(self, adjoint, *given, **kwargs):
         told.append((adjoint, given[-1]))
-        (real if library else _as_on_card)(self, adjoint, *given)
+        (real if library else _as_on_card)(self, adjoint, *given, **kwargs)
 
     monkeypatch.setattr(_Points, "transform", transform)
     slabs, rank = coils // slab, 2 if ranked else 1

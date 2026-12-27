@@ -442,6 +442,11 @@ extern "C" void fine_load(const mrlang_fine::Fine *a, float2 *grid) {
     grid[i] = mrlang_fine::loaded(*a, i);
 }
 
+extern "C" void fine_store_pass(const mrlang_fine::Fine *a, const float2 *grid) {
+  for (unsigned i = 0; i < a->voxels; ++i)
+    mrlang_fine::store_voxel(*a, grid, i);
+}
+
 extern "C" void fine_store(const mrlang_fine::Fine *a, const float2 *grid) {
   for (unsigned i = 0; i < a->grid * a->batch; ++i)
     mrlang_fine::stored(*a, i, grid[i]);
