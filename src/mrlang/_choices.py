@@ -444,9 +444,11 @@ def _inside(op) -> int | None:
             kept = f.weights.shape[1]
             whole = whole and _apart(weights, kept)
             level = level and _apart(weights[..., 0], kept)
-    if whole and not (level and ALWAYS_PLANES):
+    # Mode 0 is a full transform, not a plane transform with a different
+    # layout. Shared packed entries along a readout only work in plane mode.
+    if whole and not (level and ALWAYS_PLANES and PLANES):
         return 0
-    return PLANES if level else None
+    return PLANES if level and PLANES else None
 
 
 def calls(op) -> list[tuple[int, object]]:
