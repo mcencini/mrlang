@@ -170,3 +170,12 @@ keeps for itself is not in it); two rounds agree within 0.03 ms, images to 4e-7:
 | 4 volumes, maps each, one pattern | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 4 volumes, maps each, a pattern each | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 32 planes, maps each, complex weight | 0.93 ms, 64 MiB | 0.37 ms, 4 MiB |
+
+The elementary catalogue also completes the real and complex shape-preserving
+pointwise forms whose singleton axes stay in their weights (the small arrays
+made by `_wave._along`, for example). It enumerates the broadcast layouts at
+the ranks already supported by the elementary kernels, including the adjoints.
+This closes missing forms when singleton spatial dimensions make a wave's
+phase or mask sparse along several axes (random seeds 410290 and 450175),
+without expanding the weights into a full image or asking the user to compile.
+It does not yet fuse those split products: that is the work of the passes.
