@@ -619,6 +619,10 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
             if some is not None and made is not None:
                 some._short_why = getattr(made, "_short_why", None)
             made = some or made
+            if made is None:
+                from . import _indexed
+
+                made = _indexed.stand_in(op, device)
         if not getattr(made, "_in_lines", False):
             made = _layout.longer(made or op, device) or made
         op._kept[key] = made
