@@ -29,23 +29,32 @@ the adjoint identity, gaps, shared/permuted layouts, and byte/overflow
 admission. It does not execute a generated spatial transform or prove a
 performance improvement.
 
-## Integration still owed
+## First lowering (draft)
 
-* Describe a contraction at either end of the line-chain plan rather than
-  recognizing a wave product. The paired single-transform normal already
-  knows a voxelwise `Mix`; `runtime/common/rules.h::Lines` must admit the
-  one-sided and multistage cases only when the emitter can lower them.
-* Connect the two functors to the first and last pass in `EmitLines.cpp`,
-  respecting crop/pad coordinates, strides and the writer's row schedule.
-  Preserve existing single-transform model kernels. A chain with a sample
-  matrix in the middle must preserve the independent item axes at both ends.
-* Build and validate the generated processor and simulated card passes on
-  forward, adjoint and normal products, with exact-double references and
-  fresh seeds. Select only admitted schedules. Reuse AOT pass kinds rather
-  than creating a named form for every encoding. Measure full time and peak
-  memory in both unrestricted and constrained cases. Compact/generated maps,
-  live weights and unsupported layouts stay on the original path until the
-  new pass explicitly supports them.
+The shared rules admit a dense, leading-axis Mix at the start of a
+multistage spatial chain, its adjoint at the end, or both around a turned
+chain. The line emitter uses the same descriptor in the first load and
+last store, before/after any spatial padding/crop. One transformed row is
+live at a time; ordered row stores produce the adjoint without a bank of
+coil images. The initial lowering accepts complex64 contiguous map banks
+and image operands, with no independent item axes. Input/output and map
+bank/output overlap, unsupported strides and schedules that do not reduce
+the intermediate working set decline before writes. Other forms use the
+existing path. The catalog derives boundary variants from already supported
+spatial chains, including plain kernels for declined line schedules.
 
-This draft is not yet a change to the selected operator schedule. In
-particular it does not yet close the wave-with-map-sets cut in the census.
+The draft adds fresh randomized checks of the common rule and the native
+contraction, as well as generated processor and simulated-card forward,
+adjoint and normal tests against complex128 FFT and contraction references.
+The latter must pass the full compiler build and host tests before the
+draft is ready for the A40. No cut or performance gain is counted as
+validated merely because the rule recognizes it.
+
+## Next steps
+
+* Preserve independent item axes through a middle sample matrix; support
+  compact/generated maps, live weights and additional layouts without
+  expanding them. Keep the existing single-transform model kernels.
+* Complete generated host validation and exercise the catalog fallback.
+  Then measure full time and peak memory in both unrestricted and
+  constrained cases. Recount the actual selected cuts, not just rules.

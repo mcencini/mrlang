@@ -1,6 +1,7 @@
 // The native line-boundary functor, using host scalar operations. Every
 // result is compared with independently indexed complex128 sums.
 #include "common/line_boundary.h"
+#include "common/rules.h"
 
 #include <algorithm>
 #include <cassert>
@@ -99,10 +100,47 @@ void one(unsigned seed)
     assert(std::abs(lhs - rhs) <= 3e-5 * (1 + std::abs(lhs) + std::abs(rhs)));
 }
 
+void checkRules(unsigned seed)
+{
+    using namespace mrlang::rules;
+    std::mt19937 rng(seed);
+    Factor m, f, g, p, w;
+    m.kind = Kind::Mix;
+    f.kind = g.kind = Kind::FFT;
+    p.kind = Kind::Pad;
+    w.kind = Kind::Multiply;
+    std::array<int64_t, 3> axes{1, 2, 3};
+    std::shuffle(axes.begin(), axes.end(), rng);
+    f.axes = {axes[0]};
+    g.axes = {axes[1]};
+    if (rng() % 2)
+        g.axes.push_back(axes[2]);
+    f.centred = g.centred = (rng() % 2 != 0);
+    Factor mh = m, fh = f, gh = g, ph = p;
+    mh.adjoint = fh.adjoint = gh.adjoint = ph.adjoint = true;
+    Lines there, back, both, one, repeated, packed;
+    assert(there.take({m, p, f, w, g}));
+    assert(there.into == 0 && there.from < 0);
+    assert(back.take({gh, w, fh, ph, mh}));
+    assert(back.into < 0 && back.from == 4);
+    assert(both.take({m, p, f, w, g, w, gh, w, fh, ph, mh}));
+    assert(both.into == 0 && both.from == 10);
+    int32_t part[11], stage[11];
+    describe(both, 11, part, stage);
+    assert(part[0] == int32_t(Part::Load) && stage[0] == 0);
+    assert(part[10] == int32_t(Part::Tail) && stage[10] == 3);
+    assert(!one.take({m, f}));
+    assert(!repeated.take({m, f, w, f}));
+    m.packed = true;
+    assert(!packed.take({m, f, w, g}));
+}
+
 int main()
 {
-    for (unsigned seed = 925000; seed < 925512; ++seed)
+    for (unsigned seed = 926000; seed < 926512; ++seed)
         one(seed);
+    for (unsigned seed = 926512; seed < 926768; ++seed)
+        checkRules(seed);
     Layout l{8, 3, 4, 17, 51, 17, 0, 17, 51};
     assert(l.valid(408, 204));
     Layout alias = l;
@@ -123,5 +161,12 @@ int main()
     assert(!fits(l, 1, 2, unlimited, sizeof(C), 0, unlimited, cost));
     assert(!fits(l, 1, 2, 32, sizeof(C), unlimited, unlimited, cost));
     assert(!fits(l, 0, 2, 32, sizeof(C), 0, unlimited, cost));
-    std::cout << "512 fresh dense-boundary forward/adjoint checks, stride and byte guards passed\n";
+    std::array<C, 16> ranges{};
+    assert(disjoint(ranges.data(), 8, ranges.data() + 8, 8, sizeof(C)));
+    assert(disjoint(ranges.data() + 8, 8, ranges.data(), 8, sizeof(C)));
+    assert(!disjoint(ranges.data(), 8, ranges.data() + 7, 8, sizeof(C)));
+    assert(!disjoint(ranges.data() + 7, 8, ranges.data(), 8, sizeof(C)));
+    assert(!disjoint(ranges.data(), 8, ranges.data(), 8, sizeof(C)));
+    assert(!disjoint(ranges.data(), unlimited, ranges.data() + 8, 8, sizeof(C)));
+    std::cout << "512 fresh dense-boundary checks, 256 randomized rule checks, and guards passed\n";
 }

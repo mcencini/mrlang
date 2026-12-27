@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 
 namespace mrlang::line_boundary {
@@ -28,6 +29,17 @@ inline bool plus(Index a, Index b, Index& out)
         return false;
     out = a + b;
     return true;
+}
+
+// A declined schedule has not written to either operand. Rows cannot be
+// streamed when a later row might read an earlier row's output.
+inline bool disjoint(const void* a, Index na, const void* b, Index nb, Index value_bytes)
+{
+    Index ab, bb;
+    if (!times(na, value_bytes, ab) || !times(nb, value_bytes, bb) || !ab || !bb)
+        return false;
+    auto pa = reinterpret_cast<std::uintptr_t>(a), pb = reinterpret_cast<std::uintptr_t>(b);
+    return pa <= pb ? pb - pa >= ab : pa - pb >= bb;
 }
 
 struct Axis {
@@ -57,7 +69,7 @@ inline bool span(Index voxels, std::array<Axis, N> axes, bool shared, Index& out
 }
 
 #ifdef __CUDACC__
-#define MRLANG_BOUNDARY_INLINE __host__ __device__ __forceinline__
+#define MRLANG_BOUNDARY_INLINE __device__ __forceinline__
 #else
 #define MRLANG_BOUNDARY_INLINE inline
 #endif
