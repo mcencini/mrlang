@@ -846,6 +846,22 @@ def _on_longer(w: torch.Tensor, small, long, centred: bool) -> torch.Tensor:
     return torch.fft.fftn(h).real.contiguous()
 
 
+def _taken_on_card(core: Sequence[LinearOperator]) -> bool:
+    """Whether a card's passes over a volume take the transforms in ``core``, by their
+    lengths and by how many coefficients lie in front of them.  A kernel that makes its
+    maps has no plain one behind it for what it refuses."""
+    for f in core:
+        if type(f) is not FFT:
+            continue
+        rank = math.prod(f.ishape[1:-3])
+        for n in {f.ishape[a] for a in f.axes}:
+            if not _runtime.transforms(n):
+                return False
+            if rank > 1 and not _runtime.series_fits(n, rank, volume=True):
+                return False
+    return True
+
+
 def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
     """A product between maps kept as k-space kernels, with the maps made in its
     kernel: on a processor a piece at a time (runtime/cuda/lines/made.cuh), on a card
@@ -865,6 +881,8 @@ def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
             w = as_given(f) if hasattr(f, "weights") else None
             if torch.is_tensor(w) and w.device != device:
                 return None  # streamed in slabs
+        if min(C.kernels.shape[1:]) < 2 or not _taken_on_card(core):
+            return None
         C = C.on(device)
     elif len(C.ishape) != 3 or not _cost.made_inside(C.oshape[0], C.ishape):
         return None  # small enough for all maps to be made once and kept

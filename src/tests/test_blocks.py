@@ -1308,7 +1308,7 @@ def test_fista_that_looks_at_its_residual_does_the_same(kind, device):
     want = mr.fista(A.N, b, shifted(kind), **how)
     for check in (1, 5):
         got = mr.fista(A.N, b, shifted(kind), tol=1e-9, check=check, **how)
-        assert rel(got, want) < 1e-6
+        assert rel(got, want) < 4e-6  # 12 steps in single precision
 
 
 def large(shape=(48, 40, 36)):

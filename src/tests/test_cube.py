@@ -179,10 +179,20 @@ def test_who_makes_the_maps_on_a_card(monkeypatch):
     K = mr.Diagonal(torch.rand(*volume, generator=g), C.oshape)
     monkeypatch.setattr(_runtime, "line_kernel", lambda op, _: asked.append(op) or True)
     monkeypatch.setattr(mr.CoilKernels, "on", lambda self, _: self)
+    monkeypatch.setattr(_runtime, "transforms", lambda n: n != 74)
+    monkeypatch.setattr(_runtime, "series_fits", lambda n, rank, volume: rank <= 8)
     made = _layout.maps_inside(C.H @ F.H @ K @ F @ C, Card())
     assert made is asked[0] and type(made._factors()[-1]) is Made
     A = mr.NUFFT(torch.rand(50, 3, generator=g) - 0.5, C.oshape, toeplitz=False) @ C
     assert _layout.maps_inside(A.H @ A, Card()) is None and len(asked) == 1
+    # It has no other kernel for a length or so many coefficients that it refuses.
+    kernels = complexes(2, 4, 8, 8, generator=g)
+    for n, rank in (((12, 74, 16), None), (volume, 17), (volume, 6)):
+        C = mr.CoilKernels(kernels, n if rank is None else (rank, *n))
+        F = mr.FFT(C.oshape, axes=(-3, -2, -1))
+        K = mr.Diagonal(torch.rand(*n, generator=g), C.oshape)
+        made = _layout.maps_inside(C.H @ F.H @ K @ F @ C, Card())
+        assert (made is None) == (rank != 6)
 
 
 def test_weights_of_an_axis_each(built):
