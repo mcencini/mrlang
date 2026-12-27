@@ -154,9 +154,7 @@ def test_indexed_lines_descriptor_admission_fresh(monkeypatch):
         shape = tuple(torch.randint(5, 12, (ndim,), generator=g).tolist())
         coils = int(torch.randint(2, 6, (), generator=g))
         d = int(torch.randint(1, ndim, (), generator=g))
-        pos = torch.stack(
-            [torch.randint(n, (5,), generator=g) for n in shape[:d]], 1
-        )
+        pos = torch.stack([torch.randint(n, (5,), generator=g) for n in shape[:d]], 1)
         maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
         compact = torch.randn(coils, *((3,) * ndim), dtype=torch.complex64, generator=g)
         dense = mr.Coils(maps, shape)
