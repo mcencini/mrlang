@@ -11,7 +11,7 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _counts, _lattice, _layout, _runtime
+from mrlang import _compile, _counts, _lattice, _layout, _runtime
 from mrlang._apply import _memref
 from mrlang._linop import resolved
 from test_frontend import _against_the_plain_way, _host_line_kernel
@@ -144,8 +144,11 @@ def _on_ramps(name, symmetric=True):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_runtime, "line_kernel", lambda *_: True)
         short = _lattice._convolved(E.N, torch.device("cpu"))
-    want = E.H(E(x))
-    assert (short(x) - want).norm() < 1e-6 * want.norm()
+    try:
+        want, got = E.H(E(x)), short(x)
+    except (mr.MissingKernel, _compile.CompileError):  # of the fold's plain product
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    assert (got - want).norm() < 1e-6 * want.norm()
     return x, short, want
 
 
