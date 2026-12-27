@@ -89,8 +89,9 @@ enum { cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 inline void cudaMemcpyAsync(void *to, const void *from, size_t n, int, cudaStream_t) {
   std::memcpy(to, from, n);
 }
-inline void cudaMemsetAsync(void *to, int value, size_t n, cudaStream_t) {
+inline cudaError_t cudaMemsetAsync(void *to, int value, size_t n, cudaStream_t) {
   std::memset(to, value, n);
+  return cudaSuccess;
 }
 enum { cudaMemoryTypeHost = 1, cudaMemoryTypeDevice };
 struct cudaPointerAttributes {

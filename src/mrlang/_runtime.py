@@ -598,7 +598,15 @@ def shots_library(kind: str) -> ctypes.CDLL | None:
 
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
-    return _module("sampled", kind, [ctypes.c_void_p])
+    lib = _module("sampled", kind, [ctypes.c_void_p])
+    if lib is not None:
+        gram = getattr(lib, f"mrlang_{kind}_sampled_gram")
+        gram.argtypes = [ctypes.c_void_p] * (1 + (kind == "cuda"))
+        gram.restype = ctypes.c_int64
+        if kind == "cpu":
+            lib.mrlang_cpu_sampled_gram_plan.argtypes = [ctypes.c_int64] * 9
+            lib.mrlang_cpu_sampled_gram_plan.restype = ctypes.c_int32
+    return lib
 
 
 def series_library(kind: str) -> ctypes.CDLL | None:

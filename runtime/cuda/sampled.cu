@@ -51,3 +51,30 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_sampled(co
   }
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
+
+
+__global__ void k_gram(GramProblem p, int64_t count) {
+  for (int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; n < count;
+       n += int64_t(gridDim.x) * blockDim.x) {
+    const int64_t x = n % p.readout, u = (n / p.readout) % p.U;
+    const int64_t pair = n / (p.readout * p.U);
+    if (p.wide)
+      gram<int64_t>(p, pair, u, x);
+    else
+      gram<int32_t>(p, pair, u, x);
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_sampled_gram(
+    const GramProblem *given, void *queue) {
+  const GramProblem p = *given;
+  const int64_t pairs = p.coefficients * (p.coefficients + 1) / 2;
+  const int64_t count = pairs * p.U * p.readout;
+  if (!count)
+    return 0;
+  const int threads = 256;
+  const int64_t want = (count + threads - 1) / threads;
+  const unsigned blocks = unsigned(want < 65535 * 16 ? want : 65535 * 16);
+  k_gram<<<blocks, threads, 0, static_cast<cudaStream_t>(queue)>>>(p, count);
+  return cudaSuccess == cudaGetLastError() ? 0 : 1;
+}
