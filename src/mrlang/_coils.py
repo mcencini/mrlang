@@ -516,10 +516,12 @@ def read_sets(maps, kernels, image_shape) -> torch.Tensor:
     return torch.stack(made)
 
 
-def coils_of(maps, image_shape: Sequence[int], storage=None) -> Coils:
+def coils_of(
+    maps, image_shape: Sequence[int], storage=None, *, spatial_ndim: int | None = None
+) -> Coils:
     """The operator of maps, or of the kernels they are kept as."""
     if not isinstance(maps, KernelMaps):
-        return Coils(maps, image_shape, storage=storage)
+        return Coils(maps, image_shape, storage=storage, _spatial_ndim=spatial_ndim)
     if storage is not None:
         raise ValueError("maps kept as kernels have no storage of their own")
     return CoilKernels(maps.kernels, image_shape, maps.oversampling, maps.scale)

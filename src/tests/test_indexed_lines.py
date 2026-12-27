@@ -57,8 +57,10 @@ def test_indexed_lines_generated_on_host(where, back, pairs, tmp_path):
             ((4, 48, 20), 1),
             ((7, 45, 19), 2),
             ((3, 25, 16), 1),
+            ((7, 90, 19), 2),
+            ((3, 50, 16), 1),
         ],
-        start=923428,
+        start=923641,
     ):
         for centered, weighted in [(True, True), (False, False)]:
             S, _, C, core, fft, plain, g = example(
@@ -80,7 +82,13 @@ def test_indexed_lines_generated_on_host(where, back, pairs, tmp_path):
             w = form(op, device=torch.device("cuda"), dtype=torch.complex64)[1]
             args = [a for v in w for a in _memref(resolved(v))]
             out = torch.empty(op.oshape, dtype=torch.complex64)
-            assert fn(*_memref(given), *args, *_memref(out)) == 0
+            status = fn(*_memref(given), *args, *_memref(out))
+            if where == "card" and shape[-2] % 2:
+                # The existing card transform requires an even phase length
+                # (transform.h::length_of). The runtime declines this route.
+                assert status == 1
+                continue
+            assert status == 0
             result = (
                 out.reshape(C.ishape) if back else fft(out, (-1,)).reshape(S.oshape)
             )

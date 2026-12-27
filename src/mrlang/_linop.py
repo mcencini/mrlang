@@ -755,6 +755,8 @@ class Coils(Multiply):
         sensitivities: torch.Tensor,
         image_shape: Sequence[int],
         storage: torch.dtype | None = None,
+        *,
+        _spatial_ndim: int | None = None,
     ) -> None:
         image_shape = tuple(image_shape)
         missing = len(image_shape) + 1 - sensitivities.dim()
@@ -767,9 +769,17 @@ class Coils(Multiply):
             coils, *spatial = sensitivities.shape
             sensitivities = sensitivities.reshape(coils, *(1,) * missing, *spatial)
         # Maps shared by a series of 2-D or 3-D images are stored once; the
-        # kernel broadcasts them.
+        # kernel broadcasts them. Where the encoding tells us the geometry,
+        # only an axis preceding its spatial grid is a shared series axis.
+        # A spatial extent of one still takes the ordinary dynamic ABI. A
+        # series of one frame keeps its shared ABI, just like longer series.
         shape = sensitivities.shape
-        if len(shape) in (4, 5) and shape[1] == 1 and 1 not in shape[2:]:
+        if (
+            len(shape) in (4, 5)
+            and shape[1] == 1
+            and (_spatial_ndim is None or len(image_shape) > _spatial_ndim)
+            and 1 not in shape[2:]
+        ):
             self._shared = (1,)
         super().__init__(sensitivities, ishape=image_shape, storage=storage)
 

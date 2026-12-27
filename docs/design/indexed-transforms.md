@@ -32,3 +32,9 @@ temporal bases and all other forms retain the old schedule. Remaining
 indexed cuts need a general indexed-pass implementation. Do not infer
 a performance improvement until identical-head host/card tests and
 A40 time/peak-memory pairs confirm it.
+
+The acquired-line CUDA transform additionally requires a supported even
+length along y (`runtime/cuda/lines/transform.h::length_of`). Odd y
+lengths retain their original GPU schedule; the CPU phase transform and
+other axes still support odd lengths. The host card simulation checks
+both successful even mixed-radix lengths and explicit rejection of odd y.

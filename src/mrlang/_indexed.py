@@ -132,8 +132,6 @@ def stand_in(op, device):
     if device.type == "cuda" and not _runtime.transforms(ny):
         return None
     ext = extension()
-    if not hasattr(ext, "indexed_lines_admit"):
-        return None  # an older, separately installed call module
     place, reached, _, _ = S._table
     tail = math.prod(S.spatial[S.d : -1])
     if not ext.indexed_lines_admit(
