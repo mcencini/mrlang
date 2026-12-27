@@ -14,7 +14,7 @@ import torch
 
 from . import _runtime, _stream
 from ._call import extension
-from ._linop import FFT, Multiply, _Adjoint, _Compose, as_given
+from ._linop import FFT, Coils, Multiply, _Adjoint, _Compose, as_given
 from ._sampled import Lines, Sampled
 from ._shape import Reshape
 
@@ -94,7 +94,7 @@ def _match(factors):
         or type(F) is not FFT
         or F._forward is not None
         or F.axes != tuple(range(1, len(S.spatial) + 1))
-        or not isinstance(C, Multiply)
+        or type(C) not in (Multiply, Coils)
         or hasattr(C, "_live")
         or getattr(C, "_refilled", False)
         or getattr(C, "_rounded", False)

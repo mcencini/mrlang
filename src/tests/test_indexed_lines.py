@@ -136,3 +136,33 @@ def test_indexed_lines_admission_and_plan():
         )
     finally:
         torch.set_num_threads(threads)
+
+
+def test_indexed_lines_descriptor_admission_fresh(monkeypatch):
+    """Only explicit dense map descriptors may be read by the native ABI."""
+    from mrlang import _indexed
+    from mrlang._coils import CoilKernels
+
+    def explicit_maps(op):
+        assert not isinstance(op, CoilKernels), "must not materialize compact maps"
+        return as_given(op)
+
+    monkeypatch.setattr(_indexed, "as_given", explicit_maps)
+    for seed in range(924001, 924129):
+        g = torch.Generator().manual_seed(seed)
+        ndim = int(torch.randint(2, 4, (), generator=g))
+        shape = tuple(torch.randint(5, 12, (ndim,), generator=g).tolist())
+        coils = int(torch.randint(2, 6, (), generator=g))
+        d = int(torch.randint(1, ndim, (), generator=g))
+        pos = torch.stack(
+            [torch.randint(n, (5,), generator=g) for n in shape[:d]], 1
+        )
+        maps = torch.randn(coils, *shape, dtype=torch.complex64, generator=g)
+        compact = torch.randn(coils, *((3,) * ndim), dtype=torch.complex64, generator=g)
+        dense = mr.Coils(maps, shape)
+        F = mr.FFT(dense.oshape, axes=range(1, ndim + 1), centred=bool(seed % 2))
+        S = Sampled(pos, dense.oshape, ndim=ndim)
+        for C, accepted in [(dense, True), (CoilKernels(compact, shape), False)]:
+            A = _Compose([S, F, C], simple=True)
+            assert (_match(A._factors()) is not None) == accepted, seed
+            assert (_match(A.H._factors()) is not None) == accepted, seed

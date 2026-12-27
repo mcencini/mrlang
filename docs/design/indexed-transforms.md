@@ -29,7 +29,9 @@ This is a deliberately conservative byte model, not measured peak memory
 or a calibrated timing model. The pre-existing regular lattice choices
 take precedence, and unsupported or nonresident maps, point samples,
 temporal bases and all other forms retain the old schedule. Remaining
-indexed cuts need a general indexed-pass implementation. Do not infer
+indexed cuts need a general indexed-pass implementation. Compact k-space
+map descriptors retain their existing slab route; the dense-map ABI must
+not trigger their map-bank materialization. Do not infer
 a performance improvement until identical-head host/card tests and
 A40 time/peak-memory pairs confirm it.
 
