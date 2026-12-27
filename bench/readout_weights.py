@@ -10,9 +10,8 @@ import pathlib
 import sys
 import time
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang._autograd import live
 from mrlang._sampled import Sampled
 

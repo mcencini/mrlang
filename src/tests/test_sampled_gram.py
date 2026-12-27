@@ -6,10 +6,9 @@ module and with the card's source compiled onto the host.
 
 import ctypes
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _runtime
 from mrlang._linop import Diagonal, Mix, as_given
 
