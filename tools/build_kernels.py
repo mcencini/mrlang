@@ -1055,7 +1055,7 @@ def boundary_catalog(ops) -> list[mr.LinearOperator]:
     Derive the ABI from existing chains, without adding acquisition-specific
     forms. The compiler decides which shapes its boundary lowering accepts.
     """
-    from mrlang._linop import _Adjoint, _Compose
+    from mrlang._linop import _Adjoint, _Compose, same
 
     result = []
     for op in ops:
@@ -1073,7 +1073,7 @@ def boundary_catalog(ops) -> list[mr.LinearOperator]:
         d = len(C.ishape)
         if d not in (2, 3) or tuple(C.oshape[1:]) != C.ishape:
             continue
-        if load is not None and store is not None and load is not store:
+        if load is not None and store is not None and not same(load, store):
             continue
         transforms = [f.op if isinstance(f, _Adjoint) else f for f in factors]
         axes = {tuple(f.axes) for f in transforms if type(f) is mr.FFT}

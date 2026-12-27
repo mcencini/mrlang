@@ -28,6 +28,32 @@ def test_dense_line_boundary(tmp_path):
     subprocess.run([str(executable)], check=True)
 
 
+def test_dense_boundary_catalog_includes_normal(monkeypatch):
+    """The catalog must publish both ends of a chain, not only A and A.H."""
+    import itertools
+
+    import mrlang as mr
+    import torch
+    from mrlang._linop import form
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / "tools"))
+    import build_kernels
+
+    forms = set(build_kernels.both_parities(build_kernels.catalog()))
+    g = torch.Generator().manual_seed(930240)
+    for ndim, centred in itertools.product((2, 3), (True, False)):
+        shape = (8,) * ndim
+        over = (*shape[:-1], 12)
+        maps = torch.randn(2, 3, *shape, dtype=torch.complex64, generator=g)
+        psf = torch.randn(over, dtype=torch.complex64, generator=g)
+        mask = (torch.rand(over, generator=g) > 0.3).float()
+        A = mr.Wave(maps, over[-1], psf, mask=mask, sets=True, centred=centred)
+        for op, even in itertools.product((A, A.H, A.N), (True, False)):
+            text = form(op, even=even)[0]
+            assert (text, even) in forms, (ndim, centred, op, even)
+
+
 @pytest.mark.parametrize("where", ["processor", "card"])
 @pytest.mark.parametrize("way", ["there", "back", "both"])
 @pytest.mark.parametrize("ndim", [2, 3])
@@ -93,7 +119,11 @@ def test_generated_dense_boundary(tmp_path, where, way, ndim, centred):
         return op, given, want
 
     fn = None
-    for seed in range(927000, 927012):
+    # Disjoint fresh seeds for each contraction/shape/centering combination;
+    # processor and simulated card see the same inputs for paired checks.
+    case_id = ("there", "back", "both").index(way) * 4 + (ndim - 2) * 2 + centred
+    first = 930000 + 20 * case_id
+    for seed in range(first, first + 20):
         op, given, want = case(seed)
         fn = fn or kernel(op, tmp_path, where)
         if fn is None:

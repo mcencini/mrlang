@@ -41,7 +41,21 @@ and image operands, with no independent item axes. Input/output and map
 bank/output overlap, unsupported strides and schedules that do not reduce
 the intermediate working set decline before writes. Other forms use the
 existing path. The catalog derives boundary variants from already supported
-spatial chains, including plain kernels for declined line schedules.
+spatial chains, including plain kernels for declined line schedules. The
+forward and adjoint of the same operator may have distinct Python handles
+(`_linop.bare`); use `_linop.same` to preserve the shared map operand in
+normal forms rather than comparing handle identity. Check both parities of
+forward, adjoint and normal forms in the catalog.
+
+The CPU library target previously declined a standalone innermost-row
+transform (`pass_row` was a stub). The shared line template now implements
+that general pass in natural frequency order using the existing `RowAt`,
+`load_at`/`store_at`, cache-sized `shared_panel`, `over_threads` and batched
+`transformed` helpers in `runtime/cuda/lines/lines.cuh`. Centering signs,
+padding/crop and weights retain the same functor semantics as `row_block`.
+The extra live storage is one bounded panel per worker, in addition to the
+intermediate volume and the FFT backend's working set. No GPU device code
+changes and no product-specific transform are needed.
 
 The draft adds fresh randomized checks of the common rule and the native
 contraction, as well as generated processor and simulated-card forward,
