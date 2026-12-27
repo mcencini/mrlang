@@ -5,7 +5,6 @@ import math
 import mrlang as mr
 import pytest
 import torch
-
 from mrlang._apply import _memref, _plan, form
 from mrlang._indexed import _canonical, _core, _match, stand_in
 from mrlang._linop import _Compose, as_given, resolved
@@ -73,12 +72,8 @@ def test_indexed_lines_generated_on_host(where, back, pairs, tmp_path):
             y = torch.randn(S.oshape, dtype=torch.complex64, generator=g)
             if back:
                 given = fft(y, (-1,), back=True).reshape(core.oshape).contiguous()
-                zero = torch.zeros(
-                    C.ishape, dtype=torch.complex128, requires_grad=True
-                )
-                (want,) = torch.autograd.grad(
-                    plain(zero), zero, y.to(torch.complex128)
-                )
+                zero = torch.zeros(C.ishape, dtype=torch.complex128, requires_grad=True)
+                (want,) = torch.autograd.grad(plain(zero), zero, y.to(torch.complex128))
             else:
                 given = x.reshape(core.ishape).contiguous()
                 want = plain(x.to(torch.complex128))
@@ -100,12 +95,8 @@ def test_indexed_lines_admission_and_plan():
     ext = extension()
     assert ext.indexed_lines_admit(64, 128, 256, 32, 8, 1, 8, True, 4, 2**32)
     assert not ext.indexed_lines_admit(64, 128, 256, 32, 8, 1, 8, True, 4, 1024)
-    assert not ext.indexed_lines_admit(
-        64, 128, 256, 32, 8192, 1, 8192, True, 4, 2**32
-    )
-    S, F, C, _, _, plain, g = example(
-        (16, 48, 128), 2, True, False, True, 923509
-    )
+    assert not ext.indexed_lines_admit(64, 128, 256, 32, 8192, 1, 8192, True, 4, 2**32)
+    S, F, C, _, _, plain, g = example((16, 48, 128), 2, True, False, True, 923509)
     A = _Compose([S, F, C], simple=True)
     assert _match(A._factors()) is not None
     assert _match(A.H._factors()) is not None
@@ -118,7 +109,9 @@ def test_indexed_lines_admission_and_plan():
             pytest.fail("the installed CPU line catalog must take the admitted product")
         plan = _plan(made, device)
         assert any(len(step.op._factors()) == 3 for step in plan.steps)
-        assert all(math.prod(step.op.oshape) < math.prod(C.oshape) for step in plan.steps)
+        assert all(
+            math.prod(step.op.oshape) < math.prod(C.oshape) for step in plan.steps
+        )
         x = torch.randn(C.ishape, dtype=torch.complex64, generator=g)
         want = plain(x.to(torch.complex128))
         got = made(x)
