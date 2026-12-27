@@ -16,12 +16,11 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "src" / "tests")]
 
+import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
 from card_memory import host_peak, peak  # noqa: E402
 from cases import KINDS, Case  # noqa: E402
 from round import Own  # noqa: E402
-
-import mrlang as mr  # noqa: E402
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--budgets", default="none,512MiB")
