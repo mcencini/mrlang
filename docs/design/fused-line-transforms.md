@@ -420,6 +420,12 @@ The compiler writes the whole gridded product of a volume (`mri.grid`, `emitGrid
 filling and the transform. Only the spreading and the reading off of the samples are called.
 The transforms by hand that did this before are gone.
 
+The volume-only map synthesis in these passes requires three spatial axes.
+A 2-D encoding with coil kernels is left to the existing native transform
+and coil-slab path, before any maps are copied or synthesized for this
+volume kernel. Two-dimensional map synthesis within a gridded pass requires
+a separate compiled implementation; the same encoding remains valid.
+
 Maps that are kept as small k-space kernels (24³ samples a coil, as NLINV gives them) are
 made in the pass that reads or writes the image (`lines/half_made.cuh`). Two axes are taken
 beforehand into 7 to 12 MiB, the third one is a sum over 24 samples at every voxel. Voxels
