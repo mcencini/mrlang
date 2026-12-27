@@ -128,7 +128,7 @@ class Parts:
         parts, few = self.parts, self.few
         parts._replay()
         leaves = [parts._bring(x, at) for x in (b, x0)]
-        few.tol = _items.limit(parts, self.tol, self.size, leaves[0])
+        few.tol = _items.limit(parts, at, self.tol, self.size, leaves[0])
         for x, need in zip(leaves, self.needs, strict=False):
             if need:
                 x.requires_grad_()
@@ -163,7 +163,7 @@ class Parts:
             how = {"allow_unused": True, "retain_graph": at in self.graphs}
             back = back.reshape(parts.like.shape)
             if (tol := getattr(self.module, "backward_tol", None)) is not None:
-                self.few.backward_tol = _items.limit(parts, tol, whole, back)
+                self.few.backward_tol = _items.limit(parts, at, tol, whole, back)
             made = torch.autograd.grad([x], some, [back], **how)
             self.module._seen(self.few)
             del x, leaves, some

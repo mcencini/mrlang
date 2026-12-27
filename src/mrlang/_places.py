@@ -362,7 +362,7 @@ class Places(_Solve):
             for i, whole in enumerate(given):
                 self._replay()
                 b = self._bring(whole, at)
-                limit = _items.limit(self, tol, sizes[i], b)
+                limit = _items.limit(self, at, tol, sizes[i], b)
                 start = None if x0 is None else self._bring(x0[i], at)
                 x = run(self.normal, b, self.priors, start, limit)
                 self.of(out[i], at).copy_(x)
