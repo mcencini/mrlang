@@ -140,13 +140,14 @@ def _laid(normal, b, projections, iters: int, tol: float, x0) -> torch.Tensor | 
     laid = _layout.plan(normal, projections, b, device, iters)
     if laid is None:
         return None
-    order, projections = laid
-    for p in projections:
-        if isinstance(p, _Phase):
-            p.fill(0, b.shape[order.order[0]], device)
-    return order.back(
-        run(order.normal, order.there(b), projections, order.there(x0), 0)
-    )
+
+    def turned(normal, projections, b, x0):
+        for p in projections:
+            if isinstance(p, _Phase):
+                p.fill(0, len(b), device)
+        return run(normal, b, projections, x0, 0)
+
+    return _layout.solved(laid, turned, b, x0)
 
 
 class _Phase:
