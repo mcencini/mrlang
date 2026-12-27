@@ -145,6 +145,13 @@ def learns(block, normal, *arrays) -> bool:
     )
 
 
+def _bare(block) -> bool:
+    """Whether the image of a state is what ``output`` returns."""
+    from ._blocks import ProximalBlock
+
+    return type(block).output is ProximalBlock.output
+
+
 def run(
     block,
     state,
@@ -161,9 +168,10 @@ def run(
     are where PyTorch has to run a part of them.  ``block(k)`` is that of step
     ``k``, and the arrays ``theirs`` are not written into.  ``mixing(arrays)`` gives a
     ``_native.Mixing`` for those that all others of the state follow from.  With
-    ``less`` given, ``state`` is that of ``start`` and nobody wants more than the
-    image: all steps are done here if that takes less memory, and else, where it is
-    true, all but the last, of which a part is enough."""
+    ``less`` given, ``state`` is that of ``start`` and nobody wants more than what the
+    last block's ``output`` makes of the end.  Where that is the image as it is, the
+    last step leaves out what does not change it; else, where ``less`` is true, all
+    but the last are done, of which a part is enough."""
     nothing = state, 0, False
     kinds = {id(b): b for b in map(block, range(count))}.values()
     if count < 2 or not isinstance(normal, LinearOperator) or live(normal):
@@ -182,9 +190,10 @@ def run(
         if mixing is not None and len(steps) != 1:
             return nothing
         held = len(arrays.of(state))
-        rough = less is not None and len(steps) == 1
-        rough = rough and steps[0].plan.roughly(held, count)
-        if less and not rough:
+        image = less is not None and next(iter(arrays.sizes)) == "x"
+        image = image and _bare(block(count - 1))
+        rough = image and len(steps) == 1 and steps[0].plan.roughly(held, count)
+        if less and not image:
             last = steps[-1]
             last.count -= 1
             last.values = last.values[: max(last.count, 1)]
@@ -207,6 +216,7 @@ def run(
             made = some.plan.repeat(
                 *(own, some.constants, some.values, some.count, still, mixed, rough),
                 priors=some.priors,
+                image=image and not steps,
             )
             if made is None:
                 break

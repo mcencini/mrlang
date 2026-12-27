@@ -149,6 +149,18 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
   unsigned wrank = wtype.getRank() - (pairs ? 1 : 0);
   unsigned lead = full - small, wlead = full - wrank;
 
+  // Weights of which every entry along the second axis serves as many neighbours are
+  // read in the loops' body, at a place that no affine map gives.
+  const bool each = op.getEach();
+  Value serves;
+  if (each) {
+    auto at = [&](Value of, unsigned d) {
+      return getValueOrCreateConstantIndexOp(b, loc, tensor::getMixedSize(b, loc, of, d));
+    };
+    serves = b.create<arith::DivUIOp>(loc, at(x.value, adjoint ? wlead + 1 : wlead + 1 - lead),
+                                      at(op.getWeights(), 1));
+  }
+
   // The weights' access: aligned on the right, size-one dimensions broadcast.
   // Weights stored as pairs are read twice, at (.., 0) and (.., 1).
   SmallVector<AffineExpr> wexprs;
@@ -157,7 +169,7 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
                                               : b.getAffineDimExpr(wlead + j));
   SmallVector<AffineMap> wmaps;
   SmallVector<Value> winputs;
-  for (unsigned part = 0; part < (pairs ? 2u : 1u); ++part) {
+  for (unsigned part = 0; part < (each ? 0u : pairs ? 2u : 1u); ++part) {
     SmallVector<AffineExpr> exprs(wexprs.begin(), wexprs.end());
     if (pairs)
       exprs.push_back(b.getAffineConstantExpr(part));
@@ -167,10 +179,27 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
   AffineMap fullMap = b.getMultiDimIdentityMap(full);
   AffineMap smallMap = AffineMap::getMinorIdentityMap(full, small, b.getContext());
   auto product = [&](OpBuilder &nb, Location l, ValueRange args, bool conj) {
+    if (each) {
+      SmallVector<Value> at;
+      for (unsigned j = 0; j < wrank; ++j) {
+        Value i = wtype.getDimSize(j) == 1
+                      ? Value(nb.create<arith::ConstantIndexOp>(l, 0))
+                      : Value(nb.create<linalg::IndexOp>(l, wlead + j));
+        at.push_back(j == 1 ? Value(nb.create<arith::DivUIOp>(l, i, serves)) : i);
+      }
+      auto part = [&](int64_t k) -> Value {
+        SmallVector<Value> place(at);
+        if (pairs)
+          place.push_back(nb.create<arith::ConstantIndexOp>(l, k));
+        return nb.create<tensor::ExtractOp>(l, op.getWeights(), place);
+      };
+      Value re = part(0);
+      return emitProduct(nb, l, re, args[0], elem, conj, pairs ? part(1) : Value());
+    }
     return emitProduct(nb, l, args[1], args[0], elem, conj,
                        pairs ? args[2] : Value());
   };
-  unsigned outArg = pairs ? 3 : 2;
+  unsigned outArg = 1 + winputs.size();
 
   if (!adjoint) {
     // Sizes of the leading dimensions come from the weights or the type.
@@ -1536,7 +1565,7 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitMultiply(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<RampOp>(def))
     return emitRamp(b, loc, op, x, adjoint);
-  if (auto op = dyn_cast_or_null<PadOp>(def))
+  if (auto op = dyn_cast_or_null<PadOp>(def); op && !op.getWraps())
     return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FoldOp>(def))
     return emitFold(b, loc, op, x, adjoint);

@@ -16,18 +16,28 @@ from __future__ import annotations
 import ctypes
 import functools
 import math
+import os
+import sys
 
 import torch
 
 from ._autograd import Once
+from ._call import call
 from ._epg import (
+    CODES,
     DRIVEN,
+    NAMES,
     PAIRS,
     PER_PULSE,
+    POOL_KERNELS,
     POOLED,
     PROPERTIES,
     Tables,
+    _complete,
+    _launches,
     driven_rows,
+    epg_form,
+    kernel_wrt,
     lapses,
     simulate,
     simulation_kind,
@@ -40,10 +50,11 @@ from ._pools import (
     carried,
     completed,
     operators_and_rates,
+    operators_with_rates,
     pools_held,
     uniform_t2,
 )
-from ._runtime import adjoint_library, card_hint
+from ._runtime import adjoint_library, card_hint, kernel
 from ._settling import PLAYINGS, differentiable, steady
 from ._stream import _SETTINGS, free_memory
 
@@ -52,6 +63,7 @@ TISSUE = ("T1", "T2", "B1", "B0", "inv_efficiency", "D", "velocity")
 GROUPS = 64  # partial sums on a CPU, whatever the number of threads
 IN_CACHE = 1 << 20  # bytes of states kept per thread before rows are replayed
 AT_ONCE = 1 << 27  # bytes of states kept on a card: at 24 orders more was slower (A40)
+SETTLING = 1 << 26  # bytes that trains played until they settle work in at once
 
 
 class _Problem(ctypes.Structure):
@@ -266,6 +278,279 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     return sums.sum(0)[:, -1], by
 
 
+#: Numbers a generated kernel gives a gradient by, per pulse and per sample.
+PER_PULSE_BACK, PER_SAMPLE_BACK = 7, 4
+VECTOR = 16  # voxels that a processor takes at once, at most
+#: Where a voxel has a thread of its own, and room for so many orders in it.
+ONE_BY_ONE, CAPACITIES = ("cuda",), (12, 24, 64)
+WARP, BLOCK = 32, 128  # threads that add up together; that are launched together
+
+#: The derivatives by the tissue whose own gradients come from one sweep, per
+#: class of kernels: numbers as in ``_epg.DERIVATIVES``.
+_OTHERS = (2, 3, 4)
+BACK = {
+    "": ((), (0, 1), (0, 1, 2)),
+    "field": ((), (0, 1), _OTHERS),
+    "diffusion": ((), (0, 1), (6,), _OTHERS),
+    "flow+diffusion": ((), (0, 1), (6, 9), _OTHERS),
+    "pools": ((), (7, 8), _OTHERS),
+    "pools+flow+diffusion+shims": ((), (7, 8), (6, 9), _OTHERS),
+    "profile": ((), (0, 1), _OTHERS),
+    # Any of these effects: one class, as it is rare and slices are slow.
+    "profile+flow+diffusion+shims": ((), (0, 1), (6, 9), _OTHERS),
+}
+
+
+def catalog(device: str) -> list[tuple[str, bool]]:
+    """The kernels of the way back, as ``tools/build_kernels.py`` lists them."""
+    kinds = [(kind, sets) for kind, sets in BACK.items() if "pools" not in kind]
+    for effects, held in POOL_KERNELS.items():
+        kinds += [(pools + effects, BACK["pools" + effects]) for pools in held]
+    forms = []
+    for kind, sets in kinds:
+        for phased in (True,) if kind else (False, True):
+            for capacity in CAPACITIES if device in ONE_BY_ONE else (0,):
+                for wrt in sets:
+                    how = (wrt, True, phased, False, capacity, kind)
+                    forms.append((epg_form(*how, back=True), False))
+    return forms
+
+
+def _back(tables, tissue, cotangent, names=()):
+    """``adjoint`` by the compiler's kernels; for the signal and its derivatives
+    by the properties ``names`` at once, ``cotangent`` being ``(samples, 1 +
+    len(names), V)``."""
+    if tables.profile is not None and tables.profile.shape[0] > 1:
+        places = tables.across_slice()  # the signal is their mean
+        parts = [_back(t, tissue, cotangent, names) for t in places]
+        return _sum(parts, 1 / len(places))
+    shims = DRIVEN[0] in tissue
+    wide = shims or bool({"D", "velocity"} & set(tissue))
+    if tables.lengths is not None:
+        letters, bound = carried(tissue)
+        letters, semisolid, wide = pools_held(letters, bound, wide)
+        held = letters, bound, semisolid, wide
+        return _back_through_pools(tables, tissue, cotangent, names, held)
+    if tables.profile is not None:
+        kind = "profile" + "+flow+diffusion+shims" * wide
+    elif "velocity" in tissue:
+        kind = "flow+diffusion"
+    elif "D" in tissue:
+        kind = "diffusion"
+    else:
+        kind = "field" * bool({"B0", "inv_efficiency"} & set(tissue))
+    wrt = tuple(CODES[n] for n in names)
+    parts = []
+    for some in kernel_wrt(wrt, kind, BACK[kind]):
+        here = [NAMES[k] for k in some]
+        # The signal itself rides along with the first.
+        first = cotangent[:, 0] if not parts else None
+        taken = _taken(cotangent, names, here, first)
+        parts.append(_generated(tables, tissue, taken, kind, some))
+        names = tuple(None if n in here else n for n in names)
+    return _sum(parts)
+
+
+def _taken(cotangent, names, here, first) -> torch.Tensor:
+    """The columns of a cotangent for a kernel with derivatives by ``here``:
+    zero for what is not in ``names``, and for the signal without ``first``."""
+    zero = torch.zeros_like(cotangent[:, 0])
+    columns = [
+        cotangent[:, 1 + names.index(n)] if n is not None and n in names else zero
+        for n in here
+    ]
+    return torch.stack([zero if first is None else first, *columns], 1)
+
+
+def _back_through_pools(tables, tissue, cotangent, names, held):
+    """``_back`` for pools that exchange: by the operators of the intervals, and
+    from those by the tissue, a bounded number of voxels at a time."""
+    letters, bound, semisolid, moves = held
+    t2 = uniform_t2(tissue.get("bound_T2")) if bound else None
+    pools, lengths = 1 + len(letters), tables.lengths
+    along = pools + semisolid
+    entries = along * (along + 1) + 2 * pools**2
+    kind = "+flow+diffusion+shims" * moves
+    launches = _launches(names, "flow", (_OTHERS, (6, 9)))
+    most = 3 if any(7 in kwrt for kwrt, _ in launches) else 1
+    # The operators and the gradient by them.
+    each = 4 * 2 * most * entries * (2 + len(lengths))
+    step = max(64, POOLED[cotangent.device.type] // each // 64 * 64)
+    others = max(len(kwrt) for kwrt, _ in launches)
+    step = min(step, _at_once(tables, cotangent.device, pools, semisolid, others))
+    form = f"pools{pools}" + "+semisolid" * semisolid + kind
+    out = []
+    for v in range(0, cotangent.shape[-1], step):
+        c = slice(v, v + step)
+        some = {k: t[c] for k, t in tissue.items()}
+        full = completed(some, letters, semisolid)
+        maps = {k: t for k, t in some.items() if k in (*TISSUE[2:], *PER_PULSE)}
+        one, zero = torch.ones_like(some["T1"]), torch.zeros_like(some["T1"])
+        # Of each pulse that saturates: the line, its slope and the slope's own.
+        lines = zero.expand(3 * max(1, len(tables.offsets)), -1)
+        if t2 is not None:
+            b0 = some.get("B0", zero)
+            read = {f: _lines(b0 - f, t2) for f in set(tables.offsets)}
+            lines = [read[f][0] for f in tables.offsets]
+            lines = torch.cat([*lines, *(read[f][1][1:] for f in tables.offsets)])
+        parts = []
+        for kwrt, by in launches:
+            inside = by if 7 in kwrt else ()
+            ways = [{} if n is None else {n: one} for n in inside]
+            table = operators_with_rates(full, lengths, letters, semisolid, ways)
+            first = cotangent[:, 0, c] if not parts else None
+            taken = _taken(cotangent[..., c], names, by, first)
+            grad = torch.zeros_like(table)
+            by_train, got = _generated(
+                tables, maps, taken, form, kwrt, (pools, semisolid, table, grad, lines)
+            )
+            own, *moved = grad.split(entries, 1)
+            back = functools.partial(back_to_tissue, full, lengths, letters, semisolid)
+            if ways:
+                # The gradient by a derivative is the derivative of the gradient.
+                pairs = [(moved[0], own), (moved[1], torch.zeros_like(own))]
+                here = _sum(
+                    [
+                        (0.0, back(torch.stack(pair), way))
+                        for pair, way in zip(pairs, ways, strict=True)
+                        if way
+                    ]
+                )[1]
+            else:
+                here = back(own[None])
+            parts.append((by_train, {**here, **got}))
+        out.append(_sum(parts))
+    return _joined(out)
+
+
+def _joined(parts):
+    """The gradients of voxels that follow each other."""
+    trains, tissues = zip(*parts, strict=True)
+    return sum(trains), {k: torch.cat([t[k] for t in tissues]) for k in tissues[0]}
+
+
+def _numbers(tables, pools, semisolid, others) -> int:
+    """How many describe a voxel's states with ``others`` derivatives of them."""
+    each = (1 + tables.phased) * (3 * pools + semisolid) * tables.states
+    return each * (1 + others)
+
+
+def _at_once(tables, device, pools, semisolid, others) -> int:
+    """How many voxels' states a card has room to keep on the way."""
+    if device.type not in ONE_BY_ONE:
+        return sys.maxsize
+    rows = tables.pulse_ints.shape[0]
+    stretch = math.isqrt(rows - 1) + 1
+    slots = (rows - 1) // stretch + 1 + stretch
+    kept = slots * _numbers(tables, pools, semisolid, others) * 4
+    room = AT_ONCE
+    if device.type == "cuda":
+        settings = _SETTINGS.get()
+        free = settings.budget
+        if free is None:
+            free = free_memory(device) * (1 - settings.headroom) / 2
+        room = min(room, free)
+    return max(BLOCK, int(room) // kept // BLOCK * BLOCK)
+
+
+def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
+    """One sweep back by a kernel of the compiler's: ``mri.epg`` with ``back``.
+    With ``pools`` the tissue holds only the maps that act on a pulse."""
+    device, voxels = cotangent.device, cotangent.shape[-1]
+    step = _at_once(tables, device, *(pools or (1, False))[:2], len(wrt))
+    if voxels > step:
+        parts = []
+        for v in range(0, voxels, step):
+            c = slice(v, v + step)
+            some = {k: t[c] for k, t in tissue.items()}
+            parts.append(_generated(tables, some, cotangent[..., c], kind, wrt))
+        return _joined(parts)
+    shims = DRIVEN[0] in tissue
+    count, semisolid, exchange, by_exchange, lines = pools or (1, False, *[None] * 3)
+    maps = _complete({"B1": None, **tissue}, (2,), kind, device, voxels)
+    if pools:
+        maps |= {n: maps["B1"] for n in ("T1", "T2")}  # which are not read
+    alone = device.type in ONE_BY_ONE
+    capacity = 0
+    if alone:
+        capacity = next((c for c in CAPACITIES if tables.states <= c), None)
+        if capacity is None:
+            raise NotImplementedError(
+                f"{tables.states} orders: derivatives by the sequence keep at most "
+                f"{CAPACITIES[-1]} on a card"
+            )
+    form = epg_form(wrt, True, tables.phased, False, capacity, kind, back=True)
+    fn = kernel(form, False, device.type)
+    if fn is None:
+        raise RuntimeError("no compiled kernel for the gradient by this train")
+    table = tables.on(device, None)
+    rows, samples = table[0].shape[0], table[2].shape[0]
+    names = ("T1", "T2", "B1") + (("B0", "inv_efficiency", "T2prime") if kind else ())
+    names += ("D",) * ("diffusion" in kind) + ("velocity",) * ("flow" in kind)
+    given = [maps[n].detach().to(torch.float32) for n in names]
+    if tables.profile is not None:
+        given.append(tables.profile_on(device))
+    driven = by_shims = None
+    if "shims" in kind:
+        driven = driven_rows(maps)
+        by_shims = torch.zeros_like(driven)
+        given.append(driven)
+    if pools:
+        given += [exchange.contiguous(), lines.contiguous()]
+    numbers = _numbers(tables, count, semisolid, len(wrt))
+    entries = rows * PER_PULSE_BACK + samples * PER_SAMPLE_BACK
+    by_tissue = torch.empty((len(TISSUE), voxels), device=device)
+    v = torch.view_as_real(cotangent.detach().resolve_conj()).flatten(-2)
+    given += [tables.states, v[:, 0].contiguous()]
+    if wrt:
+        one = torch.ones(voxels, device=device)
+        given += [one, one, one.expand(len(wrt), -1), v[:, 1:].contiguous()]
+    out = [by_shims] if by_shims is not None else []
+    out += [by_exchange] if pools else []
+    if alone:
+        stretch = math.isqrt(rows - 1) + 1
+        slots = (rows - 1) // stretch + 1 + stretch
+        blocks = -(-voxels // BLOCK) * BLOCK
+        kept = torch.empty((slots * numbers, blocks), device=device)
+        shape = (blocks // (WARP if device.type == "cuda" else 1), entries)
+        sums = torch.zeros(shape, dtype=torch.float64, device=device)
+    else:
+        whole = rows * numbers * VECTOR * 4
+        stretch = rows if whole <= IN_CACHE else math.isqrt(rows - 1) + 1
+        slots = (rows - 1) // stretch + 1 + stretch
+        groups = min(GROUPS, -(-voxels // VECTOR))
+        sums = torch.zeros((groups, entries), dtype=torch.float64)
+        threads = min(groups, torch.get_num_threads())
+        kept = torch.empty((threads, slots * numbers * VECTOR))
+    call(fn, *table, *given, sums, by_tissue, kept, stretch, *out, kind=device.type)
+
+    pulses, times = sums.sum(0).split(
+        [rows * PER_PULSE_BACK, samples * PER_SAMPLE_BACK]
+    )
+    pulses, times = pulses.view(rows, -1), times.view(samples, -1)
+    # An order's winding and what flows out both go with the interval.
+    turn = 2 * math.pi
+    pulses[:, 0] += pulses[:, 5] * (tables.winding / turn)
+    pulses[:, 0] += pulses[:, 6] * tables.washout
+    times[:, 0] += times[:, 3] * tables.washout
+    pulses[:, 4] /= turn
+    times[:, 2] /= turn
+    by_train = torch.cat(
+        [pulses[:, :PER_ROW].flatten(), times[:, :PER_SAMPLE].flatten()]
+    )
+    by = {n: by_tissue[i] for i, n in enumerate(TISSUE) if n in tissue}
+    if shims:
+        alone = 3 * tissue[DRIVEN[0]].shape[1]
+        drive, cos, sin = by_shims[:alone].unflatten(0, (-1, 3)).unbind(1)
+        turns = driven[:alone].unflatten(0, (-1, 3))
+        by[DRIVEN[0]] = drive.mT
+        by[DRIVEN[1]] = (sin * turns[:, 1] - cos * turns[:, 2]).mT
+        if PAIRS in tissue:
+            pairs = by_shims[alone:].unflatten(0, (-1, 6))
+            by[PAIRS] = pairs[:, :5].flatten(0, 1).mT
+    return by_train, by
+
+
 def _columns(samples, names, voxels, device) -> torch.Tensor:
     """Room for the signal and its derivatives, which the kernels write in
     place."""
@@ -303,7 +588,10 @@ class _Signal(Once):
         maps = ctx.saved_tensors
         tissue = dict(zip(ctx.properties, maps, strict=True))
         tables = ctx.tables
-        if not ctx.names:
+        if os.environ.get("MRLANG_BACK"):
+            whole = grad if ctx.names else grad[:, None]
+            by_train, by_tissue = _back(tables, tissue, whole, ctx.names)
+        elif not ctx.names:
             by_train, by_tissue = adjoint(tables, tissue, grad)
         else:
             parts = []
@@ -400,7 +688,7 @@ def _room(device: torch.device) -> int:
     room = settings.budget
     if room is None:
         room = free_memory(device) * (1 - settings.headroom) / 8
-    return int(min(AT_ONCE, room))
+    return int(min(SETTLING, room))
 
 
 def signal(sequence, tissue: dict[str, torch.Tensor], names=()) -> torch.Tensor:

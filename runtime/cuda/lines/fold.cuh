@@ -21,6 +21,13 @@
  *   one place of them with all the places of the image that fall there, held in
  *   registers with their maps while it goes over the coils.
  *
+ * Samples on the ramps of a readout gradient, and any others that lie off the grid
+ * along the readout alone, add a convolution along it (`Along`): their normal operator is
+ * one for every line of the samples, so it can act on the sums over the places as well,
+ * which are fewer than the lines of the image, and there the transform along the readout
+ * goes with its inverse.  It is a pass of its own behind the first of the three, and in
+ * the last form one between two halves of the block (`folded_and_along`).
+ *
  * The transform is transform.h's, the blocks run on the host as one thread for
  * the tests, as those of lines.cuh do.
  */
@@ -64,6 +71,8 @@ struct Folded {
 	float scale;
 	bool adds;
 	Last last;
+	const float* along_x;	/* a convolution along the readout: its function at the */
+	unsigned filled;	/* frequencies of lines zero-filled to this length, or none */
 };
 
 struct Maps {
@@ -127,9 +136,19 @@ MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned 
 	return (unsigned)(outer * f.N[1] + inner);
 }
 
-template <unsigned B, unsigned M, class Map, class Kind>
+/* All of it, or one half: from the image to the lines that were acquired, of some
+ * coils, which lie along the readout, or from there back to the image. */
+enum Half { BOTH, THERE, BACK };
+
+struct Acquired {
+
+	cplx* lines;
+	size_t from, some;	/* coils */
+};
+
+template <unsigned B, unsigned M, Half H, class Map, class Kind>
 MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, const Map& map, unsigned T, cplx* smem,
-		size_t bx, unsigned row, unsigned tid, unsigned nthreads)
+		const Acquired& acquired, size_t bx, unsigned row, unsigned tid, unsigned nthreads)
 {
 	const unsigned L = f.along;
 	const Row Q = row_across(T);
@@ -166,8 +185,12 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 				cplx phase;
 
 				h.row[b][m] = fallen(f, b, m, row, j, &phase);
-				h.in[b][m] = (x < f.nx) ? cmul(f.src[h.row[b][m] * f.nx + x], phase) : czero();
-				h.out[b][m] = czero();
+
+				if (BACK != H)
+					h.in[b][m] = (x < f.nx) ? cmul(f.src[h.row[b][m] * f.nx + x], phase) : czero();
+
+				if (THERE != H)
+					h.out[b][m] = czero();
 			}
 		}
 
@@ -188,119 +211,153 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 		}
 	}
 
-	for (size_t coil = 0; coil < f.coils; coil++) {
+	for (size_t coil = acquired.from; coil < acquired.from + acquired.some; coil++) {
 
-		MRLANG_UNROLL
-		for (unsigned b = 0; b < B; b++) {
+		if constexpr (BACK != H) {
 
-			MRLANG_FOLD_EACH {
+			MRLANG_UNROLL
+			for (unsigned b = 0; b < B; b++) {
 
-				Held<B, M>& h = held[i];
-				unsigned c, j;
-				split(k, T, &c, &j);
+				MRLANG_FOLD_EACH {
 
-				cplx sum = czero();
+					Held<B, M>& h = held[i];
+					unsigned c, j;
+					split(k, T, &c, &j);
 
-				MRLANG_UNROLL
-				for (unsigned m = 0; m < M; m++) {
+					cplx sum = czero();
 
-					h.map[b][m] = (x0 + c < f.nx) ? map(coil, h.row[b][m] * f.nx + x0 + c) : czero();
-					sum = cadd(sum, cmul(h.in[b][m], h.map[b][m]));
+					MRLANG_UNROLL
+					for (unsigned m = 0; m < M; m++) {
+
+						h.map[b][m] = (x0 + c < f.nx) ? map(coil, h.row[b][m] * f.nx + x0 + c) : czero();
+						sum = cadd(sum, cmul(h.in[b][m], h.map[b][m]));
+					}
+
+					tile[(size_t)j * Q + c] = sum;
 				}
 
-				tile[(size_t)j * Q + c] = sum;
-			}
+				MRLANG_SYNC();
+				forward(tile, Q, T, l, turns, f.P, tid, nthreads);
 
-			MRLANG_SYNC();
-			forward(tile, Q, T, l, turns, f.P, tid, nthreads);
+				MRLANG_FOLD_EACH {
 
-			MRLANG_FOLD_EACH {
-
-				unsigned c, j;
-				split(k, T, &c, &j);
-				held[i].seen[b] = tile[(size_t)j * Q + c];
+					unsigned c, j;
+					split(k, T, &c, &j);
+					held[i].seen[b] = tile[(size_t)j * Q + c];
+				}
 			}
 		}
 
 		MRLANG_FOLD_EACH {
 
 			Held<B, M>& h = held[i];
+			unsigned c, j;
+			split(k, T, &c, &j);
+
 			cplx sum = czero();
 
-			MRLANG_UNROLL
-			for (unsigned b = 0; b < B; b++)
-				sum = cadd(sum, cmul(h.seen[b], h.turn[b]));
-
-			sum = cscale(sum, h.weight);
-
-			MRLANG_UNROLL
-			for (unsigned b = 0; b < B; b++)
-				h.seen[b] = cmulc(sum, h.turn[b]);
-		}
-
-		MRLANG_UNROLL
-		for (unsigned b = 0; b < B; b++) {
-
-			MRLANG_FOLD_EACH {
-
-				unsigned c, j;
-				split(k, T, &c, &j);
-				tile[(size_t)j * Q + c] = held[i].seen[b];
-			}
-
-			MRLANG_SYNC();
-			inverse(tile, Q, T, l, turns, f.P, tid, nthreads);
-
-			MRLANG_FOLD_EACH {
-
-				Held<B, M>& h = held[i];
-				unsigned c, j;
-				split(k, T, &c, &j);
-
-				const cplx back = tile[(size_t)j * Q + c];
+			if constexpr (BACK != H) {
 
 				MRLANG_UNROLL
-				for (unsigned m = 0; m < M; m++)
-					h.out[b][m] = cadd(h.out[b][m], cmulc(back, h.map[b][m]));
+				for (unsigned b = 0; b < B; b++)
+					sum = cadd(sum, cmul(h.seen[b], h.turn[b]));
+
+				sum = cscale(sum, h.weight);
+			}
+
+			if ((BOTH != H) && (x0 + c < f.nx)) {
+
+				const size_t line = ((coil - acquired.from) * f.rows + row) * f.P + order(l, j);
+				cplx* const at = acquired.lines + line * f.nx + x0 + c;
+
+				if (THERE == H)
+					*at = sum;
+				else
+					sum = *at;
+			}
+
+			if constexpr (THERE != H) {
+
+				MRLANG_UNROLL
+				for (unsigned b = 0; b < B; b++)
+					h.seen[b] = cmulc(sum, h.turn[b]);
+			}
+		}
+
+		if constexpr (THERE != H) {
+
+			MRLANG_UNROLL
+			for (unsigned b = 0; b < B; b++) {
+
+				MRLANG_FOLD_EACH {
+
+					unsigned c, j;
+					split(k, T, &c, &j);
+					tile[(size_t)j * Q + c] = held[i].seen[b];
+				}
+
+				MRLANG_SYNC();
+				inverse(tile, Q, T, l, turns, f.P, tid, nthreads);
+
+				MRLANG_FOLD_EACH {
+
+					Held<B, M>& h = held[i];
+					unsigned c, j;
+					split(k, T, &c, &j);
+
+					const cplx back = tile[(size_t)j * Q + c];
+
+					MRLANG_UNROLL
+					for (unsigned m = 0; m < M; m++) {
+
+						if (BACK == H)
+							h.map[b][m] = (x0 + c < f.nx) ? map(coil, h.row[b][m] * f.nx + x0 + c) : czero();
+
+						h.out[b][m] = cadd(h.out[b][m], cmulc(back, h.map[b][m]));
+					}
+				}
 			}
 		}
 	}
 
-	double total = 0.;
+	if constexpr (THERE != H) {
 
-	MRLANG_FOLD_EACH {
+		double total = 0.;
 
-		Held<B, M>& h = held[i];
-		unsigned c, j;
-		split(k, T, &c, &j);
+		MRLANG_FOLD_EACH {
 
-		if (x0 + c >= f.nx)
-			continue;
+			Held<B, M>& h = held[i];
+			unsigned c, j;
+			split(k, T, &c, &j);
 
-		MRLANG_UNROLL
-		for (unsigned b = 0; b < B; b++) {
+			if (x0 + c >= f.nx)
+				continue;
 
 			MRLANG_UNROLL
-			for (unsigned m = 0; m < M; m++) {
+			for (unsigned b = 0; b < B; b++) {
 
-				cplx phase;
-				const size_t g = fallen(f, b, m, row, j, &phase) * f.nx + x0 + c;
-				cplx v = cscale(cmulc(h.out[b][m], phase), f.scale);
+				MRLANG_UNROLL
+				for (unsigned m = 0; m < M; m++) {
 
-				if (f.adds)
-					v = cadd(v, f.dst[g]);
+					cplx phase;
+					const size_t g = fallen(f, b, m, row, j, &phase) * f.nx + x0 + c;
+					cplx v = cscale(cmulc(h.out[b][m], phase), f.scale);
 
-				if (nullptr != f.last.p)
-					total += f.last(g, v);
+					if (f.adds)
+						v = cadd(v, f.dst[g]);
 
-				f.dst[g] = v;
+					if (nullptr != f.last.p)
+						total += f.last(g, v);
+
+					f.dst[g] = v;
+				}
 			}
 		}
+
+		f.last.total(total, reinterpret_cast<double*>(smem), bx + (size_t)row * ((f.nx + T - 1) / T), tid, nthreads);
 	}
 
 #undef MRLANG_FOLD_EACH
-
-	f.last.total(total, reinterpret_cast<double*>(smem), bx + (size_t)row * ((f.nx + T - 1) / T), tid, nthreads);
 }
 
 /* Where a short place is, and the places of the image that fall on it. */
@@ -579,6 +636,26 @@ MRLANG_DEVICE void short_block(const Folded& f, Kind l, const cplx* table, cplx*
 	}
 }
 
+#ifndef MRLANG_LINES_LIBRARY
+/* The convolution along the readout: a value at a frequency by the function there. */
+struct Along {
+
+	const float* w;
+	float scale;
+
+	MRLANG_DEVICE cplx mid(size_t e, cplx v) const { return cscale(v, w[e] * scale); }
+};
+
+/* Of so many lines of the readout, in place; false where there is no transform for it. */
+inline bool along_readout(const Folded& f, cplx* sums, size_t lines, cudaStream_t s)
+{
+	Length l;
+
+	return (nullptr == f.along_x) ||
+		(length_of(f.filled, &l) && pass_inner(sums, lines, f.nx, l, Outer{}, Along{ f.along_x, 1.f / (float)f.filled }, s));
+}
+#endif
+
 /* The coils taken at a time: short arrays of half an image together. */
 inline size_t at_a_time(const Folded& f, unsigned M) { return (M >= 4) ? M / 2 : 1; }
 
@@ -594,19 +671,19 @@ inline size_t at_a_time_any(const Folded& f) { return (f.first.many / 2 < MANY) 
 template <class Kind>
 constexpr int most_threads() { return std::is_same<Kind, Heavy>::value ? 256 : 512; }
 
-template <unsigned B, unsigned M, class Map, class Kind>
-__global__ void __launch_bounds__(most_threads<Kind>()) folded_kernel(Folded f, Kind l, const cplx* table, Map map, unsigned T)
+template <unsigned B, unsigned M, Half H, class Map, class Kind>
+__global__ void __launch_bounds__(most_threads<Kind>()) folded_kernel(Folded f, Kind l, const cplx* table, Map map, Acquired acquired, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	folded_block<B, M>(f, l, table, map, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	folded_block<B, M, H>(f, l, table, map, T, reinterpret_cast<cplx*>(smem), acquired, blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <unsigned B, unsigned M, class Map, class Kind>
-int folded_as(const Folded& f, Kind l, const cplx* table, Map map, cudaStream_t s)
+template <unsigned B, unsigned M, Half H, class Map, class Kind>
+int folded_as(const Folded& f, Kind l, const cplx* table, Map map, const Acquired& acquired, cudaStream_t s)
 {
 	cudaFuncAttributes can;
 
-	if (cudaSuccess != cudaFuncGetAttributes(&can, folded_kernel<B, M, Map, Kind>)) {
+	if (cudaSuccess != cudaFuncGetAttributes(&can, folded_kernel<B, M, H, Map, Kind>)) {
 
 		cudaGetLastError();
 		return 4;
@@ -630,17 +707,18 @@ int folded_as(const Folded& f, Kind l, const cplx* table, Map map, cudaStream_t 
 		return 1;
 
 	dim3 grid((unsigned)((f.nx + T - 1) / T), f.rows);
-	folded_kernel<B, M, Map, Kind><<<grid, f.P * T, shared_of(f.P, T), s>>>(f, l, table, map, T);
+	folded_kernel<B, M, H, Map, Kind><<<grid, f.P * T, shared_of(f.P, T), s>>>(f, l, table, map, acquired, T);
 	return (cudaSuccess == cudaGetLastError()) ? 0 : 4;
 }
 
-template <unsigned B, unsigned M, class Map>
-int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s)
+template <unsigned B, unsigned M, Half H = BOTH, class Map>
+int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t s, const Acquired* acquired = nullptr)
 {
+	const Acquired all = (nullptr != acquired) ? *acquired : Acquired{ nullptr, 0, f.coils };
 	int error = 0;
 
 	by_length(l, [&](auto as) {
-		error = folded_as<B, M>(f, as, table, map, s);
+		error = folded_as<B, M, H>(f, as, table, map, all, s);
 		return true;
 	});
 	return error;
@@ -717,9 +795,13 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 		const size_t some = (f.coils - from < held) ? f.coils - from : held;
 		dim3 grid((unsigned)((f.nx + T - 1) / T), (unsigned)(some * f.rows));
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		gather_kernel<M><<<blocks, threads, 0, s>>>(f, map, sums, from, some);
+
+		if (!along_readout(f, sums, some * f.rows * f.P, s))
+			return 1;
+
 		by_length(l, [&](auto as) {
 			short_kernel<<<grid, threads_for(f.P), shared_of(f.P, T), s>>>(f, as, table, sums, T);
 			return true;
@@ -776,9 +858,12 @@ int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 		const unsigned some = (unsigned)((f.coils - from < held) ? f.coils - from : held);
 		dim3 grid((unsigned)((f.nx + T - 1) / T), some * f.rows);
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		gather_any_kernel<<<blocks, threads, 0, s>>>(f, map, sums, from, some);
+
+		if (!along_readout(f, sums, some * f.rows * (size_t)f.P, s))
+			return 1;
 
 		if (f.transformed)
 			by_length(l, [&](auto as) {
@@ -946,15 +1031,23 @@ struct FoldedPiece {
 			along_lines(room, coils * B, P, n, false);
 	}
 
+	/* The second fold's phase of set b at frequency e. */
+	cplx turn(size_t b, size_t e) const
+	{
+		const size_t P = f.P, L = f.along;
+		const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * P + (L ? (size_t)row * P : (size_t)row)) + (1 - L)];
+
+		return f.second.phases[L ? other * P + e : e * f.N[1] + other];
+	}
+
+	const float* weights_at(size_t e) const
+	{
+		return f.weights + (f.along ? row : e) * f.apart[0] + (f.along ? e : row) * f.apart[1] + x0 * f.apart[2];
+	}
+
 	void between(cplx* tile, cplx* joined) const
 	{
-		const size_t B = f.second.many, P = f.P, L = f.along;
-
-		const auto turn = [&](size_t b, size_t e) {
-
-			const size_t other = (size_t)f.second.to[2 * (b * (size_t)f.rows * P + (L ? (size_t)row * P : (size_t)row)) + (1 - L)];
-			return f.second.phases[L ? other * P + e : e * f.N[1] + other];
-		};
+		const size_t B = f.second.many, P = f.P;
 
 		for (size_t e = 0; e < P; e++) {
 
@@ -979,10 +1072,9 @@ struct FoldedPiece {
 
 			if (nullptr != f.weights) {
 
-				const float* const w = f.weights + (L ? row : e) * f.apart[0] + (L ? e : row) * f.apart[1] + x0 * f.apart[2];
-
-				weighted(line, w, f.apart[2], given);
+				weighted(line, weights_at(e), f.apart[2], given);
 			}
+
 
 			for (size_t b = 0; (B > 1) && (b < B); b++) {
 
@@ -1043,6 +1135,259 @@ struct FoldedPiece {
 	}
 };
 
+/* The convolution along the readout on a processor.  The lines wanted for it are whole,
+ * and one set of them with all its places is more than a cache holds.  So the short lines
+ * are written down, for as many rows as there are threads: those of several sets
+ * transformed and joined, one set's as they are, and transformed whole (32 x 432 x 496,
+ * 12 coils, 4 cores: 96 ms, in pieces 126).  The convolution goes over them in front of
+ * the weights, and lines without any weight are left out. */
+struct Convolved {
+
+	const Folded& f;
+	unsigned row;
+
+	const float* weights(size_t e) const
+	{
+		return f.weights + (f.along ? row : e) * f.apart[0] + (f.along ? e : row) * f.apart[1];
+	}
+
+	bool empty(size_t e) const
+	{
+		const size_t apart = f.apart[2], n = (0 != apart) ? f.nx : 1;
+		size_t x = 0;
+
+		if (nullptr == f.weights)
+			return false;
+
+		while ((x < n) && (0.f == weights(e)[x * apart]))
+			x++;
+
+		return n == x;
+	}
+
+	/* The P lines of `lines`; `room` for BATCH zero-filled ones. */
+	enum { BATCH = 8 };
+
+	void operator()(cplx* lines, cplx* room) const
+	{
+		const bool whole = f.transformed && (1 == f.second.many);
+		const size_t n = f.nx, Q = f.filled;
+		const float scale = 1.f / (float)Q;
+		size_t held = 0, which[BATCH];
+
+		if (whole)
+			along_lines(lines, 1, f.P, n, true);
+
+		for (size_t e = 0; e <= f.P; e++) {
+
+			if ((BATCH == held) || ((f.P == e) && (held > 0))) {
+
+				transformed(room, held, (unsigned)Q, true);
+
+				for (size_t k = 0; k < held; k++)
+					weighted(room + k * Q, f.along_x, 1, Q);
+
+				transformed(room, held, (unsigned)Q, false);
+
+				for (size_t k = 0; k < held; k++) {
+
+					const cplx* const __restrict from = room + k * Q;
+					cplx* const __restrict to = lines + which[k] * n;
+
+					MRLANG_APART
+					for (size_t x = 0; x < n; x++)
+						put(to, x, cscale(at(from, x), scale));
+
+					if (nullptr != f.weights)
+						weighted(to, weights(which[k]), f.apart[2], n);
+				}
+
+				held = 0;
+			}
+
+			if (f.P == e)
+				break;
+
+			if (empty(e)) {
+
+				memset((void*)(lines + e * n), 0, sizeof(cplx) * n);
+				continue;
+			}
+
+			memcpy((void*)(room + held * Q), lines + e * n, sizeof(cplx) * n);
+			memset((void*)(room + held * Q + n), 0, sizeof(cplx) * (Q - n));
+			which[held++] = e;
+		}
+
+		if (whole)
+			along_lines(lines, 1, f.P, n, false);
+	}
+};
+
+/* A piece of the short lines of several sets, transformed and added up, into the whole lines. */
+inline void joined_to(const FoldedPiece& piece, const Convolved& by, cplx* tile, cplx* lines)
+{
+	const Folded& f = piece.f;
+	const size_t B = f.second.many, P = f.P, n = piece.n;
+
+	if (f.transformed)
+		along_lines(tile, B, P, n, true);
+
+	for (size_t e = 0; e < P; e++) {
+
+		cplx* const to = lines + e * f.nx;
+
+		if (by.empty(e))
+			continue;
+
+		memset((void*)to, 0, sizeof(cplx) * n);
+
+		for (size_t b = 0; b < B; b++) {
+
+			const cplx turn = piece.turn(b, e);
+			const cplx* const from = tile + (b * P + e) * n;
+
+			MRLANG_APART
+			for (size_t x = 0; x < n; x++)
+				put(to, x, cadd(at(to, x), cmul(at(from, x), turn)));
+		}
+	}
+}
+
+/* And back. */
+inline void parted_from(const FoldedPiece& piece, const Convolved& by, cplx* tile, const cplx* lines)
+{
+	const Folded& f = piece.f;
+	const size_t B = f.second.many, P = f.P, n = piece.n;
+
+	for (size_t b = 0; b < B; b++)
+		for (size_t e = 0; e < P; e++) {
+
+			cplx* const to = tile + (b * P + e) * n;
+
+			if (by.empty(e)) {
+
+				memset((void*)to, 0, sizeof(cplx) * n);
+
+			} else {
+
+				cplx turn = piece.turn(b, e);
+				turn.y = -turn.y;
+				turned(to, lines + e * f.nx, turn, n);
+			}
+		}
+
+	if (f.transformed)
+		along_lines(tile, B, P, n, false);
+}
+
+template <class Map>
+int folded_along_host(const Folded& given, const Map& map)
+{
+	const size_t B = given.second.many, M = given.first.many, P = given.P, nx = given.nx, places = B * M * P;
+	const size_t threads = (size_t)mrlang_max_threads(), sets = (given.rows < threads) ? given.rows : threads;
+	const size_t coils = (given.coils < 16) ? given.coils : 16, each = P * nx;
+	size_t n = MRLANG_FOLD_CACHE / (3 * sizeof(cplx) * places) / 8 * 8;
+
+	n = (n < 16) ? 16 : n;
+	n = (n < nx) ? n : nx;
+
+	const size_t pieces = (nx + n - 1) / n;
+	cplx* const sums = (cplx*)mrlang_take(sizeof(cplx) * sets * coils * each);
+
+	if (nullptr == sums)
+		return 1;
+
+	Folded f = given;
+
+	for (size_t from = 0; from < f.coils; from += coils) {
+
+		const size_t some = (f.coils - from < coils) ? f.coils - from : coils;
+
+		for (size_t first = 0; first < f.rows; first += sets) {
+
+			const size_t rows = (f.rows - first < sets) ? f.rows - first : sets;
+
+			/* `there`: the places onto the short lines; else back. */
+			const auto ends = [&](bool there) {
+
+				over_threads(rows * pieces, [&](size_t begin, size_t end) {
+
+					std::vector<size_t> place(places);
+					std::vector<cplx> phases(places);
+					cplx* const room = (cplx*)mrlang_take(sizeof(cplx) * (2 * places + B * P) * n);
+
+					for (size_t t = begin; t < end; t++) {
+
+						const size_t r = t / pieces, x0 = t % pieces * n, wide = (nx - x0 < n) ? nx - x0 : n;
+						const FoldedPiece piece{ f, (unsigned)(first + r), x0, wide, place.data(), phases.data(), room, room + places * n };
+						const Convolved by{ f, (unsigned)(first + r) };
+
+						piece.take();
+
+						for (size_t c = 0; c < some; c++) {
+
+							cplx* const lines = sums + (r * coils + c) * each + x0;
+							cplx* const tile = (B > 1) ? room + 2 * places * n : lines;
+							const size_t apart = (B > 1) ? wide : nx;
+
+							for (size_t j = 0; there && (j < B * P); j++)
+								memset((void*)(tile + j * apart), 0, sizeof(cplx) * wide);
+
+							if (!there && (B > 1))
+								parted_from(piece, by, tile, lines);
+
+							for (size_t b = 0, k = 0; b < B; b++)
+								for (size_t m = 0; m < M; m++)
+									for (size_t j = 0; j < P; j++, k++) {
+
+										const size_t next = k + MRLANG_FOLD_AHEAD;
+
+										if (MRLANG_FOLD_AHEAD && ((next < places) || (c + 1 < some)))
+											ask_for(line_of(map, from + c + next / places, place[next % places]), wide * map.bytes);
+
+										cplx* const line = tile + (b * P + j) * apart;
+
+										if (there)
+											onto(line, piece.in + k * wide, map, from + c, place[k], wide);
+										else
+											back_from(piece.out + k * wide, line, map, from + c, place[k], wide);
+									}
+
+							if (there && (B > 1))
+								joined_to(piece, by, tile, lines);
+						}
+
+						if (!there)
+							piece.put_down();
+					}
+
+					mrlang_give(room);
+				});
+			};
+
+			ends(true);
+
+			over_threads(rows * some, [&](size_t begin, size_t end) {
+
+				cplx* const room = (cplx*)mrlang_take(sizeof(cplx) * Convolved::BATCH * (size_t)f.filled);
+
+				for (size_t t = begin; t < end; t++)
+					Convolved{ f, (unsigned)(first + t / some) }(sums + (t / some * coils + t % some) * each, room);
+
+				mrlang_give(room);
+			});
+
+			ends(false);
+		}
+
+		f.adds = true;
+	}
+
+	mrlang_give(sums);
+	return 0;
+}
+
 template <class Map>
 void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size_t n, cplx* room, size_t* place, cplx* phases)
 {
@@ -1060,6 +1405,9 @@ void folded_piece(const Folded& f, const Map& map, unsigned row, size_t x0, size
 template <class Map>
 int folded_host(const Folded& f, const Map& map)
 {
+	if (nullptr != f.along_x)
+		return folded_along_host(f, map);
+
 	const size_t places = (size_t)f.second.many * f.first.many * f.P;
 	size_t n = MRLANG_FOLD_CACHE / (3 * sizeof(cplx) * places) / 8 * 8;
 
@@ -1259,9 +1607,10 @@ inline int fold_normal(const Folded& f, const PairMaps& maps) { return folded_ho
 #define MRLANG_FOLD_BLOCK(places, run) run(0u, 1u)
 #endif
 
-template <unsigned B, unsigned M, class Map>
-int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t)
+template <unsigned B, unsigned M, Half H = BOTH, class Map>
+int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t, const Acquired* acquired = nullptr)
 {
+	const Acquired all = (nullptr != acquired) ? *acquired : Acquired{ nullptr, 0, f.coils };
 	const unsigned T = 4;
 	std::vector<cplx> smem(f.P * (T + 2));
 
@@ -1270,7 +1619,7 @@ int folded(const Folded& f, Length l, const cplx* table, Map map, cudaStream_t)
 
 			const auto run = [&](unsigned tid, unsigned nthreads) {
 
-				folded_block<B, M>(f, l, table, map, T, smem.data(), bx, row, tid, nthreads);
+				folded_block<B, M, H>(f, l, table, map, T, smem.data(), all, bx, row, tid, nthreads);
 			};
 
 			MRLANG_FOLD_BLOCK(f.P * T, run);
@@ -1296,7 +1645,7 @@ int directly(const Folded& f, Map map, cudaStream_t)
 }
 
 template <unsigned M, class Map>
-int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
+int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 {
 	const size_t each = f.rows * (size_t)f.P * f.nx, held = at_a_time(f, M);
 	const unsigned T = 4;
@@ -1307,10 +1656,13 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 
 		const size_t some = (f.coils - from < held) ? f.coils - from : held;
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		for (size_t at = 0; at < each; at++)
 			gather_at<M>(f, map, sums.data(), from, some, at);
+
+		if (!along_readout(f, sums.data(), some * f.rows * f.P, s))
+			return 1;
 
 		for (size_t by = 0; by < some * f.rows; by++)
 			for (size_t bx = 0; bx < (f.nx + T - 1) / T; bx++) {
@@ -1333,7 +1685,7 @@ int in_three(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 }
 
 template <class Map>
-int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
+int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
 {
 	const size_t each = f.rows * (size_t)f.P * f.nx, held = at_a_time_any(f);
 	const unsigned T = 4;
@@ -1344,10 +1696,13 @@ int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 
 		const unsigned some = (unsigned)((f.coils - from < held) ? f.coils - from : held);
 
-		f.last = (from + some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+		f.last = (from + some == f.coils) ? last : Last{};
 
 		for (size_t at = 0; at < each; at++)
 			gather_any(f, map, sums.data(), from, some, at);
+
+		if (!along_readout(f, sums.data(), some * f.rows * f.P, s))
+			return 1;
 
 		for (size_t by = 0; f.transformed && (by < some * f.rows); by++)
 			for (size_t bx = 0; bx < (f.nx + T - 1) / T; bx++) {
@@ -1369,6 +1724,45 @@ int in_three_any(Folded f, Length l, const cplx* table, Map map, cudaStream_t)
 	return 0;
 }
 
+#endif
+
+#ifndef MRLANG_LINES_LIBRARY
+/* With a convolution along the readout: on the lines that were acquired, the fewest
+ * there are, between the two halves.  Of as many coils at once as fill about an image,
+ * which each such group reads, and reads and writes: with four and more that is less
+ * than their maps. */
+template <unsigned B, unsigned M, class Map>
+int folded_and_along(Folded f, Length l, const cplx* table, Map map, cudaStream_t s)
+{
+	const size_t each = f.rows * (size_t)f.P * f.nx, most = (B * M > 4) ? B * M : 4;
+	const size_t held = (most < f.coils) ? most : f.coils;
+	const Last last = f.last;
+	cplx* const lines = (cplx*)scratch(0, held * each * sizeof(cplx));
+
+	if (nullptr == lines)
+		return 1;
+
+	for (size_t from = 0; from < f.coils; from += held) {
+
+		const Acquired now{ lines, from, (f.coils - from < held) ? f.coils - from : held };
+		int error;
+
+		f.last = (from + now.some == f.coils) ? last : Last{ nullptr, nullptr, 0.f, 1 };
+
+		if (0 != (error = folded<B, M, THERE>(f, l, table, map, s, &now)))
+			return error;
+
+		if (!along_readout(f, lines, now.some * f.rows * f.P, s))
+			return 1;
+
+		if (0 != (error = folded<B, M, BACK>(f, l, table, map, s, &now)))
+			return error;
+
+		f.adds = true;
+	}
+
+	return 0;
+}
 #endif
 
 /* The kernels, one for each number of sets and places: compiled once

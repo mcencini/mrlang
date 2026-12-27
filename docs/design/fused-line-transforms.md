@@ -372,8 +372,9 @@ every trip writes what it read and no memory is added.
 
 | | trips | where | needs |
 |---|---|---|---|
-| gridding, `nufft_trips.cuh` | 2 for 3 | the transform inside a gridded product | S of 8 to 10, W of 20 to 32 |
+| gridding, `lines/grid.cuh` | 2 for 3 | the transform inside a gridded product | S of 8 to 10, W of 20 to 32 |
 | volumes on their own grid, `lines/cube.cuh` | 3 for 5 | random points, frequency sets | S of 8 or 10, W of 16, 24 or 32 |
+| wave encoding, `lines/chain.cuh` | 3 for 5 | its normal product | S of 8 to 16, W of 8, 16 or 24 |
 
 A40, 8 coils, ms, and the same peak memory in every case:
 
@@ -389,6 +390,19 @@ A40, 8 coils, ms, and the same peak memory in every case:
 | gridded, 9216 spokes, 192³ | 40.6 | 37.9 |
 | gridded, 712 spokes, 256³ | 55.3 | 52.3 |
 | gridded, 16384 spokes, 256³ | 92.5 | 92.5 |
+| wave, readout three times as long, 64 x 256² | 15.7 | 13.1 |
+| the same, 128 x 192² | 18.2 | 14.7 |
+| the same, 192³ | 28.6 | 24.8 |
+
+Wave encoding has its phase between the readout and the two phase encodes, so the rows are
+transformed first, then get the phase, and the cut axis comes last in the block. As the
+readout is long, fewer rows fit and either phase encode may be the one that is cut. A volume
+of 128 x 256² with a readout of 768 stays with five passes: neither cut fits a block.
+
+The trip that turns back reads places of a row beside each other, eight where a block has
+the room, else four: at a first axis of 128, eight take 4 % less for random points and 10 %
+less for wave. It was long thought to be held up by its arithmetic; it was waiting for its
+weights ("Waiting for the card's memory", at the end).
 
 Where it does not apply: a grid twice the image's size (a block would need more shared memory
 than there is from 384 on), a matrix across coefficients (as many lines more), and lengths
@@ -398,3 +412,75 @@ With few samples most of the fine grid stays empty. Which parts of a row samples
 found once for the coils that follow each other (`k_touch`), and the untouched ones are
 neither cleared nor transformed. Finding it takes 1.4 to 2.1 ns a sample: with many samples
 that was 12 to 23 % of the product, so it is done only up to one sample for 32 places.
+
+## Samples off the grid as one kernel, and coil maps that are never written
+
+The compiler writes the whole gridded product of a volume (`mri.grid`, `emitGridded`,
+`src/mrlang/_gridded.py`): weights, maps, the correction for the gridding kernel, the zero
+filling and the transform. Only the spreading and the reading off of the samples are called.
+The transforms by hand that did this before are gone.
+
+Maps that are kept as small k-space kernels (24³ samples a coil, as NLINV gives them) are
+made in the pass that reads or writes the image (`lines/half_made.cuh`). Two axes are taken
+beforehand into 7 to 12 MiB, the third one is a sum over 24 samples at every voxel. Voxels
+n / 8 apart share that sum: their roots differ by eighths of a turn, so there is one sum for
+each remainder of the frequency modulo 8, and then a transform of length 8. For eight voxels
+that is 27 complex multiplications and 32 values read, in place of 200 and 216. It took the
+way there at 192³ from 15 % slower than maps written out beforehand to 15 % faster. A length
+that is no multiple of 8, or maps from an oversampled grid, take the sum voxel by voxel.
+
+A40, 8 coils, maps from kernels, normal product, ms and MiB (PyTorch's peak and the
+library's own scratch memory beside the input):
+
+| | maps written first | made inside |
+|---|---|---|
+| random points, 192³ | 11.4, 178 | 10.4, 115 |
+| random points, 256³ | 26.1, 397 | 21.2, 268 |
+| the same with a sum-of-squares scale | 30.9, 397 | 22.9, 268 |
+| gridded, 400 spokes, 192³ | 21.9, 161 | 20.8, 175 |
+| gridded, 9216 spokes, 192³ | 40.2, 187 | 39.0, 201 |
+| gridded, 1024 spokes, 256³ | 58.2, 382 | 57.8, 396 |
+| gridded, 400 spokes, basis of 4, 192³ | 83.3, 324 | 81.2, 337 |
+| gridded, 400 spokes, 6 time segments, 192³ | 126.8, 765 | 131.5, 182 |
+
+Several maps with their voxels do not fit a thread's registers. Where a voxel has more than
+one full weight, a thread therefore loads one voxel into shared memory at a time (`heavy`).
+
+The segments of a field map are 1 to 4 % slower than by hand there and back (forward alone
+up to 10 % with full maps): each coil reads the phase again, where before an image was kept
+for every segment. That is what the memory shows.
+
+### Waiting for the card's memory
+
+A thread that reads one value, uses it and reads the next waits for each of them, several
+hundred cycles. Timed alone on the A40, the pass that turns back in the middle of a volume took
+0.361 ms a coil at 192³, and still 0.304 ms with its transforms left out: it was neither the
+arithmetic nor the bytes. The loop over the weights between the two transforms was one
+value after the other. They are now read within the last butterflies there and the first
+back (`there_and_back`, `lines/between.h`), 16 or 8 a thread at once, and that also saves two
+trips through shared memory. Loads of image, maps and grid go through `ahead`, 4 at once; 8
+gained nothing more.
+
+One pass, 192³ and 256³, a coil, ms:
+
+| | before | now | without the card's memory |
+|---|---|---|---|
+| turning back, weights between | 0.361, 0.909 | 0.282, 0.804 | 0.060, 0.206 |
+| rows, image and full map in | 0.353, 0.882 | 0.326, 0.811 | 0.109, 0.287 |
+| rows, back onto the image | 0.432, 0.975 | 0.422, 0.972 | 0.121, 0.279 |
+
+The passes along rows then move 520 to 550 GB/s, what this card copies at (`bench/card_speed.py`):
+only fewer bytes make them faster. Threads and registers hardly matter any more.
+
+Whole normal products, 8 coils, ms, with the same peaks:
+
+| | before | now |
+|---|---|---|
+| volume, full maps, 128³ | 2.74 | 2.55 |
+| 192³ | 9.86 | 9.42 |
+| 240³ | 21.2 | 19.7 |
+| 256³ | 23.2 | 22.8 |
+| 256³, maps from kernels | 21.1 | 20.1 |
+| gridded, 400 spokes, 192³, maps from kernels | 20.7 | 19.7 |
+| wave encoding, 64 x 256 x 256 | 13.1 | 10.9 |
+| wave encoding, 192³ | 24.6 | 20.6 |

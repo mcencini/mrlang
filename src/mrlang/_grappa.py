@@ -28,6 +28,7 @@ import torch
 from ._autograd import no_gradient
 from ._coils import CoilKernels, maps_of
 from ._linop import FFT, Coils, LinearOperator, Mix, Multiply, Sampling, _Adjoint, bare
+from ._ramp import _tensor
 
 #: Bytes of gathered sources at a time, where the kernels run in k-space.
 _GATHERED = 32 << 20
@@ -41,7 +42,7 @@ def lattice_cell(mask: torch.Tensor) -> torch.Tensor:
     axis on (bartorch's ``lattice_cell``).  Lines left out at an end, as in
     partial Fourier, do not break the period; an axis sampled in full has one
     of length one."""
-    mask = torch.as_tensor(mask).to("cpu") != 0
+    mask = _tensor(mask).to("cpu") != 0
     if not mask.any():
         raise ValueError("the sampling pattern samples nothing")
     folded = mask
@@ -69,7 +70,7 @@ def _period(mask: torch.Tensor, axis: int) -> int:
 
 def _block(size: Sequence[int]) -> torch.Tensor:
     """The offsets ``(n, axes)`` of a block about its centre."""
-    axes = [torch.arange(n) - n // 2 for n in size]
+    axes = [torch.arange(n, device="cpu") - n // 2 for n in size]
     return torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).reshape(-1, len(size))
 
 
@@ -133,12 +134,12 @@ def _calibrated(acs, cell, size, lam: float) -> torch.Tensor:
     """The kernels of all the missing samples of ``cell`` as one convolution
     ``(coils, coils, *size)``: entry ``[j, c, *o]`` takes coil ``c`` at
     ``o - size // 2`` from the sample of coil ``j`` it helps to fill."""
-    coils, period = acs.shape[0], torch.tensor(cell.shape)
+    coils, period = acs.shape[0], torch.tensor(cell.shape, device="cpu")
     offsets, half = _block(size), [n // 2 for n in size]
     W = torch.zeros(coils, coils, len(offsets), dtype=acs.dtype, device=acs.device)
     centre = len(offsets) // 2
     targets = _blocks_of(acs, offsets[centre : centre + 1], half)
-    seen = torch.zeros(len(offsets), dtype=torch.bool)
+    seen = torch.zeros(len(offsets), dtype=torch.bool, device="cpu")
     for target in torch.nonzero(~cell):
         near = cell[tuple(((target + offsets) % period).T)]
         if bool(seen[near].any()):
@@ -174,7 +175,7 @@ def _is_lattice(cell: torch.Tensor) -> bool:
 def _turns(n: int, size: int, like: torch.Tensor) -> torch.Tensor:
     """``(n, size)``: what a sample taken from ``o`` further on is multiplied
     by in a centred image of ``n``, conjugated."""
-    turns = ((torch.arange(n) - n // 2)[:, None] * _block((size,)).T) % n
+    turns = ((torch.arange(n, device="cpu") - n // 2)[:, None] * _block((size,)).T) % n
     angle = 2 * math.pi * turns.double() / n
     return torch.polar(torch.ones_like(angle), angle).to(like.dtype).to(like.device)
 
@@ -235,13 +236,14 @@ class _Gather:
         bounded number at a time."""
         device = self.W.device
         wide = [n + 2 * r for n, r in zip(grid, reach, strict=True)]
-        inner = torch.zeros((), dtype=torch.int64)
+        inner = torch.zeros((), dtype=torch.int64, device="cpu")
         outer = inner
         for a, where in enumerate(self.places):
             lift = where.reshape(-1, *(1,) * (len(grid) - 1 - a))
             inner = inner + lift * math.prod(grid[a + 1 :])
             outer = outer + (lift + reach[a]) * math.prod(wide[a + 1 :])
-        strides = torch.tensor([math.prod(wide[a + 1 :]) for a in range(len(wide))])
+        strides = [math.prod(wide[a + 1 :]) for a in range(len(wide))]
+        strides = torch.tensor(strides, device="cpu")
         shift = (self.offsets * strides).sum(-1)
         inner, outer = inner.reshape(-1), outer.reshape(-1)
         count = max(1, _GATHERED // (8 * self.W.shape[-1]))
@@ -411,7 +413,7 @@ class Grappa(_KernelsInKspace):
         edges: str = "wrap",
     ) -> None:
         no_gradient("GRAPPA", calibration=calibration)
-        mask = torch.as_tensor(mask).detach().to("cpu") != 0
+        mask = _tensor(mask).detach().to("cpu") != 0
         extra = calibration.dim() - mask.dim() - 1
         if extra not in (0, 1):
             raise ValueError(
@@ -439,16 +441,18 @@ class Grappa(_KernelsInKspace):
 
     def matches(self, mask: torch.Tensor) -> bool:
         """Whether the kernels serve data sampled under ``mask``."""
-        mask = torch.as_tensor(mask)
+        mask = _tensor(mask)
         return tuple(mask.shape) == tuple(self.sampled.shape) and torch.equal(
             self._cell, lattice_cell(mask)
         )
 
     def _targets(self) -> list:
         grid, cell, W = self.sampled.shape, self._cell, self.kernels.flatten(3)
-        offsets, period = _block(self.kernels.shape[3:]), torch.tensor(cell.shape)
+        offsets, period = _block(self.kernels.shape[3:]), torch.tensor(
+            cell.shape, device="cpu"
+        )
         reach = self._reach()
-        everywhere = [torch.arange(n) for n in grid]
+        everywhere = [torch.arange(n, device="cpu") for n in grid]
         out = []
         # Where the lattice does not close on itself, a kernel past the edge
         # finds samples at offsets of any kind: all of them count there.
@@ -456,7 +460,7 @@ class Grappa(_KernelsInKspace):
             (
                 (w < r) | (w >= n - r)
                 if self.edges == "wrap" and n % p
-                else torch.zeros(n, dtype=torch.bool)
+                else torch.zeros(n, dtype=torch.bool, device="cpu")
             )
             for w, r, n, p in zip(everywhere, reach, grid, cell.shape, strict=True)
         ]
@@ -547,9 +551,9 @@ class SliceGrappa(_KernelsInKspace):
         no_gradient(
             "Slice GRAPPA",
             references=references,
-            slice_phase=torch.as_tensor(slice_phase),
+            slice_phase=_tensor(slice_phase),
         )
-        mask = torch.as_tensor(mask).detach().to("cpu") != 0
+        mask = _tensor(mask).detach().to("cpu") != 0
         grid = tuple(references.shape[2:])
         lines = mask.reshape(mask.shape[0], -1).any(1).nonzero().flatten()
         steps = torch.unique(lines[1:] - lines[:-1])
@@ -557,7 +561,7 @@ class SliceGrappa(_KernelsInKspace):
             raise ValueError("the lines of a multiband scan are evenly spaced")
         self.step, first = int(steps[0]), int(lines[0]) % int(steps[0])
         refs = references.to(torch.complex64)[:, :, lines.to(references.device)]
-        phase = torch.as_tensor(slice_phase).to(refs.device, torch.complex64)
+        phase = _tensor(slice_phase).to(refs.device, torch.complex64)
         if tuple(phase.shape) != (refs.shape[0], grid[0]):
             raise ValueError(
                 f"a phase is (slices, lines), {(refs.shape[0], grid[0])}, "
@@ -590,11 +594,11 @@ class SliceGrappa(_KernelsInKspace):
         self._raw, self._turn = U, turn
         self.phase = phase
         W = U.new_zeros(slices, coils, coils, (size[0] - 1) * self.step + 1, *size[1:])
-        rows0 = torch.arange(size[0]) - size[0] // 2
+        rows0 = torch.arange(size[0], device="cpu") - size[0] // 2
         angle = torch.angle(turn)[:, None] * rows0.to(turn.device)
         along = torch.polar(torch.ones_like(angle), angle)
         W[:, :, :, :: self.step] = U * along.reshape(slices, 1, 1, -1, *(1,) * (d - 1))
-        on = torch.zeros(grid[0], *(1,) * (d - 1), dtype=torch.bool)
+        on = torch.zeros(grid[0], *(1,) * (d - 1), dtype=torch.bool, device="cpu")
         on[first :: self.step] = True
         self.ishape, self.oshape = (coils, *grid), (coils, slices, *grid)
         self._set_up(W, on.expand(grid), None, edges)
@@ -619,7 +623,7 @@ class SliceGrappa(_KernelsInKspace):
         used = offsets[:, 0] % self.step == 0
         if self.edges == "wrap" and grid[0] % self.step:
             used[:] = True
-        places = [torch.arange(n) for n in grid]
+        places = [torch.arange(n, device="cpu") for n in grid]
         if self.edges == "zero" or grid[0] % self.step == 0:
             places[0] = self.sampled.reshape(grid[0], -1)[:, 0].nonzero().flatten()
         return [_Gather(places, offsets[used], W[..., used.to(W.device)].flatten(2))]

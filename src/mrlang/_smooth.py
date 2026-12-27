@@ -16,7 +16,7 @@ from collections.abc import Callable
 import torch
 from torch.autograd import forward_ad as fwAD
 
-from . import _native, _stream, _tape
+from . import _loops, _native, _stream, _tape
 from ._autograd import Once, apart, images_only, learning, plain, recorded
 from ._real import Pairs, Smooth, is_real
 from ._runtime import solver_library
@@ -297,7 +297,7 @@ def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
             return _inverse_in_python(system, w, iters, tol)
         apart = _stream.apart(w, 4, w.device, [1])
         try:
-            u = _native.cg(system, w, 0.0, None, iters, tol, 1, apart=apart)
+            u = _loops.cg(system, w, 0.0, None, iters, tol, 1, apart=apart)
         except _Upwards as end:
             u = system.solution
             end.__traceback__ = None  # it holds the arrays, and they hold it

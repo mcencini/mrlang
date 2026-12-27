@@ -323,6 +323,21 @@ def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
     return _padded(value), _padded(slope)
 
 
+def operators_with_rates(tissue, lengths, letters: str, bound: bool, ways=()):
+    """The operators for a sweep back (``mri.epg`` with ``back``): as ``operators``
+    returns them, with a last row for the rates they are the exponentials of, and
+    their derivatives along each of ``ways``."""
+    made = _compiled(tissue, lengths, letters, bound, list(ways), rates=True)
+    if made is not None:
+        return made
+    pairs = [
+        operators_and_rates(tissue, lengths, letters, bound, w) for w in ways or [None]
+    ]
+    own = pairs[0][0]
+    slopes = [torch.zeros_like(own) if d is None else d for _, d in pairs]
+    return torch.cat([own, *slopes[: len(ways)]], 1)
+
+
 def back_to_tissue(tissue, lengths, letters: str, bound: bool, grad, along=None):
     """The gradient by the tissue from ``grad``, that by the operators,
     ``(parts, 2 + lengths, entries, voxels)``.  With two parts the second is the

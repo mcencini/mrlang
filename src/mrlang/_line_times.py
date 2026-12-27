@@ -31,6 +31,7 @@ import math
 import torch
 
 from . import _runtime
+from ._coils import CoilKernels, KernelMaps, coils_of, maps_of
 from ._linop import (
     FFT,
     Coils,
@@ -107,8 +108,8 @@ def _period(times: torch.Tensor, lines: torch.Tensor) -> int | None:
     return None
 
 
-#: Half of the lines in a run of ``Echoes``, and the runs that a block of a card holds.
-HALF, RUNS = 4, 48
+#: Half of the lines in a run of ``Echoes`` on a card.
+HALF = 4
 #: The lines of a shot that a processor's kernel has a grid for (common/echoes.h).
 LONGEST = 890
 #: How a processor applies ``A^H A``, by name, for comparisons: "train" (``_Train``) or
@@ -156,7 +157,7 @@ def _train(times, lines, kz, size, around: int, ny: int, whole: bool = False):
             middle = (times[i::shots][:long] - time * along).mean() + odd / 2 * time
             ky, z = 2 * (float(lines[i]) - ny // 2) + odd * line, 2 * begin
             runs.append((float(middle), ky, z + odd * part))
-    if len(runs) > RUNS or (whole and long > LONGEST):
+    if whole and long > LONGEST:
         return None
     steps = torch.tensor([time / 2, line, part])
     return torch.tensor(runs), torch.stack(weights).float(), steps, slots, taken
@@ -177,16 +178,24 @@ class Lines:
     """What every direction needs: the maps ``(coils, z, y, x)``, the field ``(z, y,
     x)``, the lines that were sampled and their times, and ``weights`` ``(z, lines)``:
     a mask over the partitions, or, for slices excited together (``added``), what
-    each is multiplied by in their sum."""
+    each is multiplied by in their sum.
+
+    Several ``sets`` of maps are more partitions: those of a second set fall on the same
+    ones of the first, as folded ones do, so nothing below knows of them but where the
+    samples of a partition are.  The maps may be ``KernelMaps``, which the planner of
+    slabs makes some coils at a time.  Both only for a train (``in_one``)."""
 
     def __init__(
-        self, maps, field, times, lines, weights, added: bool, live=None
+        self, maps, field, times, lines, weights, added: bool, live=None, sets=1
     ) -> None:
         self.maps, self.field, self.times = maps, field, times
         self.live = live  # the maps as they were given, where they are learned
+        self.sets = sets
         self.lines, self.weights, self.added = lines, weights, added
         self.coils, self.nz, self.ny, self.nx = maps.shape
         self.device = maps.device
+        #: Partitions of the samples.
+        self.parts = 1 if added else self.nz // sets
         self.folded = None if added else self._regular()
         self.period = _period(times, lines)
         self.blocks = _blocks(times, lines) if self.device.type == "cpu" else None
@@ -283,12 +292,25 @@ class Lines:
             made.turn = (turn / size).to(torch.complex64)[None, :, None].to(self.device)
         else:
             made.partitions = kz.round().long() + self.nz // 2
+            if self.sets > 1:
+                # The middle of the partitions of all sets is not that of one.
+                parts, z = self.parts, made._at()[0]
+                off = parts // 2 - self.nz // 2
+                turns = (z - parts // 2) * off / parts
+                turn = torch.polar(torch.ones_like(turns), 2 * math.pi * turns)
+                made.turn = turn[..., None].to(torch.complex64)
         ways = made.normal, made.there, made.back
         if _runtime.jit_enabled() or all(
             _runtime.has_kernel(A, self.device)[0] for A in ways
         ):
             return made
         return None
+
+    def known(self) -> bool:
+        """Whether ``A^H A`` is one kernel, or some of ``_Tables``."""
+        return self.in_one() is not None or (
+            self.blocks is not None and self.compiled()
+        )
 
     def compiled(self) -> bool:
         """Whether the kernels of ``_Tables`` are installed, or may be made here."""
@@ -421,14 +443,26 @@ class Echoes(LinearOperator):
             f"{', '.join(types)} as {self.type}"
         )
 
+    def _split(self, present: bool):
+        if not present:
+            return None
+
+        def build(n, take):
+            field, *given = self.given
+            return Echoes(field, *given, self.folds, n, self.whole)
+
+        return True, build
+
 
 def echoes_normal(
     maps, field, runs, weights, steps, folds: int, whole: bool = False
 ) -> LinearOperator:
     """``A^H A`` by ``Echoes``: one launch on a card (LowerEchoes.cpp), and one pass
     over the image on a processor, with ``whole`` shots (LowerTrains.cpp)."""
-    E = Echoes(field, runs, weights, steps, folds, len(maps), whole)
-    C = Coils(maps, field.shape)
+    E = Echoes(field, runs, weights, steps, folds, maps.shape[0], whole)
+    C = coils_of(maps, field.shape)
+    if isinstance(maps, KernelMaps):  # the same kernels for a slice as for a volume
+        C._shared = C._ones = ()
     return C.H @ E.H @ E @ C
 
 
@@ -446,11 +480,11 @@ class _Train:
         self.normal = echoes_normal(own.maps, own.field, *given, folds, self.whole)
         back, turned, E, C = self.normal._factors()
         self.there, self.back = E @ C, back @ turned
-        for A in (self.normal, self.there, self.back):
-            A._whole = (
-                True  # a kernel walks the coils itself, with none of their volumes
-            )
-        self.lines, self.ny = own.lines, own.ny
+        if not isinstance(own.maps, KernelMaps):  # those are made a slab at a time
+            for A in (self.normal, self.there, self.back):
+                # A kernel walks the coils itself, with none of their volumes.
+                A._whole = True
+        self.lines, self.ny, self.sets = own.lines, own.ny, own.sets
         shape = self.count, len(slots), own.nx
         self.F = FFT(shape, axes=(2,))
         if self.count > 1:
@@ -464,19 +498,26 @@ class _Train:
             self.phase = phase[:, None, None].to(own.device)
             self.k = k.long().to(own.device) % self.count
 
+    def on(self, maps: torch.Tensor, field: torch.Tensor) -> LinearOperator:
+        """``A^H A`` with the maps and the field of a few places."""
+        N = echoes_normal(maps, field, *self.given, self.folds, self.whole)
+        N._whole = True
+        return N
+
     def _at(self) -> tuple:
         """Partition and line, in the samples of a coil, of what the transform gives."""
         if self.partitions is None:
             return slice(None), self.lines
         k = self.k[:, None] if self.count > 1 else 0
         z = (self.partitions[None] + self.folds * k) % (self.folds * self.count)
-        return z, self.lines
+        return z // self.sets, self.lines
 
-    def to_samples(self, x: torch.Tensor, got: torch.Tensor) -> None:
-        """The samples of an image, into those of all lines."""
+    def to_samples(self, x: torch.Tensor, got: torch.Tensor, place=None) -> None:
+        """The samples of an image, into those of all lines; ``place``: of the acquired
+        lines alone, as ``rows`` has them."""
         from ._apply import _run
 
-        at = self._at()
+        at = self._at() if place is None else place
         for coil, into in zip(_run(self.there, x.contiguous()), got, strict=True):
             some = coil.flatten(1, 2)[:, self.slots]
             some = self.F(some)
@@ -486,7 +527,7 @@ class _Train:
 
     def rows(self) -> tuple[torch.Tensor, torch.Tensor]:
         """The acquired lines of a coil among those of its grid, in order, and where in
-        that list what the transform gives has its own: for ``to_image(place=)``."""
+        that list what the transform gives has its own: ``place`` of the other two."""
         z, line = self._at()
         rows = line if self.partitions is None else z * self.ny + line
         rows, place = rows.view(self.count, -1).flatten().sort()
@@ -728,9 +769,8 @@ class LineTimes(LinearOperator):
 
     def _apply_native(self, x: torch.Tensor, out=None, maps_of=None) -> torch.Tensor:
         own = self.own
-        parts = 1 if own.added else own.nz
         image = -1, own.nz, own.ny, own.nx
-        samples = own.coils, -1, parts, own.ny, own.nx
+        samples = own.coils, -1, own.parts, own.ny, own.nx
         got = torch.zeros(self.oshape, dtype=x.dtype, device=own.device)
         given = x.to(own.device).view(samples if self.adjoint else image)
         into = got.view(image if self.adjoint else samples)
@@ -742,16 +782,18 @@ class LineTimes(LinearOperator):
     def from_lines(self) -> tuple[LinearOperator, torch.Tensor] | None:
         """The adjoint from the acquired lines alone, ``(coils, lines, x)``, and their
         rows on the grid (``_lattice.from_lines``); None where the grid is needed."""
-        own = self.own
-        single = self.oshape == (own.nz, own.ny, own.nx)[-len(self.oshape) :]
-        train = own.in_one() if self.adjoint and single and own.live is None else None
-        if train is None:
+        found = self.on_lines() if self.adjoint else None
+        if found is None or len(found.ishape) > 3:
             return None
-        rows, place = train.rows()
-        parts = 1 if own.added else own.nz
+        own, rows = self.own, found.rows
         coils = torch.arange(own.coils, device=rows.device)[:, None]
-        listed = (rows + coils * parts * own.ny).flatten().cpu()
-        return _FromLines(self, train, place), listed
+        return found, (rows + coils * own.parts * own.ny).flatten().cpu()
+
+    def on_lines(self) -> _OnLines | None:
+        """The same with the acquired lines alone for the grid, ``(coils, lines, x)``,
+        a series with its frames in front; None where that takes the grid as well."""
+        train = self.own.in_one() if self.own.live is None else None
+        return None if train is None else _OnLines(self, train)
 
     def _frame(self, x: torch.Tensor, got: torch.Tensor, maps_of) -> None:
         """One image of a series, to ``got``, which holds zeros."""
@@ -804,23 +846,41 @@ class LineTimes(LinearOperator):
         return f"LineTimes{'.H' if self.adjoint else ''}"
 
 
-class _FromLines(LinearOperator):
-    """``A^H`` of an echo train on the acquired lines alone, ``(coils, lines, x)``."""
+class _OnLines(LinearOperator):
+    """An echo train to its acquired lines alone, ``(coils, lines, x)`` for every frame,
+    which are the ``rows`` of the grid, and ``A^H`` from them."""
 
     _native = True
 
-    def __init__(self, back: LineTimes, train: _Train, place: torch.Tensor) -> None:
-        self.train, self.place, self.image = train, place, back.own.field.shape
-        self.ishape = back.own.coils, place.numel(), back.own.nx
-        self.oshape = back.oshape
+    def __init__(self, A: LineTimes, train: _Train) -> None:
+        self.train, (self.rows, self.place) = train, train.rows()
+        self.image = tuple(A.own.field.shape)
+        self.ishape, self.oshape = A.ishape, A.oshape
+        frames = math.prod(A.oshape if A.adjoint else A.ishape) // math.prod(self.image)
+        lines = A.own.coils, self.place.numel(), A.own.nx
+        lines = (frames, *lines) if frames > 1 else lines
+        if A.adjoint:
+            self.ishape = lines
+        else:
+            self.oshape = lines
+        self.adjoint = A.adjoint
+
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
 
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         got = x.new_empty(self.oshape) if out is None else out
-        self.train.to_image(x, got.view(self.image), self.place)
+        run = self.train.to_image if self.adjoint else self.train.to_samples
+        lines = -1, *(self.ishape if self.adjoint else self.oshape)[-3:]
+        came, goes = (-1, *self.image), lines
+        if self.adjoint:
+            came, goes = goes, came
+        for some, y in zip(x.view(came), got.view(goes), strict=True):
+            run(some, y, self.place)
         return got
 
     def _name(self) -> str:
-        return "LineTimes.H of the acquired lines"
+        return f"LineTimes{'.H' if self.adjoint else ''} of the acquired lines"
 
 
 class LineTimesNormal(LinearOperator):
@@ -832,7 +892,8 @@ class LineTimesNormal(LinearOperator):
         self.own, self.ishape, self.oshape = own, tuple(ishape), tuple(ishape)
         if own.live is not None:
             self._live = own.live
-        one = self.ishape == tuple(own.maps.shape[1:])
+        one = math.prod(self.ishape) == math.prod(own.maps.shape[1:])
+        one = one and not isinstance(own.maps, KernelMaps)
         if one and (own.in_one() is None or own.device.type == "cpu"):
             self._apart = Apart(own, self.ishape)
 
@@ -937,19 +998,16 @@ class _Few(LinearOperator):
 
 
 class _FewTrain(LinearOperator):
-    """``A^H A`` on the places of ``maps`` ``(coils, z, y, places)`` and ``field``, by
-    the kernel of ``_Train``: the solver has the places in front."""
+    """``A^H A`` on a few places along the readout by a kernel that has these last, for
+    a solver that has them in front."""
 
     _native = True
 
-    def __init__(self, train: _Train, maps: torch.Tensor, field: torch.Tensor) -> None:
-        nz, ny, places = field.shape
-        self.normal = echoes_normal(maps, field, *train.given, train.folds, train.whole)
-        self.normal._whole = True
-        self.ishape = self.oshape = (places, nz, ny)
-        self.x, self.y = (
-            torch.empty(self.normal.ishape, dtype=maps.dtype) for _ in "xy"
-        )
+    def __init__(self, normal: LinearOperator, places: int, image) -> None:
+        normal._whole = True
+        self.normal, self.image = normal, (*image, places)
+        self.ishape = self.oshape = (places, *image)
+        self.x, self.y = (torch.empty(self.image, dtype=torch.complex64) for _ in "xy")
 
     def _reversed(self) -> LinearOperator:
         return self
@@ -957,8 +1015,10 @@ class _FewTrain(LinearOperator):
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
         from ._apply import _run
 
-        self.x.copy_(x.permute(1, 2, 0))
-        got = _run(self.normal, self.x, self.y).permute(2, 0, 1)
+        shape = self.normal.ishape
+        self.x.copy_(x.movedim(0, -1))
+        got = _run(self.normal, self.x.view(shape), self.y.view(shape))
+        got = got.view(self.image).movedim(-1, 0)
         return got.contiguous() if out is None else out.copy_(got)
 
     def _name(self) -> str:
@@ -967,22 +1027,27 @@ class _FewTrain(LinearOperator):
 
 class Apart:
     """The normal operator as ``_layout.Flat`` has one, for ``_places``: a solve does
-    its iterations for a few places along the readout, and then for the next."""
+    its iterations for a few places along the readout, and then for the next.
+    ``series``: of frames that are sums of images."""
 
-    lead, count, kernels = 0, 1, None
+    count, kernels = 1, None
     corner = 0  # not one of the planes that ``_layout.plan`` turns
     pairs = True  # no maps for C++ to copy: ``fill`` brings a part (``_native.py``)
-    order = (2, 0, 1)
-    #: As the whole volume makes the matrices anew every time.
-    always = True
 
-    def __init__(self, own: Lines, shape) -> None:
+    def __init__(self, own: Lines, shape, series: OfBasis | None = None) -> None:
         self.own, self.shape, self.coils = own, tuple(shape), own.coils
-        self.image = (own.nx, own.nz, own.ny)
-        self.train = own.in_one()
+        rank = len(self.shape)
+        self.lead, self.order = rank - 3, (rank - 1, *range(rank - 1))
+        self.image = (own.nx, *self.shape[:-1])
+        self.train, self.series = own.in_one(), series
         self.between, self.at_once = own.times, own.at_once
         if self.train is not None:
             self.at_once = min(own.nx, PLACES * _shared(self.train.count))
+
+    def said(self, phased: bool = False) -> tuple:
+        """`Product` of runtime/common/arrange.h: always a few places at a time, as the
+        whole volume makes the matrices anew every time."""
+        return self.order, self.image, self.coils, 1, 0, self.at_once, False, phased
 
     def room(self, places: int, device) -> tuple:
         own = self.own
@@ -995,110 +1060,363 @@ class Apart:
 
     def fill(self, room: tuple, first: int, phase=None) -> None:
         maps, G = room
+        own = self.own
+        if phase is not None:  # one for all images and sets
+            places = len(maps) if self.train is None else maps.shape[-1]
+            phase = phase.reshape(-1, own.ny, own.nx).narrow(-1, first, places)
+            phase = phase.repeat(own.nz // len(phase), 1, 1)
         if self.train is not None:
             places = maps.shape[-1]
-            G.copy_(self.own.field.narrow(-1, first, places))
-            maps.copy_(self.own.maps.narrow(-1, first, places))
+            G.copy_(own.field.narrow(-1, first, places))
+            maps.copy_(own.maps.narrow(-1, first, places))
             if phase is not None:
-                maps.mul_(phase.reshape(self.shape).narrow(-1, first, places))
+                maps.mul_(phase)
             return
-        self.own.bring(first, maps)
-        self.own.matrices(first, len(maps), G)
+        own.bring(first, maps)
+        own.matrices(first, len(maps), G)
         if phase is not None:
-            some = phase.reshape(self.shape).narrow(-1, first, len(maps))
-            maps.mul_(some.permute(2, 0, 1)[:, :, None].to(maps.device))
+            maps.mul_(phase.permute(2, 0, 1)[:, :, None].to(maps.device))
 
     def around(self, room: tuple, _) -> LinearOperator:
-        if self.train is not None:
-            return _FewTrain(self.train, *room)
-        return _Few(self.own, *room)
+        if self.train is None:
+            return _Few(self.own, *room)
+        maps, field = room
+        if self.series is None:
+            normal = self.train.on(maps, field)
+        else:
+            normal = self.series.on(maps, field)
+        return _FewTrain(normal, field.shape[-1], self.shape[:-1])
+
+
+def _slices_apart(factors, oshape) -> list:
+    """``factors`` of an encoding of sets of maps ``(sets, y, x)`` that adds the coil
+    images up before the transform, so written that it adds the samples, all sets with
+    the same weight: each has a phase of its own once there is a field map."""
+    *masks, F, M = factors
+    shape = M.ishape
+    plain = M.weights.dim() == 4 and M.axis == 0 and not M.packed
+    if not plain or len(shape) != 3 or type(F) is not FFT or not F.centered:
+        return factors
+    if getattr(M, "_live", None) is not None or F._forward is not None:
+        return factors
+    if tuple(M.weights.shape[1:]) != shape or tuple(F.axes) != (1, 2):
+        return factors
+    if not all(isinstance(f, Multiply) and f.ishape == oshape for f in masks):
+        return factors
+    C = Coils(M.weights, shape)
+    ones = torch.ones((), dtype=torch.complex64, device=M.weights.device)
+    row = Mix(ones.expand(1, *shape), C.oshape, axis=1)
+    apart = []
+    for f in masks:
+        w = as_given(f)
+        apart.append(Multiply(w.unsqueeze(1) if w.dim() == 3 else w, row.oshape))
+    return [*apart, row, FFT(C.oshape, axes=(2, 3)), C]
+
+
+def _own_phases(w: torch.Tensor) -> torch.Tensor | None:
+    """The phase that each slice has on every line, such as that of its band in the
+    pulse, where the phases of ``w`` ``(slices, lines)`` go on evenly from slice to
+    slice but for it; None where there is none."""
+    if len(w) < 3 or bool((w == 0).any()):
+        return None  # two slices always go on evenly
+    v = w.cpu().to(torch.complex128)
+    steps = v[1:] * v[:-1].conj()
+    steps = steps / steps.abs() * (steps[0] / steps[0].abs()).conj()
+    more = steps.mean(1, keepdim=True)
+    if float((steps - more).abs().max()) > 1e-5:
+        return None
+    own = torch.nn.functional.pad(more.angle().flatten().cumsum(0), (1, 0))
+    if float(own.abs().max()) < 1e-5:
+        return None
+    return torch.polar(torch.ones_like(own), own).to(w.device, torch.complex64)
+
+
+class OfBasis(LinearOperator):
+    """A series whose frames are sums of a few images: ``E[t] (basis x)[t]`` for the
+    encoding of a frame ``E[t]``, a ``LineTimes`` of one image.  One frame's image is
+    there at a time.
+
+    ``trains``: ``(E, frames, spread, mix)``, the encoding, the frames that have it, and
+    ``basis[frames] = spread @ mix`` with orthonormal columns in ``spread``: of
+    40 frames with the same lines and 5 images only 5 are encoded, and ``spread``
+    cancels in ``A^H A``.  It is None where there are no more frames than images."""
+
+    _native = True
+    toeplitz = True
+    adjoint = normal = False
+
+    def __init__(self, trains: list, ishape, oshape, sets: int) -> None:
+        self.trains, self.sets = trains, sets
+        self.ishape, self.oshape = tuple(ishape), tuple(oshape)
+        images = len(trains[0][3][0])
+        volume = trains[0][0].ishape
+        lead = (sets, images) if sets > 1 else (images,)
+        #: The images as a frame is made of them, by one kernel each.
+        self.images = (*lead, volume[0] // sets, *volume[1:])
+        self.mixes = [
+            [Mix(row[None], self.images, axis=len(lead) - 1) for row in mix]
+            for *_, mix in trains
+        ]
+
+    def _reversed(self) -> LinearOperator:
+        return self if self.normal else self._turned()
+
+    def _normal(self) -> LinearOperator:
+        if self.adjoint or self.normal:
+            return self._squared()
+        trains = [(E.N, *of) for E, *of in self.trains]
+        N = OfBasis(trains, self.ishape, self.ishape, self.sets)
+        N.normal = True
+        own = self.trains[0][0].own
+        if own.device.type == "cpu" and not isinstance(own.maps, KernelMaps):
+            N._apart = Apart(own, self.ishape, self)
+        return N
+
+    def on(self, maps: torch.Tensor, field: torch.Tensor) -> LinearOperator:
+        """``A^H A`` with the maps and the field of a few places."""
+        few = [(E.own.in_one().on(maps, field), *of) for E, *of in self.trains]
+        shape = *self.ishape[:-1], field.shape[-1]
+        N = OfBasis(few, shape, shape, self.sets)
+        N.normal = True
+        return N
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        from ._apply import _run
+
+        device = self.mixes[0][0].weights.device
+        y = torch.zeros(self.oshape, dtype=x.dtype, device=device)
+        x = x.to(device).contiguous()
+        for train, mixes in zip(self.trains, self.mixes, strict=True):
+            E, frames, spread, _ = train
+            for j, M in enumerate(mixes):
+                if self.adjoint:
+                    frame = _run(E.H, self._gathered(x, frames, spread, j))
+                else:
+                    frame = _run(M, x.view(self.images)).view(E.ishape)
+                    frame = _run(E, frame)
+                if self.adjoint or self.normal:
+                    _add(M.H, frame.view(M.oshape), y.view(self.images))
+                elif spread is None:
+                    y[:, frames[j]] = frame.view(y[:, 0].shape)
+                else:
+                    for t, by in zip(frames, spread[:, j], strict=True):
+                        y[:, t].addcmul_(frame.view(y[:, 0].shape), by)
+        return y.to(x.device) if out is None else out.copy_(y)
+
+    def _gathered(self, x: torch.Tensor, frames, spread, j: int) -> torch.Tensor:
+        """The samples that ``E^H`` takes for the row ``j`` of ``mix``."""
+        E = self.trains[0][0]
+        if spread is None:
+            return x[:, frames[j]].reshape(E.oshape)
+        y = torch.zeros_like(x[:, 0], memory_format=torch.contiguous_format)
+        for t, by in zip(frames, spread[:, j].conj(), strict=True):
+            y.addcmul_(x[:, t], by)
+        return y.view(E.oshape)
+
+    @property
+    def _label(self) -> str:
+        return f"{len(self.trains)} echo trains, the frames made one at a time"
+
+    def _name(self) -> str:
+        name = "LineTimes @ basis"
+        return f"({name}).N" if self.normal else name + ".H" * self.adjoint
+
+
+def _add(op: LinearOperator, x: torch.Tensor, onto: torch.Tensor) -> None:
+    from ._apply import _run
+
+    got = _run(op, x, out=onto, add=True)
+    if got is not onto and got.data_ptr() != onto.data_ptr():
+        onto.add_(got)
+
+
+def _alike_frames(*of) -> list[list[int]]:
+    """The frames for which the entries of all the tensors ``of`` are the same."""
+    if len(of[0]) == 1:
+        return [[0]]
+    found = {}
+    for t, each in enumerate(zip(*(v.flatten(1).tolist() for v in of), strict=True)):
+        found.setdefault(tuple(map(tuple, each)), []).append(t)
+    return list(found.values())
 
 
 def with_line_times(encoding, field, times) -> LinearOperator | None:
     """``encoding`` of an image with the phase ``exp(2 pi i f t)``, for ``times`` that
-    depend on the phase-encode line alone; None where it is not a Cartesian encoding of
-    whole lines."""
+    depend on the phase-encode line, and the frame, alone; None where it is not a
+    Cartesian encoding of whole lines.
+
+    One image, or several slices excited together, or a series: its frames share the
+    maps, and those with other lines, times or a field of their own have an encoding
+    each (``Block``).  Frames may be sums of a few images (``OfBasis``), and an image
+    may have several sets of maps."""
     factors = list(encoding._factors())
     if len(factors) > 1 and getattr(factors[0], "_view", False):
         factors = factors[1:]
-    if type(factors[-1]) is not Coils or not 2 <= len(factors) <= 4:
+    if not 2 <= len(factors) <= 4:
         return None
+    if type(factors[-1]) is Mix:
+        factors = _slices_apart(factors, encoding.oshape)
     *before, F, C = factors
-    if type(F) is not FFT or not F.centered or F._forward is not None or C.pairs:
+    if type(F) is not FFT or not F.centered or F._forward is not None:
         return None
     if any(getattr(f, "_live", None) is not None for f in before):
         return None
-    row = [f for f in before if isinstance(f, Mix)]
-    masks = [f for f in before if not isinstance(f, Mix)]
-    # A series of images has its frames in front, and all of them share the rest.
-    ahead = 0 if row else len(C.ishape) - len(F.axes)
-    frames, shape = C.ishape[:ahead], C.ishape[ahead:]
-    if len(frames) > 1 or (frames and getattr(C, "_live", None) is not None):
+    if tuple(F.axes) != tuple(range(len(F.ishape) - len(F.axes), len(F.ishape))):
         return None
-    maps, rank = C.weights, len(shape)
-    if frames and maps.shape[1:2] == (1,):
-        maps = maps[:, 0]
-    if rank not in (2, 3) or maps.shape != (C.oshape[0], *shape):
+    if type(C) not in (Coils, CoilKernels, Mix) or getattr(C, "pairs", False):
+        return None
+    if len(F.axes) not in (2, 3):
+        return None
+    rank, live = len(F.axes), getattr(C, "_live", None)
+    shape, ahead = F.ishape[-rank:], len(F.ishape) - rank - 1
+    if ahead not in (0, 1):
+        return None
+    mixes = [f for f in before if isinstance(f, Mix)]
+    masks = [f for f in before if not isinstance(f, Mix)]
+    if len(mixes) > 1 or not all(isinstance(f, Multiply) for f in masks):
+        return None
+    if mixes and (mixes[0].packed or mixes[0].places is not None or mixes[0].axis != 1):
+        return None
+
+    # The maps, (coils, z of all sets, y, x).
+    sets, maps = 1, None if type(C) is CoilKernels else C.weights
+    if type(C) is CoilKernels:
+        if live is not None:
+            return None
+        maps = maps_of(C)
+        if len(maps.shape) != 1 + rank:
+            return None
+        maps.shape = torch.Size((maps.shape[0], *(1,) * (3 - rank), *shape))
+    elif type(C) is Mix:
+        sets = maps.shape[1]
+        if live is not None or C.packed or C.places is not None or C.axis != 0:
+            return None
+        if maps.shape != (C.oshape[0], sets, *shape):
+            return None
+        maps = maps.reshape(len(maps), -1, *shape[-2:])
+    elif ahead and maps.dim() == 2 + rank and maps.shape[1] == 1:
+        maps = maps[:, 0]  # shared by the frames
+    if type(C) is Coils and tuple(maps.shape[1:]) != tuple(shape):
+        if rank != 2 or tuple(maps.shape[1:]) != tuple(F.ishape[1:]):
+            return None
+        rank, ahead, shape = 3, 0, F.ishape[1:]  # slices, each with its own maps
+    # Slices that add up, or a basis whose images do.
+    row = [f for f in mixes if ahead == 0]
+    basis = mixes[0].weights if mixes and not row else None
+    if (rank == 3 and len(F.axes) == 2) != bool(row):
+        return None
+    if basis is not None and (basis.dim() != 2 or live is not None):
         return None
     nz, (ny, nx) = shape[0] if rank == 3 else 1, shape[-2:]
-    if len(row) > 1 or not all(isinstance(f, Multiply) for f in masks):
-        return None
-    if tuple(F.axes) != tuple(range(2 if row else 1 + ahead, 1 + ahead + rank)):
-        return None
+    parts = 1 if row else nz
+    count = encoding.oshape[1] if ahead else 1  # of the frames
+
+    # Of every frame, times and lines.
     times = torch.broadcast_to(torch.as_tensor(times), encoding.oshape[1:])
-    if frames:
-        if bool((times != times[:1]).any()):
-            return None
-        times = times[0]
     if bool((times != times[..., :1]).any()):
         return None
-    times = times[..., 0]
-    if times.dim() == 2:
-        if bool((times != times[:1]).any()):
-            return None
-        times = times[0]
-    weights = torch.ones(1 if row else nz, ny, device=maps.device)
+    times = times[..., 0].reshape(count, parts, ny)
+    if bool((times != times[:, :1]).any()):
+        return None
+    times = times[:, 0].to(maps.device, torch.float32)
+    weights = torch.ones(count, nz, ny, device=maps.device)
     for f in masks:
         w = as_given(f)
         if f.ishape != f.oshape or w.is_complex() or f.pairs:
+            return None
+        if basis is not None and f.oshape != encoding.oshape:
             return None
         w = torch.broadcast_to(
             _once(w), (*f.oshape[:-1], w.shape[-1] if w.stride(-1) else 1)
         )
         if bool((w != w[:1]).any()) or bool((w != w[..., :1]).any()):
             return None
-        w = w[0]
-        if frames:
-            if bool((w != w[:1]).any()):
-                return None
-            w = w[0]
-        weights = weights * w[..., 0].reshape(weights.shape).to(weights)
+        weights = weights * w[0, ..., 0].reshape(count, parts, ny).to(weights)
     if row:
         w = row[0].weights
-        if row[0].packed or row[0].places is not None or w.shape[0] != 1:
+        if w.shape[0] != 1:
             return None
         w = w.expand(*w.shape[:2], *(ny, nx)[4 - w.dim() :]) if w.dim() < 4 else w
         if w.dim() != 4 or bool((w != w[..., :1]).any()):
             return None
         weights = weights * w[0, ..., 0]
-    lines = (weights != 0).any(0).nonzero().flatten()
-    if not len(lines):
+        lines = (weights[0] != 0).any(0)
+        own = _own_phases(weights[0][:, lines]) if live is None else None
+        if own is not None:
+            weights, maps = weights * own.conj()[:, None], maps * own[:, None, None]
+
+    # The field of every frame, (frames, z of all sets, y, x).
+    field = torch.broadcast_to(torch.as_tensor(field), encoding.ishape)
+    lead = len(field.shape) - len(shape)
+    if ahead:
+        field = field.movedim(lead - 1, 0)
+        if basis is not None and bool((field != field[:1]).any()):
+            return None  # a field for every image that the frames are made of
+        field = field[:1] if basis is not None else field
+    else:
+        field = field[None]
+    one = bool((field == field[:1]).all())
+    field = field[:1] if one else field
+    field = field.to(maps.device, torch.float32).reshape(-1, sets * nz, ny, nx)
+
+    if type(C) is not CoilKernels:
+        maps = maps.reshape(-1, sets * nz, ny, nx)
+
+    def of(t: int) -> Lines | None:
+        """What a frame's encoding needs."""
+        w = weights[t]
+        lines = (w != 0).any(0).nonzero().flatten()
+        if not len(lines):
+            return None
+        if sets > 1:
+            of_all = w.new_zeros(sets * nz, ny)
+            first = sets * nz // 2 - sets * (nz // 2)
+            of_all[first::sets] = w * sets**0.5
+            w = of_all
+        own = Lines(
+            *(maps, field[0 if one else t], times[t, lines], lines, w[:, lines]),
+            *(bool(row), live, sets),
+        )
+        plain = sets == 1 and type(C) is not CoilKernels and basis is None
+        return own if plain or own.in_one() is not None else None
+
+    alike = _alike_frames(times * (weights != 0).any(1), weights)
+    if not one:
+        alike = [[t] for t in range(count)]
+    if live is not None and len(alike) > 1:
         return None
-    field = torch.broadcast_to(torch.as_tensor(field), (*frames, *shape))
-    if frames:
-        if bool((field != field[:1]).any()):
-            return None  # another field for every frame
-        field = field[0]
-    own = Lines(
-        maps.reshape(-1, nz, ny, nx),
-        field.to(maps.device, torch.float32).reshape(nz, ny, nx),
-        times.to(maps.device, torch.float32)[lines],
-        lines,
-        weights[:, lines],
-        bool(row),
-        getattr(C, "_live", None),
-    )
-    return LineTimes(own, C.ishape, encoding.oshape)
+    if len(alike) == 1 and basis is None:
+        own = of(0)
+        if own is None:
+            return None
+        return LineTimes(own, encoding.ishape, encoding.oshape)
+    found = [of(some[0]) for some in alike]
+    if any(own is None for own in found):
+        return None
+    if len(alike) > 1 and not all(own.known() for own in found):
+        return None  # the matrices of every frame written out: segments are quicker
+    coils = encoding.oshape[0]
+    if basis is None:
+        from ._algebra import _Block
+
+        frame = (1, *encoding.ishape[1:]), (coils, 1, *encoding.oshape[2:])
+        each = [None] * count
+        for some, own in zip(alike, found, strict=True):
+            E = LineTimes(own, *frame)
+            for t in some:
+                each[t] = 1.0, E
+        return _Block(each, iaxis=0, oaxis=1)
+    basis = basis.to(maps.device, torch.complex64)
+    terms = []
+    for some, own in zip(alike, found, strict=True):
+        mix, spread = basis[some], None
+        if len(mix) > mix.shape[1]:
+            spread, mix = (
+                v.to(basis) for v in torch.linalg.qr(mix.to("cpu", torch.complex128))
+            )
+        E = LineTimes(own, own.field.shape, (coils, *encoding.oshape[2:]))
+        terms.append((E, some, spread, mix))
+    return OfBasis(terms, encoding.ishape, encoding.oshape, sets)
 
 
 #: Bins of the field map, and of the time where there are more samples than this, that

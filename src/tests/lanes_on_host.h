@@ -24,7 +24,8 @@ struct Meet {
   }
 };
 
-inline Meet meeting;
+// Each library's own: one that is `inline` would be shared by all of a process.
+static Meet meeting;
 
 template <class F> void lanes(unsigned count, F run) {
   meeting.count = meeting.left = count;
@@ -33,6 +34,7 @@ template <class F> void lanes(unsigned count, F run) {
     threads.emplace_back([&, i] { run(i, count); });
   for (auto &t : threads)
     t.join();
+  meeting.count = meeting.left = 1; // the passes of lines.cuh have one thread here
 }
 
 #define MRLANG_SYNC() meeting.wait()

@@ -14,8 +14,8 @@ from ._runtime import repeats_library
 
 #: Flags of a row that change what it does (LowerEPG.cpp); the others say that
 #: a number is not the previous row's.
-_FIXED, _SPOIL = 4, 16
-_ACTS = _FIXED | _SPOIL
+_FIXED, _SPOIL, _INVERT, _ARRAY = 4, 16, 32, 64
+_ACTS = _FIXED | _SPOIL | _INVERT | _ARRAY
 #: Rows in a period and its samples, on a card in registers.
 _LONGEST, _SAMPLES = 128, 4
 #: The tissue it knows, in the order of the kernel, and how many derivatives by
@@ -56,7 +56,8 @@ def _period(tables) -> tuple[int, int, int, int] | None:
     and how many samples it has; None where that is not most of the train."""
     ints, values = tables.pulse_ints, tables.pulse_values
     counts = ints[:, 2] - ints[:, 4]
-    acts = torch.stack([ints[:, 0] & _ACTS, ints[:, 1], ints[:, 5], counts], 1)
+    acts = torch.stack([ints[:, 0] & _ACTS, ints[:, 1], counts], 1)
+    acts = torch.cat([acts, ints[:, 5:]], 1)
     # The times of a row's sample, as numbers of the row: at most one.
     if int(counts.max()) > 1:
         return None
@@ -107,19 +108,24 @@ def _rotations(tables, last: int) -> torch.Tensor:
     return torch.stack(M, -1).float().contiguous()
 
 
-def _made(tables, device, basis):
-    """What the kernel reads of a train, and its period, kept with it; None
-    where it has none."""
+def period_of(tables) -> tuple[int, int, int, int] | None:
+    """``_period`` of a balanced train of one part, kept with it."""
     kept = tables.__dict__.setdefault("_repeats", {})
     if "period" not in kept:
         kept["period"] = None
         balanced = tables.states == 1 and tables.lengths is None
         balanced = balanced and tables.parts == 1 and not any(tables.offsets)
-        if balanced and tables.profile is not None:
-            if not bool(tables.sample_ints[:, 1].any()):
-                kept["period"] = _period(tables)
-    if kept["period"] is None:
+        if balanced and not bool(tables.sample_ints[:, 1].any()):
+            kept["period"] = _period(tables)
+    return kept["period"]
+
+
+def _made(tables, device, basis):
+    """What the kernel reads of a train, and its period, kept with it; None
+    where it has none."""
+    if period_of(tables) is None:
         return None
+    kept = tables.__dict__["_repeats"]
     if device not in kept:
         # Every row has its place, though a period is read once.
         last = tables.pulse_ints.shape[0]
@@ -128,7 +134,7 @@ def _made(tables, device, basis):
     return kept["period"], *kept[device], tables.on(device, basis)
 
 
-def _outputs(fixed: tuple) -> tuple:
+def outputs(fixed: tuple) -> tuple:
     """The tables of a basis in which every sample goes to one output, as when
     the spokes of several pulses make an image: with that output beside the
     sample, in the place of a column for each.  Others as they are, and whether
@@ -164,7 +170,7 @@ def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) ->
     if found is None:
         return False
     (start, period, repeats, sampled), rotations, profile, fixed = found
-    fixed, projected = (fixed, False) if basis is None else _outputs(fixed)
+    fixed, projected = (fixed, False) if basis is None else outputs(fixed)
     voxels, device = signal.shape[-1], signal.device
     if device.type == "cuda" and fixed[4].shape[1] > COEFFICIENTS:
         return False

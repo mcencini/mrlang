@@ -522,7 +522,7 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
         return fn(run, room.data_ptr(), None)
 
     card = types.SimpleNamespace(
-        mrlang_cpu_gauss_newton=call, mrlang_cpu_cg=same.mrlang_cpu_cg
+        mrlang_cpu_gauss_newton=call, mrlang_cpu_layer=same.mrlang_cpu_layer
     )
     E, M, y, x0 = fit(n=12)
     prior = mr.priors.L1(1e-3)

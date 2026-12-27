@@ -41,8 +41,8 @@ def test_bytes_a_voxel_are_those_of_the_passes():
     not card_on_host.COUNTING or not OPT.exists(), reason="needs clang and mrlang-opt"
 )
 @pytest.mark.parametrize("size, twice", [(192, 0), (256, 1 / 8)])
-def test_slices_in_the_cache_read_their_maps_once(size, twice):
-    """Or again in the rows that shared memory has no room for (planes.h)."""
+def test_slices_in_the_cache_read_image_and_maps_once(size, twice):
+    """The maps again in the rows that shared memory has no room for (planes.h)."""
     import limits
     import traffic
 
@@ -52,7 +52,7 @@ def test_slices_in_the_cache_read_their_maps_once(size, twice):
     slow, cached = traffic.moved(
         traffic.kernel_counts(op, (size / n) ** 2, planes=True)
     )
-    assert slow == pytest.approx(8 * coils * (2 + twice) + 8)
+    assert slow == pytest.approx(8 * coils * (1 + twice) + 8 + 8)
     assert cached > 0
 
 
@@ -129,14 +129,14 @@ def test_slow_loads_and_lost_arithmetic_are_faults():
 
 def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
     """Every place of the first axis is an image of its own then, as it lies: no
-    transform along that axis, and no turning of the maps (1.6 ms for 6.1 on an A40)."""
+    transform along that axis, and no turning of the maps."""
     import traffic
     from mrlang import _lattice, _runtime
 
     if _runtime.lines() is None:
         pytest.skip("no line kernels for a card are installed")
     shape = (40, 256, 256)
-    for partitions, axes in ((1, (2, 3)), (40, (1, 2))):
+    for partitions, axes in ((1, (2,)), (40, (1, 2))):
         some = torch.arange(256)[:, None] % 7 % 3 == 0
         some = some.repeat(partitions, 1, 1)
         some[0, 100] = True  # one line that no other partition has
@@ -145,3 +145,30 @@ def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
         with traffic.an_a40() as device:
             made = _lattice.stand_in(op, device)
         assert [f.axes for f in made._factors() if type(f) is mr.FFT] == [axes]
+
+
+@pytest.mark.parametrize("regular", [True, False])
+def test_a_solve_on_a_regular_pattern_keeps_its_short_transforms(regular, monkeypatch):
+    """A few places at a time are for whole ones: 68 ms for 51 on an A40."""
+    import traffic
+    from mrlang import _layout, _places, _runtime
+
+    if _runtime.lines() is None:
+        pytest.skip("no line kernels for a card are installed")
+    some = torch.zeros(32, 128, 1)
+    some[::2, ::4] = 1
+    if not regular:
+        some = (torch.rand(some.shape, generator=torch.Generator()) < 0.3).float()
+    op = mr.Sense(torch.ones(8, 32, 128, 128, dtype=torch.complex64), mask=some).N
+    flat = _layout._flat(op)
+    flat.maps = flat.maps.as_subclass(traffic.OnCard)
+    own, op = _layout._flat, traffic.on_card(op)
+    monkeypatch.setattr(
+        _layout, "_flat", lambda op, *a, **k: own(op, *a, **k) if a or k else flat
+    )
+    b = torch.ones(op.ishape, dtype=torch.complex64).as_subclass(traffic.OnCard)
+    monkeypatch.setattr(_places, "Places", lambda *_: _places)
+    with traffic.an_a40() as device:
+        made = _places.plan(op, [], b, device, 10, 4)
+        assert (made is None) == regular
+        assert _layout.folded(op, device) == regular

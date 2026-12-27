@@ -50,6 +50,10 @@ def parts(unit: pathlib.Path, whole) -> list[tuple]:
     return [(unit, k) for k in (range(int(said[1])) if said else (None,))]
 
 
+#: Passes of our own transform that all units share (runtime/cuda/lines).
+OWN = "fold", "wavelet", "blocks", "grid", "half_made"
+
+
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     """The CUDA C++ of every catalog form the pass takes (with `only`: of
     those whose text has it; with `names`: of those symbols)."""
@@ -57,6 +61,8 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     units = []
     seen = set()
     ops = build_kernels.catalog() + build_kernels.model_catalog()
+    ops += build_kernels.grid_catalog() + build_kernels.made_catalog()
+    ops += build_kernels.line_catalog() + build_kernels.ramp_catalog()
     for text, even in build_kernels.both_parities(ops):
         # The pass decides which forms it takes.  A form with a centred
         # transform is taken in its even spelling (the lengths the kernels
@@ -113,6 +119,8 @@ RUNTIME_CALLS = (
     "mrlang_cpu_fft_strided_f32",
     "mrlang_parallel_for",
     "mrlang_parallel_items",
+    "mrlang_take",
+    "mrlang_give",
 )
 
 
@@ -346,12 +354,16 @@ def main() -> None:
             units = [u for u in units if u.stem in args.symbols.split(",")]
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
+
         # The planes of places along the readout are a processor's (fold.cuh), and
-        # so are maps made a piece at a time (made.cuh).
-        theirs = "fold_planes(", "Made maps"
-        units = [u for u in units if not any(t in u.read_text() for t in theirs)]
+        # so are maps made a piece at a time (made.cuh) but in columns.cuh.
+        def theirs(text):
+            made = "Made maps" in text and '"columns.cuh"' not in text
+            return made or "fold_planes(" in text
+
+        units = [u for u in units if not theirs(u.read_text())]
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
+            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)
@@ -360,7 +372,7 @@ def main() -> None:
             sys.exit("no kernels to compile")
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
-            units += [lines / f"{n}.cu" for n in ("fold", "wavelet", "blocks")]
+            units += [lines / f"{n}.cu" for n in OWN]
         flags = ["-O3", "-std=c++17", "-ccbin", cxx, "-Xcompiler", "-fPIC"]
         flags += ["-I", str(lines)]
         if args.dx:
@@ -416,7 +428,7 @@ def main() -> None:
         os.replace(tmp, dst)
         _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
-        shared = 1 if args.dx else 4  # support, fold, wavelet, blocks
+        shared = 1 + (0 if args.dx else len(OWN))  # and support.cu
         print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
 
 

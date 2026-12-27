@@ -254,7 +254,7 @@ class Halved(torch.autograd.Function):
 @pytest.mark.parametrize("training", [True, False])
 def test_no_image_of_the_last_iteration_stays_beside_a_network(training, monkeypatch):
     """What is left of ADMM's equation has no gradient, and its array is free too."""
-    monkeypatch.setattr(_tape, "LENT", 0)
+    monkeypatch.setattr(_native, "LENT", 0)
     normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
     run = _smooth._descend
 
@@ -1308,7 +1308,7 @@ def test_fista_that_looks_at_its_residual_does_the_same(kind, device):
     want = mr.fista(A.N, b, shifted(kind), **how)
     for check in (1, 5):
         got = mr.fista(A.N, b, shifted(kind), tol=1e-9, check=check, **how)
-        assert rel(got, want) < 1e-6
+        assert rel(got, want) < 4e-6  # 12 steps in single precision
 
 
 def large(shape=(48, 40, 36)):
@@ -1533,6 +1533,6 @@ def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch
     }[kind]
     with torch.no_grad():
         got = solve()
-        monkeypatch.setattr(mr.Denoiser, "_stacks", lambda *_: False)
+        monkeypatch.setattr(mr.Denoiser, "_looks", lambda _, rank: range(rank))
         denoiser._generator.manual_seed(4)
         assert rel(got, solve()) < 3e-4

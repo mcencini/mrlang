@@ -121,6 +121,7 @@ _DERIVED = (
     "_apart",
     "_with_kernels",
     "_wide",
+    "_alone",
 )
 
 
@@ -269,6 +270,14 @@ class LinearOperator:
         names for ``A`` and for ``A^H``, the same for every operator that does
         the same, and whether ``A^H A`` and ``A A^H`` are the identity."""
         return None
+
+    def _takes(self, weights: LinearOperator) -> bool:
+        """Whether ``A^H W A`` has a form without ``A`` for these pointwise weights."""
+        return False
+
+    def _taken(self, weights: LinearOperator) -> LinearOperator:
+        """``A^H W A`` in that form."""
+        raise NotImplementedError
 
     def _turned(self) -> LinearOperator:
         """The adjoint of an operator that has a flag for its direction."""
@@ -642,6 +651,9 @@ class Multiply(_Weighted):
     #: Whether the user asked for the weights as they are, and whether a kernel may
     #: round them (``rounded``).
     _asked = _rounded = False
+    #: Whether an entry along the second axis serves several neighbours of the output
+    #: (``_coils.Served``).
+    _each = False
 
     def rounded(self) -> Multiply:
         """The same operator, whose kernel may round the weights."""
@@ -671,7 +683,9 @@ class Multiply(_Weighted):
         return f"tensor<{''.join(sizes)}{_ELEM[w.dtype]}>"
 
     def _emit(self, e: Emitter) -> str:
-        attr = " {pairs}" if self.pairs else " {rounded}" if self._rounded else ""
+        said = ("pairs", self.pairs), ("rounded", self._rounded), ("each", self._each)
+        said = ", ".join(name for name, true in said if true)
+        attr = f" {{{said}}}" if said else ""
         return e.emit(
             f"mri.multiply {e.weight(self._argument(), self._wtype())}{attr} : {self._wtype()} as {self.type}"  # noqa: E501
         )
@@ -915,12 +929,19 @@ class Pad(LinearOperator):
     """
 
     def __init__(
-        self, ishape: Sequence[int], oshape: Sequence[int], corner: bool = False
+        self,
+        ishape: Sequence[int],
+        oshape: Sequence[int],
+        corner: bool = False,
+        wraps: bool = False,
     ) -> None:
         self.ishape, self.oshape = tuple(ishape), tuple(oshape)
         # corner: the input stays at the start of every axis and the zeros
         # follow it (the zero-fill of a convolution on a longer grid).
         self.corner = bool(corner)
+        # wraps: the middle of the input goes to the start of every axis and what is
+        # before it to the end (``_gridded.Grid``).
+        self.wraps = bool(wraps)
         if len(self.ishape) != len(self.oshape) or any(
             o < i for i, o in zip(self.ishape, self.oshape, strict=False)
         ):
@@ -928,7 +949,7 @@ class Pad(LinearOperator):
 
     def _emit(self, e: Emitter) -> str:
         names = [e.size(n) for n in (*self.ishape, *self.oshape)]
-        attrs = " {corner}" if self.corner else ""
+        attrs = " {corner}" if self.corner else " {wraps}" if self.wraps else ""
         return e.emit(f"mri.pad {', '.join(names)}{attrs} : {self.type}")
 
     def _name(self) -> str:
@@ -1595,6 +1616,18 @@ def _through(left: LinearOperator, right: LinearOperator) -> bool:
     )
 
 
+def _from_sets(left: LinearOperator, right: LinearOperator) -> bool:
+    """Whether they are several sets of maps, the same for all coefficients of a basis,
+    and their adjoint."""
+    return (
+        isinstance(right, Mix)
+        and not right.packed
+        and right.axis == 0
+        and as_given(right).ndim == len(right.ishape) > 2
+        and adjoint_pair(left, right)
+    )
+
+
 def _fans_out(op: LinearOperator) -> bool:
     return isinstance(op, Multiply) and len(op.ishape) < len(op.oshape)
 
@@ -1636,6 +1669,12 @@ def _over_grid(flat: list[LinearOperator]) -> list[LinearOperator]:
         near = (m for m in mixes[max(i - 1, 0) : i + 2] if type(m) is Mix)
         beside = [m for m in near if as_given(m).dim() == 2]
         far = max((len(m.ishape) - m.axis for m in beside), default=0)
+        # A convolution has a function of its own axes, whatever is around it.
+        F, fill = (*flat[i + 1 : i + 3], None, None)[:2]
+        if type(F) is FFT and type(fill) is Pad and fill.corner:
+            far = max(far, len(F.ishape) - min(F.axes))
+            out.append(_wide(f, far))
+            continue
         # Samples in a list have fewer axes than the volume they came from.
         out.append(_wide(f, min(max(reach, far), len(f.oshape))))
     return out
@@ -1686,9 +1725,10 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
     return rewritten(left)
 
 
-def _gram(mask: Multiply, basis: Mix) -> Mix:
+def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     """``B^H |m|^2 B`` as a per-sample matrix, for a mask over (frames,
-    samples) and a basis along the frame axis."""
+    samples) and a basis along the frame axis.  With ``once`` ``B^H m B``, ``m`` real.
+    """
     m, B = as_given(mask), basis.weights
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
         m, B = m.to(torch.float32), B.to(torch.float32)
@@ -1696,7 +1736,9 @@ def _gram(mask: Multiply, basis: Mix) -> Mix:
     whole = basis.oshape[axis + 1 :]
     # (frames, *samples), once along an axis the mask is alike.
     m = _once(m.expand(basis.oshape[axis:]), 1)
-    energy = (m.abs() ** 2).to(B.dtype if B.dtype.is_complex else torch.float32)
+    energy = (m if once else m.abs() ** 2).to(
+        B.dtype if B.dtype.is_complex else torch.float32
+    )
     # Hermitian at every sample, so the upper triangle is the whole of it,
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).

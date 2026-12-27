@@ -15,8 +15,6 @@ struct MrlangTransform {
   float scale;
   void *room;          // `mrlang_sense_room` bytes on the card, for this call
   void *stream;
-  unsigned *touched;   // `mrlang_sense_bits` bytes on the card, or null
-  int known;           // whether an earlier transform of the same samples filled them
 };
 
 // How a transform is made, for measurements (`mrlang_cuda_nufft_tune`).
@@ -27,7 +25,6 @@ enum {
   MRLANG_NUFFT_PER,       // samples of a block of threads
   MRLANG_NUFFT_TIMED,     // 1: wait after each stage and add its time up
   MRLANG_NUFFT_THREADS,   // of a block that spreads; 0: 256
-  MRLANG_NUFFT_LINES,     // 0: cuFFT also where our passes take the grid; 2: never in two trips
   MRLANG_NUFFT_TUNES
 };
 extern int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES];
@@ -55,8 +52,22 @@ bool mrlang_sense_keeps(void *plan);
 
 // Bytes that say which parts of the fine grid the samples touch, so that the others are
 // left out; 0 where that does not pay.
-size_t mrlang_sense_bits(void *plan, const MrlangTransform &how);
+size_t mrlang_sense_bits(void *plan);
 
 size_t mrlang_sense_room(void *plan, const MrlangTransform &how);
 int mrlang_sense_execute(void *plan, const MrlangPlaces &at, const MrlangTransform &how,
                          std::string &error);
+
+// The samples' side alone, for kernels that do the transforms themselves
+// (lines/samples.h), of one image: `row` as in MrlangSamples.
+int mrlang_sense_gather(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *grid, void *samples, int add, void *stream);
+int mrlang_sense_spread(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *samples, void *grid, void *stream);
+// The fine grid, z, y and x, and whether both directions of it are ours; the first `touched`
+// bits where those are asked for.
+int mrlang_sense_volume(void *plan, const MrlangPlaces &at, int64_t size[3], unsigned *touched,
+                        void *stream);
+// The kernel's transform at 0, 1, ... steps from the middle of axis d, x first, into
+// host memory.
+int mrlang_sense_kernel(void *plan, int d, int64_t count, float *out);

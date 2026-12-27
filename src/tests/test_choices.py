@@ -95,6 +95,18 @@ def test_a_volume_on_its_own_grid_takes_three_passes():
     assert len(_counts.lines(zero_filled(coils, 160, 192, 160), 84)) == 5
 
 
+def test_segments_of_a_flat_image_are_counted_on_a_card():
+    """The matrix runs over the segments, which the image does not have."""
+    n = (16, 16)
+
+    def some(*shape):
+        return torch.randn(shape, dtype=torch.complex64)
+
+    E = mr.Sense(some(3, *n), mask=(torch.rand(n[0], 1) < 0.5).float())
+    A = mr.Segmented(E, some(4, n[1]), some(4, *n), form="basis")
+    assert _counts.lines(A.N, 84)
+
+
 def test_a_pattern_folded_whole_counts_the_same_in_a_solver(monkeypatch):
     """There the maps lie with the places in front, in a class of their own, and no
     transform is left to count instead: a card's solve stopped with an error."""
@@ -524,6 +536,44 @@ def test_readouts_turned_in_front_of_their_planes_are_counted():
         assert 0 <= planes.moved - (2 * 8 * points + maps) < 2**20
         # Too few slices for that many processors: the passes.
         assert len(_counts.lines(op, 50000)) == 3
+
+
+@pytest.mark.parametrize(
+    "shape, coils, planes, passes",
+    [  # ms on an A40 (bench/thin.py)
+        ((16, 256, 256), 8, 2.44, 1.34),
+        ((24, 256, 256), 8, 5.38, 1.98),
+        ((40, 256, 256), 32, 24.46, 12.54),
+        ((96, 256, 256), 8, 8.70, 7.39),
+        ((40, 128, 256), 8, 2.77, 1.63),
+        ((64, 256, 256), 8, 4.42, 5.00),
+        ((64, 192, 192), 32, 8.94, 12.15),
+        ((192, 192, 192), 8, 7.4, 10.3),
+    ],
+)
+def test_planes_of_few_slices_go_by_passes(shape, coils, planes, passes):
+    """planes.h, ``pays``, which the kernel asks as well."""
+    C = Coils(_choices._spread((coils, *shape), torch.complex64, "cpu"), shape)
+    F = FFT(C.oshape, axes=(1, 2), centred=False)
+    w = _choices._spread((*shape[:2], 1), torch.float32, "cpu")
+    op = _Compose([C.H, F.H, _layout._Lines(w, C.oshape), F, C])
+    assert (len(_counts.lines(op, 84)) == 2) == (planes < passes)
+
+
+def test_all_coils_of_a_few_places_are_counted():
+    """runtime/cuda/lines/strips.cuh: with a basis the image is read once for all coils
+    and the answer written once, and a map once for all coefficients."""
+    coils, rank, n = 8, 4, (192, 192, 192)
+    shape = (coils, rank, *n)
+    C = Coils(_choices._spread((coils, 1, *n), torch.complex64, "cpu"), shape[1:])
+    F = FFT(shape, axes=(2, 3), centred=False)
+    w = _choices._spread((rank * (rank + 1) // 2, *n[:2], 1), torch.float32, "cpu")
+    op = _Compose([C.H, F.H, _layout._LineMix(w, shape), F, C])
+    apart, together = _counts.lines(op), _counts.lines(op, 84)
+    voxels = rank * math.prod(n)
+    assert [round(p.moved / voxels) for p in apart] == [192, 160, 192]
+    assert [round(p.moved / voxels) for p in together] == [88, 160, 88]
+    assert [p.calls for p in together] == [8, 8, 8]
 
 
 def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):

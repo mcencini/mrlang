@@ -256,19 +256,23 @@ inline std::vector<Pass> plain(const Operator &op) {
 /// coil.  Where all places fall at once and a transform is left, there are three for
 /// every few coils: the image and their maps read and the sums written, the sums
 /// transformed there and back, and the image added to.  So it is for the numbers of
-/// places that a thread does not hold together (`in_three_any`), transform or none.
+/// places that a thread does not hold together (`in_three_any`), transform or none,
+/// and where a convolution along the readout goes over the sums, one pass more.  With
+/// several sets of folds the convolution goes over the acquired lines, which are fewer
+/// yet, between two halves of the one pass (`folded_and_along`).
 inline std::optional<Pass> folded(const Operator &op) {
   const Factor &last = op.factors.back();
-  int64_t folds = 0, places = 0, sums = 0;
+  int64_t folds = 0, places = 0, sums = 0, sets = 0, acquired = 0;
   double work = 0;
-  bool transforms = false;
+  bool transforms = false, convolved = false;
   for (auto f = op.factors.rbegin(); f != op.factors.rend(); ++f) {
     if (f->kind == Kind::Fold && ++folds == 1)
-      places = f->many;
+      places = f->many, sums = entries(f->out);
+    else if (f->kind == Kind::Fold && folds == 2)
+      sets = f->many, acquired = entries(f->out);
+    convolved |= f->kind == Kind::Pad;
     if (f->kind == Kind::Transform) {
-      if (!transforms)
-        sums = entries(f->out);
-      transforms = true;
+      transforms |= f->axes.front() + 1 < int(f->out.size()); // else the convolution's own
       // After the first fold the data is as short as it gets before a transform.
       for (int a : f->axes)
         work += entries(f->out) * steps(f->out.at(a));
@@ -284,19 +288,29 @@ inline std::optional<Pass> folded(const Operator &op) {
   const int64_t together[] = {2, 3, 4, 5, 6, 8, 9, 10, 12, 16}; // MRLANG_FOLDS_AT_ONCE
   const bool held_together =
       std::find(std::begin(together), std::end(together), places) != std::end(together);
-  if (folds > 2 || (!transforms && held_together)) {
+  if (convolved)
+    p.points += double(sums);
+  if (!convolved && (folds > 2 || (!transforms && held_together))) {
     if (folds > 2) // the phases of the second fold, on the short lines
       p.points += 2.0 * sums;
     p.moved = double(2 * COMPLEX * image) + maps;
     p.folds = p.points * std::max(1.0, FOLD_FILLS / image);
+  } else if (folds > 2) {
+    const int64_t coils = held / image;
+    const int64_t some = std::min(coils, std::max<int64_t>(places * sets, 4));
+    const int64_t times = (coils + some - 1) / some;
+    p.points += 2.0 * sums + double(acquired);
+    p.moved = double(3 * COMPLEX * image * times) + 2 * maps + 4 * double(COMPLEX * acquired);
+    p.calls = 3 * times;
+    p.folds = p.points;
   } else {
     const int64_t coils = held / image;
     int64_t some = std::max<int64_t>(places / 2, 1); // fold.cuh, at_a_time
     some = std::min({coils, places < 4 ? 1 : some, held_together ? coils : int64_t(16)});
     const int64_t times = (coils + some - 1) / some;
     p.moved = double(3 * COMPLEX * image * times) + 2 * maps +
-              4 * double(COMPLEX * held / places);
-    p.calls = (transforms ? 3 : 2) * times;
+              (convolved ? 6 : 4) * double(COMPLEX * held / places);
+    p.calls = ((transforms ? 3 : 2) + convolved) * times;
     p.folds = p.points;
   }
   p.flight = p.moved;
@@ -475,6 +489,8 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
     if (f.kind == Kind::Matrix)
       count = std::max(count, f.in.at(f.axis()));
   const int64_t items = entries(image) / (n0 * n1 * count);
+  if (items < 1) // the matrix runs over something that is not in the image, as segments are
+    return {};
   const int64_t coils = entries(wide) / (P0 * P1 * count * items);
   if (items * coils < 2)
     return {};
@@ -513,7 +529,7 @@ inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &line
   const int64_t n0 = image[0], n1 = image[1], nx = image[2], coils = op.long_shape().front();
   const planes::Slices s{size_t(n0), size_t(n1), size_t(n0), size_t(n1), 1, size_t(nx)};
   const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
-  if (!a)
+  if (!a || !planes::pays(s, a, size_t(coils), size_t(maps.item)))
     return {};
   const double points = double(n0 * n1 * nx), read = double(coils * maps.item) * points;
   const int64_t size = planes::ahead(nx, a.slices, coils * maps.item + 2 * COMPLEX);
@@ -528,6 +544,39 @@ inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &line
   p.calls = 2 * rounds * coils;
   p.work = double(rounds * coils) * a.each * double(processors) / IN_PLANES * (a.pairs ? 2 : 1);
   return {turns, p};
+}
+
+/// The three passes of such a volume with a temporal basis, if all its coils go together
+/// (runtime/cuda/lines/strips.cuh): for a piece of the readout the image is read once and
+/// the answer written once, and each coil's map is read once for all coefficients.
+inline std::vector<Pass> strips(const Operator &op, const std::vector<Pass> &lines) {
+  const Factor &maps = op.factors.front();
+  if (op.spatial != 3 || lines.size() != 3 || maps.kind != Kind::Maps ||
+      op.factors.back().kind != Kind::Maps || op.image().size() != 4)
+    return {};
+  for (const Link &s : op.chain)
+    if (s.pads || (s.transform && s.axes != std::vector<int>{-3, -2}))
+      return {};
+  const Shape &image = op.image();
+  const Shape across{image[0] * (image[0] + 1) / 2, image[1], image[2], 1};
+  if (image[0] < 2 || std::none_of(op.factors.begin(), op.factors.end(),
+                                   [&](const Factor &f) { return f.held == across; }))
+    return {}; // no matrix across coefficients, one for all of the readout
+  const int64_t nx = image.back(), coils = op.long_shape().front();
+  if (coils < 2)
+    return {};
+  const double points = double(entries(image)), read = double(coils * maps.item) * points / image[0];
+  const int64_t places = planes::piece(nx, coils), pieces = (nx + places - 1) / places;
+  const int64_t some = std::max<int64_t>(1, std::min(coils, nx / places));
+  const int64_t calls = pieces * ((coils + some - 1) / some);
+  std::vector<Pass> three = lines;
+  for (std::size_t i = 0; i < 3; ++i) {
+    if (i != 1)
+      three[i].moved = COMPLEX * (coils + 1) * points + read;
+    three[i].calls = calls;
+    three[i].flight = three[i].moved / double(calls);
+  }
+  return three;
 }
 
 /// The three passes of a volume that is transformed at the image's own size, for the five of
@@ -563,6 +612,8 @@ inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
     return {*one};
   if (auto two = ahead(op, passes, processors); !two.empty())
     return two;
+  if (auto three = strips(op, passes); processors > 0 && !three.empty())
+    return three;
   if (auto three = cube(op, passes); processors > 0 && !three.empty())
     return three;
   return passes;

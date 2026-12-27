@@ -138,3 +138,47 @@ def test_a_mask_without_the_first_axis_is_written_out_for_a_kernel_only():
     assert left._wtype() == "tensor<?x?x?xf32>"
     assert "weights" not in left.__dict__  # nothing made yet
     assert left._constant == S._constant
+
+
+@pytest.mark.parametrize("maps", [torch.complex64, torch.bfloat16], ids=["c64", "bf16"])
+@pytest.mark.parametrize("shared", [False, True], ids=["own maps", "shared maps"])
+@pytest.mark.parametrize("each", [False, True], ids=["one", "each"])
+@pytest.mark.parametrize("way", ["grid", "sets", "zeros"])
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_every_kind_of_weight(ndim, way, each, shared, maps, catalog):
+    """Several images: maps of their own or not, a pattern or function each or not."""
+    from mrlang._linop import Pad
+    from mrlang._nufft import _Ramp
+
+    items, n = 3, _spatial(ndim)
+    grid = tuple(2 * v for v in n) if way == "zeros" else n
+    C = mr.Coils(_c(4, 1 if shared else items, *n), (items, *n), storage=maps)
+    full = (4, items, *grid)
+    F = mr.FFT(full, axes=range(2, ndim + 2), centred=way != "zeros")
+    kept = None if way == "grid" else torch.bfloat16
+    weights = torch.rand(items, *grid) if each else torch.rand(grid)
+    N = F.H @ mr.Diagonal(weights, full, storage=kept) @ F
+    if way == "zeros":
+        Z = Pad((4, items, *n), full, corner=True)
+        N = Z.H @ N @ Z
+    if way == "sets":
+        for axis in range(ndim):
+            ramp = _Ramp(_c(n[axis], *(1,) * (ndim - 1 - axis)), full)
+            N = ramp.H @ N @ ramp
+    assert _whole(C.H @ N @ C, catalog)
+
+
+def test_a_way_is_completed_from_any_kind_of_its_weights(catalog):
+    from every_weight import variants
+
+    n = (8, 6)
+    texts = set()
+    for maps, weights in ((None, None), (torch.bfloat16, None)):
+        C = mr.Coils(_c(4, 3, *n), (3, *n), storage=maps)
+        F = mr.FFT(C.oshape, axes=(2, 3), centred=True)
+        N = C.H @ F.H @ mr.Diagonal(torch.rand(3, *n), F.oshape, storage=weights)
+        found = {form(v, even=True)[0] for v in variants(N @ F @ C)}
+        # Two kinds of maps, shared or not, one weight or one each, real or complex.
+        assert len(found) == 16
+        texts |= found
+    assert len(texts) == 16

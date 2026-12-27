@@ -84,6 +84,18 @@ def rss(key):
         return next(int(r.split()[1]) for r in f if r.startswith(key)) / 1024
 
 
+def on_ramps(A, device="cpu"):
+    """``A`` with its samples where a gradient that ramps up and down takes them, twice
+    as many as the grid has."""
+    import mrlang as mr
+
+    n = A.oshape[-1]
+    grid = (torch.arange(n) - n // 2) / n
+    taken = 0.5 * torch.sin(torch.linspace(-1.4, 1.4, 2 * n))
+    given = grid.to(device), taken.to(device), n, A.oshape
+    return mr.RampResampling(*given, regularization=0) @ A
+
+
 def timed(f, device, repeats):
     card = device.type == "cuda"
     if card:

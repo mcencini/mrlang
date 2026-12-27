@@ -242,3 +242,19 @@ def test_a_list_of_lines_stays_where_it_is():
         S = mr.Sampled(lines, (2, 12, 8), ndim=2)
     x = torch.randn(2, 12, 8, dtype=torch.complex64)
     assert torch.equal(S(x), x[:, ::3])
+
+
+@pytest.mark.parametrize("kind", ["volume", "slices"])
+def test_kernels_are_found_whatever_the_default_device(kind):
+    """``meta`` computes nothing: what is made there by mistake is seen."""
+    if kind == "volume":
+        maps, image = scene((6, 24, 20), 6)
+        y, mask = kspace_of(maps, image), lattice((6, 24, 20), 2, 1)
+        made, given = mr.Grappa, (y, mask, (3, 3, 3))
+    else:
+        _, _, full, mask, phase, y = multiband()
+        made, given = mr.SliceGrappa, (full, phase, mask, (5, 5))
+    want = made(*given)(y)
+    with torch.device("meta"):
+        got = made(*given)(y)
+    assert torch.equal(got, want)

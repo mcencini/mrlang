@@ -42,7 +42,7 @@ def card(library, monkeypatch):
 
         return call
 
-    solvers = {f"mrlang_cpu_{n}": on_card(n) for n in ("cg", "fista", "admm")}
+    solvers = {"mrlang_cpu_layer": on_card("layer")}
 
     def run(solve):
         with monkeypatch.context() as patch, torch.no_grad():

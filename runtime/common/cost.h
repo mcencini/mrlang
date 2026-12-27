@@ -193,6 +193,12 @@ inline int divided(const Shape &spatial, int64_t rank, bool real, int64_t item, 
   return splits;
 }
 
+/// The solver's vectors of so many small frames go together on a card.  A40, 200 planes
+/// of 192^2, 16 coils, 57 at a time against all, ms and MiB for a solve: conjugate
+/// gradients 227, 128 and 191, 225; FISTA 242, 116 and 207, 175; ADMM 230, 283 and
+/// 195, 281.  Volumes stay one by one: 16 of 192^3, 2040, 1161 for 2375, 3456.
+constexpr int64_t MODEST = 256 << 20;
+
 // --- one kernel or several ----------------------------------------------------------
 
 /// Whether a signal model's Jacobian and its adjoint run apart from the zero-filled
@@ -207,13 +213,30 @@ inline bool model_apart(int64_t points, int64_t budget) {
   return 2 * COMPLEX * points <= budget / 8;
 }
 
+/// Whether several sets of maps run apart from what lies between them on a card, for coil
+/// images of so many points, all coefficients of a basis together.
+///
+/// One kernel adds up the sets as it loads, a coil after the other; apart all coils go
+/// together, and the images of all coils lie between.  A40, 2 sets, 4 coefficients, in one
+/// kernel and apart, ms and MiB: random points of 256^2, 16 coils, 2.48, 4 and 1.29, 4;
+/// spokes 3.01, 4 and 1.11, 64; 128^3, 8 coils, 42.2, 128 and 38.1, 1024; 192^3 158, 432
+/// and 131, 3456.
+inline bool sets_apart(int64_t points, int64_t budget) {
+  return 2 * COMPLEX * points <= std::min<int64_t>(MODEST, budget / 8);
+}
+
 /// Whether segments along the readout go through one operator, with `samples` of a coil
-/// and so many voxels: its normal costs transforms per segment and a matrix per pair,
-/// whatever the samples; the chains cost two NUFFTs per segment.  4 CPU cores, 8 coils,
-/// 64^3: 1,024k samples, 2, 4, 8 segments: 269, 675, 2103 ms against 743, 1553, 2738;
-/// 102k samples, 4 segments: 658 against 221 ms.  Not yet measured on a card.
-inline bool segments_stacked(int64_t segments, int64_t samples, int64_t voxels) {
-  return double(samples) >= (0.9 + 0.2 * segments) * voxels;
+/// and so many voxels along `axes` axes: its normal is a transform a segment and a matrix
+/// a pair, whatever the samples; the chains take two NUFFTs a segment.  4 CPU cores, ms,
+/// chains and one operator: 192^2, 8 coils, 1.33 samples a voxel, 4 segments 20 to 29 and
+/// 8 to 12, 12 segments 87 to 95 and 56 to 101; 256^2, 12 coils, 8 segments, 0.06 a voxel
+/// 44 and 100; 96^3, 6 coils, 6 segments, 1.3 a voxel 1791, 107 MiB and 637, 1619 MiB.
+/// The functions, whose making the third product has paid for, may take an eighth of the
+/// memory there is.  Not measured on a card.
+inline bool segments_stacked(int64_t segments, int64_t samples, int64_t voxels, int64_t axes,
+                             int64_t budget) {
+  const int64_t function = 4 * segments * segments * (voxels << axes);
+  return double(samples) >= 0.1 * segments * voxels && function <= budget / 8;
 }
 
 /// The same for Cartesian segments, whose largest images have so many points for each:
@@ -303,12 +326,6 @@ constexpr int64_t AT_ONCE = 4;
 /// A solver's vectors that are left whole on a processor: total variation at
 /// 96^3 holds 24 MiB in place of 42 and takes 50 ms an iteration for 41.
 constexpr int64_t SMALL = 64 << 20;
-
-/// The solver's vectors of so many small frames go together on a card.  A40, 200 planes
-/// of 192^2, 16 coils, 57 at a time against all, ms and MiB for a solve: conjugate
-/// gradients 227, 128 and 191, 225; FISTA 242, 116 and 207, 175; ADMM 230, 283 and
-/// 195, 281.  Volumes stay one by one: 16 of 192^3, 2040, 1161 for 2375, 3456.
-constexpr int64_t MODEST = 256 << 20;
 
 /// `size` of `count` made larger until parts of one size cover it: 57 of 64 places
 /// would be solved for twice, nearly all of them (A40, 64 x 192^2: 87.6 ms an

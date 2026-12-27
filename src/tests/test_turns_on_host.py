@@ -2,6 +2,7 @@
 (runtime/cuda/lines/turns.cuh, which the compiler writes the loads and stores
 of): against the same steps one by one in torch."""
 
+import contextlib
 import ctypes
 import math
 import pathlib
@@ -10,6 +11,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _call
+from mrlang import _rigid as rigid
 from mrlang._apply import _memref
 from mrlang._linop import FFT, Ramp, resolved
 from test_frontend import _host_line_kernel
@@ -158,6 +160,113 @@ def test_legs_are_one_kernel(name, beside, adjoint, way, tmp_path):
 
 def _rel(a, b):
     return float((a - b).norm() / b.norm())
+
+
+def _by_steps(what, passes, x, dx, by):
+    """What `_rigid._turned` gives, from steps that torch records."""
+    if what == rigid.FORWARD:
+        return rigid._moved(x, passes, False)
+    if what == rigid.ADJOINT:
+        return rigid._moved(x, passes, True)
+    if what == rigid.TANGENT:
+        x, dx, by = x.to(torch.complex128), dx.to(torch.complex128), by.clone()
+        return torch.func.jvp(
+            lambda x, p: rigid._moved(x, p, False), (x, passes), (dx, by)
+        )
+    return rigid._back(x.to(torch.complex128), dx.to(torch.complex128), passes)
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("beside", ["alone", "phase", "basis", "both"])
+@pytest.mark.parametrize("what", ["forward", "adjoint", "tangent", "gradient"])
+def test_a_pose_and_what_it_changes(what, beside, way, tmp_path, monkeypatch):
+    """A volume in its pose, from images and back onto them, and both derivatives by
+    the numbers of the passes: as `_ShotLines` asks for them."""
+    if way == "a thread a place" and beside not in ("alone", "both"):
+        pytest.skip("slow, and the same passes")
+    more = ("-include", str(LANES), "-pthread") if way == "a thread a place" else ()
+    what = ["forward", "adjoint", "tangent", "gradient"].index(what)
+    there, two = what in (rigid.FORWARD, rigid.TANGENT), what >= rigid.TANGENT
+    grid = ODD if way == "processor" else SHAPE
+    op = rigid.turning(what, beside != "alone")
+    made = _host_line_kernel(op, tmp_path, define=WAYS[way], more=more)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    adding = _adding(fn.library.mrlang_lines_tune)
+    monkeypatch.setattr(rigid._runtime, "adding", adding)
+
+    def run(*args, instead):
+        assert not instead
+        return fn(*args) == 0
+
+    named = rigid._named(op, weights)
+    monkeypatch.setattr(rigid, "_kernel", lambda *_: (run, named))
+    basis = cplx(4, seed=7) if beside in ("basis", "both") else None
+    phase = cplx(*grid, seed=8) if beside in ("phase", "both") else None
+    lead = () if basis is None else (4,)
+    passes, by = 0.3 * torch.randn(2, 5, 3, dtype=torch.float64)
+    passes[1] = 0  # at rest, but it may change
+
+    def dress(x):
+        x = x if basis is None else torch.tensordot(basis, x, 1)
+        return x if phase is None else phase * x
+
+    def undress(v):
+        v = v if phase is None else phase.conj() * v
+        return v if basis is None else basis.conj().reshape(4, 1, 1, 1) * v
+
+    x, dx = cplx(*lead, *grid, seed=1), cplx(*lead, *grid, seed=2)
+    a, b = cplx(*grid, seed=3), cplx(*grid, seed=4)
+    kw = {"basis": basis, "phase": phase}
+    if there:
+        want = _by_steps(what, passes, dress(x), dress(dx), by)
+        want = want if two else (want,)
+        work = [torch.full(grid, 7 + 0j) for _ in range(1 + two)]
+        load = [x, dx][: 1 + two]
+        assert rigid._turned(passes, grid, what, work, load=load, by=by, **kw)
+        for got, w in zip(work, want, strict=True):
+            assert _rel(got, w) < 1e-6
+        if two:  # the pose alone changes
+            rigid._turned(passes, grid, what, work, load=[x, None], by=by, **kw)
+            zero = _by_steps(what, passes, dress(x), 0 * dress(dx), by)
+            assert _rel(work[0], zero[0]) < 1e-6 and _rel(work[1], zero[1]) < 1e-6
+        if beside == "alone":  # where they lie
+            work = [x.clone(), dx.clone()][: 1 + two]
+            assert rigid._turned(passes, grid, what, work, by=by)
+            assert all(_rel(g, w) < 1e-6 for g, w in zip(work, want, strict=True))
+        return
+    want = _by_steps(what, passes, a, b, None)
+    want, sums = want if two else (want, None)
+    turned = rigid._backwards(passes)
+    out, found = cplx(*lead, *grid, seed=5), torch.full((5, 3), 2.0).double()
+    before, work = out.clone(), [a.clone(), b.clone()][: 1 + two]
+    add = [None, out] if two else [out]
+    assert rigid._turned(turned, grid, what, work, add=add, by=found, **kw)
+    assert _rel(out - before, undress(want)) < 2e-6
+    if two:
+        # Sums in single precision whose parts cancel, of poses drawn anew.
+        assert _rel(found.flip(0) - 2, sums) < 3e-6
+    if beside == "alone":
+        work = [a.clone(), b.clone()][: 1 + two]
+        found = torch.zeros(5, 3, dtype=torch.float64)
+        assert rigid._turned(turned, grid, what, work, by=found)
+        assert _rel(work[-1], want) < 1e-6
+        if two:
+            assert _rel(found.flip(0), sums) < 1e-6
+            assert _rel(work[0], rigid._moved(a, passes, True)) < 1e-6
+
+
+def _adding(tune):
+    @contextlib.contextmanager
+    def adding(_, spend=False):
+        tune(KEEP, 1), tune(SPEND, int(spend))
+        try:
+            yield
+        finally:
+            tune(KEEP, 0), tune(SPEND, 0)
+
+    return adding
 
 
 def test_a_card_leaves_an_odd_length_alone(tmp_path):

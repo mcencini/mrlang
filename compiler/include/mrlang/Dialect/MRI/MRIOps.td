@@ -63,8 +63,13 @@ def MRI_MultiplyOp : MRI_Op<"multiply", [Pure]> {
     With `rounded` a kernel may round complex weights to 32 bits a number
     where it copies them anyway (runtime/cuda/lines/columns.cuh): 2e-4 of the
     product, for less memory traffic.
+
+    With `each`, the weights may be shorter than the codomain along its second
+    axis: every entry then serves as many neighbours, such as the coil maps of a
+    slice all its coefficients.
   }];
-  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded);
+  let arguments = (ins AnyRankedTensor:$weights, UnitAttr:$pairs, UnitAttr:$rounded,
+                       UnitAttr:$each);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$weights attr-dict `:` type($weights) `as` type($result)";
   let hasVerifier = 1;
@@ -138,8 +143,12 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
     With `corner` the input keeps its place at the start of every dimension
     and the zeros follow it: the zero-fill of a convolution taken on a longer
     grid, where no origin has to stay centred.
+
+    With `wraps` its index n/2 goes to index 0, and those before it to the end of
+    the axis: a transform of the grid is then centred about the image's middle
+    without being a centred one (the fine grid of `mri.grid`).
   }];
-  let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner);
+  let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner, UnitAttr:$wraps);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$sizes attr-dict `:` type($result)";
   let hasVerifier = 1;
@@ -497,17 +506,31 @@ def MRI_NormalOp : MRI_Op<"normal", [Pure]> {
   let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
 }
 
+def MRI_CarriedOp : MRI_Op<"carried", [Pure]> {
+  let summary = "`R^H W R` with pointwise weights `W`, as `R` writes it.";
+  let description = [{
+    Behind a rearrangement they are weights before it; behind samples that are read off
+    a grid, a function on the grid.
+  }];
+  let arguments = (ins MRI_LinopType:$by, MRI_LinopType:$weights);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$weights `by` $by attr-dict `:` type($weights) `,` type($by) `as` type($result)";
+}
+
 def MRI_FlatOp : MRI_Op<"flat", [Pure, AttrSizedOperandSegments]> {
   let summary = "A normal operator on volumes as one on planes, one a place.";
   let description = [{
     `C^H Z^H F^H W F Z C`, where `W` (the product of `weights`) is alike along
     `axis` of the volume: the transform along it cancels, and every place along
     it is a problem of its own.  `F` is left with the other two axes, and the
-    axes of the image are free to lie in another order.
+    axes of the image are free to lie in another order.  `also`: the other axes it
+    is alike along, whose transforms cancel as well: with two in all, a volume
+    undersampled along one phase encode only, one transform is left.
   }];
   let arguments = (ins MRI_LinopType:$maps, MRI_LinopType:$transform,
                        Optional<MRI_LinopType>:$fill,
-                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis);
+                       Variadic<MRI_LinopType>:$weights, I64Attr:$axis,
+                       OptionalAttr<DenseI64ArrayAttr>:$also);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = [{
     $maps `,` $transform (`fill` $fill^)? `weights` $weights `along` $axis
@@ -542,14 +565,26 @@ def MRI_EnergyOp : MRI_Op<"energy", [Pure]> {
   let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
 }
 
+def MRI_TimesOp : MRI_Op<"times", [Pure]> {
+  let summary = "Weights made once: the product of weights that stand side by side.";
+  let description = [{
+    Each as it is, or its conjugate where `adjoint` says so.
+  }];
+  let arguments = (ins Variadic<AnyRankedTensor>:$weights, DenseBoolArrayAttr:$adjoint);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$weights attr-dict `:` type($weights) `->` type($result)";
+}
+
 def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let summary = "Weights made once: B^H |m|^2 B at every sample.";
   let description = [{
     The weights of a packed `mri.mix`: `sum_t conj(B[t, a]) |m[t, i..]|^2
     B[t, b]` for `a <= b`, bartorch's `upper_triag` for a basis `B` of
-    (frames, coefficients) under a sampling mask `m` of (frames, samples).
+    (frames, coefficients) under a sampling mask `m` of (frames, samples).  With
+    `once` real weights `m` stand there themselves, not their squares.
   }];
-  let arguments = (ins AnyRankedTensor:$mask, AnyRankedTensor:$basis);
+  let arguments = (ins AnyRankedTensor:$mask, AnyRankedTensor:$basis,
+                       UnitAttr:$once);
   let results = (outs AnyRankedTensor:$result);
   let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
 }
@@ -608,10 +643,13 @@ def MRI_UnitsOp : MRI_Op<"units", [Pure]> {
     function of one is on a card at a time.  What is on both sides of the sum
     may go into every term.  `maps` says that coil maps may, `matrix` that a
     matrix for every voxel may as well once maps are inside (`filled`): facts
-    about the kernels there are.
+    about the kernels there are.  `apart` says that the terms take the images
+    along the first axis one by one: coil images, which such a matrix may make
+    of several sets of maps in place of `maps`.
   }];
   let arguments = (ins MRI_LinopType:$body, DenseI64ArrayAttr:$parity,
-                       UnitAttr:$maps, UnitAttr:$matrix, UnitAttr:$filled);
+                       UnitAttr:$maps, UnitAttr:$matrix, UnitAttr:$filled,
+                       UnitAttr:$apart);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$body attr-dict `:` type($body)  `as` type($result)";
 }
@@ -857,6 +895,28 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     the sum of `conj(v_a) v_b` over the samples, for `a <= b`.  Derivatives are
     those of a unit amplitude by the properties themselves.
 
+    `back` makes the kernel the adjoint of the simulation's derivative.
+    `signal` is then read, a cotangent `v`, and with `wrt` `jacobian` as well, that
+    of the derivatives for an amplitude and `chain` of one.  What is written is the
+    gradient of the real part of `sum(conj(v) signal)`: `totals[group, entry]`, added up
+    over the voxels of a group, by seven numbers per pulse (time, flip angle,
+    phase, inversion efficiency, first moment, winding, loss by flow) and then four per
+    sample (time, phase, first moment, loss), and `by_tissue[property, voxel]` by T1, T2, B1, B0, inversion
+    efficiency, diffusion and velocity.  `kept[thread, ...]` has room for the
+    states before every `stretch`th pulse and before each of one such stretch.
+    The gradients by `shims` and `exchange` are added to `by_shims` and
+    `by_exchange`, which are laid out as those; the last row of `exchange` then
+    holds the rates that the operators are the exponentials of.  For a
+    derivative by B0 a row per shape follows in `absorption`, the second
+    derivative of its lineshape.
+
+    `repeated(start, period, repeats)` says that the pulses `[start, start + period)`
+    come `repeats` times in a row, with their samples, one to four a period: these
+    differ in their factors and rows only.  The train is balanced and of one part.
+    Its magnetization is then taken through one matrix for the whole
+    period, made once per voxel, and not through each pulse.  Samples of one row
+    come one after the other and are added up.
+
     `capacity` bounds the number of orders where they are kept in registers
     (GPU targets); 0 leaves it to run time.  With `spread` that many threads
     of a warp share one voxel, each with `capacity / spread` of its orders.
@@ -883,6 +943,14 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        Optional<AnyMemRef>:$data_im,
                        Optional<AnyMemRef>:$guess_re,
                        Optional<AnyMemRef>:$guess_im,
+                       Optional<AnyMemRef>:$totals,
+                       Optional<AnyMemRef>:$by_tissue,
+                       Optional<AnyMemRef>:$kept,
+                       Optional<Index>:$stretch,
+                       Optional<AnyMemRef>:$by_shims,
+                       Optional<AnyMemRef>:$by_exchange,
+                       Optional<Index>:$start, Optional<Index>:$period,
+                       Optional<Index>:$repeats,
                        DenseI64ArrayAttr:$wrt, UnitAttr:$phased,
                        UnitAttr:$projected, I64Attr:$capacity,
                        DefaultValuedAttr<I64Attr, "0">:$spread,
@@ -901,6 +969,10 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `signal` `(` $signal `)`
     (`jacobian` `(` $amplitude_re^ `,` $amplitude_im `,` $chain `,` $jacobian `)`)?
     (`fit` `(` $data_re^ `,` $data_im `,` $guess_re `,` $guess_im `)`)?
+    (`back` `(` $totals^ `,` $by_tissue `,` $kept `,` $stretch `)`)?
+    (`by_shims` `(` $by_shims^ `)`)?
+    (`by_exchange` `(` $by_exchange^ `)`)?
+    (`repeated` `(` $start^ `,` $period `,` $repeats `)`)?
     attr-dict `:` type(operands)
   }];
   let hasVerifier = 1;
@@ -1003,6 +1075,66 @@ def MRI_EchoesKernelBufferOp : MRI_Op<"echoes_kernel_buffer"> {
     $folds (`scale` $scale^ `:` type($scale))? attr-dict `:` type($input) `,` type($maps) `,` type($field) `,` type($runs)
     `,` type($weights) `,` type($steps) `,` type($into)
   }];
+}
+
+def MRI_GridOp : MRI_Op<"grid", [Pure]> {
+  let summary = "Samples read off a fine grid about them; the adjoint spreads.";
+  let description = [{
+    `(coils, z, y, x)` to `(coils, samples)`: every sample is the sum of the grid
+    about its place, frequency 0 first, times the values of a short kernel there, and
+    times its weight.  A weight that is stored once for all samples (a stride of
+    zero) stands for one.
+
+    With `rows`, `(coefficients, parts)`, the domain is `(coils, coefficients, z, y,
+    x)` and the samples are the sum over the coefficients, each times its row, which
+    has one value for so many consecutive samples as there are samples to a part:
+    a temporal basis, or the time segments of a field map.
+
+    With the transform of a zero-filled image before it (`mri.pad` with `wraps`), and
+    the image divided by the kernel's transform before that, it is a non-uniform
+    Fourier transform.  Where the samples lie is not in the operator: the sums are
+    no code of the compiler's, and a kernel that has this factor calls them
+    (runtime/cuda/lines/samples.h).
+  }];
+  let arguments = (ins AnyRankedTensor:$weights, Optional<AnyRankedTensor>:$rows);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$weights (`rows` $rows^)? attr-dict `:` type($weights) (`,` type($rows)^)? `to` type($result)";
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// Derivatives of a product by the numbers of its ramps
+//===----------------------------------------------------------------------===//
+
+def MRI_DualRampOp : MRI_Op<"dual_ramp", [Pure]> {
+  let summary = "A ramp on an array and its change, or on two whose product is differentiated.";
+  let description = [{
+    `mri.ramp` for pairs `(a, b)`, along the axis in front of the last three.  With
+    `w` its weights and `d w` their change when `numbers` change by `by`,
+
+    `(a, b) -> (w a, w b + d w a)`,
+
+    so that a product of transforms and such ramps takes an image and its change to
+    the moved image and the change of that, by the image and by the pose.
+
+    With `gathers` it is `(a, b) -> (w a, w b)`, and `Re <d a, b>` is added to `by`,
+    `d` the derivative of a ramp by each of its numbers at one:
+
+    `by += Re sum conj(b) (-2 pi i f) a (c_lo, c_hi, 1)`.
+
+    Ramps commute, so in a product that goes back from the moved image and what is
+    asked for against it, `(T x, v) -> (x, T^H v)`, these are the derivatives of
+    `Re <T x, v>` by the numbers of the way there.  Nothing of the way there is kept:
+    every step is unitary.
+
+    Written by `mri-emit-lines` alone.  The adjoint has no kernel.
+  }];
+  let arguments = (ins AnyRankedTensor:$numbers, AnyRankedTensor:$by, I64Attr:$axis,
+                       UnitAttr:$gathers);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat =
+      "$numbers `,` $by attr-dict `:` type($numbers) `,` type($by) `as` type($result)";
+  let hasVerifier = 1;
 }
 
 #endif // MRLANG_MRI_OPS

@@ -11,8 +11,11 @@ from mrlang._apply import _memref
 from mrlang._layout import _Lines
 from mrlang._linop import keep_places, resolved
 from mrlang._native import Ends
+from test_columns_on_host import cplx
+from test_descent_on_host import differences
 from test_frontend import _host_line_kernel, ctypes_int
 from test_many_images import complexes, made_of
+from test_series_on_host import hermitian, with_matrix
 
 pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 
@@ -125,9 +128,11 @@ def test_cartesian_lines_with_a_solvers_sum(plane, tmp_path):
     op, x = at_its_own_size(5, 3, *plane)
     p, parts = complexes(*x.shape, generator=None), torch.zeros(7, dtype=torch.float64)
     ends = Ends(p.data_ptr(), parts.data_ptr(), 0.5, p.numel(), len(parts), 0)
+    grid, curved = differences(p.shape)  # total variation's
+    ends.rho, ends.grid = 0.4, ctypes.addressof(grid)
     y, together = ran(op, x, tmp_path, ends, {16: 2, 40: 3, 52: 7}[plane[1]])
     assert together == 1 and ends.done == 1
-    want = op(x) + 0.5 * p
+    want = op(x) + 0.5 * p + 0.4 * curved(p)
     assert (y - want).norm() / want.norm() < 1e-5
     dot = (p.conj().to(torch.complex128) * want).real.sum()
     assert abs(parts.sum() / dot - 1) < 1e-5
@@ -165,11 +170,31 @@ def test_maps_with_room_for_some_rows(eighths, tmp_path, monkeypatch):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+@pytest.mark.parametrize("kind", ["one image", "zero-filled", "basis"])
+def test_an_image_held_in_registers_or_read_for_every_coil(kind, tmp_path, monkeypatch):
+    """The same answer to the bit, whichever way."""
+    if kind == "one image":
+        op, x = at_its_own_size(3, 3, 24, 16)
+    else:
+        op, x = made_of("slices" if kind == "zero-filled" else "slices, basis", None)
+    found = []
+    for held in "10":
+        monkeypatch.setenv("MRLANG_PLANES_HELD", held)
+        (tmp_path / held).mkdir()
+        y, together = ran(op, x, tmp_path / held, processors=3)
+        assert together >= 1
+        found.append(y)
+    want = op(x)
+    assert (found[0] - want).norm() / want.norm() < 1e-5
+    assert torch.equal(*found)
+
+
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
 @pytest.mark.parametrize("places", [5, 40])
-def test_places_along_the_readout(places, storage, tmp_path):
+def test_places_along_the_readout(places, storage, tmp_path, monkeypatch):
     """A volume with a pattern alike along its last axis: a few places at a time are
-    brought in front of their planes."""
+    brought in front of their planes, here small as they are."""
+    monkeypatch.setenv("MRLANG_PLANES", "1")
     g = torch.Generator().manual_seed(7)
     shape, coils = (24, 16, places), 3
     maps, x = complexes(coils, *shape, generator=g), complexes(*shape, generator=g)
@@ -206,11 +231,28 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
             op = F @ C
         if kind == "wave":  # and with one that goes there and back
             psf = mr.wave_psf(24, shape[:2], 4.0, 18000.0, 8, 5.0, 0.1)
-            op = mr.Wave(complexes(2, *shape, generator=g), 24, psf).N
+            mask = (torch.rand(*shape[:2], 1, generator=g) < 0.5).float()
+            op = mr.Wave(complexes(2, *shape, generator=g), 24, psf, mask=mask).N
     y, together = ran(op, x, tmp_path, processors=3, parts=True)
     assert (together > 0) == (planes and kind.startswith(("slices", "readout")))
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.parametrize("sets", [1, 2], ids=["coefficients", "slices too"])
+def test_a_matrix_along_the_lines_compiled_in_parts(sets, tmp_path):
+    """The same for the kernels of whole readouts with a basis: one a rank, a number of
+    sets of maps and a kind of length."""
+    rank, shape = 4, (4, 2, 12, 8)
+    maps = cplx(3, sets, 1 if sets > 1 else 2, *shape[2:])
+    packed, w = hermitian(rank, *shape[1:3], 1, real=sets == 1)
+    op, x = with_matrix(maps, packed, shape, each=sets > 1), cplx(*shape, seed=1)
+    y, _ = ran(op, x, tmp_path, parts=True)
+    maps = maps.repeat_interleave(rank // sets, 1) if sets > 1 else maps
+    k = torch.fft.fft((maps * x).to(torch.complex128), dim=3)
+    k = torch.einsum("ij...,cj...->ci...", w.to(k.dtype), k)
+    want = (maps.conj() * torch.fft.ifft(k, dim=3)).sum(0)
+    assert (y - want).norm() / want.norm() < 1e-6
 
 
 def test_left_alone(tmp_path, monkeypatch):
@@ -237,9 +279,10 @@ def test_left_alone_where_blocks_would_wait(tmp_path):
     "kept, scale",
     [("rounded", 1), ("rounded", 1e-12), ("rounded", 1e9), ("given", 1), ("half", 1)],
 )
-def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path):
+def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path, monkeypatch):
     """The maps of a few places are packed into 32 bits a number, whatever their
-    size, where the solver allows that (columns.cuh)."""
+    size, where the solver allows that (columns.cuh); planes, small as they are."""
+    monkeypatch.setenv("MRLANG_PLANES", "1")
     g = torch.Generator().manual_seed(7)
     shape, coils = (16, 24, 40), 3
     maps = scale * complexes(coils, *shape, generator=g)

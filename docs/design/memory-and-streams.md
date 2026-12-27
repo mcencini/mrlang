@@ -68,6 +68,27 @@ Three rules follow.
   the same trajectory; the slab size divides the coil count so that the
   library's plan is made once.
 
+### Which of a solver's arrays wait on the host
+
+Conjugate gradients hold x, r, p and q on the card, and x, then r, wait in page-locked host
+memory where the four do not fit beside what the operator needs.  That need was taken to be
+two arrays of the solver.  It is far less where samples are gridded back and forth: one
+fine grid, a coil's samples and a coil map, whatever the rank (`_stream.needed`; other
+operators still count as two).  A40, `cg-radial-192x192x192-c6-r4-k24-in1G`, round b8d3a81f,
+arrays of 216 MiB; for the operator 162 MiB were measured, 215 are counted and 432 were:
+
+| arrays on the host | ms an iteration | peak, MiB |
+|---|---|---|
+| 2, as before | 157.9 | 594 |
+| 1, as now | 138.3 | 810 |
+| 0, over the budget of 1024 | 127.9 | 1026 |
+
+Gridding is the right choice there: the convolution, its function in parts, takes 390 ms.
+Of the 158 ms, spreading and gathering take 63, the transforms 51, the solver's passes 31
+(4 where nothing waits on the host).  Spreading all coefficients of a coil together would
+evaluate the kernel once and not four times, a fifth of the arithmetic at most, but needs
+four grids in memory and four boxes in a block's shared memory: not tried.
+
 ## Where each part comes from
 
 Checked against bartorch (`pulserver/bartorch` at f1f90a5) on 2026-12-22,
@@ -148,7 +169,12 @@ The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with B
   estimate of a slab.
 - The two thresholds for small slabs on a card come from one card; they
   should be measured per device.
-- The fixed cost of a slab (about 0.15 ms on the RTX 4060) is mostly Python.
+- The fixed cost of a slab was about 0.15 ms on the RTX 4060 when the loop was Python. The loop is now
+  C++ (`runtime/python/walk.h`): copies, events, the order of the slabs, sums. Python plans, makes a slab's
+  operator the first time, and is asked again only for coil maps made anew from kernels and for NUFFTs. On
+  4 cores 64 slabs of one 64 x 64 coil take 2.1 ms for 3.3; on an A40 2.55 for 9.1, and 32 slabs of
+  256 x 256 2.2 for 6.5, with the same memory. `src/tests/test_walk.py` gives it a driver
+  that puts off all work and does it in random order within what the events allow.
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).
 - A staged slab of weights is reused only while PyTorch's version counter
@@ -188,6 +214,14 @@ smaller (`grid_compress`).
   41 MB for 6 coils, one group's at a time.
 - On the host, as many samples are solved side by side as a vector register has
   lanes.  A readout is copied before it is overwritten, so `out=y` works.
+- Reading the correlation's table, 64 nodes for each of its entries, is most of the time.
+  A cubic along each axis in turn with a line along the others is right to the same fourth
+  order from 32.  It is 10 to 15 % further from the correlation itself, which neither the
+  samples nor the images show: on an A40, with 6, 16 and 32 coils, spirals and spokes, with
+  and without noise, converged images are as far from the truth as from all 64 nodes, 0.17
+  to 0.23, within 5e-6.  The two images are 0.8 to 1.3e-4 apart; rounding alone makes 0.7 to
+  1.0e-4, a table twice as fine 1.3 to 2.7e-4.  It takes 10 to 31 % less time in the same
+  memory (`bench/gridding_accuracy.py`).
 - A card gets `batch` samples at a time.  Its kernel takes 36 coils with 3
   sources, where bartorch stops at 16.
 
@@ -201,8 +235,8 @@ bartorch 0.0.63):
 | mrlang | 3.8 s | 348 MiB, 230 of them the result |
 | mrlang, `out=y` | 3.8 s | 174 MiB |
 
-The two differ by 8e-5 on samples that are pure noise and by 3e-6 on those of an
-object; mrlang is the nearer of the two to the kernels in double precision.
+From all nodes the two differ by 8e-5 on samples that are pure noise and by 3e-6 on those
+of an object; mrlang is the nearer of the two to the kernels in double precision.
 
 The same on an A40, from samples in host memory (556ed67, bartorch 0.0.55;
 2026-12-24):

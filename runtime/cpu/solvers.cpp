@@ -783,31 +783,34 @@ struct Cpu : Passes<Cpu> {
       m[i] = t / std::max(std::sqrt(m[i]), t);
   }
 
-  /// z = the shrunk w and u = w - z;  with `ahead`, z = z - u already.
-  void shrink(Relaxed w, bool ahead, double t, const Layout &l) {
-    split(w, w.z, w.u, ahead ? real(2) : real(1), t, l);
-  }
-
   /// z = the shrunk w and, unless it is null, u = w - z.
   template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
     if (u)
-      return split(w, static_cast<cx *>(z), static_cast<cx *>(u), 1, t, l);
-    gather(w, static_cast<cx *>(z), t, l, [](cx *z, int64_t j, real c) { z[j] = (1 - c) * z[j]; });
+      return split(w, static_cast<cx *>(z), static_cast<cx *>(u), t, l);
+    gather(w, static_cast<cx *>(z), t, l,
+           [](cx *z, int64_t j, auto c) { z[j] = each_by(less(1, 1, c), z[j]); });
   }
 
-  template <class W> void split(W w, cx *z, cx *u, real k, double t, const Layout &l) {
-    gather(w, u, t, l, [=](cx *u, int64_t j, real c) {
+  template <class W> void split(W w, cx *z, cx *u, double t, const Layout &l) {
+    gather(w, u, t, l, [=](cx *u, int64_t j, auto c) {
       const cx a = u[j];
-      z[j] = (1 - k * c) * a;
-      u[j] = c * a;
+      z[j] = each_by(less(1, 1, c), a);
+      u[j] = each_by(c, a);
     });
   }
 
-  /// to = w, and then f(to, entry, c) for c = t / max(|w|, t).
+  /// to = w, and then f(to, entry, c) for c = t / max(|w|, t), or with pairs those two.
   template <class W, class F> void gather(W w, cx *to, double t, const Layout &l, F f) {
+    if (l.pairs)
+      gathered<true>(w, to, t, l, f);
+    else
+      gathered<false>(w, to, t, l, f);
+  }
+  template <bool Pairs, class W, class F>
+  void gathered(W w, cx *to, double t, const Layout &l, F f) {
     const real tf = static_cast<real>(t);
     walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
-      real m[RUN] = {};
+      real m[RUN] = {}, q[Pairs ? RUN : 1] = {};
       joint(l, [&](int64_t o) {
         const W mine = w;
 #pragma omp simd
@@ -815,16 +818,26 @@ struct Cpu : Passes<Cpu> {
           const int64_t j = at + o + i * stride;
           const cx a = mine(j);
           to[j] = a;
-          m[i] += square<real>(a);
+          if constexpr (Pairs) {
+            m[i] += a.x * a.x;
+            q[i] += a.y * a.y;
+          } else {
+            m[i] += square<real>(a);
+          }
         }
       });
       kept(m, tf, count);
+      if constexpr (Pairs)
+        kept(q, tf, count);
       joint(l, [&](int64_t o) {
         const F mine = f;
         cx *const out = to;
 #pragma omp simd
         for (int64_t i = 0; i < count; ++i)
-          mine(out, at + o + i * stride, m[i]);
+          if constexpr (Pairs)
+            mine(out, at + o + i * stride, cx{m[i], q[i]});
+          else
+            mine(out, at + o + i * stride, m[i]);
       });
     });
   }
@@ -1171,12 +1184,6 @@ EXPORT int mrlang_lines_able(const mrlang_lines_call::Lines *l, const int64_t *a
   return mrlang_lines_call::able(*l, args, count);
 }
 
-EXPORT int64_t mrlang_cpu_cg(const System *K, int64_t n, int started, double tol, int64_t iters,
-                             int64_t check, int threads) {
-  Cpu v{threads};
-  return v.done(cg(v, *K, n, started, tol, iters, check));
-}
-
 EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void *w, int64_t n,
                             int wide, double beta1, double beta2, double step, double eps,
                             int64_t t, int threads) {
@@ -1193,16 +1200,6 @@ EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void
 EXPORT double mrlang_cpu_lanczos(const Program *A, int64_t n, int64_t iters, int threads) {
   Cpu v{threads};
   return lanczos(v, *A, n, iters);
-}
-
-EXPORT int64_t mrlang_cpu_fista(Fista *f, int threads) {
-  Cpu v{threads};
-  return fista(v, *f);
-}
-
-EXPORT int64_t mrlang_cpu_admm(Admm *f, int threads) {
-  Cpu v{threads};
-  return v.done(admm(v, *f));
 }
 
 EXPORT int64_t mrlang_cpu_each(Each *f, int threads) {

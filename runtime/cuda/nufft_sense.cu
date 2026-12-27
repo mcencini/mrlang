@@ -6,9 +6,11 @@
 //   adjoint   grid = the samples * conj(weights), spread (nufft_points.cuh)
 //             transform, adding conj(maps) * scale / kernel to the image
 //
-// so a coil takes no array but the grid, and what cuFFT works in where the transform
-// is cuFFT's and not ours (nufft_lines.cuh): no stack of coil images, no weighted samples, no pass over
-// the image or the samples beside the two.
+// so a coil takes no array but the grid and what cuFFT works in: no stack of coil
+// images, no weighted samples, no pass over the image or the samples beside the two.
+// This is for planes and for grids of lengths that only cuFFT has: a volume's other
+// grids go through a kernel of the compiler's (lines/grid.cuh), which asks for the
+// samples' side alone (`mrlang_sense_gather`, `mrlang_sense_spread`).
 //
 // The sorting of the samples, the kernel and its transform are cuFINUFFT's
 // (cufinufft_plan_t, src/cuda/{makeplan,setpts,execute}.cu of the pinned
@@ -36,14 +38,12 @@
 #include "cufft_link.h"
 #include "nufft_call.h"
 #include "nufft_fine.cuh"
-#include "nufft_lines.cuh"
 #include "nufft_points.cuh"
-#include "nufft_trips.cuh"
 
 // nufft_callbacks.cu as LTO-IR (tools/build_nufft.py).
 #include MRLANG_FINE_IMAGE
 
-int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES] = {0, 1, 0, 0, 0, 0, 1};
+int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES] = {0, 1, 0, 0, 0, 0};
 double mrlang_nufft_stages[3] = {0., 0., 0.};
 
 namespace {
@@ -262,7 +262,7 @@ struct mrlang_sense {
     int batch;             // transforms at once
     bool ours;             // the samples' side in our kernels
     size_t kept;           // samples in between, for cuFINUFFT's
-    Transform *transform;  // cuFFT's; null where the passes of nufft_lines.cuh run
+    Transform *transform;
     bool linked;           // the image's side inside the transform
   };
 
@@ -282,12 +282,6 @@ struct mrlang_sense {
                          p.dim > 2 ? (int)p.nf123[2] : 1};
     const int device = p.opts.gpu_device_id;
     w.transform = nullptr;
-    const int64_t modes[3] = {p.mstu[0], p.dim > 1 ? p.mstu[1] : 1, p.dim > 2 ? p.mstu[2] : 1};
-    w.linked = mrlang_nufft_tuned[MRLANG_NUFFT_LINES] &&
-               mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS] &&
-               mrlang_fine::by_lines(p.dim, fine, modes, device);
-    if (w.linked)
-      return w;
     if (apart && mrlang_nufft_tuned[MRLANG_NUFFT_CALLBACKS])
       w.transform = transform(device, how.adjoint ? STORES : LOADS, p.dim, fine, w.batch);
     w.linked = w.transform != nullptr;
@@ -298,43 +292,43 @@ struct mrlang_sense {
     return w;
   }
 
-  // A batch, with the image's side inside it if `w.linked`.
-  static void transformed(const Way &w, const Fine &a, cx *grid, void *area, bool adjoint,
-                          int device, cudaStream_t s, const unsigned *touched) {
-    if (w.transform)
-      return run(*w.transform, grid, area, adjoint ? +1 : -1, s);
-    for (unsigned t = 0; t < a.items; ++t) {
-      Fine one = a;
-      one.image = a.image + (a.one ? 0 : (size_t)t * a.voxels);
-      one.maps = a.maps ? a.maps + (size_t)t * a.voxels : nullptr;
-      one.add = a.add || (a.one && t > 0);
-      cx *const g = grid + (size_t)t * a.grid;
-      if (mrlang_nufft_tuned[MRLANG_NUFFT_LINES] == 2 ||
-          !mrlang_fine::trips(one, g, !adjoint, device, s, touched))
-        mrlang_fine::lines(one, g, !adjoint, device, s, touched);
-    }
-  }
-
   static size_t room(const Plan &p, const MrlangTransform &how) {
     std::lock_guard<std::mutex> guard(transforms_lock);
     DeviceSwitcher switcher(p.opts.gpu_device_id);
     const Way w = way(p, how);
-    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept +
-           (w.transform ? w.transform->work : 0);
+    return aligned(p.nf * (size_t)w.batch * sizeof(cx)) + w.kept + w.transform->work;
   }
 
   // Finding out costs 1.4 to 2.1 ns a sample, and each later transform gains by it 0.02 ns
   // a point of the grid, the forward a third of that (A40, 160^3 to 320^3).
-  static size_t bits(const Plan &p, const MrlangTransform &how) {
+  static size_t bits(const Plan &p) {
     if (p.dim != 3 || p.M * 32 > (int64_t)p.nf || !ours(p, false) || !ours(p, true))
       return 0;
-    std::lock_guard<std::mutex> guard(transforms_lock);
-    DeviceSwitcher switcher(p.opts.gpu_device_id);
-    const Way w = way(p, how);
-    if (!w.linked || w.transform)
-      return 0;
-    return mrlang_fine::Touched::bytes(p.nf123[0], p.nf123[1], p.nf123[2]);
+    return mrlang_points::touched_bytes(p.nf123[0], p.nf123[1], p.nf123[2]);
   }
+
+  static Points points(const Plan &p, const MrlangPlaces &at, const void *row, int64_t each) {
+    Points a = points(p, at);
+    a.row = static_cast<const cx *>(row), a.each = each;
+    return a;
+  }
+
+  static int volume(const Plan &p, const MrlangPlaces &at, int64_t size[3], unsigned *touched,
+                    cudaStream_t s) {
+    if (p.dim != 3 || !ours(p, false) || !ours(p, true))
+      return 0;
+    for (int d = 0; d < 3; ++d)
+      size[d] = p.nf123[2 - d];
+    if (touched) {
+      const size_t bytes = mrlang_points::touched_bytes(p.nf123[0], p.nf123[1], p.nf123[2]);
+      if (cudaMemsetAsync(touched, 0, bytes, s) != cudaSuccess ||
+          !mrlang_points::touch(points(p, at), touched, s))
+        return 0;
+    }
+    return 1;
+  }
+
+  static const float *kernel(const Plan &p, int d) { return dethrust(p.fwkerhalf[d]); }
 
   static void trim(Plan &p) {
     if (p.fftplan.get())
@@ -358,7 +352,6 @@ struct mrlang_sense {
     char *rest = static_cast<char *>(how.room) + aligned(p.nf * (size_t)w.batch * sizeof(cx));
     cx *const between = reinterpret_cast<cx *>(rest);
     void *const area = rest + w.kept;
-    unsigned *const touched = w.linked && !w.transform ? how.touched : nullptr;
 
     Fine a = {};
     int64_t voxels = 1;
@@ -385,12 +378,6 @@ struct mrlang_sense {
     };
 
     stage(-1);
-    if (touched && !how.known) {
-      const size_t bytes = mrlang_fine::Touched::bytes(at.fine[0], at.fine[1], at.fine[2]);
-      checkCudaErrors(cudaMemsetAsync(touched, 0, bytes, s));
-      mrlang_points::touch(at, touched, s);
-    }
-    stage(2);
     for (int first = 0; first < how.transforms; first += w.batch) {
       const int items = std::min(how.transforms - first, w.batch);
       cx *const c = static_cast<cx *>(how.samples) + (int64_t)first * p.M;
@@ -399,14 +386,14 @@ struct mrlang_sense {
       a.maps = how.maps ? static_cast<const cx *>(how.maps) + first * voxels : nullptr;
       a.add = how.add || (a.one && how.adjoint && first > 0);
       stage(-1);
-      if (w.linked && w.transform)
+      if (w.linked)
         put<<<1, 1, 0, s>>>(w.transform->info, a);
 
       if (!how.adjoint) {
         if (!w.linked)
           load_pass<<<blocks(p.nf * (int64_t)items), 256, 0, s>>>(a, grid);
         stage(0);
-        transformed(w, a, grid, area, false, p.opts.gpu_device_id, s, touched);
+        run(*w.transform, grid, area, -1, s);
         stage(1);
         if (w.ours) {
           mrlang_points::gather(at, weights, grid, c, how.add, items, s);
@@ -419,10 +406,7 @@ struct mrlang_sense {
         continue;
       }
 
-      if (touched)
-        mrlang_fine::clear(a, grid, touched, s);
-      else
-        checkCudaErrors(cudaMemsetAsync(grid, 0, p.nf * (size_t)items * sizeof(cx), s));
+      checkCudaErrors(cudaMemsetAsync(grid, 0, p.nf * (size_t)items * sizeof(cx), s));
       if (w.ours) {
         const int threads = mrlang_nufft_tuned[MRLANG_NUFFT_THREADS];
         mrlang_points::spread(at, weights, c, grid, items, s,
@@ -433,7 +417,7 @@ struct mrlang_sense {
         p.spreadSorted(w.kept ? between : c, grid, items);
       }
       stage(2);
-      transformed(w, a, grid, area, true, p.opts.gpu_device_id, s, touched);
+      run(*w.transform, grid, area, +1, s);
       stage(1);
       if (!w.linked)
         store_pass<<<blocks(voxels), 256, 0, s>>>(a, grid);
@@ -443,8 +427,8 @@ struct mrlang_sense {
   }
 };
 
-size_t mrlang_sense_bits(void *plan, const MrlangTransform &how) {
-  return mrlang_sense::bits(*static_cast<cufinufft_plan_t<float> *>(plan), how);
+size_t mrlang_sense_bits(void *plan) {
+  return mrlang_sense::bits(*static_cast<cufinufft_plan_t<float> *>(plan));
 }
 
 void mrlang_sense_trim(void *plan) {
@@ -487,4 +471,34 @@ int mrlang_sense_execute(void *plan, const MrlangPlaces &at, const MrlangTransfo
     return 1;
   }
   return 0;
+}
+
+static const cufinufft_plan_t<float> &plan_of(void *plan) {
+  return *static_cast<cufinufft_plan_t<float> *>(plan);
+}
+
+int mrlang_sense_gather(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *grid, void *samples, int add, void *stream) {
+  const Points p = mrlang_sense::points(plan_of(plan), at, row, each);
+  return !mrlang_points::gather(p, static_cast<const cx *>(weights), static_cast<const cx *>(grid),
+                                static_cast<cx *>(samples), add != 0, 1, (cudaStream_t)stream);
+}
+
+int mrlang_sense_spread(void *plan, const MrlangPlaces &at, const void *weights, const void *row,
+                        int64_t each, const void *samples, void *grid, void *stream) {
+  const Points p = mrlang_sense::points(plan_of(plan), at, row, each);
+  const int threads = mrlang_nufft_tuned[MRLANG_NUFFT_THREADS];
+  return !mrlang_points::spread(p, static_cast<const cx *>(weights),
+                                static_cast<const cx *>(samples), static_cast<cx *>(grid), 1,
+                                (cudaStream_t)stream, threads ? threads : mrlang_points::kThreads);
+}
+
+int mrlang_sense_volume(void *plan, const MrlangPlaces &at, int64_t size[3], unsigned *touched,
+                        void *stream) {
+  return mrlang_sense::volume(plan_of(plan), at, size, touched, (cudaStream_t)stream);
+}
+
+int mrlang_sense_kernel(void *plan, int d, int64_t count, float *out) {
+  return cudaMemcpy(out, mrlang_sense::kernel(plan_of(plan), d), count * sizeof(float),
+                    cudaMemcpyDeviceToHost) != cudaSuccess;
 }

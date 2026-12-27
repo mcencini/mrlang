@@ -8,9 +8,10 @@ import pytest
 import torch
 from mrlang import _cost, _layout, _runtime
 from mrlang._apply import MissingKernel, _memref
-from mrlang._coils import CoilKernels, Made, kernels_to_maps
+from mrlang._coils import CoilKernels, Made, Served, kernels_to_maps
 from mrlang._lattice import Fold
 from mrlang._linop import FFT, resolved
+from mrlang._wave import _line_normal
 from test_frontend import _host_line_kernel
 
 KEEP = 6  # mrlang_lines_tune
@@ -84,9 +85,10 @@ def test_the_kernel_is_the_product(shape, storage, way, tmp_path):
     assert _rel(x, want) < 1e-6
 
 
+@pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("scaled", [False, True], ids=["alone", "scaled"])
 @pytest.mark.parametrize("shape", [(6, 10, 40), (5, 9, 21), (6, 6, 6)])
-def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
+def test_maps_made_where_they_are_used(shape, scaled, way, tmp_path):
     """Of k-space kernels, a piece at a time: against the maps they stand for."""
     kernels, w = cplx(3, 4, 5, 6), 0.2 + lines(shape)
     scale = lines((*shape[:2], 1), seed=5) + 0.5 * torch.ones(shape) if scaled else None
@@ -96,7 +98,7 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     if scaled:
         S = mr.Diagonal(scale)
         A = S @ A @ S
-    made = _host_line_kernel(A, tmp_path, define=["MRLANG_LINES_LIBRARY"])
+    made = _host_line_kernel(A, tmp_path, *WAYS[way])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
@@ -105,6 +107,9 @@ def test_maps_made_where_they_are_used(shape, scaled, tmp_path):
     want = (maps.conj() * torch.fft.ifft2(k, dim=(1, 2))).sum(0)
     given = [a for v in weights for a in _memref(resolved(v))]
     y = torch.full(shape, 7 + 0j)
+    if way != "processor" and shape[0] % 2:  # a length that a card leaves alone
+        assert fn(*_memref(x), *given, *_memref(y)) == 1
+        return
     assert fn(*_memref(x), *given, *_memref(y)) == 0
     assert _rel(y, want) < 1e-6
 
@@ -200,6 +205,39 @@ def _matrix(shape, rank, real, seed=5):
     )
 
 
+@pytest.mark.parametrize("rank", [1, 4])
+@pytest.mark.parametrize("way", ["card", "a thread a place"])
+def test_all_coils_of_a_few_places(way, rank, tmp_path, monkeypatch):
+    """strips.cuh, in pieces of 16, 16 and 8 places and of 2 coils and 1, against a
+    coil at a time."""
+    shape, coils = (6, 10, 40), 3
+    C = mr.Coils(cplx(coils, 1, *shape), (rank, *shape))
+    F = FFT(C.oshape, axes=(2, 3), centred=False)
+    mix = _layout._LineMix(_matrix(shape, rank, True)[..., None], C.oshape)
+    A = C.H @ F.H @ mix @ F @ C
+    if rank == 1:
+        C = mr.Coils(cplx(coils, *shape), shape)
+        F = FFT(C.oshape, axes=(1, 2), centred=False)
+        A = C.H @ F.H @ _layout._Lines(0.2 + lines(shape), C.oshape) @ F @ C
+    define, more = WAYS[way]
+    made = _host_line_kernel(A, tmp_path, [*define, "MRLANG_PIECE=16"], more)
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = [a for v in weights for a in _memref(resolved(v))]
+    x, got = cplx(*A.ishape, seed=1), []
+    for keep in (0, 1):
+        for strips in "01":
+            monkeypatch.setenv("MRLANG_STRIPS", strips)
+            y = cplx(*A.ishape, seed=6)
+            fn.library.mrlang_lines_tune(KEEP, keep)
+            assert fn(*_memref(x), *given, *_memref(y)) == 0
+            got.append(y)
+    fn.library.mrlang_lines_tune(KEEP, 0)
+    assert _rel(got[1], got[0]) < 1e-6 and _rel(got[3], got[2]) < 1e-6
+    assert _rel(got[2], got[0]) > 1e-2
+
+
 @pytest.mark.parametrize("real", [True, False], ids=["real", "complex"])
 @pytest.mark.parametrize(
     "storage", [None, torch.bfloat16, "kernels"], ids=["full", "pairs", "kernels"]
@@ -217,8 +255,6 @@ def test_with_a_basis(shape, storage, real, way, tmp_path):
         C = mr.Coils(maps, (rank, *shape), storage=storage)
     F = FFT(C.oshape, axes=(2, 3), centred=False)
     A = C.H @ F.H @ _layout._LineMix(w[..., None], C.oshape) @ F @ C
-    if way != "processor" and storage is None and type(C) is Made:
-        pytest.skip("a card makes the maps of a coil beside its kernels")
     made = _host_line_kernel(A, tmp_path, *WAYS[way])
     if made is None:
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
@@ -361,3 +397,51 @@ def test_a_solve_that_records_a_gradient_keeps_the_maps(solver, monkeypatch):
     asked.clear()
     mr.cg(N, b, iters=2)
     assert not asked
+
+
+@pytest.mark.parametrize("own", ["shared", "own", "each"])
+@pytest.mark.parametrize(
+    ("shape", "count"),
+    [((10, 12), 4), ((10, 12), 10), ((6, 10, 8), 4), ((6, 10, 8), 10)],
+)
+def test_a_wave_with_a_matrix_a_readout(shape, count, own, tmp_path):
+    """The last transform there, the matrix and the transform back as one pass
+    (middle.cuh), or as three for more coefficients than a block takes."""
+    d, over = len(shape), (*shape[:-1], 16)
+    sets = {"shared": 1, "own": count, "each": count // 2}[own]
+    maps = cplx(2, sets, *shape)
+    C = Served(maps, 2) if own == "each" else mr.Coils(maps, (count, *shape))
+    lead = () if own == "shared" else (count,)
+    psf = torch.exp(1j * cplx(*lead, *over[:-1], 1).real * cplx(16).real)
+    if d == 3:
+        psf = psf[..., :1, :] * psf[..., :1, :, :]
+    half = cplx(count, count, *shape[:-1], 1, seed=2)
+    G = torch.stack([half[i, j] for j in range(count) for i in range(j + 1)])
+    for i in range(count):
+        G[i + i * (i + 1) // 2] = G[i + i * (i + 1) // 2].real + 0j
+    made = _host_line_kernel(_line_normal(C, G, psf, False), tmp_path, [])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    given = []
+    for v in map(resolved, weights):
+        given += [v] if isinstance(v, int) else _memref(v)
+    x, full = cplx(count, *shape, seed=1), (2, count, *over)
+    A = (
+        FFT(full, axes=range(2, d + 1), centred=False)
+        @ mr.Diagonal(psf, full)
+        @ FFT(full, axes=d + 1, centred=False)
+        @ mr.Resize(full, (2, count, *shape))
+    )
+    images = maps.repeat_interleave(count // sets, 1) * x
+    k, out = A(images), torch.zeros(full, dtype=torch.complex64)
+    for j in range(count):
+        for i in range(j + 1):
+            w = G[i + j * (j + 1) // 2]
+            out[:, i] += w * k[:, j]
+            if i != j:
+                out[:, j] += w.conj() * k[:, i]
+    want = (maps.repeat_interleave(count // sets, 1).conj() * A.H(out)).sum(0)
+    y = torch.empty(count, *shape, dtype=torch.complex64)
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    assert _rel(y, want) < 1e-6

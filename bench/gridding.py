@@ -4,12 +4,13 @@
 each quarter of the scan.
 
     python bench/gridding.py [cuda|cpu] [who=mrlang|bartorch] [frames=500]
-        [coils=6] [samples=host|card] [inplace=1] [keep=FILE] [repeats=3]
+        [coils=6] [samples=host|card] [inplace=1] [keep=FILE] [repeats=3] [few=0|1]
 
 One library per process.  Peak: what the process takes in memory beyond the
 data it was given, of the host and of the card.  ``keep`` stores the result, or
 says how far it is from one already there.  The samples are noise, on which
-single precision shows most.
+single precision shows most.  ``few=0``: all nodes of the
+correlation's table, not half of them.
 """
 
 import pathlib
@@ -56,7 +57,10 @@ if given.get("samples", "host") == "card":
 shape = (n, n, n)
 
 if who == "mrlang":
+    from mrlang import _igrog as own
     from mrlang import tools
+
+    own._FEW = given.get("few", "1") == "1"
 
     def run():
         out = y if "inplace" in given else None
@@ -88,7 +92,8 @@ for _ in range(int(given.get("repeats", 3))):
     took.append(time.perf_counter() - start)
 print(
     f"| {who} | {device}, {torch.get_num_threads()} threads | {traj[..., 0].numel()} "
-    f"samples, {coils} coils | first {first:.2f} s, then {min(took):.2f} s | "
+    f"samples, {coils} coils | first {first:.2f} s, then "
+    f"{1e3 * min(took):.0f} to {1e3 * max(took):.0f} ms | "
     f"host +{high:.0f} MiB | card +{card[-1]:.0f} MiB |",
     flush=True,
 )

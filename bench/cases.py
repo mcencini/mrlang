@@ -518,6 +518,7 @@ def _training(c, maps, x, mask):
 
 KINDS = {
     "normal-points": (_points, _normal),
+    "normal-lines": (_lines, _normal),
     "normal-epi": (_echo_planar, _normal),
     "normal-igrog": (_gridded, _gridded_normal),
     "normal-cine": (_cine, _cine_normal),
@@ -541,6 +542,7 @@ OUT, FINE, TRUTH = "torch.fft, written out", "gridding at 1e-6", "the known imag
 EACH = "an iteration"
 _ALL = (
     Case("normal-points", (256, 256, 256), 8, reference=OUT),
+    Case("normal-lines", (40, 256, 256), 8, reference=OUT),  # few slices
     Case("normal-cine", (20, 384, 384), 8, reference=OUT),
     Case("normal-epi", (32, 432, 496), 12, reference=OUT),
     Case("ramp-epi", (32, 432, 496), 12, reference="its definition in float64"),

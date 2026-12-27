@@ -5,9 +5,12 @@ EXPORTS
     PyBool_FromLong
     PyBytes_FromStringAndSize
     PyCMethod_New
+    PyErr_Clear
+    PyErr_Fetch
     PyErr_Format
     PyErr_NoMemory
     PyErr_Occurred
+    PyErr_Restore
     PyErr_SetObject
     PyErr_SetString
     PyEval_RestoreThread
@@ -19,6 +22,7 @@ EXPORTS
     PyExc_ValueError DATA
     PyFloat_AsDouble
     PyFloat_FromDouble
+    PyList_GetItem
     PyLong_AsLong
     PyLong_AsLongLong
     PyLong_AsVoidPtr
@@ -28,6 +32,7 @@ EXPORTS
     PyModule_AddObject
     PyModule_Create2
     PyObject_Call
+    PyObject_CallFunctionObjArgs
     PyObject_CallMethodObjArgs
     PyObject_CallNoArgs
     PyObject_GetAttr
@@ -35,6 +40,7 @@ EXPORTS
     PyObject_IsTrue
     PyObject_RichCompareBool
     PyObject_SetItem
+    PySequence_GetItem
     PyTuple_GetItem
     PyTuple_New
     PyTuple_Pack
@@ -47,5 +53,6 @@ EXPORTS
     PyUnicode_FromString
     PyUnicode_InternFromString
     _Py_Dealloc
+    _Py_FalseStruct DATA
     _Py_NoneStruct DATA
     _Py_TrueStruct DATA

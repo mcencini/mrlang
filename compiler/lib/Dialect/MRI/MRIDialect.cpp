@@ -149,6 +149,25 @@ LogicalResult RampOp::verify() {
   return success();
 }
 
+#ifndef MRLANG_OPERATORS_ONLY
+LogicalResult DualRampOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  if (domain != getType().getCodomain() || !isa<ComplexType>(domain.getElementType()))
+    return emitOpError("needs complex data of one type, not ") << getType();
+  const int64_t rank = domain.getRank(), axis = getAxis();
+  if (rank < 4 || axis < rank - 3 || axis >= rank)
+    return emitOpError("needs pairs in front of three axes, and one of these, not ")
+           << axis << " of " << domain;
+  for (Value v : {getNumbers(), getBy()}) {
+    auto type = cast<RankedTensorType>(v.getType());
+    if (type.getRank() != 1 || !type.getElementType().isF64() ||
+        (!type.isDynamicDim(0) && type.getDimSize(0) != 3))
+      return emitOpError("needs three f64 (lo, hi, moved), not ") << type;
+  }
+  return success();
+}
+#endif
+
 //===----------------------------------------------------------------------===//
 // mri.pad
 //===----------------------------------------------------------------------===//
@@ -163,6 +182,30 @@ LogicalResult PadOp::verify() {
     return emitOpError("needs the ")
            << domain.getRank() << " domain sizes followed by the "
            << domain.getRank() << " codomain sizes";
+  if (getCorner() && getWraps())
+    return emitOpError("has its zeros in one place: corner or wraps");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// mri.grid
+//===----------------------------------------------------------------------===//
+
+LogicalResult GridOp::verify() {
+  RankedTensorType domain = getType().getDomain();
+  RankedTensorType codomain = getType().getCodomain();
+  auto weights = cast<RankedTensorType>(getWeights().getType());
+  const int64_t lead = getRows() ? 2 : 1;
+  if (weights.getRank() != 1 || weights.getElementType() != codomain.getElementType() ||
+      codomain.getRank() != 2 || domain.getRank() != 3 + lead ||
+      domain.getElementType() != codomain.getElementType())
+    return emitOpError("needs (coils, z, y, x) to (coils, samples) and weights (samples), with "
+                       "rows (coils, coefficients, z, y, x)");
+  if (getRows()) {
+    auto rows = cast<RankedTensorType>(getRows().getType());
+    if (rows.getRank() != 2 || rows.getElementType() != codomain.getElementType())
+      return emitOpError("needs rows (coefficients, parts) of the data's type");
+  }
   return success();
 }
 
@@ -626,6 +669,10 @@ LogicalResult EPGOp::verify() {
     return emitOpError("`formed` needs `pools`, at most one of which "
                        "exchanges and precesses beside the free water, and "
                        "takes neither `diffusion` nor `flow`");
+  if (getPeriod() &&
+      (getCapacity() != 1 || getExchange() || getDataRe() || getTotals()))
+    return emitOpError("`repeated` takes one order and one pool, and neither `fit` "
+                       "nor `back`");
   Type real = cast<MemRefType>(getT1().getType()).getElementType();
   if (!isa<FloatType>(real))
     return emitOpError("tissue maps must be real");
@@ -669,6 +716,23 @@ LogicalResult EPGOp::verify() {
       return failure();
   } else if (derivatives && (failed(check(getChain(), 2, real, "chain")) ||
                       failed(check(getJacobian(), 3, real, "jacobian"))))
+    return failure();
+  if (!getTotals())
+    return getByShims() || getByExchange()
+               ? emitOpError("`by_shims` and `by_exchange` belong to `back`")
+               : LogicalResult::success();
+  if (getDataRe() || getProjected() || getSpread() || getFormed() || !getB1())
+    return emitOpError("`back` takes the samples themselves and a B1 map, with a "
+                       "thread for each voxel and operators that are given");
+  if (static_cast<bool>(getShims()) != static_cast<bool>(getByShims()) ||
+      static_cast<bool>(getExchange()) != static_cast<bool>(getByExchange()))
+    return emitOpError("`back` needs `by_shims` exactly with `shims`, and "
+                       "`by_exchange` with `pools`");
+  if (failed(check(getTotals(), 2, Float64Type::get(getContext()), "totals")) ||
+      failed(check(getByTissue(), 2, real, "by_tissue")) ||
+      failed(check(getKept(), 2, real, "kept")) ||
+      (getByShims() && failed(check(getByShims(), 2, real, "by_shims"))) ||
+      (getByExchange() && failed(check(getByExchange(), 3, real, "by_exchange"))))
     return failure();
   return success();
 }

@@ -34,11 +34,8 @@ def _target(name: str, struct):
     return struct.system if name == "admm" else struct
 
 
-_KINDS = {
-    "cg": _native.EACH_CG,
-    "fista": _native.EACH_FISTA,
-    "admm": _native.EACH_ADMM,
-}
+def _address(struct) -> int:
+    return struct.address if hasattr(struct, "address") else ctypes.addressof(struct)
 
 
 def _given(c: _native.Each, b: torch.Tensor, x: torch.Tensor, n: int) -> None:
@@ -130,15 +127,13 @@ def solve(
     few = nested or parts
     normal = _Turning(parts) if items and nested is None else few.normal
 
-    def launch(name: str, pool: _native.Pool, struct, *args):
+    def launch(name: str, pool: _native.Pool, struct):
         turn = None
         if isinstance(normal, _Turning):
             turn = functools.partial(normal.turns.turn, _target(name, struct))
 
-        c = _native.Each(_native.parts_of(few, pool, turn), ctypes.addressof(struct))
-        c.kind, c.started = _KINDS[name], int(x0 is not None)
-        if name == "cg":
-            *_, c.iters, c.check = args
+        c = _native.Each(_native.parts_of(few, pool, turn), _address(struct))
+        c.kind, c.started = _native.EACH_LIST, int(x0 is not None)
         room = []
         if nested is not None:
             inner = c

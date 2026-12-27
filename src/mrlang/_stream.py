@@ -43,6 +43,7 @@ from ._call import extension
 from ._linop import (
     _DERIVED,
     FFT,
+    Coils,
     Dwt,
     LinearOperator,
     Mix,
@@ -271,11 +272,35 @@ def to_come(like: torch.Tensor, *ops) -> float:
     return sum(map(of, ops)) / max(like.numel() * like.element_size(), 1)
 
 
-def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> int:
+def needed(op, device: torch.device) -> int:
+    """Bytes that ``op`` takes on a card beside its input and output, where they are
+    counted: samples gridded back and forth, a coil and a coefficient at a time on one
+    fine grid.  Otherwise -1, and two arrays of the solver are assumed.  That is far
+    more than a grid with a basis of rank 4 needs."""
+    from ._nufft import NUFFT
+
+    split = find_split(op) if isinstance(op, LinearOperator) else None
+    if device.type != "cuda" or split is None:
+        return -1
+    core = list(_plain(split.core))
+    grids = [f for f in core if isinstance(f, NUFFT)]
+    maps = [f for f in core if isinstance(f, Coils)]
+    if len(grids) != 2 or len(core) > len(grids) + len(maps):
+        return -1
+    if any(len(f.spatial) < 3 for f in grids):  # planes: many in one call
+        return -1
+    made = max((getattr(f, "_inflated_bytes", 0) for f in maps), default=0)
+    return grids[0].gridded.held + made
+
+
+def apart(
+    like: torch.Tensor, vectors: float, device: torch.device, parts, need: int = -1
+) -> int:
     """How many of a solver's arrays stay in host memory while it runs on the
     card ``device``: none where its ``vectors`` arrays like ``like`` fit beside
-    what the operator needs, else the first of ``parts``, sizes in arrays like
-    ``like``, until the rest does (``waiting`` in runtime/common/budget.h)."""
+    the bytes the operator needs (``needed``), else the first of ``parts``, sizes in
+    arrays like ``like``, until the rest does (``waiting`` in runtime/common/budget.h).
+    """
     if device.type != "cuda":
         return 0
     s, solve = _SETTINGS.get(), _SOLVE.get()
@@ -285,7 +310,7 @@ def apart(like: torch.Tensor, vectors: float, device: torch.device, parts) -> in
     )
     budget = _allowed(free, own, s) - (solve.state if inside else 0)
     one = max(like.numel() * like.element_size(), 1)
-    return extension().waiting(vectors, tuple(parts), one, budget)
+    return extension().waiting(vectors, tuple(parts), one, budget, need)
 
 
 #: An image of this size does not wait on the card for its gradient.
@@ -983,17 +1008,31 @@ def _flat(split: Split) -> bool:
 def _line_volumes(split: Split, device: torch.device) -> int:
     """Bytes the one line kernel of a split keeps between its passes, whatever
     the number of entries."""
-    if not split.zero_filled:
-        plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
-        folds = [f for f in plain if type(f).__name__ == "Fold"]
+    plain = [f.op if isinstance(f, _Adjoint) else f for f in split.core]
+    folds = [f for f in plain if type(f).__name__ == "Fold"]
+    if folds or not split.zero_filled:
+        threads = torch.get_num_threads()
+        # A convolution along the readout (``_lattice._convolved``) is of the sums.
+        if folds and split.zero_filled and device.type == "cpu":
+            first, other = folds[0], folds[1] if len(folds) > 2 else None
+            readout, last = first.oshape[-1], first.axis + first.onto.shape[-1] - 1
+            axes = [f.axes[0] for f in plain if isinstance(f, FFT)]
+            along = next((a for a in axes if a + 1 < len(first.oshape)), last)
+            lines = first.oshape[along] * (other.many if other else 1)
+            return extension().fold_sums(lines, readout, split.count, threads)
         if folds and device.type == "cpu":
             spans = [(f.ishape, f.axis, f.axis + f.onto.shape[-1]) for f in folds]
             planes = tuple(shape[a:b] for shape, a, b in spans)
             inside = any(b == len(shape) for shape, _, b in spans)
-            return extension().fold_volumes(planes, inside, torch.get_num_threads())
+            return extension().fold_volumes(planes, inside, threads)
         if folds:  # ``in_three`` of fold.cuh: the sums of a few coils, else nothing
             first = folds[0]  # and its adjoint, or two and theirs
-            if len(folds) > 2 or not any(isinstance(f, FFT) for f in plain):
+            short = split.zero_filled or any(isinstance(f, FFT) for f in plain)
+            if len(folds) > 2 and split.zero_filled:  # the acquired lines, of a few
+                sets = folds[1].many
+                some = min(max(first.many * sets, 4), split.count)
+                return 8 * math.prod(first.oshape) // (split.count * sets) * some
+            if len(folds) > 2 or not short:
                 return 0
             some = first.many // 2 if first.many >= 4 else 1
             return 8 * math.prod(first.oshape) // split.count * min(some, split.count)
@@ -1173,16 +1212,21 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
 
 
-def _added(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor, run_whole) -> None:
-    """``acc += op(x)`` inside the kernel, for an ``op`` whose kernel can."""
-    from . import _runtime
-
-    before = dict(_runtime.LINE_CALLS)
-    with _runtime.adding(acc.device):
-        y = run_whole(op, x, out=acc)
-    ran = {k: n - before[k] for k, n in _runtime.LINE_CALLS.items()}
-    if y is not acc or ran != {"fused": 1, "plain": 0}:
-        raise RuntimeError("a slab did not add into the answer")
+@functools.cache
+def _driver() -> tuple[int, ...]:
+    """The addresses of the driver's functions in ``Driver`` (runtime/python/walk.h)."""
+    lib = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+    names = (
+        "cuEventCreate",
+        "cuEventDestroy_v2",
+        "cuEventRecord",
+        "cuStreamWaitEvent",
+        "cuEventSynchronize",
+        "cuStreamSynchronize",
+        "cuMemcpyHtoDAsync_v2",
+        "cuMemcpyDtoHAsync_v2",
+    )
+    return tuple(ctypes.cast(lib[name], ctypes.c_void_p).value for name in names)
 
 
 def _takes(acc: torch.Tensor | None) -> bool:
@@ -1227,6 +1271,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
         c.input_on_host,
     )
     if skey not in split.cache:
+        stream = torch.cuda.Stream(device) if two else None
         split.cache[skey] = (
             [
                 [
@@ -1243,75 +1288,29 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
                 if c.input_on_host
                 else None
             ),
-            # As bartorch's `struct bartorch_stage` (src/csrc/abi/cuda.c) and
-            # `struct slab_walk` (src/csrc/ops/sense.c): the copy stream and
-            # the events that say a buffer is no longer read belong to the
-            # operator and last from one application to the next, and so
-            # does the record of which slab each buffer holds.
+            # The copy stream, the events that say a buffer is no longer read, and
+            # which slab each buffer holds, belong to the operator and last from
+            # one application to the next (runtime/python/walk.h).
             {
-                "stream": torch.cuda.Stream(device) if two else None,
-                "released": [None] * buffers,
-                "holds": [-1] * buffers,
-                "reverse": False,
+                "stream": stream,
+                "walk": extension().Walk(
+                    c.slabs,
+                    c.slab,
+                    split.count,
+                    split.sliced,
+                    stream.cuda_stream if two else None,
+                    _driver() if cuda else (),
+                ),
+                "launches": [None] * c.slabs,
+                "calls": 0,
+                "versions": None,
+                "mark": 0,
             },
         )
     stage_w, stage_x, kept = split.cache[skey]
-    copies = kept["stream"]
-    main = torch.cuda.current_stream(device) if cuda else None
-    if two:
-        # Whatever is queued on the main stream comes first.  New staging
-        # buffers may be memory that queued work has not finished with:
-        # without this wait the copies were overwritten (wrong results in
-        # about 1 application in 5,000 on an RTX 4060, 19 in 20 when forced).
-        # bartorch does the same on entry (`bartorch_cuda_wait_for_stream`,
-        # src/csrc/abi/cuda.c).
-        copies.wait_stream(main)
-    ready: list = [None] * buffers
-    released, holds = kept["released"], kept["holds"]
-    # Every application walks the same slabs, so one that starts where the
-    # one before ended finds that slab of the weights already on the card:
-    # taken in alternate directions, each application after the first saves
-    # one crossing (bartorch's slab walk, src/csrc/ops/sense.c).
-    order = list(range(c.slabs))
-    if kept["reverse"]:
-        order.reverse()
-    if c.slabs > 1 and (c.host or stage_x is not None):
-        kept["reverse"] = not kept["reverse"]
 
     def bounds(k):
         return k * c.slab, min((k + 1) * c.slab, split.count)
-
-    def stage(k):
-        a, b = bounds(k)
-        buf = k % buffers
-        if not (c.host or stage_x):
-            return
-        # The weights of this slab are there already, unless they have been
-        # written to since (PyTorch counts its own in-place writes; after a
-        # write it cannot see, through NumPy for one, call mr.release).
-        mark = (k, *(w._version for w in c.host))
-        here = holds[buf] == mark
-        ready[buf] = None
-        if here and stage_x is None:
-            return
-        holds[buf] = mark
-        if two:
-            with torch.cuda.stream(copies):
-                if released[buf] is not None:
-                    copies.wait_event(released[buf])  # the slab that used it is done
-                if not here:
-                    for dst, src in zip(stage_w[buf], c.host, strict=True):
-                        dst[: b - a].copy_(src[a:b], non_blocking=True)
-                if stage_x is not None:
-                    stage_x[buf][: b - a].copy_(x[a:b], non_blocking=True)
-                ready[buf] = torch.cuda.Event()
-                ready[buf].record(copies)
-        else:
-            if not here:
-                for dst, src in zip(stage_w[buf], c.host, strict=True):
-                    dst[: b - a].copy_(src[a:b])
-            if stage_x is not None:
-                stage_x[buf][: b - a].copy_(x[a:b])
 
     def whole(w):  # small weights without the axis: moved once and kept
         if w.device == device:
@@ -1367,79 +1366,55 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
             device=home,
             pin_memory=bool(cuda and home.type == "cpu"),
         )
-    acc, sure = None, False
+    acc = None
     if onto is not None and split.summed and not split.post and _takes(onto):
         acc = onto if onto.device == device else None
-    onto = acc
-    from ._apply import add_last, last_adds, one_kernel
-    from ._runtime import LINE_CALLS, can_add
+    from . import _apply
 
-    calls = kept["calls"] = kept.get("calls", 0) + 1
-    pending: list = []  # slabs on their way back to the host
-    if two:
-        stage(order[0])
-    for t, k in enumerate(order):
-        a, b = bounds(k)
-        buf = k % buffers
-        if not two:
-            stage(k)  # one buffer: filled when the slab before it is done with it
-        elif t + 1 < c.slabs:
-            stage(order[t + 1])  # crosses while slab k is computed
-        if two and ready[buf] is not None:
-            main.wait_event(ready[buf])
-        if split.sliced:
-            xin = stage_x[buf][: b - a] if stage_x is not None else x[a:b]
-        else:
-            xin = x
+    # What runs a slab without this module: known once it has run, and only for
+    # slabs whose kernels take the same weights every time.
+    short = run_whole is _apply._run
+    launches = kept["launches"] if short else [None] * c.slabs
+    kept["calls"] += 1
+    calls = kept["calls"]
+
+    def slab(k, xin, target, add):
         op_k = slab_op(k)
-        for f in _plain(op_k._factors()):  # maps kept as kernels: made now
-            if hasattr(f, "_inflate"):
-                f._inflate((id(c), calls, k))
-        piece = None
-        if split.summed and sure and b - a == c.slab:
-            _added(op_k, xin, acc, run_whole)
-        elif split.summed and _takes(acc) and last_adds(op_k, xin):
-            add_last(op_k, xin, acc)
-        elif onto is not None:
-            piece = run_whole(op_k, xin, out=onto, add=True)
-            piece = None if piece.data_ptr() == onto.data_ptr() else piece
-        else:
-            can_add(device)  # what earlier kernels said is forgotten
-            ran = LINE_CALLS["fused"], LINE_CALLS["plain"]
-            if split.summed:
-                target = into if acc is None else None
-            else:  # where it goes, if that is on this device
-                target = out[a:b] if out.device == device else None
-            piece = run_whole(op_k, xin, out=target)
-            if split.summed and acc is None and b - a == c.slab:
-                # The next slabs of this size are the same kernel, which has
-                # said whether it can add to what is there.
-                now = LINE_CALLS["fused"], LINE_CALLS["plain"]
-                once = now == (ran[0] + 1, ran[1]) and one_kernel(op_k, xin)
-                sure = once and piece.is_contiguous() and can_add(device)
-        if two:
-            released[buf] = torch.cuda.Event()
-            released[buf].record(main)
-        if piece is None:
-            pass  # in ``acc`` already
-        elif split.summed:
-            acc = piece if acc is None else acc.add_(piece)
-        elif out.device == piece.device:
-            if piece.data_ptr() != target.data_ptr():
-                out[a:b] = piece
-        else:
-            if len(pending) >= 2:
-                pending.pop(0)[1].synchronize()
-            out[a:b].copy_(piece, non_blocking=True)
-            done = torch.cuda.Event()
-            done.record(main)
-            pending.append((piece, done))
-        del piece
-    for _, done in pending:
-        done.synchronize()
-    if two:
-        copies.synchronize()
-    result = acc if split.summed else out
+        made = [f for f in _plain(op_k._factors()) if hasattr(f, "_inflate")]
+        for f in made:  # maps kept as kernels: made now
+            f._inflate((id(c), calls, k))
+        if add and _apply.last_adds(op_k, xin):
+            _apply.add_last(op_k, xin, target)
+            return target
+        y = run_whole(op_k, xin, out=target, add=add)
+        if short and not made and "again" in op_k._kept:
+            launches[k] = op_k._kept["again"][0]
+        return y
+
+    # The weights of a slab are there already, unless they have been written to
+    # since (PyTorch counts its own in-place writes; after a write it cannot see,
+    # through NumPy for one, call mr.release).
+    versions = [w._version for w in c.host]
+    if versions != kept["versions"]:
+        kept["versions"], kept["mark"] = versions, kept["mark"] + 1
+    places = tuple(
+        (*w, *(stage_x[i : i + 1] if stage_x else ())) for i, w in enumerate(stage_w)
+    )
+    with torch.cuda.device(device) if cuda else contextlib.nullcontext():
+        made = kept["walk"].run(
+            x,
+            out,
+            acc,
+            into if split.summed else None,
+            out is not None and out.device != device,
+            (*c.host, x) if stage_x else tuple(c.host),
+            places,
+            launches,
+            slab,
+            kept["mark"],
+            torch.cuda.current_stream(device).cuda_stream if cuda else None,
+        )
+    result = made if split.summed else out
     if split.post:
         result = run_whole(
             _cached(split, "post", lambda: _product(split.post)), result.to(device)

@@ -10,14 +10,15 @@
  * them the first axis, there and back, with the middle (`turn`).  Between the trips
  * frequency j of part r lies in row j + W r, so that every trip writes what it read.
  *
- * The same trick as in nufft_trips.cuh.  A40, 8 coils, by five passes and by three, ms:
+ * The same trick as in grid.cuh.  A40, 8 coils, by five passes and by three, ms:
  * 128^3 3.59, 2.76; 160^3 6.96, 5.96; 192^3 12.9, 9.8; 240^3 23.2, 21.4; 256^3 27.0, 23.2;
- * 192 x 256^2 20.4, 17.3; the eight frequency sets of a radial scan at 192^3 105.9, 78.2.
+ * 192 x 256^2 20.4, 17.3; 128 x 256^2 13.7, 11.1; the eight frequency sets of a radial scan at 192^3 105.9, 78.2.
  * The volume between the trips is the same one, and so is the memory. */
 #ifndef MRLANG_CUBE_CUH
 #define MRLANG_CUBE_CUH
 
 #include "lines.cuh"
+#include "between.h"
 #include "short.h"
 
 #if defined(__CUDACC__) && !defined(MRLANG_LINES_LIBRARY) && !defined(MRLANG_LINES_DX)
@@ -37,10 +38,15 @@ struct Cube {
 #define MRLANG_CUBE_LEAST ((size_t)1 << 20)
 #endif
 
-enum { CUBE_COLUMNS = mrlang::planes::CUT_COLUMNS };
+/* Places of a row beside each other in the pass that turns back: two sectors of the cache
+ * where a block has the room, else one. */
+enum { FEW = mrlang::planes::CUT_COLUMNS, MORE = 2 * FEW };
 
-/* Rows of a plane, W apart by S, with the image.  Its values pass through the tile one a
- * thread: W of them and their weights do not fit a thread's registers. */
+/* Rows of a plane, W apart by S, with the image.  Its values pass through the tile, a few of
+ * them asked for at once (`ahead`): W of them and their weights do not fit a thread's
+ * registers.  A40, this pass alone with a full map, the way there, one by one and by 4,
+ * ms: 192^3 0.353, 0.326; 256^3 0.882, 0.811.  Both ways then go at the memory's speed, 520
+ * to 550 GB/s: only fewer bytes would make them faster. */
 template <unsigned W, bool FORWARD, class Op>
 MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along, const Op& op, cplx* grid, cplx* smem,
 		unsigned plane, unsigned part, unsigned tid, unsigned nthreads)
@@ -73,32 +79,68 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 		MRLANG_SYNC();
 	};
 
+	/* The maps of eight voxels of a row at once, where a pass makes them: what `each` does
+	 * with a place of the row, its row and the map there. */
+	const auto shared = [&](auto each) {
+
+		if constexpr (makes_maps<Op>::value) {
+
+			if (!op.maps().shared(P))
+				return false;
+
+			for (Walk w(P / 8, tid, nthreads); w.row < W; w.next()) {
+
+				cplx map[8];
+
+				op.maps().eight(plane, part + m.S * w.row, w.col, map);
+
+				MRLANG_UNROLL
+				for (unsigned j = 0; j < 8; j++)
+					each(w.col + j * (P / 8), w.row, map[j]);
+			}
+
+			return true;
+		}
+
+		return false;
+	};
+
 	if constexpr (FORWARD) {
 
-		for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+		const bool done = shared([&](unsigned x, unsigned row, cplx map) {
 
-			const unsigned y = part + m.S * w.row;
+			const unsigned y = part + m.S * row;
 
-			tile[(size_t)w.col * Q + w.row] = load_at(op, (first + y) * P + w.col, plane, y, w.col, 0);
-		}
+			if constexpr (makes_maps<Op>::value)
+				tile[(size_t)x * Q + row] = op.load((first + y) * P + x, plane, y, x, map);
+		});
+
+		if (!done)
+			ahead(W, P, tid, nthreads,
+				[&](unsigned row, unsigned x) {
+
+					const unsigned y = part + m.S * row;
+
+					return load_at(op, (first + y) * P + x, plane, y, x, 0);
+				},
+				[&](unsigned row, unsigned x, cplx v) { tile[(size_t)x * Q + row] = v; });
 
 		MRLANG_SYNC();
 		beside();
 		forward(tile, Q, W, l, turns, P, tid, nthreads);
 	}
 
-	for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+	const auto there = [&](unsigned row, unsigned x) -> cplx& { return grid[(first + row + W * part) * P + x]; };
+	const auto here = [&](unsigned row, unsigned x) -> cplx& { return tile[(size_t)spot(l, x) * Q + row]; };
 
-		cplx& there = grid[(first + w.row + W * part) * P + w.col];
-		cplx& here = tile[(size_t)spot(l, w.col) * Q + w.row];
+	if constexpr (FORWARD) {
 
-		if (FORWARD)
-			there = here;
-		else
-			here = there;
-	}
+		for (Walk w(P, tid, nthreads); w.row < W; w.next())
+			there(w.row, w.col) = here(w.row, w.col);
 
-	if constexpr (!FORWARD) {
+	} else {
+
+		ahead(W, P, tid, nthreads, there, [&](unsigned row, unsigned x, cplx v) { here(row, x) = v; });
 
 		MRLANG_SYNC();
 		inverse(tile, Q, W, l, turns, P, tid, nthreads);
@@ -107,7 +149,15 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 
 		double sum = 0.;
 
-		for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
+		const bool done = shared([&](unsigned x, unsigned row, cplx map) {
+
+			const unsigned y = part + m.S * row;
+
+			if constexpr (makes_maps<Op>::value)
+				sum += op.store((first + y) * P + x, tile[(size_t)x * Q + row], plane, y, x, map);
+		});
+
+		for (Walk w(P, tid, nthreads); !done && (w.row < W); w.next()) {
 
 			const unsigned y = part + m.S * w.row;
 
@@ -118,12 +168,16 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 	}
 }
 
-/* Along the first axis for CUBE_COLUMNS places of a row and S rows, the middle, and back. */
-template <unsigned S, class Op>
+/* Along the first axis for T places of a row and S rows, the middle, and back.  The middle
+ * is done within the last butterflies there and the first back: two trips through
+ * the tile less, and a thread asks for the weights of 16 (or 8) frequencies at once.  One after
+ * the other they were waited for one by one, longer than the transforms took: A40, this
+ * pass alone, ms: 192^3 0.361 to 0.282, 256^3 0.909 to 0.804 (without any transform 0.304 and 0.807). */
+template <unsigned S, unsigned T, class Op>
 MRLANG_DEVICE void cube_turn(const Cube& m, const cplx* table, const Op& op, cplx* grid, cplx* smem,
 		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
 {
-	constexpr unsigned T = CUBE_COLUMNS, all = S * T;
+	constexpr unsigned all = S * T;
 	const Light l = m.first;
 	const unsigned P = l.P, nx = m.P[2], x0 = bx * T;
 	const Row Q = row_across(all);
@@ -155,24 +209,17 @@ MRLANG_DEVICE void cube_turn(const Cube& m, const cplx* table, const Op& op, cpl
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, all, l, turns, P, tid, nthreads);
 
-	for (Walk w(all, tid, nthreads); w.row < P; w.next()) {
+	const auto start = [&](unsigned c) {
 
-		const unsigned c = w.col % T, y = part + m.W * (w.col / T);
+		const unsigned x = (x0 + c % T < nx) ? x0 + c % T : nx - 1;	/* past the row: values nobody stores */
 
-		if (x0 + c >= nx)
-			continue;
+		return BesideAt{ 0, period(m.P[1], part + m.W * (c / T), m.centred), period(nx, x, m.centred) };
+	};
 
-		const unsigned kz = period(P, w.row, m.centred), ky = period(m.P[1], y, m.centred), kx = period(nx, x0 + c, m.centred);
-		cplx& v = tile[(size_t)spot(l, w.row) * Q + w.col];
+	const auto mid = [&](BesideAt a, cplx v) { return mid_at(op, a.f * plane + (size_t)a.q * nx + a.x, v, a.f, a.q, a.x, 0); };
 
-		v = mid_at(op, kz * plane + (size_t)ky * nx + kx, v, kz, ky, kx, 0);
-	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, all, l, turns, P, tid, nthreads);
-	MRLANG_SYNC();
+	there_and_back(tile, Q, all, l, turns, P, m.centred, all, tid, nthreads, start, middle_of(mid));
 
 	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
 
@@ -200,11 +247,11 @@ __global__ MRLANG_REGISTERS(Heavy) void cube_side_kernel(Cube m, const cplx* tab
 	cube_side<W, FORWARD>(m, table, along, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
-template <unsigned S, class Op>
+template <unsigned S, unsigned T, class Op>
 __global__ MRLANG_REGISTERS(Heavy) void cube_turn_kernel(Cube m, const cplx* table, Op op, cplx* grid)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	cube_turn<S>(m, table, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	cube_turn<S, T>(m, table, op, grid, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 }
 
 /* `go` with W or S as a number of the code. */
@@ -242,6 +289,12 @@ inline size_t cube_most(void)
 	}
 
 	return (size_t)most;
+}
+
+/* FEW or MORE, for lines of P points and S of them beside each place. */
+inline unsigned cube_columns(unsigned P, unsigned S)
+{
+	return (FEW == tune().strided) ? (unsigned)FEW : (unsigned)mrlang::planes::cut_columns(P, S, cube_most());
 }
 
 /* How a volume is taken, W = 0 where by the five passes: zero-filled, several
@@ -287,19 +340,26 @@ bool launch_cube_side(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 	return true;
 }
 
-template <unsigned S, class Op>
-bool launch_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
+template <unsigned S, unsigned T, class Op>
+bool launch_cube_columns(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 {
-	static const Room room = room_of(cube_turn_kernel<S, Op>);
-	const size_t shared = shared_of(m.P[0], S * CUBE_COLUMNS);
+	static const Room room = room_of(cube_turn_kernel<S, T, Op>);
+	const size_t shared = shared_of(m.P[0], S * T);
 	const cplx* table = twiddles(m.P[0]);
 
 	if ((nullptr == table)
-			|| (cudaSuccess != cudaFuncSetAttribute(cube_turn_kernel<S, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
+			|| (cudaSuccess != cudaFuncSetAttribute(cube_turn_kernel<S, T, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 		return false;
 
-	cube_turn_kernel<S, Op><<<dim3((m.P[2] + CUBE_COLUMNS - 1) / CUBE_COLUMNS, m.W), cube_threads(m.P[0] * S * CUBE_COLUMNS, room), shared, stream>>>(m, table, op, grid);
+	cube_turn_kernel<S, T, Op><<<dim3((m.P[2] + T - 1) / T, m.W), cube_threads(m.P[0] * S * T, room), shared, stream>>>(m, table, op, grid);
 	return true;
+}
+
+template <unsigned S, class Op>
+bool launch_cube_turn(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
+{
+	return (MORE == cube_columns(m.P[0], S)) ? launch_cube_columns<S, MORE>(m, op, grid, stream)
+						: launch_cube_columns<S, FEW>(m, op, grid, stream);
 }
 
 template <bool FORWARD, class Op>

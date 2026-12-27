@@ -46,6 +46,13 @@ static int among(const Folded& f, const Map& map)
 
 	Length l = {};
 
+	/* The convolution is a pass between two others, in place. */
+	if ((nullptr != f.along_x) && ((f.filled < f.nx) || !length_of(f.filled, &l) || (0 == tile_of(f.filled))))
+		return 1;
+
+	if (!f.transformed && (nullptr != f.along_x))
+		return in_three_any(f, l, nullptr, map, stream());
+
 	if (!f.transformed)
 		switch (M) {
 #define X(m) case m: return directly<m>(f, map, stream());
@@ -72,7 +79,8 @@ static int among(const Folded& f, const Map& map)
 
 #define X(b, m) \
 	if ((b == B) && (m == M)) \
-		return folded<b, m>(f, l, table, map, stream());
+		return (nullptr == f.along_x) ? folded<b, m>(f, l, table, map, stream()) \
+			: folded_and_along<b, m>(f, l, table, map, stream());
 
 	MRLANG_FOLDS_BY_PART(X)
 #undef X

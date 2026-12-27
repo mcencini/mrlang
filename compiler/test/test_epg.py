@@ -119,6 +119,93 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
                     assert ((got[a, b] - want[a, b]).abs() < 3e-6 * scale).all()
 
 
+@pytest.mark.parametrize("shaped", [False, True])
+@pytest.mark.parametrize("turns", [1, 2, 4])  # pulses, and samples, in a period
+@pytest.mark.parametrize("coefficients", [None, 3, "means"])
+@pytest.mark.parametrize(
+    "unknown", [("T1", "T2"), ("T1", "T2", "B1"), ("B0", "inv_efficiency", "T1")]
+)
+def test_a_period_as_one_matrix(card_version, shaped, turns, coefficients, unknown):
+    """A balanced train through the matrix of its period, on both, against the same
+    train pulse by pulse."""
+    pulses, n = 61, 21
+    train = mr.Train().invert().wait(5e-3)
+    how = (mr.PulseShape.sinc(1.0, 4.0),) if shaped else ()
+    for i in range(pulses):
+        phase = 2 * math.pi * (i % turns) / turns
+        train.pulse(0.6, phase, *how).wait(1e-3).sample(phase).wait(2e-3)
+    train.spoil().wait(3e-3).pulse(0.3).sample()  # and another end
+    sequence = mr.EPGSequence(train, states=1, **{"slice_samples": 3} if how else {})
+    maps = {
+        "T1": torch.linspace(300, 3000, n),
+        "T2": torch.linspace(20, 300, n),
+        "B1": torch.linspace(0.7, 1.2, n),
+        "B0": torch.linspace(-80, 60, n),
+        "inv_efficiency": torch.linspace(0.7, 1.0, n),
+    }
+    torch.manual_seed(3)
+    B = None
+    if coefficients == "means":
+        B = torch.zeros(12, pulses + 1, dtype=torch.complex64)
+        for i in range(12):
+            B[i, 5 * i : 5 * i + 5] = 0.2
+    elif coefficients:
+        B = torch.randn(coefficients, pulses + 1, dtype=torch.complex64)
+    known = {k: maps[k] for k in ("T1", "T2") if k not in unknown}
+    M = sequence.operator((n,), *unknown, basis=B, known=known)
+    x = M.initial(1 - 0.5j, **{k: maps[k] for k in unknown})
+    asked = []
+    form = _epg.epg_form
+
+    def spell(*args, repeated=False, **how):
+        asked.append(repeated)
+        return form(*args, repeated=repeated, **how)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_epg, "simulated", lambda *a: False)
+        patch.setattr(_epg, "REPEATED", False)
+        want = M._simulate(x, True)
+        patch.setattr(_epg, "REPEATED", True)
+        patch.setattr(_epg, "epg_form", spell)
+        for on in (False, True):
+            card_version["on"] = on
+            got = M._simulate(x, True)
+            card_version["on"] = False
+            assert asked and all(asked)
+            for i in range(want.shape[1]):
+                off = (got[:, i] - want[:, i]).norm() / want[:, i].norm()
+                assert off < 1e-5
+
+
+@pytest.mark.parametrize("wrt", [(), ("T1", "T2"), ("B1",)])
+@pytest.mark.parametrize("what", ["", "flow and diffusion", "pool B", "bound pool"])
+@pytest.mark.parametrize("name", ["one axis", "mrf", "shaped"])
+def test_the_way_back_agrees(monkeypatch, tmp_path, name, what, wrt):
+    """The card's gradient by the train and the tissue, whose states are dephased in
+    place, against the processor's, where they go from one buffer to the other."""
+    sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src" / "tests"))
+    from mrlang import _adjoint
+    from test_models import design, tissue_with
+
+    make, numbers = design(name)
+    tissue = tissue_with(what, 21)
+    tables = make(*numbers).tables_to_differentiate(tuple(tissue))
+    g = torch.Generator().manual_seed(2)
+    shape = (tables.samples, 1 + len(wrt), 21)
+    cotangent = torch.randn(shape, dtype=torch.complex64, generator=g)
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    train, by = _adjoint._back(tables, tissue, cotangent, wrt)
+    how = "lanes=1 unroll-orders=true threads-as-lanes=true"
+    passes = [f"--mri-lower-epg={how}", *_compile._EPG_CPU[1:]]
+    monkeypatch.setattr(_compile, "_EPG_CPU", passes)
+    monkeypatch.setattr(_adjoint, "ONE_BY_ONE", ("cpu",))
+    train_, by_ = _adjoint._back(tables, tissue, cotangent, wrt)
+    assert (train - train_).norm() < 2e-6 * train.norm()
+    for k in by:
+        assert (by[k] - by_[k]).norm() < 1e-4 * by[k].norm() + 1e-9, k
+
+
 # On the stack, and spread over threads that hold an order each, or two.
 @pytest.mark.parametrize("size", [(12, 0), (40, 0), (16, 16), (64, 32)])
 @pytest.mark.parametrize(
@@ -308,6 +395,9 @@ def test_ill_formed_simulations_are_refused(tmp_path):
     run(_epg.epg_form((6, 9), True, True, False, 0, "flow+diffusion"))
     with pytest.raises(_compile.CompileError, match="`flow` needs"):
         run(flowing.replace("phased, ", ""))
+    repeated = _epg.epg_form((1,), True, True, False, 0, repeated=True)
+    with pytest.raises(_compile.CompileError, match="takes one order"):
+        run(repeated.replace("capacity = 1", "capacity = 12"))
     without = _epg.epg_form((1,), False, False, False, 0)
     with pytest.raises(_compile.CompileError, match="needs a B1 map"):
         run(without.replace("array<i64: 1>", "array<i64: 2>"))

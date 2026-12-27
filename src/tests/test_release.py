@@ -11,7 +11,7 @@ import pytest
 import torch
 from mrlang._apply import Plan
 from mrlang._linop import LinearOperator, _Compose, adjoint_pair, bare, same
-from mrlang._runtime import rigid_library
+from mrlang._runtime import shots_library
 from mrlang._stream import Split
 from mrlang._wavelet import AnyWavelet
 from test_algebra import DEVICES, cplx
@@ -126,7 +126,7 @@ def posed(device, live=False, **more):
 
 
 # As every other module that is not built yet: without its tests.
-if rigid_library("cuda" if torch.cuda.is_available() else "cpu") is not None:
+if shots_library("cuda" if torch.cuda.is_available() else "cpu") is not None:
     OPERATORS |= {
         "rigid transform": lambda d: mr.RigidTransform(
             (N, N, N), (1, 1, 1), shift=torch.ones(3)

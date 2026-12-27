@@ -174,6 +174,19 @@ class _Bank(Later):
         return self.made
 
 
+class Reshaped(Later):
+    """The maps of a :class:`_Bank` as a tensor of another shape: one set for both."""
+
+    def __init__(self, bank: _Bank, shape: Sequence[int]) -> None:
+        self.bank, self.shape = bank, tuple(shape)
+
+    def _moved(self, move) -> Reshaped:
+        return Reshaped(self.bank._moved(move), self.shape)
+
+    def make(self) -> torch.Tensor:
+        return self.bank.make().view(self.shape)
+
+
 class CoilKernels(Coils):
     """:class:`Coils` with the sensitivities given as k-space kernels
     ``(coils, *size)`` (see :func:`coil_kernels`).
@@ -251,6 +264,11 @@ class CoilKernels(Coils):
         if key not in self._scratch:
             self._scratch[key] = self.scale.to(device)
         return self._scratch[key]
+
+    def on(self, device: torch.device) -> CoilKernels:
+        """The same with what it keeps on ``device``."""
+        kernels, scale = self.kernels.to(device), self._scale_on(device)
+        return CoilKernels(kernels, self.ishape, self.oversampling, scale)
 
     #: What the memory planner adds per coil of a slab: its maps.
     @property
@@ -336,6 +354,76 @@ class _Slab(Coils):
         )
 
 
+class Served(Coils):
+    """Coils of images of which ``rank`` one behind the other share a map: the
+    coefficients of slices excited together.  Of ``(sets * rank, *spatial)`` images,
+    with maps ``(coils, sets, *spatial)``, which are not repeated; ``spatial``: where
+    the maps have axes of size one that the images do not.  A few kernels read
+    them so (``each`` of ``mri.multiply``); alone it is no kernel."""
+
+    _each = True
+
+    def __init__(self, maps: torch.Tensor, rank: int, storage=None, spatial=()) -> None:
+        coils, sets = maps.shape[:2]
+        spatial = tuple(spatial) or tuple(maps.shape[2:])
+        Multiply.__init__(self, maps, (sets, *spatial), storage)
+        self.rank = rank
+        self.ishape = (sets * rank, *spatial)
+        self.oshape = (coils, *self.ishape)
+
+    def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        return self._by_set(self._live_weights(), x, adjoint)
+
+    def _by_set(self, w, x, adjoint: bool) -> torch.Tensor:
+        x = x.unflatten(int(adjoint), (-1, self.rank))
+        if adjoint:
+            return torch.einsum("cs...,csk...->sk...", w.conj(), x).flatten(0, 1)
+        return (w.unsqueeze(2) * x).flatten(1, 2)
+
+    def alone(self) -> LinearOperator:
+        """The same where no kernel has it."""
+        return _ServedAlone(self)
+
+
+class _ServedAlone(LinearOperator):
+    _native = True
+
+    def __init__(self, C: Served, adjoint: bool = False) -> None:
+        self.C, self.adjoint = C, adjoint
+        self.ishape, self.oshape = (C.ishape, C.oshape)[:: -1 if adjoint else 1]
+
+    def _reversed(self) -> LinearOperator:
+        return _ServedAlone(self.C, not self.adjoint)
+
+    def _split(self, present: bool):
+        if present != self.adjoint:
+            return None
+
+        def build(n, take):
+            C = object.__new__(Served)
+            C.__dict__.update(self.C.__dict__, weights=take(self.C.weights))
+            C.oshape = (n, *C.ishape)
+            return _ServedAlone(C, self.adjoint)
+
+        return not self.adjoint, build
+
+    def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        """A coil at a time, so that nothing is made beside what is given back."""
+        C, w = self.C, self.C.weights
+        out = torch.zeros(self.oshape, dtype=x.dtype, device=x.device)
+        for c in range(len(w)):
+            m = w[c].to(x.device)
+            m = torch.view_as_complex(m.float()) if C.pairs else m
+            m = m.unsqueeze(1)
+            if self.adjoint:
+                part = x[c].unflatten(0, (-1, C.rank))
+                out.unflatten(0, (-1, C.rank)).addcmul_(m.conj(), part)
+            else:
+                into = out[c].unflatten(0, (-1, C.rank))
+                torch.mul(m, x.unflatten(0, (-1, C.rank)), out=into)
+        return out
+
+
 class Made(LinearOperator):
     """:class:`CoilKernels` of a volume for a kernel that makes the maps itself,
     where it uses them, from the k-space kernels and a matrix along each axis
@@ -412,6 +500,20 @@ def read_maps(maps, kernels, spatial) -> torch.Tensor | KernelMaps:
     # A coil at a time: the spectrum of a map is as large as the map.
     made = torch.cat([coil_kernels(m[None], kernels) for m in maps])
     return KernelMaps(made, maps.shape[1:])
+
+
+def read_sets(maps, kernels, image_shape) -> torch.Tensor:
+    """``read_maps`` for several sets of maps, ``(sets, coils, ...)``: made once, kept,
+    as the sets are added up voxel by voxel."""
+    if isinstance(maps, CoilKernels):
+        raise ValueError("kernels of several sets are a tensor (sets, coils, *size)")
+    if kernels is False or kernels is None:
+        return maps
+    made = []
+    for some in maps:
+        k = read_maps(some, kernels, image_shape)
+        made.append(kernels_to_maps(k.kernels, tuple(k.shape[1:]), None))
+    return torch.stack(made)
 
 
 def coils_of(maps, image_shape: Sequence[int], storage=None) -> Coils:

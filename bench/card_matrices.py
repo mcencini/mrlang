@@ -22,6 +22,7 @@ ROOT = pathlib.Path(__file__).parents[1]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "src")]
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
+from mrlang._ramp import REAL_FROM  # noqa: E402
 
 #: The pass's options; ``None`` leaves it out, and "library" times PyTorch's alone.
 WAYS = {
@@ -34,6 +35,7 @@ WAYS = {
     "along2": "along=2 tiles=0",
     "along4": "along=4 tiles=0",
     "tiles": "",
+    "tiles-all": "tiles=1",
     "tiles4": "deep=0",
     "tiles8": "deep=1",
     "pairs2": "many=1000000000",
@@ -48,6 +50,20 @@ CASES = {
     "mirror-310": ("mirror", 6528, 310, 620, 0),
     "mirror-400": ("mirror", 7000, 400, 800, 0),
     "mirror-496": ("mirror", 7776, 496, 992, 0),
+    # Small ones, and few lines: coils x acquired lines of a slice, or a coil's.
+    "ramp-64": ("ramp", 512, 64, 128, 0),
+    "ramp-96": ("ramp", 512, 96, 192, 0),
+    "ramp-128": ("ramp", 768, 128, 256, 0),
+    "mirror-64": ("mirror", 512, 64, 128, 0),
+    "mirror-96": ("mirror", 512, 96, 192, 0),
+    "mirror-128": ("mirror", 768, 128, 256, 0),
+    "few-128": ("ramp", 12, 128, 256, 0),
+    "few-310": ("ramp", 12, 310, 620, 0),
+    # The one matrix of ramps inside a solve.
+    "gram-96": ("gram", 512, 96, 96, 0),
+    "gram-128": ("gram", 768, 128, 128, 0),
+    "gram-240": ("gram", 840, 240, 240, 0),
+    "gram-496": ("gram", 15552, 496, 496, 0),
     "field-136": ("field", 12, 59, 136, (5, 156)),
     "field-270": ("field", 12, 68, 270, (40, 16)),
     "field-432": ("field", 12, 81, 432, (32, 8)),
@@ -69,14 +85,25 @@ def case(name, device, small=False):
     if small:
         lines, sums, terms = min(lines, 3), min(sums, 5), min(terms, 7)
         places = tuple(min(n, 4) for n in places) if places else 0
-    if kind in ("ramp", "mirror"):  # samples on ramps, and symmetric about the middle
+    if kind in (
+        "ramp",
+        "mirror",
+        "gram",
+    ):  # samples on ramps, and symmetric about the middle
         W = noise(sums, terms, device=device, dtype=torch.float32)
         x = noise(lines, terms, device=device)
         two = (noise(sums, device=device), noise(terms, device=device))
         if kind == "mirror":  # onto an even grid, whose first place is alone
             W[1:] = (W[1:] + W[1:].flip(0, 1)) / 2
-        M = mr.Mix(W, x.shape, axis=1, mirrored=3 if kind == "mirror" else 0)
+        if kind == "gram":
+            W[1:, 1:] = (W[1:, 1:] + W[1:, 1:].flip(0, 1)) / 2
+        how = {"ramp": 0, "mirror": 3, "gram": 7}[kind]
+        M = mr.Mix(W, x.shape, axis=1, mirrored=how)
         A = mr.Diagonal(two[0], M.oshape) @ M @ mr.Diagonal(two[1], M.ishape)
+
+        if W.numel() < REAL_FROM["cuda"]:
+            whole = (two[0][:, None] * W * two[1]).T.contiguous()
+            return A, x, lambda x: x @ whole
 
         def library(x):  # as RampResampling does
             v = torch.view_as_real(x * two[1]).transpose(1, 2).reshape(-1, terms)

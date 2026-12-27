@@ -33,7 +33,6 @@ import torch
 from . import _items, _layout, _native, _stream
 from ._apply import _leading
 from ._call import extension
-from ._denoiser import Denoiser
 from ._linop import Gradient, LinearOperator
 
 #: Applications from which one more pass over the maps is nothing.
@@ -79,31 +78,6 @@ def _weighed(prior, shape: Sequence[int]):
     few = copy.copy(prior)
     few.scaled, few.weight = False, prior._grid(shape)[2]
     return few
-
-
-def _apart(prior, rank: int) -> bool:
-    """Whether a prior, moved, leaves the places along the first axis of an
-    image of ``rank`` axes apart."""
-    from . import priors
-
-    if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
-        return True
-    if type(prior) is priors.ImplicitPrior:  # a network over flat images
-        denoiser = prior.denoiser
-        known = isinstance(denoiser, Denoiser) and not denoiser._forward_hooks
-        return known and prior._transform is None and denoiser._stacks(rank)
-    if type(prior) is priors.LocallyLowRank:
-        # Without joint axes every other one is, those places among them.
-        if prior.scaled or prior.joint_axes is None:
-            return False
-        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
-    if type(prior) is priors.LocallySparse:
-        return all(a % rank for a in (*prior.axes, *prior.joint_axes))
-    if type(prior) is priors.Average:
-        known = priors.L1, priors.Wavelet, priors.LocallyLowRank, priors.LocallySparse
-        return all(type(p) in known and _apart(p, rank) for p in prior.priors)
-    axes = _axes(prior)
-    return axes is not None and all(a % rank for a in axes)
 
 
 def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
@@ -181,32 +155,48 @@ def plan(
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
     device = _stream._device(device)
-    inner, real = _layout._constrained(normal)
-    flat = _layout._flat(inner)
+    inner, real, weight = _layout.about_image(normal)
+    flat = _layout._flat(inner) or _layout.several(inner)
     if flat is None and items:
         return _items.plan(normal, priors, b, device, applications, vectors, terms)
-    # Real images on a card: a pass more on either side, not timed yet.
-    if flat is None or (real is not None and device.type != "cpu"):
+    # On a card a pass more on either side, or for the maps: not timed yet:
+    # MRLANG_PLACES asks for it.
+    around = real is not None or weight is not None
+    around = around or type(flat) is _layout.Several
+    if flat is None or (around and not asked and device.type != "cpu"):
         return None
-    priors = [_layout.moved(p, flat.order) for p in priors]
-    priors = [_weighed(p, flat.image) for p in priors]
-    if not all(p is not None and _apart(p, b.dim()) for p in priors):
-        return None
-    terms = [_turned(g, flat.order, b.shape) for g in terms]
-    if any(0 in g.axes for g in terms):
-        return None
-    card = device.type == "cuda"
-    if getattr(flat, "always", False) and (asked or 0) < 2:
-        size = min(flat.at_once, flat.image[0])
-    else:
-        size = extension().places_at_once(
-            *(card, flat.image[0], tuple(flat.image[-2:]), flat.coils, flat.count),
-            *(float(vectors), applications, torch.get_num_threads()),
-            *(_stream.budget(device) if card else 0, _many(asked)),
+    # A card's short transforms are of whole volumes.  A40, 12 coils, ten products of
+    # conjugate gradients, ms and MiB by places and whole: 32 x 432 x 496 68.0, 262
+    # and 50.6, 209; 90 x 128 x 128 39.5, 196 and 10.3, 46; 4 x 240 x 240 9.9, 31 and
+    # 3.1, 7.
+    if asked is None and device.type == "cuda":
+        here = flat.kernels is None and b.device == device == flat.maps.device
+        if here and _layout.folded(normal, device):
+            return None
+    # Along another axis where the products are faster so and nothing looks across it.
+    flats = [f for f in (_layout.places(inner, device), flat) if f is not None]
+    card, found = device.type == "cuda", None
+    budget = _stream.budget(device) if card else 0
+    rank, seen = b.dim(), [_layout._bits(g.axes, b.dim()) for g in terms]
+    while flats and found is None:
+        k, size = extension().places(
+            tuple(f.said(weight is not None) for f in flats),
+            tuple(_layout.looks(p, rank) for p in priors),
+            tuple(seen),
+            (card, torch.get_num_threads(), applications, float(vectors), budget),
+            *(_many(asked), _layout._asked(_layout.ORDERED)),
         )
-    if not size:
+        if not size:
+            return None
+        flat = flats.pop(k)
+        found = [_layout.moved(p, flat.order) for p in priors]
+        if any(p is None for p in found):  # another order may do
+            found = None
+    if found is None:
         return None
-    few = Places(flat, priors, b, device, size, real)
+    priors = [_weighed(p, flat.image) for p in found]
+    terms = [_turned(g, flat.order, b.shape) for g in terms]
+    few = Places(flat, priors, b, device, size, real, weight)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
@@ -270,6 +260,7 @@ class Turned(_Solve):
 
     def __init__(self, laid, terms, b: torch.Tensor) -> None:
         self.normal, self.terms, self.maps = laid.normal, terms, None
+        self._laid = laid  # the operator's maps last as long as it does
         shape = tuple(b.shape)
         image = tuple(shape[a] for a in laid.order)
         self.flat = types.SimpleNamespace(
@@ -282,16 +273,21 @@ class Turned(_Solve):
 
 class Places(_Solve):
     """The operator and the priors for ``size`` places, and what fills them.
-    ``real``: the ``RealPart`` on either side of the operator, whose phase goes
-    into the maps of the places at hand."""
+    ``real``: the ``RealPart`` on either side of the operator, if the image is real.
+    ``weight``: of the image, before the encoding; it goes into the maps of the places
+    at hand."""
 
-    def __init__(self, flat, priors, b, device, size: int, real=None) -> None:
+    def __init__(
+        self, flat, priors, b, device, size: int, real=None, weight=None
+    ) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
-        self.maps = flat.room(size, device)
-        self.between = flat.between.to(device)
-        self.normal = flat.around(self.maps, self.between)
-        self.phase = None if real is None else real.scale
+        if hasattr(flat, "lent"):
+            self.maps, self.between, self.normal = flat.lent(self, size, device)
+        else:
+            self.maps, self.between = flat.room(size, device), flat.between.to(device)
+            self.normal = flat.around(self.maps, self.between)
+        self.phase = weight
         if real is not None:
             self.normal = _layout.real_around(self.normal, device)
         #: Stands for one array of the solver.

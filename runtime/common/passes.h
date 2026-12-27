@@ -221,18 +221,6 @@ struct Normalize {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { y[i] = f * x[i]; }
 };
 
-/// |fresh - old|^2;  old = fresh
-struct Replace {
-  static constexpr int In = 0, Out = 1;
-  const cx *fresh;
-  cx *old;
-  template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
-    const cx a = fresh[i];
-    s[0] += square<S>(a - old[i]);
-    old[i] = a;
-  }
-};
-
 /// r += a - b;  |a|^2
 struct Join {
   static constexpr int In = 0, Out = 1;
@@ -271,14 +259,14 @@ struct Descend {
 /// w = x - step (g - b), then x = of_w w + u + of_x x and u = keep_w w + keep_x x
 struct Leap {
   static constexpr int In = 0, Out = 0;
-  cx *x, *u;
-  const cx *g, *b;
+  const cx *x, *u, *g, *b;
+  cx *made_x, *made_u;
   real step, of_w, of_x, keep_w, keep_x;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     const cx old = x[i], w = old - step * (g[i] - b[i]);
     const cx made = of_w * w + u[i] + of_x * old;
-    x[i] = made;
-    u[i] = keep_w * w + keep_x * made;
+    made_x[i] = made;
+    made_u[i] = keep_w * w + keep_x * made;
   }
 };
 
@@ -311,21 +299,6 @@ template <bool Both> struct Gap {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     r[i] = b[i] + rho * (Both ? p[i] - q[i] : p[i]);
   }
-};
-
-/// What ADMM shrinks: w = of_u u + of_z z + of_g g.  g may be z.
-struct Relaxed {
-  cx *u, *z;
-  const cx *g;
-  real of_u, of_z, of_g;
-  MRLANG_HD cx operator()(int64_t i) const { return of_u * u[i] + of_z * z[i] + of_g * g[i]; }
-};
-
-/// u = z = w
-struct Absorb {
-  static constexpr int In = 0, Out = 0;
-  Relaxed w;
-  template <class S> MRLANG_HD void operator()(int64_t i, S *) const { w.u[i] = w.z[i] = w(i); }
 };
 
 /// sum_i c_i in_i
@@ -541,9 +514,6 @@ public:
   void normalize(void *x, void *y, int slot, int64_t n) {
     run(Normalize{c(x), c(y)}, n, {slot});
   }
-  void replace(void *fresh, void *old, int slot, int64_t n) {
-    run(Replace{c(fresh), c(old)}, n, {}, {slot});
-  }
   void measure(void *gx, void *z, int64_t n) {
     run(Measure{c(gx), c(z)}, n, {}, {S0, S1, S2}, true);
   }
@@ -574,9 +544,6 @@ public:
       run(Gap<true>{c(b), c(p), c(q), real(rho), c(r)}, n);
     else
       run(Gap<false>{c(b), c(p), nullptr, real(rho), c(r)}, n);
-  }
-  void absorb(void *u, void *z, void *g, double of_u, double of_z, double of_g, int64_t n) {
-    run(Absorb{{c(u), c(z), c(g), real(of_u), real(of_z), real(of_g)}}, n);
   }
   void clamp(void *z, int64_t n) { run(Clamp{c(z)}, n); }
   void boxed(void *z, double low, double high, int64_t n) {

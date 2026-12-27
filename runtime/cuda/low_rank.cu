@@ -651,10 +651,18 @@ __global__ void k_sums(float *F, int64_t n, int64_t inner, int side, bool around
   }
 }
 
+/// The same number, which the compiler does not see: it holds no addresses made with it for
+/// later, where the registers are few.
+__device__ __forceinline__ int64_t again(int64_t n) {
+#ifdef __CUDA_ARCH__
+  asm volatile("mov.u64 %0, %1;" : "=l"(n) : "l"(n));
+#endif
+  return n;
+}
+
 /// One matrix a thread, K x K; or two, for a derivative.
-template <int K>
-__global__ void k_shrink(float *F, int64_t row, float t, int64_t count, bool two, double *total,
-                         float part) {
+template <int K, bool two>
+__global__ void k_shrink(float *F, int64_t row, float t, int64_t count, double *total, float part) {
   constexpr int N = (K + 1) & ~1;
   const int64_t spans = (row + blockDim.x - 1) / blockDim.x;
   double slope = 0.;
@@ -669,21 +677,24 @@ __global__ void k_shrink(float *F, int64_t row, float t, int64_t count, bool two
     int more;
     const Work<float> w{G, V, sums, bound, &more, line};
     const auto load = [&](const float *from, cx *M) {
-      const auto at = [&](int c) { return from[c * row]; };
+      const int64_t step = again(row);
+      const auto at = [&](int c) { return from[c * step]; };
       for (int i = 0; i < K; ++i)
         for (int j = 0; j < K; ++j)
           M[i * N + j] = hermitian<float>(at, K, i, j);
     };
     const auto store = [&](float *to, const cx *M) {
-      for (int i = 0; i < K; ++i)
-        for (int j = i; j < K; ++j) {
-          to[(i * K + j) * row] = M[i * N + j].x;
+      EVERY(i, 0, K) {
+        const int64_t step = again(row);
+        EVERY(j, i, K) {
+          to[(i * K + j) * step] = M[i * N + j].x;
           if (j > i)
-            to[(j * K + i) * row] = M[i * N + j].y;
+            to[(j * K + i) * step] = M[i * N + j].y;
         }
+      }
     };
     load(f, G);
-    if (two) {
+    if constexpr (two) {
       cx Q[N * N];
       load(f + K * K * row, Q);
       derivative(Single{}, K, t, w, Q, [&](int, float x) { slope += x; });
@@ -1028,9 +1039,13 @@ struct Card {
     with_joint(s.k, [&](auto K) {
       constexpr int k = decltype(K)::value;
       if constexpr (k > 0 && k <= MRLANG_ALONE) {
-        const int threads = mrlang::Fitted(k_shrink<k>).block(planes * row, 128);
-        const int64_t count = planes * ((row + threads - 1) / threads);
-        k_shrink<k><<<blocks(count), threads, 0, stream>>>(F, row, s.t, count, two, total, s.part);
+        const auto run = [&](auto both) {
+          constexpr bool pair = decltype(both)::value;
+          const int threads = mrlang::Fitted(k_shrink<k, pair>).block(planes * row, 128);
+          const int64_t count = planes * ((row + threads - 1) / threads);
+          k_shrink<k, pair><<<blocks(count), threads, 0, stream>>>(F, row, s.t, count, total, s.part);
+        };
+        two ? run(std::true_type{}) : run(std::false_type{});
       } else {
         const int64_t count = planes * row;
         const size_t bytes = scratch_bytes(s.k, two ? 3 : 2);

@@ -30,6 +30,7 @@ from ._autograd import (
     remember,
 )
 from ._call import extension
+from ._gridded import Samples as SamplesOfGrid
 from ._linop import (
     _DERIVED,
     FFT,
@@ -44,7 +45,7 @@ from ._linop import (
     keep_runs,
     run_places,
 )
-from ._runtime import nufft_library
+from ._runtime import gridded_takes, nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
 UPSAMPLING = 1.25  # bartorch's default
@@ -64,8 +65,6 @@ class _Transform(ctypes.Structure):
         ("scale", ctypes.c_float),
         ("room", ctypes.c_void_p),
         ("stream", ctypes.c_void_p),
-        ("touched", ctypes.c_void_p),
-        ("known", ctypes.c_int),
     ]
 
 
@@ -76,6 +75,11 @@ _LAST: dict[tuple[int, int], list[weakref.ref]] = {}
 #: So many samples are remembered at a time, such as the images of a series that a fit
 #: goes through again and again: each takes 1/256 of a fine grid (0.4 MiB at 192^3).
 REMEMBERED = 64
+
+#: The gridding kernel's transform along each axis (``_Points.grid``), by card, image,
+#: accuracy and grid: samples that move, as where their gradient is asked for, are new
+#: ones in every step, and to read it back from the card each time took 1 ms.
+_LINES: dict[tuple, list[torch.Tensor]] = {}
 
 
 class _Points:
@@ -116,6 +120,7 @@ class _Points:
             #: goes on reading in a form of its own, if its kernels are used.
             self.places, self.radians = k.contiguous(), None
             self.touched: torch.Tensor | None = None
+            self.framed = None  # ``grid``
             self.seen_on = None
             self.version = self.places._version
             ptrs = [self.places.data_ptr(), (ctypes.c_float * 3)(*turns)]
@@ -174,10 +179,18 @@ class _Points:
         weights: torch.Tensor | None = None,
         scale: float = 1.0,
         add: bool = False,
+        kept: dict | None = None,
     ) -> None:
         """``batch`` transforms times ``scale`` and the ``weights`` of the
         samples; with ``maps``, one a transform, of one image times each (on the
-        CPU always with maps).  ``add``: to what the output holds."""
+        CPU always with maps).  ``add``: to what the output holds.  ``kept``: what a
+        caller who transforms other arrays in the same way hands over each time."""
+        if self.grid() is not None:
+            from ._gridded import once
+
+            how = maps, weights, scale, add, kept
+            once(self, adjoint, batch, image, samples, *how)
+            return
         how = _Transform(
             int(adjoint),
             int(add),
@@ -196,19 +209,18 @@ class _Points:
             how.stream = torch.cuda.current_stream().cuda_stream
             # The fine grid, and what cuFFT works in: PyTorch's memory, so that
             # it serves other steps between two transforms and is in its counts.
-            room = self._plan(how)
+            room = self._sorted(how.stream, lambda: self._size(how))
             size = self._size(how)  # more, now that the samples are counted
             if room is None or room.numel() < size:
                 room = torch.empty(size, dtype=torch.uint8, device=self.device)
             how.room = room.data_ptr()
-            self._look(how)
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
 
-    def _look(self, how: _Transform) -> None:
+    def _look(self, stream: int) -> tuple[int | None, bool]:
         """Which parts of the fine grid the samples touch, from the second transform
-        in a row on."""
-        now = (self.device.index or 0, how.stream)
+        in a row on: where that is kept, and whether it was found before."""
+        now = (self.device.index or 0, stream)
         last = [r for r in _LAST.get(now, ()) if r() is not None]
         again = bool(last) and last[-1]() is self
         if not again:
@@ -218,13 +230,67 @@ class _Points:
             _LAST[now] = last[-REMEMBERED:]
         if self.seen_on != now:  # found on another stream, perhaps not yet
             self.touched, self.seen_on = None, now
-        how.known = self.touched is not None
-        if not how.known:
-            size = self.lib.mrlang_cuda_nufft_bits(self.handle, ctypes.byref(how))
+        known = self.touched is not None
+        if not known:
+            size = self.lib.mrlang_cuda_nufft_bits(self.handle)
             if not again or not size:
-                return
+                return None, False
             self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
-        how.touched = self.touched.data_ptr()
+        return self.touched.data_ptr(), known
+
+    def grid(self) -> tuple[tuple[int, ...], list[torch.Tensor]] | None:
+        """The fine grid of a volume, (z, y, x), and the kernel's transform along each
+        axis at 0, 1, ... steps from the middle; None where the compiler's kernels do
+        not take these samples (``_gridded``)."""
+        if self.kind != "cuda" or len(self.given[1]) != 3:
+            return None
+        if self.framed is None:
+            with torch.cuda.device(self.device):
+                kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, None)
+                if kept < 0:
+                    raise RuntimeError(self._error().decode())
+                size = (ctypes.c_int64 * 3)()
+                self.framed = False
+                if not self.lib.mrlang_cuda_nufft_grid(self.handle, size):
+                    return None
+                if not gridded_takes(self.given[1], size):
+                    return None
+                same = self.device, *self.given[1:4], *size
+                lines = _LINES.get(same)
+                if lines is None:
+                    lines = _LINES[same] = []
+                    for axis, n in enumerate(self.given[1]):
+                        line = torch.empty(n // 2 + 1)
+                        at = ctypes.c_void_p(line.data_ptr())
+                        if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
+                            del _LINES[same]
+                            raise RuntimeError("no transform of the kernel")
+                        lines.append(line.to(self.device))
+                self.framed = tuple(size), lines
+        return self.framed or None
+
+    def between(self, both: bool):
+        """What a kernel of the compiler's is told of these samples, sorted and with a
+        fine grid, and the arrays that must live until it is launched.  ``both``: there
+        and back, with the samples of one image between."""
+        stream = torch.cuda.current_stream().cuda_stream
+        size = 8 * math.prod(self.grid()[0])
+        room = self._sorted(stream, lambda: size)
+        if room is None or room.numel() < size:
+            room = torch.empty(size, dtype=torch.uint8, device=self.device)
+        touched, known = self._look(stream)
+        told, held = SamplesOfGrid(), [room]
+        if not self.lib.mrlang_cuda_nufft_samples(
+            self.handle, ctypes.byref(told), touched, known, stream
+        ):
+            return None
+        told.grid = room.data_ptr()
+        if both:
+            held.append(
+                torch.empty(8 * self.count, dtype=torch.uint8, device=self.device)
+            )
+            told.between = held[-1].data_ptr()
+        return told, held
 
     def _size(self, how: _Transform) -> int:
         size = self.lib.mrlang_cuda_nufft_room(self.handle, ctypes.byref(how))
@@ -232,9 +298,10 @@ class _Points:
             raise RuntimeError(self._error().decode())
         return size
 
-    def _plan(self, how: _Transform) -> torch.Tensor | None:
+    def _sorted(self, stream: int, size) -> torch.Tensor | None:
         """The samples in order, if they are not or have moved since: the room they
-        were sorted in, where the transform can go on with it."""
+        were sorted in, of ``size()`` bytes or more, where a transform can go on with
+        it."""
         if self.version != self.places._version:
             self.release()
             self.version = self.places._version
@@ -242,7 +309,7 @@ class _Points:
             return None
 
         def plan(room):
-            kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room, how.stream)
+            kept = self.lib.mrlang_cuda_nufft_plan(self.handle, room, stream)
             if kept < 0:
                 raise RuntimeError(self._error().decode())
             return bool(kept)
@@ -254,8 +321,8 @@ class _Points:
         # The coordinates lie where the fine grid comes to lie: beside it they were
         # the peak (12 bytes a sample).
         self.radians = None
-        size = max(self._size(how), 4 * self.places.numel())
-        room = torch.empty(size, dtype=torch.uint8, device=self.device)
+        room = max(size(), 4 * self.places.numel())
+        room = torch.empty(room, dtype=torch.uint8, device=self.device)
         plan(room.data_ptr())
         return room
 
@@ -1173,6 +1240,24 @@ class NUFFT(LinearOperator):
                 pass
         return out
 
+    def _asked(self) -> tuple[tuple, tuple]:
+        """What a prediction for gridding goes by: coils, rank and image, and samples of
+        a coil, tolerance and upsampling."""
+        rank = 1 if self.basis is None else int(self.basis.shape[0])
+        up = self.upsampling if self.upsampling > 1.0 else 2.0
+        of = math.prod(self.batch), rank, tuple(self.spatial)
+        return of, (math.prod(self.samples), self.tolerance, up)
+
+    @property
+    def gridded(self):
+        """A^H A on a card as a forward and an adjoint transform: its time and memory
+        (``_schedules.Schedule``)."""
+        from . import _choices, _schedules
+
+        of, asked = self._asked()
+        machine = _choices.machine(self.traj.device)
+        return _schedules.gridded(machine, *of, *asked)
+
     def _grids(self) -> bool:
         """Whether A^H A is a forward and an adjoint transform and no convolution:
         where nobody asked for one, and the time predicted for the two
@@ -1194,14 +1279,10 @@ class NUFFT(LinearOperator):
             or self.storage is not None
         ):
             return False
-        rank = 1 if self.basis is None else int(self.basis.shape[0])
-        of = math.prod(self.batch), rank, tuple(self.spatial)
-        up = self.upsampling if self.upsampling > 1.0 else 2.0
-        asked = math.prod(self.samples), self.tolerance, up
+        of, asked = self._asked()
         taken = self._scheduled()
         if device.type == "cuda":
-            way = _schedules.gridded(_choices.machine(device), *of, *asked)
-            both = [way, taken]
+            both = [self.gridded, taken]
             free = _stream.available(device)
             return _schedules.best(both, free, *of[1:]).name == "gridded"
         by_lines = taken.name == "lines"
@@ -1594,6 +1675,7 @@ class NUFFT(LinearOperator):
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
+        out._apart = lead > (self.basis is not None)
         return out
 
     def _reach(self, whole: tuple[bool, ...]) -> torch.Tensor:
@@ -1679,7 +1761,6 @@ class NUFFT(LinearOperator):
             self.toeplitz is not True
             or len(self.spatial) not in (2, 3)
             or all(whole)
-            or getattr(self, "_sets_only", False)
             or self._stream_sets is not None
             or _runtime.cpu_lines() is None
         ):
@@ -1751,7 +1832,6 @@ class NUFFT(LinearOperator):
             real
             and rank <= 8
             and not all(whole)
-            and not getattr(self, "_sets_only", False)
             and not by_hand
             and _runtime.lines() is not None
             and all(
@@ -2166,7 +2246,6 @@ class NUFFT(LinearOperator):
             or len(n) != 3
             or len(self.batch) != 1
             or "_stack_plane" in self.__dict__
-            or getattr(self, "_sets_only", False)
             or any(self._whole_axes())
             or self._stream_sets is not None
             or self._splits
@@ -2280,7 +2359,9 @@ class NUFFT(LinearOperator):
         scale = 1.0 / math.sqrt(math.prod(self.spatial))
         given = (adjoint, batch, *((out, x) if adjoint else (x, out)))
         if self._points.kind == "cuda":
-            self._points.transform(*given, scale=scale)
+            # A gradient by the trajectory takes one for every coordinate.
+            kept = self.__dict__.setdefault("_alone", {}).setdefault(adjoint, {})
+            self._points.transform(*given, scale=scale, kept=kept)
             return out
         self._points.run(*given)
         return out.mul_(scale)
@@ -2600,6 +2681,17 @@ class _SenseNUFFT(LinearOperator):
             return None
         return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
 
+    @staticmethod
+    def joined(order: list, device: torch.device) -> list:
+        """``order``, in order of application, with its pairs as one step each."""
+        order, i = list(order), 0
+        while i + 1 < len(order):
+            fused = _SenseNUFFT.match(order[i], order[i + 1], device)
+            if fused is not None:
+                order[i : i + 2] = [fused]
+            i += 1
+        return order
+
     def _apply_native(self, x: torch.Tensor, into=None, add=False) -> torch.Tensor:
         """``add``: to what ``into`` holds, which must then be fit to take it."""
         n = self.nufft
@@ -2685,13 +2777,12 @@ class _SenseNUFFT(LinearOperator):
         scale = n._scale if n.weights is None else 1.0
         samples = samples.resolve_conj().contiguous()
         for a, weights in n._rows():
-            image = (by if a is None else by[a]).conj()
+            image, kept = (by if a is None else by[a]).conj(), {}
             for c in range(0, coils, some):
                 into = out[c : c + some]
                 made = into if room is None else room[: into.shape[0]]
-                n._points.transform(
-                    True, made.shape[0], made, samples[c:], None, weights, scale
-                )
+                how = None, weights, scale, False, kept
+                n._points.transform(True, made.shape[0], made, samples[c:], *how)
                 if summed:
                     to = total if a is None else total[a]
                     _add_over_coils(to, self.maps[c : c + some], made)

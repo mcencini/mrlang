@@ -97,7 +97,7 @@ def test_the_loop_in_cpp_gives_what_pytorch_does(name, dtype, device):
 def test_the_image_in_another_order_of_its_axes(monkeypatch):
     from mrlang import _layout
 
-    monkeypatch.setattr(_layout._cost, "turned", lambda *_: True)
+    monkeypatch.setattr(_layout, "ORDERED", True)
     A, y = problem()
     A = mr.Sense(random(3, *SHAPE), mask=random(32, 32, seed=1).real > 0)
     y = A(random(*SHAPE, seed=2))

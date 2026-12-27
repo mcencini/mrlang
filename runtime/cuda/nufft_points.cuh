@@ -56,6 +56,8 @@ struct Points {
   const int *order;     // samples sorted by bin
   const int *first, *held; // a bin's first place in `order`, and how many it has
   const int *bin_of, *block_of; // a block's bin; a bin's first block
+  const float2 *row;    // the samples' weights once more, one value for `each` of them, or null
+  int64_t each;
 };
 
 #ifdef __CUDA_ARCH__
@@ -75,6 +77,17 @@ template <class T> __device__ inline T read(const T *p) { return *p; }
 
 __device__ __forceinline__ cx times(cx a, cx b) {
   return {a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
+}
+
+// What sample j is multiplied with, where that is not one.
+__device__ __forceinline__ bool weighted(const Points &p, const cx *weights) {
+  return weights || p.row;
+}
+__device__ __forceinline__ cx weight(const Points &p, const cx *weights, int j) {
+  if (!p.row)
+    return read(weights + j);
+  const cx u = read(p.row + (unsigned)j / (unsigned)p.each);
+  return weights ? times(read(weights + j), u) : u;
 }
 
 // A coordinate in radians per pixel, rounded alike where the samples are sorted
@@ -158,8 +171,8 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
 
   auto sample = [&](int j) {
     cx v = read(samples + j);
-    if (weights) {
-      const cx u = read(weights + j);
+    if (weighted(p, weights)) {
+      const cx u = weight(p, weights, j);
       v = times(v, cx{u.x, -u.y});
     }
     return v;
@@ -283,8 +296,8 @@ __global__ void k_gather(Points p, const cx *weights, const cx *grid,
     sum.x += plane.x * k, sum.y += plane.y * k;
   }
 
-  if (weights)
-    sum = times(sum, read(weights + j));
+  if (weighted(p, weights))
+    sum = times(sum, weight(p, weights, j));
   if (add)
     sum.x += samples[j].x, sum.y += samples[j].y;
   samples[j] = sum;
@@ -292,7 +305,11 @@ __global__ void k_gather(Points p, const cx *weights, const cx *grid,
 
 // --- which points of the grid they touch --------------------------------------
 
-// A bit for every four neighbours along x, as `Touched` (nufft_lines.cuh) reads them.
+// A bit for every four neighbours along x, as `Grid::seen` (lines/grid.cuh) reads them.
+inline size_t touched_bytes(size_t x, size_t y, size_t z) {
+  return (x + 127) / 128 * y * z * sizeof(unsigned);
+}
+
 template <int w> __global__ void k_touch(Points p, unsigned *bits) {
   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= p.count)
@@ -405,8 +422,6 @@ inline bool touch(const Points &p, unsigned *bits, cudaStream_t s) {
 // For the tests, with the image's side over every point of a grid, in the
 // place of cuFFT's callbacks.
 #include "nufft_fine.cuh"
-#include "nufft_lines.cuh"
-#include "nufft_trips.cuh"
 
 extern "C" int points_spread(const mrlang_points::Points *p, const float2 *weights,
                              const float2 *samples, float2 *grid, int transforms) {
@@ -430,21 +445,5 @@ extern "C" void fine_load(const mrlang_fine::Fine *a, float2 *grid) {
 extern "C" void fine_store(const mrlang_fine::Fine *a, const float2 *grid) {
   for (unsigned i = 0; i < a->grid * a->batch; ++i)
     mrlang_fine::stored(*a, i, grid[i]);
-}
-
-// One coil's transform by passes along the axes, or 0 where cuFFT has to do it.
-extern "C" int fine_lines(const mrlang_fine::Fine *a, float2 *grid, int forward,
-                          const unsigned *touched) {
-  const int64_t modes[3] = {a->modes[0], a->modes[1], a->modes[2]};
-  if (!mrlang_fine::by_lines(a->fine[2] > 1 ? 3 : 2, a->fine, modes, 0))
-    return 0;
-  mrlang_fine::lines(*a, grid, forward != 0, 0, nullptr, touched);
-  return 1;
-}
-
-// The same in two trips over the grid, or 0 where it takes three.
-extern "C" int fine_trips(const mrlang_fine::Fine *a, float2 *grid, int forward,
-                          const unsigned *touched) {
-  return mrlang_fine::trips(*a, grid, forward != 0, 0, nullptr, touched);
 }
 #endif

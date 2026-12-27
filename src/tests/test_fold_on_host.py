@@ -11,7 +11,7 @@ import sys
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _counts, _lattice, _layout, _runtime
+from mrlang import _compile, _counts, _lattice, _layout, _runtime
 from mrlang._apply import _memref
 from mrlang._linop import resolved
 from test_frontend import _against_the_plain_way, _host_line_kernel
@@ -79,6 +79,13 @@ def test_more_coils_than_registers(name, passes, tmp_path):
     _against_the_plain_way(A.N, made, x, None, ends=True)
 
 
+def _arguments(weights) -> list:
+    given: list = []
+    for w in map(resolved, weights):
+        given += _memref(w) if isinstance(w, torch.Tensor) else [ctypes.c_int64(w)]
+    return given
+
+
 def _as_a_processor(op, x, want, tmp_path):
     """The kernel of ``op`` that a processor's library has, which puts its
     answer down, or adds it to what a solver keeps."""
@@ -87,7 +94,7 @@ def _as_a_processor(op, x, want, tmp_path):
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     fn, weights = made
     x = x.contiguous()
-    given = [a for w in weights for a in _memref(resolved(w))]
+    given = _arguments(weights)
     y = torch.full_like(x, 7)
     assert fn(*_memref(x), *given, *_memref(y)) == 0
     assert (y - want).norm() / want.norm() < 1e-6
@@ -121,6 +128,52 @@ def test_a_plane_for_every_place_along_the_readout(name, storage, tmp_path):
     assert short is not op
     x = x.permute(flat.order)[1:5]
     _as_a_processor(short, x, _whole(op, x.contiguous()), tmp_path)
+
+
+def _on_ramps(name, symmetric=True):
+    """The encoding of a case with its samples on ramps, and the kernel of its normal:
+    the convolution along the readout goes into the fold's."""
+    shape, mask = CASES[name]
+    maps, x = problem(shape)
+    A = mr.Sense(maps, mask=mask)
+    n = shape[-1]
+    grid = (torch.arange(n) - n // 2).to(torch.float64) / n
+    end = 1.4 if symmetric else 1.3
+    taken = 0.5 * torch.sin(torch.linspace(-1.4, end, 2 * n, dtype=torch.float64))
+    E = mr.RampResampling(grid, taken, n, A.oshape, regularization=0) @ A
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_runtime, "line_kernel", lambda *_: True)
+        short = _lattice._convolved(E.N, torch.device("cpu"))
+    try:
+        want, got = E.H(E(x)), short(x)
+    except (mr.MissingKernel, _compile.CompileError):  # of the fold's plain product
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    assert (got - want).norm() < 1e-6 * want.norm()
+    return x, short, want
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+@pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
+def test_ramps_are_a_convolution_of_the_folded_lines(name, symmetric, tmp_path):
+    x, short, want = _on_ramps(name, symmetric)
+    _as_a_processor(short, x, want, tmp_path)
+
+
+@pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
+def test_the_card_convolves_the_sums_it_keeps(name, passes, tmp_path):
+    """One set of folds: between its first two passes.  Several: on the acquired lines,
+    between two halves of the one pass.  A length it cannot transform: neither."""
+    x, short, want = _on_ramps(name)
+    made = _host_line_kernel(short, tmp_path, more=(passes,))
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    if name == "odd":
+        y = torch.full_like(x, 7)
+        assert fn(*_memref(x), *_arguments(weights), *_memref(y)) == 1
+        assert (y == 7).all()
+        return
+    _against_the_plain_way(short, made, x, None, ends=True)
 
 
 def _whole(op, x):

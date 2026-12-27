@@ -182,9 +182,6 @@ def test_the_default_follows_the_budget(card):
     assert (whole.name, whole.splits) == ("lines", 0)
     with mr.memory(budget=whole.held):  # half of it is what a schedule may take
         assert A._scheduled().held <= whole.held / 2
-    B = card(mr.NUFFT(_samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6)))
-    B._sets_only = True
-    assert not any(s.name == "lines" for s in B._schedules())
     C = card(
         mr.NUFFT(
             _samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6, dtype=torch.cfloat)

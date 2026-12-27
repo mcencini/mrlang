@@ -78,6 +78,12 @@ inline int64_t fold_volumes(const std::vector<Shape> &planes, bool innermost, in
                               : std::max(FOLD_CACHE, 3 * COMPLEX * 16 * plane));
 }
 
+/// And with a convolution along the readout: a set of so many short lines, whole
+/// readouts, of so many coils for each thread.
+inline int64_t fold_sums(int64_t lines, int64_t readout, int64_t coils, int64_t threads) {
+  return threads * std::min<int64_t>(coils, 16) * lines * readout * COMPLEX;
+}
+
 /// What a plan in slabs depends on beside the factors.
 struct Case {
   bool card = false;

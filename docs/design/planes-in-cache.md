@@ -60,6 +60,16 @@ A first version left the fences out, with a release and loads past the first cac
 for Volta and later, and one such instruction makes a driver refuse the whole file:
 images of zeros. With the maps in shared memory a fence does no harm.
 
+## The image, read once
+
+The image came again for every coil, 64 of the 144 bytes a voxel at 256^2 with 8 coils. Now a
+thread keeps its places of it in registers, 8 at most (`held`, `held_tile` in `plane.cuh`), and
+asks for a coil's maps alone. By count that leaves 88 bytes, and 80 at 192^2, where 80 are the least; what goes
+through the cache stays the same. Lengths whose transform takes all registers (factors of 11, 13
+and more) and those whose lines go straight (128, 320, 384) read it as before.
+`MRLANG_PLANES_HELD=0` turns it off. Not timed yet: part of those readings may have come from the
+card's cache, and then less is won than the count says.
+
 ## Cine: the frames have to arrive together
 
 Frames that share their maps and have a pattern each, 20 of them, 8 coils, ms:
@@ -80,10 +90,10 @@ normal operator the transform along the readout and the one back undo each other
 kernel above did both. `_layout.series` (the rule is `VolumeIntoPlanes` in
 `NormalRules.cpp`) leaves them out, for frames that share their maps and for slices with
 maps of their own, and `runtime/cuda/lines/series.cuh` does what is left in one pass: a
-block has 2 to 16 places of the readout of one frame, takes all coils of them in turn and keeps
+block has 1 to 16 places of the readout of one frame, takes all coils of them in turn and keeps
 image, map and sum of them in its threads' registers. Nothing waits outside a block, and of
-the pattern one number a line is kept. The same places of all frames are launched side by
-side, so maps that they share come from the cache.
+the pattern one number a line is kept. Blocks next to each other along the
+readout are launched side by side (the frames side by side are as fast, within 3 %).
 
 A40, 20 frames, 8 coils, ms (`bench/plane_in_cache/generated.py cine`):
 
@@ -111,6 +121,135 @@ What the tries said:
 
 On a processor the rule holds from the size on that `_cost.columned` asks for: 20 x 256^2 with
 32 coils 60 to 51 ms (4 cores), but 30 x 192^2 with 8 coils 11.3 to 12.7.
+
+#### With a temporal basis
+
+The matrix across the coefficients of a basis is alike along the readout as well: of a mask of
+whole lines it is one small matrix a line. So the same rule holds for a slice in its
+coefficients, for several contrasts of it, and for slices with maps of their own. A block has
+the same places of all coefficients side by side in one tile, reads the maps once for all of
+them, and multiplies by the matrix between the two transforms (`across.cuh`, which the
+kernel for volumes, `columns.cuh`, uses too).
+
+A40, 8 coils, ms and MiB held beside the operands (`generated.py basis` and `stacked`):
+
+| images | coefficients | both transforms | one pass |
+|---|---|---|---|
+| a slice, 256^2 | 4 | 0.28 / 2.5 | 0.09 / 0 |
+| a slice, 384^2 | 4 | 0.88 / 6.5 | 0.24 / 0 |
+| 8 contrasts, 256^2 | 4 | 7.73 / 100 | 0.41 / 0 |
+| 32 slices, 128^2 | 4 | 1.69 / 20 | 0.32 / 0 |
+| 32 slices, 256^2 | 2 | 3.83 / 24 | 0.72 / 0 |
+| 32 slices, 256^2 | 3 | 5.80 / 48 | 1.08 / 0 |
+| 32 slices, 256^2 | 4 | 7.35 / 80 | 1.45 / 0 |
+| 24 slices, 256^2 | 5 | 7.00 / 90 | 1.58 / 0 |
+| 16 slices, 256^2 | 8 | 8.14 / 143 | 1.87 / 1 |
+| 24 slices, 320^2 | 4 | 9.44 / 94 | 3.20 / 0 |
+| 16 slices, 384^2 | 4 | 10.39 / 90 | 2.81 / 0 |
+
+A complex basis takes as long as a real one (1.49 for 1.45 ms). Ten steps of CG for 8 contrasts of
+256^2 went from 82 to 8.5 ms and from 176 to 100 MiB; the images are 2e-7 apart. That is some
+22 ps a point, coil and coefficient, as for slices without a basis.
+
+- **Narrow strips cost nothing if their neighbours run at the same time.** With 4 coefficients
+  a block's shared memory holds strips of 2 or 4 places. Launched with the images side by side,
+  2 places took 2.84 ms where 4 took 1.56; with the strips side by side 1.48 and 1.45. One place
+  is 10 to 60 % slower.
+- **More than 256 threads a block** do not start: the registers of a processor do not hold them.
+  From 192 on there is room for one block at a time, and half as wide a strip is as fast or
+  faster (3 coefficients: 1.33 to 1.08 ms).
+
+On a processor (4 cores, 8 coils, 4 coefficients) 8 contrasts of 256^2 went from 250 to 28 ms and one slice of
+384^2 from 9.4 to 7.1; `_cost.columned_with_basis` says from which size on.
+
+#### Slices excited together
+
+Phases of the slices' own (`slice_phase`) make one matrix a line across slices and
+coefficients, `sets * coefficients` in a row, so this kernel takes them too, for up to 8
+images. The coefficients of a slice share its map: `each` of `mri.multiply` says so, and the
+kernel reads a map once for all of them (`Series.sets`). Frames and contrasts of the slices
+are images beside each other (`_encodings._slices_in_one_pass`). Two cases stay out of it:
+
+- **Regular lines without a basis**, whose transforms are shorter (`_lattice`).
+- **Phases that move slices by whole places** (CAIPIRINHA): maps and images are moved instead, and
+  the slices add up before the transform (`_encodings._moved`).
+
+A40, before and now, ms; ten steps of CG and FISTA (wavelets), five of ADMM with two steps
+of CG each (total variation); MiB beside the operands of the CG:
+
+| | product | CG | FISTA | ADMM | MiB |
+|---|---|---|---|---|---|
+| 256^2, 16 coils, 2 slices, 64 frames | 23.2 / 3.5 | 294 / 55 | 258 / 53 | 313 / 65 | 68 / 448 |
+| the same, 4 slices | 43.7 / 9.7 | 509 / 137 | 455 / 131 | 543 / 159 | 136 / 896 |
+| 2 slices, 3 coefficients, 8 contrasts | 11.1 / 2.2 | 123 / 30 | 111 / 29 | 136 / 34 | 78 / 168 |
+| 192^2, 32 coils, 3 slices, 2 coefficients, 8 contrasts | 15.6 / 1.7 | 167 / 21 | 150 / 20 | 180 / 24 | 60 / 98 |
+| 256^2, 16 coils, 4 slices, 2 coefficients | 1.97 / 0.49 | 20.4 / 5.7 | 18.7 / 5.6 | 22.0 / 6.9 | 56 / 16 |
+
+A solve of frames now holds the solver's arrays for all of them, where it went frame by frame.
+
+Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
+and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.
+
+#### Wave with slices and a basis
+
+A wave encoding whose readouts are acquired whole has one matrix a readout as well, across
+slices and coefficients (`_wave._line_normal`); `middle.cuh` does the last transform there,
+the matrix and the transform back in one pass. A40, before and now, ms; ten steps of CG
+(FISTA and ADMM gain alike):
+
+| | product | CG |
+|---|---|---|
+| 256^2, 16 coils, 2 slices | 2.00 / 0.99 | |
+| the same, 3 slices, 8 frames | 24.8 / 11.9 | |
+| the same, 2 slices, 3 coefficients | 8.05 / 3.31 | |
+| 256^2, 32 coils, 3 slices, 2 coefficients | 16.1 / 6.55 | 160 / 66 |
+| 64 x 256^2, 8 coils, 4 coefficients | 71.2 / 44.6 | 743 / 475 |
+| 2 slabs of 32 x 256^2 | 69.5 / 11.5 | 703 / 122 |
+| 2 slabs of 32 x 192^2, 2 coefficients | 71.9 / 13.3 | 730 / 141 |
+
+#### Several sets of maps with a basis
+
+One matrix from sets to coils serves all coefficients. A kernel with it inside takes a coil at
+a time. A40, 2 sets, 4 coefficients, ms and, where measured, MiB:
+
+| | maps apart | maps inside |
+|---|---|---|
+| random points, 256^2, 16 coils | 1.29 | 2.48 |
+| spokes, 256^2 | 1.11, 64 | 3.01, 4 |
+| spokes, 128^3, 8 coils | 38.1, 1024 | 42.2, 128 |
+| spokes, 192^3 | 131, 3456 | 157, 432 |
+| the same, streamed from the processor's memory | 396, 3456 | 540, 3888 |
+| random points, 192^3 | 84.9 | 80.5 |
+
+So the maps stay apart while the coils' images take up to 256 MiB (`cost::sets_apart`), and
+in a sum that is streamed; larger volumes take the one kernel.
+
+## Volumes undersampled along one phase encode
+
+Where the other phase encode is sampled fully, the transforms along it cancel as those
+along the readout do: `VolumeIntoPlanes` names every such axis, and one transform is left.
+The volume is then slices with maps of their own for `series.cuh` (`_layout.one_axis`):
+undersampled along the second axis, the places of the first are the slices; along the first,
+there is one slice whose readout is the rest.  Nothing is turned over or copied.
+
+Solves of a few places at a time take them along the fully sampled phase encode
+(`_layout.places`) and not along the readout.  With a basis these places lie in front of the
+coefficients, which has forms of its own.  Where so many places with their maps would take
+as much memory as the solve of the whole volume, that one runs.
+
+A40, ms / MiB beside the operands; ten steps of CG, results within 3e-7 of `torch.fft`:
+
+| | product before | now | CG before | now |
+|---|---|---|---|---|
+| 256^3, 8 coils | 16.8 | 3.0 | 142 / 320 | 75 / 320 |
+| the same, maps as k-space kernels | 23.7 | (as before) | 75 / 327 | 40 / 327 |
+| 192x240x256, 32 coils | 58.6 | 12.3 | 414 / 638 | 145 / 360 |
+| 192^3, 8 coils, 4 coefficients | 37 | 5.0 | 337 / 320 | 114 / 318 |
+| 192^3, 8 coils, 6 coefficients | 57 | 6.8 | 551 / 418 | 167 / 414 |
+| 256^3, 12 coils, 4 coefficients | 108 | 17 | 1156 / 627 | 328 / 624 |
+
+The whole volume at once is faster still (256^3 58 ms, 192^3 99) but holds the solver's arrays
+for all of it (512 and 864 MiB): `MRLANG_PLACES=0`.
 
 ## What the tries said
 

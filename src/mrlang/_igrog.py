@@ -56,7 +56,13 @@ class _Problem(ctypes.Structure):
         ("axes", ctypes.c_int64),
         ("grid", ctypes.c_int64 * 3),
         *[(n, ctypes.c_float) for n in ("lam", "spacing")],
+        ("few", ctypes.c_int32),
     ]
+
+
+#: Read half of the nodes of the correlation's table (``run`` in runtime/igrog.h): the
+#: same images, by bench/gridding_accuracy.py, in 10 to 30 % less time.
+_FEW = True
 
 
 def _table(calib: torch.Tensor, reach: int, upsample: int) -> torch.Tensor:
@@ -292,6 +298,7 @@ def igrog(
         **dict(length=length, reach=reach, upsample=upsample, axes=ndim, lam=lam),
         "grid": (ctypes.c_int64 * 3)(*spatial[::-1]),
         "spacing": -1.0 if spacing is None else spacing,
+        "few": _FEW,
     }
     limit = reach - 2 / upsample
     whole = where.type == "cpu" and y.device.type == "cpu"
