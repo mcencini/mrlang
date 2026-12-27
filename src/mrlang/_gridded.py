@@ -332,6 +332,11 @@ def whole(op: LinearOperator, device: torch.device) -> LinearOperator | None:
     given = [f.op if isinstance(f, _Adjoint) else f for f in op._factors()]
     if device.type != "cuda" or NUFFT not in map(type, given):
         return None
+    # emitGridded and pointwiseOrMade (EmitLines.cpp), Grid, and half_made.cuh
+    # take a volume. Decline an unsupported map geometry before transferring
+    # or synthesizing anything: the native/slab path can use 2-D coil kernels.
+    if any(type(f) is CoilKernels and len(f.spatial) != 3 for f in given):
+        return None
     factors, made_of = [], []
     for f, C in zip(op._factors(), given, strict=True):
         if type(C) is not CoilKernels:
