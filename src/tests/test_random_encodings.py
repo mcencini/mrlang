@@ -15,8 +15,10 @@ and the gradients by all its arrays, likewise::
 
 import collections
 import contextlib
+import ctypes
 import math
 import os
+import pathlib
 import random
 import sys
 import traceback
@@ -549,6 +551,48 @@ def said(seed, draw=draw):
 def test_encodings_that_were_wrong_once(seed):
     off, close = differences(seed)
     assert max(off.values()) < close, (off, said(seed))
+
+
+def test_broadcast_weights_are_in_the_catalog(monkeypatch, tmp_path):
+    """The singleton layouts that two random wave encodings exposed: compile
+    those exact entries, without JIT or expanding their weights, then solve."""
+    from mrlang import _compile, _linop, _runtime
+
+    root = pathlib.Path(__file__).parents[2]
+    if not (root / "build/compiler/mrlang-opt").is_file():
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt)")
+    if not sys.platform.startswith("linux"):
+        pytest.skip("test builds a small Linux catalogue beside the shipped one")
+    monkeypatch.syspath_prepend(str(root / "tools"))
+    import build_kernels
+
+    forms = build_kernels.both_parities(build_kernels.catalog())
+    catalog = {_compile.symbol(text, even): (text, even) for text, even in forms}
+    seeds = (410290, 450175)
+    needed = {}
+    for seed in seeds:
+        at, a = draw(seed)
+        with chosen(at, math.prod(at["image"])):
+            A = made(at, a)
+            for op in (A, A.H, A.N):
+                for f in op._factors():
+                    own = f.op if isinstance(f, _linop._Adjoint) else f
+                    if isinstance(own, mr.Diagonal) and own._ones:
+                        text, _ = _linop.form(f)
+                        name = _compile.symbol(text, f._even())
+                        assert name in catalog, (seed, f, text)
+                        needed[name] = catalog[name]
+    assert needed
+    level = _runtime.cpu_level()
+    path = tmp_path / "broadcast_cpu.so"
+    _compile.build_library(list(needed.values()), "cpu", path, levels=(level,))
+    shipped = _runtime._libraries("cpu", False)
+    lib = ctypes.CDLL(str(_compile.leveled(path, level)))
+    monkeypatch.setitem(_runtime._CATALOGS, ("cpu", False), [lib, *shipped])
+    monkeypatch.setenv("MRLANG_JIT", "0")
+    for seed in seeds:
+        off, close = differences(seed)
+        assert max(off.values()) < close, (off, said(seed))
 
 
 @pytest.mark.parametrize("some", range(8))

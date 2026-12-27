@@ -14,9 +14,9 @@ DEVICES = [
     pytest.param(
         kind,
         marks=pytest.mark.skipif(
-            (kind == "cuda" and not torch.cuda.is_available())
-            or shots_library(kind) is None,
-            reason=f"no rigid module for {kind}",
+            kind == "cuda"
+            and (not torch.cuda.is_available() or shots_library(kind) is None),
+            reason="no card, or no shots module for it",
         ),
     )
     for kind in ("cpu", "cuda")
@@ -328,8 +328,8 @@ def test_simultaneous_slices(device):
         p, line = where[s].unbind(-1)
         assert rel(y[:, s], some[:, p, line]) < 1e-6
     assert rel(A.N(x), A.H(y)) < 1e-6
-    # Only slices read together are worked on together.
-    assert len(A.N.shots[0]["group"]) == nz // 2 + 1
+    if device == "cuda":  # Only slices read together are worked on together.
+        assert len(A.N.shots[0]["group"]) == nz // 2 + 1
 
 
 @pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
@@ -494,6 +494,28 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     assert rel(got, A.H(A(x))) < 1e-5
     monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
     assert rel(got, A.N(x)) < 1e-5
+
+
+@pytest.mark.parametrize("more", ["", "kernels", "slices"])
+def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
+    """Step by step, a coil at a time, a processor has the same answers."""
+    if device != "cpu":
+        pytest.skip("a card has its own module")
+    coils, given = maps(device), {"masks": masks("random")}
+    if more == "kernels":
+        coils = cplx(COILS, 4, 5, 6, seed=1)
+        given |= {"kernels": True, "image_shape": SHAPE}
+    elif more == "slices":
+        where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
+        given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
+        given["weights"] = cplx(SHOTS, 4, seed=4)
+    A = mr.ShotSense(coils, voxel_size=VOXEL, **given).posed(*poses())
+    x, y = cplx(*A.ishape, seed=6), cplx(*A.oshape, seed=7)
+    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
+    by_kernels = A(x), A.H(y), A.N(x)
+    monkeypatch.setattr(_rigid, "_written", lambda *_: False)
+    for a, b in zip(by_kernels, (A(x), A.H(y), A.N(x)), strict=True):
+        assert rel(a, b) < 1e-6
 
 
 def test_priors_go_with_poses(device):

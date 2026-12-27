@@ -4,8 +4,9 @@
 (runtime/solvers.h), steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
-pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), the
-lines of shots (runtime/shots.h), series seen by unknown coils (runtime/series.h),
+pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), images as
+small networks of the place (runtime/inr.h), the lines of shots (runtime/shots.h),
+series seen by unknown coils (runtime/series.h),
 trains that repeat (runtime/repeats.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
@@ -53,6 +54,7 @@ MODULES = (
     "pools",
     "pulse",
     "igrog",
+    "inr",
     "shots",
     "sampled",
     "series",
@@ -64,6 +66,8 @@ MODULES = (
 VARIANTS = {"solvers64": ("solvers", ["-DMRLANG_REAL=double"])}
 # Modules with no version for cards.
 HOST_ONLY = ("call", "design", "trains", "rules")
+# Modules that only cards have: a processor takes what the compiler writes.
+CARD_ONLY = ("shots",)
 # Modules whose sums are not contracted into fused multiply-adds: the sweep of
 # gradient design decides by comparisons, and gives the same waveform at every
 # instruction level, and as pypulseqpp, only if its arithmetic is the same.  The
@@ -114,7 +118,7 @@ def main() -> None:
             if name == "call":
                 src = ROOT / "runtime" / "python" / "call.cpp"
                 defines = [f"-I{sysconfig.get_path('include')}"]
-            for level in target.levels:
+            for level in () if name in CARD_ONLY else target.levels:
                 dst = out / f"{name}_cpu_{level}{target.suffix}"
                 obj = dst.with_suffix(f".{os.getpid()}.o")
                 contract = "off" if name in EXACT else "fast"

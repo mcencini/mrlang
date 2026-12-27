@@ -1,4 +1,4 @@
-// A model's derivative seen by unknown coils, on a card: see ../series.h.
+// Images of few samples, and the systems within a voxel, on a card: see ../series.h.
 //
 // On the caller's stream, in the CUDA context of the calling thread
 // (PyTorch's).  Nothing is allocated.
@@ -13,16 +13,8 @@
 
 using namespace mrlang_series;
 
-/// What a kernel is given of the derivative, by value: the host's `w` of a
-/// Product is a pointer that a card cannot follow.
-template <class W> constexpr bool PRODUCTS = false;
-template <> constexpr bool PRODUCTS<Product> = true;
-static Product product(const Problem &p) {
-  return p.real == PRODUCT ? *static_cast<const Product *>(p.w) : Product{};
-}
-
-// Few samples an image: a block takes some columns of one image, for one coil after
-// the other, in shared memory.  What comes from several blocks is added atomically.
+// A block takes some rows of one image in shared memory: of one coil, or for one known
+// coil after the other.  What comes from several blocks is added atomically.
 using mrlang_lines::cplx;
 extern __shared__ cplx tile[];
 
@@ -30,14 +22,14 @@ extern __shared__ cplx tile[];
 /// 64 registers a thread, with nothing to speak of moved to memory for it.
 constexpr int THREADS = 256;
 
-template <class W, int T> struct Block {
+template <int T, bool KNOWN> struct Block {
   const Samples &q;
   const int tid = threadIdx.x, threads = blockDim.x;
-  const int64_t tiles = (q.columns + T - 1) / T, t = blockIdx.x / tiles;
-  const int64_t x = blockIdx.x % tiles * T;
-  const int L = int(q.grid), M = int(q.samples), items = int(q.rows) * T;
-  cplx *const image = tile, *const grid = tile + (1 + PRODUCTS<W>)*items;
-  cplx *const signal = tile + items; // of a Product: made once for all coils
+  const int64_t tiles = (q.rows + T - 1) / T, y = blockIdx.x % tiles * T;
+  const int64_t rest = blockIdx.x / tiles, t = rest % q.frames;
+  const int64_t from = rest / q.frames, coils = KNOWN ? q.coils : 1; // of this block
+  const int L = int(q.grid), M = int(q.samples), items = int(q.columns) * T;
+  cplx *const grid = tile, *const image = tile + L * T; // the images of known coils
   // `_grid` in _samples.py takes powers of two times 1, 3 or 5.  `Length`, which
   // takes any factor, has every thread hold twice the registers, and a card half
   // the blocks.
@@ -45,24 +37,15 @@ template <class W, int T> struct Block {
 
   __device__ Block(const Samples &q) : q(q) { mrlang_lines::length_of(L, &length); }
 
-  /// The signal at item k of the tile, voxel v of the image.
-  __device__ __forceinline__ cx seen(int k, int64_t v) const {
-    if constexpr (PRODUCTS<W>)
-      return {signal[k].x, signal[k].y};
-    else
-      return q.p.s[t * q.p.voxels + v];
-  }
-  __device__ bool known() const { return !PRODUCTS<W> && !q.p.s; } // coil maps
+  __device__ bool inside(int i) const { return y + i < q.rows; }
+  __device__ int64_t voxel(int k) const { return (y + k % T) * q.columns + k / T; }
 
-  __device__ bool inside(int c) const { return x + c < q.columns; }
-  __device__ int64_t voxel(int k) const { return k / T * q.columns + x + k % T; }
-
-  /// The row that lies at a place of the fine grid, or -1.
-  __device__ int row(int place) const {
-    const int half = int(q.rows) / 2, y = place < q.rows - half ? place + half : place - L + half;
-    return y >= half || (y >= 0 && place >= L - half) ? y : -1;
+  /// The column that lies at a place of the fine grid, or -1.
+  __device__ int column(int place) const {
+    const int half = int(q.columns) / 2, x = place < q.columns - half ? place + half : place - L + half;
+    return x >= half || (x >= 0 && place >= L - half) ? x : -1;
   }
-  __device__ int place(int y) const { return y -= int(q.rows) / 2, y < 0 ? y + L : y; }
+  __device__ int place(int x) const { return x -= int(q.columns) / 2, x < 0 ? x + L : x; }
 
   /// f(where, q) for the places in the tile of a sample's width, which the
   /// transform left in an order of its own (transform.h, `spot`), of a length whose odd
@@ -77,15 +60,15 @@ template <class W, int T> struct Block {
     }
   }
 
-  /// f(column, exp(-2 pi i across x)).
+  /// f(row, exp(-2 pi i across y)).
   template <class F> __device__ __forceinline__ void along(int j, F f) const {
     const float across = q.across[t * M + j];
     cx phase, step;
-    turn(-across * float(x - q.columns / 2), phase);
+    turn(-across * float(y - q.rows / 2), phase);
     turn(-across, step);
 #pragma unroll
     for (int c = 0; c < T; ++c, phase = phase * step)
-      f(c, phase); // the columns past the last are zeros
+      f(c, phase); // the rows past the last are zeros
   }
   __device__ static void turn(float r, cx &to) {
     r -= rintf(r);
@@ -93,44 +76,21 @@ template <class W, int T> struct Block {
   }
 };
 
-template <class T> __device__ __forceinline__ void add_atomic(cx *to, T a) {
-  atomicAdd(&to->x, a.x);
-  atomicAdd(&to->y, a.y);
-}
-
-template <class W, int T>
-__global__ void __launch_bounds__(THREADS, 4) k_there(Samples q, Product f, const cx *in, cx *out) {
-  const Block<W, T> b(q);
-  const Problem &p = q.p;
-  for (int k = b.tid; k < b.items; k += b.threads) {
-    cx sum = {};
-    if constexpr (PRODUCTS<W>) {
-      cx s = {};
-      if (b.inside(k % T))
-        Factors(f, p, b.t).both(in, b.voxel(k), One{}, s, sum);
-      b.signal[k] = {s.x, s.y};
-    } else if (b.inside(k % T)) {
-      const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
-      for (int64_t m = 0, v = b.voxel(k); m < p.maps; ++m, v += p.voxels)
-        add(sum, value(w[v]) * in[v]);
-    }
-    if (b.known() && b.inside(k % T))
-      sum = in[b.t * p.voxels + b.voxel(k)];
-    b.image[k] = {q.roll[k / T] * sum.x, q.roll[k / T] * sum.y};
+template <int T, bool KNOWN>
+__global__ void __launch_bounds__(THREADS, 4) k_there(Samples q, const cx *in, cx *out) {
+  const Block<T, KNOWN> b(q);
+  for (int k = b.tid; KNOWN && k < b.items; k += b.threads) {
+    const cx a = b.inside(k % T) ? in[q.image(0, b.t) + b.voxel(k)] : cx{};
+    b.image[k] = {q.roll[k / T] * a.x, q.roll[k / T] * a.y};
   }
-  for (int64_t c = 0; c < p.coils; ++c) {
+  for (int64_t c = b.from; c < b.from + b.coils; ++c) {
     __syncthreads();
     for (int e = b.tid; e < b.L * T; e += b.threads) {
-      const int y = b.row(e / T);
+      const int x = b.column(e / T), k = x * T + e % T;
       cx a = {};
-      if (y >= 0 && b.inside(e % T)) {
-        const int k = y * T + e % T;
-        const int64_t v = b.voxel(k);
-        const cx image = {b.image[k].x, b.image[k].y};
-        a = p.S[c * p.voxels + v] * image;
-        if (!b.known())
-          add(a, q.roll[y] * (b.seen(k, v) * in[(p.maps + c) * p.voxels + v]));
-      }
+      if (x >= 0 && b.inside(e % T))
+        a = KNOWN ? q.S[c * q.rows * q.columns + b.voxel(k)] * cx{b.image[k].x, b.image[k].y}
+                : q.roll[x] * in[q.image(c, b.t) + b.voxel(k)];
       b.grid[e] = {a.x, a.y};
     }
     __syncthreads();
@@ -144,28 +104,24 @@ __global__ void __launch_bounds__(THREADS, 4) k_there(Samples q, Product f, cons
           line[k].x += taps[i] * b.grid[at + k].x, line[k].y += taps[i] * b.grid[at + k].y;
       });
       b.along(j, [&](int k, cx phase) { add(sum, line[k] * phase); });
-      add_atomic(out + (b.t * p.coils + c) * b.M + j, sum);
+      cx *to = out + (b.t * q.coils + c) * b.M + j;
+      atomicAdd(&to->x, sum.x);
+      atomicAdd(&to->y, sum.y);
     }
   }
 }
 
 /// The samples are spread in whole numbers, which shared memory adds in one
 /// instruction (nufft_points.cuh), on a scale that no sum of them exceeds.
-template <class W, int T>
-__global__ void __launch_bounds__(THREADS, 4) k_back(Samples q, Product f, const cx *in, cx *out) {
+template <int T, bool KNOWN>
+__global__ void __launch_bounds__(THREADS, 4) k_back(Samples q, const cx *in, cx *out) {
   __shared__ int peak;
-  const Block<W, T> b(q);
-  const Problem &p = q.p;
-  for (int k = b.tid; k < b.items; k += b.threads) {
+  const Block<T, KNOWN> b(q);
+  for (int k = b.tid; KNOWN && k < b.items; k += b.threads)
     b.image[k] = {0.f, 0.f};
-    if constexpr (PRODUCTS<W>) {
-      const cx s = b.inside(k % T) ? Factors(f, p, b.t).signal(b.voxel(k), One{}) : cx{};
-      b.signal[k] = {s.x, s.y};
-    }
-  }
-  for (int64_t c = 0; c < p.coils; ++c) {
+  for (int64_t c = b.from; c < b.from + b.coils; ++c) {
     const auto sample = [&](int j) {
-      const cx d = in[(b.t * p.coils + c) * b.M + j];
+      const cx d = in[(b.t * q.coils + c) * b.M + j];
       return q.energy ? q.energy[b.t * b.M + j] * d : d;
     };
     __syncthreads();
@@ -184,9 +140,7 @@ __global__ void __launch_bounds__(THREADS, 4) k_back(Samples q, Product f, const
     atomicMax(&peak, bits);
     __syncthreads();
     memcpy(&most, &peak, 4);
-    if (most == 0.f)
-      continue;
-    const float scale = 1073741824.f / (most * float(b.M));
+    const float scale = 1073741824.f / ((most > 0.f ? most : 1.f) * float(b.M));
     for (int j = b.tid; j < b.M; j += b.threads) {
       const float *taps = q.taps + (b.t * b.M + j) * q.width;
       const cx d = scale * sample(j);
@@ -209,55 +163,43 @@ __global__ void __launch_bounds__(THREADS, 4) k_back(Samples q, Product f, const
     }
     __syncthreads();
     mrlang_lines::inverse(b.grid, T, T, b.length, reinterpret_cast<const cplx *>(q.turns), b.L, b.tid, b.threads);
+#pragma unroll 1 // else 92 bytes a thread go to slow memory
     for (int k = b.tid; k < b.items; k += b.threads) {
       if (!b.inside(k % T))
         continue;
-      const int64_t v = b.voxel(k);
       const cplx g = b.grid[b.place(k / T) * T + k % T];
       const cx u = {q.roll[k / T] * g.x, q.roll[k / T] * g.y};
-      const cx a = conj(p.S[c * p.voxels + v]) * u;
+      if (!KNOWN) {
+        out[q.image(c, b.t) + b.voxel(k)] = u;
+        continue;
+      }
+      const cx a = conj(q.S[c * q.rows * q.columns + b.voxel(k)]) * u;
       b.image[k].x += a.x, b.image[k].y += a.y;
-      if (!b.known())
-        add_atomic(out + (p.maps + c) * p.voxels + v, conj(b.seen(k, v)) * u);
     }
   }
-  for (int k = b.tid; k < b.items; k += b.threads)
-    if (b.inside(k % T)) {
-      const cx u = {b.image[k].x, b.image[k].y};
-      if constexpr (PRODUCTS<W>) {
-        const int64_t v = b.voxel(k);
-        Factors(f, p, b.t).gather(u, b.seen(k, v), v, One{},
-                                  [&](int64_t m, cx a) { add_atomic(out + m * p.voxels + v, a); });
-      } else {
-        const W *w = static_cast<const W *>(p.w) + b.t * p.maps * p.voxels;
-        for (int64_t m = 0, v = b.voxel(k); m < p.maps; ++m, v += p.voxels)
-          add_atomic(out + v, conj(value(w[v])) * u);
-      }
-    }
-  for (int k = b.tid; b.known() && k < b.items; k += b.threads) // no other block's
+  for (int k = b.tid; KNOWN && k < b.items; k += b.threads)
     if (b.inside(k % T))
-      add(out[b.t * p.voxels + b.voxel(k)], cx{b.image[k].x, b.image[k].y});
+      out[q.image(0, b.t) + b.voxel(k)] = {b.image[k].x, b.image[k].y};
 }
 
-/// The columns of a block are a constant of its kernel, so that what a sample
+/// The rows of a block are a constant of its kernel, so that what a sample
 /// holds of them is in registers.
-template <class W, int T = 16>
-static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
+template <bool KNOWN, int T = 16> static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
   if constexpr (T == 0) {
     return 1;
   } else {
-    const size_t held = size_t(T) * size_t((1 + PRODUCTS<W>)*q.rows + q.grid) * sizeof(cx);
+    const size_t held = size_t(T) * size_t(q.grid + (KNOWN ? q.columns : 0)) * sizeof(cx);
     if (held > 47 * 1024 || (q.tile && T > q.tile))
-      return run<W, T / 2>(q, in, out, stream);
+      return run<KNOWN, T / 2>(q, in, out, stream);
     const int threads = q.threads && q.threads < THREADS ? q.threads : THREADS;
-    const unsigned blocks = unsigned(q.p.frames * ((q.columns + T - 1) / T));
+    const unsigned blocks = unsigned(q.frames * (KNOWN ? 1 : q.coils) * ((q.rows + T - 1) / T));
     if (q.there == q.back)
       return 1;
     if (q.there) {
-      cudaMemsetAsync(out, 0, size_t(q.p.frames * q.p.coils * q.samples) * sizeof(cx), stream);
-      k_there<W, T><<<blocks, threads, held, stream>>>(q, product(q.p), in, out);
+      cudaMemsetAsync(out, 0, size_t(q.frames * q.coils * q.samples) * sizeof(cx), stream);
+      k_there<T, KNOWN><<<blocks, threads, held, stream>>>(q, in, out);
     } else {
-      k_back<W, T><<<blocks, threads, held, stream>>>(q, product(q.p), in, out);
+      k_back<T, KNOWN><<<blocks, threads, held, stream>>>(q, in, out);
     }
     return 0;
   }
@@ -265,13 +207,13 @@ static int run(const Samples &q, const cx *in, cx *out, cudaStream_t stream) {
 
 // Few samples an image, there or back.
 extern "C" __attribute__((visibility("default"))) int64_t
-mrlang_cuda_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q, void *queue) {
+mrlang_cuda_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q, void *queue) {
   const cudaStream_t stream = static_cast<cudaStream_t>(queue);
-  if (q->p.real == PRODUCT ? run<Product>(*q, in, out, stream)
-      : q->p.real          ? run<Half>(*q, in, out, stream) : run<cx>(*q, in, out, stream))
+  if (q->S ? run<true>(*q, in, out, stream) : run<false>(*q, in, out, stream))
     return 1;
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
+
 // What a system couples within a voxel (Within), a thread each.
 template <int P> __global__ void k_factor(Within q, const float *in, Half *out) {
   for (int64_t v = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; v < q.voxels; v += int64_t(gridDim.x) * blockDim.x)

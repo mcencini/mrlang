@@ -47,9 +47,9 @@ import test_random_encodings as encodings  # noqa: E402
 import test_random_solves as solves  # noqa: E402
 
 DEVICE = "cuda"
-#: The last three: thin volumes for which no kernel ran, and coils as kernels with a
-#: length, or so many coefficients, that the kernel which makes its maps does not take.
-FIXED = [*range(72), 615166, 615164, 700043]
+#: Also test thin volumes, coils as kernels with unsupported lengths or ranks,
+#: and packed readout weights when plane callbacks are disabled (700652).
+FIXED = [*range(72), 615166, 615164, 700043, 700652]
 KINDS = ["slices", "cine", "volume", "stack", "lines", "basis", "cine", "radial"]
 KINDS += ["slices", "wave", "lines", "coefficients", "shots", "stack", "volume", "flat"]
 

@@ -140,6 +140,14 @@ def catalog() -> list[mr.LinearOperator]:
                             storage=torch.bfloat16,
                         )
                     )
+        # Pointwise weights that keep their broadcast axes: the kernel reads
+        # the small array, not a copy expanded over the image. Every singleton
+        # layout for these ranks has the same multiply lowering.
+        for wrank in range(1, rank + 1):
+            for weights in itertools.product((1, 2), repeat=wrank):
+                if 1 in weights:
+                    for make in (c, r):
+                        add(_wave._along(mr.Diagonal, make(*weights), shape))
         for naxes in range(1, min(rank, 3) + 1):
             for centered in (False, True):
                 add(
@@ -951,6 +959,25 @@ def _series(
     return C.H @ F.H @ _Lines(r(2, 2, 1), C.oshape) @ F @ C
 
 
+def _lined(storage=None, kernels=False, scaled=False, across=False) -> list:
+    """The acquired lines of a volume's k-space, back, and both
+    (runtime/cuda/lines/lined.cuh).
+    ``across``: a matrix over the partitions in place of the transform there."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._sampled import Lines
+
+    shape = (2, 2, 2)
+    if kernels:
+        C = Made(CoilKernels(c(2, *shape), shape))
+    else:
+        C = mr.Coils(c(2, *shape), shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(2,) if across else (1, 2), centred=False)
+    A = Lines(torch.zeros(3, dtype=torch.int32), c(3), C.oshape)
+    A = A @ mr.Mix(c(2, 2), C.oshape, axis=1) @ F if across else A @ F
+    A = A @ C @ mr.Diagonal(r(*shape), shape) if scaled else A @ C
+    return [A, A.H, A.H @ A]
+
+
 def _turned(shape) -> mr.LinearOperator:
     """A volume moved and turned (runtime/cuda/lines/turns.cuh): one form for every
     pose, and for the way back, which is a ramp too."""
@@ -1029,7 +1056,14 @@ def line_catalog() -> list[mr.LinearOperator]:
     # and what both change by, or give against a second one, by the pose.
     pairs = (_rigid.TANGENT, _rigid.GRADIENT)
     ops = [_rigid.turning(way, True) for way in (_rigid.FORWARD, _rigid.ADJOINT)]
-    return ops + [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+    ops += [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+    # The lines a scan acquired, of maps and transforms taken along the others alone.
+    for across in (False, True):
+        for storage in (None, torch.bfloat16):
+            ops += _lined(storage, across=across)
+        for s in (False, True):
+            ops += _lined(kernels=True, scaled=s, across=across)
+    return ops
 
 
 def model_catalog() -> list[mr.LinearOperator]:

@@ -70,7 +70,9 @@ class _Where:
 
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("coefficients", [None, 3, 6])
-@pytest.mark.parametrize("unknown", [("T1", "T2"), ("T1", "T2", "B1")])
+@pytest.mark.parametrize(
+    "unknown", [("T1", "T2"), ("T1", "T2", "B1"), ("T1", "T2", "B1", "B0")]
+)
 @pytest.mark.parametrize("size", [(12, 0), (16, 16)])
 def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown, size):
     card_version["size"] = size
@@ -81,6 +83,8 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
         "T2": torch.linspace(20, 300, n),
         "B1": torch.linspace(0.7, 1.2, n),
     }
+    if "B0" in unknown:
+        maps["B0"] = torch.linspace(-20, 15, n)
     phases = torch.arange(pulses) ** 2 * 58.5 % 360 if phased else 0.0
     angles = 60 * torch.rand(pulses, generator=g)
     for s in (
@@ -116,7 +120,9 @@ def test_registers_and_vectors_agree(card_version, phased, coefficients, unknown
             for a in range(len(got)):
                 for b in range(a, len(got)):
                     scale = (want[a, a].real * want[b, b].real).sqrt()
-                    assert ((got[a, b] - want[a, b]).abs() < 3e-6 * scale).all()
+                    # The field's derivative is nothing in some voxels.
+                    allowed = 3e-6 * scale + 1e-6 * scale.max()
+                    assert ((got[a, b] - want[a, b]).abs() <= allowed).all()
 
 
 @pytest.mark.parametrize("shaped", [False, True])

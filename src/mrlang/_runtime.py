@@ -582,20 +582,37 @@ def igrog_library(kind: str) -> ctypes.CDLL | None:
     return _module("igrog", kind, [ctypes.c_void_p])
 
 
+def inr_library(kind: str) -> ctypes.CDLL | None:
+    """Images as small networks of the place (runtime/inr.h)."""
+    lib = _module("inr", kind, [ctypes.c_void_p])
+    if lib is not None and kind == "cpu":
+        size = lib.mrlang_cpu_inr_size
+        size.argtypes, size.restype = [ctypes.c_void_p], ctypes.c_int64
+    return lib
+
+
 def shots_library(kind: str) -> ctypes.CDLL | None:
-    """The lines that a shot reads of an image (runtime/shots.h)."""
+    """The lines that a shot reads of an image, on a card (runtime/shots.h)."""
     return _module("shots", kind, [ctypes.c_void_p])
 
 
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
-    return _module("sampled", kind, [ctypes.c_void_p])
+    lib = _module("sampled", kind, [ctypes.c_void_p])
+    if lib is not None:
+        gram = getattr(lib, f"mrlang_{kind}_sampled_gram")
+        gram.argtypes = [ctypes.c_void_p] * (1 + (kind == "cuda"))
+        gram.restype = ctypes.c_int64
+        if kind == "cpu":
+            lib.mrlang_cpu_sampled_gram_plan.argtypes = [ctypes.c_int64] * 9
+            lib.mrlang_cpu_sampled_gram_plan.restype = ctypes.c_int32
+    return lib
 
 
 def series_library(kind: str) -> ctypes.CDLL | None:
     """Images of few samples, with unknown coils or known ones, and what a system
     couples within a voxel (runtime/series.h)."""
-    lib = _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
+    lib = _module("series", kind, [ctypes.c_void_p] * 5, "samples")
     for name in ("factor", "within") if lib else ():
         run = getattr(lib, f"mrlang_{kind}_{name}")
         run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))

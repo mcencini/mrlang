@@ -57,12 +57,14 @@ struct Matrix {
 			im[i] = from[i].y;
 		}
 
+		const float close = 1e-5f * scale_of();
+
 		for (size_t i = 0; mirrored && (i < n); i++) {
 
 			const size_t other = 2 * centre - i;
 
 			for (size_t j = 0; (i <= 2 * centre) && (other < n) && (j < m); j++)
-				if ((1e-5f * scale_of() < std::fabs(re[i * m + j] - re[other * m + j])) || (1e-5f * scale_of() < std::fabs(im[i * m + j] + im[other * m + j])))
+				if ((close < std::fabs(re[i * m + j] - re[other * m + j])) || (close < std::fabs(im[i * m + j] + im[other * m + j])))
 					mirrored = false;
 		}
 	}
@@ -136,7 +138,7 @@ struct Maker {
 	const Made& from;
 	const Matrix &z, &y, &x;
 	size_t T, wide;			/* the places along x, to a whole piece */
-	std::vector<float> a, b, c, along;	/* the last matrix with its places side by side */
+	Working<float> a, b, c, along;	/* the last matrix with its places side by side */
 
 	Maker(const Made& f, const Matrix* by, size_t T_) : from(f), z(by[0]), y(by[1]), x(by[2]), T(T_), wide((x.n + T_ - 1) / T_ * T_),
 		a(2 * z.m * y.m * T_), b(2 * z.n * y.m * T_), c(2 * y.n * T_), along(2 * wide * x.m)
@@ -149,7 +151,7 @@ struct Maker {
 			}
 	}
 
-	void apply(const Matrix& by, std::vector<float>& in, size_t at, size_t in_half, std::vector<float>& out, size_t W) const
+	void apply(const Matrix& by, Working<float>& in, size_t at, size_t in_half, Working<float>& out, size_t W) const
 	{
 		const float* const re = in.data() + at;
 		float* const to = out.data();
@@ -432,7 +434,7 @@ struct GatheredRow {
 
 	/* The places of the image follow no order a processor could guess, and every one
 	 * is on a page of its own: asked for this many ahead. */
-	void ahead(const cplx* image, size_t member, size_t x0) const
+	__attribute__((always_inline)) void ahead(const cplx* image, size_t member, size_t x0) const
 	{
 		const size_t next = member + 32;
 
@@ -667,8 +669,8 @@ int gathered_normal(const Folded& f, const Made& m, const MadeOf& maps, const Ga
 	over_threads(pieces * f.rows, [&](size_t begin, size_t end) {
 
 		const size_t held = all.most * k * 2 * T, halves = all.widest * lines * 2 * T;
-		std::vector<float> sums(2 * held + many * 2 * T + halves);
-		std::vector<cplx> room(tile), taken(all.taken(f, m));
+		Working<float> sums(2 * held + many * 2 * T + halves);
+		Working<cplx> room(tile), taken(all.taken(f, m));
 		const Maker maker(maps.from, maps.by, T);
 		Folded part = f;
 		size_t row = f.rows;
@@ -940,8 +942,8 @@ int met_normal(const Folded& f, const Made& m, const MadeOf& maps, const Gathere
 	over_threads(pieces * f.rows, [&](size_t begin, size_t end) {
 
 		const size_t held = all.widest * N * 2 * T, met_at = all.widest * meeting.most * 2 * T;
-		std::vector<float> sums(2 * held + all.widest * f.coils * K * 2 * T + met_at);
-		std::vector<cplx> room(all.widest * N * T), taken(all.taken(f, m));
+		Working<float> sums(2 * held + all.widest * f.coils * K * 2 * T + met_at);
+		Working<cplx> room(all.widest * N * T), taken(all.taken(f, m));
 		const Maker maker(maps.from, maps.by, T);
 		float *const in = sums.data(), *const out = in + held, *const samples = out + held, *const half = samples + met_at;
 		size_t row = f.rows;
@@ -1147,7 +1149,7 @@ inline int fold_normal(const Folded& f, const Made& m)
 	over_threads((f.nx + T - 1) / T, [&](size_t begin, size_t end) {
 
 		const size_t held = places * T;
-		std::vector<cplx> room(4 * rows * T + T * ((size_t)f.second.many * f.P + 1)), phases(f.rows * places);
+		Working<cplx> room(4 * rows * T + T * ((size_t)f.second.many * f.P + 1)), phases(f.rows * places);
 		std::vector<size_t> place(f.rows * places);
 		cplx *const in = room.data(), *const out = in + rows * T, *const image = out + rows * T, *const made = image + rows * T;
 		Maker maker(maps.from, maps.by, T);

@@ -170,3 +170,35 @@ keeps for itself is not in it); two rounds agree within 0.03 ms, images to 4e-7:
 | 4 volumes, maps each, one pattern | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 4 volumes, maps each, a pattern each | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 32 planes, maps each, complex weight | 0.93 ms, 64 MiB | 0.37 ms, 4 MiB |
+
+The elementary catalogue also completes the real and complex shape-preserving
+pointwise forms whose singleton axes stay in their weights (the small arrays
+made by `_wave._along`, for example). It enumerates the broadcast layouts at
+the ranks already supported by the elementary kernels, including the adjoints.
+This closes missing forms when singleton spatial dimensions make a wave's
+phase or mask sparse along several axes (random seeds 410290 and 450175),
+without expanding the weights into a full image or asking the user to compile.
+It does not yet fuse those split products: that is the work of the passes.
+
+## Diagonal weights along acquired Cartesian readouts
+
+`CarryWeights` also applies when a real, coil-independent sample diagonal
+varies along the readout. For each reached place and readout point the
+function on the grid is the upper triangle of
+`K[i,j] = sum(e at p) |w[e]|^2 d[e,x] conj(B[e,i]) B[e,j]`.
+The shared processor/card implementation in `runtime/sampled.h` reads
+the original weights by strides and sums the existing CSR entries, including
+repeated samples but not padded entries. It never writes a coil-sized
+intermediate nor a broadcast array of sample weights. The processor cost
+function in `runtime/cpu/sampled.cpp` compares dense storage, packed
+storage with an index per voxel, conversion scratch and the memory of
+the explicit coil grid. It declines the rewrite if its construction
+would exceed the working-memory budget or the explicit grid's size.
+Coil-dependent weights still stay outside this rule. The existing
+readout-invariant function stays compact; it need not store the same
+matrix at every readout point.
+
+`bench/readout_weights.py` compares the original (explicit) and carried
+normal, including setup, normal and CG, with peak memory. This rule
+removes one cause of Cartesian cuts, not the general cross-term problem
+of a multi-segment normal.

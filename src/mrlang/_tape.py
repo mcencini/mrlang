@@ -857,14 +857,33 @@ def _shared(normal, like):
     return kept["tape"]
 
 
+def _at_a_point(prior) -> bool:
+    """Whether a prior is a derivative at an image, or made of such: it holds that
+    image, and no later solve has the same."""
+    from . import priors as P
+
+    inside = [getattr(prior, "prior", None), *getattr(prior, "priors", ())]
+    inside += [p for _, p in getattr(prior, "parts", ())]
+    return type(prior) in (P.Slope, P.Tangent) or any(
+        _at_a_point(p) for p in inside if p is not None
+    )
+
+
 def _lasting(what, normal) -> bool:
     """Whether what an operation refers to may be kept with ``normal``: that itself,
     or something small that the prior keeps."""
     if isinstance(what, LinearSolve):
-        return what.precond is None and all(
-            g is None or type(g) in (Gradient, Strained, Pair) for g in what.given
+        # ``few`` holds the maps of a solve and its arrays (``_places.Places``).
+        return (
+            what.precond is None
+            and not what.few
+            and all(
+                g is None or type(g) in (Gradient, Strained, Pair) for g in what.given
+            )
         )
-    small = Halves | _native.Layout | Stepped | Called
+    if isinstance(what, Stepped):
+        return not _at_a_point(what.prior)
+    small = Halves | _native.Layout | Called
     if what is normal or what is None or isinstance(what, small):
         return True
     return type(getattr(what, "op", what)) in (Gradient, Strained, _Symbol)

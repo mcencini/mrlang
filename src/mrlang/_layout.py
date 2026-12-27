@@ -343,6 +343,16 @@ def looks(prior, rank: int) -> tuple[int, bool, bool]:
     return EVERY, False, False
 
 
+def solved(laid, run: Callable, *images, monitor=None) -> torch.Tensor:
+    """The image from ``run(normal, priors, *images)`` in the order of ``laid``
+    (``plan``); with a ``monitor``, that comes last."""
+    order, priors = laid
+    there = [order.there(x) for x in images]
+    if monitor is not None:
+        there.append(order.watch(monitor))
+    return order.back(run(order.normal, priors, *there))
+
+
 def plan(
     normal,
     priors,
