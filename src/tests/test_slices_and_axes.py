@@ -8,8 +8,10 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _apply, _runtime, _stream
-from mrlang._linop import _product
-from mrlang._shape import Reshape
+from mrlang._apply import _memref
+from mrlang._linop import _product, resolved
+from mrlang._shape import Permute, Reshape
+from test_frontend import _host_line_kernel
 
 SETS, COILS = 3, 4
 
@@ -406,3 +408,21 @@ def test_sets_of_maps_stay_outside_while_their_images_fit(filled, monkeypatch):
     assert _apply._sets_apart(factors, torch.device("cpu")) is None
     monkeypatch.setattr(_stream, "available", lambda device: 8 * images - 1)
     assert _apply._sets_apart(factors, cuda) is None
+
+
+def test_slices_with_two_bases_stay_in_the_line_kernel(tmp_path):
+    """27 coefficients at a sample; a card's blocks hold 16 (``rows_fit``)."""
+    maps, phase = cplx(SETS, COILS, 12, 16), unit(SETS, 12, 1)
+    bases = [torch.linalg.qr(torch.randn(5, 5))[0][:3].contiguous() for _ in range(2)]
+    mask = (torch.rand(5, 5, 12, 16) < 0.5).float()
+    A = mr.Sense(maps, mask=mask, slice_phase=phase, basis=bases)
+    core = [f for f in A.N._factors() if type(f) not in (Permute, Reshape)]
+    made = _host_line_kernel(_product(core), tmp_path, ["MRLANG_LINES_LIBRARY"])
+    if made is None:
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
+    fn, weights = made
+    x, y = cplx(27, 12, 16), torch.empty(27, 12, 16, dtype=torch.complex64)
+    given = [a for v in weights for a in _memref(resolved(v))]
+    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    want = A.H(A(x.view(A.ishape))).reshape(y.shape)
+    assert rel(y, want) < 1e-6

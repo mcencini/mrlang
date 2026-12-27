@@ -147,7 +147,9 @@ class Parts:
             back = parts._bring(g, at)
             if after is not None and after < at + parts.size:  # the next one's
                 back = back.clone()
-                back.narrow(0, after - at, at + parts.size - after).zero_()
+                back.narrow(
+                    getattr(parts, "axis", 0), after - at, at + parts.size - after
+                ).zero_()
             kept = self.graphs.get(at) if again else self.graphs.pop(at, None)
             if kept is None:
                 kept = self.recorded(at, b, x0)

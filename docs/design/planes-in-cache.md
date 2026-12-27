@@ -185,7 +185,14 @@ of CG each (total variation); MiB beside the operands of the CG:
 | 192^2, 32 coils, 3 slices, 2 coefficients, 8 contrasts | 15.6 / 1.7 | 167 / 21 | 150 / 20 | 180 / 24 | 60 / 98 |
 | 256^2, 16 coils, 4 slices, 2 coefficients | 1.97 / 0.49 | 20.4 / 5.7 | 18.7 / 5.6 | 22.0 / 6.9 | 56 / 16 |
 
-A solve of frames now holds the solver's arrays for all of them, where it went frame by frame.
+These solves held the solver's arrays for all frames, where they went frame by frame before.
+Now they go some frames at a time (`_items.py`, `items_at_once` in cost.h: until the arrays
+are 256 MiB on a card, or fill a processor's threads).  The parts have the kernel's order of
+the axes, slices and coefficients in front of the frames, so the loop in C++ copies them so
+once (`near` in runtime/parts.h) and the products copy nothing.  On a processor, 2 slices of
+192^2, 8 coils, 64 frames, all at once and 11 at a time, MiB: CG 216 / 74, FISTA 180 / 89,
+ADMM 252 / 39; 24 frames, all and 8 at a time on one thread, ms: 1280 / 1405, 1183 / 1173,
+2033 / 1957.  Not timed on the A40 yet.
 
 Maps kept as k-space kernels have no kernel of their own here: those of a slice are made once
 and handed to this one, as wherever an operator runs whole. For 8 coils of 384^2 they are 9 MiB.

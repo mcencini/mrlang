@@ -9,8 +9,13 @@
 
 namespace mrlang_lines MRLANG_LOCAL {
 
-/* The most coefficients a matrix in the innermost pass couples. */
+/* The most coefficients a matrix in the innermost pass couples: on a processor also those
+ * of slices excited together with two bases, 3 x 9. */
+#ifdef MRLANG_LINES_LIBRARY
+#define MRLANG_LINES_MOST 64
+#else
 #define MRLANG_LINES_MOST 16
+#endif
 
 /* The most coefficients that lie side by side in a block's tile (columns.cuh, series.cuh). */
 #define MRLANG_COLUMNS_MOST 8
@@ -106,7 +111,11 @@ inline bool rows_fit(unsigned P, size_t count)
 	if (MRLANG_LINES_DX_RANK != count)
 		return false;
 #endif
+#ifdef MRLANG_LINES_LIBRARY
+	return count <= MRLANG_LINES_MOST; /* there is no block to hold them */
+#else
 	return (count <= MRLANG_LINES_MOST) && (shared_of(P, (unsigned)count) <= MRLANG_LINES_SHARED);
+#endif
 }
 
 /* How a tile lies that has T lines of each of R coefficients side by side.  A warp has a few places of eight neighbours along the lines, for
