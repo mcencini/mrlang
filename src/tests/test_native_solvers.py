@@ -5,6 +5,7 @@ import copy
 import ctypes
 import gc
 import math
+import weakref
 
 import mrlang as mr
 import pytest
@@ -1449,3 +1450,46 @@ def test_fista_from_zero_starts_without_a_product(pqr, tol, monkeypatch):
         assert len(calls) == 7
         monkeypatch.setattr(_native, "library", lambda *_: None)
         assert rel(got, mr.fista(A.N, b, prior, **how)) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["l1", "wavelet", "low rank"])
+def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
+    """The operator keeps the plans of small solves, but not those that hold the arrays
+    of a solve: a card lost 14 images with every one of them."""
+    from mrlang import _places
+
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    made, start = [], _places.Places.__init__
+
+    def counted(self, *args, **more):
+        start(self, *args, **more)
+        made.append(weakref.ref(self))
+
+    monkeypatch.setattr(_places.Places, "__init__", counted)
+    g = torch.Generator().manual_seed(5)
+    shape, axes = (32, 32, 32), (-3, -2, -1)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g).to(device)
+    mask = (torch.rand(32, 32, 1, generator=g) < 0.5).float().to(device)
+    A = mr.Sense(maps, mask=mask)
+    b = A.N(torch.randn(shape, dtype=torch.complex64, generator=g).to(device))
+    prior = {
+        "l1": lambda w: mr.priors.L1(w),
+        "wavelet": lambda w: mr.priors.Wavelet(axes, w, randshift=False),
+        "low rank": lambda w: mr.priors.LocallyLowRank(
+            (-3,), w, block=4, randshift=False
+        ),
+    }[kind]
+    held = []
+    for _ in range(4):
+        w = torch.tensor(0.05, requires_grad=True)
+        x = mr.admm(A.N, b.clone().requires_grad_(), prior(w), rho=0.5, iters=3)
+        x.abs().square().sum().backward()
+        del x, w
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.synchronize()
+            held.append(torch.cuda.memory_allocated())
+    assert made, "nothing was solved a few places at a time"
+    assert not [p for p in made if p() is not None]
+    assert not held or held[-1] - held[0] < b.numel() * b.element_size()
