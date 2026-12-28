@@ -4,6 +4,8 @@
 #ifndef MRLANG_PYTHON_LIST_H
 #define MRLANG_PYTHON_LIST_H
 
+#include <algorithm>
+
 #include "../common/list.h"
 #include "arguments.h"
 
