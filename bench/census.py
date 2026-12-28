@@ -113,12 +113,12 @@ def cuts(op, device) -> list[dict]:
             why = "chosen"
         elif not coils:
             why = "images"
+        elif whole and _in_turns(op, behind[id(a)]):
+            why = "turns"
         elif {"_Block", "_Block.H"} & {name(a.op), name(b.op)}:
             why = "blocks"
         elif most == held and (_pointwise(a.op) or _pointwise(b.op)):
             why = "data"
-        elif whole and _in_turns(op, behind[id(a)]):
-            why = "turns"
         elif _apply._native(a.op) or _apply._native(b.op):
             why = "native"
         else:
