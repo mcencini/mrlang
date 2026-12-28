@@ -1,7 +1,7 @@
 import Mathlib.Data.Complex.BigOperators
 import Mathlib.Algebra.BigOperators.Ring.Finset
 import Mathlib.Algebra.Star.BigOperators
-import Mathlib.LinearAlgebra.Matrix.ConjTranspose
+import Mathlib.LinearAlgebra.Matrix.PosDef
 
 /-!
 Shared finite indexed/local operator denotation (#287, #288, #173). A finite
