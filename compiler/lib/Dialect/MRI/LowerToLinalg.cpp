@@ -132,6 +132,13 @@ Value emitZero(OpBuilder &b, Location l, Type elem) {
   return b.create<complex::CreateOp>(l, elem, zero, zero);
 }
 
+/// Whether `v` is what emitZero gives.
+bool isZero(Value v) {
+  if (auto pair = v.getDefiningOp<complex::CreateOp>())
+    return isZero(pair.getReal()) && isZero(pair.getImaginary());
+  return matchPattern(v, m_AnyZeroFloat());
+}
+
 struct Data;
 Data settle(OpBuilder &b, Location loc, Data x);
 
@@ -266,10 +273,10 @@ Data emitMultiply(OpBuilder &b, Location loc, MultiplyOp op, Data x,
   return Data(generic.getResult(0), sizes);
 }
 
-/// The term of a sum that starts at zero and that nothing uses yet (emitSum with
-/// firstOrSum): a scale of the sum may go to it.  Not of a matrix product, whose
-/// terms LowerMatrix.cpp looks at.
-Value termOf(linalg::GenericOp sum) {
+/// The term of a sum that nothing uses yet (emitSum with firstOrSum): a scale of the
+/// sum may go to it, and to what the sum `start`s at, if not at zero.  Not of a matrix
+/// product, whose terms LowerMatrix.cpp looks at.
+Value termOf(linalg::GenericOp sum, arith::SelectOp &start) {
   if (sum->getNumResults() != 1 || !sum->use_empty() || !sum.getNumReductionLoops() ||
       !sum.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>() ||
       !sum.getMatchingIndexingMap(sum.getDpsInitOperand(0)).isProjectedPermutation())
@@ -282,7 +289,7 @@ Value termOf(linalg::GenericOp sum) {
   auto im = pair ? pair.getImaginary().getDefiningOp<arith::AddFOp>() : re;
   if (matrix || !re || !im)
     return {};
-  // `sum so far + term`, the first being what the output holds or zero.
+  // `sum so far + term`, the first being what the output holds or the start.
   auto of = [&](Value part) -> Value {
     if (!pair)
       return part;
@@ -292,7 +299,7 @@ Value termOf(linalg::GenericOp sum) {
     return op ? op.getComplex() : Value();
   };
   Value so = of(re.getLhs()), term = of(re.getRhs());
-  auto start = so ? so.getDefiningOp<arith::SelectOp>() : arith::SelectOp();
+  start = so ? so.getDefiningOp<arith::SelectOp>() : arith::SelectOp();
   if (!start || start.getFalseValue() != sum.getRegionOutputArgs()[0] || !term ||
       !term.getDefiningOp() || of(im.getLhs()) != so || of(im.getRhs()) != term)
     return {};
@@ -339,17 +346,23 @@ Data emitModulation(OpBuilder &b, Location loc, Data x, ArrayRef<int64_t> axes,
   };
 
   // A sum does not fuse with a pass behind it: its terms take the modulation.
+  arith::SelectOp start;
   if (auto sum = x.value.getDefiningOp<linalg::GenericOp>())
-    if (Value term = termOf(sum)) {
+    if (Value term = termOf(sum, start)) {
       sum->moveBefore(b.getInsertionBlock(), b.getInsertionPoint()); // `factor` first
       AffineMap out = sum.getMatchingIndexingMap(sum.getDpsInitOperand(0));
       OpBuilder nb(sum.getContext());
+      auto index = [&](int64_t axis) -> Value {
+        return nb.create<linalg::IndexOp>(loc, out.getDimPosition(axis));
+      };
+      if (Value first = start.getTrueValue(); !isZero(first)) { // as of mri.joint
+        nb.setInsertionPoint(start);
+        start.getTrueValueMutable().assign(modulated(nb, loc, first, index));
+      }
       nb.setInsertionPointAfterValue(term);
       SmallPtrSet<Operation *, 8> own;
       Operation *behind = &*nb.getInsertionPoint();
-      Value made = modulated(nb, loc, term, [&](int64_t axis) -> Value {
-        return nb.create<linalg::IndexOp>(loc, out.getDimPosition(axis));
-      });
+      Value made = modulated(nb, loc, term, index);
       for (Operation *op = term.getDefiningOp()->getNextNode(); op != behind;
            op = op->getNextNode())
         own.insert(op);

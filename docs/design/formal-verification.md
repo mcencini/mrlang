@@ -264,8 +264,32 @@ reached by the defaults of the frontend:
 A new rule belongs into this check: give the operator it writes a meaning in
 `denotation.py`, and let a family of `test_denotation.py` make products it
 applies to. `MRLANG_SEEDS=100000:142000` takes other products than the fixed
-ones; take fresh ones after each change of a rule. What is checked is the
+ones; take fresh ones after each change of a rule. What is checked there is the
 rewritten product, not the kernel it is compiled to, nor rounding.
+
+## From a product to its loops
+
+`compiler/test/test_lowering.py` takes random products of the operators the
+frontend writes through all passes of a processor's kernels (`_compile.py`) and
+clang, at every level this machine has, and compares what the code makes of random
+arrays with the same plain sums: to 2e-3 in single precision (the window of an echo
+train and weights kept in bfloat16 are the coarsest) and 1e-11 in double. The code
+runs under AddressSanitizer with each array and each buffer a block of its own, so
+reading or writing outside of one, or after it was given back, ends the run.
+Buffers come filled with numbers that are none, so one read before it is written
+shows; inputs have to stay as they were, and every buffer has to be given back.
+Products have up to nine factors, or are echo trains with a field map
+(`LowerTrains.cpp`).
+
+It found one wrong case. The factor and the signs of a transform go into a sum in
+front of it, onto its terms (`termOf`, `LowerToLinalg.cpp`), but a sum may start at
+something other than zero: that of `mri.joint` starts at the images of moving coil
+maps, which stayed without them. Of 2,892 forms of the shipped libraries four were
+wrong, `J^H F^H K F J` for centred transforms of even sizes, on a processor and a
+card alike. `mr.JointCoils` puts its steps together otherwise and was right.
+
+Not checked: loops for a card, line kernels (`EmitLines.cpp`), signal models, and
+that threads do not write to the same place where the result happens to be right.
 
 ## Reproducing proof checks
 
