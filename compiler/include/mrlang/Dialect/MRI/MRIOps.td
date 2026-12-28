@@ -82,7 +82,9 @@ def MRI_ExpandOp : MRI_Op<"expand", [Pure]> {
 
     Not an operator but its weights: `mri.multiply` by the result.  Coil maps
     kept as k-space kernels are that, with the transform of a few samples
-    about the centre as the matrices.  A kernel that takes the product a
+    about the centre as the matrices.  They have to be such a transform, of
+    this length or of a longer grid: a card's kernel goes from one sample to
+    the next by a power of one root (half_made.cuh).  A kernel that takes the product a
     piece at a time makes the weights a piece at a time
     (runtime/cuda/lines/made.cuh); a plain one makes all of them.
   }];

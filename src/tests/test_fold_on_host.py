@@ -14,7 +14,8 @@ import pytest
 import torch
 from mrlang import _compile, _counts, _lattice, _layout, _runtime
 from mrlang._apply import _memref
-from mrlang._linop import resolved
+from mrlang._coils import Made, kernels_to_maps
+from mrlang._linop import _product, resolved
 from test_frontend import _against_the_plain_way, _host_line_kernel
 from test_lattice import CASES, problem
 
@@ -182,11 +183,13 @@ def test_a_plane_for_every_place_along_the_readout(name, storage, tmp_path):
     _as_a_processor(short, x, _whole(op, x.contiguous()), tmp_path)
 
 
-def _on_ramps(name, symmetric=True):
+def _on_ramps(name, symmetric=True, kernels=None):
     """The encoding of a case with its samples on ramps, and the kernel of its normal:
     the convolution along the readout goes into the fold's."""
     shape, mask = CASES[name]
     maps, x = problem(shape)
+    if kernels is not None:
+        maps = kernels_to_maps(kernels, shape)
     A = mr.Sense(maps, mask=mask)
     n = shape[-1]
     grid = (torch.arange(n) - n // 2).to(torch.float64) / n
@@ -209,6 +212,20 @@ def _on_ramps(name, symmetric=True):
 def test_ramps_are_a_convolution_of_the_folded_lines(name, symmetric, tmp_path):
     x, short, want = _on_ramps(name, symmetric)
     _as_a_processor(short, x, want, tmp_path)
+
+
+@pytest.mark.parametrize("coils", [1, 6])
+@pytest.mark.parametrize(
+    "name", [n for n in CASES if n != "partial twice" and len(CASES[n][0]) == 3]
+)
+def test_ramps_with_maps_made_in_the_kernel(name, coils, tmp_path):
+    """The convolution was left out."""
+    g = torch.Generator().manual_seed(6)
+    kernels = torch.randn(coils, 3, 4, 5, dtype=torch.complex64, generator=g)
+    x, short, want = _on_ramps(name, kernels=kernels)
+    M = Made(mr.CoilKernels(kernels, CASES[name][0]))
+    made = _product([M.H, *short._factors()[1:-1], M])
+    _as_a_processor(made, x, want, tmp_path)
 
 
 @pytest.mark.parametrize("name", [n for n in CASES if n != "partial twice"])
