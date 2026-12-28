@@ -1,6 +1,8 @@
 """random_on_card.py on small grids of a processor: it runs, and it can fail."""
 
+import math
 import subprocess
+import sys
 
 import pytest
 import random_on_card
@@ -60,6 +62,43 @@ def test_an_image_of_zeros_is_seen(monkeypatch):
     monkeypatch.setattr(test_random_encodings, "made", lambda *a: Zeros(made(*a)))
     off, close = test_random_encodings.differences(0, random_on_card.draw)
     assert off["adjoint"] > 0.9 and off["normal"] < close
+
+
+def _planned(monkeypatch, seed):
+    """A case as a card gets it, but in host memory."""
+    monkeypatch.setattr(random_on_card, "DEVICE", "cuda")
+    to = torch.Tensor.to
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda x, *a, **k: x if a[:1] == ("cuda",) else to(x, *a, **k),
+    )
+    return random_on_card.draw(seed)
+
+
+@pytest.mark.parametrize("seed", [975197, 985069])
+def test_the_exponentials_of_a_reference_fit_a_card(monkeypatch, seed):
+    """Stacks of 112 slices, whose references asked for 68.9 and 26 GiB."""
+    at, a = _planned(monkeypatch, seed)
+    entries = a["traj"][..., 0].numel() * math.prod(at["spatial"])
+    assert at["what"] == "stack" and entries <= random_on_card.LARGEST
+    assert a["maps"].shape[1:] == at["spatial"] == at["image"][1:]
+
+
+def test_a_reference_without_memory_does_not_end_the_run(monkeypatch, capsys):
+    """Seed 975197 failed for memory, and once more as it was described."""
+
+    def full(*of):
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 68.9 GiB")
+
+    monkeypatch.setattr(test_random_encodings, "Written", full)
+    monkeypatch.setattr(random_on_card.solves, "Written", full)
+    monkeypatch.setattr(sys, "argv", ["", "1", "3", "--device", "cpu"])
+    with pytest.raises(SystemExit) as end:
+        random_on_card.main()
+    out = capsys.readouterr().out
+    assert end.value.code == 1 and "2 failed: [1, 2]" in out
+    assert "case 1: {" in out and "cannot be told, OutOfMemoryError" in out
 
 
 def test_the_drivers_errors_are_read_once(monkeypatch, tmp_path):

@@ -4,6 +4,8 @@
 #ifndef MRLANG_PYTHON_LIST_H
 #define MRLANG_PYTHON_LIST_H
 
+#include <algorithm>
+
 #include "../common/list.h"
 #include "arguments.h"
 
@@ -335,6 +337,16 @@ PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool f
   return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
 }
 
+/// (the list, which of `saved(needs)` it reads, by output which of its own that is or -1)
+PyObject *step_tangent(Step &step, Flags needs, Flags moved, Flags lent) {
+  if (!sized("inputs", needs.size(), step.inputs.size()) ||
+      !sized("inputs", moved.size(), step.inputs.size()))
+    return nullptr;
+  auto made = step.tangent(needs, moved, lent);
+  Ref list = holder(compiled_type, made.list);
+  return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
+}
+
 /// (the list that iterates the transpose, which of `saved(needs)` it reads)
 PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after,
                        bool mixed) {
@@ -404,6 +416,8 @@ PyMethodDef step_methods[] = {
                           "whose outputs are these inputs of the next"),
     python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
                                       "that reads, and where the gradients are"),
+    python<step_tangent>("tangent", "tangent(needs, moved, lent): its derivative, what that "
+                                    "reads, and where the outputs' changes are"),
     python<step_adjoint>("adjoint",
                          "adjoint(needs, some, after, mixed): the transpose again and again, "
                          "and what that reads"),
