@@ -44,8 +44,9 @@ def main():
         A = mr.Sense(maps, mask=mask)
         b = A.N(noise(n, n, n).to(args.device))
         for name in args.prior:
+            prior = PRIORS[name]()
 
-            def solve(iters, prior=PRIORS[name](), normal=A.N, b=b):
+            def solve(iters, prior=prior, normal=A.N, b=b):
                 begin = time.perf_counter()
                 x = mr.pridu(normal, b, prior, iters=iters)
                 if card:
