@@ -26,6 +26,14 @@ def test_a_cut_at_the_samples_is_found_and_one_at_the_image_is_not():
     assert census.cuts(both, cpu) == []
 
 
+def test_the_images_of_the_segments_are_told_from_those_of_the_coils():
+    maps, field = mr.Coils(c(3, 8, 8), (4, 8, 8)), c(4, 8, 8)
+    ops = [mr.Diagonal(field, (4, 8, 8)), maps, mr.FFT(maps.oshape, (-2, -1))]
+    assert census._between_maps(ops) == [False, True, True]
+    assert census._between_maps([op.H for op in ops[::-1]]) == [True, False, False]
+    assert census._between_maps(ops[:1]) == [True]
+
+
 @pytest.mark.parametrize("card", (False, True))
 def test_every_encoding_is_counted_three_ways(card):
     rows = [census.of_one(seed, card) for seed in (3, 5, 8)]

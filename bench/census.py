@@ -15,6 +15,8 @@ The causes:
 - *segments*: the segments of a field map as chains, for want of a form as one;
 - *blocks*: terms or blocks one after the other (``_Block``), each planned by itself;
 - *data*: weights on the samples in a step of their own, a pass more over the data;
+- *images*: outside the coil maps, at the weighted images of a field map's segments: as
+  many images as segments are held there, but none of a coil;
 - *native*: one side is a transform that is no compiled kernel (the NUFFT);
 - *missing*: no kernel takes the product across the cut.
 
@@ -60,6 +62,17 @@ def _pointwise(op) -> bool:
     return {name(f) for f in op._factors()} <= held
 
 
+def _between_maps(ops) -> list[bool]:
+    """Behind which of the steps ``ops`` the coils stand apart: all of them where there
+    are no maps, as the data may hold coils of its own."""
+    maps = {"Coils": 1, "CoilKernels": 1, "Coils.H": -1, "CoilKernels.H": -1}
+    each = [sum(maps.get(name(f), 0) for f in op._factors()) for op in ops]
+    if not any(name(f) in maps for op in ops for f in op._factors()):
+        return [True] * len(ops)
+    before = max(0, -sum(each))
+    return [before + sum(each[: k + 1]) > 0 for k in range(len(ops))]
+
+
 def cuts(op, device) -> list[dict]:
     """The cuts of ``op`` and of the parts it is planned as."""
     plan, found = _apply._plan(op, device), []
@@ -70,12 +83,15 @@ def cuts(op, device) -> list[dict]:
         if _apply._is_part(s) and s.op is not op:
             found += cuts(s.op, device)
     least, most = sorted((math.prod(op.ishape), math.prod(op.oshape)))
-    for a, b in zip(steps, steps[1:], strict=False):
+    apart = _between_maps([s.op for s in steps])
+    for a, b, coils in zip(steps, steps[1:], apart, strict=False):
         held = math.prod(a.op.oshape)
         if held < most or held <= least:
             continue
         if plan.note.startswith(CHOSEN):
             why = "chosen"
+        elif not coils:
+            why = "images"
         elif {"_Block", "_Block.H"} & {name(a.op), name(b.op)}:
             why = "blocks"
         elif most == held and (_pointwise(a.op) or _pointwise(b.op)):
@@ -189,7 +205,16 @@ def main() -> None:
                 kinds[c["why"], c["after"], c["before"]].append((seed, way))
     print(f"{planned} encodings planned, {len(errors)} not made")
     print(f"{'':10}{'N':>6}{'A':>6}{'A.H':>6}")
-    for why in ("chosen", "segments", "blocks", "data", "native", "missing", "refused"):
+    for why in (
+        "chosen",
+        "segments",
+        "blocks",
+        "data",
+        "images",
+        "native",
+        "missing",
+        "refused",
+    ):
         print(f"{why:10}" + "".join(f"{many[why, w]:6}" for w in ("N", "A", "A.H")))
     if args.list:
         for (why, a, b), at in sorted(kinds.items(), key=lambda k: -len(k[1])):
