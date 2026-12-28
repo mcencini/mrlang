@@ -140,7 +140,7 @@ def stand_in(op, device):
     if not ext.indexed_lines_admit(*size, on_card, threads, budget):
         return None
     if on_card and not ext.indexed_lines_pays(
-        *size, _choices._numbers(_choices.machine(device))
+        *size, back, _choices._numbers(_choices.machine(device))
     ):
         return None
     table = _canonical(S, F, nz, ny)

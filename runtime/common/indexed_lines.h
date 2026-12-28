@@ -33,20 +33,21 @@ inline int64_t at_once(int64_t coils, long double row) {
 }
 
 // Whether a card takes less time this way, by the passes over its memory: the whole
-// transform of the library takes every coil image through it once an axis and once for
-// the maps; here a coil's reached rows go through it once, and the sampled readouts once
+// transform of the library takes every coil image through it once an axis, once more
+// where it turns the lines, and once for the maps; here a coil's reached rows go through it once, and the sampled readouts once
 // more. Small flat images lose: a generated kernel has a price of its own that the bytes
 // saved do not pay. A40, 8 coils: 128^3 with 5 % of the lines 1.17 ms for 2.86, but
-// 256^2 0.24 for 0.14.
+// 256^2 0.24 for 0.14. The way back costs a launch or two for each coil: 256^2 with 32
+// coils A 0.24 for 0.33, A^H 0.51 for 0.38, but 512^2 with 8 coils A^H 0.27 for 0.39.
 inline bool pays(int64_t nz, int64_t ny, int64_t nx, int64_t coils, int64_t count,
-                 int64_t tail, int64_t reached, const card::Machine &m) {
+                 int64_t tail, int64_t reached, bool back, const card::Machine &m) {
   const double points = double(nz) * ny * nx * coils;
   const double bank = double(count) * tail * nx * coils;
   const double rows = std::min<double>(ny, double(reached) * tail) * nz * nx * coils;
   const int axes = nz > 1 ? 3 : 2;
   const double image = points / coils;
   counts::Pass whole;
-  whole.moved = 8 * (image + points * (2 + 2 * axes) + 2 * bank);
+  whole.moved = 8 * (image + points * (2 + 2 * (axes + 1)) + 2 * bank);
   whole.work = points * std::log2(double(nz) * ny * nx);
   whole.flight = 8 * points;
   whole.calls = 2 + axes;
@@ -57,6 +58,10 @@ inline bool pays(int64_t nz, int64_t ny, int64_t nx, int64_t coils, int64_t coun
   phase.flight = 8 * points;
   const int64_t batch = at_once(coils, 8.L * rows / coils);
   phase.calls = 2 * ((coils - 1) / batch + 1);
+  if (back) { // each coil is added to the image after the one before it
+    phase.moved += 8 * points;
+    phase.calls = 2 * coils;
+  }
   counts::Pass readout;
   readout.moved = 8 * 2 * bank;
   readout.work = bank * std::log2(double(nx));

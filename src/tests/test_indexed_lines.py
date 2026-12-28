@@ -146,15 +146,21 @@ def test_indexed_lines_pay_on_a_card():
 
     card = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
 
-    def pays(nz, ny, nx, lines, coils=8):
+    def pays(nz, ny, nx, lines, coils=8, back=False):
         size = nz, ny, nx, coils, lines, 1, min(lines, ny)
-        return extension().indexed_lines_pays(*size, _choices._numbers(card))
+        return extension().indexed_lines_pays(*size, back, _choices._numbers(card))
 
     assert pays(128, 128, 128, 819)
     assert pays(192, 192, 192, 3686)
     assert not pays(1, 256, 256, 13)
     assert not pays(1, 256, 256, 64)
-    assert pays(1, 512, 512, 64, coils=32)
+    assert pays(1, 256, 256, 64, coils=32)
+    assert not pays(1, 256, 256, 64, coils=32, back=True)
+    for back in (False, True):
+        assert pays(1, 512, 512, 128, back=back)
+        assert pays(1, 512, 512, 128, coils=32, back=back)
+        assert pays(128, 128, 128, 819, back=back)
+        assert pays(192, 192, 192, 3686, back=back)
 
 
 def test_indexed_lines_descriptor_admission_fresh(monkeypatch):

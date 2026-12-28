@@ -354,9 +354,9 @@ PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m, bool g
                           : object(card::seconds(passes, m) + (generated ? card::GENERATED : 0));
 }
 PyObject *indexed_lines_pays(int64_t nz, int64_t ny, int64_t nx, int64_t coils, int64_t count,
-                             int64_t tail, int64_t reached, card::Machine m) {
+                             int64_t tail, int64_t reached, bool back, card::Machine m) {
   return PyErr_Occurred() ? nullptr
-                          : object(mrlang::indexed::pays(nz, ny, nx, coils, count, tail, reached, m));
+                          : object(mrlang::indexed::pays(nz, ny, nx, coils, count, tail, reached, back, m));
 }
 PyObject *host_seconds(std::vector<host::Trip> trips, host::Processor m, host::Reached reached) {
   return PyErr_Occurred() ? nullptr : object(host::seconds(trips, m, reached));
