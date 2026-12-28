@@ -557,6 +557,7 @@ private:
   std::vector<int> block_of; // a name's, or -1
   std::vector<int> now;      // the name that a node's value has, mostly its own number
   bool forgets = false;
+  std::vector<char> waiting; // for the end, to be stored
   std::unordered_map<int, std::vector<int>> parts_of; // a ROWS' that are needed
 
   void step(int op, int to, int a = -1, int b = -1, int c = -1, double k = 0) {
@@ -667,7 +668,7 @@ private:
       done[i] = 2;
       if (forgets && work > 64. * steps->size())
         for (int a = 0; a < int(done.size()); ++a)
-          if (done[a] == 1)
+          if (done[a] == 1 && !waiting[a])
             done[a] = 0, now[a] = next++, block_of.push_back(-1);
       return;
     }
@@ -775,6 +776,7 @@ private:
     mark();
     if (!g.lists.empty())
       joined(needed), mark();
+    waiting.assign(count, 0);
     done.assign(count, 0), partner.assign(count, -1), block_of.assign(count, -1);
     for (int i = 0; i < count; ++i)
       if (needed[i] && g.nodes[i].op == PART) {
@@ -837,10 +839,13 @@ private:
       if (s.port.array < 0)
         continue;
       const int from = held(s.node);
-      if (waits && s.port.array == SIGNAL)
+      if (waits && s.port.array == SIGNAL) {
         last.push_back({from, s.port});
-      else
+        if (!g.is(s.node))
+          waiting[s.node] = 1;
+      } else {
         stored(from, s.port);
+      }
     }
     for (const auto &[from, port] : last)
       stored(from, port);
