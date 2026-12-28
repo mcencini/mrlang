@@ -8,6 +8,9 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <vector>
+
+#include "card.h"
 
 namespace mrlang::indexed {
 
@@ -19,6 +22,47 @@ inline bool fits(int64_t nz, int64_t ny, int64_t count, int64_t tail) {
   return nz > 0 && ny > 0 && nz <= limit / ny && tail > 0 &&
          tail <= nz * ny && (nz * ny) % tail == 0 &&
          count > 0 && count <= limit / tail;
+}
+
+// The coils that the card's kernel takes at once (LINED_HELD, acquired.cu).
+inline int64_t at_once(int64_t coils, long double row) {
+  int64_t batch = coils;
+  while (batch > 1 && batch * row > 64 * 1024 * 1024)
+    batch = batch / 2 + batch % 2;
+  return batch;
+}
+
+// Whether a card takes less time this way, by the passes over its memory: the whole
+// transform of the library takes every coil image through it once an axis and once for
+// the maps; here a coil's reached rows go through it once, and the sampled readouts once
+// more. Small flat images lose: a generated kernel has a price of its own that the bytes
+// saved do not pay. A40, 8 coils: 128^3 with 5 % of the lines 1.17 ms for 2.86, but
+// 256^2 0.24 for 0.14.
+inline bool pays(int64_t nz, int64_t ny, int64_t nx, int64_t coils, int64_t count,
+                 int64_t tail, int64_t reached, const card::Machine &m) {
+  const double points = double(nz) * ny * nx * coils;
+  const double bank = double(count) * tail * nx * coils;
+  const double rows = std::min<double>(ny, double(reached) * tail) * nz * nx * coils;
+  const int axes = nz > 1 ? 3 : 2;
+  const double image = points / coils;
+  counts::Pass whole;
+  whole.moved = 8 * (image + points * (2 + 2 * axes) + 2 * bank);
+  whole.work = points * std::log2(double(nz) * ny * nx);
+  whole.flight = 8 * points;
+  whole.calls = 2 + axes;
+  whole.library = true;
+  counts::Pass phase;
+  phase.moved = 8 * (image + points + (nz > 1 ? 2 * rows : 0) + bank);
+  phase.work = points * std::log2(double(ny)) + rows * std::log2(double(nz));
+  phase.flight = 8 * points;
+  const int64_t batch = at_once(coils, 8.L * rows / coils);
+  phase.calls = 2 * ((coils - 1) / batch + 1);
+  counts::Pass readout;
+  readout.moved = 8 * 2 * bank;
+  readout.work = bank * std::log2(double(nx));
+  readout.flight = 8 * bank;
+  readout.library = true;
+  return card::seconds({phase, readout}, m) + card::GENERATED < card::seconds({whole}, m);
 }
 
 // Additional working bytes, excluding the caller's image, maps and final
@@ -46,9 +90,7 @@ inline bool admit(int64_t nz, int64_t ny, int64_t nx, int64_t coils,
   long double work;
   if (card) {
     const long double row = 8 * rows * nz * nx;
-    int64_t batch = coils;
-    while (batch > 1 && batch * row > 64 * 1024 * 1024)
-      batch = batch / 2 + batch % 2;
+    const int64_t batch = at_once(coils, row);
     if (batch * row / 8 >= 4294967296.L ||
         (long double)batch * lines * nx >= 4294967296.L)
       return false;

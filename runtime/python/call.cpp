@@ -618,6 +618,8 @@ PyMethodDef functions[] = {
     answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),
     answers<mrlang::indexed::admit>("indexed_lines_admit", "indexed_lines_admit: whether the "
                                                                      "acquired-line schedule saves memory"),
+    python<indexed_lines_pays>("indexed_lines_pays", "indexed_lines_pays(phase encodes, sampling, "
+                                                     "machine): whether it is faster on a card"),
     answers<mrlang::indexed::canonicalize>("indexed_lines_table", "indexed_lines_table: canonicalize "
                                                                  "sampled phase indices and weights"),
     {nullptr, nullptr, 0, nullptr}};

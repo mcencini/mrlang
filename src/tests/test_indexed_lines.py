@@ -138,6 +138,25 @@ def test_indexed_lines_admission_and_plan():
         torch.set_num_threads(threads)
 
 
+def test_indexed_lines_pay_on_a_card():
+    """As timed on an A40 with 8 coils: volumes with few lines gain, small flat images
+    lose more by the kernel's own price than the bytes they save."""
+    from mrlang import _choices
+    from mrlang._call import extension
+
+    card = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+
+    def pays(nz, ny, nx, lines, coils=8):
+        size = nz, ny, nx, coils, lines, 1, min(lines, ny)
+        return extension().indexed_lines_pays(*size, _choices._numbers(card))
+
+    assert pays(128, 128, 128, 819)
+    assert pays(192, 192, 192, 3686)
+    assert not pays(1, 256, 256, 13)
+    assert not pays(1, 256, 256, 64)
+    assert pays(1, 512, 512, 64, coils=32)
+
+
 def test_indexed_lines_descriptor_admission_fresh(monkeypatch):
     """Only explicit dense map descriptors may be read by the native ABI."""
     from mrlang import _indexed

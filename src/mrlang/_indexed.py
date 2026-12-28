@@ -12,7 +12,7 @@ import math
 
 import torch
 
-from . import _runtime, _stream
+from . import _choices, _runtime, _stream
 from ._call import extension
 from ._linop import FFT, Coils, Multiply, _Adjoint, _Compose, as_given
 from ._sampled import Lines, Sampled
@@ -134,17 +134,13 @@ def stand_in(op, device):
     ext = extension()
     place, reached, _, _ = S._table
     tail = math.prod(S.spatial[S.d : -1])
-    if not ext.indexed_lines_admit(
-        nz,
-        ny,
-        nx,
-        S.batch[0],
-        place.numel(),
-        tail,
-        reached.numel(),
-        device.type == "cuda",
-        torch.get_num_threads(),
-        _stream.budget(device),
+    size = nz, ny, nx, S.batch[0], place.numel(), tail, reached.numel()
+    on_card = device.type == "cuda"
+    threads, budget = torch.get_num_threads(), _stream.budget(device)
+    if not ext.indexed_lines_admit(*size, on_card, threads, budget):
+        return None
+    if on_card and not ext.indexed_lines_pays(
+        *size, _choices._numbers(_choices.machine(device))
     ):
         return None
     table = _canonical(S, F, nz, ny)

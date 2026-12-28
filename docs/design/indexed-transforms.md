@@ -25,8 +25,10 @@ The native admission in runtime/common/indexed_lines.h compares the extra
 working-set estimate with one complete coil grid and the available
 budget. It counts acquired readout banks, phase tables, the partition
 matrix, and the card's coil batch or the processor's readout tiles.
-This is a deliberately conservative byte model, not measured peak memory
-or a calibrated timing model. The pre-existing regular lattice choices
+This is a deliberately conservative byte model, not measured peak memory.
+On a card `pays`, in the same file, also compares the time of the passes with
+the planner's machine model (runtime/common/card.h): 3-D volumes with few lines
+gain, small flat images keep the library's transform. The pre-existing regular lattice choices
 take precedence, and unsupported or nonresident maps, point samples,
 temporal bases and all other forms retain the old schedule. Remaining
 indexed cuts need a general indexed-pass implementation. Compact k-space
