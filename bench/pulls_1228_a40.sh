@@ -38,6 +38,22 @@ case $1 in
   both "$b/long_gradient.py" 192 cuda 40
   with "$new" -m pytest -q -rfs --tb=short -p no:cacheprovider "$new/src/tests/test_native_solvers.py"
   ;;
+212) # what FISTA says it holds
+  for code in "$old" "$new"; do
+    for n in 192 255; do
+      with "$code" "$b/solves.py" wavelet $n 8 --device cuda --iters 30 --save "$here/$(basename "$code")-$n"
+      with "$code" "$b/solves.py" wavelet $n 8 --device cuda --iters 30 --budget 512MiB --save "$here/$(basename "$code")-$n-512"
+    done
+    with "$code" "$b/solves.py" wavelet 192 8 --device cuda --iters 30 --budget 300MiB --save "$here/$(basename "$code")-192-300"
+  done
+  python - "$here" "$(basename "$old")" "$(basename "$new")" <<'END'
+import sys, torch
+here, old, new = sys.argv[1:]
+for case in ("192", "192-512", "192-300", "255", "255-512"):
+    a, b = (torch.load(f"{here}/{side}-{case}") for side in (old, new))
+    print(case, "differs by", float((a - b).norm() / a.norm()))
+END
+  ;;
 203) # primal-dual a few places at a time
   with "$old" "$b/primal_dual.py" cuda 192 256 --save "$here/main.pt"
   with "$new" "$b/primal_dual.py" cuda 192 256 --against "$here/main.pt"
