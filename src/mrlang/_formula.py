@@ -447,8 +447,8 @@ def _told(table, device: torch.device) -> _Table:
         made.rows, made.inputs, made.outputs = table.sizes()
         return made
     of = table.on(device, by_input)
-    turns, _, weight = of
-    apart = [t.stride() if not by_input else t.stride()[::-1] for t in (turns, weight)]
+    _, inputs, outputs = table.sizes()
+    apart = [(1, len(of[1])) if by_input else (n, 1) for n in (inputs, outputs)]
     return _Table(
         *(t.data_ptr() for t in of),
         *apart[0],

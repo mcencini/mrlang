@@ -54,8 +54,10 @@ wait for the sums, they are one step, as the angles are the same.
 
 A processor takes the rows one after another for four registers of voxels, whose sums stay
 in the first cache. A card's thread takes 16 or 32 rows at a time for one or two voxels, in
-registers; a block first copies the next 1024 numbers of the table to its shared memory, so
-that its threads read the global memory once between them. Nothing that has the size of rows
+registers; a block first copies the next 1000 numbers of the table to its shared memory, so
+that its threads read the global memory once between them. The angles want a table's numbers
+input after input, and the sums want them row after row: a card has them both ways, and a
+thread keeps up to 32 sums in its registers until the last row. Nothing that has the size of rows
 times voxels exists.
 
 The fewer registers a program needs, the more voxels are on a card at a time. Two rules keep

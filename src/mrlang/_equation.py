@@ -124,6 +124,12 @@ def _the_same(table):
     return _TABLES.setdefault(key, table)
 
 
+def _both(t: torch.Tensor) -> torch.Tensor:
+    """The numbers of a table for a card: see :meth:`Table.on`."""
+    rows = torch.nn.functional.pad(t, (0, -t.shape[1] % 4))
+    return torch.cat([t.mT.reshape(-1), rows.reshape(-1), t.new_zeros(32)])
+
+
 class Table:
     """``y = shape(x @ turns.T + shift) @ weight``, in double precision: `Table` in
     runtime/formula.h.  A cosine is of turns."""
@@ -141,14 +147,15 @@ class Table:
 
     def on(self, device: torch.device, by_input: bool) -> tuple[torch.Tensor, ...]:
         """Turns, shift and weight for the kernels: a row together, or ``by_input`` the
-        rows' numbers for one input or output, a multiple of 32 rows."""
+        rows' numbers for one input or output, a multiple of 32 rows, and
+        behind them the same with a row together, as whole fours, and 32 zeros."""
         key = device, by_input
         if key not in self._held:
             of = self.of()
             if by_input:
                 more = -len(self.shift) % 32
                 of = (torch.cat([t, t.new_zeros(more, *t.shape[1:])]) for t in of)
-                of = (t.mT if t.dim() == 2 else t for t in of)
+                of = (_both(t) if t.dim() == 2 else t for t in of)
             self._held[key] = tuple(
                 t.contiguous().to(device, torch.float32) for t in of
             )
