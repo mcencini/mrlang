@@ -169,7 +169,7 @@ with the check at the end:
 | | replicas | probes | mean of a region |
 | --- | --- | --- | --- |
 | CG for each echo, then the fit | 64 MiB | 66 MiB | 85 MiB |
-| straight to the samples | 76 MiB | 78 MiB | |
+| straight to the samples (four times that of 128 x 128) | 76 MiB | 78 MiB | |
 
 A draw has the size of the data, so there is one at a time and one array for it: the
 recorded `J^T w`, as large and never read, is not kept (`_Along`), the check draws into the
