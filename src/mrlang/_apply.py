@@ -14,7 +14,7 @@ import math
 
 import torch
 
-from . import _call, _choices, _lattice, _stream
+from . import _call, _choices, _composed, _lattice, _stream
 from ._autograd import apply_live, live, outside_transforms
 from ._call import extension
 from ._linop import (
@@ -278,6 +278,15 @@ def _plan(
     factors = [bare(f) if f is op else f for f in op._factors()]
     kind = device.type
     double = dtype == torch.complex128
+    if (passes := _composed.chosen(op, device, dtype)) is not None:
+        cache[device] = Plan(
+            [Step(passes, None, [])],
+            fused=True,
+            note="no kernel takes this composition as a whole, so it runs as "
+            f"{passes.passes} passes put together for it, with "
+            f"{passes.work * 8 / 2**20:.1f} MiB between them",
+        )
+        return cache[device]
     if parts := _parts(op, device, dtype):
         cache[device] = Plan(
             [Step(part, None, []) for part in parts],
@@ -584,6 +593,10 @@ def _run(
             "arrays of 2^32 elements or more are not supported on a card"
         )
     op = _lattice.stand_in(op, x.device, dtype)
+    if (passes := _composed.chosen(op, x.device, dtype)) is not None:
+        to = out if out is not None and out.dtype == dtype else None
+        to = to if to is not None and to.device == x.device else None
+        return passes._apply_native(x.to(dtype), to, add and to is not None)
     if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
         onto, into = (out, None) if add else (None, out)
         streamed = _stream.run(op, x, _run, into, onto)

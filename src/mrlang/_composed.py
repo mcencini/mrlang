@@ -1,0 +1,279 @@
+"""Products without a kernel of their own, as passes put together when they are planned.
+
+The passes and the arrays between them are found by ``runtime/common/compose.h`` and run
+by ``runtime/cuda/lines/any.cu``.  This module only says what the factors are.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import weakref
+
+import torch
+
+from . import _call, _runtime
+from ._linop import (
+    FFT,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Pad,
+    RealPart,
+    _Adjoint,
+    as_given,
+    bare,
+)
+
+#: ``Factor::Kind`` of compose.h.
+WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE = range(8)
+CENTRED, CORNER, PACKED = 1, 2, 4
+#: ``Number`` of compose.h.
+NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
+PAIRS = 4
+WORDS = 44  # of a factor
+
+
+def _eight(n) -> list[int]:
+    return [int(k) for k in n] + [0] * (8 - len(n))
+
+
+def _record(
+    kind, adjoint, ishape, oshape, *, flags=0, weights=None, axis=0, axes=(), value=0j
+) -> list[int]:
+    """A factor's 44 words; ``weights``: the address, their kind and strides."""
+    address, number, strides = weights or (0, 0, ())
+    words = [kind, int(adjoint), flags, number, address]
+    words += [len(ishape), *_eight(ishape), len(oshape), *_eight(oshape)]
+    words += [*strides, *[0] * (10 - len(strides)), axis, *_eight(axes)]
+    parts = (ctypes.c_double * 2)(value.real, value.imag)
+    return words + list(ctypes.cast(parts, ctypes.POINTER(ctypes.c_int64))[:2])
+
+
+def _laid(w: torch.Tensor, shape, pairs: bool = False) -> tuple[int, int, list[int]]:
+    """Weights along ``shape``: address, kind, entries from one to the next."""
+    if pairs:
+        strides = [s // 2 for s in w.expand(*shape, 2).stride()[:-1]]
+        return w.data_ptr(), PAIRS, strides
+    given = w.expand(shape)
+    strides = [0 if n == 1 else s for n, s in zip(shape, given.stride(), strict=True)]
+    return w.data_ptr(), NUMBERS[w.dtype], strides
+
+
+def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
+    """What compose.h is told of ``f``, in the order of application; None for a factor
+    it does not know.  ``held``: the arrays that must live as long."""
+    from ._algebra import _Scale
+    from ._coils import Served
+    from ._shape import Permute, Reshape
+
+    adjoint = False
+    while isinstance(f, _Adjoint):
+        f, adjoint = f.op, not adjoint
+    if isinstance(f, FFT) and f._forward is not None:
+        f, adjoint = f._forward, not adjoint
+    shapes = f.ishape, f.oshape
+    if max(map(len, shapes)) > 8:
+        return None
+    if type(f) is Served:  # an axis of its own for the images that share a map
+        w = as_given(f)
+        if not isinstance(w, torch.Tensor) or w.device != device:
+            return None
+        coils, sets = w.shape[:2]
+        spatial = f.ishape[1:]
+        inner = (sets, f.rank, *spatial)
+        held.append(w)
+        weights = _laid(w.unsqueeze(2), (coils, *inner), f.pairs)
+        return [_record(WEIGHTS, adjoint, inner, (coils, *inner), weights=weights)]
+    # Maps kept as k-space kernels are made in slabs (``_inflate``).
+    made = hasattr(f, "_inflate")
+    if isinstance(f, Multiply) and not (f._each or f._rounded or made):
+        w = as_given(f)
+        if not isinstance(w, torch.Tensor) or w.device != device:
+            return None
+        if not f.pairs and w.dtype not in NUMBERS:
+            return None
+        held.append(w)
+        weights = _laid(w, f.oshape, f.pairs)
+        return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
+    if type(f) is Mix and f.places is None:
+        w, first = as_given(f), 1 if f.packed else 2
+        if not isinstance(w, torch.Tensor) or w.device != device:
+            return None
+        if w.dtype not in NUMBERS:
+            return None
+        behind = f.ishape[f.axis + 1 :]
+        lead = w.shape[:first]
+        full = w.reshape(
+            *lead, *[1] * (len(behind) + first - w.dim()), *w.shape[first:]
+        )
+        held.append(full)
+        address, number, strides = _laid(full, (*lead, *behind))
+        # An entry of a triangle is found from its number alone.
+        strides = [strides[0], 0, *strides[1:]] if f.packed else strides
+        flags = PACKED if f.packed else 0
+        weights = address, number, strides
+        given = {"flags": flags, "weights": weights, "axis": f.axis}
+        return [_record(MATRIX, adjoint, *shapes, **given)]
+    if type(f) is FFT:
+        axes = [int(a in f.axes) for a in range(len(f.ishape))]
+        if f._even():
+            flags = CENTRED if f.centered else 0
+            return [_record(TRANSFORM, adjoint, *shapes, flags=flags, axes=axes)]
+        around = f._phases(device)  # any sizes: weights on both sides
+        held.extend(around)
+        steps = [
+            _record(WEIGHTS, adjoint, *shapes, weights=_laid(w, f.oshape))
+            for w in around
+        ]
+        steps.insert(1, _record(TRANSFORM, adjoint, *shapes, axes=axes))
+        return steps[::-1] if adjoint else steps
+    if type(f) is Pad and not (f.wraps and not f.corner):
+        return [_record(RESIZE, adjoint, *shapes, flags=CORNER if f.corner else 0)]
+    if type(f) is RealPart:
+        steps = [_record(REAL, adjoint, *shapes, axis=f.count)]
+        if f.scale is not None:
+            if f.count != f.ishape[0] or f.scale.device != device:
+                return None
+            held.append(f.scale)
+            weights = _laid(f.scale, f.oshape)
+            steps.append(_record(WEIGHTS, adjoint, *shapes, weights=weights))
+        return steps[::-1] if adjoint else steps
+    if type(f) is Reshape:
+        return [_record(VIEW, adjoint, *shapes)]
+    if type(f) is Permute:
+        if adjoint:
+            return _records(f._reversed(), device, held)
+        return [_record(ORDER, False, *shapes, axes=f.order)]
+    if type(f) is _Scale:
+        if isinstance(f.value, float):
+            return [_record(SCALE, False, *shapes, value=complex(f.value))]
+        # It does not pass the real part of an image: a weight like any other.
+        w = torch.full((1,) * len(f.oshape), f.value, dtype=torch.complex64)
+        held.append(w := w.to(device))
+        return [_record(WEIGHTS, adjoint, *shapes, weights=_laid(w, f.oshape))]
+    return None
+
+
+def _library(device: torch.device):
+    lib = _runtime.lines() if device.type == "cuda" else _runtime.cpu_lines()
+    return None if lib is None else _entries(lib)
+
+
+def _entries(lib):
+    if not hasattr(lib, "mrlang_lines_any"):
+        return None
+    lib.mrlang_lines_any.restype = ctypes.c_void_p
+    lib.mrlang_lines_any_run.argtypes = [*[ctypes.c_void_p] * 3, ctypes.c_int]
+    lib.mrlang_lines_any_drop.argtypes = [ctypes.c_void_p]
+    lib.mrlang_lines_any_drop.restype = None
+    return lib
+
+
+class Composed(LinearOperator):
+    """``op`` as passes that were put together for it."""
+
+    _native = True
+    _into = True  # writes where it is told to
+    _adds = True  # or adds to what is there
+    _label = "passes put together for it"
+
+    def __init__(self, op: LinearOperator, passes, lib, held: list) -> None:
+        self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
+        self._passes, self._lib, self._held = passes[0], lib, held
+        self.parts, self.passes, self.work = passes[1:]
+        weakref.finalize(self, lib.mrlang_lines_any_drop, self._passes)
+
+    def _factors(self) -> list[LinearOperator]:
+        return [self]
+
+    def _reversed(self) -> LinearOperator:
+        return self.op._reversed()
+
+    def _name(self) -> str:
+        return self.op._name()
+
+    def _apply_native(
+        self, x: torch.Tensor, out: torch.Tensor | None = None, add: bool = False
+    ) -> torch.Tensor:
+        x = x.contiguous()
+        if out is None:
+            out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        if x.is_cuda:
+            _runtime.on_stream(self._lib)
+        code = self._lib.mrlang_lines_any_run(
+            self._passes, x.data_ptr(), out.data_ptr(), int(add)
+        )
+        if code:
+            raise RuntimeError(f"the passes of {self.op!r} did not run ({code})")
+        return out
+
+
+def _apart(op: LinearOperator, device: torch.device) -> bool:
+    """Whether the kernels there are would leave more than an image or the data between
+    two of them: the images of all coils, as a rule."""
+    from . import _apply
+
+    order = list(reversed(op._factors()))
+    ends = max(math.prod(op.ishape), math.prod(op.oshape))
+    at, runs = 0, [[]]
+    for f in order:
+        if _apply._native(f):
+            runs += [[f], []]
+        else:
+            runs[-1].append(f)
+    dtype = torch.complex64
+    for run in runs:
+        held = [math.prod(f.oshape) for f in run]
+        at += len(run)
+        if len(run) > 1 and max(held[:-1]) > ends:
+            if not _apply._there(_apply._product(run), device, dtype):
+                kernels = _apply._runs(run, device, dtype)
+                cuts = _call.extension().cuts(tuple(held[:-1]), kernels)
+                if not cuts or max(held[c - 1] for c in cuts) > ends:
+                    return True
+        if run and at < len(order) and held[-1] > ends:
+            return True
+    return False
+
+
+def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
+    """``op`` as passes where no kernel takes it and those of its parts would have the
+    images of all coils between them."""
+    if dtype != torch.complex64 or op.__dict__.get("_in_lines"):
+        return None
+    if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
+        return None
+    key = "composed", device
+    if key not in op._kept:
+        op._kept[key] = None
+        found = composed(op, device)
+        if isinstance(found, Composed) and _apart(op, device):
+            op._kept[key] = found
+    return op._kept[key]
+
+
+def composed(op: LinearOperator, device: torch.device) -> Composed | str:
+    """``op`` as passes on ``device``, or why there are none."""
+    lib = _library(device)
+    if lib is None:
+        return "no library of passes"
+    held: list = []
+    words: list[int] = []
+    for f in reversed(op._factors()):
+        found = _records(f, device, held)
+        if found is None:
+            return f"{f._name()} is no factor of passes"
+        for record in found:
+            words += record
+    given = (ctypes.c_int64 * len(words))(*words)
+    found, why = (ctypes.c_int64 * 3)(), ctypes.c_char_p()
+    count = ctypes.c_int64(len(words) // WORDS)
+    made = lib.mrlang_lines_any(given, count, found, ctypes.byref(why))
+    if not made:
+        return (why.value or b"no memory").decode()
+    if math.prod(op.ishape) == 0 or math.prod(op.oshape) == 0:
+        lib.mrlang_lines_any_drop(made)
+        return "an empty array"
+    return Composed(op, (made, *found), lib, held)
