@@ -31,6 +31,7 @@ import torch
 from ._line_times import LineTimes, LineTimesNormal
 from ._linop import Coils, LinearOperator, _Adjoint, _Compose
 from ._nufft import NUFFT
+from ._real import norm
 
 #: Bytes of coil images at a time on the way back.
 TOGETHER = {"cpu": 4 << 20, "cuda": 64 << 20}
@@ -117,11 +118,6 @@ def _is_own_adjoint(factors: list) -> bool:
     )
 
 
-def _norm(x: torch.Tensor) -> float:
-    """Of an array of complex numbers; PyTorch's own takes the root of each."""
-    return float(torch.linalg.vector_norm(torch.view_as_real(x.resolve_conj())))
-
-
 class CoilNormal(LinearOperator):
     """``C^H K C`` with a gradient to the maps."""
 
@@ -176,8 +172,8 @@ class CoilNormal(LinearOperator):
         """The maps' gradient in two runs of the kernel for a coil."""
         from ._apply import _run
 
-        size = _norm(g)
-        s = _norm(x) / size if size else 0.0
+        size = norm(g)
+        s = norm(x) / size if size else 0.0
         if s == 0.0:
             return torch.zeros_like(self.maps)
         out = torch.empty_like(self.maps)

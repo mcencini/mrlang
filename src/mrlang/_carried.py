@@ -8,6 +8,7 @@ of Python that are kept beside them, as ``torch.compile`` does with its own.
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import torch
@@ -33,3 +34,17 @@ class Carried:
 
     def reset(self, old: Any) -> None:
         torch._C._stash_obj_in_tls(self.name, old)
+
+
+WITHIN = Carried("solves_within", default=0.0)
+
+
+@contextlib.contextmanager
+def within(tol: float):
+    """Linear solves in here stop at ``tol``, where their own tolerance is tighter:
+    for who knows that fewer digits are enough this time."""
+    token = WITHIN.set(float(tol))
+    try:
+        yield
+    finally:
+        WITHIN.reset(token)

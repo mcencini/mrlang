@@ -5,8 +5,11 @@
     python bench/uncertainty.py joint replicas --draws 50 --device cuda --budget 8GB
     python bench/uncertainty.py unrolled region --size 384
 
-``echoes``: CG for each echo, then a fit of R2; ``joint``: the same maps straight from
-the samples, by Gauss-Newton; ``unrolled``: 10 steps of ADMM with total variation.
+``echoes``: CG for each echo, then a fit of R2; ``joint`` and ``irgnm``: the same maps
+straight from the samples, by Gauss-Newton and by ``mr.irgnm``; ``varpro``: a fit of
+decays voxel by voxel.  The others are one image by one solver: ``fista`` and ``fixed``
+(the fixed point of its steps) with L1, ``admm``, ``unrolled`` (10 steps of it) and
+``pridu`` with total variation.
 ``once`` is the program alone; ``probes`` and ``replicas`` make the maps' standard
 deviations; ``region`` that of a mean over 32 x 32 voxels, by its gradient.
 
@@ -42,13 +45,37 @@ def scan(n: int, coils: int, echoes: int, device: str):
     return maps.to(torch.complex64), mask, TE, size, 20 + 15 * x * y
 
 
+def _variation():
+    return mr.priors.TotalVariation((-2, -1), WEIGHT)
+
+
+#: Of total variation.  With 1e-3 the noise is no larger than what the prior takes, and
+#: a derivative is too small where the image became flat: ``--weight 1e-3``.
+WEIGHT = 2e-4
+
+
+#: One image by each solver, run far enough to be a solution.
+IMAGES = {
+    "unrolled": lambda N, b: mr.Unrolled(
+        [mr.ADMMBlock(_variation(), rho=0.1) for _ in range(10)]
+    )(N, b),
+    "fista": lambda N, b: mr.fista(N, b, mr.priors.L1(2e-3), iters=100),
+    "admm": lambda N, b: mr.admm(N, b, _variation(), iters=100, rho=0.1),
+    "fixed": lambda N, b: mr.FixedPoint(mr.ISTBlock(mr.priors.L1(2e-3)))(N, b),
+    "pridu": lambda N, b: mr.pridu(N, b, _variation(), iters=200),
+}
+
+
 def programs(which: str, n: int, coils: int, echoes: int, device: str):
     maps, mask, TE, size, rate = scan(n, coils, echoes, device)
-    if which == "unrolled":
+    if which in IMAGES:
         A = mr.Sense(maps, mask=mask)
-        prior = mr.priors.TotalVariation((-2, -1), 1e-3)
-        net = mr.Unrolled([mr.ADMMBlock(prior, rho=0.1) for _ in range(10)])
-        return A(size + 0j), lambda y: net(A.N, A.H(y)).real
+        return A(size + 0j), lambda y: IMAGES[which](A.N, A.H(y)).real
+    if which == "varpro":
+        decay = mr.SignalModel(lambda p: torch.exp(-20 * TE * p[..., :1]))
+        images = size * torch.exp(-TE[:, None, None] * rate) + 0j
+        first = torch.ones(n, n, 1, device=device)
+        return images, lambda y: 20 * mr.varpro(decay, y, first, iters=20)[0][..., 0]
     how = {"field": False, "fat": None, "scale": {"R2": 20.0}}
     M = mr.MultiEcho(TE, (n, n), **how)
     E = mr.Sense(maps, (echoes, n, n), mask=mask)
@@ -61,6 +88,14 @@ def programs(which: str, n: int, coils: int, echoes: int, device: str):
 
     if which == "joint":
         return y, lambda y: fit(E @ M, y, cg_iters=100, lam=1e-2)
+    if which == "irgnm":
+        how = {"iters": 10, "alpha_min": 1e-3, "redu": 3.0, "cg_iters": 100}
+
+        def solved(y):
+            found = mr.irgnm(E @ M, y, start, start, **how)
+            return found[0].real, found[1].real
+
+        return y, solved
 
     def apart(y):
         images = mr.cg(E.N, E.H(y), lam=1e-3, iters=30, tol=1e-5)
@@ -114,7 +149,7 @@ class Peak:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("program", choices=["echoes", "joint", "unrolled"])
+    p.add_argument("program", choices=["echoes", "joint", "irgnm", "varpro", *IMAGES])
     p.add_argument("way", choices=["once", "probes", "replicas", "region"])
     p.add_argument("--draws", type=int, default=50)
     p.add_argument("--size", type=int, default=256)
@@ -125,7 +160,9 @@ def main() -> None:
     p.add_argument("--budget", help="of mr.memory, such as 8GB")
     p.add_argument("--save")
     p.add_argument("--against")
+    p.add_argument("--weight", type=float, default=WEIGHT, help="of total variation")
     a = p.parse_args()
+    globals()["WEIGHT"] = a.weight
 
     y, program = programs(a.program, a.size, a.coils, a.echoes, a.device)
     # Data as they are measured: a derivative is one at an image with noise.

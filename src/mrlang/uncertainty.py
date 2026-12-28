@@ -32,12 +32,15 @@ import dataclasses
 import functools
 import itertools
 import math
+import warnings
 from collections.abc import Callable, Sequence
 
 import torch
 
 from ._autograd import transposing
+from ._carried import within
 from ._drawn import Drawn, entries_at_once, in_parts
+from ._real import norm
 from ._runtime import card_hint, moments_library
 from ._stream import within_budget
 
@@ -578,29 +581,54 @@ def _by_gradients(
     return out.reshape(-1, *outputs.space), along
 
 
-def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int) -> bool:
-    """Whether a voxel of the outputs depends on the data of that voxel alone.  Then a
-    sign a voxel can be taken out of a gradient: ``J^T (s w) = s J^T w``, which random
-    signs and weights find to be wrong wherever it is."""
+def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int, most: int) -> bool:
+    """Whether a voxel of the outputs depends on the data of that voxel alone, found out
+    with at most ``most`` gradients; without an answer it is not.
+
+    A gradient of random weights on some voxels is zero in all others then, exactly.
+    One such set, half of the voxels, sends images away.  Its linear solves may end
+    early: where voxels are apart, so are they after every step.  It overlooks a single
+    coupling in three of four cases, so a fit has to pass with sets of which one has the
+    first and not the second voxel of every pair (``_apart``)."""
     if not all(s._locally(outputs.space) for s in sources):
         return False
+    count = _sets(outputs.voxels)
+    if count >= most:
+        return False
     device, host = J.made[0].device, torch.Generator().manual_seed(seed)
-    signs = torch.randint(0, 2, outputs.space, generator=host).to(device) * 2.0 - 1
     n = len(outputs.names)
-    by = torch.randn(n, generator=host).tolist()
 
-    def pulled(flips):
+    def stays(some) -> bool:
         w = [torch.zeros(s, dtype=d, device=device) for s, d in outputs.like]
         for i in range(n):
-            outputs.view(w, i).copy_((by[i] * flips).expand(outputs.space).flatten())
-        return J.back(w)
+            by = torch.randn(outputs.space, generator=host).to(device)
+            outputs.view(w, i).copy_((by * some).flatten())
+        return not any(bool((g * ~some).any()) for g in J.back(w))
 
-    plain, turned = pulled(torch.ones((), device=device)), pulled(signs)
-    return all(
-        float(torch.linalg.vector_norm(b - signs * a))
-        <= 1e-3 * float(torch.linalg.vector_norm(a))
-        for a, b in zip(plain, turned, strict=True)
-    )
+    with within(0.1):
+        half = torch.randint(0, 2, outputs.space, generator=host).to(device).bool()
+        if not stays(half):
+            return False
+    return all(map(stays, _apart(outputs.space, count, device)))
+
+
+def _sets(n: int) -> int:
+    """How many sets ``_apart`` takes for ``n`` voxels: 19 for 256^2, 27 for 256^3."""
+    return next(k for k in itertools.count(1) if math.comb(k, k // 2) >= n)
+
+
+def _apart(space: tuple[int, ...], count: int, device):
+    """Sets of voxels, one after another: every voxel is in half of them, and no two in
+    the same ones.  So for any two there is a set with the first and without the second
+    (Sperner 1928)."""
+    rank = torch.arange(math.prod(space), device=device)
+    left = torch.full_like(rank, count // 2)
+    for k in reversed(range(count)):
+        ways = [math.comb(k, m) for m in range(count // 2 + 1)]
+        ways = torch.tensor(ways, device=device)[left]
+        some = rank >= ways
+        rank, left = rank - ways * some, left - some.long()
+        yield some.reshape(space)
 
 
 def _places(sources: Sequence[Noisy]) -> list[torch.Tensor | None]:
@@ -637,9 +665,21 @@ def _linearity(program, sources, outputs, draw, into, along, maps) -> list[float
     for i, at in enumerate(along):
         half = (outputs.view(up, i) - outputs.view(down, i)) / 2
         size = math.sqrt(max(float(maps[outputs.pairs.index((i, i))].sum()), 0))
-        off = float(torch.linalg.vector_norm(half - at))
+        off = norm(half - at)
         out.append(off / size if size else (math.inf if off else 0.0))
     return out
+
+
+def _failed(maps: torch.Tensor, what: str) -> None:
+    """Says where a run failed: its voxels stay undefined, because to leave the run out
+    would be an answer for the noise that did no harm."""
+    gone = int((~maps.isfinite()).reshape(len(maps), -1).any(0).sum())
+    if gone:
+        warnings.warn(
+            f"{gone} of {maps[0].numel()} voxels are not finite in at least one "
+            f"{what}: their covariance is not defined, and nan here",
+            stacklevel=4,
+        )
 
 
 def _within_budget(found: Callable) -> Callable:
@@ -688,7 +728,8 @@ def covariance(
         for numbers and for fits voxel by voxel.  ``"probes"``: the program's derivative
         along random draws of the noise, one after another; the working memory is that
         of one, whatever their number.  ``"auto"`` takes gradients where they are exact
-        and fewer.
+        and fewer.  That a voxel depends on its own data alone is found out with
+        gradients too, about 20 for an image and 27 for a volume, at these data.
     error : float
         What the standard deviations may be off by, relative and as one standard
         deviation of a voxel: it takes ``1 / (2 error^2)`` probes.
@@ -712,7 +753,8 @@ def covariance(
     J = _Sensitivity(program, sources)
     outputs = _Outputs(J.made, space, joint)
     if method != "probes" and (method == "gradients" or len(outputs.names) <= probes):
-        exact = outputs.voxels == 1 or _local(J, sources, outputs, seed)
+        most = math.inf if method == "gradients" else probes - len(outputs.names)
+        exact = outputs.voxels == 1 or _local(J, sources, outputs, seed, most)
         if not exact and method == "gradients":
             raise ValueError(
                 "gradients are for numbers, and for maps whose voxels depend on their "
@@ -744,6 +786,7 @@ def covariance(
                 along = [outputs.view(made, i) for i in range(len(outputs.names))]
             del made
         maps = sums.maps()
+    _failed(maps, "derivative")
     value = tuple(t.detach() for t in J.made)
     del J  # what was recorded, before the program runs again
     linear = None
@@ -777,7 +820,10 @@ def replicas(
 
     What else is random in the program counts as well: a prior that shifts its blocks at
     random goes on with its shifts from run to run if it was made outside the program,
-    and starts anew if it is made inside."""
+    and starts anew if it is made inside.
+
+    No run is left out: a voxel that is not finite in one of them has no covariance
+    (nan), and a warning says how many there are."""
     sources = _sources(data)
     if count < 2:
         raise ValueError("count: at least 2")
@@ -794,6 +840,7 @@ def replicas(
         outputs.view(value, i).copy_(mean)
     off = 1 / math.sqrt(2 * (count - 1))
     maps = sums.maps()
+    _failed(maps, "run")
     return Covariance(
         tuple(value), outputs.names, outputs.pairs, maps, "replicas", count, off
     )
