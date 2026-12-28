@@ -1317,7 +1317,13 @@ def large(shape=(48, 40, 36)):
 
 
 @pytest.mark.parametrize("places", ["0", "8"])
-@pytest.mark.parametrize("name", ["ist", "fista", "admm", "admm, two", "a rho each"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("ist", "fista", "admm", "admm, two", "a rho each"),
+        *("pridu", "pridu, two", "pridu, tgv"),
+    ],
+)
 def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
     """A few places of the readout after others, or in the order of the axes that
     suits the products."""
@@ -1336,6 +1342,11 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
                 [P.TotalVariation((1, 2), w), P.L1(0.01)], **rho
             ),
             "a rho each": lambda: mr.ADMMBlock(prior, rho=[0.5, 0.6, 0.8], cg_iters=12),
+            "pridu": lambda: mr.PRIDUBlock(P.TotalVariation((1, 2), w)),
+            "pridu, two": lambda: mr.PRIDUBlock(
+                [prior, P.TotalVariation((1, 2), w), P.L1(0.01)], ratio=0.5
+            ),
+            "pridu, tgv": lambda: mr.PRIDUBlock(P.TotalGeneralizedVariation((1, 2), w)),
         }[name]()
         made.native = native
         return made
@@ -1343,12 +1354,15 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
     with torch.no_grad():
         # On a network of its own: it moves the prior's random shifts on.
         assert mr.Unrolled(block(True), 6)._whole(A.N, b, None) is not None
-        got = mr.Unrolled(block(True), 6)(A.N, b)
-        assert rel(got, mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
+        for x0 in (None, 0.5 * b):
+            got = mr.Unrolled(block(True), 6)(A.N, b, x0)
+            assert rel(got, mr.Unrolled(block(False), 6)(A.N, b, x0)) < 3e-4
 
 
 @pytest.mark.parametrize("memory", [0, "8G"])
-@pytest.mark.parametrize("kind", ["wavelet", "tv", "network", "mixed", "a rho each"])
+@pytest.mark.parametrize(
+    "kind", ["wavelet", "tv", "network", "mixed", "a rho each", "pridu"]
+)
 def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeypatch):
     """The gradients are those of the whole image; the last part shares places with
     the one before.  With memory to spare the parts do not run twice."""
@@ -1371,6 +1385,9 @@ def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeyp
             "mixed": lambda: mr.ADMMBlock([denoiser(), P.L1(weight)], **exact),
             "a rho each": lambda: mr.ADMMBlock(
                 denoiser(), **exact | {"rho": [0.5, 0.6, 0.8]}
+            ),
+            "pridu": lambda: mr.PRIDUBlock(
+                [denoiser(), P.TotalVariation(2, weight)], step=0.1, eigen=False
             ),
         }[kind]()
         return made.requires_grad_()
@@ -1447,7 +1464,7 @@ def test_when_a_card_takes_a_gradient_of_the_whole_image(monkeypatch):
 
 
 @pytest.mark.parametrize("anderson", [0, 4])
-@pytest.mark.parametrize("kind", ["wavelet", "tv", "network"])
+@pytest.mark.parametrize("kind", ["wavelet", "tv", "network", "pridu"])
 def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypatch):
     """And its gradient: every part has a fixed point of its own."""
     monkeypatch.setenv("MRLANG_PLACES", "7")
@@ -1468,6 +1485,7 @@ def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypat
             ),
             "tv": lambda: mr.ADMMBlock(P.TotalVariation((1, 2), weight), **exact),
             "network": lambda: mr.ADMMBlock(learned, **exact),
+            "pridu": lambda: mr.PRIDUBlock(P.TotalVariation((1, 2), weight)),
         }[kind]()
         return made.requires_grad_()
 
@@ -1484,7 +1502,7 @@ def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypat
         x = model(A.N, given)
         value = (x * x.conj().roll(3, 1)).real.sum()
         # The point does not depend on how far a step goes.
-        idle = "block.step", "block.rho", "block.alpha"
+        idle = "block.step", "block.rho", "block.alpha", "block.sigma", "block.tau"
         named = model.named_parameters()
         wanted = [given, *(p for name, p in named if name not in idle)]
         grads = torch.autograd.grad(value, wanted)
@@ -1536,3 +1554,27 @@ def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch
         monkeypatch.setattr(mr.Denoiser, "_looks", lambda _, rank: range(rank))
         denoiser._generator.manual_seed(4)
         assert rel(got, solve()) < 3e-4
+
+
+@pytest.mark.parametrize("solves", [True, False])
+def test_a_solver_in_parts_estimates_its_step_on_the_parts(monkeypatch, solves):
+    """A network does so on the whole image: its steps may not depend on the memory."""
+    from mrlang import _pridu
+
+    seen, largest = [], _pridu._largest
+    monkeypatch.setenv("MRLANG_PLACES", "6")
+    monkeypatch.setattr(
+        _pridu, "_largest", lambda N, G, b: seen.append(b.shape[0]) or largest(N, G, b)
+    )
+    maps = torch.randn(3, 24, 20, 16, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(1, 20, 16) < 0.6).float())
+    b = A.N(torch.randn(24, 20, 16, dtype=torch.complex64))
+    prior = P.TotalGeneralizedVariation((-2, -1), 0.05 * float(b.abs().mean()))
+    if solves:
+        got = mr.pridu(A.N, b, prior, iters=400)
+        assert seen == [6] * 4
+        monkeypatch.setenv("MRLANG_PLACES", "0")
+        assert rel(got, mr.pridu(A.N, b, prior, iters=400)) < 1e-3
+    else:
+        mr.Unrolled(mr.PRIDUBlock(prior), 4)(A.N, b)
+        assert seen == [24]

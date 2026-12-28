@@ -83,6 +83,22 @@ def test_a_line_kernel_is_no_choice_for_lengths_it_hands_over():
     assert pick((4, 192, 80)) == pick((4, 192, 82)) == "plain"  # 0.09 ms for 0.16
 
 
+@pytest.mark.parametrize(
+    "shape, flat, plain",
+    [  # ms on an A40, plain and callbacks
+        ((40, 262, 262), True, False),  # 7.9 and 5.7
+        ((40, 238, 238), True, False),  # 8.3 and 2.2
+        ((164, 164, 164), False, False),  # 18.5 and 14.7
+        ((134, 134, 134), False, False),  # 10.3 and 8.4
+        ((40, 255, 255), True, True),  # 8.2 and 11.1
+        ((40, 261, 261), True, True),  # 10.0 and 11.5
+    ],
+)
+def test_callbacks_lose_at_odd_lengths_with_a_large_prime(shape, flat, plain):
+    N = normal(shape, flat)
+    assert (spent(N, "plain") < spent(N, "callbacks")) == plain
+
+
 def test_many_coils_leave_the_readout_out_sooner():
     assert _cost.columned(8, (64, 64, 80), True)  # 0.43 ms for 0.63
     assert not _cost.columned(2, (128, 96, 64), True)  # 0.42 for 0.40

@@ -420,6 +420,14 @@ def inside(op) -> int | None:
     return op._kept["inside"]
 
 
+def mixed(op) -> int:
+    """How many coefficients a matrix of the operator mixes, 1 without one."""
+    factors = (_counts._inner(f)[0] for f in op._factors())
+    return max(
+        (f.ishape[f.axis] for f in factors if type(f).__name__ == "Mix"), default=1
+    )
+
+
 def _inside(op) -> int | None:
     factors = [_counts._inner(f)[0] for f in op._factors()]
     at = [i for i, f in enumerate(factors) if type(f).__name__ == "FFT"]
@@ -451,14 +459,20 @@ def _inside(op) -> int | None:
     return PLANES if level and PLANES else None
 
 
-def calls(op) -> list[tuple[int, object]]:
-    """The coils the plain kernel takes at a time on a processor, where it runs
-    in slabs of them (``_stream.choose``): how many slabs, and one of them.  A
-    line kernel is given every coil and walks them itself."""
+def calls(op, room: int | None = None) -> list[tuple[int, object]]:
+    """The coils the plain kernel takes at a time on a processor, or on a card with
+    ``room`` bytes, where it runs in slabs of them (``_stream.choose``): how many slabs,
+    and one of them; none where not even one coil fits.  A line kernel, and one inside
+    the library's transform, is given every coil and walks them itself."""
     split = _stream.find_split(op)
     if split is None or split.sliced or split.pre or split.post or not split.summed:
-        return [(1, op)]
-    some = _host.coils_at_once(8 * split.per_entry, split.count)
+        return [(1, op)] if room is None else []
+    if room is None:
+        some = _host.coils_at_once(8 * split.per_entry, split.count)
+    else:  # two arrays, and as much for the library: `Cut::plan` in slabs.h
+        some = min(room // (3 * 8 * split.per_entry), split.count)
+    if some < 1:
+        return []
 
     def part(coils: int):
         taken: dict[int, torch.Tensor] = {}
@@ -539,7 +553,11 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
         held = 8 * max(math.prod(f.oshape) for f in parts[0][1]._factors())
         room = _stream.available(device)
         if held > room:
-            ways = [w for w in ways if w != "plain"]
+            # On a card it is one a few coils at a time, as the planner runs it.
+            fits = calls(op, room) if device.type == "cuda" else []
+            parts = fits or parts
+            ways = [w for w in ways if w != "plain" or fits]
+            runs = None
         elif held > room // 4:
             runs = None
         if device.type == "cpu" and "lines" in ways and _volumes(op):
