@@ -40,6 +40,7 @@ takes one that acts on the image; `mr.admm` takes one or several of any kind.
 | `LocallySparse(axes, weight, joint_axes, ...)` | cosine transform of image blocks, coefficients shrunk together along coils or echoes: CLEAR's second penalty |
 | `Average(prior, prior, ...)` | several priors as one, for solvers that take one: the mean of their proximal steps, as in CLEAR; close to their sum, which `mr.admm` takes as a list |
 | `NonNegative()` | real and imaginary parts at least zero |
+| `InDictionary(dictionary, axis)` | every voxel an atom of a dictionary times a number, as in CoverBLIP; not convex |
 | `ImplicitPrior(denoiser, sigma)` | a denoiser as the proximal step |
 
 Anything with `prox(v, step)` and `transform(shape)` is a prior, and `fista`
@@ -377,6 +378,16 @@ It is an approximation that you choose, never the compiler. On real data with
 signal from outside the field of view it left artifacts unless the coils had
 been compressed with ROVir first; `mr.Sense(..., traj=traj)` needs no such
 preparation and stays the default.
+
+`mr.Dictionary` matches every voxel with the atoms of a dictionary, after a
+reconstruction or, as a prior, inside one:
+
+    d = mr.Dictionary(atoms, values)             # (n_atoms, K) and (n_atoms, 2): T1, T2
+    index, scale, (T1, T2) = d.match(x)          # x: the K coefficient images
+    x = mr.fista(A.N, A.H(y), mr.priors.InDictionary(d), x0=x)
+
+The match is that of a search through all atoms, most of which a bound leaves out
+([docs/design/dictionary-matching.md](../docs/design/dictionary-matching.md)).
 
 A temporal subspace is another problem, and only ever yours to choose: no
 model, solver or compiled kernel adds one or lowers its rank. To solve in one,
