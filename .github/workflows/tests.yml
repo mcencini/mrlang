@@ -6,6 +6,7 @@ on:
     paths-ignore: [verification/**, docs/**, .github/workflows/formal-verification.yml]
   push:
     branches: [main]
+    paths-ignore: [verification/**, docs/**, .github/workflows/formal-verification.yml]
 
 permissions:
   contents: read
