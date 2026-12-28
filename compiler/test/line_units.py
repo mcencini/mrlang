@@ -5,7 +5,7 @@ import itertools
 import math
 
 import numpy as np
-from denotation import ends, sizes
+from denotation import Lattice, ends, sizes
 from test_lowering import stored_as
 
 #: Lengths a transform is taken along: even, and of the factors kernels are made of.
@@ -29,6 +29,10 @@ class Sizes:
         self.few, self.parts = [], []  # not more than; a divisor of
         self.tables = {}  # of places: the weights, the table, the image, the axis, runs
         self.synthesis = set()  # matrices of a transform (mri.expand)
+        self.steps = []  # of wavelets: how it is told its block, the axis, the image
+        self.folds = []  # the tables, the axis, the image and the short grid
+        self.made = {}  # numbers that come with the sizes
+        self.turned = {s.operands[0] for s in f.steps if s.name == "mri.adjoint"}
         self.linops, self.counts = {}, []
         self.shapes = {}  # of the function's arrays
         for name, kind in f.arguments:
@@ -147,6 +151,24 @@ class Sizes:
                 self._join(given[0][0], onto[axis])
                 self._join(given[0][1], into[axis])
                 self._fits(given[0][2:], into)
+        elif name == "mri.dwt":
+            self._alike(into, onto)
+            self.filters = given[0][1]
+            self.steps.append((step.operands[1:], a["axis"], into, out in self.turned))
+        elif name == "mri.fold":
+            to, places, phases = given
+            axis, k = a["axis"], len(phases)
+            if a.get("partial"):
+                raise NoSizes(f"{name} {a}")
+            for table in to, places:
+                self._is(table[-1], k)
+            self._alike(into[:axis] + into[axis + k :], onto[:axis] + onto[axis + k :])
+            self._alike(to[1:-1], onto[axis : axis + k])
+            self._alike(places[:-1], phases)
+            self._alike(phases, into[axis : axis + k])
+            names = [table[0][0] for table in given]
+            if names not in [fold[0] for fold in self.folds]:
+                self.folds.append((names, axis, into, onto))
         elif name == "mri.real_part":
             self._alike(into, onto)
             self.counts.append((step.operands[0], into[0]))
@@ -168,6 +190,10 @@ class Sizes:
         first = self._first
         wide = [(first(small), first(big)) for small, big in self.wide]
         long = {first(a) for a in self.long}
+        if self.steps:
+            self._waves(n)
+        if self.folds:
+            self._lattice(n, long)
         for small, big in wide:
             if big in long and small != big:
                 n.setdefault(big, int(rng.choice([m for m in LENGTHS if m >= 8])))
@@ -188,7 +214,9 @@ class Sizes:
             n.setdefault(at, int(rng.choice(LENGTHS)))
         for small, big in ((first(s), first(b)) for s, b in self.few):
             if big in n:
-                n.setdefault(small, int(rng.integers(1, min(n[big], 6) + 1)))
+                most = min(n[big], 6)  # one sample along an axis is not made on a card
+                least = min(most, int(rng.integers(1, 5) > 1) + 1)
+                n.setdefault(small, int(rng.integers(least, most + 1)))
         later = {first(w) for w, _ in self.halves} | {first(w) for w, _ in self.parts}
         later |= {first(s) for s, _, _ in self.sums}
         for at in sorted({first(a) for s in self._all() for a in s} - later):
@@ -212,6 +240,63 @@ class Sizes:
             if n[first(small)] > n[first(big)]:
                 raise NoSizes("a crop that is longer")
         return n
+
+    def _waves(self, n: dict):
+        """Blocks that each have half the length of the last, along every axis that has
+        wavelets: the first step to be applied is the first level's."""
+        rng, first = self.rng, self._first
+        axes = {axis for _, axis, _, _ in self.steps}
+        levels = len(self.steps) // len(axes)
+        image = self.steps[0][2]
+        most = {1: 8, 2: 5, 3: 3, 4: 2}.get(levels, 1)
+        for axis in axes:
+            n.setdefault(first(image[axis]), int(rng.integers(1, most + 1)) * 2**levels)
+        # A filter is not longer than the shortest line it goes along.
+        shortest = min(n[first(image[axis])] for axis in axes) >> levels - 1
+        n[first(self.filters)] = 2 * int(rng.integers(1, min(shortest // 2, 5) + 1))
+        for axis in range(len(image)):
+            n.setdefault(first(image[axis]), int(rng.integers(1, 4)))
+        for i, (names, _, _, turned) in enumerate(self.steps):
+            level = i // len(axes) if turned else levels - 1 - i // len(axes)
+            for axis, name in enumerate(names):
+                size = n[first(image[axis])]
+                self.made[name] = size >> level if axis in axes else size
+
+    def _lattice(self, n: dict, long: set):
+        """Short transforms of a regular pattern: the places that fall together at once,
+        or first those along the lines and after a transform the others."""
+        rng, first = self.rng, self._first
+        names, axis, into, onto = self.folds[0]
+        both = len(self.shapes[names[2]]) == 2
+        behind = [i for i in range(2) if first(onto[axis + i]) in long] if both else []
+        lines = axis + (behind[0] if behind else int(both))
+        other = 2 * axis + 1 - lines if both else 0
+        if len(self.folds) == 2:
+            _, start, small, _ = self.folds[1]
+            other = 2 * start + 1 - lines
+            into = [into[i] if i == lines else small[i] for i in range(len(into))]
+        single = not both and len(self.folds) == 1
+        m1, spacing = (1, 1) if single else map(int, rng.integers(1, 5, size=2))
+        m2, p = int(rng.choice(LENGTHS[:8])), int(rng.integers(1, 5))
+        step = int(rng.integers(spacing))
+        if both and step * m2 % spacing:
+            step = 0
+        found = Lattice(
+            *((m1 * spacing, m2 * p), spacing, int(rng.integers(spacing)), step),
+            *(p, int(rng.integers(p)), np.ones((m1, m2))),
+            *(-1 if single else other, lines, 1),
+        )
+        n[first(into[lines])] = m2 * p
+        if not single:
+            n[first(into[other])] = m1 * spacing
+        for i, (tables, _, _, _) in enumerate(self.folds):
+            of = "both" if both else "other" if i else "lines"
+            made = found.places(of, of == "other" and rng.random() < 0.5)
+            for name, table in zip(tables, made, strict=True):
+                self.made[name] = table
+                for at, size in zip(self.shapes[name], table.shape, strict=True):
+                    if n.setdefault(first(at), size) != size:
+                        raise NoSizes("a lattice of other sizes")
 
     def _all(self):
         yield from self.shapes.values()
@@ -253,11 +338,16 @@ def numbers(f, rng) -> tuple[list, tuple]:
         kept[weights] = max(int(count), kept.get(weights, 1))
         shape[weights] = shape[weights][0], kept[weights]
     grid = float(rng.choice([1, 1, 1.25, 2]))
+    real = int(rng.choice([0, 1, 2, 100]))  # images that are, the same there and back
     given = []
     for name, kind in f.arguments[:-1]:
+        if name in s.made:
+            made = s.made[name]
+            given.append(made if kind == "index" else stored_as(made, _tensor(kind)))
+            continue
         if kind == "index":
             count = n[s._first(counts[name])]
-            given.append(int(rng.integers(count + 1)) if name in parts else count)
+            given.append(min(real, count) if name in parts else count)
             continue
         if name in tables:
             given.append(stored_as(tables[name], _tensor(kind)))

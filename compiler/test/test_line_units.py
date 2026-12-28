@@ -14,6 +14,7 @@ import pathlib
 import random
 import re
 import shutil
+import subprocess
 import sys
 
 import numpy as np
@@ -27,7 +28,7 @@ import card_on_host  # noqa: E402
 from denotation import Meaning  # noqa: E402
 from line_units import NoSizes, numbers  # noqa: E402
 from test_denotation import OPT, rewritten  # noqa: E402
-from test_lowering import _memref, exact  # noqa: E402
+from test_lowering import _levels, _memref, exact, runtime  # noqa: E402
 
 if not OPT.exists() or not shutil.which("g++"):
     pytest.skip("needs mrlang-opt and g++", allow_module_level=True)
@@ -60,13 +61,49 @@ def sized(f, tries=TRIES):
     return out
 
 
-def run(lib, name, given, onto):
-    """The kernel's answer, or None where the sizes are not for it."""
-    y = np.full(onto, np.nan, np.complex64)
+ABLE, IN_PLACE, ADDS = 16, 1, 2  # what a kernel says it can (lines.cuh)
+KEEP, ASK = 6, 9  # mrlang_lines_tune
+
+
+def run(lib, name, given, y):
+    """Into ``y``; whether the sizes are for the kernel."""
     args = []
     for a in (*given, y):
         args += _memref(a) if isinstance(a, np.ndarray) else [ctypes.c_int64(a)]
-    return None if getattr(lib, name)(*args) else y
+    return getattr(lib, name)(*args)
+
+
+def told(lib, what, *call):
+    lib.mrlang_lines_tune(what, 1)
+    try:
+        return run(lib, *call)
+    finally:
+        lib.mrlang_lines_tune(what, 0)
+
+
+def answers(lib, name, given, onto, way="card"):
+    """The kernel's answers, by how it was called: into an array of its own, and, where
+    it says that it can, added to what is there, and where the input lies.  mrlang asks
+    only a processor's kernels: these have to keep their word."""
+    y = np.full(onto, np.nan, np.complex64)
+    if run(lib, name, given, y):
+        return {}
+    out = {"": y}
+    can = told(lib, ASK, name, given, np.zeros(onto, np.complex64))
+    can = can if can & ABLE else 0
+    if can & ADDS:
+        rng = np.random.default_rng(1)
+        before = np.abs(y).max() * rng.normal(size=onto).astype(np.complex64)
+        y = before.copy()
+        code = told(lib, KEEP, name, given, y)
+        if not code or way == "processor":
+            out["added"] = np.full_like(y, np.nan) if code else y - before
+    if can & IN_PLACE and given[0].shape == onto:
+        y = given[0].copy()
+        code = run(lib, name, [y, *given[1:]], y)
+        if not code or way == "processor":
+            out["in place"] = np.full_like(y, np.nan) if code else y
+    return out
 
 
 def off(f, y, given):
@@ -79,25 +116,61 @@ def allowed(f):
     return 2e-3 if any(s.attrs.get("rounded") for s in f.steps) else 3e-5
 
 
-def compare(units, out, tries=TRIES):
+def on_a_card(units, out):
+    return card_on_host.lines(out, *units, fibers=True)
+
+
+def on_a_processor(units, out):
+    """As tools/build_lines.py builds them for one, with the threads and transforms of
+    the runtime library."""
+    level = _levels()[-1]
+    if level not in LOADED:
+        LOADED[level] = ctypes.CDLL(runtime(level), mode=ctypes.RTLD_GLOBAL)
+    lines = ROOT / "runtime" / "cuda" / "lines"
+    flags = "-O2 -std=c++17 -DMRLANG_LINES_LIBRARY -ffp-contract=fast -fno-math-errno"
+    flags = [*flags.split(), "-fopenmp-simd", "-Wno-psabi", "-fPIC", "-pthread"]
+    flags += [f"-march={level}", f"-I{lines}"]
+    objects = []
+    for unit in (*units, lines / "support.cu"):
+        objects.append(out / f"{unit.stem}.o")
+        run = [card_on_host.COMPILER, *flags, "-c", "-x", "c++", unit]
+        card_on_host._compile(run, objects[-1])
+    # The same name in every library: each has to find its own.
+    link = [card_on_host.COMPILER, "-shared", "-Wl,-Bsymbolic", *objects]
+    subprocess.run([*link, "-o", out / "lines_cpu.so"], check=True)
+    return ctypes.CDLL(str(out / "lines_cpu.so"))
+
+
+LOADED = {}
+WAYS = {"card": on_a_card, "processor": on_a_processor}
+
+
+def built_for(unit, way):
+    """Whether a unit is one of the card's library, or of a processor's."""
+    if way == "processor":
+        return build_lines.for_processors(unit)
+    return '"made.cuh"' not in unit.read_text()  # which has no way for a card
+
+
+def compare(units, out, tries=TRIES, way="card"):
     """(wrong, how many ran, names that took none of their sizes)."""
+    units = [u for u in units if built_for(u, way)]
     known = [(u, f, s) for u in units for f in [product(u)] if (s := sized(f, tries))]
     wrong, ran, idle = [], 0, []
-    lib = card_on_host.lines(out, *[u for u, _, _ in known], fibers=True)
+    lib = WAYS[way]([u for u, _, _ in known], out)
     for u, f, some in known:
         took = 0
         for given, onto in some:
             before = [np.copy(a) for a in given]
-            y = run(lib, u.stem, given, onto)
+            got = answers(lib, u.stem, given, onto, way)
             same = all(np.array_equal(a, b) for a, b in zip(given, before, strict=True))
-            if y is not None:
-                took += 1
-                error = off(f, y, given)
-            if (
-                not same or y is not None and not error < allowed(f)
-            ):  # nan is wrong, too
-                shapes = [np.shape(a) or a for a in given]
-                wrong.append((u.stem, shapes, onto, error if same else "input changed"))
+            took += bool(got)
+            errors = {how: off(f, y, given) for how, y in got.items()} if got else {}
+            if not same:
+                errors["the input was changed"] = np.inf
+            bad = {how: e for how, e in errors.items() if not e < allowed(f)}
+            if bad:  # nan is, too
+                wrong.append((u.stem, [np.shape(a) or a for a in given], onto, bad))
         ran += took
         if not took:
             idle.append(u.stem)
@@ -107,14 +180,15 @@ def compare(units, out, tries=TRIES):
 GROUPS = [range(k, min(k + 8, LAST)) for k in range(FIRST, LAST, 8)]
 
 
+@pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("some", GROUPS, ids=str)
-def test_a_line_kernel_is_its_product(units, some, tmp_path):
+def test_a_line_kernel_is_its_product(units, some, way, tmp_path):
     order = sorted(units)
     random.Random(1).shuffle(order)
-    wrong, ran, idle = compare(order[some.start : some.stop], tmp_path)
+    wrong, ran, idle = compare(order[some.start : some.stop], tmp_path, way=way)
     print(f"{ran} runs; none taken: {idle}")
     assert not wrong, wrong[:8]
-    assert ran >= 8
+    assert ran >= (8 if way == "card" else 1)
 
 
 @pytest.fixture(scope="module")
@@ -130,7 +204,7 @@ def convolution(units, tmp_path_factory):
     out = tmp_path_factory.mktemp("convolution")
     lib = card_on_host.lines(out, unit, fibers=True)
     f = rewritten(text)[unit.stem]
-    return text, f, lambda given, onto: run(lib, unit.stem, given, onto)
+    return text, f, lambda given, onto: answers(lib, unit.stem, given, onto).get("")
 
 
 def convolved(small, crop):

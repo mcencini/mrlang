@@ -100,18 +100,21 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     thread took 1.23 s and 1474 MiB); and the regular patterns (fold.cuh)."""
     units = []
     for unit in emitted(work):
-        form = unit.with_suffix(".mlir").read_text()
-        if "{rounded}" in form:  # processors round nothing
-            unit.unlink()
-            continue
-        corner = "{corner}" in form
-        text = unit.read_text()
-        fold = any(f'"{n}.cuh"' in text for n in LINED)
-        if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
+        if for_processors(unit):
             units.append(unit)
         else:
             unit.unlink()
     return units
+
+
+def for_processors(unit: pathlib.Path) -> bool:
+    form = unit.with_suffix(".mlir").read_text()
+    if "{rounded}" in form:  # processors round nothing
+        return False
+    text = unit.read_text()
+    if "{corner}" in form or any(f'"{n}.cuh"' in text for n in LINED):
+        return True
+    return "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text
 
 
 #: What the CPU line kernels call in the runtime library.

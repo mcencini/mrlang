@@ -299,8 +299,10 @@ are written from a product as a whole. `line_units.py` reads from the text of ea
 that `tools/build_lines.py` has a kernel for which sizes have to be the same, and
 chooses sizes and numbers. The processor runs the kernel (`src/tests/card_on_host`), and
 its answer has to be the product's to 3e-5 (2e-3 where maps are rounded), unless it says that a size is not for it.
-A fixed sample of 24 kernels runs with the tests, `MRLANG_LINE_UNITS=0:1354` takes all.
-What this found:
+The units of a processor's library run as `tools/build_lines.py` builds them, and also
+add to their output or write where the input lies if they say that they can, as solvers
+ask of them. A fixed sample of 24 kernels runs with the tests,
+`MRLANG_LINE_UNITS=0:1354` takes all. What this found:
 
 - A kernel of a zero-filled product took its sizes from the first pad and did not look
   at the last, so with other sizes after than before it wrote outside of its output. It
@@ -311,11 +313,14 @@ What this found:
   volume has fewer slices than the kernels have samples the first columns were zero,
   no root could be read, and the image came out as zero. `Made` (`_coils.py`) now leaves
   those samples out.
+- A processor's kernel for regular undersampling that makes the maps (`made.cuh`) left out
+  the convolution along the readout that samples on ramps add, so the normal operator of
+  such a scan was another one. It now makes the maps of a few coils in full and goes the
+  way of given maps.
 
-Not checked: line kernels with short transforms (`mri.fold`), wavelets, samples off the
-grid or a shift of lines, signal models, what NVIDIA's compiler makes of a card's
-kernels, and that threads do not write to the same place where the result happens to be
-right.
+Not checked: line kernels with samples off the grid or a shift of lines, signal models,
+what NVIDIA's compiler makes of a card's kernels, and that threads do not write to the
+same place where the result happens to be right.
 
 ## Reproducing proof checks
 

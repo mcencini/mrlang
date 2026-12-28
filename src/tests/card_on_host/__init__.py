@@ -1,6 +1,7 @@
 """The card's hand-written kernels compiled for the CPU, to test them where
 there is no card."""
 
+import contextlib
 import ctypes
 import getpass
 import hashlib
@@ -87,8 +88,9 @@ def _compile(command: list, built: pathlib.Path) -> None:
     if not mine:
         return
     for old in kept.iterdir():
-        if time.time() - old.stat().st_mtime > 86400:
-            old.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):  # another process' part
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink()
     part = kept / f"{key}.{os.getpid()}"
     shutil.copy(built, part)
     os.replace(part, found)  # whole or not at all, for who looks meanwhile
