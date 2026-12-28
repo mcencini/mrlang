@@ -375,7 +375,8 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     tells the two apart: slices excited together (2 x 128^3, 8 coils, samples picked
     one by one, 4 threads) took 80 ms for 319, field map segments up to 1.3 times as
     long as their kernels a coil at a time.  Small operators are timed once, the others
-    go by the memory: with the passes the images of the coils are never there."""
+    go by the memory: the passes never have the images of the coils.  On a card
+    the kernels stay where nothing was timed and the memory is enough for them."""
     from . import _apply, _choices, _stream
     from ._linop import _Compose
 
@@ -403,6 +404,10 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
 
     case = tuple((f._name(), f.ishape, f.oshape) for f in op._factors())
     costs = dict.fromkeys(held, moved / rate)
+    if device.type == "cuda":  # there the kernels win as a rule: the passes have to be
+        costs[
+            "passes"
+        ] *= 1.1  # seen to be faster (`taken` lets a leaner way lose 1.05)
     return _choices.pick("passes", case, costs, runs, device, held=held) == "passes"
 
 
