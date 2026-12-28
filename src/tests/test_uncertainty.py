@@ -1148,7 +1148,7 @@ def test_a_draw_in_parts_is_the_draw(name, axis, device):
 @pytest.mark.parametrize("way", ["probes", "replicas", "numbers"])
 @pytest.mark.parametrize("program", ["cg", "fit", "kernels", "trajectory", "opaque"])
 def test_a_budget_makes_draws_a_coil_at_a_time(program, way, monkeypatch):
-    """The same numbers, and no draw as large as the data where the encoding reads it."""
+    """The same numbers, and no whole draw where the encoding reads it."""
     A, y = smooth_scan()
     if program == "kernels":
         A = mr.Sense(A._factors()[-1].weights, mask=torch.ones(16, 16), kernels=5)
