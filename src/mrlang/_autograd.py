@@ -100,13 +100,10 @@ class _Transposed(torch.autograd.Function):
     def forward(ctx, node, name, rule, *along):
         ctx.node, ctx.name, ctx.rule = node, name, rule
         ctx.asked = [w is not None for w in along]
+        one = next(w for w in along if w is not None)
         ctx.set_materialize_grads(not rule.absent)
         return tuple(
-            (
-                None
-                if like is None
-                else along[0].new_zeros((), dtype=like[1]).expand(like[0])
-            )
+            (None if like is None else one.new_zeros((), dtype=like[1]).expand(like[0]))
             for like in node.shaped
         )
 

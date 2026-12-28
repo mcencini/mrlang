@@ -11,6 +11,7 @@ import pytest
 import torch
 from mrlang import _parts, uncertainty
 from mrlang._runtime import moments_library
+from mrlang._unrolled import _tensors
 from mrlang.uncertainty import MERGE, Noisy, covariance, replicas
 
 pytestmark = pytest.mark.skipif(
@@ -627,6 +628,17 @@ def test_the_derivative_of_steps_is_that_of_their_gradient(block):
 
     # The solves of ADMM stop early: their gradient is that of the solution.
     assert off_transpose(program, y) < (1e-3 if "admm" in block else 1e-6)
+
+
+def test_a_step_whose_first_array_nobody_reads():
+    A, y = smooth_scan()
+    block = mr.ADMMBlock(TV)
+
+    def program(y):
+        state = block(block.start(A.N, A.H(y)), A.N)
+        return next(t for t in _tensors(state, ["w"]))
+
+    assert off_transpose(program, y) < 1e-3
 
 
 @pytest.mark.parametrize("anderson", [0, 4])
