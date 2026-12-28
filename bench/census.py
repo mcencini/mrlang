@@ -204,8 +204,8 @@ def segments():
         _encodings._segments_together = together
 
 
-def of_one(seed: int, card: bool) -> dict:
-    at, arrays = encodings.draw(seed)
+def of_one(seed: int, card: bool, long: bool = False) -> dict:
+    at, arrays = (encodings.drawn_long if long else encodings.draw)(seed)
     # What a user leaves to mrlang: the tests force these to reach every way.
     at |= {k: v for k, v in {"form": "auto", "toeplitz": True}.items() if k in at}
     with segments() as kept:
@@ -233,6 +233,7 @@ def main() -> None:
     p.add_argument("start", type=int)
     p.add_argument("stop", type=int)
     p.add_argument("--card", action="store_true")
+    p.add_argument("--long", action="store_true", help="many frames and coefficients")
     p.add_argument("--list", action="store_true", help="every kind with its seeds")
     p.add_argument("--json", type=pathlib.Path)
     args = p.parse_args()
@@ -240,7 +241,7 @@ def main() -> None:
     rows, planned, errors = {}, 0, []
     for seed in range(args.start, args.stop):
         try:
-            rows[seed] = of_one(seed, args.card)
+            rows[seed] = of_one(seed, args.card, args.long)
             planned += 1
         except NotImplementedError:
             pass  # a mix that no scan makes
