@@ -70,8 +70,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/compiler
+      # A kernel whose form and compiler are unchanged is not compiled again (`Kept` in
+      # src/mrlang/_compile.py).
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/objects
+          key: kernels-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: kernels-${{ matrix.target }}-
       - name: Build kernels and runtimes
-        run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
+        run: |
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
+          mkdir -p $MRLANG_OBJECTS && touch build/started
+          python tools/build_kernels.py --target ${{ matrix.target }} build/libs
+          find build/objects -type f ! -newer build/started -delete
+      # Pull requests read what main keeps, and leave it the room.
+      - uses: actions/cache/save@v4
+        if: github.event_name != 'pull_request'
+        with:
+          path: build/objects
+          key: kernels-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Write the line-transform kernels' CUDA C++
         if: matrix.target == 'linux-x86_64'
         run: |

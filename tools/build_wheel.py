@@ -3,9 +3,9 @@
     python tools/build_wheel.py --target macos-arm64 LIBDIR [LIBDIR ...]
 
 LIBDIR are the output directories of tools/build_kernels.py and
-tools/build_nufft.py for that target; nothing is taken from the libraries
-committed in src/mrlang/_kernels unless that directory is named.  The wheel
-lands in dist/.  Needs ``pip install build wheel``.
+tools/build_nufft.py for that target; nothing is taken from src/mrlang/_kernels
+unless that directory is named.  The wheel lands in dist/.
+Needs ``pip install build wheel``.
 
 Where LIBDIR hold libraries for NVIDIA cards (``*_cuda.so``), they go into a
 second wheel, mrlang-cuda (src/cuda/), which ``mrlang[cuda]`` installs, and the

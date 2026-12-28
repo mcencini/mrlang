@@ -10,8 +10,12 @@ time, one wheel per platform. Installing it needs PyTorch and no compiler.
 | `macos-arm64` | apple-m1 | none | x86-64 Linux (cross) |
 | `windows-x86_64` | x86-64, v3, v4 | not yet | kernels on Linux, NUFFT with MSYS2 clang |
 
-The `wheels` workflow builds them from source (the libraries committed in
-`src/mrlang/_kernels` are not used) and runs the tests of the installed wheel
+The repository holds no compiled library: `tools/fetch_libraries.py` brings
+main's into a checkout, and the `tests` workflow builds the processor's from the commit
+it tests. Which kernels are built follows from the sources alone, never from the
+libraries that lie in the package (`every_form_is_there` in tools/build_kernels.py).
+
+The `wheels` workflow builds them from source and runs the tests of the installed wheel
 on each platform. Pull requests build Linux x86-64 only, unless they carry the
 `all-platforms` label. Nothing is published.
 
@@ -76,10 +80,9 @@ and to the file stems `build_wheel.py` requires; every platform then builds it.
 `lines_cuda.so` (tools/build_lines.py) is built in two stages: the job that
 has LLVM 18 writes the kernels' CUDA C++ (`--emit`), and `lines-linux`
 compiles it in the manylinux image (`--units`).  With each kernel in two kinds (64 and
-96 registers a thread) it has 159 MB, more than the 100 MB GitHub takes a file, so the
-repository holds `lines_cuda.so.xz` (tools/pack_library.py, 7 MB), and so does the wheel,
-which came to 109 MB with the library itself; it is unpacked at first use, once, in
-0.7 s, beside itself or in the user's cache folder.  `lines_cuda.so.from` beside it says which
+96 registers a thread) it has 159 MB (2026-12-25), and a wheel with it 109 MB, more than
+PyPI takes. So the wheel holds `lines_cuda.so.xz` (tools/pack_library.py, 7 MB); it is
+unpacked at first use, once, in 0.7 s, beside itself or in the user's cache folder.  `lines_cuda.so.from` beside it says which
 packed file it came with, by hash: a library left from an earlier commit is replaced,
 whatever its time (`src/mrlang/_packed.py`).  Times decided this before, and a folder
 copied with `cp -r` on 2026-12-25 kept its old kernels beside the new packed ones.
