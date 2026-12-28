@@ -18,6 +18,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -47,10 +48,28 @@ constexpr uint32_t EVERY = ~uint32_t(0);
 using Shape = std::vector<int64_t>;
 
 inline int64_t entries(const Shape &shape) {
+  // Empty tensors have no entries, regardless of the order of their axes.
+  // Check all extents first, so that a zero cannot hide a negative extent.
+  bool empty = false;
+  for (int64_t s : shape) {
+    if (s < 0)
+      throw std::invalid_argument("a shape has a negative extent");
+    empty |= s == 0;
+  }
+  if (empty)
+    return 0;
   int64_t n = 1;
-  for (int64_t s : shape)
+  for (int64_t s : shape) {
+    if (n > std::numeric_limits<int64_t>::max() / s)
+      throw std::overflow_error("a shape's entry count does not fit int64_t");
     n *= s;
+  }
   return n;
+}
+
+inline int64_t half_entries(const Shape &shape) {
+  const int64_t n = entries(shape);
+  return n / 2 + n % 2;
 }
 
 /// A number times scalars of the step, by their numbers.
@@ -854,7 +873,7 @@ private:
         continue;
       for (int v : {from, to}) {
         halves[v] = 1;
-        shapes[v] = {(entries(shapes[v]) + 1) / 2};
+        shapes[v] = {half_entries(shapes[v])};
       }
     }
   }
@@ -1365,6 +1384,7 @@ public:
   int measured = 0;         // of the numbers it returns, see `measure`
 
   int array(Shape shape) {
+    entries(shape); // validate before the descriptor enters the list
     shapes.push_back(std::move(shape));
     return int(shapes.size()) - 1;
   }
