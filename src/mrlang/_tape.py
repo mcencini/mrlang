@@ -155,12 +155,22 @@ class Stepped:
             return 2, *self.room
         return self.prior._derived(self.shape, device)
 
-    def made(self, pool, room: int) -> _native.ProxStep:
+    def made(self, pool, room: int, ahead: bool = False) -> _native.ProxStep:
+        """``ahead``: its derivative is applied, not that one's transpose."""
+        from . import priors as P
+
         # Its random shifts are drawn as it runs.
         how = {"skip": True, "coefficients": room}
         step = _native.ProxStep(self.prior, self.shape, pool, **how)
         if self.alone:
             step.c.weight = 1.0
+        if ahead and type(self.prior) is P.Wavelet:
+            step.c.ahead = 1
+        elif ahead and not self.prior._self_adjoint(self.shape):
+            name = type(self.prior).__name__
+            raise NotImplementedError(
+                f"{name}: a block gives only a part of what it reads"
+            )
         return step
 
 
@@ -172,7 +182,7 @@ class Called:
     def __init__(self, shape) -> None:
         self.shape = tuple(shape)
 
-    def made(self, pool, room: int) -> _native.ProxStep:
+    def made(self, pool, room: int, ahead: bool = False) -> _native.ProxStep:
         return _native.ProxStep(_nobody, self.shape, pool)
 
 
@@ -1093,6 +1103,23 @@ class _Step(Once):
         made = [next(made) if n else None for n in ctx.needs]
         return None, None, None, None, None, numbers, *made
 
+    absent = True
+
+    @staticmethod
+    def jvp(ctx, _plan, _needs, _spent, _owned, _values, given, *moved):
+        if given is not None and given.any():
+            raise NotImplementedError("along what is learned")
+        some = tuple(v is not None for v in moved)
+        if not any(some):
+            return (None,) * ctx.plan.outputs
+        spent = tuple(ctx.owned and v is not None and alone(v) for v in moved)
+        moved = [v.resolve_conj().contiguous() for v in moved if v is not None]
+        if len({id(v) for v in moved}) < len(moved):
+            spent = (False,) * len(spent)
+        spent = tuple(s for s, on in zip(spent, some, strict=True) if on)
+        how = ctx.needs, some, ctx.values, _back(ctx), moved, spent
+        return tuple(ctx.plan.tangent(*how, drawn=ctx.drawn))
+
 
 def _back(node) -> list[torch.Tensor]:
     """What a step kept, where it runs."""
@@ -1247,6 +1274,7 @@ class Plan:
         self.none = (False,) * len(step.finish(outputs, learned, constant))
         self._forward: dict = {}
         self._backward: dict = {}
+        self._tangent: dict = {}
         self._repeated: dict = {}
 
     def _describe(self, at: int, what):
@@ -1367,6 +1395,17 @@ class Plan:
         made = run.run(values, [*(saved[i] for i in wants), *grads], drawn)
         return run.list.gradients(), [None if i < 0 else made[i] for i in places]
 
+    def tangent(self, needs, some, values, saved, moved, spent=(), drawn=None):
+        """The changes of the outputs for those of ``some`` inputs, None where there
+        are none."""
+        key = needs, some, spent
+        if key not in self._tangent:
+            made, *where = self.step.tangent(*key)
+            self._tangent[key] = Compiled(self, made, ahead=True), *where
+        run, wants, places = self._tangent[key]
+        made = run.run(values, [*(saved[i] for i in wants), *moved], drawn)
+        return [None if i < 0 else made[i] for i in places]
+
 
 class _Cells(_native.Pool):
     """The arrays of a list, which have memory only while it runs."""
@@ -1411,7 +1450,7 @@ class _Cells(_native.Pool):
 class Compiled:
     """A list of C++ with the programs of its operators, and arrays when it runs."""
 
-    def __init__(self, plan: Plan, made) -> None:
+    def __init__(self, plan: Plan, made, ahead: bool = False) -> None:
         self.list, self.device = made, plan.device
         #: The arrays' shapes; which of them the inputs are, and the outputs, with
         #: the input that is one; the inputs that a solve does not need, and those
@@ -1449,7 +1488,7 @@ class Compiled:
         # The number of each proximal step, or -1 - that for its derivative.
         self._which = [at for at, _ in made.steps()]
         self._steps = [
-            plan.whats[at if at >= 0 else -1 - at].made(self.pool, k)
+            plan.whats[at if at >= 0 else -1 - at].made(self.pool, k, ahead)
             for at, k in made.steps()
         ]
         if self.linear is not None:

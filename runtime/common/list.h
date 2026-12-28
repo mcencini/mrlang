@@ -1504,7 +1504,13 @@ public:
   Backward adjoint(const Flags &needs, const Flags &some, const std::vector<int> &after,
                    bool mixed);
 
+  /// The list that turns changes of the inputs that `moved` into those of the outputs,
+  /// at the learned scalars as they are.  Its inputs are what it wants of the step, then
+  /// those changes, of which `lent` lose their values; `places` are by output.
+  Backward tangent(const Flags &needs, const Flags &moved, const Flags &lent);
+
 private:
+  friend class Derivative;
   friend class Transpose;
   using Sum = std::vector<std::pair<int, double>>; // arrays with their factors, sorted
   std::vector<int> wanted(const Flags &needs, const std::vector<Kept> &held);
@@ -1512,8 +1518,97 @@ private:
   std::map<Flags, std::set<Sum>> mixed; // see `Transpose::pair`
 };
 
-class Transpose {
+/// What the transpose of a step and its derivative have in common: operations on
+/// arrays of their own, and those of the step where they are taken.
+class Derivative {
+protected:
   Step &step;
+
+  explicit Derivative(Step &of) : step(of) {}
+
+  int fresh(const Shape &shape) {
+    shapes.push_back(Shape(shape));
+    return int(shapes.size()) - 1;
+  }
+  /// An array of the step, or a sum of them, by its number here
+  int old(const Kept &k) {
+    for (std::size_t i = 0; i < held.size(); ++i)
+      if (held[i] == k)
+        return at[i];
+    held.push_back(k);
+    at.push_back(fresh(step.shapes[k.like()]));
+    return at.back();
+  }
+
+  /// A sum of arrays that are formed: maybe one there is already.
+  int total(const Terms &terms, const Shape &shape) {
+    if (terms.size() == 1 && terms[0].c.one())
+      return terms[0].v;
+    const int out = fresh(shape);
+    nodes.push_back(sum(out, terms));
+    return out;
+  }
+
+  /// One operation on one array, whose result is like array v of the step.
+  Node &apply(const Node &n, int32_t kind, int v, Terms source) {
+    Node made;
+    made.kind = kind;
+    made.source = std::move(source);
+    made.out = fresh(step.shapes[v]);
+    made.what = n.what;
+    made.across = n.across;
+    nodes.push_back(std::move(made));
+    return nodes.back();
+  }
+
+  /// The derivative of a shrinkage or a clamping, its own transpose, applied to a sum.
+  /// `learned(back)` is told of what may have the threshold's gradient.
+  template <class F> int shrunk(const Node &n, Terms pull, F learned) {
+    const int w = n.source[0].v;
+    // An input is kept anyway; otherwise the result is, not another array.
+    const bool lifted = std::find(step.inputs.begin(), step.inputs.end(), w) == step.inputs.end();
+    const int parts = n.kind == SHRINK && step.whats[n.what].second ? 2 : 1;
+    for (int part = 0; part < parts; ++part) { // one after the other in its array
+      Node &back = apply(n, n.kind == SHRINK ? TANGENT : MASK, n.out, std::move(pull));
+      const int out = back.out;
+      back.part = part;
+      back.lifted = lifted;
+      if (n.kind == SHRINK) {
+        back.t = Coefficient{part ? step.whats[n.what].ratio : 1, {}} * n.t;
+        learned(back);
+      }
+      const int point = old({lifted ? n.out : w});
+      nodes.back().point = point;
+      pull = {{{}, out}};
+    }
+    return pull[0].v;
+  }
+
+  /// A solve with the system of `n` for another right-hand side.
+  int solved(const Node &n, Terms given) {
+    // The solutions are real images, and nothing in the system acts on an imaginary
+    // part: what a right-hand side has of one is no part of theirs, and the solve would
+    // not end.
+    if (const int real = step.whats[n.what].real; real != NONE) {
+      const int from = total(given, step.shapes[n.out]);
+      Node &part = apply(n, RUN, n.out, {{{}, from}});
+      part.what = real;
+      given = {{{}, part.out}};
+    }
+    Node &back = apply(n, SOLVE, n.out, std::move(given));
+    back.t = n.t;
+    return back.out;
+  }
+
+public:
+  Nodes nodes;
+  std::vector<Shape> shapes;
+  std::vector<Kept> held; // arrays of the step, or sums of them, and
+  std::vector<int> at;    // their numbers here
+  std::vector<int> incoming, outputs, places;
+};
+
+class Transpose : public Derivative {
   const Flags &needs;
   std::vector<char> moving; // the values that depend on something learned
   std::vector<Terms> to;    // the gradient of each array, as a sum not formed yet
@@ -1549,19 +1644,6 @@ class Transpose {
     return scalars && std::any_of(c.scalars.begin(), c.scalars.end(),
                                   [&](int k) { return step.learned[k] != NONE; });
   }
-  int fresh(const Shape &shape) {
-    shapes.push_back(Shape(shape));
-    return int(shapes.size()) - 1;
-  }
-  /// An array of the step, or a sum of them, by its number here
-  int old(const Kept &k) {
-    for (std::size_t i = 0; i < held.size(); ++i)
-      if (held[i] == k)
-        return at[i];
-    held.push_back(k);
-    at.push_back(fresh(step.shapes[k.like()]));
-    return at.back();
-  }
   void add(int v, const Terms &terms) {
     if (moving[v])
       append(to[v], terms);
@@ -1573,15 +1655,6 @@ class Transpose {
     if (d == dots.end())
       d = dots.insert(d, {a, k, {}});
     d->terms.push_back({factor * c.factor, v});
-  }
-
-  /// A sum of arrays that are formed: maybe one there is already.
-  int total(const Terms &terms, const Shape &shape) {
-    if (terms.size() == 1 && terms[0].c.one())
-      return terms[0].v;
-    const int out = fresh(shape);
-    nodes.push_back(sum(out, terms));
-    return out;
   }
 
   /// The terms, with those of `lifts` as one array, formed now.
@@ -1643,32 +1716,14 @@ class Transpose {
   }
   int formed(const Terms &terms, const Shape &shape) { return total(joint(terms), shape); }
 
-  /// One operation on one array, whose result is a gradient of array v.
-  Node &apply(const Node &n, int32_t kind, int v, Terms source) {
-    Node back;
-    back.kind = kind;
-    back.source = std::move(source);
-    back.out = fresh(step.shapes[v]);
-    back.what = n.what;
-    back.across = n.across;
-    nodes.push_back(std::move(back));
-    return nodes.back();
-  }
-
   void operation(const Node &n, Terms terms, const Terms &duals);
   void shrinkage(const Node &n, Terms pull, const Terms &duals);
   void solve(const Node &n, const Terms &terms);
   void pair();
 
 public:
-  Nodes nodes;
-  std::vector<Shape> shapes;
-  std::vector<Kept> held; // arrays of the step, or sums of them, and
-  std::vector<int> at;    // their numbers here
-  std::vector<int> incoming, outputs, places;
-
   Transpose(Step &of, const Flags &wanted, const Flags &given, bool learned = true)
-      : step(of), needs(wanted), scalars(learned) {
+      : Derivative(of), needs(wanted), scalars(learned) {
     const std::size_t arrays = step.shapes.size();
     moving.assign(arrays, 0);
     to.resize(arrays);
@@ -1795,43 +1850,21 @@ inline void Transpose::shrinkage(const Node &n, Terms pull, const Terms &duals) 
   const int w = n.source[0].v;
   for (const Term &t : duals) // the dual is w less the result
     pull.push_back({Coefficient{-1, {}} * t.c, t.v});
-  pull = joint(pull);
-  // An input is kept anyway; otherwise the result is, not another array.
-  const bool lifted = std::find(step.inputs.begin(), step.inputs.end(), w) == step.inputs.end();
-  const int parts = n.kind == SHRINK && step.whats[n.what].second ? 2 : 1;
-  for (int part = 0; part < parts; ++part) { // one after the other in its array
-    Node &back = apply(n, n.kind == SHRINK ? TANGENT : MASK, n.out, pull);
-    const int out = back.out;
-    back.part = part;
-    back.lifted = lifted;
-    if (n.kind == SHRINK) {
-      back.t = Coefficient{part ? step.whats[n.what].ratio : 1, {}} * n.t;
-      if (moves(n.t)) {
-        back.by = back.t.factor;
-        back.learned = step.learned[n.t.scalars[0]];
-      }
+  const int out = shrunk(n, joint(pull), [&](Node &back) {
+    if (moves(n.t)) {
+      back.by = back.t.factor;
+      back.learned = step.learned[n.t.scalars[0]];
     }
-    const int point = old({lifted ? n.out : w});
-    nodes.back().point = point;
-    pull = {{{}, out}};
-  }
+  });
+  pull = {{{}, out}};
   append(pull, duals);
   add(w, pull);
 }
 
 inline void Transpose::solve(const Node &n, const Terms &terms) {
-  Terms given = terms;
-  // The solutions are real images, and nothing in the system acts on an imaginary
-  // part: what a gradient has of one is no part of theirs, and the solve would not end.
-  if (const int real = step.whats[n.what].real; real != NONE) {
-    const int from = formed(terms, step.shapes[n.out]);
-    Node &part = apply(n, RUN, n.out, {{{}, from}});
-    part.what = real;
-    given = {{{}, part.out}};
-  }
-  Node &back = apply(n, SOLVE, n.out, given);
-  back.t = n.t;
-  const int out = back.out;
+  // Formed ahead, as a lift's result may be among them
+  const bool real = step.whats[n.what].real != NONE;
+  const int out = solved(n, real ? Terms{{{}, formed(terms, step.shapes[n.out])}} : terms);
   add(n.source[0].v, {{{}, out}});
   if (n.b != NONE) // the source has e in the place of b
     add(n.b, {{{}, out}});
@@ -1918,6 +1951,93 @@ inline void Transpose::pair() {
   }
 }
 
+/// The derivative of a step along changes of some inputs.  It is taken at arrays that
+/// the transpose keeps, too: it reads none that has no part in an output.
+class Tangent : public Derivative {
+  std::vector<int> d; // the change of each array, or NONE
+
+  void operation(const Node &n);
+
+public:
+  Tangent(Step &of, const Flags &moved) : Derivative(of), d(of.shapes.size(), NONE) {
+    std::vector<char> matters(step.shapes.size());
+    for (int v : step.outputs)
+      matters[v] = 1;
+    for (auto n = step.nodes.rbegin(); n != step.nodes.rend(); ++n)
+      // The residual that a solve ends with has no derivative.
+      if (matters[n->out] || (n->kind != SOLVE && n->dual != NONE && matters[n->dual])) {
+        for (const Term &t : n->source)
+          matters[t.v] = 1;
+        if (n->b != NONE)
+          matters[n->b] = 1;
+      } else {
+        matters[n->out] = 2; // nobody reads it
+      }
+    for (std::size_t i = 0; i < step.inputs.size(); ++i)
+      if (moved[i])
+        incoming.push_back(d[step.inputs[i]] = fresh(step.shapes[step.inputs[i]]));
+    for (const Node &n : step.nodes)
+      if (matters[n.out] != 2)
+        operation(n);
+    for (int v : step.outputs) {
+      places.push_back(d[v] == NONE ? int(NONE) : int(outputs.size()));
+      if (d[v] != NONE)
+        outputs.push_back(d[v]);
+    }
+  }
+};
+
+inline void Tangent::operation(const Node &n) {
+  const Shape &shape = step.shapes[n.out];
+  Terms terms;
+  int part = 0; // of a lift: which of the image and the field change
+  for (std::size_t k = 0; k < n.source.size(); ++k)
+    if (const int v = d[n.source[k].v]; v != NONE) {
+      terms.push_back({n.source[k].c, v});
+      part |= k == 1 || n.part == FIELD ? FIELD : IMAGE;
+    }
+  if (n.b != NONE && d[n.b] != NONE) // the source has e in the place of b
+    terms.push_back({{}, d[n.b]});
+  if (terms.empty())
+    return;
+  switch (n.kind) {
+  case SUM:
+    d[n.out] = total(terms, shape);
+    return;
+  case RUN:
+  case DROP:
+  case SWEEP:
+  case LIFT: {
+    Node &same = apply(n, n.kind, n.out, std::move(terms));
+    same.adjoint = n.adjoint;
+    same.part = n.kind == LIFT ? part : n.part;
+    d[n.out] = same.out;
+    return;
+  }
+  case SHRINK:
+  case CLAMP:
+    d[n.out] = shrunk(n, terms, [](Node &) {});
+    if (n.dual != NONE) { // w less the result
+      terms.push_back({{-1, {}}, d[n.out]});
+      d[n.dual] = total(terms, step.shapes[n.dual]);
+    }
+    return;
+  case STEP: {
+    Node &back = apply(n, BACK, n.out, std::move(terms));
+    back.t = n.t;
+    d[n.out] = back.out;
+    const int point = old({n.source[0].v});
+    nodes.back().point = point;
+    return;
+  }
+  case SOLVE:
+    d[n.out] = solved(n, std::move(terms));
+    return;
+  default:
+    throw std::invalid_argument("an operation without a derivative");
+  }
+}
+
 inline const std::vector<Kept> &Step::saved(const Flags &needs) {
   auto known = kept.find(needs);
   if (known == kept.end())
@@ -1949,6 +2069,18 @@ inline Step::Backward Step::backward(const Flags &needs, const Flags &given, con
   own.insert(own.end(), lent.begin(), lent.end());
   out.list = new Compiled(std::move(t.nodes), std::move(t.shapes), std::move(from),
                           std::move(t.outputs), own, whats, count);
+  return out;
+}
+
+inline Step::Backward Step::tangent(const Flags &needs, const Flags &moved, const Flags &lent) {
+  Tangent t(*this, moved);
+  Backward out{nullptr, wanted(needs, t.held), t.places};
+  std::vector<int> from = t.at;
+  from.insert(from.end(), t.incoming.begin(), t.incoming.end());
+  Flags own(t.held.size()); // read again for the next change
+  own.insert(own.end(), lent.begin(), lent.end());
+  out.list = new Compiled(std::move(t.nodes), std::move(t.shapes), std::move(from),
+                          std::move(t.outputs), own, whats, 0);
   return out;
 }
 
