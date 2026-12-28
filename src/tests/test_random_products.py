@@ -1,6 +1,6 @@
 """Random products for the general passes (``_composed.py``) at the sizes where they
 change their way: matrices over 64 images on both sides, several weights beside a
-transform, lengths that a tile does not divide, volumes that take three trips.
+transform, lengths that a tile does not divide, volumes that take three trips, folds.
 ``test_composed.py`` has the small ones, and what every factor means.
 
 A few run here.  After a change of the planner or of the kernels take fresh ones::
@@ -22,7 +22,8 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang._linop import FFT, Blend, Multiply, Pad
+from mrlang._lattice import Fold
+from mrlang._linop import FFT, Blend, Multiply, Pad, RealPart
 from test_composed import _checked
 
 FIRST, LAST = map(int, os.environ.get("MRLANG_PRODUCTS", "0:16").split(":"))
@@ -317,7 +318,84 @@ def few(d: Draw) -> list:
     return _turned(out) if r.random() < 0.25 else out
 
 
-KINDS = {f.__name__: f for f in (long, crowd, volume, few)}
+def folded(d: Draw) -> list:
+    """Places that fall on each other, in long rows or beside long axes, with weights
+    that the coils share or have of their own, and passes that leave axes alone."""
+    r, g = d.r, d.g
+    k, long_ = r.randint(1, 2), (40, 64, 96, 130, 256, 257, 300, 520, 600)
+    room = 3 - k
+    front = r.randint(0, room)
+    rest = [r.choice([1, 2, 3, 5, 7, 8, 9, 16]) for _ in range(room)]
+    short = [r.choice([1, 2, 3, 4, 5, 6, 8, 12, 16]) for _ in range(k)]
+    if room and r.random() < 0.6:
+        rest[r.randrange(room)] = r.choice(long_)
+    elif r.random() < 0.6:
+        short[-1] = r.choice([32, 64, 96, 128])
+    more = [r.choice([1, 1, 2, 3, 4, 5]) for _ in range(k)]
+    grown = [n * m for n, m in zip(short, more, strict=True)]
+    coils = r.choice([1, 1, 2, 3, 5, 8, 11])
+    lead = (coils, *r.choice([(), (), (1,), (2,)]))
+    grid = (*rest[:front], *grown, *rest[front:])
+    small = (*rest[:front], *short, *rest[front:])
+    if math.prod((*lead, *grid)) > 200_000:
+        return []
+    places, falls = math.prod(grown), math.prod(short)
+    how = r.random()
+    onto = torch.arange(places)
+    if how < 0.4:  # any order
+        onto = torch.randperm(places, generator=g) % falls
+    elif k == 1:  # regular, shifted
+        onto = (onto + r.randrange(places)) % falls
+    else:
+        a, b = onto // grown[1], onto % grown[1] + r.randrange(grown[1])
+        onto = (a + r.randrange(grown[0])) % short[0] * short[1] + b % short[1]
+    if places == falls and r.random() < 0.6:
+        onto[torch.rand(places, generator=g) < r.choice([0.2, 0.8])] = -1
+        onto[0] = onto.max() if (onto >= 0).any() else 0
+        if len(set(onto[onto >= 0].tolist())) < int((onto >= 0).sum()):
+            onto[0] = -1
+        if (onto < 0).all():
+            return []
+    onto = onto[:, None]
+    if k == 2:
+        rows = torch.where(onto < 0, onto, onto.div(short[1], rounding_mode="floor"))
+        onto = torch.cat([rows, torch.where(onto < 0, onto, onto % short[1])], -1)
+    shape, axis = (*lead, *grid), len(lead) + front
+    fold = Fold(onto.reshape(*grown, k), d.cplx(*grown), tuple(short), shape, axis)
+    image, F = (*lead[1:], *grid), (*lead, *small)
+    centered = r.random() < 0.5
+    inner = [i for i in range(len(lead), len(shape)) if r.random() < 0.5]
+    inner = inner if r.random() < 0.5 else []
+
+    def maps(space, image):
+        w = d.cplx(coils, *space)
+        if r.random() < 0.3:
+            return mr.Coils(w, image, storage=torch.bfloat16)
+        return mr.Coils(w if r.random() < 0.6 else _elsewhere(w, r), image)
+
+    def there():
+        A = [*d.weights(image, 3, 3, 1), maps(grid, image)]
+        if r.random() < 0.2:
+            A.append(RealPart(shape, r.randint(0, coils)))
+        A += d.weights(shape, 4, 3, 1)
+        axes = [i for i in range(len(lead), len(shape)) if r.random() < 0.4]
+        if r.random() < 0.3:
+            A += d.transform(shape, axes, centered)
+        return [*A, fold, *d.transform(F, inner, centered)]
+
+    A, middle, what = there(), d.weights(F, 3, 4, 2, 1), r.random()
+    if r.random() < 0.1:
+        middle.append(d.matrix(coils, F, 0))
+    if what < 0.35:
+        out = A + middle
+        if r.random() < 0.5:  # all coils into one image of the short grid
+            out.append(maps(small, (*lead[1:], *small)).H)
+        return _turned(out) if r.random() < 0.5 else out
+    # The way back with the same weights, or with others.
+    return [*A, *middle, *_turned(A if what < 0.75 else there())]
+
+
+KINDS = {f.__name__: f for f in (long, crowd, volume, few, folded)}
 FAMILIES = os.environ.get("MRLANG_FAMILIES", ",".join(KINDS)).split(",")
 #: The rest is a fault of the kinds above, or of the planner.
 REFUSED = (

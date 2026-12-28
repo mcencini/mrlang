@@ -84,6 +84,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     it does not know.  ``held``: the arrays that must live as long."""
     from ._algebra import Identity, _Block, _Scale
     from ._coils import Served
+    from ._lattice import Fold
     from ._sampled import Sampled
     from ._shape import Permute, Reshape, Roll
 
@@ -180,6 +181,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         return [rolled]
     if type(f) is Sampled:
         return _gathered(f, device, held, adjoint)
+    if type(f) is Fold:
+        return _folded(f, device, held, adjoint)
     if type(f) is _Scale:
         value = f.value.conjugate() if adjoint else f.value
         return [_scaled(value, f.oshape, device, held)]
@@ -252,6 +255,44 @@ def _whole(coils: int, one: int, device) -> bool:
     return coils * one <= min(WHOLE_MAPS, _stream.available(device) // 8)
 
 
+def _reads(table) -> list[int]:
+    """The words of a table of places about those that are read (`Factor::GATHER`)."""
+    _, reached, start, entries = table
+    most = int((start[1:] - start[:-1]).max()) if len(reached) else 0
+    at = [t.data_ptr() for t in (reached, start, entries)]
+    return [*at, len(reached), most, len(entries)]
+
+
+def _folded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
+    """Places that fall on each other: the adjoint reads for every long place the short
+    one it falls on, as samples are read from a grid, and turns it by its phase."""
+    tables = f.__dict__.setdefault("_places", {})
+    if device not in tables:
+        k, short = f.onto.shape[-1], f.oshape[f.axis :][: f.onto.shape[-1]]
+        place = f.onto[..., 0].to(torch.int64)
+        if k == 2:
+            place = place * short[1] + f.onto[..., 1]
+        place = place.masked_fill(f.onto[..., 0] < 0, -1).reshape(-1)
+        order = torch.argsort(place, stable=True)[int((place < 0).sum()) :]
+        reached, counts = torch.unique_consecutive(place[order], return_counts=True)
+        start = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+        table = place, reached, start, order
+        tables[device] = tuple(t.to(device, torch.int32) for t in table)
+    if 0 in tables[device][3].shape or not _there(f.phases, device):
+        return None
+    k, table = f.onto.shape[-1], tables[device]
+    held += [*table, f.phases]
+    given = table[0].data_ptr(), k, _reads(table)
+    behind = [1] * (len(f.ishape) - f.axis - k)
+    phases = f.phases.reshape(*f.phases.shape, *behind)
+    weights = _laid(phases, f.ishape)
+    out = [
+        _record(WEIGHTS, adjoint, f.ishape, f.ishape, weights=weights),
+        _record(GATHER, not adjoint, f.oshape, f.ishape, weights=given, axis=f.axis),
+    ]
+    return out[::-1] if adjoint else out
+
+
 def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     """Samples from places of the grid: the frames of the table and what is in them lie
     on two of its axes, or all on one.  A basis is a weight for every coefficient, and
@@ -263,7 +304,7 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     if live(f) or not 1 <= f.d + back <= 3 or 0 in (*f.ishape, *f.oshape):
         return None
     *table, w, basis = f._here(device)
-    place, reached, start, entries = table
+    place = table[0]
     if place.dtype != torch.int32 or not all(_there(t, device) for t in table):
         return None
     count, batch = place.numel(), f.batch
@@ -281,9 +322,8 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     if front + len(made) + 1 > 8:
         return None
     held += table
-    strides = [reached.data_ptr(), start.data_ptr(), entries.data_ptr(), len(reached)]
     shapes = (*batch, *some, *spatial), (*batch, *some, *made)
-    given = place.data_ptr(), axes, strides
+    given = place.data_ptr(), axes, _reads(table)
     out = [_record(GATHER, adjoint, *shapes, weights=given, axis=front)]
     ones, shape = [1] * back, (*batch, *made)
     if basis is not None:
