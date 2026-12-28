@@ -1,0 +1,977 @@
+"""Reads a signal equation that is written in PyTorch as the arithmetic of one voxel.
+
+``read`` runs the user's function once on a stand-in for the unknowns, which has their
+shape and type but, in the place of numbers, the names of what was computed
+(``_Named``).  Every voxel has the same names, so nothing here has the size of an image,
+and arrays that the function closes over (b-values, echo times, known maps) are looked
+at as they are.  What is left are the operations of one voxel, which
+``runtime/formula_writer.h`` turns into programs; ``_formula.py`` runs them.
+
+A function that does anything else is refused with ``Unreadable``: one that looks at the
+values, mixes voxels or asks for a gradient by what it closes over.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+
+import torch
+
+#: The operations of runtime/formula.h, in their order.
+OPERATIONS = (
+    "const load add sub mul div max min atan2 pow less equal select "
+    "exp log sqrt sin cos tanh erf abs floor"
+).split()
+_OP = {name: i for i, name in enumerate(OPERATIONS)}
+KNOWN = 6  # the arrays before the known maps (`Name` there)
+#: Nodes of an equation beyond which it is left to PyTorch: a network, not a formula.
+MOST = 1 << 18
+
+
+class Unreadable(Exception):
+    """Something that is not the arithmetic of one voxel."""
+
+
+class _Nodes:
+    """The operations of an equation as they come, whole arrays of them at a time."""
+
+    def __init__(self, sizes: tuple[int, ...]) -> None:
+        self.sizes, self.count, self.rows, self.maps = sizes, 0, [], []
+        self.places: dict = {}  # of the known maps, by where they lie
+
+    def add(self, op: str, *of, value=0.0) -> torch.Tensor:
+        """Names of ``op`` of each entry of ``of``, names or whole numbers."""
+        of = [torch.as_tensor(v) for v in of]
+        value = torch.as_tensor(value, dtype=torch.float64)
+        *of, value = torch.broadcast_tensors(*of, value)
+        n = value.numel()
+        if self.count + n > MOST:
+            raise Unreadable("too long")
+        of += [torch.tensor(-1).expand(value.shape)] * (3 - len(of))
+        ints = [torch.full((n,), _OP[op]), *(v.reshape(-1) for v in of)]
+        row = torch.empty(n, 3, dtype=torch.float64)
+        row.view(torch.int32)[:, :4] = torch.stack(ints, 1).to(torch.int32)
+        row[:, 2] = value.reshape(-1)
+        self.rows.append(row)
+        names = torch.arange(self.count, self.count + n).reshape(value.shape)
+        self.count += n
+        return names
+
+    def known(self, t: torch.Tensor, dims) -> torch.Tensor:
+        """Names of the entries of ``t`` that are the same for no two voxels: along
+        ``dims`` lie the voxels, of the axes given there."""
+        rest = [i for i, axes in enumerate(dims) if not axes]
+        strides, view = [0] * 4, t
+        for i, axes in enumerate(dims):
+            apart = t.stride(i) if t.shape[i] > 1 else 0
+            for axis in reversed(axes):  # several of them may be one here
+                strides[axis] = apart
+                apart *= self.sizes[axis]
+            view = view if not axes else view.narrow(i, 0, 1)
+        names = torch.empty(view.shape, dtype=torch.int64)
+        flat = names.reshape(-1)
+        entries = [0]  # how far each is from the first
+        for i in rest:
+            steps = [j * t.stride(i) for j in range(t.shape[i])]
+            entries = [e + j for e in entries for j in steps]
+        for k, offset in enumerate(entries):
+            at = t.data_ptr() + 4 * offset, *strides
+            if at not in self.places:
+                self.places[at] = self.add("load", KNOWN + len(self.maps), 0, 0)
+                self.maps.append((t, offset, strides))
+            flat[k] = self.places[at]
+        return flat.reshape(view.shape)
+
+    def table(self) -> torch.Tensor:
+        return torch.cat(self.rows)
+
+
+class _Named(torch.Tensor):
+    """An array whose entries have names.  ``voxels``: for every dimension the axes of
+    the voxels that lie along it, none mostly; there the names have one entry.  A
+    complex array has names of two parts."""
+
+    @staticmethod
+    def __new__(cls, nodes, re, im, shape, voxels, dtype, device):
+        return torch.Tensor._make_wrapper_subclass(
+            cls, tuple(shape), dtype=dtype, device=device, requires_grad=False
+        )
+
+    def __init__(self, nodes, re, im, shape, voxels, dtype, device) -> None:
+        self.nodes, self.re, self.im, self.voxels = nodes, re, im, tuple(voxels)
+        #: Whether no other array has the same numbers: they may be written over.
+        self.alone = False
+
+    def like(self, re, im, shape, voxels, dtype=None) -> _Named:
+        if dtype is None:
+            dtype = self.dtype
+        return _Named(self.nodes, re, im, shape, voxels, dtype, self.device)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        # PyTorch would lay voxels and contrasts along one axis for these.
+        whole = {"matmul": _matmul, "__matmul__": _matmul, "einsum": _einsum}
+        whole["__rmatmul__"] = lambda a, b: _matmul(b, a)
+        run = whole.get(getattr(func, "__name__", ""))
+        with torch._C.DisableTorchFunctionSubclass():
+            return func(*args, **(kwargs or {})) if run is None else run(*args)
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        name, kwargs = func.overloadpacket.__name__, kwargs or {}
+        first = args[0] if args and isinstance(args[0], cls) else None
+        written = name.endswith("_") and first is not None and first.alone
+        run = _RULES.get(name[:-1] if written else name)
+        if run is None or func.namespace != "aten":
+            raise Unreadable(str(func))
+        out = run(func, *args, **kwargs)
+        returned = func._schema.returns
+        same = not written and any(r.alias_info is not None for r in returned)
+        if written:  # nobody else looks at these numbers
+            if (out.shape, out.voxels) != (first.shape, first.voxels):
+                raise Unreadable("written into something of another shape")
+            first.re = out.re
+            first.im = out.im if first.dtype.is_complex else None
+            return first
+        for one in out if isinstance(out, list | tuple) else (out,):
+            if isinstance(one, cls):
+                one.alone = not same and one is not first
+        if same and first is not None:
+            first.alone = False
+        return out
+
+
+_RULES = {}
+
+
+def _rule(*names: str):
+    def keep(run):
+        for name in names:
+            _RULES[name] = run
+        return run
+
+    return keep
+
+
+# --- arrays of any two kinds beside each other ---------------------------------------
+
+
+def _together(*of):
+    """The arrays and numbers of an operation as names that broadcast: their parts, the
+    shape and the voxels of the result, and one of them to make it like."""
+    first = next(v for v in of if isinstance(v, _Named))
+    nodes = first.nodes
+    shape = torch.broadcast_shapes(
+        *(v.shape for v in of if isinstance(v, torch.Tensor))
+    )
+    voxels = [()] * len(shape)
+    for v in of:
+        if isinstance(v, _Named):
+            if v.nodes is not nodes:
+                raise Unreadable("two readings at once")
+            for i, axes in enumerate(v.voxels, len(shape) - v.dim()):
+                if axes and voxels[i] and voxels[i] != axes:
+                    raise Unreadable("voxels beside other voxels")
+                voxels[i] = voxels[i] or axes
+    parts = []
+    for v in of:
+        if isinstance(v, _Named):
+            for i, axes in enumerate(v.voxels, len(shape) - v.dim()):
+                if voxels[i] and not axes and v.shape[i - len(shape)] != 1:
+                    raise Unreadable("something else in every voxel")
+            parts.append((v.re, v.im))
+        else:
+            parts.append(_constant(nodes, v, voxels))
+    return first, parts, shape, voxels
+
+
+def _constant(nodes: _Nodes, v, voxels):
+    """Names for an array that the function closes over, or for a number."""
+    if not isinstance(v, torch.Tensor):
+        v = torch.tensor(
+            v, dtype=torch.complex128 if isinstance(v, complex) else torch.float64
+        )
+    if v.requires_grad:
+        raise Unreadable("a gradient by what the equation closes over")
+    dims = voxels[len(voxels) - v.dim() :] if v.dim() else []
+    v = v.detach().resolve_conj().resolve_neg()
+    if any(axes and n > 1 for axes, n in zip(dims, v.shape, strict=True)):
+        v = v.to(torch.complex64 if v.is_complex() else torch.float32)
+        if v.is_complex():
+            v = torch.view_as_real(v)
+            return tuple(nodes.known(v[..., k], dims) for k in (0, 1))
+        return nodes.known(v, dims), None
+    v = v.cpu()
+    if v.is_complex():
+        return tuple(nodes.add("const", value=p) for p in (v.real, v.imag))
+    return nodes.add("const", value=v), None
+
+
+def _name_of(func) -> str:
+    """Of an operation, or of the one that it is in place."""
+    return func.overloadpacket.__name__.rstrip("_")
+
+
+def _type_of(func, *args, **kwargs) -> torch.dtype:
+    """The type of what PyTorch makes of these."""
+
+    def small(v):
+        if isinstance(v, torch.Tensor):
+            return torch.empty((1,) * bool(v.dim()), dtype=v.dtype, device="meta")
+        return v
+
+    return func(*map(small, args), **kwargs).dtype
+
+
+# --- sums, products and functions of single numbers ----------------------------------
+
+
+def _zero(p, like):
+    return like.nodes.add("const", value=0.0) if p is None else p
+
+
+def _times(n: _Nodes, a, b):
+    (ar, ai), (br, bi) = a, b
+    if ai is None and bi is None:
+        return n.add("mul", ar, br), None
+    if ai is None or bi is None:
+        (r, _), (cr, ci) = (a, b) if ai is None else (b, a)
+        return n.add("mul", r, cr), n.add("mul", r, ci)
+    return (
+        n.add("sub", n.add("mul", ar, br), n.add("mul", ai, bi)),
+        n.add("add", n.add("mul", ar, bi), n.add("mul", ai, br)),
+    )
+
+
+def _plus(n: _Nodes, a, b, op: str = "add"):
+    (ar, ai), (br, bi) = a, b
+    re = n.add(op, ar, br)
+    if ai is None and bi is None:
+        return re, None
+    if bi is None:
+        return re, ai + 0 * br
+    if ai is None:
+        return re, n.add(op, n.add("const", value=torch.zeros(ar.shape)), bi)
+    return re, n.add(op, ai, bi)
+
+
+def _squares(n: _Nodes, a):
+    return n.add("add", n.add("mul", a[0], a[0]), n.add("mul", a[1], a[1]))
+
+
+def _over(n: _Nodes, a, b):
+    if b[1] is None:
+        parts = [None if p is None else n.add("div", p, b[0]) for p in a]
+        return tuple(parts)
+    size = _squares(n, b)
+    other = b[0], n.add("sub", n.add("const", value=0.0), b[1])
+    return _over(n, _times(n, a, other), (size, None))
+
+
+def _exponential(n: _Nodes, a):
+    size = n.add("exp", a[0])
+    if a[1] is None:
+        return size, None
+    turn = n.add("cos", a[1]), n.add("sin", a[1])
+    return _times(n, (size, None), turn)
+
+
+def _made(func, args, kwargs, first, made, shape, voxels):
+    dtype = _type_of(func, *args, **kwargs)
+    re, im = made
+    if dtype.is_complex and im is None:
+        im = first.nodes.add("const", value=torch.zeros(re.shape))
+    # Names broadcast to what the result has beside the voxels.
+    size = [1 if axes else m for m, axes in zip(shape, voxels, strict=True)]
+    re, im = (None if p is None else p.expand(size) for p in (re, im))
+    return first.like(re, im, shape, voxels, dtype)
+
+
+@_rule("add", "sub", "rsub")
+def _(func, a, b, *, alpha=1):
+    name = _name_of(func)
+    first, (p, q), shape, voxels = _together(a, b)
+    n = first.nodes
+    p, q = (q, p) if name == "rsub" else (p, q)
+    if alpha != 1:
+        by = n.add("const", value=float(alpha)), None
+        if name == "rsub":
+            q = q[0], q[1]
+            p, q = p, _times(n, q, by)
+        else:
+            q = _times(n, q, by)
+    made = _plus(n, p, q, "add" if name == "add" else "sub")
+    return _made(func, (a, b), {}, first, made, shape, voxels)
+
+
+@_rule("mul")
+def _(func, a, b):
+    first, (p, q), shape, voxels = _together(a, b)
+    return _made(func, (a, b), {}, first, _times(first.nodes, p, q), shape, voxels)
+
+
+@_rule("div")
+def _(func, a, b, *, rounding_mode=None):
+    first, (p, q), shape, voxels = _together(a, b)
+    made = _over(first.nodes, p, q)
+    if rounding_mode is not None:
+        if rounding_mode != "floor":
+            raise Unreadable("division that rounds to zero")
+        made = first.nodes.add("floor", made[0]), None
+    return _made(func, (a, b), {}, first, made, shape, voxels)
+
+
+@_rule("pow")
+def _(func, a, b):
+    first, (p, q), shape, voxels = _together(a, b)
+    n = first.nodes
+    if p[1] is None and q[1] is None:
+        made = n.add("pow", p[0], q[0]), None
+    elif isinstance(b, int | float) and b in (2, 3, 4):
+        made = p
+        for _i in range(int(b) - 1):
+            made = _times(n, made, p)
+    elif p[1] is None and not isinstance(a, _Named):  # a number to a complex power
+        log = n.add("log", p[0]), None
+        made = _exponential(n, _times(n, q, log))
+    else:
+        raise Unreadable("a power of a complex number")
+    return _made(func, (a, b), {}, first, made, shape, voxels)
+
+
+@_rule("maximum", "minimum", "fmax", "fmin", "atan2")
+def _(func, a, b):
+    first, (p, q), shape, voxels = _together(a, b)
+    op = _name_of(func).replace("f", "")[:3].replace("ata", "atan2")
+    made = first.nodes.add(op, p[0], q[0]), None
+    return _made(func, (a, b), {}, first, made, shape, voxels)
+
+
+@_rule("lt", "gt", "le", "ge", "eq", "ne")
+def _(func, a, b):
+    first, (p, q), shape, voxels = _together(a, b)
+    if p[1] is not None or q[1] is not None:
+        raise Unreadable("complex numbers compared")
+    n, name = first.nodes, _name_of(func)
+    p, q = (q[0], p[0]) if name in ("gt", "le") else (p[0], q[0])
+    made = n.add("equal" if name in ("eq", "ne") else "less", p, q)
+    if name in ("le", "ge", "ne"):
+        made = _not(n, made)
+    return _made(func, (a, b), {}, first, (made, None), shape, voxels)
+
+
+def _not(n: _Nodes, a):
+    return n.add("sub", n.add("const", value=1.0), a)
+
+
+@_rule("logical_and", "bitwise_and", "logical_or", "bitwise_or")
+def _(func, a, b):
+    if any(isinstance(v, torch.Tensor) and v.dtype != torch.bool for v in (a, b)):
+        raise Unreadable("bits")
+    first, (p, q), shape, voxels = _together(a, b)
+    op = "mul" if "and" in _name_of(func) else "max"
+    made = first.nodes.add(op, p[0], q[0]), None
+    return _made(func, (a, b), {}, first, made, shape, voxels)
+
+
+@_rule("logical_not", "bitwise_not")
+def _(func, a):
+    if a.dtype != torch.bool:
+        raise Unreadable("bits")
+    return a.like(_not(a.nodes, a.re), None, a.shape, a.voxels)
+
+
+@_rule("where")
+def _(func, c, a, b):
+    first, (s, p, q), shape, voxels = _together(c, a, b)
+    n = first.nodes
+    if p[1] is not None or q[1] is not None:
+        p, q = ((v[0], _zero(v[1], first)) for v in (p, q))
+    made = [
+        None if u is None else n.add("select", u, v, s[0])
+        for u, v in zip(p, q, strict=True)
+    ]
+    return _made(func, (c, a, b), {}, first, made, shape, voxels)
+
+
+@_rule("clamp", "clamp_min", "clamp_max", "hardtanh")
+def _(func, a, low=None, high=None, *, min=None, max=None):
+    if _name_of(func) == "clamp_max":
+        low, high = None, low
+    low, high = (low if min is None else min), (high if max is None else max)
+    for op, v in (("max", low), ("min", high)):
+        if v is not None:
+            first, (p, q), shape, voxels = _together(a, v)
+            size = [1 if axes else m for m, axes in zip(shape, voxels, strict=True)]
+            made = first.nodes.add(op, p[0], q[0]).expand(size)
+            a = first.like(made, None, shape, voxels)
+    return a
+
+
+@_rule("relu")
+def _(func, a):
+    zero = a.nodes.add("const", value=0.0)
+    return a.like(a.nodes.add("max", a.re, zero), None, a.shape, a.voxels)
+
+
+@_rule("addcmul", "addcdiv")
+def _(func, a, b, c, *, value=1):
+    by = b * c if _name_of(func) == "addcmul" else b / c
+    return a + (by if value == 1 else value * by)
+
+
+@_rule("lerp")
+def _(func, a, b, w):
+    return a + w * (b - a)
+
+
+def _one(run):
+    """A rule for functions of one real number, written with nodes."""
+
+    def rule(func, a):
+        if a.im is not None or not a.dtype.is_floating_point:
+            raise Unreadable(f"{func} of such numbers")
+        return a.like(run(a.nodes, a.re), None, a.shape, a.voxels)
+
+    return rule
+
+
+def _const(n: _Nodes, v: float):
+    return n.add("const", value=v)
+
+
+for _name in ("log", "sin", "cos", "tanh", "erf", "floor"):
+    _RULES[_name] = _one(lambda n, a, op=_name: n.add(op, a))
+_RULES |= {
+    "rsqrt": _one(lambda n, a: n.add("div", _const(n, 1.0), n.add("sqrt", a))),
+    "log1p": _one(lambda n, a: n.add("log", n.add("add", a, _const(n, 1.0)))),
+    "log2": _one(
+        lambda n, a: n.add("mul", n.add("log", a), _const(n, 1 / math.log(2)))
+    ),
+    "log10": _one(
+        lambda n, a: n.add("mul", n.add("log", a), _const(n, 1 / math.log(10)))
+    ),
+    "exp2": _one(lambda n, a: n.add("exp", n.add("mul", a, _const(n, math.log(2))))),
+    "tan": _one(lambda n, a: n.add("div", n.add("sin", a), n.add("cos", a))),
+    "erfc": _one(lambda n, a: n.add("sub", _const(n, 1.0), n.add("erf", a))),
+    "sign": _one(
+        lambda n, a: n.add(
+            "sub",
+            n.add("less", _const(n, 0.0), a),
+            n.add("less", a, _const(n, 0.0)),
+        )
+    ),
+}
+
+
+@_rule("expm1")
+def _(func, a):
+    # 2 tanh(a/2) / (1 - tanh(a/2)): no difference of numbers alike near zero.
+    if a.im is not None:
+        raise Unreadable("expm1 of a complex number")
+    n = a.nodes
+    t = n.add("tanh", n.add("mul", a.re, _const(n, 0.5)))
+    small = n.add(
+        "div", n.add("mul", t, _const(n, 2.0)), n.add("sub", _const(n, 1.0), t)
+    )
+    large = n.add("sub", n.add("exp", a.re), _const(n, 1.0))
+    near = n.add("less", n.add("abs", a.re), _const(n, 1.0))
+    return a.like(n.add("select", small, large, near), None, a.shape, a.voxels)
+
+
+@_rule("sinh", "cosh")
+def _(func, a):
+    if a.im is not None:
+        raise Unreadable("of a complex number")
+    n, half = a.nodes, _const(a.nodes, 0.5)
+    e = n.add("exp", a.re)
+    other = n.add("div", _const(n, 1.0), e)
+    op = "sub" if _name_of(func) == "sinh" else "add"
+    return a.like(n.add("mul", n.add(op, e, other), half), None, a.shape, a.voxels)
+
+
+@_rule("sinc")
+def _(func, a):
+    if a.im is not None:
+        raise Unreadable("sinc of a complex number")
+    n = a.nodes
+    x = n.add("mul", a.re, _const(n, math.pi))
+    zero = n.add("less", n.add("abs", x), _const(n, 1e-3))
+    safe = n.add("select", _const(n, 1.0), x, zero)
+    near = n.add(
+        "sub", _const(n, 1.0), n.add("mul", n.add("mul", x, x), _const(n, 1 / 6))
+    )
+    made = n.add("select", near, n.add("div", n.add("sin", safe), safe), zero)
+    return a.like(made, None, a.shape, a.voxels)
+
+
+@_rule("sigmoid")
+def _(func, a):
+    n, half = a.nodes, _const(a.nodes, 0.5)
+    t = n.add("tanh", n.add("mul", a.re, half))
+    return a.like(n.add("add", n.add("mul", t, half), half), None, a.shape, a.voxels)
+
+
+@_rule("neg")
+def _(func, a):
+    n, by = a.nodes, _const(a.nodes, -1.0)
+    parts = [None if p is None else n.add("mul", p, by) for p in (a.re, a.im)]
+    return a.like(*parts, a.shape, a.voxels)
+
+
+@_rule("reciprocal")
+def _(func, a):
+    one = a.nodes.add("const", value=1.0), None
+    return a.like(*_over(a.nodes, one, (a.re, a.im)), a.shape, a.voxels)
+
+
+@_rule("square")
+def _(func, a):
+    return a * a
+
+
+@_rule("exp")
+def _(func, a):
+    return a.like(*_exponential(a.nodes, (a.re, a.im)), a.shape, a.voxels)
+
+
+@_rule("sqrt")
+def _(func, a):
+    if a.im is not None:
+        raise Unreadable("the root of a complex number")
+    return a.like(a.nodes.add("sqrt", a.re), None, a.shape, a.voxels)
+
+
+@_rule("abs")
+def _(func, a):
+    n = a.nodes
+    if a.im is None:
+        return a.like(n.add("abs", a.re), None, a.shape, a.voxels)
+    size = n.add("sqrt", _squares(n, (a.re, a.im)))
+    return a.like(size, None, a.shape, a.voxels, a.dtype.to_real())
+
+
+@_rule("angle")
+def _(func, a):
+    if a.im is None:
+        raise Unreadable("the angle of a real number")
+    angle = a.nodes.add("atan2", a.im, a.re)
+    return a.like(angle, None, a.shape, a.voxels, a.dtype.to_real())
+
+
+@_rule("complex", "polar")
+def _(func, a, b):
+    first, (p, q), shape, voxels = _together(a, b)
+    n, made = first.nodes, (p[0], q[0])
+    if _name_of(func) == "polar":
+        made = _times(n, (p[0], None), (n.add("cos", q[0]), n.add("sin", q[0])))
+    made = torch.broadcast_tensors(*made)
+    size = [1 if axes else m for m, axes in zip(shape, voxels, strict=True)]
+    dtype = torch.promote_types(a.dtype, b.dtype).to_complex()
+    return first.like(*(p.expand(size) for p in made), shape, voxels, dtype)
+
+
+@_rule("real", "imag")
+def _(func, a):
+    part = a.re if _name_of(func) == "real" else a.im
+    if part is None:
+        raise Unreadable("the imaginary part of a real number")
+    return a.like(part, None, a.shape, a.voxels, a.dtype.to_real())
+
+
+@_rule("view_as_real", "_view_as_real_physical")
+def _(func, a):
+    parts = torch.stack(torch.broadcast_tensors(a.re, a.im), -1)
+    return a.like(parts, None, (*a.shape, 2), (*a.voxels, ()), a.dtype.to_real())
+
+
+@_rule("view_as_complex")
+def _(func, a):
+    if a.voxels[-1]:
+        raise Unreadable("two voxels as one number")
+    parts = a.re[..., 0], a.re[..., 1]
+    return a.like(*parts, a.shape[:-1], a.voxels[:-1], a.dtype.to_complex())
+
+
+@_rule("conj", "_conj", "_conj_physical", "conj_physical", "resolve_conj")
+def _(func, a):
+    if a.im is None or _name_of(func) == "resolve_conj":
+        return a
+    im = a.nodes.add("mul", a.im, _const(a.nodes, -1.0))
+    return a.like(a.re, im, a.shape, a.voxels)
+
+
+@_rule("to", "_to_copy")
+def _(func, a, *_, dtype=None, **__):
+    dtype = dtype or a.dtype
+    if not (dtype.is_floating_point or dtype.is_complex):
+        raise Unreadable("whole numbers")
+    im = a.im if dtype.is_complex else None
+    if dtype.is_complex and im is None:
+        im = a.nodes.add("const", value=torch.zeros(a.re.shape))
+    return a.like(a.re, im, a.shape, a.voxels, dtype)
+
+
+@_rule(
+    "clone", "detach", "alias", "lift_fresh", "contiguous", "resolve_neg", "positive"
+)
+def _(func, a, **_):
+    return a.like(a.re, a.im, a.shape, a.voxels)
+
+
+@_rule("ones_like", "zeros_like", "full_like")
+def _(func, a, *value, dtype=None, **_):
+    value = {"o": 1.0, "z": 0.0}.get(_name_of(func)[0], *value[:1])
+    return torch.full((), value, dtype=dtype or a.dtype, device=a.device).expand(
+        a.shape
+    )
+
+
+# --- the same numbers in other places ------------------------------------------------
+
+
+def _moved(a: _Named, how, shape, voxels) -> _Named:
+    im = None if a.im is None else how(a.im.expand(a.re.shape))
+    return a.like(how(a.re), im, shape, voxels)
+
+
+def _own(a: _Named, dim: int) -> int:
+    """Dimension ``dim`` of ``a``, along which no voxels may lie."""
+    dim %= max(a.dim(), 1)
+    if a.voxels[dim]:
+        raise Unreadable("voxels mixed or taken out")
+    return dim
+
+
+@_rule("select")
+def _(func, a, dim, index):
+    dim = _own(a, dim)
+    drop = [i for i in range(a.dim()) if i != dim]
+    shape, voxels = [a.shape[i] for i in drop], [a.voxels[i] for i in drop]
+    return _moved(a, lambda p: p.select(dim, index), shape, voxels)
+
+
+@_rule("slice")
+def _(func, a, dim=0, start=None, end=None, step=1):
+    dim %= a.dim()
+    whole = range(a.shape[dim])[slice(start, end, step)]
+    if len(whole) == a.shape[dim] and step == 1:
+        return a
+    dim = _own(a, dim)
+    at = torch.tensor(list(whole), dtype=torch.int64)
+    shape = [len(whole) if i == dim else n for i, n in enumerate(a.shape)]
+    return _moved(a, lambda p: p.index_select(dim, at), shape, a.voxels)
+
+
+@_rule("narrow")
+def _(func, a, dim, start, length):
+    return a[(slice(None),) * (dim % a.dim()) + (slice(start, start + length),)]
+
+
+@_rule("index_select")
+def _(func, a, dim, index):
+    if not isinstance(a, _Named) or isinstance(index, _Named):
+        raise Unreadable("an index of its own in every voxel")
+    dim, index = _own(a, dim), index.cpu().reshape(-1)
+    shape = [len(index) if i == dim else n for i, n in enumerate(a.shape)]
+    return _moved(a, lambda p: p.index_select(dim, index), shape, a.voxels)
+
+
+@_rule("index")
+def _(func, a, indices):
+    if not isinstance(a, _Named):
+        raise Unreadable("an index of its own in every voxel")
+    given = [(i, v) for i, v in enumerate(indices) if v is not None]
+    if len(given) != 1 or isinstance(given[0][1], _Named) or given[0][1].dim() != 1:
+        raise Unreadable("several indices at once")
+    dim, at = _own(a, given[0][0]), given[0][1].cpu()
+    at = at.nonzero().reshape(-1) if at.dtype == torch.bool else at
+    shape = [len(at) if i == dim else n for i, n in enumerate(a.shape)]
+    return _moved(a, lambda p: p.index_select(dim, at), shape, a.voxels)
+
+
+@_rule("unsqueeze")
+def _(func, a, dim):
+    dim %= a.dim() + 1
+    shape, voxels = list(a.shape), list(a.voxels)
+    shape.insert(dim, 1), voxels.insert(dim, ())
+    return _moved(a, lambda p: p.unsqueeze(dim), shape, voxels)
+
+
+@_rule("squeeze")
+def _(func, a, dim=None):
+    dims = range(a.dim()) if dim is None else [dim] if isinstance(dim, int) else dim
+    drop = {d % a.dim() for d in dims}
+    drop = {d for d in drop if a.shape[d] == 1 and not a.voxels[d]}
+    if any(a.shape[d % a.dim()] == 1 and a.voxels[d % a.dim()] for d in dims):
+        raise Unreadable("an axis of the voxels left out")
+    rest = [i for i in range(a.dim()) if i not in drop]
+    shape, voxels = [a.shape[i] for i in rest], [a.voxels[i] for i in rest]
+    size = [a.re.shape[i] for i in rest]
+    return _moved(a, lambda p: p.reshape(size), shape, voxels)
+
+
+@_rule("permute", "movedim")
+def _(func, a, dims):
+    dims = [d % a.dim() for d in dims]
+    shape, voxels = [a.shape[i] for i in dims], [a.voxels[i] for i in dims]
+    return _moved(a, lambda p: p.permute(dims), shape, voxels)
+
+
+@_rule("transpose", "t")
+def _(func, a, one=0, other=1):
+    if a.dim() < 2:
+        return a
+    dims = list(range(a.dim()))
+    dims[one], dims[other] = dims[other], dims[one]
+    return a.permute(dims)
+
+
+@_rule("expand")
+def _(func, a, size, *, implicit=False):
+    ahead = len(size) - a.dim()
+    shape = [a.shape[i - ahead] if n == -1 else n for i, n in enumerate(size)]
+    voxels = [()] * ahead + list(a.voxels)
+    for i, axes in enumerate(a.voxels, ahead):
+        if axes and shape[i] != a.shape[i - ahead]:
+            raise Unreadable("a voxel for many")
+    names = [1 if axes else n for n, axes in zip(shape, voxels, strict=True)]
+    return _moved(a, lambda p: p.expand(names), shape, voxels)
+
+
+@_rule("view", "reshape", "_unsafe_view", "_reshape_alias")
+def _(func, a, size, *_):
+    if isinstance(size, torch.dtype):
+        raise Unreadable("the bits of a number")
+    size = list(size)
+    if -1 in size:
+        rest = math.prod(n for n in size if n != -1)
+        size[size.index(-1)] = a.numel() // rest if rest else 0
+    # Groups of neighbours that go over into one another.
+    voxels, names, i, j = [], [], 0, 0
+    axes_of = a.nodes.sizes
+    while i < a.dim() or j < len(size):
+        m, n, i0, j0 = 1, 1, i, j
+        while True:
+            if (m == n and i > i0 and j > j0) or (i == a.dim() and j == len(size)):
+                break
+            if (m <= n and i < a.dim()) or j == len(size):
+                m, i = m * a.shape[i], i + 1
+            else:
+                n, j = n * size[j], j + 1
+        axes = [x for d in range(i0, i) for x in a.voxels[d]]
+        if not axes:
+            voxels += [()] * (j - j0)
+            names += size[j0:j]
+            continue
+        if any(not a.voxels[d] and a.shape[d] > 1 for d in range(i0, i)):
+            raise Unreadable("voxels and contrasts along one axis")
+        for d in range(j0, j):  # each takes as many axes as make its length
+            mine, length = [], 1
+            while axes and length < size[d]:
+                length *= axes_of[axes[0]]
+                mine.append(axes.pop(0))
+            if not mine and axes and size[d] == 1 and axes_of[axes[0]] == 1:
+                mine.append(axes.pop(0))
+            if length != size[d]:
+                raise Unreadable("the axes of the voxels divided")
+            voxels.append(tuple(mine))
+            names.append(1)
+        if axes and j > j0 and all(axes_of[x] == 1 for x in axes):
+            voxels[-1] = (*voxels[-1], *axes)
+        elif axes:
+            raise Unreadable("an axis of the voxels left out")
+    return _moved(a, lambda p: p.reshape(names), size, voxels)
+
+
+@_rule("cat", "stack", "concat")
+def _(func, tensors, dim=0):
+    if _name_of(func) == "stack":
+        dim %= tensors[0].dim() + 1
+        tensors = [t.unsqueeze(dim) for t in tensors]
+    tensors = [t for t in tensors if t.shape != (0,)]
+    first = next(t for t in tensors if isinstance(t, _Named))
+    dim, n = dim % first.dim(), first.nodes
+    voxels = [()] * first.dim()
+    for t in tensors:
+        for i, axes in enumerate(t.voxels if isinstance(t, _Named) else ()):
+            voxels[i] = voxels[i] or axes
+    if voxels[dim]:
+        raise Unreadable("voxels put together")
+    parts = []
+    for t in tensors:
+        if not isinstance(t, _Named):
+            p = _constant(n, t, voxels)
+        elif any(
+            v != w and m > 1 for v, w, m in zip(t.voxels, voxels, t.shape, strict=True)
+        ):
+            raise Unreadable("voxels beside other voxels")
+        else:
+            p = t.re, t.im
+        size = [1 if v else m for m, v in zip(t.shape, voxels, strict=True)]
+        parts.append(tuple(None if q is None else q.expand(size) for q in p))
+    dtype = functools.reduce(torch.promote_types, (t.dtype for t in tensors))
+    re, im = torch.cat([p[0] for p in parts], dim), None
+    if dtype.is_complex:
+        blank = [torch.zeros(p[0].shape) for p in parts]
+        ims = [
+            n.add("const", value=z) if p[1] is None else p[1]
+            for p, z in zip(parts, blank, strict=True)
+        ]
+        im = torch.cat(ims, dim)
+    shape = list(first.shape)
+    shape[dim] = sum(t.shape[dim] for t in tensors)
+    return first.like(re, im, shape, voxels, dtype)
+
+
+@_rule("split", "split_with_sizes")
+def _(func, a, size, dim=0):
+    if isinstance(size, int):
+        n = a.shape[dim]
+        size = [min(size, n - i) for i in range(0, n, size)]
+    ends = [sum(size[: i + 1]) for i in range(len(size))]
+    return [a.narrow(dim, e - n, n) for e, n in zip(ends, size, strict=True)]
+
+
+@_rule("unbind")
+def _(func, a, dim=0):
+    return [a.select(dim, i) for i in range(a.shape[dim])]
+
+
+# --- sums over contrasts, compartments and directions --------------------------------
+
+
+def _summed(n: _Nodes, p, dim: int, op: str = "add"):
+    parts = p.unbind(dim)
+    if not parts:
+        return n.add("const", value=torch.zeros(p.select(dim, 0).shape))
+    made = parts[0]
+    for q in parts[1:]:
+        made = n.add(op, made, q)
+    return made
+
+
+@_rule("sum", "mean")
+def _(func, a, dim=None, keepdim=False, *, dtype=None):
+    dims = (
+        range(a.dim())
+        if not dim and dim != 0
+        else [dim] if isinstance(dim, int) else dim
+    )
+    dims = sorted({_own(a, d) for d in dims}, reverse=True)
+    out, count = a, 1
+    for d in dims:
+        count *= a.shape[d]
+        rest = [i for i in range(out.dim()) if i != d]
+        shape, voxels = [out.shape[i] for i in rest], [out.voxels[i] for i in rest]
+        out = _moved(out, lambda p, d=d: _summed(a.nodes, p, d), shape, voxels)
+    if _name_of(func) == "mean":
+        out = out * (1 / count)
+    for d in reversed(dims) if keepdim else ():
+        out = out.unsqueeze(d)
+    return out
+
+
+@_rule("prod", "amax", "amin")
+def _(func, a, dim=None, keepdim=False, *, dtype=None):
+    if isinstance(dim, list | tuple) and len(dim) == 1:
+        dim = dim[0]
+    if not isinstance(dim, int) or a.im is not None:
+        raise Unreadable("over several axes")
+    op = {"prod": "mul", "amax": "max", "amin": "min"}[_name_of(func)]
+    d = _own(a, dim)
+    rest = [i for i in range(a.dim()) if i != d]
+    shape, voxels = [a.shape[i] for i in rest], [a.voxels[i] for i in rest]
+    out = _moved(a, lambda p: _summed(a.nodes, p, d, op), shape, voxels)
+    return out.unsqueeze(d) if keepdim else out
+
+
+@_rule("cumsum")
+def _(func, a, dim, *, dtype=None):
+    parts = a.unbind(_own(a, dim))
+    made = [parts[0]]
+    for p in parts[1:]:
+        made.append(made[-1] + p)
+    return torch.stack(made, dim)
+
+
+def _matmul(a, b):
+    if b.dim() == 1:
+        return (a * b).sum(-1)
+    if a.dim() == 1:
+        return (a[:, None] * b).sum(-2)
+    return (a[..., :, None, :] * b.mT[..., None, :, :]).sum(-1)
+
+
+def _einsum(equation: str, *of):
+    """Products with every index an axis of its own, then the sums."""
+    if len(of) == 1 and isinstance(of[0], list | tuple):
+        of = of[0]
+    given, arrow, out = equation.replace(" ", "").partition("->")
+    terms = given.split(",")
+    rest = max(
+        t.dim() - len(n.replace("...", "")) for t, n in zip(of, terms, strict=True)
+    )
+    more = "".join(chr(0x3B1 + i) for i in range(rest))  # what the dots stand for
+    full = []
+    for t, names in zip(of, terms, strict=True):
+        missing = t.dim() - len(names.replace("...", ""))
+        full.append(names.replace("...", more[len(more) - missing :]))
+    if not arrow:
+        found = "".join(full)
+        out = "..." + "".join(
+            sorted(c for c in set(found) - set(more) if found.count(c) == 1)
+        )
+    out = out.replace("...", more)
+    order = out + "".join(dict.fromkeys(c for c in "".join(full) if c not in out))
+    if any(len(set(n)) < len(n) for n in (*full, out)):
+        raise Unreadable("a diagonal")
+    made = None
+    for t, names in zip(of, full, strict=True):
+        t = t.permute([names.index(c) for c in order if c in names])
+        t = t[tuple(slice(None) if c in names else None for c in order)]
+        made = t if made is None else made * t
+    summed = tuple(range(len(out), len(order)))
+    return made.sum(summed) if summed else made
+
+
+@_rule("mm", "bmm")
+def _(func, a, b):
+    return _matmul(a, b)
+
+
+@_rule("mv", "dot")
+def _(func, a, b):
+    return (a * b).sum(-1)
+
+
+@_rule("vdot")
+def _(func, a, b):
+    return (a.conj() * b).sum(-1)
+
+
+@_rule("addmm", "addmv", "baddbmm")
+def _(func, c, a, b, *, beta=1, alpha=1):
+    return beta * c + alpha * (a @ b)
+
+
+def read(model, x: torch.Tensor) -> tuple[_Nodes, torch.Tensor]:
+    """The operations of ``model``, from ``(*voxels, unknowns)`` like ``x`` to
+    ``(*voxels, contrasts)``, and the names of every contrast's real and imaginary
+    part, -1 for none."""
+    voxels = [(i,) for i in range(x.dim() - 1)] + [()]
+    nodes = _Nodes(tuple(x.shape[:-1]))
+    names = nodes.add("load", 0, torch.arange(x.shape[-1]), 0)
+    names = names.reshape((1,) * (x.dim() - 1) + (-1,))
+    given = _Named(nodes, names, None, x.shape, voxels, x.dtype, x.device)
+    with torch.no_grad():
+        y = model(given)
+    if not isinstance(y, _Named) or (y.shape[:-1], *y.voxels) != (
+        x.shape[:-1],
+        *voxels,
+    ):
+        raise Unreadable("not a signal for every voxel")
+    re = y.re.reshape(-1)
+    im = torch.full_like(re, -1) if y.im is None else y.im.reshape(-1)
+    return nodes, torch.stack([re, im], 1).to(torch.int32)

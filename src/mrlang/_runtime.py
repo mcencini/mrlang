@@ -652,6 +652,25 @@ def trains_library() -> ctypes.CDLL | None:
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
 
 
+def formula_library(kind: str) -> ctypes.CDLL | None:
+    """Signal equations that a user wrote (runtime/formula.h).  Programs are written by
+    the host's library, for a card too."""
+    if kind == "cuda" and formula_library("cpu") is None:
+        return None
+    lib = _module("formula", kind, [ctypes.c_void_p] * (2 if kind == "cpu" else 5))
+    if lib is not None and kind == "cuda":
+        lib.mrlang_cuda_formula_most.restype = ctypes.c_int64
+    if lib is not None and kind == "cpu":
+        write, read = lib.mrlang_cpu_formula_write, lib.mrlang_cpu_formula_read
+        sizes = [ctypes.c_int64] * 5
+        write.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, *sizes]
+        write.restype = ctypes.c_void_p
+        read.argtypes, read.restype = [ctypes.c_void_p] * 4, None
+        lib.mrlang_cpu_formula_drop.argtypes = [ctypes.c_void_p]
+        lib.mrlang_cpu_formula_drop.restype = None
+    return lib
+
+
 def real_filter_library(kind: str) -> ctypes.CDLL | None:
     """Filters of real images in k-space (runtime/real_filter.h).  Last comes the
     runtime's transform, or a card's tables."""
@@ -834,7 +853,7 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     from ._linop import form
 
     _, op = _unscaled(op)  # a step of its own
-    text = form(op, device=device)[0]
+    text = form(op, device=device, defer_phases=True)[0]
     kernel(text, op._even(), device.type)  # opens the libraries
     name = symbol(text, op._even())
     plain = any(hasattr(lib, name) for lib in _CATALOGS[device.type, False])
@@ -852,7 +871,16 @@ def line_kernel(op, device) -> bool:
     if lib is None:
         return False
     _, op = _unscaled(op)  # a step of its own
-    return hasattr(lib, symbol(form(op, device=device)[0], True))
+    return hasattr(lib, symbol(form(op, device=device, defer_phases=True)[0], True))
+
+
+def spokes(text: str):
+    """The card's encoding of images of few samples with a model inside
+    (``_between.spoke_form``), or None where it was not built."""
+    entry = getattr(lines(), symbol(text, False), None)
+    if entry is not None:
+        entry.argtypes, entry.restype = [ctypes.c_void_p] * 6, ctypes.c_int64
+    return entry
 
 
 def folds(sets: int, places: int, length: int, transformed: bool) -> bool:
@@ -1065,6 +1093,25 @@ def _callback_kernel(text: str, otherwise, inside):
     run.inside, run.in_place = True, None
     run.form = symbol(text, True), "callbacks"
     return run
+
+
+def odd_kernel(op, device):
+    """The kernel inside cuFFT for a normal operator with centred transforms of odd
+    lengths, and its arguments, or None.  Between a transform and its adjoint centring
+    is the function read half a period on, at any length (callbacks.cuh, `rolled`).
+    The plain kernel has phases before and after either transform, read for every
+    coil.  A40, 8 coils, ms and MiB: 135^3 7.7 and 40 to 5.1 and 20, 225^3 36.8 and 176
+    to 24.6 and 88, 135^3 with 4 coefficients 33.9 and 304 to 23.4 and 152."""
+    from . import _choices
+    from ._linop import form
+
+    # MRLANG_LINES_MOST (runtime/cuda/lines/fits.h) coefficients at once.
+    if op._even() or _choices.mixed(op) > 16:
+        return None
+    text, weights = form(op, True, device=device)
+    # Nothing stands in for it: the plain kernel's arguments are others.
+    run = _callback_kernel(text, None, lambda: _choices.inside(op))
+    return None if run is None else (run, weights)
 
 
 def _passes_libraries() -> list:
@@ -1468,7 +1515,8 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     run.keeps = plain  # what `lines` points at
     # The others do not know the question, and would run.
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
-    run.in_place = in_place if "mri.ramp" in text and knows else None
+    answers = "mri.ramp" in text or "mri.fold" in text  # turns.cuh, fold.cu
+    run.in_place = in_place if answers and knows else None
     return run
 
 
@@ -1489,7 +1537,7 @@ def gridded_kernel(op):
     from ._linop import form
 
     lib = lines()
-    text = form(op, device="cuda")[0]
+    text = form(op, device="cuda", defer_phases=True)[0]
     if lib is None or not hasattr(lib, symbol(text, True)):
         return None
     run = _line_kernel(text, None, [lib])

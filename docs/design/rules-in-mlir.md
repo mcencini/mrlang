@@ -138,7 +138,7 @@ gap marked "?" has never been measured.
 | `callbacks.cuh`, `lines.cuh` frames | load, middle and store are generated, the passes around them are templates | none, they are the compiler's run-time library | nothing to remove |
 | `nufft_sense.cu` (coil maps in cuFINUFFT's last pass) | none | not comparable | gridding as an operator; last |
 | `sampled.cu`, `sampled.cpp` (gather, scatter) | callbacks for the normal, inside the transform; none for forward and adjoint | never timed against a generated one. Iterations use the normal, which does not call them; `A` and `A.H` run once a solve, one pass each beside the transform's | `mri.gather` inside the transform's last or first pass: one pass less, no grid of all places |
-| `series.cu` | passes between maps and images: `mri-share-places`, as fast or faster, also with few samples an image (model-kernels.md) | none on the A40, but for 3 to 13 us with a single 2-D image; the few samples not timed there yet | by hand stay a transform along one axis with a sum along the other, which knows no model, and `Within` |
+| `series.cu` | passes between maps and images: `mri-share-places`, as fast or faster, also with few samples an image (model-kernels.md) | none on the A40, but for 3 to 13 us with a single 2-D image; with few samples the model is written into the encoding's kernel (`mri-emit-spokes`) | by hand stay a transform along one axis with a sum along the other, which knows no model, and `Within` |
 | `epg_adjoint*`, `pools.cu` | `mri.epg` both ways: with `back` it writes its own gradient from a tape of its steps | on an A40 not timed yet; on a processor 0.8 to 1.0 of the handmade time | see model-kernels.md |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`Ends`) | 3 % of CG on Cartesian lines on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |
@@ -377,8 +377,11 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    `ShotSense` takes the generated normal of a shot at rest on a card for all lines with maps in
    full: with random lines 53.0 ms and 157 MiB for 74.8 and 262 by hand, turned about one axis,
    12 coils; with regular ones 25.9 and 157 for 30.7 and 131, 32 coils 40.4 for 51.3. The 26 MiB
-   more are a second volume: a normal of many coils reads the image again for each batch of
-   them, so cannot write over it. With the generated rotations as well, which leave out shears
+   more were a second volume: a normal of many coils read the image again for each batch of
+   them, so could not write over it. Since 2026-12-28 the kernel for regular lines takes all
+   coils through some of the short lines instead, which nobody else reads, and writes the answer
+   where the image was (`shared_in_place` in `fold.cuh`): by count one volume less for the
+   shots, 105 MiB. On a card it is not timed yet. With the generated rotations as well, which leave out shears
    that move nothing too and have 128 registers a thread for lengths such as 432 and 496, not 96:
    21.6 ms with 12 coils and 35.9 with 32, 157 MiB; the first call with new poses 7 ms more. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a

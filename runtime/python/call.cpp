@@ -555,11 +555,16 @@ PyMethodDef functions[] = {
                                                                   "points)"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
                                      "the products, and so many places at a time; 0 for all"),
+    python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "
+                                           "terms, memory): whether a card solves for so many "
+                                           "places at a time, by the seconds of a product"),
     python<arrange_ordered>("ordered", "ordered(product, priors, solve, trips, order, gathered): 0 "
                                        "as they lie, 1 with a copy of the maps, 2 gathering them"),
     answers<mrlang::cost::items_at_once>(
         "items_at_once", "items_at_once(card, items, each, whole, vectors, threads, "
                          "asked): of a solve; 0 for all"),
+    answers<mrlang::cost::fits_at_once>("fits_at_once", "fits_at_once(places, points, coils, "
+                                                        "contrasts, vectors, budget): on a card"),
     answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),
     answers<mrlang::cost::copied_on_card>("copied_on_card",
                                           "copied_on_card(applications, copy, points, spare)"),

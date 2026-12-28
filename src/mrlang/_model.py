@@ -18,7 +18,7 @@ from collections.abc import Callable
 
 import torch
 
-from . import _native, _stream
+from . import _fits, _formula, _native, _stream
 from ._algebra import Identity
 from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
@@ -57,6 +57,10 @@ class SignalModel(NonlinearOperator):
     def __init__(self, model: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self.model = model
         self._contrasts: int | None = None
+        #: Whether the model may be an equation that the runtime can work out.
+        self._readable = not any(
+            hasattr(model, name) for name in ("jacobian", "A_jvp", "A_vjp")
+        )
 
     def _check(self, x: torch.Tensor) -> None:
         pass
@@ -64,11 +68,24 @@ class SignalModel(NonlinearOperator):
     def _frames_first(self, y: torch.Tensor) -> torch.Tensor:
         return torch.movedim(y, -1, 0).to(torch.complex64).contiguous()
 
+    def _formula(self, x: torch.Tensor) -> _formula.Formula | None:
+        """The model as the arithmetic of one voxel.  It is read anew every time, in a
+        millisecond or two, as what it closes over may have changed."""
+        if not self._readable or not _formula.serves(x):
+            return None
+        found = _formula.read(self.model, x)
+        self._readable = found is not None
+        return found
+
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
-        return self._frames_first(self.model(x))
+        f = self._formula(x)
+        return self._frames_first(self.model(x)) if f is None else f.signal(x)
 
     def _dense(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The images, and the matrices ``(contrasts, channels, *spatial)``."""
+        f = self._formula(x)
+        if f is not None:
+            return f.signal(x), f.matrix(x)
         y = self._evaluate(x)
         if hasattr(self.model, "jacobian"):
             J = self.model.jacobian(x)  # (*spatial, channels, contrasts)
@@ -89,23 +106,31 @@ class SignalModel(NonlinearOperator):
     def _evaluate_and_linearize(self, x: torch.Tensor):
         x = x.detach()
         with torch.no_grad():
-            spatial, channels = tuple(x.shape[:-1]), x.shape[-1]
+            f = self._formula(x)
+            if f is not None:
+                held = _formula.Derivative(f, x, lambda x: self._held(f.matrix(x)))
+                return f.signal(x), held
             if self._contrasts is None:
                 self._contrasts = self._evaluate(x).shape[0]
             if 8 * self._contrasts * x.numel() > jacobian_room(x.device):
                 y = self._evaluate(x)
                 return y, self._per_application(x, tuple(y.shape))
             y, J = self._dense(x)
-        first = (channels, *spatial)
+        return y, self._held(J)
+
+    @staticmethod
+    def _held(J: torch.Tensor) -> LinearOperator:
+        """The derivative of matrices ``(contrasts, channels, *spatial)``."""
+        channels, *spatial = first = tuple(J.shape[1:])
         # The compiled kernels want the channels first.
         turn = TorchOp(
             lambda d: torch.movedim(d, -1, 0).to(torch.complex64).contiguous(),
-            tuple(x.shape),
+            (*spatial, channels),
             first,
             adjoint=lambda v: torch.movedim(v, 0, -1).real.contiguous(),
             name="Channels first",
         )
-        return y, Mix(J.contiguous(), first, axis=0) @ RealPart(first, channels) @ turn
+        return Mix(J.contiguous(), first, axis=0) @ RealPart(first, channels) @ turn
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         """The derivative at ``x``, from real parameter updates ``(*spatial,
@@ -127,7 +152,8 @@ class SignalModel(NonlinearOperator):
         )
 
     def _describe(self, device: str) -> list[str]:
-        return [f"{self!r}  [the model's own code, not compiled by mrlang]"]
+        how = "read as an equation where it is one, else the model's own code"
+        return [f"{self!r}  [{how}]"]
 
     def __repr__(self) -> str:
         name = getattr(self.model, "__name__", type(self.model).__name__)
@@ -467,6 +493,13 @@ class _Problem:
         if self.framed is None:
             _ = self.b  # now, where a derivative by the data is recorded
 
+    def part(self, inner: NonlinearOperator, E, b: torch.Tensor) -> _Problem:
+        """The problem of some places: their model, their encoding and their images
+        ``E^H y`` (``_fits.py``)."""
+        few = copy.copy(self)
+        few.inner, few.E, few._b = inner, E, b
+        return few
+
     @property
     def b(self) -> torch.Tensor:
         """The data, or the images ``E^H y`` of them."""
@@ -493,6 +526,9 @@ class _Problem:
         return s, self.E.N(s) if self.E is not None else s, J
 
     def normal(self, J: LinearOperator) -> LinearOperator:
+        N = None if self.E is None else self.E.N
+        if _formula.Normal.serves(J, N):
+            return _formula.Normal(J, N)
         return J.N if self.E is None else J.H @ self.E.N @ J
 
 
@@ -510,12 +546,21 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond, se
     b, energy = problem.b, float(_dot(y.detach(), y.detach()))
     if _native_solver(problem, y, x0):
         inner = {"iters": cg_iters, "tol": 0.0}
-        with _room(b, x0, 8 + (precond is not None)):
+
+        def run(problem, x0, centre, share=1.0, _prior=None):
             return _native.gauss_newton(
-                *(problem, x0, x0 if lam else None, energy, [lam] * iters),
+                *(problem, x0, centre, energy * share, [lam] * iters),
                 *(damping, inner, precond, callback),
                 search=search,
             )
+
+        centre = x0 if lam else None
+        if precond is None and callback is None:
+            parts = _fits.plan(problem, x0, iters * (1 + cg_iters))
+            if parts is not None:
+                return parts.solve(run, x0, centre)
+        with _room(b, x0, 8 + (precond is not None)):
+            return run(problem, x0, centre)
 
     def at(x):
         """Cost, right-hand side and derivative.  The misfit needs no other
@@ -758,21 +803,36 @@ class IRGNMBlock(torch.nn.Module):
         x, xref, problem, k = state.x.detach(), state.xref, state.problem, state.k
         settings = {"iters": self.cg_iters, "tol": self.cg_tol}
         settings["check"] = 1  # as BART: where it stops is part of the answer
-        shrinks, vectors = None, 7 + (self.precond is not None)
+        vectors, turns = 7 + (self.precond is not None), [self.cg_iters] * steps
         if self.prior is not None:
             turns = [self._turns(i) for i in range(k, k + steps)]
-            ridge = self._ridge(x)
-            shrinks = _native.Shrinks(self.prior, turns, ridge, self.step, PRODUCTS)
         images = x if problem.framed is not None else problem.b
-        with torch.no_grad(), _room(images, x, vectors):
-            y = problem.given.detach()
-            energy = float(_dot(y, y)) if self.search else 0.0
-            x = _native.gauss_newton(
-                *(problem, x, None if shrinks else xref, energy),
+        y, energy = problem.given.detach(), 0.0
+        if self.search:
+            energy = float(_dot(y, y))
+
+        def run(problem, x, centre, share=1.0, prior=None):
+            shrinks = None
+            if prior is not None:  # it pulls to zero
+                ridge, centre = self._ridge(x), None
+                shrinks = _native.Shrinks(prior, turns, ridge, self.step, PRODUCTS)
+            return _native.gauss_newton(
+                *(problem, x, centre, energy * share),
                 [float(self.weight(i)) for i in range(k, k + steps)],
                 *(0.0, settings, self.precond, None),
                 *((max(self.relax[0] - k, 0), self.relax[1]), shrinks, self.search),
             )
+
+        with torch.no_grad():
+            parts = None
+            alike = self.ridge is None or max(self.ridge.shape[-3:], default=1) == 1
+            if self.precond is None and alike:  # in all voxels
+                parts = _fits.plan(problem, x, steps + sum(turns), self.prior)
+            if parts is not None:
+                x = parts.solve(run, x, xref)
+            else:
+                with _room(images, x, vectors):
+                    x = run(problem, x, xref, prior=self.prior)
         return dataclasses.replace(state, x=x, k=k + steps)
 
     def _turns(self, k: int) -> int:
