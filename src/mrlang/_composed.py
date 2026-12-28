@@ -23,6 +23,7 @@ from ._linop import (
     Pad,
     RealPart,
     _Adjoint,
+    _once,
     as_given,
     bare,
 )
@@ -112,7 +113,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
             return None
         if not f.pairs and w.dtype not in NUMBERS:
             return None
-        held.append(w)
+        held.append(_once(w))
         weights = _laid(w, f.oshape, f.pairs)
         return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
     if type(f) is Mix and f.places is None:
