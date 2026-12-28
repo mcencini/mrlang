@@ -290,6 +290,16 @@ struct Lines {
 				return true;
 			}
 
+			/* A dense boundary on the adjoint of a multistage chain, or
+			 * the end of a chain that turns. The emitter checks the dense
+			 * matrix ABI and its spatial axes; not a sample-space mix. */
+			if (!f.packed && f.adjoint && (fill < 0) && ((resize < 0) || (crop >= 0))
+			    && ((lines == Inverse) || ((lines == Forward) && turned && (into >= 0) && (Kind::Mix == all[into].kind)))) {
+
+				from = at;
+				return true;
+			}
+
 			if ((lines != Forward) || (mix >= 0) || (up >= 0))
 				return false;
 
@@ -365,13 +375,34 @@ struct Lines {
 
 	/* Nothing follows: what waited after a transform that stands alone is
 	 * stored with it. */
-	bool finish()
+	bool finish(const std::vector<Factor>& all)
 	{
 		if ((lines == None) || ((fill >= 0) && !((lines == Both) && cropped)))
 			return false;
 
-		if (((into >= 0) != (from >= 0)) || ((real_in >= 0) != (real_out >= 0)))
+		if ((real_in >= 0) != (real_out >= 0))
 			return false;
+
+		if ((into >= 0) || (from >= 0)) {
+			if (lines == Both) {
+				if ((into >= 0) != (from >= 0))
+					return false;
+			} else {
+				/* The first boundary-chain lowering covers dense Mix at
+				 * an end of two or more spatial stages, with no middle
+				 * matrix, real projection or joint derivative. */
+				if ((stages.size() < 2) || (real_in >= 0) || (real_out >= 0)
+				    || ((into >= 0) && (Kind::Mix != all[into].kind))
+				    || ((from >= 0) && (Kind::Mix != all[from].kind)))
+					return false;
+				for (const Stage& st : stages)
+					if ((st.mix >= 0) || (st.down >= 0) || (st.up >= 0))
+						return false;
+				if (turned ? ((into < 0) || (from < 0))
+				           : ((lines == Forward) ? ((into < 0) || (from >= 0)) : ((from < 0) || (into >= 0))))
+					return false;
+			}
+		}
 
 		if (lines == Forward) {
 
@@ -397,7 +428,7 @@ struct Lines {
 			if (!absorb(all, i))
 				return false;
 
-		return finish();
+		return finish(all);
 	}
 };
 
@@ -681,6 +712,10 @@ inline void describe(const Lines& l, int count, int32_t* part, int32_t* stage)
 	one(l.crop, Part::Crop, last);
 	one(l.uncrop, Part::Crop, last);
 	one(l.back, Part::Back, 0);
+	if (l.lines != Lines::Both) {
+		one(l.into, Part::Load, 0);
+		one(l.from, l.crop >= 0 ? Part::Tail : Part::Store, last);
+	}
 
 	for (int s = 0; s <= last; s++) {
 		one(l.stages[s].fft, Part::Transform, s);

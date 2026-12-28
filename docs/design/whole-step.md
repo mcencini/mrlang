@@ -122,6 +122,33 @@ Four cores, 32 x 432 x 496, the same answers to the last bit, before / now:
 On a card the rotations answer (`turn_volume`), and sums already added into one array; the kernels with
 coils read their input once a coil, so it cannot be their output. Not run on a card yet.
 
+### Places at a time on a card, or the whole image
+
+A few places after others save the solver's vectors, and their products are planes that lie
+one behind the other. The whole image needs no array for the maps, and thin volumes have
+passes of their own. Which is faster is asked of the planner for the kernels themselves
+(`apart_on_card` in `runtime/common/arrange.h`): the seconds of a product either way, those
+of bringing the maps once a solve, and for a phase in front of the encoding a pass over the
+image on either side of every product, which places have in their maps. Within a twentieth
+the leaner way is taken. Before, a card always took places, but never with a phase, a real
+image or a sum of shots around the encoding.
+
+Ten iterations on an A40, 8 coils, random lines, ms an iteration and MiB beside the data
+(4b28e343, `bench/around_image.py`), the whole image / places:
+
+| | 32 x 192 x 192 | 192^3 | 256^3 |
+|---|---|---|---|
+| CG | 1.79, 36 / 3.86, 117 | 7.98, 216 / 5.62, 216 | 18.2, 512 / 12.7, 320 |
+| CG with a phase | 1.90, 54 / 4.32, 135 | 8.64, 324 / 6.73, 245 | 20.1, 768 / 15.4, 352 |
+| FISTA, wavelets in the plane, a phase | 2.03, 46 / 4.33, 137 | 13.1, 276 / 6.72, 246 | 35.8, 652 / 15.5, 354 |
+| the same, real images | 2.01, 46 / 4.89, 155 | 13.1, 276 / 7.73, 274 | 35.7, 652 / 17.0, 386 |
+
+The default takes the faster column in all of these, within 0.1 ms an iteration (489f3540).
+Four shots with a phase each: CG 31.6 to 24.3 ms at 192^3 and 73.9 to 55.9 at 256^3, wavelets
+33.7 to 22.8 and 83.9 to 52.4; 192^3 holds more (378 to 580 MiB), 256^3 less (896 to 752).
+At 32 x 192 x 192 places take 1.65 ms with trials allowed (`MRLANG_WISDOM`) for 3.85: the
+formula alone picks a poor block for thin volumes.
+
 ### What a training step holds
 
 The second question for passes 4 and 5 was what an unrolled network still holds once its
@@ -218,6 +245,17 @@ image. 128 x 160 x 160, 4 coefficients, 6 coils, four cores, an iteration:
 |---|---|---|
 | FISTA | 352 ms, 402 MiB | 364 ms, 158 MiB |
 | ADMM, 5 CG steps | 1650 ms, 702 MiB | 1620 ms, 151 MiB |
+
+The primal-dual algorithm (`mr.pridu`, `mr.PRIDUBlock`) goes the same way, with one
+step size for every part. `mr.pridu` estimates it on the parts, as `mr.fista` does: with total
+generalized variation the estimate held more of the whole image than the solve does of a
+part (A40, 192^3: 972 MiB, with a budget of 512 too). A network of so many steps has that of the
+whole image, or what it makes would depend on the memory. 96^3, 8 coils, readout sampled in
+full, four cores, `bench/primal_dual.py`, an iteration as the axes lie and in the order that
+suits the products: wavelets in planes 15.0 and 6.9 ms, total variation in planes 16.5 and
+8.5 ms, across the volume 18.2 and 9.3 ms, total generalized variation 24.0 and 13.1 ms.
+Where a prior looks across the readout the maps are turned into a copy, 54 MiB here, as for
+the other solvers.
 
 `mr.FixedPoint` does the same, each part to a fixed point of its own, with a tolerance that
 makes all of them together as far off as one. Only one step is recorded, so the parts are

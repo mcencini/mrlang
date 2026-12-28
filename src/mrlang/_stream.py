@@ -1131,16 +1131,15 @@ def _in_one(split: Split, device: torch.device) -> bool:
         return False
     if _runtime.lines() is None and _runtime.callback_lines() is None:
         return False
-    if ("one", device) not in split.cache:
+    key = "one", device, _SETTINGS.get().budget  # which ways fit depends on it
+    if key not in split.cache:
         from ._apply import _step
 
         op = _product(split.core)
-        split.cache["one", device] = False  # what is asked while a trial runs
+        split.cache[key] = False  # what is asked while a trial runs
         fn = getattr(_step(op, device, torch.complex64), "fn", None)
-        split.cache["one", device] = any(
-            getattr(fn, name, False) for name in ("inside", "fused")
-        )
-    return split.cache["one", device]
+        split.cache[key] = any(getattr(fn, name, False) for name in ("inside", "fused"))
+    return split.cache[key]
 
 
 def _mib(n: int) -> str:

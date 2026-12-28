@@ -162,6 +162,7 @@ def run(
     still: float = 0.0,
     mixing=None,
     less: bool | None = None,
+    zero: bool = False,
 ):
     """``count`` steps from ``state``, or until one moves it by less than ``still``
     of its norm: the state, how many were done, and whether it was still.  Fewer
@@ -171,7 +172,8 @@ def run(
     ``less`` given, ``state`` is that of ``start`` and nobody wants more than what the
     last block's ``output`` makes of the end.  Where that is the image as it is, the
     last step leaves out what does not change it; else, where ``less`` is true, all
-    but the last are done, of which a part is enough."""
+    but the last are done, of which a part is enough.  ``zero``: that start is from
+    zero, so that arrays may begin in half precision, where they have no scale yet."""
     nothing = state, 0, False
     kinds = {id(b): b for b in map(block, range(count))}.values()
     if count < 2 or not isinstance(normal, LinearOperator) or live(normal):
@@ -192,7 +194,8 @@ def run(
         held = len(arrays.of(state))
         image = less is not None and next(iter(arrays.sizes)) == "x"
         image = image and _bare(block(count - 1))
-        rough = image and len(steps) == 1 and steps[0].plan.roughly(held, count)
+        rough = image and zero and len(steps) == 1
+        rough = rough and steps[0].plan.roughly(held, count)
         if less and not image:
             last = steps[-1]
             last.count -= 1

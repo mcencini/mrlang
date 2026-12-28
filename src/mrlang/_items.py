@@ -35,6 +35,7 @@ from ._linop import (
     Mix,
     Pad,
     Sampling,
+    _once,
     _product,
     adjoint_pair,
     as_given,
@@ -265,12 +266,15 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
             return Coils(w, fewer(f.ishape)), False
         return _pairs_of(w, fewer(f.ishape)), False
     if type(f) in (Sampling, Diagonal):
-        w = as_given(f)
+        w = _once(as_given(f))  # a mask stays small, alike along the readout
         if f.pairs:
             return None, False
         w, own = taken(w, w.dim() - back)
         half = torch.bfloat16 if w.dtype == torch.bfloat16 else None
-        return type(f)(w, fewer(f.ishape), storage=half), own
+        new = type(f)(w, fewer(f.ishape), storage=half)
+        if own and "_spread" in new.__dict__:
+            new._spread.brief = True  # there is one for each item
+        return new, own
     if type(f) is Mix and not f.runs:
         w, places = f.weights, f.places
         if places is not None:
@@ -330,11 +334,16 @@ def size(b: torch.Tensor, tol: float) -> float:
     return float(torch.linalg.vector_norm(b.detach())) if tol > 0 else 0.0
 
 
-def limit(parts, tol: float, whole: float, b: torch.Tensor) -> float:
-    """The tolerance of the part with the right-hand side ``b``, so that all of them
-    together are as far off as one solve to ``tol``; ``whole`` is ``size`` of all."""
+def limit(parts, first: int, tol: float, whole: float, b: torch.Tensor) -> float:
+    """The tolerance of the part starting at ``first``, so that the committed
+    parts together are as far off as one solve to ``tol``; ``whole`` is ``size`` of all.
+    Python writes the final, widened part over the preceding overlap, so the
+    preceding part commits only its prefix. Its full local norm still bounds
+    the residual of that prefix."""
+    last = parts.count - parts.size
+    committed = min(parts.size, last - first) if first < last else parts.size
     own = size(b, tol)
-    return tol * math.sqrt(parts.size / parts.count) * whole / own if own > 0 else tol
+    return tol * math.sqrt(committed / parts.count) * whole / own if own > 0 else tol
 
 
 class Items:
@@ -456,7 +465,7 @@ class Items:
                 self._replay()
                 b = self._bring(whole, first)
                 start = None if x0 is None else self._bring(x0[i], first)
-                own = limit(self, tol, all_, b)
+                own = limit(self, first, tol, all_, b)
                 x = run(self.at(first), b, self.priors, start, own)
                 into = self.of(out[i], first)
                 into.copy_(x.reshape(into.shape))

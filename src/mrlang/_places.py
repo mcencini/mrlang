@@ -30,7 +30,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _items, _layout, _native, _stream
+from . import _choices, _items, _lattice, _layout, _native, _stream
 from ._apply import _leading
 from ._call import extension
 from ._linop import Gradient, LinearOperator
@@ -171,11 +171,7 @@ def plan(
     flat = _layout._flat(inner) or _layout.several(inner)
     if flat is None and items:
         return _items.plan(normal, priors, b, device, applications, vectors, terms)
-    # On a card a pass more on either side, or for the maps: not timed yet:
-    # MRLANG_PLACES asks for it.
-    around = real is not None or weight is not None
-    around = around or type(flat) is _layout.Several
-    if flat is None or (around and not asked and device.type != "cpu"):
+    if flat is None:
         return None
     # A card's short transforms are of whole volumes.  A40, 12 coils, ten products of
     # conjugate gradients, ms and MiB by places and whole: 32 x 432 x 496 68.0, 262
@@ -190,12 +186,13 @@ def plan(
     card, found = device.type == "cuda", None
     budget = _stream.budget(device) if card else 0
     rank, seen = b.dim(), [_layout._bits(g.axes, b.dim()) for g in terms]
+    solve = card, torch.get_num_threads(), applications, float(vectors), budget
     while flats and found is None:
         k, size = extension().places(
             tuple(f.said(weight is not None) for f in flats),
             tuple(_layout.looks(p, rank) for p in priors),
             tuple(seen),
-            (card, torch.get_num_threads(), applications, float(vectors), budget),
+            solve,
             *(_many(asked), _layout._asked(_layout.ORDERED)),
         )
         if not size:
@@ -206,12 +203,45 @@ def plan(
             found = None
     if found is None:
         return None
+    here = card and asked is None and b.device == device
+    if here and not _faster(normal, flat, solve, size, weight is not None, device):
+        return None
     priors = [_weighed(p, flat.image) for p in found]
     terms = [_turned(g, flat.order, b.shape) for g in terms]
     few = Places(flat, priors, b, device, size, real, weight)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
+
+
+def _faster(normal, flat, solve, size: int, phased: bool, device) -> bool:
+    """Whether a card takes less time, or less memory in about the same, for ``size``
+    places after others than for the whole image as it lies: by the seconds that a
+    product takes either way (runtime/common/arrange.h)."""
+    several = type(flat) is _layout.Several
+    one = flat.terms[0][1] if several else flat
+    if one.kernels is not None or one.maps.device != device:
+        return True  # the maps are made for a few places, or cross once in a solve
+    kept, key = normal._kept, ("places", size, str(device))
+    if key not in kept:
+        inner = _layout.about_image(normal)[0]
+        terms = [t for _, t in inner.terms] if several else [inner]
+        few = flat.around(flat.room(size, "meta"), flat.between)
+        few = [t for _, t in few.terms] if several else [few]
+        whole = [_layout.weighted(t)[0] for t in terms]
+        whole = [_lattice.stand_in(t, device) for t in whole]
+        kept[key] = [
+            sum(_choices.predicted(op, "lines", device) for op in ops)
+            for ops in (whole, few)
+        ]
+    whole, few = kept[key]
+    parts = -(-flat.image[0] // size)
+    return extension().apart_on_card(
+        flat.said(phased),
+        solve,
+        *(whole, parts * few, size, one.maps.numel() * one.maps.element_size()),
+        *(len(flat.terms) if several else 1, _choices.machine(device).memory),
+    )
 
 
 def _turned(g: Gradient, order, shape) -> Gradient:
@@ -362,7 +392,7 @@ class Places(_Solve):
             for i, whole in enumerate(given):
                 self._replay()
                 b = self._bring(whole, at)
-                limit = _items.limit(self, tol, sizes[i], b)
+                limit = _items.limit(self, at, tol, sizes[i], b)
                 start = None if x0 is None else self._bring(x0[i], at)
                 x = run(self.normal, b, self.priors, start, limit)
                 self.of(out[i], at).copy_(x)
