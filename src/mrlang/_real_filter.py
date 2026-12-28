@@ -175,6 +175,7 @@ def of(normal: LinearOperator, R: RealPairs, device) -> LinearOperator | None:
     """``R.H @ normal @ R`` as filters of a real image, or None where it is not that."""
     if R.scale is not None or real_filter_library(device.type) is None:
         return None
+    device = torch.empty(0, device=device).device  # "cuda" with its number
     shape = tuple(normal.ishape)
     if tuple(normal.oshape) != shape or shape[-1] % 2:
         return None

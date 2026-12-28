@@ -71,4 +71,19 @@ images; `rfftn`: PyTorch.
 | 320 x 320 x 240, one filter | 62 / 94 | 129 / 188 | 130 / 283 |
 | two filters and weights | 121 / 94 | 370 / 375 | 272 / 376 |
 
-The results agree to 5e-7. The card's kernels are checked on the host and not timed yet.
+The results agree to 5e-7.
+
+An A40 (b73309ed), ms / MiB; `pairs before`: the kernels for pairs that this one replaces.
+
+| | pairs | pairs before | complex | rfftn |
+| --- | --- | --- | --- | --- |
+| 256 x 256 x 256, one filter | 1.71 / 64 | 2.81 / 256 | 2.12 / 128 | 3.89 / 193 |
+| two filters and weights | 3.26 / 64 | 8.16 / 256 | 7.49 / 256 | 7.14 / 257 |
+| 192 x 256 x 160, one filter | 1.08 / 30 | 1.38 / 120 | 1.07 / 60 | 1.50 / 91 |
+| two filters and weights | 2.03 / 30 | 3.93 / 120 | 3.61 / 120 | 2.84 / 121 |
+| 384 x 384 x 128, one filter | 2.53 / 72 | 4.30 / 288 | 3.61 / 144 | 5.04 / 220 |
+| two filters and weights | 4.86 / 72 | 10.91 / 288 | 10.06 / 288 | 8.82 / 292 |
+| 320 x 320 x 240, one filter | 2.85 / 94 | 5.19 / 376 | 4.17 / 188 | 6.39 / 283 |
+| two filters and weights | 5.31 / 94 | 13.10 / 376 | 12.10 / 376 | 11.32 / 377 |
+
+The results agree to 7e-7.
