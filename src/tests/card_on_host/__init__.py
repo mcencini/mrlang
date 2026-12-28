@@ -226,3 +226,20 @@ def lines(
     link = [compiler, "-shared", "-pthread", *how[-1:], *objects, "-o", built]
     subprocess.run(link, check=True)
     return ctypes.CDLL(str(built))
+
+
+def for_processor(out: pathlib.Path, *names: str) -> ctypes.CDLL:
+    """``runtime/cuda/lines/{name}.cu`` as tools/build_lines.py compiles them for a
+    processor: they call the runtime library's transform and threads."""
+    from mrlang import _runtime
+
+    lines, built = RUNTIME / "cuda" / "lines", out / "lines_cpu.so"
+    how = "-O2 -std=c++17 -fPIC -w -fopenmp-simd -DMRLANG_LINES_LIBRARY".split()
+    objects = []
+    for name in ("support", *names):
+        objects.append(out / f"{name}.o")
+        source = lines / f"{name}.cu"
+        _compile([COMPILER, *how, f"-I{lines}", "-c", "-x", "c++", source], objects[-1])
+    subprocess.run([COMPILER, "-shared", OWN, *objects, "-o", built], check=True)
+    _runtime.runtime("cpu")
+    return ctypes.CDLL(str(built))
