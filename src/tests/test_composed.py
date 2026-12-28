@@ -15,6 +15,7 @@ import torch
 from mrlang import _apply, _composed
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
+from mrlang._lattice import Fold
 from mrlang._linop import (
     FFT,
     Blend,
@@ -117,6 +118,8 @@ def applied(f, x):
         return x.roll(-f.shift if adjoint else f.shift, f.axis)
     if isinstance(f, Sampled):
         return _sampled(f, x, adjoint != f.adjoint)
+    if isinstance(f, Fold):
+        return _folded(f, x, adjoint)
     if isinstance(f, _Scale):
         value = complex(f.value)
         return x * (value.conjugate() if adjoint else value)
@@ -142,6 +145,21 @@ def _by_places(f, x, adjoint):
     x = x.movedim(f.axis, 0)
     y = torch.stack([sum(d * v for d, v in zip(r, x, strict=True)) for r in D])
     return y.movedim(0, f.axis)
+
+
+def _folded(f, x, adjoint):
+    """A fold, a place after the other."""
+    y = torch.zeros(f.ishape if adjoint else f.oshape, dtype=torch.complex128)
+    front = (slice(None),) * f.axis
+    for at in itertools.product(*map(range, f.phases.shape)):
+        onto, phase = tuple(f.onto[at].tolist()), complex(f.phases[at])
+        if onto[0] < 0:
+            continue
+        if adjoint:
+            y[(*front, *at)] = x[(*front, *onto)] * phase.conjugate()
+        else:
+            y[(*front, *onto)] += x[(*front, *at)] * phase
+    return y
 
 
 def _sampled(f, x, adjoint):
@@ -299,6 +317,35 @@ def _picked(lead, grid, lengths, weights, r, g):
     return f, list(batch), [*entries, *rest]
 
 
+def _some_fold(lead, grid, lengths, r, g):
+    """Places of one axis or two neighbours that fall on each other in any order. Each
+    gets as many or, of one a place, some are missing. Or its adjoint."""
+    k = r.randint(1, min(2, len(grid)))
+    at = r.randrange(len(grid) - k + 1)
+    given = grid[at : at + k]
+    turned = r.random() < 0.5
+    if turned:
+        short = given
+        long = [n * r.choice([1, 2, 3]) if n <= max(lengths) else n for n in short]
+    else:
+        long = given
+        short = [n // r.choice([m for m in (1, 2, 3, 5) if n % m == 0]) for n in long]
+    places, falls = math.prod(long), math.prod(short)
+    onto = torch.randperm(places, generator=g) % falls
+    if places == falls and r.random() < 0.5:
+        onto[torch.rand(places, generator=g) < 0.3] = -1
+        if (onto < 0).all():
+            onto[0] = 0
+    if k == 2:
+        rows = torch.where(onto < 0, onto, onto.div(short[1], rounding_mode="floor"))
+        onto = torch.stack([rows, torch.where(onto < 0, onto, onto % short[1])], -1)
+    phases = torch.randn(*long, dtype=torch.complex64, generator=g)
+    whole = (*lead, *grid[:at], *long, *grid[at + k :])
+    f = Fold(onto.reshape(*long, k), phases, tuple(short), whole, len(lead) + at)
+    to = [*grid[:at], *(long if turned else short), *grid[at + k :]]
+    return (f.H if turned else f), to
+
+
 def drawn(seed: int, longest: int):
     """A product of random factors, in the order of application."""
     r, g = random.Random(seed), torch.Generator().manual_seed(seed)
@@ -323,7 +370,7 @@ def drawn(seed: int, longest: int):
         shape = (*lead, *grid)
         kind = r.choice(
             "weigh weigh spread sum mix mix fft fft fft pad crop real view order "
-            "scale roll merged gather gather".split()
+            "scale roll merged gather gather fold fold".split()
         )
         images = math.prod(lead)
         if kind == "weigh":
@@ -382,7 +429,7 @@ def drawn(seed: int, longest: int):
             f = Pad(shape, (*lead, *to), corner=r.random() < 0.4)
             grid = to
         elif kind == "crop":
-            to = [max(2, n - r.choice([0, 0, 2, 4])) for n in grid]
+            to = [max(min(n, 2), n - r.choice([0, 0, 2, 4])) for n in grid]
             f = Pad((*lead, *to), shape, corner=r.random() < 0.4).H
             grid = to
         elif kind == "real":
@@ -415,6 +462,8 @@ def drawn(seed: int, longest: int):
         elif kind == "gather":
             f, lead, grid = _picked(lead, grid, lengths, weights, r, g)
             d = len(grid)
+        elif kind == "fold":
+            f, grid = _some_fold(lead, grid, lengths, r, g)
         elif kind == "scale":
             f = _Scale(r.choice([2.0, 1.5 - 0.5j]), shape)
         else:
@@ -465,6 +514,62 @@ def _checked(seed, lib, monkeypatch, longest=24, factors=None):
     got = made._apply_native(x, before.clone(), add=True)
     assert (got - before - want).abs().max() / most < 3e-5, (seed, op)
     return None
+
+
+def _coils_that_fold(seed, longest):
+    """Coil images whose places fall on each other, with a transform and weights between
+    that and the way back, or one way alone."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    k, m = r.randint(1, 2), r.choice([1, 2, 3, 4, 5, 7, 8, 9, 12])
+    at = r.randint(0, 3 - k)
+    few = [n for n in (1, 2, 3, 4, 6, 8) if n <= longest]
+    short = [r.choice(few) for _ in range(k)]
+    first = r.choice([n for n in range(1, m + 1) if m % n == 0]) if k == 2 else 1
+    long = [short[0] * first] * (k == 2) + [short[-1] * (m // first)]
+    rest = [r.choice([1, 2, 5, longest]) for _ in range(3 - k)]
+    grid, folded = [*rest[:at], *long, *rest[at:]], [*rest[:at], *short, *rest[at:]]
+    onto = torch.randperm(math.prod(long), generator=g) % math.prod(short)
+    if k == 2:
+        onto = torch.stack([onto // short[1], onto % short[1]], -1)
+    phases = torch.randn(*long, dtype=torch.complex64, generator=g)
+    coils = r.choice([1, 2, 5, 9])
+    maps = torch.randn(coils, *grid, dtype=torch.complex64, generator=g)
+    whole = (coils, *grid)
+    fold = Fold(onto.reshape(*long, k), phases, tuple(short), whole, 1 + at)
+    there = [mr.Coils(maps, tuple(grid)), fold]
+    axes = tuple(d for d in (1, 2, 3) if folded[d - 1] in (2, 3, 4, 6, 8))
+    if axes and r.random() < 0.6:
+        turned = r.sample(axes, r.randint(1, len(axes)))
+        there.append(FFT((coils, *folded), tuple(sorted(turned))))
+    back = [f.H for f in reversed(there)]
+    if r.random() < 0.5:
+        w = torch.randn(*folded, dtype=torch.complex64, generator=g)
+        there.append(Multiply(w, (coils, *folded)))
+    way = r.random()
+    return there if way < 0.2 else back if way < 0.4 else there + back
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_coils_that_fold_go_together_at_every_place(some, library, monkeypatch):
+    lib, most, longest = library
+    refused = []
+    for seed in range(some * most // 4, (some + 1) * most // 4):
+        factors = _coils_that_fold(seed, longest)
+        refused.append(_checked(seed, lib, monkeypatch, longest, factors))
+    assert set(refused) <= {None, "a length that the transform does not take"}
+    assert refused.count(None) > len(refused) // 2
+
+
+def test_coils_that_fold_there_and_back_take_no_work_space(library, monkeypatch):
+    """One pass a coil and nothing stored between them, whatever stands in front."""
+    lib, *_ = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    onto, shape = (torch.arange(8) % 4)[:, None], (5, 3, 8, 10)
+    fold = Fold(onto, torch.ones(8, dtype=torch.complex64), (4,), shape, 2)
+    maps = mr.Coils(torch.randn(shape, dtype=torch.complex64), shape[1:])
+    op = _Compose([maps.H, fold.H, fold, maps], simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    assert (made.passes, made.work) == (5, 0)
 
 
 #: Why a product may have no passes.
