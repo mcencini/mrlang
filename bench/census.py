@@ -11,7 +11,8 @@ their transforms.  A cut at the image is none.
 The causes:
 
 - *chosen*: a kernel takes the product, and the cost model ran it in parts, or kept the
-  segments of a field map as chains where they have a form as one operator;
+  segments of a field map as chains where they have a form as one operator, or the
+  passes put together for it took longer than the kernels of its parts;
 - *segments*: the segments of a field map as chains, for want of a form as one;
 - *blocks*: terms or blocks one after the other (``_Block``), each planned by itself;
 - *data*: weights on the samples in a step of their own, a pass more over the data;
@@ -132,6 +133,7 @@ def cuts(op, device) -> list[dict]:
             found += cuts(s.op, device)
     least, most = sorted((math.prod(op.ishape), math.prod(op.oshape)))
     apart = _between_maps([s.op for s in steps])
+    slower = ("slower", device) in _lattice.stand_in(op, device)._kept
     behind, done = {}, 0  # how many factors lie behind a step
     for s in plan.steps:
         inner = s.op.op if name(s.op) == "Composed" else s.op
@@ -141,7 +143,7 @@ def cuts(op, device) -> list[dict]:
         held = math.prod(a.op.oshape)
         if held < most or held <= least:
             continue
-        if plan.note.startswith(CHOSEN):
+        if plan.note.startswith(CHOSEN) or slower:
             why = "chosen"
         elif not coils:
             why = "images"
@@ -185,14 +187,17 @@ class _Said(torch.overrides.TorchFunctionMode):
 @contextlib.contextmanager
 def an_a40():
     """``traffic.an_a40``, with whatever is made there.  Passes are planned by the unit
-    that a card has, compiled for this machine."""
+    that a card has, compiled for this machine; maps kept as k-space kernels are made in
+    this machine's memory, where the passes would not look for them."""
     launch, _sampled._launch = _sampled._launch, lambda *_, **__: None
     library, _composed._library = _composed._library, lambda _device: _passes()
+    there, _composed._there = _composed._there, lambda w, _: isinstance(w, torch.Tensor)
     try:
         with traffic.an_a40() as device, _Said():
             yield device
     finally:
         _sampled._launch, _composed._library = launch, library
+        _composed._there = there
 
 
 @functools.cache

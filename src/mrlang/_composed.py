@@ -429,7 +429,8 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     one by one, 4 threads) took 80 ms for 319, field map segments up to 1.3 times as
     long as their kernels a coil at a time.  Small operators are timed once, the others
     go by the memory: the passes never have the images of the coils.  On a card the
-    kernels stay where nothing was timed, all are there and the memory is enough."""
+    kernels stay where nothing was timed, all are there and the memory is enough.  A part
+    without one is a pass already, and joined with what lies beside it."""
     from . import _apply, _choices, _stream
     from ._linop import _Compose
 
@@ -448,8 +449,10 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     parts.__dict__["_no_passes"] = True
     parts._kept.update({("gridded", device): None, ("short", device): None})
     try:
-        _apply._plan(parts, device)
+        plan = _apply._plan(parts, device)
     except _apply.MissingKernel:  # one of them has none
+        return True
+    if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
         return True
 
     def runs():
@@ -483,6 +486,8 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
         if _apart(op, device) and isinstance(found := composed(op, device), Composed):
             if _faster(op, found, device):
                 op._kept[key] = found
+            else:
+                op._kept["slower", device] = True
     return op._kept[key]
 
 
