@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 
+import card_on_host
 import mrlang as mr
 import pytest
 import torch
@@ -78,6 +79,57 @@ def test_more_coils_than_registers(name, passes, tmp_path):
         pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
     x = torch.randn(shape, dtype=torch.complex64)
     _against_the_plain_way(A.N, made, x, None, ends=True)
+
+
+@pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
+@pytest.mark.parametrize(
+    "name, coils, held",
+    [
+        ("one axis", 20, True),  # nothing transformed: a thread has every coil
+        ("shifted", 20, True),
+        ("shifted by part of a place", 20, True),  # and so has the one pass
+        ("partial, partitions", 1, True),  # three passes, the room holds every coil
+        ("partial, partitions", 10, False),
+        ("many places", 12, True),
+        ("many places", 20, False),
+    ],
+)
+def test_the_answer_lies_where_the_image_did(name, coils, held, tmp_path):
+    """Where the room of the three passes does not hold every coil (``held``), all coils
+    go through some of the short lines, which leaves the image to the others.  On a card
+    with more processors than so few lines keep at work the coils go in groups instead,
+    each of which reads the image, and the kernel says so."""
+    shape, mask = CASES[name]
+    torch.manual_seed(1)
+    maps = torch.randn(coils, *shape, dtype=torch.complex64)
+    x = torch.randn(shape, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=mask)
+    short = _lattice.stand_in(A.N, torch.device("cpu"))
+    unit, weights = card_on_host.emitted(short, tmp_path)
+    lib, given, want = card_on_host.lines(tmp_path, unit), _arguments(weights), A.N(x)
+
+    def run(x, y):
+        return lib.k(*_memref(x), *given, *_memref(y))
+
+    def right(y):
+        return (y - want).norm() < 1e-6 * want.norm()
+
+    for processors in (0, 1000):  # a library keeps the number once it is not 0
+        lib.card_is(processors)
+        y = torch.full_like(x, 7)
+        lib.mrlang_lines_tune(9, 1)
+        can = run(x, y)
+        lib.mrlang_lines_tune(9, 0)
+        assert (y == 7).all()  # asked, it does nothing
+        assert can == 16 | 2 | int(held or not processors)
+        assert run(x, y) == 0 and right(y)
+        if can & 1:
+            y = x.clone()
+            assert run(y, y) == 0 and right(y)
+        y = x.clone()
+        lib.mrlang_lines_tune(6, 1)
+        assert run(x, y) == 0 and right(y - x)
+        lib.mrlang_lines_tune(6, 0)
 
 
 def _arguments(weights) -> list:

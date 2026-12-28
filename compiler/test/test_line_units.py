@@ -62,6 +62,7 @@ def sized(f, tries=TRIES):
 
 
 ABLE, IN_PLACE, ADDS = 16, 1, 2  # what a kernel says it can (lines.cuh)
+OFF_CARD = "#ifndef __CUDACC__\n\tif (queried())"
 KEEP, ASK = 6, 9  # mrlang_lines_tune
 
 
@@ -81,10 +82,10 @@ def told(lib, what, *call):
         lib.mrlang_lines_tune(what, 0)
 
 
-def answers(lib, name, given, onto, way="card"):
+def answers(lib, name, given, onto, strict=True):
     """The kernel's answers, by how it was called: into an array of its own, and, where
-    it says that it can, added to what is there, and where the input lies.  mrlang asks
-    only a processor's kernels: these have to keep their word."""
+    it says that it can, added to what is there, and where the input lies.  With
+    ``strict`` it has to keep its word."""
     y = np.full(onto, np.nan, np.complex64)
     if run(lib, name, given, y):
         return {}
@@ -96,12 +97,12 @@ def answers(lib, name, given, onto, way="card"):
         before = np.abs(y).max() * rng.normal(size=onto).astype(np.complex64)
         y = before.copy()
         code = told(lib, KEEP, name, given, y)
-        if not code or way == "processor":
+        if not code or strict:
             out["added"] = np.full_like(y, np.nan) if code else y - before
     if can & IN_PLACE and given[0].shape == onto:
         y = given[0].copy()
         code = run(lib, name, [y, *given[1:]], y)
-        if not code or way == "processor":
+        if not code or strict:
             out["in place"] = np.full_like(y, np.nan) if code else y
     return out
 
@@ -163,9 +164,11 @@ def compare(units, out, tries=TRIES, way="card"):
     lib = WAYS[way]([u for u, _, _ in known], out)
     for u, f, some in known:
         took = 0
+        # What a card's compiler does not read is not said on a card.
+        strict = way == "processor" or OFF_CARD not in u.read_text()
         for given, onto, rows in some:
             before = [np.copy(a) for a in given]
-            got = answers(lib, u.stem, given, onto, way)
+            got = answers(lib, u.stem, given, onto, strict)
             same = all(np.array_equal(a, b) for a, b in zip(given, before, strict=True))
             took += bool(got)
             errors = (
