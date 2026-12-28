@@ -228,7 +228,9 @@ struct AnyLine {
 		return in.w(in.p[in.at(a, b, c) + item * in.image], item, a, b, c);
 	}
 
-	MRLANG_DEVICE void put(cplx v, unsigned a, unsigned b, unsigned c) const
+	/* `weigh(list, value, item, place)`: how the weights are put on. */
+	template <class Weigh>
+	MRLANG_DEVICE void given(cplx v, unsigned a, unsigned b, unsigned c, const Weigh& weigh) const
 	{
 		unsigned& j = (0 == AX) ? a : (1 == AX) ? b : c;
 
@@ -237,10 +239,13 @@ struct AnyLine {
 		if (j >= out.n)
 			return;
 
-		v = cmul(out.w(v, item, a, b, c), scale);
+		v = cmul(weigh(out.w, v, item, a, b, c), scale);
 		cplx* const to = out.p + out.at(a, b, c) + item * out.image;
 		*to = out.adds ? cadd(*to, v) : v;
 	}
+
+	static MRLANG_DEVICE cplx any(const List& w, cplx v, unsigned item, unsigned a, unsigned b, unsigned c) { return w(v, item, a, b, c); }
+	MRLANG_DEVICE void put(cplx v, unsigned a, unsigned b, unsigned c) const { given(v, a, b, c, any); }
 
 	/* A pass has one image, so the steps to the next of a group are those to the next item:
 	 * where it lies is found from its number, and takes no register for every pointer. */
@@ -266,6 +271,68 @@ struct AnyLine {
 	void store_many(size_t g, size_t n, const cplx* v) const;
 #endif
 };
+
+template <int AX>
+struct asks<AnyLine<AX>> : std::true_type {};
+
+/* `AnyLine` with one weight on this side at most, stored as K says.  With the kind asked at every
+ * value a choice lies between any two reads, and a card waits for one before it asks for
+ * the next: the way in of a volume of 256^3 took 5.90 ms for 3.56 (A40), the same
+ * number of blocks, threads and bytes. */
+template <int AX, unsigned K>
+struct KnownLine {
+
+	const AnyLine<AX>& f;
+
+	static MRLANG_DEVICE cplx once(const List& w, cplx v, unsigned item, unsigned a, unsigned b, unsigned c)
+	{
+		if constexpr (compose::AS_IT_IS == K)
+			return v;
+		else
+			return weighed(v, w.f0.w + (ptrdiff_t)item * w.f0.step, w.f0.at(a, b, c), K);
+	}
+	/* Beyond what is there the first place is read and dropped: all threads read the same
+	 * one, and no choice is left. */
+	MRLANG_DEVICE cplx load(size_t, unsigned line, unsigned row, unsigned col) const
+	{
+		unsigned a = (1 == AX) ? row : line, b = (1 == AX) ? line : row, c = col;
+		unsigned& j = (0 == AX) ? a : (1 == AX) ? b : c;
+		const bool there = j - f.in.from < f.in.n;
+
+		j = there ? j - f.in.from : 0;
+
+		const cplx v = once(f.in.w, f.in.p[f.in.at(a, b, c) + f.item * f.in.image], f.item, a, b, c);
+
+		return { there ? v.x : 0.f, there ? v.y : 0.f };
+	}
+	MRLANG_DEVICE void store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const
+	{
+		f.given(v, (1 == AX) ? row : line, (1 == AX) ? line : row, col, once);
+	}
+};
+
+/* `run` with the operation that knows; false where there are more weights. */
+template <class Make, class Run>
+MRLANG_DEVICE bool by_weight(const List& w, const Make& make, const Run& run)
+{
+	switch ((0 == w.n) ? (unsigned)compose::AS_IT_IS : (1 == w.n) ? w.f0.kind : ~0u) {
+	case compose::COMPLEX: run(make(std::integral_constant<unsigned, compose::COMPLEX>{})); return true;
+	case compose::COMPLEX + 1: run(make(std::integral_constant<unsigned, compose::COMPLEX + 1>{})); return true;
+	case compose::REALS: run(make(std::integral_constant<unsigned, compose::REALS>{})); return true;
+	case compose::BF16: run(make(std::integral_constant<unsigned, compose::BF16>{})); return true;
+	case compose::PAIRS: run(make(std::integral_constant<unsigned, compose::PAIRS>{})); return true;
+	case compose::PAIRS + 1: run(make(std::integral_constant<unsigned, compose::PAIRS + 1>{})); return true;
+	case compose::AS_IT_IS: run(make(std::integral_constant<unsigned, compose::AS_IT_IS>{})); return true;
+	default: return false;
+	}
+}
+
+template <bool LOADS, int AX, class Run>
+MRLANG_DEVICE void settled(const AnyLine<AX>& op, const Run& run)
+{
+	if (!by_weight(LOADS ? op.in.w : op.out.w, [&](auto known) { return KnownLine<AX, decltype(known)::value>{ op }; }, run))
+		run(op);
+}
 
 /* The matrices of a place are found by a step along each axis or, kept only where they are
  * not zero, in a table: of every place, or of the run that is kept of a line (`Mix`). */
@@ -649,14 +716,22 @@ struct Frequency {
 	MRLANG_DEVICE Frequency operator+(unsigned k) const { return { a, b, f + k }; }
 };
 
+/* The same where a line goes along the outermost axis. */
+struct Plane {
+
+	Frequency k;
+
+	MRLANG_DEVICE Frequency operator+(unsigned a) const { return { a, k.b, k.f }; }
+};
+
 /* `Across` for one image and no matrix, the most frequent innermost pass.  A kernel has the
  * registers of its hungriest way through, so the matrices would cost these passes half of
  * the threads that run at once.
  *
- * The lists are one after the other, so the first is full before the next begins (`packed`). */
+ * `compose::plan` puts no more than MRLANG_LISTED weights between a transform and its adjoint. */
 struct Weighing {
 
-	List before, middle, behind;
+	List w;
 	Divisor d1;
 	cplx scale;
 	unsigned item;
@@ -665,12 +740,7 @@ struct Weighing {
 	MRLANG_DEVICE Frequency start(size_t line) const { return { (unsigned)(line >> 32), (unsigned)line, 0 }; }
 	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const
 	{
-		v = before(v, item, k.a, k.b, k.f);
-
-		if (MRLANG_LISTED == before.n)
-			v = behind(middle(v, item, k.a, k.b, k.f), item, k.a, k.b, k.f);
-
-		return cmul(v, scale);
+		return cmul(w(v, item, k.a, k.b, k.f), scale);
 	}
 
 	/* Plane and line of a row, in one number. */
@@ -682,14 +752,38 @@ struct Weighing {
 		return (a << 32) | b;
 	}
 
-	void beside(const Weighing& b)
-	{
-		before.beside(b.before);
-		middle.beside(b.middle);
-		behind.beside(b.behind);
-	}
+	void beside(const Weighing& b) { w.beside(b.w); }
 	MRLANG_DEVICE void go(const Weighing&, size_t i) { item = (unsigned)i; }
 };
+
+/* `Weighing` with one weight at most, stored as K says. */
+template <unsigned K>
+struct KnownWeighing {
+
+	const Weighing& f;
+
+	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const { return cmul(KnownLine<2, K>::once(f.w, v, f.item, k.a, k.b, k.f), f.scale); }
+};
+
+/* The lines of a tile there and back with one weight between, in the last butterflies: eight or
+ * sixteen weights are asked for at once and the values stay in the registers.  In a loop of its own
+ * the card waits for each weight, and the turn of 256^3 took 3.76 ms for 2.97 (A40).  False
+ * where there are more weights or a matrix: the code for every way to store them, once for each of
+ * sixteen frequencies, was 500 KiB for one kernel and 1.94 ms for 8 coils of 128^3, and
+ * 0.35 with the loop. */
+template <class Op, class L, class Start>
+MRLANG_DEVICE bool known_round(cplx*, Row, unsigned, L, Roots, unsigned, unsigned, unsigned, unsigned, unsigned, const Start&, const Op&)
+{
+	return false;
+}
+
+template <class L, class Start>
+MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
+		unsigned tid, unsigned nthreads, const Start& start, const Weighing& op)
+{
+	return by_weight(op.w, [&](auto known) { return KnownWeighing<decltype(known)::value>{ op }; },
+		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
+}
 
 /* `Across` for R images in the innermost pass, or any number (0).
  *
@@ -1014,22 +1108,21 @@ MRLANG_DEVICE void any_inner_block(cplx* B, size_t rows, size_t nx, L l, unsigne
 
 	const auto start = [&](unsigned c) { return op.start(lines[c * apart]); };
 
-	/* The weights in a loop of their own and not within the butterflies, where the code
-	 * for every way to store them was repeated for sixteen frequencies: 500 KiB for one
-	 * kernel and 1.94 ms for 8 coils of 128^3, now 105 KiB and 0.35 ms (A40), as long as
-	 * a kernel that was compiled for its weights. */
-	forward(tile, Q, T, l, turns, filled, tid, nthreads);
+	if (!known_round(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op)) {
 
-	for (Walk w(P, tid, nthreads); w.row < live; w.next()) {
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
 
-		const unsigned f = visited(w.col, P);
-		cplx* const at = tile + (size_t)spot_of(l, f, centred) * Q + w.row;
+		for (Walk w(P, tid, nthreads); w.row < live; w.next()) {
 
-		*at = op.mid(start(w.row) + f, *at);
+			const unsigned f = visited(w.col, P);
+			cplx* const at = tile + (size_t)spot_of(l, f, centred) * Q + w.row;
+
+			*at = op.mid(start(w.row) + f, *at);
+		}
+
+		MRLANG_SYNC();
+		inverse(tile, Q, T, l, turns, filled, tid, nthreads);
 	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, T, l, turns, filled, tid, nthreads);
 
 	for (Walk w(filled, tid, nthreads); w.row < live; w.next())
 		B[(first + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
@@ -1097,6 +1190,25 @@ struct AnySide {
 	MRLANG_DEVICE void go(const AnySide& b, size_t i) { line.go(b.line, i); }
 };
 
+template <>
+struct asks<AnySide> : std::true_type {};
+
+template <unsigned K>
+struct KnownSide {
+
+	KnownLine<2, K> line;
+
+	MRLANG_DEVICE cplx load(size_t g, unsigned plane, unsigned row, unsigned x) const { return cmul(line.load(g, plane, row, x), line.f.scale); }
+	MRLANG_DEVICE void store(size_t g, cplx v, unsigned plane, unsigned row, unsigned x) const { line.store(g, v, plane, row, x); }
+};
+
+template <bool LOADS, class Run>
+MRLANG_DEVICE void settled(const AnySide& op, const Run& run)
+{
+	if (!by_weight(LOADS ? op.line.in.w : op.line.out.w, [&](auto known) { return KnownSide<decltype(known)::value>{ { op.line } }; }, run))
+		run(op);
+}
+
 template <unsigned W, bool FORWARD>
 __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* table, const cplx* along, Many<AnySide> ops)
 {
@@ -1114,8 +1226,7 @@ __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* tabl
 	}
 }
 
-/* The trip between them (compose::Pass::TURN): `cube_turn` of cube.cuh for T places of a row and S rows, with
- * the weights in a loop of their own as in `any_inner_block`. */
+/* The trip between them (compose::Pass::TURN): `cube_turn` of cube.cuh for T places of a row and S rows. */
 template <unsigned S, unsigned T>
 MRLANG_DEVICE void any_turn(const Cube& m, const cplx* table, const Weighing& op, cplx* grid, cplx* smem,
 		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
@@ -1149,22 +1260,27 @@ MRLANG_DEVICE void any_turn(const Cube& m, const cplx* table, const Weighing& op
 	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, all, l, turns, P, tid, nthreads);
 
-	for (Walk w(all, tid, nthreads); w.row < P; w.next()) {
+	/* Past the end of a row: values nobody stores. */
+	const auto start = [&](unsigned c) {
 
-		const unsigned c = w.col % T;
+		return Plane{ { 0, period(m.P[1], part + m.W * (c / T), m.centred), period(nx, x0 + ((c % T < live) ? c % T : live - 1), m.centred) } };
+	};
 
-		if (c >= live)
-			continue;
+	if (!known_round(tile, Q, all, l, turns, P, m.centred, all, tid, nthreads, start, op)) {
 
-		cplx* const v = tile + (size_t)spot_of(l, w.row, m.centred) * Q + w.col;
+		forward(tile, Q, all, l, turns, P, tid, nthreads);
 
-		*v = op.mid(Frequency{ w.row, period(m.P[1], part + m.W * (w.col / T), m.centred), period(nx, x0 + c, m.centred) }, *v);
+		for (Walk w(all, tid, nthreads); w.row < P; w.next()) {
+
+			cplx* const v = tile + (size_t)spot_of(l, w.row, m.centred) * Q + w.col;
+
+			*v = op.mid(start(w.col) + w.row, *v);
+		}
+
+		MRLANG_SYNC();
+		inverse(tile, Q, all, l, turns, P, tid, nthreads);
 	}
-
-	MRLANG_SYNC();
-	inverse(tile, Q, all, l, turns, P, tid, nthreads);
 
 	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
 

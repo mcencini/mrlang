@@ -611,12 +611,12 @@ static bool list(const std::vector<compose::Weight>& w, List* l)
 }
 
 #ifndef MRLANG_LINES_LIBRARY
-/* All weights of a pass without a matrix, the first list full before the next begins. */
-static Weighing weighing(const Across& op)
+/* All weights of a pass without a matrix.  False where there are more than fit, which `limits` in
+ * compose.h leaves to a pass of their own. */
+static bool weighing(const Across& op, Weighing* to)
 {
-	Weighing to = { {}, {}, {}, op.d1, op.scale, 0 };
-	List* const lists[] = { &to.before, &to.middle, &to.behind };
-	unsigned many = 0;
+	*to = Weighing{ {}, op.d1, op.scale, 0 };
+	Listed* const places[] = { &to->w.f0, &to->w.f1, &to->w.f2, &to->w.f3 };
 
 	for (const List* from : { &op.before, &op.middle, &op.behind }) {
 
@@ -627,16 +627,14 @@ static Weighing weighing(const Across& op)
 			if (compose::AS_IT_IS == all[k]->kind)
 				continue;
 
-			List& l = *lists[many / MRLANG_LISTED];
-			Listed* const places[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
+			if (MRLANG_LISTED == to->w.n)
+				return false;
 
-			*places[many % MRLANG_LISTED] = *all[k];
-			l.n = many % MRLANG_LISTED + 1;
-			many++;
+			*places[to->w.n++] = *all[k];
 		}
 	}
 
-	return to;
+	return true;
 }
 #endif
 
@@ -832,11 +830,12 @@ struct Any {
 			}
 
 			Across op{}, then{};
+			Weighing weights, others;
 
-			if (!across(p, side, &op) || !across(next, other, &then))
+			if (!across(p, side, &op) || !across(next, other, &then) || !weighing(op, &weights) || !weighing(then, &others))
 				return false;
 
-			const auto ops = many(weighing(op), weighing(then), beside);
+			const auto ops = many(weights, others, beside);
 
 			return cube_beside(m.S, [&](auto known) {
 
@@ -927,8 +926,12 @@ struct Any {
 				return by_length(l, [&](auto l) { return launch_any_inner(side[0].p, step, rows, (size_t)p.in[2], l, outer, ops, s); });
 			};
 
-			if ((1 == p.count) && (0 == op.matrices))
-				return inner(many(weighing(op), weighing(then), beside));
+			if ((1 == p.count) && (0 == op.matrices)) {
+
+				Weighing weights, others;
+
+				return weighing(op, &weights) && weighing(then, &others) && inner(many(weights, others, beside));
+			}
 
 			if (1 == p.count)
 				return inner(many(Crossing{ op }, Crossing{ then }, beside));

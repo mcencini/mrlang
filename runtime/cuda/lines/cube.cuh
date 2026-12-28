@@ -116,14 +116,17 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 		});
 
 		if (!done)
-			ahead(W, P, tid, nthreads,
-				[&](unsigned row, unsigned x) {
+			settled<true>(op, [&](const auto& op) {
 
-					const unsigned y = part + m.S * row;
+				ahead<ahead_of<decltype(op)>>(W, P, tid, nthreads,
+					[&](unsigned row, unsigned x) {
 
-					return load_at(op, (first + y) * P + x, plane, y, x, 0);
-				},
-				[&](unsigned row, unsigned x, cplx v) { tile[(size_t)x * Q + row] = v; });
+						const unsigned y = part + m.S * row;
+
+						return load_at(op, (first + y) * P + x, plane, y, x, 0);
+					},
+					[&](unsigned row, unsigned x, cplx v) { tile[(size_t)x * Q + row] = v; });
+			});
 
 		MRLANG_SYNC();
 		beside();
@@ -157,12 +160,16 @@ MRLANG_DEVICE void cube_side(const Cube& m, const cplx* table, const cplx* along
 				sum += op.store((first + y) * P + x, tile[(size_t)x * Q + row], plane, y, x, map);
 		});
 
-		for (Walk w(P, tid, nthreads); !done && (w.row < W); w.next()) {
+		if (!done)
+			settled<false>(op, [&](const auto& op) {
 
-			const unsigned y = part + m.S * w.row;
+				for (Walk w(P, tid, nthreads); w.row < W; w.next()) {
 
-			sum += store_at(op, (first + y) * P + w.col, tile[(size_t)w.col * Q + w.row], plane, y, w.col, 0);
-		}
+					const unsigned y = part + m.S * w.row;
+
+					sum += store_at(op, (first + y) * P + w.col, tile[(size_t)w.col * Q + w.row], plane, y, w.col, 0);
+				}
+			});
 
 		total_at(op, sum, smem, (size_t)plane * m.S + part, tid, nthreads, 0);
 	}
