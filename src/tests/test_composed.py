@@ -727,6 +727,25 @@ def test_a_matrix_a_place_needs_no_kernel_of_its_own(library, monkeypatch):
     assert whole.passes == 1 + 2 * 5  # the matrix once, two for an image
 
 
+def test_what_a_kernel_never_holds_is_not_counted():
+    """The kernels of the parts are weighed with what lies between them: the images on
+    both sides of the voxels' matrices, not those of all coils inside one kernel."""
+    cpu, n, coils, many = torch.device("cpu"), (8, 12, 10), 3, 4
+    g = torch.Generator().manual_seed(5)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    lead = (coils, many, *n)
+    A = [
+        Blend(cplx(5, many, 2), (2, *n), field=torch.rand(n, generator=g)),
+        mr.Coils(cplx(coils, 1, *n), (many, *n)),
+        FFT(lead, (2, 3, 4)),
+    ]
+    W = mr.Diagonal(torch.rand(n, generator=g), lead)
+    op = _Compose([*[f.H for f in A], W, *reversed(A)], simple=True)
+    op.__dict__["_no_passes"] = True
+    held = _composed._between(_apply._plan(op, cpu), cpu)
+    assert held == 2 * 8 * many * math.prod(n)
+
+
 def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
     """What a card would refuse for want of a kernel."""
     monkeypatch.setattr(_composed, "_library", lambda _: _composed._entries(library[0]))

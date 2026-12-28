@@ -455,6 +455,21 @@ def _apart(op: LinearOperator, device: torch.device) -> bool:
     return False
 
 
+def _between(plan, device: torch.device) -> int:
+    """The most bytes that lie between the kernels of ``plan`` at a time, the operator's
+    ends not counted.  One that takes several factors at once has none of the images
+    between those: ``C.H F.H M F C`` as a kernel holds a coil at a time."""
+    from . import _apply
+
+    steps = [s for s in plan.steps if not _apply._view(s.op)]
+    after = [8 * math.prod(s.op.oshape) for s in steps[:-1]]
+    most = 0
+    for s, ends in zip(steps, pairwise([0, *after, 0]), strict=True):
+        inside = _apply._plan(s.op, device) if _apply._is_part(s) else None
+        most = max(most, sum(ends) + (_between(inside, device) if inside else 0))
+    return most
+
+
 def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     """Whether ``passes`` run rather than the kernels of parts of ``op``.  No formula
     tells the two apart: slices excited together (2 x 128^3, 8 coils, samples picked
@@ -473,10 +488,6 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     else:
         rate = _choices.processor().moving[-1][1]
     held = {"passes": 8 * passes.work}
-    held["parts"] = 8 * max(out for _, out in ends)
-    if held["parts"] > _stream.available(device) // 4:
-        return True
-
     parts = _Compose(op._factors(), simple=True)
     parts.__dict__["_no_passes"] = True
     parts._kept.update({("gridded", device): None, ("short", device): None})
@@ -485,6 +496,9 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     except _apply.MissingKernel:  # one of them has none
         return True
     if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
+        return True
+    held["parts"] = _between(plan, device)
+    if held["parts"] > _stream.available(device) // 4:
         return True
 
     def runs():
