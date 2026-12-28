@@ -635,6 +635,19 @@ def voxel_basis_library(kind: str) -> ctypes.CDLL | None:
     return _module("voxel_basis", kind, [ctypes.c_void_p, *here])
 
 
+def similar_library(kind: str) -> ctypes.CDLL | None:
+    """Low rank among similar patches (runtime/similar.h)."""
+    here = [] if kind == "cuda" else [ctypes.c_int32]
+    lib = _module("similar", kind, [ctypes.c_void_p] * (2 + (kind == "cuda")) + here)
+    if lib is not None:
+        room = getattr(lib, f"mrlang_{kind}_similar_room")
+        room.argtypes, room.restype = [ctypes.c_void_p, *here], ctypes.c_int64
+        if kind == "cpu":
+            why = lib.mrlang_cpu_similar_refused
+            why.argtypes, why.restype = [ctypes.c_void_p], ctypes.c_char_p
+    return lib
+
+
 def perk_library(kind: str) -> ctypes.CDLL | None:
     """Parameters by regression with kernels (runtime/perk.h)."""
     here = [ctypes.c_int32] if kind == "cpu" else []
