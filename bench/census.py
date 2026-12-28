@@ -16,7 +16,8 @@ The causes:
 - *blocks*: terms or blocks one after the other (``_Block``), each planned by itself;
 - *data*: weights on the samples in a step of their own, a pass more over the data;
 - *images*: outside the coil maps, at the weighted images of a field map's segments: as
-  many images as segments are held there, but none of a coil;
+  many images as segments are held there, but none of a coil; or at the input or output
+  itself, moved or weighed in a step of its own (each slice of a set by its own shift);
 - *native*: one side is a transform that is no compiled kernel (the NUFFT);
 - *missing*: no kernel takes the product across the cut.
 
@@ -62,6 +63,26 @@ def _pointwise(op) -> bool:
     return {name(f) for f in op._factors()} <= held
 
 
+def _only_moves(op) -> bool:
+    """Whether ``op`` only moves or weighs what it is given, whole or in blocks."""
+    if name(op) in {"_Block", "_Block.H"}:
+        block = op.op if name(op).endswith(".H") else op
+        return all(_only_moves(t) for _, t in block.terms)
+    held = {"Roll", "Roll.H", "Permute", "Reshape", "_Block", "_Block.H"}
+    held |= {"Diagonal", "Diagonal.H", "_Scale", "_Scale.H"}
+    factors = op._factors()
+    return {name(f) for f in factors} <= held and all(
+        _only_moves(f) for f in factors if name(f).startswith("_Block")
+    )
+
+
+def _all_move(steps, last, ahead: bool) -> bool:
+    """Whether the steps up to ``last`` from the input (``ahead``) or output do that."""
+    order = steps if ahead else steps[::-1]
+    near = order[: next(i for i, s in enumerate(order) if s is last) + 1]
+    return all(_only_moves(s.op) for s in near)
+
+
 def _between_maps(ops) -> list[bool]:
     """Behind which of the steps ``ops`` the coils stand apart: all of them where there
     are no maps, as the data may hold coils of its own."""
@@ -92,7 +113,11 @@ def cuts(op, device) -> list[dict]:
             why = "chosen"
         elif not coils:
             why = "images"
-        elif {"_Block", "_Block.H"} & {name(a.op), name(b.op)}:
+        elif (held == math.prod(op.ishape) and _all_move(steps, a, True)) or (
+            held == math.prod(op.oshape) and _all_move(steps, b, False)
+        ):
+            why = "images"
+        elif {"_Block", "_Block.H", "_MovedBlock"} & {name(a.op), name(b.op)}:
             why = "blocks"
         elif most == held and (_pointwise(a.op) or _pointwise(b.op)):
             why = "data"
