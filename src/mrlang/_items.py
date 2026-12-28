@@ -516,9 +516,14 @@ class Items:
     def solve(self, run: Callable, x0=None, tol: float = 0.0, stack=None):
         """The image, from ``run(normal, b, priors, x0, tol)`` of every part."""
         given = self.b[None] if stack is None else stack
-        if x0 is not None and stack is None:
+        apart = self.count % self.size == 0  # no item is solved for twice
+        if ours := isinstance(x0, list):  # nobody else holds it
+            x0 = x0.pop().reshape(given.shape)
+        elif x0 is not None and stack is None:
             x0 = x0[None]
-        out = torch.empty_like(given, memory_format=torch.contiguous_format)
+        out = x0
+        if not (ours and apart):
+            out = torch.empty_like(given, memory_format=torch.contiguous_format)
         for i, whole in enumerate(given):
             all_ = size(whole, tol)
             for first in self.starts():
