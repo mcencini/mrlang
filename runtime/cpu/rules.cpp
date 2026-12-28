@@ -11,7 +11,7 @@ using namespace mrlang::rules;
  *
  * `in`: the number of factors, then eight values for each in the order of
  * application: kind, adjoint, flags (1 corner, 2 centred, 4 inverse,
- * 8 packed), the number of axes (at most four), the axes.
+ * 8 packed, 16 wraps), the number of axes (at most four), the axes.
  * `out`: the state (1 forward, 2 adjoint, 3 a transform and its adjoint
  * around a middle), the number of stages, then for each factor its part
  * (rules.h, `Part`) and its stage.
@@ -32,6 +32,7 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_rules(const
 		all[i].centred = 0 != (f[2] & 2);
 		all[i].inverse = 0 != (f[2] & 4);
 		all[i].packed = 0 != (f[2] & 8);
+		all[i].wraps = 0 != (f[2] & 16);
 
 		if ((f[3] < 0) || (f[3] > 4))
 			return 0;

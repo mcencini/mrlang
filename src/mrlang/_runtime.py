@@ -625,9 +625,30 @@ def repeats_library(kind: str) -> ctypes.CDLL | None:
     return _module("repeats", kind, [ctypes.c_void_p])
 
 
+def dictionary_library(kind: str) -> ctypes.CDLL | None:
+    """Matching with a dictionary (runtime/dictionary.h)."""
+    lib = _module("dictionary", kind, [ctypes.c_void_p, ctypes.c_int32])
+    if lib is not None and kind == "cpu":
+        made = lib.mrlang_cpu_dictionary_atoms
+        made.argtypes, made.restype = [ctypes.c_void_p, ctypes.c_int32], ctypes.c_int64
+    return lib
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
+
+
+def real_filter_library(kind: str) -> ctypes.CDLL | None:
+    """Filters of real images in k-space (runtime/real_filter.h).  Last comes the
+    runtime's transform, or a card's tables."""
+    lib = _module("real_filter", kind, [ctypes.c_void_p] * 4)
+    if lib is not None:
+        why = getattr(lib, f"mrlang_{kind}_real_filter_error")
+        why.argtypes, why.restype = [], ctypes.c_char_p
+        if kind == "cuda":
+            lib.mrlang_cuda_real_filter_takes.argtypes = [ctypes.c_void_p]
+    return lib
 
 
 def rules_library() -> ctypes.CDLL | None:
