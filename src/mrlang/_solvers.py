@@ -752,8 +752,7 @@ def fista(
 def _run_fista(
     normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None, restart=0
 ):
-    trips = tol == 0 and monitor is None
-    laid = _layout.plan(normal, [prior], b, None, len(steps), trips)
+    laid = _layout.plan(normal, [prior], b, None, len(steps))
     if laid is not None:
 
         def turned(N, priors, b, x0, watch=None):
@@ -1385,7 +1384,7 @@ def _in_steps(normal, b, x0, priors, iters: int, monitor, how: dict) -> torch.Te
     if monitor is None:
         turns = iters * how["cg_iters"]
         given = how["precond"] is not None  # made for the axes as they are
-        laid = None if given else _layout.plan(normal, priors, b, None, turns, True)
+        laid = None if given else _layout.plan(normal, priors, b, None, turns)
         if laid is not None:
 
             def turned(N, priors, b, x0):

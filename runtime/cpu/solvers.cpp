@@ -212,9 +212,13 @@ struct Cpu : Passes<Cpu> {
   // --- a product one place at a time ------------------------------------------------------
 
   /// Places whose weights are gathered at once: a cache line of each row where
-  /// the places are what lies side by side in memory.
+  /// the places are what lies side by side in memory, else one.
   static int64_t together_of(const Step &s) {
-    return s.gather ? std::max<int64_t>(1, 64 / s.gather->bytes) : 1;
+    if (!s.gather)
+      return 1;
+    const Gather &g = *s.gather;
+    const int64_t apart = s.args[g.at + 3 + g.dims + 1] * g.unit;
+    return std::max<int64_t>(1, 64 / std::max(apart, g.bytes));
   }
 
   /// Copies n[0] x n[1] x ... entries, by steps in bytes; the last loop is the
@@ -224,12 +228,62 @@ struct Cpu : Passes<Cpu> {
                      const int64_t *into) {
     if (rank == 1) {
       const int64_t a = step[0], b = into[0];
+      if (a == sizeof(T) && b == a) {
+        std::memcpy(to, from, n[0] * a);
+        return;
+      }
       for (int64_t i = 0; i < n[0]; ++i)
         std::memcpy(to + i * b, from + i * a, sizeof(T));
       return;
     }
     for (int64_t i = 0; i < n[0]; ++i)
       copied<T>(from + i * step[0], to + i * into[0], rank - 1, n + 1, step + 1, into + 1);
+  }
+
+  static float widened(uint16_t h) {
+    const uint32_t bits = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  }
+  /// The nearest bfloat16, of two as near the even one.
+  static uint16_t rounded(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    return uint16_t((bits + 0x7fff + (bits >> 16 & 1)) >> 16);
+  }
+
+  static void multiply(Complex<float> *w, const Complex<float> *a, int64_t n) {
+#pragma omp simd
+    for (int64_t i = 0; i < n; ++i) {
+      const float x = w[i].x, y = w[i].y;
+      w[i].x = x * a[i].x - y * a[i].y;
+      w[i].y = x * a[i].y + y * a[i].x;
+    }
+  }
+
+  /// w[i] *= a[i] for `n` weights in single precision or in bfloat16, of `bytes` each.
+  static void weigh(char *weights, int64_t bytes, const Complex<float> *a, int64_t n) {
+    if (bytes == 4) {
+      auto *w = reinterpret_cast<uint16_t *>(weights);
+      // Some at a time as floats: compilers make vector code of each of the three loops,
+      // and not of one that converts and multiplies.
+      constexpr int64_t SOME = 256;
+      Complex<float> z[SOME];
+      float *const f = &z[0].x;
+      for (int64_t at = 0; at < n; at += SOME, w += 2 * SOME, a += SOME) {
+        const int64_t some = std::min(SOME, n - at);
+#pragma omp simd
+        for (int64_t i = 0; i < 2 * some; ++i)
+          f[i] = widened(w[i]);
+        multiply(z, a, some);
+#pragma omp simd
+        for (int64_t i = 0; i < 2 * some; ++i)
+          w[i] = rounded(f[i]);
+      }
+      return;
+    }
+    multiply(reinterpret_cast<Complex<float> *>(weights), a, n);
   }
 
   /// The weights of the places around `p`, in the kernel's order: this
@@ -240,6 +294,7 @@ struct Cpu : Passes<Cpu> {
       const Step *step = nullptr;
       int64_t from = -1;
       std::vector<char> data;
+      std::vector<Complex<float>> times;
     } own;
     const Gather &g = *s.gather;
     const int64_t *a = s.args + g.at, *size = a + 3, *lies = size + g.dims;
@@ -259,12 +314,30 @@ struct Cpu : Passes<Cpu> {
         inner /= size[k];
         n[r] = size[k], step[r] = lies[k] * g.unit, into[r++] = inner;
       }
-      n[r] = std::min(few, size[1] - from), step[r] = lies[1] * g.unit, into[r++] = rest;
-      const char *at = reinterpret_cast<const char *>(a[1]) + a[2] * g.unit + from * step[r - 1];
+      const int64_t many = std::min(few, size[1] - from);
+      if (few > 1)
+        n[r] = many, step[r] = lies[1] * g.unit, into[r++] = rest;
+      const char *at =
+          reinterpret_cast<const char *>(a[1]) + (a[2] + from * lies[1]) * g.unit;
       if (g.bytes == 8)
         copied<int64_t>(at, own.data.data(), r, n, step, into);
       else
         copied<int32_t>(at, own.data.data(), r, n, step, into);
+      if (g.times) { // those places of it in the same way, and then every coil
+        const int64_t each = rest / g.bytes / size[0];
+        own.times.resize(few * each);
+        for (int k = 1; k < g.rank - 1; ++k)
+          step[k] = 8 * g.by[k], into[k] = into[k] / g.bytes * 8;
+        if (few > 1)
+          step[r - 1] = 8 * g.by[0], into[r - 1] = 8 * each;
+        copied<int64_t>(reinterpret_cast<const char *>(g.times + from * g.by[0]),
+                        reinterpret_cast<char *>(own.times.data()), r - 1, n + 1, step + 1,
+                        into + 1);
+        for (int64_t q = 0; q < many; ++q)
+          for (int64_t c = 0; c < size[0]; ++c)
+            weigh(own.data.data() + q * rest + c * each * g.bytes, g.bytes,
+                  own.times.data() + q * each, each);
+      }
       own.solve = number, own.step = &s, own.from = from;
     }
     return own.data.data() + (p - from) * rest;

@@ -561,8 +561,8 @@ PyMethodDef functions[] = {
     python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "
                                            "terms, memory): whether a card solves for so many "
                                            "places at a time, by the seconds of a product"),
-    python<arrange_ordered>("ordered", "ordered(product, priors, solve, trips, order, gathered): 0 "
-                                       "as they lie, 1 with a copy of the maps, 2 gathering them"),
+    python<arrange_ordered>("ordered", "ordered(product, solve, order): whether a solve on a "
+                                       "processor has its axes in the order of the product"),
     answers<mrlang::arrange::open>("may_part", "may_part(applications, asked): whether a solve "
                                                "may go a few places at a time at all"),
     python<arrange_items>("items", "items(count, each, whole, solve, asked): so many frames, "
@@ -571,7 +571,7 @@ PyMethodDef functions[] = {
                                  "of a signal model at a time; 0 for all"),
     python<arrange_turned>("turned_on_card", "turned_on_card(applications, copy, points, spare, "
                                              "copies, lend, asked): the maps as they lie, 1 with "
-                                             "a copy of them, 3 turned where they lie"),
+                                             "a copy of them, 2 turned where they lie"),
     answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
     answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
