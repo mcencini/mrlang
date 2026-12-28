@@ -32,6 +32,7 @@ def main():
         A = mr.Sense(maps.to(device), mask=mask.to(device), basis=(None,))
         for word, B in (("A", A), ("A.H", A.H)):
             x = torch.randn(B.ishape, dtype=torch.complex64, generator=g).to(device)
+            y = None  # the output of the case before
             B(x)
             if card:
                 torch.cuda.synchronize()
