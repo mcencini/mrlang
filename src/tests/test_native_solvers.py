@@ -1505,3 +1505,15 @@ def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
         assert refs, f"no {which.__name__} was made"
         assert not [p for p in refs if p() is not None], which.__name__
     assert not held or held[-1] - held[0] < b.numel() * b.element_size()
+
+
+def test_fista_counts_what_it_holds():
+    """x, z and the gradient, in whose memory a prior works: a wavelet's coefficients
+    are more than that, and a function makes an array of its own."""
+
+    from mrlang._solvers import _fista_holds
+
+    P, b = mr.priors, torch.zeros(48, 64, 60, dtype=torch.complex64)
+    assert _fista_holds(P.L1(0.1), b) == 3
+    assert 3 < _fista_holds(P.Wavelet((-3, -2, -1), 0.1), b) < 4
+    assert _fista_holds(lambda v, step: v, b) == 4

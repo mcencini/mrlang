@@ -650,9 +650,9 @@ def fista(
     times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
         parts = _places.plan(normal, [prior], one, _where(b), times, 4)
-    # x, z, the gradient and the prox's temporary
     like = parts.like if parts else one
-    vectors = 4 + _stream.to_come(like, normal)
+    vectors = 4 if parts else _fista_holds(prior, one)  # a part has its own ``b``
+    vectors += _stream.to_come(like, normal)
     lending = _layout.Lending([prior], [b, x0], monitor)
     with _stream.reserve(like, vectors), torch.no_grad(), lending as lend:
         laid = None
@@ -703,6 +703,16 @@ def fista(
     normal = _fitted(normal, b)
     last = steps[-1][1] / steps[-1][0]  # what continuation made of the weight
     return _fista_solution(x, normal, b, prior, step, step * last, iters, pqr)
+
+
+def _fista_holds(prior, b: torch.Tensor) -> float:
+    """How many arrays like the image ``b`` ``fista`` holds: x, z and the gradient, in
+    whose memory a prior of C++ works.  What Python runs makes one of its own."""
+    shape = tuple(b.shape)
+    if not _library_prior(prior):
+        return 4
+    room = _native.coefficients(prior, shape) or ()
+    return 2 + max(1.0, math.prod(room) / max(b.numel(), 1))
 
 
 def _run_fista(
