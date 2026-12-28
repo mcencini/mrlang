@@ -320,7 +320,7 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
                (each.getOf().size() > 1) | each.getRepeat() << 1 |
                    each.getSum() << 2);
   } else if (auto nufft = dyn_cast<NufftOp>(plain)) {
-    if (nufft.getSizes().empty() && nufft.getBasis())
+    if (!nufft.getAlong().empty())
       return say(Along, placeOf(nufft.getLoc()), 0);
   } else if (auto pad = dyn_cast<PadOp>(plain)) {
     return say(Fill, pad.getCorner(), adjoint);
@@ -522,7 +522,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<NufftOp>(loc, type, weight(),
                             SmallVector<Value>(
                                 (flags & Unplanned) ? 0 : in[4] * 2, size),
-                            axes,
+                            /*along=*/ValueRange(), axes,
                             bitsOf(in[7]), bitsOf(in[8]), bool(flags & Basis),
                             bool(flags & Centered));
       break;

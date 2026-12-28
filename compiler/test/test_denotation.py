@@ -424,29 +424,43 @@ def units(w: Writer):
 
 def beside(w: Writer):
     """Terms that are the same product but for some weights, side by side."""
-    many, space = w.pick(2, 3), shape(w)
+    many = w.pick(2, 3)
     repeat, adds = w.chance(0.5), w.chance(0.5)
     kinds = [w.pick("fft", "opaque", "same", "own") for _ in range(w.pick(1, 2, 3))]
+    if w.chance(0.5):  # nothing before a transform of samples but weights
+        kinds = [k for k in kinds if k in ("same", "own")]
+        turn = _off_grid(w)[:3]
+        space = now = turn[1]
+        kinds = ["own"] * w.chance(0.2) + ["matrix"] * w.chance(0.4) + ["nufft", *kinds]
+    else:
+        space = now = shape(w)
+        kinds += ["matrix"] * w.chance(0.4)
     kinds = ["own"] * adds + kinds + ["own"] * repeat
     if w.chance(0.3):
         kinds.insert(0, "same")
     columns = []
-    for kind in kinds:
+    for kind in kinds[::-1]:
         if kind == "own":
-            like = [n if w.chance(0.6) else 1 for n in space]
+            like = [n if w.chance(0.6) else 1 for n in now]
             form, turned = w.pick("real", "complex", "pairs"), w.chance(0.3)
-            of = [w.weights(space, w=like, kind=form) for _ in range(many)]
-            columns.append([w.adjoint(f) for f in of] if turned else of)
+            of = [w.weights(now, w=like, kind=form) for _ in range(many)]
+            columns.insert(0, [w.adjoint(f) for f in of] if turned else of)
+            continue
+        if kind == "nufft":
+            f = turn
+        elif kind == "matrix":
+            f = w.matrix(now, out=w.pick(None, 2, 3))
         else:
-            f = {"fft": w.fft, "opaque": w.opaque, "same": w.weights}[kind](space)
-            columns.append([f] * many)
+            f = {"fft": w.fft, "opaque": w.opaque, "same": w.weights}[kind](now)
+        columns.insert(0, [f] * many)
+        now = f[2]
     terms = [w.product(*(c[t] for c in columns)) for t in range(many)]
     said = ", ".join(["repeat"] * repeat + ["sum"] * adds)
     name = w.emit(
         f"mri.batch {', '.join(t[0] for t in terms)}{f' {{{said}}}' if said else ''} : "
-        f"{', '.join(w.types[t[0]] for t in terms)} as {w.linop(space)}"
+        f"{', '.join(w.types[t[0]] for t in terms)} as {w.linop(space, now)}"
     )
-    return (name, space, space), None if repeat else (many, *space)
+    return (name, space, now), None if repeat else (many, *space)
 
 
 def _grid(w: Writer, first: int, sizes, last: int):
@@ -542,8 +556,8 @@ def slices(w: Writer):
     return A if w.chance(0.5) else w.adjoint(A)
 
 
-def trajectories(w: Writer):
-    """The normal operator of samples off the grid, by any of its schedules."""
+def _off_grid(w: Writer):
+    """A transform of samples off the grid, by any of its schedules."""
     w.ranks = True
     d = w.pick(1, 2, 2, 3)
     image = tuple(int(n) for n in w.rng.integers(1, 5 if d < 3 else 4, size=d))
@@ -582,9 +596,17 @@ def trajectories(w: Writer):
     names = [w.argument(int(n), "index") for n in sizes]
     text = f"mri.nufft {w.argument(given, of)} sizes ({', '.join(names)}) "
     text += f"{{{', '.join(said)}}} : {of} as {w.linop(into, onto)}"
-    right = [(w.emit(text), into, onto)]
+    return w.emit(text), into, onto, len(lead), d
+
+
+def trajectories(w: Writer):
+    """The normal operator of samples off the grid."""
+    *turn, lead, d = _off_grid(w)
+    into = turn[1]
+    right = [tuple(turn)]
     if lead and w.chance(0.7):
-        right.append(w.weights(into[1:], into, (*lead, *(1,) * (first - 1), *image)))
+        alike = (*into[:1], *(1,) * (len(into) - d - 1), *into[len(into) - d :])
+        right.append(w.weights(into[1:], into, alike))
     elif w.chance(0.4):
         right.append(w.weights(into))
     if w.chance(0.1):
@@ -689,6 +711,8 @@ def news(before, after) -> set[str]:
     for s in after.steps:
         if s.name == "mri.units" and made[s.operands[0]].name == "mri.compose":
             out.add("inside units")
+        if s.name in ("mri.nufft", "mri.each") and s.attrs["operandSegmentSizes"][-1]:
+            out.add(f"sum in {s.name.removeprefix('mri.')}")
     return out
 
 
@@ -731,6 +755,7 @@ def test_every_rule_was_there():
     made = "energy times carried gram normal flat items each zero fold held"
     made = made.split() + ["transfer", "units", "phase", "merged"]
     made += ["fewer axes", "inside units", "shared ends"]
+    made += ["sum in nufft", "sum in each"]
     assert not [name for name in made if seen[name] < 10], seen
 
 
