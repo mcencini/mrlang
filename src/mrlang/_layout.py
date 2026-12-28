@@ -281,7 +281,7 @@ ORDERED: bool | None = None
 SCATTERED: bool | None = None
 
 #: `Maps::Gathered` of arrange.h.
-GATHERED = 2
+COPIED, GATHERED, LENT = 1, 2, 3
 
 #: Every axis, for what may look anywhere.
 EVERY = (1 << 32) - 1
@@ -421,13 +421,11 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     solve turns them once: where they lie, if nobody looks (``Lending``); or into a
     copy, which is up to four times the memory and has to be asked for
     (``mr.memory(copies=True)``)."""
-    asked = os.environ.get(
-        "MRLANG_TURNED"
-    )  # 0: never, 1: always a copy, 2: always lent
-    copies = asked == "1" or (asked is None and _stream.copies())
-    lent = lend is not None and asked in (None, "2")
-    lent = lent and (asked == "2" or _cost.lent_on_card(applications))
-    if not (copies or lent) or not isinstance(normal, LinearOperator):
+    # 0: never, 1: with a copy, 2: lent
+    asked, copies = int(os.environ.get("MRLANG_TURNED", -1)), _stream.copies()
+    if not isinstance(normal, LinearOperator):
+        return None
+    if asked == 0 or (asked < 0 and not copies and lend is None):
         return None
     if normal.ishape != tuple(b.shape) or folded(normal, b.device):
         return None
@@ -451,9 +449,12 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
         return None  # one pass over the image in its own order, as in `one_axis`
     copy = found.maps.numel() * found.maps.element_size()
     spare = _stream.spare(b.device)
-    if copies and _cost.copied_on_card(applications, copy, b.numel(), spare):
+    maps = extension().turned_on_card(
+        *(applications, copy, b.numel(), spare, copies, lend is not None, asked)
+    )
+    if maps == COPIED:
         made, lend = found.normal(), None
-    elif lent:
+    elif maps == LENT:
         kernels = found.around(torch.empty_like(found.maps[:, :1]), found.between)
         if not _runtime.line_kernel(kernels, b.device):
             return None  # before anything is turned
@@ -1349,14 +1350,14 @@ class Flat(_Again):
         #: Whether `around` leaves out the transform along the last axis (`places`).
         self.straight = False
 
-    def said(self, phased: bool = False) -> tuple:
+    def said(self, phased: bool = False, folds: bool = False) -> tuple:
         """What runtime/common/arrange.h asks about it (`Product`)."""
         shape = self.coils, self.count
         maps = 0  # of a place, where a whole solve reads them as they lie
         if self.straight and self.kernels is None and self.maps.device.type == "cuda":
             maps = self.coils * self.maps.element_size() * (1 + self.pairs)
             maps *= math.prod(self.image[-2:])
-        return self.order, self.image, *shape, maps, 0, False, phased
+        return self.order, self.image, *shape, maps, 0, False, phased, folds
 
     def _done(self) -> None:
         self._crossing = None  # it has page-locked memory
@@ -1490,8 +1491,8 @@ class Several(_Again):
         self.corner, self._few = first.corner, {}
         self._once: _Shared | None = None
 
-    def said(self, _phased: bool = False) -> tuple:
-        return self.order, self.image, self.coils, self.count, 0, 0, True, True
+    def said(self, _phased: bool = False, folds: bool = False) -> tuple:
+        return self.order, self.image, self.coils, self.count, 0, 0, True, True, folds
 
     def normal(self, _gathered, phase, to) -> LinearOperator:
         """See ``Flat.normal``: always with a copy of the maps.  Those that the terms
