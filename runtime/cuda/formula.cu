@@ -33,7 +33,7 @@ struct Card {
   const Place *places;
   const Table *tables;
   int64_t n[4], voxels;
-  int count, registers;
+  int count, registers, first; // the first axis with more than one voxel
 };
 
 /// Bytes of shared memory a block may ask for.
@@ -162,12 +162,14 @@ __device__ __forceinline__ void gather(const float (&by)[V][N], const float *row
 /// A step with a table, N rows at a time.  The T threads of the block first copy some rows
 /// to `stage`, in shared memory (as BlochSim's kernels do, src/blochsim/_perk_kernels.hpp):
 /// the registers of the voxels leave little of the cache, which is the same memory.
-/// `at(r, v)`: register r of voxel v of this thread.  OUT, MORE: see `Sums`.  STAGED: they
+/// `at(r, v)`: register r of voxel v of this thread.  `four`: the first value to keep.  OUT, MORE: see `Sums`.  STAGED: they
 /// fit there, always.
 template <int SHAPE, int T, int V, int N, int OUT, int MORE, bool STAGED, class At>
-__device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, float *stage,
-                                     At at) {
+__device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, int four,
+                                     float *stage, At at) {
   const int D = q.inputs, P = q.outputs, wide = padded(P), high = padded(D);
+  // Of the values behind other results, four are in registers where that is enough.
+  const int behind = MORE == 4 ? four : 0, late = MORE == 4 ? 4 : wide;
   const int all_rows = (q.rows + 2 * SOME - 1) / (2 * SOME) * (2 * SOME); // zeros at the end
   const bool also = kind & ALSO;
   kind = N > SOME ? int(VALUES) : kind & 3; // told apart when this is compiled
@@ -175,7 +177,7 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
   // Behind the numbers of one input or output after another are those of one row after another.
   const float *const turns = q.turns + D * q.turns_input, *const weight = q.weight + P * q.weight_output;
   const Rows all{q.turns,       q.shift,         q.weight,
-                 kind == BACK ? turns : weight,  weight,
+                 kind == BACK ? turns : weight,  weight + behind,
                  q.turns_input, q.weight_output, kind == BACK ? high : wide, wide};
   Sums<V, OUT, MORE> sums = {};
   if constexpr (!OUT)
@@ -227,24 +229,25 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
   };
   // Columns: the shift; turns; for the way back the weights; and by rows what is summed.
   const int columns = 1 + D + (kind == BACK ? P : 0), ends = columns + all.wide;
-  const int held = STAGE / (ends + (also && kind == BACK ? wide : 0)) / N * N;
+  const int held = STAGE / (ends + (also && kind == BACK ? late : 0)) / N * N;
   if (!STAGED && !held) {
     add_rows(all, all_rows);
   } else {
     const float *const summed = stage + columns * held;
     const Rows some{stage + held, stage, stage + (1 + D) * held,
-                    summed, kind == BACK ? stage + ends * held : summed,
-                    held, held, all.wide, wide};
+                    summed, kind == BACK ? stage + ends * held : summed + behind,
+                    held, held, all.wide, kind == BACK ? late : wide};
     for (int f = 0; f < all_rows; f += held) {
       const int count = all_rows - f < held ? all_rows - f : held, each = count / 4;
       const int one = columns * each, two = one + all.wide * each;
       __syncthreads(); // nobody reads the last ones any more
-      staged<T>(stage, 4 * (two + (also && kind == BACK ? wide * each : 0)), [&](int i, int &place) {
+      staged<T>(stage, 4 * (two + (also && kind == BACK ? late * each : 0)), [&](int i, int &place) {
         if (i >= one) {
-          const bool behind = i >= two;
-          const int j = 4 * (i - (behind ? two : one)), w = behind ? wide : all.wide;
-          place = (behind ? ends : columns) * held + j;
-          return (behind ? all.values : all.first) + int64_t(f) * w + j;
+          const bool value = i >= two;
+          const int j = 4 * (i - (value ? two : one)), w = value ? wide : all.wide;
+          place = (value ? ends : columns) * held + j;
+          const float *const row = (value ? all.values : all.first) + int64_t(f) * w;
+          return value && MORE == 4 ? row + j / 4 * int64_t(wide) : row + j;
         }
         const int c = i / each, j = 4 * (i - c * each);
         place = c * held + j;
@@ -260,7 +263,7 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
   if constexpr (OUT != 0) {
     put(sums.first, to, first, at);
     if (MORE && also)
-      put(sums.values, to + first, P, at);
+      put(sums.values, to + first + behind, P - behind, at);
   }
 }
 
@@ -272,28 +275,31 @@ enum Room { FEW, EIGHT, SIXTEEN, MANY, ANY };
 /// `stage` becomes the numbers of the table that a block then holds, at least.
 inline Room room_for(const Table &q, const Step &s, int &stage) {
   const int kind = s.c & 3, D = q.inputs, P = q.outputs, first = kind == BACK ? D : P;
-  const int more = s.c & ALSO ? P : 0;
-  const int columns = 1 + D + padded(first) + (kind == BACK ? P + padded(more) : 0);
-  const bool few = s.c == VALUES && first <= 8 && 2 * SOME * columns <= STAGE;
-  if (more > 8 || first > 24 || SOME * columns > STAGE)
+  Range values;
+  std::memcpy(&values, &s.k, sizeof values);
+  const bool also = s.c & ALSO, more = also && values.from / 4 != (values.to - 1) / 4;
+  const int columns = 1 + D + padded(first) + (kind == BACK ? P + (also ? 4 : 0) : 0);
+  const bool few = s.c == VALUES && first <= 4 && 2 * SOME * columns <= STAGE;
+  if (more || first > 24 || SOME * columns > STAGE)
     return stage = BLOCK, ANY;
-  const int at_once = few ? 2 * SOME : SOME;
-  stage = std::max(stage, STAGE / columns / at_once * at_once * columns + LATE);
+  stage = std::max(stage, STAGE / columns / SOME * SOME * columns + LATE);
   if (few)
     return FEW;
   return first <= 8 ? EIGHT : first <= 16 ? SIXTEEN : MANY;
 }
 
 template <int SHAPE, int T, int V, int ROOM, class At>
-__device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, float *stage, At at) {
+__device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, int four,
+                                     float *stage, At at) {
   if constexpr (ROOM == FEW)
-    rows<SHAPE, T, V, 2 * SOME, 8, 0, true>(q, kind, from, to, stage, at);
+    rows<SHAPE, T, V, 2 * SOME, 4, 0, true>(q, kind, from, to, four, stage, at);
   else if constexpr (ROOM != ANY)
-    rows<SHAPE, T, V, SOME, ROOM == EIGHT ? 8 : ROOM == SIXTEEN ? 16 : 24, 8, true>(q, kind, from, to, stage, at);
+    rows<SHAPE, T, V, SOME, ROOM == EIGHT ? 8 : ROOM == SIXTEEN ? 16 : 24, 4, true>(
+        q, kind, from, to, four, stage, at);
   else if (((kind & 3) == BACK ? q.inputs : q.outputs) + (kind & ALSO ? q.outputs : 0) > LATE)
-    rows<SHAPE, T, V, SOME, 0, 0, false>(q, kind, from, to, stage, at);
+    rows<SHAPE, T, V, SOME, 0, 0, false>(q, kind, from, to, four, stage, at);
   else
-    rows<SHAPE, T, V, SOME, LATE, LATE, false>(q, kind, from, to, stage, at);
+    rows<SHAPE, T, V, SOME, LATE, LATE, false>(q, kind, from, to, four, stage, at);
 }
 
 constexpr int NONE = -1, SEVERAL = -2;
@@ -301,13 +307,18 @@ constexpr int NONE = -1, SEVERAL = -2;
 /// Where a voxel is, by its number.
 struct Voxel {
   int64_t number;
-  int at[4];
+  int64_t at[4];
   __device__ __forceinline__ Voxel() {}
   __device__ __forceinline__ Voxel(const Card &q, int64_t number) : number(number) {
     int64_t rest = number;
-    at[3] = int(rest % q.n[3]), rest /= q.n[3];
-    at[2] = int(rest % q.n[2]), rest /= q.n[2];
-    at[1] = int(rest % q.n[1]), at[0] = int(rest / q.n[1]);
+#pragma unroll
+    for (int k = 3; k >= 0; --k) {
+      at[k] = 0;
+      if (q.n[k] > 1) { // most have one axis (`brief`), and dividing is slow
+        const int64_t next = q.first == k ? 0 : rest / q.n[k];
+        at[k] = rest - next * q.n[k], rest = next;
+      }
+    }
   }
   __device__ __forceinline__ float *in(const Place &p) const {
     return p.data + at[0] * p.strides[0] + at[1] * p.strides[1] + at[2] * p.strides[2] +
@@ -343,32 +354,39 @@ __global__ void __launch_bounds__(T, together(V, ROOM)) k_formula(Card q) {
         const Table t = q.tables[ib];
         float *const stage = room + q.registers * T * V;
         const int kind = int(ic), from = int(ia), into = int(to);
+        const int four = int(w.k & 0xfffc); // of a `Range`
         if constexpr (SHAPE >= 0)
-          rows<SHAPE, T, V, ROOM>(t, kind, from, into, stage, held);
+          rows<SHAPE, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else if (t.shape == COSINE)
-          rows<COSINE, T, V, ROOM>(t, kind, from, into, stage, held);
+          rows<COSINE, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else if (t.shape == HYPERBOLIC)
-          rows<HYPERBOLIC, T, V, ROOM>(t, kind, from, into, stage, held);
+          rows<HYPERBOLIC, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else if (t.shape == EXPONENTIAL)
-          rows<EXPONENTIAL, T, V, ROOM>(t, kind, from, into, stage, held);
+          rows<EXPONENTIAL, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else
-          rows<POSITIVE, T, V, ROOM>(t, kind, from, into, stage, held);
+          rows<POSITIVE, T, V, ROOM>(t, kind, from, into, four, stage, held);
         continue;
       }
+    if (op == LOAD || op == STORE) {
+      const Place &p = q.places[op == LOAD ? ia : ib];
+      float *there[V], now[V]; // all are asked for before the first is waited for
 #pragma unroll
-    for (int v = 0; v < V; ++v) {
-      if (op == LOAD || op == STORE) {
-        const Place &p = q.places[op == LOAD ? ia : ib];
+      for (int v = 0; v < V; ++v) {
         // Beside many rows this is nothing, and would else take registers during them.
         const Voxel mine = SHAPE == NONE ? only : Voxel(q, first + v * T);
-        float *const there = mine.in(p);
-        const bool in = mine.number < q.voxels;
-        if (op == LOAD)
-          held(to, v) = in ? *there : 0.f;
-        else if (in)
-          *there = p.adds ? *there + held(ia, v) : held(ia, v);
-        continue;
+        there[v] = mine.number < q.voxels ? mine.in(p) : nullptr;
+        now[v] = there[v] && (op == LOAD || p.adds) ? *there[v] : 0.f;
       }
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        if (op == LOAD)
+          held(to, v) = now[v];
+        else if (there[v])
+          *there[v] = now[v] + held(ia, v);
+      continue;
+    }
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
       // What a step does not have is register 0, which is there.
       const float a = held(ia, v), b = held(ib, v), c = held(ic, v);
       float r;
@@ -418,15 +436,36 @@ template <int T, int V, int SHAPE, int ROOM> void launch_with(const Card &q, int
   k_formula<T, V, SHAPE, ROOM><<<blocks, T, sizeof(float) * (T * V * q.registers + stage), stream>>>(q);
 }
 
+/// Axes whose voxels follow each other in every array become one.
+void brief(Card &q, const Place *places, int64_t count) {
+  int in = 3;
+  for (int k = 2; k >= 0; --k) {
+    if (q.n[k] == 1)
+      continue;
+    bool one = true;
+    for (int64_t i = 0; i < count; ++i)
+      one = one && places[i].strides[k] == q.n[in] * places[i].strides[in];
+    if (one || q.n[in] == 1) {
+      if (one)
+        q.n[in] *= q.n[k], q.n[k] = 1;
+      else
+        in = k;
+    } else {
+      in = k;
+    }
+  }
+  q.first = in;
+}
+
 /// As many threads as have room beside the `stage` numbers of a table; false where not even
 /// 32 have, or 8 with a table, whose rows take the most time and are read by all threads at
 /// once.
 template <int SHAPE> bool launched(const Card &q, [[maybe_unused]] int room, int stage, cudaStream_t stream) {
   if (SHAPE != NONE && (TILE / 4 - stage) / q.registers < 128)
-    stage = BLOCK, room = ANY;
+    stage = BLOCK;
   const int fit = (TILE / 4 - stage) / q.registers;
   if constexpr (SHAPE >= 0)
-    if (room != ANY) {
+    if (room != ANY && fit >= 128) {
       room == FEW       ? launch_with<64, 2, SHAPE, FEW>(q, stage, stream)
       : room == EIGHT   ? launch_with<64, 2, SHAPE, EIGHT>(q, stage, stream)
       : room == SIXTEEN ? launch_with<64, 2, SHAPE, SIXTEEN>(q, stage, stream)
@@ -492,6 +531,7 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   q.registers = int(sizes[2]) > 0 ? int(sizes[2]) : 1;
   for (int k = 0; k < 4; ++k)
     q.voxels *= q.n[k] = t.n[k];
+  brief(q, places, sizes[1]);
   bool fits = false;
   int shape = sizes[3] ? t.tables[0].shape : NONE;
   for (int64_t i = 1; i < sizes[3]; ++i)
