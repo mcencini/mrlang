@@ -11,7 +11,7 @@ import random
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _tape, _turns
+from mrlang import _tape, _turns, uncertainty
 from test_blocks import Damp
 
 P = mr.priors
@@ -255,6 +255,16 @@ class Case:
         pairs = zip(found, of, strict=True)
         return [torch.zeros_like(p) if v is None else v for v, p in pairs]
 
+    def outputs(self, native, given):
+        """The arrays the steps end with, for the data and those they start from."""
+        block, (b, *start) = self.block(native), given
+        x, g = start[: block.images], start[block.images :]
+        state = State(tuple(x), tuple(g), b, block.known(self.normal, b))
+        for _ in range(self.count):
+            state = block._advance(state, self.normal, False)
+        self.largest = block.largest
+        return tuple(arrays(state))
+
 
 def off(got, want):
     """The largest error in each of the arrays, and the largest number."""
@@ -301,6 +311,72 @@ def test_arrays_that_share_memory_change_no_number(part, monkeypatch):
         monkeypatch.setenv("MRLANG_HALVES", str(seed // PARTS % 2))
         try:
             check(seed)
+        except AssertionError as e:
+            raise AssertionError(f"seed {seed}: {Case(seed).block(True).ops}") from e
+
+
+def inner(p, q):
+    pairs = zip(p, q, strict=True)
+    return sum(float(torch.vdot(a.flatten(), b.flatten()).real) for a, b in pairs)
+
+
+def check_changes(seed):
+    """The derivative ``J v`` that maps of uncertainty take, along changes ``v`` of the
+    data and the start: ``<w, J v>`` is ``<J^T w, v>``, where ``J^T w`` is the gradient
+    of the operations by themselves."""
+    case, g = Case(seed), torch.Generator().manual_seed(seed)
+
+    def noise(like):
+        return torch.randn(like.shape, dtype=like.dtype, generator=g)
+
+    def plain(given):
+        given = [v.detach().clone().requires_grad_() for v in given]
+        return given, case.outputs(False, given)
+
+    start = case.block(False).start(case.normal, case.b)
+    given = [start.b, *start.x, *start.g]
+    # Beside it, to see how much rounding there is
+    runs = plain(given), plain([v * (1 + 1e-6 * noise(v).real) for v in given])
+    largest = case.largest
+    if not largest < 1e5:
+        return
+    weights = [noise(v) for v in runs[0][1]]
+
+    def pulled(run, k):
+        if not run[1][k].requires_grad:
+            return [torch.zeros_like(v) for v in given]
+        how = {"allow_unused": True, "retain_graph": True, "materialize_grads": True}
+        return torch.autograd.grad(run[1][k], run[0], weights[k], **how)
+
+    want, near = ([pulled(run, k) for k in range(len(weights))] for run in runs)
+    # What no output depends on is refused.
+    some = [i for i in range(len(given)) if any(w[i].any() for w in want)]
+    if not some:
+        return
+
+    def program(*moving):
+        for i, v in zip(some, moving, strict=True):
+            given[i] = v
+        return case.outputs(True, given)
+
+    J = uncertainty._Sensitivity(program, [uncertainty.Noisy(given[i]) for i in some])
+    for turn in range(3):
+        v = [noise(given[i].detach()) for i in some]
+        if turn == 1:  # one of them alone
+            v = [t * (n == seed % len(v)) for n, t in enumerate(v)]
+        for w, made, exact, moved in zip(weights, J.forth(v), want, near, strict=True):
+            a = inner([w], [made])
+            b, c = (inner([p[i] for i in some], v) for p in (exact, moved))
+            size = float(w.norm() * made.norm()) / w.numel() ** 0.5
+            size = max(size, abs(b))
+            assert abs(a - b) <= 1e-2 * size + 30 * abs(b - c) + 1e-6 * largest
+
+
+@pytest.mark.parametrize("part", range(PARTS))
+def test_the_derivative_of_steps_is_that_of_their_operations(part):
+    for seed in range(FIRST + part, LAST, PARTS):
+        try:
+            check_changes(seed)
         except AssertionError as e:
             raise AssertionError(f"seed {seed}: {Case(seed).block(True).ops}") from e
 

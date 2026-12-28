@@ -422,6 +422,8 @@ memory of the one before, and many steps in one loop. The answer, and the gradie
 data and two learned settings, have to be those of each operation done by itself in PyTorch,
 every array in memory of its own. Some outputs have no gradient, and some solves go on from
 the one of the step before. What the caller gave has to stay as it was.
+The derivative that maps of uncertainty take is compared with the same gradients, as
+`<w, J v> = <Jᵀ w, v>` (`tangent_solve`, `adjoint_solve`).
 `MRLANG_STEPS=1000:2000` takes other lists than the fixed ones.
 
 `in_place` and `placed_apart` are the statements behind it. That the C++ finds when an
