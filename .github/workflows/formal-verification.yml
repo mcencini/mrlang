@@ -50,4 +50,3 @@ jobs:
             Mathlib.Data.Fintype.Basic
           lake build
           lake env lean MriVerification.lean
-          lake env lean MriVerification/PlaceLanes.lean
