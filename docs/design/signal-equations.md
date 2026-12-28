@@ -57,14 +57,21 @@ in the first cache. A card's thread takes 16 or 32 rows at a time for one or two
 registers; a block first copies the next 1000 numbers of the table to its shared memory, so
 that its threads read the global memory once between them. The angles want a table's numbers
 input after input, and the sums want them row after row: a card has them both ways, and a
-thread keeps up to 32 sums in its registers until the last row. Nothing that has the size of rows
+thread keeps its sums in registers until the last row. Nothing that has the size of rows
 times voxels exists.
+
+A thread gets the registers of its kernel's largest branch, used or not, and they decide how
+many blocks a processor of the card runs. So there is a kernel for up to 4, 8, 16 and 24 sums
+and one for any number (`Room` in `runtime/cuda/formula.cu`), each told how many blocks are to
+fit. Images are read where they are needed, often again, and a voxel's place is worked out
+each time. So axes that follow each other in every array are made one (`brief`): dividing a
+voxel's number by the sizes of an image took as long as 1000 rows.
 
 The fewer registers a program needs, the more voxels are on a card at a time. Two rules keep
 them few. Of the numbers a step needs, the one that takes the most steps to come to is
 worked out first: a long sum then adds up as it goes, and its terms do not wait for each other.
 And beside a table's rows it costs nothing to read an image again, so what was read is not
-kept for longer than 16 steps (`read_again`). The regression with 10 complex contrasts needs
+kept for long (`read_again`). The regression with 10 complex contrasts needs
 24 registers a voxel, and 42 with its gradient, where all that is read would take 20 alone.
 What a step gives may lie where its inputs were (`LATE`). Beside very many rows even the other
 steps cost nothing: where it saves registers, what is needed later is worked out again after them.
