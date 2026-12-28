@@ -32,7 +32,7 @@ step)
   done
   ;;
 tests)
-  with "$new" -m pytest -q -rfs --tb=short -p no:cacheprovider "$new"/src/tests/test_columns.py "$new"/src/tests/test_line_sizes.py
+  with "$new" -m pytest -q -rfs --tb=short -p no:cacheprovider "$new"/src/tests/test_columns_on_host.py "$new"/src/tests/test_line_sizes.py
   with "$new" "$new/src/tests/random_on_card.py"
   ;;
 seeds) with "$new" "$new/src/tests/random_on_card.py" 952000 952200 ;;
