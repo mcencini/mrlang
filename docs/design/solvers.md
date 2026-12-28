@@ -49,7 +49,10 @@ of the program takes `randshift=False` or an unrolled network.
 **`D` in C++.** For wavelets, both kinds of blocks and averages of them (`priors.Slope`)
 the solver takes `D` or its transpose at the solution itself, by the functions that the
 layers use for their gradients (`prox_back`), with the solver's random shifts: nothing
-is recorded and no step goes through Python. A gradient of 40 steps then takes about as
+is recorded and no step goes through Python. For a wavelet on a card, the two coefficient
+arrays of the derivative suffice: while the point is transformed, the other one holds
+the intermediate low bands, so the point stays exactly the same for every application
+of `D`. A gradient of 40 steps then takes about as
 long as its solve. 384 x 384, eight coils, one CPU core, gradient by PyTorch's record of
 the step / by C++ / the solve, in ms: wavelets in FISTA 592 / 349 / 305, in ADMM
 1490 / 1164 / 1114; blocks 374 / 300 / 257 and 1271 / 1051 / 1116. A step of the user's
