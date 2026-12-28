@@ -101,8 +101,8 @@ def maps_at(C: CoilKernels, axis: int, first: int, out: torch.Tensor) -> None:
 
 
 def kernels_at(C: CoilKernels, back: int, place: int) -> CoilKernels | None:
-    """``C`` for one place of its image along the axis ``back`` from the end, which is no
-    longer there: the kernels are transformed along it for this place alone."""
+    """``C`` for one place of its image along the axis ``back`` from the end, which is
+    no longer there: the kernels are transformed along it for this place alone."""
     if len(C.spatial) < 2:
         return None
     axis = len(C.spatial) - back

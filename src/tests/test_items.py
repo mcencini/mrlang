@@ -368,3 +368,23 @@ def test_kernels_of_maps_beside_an_axis_of_length_one(lead):
             want = A.H(A(x))
             assert (A.N(x) - want).norm() < 1e-5 * want.norm()
             assert short is None or (short(x) - want).norm() < 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("frames", [6, 7])
+@pytest.mark.parametrize("given", [False, True])
+def test_generalized_variation_of_a_series_a_few_at_a_time(frames, given, monkeypatch):
+    shape = (frames, 18, 20)
+    A = mr.Sense(cplx(4, 18, 20), mask=(rand(*shape) > 0.4).float(), image_shape=shape)
+    b, prior = A.H(A(cplx(*shape))), priors.TotalGeneralizedVariation((-2, -1), 0.01)
+    x0 = cplx(*shape, seed=5) if given else None
+    held = None if x0 is None else x0.clone()
+
+    def solve():
+        return mr.admm(A.N, b, prior, iters=8, cg_iters=5, x0=x0)
+
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    whole = solve()
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    few = solve()
+    assert (few - whole).norm() < 1e-4 * whole.norm()
+    assert x0 is None or torch.equal(x0, held)
