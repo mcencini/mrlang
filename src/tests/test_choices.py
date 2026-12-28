@@ -215,14 +215,17 @@ def test_products_that_do_not_fill_a_register():
     """In a line kernel three coefficients cost nearly what four do; where
     registers are narrow, they fill them as well."""
 
-    def by(rank, m=FOUR, panels=True):
+    def by(rank, m, panels=True):
         trip = _host.Trip(mixed=1e6 * rank**2, rank=rank, panels=panels)
         return took(trip, m, paired=1.0, mixed=1.0)
 
-    assert by(3) == pytest.approx(by(4), rel=0.05)
-    assert by(3, panels=False) == pytest.approx(9 / 16 * by(4, panels=False))
-    narrow = FOUR._replace(wide=False)
+    # The shipped model follows the host architecture (narrow on Arm).
+    # Exercise both register widths regardless of the machine running the test.
+    wide, narrow = (FOUR._replace(wide=w) for w in (True, False))
+    assert by(3, wide) == pytest.approx(by(4, wide), rel=0.05)
     assert by(3, narrow) == pytest.approx(9 / 16 * by(4, narrow))
+    for m in (wide, narrow):
+        assert by(3, m, panels=False) == pytest.approx(9 / 16 * by(4, m, panels=False))
 
 
 def test_pages_are_new_where_malloc_gives_them_back():
