@@ -10,10 +10,11 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _composed
+from mrlang import _apply, _composed
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._linop import FFT, Multiply, Pad, RealPart, _Adjoint, _Compose
+from mrlang._sampled import Sampled
 from mrlang._shape import Permute, Reshape, Roll
 
 
@@ -98,10 +99,36 @@ def applied(f, x):
         return x.permute(order)
     if isinstance(f, Roll):
         return x.roll(-f.shift if adjoint else f.shift, f.axis)
+    if isinstance(f, Sampled):
+        return _sampled(f, x, adjoint != f.adjoint)
     if isinstance(f, _Scale):
         value = complex(f.value)
         return x * (value.conjugate() if adjoint else value)
     raise AssertionError(type(f))
+
+
+def _sampled(f, x, adjoint):
+    """A table of places, an entry after the other."""
+    place = f._table[0].tolist()
+    basis = torch.ones(1, f._entries[0]) if f.basis is None else f.basis
+    basis = basis.to(torch.complex128)
+    w = torch.ones(f._entries) if f.weights is None else f.weights
+    w = w.to(torch.complex128).flatten()
+    images, behind = math.prod(f.batch), math.prod(f.rest)
+    grid = images, len(basis), math.prod(f.spatial[: f.d]), behind
+    samples = images, len(place), behind
+    a, b = (samples, grid) if adjoint else (grid, samples)
+    x, y = x.reshape(a), torch.zeros(b, dtype=torch.complex128)
+    for e, at in enumerate(place):
+        if at < 0:
+            continue
+        rows = w[e] * basis[:, e * f._entries[0] // len(place)]
+        if adjoint:
+            y[:, :, at] += rows.conj()[None, :, None] * x[:, e, None]
+        else:
+            y[:, e] = (rows[None, :, None] * x[:, :, at]).sum(1)
+    shape = (*f.batch, *([] if f.basis is None else [len(basis)]), *f.spatial)
+    return y.reshape(shape if adjoint else (*f.batch, *f._entries, *f.rest))
 
 
 def _others(f, g):
@@ -152,6 +179,41 @@ def _with_terms(factors: list, r, g) -> list:
     return [*factors[:at], *new, *factors[at + len(some) :]]
 
 
+def _picked(lead, grid, lengths, weights, r, g):
+    """Samples at random places, or the adjoint, and the images and grid left."""
+    back, basis = r.random() < 0.4, None
+    if r.random() < 0.4 and (len(grid) > 1 if back else lead):
+        rank = r.randint(1, 3) if back else lead[-1]
+        batch = lead if back else lead[:-1]
+    else:
+        rank, batch = 0, lead
+    count = 2 if rank else 1  # the axes of the table
+    if back:
+        entries, rest = grid[:count], grid[count:]
+        spatial = [r.choice(lengths) for _ in range(r.randint(1, 3 - len(rest)))]
+    else:
+        some = r.randint(1, len(grid))
+        spatial, rest = grid[:some], grid[some:]
+        if count + len(rest) > 3:
+            count = some = 2
+            spatial, rest = grid[:2], grid[2:]
+        entries = [r.choice(lengths) for _ in range(count)]
+    place = torch.stack(
+        [torch.randint(0, n, entries, generator=g) for n in spatial], -1
+    )
+    if r.random() < 0.3:
+        place[torch.rand(entries, generator=g) < 0.3] = -1
+    if rank:
+        basis = weights(rank, entries[0]).expand(rank, entries[0]).contiguous()
+    w = weights(*entries).expand(entries).contiguous() if r.random() < 0.5 else None
+    middle = [rank] if rank else []
+    shape = (*batch, *middle, *spatial, *rest)
+    f = Sampled(place, shape, len(spatial) + len(rest), w, basis)
+    if back:
+        return f.H, [*batch, *middle], [*spatial, *rest]
+    return f, list(batch), [*entries, *rest]
+
+
 def drawn(seed: int, longest: int):
     """A product of random factors, in the order of application."""
     r, g = random.Random(seed), torch.Generator().manual_seed(seed)
@@ -176,7 +238,7 @@ def drawn(seed: int, longest: int):
         shape = (*lead, *grid)
         kind = r.choice(
             "weigh weigh spread sum mix mix fft fft fft pad crop real view order "
-            "scale roll merged".split()
+            "scale roll merged gather gather".split()
         )
         images = math.prod(lead)
         if kind == "weigh":
@@ -258,6 +320,9 @@ def drawn(seed: int, longest: int):
             lead = [f.oshape[0], *lead[1:]] if lead else lead
             shape = f.oshape
             f = Reshape((*lead, *grid), shape)
+        elif kind == "gather":
+            f, lead, grid = _picked(lead, grid, lengths, weights, r, g)
+            d = len(grid)
         elif kind == "scale":
             f = _Scale(r.choice([2.0, 1.5 - 0.5j]), shape)
         else:
@@ -274,12 +339,13 @@ def drawn(seed: int, longest: int):
 
 @pytest.fixture(scope="module", params=["processor", "card"])
 def library(request, tmp_path_factory):
-    """The passes and how many products to try: a card's threads run one by one here."""
+    """The passes, how many products to try and the longest axis: a card's threads run
+    one by one here."""
     out = tmp_path_factory.mktemp("composed")
     if request.param == "card":
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-        return card_on_host.lines(out, unit), 40
-    return card_on_host.for_processor(out, "any"), 400
+        return card_on_host.lines(out, unit), 40, 10
+    return card_on_host.for_processor(out, "any"), 400, 24
 
 
 def _checked(seed, lib, monkeypatch, longest=24):
@@ -316,14 +382,20 @@ REFUSED = (
     "an empty array",
     "the spatial axes are taken apart",
     "a part of an image that goes round",
+    "a part of the samples",
     "terms that are not alike",
+    "a matrix along a spatial axis",
+    "a part of an image that becomes real",
+    "Sampled is no factor of passes",  # of more than eight axes
+    "Sampled.H is no factor of passes",
 )
 
 
 @pytest.mark.parametrize("some", range(4))
 def test_random_products_are_their_factors_written_out(some, library, monkeypatch):
-    lib, most = library
-    refused = [_checked(seed, lib, monkeypatch) for seed in range(some, most, 4)]
+    lib, most, longest = library
+    seeds = range(some, most, 4)
+    refused = [_checked(seed, lib, monkeypatch, longest) for seed in seeds]
     refused = [why for why in refused if why is not None]
     assert set(refused) <= set(REFUSED), refused
     assert len(refused) < 0.3 * most / 4 + 3, refused
@@ -331,3 +403,19 @@ def test_random_products_are_their_factors_written_out(some, library, monkeypatc
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
+    """The transforms of all coils hold no more than the data here, and still they are
+    written and read once more between two kernels.  Weights alone are no such pass."""
+    n, g = (6, 5, 4), torch.Generator().manual_seed(1)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    frames, coils = mr.Mix(cplx(2, 2), (4, 2, *n), axis=1), (4, 2, *n)
+    A = frames @ FFT(coils, (2, 3, 4)) @ mr.Coils(cplx(4, 1, *n), (2, *n))
+    weighted = mr.Diagonal(cplx(*n), coils) @ FFT(coils, (2, 3, 4))
+    kernels = [(0, 2), (2, 3)]
+    monkeypatch.setattr(_apply, "_runs", lambda *_: tuple(kernels))
+    monkeypatch.setattr(_apply, "_there", lambda *_: False)
+    assert _composed._apart(A, torch.device("cpu"))
+    small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
+    assert not _composed._apart(small, torch.device("cpu"))  # weights alone

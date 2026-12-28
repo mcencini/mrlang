@@ -34,7 +34,7 @@ using Triple = std::array<int64_t, 3>;
 /// Operators beside each other are one factor, TERMS, with `type` many products after it,
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
-  enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL };
+  enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL, GATHER };
   enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4 };
 
   int64_t kind, adjoint, flags;
@@ -48,6 +48,11 @@ struct Factor {
   int64_t axes[8];     ///< of a transform: 1 for those it has; of an order: the order; of
                        ///< terms: the first one as `axis` for the output, -1: they add up
   double value[2];     ///< of a scale
+  // GATHER reads the first `type` axes from `axis` on at the places a table names, one for
+  // each entry of the same axes of the output, -1 for none.  Its adjoint adds up what
+  // came from a place, so the table is given the other way about too.  `data`: the
+  // places; `strides`: the addresses of the places that are read, of where the entries
+  // of each begin in a list, and of that list, and how many places those are.
 };
 static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor");
 
@@ -74,6 +79,13 @@ struct Matrix {
   bool packed = false;
 };
 
+/// The table of a `Factor::GATHER`, over axes `begin` to `end`.
+struct Table {
+  const int32_t *place = nullptr, *reached = nullptr, *start = nullptr, *entries = nullptr;
+  int64_t many = 0; ///< places that are read
+  int begin = 0, end = 0;
+};
+
 /// Where a pass reads or writes: `image` of an array, the next of a group `step` on.
 struct Place {
   enum { INPUT = -1, OUTPUT = -2 };
@@ -84,7 +96,7 @@ struct Place {
 };
 
 struct Pass {
-  enum Kind { LINE, INNER, MATRIX, COPY };
+  enum Kind { LINE, INNER, MATRIX, COPY, PICK };
   Kind kind = COPY;
   int axis = 0;
   bool forward = true, centred = false;
@@ -92,6 +104,8 @@ struct Pass {
   int64_t from = 0, to = 0;       ///< where the input begins along the axis, and the output
   Triple in{}, out{};             ///< the extents that are read and written
   Triple first{}, then{};         ///< of a copy: where they begin
+  Table table;                    ///< of a pick; `forward`: its samples are read, else added
+  Triple grid{}, samples{};       ///< the extents of what its table is about
   bool more = false;              ///< the image it writes to is that of the pass before
   int64_t count = 1;              ///< images of a group
   int64_t rows = 0;               ///< of the matrices, where there are two
@@ -135,7 +149,7 @@ struct Limits {
 namespace detail {
 
 struct Token {
-  enum Kind { POINT, MIX, LINE, SHIFT, REAL, MOVE, SCALE, ROLL };
+  enum Kind { POINT, MIX, LINE, SHIFT, REAL, MOVE, SCALE, ROLL, PICK };
   Kind kind = SCALE;
   int64_t before = 1, after = 1; ///< images
   Triple shift{};                ///< a place of the input is this much further on in the output
@@ -151,6 +165,7 @@ struct Token {
   int axis = 0;
   int64_t length = 0;
   int64_t reals = 0; ///< the images that become real, the first ones
+  Table table;
   Triple rolled{};   ///< how far every place goes round
   bool forward = true, centred = false;
   /// Of terms beside each other: each its own, for as many images, one after the other.
@@ -161,11 +176,12 @@ struct Token {
            wider == o.wider && narrower == o.narrower && number == o.number && s == o.s &&
            outer == o.outer && inner == o.inner && to == o.to && from == o.from &&
            row == o.row && column == o.column && packed == o.packed && axis == o.axis &&
-           length == o.length && forward == o.forward && centred == o.centred;
+           length == o.length && forward == o.forward && centred == o.centred &&
+           table.begin == o.table.begin && table.end == o.table.end;
   }
-  /// Whether places go round along an axis, for any term.
+  /// Whether places go elsewhere along an axis, for any term.
   bool turns(int d) const {
-    return rolled[d] != 0 || std::any_of(terms.begin(), terms.end(), [&](const Token &t) { return t.turns(d); });
+    return rolled[d] != 0 || (kind == PICK && table.begin <= d && d < table.end) || std::any_of(terms.begin(), terms.end(), [&](const Token &t) { return t.turns(d); });
   }
   /// The term that has the `k`-th of `count` things, and which of its own that is.
   const Token &term(int64_t &k, int64_t count) const {
@@ -283,6 +299,8 @@ struct Maker {
         for (int64_t a = 0; a < f[k].in_rank; ++a)
           if (f[k].in[a] != f[k].out[a])
             up(f[k].in_rank - a);
+      if (f[k].kind == Factor::GATHER)
+        up(f[k].in_rank - f[k].axis);
     }
     if (dims == 0)
       dims = int(std::min<int64_t>(3, least));
@@ -297,22 +315,73 @@ struct Maker {
     tokens = std::move(all.tokens);
     grid = std::move(all.grid);
     factor = all.factor;
+    sampled();
     return true;
+  }
+
+  /// Transforms along an axis that samples are not picked from, on the side of the samples
+  /// where those are fewer than the places of the grid.
+  void sampled() {
+    for (bool again = true; again;) {
+      again = false;
+      for (size_t k = 0; k + 1 < tokens.size(); ++k) {
+        const bool forward = tokens[k].kind == Token::LINE;
+        const Token &line = tokens[forward ? k : k + 1], &pick = tokens[forward ? k + 1 : k];
+        if (line.kind != Token::LINE || pick.kind != Token::PICK || pick.forward != forward ||
+            pick.turns(line.axis))
+          continue;
+        const Triple &samples = grid[forward ? k + 2 : k], &places = grid[forward ? k : k + 2];
+        if (product(samples.data(), 3) >= product(places.data(), 3))
+          continue;
+        const Triple between = samples;
+        std::swap(tokens[k], tokens[k + 1]);
+        grid[k + 1] = between;
+        again = true;
+      }
+    }
   }
 
   /// The axes a transform may have, of a shape or of strides.
   Triple grid_of(const int64_t *n, int64_t rank) const {
     Triple g{1, 1, 1};
-    for (int d = 0; d < dims; ++d)
-      g[3 - dims + d] = n[rank - dims + d];
+    for (int64_t d = std::max<int64_t>(0, dims - rank); d < dims; ++d)
+      g[size_t(3 - dims + d)] = n[rank - dims + d];
     return g;
   }
 
-  /// A shape whose last axes are those of `grid`, some of them in one: taken apart, with
-  /// the `strides` along them.  Axes up to `kept` stay as they are.
+  /// A shape whose last axes are those of `grid`, some of them in one or one of them as
+  /// several: made the same, with the `strides` along them.  Axes up to `kept` stay as
+  /// they are.
   bool apart(int64_t *n, int64_t *rank, int64_t *strides, const Triple &grid, int64_t kept) const {
     int64_t at = *rank - 1;
     for (int d = 2; d >= 3 - dims; --d) {
+      if (grid[d] == 1 && (at <= kept || n[at] != 1)) {
+        if (*rank == 8)
+          return false;
+        for (int64_t k = (*rank)++; k > at + 1; --k) {
+          n[k] = n[k - 1];
+          if (strides)
+            strides[k] = strides[k - 1];
+        }
+        n[at + 1] = 1;
+        if (strides)
+          strides[at + 1] = 0;
+        continue;
+      }
+      while (at - 1 > kept && n[at] < grid[d] && grid[d] % n[at] == 0) {
+        int64_t *const s = strides;
+        if (s && n[at] > 1 && n[at - 1] > 1 && s[at - 1] != s[at] * n[at])
+          return false;
+        if (s)
+          s[at - 1] = n[at] > 1 ? s[at] : s[at - 1];
+        n[at - 1] *= n[at];
+        for (int64_t k = at; k + 1 < *rank; ++k) {
+          n[k] = n[k + 1];
+          if (s)
+            s[k] = s[k + 1];
+        }
+        --*rank, --at;
+      }
       if (at <= kept)
         return false;
       if (n[at] == grid[d]) {
@@ -346,11 +415,55 @@ struct Maker {
       return apart(g->out, &g->out_rank, nullptr, grid, -1) &&
              apart(g->in, &g->in_rank, nullptr, grid, -1);
     case Factor::TERMS:
-      return apart(g->out, &g->out_rank, nullptr, grid, g->axes[0]) &&
-             apart(g->in, &g->in_rank, nullptr, grid, g->axis);
+      return apart(g->in, &g->in_rank, nullptr, grid, g->axis); // `terms` does the other side
     default:
-      return false;
+      return widened(g, grid);
     }
+  }
+
+  /// Whether the axes along which something happens lie before the grid.
+  bool before(const Factor &g, int64_t lead) const {
+    bool any = false;
+    for (int64_t a = 0; a < lead; ++a)
+      any = any || (g.kind == Factor::TRANSFORM && g.axes[a]) ||
+            (g.kind == Factor::RESIZE && g.in[a] != g.out[a]) || (g.kind == Factor::GATHER && g.axis == a);
+    return any;
+  }
+
+  /// A factor on fewer axes than the grid, which has one entry along the first of its own:
+  /// the same with those axes.
+  bool widened(Factor *g, const Triple &grid) const {
+    const Factor given = *g;
+    for (int more = 1; more < dims && grid[2 - dims + more] == 1; ++more) {
+      const int64_t behind = dims - more, rank = std::min(given.in_rank, given.out_rank);
+      if (rank < behind || std::max(given.in_rank, given.out_rank) + more > 8)
+        continue;
+      *g = given;
+      const int64_t at = given.in_rank - behind; // where they go in
+      const auto insert = [&](int64_t *n, int64_t &rank) {
+        std::copy_backward(n + rank - behind, n + rank, n + rank + more);
+        std::fill_n(n + rank - behind, more, 1);
+        rank += more;
+      };
+      insert(g->in, g->in_rank);
+      insert(g->out, g->out_rank);
+      if (g->kind == Factor::ORDER) {
+        for (int64_t a = 0; a < g->in_rank; ++a) {
+          const int64_t from = a < at ? a : a - more;
+          const bool made = a >= at && a < at + more;
+          g->axes[a] = made ? a : given.axes[from] + (given.axes[from] >= at ? more : 0);
+        }
+      } else if (g->kind == Factor::TRANSFORM) {
+        std::copy_backward(g->axes + at, g->axes + given.in_rank, g->axes + g->in_rank);
+        std::fill_n(g->axes + at, more, 0);
+      } else if (g->axis >= at) {
+        g->axis += more;
+      }
+      const bool adjoint = g->adjoint != 0;
+      if (grid == (adjoint ? grid_of(g->out, g->out_rank) : grid_of(g->in, g->in_rank)))
+        return true;
+    }
+    return false;
   }
 
   /// The grid a product is on: that of its first transform.
@@ -360,8 +473,7 @@ struct Maker {
       if (k->kind != Factor::END && k->kind != Factor::VIEW && k->kind != Factor::TERMS)
         one = k;
     for (const Factor *k = last; k-- != f;)
-      if ((k->kind == Factor::TRANSFORM || k->kind == Factor::RESIZE) &&
-          std::min(k->in_rank, k->out_rank) >= dims)
+      if (k->kind == Factor::TRANSFORM || k->kind == Factor::RESIZE || k->kind == Factor::GATHER)
         one = k;
     return one->adjoint ? grid_of(one->out, one->out_rank) : grid_of(one->in, one->in_rank);
   }
@@ -388,7 +500,16 @@ struct Maker {
         grid.push_back(Triple(grid.back()));
         continue;
       }
-      if ((std::min(g.in_rank, g.out_rank) < dims ||
+      if (g.kind == Factor::TERMS) {
+        if ((g.in_rank < dims || grid.back() != grid_of(g.in, g.in_rank)) && !apart(&g, grid.back()))
+          return no("the spatial axes are taken apart");
+        if (!terms(g, f, last, all))
+          return false;
+        continue;
+      }
+      // A matrix from or to a single image may end in the grid with the axis it is along.
+      const bool along = g.kind == Factor::MATRIX && g.axis >= g.in_rank - dims;
+      if ((std::min(g.in_rank, g.out_rank) < dims || along ||
            grid.back() != (adjoint ? grid_of(g.out, g.out_rank) : grid_of(g.in, g.in_rank))) &&
           !apart(&g, grid.back()))
         return no("the spatial axes are taken apart");
@@ -399,7 +520,7 @@ struct Maker {
       t.after = adjoint ? inputs : outputs;
       const Triple gi = grid_of(g.in, g.in_rank), go = grid_of(g.out, g.out_rank);
       const Triple &next = adjoint ? gi : go;
-      if (grid.back() != (adjoint ? go : gi))
+      if (grid.back() != (adjoint ? go : gi) || before(g, li))
         return no("the spatial axes are taken apart");
       switch (g.kind) {
       case Factor::WEIGHTS:
@@ -473,6 +594,17 @@ struct Maker {
           return no("a part of an image that becomes real");
         t.reals = g.axis == g.in[0] ? t.before : g.axis * product(g.in + 1, li - 1);
         break;
+      case Factor::GATHER: {
+        t.kind = Token::PICK;
+        t.forward = !adjoint;
+        const auto at = [](int64_t address) {
+          return reinterpret_cast<const int32_t *>(uintptr_t(address));
+        };
+        const int first = int(g.axis - li) + 3 - dims;
+        t.table = {reinterpret_cast<const int32_t *>(g.data), at(g.strides[0]), at(g.strides[1]),
+                   at(g.strides[2]), g.strides[3], first, first + int(g.type)};
+        break;
+      }
       case Factor::ROLL: {
         const int64_t n = g.in[g.axis], by = ((adjoint ? -g.type : g.type) % n + n) % n;
         if (g.axis >= li) {
@@ -516,10 +648,6 @@ struct Maker {
         factor[0] = re;
         break;
       }
-      case Factor::TERMS:
-        if (!terms(g, f, last, all))
-          return false;
-        continue;
       default:
         return no("a factor of a kind of its own");
       }
@@ -533,7 +661,7 @@ struct Maker {
   std::array<float, 2> factor{1, 0};
 
   /// Products beside each other as one, over the images of all of them.
-  bool terms(const Factor &g, const Factor *&f, const Factor *last, Chain *all) {
+  bool terms(Factor &g, const Factor *&f, const Factor *last, Chain *all) {
     const int64_t count = g.type;
     std::vector<Chain> each(static_cast<size_t>(count));
     for (Chain &c : each)
@@ -551,6 +679,10 @@ struct Maker {
       if (!same)
         return no("terms that are not alike");
     }
+    const Triple &end = one.grid.back();
+    if ((g.out_rank < dims || end != grid_of(g.out, g.out_rank)) &&
+        !apart(g.out, &g.out_rank, nullptr, end, g.axes[0]))
+      return no("the spatial axes are taken apart");
     // Where the images of the terms lie among those of the whole, and back.
     const auto shared = [&](const int64_t *n, int64_t rank, int64_t axis, bool in) {
       const int64_t lead = rank - dims, images = product(n, lead);
@@ -586,7 +718,7 @@ struct Maker {
       t.outer *= count;
       t.reals *= count;
       if (t.kind == Token::POINT || t.kind == Token::MIX || t.kind == Token::MOVE || t.kind == Token::REAL ||
-          t.kind == Token::ROLL) {
+          t.kind == Token::ROLL || t.kind == Token::PICK) {
         t.terms.clear();
         for (const Chain &c : each)
           t.terms.push_back(c.tokens[k]);
@@ -640,28 +772,43 @@ struct Maker {
       for (int d = 0; d < 3; ++d)
         if (tokens[k].turns(d) && window[k].n[d] != grid[k][d])
           return no("a part of an image that goes round");
+      for (int d = 0; d < 3; ++d)
+        if (tokens[k].turns(d))
+          window[k + 1].lo[d] = 0, window[k + 1].n[d] = grid[k + 1][d];
     }
     for (size_t k = 0; k <= n; ++k) {
       window[k] = meet(window[k], needed[k]);
       if (*std::min_element(window[k].n.begin(), window[k].n.end()) <= 0)
         return no("an empty array");
+      if (k > 0 && tokens[k - 1].kind == Token::PICK && window[k].n != tokens_whole(k))
+        return no("a part of the samples");
     }
     return true;
+  }
+  /// The window behind a pick, whole along the axes of its table.
+  Triple tokens_whole(size_t k) const {
+    Triple n = window[k].n;
+    for (int d = 0; d < 3; ++d)
+      if (tokens[k - 1].turns(d))
+        n[d] = grid[k][d];
+    return n;
   }
 
   bool alone(size_t from, size_t to) const { // every image by itself
     for (size_t k = from; k < to; ++k)
       if (tokens[k].wider || tokens[k].narrower || tokens[k].kind == Token::MIX ||
           tokens[k].kind == Token::LINE || tokens[k].kind == Token::MOVE ||
-          tokens[k].kind == Token::ROLL)
+          tokens[k].kind == Token::ROLL || tokens[k].kind == Token::PICK)
         return false;
     return true;
   }
   /// Whether a pass takes weights where it loads and stores.
-  static bool holds(Pass::Kind k) { return k == Pass::LINE || k == Pass::MATRIX; }
+  static bool holds(Pass::Kind k) {
+    return k == Pass::LINE || k == Pass::MATRIX || k == Pass::PICK;
+  }
   bool plain(size_t k) const {
     return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE &&
-           tokens[k].kind != Token::ROLL;
+           tokens[k].kind != Token::ROLL && tokens[k].kind != Token::PICK;
   }
   size_t next_core(size_t k) const {
     while (k < tokens.size() && plain(k))
@@ -684,6 +831,8 @@ struct Maker {
         cores.push_back({Pass::LINE, k, end});
       } else if (t.kind == Token::ROLL) {
         cores.push_back({Pass::COPY, k, end});
+      } else if (t.kind == Token::PICK) {
+        cores.push_back({Pass::PICK, k, end});
       } else {
         // A matrix, then what lies along its rows, then one back.
         const size_t other = next_core(end);
@@ -916,8 +1065,15 @@ struct Maker {
       for (int64_t j = 0; j < n; ++j) {
         Pass q = p;
         q.load.image = loads(d.load, d.core, j, &q.load.weights);
-        if (d.kind == Pass::INNER) {
+        if (d.kind == Pass::INNER)
           stores(d.core + 1, d.end - 1, j, &q.middle);
+        if (d.kind == Pass::PICK) {
+          int64_t image = j;
+          const Token &t = tokens[d.core].term(image, tokens[d.core].before);
+          q.table = t.table;
+          q.forward = t.forward;
+          q.grid = t.forward ? grid[d.core] : grid[d.end];
+          q.samples = t.forward ? grid[d.end] : grid[d.core];
         }
         q.store.image = stores(d.end, d.store, j, &q.store.weights);
         all->push_back(std::move(q));
@@ -1052,7 +1208,7 @@ struct Maker {
       for (Pass &p : all[s]) {
         const int64_t part = owner[which++];
         bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
-                    p.first == p.then;
+                    p.first == p.then && p.kind != Pass::PICK;
         if (s > 0) {
           for (int64_t c = 0; c < p.count; ++c)
             ++readers[first[s - 1] + p.load.image + c * p.load.step];

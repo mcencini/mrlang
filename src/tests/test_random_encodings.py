@@ -557,7 +557,8 @@ def said(seed, draw=draw):
     return f"case {seed}: {at} {shapes}"
 
 
-@pytest.mark.parametrize("seed", [210491])  # frames of a line, kernels, slabs of coils
+# Frames of a line, kernels, slabs of coils; segments merged in front of slabs of coils.
+@pytest.mark.parametrize("seed", [210491, 1400050])
 def test_encodings_that_were_wrong_once(seed):
     off, close = differences(seed)
     assert max(off.values()) < close, (off, said(seed))

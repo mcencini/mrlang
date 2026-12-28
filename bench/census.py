@@ -123,7 +123,8 @@ def cuts(op, device) -> list[dict]:
     apart = _between_maps([s.op for s in steps])
     behind, done = {}, 0  # how many factors lie behind a step
     for s in plan.steps:
-        behind[id(s)] = done = done + len(s.op._factors())
+        inner = s.op.op if name(s.op) == "Composed" else s.op
+        behind[id(s)] = done = done + len(inner._factors())
     whole = done == len(op._factors())
     for a, b, coils in zip(steps, steps[1:], apart, strict=False):
         held = math.prod(a.op.oshape)
@@ -133,6 +134,8 @@ def cuts(op, device) -> list[dict]:
             why = "chosen"
         elif not coils:
             why = "images"
+        elif whole and _in_turns(op, behind[id(a)]):
+            why = "turns"
         elif (held == math.prod(op.ishape) and _all_move(steps, a, True)) or (
             held == math.prod(op.oshape) and _all_move(steps, b, False)
         ):
@@ -141,8 +144,6 @@ def cuts(op, device) -> list[dict]:
             why = "blocks"
         elif most == held and (_pointwise(a.op) or _pointwise(b.op)):
             why = "data"
-        elif whole and _in_turns(op, behind[id(a)]):
-            why = "turns"
         elif _apply._native(a.op) or _apply._native(b.op):
             why = "native"
         else:

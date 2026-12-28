@@ -10,6 +10,7 @@ import ctypes
 import math
 import os
 import weakref
+from itertools import pairwise
 
 import torch
 
@@ -17,6 +18,7 @@ from . import _runtime
 from ._call import extension
 from ._linop import (
     FFT,
+    Diagonal,
     LinearOperator,
     Mix,
     Multiply,
@@ -29,9 +31,8 @@ from ._linop import (
 )
 
 #: ``Factor::Kind`` of compose.h.
-WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL = range(
-    11
-)
+WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
+ORDER, SCALE, TERMS, END, ROLL, GATHER = range(6, 12)
 CENTRED, CORNER, PACKED = 1, 2, 4
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
@@ -82,6 +83,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     it does not know.  ``held``: the arrays that must live as long."""
     from ._algebra import Identity, _Block, _Scale
     from ._coils import Served
+    from ._sampled import Sampled
     from ._shape import Permute, Reshape, Roll
 
     adjoint = False
@@ -169,10 +171,71 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         rolled = _record(ROLL, adjoint, *shapes, axis=f.axis)
         rolled[3] = f.shift
         return [rolled]
+    if type(f) is Sampled:
+        return _gathered(f, device, held, adjoint)
     if type(f) is _Scale:
         value = f.value.conjugate() if adjoint else f.value
         return [_scaled(value, f.oshape, device, held)]
     return None
+
+
+def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
+    """Samples from places of the grid: the frames of the table and what is in them lie
+    on two of its axes, or all on one.  A basis is a weight for every coefficient, and
+    the coefficients add up."""
+    from ._autograd import live
+
+    adjoint ^= f.adjoint
+    back = len(f.rest)
+    if live(f) or not 1 <= f.d + back <= 3 or 0 in (*f.ishape, *f.oshape):
+        return None
+    *table, w, basis = f._here(device)
+    place, reached, start, entries = table
+    if place.dtype != torch.int32 or not all(_there(t, device) for t in table):
+        return None
+    count, batch = place.numel(), f.batch
+    frames = 1 if basis is None else f._entries[0]
+    # The frames lie on an axis of their own where there is one left.
+    axes = max(f.d, 2) if frames > 1 and back < 2 else f.d
+    laid = f._entries
+    if len(laid) != axes:
+        laid = (*[1] * (axes - 2), frames, count // frames)
+        laid = laid if axes > 1 else (count,)
+    made = (*laid, *f.rest)
+    spatial = (*[1] * (axes - f.d), *f.spatial)
+    some = () if basis is None else (basis.shape[1],)
+    front = len(batch) + len(some)
+    if front + len(made) + 1 > 8:
+        return None
+    held += table
+    strides = [reached.data_ptr(), start.data_ptr(), entries.data_ptr(), len(reached)]
+    shapes = (*batch, *some, *spatial), (*batch, *some, *made)
+    given = place.data_ptr(), axes, strides
+    out = [_record(GATHER, adjoint, *shapes, weights=given, axis=front)]
+    ones, shape = [1] * back, (*batch, *made)
+    if basis is not None:
+        each = basis.T.conj().resolve_conj()
+        if axes == 1:
+            each = each[:, :, None].expand(-1, -1, count // frames)
+            each = each.reshape(*some, *[1] * len(batch), count, *ones)
+        else:
+            each = each.reshape(*some, *[1] * (front + axes - 3), frames, 1, *ones)
+        each = each.contiguous()
+        held.append(each)
+        turned = (*some, *shape)
+        first = (len(batch), *range(len(batch)), *range(front, front + len(made)))
+        if adjoint:
+            order = sorted(range(len(first)), key=first.__getitem__)
+            out.append(_record(ORDER, False, turned, shapes[1], axes=order))
+        else:
+            out.append(_record(ORDER, False, shapes[1], turned, axes=first))
+        weights = _laid(each, turned)
+        out.append(_record(WEIGHTS, not adjoint, shape, turned, weights=weights))
+    if w is not None:
+        w = w.reshape(*laid, *ones)
+        held.append(w)
+        out.append(_record(WEIGHTS, adjoint, shape, shape, weights=_laid(w, shape)))
+    return out[::-1] if adjoint else out
 
 
 def _scaled(value, shape, device, held: list, alone: bool = True) -> list[int]:
@@ -274,13 +337,20 @@ class Composed(LinearOperator):
         return out
 
 
+def _pointwise(f: LinearOperator) -> bool:
+    """Whether ``f`` multiplies the entries where they are, or renames axes."""
+    f = f.op if isinstance(f, _Adjoint) else f
+    return isinstance(f, Diagonal) or getattr(f, "_view", False)
+
+
 def _apart(op: LinearOperator, device: torch.device) -> bool:
     """Whether the kernels there are would leave more than an image or the data between
-    two of them: the images of all coils, as a rule."""
+    two of them: the images of all coils, as a rule.  As much as the data counts too
+    where more than weights lies on both sides: a whole pass more over all coils."""
     from . import _apply
 
     order = list(reversed(op._factors()))
-    ends = max(math.prod(op.ishape), math.prod(op.oshape))
+    least, ends = sorted((math.prod(op.ishape), math.prod(op.oshape)))
     at, runs = 0, [[]]
     for f in order:
         if _apply._native(f):
@@ -291,12 +361,17 @@ def _apart(op: LinearOperator, device: torch.device) -> bool:
     for run in runs:
         held = [math.prod(f.oshape) for f in run]
         at += len(run)
-        if len(run) > 1 and max(held[:-1]) > ends:
+        if len(run) > 1 and max(held[:-1]) >= (ends if ends > least else ends + 1):
             if not _apply._there(_apply._product(run), device, dtype):
                 kernels = _apply._runs(run, device, dtype)
                 cuts = extension().cuts(tuple(held[:-1]), kernels)
                 if not cuts or max(held[c - 1] for c in cuts) > ends:
                     return True
+                parts = [run[a:b] for a, b in pairwise([0, *cuts, len(run)])]
+                more = [not all(map(_pointwise, p)) for p in parts]
+                for c, both in zip(cuts, pairwise(more), strict=True):
+                    if held[c - 1] == ends > least and all(both):
+                        return True
         if run and at < len(order) and held[-1] > ends:
             return True
     return False

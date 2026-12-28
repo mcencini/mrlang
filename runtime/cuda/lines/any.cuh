@@ -329,4 +329,83 @@ struct AnyEach {
 	}
 };
 
+/* The places of three axes from their number, over the axes that a table is about or over
+ * the others (extents of one there). */
+struct Places {
+
+	unsigned n1, n2;
+
+	MRLANG_DEVICE void at(size_t k, unsigned& a, unsigned& b, unsigned& c) const
+	{
+		a = (unsigned)(k / n2 / n1);
+		b = (unsigned)(k / n2 % n1);
+		c = (unsigned)(k % n2);
+	}
+};
+
+/* Samples from the places of a grid that a table names (compose::Table), and back: every
+ * place adds up what came from it, so that none is written twice. */
+struct AnyPick {
+
+	Side in, out;
+	const int *place, *reached, *start, *entries;
+	Places grid, samples, rest;
+	size_t each;		/* places of the axes beside the table's */
+	unsigned forward;
+	cplx scale;
+
+	MRLANG_DEVICE cplx read(size_t from, const Places& of, unsigned a, unsigned b, unsigned c) const
+	{
+		unsigned i, j, k;
+
+		of.at(from, i, j, k);
+		return in.w(in.p[in.at(a + i, b + j, c + k)], 0, a + i, b + j, c + k);
+	}
+
+	MRLANG_DEVICE char load(size_t) const { return 0; }
+	MRLANG_DEVICE void store(size_t g, char) const
+	{
+		const size_t which = g / each;
+		unsigned a, b, c, i, j, k;
+		cplx v = czero();
+
+		rest.at(g % each, a, b, c);
+
+		if (0 != forward) {
+
+			if (place[which] >= 0)
+				v = read((size_t)place[which], grid, a, b, c);
+
+			samples.at(which, i, j, k);
+
+		} else {
+
+			for (int e = start[which]; e < start[which + 1]; e++)
+				v = cadd(v, read((size_t)entries[e], samples, a, b, c));
+
+			grid.at((size_t)reached[which], i, j, k);
+		}
+
+		a += i, b += j, c += k;
+		v = cmul(out.w(v, 0, a, b, c), scale);
+
+		cplx* const to = out.p + out.at(a, b, c);
+
+		*to = (0 != out.adds) ? cadd(*to, v) : v;
+	}
+};
+
+/* Zeros in what a pass writes. */
+struct AnyZero {
+
+	Side out;
+	unsigned n1, n2;
+
+	MRLANG_DEVICE char load(size_t) const { return 0; }
+	MRLANG_DEVICE void store(size_t g, char) const
+	{
+		out.p[out.at((unsigned)(g / n2 / n1), (unsigned)(g / n2 % n1), (unsigned)(g % n2))] = czero();
+	}
+};
+
 } // namespace
