@@ -200,6 +200,14 @@ class ProximalBlock(nn.Module):
         """The image of a state."""
         return state.x
 
+    #: The arrays of a state that are zero where ``start`` was not given an image, and
+    #: worth knowing as such: nothing is done to them (``Native.zeros``).
+    _nothing: tuple[str, ...] = ()
+
+    def zeros(self, state) -> list[torch.Tensor]:
+        """``_nothing`` of a state that starts from zero."""
+        return [getattr(state, name) for name in self._nothing]
+
     #: Whether steps may be one list with those before and after them: a list has at
     #: most one linear solve.
     _joins = False
@@ -259,13 +267,16 @@ class ProximalBlock(nn.Module):
         native = isinstance(self._tape(state, normal), _tape.Native)
         return self.measures and native and self._spends()
 
-    def _advance(self, state, normal, last: bool, theirs=None, far=None):
+    def _advance(self, state, normal, last: bool, theirs=None, far=None, zeros=None):
         """``theirs``: given by who has all the steps and shows nobody a state
         between them, so its memory is the next step's, but for these arrays: what
         the caller gave to ``start``.  ``far``: a list of two numbers the tape adds
-        to, see its ``moved``."""
+        to, see its ``moved``.  ``zeros``: the arrays of ``state`` that are zero, of
+        which those of the new one are left."""
         t = self._tape(state, normal)
         t.far = far
+        if zeros:
+            t.zeros = set(map(id, zeros))
         inner = theirs is not None and isinstance(t, _tape.Native)
         inner = inner and isinstance(normal, LinearOperator) and self._spends()
         t.inner = inner and not last
@@ -279,7 +290,11 @@ class ProximalBlock(nn.Module):
         made = t.finish((self.finish if last else self.iterate)(t, state))
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
-        return dataclasses.replace(state, **made)
+        state = dataclasses.replace(state, **made)
+        if zeros:
+            there = {id(getattr(state, f.name)) for f in dataclasses.fields(state)}
+            zeros[:] = [v for v in zeros if id(v) in there]
+        return state
 
 
 def each_of(prior) -> list:
@@ -449,7 +464,7 @@ class ISTBlock(ProximalBlock):
         z = t.prox(self.prior_at(0, s.k), s.x, tau)
         return {"x": t.sum((1.0, z), (-tau, t.normal(z)), (tau, s.b))}
 
-    _joins = True
+    _joins, _nothing = True, ("x",)
 
     def _ending(self, t, state: State):
         k = max(state.k - 1, 0)
@@ -467,6 +482,7 @@ class FISTABlock(ISTBlock):
     ``hogwild`` halves the step after 10 iterations, 20 more, 40 more, ..."""
 
     stationary = False  # the momentum grows
+    _nothing = "x", "previous"
 
     @dataclasses.dataclass(frozen=True)
     class State(ISTBlock.State):
