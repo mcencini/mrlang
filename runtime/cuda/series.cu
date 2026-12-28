@@ -14,6 +14,8 @@ using namespace mrlang_series;
 extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cuda_samples(const cx *in, const cx *, cx *out, cx *, const Samples *given, void *queue) {
   const Samples &q = *given;
+  if (!q.S)
+    return 1;
   switch (rows_of(q, Seen::HELD)) {
   case 0:
     return spoked<16>(q, Seen(), in, out, queue);

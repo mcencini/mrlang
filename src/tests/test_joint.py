@@ -930,11 +930,13 @@ def test_few_samples_an_image(weighted, device, monkeypatch):
 
 
 @pytest.mark.parametrize("shape", [(32, 48), (45, 37)])
-@pytest.mark.parametrize("known", [False, True])
-@pytest.mark.parametrize("where", ["cpu", "card on the host"])
+@pytest.mark.parametrize(
+    "where, known", [("cpu", False), ("cpu", True), ("card on the host", True)]
+)
 def test_few_samples_against_the_sum(where, known, shape, tmp_path):
     """runtime/series.h (`Samples`) against the plain sum over the voxels, by
-    the host's module and by the card's kernels compiled for the host."""
+    the host's module and by the card's kernels compiled for the host.  On a card the
+    images of single coils are there only within a kernel with a model inside."""
     import ctypes
     import math
 
