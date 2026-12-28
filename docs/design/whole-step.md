@@ -143,11 +143,11 @@ Ten iterations on an A40, 8 coils, random lines, ms an iteration and MiB beside 
 | FISTA, wavelets in the plane, a phase | 2.03, 46 / 4.33, 137 | 13.1, 276 / 6.72, 246 | 35.8, 652 / 15.5, 354 |
 | the same, real images | 2.01, 46 / 4.89, 155 | 13.1, 276 / 7.73, 274 | 35.7, 652 / 17.0, 386 |
 
-For the thin volume the formula alone had taken cuFFT with callbacks for the places, told
-1.34 ms where some 3.5 were needed; with trials allowed (`MRLANG_WISDOM`) it should
-find the planes. Four shots with a phase each were 1.1 to 5.5 times slower by places
-there, because one place was taken after the other; now as many as fill a kernel are.
-That has not been timed yet.
+The default takes the faster column in all of these, within 0.1 ms an iteration (489f3540).
+Four shots with a phase each: CG 31.6 to 24.3 ms at 192^3 and 73.9 to 55.9 at 256^3, wavelets
+33.7 to 22.8 and 83.9 to 52.4; 192^3 holds more (378 to 580 MiB), 256^3 less (896 to 752).
+At 32 x 192 x 192 places take 1.65 ms with trials allowed (`MRLANG_WISDOM`) for 3.85: the
+formula alone picks a poor block for thin volumes.
 
 ### What a training step holds
 
