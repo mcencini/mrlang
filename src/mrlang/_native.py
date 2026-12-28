@@ -369,6 +369,7 @@ class Program:
         single = pool.dtype == torch.complex64 and self.device.type == "cpu"
         self._tune = host_settings() if single else None  # of the line kernels
         self._pieces: set[int] = set()  # steps on parts of arrays
+        self._series = False  # whether they are those of one image of many
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
@@ -394,11 +395,13 @@ class Program:
         if self.pool.dtype == torch.complex64:
             found = _items.apart(op, self.device)
             if found is not None and found.block is not None:
-                self._add(found.block, x, y)  # a series, an image after the other
+                self._series = True  # an image after the other
+                self._add(found.block, x, y)
+                self._series = False
                 return
             from . import _places  # made on top of this
 
-            if _places.alone_in_solves(op, self.device):
+            if _places.alone_in_solves(op, self.device, self._series):
                 self._through(op, x, y, "runs a few places at a time")
                 return
         apart = _apply._parts(op, self.device, self.pool.dtype) is not None

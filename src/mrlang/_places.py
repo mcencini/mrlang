@@ -298,11 +298,12 @@ def alone(op: LinearOperator, x: torch.Tensor, out=None, add=False):
         return out
 
 
-def alone_in_solves(op: LinearOperator, device) -> bool:
+def alone_in_solves(op: LinearOperator, device, series: bool = False) -> bool:
     """Whether a solver that has its arrays as they lie takes this product so too.  Not
-    that of one image, whose kernel does part of the solver's sums meanwhile."""
+    that of its only image, whose kernel does part of the solver's sums meanwhile;
+    that of one of a ``series`` does not."""
     with _alone(op, device) as made:
-        return made is not None and made.count > 1
+        return made is not None and (series or made.count > 1)
 
 
 @contextlib.contextmanager
