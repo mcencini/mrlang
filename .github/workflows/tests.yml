@@ -2,6 +2,8 @@ name: tests
 
 on:
   pull_request:
+    # What no test reads: the proofs have a workflow of their own.
+    paths-ignore: [verification/**, docs/**, .github/workflows/formal-verification.yml]
   push:
     branches: [main]
 
@@ -14,46 +16,68 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Test the native ABI of the checked-out tree, even if a PR has not changed
-  # NUFFT itself. Build once (not once per shard) and share only this run's
-  # artifact: the tracked binaries can predate an ABI change on main.
-  host-nufft:
+  # Everything the tests load, built from the commit they test: the repository carries
+  # no library.  Built once for all parts, in three jobs side by side.  What was compiled
+  # before is found by its content (`MRLANG_OBJECTS`: src/mrlang/_compile.py and
+  # tools/objects.py), so a change compiles the kernels it changes and no others.
+  libraries:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [kernels, lines, modules]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/compiler
+      - uses: actions/cache/restore@v4
+        if: matrix.what != 'modules'
         with:
-          python-version: "3.12"
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy
-      - name: Build host NUFFT from source
+          path: build/objects
+          key: host-${{ matrix.what }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: host-${{ matrix.what }}-
+      - name: Build
+        id: build
         env:
-          CMAKE_BUILD_PARALLEL_LEVEL: 2
-          NVCC: ""
+          CMAKE_BUILD_PARALLEL_LEVEL: 4
         run: |
-          python tools/build_nufft.py build/host-nufft
-          git rev-parse 'HEAD^{tree}' > build/host-nufft/SOURCE_TREE
-          cd build/host-nufft
-          for level in x86-64 x86-64-v3 x86-64-v4; do
-            test -s "nufft_cpu_$level.so"
-          done
-          sha256sum nufft_cpu_{x86-64,x86-64-v3,x86-64-v4}.so > SHA256SUMS
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects" out=build/libraries
+          mkdir -p $out $MRLANG_OBJECTS && touch build/started
+          trap 'echo "long=$((SECONDS > 900))" >> "$GITHUB_OUTPUT"' EXIT
+          case ${{ matrix.what }} in
+            kernels)
+              python tools/build_kernels.py --host $out
+              # The compiler itself, which the tests call.
+              cp build/compiler/lib/Rewriter/rewrite_cpu.so $out/
+              mkdir -p $out/compiler && cp build/compiler/mrlang-opt $out/compiler/ ;;
+            lines)
+              python tools/build_lines.py --host $out ;;
+            modules)
+              pip install cmake numpy
+              python tools/build_nufft.py $out
+              python tools/build_modules.py $out ;;
+          esac
+          git rev-parse 'HEAD^{tree}' > $out/SOURCE_TREE.${{ matrix.what }}
+          tar -C $out -cf build/${{ matrix.what }}.tar .
+          find build/objects -type f ! -newer build/started -delete
+      # Pull requests read what main keeps.  Their own is kept only from a long build, as
+      # the whole repository has 10 GB for all of them.
+      - uses: actions/cache/save@v4
+        if: always() && matrix.what != 'modules' && (github.event_name == 'push' || steps.build.outputs.long == '1')
+        with:
+          path: build/objects
+          key: host-${{ matrix.what }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
-          name: host-nufft-${{ github.sha }}
-          path: build/host-nufft/
-          retention-days: 7
+          name: host-${{ matrix.what }}
+          path: build/${{ matrix.what }}.tar
+          retention-days: 3
           if-no-files-found: error
-          overwrite: true  # the same exact tree on a full workflow rerun
+          overwrite: true  # the same tree when the whole run is started again
 
   # One after the other the files take three hours.  A pull request into another one's
   # branch runs those that its change touches: that branch's own runs them all.
   core:
-    needs: host-nufft
+    needs: libraries
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -66,6 +90,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Tests compile kernels with it, for the host and as a card's text.
       - name: Install LLVM and MLIR 18
         run: |
           sudo apt-get update
@@ -76,25 +101,18 @@ jobs:
           pip install pytest ziglang numpy mri-nufft
       - uses: actions/download-artifact@v4
         with:
-          name: host-nufft-${{ github.sha }}
-          path: build/host-nufft
-      - name: Install this run's host NUFFT
+          pattern: host-*
+          path: build/libraries
+          merge-multiple: true
+      - name: Install this commit's libraries
         run: |
-          test "$(cat build/host-nufft/SOURCE_TREE)" = "$(git rev-parse 'HEAD^{tree}')"
-          (cd build/host-nufft && sha256sum --strict -c SHA256SUMS)
-          # A packed shipped module can also mask a rebuilt one at load time.
-          rm -f src/mrlang/_kernels/nufft_cpu_*.so*
-          cp build/host-nufft/nufft_cpu_{x86-64,x86-64-v3,x86-64-v4}.so src/mrlang/_kernels/
-      - name: Build the compiler
-        run: |
-          cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
-          cmake --build build/compiler
-          # The rules, the planner and the runtime of this commit, not of the shipped
-          # libraries: kernels written by its compiler call its runtime.
-          cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
-          python tools/build_modules.py src/mrlang/_kernels --only call dictionary formula networks perk real_filter similar solvers solvers64 voxel_basis
-          PYTHONPATH=src python -c "import pathlib, mrlang._compile as c; c.build_runtime('cpu', pathlib.Path('src/mrlang/_kernels/runtime_cpu.so'))"
+          for what in kernels lines modules; do
+            tar -C src/mrlang/_kernels -xf build/libraries/$what.tar
+            test "$(cat src/mrlang/_kernels/SOURCE_TREE.$what)" = "$(git rev-parse 'HEAD^{tree}')"
+          done
+          mkdir -p build/compiler && mv src/mrlang/_kernels/compiler/mrlang-opt build/compiler/
+          rmdir src/mrlang/_kernels/compiler
+          build/compiler/mrlang-opt --version
       - name: Fresh whole encodings and gradients with the rebuilt NUFFT
         if: matrix.part == 0
         env:
@@ -140,7 +158,7 @@ jobs:
       - name: Compiler tests
         if: matrix.part == 0
         run: python -m pytest -q compiler/test
-      - name: Frontend tests on the shipped kernels
+      - name: Frontend tests on this commit's kernels
         working-directory: src
         env:
           PYTHONPATH: .

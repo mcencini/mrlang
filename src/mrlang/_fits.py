@@ -6,11 +6,13 @@ places at hand alone, as ``_places.py`` does for linear solves."""
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import torch
 
 from . import _items, _layout, _places, _stream
+from ._algebra import _Block
 from ._call import extension
 from ._linop import FFT, Diagonal, LinearOperator, Pad
 from ._nlop import NonlinearOperator
@@ -23,7 +25,7 @@ class _Series(_layout.Flat):
 
     def __init__(self, flats: list[_layout.Flat], shape) -> None:
         first = flats[0]
-        between = torch.stack([f.between for f in flats])[:, None]
+        between = torch.stack([f.between for f in flats])
         how = first.centred, first.corner
         super().__init__(
             *(first.coils, first.order, first.maps, first.pairs, between, how),
@@ -32,6 +34,14 @@ class _Series(_layout.Flat):
         self.count, self._shape = len(flats), tuple(shape)
 
     def around(self, maps: torch.Tensor, between: torch.Tensor) -> LinearOperator:
+        """An image after the other, each by the kernel of a volume that a solve goes
+        through a few places at a time (runtime/cuda/lines/plane.cuh): no line kernel
+        has a pattern for every image beside maps that they share.  Small ones together
+        on a processor."""
+        points = self.coils * maps.shape[1] * math.prod(self.image[1:])
+        if extension().series_apart(maps.device.type == "cuda", points):
+            ones = [(1.0, super(_Series, self).around(maps, w)) for w in between]
+            return _Block(ones, 0, 0, inew=True, onew=True)
         image = (self.count, maps.shape[1], *self.image[1:])
         full = (self.coils, *image)
         wide = (*full[:-2], *between.shape[-2:])
@@ -40,7 +50,7 @@ class _Series(_layout.Flat):
         A = flat @ D
         if self.corner is not None:
             A = flat @ Pad(full, wide, corner=self.corner) @ D
-        return A.H @ Diagonal(between, wide) @ A
+        return A.H @ Diagonal(between[:, None], wide) @ A
 
 
 def _series(normal: LinearOperator) -> _Series | None:
@@ -63,11 +73,11 @@ def _series(normal: LinearOperator) -> _Series | None:
 
 
 class _Ordered(NonlinearOperator):
-    """A model whose images have their axes in another order."""
+    """A model whose images, of ``shape``, have their axes in another order."""
 
-    def __init__(self, model: NonlinearOperator, order: tuple[int, ...]) -> None:
+    def __init__(self, model: NonlinearOperator, shape, order: tuple[int, ...]) -> None:
         self.model, self.ishape = model, model.ishape
-        self.turn = Permute(model.oshape, order)
+        self.turn = Permute(shape, order)
         self.oshape = self.turn.oshape
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
@@ -81,9 +91,10 @@ class _Ordered(NonlinearOperator):
 class Fits:
     """The fits of all places of ``problem``, a ``_model._Problem``.  The images of a
     part have their axes in the ``order`` of ``parts``' operator, the places along
-    ``axis`` of the image."""
+    ``axis`` of the image; ``model`` is as it was when the fit began."""
 
-    def __init__(self, problem, parts, order, axis, held: float, prior=None) -> None:
+    def __init__(self, problem, model, parts, order, axis, held, prior=None) -> None:
+        self.model = model
         self.problem, self.parts, self.order = problem, parts, order
         self.axis, self.held, self.prior = axis, held, prior
 
@@ -93,21 +104,21 @@ class Fits:
         parts, problem, size = self.parts, self.problem, self.parts.size
         out = torch.empty_like(x0, memory_format=torch.contiguous_format)
 
-        def few(v, at):
-            return None if v is None else v.narrow(1 + self.axis, at, size)
+        def few(v, at, ahead=self.model._ahead):
+            return None if v is None else v.narrow(ahead + self.axis, at, size)
 
         b = problem.b
         like = b[:1].narrow(1 + self.axis, 0, 1).expand(len(b), *b.shape[1:])
-        like = few(like, 0)
+        like = few(like, 0, 1)
         again = _places.replay([] if self.prior is None else [self.prior])
         with _stream.reserve(like, self.held):
             for at in parts.starts():
                 again()
-                model = problem.inner._voxels(self.axis, at, size)
+                model, images = self.model._voxels(self.axis, at, size), few(b, at, 1)
                 if self.order != tuple(range(b.dim())):
-                    model = _Ordered(model, self.order)
+                    model = _Ordered(model, images.shape, self.order)
                 encoding = SimpleNamespace(N=parts.at(at))
-                images = few(b, at).permute(self.order).contiguous()
+                images = images.permute(self.order).contiguous()
                 part = problem.part(model, encoding, images)
                 x = run(
                     part, few(x0, at), few(centre, at), size / parts.count, self.prior
@@ -132,9 +143,9 @@ def plan(problem, x0: torch.Tensor, products: int, prior=None) -> Fits | None:
     if not extension().may_part(products, asked):
         return None
     b, normal = problem.b, problem.E.N
-    if {x0.dtype, b.dtype} != {torch.complex64} or b.dim() != 4:
+    if x0.dtype.to_complex() != torch.complex64 or b.dtype != torch.complex64:
         return None
-    if problem.inner._voxels(0, 0, 1) is None:
+    if {x0.dim(), b.dim()} != {4}:
         return None
     inner, real, weight = _layout.about_image(normal)
     if real is not None:
@@ -144,15 +155,19 @@ def plan(problem, x0: torch.Tensor, products: int, prior=None) -> Fits | None:
         flat = _series(inner)
     if flat is None:
         return None
+    model = problem.inner._read_for(x0)
+    if model._voxels(0, 0, 1) is None:
+        return None
     # The axes of the volume in the order of the planes, the places the first.
     volume = [a - flat.lead for a in flat.order if a >= flat.lead]
     if prior is not None:
-        prior = _apart(prior, x0.shape, 1 + volume[0])
+        prior = _apart(prior, x0.shape, model._ahead + volume[0])
         if prior is None:
             return None
     card = b.device.type == "cuda"
     # Beside the data the images twice, their derivative, and seven of the unknowns.
-    held = 3 + len(x0) * (1 + 7 / len(b))
+    maps = x0.numel() / b[0].numel()
+    held = 3 + maps + 7 * maps * x0.element_size() / b.element_size() / len(b)
     budget = _stream.budget(b.device) if card else 0
     folds = card and _layout.folded(normal, b.device)
     size = extension().fits(
@@ -165,4 +180,4 @@ def plan(problem, x0: torch.Tensor, products: int, prior=None) -> Fits | None:
     series = type(flat) is _Series
     order = (0, *(1 + a for a in volume)) if series else tuple(flat.order)
     parts = _places.Places(flat, [], b, b.device, size, None, weight)
-    return Fits(problem, parts, order, volume[0], held, prior)
+    return Fits(problem, model, parts, order, volume[0], held, prior)

@@ -1,8 +1,9 @@
 # Platform wheels: built here, installed and tested on the platform they are
 # for, where no compiler is used.  See docs/design/packaging.md.
 #
-# A full run takes many runners, so on a pull request only the Linux x86-64
-# wheel is built unless the pull request carries the `all-platforms` label.
+# A run takes many runners for hours, so on a pull request there is one only if it
+# carries the label `wheels` (Linux x86-64) or `all-platforms`.  Every push to main has
+# one, on which the tests of the card's planning run too.
 #
 # macOS is outside the main matrix, in two jobs of its own at the end that
 # nothing waits for and whose failure does not fail the run: its runners are
@@ -32,10 +33,15 @@ permissions:
 
 concurrency:
   group: wheels-${{ github.ref }}
-  cancel-in-progress: true
+  # On main a run ends before the next one begins, of the newest commit by then.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   platforms:
+    if: >-
+      github.event_name != 'pull_request'
+      || contains(github.event.pull_request.labels.*.name, 'wheels')
+      || contains(github.event.pull_request.labels.*.name, 'all-platforms')
     runs-on: ubuntu-24.04
     outputs:
       all: ${{ steps.pick.outputs.all }}
@@ -70,8 +76,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/compiler
+      # A kernel whose form and compiler are unchanged is not compiled again (`Kept` in
+      # src/mrlang/_compile.py).
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/objects
+          key: kernels-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: kernels-${{ matrix.target }}-
       - name: Build kernels and runtimes
-        run: python tools/build_kernels.py --target ${{ matrix.target }} build/libs
+        run: |
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
+          mkdir -p $MRLANG_OBJECTS && touch build/started
+          python tools/build_kernels.py --target ${{ matrix.target }} build/libs
+          find build/objects -type f ! -newer build/started -delete
+      # Pull requests read what main keeps, and leave it the room.
+      - uses: actions/cache/save@v4
+        if: github.event_name != 'pull_request'
+        with:
+          path: build/objects
+          key: kernels-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Write the line-transform kernels' CUDA C++
         if: matrix.target == 'linux-x86_64'
         run: |
@@ -348,7 +371,7 @@ jobs:
   wheel:
     needs: [platforms, kernels, modules-linux, lines-linux, lines-host, rewriter-linux, rewriter-windows, modules-windows]
     # The Windows jobs are skipped when only Linux is built.
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !failure() && !cancelled() && needs.platforms.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -389,7 +412,7 @@ jobs:
   # sources are not on the path: the tests are copied aside first.
   test:
     needs: [platforms, wheel]
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !failure() && !cancelled() && needs.wheel.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -440,7 +463,7 @@ jobs:
   # The same wheel in a bare container: no compiler, no system OpenMP.
   test-bare:
     needs: [wheel]
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !failure() && !cancelled() && needs.wheel.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:

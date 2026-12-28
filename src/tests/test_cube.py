@@ -110,13 +110,17 @@ def test_a_solvers_sum_in_the_last_store(built):
 
 
 #: Volumes, and kernels: the last ones with sums that eight voxels share, in the pass
-#: that takes the image, before it, or in both.
+#: that takes the image, before it, or in both; and volumes thinner than their kernel,
+#: with frequencies that their grid does not have.
 MADE = [
     ((12, 128, 18), (6, 8, 4)),
     ((12, 96, 10), (6, 6, 4)),
     ((12, 96, 16), (6, 6, 8)),
     ((16, 128, 24), (4, 24, 16)),
     ((10, 128, 16), (4, 6, 8)),
+    ((8, 96, 16), (12, 12, 12)),
+    ((12, 96, 6), (9, 9, 9)),
+    ((8, 128, 10), (16, 16, 16)),
 ]
 
 

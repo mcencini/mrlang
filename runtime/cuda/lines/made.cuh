@@ -22,6 +22,11 @@ namespace mrlang_lines MRLANG_LOCAL {
 #define MRLANG_MADE_CACHE (1024 * 1024)
 #endif
 
+/* Coils whose maps are made in full at a time for a convolution along the readout. */
+#ifndef MRLANG_MADE_ALONG
+#define MRLANG_MADE_ALONG 4
+#endif
+
 /* How `fold_normal` goes: 0 as its products say, or for the tests always the one way
  * where it can: 1 maps in full, 2 folded before the coils, 3 the coils at the samples. */
 #ifndef MRLANG_MADE_WAY
@@ -1107,6 +1112,56 @@ int met_normal(const Folded& f, const Made& m, const MadeOf& maps, const Gathere
 	return 0;
 }
 
+/* A regular pattern with a convolution along the readout (`Folded::along_x`), which needs
+ * whole lines of it: the maps of a few coils at a time are made in full. */
+inline int made_along_normal(const Folded& given, const Made& m, const MadeOf& maps)
+{
+	const size_t rows = given.N[0] * given.N[1], nx = given.nx, V = rows * nx, T = 16;
+	const size_t coils = (given.coils < MRLANG_MADE_ALONG) ? given.coils : MRLANG_MADE_ALONG;
+	cplx* const full = (cplx*)mrlang_take(sizeof(cplx) * coils * V);
+	int code = 0;
+
+	if (nullptr == full)
+		return 1;
+
+	Folded f = given;
+
+	for (size_t from = 0; (0 == code) && (from < given.coils); from += coils) {
+
+		const size_t some = (given.coils - from < coils) ? given.coils - from : coils;
+
+		over_threads(some * ((nx + T - 1) / T), [&](size_t begin, size_t end) {
+
+			Working<cplx> made(rows * T);
+			Maker maker(maps.from, maps.by, T);
+
+			for (size_t t = begin; t < end; t++) {
+
+				const size_t c = t % some, x0 = t / some * T, wide = (nx - x0 < T) ? nx - x0 : T;
+
+				maker.make(from + c, x0, made.data());
+
+				for (size_t r = 0; r < rows; r++) {
+
+					cplx* const to = full + (c * rows + r) * nx + x0;
+
+					memcpy((void*)to, made.data() + r * T, sizeof(cplx) * wide);
+
+					if (m.scale)
+						weighted(to, m.scale + r * nx + x0, 1, wide);
+				}
+			}
+		});
+
+		f.coils = some;
+		code = folded_along_host(f, Maps{ full, V });
+		f.adds = true;
+	}
+
+	mrlang_give(full);
+	return code;
+}
+
 /* A regular pattern (fold.cuh) a few places of the readout at a time: these of
  * the image are taken out, every coil's maps of them are made and all short lines
  * go through these, and what they add up to is put back. */
@@ -1121,6 +1176,9 @@ inline int fold_normal(const Folded& f, const Made& m)
 		return 1;
 
 	const MadeOf maps(m, n);
+
+	if (nullptr != f.along_x)
+		return made_along_normal(f, m, maps);
 
 	const int way = MRLANG_MADE_WAY;
 	const double full = Gathered::cost_in_full(f, m);

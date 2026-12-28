@@ -67,6 +67,34 @@ def waits(events: list[dict]) -> list[tuple]:
     return [(us, *pair) for pair, us in found.most_common()]
 
 
+def recorded(run) -> list[dict]:
+    """What a card did in ``run()``."""
+    kinds = torch.profiler.ProfilerActivity
+    with torch.profiler.profile(activities=[kinds.CPU, kinds.CUDA]) as prof:
+        run()
+        torch.cuda.synchronize()
+    with tempfile.TemporaryDirectory() as work:
+        trace = pathlib.Path(work) / "trace.json"
+        prof.export_chrome_trace(str(trace))
+        return json.loads(trace.read_text())["traceEvents"]
+
+
+def report(name: str, events: list[dict], iters: int = 1, first: int = 0) -> None:
+    """The longest kernels and gaps, ms of one of ``iters`` iterations."""
+    rows, idle = grouped(events)
+    each = 1e-3 / iters
+    total = sum(r[-1] for r in rows) + idle
+    print(f"== {name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
+    for kernel, blocks, block, times, us in rows[: first or None]:
+        if us > 0.005 * total:
+            shape = f"up to {blocks:5d} blocks of {'x'.join(map(str, block))}"
+            took = f"{us * each:8.3f} ms {times / iters:7.1f} x"
+            print(f"{took} {us / times:8.1f} us, {shape}  {kernel}")
+    for us, before, after in waits(events):
+        if us > 0.005 * total:
+            print(f"{us * each:8.3f} ms idle from {before[:40]} to {after[:40]}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="+", choices=sorted(CASES), metavar="case")
@@ -91,26 +119,8 @@ def main():
             for _ in range(2):
                 run.apply()
             torch.cuda.synchronize()
-            kinds = torch.profiler.ProfilerActivity
-            with torch.profiler.profile(activities=[kinds.CPU, kinds.CUDA]) as prof:
-                run.apply()
-                torch.cuda.synchronize()
-        with tempfile.TemporaryDirectory() as work:
-            trace = pathlib.Path(work) / "trace.json"
-            prof.export_chrome_trace(str(trace))
-            events = json.loads(trace.read_text())["traceEvents"]
-        rows, idle = grouped(events)
-        each = 1e-3 / case.iters
-        total = sum(r[-1] for r in rows) + idle
-        print(f"== {case.name}: {total * each:.2f} ms, {idle * each:.2f} of them idle")
-        for kernel, blocks, block, times, us in rows[: args.first or None]:
-            if us > 0.005 * total:
-                shape = f"up to {blocks:5d} blocks of {'x'.join(map(str, block))}"
-                took = f"{us * each:8.3f} ms {times / case.iters:7.1f} x"
-                print(f"{took} {us / times:8.1f} us, {shape}  {kernel}")
-        for us, before, after in waits(events):
-            if us > 0.005 * total:
-                print(f"{us * each:8.3f} ms idle from {before[:40]} to {after[:40]}")
+            events = recorded(run.apply)
+        report(case.name, events, case.iters, args.first)
         sys.stdout.flush()
         del run, data
         torch.cuda.empty_cache()
