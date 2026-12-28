@@ -385,3 +385,53 @@ def test_images_need_no_memory_on_the_way(monkeypatch):
     problem = _model._Problem.__new__(_model._Problem)
     problem.E = None
     assert problem.normal(J)(x).shape == x.shape
+
+
+HOW = {"iters": 3, "cg_iters": 6}
+STEPS = HOW | {"alpha_min": 0.05}
+PRIOR = STEPS | {"prior": mr.priors.L1(0.01)}
+FITS = {
+    "steps alone": lambda *given: mr.irgnm(*given, **STEPS),
+    "with a search": lambda *given: mr.irgnm(*given, **STEPS, search=True),
+    "with a prior": lambda *given: mr.irgnm(*given, **PRIOR),
+    "with both": lambda *given: mr.irgnm(*given, **PRIOR, search=True),
+    "damped": lambda *given: mr.gauss_newton(*given, **HOW),
+    "steps refused": lambda F, y, x: mr.gauss_newton(F, y, 5 * x, **HOW),
+}
+
+
+@pytest.mark.parametrize("fit", FITS.values(), ids=FITS)
+def test_a_fit_holds_the_images_of_some_contrasts(monkeypatch, fit):
+    """The data is compared with those of a few contrasts at a time."""
+    x = numbers(5, 6, 8, 4)
+    F = encoding(x.shape[:-1], 9, 3) @ mr.SignalModel(ivim)
+    y = F(x)
+    start = 0.8 * torch.ones_like(x)
+    monkeypatch.setattr(_model._fits, "plan", lambda *_: None)  # else by places
+    whole = fit(F, y, start)
+    seen = []
+    signal = _formula.Formula.signal
+
+    def watched(self, x, first=0, count=None):
+        seen.append(count or self.contrasts)
+        return signal(self, x, first, count)
+
+    monkeypatch.setattr(_formula.Formula, "signal", watched)
+    two = 2 * 8 * math.prod(x.shape[:-1])
+    monkeypatch.setattr(_formula.Normal, "TOGETHER", {"cpu": two, "cuda": two})
+    # A start moved by a millionth changes the undamped ones as much.
+    assert rel(fit(F, y, start), whole) < 5e-4
+    assert set(seen) == {1, 2}
+
+
+def test_gradient_and_misfit_some_contrasts_at_a_time(monkeypatch):
+    x = numbers(5, 6, 8, 4)
+    M, N = mr.SignalModel(ivim), encoding(x.shape[:-1], 9, 3).N
+    s, J = M._evaluate_and_linearize(x)
+    b = N(M(0.9 * x))
+    r, wanted = b - N(s), float(torch.vdot(s.flatten(), (N(s) - 2 * b).flatten()).real)
+    monkeypatch.setattr(_formula.Normal, "TOGETHER", {"cpu": 0})
+    g, value = _formula.Normal(J, N).compare(b, True, True)
+    assert rel(g, J.H(r)) < 1e-6
+    assert abs(value - wanted) < 1e-5 * abs(wanted)
+    assert _formula.Normal(J, N).compare(b, False, False) == (None, 0.0)

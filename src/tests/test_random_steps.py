@@ -11,7 +11,7 @@ import random
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _tape, _turns
+from mrlang import _tape, _turns, uncertainty
 from test_blocks import Damp
 
 P = mr.priors
@@ -40,6 +40,8 @@ class State:
     x: tuple
     g: tuple
     b: torch.Tensor
+    #: What the linear solve goes on from: its solution, and what that leaves of b
+    r: tuple = ()
     k: int = 0
     plans: dict = dataclasses.field(default_factory=dict)
 
@@ -47,8 +49,10 @@ class State:
 def drawn(r: random.Random, images: int, fields: int) -> tuple[list, list]:
     """Operations on numbered arrays, the state's and the data first, and which of those
     they make are the next state."""
-    space = ["i"] * (images + 1) + ["g"] * fields
-    given, ops, solves = len(space), [], r.random() < 0.5
+    kinds = r.choices(KINDS, k=r.randint(2, 11))
+    solves = r.choice([None, "solve", "resume"]) if "solve" in kinds else None
+    space = ["i"] * (images + 1) + ["g"] * fields + ["i"] * (solves == "resume")
+    given, ops = len(space), []
     nets = r.random() < 0.15
 
     def pick(kind):
@@ -56,7 +60,7 @@ def drawn(r: random.Random, images: int, fields: int) -> tuple[list, list]:
         last = r.random() < 0.5 and len(space) > given
         return found[-1] if last else r.choice(found)
 
-    for kind in r.choices(KINDS, k=r.randint(2, 11)):
+    for kind in kinds:
         if kind == "sum":
             s = r.choice(space)
             by = [1.0, 1.0, -1.0, 0.0, "a", "b", "-a", round(r.uniform(-0.9, 0.9), 2)]
@@ -64,10 +68,15 @@ def drawn(r: random.Random, images: int, fields: int) -> tuple[list, list]:
             ops.append((kind, terms))
             space.append(s)
         elif kind == "solve":
-            if solves:  # a list has one at most
+            if solves == "solve":  # a list has one at most
                 ops.append((kind, pick("i"), r.choice([None, pick("i")])))
                 space.append("i")
-            solves = False
+            elif solves == "resume":
+                by = [1.0, -1.0, "a", "b", round(r.uniform(-0.9, 0.9), 2)]
+                terms = [(r.choice(by), pick("i")) for _ in range(r.randint(0, 3))]
+                ops.append((solves, terms))
+                space.append("i")
+            solves = None
         elif kind == "lift":
             x = pick("i") if "g" not in space or r.random() < 0.8 else None
             field = "g" in space and (x is None or r.random() < 0.7)
@@ -110,6 +119,7 @@ class Steps(mr.ProximalBlock):
         self.G = self.lifted.gradient
         self.images, self.fields = r.randint(1, 3), r.randint(0, 2)
         self.ops, self.made = drawn(r, self.images, self.fields)
+        self.resumes = any(kind == "resume" for kind, *_ in self.ops)
         self.a, self.b = (self.setting(r.uniform(0.1, 0.9)) for _ in range(2))
         system = r.choice([(None,), (self.G,), (None, self.G)])
         self.linear = _tape.LinearSolve(system, 25, 1e-12)
@@ -133,7 +143,14 @@ class Steps(mr.ProximalBlock):
         if self.moved:
             b, *x = (v * (1 + self.moved * cplx(*v.shape).real) for v in (b, *x))
             u = [v * (1 + self.moved * cplx(*v.shape).real) for v in u]
-        return State(tuple(x), tuple(u), b)
+        return State(tuple(x), tuple(u), b, self.known(normal, b))
+
+    def known(self, normal, b):
+        if not self.resumes:
+            return ()
+        x = b.detach().roll(1, -1)  # any image
+        rho = float(self.a.detach())
+        return x, _tape.Plain(normal).left(b.detach(), x, rho, self.linear)
 
     def output(self, state):
         return state.x[0]
@@ -141,13 +158,17 @@ class Steps(mr.ProximalBlock):
     def iterate(self, t, state):
         a, b = self.value(self.a), self.value(self.b)
         by = {"a": a, "b": b, "-a": (-1.0, a)}
-        v = [*state.x, state.b, *state.g]
+        v, r = [*state.x, state.b, *state.g, *state.r[:1]], state.r
         for kind, at, *more in self.ops:
             if kind == "sum":
                 v.append(t.sum(*((by.get(c, c), v[i]) for c, i in at)))
             elif kind == "solve":
                 near = None if more[0] is None else v[more[0]]
                 v.append(t.solve(v[at], a, self.linear, near))
+            elif kind == "resume":
+                terms = [(by.get(c, c), v[i]) for c, i in at]
+                r = t.resume(state.b, terms, a, self.linear, *state.r)
+                v.append(r[0])
             elif kind == "lift":
                 v.append(
                     t.lift(
@@ -171,11 +192,11 @@ class Steps(mr.ProximalBlock):
             self.largest = max(self.largest, *some)
         x, g = ([v[i] for i in some] for some in self.made)
         x = [t.sum((0.5, i)) for i in x] if self.halves else x
-        return {"x": tuple(x), "g": tuple(g)}
+        return {"x": tuple(x), "g": tuple(g), "r": r}
 
 
 def arrays(state):
-    return [*state.x, *state.g]
+    return [*state.x, *state.g, *state.r[:1]]
 
 
 class Case:
@@ -220,8 +241,11 @@ class Case:
         state = block.start(self.normal, b)
         for _ in range(self.count):
             state = block._advance(state, self.normal, False, (b,) if theirs else None)
-        g, loss = torch.Generator().manual_seed(3), 0.0
+        g, loss = torch.Generator().manual_seed(3), torch.zeros(())
+        r = random.Random(self.seed + 1)
         for v in arrays(state):
+            if r.random() < 0.3:  # nobody reads it
+                continue
             aim = torch.randn(v.shape, dtype=v.dtype, generator=g)
             loss = loss + (v * aim.conj()).real.sum()
         of = [b, block.a, block.b]
@@ -230,6 +254,16 @@ class Case:
             found = torch.autograd.grad(loss, of, allow_unused=True)
         pairs = zip(found, of, strict=True)
         return [torch.zeros_like(p) if v is None else v for v, p in pairs]
+
+    def outputs(self, native, given):
+        """The arrays the steps end with, for the data and those they start from."""
+        block, (b, *start) = self.block(native), given
+        x, g = start[: block.images], start[block.images :]
+        state = State(tuple(x), tuple(g), b, block.known(self.normal, b))
+        for _ in range(self.count):
+            state = block._advance(state, self.normal, False)
+        self.largest = block.largest
+        return tuple(arrays(state))
 
 
 def off(got, want):
@@ -279,3 +313,102 @@ def test_arrays_that_share_memory_change_no_number(part, monkeypatch):
             check(seed)
         except AssertionError as e:
             raise AssertionError(f"seed {seed}: {Case(seed).block(True).ops}") from e
+
+
+def inner(p, q):
+    pairs = zip(p, q, strict=True)
+    return sum(float(torch.vdot(a.flatten(), b.flatten()).real) for a, b in pairs)
+
+
+def check_changes(seed):
+    """The derivative ``J v`` that maps of uncertainty take, along changes ``v`` of the
+    data and the start: ``<w, J v>`` is ``<J^T w, v>``, where ``J^T w`` is the gradient
+    of the operations by themselves."""
+    case, g = Case(seed), torch.Generator().manual_seed(seed)
+
+    def noise(like):
+        return torch.randn(like.shape, dtype=like.dtype, generator=g)
+
+    def plain(given):
+        given = [v.detach().clone().requires_grad_() for v in given]
+        return given, case.outputs(False, given)
+
+    start = case.block(False).start(case.normal, case.b)
+    given = [start.b, *start.x, *start.g]
+    # Beside it, to see how much rounding there is
+    runs = plain(given), plain([v * (1 + 1e-6 * noise(v).real) for v in given])
+    largest = case.largest
+    if not largest < 1e5:
+        return
+    weights = [noise(v) for v in runs[0][1]]
+
+    def pulled(run, k):
+        if not run[1][k].requires_grad:
+            return [torch.zeros_like(v) for v in given]
+        how = {"allow_unused": True, "retain_graph": True, "materialize_grads": True}
+        return torch.autograd.grad(run[1][k], run[0], weights[k], **how)
+
+    want, near = ([pulled(run, k) for k in range(len(weights))] for run in runs)
+    # What no output depends on is refused.
+    some = [i for i in range(len(given)) if any(w[i].any() for w in want)]
+    if not some:
+        return
+
+    def program(*moving):
+        for i, v in zip(some, moving, strict=True):
+            given[i] = v
+        return case.outputs(True, given)
+
+    J = uncertainty._Sensitivity(program, [uncertainty.Noisy(given[i]) for i in some])
+    for turn in range(3):
+        v = [noise(given[i].detach()) for i in some]
+        if turn == 1:  # one of them alone
+            v = [t * (n == seed % len(v)) for n, t in enumerate(v)]
+        for w, made, exact, moved in zip(weights, J.forth(v), want, near, strict=True):
+            a = inner([w], [made])
+            b, c = (inner([p[i] for i in some], v) for p in (exact, moved))
+            size = float(w.norm() * made.norm()) / w.numel() ** 0.5
+            size = max(size, abs(b))
+            assert abs(a - b) <= 1e-2 * size + 30 * abs(b - c) + 1e-6 * largest
+
+
+@pytest.mark.parametrize("part", range(PARTS))
+def test_the_derivative_of_steps_is_that_of_their_operations(part):
+    for seed in range(FIRST + part, LAST, PARTS):
+        try:
+            check_changes(seed)
+        except AssertionError as e:
+            raise AssertionError(f"seed {seed}: {Case(seed).block(True).ops}") from e
+
+
+class Shared(mr.ProximalBlock):
+    """One learned number in two sums, of which one goes into the other."""
+
+    def __init__(self):
+        super().__init__([])
+        self.a = self.setting(0.4)
+
+    def start(self, normal, b, x0=None):
+        return State((2 * b, b.roll(1)), (), b)
+
+    def output(self, state):
+        return state.x[0]
+
+    def iterate(self, t, state):
+        a, (x, z) = self.value(self.a), state.x
+        v = t.sum((a, x), (a, z))
+        return {"x": (t.sum((1.0, v), (a, state.b)), v)}
+
+
+@pytest.mark.parametrize("read", [(0,), (1,), (0, 1)])
+def test_a_learned_number_where_some_outputs_have_no_gradient(read):
+    """The two sums share a gradient only where nobody reads ``v``."""
+    b, found = torch.randn(4, 8, 8, dtype=torch.complex64), []
+    A = mr.Sense(torch.randn(2, 4, 8, 8, dtype=torch.complex64))
+    for native in (True, False):
+        block = Shared().requires_grad_()
+        block.native = native
+        x = block._advance(block.start(A.N, b), A.N, False).x
+        loss = sum((x[i].abs() ** 2).sum() for i in read)
+        found += torch.autograd.grad(loss, block.a)
+    assert torch.allclose(*found, rtol=1e-5)
