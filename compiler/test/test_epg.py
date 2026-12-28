@@ -18,7 +18,11 @@ sys.path[:0] = [str(SRC), str(SRC / "tests")]
 import mrlang as mr  # noqa: E402
 from mrlang import _compile, _epg  # noqa: E402
 from mrlang._runtime import kernel  # noqa: E402
-from test_models import off_the_textbook  # noqa: E402
+from test_models import (  # noqa: E402
+    off_the_textbook,
+    random_mixture,
+    random_simulation,
+)
 
 
 @pytest.fixture()
@@ -357,13 +361,14 @@ def test_balanced_trains_keep_one_order(card_version, coefficients):
 
 
 @pytest.mark.parametrize("size", [(16, 0), (16, 16)])
-def test_random_trains_on_a_card_are_the_textbook_ones(card_version, size):
+@pytest.mark.parametrize("simulation", [random_simulation, random_mixture])
+def test_random_trains_on_a_card_are_the_textbook_ones(card_version, size, simulation):
     """The trains of test_models.py, the orders in registers."""
     card_version["size"], card_version["on"] = size, True
     first, last = map(int, os.environ.get("MRLANG_TRAINS", "0:80").split(":"))
     wrong = []
     for seed in range(first, last):
-        errors = off_the_textbook(seed)
+        errors = off_the_textbook(seed, simulation=simulation)
         if not all(e < (3e-5 if k == "signal" else 5e-4) for k, e in errors.items()):
             wrong.append((seed, errors))
     assert not wrong, wrong[:5]

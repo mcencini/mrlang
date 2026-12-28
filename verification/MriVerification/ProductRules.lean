@@ -116,6 +116,28 @@ theorem mask_leaves_the_sum (m : Fin n → ℂ) (b : Fin t → Fin n → ℂ)
   rw [Finset.mul_sum]
   exact Finset.sum_congr rfl fun l _ => by ring
 
+/-- `SumIntoSamples`: terms with weights `w` of their own behind a basis `b`, added up,
+are one basis over terms and coefficients together.  `b` may be another one at every
+sample; without a basis there is one coefficient, and `b` is one. -/
+theorem terms_into_the_basis (w : Fin t → Fin n → ℂ) (b : Fin n → Fin k → ℂ)
+    (x : Fin t → Fin k → Fin n → ℂ) (v : Fin n) :
+    ∑ l, w l v * ∑ c, b v c * x l c v =
+      ∑ i : Fin t × Fin k, w i.1 v * b v i.2 * x i.1 i.2 v := by
+  rw [Fintype.sum_prod_type]
+  refine Finset.sum_congr rfl fun l _ => ?_
+  rw [Finset.mul_sum]
+  exact Finset.sum_congr rfl fun c _ => by ring
+
+/-- `SubspaceGram` with a basis `b` of its own at every sample: the matrix of a sample
+takes the basis there, and no other sample. -/
+theorem gram_of_a_sample (b : Fin n → Fin t → Fin k → ℂ) (m : Fin n → Fin t → ℂ)
+    (x : Fin k → Fin n → ℂ) (v : Fin n) (i : Fin k) :
+    ∑ f, star (b v f i) * (star (m v f) * (m v f * ∑ j, b v f j * x j v)) =
+      ∑ j, (∑ f, star (b v f i) * b v f j * (star (m v f) * m v f)) * x j v := by
+  simp only [Finset.mul_sum, Finset.sum_mul]
+  rw [Finset.sum_comm]
+  exact Finset.sum_congr rfl fun j _ => Finset.sum_congr rfl fun f _ => by ring
+
 end Weights
 
 end MriVerification.ProductRules
@@ -172,3 +194,11 @@ end MriVerification.ProductRules
 /-- info: 'MriVerification.ProductRules.mask_leaves_the_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProductRules.mask_leaves_the_sum
+
+/-- info: 'MriVerification.ProductRules.terms_into_the_basis' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProductRules.terms_into_the_basis
+
+/-- info: 'MriVerification.ProductRules.gram_of_a_sample' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProductRules.gram_of_a_sample

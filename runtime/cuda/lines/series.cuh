@@ -279,28 +279,41 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 	double total = 0.;
 
-	each([&](unsigned i, unsigned c, unsigned j) {
+	/* A thread's entries: `g` of the images, `to` of the answers.  It reads for all of them
+	 * before it writes one: a compiler keeps the order of a write and a read through another
+	 * pointer, so one entry after another would wait for the memory once for each. */
+	const auto entries = [&](const auto& run) {
 
-		if (x0 + c >= nx)
-			return;
+		each([&](unsigned i, unsigned c, unsigned j) {
 
-		MRLANG_UNROLL
-		for (unsigned r = 0; r < R; r++) {
+			if (x0 + c >= nx)
+				return;
 
-			if (Ends && (nullptr != f.down.b)) {
+			MRLANG_UNROLL
+			for (unsigned r = 0; r < R; r++)
+				run(i, r, r * f.between_ranks[0] + at + j * nx + c, r * f.between_ranks[1] + at + j * nx + c);
+		});
+	};
 
-				f.down(r * f.between_ranks[0] + at + j * nx + c, in[i][r], sum[i][r]);
-				continue;
-			}
+	if (Ends && (nullptr != f.down.b)) {
 
-			if (Ends && (nullptr != f.last.p))
-				total += f.last(r * f.between_ranks[0] + at + j * nx + c, sum[i][r]);
+		const Descent& down = f.down;
 
-			cplx* const to = f.dst + r * f.between_ranks[1] + at + j * nx + c;
+		entries([&](unsigned i, unsigned r, size_t g, size_t) {
 
-			*to = f.adds ? cadd(*to, sum[i][r]) : sum[i][r];
-		}
-	});
+			sum[i][r] = cadd(cscale(in[i][r], down.of_z), cadd(cscale(sum[i][r], down.of_answer), cscale(down.b[g], down.of_b)));
+		});
+		entries([&](unsigned i, unsigned r, size_t g, size_t) { down.z[g] = sum[i][r]; });
+		return;
+	}
+
+	if (Ends && (nullptr != f.last.p))
+		entries([&](unsigned i, unsigned r, size_t g, size_t) { total += f.last(g, sum[i][r]); });
+
+	if (f.adds)
+		entries([&](unsigned i, unsigned r, size_t, size_t to) { sum[i][r] = cadd(f.dst[to], sum[i][r]); });
+
+	entries([&](unsigned i, unsigned r, size_t, size_t to) { f.dst[to] = sum[i][r]; });
 
 	if (Ends)
 		f.last.total(total, reinterpret_cast<double*>(smem), image * ((nx + T - 1) / T) + bx, tid, nthreads);
