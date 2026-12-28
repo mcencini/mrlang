@@ -388,6 +388,29 @@ probes are from their mean, how good first order is, or that a derivative the fr
 computes is the one of the program: the last is a comparison with the compiled code,
 which comes with the native functions. No compiled code is tied to them yet.
 
+## Products put together from passes
+
+`runtime/common/compose.h` plans the passes of a product that has no kernel (#215, #225).
+What it relies on is proved in `Passes.lean`, for all sizes:
+
+| In `compose.h` | Theorem |
+| --- | --- |
+| `windows`: arrays kept only where they are not zero and are read | `only_the_window` |
+| a zero-fill or crop is no pass | `weights_through_a_shift` |
+| `sampled`: a transform changes places with samples picked along other axes | `axes_apart` |
+| `parts`: images that never meet are done one part after the other | `parts_in_turn` |
+| `terms`: terms with the same factors are more images of one product | `terms_are_images` |
+| arrays that live at the same time do not meet | `placed_apart`, `others_stay` |
+| `stays`: passes that write where they read | `in_place` |
+| samples and their adjoint, each place written once | `collect_is_the_adjoint` |
+| a roll is up to eight copies | `roll_is_two_boxes` for one axis |
+| centred transforms by signs, and the sign in their scale | `centred` |
+
+A number goes to the last pass as in `real_number_moves`; a complex one stays a weight, as
+it may not pass a real part (`complex_number_does_not_move`). The theorems do not read the C++:
+that `parts` finds the images that hang together, and that no index goes wrong on the way,
+is what the random products of `src/tests/test_composed.py` are for.
+
 ## Reproducing proof checks
 
 Use Lean 4.19.0 as pinned in `verification/lean-toolchain` and Mathlib
@@ -408,6 +431,7 @@ lake exe cache get Mathlib.Data.Complex.Module \
   Mathlib.Data.Complex.BigOperators Mathlib.Tactic.LinearCombination \
   Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic \
   Mathlib.Algebra.BigOperators.Fin Mathlib.Algebra.GeomSum \
+  Mathlib.Data.Matrix.Block \
   Mathlib.Analysis.SpecialFunctions.Complex.Log
 lake build
 lake env lean MriVerification.lean
