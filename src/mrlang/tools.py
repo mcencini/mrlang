@@ -27,6 +27,9 @@ caller asks for it.
 
 ``partial_fourier_phase`` and ``homodyne`` are for scans that left out one end
 of k-space (bartorch's src/bartorch/_partial_fourier.py, BART's src/homodyne.c).
+
+``PERK`` learns T1, T2 and other parameters from simulated signals, and finds them in
+images by one fixed sum a voxel.
 """
 
 from __future__ import annotations
@@ -49,10 +52,13 @@ from ._linop import FFT, Diagonal, LinearOperator, Mix, RealPart, Sampling
 from ._model import irgnm
 from ._nlop import NonlinearOperator
 from ._partial_fourier import RealImage
+from ._perk import PERK, Estimate
 from ._shape import Reshape
 
 __all__ = [
+    "PERK",
     "CoilFit",
+    "Estimate",
     "Gridded",
     "calibration",
     "coarse_to_fine",

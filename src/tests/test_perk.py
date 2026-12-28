@@ -1,0 +1,211 @@
+"""Regression with kernels (PERK), against its sums written in PyTorch."""
+
+import ctypes
+import math
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _perk, tools
+from mrlang._runtime import perk_library
+
+pytestmark = pytest.mark.skipif(
+    perk_library("cpu") is None, reason="the module is not built"
+)
+WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
+
+
+@pytest.fixture(scope="module")
+def card(tmp_path_factory):
+    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
+        pytest.skip("no g++, or no C++ sources")
+    run = card_on_host.build("perk", tmp_path_factory.mktemp("perk"))
+    run.argtypes, run.restype = [ctypes.c_void_p] * 2, ctypes.c_int64
+    return lambda problem: run(problem, None)
+
+
+@pytest.fixture(params=WHERE)
+def device(request, monkeypatch):
+    if request.param == "card on host":
+        run = request.getfixturevalue("card")
+        monkeypatch.setattr(_perk, "_launch", lambda device: run)
+        return torch.device("cpu")
+    return torch.device(request.param)
+
+
+def draws(count, K, turning, seed=0):
+    """Signals of spoiled echoes, the values they stand for, and a known one that the
+    first echo depends on."""
+    g = torch.Generator().manual_seed(seed)
+    u = torch.rand(count, 3, dtype=torch.float64, generator=g)
+    rate, share, known = 0.3 + 1.5 * u[:, 0], 0.2 + 0.6 * u[:, 1], 0.7 + 0.6 * u[:, 2]
+    t = torch.arange(K, dtype=torch.float64) * 3 / K
+    s = known[:, None] * share[:, None] * torch.exp(-rate[:, None] * t)
+    s = s + (1 - share[:, None]) * torch.exp(-0.1 * t)
+    if turning:
+        s = s * torch.exp(1j * share[:, None] * t)
+    return s, torch.stack([rate, share], 1), known
+
+
+def plain(train, s, known):
+    """The same for ``(voxels, K)``, in double precision."""
+    made = {n: a.double().cpu() for n, a in next(iter(train._made.values())).items()}
+    main = made["mean"]
+    main = torch.view_as_complex(main) if train.complex else main
+    n = torch.linalg.vector_norm(s, dim=1)
+    c = s @ main.conj().to(s)
+    p = c / c.abs()
+    x = p.conj()[:, None] * s / n[:, None]
+    z = torch.cat([x.real, x.imag], 1) if train.complex else x.real
+    z = torch.cat([z, known.mT], 1) if known is not None else z
+    angle = 2 * math.pi * (z @ made["turns"].mT + made["shift"])
+    y = made["centre"] + torch.cos(angle) @ made["weight"]
+    return y[:, :-1].mT, n * p * y[:, -1]
+
+
+@pytest.mark.parametrize("K, known", [(1, 1), (5, 0), (6, 1), (40, 2)])
+@pytest.mark.parametrize(
+    "turning, paired",
+    [(False, False), (False, True), (True, True)],
+    ids=["real", "real training", "complex"],
+)
+@pytest.mark.parametrize("values", [2, 9])
+def test_values_density_and_gradient_are_those_of_the_sums(
+    device, K, known, turning, paired, values
+):
+    s, wanted, b = draws(500, K, turning)
+    wanted = wanted.repeat(1, 5)[:, :values]
+    knowns = torch.stack([b, b**2], 1)[:, :known] if known else None
+    train = tools.PERK(s, wanted, knowns, features=70, noise=0.01, ridge=1e-3)
+    g = torch.Generator().manual_seed(3)
+    kind = torch.complex128 if paired else torch.float64
+    x = s[:201] * torch.randn(201, 1, dtype=kind, generator=g)
+    x = x + 0.02 * torch.randn(x.shape, dtype=kind, generator=g)
+    here = knowns[:201].mT if known else None
+    weights = torch.randn(values, 201, dtype=torch.float64, generator=g)
+    pull = torch.randn(201, dtype=kind, generator=g)
+
+    def misfit(found):
+        a, b = found[1], pull.to(found[1])
+        return (found[0] * weights.to(found[0])).sum() + (a.conj() * b).real.sum()
+
+    exact = x.clone().requires_grad_()
+    right = plain(train, exact, here)
+    misfit(right).backward()
+    # (3, K, 67), so that the axis is one in the middle.
+    image = x.view(3, 67, K).movedim(-1, 1).to(device)
+    image = image.to(torch.complex64 if paired else torch.float32).requires_grad_()
+    maps = here.view(known, 3, 67) if known else None
+    found = train(image, axis=1, known=maps)
+    assert found.values.shape == (values, 3, 67) and found.scale.shape == (3, 67)
+    flat = found.values.flatten(1), found.scale.flatten()
+    misfit(flat).backward()
+    for a, b in zip(flat, right, strict=True):
+        assert (a.detach().cpu() - b).norm() < 1e-4 * b.norm()
+    back = image.grad.cpu().movedim(1, -1).reshape(201, K)
+    assert (back - exact.grad).norm() < 3e-4 * exact.grad.norm()
+
+
+def test_scaling_and_turning_an_image_leaves_its_values(device):
+    s, wanted, _ = draws(3000, 8, True)
+    train = tools.PERK(s, wanted, noise=0.005)
+    x = s[:100].mT.to(device)
+    a, b = train(x), train(1e4 * torch.exp(torch.tensor(2j)) * x)
+    assert (a.values - b.values).abs().max() < 1e-3
+    turned = 1e4 * torch.exp(torch.tensor(2j)) * a.scale
+    assert (turned - b.scale).norm() < 1e-4 * b.scale.norm()
+
+
+def test_the_training_finds_values_and_density(device):
+    s, wanted, b = draws(20000, 8, False)
+    train = tools.PERK(s, wanted, b, noise=1e-3, seed=1)
+    s, wanted, b = draws(2000, 8, False, seed=5)
+    density = torch.linspace(1, 3, 2000, dtype=torch.float64)
+    g = torch.Generator().manual_seed(2)
+    x = density * s.mT
+    x = x + 1e-3 * density * torch.randn(x.shape, dtype=x.dtype, generator=g)
+    found = train(x.to(device), known=b.to(device))
+    error = (found.values.cpu().mT - wanted).std(0) / wanted.std(0)
+    assert float(error.max()) < 0.2
+    assert float((found.scale.cpu() / density - 1).abs().median()) < 0.02
+
+
+def test_air_and_what_is_not_contiguous(device):
+    s, wanted, _ = draws(1000, 4, True)
+    train = tools.PERK(s, wanted, features=50)
+    x = s[:60].view(6, 10, 4).to(device, torch.complex64)
+    x[2] = 0
+    whole = train(x.contiguous(), axis=-1)
+    assert bool(torch.isfinite(whole.values).all()) and not bool(whole.scale[2].any())
+    split = train(x.mT.conj().resolve_conj().conj(), axis=1)
+    assert torch.equal(whole.values, split.values)
+    y = x.clone().requires_grad_()
+    train(y, axis=-1).values.sum().backward()
+    assert bool(torch.isfinite(torch.view_as_real(y.grad)).all())
+    assert not bool(y.grad[2].any())
+
+
+def test_what_cannot_be_is_refused():
+    s, wanted, b = draws(100, 4, False)
+    with pytest.raises(ValueError, match="signals"):
+        tools.PERK(s, wanted[:50])
+    with pytest.raises(ValueError, match="width"):
+        tools.PERK(s, wanted, width=0.0)
+    with pytest.raises(ValueError, match="zero"):
+        tools.PERK(0 * s, wanted)
+    train = tools.PERK(s, wanted, b, features=10)
+    with pytest.raises(ValueError, match="known"):
+        train(torch.ones(4, 7))
+    with pytest.raises(ValueError, match="numbers"):
+        train(torch.ones(5, 7), known=torch.ones(7))
+
+
+def test_a_reconstruction_ends_with_the_maps_of_a_dictionary(device):
+    """Fingerprinting from undersampled k-space: coefficients of the signals' basis by
+    CG, then T1 and T2 by the regression, near those of a fine dictionary."""
+    g = torch.Generator().manual_seed(0)
+    pulses = torch.arange(200) / 200
+    flips = 10 + 50 * torch.sin(math.pi * 4 * pulses).abs()
+    sequence = mr.MRF(flips, TR=12.0, TI=20.0, states=16)
+    u = torch.rand(6000, 2, generator=g)
+    T1 = 300 * 7 ** u[:, 0]
+    T2 = 30 * 5 ** u[:, 1]
+    signals = sequence(T1=T1, T2=T2)
+    signals = signals.mT if signals.shape[0] == 200 else signals
+    basis = torch.linalg.svd(signals.to(torch.complex64), full_matrices=False)[2][:5]
+    small = signals.to(torch.complex64) @ basis.mH
+    n = 32
+    zone = torch.arange(n) // 11
+    t1 = torch.tensor([500.0, 900.0, 1500.0])[zone][:, None].expand(n, n)
+    t2 = torch.tensor([50.0, 80.0, 110.0])[zone][None].expand(n, n)
+    truth = sequence(T1=t1.reshape(-1), T2=t2.reshape(-1))
+    truth = truth if truth.shape[0] == 200 else truth.mT
+    truth = truth.to(torch.complex64).reshape(200, n, n)
+    density = 1 + 0.3 * torch.rand(n, n, generator=g)
+    lines = torch.stack([torch.randperm(n, generator=g)[:8] for _ in range(200)])
+    mask = torch.zeros(200, n, 1).scatter_(1, lines[..., None], 1.0)
+    F = torch.fft.fft2(density * truth, norm="ortho") * mask
+
+    def normal(c):
+        k = torch.fft.fft2(torch.einsum("kt,kxy->txy", basis, c), norm="ortho") * mask
+        return torch.einsum(
+            "kt,txy->kxy", basis.conj(), torch.fft.ifft2(k, norm="ortho")
+        )
+
+    right = torch.einsum("kt,txy->kxy", basis.conj(), torch.fft.ifft2(F, norm="ortho"))
+    x, r = torch.zeros_like(right), right
+    p, rr = r, r.abs().square().sum()
+    for _ in range(60):
+        q = normal(p)
+        a = rr / (p.conj() * q).real.sum()
+        x, r = x + a * p, r - a * q
+        rr, old = r.abs().square().sum(), rr
+        p = r + rr / old * p
+    noise = 2e-3 * float(torch.linalg.vector_norm(small, dim=1).mean())
+    train = tools.PERK(small, torch.stack([T1, T2], 1).log(), noise=noise)
+    found = train(x.to(device))
+    maps = found.values.exp().cpu()
+    for value, right in ((maps[0], t1), (maps[1], t2)):
+        assert float((value / right - 1).abs().median()) < 0.05
+    assert float((found.scale.abs().cpu() / density - 1).abs().median()) < 0.03

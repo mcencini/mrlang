@@ -48,6 +48,7 @@ from ._priors import (
     singular_values,
 )
 from ._runtime import block_transform_library
+from ._similar import Search, Shrunk
 from ._smooth import proximal
 from ._solvers import soft_threshold
 from ._wavelet import AnyWavelet
@@ -61,6 +62,7 @@ __all__ = [
     "TotalGeneralizedVariation",
     "LocallyLowRank",
     "LocallySparse",
+    "SimilarPatches",
     "NonNegative",
     "RealAbove",
     "InDictionary",
@@ -972,6 +974,163 @@ class LocallySparse(_OnBlocks):
 
 #: Priors whose step is a compiled module's, with a derivative of its own.
 STEPS = Wavelet, LocallyLowRank, LocallySparse
+
+
+class SimilarPatches(Prior):
+    """Low rank among similar patches of the image, wherever they are: PROST and HD-
+    PROST (Bustin et al., Magn Reson Med 81:102 and 81:3705, 2019).
+
+    Around every ``step``-th voxel along each of ``axes``, a patch of ``block`` voxels
+    is compared with those at most ``search`` voxels away. The ``similar`` nearest ones,
+    with all of their ``joint_axes`` (contrasts, shots, coefficients; every axis not in
+    ``axes`` by default), are made low-rank twice: as a matrix with a row for each
+    patch, and as one with a row for each joint entry. A voxel is the mean over all
+    patches that it is in. One joint entry is allowed: a single image is denoised by its
+    similar patches. Axes in neither are treated independently.
+
+    Patches are looked for anew in every step. ``like`` is an image to compare them in
+    instead, ``(*space)`` or ``(channels, *space)`` with the axes of ``space`` in the
+    order of ``axes``: a reconstruction from before, or a contrast with little noise.
+    Then they are looked for once, and the step is the same function every time.
+
+    ``weight`` times ``step`` is about the noise of a voxel that is removed: the two
+    thresholds are that times ``sqrt(m) + sqrt(n)`` for a matrix of ``m`` by ``n``, the
+    largest singular value of such noise. Singular values are lowered, as in
+    ``LocallyLowRank``; the papers cut them off, along the patch's voxels as well.
+
+    The derivative is the one where every patch keeps its place.
+    """
+
+    _symmetric = False  # one shrinkage follows the other
+
+    def __init__(
+        self,
+        axes: int | Sequence[int],
+        weight: float | torch.Tensor,
+        joint_axes: int | Sequence[int] | None = None,
+        *,
+        block: int | Sequence[int] = 5,
+        similar: int = 20,
+        search: int | Sequence[int] = 7,
+        step: int = 3,
+        like: torch.Tensor | None = None,
+    ) -> None:
+        self.axes, self.weight = _axes(axes), _weight(weight)
+        self.joint_axes = None if joint_axes is None else _axes(joint_axes)
+        self.block, self.search = (
+            (v,) * len(self.axes) if isinstance(v, int) else tuple(map(int, v))
+            for v in (block, search)
+        )
+        for v in (self.block, self.search):
+            if len(v) != len(self.axes):
+                raise ValueError(f"{len(v)} sides for the axes {self.axes}")
+        self.similar, self.step, self.like = int(similar), int(step), like
+        self._searches: dict[tuple, Search] = {}
+        self._found: dict[tuple, list[torch.Tensor]] = {}
+
+    def moved(self, order):
+        other, rank = copy.copy(self), len(order)
+        for name in ("axes", "joint_axes"):
+            if (axes := getattr(self, name)) is not None:
+                setattr(other, name, tuple(order.index(a % rank) for a in axes))
+        other._searches, other._found = {}, {}
+        return other
+
+    def _joint(self, shape) -> list[int]:
+        axes = [a % len(shape) for a in self.axes]
+        if self.joint_axes is None:
+            return [a for a in range(len(shape)) if a not in axes]
+        return [a % len(shape) for a in self.joint_axes]
+
+    def _search(self, shape) -> Search:
+        shape = tuple(shape)
+        if shape not in self._searches:
+            how = self.block, self.search, self.step, self.similar
+            search = Search(shape, self.axes, self._joint(shape), *how)
+            self._searches[shape] = search
+        return self._searches[shape]
+
+    def _widths(self, search: Search) -> tuple[float, float]:
+        """The two thresholds for one of 1."""
+        K, L, V = search.similar, search.entries, math.prod(search.side)
+        return K**0.5 + (L * V) ** 0.5, L**0.5 + (K * V) ** 0.5
+
+    def _strength(self, shape):
+        search = self._search(shape)
+        entries = search.similar * search.entries * math.prod(search.side)
+        # Twice the ``rho`` of single entries, as in LocallyLowRank.
+        return 2**0.5 * float(self.weight) * sum(self._widths(search)) / entries**0.5
+
+    def _compared(self, search: Search, device) -> torch.Tensor | None:
+        """``like`` as real channels."""
+        if self.like is None:
+            return None
+        like, space = self.like.detach(), [search.shape[a] for a in search.axes]
+        if like.dim() == len(space):
+            like = like[None]
+        if list(like.shape[1:]) != space:
+            raise ValueError(f"like: (channels, {space}), not {tuple(like.shape)}")
+        if like.is_complex():
+            like = torch.cat([like.real, like.imag])
+        return like.to(device, torch.float32).contiguous()
+
+    def _places(self, search: Search, device) -> list[torch.Tensor] | None:
+        """Where the patches are that belong together, if ``like`` says so."""
+        if self.like is None:
+            return None
+        if (search.shape, device) not in self._found:
+            found = search.places(device)
+            space = [search.shape[a] for a in search.axes]
+            # Without a threshold the image itself is not read.
+            blank = torch.zeros((), dtype=torch.complex64, device=device).expand(space)
+            axes = range(blank.dim())
+            how = search.side[-len(axes) :], search.reach[-len(axes) :]
+            alone = Search(blank.shape, axes, (), *how, search.step, search.similar)
+            alone.run(
+                blank, (0.0, 0.0), like=self._compared(search, device), places=[found]
+            )
+            self._found[search.shape, device] = [found] * search.images()
+        return self._found[search.shape, device]
+
+    def prox(self, v, step):
+        if v.dtype != torch.complex64:
+            wide = v.to(torch.complex64)
+            out = self.prox(wide, step)
+            return (out if v.is_complex() else out.real).to(v.dtype)
+        search, t = self._search(v.shape), self.weight * step
+        widths, places = self._widths(search), self._places(search, v.device)
+        if recorded(v, t):
+            return Shrunk.apply(v, t, search, widths, None, places)
+        x = v.resolve_conj()
+        if not float(t) > 0:
+            return x
+        thresholds = [float(t) * w for w in widths]
+        search.run(x, thresholds, places=places, known=places is not None)
+        return x
+
+    @torch.no_grad()
+    def __call__(self, x):
+        """The singular values of all groups of patches where they are now, over the
+        number of patches that a voxel is in on average."""
+        x = x.to(torch.complex64).resolve_conj().contiguous()
+        search = self._search(x.shape)
+        places = self._places(search, x.device)
+        if places is None:
+            places = [search.places(x.device) for _ in range(search.images())]
+            search.run(x, (0.0, 0.0), places=places)
+        a, b = self._widths(search)
+        values, space = 0.0, math.prod(search.n)
+        image = x.permute(*search.rest, *search.joint, *search.axes)
+        image = image.reshape(search.images(), search.entries, space)
+        for one, found in zip(image, places, strict=True):
+            for at in search.voxels(found):
+                group = one[:, at]  # joint entries, references, patches, voxels
+                rows = group.permute(1, 2, 0, 3).flatten(2)
+                values = values + a * torch.linalg.svdvals(rows).sum()
+                rows = group.permute(1, 0, 2, 3).flatten(2)
+                values = values + b * torch.linalg.svdvals(rows).sum()
+        patches = math.prod(places[0].shape) * math.prod(search.side)
+        return self.weight * values * (space / patches)
 
 
 class Tangent(Prior):
