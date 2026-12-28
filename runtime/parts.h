@@ -136,11 +136,12 @@ enum EachKind : int32_t {
   EACH_LIST = 1, // a list that is a solver (layers.h)
   EACH_PARTS = 2,
   EACH_LARGEST = 3, // the largest eigenvalue of all parts, by `lanczos`
+  EACH_PRODUCT = 4, // a Program from buffer 0 to buffer 1, once
 };
 
 struct Each {
   Parts parts;  // its system is not read
-  void *run;    // Layer, System or an Each for places of these places
+  void *run;    // Layer, System, Program or an Each for places of these places
   int32_t kind;
   int32_t started; // x is not zero
   // `images` right-hand sides of n entries one after another, and where they go.

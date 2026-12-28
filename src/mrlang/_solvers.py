@@ -51,6 +51,7 @@ from ._autograd import (
 from ._field import Strained
 from ._linop import LinearOperator, real_images
 from ._real import Pairs, halved, in_complex, is_real
+from ._rewrite import _plain
 from ._runtime import solver_library
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
@@ -471,6 +472,23 @@ EIG_ITERS = 12
 
 
 @apart
+def kept(normal, key: tuple, make: Callable[[], float]) -> float:
+    """What ``make`` finds out about ``normal`` in a dozen products, for the next solve
+    with it: another ``b``, weight or prior, or the solve of a gradient."""
+    if not isinstance(normal, LinearOperator) or live(normal):
+        return make()
+    held = [vars(_plain(f)[0]) for f in normal._factors()]
+    if any(f.get("_refilled", False) for f in held):
+        return make()  # its weights are those of another part by then
+    # PyTorch counts what was written into a tensor: these are weights as they were.
+    weights = [v for f in held for v in f.values() if isinstance(v, torch.Tensor)]
+    key = *key, tuple(0 if v.is_inference() else v._version for v in weights)
+    found = normal._kept.setdefault("eigenvalues", {})
+    if key not in found:
+        found[key] = make()
+    return found[key]
+
+
 def max_eig(
     normal: Operator, like: torch.Tensor, iters: int = EIG_ITERS, seed: int = 0
 ) -> float:
@@ -664,7 +682,7 @@ def fista(
         pqr = "optimized" if fast else (1.0, 1.0, 4.0)
     elif isinstance(pqr, str) and pqr != "optimized":
         raise ValueError('pqr is three numbers or "optimized"')
-    recording = torch.is_grad_enabled()
+    recording, known = torch.is_grad_enabled(), normal
     stack = None if monitor else _places.images(normal, [prior], b)
     if stack is None:
         normal = _fitted(normal, b)
@@ -690,7 +708,11 @@ def fista(
             given = order.normal, order.there(one), p, order.watch(monitor)
         N, c, p, watch = given
         if step is None:
-            step = 0.95 / (_largest(parts) if parts else max_eig(N, c))
+            size = None if parts is None else (type(parts).__name__, parts.size)
+            key = "fista", size, tuple(c.shape), c.dtype, c.device, laid is None
+            step = 0.95 / kept(
+                known, key, lambda: _largest(parts) if parts else max_eig(N, c)
+            )
         steps = _steps(step, iters, continuation, hogwild)
         how = {"check": check, "pqr": pqr, "monitor": watch}
 

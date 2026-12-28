@@ -41,7 +41,15 @@ from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind, chosen, held
-from ._solvers import _check_untransformed, _inner, _one_prior, _steps, max_eig, square
+from ._solvers import (
+    _check_untransformed,
+    _inner,
+    _one_prior,
+    _steps,
+    kept,
+    max_eig,
+    square,
+)
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
@@ -426,7 +434,12 @@ class ISTBlock(ProximalBlock):
 
     def largest(self, normal, b: torch.Tensor) -> float:
         """The eigenvalue that divides the step."""
-        return max_eig(normal, b)
+        key = "image", tuple(b.shape), b.dtype, b.device
+        return kept(normal, key, lambda: max_eig(normal, b))
+
+    def _measures(self, b) -> tuple | None:
+        """What ``largest`` depends on beside the operator, where that can be told."""
+        return ()
 
     def _tau(self, state: State, k: int):
         return self.value(self.step) / state.divisor

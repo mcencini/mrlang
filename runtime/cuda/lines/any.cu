@@ -16,9 +16,25 @@ MRLANG_KINDS(mixed, mrlang_lines::Across)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
-MRLANG_KINDS(any_inner, mrlang_lines::Across)
+MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
-MRLANG_KINDS(any_mixed, mrlang_lines::Across)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<2>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<3>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<4>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<5>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<6>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<7>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<8>)
+#if defined(MRLANG_LINES_CUBE) && defined(MRLANG_PART)
+#if 0 == MRLANG_PART
+MRLANG_ANY_SIDES(16, extern) MRLANG_ANY_SIDES(24, extern) MRLANG_ANY_SIDES(32, extern) MRLANG_ANY_TURN(8, extern) MRLANG_ANY_TURN(10, extern)
+#elif 2 == MRLANG_PART
+MRLANG_ANY_SIDES(16, ) MRLANG_ANY_SIDES(24, ) MRLANG_ANY_SIDES(32, )
+#elif 3 == MRLANG_PART
+MRLANG_ANY_TURN(8, ) MRLANG_ANY_TURN(10, )
+#endif
+#endif
 #endif
 
 /* parts: 4 */
@@ -190,7 +206,7 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 {
 	memset((void*)to, 0, sizeof(cplx) * n);
 
-	for (unsigned j = 0; j < count; j++) {
+	for (unsigned j = 0; (Table::NOWHERE != k) && (j < count); j++) {
 
 		unsigned kind = m.kind;
 		ptrdiff_t at = (ptrdiff_t)i * m.row + (ptrdiff_t)j * m.column;
@@ -203,13 +219,26 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 			kind = (i > j) ? compose::conjugate(kind) : kind;
 		}
 
-		times<true>(v + j * S, m.p + at + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(kind), m.s2, kind, to, n);
+		times<true>(v + j * S, m.p + at + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(kind), m.along(), kind, to, n);
 	}
+}
+
+/* How many of `n` neighbours, whose first has the matrix `k`, have theirs one after the other,
+ * or none. */
+static size_t together(const Table& m, size_t k, unsigned a, unsigned b, unsigned c, size_t n)
+{
+	size_t some = (nullptr == m.kept) ? n : 1;
+
+	while ((some < n) && (m.at(a, b, (unsigned)(c + some)) == ((Table::NOWHERE == k) ? k : k + some)))
+		some++;
+
+	return some;
 }
 
 /* Up to MRLANG_LINES_RUN neighbours: the images `S` apart in `v`, which is written over, and
  * `D` apart in `to`. */
-void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+template <>
+void AcrossOf<Table>::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
 {
 	for (unsigned j = 0; j < count; j++)
 		weigh(before, j, a, b, c, v + j * S, n);
@@ -231,15 +260,22 @@ void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, 
 	std::vector<cplx> more((many > MRLANG_ANY_MOST) ? (size_t)many * MRLANG_LINES_RUN : 0);
 	cplx* const made = more.empty() ? some : more.data();
 	cplx s[MRLANG_LINES_RUN];
-	const size_t k = there.at(a, b, c);
 
 	if (1 == matrices) {
 
-		for (unsigned i = 0; i < rows; i++)
-			row_times(there, i, count, k, v, S, made + i * MRLANG_LINES_RUN, n);
+		for (size_t from = 0, some; from < n; from += some) {
+
+			const size_t k = there.at(a, b, (unsigned)(c + from));
+
+			some = together(there, k, a, b, (unsigned)(c + from), n - from);
+
+			for (unsigned i = 0; i < rows; i++)
+				row_times(there, i, count, k, v + from, S, made + i * MRLANG_LINES_RUN + from, some);
+		}
 
 	} else {
 
+		const size_t k = there.at(a, b, c);
 		const size_t l = back.at(a, b, c);
 		const size_t size = (size_t)compose::bytes_of(back.kind);
 
@@ -262,7 +298,144 @@ void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, 
 	}
 }
 
-void Across::mix_run(size_t g, cplx* row, size_t S, size_t n) const
+/* The matrix of place `k` as a sum of some, each times a number, given to `use`: that of a
+ * field is made, in `room`, and those with weights go one after the other as they are.
+ * `size`: entries that lie one after the other. */
+template <class Use>
+static void parts_of(const Blended& m, size_t k, size_t size, float* room, Use use)
+{
+	const compose::Blend& b = m.from;
+	const Blended::Weights w = m.weights(k);
+	const char* const from = m.p + (ptrdiff_t)w.first * b.matrix;
+	const auto given = [&](size_t i) { return reinterpret_cast<const float*>(from + (ptrdiff_t)i * b.matrix); };
+	const cplx one = { 1.f, 0.f };
+
+	if (0 != b.next) {
+
+		for (unsigned l = 0; l < w.n; l++)
+			use(given(l), weighed(one, b.data + (ptrdiff_t)l * b.next, k, b.number));
+
+		return;
+	}
+
+	const float *const a0 = given(0), *const a1 = given(1), *const a2 = given(2), *const a3 = given(3);
+	const float h0 = w.h[0], h1 = w.h[1], h2 = w.h[2], h3 = w.h[3];
+
+#pragma omp simd
+	for (size_t i = 0; i < 2 * size; i++)
+		room[i] = h0 * a0[i] + h1 * a1[i] + h2 * a2[i] + h3 * a3[i];
+
+	use(room, one);
+}
+
+/* `n` neighbours of `in` images, `S` apart, times their matrices: `out` images, `T` apart.
+ * The entries of a column of what is given lie side by side (_composed.py), those of a
+ * row of its adjoint so too.  Sums of products of real numbers: none changes places with its
+ * neighbour before the end. */
+static void blended_times(const Blended& m, unsigned out, unsigned in, size_t k, const cplx* v, size_t S, cplx* to, size_t T, size_t n)
+{
+	const size_t row = (size_t)m.row / sizeof(cplx), column = (size_t)m.column / sizeof(cplx);
+	const size_t size = (out - 1) * row + (in - 1) * column + 1;
+	const float turn = (0 != (m.kind & 1u)) ? -1.f : 1.f;	/* the conjugate */
+	std::vector<float> room(2 * size), sums(4 * (size_t)std::max(in, out));
+	std::vector<cplx> made(out);
+
+	for (size_t c = 0; c < n; c++, k += m.s2) {
+
+		float *const p = sums.data(), *const q = p + 2 * (size_t)std::max(in, out);
+
+		if (1 == row) {	/* a column after the other, times both parts of its value */
+
+			memset(p, 0, sums.size() * sizeof(float));
+
+			parts_of(m, k, size, room.data(), [&](const float* D, cplx h) {
+
+				h.y *= turn;
+
+				for (unsigned j = 0; j < in; j++) {
+
+					const float* const d = D + 2 * j * column;
+					const cplx x = cmul(v[j * S + c], h);
+
+#pragma omp simd
+					for (unsigned i = 0; i < 2 * out; i++) {
+
+						p[i] += d[i] * x.x;
+						q[i] += d[i] * x.y;
+					}
+				}
+			});
+
+			for (unsigned i = 0; i < out; i++)
+				to[i * T + c] = cplx{ p[2 * i] - turn * q[2 * i + 1], turn * p[2 * i + 1] + q[2 * i] };
+
+			continue;
+		}
+
+		for (unsigned j = 0; j < in; j++) {
+
+			const cplx x = v[j * S + c];
+
+			p[2 * j] = x.x;
+			p[2 * j + 1] = -turn * x.y;
+			q[2 * j] = x.y;
+			q[2 * j + 1] = turn * x.x;
+		}
+
+		std::fill(made.begin(), made.end(), czero());
+
+		parts_of(m, k, size, room.data(), [&](const float* D, cplx h) {
+
+			h.y *= turn;
+
+			for (unsigned i = 0; i < out; i++) {
+
+				const float* const d = D + 2 * i * row;
+				float re = 0.f, im = 0.f;
+
+#pragma omp simd reduction(+ : re, im)
+				for (unsigned j = 0; j < 2 * in; j++) {
+
+					re += d[j] * p[j];
+					im += d[j] * q[j];
+				}
+
+				made[i] = cadd(made[i], cmul(cplx{ re, im }, h));
+			}
+		});
+
+		for (unsigned i = 0; i < out; i++)
+			to[i * T + c] = made[i];
+	}
+}
+
+template <>
+void AcrossOf<Blended>::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+{
+	const size_t R = MRLANG_LINES_RUN;
+	const bool pair = 2 == matrices;
+	const unsigned many = pair ? count : rows;
+	std::vector<cplx> some(pair ? rows * R : 0);
+
+	for (unsigned j = 0; j < count; j++)
+		weigh(before, j, a, b, c, v + j * S, n);
+
+	blended_times(there, rows, count, there.at(a, b, c), v, S, pair ? some.data() : to, pair ? R : D, n);
+
+	if (pair) {
+
+		for (unsigned i = 0; i < rows; i++)
+			weigh(middle, i, a, b, c, some.data() + i * R, n);
+
+		blended_times(back, count, rows, back.at(a, b, c), some.data(), R, to, D, n);
+	}
+
+	for (unsigned j = 0; j < many; j++)
+		weigh(behind, j, a, b, c, to + j * D, n);
+}
+
+template <class M>
+void AcrossOf<M>::mix_run(size_t g, cplx* row, size_t S, size_t n) const
 {
 	unsigned b, c;
 	const unsigned a = place(g, b, c);
@@ -274,9 +447,11 @@ void Across::mix_run(size_t g, cplx* row, size_t S, size_t n) const
 			row[j * S + i] = cmul(row[j * S + i], scale);
 }
 
-void Across::mix(size_t g, cplx* v) const { mix_run(g, v, 1, 1); }
+template <class M>
+void AcrossOf<M>::mix(size_t g, cplx* v) const { mix_run(g, v, 1, 1); }
 
-static bool each(const AnyEach& op, const size_t* n)
+template <class M>
+static bool each(const AnyEachOf<M>& op, const size_t* n)
 {
 	over_threads(n[0] * n[1], [&](size_t begin, size_t end) {
 
@@ -435,9 +610,45 @@ static bool list(const std::vector<compose::Weight>& w, List* l)
 	return true;
 }
 
-static Table table(const compose::Matrix& m)
+#ifndef MRLANG_LINES_LIBRARY
+/* All weights of a pass without a matrix, the first list full before the next begins. */
+static Weighing weighing(const Across& op)
 {
-	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u };
+	Weighing to = { {}, {}, {}, op.d1, op.scale, 0 };
+	List* const lists[] = { &to.before, &to.middle, &to.behind };
+	unsigned many = 0;
+
+	for (const List* from : { &op.before, &op.middle, &op.behind }) {
+
+		const Listed* const all[] = { &from->f0, &from->f1, &from->f2, &from->f3 };
+
+		for (unsigned k = 0; k < from->n; k++) {
+
+			if (compose::AS_IT_IS == all[k]->kind)
+				continue;
+
+			List& l = *lists[many / MRLANG_LISTED];
+			Listed* const places[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
+
+			*places[many % MRLANG_LISTED] = *all[k];
+			l.n = many % MRLANG_LISTED + 1;
+			many++;
+		}
+	}
+
+	return to;
+}
+#endif
+
+static void table(const compose::Matrix& m, Table* t)
+{
+	*t = Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u,
+		m.kept, (unsigned)m.line, (unsigned)m.begin };
+}
+static void table(const compose::Matrix& m, Blended* t)
+{
+	table(m, static_cast<Table*>(t));
+	t->from = m.blend;
 }
 
 struct Any {
@@ -489,7 +700,8 @@ struct Any {
 	}
 
 	/* What lies in the middle of an innermost pass, or is all of one of its own. */
-	bool across(const compose::Pass& p, const Side* side, Across* op) const
+	template <class M>
+	bool across(const compose::Pass& p, const Side* side, AcrossOf<M>* op) const
 	{
 		op->before = side[0].w;
 		op->behind = side[1].w;
@@ -505,10 +717,10 @@ struct Any {
 		op->d2 = Divisor((unsigned)p.length);
 
 		if (op->matrices > 0)
-			op->there = table(p.matrices[0]);
+			table(p.matrices[0], &op->there);
 
 		if (op->matrices > 1)
-			op->back = table(p.matrices[1]);
+			table(p.matrices[1], &op->back);
 
 		return true;
 	}
@@ -519,6 +731,7 @@ struct Any {
 	{
 		const compose::Part& part = plan.parts[(size_t)group.first];
 		const compose::Pass& p = part.passes[which];
+		const bool blended = !p.matrices.empty() && (nullptr != p.matrices[0].blend.data);
 		cudaStream_t s = stream();
 		Side side[2];
 
@@ -529,7 +742,7 @@ struct Any {
 		const compose::Part& after = plan.parts[(size_t)(group.first + (group.items > 1 ? 1 : 0))];
 		const compose::Pass& next = after.passes[which];
 
-		if ((group.items > 1) && ((compose::Pass::PICK == p.kind) || ((compose::Pass::MATRIX == p.kind) && is_wide((size_t)p.count, p.matrices.size(), (size_t)p.rows)))) {
+		if ((group.items > 1) && ((compose::Pass::PICK == p.kind) || ((compose::Pass::MATRIX == p.kind) && (blended || is_wide((size_t)p.count, p.matrices.size(), (size_t)p.rows))))) {
 
 			bool ok = true;
 
@@ -597,6 +810,44 @@ struct Any {
 					     : strided(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
 		}
 
+#ifdef MRLANG_LINES_CUBE
+		if ((compose::Pass::SIDE == p.kind) || (compose::Pass::TURN == p.kind)) {
+
+			Length first, rows;
+
+			if (!length_of((unsigned)p.in[0], &first) || !length_of((unsigned)p.in[2], &rows))
+				return false;
+
+			const Cube m = { { (unsigned)p.in[0], (unsigned)p.in[1], (unsigned)p.in[2] }, (unsigned)p.cut[0], (unsigned)p.cut[1],
+				p.centred ? 1u : 0u, Light{ rows }, Light{ first } };
+
+			if (compose::Pass::SIDE == p.kind) {
+
+				const auto ops = many(AnySide{ { side[0], side[1], m.P[1], m.P[2], scale, 0 } }, AnySide{ { other[0], other[1], m.P[1], m.P[2], scale, 0 } }, beside);
+
+				return cube_rows(m.W, [&](auto w) {
+
+					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s) : launch_any_side<decltype(w)::value, false>(m, ops, s);
+				});
+			}
+
+			Across op{}, then{};
+
+			if (!across(p, side, &op) || !across(next, other, &then))
+				return false;
+
+			const auto ops = many(weighing(op), weighing(then), beside);
+
+			return cube_beside(m.S, [&](auto known) {
+
+				constexpr unsigned S = decltype(known)::value;
+				const ptrdiff_t step = other[0].p - side[0].p;
+
+				return (MORE == cube_columns(m.P[0], S)) ? launch_any_turn<S, MORE>(m, ops, side[0].p, step, s)
+									 : launch_any_turn<S, FEW>(m, ops, side[0].p, step, s);
+			});
+		}
+#endif
 		if (compose::Pass::PICK == p.kind) {
 
 			const compose::Table& t = p.table;
@@ -622,6 +873,22 @@ struct Any {
 			}
 
 			return pick(op, (size_t)(p.forward ? samples[0] * samples[1] * samples[2] : t.many));
+		}
+
+		const size_t n[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
+		const Divisor n1((unsigned)n[1]), n2((unsigned)n[2]);
+
+		if (blended) {
+
+			AnyEachOf<Blended> op{ side[0], side[1], {}, n1, n2 };
+
+			if (!across(p, side, &op.op))
+				return false;
+#ifdef MRLANG_LINES_LIBRARY
+			return each(op, n);
+#else
+			return pass_wide(op, n[0] * n[1] * n[2], s);
+#endif
 		}
 
 		Across op{};
@@ -659,19 +926,34 @@ struct Any {
 
 				return by_length(l, [&](auto l) { return launch_any_inner(side[0].p, step, rows, (size_t)p.in[2], l, outer, ops, s); });
 			};
-			const auto light = [](const Across& a) { return Weighing{ a.before, a.middle, a.behind, a.d1, a.d2, a.scale, 0 }; };
+
+			if ((1 == p.count) && (0 == op.matrices))
+				return inner(many(weighing(op), weighing(then), beside));
 
 			if (1 == p.count)
-				return (0 == op.matrices) ? inner(many(light(op), light(then), beside)) : inner(many(op, then, beside));
+				return inner(many(Crossing{ op }, Crossing{ then }, beside));
 
-			const auto ops = many(op, then, beside);
+			const auto mixed = [&](auto known) {
 
-			return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+				using Op = Mixed<decltype(known)::value>;
+
+				const auto ops = many(Op{ op }, Op{ then }, beside);
+
+				return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+			};
+
+			switch (Mixed<0>::storable(op) ? op.count : 0) {
+			case 2: return mixed(std::integral_constant<unsigned, 2>{});
+			case 3: return mixed(std::integral_constant<unsigned, 3>{});
+			case 4: return mixed(std::integral_constant<unsigned, 4>{});
+			case 5: return mixed(std::integral_constant<unsigned, 5>{});
+			case 6: return mixed(std::integral_constant<unsigned, 6>{});
+			case 7: return mixed(std::integral_constant<unsigned, 7>{});
+			case 8: return mixed(std::integral_constant<unsigned, 8>{});
+			default: return mixed(std::integral_constant<unsigned, 0>{});
+			}
 #endif
 		}
-
-		const size_t n[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
-		const Divisor n1((unsigned)n[1]), n2((unsigned)n[2]);
 
 #ifdef MRLANG_LINES_LIBRARY
 		return each(AnyEach{ side[0], side[1], op, n1, n2 }, n);
@@ -766,6 +1048,30 @@ static bool takes_group(int64_t P, int64_t count)
 	return (count <= MRLANG_LINES_MOST) && (shared_of((unsigned)P, (unsigned)count) <= MRLANG_LINES_SHARED);
 }
 
+#ifdef MRLANG_LINES_CUBE
+static std::array<int64_t, 2> cut(const compose::Triple& n)
+{
+	Length len[3];
+	size_t size[3];
+	unsigned P[3];
+
+	for (int d = 0; d < 3; d++) {
+
+		if (!length_of((unsigned)n[d], &len[d]))
+			return {};
+
+		size[d] = (size_t)n[d];
+		P[d] = (unsigned)n[d];
+	}
+
+	const Cube m = cube_of(size, P, len, 1, 0);
+
+	return { m.W, m.S };
+}
+#else
+static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr;
+#endif
+
 } // namespace
 
 /* The passes of a product of `count` factors (compose.h), or null: `found` says how many
@@ -778,7 +1084,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut });
 	*why = any->plan.why;
 
 	if (!any->plan.good)

@@ -14,7 +14,7 @@ import functools
 import itertools
 import math
 import struct
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -51,10 +51,11 @@ KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
 NEGATIVE = 16
 BANDS, MOVED, EVEN = 16, 1, 2
+READOUT = 17
 PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
 IMAGES = 524288  # of a sum over units: it takes those along the first axis apart
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
-JOINED, TIMES, CARRIED, WEIGHED = 19, 21, 22, 23
+JOINED, TIMES, CARRIED, WEIGHED, CONVOLVED = 19, 21, 22, 23, 24
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -336,7 +337,7 @@ def _factor(
         around = getattr(g, "around", None)
         if state.get("matrix") and not (around and isinstance(around[1], Mix)):
             flags |= MATRIX | FILLED * (around is not None)
-        flags |= IMAGES * (around is None and getattr(g, "_apart", False))
+        flags |= IMAGES * (around is None and getattr(g, "_images_apart", False))
     elif hasattr(g, "_merged"):
         kind, adjoint, rank = KERNELS, g.adjoint, g.sampled.dim()
         into, onto = (len(shape) for shape in (g.ishape, g.oshape)[:: 1 - 2 * adjoint])
@@ -617,7 +618,7 @@ def _joined(
     return _linop._simplest([*factors[:at], middle, *factors[at + count :]])
 
 
-def folded(factors: Sequence) -> list | None:
+def folded(factors: Sequence, alike: Callable | None = None) -> list | None:
     """The product with short transforms: ``factors`` are operators, or what is
     known of a regular pattern (``_lattice._Regular``) or, with whether it is the
     adjoint, of slices excited together (``_lattice._Bands``).  An entry is a factor
@@ -625,12 +626,23 @@ def folded(factors: Sequence) -> list | None:
     folds, ``(pattern, "held", one)`` for its weights, or ``(axes,
     centred, adjoint)`` for a transform.  None where no pattern
     stands beside its transform.
+
+    ``alike(f)``: the axes pointwise weights do not vary along, or None where that is
+    not known.  Given, a step along the readout between a transform and its adjoint is
+    a convolution, ``(step, "convolved", axes, weights)``, with the weights that go into
+    its function.
     """
     names, words, bands = _Names(), [], {}
     for i, f in enumerate(factors):
         if isinstance(f, LinearOperator):
-            known = type(_plain(f)[0]) is FFT
-            words += _factor(f, names(f), known=known)
+            g, _ = _plain(f)
+            along = alike(g) if alike and isinstance(g, Multiply) else None
+            some = _factor(f, names(f), known=type(g) is FFT or along is not None)
+            if along is not None:
+                some[7] = sum(1 << a for a in along)
+            elif alike and hasattr(g, "_on_shape") and g.ishape == g.oshape:
+                some[0], some[7] = READOUT, len(g.ishape) - 1
+            words += some
             continue
         if isinstance(f, tuple):
             f, adjoint = f
@@ -649,8 +661,8 @@ def folded(factors: Sequence) -> list | None:
     room = _answer((len(factors), 0, *words))
     out: list = []
     changed = False
-    for i in range(1, len(room), ANSWER):
-        what, a, b = room[i : i + ANSWER]
+    rows = zip(*[iter(room[1:])] * ANSWER, strict=True)
+    for what, a, b in rows:
         if what in (FOLDED, HELD):
             changed = True
             of = factors[a][0] if isinstance(factors[a], tuple) else factors[a]
@@ -658,6 +670,11 @@ def folded(factors: Sequence) -> list | None:
             out.append((of, FOLDS[b >> 2], bool(b & 2), bool(b & 1)))
         elif what == HELD:
             out.append((of, "held", bool(b)))
+        elif what == CONVOLVED:
+            changed, bits = True, next(rows)[2]
+            axes = tuple(k for k in range(64) if bits >> k + 1 & 1)
+            weights = [factors[next(rows)[1]] for _ in range(b)]
+            out.append((factors[a], "convolved", axes, weights))
         elif what == FOURIER:
             axes = tuple(k for k in range(64) if b >> k + 1 & 1)
             out.append((axes, bool(a), bool(b & 1)))

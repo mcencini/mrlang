@@ -18,6 +18,7 @@ from . import _runtime
 from ._call import extension
 from ._linop import (
     FFT,
+    Blend,
     Diagonal,
     LinearOperator,
     Mix,
@@ -33,7 +34,7 @@ from ._linop import (
 #: ``Factor::Kind`` of compose.h.
 WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
 ORDER, SCALE, TERMS, END, ROLL, GATHER = range(6, 12)
-CENTRED, CORNER, PACKED = 1, 2, 4
+CENTRED, CORNER, PACKED, BLENDED = 1, 2, 4, 8
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
 PAIRS = 4
@@ -120,7 +121,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         held.append(_once(w))
         weights = _laid(w, f.oshape, f.pairs)
         return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
-    if type(f) is Mix and f.places is None:
+    if type(f) is Mix:
         w, first = as_given(f), 1 if f.packed else 2
         if not _there(w, device):
             return None
@@ -128,6 +129,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
             return None
         behind = f.ishape[f.axis + 1 :]
         lead = w.shape[:first]
+        if f.places is not None:  # kept where it is not zero
+            return _kept(f, w, device, held)
         full = w.reshape(
             *lead, *[1] * (len(behind) + first - w.dim()), *w.shape[first:]
         )
@@ -139,6 +142,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         weights = address, number, strides
         given = {"flags": flags, "weights": weights, "axis": f.axis}
         return [_record(MATRIX, adjoint, *shapes, **given)]
+    if type(f) is Blend:
+        return _blended(f, adjoint, device, held)
     if type(f) is FFT:
         axes = [int(a in f.axes) for a in range(len(f.ishape))]
         if f._even():
@@ -179,6 +184,61 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         value = f.value.conjugate() if adjoint else f.value
         return [_scaled(value, f.oshape, device, held)]
     return None
+
+
+def _kept(f, w, device, held: list) -> list[list[int]] | None:
+    """A packed matrix read through a table of places: the table's strides behind it."""
+    if not _there(f.places, device):
+        return None
+    shape = f.ishape[f.axis + 1 :]
+    places, line = f.places, 0
+    if f.runs:  # two numbers for a line: no step along it
+        places, line = places[..., :1], shape[-1]
+    w = w if w.stride(1) == 1 or w.shape[1] < 2 else w.contiguous()
+    held += [w, f.places]
+    around = places.expand(*shape[:-1], 1) if f.runs else places.expand(shape)
+    steps = zip(around.shape, around.stride(), strict=True)
+    strides = [0 if n == 1 else s for n, s in steps]
+    given = w.data_ptr(), NUMBERS[w.dtype], [w.stride(0), 0, *strides]
+    table = f.places.data_ptr(), line
+    return [
+        _record(
+            MATRIX,
+            False,
+            f.ishape,
+            f.oshape,
+            flags=PACKED,
+            weights=given,
+            axis=f.axis,
+            axes=table,
+        )
+    ]
+
+
+def _blended(f, adjoint: bool, device, held: list) -> list[list[int]] | None:
+    """The matrices that all places share, and the weights of a place behind them."""
+    given = f.weights if f.field is None else f.field
+    if not (_there(given, device) and _there(f.matrices, device)):
+        return None
+    adjoint ^= f.adjoint
+    shapes = (f.oshape, f.ishape) if f.adjoint else (f.ishape, f.oshape)
+    behind = f.ishape[f.axis + 1 :]
+    count, columns, rows = f.matrices.shape
+    lead = () if f.field is not None else (count,)
+    trail = given.shape[len(lead) :]
+    full = given.reshape(*lead, *[1] * (len(behind) - len(trail)), *trail)
+    if lead and full.stride(0) == 0:  # which would say that it is a field
+        full = full.contiguous()
+    held += [full, f.matrices]
+    address, number, strides = _laid(full, (*lead, *behind))
+    # A field has no step from the weights of a matrix to those of the next.
+    step = full.stride(0) if lead else 0
+    table = address, 0, count, rows * columns, step, number
+    weights = f.matrices.data_ptr(), 0, [1, rows, *strides[len(lead) :]]
+    value = complex(f.first, 1 / f.step)
+    given = {"flags": BLENDED, "weights": weights, "axis": f.axis}
+    given |= {"axes": table, "value": value}
+    return [_record(MATRIX, adjoint, *shapes, **given)]
 
 
 def _whole(coils: int, one: int, device) -> bool:
@@ -398,7 +458,8 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     one by one, 4 threads) took 80 ms for 319, field map segments up to 1.3 times as
     long as their kernels a coil at a time.  Small operators are timed once, the others
     go by the memory: the passes never have the images of the coils.  On a card the
-    kernels stay where nothing was timed, all are there and the memory is enough."""
+    kernels stay where nothing was timed, all are there and the memory is enough.  A
+    part without one is a pass already, and joined with what lies beside it."""
     from . import _apply, _choices, _stream
     from ._linop import _Compose
 
@@ -417,8 +478,10 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     parts.__dict__["_no_passes"] = True
     parts._kept.update({("gridded", device): None, ("short", device): None})
     try:
-        _apply._plan(parts, device)
+        plan = _apply._plan(parts, device)
     except _apply.MissingKernel:  # one of them has none
+        return True
+    if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
         return True
 
     def runs():
@@ -452,6 +515,8 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
         if _apart(op, device) and isinstance(found := composed(op, device), Composed):
             if _faster(op, found, device):
                 op._kept[key] = found
+            else:
+                op._kept["slower", device] = True
     return op._kept[key]
 
 
@@ -461,6 +526,12 @@ def alone(f: LinearOperator, device: torch.device, dtype) -> Composed | None:
         return None
     found = composed(f, device)
     return found if isinstance(found, Composed) else None
+
+
+def missing(f: LinearOperator, why: str) -> Exception:
+    from ._apply import MissingKernel
+
+    return MissingKernel(f"no passes for {f!r}: {why}")
 
 
 def composed(op: LinearOperator, device: torch.device) -> Composed | str:

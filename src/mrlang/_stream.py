@@ -40,6 +40,7 @@ import weakref
 import torch
 
 from ._call import extension
+from ._carried import Carried
 from ._linop import (
     _DERIVED,
     FFT,
@@ -93,9 +94,7 @@ _DEFAULT = Settings(
     budget=_bytes(os.environ.get("MRLANG_MEMORY_BUDGET")),
     headroom=float(os.environ.get("MRLANG_HEADROOM", HEADROOM)),
 )
-_SETTINGS: contextvars.ContextVar[Settings] = contextvars.ContextVar(
-    "mrlang_memory", default=_DEFAULT
-)
+_SETTINGS = Carried("memory", default=_DEFAULT)
 
 
 @contextlib.contextmanager
@@ -569,6 +568,11 @@ def budget(device: torch.device) -> int:
     if solve is not None and solve.device == device:
         left = min(left, _allowed(solve.free, solve.own, settings) - solve.state)
     return max(left, 0)
+
+
+def given_budget() -> int | None:
+    """The bytes that the program allows by itself (``mr.memory(budget=)``), or None."""
+    return _SETTINGS.get().budget
 
 
 def spare(device: torch.device) -> int:

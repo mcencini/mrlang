@@ -1519,3 +1519,44 @@ def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
         assert refs, f"no {which.__name__} was made"
         assert not [p for p in refs if p() is not None], which.__name__
     assert not held or held[-1] - held[0] < b.numel() * b.element_size()
+
+
+@pytest.mark.parametrize("frames", [0, 12])
+def test_the_step_is_found_once_for_an_operator(frames, monkeypatch):
+    """Another right-hand side, weight or prior asks for no more products."""
+    shape = (frames, 40, 40) if frames else (40, 40)
+    maps = torch.randn(4, 40, 40, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(shape) > 0.4).float(), image_shape=shape)
+    b = A.H(A(torch.randn(shape, dtype=torch.complex64)))
+    found = []
+    lanczos = _native.lanczos
+    monkeypatch.setattr(_native, "lanczos", lambda *a: found.append(1) or lanczos(*a))
+    P = mr.priors
+    for solve in (
+        lambda N, w: mr.fista(N, w * b, P.Wavelet((-2, -1), w), iters=6),
+        lambda N, w: mr.pridu(N, w * b, P.TotalVariation((-2, -1), w), iters=6),
+        lambda N, w: mr.Unrolled(mr.PRIDUBlock(P.TotalVariation((-2, -1), w)), 6)(
+            N, w * b
+        ),
+    ):
+        first, begun = solve(A.N, 0.02), len(found)
+        again = solve(A.N, 0.02)
+        solve(A.N, 0.01)
+        assert len(found) == begun
+        assert torch.equal(first, again)
+    other = mr.Sense(2 * maps, mask=torch.ones(shape), image_shape=shape)
+    begun = len(found)
+    mr.fista(other.N, b, P.Wavelet((-2, -1), 0.01), iters=6)
+    assert len(found) > begun or frames
+
+
+def test_weights_that_were_written_into_have_another_step():
+    maps = torch.randn(4, 24, 24, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(24, 24))
+    x = torch.randn(24, 24, dtype=torch.complex64)
+    prior = mr.priors.Wavelet((-2, -1), 1e-4)
+    mr.fista(A.N, A.H(A(x)), prior, iters=3)
+    maps *= 3
+    # From the old step this would diverge.
+    got = mr.fista(A.N, A.H(A(x)), prior, iters=60)
+    assert (got - x).norm() < 0.1 * x.norm()

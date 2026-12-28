@@ -126,6 +126,14 @@ samples of a grid, of which only a part is there.
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
 
+A matrix that differs from place to place need not be stored (`Blend`, `_linop.py`). It is a
+sum of a few matrices that all places share, with weights of the place, which are given or
+follow from one real number, a field, by the cubic between the four nearest matrices. An
+entry is made where it is used, in a pass of its own once for all coils. Four threads, ms
+there / back, beside a loop written for it (`runtime/voxel_basis.h`): 64 x 160 x 160, 4 to 16
+images 32.1 / 27.8 and 30.9 / 29.2; 3 to 8 images 16.2 / 18.0 and 22.7 / 18.8. No working memory
+in either.
+
 ## What could go wrong
 
 - **Launches.** One more function call on the host for a pass, some nanoseconds.

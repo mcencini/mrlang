@@ -15,7 +15,18 @@ import torch
 from mrlang import _apply, _composed
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
-from mrlang._linop import FFT, Multiply, Pad, RealPart, _Adjoint, _Compose
+from mrlang._linop import (
+    FFT,
+    Blend,
+    Multiply,
+    Pad,
+    RealPart,
+    _Adjoint,
+    _Compose,
+    keep_places,
+    keep_runs,
+    run_places,
+)
 from mrlang._sampled import Sampled
 from mrlang._shape import Permute, Reshape, Roll
 
@@ -41,6 +52,9 @@ def applied(f, x):
                 y = applied(one, y)
             _part(out, f.oaxis, f.onew, o).add_(y, alpha=a)
         return out
+    if isinstance(f, Blend):
+        f, adjoint = (f.H, not adjoint) if f.adjoint else (f, adjoint)
+        return _by_places(f, x, adjoint)
     if isinstance(f, Multiply):
         w = f.weights.double() if f.pairs else f.weights
         w = torch.view_as_complex(w) if f.pairs else w.to(torch.complex128)
@@ -50,7 +64,7 @@ def applied(f, x):
         y = w.conj() * x
         return y.sum(lead) if lead else y
     if isinstance(f, mr.Mix):
-        w = f.weights.to(torch.complex128)
+        w = _spread_out(f) if f.packed else f.weights.to(torch.complex128)
         if f.packed:
             n = f.ishape[f.axis]
             full = [[None] * n for _ in range(n)]
@@ -109,6 +123,27 @@ def applied(f, x):
     raise AssertionError(type(f))
 
 
+def _by_places(f, x, adjoint):
+    """A matrix a place, written out: the sum of the shared ones."""
+    h = f.weights
+    if h is None:  # Lagrange's polynomials through the four nearest
+        count = len(f.matrices)
+        at = ((f.field.double() - f.first) / f.step).clamp(0, count - 1)
+        begin = (at.floor().long() - 1).clamp(0, count - 4)
+        h = torch.zeros(count, *at.shape, dtype=torch.float64)
+        for i in range(4):
+            w = torch.ones_like(at)
+            for j in {0, 1, 2, 3} - {i}:
+                w *= (at - begin - j) / (i - j)
+            h.scatter_(0, (begin + i)[None], w[None])
+    D = torch.einsum("n...,nkj->jk...", h.to(torch.complex128), f.matrices.cdouble())
+    if adjoint:
+        D = D.transpose(0, 1).conj()
+    x = x.movedim(f.axis, 0)
+    y = torch.stack([sum(d * v for d, v in zip(r, x, strict=True)) for r in D])
+    return y.movedim(0, f.axis)
+
+
 def _sampled(f, x, adjoint):
     """A table of places, an entry after the other."""
     place = f._table[0].tolist()
@@ -145,6 +180,54 @@ def _others(f, g):
     else:
         new = f
     return new.H if adjoint else new
+
+
+def _kept(w, shape, axis, r, g):
+    """A packed matrix, or only the places of it that a table names: any of them, or a
+    run of every line, which may go on from the line's beginning."""
+    behind, n = w.shape[1:], shape[-1]
+    how = r.choice(["whole", "places", "runs"])
+    if how == "places" and behind:
+        w, places = keep_places(w, torch.rand(*behind, generator=g) < 0.6)
+        return mr.Mix(w, shape, axis, packed=True, places=places)
+    if how == "runs" and len(behind) > 1:
+        first = torch.randint(0, n, behind[:-1], generator=g)
+        places = run_places(first, torch.randint(0, n + 1, behind[:-1], generator=g))
+        w = keep_runs(w, places)
+        return mr.Mix(w, shape, axis, packed=True, places=places, runs=True)
+    return mr.Mix(w, shape, axis, packed=True)
+
+
+def _blended(n, shape, axis, behind, r, g):
+    """Matrices that places share, and weights of a place or its field."""
+    count, m = r.choice([4, 5, 9]), r.choice([1, 2, 3])
+    turned = r.random() < 0.5
+    size = (n, m) if turned else (m, n)
+    given = (*shape[:axis], m if turned else n, *shape[axis + 1 :])
+    N = torch.randn(count, *size, dtype=torch.complex64, generator=g)
+    if r.random() < 0.5:  # and some past both ends
+        field = (count + 1) * torch.rand(behind, generator=g) - 1
+        f = Blend(N, given, axis, field=field - 7, first=-7, step=1.0)
+    else:
+        kind = r.choice([torch.complex64, torch.float32])
+        h = torch.randn(count, *behind, dtype=kind, generator=g)
+        f = Blend(N, given, axis, weights=h)
+    return f.H if turned else f
+
+
+def _spread_out(f):
+    """The entries of a packed matrix at every place."""
+    w = f.weights.to(torch.complex128)
+    if f.places is None:
+        return w
+    if not f.runs:
+        there = f.places.long()
+    else:
+        n, both = f.ishape[-1], f.places[..., 1:].long()
+        e = (torch.arange(n) - (both & 0xFFFF)) % n
+        there = torch.where(e < both >> 16, f.places[..., :1] + e, -1)
+    w = torch.cat([w, torch.zeros(w.shape[0], 1)], 1)
+    return w[:, torch.where(there < 0, w.shape[1] - 1, there)]
 
 
 def _with_terms(factors: list, r, g) -> list:
@@ -263,12 +346,15 @@ def drawn(seed: int, longest: int):
             n, behind = lead[axis], shape[axis + 1 :]
             behind = behind[r.randint(0, len(behind)) :]
             if r.random() < 0.2:
+                f = _blended(n, shape, axis, behind, r, g)
+                lead = list(f.oshape[: len(lead)])
+            elif r.random() < 0.25:
                 w = torch.randn(
                     n * (n + 1) // 2, *behind, dtype=torch.complex64, generator=g
                 )
                 for j in range(n):
                     w[j + j * (j + 1) // 2] = w[j + j * (j + 1) // 2].real.clone()
-                f = mr.Mix(w, shape, axis, packed=True)
+                f = _kept(w, shape, axis, r, g)
             else:
                 m = (
                     r.choice([1, 2, 3, 5, 20, 70])
@@ -350,7 +436,9 @@ def library(request, tmp_path_factory):
     out = tmp_path_factory.mktemp("composed")
     if request.param == "card":
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-        return card_on_host.lines(out, unit), 40, 10
+        # Three trips through volumes that a thread for a thread takes in seconds.
+        least = ("MRLANG_CUBE_LEAST=1",)
+        return card_on_host.lines(out, unit, define=least), 40, 10
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
@@ -456,6 +544,14 @@ def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
     assert _checked(rank, library[0], monkeypatch, factors=factors) == refused
 
 
+def test_a_matrix_long_on_both_sides_is_not_in_place(library, monkeypatch):
+    """Its rows go a part at a time, each from all images."""
+    g, lead = torch.Generator().manual_seed(1), (70, 6, 8)
+    w = torch.randn(70, 70, dtype=torch.complex64, generator=g)
+    factors = [FFT(lead, (1,)), mr.Mix(w, lead), FFT(lead, (1,)).H]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("way", ["A", "A.H", "A.H A", "A.H A, 3 images"])
 def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     """A card is given each pass of all coils at once, also where they add up."""
@@ -484,6 +580,90 @@ def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     assert made.moved > 8 * 2 * made.passes * 640 // 2
 
 
+@pytest.mark.parametrize("n", [16, 48, 128])
+@pytest.mark.parametrize("stored", "complex conj real bf16 pairs two".split())
+def test_weights_between_a_transform_and_its_adjoint(stored, n, library, monkeypatch):
+    """However they are stored."""
+    lead, g = (2, 4, 10, n), torch.Generator().manual_seed(n)
+    w = lambda *t: torch.randn(4, 10, n, *t, generator=g)  # noqa: E731
+    F = FFT(lead, (1, 2, 3), centered=n % 3 == 0)
+    if stored in ("real", "bf16"):
+        W = mr.Diagonal(w(), lead, torch.bfloat16 if stored == "bf16" else None)
+    elif stored == "pairs":
+        W = Multiply(torch.view_as_complex(w(2)), lead, storage=torch.bfloat16)
+    else:
+        W = mr.Diagonal(torch.view_as_complex(w(2)), lead)
+    middle = {"conj": [W.H], "two": [W, mr.Diagonal(w(), lead)]}.get(stored, [W])
+    factors = [F, *middle, F.H]
+    assert _checked(n, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize(
+    "grid, centred, coils",
+    [
+        ((16, 128, 20), False, 1),
+        ((20, 192, 16), True, 2),
+        ((16, 160, 36), True, 1),
+        ((16, 240, 16), False, 2),
+        ((18, 256, 18), True, 1),
+        ((16, 120, 16), True, 1),
+    ],
+)
+def test_a_volume_there_and_back_in_three_trips(
+    grid, centred, coils, library, monkeypatch
+):
+    """On a card the second axis goes with the two others where its length has the
+    factors, and in no more memory."""
+    g = torch.Generator().manual_seed(grid[1])
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    lead = (coils, 1, *grid)
+    A = [
+        mr.Diagonal(cplx(*grid), (1, *grid)),
+        mr.Coils(cplx(coils, 1, *grid), (1, *grid)),
+        FFT(lead, (2, 3, 4), centered=centred),
+        mr.Diagonal(torch.rand(*grid, generator=g), lead),
+    ]
+    factors = A + [f.H for f in reversed(A)]
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+    op = _Compose(list(reversed(factors)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    card = library[1] == 40
+    assert made.passes == coils * (3 if card and grid[1] != 120 else 5)
+    assert made.work <= coils * math.prod(grid)
+
+
+@pytest.mark.parametrize("real", [None, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("many", range(1, 10))
+@pytest.mark.parametrize(
+    "what", ["packed", "square", "pair", "pair, one row", "pair, not its adjoint"]
+)
+def test_a_matrix_between_a_transform_and_its_adjoint(
+    what, many, real, library, monkeypatch
+):
+    """The loops for each number of images, each kind of matrix and way to store it."""
+    lead, g = (2, many, 4, 32), torch.Generator().manual_seed(many)
+
+    def matrix(*shape):
+        m = torch.randn(*shape, 4, 32, 2, generator=g)
+        return torch.view_as_complex(m) if real is None else m[..., 0].to(real)
+
+    w = torch.view_as_complex(torch.randn(4, 32, 2, generator=g))
+    F, W = FFT(lead, (2, 3)), mr.Diagonal(w, lead)
+    if what == "packed":
+        m = matrix(many * (many + 1) // 2)
+        for j in range(many):
+            m[j + j * (j + 1) // 2] = m[j + j * (j + 1) // 2].real.clone()
+        middle = [W, mr.Mix(m, lead, axis=1, packed=True)]
+    elif what == "square":
+        middle = [mr.Mix(matrix(many, many), lead, axis=1), W]
+    else:
+        B = mr.Mix(matrix(1 if "one" in what else 3, many), lead, axis=1)
+        inner = mr.Diagonal(torch.rand(4, 32, generator=g), B.oshape)
+        back = mr.Mix(matrix(many, 3), B.oshape, axis=1) if "not" in what else B.H
+        middle = [B, inner, back]
+    assert _checked(many, library[0], monkeypatch, factors=[F, *middle, F.H]) is None
+
+
 @pytest.mark.parametrize("way", ["A", "A.H"])
 @pytest.mark.parametrize("spatial", [(5,), (3, 4), (2, 3, 5)])
 def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):
@@ -493,6 +673,43 @@ def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):
     M = mr.Mix(w, (3, 6, *spatial), axis=1)
     factors = [M if way == "A" else M.H]
     assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("K, J, count", [(1, 3, 4), (5, 17, 9), (20, 33, 5)])
+@pytest.mark.parametrize("stored", ["field", "complex", "real"])
+@pytest.mark.parametrize("way", ["A", "A.H", "A.H W A"])
+def test_a_matrix_is_made_where_it_is_applied(
+    way, stored, K, J, count, library, monkeypatch
+):
+    """From a few that all places share and one number of the place, or some."""
+    g, places = torch.Generator().manual_seed(K), (3, 7, 43)
+    N = torch.randn(count, J, K, dtype=torch.complex64, generator=g)
+    if stored == "field":
+        field = 0.5 * (count + 1) * torch.rand(places[1:], generator=g) - 0.5
+        given = {"field": field - 2, "first": -2.0, "step": 0.5}
+    else:
+        kind = torch.complex64 if stored == "complex" else torch.float32
+        given = {"weights": torch.randn(count, *places[1:], dtype=kind, generator=g)}
+    A = Blend(N, (2, K, *places), axis=1, **given)
+    W = mr.Diagonal(torch.rand(places, generator=g), A.oshape)
+    factors = {"A": [A], "A.H": [A.H], "A.H W A": [A, W, A.H]}[way]
+    assert _checked(K, library[0], monkeypatch, factors=factors) is None
+
+
+def test_a_matrix_a_place_needs_no_kernel_of_its_own(library, monkeypatch):
+    """By itself and in front of an encoding, and no images between."""
+    monkeypatch.setattr(_composed, "_library", lambda _: _composed._entries(library[0]))
+    g = torch.Generator().manual_seed(3)
+    N = torch.randn(6, 5, 2, dtype=torch.complex64, generator=g)
+    A = Blend(N, (2, 8, 12), field=torch.rand(8, 12, generator=g), step=0.2)
+    x = torch.randn(2, 8, 12, dtype=torch.complex64, generator=g)
+    want = applied(A, x.to(torch.complex128))
+    assert (A(x) - want).abs().max() < 1e-5
+    y = torch.randn(5, 8, 12, dtype=torch.complex64, generator=g)
+    a, b = torch.vdot(y.flatten(), A(x).flatten()), A.H(y).flatten()
+    assert abs(a - torch.vdot(b, x.flatten())) < 1e-4 * abs(a) + 1e-4
+    whole = _composed.composed(FFT(A.oshape, (1, 2)) @ A, x.device)
+    assert whole.passes == 1 + 2 * 5  # the matrix once, two for an image
 
 
 def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
