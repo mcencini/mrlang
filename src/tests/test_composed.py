@@ -1,7 +1,9 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import itertools
 import math
+import pathlib
 import random
 import sys
 
@@ -506,6 +508,21 @@ def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
     assert [type(s.op).__name__ for s in _apply._plan(M, x.device).steps] == [
         "Composed"
     ]
+
+
+def test_a_header_of_line_kernels_can_be_in_several_units():
+    """A unit is compiled in parts, each of which has the headers: a kernel that is no
+    template would be there several times when they are linked."""
+    files = pathlib.Path(__file__).parents[2].glob("runtime/cuda/lines/*.*h")
+    kernels = [
+        (path.name, line)
+        for path in files
+        for before, line in itertools.pairwise(path.read_text().splitlines())
+        if "__global__" in line.split("//")[0].split("(")[0] and "#" not in line
+        if not before.startswith("template") and "template" not in line
+    ]
+    assert kernels
+    assert not [k for k in kernels if not k[1].startswith(("static", "inline"))]
 
 
 if __name__ == "__main__":
