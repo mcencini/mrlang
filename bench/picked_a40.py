@@ -4,7 +4,7 @@ from passes against the kernels of their parts (pull request 225).
     python bench/picked_a40.py --device cuda --size 192
 
 Each way runs in a process of its own, as plans are kept: ``parts`` with
-``MRLANG_COMPOSED=0``, ``passes`` without it.  ``MRLANG_WISDOM=0`` for both, so that the
+``MRLANG_COMPOSED=0``, ``passes`` without it.  ``MRLANG_WISDOM=0`` unless set, so that the
 passes run where they can, not the faster of the two.  Time of one product, the least of
 ``--repeat``, and the peak of memory beside input, maps and positions.
 """
@@ -98,7 +98,8 @@ def main():
             files = []
             for way, more in (("parts", {"MRLANG_COMPOSED": "0"}), ("passes", {})):
                 env = {k: v for k, v in os.environ.items() if k != "MRLANG_COMPOSED"}
-                env.update(more, MRLANG_WISDOM="0")
+                env.setdefault("MRLANG_WISDOM", "0")
+                env.update(more)
                 files.append(os.path.join(folder, way + ".pt"))
                 print(f"{args.size}^3, {args.encodes} encodes, {name}: {way}", flush=True)
                 how = ["--only", name, "--out", files[-1], "--device", args.device]
