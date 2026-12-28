@@ -165,7 +165,7 @@ def _fitted(loss: Misfit, x, iters, step, betas, eps, prior, monitor) -> torch.T
         with _stream.reserve(b, 5 + _stream.to_come(b, N)):
             laid = None
             if monitor is None and plain:
-                laid = _layout.plan(N, inside, b, None, iters, True)
+                laid = _layout.plan(N, inside, b, None, iters)
             energy = loss.prior
             given, back = x, None
             if laid is not None:

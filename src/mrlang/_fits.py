@@ -130,7 +130,7 @@ class Fits:
 def _apart(prior, shape, axis: int):
     """``prior`` for a few places along ``axis`` of the unknowns; None where it looks
     from one to the next, or nobody knows."""
-    seen, whole, _ = _layout.looks(prior, len(shape))
+    seen, whole = _layout.looks(prior, len(shape))
     return None if whole or seen >> axis & 1 else _places._weighed(prior, shape)
 
 

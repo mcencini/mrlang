@@ -62,7 +62,11 @@ MAX_ARGS, MAX_RANK = 160, 8
 class Gather(ctypes.Structure):
     """A weight in another order of its axes.  Mirrors runtime/solvers.h."""
 
-    _fields_ = [(n, ctypes.c_int64) for n in ("at", "rank", "bytes", "unit", "dims")]
+    _fields_ = [
+        *((n, ctypes.c_int64) for n in ("at", "rank", "bytes", "unit", "dims")),
+        ("times", ctypes.c_void_p),
+        ("by", ctypes.c_int64 * MAX_RANK),
+    ]
 
 
 class _Number(ctypes.Union):
@@ -259,6 +263,8 @@ def _scattered(step, held: list) -> tuple[list[int], int] | None:
         return None
     words = _call.blank(step.op.ishape)
     for w in step.weights:
+        if isinstance(w, Scattered):
+            held.append(w.times)
         w = w.view if isinstance(w, Scattered) else resolved(w)
         held.append(w)
         words += _call.memref(w) if isinstance(w, torch.Tensor) else [int(w)]
@@ -271,7 +277,11 @@ def _gather(step) -> Gather:
         if isinstance(w, Scattered):
             v, pair = w.view, int(not w.view.is_complex())
             size = v.element_size()
-            return Gather(at, v.dim() - pair, size * (1 + pair), size, v.dim())
+            found = Gather(at, v.dim() - pair, size * (1 + pair), size, v.dim())
+            if w.times is not None:
+                found.times = w.times.data_ptr()
+                found.by[: v.dim() - pair - 1] = w.times.stride()
+            return found
         w = resolved(w)
         at += 3 + 2 * w.dim() if isinstance(w, torch.Tensor) else 1
     raise AssertionError("no scattered weight")
