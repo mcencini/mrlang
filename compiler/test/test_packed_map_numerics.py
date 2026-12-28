@@ -94,7 +94,9 @@ using std::min;
 struct cplx { float x, y; };
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 inline float __uint_as_float(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
-inline uint32_t __float_as_uint(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+inline uint32_t __float_as_uint(float f) {
+    uint32_t u; std::memcpy(&u, &f, 4); return u;
+}
 inline int __float2int_rn(float f) { return int(std::lrintf(f)); }
 """
     wrapper = r"""
