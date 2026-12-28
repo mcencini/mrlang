@@ -525,31 +525,54 @@ def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     assert made.moved > 8 * 2 * made.passes * 640 // 2
 
 
-@pytest.mark.parametrize(
-    "stored", ["complex", "conj", "real", "bf16", "pairs", "pairs conj", "two"]
-)
-@pytest.mark.parametrize("n", [16, 48, 60, 128, 180, 256])
-def test_the_last_transform_knows_how_its_weights_are_stored(
-    stored, n, library, monkeypatch
-):
-    """One kernel for each way to store them, and one for several weights: the longer
-    lengths read them within their butterflies."""
+@pytest.mark.parametrize("n", [16, 48, 128])
+@pytest.mark.parametrize("stored", "complex conj real bf16 pairs two".split())
+def test_weights_between_a_transform_and_its_adjoint(stored, n, library, monkeypatch):
+    """However they are stored."""
     lead, g = (2, 4, 10, n), torch.Generator().manual_seed(n)
     w = lambda *t: torch.randn(4, 10, n, *t, generator=g)  # noqa: E731
     F = FFT(lead, (1, 2, 3), centered=n % 3 == 0)
-    pairs = stored.startswith("pairs")
-    real = {"real": torch.float32, "bf16": torch.bfloat16}.get(stored)
-    if real is not None:
-        W = mr.Diagonal(w().to(real), lead)
-    elif pairs:
+    if stored in ("real", "bf16"):
+        W = mr.Diagonal(w(), lead, torch.bfloat16 if stored == "bf16" else None)
+    elif stored == "pairs":
         W = Multiply(torch.view_as_complex(w(2)), lead, storage=torch.bfloat16)
     else:
         W = mr.Diagonal(torch.view_as_complex(w(2)), lead)
-    middle = {"conj": [W.H], "pairs conj": [W.H]}.get(stored, [W])
-    if stored == "two":
-        middle = [W, mr.Diagonal(w(), lead)]
+    middle = {"conj": [W.H], "two": [W, mr.Diagonal(w(), lead)]}.get(stored, [W])
     factors = [F, *middle, F.H]
     assert _checked(n, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("real", [None, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("many", range(1, 10))
+@pytest.mark.parametrize(
+    "what", ["packed", "square", "pair", "pair, one row", "pair, not its adjoint"]
+)
+def test_a_matrix_between_a_transform_and_its_adjoint(
+    what, many, real, library, monkeypatch
+):
+    """The loops for each number of images, each kind of matrix and way to store it."""
+    lead, g = (2, many, 4, 32), torch.Generator().manual_seed(many)
+
+    def matrix(*shape):
+        m = torch.randn(*shape, 4, 32, 2, generator=g)
+        return torch.view_as_complex(m) if real is None else m[..., 0].to(real)
+
+    w = torch.view_as_complex(torch.randn(4, 32, 2, generator=g))
+    F, W = FFT(lead, (2, 3)), mr.Diagonal(w, lead)
+    if what == "packed":
+        m = matrix(many * (many + 1) // 2)
+        for j in range(many):
+            m[j + j * (j + 1) // 2] = m[j + j * (j + 1) // 2].real.clone()
+        middle = [W, mr.Mix(m, lead, axis=1, packed=True)]
+    elif what == "square":
+        middle = [mr.Mix(matrix(many, many), lead, axis=1), W]
+    else:
+        B = mr.Mix(matrix(1 if "one" in what else 3, many), lead, axis=1)
+        inner = mr.Diagonal(torch.rand(4, 32, generator=g), B.oshape)
+        back = mr.Mix(matrix(many, 3), B.oshape, axis=1) if "not" in what else B.H
+        middle = [B, inner, back]
+    assert _checked(many, library[0], monkeypatch, factors=[F, *middle, F.H]) is None
 
 
 @pytest.mark.parametrize("way", ["A", "A.H"])

@@ -18,13 +18,14 @@ MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
 MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
-MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::COMPLEX>)
-MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::COMPLEX + 1>)
-MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::REALS>)
-MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::BF16>)
-MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::PAIRS>)
-MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::PAIRS + 1>)
-MRLANG_KINDS(any_mixed, mrlang_lines::Across)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<2>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<3>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<4>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<5>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<6>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<7>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<8>)
 #endif
 
 /* parts: 4 */
@@ -716,40 +717,31 @@ struct Any {
 				return by_length(l, [&](auto l) { return launch_any_inner(side[0].p, step, rows, (size_t)p.in[2], l, outer, ops, s); });
 			};
 
-			if ((1 == p.count) && (0 == op.matrices)) {
-
-				const Weighing a = weighing(op), b = weighing(then);
-				const auto known = [&](auto kind) {
-
-					using One = Weighed<decltype(kind)::value>;
-
-					const auto one = [](const Weighing& w) { return One{ w.before.f0.w, 0, w.before.f0.s0, w.before.f0.s1, w.before.f0.s2, w.d1, w.scale }; };
-
-					return inner(many(one(a), one(b), beside));
-				};
-
-				if (1 == a.before.n) {
-
-					switch (a.before.f0.kind) {
-					case compose::COMPLEX: return known(std::integral_constant<unsigned, compose::COMPLEX>{});
-					case compose::COMPLEX + 1: return known(std::integral_constant<unsigned, compose::COMPLEX + 1>{});
-					case compose::REALS: return known(std::integral_constant<unsigned, compose::REALS>{});
-					case compose::BF16: return known(std::integral_constant<unsigned, compose::BF16>{});
-					case compose::PAIRS: return known(std::integral_constant<unsigned, compose::PAIRS>{});
-					case compose::PAIRS + 1: return known(std::integral_constant<unsigned, compose::PAIRS + 1>{});
-					default: break;
-					}
-				}
-
-				return inner(many(a, b, beside));
-			}
+			if ((1 == p.count) && (0 == op.matrices))
+				return inner(many(weighing(op), weighing(then), beside));
 
 			if (1 == p.count)
 				return inner(many(Crossing{ op }, Crossing{ then }, beside));
 
-			const auto ops = many(op, then, beside);
+			const auto mixed = [&](auto known) {
 
-			return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+				using Op = Mixed<decltype(known)::value>;
+
+				const auto ops = many(Op{ op }, Op{ then }, beside);
+
+				return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+			};
+
+			switch (Mixed<0>::storable(op) ? op.count : 0) {
+			case 2: return mixed(std::integral_constant<unsigned, 2>{});
+			case 3: return mixed(std::integral_constant<unsigned, 3>{});
+			case 4: return mixed(std::integral_constant<unsigned, 4>{});
+			case 5: return mixed(std::integral_constant<unsigned, 5>{});
+			case 6: return mixed(std::integral_constant<unsigned, 6>{});
+			case 7: return mixed(std::integral_constant<unsigned, 7>{});
+			case 8: return mixed(std::integral_constant<unsigned, 8>{});
+			default: return mixed(std::integral_constant<unsigned, 0>{});
+			}
 #endif
 		}
 
