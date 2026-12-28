@@ -1275,17 +1275,17 @@ def admm(
             "total generalized variation has no residuals: leave abstol, reltol "
             "and dynamic_rho out"
         )
-    native = _native.library(b, device) is not None
+    native, paired = _native.library(b, device) is not None, split is not None
     rough = not recording and iters <= _native.ROUGH
     held = [
-        n * (1 if native and _native.one_array(p, g, balance, b) else 2)
+        n * (1 if native and _native.one_array(p, g, balance, b, paired) else 2)
         for n, p, g in zip(sizes, priors, G, strict=True)
     ]
     linear = [
         n for n, m, g in zip(sizes, held, G, strict=True) if g is not None and m != n
     ]
     if native:
-        given = balance, b, rough
+        given = balance, b, rough, paired
         held = [
             m / 2 if _native.halved(p, g, *given) else m
             for m, p, g in zip(held, priors, G, strict=True)
@@ -1316,7 +1316,7 @@ def admm(
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)
     how = {"iters": iters, "inner": solve, "alpha": alpha, "precond": precond}
-    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough)
+    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough, paired)
     if not native:
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
@@ -1325,7 +1325,7 @@ def admm(
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
-        where["paired"] = split is not None
+        where["paired"] = paired
         x, u, rho = _run_admm(
             *given, **how, **where, image_only=not recording, rounds=not recording
         )

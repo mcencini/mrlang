@@ -60,5 +60,14 @@ Times vary by some 15 % from run to run.
 | one weight, directions apart | 209 / 315 | 307 / 405 |
 | yes or no a direction | 236 / 315 | 319 / 405 |
 
-The factors themselves come on top: 2 or 4 bytes each.  The card's kernels agree on the host and
-are not timed yet.
+The factors themselves come on top: 2 or 4 bytes each.  On an A40, 256^3:
+
+| | complex image | real image |
+| --- | --- | --- |
+| one weight | 27.8 / 768 | 23.1 / 736 |
+| yes or no a voxel | 28.0 / 768 | |
+| a factor a voxel | 28.0 / 768 | |
+| one weight, directions apart | 29.1 / 960 | 24.3 / 928 |
+| yes or no a direction | 29.7 / 960 | |
+
+Real images go two voxels at a time there; with weights by place they are not timed yet.

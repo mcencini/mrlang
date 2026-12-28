@@ -1501,18 +1501,18 @@ def _joint(prior, ndim: int) -> tuple[int, ...]:
     return prior.joint_axes if joint is None else joint(ndim)
 
 
-def one_array(prior, g, balance, like: torch.Tensor) -> bool:
+def one_array(prior, g, balance, like: torch.Tensor, pairs: bool = False) -> bool:
     """Whether ADMM holds one array for this prior instead of two: see ``Shared``
     in runtime/common/differences.h.  Its proximal step then takes a few operations an
     entry, on the image or on finite differences of it; and the residuals,
-    which need both apart, are not wanted."""
+    which need both apart, are not wanted.  ``pairs``: see ``in_pairs``."""
     from . import priors as P
 
     if balance is not None and balance.wanted:
         return False
     if g is None:
         if type(prior) in (P.L1, P.Tangent):
-            return layout_of(prior, like.shape) is not None
+            return layout_of(prior, like.shape, pairs) is not None
         return type(prior) in (P.L2, P.NonNegative)
     if type(g) is Strained:
         found = pieces(prior, g.oshape) or [(0, g.oshape, prior)]
@@ -1522,7 +1522,9 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
         )
     if type(prior) not in (P.TotalVariation, P.Tangent) or type(g) is not Gradient:
         return False
-    return grid(like.shape, g) is not None and layout_of(prior, g.oshape) is not None
+    if grid(like.shape, g) is None:
+        return False
+    return layout_of(prior, g.oshape, pairs) is not None
 
 
 def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:
@@ -1539,7 +1541,7 @@ def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:
         joint = prior.joint_axes if g is None else _joint(prior, ndim)
         if (ndim - 1) in {a % ndim for a in joint}:
             return False  # both numbers count for one magnitude
-    return one_array(prior, g, balance, like)
+    return one_array(prior, g, balance, like, pairs=True)
 
 
 #: More iterations than this ask for more digits than halves have: in directions that
@@ -1552,7 +1554,9 @@ def halves() -> bool:
     return os.environ.get("MRLANG_HALVES", "") != "0"
 
 
-def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
+def halved(
+    prior, g, balance, like: torch.Tensor, rough: bool, pairs: bool = False
+) -> bool:
     """Whether that one array is in half precision (runtime/common/halves.h): that of
     total variation, plain or generalized, with one or more images a direction, for a
     ``rough`` solve: nobody sees that array, and there are at most ``ROUGH`` iterations.
@@ -1560,11 +1564,11 @@ def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
     is one image, whose errors are the result's: there it stays as it is."""
     if g is None or not rough or like.dtype != torch.complex64:
         return False
-    return halves() and one_array(prior, g, balance, like)
+    return halves() and one_array(prior, g, balance, like, pairs)
 
 
 def movable(
-    priors, G, balance, x0, precond, like, rough=False
+    priors, G, balance, x0, precond, like, rough=False, pairs=False
 ) -> tuple[list, list[float]]:
     """The arrays of ADMM that only its own passes touch, least used first,
     and their sizes as a multiple of the image.
@@ -1577,7 +1581,7 @@ def movable(
     if balance.wanted:  # G^H u and G^H z are taken of all of them
         return [], []
     each = list(enumerate(zip(G, priors, strict=True)))
-    single = {j for j, (g, p) in each if one_array(p, g, balance, like)}
+    single = {j for j, (g, p) in each if one_array(p, g, balance, like, pairs)}
     found = [
         ("u", j)
         for j, g in enumerate(G)
@@ -1601,7 +1605,7 @@ def movable(
         if type(k) is tuple:
             g, p = G[k[1]], priors[k[1]]
             n = 1.0 if g is None else math.prod(g.oshape) / max(like.numel(), 1)
-            n *= 0.5 if halved(p, g, balance, like, rough) else 1.0
+            n *= 0.5 if halved(p, g, balance, like, rough, pairs) else 1.0
         sizes.append(n)
     return found, sizes
 

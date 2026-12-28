@@ -4,7 +4,7 @@ solves, against the same iterations written out in double precision."""
 import mrlang as mr
 import pytest
 import torch
-from mrlang import tools
+from mrlang import _solvers, tools
 from test_solver_kernels_on_host import card, library  # noqa: F401
 
 P = mr.priors
@@ -102,6 +102,44 @@ def test_total_variation_with_a_weight_by_place(case, real, kind, monkeypatch):
     assert (x - x_).norm() < 1e-3 * x_.norm()  # differences in half precision
     monkeypatch.setenv("MRLANG_HALVES", "0")
     assert (solve(case, kind, real)[0] - x_).norm() < 1e-5 * x_.norm()
+
+
+@pytest.mark.parametrize("name", ["l1", "total variation", "directions apart"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_a_real_image_goes_two_voxels_at_a_time(name, device, monkeypatch):
+    """What a card does by itself: two neighbours along the last axis are one entry,
+    each with a factor of its own."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no card")
+    shape = (6, 8, 12)
+    where = factors("half", (3, *shape) if name == "directions apart" else shape)
+    axes = (0, 1, 2)
+    prior = {
+        "l1": lambda: P.L1(0.2, where=where),
+        "total variation": lambda: P.TotalVariation(axes, 0.2, where=where),
+        "directions apart": lambda: P.TotalVariation(
+            axes, 0.2, isotropic=False, where=where
+        ),
+    }[name]()
+    lines = factors("bool", (*shape[:2], 1)).float().to(device)
+    phase = mr.RealImage(torch.ones(shape, device=device) + 0j, shape)
+    N = (mr.Sampling(lines, shape) @ mr.FFT(shape, axes=axes) @ phase).N
+    b = N(image(True, shape=shape).to(device))
+    seen, inner = [], _solvers._in_pairs
+
+    def spy(*given):
+        seen.append(inner(*given))
+        return seen[-1]
+
+    monkeypatch.setattr(_solvers, "_in_pairs", spy)
+    found = []
+    for kinds in ((), (device,)):
+        monkeypatch.setattr(_solvers, "PAIRED", kinds)
+        how = {"rho": 0.7, "iters": 30, "cg_iters": 20, "cg_tol": 1e-7}
+        found.append(mr.admm(N, b, prior, **how))
+    assert seen[0] is None and seen[1] is not None
+    x, y = found
+    assert (x - y).norm() < 1e-3 * x.norm()
 
 
 @pytest.mark.parametrize("case", CASES, ids=str)
