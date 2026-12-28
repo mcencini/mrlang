@@ -1080,6 +1080,26 @@ def test_what_a_step_of_total_generalized_variation_holds():
     assert max(own) <= 40
 
 
+@pytest.mark.parametrize("name, images", [("admm", 7), ("pridu", 7)])
+def test_the_transpose_of_total_variation_stores_no_differences(
+    name, images, monkeypatch
+):
+    """Who reads those of an image forms them, in the pass over what it adds to them."""
+    A, b = problem("cpu", (16, 12, 10))
+    prior = mr.priors.TotalVariation((-3, -2, -1), 0.03)
+    block = mr.ADMMBlock(prior, cg_iters=5) if name == "admm" else mr.PRIDUBlock(prior)
+    held, make = [], mr._tape.Compiled.__init__
+
+    def made(self, *args):
+        make(self, *args)
+        held.append(self.vectors)
+
+    out = mr.Unrolled(block, 4)(A.N, b.clone().requires_grad_())
+    monkeypatch.setattr(mr._tape.Compiled, "__init__", made)
+    out.abs().square().sum().backward()
+    assert held and max(held) <= images
+
+
 def test_blocks_with_another_prior_each():
     """The state of one goes into the next, whatever that holds of its own."""
     A, b = problem("cpu", (16, 12))

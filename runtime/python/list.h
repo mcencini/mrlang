@@ -363,7 +363,8 @@ PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> aft
 PyObject *step_passes(const Step &step, std::vector<int> keep, std::vector<double> values) {
   if (!known(step, keep))
     return nullptr;
-  const auto nodes = mrlang::list::simplified(step.nodes, keep, step.shapes.size());
+  auto shapes = step.shapes;
+  const auto nodes = mrlang::list::simplified(step.nodes, keep, shapes);
   return mapped(nodes,
                 [&](const Node &n) {
                   std::vector<int> reads, writes;
