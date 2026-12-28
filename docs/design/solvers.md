@@ -1246,6 +1246,28 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
+### A few places at a time
+
+Where the encoding leaves the places along an axis apart (a pattern alike along the
+readout), so does the model, and every place is a fit of its own. `_fits.py` then runs the
+whole loop for a few places after others, on a processor as many as the rule for linear
+solves says (`arrange.h`), on a card as many as `fits` there says, and the images, what the encoding makes of them and the derivative are held
+for those places alone. The places' linear solves have step lengths of their own, so after
+equally many iterations the misfit is not the same: up to 9 % lower or 5 % higher here. R2*, field and water from 8
+echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four cores:
+
+| | whole volume | a few places at a time |
+|---|---|---|
+| 48 x 96 x 96 | 6.1 s, 289 MiB, misfit 0.334 | 3.9 s, 80 MiB, 0.303 |
+| 96 x 128 x 128 | 38.6 s, 1998 MiB, 0.340 | 15.8 s, 575 MiB, 0.328 |
+| the same, wavelets in the plane, 40 | 197 s, 1858 MiB, 0.102 | 74 s, 623 MiB, 0.107 |
+
+A model says that it works voxel by voxel with `_voxels`: `MultiEcho`, `LookLocker` and the
+sequences do, but not with a smooth map or a transmit field a pulse. `mr.SignalModel` does
+not, as nobody knows what a user's function holds. A prior of `irgnm` may look within the
+planes: its random shifts are the same for all parts. One that looks along the readout, a
+preconditioner, a callback and images that are held to be real keep the volume whole.
+
 ### What a system couples within a voxel
 
 `mr.Voxelwise` solves the steps with a prior by ADMM, preconditioned by a small matrix per

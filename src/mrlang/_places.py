@@ -30,24 +30,16 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _items, _layout, _native, _stream
+from . import _choices, _items, _lattice, _layout, _native, _stream
 from ._apply import _leading
 from ._call import extension
 from ._linop import Gradient, LinearOperator
 
-#: Applications from which one more pass over the maps is nothing.
-ENOUGH = 4
 
-
-def _asked() -> int | None:
-    """``MRLANG_PLACES``: 0 never, 1 by the rule, more: so many at a time."""
+def _asked() -> int:
+    """``MRLANG_PLACES``: 0 never, 1 by the rule, more: so many at a time; or -1."""
     asked = os.environ.get("MRLANG_PLACES", "")
-    return int(asked) if asked.isdigit() else None
-
-
-def _many(asked: int | None) -> int:
-    """So many at a time, if a number was asked for; else 0."""
-    return asked if (asked or 0) > 1 else 0
+    return int(asked) if asked.isdigit() else -1
 
 
 def _axes(prior) -> tuple[int, ...] | None:
@@ -162,7 +154,7 @@ def plan(
     ``terms``: what a linear solve has beside ``normal`` (``within``).  ``items``:
     or for a few frames, each with an operator of its own (``_items.py``)."""
     asked = _asked()
-    if asked == 0 or applications < ENOUGH or b.dtype != torch.complex64:
+    if b.dtype != torch.complex64 or not extension().may_part(applications, asked):
         return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
@@ -171,32 +163,24 @@ def plan(
     flat = _layout._flat(inner) or _layout.several(inner)
     if flat is None and items:
         return _items.plan(normal, priors, b, device, applications, vectors, terms)
-    # On a card a pass more on either side, or for the maps: not timed yet:
-    # MRLANG_PLACES asks for it.
-    around = real is not None or weight is not None
-    around = around or type(flat) is _layout.Several
-    if flat is None or (around and not asked and device.type != "cpu"):
+    if flat is None:
         return None
-    # A card's short transforms are of whole volumes.  A40, 12 coils, ten products of
-    # conjugate gradients, ms and MiB by places and whole: 32 x 432 x 496 68.0, 262
-    # and 50.6, 209; 90 x 128 x 128 39.5, 196 and 10.3, 46; 4 x 240 x 240 9.9, 31 and
-    # 3.1, 7.
-    if asked is None and device.type == "cuda":
-        here = flat.kernels is None and b.device == device == flat.maps.device
-        if here and _layout.folded(normal, device):
-            return None
+    card, found = device.type == "cuda", None
+    here = card and b.device == device
+    folds = here and flat.kernels is None and flat.maps.device == device
+    folds = folds and _layout.folded(normal, device)
     # Along another axis where the products are faster so and nothing looks across it.
     flats = [f for f in (_layout.places(inner, device), flat) if f is not None]
-    card, found = device.type == "cuda", None
     budget = _stream.budget(device) if card else 0
     rank, seen = b.dim(), [_layout._bits(g.axes, b.dim()) for g in terms]
+    solve = card, torch.get_num_threads(), applications, float(vectors), budget
     while flats and found is None:
         k, size = extension().places(
-            tuple(f.said(weight is not None) for f in flats),
+            tuple(f.said(weight is not None, folds) for f in flats),
             tuple(_layout.looks(p, rank) for p in priors),
             tuple(seen),
-            (card, torch.get_num_threads(), applications, float(vectors), budget),
-            *(_many(asked), _layout._asked(_layout.ORDERED)),
+            solve,
+            *(asked, _layout._asked(_layout.ORDERED)),
         )
         if not size:
             return None
@@ -206,12 +190,45 @@ def plan(
             found = None
     if found is None:
         return None
+    here = here and asked < 0
+    if here and not _faster(normal, flat, solve, size, weight is not None, device):
+        return None
     priors = [_weighed(p, flat.image) for p in found]
     terms = [_turned(g, flat.order, b.shape) for g in terms]
     few = Places(flat, priors, b, device, size, real, weight)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
+
+
+def _faster(normal, flat, solve, size: int, phased: bool, device) -> bool:
+    """Whether a card takes less time, or less memory in about the same, for ``size``
+    places after others than for the whole image as it lies: by the seconds that a
+    product takes either way (runtime/common/arrange.h)."""
+    several = type(flat) is _layout.Several
+    one = flat.terms[0][1] if several else flat
+    if one.kernels is not None or one.maps.device != device:
+        return True  # the maps are made for a few places, or cross once in a solve
+    kept, key = normal._kept, ("places", size, str(device))
+    if key not in kept:
+        inner = _layout.about_image(normal)[0]
+        terms = [t for _, t in inner.terms] if several else [inner]
+        few = flat.around(flat.room(size, "meta"), flat.between)
+        few = [t for _, t in few.terms] if several else [few]
+        whole = [_layout.weighted(t)[0] for t in terms]
+        whole = [_lattice.stand_in(t, device) for t in whole]
+        kept[key] = [
+            sum(_choices.predicted(op, "lines", device) for op in ops)
+            for ops in (whole, few)
+        ]
+    whole, few = kept[key]
+    parts = -(-flat.image[0] // size)
+    return extension().apart_on_card(
+        flat.said(phased),
+        solve,
+        *(whole, parts * few, size, one.maps.numel() * one.maps.element_size()),
+        *(len(flat.terms) if several else 1, _choices.machine(device).memory),
+    )
 
 
 def _turned(g: Gradient, order, shape) -> Gradient:
@@ -230,7 +247,7 @@ def within(normal, G: Sequence, b: torch.Tensor, device, iters: int):
     if terms and _native.grid(tuple(b.shape), *terms) is None:
         return None
     few = plan(normal, [], b, device, iters, 4, terms)
-    if few is None and _asked() != 0 and torch.device(device).type == "cpu":
+    if few is None and _asked() and torch.device(device).type == "cpu":
         laid = _layout.plan(normal, [_Term(g) for g in terms], b, device, iters)
         few = laid and Turned(laid[0], [p.g for p in laid[1]], b)
     return few

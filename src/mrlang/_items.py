@@ -35,6 +35,7 @@ from ._linop import (
     Mix,
     Pad,
     Sampling,
+    _once,
     _product,
     adjoint_pair,
     as_given,
@@ -265,12 +266,15 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
             return Coils(w, fewer(f.ishape)), False
         return _pairs_of(w, fewer(f.ishape)), False
     if type(f) in (Sampling, Diagonal):
-        w = as_given(f)
+        w = _once(as_given(f))  # a mask stays small, alike along the readout
         if f.pairs:
             return None, False
         w, own = taken(w, w.dim() - back)
         half = torch.bfloat16 if w.dtype == torch.bfloat16 else None
-        return type(f)(w, fewer(f.ishape), storage=half), own
+        new = type(f)(w, fewer(f.ishape), storage=half)
+        if own and "_spread" in new.__dict__:
+            new._spread.brief = True  # there is one for each item
+        return new, own
     if type(f) is Mix and not f.runs:
         w, places = f.weights, f.places
         if places is not None:
@@ -508,10 +512,10 @@ def plan(
     if any(a in found.axes for g in terms for a in g.axes):
         return None
     device = _stream._device(device)
-    size = extension().items_at_once(
-        *(device.type == "cuda", found.count, math.prod(found.inner)),
-        *(found.whole, float(vectors), torch.get_num_threads()),
-        _places._many(_places._asked()),
+    solve = device.type == "cuda", torch.get_num_threads(), applications
+    size = extension().items(
+        *(found.count, math.prod(found.inner), found.whole),
+        *((*solve, float(vectors), 0), _places._asked()),
     )
     if not size:
         return None

@@ -15,6 +15,7 @@
 #include "../common/machines.h"
 #include "../common/patches.h"
 #include "../common/pieces.h"
+#include "../common/readout_toeplitz.h"
 #include "../common/schedules.h"
 #include "../common/slabs.h"
 #include "arguments.h"
@@ -47,7 +48,7 @@ template <auto F> PyMethodDef answers(const char *name, const char *doc) {
 namespace arrange = mrlang::arrange;
 
 /// (order, image in that order, coils, coefficients, bytes of the maps of a place that a
-/// whole solve does not copy, places it goes by, a sum, a weight in its maps)
+/// whole solve does not copy, places it goes by, a sum, a weight in its maps, a card's short transforms)
 template <> struct From<arrange::Product> {
   static arrange::Product get(PyObject *o) {
     const Tuple f = From<Tuple>::get(o);
@@ -55,7 +56,7 @@ template <> struct From<arrange::Product> {
       return {};
     return {f.at<std::vector<int>>(0), f.at<mrlang::cost::Shape>(1), f.at<int64_t>(2),
             f.at<int64_t>(3),          f.at<int64_t>(4),             f.at<int64_t>(5),
-            f.at<bool>(6),             f.at<bool>(7)};
+            f.at<bool>(6),             f.at<bool>(7),                f.at<bool>(8)};
   }
 };
 /// (axes, arrays of the whole image, follows a product)
@@ -83,6 +84,28 @@ PyObject *arrange_places(std::vector<arrange::Product> products, std::vector<arr
   if (PyErr_Occurred())
     return nullptr;
   return object(arrange::places(products, priors, {terms.begin(), terms.end()}, solve, asked, order));
+}
+PyObject *arrange_fits(arrange::Product product, arrange::Solve solve, int64_t asked, int order) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::fits(product, solve, asked, order));
+}
+PyObject *arrange_items(int64_t count, int64_t each, bool whole, arrange::Solve solve,
+                        int64_t asked) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::items(count, each, whole, solve, asked));
+}
+PyObject *arrange_turned(int64_t applications, int64_t copy, int64_t points, int64_t spare,
+                         bool copies, bool lend, int asked) {
+  return object(int(
+      arrange::turned_on_card(applications, copy, points, spare, copies, lend, asked)));
+}
+PyObject *arrange_apart(arrange::Product product, arrange::Solve solve, double whole, double few,
+                        int64_t size, int64_t maps, int64_t terms, double memory) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::apart_on_card(product, solve, {whole, few}, size, maps, terms, memory));
 }
 PyObject *arrange_ordered(arrange::Product product, std::vector<arrange::Prior> priors,
                           arrange::Solve solve, bool trips, int order, int gathered) {
@@ -357,6 +380,17 @@ PyObject *indexed_lines_pays(int64_t nz, int64_t ny, int64_t nx, int64_t coils, 
                              int64_t tail, int64_t reached, bool back, card::Machine m) {
   return PyErr_Occurred() ? nullptr
                           : object(mrlang::indexed::pays(nz, ny, nx, coils, count, tail, reached, back, m));
+}
+/// The transfer of `length` floats at `to` that a matrix over the `n` samples of a line, at
+/// `from` as pairs of floats, has between centred transforms; false where that is no
+/// convolution.
+bool readout_convolution(int64_t from, int64_t n, int64_t length, int64_t to) {
+  using namespace mrlang::readout_toeplitz;
+  const auto matrix = reinterpret_cast<const std::complex<float> *>(uintptr_t(from));
+  const auto out = reinterpret_cast<float *>(uintptr_t(to));
+  const auto read = [=](Index i, Index j) { return Complex(matrix[i * Index(n) + j]); };
+  return n > 1 && length > 1 &&
+         prepare_bounded(Index(n), Index(length), read, out, unlimited) == Result::accepted;
 }
 PyObject *host_seconds(std::vector<host::Trip> trips, host::Processor m, host::Reached reached) {
   return PyErr_Occurred() ? nullptr : object(host::seconds(trips, m, reached));
