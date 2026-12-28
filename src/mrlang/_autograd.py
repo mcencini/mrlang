@@ -76,6 +76,52 @@ class _Refuse(torch.autograd.Function):
         )
 
 
+_TRANSPOSING = contextvars.ContextVar("mrlang_transposing", default=False)
+
+
+@contextlib.contextmanager
+def transposing():
+    """While a gradient is recorded as the linear map that it is of what it is asked
+    along, to be transposed itself: the gradient of ``<J^T w, v>`` for ``w`` is
+    ``J v``.  Functions of ours give their derivative (``jvp``) for that."""
+    token = _TRANSPOSING.set(True)
+    try:
+        yield
+    finally:
+        _TRANSPOSING.reset(token)
+
+
+class _Transposed(torch.autograd.Function):
+    """The gradient of ``node``, a :class:`Once`, along zeros: zeros, whose own
+    gradient is the derivative ``node`` has in forward mode.  Nothing is solved here,
+    and what stands in for the zeros takes no memory."""
+
+    @staticmethod
+    def forward(ctx, node, name, rule, *along):
+        ctx.node, ctx.name, ctx.rule = node, name, rule
+        ctx.asked = [w is not None for w in along]
+        one = next(w for w in along if w is not None)
+        ctx.set_materialize_grads(not rule.absent)
+        return tuple(
+            (None if like is None else one.new_zeros((), dtype=like[1]).expand(like[0]))
+            for like in node.shaped
+        )
+
+    @staticmethod
+    def backward(ctx, *moved):
+        try:
+            out = ctx.rule.jvp(ctx.node, *moved)
+        except NotImplementedError as e:
+            raise NotImplementedError(
+                f"mrlang: {ctx.name} has a gradient, but no derivative in forward mode"
+                + (f" ({e})" if str(e) else "")
+            ) from e
+        out = out if isinstance(out, tuple) else (out,)
+        # Not of outputs that nothing reads.
+        some = (v if on else None for v, on in zip(out, ctx.asked, strict=True))
+        return None, None, None, *some
+
+
 class Once(torch.autograd.Function):
     """A function whose gradient cannot be differentiated, and which says so.
 
@@ -84,6 +130,9 @@ class Once(torch.autograd.Function):
     out, and the second derivative comes out wrong without a word.  Here the
     gradient has an edge to every input."""
 
+    #: Whether ``jvp`` takes None for what does not change, instead of zeros.
+    absent = False
+
     def __init_subclass__(cls, **keywords) -> None:
         super().__init_subclass__(**keywords)
         forward, backward = cls.forward, cls.backward
@@ -91,8 +140,16 @@ class Once(torch.autograd.Function):
         @functools.wraps(forward)
         def first(ctx, *given):
             asks = [t for t in given if isinstance(t, torch.Tensor) and t.requires_grad]
-            ctx.edges = ()
+            ctx.edges, ctx.shaped = (), ()
             if asks:
+                ctx.shaped = tuple(
+                    (
+                        (t.shape, t.dtype)
+                        if isinstance(t, torch.Tensor) and t.requires_grad
+                        else None
+                    )
+                    for t in given
+                )
                 with torch.enable_grad(), fwAD._set_fwd_grad_enabled(False):
                     ctx.edges = (_Edge.apply(*asks),)
             return forward(ctx, *given)
@@ -101,10 +158,12 @@ class Once(torch.autograd.Function):
         def back(ctx, *grads):
             if not torch.is_grad_enabled():
                 return backward(ctx, *grads)
+            name = f"{cls.__module__.rpartition('.')[2]}.{cls.__name__}"
+            if _TRANSPOSING.get():
+                return _Transposed.apply(ctx, name, cls, *grads)
             with torch.no_grad():
                 out = backward(ctx, *grads)
             edges = [*(g for g in grads if g is not None), *ctx.edges]
-            name = f"{cls.__module__.rpartition('.')[2]}.{cls.__name__}"
             return tuple(
                 _Refuse.apply(v, name, *edges) if isinstance(v, torch.Tensor) else v
                 for v in (out if isinstance(out, tuple) else (out,))

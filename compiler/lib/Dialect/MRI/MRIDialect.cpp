@@ -677,6 +677,8 @@ LogicalResult EPGOp::verify() {
                         (getPools() > 1 && !getPhased())))
     return emitOpError("`pools` needs `field`, at least two pools and, with "
                        "two that precess, `phased`");
+  if (getDipolar() && !getSemisolid())
+    return emitOpError("`dipolar` order is that of a `semisolid` pool");
   if (getFormed() && (!getExchange() || getPools() > 2 || getDiffusion() ||
                       getVelocity()))
     return emitOpError("`formed` needs `pools`, at most one of which "

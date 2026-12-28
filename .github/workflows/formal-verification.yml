@@ -58,6 +58,7 @@ jobs:
             Mathlib.LinearAlgebra.Matrix.PosDef \
             Mathlib.Data.Real.StarOrdered \
             Mathlib.Data.Matrix.ColumnRowPartitioned \
+            Mathlib.Data.Matrix.Block \
             Mathlib.Analysis.Calculus.FDeriv.Prod \
             Mathlib.Analysis.Calculus.FDeriv.Comp
           lake build

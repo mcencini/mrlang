@@ -33,6 +33,8 @@ def voxels(letters, bound, close, device):
             "bound_exchange": between(1, 60),
             "bound_T1": between(200, 1200),
         }
+    if bound > 1:
+        out["bound_T1D"] = between(1, 30)
     if close:  # eigenvalues that all but coincide
         for k in out:
             if "exchange" in k:
@@ -44,7 +46,8 @@ def voxels(letters, bound, close, device):
     return out
 
 
-KINDS = [("", True), ("B", False), ("B", True), ("BC", True), ("BCDE", True)]
+# By the orders of the semisolid pool: none, Zeeman and dipolar.
+KINDS = [("", 1), ("B", 0), ("B", 1), ("BC", 1), ("BCDE", 1), ("", 2), ("B", 2)]
 
 
 @pytest.mark.parametrize("device", DEVICES)

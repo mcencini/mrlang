@@ -45,7 +45,9 @@ class _Iteration:
         return self.rho
 
     def _one(self, prior, shape) -> bool:
-        return not self.measured and _tape.compiled(prior, shape) is not None
+        if self.measured:
+            return False
+        return _tape.compiled(prior, shape, self.pairs) is not None
 
     def start(self, b) -> _State:
         """The state that a step begins with, but for its arrays."""
@@ -199,7 +201,8 @@ def admm(
     of ``movable``: the solver's passes use them there, and a prior that is
     called back gets its argument on the card."""
     device = b.device if device is None else device
-    away = set(_native.movable(priors, G, balance, x0, precond, b)[0][:apart])
+    movable, _ = _native.movable(priors, G, balance, x0, precond, b, pairs=paired)
+    away = set(movable[:apart])
     own, started = isinstance(x0, list), x0 is not None
     x0 = x0.pop() if own else x0
     if own and x0.device == device and "x" not in away:

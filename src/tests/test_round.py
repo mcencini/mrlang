@@ -61,6 +61,25 @@ def test_noise_is_not_worse(capsys, now):
     assert code == 0 and "Nothing got worse" in text
 
 
+def test_memory_that_only_moved_is_not_worse(capsys):
+    """Radial volumes, 256^3: gridding keeps no Toeplitz function, so its calls take
+    more and it needs less in all."""
+    was = {"peak_mib": 128.0, "held_mib": 256}
+    code, text = said(capsys, was=was, peak_mib=350.0, held_mib=0)
+    assert code == 0 and "peak 128 to 350 MiB, in all 384 to 350" in text
+    code, text = said(capsys, was=was, peak_mib=442.0, held_mib=0)
+    assert code == 1 and "larger  a: peak" in text
+    # A little beside much that is held is still said.
+    code, text = said(capsys, was={"held_mib": 5000}, held_mib=5000, peak_mib=120.0)
+    assert code == 1 and "larger  a: peak" in text
+
+
+def test_the_table_shows_what_is_held(capsys):
+    row = {"case": "a", **ROW}
+    rounds.table({"a": row}, {"a": row | {"held_mib": 0}})
+    assert "| 100 + 9 | 100 + 0 | 900 |" in capsys.readouterr().out
+
+
 def test_a_lost_case_is_worse(capsys):
     assert rounds.report({"a": {"case": "a", **ROW}}, {}) == 1
 
