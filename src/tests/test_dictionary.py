@@ -1,18 +1,13 @@
 """Matching with a dictionary, against scoring every atom in PyTorch."""
 
-import ctypes
 import math
 
-import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _dictionary
-from mrlang._runtime import dictionary_library
+from equations_on_host import card  # noqa: F401
+from mrlang import _equation, _formula
 
-pytestmark = pytest.mark.skipif(
-    dictionary_library("cpu") is None, reason="the module is not built"
-)
 WHERE = ["cpu", "card on host", "card on host, searched"] + [
     "cuda"
 ] * torch.cuda.is_available()
@@ -25,29 +20,14 @@ KINDS = {  # of the image and of the atoms
 }
 
 
-@pytest.fixture(scope="module")
-def card(tmp_path_factory):
-    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
-        pytest.skip("no g++, or no C++ sources")
-    run = card_on_host.build("dictionary", tmp_path_factory.mktemp("dictionary"))
-    run.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
-    run.restype = ctypes.c_int64
-    return lambda problem, twice: run(problem, twice, None)
-
-
 @pytest.fixture(params=WHERE)
 def device(request, monkeypatch):
     if request.param.startswith("card on host"):
         run = request.getfixturevalue("card")
-        monkeypatch.setattr(_dictionary, "_entry", lambda device: run)
-        monkeypatch.setattr(_dictionary, "_by_atom", lambda device: True)
+        monkeypatch.setattr(_formula, "_start", lambda kind: run)
+        monkeypatch.setattr(_formula, "_by_input", lambda device: True)
         if "searched" in request.param:  # small dictionaries would not be
-            whole = mr.Dictionary._run
-            monkeypatch.setattr(
-                mr.Dictionary,
-                "_run",
-                lambda *given, **asked: whole(*given, **{"whole": -1, **asked}),
-            )
+            monkeypatch.setattr(_equation.Nearest, "whole", -1)
         return torch.device("cpu")
     return torch.device(request.param)
 
@@ -105,26 +85,26 @@ def close(a, b, within):
 @pytest.mark.parametrize("kind", KINDS)
 def test_the_best_of_all_atoms(kind, K, device):
     images, numbers = KINDS[kind]
-    step = torch.finfo(images).eps
+    step, single = torch.finfo(images).eps, torch.finfo(torch.float32).eps
     for count, voxels in ((1, 3), (63, 131), (3000, 257)):
         atoms = decays(count, K, numbers)
         x, *_ = image(atoms, (voxels,), images)
         found = mr.Dictionary(atoms).match(x.to(device))
         assert found.index.dtype == torch.int32 and found.values is None
-        assert off(x, atoms, found) <= 8 * (K + 4) * step
+        assert off(x, atoms, found) <= 8 * (K + 4) * single
         want = scale_of(x, atoms, found.index.cpu())
         assert close(found.scale.cpu(), want, 1e2 * step)
 
 
 @pytest.mark.parametrize("noise", [0.0, 0.03, 0.5, 30.0])
 @pytest.mark.parametrize("numbers", [torch.float32, torch.complex64])
-def test_atoms_left_out_do_not_change_the_answer(numbers, noise, device):
+def test_atoms_left_out_do_not_change_the_answer(numbers, noise, device, monkeypatch):
     atoms = decays(20000, 6, numbers)
     x, *_ = image(atoms, (500,), torch.complex64, noise)
     d, x = mr.Dictionary(atoms), x.to(device)
-    index = torch.empty(500, dtype=torch.int32, device=device)
-    d._run(x, 0, index=index, whole=1)
-    assert torch.equal(d.match(x).index, index)
+    few = d.match(x).index
+    monkeypatch.setattr(_equation.Nearest, "whole", 1)
+    assert torch.equal(d.match(x).index, few)
 
 
 def test_atoms_in_no_groups(device):
@@ -253,6 +233,7 @@ def test_the_prior_takes_no_memory_the_size_of_the_image():
     atoms = decays(200, 5)
     x, *_ = image(atoms, (64, 64), torch.complex64)
     prior = mr.priors.InDictionary(mr.Dictionary(atoms))
+    prior.prox(x.clone(), 1.0)  # which makes the dictionary's tables
     with torch.profiler.profile(profile_memory=True) as seen:
         prior.prox(x, 1.0)
     taken = [e.cpu_memory_usage for e in seen.events()]

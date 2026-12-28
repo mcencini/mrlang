@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _equation, _formula
+from . import _formula
 from ._runtime import card_hint, formula_library
 
 BATCH = 4096  # training signals whose features are held together
@@ -162,7 +162,7 @@ class PERK:
             "centre": centre,
         }
         self._made = {n: t.cpu() for n, t in self._made.items()}
-        self._read: dict = {}
+        self._along = _formula.Along(self._equation)
 
     def __repr__(self) -> str:
         return f"PERK({self.values} values from {self.K} numbers)"
@@ -192,23 +192,6 @@ class PERK:
         angle = 2 * math.pi * (z @ made["turns"].to(z).mT + made["shift"].to(z))
         y = torch.cos(angle) @ made["weight"].to(z) + made["centre"].to(z)
         return y[..., :-1], torch.where(none, 0.0, n) * p * y[..., -1:]
-
-    def _formula(self, x: torch.Tensor, known) -> _formula.Formula:
-        """The equation as the runtime's steps, for images ``(outer, inner, K)`` and
-        ``known`` of the same voxels, which it takes where they lie."""
-        key = x.shape, x.dtype, x.device, known is not None
-        if known is not None or key not in self._read:
-            nodes, outputs = _equation.read(lambda s: self._equation(s, known), x)
-            if not nodes.tables and len(self._made["shift"]) >= _equation.LONG:
-                raise AssertionError("the features are no table's rows")
-            made = _formula.Formula(nodes, outputs, self.K, 1 + x.is_complex())
-            for t, kept in zip(made.tables, self._read.get("tables", ()), strict=False):
-                t._held = kept._held  # the same numbers
-            self._read["tables"] = made.tables
-            if known is not None:
-                return made
-            self._read[key] = made
-        return self._read[key]
 
     def __call__(
         self, x: torch.Tensor, axis: int = 0, known: torch.Tensor | None = None
@@ -249,36 +232,14 @@ class _Mapped(torch.autograd.Function):
         space = (*x.shape[:axis], *x.shape[axis + 1 :])
         values = torch.empty((perk.values, *space), device=x.device)
         density = torch.empty(space, dtype=x.dtype, device=x.device)
-        _run(_formula.SIGNAL, x, known, *ctx.how, y=(values, density))
+        perk._along.run(_formula.SIGNAL, x, axis, known, y=(values, density))
         return values, density
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, values, density):
-        out = torch.empty_like(ctx.saved_tensors[0])
+        (x, known), (perk, axis) = ctx.saved_tensors, ctx.how
+        out = torch.empty_like(x)
         given = values.contiguous(), density.resolve_conj().contiguous()
-        _run(_formula.ADJOINT, *ctx.saved_tensors, *ctx.how, v=given, g=out)
+        perk._along.run(_formula.ADJOINT, x, axis, known, v=given, g=out)
         return out, None, None, None
-
-
-def _run(what: int, x, known, perk: PERK, axis: int, **arrays) -> None:
-    if not x.numel():
-        return
-    outer, inner = math.prod(x.shape[:axis]), math.prod(x.shape[axis + 1 :])
-    voxels = outer, inner
-
-    def last(t):  # (outer, K, inner) with K last
-        return t.view(outer, perk.K, inner).movedim(1, -1)
-
-    for name in "yv":
-        if name in arrays:
-            values, density = arrays[name]
-            each = [*values.view(-1, *voxels), density.view(voxels)]
-            arrays[name] = each
-    if "g" in arrays:
-        arrays["g"] = last(arrays["g"])
-    x = last(x)
-    if known is not None:
-        known = known.view(-1, *voxels).movedim(0, -1)
-    formula = perk._formula(x, known)
-    formula._run(what, 0, formula.contrasts, voxels, x=x, **arrays)

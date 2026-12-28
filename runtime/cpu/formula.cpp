@@ -2,7 +2,8 @@
 // so that finding out what a step is costs nothing beside doing it, and the registers
 // stay in a core's first cache.
 
-#include "../common/numbers.h"
+#include "../cones_maker.h"
+#include "nearest.h"
 #include "../formula_writer.h"
 
 #include <algorithm>
@@ -122,7 +123,11 @@ MRLANG_HD void shaped(Lanes x, Lanes &value, Lanes &slope) {
 }
 
 /// Lanes that sums over a table keep for `side` registers of voxels.
-int64_t held_by(const Table &q) { return 4 * 2 * int64_t(q.inputs + q.outputs); }
+int64_t held_by(const Table &q) {
+  if (q.shape >= NEAREST)
+    return (room_of(Cones(q)) + LANES - 1) / LANES;
+  return 4 * 2 * int64_t(q.inputs + q.outputs);
+}
 
 /// A step with a table for S registers of voxels, row after row (`Kind`): `x` and what
 /// lies behind it, `apart` between numbers, to `to`.
@@ -307,7 +312,19 @@ struct Run {
       }
       case ROWS: {
         const Table &q = t.tables[s.b];
+        const float *const x = reinterpret_cast<const float *>(a);
+        float *const into = reinterpret_cast<float *>(to), *const some = reinterpret_cast<float *>(held);
         switch (q.shape) {
+        case TAKEN:
+          for (int i = 0; i < side * LANES; ++i) {
+            const float *const row = q.turns + row_of(q, x[i]) * q.turns_row;
+            for (int p = 0; p < s.few; ++p)
+              into[p * width + i] = row[p];
+          }
+          break;
+        case NEAREST: nearest<false, false>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
+        case NEAREST_PAIRED: nearest<false, true>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
+        case NEAREST_COMPLEX: nearest<true, true>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
         case COSINE: rows<COSINE>(q, s, a, to, side, apart, held); break;
         case HYPERBOLIC: rows<HYPERBOLIC>(q, s, a, to, side, apart, held); break;
         case EXPONENTIAL: rows<EXPONENTIAL>(q, s, a, to, side, apart, held); break;
@@ -328,16 +345,21 @@ struct Run {
   void all_of_them() const {
     const int64_t rows = n[0] * n[1] * n[2], parts = (n[3] + width - 1) / width;
     int64_t more = 0;
+    // As many for each thread, or a few at a time where some voxels take longer: those
+    // that are far from every row of a table.
+    int64_t some = rows * parts / omp_get_max_threads() + 1;
     for (const Step &s : p.steps)
-      if (s.op == ROWS)
+      if (s.op == ROWS) {
         more = std::max(more, held_by(t.tables[s.b]) * LANES);
+        some = t.tables[s.b].shape >= NEAREST ? 4 : some;
+      }
 #pragma omp parallel if (rows * parts > 1)
     {
       const size_t all = (size_t(p.registers) + 1) * width;
       std::vector<float> held(all + more + LANES);
       const size_t off = reinterpret_cast<uintptr_t>(held.data()) / 4 % LANES;
       Lanes *const room = reinterpret_cast<Lanes *>(held.data() + (off ? LANES - off : 0));
-#pragma omp for schedule(static)
+#pragma omp for schedule(dynamic, some)
       for (int64_t i = 0; i < rows * parts; ++i) {
         const int64_t row = i / parts, x = i % parts * width;
         const int64_t at[4] = {row / (n[1] * n[2]), row / n[2] % n[1], row % n[2], x};
@@ -378,6 +400,19 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
     std::memcpy(steps, p.steps.data(), sizeof(Step) * p.steps.size());
   if (ports)
     std::memcpy(ports, p.ports.data(), sizeof(Port) * p.ports.size());
+}
+
+/// Numbers that a NEAREST table of `count` rows of `n` numbers holds, whose real parts come
+/// first where `parts` is 2.
+MRLANG_EXPORT int64_t mrlang_cpu_formula_cones_size(int64_t count, int64_t n, int64_t parts) {
+  return Cones(nullptr, count, int(n), int(parts)).size();
+}
+
+/// Makes them; `together`: for a card.  Returns whether rows may be left out.
+MRLANG_EXPORT int64_t mrlang_cpu_formula_cones(const void *rows, int64_t count, int64_t n,
+                                               int64_t parts, int64_t together, void *to) {
+  const Cones made(static_cast<const float *>(to), count, int(n), int(parts));
+  return enclosed(static_cast<const double *>(rows), count, made, together);
 }
 
 MRLANG_EXPORT int64_t mrlang_cpu_formula(const void *program, const void *task) {

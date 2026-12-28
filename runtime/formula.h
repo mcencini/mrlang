@@ -89,7 +89,29 @@ struct Table {
 };
 static_assert(sizeof(Table) == 72);
 
-enum Shape : int32_t { COSINE, HYPERBOLIC, EXPONENTIAL, POSITIVE }; // COSINE: of turns
+enum Shape : int32_t {
+  COSINE, // of turns
+  HYPERBOLIC,
+  EXPONENTIAL,
+  POSITIVE,
+  // And no sums, with nothing but VALUES, which jump: they have no derivative.
+  TAKEN, // the numbers of row x[0], `turns`
+  // Which row d of `turns` has the largest |<d, x>|, the first of equal ones, and 0 where x is
+  // zero or no number (cones.h).  `turns_row`: 1: every row is looked at, -1: only those that
+  // may win, 0: whichever is faster.
+  NEAREST,         // of real numbers
+  NEAREST_PAIRED,  // real rows, and x the real parts and then the imaginary ones
+  NEAREST_COMPLEX, // rows of such parts, too
+};
+
+/// The row of a table that a register names, from the end where that is below 0.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline int32_t row_of(const Table &q, float x) {
+  x = x < 0.f ? x + float(q.rows) : x;
+  return x > 0.f ? int32_t(x < float(q.rows - 1) ? x : float(q.rows - 1)) : 0;
+}
 
 /// What a step with a table computes, from registers that follow each other to such.
 enum Kind : int32_t {

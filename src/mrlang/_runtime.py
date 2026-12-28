@@ -620,15 +620,6 @@ def repeats_library(kind: str) -> ctypes.CDLL | None:
     return _module("repeats", kind, [ctypes.c_void_p])
 
 
-def dictionary_library(kind: str) -> ctypes.CDLL | None:
-    """Matching with a dictionary (runtime/dictionary.h)."""
-    lib = _module("dictionary", kind, [ctypes.c_void_p, ctypes.c_int32])
-    if lib is not None and kind == "cpu":
-        made = lib.mrlang_cpu_dictionary_atoms
-        made.argtypes, made.restype = [ctypes.c_void_p, ctypes.c_int32], ctypes.c_int64
-    return lib
-
-
 def similar_library(kind: str) -> ctypes.CDLL | None:
     """Low rank among similar patches (runtime/similar.h)."""
     here = [] if kind == "cuda" else [ctypes.c_int32]
@@ -664,7 +655,8 @@ def formula_library(kind: str) -> ctypes.CDLL | None:
         return None
     lib = _module("formula", kind, [ctypes.c_void_p] * (2 if kind == "cpu" else 5))
     if lib is not None and kind == "cuda":
-        lib.mrlang_cuda_formula_most.restype = ctypes.c_int64
+        most = lib.mrlang_cuda_formula_most
+        most.argtypes, most.restype = [ctypes.c_int64], ctypes.c_int64
     if lib is not None and kind == "cpu":
         write, read = lib.mrlang_cpu_formula_write, lib.mrlang_cpu_formula_read
         sizes = [ctypes.c_int64] * 6
@@ -672,6 +664,10 @@ def formula_library(kind: str) -> ctypes.CDLL | None:
         write.argtypes += [ctypes.c_void_p] * 2
         write.restype = ctypes.c_void_p
         read.argtypes, read.restype = [ctypes.c_void_p] * 4, None
+        cones, size = lib.mrlang_cpu_formula_cones, lib.mrlang_cpu_formula_cones_size
+        size.argtypes, size.restype = [ctypes.c_int64] * 3, ctypes.c_int64
+        cones.argtypes = [ctypes.c_void_p, *[ctypes.c_int64] * 4, ctypes.c_void_p]
+        cones.restype = ctypes.c_int64
         lib.mrlang_cpu_formula_drop.argtypes = [ctypes.c_void_p]
         lib.mrlang_cpu_formula_drop.restype = None
     return lib

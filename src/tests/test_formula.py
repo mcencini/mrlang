@@ -168,6 +168,26 @@ def hinges(p):
     )
 
 
+def nearest(p):
+    """A curve looked up at the row that is nearest, and a fit of the size to it."""
+    rows = torch.nn.functional.normalize(table(90, 3, 1), dim=1)
+    i = (p[..., 1:] @ like(p, rows).mT).abs().argmax(-1)
+    d = like(p, rows)[i]
+    curves = torch.complex(table(90, 4, 2), table(90, 4, 3)).to(p.device)
+    return p[..., :1] * curves[i] * (d * p[..., 1:]).sum(-1, keepdim=True)
+
+
+def looked_up(p):
+    """Between two entries of a list, by an unknown, and the largest of a few."""
+    curve = like(p, table(41, 5, 4))
+    at = 20 * p[..., 0]
+    i = at.long()
+    w = (at - i)[..., None]
+    y = (1 - w) * curve[i] + w * curve[i + 1]
+    k = (p @ like(p, table(6, 3, 5)).mT).argmax(-1, keepdim=True)
+    return y * p[..., 1:2] + like(p, curve[:, :2])[-1 - k].flatten(-2)[..., :1]
+
+
 EQUATIONS = {
     ivim: 4,
     tensor: 7,
@@ -181,6 +201,8 @@ EQUATIONS = {
     network: 4,
     compartments: 2,
     hinges: 3,
+    nearest: 4,
+    looked_up: 3,
 }
 
 
@@ -234,6 +256,20 @@ def test_a_large_matrix_is_one_step():
     y, g = torch.empty(6, 4, 6, dtype=torch.complex64), torch.empty_like(x)
     f._run(both, 0, 6, x.shape[:-1], x=x, v=v, y=y, g=g)
     assert rel(y.real, f.signal(x).real) < 1e-6 and rel(g, f.adjoint(x, v)) < 1e-6
+
+
+def test_the_best_row_is_a_step_of_a_program():
+    x = numbers(4, 6, 4)
+    f = _formula.read(nearest, x)
+    assert [t.shape for t in f.tables] == ["nearest", "taken", "taken"]
+    assert f.program(_formula.SIGNAL, 0, 4).sizes[0] < 40
+
+
+def test_a_table_is_kept_with_what_was_made_of_it():
+    """A fit reads its function again at every step."""
+    x = numbers(4, 6, 4)
+    one, other = (_formula.read(nearest, x + k) for k in range(2))
+    assert all(a is b for a, b in zip(one.tables, other.tables, strict=True))
 
 
 def test_known_maps_and_axes_in_another_order(device):

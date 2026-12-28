@@ -6,8 +6,10 @@
 
 #include <cuda_runtime.h>
 
-#include "../formula.h"
+#include "../cuda/nearest.h"
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
 
 using namespace mrlang_formula;
@@ -204,9 +206,30 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int few, Range wa
   }
 }
 
-constexpr int NONE = -1, SEVERAL = -2;
+/// What a kernel is made for: the function of its tables, NONE or SEVERAL of them, or
+/// NEAREST for signals of K numbers, all of whose rows are scored or few (`of_signals`).
+constexpr int NONE = -1, SEVERAL = -2, SIGNALS = 16;
 
-/// T threads a block with V voxels each.  SHAPE: of the tables, NONE or SEVERAL of them.
+constexpr int of_signals(int K, int shape, bool all) {
+  return SIGNALS + 6 * K + 2 * (shape - NEAREST) + all;
+}
+
+/// A step with NEAREST for signals of K numbers, or any with K 0.
+template <int K, int SHAPE, int T, int V, class At>
+__device__ __forceinline__ void nearest(const Table &t, bool all, int from, int to, float *stage,
+                                        At at) {
+  constexpr int PARTS = SHAPE == NEAREST_COMPLEX ? 2 : 1;
+  constexpr bool PAIRED = SHAPE != NEAREST;
+  const Cones c(t);
+  const auto x = [&](int k, int v) { return at(from + k, v); };
+  const auto into = [&](int v) -> float & { return at(to, v); };
+  if (all)
+    every<K, PARTS, PAIRED, V, T>(c, stage, STAGE, x, into);
+  else
+    search<K, PARTS, PAIRED, V>(c, x, into);
+}
+
+/// T threads a block with V voxels each.  SHAPE: see above.
 template <int T, int V, int SHAPE> __global__ void k_formula(Card q) {
   int64_t at[V][4];
   bool in[V];
@@ -234,7 +257,30 @@ template <int T, int V, int SHAPE> __global__ void k_formula(Card q) {
         float *const stage = room + q.registers * T * V;
         const int kind = int(ic), few = int(w.c >> 16), from = int(ia), into = int(to);
         const Range wanted{uint16_t(w.k & 0xffff), uint16_t(w.k >> 16)};
-        if constexpr (SHAPE >= 0)
+        if (t.shape == TAKEN) {
+#pragma unroll
+          for (int v = 0; v < V; ++v) {
+            const float4 *const row =
+                reinterpret_cast<const float4 *>(t.turns + row_of(t, held(from, v)) * t.turns_row);
+            for (int p = 0; p < few; p += 4) {
+              const float4 four = row[p / 4];
+              held(into + p, v) = four.x;
+              if (p + 1 < few)
+                held(into + p + 1, v) = four.y;
+              if (p + 2 < few)
+                held(into + p + 2, v) = four.z;
+              if (p + 3 < few)
+                held(into + p + 3, v) = four.w;
+            }
+          }
+          continue;
+        }
+        if constexpr (SHAPE >= SIGNALS)
+          nearest<(SHAPE - SIGNALS) / 6, NEAREST + (SHAPE - SIGNALS) % 6 / 2, T, V>(
+              t, (SHAPE - SIGNALS) % 2, from, into, stage, held);
+        else if constexpr (SHAPE == TAKEN)
+          ;
+        else if constexpr (SHAPE >= 0)
           rows<SHAPE, T, V>(t, kind, few, wanted, from, into, stage, held);
         else if (t.shape == COSINE)
           rows<COSINE, T, V>(t, kind, few, wanted, from, into, stage, held);
@@ -242,6 +288,12 @@ template <int T, int V, int SHAPE> __global__ void k_formula(Card q) {
           rows<HYPERBOLIC, T, V>(t, kind, few, wanted, from, into, stage, held);
         else if (t.shape == EXPONENTIAL)
           rows<EXPONENTIAL, T, V>(t, kind, few, wanted, from, into, stage, held);
+        else if (t.shape == NEAREST)
+          nearest<0, NEAREST, T, V>(t, all_of_them(t, Cones(t)), from, into, stage, held);
+        else if (t.shape == NEAREST_PAIRED)
+          nearest<0, NEAREST_PAIRED, T, V>(t, all_of_them(t, Cones(t)), from, into, stage, held);
+        else if (t.shape == NEAREST_COMPLEX)
+          nearest<0, NEAREST_COMPLEX, T, V>(t, all_of_them(t, Cones(t)), from, into, stage, held);
         else
           rows<POSITIVE, T, V>(t, kind, few, wanted, from, into, stage, held);
         continue;
@@ -328,12 +380,42 @@ template <int SHAPE> bool launched(const Card &q, cudaStream_t stream) {
   return true;
 }
 
+/// The kernels for signals of K numbers or more; false where K has none.
+template <int K> bool launched_signals(const Card &q, const Table &t, cudaStream_t stream) {
+  if constexpr (K > WRITTEN) {
+    return false;
+  } else {
+    const Cones c(t);
+    if (c.K != K)
+      return launched_signals<K + 1>(q, t, stream);
+    const int fit = (TILE / 4 - STAGE) / q.registers;
+    const auto run = [&](auto shape) {
+      constexpr int SHAPE = decltype(shape)::value;
+      if (all_of_them(t, c)) { // which more voxels of a thread share
+        if (fit >= 256)
+          launch_with<64, 4, of_signals(K, SHAPE, true)>(q, stream);
+        else if (fit >= 128)
+          launch_with<64, 2, of_signals(K, SHAPE, true)>(q, stream);
+        return fit >= 128;
+      }
+      if (fit >= 128)
+        launch_with<128, 1, of_signals(K, SHAPE, false)>(q, stream);
+      return fit >= 128;
+    };
+    return t.shape == NEAREST          ? run(std::integral_constant<int, NEAREST>())
+           : t.shape == NEAREST_PAIRED ? run(std::integral_constant<int, NEAREST_PAIRED>())
+                                       : run(std::integral_constant<int, NEAREST_COMPLEX>());
+  }
+}
+
 } // namespace
 
 extern "C" {
 
-/// Registers of the longest program that a card takes.
-__attribute__((visibility("default"))) int64_t mrlang_cuda_formula_most() { return TILE / 4 / 32; }
+/// Registers of the longest program that a card takes, with a table or without.
+__attribute__((visibility("default"))) int64_t mrlang_cuda_formula_most(int64_t tables) {
+  return tables ? (TILE / 4 - STAGE) / 8 : TILE / 4 / 32;
+}
 
 /// Runs `sizes[0]` steps with `sizes[1]` ports, `sizes[2]` registers and `sizes[3]` tables;
 /// `held` is memory of the card for the steps (16
@@ -370,17 +452,27 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   for (int k = 0; k < 4; ++k)
     q.voxels *= q.n[k] = t.n[k];
   bool fits = false;
-  int shape = sizes[3] ? t.tables[0].shape : NONE;
-  for (int64_t i = 1; i < sizes[3]; ++i)
-    shape = t.tables[i].shape == shape ? shape : SEVERAL;
-  switch (shape) {
-  case NONE: fits = launched<NONE>(q, stream); break;
-  case SEVERAL: fits = launched<SEVERAL>(q, stream); break;
-  case COSINE: fits = launched<COSINE>(q, stream); break;
-  case HYPERBOLIC: fits = launched<HYPERBOLIC>(q, stream); break;
-  case EXPONENTIAL: fits = launched<EXPONENTIAL>(q, stream); break;
-  default: fits = launched<POSITIVE>(q, stream);
+  int shape = sizes[3] ? int(TAKEN) : NONE; // which all kernels with tables have
+  const Table *signals = nullptr;
+  for (int64_t i = 0; i < sizes[3]; ++i) {
+    const int one = t.tables[i].shape;
+    if (one == TAKEN)
+      continue;
+    signals = one >= NEAREST && shape == TAKEN ? &t.tables[i] : nullptr;
+    shape = shape == TAKEN || (shape == one && one < NEAREST) ? one : SEVERAL;
   }
+  if (signals)
+    fits = launched_signals<1>(q, *signals, stream);
+  if (!fits)
+    switch (shape) {
+    case NONE: fits = launched<NONE>(q, stream); break;
+    case TAKEN: fits = launched<TAKEN>(q, stream); break;
+    case COSINE: fits = launched<COSINE>(q, stream); break;
+    case HYPERBOLIC: fits = launched<HYPERBOLIC>(q, stream); break;
+    case EXPONENTIAL: fits = launched<EXPONENTIAL>(q, stream); break;
+    case POSITIVE: fits = launched<POSITIVE>(q, stream); break;
+    default: fits = launched<SEVERAL>(q, stream);
+    }
   if (!fits)
     return 1;
   return cudaGetLastError() == cudaSuccess ? 0 : 2;

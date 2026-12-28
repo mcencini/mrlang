@@ -247,8 +247,8 @@ private:
 class Writer {
 public:
   /// `outputs`: the real and the imaginary part of every contrast, -1 for none.
-  /// `parts`: of an unknown, two where it is complex.  `sizes`: inputs and outputs of
-  /// each table, and `lists` what the nodes with one take.
+  /// `parts`: of an unknown, two where it is complex.  `sizes`: inputs, outputs and
+  /// function of each table, and `lists` what the nodes with one take.
   Writer(const Node *nodes, int count, const int32_t *outputs, int contrasts, int unknowns,
          int parts, const int32_t *sizes, const int32_t *lists)
       : from(nodes, nodes + count), outputs(outputs, outputs + 2 * contrasts),
@@ -288,8 +288,10 @@ private:
   std::unordered_map<int, int> tangents;
   std::vector<Store> stores;
 
-  int inputs(const Node &n) const { return sizes[2 * n.a]; }
-  int outputs_of(const Node &n) const { return sizes[2 * n.a + 1]; }
+  int inputs(const Node &n) const { return sizes[3 * n.a]; }
+  int outputs_of(const Node &n) const { return sizes[3 * n.a + 1]; }
+  /// Whether a node with a table has no derivative.
+  bool jumps(const Node &n) const { return n.op == ROWS && sizes[3 * n.a + 2] >= TAKEN; }
   int or_zero(int i) { return i < 0 ? g.constant(0) : i; }
   void store(int node, int array, int item, int part) {
     stores.push_back({node, {array, item, part}});
@@ -370,7 +372,7 @@ private:
           any |= tangents[of[d]] >= 0;
           of.push_back(or_zero(tangents[of[d]]));
         }
-        tangents[i] = any ? g.rows(n.a, FORTH, of) : -1;
+        tangents[i] = any && !jumps(n) ? g.rows(n.a, FORTH, of) : -1;
         continue;
       }
       if (n.op == PART) {
@@ -413,7 +415,8 @@ private:
     for (int k = int(moving.size()); k <= i; ++k) {
       const Node &n = g.nodes[k];
       bool any = n.op == LOAD && n.a == UNKNOWNS;
-      g.arguments(n, false, [&](int a) { any |= moving[a] != 0; });
+      if (!jumps(n))
+        g.arguments(n, false, [&](int a) { any |= moving[a] != 0; });
       moving.push_back(any);
     }
     return moving[i];
@@ -649,11 +652,16 @@ private:
           done[p] = 1, block_of[p] = int(blocks.size()) + 1;
       blocks.push_back(std::move(in)), blocks.push_back(std::move(out));
       step(ROWS, int(blocks.size()) - 1, int(blocks.size()) - 2, n.a, n.c);
+      if (sizes[3 * n.a + 2] == TAKEN)
+        return;
       // What was read from an array is read again after the many rows, so that a card's
-      // threads have room for more voxels during them.
-      for (int a : loaded)
-        done[a] = 0, now[a] = next++, block_of.push_back(-1);
-      loaded.clear();
+      // threads have room for more voxels during them; not what the rows take themselves.
+      const int own = int(blocks.size()) - 2;
+      const auto kept = std::partition(loaded.begin(), loaded.end(),
+                                       [&](int a) { return block_of[now[a]] != own; });
+      for (auto a = loaded.begin(); a != kept; ++a)
+        done[*a] = 0, now[*a] = next++, block_of.push_back(-1);
+      loaded.erase(loaded.begin(), kept);
       return;
     }
     done[i] = 0;
@@ -818,7 +826,7 @@ private:
   };
   /// Which of a table step's results are read.
   Ends ends_of(const std::vector<int> &out, int kind, int table) const {
-    const int first = (kind & 3) == BACK ? sizes[2 * table] : sizes[2 * table + 1];
+    const int first = (kind & 3) == BACK ? sizes[3 * table] : sizes[3 * table + 1];
     Ends ends{0, {uint16_t(out.size() - first), 0}};
     for (int i = 0; i < int(out.size()); ++i) {
       if (out[i] < 0)
