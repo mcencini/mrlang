@@ -1774,7 +1774,8 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
 
 def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     """``B^H |m|^2 B`` as a per-sample matrix, for a mask over (frames,
-    samples) and a basis along the frame axis.  With ``once`` ``B^H m B``, ``m`` real.
+    samples) and a basis along the frame axis, which may have a matrix of its own along
+    the last axes of the samples.  With ``once`` ``B^H m B``, ``m`` real.
     """
     m, B = as_given(mask), basis.weights
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
@@ -1790,12 +1791,16 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).
     count = B.shape[1]
+    trail = B.shape[2:]
+    lift = (-1, *(1,) * (energy.dim() - 1 - len(trail)), *trail)
     W = torch.empty(
-        (count * (count + 1) // 2, *energy.shape[1:]),
+        (
+            count * (count + 1) // 2,
+            *torch.broadcast_shapes(energy.shape[1:], lift[1:]),
+        ),
         dtype=B.dtype,
         device=m.device,
     )
-    lift = (-1, *(1,) * (energy.dim() - 1))
     for hi in range(count):
         for lo in range(hi + 1):
             pair = (B[:, lo].conj() * B[:, hi]).reshape(lift)
