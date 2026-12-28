@@ -241,3 +241,27 @@ def test_parts_at_uneven_distances_are_moved_behind_the_blocks():
     x = torch.randn(A.ishape, dtype=torch.complex64)
     want = B(x).reshape(6, 2, 6, 6).permute(1, 0, 2, 3)
     assert torch.equal(A(x), want)
+
+
+@pytest.mark.parametrize("phase", [None, "shared", "each"])
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2)])
+def test_blocks_take_the_real_part_of_their_own_images(phase, order):
+    """A series of real images behind blocks: a real image at a time, not all."""
+    n, frames = (6, 5), 3
+    each = [mr.Sense(cplx(2, *n, seed=t)) for t in range(frames)]
+    blocks = _Block([(1.0, t) for t in each], 0, 0, True, True)
+    stored = [(frames, *n)[a] for a in order]
+    back = [order.index(a) for a in range(3)]
+    moves = mr.Permute(stored, back)
+    scale = {None: None, "shared": cplx(n[1]), "each": cplx(*stored[1:])}[phase]
+    A = blocks @ moves @ mr.RealPart(stored, stored[0], scale)
+    x, y = cplx(*stored), cplx(*A.oshape)
+    seen = x.real if scale is None else x.real * scale
+    want = blocks(seen.to(x.dtype).permute(back).contiguous())
+    assert torch.allclose(A(x), want, atol=1e-5)
+    left, right = torch.vdot(A(x).ravel(), y.ravel()), torch.vdot(
+        x.ravel(), A.H(y).ravel()
+    )
+    assert abs(left.real - right.real) < 1e-3
+    names = [s.op._name() for s in _apply._plan(A, x.device).steps]
+    assert not any(name.startswith("RealPart") for name in names)

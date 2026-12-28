@@ -20,13 +20,14 @@ the sum of the normal operators of its rows, each in its own fused form.
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Sequence
 from numbers import Number
 
 import torch
 
 from ._autograd import remember, remember_adjoint
-from ._linop import LinearOperator, _Compose, _product
+from ._linop import LinearOperator, RealPart, _Adjoint, _Compose, _product
 
 
 def _plain(value) -> float | complex:
@@ -404,9 +405,59 @@ class _MovedBlock(LinearOperator):
         return out
 
 
+def _whole_real(f: LinearOperator):
+    """The ``RealPart`` that ``f`` or its adjoint is, if it takes every entry."""
+    part = f.op if isinstance(f, _Adjoint) else f
+    fits = type(part) is RealPart and part.count == part.ishape[0]
+    return part if fits and getattr(part, "_live", None) is None else None
+
+
+def _real_inside(block: _Block, real: LinearOperator, between: list, ahead: bool):
+    """``block`` with the real part ``real`` taken by each term of its part, or None.
+    ``between``: the moves of axes that lie between the two; ``ahead``: whether the
+    images are the input.  Then there is one real image at a time, not a series."""
+    from ._shape import Reshape
+
+    if not ahead and any(complex(a).imag for a, _ in block.terms):
+        return None  # i times a real part is not the real part of i times it
+    axis, new, parts = block.iaxis, block.inew, block._iparts
+    if not ahead:
+        axis, new, parts = block.oaxis, block.onew, block._oparts
+    scale = _whole_real(real).scale
+    if scale is not None:
+        scale = scale.expand(real.ishape)
+        try:
+            for f in between if ahead else reversed(between):
+                scale = (f.H if ahead else f)._looked_at(scale)
+        except RuntimeError:
+            return None
+    terms = []
+    for (a, t), part in zip(block.terms, parts, strict=True):
+        shape, own = t.ishape if ahead else t.oshape, None
+        if isinstance(t, Zero):
+            terms.append((a, t))
+            continue
+        if scale is not None:
+            own = _part(scale, axis, new, part)
+            while own.dim() > 1 and own.stride(0) == 0:
+                own = own[0]  # the same for all entries
+            if not own.is_contiguous():
+                return None  # it would be there twice
+        # As (entries that share the scale, its lines, a line): one form for all.
+        line = shape[-1]
+        lines = 1 if own is None else own.numel() // line
+        lay = (math.prod(shape) // (lines * line), lines, line)
+        one = RealPart(lay, lay[0], None if own is None else own.reshape(lay[1:]))
+        one = one.H if isinstance(real, _Adjoint) else one
+        one = [Reshape(shape, one.oshape), one, Reshape(one.ishape, shape)]
+        terms.append((a, _product([t, *one] if ahead else [*one, t])))
+    return block._like(terms)
+
+
 def moved(order: list[LinearOperator]) -> list[LinearOperator]:
     """``order``, factors in order of application, with the moves of axes beside blocks
-    made by the blocks themselves, where every part lies at even distances then."""
+    made by the blocks themselves, where every part lies at even distances then, and
+    with the real part of a series taken by each block."""
     from ._shape import Permute, Reshape
 
     def moves(run: list) -> bool:
@@ -428,13 +479,25 @@ def moved(order: list[LinearOperator]) -> list[LinearOperator]:
             out.append(f)
             continue
         before, behind = [], []
-        if f.iaxis is not None:
-            while out and type(out[-1]) in (Permute, Reshape):
+        while f.iaxis is not None and out:
+            if type(out[-1]) in (Permute, Reshape):
                 before.insert(0, out.pop())
-        if f.oaxis is not None:
-            while at < len(order) and type(order[at]) in (Permute, Reshape):
+                continue
+            real = _whole_real(out[-1]) and _real_inside(f, out[-1], before, True)
+            if not real:
+                break
+            f = real
+            out.pop()
+        while f.oaxis is not None and at < len(order):
+            if type(order[at]) not in (Permute, Reshape):
+                real = _whole_real(order[at])
+                real = real and _real_inside(f, order[at], behind, False)
+                if not real:
+                    break
+                f = real
+            else:
                 behind.append(order[at])
-                at += 1
+            at += 1
         first = before if moves(before) else []
         if first and not there(first[0].ishape, _MovedBlock(f, first, [])._seen):
             first = []
