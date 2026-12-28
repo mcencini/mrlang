@@ -836,14 +836,15 @@ struct Maker {
       } else {
         // A matrix, then what lies along its rows, then one back.
         const size_t other = next_core(end);
-        if (!t.packed && other < n && tokens[other].kind == Token::MIX && !tokens[other].packed &&
+        if (!t.packed && t.from <= limits.most && other < n && tokens[other].kind == Token::MIX && !tokens[other].packed &&
             alone(end, other) && weights(end, other) <= limits.weights &&
             tokens[other].from == t.to && tokens[other].to == t.from &&
             tokens[other].outer == t.outer && tokens[other].inner == t.inner)
           end = other + 1;
-        // One alone takes the images one after the other on its long side: the frames of a
-        // basis are as many as they like.  A pair holds what it reads and writes.
-        if ((end == k + 1 ? std::min(t.from, t.to) : t.from) > limits.most)
+        // One alone takes the images one after the other on its long side, the frames of a
+        // basis, and where both are long its rows a part at a time.  A pair and a packed one
+        // hold what they read and write.
+        if (t.packed && t.from > limits.most)
           return no("a matrix across too many images");
         cores.push_back({Pass::MATRIX, k, end});
       }

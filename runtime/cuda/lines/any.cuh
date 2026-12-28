@@ -137,6 +137,17 @@ struct List {
 	}
 
 	/* From the weights of item 0 to those of item i, `b` being item 1's. */
+	/* The same for images i, i + 1, ... of the group. */
+	List from(unsigned i) const
+	{
+		List l = *this;
+
+		l.f0.w += i * f0.step;
+		l.f1.w += i * f1.step;
+		l.f2.w += i * f2.step;
+		l.f3.w += i * f3.step;
+		return l;
+	}
 	void beside(const List& b)
 	{
 		f0.step = b.f0.w - f0.w;
@@ -937,8 +948,28 @@ inline bool pass_wide(const AnyEach& op, size_t count, cudaStream_t stream)
 {
 	const AnyWide w = { op, count };
 
-	if (!w.takes())
-		return false;
+	/* Long on both sides: the rows a part at a time, each from all images. */
+	if (!w.takes()) {
+
+		if ((1 != op.op.matrices) || (0 != op.op.there.packed))
+			return false;
+
+		bool ok = true;
+
+		for (unsigned i = 0; ok && (i < op.op.rows); i += MRLANG_ANY_MOST) {
+
+			AnyEach part = op;
+
+			part.op.rows = (op.op.rows - i < MRLANG_ANY_MOST) ? op.op.rows - i : MRLANG_ANY_MOST;
+			part.op.there.p += (ptrdiff_t)i * op.op.there.row;
+			part.op.behind = op.op.behind.from(i);
+			part.out.p += (size_t)i * op.out.image;
+			part.out.adds = op.out.adds || ((0 == op.out.image) && (i > 0));
+			ok = pass_wide(part, count, stream);
+		}
+
+		return ok;
+	}
 
 	wide_kernel<<<(unsigned)((count + MRLANG_WIDE_PLACES - 1) / MRLANG_WIDE_PLACES), threads_for(256), w.shared(), stream>>>(w, w.held(), w.sums());
 	return true;

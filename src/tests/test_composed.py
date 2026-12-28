@@ -421,7 +421,7 @@ def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
     assert not _composed._apart(small, torch.device("cpu"))  # weights alone
 
 
-@pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100)])
+@pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
 @pytest.mark.parametrize(
     "what", ["there", "back", "normal", "packed", "summed", "both"]
 )
@@ -449,7 +449,9 @@ def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
             factors = [f.H for f in reversed(factors)]
         elif what in ("normal", "both"):
             factors += [f.H for f in reversed(factors)]
-    assert _checked(rank, library[0], monkeypatch, factors=factors) is None
+    many = rank > 64 and what == "packed"  # it holds them
+    refused = "a matrix across too many images" if many else None
+    assert _checked(rank, library[0], monkeypatch, factors=factors) == refused
 
 
 @pytest.mark.parametrize("way", ["A", "A.H", "A.H A", "A.H A, 3 images"])
@@ -495,6 +497,7 @@ def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
     """What a card would refuse for want of a kernel."""
     monkeypatch.setattr(_composed, "_library", lambda _: _composed._entries(library[0]))
     monkeypatch.setattr(_apply, "_runs", lambda *_: ())
+    monkeypatch.setattr(_apply, "_step", lambda *_: None)
     w = torch.randn(5, 6, dtype=torch.complex64)
     M = mr.Mix(w, (3, 6, 4, 9), axis=1)
     x = torch.randn(3, 6, 4, 9, dtype=torch.complex64)
