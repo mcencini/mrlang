@@ -259,8 +259,9 @@ def test_blocks_take_the_real_part_of_their_own_images(phase, order):
     seen = x.real if scale is None else x.real * scale
     want = blocks(seen.to(x.dtype).permute(back).contiguous())
     assert torch.allclose(A(x), want, atol=1e-5)
-    left, right = torch.vdot(A(x).ravel(), y.ravel()), torch.vdot(
-        x.ravel(), A.H(y).ravel()
+    left, right = (
+        torch.vdot(A(x).ravel(), y.ravel()),
+        torch.vdot(x.ravel(), A.H(y).ravel()),
     )
     assert abs(left.real - right.real) < 1e-3
     names = [s.op._name() for s in _apply._plan(A, x.device).steps]

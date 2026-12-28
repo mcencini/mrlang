@@ -250,6 +250,9 @@ def for_processor(out: pathlib.Path, *names: str) -> ctypes.CDLL:
         objects.append(out / f"{name}.o")
         source = lines / f"{name}.cu"
         _compile([COMPILER, *how, f"-I{lines}", "-c", "-x", "c++", source], objects[-1])
-    subprocess.run([COMPILER, "-shared", OWN, *objects, "-o", built], check=True)
+    link = [COMPILER, "-shared", OWN]
+    if sys.platform == "darwin":  # its linker asks for every symbol (build_lines.py)
+        link.append("-Wl,-undefined,dynamic_lookup")
+    subprocess.run([*link, *objects, "-o", built], check=True)
     _runtime.runtime("cpu")
     return ctypes.CDLL(str(built))
