@@ -41,6 +41,7 @@ from ._linop import (
     Pad,
     _Adjoint,
     _product,
+    as_given,
     bare,
     keep_runs,
     run_places,
@@ -49,6 +50,18 @@ from ._runtime import gridded_takes, nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
 UPSAMPLING = 1.25  # bartorch's default
+
+
+class _MapLayout(ctypes.Structure):
+    """The native map bank's strides in complex entries, not bytes."""
+
+    _fields_ = [
+        ("coil", ctypes.c_int64),
+        ("set", ctypes.c_int64),
+        ("image", ctypes.c_int64),
+        ("sets", ctypes.c_int),
+        ("pairs", ctypes.c_int),
+    ]
 
 
 class _Transform(ctypes.Structure):
@@ -65,6 +78,7 @@ class _Transform(ctypes.Structure):
         ("scale", ctypes.c_float),
         ("room", ctypes.c_void_p),
         ("stream", ctypes.c_void_p),
+        ("layout", _MapLayout),
     ]
 
 
@@ -180,12 +194,13 @@ class _Points:
         scale: float = 1.0,
         add: bool = False,
         kept: dict | None = None,
+        layout: _MapLayout | None = None,
     ) -> None:
         """``batch`` transforms times ``scale`` and the ``weights`` of the
         samples; with ``maps``, one a transform, of one image times each (on the
         CPU always with maps).  ``add``: to what the output holds.  ``kept``: what a
         caller who transforms other arrays in the same way hands over each time."""
-        if self.grid() is not None:
+        if layout is None and self.grid() is not None:
             from ._gridded import once
 
             how = maps, weights, scale, add, kept
@@ -201,6 +216,11 @@ class _Points:
             None if weights is None else weights.data_ptr(),
             scale,
         )
+        if maps is not None:
+            voxels = math.prod(self.given[1])
+            how.layout = (
+                layout if layout is not None else _MapLayout(voxels, 0, 0, 1, 0)
+            )
         if self.kind == "cpu":
             if self.lib.mrlang_cpu_nufft_sense(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
@@ -2593,7 +2613,12 @@ def live_sense(first, second, x: torch.Tensor) -> torch.Tensor | None:
     if torch._C._are_functorch_transforms_active():
         return None
     op = _SenseNUFFT.match(first, second, x.device)
-    if op is None or x.dtype != torch.complex64 or tuple(x.shape) != op.ishape:
+    if (
+        op is None
+        or op.bank is not None
+        or x.dtype != torch.complex64
+        or tuple(x.shape) != op.ishape
+    ):
         return None
     nufft = op.nufft
     mult = second.op if nufft.adjoint else first
@@ -2634,12 +2659,19 @@ class _SenseNUFFT(LinearOperator):
         library = "FINUFFT" if self.maps.device.type == "cpu" else "cuFINUFFT"
         return library + ", coil maps and weights fused"
 
-    def __init__(self, nufft: NUFFT, maps: torch.Tensor) -> None:
-        self.nufft, self.maps = nufft, maps
+    def __init__(
+        self,
+        nufft: NUFFT,
+        maps: torch.Tensor,
+        bank: tuple[bool, bool, bool] | None = None,
+    ) -> None:
+        self.nufft, self.maps, self.bank = nufft, maps, bank
         self.adjoint = nufft.adjoint
         image, samples = nufft.spatial, (maps.shape[0], *nufft.samples)
         if nufft.basis is not None:
             image = (nufft.basis.shape[0], *image)
+        if bank is not None and bank[0]:  # an explicit input-set axis (Mix)
+            image = (maps.shape[1], *image)
         self.ishape, self.oshape = (
             (samples, image) if self.adjoint else (image, samples)
         )
@@ -2648,8 +2680,11 @@ class _SenseNUFFT(LinearOperator):
     def match(
         first: LinearOperator, second: LinearOperator, device: torch.device
     ) -> _SenseNUFFT | None:
-        """The fused step for two consecutive factors (in order of
-        application), where one exists."""
+        """A voxelwise matrix next to the transform. Only shape and strides
+        are described here; its contraction is part of the native load/store.
+        The spatial grid must be dense but coils, sets and coefficients need
+        not be consecutive, so views of a map bank do not allocate another one.
+        """
         if device.type not in ("cuda", "cpu"):
             return None
         if isinstance(second, NUFFT) and not second.adjoint:
@@ -2660,26 +2695,57 @@ class _SenseNUFFT(LinearOperator):
             nufft, mult = first, second.op
         else:
             return None
-        if not isinstance(mult, Multiply) or len(nufft.batch) != 1:
+        if not isinstance(mult, Multiply | Mix) or len(nufft.batch) != 1:
             return None
-        w, image, maps = mult.weights, nufft.spatial, (*nufft.batch, *nufft.spatial)
-        if nufft.basis is not None:  # the maps are shared by the coefficients
-            image = (nufft.basis.shape[0], *image)
-            maps = (*nufft.batch, 1, *nufft.spatial)
-            if (
-                nufft.batch == (1,)
-                and w.dim() == len(maps)
-                and 1 in getattr(mult, "_constant", ())
-            ):
-                w = w[:, :1]  # one coil: ``Multiply`` repeated it for each
-        if (
-            mult.pairs
-            or w.dtype != torch.complex64
-            or tuple(w.shape) != maps
-            or tuple(mult.ishape) != tuple(image)
+        spatial = tuple(nufft.spatial)
+        image = spatial if nufft.basis is None else (nufft.basis.shape[0], *spatial)
+        if tuple(mult.oshape) != (*nufft.batch, *image):
+            return None
+        w = as_given(mult)
+        mix = isinstance(mult, Mix)
+        pairs = not mix and mult.pairs
+        if pairs:
+            if w.dtype != torch.bfloat16 or w.shape[-1] != 2 or w.stride(-1) != 1:
+                return None
+        elif w.dtype != torch.complex64:
+            return None
+        # All voxels (and both halves of a pair) must be consecutive. Length-one
+        # axes do not matter. Reject other layouts, never copy a bank to fit one.
+        last = len(spatial) + int(pairs)
+        if tuple(w.shape[-last:]) != (*spatial, *((2,) if pairs else ())):
+            return None
+        expect = 1
+        for size, stride in zip(
+            reversed(w.shape[-last:]), reversed(w.stride()[-last:]), strict=True
         ):
+            if size > 1 and stride != expect:
+                return None
+            expect *= size
+        if mix:
+            if mult.axis != 0 or mult.packed or tuple(mult.ishape[1:]) != image:
+                return None
+            if tuple(w.shape[:2]) != (nufft.batch[0], mult.ishape[0]):
+                return None
+            lead = w.dim() - last
+        else:
+            if tuple(mult.ishape) != image or w.shape[0] != nufft.batch[0]:
+                return None
+            # The map matrix has one input set. Keep the existing shared-map
+            # ABI where possible (including the compiler's gridded path).
+            lead = w.dim() - last + 1
+            w = w.unsqueeze(1)
+        if lead not in (2, 3) or lead == 3 and nufft.basis is None:
             return None
-        return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
+        by_coefficient = lead == 3
+        if by_coefficient and w.shape[2] not in (1, image[0]):
+            return None
+        if pairs and any(stride % 2 for stride in w.stride()[:lead]):
+            return None
+        if not mix and not pairs and (not by_coefficient or w.shape[2] == 1):
+            shared = w[:, 0, 0] if by_coefficient else w[:, 0]
+            if shared.is_contiguous():
+                return _SenseNUFFT(nufft, shared)
+        return _SenseNUFFT(nufft, w, (mix, by_coefficient, pairs))
 
     @staticmethod
     def joined(order: list, device: torch.device) -> list:
@@ -2714,16 +2780,34 @@ class _SenseNUFFT(LinearOperator):
 
         scale = n._scale if n.weights is None else 1.0
         for a, weights in n._rows():
+            maps, layout = self.maps, None
+            if self.bank is None:
+                each = image if a is None else image[a]
+            else:
+                sets, by_coefficient, pairs = self.bank
+                if by_coefficient:
+                    maps = maps.select(2, 0 if maps.shape[2] == 1 else a)
+                each = image if a is None else image.select(int(sets), a)
+                # The native ABI counts complex entries, even for bfloat16 pairs.
+                width = 2 if pairs else 1
+                layout = _MapLayout(
+                    maps.stride(0) // width,
+                    maps.stride(1) // width,
+                    each.stride(0) if sets else 0,
+                    maps.shape[1],
+                    int(pairs),
+                )
             n._points.transform(
                 self.adjoint,
                 coils,
-                image if a is None else image[a],
+                each,
                 samples,
-                self.maps,
+                maps,
                 weights,
                 scale,
                 # Every coefficient has an image; the samples are their sum.
                 add or (bool(a) and not self.adjoint),
+                layout=layout,
             )
         return out
 
@@ -2740,10 +2824,10 @@ class _SenseNUFFT(LinearOperator):
             else:
                 w = torch.broadcast_to(weights, n.samples) * scale
                 n.weights = w.to(torch.complex64).contiguous()
-        return _SenseNUFFT(n, self.maps if maps is None else maps)
+        return _SenseNUFFT(n, self.maps if maps is None else maps, self.bank)
 
     def _reversed(self) -> LinearOperator:
-        return _SenseNUFFT(self.nufft._turned(), self.maps)
+        return _SenseNUFFT(self.nufft._turned(), self.maps, self.bank)
 
     def _coil_images(self, samples: torch.Tensor):
         """The adjoint of ``samples``, and the coils' images it is the sum of:

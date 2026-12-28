@@ -212,3 +212,28 @@ a spatial axis, even for one plane. Inferring the distinction from a size of
 one alone misses kernels in both directions. The original catalogs handle
 these shapes without a new product entry: no maps need to be copied or
 expanded where the geometry and weight layout are unchanged.
+
+
+## Native NUFFT: maps as a contraction, not a catalog of products
+
+The existing FINUFFT image/grid passes (`runtime/cpu/nufft.cpp`) and cuFFT
+load/store callbacks (`runtime/cuda/nufft_fine.cuh`) can consume a voxelwise
+matrix with a coil stride, an input-set stride, and the input image's set
+stride. Selecting a basis coefficient changes only the base pointers. The
+forward loads the sum over input sets, and the adjoint stores the conjugate
+contraction into each set. `runtime/common/nufft_maps.h` also reads the stored
+bfloat16 pairs directly, as `lines/lines.cuh::pair_of` does, without widening
+an array. No extra coil image or expanded coefficient map bank is needed.
+
+Only dense spatial tails are admitted. The legacy shared-map route (including
+the compiled 3-D grid where supported) remains available; the general native
+route keeps the existing fine-grid batching/workspace model. Several coils
+in one adjoint batch use the voxel-owned store pass instead of racing in the
+cuFFT store callback; a single coil can still write through the callback.
+Recorded derivatives of the new map layouts follow the original factors, not
+the specialized shared-map gradient. This is coverage of the native map
+boundary, not a claim that every remaining transform-product cut or gradient
+is fused. The changed NUFFT ABI requires rebuilding the native module before
+running full-reference tests. The A40 must establish whether the new native
+route pays relative to the prior path (time, memory, and accuracy), including
+under a tight memory budget.

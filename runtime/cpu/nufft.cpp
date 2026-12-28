@@ -114,6 +114,29 @@ void product(float *o, const float *a, const float *b, const float *f, float s, 
   }
 }
 
+// A row from a strided map bank. Full precision uses the existing vectorized
+// product; pairs widen only the values being used, with no map temporary.
+template <bool CONJ, bool ADD>
+void mapped(float *o, const float *a, const void *maps, const MrlangMapLayout &layout,
+            int c, int j, int64_t at, const float *f, float s, int64_t n) {
+  const int64_t first = c * layout.coil + j * layout.set + at;
+  if (!layout.pairs) {
+    product<CONJ, ADD>(o, a, static_cast<const float *>(maps) + 2 * first, f, s, n);
+    return;
+  }
+  const auto *pairs = static_cast<const uint16_t *>(maps) + 2 * first;
+#pragma omp simd
+  for (int64_t i = 0; i < n; ++i) {
+    const float w = s * f[i];
+    const float br = w * mrlang_nufft_maps::widen(pairs[2 * i]);
+    const float bi = (CONJ ? -w : w) * mrlang_nufft_maps::widen(pairs[2 * i + 1]);
+    const float re = a[2 * i] * br - a[2 * i + 1] * bi;
+    const float im = a[2 * i] * bi + a[2 * i + 1] * br;
+    o[2 * i] = ADD ? o[2 * i] + re : re;
+    o[2 * i + 1] = ADD ? o[2 * i + 1] + im : im;
+  }
+}
+
 // `rows` of `n` samples times their weights and `s`; `o` may be `a`.
 void weighted(int threads, bool conj, bool add, float *o, const float *a, const float *w, float s,
               int rows, int64_t n) {
@@ -166,8 +189,9 @@ struct mrlang_steps {
     return g < n[d] - half ? g + half : g >= grid[d] - half ? g - (grid[d] - half) : -1;
   }
 
-  // The images, or the one image times the maps, onto cleared grids.
-  void spread_out(float *fine, const float *image, const float *maps, int count) const {
+  // The images, or the map contraction, onto cleared grids.
+  void spread_out(float *fine, const float *image, const void *maps,
+                  const MrlangMapLayout &layout, int count) const {
     const int64_t half = n[0] / 2, low = n[0] - half;
 #pragma omp parallel for collapse(3) schedule(static) num_threads(threads)
     for (int c = 0; c < count; ++c)
@@ -181,40 +205,59 @@ struct mrlang_steps {
           }
           const int64_t at = n[0] * (iy + n[1] * iz);
           const float s = inverse[1][iy] * inverse[2][iz], *f = inverse[0].data();
-          const float *x = image + 2 * (at + (maps ? 0 : c * voxels));
-          const float *map = maps ? maps + 2 * (at + c * voxels) : nullptr;
           float *end = row + 2 * (grid[0] - half);
-          product<false, false>(row, x + 2 * half, map ? map + 2 * half : nullptr, f + half, s,
-                                low);
           std::fill(row + 2 * low, end, 0.f);
-          product<false, false>(end, x, map, f, s, half);
+          if (!maps) {
+            const float *x = image + 2 * (at + c * voxels);
+            product<false, false>(row, x + 2 * half, nullptr, f + half, s, low);
+            product<false, false>(end, x, nullptr, f, s, half);
+            continue;
+          }
+          const float *x = image + 2 * at;
+          mapped<false, false>(row, x + 2 * half, maps, layout, c, 0, at + half, f + half, s, low);
+          mapped<false, false>(end, x, maps, layout, c, 0, at, f, s, half);
+          for (int j = 1; j < layout.sets; ++j) {
+            x = image + 2 * (at + j * layout.image);
+            mapped<false, true>(row, x + 2 * half, maps, layout, c, j, at + half, f + half, s, low);
+            mapped<false, true>(end, x, maps, layout, c, j, at, f, s, half);
+          }
         }
   }
 
-  template <bool ADD> void row_back(float *x, const float *row, const float *map, float s) const {
+  template <bool ADD> void row_back(float *x, const float *row, const void *maps,
+                                    const MrlangMapLayout &layout, int c, int j,
+                                    int64_t at, float s) const {
     const int64_t half = n[0] / 2;
     const float *f = inverse[0].data();
-    product<true, ADD>(x + 2 * half, row, map ? map + 2 * half : nullptr, f + half, s, n[0] - half);
-    product<true, ADD>(x, row + 2 * (grid[0] - half), map, f, s, half);
+    if (!maps) {
+      product<true, ADD>(x + 2 * half, row, nullptr, f + half, s, n[0] - half);
+      product<true, ADD>(x, row + 2 * (grid[0] - half), nullptr, f, s, half);
+      return;
+    }
+    mapped<true, ADD>(x + 2 * half, row, maps, layout, c, j, at + half, f + half, s, n[0] - half);
+    mapped<true, ADD>(x, row + 2 * (grid[0] - half), maps, layout, c, j, at, f, s, half);
   }
 
-  // Back: to an image each, or summed over the conjugate maps into one.
-  void gather(const float *fine, float *image, const float *maps, int count, float scale,
-              bool add) const {
-    const int images = maps ? 1 : count, sum = maps ? count : 1;
+  // Back to an image each, or to every input set summed over conjugate maps.
+  void gather(const float *fine, float *image, const void *maps, const MrlangMapLayout &layout,
+              int count, float scale, bool add) const {
+    const int images = maps ? layout.sets : count, sum = maps ? count : 1;
 #pragma omp parallel for collapse(3) schedule(static) num_threads(threads)
-    for (int c = 0; c < images; ++c)
+    for (int j = 0; j < images; ++j)
       for (int64_t iz = 0; iz < n[2]; ++iz)
         for (int64_t iy = 0; iy < n[1]; ++iy) {
           const int64_t at = n[0] * (iy + n[1] * iz);
           const int64_t y = iy < n[1] / 2 ? iy - n[1] / 2 + grid[1] : iy - n[1] / 2;
           const int64_t z = iz < n[2] / 2 ? iz - n[2] / 2 + grid[2] : iz - n[2] / 2;
           const float s = scale * inverse[1][iy] * inverse[2][iz];
-          float *x = image + 2 * (at + c * voxels);
-          for (int k = c; k < c + sum; ++k) {
+          const int first = maps ? 0 : j;
+          float *x = image + 2 * (at + j * (maps ? layout.image : voxels));
+          for (int k = first; k < first + sum; ++k) {
             const float *row = fine + 2 * (grid[0] * (y + grid[1] * z) + k * points);
-            const float *map = maps ? maps + 2 * (at + k * voxels) : nullptr;
-            add || k > c ? row_back<true>(x, row, map, s) : row_back<false>(x, row, map, s);
+            if (add || k > first)
+              row_back<true>(x, row, maps, layout, k, j, at, s);
+            else
+              row_back<false>(x, row, maps, layout, k, j, at, s);
           }
         }
   }
@@ -232,24 +275,24 @@ struct mrlang_steps {
       last_error = "not enough memory for the oversampled grid";
       return 1;
     }
-    const auto *maps = static_cast<const float *>(how.maps);
+    const auto *maps = static_cast<const char *>(how.maps);
     const auto *weights = static_cast<const float *>(how.weights);
     auto *grids = reinterpret_cast<std::complex<float> *>(fine.get());
     for (int c = 0; c < how.transforms; c += step) {
       const int m = std::min(step, how.transforms - c);
       auto *image = static_cast<float *>(how.image) + (maps ? 0 : 2 * voxels * c);
       auto *samples = static_cast<float *>(how.samples) + 2 * count * c;
-      const float *map = maps ? maps + 2 * voxels * c : nullptr;
+      const void *map = maps ? maps + how.layout.coil * c * (how.layout.pairs ? 4 : 8) : nullptr;
       float *given = apart ? held.get() : samples;
       if (adjoint) {
         if (apart)
           weighted(threads, true, false, given, samples, weights, 1.f, m, count);
         plan.spreadSorted(fine.get(), given, m);
         plan.do_fft(grids, m, true);
-        gather(fine.get(), image, map, m, how.scale, how.add || (maps && c));
+        gather(fine.get(), image, map, how.layout, m, how.scale, how.add || (maps && c));
         continue;
       }
-      spread_out(fine.get(), image, map, m);
+      spread_out(fine.get(), image, map, how.layout, m);
       plan.do_fft(grids, m, false);
       for (int k = 0; k < m; ++k)
         plan.interpSorted(fine.get() + 2 * points * k, given + 2 * count * k);
@@ -399,7 +442,7 @@ int mrlang_cpu_nufft_apply(void *handle, int adjoint, int batch, std::complex<fl
                            std::complex<float> *samples) {
   auto *h = static_cast<Handle *>(handle);
   std::lock_guard<std::mutex> guard(h->lock);
-  return transform(h, {adjoint, 0, batch, image, samples, nullptr, nullptr, 1.f, nullptr, nullptr});
+  return transform(h, {adjoint, 0, batch, image, samples, nullptr, nullptr, 1.f, nullptr, nullptr, {}});
 }
 
 // Transforms of one image times the maps of the coils, or their adjoint, with the
