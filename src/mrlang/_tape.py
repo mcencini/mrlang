@@ -1268,7 +1268,7 @@ def settled(made, begin, source, grads, iters: int, tol: float):
     and how many times that was: what ``iterated`` makes of them with as many terms, but
     this holds ``v`` alone, not the last term beside the sum.  None where the step
     is not one list or memory is short, for a tolerance near the rounding of ``v`` and
-    for a linear solve in the step, which needs fewer digits of a small term than of ``v``.
+    for a linear solve in the step, which needs fewer digits of a term than of ``v``.
     """
     if 0 < tol < _ROUNDING:
         return None
