@@ -591,11 +591,6 @@ def inr_library(kind: str) -> ctypes.CDLL | None:
     return lib
 
 
-def shots_library(kind: str) -> ctypes.CDLL | None:
-    """The lines that a shot reads of an image, on a card (runtime/shots.h)."""
-    return _module("shots", kind, [ctypes.c_void_p])
-
-
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
     lib = _module("sampled", kind, [ctypes.c_void_p])
