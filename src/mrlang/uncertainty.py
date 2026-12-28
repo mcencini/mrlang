@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import functools
 import itertools
 import math
 from collections.abc import Callable, Sequence
@@ -36,7 +37,9 @@ from collections.abc import Callable, Sequence
 import torch
 
 from ._autograd import transposing
+from ._drawn import Drawn, entries_at_once, in_parts
 from ._runtime import card_hint, moments_library
+from ._stream import within_budget
 
 __all__ = ["Covariance", "Noisy", "covariance", "replicas"]
 
@@ -52,9 +55,10 @@ class _Draw(ctypes.Structure):
         *((n, ctypes.c_void_p) for n in ("out", "scale", "factor")),
         *((n, ctypes.c_int64) for n in ("outer", "inner")),
         ("step", ctypes.c_int64 * 3),
+        ("from", ctypes.c_int64),
         *((n, ctypes.c_uint64) for n in ("seed", "source", "number")),
         ("by", ctypes.c_float),
-        *((n, ctypes.c_int32) for n in ("C", "parts")),
+        *((n, ctypes.c_int32) for n in ("C", "parts", "first", "channels")),
     ]
 
 
@@ -155,18 +159,45 @@ class Noisy:
         self._scale = s.expand(shape).contiguous()
         self._step = self._lay[1] * self._lay[2], self._lay[2], 1
 
-    def _run(self, into: torch.Tensor, seed: int, source: int, number: int, back: bool):
+    def _run(
+        self, into: torch.Tensor, seed: int, source: int, number: int, back: bool, at=0
+    ):
+        """``into``: all, or the entries from ``at`` on of the first axis."""
         outer, C, inner = self._lay
+        first, channels, place = 0, C, 0
+        whole = into.shape == self.data.shape
+        if not whole and self._factor is not None and self.axis == 0:
+            first, channels = at, into.shape[0]
+        elif not whole and self._factor is not None:
+            each = outer // self.data.shape[0]
+            outer, place = into.shape[0] * each, at * each * inner
+        elif not whole:  # all axes are alike, so the first may be ``outer``
+            outer, inner = into.shape[0], inner // self.data.shape[0]
+            place = at * inner
         problem = _Draw(outer=outer, inner=inner, C=C, by=self._by)
         problem.out, problem.parts = into.data_ptr(), 1 + into.is_complex()
         problem.seed, problem.source, problem.number = seed, source, number
+        problem.first, problem.channels = first, channels
+        setattr(problem, "from", place)
         problem.step = self._step
+        if not whole and self._factor is None and self._scale is not None:
+            problem.step = inner, inner, 1
         if self._scale is not None:
             problem.scale = self._scale.data_ptr()
         if self._factor is not None:
             problem.factor = self._factor.data_ptr()
         _launch("draws", into.device, problem, int(back))
         return into
+
+    def _drawn(self, seed, source, number, onto: bool = False, by: float = 1.0):
+        """A draw, or the data with ``by`` times it, made where it is read."""
+
+        def draw(first: int, count: int) -> torch.Tensor:
+            shape = (count, *self.data.shape[1:]) if self.data.dim() else ()
+            into = self.data.new_empty(shape)
+            return self._run(into, seed, source, number, False, first)
+
+        return Drawn(self.data, draw, self.data if onto else None, by)
 
     def draw(
         self, seed: int, source: int, number: int, into: torch.Tensor | None = None
@@ -176,9 +207,20 @@ class Noisy:
         into = torch.empty_like(self.data) if into is None else into
         return self._run(into, seed, source, number, False)
 
-    def _back(self, g: torch.Tensor) -> torch.Tensor:
-        """``L^T g``, so that ``|L^T g|^2`` is the variance of ``<g, noise>``."""
-        return self._run(g.resolve_conj().clone(), 0, 0, 0, True)
+    def _back(self, g: torch.Tensor, at: int = 0) -> torch.Tensor:
+        """``L^T g``, so that ``|L^T g|^2`` is the variance of ``<g, noise>``; of the
+        entries from ``at`` on, for a part."""
+        into = torch.empty_like(g, memory_format=torch.contiguous_format).copy_(g)
+        return self._run(into, 0, 0, 0, True, at)
+
+    def _pieces(self) -> list[slice]:
+        """The data in a few parts where they are large; one where coils are mixed that
+        would fall into two."""
+        shape = self.data.shape
+        if (self._factor is not None and self.axis == 0) or not in_parts(self.data):
+            return [slice(0, shape[0])] if shape else [slice(0, 1)]
+        few = entries_at_once(self.data)
+        return [slice(a, min(a + few, shape[0])) for a in range(0, shape[0], few)]
 
     def _locally(self, space: tuple[int, ...]) -> bool:
         """Whether its last axes are ``space``, and no channel is one of them."""
@@ -465,6 +507,10 @@ def _sources(given) -> tuple[Noisy, ...]:
     return given
 
 
+def _part(t: torch.Tensor, some: slice) -> torch.Tensor:
+    return t[some] if t.dim() else t
+
+
 def _total(a: torch.Tensor, b: torch.Tensor) -> float:
     """``<a, b>`` of real numbers, added up in double precision a part at a time: the
     products of all would take three times what one of them does."""
@@ -490,9 +536,6 @@ def _by_gradients(
     def summed(into, a, b) -> None:
         """Their products over what belongs to a voxel."""
         for x, y in zip(a, b, strict=True):
-            if outputs.voxels == 1:
-                into += _total(x, y)
-                continue
             x, y = (
                 torch.view_as_real(t) if t.is_complex() else t[..., None]
                 for t in (x, y)
@@ -501,17 +544,34 @@ def _by_gradients(
             for v, w in zip(x.reshape(shape), y.reshape(shape), strict=True):
                 into += torch.linalg.vecdot(v, w)
 
+    def numbers(into, a, b) -> None:
+        """The same for one voxel, from gradients that are as large as the data."""
+        for s, x, y in zip(sources, a, b, strict=True):
+            for some in s._pieces():
+                p = s._back(_part(x, some), some.start)
+                q = p if x is y else s._back(_part(y, some), some.start)
+                into += _total(p, q)
+                del p, q
+
+    one = outputs.voxels == 1
     last = {i: max(j for a, j in outputs.pairs if a == i) for i in range(n)}
     for j in range(n):
         g = J.back(outputs.ones(j, 1.0, device))
         for i, (s, v) in enumerate(zip(sources, g, strict=True)):
-            if test:  # drawn for each output: beside two gradients it would be a third
+            if test and one:
+                drawn = s._drawn(test[0], i, test[1])
+                for some in s._pieces():
+                    more = drawn.part(some.start, some.stop - some.start)
+                    along[j] += _total(_part(v, some), more)
+                    del more
+            elif test:  # for each output: beside two gradients it would be a third
                 summed(along[j], [v], [s.draw(test[0], i, test[1])])
             del v
-        waits[j] = [s._back(g.pop(0)) for s in sources]
+        waits[j] = g if one else [s._back(g.pop(0)) for s in sources]
+        del g
         for p, (i, k) in enumerate(outputs.pairs):
             if k == j:
-                summed(out[p], waits[i], waits[j])
+                (numbers if one else summed)(out[p], waits[i], waits[j])
         waits = {i: v for i, v in waits.items() if last[i] > j}
     return out.reshape(-1, *outputs.space), along
 
@@ -541,17 +601,34 @@ def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int) -> bool:
     )
 
 
+def _places(sources: Sequence[Noisy]) -> list[torch.Tensor | None]:
+    """An array for the draws of each source, or None where they are large, and made in
+    parts."""
+    return [None if in_parts(s.data) else torch.empty_like(s.data) for s in sources]
+
+
+def _again(program, sources, into, draw, by: float = 1.0) -> tuple[torch.Tensor, ...]:
+    """The program with ``by`` times a draw, its seed and number, on the data."""
+    given = []
+    for i, (s, v) in enumerate(zip(sources, into, strict=True)):
+        source = i + (draw[2] if len(draw) > 2 else 0)
+        if v is None:
+            given.append(s._drawn(draw[0], source, draw[1], True, by))
+            continue
+        s.draw(draw[0], source, draw[1], v)
+        torch.add(s.data, v, alpha=by, out=v)
+        given.append(v.view_as(v))
+    with torch.no_grad():
+        return _tuple(program(*given))
+
+
 def _linearity(program, sources, outputs, draw, into, along, maps) -> list[float]:
     """Half the difference of the program with a draw of the noise added and taken
     away, against its derivative ``along`` it, relative to the noise in ``maps``.  Both
     data are made ``into`` the same arrays."""
     ends = []
     for by in (1, -1):
-        for i, (s, v) in enumerate(zip(sources, into, strict=True)):
-            s.draw(draw[0], i, draw[1], v)
-            torch.add(s.data, v, alpha=by, out=v)
-        with torch.no_grad():
-            made = _tuple(program(*(v.view_as(v) for v in into)))
+        made = _again(program, sources, into, draw, by)
         ends.append(outputs.alike(made))
     up, down = ends
     out = []
@@ -563,6 +640,24 @@ def _linearity(program, sources, outputs, draw, into, along, maps) -> list[float
     return out
 
 
+def _within_budget(found: Callable) -> Callable:
+    """``found``, which says so where it took more than ``mr.memory(budget=)``."""
+
+    @functools.wraps(found)
+    def run(program, *data, **how):
+        device = _sources(data)[0].data.device
+        instead = (
+            "a draw of the noise is made a coil at a time already where the program "
+            "begins with the adjoint of its encoding. Take fewer images at once, or a "
+            "program that needs less itself"
+        )
+        with within_budget(device, f"uncertainty.{found.__name__}", instead):
+            return found(program, *data, **how)
+
+    return run
+
+
+@_within_budget
 def covariance(
     program: Callable,
     *data: Noisy,
@@ -633,11 +728,14 @@ def covariance(
         probes = 0
     else:
         sums = _Moments(outputs, J.made[0].device, centred=False)
-        moved = [torch.empty_like(s.data) for s in sources]
+        moved = _places(sources)
         for k in range(probes + check):
-            for i, (s, into) in enumerate(zip(sources, moved, strict=True)):
-                s.draw(seed, i, k, into)
-            made = J.forth(moved)
+            made = J.forth(
+                [
+                    s._drawn(seed, i, k) if v is None else s.draw(seed, i, k, v)
+                    for i, (s, v) in enumerate(zip(sources, moved, strict=True))
+                ]
+            )
             if k < probes:
                 sums.add(made)
             else:
@@ -648,7 +746,7 @@ def covariance(
     del J  # what was recorded, before the program runs again
     linear = None
     if check:
-        moved = moved or [torch.empty_like(s.data) for s in sources]
+        moved = moved or _places(sources)
         linear = _linearity(program, sources, outputs, draw, moved, along, maps)
     for name, off in zip(outputs.names, linear or (), strict=False):
         if math.isinf(off):
@@ -662,6 +760,7 @@ def covariance(
     )
 
 
+@_within_budget
 def replicas(
     program: Callable,
     *data: Noisy,
@@ -681,13 +780,9 @@ def replicas(
     if count < 2:
         raise ValueError("count: at least 2")
     sums = outputs = None
-    into = [torch.empty_like(s.data) for s in sources]
+    into = _places(sources)
     for k in range(count):
-        for i, (s, v) in enumerate(zip(sources, into, strict=True)):
-            s.draw(seed, i + REPLICAS, k, v)
-            v += s.data
-        with torch.no_grad():
-            made = _tuple(program(*(v.view_as(v) for v in into)))
+        made = _again(program, sources, into, (seed, k, REPLICAS))
         if sums is None:
             outputs = _Outputs(made, space, joint)
             sums = _Moments(outputs, made[0].device, centred=True)

@@ -98,6 +98,24 @@ running mean (Welford), and `MERGE` joins the sums of two parts (Chan, Golub, Le
 without draws is left out of a merge. At most 32 outputs of a voxel are taken jointly,
 variances for any number.
 
+A draw is as large as the data, with many coils more than all else that a program holds. From
+256 MiB on, or from a quarter of the memory there is, it is therefore not made at once
+(`src/mrlang/_drawn.py`): the program, or its derivative, gets a tensor without values, and an
+operator that is a sum over the coils, such as the adjoint of an encoding, has the numbers of a
+coil made as it comes to it. They are the same numbers, since each depends on its place alone.
+What else reads the tensor gets the whole draw. Counted on a processor, 8 coils, 8 echoes, in
+MiB beside the data, which are 32 (256 x 256, CG for each echo and then the fit) and 8 (128 x
+128, straight to the samples):
+
+| | the program once | probes, before and in parts | replicas | mean of a region |
+| --- | --- | --- | --- | --- |
+| CG for each echo, then the fit | 31 | 66, 34 | 64, 33 | 73, 48 |
+| straight to the samples | 10.6 | 19.5, 9.9 | 17.5, 9.5 | |
+
+A gradient by the data, for a number, is still as large as they are. On a card, what takes more
+than `mr.memory(budget=)` in the end is said in a warning, with both sizes: the budget is kept
+by every operator and solve, not by what a program of the user's own holds between them.
+
 In memory: the graph of one run, one draw and one set of outputs, the chosen sums. Never `J`, a
 covariance between voxels, or all draws. Joint covariances of `T` numbers hold `T` gradients of the
 size of the data.
