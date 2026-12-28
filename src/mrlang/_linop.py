@@ -186,6 +186,14 @@ def adjoint_pair(a: LinearOperator, b: LinearOperator) -> bool:
     return pair is not None and pair is b.__dict__.get("_pair") and not same(a, b)
 
 
+def _undone(a: LinearOperator, b: LinearOperator) -> bool:
+    """Whether ``a`` is the adjoint of ``b``, as far as their form says."""
+    if adjoint_pair(a, b):
+        return True
+    this, that = a._unitary(), b._unitary()
+    return this is not None and that is not None and this[0] == that[1]
+
+
 class LinearOperator:
     """A linear map between complex tensors of fixed shapes.
 
@@ -264,6 +272,9 @@ class LinearOperator:
         kept = self._kept
         if "H" in kept:
             return kept["H"]
+        if self._made_of_others and self._own_adjoint():
+            self.__dict__["_hermitian"] = True
+            return self
         up = kept["up"]() if "up" in kept else None
         if up is not None:
             return up
@@ -293,6 +304,14 @@ class LinearOperator:
             # run the kernels it has.
             kept["N"].__dict__["_hermitian"] = True
         return kept["N"]
+
+    #: Whether this is a product or a sum, whose adjoint would be another one of the
+    #: same factors.
+    _made_of_others = False
+
+    def _own_adjoint(self) -> bool:
+        """Whether ``A^H`` is ``A``, as far as its form says."""
+        return "_hermitian" in self.__dict__
 
     def _reversed(self) -> LinearOperator:
         """The adjoint, made anew.  It may hold ``bare(self)``, not ``self``."""
@@ -699,6 +718,13 @@ class Multiply(_Weighted):
         kept = {k: v for k, v in self.__dict__.items() if k not in _DERIVED}
         new.__dict__.update(kept, _rounded=True)
         return new
+
+    def _own_adjoint(self) -> bool:
+        if self.ishape != self.oshape or self.pairs:
+            return False
+        kept = self.__dict__
+        w = kept["weights"] if "weights" in kept else self._spread.compact
+        return not w.is_complex()
 
     def _live_weights(self) -> torch.Tensor:
         """The weights as they were recorded."""
@@ -1226,6 +1252,9 @@ class Mix(_Weighted):
     def H(self) -> LinearOperator:
         return self if self.packed else super().H
 
+    def _own_adjoint(self) -> bool:
+        return self.packed
+
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
         if self.packed:
             raise NotImplementedError("a packed matrix is not differentiated")
@@ -1335,6 +1364,9 @@ class RealPart(LinearOperator):
     @property
     def H(self) -> LinearOperator:
         return self if self.scale is None else super().H
+
+    def _own_adjoint(self) -> bool:
+        return self.scale is None
 
     def _emit(self, e: Emitter) -> str:
         scale = ""
@@ -1572,6 +1604,19 @@ class _Compose(LinearOperator):
 
     def _factors(self) -> list[LinearOperator]:
         return [g for f in self.factors for g in f._factors()]
+
+    _made_of_others = True
+
+    def _own_adjoint(self) -> bool:
+        """``B^H K B``, however it was put together: its factors from the left are the
+        adjoints of those from the right.  Made anew it would have no kernel where the
+        product runs in one that asks for the very same maps on both sides."""
+        if super()._own_adjoint():
+            return True
+        f = self._factors()
+        half = len(f) // 2
+        middle = len(f) % 2 == 0 or f[half]._own_adjoint()
+        return middle and all(map(_undone, f[:half], f[: -half - 1 : -1]))
 
     def _reversed(self) -> LinearOperator:
         return remember_adjoint(_Compose([f.H for f in reversed(self.factors)]), self)
