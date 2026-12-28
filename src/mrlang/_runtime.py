@@ -629,6 +629,12 @@ def dictionary_library(kind: str) -> ctypes.CDLL | None:
     return lib
 
 
+def voxel_basis_library(kind: str) -> ctypes.CDLL | None:
+    """A small matrix a voxel (runtime/voxel_basis.h)."""
+    here = [ctypes.c_int32] if kind == "cpu" else []
+    return _module("voxel_basis", kind, [ctypes.c_void_p, *here])
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
