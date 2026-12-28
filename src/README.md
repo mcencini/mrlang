@@ -408,6 +408,15 @@ reconstruction or, as a prior, inside one:
 The match is that of a search through all atoms, most of which a bound leaves out
 ([docs/design/dictionary-matching.md](../docs/design/dictionary-matching.md)).
 
+Where maps are wanted after a reconstruction and not inside one, `mrlang.tools.PERK`
+learns them from simulated signals, for any number of parameters:
+
+    train = tools.PERK(signals, torch.stack([T1, T2], 1), noise=0.01)  # (n, K), (n, 2)
+    (T1, T2), density = train(x)
+
+Density and phase need no training. It has gradients for the images
+([docs/design/perk.md](../docs/design/perk.md)).
+
 A temporal subspace is another problem, and only ever yours to choose: no
 model, solver or compiled kernel adds one or lowers its rank. To solve in one,
 give the same `basis=B` to the model and to the encoding:
