@@ -114,7 +114,8 @@ def period_of(tables) -> tuple[int, int, int, int] | None:
     if "period" not in kept:
         kept["period"] = None
         balanced = tables.states == 1 and tables.lengths is None
-        balanced = balanced and tables.parts == 1 and not any(tables.offsets)
+        on_resonance = all(f == 0 for bands in tables.bands for f, _ in bands)
+        balanced = balanced and tables.parts == 1 and on_resonance
         if balanced and not bool(tables.sample_ints[:, 1].any()):
             kept["period"] = _period(tables)
     return kept["period"]

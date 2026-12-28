@@ -249,7 +249,10 @@ More pools of a voxel take part when they are named: `poolB_fraction`,
 `poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
 recorded with the free water, and `bound_fraction`, `bound_exchange` and
 `bound_T1` for a semisolid one that pulses saturate, also off resonance
-(`shape.off_resonance(1500.0)` in `Train.pulse`). Further exchanging pools are
+(`shape.off_resonance(1500.0)` in `Train.pulse`). With `bound_T1D` that pool
+holds dipolar order as well, for inhomogeneous magnetization transfer:
+`shape.off_resonance((-7e3, 7e3), 0.5)` saturates on both sides at once
+(docs/design/dipolar-order.md). Further exchanging pools are
 `poolC`, `poolD` and `poolE`. All of them diffuse and flow with the water. Names
 and units are BlochSim's.
 
