@@ -31,6 +31,13 @@ case $1 in
   MRLANG_MEMORY_BUDGET=32MiB both "$b/long_gradient.py" 64 cuda 40
   both "$b/long_gradient.py" 192 cuda 40
   ;;
+207) # the momentum of a gradient's own solve
+  both "$b/long_seeds.py" 970006 970014 970074 970116
+  with "$new" "$b/long_seeds.py" 977000-977059
+  with "$new" "$b/long_seeds.py"
+  both "$b/long_gradient.py" 192 cuda 40
+  with "$new" -m pytest -q -rfs --tb=short -p no:cacheprovider "$new/src/tests/test_native_solvers.py"
+  ;;
 203) # primal-dual a few places at a time
   with "$old" "$b/primal_dual.py" cuda 192 256 --save "$here/main.pt"
   with "$new" "$b/primal_dual.py" cuda 192 256 --against "$here/main.pt"
