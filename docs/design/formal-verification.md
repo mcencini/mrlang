@@ -433,6 +433,9 @@ is what the random products of `src/tests/test_composed.py` are for.
 factor, because some faults lie only there: `long` has matrices over 64 images on both
 sides, `crowd` a matrix and up to twelve weights between a transform and its adjoint,
 `volume` second axes that go in three trips, `few` lengths of which the tiles leave a rest.
+`folded` has places that fall on each other, `around` any small product between a transform
+and its adjoint, which may cancel, and `planes` many planes whose coils add up. A third of the
+products have a weight several times, or weights that begin at one number and go on otherwise.
 Weights lie with other strides, or end at a page that nobody may touch, and so does the
 input: a read past the end stops the program. On the card's side a block's shared memory
 begins as nan, and a write behind what its launch asked for stops the program too.
