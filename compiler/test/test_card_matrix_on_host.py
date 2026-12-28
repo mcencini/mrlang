@@ -115,7 +115,7 @@ def tool(name):
 def on_host(code, i):
     """The kernel's code for the processor, and ``run_i``, which calls it."""
     kernel = f"kernel_{i}"
-    code = re.sub(r"@mrlang_k_\w+_kernel\b", f"@{kernel}", code)
+    code = re.sub(r"@(?!__)\w+_kernel(?:_\d+)?\b", f"@{kernel}", code)
     code = re.sub(r"^!nvvm.*$|^target .*$", "", code, flags=re.M)
     code = re.sub(r" ?addrspace\(3\)", "", code)
     # Shared memory of a size that the launch says.

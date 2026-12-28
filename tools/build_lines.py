@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_kernels
 import build_modules
 from mrlang import _packed, _runtime
+from mrlang._between import spoke_catalog
 from mrlang._compile import symbol, tool
 from objects import compiled
 
@@ -152,7 +153,23 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
         )
         if unit.exists():
             units.append(unit)
+    for text in spoke_catalog():  # the kernels of models are not found by a transform
+        name = symbol(text, False)
+        if only in text and (not names or name in names):
+            units.append(work / f"{name}.cu")
+            spokes(text, name, units[-1])
     return units
+
+
+def spokes(text: str, name: str, unit: pathlib.Path) -> None:
+    """Writes the kernel that has the model ``text`` (mrlang._between.spoke_form) inside
+    the encoding of images of few samples."""
+    opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
+    src = unit.with_suffix(".mlir")
+    src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
+    passes = ["--canonicalize", "--mri-lower-to-linalg", "--mri-share-places"]
+    run = [opt, str(src), *passes, f"--mri-emit-spokes=output={unit}"]
+    subprocess.run([*run, "-o", os.devnull], check=True)
 
 
 #: Headers of kernels that a processor has a way of its own for.
@@ -445,6 +462,7 @@ def main() -> None:
         units = [u for u in units if not theirs(u.read_text())]
         if args.callbacks or args.dx:  # of our own transform as well
             own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"', lined
+            own += ('"spokes.cuh"',)
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)

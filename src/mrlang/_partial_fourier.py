@@ -19,7 +19,7 @@ __all__ = ["RealImage"]
 
 
 def RealImage(  # noqa: N802  (it is a constructor)
-    phase: torch.Tensor, image_shape: Sequence[int] | None = None
+    phase: torch.Tensor | None, image_shape: Sequence[int] | None = None
 ) -> LinearOperator:
     """A real image times a known ``phase``: ``phase * Re(x)``, a factor for
     the image side of any encoding::
@@ -34,13 +34,18 @@ def RealImage(  # noqa: N802  (it is a constructor)
     a basis with real coefficients, and any prior (which sees the real image).
 
     ``phase`` has unit magnitude and is ``image_shape`` or its last axes, the
-    other ones sharing it.  A gradient reaches it.
+    other ones sharing it.  A gradient reaches it.  None is a real image as it stands,
+    such as a map of the susceptibility.
 
     Like ``RealPart`` it is linear over the real numbers only, and its adjoint,
     ``Re(conj(phase) * x)``, is the one for the inner product ``Re <a, b>``, as
     solvers and gradients use it.  ``P @ P.H`` is the projection onto the images
     of that phase, which ``mr.pocs`` takes.
     """
+    if phase is None:
+        if image_shape is None:
+            raise ValueError("a real image without a phase needs its shape")
+        return RealPart(image_shape, image_shape[0])
     shape = tuple(phase.shape if image_shape is None else image_shape)
     trail = tuple(phase.shape)
     lead = shape[: len(shape) - len(trail)]
