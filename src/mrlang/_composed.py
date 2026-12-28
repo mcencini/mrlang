@@ -429,8 +429,8 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     one by one, 4 threads) took 80 ms for 319, field map segments up to 1.3 times as
     long as their kernels a coil at a time.  Small operators are timed once, the others
     go by the memory: the passes never have the images of the coils.  On a card the
-    kernels stay where nothing was timed, all are there and the memory is enough.  A part
-    without one is a pass already, and joined with what lies beside it."""
+    kernels stay where nothing was timed, all are there and the memory is enough.  A
+    part without one is a pass already, and joined with what lies beside it."""
     from . import _apply, _choices, _stream
     from ._linop import _Compose
 
