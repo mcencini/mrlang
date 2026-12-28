@@ -1,5 +1,5 @@
 """A fit of R2*, field and water from echoes with a pattern each, the readout sampled in
-full: time, peak memory, misfit and error, of the whole volume and a few places at a time.
+full: time, peak memory, misfit, error, of the whole volume and a few places at a time.
 
     python bench/fits.py cuda 32 192 192 --echoes 8 --coils 8 [--budget 8G]"""
 
