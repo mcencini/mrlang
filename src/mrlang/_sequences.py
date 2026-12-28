@@ -40,7 +40,7 @@ from ._epg import (
     simulation_kind,
 )
 from ._linop import LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator
+from ._nlop import NonlinearOperator, narrowed
 from ._pools import POOL_PROPERTIES
 from ._pulse import GAMMA, spinors
 from ._settling import carries_one_order, probes, steady
@@ -669,6 +669,21 @@ class SequenceModel(NonlinearOperator):
     @property
     def tables(self) -> Tables:
         return self.sequence.tables_for(self.kind)
+
+    def _voxels(self, axis: int, at: int, count: int):
+        if self._driven or self._phase is not None:
+            return None  # what the pulses are at every voxel
+        few, size = narrowed(self, axis, count), self.shape[axis]
+        few.shape, few._on, behind = few.ishape[1:], {}, len(self.shape) - axis
+        few.known = {
+            k: (
+                v.narrow(-behind, at, count)
+                if v.dim() >= behind and v.shape[-behind] == size > 1
+                else v
+            )
+            for k, v in self.known.items()
+        }
+        return few
 
     # -- between variables and properties ---------------------------------------
 
