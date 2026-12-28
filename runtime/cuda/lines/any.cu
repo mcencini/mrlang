@@ -16,8 +16,14 @@ MRLANG_KINDS(mixed, mrlang_lines::Across)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
-MRLANG_KINDS(any_inner, mrlang_lines::Across)
+MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
+MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::COMPLEX>)
+MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::COMPLEX + 1>)
+MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::REALS>)
+MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::BF16>)
+MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::PAIRS>)
+MRLANG_KINDS(any_inner, mrlang_lines::Weighed<mrlang::compose::PAIRS + 1>)
 MRLANG_KINDS(any_mixed, mrlang_lines::Across)
 #endif
 
@@ -435,6 +441,36 @@ static bool list(const std::vector<compose::Weight>& w, List* l)
 	return true;
 }
 
+#ifndef MRLANG_LINES_LIBRARY
+/* All weights of a pass without a matrix, the first list full before the next begins. */
+static Weighing weighing(const Across& op)
+{
+	Weighing to = { {}, {}, {}, op.d1, op.scale, 0 };
+	List* const lists[] = { &to.before, &to.middle, &to.behind };
+	unsigned many = 0;
+
+	for (const List* from : { &op.before, &op.middle, &op.behind }) {
+
+		const Listed* const all[] = { &from->f0, &from->f1, &from->f2, &from->f3 };
+
+		for (unsigned k = 0; k < from->n; k++) {
+
+			if (compose::AS_IT_IS == all[k]->kind)
+				continue;
+
+			List& l = *lists[many / MRLANG_LISTED];
+			Listed* const places[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
+
+			*places[many % MRLANG_LISTED] = *all[k];
+			l.n = many % MRLANG_LISTED + 1;
+			many++;
+		}
+	}
+
+	return to;
+}
+#endif
+
 static Table table(const compose::Matrix& m)
 {
 	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u };
@@ -659,10 +695,37 @@ struct Any {
 
 				return by_length(l, [&](auto l) { return launch_any_inner(side[0].p, step, rows, (size_t)p.in[2], l, outer, ops, s); });
 			};
-			const auto light = [](const Across& a) { return Weighing{ a.before, a.middle, a.behind, a.d1, a.d2, a.scale, 0 }; };
+
+			if ((1 == p.count) && (0 == op.matrices)) {
+
+				const Weighing a = weighing(op), b = weighing(then);
+				const auto known = [&](auto kind) {
+
+					using One = Weighed<decltype(kind)::value>;
+
+					const auto one = [](const Weighing& w) { return One{ w.before.f0.w, 0, w.before.f0.s0, w.before.f0.s1, w.before.f0.s2, w.d1, w.scale }; };
+
+					return inner(many(one(a), one(b), beside));
+				};
+
+				if (1 == a.before.n) {
+
+					switch (a.before.f0.kind) {
+					case compose::COMPLEX: return known(std::integral_constant<unsigned, compose::COMPLEX>{});
+					case compose::COMPLEX + 1: return known(std::integral_constant<unsigned, compose::COMPLEX + 1>{});
+					case compose::REALS: return known(std::integral_constant<unsigned, compose::REALS>{});
+					case compose::BF16: return known(std::integral_constant<unsigned, compose::BF16>{});
+					case compose::PAIRS: return known(std::integral_constant<unsigned, compose::PAIRS>{});
+					case compose::PAIRS + 1: return known(std::integral_constant<unsigned, compose::PAIRS + 1>{});
+					default: break;
+					}
+				}
+
+				return inner(many(a, b, beside));
+			}
 
 			if (1 == p.count)
-				return (0 == op.matrices) ? inner(many(light(op), light(then), beside)) : inner(many(op, then, beside));
+				return inner(many(Crossing{ op }, Crossing{ then }, beside));
 
 			const auto ops = many(op, then, beside);
 

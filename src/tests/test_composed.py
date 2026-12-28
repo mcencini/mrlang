@@ -484,6 +484,33 @@ def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     assert made.moved > 8 * 2 * made.passes * 640 // 2
 
 
+@pytest.mark.parametrize(
+    "stored", ["complex", "conj", "real", "bf16", "pairs", "pairs conj", "two"]
+)
+@pytest.mark.parametrize("n", [16, 48, 60, 128, 180, 256])
+def test_the_last_transform_knows_how_its_weights_are_stored(
+    stored, n, library, monkeypatch
+):
+    """One kernel for each way to store them, and one for several weights: the longer
+    lengths read them within their butterflies."""
+    lead, g = (2, 4, 10, n), torch.Generator().manual_seed(n)
+    w = lambda *t: torch.randn(4, 10, n, *t, generator=g)  # noqa: E731
+    F = FFT(lead, (1, 2, 3), centered=n % 3 == 0)
+    pairs = stored.startswith("pairs")
+    real = {"real": torch.float32, "bf16": torch.bfloat16}.get(stored)
+    if real is not None:
+        W = mr.Diagonal(w().to(real), lead)
+    elif pairs:
+        W = Multiply(torch.view_as_complex(w(2)), lead, storage=torch.bfloat16)
+    else:
+        W = mr.Diagonal(torch.view_as_complex(w(2)), lead)
+    middle = {"conj": [W.H], "pairs conj": [W.H]}.get(stored, [W])
+    if stored == "two":
+        middle = [W, mr.Diagonal(w(), lead)]
+    factors = [F, *middle, F.H]
+    assert _checked(n, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("way", ["A", "A.H"])
 @pytest.mark.parametrize("spatial", [(5,), (3, 4), (2, 3, 5)])
 def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):

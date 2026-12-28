@@ -479,16 +479,6 @@ struct Across {
 
 #ifndef MRLANG_LINES_LIBRARY
 	/* In the innermost pass, between a transform and its adjoint. */
-	MRLANG_DEVICE cplx mid(size_t g, cplx v) const
-	{
-		unsigned b, c;
-		const unsigned a = place(g, b, c);
-
-		cplx to = czero();
-
-		apply<1, true>(&v, a, b, c, [&](unsigned, cplx x) { to = x; });
-		return to;
-	}
 	template <unsigned R>
 	MRLANG_DEVICE void mixed(size_t g, cplx* v) const
 	{
@@ -512,22 +502,47 @@ struct Across {
 
 #ifndef MRLANG_LINES_LIBRARY
 
+/* The frequency f of line b of plane a. */
+struct Frequency {
+
+	unsigned a, b, f;
+
+	MRLANG_DEVICE Frequency operator+(unsigned k) const { return { a, b, f + k }; }
+};
+
 /* `Across` for one image and no matrix, the most frequent innermost pass.  A kernel has the
  * registers of its hungriest way through, so the matrices would cost these passes half of
- * the threads that run at once. */
+ * the threads that run at once.
+ *
+ * The lists are one after the other, so the first is full before the next begins (`packed`). */
 struct Weighing {
 
+	static constexpr bool ROUND = false;
+
 	List before, middle, behind;
-	Divisor d1, d2;
+	Divisor d1;
 	cplx scale;
 	unsigned item;
 
-	MRLANG_DEVICE cplx mid(size_t g, cplx v) const
+	MRLANG_DEVICE size_t of_row(size_t row) const { return of_line(d1, row); }
+	MRLANG_DEVICE Frequency start(size_t line) const { return { (unsigned)(line >> 32), (unsigned)line, 0 }; }
+	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const
 	{
-		unsigned b, c;
-		const unsigned a = (unsigned)d1(d2(g, c), b);
+		v = before(v, item, k.a, k.b, k.f);
 
-		return cmul(behind(middle(before(v, item, a, b, c), item, a, b, c), item, a, b, c), scale);
+		if (MRLANG_LISTED == before.n)
+			v = behind(middle(v, item, k.a, k.b, k.f), item, k.a, k.b, k.f);
+
+		return cmul(v, scale);
+	}
+
+	/* Plane and line of a row, in one number. */
+	static MRLANG_DEVICE size_t of_line(const Divisor& d1, size_t row)
+	{
+		unsigned b;
+		const size_t a = d1(row, b);
+
+		return (a << 32) | b;
 	}
 
 	void beside(const Weighing& b)
@@ -537,6 +552,67 @@ struct Weighing {
 		behind.beside(b.behind);
 	}
 	MRLANG_DEVICE void go(const Weighing&, size_t i) { item = (unsigned)i; }
+};
+
+/* The same with one table of weights whose kind the kernel knows, a rule and no list of
+ * products: whatever the encoding, its last transform has a table of one of the ways to store
+ * numbers.  A weight whose kind is asked for has the code of every kind.  Within the
+ * butterflies that was repeated for sixteen frequencies and for all the lists, 500 KiB for
+ * one kernel, many times what a card holds of its instructions: 4.1 ms of the 7.5 of all
+ * launches for 8 coils of 128^3 (RTX 4060).  With the kind known the weights are read there, sixteen at once,
+ * and otherwise in a loop of their own (`ROUND`). */
+struct Entry {
+
+	size_t first;	/* of the line */
+	unsigned f;
+
+	MRLANG_DEVICE Entry operator+(unsigned k) const { return { first, f + k }; }
+};
+
+template <unsigned KIND>
+struct Weighed {
+
+	static constexpr bool ROUND = true;
+
+	const char* w;
+	ptrdiff_t step;		/* bytes to those of the next image */
+	unsigned s0, s1, s2;
+	Divisor d1;
+	cplx scale;
+
+	MRLANG_DEVICE size_t of_row(size_t row) const
+	{
+		unsigned b;
+		const size_t a = d1(row, b);
+
+		return a * s0 + (size_t)b * s1;
+	}
+	MRLANG_DEVICE Entry start(size_t line) const { return { line, 0 }; }
+	MRLANG_DEVICE cplx mid(Entry k, cplx v) const { return cmul(weighed(v, w, k.first + (size_t)k.f * s2, KIND), scale); }
+
+	void beside(const Weighed& b) { step = b.w - w; }
+	MRLANG_DEVICE void go(const Weighed&, size_t i) { w += (ptrdiff_t)i * step; }
+};
+
+/* `Across` between a transform and its adjoint. */
+struct Crossing {
+
+	static constexpr bool ROUND = false;
+
+	Across op;
+
+	MRLANG_DEVICE size_t of_row(size_t row) const { return Weighing::of_line(op.d1, row); }
+	MRLANG_DEVICE Frequency start(size_t line) const { return { (unsigned)(line >> 32), (unsigned)line, 0 }; }
+	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const
+	{
+		cplx to = czero();
+
+		op.apply<1, true>(&v, k.a, k.b, k.f, [&](unsigned, cplx x) { to = x; });
+		return to;
+	}
+
+	void beside(const Crossing&) {}
+	MRLANG_DEVICE void go(const Crossing& b, size_t i) { op.go(b.op, i); }
 };
 
 #endif
@@ -628,7 +704,7 @@ struct Many {
  * coefficients went to slow memory and back at every place (ptxas -v, sm_86: 2.4 KiB
  * written and 3.7 KiB read a thread; with 96 next to nothing). */
 #ifdef __maxnreg__
-#define MRLANG_ANY_REGISTERS(OP, L) __maxnreg__((std::is_same<L, Heavy>::value ? 128 : std::is_same<OP, Across>::value ? 96 : std::is_same<OP, Weighing>::value ? 80 : 64))
+#define MRLANG_ANY_REGISTERS(OP, L) __maxnreg__((std::is_same<L, Heavy>::value ? 128 : (std::is_same<OP, Across>::value || std::is_same<OP, Crossing>::value) ? 96 : std::is_same<OP, Weighing>::value ? 80 : 64))
 #else
 #define MRLANG_ANY_REGISTERS(OP, L)
 #endif
@@ -663,12 +739,64 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_row_kernel(size_t rows, size_t p
 	}
 }
 
+/* `inner_block` of lines.cuh for lines in their natural order.  What the weights of a line
+ * have in common is found once and kept behind the tile, or in the column that pads it. */
+template <class Op, class L>
+MRLANG_DEVICE void any_inner_block(cplx* B, size_t rows, size_t nx, L l, unsigned centred, const cplx* table, const Op& op,
+		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
+{
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const Roots turns{ smem };
+	const Row Q = row_along(l.P, T);
+	const unsigned P = l.P;
+	const unsigned filled = (nx < P) ? (unsigned)nx : P;
+	const size_t first = bx * T;
+	const unsigned live = (rows - first < T) ? (unsigned)(rows - first) : T;	/* lines */
+	const bool padded = Q.pitch > T;
+	size_t* const lines = reinterpret_cast<size_t*>(tile + (padded ? 0 : (size_t)(P - 1) * Q) + T);
+	const unsigned apart = padded ? Q.pitch : 1;
+
+	for (unsigned c = tid; c < live; c += nthreads)
+		lines[c * apart] = op.of_row(first + c);
+
+	ahead(T, filled, tid, nthreads,
+		[&](unsigned c, unsigned j) { return (c < live) ? B[(first + c) * nx + j] : czero(); },
+		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
+
+	MRLANG_SYNC();
+
+	const auto start = [&](unsigned c) { return op.start(lines[c * apart]); };
+
+	if constexpr (Op::ROUND) {
+
+		there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
+
+	} else {
+
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
+
+		for (Walk w(P, tid, nthreads); w.row < live; w.next()) {
+
+			const unsigned f = visited(w.col, P);
+			cplx* const at = tile + (size_t)spot_of(l, f, centred) * Q + w.row;
+
+			*at = op.mid(start(w.row) + f, *at);
+		}
+
+		MRLANG_SYNC();
+		inverse(tile, Q, T, l, turns, filled, tid, nthreads);
+	}
+
+	for (Walk w(filled, tid, nthreads); w.row < live; w.next())
+		B[(first + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
+}
+
 template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_inner_kernel(cplx* B, ptrdiff_t next, size_t rows, size_t nx, L l, Outer outer, const cplx* table, Many<Op> ops, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 
-	inner_block(B + (ptrdiff_t)blockIdx.y * next, rows, nx, l, outer, table, ops.item(blockIdx.y), T, reinterpret_cast<cplx*>(smem),
+	any_inner_block(B + (ptrdiff_t)blockIdx.y * next, rows, nx, l, outer.centred, table, ops.item(blockIdx.y), T, reinterpret_cast<cplx*>(smem),
 			blockIdx.x, threadIdx.x, blockDim.x);
 }
 
