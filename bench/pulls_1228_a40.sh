@@ -46,7 +46,7 @@ case $1 in
   with "$new" "$b/primal_dual.py" cuda 192 --against "$here/main.pt"
   unset MRLANG_MEMORY_BUDGET
   with "$new" -m pytest -q -rfs --tb=short -p no:cacheprovider "$new/src/tests/test_blocks.py" \
-    -k "runs_as_the_solvers or learns_a_few or fixed_point_is_found or priors_with_memory"
+    -k "runs_as_the_solvers or learns_a_few or fixed_point_is_found or priors_with_memory or estimates_its_step"
   ;;
 fixed) with "$new" "$new/src/tests/random_on_card.py" ;; # the 76 fixed cases
 fresh) with "$new" "$new/src/tests/random_on_card.py" "$4" 990000 --minutes 15 ;;
