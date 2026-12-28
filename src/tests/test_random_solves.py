@@ -27,7 +27,7 @@ import torch
 sys.path.insert(0, os.path.dirname(__file__))
 from test_random_encodings import Written, draw, in_single, made, said  # noqa: E402
 
-EXACT, FINE = 4e-3, 2e-2  # splits are kept in half precision
+EXACT = 4e-3  # splits are kept in half precision
 
 
 # --- the priors -----------------------------------------------------------------------
@@ -279,8 +279,23 @@ def shifted(prior):
 
 
 def gap(seed, draw=draw):
-    """How far the image is off, and what is allowed."""
+    """How far the image is off, and what is allowed.
+
+    Where the operator is not exact, off the grid or with half precision, the
+    written-out steps take that very operator: a badly posed problem enlarges what it is
+    off by, ten times for 16 samples of 40 voxels, and this measures the solver.  How
+    far the operator may be off is the matter of ``test_random_encodings.py``."""
     at, a, N, b, priors, how = case(seed, draw)
+    # Some take their arrays in double precision, whose kernels are not shipped.
+    double = seed % 4 == 0 and os.environ.get("MRLANG_JIT") == "1"
+    with around(at, b):
+        A = made(at, a if double else in_single(a))
+    if at["kind"] == "traj" or at["half"]:
+
+        def N(v):
+            with around(at, b):
+                return A.N(v.to(torch.complex64)).to(v.dtype)
+
     own, iters, most = copy.deepcopy(priors), how["iters"], how["most"]
     fast = how["solver"] == "fista"
     step, rho = 0.9 / (1.1 * most), 0.5 * most
@@ -301,9 +316,6 @@ def gap(seed, draw=draw):
         rho = rhos if how["falling"] else rho
     exact = {"cg_iters": 60, "cg_tol": 1e-7, "alpha": how["alpha"]}
     with around(at, b):
-        # Some take their arrays in double precision, whose kernels are not shipped.
-        double = seed % 4 == 0 and os.environ.get("MRLANG_JIT") == "1"
-        A = made(at, a if double else in_single(a))
         given = b.to(torch.complex64).requires_grad_(network)
         if network:
             if fast:
@@ -332,10 +344,7 @@ def gap(seed, draw=draw):
         (true,) = torch.autograd.grad((want * c.conj()).real.sum(), y)
         size = max(float(true.norm()), 0.1 * float(c.norm()) / most, 1e-6)
         off["gradient"] = 0.1 * float((pull - true).norm()) / size
-    close = EXACT
-    if at["kind"] == "traj" or at["half"]:
-        close = FINE if at.get("fine") else 10 * FINE
-    return off, close
+    return off, EXACT
 
 
 # --- long solves with a gradient ------------------------------------------------------
