@@ -591,11 +591,6 @@ def inr_library(kind: str) -> ctypes.CDLL | None:
     return lib
 
 
-def shots_library(kind: str) -> ctypes.CDLL | None:
-    """The lines that a shot reads of an image, on a card (runtime/shots.h)."""
-    return _module("shots", kind, [ctypes.c_void_p])
-
-
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
     lib = _module("sampled", kind, [ctypes.c_void_p])
@@ -631,6 +626,35 @@ def dictionary_library(kind: str) -> ctypes.CDLL | None:
     if lib is not None and kind == "cpu":
         made = lib.mrlang_cpu_dictionary_atoms
         made.argtypes, made.restype = [ctypes.c_void_p, ctypes.c_int32], ctypes.c_int64
+    return lib
+
+
+def similar_library(kind: str) -> ctypes.CDLL | None:
+    """Low rank among similar patches (runtime/similar.h)."""
+    here = [] if kind == "cuda" else [ctypes.c_int32]
+    lib = _module("similar", kind, [ctypes.c_void_p] * (2 + (kind == "cuda")) + here)
+    if lib is not None:
+        room = getattr(lib, f"mrlang_{kind}_similar_room")
+        room.argtypes, room.restype = [ctypes.c_void_p, *here], ctypes.c_int64
+        if kind == "cpu":
+            why = lib.mrlang_cpu_similar_refused
+            why.argtypes, why.restype = [ctypes.c_void_p], ctypes.c_char_p
+    return lib
+
+
+def perk_library(kind: str) -> ctypes.CDLL | None:
+    """Parameters by regression with kernels (runtime/perk.h)."""
+    here = [ctypes.c_int32] if kind == "cpu" else []
+    return _module("perk", kind, [ctypes.c_void_p, *here])
+
+
+def moments_library(kind: str) -> ctypes.CDLL | None:
+    """Draws of noise and covariances (runtime/moments.h)."""
+    takes = [ctypes.c_void_p, ctypes.c_int32, *[ctypes.c_int32] * (kind == "cpu")]
+    lib = _module("moments", kind, takes, "draws")
+    if lib is not None:
+        sums, draws = (getattr(lib, f"mrlang_{kind}_{n}") for n in ("moments", "draws"))
+        sums.argtypes, sums.restype = draws.argtypes, draws.restype
     return lib
 
 
@@ -840,7 +864,7 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     from ._linop import form
 
     _, op = _unscaled(op)  # a step of its own
-    text = form(op, device=device)[0]
+    text = form(op, device=device, defer_phases=True)[0]
     kernel(text, op._even(), device.type)  # opens the libraries
     name = symbol(text, op._even())
     plain = any(hasattr(lib, name) for lib in _CATALOGS[device.type, False])
@@ -858,7 +882,7 @@ def line_kernel(op, device) -> bool:
     if lib is None:
         return False
     _, op = _unscaled(op)  # a step of its own
-    return hasattr(lib, symbol(form(op, device=device)[0], True))
+    return hasattr(lib, symbol(form(op, device=device, defer_phases=True)[0], True))
 
 
 def spokes(text: str):
@@ -1080,6 +1104,25 @@ def _callback_kernel(text: str, otherwise, inside):
     run.inside, run.in_place = True, None
     run.form = symbol(text, True), "callbacks"
     return run
+
+
+def odd_kernel(op, device):
+    """The kernel inside cuFFT for a normal operator with centred transforms of odd
+    lengths, and its arguments, or None.  Between a transform and its adjoint centring
+    is the function read half a period on, at any length (callbacks.cuh, `rolled`).
+    The plain kernel has phases before and after either transform, read for every
+    coil.  A40, 8 coils, ms and MiB: 135^3 7.7 and 40 to 5.1 and 20, 225^3 36.8 and 176
+    to 24.6 and 88, 135^3 with 4 coefficients 33.9 and 304 to 23.4 and 152."""
+    from . import _choices
+    from ._linop import form
+
+    # MRLANG_LINES_MOST (runtime/cuda/lines/fits.h) coefficients at once.
+    if op._even() or _choices.mixed(op) > 16:
+        return None
+    text, weights = form(op, True, device=device)
+    # Nothing stands in for it: the plain kernel's arguments are others.
+    run = _callback_kernel(text, None, lambda: _choices.inside(op))
+    return None if run is None else (run, weights)
 
 
 def _passes_libraries() -> list:
@@ -1483,7 +1526,8 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     run.keeps = plain  # what `lines` points at
     # The others do not know the question, and would run.
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
-    run.in_place = in_place if "mri.ramp" in text and knows else None
+    answers = "mri.ramp" in text or "mri.fold" in text  # turns.cuh, fold.cu
+    run.in_place = in_place if answers and knows else None
     return run
 
 
@@ -1504,7 +1548,7 @@ def gridded_kernel(op):
     from ._linop import form
 
     lib = lines()
-    text = form(op, device="cuda")[0]
+    text = form(op, device="cuda", defer_phases=True)[0]
     if lib is None or not hasattr(lib, symbol(text, True)):
         return None
     run = _line_kernel(text, None, [lib])

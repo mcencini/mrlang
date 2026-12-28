@@ -3,9 +3,9 @@
     python tools/build_wheel.py --target macos-arm64 LIBDIR [LIBDIR ...]
 
 LIBDIR are the output directories of tools/build_kernels.py and
-tools/build_nufft.py for that target; nothing is taken from the libraries
-committed in src/mrlang/_kernels unless that directory is named.  The wheel
-lands in dist/.  Needs ``pip install build wheel``.
+tools/build_nufft.py for that target; nothing is taken from src/mrlang/_kernels
+unless that directory is named.  The wheel lands in dist/.
+Needs ``pip install build wheel``.
 
 Where LIBDIR hold libraries for NVIDIA cards (``*_cuda.so``), they go into a
 second wheel, mrlang-cuda (src/cuda/), which ``mrlang[cuda]`` installs, and the
@@ -95,20 +95,16 @@ def run(cmd):
 
 
 def modules() -> tuple[str, ...]:
-    """MODULES of tools/build_modules.py that a processor has, read without importing
-    it: that needs PyTorch, and putting a wheel together does not."""
+    """MODULES of tools/build_modules.py, read without importing it: that needs PyTorch,
+    and putting a wheel together does not."""
     source = (ROOT / "tools" / "build_modules.py").read_text()
-    found = {}
     for node in ast.parse(source).body:
-        name = isinstance(node, ast.Assign) and node.targets[0].id
-        if name in ("MODULES", "CARD_ONLY"):
+        if isinstance(node, ast.Assign) and node.targets[0].id == "MODULES":
             # An expression of this repository's own, names and all literals
             # (it may unpack tuples, which literal_eval does not read).
-            code = compile(ast.Expression(node.value), name, "eval")
-            found[name] = eval(code, {"__builtins__": {}})
-    if len(found) < 2:
-        sys.exit("tools/build_modules.py defines no MODULES or no CARD_ONLY")
-    return tuple(m for m in found["MODULES"] if m not in found["CARD_ONLY"])
+            code = compile(ast.Expression(node.value), "MODULES", "eval")
+            return tuple(eval(code, {"__builtins__": {}}))
+    sys.exit("tools/build_modules.py defines no MODULES")
 
 
 def main() -> None:

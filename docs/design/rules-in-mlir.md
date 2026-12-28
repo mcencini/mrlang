@@ -142,7 +142,6 @@ gap marked "?" has never been measured.
 | `epg_adjoint*`, `pools.cu` | `mri.epg` both ways: with `back` it writes its own gradient from a tape of its steps | on an A40 not timed yet; on a processor 0.8 to 1.0 of the handmade time | see model-kernels.md |
 | `solvers.*`, `sweep.h` | reductions inside the last store (`Ends`) | 3 % of CG on Cartesian lines on the A40 | loops as `mri` operations; whole-program work |
 | `wavelet.*` | on a processor the lines are the compiler's (`LowerWavelet.cpp`), for `mr.Wavelet` with their loops, for the priors called by `runtime/cpu/wavelet.cpp`, which says in which order; on a card whole levels by `emitLevels`, single `mri.dwt` steps otherwise | processor: none, the handmade lines are gone (below). Card: none, one template for `mr.Wavelet` and the priors, [below](#wavelets-on-a-card) | |
-| `shots.*` (the lines of a shot), on a card only | `Lined` on a processor (`lined.cuh`); on a card `Columns`, `Folded` for the normal at rest | the turns are all the compiler's since 2026-12-26 (`rigid.*` is gone), and so is everything on a processor (`shots.cpp` is gone); a card's encoding and adjoint are next | [below](#motion-by-shots) |
 | `low_rank.*`, `networks.*`, `igrog.*` | none | | fuse their first and last pass with neighbours before thinking of replacing them |
 
 ### What still runs by hand
@@ -313,10 +312,9 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    with `Ramp` and `FFT`, needs no rule of its own: with the rotation's kernel the terms
    run one after another and add into one answer, in the time and the memory of the
    handmade kernel. One form in the catalog serves every pose, there and back,
-   because the adjoint of a ramp is a ramp. On a processor, and on a
-   card for random lines with full maps, `ShotSense` now runs the compiler's normal operator of a shot at rest
-   (`_ShotLines._by_compiler`; `MRLANG_SHOTS_BY_HAND=1` for the other), also in the
-   gradient by the poses, and falls back where no such kernel is installed.
+   because the adjoint of a ramp is a ramp. `ShotSense` runs the compiler's normal operator
+   of a shot at rest (`_ShotLines._by_compiler`), also in the gradient by the poses, and goes
+   by the acquired lines where they are few, or where no such kernel is installed.
 3. **Irregular lines.** Done on a processor. By hand a shot's few rows are read by a small
    matrix along y, a tile at a time, and no coil image exists. The compiler needs less
    for that: where the pattern is alike along the readout, the transform there cancels
@@ -377,8 +375,11 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    `ShotSense` takes the generated normal of a shot at rest on a card for all lines with maps in
    full: with random lines 53.0 ms and 157 MiB for 74.8 and 262 by hand, turned about one axis,
    12 coils; with regular ones 25.9 and 157 for 30.7 and 131, 32 coils 40.4 for 51.3. The 26 MiB
-   more are a second volume: a normal of many coils reads the image again for each batch of
-   them, so cannot write over it. With the generated rotations as well, which leave out shears
+   more were a second volume: a normal of many coils read the image again for each batch of
+   them, so could not write over it. Since 2026-12-28 the kernel for regular lines takes all
+   coils through some of the short lines instead, which nobody else reads, and writes the answer
+   where the image was (`shared_in_place` in `fold.cuh`): by count one volume less for the
+   shots, 105 MiB. On a card it is not timed yet. With the generated rotations as well, which leave out shears
    that move nothing too and have 128 registers a thread for lengths such as 432 and 496, not 96:
    21.6 ms with 12 coils and 35.9 with 32, 157 MiB; the first call with new poses 7 ms more. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a

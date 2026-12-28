@@ -49,7 +49,6 @@ from ._linop import (
     Mix,
     Multiply,
     Pad,
-    Spread,
     _Adjoint,
     _Compose,
     as_given,
@@ -642,9 +641,8 @@ def _unsliced(f: LinearOperator, take) -> LinearOperator:
         return _unsliced(f.op, take).H
     spread = fleeting(f)
     if spread is not None:
-        w = _here(take, spread.compact)
-        same = w is spread.compact
-        return f if same else _clone(f, _spread=Spread(w, spread.shape))
+        there = spread.of(_here(take, spread.compact))
+        return f if there is spread else _clone(f, _spread=there)
     if isinstance(f, Multiply):
         w = _here(take, f.weights)
         return f if w is f.weights else _clone(f, weights=w)
@@ -695,7 +693,7 @@ def _restrict(f: LinearOperator, present: bool):
                 if covers:
                     spread = spread.part(n, take)
                 else:
-                    spread = Spread(take.whole(spread.compact), spread.shape)
+                    spread = spread.of(take.whole(spread.compact))
                 return _clone(
                     f,
                     _spread=spread,
@@ -1135,16 +1133,15 @@ def _in_one(split: Split, device: torch.device) -> bool:
         return False
     if _runtime.lines() is None and _runtime.callback_lines() is None:
         return False
-    if ("one", device) not in split.cache:
+    key = "one", device, _SETTINGS.get().budget  # which ways fit depends on it
+    if key not in split.cache:
         from ._apply import _step
 
         op = _product(split.core)
-        split.cache["one", device] = False  # what is asked while a trial runs
+        split.cache[key] = False  # what is asked while a trial runs
         fn = getattr(_step(op, device, torch.complex64), "fn", None)
-        split.cache["one", device] = any(
-            getattr(fn, name, False) for name in ("inside", "fused")
-        )
-    return split.cache["one", device]
+        split.cache[key] = any(getattr(fn, name, False) for name in ("inside", "fused"))
+    return split.cache[key]
 
 
 def _mib(n: int) -> str:

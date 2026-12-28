@@ -17,8 +17,7 @@ there are and their weights.  The tables of the folds that lead to short transfo
 Samples off the grid are given as ``Samples``: what the convolution that ``A^H A`` is
 multiplies the frequencies by (``mri.transfer``) is made from their places and weights.
 
-Not covered: the matrix a sum over segments leaves in ``mri.nufft`` (its operand does
-not say which) and what a kernel does with any of it.
+Not covered: what a kernel does with any of it.
 """
 
 from __future__ import annotations
@@ -342,6 +341,44 @@ def ramp(numbers: np.ndarray, axis: int) -> Operator:
     return Operator(lambda x: turned(x, 1), lambda y: turned(y, -1))
 
 
+def dual_ramp(numbers: np.ndarray, by: np.ndarray, axis: int) -> Operator:
+    """Of pairs, a ramp on both and the first one's change, for numbers that change."""
+
+    def there(x):
+        a, b = np.moveaxis(x, -4, 0)
+        out = [ramp(numbers, axis - 1).there(v) for v in (a, b)]
+        n, at = a.shape[axis - 1], np.indices(a.shape)[-3:]
+        hi, lo = (i for i in range(3) if i != axis - 1)
+        moved = by[2]
+        for i, k in enumerate((lo, hi)):
+            moved = moved + by[i] * (at[k] - a.shape[k - 3] // 2)
+        out[1] = out[1] - 2j * np.pi * np.fft.fftfreq(n)[at[axis - 1]] * moved * out[0]
+        return np.stack(out, -4)
+
+    def back(y):
+        raise NotImplementedError("the adjoint of a ramp on pairs")
+
+    return Operator(there, back)
+
+
+def lines(at: np.ndarray, weights: np.ndarray, into: tuple[int, ...]) -> Operator:
+    """Rows of the last axis, read at places of the two before it."""
+
+    def there(x):
+        rows = x.reshape(*x.shape[:-3], -1, x.shape[-1])
+        return rows[..., at, :] * (weights * (at >= 0))[:, None]
+
+    def back(y):
+        nz, ny = into
+        out = np.zeros((*y.shape[:-2], nz * ny, y.shape[-1]), complex)
+        for i, place in enumerate(at):
+            if place >= 0:
+                out[..., place, :] += np.conj(weights[i]) * y[..., i, :]
+        return out.reshape(*y.shape[:-2], nz, ny, y.shape[-1])
+
+    return Operator(there, back)
+
+
 def neighbours(scale: np.ndarray | None) -> Operator:
     """A real image from its neighbours as one complex number."""
     s = 1.0 if scale is None else scale
@@ -359,8 +396,11 @@ def neighbours(scale: np.ndarray | None) -> Operator:
 def pad(sizes: list[int], corner: bool, wraps: bool) -> Operator:
     small, large = np.split(np.asarray(sizes), 2)
     places = []
-    for n, big in zip(small, large, strict=True):
-        shift = 0 if corner else -(n // 2) if wraps else big // 2 - n // 2
+    for axis, (n, big) in enumerate(zip(small, large, strict=True)):
+        if wraps:  # the image's axes alone
+            shift = -(n // 2) if axis >= len(small) - 3 else 0
+        else:
+            shift = 0 if corner else big // 2 - n // 2
         places.append((np.arange(n) + shift) % big)
     at = np.ix_(*places)
 
@@ -745,10 +785,21 @@ class Meaning:
     ``unknown``: for the ``id`` of an ``mri.opaque`` the axis it works along, the
     size of that axis and the one it makes of it.  Those in ``by_unit``, which are
     inside of ``mri.units`` alone, are another matrix in every unit.  ``seed``
-    settles all of them, so that a product and what became of it have the same."""
+    settles all of them, so that a product and what became of it have the same.
+    ``rows``: for the places of ``mri.lines`` the two sizes they count, which its
+    operands do not say."""
 
-    def __init__(self, f: Function, values: list, unknown: dict, seed: int, by_unit=()):
+    def __init__(
+        self,
+        f: Function,
+        values: list,
+        unknown: dict,
+        seed: int,
+        by_unit=(),
+        rows: dict | None = None,
+    ):
         self.f, self.unknown, self.seed = f, unknown, seed
+        self.rows = rows or {}
         self.by_unit, self.unit = set(by_unit), None
         self.at = dict(zip((name for name, _ in f.arguments), values, strict=True))
         self.made = {}
@@ -788,15 +839,17 @@ class Meaning:
         """An operator that is another one in every unit."""
         return Operator(lambda x: make().there(x), lambda y: make().back(y))
 
-    def _mri_nufft(self, step, samples, *sizes):
+    def _mri_nufft(self, step, samples, *rest):
         a, lead = step.attrs, len(ends(step.types[0])[0]) - len(samples.image)
         assert a["axes"] == [lead + i for i in range(len(samples.image))]
         assert a.get("parity", []) == [lead + i for i in samples.parity]
         assert a.get("periodic", []) == [lead + i for i in samples.periodic]
         assert a.get("centered", False) == samples.centered
-        if a.get("basis", False) != (samples.basis is not None):
-            raise NotImplementedError("the weights of a sum as a basis")
-        return samples.operator()
+        assert a.get("basis", False) == (samples.basis is not None)
+        along = rest[a["operandSegmentSizes"][1] :]
+        if not along:
+            return samples.operator()
+        return self._side_by_side([samples.operator()], along, adds=True)
 
     def _mri_transfer(self, step, samples):
         assert step.attrs.get("basis", False) == (samples.basis is not None)
@@ -884,6 +937,38 @@ class Meaning:
     def _mri_ramp(self, step, numbers):
         return ramp(numbers, step.attrs["axis"])
 
+    def _mri_dual_ramp(self, step, numbers, by):
+        assert not step.attrs.get("gathers")
+        return dual_ramp(numbers, by, step.attrs["axis"])
+
+    def _mri_lines(self, step, at, weights):
+        return lines(at, weights, self.rows[step.operands[0]])
+
+    def _mri_grid(self, step, w, rows=None):
+        matrix = self.rows[step.operands[0]].matrix
+        size = self.rows[step.operands[0]].size
+
+        def by(m):
+            if rows is None:
+                return w
+            return w * rows.repeat(m // rows.shape[1], 1)
+
+        def there(x):
+            y = x.reshape(*x.shape[:-3], -1) @ matrix.T * by(len(matrix))
+            return y if rows is None else y.sum(1)
+
+        def back(y):
+            y = y if rows is None else y[:, None]
+            x = (y * by(len(matrix)).conj()) @ matrix.conj()
+            return x.reshape(*x.shape[:-1], *size)
+
+        return Operator(there, back)
+
+    def _mri_expand(self, step, core, *by):
+        for i, matrix in enumerate(by):
+            core = _along(matrix, core, core.ndim - len(by) + i)
+        return core
+
     def _mri_joint(self, step, jac, images, maps):
         return joint(jac, images, maps)
 
@@ -964,12 +1049,13 @@ class Meaning:
 
     def _mri_gram(self, step, mask, basis):
         m = mask if step.attrs.get("once") else np.abs(mask) ** 2
-        frames, n = basis.shape
+        frames, n, *own = basis.shape  # and a matrix for each of the last axes
         rank = len(sizes(step.types[0]))  # the matrix, then what follows the frames
+        basis = basis.reshape(frames, n, *(1,) * (rank - 1 - len(own)), *own)
         m = m.reshape((1,) * (rank - m.ndim) + m.shape)
         m = np.broadcast_to(m, (frames, *m.shape[1:]))
         out = [
-            np.tensordot(basis[:, i].conj() * basis[:, j], m, (0, 0))
+            (basis[:, i].conj() * basis[:, j] * m).sum(0)
             for j in range(n)
             for i in range(j + 1)
         ]
@@ -1013,14 +1099,22 @@ class Meaning:
     def _mri_fold(self, step, to, onto, phases):
         return fold(to, onto, phases, step.attrs["axis"])
 
-    def _side_by_side(self, step, terms):
-        """Along an axis in front; ``repeat`` and ``sum`` leave it out."""
-        repeat, adds = (step.attrs.get(a, False) for a in ("repeat", "sum"))
+    def _side_by_side(self, terms, along=(), repeat=False, adds=False):
+        """Along an axis in front; ``repeat`` and ``adds`` leave it out.  ``along``:
+        what is applied to the output of each before it is added."""
 
         def there(x):
-            many = len(terms) if len(terms) > 1 or repeat else len(x)
-            of = terms if len(terms) == many else terms * many
-            y = [t.there(x if repeat else x[i]) for i, t in enumerate(of)]
+            known = {len(of) for of in (terms, along) if len(of) > 1}
+            assert len(known) < 2 and (adds or not along)
+            many = known.pop() if known else 1 if repeat else len(x)
+            y = [
+                terms[i % len(terms)].there(x if repeat else x[i]) for i in range(many)
+            ]
+            y = (
+                [along[i % len(along)].there(z) for i, z in enumerate(y)]
+                if along
+                else y
+            )
             return sum(y) if adds else np.stack(y)
 
         def back(y):
@@ -1029,9 +1123,13 @@ class Meaning:
         return Operator(there, back)
 
     def _mri_batch(self, step, *terms):
-        return self._side_by_side(step, list(terms))
+        repeat, adds = (step.attrs.get(a, False) for a in ("repeat", "sum"))
+        return self._side_by_side(terms, (), repeat, adds)
 
-    _mri_each = _mri_batch
+    def _mri_each(self, step, *given):
+        repeat, adds = (step.attrs.get(a, False) for a in ("repeat", "sum"))
+        count = step.attrs["operandSegmentSizes"][0]
+        return self._side_by_side(given[:count], given[count:], repeat, adds)
 
     def _mri_items(self, step, *factors):
         return _separate(compose(list(factors)), step.attrs["axis"])

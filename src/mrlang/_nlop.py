@@ -16,6 +16,7 @@ and what PyTorch's gradients mean.
 from __future__ import annotations
 
 import contextlib
+import copy
 from collections.abc import Callable, Sequence
 
 import torch
@@ -61,6 +62,18 @@ class NonlinearOperator:
         """``_relinearize`` for a solver's steps, where an operator may round
         its derivative to save memory."""
         return self._relinearize(x, J)
+
+    #: The axes of the unknowns in front of those of space.
+    _ahead = 1
+
+    def _read_for(self, x: torch.Tensor) -> NonlinearOperator:
+        """This model as it is now, for a fit of unknowns like ``x``."""
+        return self
+
+    def _voxels(self, axis: int, at: int, count: int) -> NonlinearOperator | None:
+        """This model for ``count`` places from ``at`` on along ``axis`` of the image;
+        None where it does not say that it works voxel by voxel."""
+        return None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         self._check(x)
@@ -191,6 +204,20 @@ class _Evaluate(Once):
     def backward(ctx, grad):
         g = ctx.J.H(grad)
         return g.real if ctx.real and g.is_complex() else g, None
+
+
+def narrowed(
+    model: NonlinearOperator, axis: int, count: int, maps: dict | None = None
+) -> NonlinearOperator:
+    """A copy of ``model`` for ``count`` places along ``axis`` of the image, with the
+    attributes ``maps`` in place of its own."""
+    few = copy.copy(model)
+    for name in ("ishape", "oshape"):
+        shape = list(getattr(model, name))
+        shape[1 + axis] = count
+        setattr(few, name, tuple(shape))
+    vars(few).update(maps or {})
+    return few
 
 
 class _Linear(NonlinearOperator):
