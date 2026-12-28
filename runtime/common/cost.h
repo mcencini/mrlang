@@ -213,6 +213,14 @@ inline bool model_apart(int64_t points, int64_t budget) {
   return 2 * COMPLEX * points <= budget / 8;
 }
 
+/// Whether images with a pattern each and the same maps, `points` of all coils of one, go
+/// through the kernel of one image after the other, and not through one for all of them,
+/// which a card does with its library's transform and arrays for all coils' images.  A40,
+/// a fit of 8 echoes, 8 coils, 192^3: 9.9 s together, 3.3 s apart.  Four threads, 16 places
+/// of 32^2, 64^2, 96^2 and 128^2, 8 coils, s for a fit, together and apart: 0.28, 0.37;
+/// 1.09, 1.04; 3.8, 4.1; 20.3, 11.8.
+inline bool series_apart(bool card, int64_t points) { return card || points >= 1 << 21; }
+
 /// Whether several sets of maps run apart from what lies between them on a card, for coil
 /// images of so many points, all coefficients of a basis together.
 ///
@@ -358,13 +366,13 @@ inline int64_t places_at_once(bool card, int64_t places, const Shape &plane, int
 }
 
 /// The same for fits of a signal model on a card (_fits.py), where a turn is many small
-/// steps beside the products: FULL points of one image, half of the places at most.  A40,
-/// 8 echoes and coils, seconds and MiB of a fit with 8 or 16 places, 48, and all: 192^3
-/// 12.0, 1080; 10.0, 2231; 13.2, 5940.  96 x 128^2 2.71, 382; 2.29, 882; 2.72, 1320.
+/// steps beside the products: half of FULL points of one image, half of the places at most.
+/// A40, 8 echoes and coils, 192^3, seconds and MiB of a fit with 8, 16, 24, 48 and all
+/// places: 4.99, 1080; 3.88, 1211; 3.58, 1519; 3.32, 2447; 13.2, 5940.
 inline int64_t fits_at_once(int64_t places, int64_t flat, int64_t coils, int64_t count,
                             double vectors, int64_t budget) {
   const double one = COMPLEX * double(flat) * (coils + count * (vectors + 2));
-  const int64_t full = std::max<int64_t>(1, (FULL + flat - 1) / flat);
+  const int64_t full = std::max<int64_t>(1, (FULL / 2 + flat - 1) / flat);
   return even(places, std::min({full, (places + 1) / 2, int64_t(double(budget) / one)}));
 }
 

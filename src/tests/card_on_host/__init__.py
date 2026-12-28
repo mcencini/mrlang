@@ -1,6 +1,7 @@
 """The card's hand-written kernels compiled for the CPU, to test them where
 there is no card."""
 
+import contextlib
 import ctypes
 import getpass
 import hashlib
@@ -95,8 +96,9 @@ def _compile(command: list, built: pathlib.Path) -> None:
     if not mine:
         return
     for old in kept.iterdir():
-        if time.time() - old.stat().st_mtime > 86400:
-            old.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):  # another process' part
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink()
     part = kept / f"{key}.{os.getpid()}"
     shutil.copy(built, part)
     os.replace(part, found)  # whole or not at all, for who looks meanwhile
@@ -157,13 +159,15 @@ def lines(
     define=(),
     counted=False,
     parts=False,
+    fibers=False,
     shared=True,
 ) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
     the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
     with clang, every load and store of the card's memory added up (count.cpp).
     ``parts``: the units compiled in parts, as tools/build_lines.py does.  ``shared``:
-    with what most of them call."""
+    with what most of them call.  ``fibers``: a block's threads take turns on one of the
+    processor's, some forty times faster; races between them are not found."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
     shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
@@ -193,6 +197,8 @@ def lines(
         str(HERE / "cuda_lines.h"),
     ]
     how += [f"-D{name}" for name in define]
+    if fibers:  # jumps between stacks are what the fortified longjmp stops
+        how += ["-DMRLANG_FIBERS", "-U_FORTIFY_SOURCE"]
     compiler, objects = COMPILER, []
     if not counted:
         how.append(OWN)
