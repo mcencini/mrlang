@@ -299,3 +299,23 @@ def test_large_images_of_a_series_go_one_by_one():
         for t in range(3):
             m = mask[t if op is A else 0]
             close(got[t], mr.Sense(maps, mask=m, image_shape=maps.shape[1:]).N(x[t]))
+
+
+@pytest.mark.parametrize("frames", [6, 7])
+@pytest.mark.parametrize("given", [False, True])
+def test_generalized_variation_of_a_series_a_few_at_a_time(frames, given, monkeypatch):
+    shape = (frames, 18, 20)
+    A = mr.Sense(cplx(4, 18, 20), mask=(rand(*shape) > 0.4).float(), image_shape=shape)
+    b, prior = A.H(A(cplx(*shape))), priors.TotalGeneralizedVariation((-2, -1), 0.01)
+    x0 = cplx(*shape, seed=5) if given else None
+    held = None if x0 is None else x0.clone()
+
+    def solve():
+        return mr.admm(A.N, b, prior, iters=8, cg_iters=5, x0=x0)
+
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    whole = solve()
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    few = solve()
+    assert (few - whole).norm() < 1e-4 * whole.norm()
+    assert x0 is None or torch.equal(x0, held)
