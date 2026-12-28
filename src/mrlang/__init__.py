@@ -39,6 +39,7 @@ from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
+from ._dictionary import Dictionary
 from ._distributed import distribute
 from ._echoes import InversionMultiEcho, MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
@@ -120,6 +121,7 @@ __all__ = [
     "priors",
     "nets",
     "Denoiser",
+    "Dictionary",
     "Unrolled",
     "design",
     "trains",
