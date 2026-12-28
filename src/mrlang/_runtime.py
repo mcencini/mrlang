@@ -635,6 +635,12 @@ def voxel_basis_library(kind: str) -> ctypes.CDLL | None:
     return _module("voxel_basis", kind, [ctypes.c_void_p, *here])
 
 
+def perk_library(kind: str) -> ctypes.CDLL | None:
+    """Parameters by regression with kernels (runtime/perk.h)."""
+    here = [ctypes.c_int32] if kind == "cpu" else []
+    return _module("perk", kind, [ctypes.c_void_p, *here])
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])

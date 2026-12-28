@@ -11,6 +11,7 @@ networks of the place (runtime/inr.h),
 series seen by unknown coils (runtime/series.h), trains that repeat
 (runtime/repeats.h), matching with a dictionary (runtime/dictionary.h),
 a matrix a voxel (runtime/voxel_basis.h),
+regression with kernels (runtime/perk.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
 NVIDIA's compiler, one for CUDA; gradient design and the calls run on the host
@@ -65,6 +66,7 @@ MODULES = (
     "repeats",
     "dictionary",
     "voxel_basis",
+    "perk",
     "trains",
     "rules",
 )
