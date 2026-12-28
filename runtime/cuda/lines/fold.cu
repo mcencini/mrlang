@@ -36,19 +36,55 @@ static bool taken(unsigned B, unsigned M, unsigned P, bool transformed)
 	return false;
 }
 
+/* Whether the places that fall at once are taken together by a thread. */
+static bool at_once(unsigned M)
+{
+#define X(m) if (m == M) return true;
+	MRLANG_FOLDS_AT_ONCE(X)
+#undef X
+
+	return false;
+}
+
+/* Whether there is a way through all of it: the convolution is a pass between two
+ * others, in place. */
+static bool takes(const Folded& f)
+{
+	Length l;
+
+	return taken(f.second.many, f.first.many, f.P, f.transformed) &&
+		((nullptr == f.along_x) || ((f.filled >= f.nx) && length_of(f.filled, &l) && (0 != tile_of(f.filled))));
+}
+
+/* A place of the image is read and written by the same thread, or by the passes for the
+ * same short lines: the answer can lie there where these are for all coils. */
+int fold_able(const Folded& f)
+{
+	const unsigned M = f.first.many;
+	bool in_place = true;
+
+	if (!takes(f))
+		return 1;
+
+	if (1 < f.second.many)
+		in_place = (nullptr == f.along_x);
+	else if (!at_once(M) || (!f.transformed && (nullptr != f.along_x)))
+		in_place = shared_in_place(f, at_a_time_any(f), least_places());
+	else if (f.transformed)
+		in_place = shared_in_place(f, at_a_time(f, M), least_places());
+
+	return ABLE | ADDS | (in_place ? IN_PLACE : 0);
+}
+
 template <class Map>
 static int among(const Folded& f, const Map& map)
 {
 	const unsigned B = f.second.many, M = f.first.many;
 
-	if (!taken(B, M, f.P, f.transformed))
+	if (!takes(f))
 		return 1;
 
 	Length l = {};
-
-	/* The convolution is a pass between two others, in place. */
-	if ((nullptr != f.along_x) && ((f.filled < f.nx) || !length_of(f.filled, &l) || (0 == tile_of(f.filled))))
-		return 1;
 
 	if (!f.transformed && (nullptr != f.along_x))
 		return in_three_any(f, l, nullptr, map, stream());

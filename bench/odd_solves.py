@@ -7,6 +7,7 @@ far each image is from the known one and from the image without a budget.
 import argparse
 import contextlib
 import json
+import os
 import pathlib
 import statistics
 import sys
@@ -17,7 +18,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "src" / "tests")]
 
 import mrlang as mr  # noqa: E402
 import torch  # noqa: E402
-from card_memory import peak  # noqa: E402
+from card_memory import host_peak, peak  # noqa: E402
 from cases import KINDS, Case  # noqa: E402
 from round import Own  # noqa: E402
 
@@ -25,8 +26,22 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--budgets", default="none,512MiB")
 p.add_argument("--small", action="store_true")
 p.add_argument("--device", default="cuda")
+p.add_argument(
+    "--way",
+    choices=["default", "plain", "callbacks"],
+    default="default",
+    help="Choose the odd transform way for this process",
+)
+p.add_argument("--only", type=int, choices=[45, 135, 255])
+p.add_argument(
+    "--solve", choices=["cg-lines", "fista-wavelet-lines", "admm-tv-lines", "gradient"]
+)
 a = p.parse_args()
 cuda = a.device == "cuda"
+if a.way == "default":
+    os.environ.pop("MRLANG_LINES", None)
+else:
+    os.environ["MRLANG_LINES"] = "0" if a.way == "plain" else a.way
 
 
 def gradient(c, maps, x, mask):
@@ -43,8 +58,10 @@ def gradient(c, maps, x, mask):
 
 
 points = KINDS["normal-points"][0]
-for n in (45,) if a.small else (135, 255):
+for n in (a.only,) if a.only else ((45,) if a.small else (135, 255)):
     for kind in ("cg-lines", "fista-wavelet-lines", "admm-tv-lines", "gradient"):
+        if a.solve and a.solve != kind:
+            continue
         c = Case(kind, (n, n, n), 8, iters=5)
         data = points(c, a.device)
         first = None
@@ -58,9 +75,20 @@ for n in (45,) if a.small else (135, 255):
                 if cuda:
                     torch.cuda.empty_cache()
                 own = Own() if cuda else None
-                out = go()
-                most = peak(go)[0] if cuda else 0.0
-                whole = round(own.stop()) if cuda else None  # not while it is timed
+                baseline = torch.cuda.memory_allocated() / 2**20 if cuda else None
+                if cuda:
+                    torch.cuda.reset_peak_memory_stats()
+                try:
+                    out = go()
+                    if cuda:
+                        torch.cuda.synchronize()
+                        cold = torch.cuda.max_memory_allocated() / 2**20 - baseline
+                        most, driver = peak(go)
+                    else:
+                        cold, driver = None, None
+                        most = host_peak(go)
+                finally:
+                    whole = round(own.stop()) if cuda else None  # not while timed
                 times = []
                 for _ in range(5):
                     begun = time.perf_counter()
@@ -69,10 +97,22 @@ for n in (45,) if a.small else (135, 255):
                         torch.cuda.synchronize()
                     times.append(1e3 * (time.perf_counter() - begun))
             first = out if first is None else first
-            row = {"n": n, "solve": kind, "budget": budget}
+            row = {
+                "n": n,
+                "solve": kind,
+                "budget": budget,
+                "way": a.way,
+                "device": a.device,
+            }
             row |= {"ms": round(statistics.median(times), 2)}
             row |= {"best": round(min(times), 2)}
             row |= {"peak_mib": round(most, 1), "process_mib": whole}
+            if cuda:
+                row |= {
+                    "baseline_mib": round(baseline, 1),
+                    "cold_allocated_mib": round(cold, 1),
+                    "driver_peak_mib": round(driver, 1),
+                }
             row |= {"error": off and off(out)}
             row |= {"from_unbudgeted": float((out - first).norm() / first.norm())}
             row |= {"norm": float(out.norm())}
