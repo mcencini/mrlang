@@ -28,7 +28,7 @@ from ._algebra import _Block, hstack
 from ._apply import _run
 from ._between import Between
 from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator
+from ._nlop import NonlinearOperator, narrowed
 from ._nufft import NUFFT
 from ._precond import Voxelwise, WithinVoxels, _Within
 from ._runtime import lines
@@ -143,6 +143,9 @@ class LookLocker(NonlinearOperator):
         few.times, few.oshape = self.times[at], (len(at), *self.oshape[1:])
         few.interpolate = None
         return few, C
+
+    def _voxels(self, axis: int, at: int, count: int):
+        return narrowed(self, axis, count)
 
     def _curves(self, R1s: torch.Tensor, derivative: bool):
         """Per voxel, on the basis: 1, ``exp(-t R1*)`` and ``t exp(-t R1*)``."""
