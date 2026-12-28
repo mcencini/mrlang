@@ -480,5 +480,30 @@ def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     assert made.moved > 8 * 2 * made.passes * 640 // 2
 
 
+@pytest.mark.parametrize("way", ["A", "A.H"])
+@pytest.mark.parametrize("spatial", [(5,), (3, 4), (2, 3, 5)])
+def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):
+    """Whatever lies before and behind its axis: the axes behind are the image."""
+    g = torch.Generator().manual_seed(len(spatial))
+    w = torch.randn(7, 6, dtype=torch.complex64, generator=g)
+    M = mr.Mix(w, (3, 6, *spatial), axis=1)
+    factors = [M if way == "A" else M.H]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
+def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
+    """What a card would refuse for want of a kernel."""
+    monkeypatch.setattr(_composed, "_library", lambda _: _composed._entries(library[0]))
+    monkeypatch.setattr(_apply, "_runs", lambda *_: ())
+    w = torch.randn(5, 6, dtype=torch.complex64)
+    M = mr.Mix(w, (3, 6, 4, 9), axis=1)
+    x = torch.randn(3, 6, 4, 9, dtype=torch.complex64)
+    want = torch.einsum("jk,nkyx->njyx", w, x)
+    assert (M(x) - want).abs().max() < 1e-5
+    assert [type(s.op).__name__ for s in _apply._plan(M, x.device).steps] == [
+        "Composed"
+    ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
