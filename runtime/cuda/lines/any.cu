@@ -10,6 +10,9 @@ MRLANG_KINDS(strided, mrlang_lines::AnyLine<0>)
 MRLANG_KINDS(strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(row, mrlang_lines::AnyLine<2>)
 MRLANG_KINDS(inner, mrlang_lines::Across)
+#ifndef MRLANG_LINES_LIBRARY
+MRLANG_KINDS(inner, mrlang_lines::Weighing)
+#endif
 MRLANG_KINDS(mixed, mrlang_lines::Across)
 
 /* parts: 4 */
@@ -255,7 +258,10 @@ void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, 
 
 void Across::mix_run(size_t g, cplx* row, size_t S, size_t n) const
 {
-	run(row, S, row, S, (unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), n);
+	unsigned b, c;
+	const unsigned a = place(g, b, c);
+
+	run(row, S, row, S, a, b, c, n);
 
 	for (unsigned j = 0; j < count; j++)
 		for (size_t i = 0; i < n; i++)
@@ -306,11 +312,11 @@ static void zero(const AnyZero& op, const size_t* n)
 static bool pick(const AnyPick& op, size_t count)
 {
 	const size_t R = MRLANG_LINES_RUN;
-	const size_t row = op.rest.n2, rows = op.each / row;
+	const size_t row = op.rest.n2.n, rows = op.each.n / row;
 
 	over_threads(count, [&](size_t begin, size_t end) {
 
-		if (1 == op.each) {
+		if (1 == op.each.n) {
 
 			for (size_t g = begin; g < end; g++)
 				op.store(g, 0);
@@ -371,13 +377,25 @@ static bool pick(const AnyPick& op, size_t count)
 #else
 
 static void zero(const AnyZero& op, const size_t* n) { pass_each(n[0] * n[1] * n[2], op, stream()); }
-static bool pick(const AnyPick& op, size_t count) { return pass_each(count * op.each, op, stream()); }
+static bool pick(const AnyPick& op, size_t count) { return pass_each(count * op.each.n, op, stream()); }
 static bool each(const AnyEach& op, const size_t* n)
 {
 	const size_t places = n[0] * n[1] * n[2];
 	const bool wide = (op.op.count > MRLANG_LINES_MOST) || ((1 == op.op.matrices) && (op.op.rows > MRLANG_LINES_MOST));
 
-	return wide ? pass_wide(op, places, stream()) : pass_each(places, op, stream());
+	if (wide)
+		return pass_wide(op, places, stream());
+
+	switch (op.op.count) {
+	case 1: return pass_each(places, EachOf<1>{ op }, stream());
+	case 2: return pass_each(places, EachOf<2>{ op }, stream());
+	case 3: return pass_each(places, EachOf<3>{ op }, stream());
+	case 4: return pass_each(places, EachOf<4>{ op }, stream());
+	case 5: return pass_each(places, EachOf<5>{ op }, stream());
+	case 6: return pass_each(places, EachOf<6>{ op }, stream());
+	case 8: return pass_each(places, EachOf<8>{ op }, stream());
+	default: return pass_each(places, op, stream());
+	}
 }
 
 #endif
@@ -480,15 +498,15 @@ struct Any {
 					grid[d] = samples[d] = 1;
 			}
 
-			const auto places = [](const compose::Triple& n) { return Places{ (unsigned)n[1], (unsigned)n[2] }; };
+			const auto places = [](const compose::Triple& n) { return Places{ Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) }; };
 			const AnyPick op{ side[0], side[1], t.place, t.reached, t.start, t.entries, places(grid), places(samples), places(rest),
-				(size_t)(rest[0] * rest[1] * rest[2]), p.forward ? 1u : 0u, scale };
+				Divisor((unsigned)(rest[0] * rest[1] * rest[2])), p.forward ? 1u : 0u, scale };
 
 			if (!p.forward && (0 == side[1].adds)) {
 
 				const size_t n[3] = { (size_t)p.out[0], (size_t)p.out[1], (size_t)p.out[2] };
 
-				zero(AnyZero{ side[1], (unsigned)n[1], (unsigned)n[2] }, n);
+				zero(AnyZero{ side[1], Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) }, n);
 			}
 
 			return pick(op, (size_t)(p.forward ? samples[0] * samples[1] * samples[2] : t.many));
@@ -526,18 +544,23 @@ struct Any {
 			outer.count = 1;
 			outer.l[0] = Length{ 0, 0, 1, 1, 1, 0, 0 };
 			outer.centred = p.centred ? 1 : 0;
-			op.d1 = (unsigned)p.in[1];
-			op.d2 = (unsigned)p.length;
+			op.d1 = Divisor((unsigned)p.in[1]);
+			op.d2 = Divisor((unsigned)p.length);
 
 			const size_t rows = (size_t)(p.in[0] * p.in[1]);
 
+#ifndef MRLANG_LINES_LIBRARY
+			if ((1 == p.count) && (0 == op.matrices))
+				return pass_inner(side[0].p, rows, (size_t)p.in[2], l, outer,
+						Weighing{ op.before, op.middle, op.behind, op.d1, op.d2, op.scale }, s);
+#endif
 			return (1 == p.count) ? pass_inner(side[0].p, rows, (size_t)p.in[2], l, outer, op, s)
 					      : pass_mixed(side[0].p, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, op, s);
 		}
 
 		const size_t n[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
 
-		return each(AnyEach{ side[0], side[1], op, (unsigned)n[1], (unsigned)n[2] }, n);
+		return each(AnyEach{ side[0], side[1], op, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) }, n);
 	}
 
 	bool run(const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const

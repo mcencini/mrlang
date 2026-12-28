@@ -1210,10 +1210,15 @@ struct Plain {
  * 32 x 432 x 496 took 2.48 ms so and takes 2.12, the short transform of a fold 0.243
  * and 0.222, with the same memory.  Without it 64 are enough for everything
  * (ptxas -v, sm_86).  cuFFTDx's kernels take 40 to 72. */
+#ifndef MRLANG_LIGHT_REGISTERS	/* an operation in the middle may need more (any.cuh) */
+#define MRLANG_LIGHT_REGISTERS(OP) 64
+#endif
 #ifdef __maxnreg__
 #define MRLANG_REGISTERS(L) __maxnreg__((std::is_same<L, Heavy>::value ? 128 : 64))
+#define MRLANG_REGISTERS_WITH(L, OP) __maxnreg__((std::is_same<L, Heavy>::value ? 128 : MRLANG_LIGHT_REGISTERS(OP)))
 #else
 #define MRLANG_REGISTERS(L)
+#define MRLANG_REGISTERS_WITH(L, OP)
 #endif
 
 template <class Op, class L>
@@ -1233,7 +1238,7 @@ __global__ void turned_kernel(Geom m, L l, const cplx* table, In in, Out out, un
 }
 
 template <class Op, class L>
-__global__ MRLANG_REGISTERS(L) void inner_kernel(cplx* B, size_t rows, size_t nx, L l, Outer outer, const cplx* table, Op op, unsigned T)
+__global__ MRLANG_REGISTERS_WITH(L, Op) void inner_kernel(cplx* B, size_t rows, size_t nx, L l, Outer outer, const cplx* table, Op op, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	inner_block(B, rows, nx, l, outer, table, op, T, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
@@ -1296,7 +1301,7 @@ __global__ MRLANG_REGISTERS(L) void whole_kernel(size_t n, L l, unsigned centred
 }
 
 template <class Op, class L>
-__global__ MRLANG_REGISTERS(L) void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Op op)
+__global__ MRLANG_REGISTERS_WITH(L, Op) void mixed_kernel(cplx* B, size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Op op)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	mixed_row(B, nx, count, apart, l, outer, table, op, reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x, 0);
