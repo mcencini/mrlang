@@ -3,6 +3,7 @@
 #   pulls_1228_a40.sh PART NEW OLD, with the parts below; NEW holds bench/ and all tests
 . ~/mrlang-a40/env.sh
 prlimit --core=1:1 --pid $$
+set -o pipefail
 export PYTHONFAULTHANDLER=1 PYTHONDONTWRITEBYTECODE=1 MRLANG_WISDOM=0 TMPDIR=$PWD
 new=$HOME/mrlang-a40/$2 old=$HOME/mrlang-a40/$3 here=$PWD
 with() { # the code's folder, then what to run

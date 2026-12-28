@@ -82,6 +82,7 @@ if what == "2d":
     cases += [((256, 256), 1, 0.25, {"centred": False}), ((256, 256), 1, 0.25, {"pairs": True})]
 elif what == "3d":
     cases = [((128, 128, 128), d, s, {}) for d in (2, 1) for s in (0.05, 0.25, 0.8)]
+    cases += [((192, 192, 192), 2, 0.1, {})]
     cases += [((128, 128, 128), 2, 0.25, k) for k in ({"centred": False}, {"pairs": True}, {"weighted": True})]
 else:  # what should keep its earlier way
     cases = [((128, 129, 128), 2, 0.25, {}), ((128, 128, 128), 2, 0.25, {"compact": True})]
