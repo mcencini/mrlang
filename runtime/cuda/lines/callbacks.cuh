@@ -63,6 +63,11 @@ MRLANG_DEVICE void moved(const T*& to, const T* a, const T* b, size_t k)
 	to = a + (ptrdiff_t)k * (b - a);
 }
 
+MRLANG_DEVICE void moved(const void*& to, const void* a, const void* b, size_t k)
+{
+	to = (const char*)a + (ptrdiff_t)k * ((const char*)b - (const char*)a);
+}
+
 /* Where an offset of cuFFT's lies: the image, the place `g` in it, and the
  * plane of cuFFT's batch.  Offsets are below 2^32: divisions of 64 bits cost
  * bartorch's inverse a sixth of its time (fft_callbacks_lto.cu, `phase_of`). */

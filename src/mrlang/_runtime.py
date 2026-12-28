@@ -648,6 +648,16 @@ def perk_library(kind: str) -> ctypes.CDLL | None:
     return _module("perk", kind, [ctypes.c_void_p, *here])
 
 
+def moments_library(kind: str) -> ctypes.CDLL | None:
+    """Draws of noise and covariances (runtime/moments.h)."""
+    takes = [ctypes.c_void_p, ctypes.c_int32, *[ctypes.c_int32] * (kind == "cpu")]
+    lib = _module("moments", kind, takes, "draws")
+    if lib is not None:
+        sums, draws = (getattr(lib, f"mrlang_{kind}_{n}") for n in ("moments", "draws"))
+        sums.argtypes, sums.restype = draws.argtypes, draws.restype
+    return lib
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])

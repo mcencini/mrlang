@@ -220,7 +220,7 @@ The identities behind the rules are proved for all sizes in
 | `SlicesTogether` | `fold_places` with a shift for each slice | yes |
 | `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
 | `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |
-| `SumIntoSamples` | `terms_into_the_basis` | not yet |
+| `SumIntoSamples` | `terms_into_the_basis` | yes |
 
 Operators are linear over the real numbers only in these proofs, as the
 derivative of a model with real parameters is no more than that.
@@ -241,9 +241,10 @@ without a basis, and each axis is zero-filled, taken by parity or on the grid
 already. What the grid's frequencies are multiplied by (`mri.transfer`) is the exact
 sum over the samples; the frontend computes it by gridding, to its tolerance. For
 `KernelsIntoMaps` the kernels are random ones on a pattern, with and without slices.
-`SumIntoSamples` is not covered: the `mri.nufft` it writes does not say which
-weights became its basis, so the product alone has no meaning to compare. The matrices
-`src/mrlang/_beside.py` makes for it are compared with the sums of the terms.
+For `SumIntoSamples` the terms have weights of their own on the samples, or on both sides,
+beside weights they share. `mri.nufft` and `mri.each` take the weights of the terms as an
+operand, and the sum over them is what is compared. The matrices `src/mrlang/_beside.py`
+makes for it are compared with the sums of the terms too.
 
 The check found six wrong cases, all repaired with it. The first five were not
 reached by the defaults of the frontend:
@@ -388,6 +389,46 @@ probes are from their mean, how good first order is, or that a derivative the fr
 computes is the one of the program: the last is a comparison with the compiled code,
 which comes with the native functions. No compiled code is tied to them yet.
 
+## Products put together from passes
+
+`runtime/common/compose.h` plans the passes of a product that has no kernel (#215, #225).
+What it relies on is proved in `Passes.lean`, for all sizes:
+
+| In `compose.h` | Theorem |
+| --- | --- |
+| `windows`: arrays kept only where they are not zero and are read | `only_the_window` |
+| a zero-fill or crop is no pass | `weights_through_a_shift` |
+| `sampled`: a transform changes places with samples picked along other axes | `axes_apart` |
+| `parts`: images that never meet are done one part after the other | `parts_in_turn` |
+| `terms`: terms with the same factors are more images of one product | `terms_are_images` |
+| arrays that live at the same time do not meet | `placed_apart`, `others_stay` |
+| `stays`: passes that write where they read | `in_place` |
+| samples and their adjoint, each place written once | `collect_is_the_adjoint` |
+| a roll is up to eight copies | `roll_is_two_boxes` for one axis |
+| centred transforms by signs, and the sign in their scale | `centred` |
+
+A number goes to the last pass as in `real_number_moves`; a complex one stays a weight, as
+it may not pass a real part (`complex_number_does_not_move`). The theorems do not read the C++:
+that `parts` finds the images that hang together, and that no index goes wrong on the way,
+is what the random products of `src/tests/test_composed.py` are for.
+
+## Arrays that solvers share
+
+A solver's step is a list of operations (`runtime/common/list.h`), which gives an array the
+memory of one that is not needed any more, that of a linear solve's vectors, or that of the
+step before. `src/tests/test_random_steps.py` draws lists of up to eleven operations, which
+no solver may have, and runs them by the loops that solvers run: a step alone, a step in the
+memory of the one before, and many steps in one loop. The answer, and the gradient by the
+data and two learned settings, have to be those of each operation done by itself in PyTorch,
+every array in memory of its own. What the caller gave has to stay as it was.
+`MRLANG_STEPS=1000:2000` takes other lists than the fixed ones.
+
+`in_place` and `placed_apart` are the statements behind it. That the C++ finds when an
+array is needed for the last time is not proved, only checked so. Broken on purpose, by
+taking the memory of an array one operation too early or by writing where an operation still
+reads, the lists fail. Not covered: solves that wait in host memory, arrays in half
+precision, and a card.
+
 ## Reproducing proof checks
 
 Use Lean 4.19.0 as pinned in `verification/lean-toolchain` and Mathlib
@@ -408,6 +449,7 @@ lake exe cache get Mathlib.Data.Complex.Module \
   Mathlib.Data.Complex.BigOperators Mathlib.Tactic.LinearCombination \
   Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic \
   Mathlib.Algebra.BigOperators.Fin Mathlib.Algebra.GeomSum \
+  Mathlib.Data.Matrix.Block \
   Mathlib.Analysis.SpecialFunctions.Complex.Log
 lake build
 lake env lean MriVerification.lean

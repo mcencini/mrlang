@@ -890,6 +890,12 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     their intervals.  `absorption[2 * shape + (0:2), voxel]` is the semisolid pool's
     lineshape at the pulse and its derivative by B0, and
     `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
+    With `dipolar` the semisolid pool also holds dipolar order, one more
+    longitudinal state of every order, which no pool exchanges with.  An interval
+    only lets it decay, by an entry that follows the others of `exchange`.  A
+    pulse takes from both orders by the exponential of a symmetric matrix:
+    `absorption[6 * shape + (0:3), voxel]` holds its entries 00, 01 and 11 in the
+    place of the lineshape, and the next three rows their derivatives by B0.
     Diffusion and flow act on all pools alike, after the operators; what flows
     in is at rest with every pool's share.  Flow's columns of `pulse_values`
     then start at 10.
@@ -927,7 +933,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `by_exchange`, which are laid out as those; the last row of `exchange` then
     holds the rates that the operators are the exponentials of.  For a
     derivative by B0 a row per shape follows in `absorption`, the second
-    derivative of its lineshape.
+    derivative of its lineshape, or three with `dipolar`.
 
     `repeated(start, period, repeats)` says that the pulses `[start, start + period)`
     come `repeats` times in a row, with their samples, one to four a period: these
@@ -974,7 +980,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        UnitAttr:$projected, I64Attr:$capacity,
                        DefaultValuedAttr<I64Attr, "0">:$spread,
                        DefaultValuedAttr<I64Attr, "1">:$pools,
-                       UnitAttr:$semisolid, UnitAttr:$formed);
+                       UnitAttr:$semisolid, UnitAttr:$dipolar, UnitAttr:$formed);
   let assemblyFormat = [{
     `pulses` `(` $pulse_ints `,` $pulse_values `)`
     `samples` `(` $sample_ints `,` $sample_times `,` $factors `)`

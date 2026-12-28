@@ -20,7 +20,7 @@ a sequence of the kernels of its factors, and its plan says so.
 """
 
 from . import _wisdom as wisdom
-from . import design, nets, priors, trains
+from . import design, nets, priors, trains, uncertainty
 from ._across import joint_series
 from ._adam import adam
 from ._algebra import (
@@ -125,6 +125,7 @@ __all__ = [
     "Unrolled",
     "design",
     "trains",
+    "uncertainty",
     "concatenate",
     "stack",
     "hstack",

@@ -64,8 +64,9 @@ TAKEN += [250, 336, 384, 320, 210, 270]
 #: Odd ones, and those with a prime that is too long: other kernels, or cuFFT.
 OTHERS = [33, 45, 65, 74, 82, 129, 135, 172, 231, 255, 257, 262]
 #: Entries of all coils and frames together, in double precision, and the exponentials
-#: of samples off the grid.
-MOST, EXPONENTIALS = 1 << 23, 1 << 25
+#: of samples off the grid: how many are aimed at, and the most where one spoke is more
+#: than that (4 GiB, and three times as much while they are made).
+MOST, EXPONENTIALS, LARGEST = 1 << 23, 1 << 25, 1 << 28
 
 
 def draw(seed):
@@ -124,6 +125,15 @@ def draw(seed):
         long = n.index(max(n))
         n = (*n[:long], n[long] // 2, *n[long + 1 :])
         points = max(frames, 1) * int(torch.tensor(n).prod())
+    if what in ("stack", "radial"):  # one spoke of 32 samples, in every slice
+
+        def least():
+            return points * 32 * (n[0] if what == "stack" else 1)
+
+        while least() > LARGEST // small and max(n) > 16:
+            long = n.index(max(n))
+            n = (*n[:long], n[long] // 2, *n[long + 1 :])
+            points = max(frames, 1) * int(torch.tensor(n).prod())
     at["spatial"] = n
     lead = [len(B) if B is not None else frames for B in basis]
     at["image"], at["single"] = (*lead, *n), basis != [] and basis != [None]
@@ -312,6 +322,19 @@ def switched(seed):
     return subprocess.run(run, env=env).returncode == 0
 
 
+def told(seed):
+    """What a case that failed is.  This makes its reference again, for which the card
+    may have no memory: that may be why it failed, and must not end the run."""
+    try:
+        return solves.told(seed, draw)
+    except Exception as e:  # noqa: BLE001
+        why = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        return f"{encodings.said(seed, draw)} (its solve cannot be told, {why})"
+    except Exception:  # noqa: BLE001
+        return f"case {seed} cannot be told, {why}"
+
+
 def off_by(seed):
     """Every number of a case that is further off than allowed."""
     parts = [("encoding", encodings.differences), ("solve", solves.gap)]
@@ -395,7 +418,7 @@ def main():
         print(f"{seed} {what} {took:.1f} s {seconds} {fused} by line kernels", *says)
         if wrong:
             failed[seed] = wrong
-            print("  FAILED", wrong, "\n  ", solves.told(seed, draw))
+            print("  FAILED", wrong, "\n  ", told(seed))
         sys.stdout.flush()
     turn.give()
     never = [k for k in dict.fromkeys(KINDS) if card and done >= 72 and not kernels[k]]

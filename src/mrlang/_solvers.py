@@ -176,10 +176,21 @@ def cg(
     return Solution.apply(source, x, solve)
 
 
+def square(normal) -> None:
+    """Refuses an encoding where its normal operator belongs: the solvers' arrays are
+    of one size, and its samples do not fit there."""
+    if isinstance(normal, LinearOperator) and normal.ishape != normal.oshape:
+        raise ValueError(
+            f"solvers take the normal operator, A.N with A.H(y): this one makes "
+            f"{tuple(normal.oshape)} from {tuple(normal.ishape)}"
+        )
+
+
 def _fitted(normal, b: torch.Tensor):
     """``normal`` as it applies to images like ``b``.  With more axes in front
     than its own (frames, repetitions) it runs over their entries, as when it is
     called; the solvers' loops know an operator by one entry's size."""
+    square(normal)
     if not isinstance(normal, LinearOperator) or tuple(b.shape) == normal.ishape:
         return normal
     if _leading(normal, b) is None:
@@ -466,8 +477,12 @@ def kept(normal, key: tuple, make: Callable[[], float]) -> float:
     with it: another ``b``, weight or prior, or the solve of a gradient."""
     if not isinstance(normal, LinearOperator) or live(normal):
         return make()
-    if any(getattr(_plain(f)[0], "_refilled", False) for f in normal._factors()):
+    held = [vars(_plain(f)[0]) for f in normal._factors()]
+    if any(f.get("_refilled", False) for f in held):
         return make()  # its weights are those of another part by then
+    # PyTorch counts what was written into a tensor: these are weights as they were.
+    weights = [v for f in held for v in f.values() if isinstance(v, torch.Tensor)]
+    key = *key, tuple(0 if v.is_inference() else v._version for v in weights)
     found = normal._kept.setdefault("eigenvalues", {})
     if key not in found:
         found[key] = make()
@@ -528,12 +543,16 @@ def _largest(parts) -> float:
 
 
 def soft_threshold(
-    x: torch.Tensor, t: float, joint_axes: tuple[int, ...] = ()
+    x: torch.Tensor,
+    t: float,
+    joint_axes: tuple[int, ...] = (),
+    where: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Shrink the magnitude of every (complex) entry by ``t``: the proximal
     operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share one
-    magnitude, their 2-norm, and are shrunk together.  Works in place, unless
-    it is recorded for a gradient."""
+    magnitude, their 2-norm, and are shrunk together.  ``where``: factors from 0 to 1
+    that broadcast with ``x``, for a threshold that differs from place to place.
+    Works in place, unless it is recorded for a gradient."""
     if t <= 0:
         return x
     if recorded(x, t):
@@ -541,13 +560,20 @@ def soft_threshold(
         size = x.abs()
         if joint_axes:
             size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
-        return x * (1.0 - t / torch.maximum(size, t))
-    if _native.shrink(x, t, joint_axes):
+        if where is not None:
+            t = t * where.to(x.device, x.real.dtype)
+        least = torch.finfo(size.dtype).tiny
+        return x * (1.0 - t / torch.maximum(size, t).clamp(min=least))
+    if _native.shrink(x, t, joint_axes, where):
         return x
     if joint_axes:
         size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
     else:
         size = x.abs()
+    if where is not None:
+        t = t * where.to(x.device, size.dtype)
+        least = torch.finfo(size.dtype).tiny
+        return x.mul_(1.0 - t / torch.maximum(size, t).clamp_(min=least))
     # max(|x| - t, 0) / |x|  =  1 - t / max(|x|, t), on one real temporary.
     scale = size.clamp_(min=t).reciprocal_().mul_(-t).add_(1.0)
     return x.mul_(scale)
@@ -792,7 +818,9 @@ def _linear_prox(prior, prox, point, joint_axes=None):
         joint = prior.joint_axes
         if type(prior) is P.TotalVariation:
             joint = prior._joint(point.dim())
-        native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
+        where = prior._on_device(point.device).where
+        point = point.detach().contiguous()
+        native = P.Tangent(point, plain(prior.weight), joint, where)
         return native, native
     if type(prior) is P.TotalGeneralizedVariation:
         point = point.detach().contiguous()
@@ -1280,17 +1308,17 @@ def admm(
             "total generalized variation has no residuals: leave abstol, reltol "
             "and dynamic_rho out"
         )
-    native = _native.library(b, device) is not None
+    native, paired = _native.library(b, device) is not None, split is not None
     rough = not recording and iters <= _native.ROUGH
     held = [
-        n * (1 if native and _native.one_array(p, g, balance, b) else 2)
+        n * (1 if native and _native.one_array(p, g, balance, b, paired) else 2)
         for n, p, g in zip(sizes, priors, G, strict=True)
     ]
     linear = [
         n for n, m, g in zip(sizes, held, G, strict=True) if g is not None and m != n
     ]
     if native:
-        given = balance, b, rough
+        given = balance, b, rough, paired
         held = [
             m / 2 if _native.halved(p, g, *given) else m
             for m, p, g in zip(held, priors, G, strict=True)
@@ -1321,7 +1349,7 @@ def admm(
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)
     how = {"iters": iters, "inner": solve, "alpha": alpha, "precond": precond}
-    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough)
+    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough, paired)
     if not native:
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
@@ -1330,7 +1358,7 @@ def admm(
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
-        where["paired"] = split is not None
+        where["paired"] = paired
         x, u, rho = _run_admm(
             *given, **how, **where, image_only=not recording, rounds=not recording
         )

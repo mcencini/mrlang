@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from . import _native, _parts, _stream, _tape, _turns
-from ._autograd import Once, apart, images_only, live, tracked
+from ._autograd import Once, apart, images_only, live, tracked, transposing
 from ._blocks import ProximalBlock, _learns
 from ._linop import LinearOperator
 from ._unrolled import _each, _fields, _scans, _tensors, _with
@@ -329,6 +329,61 @@ class _Implicit(Once):
         total, count = _summed(pull, grads, ours, iters, tol, rest)
         owner.backward_iterations = max(owner.backward_iterations, count)
         return (None, None, None, None, *total)
+
+    absent = True
+
+    @staticmethod
+    def jvp(ctx, _owner, _begin, _recorded, _source, *moved):
+        """``v = d + J v`` for the change ``d`` that the data make in one step."""
+        owner, begin = ctx.owner, [at for at in ctx.begin if at is not None]
+        # The gradient of a step along zeros, whose own gradient is J v.
+        device = next(v.device for v in moved if v is not None)
+        with transposing(), torch.enable_grad():
+            along = [
+                (
+                    None
+                    if at is None
+                    else torch.zeros(
+                        like[0], dtype=like[1], device=device, requires_grad=True
+                    )
+                )
+                for at, like in zip(ctx.recorded, ctx.shaped[4:], strict=True)
+            ]
+            pulled = torch.autograd.grad(
+                [at for at in ctx.recorded if at is not None],
+                begin,
+                [w for w in along if w is not None],
+                create_graph=True,
+                allow_unused=True,
+            )
+        pulled = iter(pulled)
+        pulled = [None if at is None else next(pulled) for at in ctx.begin]
+
+        def push(values):
+            """What a change of the state is after a step.  The list is empty then."""
+            kept = [
+                (g, v)
+                for g, v in zip(pulled, values, strict=True)
+                if g is not None and g.requires_grad and v is not None
+            ]
+            values.clear()
+            if not kept:
+                return [None] * len(along)
+            some = [w for w in along if w is not None]
+            how = {"retain_graph": True, "allow_unused": True}
+            made, d = zip(*kept, strict=True)
+            made = iter(torch.autograd.grad(made, some, d, **how))
+            return [None if w is None else next(made) for w in along]
+
+        mixing = owner._mixing()
+
+        def rest(d, total, iters, tol):
+            return _mixed(push, d, total, iters, tol, mixing) if mixing else None
+
+        iters, tol = owner.backward_iters, owner.backward_tol
+        total, count = _summed(push, moved, [False] * len(moved), iters, tol, rest)
+        owner.backward_iterations = max(owner.backward_iterations, count)
+        return tuple(total)
 
 
 def _held(arrays) -> list[int]:

@@ -22,7 +22,7 @@ import copy
 import torch
 
 from . import _items, _layout, _places, _stream, _turns
-from ._autograd import Once, constant, live
+from ._autograd import Once, constant, live, transposing
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
 from ._linop import LinearOperator
 from ._pridu import PRIDUBlock
@@ -200,6 +200,48 @@ class Parts:
             generator.set_state(state)
         return found
 
+    def push(self, b, x0, moved) -> torch.Tensor:
+        """The change of the image for those of ``b`` and ``x0``, from one part after
+        another."""
+        parts, how = self.parts, {"memory_format": torch.contiguous_format}
+        out = torch.empty_like(b, **how)
+        some = [i for i, d in enumerate(moved) if d is not None]
+        whole = _items.size(moved[some[0]], 1.0)
+        now = [(g, g.get_state()) for g in _places.generators(parts.priors)]
+        for at in parts.starts():
+            kept = self.graphs.get(at)
+            if kept is None:
+                kept = self.recorded(at, b, x0)
+            else:
+                parts.at(at)  # its graph has the operator, not what fills it
+            (x, leaves), kept = kept, None
+            along = torch.zeros_like(parts.like, requires_grad=True)
+            with transposing(), torch.enable_grad():
+                back = torch.autograd.grad(
+                    *([x], [leaves[i] for i in some], [along]),
+                    create_graph=True,
+                    allow_unused=True,
+                )
+            here = [parts._bring(moved[i], at) for i in some]
+            if (tol := getattr(self.module, "backward_tol", None)) is not None:
+                self.few.backward_tol = _items.limit(parts, at, tol, whole, here[0])
+            pairs = [
+                (g, d.reshape(g.shape))
+                for g, d in zip(back, here, strict=True)
+                if g is not None and g.requires_grad
+            ]
+            place = parts.of(out, at)
+            if pairs:
+                back, d = zip(*pairs, strict=True)
+                (made,) = torch.autograd.grad(back, [along], d)
+                place.copy_(made.reshape(place.shape))
+            else:
+                place.zero_()
+            self.module._seen(self.few)
+        for generator, state in now:
+            generator.set_state(state)
+        return out
+
 
 class InParts(Once):
     """All iterations on a few places after others, and their gradient alike: a part
@@ -217,3 +259,13 @@ class InParts(Once):
     def backward(ctx, g):
         b, x0, *_ = ctx.saved_tensors
         return None, *ctx.given.pull(g, b, x0)
+
+    absent = True
+
+    @staticmethod
+    def jvp(ctx, _given, b, x0, *parameters):
+        if any(p is not None and p.any() for p in parameters):
+            raise NotImplementedError("along what is learned")
+        if b is None and x0 is None:
+            return None
+        return ctx.given.push(*ctx.saved_tensors[:2], (b, x0))

@@ -1548,3 +1548,15 @@ def test_the_step_is_found_once_for_an_operator(frames, monkeypatch):
     begun = len(found)
     mr.fista(other.N, b, P.Wavelet((-2, -1), 0.01), iters=6)
     assert len(found) > begun or frames
+
+
+def test_weights_that_were_written_into_have_another_step():
+    maps = torch.randn(4, 24, 24, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(24, 24))
+    x = torch.randn(24, 24, dtype=torch.complex64)
+    prior = mr.priors.Wavelet((-2, -1), 1e-4)
+    mr.fista(A.N, A.H(A(x)), prior, iters=3)
+    maps *= 3
+    # From the old step this would diverge.
+    got = mr.fista(A.N, A.H(A(x)), prior, iters=60)
+    assert (got - x).norm() < 0.1 * x.norm()

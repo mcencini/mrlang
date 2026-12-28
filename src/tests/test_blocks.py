@@ -1578,3 +1578,27 @@ def test_a_solver_in_parts_estimates_its_step_on_the_parts(monkeypatch, solves):
     else:
         mr.Unrolled(mr.PRIDUBlock(prior), 4)(A.N, b)
         assert seen == [24]
+
+
+TV = mr.priors.TotalVariation((-2, -1), 0.01)
+TAKES_A_NORMAL = {
+    "cg": lambda N, b: mr.cg(N, b, iters=2),
+    "fista": lambda N, b: mr.fista(N, b, mr.priors.L1(0.01), iters=2),
+    "admm": lambda N, b: mr.admm(N, b, TV, iters=2),
+    "pridu": lambda N, b: mr.pridu(N, b, TV, iters=2),
+    "network": lambda N, b: mr.Unrolled(mr.ADMMBlock(TV), iterations=2)(N, b),
+    "eigenvalue": lambda N, b: mr.max_eig(N, b),
+}
+
+
+@pytest.mark.parametrize("solve", TAKES_A_NORMAL.values(), ids=TAKES_A_NORMAL)
+def test_an_encoding_is_no_normal_operator(solve):
+    """Its samples would be written past the arrays of the image."""
+    maps = torch.randn(4, 8, 9, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(8, 9))
+    y = A(torch.randn(8, 9, dtype=torch.complex64))
+    with pytest.raises(ValueError, match="A.N with A.H"):
+        solve(A, y)
+    with pytest.raises(ValueError, match=r"images of|not \(5, 9\)"):
+        solve(A.N, A.H(y)[:5])
+    solve(A.N, A.H(y))

@@ -594,12 +594,6 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
         op._kept[gridded] = _gridded.whole(op, device)
     if op._kept[gridded] is not None:
         return op._kept[gridded]
-    if "fewer axes" not in op._kept:
-        from . import _items
-
-        op._kept["fewer axes"] = _items.without_ones(op)
-    if op._kept["fewer axes"] is not None:
-        return op._kept["fewer axes"]
     if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
         return op
     key = "short", device
@@ -632,6 +626,10 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
                 made = _indexed.stand_in(op, device)
         if not getattr(made, "_in_lines", False):
             made = _layout.longer(made or op, device) or made
+        if made is None:
+            from . import _items
+
+            made = _items.without_ones(op, device, dtype)
         op._kept[key] = made
     return op._kept[key] or op
 

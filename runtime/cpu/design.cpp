@@ -14,6 +14,7 @@
 #include "../design/spectrum.h"
 #include "../design/sweep.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <new>
