@@ -477,6 +477,8 @@ class _Sensitivity:
             del pulled, g
 
     def forth(self, moved: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        """``J moved``.  The arrays may be written over: a step of a solver uses the
+        memory of what nobody else holds."""
         self.record()
         found = [None] * len(self._along)
         self._moved[:] = [moved[k] for k in self._read]
