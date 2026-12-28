@@ -4,8 +4,7 @@ Ported from bartorch: the five Fourier shears of ``linop/_rigid.py``, the
 encodings with coils that stay (``tools/_motion/_shots.py``, ``ShotSense``) and
 with coils that move with the object (``rigid_encoding``), and their
 conventions.  The passes are kernels that the compiler writes (``turning``), and so is
-what reads the lines of a shot on a processor (``_line_product``); on a card that is
-runtime/shots.h, which says what differs.
+what reads the lines of a shot (``_line_product``).
 """
 
 from __future__ import annotations
