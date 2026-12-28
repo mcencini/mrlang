@@ -115,44 +115,13 @@ struct FromPlane {
 
 	MRLANG_DEVICE cplx load(size_t g) const { return W[g]; }
 
-	/* What a value adds to the sum. */
-	MRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const
-	{
-		return (line < kept) ? part_keeping(out, g, v, line, row, col, maps + line * T + (col - x0), 0) : out.part(g, v, line, row, col);
-	}
-
 	MRLANG_DEVICE void store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const
 	{
 		const unsigned i = line * T + (col - x0);
 
-		sum[i] = cadd(sum[i], part(g, v, line, row, col));
+		sum[i] = cadd(sum[i], (line < kept) ? part_keeping(out, g, v, line, row, col, maps + i, 0) : out.part(g, v, line, row, col));
 	}
 };
-
-/* A coil's columns back from the plane and into the sum, `strided_tile` for lines that are
- * read whole.  The maps are asked for ahead here too: one after the other, a thread waits for
- * the memory once for each. */
-template <class Out, class L>
-MRLANG_DEVICE void summed_tile(const FromPlane<Out>& op, L l, unsigned rows, unsigned n1, cplx* tile, Roots turns, unsigned tid, unsigned n)
-{
-	const Row Q = row_across(op.T);
-
-	ahead(l.P, op.T, tid, n,
-		[&](unsigned j, unsigned c) { return (op.x0 + c < n1) ? op.load((size_t)j * n1 + op.x0 + c) : czero(); },
-		[&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
-
-	MRLANG_SYNC();
-	inverse(tile, Q, op.T, l, turns, rows, tid, n);
-
-	ahead(rows, op.T, tid, n,
-		[&](unsigned j, unsigned c) {
-
-			const unsigned x = op.x0 + c;
-
-			return (x < n1) ? op.part((size_t)j * n1 + x, tile[(size_t)j * Q + c], j, 0, x) : czero();
-		},
-		[&](unsigned j, unsigned c, cplx v) { op.sum[j * op.T + c] = cadd(op.sum[j * op.T + c], v); });
-}
 
 /* Values of the image that a thread keeps in registers from one coil to the next.  Without
  * them it is read again for every coil, 64 of 144 bytes a voxel at 256^2 with 8 coils. */
@@ -371,12 +340,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 			if (x0 < a.n1) {
 
 				const auto out = m.out(m.at(anew(image + own)));
-				const FromPlane<decltype(out)> from{ out, mine, sum, maps, a.kept, x0, T0 };
-
-				if constexpr (0 != FIXED)
-					strided_tile<true>(back, l0, from, false, T0, tile, r0, bx, 0, tid, n);
-				else
-					summed_tile(from, l0, a.n0, a.n1, tile, r0, tid, n);
+				strided_tile<(0 != FIXED)>(back, l0, FromPlane<decltype(out)>{ out, mine, sum, maps, a.kept, x0, T0 }, false, T0, tile, r0, bx, 0, tid, n);
 			}
 		}
 
@@ -384,16 +348,9 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void plane_kernel(Planes a
 
 		MRLANG_SYNC();
 
-		ahead(a.n0, T0, tid, n,
-			[&](unsigned j, unsigned c) {
-
-				return (x0 + c < a.n1) ? out.whole((size_t)j * a.n1 + x0 + c, sum[j * T0 + c], total) : czero();
-			},
-			[&](unsigned j, unsigned c, cplx v) {
-
-				if (x0 + c < a.n1)
-					out.put((size_t)j * a.n1 + x0 + c, v);
-			});
+		for (Walk w(T0, tid, n); w.row < a.n0; w.next())
+			if (x0 + w.col < a.n1)
+				total += out.whole((size_t)w.row * a.n1 + x0 + w.col, sum[w.row * T0 + w.col]);
 
 		MRLANG_SYNC();
 	}

@@ -279,7 +279,9 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 	double total = 0.;
 
-	/* A thread's entries: `g` of the images, `to` of the answers. */
+	/* A thread's entries: `g` of the images, `to` of the answers.  It reads for all of them
+	 * before it writes one: a compiler keeps the order of a write and a read through another
+	 * pointer, so one entry after another would wait for the memory once for each. */
 	const auto entries = [&](const auto& run) {
 
 		each([&](unsigned i, unsigned c, unsigned j) {
@@ -295,7 +297,13 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 	if (Ends && (nullptr != f.down.b)) {
 
-		stepped(f.down, sum, entries, in);
+		const Descent& down = f.down;
+
+		entries([&](unsigned i, unsigned r, size_t g, size_t) {
+
+			sum[i][r] = cadd(cscale(in[i][r], down.of_z), cadd(cscale(sum[i][r], down.of_answer), cscale(down.b[g], down.of_b)));
+		});
+		entries([&](unsigned i, unsigned r, size_t g, size_t) { down.z[g] = sum[i][r]; });
 		return;
 	}
 
