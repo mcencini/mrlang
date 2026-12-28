@@ -335,7 +335,7 @@ def _alone(op: LinearOperator, device):
 def _made_alone(op: LinearOperator, asked: int, budget: int) -> _Alone | None:
     inner, real, weight = _layout.about_image(op)
     flat = _layout._flat(inner) or _layout.several(inner)
-    if flat is None:
+    if not isinstance(flat, _layout._Again):  # lines of echo trains hold more than maps
         return None
     flat = flat.way() if isinstance(flat, _layout.Several) else flat
     size = extension().alone_at_once(
