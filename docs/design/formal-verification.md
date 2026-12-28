@@ -401,6 +401,9 @@ the derivative at one point. They do not say that a scanner's noise is so, how f
 probes are from their mean, how good first order is, or that a derivative the frontend
 computes is the one of the program: the last is a comparison with the compiled code,
 which `src/tests/test_uncertainty.py` and `src/tests/test_random_steps.py` are for.
+`src/tests/test_random_calibrations.py` compares small reconstructions, whose coil maps come
+from the data or from a scan of their own, with matrices written out in double precision:
+covariances and derivatives agree to 2e-5. `MRLANG_CALIBRATIONS=100:160` takes others.
 
 ## Products put together from passes
 
@@ -425,6 +428,18 @@ A number goes to the last pass as in `real_number_moves`; a complex one stays a 
 it may not pass a real part (`complex_number_does_not_move`). The theorems do not read the C++:
 that `parts` finds the images that hang together, and that no index goes wrong on the way,
 is what the random products of `src/tests/test_composed.py` are for.
+
+`src/tests/test_random_products.py` makes larger products, by the same meaning of each
+factor, because some faults lie only there: `long` has matrices over 64 images on both
+sides, `crowd` a matrix and up to twelve weights between a transform and its adjoint,
+`volume` second axes that go in three trips, `few` lengths of which the tiles leave a rest.
+Weights lie with other strides, or end at a page that nobody may touch, and so does the
+input: a read past the end stops the program. On the card's side a block's shared memory
+begins as nan, and a write behind what its launch asked for stops the program too.
+`MRLANG_PRODUCTS=20000:21000` takes fresh ones, `MRLANG_FAMILIES=long,volume` some of the
+kinds. Run it after each change of `compose.h`, `any.cu(h)` or `lines.cuh`; the last also
+needs `compiler/test/test_line_units.py`. With the repair of #274 undone the 16 fixed
+products of `long` fail. The threads of a block take turns there, so races are not seen.
 
 ## Arrays that solvers share
 
