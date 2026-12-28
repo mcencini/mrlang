@@ -343,6 +343,36 @@ random trains (fixed ones are compared with BlochSim), what NVIDIA's compiler ma
 card's kernels, and that threads do not write to the same place where the result happens
 to be right.
 
+## Uncertainty of a reconstruction
+
+`Uncertainty.lean` proves what the propagation of uncertainty (issue #230) rests on, for
+any finite sizes. Everything is in real coordinates: a complex number is its real part
+and its imaginary part, a variance is that of one quadrature, and the transpose is the
+one of the real inner product. A source has one identity, so branches that read it share
+its draw. Expectations are integrals over a probability space, and what they need
+is asked for: second moments that exist, and nothing of the distribution.
+
+| Statement | Theorem | Needs |
+|---|---|---|
+| the covariance behind an affine program is `J C J^T` | `covariance_pushforward`, `first_order_is_exact` | second moments |
+| a joint covariance is symmetric and has no negative variance | `covariance_symmetric`, `covariance_positive` | second moments |
+| `C = L L^T` need not be formed | `factor_pushforward` | |
+| outputs of one source have blocks between them; branches joined again have two cross terms | `fork`, `join`, `branches` | |
+| parts may be added only for sources without a covariance between them | `independent_sources`, `a_shared_source_is_not_two` (0, and not 2) | |
+| complex programs on complex covariances, whitening | `circular_noise`, `quadrature_variance`, `whitening` | noise whose quadratures are alike and uncorrelated within each coil |
+| stages one after the other pass on the whole covariance | `stages` | derivatives at the point |
+| the variance of a region takes one product with `J^T` | `forward_is_backward`, `task_variance`, `task_variance_of_a_factor` | |
+| the mean of `v v^T` over probes, not centred, has no bias | `probe`, `probes_unbiased` | probes with second moments of one |
+| that estimate has no negative variance, whatever the probes were | `estimate_positive` | |
+| sums and centred moments of parts merge exactly | `parts_add`, `merge_means`, `merge_comoments` | parts that are not empty |
+| centred moments of repeats over `K - 1` have no bias, for nonlinear programs too | `repeats_unbiased` | repeats that are uncorrelated |
+
+These are statements on numbers without rounding, for the covariance that is given and
+the derivative at one point. They do not say that a scanner's noise is so, how far a few
+probes are from their mean, how good first order is, or that a derivative the frontend
+computes is the one of the program: the last is a comparison with the compiled code,
+which comes with the native functions. No compiled code is tied to them yet.
+
 ## Reproducing proof checks
 
 Use Lean 4.19.0 as pinned in `verification/lean-toolchain` and Mathlib
