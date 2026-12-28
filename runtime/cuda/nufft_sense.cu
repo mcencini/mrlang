@@ -69,35 +69,7 @@ __global__ void store_pass(Fine a, const cx *grid) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= a.voxels)
     return;
-  float kernel = 1.f;
-  unsigned rest = i, stride = 1, at = 0;
-  for (int d = 0; d < 3; ++d) {
-    if (a.fine[d] == 1)
-      continue;
-    const int far = (int)(rest % a.modes[d]) - a.modes[d] / 2;
-    rest /= a.modes[d];
-    kernel *= a.kernel[d][far < 0 ? -far : far];
-    at += (far < 0 ? far + a.fine[d] : far) * stride;
-    stride *= a.fine[d];
-  }
-  const float by = a.scale / kernel;
-  cx sum = {0.f, 0.f};
-  for (unsigned t = 0; t < a.items; ++t) {
-    cx v = grid[(size_t)t * a.grid + at];
-    if (a.maps) {
-      const cx m = a.maps[(size_t)t * a.voxels + i];
-      v = cx{v.x * m.x + v.y * m.y, v.y * m.x - v.x * m.y};
-    }
-    cx &to = a.image[a.one ? i : (size_t)t * a.voxels + i];
-    if (a.one) {
-      sum.x += v.x, sum.y += v.y;
-      if (t + 1 < a.items)
-        continue;
-      v = sum;
-    }
-    v = cx{v.x * by, v.y * by};
-    to = a.add ? cx{to.x + v.x, to.y + v.y} : v;
-  }
+  mrlang_fine::store_voxel(a, grid, i);
 }
 
 // --- the samples' side where cuFINUFFT's own kernels are taken ---------------
@@ -363,6 +335,7 @@ struct mrlang_sense {
     }
     a.voxels = (unsigned)voxels, a.grid = (unsigned)p.nf;
     a.batch = (unsigned)w.batch, a.scale = how.scale, a.one = how.maps != nullptr;
+    a.layout = how.layout;
 
     const bool timed = mrlang_nufft_tuned[MRLANG_NUFFT_TIMED];
     auto last = std::chrono::steady_clock::now();
@@ -383,7 +356,9 @@ struct mrlang_sense {
       cx *const c = static_cast<cx *>(how.samples) + (int64_t)first * p.M;
       a.items = (unsigned)items;
       a.image = static_cast<cx *>(how.image) + (a.one ? 0 : first * voxels);
-      a.maps = how.maps ? static_cast<const cx *>(how.maps) + first * voxels : nullptr;
+      a.maps = how.maps ? static_cast<const char *>(how.maps) +
+                              first * how.layout.coil * (how.layout.pairs ? 4 : 8)
+                        : nullptr;
       a.add = how.add || (a.one && how.adjoint && first > 0);
       stage(-1);
       if (w.linked)

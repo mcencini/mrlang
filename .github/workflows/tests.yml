@@ -14,9 +14,46 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Test the native ABI of the checked-out tree, even if a PR has not changed
+  # NUFFT itself. Build once (not once per shard) and share only this run's
+  # artifact: the tracked binaries can predate an ABI change on main.
+  host-nufft:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy
+      - name: Build host NUFFT from source
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: 2
+          NVCC: ""
+        run: |
+          python tools/build_nufft.py build/host-nufft
+          git rev-parse 'HEAD^{tree}' > build/host-nufft/SOURCE_TREE
+          cd build/host-nufft
+          for level in x86-64 x86-64-v3 x86-64-v4; do
+            test -s "nufft_cpu_$level.so"
+          done
+          sha256sum nufft_cpu_{x86-64,x86-64-v3,x86-64-v4}.so > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-nufft-${{ github.sha }}
+          path: build/host-nufft/
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true  # the same exact tree on a full workflow rerun
+
   # One after the other the files take three hours.  A pull request into another one's
   # branch runs those that its change touches: that branch's own runs them all.
   core:
+    needs: host-nufft
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -37,6 +74,17 @@ jobs:
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install pytest ziglang numpy mri-nufft
+      - uses: actions/download-artifact@v4
+        with:
+          name: host-nufft-${{ github.sha }}
+          path: build/host-nufft
+      - name: Install this run's host NUFFT
+        run: |
+          test "$(cat build/host-nufft/SOURCE_TREE)" = "$(git rev-parse 'HEAD^{tree}')"
+          (cd build/host-nufft && sha256sum --strict -c SHA256SUMS)
+          # A packed shipped module can also mask a rebuilt one at load time.
+          rm -f src/mrlang/_kernels/nufft_cpu_*.so*
+          cp build/host-nufft/nufft_cpu_{x86-64,x86-64-v3,x86-64-v4}.so src/mrlang/_kernels/
       - name: Build the compiler
         run: |
           cmake -S compiler -B build/compiler -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -47,6 +95,48 @@ jobs:
           cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
           python tools/build_modules.py src/mrlang/_kernels --only call networks solvers solvers64
           PYTHONPATH=src python -c "import pathlib, mrlang._compile as c; c.build_runtime('cpu', pathlib.Path('src/mrlang/_kernels/runtime_cpu.so'))"
+      - name: Fresh whole encodings and gradients with the rebuilt NUFFT
+        if: matrix.part == 0
+        env:
+          PYTHONPATH: src:src/tests
+          OMP_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          if git diff --name-only HEAD^1 HEAD | grep -Eq '^runtime/(cpu/nufft\.cpp|cuda/nufft[^/]*|common/nufft_maps\.h)$'; then
+            python - <<'PYTHON'
+          import resource
+          import time
+          import test_random_encodings as cases
+
+          began = time.monotonic()
+          passed, gradients, skipped, wrong = 0, 0, [], []
+          for seed in range(918300, 918500):
+              try:
+                  off, close = cases.differences(seed)
+                  if not max(off.values()) < close:
+                      wrong.append((seed, off, close))
+                  else:
+                      passed += 1
+              except NotImplementedError as e:
+                  skipped.append((seed, str(e)))
+              except Exception as e:
+                  wrong.append((seed, type(e).__name__, str(e)))
+          for seed in range(918500, 918550):
+              try:
+                  off, close, says = cases.gradients(seed)
+                  if not max(off.values()) < close or any(not why.startswith("NotImplementedError") for why in says.values()):
+                      wrong.append((seed, off, close, says))
+                  else:
+                      gradients += 1
+              except NotImplementedError as e:
+                  skipped.append((seed, str(e)))
+              except Exception as e:
+                  wrong.append((seed, type(e).__name__, str(e)))
+          print(f"{passed} whole encodings and {gradients} gradients passed; skipped {skipped}; wrong {wrong}")
+          print(f"{time.monotonic() - began:.1f} s / peak host RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.1f} MiB")
+          assert passed >= 100 and gradients >= 25 and not wrong, wrong
+          PYTHON
+          fi
       - name: Compiler tests
         if: matrix.part == 0
         run: python -m pytest -q compiler/test
