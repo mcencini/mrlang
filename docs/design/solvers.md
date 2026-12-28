@@ -1251,7 +1251,7 @@ sums of the Python loop could refuse good steps.
 Where the encoding leaves the places along an axis apart (a pattern alike along the
 readout), so does the model, and every place is a fit of its own. `_fits.py` then runs the
 whole loop for a few places after others, on a processor as many as the rule for linear
-solves says (`arrange.h`), on a card as `fits_at_once` in `cost.h` does, and the images, what the encoding makes of them and the derivative are held
+solves says (`arrange.h`), on a card as many as `fits` there says, and the images, what the encoding makes of them and the derivative are held
 for those places alone. The places' linear solves have step lengths of their own, so after
 equally many iterations the misfit is not the same: up to 9 % lower or 5 % higher here. R2*, field and water from 8
 echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four cores:
