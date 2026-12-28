@@ -150,7 +150,8 @@ def stand_in(op, device):
     table = _canonical(S, F, nz, ny)
     if table is None:
         return None
-    core = _core(C, *table)
+    # Made on the processor; the kernel reads it where the maps are.
+    core = _core(C, *(t.to(resident) for t in table))
     readout = FFT(core.oshape, axes=-1, centred=F.centered)
     parts = [readout, core]
     if readout.oshape != S.oshape:
