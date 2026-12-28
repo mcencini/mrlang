@@ -33,6 +33,31 @@ every product.  Nothing of the size of the derivative exists.
 
 Nothing is compiled on the user's machine.
 
+## Products with a large matrix
+
+A regression with a thousand features, a small network in every voxel or a distribution of
+many rates is a product with a large matrix, a function of each result, and a product with
+another matrix:
+
+    y = shape(x @ turns.T + shift) @ weight
+
+One by one these would be tens of thousands of steps. The reader keeps such a product as it
+is, from 32 columns on (`_Rows` in `_equation.py`), while the function only shifts and
+scales it and takes a cosine, sine, `tanh`, `exp` or `relu` of it. A second matrix makes one
+step of it, with the numbers in a table that all voxels share (`Table` in
+`runtime/formula.h`). Anything else done with the product writes it out as before.
+
+The step has three forms: the sums, their change with a change of `x`, and the way back. The
+writer takes them where it takes the slope of other operations, so all programs have them.
+Where the sums and their derivative are needed for the same `x`, and the derivative does not
+wait for the sums, they are one step, as the angles are the same.
+
+A processor takes the rows one after another for four registers of voxels, whose sums stay
+in the first cache. A card's thread takes 16 rows at a time for one or two voxels, in
+registers. Nothing that has the size of rows times voxels exists.
+
+`tools.PERK` is written this way ([perk.md](perk.md)).
+
 ## The normal operator of a fit
 
 `J^H E^H E J` is worked through some contrasts at a time where the encoding leaves them apart:

@@ -2,32 +2,15 @@
 against PyTorch in double precision, on the processor and with the card's kernel on the
 host."""
 
-import ctypes
 import math
 
-import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _formula, _model
+from equations_on_host import card  # noqa: F401
+from mrlang import _equation, _formula, _model
 
 WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
-
-
-@pytest.fixture(scope="module")
-def card(tmp_path_factory):
-    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
-        pytest.skip("no g++, or no C++ sources")
-    lib = card_on_host.library("formula", tmp_path_factory.mktemp("formula"))
-    lib.mrlang_cuda_formula.argtypes = [ctypes.c_void_p] * 6
-
-    def call(program, task, device):
-        steps, ports = program.tables
-        room = torch.empty(16 * len(steps) + 48 * len(ports), dtype=torch.uint8)
-        given = steps.data_ptr(), ports.data_ptr(), program.sizes, ctypes.byref(task)
-        assert not lib.mrlang_cuda_formula(*given, room.data_ptr(), None)
-
-    return call
 
 
 @pytest.fixture(params=WHERE)
@@ -35,6 +18,7 @@ def device(request, monkeypatch):
     if request.param == "card on host":
         run = request.getfixturevalue("card")
         monkeypatch.setattr(_formula, "_start", lambda kind: run)
+        monkeypatch.setattr(_formula, "_by_input", lambda device: True)
         return torch.device("cpu")
     return torch.device(request.param)
 
@@ -146,6 +130,44 @@ def functions(p):
     return out - out.mean(-1, keepdim=True) + torch.linalg.vecdot(p, p)[..., None]
 
 
+def table(rows, columns, seed, size=1.0):
+    g = torch.Generator().manual_seed(seed)
+    return size * torch.randn(rows, columns, dtype=torch.float64, generator=g)
+
+
+def regression(p):
+    """Cosines of many products, as PERK has them, beside a plain unknown."""
+    z = torch.cat([p[..., :3], p[..., 2:] ** 2], -1)
+    angle = (
+        2 * math.pi * (z @ like(p, table(70, 5, 1)).mT + like(p, table(1, 70, 2)[0]))
+    )
+    return p[..., :1] * (torch.cos(angle) / 70**0.5 @ like(p, table(70, 6, 3)))
+
+
+def network(p):
+    """Two layers, a skip and a second look at the first one's result."""
+    a, b = like(p, table(40, 4, 1, 0.3)), like(p, table(40, 5, 2, 0.2))
+    c = like(p, table(33, 5, 3, 0.3))
+    h = torch.nn.functional.linear(p, a, like(p, table(1, 40, 4)[0])).tanh() @ b
+    y = torch.tanh(h @ c.mT * 0.5) @ like(p, table(33, 4, 5, 0.2))
+    return torch.complex(y + p, h[..., 1:] * p)
+
+
+def compartments(p):
+    """A distribution of many rates, each with its share."""
+    rates = like(p, torch.linspace(0, 2, 48, dtype=torch.float64))
+    return torch.exp(-p[..., :1] * 0.1 - p[..., 1:] @ rates[None]) @ like(
+        p, table(48, 4, 1, 0.1)
+    )
+
+
+def hinges(p):
+    h = torch.relu(p @ like(p, table(50, 3, 1)).mT + like(p, table(1, 50, 2)[0]))
+    return torch.sin(p @ like(p, table(35, 3, 4)).mT) @ like(p, table(35, 3, 6)) + (
+        h @ like(p, table(50, 3, 3, 0.2))
+    )
+
+
 EQUATIONS = {
     ivim: 4,
     tensor: 7,
@@ -155,6 +177,10 @@ EQUATIONS = {
     tofts: 3,
     labelling: 2,
     functions: 3,
+    regression: 4,
+    network: 4,
+    compartments: 2,
+    hinges: 3,
 }
 
 
@@ -193,6 +219,21 @@ def test_signal_and_derivative_are_those_of_pytorch(model, device):
     assert rel(f.signal(x, 1, 2), y[1:3]) < 2e-6
     half = f.adjoint(x, v[:1].to(device))
     assert rel(f.adjoint(x, v[1:].to(device), 1, add_to=half), g) < 2e-6
+
+
+def test_a_large_matrix_is_one_step():
+    """Not one for each of its numbers, and with the gradient there is one, too."""
+    x = numbers(4, 6, 4)
+    f = _formula.read(regression, x)
+    assert len(f.tables) == 1 and f.program(_formula.SIGNAL, 0, 6).sizes[0] < 60
+    v = torch.ones(6, 4, 6, dtype=torch.complex64)
+    both = _formula.ADJOINT | _formula.SIGNAL
+    steps, _ = f.program(both, 0, 6).tables
+    of_a_table = (steps[:, 0] & 0xFFFF) == _equation.OPERATIONS.index("rows")
+    assert int(of_a_table.sum()) == 1  # the sums and their gradient
+    y, g = torch.empty(6, 4, 6, dtype=torch.complex64), torch.empty_like(x)
+    f._run(both, 0, 6, x.shape[:-1], x=x, v=v, y=y, g=g)
+    assert rel(y.real, f.signal(x).real) < 1e-6 and rel(g, f.adjoint(x, v)) < 1e-6
 
 
 def test_known_maps_and_axes_in_another_order(device):

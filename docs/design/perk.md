@@ -3,9 +3,14 @@
 `tools.PERK(signals, values)` learns from simulated signals what T1, T2 and other
 parameters they stand for, and `train(images)` gives them for every voxel, with its
 density. It is the regression of Nataraj et al. (IEEE Trans Med Imaging 37:2103, 2018) with
-random features. Code: `runtime/perk.h`, `runtime/cpu/perk.cpp`, `runtime/cuda/perk.cu`,
-`src/mrlang/_perk.py`. Tests: `src/tests/test_perk.py`, which also runs the card's kernels
-on the host.
+random features. Code: `src/mrlang/_perk.py`. Tests: `src/tests/test_perk.py`, which also
+runs the card's kernel on the host.
+
+There is no kernel for it. `PERK._equation` is the mapping of one voxel written in PyTorch,
+as a user writes a signal equation, and the runtime works it out with its gradient
+([signal-equations.md](signal-equations.md)): what is taken out of a signal are single
+steps, and the features the rows of a table. Until 2026-12-28 kernels written by hand did
+this; the last section compares both.
 
 ## What is computed
 
@@ -35,11 +40,8 @@ reciprocal that is learned, the voxel's density is `n p q`.
 
 Complex images may have a training with real signals: only the real part of `x` is used.
 
-Both steps are part of the kernel, forth and back. The adjoint uses
-
-    dx = u - x Re<x, u> - i x Im<m, u> / Re<m, x>,   u = conj(p) ds / n
-
-so that maps can stand in a loss or in a network, and only the image is kept for it.
+Both steps are part of the equation, so that maps can stand in a loss or in a network,
+and only the image is kept for it.
 
 ## Memory
 
@@ -89,13 +91,8 @@ dictionary has more atoms by a factor for each.
 
 ## Card
 
-BlochSim's kernel (`src/blochsim/_perk_kernels.hpp`): a block of 64 threads with two voxels
-each has their inputs, already without length and phase, and 32 features (16 for the
-gradient) in shared memory, and keeps angles and sums in registers. Up to 32 inputs are
-made once a voxel; more are made again for each block of features. No kernel has a stack
-frame. BlochSim's split of a small launch among more blocks is left out.
-
-A40, the same volumes and memory as above:
+A40, the same volumes and memory as above, with the kernels written by hand (BlochSim's,
+`src/blochsim/_perk_kernels.hpp`):
 
 | | maps | gradient | dictionary | PyTorch |
 |---|---|---|---|---|
@@ -105,3 +102,18 @@ A40, the same volumes and memory as above:
 | K 5 real, 300 | 0.028 s, 256 MiB | 0.07 s, 640 MiB | 0.26 s, 321 MiB | 0.37 s |
 
 The errors of T1 and T2 are those of the processor.
+
+## The equation against the kernels written by hand
+
+Processor as above, 96 x 160 x 160 voxels, complex images, best of five runs (gradient: of
+three); ms, MiB at the peak beyond the image, results included:
+
+| | maps, by hand | maps, equation | gradient, by hand | gradient, equation |
+|---|---|---|---|---|
+| K 5 real, 1000 features | 273, 38 | 267, 38 | 509, 128 | 533, 94 |
+| K 5 complex, 1000 | 389, 38 | 319, 38 | 663, 94 | 665, 94 |
+| K 10 complex, 1000 | 466, 38 | 483, 38 | 1016, 188 | 1065, 188 |
+| K 5 real, 300 | 94, 38 | 89, 38 | 179, 94 | 177, 94 |
+
+Against double precision, over 25,600 of these voxels: maps 2.5e-7 to 8.3e-7 by the equation
+and 5.5e-7 to 9.9e-7 by hand, gradients 1.2e-6 to 1.0e-5 and 1.6e-6 to 7.6e-6.

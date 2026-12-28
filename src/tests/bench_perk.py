@@ -95,9 +95,11 @@ def timed(name, run, share=1):
 
 def in_pytorch(train, x, chunk=2**14):
     """The sums as products of matrices, some voxels at a time."""
-    made = train._on(x.device)
-    main = made["mean"]
-    main = torch.view_as_complex(main) if train.complex else main.to(x.dtype)
+    made = {
+        n: t.to(x.device, torch.complex64 if t.is_complex() else torch.float32)
+        for n, t in train._made.items()
+    }
+    main = made["main"].to(x.dtype)
     values = torch.empty(train.values, x[0].numel(), device=x.device)
     scale = torch.empty(x[0].numel(), dtype=x.dtype, device=x.device)
     for a in range(0, x[0].numel(), chunk):

@@ -642,12 +642,6 @@ def similar_library(kind: str) -> ctypes.CDLL | None:
     return lib
 
 
-def perk_library(kind: str) -> ctypes.CDLL | None:
-    """Parameters by regression with kernels (runtime/perk.h)."""
-    here = [ctypes.c_int32] if kind == "cpu" else []
-    return _module("perk", kind, [ctypes.c_void_p, *here])
-
-
 def moments_library(kind: str) -> ctypes.CDLL | None:
     """Draws of noise and covariances (runtime/moments.h)."""
     takes = [ctypes.c_void_p, ctypes.c_int32, *[ctypes.c_int32] * (kind == "cpu")]
@@ -673,8 +667,9 @@ def formula_library(kind: str) -> ctypes.CDLL | None:
         lib.mrlang_cuda_formula_most.restype = ctypes.c_int64
     if lib is not None and kind == "cpu":
         write, read = lib.mrlang_cpu_formula_write, lib.mrlang_cpu_formula_read
-        sizes = [ctypes.c_int64] * 5
+        sizes = [ctypes.c_int64] * 6
         write.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, *sizes]
+        write.argtypes += [ctypes.c_void_p] * 2
         write.restype = ctypes.c_void_p
         read.argtypes, read.restype = [ctypes.c_void_p] * 4, None
         lib.mrlang_cpu_formula_drop.argtypes = [ctypes.c_void_p]

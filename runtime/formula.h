@@ -40,6 +40,8 @@ enum Op : int32_t {
   ERF,
   ABS,
   FLOOR,
+  ROWS, // of table a, the numbers from `lists[b]` on: sums over its rows (`Table`)
+  PART, // number b of the node a, which is ROWS
   // Only steps from here on.
   STORE,  // register a to port b
   MULK,   // a k
@@ -76,9 +78,37 @@ enum What : int32_t {
   GIVES_NORMAL = 16, // Re(J^H J d), with no image on the way
 };
 
+/// Sums over the rows f of a table, as regressions with kernels and small networks have
+/// them, which would be too many nodes one by one:
+///
+///   y[p] = sum_f weight[f, p] shape(sum_d turns[f, d] x[d] + shift[f])
+struct Table {
+  const float *turns, *shift, *weight;
+  int64_t turns_row, turns_input, weight_row, weight_output; // distances
+  int32_t rows, inputs, outputs, shape;
+};
+static_assert(sizeof(Table) == 72);
+
+enum Shape : int32_t { COSINE, HYPERBOLIC, EXPONENTIAL, POSITIVE }; // COSINE: of turns
+
+/// What a step with a table computes, from registers that follow each other to such.
+enum Kind : int32_t {
+  VALUES = 0, // x -> y
+  FORTH = 1,  // x, dx -> dy
+  BACK = 2,   // x, and what y is weighted with -> what x is
+  ALSO = 4,   // and y behind these: the angles are the same
+};
+
+/// With a table, `few` of what comes first are needed, and of the values behind them those
+/// from the lower half of k's bits to the upper one.
 struct Step {
-  uint16_t op, to, a, b, c, unused;
+  uint16_t op, to, a, b, c, few;
   float k;
+};
+
+/// Those values, of a step's k.
+struct Range {
+  uint16_t from, to;
 };
 static_assert(sizeof(Step) == 16);
 
@@ -97,6 +127,14 @@ struct Task {
   int64_t n[4]; // voxels
   Array arrays[KNOWN];
   const Array *known;
+  const Array *apart; // for every contrast an array of its own, or null
+  const Table *tables;
+
+  const Array &of(const Port &p) const {
+    if (apart && (p.array == IMAGES || p.array == SIGNAL))
+      return apart[p.item]; // whose `item` is 0
+    return p.array < KNOWN ? arrays[p.array] : known[p.array - KNOWN];
+  }
 };
 
 } // namespace mrlang_formula

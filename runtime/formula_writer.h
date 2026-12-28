@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -24,6 +25,33 @@ struct Program {
 class Graph {
 public:
   std::vector<Node> nodes;
+  std::vector<std::vector<int>> lists; // what a ROWS is made of
+
+  int rows(int table, int kind, const std::vector<int> &of) {
+    const auto found = known.emplace(of, int(lists.size()));
+    if (found.second)
+      lists.push_back(of);
+    return keep({ROWS, table, found.first->second, kind, 0});
+  }
+  int part(int rows, int number) { return keep({PART, rows, number, -1, 0}); }
+
+  /// `then(a)` for all nodes that a node is made of; `chosen`: also what it chooses by.
+  template <class F> void arguments(const Node &n, bool chosen, F then) const {
+    if (n.op == CONST || n.op == LOAD)
+      return;
+    if (n.op == ROWS) {
+      for (int a : lists[n.b])
+        then(a);
+      return;
+    }
+    then(n.a);
+    if (n.op == PART)
+      return;
+    if (n.b >= 0)
+      then(n.b);
+    if (chosen && n.c >= 0)
+      then(n.c);
+  }
 
   int constant(double value) { return keep({CONST, -1, -1, -1, value}); }
   int load(int array, int item, int part) { return keep({LOAD, array, item, part, 0}); }
@@ -162,6 +190,7 @@ private:
     }
   };
   std::unordered_map<Node, int, Hash, Same> seen;
+  std::map<std::vector<int>, int> known;
 
   int keep(Node n) {
     if (n.op == CONST && n.value == 0)
@@ -217,9 +246,12 @@ private:
 class Writer {
 public:
   /// `outputs`: the real and the imaginary part of every contrast, -1 for none.
-  Writer(const Node *nodes, int count, const int32_t *outputs, int contrasts, int unknowns)
+  /// `parts`: of an unknown, two where it is complex.  `sizes`: inputs and outputs of
+  /// each table, and `lists` what the nodes with one take.
+  Writer(const Node *nodes, int count, const int32_t *outputs, int contrasts, int unknowns,
+         int parts, const int32_t *sizes, const int32_t *lists)
       : from(nodes, nodes + count), outputs(outputs, outputs + 2 * contrasts),
-        unknowns(unknowns), copies(count, -1) {}
+        unknowns(unknowns), parts(parts), sizes(sizes), lists(lists), copies(count, -1) {}
 
   /// The contrasts [first, first + images) as items from 0; false where a program would
   /// be too long.
@@ -249,11 +281,14 @@ private:
   Graph g;
   const std::vector<Node> from;
   const std::vector<int32_t> outputs;
-  const int unknowns;
+  const int unknowns, parts;
+  const int32_t *const sizes, *const lists;
   std::vector<int> copies;
   std::unordered_map<int, int> tangents;
   std::vector<Store> stores;
 
+  int inputs(const Node &n) const { return sizes[2 * n.a]; }
+  int outputs_of(const Node &n) const { return sizes[2 * n.a + 1]; }
   int or_zero(int i) { return i < 0 ? g.constant(0) : i; }
   void store(int node, int array, int item, int part) {
     stores.push_back({node, {array, item, part}});
@@ -275,20 +310,32 @@ private:
         continue;
       }
       bool ready = true;
-      for (int a : {n.c, n.b, n.a})
+      const auto want = [&](int a) {
         if (a >= 0 && copies[a] < 0)
           open.push_back(a), ready = false;
+      };
+      if (n.op == ROWS || n.op == PART) {
+        for (int d = 0; n.op == ROWS && d < inputs(n); ++d)
+          want(lists[n.b + d]);
+        if (n.op == PART)
+          want(n.a);
+        if (!ready)
+          continue;
+        std::vector<int> of;
+        for (int d = 0; n.op == ROWS && d < inputs(n); ++d)
+          of.push_back(copies[lists[n.b + d]]);
+        copies[i] = n.op == ROWS ? g.rows(n.a, VALUES, of) : g.part(copies[n.a], n.b);
+        open.pop_back();
+        continue;
+      }
+      for (int a : {n.c, n.b, n.a})
+        want(a);
       if (!ready)
         continue;
       copies[i] = g.make(n.op, copies[n.a], n.b < 0 ? -1 : copies[n.b], n.c < 0 ? -1 : copies[n.c]);
       open.pop_back();
     }
     return copies[root];
-  }
-
-  static void arguments(const Node &n, int (&to)[2]) {
-    const bool none = n.op == CONST || n.op == LOAD;
-    to[0] = none ? -1 : n.a, to[1] = none ? -1 : n.b;
   }
 
   /// The change of a node with that of the unknowns, -1 for none.
@@ -306,17 +353,32 @@ private:
         open.pop_back();
         continue;
       }
-      int of[2];
-      arguments(n, of);
       bool ready = true;
-      for (int k : {1, 0})
-        if (of[k] >= 0 && !tangents.count(of[k]))
-          open.push_back(of[k]), ready = false;
+      g.arguments(n, false, [&](int a) {
+        if (!tangents.count(a))
+          open.push_back(a), ready = false;
+      });
       if (!ready)
         continue;
       open.pop_back();
       int sum = -1;
-      if ((of[0] >= 0 && tangents[of[0]] >= 0) || (of[1] >= 0 && tangents[of[1]] >= 0)) {
+      if (n.op == ROWS) {
+        std::vector<int> of = g.lists[n.b];
+        bool any = false;
+        for (size_t d = 0, count = of.size(); d < count; ++d) {
+          any |= tangents[of[d]] >= 0;
+          of.push_back(or_zero(tangents[of[d]]));
+        }
+        tangents[i] = any ? g.rows(n.a, FORTH, of) : -1;
+        continue;
+      }
+      if (n.op == PART) {
+        tangents[i] = tangents[n.a] < 0 ? -1 : g.part(tangents[n.a], n.b);
+        continue;
+      }
+      const int of[2] = {n.a, n.b};
+      if ((n.a >= 0 && n.op != CONST && n.op != LOAD && tangents[n.a] >= 0) ||
+          (n.b >= 0 && n.op != CONST && n.op != LOAD && tangents[n.b] >= 0)) {
         const auto by = g.slopes(i);
         for (int k = 0; k < 2; ++k) {
           const int slope = k ? by.second : by.first;
@@ -339,9 +401,7 @@ private:
       if (i < 0 || !changes(i) || !seen.emplace(i, 1).second)
         continue;
       found.push_back(i);
-      int of[2];
-      arguments(g.nodes[i], of);
-      open.push_back(of[0]), open.push_back(of[1]);
+      g.arguments(g.nodes[i], false, [&](int a) { open.push_back(a); });
     }
     std::sort(found.begin(), found.end());
     return found;
@@ -351,10 +411,9 @@ private:
   bool changes(int i) {
     for (int k = int(moving.size()); k <= i; ++k) {
       const Node &n = g.nodes[k];
-      int of[2];
-      arguments(n, of);
-      moving.push_back((n.op == LOAD && n.a == UNKNOWNS) || (of[0] >= 0 && moving[of[0]]) ||
-                       (of[1] >= 0 && moving[of[1]]));
+      bool any = n.op == LOAD && n.a == UNKNOWNS;
+      g.arguments(n, false, [&](int a) { any |= moving[a] != 0; });
+      moving.push_back(any);
     }
     return moving[i];
   }
@@ -363,10 +422,29 @@ private:
 
   /// Hands what is known of `i` to its arguments: to `shared` what others use too.
   void pull(int i, int of_it, Sums &own, Sums &shared, const std::unordered_map<int, int> &users) {
-    int of[2];
-    arguments(g.nodes[i], of);
-    if (of[0] < 0)
+    const Node n = g.nodes[i];
+    if (n.op == CONST || n.op == LOAD)
       return;
+    if (n.op == PART) { // kept until all of them are there, which are used after it
+      Sums &to = users.at(n.a) > 1 ? shared : own;
+      to[~i] = of_it;
+      to.emplace(n.a, g.constant(0));
+      return;
+    }
+    if (n.op == ROWS) {
+      const std::vector<int> x = g.lists[n.b];
+      std::vector<int> all = x;
+      for (int p = 0; p < outputs_of(n); ++p) {
+        const auto found = own.find(~g.part(i, p));
+        all.push_back(found == own.end() ? g.constant(0) : found->second);
+      }
+      const int back = g.rows(n.a, BACK, all);
+      for (size_t d = 0; d < x.size(); ++d)
+        if (changes(x[d]))
+          add(users.at(x[d]) > 1 ? shared : own, x[d], g.part(back, int(d)));
+      return;
+    }
+    const int of[2] = {n.a, n.b};
     const auto by = g.slopes(i);
     for (int k = 0; k < 2; ++k) {
       const int slope = k ? by.second : by.first;
@@ -414,8 +492,8 @@ private:
         if (found != own.end())
           pull(cones[r][k], found->second, own, shared, users);
       }
-      for (int c = 0; c < unknowns; ++c) {
-        const int x = g.load(UNKNOWNS, c, 0);
+      for (int u = 0; u < unknowns * parts; ++u) {
+        const int c = u / parts, x = g.load(UNKNOWNS, c, u % parts);
         const auto found = own.find(x);
         if (matrix)
           store(found == own.end() ? g.constant(0) : found->second, DERIVATIVE,
@@ -440,9 +518,9 @@ private:
       if (found != shared.end())
         pull(order[k], int(found->second), shared, shared, users);
     }
-    for (int c = 0; c < unknowns; ++c) {
-      const auto found = shared.find(g.load(UNKNOWNS, c, 0));
-      store(found == shared.end() ? g.constant(0) : found->second, GRADIENT, c, 0);
+    for (int u = 0; u < unknowns * parts; ++u) {
+      const auto found = shared.find(g.load(UNKNOWNS, u / parts, u % parts));
+      store(found == shared.end() ? g.constant(0) : found->second, GRADIENT, u / parts, u % parts);
     }
   }
 
@@ -462,6 +540,10 @@ private:
   std::vector<Step> *steps = nullptr;
   std::vector<int> names[4]; // to, a, b, c of every step, before they have registers
   int next = 0;
+  /// Names whose registers follow each other, -1 for one that nobody reads.
+  std::vector<std::vector<int>> blocks;
+  std::vector<int> block_of; // a name's, or -1
+  std::unordered_map<int, std::vector<int>> parts_of; // a ROWS' that are needed
 
   void step(int op, int to, int a = -1, int b = -1, int c = -1, double k = 0) {
     steps->push_back({uint16_t(op), 0, 0, 0, 0, 0, float(k)});
@@ -480,15 +562,17 @@ private:
   }
 
   /// What has to be known before a node is.
-  int needs(int i, int (&to)[3]) const {
+  void needs(int i, std::vector<int> &to) const {
     const Node &n = g.nodes[i];
-    int count = 0;
+    to.clear();
     const auto want = [&](int a) {
       if (a >= 0 && !g.is(a))
-        to[count++] = a;
+        to.push_back(a);
     };
     if (n.op == LOAD || n.op == CONST)
-      return 0;
+      return;
+    if (n.op == ROWS || n.op == PART)
+      return g.arguments(n, true, want);
     const int at = product(n);
     if (at >= 0) {
       const Node &m = g.nodes[at ? n.b : n.a];
@@ -496,7 +580,6 @@ private:
     } else {
       want(n.a), want(n.b), want(n.c);
     }
-    return count;
   }
 
   /// The name that holds a node, a constant's made where it is used.
@@ -504,6 +587,7 @@ private:
     if (!g.is(i))
       return i;
     step(CONST, next, -1, -1, -1, g.of(i));
+    block_of.push_back(-1);
     return next++;
   }
 
@@ -514,6 +598,23 @@ private:
     if (n.op == LOAD) {
       ports.push_back({n.a, n.b, n.c});
       step(LOAD, i, int(ports.size()) - 1);
+      return;
+    }
+    if (n.op == ROWS) {
+      std::vector<int> in, out = parts_of[i];
+      for (int a : g.lists[n.b]) {
+        in.push_back(next++);
+        block_of.push_back(int(blocks.size()));
+        if (g.is(a))
+          step(CONST, in.back(), -1, -1, -1, k(a));
+        else
+          step(MULK, in.back(), a, -1, -1, 1);
+      }
+      for (int p : out)
+        if (p >= 0)
+          done[p] = 1, block_of[p] = int(blocks.size()) + 1;
+      blocks.push_back(std::move(in)), blocks.push_back(std::move(out));
+      step(ROWS, int(blocks.size()) - 1, int(blocks.size()) - 2, n.a, n.c);
       return;
     }
     done[i] = 0;
@@ -542,12 +643,57 @@ private:
     }
   }
 
+  /// Whether a node is made of `one`, itself or on the way.
+  bool made_of(int i, int one) const {
+    std::vector<int> open{i};
+    std::vector<char> seen(g.nodes.size(), 0);
+    while (!open.empty()) {
+      const int a = open.back();
+      open.pop_back();
+      if (a == one)
+        return true;
+      if (seen[a])
+        continue;
+      seen[a] = 1;
+      g.arguments(g.nodes[a], true, [&](int b) { open.push_back(b); });
+    }
+    return false;
+  }
+
+  /// Sums over a table and their derivative at the same place in one step, where the
+  /// derivative does not wait for them.
+  void joined(const std::vector<char> &needed) {
+    const int count = int(g.nodes.size());
+    std::vector<int> all;
+    for (int i = 0; i < count; ++i)
+      if (needed[i] && g.nodes[i].op == ROWS)
+        all.push_back(i);
+    for (int one : all) {
+      const Node v = g.nodes[one];
+      if (v.c != VALUES)
+        continue;
+      const std::vector<int> x = g.lists[v.b];
+      for (int other : all) {
+        const Node o = g.nodes[other];
+        const std::vector<int> &of = g.lists[o.b];
+        if ((o.c != FORTH && o.c != BACK) || o.a != v.a || !std::equal(x.begin(), x.end(), of.begin()) ||
+            made_of(other, one))
+          continue;
+        const int behind = o.c == BACK ? inputs(o) : outputs_of(o);
+        g.nodes[other].c |= ALSO;
+        for (Node &n : g.nodes)
+          if (n.op == PART && n.a == one)
+            n.a = other, n.b += behind;
+        break;
+      }
+    }
+  }
+
   /// The steps in the order in which the stores ask for them.
   bool scheduled(Program &out) {
     const int count = int(g.nodes.size());
     std::vector<char> needed(count, 0);
-    uses.assign(count, 0), done.assign(count, 0), partner.assign(count, -1);
-    std::vector<int> open;
+    std::vector<int> open, of;
     const auto use = [&](int i) {
       if (i < 0)
         return;
@@ -555,15 +701,29 @@ private:
       if (!needed[i])
         needed[i] = 1, open.push_back(i);
     };
-    for (const Store &s : stores)
-      if (s.port.array >= 0)
-        use(s.node);
-    while (!open.empty()) {
-      const Node n = g.nodes[open.back()];
-      open.pop_back();
-      if (n.op != LOAD && n.op != CONST)
-        use(n.a), use(n.b), use(n.c);
-    }
+    const auto mark = [&] {
+      needed.assign(count, 0), uses.assign(count, 0);
+      for (const Store &s : stores)
+        if (s.port.array >= 0)
+          use(s.node);
+      while (!open.empty()) {
+        const Node n = g.nodes[open.back()];
+        open.pop_back();
+        g.arguments(n, true, use);
+      }
+    };
+    mark();
+    if (!g.lists.empty())
+      joined(needed), mark();
+    done.assign(count, 0), partner.assign(count, -1), block_of.assign(count, -1);
+    for (int i = 0; i < count; ++i)
+      if (needed[i] && g.nodes[i].op == PART) {
+        const Node &n = g.nodes[i], &r = g.nodes[n.a];
+        auto &all = parts_of[n.a];
+        const int own = (r.c & 3) == BACK ? inputs(r) : outputs_of(r);
+        all.resize(own + (r.c & ALSO ? outputs_of(r) : 0), -1);
+        all[n.b] = i;
+      }
     std::unordered_map<int, int> sines;
     for (int i = 0; i < count; ++i)
       if (needed[i] && g.nodes[i].op == SIN)
@@ -586,9 +746,9 @@ private:
           open.pop_back();
           continue;
         }
-        int of[3];
         bool ready = true;
-        for (int k = needs(i, of); k-- > 0;)
+        needs(i, of);
+        for (int k = int(of.size()); k-- > 0;)
           if (!done[of[k]])
             open.push_back(of[k]), ready = false;
         if (ready)
@@ -603,11 +763,31 @@ private:
     return out.ports.size() < 65536 && registers(out);
   }
 
+  struct Ends {
+    uint16_t few;
+    Range values;
+  };
+  /// Which of a table step's results are read.
+  Ends ends_of(const std::vector<int> &out, int kind, int table) const {
+    const int first = (kind & 3) == BACK ? sizes[2 * table] : sizes[2 * table + 1];
+    Ends ends{0, {uint16_t(out.size() - first), 0}};
+    for (int i = 0; i < int(out.size()); ++i) {
+      if (out[i] < 0)
+        continue;
+      if (i < first)
+        ends.few = uint16_t(i + 1);
+      else
+        ends.values.from = std::min(ends.values.from, uint16_t(i - first)),
+        ends.values.to = uint16_t(i - first + 1);
+    }
+    return ends;
+  }
+
   /// A register for every name from its first step to its last.
   bool registers(Program &out) {
     const auto read = [&](size_t s, int k) { // a name, not the number of a port
       const int op = out.steps[s].op;
-      return names[k][s] >= 0 && !(op == LOAD && k == 1) && !(op == STORE && k == 2) &&
+      return op != ROWS && names[k][s] >= 0 && !(op == LOAD && k == 1) && !(op == STORE && k == 2) &&
              !(op == SINCOS && k == 3);
     };
     std::vector<int> last(next, -1), at(next, -1), free;
@@ -615,7 +795,35 @@ private:
       for (int k = 1; k < 4; ++k)
         if (read(s, k))
           last[names[k][s]] = int(s);
+    for (size_t s = 0; s < out.steps.size(); ++s)
+      if (out.steps[s].op == ROWS)
+        for (int name : blocks[names[1][s]])
+          last[name] = int(s);
+    std::vector<int> begins(blocks.size(), -1); // the first register of a block
+    // Registers that follow each other: the first free ones, or new ones.
+    const auto together = [&](int b) {
+      const int size = int(blocks[b].size());
+      std::sort(free.begin(), free.end());
+      size_t from = 0, i = 0;
+      for (; i < free.size() && int(i - from) < size; ++i)
+        if (i > from && free[i] != free[i - 1] + 1)
+          from = i;
+      if (int(i - from) == size) {
+        begins[b] = free[from];
+        free.erase(free.begin() + from, free.begin() + from + size);
+      } else {
+        begins[b] = out.registers, out.registers += size;
+      }
+      for (int k = 0; k < size; ++k)
+        if (blocks[b][k] >= 0)
+          at[blocks[b][k]] = begins[b] + k;
+    };
     const auto taken = [&](int name) {
+      if (block_of[name] >= 0) {
+        if (begins[block_of[name]] < 0)
+          together(block_of[name]);
+        return uint16_t(at[name]);
+      }
       if (free.empty())
         free.push_back(out.registers++);
       at[name] = free.back(), free.pop_back();
@@ -623,6 +831,22 @@ private:
     };
     for (size_t s = 0; s < out.steps.size(); ++s) {
       Step &q = out.steps[s];
+      if (q.op == ROWS) {
+        const int in = names[1][s], to = names[0][s];
+        together(to); // apart from what is read
+        q.to = uint16_t(begins[to]), q.a = uint16_t(begins[in]);
+        q.b = uint16_t(names[2][s]), q.c = uint16_t(names[3][s]);
+        const std::vector<int> &out_of = blocks[to];
+        const Ends ends = ends_of(out_of, q.c, names[2][s]);
+        q.few = ends.few;
+        std::memcpy(&q.k, &ends.values, sizeof q.k);
+        for (int name : blocks[in])
+          free.push_back(at[name]);
+        for (size_t k = 0; k < blocks[to].size(); ++k)
+          if (blocks[to][k] < 0)
+            free.push_back(begins[to] + int(k));
+        continue;
+      }
       uint16_t *const to[4] = {&q.to, &q.a, &q.b, &q.c};
       for (int k = 1; k < 4; ++k)
         if (names[k][s] >= 0)
