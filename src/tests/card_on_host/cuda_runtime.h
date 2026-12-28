@@ -223,6 +223,9 @@ inline unsigned __brev(unsigned x) {
 
 inline float cospif(float x) { return float(std::cos(x * 3.14159265358979323846)); }
 inline float sinpif(float x) { return float(std::sin(x * 3.14159265358979323846)); }
+#ifdef __APPLE__ // glibc has it, as a card does
+inline void sincosf(float x, float *sine, float *cosine) { *sine = std::sin(x), *cosine = std::cos(x); }
+#endif
 inline void sincospif(float x, float *sine, float *cosine) {
   *sine = std::sin(3.14159265358979 * x), *cosine = std::cos(3.14159265358979 * x);
 }
