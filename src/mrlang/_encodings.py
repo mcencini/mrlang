@@ -1134,8 +1134,9 @@ def FieldCorrected(  # noqa: N802
     readout (``_line_times.py``).
 
     Where the encoding has a basis over the frames and the time is that of the frame
-    alone (echoes, ``(frames, 1, ...)``), it is the encoding with a few more coefficients
-    behind a small matrix for every voxel (``_voxel_basis.py``), within ``tolerance``.
+    alone (echoes, ``(frames, 1, ...)``), it is the encoding with a few more
+    coefficients behind a small matrix for every voxel (``_voxel_basis.py``), within
+    ``tolerance``.
 
     Else it is approximated by time segments, ``sum_l diag(b_l) E diag(c_l)``
     (see ``Segmented``): as few as keep the phase of every voxel and sample
