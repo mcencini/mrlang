@@ -1633,7 +1633,11 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
      << "\tf.coils = (size_t)" << size(made.empty() ? maps.arg : made[0], 0) << ";\n"
      << "\tf.src = (const cplx*)a0 + o0;\n\tf.dst = (cplx*)a" << out << " + o" << out << ";\n"
      << "\tf.adds = keeps();\n\n";
-  emitAble(os, true, true);
+  // The planes and the maps made on the way are a processor's.
+  const bool card = made.empty() && !lead;
+  emitAble(os, true, true, card);
+  if (card)
+    os << "#ifndef MRLANG_LINES_LIBRARY\n\tif (queried())\n\t\treturn fold_able(f);\n\n#endif\n";
   os << "\tEnds* const ends = ends_for(f.N[0] * f.N[1] * f.nx);\n\n"
      << "\tf.last = last_of(ends, true, 0);\n\n";
   if (!made.empty()) {

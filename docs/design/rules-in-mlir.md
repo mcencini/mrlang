@@ -377,8 +377,11 @@ coils are part of its last pass. What the generated way still lacks, in the orde
    `ShotSense` takes the generated normal of a shot at rest on a card for all lines with maps in
    full: with random lines 53.0 ms and 157 MiB for 74.8 and 262 by hand, turned about one axis,
    12 coils; with regular ones 25.9 and 157 for 30.7 and 131, 32 coils 40.4 for 51.3. The 26 MiB
-   more are a second volume: a normal of many coils reads the image again for each batch of
-   them, so cannot write over it. With the generated rotations as well, which leave out shears
+   more were a second volume: a normal of many coils read the image again for each batch of
+   them, so could not write over it. Since 2026-12-28 the kernel for regular lines takes all
+   coils through some of the short lines instead, which nobody else reads, and writes the answer
+   where the image was (`shared_in_place` in `fold.cuh`): by count one volume less for the
+   shots, 105 MiB. On a card it is not timed yet. With the generated rotations as well, which leave out shears
    that move nothing too and have 128 registers a thread for lengths such as 432 and 496, not 96:
    21.6 ms with 12 coils and 35.9 with 32, 157 MiB; the first call with new poses 7 ms more. (The
    plain kernel, which the first call tries beside the other, read the three numbers of a
