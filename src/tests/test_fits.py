@@ -183,14 +183,15 @@ def test_how_many_places_a_card_fits_at_once():
     """Of the volumes timed on an A40 the faster way, and what fits into a budget."""
 
     def size(places, plane, budget=8 << 30):
-        return extension().fits_at_once(places, plane, 8, 8, 6.0, budget)
+        said = (0, 1, 2), (places, plane, plane), 8, 8, 0, 0, False, False, False
+        return extension().fits(said, (True, 1, 60, 6.0, budget), -1, -1)
 
-    assert size(192, 192 * 192) == 48
-    assert size(96, 128 * 128) == 48
-    assert size(32, 192 * 192) == 16
+    assert size(192, 192) == 48
+    assert size(96, 128) == 48
+    assert size(32, 192) == 16
     one = 8 * 192 * 192 * (8 + 8 * 8)
-    assert size(192, 192 * 192, 10 * one) <= 10
-    assert size(192, 192 * 192, 0) == 1
+    assert size(192, 192, 10 * one) <= 10
+    assert size(192, 192, 0) == 1
 
 
 PRIORS = {
