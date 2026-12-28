@@ -53,14 +53,17 @@ Where the sums and their derivative are needed for the same `x`, and the derivat
 wait for the sums, they are one step, as the angles are the same.
 
 A processor takes the rows one after another for four registers of voxels, whose sums stay
-in the first cache. A card's thread takes 16 rows at a time for one or two voxels, in
+in the first cache. A card's thread takes 16 or 32 rows at a time for one or two voxels, in
 registers; a block first copies the next 1024 numbers of the table to its shared memory, so
 that its threads read the global memory once between them. Nothing that has the size of rows
 times voxels exists.
 
-The fewer registers an equation needs, the more voxels a block of threads works on. So of
-the numbers a step needs, the one that takes the most steps to come to is worked out first:
-a long sum then adds up as it goes, and its terms do not wait for each other.
+The fewer registers a program needs, the more voxels are on a card at a time. Two rules keep
+them few. Of the numbers a step needs, the one that takes the most steps to come to is
+worked out first: a long sum then adds up as it goes, and its terms do not wait for each other.
+And beside a table's rows it costs nothing to read an image again, so what was read is not
+kept for longer than 16 steps (`read_again`). The regression with 10 complex contrasts needs
+32 registers a voxel, and 65 with its gradient, where all that is read would take 20 alone.
 
 `tools.PERK` is written this way ([perk.md](perk.md)).
 
