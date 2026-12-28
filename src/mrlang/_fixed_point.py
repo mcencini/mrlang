@@ -326,7 +326,12 @@ class _Implicit(Once):
             return _mixed(pull, d, total, *how) if found is None and mixing else found
 
         iters, tol = owner.backward_iters, owner.backward_tol
-        total, count = _summed(pull, grads, ours, iters, tol, rest)
+        total = count = None
+        if tol == 0 and iters > 0 and not mixing:
+            how = ctx.recorded, begin, ctx.source, grads, iters
+            total, count = _tape.settled(*how), iters
+        if total is None:
+            total, count = _summed(pull, grads, ours, iters, tol, rest)
         owner.backward_iterations = max(owner.backward_iterations, count)
         return (None, None, None, None, *total)
 
