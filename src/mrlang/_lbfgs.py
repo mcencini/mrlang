@@ -123,7 +123,7 @@ def _fitted(loss: Misfit, x: torch.Tensor, limits, monitor) -> torch.Tensor:
                     x,
                 )
         with _stream.reserve(b, held + _stream.to_come(b, N)):
-            laid = _layout.plan(N, inside, b, None, iters, True) if plain else None
+            laid = _layout.plan(N, inside, b, None, iters) if plain else None
             if laid is not None:
                 order, inside = laid
                 there = order.there(x)

@@ -62,10 +62,12 @@ def normals(op, parts) -> list[LinearOperator]:
 
 
 def _joined(parts) -> list[LinearOperator] | None:
-    from ._autograd import live
+    from ._autograd import by_field, live
 
     flat = _written(parts)
     for i, (f, g) in enumerate(itertools.pairwise(flat)):
+        if by_field(f) or by_field(g):
+            continue
         if type(f) is type(g) is LineTimes and f.own is g.own:
             if f.adjoint and not g.adjoint:
                 N = LineTimesNormal(g.own, g.ishape)

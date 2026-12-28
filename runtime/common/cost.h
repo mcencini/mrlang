@@ -302,18 +302,6 @@ inline bool turned(int64_t places, const Shape &plane, int64_t coils, int64_t co
   return applications * gain * coils * count > each * (coils + 3 * count);
 }
 
-/// Whether coil maps that such a solve wants in another order are gathered a few
-/// places at a time from where they lie, and not copied.
-///
-/// Gathering takes about 2 ns more for a voxel of a coil in every product (4 cores,
-/// 256^3 with 4 coils and 192^3 with 8), against 5 for each of `count` coefficients
-/// in a whole iteration.  So it is right where it is lost beside them, where the
-/// products of a place follow one another (`inside`) and share it, or where a copy
-/// would take more than half of the budget.
-inline bool scattered(int64_t count, int64_t copy, int64_t budget, bool inside) {
-  return inside || 2.0 <= 0.1 * 5.0 * count || 2 * copy > budget;
-}
-
 /// Whether a solve on a card copies the coil maps, `copy` bytes, once into the order of the
 /// planes that stay in its cache, and not a few places at a time in every product: from
 /// three products on, and where the copy and two images take an eighth at most of what may

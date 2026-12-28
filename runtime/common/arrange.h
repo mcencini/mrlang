@@ -37,7 +37,6 @@ struct Product {
 struct Prior {
   uint32_t across = 0;  // the axes along which it looks from one voxel to another
   bool whole = false;   // it has arrays for the whole image
-  bool follows = false; // its step follows a product place by place (sweep.h)
 };
 
 struct Solve {
@@ -161,7 +160,7 @@ inline bool apart_on_card(const Product &p, const Solve &s, const Products &one,
                          {int64_t(own), int64_t(whole)}) == 0;
 }
 
-enum class Maps : int { AsTheyLie, Copied, Gathered, Lent };
+enum class Maps : int { AsTheyLie, Copied, Lent };
 
 /// All places at once on a card, in the order of its planes: with a `copy` of the maps in
 /// that order, or the maps turned where they lie and back (`lend`: nobody looks at them
@@ -176,26 +175,13 @@ inline Maps turned_on_card(int64_t applications, int64_t copy, int64_t points, i
   return lend && lent ? Maps::Lent : Maps::AsTheyLie;
 }
 
-/// All places at once in the order of the product, on a processor: with a copy of the
-/// maps, read once a product, or gathered a few places at a time from where they lie,
-/// once for all products of a place that follow one another.  `trips`: nothing in the
-/// solver's loop asks for a whole image.
-inline Maps ordered(const Product &p, const std::vector<Prior> &priors, const Solve &s, bool trips,
-                    Asked order, Asked gathered) {
-  if (!turned(p, s, order))
-    return Maps::AsTheyLie;
-  const int64_t copy = cost::COMPLEX * p.coils * cost::entries(p.image) / p.count;
-  if (gathered != OPEN)
-    return !gathered ? Maps::Copied : p.phased ? Maps::AsTheyLie : Maps::Gathered;
-  const bool inside = trips && std::all_of(priors.begin(), priors.end(), [&](const Prior &q) {
-                        return q.follows && !looks(q.across, p);
-                      });
-  if (!cost::scattered(p.count, copy, s.budget, inside))
-    return Maps::Copied;
-  if (!p.phased)
-    return Maps::Gathered;
-  return 2 * copy > s.budget ? Maps::AsTheyLie : Maps::Copied; // it goes into a copy
-}
+/// All places at once in the order of the product, on a processor.  The coil maps are
+/// gathered a few places at a time from where they lie, and with a phase of the image
+/// multiplied by it there: a copy in this order takes as many images as there are coils
+/// and is no faster.  4 cores, FISTA with wavelets along all three axes, 128^3 with 8
+/// coils: 354 ms and 3 images against 371 and 11; with a phase of 96 x 128 x 128 224 and
+/// 218 ms; two shots with a phase each 351 and 356 ms, 4 and 16 images.
+inline bool ordered(const Product &p, const Solve &s, Asked order) { return turned(p, s, order); }
 
 } // namespace mrlang::arrange
 

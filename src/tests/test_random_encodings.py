@@ -306,7 +306,7 @@ def draw(seed, frames=()):
     at["threads"] = r.choice([1, 2, 4])
     # What the cost formulas would choose, chosen here.
     at["short"] = r.choice(["", "", "0", "1"])
-    at["scattered"] = r.choice([None, None, True, False])
+    r.choice([None, None, True, False])  # so that seeds stay what they were
     at["together"] = r.choice([None, None, True, False])
     return at, a
 
@@ -379,15 +379,15 @@ def chosen(at, entries: int):
     memory = contextlib.nullcontext()
     if at["budget"] is not None:
         memory = mr.memory(budget=int(8 * at["budget"] * entries))
-    ways = _layout.SCATTERED, _encodings._ITEMS_TOGETHER
+    together = _encodings._ITEMS_TOGETHER
     try:
-        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = at["scattered"], at["together"]
+        _encodings._ITEMS_TOGETHER = at["together"]
         os.environ.update({k: v for k, v in env.items() if v})
         torch.set_num_threads(at["threads"])
         with memory:
             yield
     finally:
-        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = ways
+        _encodings._ITEMS_TOGETHER = together
         torch.set_num_threads(threads)
         for k, v in old.items():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -734,17 +734,13 @@ def _off(N, b, lam=1.0):
     return float((mr.cg(N, b, lam=lam, iters=ITERS) - want).norm() / want.norm())
 
 
-@pytest.mark.parametrize("scattered", [False, True])
 @pytest.mark.parametrize("volumes", [None, 2, 8, 40])
 @pytest.mark.parametrize("lines", ["", "0"])
 @pytest.mark.parametrize("shape", [(8, 8, 8), (6, 8, 10), (10, 6, 8)])
-def test_maps_read_as_they_lie_are_each_slabs_own(
-    scattered, volumes, lines, shape, monkeypatch
-):
+def test_maps_read_as_they_lie_are_each_slabs_own(volumes, lines, shape, monkeypatch):
     """Coil maps not copied into a new order of the axes, for a few coils at a time
     and for kernels that read them in order."""
     monkeypatch.setattr(_layout, "ORDERED", True)  # with many threads it does not pay
-    monkeypatch.setattr(_layout, "SCATTERED", scattered)
     if lines:
         monkeypatch.setenv("MRLANG_LINES", lines)
     g = torch.Generator().manual_seed(3)

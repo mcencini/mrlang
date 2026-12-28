@@ -695,8 +695,9 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    place run before the next one: that is Anderson, Tamir et al., one readout
    place after the other, found by the general rule.  A shift that differs from
    one iteration to the next along the places ends a trip (`sweep.h`).
-5. **Maps read as they lie** (`Step.gather`, `_cost.scattered`): eight places at
-   a time are brought into the kernel's order, in place of a second copy.
+5. **Maps read as they lie** (`Step.gather`): eight places at a time are brought
+   into the kernel's order, times a phase of the image where there is one.  A
+   processor makes no copy of the maps (`arrange::ordered`).
 6. **Conjugate gradients and ADMM** by the same two rules (`Cpu::joins`,
    `Cpu::trips`).  The new direction, the product with it and their scalar
    product are one trip, the step along the residual another: a scalar that a

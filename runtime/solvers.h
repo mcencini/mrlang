@@ -41,12 +41,18 @@ enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3, LINES = 4 };
 /// Buffers a step names: the operator's own input and output, or a number.
 enum : int32_t { INPUT = -1, OUTPUT = -2 };
 
+constexpr int MAX_RANK = 8;
+
 /// The weight that starts at argument `at`, of `rank` axes, the second being
 /// the places, and `bytes` an entry; its strides, counted in `unit` bytes, say
 /// how it lies.  Without the last axis of a pair, which is contiguous.
 struct Gather {
   int64_t at, rank, bytes, unit;
   int64_t dims; // of the argument: rank, and one more for a pair
+  /// Null, or a volume of complex numbers that multiplies every coil, with the strides
+  /// of the weight's axes from the second on, counted in entries.
+  const Complex<float> *times;
+  int64_t by[MAX_RANK];
 };
 
 /// One step.  Mirrors _native.Step in Python.
@@ -431,7 +437,6 @@ enum ProxKind : int32_t {
   PROX_BOX = 12,        // both parts of z between `weight` and `high`
 };
 
-constexpr int MAX_RANK = 8;
 
 struct Prox {
   int32_t kind, rank;
