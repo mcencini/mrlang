@@ -458,11 +458,19 @@ def test_random_solves_are_the_written_out_iterations(some):
 
 #: Differentiated at one fixed shift these were 0.5 to 8 times their own size off.
 LONG = [5, 7, 10, 19, 20, 22, 30, 47, 56, 87, 139]
+#: Too far off, at the size of an image, while its momentum was given up too often.
+LARGE = [970006, 970014, 970074, 970116]
 
 
 @pytest.mark.parametrize("seed", [*LONG, *range(5)])
 def test_the_gradient_of_a_long_solve(seed):
     off, close, how = long_gap(seed)
+    assert off < close, (off, how)
+
+
+@pytest.mark.parametrize("seed", LARGE)
+def test_the_gradient_of_a_long_solve_of_an_image(seed):
+    off, close, how = long_gap(seed, runs=2, sides=(64, 80, 96))
     assert off < close, (off, how)
 
 

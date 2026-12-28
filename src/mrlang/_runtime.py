@@ -591,11 +591,6 @@ def inr_library(kind: str) -> ctypes.CDLL | None:
     return lib
 
 
-def shots_library(kind: str) -> ctypes.CDLL | None:
-    """The lines that a shot reads of an image, on a card (runtime/shots.h)."""
-    return _module("shots", kind, [ctypes.c_void_p])
-
-
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
     lib = _module("sampled", kind, [ctypes.c_void_p])
@@ -632,6 +627,12 @@ def dictionary_library(kind: str) -> ctypes.CDLL | None:
         made = lib.mrlang_cpu_dictionary_atoms
         made.argtypes, made.restype = [ctypes.c_void_p, ctypes.c_int32], ctypes.c_int64
     return lib
+
+
+def perk_library(kind: str) -> ctypes.CDLL | None:
+    """Parameters by regression with kernels (runtime/perk.h)."""
+    here = [ctypes.c_int32] if kind == "cpu" else []
+    return _module("perk", kind, [ctypes.c_void_p, *here])
 
 
 def trains_library() -> ctypes.CDLL | None:
@@ -1502,7 +1503,8 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     run.keeps = plain  # what `lines` points at
     # The others do not know the question, and would run.
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
-    run.in_place = in_place if "mri.ramp" in text and knows else None
+    answers = "mri.ramp" in text or "mri.fold" in text  # turns.cuh, fold.cu
+    run.in_place = in_place if answers and knows else None
     return run
 
 

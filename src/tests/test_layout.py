@@ -4,7 +4,7 @@ answer as with the arrays left as they are, whatever the solver and prior."""
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _call, _cost, _layout, _runtime, _stream
+from mrlang import _call, _layout, _runtime, _stream
 from mrlang._coils import Made
 
 
@@ -311,7 +311,7 @@ def test_when_the_maps_are_copied():
         """For so many bytes of maps, 8 GiB, and a prior that looks along ``across``."""
         image = (256, 256, 256) if count == 1 else (256, count, 256, 256)
         coils = maps // (8 * 256**3)
-        product = (order, image, coils, count, 0, 0, False, phased)
+        product = (order, image, coils, count, 0, 0, False, phased, False)
         priors = ((sum(1 << a for a in across), False, True),)
         solve = (False, 4, 50, 0.0, 8 * G)
         return _call.extension().ordered(product, priors, solve, trips, -1, -1)
@@ -343,10 +343,20 @@ def test_the_axes_along_which_a_prior_looks():
 
 def test_a_card_copies_the_maps_where_much_more_is_free():
     maps, points = 1 << 30, 256**3  # 8 coils: 1 GiB, and two images of 128 MiB
-    assert _cost.copied_on_card(10, maps, points, 10 << 30)
-    assert not _cost.copied_on_card(10, maps, points, 9 << 30)
-    assert _cost.lent_on_card(5) and not _cost.lent_on_card(2)
-    assert not _cost.copied_on_card(2, maps, points, 40 << 30)  # few products
+    as_they_lie, copied, lent = 0, 1, 3
+
+    def way(applications, spare, copies=True, lend=False, asked=-1):
+        given = applications, maps, points, spare << 30, copies, lend, asked
+        return _call.extension().turned_on_card(*given)
+
+    assert way(10, 10) == copied
+    assert way(10, 9) == as_they_lie
+    assert way(2, 40) == as_they_lie  # few products
+    assert way(10, 10, copies=False) == as_they_lie
+    assert way(5, 9, lend=True) == way(5, 40, copies=False, lend=True) == lent
+    assert way(2, 40, lend=True) == way(5, 40, lend=True, asked=0) == as_they_lie
+    assert way(2, 40, lend=True, asked=2) == lent
+    assert way(10, 40, copies=False, lend=True, asked=1) == copied
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2])

@@ -12,13 +12,12 @@
  * - Maps, and phase encodes that all lie `step` apart: the pieces of a line fall on each
  *   other before a transform that is as many times shorter (`Folding` of lined.cuh, for
  *   the processor).  A block has its part of the image in shared memory for all coils, and
- *   on the way back their sum.  This is `k_halve` and `k_unfold` of runtime/cuda/shots.cu
- *   with a fast transform in the place of the small matrix.
+ *   on the way back their sum.  bartorch folds so as well (src/csrc/ops/rows.cu), with
+ *   a small matrix in the place of the fast transform.
  * - Maps kept as k-space kernels: a block transforms the image once.  A coil's value at
  *   a phase encode is a sum over its kernel's few frequencies of that spectrum, which
- *   stays in shared memory while the coils pass; no map is made.  This is `k_meet` and
- *   `k_part` of runtime/cuda/shots.cu, after src/csrc/ops/rows.cu of bartorch, in one
- *   block with the transform.
+ *   stays in shared memory while the coils pass; no map is made.  This is after
+ *   src/csrc/ops/rows.cu of bartorch, in one block with the transform.
  *
  * What says where the lines lie is sorted on the host for every call and sent along.
  */

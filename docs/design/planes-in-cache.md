@@ -357,7 +357,7 @@ for all of it (512 and 864 MiB): `MRLANG_PLACES=0`.
     total variation at 192^3 53.5 to 39.0, the same images. The maps are there twice then, 402 to
     1682 MiB and 298 to 784, so it is done only where it is asked for, by
     `mr.memory(copies=True)`, and the copy is an eighth at most of what is free for speed
-    (`cost.h`, `copied_on_card`). Low memory comes first: four times as much for a quarter of
+    (`arrange.h`, `turned_on_card`). Low memory comes first: four times as much for a quarter of
     the time is no default.
 
   - *A few places at a time, the maps in 32 bits* (`_layout.rounded`, no more memory). Turned in

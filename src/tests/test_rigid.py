@@ -7,16 +7,13 @@ import pytest
 import torch
 from mrlang import _rigid
 from mrlang._rigid import _split, _turning, shear_passes
-from mrlang._runtime import shots_library
 from test_algebra import cplx, rel
 
 DEVICES = [
     pytest.param(
         kind,
         marks=pytest.mark.skipif(
-            kind == "cuda"
-            and (not torch.cuda.is_available() or shots_library(kind) is None),
-            reason="no card, or no shots module for it",
+            kind == "cuda" and not torch.cuda.is_available(), reason="no card"
         ),
     )
     for kind in ("cpu", "cuda")
@@ -462,7 +459,6 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     """What runs for a shot at rest is the kernel the compiler makes."""
     from mrlang import _cost
 
-    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "0")  # a card asks with kernels
     monkeypatch.setattr(_cost, "columned", lambda *a: True)  # small as it is
     monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     g = torch.Generator().manual_seed(5)
@@ -492,26 +488,24 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     if not any(t["normal"] for t in E._still.shots):
         pytest.skip("a library without these forms (tools/build_lines.py)")
     assert rel(got, A.H(A(x))) < 1e-5
-    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
     assert rel(got, A.N(x)) < 1e-5
 
 
 @pytest.mark.parametrize("more", ["", "kernels", "slices"])
 def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
-    """Step by step, a coil at a time, a processor has the same answers."""
-    if device != "cpu":
-        pytest.skip("a card has its own module")
+    """Step by step, a coil at a time, the answers are the same."""
     coils, given = maps(device), {"masks": masks("random")}
     if more == "kernels":
-        coils = cplx(COILS, 4, 5, 6, seed=1)
+        coils = cplx(COILS, 4, 5, 6, seed=1).to(device)
         given |= {"kernels": True, "image_shape": SHAPE}
     elif more == "slices":
         where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
         given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
         given["weights"] = cplx(SHOTS, 4, seed=4)
     A = mr.ShotSense(coils, voxel_size=VOXEL, **given).posed(*poses())
-    x, y = cplx(*A.ishape, seed=6), cplx(*A.oshape, seed=7)
-    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
+    x, y = (cplx(*s, seed=6).to(device) for s in (A.ishape, A.oshape))
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
     by_kernels = A(x), A.H(y), A.N(x)
     monkeypatch.setattr(_rigid, "_written", lambda *_: False)
     for a, b in zip(by_kernels, (A(x), A.H(y), A.N(x)), strict=True):
