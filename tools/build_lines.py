@@ -280,9 +280,10 @@ def host(
                 link = ["-shared", "-s", "-static", str(runtime_implib(work, level))]
             else:
                 link = [*build_modules.LINK, "-lm"]
-            subprocess.run(
-                [str(cxx), *map(str, objs), *link, "-o", str(tmp)], check=True
-            )
+            # Named in a file: 900 of them are more than a command of Windows holds.
+            named = work / f"objects.{level}.txt"
+            named.write_text("\n".join(f'"{obj.as_posix()}"' for obj in objs))
+            subprocess.run([str(cxx), f"@{named}", *link, "-o", str(tmp)], check=True)
             if target.name not in FOREIGN:
                 subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
             os.replace(tmp, dst)
