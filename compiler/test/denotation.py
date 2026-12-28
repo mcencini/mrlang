@@ -17,8 +17,7 @@ there are and their weights.  The tables of the folds that lead to short transfo
 Samples off the grid are given as ``Samples``: what the convolution that ``A^H A`` is
 multiplies the frequencies by (``mri.transfer``) is made from their places and weights.
 
-Not covered: the matrix a sum over segments leaves in ``mri.nufft`` (its operand does
-not say which) and what a kernel does with any of it.
+Not covered: what a kernel does with any of it.
 """
 
 from __future__ import annotations
@@ -837,15 +836,17 @@ class Meaning:
         """An operator that is another one in every unit."""
         return Operator(lambda x: make().there(x), lambda y: make().back(y))
 
-    def _mri_nufft(self, step, samples, *sizes):
+    def _mri_nufft(self, step, samples, *rest):
         a, lead = step.attrs, len(ends(step.types[0])[0]) - len(samples.image)
         assert a["axes"] == [lead + i for i in range(len(samples.image))]
         assert a.get("parity", []) == [lead + i for i in samples.parity]
         assert a.get("periodic", []) == [lead + i for i in samples.periodic]
         assert a.get("centered", False) == samples.centered
-        if a.get("basis", False) != (samples.basis is not None):
-            raise NotImplementedError("the weights of a sum as a basis")
-        return samples.operator()
+        assert a.get("basis", False) == (samples.basis is not None)
+        along = rest[a["operandSegmentSizes"][1] :]
+        if not along:
+            return samples.operator()
+        return self._side_by_side([samples.operator()], along, adds=True)
 
     def _mri_transfer(self, step, samples):
         assert step.attrs.get("basis", False) == (samples.basis is not None)
@@ -1074,14 +1075,22 @@ class Meaning:
     def _mri_fold(self, step, to, onto, phases):
         return fold(to, onto, phases, step.attrs["axis"])
 
-    def _side_by_side(self, step, terms):
-        """Along an axis in front; ``repeat`` and ``sum`` leave it out."""
-        repeat, adds = (step.attrs.get(a, False) for a in ("repeat", "sum"))
+    def _side_by_side(self, terms, along=(), repeat=False, adds=False):
+        """Along an axis in front; ``repeat`` and ``adds`` leave it out.  ``along``:
+        what is applied to the output of each before it is added."""
 
         def there(x):
-            many = len(terms) if len(terms) > 1 or repeat else len(x)
-            of = terms if len(terms) == many else terms * many
-            y = [t.there(x if repeat else x[i]) for i, t in enumerate(of)]
+            known = {len(of) for of in (terms, along) if len(of) > 1}
+            assert len(known) < 2 and (adds or not along)
+            many = known.pop() if known else 1 if repeat else len(x)
+            y = [
+                terms[i % len(terms)].there(x if repeat else x[i]) for i in range(many)
+            ]
+            y = (
+                [along[i % len(along)].there(z) for i, z in enumerate(y)]
+                if along
+                else y
+            )
             return sum(y) if adds else np.stack(y)
 
         def back(y):
@@ -1090,9 +1099,13 @@ class Meaning:
         return Operator(there, back)
 
     def _mri_batch(self, step, *terms):
-        return self._side_by_side(step, list(terms))
+        repeat, adds = (step.attrs.get(a, False) for a in ("repeat", "sum"))
+        return self._side_by_side(terms, (), repeat, adds)
 
-    _mri_each = _mri_batch
+    def _mri_each(self, step, *given):
+        repeat, adds = (step.attrs.get(a, False) for a in ("repeat", "sum"))
+        count = step.attrs["operandSegmentSizes"][0]
+        return self._side_by_side(given[:count], given[count:], repeat, adds)
 
     def _mri_items(self, step, *factors):
         return _separate(compose(list(factors)), step.attrs["axis"])
