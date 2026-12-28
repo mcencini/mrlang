@@ -403,6 +403,7 @@ What it relies on is proved in `Passes.lean`, for all sizes:
 | `terms`: terms with the same factors are more images of one product | `terms_are_images` |
 | arrays that live at the same time do not meet | `placed_apart`, `others_stay` |
 | `stays`: passes that write where they read | `in_place` |
+| `groups`: a pass of several parts in one launch | `one_launch`; that each part has working memory of its own, and what the output's first write is, are its premises |
 | samples and their adjoint, each place written once | `collect_is_the_adjoint` |
 | a roll is up to eight copies | `roll_is_two_boxes` for one axis |
 | centred transforms by signs, and the sign in their scale | `centred` |

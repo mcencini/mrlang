@@ -149,6 +149,172 @@ theorem in_place {κ V : Type*} [DecidableEq κ] (f : κ → V → V) (order : L
     · subst h; simp [new]
     · simp [h, Function.update_of_ne h]
 
+/-! ## Parts of a product, pass by pass
+
+`groups` lets a card do a pass of several parts in one launch, and then the next pass. A part
+reads the input and working memory of its own, and writes there and to images of the output,
+which nobody reads. -/
+
+section Launches
+
+variable {I K W V : Type*}
+
+/-- One order comes from another by swapping neighbours that belong to different parts. -/
+inductive Swaps : List (I × K) → List (I × K) → Prop
+  | refl (l) : Swaps l l
+  | swap (a : List (I × K)) (s t : I × K) (b : List (I × K)) (h : s.1 ≠ t.1) :
+      Swaps (a ++ s :: t :: b) (a ++ t :: s :: b)
+  | trans {l m n} : Swaps l m → Swaps m n → Swaps l n
+
+namespace Swaps
+
+theorem before (c : List (I × K)) {l m : List (I × K)} (h : Swaps l m) :
+    Swaps (c ++ l) (c ++ m) := by
+  induction h with
+  | refl l => exact refl _
+  | swap a s t b h => simpa using swap (c ++ a) s t b h
+  | trans _ _ one two => exact one.trans two
+
+/-- One pass goes past those of other parts. -/
+theorem past (s : I × K) (l r : List (I × K)) (h : ∀ t ∈ l, t.1 ≠ s.1) :
+    Swaps (l ++ s :: r) (s :: l ++ r) := by
+  induction l with
+  | nil => exact refl _
+  | cons t l ih =>
+    have one := (ih fun u hu => h u (List.mem_cons_of_mem _ hu)).before [t]
+    exact one.trans (swap [] t s (l ++ r) (h t List.mem_cons_self))
+
+theorem blocks (l c r : List (I × K)) (h : ∀ t ∈ l, ∀ s ∈ c, t.1 ≠ s.1) :
+    Swaps (l ++ (c ++ r)) (c ++ (l ++ r)) := by
+  induction c with
+  | nil => exact refl _
+  | cons s c ih =>
+    have one := past s l (c ++ r) fun t ht => h t ht s List.mem_cons_self
+    exact one.trans ((ih fun t ht u hu => h t ht u (List.mem_cons_of_mem _ hu)).before [s])
+
+end Swaps
+
+/-- Part after part, each from its first pass to its last. -/
+def apart (parts : List I) (passes : List K) : List (I × K) :=
+  parts.flatMap fun i => passes.map (Prod.mk i)
+
+/-- Pass after pass, each of all parts. -/
+def together (parts : List I) (passes : List K) : List (I × K) :=
+  passes.flatMap fun k => parts.map (·, k)
+
+theorem first_pass (parts : List I) (once : parts.Nodup) (k : K) (passes : List K) :
+    Swaps (parts.map (·, k) ++ apart parts passes) (apart parts (k :: passes)) := by
+  induction parts with
+  | nil => exact .refl _
+  | cons i rest ih =>
+    obtain ⟨new, once⟩ := List.nodup_cons.mp once
+    have move := Swaps.blocks (rest.map (·, k)) (passes.map (Prod.mk i)) (apart rest passes) (by
+      simp only [List.mem_map, forall_exists_index, and_imp]
+      rintro _ j hj rfl _ q _ rfl same
+      exact new ((show j = i from same) ▸ hj))
+    have all := (move.trans ((ih once).before _)).before [(i, k)]
+    simpa [apart] using all
+
+/-- Pass by pass is an order that swaps give. -/
+theorem swapped (parts : List I) (once : parts.Nodup) (passes : List K) :
+    Swaps (together parts passes) (apart parts passes) := by
+  induction passes with
+  | nil =>
+    have none : apart parts ([] : List K) = [] := by simp [apart]
+    rw [none]
+    exact .refl _
+  | cons k rest ih =>
+    have one := ih.before (parts.map (·, k))
+    simpa [together] using one.trans (first_pass parts once k rest)
+
+variable [DecidableEq I]
+
+/-- The working memory of all parts behind some passes: each changes that of its part. -/
+def memory (go : I × K → W → W) (l : List (I × K)) (m : I → W) : I → W :=
+  l.foldl (fun m s => Function.update m s.1 (go s (m s.1))) m
+
+/-- What is written to one image of the output, in this order: whether it is added, and the
+value. It depends on the working memory of the part alone. -/
+def written (go : I × K → W → W) (out : I × K → W → List (Bool × V)) :
+    List (I × K) → (I → W) → List (Bool × V)
+  | [], _ => []
+  | s :: l, m => out s (m s.1) ++ written go out l (Function.update m s.1 (go s (m s.1)))
+
+theorem written_append (go : I × K → W → W) (out : I × K → W → List (Bool × V))
+    (a b : List (I × K)) (m : I → W) :
+    written go out (a ++ b) m = written go out a m ++ written go out b (memory go a m) := by
+  induction a generalizing m with
+  | nil => rfl
+  | cons s a ih => simp [written, memory, ih]
+
+/-- Swaps change neither the memory nor what is written, only the order of the latter. -/
+theorem same_writes (go : I × K → W → W) (out : I × K → W → List (Bool × V))
+    {l r : List (I × K)} (h : Swaps l r) (m : I → W) :
+    memory go l m = memory go r m ∧ (written go out l m).Perm (written go out r m) := by
+  induction h with
+  | refl l => exact ⟨rfl, .refl _⟩
+  | trans _ _ one two => exact ⟨one.1.trans two.1, one.2.trans two.2⟩
+  | swap a s t b h =>
+    constructor
+    · simp only [memory, List.foldl_append, List.foldl_cons]
+      rw [Function.update_of_ne h.symm, Function.update_of_ne h, Function.update_comm h]
+    · rw [written_append, written_append]
+      refine List.Perm.append_left _ ?_
+      simp only [written]
+      rw [Function.update_of_ne h.symm, Function.update_of_ne h, Function.update_comm h,
+        ← List.append_assoc, ← List.append_assoc]
+      exact List.Perm.append_right _ List.perm_append_comm
+
+/-- An image of the output behind such writes. -/
+def put [Add V] (l : List (Bool × V)) (o : V) : V :=
+  l.foldl (fun o w => if w.1 then o + w.2 else w.2) o
+
+/-- Only the first write to an image may do away with what it held. -/
+def FirstSets (l : List (Bool × V)) : Prop := ∀ w ∈ l.tail, w.1 = true
+
+theorem put_adds [AddCommMonoid V] (l : List (Bool × V)) (h : ∀ w ∈ l, w.1 = true) (o : V) :
+    put l o = o + (l.map Prod.snd).sum := by
+  induction l generalizing o with
+  | nil => simp [put]
+  | cons w l ih =>
+    have rest := ih (fun u hu => h u (List.mem_cons_of_mem _ hu)) (o + w.2)
+    simp only [put, List.foldl_cons, h w List.mem_cons_self, if_true] at rest ⊢
+    rw [rest, List.map_cons, List.sum_cons, add_assoc]
+
+theorem put_any_order [AddCommMonoid V] {l r : List (Bool × V)} (h : l.Perm r)
+    (hl : FirstSets l) (hr : FirstSets r) (o : V) : put l o = put r o := by
+  by_cases all : ∀ w ∈ l, w.1 = true
+  · rw [put_adds l all, put_adds r fun w hw => all w (h.mem_iff.mpr hw), (h.map _).sum_eq]
+  · push_neg at all
+    obtain ⟨w, hw, sets⟩ := all
+    have head : ∀ {q : List (Bool × V)}, w ∈ q → FirstSets q → ∃ t, q = w :: t := by
+      intro q hq first
+      cases q with
+      | nil => simp at hq
+      | cons a t =>
+        rcases List.mem_cons.mp hq with same | later
+        · exact ⟨t, by rw [same]⟩
+        · exact absurd (first w later) sets
+    obtain ⟨a, rfl⟩ := head hw hl
+    obtain ⟨b, rfl⟩ := head (h.mem_iff.mp hw) hr
+    have rest := h.cons_inv
+    simp only [put, List.foldl_cons, sets, if_false]
+    exact (put_adds a hl w.2).trans (by
+      rw [(rest.map _).sum_eq]; exact (put_adds b hr w.2).symm)
+
+/-- `groups`: where in both orders only the first write to an image may replace what it held,
+all parts pass by pass leave there what they do one after the other. The planner has it so
+part by part, and `side_by_side` asks for it pass by pass. -/
+theorem one_launch [AddCommMonoid V] (go : I × K → W → W) (out : I × K → W → List (Bool × V))
+    (parts : List I) (once : parts.Nodup) (passes : List K) (m : I → W) (o : V)
+    (planned : FirstSets (written go out (apart parts passes) m))
+    (asked : FirstSets (written go out (together parts passes) m)) :
+    put (written go out (together parts passes) m) o =
+      put (written go out (apart parts passes) m) o :=
+  put_any_order (same_writes go out (swapped parts once passes) m).2 asked planned o
+
+end Launches
+
 /-! ## Samples picked one by one, rolls and centres -/
 
 variable {E G : Type*} [Fintype E] [Fintype G] [DecidableEq G]
