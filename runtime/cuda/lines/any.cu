@@ -1,0 +1,549 @@
+/* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
+#include "any.cuh"
+
+#include <memory>
+#include <new>
+
+using namespace mrlang_lines;
+
+MRLANG_KINDS(strided, mrlang_lines::AnyLine<0>)
+MRLANG_KINDS(strided, mrlang_lines::AnyLine<1>)
+MRLANG_KINDS(row, mrlang_lines::AnyLine<2>)
+MRLANG_KINDS(inner, mrlang_lines::Across)
+MRLANG_KINDS(mixed, mrlang_lines::Across)
+
+/* parts: 4 */
+#if MRLANG_FIRST
+
+namespace mrlang_lines MRLANG_LOCAL {
+
+#ifdef MRLANG_LINES_LIBRARY
+
+/* y = x w, or added to y, for n neighbours; `s` entries from a weight to the next. */
+template <unsigned KIND, bool ADDS>
+void times(const cplx* __restrict x, const char* w, size_t s, cplx* __restrict y, size_t n)
+{
+	const auto loop = [&](auto at) {
+
+		MRLANG_APART
+		for (size_t i = 0; i < n; i++) {
+
+			const cplx v = weighed(x[i], w, at(i), KIND);
+
+			y[i] = ADDS ? cadd(y[i], v) : v;
+		}
+	};
+
+	if (1 == s)
+		loop([](size_t i) { return i; });
+	else if (0 == s)
+		loop([](size_t) { return (size_t)0; });
+	else
+		loop([s](size_t i) { return i * s; });
+}
+
+template <bool ADDS>
+void times(const cplx* x, const char* w, size_t s, unsigned kind, cplx* y, size_t n)
+{
+	switch (kind) {
+	case 0: times<0, ADDS>(x, w, s, y, n); return;
+	case 1: times<1, ADDS>(x, w, s, y, n); return;
+	case 2: times<2, ADDS>(x, w, s, y, n); return;
+	case 3: times<3, ADDS>(x, w, s, y, n); return;
+	case 4: times<4, ADDS>(x, w, s, y, n); return;
+	case 5: times<5, ADDS>(x, w, s, y, n); return;
+	case 6: times<6, ADDS>(x, w, s, y, n); return;
+	default: times<7, ADDS>(x, w, s, y, n);
+	}
+}
+
+/* The weights of a list over a run of a row, in place. */
+static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, cplx* v, size_t n)
+{
+	const Listed* const all[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
+	cplx t[MRLANG_LINES_RUN];
+
+	for (size_t from = 0; (0 != l.n) && (from < n); from += MRLANG_LINES_RUN) {
+
+		const size_t some = std::min(n - from, (size_t)MRLANG_LINES_RUN);
+
+		for (unsigned k = 0; k < l.n; k++) {
+
+			const Listed& f = *all[k];
+
+			if (compose::AS_IT_IS == f.kind)
+				continue;
+
+			const size_t size = (size_t)compose::bytes_of(f.kind);
+			const char* w = f.w + (ptrdiff_t)image * f.step + size * f.at(a, b, (unsigned)(c + from));
+
+			memcpy(t, v + from, sizeof(cplx) * some);
+			times<false>(t, w, f.s2, f.kind, v + from, some);
+		}
+	}
+}
+
+static void write(cplx* to, const cplx* v, cplx scale, bool adds, size_t n)
+{
+	const bool real = 0.f == scale.y;
+
+	const auto loop = [&](auto made) {
+
+		cplx* __restrict y = to;
+		const cplx* __restrict x = v;
+
+		MRLANG_APART
+		for (size_t i = 0; i < n; i++)
+			y[i] = made(y[i], x[i]);
+	};
+
+	if (adds && real)
+		loop([=](cplx y, cplx x) { return cadd(y, cscale(x, scale.x)); });
+	else if (adds)
+		loop([=](cplx y, cplx x) { return cadd(y, cmul(x, scale)); });
+	else if (real)
+		loop([=](cplx, cplx x) { return cscale(x, scale.x); });
+	else
+		loop([=](cplx, cplx x) { return cmul(x, scale); });
+}
+
+/* The part of a run that is kept, along the row or of the whole run. */
+struct Kept {
+
+	unsigned a, b, c;
+	size_t before, n;	/* values of the run that are not, then those that are */
+};
+
+template <int AX>
+static Kept kept(const Side& s, unsigned d1, unsigned d2, size_t g, size_t n)
+{
+	Kept k = { (unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), 0, n };
+
+	if (2 != AX) {
+
+		unsigned& line = (0 == AX) ? k.a : k.b;
+
+		line -= s.from;
+
+		if (line >= s.n)
+			k.n = 0;
+
+		return k;
+	}
+
+	const size_t lo = std::max((size_t)k.c, (size_t)s.from), hi = std::min(k.c + n, (size_t)s.from + s.n);
+
+	k.before = std::min(lo - k.c, n);
+	k.n = (hi > lo) ? hi - lo : 0;
+	k.c = (unsigned)(lo - s.from);
+	return k;
+}
+
+template <int AX>
+void AnyLine<AX>::load_many(size_t g, size_t n, cplx* v) const
+{
+	const Kept k = kept<AX>(in, d1, d2, g, n);
+
+	if (k.n != n)
+		memset((void*)v, 0, sizeof(cplx) * n);
+
+	if (0 == k.n)
+		return;
+
+	memcpy(v + k.before, in.p + in.at(k.a, k.b, k.c), sizeof(cplx) * k.n);
+	weigh(in.w, 0, k.a, k.b, k.c, v + k.before, k.n);
+}
+
+template <int AX>
+void AnyLine<AX>::store_many(size_t g, size_t n, const cplx* v) const
+{
+	const Kept k = kept<AX>(out, d1, d2, g, n);
+	cplx t[MRLANG_LINES_RUN];
+
+	for (size_t at = 0; at < k.n; at += MRLANG_LINES_RUN) {
+
+		const size_t some = std::min(k.n - at, (size_t)MRLANG_LINES_RUN);
+		const cplx* from = v + k.before + at;
+
+		if (0 != out.w.n) {
+
+			memcpy(t, from, sizeof(cplx) * some);
+			weigh(out.w, 0, k.a, k.b, (unsigned)(k.c + at), t, some);
+			from = t;
+		}
+
+		write(out.p + out.at(k.a, k.b, (unsigned)(k.c + at)), from, scale, 0 != out.adds, some);
+	}
+}
+
+/* A row of a matrix times a run of the images, `S` apart, into `to`. */
+static void row_times(const Table& m, unsigned i, unsigned count, size_t k, const cplx* v, size_t S, cplx* to, size_t n)
+{
+	memset((void*)to, 0, sizeof(cplx) * n);
+
+	for (unsigned j = 0; j < count; j++) {
+
+		unsigned kind = m.kind;
+		ptrdiff_t at = (ptrdiff_t)i * m.row + (ptrdiff_t)j * m.column;
+
+		if (0 != m.packed) {
+
+			const unsigned lo = std::min(i, j), hi = std::max(i, j);
+
+			at = (ptrdiff_t)(lo + hi * (hi + 1) / 2) * m.row;
+			kind = (i > j) ? compose::conjugate(kind) : kind;
+		}
+
+		times<true>(v + j * S, m.p + at + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(kind), m.s2, kind, to, n);
+	}
+}
+
+/* Up to MRLANG_LINES_RUN neighbours: the images `S` apart in `v`, which is written over, and
+ * `D` apart in `to`. */
+void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+{
+	for (unsigned j = 0; j < count; j++)
+		weigh(before, j, a, b, c, v + j * S, n);
+
+	if (0 == matrices) {
+
+		for (unsigned j = 0; j < count; j++) {
+
+			weigh(middle, j, a, b, c, v + j * S, n);
+			weigh(behind, j, a, b, c, v + j * S, n);
+			memmove((void*)(to + j * D), v + j * S, sizeof(cplx) * n);
+		}
+
+		return;
+	}
+
+	cplx made[MRLANG_LINES_MOST * MRLANG_LINES_RUN];
+	cplx s[MRLANG_LINES_RUN];
+	const size_t k = there.at(a, b, c);
+	const unsigned many = (1 == matrices) ? rows : count;
+
+	if (1 == matrices) {
+
+		for (unsigned i = 0; i < rows; i++)
+			row_times(there, i, count, k, v, S, made + i * MRLANG_LINES_RUN, n);
+
+	} else {
+
+		const size_t l = back.at(a, b, c);
+		const size_t size = (size_t)compose::bytes_of(back.kind);
+
+		memset((void*)made, 0, sizeof(cplx) * count * MRLANG_LINES_RUN);
+
+		for (unsigned i = 0; i < rows; i++) {
+
+			row_times(there, i, count, k, v, S, s, n);
+			weigh(middle, i, a, b, c, s, n);
+
+			for (unsigned j = 0; j < count; j++)
+				times<true>(s, back.p + (ptrdiff_t)j * back.row + (ptrdiff_t)i * back.column + l * size, back.s2, back.kind, made + j * MRLANG_LINES_RUN, n);
+		}
+	}
+
+	for (unsigned j = 0; j < many; j++) {
+
+		weigh(behind, j, a, b, c, made + j * MRLANG_LINES_RUN, n);
+		memcpy((void*)(to + j * D), made + j * MRLANG_LINES_RUN, sizeof(cplx) * n);
+	}
+}
+
+void Across::mix_run(size_t g, cplx* row, size_t S, size_t n) const
+{
+	run(row, S, row, S, (unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), n);
+
+	for (unsigned j = 0; j < count; j++)
+		for (size_t i = 0; i < n; i++)
+			row[j * S + i] = cmul(row[j * S + i], scale);
+}
+
+void Across::mix(size_t g, cplx* v) const { mix_run(g, v, 1, 1); }
+
+static bool each(const AnyEach& op, const size_t* n)
+{
+	over_threads(n[0] * n[1], [&](size_t begin, size_t end) {
+
+		const unsigned made = (1 == op.op.matrices) ? op.op.rows : op.op.count;
+		const size_t R = MRLANG_LINES_RUN;
+		std::vector<cplx> v(R * op.op.count), w(R * made);
+
+		for (size_t r = begin; r < end; r++)
+			for (size_t c = 0; c < n[2]; c += R) {
+
+				const unsigned a = (unsigned)(r / n[1]), b = (unsigned)(r % n[1]);
+				const size_t some = std::min(R, n[2] - c);
+				const cplx* const from = op.in.p + op.in.at(a, b, (unsigned)c);
+				cplx* const to = op.out.p + op.out.at(a, b, (unsigned)c);
+
+				for (unsigned j = 0; j < op.op.count; j++)
+					memcpy(v.data() + j * R, from + j * op.in.image, sizeof(cplx) * some);
+
+				op.op.run(v.data(), R, w.data(), R, a, b, (unsigned)c, some);
+
+				for (unsigned j = 0; j < made; j++)
+					write(to + j * op.out.image, w.data() + j * R, op.op.scale, (0 != op.out.adds) || ((0 == op.out.image) && (j > 0)), some);
+			}
+	});
+
+	return true;
+}
+
+#else
+
+static bool each(const AnyEach& op, const size_t* n) { return pass_each(n[0] * n[1] * n[2], op, stream()); }
+
+#endif
+
+static bool list(const std::vector<compose::Weight>& w, List* l)
+{
+	*l = List{};
+	l->n = (unsigned)w.size();
+
+	if (w.size() > MRLANG_LISTED)
+		return false;
+
+	Listed* const all[] = { &l->f0, &l->f1, &l->f2, &l->f3 };
+
+	for (size_t k = 0; k < w.size(); k++)
+		*all[k] = Listed{ w[k].data, (ptrdiff_t)w[k].step, (unsigned)w[k].s[0], (unsigned)w[k].s[1], (unsigned)w[k].s[2], w[k].number };
+
+	return true;
+}
+
+static Table table(const compose::Matrix& m)
+{
+	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u };
+}
+
+struct Any {
+
+	std::vector<compose::Factor> factors;
+	compose::Plan plan;
+
+	/* One pass; `dst` with `adds` in place of the output where a thread has its own. */
+	bool run(const compose::Pass& p, const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	{
+		cudaStream_t s = stream();
+		Side side[2];
+		const compose::Place* const places[2] = { &p.load, &p.store };
+
+		for (unsigned k = 0; k < 2; k++) {
+
+			const compose::Place& at = *places[k];
+			const bool own = at.array >= 0;
+			const compose::Triple& box = own ? part.arrays[at.array].box : (0 == k) ? plan.input : plan.output;
+			const size_t size = (size_t)(box[0] * box[1] * box[2]);
+			cplx* const base = own ? work + part.arrays[at.array].offset : (0 == k) ? (cplx*)src + plan.reads : dst + plan.writes;
+
+			const compose::Triple& begin = (0 == k) ? p.first : p.then;
+
+			side[k].p = base + (size_t)at.image * size + (size_t)((begin[0] * box[1] + begin[1]) * box[2] + begin[2]);
+			side[k].image = (size_t)at.step * size;
+			side[k].e1 = (unsigned)box[1];
+			side[k].e2 = (unsigned)box[2];
+			side[k].from = (unsigned)((0 == k) ? p.from : p.to);
+			side[k].n = (unsigned)((0 == k) ? p.in : p.out)[p.axis];
+			side[k].adds = at.adds || (adds && !own);
+
+			if (!list(at.weights, &side[k].w))
+				return false;
+		}
+
+		const cplx scale = { p.scale[0], p.scale[1] };
+
+		if (compose::Pass::LINE == p.kind) {
+
+			const unsigned P = (unsigned)p.length;
+			size_t d[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
+			Length l;
+
+			d[p.axis] = P;
+
+			if (!length_of(P, &l))
+				return false;
+
+			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
+
+			if (2 == p.axis)
+				return pass_row(d[0] * d[1], d[1], l, AnyLine<2>{ side[0], side[1], d1, d2, scale }, s, p.forward, p.centred);
+
+			/* What a transform leaves is in its order, and a part of that is
+			 * not the first places of it. */
+			const unsigned in = p.forward ? (unsigned)(p.from + p.in[p.axis]) : P;
+			const unsigned out = p.forward ? P : (unsigned)(p.to + p.out[p.axis]);
+			const size_t S = (0 == p.axis) ? d[1] * d[2] : d[2];
+			const size_t O = (0 == p.axis) ? d[2] : (size_t)P * d[2];
+			const Geom m = { d[2], S, O, S, O, in, out, p.forward ? 0u : 1u, p.forward ? 1u : 0u, p.centred ? 1u : 0u };
+
+			return (0 == p.axis) ? pass(m, l, AnyLine<0>{ side[0], side[1], d1, d2, scale }, s, d[1], p.forward)
+					     : pass(m, l, AnyLine<1>{ side[0], side[1], d1, d2, scale }, s, d[0], p.forward);
+		}
+
+		Across op{};
+
+		op.before = side[0].w;
+		op.behind = side[1].w;
+
+		if (!list(p.middle, &op.middle))
+			return false;
+
+		op.count = (unsigned)p.count;
+		op.rows = (unsigned)p.rows;
+		op.matrices = (unsigned)p.matrices.size();
+		op.scale = scale;
+
+		if (op.matrices > 0)
+			op.there = table(p.matrices[0]);
+
+		if (op.matrices > 1)
+			op.back = table(p.matrices[1]);
+
+		if (compose::Pass::INNER == p.kind) {
+
+			Length l;
+			Outer outer = {};
+
+			if (!length_of((unsigned)p.length, &l))
+				return false;
+
+			/* The lines lie in their natural order: one pass was taken whose
+			 * length has no factors, for which `order` and `period` change nothing. */
+			outer.count = 1;
+			outer.l[0] = Length{ 0, 0, 1, 1, 1, 0, 0 };
+			outer.centred = p.centred ? 1 : 0;
+			op.d1 = (unsigned)p.in[1];
+			op.d2 = (unsigned)p.length;
+
+			const size_t rows = (size_t)(p.in[0] * p.in[1]);
+
+			return (1 == p.count) ? pass_inner(side[0].p, rows, (size_t)p.in[2], l, outer, op, s)
+					      : pass_mixed(side[0].p, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, op, s);
+		}
+
+		const size_t n[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
+
+		return each(AnyEach{ side[0], side[1], op, (unsigned)n[1], (unsigned)n[2] }, n);
+	}
+
+	bool run(const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	{
+		for (const compose::Pass& p : part.passes)
+			if (!run(p, part, src, dst, adds, work))
+				return false;
+
+		return true;
+	}
+
+	size_t written(void) const { return (size_t)(plan.outputs * plan.output[0] * plan.output[1] * plan.output[2]); }
+
+#ifdef MRLANG_LINES_LIBRARY
+	/* Whether two parts write to one image. */
+	bool meets(void) const
+	{
+		std::vector<int64_t> by((size_t)plan.outputs, -1);
+
+		for (size_t k = 0; k < plan.parts.size(); k++)
+			for (const compose::Pass& p : plan.parts[k].passes)
+				for (int64_t c = 0; (compose::Place::OUTPUT == p.store.array) && (c < ((1 == p.matrices.size()) ? p.rows : p.count)); c++) {
+
+					int64_t& was = by[(size_t)(p.store.image + c * p.store.step)];
+
+					if ((was >= 0) && (was != (int64_t)k))
+						return true;
+
+					was = (int64_t)k;
+				}
+
+		return false;
+	}
+#endif
+
+	/* `keep`: the answer is added to what the output holds. */
+	int run(const cplx* src, cplx* dst, bool keep) const
+	{
+		bool ok = true;
+
+#ifdef MRLANG_LINES_LIBRARY
+		const size_t parts = plan.parts.size();
+
+		/* Small images: a thread takes a part from the first pass to the last. */
+		if ((parts > 1) && side_by_side(parts, (size_t)plan.work, 1, true)) {
+
+			const bool sums = meets();
+
+			if (!keep && (sums || plan.clears))
+				memset((void*)dst, 0, sizeof(cplx) * written());
+
+			ok = planes_apart(parts, (size_t)plan.work, dst, written(), sums, [&](size_t k, cplx* to, cplx* work) {
+
+				return run(plan.parts[k], src, to, keep || sums, work);
+			});
+
+			return ran(ok);
+		}
+#endif
+		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(plan.work, (int64_t)1));
+
+		if (nullptr == work)
+			return 2;
+
+		if (!keep && plan.clears && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * written(), stream())))
+			return 3;
+
+		for (const compose::Part& part : plan.parts)
+			ok = ok && run(part, src, dst, keep, work);
+
+		return ran(ok);
+	}
+};
+
+static bool takes_length(int64_t P, int axis)
+{
+	Length l;
+
+	return (P < (1 << 15)) && length_of((unsigned)P, &l) && ((2 == axis) ? (0 != row_tile_of((unsigned)P)) : (0 != tile_of((unsigned)P)));
+}
+
+static bool takes_group(int64_t P, int64_t count)
+{
+	return (count <= MRLANG_LINES_MOST) && (shared_of((unsigned)P, (unsigned)count) <= MRLANG_LINES_SHARED);
+}
+
+} // namespace
+
+/* The passes of a product of `count` factors (compose.h), or null: `found` says how many
+ * parts, passes and entries of working memory; `why` why there are none. */
+extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count, int64_t* found, const char** why)
+{
+	std::unique_ptr<Any> any(new (std::nothrow) Any{ { factors, factors + count }, {} });
+
+	if (!any)
+		return nullptr;
+
+	any->plan = compose::plan(factors, count, { MRLANG_LINES_MOST, MRLANG_LISTED, takes_length, takes_group });
+	*why = any->plan.why;
+
+	if (!any->plan.good)
+		return nullptr;
+
+	found[0] = (int64_t)any->plan.parts.size();
+	found[1] = 0;
+	found[2] = any->plan.work;
+
+	for (const compose::Part& part : any->plan.parts)
+		found[1] += (int64_t)part.passes.size();
+
+	return any.release();
+}
+
+extern "C" int mrlang_lines_any_run(const void* any, const void* src, void* dst, int adds)
+{
+	return static_cast<const Any*>(any)->run((const cplx*)src, (cplx*)dst, 0 != adds);
+}
+
+extern "C" void mrlang_lines_any_drop(void* any) { delete static_cast<Any*>(any); }
+
+#endif
