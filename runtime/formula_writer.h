@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -543,13 +544,18 @@ private:
   /// Names whose registers follow each other, -1 for one that nobody reads.
   std::vector<std::vector<int>> blocks;
   std::vector<int> block_of; // a name's, or -1
+  std::vector<int> now;      // the name that a node's value has, mostly its own number
+  std::vector<int> loaded;   // nodes that were read from an array
   std::unordered_map<int, std::vector<int>> parts_of; // a ROWS' that are needed
 
   void step(int op, int to, int a = -1, int b = -1, int c = -1, double k = 0) {
     steps->push_back({uint16_t(op), 0, 0, 0, 0, 0, float(k)});
     const int all[4] = {to, a, b, c};
-    for (int i = 0; i < 4; ++i)
-      names[i].push_back(all[i]);
+    for (int i = 0; i < 4; ++i) {
+      const bool node = op != ROWS && all[i] >= 0 && all[i] < int(now.size()) &&
+                        !(op == LOAD && i == 1) && !(op == STORE && i == 2);
+      names[i].push_back(node ? now[all[i]] : all[i]);
+    }
   }
 
   /// A product that is used once, in a sum: they are one step.
@@ -559,6 +565,27 @@ private:
     if (n.op != ADD || g.is(n.b))
       return -1;
     return joins(n.b) ? 1 : joins(n.a) ? 0 : -1;
+  }
+
+  /// The steps from what a node begins with to it, of the longest way.
+  void raised(int root, std::vector<int> &height) const {
+    std::vector<int> open{root}; // a node may be made of later ones (`joined`)
+    while (!open.empty()) {
+      const int i = open.back();
+      int most = 0;
+      bool ready = true;
+      if (!height[i])
+        g.arguments(g.nodes[i], true, [&](int a) {
+          if (!height[a])
+            open.push_back(a), ready = false;
+          most = std::max(most, height[a]);
+        });
+      if (!ready)
+        continue;
+      open.pop_back();
+      if (!height[i])
+        height[i] = most + 1;
+    }
   }
 
   /// What has to be known before a node is.
@@ -597,12 +624,19 @@ private:
     done[i] = 1;
     if (n.op == LOAD) {
       ports.push_back({n.a, n.b, n.c});
+      loaded.push_back(i);
       step(LOAD, i, int(ports.size()) - 1);
       return;
     }
     if (n.op == ROWS) {
       std::vector<int> in, out = parts_of[i];
-      for (int a : g.lists[n.b]) {
+      const std::vector<int> &of = g.lists[n.b];
+      for (int a : of) {
+        // Worked out where it is read, unless it is so for others, or more than once.
+        if (!g.is(a) && block_of[now[a]] < 0 && std::count(of.begin(), of.end(), a) == 1) {
+          in.push_back(now[a]), block_of[now[a]] = int(blocks.size());
+          continue;
+        }
         in.push_back(next++);
         block_of.push_back(int(blocks.size()));
         if (g.is(a))
@@ -615,6 +649,11 @@ private:
           done[p] = 1, block_of[p] = int(blocks.size()) + 1;
       blocks.push_back(std::move(in)), blocks.push_back(std::move(out));
       step(ROWS, int(blocks.size()) - 1, int(blocks.size()) - 2, n.a, n.c);
+      // What was read from an array is read again after the many rows, so that a card's
+      // threads have room for more voxels during them.
+      for (int a : loaded)
+        done[a] = 0, now[a] = next++, block_of.push_back(-1);
+      loaded.clear();
       return;
     }
     done[i] = 0;
@@ -733,8 +772,14 @@ private:
         if (const auto s = sines.find(g.nodes[i].a); s != sines.end())
           partner[i] = s->second, partner[s->second] = i;
 
+    std::vector<int> height(count, 0);
+    for (int i = 0; i < count; ++i)
+      raised(i, height);
+
     out = {};
     steps = &out.steps, next = count;
+    now.resize(count);
+    std::iota(now.begin(), now.end(), 0);
     for (const Store &s : stores) {
       if (!needed[s.node] || (s.port.array < 0 && joins(s.node)))
         continue;
@@ -748,6 +793,10 @@ private:
         }
         bool ready = true;
         needs(i, of);
+        // First what takes the most steps to come to: a sum so far before the next
+        // term's factors, which would all wait for it.
+        std::stable_sort(of.begin(), of.end(),
+                         [&](int a, int b) { return height[a] > height[b]; });
         for (int k = int(of.size()); k-- > 0;)
           if (!done[of[k]])
             open.push_back(of[k]), ready = false;
@@ -798,7 +847,7 @@ private:
     for (size_t s = 0; s < out.steps.size(); ++s)
       if (out.steps[s].op == ROWS)
         for (int name : blocks[names[1][s]])
-          last[name] = int(s);
+          last[name] = std::max(last[name], int(s));
     std::vector<int> begins(blocks.size(), -1); // the first register of a block
     // Registers that follow each other: the first free ones, or new ones.
     const auto together = [&](int b) {
@@ -841,7 +890,8 @@ private:
         q.few = ends.few;
         std::memcpy(&q.k, &ends.values, sizeof q.k);
         for (int name : blocks[in])
-          free.push_back(at[name]);
+          if (last[name] == int(s))
+            free.push_back(at[name]), last[name] = -1;
         for (size_t k = 0; k < blocks[to].size(); ++k)
           if (blocks[to][k] < 0)
             free.push_back(begins[to] + int(k));

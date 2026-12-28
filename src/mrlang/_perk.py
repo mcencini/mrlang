@@ -183,7 +183,7 @@ class PERK:
         p = torch.where(
             nought, 1.0, with_main / torch.sqrt(torch.where(nought, 1.0, size))
         )
-        x = s * torch.where(none, 0.0, 1 / n) * p.conj()
+        x = s * (torch.where(none, 0.0, 1 / n) * p.conj())
         if self.complex:
             x = torch.cat([x.real, x.imag], -1)
         elif x.is_complex():

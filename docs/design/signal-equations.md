@@ -54,7 +54,13 @@ wait for the sums, they are one step, as the angles are the same.
 
 A processor takes the rows one after another for four registers of voxels, whose sums stay
 in the first cache. A card's thread takes 16 rows at a time for one or two voxels, in
-registers. Nothing that has the size of rows times voxels exists.
+registers; a block first copies the next 1024 numbers of the table to its shared memory, so
+that its threads read the global memory once between them. Nothing that has the size of rows
+times voxels exists.
+
+The fewer registers an equation needs, the more voxels a block of threads works on. So of
+the numbers a step needs, the one that takes the most steps to come to is worked out first:
+a long sum then adds up as it goes, and its terms do not wait for each other.
 
 `tools.PERK` is written this way ([perk.md](perk.md)).
 
