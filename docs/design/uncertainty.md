@@ -1,0 +1,171 @@
+# Uncertainty of whole programs
+
+`mrlang.uncertainty` gives the covariance of what a program returns, images, maps or numbers,
+from the noise in the data it reads (issue #230). Code: `src/mrlang/uncertainty.py`,
+`runtime/moments.h`, `runtime/cpu/moments.cpp`, `runtime/cuda/moments.cu`, and
+`transposing` in `src/mrlang/_autograd.py`. Tests: `src/tests/test_uncertainty.py`, which also
+runs the card's kernels on the host. The interface is provisional.
+
+    def program(y):
+        images = mr.cg(A.N, A.H(y), lam=1e-3)
+        fit, amplitude = mr.varpro(model, images, start)
+        return fit[..., 0], fit[..., 1]
+
+    y = uncertainty.Noisy(y, std=0.02, coils=psi)
+    found = uncertainty.covariance(program, y, joint=True)
+    found.std(0), found.correlation(0, 1), found.linearity
+
+## The contract
+
+**Coordinates.** Everything is in real numbers. A complex number is its real and its imaginary
+part, and an output that is complex has two entries in the covariance, `"re"` and `"im"`.
+
+**Noise.** Normal, of mean zero. `std` is the standard deviation of *one real number*: for
+complex noise `n`, `E|n|^2 = 2 std^2`. A coil covariance is per real number too,
+`psi = E[n n^H] / 2`, and the noise is `s L z` with `psi = L L^H`, `z` independent numbers of
+variance one, and `s` the `std` by place. `C` is the covariance of all this together. Data
+that were whitened have `std = 1` where whitening used the same convention. Weights for the
+sampling density are not inverse variances.
+
+**Sources.** Every argument of the program is one source, independent of the others. What the
+program does with a source twice, it does with the same noise. Data that share only a part
+of their noise are written as such: make them inside the program from sources that are
+independent. No covariance between sources is guessed.
+
+**What is held fixed.** Everything the program does not get as an argument. With coil maps
+made beforehand the result is conditional on them; to count their noise, make them inside
+the program from their data.
+
+**The result.** With `J` the derivative of the program at the data given, entries of
+`J C J^T`. For an affine program that is the covariance; else it is the first order.
+It is the spread from repeated noise. It is not
+
+- a bias: that of a regularised image is not seen;
+- a posterior covariance, an inverse Hessian or a Cramér-Rao bound, though for an unbiased
+  least squares fit of a signal without noise the last is the same;
+- the error of a wrong model, of motion, or between scanners.
+
+**Randomness in the algorithm** (priors that shift at random) is not noise in the data. In
+`replicas` a prior made inside the program shifts alike in every run; one made outside goes on
+with its shifts, and they count.
+
+## Three ways
+
+| Method | What it costs | When it is exact |
+| --- | --- | --- |
+| `"gradients"` | one gradient for each output of a voxel; no draws | to first order: for numbers (a mean over a region, with all its correlations), and for maps where a voxel depends on its own data only |
+| `"probes"` | one `J v` for each draw | to first order, up to the error of the draws |
+| `replicas` | one run of the program for each draw | up to the error of the draws, with no derivative and no linearity |
+
+`"auto"` takes gradients where they are exact and no more than the probes. Whether a voxel
+depends on its own data only is not asked but found out: then `J^T (s w) = s J^T w` for signs
+`s` that differ from voxel to voxel. It takes two gradients, with random signs and weights.
+
+**Numbers.** `var(w . x) = |L^T J^T w|^2`: one gradient.
+
+**Probes.** The mean of `v v^T` over draws `v = J L z`, not centred, since their mean is known
+to be zero. It has no bias as an estimate of `J C J^T`, and a voxel's block of it is positive
+semidefinite. With `K` draws a standard deviation is off by `1 / sqrt(2 K)`, relative and as one
+standard deviation: 50 draws for 10 %. `K` is set beforehand; there is no stopping when it looks
+good, which would need another analysis. The figure is that of one voxel, not of the worst
+one of an image.
+
+**One run for all draws.** `g(w) = J^T w` is linear in `w`, so the gradient of `<g(w), v>` for
+`w` is `J v`, whatever `w` is. One gradient is therefore recorded with `w = 0`, and each draw is a
+gradient through that. PyTorch does this for its own operations and for mrlang's linear
+operators; a solver or a fit (`_autograd.Once`) then answers with the derivative it has in
+forward mode, which is one solve of its tangent equation. Nothing of the iterations is
+kept. A step of an unrolled network is a list of operations in C++, whose derivative is made
+from it as its transpose is (`Tangent` in `runtime/common/list.h`), at the same arrays that
+were kept for the gradient; a fixed point adds up `d + J d + J J d + ...` for the change `d` that
+the data make in one step. PyTorch's forward mode itself would run the program again for every draw, and
+cannot run a signal model written in PyTorch, which nests it.
+
+**Linearity.** `covariance` runs the program twice more, with one further draw of the noise
+added and taken away, and gives half the difference less `J v`, relative to the noise in the
+output, as `linearity`. It is large where the noise is too large for first order, where a
+solver stopped before its solution, where a prior switches, and where a branch
+lost its derivative (`detach`). It is a measurement along one draw, not a bound.
+
+## Draws and sums
+
+A number comes from Philox 4x32-10 by seed, source, draw and place (as in BART's
+`src/num/philox.inc`), so that threads, parts and devices do not change it beyond the rounding of
+`log` and `cos`. Probes and replicas of one seed are different draws.
+
+`add_voxel` adds the chosen products of the outputs of a voxel; for replicas around the
+running mean (Welford), and `MERGE` joins the sums of two parts (Chan, Golub, LeVeque). A part
+without draws is left out of a merge. At most 32 outputs of a voxel are taken jointly,
+variances for any number.
+
+In memory: the graph of one run, one draw and one set of outputs, the chosen sums. Never `J`, a
+covariance between voxels, or all draws. Joint covariances of `T` numbers hold `T` gradients of the
+size of the data.
+
+## What is supported
+
+Checked in `test_uncertainty.py`, on a processor in single precision.
+
+| In the program | Numbers | Maps | |
+| --- | --- | --- | --- |
+| PyTorch operations, mrlang's linear operators, NUFFT | yes | yes | |
+| `mr.cg` | yes | yes | converged; a run cut short has the derivative of its solution (`linearity` shows it) |
+| `mr.fista`, `mr.admm` with L1 or total variation | yes | yes | where a prior made the image flat, first order can be far off |
+| the same with wavelets that shift at random | approximate | approximate | the derivative is that of the mean over shifts. In an object of 32 x 32, against repeats: median of the standard deviation 2.5 % low, single voxels up to some tens of percent off, `linearity` 0.7. Take `replicas` |
+| `mr.varpro`, `mr.gauss_newton` | yes | yes | leaves out the curvature of the model times the misfit that remains |
+| `mr.gauss_newton`, `mr.irgnm` on the samples of all echoes, alone, with L1 or with `mr.admm` inside | yes | yes | maps without the images in between. The linear solves have to converge: with too few of their iterations `linearity` is above one. `irgnm` has the derivative of its last step. With wavelets that shift at random as above |
+| `mr.Unrolled`, `mr.FixedPoint`, `mr.pridu` | yes | yes | of all that has a gradient in C++, networks included; also where a few places are solved after others. Not along what is learned. A few steps of ADMM with total variation keep many differences close to the threshold, where first order is short: an ellipse of 128 x 128 with noise of a fifth of the threshold had a median standard deviation 26 % too low, and `linearity` 0.6 |
+| `LocallyLowRank`, `LocallySparse` whose blocks give the middle of what they read, in the steps above | yes | refused | only the transpose is written |
+| `mr.lbfgs` | refused | refused | no derivative by the data |
+| GRAPPA calibration | not checked | not checked | refuses a gradient by its calibration data itself |
+| dictionary matching | not checked | not checked | the derivative holds the atom fixed: take `replicas` |
+
+What is refused says so and names `replicas`, which runs anything.
+
+## What is proved, and what is not
+
+The statements are in `verification/MriVerification/Uncertainty.lean` (#235, tracker #173):
+the covariance of an affine map and of a chain, the counterexample for shared noise, complex
+noise and whitening, the variance of a number from one gradient, the transpose of a
+transpose, that probes have no bias, that chosen entries are those of the whole matrix and
+blocks stay positive semidefinite, and that sums in parts are the sums of the whole.
+
+They are about real numbers and about these formulas. Not proved, and only tested: the C++ and
+CUDA code, rounding, that Philox is as good as independent normal numbers, that a solver
+has converged, that a program is nearly linear, that the noise is what `Noisy` says, that a
+voxel depends on its own data only (found out with random signs, not derived), and that what
+`transposing` records is the gradient the theorem is about. The processor's draws, factor and
+sums were compared with the statements on 400 random cases in double precision, to 2e-7.
+
+## Time and memory
+
+A processor with 4 threads, 256 x 256, 8 coils, 8 echoes, twofold undersampling: CG for each
+echo, then a T2* fit; joint standard deviations of rate and amplitude. Memory is above
+what the process had before.
+
+| | Time | Memory |
+| --- | --- | --- |
+| the program once | 0.17 s | 14 MiB |
+| 50 probes | 12.7 s | 153 MiB |
+| 50 replicas | 11.7 s | 48 MiB |
+
+Both give the same standard deviations (median ratio 1.000, 14 % spread, which is what 50
+draws each give). So for a program that is little more than linear solves, probes save no
+time: a tangent solve costs what the solve did. Replicas are as
+good here and need less memory.
+Gradients are what saves: the mean of both maps over a region took 1.8 s, and 50 replicas
+36 s on the same, busy, machine, for a figure that is still 10 % uncertain.
+
+A nonlinear solve is another matter, because a draw needs one linear solve and a replica
+all of them. 16 x 16, 8 echoes, 4 coils, one thread, rate and signal straight from the
+samples: 100 probes in 0.6 s and 100 replicas in 9 s with `mr.gauss_newton`; 1.6 and 22 s
+with a sparse `mr.irgnm`; 8 and 63 s with `mr.admm` inside. Median standard deviations agree to
+0.7 %, and those of single voxels as far as 100 draws go.
+
+`bench/uncertainty.py` runs both on a processor or a card. Not measured yet: a card, tight
+budgets.
+
+## Next
+
+- Choosing between probes and replicas by cost, several draws at once, a budget (M5).
+- Calibration inside the program: coil maps from the same data (M4).

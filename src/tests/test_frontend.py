@@ -171,6 +171,7 @@ def test_the_plan_is_stated_and_is_what_runs():
 
 
 def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
+    before = mr.jit_compile_count()  # other tests of the process may ask for it
     g = torch.Generator().manual_seed(11)
     a = torch.randn(6, 10, dtype=torch.complex64, generator=g)
     x = torch.randn(6, 10, dtype=torch.complex64, generator=g)
@@ -181,7 +182,7 @@ def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
     f = lambda v: torch.fft.fft(v, dim=1, norm="ortho")  # noqa: E731
     fi = lambda v: torch.fft.ifft(v, dim=1, norm="ortho")  # noqa: E731
     assert rel(op(x), f(a * fi(a * f(x)))) < 2e-6
-    assert mr.jit_compile_count() == 0  # nothing was compiled on this machine
+    assert mr.jit_compile_count() == before  # nothing was compiled on this machine
 
 
 def test_a_form_without_any_kernel_is_an_error_that_says_what_to_do(monkeypatch):
