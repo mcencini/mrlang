@@ -22,3 +22,15 @@ def _tight_function():
     _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = 1e-6, 2.0
     yield
     _nufft.PSF_TOLERANCE, _nufft.PSF_UPSAMPLING = before
+
+
+@pytest.fixture
+def card_kernels():
+    """For tests of what is planned for a card, which no card is needed for but the
+    libraries are: `tests` on GitHub builds those for the processor alone, `wheels`
+    all of them."""
+    from mrlang import _runtime
+
+    needed = ("runtime_cuda.so", "callbacks_cuda.so")
+    if not all(_runtime.kernel_path(name).is_file() for name in needed):
+        pytest.skip("needs the libraries for cards")
