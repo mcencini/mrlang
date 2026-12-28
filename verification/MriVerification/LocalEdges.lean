@@ -20,7 +20,7 @@ open Matrix
 variable {E I O : Type*} [Fintype E] [DecidableEq I] [DecidableEq O]
 
 /-- Every label contributes its weight to the indicated row and column. -/
-def edgeMatrix (src : E → I) (dst : E → O) (w : E → ℂ) : Matrix O I ℂ :=
+noncomputable def edgeMatrix (src : E → I) (dst : E → O) (w : E → ℂ) : Matrix O I ℂ :=
   fun i j => ∑ e, if dst e = i ∧ src e = j then w e else 0
 
 /-- Transpose the incidence, conjugate the weights, and add every contribution.
