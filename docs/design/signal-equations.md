@@ -85,5 +85,19 @@ Whole fits, three Newton steps with at most 20 iterations of CG each, eight coil
 Three steps are not a finished fit; they are the same work for both.  What is left of the memory are
 mostly the images of all contrasts on the right-hand side and in the misfit.
 
-Results agree with double precision to about 1e-7.  The card's kernel gives the same numbers on
-the host.  It has not run on a card yet.
+Results agree with double precision to about 1e-7.
+
+An A40, 192³ (f19e7f75).  The held derivatives themselves are not in these peaks: 8 bytes an
+unknown, contrast and voxel, 1.9 GiB for IVIM and 11 GiB for the tensor.
+
+|  | IVIM | tensor | sodium |
+| --- | --- | --- | --- |
+| signal, equation | 6.1 / 486 | 11.8 / 1674 | 11.6 / 864 |
+| signal, PyTorch | 14.2 / 1216 | 38.6 / 4194 | 33.8 / 3078 |
+| `J d`, equation | 6.8 / 702 | 20.1 / 2052 | 20.9 / 1134 |
+| `J d`, held | 9.9 / 702 | 49.0 / 2052 | 21.2 / 1134 |
+| `J^H v`, equation | 3.3 / 108 | 14.6 / 190 | 25.4 / 136 |
+| `J^H v`, held | 6.7 / 324 | 28.1 / 568 | 13.7 / 406 |
+| working out the derivatives, held only | 153 / 4482 | 563 / 25299 | 610 / 12339 |
+| normal operator with 8 coils, equation | 94.9 / 864 | 336 / 1107 | 197 / 945 |
+| normal operator with 8 coils, held | 275 / 676 | 1418 / 1594 | 562 / 972 |

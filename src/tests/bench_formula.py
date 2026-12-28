@@ -148,4 +148,6 @@ for name, (model, unknowns) in CASES.items():
     if fits:
         N = H.H @ E.N @ H
         timed(f"with {coils} coils, matrices", lambda: N(d), 2)
+        far = _formula.Normal(J, E.N)(d).sub_(N(d)).norm() / N(d).norm()
+        print(f"  the two are {float(far):.1e} apart")
         del H, N
