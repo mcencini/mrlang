@@ -49,8 +49,8 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     """``runtime/cuda/{name}.cu``, or a header there, with everything it exports."""
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
-    # They launch too.
-    headers = "levels.cuh", "lines/turned.cuh"
+    # They launch too, or say what the threads of a block share.
+    headers = "levels.cuh", "lines/turned.cuh", "matrices.h"
     for shared in headers:
         header = (RUNTIME / "cuda" / shared).read_text()
         text = text.replace(f'#include "{shared}"', header, 1)
