@@ -39,7 +39,7 @@ def encoding(name, n, coils, encodes, device):
         return mr.Sense(cplx(coils, *volume), positions=where(1))
     if "sets" in name:
         sets = 2 if name.startswith("two") else 3
-        turn = cplx(sets, encodes, 1)
+        turn = cplx(sets, encodes)
         turn = turn / turn.abs()
         maps = cplx(sets, coils, *volume)
         return mr.Sense(maps, positions=where(1), sets=True, slice_phase=turn)
