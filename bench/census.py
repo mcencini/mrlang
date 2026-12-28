@@ -29,20 +29,31 @@ ones the count says nothing.  Exit code 1 if anything is missing or refused.
 """
 
 import argparse
+import atexit
 import collections
 import contextlib
+import functools
 import json
 import math
 import pathlib
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src" / "tests"), str(ROOT / "bench")]
 
+import card_on_host  # noqa: E402
 import test_random_encodings as encodings  # noqa: E402
 import torch  # noqa: E402
 import traffic  # noqa: E402
-from mrlang import _apply, _encodings, _lattice, _sampled, _stream  # noqa: E402
+from mrlang import (  # noqa: E402
+    _apply,
+    _composed,
+    _encodings,
+    _lattice,
+    _sampled,
+    _stream,
+)
 
 CHOSEN = "the signal model", "the sets of maps"
 
@@ -173,13 +184,28 @@ class _Said(torch.overrides.TorchFunctionMode):
 
 @contextlib.contextmanager
 def an_a40():
-    """``traffic.an_a40``, with whatever is made there."""
+    """``traffic.an_a40``, with whatever is made there.  Passes are planned by the unit
+    that a card has, compiled for this machine."""
     launch, _sampled._launch = _sampled._launch, lambda *_, **__: None
+    library, _composed._library = _composed._library, lambda _device: _passes()
     try:
         with traffic.an_a40() as device, _Said():
             yield device
     finally:
-        _sampled._launch = launch
+        _sampled._launch, _composed._library = launch, library
+
+
+@functools.cache
+def _passes():
+    unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
+    return _composed._entries(card_on_host.lines(_built(), unit))
+
+
+@functools.cache
+def _built() -> pathlib.Path:
+    folder = tempfile.TemporaryDirectory()
+    atexit.register(folder.cleanup)
+    return pathlib.Path(folder.name)
 
 
 @contextlib.contextmanager
