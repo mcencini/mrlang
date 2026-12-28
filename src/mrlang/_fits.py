@@ -2,16 +2,17 @@
 along an axis apart (a readout sampled in full), so does a model that works voxel by
 voxel, and each place is a fit of its own: the images, what the encoding makes of them
 and the model's derivative, one image for every contrast and unknown, are held for the
-places at hand alone.  As ``_places.py`` does for linear solves; how many is decided by
-the same rule."""
+places at hand alone, as ``_places.py`` does for linear solves."""
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import torch
 
 from . import _items, _layout, _places, _stream
+from ._call import extension
 from ._linop import FFT, Diagonal, LinearOperator, Pad
 from ._nlop import NonlinearOperator
 from ._shape import Permute
@@ -136,12 +137,18 @@ def plan(problem, x0: torch.Tensor, products: int) -> Fits | None:
         return None
     # Beside the data the images twice, their derivative, and seven of the unknowns.
     held = 3 + len(x0) * (1 + 7 / len(b))
-    budget = _stream.budget(b.device) if card else 0
-    _, size = _places.extension().places(
-        *((flat.said(weight is not None),), (), ()),
-        (card, torch.get_num_threads(), products, held, budget),
-        *(_places._many(asked), _layout._asked(_layout.ORDERED)),
-    )
+    if card and not _places._many(asked):
+        points = math.prod(flat.image[-2:])
+        size = extension().fits_at_once(
+            *(flat.image[0], points, flat.coils, flat.count, held),
+            _stream.budget(b.device),
+        )
+    else:
+        _, size = extension().places(
+            *((flat.said(weight is not None),), (), ()),
+            (card, torch.get_num_threads(), products, held, 0),
+            *(_places._many(asked), _layout._asked(_layout.ORDERED)),
+        )
     if not size or size >= flat.image[0]:
         return None
     # The axes of the volume in the order of the planes, the places the first.

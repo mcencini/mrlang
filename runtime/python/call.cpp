@@ -559,6 +559,8 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::items_at_once>(
         "items_at_once", "items_at_once(card, items, each, whole, vectors, threads, "
                          "asked): of a solve; 0 for all"),
+    answers<mrlang::cost::fits_at_once>("fits_at_once", "fits_at_once(places, points, coils, "
+                                                        "contrasts, vectors, budget): on a card"),
     answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),
     answers<mrlang::cost::copied_on_card>("copied_on_card",
                                           "copied_on_card(applications, copy, points, spare)"),

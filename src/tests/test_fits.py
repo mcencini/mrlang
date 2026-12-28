@@ -7,6 +7,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _fits
+from mrlang._call import extension
 from mrlang._model import _Problem
 
 TIMES = torch.linspace(0.004, 0.05, 6)
@@ -154,7 +155,7 @@ def test_the_gradient_of_a_fit_of_a_few_places(monkeypatch):
 
     def solve():
         given = y.clone().requires_grad_()
-        out = mr.gauss_newton(F, given, start, lam=0.05, iters=14, cg_iters=100)
+        out = mr.gauss_newton(F, given, start, lam=0.5, iters=20, cg_iters=100)
         (out.conj() * w).sum().real.backward()
         return given.grad
 
@@ -176,3 +177,17 @@ def test_what_does_not_leave_the_places_apart(monkeypatch):
     model = mr.MultiEcho(TIMES, SPATIAL, smooth=(222.0, 32.0))
     F, y = problem(model, x, 0, "cpu")
     assert _fits.plan(_Problem(F, y), start, 100) is None
+
+
+def test_how_many_places_a_card_fits_at_once():
+    """Of the volumes timed on an A40 the faster way, and what fits into a budget."""
+
+    def size(places, plane, budget=8 << 30):
+        return extension().fits_at_once(places, plane, 8, 8, 6.0, budget)
+
+    assert size(192, 192 * 192) == 48
+    assert size(96, 128 * 128) == 48
+    assert size(32, 192 * 192) == 16
+    one = 8 * 192 * 192 * (8 + 8 * 8)
+    assert size(192, 192 * 192, 10 * one) <= 10
+    assert size(192, 192 * 192, 0) == 1
