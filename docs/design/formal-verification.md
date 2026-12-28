@@ -328,14 +328,17 @@ Signal models (`mri.epg`) have the same kind of check: `test_random_trains_are_t
 in `src/tests/test_models.py` plays random trains (pulses, waits, gradients that may take
 no time, samples, spoilers and inversions in any order) to random tissue and compares the
 signal and its derivatives by T1, T2, B1, off-resonance, inversion efficiency and diffusion
-with a textbook simulation in double precision; `compiler/test/test_epg.py` does so for
+with a textbook simulation in double precision.  A second one has up to four pools that
+exchange with free water, a bound pool, spins that move along the gradient, and pulses
+with a shape; half of its trains have those.  `compiler/test/test_epg.py` does the same for
 the card's version of the kernel.  `MRLANG_TRAINS=first:last` takes others.  4,000 trains found
 one fault: the field was read off the samples, which holds only where order and time
-grow together, although some gradients took no time.
+grow together, although some gradients took no time.  10,000 with pools, motion and shaped
+pulses found none.
 
 Not checked: the spreading itself (`test_nufft_on_host.py` compares it with direct sums),
-models with exchanging pools, flow and shaped pulses on random trains (fixed ones are
-compared with BlochSim), what NVIDIA's compiler makes of a card's kernels, and that threads do not
+models with fresh spins that flow in, slices of several positions and transmit arrays on
+random trains (fixed ones are compared with BlochSim), what NVIDIA's compiler makes of a card's kernels, and that threads do not
 write to the same place where the result happens to be right.
 
 ## Reproducing proof checks
