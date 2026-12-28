@@ -1554,3 +1554,27 @@ def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch
         monkeypatch.setattr(mr.Denoiser, "_looks", lambda _, rank: range(rank))
         denoiser._generator.manual_seed(4)
         assert rel(got, solve()) < 3e-4
+
+
+@pytest.mark.parametrize("solves", [True, False])
+def test_a_solver_in_parts_estimates_its_step_on_the_parts(monkeypatch, solves):
+    """A network does so on the whole image: its steps may not depend on the memory."""
+    from mrlang import _pridu
+
+    seen, largest = [], _pridu._largest
+    monkeypatch.setenv("MRLANG_PLACES", "6")
+    monkeypatch.setattr(
+        _pridu, "_largest", lambda N, G, b: seen.append(b.shape[0]) or largest(N, G, b)
+    )
+    maps = torch.randn(3, 24, 20, 16, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(1, 20, 16) < 0.6).float())
+    b = A.N(torch.randn(24, 20, 16, dtype=torch.complex64))
+    prior = P.TotalGeneralizedVariation((-2, -1), 0.05 * float(b.abs().mean()))
+    if solves:
+        got = mr.pridu(A.N, b, prior, iters=400)
+        assert seen == [6] * 4
+        monkeypatch.setenv("MRLANG_PLACES", "0")
+        assert rel(got, mr.pridu(A.N, b, prior, iters=400)) < 1e-3
+    else:
+        mr.Unrolled(mr.PRIDUBlock(prior), 4)(A.N, b)
+        assert seen == [24]

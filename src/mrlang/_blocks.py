@@ -165,6 +165,10 @@ class ProximalBlock(nn.Module):
         """Whether its priors may be others, one for each, on a part of the image."""
         return True
 
+    def held(self, b: torch.Tensor) -> float:
+        """How many arrays like the image ``b`` its steps hold."""
+        return 4 + len(self.priors)
+
     def recorded(self, state, tol: float):
         """``state`` for the step whose gradient ``mr.FixedPoint`` iterates to
         ``tol``."""

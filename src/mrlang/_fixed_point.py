@@ -108,6 +108,8 @@ class FixedPoint(nn.Module):
         x = _parts.solved(self, [block], normal, b, x0, self.iters, self.tol)
         return self._run(normal, b, x0) if x is None else x
 
+    _solves = True
+
     def _with(self, priors, divisor, tol: float) -> FixedPoint:
         other = copy.copy(self)
         other._modules = dict(self._modules)

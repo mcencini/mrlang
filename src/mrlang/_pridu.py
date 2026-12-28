@@ -73,6 +73,15 @@ class PRIDUBlock(ProximalBlock):
         transforms of the priors that have a dual."""
         return math.sqrt(_largest(normal, self._transforms(b), b))
 
+    def held(self, b: torch.Tensor) -> float:
+        """The image, ahead of it, the data's dual, ``b``, and what a step writes; an
+        image for each part of a prior's dual, and the fields twice."""
+        held = 5.0
+        for g in self._transforms(b):
+            held += 1 if g is None else math.prod(g.oshape) / b.numel()
+            held += 2 * len(g.axes) if _strained(g) else 0
+        return held
+
     def _transforms(self, b) -> list:
         """Those of the priors with a dual."""
         G = [p.transform(tuple(b.shape)) for p in self.priors]

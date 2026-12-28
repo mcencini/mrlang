@@ -9,6 +9,9 @@ The module (``mr.Unrolled``, ``mr.FixedPoint``) has
 - ``_run(normal, b, x0)``: the image, recorded where a gradient is wanted;
 - ``_keeps(parts, few)``: whether what all parts record waits for the gradient;
 - ``_rather_whole(parts)``: whether a gradient is better taken of the whole image;
+- ``_solves``: whether it goes to the solution, whatever its steps.  Then their size is
+  estimated on the parts too; a network of so many steps has that of the whole image, or
+  what it makes would depend on the memory;
 - ``_seen(few)``, called when ``_with``'s has run, for what it counted.
 """
 
@@ -52,7 +55,7 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
         return None
     priors = [q for p in blocks for q in p.priors]
     times = iterations * max(getattr(p, "cg_iters", 1) for p in blocks)
-    vectors = 4 + len(blocks[0].priors)
+    vectors = blocks[0].held(b)
     parts, laid = _places.plan(normal, priors, b, b.device, times, vectors), None
     if learns and parts is not None and module._rather_whole(parts):
         return None
@@ -63,7 +66,12 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     with torch.no_grad():
         divisor = None  # what the first step begins with: of the whole image
         if getattr(blocks[0], "eigen", False):
-            divisor = blocks[0].largest(normal, b)
+            if parts is None or not module._solves:
+                divisor = blocks[0].largest(normal, b)
+            else:  # the largest of all parts, which nothing joins
+                (one,) = others(blocks[:1], parts.priors, None)
+                with _stream.reserve(parts.like, vectors):
+                    divisor = parts.largest(one.largest)
         if laid is not None:
 
             def turned(normal, priors, b, x0):

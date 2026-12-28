@@ -246,6 +246,8 @@ class Unrolled(nn.Module):
             return None
         return _parts.solved(self, self.blocks, normal, b, x0, self.iterations)
 
+    _solves = False  # so many steps, of the size they were trained with
+
     #: Images an iteration keeps for its gradient, with a linear solve or without, and
     #: the part of the budget they may take where nobody says how much.
     _HELD, _MODEST = {True: 7, False: 4}, 8
