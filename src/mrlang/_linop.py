@@ -78,11 +78,18 @@ def resolved(w):
 class Emitter:
     """Collects the MLIR lines of one operator and the weights it refers to."""
 
-    def __init__(self, even: bool = True, device: torch.device | str = "cpu") -> None:
+    def __init__(
+        self,
+        even: bool = True,
+        device: torch.device | str = "cpu",
+        defer_phases: bool = False,
+    ) -> None:
         #: Centered FFTs may assume even sizes (the sign trick); otherwise
         #: they are emitted with phase weights, which any size allows.
         self.even = even
         self.device = torch.device(device)
+        self.defer_phases = defer_phases
+        self.phases: dict = {}
         self.lines: list[str] = []
         self.weights: list[torch.Tensor] = []
         self.wtypes: list[str] = []
@@ -831,7 +838,9 @@ class FFT(LinearOperator):
     def _even(self) -> bool:
         return not self.centered or all(self.ishape[a] % 2 == 0 for a in self.axes)
 
-    def _phases(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def _phases(
+        self, device: torch.device, dtype: torch.dtype | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Weights that center a plain FFT for any sizes:
         ``centered = post * plain(pre * x)``, from
         ``exp(-2 pi i (j-s)(k-s)/n) = exp(-2 pi i s^2/n) exp(2 pi i ks/n)
@@ -839,7 +848,7 @@ class FFT(LinearOperator):
         with ``s = n // 2``.  They span the dimensions from the first
         transformed one on and broadcast over the leading ones."""
         cache = self.__dict__.setdefault("_phase_cache", {})
-        dtype = _COMPUTE.get()
+        dtype = _COMPUTE.get() if dtype is None else dtype
         device = (device, dtype)
         if device not in cache:
             first = self.axes[0]
@@ -874,8 +883,23 @@ class FFT(LinearOperator):
             )
         # Any sizes: a plain transform between two multiplications by phases,
         # which fuse with the neighbouring passes like any other weights.
-        pre, post = self._phases(e.device)
-        wtype = _tensor_type(pre.dim(), pre.dtype)
+        dtype = _COMPUTE.get()
+        wtype = _tensor_type(len(self.ishape) - self.axes[0], dtype)
+        if e.defer_phases:
+            # One pair for an FFT and its adjoint, just as when emitted with
+            # actual tensors. A catalog lookup or a callback never needs them.
+            cache = self.__dict__.setdefault("_phase_cache", {})
+            key = id(cache)
+            if key not in e.phases:
+                fft, device = bare(self), e.device
+
+                def phase(i):
+                    return Later(lambda: fft._phases(device, dtype)[i])
+
+                e.phases[key] = phase(0), phase(1)
+            pre, post = e.phases[key]
+        else:
+            pre, post = self._phases(e.device)
         p = e.emit(f"mri.multiply {e.weight(pre, wtype)} : {wtype} as {self.type}")
         f = e.emit(f"mri.fft {{{attrs}}} : {self.type}")
         q = e.emit(f"mri.multiply {e.weight(post, wtype)} : {wtype} as {self.type}")
@@ -1773,16 +1797,22 @@ def form(
     device: torch.device | str = "cpu",
     name: str = "mrlang_kernel",
     dtype: torch.dtype = torch.complex64,
+    *,
+    defer_phases: bool = False,
 ) -> tuple[str, list]:
     token = _COMPUTE.set(dtype)
     try:
-        return _form(op, even, device, name)
+        return _form(op, even, device, name, defer_phases)
     finally:
         _COMPUTE.reset(token)
 
 
 def _form(
-    op: LinearOperator, even: bool | None, device: torch.device | str, name: str
+    op: LinearOperator,
+    even: bool | None,
+    device: torch.device | str,
+    name: str,
+    defer_phases: bool = False,
 ) -> tuple[str, list]:
     """The MLIR function applying ``op`` for any sizes, and the arguments its
     kernel takes between input and output: weights, then sizes (integers).
@@ -1790,7 +1820,7 @@ def _form(
 
     ``even`` (default: whether the operator's centered FFT sizes are all
     even) selects how centered FFTs are emitted; see ``Emitter``."""
-    e = Emitter(op._even() if even is None else even, device)
+    e = Emitter(op._even() if even is None else even, device, defer_phases)
     # Canonical spelling: one flat product of elementary operators and
     # adjoints of elementary operators, however the user grouped them, so
     # that (A @ B).H, B.H @ A.H and a slice of a longer product are one form

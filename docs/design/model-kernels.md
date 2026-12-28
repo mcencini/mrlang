@@ -155,9 +155,28 @@ parts can call it so.  One core, a product with `J^H E^H E J`, by hand / by the 
 | 256^2, 16 coils, 20 images of a spoke | 197 ms | 189 ms |
 | 320^2, 12 coils, 30 images of two spokes | 511 ms | 472 ms |
 
-The memory is the same.  On a card the passes go one after the other, a few images at a
-time, and nothing of the encoding spills any more (it was 8 to 96 bytes a thread);
-`bench/few_samples.py` times it.
+The memory is the same.
+
+A card can not call one kernel from another.  With the passes one after the other, a few
+images at a time, fits took 12 to 39 % more time than by hand, and the images of the coils
+up to 24 MiB (A40, 192^2 to 320^2): many launches, each too small for the card.  So there
+the compiler writes the model into the encoding's kernel, and the images of the coils are
+never there:
+
+- `spoke_form` in `_between.py` says in the compiler's language what the model is for a
+  voxel and an image: what the image is, what the changes of the coil maps are multiplied
+  by, and what a number of the image says of each map.
+- `mri-share-places` turns that into scalar arithmetic, as in the section before, with
+  what is the same for all images outside the loop over them.
+- `mri-emit-spokes` (`EmitSpokes.cpp`) prints it as a C++ type of three functions.
+  What prints arithmetic is apart (`PrintScalars.cpp`) and knows no kernel.
+- `runtime/cuda/lines/spokes.cuh` is the encoding, a template over that type.  A block
+  takes up to 16 rows of an image, makes it once, and then goes from coil to coil.  All
+  images are one launch there and one back.
+
+A model without a kernel of its own is a new form, not a new kernel.  A thread has 64
+registers and moves at most eight bytes to slow memory, 24 in the kernels that take a single
+row, of the largest images.  `bench/few_samples.py` times it.
 
 What the images say of a voxel's maps together, the matrix that `mr.Voxelwise` divides by
 (`coupled_form` in `_between.py`), is the compiler's too.  60 images, three maps, 96^3, four

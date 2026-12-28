@@ -828,7 +828,10 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
             return None
     except NotImplementedError:
         return None
-    ways = ("plain", "callbacks") if normal._even() else ("plain",)
+    # Odd lengths go inside cuFFT too (`_runtime.odd_kernel`), but with a prime above 13
+    # its time is told too short: 40 x 255 x 255 takes 11.1 ms, not 7.6.
+    inside = normal._even() or all(pow(30030, 64, n) == 0 for n in small)
+    ways = ("plain", "callbacks") if inside else ("plain",)
     now = min(_choices.predicted(normal, way, device) for way in ways)
     if _choices.predicted(planned, "lines", device) > LONGER * now:
         return None
@@ -1292,15 +1295,16 @@ class _Again:
     def lent(self, to, places: int, device) -> tuple:
         """An array for the maps of so many places, what is alike at all of them and
         the operator between them (``around``), for as long as ``to`` lives.  The
-        operator waits for the next solve, with its kernels and plans; the memory of the
-        maps does not.  Those plans have addresses in them, so they serve again where
-        the maps come to lie where they were, as an allocator that is asked for the same
-        arrays in the same order nearly always has it."""
+        operator waits for the next solve, with its kernels and plans; the memory of
+        maps above ``SMALL`` does not.  Those plans have addresses in them, so they
+        serve again where the maps come to lie where they were, as an allocator that is
+        asked for the same arrays in the same order nearly always has it."""
         key = places, str(device)
         at, found = self._few.pop(key, (0, None))  # nobody else's meanwhile
         if found is not None:
             maps, between, _ = found
-            maps.untyped_storage().resize_(maps.numel() * maps.element_size())
+            if not maps.untyped_storage().nbytes():
+                maps.untyped_storage().resize_(maps.numel() * maps.element_size())
             if maps.data_ptr() != at:
                 found = maps, between, self.around(maps, between)
         else:
@@ -1312,7 +1316,8 @@ class _Again:
     def _back(self, key, found) -> None:
         maps, between, _ = found
         at = maps.data_ptr()
-        maps.untyped_storage().resize_(0)
+        if maps.numel() * maps.element_size() > SMALL:
+            maps.untyped_storage().resize_(0)
         self._done()
         # A large copy on the card is not to stay there.
         small = between.numel() * between.element_size() <= SMALL

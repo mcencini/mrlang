@@ -10,8 +10,9 @@
 //                X[t, c, y, first[t, j] + q],   X: roll[x] u[c, t, y, x] along x
 //
 // which costs (rows x samples) and not (rows x columns).  The kernel's values and the
-// correction for them (FINUFFT's kernel) are tables of the caller.  The images are those of
-// the coils, which a model's kernels make (mrlang/_between.py), or are seen by known coils.
+// correction for them (FINUFFT's kernel) are tables of the caller.  The images are seen by
+// known coils, or a model's kernels make those of each coil (mrlang/_between.py); on a card
+// the model is inside the encoding (cuda/lines/spokes.cuh).
 
 #pragma once
 
@@ -48,7 +49,8 @@ struct Samples {
                        // or null: they are (coils, frames, ..)
   const Kernel *made, *gathered; // on the host: null, or the images are never there as a
                        // whole; these make them from the maps, and gather them, some rows
-                       // and `together` images at a time
+                       // and `together` images at a time.  For a card's kernel with a model
+                       // inside (cuda/lines/spokes.cuh): `made` holds what it is told
   const float *taps;   // (frames, samples, width)
   const int32_t *first; // (frames, samples), of the width's places on the fine grid
   const float *across; // (frames, samples), turns from a row to the next

@@ -65,15 +65,35 @@ class PRIDUBlock(ProximalBlock):
         self.tau = self.setting(math.sqrt(step / ratio))
         self.eigen = bool(eigen)
 
+    #: What the steps are divided by, where it is known: of the whole image, for a part.
+    divisor: float | None = None
+
+    def largest(self, normal, b: torch.Tensor) -> float:
+        """What divides both steps: the largest singular value of ``A`` and the
+        transforms of the priors that have a dual."""
+        return math.sqrt(_largest(normal, self._transforms(b), b))
+
+    def held(self, b: torch.Tensor) -> float:
+        """The image, ahead of it, the data's dual, ``b``, and what a step writes; an
+        image for each part of a prior's dual, and the fields twice."""
+        held = 5.0
+        for g in self._transforms(b):
+            held += 1 if g is None else math.prod(g.oshape) / b.numel()
+            held += 2 * len(g.axes) if _strained(g) else 0
+        return held
+
+    def _transforms(self, b) -> list:
+        """Those of the priors with a dual."""
+        G = [p.transform(tuple(b.shape)) for p in self.priors]
+        return G[1:] if G and G[0] is None else G
+
     def start(self, normal, b: torch.Tensor, x0: torch.Tensor | None = None) -> State:
         if any(hasattr(p, "convolved") for p in self.priors):
             raise ValueError("infimal convolution is solved with mr.admm")
-        G = [p.transform(tuple(b.shape)) for p in self.priors]
-        if G and G[0] is None:
-            G = G[1:]
-        divisor = 1.0
-        if self.eigen:
-            divisor = math.sqrt(_largest(normal, G, b.detach()))
+        G = self._transforms(b)
+        divisor = self.divisor if self.eigen else 1.0
+        if divisor is None:
+            divisor = self.largest(normal, b.detach())
         x = torch.zeros_like(b) if x0 is None else x0
         fields, more = (
             tuple(b.new_zeros((len(g.axes), *b.shape)) for g in G if _strained(g))
