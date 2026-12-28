@@ -486,6 +486,16 @@ back (`there_and_back`, `lines/between.h`), 16 or 8 a thread at once, and that a
 trips through shared memory. Loads of image, maps and grid go through `ahead`, 4 at once; 8
 gained nothing more.
 
+The last stores of a kernel wait in the same way where they also read: the answer so far, a
+solver's vectors. A compiler keeps the order of a store and of a load through another pointer, so
+"read, add, write" for one value after another is one wait for each, even in a loop that is
+unrolled; `nvcc -ptx` shows it without a card. The kernel for time frames (`series.cuh`) reads for
+all of a thread's values before the first of them is written: a solve with its step inside takes
+1.14 ms an iteration for 1.25 (A40, 96 MiB). The same in the other kernels was no gain and is
+not there: for planes in the cache (`plane.cuh`, maps and answer 4 at once) CG at 256³ took
+14.08 ms for 13.52; strips (T2 shuffling) and regular
+patterns stayed within 1 %.
+
 One pass, 192³ and 256³, a coil, ms:
 
 | | before | now | without the card's memory |
