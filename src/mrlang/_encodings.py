@@ -171,9 +171,8 @@ def Sense(  # noqa: N802
     if places is not None:
         if positions is not None or traj is not None:
             raise ValueError("samples are given by one of traj, positions, places")
-        if sets or slice_phase is not None or isinstance(basis, tuple | list):
-            raise ValueError("places go with one set of maps and at most one basis")
         positions = torch.as_tensor(places)
+    flat = places is not None
     if sets or slice_phase is not None:
         if image_shape is None and mask is not None and kernels is True:
             image_shape = _covered(maps.dim() - 2, mask, None)
@@ -194,8 +193,8 @@ def Sense(  # noqa: N802
         given = maps, image_shape, mask, traj, weights
         if isinstance(basis, tuple | list):
             how = positions, nufft, False, True, slice_phase
-            return _over_axes(*given, tuple(basis), storage, *how)
-        return _with_sets(*given, storage, slice_phase, nufft, basis, positions)
+            return _over_axes(*given, tuple(basis), storage, *how, flat=flat)
+        return _with_sets(*given, storage, slice_phase, nufft, basis, positions, flat)
     if maps.dim() not in (3, 4):
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
@@ -211,6 +210,7 @@ def Sense(  # noqa: N802
             storage,
             positions,
             nufft,  # noqa: E501
+            flat=flat,
         )
     coils, spatial = maps.shape[0], tuple(maps.shape[1:])
     if basis is not None and (basis.dim() < 2 or (basis.dim() > 2 and traj is None)):
@@ -275,7 +275,7 @@ def Sense(  # noqa: N802
             ndim=len(spatial),
             weights=weights,
             basis=basis,
-            flat=places is not None,
+            flat=flat,
         )
         return S @ F @ C
     if weights is not None or nufft:
@@ -619,9 +619,11 @@ def _over_axes(
     phase=None,
     encode=None,
     over=None,
+    flat=False,
 ):
     """``Sense`` over several extra axes: see ``basis`` there.  ``encode``: another
     encoding with its arguments (``mr.Wave``), whose k-space is ``over`` such sizes.
+    ``flat``: ``positions`` are one number each (``places``).
 
     bartorch's encoding axes (src/bartorch/linop/_sense.py, ``_item_vector``
     and ``_encoding_placement``): an axis the image and the sampling both
@@ -666,7 +668,7 @@ def _over_axes(
         inner = (maps.shape[0], *inner)
     if phase is not None:
         given = sampling, mask is not None, positions, maps.shape[0], over or spatial
-        phase = _phase_of(phase, maps, sizes, *given)
+        phase = _phase_of(phase, maps, sizes, *given, flat)
         phase = phase.movedim(0, n)  # an item's are (sets, [frames,] ...)
         for j in items:
             phase = phase.expand(*phase.shape[:j], sizes[j], *phase.shape[j + 1 :])
@@ -751,18 +753,18 @@ def _over_axes(
         whole._make_normal = lambda: lay.H @ inner.N @ lay
         return whole
     if weights is not None:
-        target = sampling.shape[:-1] if mask is None else sampling.shape
+        target = sampling.shape[:-1] if mask is None and not flat else sampling.shape
         weights = per_item(weights.expand(target))
     table = per_item(sampling)
+    name = "mask" if mask is not None else "traj" if traj is not None else "positions"
+    name = "places" if flat else name
     blocks = []
     for i in range(count):
-        one = {"mask": None, "traj": None, "positions": None}
+        one = {}
         if sets:
             one["sets"] = True
             one["slice_phase"] = None if phase is None else phase[i]
-        one[("mask", "traj", "positions")[[mask, traj, positions].index(sampling)]] = (
-            table[i]
-        )
+        one[name] = table[i]
         blocks.append(
             (encode or Sense)(
                 maps,
@@ -1327,8 +1329,10 @@ def _with_sets(
     nufft,
     basis=None,
     positions=None,
+    flat=False,
 ):
-    """``Sense`` with several sets of maps: see ``sets`` and ``slice_phase``.
+    """``Sense`` with several sets of maps: see ``sets`` and ``slice_phase``.  ``flat``:
+    ``positions`` are one number each (``places``).
 
     bartorch contracts the sets inside its coil loop (src/bartorch/linop/
     _sense.py, the MAPS dimension; ``_slice_layout`` in _mri.py for the phase
@@ -1377,7 +1381,7 @@ def _with_sets(
         sampling = next((v for v in (mask, traj, positions) if v is not None), None)
         whole = traj is None and positions is None
         given = sampling, whole, positions, count, spatial
-        phase = _phase_of(phase, maps, sizes, *given)
+        phase = _phase_of(phase, maps, sizes, *given, flat)
         if whole and not _lines_on_a_card(maps, mask, phase, basis):
             moved = _moved(maps, mask, phase, basis)
             if moved is not None:
@@ -1391,13 +1395,25 @@ def _with_sets(
             return NUFFT(traj, full, weights=weights, basis=basis, **nufft) @ M
         A = FFT(full, axes=axes) @ M
         if positions is not None:
-            how = dict(ndim=len(spatial), weights=weights, basis=basis)
+            how = dict(ndim=len(spatial), weights=weights, basis=basis, flat=flat)
             return Sampled(positions, full, **how) @ A
         if basis is not None:
             A = Mix(basis.T, full, axis=1) @ A
         return A if mask is None else Sampling(mask, A.oshape) @ A
     if positions is not None:
-        return _phases_at_positions(by_coil, positions, weights, phase, basis, storage)
+        if not flat:
+            given = by_coil, positions, weights, phase, basis, storage
+            return _phases_at_positions(*given)
+        n, onto = len(sizes), (coils, *positions.shape)
+        phase = phase.reshape(*phase.shape, *(1,) * (len(onto) - phase.dim()))
+        phase = phase.expand(*phase.shape[: 1 + n], *onto[1 + n :]).flatten(1 + n)
+        if weights is not None:
+            weights = weights.flatten(n)
+        given = by_coil, _by_axis(positions.flatten(n), spatial), weights, phase
+        E = _phases_at_positions(*given, basis, storage)
+        whole = Reshape(onto, E.oshape) @ E
+        whole._make_normal = lambda: E.N
+        return whole
     if basis is not None:
         given = by_coil, mask, traj, weights, storage, phase, nufft, basis
         return _phases_and_basis(*given)
@@ -1426,8 +1442,25 @@ def _with_sets(
     return A
 
 
+def _by_axis(places, spatial) -> torch.Tensor:
+    """Places given as one number each, as an index along every axis; -1 stays."""
+    at, left = [], places
+    for n in reversed(spatial):
+        at.insert(0, torch.where(places < 0, places, left % n))
+        left = left.div(n, rounding_mode="floor")
+    return torch.stack(at, -1)
+
+
 def _phase_of(
-    phase, like, sizes, sampling, whole: bool, positions, count: int, spatial
+    phase,
+    like,
+    sizes,
+    sampling,
+    whole: bool,
+    positions,
+    count: int,
+    spatial,
+    flat=False,
 ) -> torch.Tensor:
     """The phases of the sets as ``(sets, *axes, ...)``: ``axes`` are as long as
     ``sizes`` or of length one, and behind them are those of the grid (``whole``: all of
@@ -1436,8 +1469,8 @@ def _phase_of(
     given, n = tuple(phase.shape[1:]), len(sizes)
     behind = tuple(spatial)
     if not whole:
-        behind = tuple(sampling.shape[n:-1])
-        if positions is not None:
+        behind = tuple(sampling.shape[n:] if flat else sampling.shape[n:-1])
+        if positions is not None and not flat:
             behind += tuple(spatial[positions.shape[-1] :])
 
     def alike(some, all_of) -> bool:

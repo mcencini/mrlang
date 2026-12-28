@@ -258,6 +258,7 @@ def draw(seed):
             return torch.stack(torch.unravel_index(flat, n[:p]), -1)
 
         a["positions"] = patterns(places)
+        at["flat"] = p == d and seed % 2 == 1  # one number a sample
         if r.random() < 0.5:
             a["weights"] = patterns(
                 lambda: 0.5 + torch.rand(shots, generator=g).double()
@@ -340,7 +341,16 @@ def made(at, a):
         if at["sets"]:
             how["sets"] = True
         if at["kind"] == "positions":
-            how["positions"] = one["positions"]
+            where = one["positions"]
+            if at.get("flat"):  # none of them is left out
+                spatial = one["maps"].shape[-where.shape[-1] :]
+                if at["kernels"]:
+                    spatial = at["image"][-where.shape[-1] :]
+                where = sum(
+                    where[..., i] * math.prod(spatial[i + 1 :])
+                    for i in range(len(spatial))
+                )
+            how["places" if at.get("flat") else "positions"] = where
         if at["kind"] == "traj":
             how["toeplitz"] = at["toeplitz"]
             if at["fine"]:
