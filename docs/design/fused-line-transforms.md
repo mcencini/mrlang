@@ -298,6 +298,13 @@ cost comparison with the plain kernel still applies; the generated callback
 limit of 16 coefficients is unchanged. The host tests exercise the same
 load, middle and store at odd lengths.
 
+Two things kept the planner from the faster way at 255^3 (8 coils, A40) in a budget of
+512 MiB: CG took 359 ms with the plain kernels and 479 with callbacks, and the process
+held the same, 961 and 964 MiB. The plain kernel for eight coils at once does not fit, and
+the planner never asked about one coil at a time, which is how it runs it
+(`_choices.calls`). And 255 has a prime above 13: a callback at an end of such a transform
+costs cuFFT about two more trips through memory (`callbacks` in `runtime/common/counts.h`).
+
 ## A transform on its own
 
 First of the rules of `docs/design/compiler-roadmap.md`: `post* fft pre*`

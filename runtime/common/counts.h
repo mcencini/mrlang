@@ -660,6 +660,12 @@ inline int64_t callback_volumes(const Operator &op) {
 /// coefficient, what the maps and the function add to its first read and last write,
 /// and a matrix's own pass over the samples it is kept at.  `alone`: along readouts the
 /// function does not vary along, the two transforms cancel.
+///
+/// Where the first or the last axis of a transform has a prime above 13 in its length,
+/// the callback there costs the library two more trips.  A40, 8 coils, ms, plain and
+/// callbacks: 40 x 255 x 255, all four transforms with one, 8.2 and 11.1 (7.1 and 10.8
+/// told here, 6.1 without); a CG of 255^3, four of its six, 1.33 times as long with
+/// callbacks (1.37 told here, 0.87 without).
 inline std::vector<Pass> callbacks(const Operator &op, bool alone) {
   const Batches b(op);
   int64_t points = 0;
@@ -677,8 +683,11 @@ inline std::vector<Pass> callbacks(const Operator &op, bool alone) {
       p.calls = calls;
       p.library = true;
       p.apart = std::find(s.axes.begin(), s.axes.end(), -1) == s.axes.end();
-      for (std::size_t j = 0; j + (alone ? 1 : 0) < s.axes.size(); ++j) {
-        p.moved = 2 * COMPLEX * v * library_trips(s.length(s.axes[j]));
+      const std::size_t axes = s.axes.size() - (alone ? 1 : 0);
+      for (std::size_t j = 0; j < axes; ++j) {
+        const int64_t trips = library_trips(s.length(s.axes[j]));
+        const bool called = j == 0 || j + 1 == axes;
+        p.moved = 2 * COMPLEX * v * (trips + (called && trips > 1 ? 2 : 0));
         p.work = v * log2(s.length(s.axes[j]));
         found.push_back(p);
       }

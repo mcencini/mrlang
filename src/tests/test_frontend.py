@@ -2038,7 +2038,8 @@ def _line_unit(op, tmp_path):
     if not opt.exists():
         return None
     # Lengths that are not even too: the kernels here say what they do not take.
-    text, weights = form(op, True, device=torch.device("cuda"), dtype=torch.complex64)
+    how = {"device": torch.device("cuda"), "dtype": torch.complex64}
+    text, weights = form(op, even=True, **how)
     (tmp_path / "k.mlir").write_text(text.replace("@mrlang_kernel(", "@k("))
     unit = tmp_path / "k.cu"
     pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
