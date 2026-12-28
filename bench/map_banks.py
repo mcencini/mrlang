@@ -158,7 +158,8 @@ for shape, coils, frames, spokes, read in sizes:
                     print(f"{name} | {budget} | " + " | ".join(text) + f" | held {held:.0f} | off {wrong}, dot {dot:.1e}", flush=True)
                     if budget == "none":
                         for part, op in (("A", A), ("A.H", A.H)):
-                            print("    ", part, " / ".join(op.plan(DEVICE).strip().splitlines())[-230:], flush=True)
+                            for line in op.plan(DEVICE).strip().splitlines():
+                                print("    ", part, line.strip()[:300], flush=True)
                 except Exception as e:  # noqa: BLE001
                     print(f"{name} | {budget} | {type(e).__name__}: {str(e)[:200]}", flush=True)
 if DEVICE == "cuda":
