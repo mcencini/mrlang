@@ -203,7 +203,15 @@ On an A40, 256 x 256, 8 coils, 8 echoes, 20 draws (`bench/uncertainty.py`):
 | CG for each echo, then the fit | 0.04 s | 0.73 s | 0.43 s |
 | straight to the samples | 0.69 s | 13.84 s | 3.18 s |
 
-The median ratio of the standard deviations was 0.98 to 1.00. Not measured yet: tight budgets.
+The median ratio of the standard deviations was 0.98 to 1.00.
+
+With `mr.memory(budget=)`, echoes at 3328 x 3328, where a draw of all coils at once took
+10563 MiB: a coil at a time with 8 GB, and a warning with 4 GB, which is less than the program
+took by itself with 8 GB.
+
+| A40, 8 GB | the program once | replicas | probes |
+| --- | --- | --- | --- |
+| CG for each echo, then the fit | 5.5 s, 4563 MiB | 115 s, 4901 MiB | 155 s, 5155 MiB |
 
 `covariance` does not go over to replicas by itself. Probes were at worst level with them in
 time and in memory, and what the two find is not the same number where a program is not
@@ -228,6 +236,13 @@ So maps as smooth as those of `nlinv` add little to the noise of an image unless
 much noisier than it. The 6 % are the derivative of the Gauss-Newton step: for the coils' part
 alone it is 18 % off a difference of two runs, with any size of the difference. `linearity`
 shows it (0.19 and 0.27).
+
+Coils of one noisy calibration scan in two scans, the second with 0.6 of the first one's signal
+(the last case above, 200 draws and 200 repeats): the images have a correlation of 0.29
+(repeats 0.30), and none with the coils held fixed. The coils' noise cancels in the logarithm
+of their ratio, whose standard deviation is that with fixed coils (median voxel 1.00 of the
+repeats); taken as independent it would be half as large again. 4.6 s for the draws and 97 s
+for the repeats, on one core.
 
 ## A field map found in the same data
 
@@ -298,5 +313,5 @@ beside the object, while the ratio inside was right.
 
 ## Next
 
-- Tight memory budgets on a card, several draws at once where memory allows (M5).
+- Several draws at once where memory allows (M5).
 - The derivative of a converged Gauss-Newton fit with the curvature it leaves out (M4).

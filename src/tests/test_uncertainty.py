@@ -847,6 +847,30 @@ def test_the_noise_of_a_calibration_scan():
     assert size(held) < 0.75 * size(found)
 
 
+def test_two_scans_share_the_noise_of_their_coils():
+    """It goes along in both images, and leaves their ratio."""
+    program, scan, first = calibrated()
+    sources = Noisy(scan, 0.002), Noisy(0.6 * scan, 0.002), Noisy(first, 0.02)
+
+    def both(one, two, k):
+        a, b = program(one, k), program(two, k)
+        return a, b, (a / b).log()
+
+    found = covariance(both, *sources, probes=100, joint=True, seed=1)
+    runs = replicas(both, *sources, count=40, joint=True, seed=2)
+    held = covariance(lambda *y: both(*y, first)[2], *sources[:2], probes=100, seed=1)
+
+    def tied(c):
+        return float((c.between(0, 1) / (c.std(0) * c.std(1))).median())
+
+    assert tied(runs) > 0.2
+    assert tied(found) == pytest.approx(tied(runs), abs=0.07)
+    ratio = found.std(2) / runs.std(2)
+    assert float(ratio.median()) == pytest.approx(1, abs=0.08)
+    ratio = found.std(2) / held.std(0)
+    assert float(ratio.median()) == pytest.approx(1, abs=0.03)
+
+
 # --- the derivative that is used again ------------------------------------------------
 
 
