@@ -227,6 +227,15 @@ struct Token {
   bool turns(int d) const {
     return rolled[d] != 0 || (kind == PICK && table.begin <= d && d < table.end) || std::any_of(terms.begin(), terms.end(), [&](const Token &t) { return t.turns(d); });
   }
+  /// Whether a transform along an axis of `n` places can go before it as well as behind it:
+  /// it does the same at every place, mixes none and leaves the numbers complex.
+  bool even(int d, int64_t n) const {
+    if (kind == REAL || shift[d] != 0 || turns(d) || (kind == LINE && (axis == d || !terms.empty())))
+      return false;
+    if (n > 1 && (kind == POINT || kind == MIX) && (s[d] != 0 || (line != 0 && d == 2)))
+      return false;
+    return std::all_of(terms.begin(), terms.end(), [&](const Token &t) { return t.even(d, n); });
+  }
   /// The term that has the `k`-th of `count` things, and which of its own that is.
   const Token &term(int64_t &k, int64_t count) const {
     const Token *t = this;
@@ -318,6 +327,7 @@ struct Maker {
   std::vector<Draft> drafts;
   int dims = 0;
   bool trips = true; ///< three through a volume where they can be
+  bool cancel = true; ///< a transform and its adjoint that nothing keeps apart
   bool join = true; ///< the innermost transform and its adjoint in one pass
 
   explicit Maker(const Limits &l) : limits(l) {}
@@ -360,8 +370,40 @@ struct Maker {
     tokens = std::move(all.tokens);
     grid = std::move(all.grid);
     factor = all.factor;
+    cancel = cancel && cancelled();
     sampled();
     return true;
+  }
+
+  /// A transform and its adjoint with nothing between them that differs along their axis,
+  /// such as a pattern that is alike along the readout, are nothing.
+  bool cancelled() {
+    const size_t before = tokens.size();
+    for (size_t k = 0; k < tokens.size(); ++k) {
+      if (tokens[k].kind != Token::LINE)
+        continue;
+      const int d = tokens[k].axis;
+      const int64_t n = tokens[k].length;
+      size_t j = k + 1;
+      while (j < tokens.size() && tokens[j].even(d, n) && grid[j + 1][d] == n)
+        ++j;
+      if (j == tokens.size() || tokens[j].kind != Token::LINE || tokens[j].axis != d ||
+          tokens[j].length != n || tokens[j].forward == tokens[k].forward ||
+          tokens[j].centred != tokens[k].centred)
+        continue;
+      if (tokens.size() == 2) { // nothing is left but the images as they are
+        tokens[k].kind = Token::SCALE;
+        tokens.pop_back();
+        grid.pop_back();
+        break;
+      }
+      for (const size_t gone : {j, k}) {
+        tokens.erase(tokens.begin() + std::ptrdiff_t(gone));
+        grid.erase(grid.begin() + std::ptrdiff_t(gone));
+      }
+      k = size_t(-1); // what was around them may be a pair now
+    }
+    return tokens.size() < before;
   }
 
   /// Transforms along an axis that samples are not picked from, on the side of the samples
@@ -1491,8 +1533,10 @@ struct Maker {
 namespace detail {
 
 /// `axes`: at least so many of the last axes are places, the others images.
-inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, int axes) {
+inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, int axes,
+                    bool cancel = true) {
   detail::Maker m(limits);
+  m.cancel = cancel;
   m.dims = axes;
   if (!m.read(factors, count) || !m.windows())
     return m.plan;
@@ -1510,6 +1554,18 @@ inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, 
     m.join = false;
     if (!m.draft() || !m.parts())
       return m.plan.parts.clear(), m.plan;
+  }
+  // Three trips through a whole volume beat four without the transforms that cancel.
+  if (m.cancel && limits.cut) {
+    Plan whole = planned(factors, count, limits, axes, false);
+    const auto trips = [](const Plan &p) {
+      size_t n = 0;
+      for (const Part &part : p.parts)
+        n += part.passes.size();
+      return n;
+    };
+    if (whole.good && whole.work <= m.plan.work && trips(whole) < trips(m.plan))
+      return whole;
   }
   Plan &p = m.plan;
   p.good = true;
