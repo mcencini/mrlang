@@ -31,5 +31,6 @@ def card_kernels():
     all of them."""
     from mrlang import _runtime
 
-    if not _runtime.kernel_path("runtime_cuda.so").is_file():
+    needed = ("runtime_cuda.so", "callbacks_cuda.so")
+    if not all(_runtime.kernel_path(name).is_file() for name in needed):
         pytest.skip("needs the libraries for cards")
