@@ -17,11 +17,8 @@ there are and their weights.  The tables of the folds that lead to short transfo
 Samples off the grid are given as ``Samples``: what the convolution that ``A^H A`` is
 multiplies the frequencies by (``mri.transfer``) is made from their places and weights.
 
-Weights of each term of a sum that became a basis of the samples, or a part of the
-matrix behind them, are not in the product any more: ``mri.nufft`` and ``mri.each`` only
-say that they did.  They are what the terms began with, ``Meaning.begins``.
-
-Not covered: what a kernel does with any of it.
+Not covered: the matrix a sum over segments leaves in ``mri.nufft`` (its operand does
+not say which) and what a kernel does with any of it.
 """
 
 from __future__ import annotations
@@ -791,8 +788,7 @@ class Meaning:
     inside of ``mri.units`` alone, are another matrix in every unit.  ``seed``
     settles all of them, so that a product and what became of it have the same.
     ``rows``: for the places of ``mri.lines`` the two sizes they count, which its
-    operands do not say.  ``added``: what each term of the sum began with, of a product
-    that was one (``begins`` of its meaning)."""
+    operands do not say."""
 
     def __init__(
         self,
@@ -802,10 +798,7 @@ class Meaning:
         seed: int,
         by_unit=(),
         rows: dict | None = None,
-        added: list | None = None,
     ):
-        self.added = added
-        self.by_term = {v for s in f.steps if s.name == "mri.each" for v in s.operands}
         self.f, self.unknown, self.seed = f, unknown, seed
         self.rows = rows or {}
         self.by_unit, self.unit = set(by_unit), None
@@ -824,19 +817,6 @@ class Meaning:
             if isinstance(out, tuple):  # printed as %5:3, and used as %5#0
                 name = step.results[0].partition(":")[0]
                 self.at |= {f"{name}#{i}": v for i, v in enumerate(out)}
-
-    @property
-    def begins(self) -> list[Operator] | None:
-        """What every term of an ``mri.batch`` that adds them up begins with, but for
-        what all have in common there: that is applied to the sum."""
-        for step in self.f.steps:
-            if step.name == "mri.batch" and step.attrs.get("sum"):
-                terms = [self.made[name] for name in step.operands]
-                if all(t.name == "mri.compose" for t in terms):
-                    places = zip(*(t.operands for t in terms), strict=True)
-                    own = next((p for p in places if len(set(p)) > 1), ())
-                    return [self.at[name] for name in own] or None
-        return None
 
     def _func_return(self, step, *y):
         self.result = y[0] if y else self.result
@@ -866,24 +846,9 @@ class Meaning:
         assert a.get("parity", []) == [lead + i for i in samples.parity]
         assert a.get("periodic", []) == [lead + i for i in samples.periodic]
         assert a.get("centered", False) == samples.centered
-        batched = self.f.count("mri.batch")
-        if self.added and not batched and step.results[0] not in self.by_term:
-            assert a["basis"]
-            return self._summed(samples.operator())
-        assert a.get("basis", False) == (samples.basis is not None)
+        if a.get("basis", False) != (samples.basis is not None):
+            raise NotImplementedError("the weights of a sum as a basis")
         return samples.operator()
-
-    def _summed(self, op: Operator) -> Operator:
-        """``op`` of each term, times what the term began with, added up."""
-
-        def there(x):
-            assert len(x) == len(self.added)
-            return sum(w.there(op.there(t)) for w, t in zip(self.added, x, strict=True))
-
-        def back(y):
-            return np.stack([op.back(w.back(y)) for w in self.added])
-
-        return Operator(there, back)
 
     def _mri_transfer(self, step, samples):
         assert step.attrs.get("basis", False) == (samples.basis is not None)
@@ -1151,11 +1116,7 @@ class Meaning:
     def _mri_batch(self, step, *terms):
         return self._side_by_side(step, list(terms))
 
-    def _mri_each(self, step, *terms):
-        if step.attrs.get("sum") and self.made[step.operands[0]].name == "mri.mix":
-            assert len(terms) == 1
-            return self._summed(terms[0])
-        return self._side_by_side(step, list(terms))
+    _mri_each = _mri_batch
 
     def _mri_items(self, step, *factors):
         return _separate(compose(list(factors)), step.attrs["axis"])

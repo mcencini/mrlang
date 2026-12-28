@@ -220,7 +220,7 @@ The identities behind the rules are proved for all sizes in
 | `SlicesTogether` | `fold_places` with a shift for each slice | yes |
 | `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
 | `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |
-| `SumIntoSamples` | `terms_into_the_basis` | yes, the forward direction |
+| `SumIntoSamples` | `terms_into_the_basis` | not yet |
 
 Operators are linear over the real numbers only in these proofs, as the
 derivative of a model with real parameters is no more than that.
@@ -241,9 +241,9 @@ without a basis, and each axis is zero-filled, taken by parity or on the grid
 already. What the grid's frequencies are multiplied by (`mri.transfer`) is the exact
 sum over the samples; the frontend computes it by gridding, to its tolerance. For
 `KernelsIntoMaps` the kernels are random ones on a pattern, with and without slices.
-What `SumIntoSamples` writes says that weights became a part of the basis, and not which:
-the check takes them from the terms of the product it was, but for a mask that all have,
-as `src/mrlang/_beside.py` does when it makes the arrays.
+`SumIntoSamples` is not covered: the `mri.nufft` it writes does not say which
+weights became its basis, so the product alone has no meaning to compare. The matrices
+`src/mrlang/_beside.py` makes for it are compared with the sums of the terms.
 
 The check found six wrong cases, all repaired with it. The first five were not
 reached by the defaults of the frontend:
@@ -359,12 +359,14 @@ is asked for: second moments that exist, and nothing of the distribution.
 | `C = L L^T` need not be formed | `factor_pushforward` | |
 | outputs of one source have blocks between them; branches joined again have two cross terms | `fork`, `join`, `branches` | |
 | parts may be added only for sources without a covariance between them | `independent_sources`, `a_shared_source_is_not_two` (0, and not 2) | |
-| complex programs on complex covariances, whitening | `circular_noise`, `quadrature_variance`, `whitening` | noise whose quadratures are alike and uncorrelated within each coil |
+| complex programs on complex covariances, whitening | `circular_noise`, `quadrature_variance`, `coil_factor`, `complex_second_moment`, `whitening` | noise whose quadratures are alike and uncorrelated within each coil |
 | stages one after the other pass on the whole covariance | `stages` | derivatives at the point |
 | the variance of a region takes one product with `J^T` | `forward_is_backward`, `task_variance`, `task_variance_of_a_factor` | |
+| the gradient of `w -> <J^T w, v>` is `J v` at every `w`: a backward pass gives the forward one | `transpose_of_a_transpose`, `chain_backward` | |
+| chosen outputs or pairs of them give those entries of the whole, and a block of them is a covariance | `chosen_outputs`, `chosen_pairs`, `chosen_block_positive` | |
 | the mean of `v v^T` over probes, not centred, has no bias | `probe`, `probes_unbiased` | probes with second moments of one |
 | that estimate has no negative variance, whatever the probes were | `estimate_positive` | |
-| sums and centred moments of parts merge exactly | `parts_add`, `merge_means`, `merge_comoments` | parts that are not empty |
+| sums and centred moments of parts merge exactly | `parts_add`, `one_more`, `merge_means`, `merge_comoments` | parts that are not empty |
 | centred moments of repeats over `K - 1` have no bias, for nonlinear programs too | `repeats_unbiased` | repeats that are uncorrelated |
 
 These are statements on numbers without rounding, for the covariance that is given and

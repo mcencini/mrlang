@@ -190,6 +190,19 @@ theorem whitening [DecidableEq ι] (L W : Matrix ι ι ℂ) (h : W * L = 1) :
         simp only [Matrix.conjTranspose_mul, Matrix.mul_assoc]
     _ = 1 := by simp [h]
 
+/-- `L Lᴴ = Ψ` applied to real and imaginary unit draws alike. -/
+theorem coil_factor (L : Matrix ι κ ℂ) :
+    realForm L * (realForm L)ᵀ = realForm (L * Lᴴ) := by
+  rw [realForm_mul, realForm_adjoint]
+
+/-- With `Ψ` the covariance of each quadrature, `E[n nᴴ]` is `2 Ψ`: the blocks of the
+joint covariance of real and imaginary parts, put together. -/
+theorem complex_second_moment (P : Matrix ι ι ℂ) (i j : ι) :
+    (((realForm P (.inl i) (.inl j) + realForm P (.inr i) (.inr j) : ℝ) : ℂ) +
+      ((realForm P (.inr i) (.inl j) - realForm P (.inl i) (.inr j) : ℝ) : ℂ) *
+        Complex.I) = 2 * P i j := by
+  apply Complex.ext <;> simp [realForm] <;> ring
+
 /-! ### Nonlinear programs, to first order at one point -/
 
 variable [DecidableEq ι] [DecidableEq o]
@@ -272,6 +285,50 @@ theorem task_variance_of_a_factor (J : Matrix o ι ℝ) (L : Matrix ι κ ℝ) (
     w ⬝ᵥ (J * (L * Lᵀ) * Jᵀ).mulVec w = ∑ k, (Lᵀ.mulVec (Jᵀ.mulVec w) k) ^ 2 := by
   rw [task_variance, ← Matrix.mulVec_mulVec, forward_is_backward]
   simp [dotProduct, sq]
+
+omit [DecidableEq ι] in
+/-- The transpose of a transpose: `w ↦ ⟨Jᵀ w, v⟩` is linear, and its gradient is `J v`
+at every `w`.  So one record of the backward pass gives the forward one, again and again. -/
+theorem transpose_of_a_transpose (J : Matrix o ι ℝ) (v : ι → ℝ) (w u : o → ℝ) :
+    fderiv ℝ (fun w => Jᵀ.mulVec w ⬝ᵥ v) w u = J.mulVec v ⬝ᵥ u := by
+  let l : (o → ℝ) →ₗ[ℝ] ℝ :=
+    { toFun := fun w => J.mulVec v ⬝ᵥ w
+      map_add' := dotProduct_add _
+      map_smul' := fun r w => by simp }
+  have e : (fun w : o → ℝ => Jᵀ.mulVec w ⬝ᵥ v) = LinearMap.toContinuousLinearMap l := by
+    funext w
+    rw [← forward_is_backward, dotProduct_comm]
+    rfl
+  rw [e, ContinuousLinearMap.fderiv]
+  rfl
+
+omit [DecidableEq ι] [DecidableEq o] in
+/-- Of a chain the last stage's transpose comes first. -/
+theorem chain_backward (G : Matrix p o ℝ) (F : Matrix o ι ℝ) (w : p → ℝ) :
+    (G * F)ᵀ.mulVec w = Fᵀ.mulVec (Gᵀ.mulVec w) := by
+  rw [Matrix.transpose_mul, Matrix.mulVec_mulVec]
+
+/-! ### Some of the entries -/
+
+omit [DecidableEq ι] [DecidableEq o] in
+/-- The covariance of chosen outputs is that part of the whole one: the others need not
+be there. -/
+theorem chosen_outputs (e : p → o) (J : Matrix o ι ℝ) (C : Matrix ι ι ℝ) :
+    J.submatrix e id * C * (J.submatrix e id)ᵀ = (J * C * Jᵀ).submatrix e e := by
+  ext a b
+  simp [Matrix.mul_apply]
+
+omit [DecidableEq ι] [DecidableEq o] in
+/-- A block of it, that of one voxel, is a covariance too. -/
+theorem chosen_block_positive (e : p → o) (S : Matrix o o ℝ) (h : S.PosSemidef) :
+    (S.submatrix e e).PosSemidef := h.submatrix e
+
+omit [Fintype ι] [DecidableEq ι] [DecidableEq o] [Fintype o] in
+/-- Products added up for chosen pairs alone are those entries of the whole sum. -/
+theorem chosen_pairs (s : Finset ι) (v : ι → o → ℝ) (at_ : p → o × o) (q : p) :
+    ∑ k ∈ s, v k (at_ q).1 * v k (at_ q).2 =
+      (∑ k ∈ s, Matrix.vecMulVec (v k) (v k)) (at_ q).1 (at_ q).2 := by
+  simp [Matrix.sum_apply, Matrix.vecMulVec_apply]
 
 /-! ### Probes -/
 
@@ -374,6 +431,24 @@ theorem merge_comoments (s t : Finset N) (d : Disjoint s t) (hs : s.Nonempty)
   simp only [mean, Finset.sum_union d, Finset.card_union_of_disjoint d, Nat.cast_add]
   field_simp
   ring
+
+/-- One more repeat (Welford): the old mean on one side, the new one on the other. -/
+theorem one_more (s : Finset N) (k : N) (h : k ∉ s) (hs : s.Nonempty) (x y : N → ℝ) :
+    mean (insert k s) x = mean s x + (x k - mean s x) / (s.card + 1) ∧
+      comoment (insert k s) x y =
+        comoment s x y + (x k - mean s x) * (y k - mean (insert k s) y) := by
+  have a : (0 : ℝ) < s.card := by exact_mod_cast hs.card_pos
+  have c : (s.card : ℝ) + 1 ≠ 0 := by positivity
+  constructor
+  · simp only [mean, Finset.sum_insert h, Finset.card_insert_of_not_mem h, Nat.cast_add,
+      Nat.cast_one]
+    field_simp
+    ring
+  · rw [comoment_eq _ (Finset.insert_nonempty k s), comoment_eq _ hs]
+    simp only [mean, Finset.sum_insert h, Finset.card_insert_of_not_mem h, Nat.cast_add,
+      Nat.cast_one]
+    field_simp
+    ring
 
 end Moments
 
@@ -484,6 +559,14 @@ end MriVerification.Uncertainty
 #guard_msgs in
 #print axioms MriVerification.Uncertainty.whitening
 
+/-- info: 'MriVerification.Uncertainty.coil_factor' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.coil_factor
+
+/-- info: 'MriVerification.Uncertainty.complex_second_moment' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.complex_second_moment
+
 /-- info: 'MriVerification.Uncertainty.jacobian_affine' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.Uncertainty.jacobian_affine
@@ -512,6 +595,26 @@ end MriVerification.Uncertainty
 #guard_msgs in
 #print axioms MriVerification.Uncertainty.task_variance_of_a_factor
 
+/-- info: 'MriVerification.Uncertainty.transpose_of_a_transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.transpose_of_a_transpose
+
+/-- info: 'MriVerification.Uncertainty.chain_backward' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.chain_backward
+
+/-- info: 'MriVerification.Uncertainty.chosen_outputs' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.chosen_outputs
+
+/-- info: 'MriVerification.Uncertainty.chosen_block_positive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.chosen_block_positive
+
+/-- info: 'MriVerification.Uncertainty.chosen_pairs' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.chosen_pairs
+
 /-- info: 'MriVerification.Uncertainty.probe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.Uncertainty.probe
@@ -539,6 +642,10 @@ end MriVerification.Uncertainty
 /-- info: 'MriVerification.Uncertainty.merge_comoments' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.Uncertainty.merge_comoments
+
+/-- info: 'MriVerification.Uncertainty.one_more' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Uncertainty.one_more
 
 /-- info: 'MriVerification.Uncertainty.repeats_unbiased' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
