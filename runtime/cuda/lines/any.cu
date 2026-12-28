@@ -26,6 +26,15 @@ MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<5>)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<6>)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<7>)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<8>)
+#if defined(MRLANG_LINES_CUBE) && defined(MRLANG_PART)
+#if 0 == MRLANG_PART
+MRLANG_ANY_SIDES(16, extern) MRLANG_ANY_SIDES(24, extern) MRLANG_ANY_SIDES(32, extern) MRLANG_ANY_TURN(8, extern) MRLANG_ANY_TURN(10, extern)
+#elif 2 == MRLANG_PART
+MRLANG_ANY_SIDES(16, ) MRLANG_ANY_SIDES(24, ) MRLANG_ANY_SIDES(32, )
+#elif 3 == MRLANG_PART
+MRLANG_ANY_TURN(8, ) MRLANG_ANY_TURN(10, )
+#endif
+#endif
 #endif
 
 /* parts: 4 */
@@ -654,6 +663,44 @@ struct Any {
 					     : strided(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
 		}
 
+#ifdef MRLANG_LINES_CUBE
+		if ((compose::Pass::SIDE == p.kind) || (compose::Pass::TURN == p.kind)) {
+
+			Length first, rows;
+
+			if (!length_of((unsigned)p.in[0], &first) || !length_of((unsigned)p.in[2], &rows))
+				return false;
+
+			const Cube m = { { (unsigned)p.in[0], (unsigned)p.in[1], (unsigned)p.in[2] }, (unsigned)p.cut[0], (unsigned)p.cut[1],
+				p.centred ? 1u : 0u, Light{ rows }, Light{ first } };
+
+			if (compose::Pass::SIDE == p.kind) {
+
+				const auto ops = many(AnySide{ { side[0], side[1], m.P[1], m.P[2], scale, 0 } }, AnySide{ { other[0], other[1], m.P[1], m.P[2], scale, 0 } }, beside);
+
+				return cube_rows(m.W, [&](auto w) {
+
+					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s) : launch_any_side<decltype(w)::value, false>(m, ops, s);
+				});
+			}
+
+			Across op{}, then{};
+
+			if (!across(p, side, &op) || !across(next, other, &then))
+				return false;
+
+			const auto ops = many(weighing(op), weighing(then), beside);
+
+			return cube_beside(m.S, [&](auto known) {
+
+				constexpr unsigned S = decltype(known)::value;
+				const ptrdiff_t step = other[0].p - side[0].p;
+
+				return (MORE == cube_columns(m.P[0], S)) ? launch_any_turn<S, MORE>(m, ops, side[0].p, step, s)
+									 : launch_any_turn<S, FEW>(m, ops, side[0].p, step, s);
+			});
+		}
+#endif
 		if (compose::Pass::PICK == p.kind) {
 
 			const compose::Table& t = p.table;
@@ -841,6 +888,30 @@ static bool takes_group(int64_t P, int64_t count)
 	return (count <= MRLANG_LINES_MOST) && (shared_of((unsigned)P, (unsigned)count) <= MRLANG_LINES_SHARED);
 }
 
+#ifdef MRLANG_LINES_CUBE
+static std::array<int64_t, 2> cut(const compose::Triple& n)
+{
+	Length len[3];
+	size_t size[3];
+	unsigned P[3];
+
+	for (int d = 0; d < 3; d++) {
+
+		if (!length_of((unsigned)n[d], &len[d]))
+			return {};
+
+		size[d] = (size_t)n[d];
+		P[d] = (unsigned)n[d];
+	}
+
+	const Cube m = cube_of(size, P, len, 1, 0);
+
+	return { m.W, m.S };
+}
+#else
+static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr;
+#endif
+
 } // namespace
 
 /* The passes of a product of `count` factors (compose.h), or null: `found` says how many
@@ -853,7 +924,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut });
 	*why = any->plan.why;
 
 	if (!any->plan.good)
