@@ -109,13 +109,16 @@ order of the images) and nothing about encodings.
 - **A roll** is a copy of up to eight boxes, one for each side of the seam along each axis.
 - **Samples picked one by one** are a pass of their own, along one to three axes, with the
   weights before and behind it at its ends. On the way back every place of the grid adds up its
-  own samples, so no two threads write to one. The frames of a basis take an axis of the grid
+  own samples, so no two threads write to one. A transform along an axis that is not
+  sampled goes to the side of the samples, where fewer lines are left. The frames of a basis take an axis of the grid
   where one is left, and the coefficients become images that add up into the samples.
 
 `runtime/cuda/lines/any.cu` runs the passes. It is compiled once for all products, so the kind
 of each weight is chosen at run time. That is slower than a kernel compiled for its product,
 which is why `_composed.py` asks for it only where the images of all coils would be held
-between two kernels otherwise. `MRLANG_COMPOSED=0` turns it off.
+between two kernels otherwise. Small operators are timed once
+both ways and the faster one is remembered; the others go by the memory. `MRLANG_COMPOSED=0`
+turns it off.
 
 It does not know samples off the grid (step d), maps kept as k-space kernels, or folds. It refuses terms with different factors, and a roll of an image, or
 samples of a grid, of which only a part is there.

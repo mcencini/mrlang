@@ -313,7 +313,30 @@ struct Maker {
     tokens = std::move(all.tokens);
     grid = std::move(all.grid);
     factor = all.factor;
+    sampled();
     return true;
+  }
+
+  /// Transforms along an axis that samples are not picked from, on the side of the samples
+  /// where those are fewer than the places of the grid.
+  void sampled() {
+    for (bool again = true; again;) {
+      again = false;
+      for (size_t k = 0; k + 1 < tokens.size(); ++k) {
+        const bool forward = tokens[k].kind == Token::LINE;
+        const Token &line = tokens[forward ? k : k + 1], &pick = tokens[forward ? k + 1 : k];
+        if (line.kind != Token::LINE || pick.kind != Token::PICK || pick.forward != forward ||
+            pick.turns(line.axis))
+          continue;
+        const Triple &samples = grid[forward ? k + 2 : k], &places = grid[forward ? k : k + 2];
+        if (product(samples.data(), 3) >= product(places.data(), 3))
+          continue;
+        const Triple between = samples;
+        std::swap(tokens[k], tokens[k + 1]);
+        grid[k + 1] = between;
+        again = true;
+      }
+    }
   }
 
   /// The axes a transform may have, of a shape or of strides.
