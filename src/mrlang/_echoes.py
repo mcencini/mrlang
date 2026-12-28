@@ -142,11 +142,15 @@ class MultiEcho(NonlinearOperator):
 
     def initial(self, *, device=None, **maps: complex) -> torch.Tensor:
         """The unknowns for numbers (or images) by name, zero where not given.
-        A smooth field starts at zero."""
+        A smooth field starts at zero.  By default they lie where the images given
+        lie, or else the echo times."""
         if unknown := set(maps) - set(self.names):
             raise ValueError(f"no map is called {', '.join(sorted(unknown))}")
         if self._smooth is not None and "field" in maps:
             raise ValueError("a smooth field starts at zero")
+        if device is None:
+            images = (v.device for v in maps.values() if isinstance(v, torch.Tensor))
+            device = next(images, self.times.device)
         x = torch.zeros(self.ishape, dtype=torch.complex64, device=device)
         for i, (name, by) in enumerate(zip(self.names, self.scale, strict=True)):
             if name in maps:

@@ -34,6 +34,8 @@ import sys
 import torch
 import torch.autograd.forward_ad as fwAD
 
+from ._carried import Carried
+
 
 def tracked(v) -> bool:
     """Whether a derivative is asked for, backward or forward."""
@@ -76,7 +78,7 @@ class _Refuse(torch.autograd.Function):
         )
 
 
-_TRANSPOSING = contextvars.ContextVar("mrlang_transposing", default=False)
+_TRANSPOSING = Carried("transposing", default=False)
 
 
 @contextlib.contextmanager
@@ -172,7 +174,7 @@ class Once(torch.autograd.Function):
         cls.forward, cls.backward = staticmethod(first), staticmethod(back)
 
 
-_IMAGES_ONLY = contextvars.ContextVar("mrlang_images_only", default=False)
+_IMAGES_ONLY = Carried("images_only", default=False)
 
 
 @contextlib.contextmanager
