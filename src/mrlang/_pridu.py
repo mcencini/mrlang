@@ -13,6 +13,8 @@ the priors that have one.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import itertools
 import math
 
 import torch
@@ -209,6 +211,13 @@ def _largest(normal, G, b) -> float:
     total = _plus(normal, G)
     if not shared:
         return max_eig(total, b)
+    if isinstance(normal, LinearOperator):  # a product with the fields takes far longer
+        key = "image", tuple(b.shape), b.dtype, b.device
+        least, most = _between(
+            kept(normal, key, lambda: max_eig(normal, b)), G + shared
+        )
+        if most <= _NEAR * least:
+            return most
     parts = [len(g.axes) for g in shared]
 
     def both(s):
@@ -225,6 +234,58 @@ def _largest(normal, G, b) -> float:
 
     like = b.new_zeros(()).expand(1 + sum(parts), *b.shape)  # of no memory
     return max_eig(both, like)
+
+
+#: The steps may be the root of this shorter than they could be, where that saves the
+#: products that would tell.
+_NEAR = 1.1
+
+
+def _between(top: float, G) -> tuple[float, float]:
+    """Two numbers between which the largest eigenvalue of ``A^H A + sum_j G_j^H G_j``
+    lies, for the largest ``top`` of ``A^H A``: more than of each alone, and less than
+    with ``top`` everywhere instead of ``A^H A``.  Periodic differences are the same
+    everywhere, so they are a small matrix for each frequency.  Zero and infinity where
+    a prior has another transform."""
+    each = [g for g in G if g is not None]
+    axes = sorted({a for g in each for a in g.axes} if all(map(_differs, each)) else ())
+    if not 0 < len(axes) < 5:
+        return 0.0, math.inf
+    beside = float(len(G) - len(each))  # the image itself
+    how = tuple(
+        (_strained(g), tuple(axes.index(a) for a in g.axes), g.scales) for g in each
+    )
+    alone, joint = (_symbol(how, len(axes), v) for v in (0.0, top))
+    return beside + max(alone, top), beside + joint
+
+
+@functools.lru_cache(64)
+def _symbol(each, rank: int, top: float) -> float:
+    """The largest eigenvalue over the frequencies of ``rank`` axes of the image and the
+    fields together: ``each`` prior by whether it has a field, its axes and scales."""
+    turn = torch.arange(16 if rank < 4 else 8, dtype=torch.float64)
+    turn = torch.polar(torch.ones_like(turn), turn * (2 * math.pi / len(turn))) - 1
+    steps = torch.meshgrid(*[turn] * rank, indexing="ij")
+    steps = [d.reshape(-1) for d in steps]
+    size = 1 + sum(len(axes) for field, axes, _ in each if field)
+    rows, at = [], 1
+    for field, axes, scales in each:
+        d = [s * steps[a] for a, s in zip(axes, scales, strict=True)]
+        one = torch.ones_like(d[0])
+        for k, dk in enumerate(d):
+            rows.append({0: dk, at + k: one} if field else {0: dk})
+        if field:  # ``Strained``
+            rows += [{at + k: dk} for k, dk in enumerate(d)]
+            for k, m in itertools.combinations(range(len(d)), 2):
+                half = math.sqrt(0.5)
+                rows.append({at + m: half * d[k], at + k: half * d[m]})
+            at += len(d)
+    M = steps[0].new_zeros(len(steps[0]), len(rows) + 1, size)
+    for i, row in enumerate(rows):
+        for j, v in row.items():
+            M[:, i, j] = v
+    M[:, -1, 0] = math.sqrt(top)
+    return float(torch.linalg.eigvalsh(M.mH @ M)[:, -1].max())
 
 
 def _plus(normal, G):

@@ -1216,16 +1216,12 @@ def one_list(made, begin):
     return node if _source(begin) in reads else None
 
 
-def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=None):
-    """The sum ``total`` with ``J^T d`` of a step, ``J^T J^T d``, ... added, for its
-    last ``term`` ``d``, until one is less than ``tol`` of it, and how many that were:
-    in C++.  The step made ``made`` of ``begin``: gradient edges, so that the arrays
-    need not live, and None for an array without a gradient.  ``term`` is None for one
-    that takes no part.  The arrays are written into.  None where the step is not one
-    list, or memory is short: then they are not.
-
-    ``mixing(arrays)`` is what mixes the terms' sum ``v = d + J^T v`` instead."""
-    moving = [i for i, d in enumerate(term) if d is not None]
+def _iterating(made, begin, source, moving, own, mixed: bool):
+    """The list that transposes the step which made ``made`` of ``begin`` again and
+    again (``Step::adjoint``), for its arrays ``moving``.  ``own``: for which of them a
+    turn adds one from outside, or None where it adds up the terms.  Returns the step's
+    node, the list, what it reads of the step, and ``moving`` in the order of the step's
+    inputs and of its outputs.  None where the step is not one list."""
     node = one_list(made, begin)
     if node is None or not moving or any(made[i] is None for i in moving):
         return None
@@ -1246,7 +1242,9 @@ def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=No
     after = tuple(made[i].output_nr for i in order)
     if len(set(after)) != len(after):
         return None
-    how = node.needs, tuple(i is not None for i in inputs), after, mixing is not None
+    some = tuple(i is not None for i in inputs)
+    added = () if own is None else tuple(i in own for i in order)
+    how = node.needs, some, after, added, mixed
     if how not in plan._repeated:
         try:
             run, wants = plan.step.adjoint(*how)
@@ -1255,8 +1253,68 @@ def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=No
         plan._repeated[how] = Compiled(plan, run), wants
     run, wants = plan._repeated[how]
     saved = _back(node, again=True)  # for what the step made of the data
-    inputs = [saved[k] for k in wants]
     sorts = sorted(moving, key=lambda i: made[i].output_nr)
+    return node, run, [saved[k] for k in wants], order, sorts
+
+
+#: With a tolerance from here on, how far an array moved is known well enough from the
+#: array before and after (single precision).
+_ROUNDING = 1e-5
+
+
+def settled(made, begin, source, grads, iters: int, tol: float):
+    """``v = g + J^T v``, ``iters`` times from ``v = g`` or until it moves by less than
+    ``tol`` of its norm, for the gradients ``g`` in ``grads``, None where there is none,
+    and how many times that was: what ``iterated`` makes of them with as many terms, but
+    this holds ``v`` alone, not the last term beside the sum.  None where the step
+    is not one list or memory is short, for a tolerance near the rounding of ``v`` and
+    for a linear solve in the step, which needs fewer digits of a term than of ``v``.
+    """
+    if 0 < tol < _ROUNDING:
+        return None
+    node = one_list(made, begin)
+    if node is None:
+        return None
+    # An array that the step makes and does not read has no gradient there.
+    into, first = node.next_functions[-len(node.needs) :], _source(begin)
+    moving = sorted(at for f, at in into if f is first and made[at] is not None)
+    own = [i for i, g in enumerate(grads) if g is not None]
+    if not own or not set(own) <= set(moving):
+        return None
+    found = _iterating(made, begin, source, moving, own, tol > 0)
+    if found is None or any(isinstance(w, LinearSolve) for w in found[0].plan.whats):
+        return None
+    _, run, inputs, order, sorts = found
+    at = len(inputs)
+    state = [at + sorts.index(i) for i in order]
+    for k, i in enumerate(sorts, at):
+        shape = run.cells[run.inputs[k]]
+        inputs.append(grads[i].clone() if i in own else run.like.new_zeros(shape))
+    inputs += [grads[i] for i in order if i in own]
+    found = run.repeat(inputs, state, [node.values], iters, tol, drawn=node.drawn)
+    if found is None:
+        return None
+    total = [None] * len(grads)
+    for i, v in zip(order, found[0], strict=True):
+        total[i] = v
+    return total, found[1]
+
+
+def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=None):
+    """The sum ``total`` with ``J^T d`` of a step, ``J^T J^T d``, ... added, for its
+    last ``term`` ``d``, until one is less than ``tol`` of it, and how many that were:
+    in C++.  The step made ``made`` of ``begin``: gradient edges, so that the arrays
+    need not live, and None for an array without a gradient.  ``term`` is None for one
+    that takes no part.  The arrays are written into.  None where the step is not one
+    list, or memory is short: then they are not.
+
+    ``mixing(arrays)`` is what mixes the terms' sum ``v = d + J^T v`` instead."""
+    moving = [i for i, d in enumerate(term) if d is not None]
+    own, mixed = (None, False) if mixing is None else (moving, True)
+    found = _iterating(made, begin, source, moving, own, mixed)
+    if found is None:
+        return None
+    node, run, inputs, order, sorts = found
     if mixing is not None:
         first = len(inputs)
         state = [first + sorts.index(i) for i in order]

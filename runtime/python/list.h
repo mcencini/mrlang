@@ -349,11 +349,11 @@ PyObject *step_tangent(Step &step, Flags needs, Flags moved, Flags lent) {
 
 /// (the list that iterates the transpose, which of `saved(needs)` it reads)
 PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after,
-                       bool mixed) {
+                       Flags first, bool mixed) {
   if (!sized("inputs", needs.size(), step.inputs.size()) ||
       !sized("inputs", some.size(), step.inputs.size()))
     return nullptr;
-  auto made = step.adjoint(needs, some, after, mixed);
+  auto made = step.adjoint(needs, some, after, first, mixed);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants).release() : nullptr;
 }
@@ -420,8 +420,8 @@ PyMethodDef step_methods[] = {
     python<step_tangent>("tangent", "tangent(needs, moved, lent): its derivative, what that "
                                     "reads, and where the outputs' changes are"),
     python<step_adjoint>("adjoint",
-                         "adjoint(needs, some, after, mixed): the transpose again and again, "
-                         "and what that reads"),
+                         "adjoint(needs, some, after, first, mixed): the transpose again and "
+                         "again, and what that reads"),
     python<step_passes>("passes", "passes(keep, values): the operations, to look at"),
     {nullptr, nullptr, 0, nullptr}};
 
