@@ -18,6 +18,7 @@ b=$new/bench
 case $1 in
 178-small) both "$b/seeds_on_card.py" encodings 941000 941240; both "$b/indexed_reads.py" small x ;;
 178-2d) both "$b/indexed_reads.py" 2d "$here/kept" none 512MiB 64MiB ;;
+178-flat) both "$b/indexed_reads.py" flat "$here/kept" none 512MiB ;;
 178-3d) both "$b/indexed_reads.py" 3d "$here/kept" none 512MiB 64MiB; both "$b/indexed_reads.py" others "$here/kept" none ;;
 179-small) both "$b/seeds_on_card.py" encodings 941300 941540; both "$b/wave_sets.py" small x ;;
 179-2d) both "$b/wave_sets.py" 2d "$here/kept" none 512MiB 128MiB ;;

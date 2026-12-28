@@ -1,6 +1,6 @@
 """Cartesian lines read by their index, without coil images: A, A.H and CG.
 
-    python bench/indexed_reads.py small|2d|3d|others KEEP [BUDGET ...]"""
+    python bench/indexed_reads.py small|2d|3d|others|flat KEEP [BUDGET ...]"""
 
 import sys
 
@@ -80,6 +80,9 @@ if what == "small":
 if what == "2d":
     cases = [((256, 256), 1, s, {}) for s in (0.05, 0.25, 0.8)]
     cases += [((256, 256), 1, 0.25, {"centred": False}), ((256, 256), 1, 0.25, {"pairs": True})]
+elif what == "flat":  # around the place where the model changes its mind
+    sizes = [(256, 8), (256, 32), (320, 16), (512, 8), (512, 32)]
+    cases = [((n, n), 1, 0.25, {"coils": c}) for n, c in sizes]
 elif what == "3d":
     cases = [((128, 128, 128), d, s, {}) for d in (2, 1) for s in (0.05, 0.25, 0.8)]
     cases += [((192, 192, 192), 2, 0.1, {})]
