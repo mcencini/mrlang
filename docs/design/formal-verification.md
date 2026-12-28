@@ -384,11 +384,23 @@ solved are assumptions; no solver is proved to converge.
 | what Gauss-Newton leaves out: a solve with the residual's curvature | `without_curvature` |
 | the covariance of a regularized fit is `H - H Q H`, and not the inverse Hessian `H` | `regularized_covariance` |
 
+`Calibration.lean` has coil maps found in the same data as the image (M4), maps `s z` and an
+image `R(s z, z)`, to first order at a point where both have a derivative:
+
+| Statement | Theorem |
+|---|---|
+| the derivative is the sum over both ways, through the maps and past them | `two_ways` |
+| the covariance has two terms that belong to both ways | `same_data` |
+| for a calibration scan of its own, and only then, the parts add up | `own_scan` |
+| an output that does not change with the maps has the covariance of known maps | `maps_cancel` |
+| a chosen number, as a best atom, gives zero to first order, which says nothing of its noise | `a_choice`, `a_zero_is_not_certainty` |
+| the image's derivative with maps by Gauss-Newton is off by the curvature left out, and by nothing where the maps explain the data | `without_curvature`, `exact_where_it_fits` |
+
 These are statements on numbers without rounding, for the covariance that is given and
 the derivative at one point. They do not say that a scanner's noise is so, how far a few
 probes are from their mean, how good first order is, or that a derivative the frontend
 computes is the one of the program: the last is a comparison with the compiled code,
-which comes with the native functions. No compiled code is tied to them yet.
+which `src/tests/test_uncertainty.py` and `src/tests/test_random_steps.py` are for.
 
 ## Products put together from passes
 
@@ -404,6 +416,7 @@ What it relies on is proved in `Passes.lean`, for all sizes:
 | `terms`: terms with the same factors are more images of one product | `terms_are_images` |
 | arrays that live at the same time do not meet | `placed_apart`, `others_stay` |
 | `stays`: passes that write where they read | `in_place` |
+| `groups`: a pass of several parts in one launch | `one_launch`; that each part has working memory of its own, and what the output's first write is, are its premises |
 | samples and their adjoint, each place written once | `collect_is_the_adjoint` |
 | a roll is up to eight copies | `roll_is_two_boxes` for one axis |
 | centred transforms by signs, and the sign in their scale | `centred` |
