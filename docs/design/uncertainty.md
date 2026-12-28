@@ -75,7 +75,10 @@ one of an image.
 gradient through that. PyTorch does this for its own operations and for mrlang's linear
 operators; a solver or a fit (`_autograd.Once`) then answers with the derivative it has in
 forward mode, which is one solve of its tangent equation. Nothing of the iterations is
-kept. PyTorch's forward mode itself would run the program again for every draw, and
+kept. A step of an unrolled network is a list of operations in C++, whose derivative is made
+from it as its transpose is (`Tangent` in `runtime/common/list.h`), at the same arrays that
+were kept for the gradient; a fixed point adds up `d + J d + J J d + ...` for the change `d` that
+the data make in one step. PyTorch's forward mode itself would run the program again for every draw, and
 cannot run a signal model written in PyTorch, which nests it.
 
 **Linearity.** `covariance` runs the program twice more, with one further draw of the noise
@@ -110,8 +113,9 @@ Checked in `test_uncertainty.py`, on a processor in single precision.
 | `mr.fista`, `mr.admm` with L1 or total variation | yes | yes | where a prior made the image flat, first order can be far off |
 | the same with wavelets that shift at random | approximate | approximate | the derivative is that of the mean over shifts. In an object of 32 x 32, against repeats: median of the standard deviation 2.5 % low, single voxels up to some tens of percent off, `linearity` 0.7. Take `replicas` |
 | `mr.varpro`, `mr.gauss_newton` | yes | yes | leaves out the curvature of the model times the misfit that remains |
-| `mr.irgnm` | not checked | not checked | differentiates its last step |
-| `mr.Unrolled`, `mr.FixedPoint`, `mr.pridu` | yes | refused | no derivative in forward mode yet |
+| `mr.gauss_newton`, `mr.irgnm` on the samples of all echoes, alone, with L1 or with `mr.admm` inside | yes | yes | maps without the images in between. The linear solves have to converge: with too few of their iterations `linearity` is above one. `irgnm` has the derivative of its last step. With wavelets that shift at random as above |
+| `mr.Unrolled`, `mr.FixedPoint`, `mr.pridu` | yes | yes | of all that has a gradient in C++, networks included; also where a few places are solved after others. Not along what is learned. A few steps of ADMM with total variation keep many differences close to the threshold, where first order is short: an ellipse of 128 x 128 with noise of a fifth of the threshold had a median standard deviation 26 % too low, and `linearity` 0.6 |
+| `LocallyLowRank`, `LocallySparse` whose blocks give the middle of what they read, in the steps above | yes | refused | only the transpose is written |
 | `mr.lbfgs` | refused | refused | no derivative by the data |
 | GRAPPA calibration | not checked | not checked | refuses a gradient by its calibration data itself |
 | dictionary matching | not checked | not checked | the derivative holds the atom fixed: take `replicas` |
@@ -128,7 +132,10 @@ blocks stay positive semidefinite, and that sums in parts are the sums of the wh
 
 They are about real numbers and about these formulas. Not proved, and only tested: the C++ and
 CUDA code, rounding, that Philox is as good as independent normal numbers, that a solver
-has converged, that a program is nearly linear, and that the noise is what `Noisy` says.
+has converged, that a program is nearly linear, that the noise is what `Noisy` says, that a
+voxel depends on its own data only (found out with random signs, not derived), and that what
+`transposing` records is the gradient the theorem is about. The processor's draws, factor and
+sums were compared with the statements on 400 random cases in double precision, to 2e-7.
 
 ## Time and memory
 
@@ -149,10 +156,16 @@ good here and need less memory.
 Gradients are what saves: the mean of both maps over a region took 1.8 s, and 50 replicas
 36 s on the same, busy, machine, for a figure that is still 10 % uncertain.
 
-Not measured yet: a card, fits on the samples themselves, tight budgets.
+A nonlinear solve is another matter, because a draw needs one linear solve and a replica
+all of them. 16 x 16, 8 echoes, 4 coils, one thread, rate and signal straight from the
+samples: 100 probes in 0.6 s and 100 replicas in 9 s with `mr.gauss_newton`; 1.6 and 22 s
+with a sparse `mr.irgnm`; 8 and 63 s with `mr.admm` inside. Median standard deviations agree to
+0.7 %, and those of single voxels as far as 100 draws go.
+
+`bench/uncertainty.py` runs both on a processor or a card. Not measured yet: a card, tight
+budgets.
 
 ## Next
 
-- Forward derivatives of steps, for unrolled networks and fixed points (M3).
 - Choosing between probes and replicas by cost, several draws at once, a budget (M5).
 - Calibration inside the program: coil maps from the same data (M4).
