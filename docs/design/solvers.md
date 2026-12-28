@@ -1620,6 +1620,12 @@ The same on an A40 (0b1e83ba), ms an iteration and MiB:
 | `mr.lbfgs`, the loss called back | 5.5 | 480 | 18.3 | 1296 | 39.4 | 3072 |
 | `mr.lbfgs(mr.Misfit(A, y))` | 4.1 | 256 | 13.9 | 540 | 26.6 | 1280 |
 
+Where the encoding leaves the readout apart, `mr.lbfgs(mr.Misfit(A, y))` runs a few places
+after others, each part with a history and a search of its own. That is what holds memory
+here: 128 x 192 x 192, 8 coils, four cores, 359 to 86 MiB at 122 ms an iteration either way.
+`mr.adam` holds five images and gained nothing from it (68 to 80 ms), so it keeps the volume
+whole.
+
 For `mr.Misfit` without `lam` or an energy it ends, whatever the tolerances, once the
 gradient is the rounding of the products (four units in the last place of `A^H y`): see
 "Steps after the solution". This benchmark, which sets both to zero, ended at twice the
