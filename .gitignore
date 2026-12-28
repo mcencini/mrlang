@@ -1,5 +1,6 @@
-# Compiled C++ extension (build artifact)
+# Built libraries (tools/fetch_libraries.py brings those of main)
 *.so
+*.so.xz
 
 # Python
 __pycache__/

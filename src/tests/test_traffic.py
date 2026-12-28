@@ -19,7 +19,7 @@ OPT = ROOT / "build" / "compiler" / "mrlang-opt"
 @pytest.mark.skipif(
     not card_on_host.COUNTING or not OPT.exists(), reason="needs clang and mrlang-opt"
 )
-def test_bytes_a_voxel_are_those_of_the_passes():
+def test_bytes_a_voxel_are_those_of_the_passes(card_kernels):
     """Radial, 2 coils: the image and the maps once each way for every coil, the
     function once, the answer added up, and four half-done copies between passes."""
     import limits
@@ -81,7 +81,9 @@ def test_the_plan_is_made_as_on_an_a40_and_leaves_no_trace():
 
 
 @pytest.mark.parametrize("coils, together", [(12, 12), (32, 12)])
-def test_short_transforms_take_the_coils_together_within_six_images(coils, together):
+def test_short_transforms_take_the_coils_together_within_six_images(
+    coils, together, card_kernels
+):
     """Else each call reads, or writes and adds, the whole image for one coil."""
     import traffic
     from bench_epi import CASES, lattice

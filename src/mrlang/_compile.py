@@ -279,6 +279,8 @@ def _once(code: str, target: Target) -> str:
     """Functions that many kernels have (LowerWavelet.cpp) marked so that a library
     keeps one of each, and does not show it."""
     if target.suffix == ".dylib":  # the linker does so by itself
+        # Taken off first: a form's code comes here twice (`_parts_once`).
+        code = code.replace("define linkonce_odr hidden ", "define linkonce_odr ")
         return _SHARED.sub(r"define linkonce_odr hidden \1 {", code)
     seen = "" if target.suffix == ".dll" else "hidden "
     names = "".join(f"${m[2]} = comdat any\n" for m in _SHARED.finditer(code))
@@ -335,6 +337,9 @@ def _ir(
     if kind == "cpu":  # and its temporaries' memory (runtime/cpu/scratch.cpp)
         code = code.replace("@malloc(", "@mrlang_take(")
         code = code.replace("@free(", "@mrlang_give(")
+        # A processor without the instruction calls the C library, and Windows' has no
+        # `roundeven`.  `rint` is the same number: nobody changes the rounding mode.
+        code = code.replace("@llvm.roundeven.", "@llvm.rint.")
         code = _once(code, target)
     if kind == "cuda" and "@memcpy" in code:
         raise CompileError(f"{name}: host memcpy in code that handles device memory")
@@ -443,6 +448,46 @@ def _object(
     return obj
 
 
+class Kept:
+    """Compiled forms kept from one build of a library to the next, in the folder
+    MRLANG_OBJECTS, which tools/objects.py uses too.  An object is found by the form,
+    the level and the compiler that made it, so whatever else changed, only new forms
+    are compiled.  Without the variable every one is.  Nothing here is ever deleted."""
+
+    def __init__(self, kind: str, target: Target):
+        folder = os.environ.get("MRLANG_OBJECTS")
+        self.folder = pathlib.Path(folder) if folder else None
+        if self.folder is None:
+            return
+        opt = str(_ROOT / "build" / "compiler" / "mrlang-opt")
+        made = hashlib.sha256(f"{kind}\0{target}\0{PIPELINE_VERSION}".encode())
+        made.update(pathlib.Path(tool("MRLANG_OPT", opt, "mrlang-opt")).read_bytes())
+        made.update(pathlib.Path(__file__).read_bytes())  # the passes and what follows
+        for name in (
+            ("MLIR_TRANSLATE", "mlir-translate-18", "mlir-translate"),
+            ("CLANG", "clang-18", "clang"),
+        ):
+            says = subprocess.run([tool(*name), "--version"], capture_output=True)
+            made.update(says.stdout)
+        self.made = made
+
+    def place(self, text: str, even: bool, level: str | None) -> pathlib.Path | None:
+        if self.folder is None:
+            return None
+        key = self.made.copy()
+        key.update(f"{level}\0{symbol(text, even)}".encode())
+        return self.folder / f"{key.hexdigest()}.o"
+
+    @staticmethod
+    def keep(obj: pathlib.Path, place: pathlib.Path | None) -> pathlib.Path:
+        if place is not None:
+            place.parent.mkdir(parents=True, exist_ok=True)
+            part = place.with_suffix(f".{os.getpid()}.{obj.stem}")
+            shutil.copy(obj, part)
+            os.replace(part, place)
+        return obj
+
+
 def build_library(
     forms: list[tuple[str, bool]],
     kind: str,
@@ -472,19 +517,29 @@ def build_library(
         # The work is in subprocesses, so threads run it in parallel.
         pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1)
         with pool:
-            some = [f for f in unique if kind != "cpu" or not _per_level(f[0])]
-            irs = list(pool.map(lambda f: _ir(*f, kind, work, target), some))
-            own = [f for f in unique if kind == "cpu" and _per_level(f[0])]
-            for level in levels if kind == "cpu" else (None,):
-                here = pool.map(
-                    lambda f, at=level: _ir(*f, kind, work, target, at), own
-                )
-                objects = list(
-                    pool.map(
-                        lambda ll, at=level: str(_object(ll, kind, at, target)),
-                        [*irs, *here],
-                    )
-                )
+            kept = Kept(kind, target)
+            irs: dict = {}  # of a form whose code is one for all levels
+
+            def compiled(form, level):
+                place = kept.place(*form, level)
+                if place is not None and place.is_file():
+                    os.utime(place)  # who clears the folder sees what is in use
+                    return str(place)
+                if form in irs:
+                    ll = irs[form].result()
+                else:
+                    ll = _ir(*form, kind, work, target, level)
+                return str(kept.keep(_object(ll, kind, level, target), place))
+
+            each = levels if kind == "cpu" else (None,)
+            for form in unique:
+                if kind == "cpu" and _per_level(form[0]):
+                    continue
+                places = [kept.place(*form, level) for level in each]
+                if not all(p is not None and p.is_file() for p in places):
+                    irs[form] = pool.submit(_ir, *form, kind, work, target)
+            for level in each:
+                objects = list(pool.map(compiled, unique, [level] * len(unique)))
                 dst = leveled(out, level)
                 extra = []
                 if target.suffix == ".dylib":
