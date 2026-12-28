@@ -801,6 +801,16 @@ private:
     steps = &out.steps, next = count;
     now.resize(count);
     std::iota(now.begin(), now.end(), 0);
+    // No image is read again once the signal is written, which may lie in the same place:
+    // a few numbers of it wait until the end.
+    std::vector<std::pair<int, Port>> last;
+    const bool waits = forget && std::count_if(stores.begin(), stores.end(), [](const Store &s) {
+                                   return s.port.array == SIGNAL;
+                                 }) <= 8;
+    const auto stored = [&](int from, const Port &port) {
+      out.ports.push_back(port);
+      step(STORE, -1, from, int(out.ports.size()) - 1);
+    };
     for (const Store &s : stores) {
       if (!needed[s.node] || (s.port.array < 0 && joins(s.node)))
         continue;
@@ -827,9 +837,13 @@ private:
       if (s.port.array < 0)
         continue;
       const int from = held(s.node);
-      out.ports.push_back(s.port);
-      step(STORE, -1, from, int(out.ports.size()) - 1);
+      if (waits && s.port.array == SIGNAL)
+        last.push_back({from, s.port});
+      else
+        stored(from, s.port);
     }
+    for (const auto &[from, port] : last)
+      stored(from, port);
     if (!blocks.empty())
       read_again(out);
     return out.ports.size() < 65536 && registers(out);
@@ -924,7 +938,7 @@ private:
         for (int name : blocks[names[1][s]])
           last[name] = std::max(last[name], int(s));
     std::vector<int> begins(blocks.size(), -1); // the first register of a block
-    // Registers that follow each other: the first free ones, or new ones.
+    // Registers that follow each other: the first free ones, or the last with new ones.
     const auto together = [&](int b) {
       const int size = int(blocks[b].size());
       std::sort(free.begin(), free.end());
@@ -932,12 +946,11 @@ private:
       for (; i < free.size() && int(i - from) < size; ++i)
         if (i > from && free[i] != free[i - 1] + 1)
           from = i;
-      if (int(i - from) == size) {
-        begins[b] = free[from];
-        free.erase(free.begin() + from, free.begin() + from + size);
-      } else {
-        begins[b] = out.registers, out.registers += size;
-      }
+      if (int(i - from) < size && (free.empty() || free.back() + 1 != out.registers))
+        from = i;
+      begins[b] = from < i ? free[from] : out.registers;
+      out.registers = std::max(out.registers, begins[b] + size);
+      free.erase(free.begin() + from, free.begin() + i);
       for (int k = 0; k < size; ++k)
         if (blocks[b][k] >= 0)
           at[blocks[b][k]] = begins[b] + k;

@@ -63,7 +63,7 @@ them few. Of the numbers a step needs, the one that takes the most steps to come
 worked out first: a long sum then adds up as it goes, and its terms do not wait for each other.
 And beside a table's rows it costs nothing to read an image again, so what was read is not
 kept for longer than 16 steps (`read_again`). The regression with 10 complex contrasts needs
-29 registers a voxel, and 42 with its gradient, where all that is read would take 20 alone.
+24 registers a voxel, and 42 with its gradient, where all that is read would take 20 alone.
 What a step gives may lie where its inputs were (`LATE`). Beside very many rows even the other
 steps cost nothing: where it saves registers, what is needed later is worked out again after them.
 
