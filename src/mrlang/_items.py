@@ -23,8 +23,9 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _coils, _layout, _native, _rewrite, _stream
+from . import _apply, _coils, _layout, _native, _rewrite, _stream
 from ._algebra import _Block, scaled
+from ._autograd import live
 from ._call import extension
 from ._linop import (
     FFT,
@@ -242,13 +243,19 @@ def _of_product(core: list, view: torch.Tensor, rank: int) -> Separate | None:
         return None
     order = (axis, *(a for a in range(view.dim()) if a != axis))
     shared: dict = {}
+    made: dict[tuple, LinearOperator] = {}
+    copies = any(map(_copied, some, core))
 
     def one(first: int, size: int) -> LinearOperator:
-        return _product(_cut(core, back, first, size, shared))
+        if (first, size) in made:
+            return made[first, size]
+        new = _product(_cut(core, back, first, size, shared))
+        if not copies:  # with its plans, for the next solve
+            made[first, size] = new
+        return new
 
     found = Separate(view.permute(order), one, axis, rank)
-    found.whole = True
-    found.copies = any(map(_copied, some, core))
+    found.whole, found.copies = True, copies
     return found
 
 
@@ -284,6 +291,57 @@ def _cut(
     return out
 
 
+def without_ones(op: LinearOperator, device, dtype) -> LinearOperator | None:
+    """``op`` on images without their axes of length 1 between two views, or None where
+    it has none, or no kernel in one piece without them.  Kernels are found by the axes
+    of a product: frames of 1 x 256 x 256 had none, and those of 256 x 256 have."""
+    factors = op._factors()
+    if len(factors) < 2 or op.__dict__.get("_whole") or live(op):
+        return None
+    turned = [axes for f in factors if (axes := _transformed(f))]
+    if not turned:
+        return None
+    shapes = [s for f in factors for s in (f.ishape, f.oshape)]
+    ones = [
+        back
+        for back in range(1, min(map(len, shapes)) + 1)
+        if all(s[-back] == 1 for s in shapes)
+    ]
+    if not ones or any(set(axes) <= set(ones) for axes in turned):
+        return None
+    fewer = factors
+    for back in reversed(ones):
+        fewer = _cut(fewer, back, 0, 0)
+        if fewer is None:
+            return None
+    core = _product(fewer)
+    if not _apply._there(core, device, dtype):
+        return None
+    there, back = Reshape(core.ishape, op.ishape), Reshape(op.oshape, core.oshape)
+    made = _product([back, *fewer, there])
+    made._kept["parts"] = _Always([there, core, back])  # slabs are of the product alone
+    return made
+
+
+class _Always(dict):
+    """The same parts for every device and precision."""
+
+    def __init__(self, parts: list[LinearOperator]) -> None:
+        self.parts = parts
+
+    def __contains__(self, key) -> bool:
+        return True
+
+    def __missing__(self, key) -> list[LinearOperator]:
+        return self.parts
+
+
+def _transformed(f: LinearOperator) -> list[int]:
+    """The axes that ``f`` transforms, from the end."""
+    g = _plain(f)[0]
+    return [len(g.ishape) - a for a in g.axes] if type(g) is FFT else []
+
+
 def _less(f: LinearOperator, back: int, first: int, size: int):
     """``f`` for these items, and whether it is another for others; None for a
     kind of factor that has no form for them.  That it leaves them apart is known
@@ -305,10 +363,12 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
     # Weights may have been written out along such an axis since.
     alike = len(f.oshape) - back in f.__dict__.get("_constant", ())
     if type(f) is FFT:
-        axes = [a - (size == 0 and a > at) for a in f.axes]
+        axes = [a - (size == 0 and a > at) for a in f.axes if size or a != at]
         return FFT(fewer(f.ishape), axes=axes, centred=f.centered), False
     if type(f) is Pad:
         return Pad(fewer(f.ishape), fewer(f.oshape), corner=f.corner), False
+    if type(f) is _coils.CoilKernels and back <= len(f.spatial):
+        return None if size else _coils.kernels_at(f, back, first), False
     if type(f) is _coils.CoilKernels:
         return _coils.coils_of(_coils.maps_of(f), fewer(f.ishape)), False
     if type(f) is _coils.Served and not f.pairs:
@@ -336,15 +396,20 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
             new._spread.brief = True  # there is one for each item
         return new, own
     if type(f) is Mix and not f.runs:
+        if at == f.axis:
+            return None, False
         w, places = f.weights, f.places
         if places is not None:
             places, own = taken(places, places.dim() - back)
         else:
-            w, own = taken(w, w.dim() - back)
+            along = w.dim() - back  # behind the matrix, or it is alike there
+            w, own = taken(w, along if along >= 2 - f.packed else -1)
         shape = fewer(f.ishape)
         if places is not None and not own:
             places = places.expand(shape[len(shape) - places.dim() :])
-        how = {"axis": f.axis, "packed": True, "places": places}
+        axis = f.axis - (size == 0 and at < f.axis)
+        how = {"axis": axis, "packed": f.packed, "places": places}
+        how["mirrored"] = f.mirrored
         return Mix(w, shape, **how), own
     return None, False
 

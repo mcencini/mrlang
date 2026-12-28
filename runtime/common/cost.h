@@ -397,6 +397,16 @@ inline int64_t fits_at_once(int64_t places, int64_t flat, int64_t coils, int64_t
   return even(places, std::min({full, (places + 1) / 2, int64_t(double(budget) / one)}));
 }
 
+/// `size` of `count` made smaller, by a half at most, until parts of one size solve for the
+/// fewest twice: 8 volumes go 2 at a time and not 3, which are 9.
+inline int64_t apart_evenly(int64_t count, int64_t size) {
+  int64_t best = size;
+  const auto twice = [&](int64_t s) { return (count + s - 1) / s * s - count; };
+  for (int64_t s = size - 1; 2 * s >= size && s > 0; --s)
+    best = twice(s) < twice(best) ? s : best;
+  return best;
+}
+
 /// How many frames, phases or contrasts of so many entries (_items.py); 0: all of them.
 /// `whole`: several are one product too; small ones fill a kernel, or a processor's
 /// threads, together.
@@ -411,6 +421,8 @@ inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole,
   if (card && asked <= 0)
     size = std::max(size, int64_t(MODEST / (vectors * COMPLEX * each)));
   size = even(items, size);
+  if (!card && asked <= 0)
+    size = apart_evenly(items, size);
   return size < items ? size : 0;
 }
 
