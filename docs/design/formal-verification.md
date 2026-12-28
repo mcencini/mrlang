@@ -318,9 +318,15 @@ ask of them. A fixed sample of 24 kernels runs with the tests,
   such a scan was another one. It now makes the maps of a few coils in full and goes the
   way of given maps.
 
-Not checked: line kernels with samples off the grid (`mri.grid`), signal models,
-what NVIDIA's compiler makes of a card's kernels, and that threads do not write to the
-same place where the result happens to be right.
+Kernels with samples off the grid (`mri.grid`) call the spreading and the reading off,
+which are written by hand.  Where the samples lie is not in the product, so the check
+gives them a random matrix for it, of a random part of the grid.  The transforms, the
+maps, the weights and the rows of a basis around it are held to 3e-5 that way, which the
+approximation of a non-uniform transform would hide.
+
+Not checked: the spreading itself (`test_nufft_on_host.py` compares it with direct sums),
+signal models, what NVIDIA's compiler makes of a card's kernels, and that threads do not
+write to the same place where the result happens to be right.
 
 ## Reproducing proof checks
 

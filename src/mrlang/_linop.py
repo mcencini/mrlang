@@ -986,8 +986,8 @@ class Pad(LinearOperator):
         # corner: the input stays at the start of every axis and the zeros
         # follow it (the zero-fill of a convolution on a longer grid).
         self.corner = bool(corner)
-        # wraps: the middle of the input goes to the start of every axis and what is
-        # before it to the end (``_gridded.Grid``).
+        # wraps: the middle of the input goes to the start of the last three axes and
+        # what is before it to their end (``_gridded.Grid``).
         self.wraps = bool(wraps)
         if len(self.ishape) != len(self.oshape) or any(
             o < i for i, o in zip(self.ishape, self.oshape, strict=False)

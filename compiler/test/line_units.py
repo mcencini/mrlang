@@ -32,6 +32,7 @@ class Sizes:
         self.synthesis = set()  # matrices of a transform (mri.expand)
         self.lines = {}  # places: what they are called, the axes they are on
         self.steps = []  # of wavelets: how it is told its block, the axis, the image
+        self.samples = []  # off the grid: the weights, the grid, how many
         self.folds = []  # the tables, the axis, the image and the short grid
         self.made = {}  # numbers that come with the sizes
         self.turned = {s.operands[0] for s in f.steps if s.name == "mri.adjoint"}
@@ -159,6 +160,18 @@ class Sizes:
             for w in given:
                 self._join(w[0], onto[-2])
             self.lines[given[0][0][0]] = step.operands[0], into[-3:-1]
+        elif name == "mri.grid":
+            w, *rows = given
+            self._alike(into[:1], onto[:1])
+            self._join(w[0], onto[1])
+            self.long.update(into[-3:])
+            if rows:
+                self._join(rows[0][0], into[1])
+                self.parts.append((rows[0][1], onto[1]))
+            if self.samples:  # back from the grid they were read off
+                self._alike(into[-3:], self.samples[0][1])
+                self._join(onto[1], self.samples[0][2])
+            self.samples.append((step.operands[0], into[-3:], onto[1]))
         elif name in ("mri.ramp", "mri.dual_ramp"):
             if a.get("gathers"):
                 raise NoSizes("numbers that are added to")
@@ -215,6 +228,10 @@ class Sizes:
             self._waves(n)
         if self.folds:
             self._lattice(n, long)
+        for _, grid, count in self.samples[:1]:
+            n.setdefault(first(count), int(rng.choice([6, 8, 12, 24])))
+            if rng.random() < 0.3:  # a second axis that is cut in two
+                n.setdefault(first(grid[1]), int(rng.choice([160, 180, 192, 240])))
         for small, big in wide:
             if big in long and small != big:
                 n.setdefault(big, int(rng.choice([m for m in LENGTHS if m >= 8])))
@@ -331,6 +348,26 @@ def _synthesis(n: int, m: int, grid: float) -> np.ndarray:
     return np.exp(2j * np.pi * turns) / math.sqrt(n)
 
 
+class Samples:
+    """Samples off a grid, ``matrix`` times it: any numbers, as where they lie is not in
+    a product.  ``touched``: the parts of the grid, four places along x, that count, a
+    bit each as in grid.cuh, or None for all."""
+
+    def __init__(self, count, size, rng):
+        self.count, self.size, self.touched = count, size, None
+        shape = count, math.prod(size)
+        self.matrix = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+        self.matrix /= math.sqrt(shape[1])
+        if rng.random() < 0.5:
+            z, y, x = size
+            words = -(-x // 128)
+            bits = rng.random((z, y, 32 * words)) < 0.3
+            of = np.uint32(1) << np.arange(32, dtype=np.uint32)
+            by_word = bits.reshape(z, y, words, 32) * of
+            self.touched = by_word.sum(-1).astype(np.uint32)
+            self.matrix *= bits.repeat(4, -1)[..., :x].reshape(-1)
+
+
 def numbers(f, rng) -> tuple[list, tuple, dict]:
     """The arguments of a form, but the last, the sizes of what it gives, and those that
     its places are on (``Meaning``)."""
@@ -364,6 +401,11 @@ def numbers(f, rng) -> tuple[list, tuple, dict]:
     rows = {of: tuple(n[s._first(a)] for a in at) for of, at in s.lines.values()}
     for name, (of, _) in s.lines.items():  # in any order, twice, or none
         s.made[name] = rng.integers(-1, math.prod(rows[of]), shape[name])
+    for name, grid_of, count in s.samples:
+        size = tuple(n[s._first(a)] for a in grid_of)
+        if not rows:
+            rows[name] = Samples(n[s._first(count)], size, rng)
+        rows[name] = next(iter(rows.values()))
     given = []
     for name, kind in f.arguments[:-1]:
         if name in s.made:

@@ -26,7 +26,7 @@ sys.path[:0] = [str(ROOT / "src" / "tests"), str(ROOT / "tools")]
 import build_lines  # noqa: E402
 import card_on_host  # noqa: E402
 from denotation import Meaning  # noqa: E402
-from line_units import NoSizes, numbers  # noqa: E402
+from line_units import NoSizes, Samples, numbers  # noqa: E402
 from test_denotation import OPT, rewritten  # noqa: E402
 from test_lowering import _levels, _memref, exact, runtime  # noqa: E402
 
@@ -66,8 +66,58 @@ OFF_CARD = "#ifndef __CUDACC__\n\tif (queried())"
 KEEP, ASK = 6, 9  # mrlang_lines_tune
 
 
-def run(lib, name, given, y):
+class Told(ctypes.Structure):
+    """``MrlangSamples`` (runtime/cuda/lines/samples.h): how a kernel reads samples off
+    its grid and spreads them, which here are plain matrices."""
+
+    _fields_ = [
+        *((n, ctypes.c_void_p) for n in ("self", "gather", "spread")),
+        ("count", ctypes.c_int64),
+        ("size", ctypes.c_int64 * 3),
+        *((n, ctypes.c_void_p) for n in ("touched", "grid", "between")),
+    ]
+
+    def __init__(self, samples):
+        m, v = samples.matrix.shape
+        used = samples.matrix.any(0)  # nothing else is written on the way there
+        matrix = samples.matrix[:, used]
+
+        def at(p, n):
+            of = ctypes.cast(p, ctypes.POINTER(ctypes.c_float))
+            return np.ctypeslib.as_array(of, (2 * n,)).view(np.complex64)
+
+        def by(w, row, each):
+            w = at(w, m) if w else 1
+            return w * at(row, m // each).repeat(each) if row else w
+
+        def gather(_, w, row, each, grid, out, add, stream):
+            y = matrix @ at(grid, v)[used] * by(w, row, each)
+            at(out, m)[:] = y + at(out, m) if add else y
+            return 0
+
+        def spread(_, w, row, each, given, grid, stream):
+            y = at(given, m) * np.conj(by(w, row, each))
+            at(grid, v)[used] += (y @ matrix.conj()).astype(np.complex64)
+            return 0
+
+        c, p, n = ctypes.c_int, ctypes.c_void_p, ctypes.c_int64
+        self.kept = (
+            ctypes.CFUNCTYPE(c, p, p, p, n, p, p, c, p)(gather),
+            ctypes.CFUNCTYPE(c, p, p, p, n, p, p, p)(spread),
+            np.full(v, np.nan, np.complex64),
+            np.full(m, np.nan, np.complex64),
+        )
+        ways = (ctypes.cast(f, p) for f in self.kept[:2])
+        touched = None if samples.touched is None else samples.touched.ctypes.data
+        room = (a.ctypes.data for a in self.kept[2:])
+        super().__init__(None, *ways, m, samples.size, touched, *room)
+
+
+def run(lib, name, given, y, samples=None):
     """Into ``y``; whether the sizes are for the kernel."""
+    if samples is not None:
+        told_of = Told(samples)
+        lib.mrlang_lines_samples(ctypes.byref(told_of))
     args = []
     for a in (*given, y):
         args += _memref(a) if isinstance(a, np.ndarray) else [ctypes.c_int64(a)]
@@ -82,21 +132,23 @@ def told(lib, what, *call):
         lib.mrlang_lines_tune(what, 0)
 
 
-def answers(lib, name, given, onto, strict=True):
+def answers(lib, name, given, onto, strict=True, samples=None):
     """The kernel's answers, by how it was called: into an array of its own, and, where
     it says that it can, added to what is there, and where the input lies.  With
     ``strict`` it has to keep its word."""
     y = np.full(onto, np.nan, np.complex64)
-    if run(lib, name, given, y):
+    if run(lib, name, given, y, samples):
         return {}
     out = {"": y}
-    can = told(lib, ASK, name, given, np.zeros(onto, np.complex64))
+    can = ABLE | ADDS  # which one with samples is not asked
+    if samples is None:
+        can = told(lib, ASK, name, given, np.zeros(onto, np.complex64))
     can = can if can & ABLE else 0
     if can & ADDS:
         rng = np.random.default_rng(1)
         before = np.abs(y).max() * rng.normal(size=onto).astype(np.complex64)
         y = before.copy()
-        code = told(lib, KEEP, name, given, y)
+        code = told(lib, KEEP, name, given, y, samples)
         if not code or strict:
             out["added"] = np.full_like(y, np.nan) if code else y - before
     if can & IN_PLACE and given[0].shape == onto:
@@ -118,7 +170,8 @@ def allowed(f):
 
 
 def on_a_card(units, out):
-    return card_on_host.lines(out, *units, fibers=True)
+    small = ("MRLANG_GRID_LEAST=1",)  # else a small grid is left to cuFFT
+    return card_on_host.lines(out, *units, define=small, fibers=True)
 
 
 def on_a_processor(units, out):
@@ -168,7 +221,8 @@ def compare(units, out, tries=TRIES, way="card"):
         strict = way == "processor" or OFF_CARD not in u.read_text()
         for given, onto, rows in some:
             before = [np.copy(a) for a in given]
-            got = answers(lib, u.stem, given, onto, strict)
+            samples = next((r for r in rows.values() if isinstance(r, Samples)), None)
+            got = answers(lib, u.stem, given, onto, strict, samples)
             same = all(np.array_equal(a, b) for a, b in zip(given, before, strict=True))
             took += bool(got)
             errors = (
@@ -197,6 +251,18 @@ def test_a_line_kernel_is_its_product(units, some, way, tmp_path):
     print(f"{ran} runs; none taken: {idle}")
     assert not wrong, wrong[:8]
     assert ran >= (8 if way == "card" else 1)
+
+
+def test_samples_off_the_grid(units, tmp_path):
+    """There, back and both, with a basis and without; the samples' side is a matrix."""
+    some = [
+        u for u in sorted(units) if "mri.grid" in u.with_suffix(".mlir").read_text()
+    ]
+    assert len(some) > 40
+    some = some[:4]
+    wrong, ran, idle = compare(some, tmp_path, tries=2)
+    assert not wrong and not idle, wrong[:8]
+    assert ran >= 2 * len(some) - 2
 
 
 @pytest.fixture(scope="module")
