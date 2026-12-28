@@ -262,7 +262,7 @@ def test_the_best_row_is_a_step_of_a_program():
     x = numbers(4, 6, 4)
     f = _formula.read(nearest, x)
     assert [t.shape for t in f.tables] == ["nearest", "taken", "taken"]
-    assert f.program(_formula.SIGNAL, 0, 4).sizes[0] < 40
+    assert f.program(_formula.SIGNAL, 0, 4).sizes[0] < 60
 
 
 def test_a_table_is_kept_with_what_was_made_of_it():

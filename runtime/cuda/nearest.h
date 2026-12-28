@@ -14,8 +14,6 @@
 
 namespace mrlang_formula {
 
-constexpr int WRITTEN = 12; // numbers a signal may have for a kernel of its own
-
 /// A voxel brought near one: K numbers in registers, or with K 0 read again each time from
 /// `at(k)`.
 template <int K, bool PAIRED, class At> struct Voxel {

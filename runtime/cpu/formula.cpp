@@ -230,6 +230,17 @@ struct Run {
       return a.data + port.item * a.item + port.part * a.part + at[0] * a.strides[0] +
              at[1] * a.strides[1] + at[2] * a.strides[2] + at[3] * a.strides[3];
     };
+    const auto load = [&](int port, float *into) {
+      int64_t by;
+      const float *const from = place(p.ports[port], by);
+      if (by == 1)
+        std::memcpy(into, from, sizeof(float) * count);
+      else
+        for (int i = 0; i < count; ++i)
+          into[i] = from[i * by];
+      for (int i = count; i < side * LANES; ++i)
+        into[i] = into[count - 1];
+    };
 #define EACH(expression)                                                                         \
   for (int i = 0; i < side; ++i)                                                                 \
     to[i] = (expression);                                                                        \
@@ -241,19 +252,7 @@ struct Run {
       switch (s.op) {
       case CONST:
         EACH(all(k));
-      case LOAD: {
-        int64_t by;
-        const float *const from = place(p.ports[s.a], by);
-        float *const into = reinterpret_cast<float *>(to);
-        if (by == 1)
-          std::memcpy(into, from, sizeof(float) * count);
-        else
-          for (int i = 0; i < count; ++i)
-            into[i] = from[i * by];
-        for (int i = count; i < side * LANES; ++i)
-          into[i] = into[count - 1];
-        break;
-      }
+      case LOAD: load(s.a, reinterpret_cast<float *>(to)); break;
       case STORE: {
         const Port &port = p.ports[s.b];
         int64_t by;
@@ -313,16 +312,15 @@ struct Run {
       }
       case ROWS: {
         const Table &q = t.tables[s.b];
-        const float *const x = reinterpret_cast<const float *>(a);
+        const float *x = reinterpret_cast<const float *>(a);
         float *const into = reinterpret_cast<float *>(to), *const some = reinterpret_cast<float *>(held);
+        if (s.c & LAID) {
+          float *const mine = some + held_by(q) * LANES;
+          for (int i = 0; i < q.inputs; ++i)
+            load(s.a + i, mine + i * width);
+          x = mine;
+        }
         switch (q.shape) {
-        case TAKEN:
-          for (int i = 0; i < side * LANES; ++i) {
-            const float *const row = q.turns + row_of(q, x[i]) * q.turns_row;
-            for (int p = 0; p < s.few; ++p)
-              into[p * width + i] = row[p];
-          }
-          break;
         case NEAREST: nearest<false, false>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
         case NEAREST_PAIRED: nearest<false, true>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
         case NEAREST_COMPLEX: nearest<true, true>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
@@ -331,6 +329,14 @@ struct Run {
         case EXPONENTIAL: rows<EXPONENTIAL>(q, s, a, to, side, apart, held); break;
         default: rows<POSITIVE>(q, s, a, to, side, apart, held);
         }
+        break;
+      }
+      case TAKE: {
+        const Table &q = t.tables[s.b];
+        const float *const x = reinterpret_cast<const float *>(a), *const from = q.turns + s.c;
+        float *const into = reinterpret_cast<float *>(to);
+        for (int i = 0; i < side * LANES; ++i)
+          into[i] = from[row_of(q, x[i]) * q.turns_row];
         break;
       }
       case FLOOR: EACH(each(a[i], a[i], [](float x, float) { return std::floor(x); }));
@@ -351,7 +357,8 @@ struct Run {
     int64_t some = rows * parts / omp_get_max_threads() + 1;
     for (const Step &s : p.steps)
       if (s.op == ROWS) {
-        more = std::max(more, held_by(t.tables[s.b]) * LANES);
+        more = std::max(more, held_by(t.tables[s.b]) * LANES +
+                                  (s.c & LAID ? t.tables[s.b].inputs * width : 0));
         some = t.tables[s.b].shape >= NEAREST ? 4 : some;
       }
 #pragma omp parallel if (rows * parts > 1)

@@ -561,13 +561,16 @@ private:
   std::vector<int> now;      // the name that a node's value has, mostly its own number
   bool forgets = false;
   std::unordered_map<int, std::vector<int>> parts_of; // a ROWS' that are needed
+  std::unordered_map<int, int> laid_at; // the first port of a block of inputs that is none
+  bool alone = false;   // whether one step has a table
+  bool written = false; // whether a store of a signal is among the steps
 
   void step(int op, int to, int a = -1, int b = -1, int c = -1, double k = 0) {
     steps->push_back({uint16_t(op), 0, 0, 0, 0, 0, float(k)});
     const int all[4] = {to, a, b, c};
     for (int i = 0; i < 4; ++i) {
       const bool node = op != ROWS && all[i] >= 0 && all[i] < int(now.size()) &&
-                        !(op == LOAD && i == 1) && !(op == STORE && i == 2);
+                        !(op == LOAD && i == 1) && !(op == STORE && i == 2) && !(op == TAKE && i > 1);
       names[i].push_back(node ? now[all[i]] : all[i]);
     }
   }
@@ -604,6 +607,23 @@ private:
     }
   }
 
+  /// The first input of a ROWS.
+  int first_of(const Node &n) const { return g.lists[n.b].front(); }
+  /// Whether a node is a number of a table's row, which is read where it lies.
+  bool takes(const Node &n) const {
+    return n.op == PART && g.nodes[n.a].op == ROWS && sizes[4 * g.nodes[n.a].a + 2] == TAKEN;
+  }
+  /// Whether a step's inputs are read from the images: where it alone has a table, looks for
+  /// a row, which starts with a copy of them, and nothing is written yet.
+  bool lies(const Node &n) const {
+    const int shape = sizes[4 * n.a + 2];
+    if (shape < NEAREST || inputs(n) > (shape == NEAREST ? 1 : 2) * WRITTEN)
+      return false;
+    const std::vector<int> &of = g.lists[n.b];
+    return alone && !written &&
+           std::all_of(of.begin(), of.end(), [&](int a) { return g.nodes[a].op == LOAD; });
+  }
+
   /// What has to be known before a node is.
   void needs(int i, std::vector<int> &to) const {
     const Node &n = g.nodes[i];
@@ -613,6 +633,10 @@ private:
         to.push_back(a);
     };
     if (n.op == LOAD || n.op == CONST)
+      return;
+    if (takes(n))
+      return want(first_of(g.nodes[n.a]));
+    if (n.op == ROWS && lies(n))
       return;
     if (n.op == ROWS || n.op == PART)
       return g.arguments(n, true, want);
@@ -643,10 +667,21 @@ private:
       step(LOAD, i, int(ports.size()) - 1);
       return;
     }
+    if (takes(n)) {
+      const Node &row = g.nodes[n.a];
+      step(TAKE, i, held(first_of(row)), row.a, n.b);
+      return;
+    }
     if (n.op == ROWS) {
       std::vector<int> in, out = parts_of[i];
       const std::vector<int> &of = g.lists[n.b];
-      for (int a : of) {
+      const bool laid = lies(n);
+      if (laid) {
+        laid_at[int(blocks.size())] = int(ports.size());
+        for (int a : of)
+          ports.push_back({g.nodes[a].a, g.nodes[a].b, g.nodes[a].c});
+      }
+      for (int a : laid ? std::vector<int>() : of) {
         // Worked out where it is read, unless it is so for others, or more than once.
         if (!g.is(a) && block_of[now[a]] < 0 && std::count(of.begin(), of.end(), a) == 1) {
           in.push_back(now[a]), block_of[now[a]] = int(blocks.size());
@@ -663,11 +698,10 @@ private:
         if (p >= 0)
           done[p] = 2, block_of[p] = int(blocks.size()) + 1;
       blocks.push_back(std::move(in)), blocks.push_back(std::move(out));
-      step(ROWS, int(blocks.size()) - 1, int(blocks.size()) - 2, n.a, n.c);
+      step(ROWS, int(blocks.size()) - 1, int(blocks.size()) - 2, n.a, laid ? LAID : n.c);
       // Beside many rows, even all other steps so far cost nothing: what is needed later
       // may be worked out again then, and takes no registers during the rows.
-      const double work =
-          sizes[4 * n.a + 2] == TAKEN ? 0. : double(sizes[4 * n.a + 3]) * (inputs(n) + outputs_of(n));
+      const double work = double(sizes[4 * n.a + 3]) * (inputs(n) + outputs_of(n));
       done[i] = 2;
       if (forgets && work > 64. * steps->size())
         for (int a = 0; a < int(done.size()); ++a)
@@ -752,7 +786,7 @@ private:
   /// `forget`: see write_step.
   bool scheduled(Program &out, bool forget) {
     forgets = forget;
-    blocks.clear(), parts_of.clear();
+    blocks.clear(), parts_of.clear(), laid_at.clear();
     for (auto &n : names)
       n.clear();
     const int count = int(g.nodes.size());
@@ -781,13 +815,14 @@ private:
       joined(needed), mark();
     done.assign(count, 0), partner.assign(count, -1), block_of.assign(count, -1);
     for (int i = 0; i < count; ++i)
-      if (needed[i] && g.nodes[i].op == PART) {
+      if (needed[i] && g.nodes[i].op == PART && !takes(g.nodes[i])) {
         const Node &n = g.nodes[i], &r = g.nodes[n.a];
         auto &all = parts_of[n.a];
         const int own = (r.c & 3) == BACK ? inputs(r) : outputs_of(r);
         all.resize(own + (r.c & ALSO ? outputs_of(r) : 0), -1);
         all[n.b] = i;
       }
+    alone = parts_of.size() == 1, written = false;
     std::unordered_map<int, int> sines;
     for (int i = 0; i < count; ++i)
       if (needed[i] && g.nodes[i].op == SIN)
@@ -812,7 +847,7 @@ private:
                                    return s.port.array == SIGNAL;
                                  }) <= 8;
     const auto stored = [&](int from, const Port &port) {
-      out.ports.push_back(port);
+      out.ports.push_back(port), written |= port.array == SIGNAL;
       step(STORE, -1, from, int(out.ports.size()) - 1);
     };
     for (const Store &s : stores) {
@@ -877,7 +912,7 @@ private:
   bool read(const Program &out, size_t s, int k) const {
     const int op = out.steps[s].op;
     return op != ROWS && names[k][s] >= 0 && !(op == LOAD && k == 1) && !(op == STORE && k == 2) &&
-           !(op == SINCOS && k == 3);
+           !(op == SINCOS && k == 3) && !(op == TAKE && k > 1);
   }
 
   /// Beside the many rows of a table reading an array costs nothing, while registers decide
@@ -885,14 +920,15 @@ private:
   /// where it is needed long after; not once a signal is stored, which may be done in the
   /// memory of the unknowns.
   void read_again(Program &out) {
-    constexpr int LONG = 16; // steps
+    constexpr int LONG = 8; // steps
     const std::vector<Step> all = std::move(out.steps);
     std::vector<int> old[4];
     for (int k = 0; k < 4; ++k)
       old[k] = std::move(names[k]), names[k].clear();
     out.steps.clear();
     struct Read {
-      int port, name, at;
+      Step how;
+      int from[3], name, at;
     };
     std::unordered_map<int, Read> held; // by the first name
     int now = 0;
@@ -903,30 +939,33 @@ private:
         names[k].push_back(old[k][s]);
       const size_t here = out.steps.size() - 1;
       int of[4] = {names[0][here], names[1][here], names[2][here], names[3][here]};
-      std::vector<std::pair<int, int>> again; // port and name
+      std::vector<Read> again;
       for (int k = 1; k < 4; ++k) {
         const auto found = read(out, here, k) ? held.find(of[k]) : held.end();
         if (found == held.end())
           continue;
         Read &r = found->second;
-        if (now - r.at > LONG && !stored) {
+        if (now - r.at > LONG && (!stored || r.how.op == TAKE)) {
           r.name = next++, block_of.push_back(-1);
-          again.push_back({r.port, r.name});
+          again.push_back(r);
         }
         of[k] = r.name, r.at = now;
       }
       out.steps.pop_back();
       for (int k = 0; k < 4; ++k)
         names[k].pop_back();
-      for (const auto &r : again)
-        step(LOAD, r.second, r.first);
+      for (const Read &r : again) {
+        out.steps.push_back(r.how), names[0].push_back(r.name);
+        for (int k = 0; k < 3; ++k)
+          names[k + 1].push_back(r.from[k]);
+      }
       out.steps.push_back(all[s]);
       for (int k = 0; k < 4; ++k)
         names[k].push_back(of[k]);
-      if (all[s].op == LOAD)
-        held[of[0]] = {of[1], of[0], now};
+      if (all[s].op == LOAD || all[s].op == TAKE)
+        held[of[0]] = {all[s], {of[1], of[2], of[3]}, of[0], now};
       stored |= all[s].op == STORE && out.ports[old[2][s]].array == SIGNAL;
-      now += all[s].op == ROWS && sizes[4 * old[2][s] + 2] != TAKEN ? LONG + 1 : 1;
+      now += all[s].op == ROWS ? LONG + 1 : 1;
     }
   }
 
@@ -979,7 +1018,7 @@ private:
             if (last[name] == int(s))
               free.push_back(at[name]), last[name] = -1;
         };
-        q.a = uint16_t(begins[in]);
+        q.a = uint16_t(laid_at.count(in) ? laid_at.at(in) : begins[in]);
         if (blocks[to].size() <= size_t(LATE))
           leave();
         together(to);

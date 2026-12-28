@@ -57,7 +57,7 @@ constexpr int BLOCK = 1024; // numbers of a table in shared memory
 constexpr int STAGE = BLOCK - LATE; // without what is read behind the last row, and not used
 
 /// Numbers of a row, which are read four at a time.
-__device__ __forceinline__ int padded(int count) { return (count + 3) / 4 * 4; }
+__host__ __device__ __forceinline__ int padded(int count) { return (count + 3) / 4 * 4; }
 
 /// The function of a table (`Shape`) and its derivative.
 template <int SHAPE> __device__ __forceinline__ void shaped(float x, float &value, float &slope) {
@@ -265,29 +265,36 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
   }
 }
 
-/// The same with as many sums in a thread's registers as the step has, about.  Where a
-/// thread has one voxel (`V`) or tables differ, fewer kernels do.
-template <int SHAPE, int T, int V, bool MANY, class At>
+/// How many sums a kernel keeps in a thread's registers.  Each is a kernel of its own: a
+/// thread has the registers of a kernel's largest branch, and they decide how many
+/// threads are on a processor of the card.  A program takes the first that serves its steps.
+enum Room { FEW, EIGHT, SIXTEEN, MANY, ANY };
+
+/// `stage` becomes the numbers of the table that a block then holds, at least.
+inline Room room_for(const Table &q, const Step &s, int &stage) {
+  const int kind = s.c & 3, D = q.inputs, P = q.outputs, first = kind == BACK ? D : P;
+  const int more = s.c & ALSO ? P : 0;
+  const int columns = 1 + D + padded(first) + (kind == BACK ? P + padded(more) : 0);
+  const bool few = s.c == VALUES && first <= 8 && 2 * SOME * columns <= STAGE;
+  if (more > 8 || first > 24 || SOME * columns > STAGE)
+    return stage = BLOCK, ANY;
+  const int at_once = few ? 2 * SOME : SOME;
+  stage = std::max(stage, STAGE / columns / at_once * at_once * columns + LATE);
+  if (few)
+    return FEW;
+  return first <= 8 ? EIGHT : first <= 16 ? SIXTEEN : MANY;
+}
+
+template <int SHAPE, int T, int V, int ROOM, class At>
 __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, float *stage, At at) {
-  const bool also = kind & ALSO;
-  const int first = (kind & 3) == BACK ? q.inputs : q.outputs, more = also ? q.outputs : 0;
-  if (first + more > LATE)
-    return rows<SHAPE, T, V, SOME, 0, 0, false>(q, kind, from, to, stage, at);
-  if constexpr (MANY) {
-    const bool back = (kind & 3) == BACK;
-    const int columns = 1 + q.inputs + padded(first) + (back ? q.outputs + padded(more) : 0);
-    if (kind == VALUES && first <= 8 && 2 * SOME * columns <= STAGE)
-      return rows<SHAPE, T, V, 2 * SOME, 8, 0, true>(q, kind, from, to, stage, at);
-    if (more <= 8 && SOME * columns <= STAGE) {
-      if (first <= 8)
-        return rows<SHAPE, T, V, SOME, 8, 8, true>(q, kind, from, to, stage, at);
-      if (first <= 16)
-        return rows<SHAPE, T, V, SOME, 16, 8, true>(q, kind, from, to, stage, at);
-      if (first <= 24)
-        return rows<SHAPE, T, V, SOME, 24, 8, true>(q, kind, from, to, stage, at);
-    }
-  }
-  rows<SHAPE, T, V, SOME, LATE, LATE, false>(q, kind, from, to, stage, at);
+  if constexpr (ROOM == FEW)
+    rows<SHAPE, T, V, 2 * SOME, 8, 0, true>(q, kind, from, to, stage, at);
+  else if constexpr (ROOM != ANY)
+    rows<SHAPE, T, V, SOME, ROOM == EIGHT ? 8 : ROOM == SIXTEEN ? 16 : 24, 8, true>(q, kind, from, to, stage, at);
+  else if (((kind & 3) == BACK ? q.inputs : q.outputs) + (kind & ALSO ? q.outputs : 0) > LATE)
+    rows<SHAPE, T, V, SOME, 0, 0, false>(q, kind, from, to, stage, at);
+  else
+    rows<SHAPE, T, V, SOME, LATE, LATE, false>(q, kind, from, to, stage, at);
 }
 
 /// What a kernel is made for: the function of its tables, NONE or SEVERAL of them, or
@@ -299,13 +306,12 @@ constexpr int of_signals(int K, int shape, bool all) {
 }
 
 /// A step with NEAREST for signals of K numbers, or any with K 0.
-template <int K, int SHAPE, int T, int V, class At>
-__device__ __forceinline__ void nearest(const Table &t, bool all, int from, int to, float *stage,
-                                        At at) {
+/// `x(k, v)`: number k of voxel v's signal.
+template <int K, int SHAPE, int T, int V, class X, class At>
+__device__ __forceinline__ void nearest(const Table &t, bool all, X x, int to, float *stage, At at) {
   constexpr int PARTS = SHAPE == NEAREST_COMPLEX ? 2 : 1;
   constexpr bool PAIRED = SHAPE != NEAREST;
   const Cones c(t);
-  const auto x = [&](int k, int v) { return at(from + k, v); };
   const auto into = [&](int v) -> float & { return at(to, v); };
   if (all)
     every<K, PARTS, PAIRED, V, T>(c, stage, STAGE, x, into);
@@ -313,22 +319,68 @@ __device__ __forceinline__ void nearest(const Table &t, bool all, int from, int 
     search<K, PARTS, PAIRED, V>(c, x, into);
 }
 
-/// T threads a block with V voxels each.  SHAPE: see above.
-template <int T, int V, int SHAPE> __global__ void k_formula(Card q) {
-  int at[V][4];
-  bool in[V];
-#pragma unroll
-  for (int v = 0; v < V; ++v) {
-    int64_t rest = (int64_t(blockIdx.x) * V + v) * T + threadIdx.x;
-    in[v] = rest < q.voxels;
-    at[v][3] = int(rest % q.n[3]), rest /= q.n[3];
-    at[v][2] = int(rest % q.n[2]), rest /= q.n[2];
-    at[v][1] = int(rest % q.n[1]), at[v][0] = int(rest / q.n[1]);
+/// Where a voxel is, by its number.
+struct Where {
+  int64_t number;
+  int at[4];
+  __device__ __forceinline__ Where() {}
+  __device__ __forceinline__ Where(const Card &q, int64_t number) : number(number) {
+    int64_t rest = number;
+    at[3] = int(rest % q.n[3]), rest /= q.n[3];
+    at[2] = int(rest % q.n[2]), rest /= q.n[2];
+    at[1] = int(rest % q.n[1]), at[0] = int(rest / q.n[1]);
   }
-  if (SHAPE == NONE && !in[0])
+  __device__ __forceinline__ float *in(const Place &p) const {
+    return p.data + at[0] * p.strides[0] + at[1] * p.strides[1] + at[2] * p.strides[2] +
+           at[3] * p.strides[3];
+  }
+};
+
+/// What a step looks for the nearest row of, for the voxels of a thread: `(k, v)`.
+template <int V, class At> struct Signal {
+  const Card &q;
+  const At &at;
+  const bool laid;
+  const int from;
+  Where voxel[V];
+  __device__ __forceinline__ Signal(const Card &q, const At &at, int64_t first, int apart, bool laid,
+                                    int from)
+      : q(q), at(at), laid(laid), from(from) {
+#pragma unroll
+    for (int v = 0; v < V; ++v)
+      voxel[v] = Where(q, first + v * apart);
+  }
+  __device__ __forceinline__ float operator()(int k, int v) const {
+    if (!laid)
+      return at(from + k, v);
+    return voxel[v].number < q.voxels ? *voxel[v].in(q.places[from + k]) : 0.f;
+  }
+};
+
+/// Blocks that a processor of the card is to have room for, of a kernel with a table: its
+/// threads get no more registers than leave it.  Each is as many as spill nothing in the
+/// loops over the rows, or as the shared memory allows.
+constexpr int together(int V, int SHAPE, int ROOM) {
+  if (SHAPE >= SIGNALS) { // which has its voxels in registers, and forty more or some
+    const int kind = (SHAPE - SIGNALS) % 6, numbers = (SHAPE - SIGNALS) / 6 * (kind < 2 ? 1 : 2);
+    return V == 1 ? 7 : 65536 / (128 * (4 * numbers + (kind < 4 ? 40 : 48)));
+  }
+  return V == 1 ? 1 : ROOM == FEW ? 8 : ROOM == EIGHT || ROOM == SIXTEEN ? 6 : 4;
+}
+
+/// T threads a block with V voxels each.  SHAPE: of the tables, NONE or SEVERAL of them.
+template <int T, int V, int SHAPE, int ROOM>
+__global__ void __launch_bounds__(T, together(V, SHAPE, ROOM)) k_formula(Card q) {
+  const int64_t first = int64_t(blockIdx.x) * V * T + threadIdx.x;
+  if (SHAPE == NONE && first >= q.voxels)
     return; // with a table all threads copy
+  static_assert(SHAPE != NONE || V == 1);
+  const Where only = SHAPE == NONE ? Where(q, first) : Where();
   const auto held = [mine = room + threadIdx.x](int r, int v) -> float & {
     return mine[(r * V + v) * T];
+  };
+  const auto signal = [&](int kind, int from) {
+    return Signal<V, decltype(held)>(q, held, first, T, kind & LAID, from);
   };
   for (int s = 0; s < q.count; ++s) {
     const Words w = q.steps[s];
@@ -339,58 +391,45 @@ template <int T, int V, int SHAPE> __global__ void k_formula(Card q) {
       if (op == ROWS) {
         const Table t = q.tables[ib];
         float *const stage = room + q.registers * T * V;
-        const int kind = int(ic), few = int(w.c >> 16), from = int(ia), into = int(to);
-        if (t.shape == TAKEN) {
-#pragma unroll
-          for (int v = 0; v < V; ++v) {
-            const float4 *const row =
-                reinterpret_cast<const float4 *>(t.turns + row_of(t, held(from, v)) * t.turns_row);
-            for (int p = 0; p < few; p += 4) {
-              const float4 four = row[p / 4];
-              held(into + p, v) = four.x;
-              if (p + 1 < few)
-                held(into + p + 1, v) = four.y;
-              if (p + 2 < few)
-                held(into + p + 2, v) = four.z;
-              if (p + 3 < few)
-                held(into + p + 3, v) = four.w;
-            }
-          }
-          continue;
-        }
+        const int kind = int(ic), from = int(ia), into = int(to);
         if constexpr (SHAPE >= SIGNALS)
           nearest<(SHAPE - SIGNALS) / 6, NEAREST + (SHAPE - SIGNALS) % 6 / 2, T, V>(
-              t, (SHAPE - SIGNALS) % 2, from, into, stage, held);
-        else if constexpr (SHAPE == TAKEN)
-          ;
+              t, (SHAPE - SIGNALS) % 2, signal(kind, from), into, stage, held);
         else if constexpr (SHAPE >= 0)
-          rows<SHAPE, T, V, SHAPE != SEVERAL && V == 2>(t, kind, from, into, stage, held);
+          rows<SHAPE, T, V, ROOM>(t, kind, from, into, stage, held);
         else if (t.shape == COSINE)
-          rows<COSINE, T, V, SHAPE != SEVERAL && V == 2>(t, kind, from, into, stage, held);
+          rows<COSINE, T, V, ROOM>(t, kind, from, into, stage, held);
         else if (t.shape == HYPERBOLIC)
-          rows<HYPERBOLIC, T, V, SHAPE != SEVERAL && V == 2>(t, kind, from, into, stage, held);
+          rows<HYPERBOLIC, T, V, ROOM>(t, kind, from, into, stage, held);
         else if (t.shape == EXPONENTIAL)
-          rows<EXPONENTIAL, T, V, SHAPE != SEVERAL && V == 2>(t, kind, from, into, stage, held);
+          rows<EXPONENTIAL, T, V, ROOM>(t, kind, from, into, stage, held);
         else if (t.shape == NEAREST)
-          nearest<0, NEAREST, T, V>(t, all_of_them(t, Cones(t)), from, into, stage, held);
+          nearest<0, NEAREST, T, V>(t, all_of_them(t, Cones(t)), signal(kind, from), into, stage, held);
         else if (t.shape == NEAREST_PAIRED)
-          nearest<0, NEAREST_PAIRED, T, V>(t, all_of_them(t, Cones(t)), from, into, stage, held);
+          nearest<0, NEAREST_PAIRED, T, V>(t, all_of_them(t, Cones(t)), signal(kind, from), into, stage, held);
         else if (t.shape == NEAREST_COMPLEX)
-          nearest<0, NEAREST_COMPLEX, T, V>(t, all_of_them(t, Cones(t)), from, into, stage, held);
+          nearest<0, NEAREST_COMPLEX, T, V>(t, all_of_them(t, Cones(t)), signal(kind, from), into, stage, held);
         else
-          rows<POSITIVE, T, V, SHAPE != SEVERAL && V == 2>(t, kind, from, into, stage, held);
+          rows<POSITIVE, T, V, ROOM>(t, kind, from, into, stage, held);
         continue;
       }
 #pragma unroll
     for (int v = 0; v < V; ++v) {
       if (op == LOAD || op == STORE) {
         const Place &p = q.places[op == LOAD ? ia : ib];
-        float *const there = p.data + at[v][0] * p.strides[0] + at[v][1] * p.strides[1] +
-                             at[v][2] * p.strides[2] + at[v][3] * p.strides[3];
+        // Beside many rows this is nothing, and would else take registers during them.
+        const Where mine = SHAPE == NONE ? only : Where(q, first + v * T);
+        float *const there = mine.in(p);
+        const bool in = mine.number < q.voxels;
         if (op == LOAD)
-          held(to, v) = in[v] ? *there : 0.f;
-        else if (in[v])
+          held(to, v) = in ? *there : 0.f;
+        else if (in)
           *there = p.adds ? *there + held(ia, v) : held(ia, v);
+        continue;
+      }
+      if (op == TAKE) {
+        const Table &t = q.tables[ib];
+        held(to, v) = t.turns[row_of(t, held(ia, v)) * t.turns_row + ic];
         continue;
       }
       // What a step does not have is register 0, which is there.
@@ -437,31 +476,42 @@ template <int T, int V, int SHAPE> __global__ void k_formula(Card q) {
   }
 }
 
-template <int T, int V, int SHAPE> void launch_with(const Card &q, cudaStream_t stream) {
+template <int T, int V, int SHAPE, int ROOM> void launch_with(const Card &q, int stage, cudaStream_t stream) {
   const unsigned blocks = unsigned((q.voxels + T * V - 1) / (T * V));
-  k_formula<T, V, SHAPE><<<blocks, T, sizeof(float) * (T * V * q.registers + (SHAPE == NONE ? 0 : BLOCK)),
-                            stream>>>(q);
+  k_formula<T, V, SHAPE, ROOM><<<blocks, T, sizeof(float) * (T * V * q.registers + stage), stream>>>(q);
 }
 
-/// As many threads as have room; false where not even 32 have, or 8 with a table, whose
-/// rows take the most time and are read by all threads at once.
-template <int SHAPE> bool launched(const Card &q, cudaStream_t stream) {
-  const int fit = (TILE / 4 - (SHAPE == NONE ? 0 : BLOCK)) / q.registers;
-  if (SHAPE != NONE && fit >= 128)
-    launch_with<64, 2, SHAPE>(q, stream);
-  else if (fit >= 128)
-    launch_with<128, 1, SHAPE>(q, stream);
-  else if (fit >= 64)
-    launch_with<64, 1, SHAPE>(q, stream);
+/// As many threads as have room beside the `stage` numbers of a table; false where not even
+/// 32 have, or 8 with a table, whose rows take the most time and are read by all threads at
+/// once.
+template <int SHAPE> bool launched(const Card &q, [[maybe_unused]] int room, int stage, cudaStream_t stream) {
+  if (SHAPE != NONE && (TILE / 4 - stage) / q.registers < 128)
+    stage = BLOCK, room = ANY;
+  const int fit = (TILE / 4 - stage) / q.registers;
+  if constexpr (SHAPE >= 0)
+    if (room != ANY) {
+      room == FEW       ? launch_with<64, 2, SHAPE, FEW>(q, stage, stream)
+      : room == EIGHT   ? launch_with<64, 2, SHAPE, EIGHT>(q, stage, stream)
+      : room == SIXTEEN ? launch_with<64, 2, SHAPE, SIXTEEN>(q, stage, stream)
+                        : launch_with<64, 2, SHAPE, MANY>(q, stage, stream);
+      return true;
+    }
+  if constexpr (SHAPE != NONE) {
+    if (fit >= 128)
+      return launch_with<64, 2, SHAPE, ANY>(q, BLOCK, stream), true;
+    if (fit >= 8 && fit < 32) {
+      fit >= 16 ? launch_with<16, 1, SHAPE, ANY>(q, BLOCK, stream)
+                : launch_with<8, 1, SHAPE, ANY>(q, BLOCK, stream);
+      return true;
+    }
+  } else if (fit >= 128) {
+    return launch_with<128, 1, SHAPE, ANY>(q, 0, stream), true;
+  }
+  if (fit >= 64)
+    launch_with<64, 1, SHAPE, ANY>(q, stage, stream);
   else if (fit >= 32)
-    launch_with<32, 1, SHAPE>(q, stream);
-  else if (SHAPE != NONE && fit >= 16)
-    launch_with<16, 1, SHAPE>(q, stream);
-  else if (SHAPE != NONE && fit >= 8)
-    launch_with<8, 1, SHAPE>(q, stream);
-  else
-    return false;
-  return true;
+    launch_with<32, 1, SHAPE, ANY>(q, stage, stream);
+  return fit >= 32;
 }
 
 /// The kernels for signals of K numbers or more; false where K has none.
@@ -472,20 +522,20 @@ template <int K> bool launched_signals(const Card &q, const Table &t, cudaStream
     const Cones c(t);
     if (c.K != K)
       return launched_signals<K + 1>(q, t, stream);
-    const int fit = (TILE / 4 - BLOCK) / q.registers;
+    const int fit = (TILE / 4 - BLOCK) / q.registers; // the search needs no BLOCK, and has it here
     const auto run = [&](auto shape) {
       constexpr int SHAPE = decltype(shape)::value;
       if (all_of_them(t, c)) { // which more voxels of a thread share
         if (fit >= 512)
-          launch_with<128, 4, of_signals(K, SHAPE, true)>(q, stream);
+          launch_with<128, 4, of_signals(K, SHAPE, true), ANY>(q, BLOCK, stream);
         else if (fit >= 256)
-          launch_with<64, 4, of_signals(K, SHAPE, true)>(q, stream);
+          launch_with<64, 4, of_signals(K, SHAPE, true), ANY>(q, BLOCK, stream);
         else if (fit >= 128)
-          launch_with<64, 2, of_signals(K, SHAPE, true)>(q, stream);
+          launch_with<64, 2, of_signals(K, SHAPE, true), ANY>(q, BLOCK, stream);
         return fit >= 128;
       }
       if (fit >= 128)
-        launch_with<128, 1, of_signals(K, SHAPE, false)>(q, stream);
+        launch_with<128, 1, of_signals(K, SHAPE, false), ANY>(q, 0, stream);
       return fit >= 128;
     };
     return t.shape == NEAREST          ? run(std::integral_constant<int, NEAREST>())
@@ -538,27 +588,34 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   for (int k = 0; k < 4; ++k)
     q.voxels *= q.n[k] = t.n[k];
   bool fits = false;
-  int shape = sizes[3] ? int(TAKEN) : NONE; // which all kernels with tables have
+  int shape = NONE; // of tables whose rows are summed or looked at
   const Table *signals = nullptr;
   for (int64_t i = 0; i < sizes[3]; ++i) {
     const int one = t.tables[i].shape;
     if (one == TAKEN)
       continue;
-    signals = one >= NEAREST && shape == TAKEN ? &t.tables[i] : nullptr;
-    shape = shape == TAKEN || (shape == one && one < NEAREST) ? one : SEVERAL;
+    signals = one >= NEAREST && shape == NONE ? &t.tables[i] : nullptr;
+    shape = shape == NONE || (shape == one && one < NEAREST) ? one : SEVERAL;
   }
-  if (signals)
-    fits = launched_signals<1>(q, *signals, stream);
-  if (!fits)
-    switch (shape) {
-    case NONE: fits = launched<NONE>(q, stream); break;
-    case TAKEN: fits = launched<TAKEN>(q, stream); break;
-    case COSINE: fits = launched<COSINE>(q, stream); break;
-    case HYPERBOLIC: fits = launched<HYPERBOLIC>(q, stream); break;
-    case EXPONENTIAL: fits = launched<EXPONENTIAL>(q, stream); break;
-    case POSITIVE: fits = launched<POSITIVE>(q, stream); break;
-    default: fits = launched<SEVERAL>(q, stream);
-    }
+  if (signals && launched_signals<1>(q, *signals, stream))
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+  shape = shape >= TAKEN ? int(SEVERAL) : shape;
+  int room = FEW, stage = 0; // for the step that needs the most
+  for (int64_t i = 0; i < sizes[0]; ++i)
+    if (const Step &s = static_cast<const Step *>(steps)[i]; s.op == ROWS && t.tables[s.b].shape < TAKEN)
+      room = std::max(room, int(room_for(t.tables[s.b], s, stage)));
+  if (shape == SEVERAL || room == ANY)
+    room = ANY, stage = BLOCK;
+  switch (shape) {
+  case NONE: fits = launched<NONE>(q, room, stage, stream); break;
+  case SEVERAL: fits = launched<SEVERAL>(q, room, stage, stream); break;
+  case COSINE: fits = launched<COSINE>(q, room, stage, stream); break;
+  case HYPERBOLIC: fits = launched<HYPERBOLIC>(q, room, stage, stream); break;
+  case EXPONENTIAL: fits = launched<EXPONENTIAL>(q, room, stage, stream); break;
+  default: fits = launched<POSITIVE>(q, room, stage, stream);
+  }
+  if (!fits && shape == NONE && sizes[3]) // a long program, for the kernels with fewer threads
+    fits = launched<SEVERAL>(q, ANY, BLOCK, stream);
   if (!fits)
     return 1;
   return cudaGetLastError() == cudaSuccess ? 0 : 2;

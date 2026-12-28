@@ -52,6 +52,7 @@ enum Op : int32_t {
   FMAK,   // a k + c
   SINCOS, // to = sin a, c = cos a
   FNMA,   // c - a b
+  TAKE,   // number c of the row of table b that a names
 };
 
 struct Node {
@@ -120,11 +121,15 @@ enum Kind : int32_t {
   FORTH = 1,  // x, dx -> dy
   BACK = 2,   // x, and what y is weighted with -> what x is
   ALSO = 4,   // and y behind these: the angles are the same
+  LAID = 8,   // VALUES of what the ports from the first input's on have
 };
 
 /// Results of a step with a table up to this many are written after all has been read, so
 /// they may be put where what it takes was.
 constexpr int LATE = 32;
+
+/// Numbers a signal may have for a card's kernel of its own that looks for its row.
+constexpr int WRITTEN = 12;
 
 /// With a table, `few` of what comes first are needed, and of the values behind them those
 /// from the lower half of k's bits to the upper one.
