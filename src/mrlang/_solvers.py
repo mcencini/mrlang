@@ -48,6 +48,7 @@ from ._autograd import (
     recorded,
     tracked,
 )
+from ._carried import WITHIN
 from ._field import Strained
 from ._linop import LinearOperator, real_images
 from ._real import Pairs, halved, in_complex, is_real
@@ -171,7 +172,8 @@ def cg(
     real = None if given else real_images(normal)
 
     def solve(g):
-        return cg(normal, g if real is None else real(g), lam=given, **settings)
+        how = settings | {"tol": max(tol, WITHIN.get())}
+        return cg(normal, g if real is None else real(g), lam=given, **how)
 
     return Solution.apply(source, x, solve)
 

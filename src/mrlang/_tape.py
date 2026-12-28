@@ -36,7 +36,7 @@ from torch.autograd import forward_ad as fwAD
 
 from . import _call, _native, _places, _stream
 from ._autograd import Once, live, recorded, unseen
-from ._carried import Carried
+from ._carried import WITHIN
 from ._field import Strained
 from ._infimal import Pair, _Symbol
 from ._linop import (
@@ -324,20 +324,6 @@ class LinearSolve:
 
     def __repr__(self) -> str:
         return f"LinearSolve(iters={self.iters}, tol={self.tol:g})"
-
-
-_WITHIN = Carried("solves_within", default=0.0)
-
-
-@contextlib.contextmanager
-def within(tol: float):
-    """Linear solves in here stop at ``tol``, where their own tolerance is tighter:
-    for who knows that fewer digits are enough this time."""
-    token = _WITHIN.set(float(tol))
-    try:
-        yield
-    finally:
-        _WITHIN.reset(token)
 
 
 # --- with PyTorch ---------------------------------------------------------------------
@@ -1601,7 +1587,7 @@ class Compiled:
                 drawn[at] = s.shifts
 
     def _set(self, values) -> None:
-        rho, linear = self.list.set(values, _WITHIN.get()), self.linear
+        rho, linear = self.list.set(values, WITHIN.get()), self.linear
         if linear is not None and linear.precond is not None:
             linear.precond.set(rho, rho * linear.identities)
 
@@ -1647,7 +1633,7 @@ class Compiled:
             return None
         with self._one:
             self._set(values[0])
-            within, mix = _WITHIN.get(), None if mixing is None else mixing.address
+            within, mix = WITHIN.get(), None if mixing is None else mixing.address
             self.list.turns(tuple(values), count, still, within, beside, mix)
             given = dict(zip(self.inputs, inputs, strict=True))
             for k in self.halves:  # all zero, see ``roughly``

@@ -37,6 +37,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from ._autograd import transposing
+from ._carried import within
 from ._drawn import Drawn, entries_at_once, in_parts
 from ._runtime import card_hint, moments_library
 from ._stream import within_budget
@@ -580,27 +581,27 @@ def _by_gradients(
 
 def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int) -> bool:
     """Whether a voxel of the outputs depends on the data of that voxel alone.  Then a
-    sign a voxel can be taken out of a gradient: ``J^T (s w) = s J^T w``, which random
-    signs and weights find to be wrong wherever it is."""
+    gradient of random weights on half of the voxels, picked by chance, is zero in the
+    other half.  A linear solve may end early for this: where voxels are apart, so are
+    they after each of its steps."""
     if not all(s._locally(outputs.space) for s in sources):
         return False
     device, host = J.made[0].device, torch.Generator().manual_seed(seed)
-    signs = torch.randint(0, 2, outputs.space, generator=host).to(device) * 2.0 - 1
-    n = len(outputs.names)
-    by = torch.randn(n, generator=host).tolist()
-
-    def pulled(flips):
-        w = [torch.zeros(s, dtype=d, device=device) for s, d in outputs.like]
-        for i in range(n):
-            outputs.view(w, i).copy_((by[i] * flips).expand(outputs.space).flatten())
-        return J.back(w)
-
-    plain, turned = pulled(torch.ones((), device=device)), pulled(signs)
-    return all(
-        float(torch.linalg.vector_norm(b - signs * a))
-        <= 1e-3 * float(torch.linalg.vector_norm(a))
-        for a, b in zip(plain, turned, strict=True)
-    )
+    some = torch.randint(0, 2, outputs.space, generator=host).to(device).bool()
+    w = [torch.zeros(s, dtype=d, device=device) for s, d in outputs.like]
+    for i in range(len(outputs.names)):
+        by = torch.randn((), generator=host).item()
+        outputs.view(w, i).copy_((by * some).expand(outputs.space).flatten())
+    with within(0.1):
+        found = J.back(w)
+    del w
+    for g in found:
+        # In place, because it is as large as the data; not where axes were expanded.
+        g = g if g.is_contiguous() else g.contiguous()
+        size = float(torch.linalg.vector_norm(g))
+        if float(torch.linalg.vector_norm(g.masked_fill_(some, 0))) > 1e-3 * size:
+            return False
+    return True
 
 
 def _places(sources: Sequence[Noisy]) -> list[torch.Tensor | None]:

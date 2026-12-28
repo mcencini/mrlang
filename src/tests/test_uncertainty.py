@@ -1024,6 +1024,16 @@ def test_gradients_only_where_voxels_are_apart(device):
     y = Noisy(torch.randn(6, 5), 0.1)
     assert covariance(lambda a: a * a, y).method == "gradients"
     assert covariance(lambda a: a + a.roll(1, 0), y).method == "probes"
+    # Few steps of a solve are enough to tell: they keep apart what the system does.
+    weight = torch.linspace(1, 30, 30).reshape(6, 5)
+    near = {"lam": 1e-3, "iters": 40, "tol": 1e-7}
+    alone = covariance(lambda a: mr.cg(lambda x: weight * x, a, **near), y)
+    assert alone.method == "gradients"
+    torch.testing.assert_close(alone.std(0), 0.1 / (weight + 1e-3), rtol=1e-3, atol=0)
+    tied = covariance(lambda a: mr.cg(lambda x: weight * x + x.mean(), a, **near), y)
+    assert tied.method == "probes"
+    channels = Noisy(torch.randn(3, 6, 5), 0.1)  # whose gradient is one array for all
+    assert covariance(lambda a: a.sum(0), channels).method == "gradients"
     with pytest.raises(ValueError, match="their"):
         covariance(lambda a: a + a.roll(1, 0), y, method="gradients")
 

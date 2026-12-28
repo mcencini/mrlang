@@ -213,6 +213,15 @@ took by itself with 8 GB.
 | --- | --- | --- | --- |
 | CG for each echo, then the fit | 5.5 s, 4563 MiB | 115 s, 4901 MiB | 155 s, 5155 MiB |
 
+Straight to the samples at 3072 x 3072, 4 draws: 672 s and 6120 MiB with 8 GB, where a draw of
+all coils at once took 671 s and 10728 MiB (the program once: 191 s, 5616 MiB).
+
+A draw takes as long as a replica here. What probes have on top is the same for any number of
+draws: a gradient that finds out whether voxels are apart, and three runs' worth for
+`linearity` (`check=False` leaves these out). That gradient is one, of random weights on half
+of the voxels, with linear solves that end at 0.1: 0.5 s where two exact ones took 1.5 s
+(256 x 256, one core, echoes; 3.6 and 6.7 s straight to the samples).
+
 `covariance` does not go over to replicas by itself. Probes were at worst level with them in
 time and in memory, and what the two find is not the same number where a program is not
 linear: a choice by the clock would make a result depend on the machine's load. It takes
