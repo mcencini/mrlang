@@ -7,7 +7,6 @@
 
 Results of 2026-12-23: docs/design/compiler-roadmap.md, "The CPU schedule".
 """
-
 import ctypes
 import sys
 import time
