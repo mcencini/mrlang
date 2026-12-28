@@ -306,6 +306,7 @@ class Composed(LinearOperator):
 
     def __init__(self, op: LinearOperator, passes, lib, held: list) -> None:
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
+        self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
 
     def _factors(self) -> list[LinearOperator]:
