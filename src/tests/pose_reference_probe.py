@@ -11,9 +11,9 @@ This diagnostic is not a test that accepts a widened tolerance.
 
 import argparse
 import ctypes
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 import test_pose_reference as ref
 

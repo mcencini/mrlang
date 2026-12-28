@@ -38,8 +38,7 @@ def line_kernel(n, move, derivative):
         for k in waves
     ]
     return tuple(
-        sum(w * cmath.exp(2j * math.pi * k * d / n) for w, k in terms)
-        for d in range(n)
+        sum(w * cmath.exp(2j * math.pi * k * d / n) for w, k in terms) for d in range(n)
     )
 
 

@@ -4,6 +4,7 @@ No MRLang import, hardware, AD library, or solver implementation under test.
 Real parameters, complex matrices, Hermitian positive-definite ridge system.
 Run: python compiler/test/test_implicit_second_order_reference.py
 """
+
 import unittest
 
 import numpy as np
@@ -21,12 +22,12 @@ def jet(A, y, lam):
     """Value, first derivatives, and mixed derivative at (0, 0)."""
     a, a1, a2, a12 = A
     z, z1, z2, z12 = y
-    l, l1, l2, l12 = lam
-    I = np.eye(a.shape[1])
-    K, b = system(a, z, l)
-    K1 = adj(a1) @ a + adj(a) @ a1 + l1 * I
-    K2 = adj(a2) @ a + adj(a) @ a2 + l2 * I
-    K12 = adj(a12) @ a + adj(a1) @ a2 + adj(a2) @ a1 + adj(a) @ a12 + l12 * I
+    lam0, l1, l2, l12 = lam
+    eye = np.eye(a.shape[1])
+    K, b = system(a, z, lam0)
+    K1 = adj(a1) @ a + adj(a) @ a1 + l1 * eye
+    K2 = adj(a2) @ a + adj(a) @ a2 + l2 * eye
+    K12 = adj(a12) @ a + adj(a1) @ a2 + adj(a2) @ a1 + adj(a) @ a12 + l12 * eye
     b1 = adj(a1) @ z + adj(a) @ z1
     b2 = adj(a2) @ z + adj(a) @ z2
     b12 = adj(a12) @ z + adj(a1) @ z2 + adj(a2) @ z1 + adj(a) @ z12
