@@ -84,13 +84,13 @@ class Fits:
     part have their axes in the ``order`` of ``parts``' operator, the places along
     ``axis`` of the image."""
 
-    def __init__(self, problem, parts, order, axis: int, held: float) -> None:
+    def __init__(self, problem, parts, order, axis, held: float, prior=None) -> None:
         self.problem, self.parts, self.order = problem, parts, order
-        self.axis, self.held = axis, held
+        self.axis, self.held, self.prior = axis, held, prior
 
     def solve(self, run, x0: torch.Tensor, centre: torch.Tensor | None):
-        """The unknowns, from ``run(problem, x0, centre, share)`` of every part;
-        ``share`` is that of all places."""
+        """The unknowns, from ``run(problem, x0, centre, share, prior)`` of every
+        part; ``share`` is that of all places."""
         parts, problem, size = self.parts, self.problem, self.parts.size
         out = torch.empty_like(x0, memory_format=torch.contiguous_format)
 
@@ -100,22 +100,33 @@ class Fits:
         b = problem.b
         like = b[:1].narrow(1 + self.axis, 0, 1).expand(len(b), *b.shape[1:])
         like = few(like, 0)
+        again = _places.replay([] if self.prior is None else [self.prior])
         with _stream.reserve(like, self.held):
             for at in parts.starts():
+                again()
                 model = problem.inner._voxels(self.axis, at, size)
                 if self.order != tuple(range(b.dim())):
                     model = _Ordered(model, self.order)
                 encoding = SimpleNamespace(N=parts.at(at))
                 images = few(b, at).permute(self.order).contiguous()
                 part = problem.part(model, encoding, images)
-                x = run(part, few(x0, at), few(centre, at), size / parts.count)
+                x = run(
+                    part, few(x0, at), few(centre, at), size / parts.count, self.prior
+                )
                 few(out, at).copy_(x)
         return out
 
 
-def plan(problem, x0: torch.Tensor, products: int) -> Fits | None:
+def _apart(prior, shape, axis: int):
+    """``prior`` for a few places along ``axis`` of the unknowns; None where it looks
+    from one to the next, or nobody knows."""
+    seen, whole, _ = _layout.looks(prior, len(shape))
+    return None if whole or seen >> axis & 1 else _places._weighed(prior, shape)
+
+
+def plan(problem, x0: torch.Tensor, products: int, prior=None) -> Fits | None:
     """How to fit a few places at a time where that pays, for so many ``products`` with
-    the derivative."""
+    the derivative.  ``prior``: of the unknowns."""
     asked = _places._asked()
     if problem.E is None or problem.framed is not None or asked == 0:
         return None
@@ -132,6 +143,12 @@ def plan(problem, x0: torch.Tensor, products: int) -> Fits | None:
         flat = _series(inner)
     if flat is None:
         return None
+    # The axes of the volume in the order of the planes, the places the first.
+    volume = [a - flat.lead for a in flat.order if a >= flat.lead]
+    if prior is not None:
+        prior = _apart(prior, x0.shape, 1 + volume[0])
+        if prior is None:
+            return None
     card = b.device.type == "cuda"
     if asked is None and card and _layout.folded(normal, b.device):
         return None
@@ -151,9 +168,7 @@ def plan(problem, x0: torch.Tensor, products: int) -> Fits | None:
         )
     if not size or size >= flat.image[0]:
         return None
-    # The axes of the volume in the order of the planes, the places the first.
-    volume = [a - flat.lead for a in flat.order if a >= flat.lead]
     series = type(flat) is _Series
     order = (0, *(1 + a for a in volume)) if series else tuple(flat.order)
     parts = _places.Places(flat, [], b, b.device, size, None, weight)
-    return Fits(problem, parts, order, volume[0], held)
+    return Fits(problem, parts, order, volume[0], held, prior)

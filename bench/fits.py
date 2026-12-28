@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--cg", type=int, default=10)
     parser.add_argument("--axis", type=int, default=0, help="the readout")
+    parser.add_argument("--prior", type=float, help="weight of wavelets in the plane")
     parser.add_argument("--budget")
     parser.add_argument("--places", nargs="+", default=["0", ""])
     parser.add_argument("--repeats", type=int, default=3)
@@ -50,7 +51,12 @@ def main():
         y = F(x)
 
         def solve():
-            made = mr.irgnm(F, y, start, iters=args.steps, cg_iters=args.cg)
+            how = {"iters": args.steps, "cg_iters": args.cg}
+            if args.prior:
+                axes = tuple(a - 3 for a in range(3) if a != args.axis)
+                wavelets = mr.priors.Wavelet(axes, args.prior, joint_axes=(0,))
+                how |= {"prior": wavelets, "alpha_min": 0.05}
+            made = mr.irgnm(F, y, start, **how)
             if made.is_cuda:
                 torch.cuda.synchronize()
             return made

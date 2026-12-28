@@ -191,3 +191,39 @@ def test_how_many_places_a_card_fits_at_once():
     one = 8 * 192 * 192 * (8 + 8 * 8)
     assert size(192, 192 * 192, 10 * one) <= 10
     assert size(192, 192 * 192, 0) == 1
+
+
+PRIORS = {
+    "wavelets": lambda axes: mr.priors.Wavelet(axes, 0.02, joint_axes=(0,)),
+    "l1": lambda _: mr.priors.L1(0.02),
+    "blocks": lambda axes: mr.priors.LocallyLowRank(axes, 0.002, (0,), block=4),
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("name", PRIORS)
+def test_a_prior_that_leaves_the_places_apart(name, axis, device, monkeypatch):
+    model, x, start = echoes()
+    F, y = problem(model, x, axis, device)
+    axes = tuple(a for a in (-3, -2, -1) if a != axis - 3)
+    how = {"iters": 10, "alpha": 0.5, "redu": 3.0, "alpha_min": 0.05, "cg_iters": 200}
+    ridge = torch.tensor([1.0, 1.0, 0.5]).view(3, 1, 1, 1)
+
+    def solve():
+        prior = PRIORS[name](axes)
+        return mr.irgnm(F, y, start.to(device), prior=prior, ridge=ridge, **how)
+
+    whole, few, made = both(monkeypatch, solve)
+    assert made[0].axis == axis and made[0].prior is not None
+    assert rel(few, whole) < 5e-3
+
+
+def test_a_prior_across_the_places_keeps_the_volume_whole(monkeypatch):
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    model, x, start = echoes()
+    problem_ = _Problem(*problem(model, x, 0, "cpu"))
+    for axes, taken in (((-2, -1), True), ((-3, -1), False)):
+        prior = mr.priors.Wavelet(axes, 0.02)
+        assert (_fits.plan(problem_, start, 100, prior) is not None) == taken
+    assert _fits.plan(problem_, start, 100, lambda v, step: v) is None

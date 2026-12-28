@@ -518,7 +518,7 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond, se
     if _native_solver(problem, y, x0):
         inner = {"iters": cg_iters, "tol": 0.0}
 
-        def run(problem, x0, centre, share=1.0):
+        def run(problem, x0, centre, share=1.0, _prior=None):
             return _native.gauss_newton(
                 *(problem, x0, centre, energy * share, [lam] * iters),
                 *(damping, inner, precond, callback),
@@ -774,17 +774,19 @@ class IRGNMBlock(torch.nn.Module):
         x, xref, problem, k = state.x.detach(), state.xref, state.problem, state.k
         settings = {"iters": self.cg_iters, "tol": self.cg_tol}
         settings["check"] = 1  # as BART: where it stops is part of the answer
-        shrinks, vectors = None, 7 + (self.precond is not None)
+        vectors, turns = 7 + (self.precond is not None), [self.cg_iters] * steps
         if self.prior is not None:
             turns = [self._turns(i) for i in range(k, k + steps)]
-            ridge = self._ridge(x)
-            shrinks = _native.Shrinks(self.prior, turns, ridge, self.step, PRODUCTS)
         images = x if problem.framed is not None else problem.b
         y, energy = problem.given.detach(), 0.0
         if self.search:
             energy = float(_dot(y, y))
 
-        def run(problem, x, centre, share=1.0):
+        def run(problem, x, centre, share=1.0, prior=None):
+            shrinks = None
+            if prior is not None:  # it pulls to zero
+                ridge, centre = self._ridge(x), None
+                shrinks = _native.Shrinks(prior, turns, ridge, self.step, PRODUCTS)
             return _native.gauss_newton(
                 *(problem, x, centre, energy * share),
                 [float(self.weight(i)) for i in range(k, k + steps)],
@@ -794,13 +796,14 @@ class IRGNMBlock(torch.nn.Module):
 
         with torch.no_grad():
             parts = None
-            if self.precond is None and shrinks is None:
-                parts = _fits.plan(problem, x, steps * (1 + self.cg_iters))
+            alike = self.ridge is None or max(self.ridge.shape[-3:], default=1) == 1
+            if self.precond is None and alike:  # in all voxels
+                parts = _fits.plan(problem, x, steps + sum(turns), self.prior)
             if parts is not None:
                 x = parts.solve(run, x, xref)
             else:
                 with _room(images, x, vectors):
-                    x = run(problem, x, None if shrinks else xref)
+                    x = run(problem, x, xref, prior=self.prior)
         return dataclasses.replace(state, x=x, k=k + steps)
 
     def _turns(self, k: int) -> int:
