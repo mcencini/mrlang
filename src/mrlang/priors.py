@@ -127,7 +127,7 @@ class _Placed:
             made[shape] = _native.factors(self.where, shape, joint)
         return made[shape]
 
-    def near(self, device: torch.device):
+    def _on_device(self, device: torch.device):
         """This prior with its factors on ``device``."""
         if self.where is None or self.where.device == device:
             return self

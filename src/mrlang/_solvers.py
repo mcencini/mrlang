@@ -785,7 +785,7 @@ def _linear_prox(prior, prox, point, joint_axes=None):
         joint = prior.joint_axes
         if type(prior) is P.TotalVariation:
             joint = prior._joint(point.dim())
-        where = prior.near(point.device).where
+        where = prior._on_device(point.device).where
         point = point.detach().contiguous()
         native = P.Tangent(point, plain(prior.weight), joint, where)
         return native, native

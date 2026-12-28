@@ -886,7 +886,7 @@ class ProxStep:
             c.shape[: c.rank] = self.shape
         kind = type(prior)
         if kind in (P.L1, P.TotalVariation):
-            self._soft(PROX_SOFT, layout_of(prior.near(pool.device), self.shape))
+            self._soft(PROX_SOFT, layout_of(prior._on_device(pool.device), self.shape))
         elif kind is P.Tangent:
             self._soft(PROX_TANGENT, layout_of(prior, self.shape))
             c.point = prior.point.data_ptr()

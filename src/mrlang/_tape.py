@@ -612,7 +612,7 @@ class Native:
             z = prior.mean(lambda p, t: self._prox(p, v, t, False)[0], step, self.sum)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
         if type(prior) in (P.L1, P.TotalVariation):
-            prior = prior.near(self.like.device)
+            prior = prior._on_device(self.like.device)
         known = compiled(prior, shape, self.pairs)
         if known is None and (what := self._stepped(prior, shape)) is not None:
             t = self._scalar(self.whats[what].strength() * step)
