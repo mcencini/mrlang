@@ -10,6 +10,8 @@ import time
 
 import mrlang as mr
 import torch
+from by_kernel import recorded
+from by_kernel import report as report_kernels
 from solves import Peak
 
 
@@ -23,9 +25,11 @@ def main():
     parser.add_argument("--cg", type=int, default=10)
     parser.add_argument("--axis", type=int, default=0, help="the readout")
     parser.add_argument("--prior", type=float, help="weight of wavelets in the plane")
+    parser.add_argument("--equation", action="store_true", help="written in PyTorch")
     parser.add_argument("--budget")
     parser.add_argument("--places", nargs="+", default=["0", ""])
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--kernels", action="store_true", help="what a card ran")
     args = parser.parse_args()
     g, shape = torch.Generator().manual_seed(0), tuple(args.shape)
 
@@ -40,10 +44,20 @@ def main():
     x = model.initial(R2=10 + 30 * rand(*shape), field=16 * rand(*shape) - 8, water=1.0)
     x[2] *= 0.8 + 0.4 * rand(*shape)
     start = model.initial(R2=25.0, water=1.0)
+    if args.equation:  # two real unknowns, and a map that it closes over
+        gain = (0.8 + 0.4 * rand(*shape, 1)).to(args.device)
+        rates = 20 * times.to(args.device)
+
+        def decay(p):
+            return p[..., :1] * gain * torch.exp(-rates * p[..., 1:])
+
+        model = mr.SignalModel(decay)
+        x = torch.stack([0.8 + 0.4 * rand(*shape), 0.5 + rand(*shape)], -1)
+        start = torch.ones_like(x)
     E = mr.Sense(
         maps.to(args.device) / args.coils**0.5,
         mask=(rand(*size) < 0.6).float().to(args.device),
-        image_shape=model.oshape,
+        image_shape=(args.echoes, *shape),
     )
     x, start = x.to(args.device), start.to(args.device)
     with torch.no_grad():
@@ -54,7 +68,10 @@ def main():
             how = {"iters": args.steps, "cg_iters": args.cg}
             if args.prior:
                 axes = tuple(a - 3 for a in range(3) if a != args.axis)
-                wavelets = mr.priors.Wavelet(axes, args.prior, joint_axes=(0,))
+                if args.equation:
+                    axes = tuple(a - 1 for a in axes)
+                joint = -1 if args.equation else 0
+                wavelets = mr.priors.Wavelet(axes, args.prior, joint_axes=(joint,))
                 how |= {"prior": wavelets, "alpha_min": 0.05}
             made = mr.irgnm(F, y, start, **how)
             if made.is_cuda:
@@ -77,6 +94,8 @@ def main():
                 f"misfit {misfit:.2e}, off {float((made - x).norm() / x.norm()):.2e}",
                 flush=True,
             )
+            if args.kernels:
+                report_kernels("the fit", recorded(solve), first=25)
 
         for places in args.places:
             os.environ["MRLANG_PLACES"] = places
