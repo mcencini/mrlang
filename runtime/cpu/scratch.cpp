@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #ifdef __linux__
 #include <sys/mman.h>
 #endif
@@ -74,6 +75,9 @@ void *fresh(size_t size) {
 extern "C" {
 
 void *mrlang_take(uint64_t bytes) {
+  // Refuse an unrepresentable payload and header before narrowing or adding.
+  if (bytes > std::numeric_limits<size_t>::max() - kHeader)
+    return nullptr;
   size_t size = size_t(bytes) + kHeader;
   Block found{nullptr, 0};
   if (size >= kSmall) {
