@@ -120,7 +120,7 @@ def passes_apart(units: list[pathlib.Path], work: pathlib.Path) -> list[pathlib.
 
 
 #: Passes of our own transform that all units share (runtime/cuda/lines).
-OWN = "fold", "wavelet", "blocks", "grid", "half_made", "acquired"
+OWN = "fold", "wavelet", "blocks", "grid", "half_made", "acquired", "any"
 
 
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
@@ -249,7 +249,7 @@ def host(
         units = sorted(given.glob("*.cu")) if given else host_units(work)
         if not units:
             sys.exit("no kernels to compile")
-        units.append(lines / "support.cu")
+        units += [lines / "support.cu", lines / "any.cu"]
         if target.name in FOREIGN:
             cxx = toolchain(target, work)[0]["c++"]
         elif target != host_target():
@@ -287,7 +287,7 @@ def host(
                 subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
             os.replace(tmp, dst)
             size = dst.stat().st_size / 2**10
-            print(f"{dst.name}: {len(units) - 1} kernels, {size:.0f} KiB")
+            print(f"{dst.name}: {len(units) - 2} kernels, {size:.0f} KiB")
 
 
 #: The kernels shipped a second time with cuFFTDx as the transform of a line

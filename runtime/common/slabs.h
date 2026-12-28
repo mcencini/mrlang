@@ -312,16 +312,25 @@ inline std::unique_ptr<Cut> find(const std::vector<Factor> &order) {
                        [](const Factor &f) { return f.transforms(); });
   };
   // Where a separable run may start: at a factor that creates a leading axis, or at
-  // the input if it carries one already.
+  // the input if it carries one already.  Views in the middle may bring another axis to
+  // the front, that of the coils on the way back from items laid out along their data.
   std::vector<std::pair<int, bool>> starts;
   for (int i = 0; i < all; ++i)
     if (order[i].makes())
       starts.push_back({i, false});
   if (all && !order[0].in.empty())
     starts.insert(starts.begin() + !starts.empty(), {0, true});
+  const std::size_t known = starts.size();
+  for (int i = 1; i < all; ++i)
+    if (order[i - 1].kind == Kind::View && order[i].present != NEVER && !order[i].in.empty() &&
+        (order[i - 1].present == NEVER || order[i - 1].in.at(0) != order[i].in.at(0)))
+      starts.push_back({i, true});
 
   std::unique_ptr<Cut> found;
-  for (const auto &[start, present] : starts) {
+  for (std::size_t at = 0; at < starts.size(); ++at) {
+    const auto [start, present] = starts[at];
+    if (at >= known && found && any(found->begin, found->end))
+      break; // these only where nothing else has the transforms in it
     bool there = present;
     int stop = start;
     while (stop < all) {
@@ -349,17 +358,20 @@ inline std::unique_ptr<Cut> find(const std::vector<Factor> &order) {
           return f.kind == Kind::Mixes || f.kind == Kind::Multiply || f.kind == Kind::View;
         }))
       continue;
+    if (at >= known && !any(start, stop))
+      continue;
     const int64_t count = present ? order[start].in.at(0) : order[start].out.at(0);
     int begin = start, end = stop;
+    auto light = [&](int from, int to) { // weights and views
+      return std::all_of(order.begin() + from, order.begin() + to, [](const Factor &f) {
+        return f.kind == Kind::Multiply || f.kind == Kind::View;
+      });
+    };
     if (count > 1) {
-      if (found) {
+      if (found && at < known) {
         // Maps in front of the coils' (segments): they go into every coil, as in the
         // kernel of the whole operator.
-        auto pointwise = [&](int from, int to) {
-          return std::all_of(order.begin() + from, order.begin() + to,
-                             [](const Factor &f) { return f.kind == Kind::Multiply; });
-        };
-        if (any(stop, all) || !pointwise(0, start) || !(there || pointwise(stop, all)))
+        if (any(stop, all) || !light(0, start) || !(there || light(stop, all)))
           continue;
         // The samples of the coils are laid out one behind the other; that is only
         // better than slabs with a transform in them if the first one has none.
@@ -368,7 +380,9 @@ inline std::unique_ptr<Cut> find(const std::vector<Factor> &order) {
         begin = 0;
         if (!there)
           end = all;
-      } else if (!there && stop + 1 == all && order[stop].sums()) {
+      } else if (!there && light(stop, all) &&
+                 std::any_of(order.begin() + stop, order.end(),
+                             [](const Factor &f) { return f.sums(); })) {
         // The segments' maps after the coils', on the way back: into every coil too,
         // and the slabs add up one image, not one a segment.
         end = all;

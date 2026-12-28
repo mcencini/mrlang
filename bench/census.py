@@ -18,6 +18,8 @@ The causes:
 - *images*: outside the coil maps, at the weighted images of a field map's segments: as
   many images as segments are held there, but none of a coil; or at the input or output
   itself, moved or weighed in a step of its own (each slice of a set by its own shift);
+- *turns*: a coil after the other goes through it: the images of all are never there;
+- *one*: there is one coil only;
 - *native*: one side is a transform that is no compiled kernel (the NUFFT);
 - *missing*: no kernel takes the product across the cut.
 
@@ -27,20 +29,31 @@ ones the count says nothing.  Exit code 1 if anything is missing or refused.
 """
 
 import argparse
+import atexit
 import collections
 import contextlib
+import functools
 import json
 import math
 import pathlib
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src" / "tests"), str(ROOT / "bench")]
 
+import card_on_host  # noqa: E402
 import test_random_encodings as encodings  # noqa: E402
 import torch  # noqa: E402
 import traffic  # noqa: E402
-from mrlang import _apply, _encodings, _lattice, _sampled  # noqa: E402
+from mrlang import (  # noqa: E402
+    _apply,
+    _composed,
+    _encodings,
+    _lattice,
+    _sampled,
+    _stream,
+)
 
 CHOSEN = "the signal model", "the sets of maps"
 
@@ -50,7 +63,8 @@ def name(f) -> str:
     inner = getattr(f, "op", None)
     if type(f).__name__ == "_Adjoint":
         return name(inner) + ".H"
-    return type(f).__name__
+    turned = type(f).__name__ in ("_SenseNUFFT", "_ServedAlone") and f.adjoint
+    return type(f).__name__ + (".H" if turned else "")
 
 
 def said(op) -> str:
@@ -86,12 +100,25 @@ def _all_move(steps, last, ahead: bool) -> bool:
 def _between_maps(ops) -> list[bool]:
     """Behind which of the steps ``ops`` the coils stand apart: all of them where there
     are no maps, as the data may hold coils of its own."""
-    maps = {"Coils": 1, "CoilKernels": 1, "Coils.H": -1, "CoilKernels.H": -1}
+    kinds = "Coils", "CoilKernels", "Served", "_ServedAlone", "_SenseNUFFT"
+    maps = {k: 1 for k in kinds} | {f"{k}.H": -1 for k in kinds}
     each = [sum(maps.get(name(f), 0) for f in op._factors()) for op in ops]
     if not any(name(f) in maps for op in ops for f in op._factors()):
         return [True] * len(ops)
     before = max(0, -sum(each))
     return [before + sum(each[: k + 1]) > 0 for k in range(len(ops))]
+
+
+def _in_turns(op, count: int) -> bool:
+    """Whether the coils go one after the other through the cut behind the first
+    ``count`` factors, so that their images are never there at once.  The planner does
+    so by itself where the images leave the cache: A with samples picked one by one,
+    8 coils of 160^3, 4 threads: 176 ms whole, 156 a coil at a time."""
+    split = _stream.find_split(op)
+    if split is None or split.count < 2:
+        return False
+    begin = len(split.pre)
+    return begin < count < begin + len(split.core)
 
 
 def cuts(op, device) -> list[dict]:
@@ -105,6 +132,11 @@ def cuts(op, device) -> list[dict]:
             found += cuts(s.op, device)
     least, most = sorted((math.prod(op.ishape), math.prod(op.oshape)))
     apart = _between_maps([s.op for s in steps])
+    behind, done = {}, 0  # how many factors lie behind a step
+    for s in plan.steps:
+        inner = s.op.op if name(s.op) == "Composed" else s.op
+        behind[id(s)] = done = done + len(inner._factors())
+    whole = done == len(op._factors())
     for a, b, coils in zip(steps, steps[1:], apart, strict=False):
         held = math.prod(a.op.oshape)
         if held < most or held <= least:
@@ -113,6 +145,8 @@ def cuts(op, device) -> list[dict]:
             why = "chosen"
         elif not coils:
             why = "images"
+        elif whole and _in_turns(op, behind[id(a)]):
+            why = "turns"
         elif (held == math.prod(op.ishape) and _all_move(steps, a, True)) or (
             held == math.prod(op.oshape) and _all_move(steps, b, False)
         ):
@@ -150,13 +184,28 @@ class _Said(torch.overrides.TorchFunctionMode):
 
 @contextlib.contextmanager
 def an_a40():
-    """``traffic.an_a40``, with whatever is made there."""
+    """``traffic.an_a40``, with whatever is made there.  Passes are planned by the unit
+    that a card has, compiled for this machine."""
     launch, _sampled._launch = _sampled._launch, lambda *_, **__: None
+    library, _composed._library = _composed._library, lambda _device: _passes()
     try:
         with traffic.an_a40() as device, _Said():
             yield device
     finally:
-        _sampled._launch = launch
+        _sampled._launch, _composed._library = launch, library
+
+
+@functools.cache
+def _passes():
+    unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
+    return _composed._entries(card_on_host.lines(_built(), unit))
+
+
+@functools.cache
+def _built() -> pathlib.Path:
+    folder = tempfile.TemporaryDirectory()
+    atexit.register(folder.cleanup)
+    return pathlib.Path(folder.name)
 
 
 @contextlib.contextmanager
@@ -181,8 +230,8 @@ def segments():
         _encodings._segments_together = together
 
 
-def of_one(seed: int, card: bool) -> dict:
-    at, arrays = encodings.draw(seed)
+def of_one(seed: int, card: bool, long: bool = False) -> dict:
+    at, arrays = (encodings.drawn_long if long else encodings.draw)(seed)
     # What a user leaves to mrlang: the tests force these to reach every way.
     at |= {k: v for k, v in {"form": "auto", "toeplitz": True}.items() if k in at}
     with segments() as kept:
@@ -196,7 +245,10 @@ def of_one(seed: int, card: bool) -> dict:
                 out[way] = cuts(_lattice.stand_in(op, device), device)
             except _apply.MissingKernel as error:
                 out[way] = [{"why": "refused", "after": str(error)[:160], "before": ""}]
+            lone = arrays["maps"].shape[1 if at["sets"] else 0] == 1
             for c in out[way]:
+                if lone and c["why"] in ("turns", "native", "missing", "blocks"):
+                    c["why"] = "one"
                 if c["why"] == "blocks" and kept and kept[-1] != "one":
                     c["why"] = kept[-1]
     return out
@@ -207,6 +259,7 @@ def main() -> None:
     p.add_argument("start", type=int)
     p.add_argument("stop", type=int)
     p.add_argument("--card", action="store_true")
+    p.add_argument("--long", action="store_true", help="many frames and coefficients")
     p.add_argument("--list", action="store_true", help="every kind with its seeds")
     p.add_argument("--json", type=pathlib.Path)
     args = p.parse_args()
@@ -214,7 +267,7 @@ def main() -> None:
     rows, planned, errors = {}, 0, []
     for seed in range(args.start, args.stop):
         try:
-            rows[seed] = of_one(seed, args.card)
+            rows[seed] = of_one(seed, args.card, args.long)
             planned += 1
         except NotImplementedError:
             pass  # a mix that no scan makes
@@ -236,6 +289,8 @@ def main() -> None:
         "blocks",
         "data",
         "images",
+        "turns",
+        "one",
         "native",
         "missing",
         "refused",

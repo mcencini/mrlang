@@ -33,6 +33,7 @@ inline unsigned __float_as_uint(float f) {
 }
 inline int __float2int_rn(float v) { return int(std::lrintf(v)); }
 inline float __bfloat162float(__nv_bfloat16 w) { return __uint_as_float(unsigned(w.bits) << 16); }
+inline unsigned long long __umul64hi(unsigned long long a, unsigned long long b) { return (unsigned long long)(((unsigned __int128)a * b) >> 64); }
 inline int __clz(int v) { return v ? __builtin_clz(unsigned(v)) : 32; }
 
 // The card: how many processors it has, and what was launched on it last.
