@@ -17,6 +17,8 @@ The causes:
 - *data*: weights on the samples in a step of their own, a pass more over the data;
 - *images*: outside the coil maps, at the weighted images of a field map's segments: as
   many images as segments are held there, but none of a coil;
+- *turns*: a coil after the other goes through it: the images of all are never there;
+- *one*: there is one coil only;
 - *native*: one side is a transform that is no compiled kernel (the NUFFT);
 - *missing*: no kernel takes the product across the cut.
 
@@ -39,7 +41,7 @@ sys.path[:0] = [str(ROOT / "src" / "tests"), str(ROOT / "bench")]
 import test_random_encodings as encodings  # noqa: E402
 import torch  # noqa: E402
 import traffic  # noqa: E402
-from mrlang import _apply, _encodings, _lattice, _sampled  # noqa: E402
+from mrlang import _apply, _encodings, _lattice, _sampled, _stream  # noqa: E402
 
 CHOSEN = "the signal model", "the sets of maps"
 
@@ -49,7 +51,8 @@ def name(f) -> str:
     inner = getattr(f, "op", None)
     if type(f).__name__ == "_Adjoint":
         return name(inner) + ".H"
-    return type(f).__name__
+    turned = type(f).__name__ in ("_SenseNUFFT", "_ServedAlone") and f.adjoint
+    return type(f).__name__ + (".H" if turned else "")
 
 
 def said(op) -> str:
@@ -65,12 +68,25 @@ def _pointwise(op) -> bool:
 def _between_maps(ops) -> list[bool]:
     """Behind which of the steps ``ops`` the coils stand apart: all of them where there
     are no maps, as the data may hold coils of its own."""
-    maps = {"Coils": 1, "CoilKernels": 1, "Coils.H": -1, "CoilKernels.H": -1}
+    kinds = "Coils", "CoilKernels", "Served", "_ServedAlone", "_SenseNUFFT"
+    maps = {k: 1 for k in kinds} | {f"{k}.H": -1 for k in kinds}
     each = [sum(maps.get(name(f), 0) for f in op._factors()) for op in ops]
     if not any(name(f) in maps for op in ops for f in op._factors()):
         return [True] * len(ops)
     before = max(0, -sum(each))
     return [before + sum(each[: k + 1]) > 0 for k in range(len(ops))]
+
+
+def _in_turns(op, count: int) -> bool:
+    """Whether the coils go one after the other through the cut behind the first
+    ``count`` factors, so that their images are never there at once.  The planner does
+    so by itself where the images leave the cache: A with samples picked one by one,
+    8 coils of 160^3, 4 threads: 176 ms whole, 156 a coil at a time."""
+    split = _stream.find_split(op)
+    if split is None or split.count < 2:
+        return False
+    begin = len(split.pre)
+    return begin < count < begin + len(split.core)
 
 
 def cuts(op, device) -> list[dict]:
@@ -84,6 +100,10 @@ def cuts(op, device) -> list[dict]:
             found += cuts(s.op, device)
     least, most = sorted((math.prod(op.ishape), math.prod(op.oshape)))
     apart = _between_maps([s.op for s in steps])
+    behind, done = {}, 0  # how many factors lie behind a step
+    for s in plan.steps:
+        behind[id(s)] = done = done + len(s.op._factors())
+    whole = done == len(op._factors())
     for a, b, coils in zip(steps, steps[1:], apart, strict=False):
         held = math.prod(a.op.oshape)
         if held < most or held <= least:
@@ -96,6 +116,8 @@ def cuts(op, device) -> list[dict]:
             why = "blocks"
         elif most == held and (_pointwise(a.op) or _pointwise(b.op)):
             why = "data"
+        elif whole and _in_turns(op, behind[id(a)]):
+            why = "turns"
         elif _apply._native(a.op) or _apply._native(b.op):
             why = "native"
         else:
@@ -171,7 +193,10 @@ def of_one(seed: int, card: bool) -> dict:
                 out[way] = cuts(_lattice.stand_in(op, device), device)
             except _apply.MissingKernel as error:
                 out[way] = [{"why": "refused", "after": str(error)[:160], "before": ""}]
+            lone = arrays["maps"].shape[1 if at["sets"] else 0] == 1
             for c in out[way]:
+                if lone and c["why"] in ("turns", "native", "missing"):
+                    c["why"] = "one"
                 if c["why"] == "blocks" and kept and kept[-1] != "one":
                     c["why"] = kept[-1]
     return out
@@ -211,6 +236,8 @@ def main() -> None:
         "blocks",
         "data",
         "images",
+        "turns",
+        "one",
         "native",
         "missing",
         "refused",
