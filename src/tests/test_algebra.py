@@ -3,7 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply
+from mrlang import _algebra, _apply, _choices, _stream
 from mrlang._algebra import _Block, _MovedBlock
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -265,3 +265,26 @@ def test_blocks_take_the_real_part_of_their_own_images(phase, order):
     assert abs(left.real - right.real) < 1e-3
     names = [s.op._name() for s in _apply._plan(A, x.device).steps]
     assert not any(name.startswith("RealPart") for name in names)
+
+
+def test_a_card_takes_small_series_in_a_pass_of_their_own(monkeypatch):
+    """Times of an A40: 200 x 64^2 4.6 ms with a pass for the order of the coils and
+    13.5 without, 40 x 192^2 1.5 and 2.6; 6 x 192^3 57 and 58 with 2 GiB less."""
+    from types import SimpleNamespace
+
+    card = SimpleNamespace(type="cuda")
+    a40 = _choices.Machine(*[5e11, 1e12, 1e8, 1e12, 1e12, 1e12, 6.3e-6])
+    monkeypatch.setattr(_choices, "machine", lambda _: a40)
+    monkeypatch.setattr(_stream, "available", lambda _: 40 << 30)
+
+    def worth(frames, *n, steps=_algebra.INPUT):
+        one = SimpleNamespace(ishape=(8, *n), oshape=n)
+        whole = (frames, 8, *n)
+        block = SimpleNamespace(terms=[one] * frames, ishape=whole, oshape=(frames, *n))
+        return _algebra._worth(block, steps, whole, card)
+
+    assert not worth(200, 64, 64) and not worth(40, 192, 192)
+    assert not worth(200, 64, 64, steps=_algebra.OUTPUT)
+    assert worth(6, 192, 192, 192)
+    monkeypatch.setattr(_stream, "available", lambda _: 200 << 20)
+    assert worth(40, 192, 192)  # the memory is short

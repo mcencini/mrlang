@@ -328,7 +328,7 @@ def _plan(
             order = _SenseNUFFT.joined(joined(order, device), device)
         from ._algebra import moved
 
-        order = moved(order)
+        order = moved(order, device)
         for f in order:
             if _native(f):
                 flush()

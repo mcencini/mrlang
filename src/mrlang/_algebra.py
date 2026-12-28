@@ -27,6 +27,7 @@ from numbers import Number
 import torch
 
 from ._autograd import remember, remember_adjoint
+from ._call import extension
 from ._linop import LinearOperator, RealPart, _Adjoint, _Compose, _product
 
 
@@ -454,10 +455,39 @@ def _real_inside(block: _Block, real: LinearOperator, between: list, ahead: bool
     return block._like(terms)
 
 
-def moved(order: list[LinearOperator]) -> list[LinearOperator]:
+#: Steps more for each block on a card where it takes its own part of the output, of the
+#: input, or the real part, and the launches a step costs with what Python adds.  A40,
+#: 200 frames of 64^2 and 40 of 192^2: 14, 40 and 55 us a frame.
+OUTPUT, INPUT, REAL = 1, 3, 4
+LAUNCHES = 2.4
+
+
+def _worth(block: _Block, steps: int, shape: Sequence[int], device) -> bool:
+    """Whether the blocks take over a pass over a series of ``shape``, which is there
+    twice otherwise.  On a card a pass costs little beside a few launches for each of
+    many small blocks: 200 frames of 64^2, the adjoint with 8 coils, took 13.5 ms
+    for 4.6 on an A40, and 6 volumes of 192^3 58 for 57 in 2 GiB less."""
+    if device.type != "cuda":
+        return True
+    from . import _choices, _stream
+
+    held = 8 * math.prod(shape)
+    if held > _stream.available(device) // 4:
+        return True
+    m, count = _choices.machine(device), len(block.terms)
+    most = 8 * max(math.prod(block.ishape), math.prod(block.oshape))
+    step = LAUNCHES * m.launch * count
+    # The blocks themselves: at least a pass each for maps, transforms and pattern.
+    apart = 8 * most / m.memory + 3 * step
+    times = apart, apart + steps * step
+    return extension().taken(times, (held + most, most)) == 1
+
+
+def moved(order: list[LinearOperator], device: torch.device) -> list[LinearOperator]:
     """``order``, factors in order of application, with the moves of axes beside blocks
     made by the blocks themselves, where every part lies at even distances then, and
-    with the real part of a series taken by each block."""
+    with the real part of a series taken by each block, where that pays (``_worth``).
+    """
     from ._shape import Permute, Reshape
 
     def moves(run: list) -> bool:
@@ -483,14 +513,15 @@ def moved(order: list[LinearOperator]) -> list[LinearOperator]:
             if type(out[-1]) in (Permute, Reshape):
                 before.insert(0, out.pop())
                 continue
-            real = _whole_real(out[-1]) and _real_inside(f, out[-1], before, True)
+            real = _whole_real(out[-1]) and _worth(f, REAL, f.ishape, device)
+            real = real and _real_inside(f, out[-1], before, True)
             if not real:
                 break
             f = real
             out.pop()
         while f.oaxis is not None and at < len(order):
             if type(order[at]) not in (Permute, Reshape):
-                real = _whole_real(order[at])
+                real = _whole_real(order[at]) and _worth(f, REAL, f.oshape, device)
                 real = real and _real_inside(f, order[at], behind, False)
                 if not real:
                     break
@@ -498,10 +529,10 @@ def moved(order: list[LinearOperator]) -> list[LinearOperator]:
             else:
                 behind.append(order[at])
             at += 1
-        first = before if moves(before) else []
+        first = before if moves(before) and _worth(f, INPUT, f.ishape, device) else []
         if first and not there(first[0].ishape, _MovedBlock(f, first, [])._seen):
             first = []
-        last = behind if moves(behind) else []
+        last = behind if moves(behind) and _worth(f, OUTPUT, f.oshape, device) else []
         if last and not there(last[-1].oshape, _MovedBlock(f, [], last)._placed):
             last = []
         out += [] if first else before
