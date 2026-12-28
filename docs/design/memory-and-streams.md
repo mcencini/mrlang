@@ -75,6 +75,25 @@ Three rules follow.
   the same trajectory; the slab size divides the coil count so that the
   library's plan is made once.
 
+### A series, an image after the other
+
+Slabs are of coils. Where every image of a series has a pattern of its own, a slab holds the
+images of its coils for the whole series: four coils of 9 volumes are 36 of them. On a
+processor the normal operator and the adjoint of such a series therefore go an image at a
+time (`_items.apart`), from 2^21 points of one image on, counted over all coils
+(`cost::series_apart`). Smaller images, and maps made from k-space kernels, stay together. The
+encoding itself does too: its samples are most of what it takes.
+
+Four cores, 9 volumes of 96 x 128 x 128, 8 coils, medians of three; the images are the same to
+the last bit:
+
+| | together | an image at a time |
+| --- | --- | --- |
+| normal operator | 600 ms, 701 MiB | 381 ms, 107 MiB |
+| adjoint | 390 ms, 701 MiB | 435 ms, 203 MiB |
+| `fista`, wavelets joint over the series, 5 iterations | 2.7 s, 942 MiB | 1.9 s, 348 MiB |
+| `admm`, total variation along the series, 3 x 4 iterations | 9.3 s, 1079 MiB | 6.6 s, 533 MiB |
+
 ### Which of a solver's arrays wait on the host
 
 Conjugate gradients hold x, r, p and q on the card, and x, then r, wait in page-locked host
