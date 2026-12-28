@@ -1,0 +1,286 @@
+"""Matching with a dictionary, against scoring every atom in PyTorch."""
+
+import ctypes
+import math
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _dictionary
+from mrlang._runtime import dictionary_library
+
+pytestmark = pytest.mark.skipif(
+    dictionary_library("cpu") is None, reason="the module is not built"
+)
+WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
+KINDS = {  # of the image and of the atoms
+    "real": (torch.float32, torch.float32),
+    "complex": (torch.complex64, torch.float32),
+    "complex atoms": (torch.complex64, torch.complex64),
+    "double": (torch.complex128, torch.float64),
+    "double, complex atoms": (torch.complex128, torch.complex128),
+}
+
+
+@pytest.fixture(scope="module")
+def card(tmp_path_factory):
+    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
+        pytest.skip("no g++, or no C++ sources")
+    run = card_on_host.build("dictionary", tmp_path_factory.mktemp("dictionary"))
+    run.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+    run.restype = ctypes.c_int64
+    return lambda problem, twice: run(problem, twice, None)
+
+
+@pytest.fixture(params=WHERE)
+def device(request, monkeypatch):
+    if request.param == "card on host":
+        run = request.getfixturevalue("card")
+        monkeypatch.setattr(_dictionary, "_entry", lambda device: run)
+        monkeypatch.setattr(_dictionary, "_by_atom", lambda device: True)
+        return torch.device("cpu")
+    return torch.device(request.param)
+
+
+def decays(count, K, dtype=torch.float32, seed=0):
+    """Signals that lie on a surface, as those of a sequence do, in no order: sums of
+    two decays, and complex ones that turn as well."""
+    g = torch.Generator().manual_seed(seed)
+    rates = 0.05 + torch.rand(count, 3, dtype=torch.float64, generator=g)
+    t = torch.arange(1, K + 1, dtype=torch.float64) * 4 / K
+    out = torch.exp(-rates[:, :1] * t) - 1.5 * torch.exp(-3 * rates[:, 1:2] * t)
+    if dtype.is_complex:
+        out = out * torch.exp(1j * rates[:, 2:] * t)
+    return (out * (0.1 + rates[:, :1])).to(dtype)
+
+
+def image(atoms, space, dtype, noise=0.1, seed=1):
+    """Atoms times numbers of any phase, and noise: ``(K, *space)``, and which."""
+    g = torch.Generator().manual_seed(seed)
+    n, K = math.prod(space), atoms.shape[1]
+    which = torch.randint(0, len(atoms), (n,), generator=g)
+    wide = torch.complex128 if dtype.is_complex else torch.float64
+    scale = torch.randn(n, dtype=wide, generator=g)
+    x = atoms[which].to(wide) * scale[:, None]
+    x = x + noise * x.abs().mean() * torch.randn(n, K, dtype=wide, generator=g)
+    x = x.mT.reshape(K, *space).to(dtype).contiguous()
+    return x, which.view(space), scale.view(space)
+
+
+def scores(x, atoms):
+    """``|<d, s>| / (||d|| ||s||)`` of every voxel of ``(K, ...)`` and every atom."""
+    wide = torch.complex128 if x.is_complex() else torch.float64
+    s, d = x.flatten(1).mT.to(wide), atoms.to(wide)
+    s = s / s.norm(dim=1, keepdim=True).clamp(min=1e-300)
+    return (s @ (d / d.norm(dim=1, keepdim=True)).mH).abs()
+
+
+def off(x, atoms, found):
+    """By how much the score of what was found is below the best one."""
+    each = scores(x.cpu(), atoms)
+    at = found.index.cpu().flatten().long()
+    return float((each.amax(1) - each.gather(1, at[:, None])[:, 0]).max())
+
+
+def scale_of(x, atoms, index):
+    d = atoms[index.flatten().long()].to(x.dtype).mT.view(x.shape)
+    return (d.conj() * x).sum(0) / d.abs().square().sum(0)
+
+
+def close(a, b, within):
+    return float((a - b).norm()) <= within * float(b.norm())
+
+
+@pytest.mark.parametrize("K", [1, 5, 10, 48])
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_best_of_all_atoms(kind, K, device):
+    images, numbers = KINDS[kind]
+    step = torch.finfo(images).eps
+    for count, voxels in ((1, 3), (63, 131), (3000, 257)):
+        atoms = decays(count, K, numbers)
+        x, *_ = image(atoms, (voxels,), images)
+        found = mr.Dictionary(atoms).match(x.to(device))
+        assert found.index.dtype == torch.int32 and found.values is None
+        assert off(x, atoms, found) <= 8 * (K + 4) * step
+        want = scale_of(x, atoms, found.index.cpu())
+        assert close(found.scale.cpu(), want, 1e2 * step)
+
+
+@pytest.mark.parametrize("noise", [0.0, 0.03, 0.5, 30.0])
+@pytest.mark.parametrize("numbers", [torch.float32, torch.complex64])
+def test_atoms_left_out_do_not_change_the_answer(numbers, noise, device):
+    atoms = decays(20000, 6, numbers)
+    x, *_ = image(atoms, (500,), torch.complex64, noise)
+    d, x = mr.Dictionary(atoms), x.to(device)
+    index = torch.empty(500, dtype=torch.int32, device=device)
+    d._run(x, 0, index=index, whole=1)
+    assert torch.equal(d.match(x).index, index)
+
+
+def test_atoms_in_no_groups(device):
+    """Signals all over space, of which no bound leaves any out."""
+    g = torch.Generator().manual_seed(3)
+    atoms = torch.randn(5000, 8, dtype=torch.complex64, generator=g)
+    x = torch.randn(8, 300, dtype=torch.complex64, generator=g)
+    assert off(x, atoms, mr.Dictionary(atoms).match(x.to(device))) < 1e-5
+
+
+@pytest.mark.parametrize("space", [(7, 9), (4, 5, 6)])
+def test_any_axis(space, device):
+    atoms = decays(400, 5)
+    x, *_ = image(atoms, space, torch.complex64)
+    d = mr.Dictionary(atoms, torch.arange(800.0).view(400, 2))
+    want, made = d.match(x.to(device)), d.project(x.to(device, copy=True))
+    for axis in range(-1, x.dim()):
+        turned = x.movedim(0, axis).clone(memory_format=torch.contiguous_format)
+        turned = turned.to(device)
+        got = d.match(turned, axis=axis)
+        for a, b in zip(got, want, strict=True):
+            assert torch.equal(a, b)
+        assert torch.equal(d.project(turned, axis).movedim(axis, 0), made)
+
+
+def test_axes_in_another_order():
+    """As a solver may keep its arrays."""
+    atoms = decays(400, 5)
+    x, *_ = image(atoms, (4, 6), torch.complex64)
+    prior = mr.priors.InDictionary(mr.Dictionary(atoms))
+    want = prior.prox(x.clone(), 1.0)
+    for order in ((1, 2, 0), (2, 0, 1), (1, 0, 2)):
+        turned = x.permute(order).clone(memory_format=torch.contiguous_format)
+        assert torch.equal(prior.moved(order).prox(turned, 1.0), want.permute(order))
+
+
+def test_known_atoms_are_recovered(device):
+    atoms = decays(3000, 8)
+    values = torch.rand(3000, 2, generator=torch.Generator().manual_seed(2))
+    x, which, scale = image(atoms, (20, 20), torch.complex64, noise=0.0)
+    turn = 1j * torch.exp(1e-3j * torch.arange(20)).to(torch.complex64)
+    found = mr.Dictionary(atoms, values).match((x * turn).to(device))
+    assert (found.index.cpu() == which).float().mean() > 0.99  # some are nearly equal
+    assert close(found.scale.cpu(), scale * turn, 1e-2)
+    assert torch.equal(found.values.cpu(), values[found.index.cpu().long()].movedim(-1, 0))  # fmt: skip # noqa: E501
+
+
+def test_zeros_equal_atoms_and_small_images(device):
+    atoms = decays(300, 5)
+    atoms = torch.cat([atoms, atoms.flip(0), -2 * atoms])
+    x, *_ = image(atoms, (100,), torch.complex64)
+    d = mr.Dictionary(atoms)
+    x[:, 7] = 0
+    found = d.match(x.to(device))
+    assert found.index[7] == 0 and found.scale[7] == 0
+    assert found.index.max() < 300  # of equal ones the first
+    for by in (1e-20, 1e-36, 1e15):
+        assert torch.equal(d.match((by * x).to(device)).index, found.index)
+    x[2, 9] = torch.nan
+    index = d.match(x.to(device)).index
+    assert index[9] == 0 and torch.equal(index[10:], found.index[10:])
+    assert d.match(x[:, :0].to(device)).index.shape == (0,)
+
+
+@pytest.mark.parametrize("numbers", [torch.float32, torch.complex64])
+def test_the_projection(numbers, device):
+    atoms = decays(500, 6, numbers)
+    x, *_ = image(atoms, (9, 11), torch.complex64)
+    prior = mr.priors.InDictionary(mr.Dictionary(atoms))
+    found = prior.dictionary.match(x.to(device))
+    want = atoms[found.index.cpu().long()].movedim(-1, 0) * found.scale.cpu()
+    v = x.to(device, copy=True)
+    once = prior.prox(v, 0.3)
+    assert once.data_ptr() == v.data_ptr()
+    assert close(once.cpu(), want, 1e-5)
+    assert close(prior.prox(once.clone(), 0.3), once, 1e-6)
+    assert prior(once) == 0 and prior(x.to(device)) == torch.inf
+    # What is not one piece of memory.
+    wide = torch.zeros(6, 9, 22, dtype=x.dtype, device=device)
+    wide[..., ::2] = x.to(device)
+    assert torch.equal(prior.prox(wide[..., ::2], 1.0), once)
+    assert torch.equal(wide[..., ::2], once) and not wide[..., 1::2].any()
+
+
+@pytest.mark.parametrize("numbers", [torch.float64, torch.complex128])
+def test_the_derivative_is_that_with_the_atom_as_it_is(numbers, device):
+    atoms = decays(300, 4, numbers)
+    x, *_ = image(atoms, (2, 3), torch.complex128, noise=0.02)
+    # With few atoms far apart no step of the check changes the best one.
+    prior = mr.priors.InDictionary(mr.Dictionary(atoms[:12]), axis=-1)
+    v = x.movedim(0, -1).contiguous().to(device).requires_grad_()
+
+    def step(v):
+        return prior.prox(v, 1.0)
+
+    before = v.detach().clone()
+    assert torch.equal(step(v).detach(), prior.prox(before.clone(), 1.0))
+    assert torch.equal(v.detach(), before)
+    how = {"check_forward_ad": True}
+    assert torch.autograd.gradcheck(step, v, **how)
+    assert torch.autograd.gradgradcheck(step, v)
+
+
+def test_what_is_refused(device):
+    atoms = decays(100, 4)
+    for bad in (0.0, torch.nan, torch.inf):
+        wrong = atoms.clone()
+        wrong[70] = bad
+        with pytest.raises(ValueError, match="atom 70"):
+            mr.Dictionary(wrong)
+    with pytest.raises(ValueError, match="n_atoms"):
+        mr.Dictionary(atoms[0])
+    with pytest.raises(ValueError, match="a row for each"):
+        mr.Dictionary(atoms, torch.zeros(99, 2))
+    x = torch.ones(4, 3, device=device)
+    with pytest.raises(ValueError, match="real atoms"):
+        mr.Dictionary(atoms.to(torch.complex64)).match(x)
+    with pytest.raises(ValueError, match="axis 1"):
+        mr.Dictionary(atoms).match(x, axis=1)
+    with pytest.raises(TypeError, match="precision"):
+        mr.Dictionary(atoms).match(x.half())
+
+
+@pytest.mark.skipif(not hasattr(torch, "profiler"), reason="no profiler")
+def test_the_prior_takes_no_memory_the_size_of_the_image():
+    atoms = decays(200, 5)
+    x, *_ = image(atoms, (64, 64), torch.complex64)
+    prior = mr.priors.InDictionary(mr.Dictionary(atoms))
+    with torch.profiler.profile(profile_memory=True) as seen:
+        prior.prox(x, 1.0)
+    taken = [e.cpu_memory_usage for e in seen.events()]
+    assert max(taken, default=0) < 64 * 64
+
+
+def test_a_reconstruction_with_the_prior():
+    """Fingerprinting in small: an undersampled image series through a basis, whose
+    images and maps come out better with the prior."""
+    K, n, frames = 4, 24, 40
+    t = torch.arange(1, frames + 1) * 0.05
+    rates = torch.linspace(0.3, 6, 400)
+    signals = 1 - 1.8 * torch.exp(-rates[:, None] * t)
+    basis = torch.linalg.svd(signals, full_matrices=False)[2][:K]
+    d = mr.Dictionary(signals @ basis.mT, rates[:, None])
+    g = torch.Generator().manual_seed(0)
+    which = torch.randint(0, 400, (3, 3), generator=g)
+    which = which.repeat_interleave(8, 0).repeat_interleave(8, 1)
+    phase = torch.exp(1j * torch.linspace(-2, 2, n)).to(torch.complex64)
+    truth = d.atoms[which].movedim(-1, 0) * phase
+    maps = torch.randn(3, 4, 4, dtype=torch.complex64, generator=g)
+    maps = torch.nn.functional.interpolate(
+        torch.view_as_real(maps).movedim(-1, 1), (n, n), mode="bicubic"
+    )
+    maps = torch.view_as_complex(maps.movedim(1, -1).contiguous())
+    lines = torch.rand(frames, n, 1, generator=g) < 0.12
+    A = mr.Sense(maps, basis=basis.to(torch.complex64), mask=lines.expand(-1, -1, n))
+    b = A.H(A(truth))
+    top = mr.max_eig(A.N, torch.randn_like(truth), iters=40)
+    start = mr.cg(A.N, b, iters=8)
+    prior = mr.priors.InDictionary(d)
+    x = mr.fista(A.N, b, prior, x0=start, iters=60, step=0.95 / top)
+
+    def wrong(x):
+        got = d.match(x).values[0]
+        return float((got - rates[which]).abs().div(rates[which]).mean())
+
+    assert wrong(x) < 0.5 * wrong(start)
+    assert (x - truth).norm() < 0.2 * (start - truth).norm()
+    assert prior(x) == 0
