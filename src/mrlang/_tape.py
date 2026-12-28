@@ -1257,23 +1257,31 @@ def _iterating(made, begin, source, moving, own, mixed: bool):
     return node, run, [saved[k] for k in wants], order, sorts
 
 
-def settled(made, begin, source, grads, iters: int):
-    """``v = g + J^T v``, ``iters`` times from ``v = g``, for the gradients ``g`` in
-    ``grads``, None where there is none: what ``iterated`` makes of them with as many
-    terms, but this holds ``v`` alone, not the last term beside the sum.  So nobody
-    knows how large a term is, as for a tolerance of 0.  None where the step is not one
-    list, or memory is short, and for a step with a linear solve, which needs fewer
-    digits of a small term than of ``v``."""
+#: With a tolerance from here on, how far an array moved is known well enough from the
+#: array before and after (single precision).
+_ROUNDING = 1e-5
+
+
+def settled(made, begin, source, grads, iters: int, tol: float):
+    """``v = g + J^T v``, ``iters`` times from ``v = g`` or until it moves by less than
+    ``tol`` of its norm, for the gradients ``g`` in ``grads``, None where there is none,
+    and how many times that was: what ``iterated`` makes of them with as many terms, but
+    this holds ``v`` alone, not the last term beside the sum.  None where the step
+    is not one list or memory is short, for a tolerance near the rounding of ``v`` and
+    for a linear solve in the step, which needs fewer digits of a term than of ``v``.
+    """
+    if 0 < tol < _ROUNDING:
+        return None
     node = one_list(made, begin)
     if node is None:
         return None
-    # An array that the step makes and does not read has no gradient from step to step.
+    # An array that the step makes and does not read has no gradient there.
     into, first = node.next_functions[-len(node.needs) :], _source(begin)
     moving = sorted(at for f, at in into if f is first and made[at] is not None)
     own = [i for i, g in enumerate(grads) if g is not None]
     if not own or not set(own) <= set(moving):
         return None
-    found = _iterating(made, begin, source, moving, own, False)
+    found = _iterating(made, begin, source, moving, own, tol > 0)
     if found is None or any(isinstance(w, LinearSolve) for w in found[0].plan.whats):
         return None
     _, run, inputs, order, sorts = found
@@ -1283,13 +1291,13 @@ def settled(made, begin, source, grads, iters: int):
         shape = run.cells[run.inputs[k]]
         inputs.append(grads[i].clone() if i in own else run.like.new_zeros(shape))
     inputs += [grads[i] for i in order if i in own]
-    found = run.repeat(inputs, state, [node.values], iters, 0.0, drawn=node.drawn)
+    found = run.repeat(inputs, state, [node.values], iters, tol, drawn=node.drawn)
     if found is None:
         return None
     total = [None] * len(grads)
     for i, v in zip(order, found[0], strict=True):
         total[i] = v
-    return total
+    return total, found[1]
 
 
 def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=None):
