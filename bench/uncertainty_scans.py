@@ -23,7 +23,6 @@ import mrlang as mr
 import torch
 from mrlang import tools
 from mrlang.uncertainty import Noisy, covariance
-
 from uncertainty import scan
 
 
