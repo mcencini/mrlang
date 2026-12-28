@@ -338,7 +338,9 @@ struct Any {
 			const size_t size = (size_t)(box[0] * box[1] * box[2]);
 			cplx* const base = own ? work + part.arrays[at.array].offset : (0 == k) ? (cplx*)src + plan.reads : dst + plan.writes;
 
-			side[k].p = base + (size_t)at.image * size;
+			const compose::Triple& begin = (0 == k) ? p.first : p.then;
+
+			side[k].p = base + (size_t)at.image * size + (size_t)((begin[0] * box[1] + begin[1]) * box[2] + begin[2]);
 			side[k].image = (size_t)at.step * size;
 			side[k].e1 = (unsigned)box[1];
 			side[k].e2 = (unsigned)box[2];

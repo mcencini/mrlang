@@ -3,6 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
+from mrlang._shape import Permute
 from test_algebra import DEVICES, check, cplx, matrix, rel
 
 
@@ -41,6 +42,15 @@ def test_what_cancels():
     F = mr.FFT((3, 4, 5), (-1,))
     assert (F.H @ R.H @ R @ F).plan().count("copy") == 0
     assert F[...] is F
+
+
+def test_moves_between_weights_that_are_conjugated():
+    w = torch.randn(4, 6, dtype=torch.complex64)
+    turn, W = Permute((4, 6), (1, 0)), mr.Diagonal(w, (4, 6))
+    op = turn.H @ mr.Diagonal(w.T.contiguous(), (6, 4)).H @ turn
+    x = torch.randn(4, 6, dtype=torch.complex64)
+    torch.testing.assert_close(op(x), W.H(x))
+    torch.testing.assert_close((turn @ W.H @ turn.H)(x.T), W.H(x).T)
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -34,11 +34,11 @@ using Triple = std::array<int64_t, 3>;
 /// Operators beside each other are one factor, TERMS, with `type` many products after it,
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
-  enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END };
+  enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL };
   enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4 };
 
   int64_t kind, adjoint, flags;
-  int64_t type; ///< `Number` of the weights
+  int64_t type; ///< `Number` of the weights; how far a roll goes
   const char *data;
   int64_t in_rank, in[8], out_rank, out[8]; ///< of the factor itself, not of its adjoint
   int64_t strides[10]; ///< of the weights, in entries: along the output's axes; of a
@@ -91,6 +91,8 @@ struct Pass {
   int64_t length = 0;             ///< of the transform
   int64_t from = 0, to = 0;       ///< where the input begins along the axis, and the output
   Triple in{}, out{};             ///< the extents that are read and written
+  Triple first{}, then{};         ///< of a copy: where they begin
+  bool more = false;              ///< the image it writes to is that of the pass before
   int64_t count = 1;              ///< images of a group
   int64_t rows = 0;               ///< of the matrices, where there are two
   Place load, store;
@@ -133,7 +135,7 @@ struct Limits {
 namespace detail {
 
 struct Token {
-  enum Kind { POINT, MIX, LINE, SHIFT, REAL, MOVE, SCALE };
+  enum Kind { POINT, MIX, LINE, SHIFT, REAL, MOVE, SCALE, ROLL };
   Kind kind = SCALE;
   int64_t before = 1, after = 1; ///< images
   Triple shift{};                ///< a place of the input is this much further on in the output
@@ -149,6 +151,7 @@ struct Token {
   int axis = 0;
   int64_t length = 0;
   int64_t reals = 0; ///< the images that become real, the first ones
+  Triple rolled{};   ///< how far every place goes round
   bool forward = true, centred = false;
   /// Of terms beside each other: each its own, for as many images, one after the other.
   std::vector<Token> terms;
@@ -159,6 +162,10 @@ struct Token {
            outer == o.outer && inner == o.inner && to == o.to && from == o.from &&
            row == o.row && column == o.column && packed == o.packed && axis == o.axis &&
            length == o.length && forward == o.forward && centred == o.centred;
+  }
+  /// Whether places go round along an axis, for any term.
+  bool turns(int d) const {
+    return rolled[d] != 0 || std::any_of(terms.begin(), terms.end(), [&](const Token &t) { return t.turns(d); });
   }
   /// The term that has the `k`-th of `count` things, and which of its own that is.
   const Token &term(int64_t &k, int64_t count) const {
@@ -177,6 +184,24 @@ struct Chain {
   std::vector<Token> tokens;
   std::vector<Triple> grid;
   std::array<float, 2> factor{1, 0};
+
+  /// Whether it does nothing but turn places round, and that as one token.
+  bool rolls() const {
+    return std::all_of(tokens.begin(), tokens.end(), [](const Token &t) {
+      return t.terms.empty() && (t.kind == Token::ROLL || (t.kind == Token::MOVE && t.moved.empty() &&
+                                                           t.before == t.after));
+    });
+  }
+  void roll() {
+    Token all = tokens[0];
+    all.kind = Token::ROLL;
+    all.rolled = {};
+    for (const Token &t : tokens)
+      for (int d = 0; d < 3; ++d)
+        all.rolled[d] = (all.rolled[d] + t.rolled[d]) % grid[0][d];
+    tokens = {all};
+    grid.resize(2);
+  }
 };
 
 struct Window {
@@ -259,10 +284,13 @@ struct Maker {
     }
     if (dims == 0)
       dims = int(std::min<int64_t>(3, least));
-    if (dims > 3 || dims > least)
+    if (dims > 3)
       return no("transforms along more than three axes");
     Chain all;
-    if (!chain(f, f + count, &all))
+    if (count < 1)
+      return no("nothing to do");
+    const Factor *const last = f + count;
+    if (!chain(f, last, start(f, last), &all))
       return false;
     tokens = std::move(all.tokens);
     grid = std::move(all.grid);
@@ -278,17 +306,90 @@ struct Maker {
     return g;
   }
 
+  /// A shape whose last axes are those of `grid`, some of them in one: taken apart, with
+  /// the `strides` along them.  Axes up to `kept` stay as they are.
+  bool apart(int64_t *n, int64_t *rank, int64_t *strides, const Triple &grid, int64_t kept) const {
+    int64_t at = *rank - 1;
+    for (int d = 2; d >= 3 - dims; --d) {
+      if (at <= kept)
+        return false;
+      if (n[at] == grid[d]) {
+        --at;
+        continue;
+      }
+      if (grid[d] == 0 || n[at] % grid[d] != 0 || *rank == 8)
+        return false;
+      for (int64_t k = (*rank)++; k > at; --k) {
+        n[k] = n[k - 1];
+        if (strides)
+          strides[k] = strides[k - 1];
+      }
+      n[at] /= grid[d];
+      n[at + 1] = grid[d];
+      if (strides)
+        strides[at] = strides[at + 1] * grid[d];
+    }
+    return true;
+  }
+  bool apart(Factor *g, const Triple &grid) const {
+    switch (g->kind) {
+    case Factor::WEIGHTS:
+      return apart(g->out, &g->out_rank, g->strides, grid, -1) &&
+             apart(g->in, &g->in_rank, nullptr, grid, -1);
+    case Factor::MATRIX:
+      return apart(g->out, &g->out_rank, nullptr, grid, g->axis) &&
+             apart(g->in, &g->in_rank, g->strides + 1 - g->axis, grid, g->axis);
+    case Factor::REAL:
+    case Factor::SCALE:
+      return apart(g->out, &g->out_rank, nullptr, grid, -1) &&
+             apart(g->in, &g->in_rank, nullptr, grid, -1);
+    case Factor::TERMS:
+      return apart(g->out, &g->out_rank, nullptr, grid, g->axes[0]) &&
+             apart(g->in, &g->in_rank, nullptr, grid, g->axis);
+    default:
+      return false;
+    }
+  }
+
+  /// The grid a product is on: that of its first transform.
+  Triple start(const Factor *f, const Factor *last) const {
+    const Factor *one = f;
+    for (const Factor *k = last; k-- != f;)
+      if (k->kind != Factor::END && k->kind != Factor::VIEW && k->kind != Factor::TERMS)
+        one = k;
+    for (const Factor *k = last; k-- != f;)
+      if ((k->kind == Factor::TRANSFORM || k->kind == Factor::RESIZE) &&
+          std::min(k->in_rank, k->out_rank) >= dims)
+        one = k;
+    return one->adjoint ? grid_of(one->out, one->out_rank) : grid_of(one->in, one->in_rank);
+  }
+
   /// One product, up to where it ends; `f` goes on behind it.
-  bool chain(const Factor *&f, const Factor *last, Chain *all) {
+  bool chain(const Factor *&f, const Factor *last, const Triple &from, Chain *all) {
     std::vector<Token> &tokens = all->tokens;
     std::vector<Triple> &grid = all->grid;
     std::array<float, 2> &factor = all->factor;
     if (f == last || f->kind == Factor::END)
       return no("nothing to do");
-    grid.push_back(f->adjoint ? grid_of(f->out, f->out_rank) : grid_of(f->in, f->in_rank));
+    grid.push_back(from);
     for (; f != last && f->kind != Factor::END; ++f) {
-      const Factor &g = *f;
+      Factor g = *f;
       const bool adjoint = g.adjoint != 0;
+      if (g.kind == Factor::VIEW) { // nothing moves, and the axes stay those of the grid
+        const int64_t size = product(grid.back().data(), 3), all = product(g.in, g.in_rank);
+        if (size == 0 || all % size != 0)
+          return no(all ? "the spatial axes are taken apart" : "an empty array");
+        Token t;
+        t.kind = Token::MOVE;
+        t.before = t.after = all / size;
+        tokens.push_back(t);
+        grid.push_back(Triple(grid.back()));
+        continue;
+      }
+      if ((std::min(g.in_rank, g.out_rank) < dims ||
+           grid.back() != (adjoint ? grid_of(g.out, g.out_rank) : grid_of(g.in, g.in_rank))) &&
+          !apart(&g, grid.back()))
+        return no("the spatial axes are taken apart");
       const int64_t li = g.in_rank - dims, lo = g.out_rank - dims;
       Token t;
       const int64_t inputs = product(g.in, li), outputs = product(g.out, lo);
@@ -370,11 +471,22 @@ struct Maker {
           return no("a part of an image that becomes real");
         t.reals = g.axis == g.in[0] ? t.before : g.axis * product(g.in + 1, li - 1);
         break;
-      case Factor::VIEW:
+      case Factor::ROLL: {
+        const int64_t n = g.in[g.axis], by = ((adjoint ? -g.type : g.type) % n + n) % n;
+        if (g.axis >= li) {
+          t.kind = Token::ROLL;
+          t.rolled[g.axis - li + 3 - dims] = by;
+          break;
+        }
+        const int64_t behind = product(g.in + g.axis + 1, li - g.axis - 1);
         t.kind = Token::MOVE;
-        if (t.before != t.after)
-          return no("the spatial axes are taken apart");
+        t.moved.resize(size_t(t.after));
+        for (int64_t j = 0; j < t.after; ++j) {
+          const int64_t a = j / behind % n;
+          t.moved[size_t(j)] = j + ((a - by + n) % n - a) * behind;
+        }
         break;
+      }
       case Factor::ORDER: {
         t.kind = Token::MOVE;
         if (adjoint)
@@ -403,7 +515,7 @@ struct Maker {
         break;
       }
       case Factor::TERMS:
-        if (!terms(f, last, all))
+        if (!terms(g, f, last, all))
           return false;
         continue;
       default:
@@ -419,13 +531,16 @@ struct Maker {
   std::array<float, 2> factor{1, 0};
 
   /// Products beside each other as one, over the images of all of them.
-  bool terms(const Factor *&f, const Factor *last, Chain *all) {
-    const Factor &g = *f;
+  bool terms(const Factor &g, const Factor *&f, const Factor *last, Chain *all) {
     const int64_t count = g.type;
     std::vector<Chain> each(static_cast<size_t>(count));
     for (Chain &c : each)
-      if (++f == last || !chain(f, last, &c))
+      if (++f == last || !chain(f, last, all->grid.back(), &c))
         return no(*plan.why ? plan.why : "nothing to do");
+    // Only moved, each its own way: a roll for each, of nothing where it stays.
+    if (std::all_of(each.begin(), each.end(), [](const Chain &c) { return c.rolls(); }))
+      for (Chain &c : each)
+        c.roll();
     const Chain &one = each[0];
     for (const Chain &c : each) {
       bool same = c.tokens.size() == one.tokens.size() && c.grid == one.grid && c.factor == one.factor;
@@ -468,7 +583,8 @@ struct Maker {
       t.after *= count;
       t.outer *= count;
       t.reals *= count;
-      if (t.kind == Token::POINT || t.kind == Token::MIX || t.kind == Token::MOVE || t.kind == Token::REAL) {
+      if (t.kind == Token::POINT || t.kind == Token::MIX || t.kind == Token::MOVE || t.kind == Token::REAL ||
+          t.kind == Token::ROLL) {
         t.terms.clear();
         for (const Chain &c : each)
           t.terms.push_back(c.tokens[k]);
@@ -510,12 +626,18 @@ struct Maker {
       needed[k] = meet(moved(needed[k + 1], tokens[k].shift, -1), whole(k));
       if (tokens[k].kind == Token::LINE)
         needed[k].lo[tokens[k].axis] = 0, needed[k].n[tokens[k].axis] = tokens[k].length;
+      for (int d = 0; d < 3; ++d)
+        if (tokens[k].turns(d))
+          needed[k].lo[d] = 0, needed[k].n[d] = grid[k][d];
     }
     window[0] = whole(0);
     for (size_t k = 0; k < n; ++k) {
       window[k + 1] = meet(moved(window[k], tokens[k].shift, 1), whole(k + 1));
       if (tokens[k].kind == Token::LINE)
         window[k + 1].lo[tokens[k].axis] = 0, window[k + 1].n[tokens[k].axis] = tokens[k].length;
+      for (int d = 0; d < 3; ++d)
+        if (tokens[k].turns(d) && window[k].n[d] != grid[k][d])
+          return no("a part of an image that goes round");
     }
     for (size_t k = 0; k <= n; ++k) {
       window[k] = meet(window[k], needed[k]);
@@ -528,12 +650,16 @@ struct Maker {
   bool alone(size_t from, size_t to) const { // every image by itself
     for (size_t k = from; k < to; ++k)
       if (tokens[k].wider || tokens[k].narrower || tokens[k].kind == Token::MIX ||
-          tokens[k].kind == Token::LINE || tokens[k].kind == Token::MOVE)
+          tokens[k].kind == Token::LINE || tokens[k].kind == Token::MOVE ||
+          tokens[k].kind == Token::ROLL)
         return false;
     return true;
   }
+  /// Whether a pass takes weights where it loads and stores.
+  static bool holds(Pass::Kind k) { return k == Pass::LINE || k == Pass::MATRIX; }
   bool plain(size_t k) const {
-    return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE;
+    return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE &&
+           tokens[k].kind != Token::ROLL;
   }
   size_t next_core(size_t k) const {
     while (k < tokens.size() && plain(k))
@@ -554,6 +680,8 @@ struct Maker {
       size_t end = k + 1;
       if (t.kind == Token::LINE) {
         cores.push_back({Pass::LINE, k, end});
+      } else if (t.kind == Token::ROLL) {
+        cores.push_back({Pass::COPY, k, end});
       } else {
         // A matrix, then what lies along its rows, then one back.
         const size_t other = next_core(end);
@@ -611,9 +739,9 @@ struct Maker {
       const bool before = i > 0, after = i < joined.size();
       const size_t from = before ? joined[i - 1].end : 0, to = after ? joined[i].begin : n;
       size_t p = from, q = to; // up to p the one before may, from q on the one after
-      if (before && joined[i - 1].kind != Pass::INNER)
+      if (before && holds(joined[i - 1].kind))
         p = reach(from, to, &Token::wider);
-      while (after && joined[i].kind != Pass::INNER && q > from && !tokens[q - 1].narrower &&
+      while (after && holds(joined[i].kind) && q > from && !tokens[q - 1].narrower &&
              weights(q - 1, to) <= limits.weights)
         --q;
       p = std::min(p, q);
@@ -751,6 +879,36 @@ struct Maker {
     }
     while (d.kind != Pass::LINE && mix < d.end && tokens[mix].kind != Token::MIX)
       ++mix;
+    if (d.kind == Pass::COPY && d.end > d.core) { // places that go round: a copy of each box
+      for (int64_t j = 0; j < images_at(d.core); ++j) {
+        int64_t image = j;
+        const Triple &by = tokens[d.core].term(image, tokens[d.core].before).rolled;
+        bool more = false;
+        for (int box = 0; box < 8; ++box) {
+          Pass q = p;
+          bool some = true;
+          for (int a = 0; a < 3; ++a) {
+            const bool round = box >> a & 1; // the last `by` places come first
+            const int64_t n = grid[d.core][a], size = round ? by[a] : n - by[a];
+            const int64_t from = round ? n - by[a] : 0, to = round ? 0 : by[a];
+            const Window &read = window[d.core], &kept = window[d.end];
+            const int64_t begin = std::max(to, kept.lo[a]);
+            const int64_t end = std::min(to + size, kept.lo[a] + kept.n[a]);
+            q.first[a] = begin - to + from - read.lo[a];
+            q.then[a] = begin - kept.lo[a];
+            q.in[a] = q.out[a] = end - begin;
+            some = some && size > 0 && end > begin;
+          }
+          if (!some)
+            continue;
+          q.load.image = q.store.image = j;
+          q.more = more;
+          more = true;
+          all->push_back(std::move(q));
+        }
+      }
+      return true;
+    }
     if (d.kind == Pass::LINE || d.kind == Pass::COPY || mix >= d.end) {
       const int64_t n = images_at(d.core);
       for (int64_t j = 0; j < n; ++j) {
@@ -891,7 +1049,8 @@ struct Maker {
     for (size_t s = 0; s < steps; ++s)
       for (Pass &p : all[s]) {
         const int64_t part = owner[which++];
-        bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p);
+        bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
+                    p.first == p.then;
         if (s > 0) {
           for (int64_t c = 0; c < p.count; ++c)
             ++readers[first[s - 1] + p.load.image + c * p.load.step];
@@ -953,6 +1112,7 @@ struct Maker {
         arrays[a].offset = at;
         plan.work = std::max(plan.work, at + arrays[a].size());
       }
+      bool adds = false; // what the first copy of an image does, the others do
       which = 0;
       for (size_t s = 0; s < steps; ++s)
         for (Pass &p : all[s])
@@ -965,7 +1125,7 @@ struct Maker {
             }
             if (s + 1 < steps) {
               const int64_t k = first[s] + p.store.image;
-              p.store.adds = begun[k];
+              p.store.adds = adds = p.more ? adds : begun[k] != 0;
               begun[k] = 1;
               p.store.step = many_out(p) > 1 ? place[k + p.store.step] - place[k] : 0;
               p.store.array = index[s];
@@ -979,13 +1139,16 @@ struct Maker {
     // The output, in the order the parts are done.
     const Window &w = window.back();
     plan.clears = w.n != grid.back();
+    bool adds = false;
     for (Part &part : plan.parts)
       for (Pass &p : part.passes)
-        if (p.store.array == Place::OUTPUT)
+        if (p.store.array == Place::OUTPUT && p.more)
+          p.store.adds = adds;
+        else if (p.store.array == Place::OUTPUT)
           for (int64_t c = 0; c < many_out(p); ++c) {
             char &there = written[p.store.image + c * p.store.step];
             if (c == 0)
-              p.store.adds = plan.clears || there;
+              p.store.adds = adds = plan.clears || there;
             else if (p.store.step != 0 && p.store.adds != (plan.clears || there))
               return no("sums and copies of images in turns");
             there = 1;

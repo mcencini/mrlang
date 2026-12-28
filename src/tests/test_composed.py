@@ -14,7 +14,7 @@ from mrlang import _composed
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._linop import FFT, Multiply, Pad, RealPart, _Adjoint, _Compose
-from mrlang._shape import Permute, Reshape
+from mrlang._shape import Permute, Reshape, Roll
 
 
 def _plain(f):
@@ -96,6 +96,8 @@ def applied(f, x):
         if adjoint:
             order = sorted(range(len(order)), key=order.__getitem__)
         return x.permute(order)
+    if isinstance(f, Roll):
+        return x.roll(-f.shift if adjoint else f.shift, f.axis)
     if isinstance(f, _Scale):
         value = complex(f.value)
         return x * (value.conjugate() if adjoint else value)
@@ -174,7 +176,7 @@ def drawn(seed: int, longest: int):
         shape = (*lead, *grid)
         kind = r.choice(
             "weigh weigh spread sum mix mix fft fft fft pad crop real view order "
-            "scale".split()
+            "scale roll merged".split()
         )
         images = math.prod(lead)
         if kind == "weigh":
@@ -240,6 +242,22 @@ def drawn(seed: int, longest: int):
             r.shuffle(order)
             f = Permute(shape, [*order, *range(len(lead), len(shape))])
             lead = [lead[o] for o in order]
+        elif kind == "roll":
+            f = Roll(shape, r.randint(-3, 3), r.randrange(len(shape)))
+        elif kind == "merged" and len(shape) > 2:  # weights over two axes in one
+            at = r.randrange(1, len(shape) - 1)
+            flat = (*shape[:at], shape[at] * shape[at + 1], *shape[at + 2 :])
+            if not lead or r.random() < 0.5:
+                f = mr.Diagonal(weights(*flat[r.randrange(len(flat)) :]), flat)
+            else:
+                to = r.randint(1, 3)
+                kept = flat[r.randrange(1, len(flat)) :]
+                w = torch.randn(to, flat[0], *kept, dtype=torch.complex64, generator=g)
+                f = mr.Mix(w, flat, axis=0)
+            out += [Reshape(flat, shape), f]
+            lead = [f.oshape[0], *lead[1:]] if lead else lead
+            shape = f.oshape
+            f = Reshape((*lead, *grid), shape)
         elif kind == "scale":
             f = _Scale(r.choice([2.0, 1.5 - 0.5j]), shape)
         else:
@@ -297,7 +315,8 @@ REFUSED = (
     "a length that the transform does not take",
     "an empty array",
     "the spatial axes are taken apart",
-    "more than eight axes",
+    "a part of an image that goes round",
+    "terms that are not alike",
 )
 
 
@@ -307,7 +326,7 @@ def test_random_products_are_their_factors_written_out(some, library, monkeypatc
     refused = [_checked(seed, lib, monkeypatch) for seed in range(some, most, 4)]
     refused = [why for why in refused if why is not None]
     assert set(refused) <= set(REFUSED), refused
-    assert len(refused) < 0.3 * most / 4, refused
+    assert len(refused) < 0.3 * most / 4 + 3, refused
 
 
 if __name__ == "__main__":

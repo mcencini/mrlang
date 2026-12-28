@@ -28,7 +28,9 @@ from ._linop import (
 )
 
 #: ``Factor::Kind`` of compose.h.
-WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END = range(10)
+WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL = range(
+    11
+)
 CENTRED, CORNER, PACKED = 1, 2, 4
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
@@ -79,7 +81,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     it does not know.  ``held``: the arrays that must live as long."""
     from ._algebra import Identity, _Block, _Scale
     from ._coils import Served
-    from ._shape import Permute, Reshape
+    from ._shape import Permute, Reshape, Roll
 
     adjoint = False
     while isinstance(f, _Adjoint):
@@ -162,6 +164,10 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         if adjoint:
             return _records(f._reversed(), device, held)
         return [_record(ORDER, False, *shapes, axes=f.order)]
+    if type(f) is Roll and f.mode == "wrap":
+        rolled = _record(ROLL, adjoint, *shapes, axis=f.axis)
+        rolled[3] = f.shift
+        return [rolled]
     if type(f) is _Scale:
         value = f.value.conjugate() if adjoint else f.value
         return [_scaled(value, f.oshape, device, held)]

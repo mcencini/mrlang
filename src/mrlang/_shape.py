@@ -48,8 +48,9 @@ class _Rearranges(_Moves):
         raise NotImplementedError
 
     def _before(self, weights: LinearOperator) -> torch.Tensor | None:
-        w = as_given(bare(weights)).expand(self.oshape)
-        w = w.conj() if isinstance(weights, _Adjoint) else w
+        adjoint = isinstance(weights, _Adjoint)
+        w = as_given(bare(weights.op if adjoint else weights)).expand(self.oshape)
+        w = w.conj() if adjoint else w
         try:
             return self._looked_at(w)
         except RuntimeError:  # they vary along a part of an axis there

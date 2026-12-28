@@ -195,7 +195,7 @@ def of_one(seed: int, card: bool) -> dict:
                 out[way] = [{"why": "refused", "after": str(error)[:160], "before": ""}]
             lone = arrays["maps"].shape[1 if at["sets"] else 0] == 1
             for c in out[way]:
-                if lone and c["why"] in ("turns", "native", "missing"):
+                if lone and c["why"] in ("turns", "native", "missing", "blocks"):
                     c["why"] = "one"
                 if c["why"] == "blocks" and kept and kept[-1] != "one":
                     c["why"] = kept[-1]

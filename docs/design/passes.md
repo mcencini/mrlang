@@ -101,6 +101,12 @@ order of the images) and nothing about encodings.
   their own.
 - **A transform, a matrix and the adjoint transform** along the innermost axis are one pass.
 - **Scales** are put on where the output is written.
+- **Terms and blocks** of a sum, a stack or a row are products beside each other. Where all
+  have the same factors but for their weights, they are more images of one product, so the
+  segments of a field map or a stack of encodings need no pass of their own.
+- **Reshape moves nothing.** The grid is that of the first transform, and weights or a matrix
+  given for two of its axes in one are read with the strides of the axes apart.
+- **A roll** is a copy of up to eight boxes, one for each side of the seam along each axis.
 
 `runtime/cuda/lines/any.cu` runs the passes. It is compiled once for all products, so the kind
 of each weight is chosen at run time. That is slower than a kernel compiled for its product,
@@ -108,7 +114,8 @@ which is why `_composed.py` asks for it only where the images of all coils would
 between two kernels otherwise. `MRLANG_COMPOSED=0` turns it off.
 
 It does not know samples off the grid or picked one by one (step d), maps kept as k-space
-kernels, folds, or sums of products (step e).
+kernels, or folds. It refuses terms with different factors, and a roll of an image of which
+only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
