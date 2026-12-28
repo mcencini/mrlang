@@ -627,6 +627,8 @@ PyMethodDef functions[] = {
                                                      "machine): whether it is faster on a card"),
     answers<mrlang::indexed::canonicalize>("indexed_lines_table", "indexed_lines_table: canonicalize "
                                                                  "sampled phase indices and weights"),
+    answers<readout_convolution>("readout_convolution", "readout_convolution(matrix, n, length, out): "
+                                                        "whether a readout's step is a convolution"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,
