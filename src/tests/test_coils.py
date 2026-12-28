@@ -378,3 +378,52 @@ def test_samples_on_the_grid_go_a_coil_at_a_time(monkeypatch):
     x = torch.randn(4, *n, dtype=torch.complex64, generator=g)
     want = A.H(A(x))
     assert (A.N(x) - want).norm() <= 1e-4 * want.norm()
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("axes", ["none", "basis", "items", "both"])
+@pytest.mark.parametrize("sets", ["one", "sets", "phase", "phase of each"])
+def test_places_as_one_number_go_with_every_encoding(sets, axes, weighted):
+    """Samples given as one number each, over any axes, are those given by an index
+    along every axis: with several sets of maps, phases of theirs and bases."""
+    n, g = (6, 5), torch.Generator().manual_seed(3)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    lead = {"none": (), "basis": (4,), "items": (3,), "both": (3, 4)}[axes]
+    bases = {"none": None, "basis": torch.randn(2, 4), "items": (None,)}
+    basis = bases.get(axes, (None, torch.randn(2, 4)))
+    samples = (5, 7)
+    places = torch.randint(-1, 30, (*lead, *samples), generator=g)
+    at = torch.stack([torch.where(places < 0, -1, places // 5), places % 5], -1)
+    at[places < 0] = -1
+    many = sets != "one"
+    maps, how = cplx(*(2,) * many, 3, *n), {"basis": basis}
+    if many:
+        how["sets"] = True
+    A = {}
+    phase = torch.polar(torch.ones(1), 6 * torch.rand(2, *lead, *samples, generator=g))
+    weights = torch.rand(*lead, *samples, generator=g)
+    for flat in (True, False):
+        one = dict(how)
+        if weighted:
+            one["weights"] = weights if flat else weights.flatten(-2)
+        if (
+            sets == "phase"
+        ):  # one for each of the samples' first axis, alike over the rest
+            own = phase[(slice(None), *(0,) * len(lead), slice(None), slice(0, 1))]
+            own = own[..., 0] if flat else own.expand(2, *samples).flatten(-2)
+            one["slice_phase"] = own
+        elif sets == "phase of each":
+            one["slice_phase"] = phase if flat else phase.flatten(-2)
+        if flat:
+            A[flat] = mr.Sense(maps, places=places, **one)
+        else:
+            A[flat] = mr.Sense(maps, positions=at.flatten(-3, -2), **one)
+    assert A[True].oshape == (3, *lead, *samples)
+    x, y = cplx(*A[True].ishape), cplx(*A[True].oshape)
+    want = A[False](x).reshape(A[True].oshape)
+    assert (A[True](x) - want).norm() < 2e-6 * want.norm()
+    want = A[False].H(y.reshape(A[False].oshape))
+    assert (A[True].H(y) - want).norm() < 2e-6 * want.norm()
+    want = A[False].N(x)
+    assert (A[True].N(x) - want).norm() < 2e-6 * want.norm()
+    assert (A[True].H(A[True](x)) - want).norm() < 2e-5 * want.norm()

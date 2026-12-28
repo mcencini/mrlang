@@ -668,7 +668,7 @@ def test_shaped_pulses_are_checked():
         shape = mr.PulseShape(torch.tensor([1.0, -1.0]), 1e-5)
         mr.MRF([10.0], 10.0, shape=shape).tables  # noqa: B018
     with pytest.raises(ValueError, match="full turn"):
-        mr.Train().pulse(7.0, 0.0, lopsided())
+        mr.Train().pulse(60.0, 0.0, lopsided())
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -979,7 +979,15 @@ def pools_of_tissue(which, n):
             "bound_exchange": torch.linspace(2.0, 6.0, n),
             "bound_T1": torch.linspace(600, 900, n),
         }
+    if "dipolar" in which:
+        out |= {"bound_T1D": torch.linspace(1.0, 12.0, n)}
     return out
+
+
+@pytest.fixture(autouse=True)
+def compiled_until_it_is_shipped(request, monkeypatch):
+    if "dipolar" in request.node.name:
+        monkeypatch.setenv("MRLANG_JIT", "1")
 
 
 HANN = mr.PulseShape(torch.hann_window(100, periodic=False)[1:-1], 1e-5)
@@ -1492,6 +1500,8 @@ POOLED = {
     "pool B, diffusion": "B",
     "both pools, flow and diffusion": "B bound",
     "all pools, flow": "B C D E bound",
+    "dipolar pool": "bound dipolar",
+    "dipolar pools, flow and diffusion": "B bound dipolar",
 }
 
 #: Steps of the differences by each number of `design`.
