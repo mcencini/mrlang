@@ -120,10 +120,72 @@ establish and test:
   at exact-head provenance. Never loosen numerical tolerances or infer
   peak memory or latency from a proof.
 
-The first slice adds a checkable semantic model and theorems; #173's
-success criterion also requires the actual compiler-lowering correspondence
-and remains open. MLIR/SMT buffer obligations and any LLVM-level Alive2
+The first slice adds a checkable semantic model and theorems. The
+following section adds a tested correspondence at the MRI rewrite level;
+#173 remains open for executable and numerical correspondence. MLIR/SMT buffer obligations and any LLVM-level Alive2
 checks should complement, not replace, these domain identities.
+
+## A first correspondence to an existing MRI rewrite
+
+`NormalRules.cpp::SubspaceGram`, registered only in the normal simplifier,
+replaces `B^H M^H M B`, and the separately guarded `B^H W B`, with
+`mri.gram` followed by a packed `mri.mix`. Its target denotation is
+documented in `MRIOps.td` (GramOp and MixOp). At each sample p and output
+coefficient i, the source first evaluates a basis B shared across places,
+weights the frame values, and reduces by the conjugate transpose of B.
+The target stores a matrix of coefficients instead of introducing a
+frame-sized intermediate:
+
+    G[p,i,j] = sum_t conj(B[t,i]) w[p,t] B[t,j]
+
+For the paired mask, w[p,t] = conj(M[p,t]) M[p,t]. For the once form w is
+the real weight itself, which can be negative and must not be squared.
+
+`SubspaceGram.lean` checks the following universal statements over
+independent finite sample, frame and coefficient counts:
+
+- `weighted_normal`: the nested source sum equals the action of G,
+  for arbitrary complex weights as well as arbitrary complex B.
+- `gram_hermitian`, `unpack_gram`: self-conjugate weights imply
+  Hermitian G; selecting its upper triangle and reading the conjugate
+  of reflected entries reconstructs every logical entry.
+- `gram_paired_rewrite` and `gram_once_rewrite`: these establish
+  both exact source-to-packed-target equalities, with no supplied
+  Hermitian assumption on the basis or paired mask.
+- `upper_offset_bound` and `upper_offset_injective`: the BART/MRI
+  packing index i + j(j+1)/2 is less than n(n+1)/2 for
+  i <= j < n, and distinct upper-triangular entries cannot have the
+  same offset. These are natural-number (not machine arithmetic) facts.
+
+The offset formula is the one in `MRIOps.td` and `_linop.py::_gram`,
+from BART/bartorch's upper-triangle representation. The Lean upper triangle
+is itself logical; checked machine arithmetic, pointer layout and the
+actual storage access still require a correspondence argument.
+
+`compiler/test/test_formal_subspace_gram.py` invokes the real
+`mrlang-opt --mri-simplify-products` on MRI IR rather than reimplementing
+the matcher. It checks operand order (mask, basis), axis, packed mix,
+the `once` attribute and the absence of the old intermediate for admitted
+forms. Its negative cases check that the rewrite is not performed for
+non-normal simplification, a single complex weight, an unmarked single
+weight, a spatially varying or packed basis, a mask that may vary along an
+axis preceding the frame axis, pair-encoded weights, and a different
+left basis. Positive cases include complex and real paired masks and
+real once weights, including a non-leading frame axis. These are
+regression checks on the actual compiler rule, not a proof of the C++
+matcher. Runtime shape compatibility and the logical source interpretation
+remain obligations of the caller.
+
+The compiler's existing CI runs these tests alongside its real compiler
+build, and the proof-only workflow audits the seven new theorems without
+new dependencies. In particular this does **not** prove the C++
+serialization (`compiler/lib/Rewriter/Rewriter.cpp`), its interpreter
+(`src/mrlang/_rewrite.py`), the current materialization of the Gram
+(`src/mrlang/_linop.py::_gram`), generated packed-matrix load/store code,
+or floating-point execution. Those are the next correspondence layers.
+The checked identity does not settle whether the packed Gram is smaller
+or faster than a factorized execution, which remains a planner/cost
+decision.
 
 ## Reproducing proof checks
 
