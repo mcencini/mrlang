@@ -220,7 +220,7 @@ The identities behind the rules are proved for all sizes in
 | `SlicesTogether` | `fold_places` with a shift for each slice | yes |
 | `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
 | `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |
-| `SumIntoSamples` | `terms_into_the_basis` | not yet |
+| `SumIntoSamples` | `terms_into_the_basis` | yes |
 
 Operators are linear over the real numbers only in these proofs, as the
 derivative of a model with real parameters is no more than that.
@@ -241,9 +241,10 @@ without a basis, and each axis is zero-filled, taken by parity or on the grid
 already. What the grid's frequencies are multiplied by (`mri.transfer`) is the exact
 sum over the samples; the frontend computes it by gridding, to its tolerance. For
 `KernelsIntoMaps` the kernels are random ones on a pattern, with and without slices.
-`SumIntoSamples` is not covered: the `mri.nufft` it writes does not say which
-weights became its basis, so the product alone has no meaning to compare. The matrices
-`src/mrlang/_beside.py` makes for it are compared with the sums of the terms.
+For `SumIntoSamples` the terms have weights of their own on the samples, or on both sides,
+beside weights they share. `mri.nufft` and `mri.each` take the weights of the terms as an
+operand, and the sum over them is what is compared. The matrices `src/mrlang/_beside.py`
+makes for it are compared with the sums of the terms too.
 
 The check found six wrong cases, all repaired with it. The first five were not
 reached by the defaults of the frontend:
