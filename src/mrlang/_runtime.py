@@ -620,6 +620,15 @@ def repeats_library(kind: str) -> ctypes.CDLL | None:
     return _module("repeats", kind, [ctypes.c_void_p])
 
 
+def dictionary_library(kind: str) -> ctypes.CDLL | None:
+    """Matching with a dictionary (runtime/dictionary.h)."""
+    lib = _module("dictionary", kind, [ctypes.c_void_p, ctypes.c_int32])
+    if lib is not None and kind == "cpu":
+        made = lib.mrlang_cpu_dictionary_atoms
+        made.argtypes, made.restype = [ctypes.c_void_p, ctypes.c_int32], ctypes.c_int64
+    return lib
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
