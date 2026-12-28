@@ -720,3 +720,22 @@ def test_a_card_fills_itself_with_places_of_a_sum():
     said = (2, 0, 1), (192, 192, 192), 32, 1, 0, 0, True, True
     solve = True, 1, 10, 4.0, 30 << 30
     assert extension().places((said,), (), (), solve, 0, -1) == (0, 48)
+
+
+def test_the_choice_of_a_card_is_made_once_for_an_operator(monkeypatch):
+    """With a phase the operator without it is another object in every solve."""
+    made = []
+    monkeypatch.setattr(
+        _places._choices, "predicted", lambda op, *_: made.append(op) or 1e-3
+    )
+    maps = torch.randn(2, 8, 12, 10, dtype=torch.complex64)
+    phase = torch.polar(torch.ones(8, 12, 10), torch.rand(8, 12, 10))
+    E = mr.Sense(maps, mask=(torch.rand(1, 12, 10) < 0.5).float())
+    N = (E @ mr.Diagonal(phase)).N
+    for _ in range(3):
+        inner, _, weight = _layout.about_image(N)
+        assert weight is not None
+        solve = True, 1, 10, 4.0, 1 << 30
+        how = _layout._flat(inner), solve, 4, True, torch.device("cpu")
+        _places._faster(N, *how)
+    assert len(made) == 2

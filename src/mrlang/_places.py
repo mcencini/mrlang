@@ -204,7 +204,7 @@ def plan(
     if found is None:
         return None
     here = card and asked is None and b.device == device
-    if here and not _faster(inner, flat, solve, size, weight is not None, device):
+    if here and not _faster(normal, flat, solve, size, weight is not None, device):
         return None
     priors = [_weighed(p, flat.image) for p in found]
     terms = [_turned(g, flat.order, b.shape) for g in terms]
@@ -214,7 +214,7 @@ def plan(
     return few
 
 
-def _faster(inner, flat, solve, size: int, phased: bool, device) -> bool:
+def _faster(normal, flat, solve, size: int, phased: bool, device) -> bool:
     """Whether a card takes less time, or less memory in about the same, for ``size``
     places after others than for the whole image as it lies: by the seconds that a
     product takes either way (runtime/common/arrange.h)."""
@@ -222,8 +222,9 @@ def _faster(inner, flat, solve, size: int, phased: bool, device) -> bool:
     one = flat.terms[0][1] if several else flat
     if one.kernels is not None or one.maps.device != device:
         return True  # the maps are made for a few places, or cross once in a solve
-    kept, key = inner._kept, ("places", size, str(device))
+    kept, key = normal._kept, ("places", size, str(device))
     if key not in kept:
+        inner = _layout.about_image(normal)[0]
         terms = [t for _, t in inner.terms] if several else [inner]
         few = flat.around(flat.room(size, "meta"), flat.between)
         few = [t for _, t in few.terms] if several else [few]
